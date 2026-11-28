@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use wharf_api_types::agent::{
   CoreMoveAction, CoreMoveControlJob, CoreMoveControlResult,
   SetCoreUrlJob,
@@ -78,7 +76,7 @@ pub async fn session(
   }))
 }
 
-async fn control(
+pub(super) async fn control(
   s: &AppState,
   p: &PendingCoreMove,
   server: &str,
@@ -360,8 +358,18 @@ pub async fn commit(
   require_move(&auth)?;
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
+  tokio::spawn(async move { commit_inner(&s, auth, req).await })
+    .await
+    .map_err(|_| ApiError::internal("提交控制面搬迁异常结束"))?
+}
+
+async fn commit_inner(
+  s: &Arc<AppState>,
+  auth: Auth,
+  req: FenceRequest,
+) -> ApiResult<CoreMoveStatus> {
   let _operation = s.core_move.operation.lock().await;
-  let mut p = checked_fence(&s, &req).await?;
+  let mut p = checked_fence(s, &req).await?;
   if p.status.phase == "committed" {
     return Ok(Json(p.status));
   }
@@ -374,7 +382,7 @@ pub async fn commit(
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
   let local =
-    crate::core_node::require_verified_readonly(&s, &cancel).await?;
+    crate::core_node::require_verified_readonly(s, &cancel).await?;
   if local.server != p.status.to || local.container_id.is_none() {
     return Err(
       ApiError::new(
@@ -385,7 +393,7 @@ pub async fn commit(
     );
   }
   let check = control(
-    &s,
+    s,
     &p,
     &p.status.from,
     CoreMoveAction::CheckOld {
@@ -423,7 +431,7 @@ pub async fn commit(
       })
       .map(|name| {
         control(
-          &s,
+          s,
           &p,
           name,
           CoreMoveAction::Ack,
@@ -435,7 +443,7 @@ pub async fn commit(
   .await?;
   // 核心两端都 ACK 后才放开写入。旧数据库继续保留围栏。
   for name in [&p.status.to, &p.status.from] {
-    control(&s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
+    control(s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
       .await?;
   }
   let _ = futures_util::future::join_all(
@@ -449,7 +457,7 @@ pub async fn commit(
       })
       .map(|name| {
         control(
-          &s,
+          s,
           &p,
           name,
           CoreMoveAction::Ack,
@@ -462,7 +470,7 @@ pub async fn commit(
   let now = db::now_ms();
   let expires_at = now.saturating_add(RETAIN_MS);
   control(
-    &s,
+    s,
     &p,
     &p.status.from,
     CoreMoveAction::Retire {
@@ -550,6 +558,17 @@ pub async fn finish(
     &cancel,
   )
   .await?;
+  for name in [&p.status.to, &p.status.from] {
+    control(
+      &s,
+      &p,
+      name,
+      CoreMoveAction::CleanupStage,
+      RPC_TIMEOUT,
+      &cancel,
+    )
+    .await?;
+  }
   Ok(Json(p.status))
 }
 

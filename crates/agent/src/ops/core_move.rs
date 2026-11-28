@@ -34,6 +34,10 @@ struct Watchdog {
   previous_url: Option<String>,
   gateways: BTreeMap<String, Gateway>,
   #[serde(default)]
+  next_gateways: BTreeMap<String, Gateway>,
+  #[serde(default)]
+  reload_at: Option<i64>,
+  #[serde(default)]
   rolled_back: bool,
   #[serde(default)]
   acknowledged: bool,
@@ -41,7 +45,7 @@ struct Watchdog {
   retire_at: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Gateway {
   config: String,
   hash: String,
@@ -154,9 +158,11 @@ impl Ops {
     let core = crate::upgrade::inspect(&self.docker, id, ctx).await?;
     let image = core["Config"]["Image"].as_str().unwrap_or_default();
     let repo = crate::upgrade::repository(image).rsplit('/').next();
+    let label = core["Config"]["Labels"]["wharf.system"].as_str();
     if core["Id"] != id
       || core["Name"] != "/wharf-core"
       || repo != Some("wharf-core")
+      || !matches!(label, Some("core" | "1"))
     {
       return Err(invalid());
     }
@@ -194,6 +200,37 @@ impl Ops {
     let mut watch = load(&path)?;
     let mut result = CoreMoveControlResult::default();
     match job.action {
+      CoreMoveAction::CheckStaged { listen } => {
+        if crate::core_move::container_exists(&self.docker, ctx)
+          .await?
+        {
+          let core =
+            crate::upgrade::inspect(&self.docker, "wharf-core", ctx)
+              .await?;
+          if core["Config"]["Labels"]["wharf.core-move"]
+            == job.move_id
+            && crate::upgrade::is_staged_core(&core)
+            && core["State"]["Running"] == true
+          {
+            crate::core_move::wait_healthy(listen, ctx).await?;
+            result.container_id = core["Id"]
+              .as_str()
+              .filter(|id| valid_id(id, 64))
+              .map(str::to_owned);
+          }
+        }
+      }
+      CoreMoveAction::CleanupStage => {
+        let root = self.data_dir.join("core-move");
+        if root.exists() {
+          crate::dirfd::remove_tree_under(
+            &root,
+            Path::new(&job.move_id),
+            ctx,
+          )
+          .await?;
+        }
+      }
       CoreMoveAction::CheckOld { container_id } => {
         result.stopped = watch.old.as_deref() == Some(&container_id)
           && !watch.rolled_back
@@ -246,9 +283,14 @@ impl Ops {
         if core["State"]["Running"] == true {
           watch
             .stop_at
-            .get_or_insert(unix_ms().saturating_add(3_000));
+            .get_or_insert(unix_ms().saturating_add(7_000));
         }
-        watch.deadline.get_or_insert(deadline(watchdog_secs)?);
+        watch.deadline = Some(
+          watch
+            .deadline
+            .unwrap_or_default()
+            .max(deadline(watchdog_secs)?),
+        );
         save(&path, &watch)?;
         result.stopped = core["State"]["Running"] == false;
       }
@@ -281,16 +323,22 @@ impl Ops {
           );
         }
         watch.deadline.get_or_insert(deadline(watchdog_secs)?);
+        // 先确认已持久化，避免 reload 关闭承载 RPC 的 WebSocket。
+        watch
+          .reload_at
+          .get_or_insert(unix_ms().saturating_add(4_000));
+        watch
+          .next_gateways
+          .insert(project, Gateway { config, hash });
         save(&path, &watch)?;
-        self
-          .write_move_gateway(
-            &project,
-            &Gateway { config, hash },
-            ctx,
-          )
-          .await?;
       }
       CoreMoveAction::Ack => {
+        if watch.reload_at.is_some() || watch.stop_at.is_some() {
+          return Err(ApiError::new(
+            ErrorCode::Busy,
+            "本机切流尚未完成",
+          ));
+        }
         if watch.rolled_back {
           return Err(ApiError::new(
             ErrorCode::Conflict,
@@ -372,6 +420,8 @@ impl Ops {
     gateway: &Gateway,
     ctx: &Ctx,
   ) -> Result<(), ApiError> {
+    let lock = self.lock_for(project);
+    let _gateway = lock.lock().await;
     let conf = self.docker.project_dir(project).join("conf");
     write_private(&conf.join("Caddyfile"), &gateway.config)?;
     self.caddy_reload(project, false, ctx).await.map_err(|_| {
@@ -394,8 +444,6 @@ impl Ops {
     }
     for (project, gateway) in &watch.gateways {
       check_project(project)?;
-      let lock = self.lock_for(project);
-      let _gateway = lock.lock().await;
       self.write_move_gateway(project, gateway, ctx).await?;
     }
     if let Some(url) = &watch.previous_url {
@@ -406,6 +454,10 @@ impl Ops {
     watch.deadline = None;
     watch.old = None;
     watch.retire_at = None;
+    watch.stop_at = None;
+    watch.next_url = None;
+    watch.reload_at = None;
+    watch.next_gateways.clear();
     watch.rolled_back = true;
     save(path, watch)
   }
@@ -475,7 +527,23 @@ impl Ops {
       crate::build::remove_container(&self.docker, &name).await;
       result?;
     }
-    self.core_docker(&["rm", id], ctx).await
+    self.core_docker(&["rm", id], ctx).await?;
+    Ok(())
+  }
+
+  async fn apply_move_gateways(
+    &self,
+    path: &Path,
+    watch: &mut Watchdog,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    for (project, gateway) in &watch.next_gateways {
+      check_project(project)?;
+      self.write_move_gateway(project, gateway, ctx).await?;
+    }
+    watch.next_gateways.clear();
+    watch.reload_at = None;
+    save(path, watch)
   }
 
   pub(crate) fn spawn_core_move_watchdog(self: &Arc<Self>) {
@@ -514,6 +582,21 @@ impl Ops {
                 "控制面搬迁看门狗恢复失败：{:?}",
                 error.code
               );
+            }
+          } else if watch.reload_at.is_some_and(|at| at <= unix_ms())
+          {
+            if let Err(error) =
+              ops.apply_move_gateways(&path, &mut watch, &ctx).await
+            {
+              tracing::warn!("控制面入口切流失败：{:?}", error.code);
+              if let Err(error) =
+                ops.restore_move(&path, &mut watch, &ctx).await
+              {
+                tracing::warn!(
+                  "恢复控制面入口失败：{:?}",
+                  error.code
+                );
+              }
             }
           } else if let Some(id) = &watch.old
             && watch.stop_at.is_some_and(|at| at <= unix_ms())

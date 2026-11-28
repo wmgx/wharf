@@ -678,3 +678,50 @@ async fn migration_and_archive_expiry_record_runs_and_audit() {
       .all(|(_, _, svc)| svc != "app")
   );
 }
+
+#[tokio::test]
+async fn retired_core_requires_expiry_and_explicit_cleanup_confirmation()
+ {
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      let rule = crate::core_move::RetiredCore {
+        move_id: "a".repeat(32),
+        container_id: "b".repeat(64),
+        committed_at: db::now_ms(),
+        expires_at: db::now_ms() + 60_000,
+      };
+      db::set_setting(
+        c,
+        "core_move.retired.s2",
+        Some(&serde_json::to_string(&rule).unwrap()),
+      )
+    })
+    .await
+    .unwrap();
+  let listing = list(
+    &state,
+    &Filters::default(),
+    false,
+    &CancellationToken::new(),
+  )
+  .await
+  .unwrap();
+  let mut retired = listing
+    .items
+    .into_iter()
+    .find(|c| c.item.kind == CoreMoveRetired)
+    .unwrap();
+  assert!(retired.item.blocked);
+  let request = DataCleanupExecRequest {
+    all: true,
+    ..Default::default()
+  };
+  retired.item.expired = true;
+  retired.item.blocked = false;
+  assert_eq!(
+    confirm(&request, &[retired]).unwrap_err().code,
+    ErrorCode::ConfirmRequired
+  );
+}

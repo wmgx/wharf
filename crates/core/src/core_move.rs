@@ -662,6 +662,14 @@ pub async fn export_bundle(
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let mut pending = source_fence(&s, &req.fence).await?;
+  if let Some(bundle) =
+    bundle(&s).filter(|b| b.move_id == pending.status.move_id)
+  {
+    return Ok(Json(Exported {
+      sha256: bundle.sha256.clone(),
+      size_bytes: bundle.size,
+    }));
+  }
   let source = crate::core_backup::password_source(peer, &headers)?;
   let (_, password_hash) = crate::login::admin(&s.db)
     .await?
@@ -862,13 +870,33 @@ pub async fn stage(
   ) {
     return Ok(Json(pending.status));
   }
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let listen = pending
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::internal("搬迁计划的监听地址无效"))?;
+  let existing = cutover::control(
+    &s,
+    &pending,
+    &pending.status.to,
+    wharf_api_types::agent::CoreMoveAction::CheckStaged { listen },
+    Duration::from_secs(70),
+    &cancel,
+  )
+  .await?;
+  if let Some(container) = existing.container_id {
+    pending.staged_container = Some(container);
+    pending.status.phase = "staged".into();
+    persist_phase(&s, &pending).await?;
+    return Ok(Json(pending.status));
+  }
   let bundle = bundle(&s)
     .filter(|b| b.move_id == pending.status.move_id)
     .ok_or_else(|| {
       ApiError::not_found("加密包未导出或已过期，请重新导出")
     })?;
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
   let to = &pending.status.to;
   let (conn, _) = s
     .hub
@@ -879,11 +907,6 @@ pub async fn stage(
   transfer::fetch(&s, &pending, &bundle, conn, &cancel).await?;
   pending.status.phase = "restoring".into();
   persist_phase(&s, &pending).await?;
-  let listen = pending
-    .plan
-    .listen
-    .parse()
-    .map_err(|_| ApiError::internal("搬迁计划的监听地址无效"))?;
   let result: CoreMoveStageResult = s
     .hub
     .call_bound(

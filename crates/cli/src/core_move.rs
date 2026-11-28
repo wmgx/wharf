@@ -121,8 +121,7 @@ impl Local {
     let path = state_path();
     let raw =
       serde_json::to_vec(self).map_err(anyhow::Error::from)?;
-    let (mut file, temp) =
-      Config::open_temp(&path).map_err(anyhow::Error::from)?;
+    let (mut file, temp) = Config::open_temp(&path)?;
     let write = file
       .write_all(&raw)
       .and_then(|()| file.sync_all())

@@ -1673,6 +1673,10 @@ impl std::fmt::Debug for CoreMoveControlJob {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum CoreMoveAction {
+  CheckStaged {
+    listen: std::net::SocketAddr,
+  },
+  CleanupStage,
   CheckOld {
     container_id: String,
   },
@@ -1709,5 +1713,6 @@ pub enum CoreMoveAction {
 #[serde(default)]
 pub struct CoreMoveControlResult {
   pub stopped: bool,
+  pub container_id: Option<String>,
   pub rolled_back: bool,
 }

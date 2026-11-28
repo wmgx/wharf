@@ -209,3 +209,27 @@ async fn staged_target_restores_bundle_metadata_and_stays_frozen() {
   assert_eq!(pending.bundle_sha256.as_deref(), Some(sha.as_str()));
   assert_eq!(pending.bundle_size, Some(1024));
 }
+
+#[tokio::test]
+async fn source_cannot_thaw_after_cutover_without_rollback() {
+  let (_dir, state) = restarted_fence(true).await;
+  let mut pending = state
+    .db
+    .call(|c| Ok(crate::pending::load(c)?.core_move.unwrap()))
+    .await
+    .unwrap();
+  pending.status.phase = "cutting_over".into();
+  persist_phase(&state, &pending).await.unwrap();
+
+  let failure = recovery::thaw(
+    &state,
+    "move".into(),
+    "administrator".into(),
+    None,
+    "测试",
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(failure.code, ErrorCode::Conflict);
+  assert!(state.core_move.frozen());
+}
