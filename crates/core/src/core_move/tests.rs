@@ -311,3 +311,28 @@ async fn done_rollback_rejects_offline_source_without_freezing_target()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cutover_without_sso_does_not_initialize_gate_seeds() {
+  let (_dir, state) = restarted_fence(true).await;
+  let mut pending = state
+    .db
+    .call(|c| Ok(crate::pending::load(c)?.core_move.unwrap()))
+    .await
+    .unwrap();
+  pending.plan.listen = "127.0.0.1:7700".into();
+  assert!(
+    cutover::gateways(&state, &pending)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  assert!(
+    state
+      .db
+      .call(|c| db::setting(c, "gate.rt_key"))
+      .await
+      .unwrap()
+      .is_none()
+  );
+}

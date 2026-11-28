@@ -244,14 +244,14 @@ pub(super) async fn switch_tunnels(
   Ok(())
 }
 
-struct GatewaySwitch {
+pub(super) struct GatewaySwitch {
   server: String,
   project: String,
   config: String,
   hash: String,
 }
 
-async fn gateways(
+pub(super) async fn gateways(
   s: &AppState,
   p: &PendingCoreMove,
 ) -> Result<Vec<GatewaySwitch>, ApiError> {

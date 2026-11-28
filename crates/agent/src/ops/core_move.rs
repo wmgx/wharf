@@ -316,7 +316,7 @@ impl Ops {
         {
           return Err(invalid());
         }
-        if uses_core_data(&core) {
+        if uses_core_data(&core) && watch.retired_inode.is_none() {
           watch.retired_inode =
             Some(self.retired_inode(&core, &job.move_id, ctx).await?);
         }

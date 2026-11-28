@@ -479,7 +479,9 @@ impl Client {
     let resp = req.send().await.map_err(|e| self.conn_error(e))?;
     self.check_build(resp.headers());
     let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| self.conn_error(e))?;
+    let bytes = resp.bytes().await.map_err(|e| {
+      ApiError::internal(format!("读取响应失败：{e}"))
+    })?;
     if !status.is_success() {
       let err = serde_json::from_slice::<ApiError>(&bytes)
         .unwrap_or_else(|_| {
