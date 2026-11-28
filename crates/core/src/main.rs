@@ -285,10 +285,12 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!(e.message))?;
   let locks = locks::OpLocks::default();
   let takeover = std::env::var("WHARF_CORE_MOVE_TAKEOVER").ok();
+  let takeover_bundle = std::env::var("WHARF_CORE_MOVE_BUNDLE").ok();
   let core_move = core_move::CoreMove::load_fence_on_boot(
     &db,
     &locks,
     takeover.as_deref(),
+    takeover_bundle.as_deref(),
     Some(cli.listen),
   )
   .await?;

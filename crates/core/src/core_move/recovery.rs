@@ -187,3 +187,52 @@ pub(crate) fn spawn_expiry(s: Arc<AppState>) {
     }
   });
 }
+
+pub(super) struct RestoredBundle {
+  move_id: String,
+  sha256: String,
+  size: u64,
+}
+
+pub(super) fn restored_bundle(
+  move_id: &str,
+  meta: &str,
+) -> Result<RestoredBundle, ApiError> {
+  let (sha, size) = meta
+    .split_once(':')
+    .ok_or_else(|| ApiError::invalid("控制面搬迁包元数据无效"))?;
+  let size = size.parse::<u64>().ok().filter(|size| *size > 0);
+  let Some(size) = size.filter(|_| {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+  }) else {
+    return Err(ApiError::invalid("控制面搬迁包元数据无效"));
+  };
+  Ok(RestoredBundle {
+    move_id: move_id.into(),
+    sha256: sha.into(),
+    size,
+  })
+}
+
+pub(super) fn record_restored(
+  c: &mut rusqlite::Connection,
+  bundle: RestoredBundle,
+) -> Result<(), ApiError> {
+  let mut pending = crate::pending::load(c)?
+    .core_move
+    .filter(|p| p.status.move_id == bundle.move_id)
+    .ok_or_else(|| {
+      ApiError::not_found("搬迁快照缺少匹配的待处理记录")
+    })?;
+  if pending.status.phase != "staged" {
+    pending.status.phase = "staged".into();
+    pending.bundle_sha256 = Some(bundle.sha256);
+    pending.bundle_size = Some(bundle.size);
+    pending.staged_container =
+      std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|text| wharf_api_types::agent::container_id(&text));
+    crate::pending::put_core_move(c, &bundle.move_id, &pending)?;
+  }
+  Ok(())
+}

@@ -184,6 +184,15 @@ pub async fn start(
   job: &UpgradeJob,
   ctx: &Ctx,
 ) -> Result<UpgradeResult, ApiError> {
+  start_with_agent(docker, job, ctx, self_container).await
+}
+
+pub(crate) async fn start_with_agent(
+  docker: &Docker,
+  job: &UpgradeJob,
+  ctx: &Ctx,
+  agent_container: fn() -> Result<String, ApiError>,
+) -> Result<UpgradeResult, ApiError> {
   let (id, me) = target(docker, job, ctx).await?;
   let current = str_at(&me, &["Config", "Image"])
     .ok_or_else(|| ApiError::internal("读不到容器的镜像名"))?;
@@ -242,7 +251,7 @@ pub async fn start(
   let (helper_image, sock) = match &job.container {
     None => (new_id.clone(), sock_bind(&me)),
     Some(_) => {
-      let own = inspect(docker, &self_container()?, ctx).await?;
+      let own = inspect(docker, &agent_container()?, ctx).await?;
       let image = str_at(&own, &["Image"]).unwrap_or_default();
       (image.to_string(), sock_bind(&own))
     }

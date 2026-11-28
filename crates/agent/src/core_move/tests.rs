@@ -151,9 +151,10 @@ case "$1" in
     printf '%s' "$ref" > container-image
     echo "$CONTAINER_ID_FIXTURE"
     ;;
-  start) ;;
+  start|rm|run) ;;
   inspect)
     case "$2" in
+      -f) echo false; exit 0 ;;
       ghcr.io/acme/core:*) image='sha256:new'; ref="$2" ;;
       *) image="$IMAGE_ID_FIXTURE"; ref=$(cat container-image) ;;
     esac
@@ -227,21 +228,26 @@ esac
   for (tag, expected) in
     [(None, "stable"), (Some("next".into()), "next")]
   {
-    let result = crate::upgrade::prepare(
-      &docker,
-      &UpgradeJob {
-        tag,
-        pull: policy.clone(),
-        container: Some(staged.container_id.clone()),
-        ready: None,
-        expected_image: None,
-      },
-      &ctx,
-    )
-    .await
-    .unwrap();
+    let mut job = UpgradeJob {
+      tag,
+      pull: policy.clone(),
+      container: Some(staged.container_id.clone()),
+      ready: None,
+      expected_image: None,
+    };
+    let result =
+      crate::upgrade::prepare(&docker, &job, &ctx).await.unwrap();
     assert_eq!(result.image, format!("ghcr.io/acme/core:{expected}"));
     assert_eq!(result.image_id.as_deref(), Some("sha256:new"));
+    job.expected_image = result.image_id;
+    let started =
+      crate::upgrade::start_with_agent(&docker, &job, &ctx, || {
+        Ok("agent-fixture".into())
+      })
+      .await
+      .unwrap();
+    assert!(started.started);
+    assert_eq!(started.image, result.image);
   }
   let commands =
     std::fs::read_to_string(tmp.path().join("commands")).unwrap();
@@ -249,6 +255,14 @@ esac
     "pull --platform linux/arm64 mirror.example/acme/core@{digest}"
   )));
   assert!(!commands.contains("pull --platform linux/arm64 ghcr.io/"));
+  assert!(
+    commands.contains(
+      "tag ghcr.io/acme/core:next ghcr.io/acme/core:stable"
+    )
+  );
+  assert!(commands.contains(&format!(
+    "replace {container_id} ghcr.io/acme/core:stable"
+  )));
 }
 
 #[tokio::test]

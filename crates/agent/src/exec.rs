@@ -326,7 +326,7 @@ impl Cmd {
     };
     let streams = async {
       tokio::try_join!(read, async {
-        Ok::<_, ApiError>(capture(stderr, None).await)
+        Ok::<_, ApiError>(capture(stderr, None, false).await)
       })
     };
     let result = tokio::select! {
@@ -494,7 +494,14 @@ async fn capture(
     let Ok(text) = std::str::from_utf8(&bytes) else {
       break;
     };
-    for line in text.trim_end_matches(char::from(delimiter)).lines() {
+    let text = if carriage_progress {
+      text.strip_suffix('\r').unwrap_or(text)
+    } else if let Some(line) = text.strip_suffix('\n') {
+      line.strip_suffix('\r').unwrap_or(line)
+    } else {
+      text
+    };
+    for line in text.split('\n') {
       if let Some(progress) = &progress
         && !line.trim().is_empty()
       {

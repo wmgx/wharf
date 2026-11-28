@@ -276,7 +276,12 @@ pub async fn session_user(
   state: &AppState,
   headers: &HeaderMap,
 ) -> Result<Option<String>, ApiError> {
-  session_user_with_activity(state, headers, true).await
+  session_user_with_activity(
+    state,
+    headers,
+    !state.core_move.frozen(),
+  )
+  .await
 }
 
 pub(crate) async fn session_user_with_activity(

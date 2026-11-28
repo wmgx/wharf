@@ -808,7 +808,11 @@ async fn start_staged(
     .arg(format!("--memory={}", job.memory_bytes))
     .arg(format!("--memory-swap={}", job.memory_swap_bytes))
     .arg(format!("--env=WHARF_LISTEN={}", job.listen))
-    .arg(format!("--env=WHARF_CORE_MOVE_TAKEOVER={}", job.move_id));
+    .arg(format!("--env=WHARF_CORE_MOVE_TAKEOVER={}", job.move_id))
+    .arg(format!(
+      "--env=WHARF_CORE_MOVE_BUNDLE={}:{}",
+      job.sha256, job.size_bytes
+    ));
   for (key, value) in &job.container_env {
     run = run.env_arg("--env", key, value);
   }

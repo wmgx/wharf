@@ -640,24 +640,26 @@ async fn dispatch_command(
       move_id,
       confirm,
     }) => {
-      let status = if let Some(move_id) = move_id {
-        Some(
-          c.post(
-            "/api/core/move/unfreeze",
-            &json!({
-              "move_id": move_id, "confirm": confirm,
-            }),
-          )
-          .await?,
-        )
-      } else {
-        c.get("/api/core/move/status").await?
-      };
       let status: Option<wharf_api_types::view::CoreMoveStatus> =
-        status;
+        if let Some(move_id) = move_id {
+          Some(
+            c.post(
+              "/api/core/move/unfreeze",
+              &json!({
+                "move_id": move_id, "confirm": confirm,
+              }),
+            )
+            .await?,
+          )
+        } else {
+          c.get("/api/core/move/status").await?
+        };
       out(j, &status, |status| {
         if let Some(status) = status {
           println!("搬迁 {} {}", status.move_id, status.phase);
+          if let Some(progress) = &status.transfer_progress {
+            println!("{progress}");
+          }
           if status.phase != "unfrozen" {
             println!(
               "确认解冻：wharf ops core unfreeze-move --move-id {} --confirm core-move/unfreeze/{}",

@@ -494,6 +494,9 @@ pub async fn login_event(
   actor: &str,
   source: String,
 ) {
+  if state.core_move.frozen() {
+    return;
+  }
   let _ = insert(
     state,
     AuditEntry {

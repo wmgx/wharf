@@ -727,7 +727,7 @@ fn key_allowed(
   c: &rusqlite::Connection,
   key: &str,
   host: &str,
-  now: i64,
+  track_at: Option<i64>,
 ) -> Result<bool, ApiError> {
   let hash = hash_token(key);
   let hosts: Option<String> = c
@@ -741,7 +741,7 @@ fn key_allowed(
   let allowed = hosts
     .and_then(|h| serde_json::from_str::<Vec<String>>(&h).ok())
     .is_some_and(|h| h.iter().any(|h| h == host));
-  if allowed {
+  if allowed && let Some(now) = track_at {
     c.execute("UPDATE gate_keys SET last_used_at=?2 WHERE hash=?1 AND (last_used_at IS NULL OR last_used_at<=?2-60000)",params![hash,now]).map_err(sql_err)?;
   }
   Ok(allowed)
@@ -774,9 +774,10 @@ pub async fn check_key(
     .unwrap_or_default()
     .to_string();
   let key_host = host.clone();
+  let track_at = (!s.core_move.frozen()).then(now_ms);
   if s
     .db
-    .call(move |c| key_allowed(c, &key, &key_host, now_ms()))
+    .call(move |c| key_allowed(c, &key, &key_host, track_at))
     .await?
   {
     lockout::clear(LockScope::GateKey, &source);
@@ -868,16 +869,20 @@ mod tests {
   fn key_scope_and_last_use() {
     let c = key_db();
     assert!(
-      !key_allowed(&c, "wrong", "a.example.test", 100000).unwrap()
+      !key_allowed(&c, "wrong", "a.example.test", Some(100000))
+        .unwrap()
     );
     assert!(
-      !key_allowed(&c, "lab-key", "b.example.test", 100000).unwrap()
+      !key_allowed(&c, "lab-key", "b.example.test", Some(100000))
+        .unwrap()
     );
     assert!(
-      key_allowed(&c, "lab-key", "a.example.test", 100000).unwrap()
+      key_allowed(&c, "lab-key", "a.example.test", Some(100000))
+        .unwrap()
     );
     assert!(
-      key_allowed(&c, "lab-key", "a.example.test", 100001).unwrap()
+      key_allowed(&c, "lab-key", "a.example.test", Some(100001))
+        .unwrap()
     );
     let used: i64 = c
       .query_row("SELECT last_used_at FROM gate_keys", [], |r| {
@@ -886,7 +891,8 @@ mod tests {
       .unwrap();
     assert_eq!(used, 100000);
     assert!(
-      key_allowed(&c, "lab-key", "a.example.test", 160000).unwrap()
+      key_allowed(&c, "lab-key", "a.example.test", Some(160000))
+        .unwrap()
     );
     let used: i64 = c
       .query_row("SELECT last_used_at FROM gate_keys", [], |r| {
@@ -899,11 +905,13 @@ mod tests {
   fn key_revocation_is_immediate() {
     let c = key_db();
     assert!(
-      key_allowed(&c, "lab-key", "a.example.test", 100000).unwrap()
+      key_allowed(&c, "lab-key", "a.example.test", Some(100000))
+        .unwrap()
     );
     c.execute("DELETE FROM gate_keys", []).unwrap();
     assert!(
-      !key_allowed(&c, "lab-key", "a.example.test", 100001).unwrap()
+      !key_allowed(&c, "lab-key", "a.example.test", Some(100001))
+        .unwrap()
     );
   }
   #[test]

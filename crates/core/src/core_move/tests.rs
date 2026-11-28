@@ -41,7 +41,7 @@ async fn restarted_fence(
   let s = Arc::get_mut(&mut state).unwrap();
   s.db = db::Db::open(&path).unwrap();
   s.core_move =
-    CoreMove::load_fence_on_boot(&s.db, &s.locks, None, None)
+    CoreMove::load_fence_on_boot(&s.db, &s.locks, None, None, None)
       .await
       .unwrap();
   s.safe_mode.store(true, Ordering::Release);
@@ -178,4 +178,31 @@ async fn emergency_and_timeout_thaw_after_restart() {
   assert!(!state.core_move.frozen());
   assert!(!state.is_safe_mode());
   assert_eq!(audit_actors(&state).await, ["system"]);
+}
+
+#[tokio::test]
+async fn staged_target_restores_bundle_metadata_and_stays_frozen() {
+  let (dir, old) = restarted_fence(true).await;
+  drop(old);
+
+  let db = db::Db::open(&dir.path().join("core.db")).unwrap();
+  let locks = crate::locks::OpLocks::default();
+  let sha = "a".repeat(64);
+  let core_move = CoreMove::load_fence_on_boot(
+    &db,
+    &locks,
+    Some("move"),
+    Some(&format!("{sha}:1024")),
+    None,
+  )
+  .await
+  .unwrap();
+  assert!(core_move.frozen() && core_move.takeover);
+  let pending = db
+    .call(|c| Ok(crate::pending::load(c)?.core_move.unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(pending.status.phase, "staged");
+  assert_eq!(pending.bundle_sha256.as_deref(), Some(sha.as_str()));
+  assert_eq!(pending.bundle_size, Some(1024));
 }

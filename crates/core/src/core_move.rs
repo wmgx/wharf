@@ -116,6 +116,7 @@ impl CoreMove {
     db: &db::Db,
     locks: &crate::locks::OpLocks,
     takeover: Option<&str>,
+    takeover_bundle: Option<&str>,
     listen: Option<SocketAddr>,
   ) -> anyhow::Result<Self> {
     let persisted = db.call(|c| db::setting(c, FENCE)).await?;
@@ -130,7 +131,13 @@ impl CoreMove {
       .map(|_| locks.acquire(LockSpec::Global, "控制面搬迁"))
       .transpose()?;
     if persisted.is_some() {
-      db.call(|c| {
+      let restored = takeover
+        .zip(takeover_bundle)
+        .map(|(move_id, meta)| {
+          recovery::restored_bundle(move_id, meta)
+        })
+        .transpose()?;
+      db.call(move |c| {
         if db::setting(c, FENCE_EXPIRY)?.is_none() {
           let pending = crate::pending::load(c)?.core_move;
           let start =
@@ -140,6 +147,9 @@ impl CoreMove {
             FENCE_EXPIRY,
             Some(&start.saturating_add(FENCE_TTL_MS).to_string()),
           )?;
+        }
+        if let Some(restored) = restored {
+          recovery::record_restored(c, restored)?;
         }
         query_only(c, true)
       })
