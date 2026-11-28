@@ -226,6 +226,23 @@ fn wait_for_agents(
   )
 }
 
+async fn completion_receipt(
+  s: &AppState,
+  auth: &Auth,
+  peer: SocketAddr,
+  headers: &HeaderMap,
+  status: &CoreMoveStatus,
+) {
+  let source = crate::login::source(peer.ip(), headers);
+  crate::security_receipt::send(
+    s,
+    &auth.name,
+    &source,
+    format!("完成控制面搬迁 {} → {}", status.from, status.to),
+  )
+  .await;
+}
+
 fn busy() -> ApiError {
   ApiError::new(ErrorCode::Busy, "控制面正在搬迁（只读冻结中）")
     .suggest("wharf ops core unfreeze-move")
@@ -446,6 +463,17 @@ pub async fn freeze(
   let _operation = s.core_move.operation.lock().await;
   if s.core_move.frozen() || s.core_move.takeover {
     return Err(busy().into());
+  }
+  if s
+    .db
+    .call(|c| Ok(crate::pending::load(c)?.core_move.is_some()))
+    .await?
+  {
+    return Err(
+      ApiError::new(ErrorCode::Busy, "上一次控制面搬迁尚未收尾")
+        .suggest("wharf ops core move --resume")
+        .into(),
+    );
   }
   let to = req.plan.to.clone();
   let plan = make_plan(&s, req.plan).await?;

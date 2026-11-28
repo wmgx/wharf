@@ -1751,6 +1751,51 @@ mod tests {
   use super::*;
 
   #[tokio::test]
+  async fn core_move_fallback_restores_persisted_agent_url() {
+    use wharf_api_types::agent::SetCoreUrlJob;
+
+    let (dir, docker) = crate::docker::fake_docker("exit 1");
+    let old = "https://core.example.test";
+    crate::identity::Joined {
+      core_url: old.into(),
+      server: "s2".into(),
+      core_public_key: String::new(),
+      core_public_key_alt: None,
+    }
+    .save(dir.path())
+    .unwrap();
+    let ops = Ops::new(
+      docker.clone(),
+      Reporter::new(docker.clone(), None),
+      old.into(),
+      HostShell::prepare(docker, "s2".into()).await,
+      dir.path().into(),
+    );
+    ops
+      .handle(
+        AgentOp::SetCoreUrl(SetCoreUrlJob {
+          move_id: "a".repeat(32),
+          url: "http://127.0.0.1:7700".into(),
+          watchdog_secs: 90,
+          only_private: false,
+        }),
+        &Ctx::detached(),
+      )
+      .await
+      .unwrap();
+    let current = || {
+      crate::identity::Joined::load(dir.path())
+        .unwrap()
+        .unwrap()
+        .core_url
+    };
+    assert_eq!(current(), "http://127.0.0.1:7700");
+    assert!(ops.fallback_core_url().await.unwrap());
+    assert_eq!(current(), old);
+    assert!(!ops.fallback_core_url().await.unwrap());
+  }
+
+  #[tokio::test]
   async fn init_cmd_failure_restores_compose_and_keeps_old_container()
   {
     let (dir, docker) = crate::docker::fake_docker(

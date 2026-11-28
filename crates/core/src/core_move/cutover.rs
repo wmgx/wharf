@@ -561,6 +561,8 @@ pub struct FinishRequest {
 pub async fn finish(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  ConnectInfo(peer): ConnectInfo<SocketAddr>,
+  headers: HeaderMap,
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   Json(req): Json<FinishRequest>,
 ) -> ApiResult<CoreMoveStatus> {
@@ -632,6 +634,7 @@ pub async fn finish(
         tx.commit().map_err(db::sql_err)
       })
       .await?;
+    completion_receipt(&s, &auth, peer, &headers, &p.status).await;
   }
   Ok(Json(p.status))
 }

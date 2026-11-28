@@ -47,12 +47,20 @@ struct Watchdog {
   retired_inode: Option<String>,
   #[serde(default)]
   url_reverted: bool,
+  #[serde(default)]
+  recreate: Option<Recreate>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Gateway {
   config: String,
   hash: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Recreate {
+  container_id: String,
+  listen: std::net::SocketAddr,
 }
 
 fn invalid() -> ApiError {
@@ -255,15 +263,7 @@ impl Ops {
         }
       }
       CoreMoveAction::CleanupStage => {
-        let root = self.data_dir.join("core-move");
-        if root.exists() {
-          crate::dirfd::remove_tree_under(
-            &root,
-            Path::new(&job.move_id),
-            ctx,
-          )
-          .await?;
-        }
+        self.cleanup_move_stage(&job.move_id, ctx).await?;
       }
       CoreMoveAction::CheckOld { container_id } => {
         result.stopped = watch.old.as_deref() == Some(&container_id)
@@ -409,47 +409,70 @@ impl Ops {
             crate::upgrade::inspect(&self.docker, "wharf-core", ctx)
               .await?;
           if core["Config"]["Labels"]["wharf.core-move"]
-            == job.move_id
+            != job.move_id
           {
-            let id = core["Id"]
-              .as_str()
-              .filter(|id| valid_id(id, 64))
-              .ok_or_else(invalid)?;
-            // 精确限定到本次还原的容器。数据目录始终保留。
-            self.core_docker(&["rm", "-f", id], ctx).await?;
+            return Err(ApiError::new(
+              ErrorCode::Conflict,
+              "目标控制面容器的搬迁标识已变化",
+            ));
           }
+          let id = core["Id"]
+            .as_str()
+            .filter(|id| valid_id(id, 64))
+            .ok_or_else(invalid)?;
+          // 仅清理本次还原的容器和加密包。还原的数据目录留作取证或归档。
+          self.core_docker(&["rm", "-f", id], ctx).await?;
         }
+        self.cleanup_move_stage(&job.move_id, ctx).await?;
       }
       CoreMoveAction::RecreateNormal {
         container_id,
         listen,
       } => {
-        let actual =
+        let core =
           crate::upgrade::inspect(&self.docker, "wharf-core", ctx)
             .await?;
-        let id = actual["Id"].as_str().ok_or_else(invalid)?;
-        let core = self.core_container(id, ctx).await?;
-        if id != container_id && crate::upgrade::is_staged_core(&core)
-        {
-          return Err(invalid());
-        }
         if core["Config"]["Labels"]["wharf.core-move"] != job.move_id
         {
           return Err(invalid());
         }
-        if !crate::upgrade::is_staged_core(&core) {
-          return Ok(result);
+        if crate::upgrade::is_staged_core(&core) {
+          if core["Id"] != container_id {
+            return Err(invalid());
+          }
+          watch.recreate.get_or_insert(Recreate {
+            container_id,
+            listen,
+          });
+          save(&path, &watch)?;
+          return Err(ApiError::new(
+            ErrorCode::Busy,
+            "正在重建正常模式的控制面",
+          ));
         }
-        crate::upgrade::recreate_core_normal(
-          &self.docker,
-          &core,
-          listen,
-        )
-        .await?;
+        if watch.recreate.is_some() {
+          return Err(ApiError::new(
+            ErrorCode::Busy,
+            "正在确认新控制面的健康状态",
+          ));
+        }
       }
     }
     result.rolled_back = watch.rolled_back;
     Ok(result)
+  }
+
+  async fn cleanup_move_stage(
+    &self,
+    id: &str,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    crate::dirfd::remove_tree_under(
+      &self.data_dir.join("core-move"),
+      Path::new(id),
+      ctx,
+    )
+    .await
   }
 
   async fn write_move_gateway(
@@ -498,6 +521,7 @@ impl Ops {
     watch.next_url = None;
     watch.reload_at = None;
     watch.next_gateways.clear();
+    watch.recreate = None;
     watch.rolled_back = true;
     save(path, watch)
   }
@@ -659,10 +683,31 @@ impl Ops {
         let ctx = Ctx::detached();
         for entry in paths.flatten() {
           let path = entry.path();
-          if move_journal_id(&path).is_none() {
+          let Some(move_id) = move_journal_id(&path) else {
+            continue;
+          };
+          let Ok(mut watch) = load(&path) else { continue };
+          if let Some(recreate) = &watch.recreate {
+            match crate::upgrade::resume_core_recreate(
+              &ops.docker,
+              move_id,
+              &recreate.container_id,
+              recreate.listen,
+            )
+            .await
+            {
+              Ok(()) => {
+                watch.recreate = None;
+                if save(&path, &watch).is_err() {
+                  tracing::warn!("保存控制面重建结果失败");
+                }
+              }
+              Err(error) => {
+                tracing::warn!("恢复控制面重建失败：{:?}", error.code)
+              }
+            }
             continue;
           }
-          let Ok(mut watch) = load(&path) else { continue };
           let Some(at) = watch.deadline else { continue };
           if at <= unix_ms() {
             if let Err(error) =

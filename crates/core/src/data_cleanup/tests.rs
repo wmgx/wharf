@@ -700,26 +700,28 @@ async fn retired_core_requires_expiry_and_explicit_cleanup_confirmation()
     })
     .await
     .unwrap();
-  let listing = list(
-    &state,
-    &Filters::default(),
-    false,
-    &CancellationToken::new(),
-  )
-  .await
-  .unwrap();
-  let mut retired = listing
+  let candidate = || async {
+    list(
+      &state,
+      &Filters::default(),
+      false,
+      &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
     .items
     .into_iter()
     .find(|c| c.item.kind == CoreMoveRetired)
-    .unwrap();
-  assert!(retired.item.blocked);
+    .unwrap()
+  };
+  assert!(candidate().await.item.blocked);
+  seed(&state, "UPDATE settings SET value = json_set(value, '$.expires_at', 1) WHERE key = 'core_move.retired.s2'").await;
+  let retired = candidate().await;
+  assert!(retired.item.expired && !retired.item.blocked);
   let request = DataCleanupExecRequest {
     all: true,
     ..Default::default()
   };
-  retired.item.expired = true;
-  retired.item.blocked = false;
   assert_eq!(
     confirm(&request, &[retired]).unwrap_err().code,
     ErrorCode::ConfirmRequired

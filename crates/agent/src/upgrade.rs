@@ -497,7 +497,72 @@ pub(crate) fn is_staged_core(core: &Value) -> bool {
     .any(|env| env.starts_with("WHARF_CORE_MOVE_TAKEOVER="))
 }
 
-pub(crate) async fn recreate_core_normal(
+pub(crate) async fn resume_core_recreate(
+  docker: &Docker,
+  move_id: &str,
+  id: &str,
+  listen: std::net::SocketAddr,
+) -> Result<(), ApiError> {
+  let ctx = Ctx::detached();
+  let backup = format!("wharf-core-staged-{move_id}");
+  let owned = |core: &Value| {
+    core["Config"]["Labels"]["wharf.core-move"] == move_id
+  };
+  if let Ok(core) = inspect(docker, "wharf-core", &ctx).await {
+    if !owned(&core) {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "控制面容器已变化",
+      ));
+    }
+    if is_staged_core(&core) {
+      if core["Id"] != id {
+        return Err(ApiError::new(
+          ErrorCode::Conflict,
+          "待重建控制面的 ID 已变化",
+        ));
+      }
+      return recreate_core_normal(docker, &core, listen).await;
+    }
+    let started = core["State"]["Running"] == true
+      || docker_ok(&ctx, &["start", "wharf-core"]).await;
+    if started
+      && crate::core_move::wait_healthy(listen, &ctx).await.is_ok()
+    {
+      if let Ok(old) = inspect(docker, &backup, &ctx).await
+        && old["Id"] == id
+        && owned(&old)
+      {
+        docker_ok(&ctx, &["rm", id]).await;
+      }
+      return Ok(());
+    }
+    let old = inspect(docker, &backup, &ctx).await?;
+    if old["Id"] != id
+      || !owned(&old)
+      || !docker_ok(&ctx, &["rm", "-f", "wharf-core"]).await
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "无法确认留底控制面容器",
+      ));
+    }
+  }
+  let old = inspect(docker, &backup, &ctx).await?;
+  if old["Id"] != id
+    || !owned(&old)
+    || !docker_ok(&ctx, &["rename", id, "wharf-core"]).await
+  {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "无法恢复留底控制面容器",
+    ));
+  }
+  let old = inspect(docker, id, &ctx).await?;
+  recreate_core_normal(docker, &old, listen).await
+}
+
+async fn recreate_core_normal(
   docker: &Docker,
   core: &Value,
   listen: std::net::SocketAddr,
@@ -530,7 +595,9 @@ pub(crate) async fn recreate_core_normal(
     return Err(error());
   }
   let replacement = async {
-    if !docker_ok(&ctx, &["stop", "-t", "10", id]).await {
+    if core["State"]["Running"] == true
+      && !docker_ok(&ctx, &["stop", "-t", "10", id]).await
+    {
       return Err(error());
     }
     let mut create = docker
