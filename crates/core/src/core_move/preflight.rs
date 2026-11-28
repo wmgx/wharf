@@ -219,7 +219,12 @@ pub(super) async fn make_plan(
   let poor_link = links.iter().any(|link| {
     link.loss >= 20.0 || link.ms.is_some_and(|ms| ms >= 500.0)
   });
-  if poor_link || transfer == "core-http" {
+  let relayed =
+    crate::tailnet_probe::relays(&snap).iter().any(|relay| {
+      (relay.from == from && relay.to == req.to)
+        || (relay.from == req.to && relay.to == from)
+    });
+  if poor_link || relayed || transfer == "core-http" {
     warnings.push(
       "搬迁链路可能较慢，建议先检查两机直连，必要时延长传输超时"
         .into(),

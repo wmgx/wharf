@@ -98,6 +98,34 @@ fn old_hello_has_no_host_shell_capability() {
 }
 
 #[test]
+fn core_move_m1_does_not_advertise_full_capability() {
+  let mut hello = serde_json::json!({
+    "type": "hello",
+    "server": "s1",
+    "public_key": "k",
+    "signature": "s",
+    "nonce": "n",
+    "version": "0.1.0",
+    "protocol": PROTOCOL,
+    "core_move_v1": true
+  });
+  let before: AgentMsg =
+    serde_json::from_value(hello.clone()).unwrap();
+  assert!(matches!(
+    before,
+    AgentMsg::Hello {
+      core_move_m1: false,
+      ..
+    }
+  ));
+  hello["core_move_m1"] = true.into();
+  let current: AgentMsg = serde_json::from_value(hello).unwrap();
+  let wire = serde_json::to_value(current).unwrap();
+  assert_eq!(wire["core_move_m1"], true);
+  assert!(wire.get("core_move_v1").is_none());
+}
+
+#[test]
 fn old_core_ignores_new_hello_capability() {
   #[allow(dead_code)]
   #[derive(serde::Deserialize)]

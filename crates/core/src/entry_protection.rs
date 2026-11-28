@@ -229,6 +229,9 @@ mod tests {
       "not expression `{http.request.uri}.matches('^(/api/tunnel|"
     ));
     assert!(out.contains(")([?].*)?$')`"));
+    assert!(out.contains(
+      "/agent/(ws|join|acme-dns/update|uploads/[0-9a-f]{64})"
+    ));
     assert!(!out.contains("/api/session"));
     assert!(!out.contains("/api/tunnel.*"));
   }

@@ -152,10 +152,10 @@ pub fn spawn(state: Arc<AppState>) {
     };
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
-        if let Err(e) = round(&state, &client).await {
-          tracing::warn!("到期检查失败：{}", e.message);
-        }
+      if let Some(_write) = state.core_move.background_write().await
+        && let Err(e) = round(&state, &client).await
+      {
+        tracing::warn!("到期检查失败：{}", e.message);
       }
       tokio::time::sleep(Duration::from_secs(3600)).await;
     }

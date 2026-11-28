@@ -293,14 +293,20 @@ pub async fn status(
   let mut pending = s
     .db
     .call(|c| {
-      if let Some(pending) = crate::pending::load(c)?.core_move {
-        return Ok(Some(pending.status));
-      }
-      Ok(db::setting(c, FENCE)?.map(|move_id| CoreMoveStatus {
-        move_id,
-        phase: "freezing".into(),
-        ..Default::default()
-      }))
+      let Some(move_id) = db::setting(c, FENCE)? else {
+        return Ok(None);
+      };
+      let pending = crate::pending::load(c)?
+        .core_move
+        .filter(|pending| pending.status.move_id == move_id);
+      Ok(Some(pending.map_or_else(
+        || CoreMoveStatus {
+          move_id,
+          phase: "freezing".into(),
+          ..Default::default()
+        },
+        |pending| pending.status,
+      )))
     })
     .await?;
   if let Some(pending) = &mut pending {

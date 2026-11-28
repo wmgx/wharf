@@ -21,7 +21,6 @@ use wharf_api_types::{
 
 use crate::{dirfd::DirFd, docker::Docker, exec::Ctx};
 
-const DATA_DIR: &str = "/var/lib/wharf-core";
 const QUICK: Duration = Duration::from_secs(15);
 const STALL: Duration = Duration::from_secs(60);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(900);
