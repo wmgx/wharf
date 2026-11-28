@@ -12,7 +12,7 @@ s2="$prefix-s2"
 registry="$prefix-registry"
 core_data=/var/lib/wharf-core
 agent_data=/var/lib/wharf
-caddyfile=/srv/wharf-gw-edge/conf/Caddyfile
+caddyfile="$agent_data/projects/wharf-gw-edge/conf/Caddyfile"
 app_url=https://app.localhost
 jobs=()
 
@@ -110,7 +110,18 @@ online() {
   wharf server show "${1:?}" --json 2>/dev/null | jq -e .online >/dev/null
 }
 both_online() { online s1 && online s2; }
-plan_empty() { wharf plan --json | jq -e '.items | length == 0' >/dev/null; }
+plan_empty() {
+  local plan
+  plan=$(wharf plan --json)
+  if ! jq -e '.items | length == 0' <<< "$plan" >/dev/null; then
+    jq -c '[.items[] | {address, layer, action, reason}]' <<< "$plan"
+    fail "plan 有差异"
+  fi
+}
+core_on() {
+  wharf ops core addresses --json | jq -e --arg server "$1" '.server == $server' >/dev/null ||
+    fail "控制面所在服务器不是 $1"
+}
 exit_code() {
   local expected=$1 actual=0
   shift
@@ -136,16 +147,17 @@ done
 inner "$s1" exec wharf-core cat "$core_data/setup.code" > "$fixture/setup"
 jq -n --rawfile password "$fixture/password" --rawfile code "$fixture/setup" \
   '{username:"lab", password:($password|rtrimstr("\n")), code:($code|rtrimstr("\n"))}' |
-  http -f -c "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
+  http -f --max-time 30 -c "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
     --data-binary @- "$source_url/api/setup" >/dev/null
 bootstrap_post() {
-  http -f -b "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
+  http -f --max-time 30 -b "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
     --data-binary @- "$source_url/api/$1"
 }
-run_id=$(jq -n --arg s1 "$ip1" --arg s2 "$ip2" \
+network_plan=$(jq -n --arg s1 "$ip1" --arg s2 "$ip2" \
   '{changes: ({s1:$s1,s2:$s2} | to_entries | map({op:"update_server", name:.key,
      settings:{network_mode:"lan", private_addr:{ip:.value,network:"lan"}}}))}' |
-  bootstrap_post plan | jq '{plan_id, confirm:(.needs_confirm // [])}' |
+  bootstrap_post plan)
+run_id=$(jq '{plan_id, confirm:(.needs_confirm // [])}' <<< "$network_plan" |
   bootstrap_post apply | jq -er .run_id)
 wharf run wait "$run_id" >/dev/null
 
@@ -174,14 +186,14 @@ fi
 
 jq -n --rawfile password "$fixture/password" \
   '{username:"lab", password:($password|rtrimstr("\n"))}' |
-  https -f -c "$fixture/cookies" -H "Origin: $public_url" -H 'Content-Type: application/json' \
+  https -f --max-time 30 -c "$fixture/cookies" -H "Origin: $public_url" -H 'Content-Type: application/json' \
     --data-binary @- "$public_url/api/login" >/dev/null
 https -f -L -b "$fixture/cookies" -c "$fixture/cookies" -G \
   --data-urlencode "rd=$app_url/" "$public_url/gate/login" | grep '^Hostname:' >/dev/null
 grep -Eq 'wharf_gate[[:space:]]' "$fixture/cookies"
 if [[ $scenario != force-fence ]]; then
   echo "初始化 s2 上的控制面备份"
-  wharf data backup core --to s2 < "$fixture/password" >/dev/null
+  wharf data backup core --to s2 < "$fixture/password"
 fi
 plan_empty
 
@@ -213,7 +225,7 @@ if [[ $scenario == force-fence ]]; then
   wharf "${move[@]}" "${apply[@]}" --force-fence --json > "$fixture/move.json"
   wait "$fence"
   jq -e '.phase == "done" and any(.warnings[]; contains("持久围栏"))' "$fixture/move.json" >/dev/null
-  wharf ops core addresses --json | jq -e '.server == "s2"' >/dev/null
+  core_on s2
   [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-core) == false ]]
   printf 'ok\n' | wharf secret set FORCE_FENCE_COMMITTED >/dev/null
   passed "M2 / force-fence" "$begin"
@@ -283,23 +295,23 @@ docker exec "$s2" cat "$agent_data/core-move-$move_id.json" |
 [[ $(wc -l < "$probe") -ge 10 ]]
 [[ $(grep -vc '^200$' "$probe" || true) == 0 ]] || fail "持续业务探测有非 200 响应"
 printf '业务探测 %s 次，非 200 为 0\n' "$(wc -l < "$probe")"
-wait_for 45 both_online
-wharf ops core addresses --json | jq -e '.server == "s2"' >/dev/null
-plan_empty
-[[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]]
-[[ $(wharf data backup core --json | jq -er .to) == s1 ]]
-wharf data backup core --verify-password < "$fixture/password" >/dev/null
-wharf upgrade >/dev/null
-passed "E1 / $via" "$begin"
-
 if [[ $scenario == core-http ]]; then
   wharf secret show BEFORE_FREEZE --json | jq -e '.name == "BEFORE_FREEZE"' >/dev/null
   exit_code 1 wharf secret show DURING_FREEZE
   passed E2 "$frozen"
   awk 'NR == 1 {first = $1; next} $1 > 0 {resumed = 1} END {exit !(NR >= 2 && first == 0 && resumed)}' "$fixture/offsets"
   passed E3 "$begin"
-  exit 0
 fi
+wait_for 45 both_online
+core_on s2
+plan_empty
+[[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]] || fail "目标控制面内存上限不符"
+wharf data backup core --json | jq -e '.to == "s1"' >/dev/null || fail "控制面备份未移到 s1"
+wharf data backup core --verify-password < "$fixture/password"
+wharf upgrade
+passed "E1 / $via" "$begin"
+
+[[ $scenario != core-http ]] || exit 0
 
 begin=$SECONDS
 id=$(wharf data cleanup --server s1 --json | jq -er \
@@ -313,7 +325,7 @@ passed E4 "$begin"
 begin=$SECONDS
 wharf ops core move --rollback --confirm core-move/rollback --json | jq -e '.phase == "unfrozen"' >/dev/null
 wait_for 30 both_online
-wharf ops core addresses --json | jq -e '.server == "s1"' >/dev/null
+core_on s1
 plan_empty
 [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-core) == true ]]
 (( SECONDS - begin <= 60 )) || fail "手动回退超过 60 秒"

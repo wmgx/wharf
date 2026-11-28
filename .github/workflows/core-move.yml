@@ -12,14 +12,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  dind:
-    name: DinD / ${{ matrix.scenario }}
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [direct, core-http, watchdog, force-fence]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - id: build
@@ -44,5 +39,28 @@ jobs:
           tags: wharf-agent:move-test
           build-args: WHARF_BUILD=${{ steps.build.outputs.id }}
           cache-from: type=gha,scope=core-move
+      - run: docker save wharf-core:move-test wharf-agent:move-test | gzip -1 > "$RUNNER_TEMP/wharf-images.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wharf-images
+          path: ${{ runner.temp }}/wharf-images.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  dind:
+    name: DinD / ${{ matrix.scenario }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [direct, core-http, watchdog, force-fence]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wharf-images
+          path: ${{ runner.temp }}
+      - run: docker load -i "$RUNNER_TEMP/wharf-images.tar.gz"
       - run: scripts/e2e-core-move.sh "${{ matrix.scenario }}"
-        timeout-minutes: 18
