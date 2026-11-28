@@ -104,7 +104,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     }
     if matches!(
       command.as_str(),
-      "data push" | "data cleanup" | "import"
+      "data push" | "data cleanup" | "import" | "core move"
     ) || cmd
       .get_arguments()
       .any(|a| a.get_long() == Some("dry-run"))
@@ -114,12 +114,21 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     if cmd.get_arguments().any(|a| a.get_long() == Some("apply")) {
       entry["apply_perms"] = match command.as_str() {
         "data cleanup" => json!(["apply", "confirm"]),
+        "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
         "service env sync" => json!(["plan", "apply"]),
         _ => json!(["apply"]),
       };
     }
     match command.as_str() {
+      "core move" => {
+        entry["flag_variants"] = json!({
+          "--apply": {"returns":"core_move_status"},
+          "--resume": {"perms":["admin","host","confirm"],"returns":"core_move_status"},
+          "--rollback": {"perms":["admin","host","confirm"],"returns":"core_move_status"},
+          "--status": {"effect":"read","perms":["admin","host"],"returns":"core_move_status"}
+        });
+      }
       "service repair" => {
         entry["flag_variants"] = json!({
           "--status": {"effect": "read", "perms": ["read"], "returns": "service-repair"},
@@ -349,6 +358,7 @@ fn effect(
     return (effect, &["host"]);
   }
   match command {
+    "core move" => return ("plan", &["admin", "host"]),
     "data pull" => return ("read", &["read"]),
     "data push" => return ("direct", &["read"]),
     "service adopt-data" => {
@@ -528,6 +538,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "backup set" => "backup_policy",
     "backup unlock" => "backup_unlock",
     "core resume" => "core_safe_mode",
+    "core move" => "core_move_plan",
     "service history" => "deployment",
     "edge list" | "edge show" => "edge",
     "account list" => "account",

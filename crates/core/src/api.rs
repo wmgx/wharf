@@ -179,6 +179,14 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::core_move::export_bundle),
     )
     .route("/api/core/move/stage", post(crate::core_move::stage))
+    .route("/api/core/move/session", post(crate::core_move::session))
+    .route("/api/core/move/cutover", post(crate::core_move::cutover))
+    .route("/api/core/move/commit", post(crate::core_move::commit))
+    .route("/api/core/move/finish", post(crate::core_move::finish))
+    .route(
+      "/api/core/move/rollback",
+      post(crate::core_move::rollback),
+    )
     .route(
       "/api/core/snapshots",
       get(crate::db_snapshot::list_api)

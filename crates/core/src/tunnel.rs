@@ -43,6 +43,30 @@ pub(crate) fn ready<'a>(
   })
 }
 
+pub(crate) async fn switch_existing_rules(
+  snap: &Snapshot,
+  gateway: &str,
+  render: &snapshot::GatewayRender,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  let row = ready(snap, gateway, &snap.world.gateways[gateway].spec)
+    .ok_or_else(|| {
+      ApiError::invalid("控制面隧道尚未部署，请先应用网关计划")
+    })?;
+  let provider =
+    snapshot::tunnel_provider(account(snap, &row.account)?)?;
+  let tunnel = TunnelRef {
+    scope: row.scope.clone(),
+    id: row.tunnel_id.clone(),
+  };
+  call(
+    cancel,
+    "切换控制面隧道入口规则",
+    provider.put_rules(&tunnel, &render.tunnel_rules()),
+  )
+  .await
+}
+
 fn account<'a>(
   snap: &'a Snapshot,
   name: &str,

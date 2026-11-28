@@ -106,7 +106,7 @@ struct Conn {
   data_ops: bool,
   safe_backup: bool,
   backup_move: bool,
-  core_move_m1: bool,
+  core_move_v1: bool,
   backup_v2: bool,
   build_v2: bool,
   deploy_v2: bool,
@@ -136,7 +136,7 @@ fn check_data_cleanup(
 
 impl Conn {
   fn require_core_move(&self, server: &str) -> Result<(), ApiError> {
-    if self.upgrade_only || !self.core_move_m1 {
+    if self.upgrade_only || !self.core_move_v1 {
       return Err(
         ApiError::new(
           ErrorCode::Conflict,
@@ -1230,7 +1230,10 @@ impl Hub {
         | AgentOp::CoreMovePrepare(_)
         | AgentOp::CoreMoveFetch(_)
         | AgentOp::CoreMoveStage(_)
-    ) || matches!(&op, AgentOp::SyncServe(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
+        | AgentOp::SetCoreUrl(_)
+        | AgentOp::CoreMoveControl(_)
+    ) || matches!(&op, AgentOp::CleanupDelete(job) if job.kind == wharf_api_types::agent::CleanupKind::CoreMoveRetired)
+      || matches!(&op, AgentOp::SyncServe(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
       || matches!(&op, AgentOp::SyncPush(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
     {
       conn.require_core_move(server)?;
@@ -1868,7 +1871,8 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
-    core_move_m1,
+    core_move_m1: _,
+    core_move_v1,
     backup_v2,
     build_v2,
     deploy_v2,
@@ -2064,7 +2068,7 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
-    core_move_m1,
+    core_move_v1,
     backup_v2,
     build_v2,
     deploy_v2,

@@ -23,6 +23,7 @@ use crate::{
   report::Reporter,
 };
 
+mod core_move;
 mod gateway;
 mod gateway_probe;
 mod host_binds;
@@ -39,13 +40,14 @@ pub struct Ops {
   pub docker: Docker,
   pub reporter: Reporter,
   /// 控制面地址：构建时从这里下载上传的代码包。
-  pub core_url: String,
+  core_url: std::sync::RwLock<String>,
   pub host_shell: HostShell,
   /// 数据目录：打包宿主机目录时的临时文件放在它下面的 `tmp/`。
   pub data_dir: std::path::PathBuf,
   locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   extracts: crate::restic::ExtractStore,
   core_move: tokio::sync::Mutex<()>,
+  pub(crate) move_reconnect: tokio::sync::Notify,
   restic_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
@@ -63,8 +65,9 @@ impl Ops {
     Self {
       docker,
       reporter,
-      core_url,
+      core_url: core_url.into(),
       core_move: Default::default(),
+      move_reconnect: Default::default(),
       host_shell,
       extracts: crate::restic::ExtractStore::new(&data_dir),
       data_dir,
@@ -72,6 +75,19 @@ impl Ops {
       restic_locks: Default::default(),
     }
   }
+  pub(crate) fn update_core_url(&self, url: &str) {
+    *self.core_url.write().unwrap_or_else(|e| e.into_inner()) =
+      url.into();
+  }
+
+  fn core_url(&self) -> String {
+    self
+      .core_url
+      .read()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
   fn lock_for(&self, project: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut locks =
       self.locks.lock().unwrap_or_else(|p| p.into_inner());
@@ -147,6 +163,13 @@ impl Ops {
       AgentOp::ProbeCoreHost(probe) => to_value(
         crate::core_probe::run(&self.docker, &probe, ctx).await?,
       ),
+      AgentOp::SetCoreUrl(job) => {
+        self.set_core_url(job, ctx).await?;
+        Ok(Value::Null)
+      }
+      AgentOp::CoreMoveControl(job) => {
+        to_value(self.control_core_move(job, ctx).await?)
+      }
       AgentOp::CoreMoveCheck(job) => to_value(
         crate::core_move::check(&self.docker, job, ctx).await?,
       ),
@@ -158,7 +181,7 @@ impl Ops {
         to_value(
           crate::core_move::fetch(
             &self.data_dir,
-            &self.core_url,
+            &self.core_url(),
             job,
             ctx,
           )
@@ -419,7 +442,23 @@ impl Ops {
         )
       }
       AgentOp::CleanupScan(req) => {
-        to_value(crate::cleanup::scan(&self.docker, req, ctx).await?)
+        let retired = req.retired_core_move.clone();
+        let sizes = req.compute_sizes;
+        let mut scan =
+          crate::cleanup::scan(&self.docker, req, ctx).await?;
+        if let Some(move_id) = retired {
+          match self.scan_retired_core(&move_id, sizes, ctx).await {
+            Ok(stat) => {
+              scan
+                .path_stats
+                .insert("/var/lib/wharf-core".into(), stat);
+            }
+            Err(_) => {
+              scan.warnings.push("无法扫描旧控制面数据目录".into())
+            }
+          }
+        }
+        to_value(scan)
       }
       AgentOp::CleanupDelete(req) => {
         to_value(crate::cleanup::delete(self, req, ctx).await?)
@@ -565,7 +604,7 @@ impl Ops {
         }
         let lock = self.lock_for(&job.service);
         let _guard = lock.lock().await;
-        crate::build::run(&self.docker, &self.core_url, &job, ctx)
+        crate::build::run(&self.docker, &self.core_url(), &job, ctx)
           .await
       }
       AgentOp::Probe { targets } => {
@@ -621,7 +660,7 @@ impl Ops {
       AgentOp::EdgeBuild(job) => {
         let lock = self.lock_for(&format!("edge/{}", job.app));
         let _guard = lock.lock().await;
-        crate::edge::run(&self.docker, &self.core_url, &job, ctx)
+        crate::edge::run(&self.docker, &self.core_url(), &job, ctx)
           .await
       }
       AgentOp::Upgrade(job) => to_value(
@@ -706,7 +745,7 @@ impl Ops {
         crate::host_dir::pack(
           &self.docker,
           &self.data_dir,
-          &self.core_url,
+          &self.core_url(),
           &job,
           ctx,
         )
@@ -730,7 +769,7 @@ impl Ops {
       AgentOp::Egress(cfg) => {
         crate::egress::apply(
           self.data_dir.clone(),
-          &self.core_url,
+          &self.core_url(),
           cfg,
         )
         .await?;
@@ -1726,6 +1765,51 @@ fn has_previous(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn core_move_fallback_restores_persisted_agent_url() {
+    use wharf_api_types::agent::SetCoreUrlJob;
+
+    let (dir, docker) = crate::docker::fake_docker("exit 1");
+    let old = "https://core.example.test";
+    crate::identity::Joined {
+      core_url: old.into(),
+      server: "s2".into(),
+      core_public_key: String::new(),
+      core_public_key_alt: None,
+    }
+    .save(dir.path())
+    .unwrap();
+    let ops = Ops::new(
+      docker.clone(),
+      Reporter::new(docker.clone(), None),
+      old.into(),
+      HostShell::prepare(docker, "s2".into()).await,
+      dir.path().into(),
+    );
+    ops
+      .handle(
+        AgentOp::SetCoreUrl(SetCoreUrlJob {
+          move_id: "a".repeat(32),
+          url: "http://127.0.0.1:7700".into(),
+          watchdog_secs: 90,
+          only_private: false,
+        }),
+        &Ctx::detached(),
+      )
+      .await
+      .unwrap();
+    let current = || {
+      crate::identity::Joined::load(dir.path())
+        .unwrap()
+        .unwrap()
+        .core_url
+    };
+    assert_eq!(current(), "http://127.0.0.1:7700");
+    assert!(ops.fallback_core_url().await.unwrap());
+    assert_eq!(current(), old);
+    assert!(!ops.fallback_core_url().await.unwrap());
+  }
 
   #[tokio::test]
   async fn init_cmd_failure_restores_compose_and_keeps_old_container()

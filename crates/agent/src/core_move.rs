@@ -77,7 +77,7 @@ fn conflict(message: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, message)
 }
 
-async fn container_exists(
+pub(crate) async fn container_exists(
   docker: &Docker,
   ctx: &Ctx,
 ) -> Result<bool, ApiError> {
@@ -586,6 +586,7 @@ async fn check_restore_dir(
       "--log-driver",
       "none",
       "--pull=never",
+      "--label=wharf.system=core",
       "--name",
       &name,
       "--entrypoint",
@@ -704,19 +705,31 @@ pub async fn stage(
     let existing =
       crate::upgrade::inspect(docker, "wharf-core", ctx).await?;
     if existing["Config"]["Labels"]["wharf.core-move"]
-      == job.move_id.as_str()
-      && existing["Image"] == job.image_id.as_str()
-      && existing["Config"]["Image"] == job.image.as_str()
-      && existing["State"]["Running"] == true
-      && let Some(id) =
-        existing["Id"].as_str().filter(|id| hex_id(id, 64))
+      != job.move_id.as_str()
+      || existing["Image"] != job.image_id.as_str()
+      || existing["Config"]["Image"] != job.image.as_str()
+      || !crate::upgrade::is_staged_core(&existing)
     {
-      wait_healthy(job.listen, ctx).await?;
-      return Ok(CoreMoveStageResult {
-        container_id: id.into(),
-      });
+      return Err(conflict("目标机已经有 wharf-core 容器"));
     }
-    return Err(conflict("目标机已经有 wharf-core 容器"));
+    let id = existing["Id"]
+      .as_str()
+      .filter(|id| hex_id(id, 64))
+      .ok_or_else(|| conflict("目标控制面容器 ID 无效"))?;
+    if existing["State"]["Running"] != true {
+      // 已验证是本次搬迁的暂存容器，复用它已还原的库。
+      docker
+        .cmd()
+        .args(["start", id])
+        .timeout(Duration::from_secs(20))
+        .run(ctx)
+        .await?
+        .check("重启暂存控制面")?;
+    }
+    wait_healthy(job.listen, ctx).await?;
+    return Ok(CoreMoveStageResult {
+      container_id: id.into(),
+    });
   }
   let marker = dir.fd_path().join("restored.sha256");
   let already_restored = fs::read_to_string(&marker)
@@ -796,6 +809,7 @@ async fn start_staged(
       "--network",
       "host",
       "--pull=never",
+      "--label=wharf.system=core",
       "--restart",
       "unless-stopped",
       "-v",
@@ -869,7 +883,7 @@ async fn start_staged(
   Err(ready)
 }
 
-async fn wait_healthy(
+pub(crate) async fn wait_healthy(
   listen: SocketAddr,
   ctx: &Ctx,
 ) -> Result<(), ApiError> {

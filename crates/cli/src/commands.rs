@@ -622,6 +622,9 @@ async fn dispatch_command(
     }
     Command::SelfUpdate => crate::selfcmd::self_update(c, j).await,
     Command::Whoami => crate::selfcmd::whoami(c, j).await,
+    Command::Core(crate::CoreCmd::Move(args)) => {
+      crate::core_move::run(c, *args, j).await
+    }
     Command::Core(crate::CoreCmd::Resume) => {
       let v: wharf_api_types::view::CoreSafeModeView =
         c.post("/api/core/resume", &json!({})).await?;

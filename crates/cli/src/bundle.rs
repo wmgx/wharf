@@ -23,7 +23,7 @@ pub struct Passphrase {
 }
 
 impl Passphrase {
-  fn read(&self, confirm: bool) -> CliResult<String> {
+  pub(crate) fn read(&self, confirm: bool) -> CliResult<String> {
     let value = if let Some(path) = &self.passphrase_file {
       let mut text = read(path, 64 * 1024)?;
       if text.ends_with('\n') {
