@@ -716,18 +716,20 @@ pub async fn stage(
       .as_str()
       .filter(|id| hex_id(id, 64))
       .ok_or_else(|| conflict("目标控制面容器 ID 无效"))?;
-    if existing["State"]["Running"] == true {
-      wait_healthy(job.listen, ctx).await?;
-      return Ok(CoreMoveStageResult {
-        container_id: id.into(),
-      });
+    if existing["State"]["Running"] != true {
+      // 已验证是本次搬迁的暂存容器，复用它已还原的库。
+      docker
+        .cmd()
+        .args(["start", id])
+        .timeout(Duration::from_secs(20))
+        .run(ctx)
+        .await?
+        .check("重启暂存控制面")?;
     }
-    docker
-      .cmd()
-      .args(["rm", id])
-      .run(ctx)
-      .await?
-      .check("移除已停止的暂存容器")?;
+    wait_healthy(job.listen, ctx).await?;
+    return Ok(CoreMoveStageResult {
+      container_id: id.into(),
+    });
   }
   let marker = dir.fd_path().join("restored.sha256");
   let already_restored = fs::read_to_string(&marker)
