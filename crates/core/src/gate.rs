@@ -157,9 +157,13 @@ pub fn is_core_host(
   net: &crate::render::Net,
   host: &str,
 ) -> bool {
-  RENDER.get().is_some_and(|(_, port, _, _)| {
+  let port = net
+    .core_listener
+    .map(|(port, _)| port)
+    .or_else(|| RENDER.get().map(|(_, port, _, _)| *port));
+  port.is_some_and(|port| {
     world.routes.get(host).is_some_and(|route| {
-      crate::join::is_core_route(world, net, &route.spec, *port)
+      crate::join::is_core_route(world, net, &route.spec, port)
     })
   })
 }

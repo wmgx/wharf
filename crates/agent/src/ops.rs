@@ -47,6 +47,7 @@ pub struct Ops {
   locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   extracts: crate::restic::ExtractStore,
   core_move: tokio::sync::Mutex<()>,
+  pub(crate) move_reconnect: tokio::sync::Notify,
   restic_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
@@ -66,6 +67,7 @@ impl Ops {
       reporter,
       core_url: core_url.into(),
       core_move: Default::default(),
+      move_reconnect: Default::default(),
       host_shell,
       extracts: crate::restic::ExtractStore::new(&data_dir),
       data_dir,

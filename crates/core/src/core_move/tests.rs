@@ -138,7 +138,9 @@ async fn emergency_and_timeout_thaw_after_restart() {
       State(state.clone()),
       Auth {
         name: "administrator".into(),
-        perms: [Perm::Admin, Perm::Host].into_iter().collect(),
+        perms: [Perm::Admin, Perm::Host, Perm::Confirm]
+          .into_iter()
+          .collect(),
         expires_at: None,
         allowed_from: vec![],
         services: None,

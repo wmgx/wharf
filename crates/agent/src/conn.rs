@@ -70,6 +70,7 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
   ops.spawn_core_move_watchdog();
   let mut backoff = 1u64;
   let mut auth_failures = 0;
+  let mut address_failures = 0u8;
   let cursors = crate::log_watches::CursorStore::load(&ops.data_dir);
   tokio::spawn({
     let cursors = cursors.clone();
@@ -114,15 +115,31 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
       Ok(true) => {
         backoff = 1;
         auth_failures = 0;
+        address_failures = 0;
         continue;
       }
       Ok(false) => {
         tracing::warn!("与控制面的连接断开");
         backoff = 1;
         auth_failures = 0;
+        address_failures = 0;
       }
       Err(e) => {
         tracing::warn!("连接控制面失败：{e:#}");
+        address_failures = address_failures.saturating_add(1);
+        if address_failures >= 3 {
+          address_failures = 0;
+          match ops.fallback_core_url().await {
+            Ok(true) => {
+              backoff = 1;
+              continue;
+            }
+            Ok(false) => {}
+            Err(error) => {
+              tracing::warn!("恢复旧控制面地址失败：{:?}", error.code)
+            }
+          }
+        }
         if e.is::<AuthenticationFailed>() {
           match handle_auth_failure(&ops.data_dir, &mut auth_failures)
           {
@@ -520,9 +537,8 @@ async fn session(
   let inputs: Arc<Mutex<HashMap<u64, mpsc::Sender<TerminalInput>>>> =
     Default::default();
   let address_changed = async {
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
-      tick.tick().await;
+      ops.move_reconnect.notified().await;
       if Joined::load(&ops.data_dir)
         .ok()
         .flatten()
@@ -651,6 +667,10 @@ async fn session(
           crate::outbound::ProgressLog::new(progress_tx.clone(), id)
         });
         let session = session_cancel.clone();
+        let change_address = matches!(&op, AgentOp::SetCoreUrl(_))
+          .then(|| {
+            (joined.core_url.clone(), reconnect_after.clone())
+          });
         tokio::spawn(async move {
           let progress = if let Some(log) = &log {
             Some(log.callback())
@@ -734,6 +754,15 @@ async fn session(
             }
           }
           running.lock().await.remove(&id);
+          if let Some((previous, reconnect)) = change_address
+            && result.is_ok()
+            && Joined::load(&ops.data_dir)
+              .ok()
+              .flatten()
+              .is_some_and(|j| j.core_url != previous)
+          {
+            reconnect.store(id, Ordering::Release);
+          }
           let _ = tx.send(AgentMsg::Response { id, result }).await;
         });
       }

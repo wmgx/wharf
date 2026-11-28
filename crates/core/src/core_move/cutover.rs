@@ -438,6 +438,7 @@ async fn commit_inner(
       ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
     );
   }
+  p.status.warnings = wait_for_agents(s, &p)?;
   let snapshot = crate::snapshot::load(&s.db).await?;
   let required: std::collections::BTreeSet<_> = snapshot
     .world

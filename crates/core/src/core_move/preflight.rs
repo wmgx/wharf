@@ -129,6 +129,12 @@ pub(super) async fn make_plan(
   }
   let core_routes =
     move_routes(world, &net, s.listen_port, &req.to, listen)?;
+  for host in &core_routes {
+    for gateway in world.route_gateways(&world.routes[host].spec) {
+      s.hub
+        .require_core_move(&world.gateways[gateway].spec.server)?;
+    }
+  }
   let core_url = if let Some(url) = req.core_url {
     validate_url(&url)?;
     url

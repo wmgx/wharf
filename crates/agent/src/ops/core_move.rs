@@ -45,6 +45,8 @@ struct Watchdog {
   retire_at: Option<i64>,
   #[serde(default)]
   retired_inode: Option<String>,
+  #[serde(default)]
+  url_reverted: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -90,6 +92,15 @@ fn uses_core_data(core: &serde_json::Value) -> bool {
         && m["Destination"] == "/var/lib/wharf-core"
     })
   })
+}
+
+fn move_journal_id(path: &Path) -> Option<&str> {
+  path
+    .file_name()?
+    .to_str()?
+    .strip_prefix("core-move-")?
+    .strip_suffix(".json")
+    .filter(|id| valid_id(id, 32))
 }
 
 fn load(path: &Path) -> Result<Watchdog, ApiError> {
@@ -154,6 +165,7 @@ impl Ops {
     if !watch.acknowledged {
       watch.rolled_back = false;
     }
+    watch.url_reverted = false;
     watch.deadline.get_or_insert(deadline(job.watchdog_secs)?);
     watch
       .previous_url
@@ -365,7 +377,7 @@ impl Ops {
             "本机切流尚未完成",
           ));
         }
-        if watch.rolled_back {
+        if watch.rolled_back || watch.url_reverted {
           return Err(ApiError::new(
             ErrorCode::Conflict,
             "本次搬迁已回退",
@@ -476,6 +488,7 @@ impl Ops {
       let mut joined = self.move_identity()?;
       joined.core_url = url.clone();
       joined.save(&self.data_dir).map_err(|_| journal_error())?;
+      self.move_reconnect.notify_one();
     }
     watch.deadline = None;
     watch.old = None;
@@ -601,6 +614,36 @@ impl Ops {
     save(path, watch)
   }
 
+  pub(crate) async fn fallback_core_url(
+    &self,
+  ) -> Result<bool, ApiError> {
+    let _guard = self.core_move.lock().await;
+    let paths =
+      fs::read_dir(&self.data_dir).map_err(|_| journal_error())?;
+    for entry in paths.flatten() {
+      let path = entry.path();
+      if move_journal_id(&path).is_none() {
+        continue;
+      }
+      let mut watch = load(&path)?;
+      if watch.deadline.is_some()
+        && watch.old.is_none()
+        && !watch.url_reverted
+        && let Some(url) = &watch.previous_url
+      {
+        let mut joined = self.move_identity()?;
+        if joined.core_url != *url {
+          watch.url_reverted = true;
+          save(&path, &watch)?;
+          joined.core_url = url.clone();
+          joined.save(&self.data_dir).map_err(|_| journal_error())?;
+          return Ok(true);
+        }
+      }
+    }
+    Ok(false)
+  }
+
   pub(crate) fn spawn_core_move_watchdog(self: &Arc<Self>) {
     let ops = self.clone();
     tokio::spawn(async move {
@@ -616,15 +659,7 @@ impl Ops {
         let ctx = Ctx::detached();
         for entry in paths.flatten() {
           let path = entry.path();
-          let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("core-move-"))
-            .and_then(|name| name.strip_suffix(".json"))
-          else {
-            continue;
-          };
-          if !valid_id(id, 32) {
+          if move_journal_id(&path).is_none() {
             continue;
           }
           let Ok(mut watch) = load(&path) else { continue };
@@ -667,6 +702,7 @@ impl Ops {
                 joined
                   .save(&ops.data_dir)
                   .map_err(|_| journal_error())?;
+                ops.move_reconnect.notify_one();
               }
               watch.stop_at = None;
               save(&path, &watch)

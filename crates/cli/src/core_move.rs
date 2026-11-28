@@ -183,7 +183,10 @@ async fn get_session(
 fn print_status(j: bool, status: &Option<CoreMoveStatus>) {
   out(j, status, |value| match value {
     Some(s) => {
-      println!("{}：{} → {}（{}）", s.move_id, s.from, s.to, s.phase)
+      println!("{}：{} → {}（{}）", s.move_id, s.from, s.to, s.phase);
+      for warning in &s.warnings {
+        println!("{warning}");
+      }
     }
     None => println!("没有控制面搬迁记录"),
   });
@@ -431,6 +434,8 @@ pub(crate) async fn run(
         .is_ok()
       {
         clear_local()?;
+      } else {
+        return Err(partial(error, j));
       }
     }
     return Err(error);
@@ -442,13 +447,16 @@ pub(crate) async fn run(
     &fence,
     tokio::time::Instant::now() + Duration::from_secs(150),
   )
-  .await?;
+  .await
+  .map_err(|error| partial(error, j))?;
   let status = if status.phase == "done" {
     status
   } else {
     if let Some(backup_to) = &session.plan.backup_to {
       progress(j, "迁移控制面备份仓库");
-      move_backup(target, &session.status.to, backup_to, j).await?;
+      move_backup(target, &session.status.to, backup_to, j)
+        .await
+        .map_err(|error| partial(error, j))?;
     }
     let mut complete = fence;
     complete["complete"] = json!(true);
@@ -458,11 +466,25 @@ pub(crate) async fn run(
       &complete,
       tokio::time::Instant::now() + Duration::from_secs(45),
     )
-    .await?
+    .await
+    .map_err(|error| partial(error, j))?
   };
   clear_local()?;
   print_status(j, &Some(status));
   Ok(())
+}
+
+fn partial(error: CliError, j: bool) -> CliError {
+  match error {
+    CliError::Api(error) => {
+      crate::print::error(
+        &error.suggest("wharf ops core move --status"),
+        j,
+      );
+      CliError::Exit(4)
+    }
+    other => other,
+  }
 }
 
 async fn prepare_and_switch(
@@ -495,15 +517,13 @@ async fn prepare_and_switch(
       )
       .await?;
     progress(j, "传输并离线还原");
-    let _: Value = source
-      .post_timeout(
-        "/api/core/move/stage",
-        &password,
-        Duration::from_secs(
-          session.plan.transfer_timeout_secs.unwrap_or(900) + 750,
-        ),
-      )
-      .await?;
+    transfer(
+      source,
+      &password,
+      session.plan.transfer_timeout_secs.unwrap_or(900),
+      j,
+    )
+    .await?;
   }
   let until = tokio::time::Instant::now() + timeout;
   if !session.takeover {
@@ -522,6 +542,36 @@ async fn prepare_and_switch(
   }
   retry_until(target, "/api/core/move/commit", fence, until).await?;
   Ok(())
+}
+
+async fn transfer(
+  c: &Client,
+  input: &Value,
+  timeout: u64,
+  j: bool,
+) -> CliResult<()> {
+  let stage = c.post_timeout::<_, CoreMoveStatus>(
+    "/api/core/move/stage",
+    input,
+    Duration::from_secs(timeout + 750),
+  );
+  tokio::pin!(stage);
+  let mut progress_tick =
+    tokio::time::interval(Duration::from_secs(2));
+  let mut last = String::new();
+  loop {
+    tokio::select! {
+      result = &mut stage => return result.map(|_| ()),
+      _ = progress_tick.tick(), if !j && !crate::print::is_quiet() => {
+        if let Ok(Some(status)) = c.get_timeout::<Option<CoreMoveStatus>>(STATUS, Duration::from_secs(1)).await
+          && let Some(progress) = status.transfer_progress
+          && progress != last {
+            eprintln!("{progress}");
+            last = progress;
+          }
+      }
+    }
+  }
 }
 
 async fn roll_back(
@@ -547,7 +597,10 @@ async fn roll_back(
   retry_until(old, path, fence, tokio::time::Instant::now() + timeout + Duration::from_secs(40)).await
     .map_err(|error| match error {
       CliError::Api(e) if e.code == ErrorCode::Timeout => e
-        .with_hint("回退未确认。等双端看门狗恢复入口后，用旧控制面地址再次执行 --rollback")
+        .with_hint(format!(
+          "看门狗回退未确认。先确认 SSH 主机对应关系，再执行\nssh {} docker stop wharf-core\nssh {} docker start wharf-core\nwharf ops core move --rollback --confirm {}",
+          session.status.to, session.status.from, fence["confirm"].as_str().unwrap_or_default()
+        ))
         .suggest("wharf ops core move --status").into(),
       other => other,
     })

@@ -67,6 +67,7 @@ pub(crate) struct CoreMove {
   frozen: AtomicBool,
   takeover: bool,
   boot_frozen: AtomicBool,
+  waiting_agents_at: std::sync::OnceLock<Instant>,
   listen: Option<SocketAddr>,
   writes: tokio::sync::RwLock<()>,
   operation: tokio::sync::Mutex<()>,
@@ -192,6 +193,37 @@ impl CoreMove {
       ..Self::default()
     })
   }
+}
+
+fn wait_for_agents(
+  s: &AppState,
+  p: &PendingCoreMove,
+) -> Result<Vec<String>, ApiError> {
+  let waiting: Vec<_> = p
+    .participants
+    .iter()
+    .filter(|server| !s.hub.is_online(server))
+    .collect();
+  let limit = p
+    .cutover_timeout_secs
+    .unwrap_or(90)
+    .saturating_sub(14)
+    .min(45);
+  let since = s.core_move.waiting_agents_at.get_or_init(Instant::now);
+  if !waiting.is_empty()
+    && since.elapsed() < Duration::from_secs(limit)
+  {
+    return Err(ApiError::new(
+      ErrorCode::Busy,
+      "正在等待其他在线 agent 重连",
+    ));
+  }
+  Ok(
+    waiting
+      .into_iter()
+      .map(|name| format!("服务器 {name} 尚未重连"))
+      .collect(),
+  )
 }
 
 fn busy() -> ApiError {
@@ -511,6 +543,7 @@ pub async fn freeze(
       phase: "freezing".into(),
       started_at: db::now_ms(),
       transfer_progress: None,
+      warnings: Vec::new(),
     },
     fence_hash: hash(&fence_token.0),
     plan,

@@ -17,6 +17,7 @@ pub async fn unfreeze(
 ) -> ApiResult<CoreMoveStatus> {
   require_move(&auth)?;
   require_sealed(sealed)?;
+  auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let emergency = req.fence_token.is_none();
   if let Some(fence_token) = req.fence_token {
