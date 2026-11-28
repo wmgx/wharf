@@ -350,6 +350,7 @@ pub struct Client {
   endpoint: String,
   tunnel_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
   token: Option<String>,
+  core_key: Option<String>,
 }
 
 impl Client {
@@ -361,6 +362,7 @@ impl Client {
       endpoint,
       tunnel_error: Default::default(),
       token: Some("fixture-token".into()),
+      core_key: None,
     }
   }
 
@@ -399,9 +401,9 @@ impl Client {
         ApiError::new(ErrorCode::InvalidInput, "不知道控制面公钥，无法建立加密通道")
           .with_hint("在页面“设置 → CLI 与 AI 接入”复制带 --core-key 的 wharf login 命令重新登录，或设置环境变量 WHARF_CORE_KEY")
       })?;
-    let core_key = crate::tunnel::parse_core_key(&core_key)?;
+    let verified_key = crate::tunnel::parse_core_key(&core_key)?;
     let tunnel =
-      crate::tunnel::start(&base, core_key).map_err(|e| {
+      crate::tunnel::start(&base, verified_key).map_err(|e| {
         ApiError::internal(format!("启动加密通道失败：{e:#}"))
       })?;
     Ok(Self {
@@ -410,7 +412,17 @@ impl Client {
       endpoint: tunnel.local,
       tunnel_error: tunnel.last_error,
       token,
+      core_key: Some(core_key),
     })
+  }
+
+  pub(crate) async fn retarget(&self, base: &str) -> CliResult<Self> {
+    Self::with_key(
+      Some(base.to_string()),
+      self.token.clone(),
+      self.core_key.clone(),
+    )
+    .await
   }
 
   pub(crate) fn is_for(&self, url: &str) -> bool {

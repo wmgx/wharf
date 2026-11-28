@@ -60,7 +60,7 @@ pub async fn unfreeze(
   Ok(Json(status))
 }
 
-async fn thaw(
+pub(super) async fn thaw(
   s: &Arc<AppState>,
   move_id: String,
   actor: String,
@@ -88,6 +88,18 @@ async fn thaw(
       let pending = crate::pending::load(c)?
         .core_move
         .filter(|p| p.status.move_id == move_id);
+      if pending
+        .as_ref()
+        .is_some_and(|p| p.status.phase == "cutting_over")
+      {
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            "切流后必须确认目标控制面已停止再解冻",
+          )
+          .suggest("wharf ops core move --rollback"),
+        );
+      }
       let previously_safe =
         pending.as_ref().is_none_or(|p| p.previously_safe);
       let mut status = pending.map_or_else(
@@ -224,7 +236,15 @@ pub(super) fn record_restored(
     .ok_or_else(|| {
       ApiError::not_found("搬迁快照缺少匹配的待处理记录")
     })?;
-  if pending.status.phase != "staged" {
+  if matches!(
+    pending.status.phase.as_str(),
+    "freezing"
+      | "exporting"
+      | "exported"
+      | "transferring"
+      | "restoring"
+  ) || pending.status.phase.is_empty()
+  {
     pending.status.phase = "staged".into();
     pending.bundle_sha256 = Some(bundle.sha256);
     pending.bundle_size = Some(bundle.size);

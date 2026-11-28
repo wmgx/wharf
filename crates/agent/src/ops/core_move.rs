@@ -1,0 +1,546 @@
+use std::{
+  collections::BTreeMap,
+  fs,
+  path::{Path, PathBuf},
+  sync::Arc,
+  time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use wharf_api_types::{
+  ApiError, ErrorCode,
+  agent::{
+    CleanupDeleteRequest, CoreMoveAction, CoreMoveControlJob,
+    CoreMoveControlResult, SetCoreUrlJob,
+  },
+};
+
+use super::{Ops, check_project};
+use crate::{
+  backfill::unix_ms,
+  docker::{CONFIG_HASH_FILE, write_private},
+  exec::Ctx,
+  identity::Joined,
+};
+
+#[derive(Default, Deserialize, Serialize)]
+struct Watchdog {
+  deadline: Option<i64>,
+  old: Option<String>,
+  #[serde(default)]
+  stop_at: Option<i64>,
+  #[serde(default)]
+  next_url: Option<String>,
+  previous_url: Option<String>,
+  gateways: BTreeMap<String, Gateway>,
+  #[serde(default)]
+  rolled_back: bool,
+  #[serde(default)]
+  acknowledged: bool,
+  #[serde(default)]
+  retire_at: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Gateway {
+  config: String,
+  hash: String,
+}
+
+fn invalid() -> ApiError {
+  ApiError::invalid("控制面搬迁操作参数无效")
+}
+
+fn journal_error() -> ApiError {
+  ApiError::internal("无法读写控制面搬迁看门狗记录")
+}
+
+fn deadline(secs: u64) -> Result<i64, ApiError> {
+  if !(1..=600).contains(&secs) {
+    return Err(invalid());
+  }
+  Ok(unix_ms().saturating_add(secs as i64 * 1000))
+}
+
+fn valid_id(id: &str, len: usize) -> bool {
+  id.len() == len && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn load(path: &Path) -> Result<Watchdog, ApiError> {
+  match fs::read_to_string(path) {
+    Ok(raw) => {
+      serde_json::from_str(&raw).map_err(|_| journal_error())
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      Ok(Watchdog::default())
+    }
+    Err(_) => Err(journal_error()),
+  }
+}
+
+fn save(path: &Path, watchdog: &Watchdog) -> Result<(), ApiError> {
+  let raw =
+    serde_json::to_string(watchdog).map_err(|_| journal_error())?;
+  write_private(path, &raw)
+}
+
+impl Ops {
+  fn journal(&self, id: &str) -> Result<PathBuf, ApiError> {
+    if !valid_id(id, 32) {
+      return Err(invalid());
+    }
+    Ok(self.data_dir.join(format!("core-move-{id}.json")))
+  }
+
+  pub(super) async fn set_core_url(
+    &self,
+    job: SetCoreUrlJob,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    let _guard = self.acquire_core_move(ctx).await?;
+    let path = self.journal(&job.move_id)?;
+    let url = reqwest::Url::parse(&job.url).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+      || url.host().is_none()
+      || !url.username().is_empty()
+      || url.password().is_some()
+      || url.query().is_some()
+      || url.fragment().is_some()
+    {
+      return Err(invalid());
+    }
+    let mut joined = self.move_identity()?;
+    if joined.core_url == job.url {
+      return Ok(());
+    }
+    if job.only_private {
+      let previous = reqwest::Url::parse(&joined.core_url)
+        .map_err(|_| invalid())?;
+      if previous.host_str().is_some_and(|host| {
+        host != "localhost"
+          && host.parse::<std::net::IpAddr>().is_err()
+          && !host.starts_with('[')
+      }) {
+        return Ok(());
+      }
+    }
+    let mut watch = load(&path)?;
+    if !watch.acknowledged {
+      watch.rolled_back = false;
+    }
+    watch.deadline.get_or_insert(deadline(job.watchdog_secs)?);
+    watch
+      .previous_url
+      .get_or_insert_with(|| joined.core_url.clone());
+    save(&path, &watch)?;
+    joined.core_url = job.url;
+    joined.save(&self.data_dir).map_err(|_| journal_error())
+  }
+
+  fn move_identity(&self) -> Result<Joined, ApiError> {
+    Joined::load(&self.data_dir)
+      .map_err(|_| journal_error())?
+      .ok_or_else(|| ApiError::not_found("agent 尚未加入控制面"))
+  }
+
+  async fn core_container(
+    &self,
+    id: &str,
+    ctx: &Ctx,
+  ) -> Result<serde_json::Value, ApiError> {
+    if !valid_id(id, 64) {
+      return Err(invalid());
+    }
+    let core = crate::upgrade::inspect(&self.docker, id, ctx).await?;
+    let image = core["Config"]["Image"].as_str().unwrap_or_default();
+    let repo = crate::upgrade::repository(image).rsplit('/').next();
+    if core["Id"] != id
+      || core["Name"] != "/wharf-core"
+      || repo != Some("wharf-core")
+    {
+      return Err(invalid());
+    }
+    Ok(core)
+  }
+
+  async fn core_docker(
+    &self,
+    args: &[&str],
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    let result = self
+      .docker
+      .cmd()
+      .args(args.iter().copied())
+      .timeout(Duration::from_secs(20))
+      .run(ctx)
+      .await?;
+    if !result.success {
+      return Err(ApiError::new(
+        ErrorCode::AgentFailed,
+        "控制面容器操作失败",
+      ));
+    }
+    Ok(())
+  }
+
+  pub(super) async fn control_core_move(
+    &self,
+    job: CoreMoveControlJob,
+    ctx: &Ctx,
+  ) -> Result<CoreMoveControlResult, ApiError> {
+    let _guard = self.acquire_core_move(ctx).await?;
+    let path = self.journal(&job.move_id)?;
+    let mut watch = load(&path)?;
+    let mut result = CoreMoveControlResult::default();
+    match job.action {
+      CoreMoveAction::CheckOld { container_id } => {
+        result.stopped = watch.old.as_deref() == Some(&container_id)
+          && !watch.rolled_back
+          && self.core_container(&container_id, ctx).await?["State"]
+            ["Running"]
+            == false;
+      }
+      CoreMoveAction::StartOld { container_id } => {
+        let core = self.core_container(&container_id, ctx).await?;
+        if core["State"]["Running"] != true {
+          self.core_docker(&["start", &container_id], ctx).await?;
+        }
+      }
+      CoreMoveAction::Retire {
+        container_id,
+        expires_at,
+      } => {
+        if watch.old.as_deref() != Some(&container_id)
+          || !watch.acknowledged
+          || watch.rolled_back
+          || self.core_container(&container_id, ctx).await?["State"]["Running"]
+            != false
+        {
+          return Err(invalid());
+        }
+        watch.retire_at = Some(
+          expires_at.max(unix_ms().saturating_add(7 * 86_400_000)),
+        );
+        save(&path, &watch)?;
+      }
+      CoreMoveAction::StopOld {
+        container_id,
+        watchdog_secs,
+        url,
+      } => {
+        let core = self.core_container(&container_id, ctx).await?;
+        if watch.acknowledged {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "旧控制面已经确认退役",
+          ));
+        }
+        watch.rolled_back = false;
+        let joined = self.move_identity()?;
+        if joined.core_url != url {
+          watch.previous_url.get_or_insert(joined.core_url);
+          watch.next_url = Some(url);
+        }
+        watch.old = Some(container_id);
+        if core["State"]["Running"] == true {
+          watch
+            .stop_at
+            .get_or_insert(unix_ms().saturating_add(3_000));
+        }
+        watch.deadline.get_or_insert(deadline(watchdog_secs)?);
+        save(&path, &watch)?;
+        result.stopped = core["State"]["Running"] == false;
+      }
+      CoreMoveAction::SwitchGateway {
+        project,
+        config,
+        hash,
+        watchdog_secs,
+      } => {
+        check_project(&project)?;
+        if !project.starts_with("wharf-gw-")
+          || !valid_id(&hash, 64)
+          || watch.acknowledged
+        {
+          return Err(invalid());
+        }
+        watch.rolled_back = false;
+        let lock = self.lock_for(&project);
+        let _gateway = lock.lock().await;
+        let conf = self.docker.project_dir(&project).join("conf");
+        if !watch.gateways.contains_key(&project) {
+          watch.gateways.insert(
+            project.clone(),
+            Gateway {
+              config: fs::read_to_string(conf.join("Caddyfile"))
+                .map_err(|_| journal_error())?,
+              hash: fs::read_to_string(conf.join(CONFIG_HASH_FILE))
+                .map_err(|_| journal_error())?,
+            },
+          );
+        }
+        watch.deadline.get_or_insert(deadline(watchdog_secs)?);
+        save(&path, &watch)?;
+        self
+          .write_move_gateway(
+            &project,
+            &Gateway { config, hash },
+            ctx,
+          )
+          .await?;
+      }
+      CoreMoveAction::Ack => {
+        if watch.rolled_back {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "本次搬迁已回退",
+          ));
+        }
+        watch.deadline = None;
+        watch.stop_at = None;
+        watch.acknowledged = true;
+        save(&path, &watch)?;
+      }
+      CoreMoveAction::Rollback {
+        stop_new,
+        confirmed_loss,
+      } => {
+        if watch.acknowledged && !confirmed_loss {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "切流已确认，需要显式确认回退",
+          ));
+        }
+        let recovery = Ctx::detached();
+        let ctx = &recovery;
+        self.restore_move(&path, &mut watch, ctx).await?;
+        if stop_new
+          && crate::core_move::container_exists(&self.docker, ctx)
+            .await?
+        {
+          let core =
+            crate::upgrade::inspect(&self.docker, "wharf-core", ctx)
+              .await?;
+          if core["Config"]["Labels"]["wharf.core-move"]
+            == job.move_id
+          {
+            let id = core["Id"]
+              .as_str()
+              .filter(|id| valid_id(id, 64))
+              .ok_or_else(invalid)?;
+            // 精确限定到本次还原的容器。数据目录始终保留。
+            self.core_docker(&["rm", "-f", id], ctx).await?;
+          }
+        }
+      }
+      CoreMoveAction::RecreateNormal {
+        container_id,
+        listen,
+      } => {
+        let actual =
+          crate::upgrade::inspect(&self.docker, "wharf-core", ctx)
+            .await?;
+        let id = actual["Id"].as_str().ok_or_else(invalid)?;
+        let core = self.core_container(id, ctx).await?;
+        if id != container_id && crate::upgrade::is_staged_core(&core)
+        {
+          return Err(invalid());
+        }
+        if core["Config"]["Labels"]["wharf.core-move"] != job.move_id
+        {
+          return Err(invalid());
+        }
+        if !crate::upgrade::is_staged_core(&core) {
+          return Ok(result);
+        }
+        crate::upgrade::recreate_core_normal(
+          &self.docker,
+          &core,
+          listen,
+        )
+        .await?;
+      }
+    }
+    result.rolled_back = watch.rolled_back;
+    Ok(result)
+  }
+
+  async fn write_move_gateway(
+    &self,
+    project: &str,
+    gateway: &Gateway,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    let conf = self.docker.project_dir(project).join("conf");
+    write_private(&conf.join("Caddyfile"), &gateway.config)?;
+    self.caddy_reload(project, false, ctx).await.map_err(|_| {
+      ApiError::new(ErrorCode::AgentFailed, "控制面入口配置重载失败")
+    })?;
+    write_private(&conf.join(CONFIG_HASH_FILE), &gateway.hash)
+  }
+
+  async fn restore_move(
+    &self,
+    path: &Path,
+    watch: &mut Watchdog,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    if let Some(id) = &watch.old {
+      let core = self.core_container(id, ctx).await?;
+      if core["State"]["Running"] != true {
+        self.core_docker(&["start", id], ctx).await?;
+      }
+    }
+    for (project, gateway) in &watch.gateways {
+      check_project(project)?;
+      let lock = self.lock_for(project);
+      let _gateway = lock.lock().await;
+      self.write_move_gateway(project, gateway, ctx).await?;
+    }
+    if let Some(url) = &watch.previous_url {
+      let mut joined = self.move_identity()?;
+      joined.core_url = url.clone();
+      joined.save(&self.data_dir).map_err(|_| journal_error())?;
+    }
+    watch.deadline = None;
+    watch.old = None;
+    watch.retire_at = None;
+    watch.rolled_back = true;
+    save(path, watch)
+  }
+
+  pub(crate) async fn cleanup_retired_core(
+    &self,
+    req: &CleanupDeleteRequest,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    let _guard = self.acquire_core_move(ctx).await?;
+    const DATA: &str = "/var/lib/wharf-core";
+    if req.target != DATA
+      || req.service.as_deref() != Some("wharf-core")
+      || !req.is_core
+    {
+      return Err(invalid());
+    }
+    let path = self
+      .journal(req.extra_project.as_deref().ok_or_else(invalid)?)?;
+    let watch = load(&path)?;
+    if watch.rolled_back
+      || watch.retire_at.is_none_or(|at| at > unix_ms())
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "旧控制面仍在保留期内，或保留记录已变化",
+      ));
+    }
+    let id = watch.old.as_deref().ok_or_else(invalid)?;
+    let core = self.core_container(id, ctx).await?;
+    if core["State"]["Status"] != "exited"
+      || !core["Mounts"].as_array().is_some_and(|mounts| {
+        mounts.iter().any(|m| {
+          m["Type"] == "bind"
+            && m["Source"] == DATA
+            && m["Destination"] == DATA
+        })
+      })
+      || !self
+        .docker
+        .bind_mount_users(Path::new(DATA), ctx)
+        .await?
+        .is_empty()
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "旧容器未停止，或数据目录仍在使用",
+      ));
+    }
+    let image = core["Image"]
+      .as_str()
+      .filter(|id| {
+        id.strip_prefix("sha256:")
+          .is_some_and(|digest| valid_id(digest, 64))
+      })
+      .ok_or_else(invalid)?;
+    let name = format!(
+      "wharf-core-cleanup-{}",
+      req.extra_project.as_deref().unwrap_or_default()
+    );
+    let result = self.core_docker(&[
+      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
+      "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,bind-recursive=disabled",
+      "--entrypoint", "find", image, "/retired", "-xdev", "-mindepth", "1", "-delete"
+    ], ctx).await;
+    if result.is_err() {
+      crate::build::remove_container(&self.docker, &name).await;
+      result?;
+    }
+    self.core_docker(&["rm", id], ctx).await
+  }
+
+  pub(crate) fn spawn_core_move_watchdog(self: &Arc<Self>) {
+    let ops = self.clone();
+    tokio::spawn(async move {
+      let mut tick = tokio::time::interval(Duration::from_secs(2));
+      loop {
+        tick.tick().await;
+        let Ok(_guard) = ops.core_move.try_lock() else {
+          continue;
+        };
+        let Ok(paths) = fs::read_dir(&ops.data_dir) else {
+          continue;
+        };
+        let ctx = Ctx::detached();
+        for entry in paths.flatten() {
+          let path = entry.path();
+          let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("core-move-"))
+            .and_then(|name| name.strip_suffix(".json"))
+          else {
+            continue;
+          };
+          if !valid_id(id, 32) {
+            continue;
+          }
+          let Ok(mut watch) = load(&path) else { continue };
+          let Some(at) = watch.deadline else { continue };
+          if at <= unix_ms() {
+            if let Err(error) =
+              ops.restore_move(&path, &mut watch, &ctx).await
+            {
+              tracing::warn!(
+                "控制面搬迁看门狗恢复失败：{:?}",
+                error.code
+              );
+            }
+          } else if let Some(id) = &watch.old
+            && watch.stop_at.is_some_and(|at| at <= unix_ms())
+          {
+            let stop = async {
+              ops.core_container(id, &ctx).await?;
+              ops.core_docker(&["stop", "-t", "3", id], &ctx).await?;
+              if let Some(url) = watch.next_url.take() {
+                let mut joined = ops.move_identity()?;
+                joined.core_url = url;
+                joined
+                  .save(&ops.data_dir)
+                  .map_err(|_| journal_error())?;
+              }
+              watch.stop_at = None;
+              save(&path, &watch)
+            }
+            .await;
+            if let Err(error) = stop {
+              tracing::warn!(
+                "控制面搬迁看门狗停止旧容器失败：{:?}",
+                error.code
+              );
+            }
+          }
+        }
+      }
+    });
+  }
+}

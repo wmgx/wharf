@@ -485,6 +485,97 @@ pub async fn replace(
   anyhow::bail!("升级失败，已恢复旧容器")
 }
 
+const MOVE_ENV: [&str; 3] = [
+  "WHARF_SAFE_MODE",
+  "WHARF_CORE_MOVE_TAKEOVER",
+  "WHARF_CORE_MOVE_BUNDLE",
+];
+
+pub(crate) fn is_staged_core(core: &Value) -> bool {
+  strs_at(core, &["Config", "Env"])
+    .iter()
+    .any(|env| env.starts_with("WHARF_CORE_MOVE_TAKEOVER="))
+}
+
+pub(crate) async fn recreate_core_normal(
+  docker: &Docker,
+  core: &Value,
+  listen: std::net::SocketAddr,
+) -> Result<(), ApiError> {
+  let ctx = Ctx::detached();
+  let error = || {
+    ApiError::new(ErrorCode::AgentFailed, "重建正常模式的控制面失败")
+  };
+  let id = str_at(core, &["Id"]).ok_or_else(error)?;
+  let image = str_at(core, &["Config", "Image"]).ok_or_else(error)?;
+  let image_id = str_at(core, &["Image"]).ok_or_else(error)?;
+  let move_id =
+    str_at(core, &["Config", "Labels", "wharf.core-move"])
+      .ok_or_else(error)?;
+  let backup = format!("wharf-core-staged-{move_id}");
+  let mut without_takeover = core.clone();
+  without_takeover["Config"]["Env"] = Value::Array(
+    strs_at(core, &["Config", "Env"])
+      .into_iter()
+      .filter(|env| {
+        env
+          .split_once('=')
+          .is_none_or(|(name, _)| !MOVE_ENV.contains(&name))
+      })
+      .map(Value::String)
+      .collect(),
+  );
+  let (args, env) = run_args(&without_takeover, "wharf-core");
+  if !docker_ok(&ctx, &["rename", id, &backup]).await {
+    return Err(error());
+  }
+  let replacement = async {
+    if !docker_ok(&ctx, &["stop", "-t", "10", id]).await {
+      return Err(error());
+    }
+    let mut create = docker
+      .cmd()
+      .arg("create")
+      .args(args.iter().skip(2))
+      .args(["--pull=never", "--label=wharf.system=core"])
+      .arg(format!("--label=wharf.core-move={move_id}"))
+      .args(["--", image])
+      .args(strs_at(core, &["Config", "Cmd"]));
+    for (name, value) in env {
+      create = create.env(name, value);
+    }
+    let created = create.timeout(QUICK).run(&ctx).await?;
+    if !created.success {
+      return Err(error());
+    }
+    let new = inspect(docker, "wharf-core", &ctx).await?;
+    if new["Image"] != image_id
+      || !docker_ok(&ctx, &["start", "wharf-core"]).await
+    {
+      return Err(error());
+    }
+    crate::core_move::wait_healthy(listen, &ctx).await
+  }
+  .await;
+  match replacement {
+    Ok(()) => {
+      docker_ok(&ctx, &["rm", id]).await;
+      Ok(())
+    }
+    Err(failure) => {
+      if let Ok(new) = inspect(docker, "wharf-core", &ctx).await
+        && new["Config"]["Labels"]["wharf.core-move"] == move_id
+      {
+        docker_ok(&ctx, &["rm", "-f", "wharf-core"]).await;
+      }
+      if docker_ok(&ctx, &["rename", id, "wharf-core"]).await {
+        docker_ok(&ctx, &["start", id]).await;
+      }
+      Err(failure)
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

@@ -123,6 +123,22 @@ pub(super) fn inventory(
       },
     );
   }
+  for (server, value) in
+    db::settings_with_prefix(c, crate::core_move::RETIRED)?
+  {
+    let retired =
+      serde_json::from_str::<crate::core_move::RetiredCore>(&value)
+        .map_err(db::json_err)?;
+    records.insert(
+      (server.clone(), CoreMoveRetired, CORE.into()),
+      Record::Retired {
+        key: format!("{}{server}", crate::core_move::RETIRED),
+        value,
+        moved: retired.committed_at,
+        expires: retired.expires_at,
+      },
+    );
+  }
   Ok(Inventory {
     policy: cleanup_policy(c)?,
     records,
@@ -397,6 +413,14 @@ pub(super) fn cleanup_block(
   item: &DataCleanupItem,
 ) -> Option<String> {
   let svc = item.service.as_deref()?;
+  if item.kind == CoreMoveRetired {
+    if snap.core_server.as_deref() == Some(&item.server) {
+      return Some("这台服务器正在运行控制面".into());
+    }
+    if !item.expired {
+      return Some("旧控制面仍在七天回退保留期内".into());
+    }
+  }
   if item.kind == MigrateOldData
     && let Some(reason) = obsolete_migration(snap, item)
   {
@@ -449,6 +473,7 @@ const fn source(kind: CleanupKind) -> &'static str {
     MigrateTargetBackup => "迁移目标留底",
     RestoreBackup => "恢复前留底",
     BackupMoveRetired => "换备份机旧仓库",
+    CoreMoveRetired => "换机保留的旧控制面",
     BackupMoveArchive => "换备份机归档",
     OrphanServiceData => "孤儿服务数据",
     OrphanTaskData => "孤儿任务数据",
@@ -551,10 +576,18 @@ impl Candidate {
     days: u32,
     scan: Option<&CleanupScanResult>,
   ) -> Self {
-    let target = if kind == MigrateOldData {
-      format!("/srv/{service}")
-    } else {
-      repo_path(service)
+    let target = match kind {
+      MigrateOldData => format!("/srv/{service}"),
+      CoreMoveRetired => "/var/lib/wharf-core".into(),
+      _ => repo_path(service),
+    };
+    let move_id = match record {
+      Record::Retired { value, .. } if kind == CoreMoveRetired => {
+        serde_json::from_str::<crate::core_move::RetiredCore>(value)
+          .ok()
+          .map(|r| r.move_id)
+      }
+      _ => None,
     };
     let stats = scan.and_then(|scan| scan.path_stats.get(&target));
     let agent = AgentCleanupEntry {
@@ -563,7 +596,8 @@ impl Candidate {
       service: Some(service.into()),
       target: target.clone(),
       display: target.clone(),
-      is_core: kind == BackupMoveRetired && service == CORE,
+      is_core: matches!(kind, BackupMoveRetired | CoreMoveRetired)
+        && service == CORE,
       size_bytes: stats.and_then(|stat| {
         stat.size_bytes.or_else(|| (!stat.exists).then_some(0))
       }),
@@ -574,7 +608,7 @@ impl Candidate {
         .map(|stat| stat.blocked_by.clone())
         .unwrap_or_default(),
       detail: None,
-      extra_project: None,
+      extra_project: move_id,
     };
     let mut item =
       Self::new(server, agent, Some(record.clone()), days);

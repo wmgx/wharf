@@ -364,6 +364,9 @@ async fn execute(
     );
   }
   for c in &selected {
+    if c.item.kind == CoreMoveRetired {
+      auth.require(Perm::Host)?;
+    }
     if machine_item(&c.item) || c.item.unlabeled {
       auth.require(Perm::Admin)?;
     }

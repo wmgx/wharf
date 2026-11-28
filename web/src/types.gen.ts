@@ -684,7 +684,7 @@ export type Change = {
 
 export type CheckStatus = "ok" | "warn" | "bad" | "skip";
 
-export type CleanupKind = "migrate_old_data" | "migrate_target_backup" | "restore_backup" | "backup_move_retired" | "backup_move_archive" | "orphan_service_data" | "orphan_task_data" | "orphan_backup_repo" | "orphan_container" | "orphan_volume" | "orphan_network" | "orphan_image" | "orphan_caddy" | "orphan_frpc";
+export type CleanupKind = "migrate_old_data" | "migrate_target_backup" | "restore_backup" | "backup_move_retired" | "core_move_retired" | "backup_move_archive" | "orphan_service_data" | "orphan_task_data" | "orphan_backup_repo" | "orphan_container" | "orphan_volume" | "orphan_network" | "orphan_image" | "orphan_caddy" | "orphan_frpc";
 
 export interface CleanupSkippedServer {
   hint?: string | null;

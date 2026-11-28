@@ -197,6 +197,8 @@ pub enum AgentMsg {
     backup_move: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     core_move_m1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    core_move_v1: bool,
     #[serde(default)]
     backup_v2: bool,
     #[serde(default)]
@@ -597,6 +599,8 @@ pub enum AgentOp {
   CoreMovePrepare(CoreMovePrepareJob),
   CoreMoveFetch(CoreMoveFetchJob),
   CoreMoveStage(CoreMoveStageJob),
+  SetCoreUrl(SetCoreUrlJob),
+  CoreMoveControl(CoreMoveControlJob),
   /// 取代码、`docker build`，结果是 [BuildResult]。镜像已存在且不是 `force` 时跳过。
   Build(Box<BuildJob>),
   /// 取代码，在 node 容器里执行 wrangler 发布 Worker / Pages，结果是 [EdgeBuildResult]。

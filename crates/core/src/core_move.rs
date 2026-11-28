@@ -1,3 +1,8 @@
+mod cutover;
+pub(crate) use cutover::{RETIRED, RetiredCore};
+pub(crate) use cutover::{
+  commit, cutover, finish, rollback, session,
+};
 mod preflight;
 mod recovery;
 #[cfg(test)]
@@ -87,6 +92,12 @@ pub(crate) struct PendingCoreMove {
   previously_safe: bool,
   #[serde(default)]
   staged_container: Option<String>,
+  #[serde(default)]
+  previous_routes: std::collections::BTreeMap<String, String>,
+  #[serde(default)]
+  participants: Vec<String>,
+  #[serde(default)]
+  cutover_timeout_secs: Option<u64>,
 }
 
 struct Bundle {
@@ -120,9 +131,16 @@ impl CoreMove {
     listen: Option<SocketAddr>,
   ) -> anyhow::Result<Self> {
     let persisted = db.call(|c| db::setting(c, FENCE)).await?;
+    let local_takeover = if persisted.is_some() || takeover.is_some()
+    {
+      db.call(|c| db::setting(c, cutover::LOCAL_TAKEOVER)).await?
+    } else {
+      None
+    };
     if let Some(takeover) = takeover {
       anyhow::ensure!(
-        persisted.as_deref() == Some(takeover),
+        persisted.as_deref() == Some(takeover)
+          || local_takeover.as_deref() == Some(takeover),
         "搬迁接管标识和数据库围栏不匹配"
       );
     }
@@ -138,8 +156,15 @@ impl CoreMove {
         })
         .transpose()?;
       db.call(move |c| {
-        if db::setting(c, FENCE_EXPIRY)?.is_none() {
-          let pending = crate::pending::load(c)?.core_move;
+        let pending = crate::pending::load(c)?.core_move;
+        if db::setting(c, FENCE_EXPIRY)?.is_none()
+          && pending.as_ref().is_none_or(|p| {
+            !matches!(
+              p.status.phase.as_str(),
+              "cutting_over" | "rolling_back"
+            )
+          })
+        {
           let start =
             pending.map_or_else(db::now_ms, |p| p.status.started_at);
           db::set_setting(
@@ -157,7 +182,8 @@ impl CoreMove {
     }
     Ok(Self {
       frozen: AtomicBool::new(persisted.is_some()),
-      takeover: takeover.is_some(),
+      takeover: takeover.is_some()
+        || (persisted.is_some() && local_takeover == persisted),
       boot_frozen: persisted.is_some().into(),
       listen,
       lock: Mutex::new(lock),
@@ -184,6 +210,11 @@ pub async fn freeze_guard(
         | "/api/core/move/unfreeze"
         | "/api/core/move/export"
         | "/api/core/move/stage"
+        | "/api/core/move/session"
+        | "/api/core/move/cutover"
+        | "/api/core/move/commit"
+        | "/api/core/move/finish"
+        | "/api/core/move/rollback"
     );
   let read = matches!(
     *req.method(),
@@ -293,7 +324,9 @@ pub async fn status(
   let mut pending = s
     .db
     .call(|c| {
-      let Some(move_id) = db::setting(c, FENCE)? else {
+      let move_id = db::setting(c, FENCE)?
+        .or(db::setting(c, cutover::LOCAL_TAKEOVER)?);
+      let Some(move_id) = move_id else {
         return Ok(None);
       };
       let pending = crate::pending::load(c)?
@@ -326,6 +359,8 @@ pub struct FreezeRequest {
   plan: PlanQuery,
   confirm: String,
   image: Option<String>,
+  pull_timeout_secs: Option<u64>,
+  cutover_timeout_secs: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -355,8 +390,21 @@ pub async fn freeze(
 ) -> ApiResult<Frozen> {
   require_move(&auth)?;
   require_sealed(sealed)?;
+  auth.require(Perm::Confirm)?;
   if req.confirm != format!("core-move/{}", req.plan.to) {
     return Err(confirm_required(&req.plan.to).into());
+  }
+  let pull_timeout = req.pull_timeout_secs.unwrap_or(540);
+  let cutover_timeout = req.cutover_timeout_secs.unwrap_or(90);
+  if !(1..=1800).contains(&pull_timeout)
+    || !(15..=300).contains(&cutover_timeout)
+  {
+    return Err(
+      ApiError::invalid(
+        "拉取超时须为 1–1800 秒，切换超时须为 15–300 秒",
+      )
+      .into(),
+    );
   }
   let _operation = s.core_move.operation.lock().await;
   if s.core_move.frozen() {
@@ -418,7 +466,7 @@ pub async fn freeze(
         digest,
         pull: crate::snapshot::pull_policy(row),
       }),
-      Duration::from_secs(540),
+      Duration::from_secs(pull_timeout),
       None,
       &cancel,
     )
@@ -428,7 +476,28 @@ pub async fn freeze(
   })?;
   let lock = s.locks.acquire(LockSpec::Global, "控制面搬迁")?;
   let move_id = random()?;
-  let fence_token = OneTimeSecret(random()?);
+  let fence_token = cutover::proof(&s, &move_id);
+  let previous_routes = plan
+    .core_routes
+    .iter()
+    .filter_map(|host| {
+      snap
+        .world
+        .routes
+        .get(host)?
+        .spec
+        .upstream
+        .as_ref()
+        .map(|upstream| (host.clone(), upstream.clone()))
+    })
+    .collect();
+  let participants = snap
+    .world
+    .servers
+    .keys()
+    .filter(|name| s.hub.is_online(name))
+    .cloned()
+    .collect();
   let pending = PendingCoreMove {
     status: CoreMoveStatus {
       move_id: move_id.clone(),
@@ -447,6 +516,9 @@ pub async fn freeze(
     bundle_size: None,
     previously_safe: s.is_safe_mode(),
     staged_container: None,
+    previous_routes,
+    participants,
+    cutover_timeout_secs: req.cutover_timeout_secs,
   };
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
@@ -528,6 +600,13 @@ async fn source_fence(
       "此接口只能在冻结的旧控制面使用",
     ));
   }
+  checked_fence(s, req).await
+}
+
+async fn checked_fence(
+  s: &AppState,
+  req: &FenceRequest,
+) -> Result<PendingCoreMove, ApiError> {
   let pending = s
     .db
     .call(|c| Ok(crate::pending::load(c)?.core_move))
@@ -580,6 +659,7 @@ pub async fn export_bundle(
 ) -> ApiResult<Exported> {
   require_move(&auth)?;
   require_sealed(sealed)?;
+  auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let mut pending = source_fence(&s, &req.fence).await?;
   let source = crate::core_backup::password_source(peer, &headers)?;
@@ -598,7 +678,10 @@ pub async fn export_bundle(
   .await?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  if pending.status.phase == "staged" {
+  if matches!(
+    pending.status.phase.as_str(),
+    "staged" | "cutting_over"
+  ) {
     return Err(
       ApiError::new(ErrorCode::Conflict, "目标控制面已还原").into(),
     );
@@ -770,9 +853,13 @@ pub async fn stage(
 ) -> ApiResult<CoreMoveStatus> {
   require_move(&auth)?;
   require_sealed(sealed)?;
+  auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let mut pending = source_fence(&s, &req.fence).await?;
-  if pending.status.phase == "staged" {
+  if matches!(
+    pending.status.phase.as_str(),
+    "staged" | "cutting_over"
+  ) {
     return Ok(Json(pending.status));
   }
   let bundle = bundle(&s)

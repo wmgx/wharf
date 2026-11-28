@@ -77,7 +77,7 @@ impl Joined {
     }
   }
 
-  fn save(&self, data_dir: &Path) -> anyhow::Result<()> {
+  pub(crate) fn save(&self, data_dir: &Path) -> anyhow::Result<()> {
     write_private(
       &data_dir.join(JOIN_FILE),
       &serde_json::to_string_pretty(self)?,

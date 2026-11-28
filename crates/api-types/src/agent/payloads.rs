@@ -1478,6 +1478,7 @@ pub enum CleanupKind {
   MigrateTargetBackup,
   RestoreBackup,
   BackupMoveRetired,
+  CoreMoveRetired,
   BackupMoveArchive,
   OrphanServiceData,
   OrphanTaskData,
@@ -1644,4 +1645,69 @@ pub struct CoreMoveStageJob {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreMoveStageResult {
   pub container_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetCoreUrlJob {
+  pub move_id: String,
+  pub url: String,
+  pub watchdog_secs: u64,
+  /// 只改目标机或仍指向旧私网地址的 agent。
+  pub only_private: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CoreMoveControlJob {
+  pub move_id: String,
+  pub action: CoreMoveAction,
+}
+
+impl std::fmt::Debug for CoreMoveControlJob {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CoreMoveControlJob")
+      .field("move_id", &self.move_id)
+      .finish_non_exhaustive()
+  }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum CoreMoveAction {
+  CheckOld {
+    container_id: String,
+  },
+  StartOld {
+    container_id: String,
+  },
+  Retire {
+    container_id: String,
+    expires_at: i64,
+  },
+  StopOld {
+    container_id: String,
+    watchdog_secs: u64,
+    url: String,
+  },
+  SwitchGateway {
+    project: String,
+    config: String,
+    hash: String,
+    watchdog_secs: u64,
+  },
+  Ack,
+  Rollback {
+    stop_new: bool,
+    confirmed_loss: bool,
+  },
+  RecreateNormal {
+    container_id: String,
+    listen: std::net::SocketAddr,
+  },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoreMoveControlResult {
+  pub stopped: bool,
+  pub rolled_back: bool,
 }

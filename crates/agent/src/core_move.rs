@@ -77,7 +77,7 @@ fn conflict(message: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, message)
 }
 
-async fn container_exists(
+pub(crate) async fn container_exists(
   docker: &Docker,
   ctx: &Ctx,
 ) -> Result<bool, ApiError> {
@@ -586,6 +586,7 @@ async fn check_restore_dir(
       "--log-driver",
       "none",
       "--pull=never",
+      "--label=wharf.system=core",
       "--name",
       &name,
       "--entrypoint",
@@ -796,6 +797,7 @@ async fn start_staged(
       "--network",
       "host",
       "--pull=never",
+      "--label=wharf.system=core",
       "--restart",
       "unless-stopped",
       "-v",
@@ -869,7 +871,7 @@ async fn start_staged(
   Err(ready)
 }
 
-async fn wait_healthy(
+pub(crate) async fn wait_healthy(
   listen: SocketAddr,
   ctx: &Ctx,
 ) -> Result<(), ApiError> {

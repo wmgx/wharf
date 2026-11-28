@@ -571,6 +571,10 @@ pub async fn delete(
   req: CleanupDeleteRequest,
   ctx: &Ctx,
 ) -> Result<CleanupDeleteResult, ApiError> {
+  if req.kind == CoreMoveRetired {
+    ops.cleanup_retired_core(&req, ctx).await?;
+    return Ok(removed(0));
+  }
   let docker = &ops.docker;
   if matches!(
     req.kind,

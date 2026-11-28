@@ -67,6 +67,7 @@ fn handle_auth_failure(
 }
 
 pub async fn run_forever(ops: Arc<Ops>) -> ! {
+  ops.spawn_core_move_watchdog();
   let mut backoff = 1u64;
   let mut auth_failures = 0;
   let cursors = crate::log_watches::CursorStore::load(&ops.data_dir);
@@ -102,6 +103,7 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
     let result = async {
       let joined = Joined::load(&ops.data_dir)?
         .context("agent 没有加入控制面")?;
+      ops.update_core_url(&joined.core_url);
       let key = identity::load_key(&ops.data_dir)?;
       session(&joined, &key, ops.clone(), &mut watches, &telemetry)
         .await
@@ -292,6 +294,7 @@ async fn handshake(
     safe_backup: true,
     backup_move: true,
     core_move_m1: true,
+    core_move_v1: true,
     backup_v2: true,
     build_v2: true,
     deploy_v2: true,
@@ -516,9 +519,24 @@ async fn session(
   // 进行中的终端：控制面转来的输入送到这里。
   let inputs: Arc<Mutex<HashMap<u64, mpsc::Sender<TerminalInput>>>> =
     Default::default();
+  let address_changed = async {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+      tick.tick().await;
+      if Joined::load(&ops.data_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|current| current.core_url != joined.core_url)
+      {
+        return;
+      }
+    }
+  };
+  tokio::pin!(address_changed);
   let result = loop {
     let msg = tokio::select! {
       msg = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => msg,
+      _ = &mut address_changed => break Ok(()),
       _ = session_cancel.cancelled() => break Ok(()),
     };
     let msg = match msg {

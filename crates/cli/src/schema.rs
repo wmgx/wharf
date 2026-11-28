@@ -158,6 +158,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("backup_keep", schema_for!(backup::BackupKeepResult)),
     ("backup_policy", schema_for!(backup::BackupPolicy)),
     ("backup_unlock", schema_for!(view::BackupUnlockResult)),
+    ("core_move_plan", schema_for!(view::CoreMovePlan)),
+    ("core_move_status", schema_for!(view::CoreMoveStatus)),
     ("core_safe_mode", schema_for!(view::CoreSafeModeView)),
     ("deployment", schema_for!(view::DeploymentView)),
     ("edge", schema_for!(view::EdgeAppView)),

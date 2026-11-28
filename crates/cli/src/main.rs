@@ -20,6 +20,7 @@ mod commands;
 mod config_cmd;
 mod connect;
 mod core_export;
+mod core_move;
 mod data_cleanup;
 mod data_sync;
 mod defaults;
@@ -517,6 +518,9 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum CoreCmd {
+  /// 预检、迁移或回退控制面。
+  #[command(group(clap::ArgGroup::new("core_move_mode").required(true).args(["to", "resume", "rollback", "status"])))]
+  Move(core_move::MoveArgs),
   /// 解除安全接管模式。
   Resume,
   /// 解冻旧控制面。省略参数可查询冻结中的搬迁 ID。
