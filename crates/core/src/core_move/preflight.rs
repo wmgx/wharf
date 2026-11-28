@@ -130,19 +130,7 @@ pub(super) async fn make_plan(
   let core_routes =
     move_routes(world, &net, s.listen_port, &req.to, listen)?;
   let core_url = if let Some(url) = req.core_url {
-    let parsed = reqwest::Url::parse(&url)
-      .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-      || parsed.host().is_none()
-      || !parsed.username().is_empty()
-      || parsed.password().is_some()
-      || parsed.query().is_some()
-      || parsed.fragment().is_some()
-    {
-      return Err(ApiError::invalid(
-        "控制面连接地址必须为不含凭据的 HTTP(S) URL",
-      ));
-    }
+    validate_url(&url)?;
     url
   } else if core_routes.is_empty() {
     return Err(ApiError::invalid(
@@ -267,6 +255,23 @@ pub(super) async fn make_plan(
   })
 }
 
+pub(super) fn validate_url(url: &str) -> Result<(), ApiError> {
+  let parsed = reqwest::Url::parse(url)
+    .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
+  if !matches!(parsed.scheme(), "http" | "https")
+    || parsed.host().is_none()
+    || !parsed.username().is_empty()
+    || parsed.password().is_some()
+    || parsed.query().is_some()
+    || parsed.fragment().is_some()
+  {
+    return Err(ApiError::invalid(
+      "控制面连接地址必须为不含凭据的 HTTP(S) URL",
+    ));
+  }
+  Ok(())
+}
+
 fn move_routes(
   world: &World,
   net: &Net,
@@ -290,9 +295,12 @@ fn move_routes(
         .gateways
         .get(name)
         .ok_or_else(|| ApiError::invalid("控制面路由没有可用网关"))?;
-      if gateway.spec.server != to
-        || gateway.spec.kind != GatewayKind::Caddy
-      {
+      if gateway.spec.kind != GatewayKind::Caddy {
+        return Err(ApiError::invalid(
+          "控制面切流需要可在 agent 上自动回退的 Caddy 入口",
+        ));
+      }
+      if gateway.spec.server != to {
         remote = true;
         unavailable |= net
           .reach

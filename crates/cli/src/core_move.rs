@@ -79,6 +79,8 @@ struct Session {
   status: CoreMoveStatus,
   plan: CoreMovePlan,
   takeover: bool,
+  source_url: Option<String>,
+  cutover_timeout_secs: Option<u64>,
   fence_token: OneTimeSecret,
 }
 
@@ -329,6 +331,7 @@ pub(crate) async fn run(
     body["image"] = json!(args.image);
     body["pull_timeout_secs"] = json!(args.pull_timeout);
     body["cutover_timeout_secs"] = json!(args.cutover_timeout);
+    body["source_url"] = json!(c.base());
     progress(j, "预拉镜像并冻结");
     let frozen: CliResult<Value> = c
       .post_timeout(
@@ -377,13 +380,16 @@ pub(crate) async fn run(
       (initial?, c, confirm)
     }
   };
-  let old_client = if let Some(local) =
-    local.as_ref().filter(|local| !c.is_for(&local.source_url))
-  {
-    Some(c.retarget(&local.source_url).await?)
-  } else {
-    None
-  };
+  let old_url = local
+    .as_ref()
+    .map(|local| local.source_url.as_str())
+    .or(session.source_url.as_deref());
+  let old_client =
+    if let Some(url) = old_url.filter(|url| !c.is_for(url)) {
+      Some(c.retarget(url).await?)
+    } else {
+      None
+    };
   let old = old_client.as_ref().unwrap_or(c);
   let target_client = if !c.is_for(&session.plan.core_url) {
     Some(c.retarget(&session.plan.core_url).await?)
@@ -392,8 +398,12 @@ pub(crate) async fn run(
   };
   let target = target_client.as_ref().unwrap_or(c);
   let fence = session.fence(&confirm);
-  let timeout =
-    Duration::from_secs(args.cutover_timeout.unwrap_or(90));
+  let timeout = Duration::from_secs(
+    args
+      .cutover_timeout
+      .or(session.cutover_timeout_secs)
+      .unwrap_or(90),
+  );
   if args.rollback {
     let status =
       roll_back(source, old, &session, &fence, timeout).await?;
@@ -426,18 +436,30 @@ pub(crate) async fn run(
     return Err(error);
   }
   progress(j, "重建正常模式的控制面");
-  let mut status = retry_until(
+  let status = retry_until(
     target,
     "/api/core/move/finish",
     &fence,
     tokio::time::Instant::now() + Duration::from_secs(150),
   )
   .await?;
-  if let Some(backup_to) = &session.plan.backup_to {
-    progress(j, "迁移控制面备份仓库");
-    move_backup(target, backup_to, j).await?;
-  }
-  status.phase = "done".into();
+  let status = if status.phase == "done" {
+    status
+  } else {
+    if let Some(backup_to) = &session.plan.backup_to {
+      progress(j, "迁移控制面备份仓库");
+      move_backup(target, &session.status.to, backup_to, j).await?;
+    }
+    let mut complete = fence;
+    complete["complete"] = json!(true);
+    retry_until(
+      target,
+      "/api/core/move/finish",
+      &complete,
+      tokio::time::Instant::now() + Duration::from_secs(45),
+    )
+    .await?
+  };
   clear_local()?;
   print_status(j, &Some(status));
   Ok(())
@@ -531,16 +553,21 @@ async fn roll_back(
     })
 }
 
-async fn move_backup(c: &Client, to: &str, j: bool) -> CliResult<()> {
+async fn move_backup(
+  c: &Client,
+  from: &str,
+  to: &str,
+  j: bool,
+) -> CliResult<()> {
   let config: Value = c.get("/api/core-backup").await?;
-  if config["to"] == to {
+  if config["to"] != from {
     return Ok(());
   }
   let path = "/api/core-backup/move";
   let result: ApplyResponse = c
     .post_timeout(
       path,
-      &json!({"to":to, "confirm":"backup-move/wharf-core"}),
+      &json!({"from":from, "to":to, "confirm":"backup-move/wharf-core"}),
       Duration::from_secs(480),
     )
     .await?;

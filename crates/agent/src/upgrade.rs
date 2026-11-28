@@ -542,7 +542,7 @@ pub(crate) async fn recreate_core_normal(
       .args(["--", image])
       .args(strs_at(core, &["Config", "Cmd"]));
     for (name, value) in env {
-      create = create.env(name, value);
+      create = create.env(&name, &value);
     }
     let created = create.timeout(QUICK).run(&ctx).await?;
     if !created.success {

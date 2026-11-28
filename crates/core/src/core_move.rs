@@ -98,6 +98,8 @@ pub(crate) struct PendingCoreMove {
   participants: Vec<String>,
   #[serde(default)]
   cutover_timeout_secs: Option<u64>,
+  #[serde(default)]
+  source_url: Option<String>,
 }
 
 struct Bundle {
@@ -329,8 +331,7 @@ pub async fn status(
       let Some(move_id) = move_id else {
         return Ok(None);
       };
-      let pending = crate::pending::load(c)?
-        .core_move
+      let pending = cutover::load(c)?
         .filter(|pending| pending.status.move_id == move_id);
       Ok(Some(pending.map_or_else(
         || CoreMoveStatus {
@@ -361,6 +362,7 @@ pub struct FreezeRequest {
   image: Option<String>,
   pull_timeout_secs: Option<u64>,
   cutover_timeout_secs: Option<u64>,
+  source_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -394,6 +396,9 @@ pub async fn freeze(
   if req.confirm != format!("core-move/{}", req.plan.to) {
     return Err(confirm_required(&req.plan.to).into());
   }
+  if let Some(url) = req.source_url.as_deref() {
+    preflight::validate_url(url)?;
+  }
   let pull_timeout = req.pull_timeout_secs.unwrap_or(540);
   let cutover_timeout = req.cutover_timeout_secs.unwrap_or(90);
   if !(1..=1800).contains(&pull_timeout)
@@ -407,7 +412,7 @@ pub async fn freeze(
     );
   }
   let _operation = s.core_move.operation.lock().await;
-  if s.core_move.frozen() {
+  if s.core_move.frozen() || s.core_move.takeover {
     return Err(busy().into());
   }
   let to = req.plan.to.clone();
@@ -476,7 +481,7 @@ pub async fn freeze(
   })?;
   let lock = s.locks.acquire(LockSpec::Global, "控制面搬迁")?;
   let move_id = random()?;
-  let fence_token = cutover::proof(&s, &move_id);
+  let fence_token = cutover::proof(&s, &move_id)?;
   let previous_routes = plan
     .core_routes
     .iter()
@@ -519,6 +524,7 @@ pub async fn freeze(
     previous_routes,
     participants,
     cutover_timeout_secs: req.cutover_timeout_secs,
+    source_url: req.source_url,
   };
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
@@ -609,7 +615,7 @@ async fn checked_fence(
 ) -> Result<PendingCoreMove, ApiError> {
   let pending = s
     .db
-    .call(|c| Ok(crate::pending::load(c)?.core_move))
+    .call(|c| cutover::load(c))
     .await?
     .filter(|p| {
       p.status.move_id == req.move_id

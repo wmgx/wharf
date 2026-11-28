@@ -34,6 +34,7 @@ async fn restarted_fence(
           previous_routes: Default::default(),
           participants: vec![],
           cutover_timeout_secs: None,
+          source_url: None,
         },
       )
     })

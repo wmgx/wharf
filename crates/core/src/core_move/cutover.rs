@@ -1,3 +1,5 @@
+use hmac::{Hmac, Mac};
+
 use wharf_api_types::agent::{
   CoreMoveAction, CoreMoveControlJob, CoreMoveControlResult,
   SetCoreUrlJob,
@@ -5,6 +7,7 @@ use wharf_api_types::agent::{
 
 use super::*;
 
+const COMPLETED: &str = "core_move.completed";
 pub(super) const LOCAL_TAKEOVER: &str = "core_move.local_takeover";
 pub(crate) const RETIRED: &str = "core_move.retired.";
 const RETAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -28,14 +31,39 @@ pub struct Session {
   status: CoreMoveStatus,
   plan: CoreMovePlan,
   takeover: bool,
+  source_url: Option<String>,
+  cutover_timeout_secs: Option<u64>,
   fence_token: OneTimeSecret,
 }
 
-pub(super) fn proof(s: &Arc<AppState>, id: &str) -> OneTimeSecret {
-  let (signature, _) = s
-    .core_keys()
-    .sign(format!("wharf/core-move/fence/{id}").as_bytes());
-  OneTimeSecret(signature)
+pub(super) fn load(
+  c: &rusqlite::Connection,
+) -> Result<Option<PendingCoreMove>, ApiError> {
+  if let Some(pending) = crate::pending::load(c)?.core_move {
+    return Ok(Some(pending));
+  }
+  db::setting(c, COMPLETED)?
+    .as_deref()
+    .map(serde_json::from_str)
+    .transpose()
+    .map_err(db::json_err)
+}
+
+pub(super) fn proof(
+  s: &AppState,
+  id: &str,
+) -> Result<OneTimeSecret, ApiError> {
+  let secret =
+    std::fs::read(s.data_dir.join(db::CREDENTIALS_KEY_FILE))
+      .map_err(|_| ApiError::internal("无法读取搬迁围栏主密钥"))?;
+  if secret.len() != 32 {
+    return Err(ApiError::internal("搬迁围栏主密钥格式无效"));
+  }
+  let mut mac = Hmac::<Sha256>::new_from_slice(&secret)
+    .map_err(|_| ApiError::internal("无法生成搬迁围栏凭据"))?;
+  mac.update(b"wharf/core-move/fence/v1/");
+  mac.update(id.as_bytes());
+  Ok(OneTimeSecret(hex::encode(mac.finalize().into_bytes())))
 }
 
 pub async fn session(
@@ -49,7 +77,7 @@ pub async fn session(
   auth.require(Perm::Confirm)?;
   let p = s
     .db
-    .call(|c| Ok(crate::pending::load(c)?.core_move))
+    .call(|c| load(c))
     .await?
     .ok_or_else(|| ApiError::not_found("没有待续做的控制面搬迁"))?;
   if req.confirm != format!("core-move/{}", p.status.to)
@@ -57,7 +85,7 @@ pub async fn session(
   {
     return Err(confirm_required(&p.status.to).into());
   }
-  let fence_token = proof(&s, &p.status.move_id);
+  let fence_token = proof(&s, &p.status.move_id)?;
   if hash(&fence_token.0) != p.fence_hash {
     return Err(
       ApiError::new(
@@ -72,6 +100,8 @@ pub async fn session(
     status: p.status,
     plan: p.plan,
     takeover: s.core_move.takeover || !s.core_move.frozen(),
+    source_url: p.source_url,
+    cutover_timeout_secs: p.cutover_timeout_secs,
     fence_token,
   }))
 }
@@ -370,7 +400,7 @@ async fn commit_inner(
 ) -> ApiResult<CoreMoveStatus> {
   let _operation = s.core_move.operation.lock().await;
   let mut p = checked_fence(s, &req).await?;
-  if p.status.phase == "committed" {
+  if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
   }
   if !s.core_move.takeover || !s.core_move.frozen() {
@@ -519,17 +549,28 @@ async fn commit_inner(
   Ok(Json(p.status))
 }
 
+#[derive(Deserialize)]
+pub struct FinishRequest {
+  #[serde(flatten)]
+  fence: FenceRequest,
+  #[serde(default)]
+  complete: bool,
+}
+
 pub async fn finish(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
-  Json(req): Json<FenceRequest>,
+  Json(req): Json<FinishRequest>,
 ) -> ApiResult<CoreMoveStatus> {
   require_move(&auth)?;
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
-  let p = checked_fence(&s, &req).await?;
+  let mut p = checked_fence(&s, &req.fence).await?;
+  if p.status.phase == "done" {
+    return Ok(Json(p.status));
+  }
   if p.status.phase != "committed" || s.core_move.frozen() {
     return Err(
       ApiError::new(ErrorCode::Conflict, "须先提交控制面搬迁").into(),
@@ -569,6 +610,28 @@ pub async fn finish(
     )
     .await?;
   }
+  if req.complete {
+    p.status.phase = "done".into();
+    let saved = p.clone();
+    s.db
+      .call(move |c| {
+        let tx = c.transaction().map_err(db::sql_err)?;
+        if crate::core_backup::target(&tx)?.as_deref()
+          == Some(&saved.status.to)
+        {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "控制面备份仍与当前控制面同机",
+          ));
+        }
+        let text =
+          serde_json::to_string(&saved).map_err(db::json_err)?;
+        db::set_setting(&tx, COMPLETED, Some(&text))?;
+        crate::pending::clear(&tx, KIND, TARGET)?;
+        tx.commit().map_err(db::sql_err)
+      })
+      .await?;
+  }
   Ok(Json(p.status))
 }
 
@@ -597,11 +660,10 @@ async fn rollback_inner(
   let _operation = s.core_move.operation.lock().await;
   let confirmed_loss = req.confirm == "core-move/rollback";
   if confirmed_loss {
-    let p = s
-      .db
-      .call(|c| Ok(crate::pending::load(c)?.core_move))
-      .await?
-      .ok_or_else(|| ApiError::not_found("没有待回退的控制面搬迁"))?;
+    let p =
+      s.db.call(|c| load(c)).await?.ok_or_else(|| {
+        ApiError::not_found("没有待回退的控制面搬迁")
+      })?;
     req.confirm = format!("core-move/{}", p.status.to);
   }
   let mut p = checked_fence(s, &req).await?;

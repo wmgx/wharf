@@ -43,6 +43,8 @@ struct Watchdog {
   acknowledged: bool,
   #[serde(default)]
   retire_at: Option<i64>,
+  #[serde(default)]
+  retired_inode: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -68,6 +70,26 @@ fn deadline(secs: u64) -> Result<i64, ApiError> {
 
 fn valid_id(id: &str, len: usize) -> bool {
   id.len() == len && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn core_image(core: &serde_json::Value) -> Result<&str, ApiError> {
+  core["Image"]
+    .as_str()
+    .filter(|id| {
+      id.strip_prefix("sha256:")
+        .is_some_and(|digest| valid_id(digest, 64))
+    })
+    .ok_or_else(invalid)
+}
+
+fn uses_core_data(core: &serde_json::Value) -> bool {
+  core["Mounts"].as_array().is_some_and(|mounts| {
+    mounts.iter().any(|m| {
+      m["Type"] == "bind"
+        && m["Source"] == "/var/lib/wharf-core"
+        && m["Destination"] == "/var/lib/wharf-core"
+    })
+  })
 }
 
 fn load(path: &Path) -> Result<Watchdog, ApiError> {
@@ -248,13 +270,17 @@ impl Ops {
         container_id,
         expires_at,
       } => {
+        let core = self.core_container(&container_id, ctx).await?;
         if watch.old.as_deref() != Some(&container_id)
           || !watch.acknowledged
           || watch.rolled_back
-          || self.core_container(&container_id, ctx).await?["State"]["Running"]
-            != false
+          || core["State"]["Running"] != false
         {
           return Err(invalid());
+        }
+        if uses_core_data(&core) {
+          watch.retired_inode =
+            Some(self.retired_inode(&core, &job.move_id, ctx).await?);
         }
         watch.retire_at = Some(
           expires_at.max(unix_ms().saturating_add(7 * 86_400_000)),
@@ -454,12 +480,45 @@ impl Ops {
     watch.deadline = None;
     watch.old = None;
     watch.retire_at = None;
+    watch.retired_inode = None;
     watch.stop_at = None;
     watch.next_url = None;
     watch.reload_at = None;
     watch.next_gateways.clear();
     watch.rolled_back = true;
     save(path, watch)
+  }
+
+  async fn retired_inode(
+    &self,
+    core: &serde_json::Value,
+    move_id: &str,
+    ctx: &Ctx,
+  ) -> Result<String, ApiError> {
+    let image = core_image(core)?;
+    let name = format!("wharf-core-retention-{move_id}");
+    let result = self.docker.cmd().args([
+      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
+      "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
+      "--entrypoint", "/usr/bin/stat", image, "-c", "%d:%i", "/retired"
+    ]).timeout(Duration::from_secs(20)).run(ctx).await;
+    match result {
+      Ok(out)
+        if out.success
+          && out.stdout.trim().split_once(':').is_some_and(
+            |(dev, inode)| {
+              dev.parse::<u64>().is_ok()
+                && inode.parse::<u64>().is_ok()
+            },
+          ) =>
+      {
+        Ok(out.stdout.trim().to_owned())
+      }
+      _ => {
+        crate::build::remove_container(&self.docker, &name).await;
+        Err(journal_error())
+      }
+    }
   }
 
   pub(crate) async fn cleanup_retired_core(
@@ -489,13 +548,7 @@ impl Ops {
     let id = watch.old.as_deref().ok_or_else(invalid)?;
     let core = self.core_container(id, ctx).await?;
     if core["State"]["Status"] != "exited"
-      || !core["Mounts"].as_array().is_some_and(|mounts| {
-        mounts.iter().any(|m| {
-          m["Type"] == "bind"
-            && m["Source"] == DATA
-            && m["Destination"] == DATA
-        })
-      })
+      || !uses_core_data(&core)
       || !self
         .docker
         .bind_mount_users(Path::new(DATA), ctx)
@@ -507,13 +560,13 @@ impl Ops {
         "旧容器未停止，或数据目录仍在使用",
       ));
     }
-    let image = core["Image"]
-      .as_str()
-      .filter(|id| {
-        id.strip_prefix("sha256:")
-          .is_some_and(|digest| valid_id(digest, 64))
-      })
-      .ok_or_else(invalid)?;
+    let image = core_image(&core)?;
+    let inode = watch.retired_inode.as_deref().ok_or_else(|| {
+      ApiError::new(
+        ErrorCode::Conflict,
+        "旧数据目录没有可验证的保留记录",
+      )
+    })?;
     let name = format!(
       "wharf-core-cleanup-{}",
       req.extra_project.as_deref().unwrap_or_default()
@@ -521,7 +574,9 @@ impl Ops {
     let result = self.core_docker(&[
       "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
       "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,bind-recursive=disabled",
-      "--entrypoint", "find", image, "/retired", "-xdev", "-mindepth", "1", "-delete"
+      "--entrypoint", "/bin/sh", image, "-ec",
+      "test \"$(stat -c '%d:%i' /retired)\" = \"$1\" && exec find /retired -xdev -mindepth 1 -delete",
+      "cleanup", inode
     ], ctx).await;
     if result.is_err() {
       crate::build::remove_container(&self.docker, &name).await;
@@ -598,12 +653,14 @@ impl Ops {
                 );
               }
             }
-          } else if let Some(id) = &watch.old
+          } else if let Some(id) = watch.old.clone()
             && watch.stop_at.is_some_and(|at| at <= unix_ms())
           {
             let stop = async {
-              ops.core_container(id, &ctx).await?;
-              ops.core_docker(&["stop", "-t", "3", id], &ctx).await?;
+              ops.core_container(&id, &ctx).await?;
+              ops
+                .core_docker(&["stop", "-t", "3", &id], &ctx)
+                .await?;
               if let Some(url) = watch.next_url.take() {
                 let mut joined = ops.move_identity()?;
                 joined.core_url = url;
