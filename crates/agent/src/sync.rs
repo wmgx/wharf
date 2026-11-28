@@ -37,20 +37,28 @@ const RETRY_DELAY: Duration = Duration::from_secs(3);
 const MODULE: &str = "wharf";
 const USER: &str = "wharf";
 
-fn sync_root(
+fn sync_root<'a>(
   kind: SyncKind,
   service: &str,
-) -> Result<&'static Path, ApiError> {
+  data_dir: &'a Path,
+) -> Result<std::borrow::Cow<'a, Path>, ApiError> {
   validate_name("service", service)?;
+  if kind == SyncKind::CoreMovePackage {
+    if !crate::core_move::hex_id(service, 32) {
+      return Err(ApiError::invalid("控制面搬迁编号无效"));
+    }
+    return Ok(data_dir.join("core-move").into());
+  }
   match kind {
     SyncKind::ServiceData | SyncKind::CloneSource => {
-      Ok(Path::new("/srv"))
+      Ok(Path::new("/srv").into())
     }
-    SyncKind::CloneData => Ok(Path::new(service_copy::ROOT)),
-    SyncKind::BackupRepo => Ok(Path::new(BACKUP_ROOT)),
+    SyncKind::CloneData => Ok(Path::new(service_copy::ROOT).into()),
+    SyncKind::BackupRepo => Ok(Path::new(BACKUP_ROOT).into()),
     SyncKind::CoreBackupRepo if service == "wharf-core" => {
-      Ok(Path::new(CORE_BACKUP_ROOT))
+      Ok(Path::new(CORE_BACKUP_ROOT).into())
     }
+    SyncKind::CoreMovePackage => unreachable!(),
     SyncKind::CoreBackupRepo => {
       Err(ApiError::invalid("控制面备份仓库名必须是 wharf-core"))
     }
@@ -119,11 +127,25 @@ fn preserve_nonempty_target(
 
 pub async fn serve(
   s: &SyncServe,
+  data_dir: &Path,
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
-  let base = sync_root(s.kind, &s.service)?;
+  let base = sync_root(s.kind, &s.service, data_dir)?;
+  let base = base.as_ref();
   let root = base.join(&s.service);
-  if s.kind == SyncKind::CloneData {
+  if s.kind == SyncKind::CoreMovePackage {
+    if s.preserve_existing {
+      return Err(ApiError::invalid(
+        "控制面加密包只写入本次暂存目录",
+      ));
+    }
+    let name = crate::dirfd::component(s.service.as_ref())
+      .map_err(|_| ApiError::invalid("控制面搬迁编号无效"))?;
+    crate::dirfd::DirFd::open_absolute(data_dir)
+      .and_then(|dir| dir.ensure_subdir(c"core-move", 0o700))
+      .and_then(|dir| dir.ensure_subdir(&name, 0o700))
+      .map_err(io_err(&root))?;
+  } else if s.kind == SyncKind::CloneData {
     if s.preserve_existing {
       return Err(ApiError::invalid("复制只能写到本次暂存目录"));
     }
@@ -134,7 +156,10 @@ pub async fn serve(
   }
   let bind = parse_ip("监听地址", &s.bind)?;
   let allow = parse_ip("发送端地址", &s.allow)?;
-  if s.kind != SyncKind::CloneData {
+  if !matches!(
+    s.kind,
+    SyncKind::CloneData | SyncKind::CoreMovePackage
+  ) {
     crate::dirfd::ensure_beneath(base, Path::new(&s.service))?;
   }
   if s.require_empty
@@ -264,12 +289,14 @@ pub async fn serve(
 
 pub async fn push(
   p: &SyncPush,
+  data_dir: &Path,
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
   if p.kind == SyncKind::CloneData {
     return Err(ApiError::invalid("复制暂存目录只能作为接收端"));
   }
-  let base = sync_root(p.kind, &p.service)?;
+  let base = sync_root(p.kind, &p.service, data_dir)?;
+  let base = base.as_ref();
   let root = base.join(&p.service);
   let host = parse_ip("接收端地址", &p.host)?;
   let opened =
@@ -378,7 +405,14 @@ fn rsync_args(
   bwlimit_kbps: Option<u32>,
 ) -> Vec<String> {
   let mut args = vec!["-aH", "--numeric-ids"];
-  if kind == SyncKind::CloneSource {
+  if kind == SyncKind::CoreMovePackage {
+    args.extend([
+      "--partial",
+      "--checksum",
+      "--include=/bundle.enc",
+      "--exclude=*",
+    ]);
+  } else if kind == SyncKind::CloneSource {
     args.extend(["--delete", "--checksum", "--one-file-system"]);
   } else if !kind.is_service_data() {
     args.extend([
@@ -633,7 +667,10 @@ mod tests {
       bwlimit_kbps: None,
     };
     assert_eq!(
-      push(&job, &Ctx::detached()).await.unwrap_err().code,
+      push(&job, Path::new("/tmp"), &Ctx::detached())
+        .await
+        .unwrap_err()
+        .code,
       ErrorCode::NotFound
     );
   }
@@ -641,11 +678,22 @@ mod tests {
   #[test]
   fn only_service_dirs() {
     assert_eq!(
-      sync_root(SyncKind::ServiceData, "blog").unwrap(),
+      sync_root(SyncKind::ServiceData, "blog", Path::new("/tmp"))
+        .unwrap()
+        .as_ref(),
       Path::new("/srv")
     );
-    assert!(sync_root(SyncKind::ServiceData, "../etc").is_err());
-    assert!(sync_root(SyncKind::ServiceData, "a/b").is_err());
-    assert!(sync_root(SyncKind::CoreBackupRepo, "blog").is_err());
+    assert!(
+      sync_root(SyncKind::ServiceData, "../etc", Path::new("/tmp"))
+        .is_err()
+    );
+    assert!(
+      sync_root(SyncKind::ServiceData, "a/b", Path::new("/tmp"))
+        .is_err()
+    );
+    assert!(
+      sync_root(SyncKind::CoreBackupRepo, "blog", Path::new("/tmp"))
+        .is_err()
+    );
   }
 }

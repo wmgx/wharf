@@ -1,0 +1,354 @@
+use std::{
+  net::{IpAddr, SocketAddr},
+  sync::Arc,
+  time::Duration,
+};
+
+use axum::{Json, extract::State};
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use wharf_api_types::{
+  ApiError, ErrorCode,
+  agent::{AgentOp, CoreMoveCheckJob},
+  spec::GatewayKind,
+  view::{CoreMovePlan, CoreMovePreflight},
+};
+
+use super::require_move;
+use crate::{api::ApiResult, auth::Auth, state::AppState};
+
+const MIB: u64 = 1024 * 1024;
+const PROBE: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlanQuery {
+  pub(super) to: String,
+  listen: Option<SocketAddr>,
+  core_url: Option<String>,
+  backup_to: Option<String>,
+  memory: Option<u64>,
+  memory_swap: Option<u64>,
+  via: Option<String>,
+  bwlimit: Option<u32>,
+  #[serde(default)]
+  force_memory: bool,
+  #[serde(default)]
+  archive_existing: bool,
+}
+
+pub async fn plan(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  axum::extract::Query(req): axum::extract::Query<PlanQuery>,
+) -> ApiResult<CoreMovePlan> {
+  require_move(&auth)?;
+  Ok(Json(make_plan(&s, req).await?))
+}
+
+fn memory_ok(
+  p: &CoreMovePreflight,
+  memory: u64,
+  memory_swap: u64,
+) -> bool {
+  p.mem_available.saturating_add(p.swap_free) >= memory_swap
+    && (p.mem_available >= memory
+      || (p.swap_total >= memory_swap
+        && p.mem_available >= memory.min(160 * MIB)))
+}
+
+pub(super) async fn make_plan(
+  s: &AppState,
+  req: PlanQuery,
+) -> Result<CoreMovePlan, ApiError> {
+  let snap = crate::snapshot::load(&s.db).await?;
+  let world = &snap.world;
+  let from = crate::core_node::server_of(&snap).ok_or_else(|| {
+    ApiError::invalid("还未识别现控制面所在的服务器")
+      .suggest("wharf ops core addresses")
+  })?;
+  if from == req.to {
+    return Err(ApiError::invalid("目标机已经是控制面所在服务器"));
+  }
+  if !world.servers.contains_key(&req.to) {
+    return Err(crate::world::server_not_found(&req.to));
+  }
+  s.hub.require_core_move(&from)?;
+  s.hub.require_core_move(&req.to)?;
+  let net = snap.net(world);
+  let private_pair = net.private.contains_key(&from)
+    && net.private.contains_key(&req.to);
+  let transfer = match req.via.as_deref().unwrap_or("auto") {
+    "auto"
+      if private_pair
+        && net.reach.get(&(from.clone(), req.to.clone()))
+          == Some(&true) =>
+    {
+      "auto"
+    }
+    "auto" | "core-http" => "core-http",
+    "direct" if private_pair => "direct",
+    "direct" => {
+      return Err(ApiError::invalid(
+        "直连搬迁需要源机和目标机都有内网地址",
+      ));
+    }
+    _ => {
+      return Err(ApiError::invalid(
+        "传输方式须为 auto、direct 或 core-http",
+      ));
+    }
+  };
+  if req.bwlimit == Some(0) {
+    return Err(ApiError::invalid("传输限速必须大于零"));
+  }
+  let listen = req
+    .listen
+    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7700)));
+  if listen.port() == 0
+    || !crate::source_trust::is_private_or_mesh(listen.ip())
+    || listen.ip().is_unspecified()
+  {
+    return Err(ApiError::invalid(
+      "控制面监听必须使用回环或目标机内网 IP 和非零端口",
+    ));
+  }
+  if !listen.ip().is_loopback()
+    && !target_address(&net, &req.to, listen.ip())
+  {
+    return Err(ApiError::invalid("监听地址不属于目标服务器"));
+  }
+  let mut core_routes = Vec::new();
+  let mut remote = false;
+  let mut unavailable = false;
+  for (name, row) in &world.routes {
+    if !crate::join::is_core_route(
+      world,
+      &net,
+      &row.spec,
+      s.listen_port,
+    ) {
+      continue;
+    }
+    let gateway = world
+      .route_gateway(&row.spec)
+      .and_then(|gateway| world.gateways.get(gateway))
+      .ok_or_else(|| ApiError::invalid("控制面路由没有可用网关"))?;
+    if gateway.spec.server != req.to
+      || gateway.spec.kind != GatewayKind::Caddy
+    {
+      remote = true;
+      unavailable |= net
+        .reach
+        .get(&(gateway.spec.server.clone(), req.to.clone()))
+        == Some(&false);
+    }
+    core_routes.push(name.clone());
+  }
+  if listen.ip().is_loopback() && (remote || core_routes.is_empty()) {
+    return Err(
+      ApiError::invalid(
+        "没有能访问目标机回环监听地址的控制面 Caddy 路由",
+      )
+      .suggest(format!(
+        "wharf gateway add <name> --server {} --apply",
+        req.to
+      ))
+      .suggest(format!(
+        "wharf ops core move --to {} --listen <目标机内网地址>:7700",
+        req.to
+      )),
+    );
+  }
+  if unavailable {
+    return Err(ApiError::invalid(
+      "控制面现有网关无法连接目标机内网地址",
+    ));
+  }
+  let core_url = if let Some(url) = req.core_url {
+    let parsed = reqwest::Url::parse(&url)
+      .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+      || parsed.host().is_none()
+      || !parsed.username().is_empty()
+      || parsed.password().is_some()
+      || parsed.query().is_some()
+      || parsed.fragment().is_some()
+    {
+      return Err(ApiError::invalid(
+        "控制面连接地址必须为不含凭据的 HTTP(S) URL",
+      ));
+    }
+    url
+  } else if core_routes.is_empty() {
+    return Err(ApiError::invalid(
+      "没有控制面路由，需通过 --core-url 指定新控制面地址",
+    ));
+  } else {
+    s.public_url
+      .clone()
+      .or_else(|| {
+        crate::join::route_urls(world, &net, s.listen_port)
+          .into_iter()
+          .next()
+      })
+      .ok_or_else(|| ApiError::invalid("无法确定控制面连接地址"))?
+  };
+  let backup_target =
+    s.db.call(|c| crate::core_backup::target(c)).await?;
+  let backup_to = if backup_target.as_deref() == Some(&req.to) {
+    let to = req.backup_to.unwrap_or_else(|| from.clone());
+    if to == req.to || !world.servers.contains_key(&to) {
+      return Err(ApiError::invalid(
+        "控制面备份目标必须是另一台已登记的服务器",
+      ));
+    }
+    Some(to)
+  } else {
+    None
+  };
+  let memory_bytes = req.memory.unwrap_or(256 * MIB);
+  let memory_swap_bytes =
+    req.memory_swap.unwrap_or(memory_bytes.saturating_mul(2));
+  if memory_bytes < 64 * MIB || memory_swap_bytes < memory_bytes {
+    return Err(ApiError::invalid(
+      "内存至少为 64 MiB，内存与 swap 总上限不能低于内存上限",
+    ));
+  }
+  let base = s
+    .data_dir
+    .join("wharf.db")
+    .metadata()
+    .map_err(crate::core_export::io_error)?
+    .len();
+  let wal = s
+    .data_dir
+    .join("wharf.db-wal")
+    .metadata()
+    .map_or(0, |m| m.len());
+  let needed_disk_bytes = base
+    .saturating_add(wal)
+    .saturating_mul(3)
+    .saturating_add(64 * MIB);
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let preflight: CoreMovePreflight = s
+    .hub
+    .call(
+      &req.to,
+      AgentOp::CoreMoveCheck(CoreMoveCheckJob {
+        listen,
+        source_container: None,
+      }),
+      PROBE,
+      None,
+      &cancel,
+    )
+    .await?;
+  if !preflight.containerized
+    || !preflight.docker_sock_ok
+    || !preflight.host_network
+  {
+    return Err(ApiError::invalid(
+      "目标机 agent 必须在容器内运行、挂载 Docker socket 并使用宿主机网络",
+    ));
+  }
+  if preflight.existing_container || preflight.port_in_use {
+    return Err(
+      ApiError::invalid(
+        "目标机已有 wharf-core 容器或监听端口已被占用",
+      )
+      .with_hint(
+        "检查目标机的控制面容器和监听端口，或显式指定 --listen",
+      ),
+    );
+  }
+  if preflight.existing_data_nonempty && !req.archive_existing {
+    return Err(
+      ApiError::new(
+        ErrorCode::ConfirmRequired,
+        "目标机控制面数据目录非空",
+      )
+      .with_hint("确认归档旧数据后加 --archive-existing"),
+    );
+  }
+  if !memory_ok(&preflight, memory_bytes, memory_swap_bytes)
+    && !req.force_memory
+  {
+    return Err(ApiError::invalid("目标机可用内存和 swap 不满足搬迁门槛")
+      .with_hint("释放内存或增加 swap，也可用 --memory 显式调小内存上限或用 --force-memory 覆盖"));
+  }
+  if preflight.disk_avail < needed_disk_bytes {
+    return Err(
+      ApiError::invalid("目标机暂存目录磁盘空间不足")
+        .with_hint("释放目标机磁盘空间后重新 plan"),
+    );
+  }
+  let mut warnings = Vec::new();
+  if !preflight.host_data_visible {
+    warnings.push("标准 agent 无法直接读取宿主机控制面数据目录，离线还原前会再次检查".into());
+  }
+  if let Ok(entries) = std::fs::read_dir(s.data_dir.join("uploads")) {
+    let size: u64 = entries
+      .flatten()
+      .filter_map(|entry| entry.metadata().ok())
+      .filter(|m| m.is_file())
+      .map(|m| m.len())
+      .fold(0, u64::saturating_add);
+    if size > 0 {
+      warnings.push(format!(
+        "uploads/ 有 {size} 字节构建缓存，按需重新部署"
+      ));
+    }
+  }
+  Ok(CoreMovePlan {
+    from,
+    to: req.to,
+    listen: listen.to_string(),
+    core_url,
+    core_routes,
+    transfer: transfer.into(),
+    bwlimit_kbps: req.bwlimit,
+    memory_bytes,
+    memory_swap_bytes,
+    needed_disk_bytes,
+    preflight,
+    backup_to,
+    warnings,
+    archive_existing: req.archive_existing,
+  })
+}
+
+fn target_address(
+  net: &crate::render::Net,
+  to: &str,
+  ip: IpAddr,
+) -> bool {
+  net.private.get(to).is_some_and(|a| a.ip.parse() == Ok(ip))
+    || net
+      .lan_ips
+      .get(to)
+      .into_iter()
+      .chain(net.lan_addrs.get(to))
+      .flatten()
+      .any(|s| s.parse() == Ok(ip))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn preflight_uses_available_memory_and_swap() {
+    let mut report = CoreMovePreflight {
+      mem_available: 512 * MIB,
+      ..Default::default()
+    };
+    assert!(memory_ok(&report, 256 * MIB, 512 * MIB));
+    report.mem_available = 180 * MIB;
+    report.swap_total = 1024 * MIB;
+    report.swap_free = 400 * MIB;
+    assert!(memory_ok(&report, 256 * MIB, 512 * MIB));
+    report.swap_free = 100 * MIB;
+    assert!(!memory_ok(&report, 256 * MIB, 512 * MIB));
+  }
+}

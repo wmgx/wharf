@@ -93,6 +93,7 @@ pub struct TunnelDeletePayload {
 
 #[derive(Default)]
 pub struct PendingState {
+  pub core_move: Option<crate::core_move::PendingCoreMove>,
   pub clones: BTreeSet<String>,
   pub migrations: BTreeMap<String, Migration>,
   pub adopt_data:
@@ -140,6 +141,10 @@ pub fn load(c: &Connection) -> Result<PendingState, ApiError> {
     match kind.as_str() {
       "clone_data" => {
         pending.clones.insert(key);
+      }
+      crate::core_move::KIND => {
+        pending.core_move =
+          Some(serde_json::from_str(&payload).map_err(json_err)?);
       }
       crate::backup_move::KIND => {
         pending.backup_moves.insert(
@@ -227,6 +232,20 @@ fn put(
     params![kind,target,run_id,plan_id,instance,payload,db::now_ms()],
   ).map_err(sql_err)?;
   Ok(())
+}
+
+pub(crate) fn put_core_move(
+  c: &Connection,
+  id: &str,
+  pending: &crate::core_move::PendingCoreMove,
+) -> Result<(), ApiError> {
+  put(
+    c,
+    (crate::core_move::KIND, "wharf-core"),
+    (id, id),
+    None,
+    pending,
+  )
 }
 
 pub fn put_gateway_down(

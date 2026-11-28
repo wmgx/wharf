@@ -106,6 +106,7 @@ struct Conn {
   data_ops: bool,
   safe_backup: bool,
   backup_move: bool,
+  core_move_v1: bool,
   backup_v2: bool,
   build_v2: bool,
   deploy_v2: bool,
@@ -134,6 +135,22 @@ fn check_data_cleanup(
 }
 
 impl Conn {
+  fn require_core_move(&self, server: &str) -> Result<(), ApiError> {
+    if self.upgrade_only || !self.core_move_v1 {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持控制面搬迁"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级全部 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
+    Ok(())
+  }
+
   fn deliver_reply(&self, msg: AgentMsg) {
     match msg {
       AgentMsg::Progress { id, line } => {
@@ -541,6 +558,17 @@ impl Hub {
       return Err(safe_migrate_required(server));
     }
     Ok(())
+  }
+
+  pub fn require_core_move(
+    &self,
+    server: &str,
+  ) -> Result<(), ApiError> {
+    lock(&self.conns)
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?
+      .require_core_move(server)
   }
 
   pub fn supports_backup_move(&self, server: &str) -> bool {
@@ -1198,6 +1226,17 @@ impl Hub {
   ) -> Result<T, ApiError> {
     if matches!(
       &op,
+      AgentOp::CoreMoveCheck(_)
+        | AgentOp::CoreMovePrepare(_)
+        | AgentOp::CoreMoveFetch(_)
+        | AgentOp::CoreMoveStage(_)
+    ) || matches!(&op, AgentOp::SyncServe(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
+      || matches!(&op, AgentOp::SyncPush(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
+    {
+      conn.require_core_move(server)?;
+    }
+    if matches!(
+      &op,
       AgentOp::CleanupScan(_) | AgentOp::CleanupDelete(_)
     ) {
       check_data_cleanup(server, &conn)?;
@@ -1829,6 +1868,7 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
+    core_move_v1,
     backup_v2,
     build_v2,
     deploy_v2,
@@ -2024,6 +2064,7 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
+    core_move_v1,
     backup_v2,
     build_v2,
     deploy_v2,

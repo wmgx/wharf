@@ -2819,3 +2819,61 @@ pub struct DataCleanupExecRequest {
   #[serde(default)]
   pub confirm: Option<String>,
 }
+
+#[derive(
+  Default, Debug, Clone, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(default)]
+pub struct CoreMovePreflight {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_image: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub source_image_id: Option<String>,
+  pub containerized: bool,
+  pub docker_sock_ok: bool,
+  pub host_network: bool,
+  pub mem_total: u64,
+  pub mem_available: u64,
+  pub swap_total: u64,
+  pub swap_free: u64,
+  pub disk_avail: u64,
+  pub existing_container: bool,
+  pub existing_data_nonempty: bool,
+  pub host_data_visible: bool,
+  pub port_in_use: bool,
+}
+
+#[derive(
+  Default, Debug, Clone, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(default)]
+pub struct CoreMovePlan {
+  pub from: String,
+  pub to: String,
+  pub listen: String,
+  pub core_url: String,
+  pub core_routes: Vec<String>,
+  pub transfer: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub bwlimit_kbps: Option<u32>,
+  pub memory_bytes: u64,
+  pub memory_swap_bytes: u64,
+  pub needed_disk_bytes: u64,
+  pub preflight: CoreMovePreflight,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub backup_to: Option<String>,
+  pub warnings: Vec<String>,
+  pub archive_existing: bool,
+}
+
+#[derive(
+  Default, Debug, Clone, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(default)]
+pub struct CoreMoveStatus {
+  pub move_id: String,
+  pub from: String,
+  pub to: String,
+  pub phase: String,
+  pub started_at: i64,
+}

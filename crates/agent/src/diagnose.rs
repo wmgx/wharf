@@ -312,7 +312,7 @@ async fn listeners(
   }
 }
 
-fn parse_tcp(text: &str) -> Vec<SocketAddr> {
+pub(crate) fn parse_tcp(text: &str) -> Vec<SocketAddr> {
   text
     .lines()
     .filter_map(|line| {

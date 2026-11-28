@@ -400,6 +400,7 @@ mod tests {
       resumed_at: Default::default(),
       edge_syncing: Default::default(),
       cleanup_cache: Default::default(),
+      core_move: Default::default(),
     });
     state
       .db

@@ -777,6 +777,48 @@ export interface CoreKeyView {
   public_key: string;
 }
 
+export interface CoreMovePlan {
+  archive_existing: boolean;
+  backup_to?: string | null;
+  bwlimit_kbps?: number | null;
+  core_routes: string[];
+  core_url: string;
+  from: string;
+  listen: string;
+  memory_bytes: number;
+  memory_swap_bytes: number;
+  needed_disk_bytes: number;
+  preflight: CoreMovePreflight;
+  to: string;
+  transfer: string;
+  warnings: string[];
+}
+
+export interface CoreMovePreflight {
+  containerized: boolean;
+  disk_avail: number;
+  docker_sock_ok: boolean;
+  existing_container: boolean;
+  existing_data_nonempty: boolean;
+  host_data_visible: boolean;
+  host_network: boolean;
+  mem_available: number;
+  mem_total: number;
+  port_in_use: boolean;
+  source_image?: string | null;
+  source_image_id?: string | null;
+  swap_free: number;
+  swap_total: number;
+}
+
+export interface CoreMoveStatus {
+  from: string;
+  move_id: string;
+  phase: string;
+  started_at: number;
+  to: string;
+}
+
 export interface CoreSnapshotsView {
   dir_bytes: number;
   max_count: number;

@@ -474,6 +474,14 @@ async fn build(
   let _maintenance = state
     .locks
     .acquire(LockSpec::CoreMaintenance, "导出控制面备份")?;
+  build_locked(state, password, cancel).await
+}
+
+pub(crate) async fn build_locked(
+  state: Arc<AppState>,
+  password: String,
+  cancel: CancellationToken,
+) -> Result<(TempDir, PathBuf, u64, String), ApiError> {
   let _key = state.key.operation.lock().await;
   let data_dir = &state.data_dir;
   let needed = ["wharf.db", "wharf.db-wal"]

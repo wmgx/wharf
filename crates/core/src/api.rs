@@ -164,6 +164,26 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/core/safe-mode", get(crate::state::safe_mode))
     .route("/api/core/resume", post(crate::state::resume))
     .route(
+      "/api/core/move/plan",
+      get(crate::core_move::plan)
+        .layer(axum::Extension(crate::auth::SkipAuthActivity)),
+    )
+    .route("/api/core/move/status", get(crate::core_move::status))
+    .route("/api/core/move/freeze", post(crate::core_move::freeze))
+    .route(
+      "/api/core/move/unfreeze",
+      post(crate::core_move::unfreeze),
+    )
+    .route(
+      "/api/core/move/export",
+      post(crate::core_move::export_bundle),
+    )
+    .route("/api/core/move/stage", post(crate::core_move::stage))
+    .route(
+      "/agent/core-move/{move_id}/{sha256}",
+      get(crate::core_move::download_bundle),
+    )
+    .route(
       "/api/core/snapshots",
       get(crate::db_snapshot::list_api)
         .post(crate::db_snapshot::create_api),
@@ -720,6 +740,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         crate::web::serve(uri).await
       }
     })
+    .layer(axum::middleware::from_fn_with_state(
+      state.clone(),
+      crate::core_move::freeze_guard,
+    ))
     .layer(axum::middleware::from_fn_with_state(
       state.clone(),
       crate::audit::layer,

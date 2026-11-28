@@ -45,6 +45,7 @@ pub struct Ops {
   pub data_dir: std::path::PathBuf,
   locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   extracts: crate::restic::ExtractStore,
+  core_move: tokio::sync::Mutex<()>,
   restic_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
@@ -63,6 +64,7 @@ impl Ops {
       docker,
       reporter,
       core_url,
+      core_move: Default::default(),
       host_shell,
       extracts: crate::restic::ExtractStore::new(&data_dir),
       data_dir,
@@ -119,6 +121,17 @@ impl Ops {
     .map_err(|e| ApiError::internal(format!("更新通信身份失败：{e}")))
   }
 
+  async fn acquire_core_move(
+    &self,
+    ctx: &Ctx,
+  ) -> Result<tokio::sync::MutexGuard<'_, ()>, ApiError> {
+    tokio::select! {
+      biased;
+      _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "控制面搬迁操作已取消")),
+      guard = self.core_move.lock() => Ok(guard),
+    }
+  }
+
   pub async fn handle(
     &self,
     op: AgentOp,
@@ -134,6 +147,38 @@ impl Ops {
       AgentOp::ProbeCoreHost(probe) => to_value(
         crate::core_probe::run(&self.docker, &probe, ctx).await?,
       ),
+      AgentOp::CoreMoveCheck(job) => to_value(
+        crate::core_move::check(&self.docker, job, ctx).await?,
+      ),
+      AgentOp::CoreMovePrepare(job) => to_value(
+        crate::core_move::prepare(&self.docker, job, ctx).await?,
+      ),
+      AgentOp::CoreMoveFetch(job) => {
+        let _guard = self.acquire_core_move(ctx).await?;
+        to_value(
+          crate::core_move::fetch(
+            &self.data_dir,
+            &self.core_url,
+            job,
+            ctx,
+          )
+          .await?,
+        )
+      }
+
+      AgentOp::CoreMoveStage(job) => {
+        let _guard = self.acquire_core_move(ctx).await?;
+        to_value(
+          crate::core_move::stage(
+            &self.docker,
+            &self.data_dir,
+            job,
+            ctx,
+          )
+          .await?,
+        )
+      }
+
       AgentOp::Report => to_value(self.reporter.report(true).await),
       AgentOp::ListImages => {
         to_value(crate::images::list(&self.docker, ctx).await?)
@@ -399,21 +444,30 @@ impl Ops {
       ),
       AgentOp::SyncServe(s) => {
         check_project(&s.service)?;
-        if s.kind.is_service_data() {
+        if s.kind == wharf_api_types::agent::SyncKind::CoreMovePackage
+        {
+          let _guard = self.acquire_core_move(ctx).await?;
+          crate::sync::serve(&s, &self.data_dir, ctx).await
+        } else if s.kind.is_service_data() {
           let _guard = self.lock_data(&s.service, ctx).await?;
-          crate::sync::serve(&s, ctx).await
+          crate::sync::serve(&s, &self.data_dir, ctx).await
         } else {
           let _guard = self.lock_backup_repo(&s.service, ctx).await?;
-          crate::sync::serve(&s, ctx).await
+          crate::sync::serve(&s, &self.data_dir, ctx).await
         }
       }
       AgentOp::SyncPush(p) => {
+        if p.kind == wharf_api_types::agent::SyncKind::CoreMovePackage
+        {
+          let _guard = self.acquire_core_move(ctx).await?;
+          return crate::sync::push(&p, &self.data_dir, ctx).await;
+        }
         let _guard = if p.kind.is_service_data() {
           None
         } else {
           Some(self.lock_backup_repo(&p.service, ctx).await?)
         };
-        crate::sync::push(&p, ctx).await
+        crate::sync::push(&p, &self.data_dir, ctx).await
       }
       AgentOp::AdoptDataInspect(job) => to_value(
         crate::adopt_data::inspect(

@@ -194,6 +194,7 @@ pub enum SyncKind {
   CoreBackupRepo,
   CloneData,
   CloneSource,
+  CoreMovePackage,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1574,4 +1575,65 @@ pub struct CleanupDeleteResult {
   pub blocked_by: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub detail: Option<String>,
+}
+
+/// 搬迁预检只读探测目标宿主机。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMoveCheckJob {
+  pub listen: std::net::SocketAddr,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_container: Option<String>,
+}
+
+pub type CoreMoveCheckResult = crate::view::CoreMovePreflight;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMovePrepareJob {
+  pub image: String,
+  pub pull: PullPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMovePrepareResult {
+  pub image_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMoveFetchJob {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_source: Option<std::net::SocketAddr>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub verify_only: bool,
+  pub move_id: String,
+  pub sha256: String,
+  pub size_bytes: u64,
+  pub token: OneTimeSecret,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMoveFetchResult {
+  pub bytes_written: u64,
+  pub resumed_from: u64,
+  pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMoveStageJob {
+  pub move_id: String,
+  pub sha256: String,
+  pub size_bytes: u64,
+  pub image: String,
+  pub listen: std::net::SocketAddr,
+  pub memory_bytes: u64,
+  pub memory_swap_bytes: u64,
+  #[serde(default)]
+  pub archive_existing: bool,
+  pub password: OneTimeSecret,
+  #[serde(default)]
+  pub container_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreMoveStageResult {
+  pub container_id: String,
 }

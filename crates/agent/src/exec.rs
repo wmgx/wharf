@@ -86,11 +86,22 @@ pub fn tail_lines(text: &str, n: usize) -> String {
 /// 单个流最多保留的字节数，防止输出把内存撑爆。
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 
+struct Stdin(Vec<u8>);
+
+impl Drop for Stdin {
+  fn drop(&mut self) {
+    for byte in &mut self.0 {
+      // 输入可能是加密通道传来的口令。
+      unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+  }
+}
+
 pub struct Cmd {
   program: String,
   args: Vec<String>,
   cwd: Option<std::path::PathBuf>,
-  input: Option<Vec<u8>>,
+  input: Option<Stdin>,
   env: Vec<(String, String)>,
   clear_env: bool,
   timeout: Duration,
@@ -161,7 +172,7 @@ impl Cmd {
   }
 
   pub fn input(mut self, input: Vec<u8>) -> Self {
-    self.input = Some(input);
+    self.input = Some(Stdin(input));
     self
   }
 
@@ -341,7 +352,7 @@ impl Cmd {
       child.stdin.take().zip(self.input.take())
     {
       tokio::spawn(async move {
-        let _ = stdin.write_all(&input).await;
+        let _ = stdin.write_all(&input.0).await;
       });
     }
     let pid = child.id();
