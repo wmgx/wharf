@@ -560,6 +560,33 @@ mod tests {
       move_routes(&world, &net, 7700, "s2", private).unwrap(),
       [host]
     );
+    world.gateways.get_mut("g").unwrap().spec.kind =
+      GatewayKind::CloudflareTunnel;
+    assert!(move_routes(&world, &net, 7700, "s2", loopback).is_err());
+    assert_eq!(
+      move_routes(&world, &net, 7700, "s2", private).unwrap(),
+      [host]
+    );
+    let gate_host = "app.example.test";
+    world.gateways.insert(
+      "gate".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(
+          json!({"kind":"caddy","server":"s4"}),
+        )
+        .unwrap(),
+        version: 1,
+      },
+    );
+    world.routes.insert(gate_host.into(), crate::world::RouteRow {
+      id: "gate-route".into(),
+      version: 1,
+      spec: serde_json::from_value(json!({"hostname":gate_host,"gateway":"gate","upstream":"127.0.0.1:8080","sso":{"mode":"gate"}})).unwrap(),
+    });
+    assert_eq!(
+      route_agents(&world, &[host.into()]),
+      ["s3", "s4"].into()
+    );
   }
 
   #[test]
