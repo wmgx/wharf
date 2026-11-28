@@ -819,7 +819,7 @@ export interface CoreMoveStatus {
   started_at: number;
   to: string;
   transfer_progress?: string | null;
-  warnings?: Array<string>;
+  warnings?: string[];
 }
 
 export interface CoreSnapshotsView {
