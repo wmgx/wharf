@@ -50,7 +50,7 @@ fn old_hello_has_no_host_shell_capability() {
     service_repair,
     safe_backup,
     backup_move,
-    core_move_v1,
+    core_move_m1,
     backup_v2,
     build_v2,
     safe_rollback,
@@ -88,7 +88,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!service_copy && !crash_guard && !service_repair);
   assert!(!safe_backup);
   assert!(!backup_move);
-  assert!(!core_move_v1);
+  assert!(!core_move_m1);
   assert!(!backup_v2);
   assert!(!build_v2);
   assert!(!safe_rollback);
@@ -161,7 +161,7 @@ fn old_core_ignores_new_hello_capability() {
     data_ops: false,
     safe_backup: true,
     backup_move: false,
-    core_move_v1: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: true,
     deploy_v2: false,
@@ -458,7 +458,7 @@ impl Hub {
         data_ops: false,
         safe_backup: false,
         backup_move: false,
-        core_move_v1: false,
+        core_move_m1: false,
         backup_v2: false,
         build_v2: false,
         deploy_v2: false,
@@ -624,7 +624,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     data_ops: false,
     safe_backup: false,
     backup_move: false,
-    core_move_v1: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: false,
     deploy_v2: false,
@@ -716,7 +716,7 @@ fn probe_connection(
     data_ops: false,
     safe_backup: false,
     backup_move: false,
-    core_move_v1: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: false,
     deploy_v2: false,

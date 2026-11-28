@@ -215,7 +215,7 @@ mod tests {
   use super::*;
 
   #[test]
-  fn core_mesh_guard_keeps_tunnel_public() {
+  fn core_mesh_guard_keeps_tunnel_and_uploads_public() {
     let guard = SiteProtection {
       core_ranges: vec!["100.64.0.2/32".into()],
       use_client_ip: true,

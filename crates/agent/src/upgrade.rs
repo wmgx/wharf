@@ -87,7 +87,7 @@ pub(crate) async fn inspect(
 }
 
 /// `ghcr.io/o/wharf-agent:latest` → `ghcr.io/o/wharf-agent`。
-fn repository(image: &str) -> &str {
+pub(crate) fn repository(image: &str) -> &str {
   let image = image.split('@').next().unwrap_or(image);
   match image.rsplit_once(':') {
     Some((repo, tag)) if !tag.contains('/') => repo,

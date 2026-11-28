@@ -334,16 +334,20 @@ pub async fn push(
   // 跨地域的内网连接偶尔建不上（SYN 被丢），rsync 是幂等的，失败就重试。
   let mut attempt = 1;
   loop {
-    let result = Cmd::new("rsync")
+    let command = Cmd::new("rsync")
       .args(rsync_args(p.pass, p.kind, p.bwlimit_kbps))
       .arg(format!("{}/", source.display()))
       .arg(format!("rsync://{USER}@{host}:{}/{MODULE}/", p.port))
       // 口令走环境变量，不出现在命令行里。
       .env("RSYNC_PASSWORD", &p.password.0)
       .timeout(PUSH_TIMEOUT)
-      .stream(true)
-      .run(ctx)
-      .await?;
+      .stream(true);
+    let command = if p.kind == SyncKind::CoreMovePackage {
+      command.carriage_progress()
+    } else {
+      command
+    };
+    let result = command.run(ctx).await?;
     let code = result.code;
     match classify_rsync_exit(code, p.pass) {
       RsyncOutcome::Ok => {
@@ -411,6 +415,8 @@ fn rsync_args(
       "--checksum",
       "--include=/bundle.enc",
       "--exclude=*",
+      "--info=progress2",
+      "--outbuf=N",
     ]);
   } else if kind == SyncKind::CloneSource {
     args.extend(["--delete", "--checksum", "--one-file-system"]);
@@ -428,7 +434,11 @@ fn rsync_args(
     "--stats",
     "--human-readable",
     "--contimeout=15",
-    "--timeout=300",
+    if kind == SyncKind::CoreMovePackage {
+      "--timeout=60"
+    } else {
+      "--timeout=300"
+    },
   ]);
   let mut args: Vec<_> =
     args.into_iter().map(str::to_string).collect();

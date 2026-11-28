@@ -230,7 +230,9 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      round(&state).await;
+      if let Some(_write) = state.core_move.background_write().await {
+        round(&state).await;
+      }
     }
   });
 }

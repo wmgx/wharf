@@ -115,16 +115,42 @@ pub async fn check(
       .ok_or_else(|| failed("无法识别旧控制面镜像 ID"))?;
     let image =
       crate::upgrade::inspect(docker, source_image_id, ctx).await?;
-    let source_image = image["RepoDigests"]
-      .as_array()
-      .and_then(|digests| {
-        digests.iter().find_map(serde_json::Value::as_str)
-      })
-      .or_else(|| container["Config"]["Image"].as_str())
+    let configured = container["Config"]["Image"]
+      .as_str()
       .ok_or_else(|| failed("无法识别旧控制面镜像引用"))?;
+    let named = image_reference(configured, None).or_else(|_| {
+      image["RepoTags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .find_map(|tag| image_reference(tag, None).ok())
+        .ok_or_else(|| {
+          failed("无法识别旧控制面镜像名称，请显式指定 --image")
+        })
+    })?;
+    let (registry, path, _) = crate::docker::split_image(&named.0);
+    let digest = named
+      .1
+      .or_else(|| {
+        image["RepoDigests"]
+          .as_array()
+          .into_iter()
+          .flatten()
+          .filter_map(serde_json::Value::as_str)
+          .filter_map(|reference| reference.split_once('@'))
+          .find_map(|(name, digest)| {
+            let (r, p, _) = crate::docker::split_image(name);
+            (r == registry && p == path && valid_image_id(digest))
+              .then(|| digest.to_string())
+          })
+      })
+      .ok_or_else(|| {
+        failed("旧控制面镜像没有可拉取的 digest，请显式指定 --image")
+      })?;
     return Ok(CoreMoveCheckResult {
-      source_image: Some(source_image.into()),
-      source_image_id: Some(source_image_id.into()),
+      source_image: Some(named.0),
+      source_image_digest: Some(digest),
       ..Default::default()
     });
   }
@@ -134,15 +160,15 @@ pub async fn check(
       .map_err(io_error)?,
   )
   .ok_or_else(|| failed("无法读取宿主机内存和 swap"))?;
-  let own = crate::upgrade::self_container().ok();
-  let existing_container = container_exists(docker, ctx).await;
-  let host_network = if let Some(id) = &own {
-    crate::upgrade::inspect(docker, id, ctx).await.is_ok_and(
-      |inspect| inspect["HostConfig"]["NetworkMode"] == "host",
-    )
-  } else {
-    true
-  };
+  let own = crate::upgrade::inspect(
+    docker,
+    &crate::upgrade::self_container()?,
+    ctx,
+  )
+  .await?;
+  agent_data_bind(&own, &docker.data_dir)?;
+  let existing_container = container_exists(docker, ctx).await?;
+  let host_network = own["HostConfig"]["NetworkMode"] == "host";
   let ports = fs::read_to_string("/proc/net/tcp")
     .await
     .map_err(io_error)?;
@@ -153,31 +179,24 @@ pub async fn check(
     .into_iter()
     .chain(crate::diagnose::parse_tcp(&ports_v6))
     .any(|addr| addr.port() == job.listen.port());
-  // 标准 agent 容器只挂载自己的数据目录，无法直接读控制面的宿主机目录。
-  let host_data_visible = own.is_none();
-  let existing_data_nonempty = if host_data_visible {
-    match fs::read_dir(DATA_DIR).await {
-      Ok(mut files) => {
-        files.next_entry().await.map_err(io_error)?.is_some()
-      }
-      Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-      Err(e) => return Err(io_error(e)),
-    }
-  } else {
-    false
-  };
+  let image = own["Image"]
+    .as_str()
+    .filter(|id| valid_image_id(id))
+    .ok_or_else(|| failed("无法读取 agent 镜像 ID"))?;
+  let (existing_data_nonempty, host_disk_avail) =
+    check_restore_dir(docker, image, ctx).await?;
   Ok(CoreMoveCheckResult {
-    containerized: own.is_some(),
-    docker_sock_ok: existing_container.is_ok(),
-    existing_container: existing_container.unwrap_or_default(),
+    containerized: true,
+    docker_sock_ok: true,
+    existing_container,
     existing_data_nonempty,
-    host_data_visible,
+    host_data_visible: true,
     host_network,
     mem_total,
     mem_available,
     swap_total,
     swap_free,
-    disk_avail: free_bytes(&docker.data_dir)?,
+    disk_avail: free_bytes(&docker.data_dir)?.min(host_disk_avail),
     port_in_use,
     ..Default::default()
   })
@@ -188,32 +207,110 @@ pub async fn prepare(
   job: CoreMovePrepareJob,
   ctx: &Ctx,
 ) -> Result<CoreMovePrepareResult, ApiError> {
-  if job.image.is_empty()
-    || job.image.starts_with('-')
-    || job.image.contains(char::is_whitespace)
-  {
-    return Err(ApiError::invalid("控制面镜像引用不合法"));
+  let (image, digest) = image_reference(&job.image, job.digest)?;
+  let platform = docker
+    .cmd()
+    .args(["info", "--format", "{{.OSType}}/{{.Architecture}}"])
+    .timeout(QUICK)
+    .run(ctx)
+    .await?
+    .check("读取目标 Docker 平台")?;
+  let platform = match platform.stdout.trim() {
+    "linux/x86_64" | "linux/amd64" => "linux/amd64",
+    "linux/aarch64" | "linux/arm64" => "linux/arm64",
+    _ => return Err(conflict("目标 Docker 平台不支持控制面搬迁")),
+  };
+  if let Some(digest) = digest {
+    docker
+      .pull_pinned_for_platform(
+        &image,
+        &digest,
+        Some(platform),
+        &job.pull,
+        ctx,
+      )
+      .await?;
+  } else {
+    docker
+      .pull_for_platform(
+        &image,
+        Some(platform),
+        &job.pull,
+        ctx,
+        &mut Vec::new(),
+      )
+      .await?;
   }
-  docker
-    .pull(&job.image, &job.pull, ctx, &mut Vec::new())
-    .await?;
+  let image_id = inspect_image(docker, &image, ctx).await?;
+  let actual = docker
+    .cmd()
+    .args([
+      "image",
+      "inspect",
+      "--format",
+      "{{.Os}}/{{.Architecture}}",
+      &image_id,
+    ])
+    .timeout(QUICK)
+    .run(ctx)
+    .await?
+    .check("核对控制面镜像平台")?;
+  if actual.stdout.trim() != platform {
+    return Err(conflict("控制面镜像与目标 Docker 平台不匹配"));
+  }
+  Ok(CoreMovePrepareResult { image, image_id })
+}
+
+fn valid_image_id(id: &str) -> bool {
+  id.strip_prefix("sha256:").is_some_and(|id| hex_id(id, 64))
+}
+
+fn image_reference(
+  image: &str,
+  digest: Option<String>,
+) -> Result<(String, Option<String>), ApiError> {
+  let (name, pinned) = image
+    .split_once('@')
+    .map_or((image, None), |(name, digest)| (name, Some(digest)));
+  let digest = pinned.map(str::to_owned).or(digest);
+  if name.is_empty()
+    || name.starts_with(['-', ':'])
+    || name.starts_with("sha256:")
+    || hex_id(name, 64)
+    || name.contains(char::is_whitespace)
+    || digest
+      .as_deref()
+      .is_some_and(|digest| !valid_image_id(digest))
+  {
+    return Err(ApiError::invalid(
+      "控制面镜像必须是可拉取的仓库名和标签",
+    ));
+  }
+  let reference = if crate::upgrade::repository(name) == name {
+    format!("{name}:latest")
+  } else {
+    name.to_string()
+  };
+  Ok((reference, digest))
+}
+
+async fn inspect_image(
+  docker: &Docker,
+  image: &str,
+  ctx: &Ctx,
+) -> Result<String, ApiError> {
   let out = docker
     .cmd()
-    .args(["image", "inspect", "--format", "{{.Id}}", &job.image])
+    .args(["image", "inspect", "--format", "{{.Id}}", image])
     .timeout(QUICK)
     .run(ctx)
     .await?
     .check("读取控制面镜像 ID")?;
   let image_id = out.stdout.trim();
-  if !image_id
-    .strip_prefix("sha256:")
-    .is_some_and(|id| hex_id(id, 64))
-  {
+  if !valid_image_id(image_id) {
     return Err(failed("控制面镜像 ID 不合法"));
   }
-  Ok(CoreMovePrepareResult {
-    image_id: image_id.into(),
-  })
+  Ok(image_id.to_owned())
 }
 
 pub(crate) fn hex_id(id: &str, len: usize) -> bool {
@@ -281,10 +378,14 @@ pub async fn fetch(
   job: CoreMoveFetchJob,
   ctx: &Ctx,
 ) -> Result<CoreMoveFetchResult, ApiError> {
+  let limit =
+    job.transfer_timeout_secs.map_or(TRANSFER_TIMEOUT, |secs| {
+      Duration::from_secs(secs.clamp(1, 1800))
+    });
   tokio::select! {
     biased;
     _ = ctx.cancel.cancelled() => Err(cancelled()),
-    result = timeout(TRANSFER_TIMEOUT, fetch_inner(data_dir, core_url, job, ctx)) => {
+    result = timeout(limit, fetch_inner(data_dir, core_url, job, ctx)) => {
       result.map_err(|_| ApiError::new(ErrorCode::Timeout, "控制面搬迁传输超时"))?
     }
   }
@@ -336,7 +437,10 @@ async fn fetch_inner(
     offset = 0;
   }
   let resumed_from = offset;
-  let mut next_progress = Instant::now();
+  let started = Instant::now();
+  let mut next_progress = started;
+  let mut progress_offset = offset;
+  let mut progress_at = started;
   let mut client = reqwest::Client::builder();
   if job.local_source.is_some() {
     client = client.no_proxy();
@@ -350,9 +454,8 @@ async fn fetch_inner(
   let local = job.local_source.map(|addr| format!("http://{addr}"));
   let core_url = local.as_deref().unwrap_or(core_url);
   let url = format!(
-    "{}/agent/core-move/{}/{}",
+    "{}/agent/uploads/{}",
     core_url.trim_end_matches('/'),
-    job.move_id,
     job.sha256
   );
   for attempt in 0..=8 {
@@ -365,6 +468,7 @@ async fn fetch_inner(
     let mut response = match client
       .get(&url)
       .bearer_auth(&job.token.0)
+      .header("x-wharf-core-move", &job.move_id)
       .header(RANGE, format!("bytes={offset}-"))
       .send()
       .await
@@ -390,11 +494,28 @@ async fn fetch_inner(
       if chunk.len() as u64 > job.size_bytes - offset {
         return Err(failed("加密包超过声明的大小"));
       }
+      if let Some(limit) = job.bwlimit_kbps.filter(|n| *n > 0) {
+        let bytes = (offset - resumed_from) + chunk.len() as u64;
+        let expected = Duration::from_secs_f64(
+          bytes as f64 / (f64::from(limit) * 1024.0),
+        );
+        sleep(expected.saturating_sub(started.elapsed())).await;
+      }
       file.write_all(&chunk).await.map_err(io_error)?;
       offset += chunk.len() as u64;
-      if Instant::now() >= next_progress {
-        ctx.say(format!("已传输 {offset}/{} 字节", job.size_bytes));
-        next_progress = Instant::now() + Duration::from_secs(2);
+      let now = Instant::now();
+      if now >= next_progress || offset == job.size_bytes {
+        let seconds =
+          now.duration_since(progress_at).as_secs_f64().max(0.001);
+        let kib_per_sec =
+          (offset - progress_offset) as f64 / seconds / 1024.0;
+        ctx.say(format!(
+          "已传输 {offset}/{} 字节（{kib_per_sec:.1} KiB/s）",
+          job.size_bytes
+        ));
+        progress_offset = offset;
+        progress_at = now;
+        next_progress = now + Duration::from_secs(2);
       }
     }
   }
@@ -450,11 +571,10 @@ fn restore_command(
 async fn check_restore_dir(
   docker: &Docker,
   image: &str,
-  move_id: &str,
-  archive: bool,
   ctx: &Ctx,
-) -> Result<(), ApiError> {
-  let name = format!("wharf-core-check-{move_id}");
+) -> Result<(bool, u64), ApiError> {
+  let name =
+    format!("wharf-core-check-{}", crate::build::random_suffix());
   let out = docker
     .cmd()
     .args([
@@ -477,26 +597,35 @@ async fn check_restore_dir(
       image,
       "-ec",
       r#"data=/host/wharf-core
-[ ! -L "$data" ] || exit 73
-[ ! -e "$data" ] && exit 0
-[ -d "$data" ] || exit 73
-entries=$(ls -A -- "$data")
-[ -z "$entries" ] || exit 74"#,
+[ ! -L "$data" ]
+if [ -e "$data" ]; then
+  [ -d "$data" ]
+  entries=$(ls -A -- "$data")
+  if [ -n "$entries" ]; then printf '1 '; else printf '0 '; fi
+else
+  data=/host
+  printf '0 '
+fi
+space=$(df -Pk -- "$data")
+printf '%s\n' "$space" | awk 'NR == 2 { print $4 }'"#,
     ])
     .timeout(QUICK)
     .run(ctx)
     .await;
   match out {
-    Ok(out) if out.success || (archive && out.code == Some(74)) => {
-      Ok(())
+    Ok(out) if out.success => {
+      let (nonempty, kib) = out
+        .stdout
+        .trim()
+        .split_once(' ')
+        .ok_or_else(|| failed("无法读取目标控制面数据目录容量"))?;
+      let bytes = kib
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1024))
+        .ok_or_else(|| failed("无法读取目标控制面数据目录容量"))?;
+      Ok((nonempty == "1", bytes))
     }
-    Ok(out) if out.code == Some(74) => Err(
-      ApiError::new(
-        ErrorCode::ConfirmRequired,
-        "目标机控制面数据目录非空",
-      )
-      .with_hint("确认归档旧数据后使用 --archive-existing"),
-    ),
     Ok(_) => Err(conflict("无法安全访问目标机控制面数据目录")),
     Err(e) => {
       crate::build::remove_container(docker, &name).await;
@@ -505,16 +634,36 @@ entries=$(ls -A -- "$data")
   }
 }
 
+fn agent_data_bind<'a>(
+  own: &'a serde_json::Value,
+  data_dir: &Path,
+) -> Result<&'a str, ApiError> {
+  own["Mounts"]
+    .as_array()
+    .and_then(|mounts| {
+      mounts
+        .iter()
+        .find(|m| {
+          m["Type"] == "bind"
+            && m["Destination"].as_str() == data_dir.to_str()
+        })
+        .and_then(|m| m["Source"].as_str())
+    })
+    .filter(|source| {
+      source.starts_with('/')
+        && !source.contains([',', '"', '\n', '\r'])
+    })
+    .ok_or_else(|| conflict("agent 数据目录必须使用宿主机绑定挂载"))
+}
+
 pub async fn stage(
   docker: &Docker,
   data_dir: &Path,
-  job: CoreMoveStageJob,
+  mut job: CoreMoveStageJob,
   ctx: &Ctx,
 ) -> Result<CoreMoveStageResult, ApiError> {
-  if !job
-    .image
-    .strip_prefix("sha256:")
-    .is_some_and(|id| hex_id(id, 64))
+  if !valid_image_id(&job.image_id)
+    || !matches!(image_reference(&job.image, None), Ok((image, None)) if image == job.image)
     || job.password.0.is_empty()
     || job.password.0.contains(['\r', '\n', '\0'])
   {
@@ -548,24 +697,7 @@ pub async fn stage(
     ctx,
   )
   .await?;
-  let source = own["Mounts"]
-    .as_array()
-    .and_then(|mounts| {
-      mounts
-        .iter()
-        .find(|m| {
-          m["Type"] == "bind"
-            && m["Destination"].as_str() == data_dir.to_str()
-        })
-        .and_then(|m| m["Source"].as_str())
-    })
-    .filter(|source| {
-      source.starts_with('/')
-        && !source.contains([',', '"', '\n', '\r'])
-    })
-    .ok_or_else(|| {
-      conflict("agent 数据目录必须使用宿主机绑定挂载")
-    })?;
+  let source = agent_data_bind(&own, data_dir)?;
   if own["HostConfig"]["NetworkMode"] != "host" {
     return Err(conflict("目标机 agent 必须使用宿主机网络"));
   }
@@ -574,7 +706,8 @@ pub async fn stage(
       crate::upgrade::inspect(docker, "wharf-core", ctx).await?;
     if existing["Config"]["Labels"]["wharf.core-move"]
       == job.move_id.as_str()
-      && existing["Image"] == job.image.as_str()
+      && existing["Image"] == job.image_id.as_str()
+      && existing["Config"]["Image"] == job.image.as_str()
       && existing["State"]["Running"] == true
       && let Some(id) =
         existing["Id"].as_str().filter(|id| hex_id(id, 64))
@@ -591,24 +724,27 @@ pub async fn stage(
     .await
     .is_ok_and(|sha| sha == job.sha256);
   if !already_restored {
-    check_restore_dir(
-      docker,
-      &job.image,
-      &job.move_id,
-      job.archive_existing,
-      ctx,
-    )
-    .await?;
+    if check_restore_dir(docker, &job.image_id, ctx).await?.0
+      && !job.archive_existing
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::ConfirmRequired,
+          "目标机控制面数据目录非空",
+        )
+        .with_hint("确认归档旧数据后使用 --archive-existing"),
+      );
+    }
     let staged = format!(
       "type=bind,src={source}/core-move/{},dst=/stage,readonly",
       job.move_id
     );
     let name = format!("wharf-core-restore-{}", job.move_id);
-    let password = job.password.0.into_bytes();
+    let password = std::mem::take(&mut job.password.0).into_bytes();
     // 从 stdin 读到 EOF 就结束，省去追加换行时扩容形成的副本。
     let result = restore_command(
       docker,
-      &job.image,
+      &job.image_id,
       &name,
       &staged,
       job.archive_existing,
@@ -644,11 +780,18 @@ pub async fn stage(
       .map_err(io_error)?;
     file.sync_all().await.map_err(io_error)?;
   }
+  start_staged(docker, &job, ctx).await
+}
+
+async fn start_staged(
+  docker: &Docker,
+  job: &CoreMoveStageJob,
+  ctx: &Ctx,
+) -> Result<CoreMoveStageResult, ApiError> {
   let mut run = docker
     .cmd()
     .args([
-      "run",
-      "-d",
+      "create",
       "--name",
       "wharf-core",
       "--network",
@@ -666,15 +809,30 @@ pub async fn stage(
     .arg(format!("--memory-swap={}", job.memory_swap_bytes))
     .arg(format!("--env=WHARF_LISTEN={}", job.listen))
     .arg(format!("--env=WHARF_CORE_MOVE_TAKEOVER={}", job.move_id));
-  for (key, value) in job.container_env {
-    run = run.env_arg("--env", &key, &value);
+  for (key, value) in &job.container_env {
+    run = run.env_arg("--env", key, value);
   }
-  let started =
+  let created =
     run.args(["--", &job.image]).timeout(QUICK).run(ctx).await;
-  let ready = match started {
+  let ready = match created {
     Ok(out) if out.success && hex_id(out.stdout.trim(), 64) => {
       let id = out.stdout.trim();
-      match wait_healthy(job.listen, ctx).await {
+      let start = async {
+        let created =
+          crate::upgrade::inspect(docker, id, ctx).await?;
+        if created["Image"] != job.image_id.as_str() {
+          return Err(conflict("已准备的目标镜像标签发生变化"));
+        }
+        docker
+          .cmd()
+          .args(["start", id])
+          .timeout(QUICK)
+          .run(ctx)
+          .await?
+          .check("启动目标机控制面")?;
+        wait_healthy(job.listen, ctx).await
+      };
+      match start.await {
         Ok(()) => {
           return Ok(CoreMoveStageResult {
             container_id: id.into(),

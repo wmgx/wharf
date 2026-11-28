@@ -108,6 +108,7 @@ pub struct Cmd {
   stall: Option<(Duration, ProgressMatcher)>,
   /// 把 stdout 也转发为进度（默认只转发 stderr）。
   stream_stdout: bool,
+  carriage_progress: bool,
   stream: bool,
 }
 
@@ -123,6 +124,7 @@ impl Cmd {
       timeout: Duration::from_secs(60),
       stall: None,
       stream_stdout: false,
+      carriage_progress: false,
       stream: false,
     }
   }
@@ -194,6 +196,11 @@ impl Cmd {
   pub fn stream(mut self, stdout_too: bool) -> Self {
     self.stream = true;
     self.stream_stdout = stdout_too;
+    self
+  }
+
+  pub(crate) fn carriage_progress(mut self) -> Self {
+    self.carriage_progress = true;
     self
   }
 
@@ -391,9 +398,13 @@ impl Cmd {
     let stdout = tokio::spawn(capture(
       child.stdout.take(),
       output(self.stream_stdout.then(|| progress.clone()).flatten()),
+      self.carriage_progress,
     ));
-    let stderr =
-      tokio::spawn(capture(child.stderr.take(), output(progress)));
+    let stderr = tokio::spawn(capture(
+      child.stderr.take(),
+      output(progress),
+      false,
+    ));
 
     let mut stalled = false;
     let status = tokio::select! {
@@ -466,22 +477,35 @@ fn cancelled(what: &str) -> ApiError {
 async fn capture(
   stream: Option<impl AsyncRead + Unpin>,
   progress: Option<Progress>,
+  carriage_progress: bool,
 ) -> String {
   let Some(stream) = stream else {
     return String::new();
   };
-  let mut lines = BufReader::new(stream).lines();
+  let mut reader = BufReader::new(stream);
+  let delimiter = if carriage_progress { b'\r' } else { b'\n' };
+  let mut bytes = Vec::new();
   let mut out = String::new();
-  while let Ok(Some(line)) = lines.next_line().await {
-    if let Some(progress) = &progress
-      && !line.trim().is_empty()
-    {
-      progress(line.clone());
+  while let Ok(read) = reader.read_until(delimiter, &mut bytes).await
+  {
+    if read == 0 {
+      break;
     }
-    if out.len() + line.len() < MAX_CAPTURE {
-      out.push_str(&line);
-      out.push('\n');
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+      break;
+    };
+    for line in text.trim_end_matches(char::from(delimiter)).lines() {
+      if let Some(progress) = &progress
+        && !line.trim().is_empty()
+      {
+        progress(line.to_string());
+      }
+      if out.len() + line.len() < MAX_CAPTURE {
+        out.push_str(line);
+        out.push('\n');
+      }
     }
+    bytes.clear();
   }
   out
 }

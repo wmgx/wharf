@@ -2828,7 +2828,7 @@ pub struct CoreMovePreflight {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub source_image: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub source_image_id: Option<String>,
+  pub source_image_digest: Option<String>,
   pub containerized: bool,
   pub docker_sock_ok: bool,
   pub host_network: bool,
@@ -2855,6 +2855,8 @@ pub struct CoreMovePlan {
   pub core_routes: Vec<String>,
   pub transfer: String,
   #[serde(skip_serializing_if = "Option::is_none")]
+  pub transfer_timeout_secs: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub bwlimit_kbps: Option<u32>,
   pub memory_bytes: u64,
   pub memory_swap_bytes: u64,
@@ -2876,4 +2878,6 @@ pub struct CoreMoveStatus {
   pub to: String,
   pub phase: String,
   pub started_at: i64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub transfer_progress: Option<String>,
 }

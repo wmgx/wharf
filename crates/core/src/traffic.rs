@@ -178,54 +178,56 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
-      match snapshot::load(&state.db).await {
-        Ok(snap) => {
-          let keep = snap
-            .world
-            .servers
-            .iter()
-            .filter(|(_, row)| {
-              row.settings.traffic_quota_gb.is_some()
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-          rules::retain_subjects(&state, "traffic_quota", &keep)
-            .await;
-          for (name, row) in &snap.world.servers {
-            let Some(quota) = row.settings.traffic_quota_gb else {
-              continue;
-            };
-            let reset =
-              row.settings.traffic_reset_day.unwrap_or(1) as u32;
-            let (_, rx, tx) =
-              match period_usage(&state.db, reset, name).await {
-                Ok(usage) => usage,
-                Err(e) => {
-                  tracing::warn!(
-                    "服务器 {name} 的流量查询失败：{}",
-                    e.message
-                  );
-                  continue;
-                }
+      if let Some(_write) = state.core_move.background_write().await {
+        match snapshot::load(&state.db).await {
+          Ok(snap) => {
+            let keep = snap
+              .world
+              .servers
+              .iter()
+              .filter(|(_, row)| {
+                row.settings.traffic_quota_gb.is_some()
+              })
+              .map(|(name, _)| name.clone())
+              .collect();
+            rules::retain_subjects(&state, "traffic_quota", &keep)
+              .await;
+            for (name, row) in &snap.world.servers {
+              let Some(quota) = row.settings.traffic_quota_gb else {
+                continue;
               };
-            let used_gb =
-              (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
-            let detail = format!(
-              "本期已用 {used_gb:.1} GB（额度 {:.1} GB）",
-              quota as f64,
-            );
-            rules::observe(
-              &state,
-              "traffic.used_pct",
-              name,
-              used_gb / quota as f64 * 100.0,
-              &detail,
-            )
-            .await;
+              let reset =
+                row.settings.traffic_reset_day.unwrap_or(1) as u32;
+              let (_, rx, tx) =
+                match period_usage(&state.db, reset, name).await {
+                  Ok(usage) => usage,
+                  Err(e) => {
+                    tracing::warn!(
+                      "服务器 {name} 的流量查询失败：{}",
+                      e.message
+                    );
+                    continue;
+                  }
+                };
+              let used_gb =
+                (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
+              let detail = format!(
+                "本期已用 {used_gb:.1} GB（额度 {:.1} GB）",
+                quota as f64,
+              );
+              rules::observe(
+                &state,
+                "traffic.used_pct",
+                name,
+                used_gb / quota as f64 * 100.0,
+                &detail,
+              )
+              .await;
+            }
           }
-        }
-        Err(e) => {
-          tracing::warn!("流量检查读取配置失败：{}", e.message)
+          Err(e) => {
+            tracing::warn!("流量检查读取配置失败：{}", e.message)
+          }
         }
       }
       tokio::time::sleep(Duration::from_secs(300)).await;

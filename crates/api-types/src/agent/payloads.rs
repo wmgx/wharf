@@ -1590,11 +1590,14 @@ pub type CoreMoveCheckResult = crate::view::CoreMovePreflight;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreMovePrepareJob {
   pub image: String,
+  #[serde(default)]
+  pub digest: Option<String>,
   pub pull: PullPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreMovePrepareResult {
+  pub image: String,
   pub image_id: String,
 }
 
@@ -1604,6 +1607,10 @@ pub struct CoreMoveFetchJob {
   pub local_source: Option<std::net::SocketAddr>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub verify_only: bool,
+  #[serde(default)]
+  pub transfer_timeout_secs: Option<u64>,
+  #[serde(default)]
+  pub bwlimit_kbps: Option<u32>,
   pub move_id: String,
   pub sha256: String,
   pub size_bytes: u64,
@@ -1623,6 +1630,7 @@ pub struct CoreMoveStageJob {
   pub sha256: String,
   pub size_bytes: u64,
   pub image: String,
+  pub image_id: String,
   pub listen: std::net::SocketAddr,
   pub memory_bytes: u64,
   pub memory_swap_bytes: u64,

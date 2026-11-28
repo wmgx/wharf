@@ -17,29 +17,44 @@ use wharf_api_types::{
 use super::{Bundle, PendingCoreMove, random};
 use crate::{hub::ProgressFn, state::AppState};
 
-const LIMIT: Duration = Duration::from_secs(900);
+const DEFAULT_LIMIT_SECS: u64 = 900;
 
 pub(super) async fn fetch(
-  s: &AppState,
+  s: &Arc<AppState>,
   pending: &PendingCoreMove,
   bundle: &Bundle,
   target_conn: u64,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let to = &pending.status.to;
-  let deadline = tokio::time::Instant::now() + LIMIT;
+  let limit = Duration::from_secs(
+    pending
+      .plan
+      .transfer_timeout_secs
+      .unwrap_or(DEFAULT_LIMIT_SECS),
+  );
+  let deadline = tokio::time::Instant::now() + limit;
+  let progress: ProgressFn = {
+    let s = s.clone();
+    Arc::new(move |line| {
+      *s.core_move
+        .progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(line);
+    })
+  };
   let mut direct_ok = false;
   if pending.plan.transfer != "core-http" {
     let budget = if pending.plan.transfer == "direct" {
-      LIMIT
+      limit
     } else {
-      Duration::from_secs(90)
+      limit.min(Duration::from_secs(90))
     };
     let direct_cancel = cancel.child_token();
     let _cancel = direct_cancel.clone().drop_guard();
     let result = tokio::time::timeout(
       budget,
-      direct(s, pending, bundle, &direct_cancel),
+      direct(s, pending, bundle, budget, &progress, &direct_cancel),
     )
     .await
     .unwrap_or_else(|_| {
@@ -50,6 +65,11 @@ pub(super) async fn fetch(
       result?;
     }
   }
+  let remaining =
+    deadline.saturating_duration_since(tokio::time::Instant::now());
+  if remaining.is_zero() {
+    return Err(ApiError::new(ErrorCode::Timeout, "搬迁传输超时"));
+  }
   let result: CoreMoveFetchResult = s
     .hub
     .call_bound(
@@ -57,14 +77,15 @@ pub(super) async fn fetch(
       AgentOp::CoreMoveFetch(CoreMoveFetchJob {
         local_source: None,
         verify_only: direct_ok,
+        transfer_timeout_secs: Some(remaining.as_secs().max(1)),
+        bwlimit_kbps: pending.plan.bwlimit_kbps,
         move_id: bundle.move_id.clone(),
         sha256: bundle.sha256.clone(),
         size_bytes: bundle.size,
         token: bundle.token.clone(),
       }),
-      deadline.saturating_duration_since(tokio::time::Instant::now())
-        + Duration::from_secs(5),
-      None,
+      remaining,
+      Some(progress),
       cancel,
     )
     .await?;
@@ -83,6 +104,8 @@ async fn direct(
   s: &AppState,
   pending: &PendingCoreMove,
   bundle: &Bundle,
+  limit: Duration,
+  progress: &ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let snap = crate::snapshot::load(&s.db).await?;
@@ -115,12 +138,14 @@ async fn direct(
       AgentOp::CoreMoveFetch(CoreMoveFetchJob {
         local_source: Some(SocketAddr::new(ip, listen.port())),
         verify_only: false,
+        transfer_timeout_secs: Some(limit.as_secs()),
+        bwlimit_kbps: None,
         move_id: bundle.move_id.clone(),
         sha256: bundle.sha256.clone(),
         size_bytes: bundle.size,
         token: bundle.token.clone(),
       }),
-      LIMIT,
+      limit,
       None,
       cancel,
     )
@@ -153,7 +178,7 @@ async fn direct(
   let serve = s.hub.call::<serde_json::Value>(
     to,
     receive_job,
-    LIMIT,
+    limit,
     Some(ready),
     &serving,
   );
@@ -185,8 +210,8 @@ async fn direct(
           kind: SyncKind::CoreMovePackage,
           bwlimit_kbps: pending.plan.bwlimit_kbps,
         }),
-        LIMIT,
-        None,
+        limit,
+        Some(progress.clone()),
         cancel,
       )
       .await?;

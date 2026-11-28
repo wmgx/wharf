@@ -1,0 +1,181 @@
+use super::*;
+use tower::ServiceExt;
+
+async fn restarted_fence(
+  with_pending: bool,
+) -> (tempfile::TempDir, Arc<AppState>) {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("core.db");
+  let database = db::Db::open(&path).unwrap();
+  database
+    .call(move |c| {
+      db::set_setting(c, FENCE, Some("move"))?;
+      if !with_pending {
+        return Ok(());
+      }
+      crate::pending::put_core_move(
+        c,
+        "move",
+        &PendingCoreMove {
+          status: CoreMoveStatus {
+            move_id: "move".into(),
+            to: "s2".into(),
+            ..Default::default()
+          },
+          fence_hash: hash("fixture"),
+          plan: Default::default(),
+          image_id: String::new(),
+          image: String::new(),
+          old_container_id: String::new(),
+          bundle_sha256: None,
+          bundle_size: None,
+          previously_safe: false,
+          staged_container: None,
+        },
+      )
+    })
+    .await
+    .unwrap();
+  drop(database);
+  let mut state = crate::rules::tests::test_state();
+  let s = Arc::get_mut(&mut state).unwrap();
+  s.db = db::Db::open(&path).unwrap();
+  s.core_move =
+    CoreMove::load_fence_on_boot(&s.db, &s.locks, None, None)
+      .await
+      .unwrap();
+  s.safe_mode.store(true, Ordering::Release);
+  (dir, state)
+}
+
+#[tokio::test]
+async fn persisted_fence_reopens_frozen_and_blocks_writes() {
+  let (_dir, state) = restarted_fence(true).await;
+  assert!(state.core_move.frozen());
+  assert!(state.core_move.background_write().await.is_none());
+  assert!(
+    state
+      .db
+      .call(|c| db::set_setting(c, "probe", Some("bad")))
+      .await
+      .is_err()
+  );
+  let mut request = FenceRequest {
+    move_id: "move".into(),
+    confirm: "core-move/s2".into(),
+    fence_token: OneTimeSecret(String::new()),
+  };
+  assert!(source_fence(&state, &request).await.is_err());
+  request.fence_token = OneTimeSecret("fixture".into());
+  assert!(source_fence(&state, &request).await.is_ok());
+
+  let router = axum::Router::new()
+    .route(
+      "/api/read",
+      axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
+    )
+    .fallback(|| async { StatusCode::OK })
+    .layer(axum::middleware::from_fn_with_state(
+      state.clone(),
+      crate::audit::layer,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+      state.clone(),
+      freeze_guard,
+    ));
+  for (method, path, status) in [
+    (Method::GET, "/probe", StatusCode::OK),
+    (Method::GET, "/agent/ws", StatusCode::OK),
+    (Method::GET, "/api/read", StatusCode::UNAUTHORIZED),
+    (Method::GET, "/api/export", StatusCode::CONFLICT),
+    (Method::GET, "/gate/login", StatusCode::CONFLICT),
+    (Method::GET, "/oidc/authorize", StatusCode::CONFLICT),
+    (Method::POST, "/probe", StatusCode::CONFLICT),
+    (Method::PUT, "/probe", StatusCode::CONFLICT),
+    (Method::DELETE, "/probe", StatusCode::CONFLICT),
+    (Method::POST, "/api/core/move/unfreeze", StatusCode::OK),
+    (Method::POST, "/api/core/move/export", StatusCode::OK),
+    (Method::POST, "/api/core/move/stage", StatusCode::OK),
+  ] {
+    let request = Request::builder()
+      .method(method)
+      .uri(path)
+      .body(Body::empty())
+      .unwrap();
+    assert_eq!(
+      router.clone().oneshot(request).await.unwrap().status(),
+      status
+    );
+  }
+  assert_eq!(audit_actors(&state).await, Vec::<String>::new());
+}
+
+async fn audit_actors(s: &AppState) -> Vec<String> {
+  s.db
+    .call(|c| {
+      let mut stmt = c
+        .prepare("SELECT actor FROM audit_log ORDER BY id")
+        .map_err(db::sql_err)?;
+      stmt
+        .query_map([], |r| r.get(0))
+        .map_err(db::sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(db::sql_err)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn emergency_and_timeout_thaw_after_restart() {
+  let (_dir, state) = restarted_fence(false).await;
+  let make_request = |confirm: &str, sealed| {
+    unfreeze(
+      State(state.clone()),
+      Auth {
+        name: "administrator".into(),
+        perms: [Perm::Admin, Perm::Host].into_iter().collect(),
+        expires_at: None,
+        allowed_from: vec![],
+        services: None,
+        human: false,
+      },
+      ConnectInfo("127.0.0.1:7700".parse().unwrap()),
+      HeaderMap::new(),
+      sealed,
+      Json(UnfreezeRequest {
+        move_id: "move".into(),
+        fence_token: None,
+        confirm: confirm.into(),
+      }),
+    )
+  };
+  let sealed = Some(Extension(crate::cli_tunnel::Sealed));
+  let plain = make_request("core-move/unfreeze/move", None)
+    .await
+    .err()
+    .unwrap();
+  assert_eq!(plain.0.code, ErrorCode::Forbidden);
+  let unconfirmed = make_request("move", sealed).await.err().unwrap();
+  assert_eq!(unconfirmed.0.code, ErrorCode::ConfirmRequired);
+  assert!(state.core_move.frozen());
+  let status = make_request("core-move/unfreeze/move", sealed)
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+  assert_eq!(status.0.phase, "unfrozen");
+  assert_eq!(audit_actors(&state).await, ["administrator"]);
+  state
+    .db
+    .call(|c| db::set_setting(c, "probe", Some("ok")))
+    .await
+    .unwrap();
+
+  let (_dir, state) = restarted_fence(true).await;
+  expire_fence(&state, FENCE_TTL_MS - 1).await.unwrap();
+  assert!(state.core_move.frozen());
+  expire_fence(&state, FENCE_TTL_MS).await.unwrap();
+  assert!(!state.core_move.frozen());
+  assert!(!state.is_safe_mode());
+  assert_eq!(audit_actors(&state).await, ["system"]);
+}

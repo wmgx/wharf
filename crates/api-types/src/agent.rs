@@ -196,7 +196,7 @@ pub enum AgentMsg {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     backup_move: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    core_move_v1: bool,
+    core_move_m1: bool,
     #[serde(default)]
     backup_v2: bool,
     #[serde(default)]

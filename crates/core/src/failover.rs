@@ -144,7 +144,9 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       timer.tick().await;
-      if let Err(e) = round(&state).await {
+      if let Some(_write) = state.core_move.background_write().await
+        && let Err(e) = round(&state).await
+      {
         tracing::warn!("备用入口检查失败：{}", e.message);
       }
     }

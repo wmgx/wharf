@@ -283,16 +283,6 @@ async fn main() -> anyhow::Result<()> {
   }
   source_trust::init_extra_proxies(&cli.trusted_proxies)
     .map_err(|e| anyhow::anyhow!(e.message))?;
-  let key = key_rotation::CoreKeyRing::load(
-    &db,
-    &cli.data_dir,
-    load_or_create_key(&cli.data_dir.join("core.key"))?,
-  )
-  .await
-  .map_err(|e| anyhow::anyhow!(e.message))?;
-  auth::bootstrap(&db, &cli.data_dir).await?;
-  login::bootstrap_setup_code(&db, &cli.data_dir).await?;
-
   let locks = locks::OpLocks::default();
   let takeover = std::env::var("WHARF_CORE_MOVE_TAKEOVER").ok();
   let core_move = core_move::CoreMove::load_fence_on_boot(
@@ -303,6 +293,18 @@ async fn main() -> anyhow::Result<()> {
   )
   .await?;
   let frozen = core_move.frozen();
+  let key = key_rotation::CoreKeyRing::load(
+    &db,
+    &cli.data_dir,
+    load_or_create_key(&cli.data_dir.join("core.key"))?,
+  )
+  .await
+  .map_err(|e| anyhow::anyhow!(e.message))?;
+  if !frozen {
+    auth::bootstrap(&db, &cli.data_dir).await?;
+    login::bootstrap_setup_code(&db, &cli.data_dir).await?;
+  }
+
   let state = Arc::new(state::AppState {
     db,
     hub: Default::default(),
@@ -341,13 +343,16 @@ async fn main() -> anyhow::Result<()> {
   snapshot::load(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;
-  cloudflare_ips::spawn(state.db.clone());
-  tailnet_ips::spawn(state.db.clone());
+  cloudflare_ips::spawn(state.clone());
+  tailnet_ips::spawn(state.clone());
   core_backup::cleanup_staged(&state.data_dir);
   core_export::cleanup_stale(&state.data_dir);
-  apply::recover(&state).await?;
-  shell::recover(&state).await?;
-  tasks::recover(&state).await?;
+  if !frozen {
+    apply::recover(&state).await?;
+    shell::recover(&state).await?;
+    tasks::recover(&state).await?;
+  }
+  core_move::spawn_expiry(state.clone());
   jobs::spawn(state.clone());
   agent_upgrade::spawn_agents_after(state.clone());
   heal::spawn(state.clone());

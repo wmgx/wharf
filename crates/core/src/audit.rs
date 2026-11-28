@@ -178,6 +178,9 @@ pub async fn layer(
   let rejected = matches!(status, 401 | 403)
     && path.starts_with("/api/")
     && !matches!(path.as_str(), "/api/login" | "/api/setup");
+  if state.core_move.frozen() {
+    return resp;
+  }
   if rejected
     || (!skipped
       && actor.is_some()
@@ -408,13 +411,21 @@ pub(crate) async fn insert(
 
 async fn insert_row(
   state: &AppState,
+  row: AuditEntry,
+) -> Result<i64, ApiError> {
+  let result = state.db.call(move |c| insert_on(c, row)).await;
+  if let Err(e) = &result {
+    tracing::warn!("记录操作失败：{}", e.message);
+  }
+  result
+}
+
+pub(crate) fn insert_on(
+  c: &rusqlite::Connection,
   mut row: AuditEntry,
 ) -> Result<i64, ApiError> {
   redact_row(&mut row);
-  let result = state
-    .db
-    .call(move |c| {
-      c.execute(
+  c.execute(
         "INSERT INTO audit_log (at, kind, actor, method, path, status, duration_ms, detail, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![row.at, row.kind, row.actor, row.method, row.path,
@@ -422,12 +433,6 @@ async fn insert_row(
       )
       .map(|_| c.last_insert_rowid())
       .map_err(sql_err)
-    })
-    .await;
-  if let Err(e) = &result {
-    tracing::warn!("记录操作失败：{}", e.message);
-  }
-  result
 }
 
 pub(crate) async fn finish_exec(

@@ -77,7 +77,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(180)).await;
     loop {
-      check_all(&state).await;
+      if let Some(_write) = state.core_move.background_write().await {
+        check_all(&state).await;
+      }
       tokio::time::sleep(EVERY).await;
     }
   });

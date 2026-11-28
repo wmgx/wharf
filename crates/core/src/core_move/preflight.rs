@@ -33,6 +33,7 @@ pub struct PlanQuery {
   memory_swap: Option<u64>,
   via: Option<String>,
   bwlimit: Option<u32>,
+  transfer_timeout_secs: Option<u64>,
   #[serde(default)]
   force_memory: bool,
   #[serde(default)]
@@ -103,6 +104,12 @@ pub(super) async fn make_plan(
   };
   if req.bwlimit == Some(0) {
     return Err(ApiError::invalid("传输限速必须大于零"));
+  }
+  if req
+    .transfer_timeout_secs
+    .is_some_and(|secs| !(1..=1800).contains(&secs))
+  {
+    return Err(ApiError::invalid("传输超时必须为 1–1800 秒"));
   }
   let listen = req
     .listen
@@ -207,8 +214,21 @@ pub(super) async fn make_plan(
     needed_disk_bytes,
   )?;
   let mut warnings = Vec::new();
-  if !preflight.host_data_visible {
-    warnings.push("标准 agent 无法直接读取宿主机控制面数据目录，离线还原前会再次检查".into());
+  let (links, _) =
+    crate::quality::view(&[from.clone(), req.to.clone()]);
+  let poor_link = links.iter().any(|link| {
+    link.loss >= 20.0 || link.ms.is_some_and(|ms| ms >= 500.0)
+  });
+  if poor_link || transfer == "core-http" {
+    warnings.push(
+      "搬迁链路可能较慢，建议先检查两机直连，必要时延长传输超时"
+        .into(),
+    );
+  }
+  if req.bwlimit.is_some_and(|limit| {
+    base.saturating_add(wal) / (u64::from(limit) * 1024) > 600
+  }) {
+    warnings.push("按当前限速估算，传输可能超过 10 分钟".into());
   }
   if let Ok(entries) = std::fs::read_dir(s.data_dir.join("uploads")) {
     let size: u64 = entries
@@ -230,6 +250,7 @@ pub(super) async fn make_plan(
     core_url,
     core_routes,
     transfer: transfer.into(),
+    transfer_timeout_secs: req.transfer_timeout_secs,
     bwlimit_kbps: req.bwlimit,
     memory_bytes,
     memory_swap_bytes,

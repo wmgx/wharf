@@ -180,10 +180,6 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/core/move/stage", post(crate::core_move::stage))
     .route(
-      "/agent/core-move/{move_id}/{sha256}",
-      get(crate::core_move::download_bundle),
-    )
-    .route(
       "/api/core/snapshots",
       get(crate::db_snapshot::list_api)
         .post(crate::db_snapshot::create_api),
@@ -742,11 +738,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     })
     .layer(axum::middleware::from_fn_with_state(
       state.clone(),
-      crate::core_move::freeze_guard,
+      crate::audit::layer,
     ))
     .layer(axum::middleware::from_fn_with_state(
       state.clone(),
-      crate::audit::layer,
+      crate::core_move::freeze_guard,
     ))
     .layer(axum::middleware::from_fn(check_cli))
     .with_state(state)

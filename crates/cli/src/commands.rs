@@ -636,6 +636,40 @@ async fn dispatch_command(
       });
       Ok(())
     }
+    Command::Core(crate::CoreCmd::UnfreezeMove {
+      move_id,
+      confirm,
+    }) => {
+      let status = if let Some(move_id) = move_id {
+        Some(
+          c.post(
+            "/api/core/move/unfreeze",
+            &json!({
+              "move_id": move_id, "confirm": confirm,
+            }),
+          )
+          .await?,
+        )
+      } else {
+        c.get("/api/core/move/status").await?
+      };
+      let status: Option<wharf_api_types::view::CoreMoveStatus> =
+        status;
+      out(j, &status, |status| {
+        if let Some(status) = status {
+          println!("搬迁 {} {}", status.move_id, status.phase);
+          if status.phase != "unfrozen" {
+            println!(
+              "确认解冻：wharf ops core unfreeze-move --move-id {} --confirm core-move/unfreeze/{}",
+              status.move_id, status.move_id
+            );
+          }
+        } else {
+          println!("没有冻结中的搬迁");
+        }
+      });
+      Ok(())
+    }
     Command::Core(crate::CoreCmd::Snapshot(cmd)) => {
       core_snapshot(c, cmd, j).await
     }

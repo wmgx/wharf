@@ -690,6 +690,7 @@ impl Docker {
   async fn pull_once(
     &self,
     candidate: &str,
+    platform: Option<&str>,
     policy: &PullPolicy,
     timeout: Duration,
     ctx: &Ctx,
@@ -714,7 +715,13 @@ impl Docker {
     };
     let result = self
       .cmd()
-      .args(["pull", candidate])
+      .arg("pull")
+      .args(
+        platform
+          .into_iter()
+          .flat_map(|platform| ["--platform", platform]),
+      )
+      .arg(candidate)
       .timeout(timeout)
       .stream(true)
       .run(&pull_ctx)
@@ -730,6 +737,19 @@ impl Docker {
     &self,
     image: &str,
     digest: &str,
+    policy: &PullPolicy,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    self
+      .pull_pinned_for_platform(image, digest, None, policy, ctx)
+      .await
+  }
+
+  pub(crate) async fn pull_pinned_for_platform(
+    &self,
+    image: &str,
+    digest: &str,
+    platform: Option<&str>,
     policy: &PullPolicy,
     ctx: &Ctx,
   ) -> Result<(), ApiError> {
@@ -751,8 +771,9 @@ impl Docker {
     let mut rate = crate::external::RateLimit::None;
     for candidate in candidates {
       ctx.say(policy.redact(&format!("拉取 {candidate}")));
-      let result =
-        self.pull_once(&candidate, policy, timeout, ctx).await;
+      let result = self
+        .pull_once(&candidate, platform, policy, timeout, ctx)
+        .await;
       match result {
         Ok(_) => {
           if candidate != image && !image.contains('@') {
@@ -807,14 +828,28 @@ impl Docker {
     ctx: &Ctx,
     warnings: &mut Vec<String>,
   ) -> Result<(), ApiError> {
+    self
+      .pull_for_platform(image, None, policy, ctx, warnings)
+      .await
+  }
+
+  pub(crate) async fn pull_for_platform(
+    &self,
+    image: &str,
+    platform: Option<&str>,
+    policy: &PullPolicy,
+    ctx: &Ctx,
+    warnings: &mut Vec<String>,
+  ) -> Result<(), ApiError> {
     let timeout =
       Duration::from_secs(policy.attempt_timeout_secs.max(10));
     let mut errors = Vec::new();
     let mut rate = crate::external::RateLimit::None;
     for candidate in pull_candidates(image, policy) {
       ctx.say(policy.redact(&format!("拉取 {candidate}")));
-      let result =
-        self.pull_once(&candidate, policy, timeout, ctx).await;
+      let result = self
+        .pull_once(&candidate, platform, policy, timeout, ctx)
+        .await;
       match result {
         Ok(_) => {
           if candidate != image {

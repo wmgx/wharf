@@ -1,4 +1,8 @@
 mod preflight;
+mod recovery;
+#[cfg(test)]
+use recovery::{UnfreezeRequest, expire_fence};
+pub(crate) use recovery::{spawn_expiry, unfreeze};
 mod transfer;
 pub use preflight::plan;
 
@@ -17,7 +21,7 @@ use std::{
 use axum::{
   Extension, Json,
   body::Body,
-  extract::{ConnectInfo, Path, Request, State},
+  extract::{ConnectInfo, Request, State},
   http::{HeaderMap, Method, StatusCode, header},
   middleware::Next,
   response::{IntoResponse, Response},
@@ -47,6 +51,8 @@ use crate::{
   state::AppState,
 };
 
+const FENCE_TTL_MS: i64 = 60 * 60 * 1000;
+const FENCE_EXPIRY: &str = "core_move.fence_expiry";
 const FENCE: &str = "core_move.fence";
 pub(crate) const KIND: &str = "core_move";
 const TARGET: &str = "wharf-core";
@@ -55,11 +61,13 @@ const TARGET: &str = "wharf-core";
 pub(crate) struct CoreMove {
   frozen: AtomicBool,
   takeover: bool,
+  boot_frozen: AtomicBool,
   listen: Option<SocketAddr>,
   writes: tokio::sync::RwLock<()>,
   operation: tokio::sync::Mutex<()>,
   lock: Mutex<Option<OpLockGuard>>,
   download: Mutex<Option<Arc<Bundle>>>,
+  progress: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -68,6 +76,14 @@ pub(crate) struct PendingCoreMove {
   fence_hash: String,
   plan: CoreMovePlan,
   image_id: String,
+  #[serde(default)]
+  image: String,
+  #[serde(default)]
+  old_container_id: String,
+  #[serde(default)]
+  bundle_sha256: Option<String>,
+  #[serde(default)]
+  bundle_size: Option<u64>,
   previously_safe: bool,
   #[serde(default)]
   staged_container: Option<String>,
@@ -89,6 +105,13 @@ impl CoreMove {
     self.frozen.load(Ordering::Acquire)
   }
 
+  pub(crate) async fn background_write(
+    &self,
+  ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+    let guard = self.writes.read().await;
+    (!self.frozen()).then_some(guard)
+  }
+
   pub(crate) async fn load_fence_on_boot(
     db: &db::Db,
     locks: &crate::locks::OpLocks,
@@ -106,9 +129,26 @@ impl CoreMove {
       .as_ref()
       .map(|_| locks.acquire(LockSpec::Global, "控制面搬迁"))
       .transpose()?;
+    if persisted.is_some() {
+      db.call(|c| {
+        if db::setting(c, FENCE_EXPIRY)?.is_none() {
+          let pending = crate::pending::load(c)?.core_move;
+          let start =
+            pending.map_or_else(db::now_ms, |p| p.status.started_at);
+          db::set_setting(
+            c,
+            FENCE_EXPIRY,
+            Some(&start.saturating_add(FENCE_TTL_MS).to_string()),
+          )?;
+        }
+        query_only(c, true)
+      })
+      .await?;
+    }
     Ok(Self {
       frozen: AtomicBool::new(persisted.is_some()),
       takeover: takeover.is_some(),
+      boot_frozen: persisted.is_some().into(),
       listen,
       lock: Mutex::new(lock),
       ..Self::default()
@@ -118,8 +158,7 @@ impl CoreMove {
 
 fn busy() -> ApiError {
   ApiError::new(ErrorCode::Busy, "控制面正在搬迁（只读冻结中）")
-    .suggest("wharf ops core move --status")
-    .suggest("wharf ops core move --rollback")
+    .suggest("wharf ops core unfreeze-move")
 }
 
 pub async fn freeze_guard(
@@ -127,34 +166,98 @@ pub async fn freeze_guard(
   mut req: Request,
   next: Next,
 ) -> Response {
+  let path = req.uri().path();
+  let move_operation = req.method() == Method::POST
+    && matches!(
+      path,
+      "/api/core/move/freeze"
+        | "/api/core/move/unfreeze"
+        | "/api/core/move/export"
+        | "/api/core/move/stage"
+    );
   let read = matches!(
     *req.method(),
     Method::GET | Method::HEAD | Method::OPTIONS
-  ) && !req.uri().path().starts_with("/hook/")
-    && !req.uri().path().starts_with("/ping/")
-    && !req.uri().path().ends_with("/terminal")
-    && !req.uri().path().ends_with("/connect");
-  if read
-    || (req.method() == Method::POST
-      && matches!(
-        req.uri().path(),
-        "/api/core/move/freeze"
-          | "/api/core/move/unfreeze"
-          | "/api/core/move/export"
-          | "/api/core/move/stage"
-      ))
-  {
-    if s.core_move.frozen() {
-      req.extensions_mut().insert(SkipAuthActivity);
-    }
-    return next.run(req).await;
+  ) && !path.starts_with("/hook/")
+    && !path.starts_with("/ping/")
+    && !matches!(
+      path,
+      "/gate/login"
+        | "/gate/refresh"
+        | "/gate/site/login"
+        | "/gate/site/gate"
+        | "/oidc/authorize"
+        | "/oidc/logout"
+        | "/oidc/userinfo"
+    )
+    && !path.ends_with("/terminal")
+    && !path.ends_with("/connect")
+    && !crate::audit::should_record(&Method::GET, path);
+  let _guard = if move_operation {
+    None
+  } else {
+    Some(s.core_move.writes.read().await)
+  };
+  if move_operation || s.core_move.frozen() {
+    req.extensions_mut().insert(SkipAuthActivity);
   }
-  let _write = s.core_move.writes.read().await;
-  if s.core_move.frozen() {
+  if !move_operation && !read && s.core_move.frozen() {
     AppError(busy()).into_response()
   } else {
     next.run(req).await
   }
+}
+
+fn require_sealed(
+  sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
+) -> Result<(), AppError> {
+  sealed.map(|_| ()).ok_or_else(|| {
+    ApiError::new(ErrorCode::Forbidden, "控制面搬迁必须使用加密通道")
+      .into()
+  })
+}
+
+fn query_only(
+  c: &rusqlite::Connection,
+  on: bool,
+) -> Result<(), ApiError> {
+  c.pragma_update(None, "query_only", on).map_err(db::sql_err)
+}
+
+// 持有同一个 SQLite 连接锁，暂停只读期间不会运行其他数据库任务。
+pub(crate) fn with_fence_write<T>(
+  c: &mut rusqlite::Connection,
+  f: impl FnOnce(&mut rusqlite::Connection) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+  query_only(c, false)?;
+  let result = f(c);
+  query_only(c, true)?;
+  result
+}
+
+fn record_move(
+  c: &rusqlite::Connection,
+  actor: String,
+  step: &str,
+  detail: String,
+  source: Option<String>,
+) -> Result<(), ApiError> {
+  crate::audit::insert_on(
+    c,
+    wharf_api_types::view::AuditEntry {
+      id: 0,
+      at: db::now_ms(),
+      kind: "api".into(),
+      actor,
+      method: "POST".into(),
+      path: format!("/api/core/move/{step}"),
+      status: Some(200),
+      duration_ms: None,
+      detail: Some(detail),
+      source,
+    },
+  )
+  .map(|_| ())
 }
 
 fn require_move(auth: &Auth) -> Result<(), AppError> {
@@ -177,11 +280,28 @@ pub async fn status(
   auth: Auth,
 ) -> ApiResult<Option<CoreMoveStatus>> {
   require_move(&auth)?;
-  let pending = s
+  let mut pending = s
     .db
-    .call(|c| Ok(crate::pending::load(c)?.core_move))
+    .call(|c| {
+      if let Some(pending) = crate::pending::load(c)?.core_move {
+        return Ok(Some(pending.status));
+      }
+      Ok(db::setting(c, FENCE)?.map(|move_id| CoreMoveStatus {
+        move_id,
+        phase: "freezing".into(),
+        ..Default::default()
+      }))
+    })
     .await?;
-  Ok(Json(pending.map(|p| p.status)))
+  if let Some(pending) = &mut pending {
+    pending.transfer_progress = s
+      .core_move
+      .progress
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone();
+  }
+  Ok(Json(pending))
 }
 
 #[derive(Deserialize)]
@@ -212,11 +332,13 @@ fn hash(secret: &str) -> String {
 pub async fn freeze(
   State(s): State<Arc<AppState>>,
   auth: Auth,
-  Extension(audit): Extension<AuditSlot>,
-  _: Extension<crate::cli_tunnel::Sealed>,
+  ConnectInfo(peer): ConnectInfo<SocketAddr>,
+  headers: HeaderMap,
+  sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   Json(req): Json<FreezeRequest>,
 ) -> ApiResult<Frozen> {
   require_move(&auth)?;
+  require_sealed(sealed)?;
   if req.confirm != format!("core-move/{}", req.plan.to) {
     return Err(confirm_required(&req.plan.to).into());
   }
@@ -245,7 +367,7 @@ pub async fn freeze(
       ApiError::invalid("无法确认旧控制面的容器所在服务器").into(),
     );
   };
-  let (image, expected) = if let Some(image) = req.image {
+  let (image, digest) = if let Some(image) = req.image {
     (image, None)
   } else {
     let listen = plan
@@ -257,7 +379,7 @@ pub async fn freeze(
         &s,
         AgentOp::CoreMoveCheck(CoreMoveCheckJob {
           listen,
-          source_container: Some(container_id),
+          source_container: Some(container_id.clone()),
         }),
         Duration::from_secs(20),
         None,
@@ -268,7 +390,7 @@ pub async fn freeze(
       info.source_image.ok_or_else(|| {
         ApiError::invalid("无法确认旧控制面镜像，请显式指定 --image")
       })?,
-      info.source_image_id,
+      info.source_image_digest,
     )
   };
   let prepared: CoreMovePrepareResult = s
@@ -277,6 +399,7 @@ pub async fn freeze(
       &to,
       AgentOp::CoreMovePrepare(CoreMovePrepareJob {
         image,
+        digest,
         pull: crate::snapshot::pull_policy(row),
       }),
       Duration::from_secs(540),
@@ -284,17 +407,6 @@ pub async fn freeze(
       &cancel,
     )
     .await?;
-  if expected.is_some_and(|expected| expected != prepared.image_id) {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        "目标机拉取的镜像与旧控制面不一致",
-      )
-      .with_hint("指定与旧控制面同版本的镜像 digest")
-      .into(),
-    );
-  }
-
   let _writes = s.core_move.writes.try_write().map_err(|_| {
     ApiError::new(ErrorCode::Busy, "仍有写请求在处理，请稍后重新冻结")
   })?;
@@ -308,21 +420,53 @@ pub async fn freeze(
       to,
       phase: "freezing".into(),
       started_at: db::now_ms(),
+      transfer_progress: None,
     },
     fence_hash: hash(&fence_token.0),
     plan,
     image_id: prepared.image_id,
+    image: prepared.image,
+    old_container_id: container_id,
+    bundle_sha256: None,
+    bundle_size: None,
     previously_safe: s.is_safe_mode(),
     staged_container: None,
   };
   let status = pending.status.clone();
+  let request_source = crate::login::source(peer.ip(), &headers);
+  let detail = format!(
+    "控制面搬迁 {} 从 {} 到 {} 已冻结",
+    status.move_id, status.from, status.to
+  );
+  crate::security_receipt::send(
+    &s,
+    &auth.name,
+    &request_source,
+    format!("开始控制面搬迁 {} → {}", status.from, status.to),
+  )
+  .await;
   let state = s.clone();
   s.db
     .call(move |c| {
       let tx = c.transaction().map_err(db::sql_err)?;
       db::set_setting(&tx, FENCE, Some(&move_id))?;
+      let deadline =
+        pending.status.started_at.saturating_add(FENCE_TTL_MS);
+      db::set_setting(
+        &tx,
+        FENCE_EXPIRY,
+        Some(&deadline.to_string()),
+      )?;
       crate::pending::put_core_move(&tx, &move_id, &pending)?;
+      record_move(
+        &tx,
+        auth.name,
+        "freeze",
+        detail,
+        Some(request_source),
+      )?;
       tx.commit().map_err(db::sql_err)?;
+      query_only(c, true)?;
       state.safe_mode.store(true, Ordering::Release);
       *state
         .core_move
@@ -333,10 +477,6 @@ pub async fn freeze(
       Ok(())
     })
     .await?;
-  audit.require_record(format!(
-    "控制面搬迁 {} 从 {} 到 {} 已冻结",
-    status.move_id, status.from, status.to
-  ));
   Ok(Json(Frozen {
     status,
     fence_token,
@@ -389,47 +529,22 @@ async fn source_fence(
   Ok(pending)
 }
 
-pub async fn unfreeze(
-  State(s): State<Arc<AppState>>,
-  auth: Auth,
-  Extension(audit): Extension<AuditSlot>,
-  _: Extension<crate::cli_tunnel::Sealed>,
-  Json(req): Json<FenceRequest>,
-) -> ApiResult<CoreMoveStatus> {
-  require_move(&auth)?;
-  let _operation = s.core_move.operation.lock().await;
-  let mut pending = source_fence(&s, &req).await?;
-  let state = s.clone();
-  let previously_safe = pending.previously_safe;
+async fn persist_phase(
+  s: &AppState,
+  pending: &PendingCoreMove,
+) -> Result<(), ApiError> {
+  let pending = pending.clone();
   s.db
     .call(move |c| {
-      let tx = c.transaction().map_err(db::sql_err)?;
-      db::set_setting(&tx, FENCE, None)?;
-      crate::pending::clear(&tx, KIND, TARGET)?;
-      tx.commit().map_err(db::sql_err)?;
-      state
-        .core_move
-        .download
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-      state
-        .core_move
-        .lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-      state.safe_mode.store(previously_safe, Ordering::Release);
-      state.core_move.frozen.store(false, Ordering::Release);
-      Ok(())
+      with_fence_write(c, |c| {
+        crate::pending::put_core_move(
+          c,
+          &pending.status.move_id,
+          &pending,
+        )
+      })
     })
-    .await?;
-  pending.status.phase = "unfrozen".into();
-  audit.require_record(format!(
-    "控制面搬迁 {} 已解冻",
-    pending.status.move_id
-  ));
-  Ok(Json(pending.status))
+    .await
 }
 
 #[derive(Serialize)]
@@ -444,12 +559,13 @@ pub async fn export_bundle(
   ConnectInfo(peer): ConnectInfo<SocketAddr>,
   headers: HeaderMap,
   Extension(audit): Extension<AuditSlot>,
-  _: Extension<crate::cli_tunnel::Sealed>,
+  sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   Json(req): Json<PasswordRequest>,
 ) -> ApiResult<Exported> {
   require_move(&auth)?;
+  require_sealed(sealed)?;
   let _operation = s.core_move.operation.lock().await;
-  let pending = source_fence(&s, &req.fence).await?;
+  let mut pending = source_fence(&s, &req.fence).await?;
   let source = crate::core_backup::password_source(peer, &headers)?;
   let (_, password_hash) = crate::login::admin(&s.db)
     .await?
@@ -466,6 +582,20 @@ pub async fn export_bundle(
   .await?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
+  if pending.status.phase == "staged" {
+    return Err(
+      ApiError::new(ErrorCode::Conflict, "目标控制面已还原").into(),
+    );
+  }
+  s.core_move
+    .progress
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .take();
+  pending.status.phase = "exporting".into();
+  pending.bundle_sha256 = None;
+  pending.bundle_size = None;
+  persist_phase(&s, &pending).await?;
   let state = s.clone();
   let (directory, path, size, sha256) = tokio::spawn(async move {
     crate::core_export::build_locked(state, req.password.0, cancel)
@@ -473,6 +603,33 @@ pub async fn export_bundle(
   })
   .await
   .map_err(|_| ApiError::internal("搬迁加密包导出异常结束"))??;
+  pending.status.phase = "exported".into();
+  pending.bundle_sha256 = Some(sha256.clone());
+  pending.bundle_size = Some(size);
+  let move_id = pending.status.move_id.clone();
+  s.db
+    .call(move |c| {
+      with_fence_write(c, |c| {
+        let tx = c.transaction().map_err(db::sql_err)?;
+        crate::pending::put_core_move(
+          &tx,
+          &pending.status.move_id,
+          &pending,
+        )?;
+        record_move(
+          &tx,
+          auth.name,
+          "export",
+          format!(
+            "导出控制面搬迁 {} 加密包（{size} 字节）",
+            pending.status.move_id
+          ),
+          None,
+        )?;
+        tx.commit().map_err(db::sql_err)
+      })
+    })
+    .await?;
   let token = OneTimeSecret(format!("{}{}", random()?, random()?));
   let bundle = Arc::new(Bundle {
     _directory: directory,
@@ -481,17 +638,14 @@ pub async fn export_bundle(
     size,
     token_hash: hash(&token.0),
     token,
-    move_id: pending.status.move_id.clone(),
-    expires: Instant::now() + Duration::from_secs(1800),
+    move_id,
+    expires: Instant::now()
+      + Duration::from_millis(FENCE_TTL_MS as u64),
   });
   *s.core_move
     .download
     .lock()
     .unwrap_or_else(|e| e.into_inner()) = Some(bundle);
-  audit.require_record(format!(
-    "导出控制面搬迁 {} 加密包 {sha256}（{size} 字节）",
-    pending.status.move_id
-  ));
   Ok(Json(Exported {
     sha256,
     size_bytes: size,
@@ -511,15 +665,16 @@ fn bundle(s: &AppState) -> Option<Arc<Bundle>> {
 }
 
 pub async fn download_bundle(
-  State(s): State<Arc<AppState>>,
-  Path((move_id, sha256)): Path<(String, String)>,
-  headers: HeaderMap,
+  s: &AppState,
+  move_id: &str,
+  sha256: &str,
+  headers: &HeaderMap,
 ) -> Result<Response, AppError> {
   let provided = headers
     .get(header::AUTHORIZATION)
     .and_then(|v| v.to_str().ok())
     .and_then(|v| v.strip_prefix("Bearer "));
-  let bundle = bundle(&s)
+  let bundle = bundle(s)
     .filter(|b| {
       b.move_id == move_id
         && b.sha256 == sha256
@@ -528,7 +683,7 @@ pub async fn download_bundle(
     .ok_or_else(|| {
       ApiError::not_found("搬迁包不存在或下载凭据已失效")
     })?;
-  let Some(offset) = range_start(&headers, bundle.size) else {
+  let Some(offset) = range_start(headers, bundle.size) else {
     return Ok(
       (
         StatusCode::RANGE_NOT_SATISFIABLE,
@@ -594,11 +749,11 @@ fn range_start(headers: &HeaderMap, size: u64) -> Option<u64> {
 pub async fn stage(
   State(s): State<Arc<AppState>>,
   auth: Auth,
-  Extension(audit): Extension<AuditSlot>,
-  _: Extension<crate::cli_tunnel::Sealed>,
+  sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   Json(req): Json<PasswordRequest>,
 ) -> ApiResult<CoreMoveStatus> {
   require_move(&auth)?;
+  require_sealed(sealed)?;
   let _operation = s.core_move.operation.lock().await;
   let mut pending = source_fence(&s, &req.fence).await?;
   if pending.status.phase == "staged" {
@@ -616,7 +771,11 @@ pub async fn stage(
     .hub
     .connected_identity(to)
     .ok_or_else(|| crate::hub::offline(to))?;
+  pending.status.phase = "transferring".into();
+  persist_phase(&s, &pending).await?;
   transfer::fetch(&s, &pending, &bundle, conn, &cancel).await?;
+  pending.status.phase = "restoring".into();
+  persist_phase(&s, &pending).await?;
   let listen = pending
     .plan
     .listen
@@ -630,7 +789,8 @@ pub async fn stage(
         move_id: bundle.move_id.clone(),
         sha256: bundle.sha256.clone(),
         size_bytes: bundle.size,
-        image: pending.image_id.clone(),
+        image: pending.image.clone(),
+        image_id: pending.image_id.clone(),
         listen,
         memory_bytes: pending.plan.memory_bytes,
         memory_swap_bytes: pending.plan.memory_swap_bytes,
@@ -644,7 +804,11 @@ pub async fn stage(
         ]
         .into_iter()
         .filter_map(|k| {
-          std::env::var(k).ok().map(|v| (k.to_string(), v))
+          if k == "WHARF_PUBLIC_URL" {
+            Some((k.to_string(), pending.plan.core_url.clone()))
+          } else {
+            std::env::var(k).ok().map(|v| (k.to_string(), v))
+          }
         })
         .collect(),
       }),
@@ -658,91 +822,29 @@ pub async fn stage(
   let status = pending.status.clone();
   s.db
     .call(move |c| {
-      crate::pending::put_core_move(c, &bundle.move_id, &pending)
+      with_fence_write(c, |c| {
+        let tx = c.transaction().map_err(db::sql_err)?;
+        crate::pending::put_core_move(
+          &tx,
+          &bundle.move_id,
+          &pending,
+        )?;
+        record_move(
+          &tx,
+          auth.name,
+          "stage",
+          format!(
+            "控制面搬迁 {} 已在 {} 还原",
+            pending.status.move_id, pending.status.to
+          ),
+          None,
+        )?;
+        tx.commit().map_err(db::sql_err)
+      })
     })
     .await?;
-  audit.require_record(format!(
-    "控制面搬迁 {} 已在 {} 还原",
-    status.move_id, status.to
-  ));
   Ok(Json(status))
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[tokio::test]
-  async fn persisted_fence_reopens_frozen_and_blocks_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("core.db");
-    let database = db::Db::open(&path).unwrap();
-    database
-      .call(|c| {
-        db::set_setting(c, FENCE, Some("move"))?;
-        crate::pending::put_core_move(
-          c,
-          "move",
-          &PendingCoreMove {
-            status: CoreMoveStatus {
-              move_id: "move".into(),
-              to: "s2".into(),
-              ..Default::default()
-            },
-            fence_hash: hash("fixture"),
-            plan: Default::default(),
-            image_id: String::new(),
-            previously_safe: false,
-            staged_container: None,
-          },
-        )
-      })
-      .await
-      .unwrap();
-    drop(database);
-    let mut state = crate::rules::tests::test_state();
-    let s = Arc::get_mut(&mut state).unwrap();
-    s.db = db::Db::open(&path).unwrap();
-    s.core_move =
-      CoreMove::load_fence_on_boot(&s.db, &s.locks, None, None)
-        .await
-        .unwrap();
-    assert!(s.core_move.frozen());
-    let mut request = FenceRequest {
-      move_id: "move".into(),
-      confirm: "core-move/s2".into(),
-      fence_token: OneTimeSecret(String::new()),
-    };
-    assert!(source_fence(&state, &request).await.is_err());
-    request.fence_token = OneTimeSecret("fixture".into());
-    assert!(source_fence(&state, &request).await.is_ok());
-
-    let router = axum::Router::new()
-      .route(
-        "/probe",
-        axum::routing::any(|| async { StatusCode::OK }),
-      )
-      .layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        freeze_guard,
-      ))
-      .with_state(());
-    for (method, status) in [
-      (Method::GET, StatusCode::OK),
-      (Method::POST, StatusCode::CONFLICT),
-      (Method::PUT, StatusCode::CONFLICT),
-      (Method::DELETE, StatusCode::CONFLICT),
-    ] {
-      use tower::ServiceExt;
-      let request = Request::builder()
-        .method(method)
-        .uri("/probe")
-        .body(Body::empty())
-        .unwrap();
-      assert_eq!(
-        router.clone().oneshot(request).await.unwrap().status(),
-        status
-      );
-    }
-  }
-}
+mod tests;

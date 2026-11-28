@@ -348,7 +348,9 @@ where
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     loop {
-      tick_at(&state, now_ms()).await;
+      if let Some(_write) = state.core_move.background_write().await {
+        tick_at(&state, now_ms()).await;
+      }
       tokio::time::sleep(Duration::from_secs(30)).await;
     }
   });

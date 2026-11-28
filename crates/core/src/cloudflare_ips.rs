@@ -172,7 +172,7 @@ async fn sync(db: &Db) -> Result<(), String> {
   Ok(())
 }
 
-pub fn spawn(db: Db) {
+pub fn spawn(state: std::sync::Arc<crate::state::AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(15)).await;
     let updated_at = CACHE
@@ -187,12 +187,18 @@ pub fn spawn(db: Db) {
       tokio::time::sleep(EXPIRES.saturating_sub(age)).await;
     }
     loop {
-      let delay = match sync(&db).await {
-        Ok(()) => EXPIRES,
-        Err(error) => {
-          tracing::warn!("{error}");
-          RETRY
+      let delay = if let Some(_write) =
+        state.core_move.background_write().await
+      {
+        match sync(&state.db).await {
+          Ok(()) => EXPIRES,
+          Err(error) => {
+            tracing::warn!("{error}");
+            RETRY
+          }
         }
+      } else {
+        RETRY
       };
       tokio::time::sleep(delay).await;
     }

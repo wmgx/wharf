@@ -291,7 +291,7 @@ async fn handshake(
     data_ops: true,
     safe_backup: true,
     backup_move: true,
-    core_move_v1: true,
+    core_move_m1: true,
     backup_v2: true,
     build_v2: true,
     deploy_v2: true,

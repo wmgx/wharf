@@ -442,26 +442,29 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(180)).await;
     loop {
-      if let Ok(snap) = snapshot::load(&state.db).await {
-        LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(
-          |s, _| {
-            snap.world.servers.contains_key(s) && !outdated(&snap, s)
-          },
-        );
-        for server in snap.world.servers.keys() {
-          let checked_at = LAST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(server)
-            .map(|(at, _)| *at);
-          if should_refresh(
-            state.hub.is_online(server),
-            outdated(&snap, server),
-            checked_at,
-            db::now_ms(),
-          ) && let Err(e) = refresh(&state, server).await
-          {
-            tracing::warn!("检查 {server} 暴露面失败：{e}");
+      if let Some(_write) = state.core_move.background_write().await {
+        if let Ok(snap) = snapshot::load(&state.db).await {
+          LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(
+            |s, _| {
+              snap.world.servers.contains_key(s)
+                && !outdated(&snap, s)
+            },
+          );
+          for server in snap.world.servers.keys() {
+            let checked_at = LAST
+              .lock()
+              .unwrap_or_else(|e| e.into_inner())
+              .get(server)
+              .map(|(at, _)| *at);
+            if should_refresh(
+              state.hub.is_online(server),
+              outdated(&snap, server),
+              checked_at,
+              db::now_ms(),
+            ) && let Err(e) = refresh(&state, server).await
+            {
+              tracing::warn!("检查 {server} 暴露面失败：{e}");
+            }
           }
         }
       }

@@ -791,6 +791,7 @@ export interface CoreMovePlan {
   preflight: CoreMovePreflight;
   to: string;
   transfer: string;
+  transfer_timeout_secs?: number | null;
   warnings: string[];
 }
 
@@ -806,7 +807,7 @@ export interface CoreMovePreflight {
   mem_total: number;
   port_in_use: boolean;
   source_image?: string | null;
-  source_image_id?: string | null;
+  source_image_digest?: string | null;
   swap_free: number;
   swap_total: number;
 }
@@ -817,6 +818,7 @@ export interface CoreMoveStatus {
   phase: string;
   started_at: number;
   to: string;
+  transfer_progress?: string | null;
 }
 
 export interface CoreSnapshotsView {
