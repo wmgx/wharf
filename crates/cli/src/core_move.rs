@@ -95,6 +95,8 @@ struct Local {
   source_url: String,
   target_url: String,
   to: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  preparing: Option<Value>,
 }
 
 fn state_path() -> PathBuf {
@@ -178,6 +180,24 @@ async fn get_session(
     RPC,
   )
   .await
+}
+
+async fn freeze(
+  c: &Client,
+  request: &Value,
+  confirm: &str,
+  j: bool,
+) -> CliResult<Session> {
+  progress(j, "预拉镜像并冻结");
+  let pull = request["pull_timeout_secs"].as_u64().unwrap_or(540);
+  let _: serde::de::IgnoredAny = c
+    .post_timeout(
+      "/api/core/move/freeze",
+      request,
+      Duration::from_secs(pull + 45),
+    )
+    .await?;
+  get_session(c, confirm).await
 }
 
 fn print_status(j: bool, status: &Option<CoreMoveStatus>) {
@@ -268,7 +288,7 @@ pub(crate) async fn run(
   args: MoveArgs,
   j: bool,
 ) -> CliResult<()> {
-  let local = local_state()?;
+  let mut local = local_state()?;
   let alternate = if let Some(state) =
     local.as_ref().filter(|state| !c.is_for(&state.target_url))
   {
@@ -324,35 +344,24 @@ pub(crate) async fn run(
         .into(),
       );
     }
-    Local {
-      source_url: c.base().into(),
-      target_url: plan.core_url,
-      to: to.into(),
-    }
-    .write()?;
     body["confirm"] = json!(confirm);
     body["image"] = json!(args.image);
     body["pull_timeout_secs"] = json!(args.pull_timeout);
     body["cutover_timeout_secs"] = json!(args.cutover_timeout);
     body["source_url"] = json!(c.base());
-    progress(j, "预拉镜像并冻结");
-    let frozen: CliResult<Value> = c
-      .post_timeout(
-        "/api/core/move/freeze",
-        &body,
-        Duration::from_secs(args.pull_timeout.unwrap_or(540) + 45),
-      )
-      .await;
-    if let Err(error) = frozen {
-      if matches!(
-        c.get_timeout::<Option<CoreMoveStatus>>(STATUS, RPC).await,
-        Ok(None)
-      ) {
-        clear_local()?;
-      }
-      return Err(error);
-    }
-    (get_session(c, &confirm).await?, c, confirm)
+    let mut state = Local {
+      source_url: c.base().into(),
+      target_url: plan.core_url,
+      to: to.into(),
+      preparing: Some(body),
+    };
+    state.write()?;
+    let session =
+      freeze(c, state.preparing.as_ref().unwrap(), &confirm, j)
+        .await?;
+    state.preparing = None;
+    state.write()?;
+    (session, c, confirm)
   } else {
     let to = if let Some(local) = &local {
       local.to.clone()
@@ -369,7 +378,26 @@ pub(crate) async fn run(
     } else {
       confirm_to(&to, args.confirm.as_deref())?
     };
-    let initial = get_session(c, &confirm).await;
+    let mut initial = get_session(c, &confirm).await;
+    if let Some(request) =
+      local.as_ref().and_then(|state| state.preparing.as_ref())
+      && (matches!(&initial, Err(CliError::Api(e)) if e.code == ErrorCode::NotFound)
+        || matches!(&initial, Ok(session) if session.status.phase == "done"))
+    {
+      if args.rollback {
+        clear_local()?;
+        print_status(
+          j,
+          &Some(CoreMoveStatus {
+            to,
+            phase: "unfrozen".into(),
+            ..Default::default()
+          }),
+        );
+        return Ok(());
+      }
+      initial = freeze(c, request, &confirm, j).await;
+    }
     if let Ok(session) = initial.as_ref()
       && !args.rollback
       && !session.takeover
@@ -383,6 +411,12 @@ pub(crate) async fn run(
       (initial?, c, confirm)
     }
   };
+  if let Some(local) = &mut local
+    && local.preparing.is_some()
+  {
+    local.preparing = None;
+    local.write()?;
+  }
   let old_url = local
     .as_ref()
     .map(|local| local.source_url.as_str())
