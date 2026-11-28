@@ -532,9 +532,10 @@ pub async fn stage(
     return Err(ApiError::invalid("搬迁容器环境变量不在允许名单中"));
   }
   let dir = bundle_dir(data_dir, &job.move_id, &job.sha256)?;
+  let bundle = dir.fd_path().join("bundle.enc");
   let verified = tokio::select! {
     _ = ctx.cancel.cancelled() => return Err(cancelled()),
-    result = timeout(TRANSFER_TIMEOUT, matches_bundle(&dir.fd_path().join("bundle.enc"), job.size_bytes, &job.sha256)) => {
+    result = timeout(TRANSFER_TIMEOUT, matches_bundle(&bundle, job.size_bytes, &job.sha256)) => {
       result.map_err(|_| ApiError::new(ErrorCode::Timeout, "校验搬迁包超时"))??
     }
   };
