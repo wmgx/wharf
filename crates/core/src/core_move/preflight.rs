@@ -15,7 +15,10 @@ use wharf_api_types::{
 };
 
 use super::require_move;
-use crate::{api::ApiResult, auth::Auth, state::AppState};
+use crate::{
+  api::ApiResult, auth::Auth, render::Net, state::AppState,
+  world::World,
+};
 
 const MIB: u64 = 1024 * 1024;
 const PROBE: Duration = Duration::from_secs(20);
@@ -117,53 +120,8 @@ pub(super) async fn make_plan(
   {
     return Err(ApiError::invalid("监听地址不属于目标服务器"));
   }
-  let mut core_routes = Vec::new();
-  let mut remote = false;
-  let mut unavailable = false;
-  for (name, row) in &world.routes {
-    if !crate::join::is_core_route(
-      world,
-      &net,
-      &row.spec,
-      s.listen_port,
-    ) {
-      continue;
-    }
-    let gateway = world
-      .route_gateway(&row.spec)
-      .and_then(|gateway| world.gateways.get(gateway))
-      .ok_or_else(|| ApiError::invalid("控制面路由没有可用网关"))?;
-    if gateway.spec.server != req.to
-      || gateway.spec.kind != GatewayKind::Caddy
-    {
-      remote = true;
-      unavailable |= net
-        .reach
-        .get(&(gateway.spec.server.clone(), req.to.clone()))
-        == Some(&false);
-    }
-    core_routes.push(name.clone());
-  }
-  if listen.ip().is_loopback() && (remote || core_routes.is_empty()) {
-    return Err(
-      ApiError::invalid(
-        "没有能访问目标机回环监听地址的控制面 Caddy 路由",
-      )
-      .suggest(format!(
-        "wharf gateway add <name> --server {} --apply",
-        req.to
-      ))
-      .suggest(format!(
-        "wharf ops core move --to {} --listen <目标机内网地址>:7700",
-        req.to
-      )),
-    );
-  }
-  if unavailable {
-    return Err(ApiError::invalid(
-      "控制面现有网关无法连接目标机内网地址",
-    ));
-  }
+  let core_routes =
+    move_routes(world, &net, s.listen_port, &req.to, listen)?;
   let core_url = if let Some(url) = req.core_url {
     let parsed = reqwest::Url::parse(&url)
       .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
@@ -195,17 +153,13 @@ pub(super) async fn make_plan(
   };
   let backup_target =
     s.db.call(|c| crate::core_backup::target(c)).await?;
-  let backup_to = if backup_target.as_deref() == Some(&req.to) {
-    let to = req.backup_to.unwrap_or_else(|| from.clone());
-    if to == req.to || !world.servers.contains_key(&to) {
-      return Err(ApiError::invalid(
-        "控制面备份目标必须是另一台已登记的服务器",
-      ));
-    }
-    Some(to)
-  } else {
-    None
-  };
+  let backup_to = backup_destination(
+    world,
+    &from,
+    &req.to,
+    backup_target.as_deref(),
+    req.backup_to,
+  )?;
   let memory_bytes = req.memory.unwrap_or(256 * MIB);
   let memory_swap_bytes =
     req.memory_swap.unwrap_or(memory_bytes.saturating_mul(2));
@@ -244,45 +198,14 @@ pub(super) async fn make_plan(
       &cancel,
     )
     .await?;
-  if !preflight.containerized
-    || !preflight.docker_sock_ok
-    || !preflight.host_network
-  {
-    return Err(ApiError::invalid(
-      "目标机 agent 必须在容器内运行、挂载 Docker socket 并使用宿主机网络",
-    ));
-  }
-  if preflight.existing_container || preflight.port_in_use {
-    return Err(
-      ApiError::invalid(
-        "目标机已有 wharf-core 容器或监听端口已被占用",
-      )
-      .with_hint(
-        "检查目标机的控制面容器和监听端口，或显式指定 --listen",
-      ),
-    );
-  }
-  if preflight.existing_data_nonempty && !req.archive_existing {
-    return Err(
-      ApiError::new(
-        ErrorCode::ConfirmRequired,
-        "目标机控制面数据目录非空",
-      )
-      .with_hint("确认归档旧数据后加 --archive-existing"),
-    );
-  }
-  if !memory_ok(&preflight, memory_bytes, memory_swap_bytes)
-    && !req.force_memory
-  {
-    return Err(ApiError::invalid("目标机可用内存和 swap 不满足搬迁门槛")
-      .with_hint("释放内存或增加 swap，也可用 --memory 显式调小内存上限或用 --force-memory 覆盖"));
-  }
-  if preflight.disk_avail < needed_disk_bytes {
-    return Err(
-      ApiError::invalid("目标机暂存目录磁盘空间不足")
-        .with_hint("释放目标机磁盘空间后重新 plan"),
-    );
-  }
+  validate_host(
+    &preflight,
+    req.archive_existing,
+    req.force_memory,
+    memory_bytes,
+    memory_swap_bytes,
+    needed_disk_bytes,
+  )?;
   let mut warnings = Vec::new();
   if !preflight.host_data_visible {
     warnings.push("标准 agent 无法直接读取宿主机控制面数据目录，离线还原前会再次检查".into());
@@ -318,6 +241,133 @@ pub(super) async fn make_plan(
   })
 }
 
+fn move_routes(
+  world: &World,
+  net: &Net,
+  old_port: u16,
+  to: &str,
+  listen: SocketAddr,
+) -> Result<Vec<String>, ApiError> {
+  let mut core_routes = Vec::new();
+  let mut remote = false;
+  let mut unavailable = false;
+  for (name, row) in &world.routes {
+    if !crate::join::is_core_route(world, net, &row.spec, old_port) {
+      continue;
+    }
+    let gateways = world.route_gateways(&row.spec);
+    if gateways.is_empty() {
+      return Err(ApiError::invalid("控制面路由没有可用网关"));
+    }
+    for name in gateways {
+      let gateway = world
+        .gateways
+        .get(name)
+        .ok_or_else(|| ApiError::invalid("控制面路由没有可用网关"))?;
+      if gateway.spec.server != to
+        || gateway.spec.kind != GatewayKind::Caddy
+      {
+        remote = true;
+        unavailable |= net
+          .reach
+          .get(&(gateway.spec.server.clone(), to.to_string()))
+          == Some(&false);
+      }
+    }
+    core_routes.push(name.clone());
+  }
+  if listen.ip().is_loopback() && (remote || core_routes.is_empty()) {
+    return Err(
+      ApiError::invalid(
+        "没有能访问目标机回环监听地址的控制面 Caddy 路由",
+      )
+      .suggest(format!(
+        "wharf gateway add <name> --server {} --apply",
+        to
+      ))
+      .suggest(format!(
+        "wharf ops core move --to {} --listen <目标机内网地址>:7700",
+        to
+      )),
+    );
+  }
+  if unavailable {
+    return Err(ApiError::invalid(
+      "控制面现有网关无法连接目标机内网地址",
+    ));
+  }
+  Ok(core_routes)
+}
+
+fn backup_destination(
+  world: &World,
+  from: &str,
+  to: &str,
+  current: Option<&str>,
+  requested: Option<String>,
+) -> Result<Option<String>, ApiError> {
+  if current != Some(to) {
+    return Ok(None);
+  }
+  let backup = requested.unwrap_or_else(|| from.to_string());
+  if backup == to || !world.servers.contains_key(&backup) {
+    return Err(ApiError::invalid(
+      "控制面备份目标必须是另一台已登记的服务器",
+    ));
+  }
+  Ok(Some(backup))
+}
+
+fn validate_host(
+  preflight: &CoreMovePreflight,
+  archive_existing: bool,
+  force_memory: bool,
+  memory_bytes: u64,
+  memory_swap_bytes: u64,
+  needed_disk_bytes: u64,
+) -> Result<(), ApiError> {
+  if !preflight.containerized
+    || !preflight.docker_sock_ok
+    || !preflight.host_network
+  {
+    return Err(ApiError::invalid(
+      "目标机 agent 必须在容器内运行、挂载 Docker socket 并使用宿主机网络",
+    ));
+  }
+  if preflight.existing_container || preflight.port_in_use {
+    return Err(
+      ApiError::invalid(
+        "目标机已有 wharf-core 容器或监听端口已被占用",
+      )
+      .with_hint(
+        "检查目标机的控制面容器和监听端口，或显式指定 --listen",
+      ),
+    );
+  }
+  if preflight.existing_data_nonempty && !archive_existing {
+    return Err(
+      ApiError::new(
+        ErrorCode::ConfirmRequired,
+        "目标机控制面数据目录非空",
+      )
+      .with_hint("确认归档旧数据后加 --archive-existing"),
+    );
+  }
+  if !memory_ok(preflight, memory_bytes, memory_swap_bytes)
+    && !force_memory
+  {
+    return Err(ApiError::invalid("目标机可用内存和 swap 不满足搬迁门槛")
+      .with_hint("释放内存或增加 swap，也可用 --memory 显式调小内存上限或用 --force-memory 覆盖"));
+  }
+  if preflight.disk_avail < needed_disk_bytes {
+    return Err(
+      ApiError::invalid("目标机暂存目录磁盘空间不足")
+        .with_hint("释放目标机磁盘空间后重新 plan"),
+    );
+  }
+  Ok(())
+}
+
 fn target_address(
   net: &crate::render::Net,
   to: &str,
@@ -350,5 +400,110 @@ mod tests {
     assert!(memory_ok(&report, 256 * MIB, 512 * MIB));
     report.swap_free = 100 * MIB;
     assert!(!memory_ok(&report, 256 * MIB, 512 * MIB));
+  }
+  #[test]
+  fn preflight_rejects_existing_container_and_requires_archive_confirmation()
+   {
+    let mut report = CoreMovePreflight {
+      containerized: true,
+      docker_sock_ok: true,
+      host_network: true,
+      existing_container: true,
+      existing_data_nonempty: true,
+      ..Default::default()
+    };
+    assert_eq!(
+      validate_host(&report, false, true, 0, 0, 0)
+        .unwrap_err()
+        .code,
+      ErrorCode::InvalidInput
+    );
+    report.existing_container = false;
+    assert_eq!(
+      validate_host(&report, false, true, 0, 0, 0)
+        .unwrap_err()
+        .code,
+      ErrorCode::ConfirmRequired
+    );
+    assert!(validate_host(&report, true, true, 0, 0, 0).is_ok());
+  }
+
+  #[test]
+  fn topology_distinguishes_same_host_cross_host_and_no_gateway() {
+    use serde_json::json;
+    let mut world = World::default();
+    let net = Net {
+      core_server: Some("s1".into()),
+      private: [(
+        "s1".into(),
+        serde_json::from_value(
+          json!({"ip":"100.64.0.1","network":"tailscale"}),
+        )
+        .unwrap(),
+      )]
+      .into(),
+      ..Default::default()
+    };
+    let loopback = "127.0.0.1:7700".parse().unwrap();
+    let private = "100.64.0.2:7700".parse().unwrap();
+    assert!(
+      !move_routes(&world, &net, 7700, "s2", loopback)
+        .unwrap_err()
+        .suggest
+        .is_empty()
+    );
+    assert!(
+      move_routes(&world, &net, 7700, "s2", private)
+        .unwrap()
+        .is_empty()
+    );
+    let host = "core.example.test";
+    world.gateways.insert(
+      "g".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(
+          json!({"kind":"caddy","server":"s2"}),
+        )
+        .unwrap(),
+        version: 1,
+      },
+    );
+    world.routes.insert(host.into(), crate::world::RouteRow {
+      id: "r".into(), version: 1,
+      spec: serde_json::from_value(json!({"hostname":host,"gateway":"g","upstream":"100.64.0.1:7700"})).unwrap(),
+    });
+    assert_eq!(
+      move_routes(&world, &net, 7700, "s2", loopback).unwrap(),
+      [host]
+    );
+    world.gateways.get_mut("g").unwrap().spec.server = "s3".into();
+    assert!(move_routes(&world, &net, 7700, "s2", loopback).is_err());
+    assert_eq!(
+      move_routes(&world, &net, 7700, "s2", private).unwrap(),
+      [host]
+    );
+  }
+
+  #[test]
+  fn colliding_backup_defaults_to_source_server() {
+    let mut world = World::default();
+    world.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    assert_eq!(
+      backup_destination(&world, "s1", "s2", Some("s2"), None)
+        .unwrap()
+        .as_deref(),
+      Some("s1")
+    );
+    assert!(
+      backup_destination(&world, "s1", "s2", Some("s3"), None)
+        .unwrap()
+        .is_none()
+    );
   }
 }

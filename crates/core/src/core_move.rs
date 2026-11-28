@@ -678,7 +678,25 @@ mod tests {
     let path = dir.path().join("core.db");
     let database = db::Db::open(&path).unwrap();
     database
-      .call(|c| db::set_setting(c, FENCE, Some("move")))
+      .call(|c| {
+        db::set_setting(c, FENCE, Some("move"))?;
+        crate::pending::put_core_move(
+          c,
+          "move",
+          &PendingCoreMove {
+            status: CoreMoveStatus {
+              move_id: "move".into(),
+              to: "s2".into(),
+              ..Default::default()
+            },
+            fence_hash: hash("fixture"),
+            plan: Default::default(),
+            image_id: String::new(),
+            previously_safe: false,
+            staged_container: None,
+          },
+        )
+      })
       .await
       .unwrap();
     drop(database);
@@ -690,6 +708,15 @@ mod tests {
         .await
         .unwrap();
     assert!(s.core_move.frozen());
+    let mut request = FenceRequest {
+      move_id: "move".into(),
+      confirm: "core-move/s2".into(),
+      fence_token: OneTimeSecret(String::new()),
+    };
+    assert!(source_fence(&state, &request).await.is_err());
+    request.fence_token = OneTimeSecret("fixture".into());
+    assert!(source_fence(&state, &request).await.is_ok());
+
     let router = axum::Router::new()
       .route(
         "/probe",

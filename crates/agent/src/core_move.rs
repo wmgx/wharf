@@ -726,7 +726,7 @@ async fn wait_healthy(
         if let Ok(response) = http.get(&url).send().await
           && response.status().is_success()
           && response.content_length() == Some(2)
-          && response.bytes().await.is_ok_and(|body| body == &b"ok"[..])
+          && response.bytes().await.is_ok_and(|body| body.as_ref() == b"ok")
         {
           break;
         }

@@ -9,27 +9,41 @@ async fn fetch_resumes_and_checks_hash() {
   let payload = b"01234567";
   let sha256 = hex::encode(Sha256::digest(payload));
   let dir = bundle_dir(&root, &move_id, &sha256).unwrap();
-  fs::write(dir.fd_path().join("bundle.enc.part"), b"0123")
-    .await
-    .unwrap();
-  let app = axum::Router::new().route(
-    "/agent/core-move/{id}/{sha}",
-    axum::routing::get(|headers: axum::http::HeaderMap| async move {
-      assert_eq!(headers[RANGE], "bytes=4-");
-      (
-        axum::http::StatusCode::PARTIAL_CONTENT,
-        [(CONTENT_RANGE, "bytes 4-7/8")],
-        "4567",
-      )
-    }),
-  );
   let listener =
     tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let url = format!("http://{}", listener.local_addr().unwrap());
-  let server =
-    tokio::spawn(
-      async move { axum::serve(listener, app).await.unwrap() },
-    );
+  let server = tokio::spawn(async move {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    for (offset, bytes) in [(0, "0123"), (4, "4567")] {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut reader = BufReader::new(stream);
+      let mut range = None;
+      loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap() == 0
+          || line == "\r\n"
+        {
+          break;
+        }
+        if let Some(value) =
+          line.to_ascii_lowercase().trim().strip_prefix("range: ")
+        {
+          range = Some(value.to_owned());
+        }
+      }
+      assert_eq!(range, Some(format!("bytes={offset}-")));
+      let response = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-7/8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}",
+        8 - offset
+      );
+      let mut stream = reader.into_inner();
+      stream.write_all(response.as_bytes()).await.unwrap();
+      if offset == 0 {
+        sleep(Duration::from_millis(100)).await;
+      }
+      stream.shutdown().await.unwrap();
+    }
+  });
   let job = CoreMoveFetchJob {
     local_source: None,
     verify_only: false,
@@ -41,7 +55,8 @@ async fn fetch_resumes_and_checks_hash() {
   let result = fetch(&root, &url, job.clone(), &Ctx::detached())
     .await
     .unwrap();
-  assert_eq!(result.resumed_from, 4);
+  assert_eq!(result.resumed_from, 0);
+  server.await.unwrap();
   assert_eq!(
     fs::read(dir.fd_path().join("bundle.enc"))
       .await
@@ -63,7 +78,6 @@ async fn fetch_resumes_and_checks_hash() {
   )
   .await;
   assert!(bad.is_err_and(|error| error.code == ErrorCode::Conflict));
-  server.abort();
 }
 
 #[tokio::test]
