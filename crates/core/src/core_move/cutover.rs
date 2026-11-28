@@ -5,9 +5,11 @@ use wharf_api_types::agent::{
   SetCoreUrlJob,
 };
 
+use wharf_api_types::spec::GatewayKind;
+
 use super::*;
 
-const COMPLETED: &str = "core_move.completed";
+pub(super) const COMPLETED: &str = "core_move.completed";
 pub(super) const LOCAL_TAKEOVER: &str = "core_move.local_takeover";
 pub(crate) const RETIRED: &str = "core_move.retired.";
 const RETAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -175,6 +177,73 @@ fn routes_for_move(
   Ok(new)
 }
 
+fn move_tunnel_configs(
+  snap: &crate::snapshot::Snapshot,
+  p: &PendingCoreMove,
+  restore: bool,
+) -> Result<Vec<(String, crate::snapshot::GatewayRender)>, ApiError> {
+  let mut world = snap.world.clone();
+  let mut names = std::collections::BTreeSet::new();
+  for (host, previous) in &p.previous_routes {
+    let route = world.routes.get_mut(host).ok_or_else(|| {
+      ApiError::new(ErrorCode::Conflict, "控制面路由已变化")
+    })?;
+    route.spec.upstream = Some(if restore {
+      previous.clone()
+    } else {
+      p.plan.listen.clone()
+    });
+    names.extend(
+      world
+        .route_gateways(&world.routes[host].spec)
+        .into_iter()
+        .filter(|name| {
+          world.gateways.get(*name).is_some_and(|row| {
+            row.spec.kind == GatewayKind::CloudflareTunnel
+          })
+        })
+        .map(str::to_owned),
+    );
+  }
+  let mut net = snap.net(&world);
+  if !restore {
+    let listen: SocketAddr = p
+      .plan
+      .listen
+      .parse()
+      .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
+    net.core_server = Some(p.status.to.clone());
+    net.core_listener =
+      Some((listen.port(), listen.ip().is_loopback()));
+  } else {
+    net.core_server = Some(p.status.from.clone());
+  }
+  names
+    .into_iter()
+    .map(|name| {
+      let config =
+        crate::snapshot::gateway_render(&world, &net, &name)?;
+      Ok((name, config))
+    })
+    .collect()
+}
+
+pub(super) async fn switch_tunnels(
+  s: &AppState,
+  p: &PendingCoreMove,
+  restore: bool,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  let snap = crate::snapshot::load(&s.db).await?;
+  for (name, config) in move_tunnel_configs(&snap, p, restore)? {
+    crate::tunnel::switch_existing_rules(
+      &snap, &name, &config, cancel,
+    )
+    .await?;
+  }
+  Ok(())
+}
+
 struct GatewaySwitch {
   server: String,
   project: String,
@@ -204,9 +273,12 @@ async fn gateways(
   {
     target.gate_login = Some(p.plan.core_url.clone());
   }
-  let key = crate::gate::revocations::config_key(&s.db).await?;
+  let mut key = None;
   let mut changes = Vec::new();
   for (name, row) in &world.gateways {
+    if row.spec.kind == GatewayKind::CloudflareTunnel {
+      continue;
+    }
     let before =
       crate::snapshot::gateway_render(world, &current, name)?;
     let after =
@@ -214,13 +286,19 @@ async fn gateways(
     if before.config == after.config {
       continue;
     }
-    if row.spec.kind != wharf_api_types::spec::GatewayKind::Caddy {
+    if row.spec.kind != GatewayKind::Caddy {
       return Err(ApiError::new(
         ErrorCode::Conflict,
         "控制面切流需要支持本地回滚的 Caddy 网关",
       ));
     }
     s.hub.require_core_move(&row.spec.server)?;
+    if !p.participants.contains(&row.spec.server) {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "网关未包含在冻结快照，请回退后重新搬迁",
+      ));
+    }
     let acme = if after.needs_acme_dns {
       let secret = snap
         .secrets
@@ -236,13 +314,18 @@ async fn gateways(
     } else {
       None
     };
+    if key.is_none()
+      && after.sites.iter().any(|site| site.gate.is_some())
+    {
+      key = Some(crate::gate::revocations::config_key(&s.db).await?);
+    }
     let config = crate::snapshot::gateway_render_with_fill(
       &updated,
       &target,
       name,
       crate::render::CaddyFill {
         acme_dns: acme,
-        gate_revocation_key: Some(&key),
+        gate_revocation_key: key.as_deref(),
         ..Default::default()
       },
     )?
@@ -284,6 +367,12 @@ async fn cutover_inner(
     return Err(ApiError::new(
       ErrorCode::Conflict,
       "须先还原目标控制面",
+    ));
+  }
+  if staged_container(s, &p).await?.is_none() {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "目标控制面未就绪，请续做还原",
     ));
   }
   let changes = gateways(s, &p).await?;
@@ -336,10 +425,14 @@ async fn cutover_inner(
     .parse()
     .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
   let local_url = format!("http://{listen}");
-  let _ = futures_util::future::join_all(
+  futures_util::future::try_join_all(
     p.participants
       .iter()
-      .filter(|name| **name != p.status.from && **name != p.status.to)
+      .filter(|name| {
+        **name != p.status.from
+          && **name != p.status.to
+          && s.hub.is_online(name)
+      })
       .map(|name| {
         change_url(
           s,
@@ -352,7 +445,7 @@ async fn cutover_inner(
         )
       }),
   )
-  .await;
+  .await?;
   change_url(
     s,
     &p,
@@ -363,6 +456,10 @@ async fn cutover_inner(
     &cancelled,
   )
   .await?;
+  if let Err(error) = switch_tunnels(s, &p, false, &cancelled).await {
+    switch_tunnels(s, &p, true, &cancelled).await?;
+    return Err(error);
+  }
   control(
     s,
     &p,
@@ -379,11 +476,19 @@ async fn cutover_inner(
   Ok(p.status)
 }
 
+#[derive(Deserialize)]
+pub struct CommitRequest {
+  #[serde(flatten)]
+  fence: FenceRequest,
+  #[serde(default)]
+  force_fence: bool,
+}
+
 pub async fn commit(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
-  Json(req): Json<FenceRequest>,
+  Json(req): Json<CommitRequest>,
 ) -> ApiResult<CoreMoveStatus> {
   require_move(&auth)?;
   require_sealed(sealed)?;
@@ -396,17 +501,19 @@ pub async fn commit(
 async fn commit_inner(
   s: &Arc<AppState>,
   auth: Auth,
-  req: FenceRequest,
+  req: CommitRequest,
 ) -> ApiResult<CoreMoveStatus> {
   let _operation = s.core_move.operation.lock().await;
-  let mut p = checked_fence(s, &req).await?;
+  let mut p = checked_fence(s, &req.fence).await?;
   if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
   }
-  if !s.core_move.takeover || !s.core_move.frozen() {
+  if !s.core_move.takeover
+    || !s.core_move.frozen()
+    || !matches!(p.status.phase.as_str(), "staged" | "cutting_over")
+  {
     return Err(
-      ApiError::new(ErrorCode::Conflict, "等待切换到目标控制面")
-        .into(),
+      ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
     );
   }
   let cancel = CancellationToken::new();
@@ -422,44 +529,60 @@ async fn commit_inner(
       .into(),
     );
   }
-  let check = control(
-    s,
-    &p,
-    &p.status.from,
-    CoreMoveAction::CheckOld {
-      container_id: p.old_container_id.clone(),
-    },
-    RPC_TIMEOUT,
-    &cancel,
-  )
-  .await?;
-  if !check.stopped {
-    return Err(
-      ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
-    );
+  let forced = req.force_fence && !s.hub.is_online(&p.status.from);
+  if !forced {
+    let check = control(
+      s,
+      &p,
+      &p.status.from,
+      CoreMoveAction::CheckOld {
+        container_id: p.old_container_id.clone(),
+      },
+      RPC_TIMEOUT,
+      &cancel,
+    )
+    .await?;
+    if !check.stopped {
+      return Err(
+        ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
+      );
+    }
   }
-  p.status.warnings = wait_for_agents(s, &p)?;
+  p.status.warnings = wait_for_agents(s, &p, forced)?;
+  p.force_fenced = forced;
+  if forced {
+    p.status.warnings.push(format!(
+      "旧机 {} 离线，已按人工确认的持久围栏提交",
+      p.status.from
+    ));
+  }
+  let now = db::now_ms();
+  let expires_at = now.saturating_add(RETAIN_MS);
+  if !forced {
+    control(
+      s,
+      &p,
+      &p.status.from,
+      CoreMoveAction::Retire {
+        container_id: p.old_container_id.clone(),
+        expires_at,
+      },
+      RPC_TIMEOUT,
+      &cancel,
+    )
+    .await?;
+  }
   let snapshot = crate::snapshot::load(&s.db).await?;
-  let required: std::collections::BTreeSet<_> = snapshot
-    .world
-    .routes
-    .values()
-    .filter(|row| {
-      p.previous_routes.contains_key(&row.spec.hostname)
-        || row.spec.sso.is_some()
-    })
-    .flat_map(|row| snapshot.world.route_gateways(&row.spec))
-    .filter_map(|name| snapshot.world.gateways.get(name))
-    .map(|row| row.spec.server.as_str())
-    .collect();
+  let tunnel_configs = move_tunnel_configs(&snapshot, &p, false)?;
+  let required = super::preflight::route_agents(
+    &snapshot.world,
+    &p.plan.core_routes,
+  );
   futures_util::future::try_join_all(
-    p.participants
+    required
       .iter()
-      .filter(|name| {
-        required.contains(name.as_str())
-          && **name != p.status.from
-          && **name != p.status.to
-      })
+      .copied()
+      .filter(|name| *name != p.status.from && *name != p.status.to)
       .map(|name| {
         control(
           s,
@@ -473,7 +596,10 @@ async fn commit_inner(
   )
   .await?;
   // 核心两端都 ACK 后才放开写入。旧数据库继续保留围栏。
-  for name in [&p.status.to, &p.status.from] {
+  for name in [&p.status.to, &p.status.from]
+    .into_iter()
+    .filter(|name| !(forced && name.as_str() == p.status.from))
+  {
     control(s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
       .await?;
   }
@@ -498,20 +624,6 @@ async fn commit_inner(
       }),
   )
   .await;
-  let now = db::now_ms();
-  let expires_at = now.saturating_add(RETAIN_MS);
-  control(
-    s,
-    &p,
-    &p.status.from,
-    CoreMoveAction::Retire {
-      container_id: p.old_container_id.clone(),
-      expires_at,
-    },
-    RPC_TIMEOUT,
-    &cancel,
-  )
-  .await?;
   let _writes = s.core_move.writes.write().await;
   p.status.phase = "committed".into();
   p.staged_container = local.container_id;
@@ -525,6 +637,9 @@ async fn commit_inner(
       if changed != 1 {
         return Err(ApiError::new(ErrorCode::Conflict, "控制面路由已发生变化"));
       }
+    }
+    for (gateway, render) in &tunnel_configs {
+      tx.execute("UPDATE tunnels SET config_hash = ?1 WHERE gateway = ?2", rusqlite::params![render.config_hash, gateway]).map_err(db::sql_err)?;
     }
     let retired = serde_json::to_string(&RetiredCore {
       move_id: saved.status.move_id.clone(), container_id: saved.old_container_id.clone(),
@@ -602,7 +717,11 @@ pub async fn finish(
     &cancel,
   )
   .await?;
-  for name in [&p.status.to, &p.status.from] {
+  for name in
+    [&p.status.to, &p.status.from].into_iter().filter(|name| {
+      !(p.force_fenced && name.as_str() == p.status.from)
+    })
+  {
     control(
       &s,
       &p,
@@ -639,7 +758,7 @@ pub async fn finish(
   Ok(Json(p.status))
 }
 
-// 回退先恢复入口与地址，再在旧控制面确认目标容器已停止后解冻。
+// 旧控制面接回写入权之后才允许删除目标容器。
 pub async fn rollback(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -656,7 +775,7 @@ pub async fn rollback(
     .map_err(Into::into)
 }
 
-async fn rollback_inner(
+pub(super) async fn rollback_inner(
   s: &Arc<AppState>,
   auth: Auth,
   mut req: FenceRequest,
@@ -671,7 +790,13 @@ async fn rollback_inner(
     req.confirm = format!("core-move/{}", p.status.to);
   }
   let mut p = checked_fence(s, &req).await?;
-  if matches!(p.status.phase.as_str(), "committed" | "rolling_back") {
+  let post_commit = matches!(
+    p.status.phase.as_str(),
+    "committed" | "done" | "rolling_back"
+  );
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  if post_commit {
     if !confirmed_loss {
       return Err(
         ApiError::new(
@@ -694,13 +819,31 @@ async fn rollback_inner(
       })
       .await?;
     if retained.move_id != p.status.move_id
-      || retained.expires_at <= db::now_ms()
+      || (p.status.phase != "rolling_back"
+        && retained.expires_at <= db::now_ms())
     {
       return Err(ApiError::new(
         ErrorCode::Conflict,
         "旧控制面保留期已结束",
       ));
     }
+    if retained.container_id != p.old_container_id {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "旧控制面容器已变化",
+      ));
+    }
+  }
+  let on_target = s.core_move.takeover || post_commit;
+  if on_target {
+    // 旧机离线时保留新控制面的写入能力。
+    if !s.hub.is_online(&p.status.from) {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "旧机 agent 离线，回退已拒绝",
+      ));
+    }
+    s.hub.require_core_move(&p.status.from)?;
     if !s.core_move.frozen() {
       let _writes = s.core_move.writes.write().await;
       let lock = s.locks.acquire(LockSpec::Global, "控制面回退")?;
@@ -734,6 +877,10 @@ async fn rollback_inner(
       s.core_move.frozen.store(true, Ordering::Release);
       p.status.phase = "rolling_back".into();
     }
+    if !post_commit && p.status.phase != "returning" {
+      p.status.phase = "returning".into();
+      persist_phase(s, &p).await?;
+    }
     control(
       s,
       &p,
@@ -742,47 +889,110 @@ async fn rollback_inner(
         container_id: p.old_container_id.clone(),
       },
       RPC_TIMEOUT,
-      &CancellationToken::new(),
+      &cancel,
     )
     .await?;
-  }
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
-  for name in
-    p.participants.iter().filter(|name| **name != p.status.to)
-  {
-    if s.hub.is_online(name) {
+    for name in
+      p.participants.iter().filter(|name| **name != p.status.to)
+    {
+      if !s.hub.is_online(name) {
+        continue;
+      }
       control(
         s,
         &p,
         name,
         CoreMoveAction::Rollback {
           stop_new: false,
-          confirmed_loss,
+          confirmed_loss: true,
         },
         RPC_TIMEOUT,
         &cancel,
       )
       .await?;
     }
+    switch_tunnels(s, &p, true, &cancel).await?;
+    control(
+      s,
+      &p,
+      &p.status.to,
+      CoreMoveAction::Rollback {
+        stop_new: false,
+        confirmed_loss: true,
+      },
+      RPC_TIMEOUT,
+      &cancel,
+    )
+    .await?;
+    return Ok(p.status);
   }
-  control(
+
+  if p.status.phase == "cutting_over" {
+    let ready = control(
+      s,
+      &p,
+      &p.status.from,
+      CoreMoveAction::CheckRollback {
+        container_id: p.old_container_id.clone(),
+      },
+      RPC_TIMEOUT,
+      &cancel,
+    )
+    .await?;
+    if !ready.rolled_back {
+      return Err(ApiError::new(
+        ErrorCode::Busy,
+        "等待目标控制面交还写入权",
+      ));
+    }
+    for name in
+      p.participants.iter().filter(|name| s.hub.is_online(name))
+    {
+      control(
+        s,
+        &p,
+        name,
+        CoreMoveAction::Rollback {
+          stop_new: false,
+          confirmed_loss: true,
+        },
+        RPC_TIMEOUT,
+        &cancel,
+      )
+      .await?;
+    }
+    switch_tunnels(s, &p, true, &cancel).await?;
+    p.status.phase = "rolled_back".into();
+    persist_phase(s, &p).await?;
+  }
+  let status = super::recovery::thaw(
+    s,
+    req.move_id,
+    auth.name,
+    None,
+    "回退后解冻",
+  )
+  .await?;
+  // 此处仍在旧控制面处理请求，且已恢复写入。
+  if control(
     s,
     &p,
     &p.status.to,
     CoreMoveAction::Rollback {
       stop_new: true,
-      confirmed_loss,
+      confirmed_loss: true,
     },
     RPC_TIMEOUT,
     &cancel,
   )
-  .await?;
-  if s.core_move.takeover || p.status.phase == "rolling_back" {
-    return Ok(p.status);
+  .await
+  .is_err()
+  {
+    let mut status = status;
+    status
+      .warnings
+      .push("目标控制面可能仍处于冻结状态，请核对目标容器".into());
+    return Ok(status);
   }
-  p.status.phase = "rolled_back".into();
-  persist_phase(s, &p).await?;
-  super::recovery::thaw(s, req.move_id, auth.name, None, "回退后解冻")
-    .await
+  Ok(status)
 }

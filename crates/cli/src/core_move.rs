@@ -55,6 +55,9 @@ pub struct MoveArgs {
   archive_existing: bool,
   #[arg(long, requires = "to")]
   force_memory: bool,
+  /// 确认离线旧控制面已被持久隔离，允许目标提交搬迁。
+  #[arg(long, conflicts_with_all = ["rollback", "status"])]
+  force_fence: bool,
   #[arg(long, value_parser = clap::value_parser!(u64).range(15..=300))]
   cutover_timeout: Option<u64>,
   #[arg(long, requires = "to", value_parser = clap::value_parser!(u64).range(1..=1800))]
@@ -233,14 +236,27 @@ async fn retry_until(
           .into(),
       );
     }
-    match c.post_timeout(path, body, remaining.min(RPC)).await {
-      Ok(result) => return Ok(result),
+    match c
+      .post_timeout::<_, CoreMoveStatus>(
+        path,
+        body,
+        remaining.min(RPC),
+      )
+      .await
+    {
+      Ok(result)
+        if path != "/api/core/move/rollback"
+          || result.phase == "unfrozen" =>
+      {
+        return Ok(result);
+      }
+      Ok(_) => {}
       Err(CliError::Api(e))
         if matches!(
           e.code,
           ErrorCode::Busy
             | ErrorCode::AgentOffline
-            | ErrorCode::Conflict
+            | ErrorCode::Internal
             | ErrorCode::NotFound
             | ErrorCode::Timeout
         ) => {}
@@ -376,6 +392,26 @@ pub(crate) async fn run(
     {
       "core-move/rollback".into()
     } else {
+      if args.rollback && args.confirm.is_none() {
+        let status = c
+          .get_timeout::<Option<CoreMoveStatus>>(STATUS, RPC)
+          .await?;
+        if status.is_some_and(|status| {
+          matches!(
+            status.phase.as_str(),
+            "committed" | "done" | "rolling_back"
+          )
+        }) {
+          return Err(
+            ApiError::new(
+              ErrorCode::ConfirmRequired,
+              "回退将丢失切换后新产生的配置和运行数据",
+            )
+            .with_hint("确认后加 --confirm core-move/rollback")
+            .into(),
+          );
+        }
+      }
       confirm_to(&to, args.confirm.as_deref())?
     };
     let mut initial = get_session(c, &confirm).await;
@@ -401,10 +437,12 @@ pub(crate) async fn run(
     if let Ok(session) = initial.as_ref()
       && !args.rollback
       && !session.takeover
+      && session.status.phase != "cutting_over"
     {
       (initial?, c, confirm)
     } else if let Some(target) = &alternate
       && let Ok(session) = get_session(target, &confirm).await
+      && (session.takeover || initial.is_err())
     {
       (session, target, confirm)
     } else {
@@ -434,7 +472,8 @@ pub(crate) async fn run(
     None
   };
   let target = target_client.as_ref().unwrap_or(c);
-  let fence = session.fence(&confirm);
+  let mut fence = session.fence(&confirm);
+  fence["force_fence"] = json!(args.force_fence);
   let timeout = Duration::from_secs(
     args
       .cutover_timeout
@@ -533,12 +572,7 @@ async fn prepare_and_switch(
   if matches!(session.status.phase.as_str(), "committed" | "done") {
     return Ok(());
   }
-  if !session.takeover
-    && !matches!(
-      session.status.phase.as_str(),
-      "staged" | "cutting_over"
-    )
-  {
+  if !session.takeover && session.status.phase != "staged" {
     let mut password = fence.clone();
     password["password"] =
       json!(OneTimeSecret(passphrase.read(false)?));
@@ -568,7 +602,9 @@ async fn prepare_and_switch(
     if let Err(CliError::Api(e)) = cut
       && !matches!(
         e.code,
-        ErrorCode::AgentOffline | ErrorCode::Timeout
+        ErrorCode::AgentOffline
+          | ErrorCode::Timeout
+          | ErrorCode::Internal
       )
     {
       return Err(e.into());
@@ -619,21 +655,26 @@ async fn roll_back(
   if session.takeover || !current.is_for(old.base()) {
     let reply: CliResult<CoreMoveStatus> =
       current.post_timeout(path, fence, RPC).await;
-    if let Err(CliError::Api(e)) = reply
-      && matches!(
-        e.code,
-        ErrorCode::ConfirmRequired | ErrorCode::Forbidden
-      )
-    {
-      return Err(e.into());
+    match reply {
+      Ok(status) if status.phase == "unfrozen" => return Ok(status),
+      Ok(_) => {}
+      Err(CliError::Api(e))
+        if matches!(
+          e.code,
+          ErrorCode::Timeout
+            | ErrorCode::AgentOffline
+            | ErrorCode::Internal
+            | ErrorCode::Busy
+        ) => {}
+      Err(e) => return Err(e),
     }
   }
   retry_until(old, path, fence, tokio::time::Instant::now() + timeout + Duration::from_secs(40)).await
     .map_err(|error| match error {
-      CliError::Api(e) if e.code == ErrorCode::Timeout => e
+      CliError::Api(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::Busy) => e
         .with_hint(format!(
-          "看门狗回退未确认。先确认 SSH 主机对应关系，再执行\nssh {} docker stop wharf-core\nssh {} docker start wharf-core\nwharf ops core move --rollback --confirm {}",
-          session.status.to, session.status.from, fence["confirm"].as_str().unwrap_or_default()
+          "确认目标控制面已隔离且无法自动重启后，在旧控制面执行 wharf ops core unfreeze-move --move-id {} --confirm core-move/unfreeze/{}/target-fenced",
+          session.status.move_id, session.status.move_id,
         ))
         .suggest("wharf ops core move --status").into(),
       other => other,

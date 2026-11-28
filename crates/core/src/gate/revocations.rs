@@ -54,6 +54,12 @@ pub(crate) fn rotate_refresh_seed(
   super::rotate_seed(c, super::RT_SEED)
 }
 
+pub(crate) fn ensure_config_key(
+  c: &Connection,
+) -> Result<(), ApiError> {
+  callback_seed(c).map(|_| ())
+}
+
 pub(crate) async fn config_key(db: &Db) -> Result<String, ApiError> {
   Ok(hex::encode(
     callback_mac(&db.call(|c| callback_seed(c)).await?)

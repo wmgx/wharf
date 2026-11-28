@@ -11,7 +11,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
     CleanupDeleteRequest, CoreMoveAction, CoreMoveControlJob,
-    CoreMoveControlResult, SetCoreUrlJob,
+    CoreMoveControlResult, PathCleanupStat, SetCoreUrlJob,
   },
 };
 
@@ -41,6 +41,8 @@ struct Watchdog {
   rolled_back: bool,
   #[serde(default)]
   acknowledged: bool,
+  #[serde(default)]
+  rollback_authorized: bool,
   #[serde(default)]
   retire_at: Option<i64>,
   #[serde(default)]
@@ -268,6 +270,7 @@ impl Ops {
       CoreMoveAction::CheckOld { container_id } => {
         result.stopped = watch.old.as_deref() == Some(&container_id)
           && !watch.rolled_back
+          && !watch.rollback_authorized
           && self.core_container(&container_id, ctx).await?["State"]
             ["Running"]
             == false;
@@ -277,6 +280,22 @@ impl Ops {
         if core["State"]["Running"] != true {
           self.core_docker(&["start", &container_id], ctx).await?;
         }
+        watch.rollback_authorized = true;
+        watch.stop_at = None;
+        save(&path, &watch)?;
+      }
+      CoreMoveAction::CheckRollback { container_id } => {
+        if (!watch.acknowledged || watch.rollback_authorized)
+          && self.core_container(&container_id, ctx).await?["State"]["Running"]
+            == true
+        {
+          // 持久禁止后续 ACK，避免旧核与目标核同时提交。
+          watch.rollback_authorized = true;
+          watch.stop_at = None;
+          save(&path, &watch)?;
+          result.rolled_back = true;
+        }
+        return Ok(result);
       }
       CoreMoveAction::Retire {
         container_id,
@@ -284,7 +303,6 @@ impl Ops {
       } => {
         let core = self.core_container(&container_id, ctx).await?;
         if watch.old.as_deref() != Some(&container_id)
-          || !watch.acknowledged
           || watch.rolled_back
           || core["State"]["Running"] != false
         {
@@ -305,13 +323,14 @@ impl Ops {
         url,
       } => {
         let core = self.core_container(&container_id, ctx).await?;
-        if watch.acknowledged {
+        if watch.acknowledged || watch.rollback_authorized {
           return Err(ApiError::new(
             ErrorCode::Conflict,
             "旧控制面已经确认退役",
           ));
         }
         watch.rolled_back = false;
+        watch.rollback_authorized = false;
         let joined = self.move_identity()?;
         if joined.core_url != url {
           watch.previous_url.get_or_insert(joined.core_url);
@@ -377,7 +396,10 @@ impl Ops {
             "本机切流尚未完成",
           ));
         }
-        if watch.rolled_back || watch.url_reverted {
+        if watch.rolled_back
+          || watch.url_reverted
+          || watch.rollback_authorized
+        {
           return Err(ApiError::new(
             ErrorCode::Conflict,
             "本次搬迁已回退",
@@ -558,6 +580,54 @@ impl Ops {
     }
   }
 
+  pub(super) async fn scan_retired_core(
+    &self,
+    move_id: &str,
+    sizes: bool,
+    ctx: &Ctx,
+  ) -> Result<PathCleanupStat, ApiError> {
+    let _guard = self.acquire_core_move(ctx).await?;
+    let watch = load(&self.journal(move_id)?)?;
+    let id = watch.old.as_deref().ok_or_else(invalid)?;
+    let core = self.core_container(id, ctx).await?;
+    if !uses_core_data(&core) {
+      return Err(invalid());
+    }
+    let mut blocked_by = self
+      .docker
+      .bind_mount_users(Path::new("/var/lib/wharf-core"), ctx)
+      .await?;
+    if core["State"]["Status"] == "exited" {
+      blocked_by.retain(|name| name != "wharf-core");
+    }
+    let mut stat = PathCleanupStat {
+      exists: true,
+      blocked_by,
+      ..Default::default()
+    };
+    if sizes {
+      let name = format!("wharf-core-scan-{move_id}");
+      let result = self.docker.cmd().args([
+        "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
+        "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
+        "--entrypoint", "/usr/bin/du", core_image(&core)?, "-sbx", "/retired",
+      ]).timeout(Duration::from_secs(10)).run(ctx).await;
+      match result {
+        Ok(out) if out.success => {
+          stat.size_bytes = out
+            .stdout
+            .split_whitespace()
+            .next()
+            .and_then(|bytes| bytes.parse().ok());
+        }
+        _ => {
+          crate::build::remove_container(&self.docker, &name).await
+        }
+      }
+    }
+    Ok(stat)
+  }
+
   pub(crate) async fn cleanup_retired_core(
     &self,
     req: &CleanupDeleteRequest,
@@ -590,11 +660,21 @@ impl Ops {
         .docker
         .bind_mount_users(Path::new(DATA), ctx)
         .await?
-        .is_empty()
+        .iter()
+        .any(|name| name != "wharf-core")
     {
       return Err(ApiError::new(
         ErrorCode::Conflict,
         "旧容器未停止，或数据目录仍在使用",
+      ));
+    }
+    // 挂载列表按容器名返回，确认排除的名字仍引用同一个已停止容器。
+    if self.core_container(id, ctx).await?["State"]["Status"]
+      != "exited"
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "旧容器状态已变化",
       ));
     }
     let image = core_image(&core)?;

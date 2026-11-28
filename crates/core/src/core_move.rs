@@ -101,6 +101,8 @@ pub(crate) struct PendingCoreMove {
   cutover_timeout_secs: Option<u64>,
   #[serde(default)]
   source_url: Option<String>,
+  #[serde(default)]
+  force_fenced: bool,
 }
 
 struct Bundle {
@@ -164,7 +166,7 @@ impl CoreMove {
           && pending.as_ref().is_none_or(|p| {
             !matches!(
               p.status.phase.as_str(),
-              "cutting_over" | "rolling_back"
+              "cutting_over" | "rolling_back" | "returning"
             )
           })
         {
@@ -198,11 +200,15 @@ impl CoreMove {
 fn wait_for_agents(
   s: &AppState,
   p: &PendingCoreMove,
+  forced: bool,
 ) -> Result<Vec<String>, ApiError> {
   let waiting: Vec<_> = p
     .participants
     .iter()
-    .filter(|server| !s.hub.is_online(server))
+    .filter(|server| {
+      !(s.hub.is_online(server)
+        || forced && server.as_str() == p.status.from)
+    })
     .collect();
   let limit = p
     .cutover_timeout_secs
@@ -556,11 +562,15 @@ pub async fn freeze(
         .map(|upstream| (host.clone(), upstream.clone()))
     })
     .collect();
+  let required =
+    preflight::route_agents(&snap.world, &plan.core_routes);
   let participants = snap
     .world
     .servers
     .keys()
-    .filter(|name| s.hub.is_online(name))
+    .filter(|name| {
+      s.hub.is_online(name) || required.contains(name.as_str())
+    })
     .cloned()
     .collect();
   let pending = PendingCoreMove {
@@ -586,7 +596,10 @@ pub async fn freeze(
     participants,
     cutover_timeout_secs: req.cutover_timeout_secs,
     source_url: req.source_url,
+    force_fenced: false,
   };
+  let needs_gate =
+    snap.world.routes.values().any(|row| row.spec.sso.is_some());
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
   let detail = format!(
@@ -604,6 +617,9 @@ pub async fn freeze(
   s.db
     .call(move |c| {
       let tx = c.transaction().map_err(db::sql_err)?;
+      if needs_gate {
+        crate::gate::revocations::ensure_config_key(&tx)?;
+      }
       db::set_setting(&tx, FENCE, Some(&move_id))?;
       let deadline =
         pending.status.started_at.saturating_add(FENCE_TTL_MS);
@@ -753,20 +769,15 @@ pub async fn export_bundle(
   .await?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  if matches!(
-    pending.status.phase.as_str(),
-    "staged" | "cutting_over"
-  ) {
-    return Err(
-      ApiError::new(ErrorCode::Conflict, "目标控制面已还原").into(),
-    );
-  }
+
   s.core_move
     .progress
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .take();
-  pending.status.phase = "exporting".into();
+  if pending.status.phase != "cutting_over" {
+    pending.status.phase = "exporting".into();
+  }
   pending.bundle_sha256 = None;
   pending.bundle_size = None;
   persist_phase(&s, &pending).await?;
@@ -777,7 +788,9 @@ pub async fn export_bundle(
   })
   .await
   .map_err(|_| ApiError::internal("搬迁加密包导出异常结束"))??;
-  pending.status.phase = "exported".into();
+  if pending.status.phase != "cutting_over" {
+    pending.status.phase = "exported".into();
+  }
   pending.bundle_sha256 = Some(sha256.clone());
   pending.bundle_size = Some(size);
   let move_id = pending.status.move_id.clone();
@@ -920,6 +933,27 @@ fn range_start(headers: &HeaderMap, size: u64) -> Option<u64> {
   (offset < size).then_some(offset)
 }
 
+async fn staged_container(
+  s: &AppState,
+  pending: &PendingCoreMove,
+) -> Result<Option<String>, ApiError> {
+  let listen = pending
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::internal("搬迁计划的监听地址无效"))?;
+  let result = cutover::control(
+    s,
+    pending,
+    &pending.status.to,
+    wharf_api_types::agent::CoreMoveAction::CheckStaged { listen },
+    Duration::from_secs(70),
+    &CancellationToken::new(),
+  )
+  .await?;
+  Ok(result.container_id)
+}
+
 pub async fn stage(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -931,10 +965,13 @@ pub async fn stage(
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let mut pending = source_fence(&s, &req.fence).await?;
-  if matches!(
-    pending.status.phase.as_str(),
-    "staged" | "cutting_over"
-  ) {
+  if let Some(container) = staged_container(&s, &pending).await? {
+    if pending.status.phase == "cutting_over" {
+      return Ok(Json(pending.status));
+    }
+    pending.staged_container = Some(container);
+    pending.status.phase = "staged".into();
+    persist_phase(&s, &pending).await?;
     return Ok(Json(pending.status));
   }
   let cancel = CancellationToken::new();
@@ -944,21 +981,6 @@ pub async fn stage(
     .listen
     .parse()
     .map_err(|_| ApiError::internal("搬迁计划的监听地址无效"))?;
-  let existing = cutover::control(
-    &s,
-    &pending,
-    &pending.status.to,
-    wharf_api_types::agent::CoreMoveAction::CheckStaged { listen },
-    Duration::from_secs(70),
-    &cancel,
-  )
-  .await?;
-  if let Some(container) = existing.container_id {
-    pending.staged_container = Some(container);
-    pending.status.phase = "staged".into();
-    persist_phase(&s, &pending).await?;
-    return Ok(Json(pending.status));
-  }
   let bundle = bundle(&s)
     .filter(|b| b.move_id == pending.status.move_id)
     .ok_or_else(|| {
@@ -969,10 +991,15 @@ pub async fn stage(
     .hub
     .connected_identity(to)
     .ok_or_else(|| crate::hub::offline(to))?;
-  pending.status.phase = "transferring".into();
+  let switched = pending.status.phase == "cutting_over";
+  if !switched {
+    pending.status.phase = "transferring".into();
+  }
   persist_phase(&s, &pending).await?;
   transfer::fetch(&s, &pending, &bundle, conn, &cancel).await?;
-  pending.status.phase = "restoring".into();
+  if !switched {
+    pending.status.phase = "restoring".into();
+  }
   persist_phase(&s, &pending).await?;
   let result: CoreMoveStageResult = s
     .hub
@@ -1011,7 +1038,9 @@ pub async fn stage(
     )
     .await?;
   pending.staged_container = Some(result.container_id);
-  pending.status.phase = "staged".into();
+  if !switched {
+    pending.status.phase = "staged".into();
+  }
   let status = pending.status.clone();
   s.db
     .call(move |c| {

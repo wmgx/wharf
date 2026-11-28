@@ -60,6 +60,22 @@ fn memory_ok(
         && p.mem_available >= memory.min(160 * MIB)))
 }
 
+pub(super) fn route_agents<'a>(
+  world: &'a World,
+  core_routes: &[String],
+) -> std::collections::BTreeSet<&'a str> {
+  world
+    .routes
+    .iter()
+    .filter(|(name, row)| {
+      core_routes.contains(name) || row.spec.sso.is_some()
+    })
+    .flat_map(|(_, row)| world.route_gateways(&row.spec))
+    .filter_map(|name| world.gateways.get(name))
+    .map(|row| row.spec.server.as_str())
+    .collect()
+}
+
 pub(super) async fn make_plan(
   s: &AppState,
   req: PlanQuery,
@@ -129,11 +145,30 @@ pub(super) async fn make_plan(
   }
   let core_routes =
     move_routes(world, &net, s.listen_port, &req.to, listen)?;
-  for host in &core_routes {
-    for gateway in world.route_gateways(&world.routes[host].spec) {
-      s.hub
-        .require_core_move(&world.gateways[gateway].spec.server)?;
+  for gateway in core_routes
+    .iter()
+    .flat_map(|host| world.route_gateways(&world.routes[host].spec))
+  {
+    let spec = &world.gateways[gateway].spec;
+    if spec.kind == GatewayKind::CloudflareTunnel
+      && crate::tunnel::ready(&snap, gateway, spec).is_none()
+    {
+      return Err(ApiError::invalid(
+        "控制面隧道尚未部署，请先应用网关计划",
+      ));
     }
+  }
+  for server in route_agents(world, &core_routes) {
+    s.hub.require_core_move(server)?;
+  }
+  // Older agents do not report their current core URL, so any connected
+  // agent may need its private address updated during cutover.
+  for server in world
+    .servers
+    .keys()
+    .filter(|server| s.hub.is_online(server))
+  {
+    s.hub.require_core_move(server)?;
   }
   let core_url = if let Some(url) = req.core_url {
     validate_url(&url)?;
@@ -301,9 +336,12 @@ fn move_routes(
         .gateways
         .get(name)
         .ok_or_else(|| ApiError::invalid("控制面路由没有可用网关"))?;
-      if gateway.spec.kind != GatewayKind::Caddy {
+      if !matches!(
+        gateway.spec.kind,
+        GatewayKind::Caddy | GatewayKind::CloudflareTunnel
+      ) {
         return Err(ApiError::invalid(
-          "控制面切流需要可在 agent 上自动回退的 Caddy 入口",
+          "控制面切流需要 Caddy 或 Cloudflare Tunnel 入口",
         ));
       }
       if gateway.spec.server != to {

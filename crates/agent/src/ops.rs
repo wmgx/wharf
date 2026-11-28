@@ -442,7 +442,23 @@ impl Ops {
         )
       }
       AgentOp::CleanupScan(req) => {
-        to_value(crate::cleanup::scan(&self.docker, req, ctx).await?)
+        let retired = req.retired_core_move.clone();
+        let sizes = req.compute_sizes;
+        let mut scan =
+          crate::cleanup::scan(&self.docker, req, ctx).await?;
+        if let Some(move_id) = retired {
+          match self.scan_retired_core(&move_id, sizes, ctx).await {
+            Ok(stat) => {
+              scan
+                .path_stats
+                .insert("/var/lib/wharf-core".into(), stat);
+            }
+            Err(_) => {
+              scan.warnings.push("无法扫描旧控制面数据目录".into())
+            }
+          }
+        }
+        to_value(scan)
       }
       AgentOp::CleanupDelete(req) => {
         to_value(crate::cleanup::delete(self, req, ctx).await?)

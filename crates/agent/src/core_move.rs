@@ -705,19 +705,29 @@ pub async fn stage(
     let existing =
       crate::upgrade::inspect(docker, "wharf-core", ctx).await?;
     if existing["Config"]["Labels"]["wharf.core-move"]
-      == job.move_id.as_str()
-      && existing["Image"] == job.image_id.as_str()
-      && existing["Config"]["Image"] == job.image.as_str()
-      && existing["State"]["Running"] == true
-      && let Some(id) =
-        existing["Id"].as_str().filter(|id| hex_id(id, 64))
+      != job.move_id.as_str()
+      || existing["Image"] != job.image_id.as_str()
+      || existing["Config"]["Image"] != job.image.as_str()
+      || !crate::upgrade::is_staged_core(&existing)
     {
+      return Err(conflict("目标机已经有 wharf-core 容器"));
+    }
+    let id = existing["Id"]
+      .as_str()
+      .filter(|id| hex_id(id, 64))
+      .ok_or_else(|| conflict("目标控制面容器 ID 无效"))?;
+    if existing["State"]["Running"] == true {
       wait_healthy(job.listen, ctx).await?;
       return Ok(CoreMoveStageResult {
         container_id: id.into(),
       });
     }
-    return Err(conflict("目标机已经有 wharf-core 容器"));
+    docker
+      .cmd()
+      .args(["rm", id])
+      .run(ctx)
+      .await?
+      .check("移除已停止的暂存容器")?;
   }
   let marker = dir.fd_path().join("restored.sha256");
   let already_restored = fs::read_to_string(&marker)

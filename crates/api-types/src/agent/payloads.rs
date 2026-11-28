@@ -1444,6 +1444,8 @@ pub struct CleanupScanRequest {
   /// 额外需要测算大小的换备份机旧仓库路径提示（仅限 BACKUP_ROOT / CORE_BACKUP_ROOT 内）。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub retired_repos: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub retired_core_move: Option<String>,
 }
 
 fn cleanup_compute_sizes() -> bool {
@@ -1456,6 +1458,7 @@ impl Default for CleanupScanRequest {
       compute_sizes: true,
       migrate_services: vec![],
       retired_repos: vec![],
+      retired_core_move: None,
     }
   }
 }
@@ -1681,6 +1684,9 @@ pub enum CoreMoveAction {
     container_id: String,
   },
   StartOld {
+    container_id: String,
+  },
+  CheckRollback {
     container_id: String,
   },
   Retire {

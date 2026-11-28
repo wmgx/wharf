@@ -683,6 +683,17 @@ pub(super) async fn list(
     .map(|server| {
       let request = CleanupScanRequest {
         compute_sizes: sizes,
+        retired_core_move: inv
+          .records
+          .get(&(server.clone(), CoreMoveRetired, CORE.into()))
+          .and_then(|record| match record {
+            Record::Retired { value, .. } => serde_json::from_str::<
+              crate::core_move::RetiredCore,
+            >(value)
+            .ok()
+            .map(|r| r.move_id),
+            _ => None,
+          }),
         migrate_services: inv
           .records
           .keys()

@@ -35,6 +35,7 @@ async fn restarted_fence(
           participants: vec![],
           cutover_timeout_secs: None,
           source_url: None,
+          force_fenced: false,
         },
       )
     })
@@ -235,4 +236,78 @@ async fn source_cannot_thaw_after_cutover_without_rollback() {
   .unwrap_err();
   assert_eq!(failure.code, ErrorCode::Conflict);
   assert!(state.core_move.frozen());
+}
+
+#[tokio::test]
+async fn done_rollback_rejects_offline_source_without_freezing_target()
+ {
+  let (_dir, state) = restarted_fence(true).await;
+  let mut pending = state
+    .db
+    .call(|c| Ok(crate::pending::load(c)?.core_move.unwrap()))
+    .await
+    .unwrap();
+  pending.status.from = "s1".into();
+  pending.status.phase = "done".into();
+  pending.old_container_id = "old-id".into();
+  state
+    .db
+    .call(move |c| {
+      with_fence_write(c, |c| {
+        db::set_setting(c, FENCE, None)?;
+        crate::pending::clear(c, KIND, TARGET)?;
+        db::set_setting(
+          c,
+          cutover::COMPLETED,
+          Some(&serde_json::to_string(&pending).unwrap()),
+        )?;
+        db::set_setting(
+          c,
+          "core_move.retired.s1",
+          Some(
+            &serde_json::to_string(&RetiredCore {
+              move_id: "move".into(),
+              container_id: "old-id".into(),
+              committed_at: db::now_ms(),
+              expires_at: db::now_ms() + 60_000,
+            })
+            .unwrap(),
+          ),
+        )
+      })?;
+      query_only(c, false)
+    })
+    .await
+    .unwrap();
+  state.core_move.frozen.store(false, Ordering::Release);
+  let err = cutover::rollback_inner(
+    &state,
+    Auth {
+      name: "administrator".into(),
+      perms: Default::default(),
+      expires_at: None,
+      allowed_from: vec![],
+      services: None,
+      human: false,
+    },
+    FenceRequest {
+      move_id: "move".into(),
+      confirm: "core-move/rollback".into(),
+      fence_token: OneTimeSecret("fixture".into()),
+    },
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Conflict);
+  assert_eq!(err.message, "旧机 agent 离线，回退已拒绝");
+  assert!(!state.core_move.frozen());
+  state
+    .db
+    .call(|c| {
+      assert!(db::setting(c, FENCE)?.is_none());
+      assert_eq!(cutover::load(c)?.unwrap().status.phase, "done");
+      Ok(())
+    })
+    .await
+    .unwrap();
 }

@@ -20,6 +20,9 @@ pub async fn unfreeze(
   auth.require(Perm::Confirm)?;
   let _operation = s.core_move.operation.lock().await;
   let emergency = req.fence_token.is_none();
+  let target_fenced = emergency
+    && req.confirm
+      == format!("core-move/unfreeze/{}/target-fenced", req.move_id);
   if let Some(fence_token) = req.fence_token {
     source_fence(
       &s,
@@ -30,8 +33,8 @@ pub async fn unfreeze(
       },
     )
     .await?;
-  } else if req.confirm
-    != format!("core-move/unfreeze/{}", req.move_id)
+  } else if !target_fenced
+    && req.confirm != format!("core-move/unfreeze/{}", req.move_id)
   {
     return Err(
       ApiError::new(
@@ -45,13 +48,45 @@ pub async fn unfreeze(
       .into(),
     );
   }
+  if target_fenced {
+    let p = s
+      .db
+      .call(|c| Ok(crate::pending::load(c)?.core_move))
+      .await?
+      .filter(|p| {
+        p.status.move_id == req.move_id
+          && p.status.phase == "cutting_over"
+      })
+      .ok_or_else(|| {
+        ApiError::new(ErrorCode::Conflict, "没有已切流且待恢复的搬迁")
+      })?;
+    if !s.core_move.frozen()
+      || s.core_move.takeover
+      || s.hub.is_online(&p.status.to)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "应急解冻要求旧控制面正在冻结且目标 agent 离线",
+        )
+        .into(),
+      );
+    }
+    cutover::switch_tunnels(&s, &p, true, &CancellationToken::new())
+      .await?;
+    let mut p = p;
+    p.status.phase = "rolled_back".into();
+    persist_phase(&s, &p).await?;
+  }
   let source = crate::login::source(peer.ip(), &headers);
   let status = thaw(
     &s,
     req.move_id,
     auth.name,
     Some(source),
-    if emergency {
+    if target_fenced {
+      "管理员确认目标已隔离后紧急解冻"
+    } else if emergency {
       "管理员紧急解冻"
     } else {
       "管理员解冻"
@@ -98,7 +133,8 @@ pub(super) async fn thaw(
             ErrorCode::Conflict,
             "切流后必须确认目标控制面已停止再解冻",
           )
-          .suggest("wharf ops core move --rollback"),
+          .suggest("wharf ops core move --rollback")
+          .with_hint(format!("确认目标核心已停止且无法自动启动后，可在旧机执行 wharf ops core unfreeze-move --move-id {move_id} --confirm core-move/unfreeze/{move_id}/target-fenced")),
         );
       }
       let previously_safe =
