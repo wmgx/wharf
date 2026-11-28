@@ -275,14 +275,22 @@ impl Ops {
             ["Running"]
             == false;
       }
-      CoreMoveAction::StartOld { container_id } => {
+      CoreMoveAction::StartOld {
+        container_id,
+        authorize,
+        post_commit,
+      } => {
         let core = self.core_container(&container_id, ctx).await?;
+        watch.acknowledged |= post_commit;
+        watch.stop_at = None;
+        save(&path, &watch)?;
         if core["State"]["Running"] != true {
           self.core_docker(&["start", &container_id], ctx).await?;
         }
-        watch.rollback_authorized = true;
-        watch.stop_at = None;
-        save(&path, &watch)?;
+        if authorize {
+          watch.rollback_authorized = true;
+          save(&path, &watch)?;
+        }
       }
       CoreMoveAction::CheckRollback { container_id } => {
         if (!watch.acknowledged || watch.rollback_authorized)
@@ -336,6 +344,13 @@ impl Ops {
           watch.previous_url.get_or_insert(joined.core_url);
           watch.next_url = Some(url);
         }
+        if uses_core_data(&core) && watch.retired_inode.is_none() {
+          watch.retired_inode =
+            Some(self.retired_inode(&core, &job.move_id, ctx).await?);
+        }
+        watch
+          .retire_at
+          .get_or_insert(unix_ms().saturating_add(7 * 86_400_000));
         watch.old = Some(container_id);
         if core["State"]["Running"] == true {
           watch

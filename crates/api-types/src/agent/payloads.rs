@@ -1685,6 +1685,10 @@ pub enum CoreMoveAction {
   },
   StartOld {
     container_id: String,
+    #[serde(default)]
+    authorize: bool,
+    #[serde(default)]
+    post_commit: bool,
   },
   CheckRollback {
     container_id: String,

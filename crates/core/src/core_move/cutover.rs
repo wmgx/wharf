@@ -264,6 +264,46 @@ async fn gateways(
     .listen
     .parse()
     .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
+  let remote: std::collections::BTreeSet<_> = p
+    .plan
+    .core_routes
+    .iter()
+    .flat_map(|host| world.route_gateways(&world.routes[host].spec))
+    .map(|name| world.gateways[name].spec.server.as_str())
+    .filter(|name| *name != p.status.to)
+    .collect();
+  let cancel = CancellationToken::new();
+  futures_util::future::try_join_all(remote.into_iter().map(
+    |server| {
+      let cancel = &cancel;
+      async move {
+        let result: wharf_api_types::agent::NetProbeResult = s
+          .hub
+          .call(
+            server,
+            AgentOp::NetProbe(wharf_api_types::agent::NetProbeJob {
+              kind: wharf_api_types::net_probe::NetProbeKind::Tcp,
+              target: listen.to_string(),
+              timeout_secs: 5,
+              egress: false,
+              container: None,
+            }),
+            Duration::from_secs(8),
+            None,
+            cancel,
+          )
+          .await?;
+        if result.tcp.is_none() {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!("网关服务器 {server} 无法访问新控制面监听地址"),
+          ));
+        }
+        Ok(())
+      }
+    },
+  ))
+  .await?;
   let mut target = current.clone();
   target.core_server = Some(p.status.to.clone());
   target.core_listener =
@@ -595,14 +635,6 @@ async fn commit_inner(
       }),
   )
   .await?;
-  // 核心两端都 ACK 后才放开写入。旧数据库继续保留围栏。
-  for name in [&p.status.to, &p.status.from]
-    .into_iter()
-    .filter(|name| !(forced && name.as_str() == p.status.from))
-  {
-    control(s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
-      .await?;
-  }
   let _ = futures_util::future::join_all(
     p.participants
       .iter()
@@ -624,6 +656,14 @@ async fn commit_inner(
       }),
   )
   .await;
+  // 核心两端都 ACK 后才放开写入。旧数据库继续保留围栏。
+  for name in [&p.status.to, &p.status.from]
+    .into_iter()
+    .filter(|name| !(forced && name.as_str() == p.status.from))
+  {
+    control(s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
+      .await?;
+  }
   let _writes = s.core_move.writes.write().await;
   p.status.phase = "committed".into();
   p.staged_container = local.container_id;
@@ -775,6 +815,36 @@ pub async fn rollback(
     .map_err(Into::into)
 }
 
+async fn cancel_rollback_fence(
+  s: &AppState,
+  p: &PendingCoreMove,
+) -> Result<(), ApiError> {
+  let _writes = s.core_move.writes.write().await;
+  let done = p.status.phase == "done";
+  s.db
+    .call(move |c| {
+      with_fence_write(c, |c| {
+        let tx = c.transaction().map_err(db::sql_err)?;
+        db::set_setting(&tx, FENCE, None)?;
+        if done {
+          crate::pending::clear(&tx, KIND, TARGET)?;
+        }
+        tx.commit().map_err(db::sql_err)
+      })?;
+      query_only(c, false)
+    })
+    .await?;
+  s.safe_mode.store(p.previously_safe, Ordering::Release);
+  s.core_move
+    .lock
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .take();
+  s.core_move.frozen.store(false, Ordering::Release);
+  super::recovery::recover_after_boot(s).await;
+  Ok(())
+}
+
 pub(super) async fn rollback_inner(
   s: &Arc<AppState>,
   auth: Auth,
@@ -837,23 +907,39 @@ pub(super) async fn rollback_inner(
   let on_target = s.core_move.takeover || post_commit;
   if on_target {
     // 旧机离线时保留新控制面的写入能力。
-    if !s.hub.is_online(&p.status.from) {
+    if let Err(error) = s.hub.require_core_move(&p.status.from) {
+      if post_commit
+        && p.status.phase != "rolling_back"
+        && s.core_move.frozen()
+      {
+        cancel_rollback_fence(s, &p).await?;
+      }
+      if error.code != ErrorCode::AgentOffline {
+        return Err(error);
+      }
+      if matches!(
+        p.status.phase.as_str(),
+        "rolling_back" | "returning"
+      ) {
+        return Err(ApiError::new(
+          ErrorCode::Busy,
+          "等待旧控制面接管",
+        ));
+      }
       return Err(ApiError::new(
         ErrorCode::Conflict,
         "旧机 agent 离线，回退已拒绝",
       ));
     }
-    s.hub.require_core_move(&p.status.from)?;
     if !s.core_move.frozen() {
       let _writes = s.core_move.writes.write().await;
       let lock = s.locks.acquire(LockSpec::Global, "控制面回退")?;
+      p.previously_safe = s.safe_mode.load(Ordering::Acquire);
       let saved = p.clone();
       let actor = auth.name.clone();
       s.db
         .call(move |c| {
           let tx = c.transaction().map_err(db::sql_err)?;
-          let mut saved = saved;
-          saved.status.phase = "rolling_back".into();
           db::set_setting(&tx, FENCE, Some(&saved.status.move_id))?;
           crate::pending::put_core_move(
             &tx,
@@ -875,7 +961,28 @@ pub(super) async fn rollback_inner(
       *s.core_move.lock.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(lock);
       s.core_move.frozen.store(true, Ordering::Release);
+    }
+    if post_commit && p.status.phase != "rolling_back" {
+      let start = control(
+        s,
+        &p,
+        &p.status.from,
+        CoreMoveAction::StartOld {
+          container_id: p.old_container_id.clone(),
+          authorize: false,
+          post_commit,
+        },
+        RPC_TIMEOUT,
+        &cancel,
+      )
+      .await;
+      if let Err(error) = start {
+        // 尚未交还写入权，此时可以解除新控制面的围栏。
+        cancel_rollback_fence(s, &p).await?;
+        return Err(error);
+      }
       p.status.phase = "rolling_back".into();
+      persist_phase(s, &p).await?;
     }
     if !post_commit && p.status.phase != "returning" {
       p.status.phase = "returning".into();
@@ -887,6 +994,8 @@ pub(super) async fn rollback_inner(
       &p.status.from,
       CoreMoveAction::StartOld {
         container_id: p.old_container_id.clone(),
+        authorize: true,
+        post_commit,
       },
       RPC_TIMEOUT,
       &cancel,

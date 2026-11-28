@@ -131,7 +131,7 @@ pub(super) async fn thaw(
         return Err(
           ApiError::new(
             ErrorCode::Conflict,
-            "切流后必须确认目标控制面已停止再解冻",
+            "切流后必须确认旧控制面已经收回写入权，或确认目标已隔离",
           )
           .suggest("wharf ops core move --rollback")
           .with_hint(format!("确认目标核心已停止且无法自动启动后，可在旧机执行 wharf ops core unfreeze-move --move-id {move_id} --confirm core-move/unfreeze/{move_id}/target-fenced")),
@@ -179,6 +179,11 @@ pub(super) async fn thaw(
       Ok(status)
     })
     .await?;
+  recover_after_boot(s).await;
+  Ok(status)
+}
+
+pub(super) async fn recover_after_boot(s: &AppState) {
   if s.core_move.boot_frozen.swap(false, Ordering::AcqRel) {
     if let Err(error) = crate::apply::recover(s).await {
       tracing::warn!("解冻后恢复应用记录失败：{error}");
@@ -190,7 +195,6 @@ pub(super) async fn thaw(
       tracing::warn!("解冻后恢复任务记录失败：{error}");
     }
   }
-  Ok(status)
 }
 
 pub(super) async fn expire_fence(

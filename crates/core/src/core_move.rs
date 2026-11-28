@@ -166,7 +166,11 @@ impl CoreMove {
           && pending.as_ref().is_none_or(|p| {
             !matches!(
               p.status.phase.as_str(),
-              "cutting_over" | "rolling_back" | "returning"
+              "cutting_over"
+                | "rolling_back"
+                | "returning"
+                | "committed"
+                | "done"
             )
           })
         {
