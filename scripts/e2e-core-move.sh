@@ -98,9 +98,10 @@ WHARF_TOKEN=$(inner "$s1" exec wharf-core cat "$core_data/admin.token")
 WHARF_CORE_KEY=$(http -f "$source_url/api/session" | jq -er .core_key)
 
 inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
-  --add-host "core.localhost:$ip2" -v /fixture:/fixture \
+  --add-host "core.localhost:$ip2" -v /fixture:/fixture:ro \
   -v /fixture/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro \
-  -e XDG_CONFIG_HOME=/fixture/cli "$core_image:move" infinity >/dev/null
+  -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+  "$core_image:move" infinity >/dev/null
 wharf() {
   timeout 420 docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
     docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL wharf-cli wharf "$@"
@@ -123,13 +124,30 @@ for host in "$s1" "$s2"; do
   docker exec -i -e WHARF_JOIN_TOKEN -e WHARF_CORE_KEY "$host" docker run -d \
     --name wharf-agent --network host --add-host "core.localhost:$ip2" \
     -v /fixture/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro \
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     -v /var/run/docker.sock:/var/run/docker.sock -v "$agent_data:$agent_data" -v /srv:/srv \
     -e WHARF_CORE_URL="$source_url" -e WHARF_JOIN_TOKEN -e WHARF_CORE_KEY \
     -e WHARF_PUBLIC_IP="$(ip "$host")" "$agent_image" >/dev/null
   unset WHARF_JOIN_TOKEN
   wait_for 45 online "$name"
-  wharf server set "$name" --private-ip "$(ip "$host")" --network lan >/dev/null
 done
+
+# 服务器宿主机设置走管理员页面的 plan/apply 授权。
+inner "$s1" exec wharf-core cat "$core_data/setup.code" > "$fixture/setup"
+jq -n --rawfile password "$fixture/password" --rawfile code "$fixture/setup" \
+  '{username:"lab", password:($password|rtrimstr("\n")), code:($code|rtrimstr("\n"))}' |
+  http -f -c "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
+    --data-binary @- "$source_url/api/setup" >/dev/null
+bootstrap_post() {
+  http -f -b "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
+    --data-binary @- "$source_url/api/$1"
+}
+run_id=$(jq -n --arg s1 "$ip1" --arg s2 "$ip2" \
+  '{changes: ({s1:$s1,s2:$s2} | to_entries | map({op:"update_server", name:.key,
+     settings:{network_mode:"lan", private_addr:{ip:.value,network:"lan"}}}))}' |
+  bootstrap_post plan | jq '{plan_id, confirm:(.needs_confirm // [])}' |
+  bootstrap_post apply | jq -er .run_id)
+wharf run wait "$run_id" >/dev/null
 
 echo "两台 agent 已加入，部署 Caddy 和门禁业务"
 wharf gateway add edge --server s2 --default --http-port 18080 --https-port 18443 --tls internal --apply >/dev/null
@@ -148,19 +166,22 @@ for host in "$s1" "$s2"; do
   inner "$host" start wharf-agent >/dev/null
 done
 export WHARF_URL="$public_url"
-wait_for 45 both_online
+if ! wait_for 45 both_online; then
+  wharf server list || true
+  for host in "$s1" "$s2"; do inner "$host" logs --tail 12 wharf-agent || true; done
+  fail "两台 agent 未通过 HTTPS 入口上线"
+fi
 
-inner "$s1" exec wharf-core cat "$core_data/setup.code" > "$fixture/setup"
-jq -n --rawfile password "$fixture/password" --rawfile code "$fixture/setup" \
-  '{username:"lab", password:($password|rtrimstr("\n")), code:($code|rtrimstr("\n"))}' |
+jq -n --rawfile password "$fixture/password" \
+  '{username:"lab", password:($password|rtrimstr("\n"))}' |
   https -f -c "$fixture/cookies" -H "Origin: $public_url" -H 'Content-Type: application/json' \
-    --data-binary @- "$public_url/api/setup" >/dev/null
+    --data-binary @- "$public_url/api/login" >/dev/null
 https -f -L -b "$fixture/cookies" -c "$fixture/cookies" -G \
   --data-urlencode "rd=$app_url/" "$public_url/gate/login" | grep '^Hostname:' >/dev/null
 grep -Eq 'wharf_gate[[:space:]]' "$fixture/cookies"
 if [[ $scenario != force-fence ]]; then
   echo "初始化 s2 上的控制面备份"
-  wharf backup core --to s2 < "$fixture/password" >/dev/null
+  wharf data backup core --to s2 < "$fixture/password" >/dev/null
 fi
 plan_empty
 
@@ -266,8 +287,8 @@ wait_for 45 both_online
 wharf ops core addresses --json | jq -e '.server == "s2"' >/dev/null
 plan_empty
 [[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]]
-[[ $(wharf backup core --json | jq -er .to) == s1 ]]
-wharf backup core --verify-password < "$fixture/password" >/dev/null
+[[ $(wharf data backup core --json | jq -er .to) == s1 ]]
+wharf data backup core --verify-password < "$fixture/password" >/dev/null
 wharf upgrade >/dev/null
 passed "E1 / $via" "$begin"
 
