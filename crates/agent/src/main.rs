@@ -21,6 +21,7 @@ mod build;
 mod cleanup;
 mod conn;
 mod container_probe;
+mod core_move;
 mod core_probe;
 mod crash_guard;
 mod data_sync;

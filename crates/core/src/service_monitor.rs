@@ -670,18 +670,24 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      check_ports(&ports).await;
+      if let Some(_write) = ports.core_move.background_write().await {
+        check_ports(&ports).await;
+      }
     }
   });
   tokio::spawn(async move {
-    sync_watches(&state, None).await;
+    if let Some(_write) = state.core_move.background_write().await {
+      sync_watches(&state, None).await;
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(
       tokio::time::MissedTickBehavior::Skip,
     );
     loop {
       tick.tick().await;
-      tokio::join!(logs(&state), heartbeat::round(&state));
+      if let Some(_write) = state.core_move.background_write().await {
+        tokio::join!(logs(&state), heartbeat::round(&state));
+      }
     }
   });
 }

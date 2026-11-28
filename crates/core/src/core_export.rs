@@ -474,6 +474,14 @@ async fn build(
   let _maintenance = state
     .locks
     .acquire(LockSpec::CoreMaintenance, "导出控制面备份")?;
+  build_locked(state, password, cancel).await
+}
+
+pub(crate) async fn build_locked(
+  state: Arc<AppState>,
+  password: String,
+  cancel: CancellationToken,
+) -> Result<(TempDir, PathBuf, u64, String), ApiError> {
   let _key = state.key.operation.lock().await;
   let data_dir = &state.data_dir;
   let needed = ["wharf.db", "wharf.db-wal"]
@@ -495,14 +503,22 @@ async fn build(
   let path = output.0.join("backup.enc");
   let staging_db = stage.0.join("wharf.db");
   let snapshot_cancel = cancel.clone();
+  let core = state.clone();
   let (schema_version, stage) = state
     .db
     .call(move |c| {
       let started = Instant::now();
-      db_snapshot::vacuum_into(c, &staging_db, move || {
-        snapshot_cancel.is_cancelled()
-          || started.elapsed() >= db_snapshot::TIMEOUT
-      })?;
+      let vacuum = |c: &mut rusqlite::Connection| {
+        db_snapshot::vacuum_into(c, &staging_db, move || {
+          snapshot_cancel.is_cancelled()
+            || started.elapsed() >= db_snapshot::TIMEOUT
+        })
+      };
+      if core.core_move.frozen() {
+        crate::core_move::with_fence_write(c, vacuum)?;
+      } else {
+        vacuum(c)?;
+      }
       fs::set_permissions(
         staging_db,
         fs::Permissions::from_mode(0o600),

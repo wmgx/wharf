@@ -519,6 +519,13 @@ pub enum Command {
 pub enum CoreCmd {
   /// 解除安全接管模式。
   Resume,
+  /// 解冻旧控制面。省略参数可查询冻结中的搬迁 ID。
+  UnfreezeMove {
+    #[arg(long, requires = "confirm")]
+    move_id: Option<String>,
+    #[arg(long, requires = "move_id")]
+    confirm: Option<String>,
+  },
   /// 本机数据库热快照。整机异地灾备用 `wharf backup core`。
   #[command(subcommand)]
   Snapshot(CoreSnapshotCmd),

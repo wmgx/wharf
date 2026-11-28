@@ -67,27 +67,33 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       interval.tick().await;
-      let servers = state.hub.ssh_login_servers();
-      futures_util::future::join_all(servers.into_iter().map(
-        |server| {
-          let state = state.clone();
-          async move {
-            match poll(&state, &server).await {
-              Ok(logins) if !logins.is_empty() => {
-                tokio::spawn(async move {
-                  send(&state, &server, logins).await;
-                });
+      if let Some(_write) = state.core_move.background_write().await {
+        let servers = state.hub.ssh_login_servers();
+        futures_util::future::join_all(servers.into_iter().map(
+          |server| {
+            let state = state.clone();
+            async move {
+              match poll(&state, &server).await {
+                Ok(logins) if !logins.is_empty() => {
+                  tokio::spawn(async move {
+                    if let Some(_write) =
+                      state.core_move.background_write().await
+                    {
+                      send(&state, &server, logins).await;
+                    }
+                  });
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                  "读取 {server} 的 SSH 登录失败：{}",
+                  e.message
+                ),
               }
-              Ok(_) => {}
-              Err(e) => tracing::warn!(
-                "读取 {server} 的 SSH 登录失败：{}",
-                e.message
-              ),
             }
-          }
-        },
-      ))
-      .await;
+          },
+        ))
+        .await;
+      }
     }
   });
 }

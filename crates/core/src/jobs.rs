@@ -71,8 +71,10 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      if let Err(e) =
-        crate::data_cleanup::refresh_cache(&cleanup_state).await
+      if let Some(_write) =
+        cleanup_state.core_move.background_write().await
+        && let Err(e) =
+          crate::data_cleanup::refresh_cache(&cleanup_state).await
       {
         tracing::warn!("刷新超期留底失败：{e}");
       }
@@ -84,7 +86,10 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      if let Err(e) = crate::network::probe_all(&reach_state).await {
+      if let Some(_write) =
+        reach_state.core_move.background_write().await
+        && let Err(e) = crate::network::probe_all(&reach_state).await
+      {
         tracing::warn!("探测机器之间的连通性失败：{e}");
       }
       tokio::time::sleep(REACH_REFRESH).await;
@@ -93,7 +98,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
-      if !edge_state.is_safe_mode()
+      if let Some(_write) =
+        edge_state.core_move.background_write().await
+        && !edge_state.is_safe_mode()
         && let Err(e) = crate::edge_sync::sync_all(&edge_state).await
       {
         tracing::warn!("同步边缘应用失败：{e}");
@@ -108,47 +115,50 @@ pub fn spawn(state: Arc<AppState>) {
         tokio::time::sleep(TICK).await;
         continue;
       }
-      if let Err(e) = cleanups(&state).await {
-        tracing::warn!("清理迁移留下的旧数据失败：{e}");
-      }
-      if let Err(e) = backups(&state).await {
-        tracing::warn!("定时备份失败：{e}");
-      }
-      if let Err(e) = crate::metrics::compact(&state).await {
-        tracing::warn!("整理打点失败：{e}");
-      }
-      if let Err(e) = crate::audit::cleanup(&state).await {
-        tracing::warn!("清理操作记录失败：{e}");
-      }
-      if let Err(e) = crate::db_snapshot::cleanup(&state).await {
-        tracing::warn!("清理本机热快照失败：{}", e.message);
-      }
-      if let Err(e) = crate::run_logs::cleanup(&state).await {
-        tracing::warn!("清理执行日志失败：{e}");
-      }
-      if let Err(e) = crate::uploads::cleanup(&state).await {
-        tracing::warn!("清理代码包失败：{e}");
-      }
-      if let Err(e) = crate::sso_login::cleanup(&state).await {
-        tracing::warn!("读取待清理的代登录配置失败：{e}");
-      }
-      if let Err(e) = crate::gate::revocations::cleanup(&state).await
-      {
-        tracing::warn!("清理门禁吊销名单失败：{e}");
-      }
-      match state
-        .db
-        .call(|c| {
-          crate::db::cleanup_expired_secret_prevs(c, now_ms())
-        })
-        .await
-      {
-        Ok(0) => {}
-        Ok(_) => crate::log_redact::refresh(&state.db).await,
-        Err(e) => tracing::warn!("清理过期密钥旧值失败：{e}"),
-      }
-      if let Err(e) = crate::key_rotation::cleanup(&state).await {
-        tracing::warn!("清理过期通信密钥失败：{e}");
+      if let Some(_write) = state.core_move.background_write().await {
+        if let Err(e) = cleanups(&state).await {
+          tracing::warn!("清理迁移留下的旧数据失败：{e}");
+        }
+        if let Err(e) = backups(&state).await {
+          tracing::warn!("定时备份失败：{e}");
+        }
+        if let Err(e) = crate::metrics::compact(&state).await {
+          tracing::warn!("整理打点失败：{e}");
+        }
+        if let Err(e) = crate::audit::cleanup(&state).await {
+          tracing::warn!("清理操作记录失败：{e}");
+        }
+        if let Err(e) = crate::db_snapshot::cleanup(&state).await {
+          tracing::warn!("清理本机热快照失败：{}", e.message);
+        }
+        if let Err(e) = crate::run_logs::cleanup(&state).await {
+          tracing::warn!("清理执行日志失败：{e}");
+        }
+        if let Err(e) = crate::uploads::cleanup(&state).await {
+          tracing::warn!("清理代码包失败：{e}");
+        }
+        if let Err(e) = crate::sso_login::cleanup(&state).await {
+          tracing::warn!("读取待清理的代登录配置失败：{e}");
+        }
+        if let Err(e) =
+          crate::gate::revocations::cleanup(&state).await
+        {
+          tracing::warn!("清理门禁吊销名单失败：{e}");
+        }
+        match state
+          .db
+          .call(|c| {
+            crate::db::cleanup_expired_secret_prevs(c, now_ms())
+          })
+          .await
+        {
+          Ok(0) => {}
+          Ok(_) => crate::log_redact::refresh(&state.db).await,
+          Err(e) => tracing::warn!("清理过期密钥旧值失败：{e}"),
+        }
+        if let Err(e) = crate::key_rotation::cleanup(&state).await {
+          tracing::warn!("清理过期通信密钥失败：{e}");
+        }
       }
       tokio::time::sleep(TICK).await;
     }

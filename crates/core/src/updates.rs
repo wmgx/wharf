@@ -257,12 +257,14 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(FIRST_TICK).await;
     let mut n = 0u32;
     loop {
-      if n.is_multiple_of(VERSIONS_EVERY) {
-        versions(&state).await;
+      if let Some(_write) = state.core_move.background_write().await {
+        if n.is_multiple_of(VERSIONS_EVERY) {
+          versions(&state).await;
+        }
+        pending(&state).await;
+        crate::auto_update::tick(&state).await;
+        n = n.wrapping_add(1);
       }
-      pending(&state).await;
-      crate::auto_update::tick(&state).await;
-      n = n.wrapping_add(1);
       tokio::time::sleep(PENDING_EVERY).await;
     }
   });

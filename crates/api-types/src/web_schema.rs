@@ -18,6 +18,8 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();
+  let _ = generator.subschema_for::<view::CoreMovePlan>();
+  let _ = generator.subschema_for::<view::CoreMoveStatus>();
   let _ = generator.subschema_for::<view::JoinInfo>();
   let _ = generator.subschema_for::<spec::PrivateAddr>();
   let _ = generator.subschema_for::<agent::AgentReport>();

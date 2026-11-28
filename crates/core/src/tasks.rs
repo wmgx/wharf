@@ -168,7 +168,8 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
       let now = minute_floor(Utc::now());
-      if !state.is_safe_mode()
+      if let Some(_write) = state.core_move.background_write().await
+        && !state.is_safe_mode()
         && let Err(e) = tick(&state, checked, now).await
       {
         tracing::warn!("检查定时任务失败：{e}");

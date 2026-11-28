@@ -89,6 +89,10 @@ pub fn spawn_probe_on_connect(
   closed: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
+    let Some(_write) = state.core_move.background_write().await
+    else {
+      return;
+    };
     let persisted = tokio::select! {
       biased;
       _ = closed.cancelled() => return,

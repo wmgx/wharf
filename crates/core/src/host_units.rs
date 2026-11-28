@@ -82,7 +82,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(150)).await;
     loop {
-      if let Ok(snap) = snapshot::load(&state.db).await {
+      if let Some(_write) = state.core_move.background_write().await
+        && let Ok(snap) = snapshot::load(&state.db).await
+      {
         if let Ok(keep) = watched_subjects(&state, &snap.world).await
         {
           crate::rules::retain_subjects(

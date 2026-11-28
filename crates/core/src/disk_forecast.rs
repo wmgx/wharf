@@ -168,7 +168,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-      if let Err(e) = round(&state).await {
+      if let Some(_write) = state.core_move.background_write().await
+        && let Err(e) = round(&state).await
+      {
         tracing::warn!("磁盘预测失败：{}", e.message);
       }
       tokio::time::sleep(Duration::from_secs(3600)).await;

@@ -50,6 +50,7 @@ fn old_hello_has_no_host_shell_capability() {
     service_repair,
     safe_backup,
     backup_move,
+    core_move_m1,
     backup_v2,
     build_v2,
     safe_rollback,
@@ -87,12 +88,41 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!service_copy && !crash_guard && !service_repair);
   assert!(!safe_backup);
   assert!(!backup_move);
+  assert!(!core_move_m1);
   assert!(!backup_v2);
   assert!(!build_v2);
   assert!(!safe_rollback);
   assert!(!key_rotation);
   assert!(!extra_logs_v1);
   assert!(!gateway_probe && !frpc_reload);
+}
+
+#[test]
+fn core_move_m1_does_not_advertise_full_capability() {
+  let mut hello = serde_json::json!({
+    "type": "hello",
+    "server": "s1",
+    "public_key": "k",
+    "signature": "s",
+    "nonce": "n",
+    "version": "0.1.0",
+    "protocol": PROTOCOL,
+    "core_move_v1": true
+  });
+  let before: AgentMsg =
+    serde_json::from_value(hello.clone()).unwrap();
+  assert!(matches!(
+    before,
+    AgentMsg::Hello {
+      core_move_m1: false,
+      ..
+    }
+  ));
+  hello["core_move_m1"] = true.into();
+  let current: AgentMsg = serde_json::from_value(hello).unwrap();
+  let wire = serde_json::to_value(current).unwrap();
+  assert_eq!(wire["core_move_m1"], true);
+  assert!(wire.get("core_move_v1").is_none());
 }
 
 #[test]
@@ -159,6 +189,7 @@ fn old_core_ignores_new_hello_capability() {
     data_ops: false,
     safe_backup: true,
     backup_move: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: true,
     deploy_v2: false,
@@ -455,6 +486,7 @@ impl Hub {
         data_ops: false,
         safe_backup: false,
         backup_move: false,
+        core_move_m1: false,
         backup_v2: false,
         build_v2: false,
         deploy_v2: false,
@@ -620,6 +652,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     data_ops: false,
     safe_backup: false,
     backup_move: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: false,
     deploy_v2: false,
@@ -711,6 +744,7 @@ fn probe_connection(
     data_ops: false,
     safe_backup: false,
     backup_move: false,
+    core_move_m1: false,
     backup_v2: false,
     build_v2: false,
     deploy_v2: false,

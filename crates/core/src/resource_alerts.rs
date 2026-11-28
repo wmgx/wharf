@@ -354,8 +354,18 @@ pub(crate) fn report_queue(
     let process = async {
       loop {
         let (at, m, limits, agent_limit) = receiver.next().await;
-        observe_report(&state, at, &server, &m, &limits, agent_limit)
+        if let Some(_write) = state.core_move.background_write().await
+        {
+          observe_report(
+            &state,
+            at,
+            &server,
+            &m,
+            &limits,
+            agent_limit,
+          )
           .await;
+        }
       }
     };
     tokio::select! {

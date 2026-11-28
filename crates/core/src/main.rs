@@ -37,6 +37,7 @@ mod config_api;
 mod connect;
 mod core_backup;
 mod core_export;
+mod core_move;
 mod core_node;
 mod core_restore;
 mod crash_guard;
@@ -282,6 +283,18 @@ async fn main() -> anyhow::Result<()> {
   }
   source_trust::init_extra_proxies(&cli.trusted_proxies)
     .map_err(|e| anyhow::anyhow!(e.message))?;
+  let locks = locks::OpLocks::default();
+  let takeover = std::env::var("WHARF_CORE_MOVE_TAKEOVER").ok();
+  let takeover_bundle = std::env::var("WHARF_CORE_MOVE_BUNDLE").ok();
+  let core_move = core_move::CoreMove::load_fence_on_boot(
+    &db,
+    &locks,
+    takeover.as_deref(),
+    takeover_bundle.as_deref(),
+    Some(cli.listen),
+  )
+  .await?;
+  let frozen = core_move.frozen();
   let key = key_rotation::CoreKeyRing::load(
     &db,
     &cli.data_dir,
@@ -289,15 +302,18 @@ async fn main() -> anyhow::Result<()> {
   )
   .await
   .map_err(|e| anyhow::anyhow!(e.message))?;
-  auth::bootstrap(&db, &cli.data_dir).await?;
-  login::bootstrap_setup_code(&db, &cli.data_dir).await?;
+  if !frozen {
+    auth::bootstrap(&db, &cli.data_dir).await?;
+    login::bootstrap_setup_code(&db, &cli.data_dir).await?;
+  }
 
   let state = Arc::new(state::AppState {
     db,
     hub: Default::default(),
     key,
     runs: Default::default(),
-    locks: Default::default(),
+    locks,
+    core_move,
     public_url: cli
       .public_url
       .map(|u| u.trim_end_matches('/').to_string()),
@@ -307,7 +323,7 @@ async fn main() -> anyhow::Result<()> {
     downloads: Default::default(),
     edge_syncing: Default::default(),
     cleanup_cache: Default::default(),
-    safe_mode: cli.safe_mode.into(),
+    safe_mode: (cli.safe_mode || frozen).into(),
     resumed_at: Default::default(),
   });
   if state.is_safe_mode() {
@@ -329,13 +345,16 @@ async fn main() -> anyhow::Result<()> {
   snapshot::load(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;
-  cloudflare_ips::spawn(state.db.clone());
-  tailnet_ips::spawn(state.db.clone());
+  cloudflare_ips::spawn(state.clone());
+  tailnet_ips::spawn(state.clone());
   core_backup::cleanup_staged(&state.data_dir);
   core_export::cleanup_stale(&state.data_dir);
-  apply::recover(&state).await?;
-  shell::recover(&state).await?;
-  tasks::recover(&state).await?;
+  if !frozen {
+    apply::recover(&state).await?;
+    shell::recover(&state).await?;
+    tasks::recover(&state).await?;
+  }
+  core_move::spawn_expiry(state.clone());
   jobs::spawn(state.clone());
   agent_upgrade::spawn_agents_after(state.clone());
   heal::spawn(state.clone());

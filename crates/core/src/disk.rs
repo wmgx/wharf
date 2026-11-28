@@ -40,29 +40,31 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(600)).await;
     loop {
-      let last = state
-        .db
-        .call(|c| db::setting(c, SETTING))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-      if now_ms() - last >= EVERY_MS {
-        let at = now_ms().to_string();
-        let _ = state
+      if let Some(_write) = state.core_move.background_write().await {
+        let last = state
           .db
-          .call(move |c| db::set_setting(c, SETTING, Some(&at)))
-          .await;
-        if let Ok(snap) = snapshot::load(&state.db).await {
-          for server in snap.world.servers.keys() {
-            if state.hub.is_online(server)
-              && let Err(e) = measure(&state, server).await
-            {
-              tracing::warn!(
-                "测量 {server} 的磁盘占用失败：{}",
-                e.message
-              );
+          .call(|c| db::setting(c, SETTING))
+          .await
+          .ok()
+          .flatten()
+          .and_then(|v| v.parse::<i64>().ok())
+          .unwrap_or(0);
+        if now_ms() - last >= EVERY_MS {
+          let at = now_ms().to_string();
+          let _ = state
+            .db
+            .call(move |c| db::set_setting(c, SETTING, Some(&at)))
+            .await;
+          if let Ok(snap) = snapshot::load(&state.db).await {
+            for server in snap.world.servers.keys() {
+              if state.hub.is_online(server)
+                && let Err(e) = measure(&state, server).await
+              {
+                tracing::warn!(
+                  "测量 {server} 的磁盘占用失败：{}",
+                  e.message
+                );
+              }
             }
           }
         }

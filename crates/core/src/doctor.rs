@@ -144,12 +144,14 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      match run(&state, &DoctorScope::All, false, None).await {
-        Ok(report) => {
-          crate::probe::observe(&state, &report).await;
-          remember(report)
+      if let Some(_write) = state.core_move.background_write().await {
+        match run(&state, &DoctorScope::All, false, None).await {
+          Ok(report) => {
+            crate::probe::observe(&state, &report).await;
+            remember(report)
+          }
+          Err(e) => tracing::warn!("域名检查失败：{e}"),
         }
-        Err(e) => tracing::warn!("域名检查失败：{e}"),
       }
       tokio::time::sleep(TICK).await;
     }

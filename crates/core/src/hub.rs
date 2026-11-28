@@ -106,6 +106,7 @@ struct Conn {
   data_ops: bool,
   safe_backup: bool,
   backup_move: bool,
+  core_move_m1: bool,
   backup_v2: bool,
   build_v2: bool,
   deploy_v2: bool,
@@ -134,6 +135,22 @@ fn check_data_cleanup(
 }
 
 impl Conn {
+  fn require_core_move(&self, server: &str) -> Result<(), ApiError> {
+    if self.upgrade_only || !self.core_move_m1 {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持控制面搬迁"
+          ),
+        )
+        .with_hint("先运行 wharf ops upgrade 升级全部 agent 后重试")
+        .suggest("wharf ops upgrade"),
+      );
+    }
+    Ok(())
+  }
+
   fn deliver_reply(&self, msg: AgentMsg) {
     match msg {
       AgentMsg::Progress { id, line } => {
@@ -541,6 +558,17 @@ impl Hub {
       return Err(safe_migrate_required(server));
     }
     Ok(())
+  }
+
+  pub fn require_core_move(
+    &self,
+    server: &str,
+  ) -> Result<(), ApiError> {
+    lock(&self.conns)
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?
+      .require_core_move(server)
   }
 
   pub fn supports_backup_move(&self, server: &str) -> bool {
@@ -1198,6 +1226,17 @@ impl Hub {
   ) -> Result<T, ApiError> {
     if matches!(
       &op,
+      AgentOp::CoreMoveCheck(_)
+        | AgentOp::CoreMovePrepare(_)
+        | AgentOp::CoreMoveFetch(_)
+        | AgentOp::CoreMoveStage(_)
+    ) || matches!(&op, AgentOp::SyncServe(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
+      || matches!(&op, AgentOp::SyncPush(job) if job.kind == wharf_api_types::agent::SyncKind::CoreMovePackage)
+    {
+      conn.require_core_move(server)?;
+    }
+    if matches!(
+      &op,
       AgentOp::CleanupScan(_) | AgentOp::CleanupDelete(_)
     ) {
       check_data_cleanup(server, &conn)?;
@@ -1829,6 +1868,7 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
+    core_move_m1,
     backup_v2,
     build_v2,
     deploy_v2,
@@ -2024,24 +2064,41 @@ async fn handle_socket(
     data_ops,
     safe_backup,
     backup_move,
+    core_move_m1,
     backup_v2,
     build_v2,
     deploy_v2,
     safe_rollback,
     upgrade_only,
   };
+  let write = state.core_move.background_write().await;
+  let frozen = write.is_none();
   let state_on_db = state.clone();
   let socket_server = server.clone();
   let socket_conn = conn.clone();
   state
     .db
     .call(move |c| {
-      crate::key_rotation::register_agent_key(
-        c,
-        &socket_server,
-        &socket_conn.public_key,
-        key_rotation,
-      )?;
+      if frozen {
+        if !crate::key_rotation::accepts_agent(
+          c,
+          &socket_server,
+          &socket_conn.public_key,
+          key_rotation,
+        )? {
+          return Err(ApiError::new(
+            ErrorCode::Unauthorized,
+            "agent 注册公钥已变更",
+          ));
+        }
+      } else {
+        crate::key_rotation::register_agent_key(
+          c,
+          &socket_server,
+          &socket_conn.public_key,
+          key_rotation,
+        )?;
+      }
       state_on_db.hub.register(&socket_server, socket_conn);
       Ok(())
     })
@@ -2057,15 +2114,17 @@ async fn handle_socket(
       state.hub.unregister(&server, &conn);
       anyhow::bail!("发送握手确认失败");
     }
-    tokio::spawn(crate::key_rotation::sync_agent(
-      state.clone(),
-      server.clone(),
-      conn.conn_id,
-      trusted_primary,
-      trusted_alt,
-    ));
+    if !frozen {
+      tokio::spawn(crate::key_rotation::sync_agent(
+        state.clone(),
+        server.clone(),
+        conn.conn_id,
+        trusted_primary,
+        trusted_alt,
+      ));
+    }
   }
-  if conn.core_probe {
+  if !frozen && conn.core_probe {
     crate::core_node::spawn_probe_on_connect(
       state.clone(),
       server.clone(),
@@ -2074,19 +2133,22 @@ async fn handle_socket(
     );
   }
   tracing::info!("服务器 {server} 上线（agent {version}）");
-  let seen = server.clone();
-  state
-    .db
-    .call(move |c| {
-      c.execute(
-        "UPDATE agents SET last_seen = ?1 WHERE server = ?2",
-        params![now_ms(), seen],
-      )
-      .map_err(sql_err)?;
-      Ok(())
-    })
-    .await?;
-  crate::service_monitor::sync_watches(&state, Some(&server)).await;
+  if !frozen {
+    let seen = server.clone();
+    state
+      .db
+      .call(move |c| {
+        c.execute(
+          "UPDATE agents SET last_seen = ?1 WHERE server = ?2",
+          params![now_ms(), seen],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await?;
+    crate::service_monitor::sync_watches(&state, Some(&server)).await;
+  }
+  drop(write);
 
   let (mut sink, mut stream) = socket.split();
   let mut ping = tokio::time::interval(PING_EVERY);
@@ -2147,7 +2209,7 @@ async fn handle_socket(
         };
         match serde_json::from_slice::<AgentMsg>(&text) {
           Ok(AgentMsg::Backfill { mut samples, dropped })
-            if std::mem::take(&mut backfill_open) && state.hub.supports_backfill(&server) =>
+            if !state.core_move.frozen() && std::mem::take(&mut backfill_open) && state.hub.supports_backfill(&server) =>
           {
             samples.truncate(20);
             reports.push_backfill(now_ms(), samples, dropped);
@@ -2157,6 +2219,9 @@ async fn handle_socket(
           }
           Ok(AgentMsg::Report(mut report)) => {
             backfill_open = false;
+            if state.core_move.frozen() {
+              continue;
+            }
             use crate::report_guard::RateDecision::*;
             match state.hub.report_rate.check(&server, conn.conn_id, report.metrics.is_some(), std::time::Instant::now()) {
               DropAll => continue,
@@ -2302,7 +2367,12 @@ async fn report_worker(
   );
   let process = async {
     loop {
-      let (received, report) = match reports.next().await {
+      let report = reports.next().await;
+      let Some(_write) = state.core_move.background_write().await
+      else {
+        continue;
+      };
+      let (received, report) = match report {
         IncomingReport::Live(at, report) => (at, *report),
         IncomingReport::Backfill(received, samples, dropped) => {
           match ingest_backfill(

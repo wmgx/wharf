@@ -86,17 +86,29 @@ pub fn tail_lines(text: &str, n: usize) -> String {
 /// 单个流最多保留的字节数，防止输出把内存撑爆。
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 
+struct Stdin(Vec<u8>);
+
+impl Drop for Stdin {
+  fn drop(&mut self) {
+    for byte in &mut self.0 {
+      // 输入可能是加密通道传来的口令。
+      unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+  }
+}
+
 pub struct Cmd {
   program: String,
   args: Vec<String>,
   cwd: Option<std::path::PathBuf>,
-  input: Option<Vec<u8>>,
+  input: Option<Stdin>,
   env: Vec<(String, String)>,
   clear_env: bool,
   timeout: Duration,
   stall: Option<(Duration, ProgressMatcher)>,
   /// 把 stdout 也转发为进度（默认只转发 stderr）。
   stream_stdout: bool,
+  carriage_progress: bool,
   stream: bool,
 }
 
@@ -112,6 +124,7 @@ impl Cmd {
       timeout: Duration::from_secs(60),
       stall: None,
       stream_stdout: false,
+      carriage_progress: false,
       stream: false,
     }
   }
@@ -161,7 +174,7 @@ impl Cmd {
   }
 
   pub fn input(mut self, input: Vec<u8>) -> Self {
-    self.input = Some(input);
+    self.input = Some(Stdin(input));
     self
   }
 
@@ -183,6 +196,11 @@ impl Cmd {
   pub fn stream(mut self, stdout_too: bool) -> Self {
     self.stream = true;
     self.stream_stdout = stdout_too;
+    self
+  }
+
+  pub(crate) fn carriage_progress(mut self) -> Self {
+    self.carriage_progress = true;
     self
   }
 
@@ -308,7 +326,7 @@ impl Cmd {
     };
     let streams = async {
       tokio::try_join!(read, async {
-        Ok::<_, ApiError>(capture(stderr, None).await)
+        Ok::<_, ApiError>(capture(stderr, None, false).await)
       })
     };
     let result = tokio::select! {
@@ -341,7 +359,7 @@ impl Cmd {
       child.stdin.take().zip(self.input.take())
     {
       tokio::spawn(async move {
-        let _ = stdin.write_all(&input).await;
+        let _ = stdin.write_all(&input.0).await;
       });
     }
     let pid = child.id();
@@ -380,9 +398,13 @@ impl Cmd {
     let stdout = tokio::spawn(capture(
       child.stdout.take(),
       output(self.stream_stdout.then(|| progress.clone()).flatten()),
+      self.carriage_progress,
     ));
-    let stderr =
-      tokio::spawn(capture(child.stderr.take(), output(progress)));
+    let stderr = tokio::spawn(capture(
+      child.stderr.take(),
+      output(progress),
+      false,
+    ));
 
     let mut stalled = false;
     let status = tokio::select! {
@@ -455,22 +477,42 @@ fn cancelled(what: &str) -> ApiError {
 async fn capture(
   stream: Option<impl AsyncRead + Unpin>,
   progress: Option<Progress>,
+  carriage_progress: bool,
 ) -> String {
   let Some(stream) = stream else {
     return String::new();
   };
-  let mut lines = BufReader::new(stream).lines();
+  let mut reader = BufReader::new(stream);
+  let delimiter = if carriage_progress { b'\r' } else { b'\n' };
+  let mut bytes = Vec::new();
   let mut out = String::new();
-  while let Ok(Some(line)) = lines.next_line().await {
-    if let Some(progress) = &progress
-      && !line.trim().is_empty()
-    {
-      progress(line.clone());
+  while let Ok(read) = reader.read_until(delimiter, &mut bytes).await
+  {
+    if read == 0 {
+      break;
     }
-    if out.len() + line.len() < MAX_CAPTURE {
-      out.push_str(&line);
-      out.push('\n');
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+      break;
+    };
+    let text = if carriage_progress {
+      text.strip_suffix('\r').unwrap_or(text)
+    } else if let Some(line) = text.strip_suffix('\n') {
+      line.strip_suffix('\r').unwrap_or(line)
+    } else {
+      text
+    };
+    for line in text.split('\n') {
+      if let Some(progress) = &progress
+        && !line.trim().is_empty()
+      {
+        progress(line.to_string());
+      }
+      if out.len() + line.len() < MAX_CAPTURE {
+        out.push_str(line);
+        out.push('\n');
+      }
     }
+    bytes.clear();
   }
   out
 }

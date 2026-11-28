@@ -124,14 +124,24 @@ impl CoreKeyRing {
         .map(|key| (key, expires)),
       None => None,
     };
-    if previous.is_none() {
+    let frozen = db
+      .call(|c| {
+        c.pragma_query_value(None, "query_only", |r| {
+          r.get::<_, bool>(0)
+        })
+        .map_err(sql_err)
+      })
+      .await?;
+    if previous.is_none() && !frozen {
       // 启动时没有在线 agent，重连后按当前公钥集合同步。
       remove_file(&dir.join(PREVIOUS))?;
       if stored.is_some() {
         db.call(|c| db::set_setting(c, EXPIRES, None)).await?;
       }
     }
-    remove_file(&dir.join(NEXT))?;
+    if !frozen {
+      remove_file(&dir.join(NEXT))?;
+    }
     Ok(Self {
       keys: RwLock::new(CoreKeys { current, previous }),
       expiring: AtomicBool::new(false),
@@ -162,12 +172,16 @@ impl AppState {
       .is_some_and(|(_, at)| *at <= now_ms())
     {
       keys.previous = None;
-      if !self.key.expiring.swap(true, Ordering::Relaxed) {
+      if !self.core_move.frozen()
+        && !self.key.expiring.swap(true, Ordering::Relaxed)
+      {
         let s = self.clone();
         tokio::spawn(async move {
-          let _lock = s.key.operation.lock().await;
-          if let Err(error) = expire(&s).await {
-            tracing::warn!("清理过期控制面公钥失败：{error}");
+          if let Some(_write) = s.core_move.background_write().await {
+            let _lock = s.key.operation.lock().await;
+            if let Err(error) = expire(&s).await {
+              tracing::warn!("清理过期控制面公钥失败：{error}");
+            }
           }
           s.key.expiring.store(false, Ordering::Relaxed);
         });
@@ -764,6 +778,9 @@ pub async fn sync_agent(
   trusted_primary: Option<String>,
   trusted_alt: Option<String>,
 ) {
+  let Some(_write) = s.core_move.background_write().await else {
+    return;
+  };
   let _lock = s.key.operation.lock().await;
   let keys = s.core_keys();
   let current = keys.public_key();

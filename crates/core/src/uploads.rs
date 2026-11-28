@@ -246,6 +246,16 @@ pub async fn download(
   headers: HeaderMap,
   Path(sha256): Path<String>,
 ) -> Response {
+  if let Some(move_id) = headers.get("x-wharf-core-move") {
+    let Ok(move_id) = move_id.to_str() else {
+      return StatusCode::BAD_REQUEST.into_response();
+    };
+    return crate::core_move::download_bundle(
+      &s, move_id, &sha256, &headers,
+    )
+    .await
+    .into_response();
+  }
   let token = headers
     .get(header::AUTHORIZATION)
     .and_then(|v| v.to_str().ok())
