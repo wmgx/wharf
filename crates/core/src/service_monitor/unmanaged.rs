@@ -230,7 +230,9 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("发现未纳管容器")
+      {
         round(&state).await;
       }
     }

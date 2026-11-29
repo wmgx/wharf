@@ -16,7 +16,9 @@ pub fn spawn(state: Arc<AppState>) {
   let vendor = state.clone();
   tokio::spawn(async move {
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("检查外部服务")
+      {
         let _ = external_status::refresh(&state).await;
       }
       tokio::time::sleep(external_status::INTERVAL).await;
@@ -30,14 +32,18 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      if let Some(_write) = relay.core_move.background_write().await {
+      if let Some(_write) =
+        relay.core_move.background_write("检查组网中继")
+      {
         let _ = tailnet_probe::refresh(&relay).await;
       }
     }
   });
   tokio::spawn(async move {
     loop {
-      if let Some(_write) = key.core_move.background_write().await {
+      if let Some(_write) =
+        key.core_move.background_write("刷新供应商密钥")
+      {
         let _ = vendor_checks::refresh_keys(&key).await;
       }
       tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
@@ -45,7 +51,8 @@ pub fn spawn(state: Arc<AppState>) {
   });
   tokio::spawn(async move {
     loop {
-      if let Some(_write) = vendor.core_move.background_write().await
+      if let Some(_write) =
+        vendor.core_move.background_write("检查供应商")
       {
         let _ = vendor_checks::refresh(&vendor).await;
       }

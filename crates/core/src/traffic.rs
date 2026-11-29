@@ -178,7 +178,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("汇总流量")
+      {
         match snapshot::load(&state.db).await {
           Ok(snap) => {
             let keep = snap

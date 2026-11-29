@@ -21,6 +21,8 @@ use crate::{
   db, hub::ProgressFn, snapshot::Snapshot, state::AppState,
 };
 
+const PROBE_SECS: u64 = 75;
+
 pub const SERVER_KEY: &str = "core.server";
 pub const PUBKEY_KEY: &str = "core.server_key";
 
@@ -89,10 +91,6 @@ pub fn spawn_probe_on_connect(
   closed: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
-    let Some(_write) = state.core_move.background_write().await
-    else {
-      return;
-    };
     let persisted = tokio::select! {
       biased;
       _ = closed.cancelled() => return,
@@ -112,10 +110,12 @@ pub fn spawn_probe_on_connect(
       }
       Err(e) => Err(e),
     };
-    if let Err(e) = result {
-      tracing::debug!(
-        "服务器 {server} 的上线校验未完成：{:?}",
-        e.code
+    if let Err(e) = result
+      && e.code != ErrorCode::Cancelled
+    {
+      tracing::warn!(
+        "服务器 {server} 的上线校验未完成：{}",
+        probe_reason(Some(e.code))
       );
     }
   })
@@ -158,11 +158,12 @@ async fn find_verified(
   candidates.sort_unstable_by_key(|name| {
     persisted.as_ref().is_none_or(|p| &p.0 != name)
   });
+  let mut failures = Vec::new();
   for server in candidates {
     if cancel.is_cancelled() {
       return Err(cancelled());
     }
-    match probe_one(
+    let reason = match probe_one(
       state,
       &server,
       None,
@@ -173,22 +174,51 @@ async fn find_verified(
     .await
     {
       Ok(Some(verified)) => return Ok(verified),
-      Ok(None) => {}
+      Ok(None) => probe_reason(None),
       Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-      Err(e) => tracing::debug!(
-        "服务器 {server} 的控制面同机校验未完成：{:?}",
-        e.code
-      ),
+      Err(e) => probe_reason(Some(e.code)),
+    };
+    tracing::warn!(
+      "服务器 {server} 的控制面同机校验未完成：{reason}"
+    );
+    failures.push(format!("{server}：{reason}"));
+  }
+  Err(no_verified_core(legacy, &failures))
+}
+
+fn probe_reason(code: Option<ErrorCode>) -> String {
+  match code {
+    None | Some(ErrorCode::NotFound) => {
+      "不在同一台机器或数据目录挂载不同".into()
     }
+    Some(ErrorCode::Timeout) => {
+      format!("同机校验超时（控制面上限 {PROBE_SECS} 秒）")
+    }
+    Some(ErrorCode::AgentOffline) => "agent 已断开".into(),
+    Some(code) => format!("同机校验失败（{code:?}）"),
   }
-  if legacy {
-    return Err(ApiError::new(
-      ErrorCode::Conflict,
-      "找不到已完成可信校验的控制面所在节点（存在未升级的旧版 agent）",
-    ).with_hint("先运行 wharf server upgrade --all 升级 agent，再重试"));
+}
+
+fn no_verified_core(legacy: bool, failures: &[String]) -> ApiError {
+  let (error, guidance) = if legacy {
+    (
+      ApiError::new(
+        ErrorCode::Conflict,
+        "找不到已完成可信校验的控制面所在节点（存在未升级的旧版 agent）",
+      ),
+      "先运行 wharf server upgrade --all 升级 agent，再重试",
+    )
+  } else {
+    (
+      ApiError::not_found("找不到和控制面在同一台机器上的在线 agent"),
+      "确认控制面所在机器的 wharf-agent 在运行、已加入控制面，且数据目录挂载一致",
+    )
+  };
+  if failures.is_empty() {
+    error.with_hint(guidance)
+  } else {
+    error.with_hint(format!("{}。{guidance}", failures.join("；")))
   }
-  Err(ApiError::not_found("找不到和控制面在同一台机器上的在线 agent")
-    .with_hint("确认控制面所在机器的 wharf-agent 在运行、已加入控制面，且数据目录挂载一致"))
 }
 
 async fn probe_one(
@@ -202,7 +232,7 @@ async fn probe_one(
   let Some((conn_id, public_key)) =
     state.hub.core_probe_identity(server)
   else {
-    return Ok(None);
+    return Err(crate::hub::offline(server));
   };
   if expected_conn.is_some_and(|expected| conn_id != expected) {
     return Ok(None);
@@ -251,15 +281,25 @@ async fn probe_one(
   let response = tokio::select! {
     biased;
     _ = cancel.cancelled() => return Err(cancelled()),
-    response = verified.call(state, probe, Duration::from_secs(25), None, cancel) => response,
+    response = verified.call(state, probe, Duration::from_secs(PROBE_SECS), None, cancel) => response,
   };
   drop(challenge);
   if state.hub.core_probe_identity(server).as_ref()
     != Some(&(conn_id, verified.public_key.clone()))
   {
-    return Ok(None);
+    return Err(crate::hub::offline(server));
   }
   if persist {
+    let _write = if expected_conn.is_some() {
+      let Some(write) =
+        state.core_move.background_write("登记控制面同机校验结果")
+      else {
+        return Ok(None);
+      };
+      Some(write)
+    } else {
+      None
+    };
     return finish_probe(
       state, verified, persisted, &expected, response,
     )

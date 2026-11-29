@@ -141,6 +141,10 @@ pub async fn layer(
   mut req: Request,
   next: Next,
 ) -> Response {
+  let write_admitted = req
+    .extensions()
+    .get::<crate::core_move::WriteAdmitted>()
+    .is_some();
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let started = Instant::now();
@@ -186,6 +190,16 @@ pub async fn layer(
       && actor.is_some()
       && (required || should_record(&method, &path)))
   {
+    let _write = if write_admitted {
+      None
+    } else {
+      let Some(write) =
+        state.core_move.background_write("记录 API 审计")
+      else {
+        return resp;
+      };
+      Some(write)
+    };
     let (actor, detail) = rejection.map_or_else(
       || (actor.unwrap_or_else(|| "anonymous".into()), detail),
       |(actor, detail)| (actor, Some(detail)),
@@ -494,9 +508,10 @@ pub async fn login_event(
   actor: &str,
   source: String,
 ) {
-  if state.core_move.frozen() {
+  let Some(_write) = state.core_move.background_write("记录登录审计")
+  else {
     return;
-  }
+  };
   let _ = insert(
     state,
     AuditEntry {

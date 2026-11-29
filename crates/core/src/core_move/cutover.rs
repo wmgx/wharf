@@ -256,20 +256,19 @@ pub(super) async fn gateways(
   p: &PendingCoreMove,
 ) -> Result<Vec<GatewaySwitch>, ApiError> {
   let snap = crate::snapshot::load(&s.db).await?;
-  let world = &snap.world;
-  let updated = routes_for_move(world, p)?;
-  let current = snap.net(world);
-  let listen: SocketAddr = p
+  let listen = p
     .plan
     .listen
-    .parse()
+    .parse::<SocketAddr>()
     .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
   let remote: std::collections::BTreeSet<_> = p
     .plan
     .core_routes
     .iter()
-    .flat_map(|host| world.route_gateways(&world.routes[host].spec))
-    .map(|name| world.gateways[name].spec.server.as_str())
+    .filter_map(|host| snap.world.routes.get(host))
+    .flat_map(|route| snap.world.route_gateways(&route.spec))
+    .filter_map(|name| snap.world.gateways.get(name))
+    .map(|row| row.spec.server.as_str())
     .filter(|name| *name != p.status.to)
     .collect();
   let cancel = CancellationToken::new();
@@ -304,6 +303,33 @@ pub(super) async fn gateways(
     },
   ))
   .await?;
+  render_gateways(s, &snap, p, false).await
+}
+
+pub(super) async fn validate_gateways(
+  s: &AppState,
+  snap: &crate::snapshot::Snapshot,
+  p: &PendingCoreMove,
+) -> Result<(), ApiError> {
+  render_gateways(s, snap, p, true).await?;
+  move_tunnel_configs(snap, p, false)?;
+  Ok(())
+}
+
+async fn render_gateways(
+  s: &AppState,
+  snap: &crate::snapshot::Snapshot,
+  p: &PendingCoreMove,
+  preflight: bool,
+) -> Result<Vec<GatewaySwitch>, ApiError> {
+  let world = &snap.world;
+  let updated = routes_for_move(world, p)?;
+  let current = snap.net(world);
+  let listen: SocketAddr = p
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
   let mut target = current.clone();
   target.core_server = Some(p.status.to.clone());
   target.core_listener =
@@ -360,7 +386,12 @@ pub(super) async fn gateways(
     if key.is_none()
       && after.sites.iter().any(|site| site.gate.is_some())
     {
-      key = Some(crate::gate::revocations::config_key(&s.db).await?);
+      // 真实密钥在冻结事务里初始化。
+      key = Some(if preflight {
+        "0".repeat(64)
+      } else {
+        crate::gate::revocations::config_key(&s.db).await?
+      });
     }
     let config = crate::snapshot::gateway_render_with_fill(
       &updated,

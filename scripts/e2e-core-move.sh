@@ -2,8 +2,8 @@
 # 在两个独立 DinD daemon 中演练。外层 daemon 只运行临时实验容器。
 set -euo pipefail
 
-scenario=${1:?direct、core-http、rollback、watchdog 或 force-fence}
-case "$scenario" in direct|core-http|rollback|watchdog|force-fence) ;; *) exit 2 ;; esac
+scenario=${1:?direct、core-http、rollback、watchdog、force-fence、source-defaults 或 password}
+case "$scenario" in direct|core-http|rollback|watchdog|force-fence|source-defaults|password) ;; *) exit 2 ;; esac
 umask 077
 fixture=$(mktemp -d)
 prefix="wharf-move-${fixture##*.}"
@@ -82,10 +82,23 @@ inner "$s1" run --rm --entrypoint cat "$agent_image" /etc/ssl/certs/ca-certifica
 printf '%s\n' "$(openssl rand -hex 24)" > "$fixture/password"
 docker exec "$s1" apk add --no-cache python3 >/dev/null
 docker exec -d "$s1" python3 /fixture/proxy.py "$ip1"
+source_image="$core_image:move"
+source_public_url=$public_url
+if [[ $scenario == source-defaults ]]; then
+  : "${CORE_MOVE_BUILD:?缺少测试镜像构建号}"
+  source_image=wharf-core:move-test
+  source_public_url=http://127.0.0.1:17700
+  official_core="ghcr.io/wmgx/wharf-core:sha-$CORE_MOVE_BUILD"
+  mirror_core="$reg/${official_core#ghcr.io/}"
+  inner "$s1" tag "$source_image" "$mirror_core"
+  inner "$s1" push -q "$mirror_core"
+  inner "$s1" image inspect "$source_image" | jq -e '
+    all(.[0].RepoDigests[]?; startswith("wharf-core@") | not)' >/dev/null
+fi
 inner "$s1" run -d --name wharf-core --network host --restart unless-stopped \
   -v "$core_data:$core_data" -e WHARF_LISTEN=127.0.0.1:17700 \
-  -e WHARF_PUBLIC_URL="$public_url" -e WHARF_AGENT_IMAGE="$agent_image" \
-  "$core_image:move" >/dev/null
+  -e WHARF_PUBLIC_URL="$source_public_url" -e WHARF_AGENT_IMAGE="$agent_image" \
+  "$source_image" >/dev/null
 
 http() { curl -sS --noproxy '*' --max-time 4 "$@"; }
 https() {
@@ -100,7 +113,7 @@ WHARF_CORE_KEY=$(http -f "$source_url/api/session" | jq -er .core_key)
 inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
   --add-host "core.localhost:$ip2" -v /fixture:/fixture:ro \
   -v /fixture/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro \
-  -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+  -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt -e XDG_CONFIG_HOME=/tmp/wharf-config \
   "$core_image:move" infinity >/dev/null
 wharf() {
   timeout 420 docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
@@ -153,9 +166,11 @@ bootstrap_post() {
   http -f --max-time 30 -b "$fixture/bootstrap-cookies" -H "Origin: $source_url" -H 'Content-Type: application/json' \
     --data-binary @- "$source_url/api/$1"
 }
-network_plan=$(jq -n --arg s1 "$ip1" --arg s2 "$ip2" \
+network_plan=$(jq -n --arg s1 "$ip1" --arg s2 "$ip2" --arg scenario "$scenario" --arg reg "$reg" \
   '{changes: ({s1:$s1,s2:$s2} | to_entries | map({op:"update_server", name:.key,
-     settings:{network_mode:"lan", private_addr:{ip:.value,network:"lan"}}}))}' |
+     settings:({network_mode:"lan", private_addr:{ip:.value,network:"lan"}} +
+       if $scenario == "source-defaults" and .key == "s2"
+       then {registry_mirrors:{"ghcr.io":[$reg]}} else {} end)}))}' |
   bootstrap_post plan)
 run_id=$(jq '{plan_id, confirm:(.needs_confirm // [])}' <<< "$network_plan" |
   bootstrap_post apply | jq -er .run_id)
@@ -197,17 +212,47 @@ if [[ $scenario != force-fence ]]; then
 fi
 plan_empty
 
-move=(ops core move --to s2 --image "$core_image:move" --listen 127.0.0.1:7700)
+move=(ops core move --to s2 --listen 127.0.0.1:7700)
+[[ $scenario == source-defaults ]] || move+=(--image "$core_image:move")
 via=core-http
 case "$scenario" in direct|rollback) via=direct ;; esac
 move+=(--via "$via" --cutover-timeout 45)
-apply=(--apply --confirm core-move/s2 --passphrase-file /fixture/password)
+apply=(--apply --confirm core-move/s2 --password-file /fixture/password)
 begin=$SECONDS
 echo "开始演练 $scenario"
 wharf "${move[@]}" --json | jq -e --arg via "$via" --arg scenario "$scenario" \
   '.from == "s1" and .to == "s2" and .transfer == $via and ($scenario == "force-fence" or .backup_to == "s1")' >/dev/null
+if [[ $scenario == source-defaults ]]; then
+  wharf ops core addresses --json | jq -e --arg old "$source_public_url" '
+    any(.addresses[]; .kind == "configured" and .url == $old)' >/dev/null
+  wharf "${move[@]}" --json | jq -e --arg url "$public_url" --arg image "$official_core" '
+    .core_url == $url and .image == $image' >/dev/null
+fi
 exit_code 2 wharf "${move[@]}" --apply
 wharf ops core move --status --json | jq -e '. == null' >/dev/null
+
+if [[ $scenario == password ]]; then
+  state=/tmp/wharf-config/wharf/core-move-state.json
+  exit_code 1 wharf "${move[@]}" --apply --confirm core-move/s2 </dev/null
+  printf '%s\n' "$(openssl rand -hex 24)" > "$fixture/wrong-password"
+  rc=0
+  wharf "${move[@]}" --apply --confirm core-move/s2 --password-file /fixture/wrong-password --json \
+    > "$fixture/wrong.json" || rc=$?
+  [[ $rc == 1 ]]
+  jq -e '.code == "Forbidden"' "$fixture/wrong.json" >/dev/null
+  wharf ops core move --status --json | jq -e '. == null' >/dev/null
+  https -f -b "$fixture/cookies" "$public_url/api/audit?status=200" |
+    jq -e 'all(.[]; .path != "/api/core/move/freeze")' >/dev/null
+  https -f -b "$fixture/cookies" -H "Origin: $public_url" \
+    -X POST "$public_url/api/secrets/M4_WRITABLE/generate" >/dev/null
+  inner "$s2" exec wharf-cli test ! -e "$state"
+
+  # 模拟冻结前 CLI 退出后仅留下本机续做记录。
+  jq -n --arg url "$public_url" '{source_url:$url,target_url:$url,to:"s2",preparing:{to:"s2"}}' |
+    inner "$s2" exec -i wharf-cli sh -c 'mkdir -p "$(dirname "$1")"; cat > "$1"' _ "$state"
+  wharf ops core move --rollback | grep -Fx '已清除本机未开始的搬迁记录'
+  inner "$s2" exec wharf-cli test ! -e "$state"
+fi
 
 if [[ $scenario == force-fence ]]; then
   old_stop_scheduled() {
@@ -310,6 +355,18 @@ redirect=$(https -H 'Accept: text/html' -o /dev/null -w '%{redirect_url}' "$app_
 [[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]] || fail "目标控制面内存上限不符"
 wharf data backup core --json | jq -e '.to == "s1"' >/dev/null || fail "控制面备份未移到 s1"
 wharf data backup core --verify-password < "$fixture/password"
+if [[ $scenario == source-defaults ]]; then
+  wharf ops core addresses --json | jq -e --arg old "$source_public_url" --arg url "$public_url" '
+    all(.addresses[]; .url != $old) and any(.addresses[]; .url == $url)' >/dev/null
+  inner "$s2" inspect wharf-core | jq -e --arg url "$public_url" --arg image "$official_core" '
+    .[0].Config.Image == $image and (.[0].Config.Env | index("WHARF_PUBLIC_URL=" + $url) != null)' >/dev/null
+  passed E7 "$begin"
+  exit 0
+fi
+if [[ $scenario == password ]]; then
+  passed E8 "$begin"
+  exit 0
+fi
 wharf ops upgrade
 [[ $scenario == rollback ]] || passed "E1 / $via" "$begin"
 

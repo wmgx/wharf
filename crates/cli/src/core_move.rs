@@ -1,5 +1,8 @@
 use std::{
-  io::Write, net::SocketAddr, path::PathBuf, time::Duration,
+  io::{IsTerminal, Write},
+  net::SocketAddr,
+  path::PathBuf,
+  time::Duration,
 };
 
 use clap::Args;
@@ -13,7 +16,6 @@ use wharf_api_types::{
 };
 
 use crate::{
-  bundle::Passphrase,
   client::{CliError, CliResult, Client, Config},
   commands::{out, wait_run},
 };
@@ -23,49 +25,109 @@ const STATUS: &str = "/api/core/move/status";
 
 #[derive(Args)]
 pub struct MoveArgs {
+  /// 目标服务器名称。
   #[arg(long)]
   to: Option<String>,
+  /// 继续本机或控制面记录的搬迁。
   #[arg(long)]
   resume: bool,
+  /// 回退搬迁，或清除未开始的本机续做记录。
   #[arg(long)]
   rollback: bool,
+  /// 查看当前搬迁状态。
   #[arg(long)]
   status: bool,
+  /// 执行搬迁，省略时仅预检。
   #[arg(long, requires = "to")]
   apply: bool,
+  /// 确认操作，填写 core-move/<目标服务器> 或 core-move/rollback。
   #[arg(long)]
   confirm: Option<String>,
+  /// 备份需迁出时使用的服务器，默认原控制面所在服务器。
   #[arg(long, requires = "to")]
   backup_to: Option<String>,
+  /// 新控制面的监听 IP:端口，默认 127.0.0.1:7700。
   #[arg(long, requires = "to")]
   listen: Option<SocketAddr>,
+  /// 新控制面的 agent 连接地址，默认取控制面路由地址。
   #[arg(long, requires = "to")]
   core_url: Option<String>,
+  /// 新控制面内存上限，单位 MiB，默认 256。
   #[arg(long, requires = "to", value_parser = mib)]
   memory: Option<u64>,
+  /// 新控制面内存与 swap 总上限，单位 MiB，默认内存上限的两倍。
   #[arg(long, requires = "to", value_parser = mib)]
   memory_swap: Option<u64>,
+  /// 从指定仓库镜像启动新控制面，默认沿用旧镜像或当前构建。
   #[arg(long, requires = "to")]
   image: Option<String>,
+  /// 加密包传输方式，默认 auto。
   #[arg(long, requires = "to", value_parser = ["auto", "direct", "core-http"])]
   via: Option<String>,
+  /// 加密包传输限速，单位 KiB/s。
   #[arg(long, requires = "to")]
   bwlimit: Option<u32>,
+  /// 允许归档目标机上已有的控制面数据。
   #[arg(long, requires = "to")]
   archive_existing: bool,
+  /// 允许目标机可用内存和 swap 低于预检门槛。
   #[arg(long, requires = "to")]
   force_memory: bool,
   /// 确认离线旧控制面已被持久隔离，允许目标提交搬迁。
   #[arg(long, conflicts_with_all = ["rollback", "status"])]
   force_fence: bool,
+  /// 切换等待超时，单位秒，默认 90。
   #[arg(long, value_parser = clap::value_parser!(u64).range(15..=300))]
   cutover_timeout: Option<u64>,
+  /// 拉取镜像超时，单位秒，默认 540。
   #[arg(long, requires = "to", value_parser = clap::value_parser!(u64).range(1..=1800))]
   pull_timeout: Option<u64>,
+  /// 加密包传输超时，单位秒，默认 900。
   #[arg(long, requires = "to", value_parser = clap::value_parser!(u64).range(1..=1800))]
   transfer_timeout: Option<u64>,
-  #[command(flatten)]
-  passphrase: Passphrase,
+  /// 从文件读取 Wharf 登录密码。
+  #[arg(long, conflicts_with = "password_env")]
+  password_file: Option<PathBuf>,
+  /// 从指定环境变量读取 Wharf 登录密码。
+  #[arg(long)]
+  password_env: Option<String>,
+}
+
+impl MoveArgs {
+  fn read_password(&self) -> CliResult<OneTimeSecret> {
+    let value = if let Some(path) = &self.password_file {
+      let mut text = crate::bundle::read(path, 64 * 1024)?;
+      if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+          text.pop();
+        }
+      }
+      text
+    } else if let Some(var) = &self.password_env {
+      std::env::var(var)
+        .map_err(|_| ApiError::invalid("无法读取登录密码环境变量"))?
+    } else {
+      if !std::io::stdin().is_terminal() {
+        return Err(
+          ApiError::invalid("需要终端输入 Wharf 登录密码")
+            .with_hint("可以用 --password-file 或 --password-env")
+            .into(),
+        );
+      }
+      rpassword::prompt_password("输入 Wharf 登录密码：")
+        .map_err(anyhow::Error::from)?
+    };
+    if value.is_empty()
+      || value.len() > 64 * 1024
+      || value.contains(['\r', '\n', '\0'])
+    {
+      return Err(
+        ApiError::invalid("登录密码格式不适用于控制面搬迁").into(),
+      );
+    }
+    Ok(OneTimeSecret(value))
+  }
 }
 
 fn mib(raw: &str) -> Result<u64, String> {
@@ -188,19 +250,47 @@ async fn get_session(
 async fn freeze(
   c: &Client,
   request: &Value,
+  password: &OneTimeSecret,
   confirm: &str,
   j: bool,
 ) -> CliResult<Session> {
   progress(j, "预拉镜像并冻结");
   let pull = request["pull_timeout_secs"].as_u64().unwrap_or(540);
-  let _: serde::de::IgnoredAny = c
+  let mut body = request.clone();
+  body["password"] = json!(password);
+  let frozen: CliResult<serde::de::IgnoredAny> = c
     .post_timeout(
       "/api/core/move/freeze",
-      request,
-      Duration::from_secs(pull + 45),
+      &body,
+      Duration::from_secs(pull + 240),
     )
-    .await?;
+    .await;
+  if let Err(mut error) = frozen {
+    if confirmed_not_started(c).await {
+      clear_local()?;
+    } else if let CliError::Api(error) = &mut error {
+      error.suggest.extend([
+        "wharf ops core move --status".into(),
+        "wharf ops core move --resume".into(),
+      ]);
+    }
+    return Err(error);
+  }
   get_session(c, confirm).await
+}
+
+async fn confirmed_not_started(c: &Client) -> bool {
+  match c
+    .get_timeout::<Option<CoreMoveStatus>>(
+      "/api/core/move/status?settled=true",
+      RPC,
+    )
+    .await
+  {
+    Ok(None) => true,
+    Ok(Some(status)) => status.phase == "done",
+    Err(_) => false,
+  }
 }
 
 fn print_status(j: bool, status: &Option<CoreMoveStatus>) {
@@ -268,7 +358,7 @@ async fn retry_until(
 
 fn plan_args(args: &MoveArgs, to: &str) -> Value {
   json!({
-    "to":to, "listen":args.listen, "core_url":args.core_url, "backup_to":args.backup_to,
+    "to":to, "listen":args.listen, "core_url":args.core_url, "backup_to":args.backup_to, "image":args.image,
     "memory":args.memory, "memory_swap":args.memory_swap, "via":args.via, "bwlimit":args.bwlimit,
     "archive_existing":args.archive_existing, "force_memory":args.force_memory,
     "transfer_timeout_secs":args.transfer_timeout,
@@ -323,12 +413,39 @@ pub(crate) async fn run(
     return Ok(());
   }
 
+  if args.rollback
+    && local
+      .as_ref()
+      .is_some_and(|state| state.preparing.is_some())
+    && confirmed_not_started(c).await
+  {
+    clear_local()?;
+    out(j, &json!({"phase":"unfrozen"}), |_| {
+      println!("已清除本机未开始的搬迁记录");
+    });
+    return Ok(());
+  }
+  let mut password = None;
+  let mut planned_target = None;
   let (session, source, confirm) = if let Some(to) =
     args.to.as_deref()
   {
     let mut body = plan_args(&args, to);
     let requested = if args.apply {
-      Some(confirm_to(to, args.confirm.as_deref())?)
+      if local.is_some() {
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            "本机已有控制面搬迁续做记录",
+          )
+          .suggest("wharf ops core move --resume")
+          .suggest("wharf ops core move --rollback")
+          .into(),
+        );
+      }
+      let confirm = confirm_to(to, args.confirm.as_deref())?;
+      password = Some(args.read_password()?);
+      Some(confirm)
     } else {
       None
     };
@@ -339,6 +456,8 @@ pub(crate) async fn run(
           "{} → {}，监听 {}，传输 {}",
           p.from, p.to, p.listen, p.transfer
         );
+        println!("控制面地址 {}", p.core_url);
+        println!("控制面镜像 {}", p.image);
         if let Some(backup) = &p.backup_to {
           println!("备份机 → {backup}");
         }
@@ -349,22 +468,13 @@ pub(crate) async fn run(
       });
       return Ok(());
     };
-    if local.is_some() {
-      return Err(
-        ApiError::new(
-          ErrorCode::Conflict,
-          "本机已有控制面搬迁续做记录",
-        )
-        .suggest("wharf ops core move --resume")
-        .suggest("wharf ops core move --rollback")
-        .into(),
-      );
-    }
     body["confirm"] = json!(confirm);
-    body["image"] = json!(args.image);
     body["pull_timeout_secs"] = json!(args.pull_timeout);
     body["cutover_timeout_secs"] = json!(args.cutover_timeout);
     body["source_url"] = json!(c.base());
+    if !c.is_for(&plan.core_url) {
+      planned_target = Some(c.retarget(&plan.core_url).await?);
+    }
     let mut state = Local {
       source_url: c.base().into(),
       target_url: plan.core_url,
@@ -372,9 +482,14 @@ pub(crate) async fn run(
       preparing: Some(body),
     };
     state.write()?;
-    let session =
-      freeze(c, state.preparing.as_ref().unwrap(), &confirm, j)
-        .await?;
+    let session = freeze(
+      c,
+      state.preparing.as_ref().unwrap(),
+      password.as_ref().unwrap(),
+      &confirm,
+      j,
+    )
+    .await?;
     state.preparing = None;
     state.write()?;
     (session, c, confirm)
@@ -415,24 +530,16 @@ pub(crate) async fn run(
       confirm_to(&to, args.confirm.as_deref())?
     };
     let mut initial = get_session(c, &confirm).await;
-    if let Some(request) =
-      local.as_ref().and_then(|state| state.preparing.as_ref())
+    if !args.rollback
+      && let Some(request) =
+        local.as_ref().and_then(|state| state.preparing.as_ref())
       && (matches!(&initial, Err(CliError::Api(e)) if e.code == ErrorCode::NotFound)
         || matches!(&initial, Ok(session) if session.status.phase == "done"))
     {
-      if args.rollback {
-        clear_local()?;
-        print_status(
-          j,
-          &Some(CoreMoveStatus {
-            to,
-            phase: "unfrozen".into(),
-            ..Default::default()
-          }),
-        );
-        return Ok(());
-      }
-      initial = freeze(c, request, &confirm, j).await;
+      password = Some(args.read_password()?);
+      initial =
+        freeze(c, request, password.as_ref().unwrap(), &confirm, j)
+          .await;
     }
     if let Ok(session) = initial.as_ref()
       && !args.rollback
@@ -466,7 +573,11 @@ pub(crate) async fn run(
       None
     };
   let old = old_client.as_ref().unwrap_or(c);
-  let target_client = if !c.is_for(&session.plan.core_url) {
+  let target_client = if let Some(target) = planned_target
+    .filter(|target| target.is_for(&session.plan.core_url))
+  {
+    Some(target)
+  } else if !c.is_for(&session.plan.core_url) {
     Some(c.retarget(&session.plan.core_url).await?)
   } else {
     None
@@ -488,11 +599,20 @@ pub(crate) async fn run(
     return Ok(());
   }
 
+  if !session.takeover
+    && !matches!(
+      session.status.phase.as_str(),
+      "staged" | "committed" | "done"
+    )
+    && password.is_none()
+  {
+    password = Some(args.read_password()?);
+  }
   let cut = prepare_and_switch(
     source,
     target,
     &session,
-    &args.passphrase,
+    password.as_ref(),
     &fence,
     timeout,
     j,
@@ -564,7 +684,7 @@ async fn prepare_and_switch(
   source: &Client,
   target: &Client,
   session: &Session,
-  passphrase: &Passphrase,
+  password: Option<&OneTimeSecret>,
   fence: &Value,
   timeout: Duration,
   j: bool,
@@ -573,21 +693,23 @@ async fn prepare_and_switch(
     return Ok(());
   }
   if !session.takeover && session.status.phase != "staged" {
-    let mut password = fence.clone();
-    password["password"] =
-      json!(OneTimeSecret(passphrase.read(false)?));
+    let mut request = fence.clone();
+    request["password"] = json!(
+      password
+        .ok_or_else(|| ApiError::invalid("缺少 Wharf 登录密码"))?
+    );
     progress(j, "导出加密包");
     let _: Value = source
       .post_timeout(
         "/api/core/move/export",
-        &password,
+        &request,
         Duration::from_secs(240),
       )
       .await?;
     progress(j, "传输并离线还原");
     transfer(
       source,
-      &password,
+      &request,
       session.plan.transfer_timeout_secs.unwrap_or(900),
       j,
     )
@@ -781,6 +903,19 @@ mod tests {
       assert!(
         matches!(confirm_to("s2", args.confirm.as_deref()), Err(CliError::Api(e)) if e.code == ErrorCode::ConfirmRequired)
       );
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn core_move_options_all_have_help() {
+    let command = MoveArgs::augment_args(clap::Command::new("move"));
+    for arg in command.get_arguments() {
+      assert!(arg.get_help().is_some(), "{}", arg.get_id());
     }
   }
 }

@@ -1132,3 +1132,49 @@ async fn backup_move_blocks_old_agent_and_keeps_service_sync_compat()
     assert_eq!(error.suggest, ["wharf upgrade"]);
   }
 }
+
+#[tokio::test]
+async fn failed_core_probe_identifies_each_candidate_without_raw_errors()
+ {
+  let dir = tempfile::tempdir().unwrap();
+  let mut state = crate::rules::tests::test_state();
+  Arc::get_mut(&mut state).unwrap().data_dir =
+    dir.path().to_path_buf();
+  let mut agents = Vec::new();
+  for (server, code) in
+    [("s1", ErrorCode::Timeout), ("s2", ErrorCode::NotFound)]
+  {
+    let (conn, mut rx) = probe_connection(1, server);
+    state.hub.register(server, conn.clone());
+    agents.push(tokio::spawn(async move {
+      let CoreMsg::Request {
+        id,
+        op: AgentOp::ProbeCoreHost(_),
+        ..
+      } = rx.recv().await.unwrap()
+      else {
+        panic!("应收到控制面同机挑战");
+      };
+      lock(&conn.pending)
+        .remove(&id)
+        .unwrap()
+        .done
+        .send(Err(ApiError::new(code, "内部探针详情")))
+        .unwrap();
+    }));
+  }
+  let error = crate::core_node::require_verified_readonly(
+    &state,
+    &CancellationToken::new(),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(error.code, ErrorCode::NotFound);
+  let hint = error.hint.unwrap();
+  assert!(hint.contains("s1：同机校验超时（控制面上限 75 秒）"));
+  assert!(hint.contains("s2：不在同一台机器"));
+  assert!(!hint.contains("内部探针详情"));
+  for task in agents {
+    task.await.unwrap();
+  }
+}

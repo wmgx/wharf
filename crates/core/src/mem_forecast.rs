@@ -80,7 +80,8 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("预测内存")
         && let Err(e) = round(&state).await
       {
         tracing::warn!("内存预测失败：{}", e.message);

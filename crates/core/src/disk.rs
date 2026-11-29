@@ -40,7 +40,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(600)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("采集磁盘使用")
+      {
         let last = state
           .db
           .call(|c| db::setting(c, SETTING))

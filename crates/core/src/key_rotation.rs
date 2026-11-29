@@ -177,7 +177,9 @@ impl AppState {
       {
         let s = self.clone();
         tokio::spawn(async move {
-          if let Some(_write) = s.core_move.background_write().await {
+          if let Some(_write) =
+            s.core_move.background_write("轮换密钥")
+          {
             let _lock = s.key.operation.lock().await;
             if let Err(error) = expire(&s).await {
               tracing::warn!("清理过期控制面公钥失败：{error}");
@@ -778,7 +780,8 @@ pub async fn sync_agent(
   trusted_primary: Option<String>,
   trusted_alt: Option<String>,
 ) {
-  let Some(_write) = s.core_move.background_write().await else {
+  let Some(_write) = s.core_move.background_write("清理旧密钥")
+  else {
     return;
   };
   let _lock = s.key.operation.lock().await;

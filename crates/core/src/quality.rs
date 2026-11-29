@@ -50,7 +50,8 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("探测链路质量")
         && let Err(e) = round(&state).await
       {
         tracing::warn!("链路质量检查失败：{}", e.message);

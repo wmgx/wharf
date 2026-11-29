@@ -354,7 +354,8 @@ pub(crate) fn report_queue(
     let process = async {
       loop {
         let (at, m, limits, agent_limit) = receiver.next().await;
-        if let Some(_write) = state.core_move.background_write().await
+        if let Some(_write) =
+          state.core_move.background_write("处理资源告警")
         {
           observe_report(
             &state,

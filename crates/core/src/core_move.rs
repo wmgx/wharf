@@ -18,7 +18,7 @@ use std::{
   path::PathBuf,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::{Duration, Instant},
 };
@@ -39,9 +39,8 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, CoreMoveCheckJob, CoreMoveCheckResult,
-    CoreMovePrepareJob, CoreMovePrepareResult, CoreMoveStageJob,
-    CoreMoveStageResult, OneTimeSecret,
+    AgentOp, CoreMovePrepareJob, CoreMovePrepareResult,
+    CoreMoveStageJob, CoreMoveStageResult, OneTimeSecret,
   },
   view::{CoreMovePlan, CoreMoveStatus, Perm},
 };
@@ -69,8 +68,11 @@ pub(crate) struct CoreMove {
   boot_frozen: AtomicBool,
   waiting_agents_at: std::sync::OnceLock<Instant>,
   listen: Option<SocketAddr>,
-  writes: tokio::sync::RwLock<()>,
-  operation: tokio::sync::Mutex<()>,
+  writes: Arc<tokio::sync::RwLock<()>>,
+  draining: AtomicBool,
+  next_write: AtomicU64,
+  active_writes: Mutex<std::collections::BTreeMap<u64, String>>,
+  operation: Arc<tokio::sync::Mutex<()>>,
   lock: Mutex<Option<OpLockGuard>>,
   download: Mutex<Option<Arc<Bundle>>>,
   progress: Mutex<Option<String>>,
@@ -116,16 +118,85 @@ struct Bundle {
   expires: Instant,
 }
 
+pub(crate) struct ActiveWrite<'a> {
+  core_move: &'a CoreMove,
+  id: u64,
+  _guard: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for ActiveWrite<'_> {
+  fn drop(&mut self) {
+    self
+      .core_move
+      .active_writes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&self.id);
+  }
+}
+
+struct Drain<'a>(&'a AtomicBool);
+
+impl Drop for Drain<'_> {
+  fn drop(&mut self) {
+    self.0.store(false, Ordering::Release);
+  }
+}
+
 impl CoreMove {
   pub fn frozen(&self) -> bool {
     self.frozen.load(Ordering::Acquire)
   }
 
-  pub(crate) async fn background_write(
+  pub(crate) fn background_write(
     &self,
-  ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-    let guard = self.writes.read().await;
-    (!self.frozen()).then_some(guard)
+    name: &str,
+  ) -> Option<ActiveWrite<'_>> {
+    self.enter_write(|| name.to_owned())
+  }
+
+  fn enter_write(
+    &self,
+    label: impl FnOnce() -> String,
+  ) -> Option<ActiveWrite<'_>> {
+    let guard = self.writes.try_read().ok()?;
+    if self.frozen() || self.draining.load(Ordering::Acquire) {
+      return None;
+    }
+    let id = self.next_write.fetch_add(1, Ordering::Relaxed);
+    self
+      .active_writes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(id, label());
+    Some(ActiveWrite {
+      core_move: self,
+      id,
+      _guard: guard,
+    })
+  }
+
+  fn start_drain(&self) -> Drain<'_> {
+    self.draining.store(true, Ordering::Release);
+    Drain(&self.draining)
+  }
+
+  async fn drain_writes(
+    &self,
+  ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ApiError> {
+    tokio::time::timeout(
+      Duration::from_secs(60),
+      self.writes.clone().write_owned(),
+    )
+    .await
+    .map_err(|_| {
+      let active =
+        self.active_writes.lock().unwrap_or_else(|e| e.into_inner());
+      ApiError::new(ErrorCode::Busy, "等待在途写请求超时（60 秒）")
+        .with_hint(
+          active.values().cloned().collect::<Vec<_>>().join("、"),
+        )
+    })
   }
 
   pub(crate) async fn load_fence_on_boot(
@@ -258,6 +329,9 @@ fn busy() -> ApiError {
     .suggest("wharf ops core unfreeze-move")
 }
 
+#[derive(Clone)]
+pub(crate) struct WriteAdmitted;
+
 pub async fn freeze_guard(
   State(s): State<Arc<AppState>>,
   mut req: Request,
@@ -295,19 +369,23 @@ pub async fn freeze_guard(
     && !path.ends_with("/terminal")
     && !path.ends_with("/connect")
     && !crate::audit::should_record(&Method::GET, path);
-  let _guard = if move_operation {
-    None
-  } else {
-    Some(s.core_move.writes.read().await)
-  };
-  if move_operation || s.core_move.frozen() {
+  if move_operation {
     req.extensions_mut().insert(SkipAuthActivity);
   }
-  if !move_operation && !read && s.core_move.frozen() {
-    AppError(busy()).into_response()
-  } else {
-    next.run(req).await
+  if move_operation || read {
+    return next.run(req).await;
   }
+  let Some(_write) = s.core_move.enter_write(|| {
+    let route = req
+      .extensions()
+      .get::<axum::extract::MatchedPath>()
+      .map_or("<未匹配的路由>", |route| route.as_str());
+    format!("{} {route}", req.method())
+  }) else {
+    return AppError(busy()).into_response();
+  };
+  req.extensions_mut().insert(WriteAdmitted);
+  next.run(req).await
 }
 
 fn require_sealed(
@@ -377,11 +455,23 @@ fn require_move(auth: &Auth) -> Result<(), AppError> {
   Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct StatusQuery {
+  #[serde(default)]
+  settled: bool,
+}
+
 pub async fn status(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  axum::extract::Query(query): axum::extract::Query<StatusQuery>,
 ) -> ApiResult<Option<CoreMoveStatus>> {
   require_move(&auth)?;
+  let _operation = if query.settled {
+    Some(s.core_move.operation.try_lock().map_err(|_| busy())?)
+  } else {
+    None
+  };
   let mut pending = s
     .db
     .call(|c| {
@@ -418,7 +508,7 @@ pub struct FreezeRequest {
   #[serde(flatten)]
   plan: PlanQuery,
   confirm: String,
-  image: Option<String>,
+  password: OneTimeSecret,
   pull_timeout_secs: Option<u64>,
   cutover_timeout_secs: Option<u64>,
   source_url: Option<String>,
@@ -446,6 +536,7 @@ pub async fn freeze(
   auth: Auth,
   ConnectInfo(peer): ConnectInfo<SocketAddr>,
   headers: HeaderMap,
+  Extension(audit): Extension<AuditSlot>,
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   Json(req): Json<FreezeRequest>,
 ) -> ApiResult<Frozen> {
@@ -470,7 +561,7 @@ pub async fn freeze(
       .into(),
     );
   }
-  let _operation = s.core_move.operation.lock().await;
+  let operation = s.core_move.operation.clone().lock_owned().await;
   if s.core_move.frozen() || s.core_move.takeover {
     return Err(busy().into());
   }
@@ -485,9 +576,18 @@ pub async fn freeze(
         .into(),
     );
   }
+  let password_hash = verify_move_password(
+    &s,
+    &auth,
+    &audit,
+    peer,
+    &headers,
+    req.password.0,
+  )
+  .await?;
   let to = req.plan.to.clone();
-  let plan = make_plan(&s, req.plan).await?;
-  let snap = crate::snapshot::load(&s.db).await?;
+  let (plan, container_id, snap, backup_target) =
+    make_plan(&s, req.plan).await?;
   let row = snap
     .world
     .servers
@@ -495,50 +595,13 @@ pub async fn freeze(
     .ok_or_else(|| crate::world::server_not_found(&to))?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  let source =
-    crate::core_node::require_verified_readonly(&s, &cancel).await?;
-  let Some(container_id) = source
-    .container_id
-    .clone()
-    .filter(|_| source.server == plan.from)
-  else {
-    return Err(
-      ApiError::invalid("无法确认旧控制面的容器所在服务器").into(),
-    );
-  };
-  let (image, digest) = if let Some(image) = req.image {
-    (image, None)
-  } else {
-    let listen = plan
-      .listen
-      .parse()
-      .map_err(|_| ApiError::internal("搬迁计划的监听地址无效"))?;
-    let info: CoreMoveCheckResult = source
-      .call(
-        &s,
-        AgentOp::CoreMoveCheck(CoreMoveCheckJob {
-          listen,
-          source_container: Some(container_id.clone()),
-        }),
-        Duration::from_secs(20),
-        None,
-        &cancel,
-      )
-      .await?;
-    (
-      info.source_image.ok_or_else(|| {
-        ApiError::invalid("无法确认旧控制面镜像，请显式指定 --image")
-      })?,
-      info.source_image_digest,
-    )
-  };
   let prepared: CoreMovePrepareResult = s
     .hub
     .call(
       &to,
       AgentOp::CoreMovePrepare(CoreMovePrepareJob {
-        image,
-        digest,
+        image: plan.image.clone(),
+        digest: None,
         pull: crate::snapshot::pull_policy(row),
       }),
       Duration::from_secs(pull_timeout),
@@ -546,10 +609,6 @@ pub async fn freeze(
       &cancel,
     )
     .await?;
-  let _writes = s.core_move.writes.try_write().map_err(|_| {
-    ApiError::new(ErrorCode::Busy, "仍有写请求在处理，请稍后重新冻结")
-  })?;
-  let lock = s.locks.acquire(LockSpec::Global, "控制面搬迁")?;
   let move_id = random()?;
   let fence_token = cutover::proof(&s, &move_id)?;
   let previous_routes = plan
@@ -602,6 +661,7 @@ pub async fn freeze(
     source_url: req.source_url,
     force_fenced: false,
   };
+  cutover::validate_gateways(&s, &snap, &pending).await?;
   let needs_gate =
     snap.world.routes.values().any(|row| row.spec.sso.is_some());
   let status = pending.status.clone();
@@ -617,9 +677,33 @@ pub async fn freeze(
     format!("开始控制面搬迁 {} → {}", status.from, status.to),
   )
   .await;
+  let _drain = s.core_move.start_drain();
+  let writes = s.core_move.drain_writes().await?;
+  let latest = crate::snapshot::load_inner(&s.db).await?;
+  let latest_backup =
+    s.db.call(|c| crate::core_backup::target(c)).await?;
+  if latest.world != snap.world
+    || latest.core_server != snap.core_server
+    || latest.secrets != snap.secrets
+    || latest_backup != backup_target
+    || crate::login::admin(&s.db)
+      .await?
+      .is_none_or(|(_, hash)| hash != password_hash)
+  {
+    return Err(
+      ApiError::new(
+        ErrorCode::PlanStale,
+        "排空写请求后搬迁前提已变化，请重新预检",
+      )
+      .into(),
+    );
+  }
+  let lock = s.locks.acquire(LockSpec::Global, "控制面搬迁")?;
   let state = s.clone();
   s.db
     .call(move |c| {
+      // 即使 CLI 断线，状态查询也要等围栏事务结束才能确认结果。
+      let _guards = (operation, writes);
       let tx = c.transaction().map_err(db::sql_err)?;
       if needs_gate {
         crate::gate::revocations::ensure_config_key(&tx)?;
@@ -735,6 +819,37 @@ pub struct Exported {
   size_bytes: u64,
 }
 
+async fn verify_move_password(
+  s: &AppState,
+  auth: &Auth,
+  audit: &AuditSlot,
+  peer: SocketAddr,
+  headers: &HeaderMap,
+  password: String,
+) -> Result<String, ApiError> {
+  if password.is_empty()
+    || password.len() > 64 * 1024
+    || password.contains(['\r', '\n', '\0'])
+  {
+    return Err(ApiError::invalid("登录密码格式不适用于控制面搬迁"));
+  }
+  let source = crate::core_backup::password_source(peer, headers)?;
+  let (_, password_hash) = crate::login::admin(&s.db)
+    .await?
+    .ok_or_else(|| ApiError::invalid("尚未设置管理员密码"))?;
+  crate::core_backup::verify_backup_password(
+    s,
+    auth,
+    audit,
+    &source,
+    crate::login::source(peer.ip(), headers),
+    password,
+    password_hash.clone(),
+  )
+  .await?;
+  Ok(password_hash)
+}
+
 pub async fn export_bundle(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -757,18 +872,13 @@ pub async fn export_bundle(
       size_bytes: bundle.size,
     }));
   }
-  let source = crate::core_backup::password_source(peer, &headers)?;
-  let (_, password_hash) = crate::login::admin(&s.db)
-    .await?
-    .ok_or_else(|| ApiError::invalid("尚未设置管理员密码"))?;
-  crate::core_backup::verify_backup_password(
+  verify_move_password(
     &s,
     &auth,
     &audit,
-    &source,
-    crate::login::source(peer.ip(), &headers),
+    peer,
+    &headers,
     req.password.0.clone(),
-    password_hash,
   )
   .await?;
   let cancel = CancellationToken::new();

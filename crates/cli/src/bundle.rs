@@ -91,7 +91,7 @@ pub struct ImportArgs {
   flags: ApplyFlags,
 }
 
-fn read(path: &Path, limit: u64) -> CliResult<String> {
+pub(crate) fn read(path: &Path, limit: u64) -> CliResult<String> {
   let mut text = String::new();
   std::fs::File::open(path)
     .and_then(|f| f.take(limit + 1).read_to_string(&mut text))

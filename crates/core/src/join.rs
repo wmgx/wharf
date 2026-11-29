@@ -130,15 +130,10 @@ pub fn route_urls(
   core_routes(world, net, server.as_deref(), &own, port)
     .into_iter()
     .map(|h| {
-      let scheme = world
-        .route_gateway(&world.routes[&h].spec)
-        .and_then(|g| world.gateways.get(g))
-        .filter(|g| {
-          g.spec.tls == wharf_api_types::spec::GatewayTls::Off
-        })
-        .map(|_| "http")
-        .unwrap_or("https");
-      format!("{scheme}://{h}")
+      let gw = world
+        .live_gateway(&h, &world.routes[&h].spec)
+        .and_then(|name| world.gateways.get(name));
+      views::route_url(&h, gw.map(|g| &g.spec))
     })
     .collect()
 }

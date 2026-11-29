@@ -168,7 +168,8 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
       let now = minute_floor(Utc::now());
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("定时任务")
         && !state.is_safe_mode()
         && let Err(e) = tick(&state, checked, now).await
       {

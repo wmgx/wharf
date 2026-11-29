@@ -276,12 +276,8 @@ pub async fn session_user(
   state: &AppState,
   headers: &HeaderMap,
 ) -> Result<Option<String>, ApiError> {
-  session_user_with_activity(
-    state,
-    headers,
-    !state.core_move.frozen(),
-  )
-  .await
+  let activity = state.core_move.background_write("记录会话活动");
+  session_user_with_activity(state, headers, activity.is_some()).await
 }
 
 pub(crate) async fn session_user_with_activity(

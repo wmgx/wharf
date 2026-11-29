@@ -780,12 +780,14 @@ pub async fn check_key(
     .unwrap_or_default()
     .to_string();
   let key_host = host.clone();
-  let track_at = (!s.core_move.frozen()).then(now_ms);
-  if s
+  let activity = s.core_move.background_write("记录门禁密钥使用");
+  let track_at = activity.is_some().then(now_ms);
+  let allowed = s
     .db
     .call(move |c| key_allowed(c, &key, &key_host, track_at))
-    .await?
-  {
+    .await?;
+  drop(activity);
+  if allowed {
     lockout::clear(LockScope::GateKey, &source);
     return Ok(response(200, None, "", &[]));
   }

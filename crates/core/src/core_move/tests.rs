@@ -57,7 +57,7 @@ async fn restarted_fence(
 async fn persisted_fence_reopens_frozen_and_blocks_writes() {
   let (_dir, state) = restarted_fence(true).await;
   assert!(state.core_move.frozen());
-  assert!(state.core_move.background_write().await.is_none());
+  assert!(state.core_move.background_write("测试任务").is_none());
   assert!(
     state
       .db
@@ -335,4 +335,96 @@ async fn cutover_without_sso_does_not_initialize_gate_seeds() {
       .unwrap()
       .is_none()
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn freeze_drains_writes_without_delaying_reads() {
+  use axum::routing::{get, post};
+  use tokio::{
+    sync::Notify,
+    time::{Instant, sleep, timeout},
+  };
+
+  for seconds in [5, 70] {
+    let state = crate::rules::tests::test_state();
+    let writing = Arc::new(Notify::new());
+    let entered = writing.clone();
+    let router = axum::Router::new()
+      .route(
+        "/api/slow-write",
+        post(move || async move {
+          entered.notify_one();
+          sleep(Duration::from_secs(seconds)).await;
+          StatusCode::OK
+        }),
+      )
+      .route("/api/probe", get(|| async { StatusCode::OK }))
+      .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        freeze_guard,
+      ));
+    let request = |method, path| {
+      Request::builder()
+        .method(method)
+        .uri(path)
+        .body(Body::empty())
+        .unwrap()
+    };
+    let writer = tokio::spawn(
+      router
+        .clone()
+        .oneshot(request(Method::POST, "/api/slow-write")),
+    );
+    writing.notified().await;
+    let draining = Arc::new(Notify::new());
+    let started = draining.clone();
+    let start = Instant::now();
+    let freeze = tokio::spawn(async move {
+      let _draining = state.core_move.start_drain();
+      started.notify_one();
+      let _writes = state.core_move.drain_writes().await?;
+      state.core_move.frozen.store(true, Ordering::Release);
+      Ok::<_, ApiError>(())
+    });
+    draining.notified().await;
+    assert_eq!(
+      timeout(
+        Duration::from_secs(1),
+        router.clone().oneshot(request(Method::GET, "/api/probe"))
+      )
+      .await
+      .unwrap()
+      .unwrap()
+      .status(),
+      StatusCode::OK,
+    );
+    assert_eq!(
+      router
+        .oneshot(request(Method::POST, "/api/slow-write"))
+        .await
+        .unwrap()
+        .status(),
+      StatusCode::CONFLICT,
+    );
+    let outcome = freeze.await.unwrap();
+    if seconds == 5 {
+      outcome.unwrap();
+      assert!(
+        (Duration::from_secs(5)..Duration::from_secs(6))
+          .contains(&start.elapsed())
+      );
+    } else {
+      let error = outcome.unwrap_err();
+      assert_eq!(error.code, ErrorCode::Busy);
+      assert!(error.hint.unwrap().contains("POST /api/slow-write"));
+      assert!(
+        (Duration::from_secs(55)..=Duration::from_secs(65))
+          .contains(&start.elapsed())
+      );
+    }
+    assert_eq!(
+      writer.await.unwrap().unwrap().status(),
+      StatusCode::OK
+    );
+  }
 }

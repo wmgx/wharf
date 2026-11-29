@@ -305,7 +305,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     loop {
       tokio::time::sleep(Duration::from_secs(60)).await;
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("汇总 HTTP 指标")
+      {
         sweep(&state, now_ms()).await;
       }
     }

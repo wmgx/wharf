@@ -191,7 +191,8 @@ pub fn spawn_retry(state: Arc<AppState>) {
   tokio::spawn(async move {
     loop {
       tokio::time::sleep(Duration::from_secs(15)).await;
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("发送通知")
         && !state.is_safe_mode()
         && let Err(e) = retry_at(&state, db::now_ms()).await
       {

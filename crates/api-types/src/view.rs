@@ -2852,6 +2852,7 @@ pub struct CoreMovePlan {
   pub to: String,
   pub listen: String,
   pub core_url: String,
+  pub image: String,
   pub core_routes: Vec<String>,
   pub transfer: String,
   #[serde(skip_serializing_if = "Option::is_none")]

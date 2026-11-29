@@ -144,7 +144,8 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) = state.core_move.background_write("巡检")
+      {
         match run(&state, &DoctorScope::All, false, None).await {
           Ok(report) => {
             crate::probe::observe(&state, &report).await;
