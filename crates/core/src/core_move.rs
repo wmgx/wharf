@@ -99,6 +99,10 @@ pub(crate) struct PendingCoreMove {
   #[serde(default)]
   staged_container: Option<String>,
   #[serde(default)]
+  cutover_gateways_queued: bool,
+  #[serde(default)]
+  cutover_target_url_started: bool,
+  #[serde(default)]
   previous_routes: std::collections::BTreeMap<String, String>,
   #[serde(default)]
   participants: Vec<String>,
@@ -688,6 +692,8 @@ pub async fn freeze(
     bundle_size: None,
     previously_safe: s.is_safe_mode(),
     staged_container: None,
+    cutover_gateways_queued: false,
+    cutover_target_url_started: false,
     previous_routes,
     participants,
     cutover_timeout_secs: req.cutover_timeout_secs,

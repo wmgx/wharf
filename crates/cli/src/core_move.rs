@@ -598,7 +598,6 @@ pub(crate) async fn run(
     if let Ok(session) = initial.as_ref()
       && !args.rollback
       && !session.takeover
-      && session.status.phase != "cutting_over"
     {
       (initial?, c, confirm)
     } else if let Some(target) = &alternate
@@ -657,7 +656,7 @@ pub(crate) async fn run(
   if !session.takeover
     && !matches!(
       session.status.phase.as_str(),
-      "staged" | "committed" | "done"
+      "staged" | "cutting_over" | "committed" | "done"
     )
     && password.is_none()
   {
@@ -749,7 +748,12 @@ async fn prepare_and_switch(
   if matches!(session.status.phase.as_str(), "committed" | "done") {
     return Ok(());
   }
-  if !session.takeover && session.status.phase != "staged" {
+  if !session.takeover
+    && !matches!(
+      session.status.phase.as_str(),
+      "staged" | "cutting_over"
+    )
+  {
     let mut request = fence.clone();
     request["password"] = json!(
       password
