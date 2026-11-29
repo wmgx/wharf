@@ -10,6 +10,7 @@ use anyhow::Context;
 use wharf_api_types::{
   references::{parse_placeholder, parse_service_ref, placeholders},
   spec::{Fleet, Source},
+  view::TaskKind,
 };
 
 /// 加载单个意图文件，或按路径顺序合并目录中的意图片段。
@@ -111,6 +112,7 @@ fn merge_fleets(
     merge!(edge_apps, "边缘应用");
     merge!(bookmarks, "书签");
     merge!(vars, "变量");
+    merge!(tasks, "定时任务");
     merged
       .routes
       .extend(part.routes.into_iter().filter(|route| {
@@ -286,6 +288,16 @@ pub fn only_services(
           })
       })
       .collect(),
+    tasks: fleet
+      .tasks
+      .into_iter()
+      .filter(|(_, task)| {
+        matches!(
+          &task.how,
+          TaskKind::Exec { service, .. } if names.contains(service)
+        )
+      })
+      .collect(),
     ..Default::default()
   })
 }
@@ -313,6 +325,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
     ("服务", fleet.services.keys().collect()),
     ("网关", fleet.gateways.keys().collect()),
     ("边缘应用", fleet.edge_apps.keys().collect()),
+    ("定时任务", fleet.tasks.keys().collect()),
   ];
   for (kind, list) in names {
     for name in list {
@@ -503,6 +516,83 @@ pub fn validate(path: &Path) -> serde_json::Value {
       }
     }
   }
+  for (name, task) in &fleet.tasks {
+    if task.schedule.is_empty() {
+      if matches!(task.how, TaskKind::Ping { .. }) {
+        errors.push(format!(
+          "定时任务 {name}：外部报到任务需要填写 5 段 cron 时间"
+        ));
+      }
+    } else if task.schedule.split_whitespace().count() != 5 {
+      errors.push(format!(
+        "定时任务 {name} 的 schedule 应为 5 段 cron 表达式"
+      ));
+    }
+    match &task.how {
+      TaskKind::Exec { service, .. } => {
+        if !fleet.services.contains_key(service) {
+          missing.push(format!(
+            "定时任务 {name} 的服务 {service} 文件里没有"
+          ));
+        }
+        if !task.server.is_empty()
+          && !fleet.servers.contains_key(&task.server)
+        {
+          missing.push(format!(
+            "定时任务 {name} 的服务器 {} 文件里没有",
+            task.server
+          ));
+        }
+      }
+      _ => {
+        if !fleet.servers.contains_key(&task.server) {
+          missing.push(format!(
+            "定时任务 {name} 的服务器 {} 文件里没有",
+            task.server
+          ));
+        }
+      }
+    }
+    let texts: Vec<&str> = match &task.how {
+      TaskKind::Exec { command, .. } | TaskKind::Host { command } => {
+        vec![command.as_str()]
+      }
+      TaskKind::Container { command, env, .. } => command
+        .as_deref()
+        .into_iter()
+        .chain(env.values().map(String::as_str))
+        .collect(),
+      TaskKind::Script { code, env, .. } => {
+        std::iter::once(code.as_str())
+          .chain(env.values().map(String::as_str))
+          .collect()
+      }
+      TaskKind::Ping { .. } => Vec::new(),
+    };
+    for text in texts {
+      for p in placeholders(text) {
+        if let Some(r) = parse_service_ref(p) {
+          match fleet.services.get(r.service) {
+            None => missing.push(format!(
+              "定时任务 {name} 引用 [[{p}]]，目标服务文件里没有"
+            )),
+            Some(target)
+              if r.port.map_or(target.ports.is_empty(), |port| {
+                target.find_port(Some(port)).is_none()
+              }) =>
+            {
+              missing.push(format!(
+                "定时任务 {name} 引用 [[{p}]]，目标端口文件里没有"
+              ))
+            }
+            Some(_) => {}
+          }
+        } else if let Ok(Some(secret)) = parse_placeholder(p, false) {
+          referenced_secrets.insert(secret.name);
+        }
+      }
+    }
+  }
   for what in missing {
     if complete {
       errors.push(what);
@@ -523,6 +613,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
       "gateways": fleet.gateways.len(),
       "edge_apps": fleet.edge_apps.len(),
       "routes": fleet.routes.len(),
+      "tasks": fleet.tasks.len(),
     },
     "errors": errors,
     "warnings": warnings,
@@ -743,4 +834,83 @@ volumes = [{ name = "orig", target = "/orig", from_service = "photos:originals" 
 "#).unwrap();
   let result = validate(file.path());
   assert_eq!(result["ok"], true, "{result}");
+}
+
+#[test]
+fn fleet_tasks_toml_roundtrip_validation_and_secret_refs() {
+  let file = tempfile::NamedTempFile::new().unwrap();
+  std::fs::write(
+    file.path(),
+    r#"
+[servers.s1]
+
+[services.api]
+server = "s1"
+source = { image = "app:1" }
+
+[tasks.nightly]
+server = "s1"
+schedule = ""
+kind = "script"
+runtime = "shell"
+code = "echo hi"
+env = { TOKEN = "[[API_TOKEN]]" }
+timeout_secs = 120
+enabled = true
+notify = true
+
+[tasks.nightly.limits]
+memory_mb = 256
+cpu_milli = 500
+
+[tasks.prune]
+server = "s1"
+schedule = "0 4 * * *"
+kind = "exec"
+service = "api"
+command = "cleanup"
+"#,
+  )
+  .unwrap();
+  let fleet = load(file.path()).unwrap();
+  assert_eq!(fleet.tasks.len(), 2);
+  let text = to_toml(&fleet, false).unwrap();
+  let back: Fleet = toml::from_str(&text).unwrap();
+  assert_eq!(back, fleet);
+
+  let partial = only_services(fleet, &["api".into()]).unwrap();
+  assert!(partial.tasks.contains_key("prune"));
+  assert!(!partial.tasks.contains_key("nightly"));
+
+  let ok = validate(file.path());
+  assert_eq!(ok["ok"], true, "{ok}");
+  assert_eq!(ok["counts"]["tasks"], 2);
+  assert_eq!(
+    ok["referenced_secrets"],
+    serde_json::json!(["API_TOKEN"])
+  );
+
+  std::fs::write(
+    file.path(),
+    r#"
+[servers.s1]
+[tasks.bad_cron]
+server = "s1"
+schedule = "not-cron"
+kind = "host"
+command = "true"
+[tasks.bad_ping]
+server = "s1"
+schedule = ""
+kind = "ping"
+"#,
+  )
+  .unwrap();
+  let bad = validate(file.path());
+  assert_eq!(bad["ok"], false, "{bad}");
+  let errs = bad["errors"].to_string();
+  assert!(
+    errs.contains("5 段 cron") && errs.contains("外部报到任务"),
+    "{errs}"
+  );
 }

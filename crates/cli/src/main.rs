@@ -1619,6 +1619,52 @@ pub enum ServiceCmd {
     #[arg(long)]
     no_wait: bool,
   },
+  /// 下载从本机目录构建的源码包并安全解压到目标目录（或用 `--archive` 保存为 tar.gz）。
+  PullCode {
+    name: String,
+    /// 解压目标目录（默认 `./<服务名>`）。与 `--archive` 互斥。
+    #[arg(long, visible_alias = "dir", conflicts_with = "archive")]
+    to: Option<std::path::PathBuf>,
+    /// 下载指定历史部署记录的代码包（默认当前生效版本）。
+    #[arg(long)]
+    deployment: Option<i64>,
+    /// 直接保存为 tar.gz 文件而不解压。
+    #[arg(long, conflicts_with = "to")]
+    archive: Option<std::path::PathBuf>,
+    /// 目标目录非空或归档文件已存在时允许覆盖。
+    #[arg(long)]
+    force: bool,
+  },
+  /// 查看或配置 Git 推送自动重建 Webhook（不传修改参数为只读查看）。
+  DeployHook {
+    name: String,
+    /// 开启部署钩子（首次开启会生成并一次性返回完整触发地址）。
+    #[arg(
+      long,
+      visible_alias = "enable",
+      conflicts_with_all = ["off", "rm"]
+    )]
+    on: bool,
+    /// 暂停部署钩子（保留口令和配置）。
+    #[arg(
+      long,
+      visible_alias = "disable",
+      conflicts_with_all = ["on", "rm"]
+    )]
+    off: bool,
+    /// 轮换触发口令并一次性返回新地址（旧地址立即失效）。
+    #[arg(long, conflicts_with = "rm")]
+    rotate: bool,
+    /// 绑定 Wharf 密钥库中的签名校验密钥名（支持 GitHub/Gitea/GitLab）。
+    #[arg(long, conflicts_with_all = ["unset_secret", "rm"])]
+    secret: Option<String>,
+    /// 取消签名校验密钥绑定。
+    #[arg(long, conflicts_with_all = ["secret", "rm"])]
+    unset_secret: bool,
+    /// 删除部署钩子。
+    #[arg(long)]
+    rm: bool,
+  },
   /// 把外部目录和命名卷复制到 Wharf 管理的数据目录。
   AdoptData {
     name: String,

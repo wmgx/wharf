@@ -286,6 +286,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "service update-ignore"
       | "service file"
       | "service deploy"
+      | "service deploy-hook"
       | "server note"
       | "server set"
       | "server watch-unit"
@@ -378,7 +379,9 @@ fn effect(
       return ("plan", &["plan", "host", "admin"]);
     }
     "service import" => return ("plan", &["plan", "host"]),
-    "service export-compose" | "service crash-guard" => {
+    "service export-compose"
+    | "service crash-guard"
+    | "service pull-code" => {
       return ("read", &["read"]);
     }
     "service clone" => return ("plan", &["plan"]),
@@ -563,6 +566,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "service crash-guard" => "crash-guard",
     "service repair" => "service-repair",
     "service export-compose" => "service_compose_export",
+    "service pull-code" => "pull_code",
+    "service deploy-hook" => "deploy_hook",
     "var get" | "var list" => "var",
     "var set" | "var rm" => "plan",
     "service limits" => "service_limits",
@@ -1041,6 +1046,8 @@ mod view_meta_tests {
       ("wharf wait cert", "read", "wait"),
       ("wharf ops core status", "read", "core_status"),
       ("wharf inspect schedule", "read", "schedule"),
+      ("wharf service pull-code", "read", "pull_code"),
+      ("wharf service deploy-hook", "apply", "deploy_hook"),
     ] {
       let entry = commands
         .iter()

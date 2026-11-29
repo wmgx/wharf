@@ -1632,6 +1632,9 @@ pub struct Fleet {
   pub routes: Vec<RouteSpec>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub vars: BTreeMap<String, String>,
+  /// 定时任务与脚本快照（口令已脱敏；`plan`/`apply` 不变更任务，仍用 `wharf task` 管理）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub tasks: BTreeMap<String, crate::view::TaskSpec>,
 }
 
 #[derive(

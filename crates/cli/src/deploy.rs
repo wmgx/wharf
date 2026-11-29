@@ -3,18 +3,18 @@
 //! 本机目录先在本机预览（语言、启动命令、默认端口），再打包上传，最后照常生成计划。
 //! JSON 模式把本机探测和计划一起输出。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   build::{self, ResolvedDockerfile},
   spec::{BuildSource, GitSource, Source},
 };
 
 use crate::{
   BuildArgs, BuildOpts,
-  client::{CliError, CliResult, Client},
+  client::{CliError, CliResult, Client, seg},
   pack::PackedTree,
 };
 
@@ -728,6 +728,275 @@ pub(crate) fn parse_compose(
   Ok(value)
 }
 
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct PullCodeResult {
+  pub service: String,
+  pub sha256: String,
+  pub bytes: u64,
+  pub path: String,
+  pub mode: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub deployment: Option<i64>,
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.0);
+  }
+}
+
+fn unique_temp_path(
+  dir: &Path,
+  prefix: &str,
+  suffix: &str,
+) -> CliResult<PathBuf> {
+  let mut bytes = [0u8; 8];
+  getrandom::fill(&mut bytes)
+    .map_err(|_| ApiError::internal("无法生成临时文件名"))?;
+  Ok(dir.join(format!(
+    "{prefix}-{}-{}{suffix}",
+    std::process::id(),
+    hex::encode(bytes),
+  )))
+}
+
+fn check_unpack_target(target: &Path, force: bool) -> CliResult<()> {
+  match std::fs::symlink_metadata(target) {
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(
+      ApiError::invalid(format!(
+        "读取目标路径 {} 失败：{e}",
+        target.display()
+      ))
+      .into(),
+    ),
+    Ok(meta) => {
+      if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(
+          ApiError::invalid(format!(
+            "目标路径 {} 不是目录",
+            target.display()
+          ))
+          .into(),
+        );
+      }
+      if !force {
+        let mut entries = std::fs::read_dir(target).map_err(|e| {
+          ApiError::invalid(format!(
+            "读取目标目录 {} 失败：{e}",
+            target.display()
+          ))
+        })?;
+        if entries.next().is_some() {
+          return Err(
+            ApiError::new(
+              ErrorCode::Conflict,
+              format!("目标目录 {} 非空", target.display()),
+            )
+            .with_hint("改用 --to 指定空目录，或加 --force 覆盖")
+            .into(),
+          );
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+pub(crate) fn unpack_code_archive(
+  archive_path: &Path,
+  target_dir: &Path,
+  force: bool,
+) -> CliResult<()> {
+  check_unpack_target(target_dir, force)?;
+  wharf_pack::validate_archive(archive_path)?;
+  std::fs::create_dir_all(target_dir).map_err(|e| {
+    ApiError::internal(format!(
+      "创建目标目录 {} 失败：{e}",
+      target_dir.display()
+    ))
+  })?;
+  wharf_pack::unpack_validated(archive_path, target_dir)?;
+  Ok(())
+}
+
+pub async fn pull_code(
+  c: &Client,
+  name: &str,
+  to: Option<PathBuf>,
+  deployment: Option<i64>,
+  archive: Option<PathBuf>,
+  force: bool,
+  j: bool,
+) -> CliResult<()> {
+  use std::io::Write as _;
+
+  use sha2::{Digest, Sha256};
+
+  let target_dir = if let Some(archive_path) = &archive {
+    match std::fs::symlink_metadata(archive_path) {
+      Ok(meta) if meta.is_dir() => {
+        return Err(
+          ApiError::invalid(format!(
+            "--archive 路径是目录：{}",
+            archive_path.display()
+          ))
+          .into(),
+        );
+      }
+      Ok(_) if !force => {
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            format!("目标文件已存在：{}", archive_path.display()),
+          )
+          .with_hint("更换 --archive 路径，或加 --force 覆盖")
+          .into(),
+        );
+      }
+      Ok(_) => {}
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => {
+        return Err(
+          ApiError::invalid(format!(
+            "读取目标路径 {} 失败：{e}",
+            archive_path.display()
+          ))
+          .into(),
+        );
+      }
+    }
+    None
+  } else {
+    let dir = to.unwrap_or_else(|| PathBuf::from(name));
+    check_unpack_target(&dir, force)?;
+    Some(dir)
+  };
+
+  let path = match deployment {
+    Some(id) => {
+      format!("/api/services/{}/code?deployment={id}", seg(name))
+    }
+    None => format!("/api/services/{}/code", seg(name)),
+  };
+  let mut resp = c
+    .download_response(&path, std::time::Duration::from_secs(300))
+    .await?;
+  let header_sha = resp
+    .headers()
+    .get("x-wharf-code-sha256")
+    .and_then(|v| v.to_str().ok())
+    .map(str::to_string);
+  let expected_len = resp.content_length();
+
+  let tmp_dir = if let Some(archive_path) = &archive {
+    let parent = archive_path
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+      ApiError::internal(format!(
+        "创建目录 {} 失败：{e}",
+        parent.display()
+      ))
+    })?;
+    parent.to_path_buf()
+  } else {
+    std::env::temp_dir()
+  };
+  let tmp = TempFileGuard(unique_temp_path(
+    &tmp_dir,
+    ".wharf-pull-code",
+    ".tar.gz",
+  )?);
+  let mut file = std::fs::OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .open(&tmp.0)
+    .map_err(|e| {
+      ApiError::internal(format!(
+        "创建临时文件 {} 失败：{e}",
+        tmp.0.display()
+      ))
+    })?;
+  let mut hasher = Sha256::new();
+  let mut received = 0u64;
+  while let Some(chunk) = resp.chunk().await.map_err(|e| {
+    ApiError::internal(format!("下载中断：{}", e.without_url()))
+  })? {
+    hasher.update(&chunk);
+    received += chunk.len() as u64;
+    file
+      .write_all(&chunk)
+      .map_err(|e| ApiError::internal(format!("写入失败：{e}")))?;
+  }
+  file
+    .flush()
+    .map_err(|e| ApiError::internal(format!("刷新写入失败：{e}")))?;
+  drop(file);
+
+  if expected_len.is_some_and(|n| received != n) {
+    return Err(
+      ApiError::internal(
+        "下载不完整：传输中断或远端代码包在下载期间已变化",
+      )
+      .with_hint("重新执行下载命令")
+      .into(),
+    );
+  }
+  let actual_sha = hex::encode(hasher.finalize());
+  if header_sha
+    .as_deref()
+    .is_some_and(|expected| expected != actual_sha)
+  {
+    return Err(
+      ApiError::internal("下载的代码包校验和不匹配")
+        .with_hint("重新执行下载命令")
+        .into(),
+    );
+  }
+
+  let (out_path, mode) = if let Some(archive_path) = archive {
+    std::fs::rename(&tmp.0, &archive_path).map_err(|e| {
+      ApiError::internal(format!(
+        "保存归档文件 {} 失败：{e}",
+        archive_path.display()
+      ))
+    })?;
+    (archive_path, "archive".to_string())
+  } else {
+    let dir = target_dir.expect("unpack mode has target_dir");
+    unpack_code_archive(&tmp.0, &dir, force)?;
+    (dir, "unpacked".to_string())
+  };
+
+  let result = PullCodeResult {
+    service: name.to_string(),
+    sha256: actual_sha,
+    bytes: received,
+    path: out_path.display().to_string(),
+    mode,
+    deployment,
+  };
+  crate::commands::out(j, &result, |r| {
+    let short = &r.sha256[..12.min(r.sha256.len())];
+    if r.mode == "archive" {
+      println!(
+        "已保存代码包到 {}（{} 字节，sha256: {short}）",
+        r.path, r.bytes
+      );
+    } else {
+      println!(
+        "已解压代码到 {}（{} 字节，sha256: {short}）",
+        r.path, r.bytes
+      );
+    }
+  });
+  Ok(())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -912,5 +1181,64 @@ mod tests {
     assert!(b.target.is_none());
     assert!(b.build_args.is_empty());
     assert!(b.build_secrets.is_empty());
+  }
+
+  #[test]
+  fn pull_code_refuses_non_empty_dir_without_force_and_unpacks_safely()
+   {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("app.txt"), "v2").unwrap();
+    std::fs::write(src.join("sub/cfg.toml"), "ok = true\n").unwrap();
+    let packed = wharf_pack::pack(&src).unwrap();
+    let archive = tmp.path().join("code.tar.gz");
+    std::fs::write(&archive, &packed.bytes).unwrap();
+
+    // 非空目标目录且无 --force 时拒绝覆盖。
+    let non_empty = tmp.path().join("existing");
+    std::fs::create_dir_all(&non_empty).unwrap();
+    std::fs::write(non_empty.join("app.txt"), "old").unwrap();
+    let err =
+      unpack_code_archive(&archive, &non_empty, false).unwrap_err();
+    match err {
+      CliError::Api(api) => {
+        assert_eq!(api.code, ErrorCode::Conflict);
+      }
+      other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+      std::fs::read_to_string(non_empty.join("app.txt")).unwrap(),
+      "old"
+    );
+
+    // 带 --force 允许覆盖解包。
+    unpack_code_archive(&archive, &non_empty, true).unwrap();
+    assert_eq!(
+      std::fs::read_to_string(non_empty.join("app.txt")).unwrap(),
+      "v2"
+    );
+    assert_eq!(
+      std::fs::read_to_string(non_empty.join("sub/cfg.toml"))
+        .unwrap(),
+      "ok = true\n"
+    );
+
+    // 全新目录直接创建并安全解包。
+    let fresh = tmp.path().join("fresh");
+    unpack_code_archive(&archive, &fresh, false).unwrap();
+    assert_eq!(
+      std::fs::read_to_string(fresh.join("app.txt")).unwrap(),
+      "v2"
+    );
+
+    // 损坏归档在创建目标目录前即拒绝。
+    let bad_archive = tmp.path().join("bad.tar.gz");
+    std::fs::write(&bad_archive, b"not a gzip archive").unwrap();
+    let bad_target = tmp.path().join("should-not-exist");
+    assert!(
+      unpack_code_archive(&bad_archive, &bad_target, false).is_err()
+    );
+    assert!(!bad_target.exists());
   }
 }

@@ -1764,7 +1764,9 @@ pub struct PendingCheck {
 }
 
 /// 定时任务。名字全局唯一。
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
 pub struct TaskSpec {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub limits: Option<crate::spec::Limits>,
@@ -1813,7 +1815,9 @@ fn yes() -> bool {
   true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskKind {
   /// 在服务的容器里执行命令。
@@ -3159,4 +3163,53 @@ pub struct ScheduleView {
   pub items: Vec<ScheduleItemView>,
   #[serde(default)]
   pub conflicts: Vec<ScheduleConflictView>,
+}
+
+/// Git 推送自动重建 Webhook 状态视图。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeployHookView {
+  pub service: String,
+  pub configured: bool,
+  pub enabled: bool,
+  /// 脱敏触发地址预览，例如 `/deploy-hook/wdh_a1b2…`。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url_preview: Option<String>,
+  /// 完整触发地址，仅在首次启用或轮换口令时一次性返回。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  /// 绑定的签名校验密钥名（Wharf 密钥库）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret: Option<String>,
+  /// 服务当前配置的 Git 分支/标签引用。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub branch: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created_at: Option<DateTime<Utc>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_triggered_at: Option<DateTime<Utc>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_commit: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_run_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_status: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hint: Option<String>,
+}
+
+/// 开启、暂停、轮换或更新 Git 推送自动重建 Webhook。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct DeployHookRequest {
+  #[serde(default)]
+  pub enabled: Option<bool>,
+  #[serde(default)]
+  pub rotate: bool,
+  /// 签名密钥名；空字符串表示取消签名校验，`None` 表示保持原值。
+  #[serde(default)]
+  pub secret: Option<String>,
 }

@@ -43,6 +43,7 @@ struct Rows {
   custom: Vec<(String, String)>,
   overrides: Vec<(String, String)>,
   suppressions: Vec<Suppression>,
+  deploy_hook_secrets: BTreeSet<String>,
 }
 
 pub async fn report(
@@ -76,6 +77,10 @@ pub async fn report(
       let mut stmt = c.prepare("SELECT id, source_rule, source_subject, target_rule, target_subject FROM alert_suppressions").map_err(db::sql_err)?;
       rows.suppressions = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .and_then(Iterator::collect).map_err(db::sql_err)?;
+      rows.deploy_hook_secrets =
+        crate::deploy_hook::all_secret_refs(c)?
+          .into_keys()
+          .collect();
     }
     Ok(rows)
   }).await?;
@@ -422,6 +427,7 @@ fn check_all(
           name,
         )
         .is_empty()
+        && !rows.deploy_hook_secrets.contains(name)
       {
         add(
           "orphan_secret",

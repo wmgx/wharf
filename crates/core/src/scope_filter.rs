@@ -136,6 +136,13 @@ pub fn filter_export(services: &BTreeSet<String>, fleet: &mut Fleet) {
   fleet
     .routes
     .retain(|route| route_spec_in_scope(services, route));
+  fleet.tasks.retain(|_, task| {
+    matches!(
+      &task.how,
+      wharf_api_types::view::TaskKind::Exec { service, .. }
+        if services.contains(service)
+    )
+  });
 }
 
 pub fn filter_secrets(

@@ -834,6 +834,14 @@ pub(crate) async fn make_plan_inner(
   }
   let mut warnings =
     crate::edge::validate_owners(&current, &desired)?;
+  if let Some(fleet) = req.fleet.as_ref().or(req.partial.as_ref())
+    && !fleet.tasks.is_empty()
+  {
+    warnings.push(format!(
+      "意图文件包含 {} 个定时任务（tasks）；plan/apply 不变更定时任务，请使用 wharf task 命令管理",
+      fleet.tasks.len()
+    ));
+  }
   for (name, row) in &mut desired.services {
     if row.spec.host_groups().next().is_none()
       || (!row.host_groups.is_empty()

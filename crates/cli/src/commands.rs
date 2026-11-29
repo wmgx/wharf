@@ -4639,6 +4639,107 @@ async fn service(
         .await?;
       finish_task(c, &r.run_id, !no_wait, j).await
     }
+    ServiceCmd::PullCode {
+      name,
+      to,
+      deployment,
+      archive,
+      force,
+    } => {
+      crate::deploy::pull_code(
+        c, &name, to, deployment, archive, force, j,
+      )
+      .await
+    }
+    ServiceCmd::DeployHook {
+      name,
+      on,
+      off,
+      rotate,
+      secret,
+      unset_secret,
+      rm,
+    } => {
+      let path = format!("/api/services/{}/deploy-hook", seg(&name));
+      if rm {
+        let v: Value = c.delete(&path).await?;
+        out(j, &v, |v| {
+          if v["removed"] == true {
+            println!("已删除服务 {name} 的部署钩子");
+          } else {
+            println!("服务 {name} 未配置部署钩子");
+          }
+        });
+        return Ok(());
+      }
+      let has_edits =
+        on || off || rotate || secret.is_some() || unset_secret;
+      let v: wharf_api_types::view::DeployHookView = if has_edits {
+        let req = wharf_api_types::view::DeployHookRequest {
+          enabled: if on {
+            Some(true)
+          } else if off {
+            Some(false)
+          } else {
+            None
+          },
+          rotate,
+          secret: if unset_secret {
+            Some(String::new())
+          } else {
+            secret
+          },
+        };
+        c.put(&path, &req).await?
+      } else {
+        c.get(&path).await?
+      };
+      out(j, &v, |v| {
+        if !v.configured {
+          println!("服务 {} 尚未配置部署钩子", v.service);
+          if let Some(branch) = &v.branch {
+            println!("当前跟踪引用：{branch}");
+          }
+          println!(
+            "运行 `wharf service deploy-hook {} --on` 启用。",
+            v.service
+          );
+          return;
+        }
+        let state = if v.enabled { "已启用" } else { "已暂停" };
+        println!("服务 {} 部署钩子：{state}", v.service);
+        if let Some(url) = &v.url {
+          println!("Webhook 地址（仅此一次显示，请妥善保存）：");
+          println!("  {url}");
+        } else if let Some(preview) = &v.url_preview {
+          println!("地址预览：{preview}");
+        }
+        if let Some(branch) = &v.branch {
+          println!("匹配分支：{branch}");
+        }
+        match &v.secret {
+          Some(sec) => println!("签名密钥：{sec}"),
+          None => println!("签名密钥：未配置"),
+        }
+        if let Some(at) = &v.last_triggered_at {
+          let status = v.last_status.as_deref().unwrap_or("unknown");
+          println!(
+            "最近触发：{}（状态：{status}）",
+            at.format("%Y-%m-%d %H:%M:%S UTC")
+          );
+        }
+        if let Some(run_id) = &v.last_run_id {
+          println!("最近执行：{run_id}");
+        }
+        if let Some(err) = &v.last_error {
+          println!("最近错误：{err}");
+        }
+        if let Some(hint) = &v.hint {
+          println!("提示：{hint}");
+        }
+      });
+      Ok(())
+    }
   }
 }
 
