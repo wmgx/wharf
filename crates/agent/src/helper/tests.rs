@@ -102,39 +102,46 @@ fn sweep_cleans_stale_labeled_and_legacy_helpers() {
   }
 
   // 旧版本残留的匿名 chroot /host 与 wharf-exposure-* 容器：应清理。
-  let legacy_cases: &[(&str, &str, &str, &[(&str, &str)])] = &[
-    (
+  type LabelPair = (&'static str, &'static str);
+  struct LegacyCase(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [LabelPair],
+  );
+  let legacy_cases = [
+    LegacyCase(
       "bold_thompson",
       "created",
       "chroot /host journalctl -u caddy -n 50",
       &[("wharf.system", "agent")],
     ),
-    (
+    LegacyCase(
       "busy_dhawan",
       "exited",
       "\n{ chroot /host timeout -k 5 20 journalctl",
       &[("wharf.system", "agent"), ("wharf.temp", "1")],
     ),
-    (
+    LegacyCase(
       "wharf-exposure-1764300000",
       "created",
       "ss=$(chroot /host ss -H -tulnp) || exit $?",
       &[("wharf.system", "agent"), ("wharf.temp", "1")],
     ),
-    (
+    LegacyCase(
       "kind_newton",
       "created",
       "\nH=\"chroot /host\"\nfor u in $($H systemctl)",
       &[("wharf.system", "agent")],
     ),
-    (
+    LegacyCase(
       "eager_curie",
       "created",
       "\ngrep '^PRETTY_NAME=' /host/etc/os-release\nchroot /host apt-get -s upgrade",
       &[("wharf.system", "agent"), ("wharf.temp", "1")],
     ),
   ];
-  for &(name, status, script, labels) in legacy_cases {
+  for LegacyCase(name, status, script, labels) in legacy_cases {
     let c = Fixture::new(name, name, status, old, helper_img)
       .labels(labels)
       .sh(script)
