@@ -221,6 +221,9 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         entry["perms_by_flag"] =
           json!({"--core":["admin"], "--confirm":["confirm"]});
       }
+      "note" => {
+        entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
+      }
       _ => {}
     }
     Some(entry)
@@ -307,6 +310,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "backup set"
       | "task set"
       | "var set"
+      | "note"
   )
 }
 
@@ -415,6 +419,7 @@ fn effect(
   if matches!(
     command,
     "status"
+      | "brief"
       | "top"
       | "report"
       | "whoami"
@@ -503,6 +508,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files mkdir" => "file_mkdir",
     "wait server" | "wait dns" | "wait cert" => "wait",
     "status" => "status",
+    "brief" => "brief",
+    "note" => "global_note",
     "plan" | "plan show" => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -582,7 +589,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
         .skip(1)
         .collect();
       let path = command_paths::business_path(&path);
-      if matches!(path, ["var", ..])
+      if matches!(path, ["var", ..] | ["note"])
         && me["services"]
           .as_array()
           .is_some_and(|scope| !scope.is_empty())
@@ -872,6 +879,51 @@ mod tests {
     }
     assert!(names.contains(&"wharf wait service"));
     assert!(!names.iter().any(|n| n.ends_with(" help")));
+  }
+
+  #[test]
+  fn brief_and_note_report_metadata_and_respect_scope() {
+    use serde_json::json;
+
+    let all = super::commands(&[]);
+    let entries = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      entries.iter().find(|e| e["command"] == name).unwrap()
+    };
+    let brief = find("wharf brief");
+    assert_eq!(brief["effect"], "read");
+    assert_eq!(brief["perms"], json!(["read"]));
+    assert_eq!(brief["returns"], "brief");
+
+    let note = find("wharf note");
+    assert_eq!(note["effect"], "direct");
+    assert_eq!(note["perms"], json!(["apply"]));
+    assert_eq!(note["read_when_no_args"], true);
+    assert_eq!(note["dry_run"], true);
+    assert_eq!(note["returns"], "global_note");
+    assert_eq!(note["perms_by_flag"]["--dry-run"], json!(["read"]));
+
+    let scoped = super::usable(
+      &[],
+      &json!({"perms": ["read", "apply"], "services": ["app"]}),
+    );
+    let scoped_cmds = scoped["commands"].as_array().unwrap();
+    assert!(
+      scoped_cmds.iter().any(|c| c["command"] == "wharf brief")
+    );
+    assert!(
+      !scoped_cmds.iter().any(|c| c["command"] == "wharf note")
+    );
+
+    let readonly =
+      super::usable(&[], &json!({"perms": ["read"], "services": []}));
+    let ro_note = readonly["commands"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|c| c["command"] == "wharf note")
+      .unwrap();
+    assert_eq!(ro_note["usable_mode"], "read_only");
   }
 }
 

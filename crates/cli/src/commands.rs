@@ -388,6 +388,8 @@ async fn dispatch_command(
       });
       Ok(())
     }
+    Command::Brief(args) => crate::brief::run(c, args, j).await,
+    Command::Note(args) => crate::note::run_global(c, args, j).await,
     Command::Deploy {
       dir,
       name,

@@ -231,6 +231,11 @@ pub fn router(state: Arc<AppState>) -> Router {
       ),
     )
     .route("/api/status", get(status))
+    .route("/api/brief", get(crate::brief::show))
+    .route(
+      "/api/note",
+      get(crate::notes::global_get).put(crate::notes::global_put),
+    )
     .route("/api/home/favicon", get(crate::favicon::get))
     .route("/api/version", get(crate::agent_upgrade::version))
     .route("/api/version/check", post(crate::agent_upgrade::check))
@@ -3117,6 +3122,11 @@ async fn make_plan(
   ));
   let mut plan = planned.plan;
   crate::dependent_confirm::project(
+    &mut plan,
+    auth.services.as_ref(),
+    &visible_routes,
+  );
+  crate::brief::project_plan_notes(
     &mut plan,
     auth.services.as_ref(),
     &visible_routes,

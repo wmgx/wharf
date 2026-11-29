@@ -132,9 +132,10 @@ pub fn check_service_scope(
       [
         "",
         "api",
-        "status" | "services" | "routes" | "data" | "alerts"
-        | "doctor" | "report" | "export" | "plans" | "runs"
-        | "secrets" | "tasks" | "refs" | "tree" | "search" | "lint",
+        "status" | "brief" | "services" | "routes" | "data"
+        | "alerts" | "doctor" | "report" | "export" | "plans"
+        | "runs" | "secrets" | "tasks" | "refs" | "tree" | "search"
+        | "lint",
       ]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "data", "cleanup", "policy"]
@@ -618,12 +619,14 @@ mod tests {
       "/api/servers/s1/agent-logs",
       "/api/audit",
       "/api/shell-log",
+      "/api/note",
     ] {
       assert!(
         !check_service_scope(&scope, &Method::GET, path),
         "{path}"
       );
     }
+    assert!(!check_service_scope(&scope, &Method::PUT, "/api/note"));
   }
 
   #[test]
@@ -663,6 +666,7 @@ mod tests {
     let scope = BTreeSet::from(["blog".into()]);
     for path in [
       "/api/status",
+      "/api/brief",
       "/api/services/blog",
       "/api/services/blog/logs",
       "/api/services/blog/files/download",

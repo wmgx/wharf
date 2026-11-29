@@ -22,6 +22,7 @@ mod auto_update;
 mod backup;
 mod backup_move;
 mod baseline;
+mod brief;
 mod build;
 mod bundle;
 mod caddy_validate;

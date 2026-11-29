@@ -19,6 +19,7 @@ pub mod egress;
 pub mod error;
 pub mod external;
 pub mod gateway_http;
+pub mod knowledge;
 pub mod net_probe;
 pub mod plan;
 pub mod references;

@@ -96,6 +96,7 @@ fn plan(
     needs_confirm,
     suggest: vec![],
     note: None,
+    notes: vec![],
   }
 }
 
