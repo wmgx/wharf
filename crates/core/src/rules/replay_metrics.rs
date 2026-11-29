@@ -609,6 +609,9 @@ async fn load_points(
     .await
 }
 
+type Http5xxSample = (Option<f64>, Option<f64>);
+type Http5xxTimeline = BTreeMap<i64, Http5xxSample>;
+
 fn build_eval_series(
   metric: ReplayMetric,
   rows: Vec<PointRow>,
@@ -688,10 +691,8 @@ fn build_eval_series(
       }
     }
     ReplayMetric::Http5xx5m => {
-      let mut by_subj: BTreeMap<
-        String,
-        BTreeMap<i64, (Option<f64>, Option<f64>)>,
-      > = BTreeMap::new();
+      let mut by_subj: BTreeMap<String, Http5xxTimeline> =
+        BTreeMap::new();
       for (subj, name, at, val) in rows {
         let slot =
           by_subj.entry(subj).or_default().entry(at).or_default();
