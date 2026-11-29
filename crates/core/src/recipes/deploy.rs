@@ -190,13 +190,13 @@ pub(crate) async fn run(
   Ok(Json(plan))
 }
 
+type ResolvedParams =
+  (BTreeMap<String, String>, BTreeMap<String, String>);
+
 fn resolve_params(
   spec: &RecipeSpec,
   req: &DeployRecipeRequest,
-) -> Result<
-  (BTreeMap<String, String>, BTreeMap<String, String>),
-  ApiError,
-> {
+) -> Result<ResolvedParams, ApiError> {
   let declared_vars: BTreeSet<&str> =
     spec.vars.iter().map(|v| v.key.as_str()).collect();
   for k in req.vars.keys() {

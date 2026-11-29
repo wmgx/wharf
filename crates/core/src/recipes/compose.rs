@@ -44,12 +44,12 @@ pub(crate) fn validate_recipe_compose(
             "Compose 配方不支持字段 {key}"
           )));
         }
-        "image" => {
-          if !v.as_str().is_some_and(export::check_image_ref) {
-            return Err(ApiError::invalid(
-              "Compose 配方镜像名不合法或包含本地构建镜像",
-            ));
-          }
+        "image"
+          if !v.as_str().is_some_and(export::check_image_ref) =>
+        {
+          return Err(ApiError::invalid(
+            "Compose 配方镜像名不合法或包含本地构建镜像",
+          ));
         }
         "volumes" => {
           let seq = v.as_sequence().ok_or_else(|| {
