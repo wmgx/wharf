@@ -6788,7 +6788,7 @@ async fn backup(
         format!("/api/services/{}/backups/move", seg(&name))
       };
       let body = json!({"from": from, "to": to, "dry_run": dry_run, "abort": abort, "confirm": confirm});
-      let timeout = Duration::from_secs(8 * 60);
+      let timeout = Duration::from_secs(if core { 600 } else { 480 });
       if dry_run {
         let view: wharf_api_types::view::BackupMovePreview =
           c.post_timeout(&path, &body, timeout).await?;

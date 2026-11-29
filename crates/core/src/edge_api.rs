@@ -120,7 +120,7 @@ pub async fn discover(
   let snap = snapshot::load(&s.db).await?;
   edge::account(&snap, &account)?;
   let cached = snap.edge_accounts.get(&account);
-  let mut list = if (q.sync || cached.is_none())
+  if (q.sync || cached.is_none())
     && let Some(write) = s.core_move.background_write("同步边缘账号")
   {
     return tokio::spawn(async move {
@@ -132,9 +132,8 @@ pub async fn discover(
     })
     .await
     .map_err(|_| ApiError::internal("边缘账号同步任务异常结束"))?;
-  } else {
-    cached.cloned().unwrap_or_default()
-  };
+  }
+  let mut list = cached.cloned().unwrap_or_default();
   edge_sync::mark_managed(&snap, &mut list);
   Ok(Json(list))
 }

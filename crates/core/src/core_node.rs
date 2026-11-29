@@ -153,6 +153,9 @@ async fn find_verified(
 ) -> Result<VerifiedCore, ApiError> {
   use futures_util::{StreamExt, stream::FuturesUnordered};
 
+  if cancel.is_cancelled() {
+    return Err(cancelled());
+  }
   let persisted = state.db.call(|c| load_persisted(c)).await?;
   let (mut candidates, legacy) = state.hub.core_probe_servers();
   let mut failures = Vec::new();
@@ -267,6 +270,9 @@ async fn probe_one(
   persist: bool,
   cancel: &CancellationToken,
 ) -> Result<Option<VerifiedCore>, ApiError> {
+  if cancel.is_cancelled() {
+    return Err(cancelled());
+  }
   let Some((conn_id, public_key)) =
     state.hub.core_probe_identity(server)
   else {

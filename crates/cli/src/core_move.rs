@@ -24,7 +24,8 @@ use crate::{
 };
 
 const RPC: Duration = Duration::from_secs(8);
-const PREFLIGHT: Duration = Duration::from_secs(480);
+// 同机校验 150 秒、仓库两次查询各 180 秒、机器检查 40 秒、连通性 20 秒。
+const PREFLIGHT: Duration = Duration::from_secs(630);
 const STATUS: &str = "/api/core/move/status";
 const SETTLED_STATUS: &str = "/api/core/move/status?settled=true";
 const CUTOVER_RPC: Duration = Duration::from_secs(300);
@@ -840,7 +841,7 @@ async fn move_backup(
     .post_timeout(
       path,
       &json!({"from":from, "to":to, "confirm":"backup-move/wharf-core"}),
-      Duration::from_secs(480),
+      Duration::from_secs(600),
     )
     .await?;
   let run = wait_run(c, &result.run_id, j, &[]).await?;

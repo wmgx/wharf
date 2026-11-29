@@ -1186,6 +1186,11 @@ async fn run_repo<T: serde::de::DeserializeOwned>(
   progress: &ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<T, ApiError> {
+  let timeout = if matches!(action, ResticAction::Unlock { .. }) {
+    backup::LIST_TIMEOUT
+  } else {
+    backup::RESTIC_TIMEOUT
+  };
   let mut job = backup::job(
     snap,
     &core.server,
@@ -1212,7 +1217,7 @@ async fn run_repo<T: serde::de::DeserializeOwned>(
         (&core.server, &w.target),
         progress,
       ),
-      backup::RESTIC_TIMEOUT,
+      timeout,
       Some(progress.clone()),
       cancel,
     )

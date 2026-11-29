@@ -84,10 +84,12 @@ pub async fn doctor(
 ) -> ApiResult<DoctorReport> {
   auth.require(Perm::Read)?;
   let scope = q.scope()?;
-  let write = (!matches!(scope, DoctorScope::Server(_)))
+  let all = scope == DoctorScope::All && auth.services.is_none();
+  let scoped =
+    matches!(scope, DoctorScope::Host(_) | DoctorScope::Service(_));
+  let write = (all || scoped)
     .then(|| s.core_move.background_write("GET /api/doctor"))
     .flatten();
-  let all = scope == DoctorScope::All && auth.services.is_none();
   let report = if all {
     let (mut report, vendors) = tokio::try_join!(
       run(&s, &scope, true, None),
@@ -98,11 +100,7 @@ pub async fn doctor(
   } else {
     run(&s, &scope, true, Some(&auth)).await?
   };
-  let scoped =
-    matches!(scope, DoctorScope::Host(_) | DoctorScope::Service(_));
-  let report = if let Some(write) = write
-    && (all || scoped)
-  {
+  let report = if let Some(write) = write {
     tokio::spawn(async move {
       let _write = write;
       if all {

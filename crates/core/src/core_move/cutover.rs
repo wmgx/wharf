@@ -1007,7 +1007,8 @@ pub(super) async fn rollback_inner(
       ));
     }
     if !s.core_move.frozen() {
-      let _writes = s.core_move.writes.write().await;
+      let _draining = s.core_move.start_drain();
+      let _writes = s.core_move.drain_writes().await?;
       let lock = s.locks.acquire(LockSpec::Global, "控制面回退")?;
       p.previously_safe = s.safe_mode.load(Ordering::Acquire);
       let saved = p.clone();

@@ -153,7 +153,6 @@ pub(crate) async fn pull(
   let (send, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
   audit.skip_record();
   tokio::spawn(async move {
-    let _write = write;
     let mut summary = DataSyncSummary::default();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
@@ -176,6 +175,7 @@ pub(crate) async fn pull(
         tx.service, req.subpath, summary.files, summary.bytes, req.sqlite_safe)),
       source: None,
     }).await;
+    drop(write);
     if let Err(e) = result {
       send_pull_error(&send, e).await;
     }

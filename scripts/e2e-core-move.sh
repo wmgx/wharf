@@ -287,6 +287,12 @@ if [[ $scenario == watchdog ]]; then
     inner "$s2" stop -t 0 wharf-core >/dev/null
     [[ $(inner "$s2" inspect -f '{{.State.Running}}' wharf-core) == false ]]
     wait_for 20 old_stopped
+    # 在 CLI 的 600 秒切流预算耗尽前观察 agent 自动恢复旧机。
+    while [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-core) != true ]]; do
+      (( $(date +%s) - $(cat "$fixture/fault-start") < 575 )) || fail "旧机未由看门狗自动恢复"
+      sleep 2
+    done
+    date +%s > "$fixture/watchdog-recovered"
   ) &
   fault=$!
   jobs+=("$fault")
@@ -298,8 +304,8 @@ if [[ $scenario == watchdog ]]; then
   docker exec "$s2" cat "$caddyfile" | cmp -s "$fixture/caddy.before" -
   wait_for 20 both_online
   printf 'ok\n' | wharf secret set WATCHDOG_RECOVERED >/dev/null
-  latency=$(( $(date +%s) - $(cat "$fixture/fault-start") ))
-  (( latency <= 670 )) || fail "看门狗恢复耗时 ${latency} 秒"
+  latency=$(( $(cat "$fixture/watchdog-recovered") - $(cat "$fixture/fault-start") ))
+  (( latency <= 575 )) || fail "看门狗恢复耗时 ${latency} 秒"
   printf '### E6 通过（%s 秒）\n' "$latency" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
   exit 0
 fi
