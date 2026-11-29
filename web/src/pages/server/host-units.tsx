@@ -1,5 +1,5 @@
-import { ConfirmDialog, Panel } from "@/components/kit";
-import { EyeIcon, EyeOffIcon, FileTextIcon, PlayIcon, RefreshCwIcon, RotateCwIcon, SquareIcon } from "lucide-react";
+import { Panel } from "@/components/kit";
+import { EyeIcon, EyeOffIcon, FileTextIcon, RefreshCwIcon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api";
@@ -8,13 +8,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-
-type HostUnitAction = "start" | "stop" | "restart";
-const actionLabels: Record<HostUnitAction, string> = {
-  start: "启动",
-  stop: "停止",
-  restart: "重启",
-};
 
 type HostUnit = {
   unit: string;
@@ -32,7 +25,6 @@ type HostUnit = {
   domains?: string[];
   gateway?: boolean;
   watched: boolean;
-  protected?: boolean;
 };
 
 const mb = (b?: number) => (b ? `${Math.round(b / 2 ** 20)} MB` : undefined);
@@ -44,8 +36,6 @@ export function ServerHostUnits({ server, online }: { server: string; online: bo
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [logs, setLogs] = useState<{ unit: string; text: string | null } | null>(null);
-  const [pending, setPending] = useState<{ unit: string; action: HostUnitAction } | null>(null);
-  const [acting, setActing] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,20 +59,6 @@ export function ServerHostUnits({ server, online }: { server: string; online: bo
       load();
     } catch (e) {
       toast.error("修改失败", { description: (e as Error).message });
-    }
-  };
-  const runAction = async () => {
-    if (!pending) return;
-    setActing(true);
-    try {
-      await api.post(`${base}/${encodeURIComponent(pending.unit)}/action`, { action: pending.action });
-      toast.success(`已${actionLabels[pending.action]} ${pending.unit}`);
-      setPending(null);
-      load();
-    } catch (e) {
-      toast.error(`${actionLabels[pending.action]}失败`, { description: (e as Error).message });
-    } finally {
-      setActing(false);
     }
   };
   const openLogs = async (unit: string) => {
@@ -123,26 +99,8 @@ export function ServerHostUnits({ server, online }: { server: string; online: bo
                 </StatusBadge>
                 {u.gateway && <Badge variant="outline">入口</Badge>}
                 {u.watched && <Badge variant="secondary">已接管</Badge>}
-                {u.protected && <Badge variant="outline">受保护</Badge>}
                 <span className="truncate text-xs text-muted-foreground">{u.description}</span>
                 <span className="ml-auto flex gap-1">
-                  {!u.protected && (u.state === "running" ? (
-                    <>
-                      <Button variant="ghost" size="xs" onClick={() => setPending({ unit: u.unit, action: "restart" })}>
-                        <RotateCwIcon />
-                        重启
-                      </Button>
-                      <Button variant="ghost" size="xs" onClick={() => setPending({ unit: u.unit, action: "stop" })}>
-                        <SquareIcon />
-                        停止
-                      </Button>
-                    </>
-                  ) : (
-                    <Button variant="ghost" size="xs" onClick={() => setPending({ unit: u.unit, action: "start" })}>
-                      <PlayIcon />
-                      启动
-                    </Button>
-                  ))}
                   <Button variant="ghost" size="xs" onClick={() => openLogs(u.unit)}>
                     <FileTextIcon />
                     日志
@@ -185,15 +143,6 @@ export function ServerHostUnits({ server, online }: { server: string; online: bo
           <div className="max-h-[70vh] overflow-auto">{logs?.text === null ? <Skeleton className="h-60" /> : <CodeBlock>{logs?.text ?? ""}</CodeBlock>}</div>
         </DialogContent>
       </Dialog>
-      <ConfirmDialog
-        open={!!pending}
-        title={pending ? `${actionLabels[pending.action]} ${pending.unit}？` : ""}
-        confirmText={pending ? actionLabels[pending.action] : ""}
-        danger={pending?.action === "stop"}
-        busy={acting}
-        onCancel={() => { if (!acting) setPending(null); }}
-        onConfirm={() => { void runAction(); }}
-      />
     </>
   );
 }
