@@ -22,7 +22,7 @@ use wharf_providers::{DnsRecordSpec, DnsRecordType};
 
 use crate::{render::Net, world::World};
 
-pub use handlers::{DiscoverQuery, ListQuery, discover, get, list};
+pub use handlers::{discover, get, list};
 pub use migrate::migrate_zone;
 pub(crate) use plan::plan_items;
 

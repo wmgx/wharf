@@ -569,6 +569,7 @@ async fn scoped_token_isolation_for_dns_api_plan_and_export() {
     ),
   )
   .await
+  .map_err(|e| e.0)
   .unwrap();
   assert!(
     refs
