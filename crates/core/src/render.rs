@@ -4749,28 +4749,31 @@ mod tests {
     let edge =
       crate::snapshot::gateway_render(&world, &net, "edge").unwrap();
     crate::caddy_validate::check_caddyfile(&edge.config).unwrap();
-    let expected_head = concat!(
-      "# 由 Wharf 生成，不要手改。网关：edge\n",
-      "# 手写的站点放到 conf/extra.d/*.caddy\n",
-      "{\n",
-      "\tadmin 127.0.0.1:2019\n",
-      "\tmetrics {\n",
-      "\t\tper_host\n",
-      "\t}\n",
-      "\torder abort first\n",
-      "\torder respond before basic_auth\n",
-      "\torder rate_limit before basic_auth\n",
-      "\torder wharf_sso before basic_auth\n",
-      "\tgrace_period 10s\n",
-      "\tservers {\n",
-      "\t\ttimeouts {\n",
-      "\t\t\tread_header 10s\n",
-      "\t\t\tidle 2m\n",
-      "\t\t}\n",
-      "\t}\n",
-      "}\n",
+    let expected_head = format!(
+      concat!(
+        "# 由 Wharf 生成，不要手改。网关：edge\n",
+        "# 手写的站点放到 conf/extra.d/*.caddy\n",
+        "{{\n",
+        "\tadmin {admin}\n",
+        "\tmetrics {{\n",
+        "\t\tper_host\n",
+        "\t}}\n",
+        "\torder abort first\n",
+        "\torder respond before basic_auth\n",
+        "\torder rate_limit before basic_auth\n",
+        "\torder wharf_sso before basic_auth\n",
+        "\tgrace_period 10s\n",
+        "\tservers {{\n",
+        "\t\ttimeouts {{\n",
+        "\t\t\tread_header 10s\n",
+        "\t\t\tidle 2m\n",
+        "\t\t}}\n",
+        "\t}}\n",
+        "}}\n",
+      ),
+      admin = CADDY_ADMIN,
     );
-    assert!(edge.config.starts_with(expected_head));
+    assert!(edge.config.starts_with(&expected_head));
 
     let sites_part = edge
       .config

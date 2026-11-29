@@ -9073,8 +9073,8 @@ mod tests {
     assert_eq!(b.items[0].reason, "去掉门禁后这个域名对公网开放");
   }
 
-  #[test]
-  fn legacy_agent_warns_on_24_1_route_rules() {
+  #[tokio::test]
+  async fn legacy_agent_warns_on_24_1_route_rules() {
     let mut current = world();
     current.gateways.insert(
       "edge".into(),
