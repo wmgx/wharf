@@ -64,3 +64,17 @@ jobs:
           path: ${{ runner.temp }}
       - run: docker load -i "$RUNNER_TEMP/wharf-images.tar.gz"
       - run: CORE_MOVE_BUILD="${GITHUB_SHA::7}" scripts/e2e-core-move.sh "${{ matrix.scenario }}"
+
+  e2e:
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wharf-images
+          path: ${{ runner.temp }}
+      - run: docker load -i "$RUNNER_TEMP/wharf-images.tar.gz"
+      - run: CORE_IMAGE=wharf-core:move-test AGENT_IMAGE=wharf-agent:move-test scripts/e2e.sh
