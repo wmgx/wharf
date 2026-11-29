@@ -262,7 +262,7 @@ pub async fn global_get(
 ) -> ApiResult<GlobalNoteView> {
   auth.require(Perm::Read)?;
   require_unscoped_note(&auth)?;
-  let (raw, updated_at) = s.db.call(load_global_note).await?;
+  let (raw, updated_at) = s.db.call(|c| load_global_note(c)).await?;
   Ok(Json(format_global_note(raw, updated_at, auth.human)))
 }
 
