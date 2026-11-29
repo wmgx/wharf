@@ -136,7 +136,7 @@ async fn build_in(
   let secret_values = secret_redaction_values(&job.build_secrets);
   let build_ctx = redacted_ctx(ctx, &secret_values);
   let proxy = usable_proxy(job.pull.git_proxy.as_deref(), ctx).await;
-  let (args, envs) = build_docker_spec(
+  let DockerBuildSpec { args, envs } = build_docker_spec(
     job,
     &dockerfile,
     &context,
@@ -277,6 +277,11 @@ fn redacted_ctx(ctx: &Ctx, values: &[String]) -> Ctx {
   out
 }
 
+struct DockerBuildSpec {
+  args: Vec<String>,
+  envs: Vec<(String, String)>,
+}
+
 fn build_docker_spec(
   job: &BuildJob,
   dockerfile: &Path,
@@ -284,7 +289,7 @@ fn build_docker_spec(
   commit: Option<&str>,
   secret_mounts: &[(String, PathBuf)],
   proxy: Option<&str>,
-) -> Result<(Vec<String>, Vec<(String, String)>), ApiError> {
+) -> Result<DockerBuildSpec, ApiError> {
   let mut args = vec![
     "build".to_string(),
     "--progress".into(),
@@ -366,7 +371,7 @@ fn build_docker_spec(
     }
   }
   args.push(context.to_string_lossy().to_string());
-  Ok((args, envs))
+  Ok(DockerBuildSpec { args, envs })
 }
 
 /// 把代码取到 `<work>/src`：下载控制面上的代码包，或在容器里 git clone。
@@ -1428,7 +1433,7 @@ mod build_v2_tests {
         registry_proxy: None,
       },
     };
-    let (args, envs) = build_docker_spec(
+    let DockerBuildSpec { args, envs } = build_docker_spec(
       &job,
       &work.path().join("Dockerfile.wharf"),
       &work.path().join("src"),
