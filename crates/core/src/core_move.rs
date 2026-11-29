@@ -161,6 +161,16 @@ impl CoreMove {
     self.enter_write(|| name.to_owned())
   }
 
+  pub(crate) fn active_write_names(&self) -> Vec<String> {
+    self
+      .active_writes
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .values()
+      .cloned()
+      .collect()
+  }
+
   fn enter_write(
     &self,
     label: impl FnOnce() -> String,

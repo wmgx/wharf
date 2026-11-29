@@ -97,5 +97,5 @@ wharf ops core logs --since 1h --errors --json
 - 服务文件、环境变量、监控、纳管和高级部署查 `wharf commands service`，可缩到 `service files`、`service env`；任务和产物查 `wharf commands ops task`。
 - 证书、Caddy、防护（`route guard`）、请求响应头（`route headers`）、按域名错误页（`route error-page`）、临时停用（`route disable`/`enable`）和门禁查 `wharf commands route`；组网、连接和 OIDC 查 `wharf commands network`，如 `wharf schema network sso oidc`。
 - 备份、迁移和清理查 `wharf commands data`。用 `wharf schema data backup restore` 查恢复参数，用 `wharf data backup list app --json` 和 `wharf data backup diff app --snapshot <快照ID> --json` 核对快照和影响。恢复命令在确认参数满足后会立即停服务并恢复数据。恢复或删除数据前先向用户取得确认。导入、导出和意图校验查 `wharf commands plan`。
-- 通知、令牌和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops token`、`ops core`。
-- 资源曲线、审计、引用和拓扑查 `wharf commands inspect`。用 `wharf config list` 或 `wharf config get <键>` 核对当前配置。`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置。专用模板查 `wharf commands config defaults`。
+- 通知、令牌和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops token`、`ops core`（控制面健康与存储状态查 `ops core status`）。
+- 资源曲线、日程表（`inspect schedule`）、审计、引用和拓扑查 `wharf commands inspect`。用 `wharf config list` 或 `wharf config get <键>` 核对当前配置。`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置。专用模板查 `wharf commands config defaults`。

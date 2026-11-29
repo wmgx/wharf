@@ -76,6 +76,10 @@ impl Runs {
   pub(crate) fn is_active(&self, id: &str) -> bool {
     lock(&self.active).contains_key(id)
   }
+
+  pub(crate) fn active_count(&self) -> usize {
+    lock(&self.active).len()
+  }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

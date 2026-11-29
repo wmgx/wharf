@@ -147,6 +147,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/ping/{token}/fail",
       get(crate::ping::fail).post(crate::ping::fail),
     )
+    .route(
+      "/ping/{token}/start",
+      get(crate::ping::start).post(crate::ping::start),
+    )
     .route("/notify/{token}", post(crate::notify_keys::send))
     .route(
       "/hook/{token}",
@@ -164,6 +168,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/skill.md", get(crate::cli_dist::skill))
     .route("/api/core/addresses", get(crate::join::addresses))
     .route("/api/core/safe-mode", get(crate::state::safe_mode))
+    .route("/api/core/status", get(crate::core_status::show))
     .route("/api/core/resume", post(crate::state::resume))
     .route(
       "/api/core/move/plan",
@@ -346,6 +351,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/metrics/images", get(crate::resource_top::images))
     .route("/api/report", get(crate::report::show))
+    .route("/api/schedule", get(crate::schedule::show))
     .route(
       "/api/core-backup/recovery-key",
       post(crate::core_backup::recovery_key),

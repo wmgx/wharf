@@ -77,12 +77,30 @@ pub struct SetArgs {
   use_egress: bool,
   #[arg(long)]
   no_use_egress: bool,
+  /// 假成功检测：输出必须包含该子串（配合 `--expect-regex` 按正则匹配）。
+  #[arg(long)]
+  expect_output: Option<String>,
+  /// 清除 `--expect-output` 规则（同时关闭正则模式）。
+  #[arg(long, conflicts_with = "expect_output")]
+  clear_expect_output: bool,
+  /// 将 `--expect-output` 视为正则表达式。
+  #[arg(long, conflicts_with_all = ["no_expect_regex", "clear_expect_output"])]
+  expect_regex: bool,
+  /// 将 `--expect-output` 改为普通子串匹配。
+  #[arg(long)]
+  no_expect_regex: bool,
+  /// 假成功检测：输出去空白后为空是否判定失败。
+  #[arg(long)]
+  warn_if_empty: Option<bool>,
+  /// 成功输出相对上次发生变化时是否发送通知。
+  #[arg(long)]
+  notify_on_change: Option<bool>,
 }
 
 impl SetArgs {
   fn edits(
     &self,
-  ) -> [(bool, &'static str, &'static [&'static str]); 26] {
+  ) -> [(bool, &'static str, &'static [&'static str]); 30] {
     [
       (self.schedule.is_some(), "--schedule", &[]),
       (self.use_egress || self.no_use_egress, "--use-egress", &[]),
@@ -150,6 +168,18 @@ impl SetArgs {
         "--artifacts-keep",
         &["脚本", "一次性容器"],
       ),
+      (
+        self.expect_output.is_some() || self.clear_expect_output,
+        "--expect-output/--clear-expect-output",
+        &[],
+      ),
+      (
+        self.expect_regex || self.no_expect_regex,
+        "--expect-regex/--no-expect-regex",
+        &[],
+      ),
+      (self.warn_if_empty.is_some(), "--warn-if-empty", &[]),
+      (self.notify_on_change.is_some(), "--notify-on-change", &[]),
     ]
   }
 
@@ -242,6 +272,25 @@ fn apply_task_set(
   }
   if args.artifacts_keep.is_some() {
     spec.artifacts_keep = args.artifacts_keep;
+  }
+  if let Some(pattern) = &args.expect_output {
+    spec.expect_output = Some(pattern.clone());
+  }
+  if args.clear_expect_output {
+    spec.expect_output = None;
+    spec.expect_regex = false;
+  }
+  if args.expect_regex {
+    spec.expect_regex = true;
+  }
+  if args.no_expect_regex {
+    spec.expect_regex = false;
+  }
+  if let Some(warn) = args.warn_if_empty {
+    spec.warn_if_empty = warn;
+  }
+  if let Some(notify) = args.notify_on_change {
+    spec.notify_on_change = notify;
   }
   let new_command = (!args.command.is_empty())
     .then(|| super::shell_join(&args.command));
@@ -438,5 +487,68 @@ mod tests {
       parse_env(&["B=2".into(), "C=3".into()]).unwrap()
     );
     assert_eq!(hook.as_deref(), Some(""));
+  }
+
+  #[test]
+  fn task_set_updates_and_clears_28_2_detection_flags() {
+    let mut spec: TaskSpec = serde_json::from_value(serde_json::json!({
+      "kind": "host", "command": "echo ok", "server": "s1", "schedule": "0 * * * *"
+    }))
+    .unwrap();
+    let app = crate::command_paths::app();
+    let (cli, _) = crate::command_paths::parse(
+      &app,
+      &[
+        "wharf",
+        "task",
+        "set",
+        "chk",
+        "--expect-output",
+        "OK",
+        "--expect-regex",
+        "--warn-if-empty",
+        "true",
+        "--notify-on-change",
+        "true",
+      ],
+    )
+    .unwrap();
+    let crate::Command::Task(crate::task::TaskCmd::Set(args)) =
+      cli.command
+    else {
+      panic!("未解析到 TaskCmd::Set");
+    };
+    assert!(args.has_edits());
+    apply_task_set(&mut spec, &args).unwrap();
+    assert_eq!(spec.expect_output.as_deref(), Some("OK"));
+    assert!(spec.expect_regex);
+    assert!(spec.warn_if_empty);
+    assert!(spec.notify_on_change);
+
+    let (cli2, _) = crate::command_paths::parse(
+      &app,
+      &[
+        "wharf",
+        "task",
+        "set",
+        "chk",
+        "--clear-expect-output",
+        "--warn-if-empty",
+        "false",
+        "--notify-on-change",
+        "false",
+      ],
+    )
+    .unwrap();
+    let crate::Command::Task(crate::task::TaskCmd::Set(args2)) =
+      cli2.command
+    else {
+      panic!("未解析到 TaskCmd::Set");
+    };
+    apply_task_set(&mut spec, &args2).unwrap();
+    assert_eq!(spec.expect_output, None);
+    assert!(!spec.expect_regex);
+    assert!(!spec.warn_if_empty);
+    assert!(!spec.notify_on_change);
   }
 }

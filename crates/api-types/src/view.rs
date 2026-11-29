@@ -1795,6 +1795,14 @@ pub struct TaskSpec {
   pub artifacts_keep: Option<u32>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub use_egress: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expect_output: Option<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub expect_regex: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub warn_if_empty: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub notify_on_change: bool,
 }
 
 fn default_task_timeout() -> u64 {
@@ -2889,4 +2897,153 @@ pub struct CoreMoveStatus {
   pub transfer_progress: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub warnings: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreProcessStats {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cpu_secs: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rss_bytes: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub open_fds: Option<u64>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreStorageStats {
+  pub db_bytes: u64,
+  pub wal_bytes: u64,
+  pub shm_bytes: u64,
+  pub uploads_bytes: u64,
+  pub snapshots_bytes: u64,
+  pub snapshots_count: usize,
+  pub page_size: u64,
+  pub page_count: u64,
+  pub freelist_count: u64,
+  pub auto_vacuum: String,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CoreConnectionsStats {
+  pub agents_online: usize,
+  pub agents_total: usize,
+  #[serde(default)]
+  pub online_servers: Vec<String>,
+  pub active_runs: usize,
+  #[serde(default)]
+  pub active_locks: Vec<String>,
+  #[serde(default)]
+  pub active_writes: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct DbMaintStatus {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_vacuum_at: Option<i64>,
+  #[serde(default)]
+  pub last_vacuum_freed_pages: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_vacuum_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_quick_check_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_quick_check_ok: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_quick_check_detail: Option<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct DeadmanStatus {
+  pub configured: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target_host: Option<String>,
+  pub interval_mins: u16,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_ping_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_ok: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_status: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreLoopStatus {
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_run_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_ok_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error_at: Option<i64>,
+  pub run_count: u64,
+  pub error_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CoreStatusView {
+  pub version: String,
+  pub pid: u32,
+  pub started_at: DateTime<Utc>,
+  pub uptime_secs: u64,
+  pub safe_mode: bool,
+  pub core_move_frozen: bool,
+  pub process: CoreProcessStats,
+  pub storage: CoreStorageStats,
+  pub connections: CoreConnectionsStats,
+  pub db_maint: DbMaintStatus,
+  pub deadman: DeadmanStatus,
+  #[serde(default)]
+  pub loops: Vec<CoreLoopStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleItemView {
+  pub at: DateTime<Utc>,
+  pub server: String,
+  pub kind: String,
+  pub name: String,
+  pub label: String,
+  pub heavy: bool,
+  #[serde(default)]
+  pub conflict: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleConflictView {
+  pub server: String,
+  pub window_start: DateTime<Utc>,
+  pub window_end: DateTime<Utc>,
+  #[serde(default)]
+  pub items: Vec<String>,
+  pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleView {
+  pub generated_at: DateTime<Utc>,
+  pub window_start: DateTime<Utc>,
+  pub window_end: DateTime<Utc>,
+  pub hours: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub server: Option<String>,
+  #[serde(default)]
+  pub items: Vec<ScheduleItemView>,
+  #[serde(default)]
+  pub conflicts: Vec<ScheduleConflictView>,
 }

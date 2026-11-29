@@ -118,34 +118,44 @@ pub fn spawn(state: Arc<AppState>) {
       if let Some(_write) =
         state.core_move.background_write("运行备份、清理和指标压缩")
       {
+        let mut last_err: Option<String> = None;
         if let Err(e) = cleanups(&state).await {
           tracing::warn!("清理迁移留下的旧数据失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = backups(&state).await {
           tracing::warn!("定时备份失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = crate::metrics::compact(&state).await {
           tracing::warn!("整理打点失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = crate::audit::cleanup(&state).await {
           tracing::warn!("清理操作记录失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = crate::db_snapshot::cleanup(&state).await {
           tracing::warn!("清理本机热快照失败：{}", e.message);
+          last_err = Some(e.message);
         }
         if let Err(e) = crate::run_logs::cleanup(&state).await {
           tracing::warn!("清理执行日志失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = crate::uploads::cleanup(&state).await {
           tracing::warn!("清理代码包失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) = crate::sso_login::cleanup(&state).await {
           tracing::warn!("读取待清理的代登录配置失败：{e}");
+          last_err = Some(e.to_string());
         }
         if let Err(e) =
           crate::gate::revocations::cleanup(&state).await
         {
           tracing::warn!("清理门禁吊销名单失败：{e}");
+          last_err = Some(e.to_string());
         }
         match state
           .db
@@ -156,11 +166,20 @@ pub fn spawn(state: Arc<AppState>) {
         {
           Ok(0) => {}
           Ok(_) => crate::log_redact::refresh(&state.db).await,
-          Err(e) => tracing::warn!("清理过期密钥旧值失败：{e}"),
+          Err(e) => {
+            tracing::warn!("清理过期密钥旧值失败：{e}");
+            last_err = Some(e.to_string());
+          }
         }
         if let Err(e) = crate::key_rotation::cleanup(&state).await {
           tracing::warn!("清理过期通信密钥失败：{e}");
+          last_err = Some(e.to_string());
         }
+        crate::core_status::record_loop(
+          "jobs",
+          last_err.is_none(),
+          last_err,
+        );
       }
       tokio::time::sleep(TICK).await;
     }

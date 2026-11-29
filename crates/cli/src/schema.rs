@@ -219,6 +219,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("audit", schema_for!(view::AuditEntry)),
     ("core_snapshots", schema_for!(view::CoreSnapshotsView)),
     ("core_key", schema_for!(view::CoreKeyView)),
+    ("core_status", schema_for!(view::CoreStatusView)),
+    ("schedule", schema_for!(view::ScheduleView)),
     ("oidc", schema_for!(view::OidcView)),
     ("timeline", schema_for!(view::Timeline)),
   ])

@@ -41,9 +41,20 @@ pub fn spawn(state: Arc<AppState>) {
     loop {
       if let Some(_write) =
         state.core_move.background_write("检查告警")
-        && let Err(e) = round(&state).await
       {
-        tracing::warn!("告警检查失败：{}", e.message);
+        match round(&state).await {
+          Ok(()) => {
+            crate::core_status::record_loop("alerts", true, None);
+          }
+          Err(e) => {
+            tracing::warn!("告警检查失败：{}", e.message);
+            crate::core_status::record_loop(
+              "alerts",
+              false,
+              Some(e.message),
+            );
+          }
+        }
       }
       tokio::time::sleep(EVERY).await;
     }

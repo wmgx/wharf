@@ -388,6 +388,13 @@ impl Hub {
       .is_some_and(|c| !c.closed.is_cancelled())
   }
 
+  pub fn online_servers(&self) -> Vec<String> {
+    let mut servers: Vec<String> =
+      lock(&self.conns).keys().cloned().collect();
+    servers.sort();
+    servers
+  }
+
   pub fn ssh_login_servers(&self) -> Vec<String> {
     lock(&self.conns)
       .iter()

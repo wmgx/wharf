@@ -173,6 +173,17 @@ impl OpLocks {
       })
   }
 
+  pub(crate) fn active(&self) -> Vec<String> {
+    self
+      .0
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .held
+      .values()
+      .map(|(_, title, _)| title.clone())
+      .collect()
+  }
+
   pub fn acquire(
     &self,
     spec: LockSpec,

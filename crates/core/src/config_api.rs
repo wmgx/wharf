@@ -23,6 +23,7 @@ enum Kind {
   Timezone,
   Defaults,
   Url,
+  DeadmanUrl,
   Email,
   Server,
   Readonly,
@@ -54,6 +55,16 @@ static CONFIG_ITEMS: &[Item] = &[
     "调度及日期解析使用的固定时区",
   ),
   Item("core.heartbeat_url", Kind::Url, "服务心跳报到基地址"),
+  Item(
+    "core.deadman_url",
+    Kind::DeadmanUrl,
+    "控制面外部反向心跳地址",
+  ),
+  Item(
+    "core.deadman_interval_mins",
+    Kind::Number(1, 1440, 5),
+    "控制面外部反向心跳间隔（分钟）",
+  ),
   Item(
     "retention.audit_days",
     Kind::Number(7, 365, 90),
@@ -97,7 +108,7 @@ fn view(
     Kind::Number(_, _, default) => (json!(default), "integer"),
     Kind::Timezone => (json!("Asia/Shanghai"), "timezone"),
     Kind::Defaults => (json!({}), "service_defaults"),
-    Kind::Url => (Value::Null, "url"),
+    Kind::Url | Kind::DeadmanUrl => (Value::Null, "url"),
     Kind::Email => (Value::Null, "email"),
     Kind::Server | Kind::Readonly => (Value::Null, "server"),
   };
@@ -108,6 +119,9 @@ fn view(
       .map_or_else(|_| default_value.clone(), |v| json!(v)),
     (Kind::Defaults, Some(value)) => {
       serde_json::from_str(value).map_err(db::json_err)?
+    }
+    (Kind::DeadmanUrl, Some(value)) => {
+      json!(crate::deadman::mask_url(value))
     }
     (_, Some(value)) => json!(value),
     (_, None) => default_value.clone(),
@@ -216,6 +230,9 @@ pub async fn set(
               .with_hint("使用 http:// 或 https:// 开头的报到基地址")
               .into(),
           );
+        }
+        Kind::DeadmanUrl => {
+          crate::deadman::validate_url(text)?;
         }
         Kind::Email if !crate::oidc::email_ok(text) => {
           return Err(

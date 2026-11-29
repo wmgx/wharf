@@ -428,6 +428,7 @@ fn effect(
       | "brief"
       | "top"
       | "report"
+      | "schedule"
       | "whoami"
       | "doctor"
       | "metrics"
@@ -441,6 +442,7 @@ fn effect(
       | "core addresses"
       | "core key"
       | "core logs"
+      | "core status"
       | "alert digest"
       | "route cert"
       | "route dns-check"
@@ -583,6 +585,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "token list" => "token",
     "token explain" => "token_explain",
     "report" => "report",
+    "schedule" => "schedule",
     "top" => "top",
     "gateway logs" => "access_logs",
     "server probe" => "net_probe",
@@ -592,6 +595,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "audit" => "audit",
     "core snapshot list" => "core_snapshots",
     "core key" => "core_key",
+    "core status" => "core_status",
     "sso oidc" => "oidc",
     "service timeline" => "timeline",
     _ => return None,
@@ -609,10 +613,15 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
         .skip(1)
         .collect();
       let path = command_paths::business_path(&path);
-      if matches!(path, ["var", ..] | ["note"] | ["kb", "hint", ..])
-        && me["services"]
-          .as_array()
-          .is_some_and(|scope| !scope.is_empty())
+      if matches!(
+        path,
+        ["var", ..]
+          | ["note"]
+          | ["kb", "hint", ..]
+          | ["core", "status"]
+      ) && me["services"]
+        .as_array()
+        .is_some_and(|scope| !scope.is_empty())
       {
         return false;
       }
@@ -1023,6 +1032,8 @@ mod view_meta_tests {
       ("wharf service files tail", "read", "file_tail"),
       ("wharf service files rm", "exec", "file_rm"),
       ("wharf wait cert", "read", "wait"),
+      ("wharf ops core status", "read", "core_status"),
+      ("wharf inspect schedule", "read", "schedule"),
     ] {
       let entry = commands
         .iter()

@@ -8,6 +8,7 @@ use crate::Cli;
 pub const MOVES: &[(&str, &str)] = &[
   ("top", "inspect"),
   ("report", "inspect"),
+  ("schedule", "inspect"),
   ("metrics", "inspect"),
   ("audit", "inspect"),
   ("refs", "inspect"),

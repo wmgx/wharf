@@ -41,13 +41,16 @@ mod core_export;
 mod core_move;
 mod core_node;
 mod core_restore;
+mod core_status;
 mod crash_guard;
 mod cron;
 mod data;
 mod data_cleanup;
 mod data_sync_api;
 mod db;
+mod db_maint;
 mod db_snapshot;
+mod deadman;
 mod dependent_confirm;
 mod disk;
 mod disk_forecast;
@@ -128,6 +131,7 @@ mod resource_top;
 mod rollback;
 mod rules;
 mod run_logs;
+mod schedule;
 mod scope_filter;
 mod secret_import;
 mod secret_leak;
@@ -329,6 +333,7 @@ async fn main() -> anyhow::Result<()> {
     safe_mode: (cli.safe_mode || frozen).into(),
     resumed_at: Default::default(),
   });
+  core_status::mark_started();
   if state.is_safe_mode() {
     tracing::warn!(
       "控制面处于安全接管模式，后台自动操作和告警外发已暂停。确认后执行 wharf core resume"
@@ -387,6 +392,8 @@ async fn main() -> anyhow::Result<()> {
   exposure::spawn(state.clone());
   failover::spawn(state.clone());
   tasks::spawn(state.clone());
+  db_maint::spawn(state.clone());
+  deadman::spawn(state.clone());
   views::spawn_live(state.clone());
 
   let shutdown_state = state.clone();

@@ -168,9 +168,17 @@ pub fn spawn(state: Arc<AppState>) {
         match run(&state, &DoctorScope::All, false, None).await {
           Ok(report) => {
             crate::probe::observe(&state, &report).await;
-            remember(report)
+            remember(report);
+            crate::core_status::record_loop("doctor", true, None);
           }
-          Err(e) => tracing::warn!("域名检查失败：{e}"),
+          Err(e) => {
+            tracing::warn!("域名检查失败：{e}");
+            crate::core_status::record_loop(
+              "doctor",
+              false,
+              Some(e.to_string()),
+            );
+          }
         }
       }
       tokio::time::sleep(TICK).await;

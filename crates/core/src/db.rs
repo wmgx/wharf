@@ -739,6 +739,11 @@ impl Db {
     mut conn: Connection,
     key_path: Option<&Path>,
   ) -> anyhow::Result<Self> {
+    let page_count: i64 =
+      conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    if page_count == 0 {
+      conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
