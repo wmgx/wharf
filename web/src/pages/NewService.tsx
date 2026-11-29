@@ -37,6 +37,12 @@ export function NewService({ open, onClose }: { open: boolean; onClose: () => vo
 
 type Kind = "image" | "compose" | "git" | "package";
 
+interface PlacementRec {
+  server: string;
+  eligible: boolean;
+  reason: string;
+}
+
 /** 从仓库地址取服务名：https://github.com/owner/my-app.git → my-app。 */
 function nameFromRepo(repo: string): string {
   const last = repo.trim().replace(/\/+$/, "").split("/").pop() ?? "";
@@ -75,6 +81,7 @@ function Form({ onClose }: { onClose: () => void }) {
   const { status } = useStatus();
   const actions = useActions();
   const { data: accounts } = usePoll<AccountView[]>("/api/accounts", 60000);
+  const { data: recs } = usePoll<PlacementRec[]>("/api/servers/recommend", 60000);
   const [params] = useSearchParams();
   const [draft] = useState(() => (params.get("draft") === "1" ? lastDraft : null));
 
@@ -147,7 +154,19 @@ function Form({ onClose }: { onClose: () => void }) {
         : kind === "package"
           ? toName(pkg?.stem ?? "")
           : name;
-  const chosenServer = server || serverOptions(servers)[0]?.value || "";
+  const recommendedServer = recs?.find((r) => r.eligible)?.server;
+  const serverChoices = serverOptions(servers).map((o) =>
+    o.value === recommendedServer
+      ? { ...o, hint: o.hint ? `${o.hint} · 推荐` : "推荐" }
+      : o
+  );
+  const defaultServer =
+    (recommendedServer && serverChoices.some((o) => o.value === recommendedServer)
+      ? recommendedServer
+      : undefined)
+    || serverChoices[0]?.value
+    || "";
+  const chosenServer = server || defaultServer;
   const entry = useEntry(chosenServer);
   const [entryRestored, setEntryRestored] = useState(false);
   if (draft?.entry && !entryRestored && entry.options.some((o) => o.value === draft.entry)) {
@@ -282,7 +301,7 @@ function Form({ onClose }: { onClose: () => void }) {
             />
           </Field>
           <Field label="服务器" htmlFor="server">
-            <Picker id="server" value={chosenServer} options={serverOptions(servers)} onChange={setServer} />
+            <Picker id="server" value={chosenServer} options={serverChoices} onChange={setServer} />
           </Field>
         </div>
 

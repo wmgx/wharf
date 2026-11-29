@@ -11,6 +11,23 @@ pub async fn collect(
   docker: &Docker,
   ctx: &Ctx,
 ) -> Result<ExposureReport, ApiError> {
+  collect_with(docker, false, true, ctx).await
+}
+
+/// 采集本机全量监听端口（含回环与私网），不跑容器风险扫描。
+pub async fn collect_ports(
+  docker: &Docker,
+  ctx: &Ctx,
+) -> Result<Vec<Listen>, ApiError> {
+  Ok(collect_with(docker, true, false, ctx).await?.listens)
+}
+
+async fn collect_with(
+  docker: &Docker,
+  include_loopback: bool,
+  collect_risks: bool,
+  ctx: &Ctx,
+) -> Result<ExposureReport, ApiError> {
   let ctx = Ctx {
     cancel: ctx.cancel.child_token(),
     progress: ctx.progress.clone(),
@@ -20,13 +37,17 @@ pub async fn collect(
     tokio::time::sleep(Duration::from_secs(30)).await;
     cancel.cancel();
   });
-  let result = collect_inner(docker, &ctx).await;
+  let result =
+    collect_inner(docker, include_loopback, collect_risks, &ctx)
+      .await;
   timer.abort();
   result
 }
 
 async fn collect_inner(
   docker: &Docker,
+  include_loopback: bool,
+  collect_risks: bool,
   ctx: &Ctx,
 ) -> Result<ExposureReport, ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
@@ -72,8 +93,15 @@ done"#,
   let (range, cgroups) =
     rest.split_once("@cgroups\n").unwrap_or(("", ""));
   let range = ephemeral_range(range);
-  let mut listens = parse_ss(ss);
+  let mut listens = parse_ss_inner(ss, include_loopback);
   let ss_count = listens.len();
+  for (line, listen) in ss
+    .lines()
+    .filter(|line| !parse_ss_inner(line, include_loopback).is_empty())
+    .zip(&mut listens[..ss_count])
+  {
+    listen.unit = host_unit(line, cgroups);
+  }
   let mut explicit = vec![false; ss_count];
   let ids = docker
     .cmd()
@@ -102,12 +130,15 @@ done"#,
           .map(str::to_string);
       for (line, listen) in ss
         .lines()
-        .filter(|line| !parse_ss(line).is_empty())
+        .filter(|line| {
+          !parse_ss_inner(line, include_loopback).is_empty()
+        })
         .zip(&mut listens[..ss_count])
       {
         if host_container(line, cgroups, &v) {
           listen.container = Some(name.clone());
           listen.project = project.clone();
+          listen.unit = None;
         }
       }
       if let Some(ports) = v["NetworkSettings"]["Ports"].as_object() {
@@ -123,7 +154,7 @@ done"#,
             };
             let addr =
               strip_scope(b["HostIp"].as_str().unwrap_or("0.0.0.0"));
-            if loopback(addr) {
+            if !include_loopback && loopback(addr) {
               continue;
             }
             let mut matched = false;
@@ -137,6 +168,7 @@ done"#,
               {
                 l.container = Some(name.clone());
                 l.project = project.clone();
+                l.unit = None;
                 *explicit |= v["HostConfig"]["PortBindings"]
                   .get(key)
                   .is_some_and(|b| !b.is_null());
@@ -162,13 +194,15 @@ done"#,
           }
         }
       }
-      let risks = risks(&v);
-      if !risks.is_empty() {
-        containers.push(ContainerRisk {
-          name,
-          project,
-          risks,
-        });
+      if collect_risks {
+        let risks = risks(&v);
+        if !risks.is_empty() {
+          containers.push(ContainerRisk {
+            name,
+            project,
+            risks,
+          });
+        }
       }
     }
   }
@@ -258,7 +292,32 @@ fn loopback(addr: &str) -> bool {
     .is_ok_and(|a| a.is_loopback())
 }
 
+fn host_unit(line: &str, cgroups: &str) -> Option<String> {
+  line.split("pid=").skip(1).find_map(|part| {
+    let pid = part
+      .split(|c: char| !c.is_ascii_digit())
+      .next()
+      .unwrap_or("");
+    cgroups.lines().find_map(|row| {
+      let (p, group) = row.split_once(' ')?;
+      if p != pid {
+        return None;
+      }
+      group.split_whitespace().find_map(|g| {
+        g.rsplit('/')
+          .find(|seg| seg.ends_with(".service"))
+          .map(str::to_string)
+      })
+    })
+  })
+}
+
+#[cfg(test)]
 fn parse_ss(text: &str) -> Vec<Listen> {
+  parse_ss_inner(text, false)
+}
+
+fn parse_ss_inner(text: &str, include_loopback: bool) -> Vec<Listen> {
   text
     .lines()
     .filter_map(|line| {
@@ -269,7 +328,7 @@ fn parse_ss(text: &str) -> Vec<Listen> {
       }
       let (addr, port) = cols.get(4)?.rsplit_once(':')?;
       let addr = strip_scope(addr);
-      if loopback(addr) {
+      if !include_loopback && loopback(addr) {
         return None;
       }
       Some(Listen {
@@ -422,4 +481,19 @@ fn sensitive_prefix_scope_strip_and_explicit_udp_kept() {
   ];
   retain_listeners(&mut listens, vec![true, false], (32768, 60999));
   assert_eq!(listens.len(), 1);
+}
+
+#[test]
+fn parse_ss_include_loopback_and_host_unit_extraction() {
+  let raw = "tcp LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=77,fd=3))\ntcp LISTEN 0 128 [::1]:8080 [::]:* users:((\"demo\",pid=88,fd=4))";
+  assert!(parse_ss_inner(raw, false).is_empty());
+  let all = parse_ss_inner(raw, true);
+  assert_eq!(all.len(), 2);
+  assert_eq!(all[0].addr, "127.0.0.1");
+  assert_eq!(all[1].addr, "::1");
+  let cgroups = "77 0::/system.slice/postgresql.service\n88 0::/system.slice/demo.service\n";
+  assert_eq!(
+    host_unit(raw.lines().next().unwrap(), cgroups).as_deref(),
+    Some("postgresql.service")
+  );
 }

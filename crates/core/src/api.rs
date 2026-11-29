@@ -370,6 +370,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::resource_top::suggest_limits),
     )
     .route("/api/metrics/images", get(crate::resource_top::images))
+    .route("/api/capacity", get(crate::capacity::show))
     .route("/api/report", get(crate::report::show))
     .route("/api/schedule", get(crate::schedule::show))
     .route(
@@ -377,6 +378,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::core_backup::recovery_key),
     )
     .route("/api/servers", get(list_servers).post(add_server))
+    .route("/api/servers/recommend", get(crate::capacity::recommend))
     .route(
       "/api/servers/upgrade",
       post(crate::agent_upgrade::upgrade_outdated),
@@ -391,6 +393,22 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/servers/{name}/probe", post(crate::net_probe::probe))
     .route("/api/servers/{name}/prune", post(crate::prune::prune_now))
+    .route(
+      "/api/servers/{name}/prune/preview",
+      get(crate::prune::preview),
+    )
+    .route(
+      "/api/servers/{name}/images",
+      get(crate::server_images::list),
+    )
+    .route(
+      "/api/servers/{name}/images/rm",
+      post(crate::server_images::remove),
+    )
+    .route(
+      "/api/servers/{name}/ports",
+      get(crate::server_ports::show),
+    )
     .route("/api/servers/{name}/note", put(crate::notes::server))
     .route("/api/servers/{name}/disk", get(crate::disk::show))
     .route("/api/servers/{name}/exposure", get(crate::exposure::show))
@@ -413,6 +431,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route(
       "/api/servers/{name}/host-units/{unit}/logs",
       get(crate::host_units::logs),
+    )
+    .route(
+      "/api/servers/{name}/host-units/{unit}/action",
+      post(crate::host_units::action),
     )
     .route(
       "/api/servers/{name}/disk/measure",

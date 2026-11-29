@@ -99,4 +99,6 @@ wharf ops core logs --since 1h --errors --json
 - 证书、Caddy、防护（`route guard`）、请求响应头（`route headers`）、按域名错误页（`route error-page`）、临时停用（`route disable`/`enable`）、临时分享（含密码/限次/续期/一键清理）和门禁查 `wharf commands route`；组网、连接、门禁密钥/临时通行证（`network gate key` / `network gate pass`）和 OIDC 查 `wharf commands network`，如 `wharf schema network sso oidc`。
 - 备份、迁移和清理查 `wharf commands data`。用 `wharf schema data backup restore` 查恢复参数，用 `wharf data backup list app --json` 和 `wharf data backup diff app --snapshot <快照ID> --json` 核对快照和影响。恢复命令在确认参数满足后会立即停服务并恢复数据。恢复或删除数据前先向用户取得确认。导入、导出和意图校验查 `wharf commands plan`（`export` 含脱敏后的定时任务，但 `plan -f` 不修改任务）。
 - 通知、令牌和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops token`、`ops core`（控制面健康与存储状态查 `ops core status`）。
-- 资源曲线、日程表（`inspect schedule`）、审计、引用和拓扑查 `wharf commands inspect`。用 `wharf config list` 或 `wharf config get <键>` 核对当前配置。`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置。专用模板查 `wharf commands config defaults`。
+- 资源曲线、日程表（`inspect schedule`）、审计、引用、拓扑和容量疏散查 `wharf commands inspect`（如 `wharf inspect capacity --evacuate s1 --json`）。新建服务选机用 `wharf server recommend --json`。
+- 宿主机程序启停、精细化清理、单镜像点删与全机监听端口表查 `wharf commands server`（如 `server ports`、`server image ls/rm`、`server prune --dry-run`、`server host-unit`；关键系统服务受保护禁止启停）。
+- 全局配置用 `wharf config list` 或 `wharf config get <键>` 核对；`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置；专用模板查 `wharf commands config defaults`。

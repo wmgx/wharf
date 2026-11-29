@@ -330,6 +330,10 @@ fn direct_interfaces_require_host_and_their_switch() {
       HostCap::HostDocker,
     ),
     (HostTarget::HostUnits { server: "s1" }, HostCap::HostSystem),
+    (
+      HostTarget::HostUnitControl { server: "s1" },
+      HostCap::HostSystem,
+    ),
   ] {
     let open: ServerSettings =
       serde_json::from_value(json!({(cap.field()): true})).unwrap();

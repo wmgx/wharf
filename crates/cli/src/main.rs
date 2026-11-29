@@ -14,6 +14,7 @@ mod backup_extract;
 mod bookmark;
 mod brief;
 mod bundle;
+mod capacity;
 mod catalog;
 mod client;
 mod command_paths;
@@ -235,6 +236,8 @@ pub enum Command {
   Report(report::ReportArgs),
   /// 未来计划日程表（定时任务、备份、自动更新、磁盘扫描和定时重启）及同机冲突检查。
   Schedule(schedule::ScheduleArgs),
+  /// 集群容量余量、整机疏散沙盘推演与新增负载模拟（纯只读）。
+  Capacity(capacity::CapacityArgs),
   /// 部署本机代码目录：打包上传，在服务器上构建并运行。
   /// Python、Node、Go、静态站点自动识别，有 Dockerfile 就用。再次执行就是发布新版本。
   Deploy {
@@ -933,6 +936,12 @@ pub enum ServerCmd {
   HostUnits {
     name: String,
   },
+  /// 查看状态或启停、重启允许操作的宿主机程序（系统关键服务受保护禁止操作）。
+  HostUnit {
+    name: String,
+    #[command(subcommand)]
+    action: server::HostUnitCmd,
+  },
   /// 查看一个宿主机程序的日志。
   HostLogs {
     name: String,
@@ -1169,11 +1178,27 @@ pub enum ServerCmd {
   /// 删除没有容器在用的镜像和构建缓存，腾出磁盘。
   Prune {
     name: String,
+    /// 只读预览可清理对象与预估释放空间，不执行删除。
+    #[arg(long)]
+    dry_run: bool,
+    /// 保留最近 N 天内创建的镜像和构建缓存（0 到 3650）。
+    #[arg(long)]
+    keep_days: Option<u32>,
+    /// 只清理镜像或只清理构建缓存。
+    #[arg(long, value_enum)]
+    only: Option<server::PruneOnly>,
     /// 显式清理超过指定天数的恢复留底，0 表示全部。
     /// 用 wharf data cleanup --kind restore_backup 可单独查看。
     #[arg(long)]
     restore_days: Option<u32>,
   },
+  /// 查看或精准点删单台服务器上的本地镜像。
+  #[command(subcommand)]
+  Image(server::ServerImageCmd),
+  /// 查看宿主机与全容器实时监听端口归属全景表（含回环、内网和公网）。
+  Ports(server::PortsArgs),
+  /// 按容量余量推荐适合新建服务的服务器。
+  Recommend(server::RecommendArgs),
   /// 宿主机信息：系统版本、待装更新、docker 和日志占用。
   Host {
     name: String,
@@ -3003,6 +3028,63 @@ fn share_and_gate_cli_parsing() {
   );
 }
 
+#[test]
+fn host_ops_v1_cli_commands_parse_and_route() {
+  let app = command_paths::app();
+  for words in [
+    &["server", "host-unit", "s1", "status", "app"][..],
+    &["server", "host-unit", "s1", "start", "app.service"],
+    &["server", "host-unit", "s1", "stop", "app.service"],
+    &["server", "host-unit", "s1", "restart", "app.service"],
+    &[
+      "server",
+      "prune",
+      "s1",
+      "--dry-run",
+      "--keep-days",
+      "7",
+      "--only",
+      "images",
+    ],
+    &["server", "prune", "s1", "--only", "build-cache"],
+    &["server", "image", "ls", "s1", "--unused"],
+    &["server", "image", "rm", "s1", "nginx:1.25"],
+    &[
+      "server", "ports", "s1", "--scope", "loopback", "--proto",
+      "tcp", "--port", "5432",
+    ],
+    &[
+      "server",
+      "recommend",
+      "--memory",
+      "512m",
+      "--disk",
+      "2g",
+      "--region",
+      "cn",
+    ],
+    &[
+      "capacity",
+      "--evacuate",
+      "s1",
+      "--add",
+      "512m,2g",
+      "--add",
+      "1g",
+      "--days",
+      "14",
+    ],
+    &["inspect", "capacity", "--evacuate", "s1"],
+  ] {
+    let argv: Vec<_> = std::iter::once("wharf")
+      .chain(words.iter().copied())
+      .collect();
+    assert!(
+      command_paths::parse(&app, &argv).is_ok(),
+      "命令解析失败：{words:?}"
+    );
+  }
+}
 #[cfg(test)]
 mod quiet_arg_tests {
   use clap::CommandFactory;

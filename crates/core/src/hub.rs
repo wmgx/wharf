@@ -94,6 +94,7 @@ struct Conn {
   files_v2: bool,
   extra_logs_v1: bool,
   files_upload_v2: bool,
+  host_ops_v1: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -285,6 +286,15 @@ fn old_network_agent(server: &str) -> ApiError {
     format!("服务器 {server} 的 agent 不支持命名私网"),
   )
   .with_hint("运行 wharf upgrade，升级后重新生成计划")
+}
+
+fn old_host_ops_agent(server: &str) -> ApiError {
+  ApiError::new(
+    ErrorCode::AgentFailed,
+    format!("服务器 {server} 的 agent 版本旧，不支持该宿主机操作"),
+  )
+  .with_hint(format!("先运行 wharf server upgrade {server} 后重试"))
+  .suggest(format!("wharf server upgrade {server}"))
 }
 
 pub(crate) fn offline(server: &str) -> ApiError {
@@ -500,6 +510,21 @@ impl Hub {
             "运行 wharf server upgrade {server} 后重试"
           )),
       );
+    }
+    Ok(conn.conn_id)
+  }
+
+  pub(crate) fn host_ops_v1_conn_id(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.host_ops_v1 {
+      return Err(old_host_ops_agent(server));
     }
     Ok(conn.conn_id)
   }
@@ -1363,6 +1388,16 @@ impl Hub {
           )),
       );
     }
+    if matches!(
+      &op,
+      AgentOp::HostUnitAction { .. }
+        | AgentOp::PruneV2(_)
+        | AgentOp::RemoveImage { .. }
+        | AgentOp::HostPorts
+    ) && (conn.upgrade_only || !conn.host_ops_v1)
+    {
+      return Err(old_host_ops_agent(server));
+    }
     if matches!(&op, AgentOp::CrashGuard(_))
       && (conn.upgrade_only || !conn.crash_guard)
     {
@@ -1943,6 +1978,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
+    host_ops_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2142,6 +2178,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
+    host_ops_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,

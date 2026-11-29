@@ -792,6 +792,7 @@ async fn dispatch_command(
     Command::Top(args) => crate::top::run(c, args, j).await,
     Command::Report(args) => crate::report::run(c, args, j).await,
     Command::Schedule(args) => crate::schedule::run(c, args, j).await,
+    Command::Capacity(args) => crate::capacity::run(c, args, j).await,
     // 部署和同步的异步状态较大，隔离它们，避免撑大整个命令分发的栈。
     Command::Service(cmd) => Box::pin(service(c, cmd, j)).await,
     Command::Gateway(cmd) => gateway(c, cmd, j).await,
@@ -1593,6 +1594,9 @@ async fn server(
     ServerCmd::HostUnits { name } => {
       crate::server::host_units(c, &name, j).await
     }
+    ServerCmd::HostUnit { name, action } => {
+      crate::server::host_unit(c, &name, action, j).await
+    }
     ServerCmd::HostLogs { name, unit, lines } => {
       crate::server::host_logs(c, &name, &unit, lines, j).await
     }
@@ -2254,14 +2258,30 @@ async fn server(
           .into(),
       ),
     },
-    ServerCmd::Prune { name, restore_days } => {
-      let r: ApplyResponse = c
-        .post(
-          &format!("/api/servers/{}/prune", seg(&name)),
-          &json!({"restore_days": restore_days}),
-        )
-        .await?;
-      finish_task(c, &r.run_id, true, j).await
+    ServerCmd::Prune {
+      name,
+      dry_run,
+      keep_days,
+      only,
+      restore_days,
+    } => {
+      crate::server::prune(
+        c,
+        &name,
+        crate::server::PruneOpts {
+          dry_run,
+          keep_days,
+          only,
+          restore_days,
+        },
+        j,
+      )
+      .await
+    }
+    ServerCmd::Image(cmd) => crate::server::image(c, cmd, j).await,
+    ServerCmd::Ports(args) => crate::server::ports(c, args, j).await,
+    ServerCmd::Recommend(args) => {
+      crate::server::recommend(c, args, j).await
     }
     ServerCmd::Logs { name, logs } => {
       let path = format!("/api/servers/{}/agent-logs", seg(&name));
@@ -4782,17 +4802,31 @@ async fn pick_server(c: &Client) -> CliResult<String> {
         .suggest("wharf server add <name>")
         .into(),
     ),
-    many => Err(
-      ApiError::invalid(format!(
+    many => {
+      let mut err = ApiError::invalid(format!(
         "有多台服务器，请用 --server 指定：{}",
         many
           .iter()
           .map(|s| s.name.as_str())
           .collect::<Vec<_>>()
           .join("、")
-      ))
-      .into(),
-    ),
+      ));
+      if let Ok(recs) = c
+        .get::<Vec<wharf_api_types::host_ops::PlacementRecommendation>>(
+          "/api/servers/recommend",
+        )
+        .await
+        && let Some(best) = recs.into_iter().find(|r| r.eligible)
+      {
+        err = err
+          .with_hint(format!(
+            "建议优先使用 {}（{}）",
+            best.server, best.reason
+          ))
+          .suggest(format!("--server {}", best.server));
+      }
+      Err(err.into())
+    }
   }
 }
 

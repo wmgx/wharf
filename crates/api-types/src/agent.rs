@@ -227,6 +227,8 @@ pub enum AgentMsg {
     /// 支持服务文件普通上传隔离临时名与 `AbortWrite` 清理。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     files_upload_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_ops_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -757,6 +759,19 @@ pub enum AgentOp {
   /// 把宿主机上的目录按 `.gitignore` 打成代码包，用一次性口令上传到控制面，
   /// 结果是 [PackedUpload]。
   HostPack(HostPackJob),
+  /// 启停或重启受允许的非关键宿主机 systemd 服务，结果是 [crate::host_ops::HostUnitActionResult]。
+  HostUnitAction {
+    unit: String,
+    action: crate::host_ops::HostUnitAction,
+  },
+  /// 精细化清理镜像与构建缓存（支持 dry-run、keep-days、only）。
+  PruneV2(crate::host_ops::PruneJob),
+  /// 精准删除未在用的单个本地镜像，结果是 [crate::host_ops::ImageRemoveResult]。
+  RemoveImage {
+    target: String,
+  },
+  /// 采集本机全量监听端口（含回环与私网），结果是 `Vec<Listen>`。
+  HostPorts,
 }
 
 #[derive(

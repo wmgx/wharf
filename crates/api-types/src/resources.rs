@@ -130,6 +130,8 @@ pub struct LocalImage {
   pub image: String,
   pub size: u64,
   pub used_by: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

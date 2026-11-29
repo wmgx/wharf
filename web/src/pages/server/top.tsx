@@ -1,14 +1,16 @@
+import { Trash2Icon } from "lucide-react";
 import { useState } from "react";
-import { usePoll } from "@/api";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { Empty, ErrorNote, SectionTitle } from "@/components/common";
 import { Picker } from "@/components/fields";
-import { Panel } from "@/components/kit";
+import { ConfirmDialog, Panel } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { ServerView } from "@/types";
-import type { ImagesView, UsageRow } from "@/types.gen";
+import type { ImageRow, ImagesView, UsageRow } from "@/types.gen";
 import { size } from "./format";
 
 type Sort = "cpu" | "mem" | "net";
@@ -72,6 +74,22 @@ export function ResourceTop({ servers }: { servers: ServerView[] }) {
 function ImageTop() {
   const { data, error, refresh } = usePoll<ImagesView>("/api/metrics/images", 60000);
   const { prune } = useActions();
+  const [removing, setRemoving] = useState<ImageRow | null>(null);
+  const [busy, setBusy] = useState(false);
+  const removeImage = async () => {
+    if (!removing) return;
+    setBusy(true);
+    try {
+      await api.post(`/api/servers/${encodeURIComponent(removing.server)}/images/rm`, { image: removing.image });
+      toast.success(`已删除 ${removing.server} 上的 ${removing.image}`);
+      setRemoving(null);
+      refresh();
+    } catch (e) {
+      toast.error("删除失败", { description: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
   return <>
     <SectionTitle action={<Button variant="ghost" size="sm" onClick={refresh}>刷新</Button>}>镜像</SectionTitle>
     {error && <ErrorNote error={error} />}
@@ -92,15 +110,32 @@ function ImageTop() {
             <TableHead>机器</TableHead>
             <TableHead className="text-right">体积</TableHead>
             <TableHead>在用容器</TableHead>
+            <TableHead className="w-16" />
           </TableRow></TableHeader>
           <TableBody>{data.rows.map((r) => <TableRow key={`${r.server}/${r.id}/${r.image}`}>
             <TableCell className="font-medium">{r.image}</TableCell>
             <TableCell>{r.server}</TableCell>
             <TableCell className={numberCell}>{size(r.size)}</TableCell>
             <TableCell>{r.used_by.length ? r.used_by.join("、") : "未用"}</TableCell>
+            <TableCell className="text-right">
+              {!r.used_by.length && (
+                <Button variant="ghost" size="xs" onClick={() => setRemoving(r)}>
+                  <Trash2Icon />
+                  删除
+                </Button>
+              )}
+            </TableCell>
           </TableRow>)}</TableBody>
         </Table>
       </Panel>
     )}
+    <ConfirmDialog
+      open={!!removing}
+      title={removing ? `删除 ${removing.server} 上的 ${removing.image}？` : ""}
+      confirmText="删除"
+      busy={busy}
+      onCancel={() => { if (!busy) setRemoving(null); }}
+      onConfirm={() => { void removeImage(); }}
+    />
   </>;
 }

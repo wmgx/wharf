@@ -1306,6 +1306,8 @@ pub struct Listen {
   pub process: String,
   pub container: Option<String>,
   pub project: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub unit: Option<String>,
 }
 
 #[derive(
