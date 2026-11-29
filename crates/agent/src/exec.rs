@@ -85,6 +85,10 @@ pub fn tail_lines(text: &str, n: usize) -> String {
 
 /// 单个流最多保留的字节数，防止输出把内存撑爆。
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+/// 单行输出上限：防止无换行流把内存撑爆。
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// 子进程退出后排干管道的宽限时间：防止孙进程继承管道永久卡住。
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Stdin(Vec<u8>);
 
@@ -326,7 +330,9 @@ impl Cmd {
     };
     let streams = async {
       tokio::try_join!(read, async {
-        Ok::<_, ApiError>(capture(stderr, None, false).await)
+        Ok::<_, ApiError>(
+          capture(stderr, None, false, ctx.cancel.clone()).await,
+        )
       })
     };
     let result = tokio::select! {
@@ -395,15 +401,18 @@ impl Cmd {
           Some(both)
         }
       };
+    let pipe_stop = CancellationToken::new();
     let stdout = tokio::spawn(capture(
       child.stdout.take(),
       output(self.stream_stdout.then(|| progress.clone()).flatten()),
       self.carriage_progress,
+      pipe_stop.clone(),
     ));
     let stderr = tokio::spawn(capture(
       child.stderr.take(),
       output(progress),
       false,
+      pipe_stop.clone(),
     ));
 
     let mut stalled = false;
@@ -419,6 +428,7 @@ impl Cmd {
       })?,
       None => {
         kill_group(pid, &mut child).await;
+        pipe_stop.cancel();
         stdout.abort();
         stderr.abort();
         return Err(if ctx.cancel.is_cancelled() {
@@ -439,11 +449,53 @@ impl Cmd {
         });
       }
     };
+    let out_abort = stdout.abort_handle();
+    let err_abort = stderr.abort_handle();
+    let join = async move {
+      let (out, err) = tokio::join!(stdout, stderr);
+      (out.unwrap_or_default(), err.unwrap_or_default())
+    };
+    tokio::pin!(join);
+    let (stdout_text, stderr_text) = tokio::select! {
+      res = &mut join => res,
+      _ = ctx.cancel.cancelled() => {
+        kill_group_now(pid);
+        pipe_stop.cancel();
+        let _ = tokio::time::timeout(
+          Duration::from_millis(200),
+          &mut join,
+        )
+        .await;
+        out_abort.abort();
+        err_abort.abort();
+        return Err(cancelled(&what));
+      }
+      _ = tokio::time::sleep(PIPE_DRAIN_TIMEOUT) => {
+        tracing::warn!(
+          "{what} 退出后仍有子进程占用输出管道，已强制清理"
+        );
+        kill_group_now(pid);
+        pipe_stop.cancel();
+        match tokio::time::timeout(
+          Duration::from_millis(500),
+          &mut join,
+        )
+        .await
+        {
+          Ok(res) => res,
+          Err(_) => {
+            out_abort.abort();
+            err_abort.abort();
+            (String::new(), String::new())
+          }
+        }
+      }
+    };
     Ok(Output {
       success: status.success(),
       code: status.code(),
-      stdout: stdout.await.unwrap_or_default(),
-      stderr: stderr.await.unwrap_or_default(),
+      stdout: stdout_text,
+      stderr: stderr_text,
     })
   }
 }
@@ -478,41 +530,74 @@ async fn capture(
   stream: Option<impl AsyncRead + Unpin>,
   progress: Option<Progress>,
   carriage_progress: bool,
+  stop: CancellationToken,
 ) -> String {
-  let Some(stream) = stream else {
+  let Some(mut stream) = stream else {
     return String::new();
   };
-  let mut reader = BufReader::new(stream);
-  let delimiter = if carriage_progress { b'\r' } else { b'\n' };
-  let mut bytes = Vec::new();
+  let mut raw = [0u8; 8192];
+  let mut line_buf = Vec::new();
+  let mut line_truncated = false;
   let mut out = String::new();
-  while let Ok(read) = reader.read_until(delimiter, &mut bytes).await
-  {
-    if read == 0 {
-      break;
+  let mut push_line = |buf: &mut Vec<u8>, truncated: &mut bool| {
+    if !carriage_progress && buf.last() == Some(&b'\r') {
+      buf.pop();
     }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-      break;
+    let mut text = String::from_utf8_lossy(buf).into_owned();
+    if *truncated {
+      text.push_str(" [行过长已截断]");
+    }
+    if let Some(progress) = &progress
+      && !text.trim().is_empty()
+    {
+      progress(text.clone());
+    }
+    if out.len() + text.len() < MAX_CAPTURE {
+      out.push_str(&text);
+      out.push('\n');
+    }
+    buf.clear();
+    *truncated = false;
+  };
+  loop {
+    let n = tokio::select! {
+      biased;
+      _ = stop.cancelled() => break,
+      res = stream.read(&mut raw) => match res {
+        Ok(0) | Err(_) => break,
+        Ok(n) => n,
+      },
     };
-    let text = if carriage_progress {
-      text.strip_suffix('\r').unwrap_or(text)
-    } else if let Some(line) = text.strip_suffix('\n') {
-      line.strip_suffix('\r').unwrap_or(line)
-    } else {
-      text
-    };
-    for line in text.split('\n') {
-      if let Some(progress) = &progress
-        && !line.trim().is_empty()
-      {
-        progress(line.to_string());
+    let mut rest = &raw[..n];
+    while !rest.is_empty() {
+      let delim = if carriage_progress {
+        rest.iter().position(|&b| b == b'\r' || b == b'\n')
+      } else {
+        rest.iter().position(|&b| b == b'\n')
+      };
+      let take = delim.unwrap_or(rest.len());
+      let slice = &rest[..take];
+      if line_buf.len() < MAX_LINE_BYTES {
+        let room = MAX_LINE_BYTES - line_buf.len();
+        if slice.len() <= room {
+          line_buf.extend_from_slice(slice);
+        } else {
+          line_buf.extend_from_slice(&slice[..room]);
+          line_truncated = true;
+        }
+      } else if !slice.is_empty() {
+        line_truncated = true;
       }
-      if out.len() + line.len() < MAX_CAPTURE {
-        out.push_str(line);
-        out.push('\n');
+      if let Some(pos) = delim {
+        push_line(&mut line_buf, &mut line_truncated);
+        rest = &rest[pos + 1..];
+      } else {
+        break;
       }
     }
-    bytes.clear();
+  }
+  if !line_buf.is_empty() || line_truncated {
+    push_line(&mut line_buf, &mut line_truncated);
   }
   out
 }
@@ -548,24 +633,46 @@ async fn bounded_lines(
   }
 }
 
-/// 先 SIGTERM 整个进程组，5 秒后还在就 SIGKILL。
+fn kill_group_now(pid: Option<u32>) {
+  if let Some(pid) = pid {
+    // SAFETY: 向自己创建的进程组发信号。
+    unsafe {
+      libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+  }
+}
+
+/// 先 SIGTERM 整个进程组，5 秒后还在就 SIGKILL；父进程提前退出但组内仍有孙进程时也补发 SIGKILL。
 pub(crate) async fn kill_group(
   pid: Option<u32>,
   child: &mut tokio::process::Child,
 ) {
   if let Some(pid) = pid {
+    let pgid = -(pid as i32);
     // SAFETY: 向自己创建的进程组发信号。
     unsafe {
-      libc::kill(-(pid as i32), libc::SIGTERM);
+      libc::kill(pgid, libc::SIGTERM);
     }
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
       .await
       .is_ok()
     {
+      for _ in 0..8 {
+        // SAFETY: 仅探测自己创建的进程组是否仍有存活成员。
+        if unsafe { libc::kill(pgid, 0) } != 0 {
+          return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+      }
+      // SAFETY: 向进程组残留成员补发 SIGKILL。
+      unsafe {
+        libc::kill(pgid, libc::SIGKILL);
+      }
       return;
     }
+    // SAFETY: 向超时未退出的进程组发 SIGKILL。
     unsafe {
-      libc::kill(-(pid as i32), libc::SIGKILL);
+      libc::kill(pgid, libc::SIGKILL);
     }
   }
   let _ = child.kill().await;
@@ -652,6 +759,114 @@ mod tests {
       .check("测试命令")
       .unwrap_err();
     assert!(err.message.contains("boom"), "{}", err.message);
+  }
+
+  #[tokio::test]
+  async fn capture_truncates_oversized_line_and_drains_following_lines()
+   {
+    let mut input = vec![b'a'; 256 * 1024];
+    input.extend_from_slice(b"\nOK\n");
+    let out = capture(
+      Some(input.as_slice()),
+      None,
+      false,
+      CancellationToken::new(),
+    )
+    .await;
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("[行过长已截断]"));
+    assert!(lines[0].len() < MAX_LINE_BYTES + 64);
+    assert_eq!(lines[1], "OK");
+  }
+
+  #[tokio::test]
+  async fn capture_tolerates_invalid_utf8_without_pipe_deadlock() {
+    let out = Cmd::new("sh")
+      .args([
+        "-c",
+        "printf 'head\\377\\376\\n'; i=0; while [ $i -lt 128 ]; do printf '%01024d\\n' $i; i=$((i+1)); done; echo done",
+      ])
+      .timeout(Duration::from_secs(10))
+      .run(&Ctx::detached())
+      .await
+      .unwrap();
+    assert!(out.success);
+    assert!(out.stdout.contains("head"));
+    assert!(out.stdout.contains("done"));
+  }
+
+  #[tokio::test]
+  async fn grandchild_holding_pipe_does_not_hang_cmd_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("gc.pid");
+    let started = std::time::Instant::now();
+    let out = Cmd::new("sh")
+      .args([
+        "-c".to_string(),
+        format!(
+          "(sleep 30) & echo $! > '{}'; echo parent_done",
+          pidfile.display()
+        ),
+      ])
+      .timeout(Duration::from_secs(10))
+      .run(&Ctx::detached())
+      .await
+      .unwrap();
+    assert!(out.success);
+    assert!(out.stdout.contains("parent_done"));
+    assert!(started.elapsed() < Duration::from_secs(6));
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+      .unwrap()
+      .trim()
+      .parse()
+      .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "grandchild {pid} still alive");
+  }
+
+  #[tokio::test]
+  async fn kill_group_kills_sigterm_ignoring_grandchild_when_parent_exits()
+   {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("gc_term.pid");
+    let ctx = Ctx::detached();
+    let cancel = ctx.cancel.clone();
+    let wait_pid = pidfile.clone();
+    tokio::spawn(async move {
+      for _ in 0..100 {
+        if std::fs::read_to_string(&wait_pid)
+          .is_ok_and(|s| !s.trim().is_empty())
+        {
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+      cancel.cancel();
+    });
+    let err = Cmd::new("sh")
+      .args([
+        "-c".to_string(),
+        format!(
+          "(trap '' TERM; sleep 30) & echo $! > '{}'; sleep 10",
+          pidfile.display()
+        ),
+      ])
+      .timeout(Duration::from_secs(10))
+      .run(&ctx)
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+      .unwrap()
+      .trim()
+      .parse()
+      .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "grandchild {pid} still alive");
   }
 }
 

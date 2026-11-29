@@ -3567,8 +3567,13 @@ async fn service(
       crate::files::list(c, &name, path.as_deref().unwrap_or(""), j)
         .await
     }
-    ServiceCmd::Download { name, path, output } => {
-      crate::files::download(c, &name, &path, output, j).await
+    ServiceCmd::Download {
+      name,
+      path,
+      output,
+      force,
+    } => {
+      crate::files::download(c, &name, &path, output, force, j).await
     }
     ServiceCmd::Upload { name, local, path } => {
       crate::files::upload(c, &name, &local, &path, j).await

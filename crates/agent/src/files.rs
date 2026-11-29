@@ -6,6 +6,7 @@ use std::{
   io::{self, Read, Seek, SeekFrom, Write},
   os::{fd::AsRawFd, unix::fs::MetadataExt},
   path::Path,
+  time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -88,13 +89,8 @@ fn handle_in(
       path,
       upload,
     } => {
-      return crate::data_sync::remove(
-        base,
-        service,
-        path,
-        Some(upload),
-      )
-      .map(|()| Value::Null);
+      return abort_write(base, service, path, upload)
+        .map(|()| Value::Null);
     }
     FilesOp::List { service, path }
     | FilesOp::Read { service, path, .. }
@@ -150,9 +146,21 @@ fn handle_in(
       offset,
       data,
       last,
+      upload,
       ..
     } => {
-      write(&parent, name, &path, offset, &data, last, None)?;
+      write(
+        &parent,
+        name,
+        WriteOpts {
+          path: &path,
+          offset,
+          data: &data,
+          last,
+          upload: upload.as_deref(),
+          data_mode: None,
+        },
+      )?;
       Ok(Value::Null)
     }
     FilesOp::DataWrite {
@@ -168,11 +176,14 @@ fn handle_in(
       write(
         &parent,
         name,
-        &path,
-        offset,
-        &data,
-        last,
-        Some((&upload, mode)),
+        WriteOpts {
+          path: &path,
+          offset,
+          data: &data,
+          last,
+          upload: Some(&upload),
+          data_mode: Some(mode),
+        },
       )?;
       Ok(Value::Null)
     }
@@ -298,27 +309,62 @@ pub(crate) fn upload_name(
     .map_err(|_| ApiError::invalid("路径不对"))
 }
 
+fn abort_write(
+  base: &Path,
+  service: &str,
+  path: &str,
+  upload: &str,
+) -> Result<(), ApiError> {
+  validate_upload_id(upload)?;
+  let segs = parse_rel(path)?;
+  let (name, dirs) = segs
+    .split_last()
+    .ok_or_else(|| ApiError::invalid("路径不对"))?;
+  let root = match DirFd::open_service_root(base, service) {
+    Ok(root) => root,
+    Err(e) if e.code == ErrorCode::NotFound => return Ok(()),
+    Err(e) => return Err(e),
+  };
+  let parent = match walk(root, dirs, path, false) {
+    Ok(parent) => parent,
+    Err(e) if e.code == ErrorCode::NotFound => return Ok(()),
+    Err(e) => return Err(e),
+  };
+  let tmp = upload_name(name, Some(upload))?;
+  match parent.unlink(&tmp) {
+    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+      Err(io_err(Path::new(path))(e))
+    }
+    _ => Ok(()),
+  }
+}
+
+struct WriteOpts<'a> {
+  path: &'a str,
+  offset: u64,
+  data: &'a str,
+  last: bool,
+  upload: Option<&'a str>,
+  data_mode: Option<u32>,
+}
+
 /// 先写临时文件，最后一块写完再原子改名。
 fn write(
   parent: &DirFd,
   name: &CStr,
-  path: &str,
-  offset: u64,
-  data: &str,
-  last: bool,
-  upload: Option<(&str, u32)>,
+  opts: WriteOpts<'_>,
 ) -> Result<(), ApiError> {
   if name.to_bytes().ends_with(UPLOAD_SUFFIX.as_bytes()) {
     return Err(ApiError::invalid("路径不对"));
   }
-  let path = Path::new(path);
+  let path = Path::new(opts.path);
   let err = io_err(path);
   regular_target(parent, name, path)?;
   let bytes = STANDARD
-    .decode(data)
+    .decode(opts.data)
     .map_err(|e| ApiError::invalid(format!("数据不对：{e}")))?;
-  let tmp = upload_name(name, upload.map(|(id, _)| id))?;
-  if offset == 0
+  let tmp = upload_name(name, opts.upload)?;
+  if opts.offset == 0
     && let Err(e) = parent.unlink(&tmp)
     && e.kind() != io::ErrorKind::NotFound
   {
@@ -326,7 +372,7 @@ fn write(
   }
   let flags = libc::O_WRONLY
     | NOFOLLOW
-    | if offset == 0 {
+    | if opts.offset == 0 {
       libc::O_CREAT | libc::O_EXCL
     } else {
       0
@@ -336,13 +382,13 @@ fn write(
   let meta = stat(f.as_raw_fd()).map_err(&err)?;
   if meta.st_mode & libc::S_IFMT != libc::S_IFREG
     || meta.st_nlink != 1
-    || (upload.is_some() && meta.st_size as u64 != offset)
+    || (opts.upload.is_some() && meta.st_size as u64 != opts.offset)
   {
     return Err(ApiError::invalid("临时文件被替换了，请重新上传"));
   }
-  f.seek(SeekFrom::Start(offset)).map_err(&err)?;
+  f.seek(SeekFrom::Start(opts.offset)).map_err(&err)?;
   f.write_all(&bytes).map_err(&err)?;
-  if !last {
+  if !opts.last {
     return Ok(());
   }
   f.sync_all().map_err(&err)?;
@@ -362,10 +408,15 @@ fn write(
     .map_err(&err)?;
   let permissions = previous
     .map(|st| {
-      st.st_mode & if upload.is_some() { 0o777 } else { 0o7777 }
+      st.st_mode
+        & if opts.data_mode.is_some() {
+          0o777
+        } else {
+          0o7777
+        }
     })
     .or_else(|| {
-      upload.map(|(_, mode)| {
+      opts.data_mode.map(|mode| {
         #[allow(clippy::unnecessary_cast)]
         let mode = (mode & 0o777) as libc::mode_t;
         mode
@@ -384,6 +435,52 @@ fn write(
   }
   drop(f);
   parent.rename(&tmp, name).map_err(err)
+}
+
+/// 启动时清理异常退出残留的 `*.wharf-upload` 临时文件（不跟随符号链接）。
+pub fn cleanup_stale_uploads(base: &Path, max_age: Duration) {
+  const MAX_DEPTH: usize = 8;
+  const MAX_ENTRIES: usize = 50_000;
+  let mut visited = 0usize;
+  let mut stack = vec![(base.to_path_buf(), 0usize)];
+  while let Some((dir, depth)) = stack.pop() {
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+    for entry in entries.flatten() {
+      visited += 1;
+      if visited > MAX_ENTRIES {
+        return;
+      }
+      let path = entry.path();
+      let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        continue;
+      };
+      let ft = meta.file_type();
+      if ft.is_symlink() {
+        continue;
+      }
+      if ft.is_dir() {
+        if depth < MAX_DEPTH {
+          stack.push((path, depth + 1));
+        }
+        continue;
+      }
+      if ft.is_file()
+        && entry
+          .file_name()
+          .to_str()
+          .is_some_and(|n| n.ends_with(UPLOAD_SUFFIX))
+        && meta
+          .modified()
+          .ok()
+          .and_then(|t| t.elapsed().ok())
+          .is_some_and(|age| age >= max_age)
+      {
+        let _ = std::fs::remove_file(&path);
+      }
+    }
+  }
 }
 
 #[cfg(test)]
@@ -498,6 +595,7 @@ mod tests {
           offset,
           data: STANDARD.encode(data),
           last,
+          upload: None,
         },
       )
     };
@@ -538,5 +636,55 @@ mod tests {
         .any(|e| e["name"] == "link" && e["link"] == true)
     );
     assert!(list("..").is_err());
+  }
+
+  #[test]
+  fn write_with_upload_id_aborts_and_stale_cleanup_skips_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("srv");
+    let outside = temp.path().join("outside");
+    let app = base.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.wharf-upload"), "do-not-delete")
+      .unwrap();
+    symlink(&outside, app.join("link")).unwrap();
+
+    let id = "0123456789abcdef0123456789abcdef";
+    // 验证带前导斜杠的路径也能正常中止清理。
+    handle_in(
+      &base,
+      FilesOp::Write {
+        service: "app".into(),
+        path: "/data.bin".into(),
+        offset: 0,
+        data: STANDARD.encode(b"part1"),
+        last: false,
+        upload: Some(id.into()),
+      },
+    )
+    .unwrap();
+    let staged = app.join(format!(".wharf-data-{id}.wharf-upload"));
+    assert!(staged.is_file());
+    handle_in(
+      &base,
+      FilesOp::AbortWrite {
+        service: "app".into(),
+        path: "/data.bin".into(),
+        upload: id.into(),
+      },
+    )
+    .unwrap();
+    assert!(!staged.exists());
+
+    // 启动清理应清除遗留临时文件，不碰正常文件与软链目标。
+    let leftover = app.join("old.bin.wharf-upload");
+    let normal = app.join("keep.txt");
+    fs::write(&leftover, "stale").unwrap();
+    fs::write(&normal, "ok").unwrap();
+    cleanup_stale_uploads(&base, Duration::ZERO);
+    assert!(!leftover.exists());
+    assert!(normal.is_file());
+    assert!(outside.join("keep.wharf-upload").is_file());
   }
 }

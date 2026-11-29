@@ -389,6 +389,7 @@ async fn main() -> anyhow::Result<()> {
   tasks::spawn(state.clone());
   views::spawn_live(state.clone());
 
+  let shutdown_state = state.clone();
   let listener = tokio::net::TcpListener::bind(cli.listen)
     .await
     .with_context(|| format!("监听 {}", cli.listen))?;
@@ -402,9 +403,44 @@ async fn main() -> anyhow::Result<()> {
     api::router(state)
       .into_make_service_with_connect_info::<SocketAddr>(),
   )
-  .with_graceful_shutdown(async {
-    let _ = tokio::signal::ctrl_c().await;
-  })
+  .with_graceful_shutdown(shutdown_signal())
   .await?;
+  if let Some(_write) =
+    shutdown_state.core_move.background_write("停机 WAL 落盘")
+  {
+    if let Err(e) = shutdown_state.db.checkpoint_truncate().await {
+      tracing::warn!("停机 WAL 落盘失败：{e}");
+    }
+  } else {
+    tracing::info!("控制面处于搬迁冻结或排空状态，跳过停机 WAL 落盘");
+  }
   Ok(())
+}
+
+async fn shutdown_signal() {
+  #[cfg(unix)]
+  {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+      _ = tokio::signal::ctrl_c() => {
+        tracing::info!("收到 SIGINT，开始优雅退出");
+      }
+      _ = async {
+        match term.as_mut() {
+          Some(sig) => {
+            sig.recv().await;
+          }
+          None => std::future::pending::<()>().await,
+        }
+      } => {
+        tracing::info!("收到 SIGTERM，开始优雅退出");
+      }
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("收到退出信号，开始优雅退出");
+  }
 }

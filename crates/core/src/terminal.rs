@@ -77,12 +77,14 @@ struct ClientMsg {
 pub async fn open(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Path(name): Path<String>,
   Query(q): Query<OpenQuery>,
   ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
   // 能在容器里执行任意命令，和执行全部操作同一权限。
   auth.require(Perm::Exec)?;
+  crate::token_scope::require_service(&auth, &name)?;
   let snap = snapshot::load(&s.db).await?;
   let server = snapshot::service_runtime_server(&snap, &name)
     .ok_or_else(|| service_not_found(&name))?;
@@ -90,6 +92,18 @@ pub async fn open(
     return Err(crate::hub::offline(server).into());
   }
   let server = server.to_string();
+  let label = match q.service.as_deref().filter(|c| !c.is_empty()) {
+    Some(component) => format!("{name}/{component}"),
+    None => name.clone(),
+  };
+  let audit_id = start(
+    &s.db,
+    &auth.name,
+    &server,
+    "service_terminal",
+    Some(&label),
+  )
+  .await?;
   let job = TerminalJob {
     project: name,
     service: q.service,
@@ -98,8 +112,10 @@ pub async fn open(
       rows: q.rows,
     },
   };
-  Ok(ws.on_upgrade(move |socket| {
-    session(s, server, Target::Service(job), socket, None)
+  Ok(ws.on_upgrade(move |socket| async move {
+    let _write = write;
+    session(s, server, Target::Service(job), socket, Some(audit_id))
+      .await;
   }))
 }
 
@@ -326,5 +342,53 @@ fn message(e: &ApiError) -> String {
   match &e.hint {
     Some(h) => format!("{}（{h}）", e.message),
     None => e.message.clone(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn service_terminal_writes_and_finishes_shell_log() {
+    let state = crate::rules::tests::test_state();
+    let _write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
+    let audit_id = start(
+      &state.db,
+      "fixture",
+      "s1",
+      "service_terminal",
+      Some("app/web"),
+    )
+    .await
+    .unwrap();
+    finish(
+      &state.db,
+      audit_id,
+      End {
+        exit_code: Some(0),
+        duration_ms: Some(12),
+        output_bytes: Some(34),
+        error: None,
+      },
+    )
+    .await;
+    let row: (String, Option<String>, Option<i32>) = state
+      .db
+      .call(move |c| {
+        c.query_row(
+          "SELECT kind, command, exit_code FROM shell_log WHERE id = ?1",
+          rusqlite::params![audit_id],
+          |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(crate::db::sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(
+      row,
+      ("service_terminal".into(), Some("app/web".into()), Some(0))
+    );
   }
 }

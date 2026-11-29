@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-  Json,
+  Extension, Json,
   extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,8 @@ pub async fn list(
     },
   )
   .await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
   Ok(Json(
     s.hub
       .call(
@@ -90,10 +92,28 @@ pub async fn list(
         AgentOp::HostListDir { path: q.path },
         LIST_TIMEOUT,
         None,
-        &CancellationToken::new(),
+        &cancel,
       )
       .await?,
   ))
+}
+
+fn validate_pack_path(path: &str) -> Result<String, ApiError> {
+  let p = path.trim();
+  if !p.starts_with('/')
+    || p.split('/').any(|seg| seg == "..")
+    || p.contains(['\n', '\0'])
+  {
+    return Err(ApiError::invalid(format!(
+      "路径要是绝对路径：{path}"
+    )));
+  }
+  if p.split('/').all(|seg| seg.is_empty() || seg == ".") {
+    return Err(ApiError::invalid(
+      "不能打包根目录 /，请指定具体项目目录",
+    ));
+  }
+  Ok(p.to_string())
 }
 
 #[derive(Deserialize)]
@@ -108,6 +128,7 @@ pub struct PackRequest {
 pub async fn pack(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Path(name): Path<String>,
   Json(req): Json<PackRequest>,
 ) -> ApiResult<PackedUpload> {
@@ -121,55 +142,77 @@ pub async fn pack(
     },
   )
   .await?;
+  let path = validate_pack_path(&req.path)?;
+  if let Some(service) = req.service.as_deref() {
+    wharf_api_types::validate_name("service", service)?;
+    let snap = snapshot::load(&s.db).await?;
+    if !snap.world.services.contains_key(service) {
+      return Err(crate::api::service_not_found(service).into());
+    }
+  }
   let audit =
-    start(&s.db, &auth.name, &name, "pack", Some(&req.path)).await?;
+    start(&s.db, &auth.name, &name, "pack", Some(&path)).await?;
   let started = std::time::Instant::now();
   let token = s.downloads.issue_upload();
-  let result: Result<PackedUpload, ApiError> = s
-    .hub
-    .call(
-      &name,
-      AgentOp::HostPack(HostPackJob {
-        path: req.path.clone(),
-        token,
-      }),
-      PACK_TIMEOUT,
-      None,
-      &CancellationToken::new(),
-    )
-    .await;
-  match &result {
-    Ok(p) => {
-      finish(
-        &s.db,
-        audit,
-        End {
-          exit_code: Some(0),
-          duration_ms: Some(started.elapsed().as_millis() as u64),
-          output_bytes: Some(p.size),
-          error: None,
-        },
-      )
-      .await;
-      if let Some(service) = req.service {
-        let origin = serde_json::to_string(&Origin {
-          server: name.clone(),
-          path: req.path.clone(),
-        })
-        .unwrap_or_default();
-        s.db
-          .call(move |c| {
-            db::set_setting(
-              c,
-              &format!("pack.origin.{service}"),
-              Some(&origin),
-            )
-          })
-          .await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let service = req.service;
+  let result: Result<PackedUpload, ApiError> =
+    tokio::spawn(async move {
+      let _write = write;
+      let result: Result<PackedUpload, ApiError> = s
+        .hub
+        .call(
+          &name,
+          AgentOp::HostPack(HostPackJob {
+            path: path.clone(),
+            token,
+            check_exists: true,
+          }),
+          PACK_TIMEOUT,
+          None,
+          &cancel,
+        )
+        .await;
+      match &result {
+        Ok(p) => {
+          finish(
+            &s.db,
+            audit,
+            End {
+              exit_code: Some(0),
+              duration_ms: Some(started.elapsed().as_millis() as u64),
+              output_bytes: Some(p.size),
+              error: None,
+            },
+          )
+          .await;
+          if let Some(service) = service {
+            let snap = snapshot::load(&s.db).await?;
+            if snap.world.services.contains_key(&service) {
+              let origin = serde_json::to_string(&Origin {
+                server: name.clone(),
+                path: path.clone(),
+              })
+              .unwrap_or_default();
+              s.db
+                .call(move |c| {
+                  db::set_setting(
+                    c,
+                    &format!("pack.origin.{service}"),
+                    Some(&origin),
+                  )
+                })
+                .await?;
+            }
+          }
+        }
+        Err(e) => finish(&s.db, audit, End::error(e)).await,
       }
-    }
-    Err(e) => finish(&s.db, audit, End::error(e)).await,
-  }
+      result
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
   Ok(Json(result?))
 }
 
@@ -211,6 +254,8 @@ pub async fn sessions(
     },
   )
   .await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
   Ok(Json(
     s.hub
       .call(
@@ -218,7 +263,7 @@ pub async fn sessions(
         AgentOp::HostSessions,
         SESSION_TIMEOUT,
         None,
-        &CancellationToken::new(),
+        &cancel,
       )
       .await?,
   ))
@@ -228,6 +273,7 @@ pub async fn sessions(
 pub async fn kill_session(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Path((name, session)): Path<(String, String)>,
 ) -> ApiResult<()> {
   check_server(
@@ -243,26 +289,34 @@ pub async fn kill_session(
   let audit =
     start(&s.db, &auth.name, &name, "terminal.kill", Some(&session))
       .await?;
-  let result: Result<(), ApiError> = s
-    .hub
-    .call(
-      &name,
-      AgentOp::HostSessionKill { session },
-      SESSION_TIMEOUT,
-      None,
-      &CancellationToken::new(),
-    )
-    .await;
-  let end = match &result {
-    Ok(()) => End {
-      exit_code: Some(0),
-      duration_ms: None,
-      output_bytes: None,
-      error: None,
-    },
-    Err(e) => End::error(e),
-  };
-  finish(&s.db, audit, end).await;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let result: Result<(), ApiError> = tokio::spawn(async move {
+    let _write = write;
+    let result: Result<(), ApiError> = s
+      .hub
+      .call(
+        &name,
+        AgentOp::HostSessionKill { session },
+        SESSION_TIMEOUT,
+        None,
+        &cancel,
+      )
+      .await;
+    let end = match &result {
+      Ok(()) => End {
+        exit_code: Some(0),
+        duration_ms: None,
+        output_bytes: None,
+        error: None,
+      },
+      Err(e) => End::error(e),
+    };
+    finish(&s.db, audit, end).await;
+    result
+  })
+  .await
+  .map_err(|e| ApiError::internal(e.to_string()))?;
   Ok(Json(result?))
 }
 
@@ -288,6 +342,8 @@ pub async fn rename_session(
     },
   )
   .await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
   Ok(Json(
     s.hub
       .call(
@@ -298,8 +354,167 @@ pub async fn rename_session(
         },
         SESSION_TIMEOUT,
         None,
-        &CancellationToken::new(),
+        &cancel,
       )
       .await?,
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::host_access::tests::auth;
+  use wharf_api_types::{ErrorCode, agent::CoreMsg};
+
+  async fn seed_host_dir_server(state: &AppState) {
+    state
+      .db
+      .call(|c| {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            meta: serde_json::json!({}),
+            spec: serde_json::json!({"host_exec": true}),
+          },
+        )
+      })
+      .await
+      .unwrap();
+  }
+
+  #[tokio::test]
+  async fn pack_rejects_root_and_unknown_service() {
+    let state = crate::rules::tests::test_state();
+    seed_host_dir_server(&state).await;
+    state.hub.mock_agent("s1", false, |_| {
+      panic!("非法参数不应发往 agent");
+    });
+
+    for root_path in ["/", "///", "  /  ", "/.", "/./."] {
+      let write =
+        crate::core_move::WriteAdmitted::for_test(&state.core_move);
+      let err = pack(
+        State(state.clone()),
+        auth([Perm::Host, Perm::Admin], false),
+        Extension(write),
+        Path("s1".into()),
+        Json(PackRequest {
+          path: root_path.into(),
+          service: None,
+        }),
+      )
+      .await
+      .err()
+      .unwrap()
+      .0;
+      assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    let write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
+    let err = pack(
+      State(state.clone()),
+      auth([Perm::Host, Perm::Admin], false),
+      Extension(write),
+      Path("s1".into()),
+      Json(PackRequest {
+        path: "/opt/app".into(),
+        service: Some("ghost".into()),
+      }),
+    )
+    .await
+    .err()
+    .unwrap()
+    .0;
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    let saved = state
+      .db
+      .call(|c| db::setting(c, "pack.origin.ghost"))
+      .await
+      .unwrap();
+    assert!(saved.is_none());
+  }
+
+  #[tokio::test]
+  async fn pack_drop_cancels_agent_and_finishes_shell_log() {
+    let state = crate::rules::tests::test_state();
+    seed_host_dir_server(&state).await;
+    state.hub.mock_agent("s1", false, |_| unreachable!());
+    let mut rx = state.hub.intercept_mock_tx("s1");
+
+    let write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
+    let task = tokio::spawn(pack(
+      State(state.clone()),
+      auth([Perm::Host, Perm::Admin], false),
+      Extension(write),
+      Path("s1".into()),
+      Json(PackRequest {
+        path: "/opt/app".into(),
+        service: None,
+      }),
+    ));
+
+    let req = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+      .await
+      .unwrap();
+    let Some(CoreMsg::Request {
+      id,
+      op: AgentOp::HostPack(job),
+      ..
+    }) = req
+    else {
+      panic!("应收到 HostPack 请求");
+    };
+    assert!(job.check_exists);
+
+    // 模拟客户端断连，丢弃 handler future
+    task.abort();
+    let _ = task.await;
+
+    let cancel_msg =
+      tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap();
+    assert!(
+      matches!(cancel_msg, Some(CoreMsg::Cancel { id: cid }) if cid == id)
+    );
+
+    // 等待后台 spawn 的 finish 完成结算
+    let mut settled = None;
+    for _ in 0..40 {
+      let row: Option<(String, Option<String>)> = state
+        .db
+        .call(|c| {
+          let mut stmt = c
+            .prepare(
+              "SELECT kind, error FROM shell_log WHERE server = 's1'",
+            )
+            .map_err(db::sql_err)?;
+          let mut rows = stmt.query([]).map_err(db::sql_err)?;
+          if let Some(r) = rows.next().map_err(db::sql_err)? {
+            Ok(Some((
+              r.get(0).map_err(db::sql_err)?,
+              r.get(1).map_err(db::sql_err)?,
+            )))
+          } else {
+            Ok(None)
+          }
+        })
+        .await
+        .unwrap();
+      if let Some((kind, Some(err))) = row {
+        settled = Some((kind, err));
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (kind, err) =
+      settled.expect("断连取消后 shell_log 应已结算 error");
+    assert_eq!(kind, "pack");
+    assert!(err.starts_with("Cancelled:"));
+  }
 }

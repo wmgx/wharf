@@ -1,7 +1,7 @@
 //! 定时任务和代登录脚本的容器执行。
 
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, HashMap},
   fs::{self, DirBuilder, OpenOptions},
   io::{Read, Write},
   os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -12,6 +12,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use wharf_api_types::{
   ApiError, ErrorCode,
@@ -59,18 +60,118 @@ static SSO_ACTIVE: LazyLock<Arc<tokio::sync::RwLock<()>>> =
   LazyLock::new(Default::default);
 static SSO_START: tokio::sync::Mutex<()> =
   tokio::sync::Mutex::const_new(());
+static SSO_RUNNER_INFLIGHT: LazyLock<Mutex<HashMap<String, usize>>> =
+  LazyLock::new(Default::default);
+
+struct RunnerGuard {
+  runner: String,
+}
+
+impl RunnerGuard {
+  fn enter(runner: &str) -> Self {
+    let mut map = SSO_RUNNER_INFLIGHT
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    *map.entry(runner.to_string()).or_insert(0) += 1;
+    Self {
+      runner: runner.to_string(),
+    }
+  }
+
+  fn is_sole_inflight(&self) -> bool {
+    let map = SSO_RUNNER_INFLIGHT
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    map.get(&self.runner).copied().unwrap_or(0) <= 1
+  }
+}
+
+impl Drop for RunnerGuard {
+  fn drop(&mut self) {
+    let mut map = SSO_RUNNER_INFLIGHT
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = map.get_mut(&self.runner) {
+      if *n <= 1 {
+        map.remove(&self.runner);
+      } else {
+        *n -= 1;
+      }
+    }
+  }
+}
+
+/// 依赖安装的临时目录：安装成功并替换到 `deps/` 前若中途失败或取消，Drop 自动清理，不破坏旧依赖。
+struct StageDir(Option<PathBuf>);
+
+impl StageDir {
+  fn create(parent: &Path, prefix: &str) -> Result<Self, ApiError> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+      .map_err(|_| ApiError::internal("随机数不可用"))?;
+    let dir =
+      parent.join(format!("{prefix}.{}", hex::encode(random)));
+    fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+    Ok(Self(Some(dir)))
+  }
+
+  fn path(&self) -> &Path {
+    self.0.as_deref().expect("stage dir already taken")
+  }
+
+  fn take(&mut self) -> PathBuf {
+    self.0.take().expect("stage dir already taken")
+  }
+}
+
+impl Drop for StageDir {
+  fn drop(&mut self) {
+    if let Some(dir) = self.0.take() {
+      let _ = fs::remove_dir_all(dir);
+    }
+  }
+}
+
+fn replace_deps_dir(
+  parent: &Path,
+  staged: &mut StageDir,
+  deps_dir: &Path,
+) -> Result<(), ApiError> {
+  let mut random = [0u8; 8];
+  getrandom::fill(&mut random)
+    .map_err(|_| ApiError::internal("随机数不可用"))?;
+  let backup =
+    parent.join(format!("deps.old.{}", hex::encode(random)));
+  let had_old = deps_dir.exists();
+  if had_old {
+    fs::rename(deps_dir, &backup).map_err(io_err(&backup))?;
+  }
+  let next = staged.path();
+  if let Err(e) = fs::rename(next, deps_dir) {
+    if had_old {
+      let _ = fs::rename(&backup, deps_dir);
+    }
+    return Err(io_err(deps_dir)(e));
+  }
+  let _ = staged.take();
+  if had_old {
+    let _ = fs::remove_dir_all(&backup);
+  }
+  Ok(())
+}
 
 pub async fn run(
   docker: &Docker,
   job: &TaskRunJob,
   ctx: &Ctx,
+  shutdown: &CancellationToken,
 ) -> Result<TaskRunResult, ApiError> {
   validate_name("task", &job.name)?;
   if !(1..=MAX_TIMEOUT).contains(&job.timeout_secs) {
     return Err(ApiError::invalid("超时必须在 1 秒到 6 小时之间"));
   }
   if job.out_dir {
-    return run_sso(docker, job, ctx).await;
+    return run_sso(docker, job, ctx, shutdown).await;
   }
   let proxy = job.workload_no_proxy.as_deref();
   if proxy.is_some() {
@@ -111,9 +212,7 @@ pub async fn run(
       let deps_dir = persistent.join("deps");
       let with_deps = has_effective_deps(deps);
       fs::create_dir_all(&data_dir).map_err(io_err(&data_dir))?;
-      if with_deps {
-        fs::create_dir_all(&deps_dir).map_err(io_err(&deps_dir))?;
-      } else {
+      if !with_deps {
         clear_deps(&deps_dir)?;
       }
       let mut vars = env.clone();
@@ -157,7 +256,6 @@ pub async fn run(
       } else {
         image_id
       };
-      let execution_started = Instant::now();
       let mut install_output = String::new();
       if needs_install(
         fs::read_to_string(deps_dir.join(".wharf-hash"))
@@ -167,8 +265,7 @@ pub async fn run(
         image_id,
         deps,
       ) {
-        fs::remove_dir_all(&deps_dir).map_err(io_err(&deps_dir))?;
-        fs::create_dir_all(&deps_dir).map_err(io_err(&deps_dir))?;
+        let mut staged = StageDir::create(&persistent, "deps.new")?;
         write_private(
           &dir.join("requirements.txt"),
           deps.as_bytes(),
@@ -184,7 +281,7 @@ pub async fn run(
             "--name",
             &install_name,
           ])
-          .args(["-v", &format!("{}:/deps", deps_dir.display())])
+          .args(["-v", &format!("{}:/deps", staged.path().display())])
           .args(["-v", &format!("{}:/wharf:ro", dir.display())]);
         cmd = add_resource_limits(cmd, job);
         cmd = match runtime {
@@ -228,7 +325,7 @@ pub async fn run(
             ));
           }
         };
-        let installed = cmd.timeout(timeout).run(ctx).await;
+        let installed = cmd.timeout(DEPS_TIMEOUT).run(ctx).await;
         if installed.is_err() {
           crate::build::remove_container(docker, &install_name).await;
         }
@@ -248,16 +345,11 @@ pub async fn run(
           });
         }
         write_private(
-          &deps_dir.join(".wharf-hash"),
+          &staged.path().join(".wharf-hash"),
           deps_hash(image, image_id, deps).as_bytes(),
         )?;
+        replace_deps_dir(&persistent, &mut staged, &deps_dir)?;
       }
-      let remaining = timeout
-        .checked_sub(execution_started.elapsed())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| {
-          ApiError::new(ErrorCode::Timeout, "安装依赖超时")
-        })?;
       let mut cmd = docker
         .cmd()
         .args(["run", "--rm", "--name", &name])
@@ -307,7 +399,7 @@ pub async fn run(
           runtime_image,
           &format!("/wharf/{file}"),
         ])
-        .timeout(remaining)
+        .timeout(timeout)
         .run(ctx);
       tokio::pin!(run);
       let sampling_ctx = Ctx {
@@ -361,7 +453,8 @@ pub async fn run(
         .await
       } else {
         let marker = timeout_marker()?;
-        let wrapper = wrap_exec_timeout(job.timeout_secs, &marker);
+        let wrapper =
+          wrap_exec_timeout(job.timeout_secs, &marker, None);
         let cmd = docker
           .cmd()
           .args([
@@ -467,6 +560,7 @@ async fn run_sso(
   docker: &Docker,
   job: &TaskRunJob,
   ctx: &Ctx,
+  shutdown: &CancellationToken,
 ) -> Result<TaskRunResult, ApiError> {
   let TaskHow::Script {
     image,
@@ -546,12 +640,13 @@ async fn run_sso(
     deps,
   );
   if needs_deps && !job.wait_for_deps {
-    let (docker, deps, mirrors, ctx, hash, runtime) = (
+    let (docker, deps, mirrors, bg_ctx, hash, runtime) = (
       docker.clone(),
       deps.clone(),
       mirrors.clone(),
       Ctx {
-        cancel: ctx.cancel.clone(),
+        // 脱离本次提前返回的请求取消信号，但随 agent 优雅退出一起取消。
+        cancel: shutdown.child_token(),
         progress: None,
       },
       deps_hash(image, &image_id, deps),
@@ -561,11 +656,15 @@ async fn run_sso(
       let (_active, _lock) = (active, lock);
       if let Err(error) = install_sso_deps(
         &docker, &runner, &dir, &mount, runtime, &hash, &deps,
-        &mirrors, &ctx,
+        &mirrors, &bg_ctx,
       )
       .await
       {
-        tracing::warn!(code = ?error.code, "后台安装代登录依赖失败");
+        tracing::warn!(
+          code = ?error.code,
+          detail = %error.message,
+          "后台安装代登录依赖失败"
+        );
       }
     });
     return Err(installing());
@@ -613,16 +712,21 @@ async fn run_sso(
     file.into()
   };
   let marker = timeout_marker()?;
+  let pgid_host = work.0.join("pgid");
+  let pgid_container = format!("{mount}/{work_name}/pgid");
   let args = sso_exec_args(
     &runner,
     &env_file,
     &mount,
     timeout,
     &marker,
+    Some(&pgid_container),
     [entry, &script_path],
   );
-  let output =
-    sso_exec(docker, args, &runner, timeout, &marker, ctx).await;
+  let output = sso_exec(
+    docker, args, &runner, timeout, &marker, &pgid_host, ctx,
+  )
+  .await;
   let hidden: Vec<String> = env
     .values()
     .filter(|value| !value.is_empty())
@@ -740,16 +844,45 @@ fn timeout_marker() -> Result<String, ApiError> {
   Ok(format!("__WHARF_TO_{}__", hex::encode(bytes)))
 }
 
-fn wrap_exec_timeout(seconds: u64, marker: &str) -> String {
-  format!(
-    r#"if command -v timeout >/dev/null 2>&1; then
+fn wrap_exec_timeout(
+  seconds: u64,
+  marker: &str,
+  pgid_file: Option<&str>,
+) -> String {
+  let inner_body = match pgid_file {
+    Some(pgid) => format!(
+      r#"printf '%s\n' "$$" > '{pgid}'
+if command -v timeout >/dev/null 2>&1; then
+  timeout -s KILL {seconds} sh -c 'marker=$1; pgid=$2; shift 2; printf "%s\n%s\n" "$$" "$PPID" >> "$pgid"; "$@"; rc=$?; printf "\n%s:DONE:%d\n" "$marker" "$rc" >&2; exit "$rc"' sh '{marker}' '{pgid}' "$@"
+  rc=$?
+  printf '\n%s:WRAP:%d\n' '{marker}' "$rc" >&2
+  exit "$rc"
+fi
+exec "$@""#
+    ),
+    None => format!(
+      r#"if command -v timeout >/dev/null 2>&1; then
   timeout -s KILL {seconds} sh -c 'marker=$1; shift; "$@"; rc=$?; printf "\n%s:DONE:%d\n" "$marker" "$rc" >&2; exit "$rc"' sh '{marker}' "$@"
   rc=$?
   printf '\n%s:WRAP:%d\n' '{marker}' "$rc" >&2
   exit "$rc"
 fi
 exec "$@""#
-  )
+    ),
+  };
+  if pgid_file.is_some() {
+    // 子进程再调 setsid（不加 exec），保证 getpgrp() != getpid()，util-linux 和 BusyBox 都会原地新建会话并等待退出。
+    format!(
+      r#"if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c '{inner}' sh "$@"
+  exit $?
+fi
+{inner_body}"#,
+      inner = inner_body.replace('\'', r#"'\''"#),
+    )
+  } else {
+    inner_body
+  }
 }
 
 #[derive(Default)]
@@ -828,6 +961,7 @@ fn sso_exec_args(
   mount: &str,
   timeout: Duration,
   marker: &str,
+  pgid_file: Option<&str>,
   command: impl IntoIterator<Item = impl Into<String>>,
 ) -> Vec<String> {
   [
@@ -839,7 +973,7 @@ fn sso_exec_args(
     runner,
     "sh",
     "-c",
-    &wrap_exec_timeout(timeout.as_secs(), marker),
+    &wrap_exec_timeout(timeout.as_secs(), marker, pgid_file),
     "sh",
   ]
   .into_iter()
@@ -848,33 +982,139 @@ fn sso_exec_args(
   .collect()
 }
 
-// 容器内外的超时和取消都可能留下子进程，重启可确认它们已退出。
+fn read_pgids(path: &Path) -> Vec<u32> {
+  let Ok(raw) = fs::read_to_string(path) else {
+    return Vec::new();
+  };
+  let mut ids = Vec::new();
+  for line in raw.lines() {
+    if let Ok(pid) = line.trim().parse::<u32>()
+      && pid > 1
+      && !ids.contains(&pid)
+    {
+      ids.push(pid);
+    }
+  }
+  ids
+}
+
+async fn kill_sso_pgids(
+  docker: &Docker,
+  runner: &str,
+  pgid_path: &Path,
+) -> bool {
+  let pids = read_pgids(pgid_path);
+  if pids.is_empty() {
+    return false;
+  }
+  let script = r#"for p in "$@"; do
+  kill -TERM -"$p" 2>/dev/null || true
+  kill -TERM "$p" 2>/dev/null || true
+done
+alive=0
+for p in "$@"; do
+  if kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then
+    alive=1
+  fi
+done
+if [ "$alive" -eq 1 ]; then
+  sleep 1
+  for p in "$@"; do
+    kill -KILL -"$p" 2>/dev/null || true
+    kill -KILL "$p" 2>/dev/null || true
+  done
+fi
+for p in "$@"; do
+  if kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then
+    exit 1
+  fi
+done
+exit 0"#;
+  let mut args: Vec<String> = vec![
+    "exec".into(),
+    runner.into(),
+    "sh".into(),
+    "-c".into(),
+    script.into(),
+    "sh".into(),
+  ];
+  args.extend(pids.into_iter().map(|p| p.to_string()));
+  docker
+    .cmd()
+    .args(args)
+    .timeout(QUICK)
+    .run(&Ctx::detached())
+    .await
+    .is_ok_and(|o| o.success)
+}
+
+// 优先按本次执行记录的进程组精准回收，避免误杀同一 runner 里的其他并发任务；
+// 仅在精准回收失败且本任务是 runner 上唯一活跃执行时才兜底 docker restart。
 async fn sso_exec(
   docker: &Docker,
   args: Vec<String>,
   runner: &str,
   timeout: Duration,
   marker: &str,
+  pgid_path: &Path,
   ctx: &Ctx,
 ) -> Result<(Output, bool), ApiError> {
   if ctx.cancel.is_cancelled() {
     return Err(ApiError::new(ErrorCode::Cancelled, "代登录已取消"));
   }
+  let guard = RunnerGuard::enter(runner);
   let cmd = docker
     .cmd()
     .args(args)
     .timeout(timeout + Duration::from_secs(2));
   let out = run_wrapped(cmd, marker, ctx).await;
   if !out.as_ref().is_ok_and(|(_, timed_out)| !timed_out) {
-    docker
-      .cmd()
-      .args(["restart", "-t", "0", runner])
-      .timeout(QUICK)
-      .run(&Ctx::detached())
-      .await?
-      .check("回收代登录进程")?;
+    let killed = kill_sso_pgids(docker, runner, pgid_path).await;
+    if !killed {
+      if guard.is_sole_inflight() {
+        docker
+          .cmd()
+          .args(["restart", "-t", "0", runner])
+          .timeout(QUICK)
+          .run(&Ctx::detached())
+          .await?
+          .check("回收代登录进程")?;
+      } else {
+        tracing::warn!(
+          runner,
+          "代登录 runner 上仍有其他并发任务，跳过 docker restart 兜底"
+        );
+      }
+    }
   }
   out
+}
+
+fn compact_deps_error(raw: &str) -> String {
+  const MAX_SUMMARY_BYTES: usize = 1000;
+  let trimmed = tail(raw);
+  let trimmed = trimmed.trim();
+  if trimmed.len() <= MAX_SUMMARY_BYTES {
+    return trimmed.to_string();
+  }
+  let mut start = trimmed.len() - MAX_SUMMARY_BYTES;
+  while !trimmed.is_char_boundary(start) {
+    start += 1;
+  }
+  format!("…{}", &trimmed[start..])
+}
+
+fn write_deps_error(dir: &Path, msg: &str) {
+  let path = dir.join(".wharf-deps-error");
+  if let Ok(mut f) = OpenOptions::new()
+    .write(true)
+    .create(true)
+    .truncate(true)
+    .mode(0o600)
+    .open(&path)
+  {
+    let _ = f.write_all(msg.as_bytes());
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -890,13 +1130,16 @@ async fn install_sso_deps(
   ctx: &Ctx,
 ) -> Result<(), ApiError> {
   let deps_dir = dir.join("deps");
-  if let Err(e) = fs::remove_dir_all(&deps_dir)
-    && e.kind() != std::io::ErrorKind::NotFound
-  {
-    return Err(io_err(&deps_dir)(e));
-  }
-  fs::create_dir(&deps_dir).map_err(io_err(&deps_dir))?;
+  let mut staged = StageDir::create(dir, "deps.new")?;
+  let stage_name = staged
+    .path()
+    .file_name()
+    .unwrap()
+    .to_string_lossy()
+    .to_string();
   let work = work_dir(dir, "run")?;
+  let work_name =
+    work.0.file_name().unwrap().to_string_lossy().to_string();
   let env_file = work.0.join("env");
   let source = match runtime {
     ScriptRuntime::Python => "PIP_INDEX_URL",
@@ -911,13 +1154,17 @@ async fn install_sso_deps(
     .into_iter()
     .collect();
   write_env(&env_file, &vars)?;
-  let target = format!("{mount}/deps");
+  let hidden: Vec<String> = mirrors
+    .values()
+    .filter(|value| !value.is_empty())
+    .cloned()
+    .collect();
+  let target = format!("{mount}/{stage_name}");
   let requirements;
   let command = match runtime {
     ScriptRuntime::Python => {
       let file = "requirements.txt";
       write_private(&work.0.join(file), deps.as_bytes())?;
-      let work_name = work.0.file_name().unwrap().to_string_lossy();
       requirements = format!("{mount}/{work_name}/{file}");
       vec![
         "pip",
@@ -945,24 +1192,56 @@ async fn install_sso_deps(
     ScriptRuntime::Shell => unreachable!(),
   };
   let marker = timeout_marker()?;
+  let pgid_host = work.0.join("pgid");
+  let pgid_container = format!("{mount}/{work_name}/pgid");
   let args = sso_exec_args(
     runner,
     &env_file,
     mount,
     DEPS_TIMEOUT,
     &marker,
+    Some(&pgid_container),
     command,
   );
-  let (out, _) =
-    sso_exec(docker, args, runner, DEPS_TIMEOUT, &marker, ctx)
-      .await?;
-  if !out.success {
-    return Err(ApiError::new(
-      ErrorCode::AgentFailed,
-      "安装代登录依赖失败",
-    ));
+  let (out, timed_out) = match sso_exec(
+    docker,
+    args,
+    runner,
+    DEPS_TIMEOUT,
+    &marker,
+    &pgid_host,
+    ctx,
+  )
+  .await
+  {
+    Ok(v) => v,
+    Err(e) => {
+      write_deps_error(dir, &mask_values(&e.message, &hidden));
+      return Err(e);
+    }
+  };
+  if timed_out {
+    let msg = "安装代登录依赖超时";
+    write_deps_error(dir, msg);
+    return Err(ApiError::new(ErrorCode::Timeout, msg));
   }
-  write_private(&deps_dir.join(".wharf-hash"), hash.as_bytes())
+  if !out.success {
+    let detail = compact_deps_error(&mask_values(
+      &format!("{}{}", out.stdout, out.stderr),
+      &hidden,
+    ));
+    let msg = if detail.is_empty() {
+      "安装代登录依赖失败".to_string()
+    } else {
+      format!("安装代登录依赖失败：{detail}")
+    };
+    write_deps_error(dir, &msg);
+    return Err(ApiError::new(ErrorCode::AgentFailed, msg));
+  }
+  write_private(&staged.path().join(".wharf-hash"), hash.as_bytes())?;
+  replace_deps_dir(dir, &mut staged, &deps_dir)?;
+  let _ = fs::remove_file(dir.join(".wharf-deps-error"));
+  Ok(())
 }
 
 pub async fn cleanup_sso(
@@ -1228,13 +1507,45 @@ impl Drop for WorkDir {
   }
 }
 
-/// 启动时清掉上次进程被杀后留下的脚本文件。
+fn cleanup_stale_deps_in(parent: &Path) {
+  let Ok(entries) = fs::read_dir(parent) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else {
+      continue;
+    };
+    if name.starts_with("deps.new.") || name.starts_with("deps.old.")
+    {
+      let _ = fs::remove_dir_all(entry.path());
+    }
+  }
+}
+
+/// 启动时清掉上次进程被杀后留下的脚本文件和未完成的依赖 staging 目录。
 pub fn cleanup(data_dir: &Path) -> std::io::Result<()> {
   for dir in ["tasks", "sso-scripts"] {
     if let Err(e) = fs::remove_dir_all(data_dir.join(dir))
       && e.kind() != std::io::ErrorKind::NotFound
     {
       return Err(e);
+    }
+  }
+  if let Ok(entries) = fs::read_dir(SSO_ROOT) {
+    for entry in entries.flatten() {
+      cleanup_stale_deps_in(&entry.path());
+    }
+  }
+  if let Ok(entries) = fs::read_dir("/srv") {
+    for entry in entries.flatten() {
+      if entry
+        .file_name()
+        .to_str()
+        .is_some_and(|n| n.starts_with(TASK_DATA_PREFIX))
+      {
+        cleanup_stale_deps_in(&entry.path());
+      }
     }
   }
   Ok(())
@@ -1299,6 +1610,7 @@ mod tests {
       "/work",
       Duration::from_secs(30),
       "fixture-marker",
+      Some("/work/run-1/pgid"),
       ["python", "main.py"],
     );
     assert_eq!(
@@ -1420,4 +1732,136 @@ async fn container_env_file_is_private_and_removed() {
   );
   drop(work);
   assert!(!file.exists());
+}
+
+#[test]
+fn replace_deps_dir_preserves_old_on_failure_and_swaps_on_success() {
+  let root = tempfile::tempdir().unwrap();
+  let deps = root.path().join("deps");
+  fs::create_dir(&deps).unwrap();
+  fs::write(deps.join("old.txt"), "v1").unwrap();
+
+  // 安装中途失败，StageDir 丢弃后旧依赖应保持完好且不遗留 deps.new.*
+  {
+    let staged = StageDir::create(root.path(), "deps.new").unwrap();
+    fs::write(staged.path().join("partial.txt"), "broken").unwrap();
+  }
+  assert_eq!(fs::read_to_string(deps.join("old.txt")).unwrap(), "v1");
+  assert!(fs::read_dir(root.path()).unwrap().flatten().all(|e| {
+    !e.file_name().to_string_lossy().starts_with("deps.new.")
+  }));
+
+  // 安装成功后原子替换，旧目录与备份均被清理
+  let mut staged = StageDir::create(root.path(), "deps.new").unwrap();
+  fs::write(staged.path().join("new.txt"), "v2").unwrap();
+  replace_deps_dir(root.path(), &mut staged, &deps).unwrap();
+  drop(staged);
+  assert_eq!(fs::read_to_string(deps.join("new.txt")).unwrap(), "v2");
+  assert!(!deps.join("old.txt").exists());
+  assert!(fs::read_dir(root.path()).unwrap().flatten().all(|e| {
+    let name = e.file_name().to_string_lossy().to_string();
+    !name.starts_with("deps.new.") && !name.starts_with("deps.old.")
+  }));
+}
+
+#[tokio::test]
+async fn sso_exec_does_not_restart_runner_while_peer_is_inflight() {
+  let marker = "__WHARF_TO_peer__";
+  let script = format!(
+    r#"printf '%s\n' "$*" >> calls.log
+if [ "$1" = "restart" ]; then
+  echo restarted >> restart.log
+  exit 0
+fi
+case "$*" in
+  *"kill -TERM"*) exit 0 ;;
+esac
+printf '\n{marker}:WRAP:124\n' >&2
+exit 124
+"#
+  );
+  let (dir, docker) = crate::docker::fake_docker(&script);
+  let runner = "test-runner-peer-isolation";
+  let missing_pgid = dir.path().join("missing-pgid");
+  let ctx = Ctx::detached();
+
+  // 1) 同 runner 上仍有并发任务，精准回收不可用时也不应 docker restart
+  let peer = RunnerGuard::enter(runner);
+  let (_, timed_out) = sso_exec(
+    &docker,
+    vec!["exec".into(), runner.into(), "true".into()],
+    runner,
+    Duration::from_secs(5),
+    marker,
+    &missing_pgid,
+    &ctx,
+  )
+  .await
+  .unwrap();
+  assert!(timed_out);
+  assert!(!dir.path().join("restart.log").exists());
+  drop(peer);
+
+  // 2) 唯一活跃任务且有 pgid，精准回收成功后不触发 docker restart
+  let pgid = dir.path().join("pgid");
+  fs::write(&pgid, "99999\n").unwrap();
+  let (_, timed_out) = sso_exec(
+    &docker,
+    vec!["exec".into(), runner.into(), "true".into()],
+    runner,
+    Duration::from_secs(5),
+    marker,
+    &pgid,
+    &ctx,
+  )
+  .await
+  .unwrap();
+  assert!(timed_out);
+  assert!(!dir.path().join("restart.log").exists());
+  let calls =
+    fs::read_to_string(dir.path().join("calls.log")).unwrap();
+  assert!(calls.contains("kill -TERM"));
+
+  // 3) 唯一活跃任务且精准回收失败（无 pgid），兜底 docker restart
+  let (_, timed_out) = sso_exec(
+    &docker,
+    vec!["exec".into(), runner.into(), "true".into()],
+    runner,
+    Duration::from_secs(5),
+    marker,
+    &missing_pgid,
+    &ctx,
+  )
+  .await
+  .unwrap();
+  assert!(timed_out);
+  assert!(dir.path().join("restart.log").exists());
+}
+
+#[tokio::test]
+async fn wrap_exec_timeout_records_pgid_and_preserves_exit_code() {
+  let root = tempfile::tempdir().unwrap();
+  let pgid = root.path().join("pgid");
+  let pgid_str = pgid.to_string_lossy().to_string();
+  let marker = "__WHARF_TO_wrap__";
+  let script = wrap_exec_timeout(5, marker, Some(&pgid_str));
+  let cmd = Cmd::new("sh")
+    .args(["-c", &script, "sh", "sh", "-c", "printf hi"])
+    .timeout(Duration::from_secs(5));
+  let (out, timed_out) =
+    run_wrapped(cmd, marker, &Ctx::detached()).await.unwrap();
+  assert!(!timed_out);
+  assert!(out.success);
+  assert_eq!(out.stdout.trim(), "hi");
+  let ids = read_pgids(&pgid);
+  assert!(!ids.is_empty());
+}
+
+#[test]
+fn script_deps_install_uses_deps_timeout_constant() {
+  assert_eq!(DEPS_TIMEOUT, Duration::from_secs(600));
+  let long = "依赖安装失败日志：".repeat(200);
+  let summary = compact_deps_error(&long);
+  assert!(summary.starts_with('…'));
+  assert!(summary.len() <= 1010);
 }

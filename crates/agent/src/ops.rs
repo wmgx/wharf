@@ -49,6 +49,7 @@ pub struct Ops {
   core_move: tokio::sync::Mutex<()>,
   pub(crate) move_reconnect: tokio::sync::Notify,
   restic_locks: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+  pub(crate) shutdown: tokio_util::sync::CancellationToken,
 }
 
 /// caddy 的管理接口用 unix socket，不占端口，也就不会和机器上已有的 Caddy 冲突。
@@ -73,7 +74,16 @@ impl Ops {
       data_dir,
       locks: Default::default(),
       restic_locks: Default::default(),
+      shutdown: tokio_util::sync::CancellationToken::new(),
     }
+  }
+
+  pub fn with_shutdown(
+    mut self,
+    shutdown: tokio_util::sync::CancellationToken,
+  ) -> Self {
+    self.shutdown = shutdown;
+    self
   }
   pub(crate) fn update_core_url(&self, url: &str) {
     *self.core_url.write().unwrap_or_else(|e| e.into_inner()) =
@@ -799,9 +809,10 @@ impl Ops {
         .map_err(|_| ApiError::internal("清理任务产物失败"))??;
         Ok(Value::Null)
       }
-      AgentOp::TaskRun(job) => {
-        to_value(crate::task::run(&self.docker, &job, ctx).await?)
-      }
+      AgentOp::TaskRun(job) => to_value(
+        crate::task::run(&self.docker, &job, ctx, &self.shutdown)
+          .await?,
+      ),
       AgentOp::SsoCleanup { domains, runners } => {
         crate::task::cleanup_sso(
           &self.docker,

@@ -1377,6 +1377,9 @@ pub enum ServiceCmd {
     /// 存到哪里，不给时用文件名存在当前目录；`-` 输出到标准输出。
     #[arg(short, long)]
     output: Option<String>,
+    /// 本地目标文件已存在时强制覆盖。
+    #[arg(short, long)]
+    force: bool,
   },
   /// 上传一个本机文件到服务数据目录，已有的会被覆盖（最大 100 MB）。需要 exec 权限。
   /// 例：`wharf service upload blog ./app.ini config/app.ini`。

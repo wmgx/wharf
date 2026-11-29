@@ -219,6 +219,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route(
       "/agent/uploads/{sha256}",
       get(crate::uploads::download)
+        .head(crate::uploads::agent_head)
         .put(crate::uploads::agent_put)
         .layer(axum::extract::DefaultBodyLimit::max(
           crate::uploads::MAX_UPLOAD,

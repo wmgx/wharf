@@ -251,6 +251,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
   task::cleanup(&cli.data_dir)?;
   restic::cleanup_temp_keys(&cli.data_dir);
   restic::cleanup_stale_restore_work(std::path::Path::new("/srv"));
+  host_dir::cleanup_tmp(&cli.data_dir);
+  tokio::task::spawn_blocking(|| {
+    files::cleanup_stale_uploads(
+      std::path::Path::new("/srv"),
+      std::time::Duration::from_secs(60),
+    );
+  });
 
   identity::load_or_create_key(&cli.data_dir)?;
   egress::restore(&cli.data_dir, &joined.core_url);
@@ -262,7 +269,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
   tokio::spawn(service_repair::sweep(docker.clone()));
   let cleanup_docker = docker.clone();
   tokio::spawn(async move {
-    restic::cleanup_containers(&cleanup_docker).await
+    restic::cleanup_containers(&cleanup_docker).await;
+    host_dir::cleanup_temp_containers(&cleanup_docker).await;
   });
   let reporter = report::Reporter::new(docker.clone(), cli.public_ip);
   let host_shell = host_shell::HostShell::prepare(
@@ -270,12 +278,46 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     joined.server.clone(),
   )
   .await;
-  let ops = Arc::new(ops::Ops::new(
-    docker,
-    reporter,
-    joined.core_url.clone(),
-    host_shell,
-    cli.data_dir.clone(),
-  ));
-  conn::run_forever(ops).await
+  let shutdown = tokio_util::sync::CancellationToken::new();
+  tokio::spawn({
+    let shutdown = shutdown.clone();
+    async move {
+      shutdown_signal().await;
+      shutdown.cancel();
+    }
+  });
+  let ops = Arc::new(
+    ops::Ops::new(
+      docker,
+      reporter,
+      joined.core_url.clone(),
+      host_shell,
+      cli.data_dir.clone(),
+    )
+    .with_shutdown(shutdown.clone()),
+  );
+  conn::run_forever(ops, shutdown).await;
+  Ok(())
+}
+
+async fn shutdown_signal() {
+  let ctrl_c = async {
+    let _ = tokio::signal::ctrl_c().await;
+  };
+  #[cfg(unix)]
+  let terminate = async {
+    if let Ok(mut sig) = tokio::signal::unix::signal(
+      tokio::signal::unix::SignalKind::terminate(),
+    ) {
+      sig.recv().await;
+    } else {
+      std::future::pending::<()>().await;
+    }
+  };
+  #[cfg(not(unix))]
+  let terminate = std::future::pending::<()>();
+  tokio::select! {
+    () = ctrl_c => tracing::info!("收到 SIGINT，准备退出"),
+    () = terminate => tracing::info!("收到 SIGTERM，准备退出"),
+  }
 }
