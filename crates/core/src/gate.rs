@@ -1173,40 +1173,42 @@ struct KeyCheckInput<'a> {
   can_write: bool,
 }
 
+struct GateKeyRow {
+  name: String,
+  hosts_raw: String,
+  expires_at: Option<i64>,
+  paths_raw: String,
+  from_raw: String,
+  max_uses: Option<u32>,
+  used_count: u32,
+}
+
 fn check_key_row(
   c: &rusqlite::Connection,
   input: KeyCheckInput<'_>,
 ) -> Result<KeyVerdict, ApiError> {
   let hash = hash_token(input.key);
   let tx = c.unchecked_transaction().map_err(sql_err)?;
-  let row: Option<(
-    String,
-    String,
-    Option<i64>,
-    String,
-    String,
-    Option<u32>,
-    u32,
-  )> = tx
+  let row = tx
     .query_row(
       "SELECT name, hosts, expires_at, paths, allowed_from, max_uses, used_count
        FROM gate_keys WHERE hash = ?1",
       [&hash],
       |r| {
-        Ok((
-          r.get(0)?,
-          r.get(1)?,
-          r.get(2)?,
-          r.get(3)?,
-          r.get(4)?,
-          r.get(5)?,
-          r.get(6)?,
-        ))
+        Ok(GateKeyRow {
+          name: r.get(0)?,
+          hosts_raw: r.get(1)?,
+          expires_at: r.get(2)?,
+          paths_raw: r.get(3)?,
+          from_raw: r.get(4)?,
+          max_uses: r.get(5)?,
+          used_count: r.get(6)?,
+        })
       },
     )
     .optional()
     .map_err(sql_err)?;
-  let Some((
+  let Some(GateKeyRow {
     name,
     hosts_raw,
     expires_at,
@@ -1214,7 +1216,7 @@ fn check_key_row(
     from_raw,
     max_uses,
     used_count,
-  )) = row
+  }) = row
   else {
     return Ok(KeyVerdict::Denied {
       missing_path_header: false,

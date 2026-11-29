@@ -107,9 +107,9 @@ button:hover{{background:#1f2937;}}\
 }
 
 fn format_duration_zh(secs: u64) -> String {
-  if secs % 86400 == 0 {
+  if secs.is_multiple_of(86400) {
     format!("{} 天", secs / 86400)
-  } else if secs % 3600 == 0 {
+  } else if secs.is_multiple_of(3600) {
     format!("{} 小时", secs / 3600)
   } else if secs >= 60 {
     format!("{} 分钟", secs / 60)
@@ -481,6 +481,16 @@ struct PassValid {
   session_ttl_secs: u64,
 }
 
+struct PassRow {
+  id: String,
+  note: String,
+  max_uses: u32,
+  used_count: u32,
+  session_ttl_secs: i64,
+  expires_at: i64,
+  revoked_at: Option<i64>,
+}
+
 fn inspect_pass(
   c: &Connection,
   code: &str,
@@ -488,51 +498,42 @@ fn inspect_pass(
   now: i64,
 ) -> Result<Result<PassValid, PassErr>, ApiError> {
   let hash = hash_token(code);
-  let row: Option<(String, String, u32, u32, i64, i64, Option<i64>)> = c
+  let row = c
     .query_row(
       "SELECT id, note, max_uses, used_count, session_ttl_secs, expires_at, revoked_at
        FROM gate_passes WHERE hash = ?1 AND host = ?2",
       params![hash, host],
       |r| {
-        Ok((
-          r.get(0)?,
-          r.get(1)?,
-          r.get(2)?,
-          r.get(3)?,
-          r.get(4)?,
-          r.get(5)?,
-          r.get(6)?,
-        ))
+        Ok(PassRow {
+          id: r.get(0)?,
+          note: r.get(1)?,
+          max_uses: r.get(2)?,
+          used_count: r.get(3)?,
+          session_ttl_secs: r.get(4)?,
+          expires_at: r.get(5)?,
+          revoked_at: r.get(6)?,
+        })
       },
     )
     .optional()
     .map_err(sql_err)?;
-  let Some((
-    id,
-    note,
-    max_uses,
-    used_count,
-    session_ttl_secs,
-    expires_at,
-    revoked_at,
-  )) = row
-  else {
+  let Some(row) = row else {
     return Ok(Err(PassErr::Missing));
   };
-  if revoked_at.is_some() {
+  if row.revoked_at.is_some() {
     return Ok(Err(PassErr::Revoked));
   }
-  if expires_at <= now {
+  if row.expires_at <= now {
     return Ok(Err(PassErr::Expired));
   }
-  if used_count >= max_uses {
+  if row.used_count >= row.max_uses {
     return Ok(Err(PassErr::Exhausted));
   }
   Ok(Ok(PassValid {
-    id,
-    note,
-    remaining: max_uses - used_count,
-    session_ttl_secs: session_ttl_secs.max(1) as u64,
+    id: row.id,
+    note: row.note,
+    remaining: row.max_uses - row.used_count,
+    session_ttl_secs: row.session_ttl_secs.max(1) as u64,
   }))
 }
 
