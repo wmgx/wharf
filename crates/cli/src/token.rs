@@ -16,7 +16,7 @@ use crate::{
   commands::out,
 };
 
-fn parse_non_empty_csv(
+pub(crate) fn parse_non_empty_csv(
   flag: &str,
   raw: &str,
   clear_keyword: Option<&str>,
@@ -46,7 +46,7 @@ fn parse_non_empty_csv(
   Ok(values.into_iter().map(str::to_string).collect())
 }
 
-fn expiry(
+pub(crate) fn expiry(
   value: &str,
   allow_never: bool,
 ) -> Result<Option<DateTime<Utc>>, ApiError> {
@@ -87,7 +87,7 @@ fn expiry(
   Ok(Some(time))
 }
 
-fn expiry_label(left: TimeDelta) -> String {
+pub(crate) fn expiry_label(left: TimeDelta) -> String {
   if left <= TimeDelta::zero() {
     "已过期".into()
   } else if left.num_days() > 0 {

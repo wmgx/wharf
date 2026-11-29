@@ -1252,7 +1252,7 @@ pub struct RouteSpec {
   /// 只接受 Cloudflare 官方网段的直连请求。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub cf_origin_only: bool,
-  /// 临时分享：到这个时间（毫秒时间戳）以后，网关直接断开这个域名的请求；路由和 DNS 记录留着，等人删除。
+  /// 临时分享：到这个时间（毫秒时间戳）以后，网关直接断开这个域名的请求；默认到期后自动清理路由和 DNS。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<i64>,
   /// 整域名跳转状态码：301（默认）、302、307、308。仅配合 `redirect` 使用。
@@ -1303,6 +1303,15 @@ pub struct RouteSpec {
   /// 临时停用：保留路由配置和 DNS 解析，入口不再转发流量（返回 503 停用页）。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub disabled: bool,
+  /// 临时分享到期后保留路由和 DNS 记录，不自动清理（仍会在到期时断开访问）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub share_keep: bool,
+  /// 临时分享访问密码哈希（PBKDF2-HMAC-SHA256，不存明文）。与 `sso`、`auth` 互斥。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub share_pin_hash: Option<String>,
+  /// 临时分享允许解锁/访问的最大次数。与 `sso`、`auth` 互斥。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub share_max_uses: Option<u32>,
 }
 
 impl RouteSpec {
@@ -1335,6 +1344,16 @@ impl RouteSpec {
         .allow_methods
         .iter()
         .all(|m| matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS"))
+  }
+
+  /// 是否启用了临时分享自带的密码或次数门禁（通过 `wharf_sso share_mode` 生效）。
+  pub fn uses_share_gate(&self) -> bool {
+    self.share_pin_hash.is_some() || self.share_max_uses.is_some()
+  }
+
+  /// 是否需要在网关上渲染 `wharf_sso`（含管理员门禁或临时分享密码/限次门禁）。
+  pub fn uses_gate(&self) -> bool {
+    self.sso.is_some() || self.uses_share_gate()
   }
 }
 
@@ -1377,6 +1396,22 @@ impl RouteHeadersSpec {
       && self.request_remove.is_empty()
       && self.response_set.is_empty()
       && self.response_remove.is_empty()
+  }
+}
+
+/// 根据网关 TLS 与端口配置拼接路由的完整访问 URL。
+pub fn route_url(hostname: &str, gw: Option<&GatewaySpec>) -> String {
+  match gw {
+    Some(g) if g.tls == GatewayTls::Off => {
+      match g.http_port.filter(|p| *p != 80) {
+        Some(port) => format!("http://{hostname}:{port}"),
+        None => format!("http://{hostname}"),
+      }
+    }
+    g => match g.and_then(|g| g.https_port).filter(|p| *p != 443) {
+      Some(port) => format!("https://{hostname}:{port}"),
+      None => format!("https://{hostname}"),
+    },
   }
 }
 

@@ -1767,6 +1767,36 @@ impl World {
           )));
         }
       }
+      if route.spec.expires_at.is_none()
+        && (route.spec.share_keep
+          || route.spec.share_pin_hash.is_some()
+          || route.spec.share_max_uses.is_some())
+      {
+        return Err(ApiError::invalid(format!(
+          "路由 {host}：到期保留、访问密码和次数限制只能用于临时分享（需要设置 expires_at）"
+        )));
+      }
+      if let Some(hash) = &route.spec.share_pin_hash
+        && !wharf_api_types::share_pin::is_valid_hash(hash)
+      {
+        return Err(ApiError::invalid(format!(
+          "路由 {host}：临时分享访问密码哈希格式无效"
+        )));
+      }
+      if let Some(max) = route.spec.share_max_uses
+        && !(1..=100_000).contains(&max)
+      {
+        return Err(ApiError::invalid(format!(
+          "路由 {host}：临时分享访问次数上限须在 1 到 100000 之间"
+        )));
+      }
+      if route.spec.uses_share_gate()
+        && (route.spec.sso.is_some() || route.spec.auth)
+      {
+        return Err(ApiError::invalid(format!(
+          "路由 {host}：临时分享的访问密码或次数限制不能与门禁或基础认证同时开启；带门禁域名请改用 wharf gate pass"
+        )));
+      }
       if route.spec.expires_at.is_some() {
         if route.spec.service.is_empty() {
           return Err(ApiError::invalid(format!(
@@ -3434,6 +3464,66 @@ mod tests {
     ])
     .unwrap();
     assert_eq!(crate::share::expired(&w, now), vec!["a.example.com"]);
+
+    // 24-3: 分享新字段校验（仅限临时分享、PIN 哈希格式、次数范围、与 sso/auth 互斥）。
+    let mut bad = w.clone();
+    bad.routes.get_mut("c.example.com").unwrap().spec.share_keep =
+      true;
+    assert!(
+      bad
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("只能用于临时分享")
+    );
+    let mut bad_hash = w.clone();
+    bad_hash
+      .routes
+      .get_mut("b.example.com")
+      .unwrap()
+      .spec
+      .share_pin_hash = Some("plain".into());
+    assert!(
+      bad_hash
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("哈希格式无效")
+    );
+    let mut bad_uses = w.clone();
+    bad_uses
+      .routes
+      .get_mut("b.example.com")
+      .unwrap()
+      .spec
+      .share_max_uses = Some(0);
+    assert!(
+      bad_uses
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("访问次数上限")
+    );
+    let pin_hash =
+      wharf_api_types::share_pin::hash_pin("123456").unwrap();
+    let mut conflict = w.clone();
+    let b =
+      &mut conflict.routes.get_mut("b.example.com").unwrap().spec;
+    b.share_pin_hash = Some(pin_hash.clone());
+    b.auth = true;
+    assert!(
+      conflict
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("不能与门禁或基础认证同时开启")
+    );
+    let mut ok_pin = w.clone();
+    let b = &mut ok_pin.routes.get_mut("b.example.com").unwrap().spec;
+    b.share_pin_hash = Some(pin_hash);
+    b.share_max_uses = Some(5);
+    b.share_keep = true;
+    ok_pin.validate().unwrap();
   }
 
   #[test]

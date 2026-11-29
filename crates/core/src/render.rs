@@ -40,6 +40,26 @@ pub use frp::{FrpcRender, frpc_compose, frpc_render, frps_compose};
 pub const DEFAULT_CADDY_IMAGE: &str =
   "ghcr.io/wmgx/wharf-caddy:2.11.9-10";
 
+/// 检查网关镜像是否包含 24-3 新增的 `wharf_sso` 能力（`X-Wharf-Path` 与 `share_mode`）。
+/// 非官方 `wharf-caddy` 自定义镜像视为未知（返回 true 避免误报）。
+pub(crate) fn caddy_image_supports_24_3(image: Option<&str>) -> bool {
+  let image = image.unwrap_or(DEFAULT_CADDY_IMAGE);
+  let Some((_, tag)) = image.rsplit_once("wharf-caddy:") else {
+    return true;
+  };
+  let (ver, rev) = tag.split_once('-').unwrap_or((tag, "0"));
+  let mut parts = ver.split('.');
+  let (Some(maj), Some(min), Some(pat)) = (
+    parts.next().and_then(|s| s.parse::<u32>().ok()),
+    parts.next().and_then(|s| s.parse::<u32>().ok()),
+    parts.next().and_then(|s| s.parse::<u32>().ok()),
+  ) else {
+    return true;
+  };
+  let rev = rev.parse::<u32>().unwrap_or(0);
+  (maj, min, pat, rev) >= (2, 11, 9, 11)
+}
+
 /// Caddyfile 里 acme-dns 密码的占位，执行时换成入口的密钥。
 pub const ACME_DNS_KEY: &str = "[[WHARF_ACME_DNS_KEY]]";
 /// Caddyfile 里控制面地址的占位，执行时换成 join::default_url。
@@ -2280,6 +2300,12 @@ pub struct Site {
   pub dns: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareGateMode {
+  Pin,
+  Count,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gate {
   /// 公开站点只处理代登录入口和配置了接管的路径。
@@ -2292,6 +2318,8 @@ pub struct Gate {
   pub core: String,
   pub skip_paths: Vec<String>,
   pub takeover: Option<(LoginTakeover, String)>,
+  /// 临时分享自带的密码或次数保护模式（`share_mode pin|count`）。
+  pub share_mode: Option<ShareGateMode>,
 }
 
 /// 内置的错误页。
@@ -3230,6 +3258,78 @@ mod tests {
       !caddyfile("edge", &gw, &[site], &[], false, None)
         .contains("wharf_expired")
     );
+  }
+
+  #[test]
+  fn caddyfile_share_mode_pin_and_count_snapshot() {
+    let gw: GatewaySpec =
+      serde_json::from_str(r#"{"kind":"caddy","server":"s1"}"#)
+        .unwrap();
+    for (mode, expected_line) in [
+      (ShareGateMode::Pin, "\t\tshare_mode pin\n"),
+      (ShareGateMode::Count, "\t\tshare_mode count\n"),
+    ] {
+      let site = Site {
+        hostname: "s1.example.test".into(),
+        upstream: "127.0.0.1:8080".into(),
+        expires_at: Some(1_800_000_000_000),
+        gate: Some(Gate {
+          public: false,
+          site_endpoints: true,
+          app_login: false,
+          user_header: None,
+          trusted: vec![],
+          login: "http://127.0.0.1:7700".into(),
+          core: "http://127.0.0.1:7700".into(),
+          skip_paths: vec![],
+          takeover: None,
+          share_mode: Some(mode),
+        }),
+        ..Default::default()
+      };
+      let out =
+        caddyfile("edge", &gw, &[site], &[], false, Some("public"));
+      assert!(out.contains("order wharf_sso before basic_auth\n"));
+      assert!(out.contains("\t@wharf_site path /_wharf/*\n\thandle @wharf_site {\n\t\turi replace /_wharf/ /gate/site/\n\t\treverse_proxy http://127.0.0.1:7700 {\n\t\t}\n\t}\n"));
+      assert!(out.contains(expected_line));
+    }
+    assert!(!caddy_image_supports_24_3(None));
+    assert!(!caddy_image_supports_24_3(Some(
+      "ghcr.io/wmgx/wharf-caddy:2.11.9-10"
+    )));
+    assert!(caddy_image_supports_24_3(Some(
+      "ghcr.io/wmgx/wharf-caddy:2.11.9-11"
+    )));
+    assert!(caddy_image_supports_24_3(Some("custom/caddy:latest")));
+  }
+
+  #[test]
+  fn legacy_routes_render_identical_without_24_3_fields() {
+    let gw: GatewaySpec =
+      serde_json::from_str(r#"{"kind":"caddy","server":"s1"}"#)
+        .unwrap();
+    let plain = Site {
+      hostname: "plain.example.test".into(),
+      upstream: "127.0.0.1:8080".into(),
+      ..Default::default()
+    };
+    let gated = gate_site();
+    let out = caddyfile(
+      "edge",
+      &gw,
+      &[plain, gated],
+      &[],
+      false,
+      Some("public"),
+    );
+    assert!(!out.contains("share_mode"));
+    // RouteSpec 新字段默认反序列化不引入任何多余序列化键，保持零漂移。
+    let raw = r#"{"hostname":"a.example.test","service":"app"}"#;
+    let spec: wharf_api_types::spec::RouteSpec =
+      serde_json::from_str(raw).unwrap();
+    assert_eq!(serde_json::to_string(&spec).unwrap(), raw);
+    assert!(!spec.uses_share_gate());
+    assert!(!spec.uses_gate());
   }
 
   #[test]
@@ -4412,6 +4512,7 @@ mod tests {
         core: "http://127.0.0.1:7700".into(),
         skip_paths: vec![],
         takeover: None,
+        share_mode: None,
       }),
       ..Default::default()
     }

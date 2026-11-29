@@ -16,13 +16,15 @@ const MAX_ENTRIES: usize = 4096;
 pub enum LockScope {
   AdminLogin,
   GateKey,
+  SharePin,
+  GatePass,
 }
 
 impl LockScope {
   fn per_ip(self) -> u32 {
     match self {
-      Self::AdminLogin => 5,
-      Self::GateKey => 10,
+      Self::AdminLogin | Self::SharePin => 5,
+      Self::GateKey | Self::GatePass => 10,
     }
   }
 }
@@ -190,6 +192,18 @@ async fn notify(
       "门禁访问凭证触发锁定".into(),
       format!(
         "来源 {source} {target}连续凭证失败 {count} 次，已锁定 {minutes} 分钟"
+      ),
+    ),
+    (LockScope::SharePin, _) => (
+      "临时分享访问密码触发锁定".into(),
+      format!(
+        "来源 {source} {target}连续输错访问密码 {count} 次，已锁定 {minutes} 分钟"
+      ),
+    ),
+    (LockScope::GatePass, _) => (
+      "门禁临时通行证触发锁定".into(),
+      format!(
+        "来源 {source} {target}连续通行证验证失败 {count} 次，已锁定 {minutes} 分钟"
       ),
     ),
     (LockScope::AdminLogin, LockKind::PerIp) => (

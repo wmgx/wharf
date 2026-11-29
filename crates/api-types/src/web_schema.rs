@@ -12,6 +12,11 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::AppAccountView>();
   let _ = generator.subschema_for::<view::GateKeyView>();
   let _ = generator.subschema_for::<view::GateKeyRequest>();
+  let _ = generator.subschema_for::<view::GatePassView>();
+  let _ = generator.subschema_for::<view::GatePassCreateRequest>();
+  let _ = generator.subschema_for::<view::GatePassCreated>();
+  let _ = generator.subschema_for::<view::ShareProtection>();
+  let _ = generator.subschema_for::<view::ShareView>();
   let _ = generator.subschema_for::<view::OidcView>();
   let _ = generator.subschema_for::<view::OidcSettingsRequest>();
   let _ = generator.subschema_for::<view::OidcSecretView>();

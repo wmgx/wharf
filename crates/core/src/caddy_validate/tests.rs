@@ -360,6 +360,7 @@ fn global_caddy_directive_order() {
       core: "http://127.0.0.1:7700".into(),
       skip_paths: vec![],
       takeover: None,
+      share_mode: None,
     }),
     auth: BasicAuth::parse("admin $2b$12$abc"),
     ..Default::default()

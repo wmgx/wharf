@@ -306,6 +306,8 @@ fn read_when_no_args(command: &str) -> bool {
       | "alert set"
       | "alert options"
       | "token set"
+      | "gate key set"
+      | "share"
       | "sso email"
       | "secret restrict"
       | "external set"
@@ -342,6 +344,7 @@ fn effect(
       | "token list"
       | "token explain"
       | "gate key list"
+      | "gate pass list"
       | "core snapshot list"
   ) {
     return ("read", &["admin"]);
@@ -539,6 +542,10 @@ fn returns(command: &str) -> Option<&'static str> {
     "service list" | "service show" => "service_view",
     "gateway list" | "gateway show" => "gateway_view",
     "route list" => "route_view",
+    "share list" => "share_view",
+    "gate key list" => "gate_key",
+    "gate pass list" => "gate_pass",
+    "gate pass add" => "gate_pass_created",
     "doctor" => "doctor",
     "network" => "network",
     "data" => "data",

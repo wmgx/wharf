@@ -34,6 +34,7 @@ mod exec_command;
 mod external;
 mod files;
 mod fleet;
+mod gate;
 mod gh;
 mod knowledge;
 mod lint_cmd;
@@ -53,6 +54,7 @@ mod secret_import;
 mod selfcmd;
 mod server;
 mod service_checks;
+mod share;
 mod task;
 mod task_artifacts;
 mod token;
@@ -344,24 +346,14 @@ pub enum Command {
     #[arg(long)]
     relay: bool,
   },
-  /// 临时分享：给服务生成一个随机子域名，到期后自动失效。用入口上的泛域名证书，不用等签证书。
-  /// 例：`wharf share blog --ttl 2h --apply`。查看用 `wharf route list`，删除用 `wharf route rm`。
+  /// 临时分享：无参数列出全部临时分享；传服务名与 `--ttl` 创建随机子域名分享，支持 `list` / `renew` / `prune`。
+  /// 例：`wharf share blog --ttl 2h --pin auto --apply`、`wharf share renew <host> --ttl 4h --apply`、`wharf share prune --apply`。
+  #[command(args_conflicts_with_subcommands = true)]
   Share {
-    name: String,
-    /// 多久后失效，例如 30m、2h、1d，最长 7d。
-    #[arg(long)]
-    ttl: String,
-    /// 端口名，服务只有一个端口时可以不填。
-    #[arg(long)]
-    port: Option<String>,
-    /// 入口，不填用默认入口。
-    #[arg(long)]
-    gateway: Option<String>,
-    /// 入口开了多个泛域名证书时选一个 zone。
-    #[arg(long)]
-    zone: Option<String>,
+    #[command(subcommand)]
+    cmd: Option<share::ShareCmd>,
     #[command(flatten)]
-    apply: ApplyFlags,
+    create: Box<share::ShareCreateArgs>,
   },
   /// 在宿主机执行一次非交互 shell 命令。
   Exec {
@@ -421,9 +413,9 @@ pub enum Command {
   /// 路由（域名）。
   #[command(subcommand)]
   Route(RouteCmd),
-  /// 门禁访问凭证。
+  /// 门禁管理：访问凭证（`key`）与一次性/限次临时通行链接（`pass`）。
   #[command(subcommand)]
-  Gate(GateCmd),
+  Gate(gate::GateCmd),
   /// 厂商账号（Cloudflare）。
   #[command(subcommand)]
   Account(AccountCmd),
@@ -2713,6 +2705,9 @@ fn quiet_supported(
         | ["task", "ls"]
         | ["sso", "account", "list"]
         | ["notify" | "gate", "key", "list"]
+        | ["gate", "pass", "list"]
+        | ["share"]
+        | ["share", "list"]
         | [
           "server"
             | "service"
@@ -2857,24 +2852,6 @@ pub enum EgressCmd {
   Presets,
 }
 
-#[derive(Subcommand)]
-pub enum GateCmd {
-  #[command(subcommand)]
-  Key(GateKeyCmd),
-}
-#[derive(Subcommand)]
-pub enum GateKeyCmd {
-  Add {
-    name: String,
-    #[arg(long = "host", required = true)]
-    hosts: Vec<String>,
-  },
-  List,
-  Rm {
-    name: String,
-  },
-}
-
 #[test]
 fn limits_autoupdate_serverset_watchunit_readonly() {
   for args in [
@@ -2887,6 +2864,8 @@ fn limits_autoupdate_serverset_watchunit_readonly() {
     &["server", "watch-unit", "s1", "app.service"],
     &["route", "guard", "a.test"],
     &["token", "set", "example"],
+    &["gate", "key", "set", "example"],
+    &["share"],
     &["sso", "email"],
     &["secret", "restrict", "EXAMPLE"],
     &["external", "set", "example"],
@@ -2897,6 +2876,85 @@ fn limits_autoupdate_serverset_watchunit_readonly() {
     );
     assert!(cli.is_ok(), "{args:?}");
   }
+}
+
+#[test]
+fn share_and_gate_cli_parsing() {
+  for args in [
+    &["share"][..],
+    &["share", "list"],
+    &[
+      "share",
+      "blog",
+      "--ttl",
+      "2h",
+      "--pin",
+      "auto",
+      "--max-uses",
+      "3",
+      "--keep",
+      "--apply",
+    ],
+    &["share", "blog", "--ttl", "2h", "--gate"],
+    &["share", "blog", "--ttl", "2h", "--auth"],
+    &["share", "renew", "a.example.test", "--ttl", "4h", "--keep"],
+    &["share", "prune", "--exhausted", "--apply"],
+    &[
+      "gate",
+      "key",
+      "add",
+      "ci",
+      "--host",
+      "a.test",
+      "--expires",
+      "7d",
+      "--paths",
+      "/api/*",
+      "--from",
+      "10.0.0.0/8",
+      "--max-uses",
+      "5",
+    ],
+    &[
+      "gate",
+      "key",
+      "set",
+      "ci",
+      "--add-path",
+      "/metrics",
+      "--unset-max-uses",
+      "--dry-run",
+    ],
+    &[
+      "gate",
+      "pass",
+      "add",
+      "a.test",
+      "--ttl",
+      "2h",
+      "--uses",
+      "1",
+      "--session-ttl",
+      "1h",
+      "--note",
+      "demo",
+    ],
+    &["gate", "pass", "list"],
+    &["gate", "pass", "rm", "gp_123"],
+  ] {
+    let cli = Cli::try_parse_from(
+      std::iter::once("wharf").chain(args.iter().copied()),
+    );
+    assert!(cli.is_ok(), "{args:?}: {:?}", cli.err());
+  }
+  // --pin 与 --gate 互斥
+  assert!(
+    Cli::try_parse_from([
+      "wharf", "share", "blog", "--ttl", "2h", "--pin", "1234",
+      "--gate"
+    ])
+    .is_err()
+  );
 }
 
 #[cfg(test)]

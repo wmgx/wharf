@@ -109,6 +109,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .delete(crate::gate::remove_key),
     )
     .route(
+      "/api/gate/passes",
+      get(crate::gate::passes::list_passes)
+        .post(crate::gate::passes::create_pass),
+    )
+    .route(
+      "/api/gate/passes/{id}",
+      axum::routing::delete(crate::gate::passes::remove_pass),
+    )
+    .route(
       "/.well-known/openid-configuration",
       get(crate::oidc::discovery),
     )
@@ -132,7 +141,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/gate/login", get(crate::gate::login))
     .route("/gate/refresh", axum::routing::any(crate::gate::refresh))
     .route("/gate/site/login", get(crate::gate::site_login))
-    .route("/gate/site/gate", get(crate::gate::site_gate))
+    .route(
+      "/gate/site/gate",
+      get(crate::gate::site_gate).post(crate::gate::site_gate_post),
+    )
     .route("/gate/site/logout", get(crate::gate::site_logout))
     .route(
       "/gate/site/{*path}",
@@ -614,6 +626,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::logs_stream::gateway),
     )
     .route("/api/routes", get(list_routes))
+    .route("/api/shares", get(crate::share::list))
     .route(
       "/api/routes/{host}/access-logs",
       get(crate::access_logs::route),
@@ -2395,6 +2408,7 @@ fn matches_route(q: &RouteListQuery, v: &RouteView) -> bool {
       || (!v.spec.internal
         && !v.spec.disabled
         && !v.spec.auth
+        && v.spec.share_pin_hash.is_none()
         && v.spec.sso.as_ref().is_none_or(|s| s.public)))
 }
 
@@ -3018,6 +3032,7 @@ fn revoke_credentials(
     "UPDATE agents SET join_token_hash = NULL, join_expires_at = NULL WHERE join_token_hash IS NOT NULL",
     [],
   ).map_err(sql_err)?;
+  crate::gate::passes::revoke_all(&tx, crate::db::now_ms())?;
   crate::gate::revocations::record_all(&tx)?;
   crate::gate::revocations::rotate_refresh_seed(&tx)?;
   crate::oidc::rotate_refresh_seed(&tx)?;

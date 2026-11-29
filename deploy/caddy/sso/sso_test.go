@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -635,5 +636,127 @@ func TestRefreshSurvivesFirstClientCancellation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("第二个请求没有收到刷新结果")
+	}
+}
+
+func TestCheckKeyForwardsPathAndClientIP(t *testing.T) {
+	var gotPath, gotRaw, gotIP, gotShare string
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.Header.Get("X-Wharf-Path")
+		gotRaw = r.Header.Get("X-Wharf-Raw-Path")
+		gotIP = r.Header.Get("X-Forwarded-For")
+		gotShare = r.Header.Get("X-Wharf-Share")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer core.Close()
+	s := plugin(t, core.URL)
+	r := httptest.NewRequest("GET", "https://a.example.test/api/v1/items%2F1", nil)
+	r.RemoteAddr = "172.18.0.1:43210"
+	r.Header.Set("X-Wharf-Key", "wgk_test")
+	r.Header.Set("X-Wharf-Path", "/spoofed")
+	r.Header.Set("X-Wharf-Share", "consume")
+	ctx := context.WithValue(r.Context(), caddyhttp.VarsCtxKey, map[string]any{
+		caddyhttp.ClientIPVarKey: "203.0.113.9",
+	})
+	r = r.WithContext(ctx)
+	w := httptest.NewRecorder()
+	reached := false
+	err := s.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached = true
+		if r.Header.Get("X-Wharf-Path") != "" || r.Header.Get("X-Wharf-Share") != "" {
+			t.Error("未剥离内部门禁请求头")
+		}
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}))
+	if err != nil || !reached || w.Code != http.StatusOK {
+		t.Fatalf("放行失败: err=%v reached=%v code=%d", err, reached, w.Code)
+	}
+	if gotPath != "/api/v1/items/1" || gotRaw != "/api/v1/items%2F1" || gotIP != "203.0.113.9" || gotShare != "" {
+		t.Fatalf("转发头不对: path=%q raw=%q ip=%q share=%q", gotPath, gotRaw, gotIP, gotShare)
+	}
+}
+
+func TestShareModePinAndCount(t *testing.T) {
+	var parsed SSO
+	d := caddyfile.NewTestDispenser(`wharf_sso {
+		public_key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+		core http://127.0.0.1:7700
+		login http://127.0.0.1:7700
+		share_mode pin
+	}`)
+	if err := parsed.UnmarshalCaddyfile(d); err != nil || parsed.ShareMode != "pin" {
+		t.Fatalf("解析 share_mode pin 失败: err=%v mode=%q", err, parsed.ShareMode)
+	}
+	var bad SSO
+	if err := bad.UnmarshalCaddyfile(caddyfile.NewTestDispenser(`wharf_sso { share_mode bad }`)); err == nil {
+		t.Fatal("非法 share_mode 应报错")
+	}
+
+	var consumeCalls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Wharf-Share") == "consume" {
+			if consumeCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusGone)
+				fmt.Fprint(w, "次数已用完")
+			}
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer core.Close()
+
+	// pin 模式：HTML 跳 /_wharf/gate，非 HTML 返回 401，且不接受 X-Wharf-Key。
+	pinSite := plugin(t, core.URL)
+	pinSite.ShareMode = "pin"
+	app := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	rHTML := httptest.NewRequest("GET", "https://s.example.test/docs?a=1", nil)
+	rHTML.Header.Set("Accept", "text/html")
+	rHTML.Header.Set("X-Wharf-Key", "wgk_ignored")
+	wHTML := httptest.NewRecorder()
+	if err := pinSite.ServeHTTP(wHTML, rHTML, app); err != nil {
+		t.Fatal(err)
+	}
+	if wHTML.Code != http.StatusFound || wHTML.Header().Get("Location") != "/_wharf/gate?rd=%2Fdocs%3Fa%3D1" {
+		t.Fatalf("pin 模式 HTML 跳转不对: code=%d loc=%q", wHTML.Code, wHTML.Header().Get("Location"))
+	}
+	rAPI := httptest.NewRequest("GET", "https://s.example.test/data.json", nil)
+	rAPI.Header.Set("X-Wharf-Key", "wgk_ignored")
+	wAPI := httptest.NewRecorder()
+	if err := pinSite.ServeHTTP(wAPI, rAPI, app); err != nil {
+		t.Fatal(err)
+	}
+	if wAPI.Code != http.StatusUnauthorized {
+		t.Fatalf("pin 模式非 HTML 应返回 401，收到 %d", wAPI.Code)
+	}
+
+	// count 模式：HTML 跳确认页；非 HTML 调 consume，第 1 次 200，第 2 次 410。
+	countSite := plugin(t, core.URL)
+	countSite.ShareMode = "count"
+	wCountHTML := httptest.NewRecorder()
+	if err := countSite.ServeHTTP(wCountHTML, rHTML, app); err != nil {
+		t.Fatal(err)
+	}
+	if wCountHTML.Code != http.StatusFound || wCountHTML.Header().Get("Location") != "/_wharf/gate?rd=%2Fdocs%3Fa%3D1" {
+		t.Fatalf("count 模式 HTML 跳转不对: code=%d loc=%q", wCountHTML.Code, wCountHTML.Header().Get("Location"))
+	}
+	wFirst := httptest.NewRecorder()
+	if err := countSite.ServeHTTP(wFirst, httptest.NewRequest("GET", "https://s.example.test/file.bin", nil), app); err != nil {
+		t.Fatal(err)
+	}
+	if wFirst.Code != http.StatusOK {
+		t.Fatalf("count 模式首次非 HTML 应放行，收到 %d", wFirst.Code)
+	}
+	wSecond := httptest.NewRecorder()
+	if err := countSite.ServeHTTP(wSecond, httptest.NewRequest("GET", "https://s.example.test/file.bin", nil), app); err != nil {
+		t.Fatal(err)
+	}
+	if wSecond.Code != http.StatusGone || !strings.Contains(wSecond.Body.String(), "次数已用完") {
+		t.Fatalf("count 模式耗尽应返回 410，收到 %d body=%q", wSecond.Code, wSecond.Body.String())
 	}
 }

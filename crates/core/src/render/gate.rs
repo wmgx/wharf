@@ -62,5 +62,12 @@ pub(super) fn render_gate(
   if !gate.trusted.is_empty() {
     out.push_str(&format!("\t\ttrust {}\n", gate.trusted.join(" ")));
   }
+  if let Some(mode) = gate.share_mode {
+    let value = match mode {
+      super::ShareGateMode::Pin => "pin",
+      super::ShareGateMode::Count => "count",
+    };
+    out.push_str(&format!("\t\tshare_mode {value}\n"));
+  }
   out.push_str("\t}\n");
 }

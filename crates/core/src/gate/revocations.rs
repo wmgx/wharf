@@ -116,6 +116,13 @@ fn record(c: &Connection, user: String) -> Result<(), ApiError> {
   save(c, &values)
 }
 
+pub(crate) fn record_subject(
+  c: &Connection,
+  subject: String,
+) -> Result<(), ApiError> {
+  record(c, subject)
+}
+
 pub(crate) fn record_all(c: &Connection) -> Result<(), ApiError> {
   if let Some(user) = admin_name(c)? {
     record(c, user)?;

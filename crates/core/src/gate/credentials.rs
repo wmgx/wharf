@@ -1,4 +1,4 @@
-use super::{cookie, gate_cookie, rt_key, session};
+use super::{cookie, rt_key, session};
 use crate::db::{Db, now_ms};
 use axum::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -85,7 +85,7 @@ fn probe_cookie_is_audience_bound_and_short_lived() {
   assert!(verify(&key, &token, "app.example.test", 130).is_none());
 }
 
-pub(super) fn rt_sign(
+pub(crate) fn rt_sign(
   key: &[u8],
   hash: &str,
   host: &str,
@@ -129,18 +129,30 @@ pub(super) fn access_cookie(
   host: &str,
   now: i64,
 ) -> String {
-  // 只给隔离 lab 缩短凭据，不改变正式的十分钟有效期。
-  let ttl = std::env::var("WHARF_GATE_ACCESS_SECS")
+  access_cookie_capped(key, user, host, now, ACCESS_TTL, true)
+}
+
+pub(crate) fn access_cookie_capped(
+  key: &SigningKey,
+  user: &str,
+  host: &str,
+  now: i64,
+  max_ttl: i64,
+  secure: bool,
+) -> String {
+  // 只给隔离 lab 缩短凭据，不改变正式的十分钟有效期；临时会话不超过剩余时长。
+  let base = std::env::var("WHARF_GATE_ACCESS_SECS")
     .ok()
     .and_then(|v| v.parse::<i64>().ok())
     .filter(|n| *n > 0 && *n <= ACCESS_TTL)
     .unwrap_or(ACCESS_TTL);
+  let ttl = base.min(max_ttl.max(1));
   let token = if ttl == ACCESS_TTL {
     sign(key, user, host, now)
   } else {
     sign_ttl(key, user, host, now, ttl)
   };
-  gate_cookie("wharf_gate", &token, ttl)
+  super::gate_cookie_secure("wharf_gate", &token, ttl, secure)
 }
 pub(super) async fn rt_user(
   db: &Db,
@@ -285,7 +297,7 @@ mod tests {
     let response = site_gate(
       State(state),
       Query(SiteQuery {
-        code: code.clone(),
+        code: Some(code.clone()),
         rd: None,
       }),
       ConnectInfo("203.0.113.19:12345".parse().unwrap()),
