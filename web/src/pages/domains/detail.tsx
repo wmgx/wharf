@@ -182,10 +182,7 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
             return { value: g.name, label: g.name, disabled: off, hint: off ? `不支持：${blockers.join("、")}` : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}` };
           })} />
         </Field>
-        <Facts items={[
-          ["走法", hopOf(route, status).text],
-          ["DNS", route.spec.dns === "manual" && "手动 DNS"],
-        ]} />
+        <Facts items={[["走法", hopOf(route, status).text]]} />
         {!isRedirect && <label className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}>
           <Checkbox checked={internal} disabled={tunnel} onCheckedChange={(v) => setInternal(v === true)} />只在内网访问
           {tunnel && <span className="text-xs text-muted-foreground">隧道入口不支持</span>}
