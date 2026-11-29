@@ -909,11 +909,6 @@ mod tests {
       );
     }
   }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
 
   #[test]
   fn core_move_options_all_have_help() {
