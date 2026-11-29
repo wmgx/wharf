@@ -44,7 +44,6 @@ use crate::{
   world::{KIND_SERVER, gateway_project, server_not_found},
 };
 
-#[derive(Debug)]
 pub struct AppError(pub ApiError);
 
 impl From<ApiError> for AppError {

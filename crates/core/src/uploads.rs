@@ -845,6 +845,7 @@ mod security_tests {
       Query(PullCodeQuery { deployment: None }),
     )
     .await
+    .map_err(|e| e.0)
     .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(

@@ -174,6 +174,7 @@ async fn deploy_hook_crud_debounce_and_freeze_gate() {
     }),
   )
   .await
+  .map_err(|e| e.0)
   .unwrap();
   let url1 = created.url.unwrap();
   let tok1 = url1.rsplit('/').next().unwrap().to_string();
@@ -181,6 +182,7 @@ async fn deploy_hook_crud_debounce_and_freeze_gate() {
   let Json(shown) =
     show(State(state.clone()), auth(), Path("git-app".into()))
       .await
+      .map_err(|e| e.0)
       .unwrap();
   assert!(shown.url.is_none());
   assert!(
@@ -202,6 +204,7 @@ async fn deploy_hook_crud_debounce_and_freeze_gate() {
     }),
   )
   .await
+  .map_err(|e| e.0)
   .unwrap();
   let tok2 =
     rotated.url.unwrap().rsplit('/').next().unwrap().to_string();
