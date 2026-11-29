@@ -172,8 +172,11 @@ impl Ops {
       }
     }
     let mut watch = load(&path)?;
-    if !watch.acknowledged {
-      watch.rolled_back = false;
+    if watch.rolled_back || watch.rollback_authorized {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "本次搬迁已回退",
+      ));
     }
     watch.url_reverted = false;
     watch.deadline.get_or_insert(deadline(job.watchdog_secs)?);
@@ -268,12 +271,20 @@ impl Ops {
         self.cleanup_move_stage(&job.move_id, ctx).await?;
       }
       CoreMoveAction::CheckOld { container_id } => {
+        result.stop_scheduled = watch.old.as_deref()
+          == Some(&container_id)
+          && watch.stop_at.is_some()
+          && !watch.rolled_back
+          && !watch.rollback_authorized;
         result.stopped = watch.old.as_deref() == Some(&container_id)
           && !watch.rolled_back
           && !watch.rollback_authorized
           && self.core_container(&container_id, ctx).await?["State"]
             ["Running"]
             == false;
+        result.rolled_back =
+          watch.rolled_back || watch.rollback_authorized;
+        return Ok(result);
       }
       CoreMoveAction::StartOld {
         container_id,
@@ -334,14 +345,15 @@ impl Ops {
         let recovery = Ctx::detached();
         let ctx = &recovery;
         let core = self.core_container(&container_id, ctx).await?;
-        if watch.acknowledged || watch.rollback_authorized {
+        if watch.acknowledged
+          || watch.rollback_authorized
+          || watch.rolled_back
+        {
           return Err(ApiError::new(
             ErrorCode::Conflict,
             "旧控制面已经确认退役",
           ));
         }
-        watch.rolled_back = false;
-        watch.rollback_authorized = false;
         let joined = self.move_identity()?;
         if joined.core_url != url {
           watch.previous_url.get_or_insert(joined.core_url);
@@ -379,13 +391,24 @@ impl Ops {
         if !project.starts_with("wharf-gw-")
           || !valid_id(&hash, 64)
           || watch.acknowledged
+          || watch.rolled_back
+          || watch.rollback_authorized
         {
           return Err(invalid());
         }
-        watch.rolled_back = false;
         let lock = self.lock_for(&project);
         let _gateway = lock.lock().await;
         let conf = self.docker.project_dir(&project).join("conf");
+        if watch.next_gateways.get(&project).map_or_else(
+          || {
+            watch.gateways.contains_key(&project)
+              && fs::read_to_string(conf.join(CONFIG_HASH_FILE))
+                .is_ok_and(|current| current == hash)
+          },
+          |pending| pending.hash == hash,
+        ) {
+          return Ok(result);
+        }
         if !watch.gateways.contains_key(&project) {
           watch.gateways.insert(
             project.clone(),
@@ -551,7 +574,6 @@ impl Ops {
       let mut joined = self.move_identity()?;
       joined.core_url = url.clone();
       joined.save(&self.data_dir).map_err(|_| journal_error())?;
-      self.move_reconnect.notify_one();
     }
     watch.deadline = None;
     watch.old = None;
@@ -815,6 +837,8 @@ impl Ops {
                 "控制面搬迁看门狗恢复失败：{:?}",
                 error.code
               );
+            } else {
+              ops.move_reconnect.notify_one();
             }
           } else if watch.reload_at.is_some_and(|at| at <= unix_ms())
           {
@@ -829,6 +853,8 @@ impl Ops {
                   "恢复控制面入口失败：{:?}",
                   error.code
                 );
+              } else {
+                ops.move_reconnect.notify_one();
               }
             }
           } else if let Some(id) = watch.old.clone()

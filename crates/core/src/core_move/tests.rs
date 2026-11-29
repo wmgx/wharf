@@ -1,5 +1,6 @@
 use super::*;
 use tower::ServiceExt;
+use wharf_api_types::agent::{CoreMoveAction, CoreMoveControlJob};
 
 async fn restarted_fence(
   with_pending: bool,
@@ -31,6 +32,8 @@ async fn restarted_fence(
           bundle_size: None,
           previously_safe: false,
           staged_container: None,
+          cutover_gateways_queued: false,
+          cutover_target_url_started: false,
           previous_routes: Default::default(),
           participants: vec![],
           cutover_timeout_secs: None,
@@ -335,6 +338,134 @@ async fn cutover_without_sso_does_not_initialize_gate_seeds() {
       .unwrap()
       .is_none()
   );
+}
+
+async fn cutover_fixture(
+  phase: &str,
+) -> (tempfile::TempDir, Arc<AppState>, FenceRequest) {
+  let (dir, state) = restarted_fence(true).await;
+  let mut p = state
+    .db
+    .call(|c| Ok(cutover::load(c)?.unwrap()))
+    .await
+    .unwrap();
+  p.status.phase = phase.into();
+  p.status.from = "s1".into();
+  p.plan.listen = "127.0.0.1:7700".into();
+  p.plan.core_url = "https://core.example.test".into();
+  persist_phase(&state, &p).await.unwrap();
+  let fence = FenceRequest {
+    move_id: p.status.move_id,
+    confirm: "core-move/s2".into(),
+    fence_token: OneTimeSecret("fixture".into()),
+  };
+  (dir, state, fence)
+}
+
+fn disconnect_on_set_core_url(state: &Arc<AppState>) {
+  let weak = Arc::downgrade(state);
+  state.hub.mock_core_move_agent("s2", move |op| match op {
+    AgentOp::CoreMoveControl(CoreMoveControlJob {
+      action: CoreMoveAction::CheckStaged { .. },
+      ..
+    }) => Some(Ok(serde_json::json!({"container_id": "target"}))),
+    AgentOp::SetCoreUrl(_) => {
+      weak.upgrade().unwrap().hub.disconnect("s2");
+      None
+    }
+    _ => panic!("unexpected RPC: {op:?}"),
+  });
+}
+
+#[tokio::test]
+async fn cutover_queues_old_stop_when_target_disconnects_before_url_reply()
+ {
+  let (_dir, state, fence) = cutover_fixture("staged").await;
+  disconnect_on_set_core_url(&state);
+  state.hub.mock_core_move_agent("s1", |op| {
+    assert!(matches!(
+      op,
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::StopOld { .. },
+        ..
+      })
+    ));
+    Some(Ok(serde_json::json!({})))
+  });
+  let status = cutover::cutover_inner(&state, &fence).await.unwrap();
+  assert_eq!(status.phase, "cutting_over");
+  assert!(!state.hub.is_online("s2"));
+}
+
+#[tokio::test]
+async fn cutover_replays_old_stop_after_target_has_left_source() {
+  let (_dir, state, fence) = cutover_fixture("staged").await;
+  disconnect_on_set_core_url(&state);
+  let mut failed = false;
+  state.hub.mock_core_move_agent("s1", move |op| {
+    assert!(matches!(
+      op,
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::StopOld { .. },
+        ..
+      })
+    ));
+    Some(if std::mem::replace(&mut failed, true) {
+      Ok(serde_json::json!({}))
+    } else {
+      Err(crate::hub::offline("s1"))
+    })
+  });
+  let error =
+    cutover::cutover_inner(&state, &fence).await.unwrap_err();
+  assert_eq!(error.code, ErrorCode::AgentOffline);
+  let pending = state
+    .db
+    .call(|c| Ok(cutover::load(c)?.unwrap()))
+    .await
+    .unwrap();
+  assert_eq!(pending.status.phase, "cutting_over");
+  assert!(pending.cutover_gateways_queued);
+  assert!(pending.cutover_target_url_started);
+  assert!(!state.hub.is_online("s2"));
+  cutover::cutover_inner(&state, &fence).await.unwrap();
+}
+
+#[tokio::test]
+async fn source_commit_bounds_check_old_on_a_stale_connection() {
+  let (_dir, state, fence) = cutover_fixture("cutting_over").await;
+  state.hub.mock_core_move_agent("s1", |op| {
+    assert!(matches!(
+      op,
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::CheckOld { .. },
+        ..
+      })
+    ));
+    None
+  });
+  let error = tokio::time::timeout(
+    Duration::from_secs(5),
+    cutover::commit_inner(
+      &state,
+      Auth {
+        name: "administrator".into(),
+        perms: Default::default(),
+        expires_at: None,
+        allowed_from: vec![],
+        services: None,
+        human: false,
+      },
+      cutover::CommitRequest {
+        fence,
+        force_fence: false,
+      },
+    ),
+  )
+  .await
+  .unwrap()
+  .unwrap_err();
+  assert_eq!(error.0.code, ErrorCode::AgentOffline);
 }
 
 #[tokio::test(start_paused = true)]

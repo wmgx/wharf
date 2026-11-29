@@ -1630,12 +1630,14 @@ impl Hub {
       AgentOp::RotateAgentKey(job)
         if matches!(job.phase, wharf_api_types::agent::KeyRotatePhase::Activate)
     );
+    let changes_core_url = matches!(&op, AgentOp::SetCoreUrl(_));
     let sent = tokio::select! {
       biased;
       _ = cancel.cancelled() => {
         lock(&conn.pending).remove(&id);
         return Err(ApiError::new(ErrorCode::Cancelled, "已取消"));
       },
+      _ = conn.closed.cancelled() => return Err(offline(server)),
       sent = tokio::time::timeout(
       Duration::from_secs(5),
       conn.tx.send(CoreMsg::Request {
@@ -1660,6 +1662,7 @@ impl Hub {
       ApiError::new(code, message)
     };
     let result = tokio::select! {
+      biased;
       result = &mut rx => result.unwrap_or_else(|_| Err(offline(server))),
       _ = conn.closed.cancelled() => Err(offline(server)),
       _ = tokio::time::sleep(timeout + cancel_grace.unwrap_or(GRACE)) => Err(abort(
@@ -1681,6 +1684,15 @@ impl Hub {
           Err(abort(ErrorCode::Cancelled, "已取消".into()))
         }
       },
+    };
+    // SetCoreUrl can close this socket after persisting the new URL.
+    let result = match result {
+      Err(e)
+        if changes_core_url && e.code == ErrorCode::AgentOffline =>
+      {
+        Ok(serde_json::Value::Null)
+      }
+      other => other,
     };
     let value = result.map_err(|e| {
       // 请求已发出，断线不能证明 agent 没有切换密钥。
