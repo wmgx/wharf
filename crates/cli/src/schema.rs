@@ -272,6 +272,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "service_session",
       schema_for!(wharf_api_types::agent::ServiceSession),
     ),
+    ("registry", schema_for!(view::RegistryCredView)),
   ])
 }
 

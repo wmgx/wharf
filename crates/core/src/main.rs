@@ -127,6 +127,7 @@ mod quality;
 mod rdap;
 mod redact;
 mod refs;
+mod registry_creds;
 mod render;
 mod report;
 mod report_guard;

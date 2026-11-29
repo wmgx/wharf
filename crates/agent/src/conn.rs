@@ -373,6 +373,7 @@ async fn handshake(
     files_upload_v2: true,
     host_ops_v1: true,
     service_sessions: true,
+    registry_v1: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

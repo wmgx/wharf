@@ -116,10 +116,29 @@ struct Conn {
   backup_v2: bool,
   build_v2: bool,
   build_v3: bool,
+  registry_v1: bool,
   deploy_v2: bool,
   safe_rollback: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
+}
+
+fn strip_pull_creds(op: &mut AgentOp) {
+  match op {
+    AgentOp::ResolveImages(j) => j.pull.creds.clear(),
+    AgentOp::ResolveCommit(j) => j.pull.creds.clear(),
+    AgentOp::ProjectUp(j) => j.pull.creds.clear(),
+    AgentOp::GatewayApply(j) => j.up.pull.creds.clear(),
+    AgentOp::Restic(j) => j.pull.creds.clear(),
+    AgentOp::CoreMovePrepare(j) => j.pull.creds.clear(),
+    AgentOp::Build(j) => j.pull.creds.clear(),
+    AgentOp::EdgeBuild(j) => j.pull.creds.clear(),
+    AgentOp::Upgrade(j) | AgentOp::UpgradePrepare(j) => {
+      j.pull.creds.clear()
+    }
+    AgentOp::TaskRun(j) => j.pull.creds.clear(),
+    _ => {}
+  }
 }
 
 fn check_data_cleanup(
@@ -690,6 +709,26 @@ impl Hub {
       .ok_or_else(|| offline(server))?;
     if conn.upgrade_only || !conn.build_v3 {
       return Err(crate::build::old_build_v3_agent(server, what));
+    }
+    Ok(conn.conn_id)
+  }
+
+  pub fn supports_registry_v1(&self, server: &str) -> bool {
+    self.registry_v1_conn_id(server, "").is_ok()
+  }
+
+  pub(crate) fn registry_v1_conn_id(
+    &self,
+    server: &str,
+    what: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.registry_v1 {
+      return Err(crate::build::old_registry_v1_agent(server, what));
     }
     Ok(conn.conn_id)
   }
@@ -1310,6 +1349,9 @@ impl Hub {
     ),
     cancel: &CancellationToken,
   ) -> Result<T, ApiError> {
+    if conn.upgrade_only || !conn.registry_v1 {
+      strip_pull_creds(&mut op);
+    }
     if matches!(
       &op,
       AgentOp::CoreMoveCheck(_)
@@ -1577,6 +1619,14 @@ impl Hub {
         && (conn.upgrade_only || !conn.build_v3)
       {
         return Err(crate::build::old_build_v3_agent(server, what));
+      }
+      if job.push_to.is_some()
+        && (conn.upgrade_only || !conn.registry_v1)
+      {
+        return Err(crate::build::old_registry_v1_agent(
+          server,
+          "构建后推送镜像（push_to）",
+        ));
       }
     }
     let workload_egress = match &op {
@@ -2021,6 +2071,7 @@ async fn handle_socket(
     backup_v2,
     build_v2,
     build_v3,
+    registry_v1,
     deploy_v2,
     safe_rollback,
     key_rotation,
@@ -2223,6 +2274,7 @@ async fn handle_socket(
     backup_v2,
     build_v2,
     build_v3,
+    registry_v1,
     deploy_v2,
     safe_rollback,
     upgrade_only,

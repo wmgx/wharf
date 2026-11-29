@@ -51,6 +51,120 @@ impl Drop for TempCompose {
   }
 }
 
+/// 临时 `DOCKER_CONFIG` 目录：仅写入目标仓库凭据，权限 `0700`/`0600`，Drop 时覆写清零并删除。
+pub(crate) struct DockerAuthDir {
+  dir: PathBuf,
+  config: PathBuf,
+}
+
+impl DockerAuthDir {
+  /// 为 `hosts` 里匹配 `policy.creds` 的仓库生成 `config.json`。
+  /// `hosts` 为 `None` 时写入全部已配置凭据（用于 `docker build` 多阶段基础镜像）。
+  pub(crate) fn create(
+    data_dir: &Path,
+    policy: &PullPolicy,
+    hosts: Option<&[&str]>,
+  ) -> Result<Option<Self>, ApiError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{
+      io::Write as _,
+      os::unix::fs::{
+        DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _,
+      },
+    };
+
+    let allowed_norm: Option<Vec<String>> = hosts.map(|list| {
+      list
+        .iter()
+        .map(|h| {
+          wharf_api_types::build::normalize_registry_host(h)
+            .unwrap_or_else(|_| h.to_ascii_lowercase())
+        })
+        .collect()
+    });
+    let mut auths = serde_json::Map::new();
+    for (host, cred) in &policy.creds {
+      if let Some(allowed) = &allowed_norm
+        && !allowed.iter().any(|h| h == host)
+      {
+        continue;
+      }
+      let encoded = STANDARD
+        .encode(format!("{}:{}", cred.username, cred.password.0));
+      let entry = serde_json::json!({ "auth": encoded });
+      if host == "docker.io" {
+        auths.insert(
+          "https://index.docker.io/v1/".into(),
+          entry.clone(),
+        );
+        auths.insert("docker.io".into(), entry.clone());
+        auths.insert("registry-1.docker.io".into(), entry);
+      } else {
+        auths.insert(host.clone(), entry);
+      }
+    }
+    if auths.is_empty() {
+      return Ok(None);
+    }
+    let mut rand = [0u8; 8];
+    getrandom::fill(&mut rand).map_err(|e| {
+      ApiError::internal(format!("生成随机数失败：{e}"))
+    })?;
+    let base = data_dir.join("docker-auth");
+    std::fs::create_dir_all(&base).map_err(|e| {
+      ApiError::internal(format!("创建 {} 失败：{e}", base.display()))
+    })?;
+    let _ = std::fs::set_permissions(
+      &base,
+      std::fs::Permissions::from_mode(0o700),
+    );
+    let dir = base.join(hex::encode(rand));
+    std::fs::DirBuilder::new()
+      .mode(0o700)
+      .create(&dir)
+      .map_err(|e| {
+        ApiError::internal(format!(
+          "创建临时凭据目录 {} 失败：{e}",
+          dir.display()
+        ))
+      })?;
+    let config = dir.join("config.json");
+    let body = serde_json::json!({ "auths": auths }).to_string();
+    let mut file = std::fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(&config)
+      .map_err(|e| {
+        let _ = std::fs::remove_dir_all(&dir);
+        ApiError::internal(format!("写入临时凭据文件失败：{e}"))
+      })?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+      drop(file);
+      let _ = std::fs::remove_dir_all(&dir);
+      return Err(ApiError::internal(format!(
+        "写入临时凭据文件失败：{e}"
+      )));
+    }
+    Ok(Some(Self { dir, config }))
+  }
+
+  pub(crate) fn path(&self) -> &Path {
+    &self.dir
+  }
+}
+
+impl Drop for DockerAuthDir {
+  fn drop(&mut self) {
+    if let Ok(meta) = std::fs::metadata(&self.config) {
+      let len = meta.len().min(1024 * 1024) as usize;
+      let _ = std::fs::write(&self.config, vec![0u8; len]);
+    }
+    let _ = std::fs::remove_file(&self.config);
+    let _ = std::fs::remove_dir_all(&self.dir);
+  }
+}
+
 fn parse_running_images(
   lines: &str,
   known: &[String],
@@ -691,10 +805,17 @@ impl Docker {
     &self,
     candidate: &str,
     platform: Option<&str>,
+    auth_host: Option<&str>,
     policy: &PullPolicy,
     timeout: Duration,
     ctx: &Ctx,
   ) -> Result<crate::exec::Output, ApiError> {
+    let _auth = match auth_host {
+      Some(host) => {
+        DockerAuthDir::create(&self.data_dir, policy, Some(&[host]))?
+      }
+      None => None,
+    };
     let pull_ctx = layer_progress(ctx, policy);
     let ticker = {
       let ctx = ctx.clone();
@@ -713,8 +834,12 @@ impl Docker {
       });
       (done, task)
     };
-    let result = self
-      .cmd()
+    let mut cmd = self.cmd();
+    if let Some(auth) = &_auth {
+      cmd = cmd
+        .env("DOCKER_CONFIG", auth.path().to_string_lossy().as_ref());
+    }
+    let result = cmd
       .arg("pull")
       .args(
         platform
@@ -757,6 +882,7 @@ impl Docker {
       Duration::from_secs(policy.attempt_timeout_secs.max(10));
     let (registry, path, suffix) = split_image(image);
     let name = image.strip_suffix(suffix.as_str()).unwrap_or(image);
+    let origin_ref = format!("{name}@{digest}");
     let mut candidates: Vec<String> = policy
       .mirrors
       .get(&registry)
@@ -765,14 +891,18 @@ impl Docker {
       .map(|m| format!("{}/{path}@{digest}", m.trim_end_matches('/')))
       .collect();
     if candidates.is_empty() || !policy.mirrors_only {
-      candidates.push(format!("{name}@{digest}"));
+      candidates.push(origin_ref.clone());
     }
     let mut errors = Vec::new();
     let mut rate = crate::external::RateLimit::None;
     for candidate in candidates {
       ctx.say(policy.redact(&format!("拉取 {candidate}")));
+      let auth_host =
+        (candidate == origin_ref).then_some(registry.as_str());
       let result = self
-        .pull_once(&candidate, platform, policy, timeout, ctx)
+        .pull_once(
+          &candidate, platform, auth_host, policy, timeout, ctx,
+        )
         .await;
       match result {
         Ok(_) => {
@@ -843,12 +973,17 @@ impl Docker {
   ) -> Result<(), ApiError> {
     let timeout =
       Duration::from_secs(policy.attempt_timeout_secs.max(10));
+    let (registry, _, _) = split_image(image);
     let mut errors = Vec::new();
     let mut rate = crate::external::RateLimit::None;
     for candidate in pull_candidates(image, policy) {
       ctx.say(policy.redact(&format!("拉取 {candidate}")));
+      let auth_host =
+        (candidate == image).then_some(registry.as_str());
       let result = self
-        .pull_once(&candidate, platform, policy, timeout, ctx)
+        .pull_once(
+          &candidate, platform, auth_host, policy, timeout, ctx,
+        )
         .await;
       match result {
         Ok(_) => {
@@ -901,6 +1036,96 @@ impl Docker {
       ),
       image, rate,
     ))
+  }
+
+  /// 构建完成后给镜像打目标仓库标签并推送，结束时清理临时远端标签。
+  pub async fn push(
+    &self,
+    local_image: &str,
+    push_to: &str,
+    immutable_tag: &str,
+    policy: &PullPolicy,
+    ctx: &Ctx,
+  ) -> Result<String, ApiError> {
+    let (host, repo, tags) =
+      wharf_api_types::build::push_tags(push_to, immutable_tag)?;
+    let _auth = DockerAuthDir::create(
+      &self.data_dir,
+      policy,
+      Some(&[host.as_str()]),
+    )?;
+    let push_timeout = Duration::from_secs(20 * 60);
+    let mut tagged = Vec::with_capacity(tags.len());
+    let mut digest: Option<String> = None;
+
+    let push_result: Result<(), ApiError> = async {
+      for target in &tags {
+        self
+          .cmd()
+          .args(["tag", local_image, target])
+          .timeout(Duration::from_secs(15))
+          .run(ctx)
+          .await
+          .and_then(|o| o.check(&format!("docker tag {target}")))
+          .map_err(|e| redact_pull_error(policy, e))?;
+        tagged.push(target.clone());
+        ctx.say(policy.redact(&format!("推送 {target}")));
+        let mut cmd = self.cmd().args(["push", target]);
+        if let Some(auth) = &_auth {
+          cmd = cmd.env(
+            "DOCKER_CONFIG",
+            auth.path().to_string_lossy().as_ref(),
+          );
+        }
+        let out = cmd
+          .timeout(push_timeout)
+          .stream(true)
+          .run(&layer_progress(ctx, policy))
+          .await
+          .and_then(|o| o.check(&format!("docker push {target}")))
+          .map_err(|e| redact_pull_error(policy, e))?;
+        if digest.is_none() {
+          digest = wharf_api_types::build::parse_push_digest(
+            &format!("{}\n{}", out.stdout, out.stderr),
+          );
+        }
+      }
+      if digest.is_none()
+        && let Some(first) = tags.first()
+        && let Ok(out) = self
+          .cmd()
+          .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{join .RepoDigests \",\"}}",
+            first,
+          ])
+          .timeout(Duration::from_secs(15))
+          .run(ctx)
+          .await
+        && out.success
+      {
+        digest = pick_digest(first, out.stdout.trim());
+      }
+      Ok(())
+    }
+    .await;
+
+    for target in &tagged {
+      let _ = self
+        .cmd()
+        .args(["image", "rm", target])
+        .timeout(Duration::from_secs(15))
+        .run(ctx)
+        .await;
+    }
+
+    push_result?;
+    Ok(match digest {
+      Some(d) => format!("{repo}@{d}"),
+      None => tags.into_iter().last().unwrap_or(repo),
+    })
   }
 
   pub(crate) fn read_compose(
@@ -2847,7 +3072,145 @@ esac
       git_proxy: None,
       github_mirror: None,
       registry_proxy: None,
+      creds: BTreeMap::new(),
     }
+  }
+
+  #[test]
+  fn docker_auth_dir_writes_docker_hub_aliases_and_zeroes_on_drop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use wharf_api_types::agent::{OneTimeSecret, RegistryCred};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut pol = policy(false);
+    pol.creds.insert(
+      "docker.io".into(),
+      RegistryCred {
+        username: "hubuser".into(),
+        password: OneTimeSecret("hub_pass_12345".into()),
+      },
+    );
+    pol.creds.insert(
+      "ghcr.io".into(),
+      RegistryCred {
+        username: "ghuser".into(),
+        password: OneTimeSecret("ghp_other_9999".into()),
+      },
+    );
+
+    let auth = DockerAuthDir::create(
+      tmp.path(),
+      &pol,
+      Some(&["index.docker.io"]),
+    )
+    .unwrap()
+    .unwrap();
+    let dir_path = auth.path().to_path_buf();
+    let cfg_path = dir_path.join("config.json");
+    assert_eq!(
+      std::fs::metadata(&dir_path).unwrap().permissions().mode()
+        & 0o777,
+      0o700
+    );
+    assert_eq!(
+      std::fs::metadata(&cfg_path).unwrap().permissions().mode()
+        & 0o777,
+      0o600
+    );
+    let doc: serde_json::Value = serde_json::from_str(
+      &std::fs::read_to_string(&cfg_path).unwrap(),
+    )
+    .unwrap();
+    assert!(
+      doc["auths"]["https://index.docker.io/v1/"]["auth"].is_string()
+    );
+    assert!(doc["auths"]["docker.io"]["auth"].is_string());
+    assert!(doc["auths"]["registry-1.docker.io"]["auth"].is_string());
+    assert!(doc["auths"].get("ghcr.io").is_none());
+
+    drop(auth);
+    assert!(!cfg_path.exists());
+    assert!(!dir_path.exists());
+  }
+
+  #[tokio::test]
+  async fn docker_pull_skips_auth_on_mirror_and_push_tags_digest() {
+    use wharf_api_types::agent::{OneTimeSecret, RegistryCred};
+
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let script = r#"
+case "$1" in
+  pull)
+    img="$2"
+    if [ "$img" = "ghcr.nju.edu.cn/acme/priv:1" ]; then
+      if [ -n "${DOCKER_CONFIG:-}" ]; then
+        echo "mirror unexpectedly received DOCKER_CONFIG" >&2
+        exit 99
+      fi
+      echo "mirror unauthorized" >&2
+      exit 1
+    fi
+    if [ "$img" = "ghcr.io/acme/priv:1" ]; then
+      test -n "${DOCKER_CONFIG:-}" && test -f "$DOCKER_CONFIG/config.json" || exit 98
+      echo "Status: Downloaded newer image"
+      exit 0
+    fi
+    exit 1
+    ;;
+  tag)
+    printf 'tag %s -> %s\n' "$2" "$3" >> ops.log
+    exit 0
+    ;;
+  push)
+    test -n "${DOCKER_CONFIG:-}" && test -f "$DOCKER_CONFIG/config.json" || exit 97
+    printf 'push %s\n' "$2" >> ops.log
+    echo "prod: digest: $DIGEST_FIXTURE size: 1234"
+    exit 0
+    ;;
+  image)
+    if [ "$2" = "rm" ]; then
+      printf 'rm %s\n' "$3" >> ops.log
+      exit 0
+    fi
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+"#
+    .replace("$DIGEST_FIXTURE", &digest);
+    let (tmp, docker) = fake_docker(&script);
+    let mut pol = policy(false);
+    pol.creds.insert(
+      "ghcr.io".into(),
+      RegistryCred {
+        username: "bot".into(),
+        password: OneTimeSecret("ghp_priv_token_1234".into()),
+      },
+    );
+    let ctx = Ctx::detached();
+    let mut warnings = Vec::new();
+    docker
+      .pull("ghcr.io/acme/priv:1", &pol, &ctx, &mut warnings)
+      .await
+      .unwrap();
+
+    let pushed = docker
+      .push(
+        "wharf-build/app:123456789012",
+        "ghcr.io/acme/priv:prod",
+        "git-abcdef123456",
+        &pol,
+        &ctx,
+      )
+      .await
+      .unwrap();
+    assert_eq!(pushed, format!("ghcr.io/acme/priv@{digest}"));
+    let log =
+      std::fs::read_to_string(tmp.path().join("ops.log")).unwrap();
+    assert!(log.contains("push ghcr.io/acme/priv:prod"));
+    assert!(log.contains("push ghcr.io/acme/priv:git-abcdef123456"));
+    assert!(log.contains("rm ghcr.io/acme/priv:prod"));
+    assert!(log.contains("rm ghcr.io/acme/priv:git-abcdef123456"));
   }
 
   #[test]

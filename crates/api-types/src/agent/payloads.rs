@@ -593,6 +593,13 @@ pub struct PruneRestoreResult {
 pub const SYNC_READY: &str = "ready ";
 pub const SYNC_BACKUP: &str = "WHARF_SYNC_BACKUP:";
 
+/// 私有镜像仓库登录凭据（由控制面按需随 `PullPolicy` 下发）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryCred {
+  pub username: String,
+  pub password: OneTimeSecret,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullPolicy {
   /// 例如 `{ "docker.io": ["docker.1ms.run"] }`。
@@ -610,23 +617,67 @@ pub struct PullPolicy {
   /// 镜像源总是直连。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub registry_proxy: Option<String>,
+  /// 私有镜像仓库凭据（规范化主机名 → 用户名与一次性密文密码）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub creds: BTreeMap<String, RegistryCred>,
+}
+
+fn encode_b64(input: &[u8]) -> String {
+  const TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+  for chunk in input.chunks(3) {
+    let b0 = chunk[0];
+    let b1 = chunk.get(1).copied().unwrap_or(0);
+    let b2 = chunk.get(2).copied().unwrap_or(0);
+    out.push(TABLE[(b0 >> 2) as usize] as char);
+    out
+      .push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+    if chunk.len() > 1 {
+      out.push(
+        TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char,
+      );
+    } else {
+      out.push('=');
+    }
+    if chunk.len() > 2 {
+      out.push(TABLE[(b2 & 0x3f) as usize] as char);
+    } else {
+      out.push('=');
+    }
+  }
+  out
 }
 
 impl PullPolicy {
-  /// 把镜像源和 GitHub 镜像地址里主机名后面的路径（可能是访问口令）换成 `***`，
-  /// 用于日志和报错。
+  /// 把镜像源路径、代理账密与仓库凭据替换成 `***`，用于日志和报错。
   pub fn redact(&self, text: &str) -> String {
     let addrs = self
       .mirrors
       .values()
       .flatten()
       .chain(self.github_mirror.iter());
-    let text = addrs
+    let mut text = addrs
       .fold(text.to_string(), |acc, addr| redact_addr(&acc, addr));
-    match self.git_proxy.as_deref() {
-      Some(p) if p.contains('@') => text.replace(p, &mask_url(p)),
-      _ => text,
+    if let Some(p) = self.git_proxy.as_deref()
+      && p.contains('@')
+    {
+      text = text.replace(p, &mask_url(p));
     }
+    for cred in self.creds.values() {
+      let pwd = cred.password.0.as_str();
+      if pwd.len() >= 6 {
+        text = text.replace(pwd, "***");
+      }
+      if !pwd.is_empty() {
+        let pair = format!("{}:{pwd}", cred.username);
+        let b64 = encode_b64(pair.as_bytes());
+        if b64.len() >= 6 {
+          text = text.replace(&b64, "***");
+        }
+      }
+    }
+    text
   }
 }
 
@@ -967,6 +1018,9 @@ pub struct BuildJob {
   /// 构建时加 `--no-cache`，忽略 Docker 层缓存。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub no_cache: bool,
+  /// 构建完成后推送到的目标镜像仓库（如 `ghcr.io/org/app`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub push_to: Option<String>,
   pub pull: PullPolicy,
 }
 
@@ -1034,6 +1088,9 @@ pub struct BuildResult {
   /// git 来源实际构建的 commit。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub commit: Option<String>,
+  /// 配置了 `push_to` 时，实际推送的带 digest 镜像引用。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pushed: Option<String>,
 }
 
 #[cfg(test)]
@@ -1055,6 +1112,7 @@ mod tests {
       git_proxy: None,
       github_mirror: Some("https://gh.example.com/secret123/".into()),
       registry_proxy: None,
+      creds: BTreeMap::new(),
     };
     let text = "docker pull hub.example.com/secret123/library/busybox:1 失败；\
       fatal: unable to access 'https://gh.example.com/secret123/o/r/'；docker.1ms.run/x";
@@ -1063,6 +1121,31 @@ mod tests {
     assert!(out.contains("hub.example.com/***/library/busybox:1"));
     assert!(out.contains("https://gh.example.com/***/o/r/"));
     assert!(out.contains("docker.1ms.run/x"));
+  }
+
+  #[test]
+  fn pull_policy_redacts_registry_credentials() {
+    let policy = PullPolicy {
+      mirrors: BTreeMap::new(),
+      mirrors_only: false,
+      attempt_timeout_secs: 60,
+      git_proxy: None,
+      github_mirror: None,
+      registry_proxy: None,
+      creds: BTreeMap::from([(
+        "ghcr.io".into(),
+        RegistryCred {
+          username: "alice".into(),
+          password: OneTimeSecret("ghp_supersecret123".into()),
+        },
+      )]),
+    };
+    let b64 = encode_b64(b"alice:ghp_supersecret123");
+    let raw = format!("err ghp_supersecret123 auth Basic {b64} ok");
+    let out = policy.redact(&raw);
+    assert!(!out.contains("ghp_supersecret123"), "{out}");
+    assert!(!out.contains(&b64), "{out}");
+    assert!(out.contains("err *** auth Basic *** ok"), "{out}");
   }
 }
 

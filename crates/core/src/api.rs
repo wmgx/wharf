@@ -716,6 +716,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/edge/{name}/accept", post(crate::edge_api::accept))
     .route("/api/secrets", get(list_secrets))
+    .route("/api/registries", get(crate::registry_creds::list))
+    .route(
+      "/api/registries/{host}",
+      get(crate::registry_creds::show)
+        .put(crate::registry_creds::set)
+        .delete(crate::registry_creds::remove),
+    )
     .route(
       "/api/secrets/import",
       post(crate::secret_import::import).layer(
@@ -2820,6 +2827,7 @@ async fn read_secret_views(
     let values = db::secrets(c, key)?;
     let restrictions = crate::secret_restrictions::load(c)?;
     let hook_refs = crate::deploy_hook::all_secret_refs(c)?;
+    let registry_refs = crate::registry_creds::all_secret_refs(c)?;
     let mut stmt = c.prepare("SELECT name, updated_at, prev_expires_at FROM secrets ORDER BY name")
       .map_err(sql_err)?;
     let rows = stmt.query_map([], |r| {
@@ -2837,6 +2845,15 @@ async fn read_secret_views(
         other_refs.extend(
           services.iter().map(|svc| format!("deploy_hook:{svc}")),
         );
+      }
+      if let Some(hosts) = registry_refs.get(&name) {
+        other_refs.extend(
+          hosts.iter().map(|host| format!("registry:{host}")),
+        );
+      }
+      if hook_refs.contains_key(&name)
+        || registry_refs.contains_key(&name)
+      {
         other_refs.sort();
       }
       Ok(SecretView {
@@ -2949,6 +2966,7 @@ async fn write_secret(
     })
     .await?;
   crate::log_redact::refresh(&s.db).await;
+  let _ = snapshot::refresh_registry_creds(&s.db).await;
   secret_rotation_response(s, name).await
 }
 
@@ -2967,6 +2985,7 @@ async fn rollback_secret(
     })
     .await;
   crate::log_redact::refresh(&s.db).await;
+  let _ = snapshot::refresh_registry_creds(&s.db).await;
   result?;
   Ok(Json(secret_rotation_response(&s, name).await?))
 }
@@ -3086,6 +3105,7 @@ async fn remove_secret(
     crate::vendor_checks::forget_oauth(&s).await;
   }
   crate::log_redact::refresh(&s.db).await;
+  let _ = snapshot::refresh_registry_creds(&s.db).await;
   Ok(Json(json!({ "removed": removed > 0 })))
 }
 

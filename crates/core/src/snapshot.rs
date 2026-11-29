@@ -156,6 +156,9 @@ async fn snapshot_masks_legacy_errors_without_rewriting_rows() {
 /// 每个调用 [pull_policy] 的地方都是刚加载完快照，所以是新的。
 static SECRETS: std::sync::RwLock<BTreeMap<String, String>> =
   std::sync::RwLock::new(BTreeMap::new());
+static REGISTRY_CREDS: std::sync::RwLock<
+  BTreeMap<String, wharf_api_types::agent::RegistryCred>,
+> = std::sync::RwLock::new(BTreeMap::new());
 
 fn with_secrets(
   text: &str,
@@ -165,10 +168,28 @@ fn with_secrets(
     .unwrap_or_else(|_| text.to_string())
 }
 
+pub(crate) async fn refresh_registry_creds(
+  db: &Db,
+) -> Result<(), ApiError> {
+  let creds = db
+    .call_credentials(|c, key| {
+      let secrets = db::secrets(c, key)?;
+      crate::registry_creds::resolved_map(c, &secrets)
+    })
+    .await?;
+  *REGISTRY_CREDS.write().unwrap_or_else(|e| e.into_inner()) = creds;
+  Ok(())
+}
+
 pub async fn load(db: &Db) -> Result<Snapshot, ApiError> {
   let snap = load_inner(db).await?;
   *SECRETS.write().unwrap_or_else(|e| e.into_inner()) =
     crate::secret_policy::non_system_secrets(&snap.secrets);
+  let secrets = snap.secrets.clone();
+  let creds = db
+    .call(move |c| crate::registry_creds::resolved_map(c, &secrets))
+    .await?;
+  *REGISTRY_CREDS.write().unwrap_or_else(|e| e.into_inner()) = creds;
   crate::egress::apply_api_route(&snap);
   crate::source_trust::refresh_core_proxies(
     &snap.world,
@@ -424,7 +445,12 @@ pub fn committed_pull_policy(
 
 pub fn pull_policy(server: &ServerRow) -> PullPolicy {
   let secrets = SECRETS.read().unwrap_or_else(|e| e.into_inner());
-  pull_policy_with_secrets(server, &secrets)
+  let mut policy = pull_policy_with_secrets(server, &secrets);
+  policy.creds = REGISTRY_CREDS
+    .read()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone();
+  policy
 }
 
 fn pull_policy_with_secrets(
@@ -457,6 +483,7 @@ fn pull_policy_with_secrets(
       .map(|m| with_secrets(m, secrets)),
     registry_proxy: crate::docker_proxy::wanted(&server.settings)
       .map(|(proxy, _)| proxy),
+    creds: BTreeMap::new(),
   }
 }
 
@@ -1411,6 +1438,7 @@ pub(crate) async fn read_legacy_acme_dns_hash(
           git_proxy: None,
           github_mirror: None,
           registry_proxy: None,
+          creds: BTreeMap::new(),
         },
       }),
       Duration::from_secs(10),

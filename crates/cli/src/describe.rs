@@ -526,6 +526,7 @@ fn effect(
   }
   if command.starts_with("token ")
     || command.starts_with("secret ")
+    || command.starts_with("registry ")
     || command.starts_with("sso account ")
     || command.starts_with("core ")
     || command.starts_with("external ")
@@ -631,6 +632,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "edge list" | "edge show" => "edge",
     "account list" => "account",
     "secret list" | "secret unused" => "secret",
+    "registry list" | "registry show" | "registry set" => "registry",
     "refs" | "secret refs" => "ref_report",
     "tree" => "tree",
     "search" => "search",
@@ -687,7 +689,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       let path = command_paths::business_path(&path);
       if matches!(
         path,
-        ["var" | "dns", ..]
+        ["var" | "dns" | "registry", ..]
           | ["note"]
           | ["kb", "hint", ..]
           | ["core", "status"]
@@ -1113,6 +1115,8 @@ mod view_meta_tests {
       ("wharf ops notify list", "read", "notify_channel"),
       ("wharf ops notify test", "admin", "notify_test"),
       ("wharf ops webhook test", "admin", "webhook_test"),
+      ("wharf ops registry list", "read", "registry"),
+      ("wharf ops registry set", "admin", "registry"),
     ] {
       let entry = commands
         .iter()

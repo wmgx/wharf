@@ -98,6 +98,22 @@ pub async fn refs(
         });
       }
     }
+    if auth.services.is_none() {
+      let secret = report.name.clone();
+      let hosts = s
+        .db
+        .call(move |c| crate::registry_creds::secret_refs(c, &secret))
+        .await?;
+      for host in hosts {
+        report.refs.push(RefHit {
+          kind: "registry".into(),
+          name: host,
+          field: "secret".into(),
+          relation: "uses_secret".into(),
+          detail: None,
+        });
+      }
+    }
   }
   if auth.services.is_none() && kind == "route" {
     let host = report.name.clone();

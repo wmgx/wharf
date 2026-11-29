@@ -50,6 +50,20 @@ pub(crate) fn old_build_v3_agent(
   .suggest(format!("wharf server upgrade {server}"))
 }
 
+pub(crate) fn old_registry_v1_agent(
+  server: &str,
+  what: &str,
+) -> ApiError {
+  ApiError::new(
+    ErrorCode::AgentFailed,
+    format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
+  )
+  .with_hint(format!(
+    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf upgrade）"
+  ))
+  .suggest(format!("wharf server upgrade {server}"))
+}
+
 pub(crate) fn build_v3_feature(
   build: &BuildSource,
   no_cache: bool,
@@ -335,9 +349,15 @@ pub async fn ensure_image(
     return Ok(None);
   };
   let server = &row.spec.server;
-  let v3_conn = build_v3_feature(build, no_cache)
+  let mut bound_conn = build_v3_feature(build, no_cache)
     .map(|what| state.hub.build_v3_conn_id(server, what))
     .transpose()?;
+  if build.push_to.is_some() {
+    let reg_conn = state
+      .hub
+      .registry_v1_conn_id(server, "构建后推送镜像（push_to）")?;
+    bound_conn.get_or_insert(reg_conn);
+  }
   let last =
     last_commit(state, service, &row.instance_id, build).await?;
   // 计划时固定的 commit 优先；没固定的（旧数据）沿用上次部署的，重新构建时拉最新。
@@ -410,9 +430,10 @@ pub async fn ensure_image(
     build_secrets,
     force,
     no_cache,
+    push_to: build.push_to.clone(),
     pull: snapshot::pull_policy(server_row),
   }));
-  let call = if let Some(conn) = v3_conn {
+  let call = if let Some(conn) = bound_conn {
     state
       .hub
       .call_bound(
@@ -436,6 +457,9 @@ pub async fn ensure_image(
       e
     }
   })?;
+  if let Some(pushed) = result.pushed {
+    progress(format!("已推送镜像：{pushed}"));
+  }
   // 跳过构建时镜像还是上次那份代码。
   Ok(result.commit.or(pinned))
 }

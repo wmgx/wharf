@@ -54,6 +54,7 @@ fn old_hello_has_no_host_shell_capability() {
     backup_v2,
     build_v2,
     build_v3,
+    registry_v1,
     safe_rollback,
     key_rotation,
     extra_logs_v1,
@@ -96,6 +97,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!backup_v2);
   assert!(!build_v2);
   assert!(!build_v3);
+  assert!(!registry_v1);
   assert!(!safe_rollback);
   assert!(!key_rotation);
   assert!(!extra_logs_v1);
@@ -188,6 +190,7 @@ fn old_core_ignores_new_hello_capability() {
     backup_v2: false,
     build_v2: true,
     build_v3: false,
+    registry_v1: false,
     deploy_v2: false,
     safe_rollback: true,
     files_v2: true,
@@ -529,6 +532,7 @@ impl Hub {
         backup_v2: false,
         build_v2: false,
         build_v3: false,
+        registry_v1: false,
         deploy_v2: false,
         safe_rollback: false,
         files_v2: false,
@@ -717,6 +721,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     backup_v2: false,
     build_v2: false,
     build_v3: false,
+    registry_v1: false,
     deploy_v2: false,
     safe_rollback: false,
     files_v2: false,
@@ -815,6 +820,7 @@ fn probe_connection(
     backup_v2: false,
     build_v2: false,
     build_v3: false,
+    registry_v1: false,
     deploy_v2: false,
     safe_rollback: false,
     files_v2: false,
@@ -1243,6 +1249,7 @@ async fn backup_move_blocks_old_agent_and_keeps_service_sync_compat()
         git_proxy: None,
         github_mirror: None,
         registry_proxy: None,
+        creds: Default::default(),
       },
     }),
   ] {
@@ -1405,6 +1412,7 @@ async fn old_agent_blocks_build_v3_features_and_allows_legacy() {
     build_secrets: vec![],
     force: false,
     no_cache: false,
+    push_to: None,
     pull: PullPolicy {
       mirrors: BTreeMap::new(),
       mirrors_only: false,
@@ -1412,6 +1420,7 @@ async fn old_agent_blocks_build_v3_features_and_allows_legacy() {
       git_proxy: None,
       github_mirror: None,
       registry_proxy: None,
+      creds: BTreeMap::new(),
     },
   };
   let cancel = CancellationToken::new();
@@ -1486,4 +1495,108 @@ async fn full_input_queue_does_not_disconnect_agent_or_block_control()
     Ok(CoreMsg::LogWatches { .. })
   ));
   assert!(!conn.closed.is_cancelled());
+}
+
+#[tokio::test]
+async fn old_agent_strips_registry_creds_and_rejects_push_to() {
+  use std::collections::BTreeMap;
+  use wharf_api_types::agent::{
+    BuildFetch, BuildJob, OneTimeSecret, PullPolicy, RegistryCred,
+    ResolveImages,
+  };
+  let hub = Hub::default();
+  hub.mock_agent("s1", false, |op| match op {
+    AgentOp::ResolveImages(job) => {
+      assert!(job.pull.creds.is_empty());
+      Ok(serde_json::json!([]))
+    }
+    AgentOp::Build(job) => {
+      assert!(job.pull.creds.is_empty());
+      assert!(job.push_to.is_none());
+      Ok(serde_json::json!({"skipped": true}))
+    }
+    other => panic!("收到意外的 AgentOp: {other:?}"),
+  });
+  let policy_with_creds = PullPolicy {
+    mirrors: BTreeMap::new(),
+    mirrors_only: false,
+    attempt_timeout_secs: 10,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: BTreeMap::from([(
+      "ghcr.io".into(),
+      RegistryCred {
+        username: "bot".into(),
+        password: OneTimeSecret("ghp_should_be_stripped".into()),
+      },
+    )]),
+  };
+  let cancel = CancellationToken::new();
+  // 旧 agent 发 ResolveImages / 普通 Build 时自动剥离 creds
+  let _: Value = hub
+    .call(
+      "s1",
+      AgentOp::ResolveImages(ResolveImages {
+        images: vec!["ghcr.io/team/app:1".into()],
+        pull: policy_with_creds.clone(),
+        tags: false,
+      }),
+      Duration::from_secs(1),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap();
+  let base_build = BuildJob {
+    expected_commit: None,
+    service: "app".into(),
+    image: "wharf-build/app:123456789012".into(),
+    fetch: BuildFetch::Upload {
+      sha256: "a".repeat(64),
+      token: OneTimeSecret("tok".into()),
+    },
+    path: None,
+    dockerfile: None,
+    base: None,
+    start: None,
+    template: None,
+    install: None,
+    dockerfile_content: None,
+    port: 8080,
+    build_env: BTreeMap::new(),
+    build_args: BTreeMap::new(),
+    target: None,
+    build_secrets: vec![],
+    force: false,
+    no_cache: false,
+    push_to: None,
+    pull: policy_with_creds,
+  };
+  let _: Value = hub
+    .call(
+      "s1",
+      AgentOp::Build(Box::new(base_build.clone())),
+      Duration::from_secs(1),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap();
+  // 旧 agent 带 push_to 时硬拦，不发 RPC
+  let err = hub
+    .call::<Value>(
+      "s1",
+      AgentOp::Build(Box::new(BuildJob {
+        push_to: Some("ghcr.io/team/app:prod".into()),
+        ..base_build
+      })),
+      Duration::from_secs(1),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::AgentFailed);
+  assert_eq!(err.suggest, ["wharf server upgrade s1"]);
 }

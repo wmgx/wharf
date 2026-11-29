@@ -69,6 +69,7 @@ pub async fn run(
     return to_value(BuildResult {
       skipped: true,
       commit: actual,
+      pushed: None,
     });
   }
   let work = docker.data_dir.join("builds").join(format!(
@@ -133,8 +134,13 @@ async fn build_in(
   ctx.say(format!("构建 {}", job.image));
   let (_secret_files, secret_mounts) =
     SecretFiles::create(work, &job.build_secrets)?;
+  let _auth = crate::docker::DockerAuthDir::create(
+    &docker.data_dir,
+    &job.pull,
+    None,
+  )?;
   let secret_values = secret_redaction_values(&job.build_secrets);
-  let build_ctx = redacted_ctx(ctx, &secret_values);
+  let build_ctx = redacted_ctx(ctx, &secret_values, &job.pull);
   let proxy = usable_proxy(job.pull.git_proxy.as_deref(), ctx).await;
   let DockerBuildSpec { args, envs } = build_docker_spec(
     job,
@@ -145,6 +151,10 @@ async fn build_in(
     proxy.as_deref(),
   )?;
   let mut cmd = docker.cmd().args(args);
+  if let Some(auth) = &_auth {
+    cmd = cmd
+      .env("DOCKER_CONFIG", auth.path().to_string_lossy().as_ref());
+  }
   for (key, value) in envs {
     cmd = cmd.env(&key, &value);
   }
@@ -154,13 +164,38 @@ async fn build_in(
     .run(&build_ctx)
     .await?;
   if !out.success {
-    let clean = redact_build_secrets(&out.stderr, &secret_values);
+    let clean = job
+      .pull
+      .redact(&redact_build_secrets(&out.stderr, &secret_values));
     return Err(build_failed(&clean));
   }
   ctx.say(format!("已构建 {}", job.image));
+  let pushed = if let Some(push_to) = &job.push_to {
+    let immutable = match commit.as_deref() {
+      Some(sha) if !sha.is_empty() => {
+        format!("git-{}", &sha[..sha.len().min(12)])
+      }
+      _ => {
+        let hash = job
+          .image
+          .rsplit_once(':')
+          .map(|(_, t)| t)
+          .unwrap_or("latest");
+        format!("build-{}", &hash[..hash.len().min(12)])
+      }
+    };
+    Some(
+      docker
+        .push(&job.image, push_to, &immutable, &job.pull, ctx)
+        .await?,
+    )
+  } else {
+    None
+  };
   Ok(BuildResult {
     skipped: false,
     commit,
+    pushed,
   })
 }
 
@@ -263,15 +298,20 @@ fn redact_build_secrets(text: &str, values: &[String]) -> String {
     .fold(text.to_string(), |acc, val| acc.replace(val, "***"))
 }
 
-fn redacted_ctx(ctx: &Ctx, values: &[String]) -> Ctx {
+fn redacted_ctx(
+  ctx: &Ctx,
+  values: &[String],
+  policy: &PullPolicy,
+) -> Ctx {
   let mut out = ctx.clone();
-  if values.is_empty() {
+  if values.is_empty() && policy.creds.is_empty() {
     return out;
   }
   if let Some(progress) = out.progress.take() {
     let values = values.to_vec();
+    let policy = policy.clone();
     out.progress = Some(std::sync::Arc::new(move |line| {
-      progress(redact_build_secrets(&line, &values));
+      progress(policy.redact(&redact_build_secrets(&line, &values)));
     }));
   }
   out
@@ -1424,6 +1464,7 @@ mod build_v2_tests {
       build_secrets: secrets.clone(),
       force: true,
       no_cache: true,
+      push_to: None,
       pull: PullPolicy {
         mirrors: BTreeMap::new(),
         mirrors_only: false,
@@ -1431,6 +1472,7 @@ mod build_v2_tests {
         git_proxy: None,
         github_mirror: None,
         registry_proxy: None,
+        creds: BTreeMap::new(),
       },
     };
     let DockerBuildSpec { args, envs } = build_docker_spec(

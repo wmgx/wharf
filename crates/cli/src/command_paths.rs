@@ -27,6 +27,7 @@ pub const MOVES: &[(&str, &str)] = &[
   ("bookmark", "ops"),
   ("task", "ops"),
   ("token", "ops"),
+  ("registry", "ops"),
   ("egress", "network"),
   ("external", "network"),
   ("connect", "network"),

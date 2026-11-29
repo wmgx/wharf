@@ -3380,3 +3380,22 @@ pub struct DnsRecordView {
   pub zone: Option<String>,
   pub version: u64,
 }
+
+/// 私有镜像仓库凭据视图（不返回明文密码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RegistryCredView {
+  pub host: String,
+  pub username: String,
+  pub secret: String,
+  pub secret_exists: bool,
+  pub created_at: DateTime<Utc>,
+  pub updated_at: DateTime<Utc>,
+}
+
+/// 创建或更新私有镜像仓库凭据。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryCredRequest {
+  pub username: String,
+  pub secret: String,
+}

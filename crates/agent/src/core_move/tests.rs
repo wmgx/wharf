@@ -173,6 +173,7 @@ esac
     git_proxy: None,
     github_mirror: None,
     registry_proxy: None,
+    creds: Default::default(),
   };
   let ctx = Ctx::detached();
   let prepared = prepare(
