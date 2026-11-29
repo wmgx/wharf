@@ -717,6 +717,46 @@ async fn move_backup(
 mod tests {
   use super::*;
 
+  #[tokio::test]
+  async fn cutover_rpc_retries_transient_internal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::test_endpoint(format!(
+      "http://{}",
+      listener.local_addr().unwrap()
+    ));
+    let server = tokio::spawn(async move {
+      for (status, body) in [
+        (
+          "500 Internal Server Error",
+          r#"{"code":"Internal","message":"reloading"}"#,
+        ),
+        ("200 OK", r#"{"phase":"committed"}"#),
+      ] {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+          header.push(socket.read_u8().await.unwrap());
+        }
+        assert!(header.starts_with(b"POST /api/core/move/commit "));
+        socket.read_u16().await.unwrap();
+        socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+      }
+    });
+    let result = retry_until(
+      &client,
+      "/api/core/move/commit",
+      &json!({}),
+      tokio::time::Instant::now() + Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.phase, "committed");
+    server.await.unwrap();
+  }
+
   #[test]
   fn core_move_requires_confirmation_on_both_command_paths() {
     for path in [

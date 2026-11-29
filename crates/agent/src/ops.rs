@@ -1768,7 +1768,9 @@ mod tests {
 
   #[tokio::test]
   async fn core_move_fallback_restores_persisted_agent_url() {
-    use wharf_api_types::agent::SetCoreUrlJob;
+    use wharf_api_types::agent::{
+      CoreMoveAction, CoreMoveControlJob, SetCoreUrlJob,
+    };
 
     let (dir, docker) = crate::docker::fake_docker("exit 1");
     let old = "https://core.example.test";
@@ -1809,6 +1811,43 @@ mod tests {
     assert!(ops.fallback_core_url().await.unwrap());
     assert_eq!(current(), old);
     assert!(!ops.fallback_core_url().await.unwrap());
+
+    let move_id = "b".repeat(32);
+    let ctx = Ctx::detached();
+    ops
+      .handle(
+        AgentOp::SetCoreUrl(SetCoreUrlJob {
+          move_id: move_id.clone(),
+          url: "http://127.0.0.1:7700".into(),
+          watchdog_secs: 90,
+          only_private: false,
+        }),
+        &ctx,
+      )
+      .await
+      .unwrap();
+    let control = |action| {
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        move_id: move_id.clone(),
+        action,
+      })
+    };
+    ops
+      .handle(control(CoreMoveAction::Ack), &ctx)
+      .await
+      .unwrap();
+    let rollback = |confirmed_loss| {
+      control(CoreMoveAction::Rollback {
+        stop_new: false,
+        confirmed_loss,
+      })
+    };
+    assert_eq!(
+      ops.handle(rollback(false), &ctx).await.unwrap_err().code,
+      ErrorCode::Conflict
+    );
+    ops.handle(rollback(true), &ctx).await.unwrap();
+    assert_eq!(current(), old);
   }
 
   #[tokio::test]
