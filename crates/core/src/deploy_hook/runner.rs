@@ -232,7 +232,7 @@ async fn dispatch_rebuild(
   service: &str,
 ) -> DispatchOutcome {
   for attempt in 0..4 {
-    let Some(_write) =
+    let Some(write_guard) =
       state.core_move.background_write("部署钩子重建")
     else {
       tracing::info!(service, "控制面冻结/排水中，跳过部署钩子重建");
@@ -385,7 +385,7 @@ async fn dispatch_rebuild(
         return DispatchOutcome::Started(run.run_id);
       }
       Err(e) if e.code == ErrorCode::Busy && attempt < 3 => {
-        drop(_write);
+        drop(write_guard);
         tokio::time::sleep(Duration::from_secs(15)).await;
       }
       Err(e) => {

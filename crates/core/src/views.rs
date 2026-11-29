@@ -1232,7 +1232,7 @@ mod tests {
     use std::collections::BTreeSet;
     use wharf_api_types::view::{ScriptRuntime, TaskKind};
 
-    let tasks = vec![
+    let tasks = [
       (
         "app-clean".into(),
         TaskSpec {
