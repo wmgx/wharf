@@ -243,8 +243,8 @@ fn acme_challenge_and_ca_validation_and_rendering() {
   );
 }
 
-#[test]
-fn byo_cert_gateway_and_route_override_and_config_hash_and_old_agent_gate()
+#[tokio::test]
+async fn byo_cert_gateway_and_route_override_and_config_hash_and_old_agent_gate()
  {
   let mut w = base_world();
   w.routes.insert(
