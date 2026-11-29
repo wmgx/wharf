@@ -29,6 +29,8 @@ const PREFLIGHT: Duration = Duration::from_secs(630);
 const STATUS: &str = "/api/core/move/status";
 const SETTLED_STATUS: &str = "/api/core/move/status?settled=true";
 const CUTOVER_RPC: Duration = Duration::from_secs(300);
+// 给目标同机校验和 agent 确认留时间，也给断线后的提交留一次重试。
+const COMMIT_RPC: Duration = Duration::from_secs(300);
 
 #[derive(Args)]
 pub struct MoveArgs {
@@ -320,6 +322,7 @@ async fn retry_until(
   path: &str,
   body: &Value,
   until: tokio::time::Instant,
+  rpc_timeout: Duration,
 ) -> CliResult<CoreMoveStatus> {
   loop {
     let remaining =
@@ -334,11 +337,7 @@ async fn retry_until(
       .post_timeout::<_, CoreMoveStatus>(
         path,
         body,
-        if path == "/api/core/move/commit" {
-          remaining
-        } else {
-          remaining.min(RPC)
-        },
+        remaining.min(rpc_timeout),
       )
       .await
     {
@@ -661,6 +660,7 @@ pub(crate) async fn run(
     "/api/core/move/finish",
     &fence,
     tokio::time::Instant::now() + Duration::from_secs(150),
+    RPC,
   )
   .await
   .map_err(|error| partial(error, j))?;
@@ -680,6 +680,7 @@ pub(crate) async fn run(
       "/api/core/move/finish",
       &complete,
       tokio::time::Instant::now() + Duration::from_secs(45),
+      RPC,
     )
     .await
     .map_err(|error| partial(error, j))?
@@ -755,7 +756,14 @@ async fn prepare_and_switch(
       return Err(e.into());
     }
   }
-  retry_until(target, "/api/core/move/commit", fence, until).await?;
+  retry_until(
+    target,
+    "/api/core/move/commit",
+    fence,
+    until,
+    COMMIT_RPC,
+  )
+  .await?;
   Ok(())
 }
 
@@ -814,7 +822,7 @@ async fn roll_back(
       Err(e) => return Err(e),
     }
   }
-  retry_until(old, path, fence, tokio::time::Instant::now() + timeout + Duration::from_secs(40)).await
+  retry_until(old, path, fence, tokio::time::Instant::now() + timeout + Duration::from_secs(40), RPC).await
     .map_err(|error| match error {
       CliError::Api(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::Busy) => e
         .with_hint(format!(
@@ -863,7 +871,7 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn cutover_rpc_retries_transient_internal() {
+  async fn commit_retries_after_stalled_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener =
@@ -873,6 +881,7 @@ mod tests {
       listener.local_addr().unwrap()
     ));
     let server = tokio::spawn(async move {
+      let (_stalled, _) = listener.accept().await.unwrap();
       for (status, body) in [
         (
           "500 Internal Server Error",
@@ -895,6 +904,7 @@ mod tests {
       "/api/core/move/commit",
       &json!({}),
       tokio::time::Instant::now() + Duration::from_secs(10),
+      Duration::from_secs(1),
     )
     .await
     .unwrap();
