@@ -317,6 +317,40 @@ fn progress(j: bool, phase: &str) {
   }
 }
 
+async fn cutover_progress<T>(
+  c: &Client,
+  step: &str,
+  request: impl Future<Output = T>,
+) -> T {
+  if crate::print::is_quiet() {
+    return request.await;
+  }
+  tokio::pin!(request);
+  let period = Duration::from_secs(30);
+  eprintln!("控制面搬迁：{step}");
+  let mut tick = tokio::time::interval_at(
+    tokio::time::Instant::now() + period,
+    period,
+  );
+  tick
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  loop {
+    tokio::select! {
+      result = &mut request => return result,
+      _ = tick.tick() => {
+        let detail = c.get_timeout::<Option<CoreMoveStatus>>(STATUS, Duration::from_secs(1))
+          .await.ok().flatten()
+          .and_then(|status| status.transfer_progress);
+        if let Some(detail) = detail {
+          eprintln!("控制面搬迁：{step}，{detail}");
+        } else {
+          eprintln!("控制面搬迁：{step}");
+        }
+      }
+    }
+  }
+}
+
 async fn retry_until(
   c: &Client,
   path: &str,
@@ -741,27 +775,39 @@ async fn prepare_and_switch(
   let until =
     tokio::time::Instant::now() + timeout + Duration::from_secs(90);
   if !session.takeover {
-    progress(j, "切换入口并等待 agent 重连");
-    let cut: CliResult<CoreMoveStatus> = source
-      .post_timeout("/api/core/move/cutover", fence, CUTOVER_RPC)
-      .await;
-    if let Err(CliError::Api(e)) = cut
-      && !matches!(
+    let cut: CliResult<CoreMoveStatus> = cutover_progress(
+      source,
+      &format!(
+        "POST /api/core/move/cutover（源机 {} 与目标机 {} 的 agent 执行切流）",
+        session.status.from, session.status.to
+      ),
+      source.post_timeout("/api/core/move/cutover", fence, CUTOVER_RPC),
+    )
+    .await;
+    if let Err(CliError::Api(e)) = cut {
+      if !matches!(
         e.code,
         ErrorCode::AgentOffline
           | ErrorCode::Timeout
           | ErrorCode::Internal
-      )
-    {
-      return Err(e.into());
+      ) {
+        return Err(e.into());
+      }
+      if !crate::print::is_quiet() {
+        eprintln!(
+          "控制面搬迁：POST /api/core/move/cutover 返回 {:?}",
+          e.code
+        );
+      }
     }
   }
-  retry_until(
+  cutover_progress(
     target,
-    "/api/core/move/commit",
-    fence,
-    until,
-    COMMIT_RPC,
+    &format!(
+      "POST /api/core/move/commit（目标控制面等待 {} 和 {} 的 agent 重连）",
+      session.status.from, session.status.to
+    ),
+    retry_until(target, "/api/core/move/commit", fence, until, COMMIT_RPC),
   )
   .await?;
   Ok(())

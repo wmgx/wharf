@@ -116,6 +116,17 @@ pub(super) async fn control(
   timeout: Duration,
   cancel: &CancellationToken,
 ) -> Result<CoreMoveControlResult, ApiError> {
+  let step = match &action {
+    CoreMoveAction::SwitchGateway { .. } => Some("SwitchGateway"),
+    CoreMoveAction::StopOld { .. } => Some("StopOld"),
+    CoreMoveAction::CheckOld { .. } => Some("CheckOld"),
+    CoreMoveAction::Retire { .. } => Some("Retire"),
+    CoreMoveAction::Ack => Some("Ack"),
+    _ => None,
+  };
+  if let Some(step) = step {
+    report_cutover(s, format!("等待 {server} 的 agent 完成 {step}"));
+  }
   s.hub
     .call(
       server,
@@ -130,6 +141,18 @@ pub(super) async fn control(
     .await
 }
 
+pub(super) fn report_cutover(s: &AppState, step: String) {
+  let mut current = s
+    .core_move
+    .progress
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  if current.as_ref() != Some(&step) {
+    tracing::info!("控制面搬迁：{step}");
+    *current = Some(step);
+  }
+}
+
 async fn change_url(
   s: &AppState,
   p: &PendingCoreMove,
@@ -139,6 +162,10 @@ async fn change_url(
   watchdog_secs: u64,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  report_cutover(
+    s,
+    format!("等待 {server} 的 agent 完成 SetCoreUrl"),
+  );
   s.hub
     .call::<serde_json::Value>(
       server,
@@ -619,19 +646,19 @@ async fn commit_inner(
   if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
   }
-  if !s.core_move.takeover
-    || !s.core_move.frozen()
-    || !matches!(p.status.phase.as_str(), "staged" | "cutting_over")
-  {
-    return Err(
-      ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
-    );
-  }
+  let on_target = s.core_move.takeover
+    && s.core_move.frozen()
+    && matches!(p.status.phase.as_str(), "staged" | "cutting_over");
+  let on_source =
+    !s.core_move.takeover && p.status.phase == "cutting_over";
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  let forced = req.force_fence && !s.hub.is_online(&p.status.from);
-  p.status.warnings = wait_for_agents(s, &p, forced)?;
-  if !forced {
+  let forced =
+    on_target && req.force_fence && !s.hub.is_online(&p.status.from);
+  if on_target {
+    p.status.warnings = wait_for_agents(s, &p, forced)?;
+  }
+  if on_source || (on_target && !forced) {
     let check = control(
       s,
       &p,
@@ -643,12 +670,27 @@ async fn commit_inner(
       &cancel,
     )
     .await?;
-    if !check.stopped {
+    if check.rolled_back {
+      return Err(
+        ApiError::new(ErrorCode::Conflict, "旧机看门狗已回退切流")
+          .into(),
+      );
+    }
+    if on_target && !check.stopped {
       return Err(
         ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
       );
     }
   }
+  if !on_target {
+    return Err(
+      ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
+    );
+  }
+  report_cutover(
+    s,
+    format!("等待 {} 的 agent 完成 ProbeCoreHost", p.status.to),
+  );
   let local = crate::core_node::require_verified_target(
     s,
     &p.status.to,

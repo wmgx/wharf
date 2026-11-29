@@ -16,6 +16,12 @@ caddyfile="$agent_data/projects/wharf-gw-edge/conf/Caddyfile"
 app_url=https://app.localhost
 jobs=()
 
+redact_diagnostics() {
+  sed -E \
+    -e '/(authorization|cookie|password|passphrase|([[:alnum:]_-]*token|private[_ -]?key|core[_ -]?key|setup[_ .-]?code)"?[[:space:]]*[:=]|BEGIN .*PRIVATE KEY|初始化码|设置码|令牌)/I s/.*/[已隐藏含凭据的日志行]/' \
+    -e 's/[A-Za-z0-9+_\/-]{32,}={0,2}/[已脱敏]/g'
+}
+
 cleanup() {
   local rc=$?
   for pid in "${jobs[@]}"; do kill "$pid" 2>/dev/null || true; done
@@ -24,9 +30,19 @@ cleanup() {
     if [[ -s "$fixture/move.json" ]]; then
       jq -c '{phase, error: (.error.code // .code)}' "$fixture/move.json" || true
     fi
+    local host container
     for host in "$s1" "$s2"; do
-      inner "$host" ps -a --format '{{.Names}} {{.Status}}' || true
+      timeout 10 docker exec "$host" docker ps -a --format '{{.Names}} {{.Status}}' || true
+      for container in wharf-core wharf-agent; do
+        echo "$host / $container（最后 300 行）"
+        timeout 10 docker exec "$host" docker logs --timestamps --tail 300 "$container" 2>&1 |
+          redact_diagnostics || true
+      done
     done
+    echo "wharf ops core move --status --json"
+    if declare -F wharf >/dev/null; then
+      WHARF_CLI_TIMEOUT=20 wharf ops core move --status --json 2>&1 | redact_diagnostics || true
+    fi
   fi
   docker rm -fv "$s1" "$s2" "$registry" >/dev/null 2>&1 || true
   docker network rm "$prefix" >/dev/null 2>&1 || true
@@ -48,6 +64,10 @@ wait_for() {
 }
 passed() { printf '### %s 通过（%s 秒）\n' "$1" "$((SECONDS - $2))" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 old_stopped() { [[ $(inner "$s1" inspect -f '{{.State.Status}}' wharf-core) == exited ]]; }
+old_stop_scheduled() {
+  docker exec "$s1" sh -c 'cat /var/lib/wharf/core-move-*.json' 2>/dev/null |
+    jq -se 'any(.[]; .stop_at != null)' >/dev/null
+}
 
 cp "$(dirname "$0")/e2e-core-move-proxy.py" "$fixture/proxy.py"
 docker network create "$prefix" >/dev/null
@@ -116,7 +136,7 @@ inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt -e XDG_CONFIG_HOME=/tmp/wharf-config \
   "$core_image:move" infinity >/dev/null
 wharf() {
-  timeout 720 docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
+  timeout "${WHARF_CLI_TIMEOUT:-720}" docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
     docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL wharf-cli wharf "$@"
 }
 online() {
@@ -195,7 +215,6 @@ done
 export WHARF_URL="$public_url"
 if ! wait_for 45 both_online; then
   wharf server list || true
-  for host in "$s1" "$s2"; do inner "$host" logs --tail 12 wharf-agent || true; done
   fail "两台 agent 未通过 HTTPS 入口上线"
 fi
 
@@ -257,10 +276,6 @@ if [[ $scenario == password ]]; then
 fi
 
 if [[ $scenario == force-fence ]]; then
-  old_stop_scheduled() {
-    docker exec "$s1" sh -c 'cat /var/lib/wharf/core-move-*.json' 2>/dev/null |
-      jq -se 'any(.[]; .stop_at != null)' >/dev/null
-  }
   (
     wait_for 240 old_stop_scheduled
     inner "$s1" stop -t 0 wharf-agent >/dev/null
@@ -282,11 +297,12 @@ fi
 if [[ $scenario == watchdog ]]; then
   docker exec "$s2" cat "$caddyfile" > "$fixture/caddy.before"
   (
-    wait_for 240 docker exec "$s2" grep -q '127.0.0.1:7700' "$caddyfile"
+    wait_for 240 old_stop_scheduled || fail "旧机未持久化停机计划"
+    wait_for 20 docker exec "$s2" grep -q '127.0.0.1:7700' "$caddyfile" || fail "目标入口未切换"
     date +%s > "$fixture/fault-start"
     inner "$s2" stop -t 0 wharf-core >/dev/null
     [[ $(inner "$s2" inspect -f '{{.State.Running}}' wharf-core) == false ]]
-    wait_for 20 old_stopped
+    wait_for 20 old_stopped || fail "旧机看门狗未执行停机"
     # 在 CLI 的 600 秒切流预算耗尽前观察 agent 自动恢复旧机。
     while [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-core) != true ]]; do
       (( $(date +%s) - $(cat "$fixture/fault-start") < 575 )) || fail "旧机未由看门狗自动恢复"

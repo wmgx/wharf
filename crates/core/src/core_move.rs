@@ -290,6 +290,12 @@ fn wait_for_agents(
   let limit = Duration::from_secs(45);
   let since = s.core_move.waiting_agents_at.get_or_init(Instant::now);
   if !waiting.is_empty() && since.elapsed() < limit {
+    let names: Vec<_> =
+      waiting.iter().map(|name| name.as_str()).collect();
+    cutover::report_cutover(
+      s,
+      format!("等待 {} 的 agent 重连", names.join("、")),
+    );
     return Err(ApiError::new(
       ErrorCode::Busy,
       "正在等待其他在线 agent 重连",

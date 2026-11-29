@@ -330,6 +330,9 @@ impl Ops {
         watchdog_secs,
         url,
       } => {
+        // 切换入口会断开原 WebSocket。已接收的停机计划要先写入本机看门狗。
+        let recovery = Ctx::detached();
+        let ctx = &recovery;
         let core = self.core_container(&container_id, ctx).await?;
         if watch.acknowledged || watch.rollback_authorized {
           return Err(ApiError::new(
@@ -858,5 +861,79 @@ impl Ops {
         }
       }
     });
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn stop_old_preserves_watchdog_when_cutover_disconnects() {
+    let id = "a".repeat(64);
+    let move_id = "b".repeat(32);
+    let (dir, docker) = crate::docker::fake_docker(&format!(
+      r#"
+case "$1:$2" in
+  inspect:{id})
+    touch inspect-started
+    while [ ! -e inspect-ready ]; do sleep 0.02; done
+    cat <<'JSON'
+[{{"Id":"{id}","Name":"/wharf-core","Config":{{"Image":"example.test/wharf-core:move","Labels":{{"wharf.system":"core"}}}},"State":{{"Running":true}}}}]
+JSON
+    ;;
+  *) exit 1 ;;
+esac
+"#
+    ));
+    let url = "https://core.example.test";
+    Joined {
+      core_url: url.into(),
+      server: "s1".into(),
+      core_public_key: String::new(),
+      core_public_key_alt: None,
+    }
+    .save(dir.path())
+    .unwrap();
+    let ops = Ops::new(
+      docker.clone(),
+      crate::report::Reporter::new(docker.clone(), None),
+      url.into(),
+      crate::host_shell::HostShell::prepare(docker, "s1".into())
+        .await,
+      dir.path().into(),
+    );
+    let ctx = Ctx::detached();
+    let schedule = ops.control_core_move(
+      CoreMoveControlJob {
+        move_id: move_id.clone(),
+        action: CoreMoveAction::StopOld {
+          container_id: id.clone(),
+          watchdog_secs: 540,
+          url: url.into(),
+        },
+      },
+      &ctx,
+    );
+    let disconnect = async {
+      while !dir.path().join("inspect-started").exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+      ctx.cancel.cancel();
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      fs::write(dir.path().join("inspect-ready"), "").unwrap();
+    };
+    let (result, ()) =
+      tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(schedule, disconnect)
+      })
+      .await
+      .unwrap();
+    result.unwrap();
+    let watch = load(&ops.journal(&move_id).unwrap()).unwrap();
+    assert_eq!(watch.old, Some(id));
+    assert!(
+      watch.stop_at < watch.deadline && watch.stop_at.is_some()
+    );
   }
 }
