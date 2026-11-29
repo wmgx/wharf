@@ -154,6 +154,9 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       "var set" => {
         entry["returns_without_value"] = json!("var");
       }
+      "dns set" => {
+        entry["returns_without_value"] = json!("dns_record_view");
+      }
       "data push" => {
         entry["flag_variants"] = json!({
           "--delete": {"apply_perms": ["exec", "confirm"]},
@@ -325,6 +328,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "task set"
       | "var set"
       | "note"
+      | "dns set"
   )
 }
 
@@ -466,6 +470,7 @@ fn effect(
       | "alert digest"
       | "route cert"
       | "route dns-check"
+      | "dns discover"
       | "gateway config"
       | "service origin"
       | "service render"
@@ -641,6 +646,10 @@ fn returns(command: &str) -> Option<&'static str> {
     "server host-unit start"
     | "server host-unit stop"
     | "server host-unit restart" => "host_unit_action",
+    "dns list" | "dns show" => "dns_record_view",
+    "dns discover" => "dns_discover",
+    "dns add" | "dns set" | "dns rm" | "dns import"
+    | "dns migrate-zone" => "plan",
     _ => return None,
   })
 }
@@ -658,7 +667,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       let path = command_paths::business_path(&path);
       if matches!(
         path,
-        ["var", ..]
+        ["var" | "dns", ..]
           | ["note"]
           | ["kb", "hint", ..]
           | ["core", "status"]

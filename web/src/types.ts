@@ -231,6 +231,7 @@ export interface RouteSpec {
   auth?: boolean;
   /** 网关到服务的走法：不填为自动，tunnel 总是走反向隧道。 */
   link?: "auto" | "tunnel";
+  dns?: "auto" | "manual";
   /** 按路径转发，service 和 upstream 二选一。 */
   paths?: {
     path: string;

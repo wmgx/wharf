@@ -32,6 +32,7 @@ pub const MOVES: &[(&str, &str)] = &[
   ("sso", "network"),
   ("gate", "network"),
   ("edge", "network"),
+  ("dns", "network"),
   ("backup", "data"),
   ("defaults", "config"),
   ("var", "config"),

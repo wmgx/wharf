@@ -3164,7 +3164,6 @@ pub struct ScheduleView {
   #[serde(default)]
   pub conflicts: Vec<ScheduleConflictView>,
 }
-
 /// Git 推送自动重建 Webhook 状态视图。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DeployHookView {
@@ -3212,4 +3211,19 @@ pub struct DeployHookRequest {
   /// 签名密钥名；空字符串表示取消签名校验，`None` 表示保持原值。
   #[serde(default)]
   pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DnsRecordView {
+  pub id: String,
+  pub spec: crate::spec::ManagedDnsSpec,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub resolved_content: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub resolve_error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub zone: Option<String>,
+  pub version: u64,
 }

@@ -660,6 +660,18 @@ fn collect_refs(
         }
       }
     }
+    for (id, row) in &world.dns_records {
+      if kind == "server" && row.spec.server_ref() == Some(name) {
+        add("dns", id, "content", "points_to_server");
+      }
+      if kind == "account"
+        && snap
+          .account_for(&row.spec.hostname)
+          .is_some_and(|(a, _)| a.name == name)
+      {
+        add("dns", id, "hostname", "uses_account");
+      }
+    }
     for (server, row) in &world.servers {
       if kind == "server" && row.settings.via.as_deref() == Some(name)
       {

@@ -9,7 +9,7 @@ use std::{
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{ProjectState, PullPolicy},
-  spec::{GatewayKind, GatewayTls},
+  spec::{GatewayKind, GatewayTls, RouteDnsMode},
   view::SsoLoginState,
 };
 use wharf_providers::{
@@ -386,7 +386,8 @@ impl Snapshot {
   ) -> bool {
     world.routes.iter().any(|(host, r)| {
       world.route_gateways(&r.spec).contains(&gateway)
-        && self.account_for(host).is_none()
+        && (self.account_for(host).is_none()
+          || r.spec.dns == RouteDnsMode::Manual)
     })
   }
 

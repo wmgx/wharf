@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use wharf_api_types::spec::GatewayKind;
+use wharf_api_types::spec::{GatewayKind, RouteDnsMode};
 use wharf_providers::Owner;
 
 use crate::{snapshot, state::AppState, world::World};
@@ -34,6 +34,7 @@ pub fn allowed(world: &World, gateway: &str) -> Vec<String> {
       .iter()
       .filter(|(_, r)| {
         r.spec.internal
+          && r.spec.dns != RouteDnsMode::Manual
           && world.route_gateways(&r.spec).contains(&gateway)
       })
       .map(|(host, _)| host.clone()),

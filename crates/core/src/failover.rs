@@ -16,7 +16,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   agent::AgentOp,
   plan::StepStatus,
-  spec::GatewayKind,
+  spec::{GatewayKind, RouteDnsMode},
   view::{
     FailoverHealthSnapshot, FailoverPinTarget, FailoverTarget, Perm,
     RouteFailoverRequest, RouteFailoverView,
@@ -310,7 +310,8 @@ async fn assess(
     .filter_map(|(host, route)| {
       let primary = world.route_gateway(&route.spec)?;
       let backup = route.spec.backup_gateway.as_deref()?;
-      (snap.account_for(host).is_some()
+      (route.spec.dns != RouteDnsMode::Manual
+        && snap.account_for(host).is_some()
         && !route.spec.disabled
         && route.spec.expires_at.is_none_or(|at| at > db::now_ms()))
       .then_some((host, &route.spec, primary, backup))
@@ -435,7 +436,12 @@ async fn round(state: &Arc<AppState>) -> Result<(), ApiError> {
   let mut memory = with(|m| m.clone());
   let health = assess(state, &snap, &memory).await;
   if observe(&mut memory, &snap.world, health, |host| {
-    snap.account_for(host).is_some()
+    snap
+      .world
+      .routes
+      .get(host)
+      .is_some_and(|r| r.spec.dns != RouteDnsMode::Manual)
+      && snap.account_for(host).is_some()
   }) {
     persist(state, &memory).await?;
   } else {
@@ -737,6 +743,11 @@ async fn manual(
   let world = &snap.world;
   crate::token_scope::require_route_by_host(auth, world, host)?;
   let (route, primary, backup) = targets(world, host)?;
+  if route.dns == RouteDnsMode::Manual {
+    return Err(ApiError::invalid(format!(
+      "路由 {host} 使用手动 DNS，无法自动切换 DNS"
+    )));
+  }
   if snap.account_for(host).is_none() {
     return Err(
       ApiError::invalid(format!(

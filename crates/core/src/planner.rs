@@ -20,7 +20,7 @@ use wharf_api_types::{
   },
   spec::{
     BuildSource, EdgeAppSpec, EdgeKind, GatewayKind, GatewayTls,
-    NetworkMode, RouteSpec, Source,
+    NetworkMode, RouteDnsMode, RouteSpec, Source,
   },
   view::DataKind,
 };
@@ -32,8 +32,8 @@ use crate::{
   snapshot::{self, Snapshot},
   state::AppState,
   world::{
-    KIND_BOOKMARK, KIND_EDGE, KIND_GATEWAY, KIND_ROUTE, KIND_SERVER,
-    KIND_SERVICE, World, gateway_project, new_id,
+    KIND_BOOKMARK, KIND_DNS, KIND_EDGE, KIND_GATEWAY, KIND_ROUTE,
+    KIND_SERVER, KIND_SERVICE, World, gateway_project, new_id,
   },
 };
 
@@ -84,6 +84,9 @@ impl DnsSpec {
       content: self.content.clone(),
       ttl: if self.proxied { 1 } else { self.ttl },
       proxied: self.proxied,
+      priority: None,
+      weight: None,
+      port: None,
     }
   }
 }
@@ -164,6 +167,21 @@ pub enum Step {
     expected_gateway: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verify_target: bool,
+  },
+  DnsRecordUpsert {
+    id: String,
+    hostname: String,
+    account: String,
+    spec: crate::dns_records::ResolvedDns,
+    existing: Option<RemoteRef>,
+    extra: Vec<RemoteRef>,
+  },
+  DnsRecordDelete {
+    id: String,
+    hostname: String,
+    account: String,
+    remote: RemoteRef,
+    owner: String,
   },
   GatewayDown {
     server: String,
@@ -347,7 +365,9 @@ impl Step {
   /// 迁移时旧服务器上的容器在"下线服务"这一步才删除，网关切到新地址之前旧容器一直在。
   pub(crate) fn order(&self) -> u8 {
     match self {
-      Self::DnsDelete { .. } | Self::EdgeDetach { .. } => 0,
+      Self::DnsDelete { .. }
+      | Self::DnsRecordDelete { .. }
+      | Self::EdgeDetach { .. } => 0,
       // 先换好拉镜像的路，后面起服务时就用上。
       Self::DockerProxy { .. } => 1,
       Self::Baseline { .. } => 1,
@@ -380,7 +400,9 @@ impl Step {
         after_dns: true, ..
       } => 7,
       Self::LinkUp { .. } => 5,
-      Self::DnsUpsert { .. } | Self::EdgeAttach { .. } => 6,
+      Self::DnsUpsert { .. }
+      | Self::DnsRecordUpsert { .. }
+      | Self::EdgeAttach { .. } => 6,
       Self::GatewayDown { .. }
       | Self::LinkDown { .. }
       | Self::TunnelDelete { .. } => 7,
@@ -1421,9 +1443,29 @@ pub(crate) async fn make_plan_inner(
     &snap,
     &desired,
     &net,
+    Some((&current, &before_net)),
     scope.as_ref(),
     true,
     None,
+  )
+  .await?;
+  let dns_scope = (req.fleet.is_none()
+    && (!req.changes.is_empty() || req.partial.is_some()))
+  .then(|| {
+    crate::dns_records::affected_ids(
+      &current,
+      &before_net,
+      &desired,
+      &net,
+    )
+  });
+  crate::dns_records::plan_items(
+    &mut b,
+    &snap,
+    &desired,
+    &net,
+    dns_scope.as_ref(),
+    true,
   )
   .await?;
   mark("DNS");
@@ -1773,6 +1815,7 @@ fn spec_json(world: &World, kind: &str, name: &str) -> Option<Value> {
     crate::world::KIND_VAR => {
       world.vars.get(name).map(|r| json!({"value": r.value}))
     }
+    KIND_DNS => world.dns_records.get(name).map(|r| to_json(&r.spec)),
     _ => None,
   }
 }
@@ -1872,6 +1915,15 @@ fn config_items(
         desired.routes.get(name).map(|r| &r.spec),
         action,
       ),
+      (KIND_DNS, Action::Delete) => {
+        (vec![Impact::Remove], "删除纯 DNS 记录".to_string())
+      }
+      (KIND_DNS, Action::Create) => {
+        (vec![], "新增纯 DNS 记录".to_string())
+      }
+      (KIND_DNS, Action::Update) => {
+        (vec![], "修改纯 DNS 记录".to_string())
+      }
       (_, Action::Create) => (vec![], "新增".to_string()),
       (KIND_SERVICE, Action::Update)
         if {
@@ -4603,6 +4655,16 @@ pub(crate) async fn plan_dns_for_hosts(
     let net = &net;
     async move {
       let result = async {
+        if snap
+          .world
+          .routes
+          .get(host)
+          .is_some_and(|r| r.spec.dns == RouteDnsMode::Manual)
+        {
+          return Err(ApiError::invalid(format!(
+            "路由 {host} 使用手动 DNS，无法自动更新 DNS"
+          )));
+        }
         if snap.account_for(host).is_none() {
           return Err(ApiError::invalid(format!(
             "没有厂商账号管理 {host} 的 DNS"
@@ -4627,6 +4689,7 @@ pub(crate) async fn plan_dns_for_hosts(
           snap,
           &snap.world,
           net,
+          None,
           Some(&hosts),
           false,
           target,
@@ -4661,11 +4724,13 @@ fn dns_endpoint_changed(
     .any(|field| existing[*field] != desired[*field])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dns_items(
   b: &mut Builder,
   snap: &Snapshot,
   desired: &World,
   net: &Net,
+  previous: Option<(&World, &Net)>,
   scope: Option<&BTreeSet<String>>,
   include_cleanup: bool,
   target_gateway: Option<&str>,
@@ -4688,7 +4753,11 @@ async fn dns_items(
     .owned
     .iter()
     .filter(|owned| {
-      include_cleanup && !live_ids.contains(owned.route_id.as_str())
+      include_cleanup
+        && !owned
+          .route_id
+          .starts_with(crate::dns_records::OWNER_PREFIX)
+        && !live_ids.contains(owned.route_id.as_str())
     })
     .map(|owned| {
       (
@@ -4711,11 +4780,67 @@ async fn dns_items(
     }
   }
 
+  if let Some((before_world, before_net)) = previous {
+    for (host, route) in &desired.routes {
+      if !in_scope(host) || route.spec.dns != RouteDnsMode::Manual {
+        continue;
+      }
+      let before_route = before_world.routes.get(host);
+      let switched_from_auto = before_route
+        .is_some_and(|old| old.spec.dns != RouteDnsMode::Manual);
+      if switched_from_auto
+        && snap.owned.iter().any(|o| o.route_id == route.id)
+      {
+        b.warnings.push(format!(
+          "路由 {host} 切为手动 DNS：远端已有 DNS 记录保留不动，后续删除或改网关时 Wharf 不再自动修改"
+        ));
+      }
+      match desired_record_at(
+        snap,
+        desired,
+        net,
+        host,
+        target_gateway,
+      ) {
+        Ok(after_rec) => {
+          let target_changed = before_route.is_none()
+            || switched_from_auto
+            || desired_record_at(
+              snap,
+              before_world,
+              before_net,
+              host,
+              target_gateway,
+            )
+            .ok()
+            .is_none_or(|old| {
+              old.record_type != after_rec.record_type
+                || old.content != after_rec.content
+            });
+          if target_changed {
+            b.warnings.push(format!(
+              "路由 {host} 使用手动 DNS，请到你的 DNS 服务商配置 {} 记录指向 {}",
+              after_rec.record_type, after_rec.content
+            ));
+          }
+        }
+        Err(_) if before_route.is_none() || switched_from_auto => {
+          b.warnings.push(format!(
+            "路由 {host} 使用手动 DNS，请到你的 DNS 服务商自行配置指向网关所在服务器的解析记录"
+          ));
+        }
+        Err(_) => {}
+      }
+    }
+  }
+
   // 代理路由，加上 Pages 的自定义域名；Workers 的由厂商连同 DNS 一起管，见 edge_plan。
   let mut targets: Vec<DnsTarget> = desired
     .routes
     .iter()
-    .filter(|(host, _)| in_scope(host))
+    .filter(|(host, r)| {
+      in_scope(host) && r.spec.dns != RouteDnsMode::Manual
+    })
     .map(|(host, r)| (host.clone(), r.id.clone(), None))
     .collect();
   for (name, app) in &desired.edge_apps {

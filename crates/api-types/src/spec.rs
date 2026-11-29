@@ -1214,6 +1214,8 @@ pub struct RouteSpec {
   pub failover_minutes: Option<u32>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dns_ttl: Option<u32>,
+  #[serde(default, skip_serializing_if = "RouteDnsMode::is_auto")]
+  pub dns: RouteDnsMode,
   /// 门禁。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub sso: Option<SsoSpec>,
@@ -1412,6 +1414,107 @@ pub fn route_url(hostname: &str, gw: Option<&GatewaySpec>) -> String {
       Some(port) => format!("https://{hostname}:{port}"),
       None => format!("https://{hostname}"),
     },
+  }
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteDnsMode {
+  #[default]
+  Auto,
+  Manual,
+}
+
+impl RouteDnsMode {
+  pub fn is_auto(&self) -> bool {
+    *self == Self::Auto
+  }
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  PartialOrd,
+  Ord,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ManagedDnsType {
+  A,
+  Aaaa,
+  Cname,
+  Txt,
+  Mx,
+  Srv,
+}
+
+impl ManagedDnsType {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::A => "A",
+      Self::Aaaa => "AAAA",
+      Self::Cname => "CNAME",
+      Self::Txt => "TXT",
+      Self::Mx => "MX",
+      Self::Srv => "SRV",
+    }
+  }
+
+  pub fn parse(raw: &str) -> Option<Self> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+      "A" => Some(Self::A),
+      "AAAA" => Some(Self::Aaaa),
+      "CNAME" => Some(Self::Cname),
+      "TXT" => Some(Self::Txt),
+      "MX" => Some(Self::Mx),
+      "SRV" => Some(Self::Srv),
+      _ => None,
+    }
+  }
+
+  pub fn supports_proxy(self) -> bool {
+    matches!(self, Self::A | Self::Aaaa | Self::Cname)
+  }
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ManagedDnsSpec {
+  pub hostname: String,
+  #[serde(rename = "type")]
+  pub record_type: ManagedDnsType,
+  pub content: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl: Option<u32>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub proxied: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub priority: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub weight: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub port: Option<u16>,
+}
+
+impl ManagedDnsSpec {
+  pub fn server_ref(&self) -> Option<&str> {
+    self.content.trim().strip_prefix("@server:")
   }
 }
 
@@ -1631,6 +1734,8 @@ pub struct Fleet {
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub routes: Vec<RouteSpec>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub dns_records: BTreeMap<String, ManagedDnsSpec>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub vars: BTreeMap<String, String>,
   /// 定时任务与脚本快照（口令已脱敏；`plan`/`apply` 不变更任务，仍用 `wharf task` 管理）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1756,6 +1861,13 @@ pub enum Change {
   /// 只是不再纳管，不删除厂商那边的 Worker / Pages 项目。
   RemoveEdgeApp {
     name: String,
+  },
+  UpsertDnsRecord {
+    id: String,
+    spec: ManagedDnsSpec,
+  },
+  RemoveDnsRecord {
+    id: String,
   },
 }
 

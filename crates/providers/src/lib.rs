@@ -40,6 +40,9 @@ pub enum DnsRecordType {
   A,
   AAAA,
   CNAME,
+  TXT,
+  MX,
+  SRV,
 }
 
 impl DnsRecordType {
@@ -48,6 +51,9 @@ impl DnsRecordType {
       Self::A => "A",
       Self::AAAA => "AAAA",
       Self::CNAME => "CNAME",
+      Self::TXT => "TXT",
+      Self::MX => "MX",
+      Self::SRV => "SRV",
     }
   }
 }
@@ -60,17 +66,44 @@ pub struct DnsRecordSpec {
   /// 1 = provider automatic
   pub ttl: u32,
   pub proxied: bool,
+  pub priority: Option<u16>,
+  pub weight: Option<u16>,
+  pub port: Option<u16>,
 }
 
 impl DnsRecordSpec {
   pub fn canonical(&self) -> Value {
-    dns_canonical(
+    dns_canonical_record(
       self.record_type.as_str(),
       &self.content,
       self.ttl,
       self.proxied,
+      self.priority,
+      self.weight,
+      self.port,
     )
   }
+}
+
+fn normalize_txt(content: &str) -> String {
+  if content.len() >= 2
+    && content.starts_with('"')
+    && content.ends_with('"')
+  {
+    let inner = &content[1..content.len() - 1];
+    if !inner.contains('"') {
+      return inner.to_string();
+    }
+  }
+  content.to_string()
+}
+
+fn normalize_target(content: &str) -> String {
+  let trimmed = content.trim();
+  if trimmed == "." {
+    return ".".to_string();
+  }
+  trimmed.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// The normalized form compared by plan.
@@ -81,19 +114,66 @@ pub fn dns_canonical(
   ttl: u32,
   proxied: bool,
 ) -> Value {
-  let content = content
-    .parse::<std::net::IpAddr>()
-    .map(|ip| ip.to_string())
-    .unwrap_or_else(|_| {
-      content.trim_end_matches('.').to_ascii_lowercase()
-    });
-  json!({
-    "type": record_type,
-    "content": content,
-    // proxied records always have automatic ttl
-    "ttl": if proxied || ttl == 0 { 1 } else { ttl },
-    "proxied": proxied,
-  })
+  dns_canonical_record(
+    record_type,
+    content,
+    ttl,
+    proxied,
+    None,
+    None,
+    None,
+  )
+}
+
+pub fn dns_canonical_record(
+  record_type: &str,
+  content: &str,
+  ttl: u32,
+  proxied: bool,
+  priority: Option<u16>,
+  weight: Option<u16>,
+  port: Option<u16>,
+) -> Value {
+  let kind = record_type.to_ascii_uppercase();
+  match kind.as_str() {
+    "TXT" => json!({
+      "type": "TXT",
+      "content": normalize_txt(content),
+      "ttl": if ttl == 0 { 1 } else { ttl },
+      "proxied": false,
+    }),
+    "MX" => json!({
+      "type": "MX",
+      "content": normalize_target(content),
+      "priority": priority.unwrap_or(0),
+      "ttl": if ttl == 0 { 1 } else { ttl },
+      "proxied": false,
+    }),
+    "SRV" => json!({
+      "type": "SRV",
+      "content": normalize_target(content),
+      "priority": priority.unwrap_or(0),
+      "weight": weight.unwrap_or(0),
+      "port": port.unwrap_or(0),
+      "ttl": if ttl == 0 { 1 } else { ttl },
+      "proxied": false,
+    }),
+    _ => {
+      let content = content
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| {
+          content.trim_end_matches('.').to_ascii_lowercase()
+        });
+      json!({
+        "type": kind,
+        "content": content,
+        // proxied records always have automatic ttl
+        "ttl": if proxied || ttl == 0 { 1 } else { ttl },
+        "proxied": proxied,
+      })
+    }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +186,12 @@ pub struct RemoteRecord {
   pub canonical: Value,
   /// Ownership marker found on the record, if the provider has one.
   pub marker: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneRemoteRecord {
+  pub hostname: String,
+  pub record: RemoteRecord,
 }
 
 pub trait DnsProvider: Send + Sync {
@@ -121,6 +207,36 @@ pub trait DnsProvider: Send + Sync {
     &'a self,
     hostname: &'a str,
   ) -> BoxFut<'a, Vec<RemoteRecord>>;
+
+  /// 列出 `hostname` 下全部受支持类型（或指定类型）的记录，供纯 DNS 纳管使用。
+  fn list_records<'a>(
+    &'a self,
+    hostname: &'a str,
+    record_type: Option<DnsRecordType>,
+  ) -> BoxFut<'a, Vec<RemoteRecord>> {
+    Box::pin(async move {
+      let records = self.list(hostname).await?;
+      Ok(match record_type {
+        Some(ty) => records
+          .into_iter()
+          .filter(|r| {
+            r.canonical["type"].as_str() == Some(ty.as_str())
+          })
+          .collect(),
+        None => records,
+      })
+    })
+  }
+
+  /// 列出整个 zone 下全部受支持类型的记录，供解析记录发现与导入使用。
+  fn list_zone_records<'a>(
+    &'a self,
+    _zone: &'a str,
+  ) -> BoxFut<'a, Vec<ZoneRemoteRecord>> {
+    Box::pin(async {
+      Err(ProviderError::invalid("不支持列出 zone 全量记录"))
+    })
+  }
 
   /// 只看 TXT：`name` 上带 `owner` 标记的 TXT 记录。不影响 [Self::list]。
   fn list_txt<'a>(
