@@ -5,7 +5,7 @@ use std::{
   path::Path,
   sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
 };
@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
@@ -37,6 +37,31 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_EVERY: Duration = Duration::from_secs(30);
 /// 这么久没收到控制面任何消息（包括 ping）就认为连接已死。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// 收到退出信号后等待在途请求清理完成的最长时间。
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
+
+struct InFlightGuard {
+  active: Arc<AtomicUsize>,
+  done: Arc<Notify>,
+}
+
+impl InFlightGuard {
+  fn enter(active: &Arc<AtomicUsize>, done: &Arc<Notify>) -> Self {
+    active.fetch_add(1, Ordering::AcqRel);
+    Self {
+      active: active.clone(),
+      done: done.clone(),
+    }
+  }
+}
+
+impl Drop for InFlightGuard {
+  fn drop(&mut self) {
+    if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+      self.done.notify_waiters();
+    }
+  }
+}
 
 #[derive(Debug)]
 struct AuthenticationFailed;
@@ -66,7 +91,7 @@ fn handle_auth_failure(
   Ok(true)
 }
 
-pub async fn run_forever(ops: Arc<Ops>) -> ! {
+pub async fn run_forever(ops: Arc<Ops>, shutdown: CancellationToken) {
   ops.spawn_core_move_watchdog();
   let mut backoff = 1u64;
   let mut auth_failures = 0;
@@ -74,15 +99,19 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
   let cursors = crate::log_watches::CursorStore::load(&ops.data_dir);
   tokio::spawn({
     let cursors = cursors.clone();
+    let shutdown = shutdown.clone();
     async move {
       loop {
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::select! {
+          _ = shutdown.cancelled() => break,
+          _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
         cursors.save();
       }
     }
   });
   let hits = crate::log_watches::Hits::default();
-  let cancel = CancellationToken::new();
+  let cancel = shutdown.child_token();
   let _guard = cancel.clone().drop_guard();
   let mut watches = crate::log_watches::Watches::new(
     ops.docker.clone(),
@@ -101,16 +130,29 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
     cancel,
   ));
   loop {
+    if shutdown.is_cancelled() {
+      break;
+    }
     let result = async {
       let joined = Joined::load(&ops.data_dir)?
         .context("agent 没有加入控制面")?;
       ops.update_core_url(&joined.core_url);
       let key = identity::load_key(&ops.data_dir)?;
-      session(&joined, &key, ops.clone(), &mut watches, &telemetry)
-        .await
+      session(
+        &joined,
+        &key,
+        ops.clone(),
+        &mut watches,
+        &telemetry,
+        &shutdown,
+      )
+      .await
     }
     .await;
     cursors.save();
+    if shutdown.is_cancelled() {
+      break;
+    }
     match result {
       Ok(true) => {
         backoff = 1;
@@ -159,9 +201,14 @@ pub async fn run_forever(ops: Arc<Ops>) -> ! {
       }
     }
     let jitter = (std::process::id() as u64 + backoff) % 3;
-    tokio::time::sleep(Duration::from_secs(backoff + jitter)).await;
+    tokio::select! {
+      _ = shutdown.cancelled() => break,
+      _ = tokio::time::sleep(Duration::from_secs(backoff + jitter)) => {}
+    }
     backoff = (backoff * 2).min(30);
   }
+  crate::terminal::shutdown_all().await;
+  cursors.save();
 }
 
 struct Telemetry {
@@ -323,6 +370,7 @@ async fn handshake(
     files_v2: true,
     extra_logs_v1: true,
     build_v3: true,
+    files_upload_v2: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,
@@ -410,9 +458,12 @@ async fn session(
   ops: Arc<Ops>,
   watches: &mut crate::log_watches::Watches,
   telemetry: &Telemetry,
+  shutdown: &CancellationToken,
 ) -> anyhow::Result<bool> {
-  let (ws, mut sealer, mut opener, backfill) =
-    handshake(joined, key, &ops.data_dir).await?;
+  let (ws, mut sealer, mut opener, backfill) = tokio::select! {
+    _ = shutdown.cancelled() => return Ok(false),
+    res = handshake(joined, key, &ops.data_dir) => res?,
+  };
   let _online = Online(&telemetry.online);
   telemetry.online.store(true, Ordering::Release);
   let (mut sink, mut stream) = ws.split();
@@ -444,12 +495,13 @@ async fn session(
 
   let (mut outbound, tx, progress_tx, data_mux) =
     crate::outbound::Outbound::new();
-  let session_cancel = CancellationToken::new();
+  let session_cancel = shutdown.child_token();
   let reconnect_after = Arc::new(AtomicU64::new(0));
   let writer = {
     let reconnect_after = reconnect_after.clone();
     let cancel = session_cancel.clone();
     tokio::spawn(async move {
+      let mut closed = false;
       while let Some(msg) = tokio::select! {
         _ = cancel.cancelled() => None,
         msg = outbound.recv() => msg,
@@ -473,8 +525,14 @@ async fn session(
           let _ =
             tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.close())
               .await;
+          closed = true;
           break;
         }
+      }
+      if !closed {
+        let _ =
+          tokio::time::timeout(Duration::from_secs(1), sink.close())
+            .await;
       }
       cancel.cancel();
     })
@@ -537,6 +595,8 @@ async fn session(
   // 进行中的终端：控制面转来的输入送到这里。
   let inputs: Arc<Mutex<HashMap<u64, mpsc::Sender<TerminalInput>>>> =
     Default::default();
+  let in_flight = Arc::new(AtomicUsize::new(0));
+  let in_flight_done = Arc::new(Notify::new());
   let address_changed = async {
     loop {
       ops.move_reconnect.notified().await;
@@ -677,7 +737,10 @@ async fn session(
             })
         )
         .then(|| (joined.core_url.clone(), reconnect_after.clone()));
+        let in_flight_guard =
+          InFlightGuard::enter(&in_flight, &in_flight_done);
         tokio::spawn(async move {
+          let _in_flight = in_flight_guard;
           let progress = if let Some(log) = &log {
             Some(log.callback())
           } else if !matches!(&op, AgentOp::Forward(_)) {
@@ -805,6 +868,20 @@ async fn session(
   let _ = reporter.await;
   drop(tx);
   let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+  if shutdown.is_cancelled() {
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
+      while in_flight.load(Ordering::Acquire) > 0 {
+        let notified = in_flight_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if in_flight.load(Ordering::Acquire) == 0 {
+          break;
+        }
+        notified.await;
+      }
+    })
+    .await;
+  }
   result.map(|()| reconnect_after.load(Ordering::Acquire) != 0)
 }
 
@@ -960,5 +1037,54 @@ mod rotation_tests {
     assert_eq!(key.verifying_key(), old);
     assert!(handshake(&joined, &key, dir.path()).await.is_ok());
     server.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn shutdown_stops_run_forever_promptly() {
+    let (dir, docker) = crate::docker::fake_docker("exit 1");
+    identity::load_or_create_key(dir.path()).unwrap();
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    Joined {
+      core_url: format!("http://{addr}"),
+      server: "s1".into(),
+      core_public_key: hex::encode([7u8; 32]),
+      core_public_key_alt: None,
+    }
+    .save(dir.path())
+    .unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+      if let Ok((_tcp, _)) = listener.accept().await {
+        let _ = accepted_tx.send(());
+        let _ = release_rx.await;
+      }
+    });
+    let shutdown = CancellationToken::new();
+    let ops = Arc::new(
+      Ops::new(
+        docker.clone(),
+        crate::report::Reporter::new(docker.clone(), None),
+        format!("http://{addr}"),
+        crate::host_shell::HostShell::prepare(docker, "s1".into())
+          .await,
+        dir.path().into(),
+      )
+      .with_shutdown(shutdown.clone()),
+    );
+    let task = tokio::spawn(run_forever(ops, shutdown.clone()));
+    tokio::time::timeout(Duration::from_secs(3), accepted_rx)
+      .await
+      .unwrap()
+      .unwrap();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(3), task)
+      .await
+      .expect("收到退出信号后 run_forever 应在宽限内退出")
+      .unwrap();
+    let _ = release_tx.send(());
+    let _ = server.await;
   }
 }

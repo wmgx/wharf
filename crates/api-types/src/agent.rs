@@ -224,6 +224,9 @@ pub enum AgentMsg {
     extra_logs_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     build_v3: bool,
+    /// 支持服务文件普通上传隔离临时名与 `AbortWrite` 清理。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    files_upload_v2: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -764,6 +767,9 @@ pub struct HostPackJob {
   pub path: String,
   /// 上传口令，只能用一次。
   pub token: String,
+  /// 控制面是否支持 `HEAD /agent/uploads/{sha256}` 去重探测。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub check_exists: bool,
 }
 
 #[derive(
@@ -824,6 +830,9 @@ pub enum FilesOp {
     /// base64。
     data: String,
     last: bool,
+    /// 新版 agent 使用独立临时名 `.wharf-data-{upload}.wharf-upload`，取消时可 `AbortWrite` 清理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<String>,
   },
   Tail {
     service: String,

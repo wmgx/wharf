@@ -398,7 +398,34 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   "ALTER TABLE deployments ADD COLUMN original_service TEXT;",
   crate::crash_guard::MIGRATION,
   crate::knowledge::MIGRATION,
+  SHELL_LOG_KIND_MIGRATION,
 ];
+
+/// 放开 shell_log.kind 的旧 CHECK 约束，允许记录服务终端、宿主机打包、会话结束、apt 等审计类型。
+const SHELL_LOG_KIND_MIGRATION: &str = r#"
+CREATE TABLE shell_log_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  server TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  command TEXT,
+  exit_code INTEGER,
+  duration_ms INTEGER,
+  output_bytes INTEGER,
+  error TEXT
+);
+INSERT INTO shell_log_new (
+  id, at, actor, server, kind, command, exit_code, duration_ms, output_bytes, error
+)
+SELECT
+  id, at, actor, server, kind, command, exit_code, duration_ms, output_bytes, error
+FROM shell_log;
+DROP TABLE shell_log;
+ALTER TABLE shell_log_new RENAME TO shell_log;
+CREATE INDEX shell_log_at_id ON shell_log(at DESC, id DESC);
+CREATE INDEX shell_log_server_at_id ON shell_log(server, at DESC, id DESC);
+"#;
 
 const PENDING_STEPS_MIGRATION: &str = r#"
 -- 1. 统一未完成步骤进度表（服务迁移状态、E5 计划续做、合并 17-1 pending_deletes）
@@ -769,6 +796,16 @@ impl Db {
     let key = self.credentials.clone();
     self.call(move |c| f(c, &key)).await
   }
+
+  /// 将 WAL 刷回主库并截断，供优雅停机调用。
+  pub async fn checkpoint_truncate(&self) -> Result<(), ApiError> {
+    self
+      .call(|c| {
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+          .map_err(sql_err)
+      })
+      .await
+  }
 }
 
 pub fn sql_err(e: rusqlite::Error) -> ApiError {
@@ -907,6 +944,12 @@ pub fn apply_write(
       if kind == crate::world::KIND_SERVICE {
         crate::rules::delete_service_rows(conn, name)?;
         delete_scoped_secrets(conn, &[crate::backup::HTTP_PREFIX, crate::backup::HTTP_HASH_PREFIX], name)?;
+        conn
+          .execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("pack.origin.{name}")],
+          )
+          .map_err(sql_err)?;
       }
       if kind == crate::world::KIND_GATEWAY {
         delete_scoped_secrets(conn, crate::link::GATEWAY_SECRET_PREFIXES, name)?;
@@ -2645,5 +2688,52 @@ mod tests {
     .unwrap();
     let v = db.call(|c| versions(c)).await.unwrap();
     assert_eq!(v["service/a"], 2);
+  }
+
+  #[tokio::test]
+  async fn checkpoint_truncate_truncates_wal_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wharf.db");
+    let db = Db::open(&path).unwrap();
+    db.call(|c| set_setting(c, "probe", Some("value")))
+      .await
+      .unwrap();
+    db.checkpoint_truncate().await.unwrap();
+    let wal = dir.path().join("wharf.db-wal");
+    if wal.exists() {
+      assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    }
+  }
+
+  #[tokio::test]
+  async fn delete_service_clears_pack_origin_setting() {
+    let db = Db::memory();
+    db.call(|c| {
+      apply_write(
+        c,
+        &Write::Upsert {
+          kind: "service".into(),
+          name: "app".into(),
+          spec: json!({}),
+          meta: json!({}),
+        },
+      )?;
+      set_setting(
+        c,
+        "pack.origin.app",
+        Some(r#"{"server":"s1","path":"/opt/app"}"#),
+      )?;
+      apply_write(
+        c,
+        &Write::Delete {
+          kind: "service".into(),
+          name: "app".into(),
+        },
+      )?;
+      assert!(setting(c, "pack.origin.app")?.is_none());
+      Ok(())
+    })
+    .await
+    .unwrap();
   }
 }

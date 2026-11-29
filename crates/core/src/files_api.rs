@@ -1,5 +1,5 @@
 //! 服务数据目录的文件浏览：列目录、下载、上传。文件内容由 agent 分块传，
-//! 下载边读边发给浏览器，上传整个收下后分块写过去。
+//! 下载和上传均流式分块转发，不在控制面整包缓冲。
 
 use std::{sync::Arc, time::Duration};
 
@@ -33,7 +33,7 @@ use crate::{
 };
 
 pub(crate) const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
-/// 上传整个放在内存里，限制大小。更大的文件用 scp 或备份恢复。
+/// 上传单文件大小上限（流式分块转发）。更大的文件用 scp 或备份恢复。
 pub const MAX_UPLOAD: usize = 100 << 20;
 
 #[derive(Deserialize)]
@@ -56,15 +56,10 @@ async fn call<T: serde::de::DeserializeOwned>(
   s: &AppState,
   server: &str,
   op: FilesOp,
+  cancel: &CancellationToken,
 ) -> Result<T, ApiError> {
   s.hub
-    .call(
-      server,
-      AgentOp::Files(op),
-      CHUNK_TIMEOUT,
-      None,
-      &CancellationToken::new(),
-    )
+    .call(server, AgentOp::Files(op), CHUNK_TIMEOUT, None, cancel)
     .await
 }
 
@@ -77,6 +72,8 @@ pub async fn list(
 ) -> ApiResult<Vec<FileEntry>> {
   auth.require(Perm::Read)?;
   let server = server_of(&s, &name).await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
   Ok(Json(
     call(
       &s,
@@ -85,6 +82,7 @@ pub async fn list(
         service: name,
         path: q.path,
       },
+      &cancel,
     )
     .await?,
   ))
@@ -101,9 +99,13 @@ pub async fn download(
   auth.require(Perm::Read)?;
   let server = server_of(&s, &name).await?;
   let path = q.path.clone();
+  let cancel = CancellationToken::new();
+  let drop_guard = Arc::new(cancel.clone().drop_guard());
   stream_download(&q.path, None, move |offset, expect| {
     let state = Arc::clone(&s);
     let server = server.clone();
+    let cancel = cancel.clone();
+    let _drop = Arc::clone(&drop_guard);
     let op = FilesOp::Read {
       service: name.clone(),
       path: path.clone(),
@@ -111,7 +113,10 @@ pub async fn download(
       len: FILE_CHUNK,
       expect,
     };
-    async move { call(&state, &server, op).await }
+    async move {
+      let _drop = _drop;
+      call(&state, &server, op, &cancel).await
+    }
   })
   .await
 }
@@ -227,15 +232,89 @@ fn encode(name: &str) -> String {
     .collect()
 }
 
-/// `PUT /api/services/{name}/files?path=`，请求体是文件内容。已有的文件会被覆盖。
+struct AbortOnDrop {
+  state: Arc<AppState>,
+  server: String,
+  service: String,
+  path: String,
+  upload: Option<String>,
+  started: bool,
+}
+
+impl AbortOnDrop {
+  fn disarm(&mut self) {
+    self.started = false;
+  }
+
+  async fn abort_now(&mut self) {
+    if !self.started {
+      return;
+    }
+    self.started = false;
+    let Some(upload) = self.upload.take() else {
+      return;
+    };
+    let cancel = CancellationToken::new();
+    let _: Result<serde_json::Value, _> = self
+      .state
+      .hub
+      .call(
+        &self.server,
+        AgentOp::Files(FilesOp::AbortWrite {
+          service: self.service.clone(),
+          path: self.path.clone(),
+          upload,
+        }),
+        Duration::from_secs(15),
+        None,
+        &cancel,
+      )
+      .await;
+  }
+}
+
+impl Drop for AbortOnDrop {
+  fn drop(&mut self) {
+    if !self.started {
+      return;
+    }
+    let Some(upload) = self.upload.take() else {
+      return;
+    };
+    let state = self.state.clone();
+    let server = self.server.clone();
+    let service = self.service.clone();
+    let path = self.path.clone();
+    tokio::spawn(async move {
+      let cancel = CancellationToken::new();
+      let _: Result<serde_json::Value, _> = state
+        .hub
+        .call(
+          &server,
+          AgentOp::Files(FilesOp::AbortWrite {
+            service,
+            path,
+            upload,
+          }),
+          Duration::from_secs(15),
+          None,
+          &cancel,
+        )
+        .await;
+    });
+  }
+}
+
+/// `PUT /api/services/{name}/files?path=`，流式分块转发到 agent，已有的文件会被覆盖。
 pub async fn upload(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
   Query(q): Query<FileQuery>,
-  body: Bytes,
+  body: Body,
 ) -> ApiResult<serde_json::Value> {
   auth.require(Perm::Exec)?;
+  crate::token_scope::require_service(&auth, &name)?;
   let _guard = s.locks.acquire(
     crate::locks::LockSpec::apply([name.clone()]),
     "上传服务文件",
@@ -243,29 +322,84 @@ pub async fn upload(
   crate::crash_guard::require_data_writable(&s, &name).await?;
   let server = server_of(&s, &name).await?;
   crate::pending::source_changed(&s, &name).await?;
-  let chunks: Vec<&[u8]> = if body.is_empty() {
-    vec![&[]]
+  let upload_id = if s.hub.supports_files_upload_v2(&server) {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+      .map_err(|_| ApiError::internal("随机数不可用"))?;
+    Some(hex::encode(bytes))
   } else {
-    body.chunks(FILE_CHUNK as usize).collect()
+    None
   };
+  let mut abort = AbortOnDrop {
+    state: s.clone(),
+    server: server.clone(),
+    service: name.clone(),
+    path: q.path.clone(),
+    upload: upload_id.clone(),
+    started: false,
+  };
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let chunk_size = FILE_CHUNK as usize;
+  let mut stream = body.into_data_stream();
+  let mut buf = Vec::with_capacity(chunk_size);
   let mut offset = 0u64;
-  for (i, chunk) in chunks.iter().enumerate() {
-    call::<serde_json::Value>(
-      &s,
-      &server,
-      FilesOp::Write {
-        service: name.clone(),
-        path: q.path.clone(),
-        offset,
-        data: STANDARD.encode(chunk),
-        last: i + 1 == chunks.len(),
-      },
-    )
-    .await?;
-    offset += chunk.len() as u64;
+  let mut total = 0usize;
+
+  let send_chunk = |offset: u64, data: &[u8], last: bool| {
+    let op = FilesOp::Write {
+      service: name.clone(),
+      path: q.path.clone(),
+      offset,
+      data: STANDARD.encode(data),
+      last,
+      upload: upload_id.clone(),
+    };
+    call::<serde_json::Value>(&s, &server, op, &cancel)
+  };
+
+  while let Some(frame) = stream.next().await {
+    let frame = match frame {
+      Ok(frame) => frame,
+      Err(e) => {
+        abort.abort_now().await;
+        return Err(
+          ApiError::invalid(format!("读取上传内容失败：{e}")).into(),
+        );
+      }
+    };
+    if total
+      .checked_add(frame.len())
+      .is_none_or(|n| n > MAX_UPLOAD)
+    {
+      abort.abort_now().await;
+      return Err(ApiError::invalid("文件超过 100 MiB 上限").into());
+    }
+    total += frame.len();
+    let mut rest = frame.as_ref();
+    while !rest.is_empty() {
+      if buf.len() == chunk_size {
+        abort.started = true;
+        if let Err(e) = send_chunk(offset, &buf, false).await {
+          abort.abort_now().await;
+          return Err(e.into());
+        }
+        offset += buf.len() as u64;
+        buf.clear();
+      }
+      let take = (chunk_size - buf.len()).min(rest.len());
+      buf.extend_from_slice(&rest[..take]);
+      rest = &rest[take..];
+    }
   }
-  tracing::info!("上传 {name}:{}（{} 字节）", q.path, body.len());
-  Ok(Json(serde_json::json!({ "size": body.len() })))
+  abort.started = true;
+  if let Err(e) = send_chunk(offset, &buf, true).await {
+    abort.abort_now().await;
+    return Err(e.into());
+  }
+  abort.disarm();
+  tracing::info!("上传 {name}:{}（{total} 字节）", q.path);
+  Ok(Json(serde_json::json!({ "size": total })))
 }
 
 #[derive(Deserialize)]
@@ -669,4 +803,111 @@ async fn file_edits_require_exec_service_scope_capability_and_audit()
     .unwrap();
   assert!(request(auth(true, "notes")).await.is_err());
   assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn upload_streams_chunks_and_aborts_temp_on_failure() {
+  let state = crate::migrate::tests::seed_service(false).await;
+  let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+  let log = seen.clone();
+  state.hub.mock_agent("s1", false, move |op| match op {
+    AgentOp::Files(FilesOp::Write {
+      offset,
+      last,
+      upload,
+      ..
+    }) => {
+      log.lock().unwrap().push(("write", offset, last, upload));
+      if offset > 0 {
+        Err(ApiError::internal("模拟磁盘满"))
+      } else {
+        Ok(serde_json::Value::Null)
+      }
+    }
+    AgentOp::Files(FilesOp::AbortWrite { upload, .. }) => {
+      log.lock().unwrap().push(("abort", 0, false, Some(upload)));
+      Ok(serde_json::Value::Null)
+    }
+    other => panic!("意外操作：{other:?}"),
+  });
+  state.hub.enable_mock_files_upload_v2("s1");
+  let auth = Auth {
+    name: "fixture".into(),
+    perms: [Perm::Read, Perm::Exec].into_iter().collect(),
+    services: Some(["notes".into()].into()),
+    allowed_from: vec![],
+    expires_at: None,
+    human: false,
+  };
+  let payload = vec![b'z'; FILE_CHUNK as usize + 128];
+  let err = upload(
+    State(state),
+    auth,
+    Path("notes".into()),
+    Query(FileQuery {
+      path: "data.bin".into(),
+    }),
+    Body::from(payload),
+  )
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(err.0.code, ErrorCode::Internal);
+  let events = seen.lock().unwrap();
+  assert_eq!(events.len(), 3);
+  assert_eq!(events[0].0, "write");
+  assert_eq!(events[0].1, 0);
+  assert!(!events[0].2);
+  let id = events[0].3.clone().expect("应携带 upload id");
+  assert_eq!(events[1].0, "write");
+  assert_eq!(events[1].1, FILE_CHUNK as u64);
+  assert!(events[1].2);
+  assert_eq!(events[2].0, "abort");
+  assert_eq!(events[2].3.as_deref(), Some(id.as_str()));
+}
+
+#[tokio::test]
+async fn upload_streams_to_legacy_agent_without_upload_id() {
+  let state = crate::migrate::tests::seed_service(false).await;
+  let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+  let log = chunks.clone();
+  state.hub.mock_agent("s1", false, move |op| match op {
+    AgentOp::Files(FilesOp::Write {
+      offset,
+      last,
+      upload,
+      ..
+    }) => {
+      assert!(upload.is_none());
+      log.lock().unwrap().push((offset, last));
+      Ok(serde_json::Value::Null)
+    }
+    other => panic!("旧 agent 不应收到：{other:?}"),
+  });
+  let auth = Auth {
+    name: "fixture".into(),
+    perms: [Perm::Read, Perm::Exec].into_iter().collect(),
+    services: Some(["notes".into()].into()),
+    allowed_from: vec![],
+    expires_at: None,
+    human: false,
+  };
+  let payload = vec![b'a'; FILE_CHUNK as usize + 64];
+  let res = upload(
+    State(state),
+    auth,
+    Path("notes".into()),
+    Query(FileQuery {
+      path: "legacy.bin".into(),
+    }),
+    Body::from(payload.clone()),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert_eq!(res.0["size"], payload.len());
+  assert_eq!(
+    *chunks.lock().unwrap(),
+    vec![(0, false), (FILE_CHUNK as u64, true)]
+  );
 }

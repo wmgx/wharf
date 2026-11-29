@@ -96,6 +96,11 @@ async fn persisted_fence_reopens_frozen_and_blocks_writes() {
     (Method::GET, "/agent/ws", StatusCode::OK),
     (Method::GET, "/api/read", StatusCode::UNAUTHORIZED),
     (Method::GET, "/api/export", StatusCode::CONFLICT),
+    (
+      Method::GET,
+      "/api/services/app/terminal",
+      StatusCode::CONFLICT,
+    ),
     (Method::GET, "/gate/login", StatusCode::CONFLICT),
     (Method::GET, "/oidc/authorize", StatusCode::CONFLICT),
     (Method::POST, "/probe", StatusCode::CONFLICT),
@@ -681,4 +686,13 @@ async fn drain_waits_for_an_admitted_doctor_request() {
     .await
     .unwrap()
     .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_wal_checkpoint_skips_when_frozen() {
+  let (_dir, state) = restarted_fence(true).await;
+  assert!(state.core_move.frozen());
+  assert!(
+    state.core_move.background_write("停机 WAL 落盘").is_none()
+  );
 }

@@ -69,6 +69,13 @@ impl Downloads {
       None => false,
     }
   }
+
+  fn peek(&self, token: &str, sha256: &str) -> bool {
+    let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(token).is_some_and(|(sha, exp)| {
+      sha == sha256 && *exp > Instant::now()
+    })
+  }
 }
 
 pub fn dir(state: &AppState) -> PathBuf {
@@ -280,6 +287,32 @@ pub async fn download(
   }
 }
 
+/// `HEAD /agent/uploads/{sha256}`：agent 上传打包结果前探测同 sha256 代码包是否已存在。
+/// 命中时消费一次性上传口令并返回 200；未命中保留口令返回 404，供随后的 PUT 使用。
+pub async fn agent_head(
+  State(s): State<Arc<AppState>>,
+  headers: HeaderMap,
+  Path(sha256): Path<String>,
+) -> StatusCode {
+  let token = headers
+    .get(header::AUTHORIZATION)
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.strip_prefix("Bearer "))
+    .unwrap_or_default();
+  if check_sha(&sha256).is_err() || !s.downloads.peek(token, UPLOAD) {
+    return StatusCode::UNAUTHORIZED;
+  }
+  if exists(&s, &sha256) {
+    if s.downloads.take(token, UPLOAD) {
+      StatusCode::OK
+    } else {
+      StatusCode::UNAUTHORIZED
+    }
+  } else {
+    StatusCode::NOT_FOUND
+  }
+}
+
 /// `PUT /agent/uploads/{sha256}`：agent 打包服务器目录后上传，`Authorization: Bearer <一次性上传口令>`。
 pub async fn agent_put(
   State(s): State<Arc<AppState>>,
@@ -383,5 +416,61 @@ mod security_tests {
     let sha = hex::encode(Sha256::digest(&good));
     assert!(store(&state, &sha, Body::from(good)).await.is_ok());
     assert!(file(&state, &sha).is_file());
+  }
+
+  #[tokio::test]
+  async fn agent_head_consumes_token_on_hit_and_preserves_on_miss() {
+    use axum::http::{Method, Request};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    let app = crate::api::router(state.clone());
+
+    let missing_sha = "a".repeat(64);
+    let token = state.downloads.issue_upload();
+
+    let head = |sha: &str, tok: &str| {
+      Request::builder()
+        .method(Method::HEAD)
+        .uri(format!("/agent/uploads/{sha}"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap()
+    };
+
+    // 无效口令始终返回 401
+    let resp = app
+      .clone()
+      .oneshot(head(&missing_sha, "bad-token"))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 未命中返回 404，且口令保留
+    let resp = app
+      .clone()
+      .oneshot(head(&missing_sha, &token))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(state.downloads.peek(&token, UPLOAD));
+
+    // 写入文件后命中返回 200，且消费口令
+    std::fs::create_dir_all(dir(&state)).unwrap();
+    std::fs::write(file(&state, &missing_sha), b"cached").unwrap();
+    let resp = app
+      .clone()
+      .oneshot(head(&missing_sha, &token))
+      .await
+      .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!state.downloads.peek(&token, UPLOAD));
+
+    // 同一口令再次请求返回 401
+    let resp = app.oneshot(head(&missing_sha, &token)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
   }
 }

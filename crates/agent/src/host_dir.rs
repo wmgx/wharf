@@ -53,8 +53,64 @@ fn check_path(path: &str) -> Result<String, ApiError> {
   Ok(p.trim_end_matches('/').to_string())
 }
 
+/// 打包目录不能是宿主机根目录 `/`。
+fn check_pack_path(path: &str) -> Result<String, ApiError> {
+  let p = check_path(path)?;
+  if p.split('/').all(|seg| seg.is_empty() || seg == ".") {
+    return Err(ApiError::invalid(
+      "不能打包根目录 /，请指定具体项目目录",
+    ));
+  }
+  Ok(p)
+}
+
 fn host_mount() -> &'static str {
   "type=bind,src=/,dst=/host,readonly"
+}
+
+/// 启动时清理上次异常退出遗留的临时打包文件。
+pub fn cleanup_tmp(data_dir: &Path) {
+  let tmp = data_dir.join("tmp");
+  let Ok(entries) = std::fs::read_dir(&tmp) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else {
+      continue;
+    };
+    if name.starts_with("pack-") && name.ends_with(".tar.gz") {
+      let _ = std::fs::remove_file(entry.path());
+    }
+  }
+}
+
+/// 启动时清理上次异常退出遗留的宿主机目录临时容器（只清 `wharf-hostdir-*`，避免误杀升级助手或其他正在运行的临时容器）。
+pub async fn cleanup_temp_containers(docker: &Docker) {
+  let Ok(out) = docker
+    .cmd()
+    .args([
+      "ps",
+      "-aq",
+      "--filter",
+      "label=wharf.temp=1",
+      "--filter",
+      "name=^/wharf-hostdir-",
+    ])
+    .timeout(Duration::from_secs(15))
+    .run(&Ctx::detached())
+    .await
+  else {
+    return;
+  };
+  if !out.success {
+    return;
+  }
+  for id in
+    out.stdout.lines().map(str::trim).filter(|s| !s.is_empty())
+  {
+    crate::build::remove_container(docker, id).await;
+  }
 }
 
 pub async fn list(
@@ -64,11 +120,15 @@ pub async fn list(
 ) -> Result<Vec<String>, ApiError> {
   let path = check_path(path)?;
   let image = crate::adopt::self_image(docker, ctx).await?;
+  let cname =
+    format!("wharf-hostdir-{}", crate::build::random_suffix());
   let out = docker
     .cmd()
     .args([
       "run",
       "--rm",
+      "--name",
+      &cname,
       "--label",
       "wharf.temp=1",
       "--network",
@@ -83,7 +143,14 @@ pub async fn list(
     .arg(format!("/host{path}/"))
     .timeout(LIST_TIMEOUT)
     .run(ctx)
-    .await?;
+    .await;
+  let out = match out {
+    Ok(out) => out,
+    Err(e) => {
+      crate::build::remove_container(docker, &cname).await;
+      return Err(e);
+    }
+  };
   if !out.success {
     return Err(ApiError::invalid(format!(
       "读不了 {path}：{}",
@@ -101,6 +168,61 @@ pub async fn list(
   Ok(names)
 }
 
+async fn upload_archive(
+  url: &str,
+  token: &str,
+  archive: File,
+  size: u64,
+  check_exists: bool,
+) -> Result<bool, ApiError> {
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .timeout(UPLOAD_TIMEOUT)
+    .build()
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+  if check_exists {
+    let head =
+      client.head(url).bearer_auth(token).send().await.map_err(
+        |e| {
+          ApiError::internal(format!(
+            "上传检查失败：{}",
+            e.without_url()
+          ))
+        },
+      )?;
+    if head.status() == reqwest::StatusCode::OK {
+      return Ok(true);
+    }
+    if head.status() != reqwest::StatusCode::NOT_FOUND
+      && head.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+      return Err(ApiError::internal(format!(
+        "上传检查失败：HTTP {}",
+        head.status()
+      )));
+    }
+  }
+  let resp = client
+    .put(url)
+    .bearer_auth(token)
+    .header(reqwest::header::CONTENT_LENGTH, size)
+    .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+      archive, PACK_CHUNK,
+    )))
+    .send()
+    .await
+    .map_err(|e| {
+      ApiError::internal(format!("上传失败：{}", e.without_url()))
+    })?;
+  if !resp.status().is_success() {
+    return Err(ApiError::internal(format!(
+      "上传失败：HTTP {}",
+      resp.status()
+    )));
+  }
+  Ok(false)
+}
+
 pub async fn pack(
   docker: &Docker,
   data_dir: &Path,
@@ -108,7 +230,7 @@ pub async fn pack(
   job: &HostPackJob,
   ctx: &Ctx,
 ) -> Result<PackedUpload, ApiError> {
-  let path = check_path(&job.path)?;
+  let path = check_pack_path(&job.path)?;
   let image = crate::adopt::self_image(docker, ctx).await?;
   let tmp = data_dir.join("tmp");
   std::fs::create_dir_all(&tmp).map_err(|e| {
@@ -116,6 +238,8 @@ pub async fn pack(
   })?;
   let name = format!("pack-{}.tar.gz", crate::build::random_suffix());
   let file = tmp.join(&name);
+  let cname =
+    format!("wharf-hostdir-{}", crate::build::random_suffix());
   ctx
     .say(format!("打包 {path}（按 .gitignore、.dockerignore 排除）"));
   let out = docker
@@ -123,6 +247,8 @@ pub async fn pack(
     .args([
       "run",
       "--rm",
+      "--name",
+      &cname,
       "--label",
       "wharf.temp=1",
       "--network",
@@ -141,6 +267,9 @@ pub async fn pack(
     .timeout(PACK_TIMEOUT)
     .run(ctx)
     .await;
+  if out.is_err() {
+    crate::build::remove_container(docker, &cname).await;
+  }
   let transfer = async {
     let out = out?;
     if !out.success {
@@ -164,26 +293,16 @@ pub async fn pack(
       "{}/agent/uploads/{sha256}",
       core_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::builder()
-      .timeout(UPLOAD_TIMEOUT)
-      .build()
-      .map_err(|e| ApiError::internal(e.to_string()))?
-      .put(&url)
-      .bearer_auth(&job.token)
-      .header(reqwest::header::CONTENT_LENGTH, size)
-      .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
-        archive, PACK_CHUNK,
-      )))
-      .send()
-      .await
-      .map_err(|e| {
-        ApiError::internal(format!("上传失败：{}", e.without_url()))
-      })?;
-    if !resp.status().is_success() {
-      return Err(ApiError::internal(format!(
-        "上传失败：HTTP {}",
-        resp.status()
-      )));
+    let existed = upload_archive(
+      &url,
+      &job.token,
+      archive,
+      size,
+      job.check_exists,
+    )
+    .await?;
+    if existed {
+      ctx.say("控制面已有相同代码包，跳过上传");
     }
     Ok(PackedUpload {
       sha256,
@@ -224,5 +343,115 @@ mod tests {
       sha,
       hex::encode(Sha256::digest(std::fs::read(tmp.path()).unwrap()))
     );
+  }
+
+  #[test]
+  fn pack_path_rejects_root() {
+    assert!(check_pack_path("/").is_err());
+    assert!(check_pack_path("///").is_err());
+    assert!(check_pack_path(" / ").is_err());
+    assert!(check_pack_path("/.").is_err());
+    assert!(check_pack_path("/./.").is_err());
+    assert_eq!(check_pack_path("/opt/app/").unwrap(), "/opt/app");
+  }
+
+  #[test]
+  fn cleanup_tmp_removes_only_pack_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let stale = tmp.join("pack-abc123.tar.gz");
+    let keep = tmp.join("other.txt");
+    std::fs::write(&stale, b"stale").unwrap();
+    std::fs::write(&keep, b"keep").unwrap();
+    cleanup_tmp(dir.path());
+    assert!(!stale.exists());
+    assert!(keep.exists());
+  }
+
+  #[tokio::test]
+  async fn upload_head_skips_put_on_200_and_falls_back_on_405() {
+    use tokio::{
+      io::{AsyncReadExt, AsyncWriteExt},
+      net::TcpListener,
+    };
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), b"archive-body").unwrap();
+
+    // 1) HEAD 返回 200：跳过 PUT
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (mut s, _) = listener.accept().await.unwrap();
+      let mut buf = [0u8; 1024];
+      let n = s.read(&mut buf).await.unwrap();
+      let req = String::from_utf8_lossy(&buf[..n]);
+      assert!(req.starts_with("HEAD "));
+      s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    });
+    let file = File::open(tmp.path()).await.unwrap();
+    let existed = upload_archive(
+      &format!("http://{addr}/agent/uploads/abc"),
+      "tok",
+      file,
+      12,
+      true,
+    )
+    .await
+    .unwrap();
+    assert!(existed);
+    server.await.unwrap();
+
+    // 2) HEAD 返回 405：回退到 PUT
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (mut s, _) = listener.accept().await.unwrap();
+      let mut buf = [0u8; 1024];
+      let n = s.read(&mut buf).await.unwrap();
+      let req = String::from_utf8_lossy(&buf[..n]);
+      assert!(req.starts_with("HEAD "));
+      s.write_all(
+        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+      )
+      .await
+      .unwrap();
+      drop(s);
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let mut received = Vec::new();
+      let mut buf = [0u8; 1024];
+      while !received.ends_with(b"archive-body")
+        && received.len() < 8192
+      {
+        let n = s.read(&mut buf).await.unwrap();
+        if n == 0 {
+          break;
+        }
+        received.extend_from_slice(&buf[..n]);
+      }
+      let req = String::from_utf8_lossy(&received);
+      assert!(req.starts_with("PUT "));
+      assert!(req.ends_with("archive-body"));
+      s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
+      let _ = s.shutdown().await;
+    });
+    let file = File::open(tmp.path()).await.unwrap();
+    let existed = upload_archive(
+      &format!("http://{addr}/agent/uploads/abc"),
+      "tok",
+      file,
+      12,
+      true,
+    )
+    .await
+    .unwrap();
+    assert!(!existed);
+    server.await.unwrap();
   }
 }

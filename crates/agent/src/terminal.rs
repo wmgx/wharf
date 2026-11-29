@@ -9,13 +9,17 @@ use std::{
   io::{Read, Write},
   os::fd::{AsRawFd, FromRawFd, OwnedFd},
   process::Stdio,
-  sync::{Arc, LazyLock},
+  sync::{
+    Arc, LazyLock,
+    atomic::{AtomicUsize, Ordering},
+  },
   time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{TerminalInput, TerminalJob, TerminalSize},
@@ -30,8 +34,12 @@ const PID_MARK: &[u8] = b"\x1b]777;wharf-pid;";
 /// 进程号标记应该在最开头，攒这么多还没找到就不找了。
 const PID_SCAN: usize = 4096;
 
-/// 浏览器断开后会话保留这么久（期间没有输出），超时挂断。
+/// 浏览器断开后会话保留这么久（与后台持续输出无关），超时挂断。
 const IDLE: Duration = Duration::from_secs(30 * 60);
+/// 空闲回收检查间隔。
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// 独立 PTY 写入线程的输入队列上限，避免在 Tokio 线程里同步 write_all 卡死。
+const INPUT_BACKLOG: usize = 64;
 /// 重新连上时补发的最近输出。
 const REPLAY: usize = 64 * 1024;
 
@@ -39,25 +47,116 @@ const REPLAY: usize = 64 * 1024;
 struct Session {
   container: String,
   master: OwnedFd,
-  writer: std::sync::Mutex<File>,
+  input_tx: mpsc::Sender<Vec<u8>>,
   /// 最近的输出和订阅放在同一把锁里，补发和实时输出不会重复也不会漏。
   out: std::sync::Mutex<(VecDeque<u8>, broadcast::Sender<Vec<u8>>)>,
-  last: std::sync::Mutex<Instant>,
+  /// 当前连接的观众数量。
+  viewers: AtomicUsize,
+  /// 最后一个观众离开的时间；有观众连接时为 None，输出泵不会刷新它。
+  detached_at: std::sync::Mutex<Option<Instant>>,
   pid: watch::Receiver<Option<u32>>,
   exited: watch::Receiver<Option<i32>>,
-  /// docker exec 客户端的进程号，挂断时一起杀掉。
-  client: Option<u32>,
+  /// 通知持有 Child 的任务安全终止并回收子进程，避免对已回收 PID 发裸 SIGKILL。
+  terminate: CancellationToken,
 }
 
 static SESSIONS: LazyLock<
   std::sync::Mutex<HashMap<String, Arc<Session>>>,
 > = LazyLock::new(Default::default);
 
+static SPAWN_LOCKS: LazyLock<
+  std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = LazyLock::new(Default::default);
+
+fn spawn_lock(container: &str) -> Arc<tokio::sync::Mutex<()>> {
+  let mut locks =
+    SPAWN_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+  locks.entry(container.to_string()).or_default().clone()
+}
+
+struct ViewerGuard(Arc<Session>);
+
+impl ViewerGuard {
+  fn enter(session: Arc<Session>) -> Self {
+    let mut detached = session
+      .detached_at
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    session.viewers.fetch_add(1, Ordering::AcqRel);
+    *detached = None;
+    drop(detached);
+    Self(session)
+  }
+}
+
+impl Drop for ViewerGuard {
+  fn drop(&mut self) {
+    let mut detached =
+      self.0.detached_at.lock().unwrap_or_else(|e| e.into_inner());
+    if self.0.viewers.fetch_sub(1, Ordering::AcqRel) == 1 {
+      *detached = Some(Instant::now());
+    }
+  }
+}
+
+async fn get_or_spawn<F>(
+  container: &str,
+  size: TerminalSize,
+  make: F,
+) -> Result<Arc<Session>, ApiError>
+where
+  F: FnOnce() -> Result<Arc<Session>, ApiError>,
+{
+  let lock = spawn_lock(container);
+  let _guard = lock.lock().await;
+  let existing = SESSIONS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .get(container)
+    .filter(|s| s.exited.borrow().is_none())
+    .cloned();
+  match existing {
+    Some(s) => {
+      resize(&s.master, size);
+      Ok(s)
+    }
+    None => {
+      let s = make()?;
+      SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(container.to_string(), s.clone());
+      Ok(s)
+    }
+  }
+}
+
+/// 进程优雅停机时通知所有容器终端会话结束，并在短宽限内等待回收完成。
+pub async fn shutdown_all() {
+  let sessions: Vec<Arc<Session>> = SESSIONS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .values()
+    .cloned()
+    .collect();
+  let mut exits = Vec::with_capacity(sessions.len());
+  for session in sessions {
+    session.terminate.cancel();
+    exits.push(session.exited.clone());
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    for mut rx in exits {
+      let _ = rx.wait_for(|v| v.is_some()).await;
+    }
+  })
+  .await;
+}
+
 pub async fn run(
   docker: &Docker,
   job: &TerminalJob,
   ctx: &Ctx,
-  mut input: mpsc::Receiver<TerminalInput>,
+  input: mpsc::Receiver<TerminalInput>,
 ) -> Result<Value, ApiError> {
   let state = docker.one_status(&job.project, ctx).await?;
   let container = state
@@ -71,28 +170,21 @@ pub async fn run(
         format!("{} 没有在运行的容器", job.project),
       )
     })?;
-  let existing = SESSIONS
-    .lock()
-    .unwrap()
-    .get(&container.name)
-    .filter(|s| s.exited.borrow().is_none())
-    .cloned();
-  let session = match existing {
-    Some(s) => {
-      resize(&s.master, job.size);
-      s
-    }
-    None => {
-      let s = spawn(docker, &container.name, job.size)?;
-      SESSIONS
-        .lock()
-        .unwrap()
-        .insert(container.name.clone(), s.clone());
-      s
-    }
-  };
+  let session = get_or_spawn(&container.name, job.size, || {
+    spawn(docker, &container.name, job.size)
+  })
+  .await?;
+  attach(session, ctx, input).await
+}
+
+async fn attach(
+  session: Arc<Session>,
+  ctx: &Ctx,
+  mut input: mpsc::Receiver<TerminalInput>,
+) -> Result<Value, ApiError> {
+  let _viewer = ViewerGuard::enter(session.clone());
   let (replay, mut rx) = {
-    let out = session.out.lock().unwrap();
+    let out = session.out.lock().unwrap_or_else(|e| e.into_inner());
     (
       out.0.iter().copied().collect::<Vec<u8>>(),
       out.1.subscribe(),
@@ -102,6 +194,13 @@ pub async fn run(
     ctx.say(STANDARD.encode(&replay));
   }
   let mut exited = session.exited.clone();
+  if let Some(code) = *exited.borrow() {
+    while let Ok(chunk) = rx.try_recv() {
+      ctx.say(STANDARD.encode(&chunk));
+    }
+    return Ok(Value::from(code));
+  }
+  let mut input_open = true;
   loop {
     tokio::select! {
       chunk = rx.recv() => match chunk {
@@ -117,36 +216,83 @@ pub async fn run(
         }
         return Ok(Value::from(code));
       }
-      Some(msg) = input.recv() => {
-        *session.last.lock().unwrap() = Instant::now();
-        if let Some(data) = msg.data.and_then(|d| STANDARD.decode(d).ok()) {
-          session.writer.lock().unwrap().write_all(&data).map_err(io)?;
+      msg = input.recv(), if input_open => match msg {
+        Some(msg) => {
+          if let Some(data) =
+            msg.data.and_then(|d| STANDARD.decode(d).ok())
+          {
+            tokio::select! {
+              res = session.input_tx.send(data) => {
+                if res.is_err() {
+                  return Err(ApiError::new(
+                    ErrorCode::AgentFailed,
+                    "终端写入通道已关闭",
+                  ));
+                }
+              }
+              _ = exited.changed() => {
+                let code = (*exited.borrow()).unwrap_or(-1);
+                while let Ok(chunk) = rx.try_recv() {
+                  ctx.say(STANDARD.encode(&chunk));
+                }
+                return Ok(Value::from(code));
+              }
+              _ = ctx.cancel.cancelled() => {
+                return Err(ApiError::new(
+                  ErrorCode::Cancelled,
+                  "终端已断开，会话保留 30 分钟",
+                ));
+              }
+            }
+          }
+          if let Some(size) = msg.size {
+            resize(&session.master, size);
+          }
         }
-        if let Some(size) = msg.size {
-          resize(&session.master, size);
-        }
-      }
+        None => input_open = false,
+      },
       _ = ctx.cancel.cancelled() => {
         // 只是离开：会话留着，空闲超时后再挂断。
-        *session.last.lock().unwrap() = Instant::now();
-        return Err(ApiError::new(ErrorCode::Cancelled, "终端已断开，会话保留 30 分钟"));
+        return Err(ApiError::new(
+          ErrorCode::Cancelled,
+          "终端已断开，会话保留 30 分钟",
+        ));
       }
     }
   }
 }
 
-/// 在容器里开一个新 shell，起读输出、等退出、空闲挂断三个后台任务。
+/// 在容器里开一个新 shell，起读输出、写输入、等退出、空闲挂断后台任务。
 fn spawn(
   docker: &Docker,
   container: &str,
   size: TerminalSize,
 ) -> Result<Arc<Session>, ApiError> {
-  let (master, slave) = open_pty(size)?;
   let mut cmd = tokio::process::Command::new(&docker.bin);
   cmd
     .args(["exec", "-it", "-e", "TERM=xterm-256color"])
     .arg(container)
-    .args(["sh", "-c", SHELL])
+    .args(["sh", "-c", SHELL]);
+  spawn_command(
+    container,
+    cmd,
+    size,
+    Some(docker.clone()),
+    IDLE,
+    IDLE_CHECK,
+  )
+}
+
+fn spawn_command(
+  container: &str,
+  mut cmd: tokio::process::Command,
+  size: TerminalSize,
+  docker: Option<Docker>,
+  idle_limit: Duration,
+  check_every: Duration,
+) -> Result<Arc<Session>, ApiError> {
+  let (master, slave) = open_pty(size)?;
+  cmd
     .stdin(Stdio::from(slave.try_clone().map_err(io)?))
     .stdout(Stdio::from(slave.try_clone().map_err(io)?))
     .stderr(Stdio::from(slave))
@@ -164,20 +310,31 @@ fn spawn(
   drop(cmd);
   let (pid_tx, pid) = watch::channel(None::<u32>);
   let (exit_tx, exited) = watch::channel(None::<i32>);
+  let (input_tx, mut input_rx) =
+    mpsc::channel::<Vec<u8>>(INPUT_BACKLOG);
+  let terminate = CancellationToken::new();
+  let mut writer = File::from(master.try_clone().map_err(io)?);
   let session = Arc::new(Session {
     container: container.to_string(),
-    writer: std::sync::Mutex::new(File::from(
-      master.try_clone().map_err(io)?,
-    )),
+    input_tx,
     out: std::sync::Mutex::new((
       VecDeque::new(),
       broadcast::channel(1024).0,
     )),
-    last: std::sync::Mutex::new(Instant::now()),
+    viewers: AtomicUsize::new(0),
+    detached_at: std::sync::Mutex::new(Some(Instant::now())),
     pid,
     exited,
-    client: child.id(),
+    terminate: terminate.clone(),
     master: master.try_clone().map_err(io)?,
+  });
+
+  tokio::task::spawn_blocking(move || {
+    while let Some(data) = input_rx.blocking_recv() {
+      if writer.write_all(&data).is_err() {
+        break;
+      }
+    }
   });
 
   let mut reader = File::from(master);
@@ -210,8 +367,8 @@ fn spawn(
       if chunk.is_empty() {
         continue;
       }
-      *pump.last.lock().unwrap() = Instant::now();
-      let mut out = pump.out.lock().unwrap();
+      let mut out =
+        pump.out.lock().unwrap_or_else(|e| e.into_inner());
       out.0.extend(&chunk);
       let extra = out.0.len().saturating_sub(REPLAY);
       out.0.drain(..extra);
@@ -220,11 +377,25 @@ fn spawn(
   });
 
   let done = session.clone();
+  let stop = terminate.clone();
   tokio::spawn(async move {
-    let code =
-      child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let code = tokio::select! {
+      status = child.wait() => {
+        status.ok().and_then(|s| s.code()).unwrap_or(-1)
+      }
+      _ = stop.cancelled() => {
+        if let Some(pid) = child.id() {
+          // 子进程尚未被 wait 回收，且通过 setsid 成为独立进程组首领，按负 pgid 清理不会误杀复用 PID。
+          unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+          }
+        }
+        let _ = child.kill().await;
+        child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1)
+      }
+    };
     let _ = exit_tx.send(Some(code));
-    let mut all = SESSIONS.lock().unwrap();
+    let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     if all
       .get(&done.container)
       .is_some_and(|s| Arc::ptr_eq(s, &done))
@@ -234,30 +405,39 @@ fn spawn(
   });
 
   let idle = session.clone();
-  let docker = docker.clone();
   tokio::spawn(async move {
+    let mut exited = idle.exited.clone();
     loop {
-      tokio::time::sleep(Duration::from_secs(60)).await;
+      tokio::select! {
+        _ = exited.changed() => return,
+        _ = idle.terminate.cancelled() => return,
+        _ = tokio::time::sleep(check_every) => {}
+      }
       if idle.exited.borrow().is_some() {
         return;
       }
-      let watching = idle.out.lock().unwrap().1.receiver_count() > 0;
-      let quiet = idle.last.lock().unwrap().elapsed() > IDLE;
-      if !watching && quiet {
+      if should_reap(&idle, idle_limit) {
         let pid = *idle.pid.borrow();
-        if let Some(pid) = pid {
-          hang_up(&docker, &idle.container, pid).await;
+        if let Some(pid) = pid
+          && let Some(docker) = &docker
+        {
+          hang_up(docker, &idle.container, pid, &mut exited).await;
         }
-        if let Some(client) = idle.client {
-          unsafe {
-            libc::kill(client as i32, libc::SIGKILL);
-          }
-        }
+        idle.terminate.cancel();
         return;
       }
     }
   });
   Ok(session)
+}
+
+fn should_reap(session: &Session, idle_limit: Duration) -> bool {
+  session.viewers.load(Ordering::Acquire) == 0
+    && session
+      .detached_at
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .is_some_and(|at| at.elapsed() >= idle_limit)
 }
 
 /// 在输出开头找 `ESC ]777;wharf-pid;<pid> BEL`，返回进程号和去掉标记后的输出。
@@ -273,15 +453,31 @@ fn take_pid(out: &[u8]) -> Option<(u32, Vec<u8>)> {
   Some((pid, rest))
 }
 
-/// 挂断容器里的 shell：它退出时内核会挂断它的前台任务，bash 还会挂断后台任务。
-async fn hang_up(docker: &Docker, container: &str, pid: u32) {
-  let ctx = Ctx::detached();
-  let _ = docker
-    .cmd()
-    .args(["exec", container, "kill", "-HUP", &pid.to_string()])
-    .timeout(Duration::from_secs(10))
-    .run(&ctx)
+/// 挂断容器里的 shell：依次尝试 HUP → TERM → KILL，每级等待 2 秒确认退出。
+async fn hang_up(
+  docker: &Docker,
+  container: &str,
+  pid: u32,
+  exited: &mut watch::Receiver<Option<i32>>,
+) {
+  let pid_str = pid.to_string();
+  for sig in ["-HUP", "-TERM", "-KILL"] {
+    if exited.borrow().is_some() {
+      return;
+    }
+    let ctx = Ctx::detached();
+    let _ = docker
+      .cmd()
+      .args(["exec", container, "kill", sig, &pid_str])
+      .timeout(Duration::from_secs(5))
+      .run(&ctx)
+      .await;
+    let _ = tokio::time::timeout(
+      Duration::from_secs(2),
+      exited.wait_for(|v| v.is_some()),
+    )
     .await;
+  }
 }
 
 pub(crate) fn open_pty(
@@ -336,5 +532,139 @@ mod tests {
     let out = b"\x1b]777;wharf-pid;42\x07/ # ";
     assert_eq!(take_pid(out), Some((42, b"/ # ".to_vec())));
     assert_eq!(take_pid(b"\x1b]777;wharf-pid;4"), None);
+  }
+
+  #[tokio::test]
+  async fn continuous_output_session_still_expires_after_detach() {
+    let name = format!("test-cont-{}", crate::build::random_suffix());
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "while :; do echo tick; sleep 0.03; done"]);
+    let session = spawn_command(
+      &name,
+      cmd,
+      TerminalSize { cols: 80, rows: 24 },
+      None,
+      Duration::from_millis(150),
+      Duration::from_millis(30),
+    )
+    .unwrap();
+    let mut exited = session.exited.clone();
+    // 即使进程不停输出，没有观众连接时仍须按期回收。
+    tokio::time::timeout(
+      Duration::from_secs(3),
+      exited.wait_for(|v| v.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn concurrent_get_or_spawn_creates_single_session() {
+    let name = format!("test-race-{}", crate::build::random_suffix());
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let make = |name: String, spawns: Arc<AtomicUsize>| async move {
+      get_or_spawn(&name, TerminalSize { cols: 80, rows: 24 }, || {
+        spawns.fetch_add(1, Ordering::SeqCst);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 5"]);
+        spawn_command(
+          &name,
+          cmd,
+          TerminalSize { cols: 80, rows: 24 },
+          None,
+          Duration::from_secs(30),
+          Duration::from_secs(5),
+        )
+      })
+      .await
+      .unwrap()
+    };
+    let (s1, s2) = tokio::join!(
+      make(name.clone(), spawns.clone()),
+      make(name.clone(), spawns.clone()),
+    );
+    assert!(Arc::ptr_eq(&s1, &s2));
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    s1.terminate.cancel();
+    let mut exited = s1.exited.clone();
+    let _ = tokio::time::timeout(
+      Duration::from_secs(2),
+      exited.wait_for(|v| v.is_some()),
+    )
+    .await;
+  }
+
+  #[tokio::test]
+  async fn blocked_pty_write_still_respects_cancel() {
+    let name = format!("test-blk-{}", crate::build::random_suffix());
+    let mut cmd = tokio::process::Command::new("sh");
+    // 不读取 stdin，让 PTY 缓冲被大量输入填满。
+    cmd.args(["-c", "exec sleep 10"]);
+    let session = spawn_command(
+      &name,
+      cmd,
+      TerminalSize { cols: 80, rows: 24 },
+      None,
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+    )
+    .unwrap();
+    let ctx = Ctx::detached();
+    let (tx, rx) = mpsc::channel(256);
+    let cancel = ctx.cancel.clone();
+    let filler = tokio::spawn(async move {
+      let chunk = STANDARD.encode(vec![b'x'; 4096]);
+      for _ in 0..128 {
+        if tx
+          .send(TerminalInput {
+            data: Some(chunk.clone()),
+            size: None,
+          })
+          .await
+          .is_err()
+        {
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(100)).await;
+      cancel.cancel();
+    });
+    let err = tokio::time::timeout(
+      Duration::from_secs(2),
+      attach(session.clone(), &ctx, rx),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    let _ = filler.await;
+    session.terminate.cancel();
+  }
+
+  #[tokio::test]
+  async fn terminate_after_natural_exit_is_noop() {
+    let name = format!("test-exit-{}", crate::build::random_suffix());
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "exit 0"]);
+    let session = spawn_command(
+      &name,
+      cmd,
+      TerminalSize { cols: 80, rows: 24 },
+      None,
+      Duration::from_secs(30),
+      Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut exited = session.exited.clone();
+    let code = tokio::time::timeout(
+      Duration::from_secs(2),
+      exited.wait_for(|v| v.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*code, Some(0));
+    session.terminate.cancel();
   }
 }

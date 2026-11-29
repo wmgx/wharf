@@ -2,7 +2,7 @@
 
 use std::{
   fs::{File, OpenOptions},
-  io::{self, Write},
+  io::{self, Read, Write},
   path::{Path, PathBuf},
   time::Duration,
 };
@@ -10,7 +10,7 @@ use std::{
 use clap::Subcommand;
 use serde_json::{Value, json};
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   agent::{
     FileEntry, FileGrepResult, FileMkdirResult, FileMvResult,
     FileRmResult, FileTailResult,
@@ -246,13 +246,82 @@ pub(crate) fn format_size(n: u64, units: &[&str]) -> String {
   }
 }
 
+fn check_remote_file_path(path: &str) -> Result<(), ApiError> {
+  if path.is_empty() || path.ends_with('/') {
+    return Err(ApiError::invalid(
+      "请提供具体的文件路径，不能是目录或以 / 结尾",
+    ));
+  }
+  Ok(())
+}
+
+fn resolve_download_target(
+  path: &str,
+  output: Option<String>,
+  force: bool,
+) -> Result<PathBuf, ApiError> {
+  let target = match output {
+    Some(out) => {
+      if out.is_empty() || out.ends_with('/') {
+        return Err(ApiError::invalid(
+          "输出路径必须指向具体文件，不能是目录",
+        ));
+      }
+      PathBuf::from(out)
+    }
+    None => {
+      let name = path.rsplit('/').next().unwrap_or("");
+      if name.is_empty() || name == "." || name == ".." {
+        return Err(ApiError::invalid(format!(
+          "无法从远端路径 {path} 推导本地文件名，请用 -o 指定输出路径"
+        )));
+      }
+      PathBuf::from(name)
+    }
+  };
+  if std::fs::metadata(&target).is_ok_and(|m| m.is_dir()) {
+    return Err(ApiError::invalid(format!(
+      "{} 是目录，不能作为下载输出文件",
+      target.display()
+    )));
+  }
+  match std::fs::symlink_metadata(&target) {
+    Ok(meta) if meta.is_dir() => {
+      return Err(ApiError::invalid(format!(
+        "{} 是目录，不能作为下载输出文件",
+        target.display()
+      )));
+    }
+    Ok(_) if !force => {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!("本地文件 {} 已存在", target.display()),
+        )
+        .with_hint("加 -f / --force 允许覆盖"),
+      );
+    }
+    Ok(_) => {}
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    Err(e) => {
+      return Err(ApiError::invalid(format!(
+        "检查输出路径 {} 失败：{e}",
+        target.display()
+      )));
+    }
+  }
+  Ok(target)
+}
+
 pub async fn download(
   c: &Client,
   name: &str,
   path: &str,
   output: Option<String>,
+  force: bool,
   j: bool,
 ) -> CliResult<()> {
+  check_remote_file_path(path)?;
   let url = format!(
     "/api/services/{}/files/download?path={}",
     seg(name),
@@ -266,12 +335,11 @@ pub async fn download(
       ApiError::internal(format!("写入失败：{e}")).into()
     });
   }
-  let target = output.unwrap_or_else(|| {
-    path.rsplit('/').next().unwrap_or("file").to_string()
-  });
-  let size = download_to(c, &url, Path::new(&target)).await?;
-  out(j, &json!({"path": target, "size": size}), |_| {
-    println!("已下载到 {target}（{}）", human_size(size))
+  let target = resolve_download_target(path, output, force)?;
+  let size = download_to(c, &url, &target).await?;
+  let display = target.display().to_string();
+  out(j, &json!({"path": display, "size": size}), |_| {
+    println!("已下载到 {display}（{}）", human_size(size))
   });
   Ok(())
 }
@@ -335,6 +403,58 @@ pub(crate) async fn download_to(
   Ok(size)
 }
 
+fn read_upload_file(local: &Path) -> Result<Vec<u8>, ApiError> {
+  let meta = std::fs::metadata(local).map_err(|e| {
+    ApiError::invalid(format!("读不了 {}：{e}", local.display()))
+  })?;
+  if !meta.is_file() {
+    return Err(ApiError::invalid(format!(
+      "{} 不是普通文件，不能上传",
+      local.display()
+    )));
+  }
+  if meta.len() > MAX_UPLOAD {
+    return Err(
+      ApiError::invalid(format!(
+        "{} 有 {}，超过 100M 的上传上限",
+        local.display(),
+        human_size(meta.len())
+      ))
+      .with_hint("大文件用 scp 传到服务器的 /srv/<服务>/ 下"),
+    );
+  }
+  let file = File::open(local).map_err(|e| {
+    ApiError::invalid(format!("读不了 {}：{e}", local.display()))
+  })?;
+  let opened = file.metadata().map_err(|e| {
+    ApiError::invalid(format!("读不了 {}：{e}", local.display()))
+  })?;
+  if !opened.is_file() {
+    return Err(ApiError::invalid(format!(
+      "{} 不是普通文件，不能上传",
+      local.display()
+    )));
+  }
+  let mut bytes =
+    Vec::with_capacity(opened.len().min(MAX_UPLOAD) as usize);
+  file
+    .take(MAX_UPLOAD + 1)
+    .read_to_end(&mut bytes)
+    .map_err(|e| {
+      ApiError::invalid(format!("读不了 {}：{e}", local.display()))
+    })?;
+  if bytes.len() as u64 > MAX_UPLOAD {
+    return Err(
+      ApiError::invalid(format!(
+        "{} 超过 100M 的上传上限",
+        local.display()
+      ))
+      .with_hint("大文件用 scp 传到服务器的 /srv/<服务>/ 下"),
+    );
+  }
+  Ok(bytes)
+}
+
 pub async fn upload(
   c: &Client,
   name: &str,
@@ -342,25 +462,8 @@ pub async fn upload(
   path: &str,
   j: bool,
 ) -> CliResult<()> {
-  let size = std::fs::metadata(local)
-    .map_err(|e| {
-      ApiError::invalid(format!("读不了 {}：{e}", local.display()))
-    })?
-    .len();
-  if size > MAX_UPLOAD {
-    return Err(
-      ApiError::invalid(format!(
-        "{} 有 {}，超过 100M 的上传上限",
-        local.display(),
-        human_size(size)
-      ))
-      .with_hint("大文件用 scp 传到服务器的 /srv/<服务>/ 下")
-      .into(),
-    );
-  }
-  let bytes = std::fs::read(local).map_err(|e| {
-    ApiError::invalid(format!("读不了 {}：{e}", local.display()))
-  })?;
+  let bytes = read_upload_file(local)?;
+  let size = bytes.len() as u64;
   let v: Value = c
     .put_bytes(
       &format!(
@@ -417,4 +520,67 @@ async fn download_failure_preserves_existing_part_file() {
   server.await.unwrap();
   assert_eq!(std::fs::read_to_string(&part).unwrap(), "keep-me");
   assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn download_rejects_trailing_slash_and_protects_existing_file() {
+  assert!(check_remote_file_path("").is_err());
+  assert!(check_remote_file_path("logs/").is_err());
+  assert!(check_remote_file_path("logs/app.log").is_ok());
+  assert!(resolve_download_target("..", None, false).is_err());
+  assert!(resolve_download_target(".", None, false).is_err());
+
+  let root = tempfile::tempdir().unwrap();
+  let existing = root.path().join("app.log");
+  std::fs::write(&existing, "old").unwrap();
+  let dir = root.path().join("sub");
+  std::fs::create_dir(&dir).unwrap();
+
+  let err = resolve_download_target(
+    "app.log",
+    Some(existing.to_string_lossy().into_owned()),
+    false,
+  )
+  .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Conflict);
+
+  assert!(
+    resolve_download_target(
+      "app.log",
+      Some(existing.to_string_lossy().into_owned()),
+      true,
+    )
+    .is_ok()
+  );
+
+  let err = resolve_download_target(
+    "app.log",
+    Some(dir.to_string_lossy().into_owned()),
+    true,
+  )
+  .unwrap_err();
+  assert_eq!(err.code, ErrorCode::InvalidInput);
+}
+
+#[test]
+fn upload_rejects_directory_and_fifo() {
+  let root = tempfile::tempdir().unwrap();
+  let err = read_upload_file(root.path()).unwrap_err();
+  assert_eq!(err.code, ErrorCode::InvalidInput);
+
+  let file = root.path().join("ok.txt");
+  std::fs::write(&file, b"hello").unwrap();
+  assert_eq!(read_upload_file(&file).unwrap(), b"hello");
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::ffi::OsStrExt;
+    let fifo = root.path().join("pipe");
+    let cstr =
+      std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+    let err = read_upload_file(&fifo).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+  }
 }
