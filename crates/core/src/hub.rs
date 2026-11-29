@@ -364,8 +364,27 @@ impl Hub {
     }
   }
 
+  pub fn disconnect_conn(&self, server: &str, conn_id: u64) {
+    let removed = {
+      let mut conns = lock(&self.conns);
+      if conns.get(server).is_some_and(|c| c.conn_id == conn_id) {
+        conns.remove(server)
+      } else {
+        None
+      }
+    };
+    if let Some(conn) = removed {
+      conn.closed.cancel();
+      for (_, pending) in lock(&conn.pending).drain() {
+        let _ = pending.done.send(Err(offline(server)));
+      }
+    }
+  }
+
   pub fn is_online(&self, server: &str) -> bool {
-    lock(&self.conns).contains_key(server)
+    lock(&self.conns)
+      .get(server)
+      .is_some_and(|c| !c.closed.is_cancelled())
   }
 
   pub fn ssh_login_servers(&self) -> Vec<String> {

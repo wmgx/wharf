@@ -109,7 +109,7 @@ pub(super) async fn thaw(
       "此接口只能在冻结的旧控制面使用",
     ));
   }
-  let _writes = s.core_move.writes.write().await;
+  let _writes = s.core_move.drain_writes().await?;
   let state = s.clone();
   let detail = format!("控制面搬迁 {move_id}：{reason}");
   let status = s

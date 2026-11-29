@@ -138,7 +138,8 @@ async fn serve(
         .await
         .map_err(|_| anyhow::anyhow!("发送超时"))??;
     }
-    let _ = sink.close().await;
+    let _ =
+      tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.close()).await;
     anyhow::Ok(())
   };
 

@@ -2,10 +2,19 @@
 # 在两个独立 DinD daemon 中演练。外层 daemon 只运行临时实验容器。
 set -euo pipefail
 
+mode=outer
+if [[ ${1:-} == --inner ]]; then
+  mode=inner
+  shift
+fi
 scenario=${1:?direct、core-http、rollback、watchdog、force-fence、source-defaults 或 password}
 case "$scenario" in direct|core-http|rollback|watchdog|force-fence|source-defaults|password) ;; *) exit 2 ;; esac
 umask 077
-fixture=$(mktemp -d)
+if [[ $mode == outer ]]; then
+  fixture=$(mktemp -d)
+else
+  fixture=${E2E_FIXTURE:?缺少演练临时目录}
+fi
 prefix="wharf-move-${fixture##*.}"
 s1="$prefix-s1"
 s2="$prefix-s2"
@@ -14,6 +23,7 @@ core_data=/var/lib/wharf-core
 agent_data=/var/lib/wharf
 caddyfile="$agent_data/projects/wharf-gw-edge/conf/Caddyfile"
 app_url=https://app.localhost
+scenario_timeout="${SCENARIO_TIMEOUT:-720}"
 jobs=()
 
 redact_diagnostics() {
@@ -24,32 +34,62 @@ redact_diagnostics() {
 
 cleanup() {
   local rc=$?
-  for pid in "${jobs[@]}"; do kill "$pid" 2>/dev/null || true; done
   if (( rc )); then
-    echo "场景 $scenario 失败，退出码 $rc"
+    if (( rc == 124 )); then
+      echo "场景 $scenario 超时（${scenario_timeout} 秒），退出码 $rc"
+    else
+      echo "场景 $scenario 失败，退出码 $rc"
+    fi
     if [[ -s "$fixture/move.json" ]]; then
       jq -c '{phase, error: (.error.code // .code)}' "$fixture/move.json" || true
     fi
     local host container
     for host in "$s1" "$s2"; do
-      timeout 10 docker exec "$host" docker ps -a --format '{{.Names}} {{.Status}}' || true
+      timeout -k 5 10 docker exec "$host" docker ps -a --format '{{.Names}} {{.Status}}' || true
       for container in wharf-core wharf-agent; do
         echo "$host / $container（最后 300 行）"
-        timeout 10 docker exec "$host" docker logs --timestamps --tail 300 "$container" 2>&1 |
+        timeout -k 5 10 docker exec "$host" docker logs --timestamps --tail 300 "$container" 2>&1 |
           redact_diagnostics || true
       done
     done
     echo "wharf ops core move --status --json"
-    if declare -F wharf >/dev/null; then
-      WHARF_CLI_TIMEOUT=20 wharf ops core move --status --json 2>&1 | redact_diagnostics || true
+    if [[ -f "$fixture/cli.env" ]]; then
+      (
+        # shellcheck source=/dev/null
+        source "$fixture/cli.env"
+        export WHARF_TOKEN WHARF_CORE_KEY WHARF_URL
+        timeout -k 5 20 docker exec -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
+          docker exec -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL wharf-cli \
+          wharf ops core move --status --json 2>&1
+      ) | redact_diagnostics || true
     fi
   fi
-  docker rm -fv "$s1" "$s2" "$registry" >/dev/null 2>&1 || true
-  docker network rm "$prefix" >/dev/null 2>&1 || true
+  timeout -k 5 30 docker rm -fv "$s1" "$s2" "$registry" >/dev/null 2>&1 || true
+  timeout -k 5 15 docker network rm "$prefix" >/dev/null 2>&1 || true
   rm -rf "$fixture"
 }
-trap cleanup EXIT
+
+inner_cleanup() {
+  for pid in "${jobs[@]}"; do kill "$pid" 2>/dev/null || true; done
+}
+
+if [[ $mode == outer ]]; then
+  trap cleanup EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  rc=0
+  E2E_FIXTURE="$fixture" timeout -k 10 "$scenario_timeout" bash "$0" --inner "$scenario" || rc=$?
+  exit "$rc"
+fi
+
+trap inner_cleanup EXIT
 trap 'echo "失败行号 $LINENO" >&2' ERR
+
+save_cli_env() {
+  printf 'WHARF_TOKEN=%q\nWHARF_CORE_KEY=%q\nWHARF_URL=%q\n' \
+    "$WHARF_TOKEN" "$WHARF_CORE_KEY" "$WHARF_URL" > "$fixture/cli.env.tmp"
+  mv -f "$fixture/cli.env.tmp" "$fixture/cli.env"
+}
 
 inner() { docker exec -i "$1" docker "${@:2}"; }
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
@@ -65,7 +105,7 @@ wait_for() {
 passed() { printf '### %s 通过（%s 秒）\n' "$1" "$((SECONDS - $2))" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 old_stopped() { [[ $(inner "$s1" inspect -f '{{.State.Status}}' wharf-core) == exited ]]; }
 old_stop_scheduled() {
-  docker exec "$s1" sh -c 'cat /var/lib/wharf/core-move-*.json' 2>/dev/null |
+  timeout -k 5 10 docker exec "$s1" sh -c 'cat /var/lib/wharf/core-move-*.json' 2>/dev/null |
     jq -se 'any(.[]; .stop_at != null)' >/dev/null
 }
 
@@ -129,6 +169,7 @@ wait_for 40 http -f "$source_url/healthz" >/dev/null 2>&1
 export WHARF_TOKEN WHARF_CORE_KEY WHARF_URL="$source_url"
 WHARF_TOKEN=$(inner "$s1" exec wharf-core cat "$core_data/admin.token")
 WHARF_CORE_KEY=$(http -f "$source_url/api/session" | jq -er .core_key)
+save_cli_env
 
 inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
   --add-host "core.localhost:$ip2" -v /fixture:/fixture:ro \
@@ -136,7 +177,7 @@ inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt -e XDG_CONFIG_HOME=/tmp/wharf-config \
   "$core_image:move" infinity >/dev/null
 wharf() {
-  timeout "${WHARF_CLI_TIMEOUT:-720}" docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
+  timeout -k 10 "${WHARF_CLI_TIMEOUT:-720}" docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
     docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL wharf-cli wharf "$@"
 }
 online() {
@@ -213,6 +254,7 @@ for host in "$s1" "$s2"; do
   inner "$host" start wharf-agent >/dev/null
 done
 export WHARF_URL="$public_url"
+save_cli_env
 if ! wait_for 45 both_online; then
   wharf server list || true
   fail "两台 agent 未通过 HTTPS 入口上线"
