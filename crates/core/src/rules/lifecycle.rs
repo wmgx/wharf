@@ -187,13 +187,14 @@ pub(crate) fn stopped_route(
   world: &World,
   route: &RouteSpec,
 ) -> bool {
-  route.upstream.is_none()
-    && route.redirect.is_none()
-    && !route.paths.iter().any(|p| active_path(world, p))
-    && world
-      .services
-      .get(&route.service)
-      .is_some_and(|r| r.spec.stopped)
+  route.disabled
+    || (route.upstream.is_none()
+      && route.redirect.is_none()
+      && !route.paths.iter().any(|p| active_path(world, p))
+      && world
+        .services
+        .get(&route.service)
+        .is_some_and(|r| r.spec.stopped))
 }
 
 pub(crate) fn active_path(

@@ -809,12 +809,19 @@ impl GatewayRender {
     ))
   }
 
-  /// 隧道的入口规则：`(hostname, http://上游)`。
+  /// 隧道的入口规则：`(hostname, service)`。
   pub fn tunnel_rules(&self) -> Vec<(String, String)> {
     self
       .sites
       .iter()
-      .map(|s| (s.hostname.clone(), format!("http://{}", s.upstream)))
+      .map(|s| {
+        let service = if s.disabled {
+          "http_status:503".into()
+        } else {
+          format!("http://{}", s.upstream)
+        };
+        (s.hostname.clone(), service)
+      })
       .collect()
   }
 }
@@ -920,6 +927,38 @@ pub fn gateway_render_with_fill(
       host,
       &route.spec,
     )?;
+    if route.spec.disabled {
+      if crate::gate::is_core_host(world, net, host) {
+        return Err(
+          ApiError::invalid("控制面自己的域名不能临时停用")
+            .with_hint(
+              "如需替换控制面入口，请先准备备用入口后再删除路由",
+            ),
+        );
+      }
+      sites.push(render::Site {
+        protection,
+        hostname: host.clone(),
+        disabled: true,
+        internal: route.spec.internal,
+        internal_ranges: if route.spec.internal {
+          crate::source_trust::internal_route_ranges(
+            net,
+            &gateway.spec.server,
+          )
+        } else {
+          vec![]
+        },
+        dns: (route.spec.internal
+          && gateway.spec.tls == GatewayTls::Auto
+          && !host.split_once('.').is_some_and(|(_, zone)| {
+            gateway.spec.wildcard.iter().any(|z| z == zone)
+          }))
+        .then(|| host.clone()),
+        ..Default::default()
+      });
+      continue;
+    }
     if let Some(target) = &route.spec.redirect {
       sites.push(render::Site {
         protection,
@@ -928,6 +967,7 @@ pub fn gateway_render_with_fill(
         auth: None,
         paths: Vec::new(),
         redirect: Some(target.clone()),
+        redirect_status: route.spec.redirect_status,
         ..Default::default()
       });
       continue;
@@ -981,7 +1021,12 @@ pub fn gateway_render_with_fill(
         }
         (None, None) => continue,
       };
-      paths.push((p.path.clone(), upstream));
+      paths.push(render::SitePath {
+        path: p.path.clone(),
+        upstream,
+        strip_prefix: p.strip_prefix,
+        rewrite: p.rewrite.clone(),
+      });
     }
     let gate = route
       .spec
@@ -1051,12 +1096,14 @@ pub fn gateway_render_with_fill(
         })
       })
       .transpose()?;
+    let need_internal_ranges =
+      route.spec.internal || !route.spec.internal_paths.is_empty();
     sites.push(render::Site {
       protection,
       gate,
       wildcard: false,
       internal: route.spec.internal,
-      internal_ranges: if route.spec.internal {
+      internal_ranges: if need_internal_ranges {
         crate::source_trust::internal_route_ranges(
           net,
           &gateway.spec.server,
@@ -1079,6 +1126,29 @@ pub fn gateway_render_with_fill(
         .clone()
         .filter(|c| !c.trim().is_empty()),
       redirect: None,
+      redirect_status: None,
+      default_path: route.spec.default_path.clone(),
+      path_redirects: route.spec.path_redirects.clone(),
+      deny_paths: route.spec.deny_paths.clone(),
+      deny_status: route.spec.deny_status,
+      headers: route.spec.headers.clone(),
+      allow_ips: route.spec.allow_ips.clone(),
+      internal_paths: route.spec.internal_paths.clone(),
+      allow_methods: route.spec.allow_methods.clone(),
+      allow_referers: route.spec.allow_referers.clone(),
+      security_headers: route.spec.security_headers,
+      noindex: route.spec.noindex,
+      error_page: route
+        .spec
+        .error_page
+        .clone()
+        .filter(|p| !p.trim().is_empty()),
+      error_page_404: route
+        .spec
+        .error_page_404
+        .clone()
+        .filter(|p| !p.trim().is_empty()),
+      disabled: false,
       paths,
       auth: route
         .spec
@@ -1182,9 +1252,14 @@ pub fn gateway_render_with_fill(
       let rules: Vec<serde_json::Value> = sites
         .iter()
         .map(|s| {
+          let service = if s.disabled {
+            "http_status:503".into()
+          } else {
+            format!("http://{}", s.upstream)
+          };
           serde_json::json!({
             "hostname": s.hostname,
-            "service": format!("http://{}", s.upstream),
+            "service": service,
           })
         })
         .collect();

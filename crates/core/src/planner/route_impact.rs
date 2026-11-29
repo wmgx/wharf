@@ -42,9 +42,15 @@ pub(super) fn route_impact(
   };
   let gate = gated(route.sso.as_ref());
   let auth = route.auth || gate.is_some();
-  let public = !auth && !route.internal && route.redirect.is_none();
+  let public = !auth
+    && !route.internal
+    && route.redirect.is_none()
+    && !route.disabled;
 
   if action == Action::Create {
+    if route.disabled {
+      return (vec![], "新增已临时停用的路由".into());
+    }
     if route.redirect.is_some() {
       return (vec![], "新增跳转".into());
     }
@@ -80,6 +86,22 @@ pub(super) fn route_impact(
   }
 
   if let Some(before) = before {
+    if !before.disabled && route.disabled {
+      return (
+        vec![Impact::Downtime],
+        "临时停用域名，停止转发流量".into(),
+      );
+    }
+    if before.disabled && !route.disabled {
+      return if public {
+        (vec![Impact::Public], "恢复公网域名，未开启 auth".into())
+      } else {
+        (vec![], "恢复域名转发".into())
+      };
+    }
+    if route.disabled {
+      return (vec![], "修改已停用路由配置".into());
+    }
     let old_gate = gated(before.sso.as_ref());
     if let Some(old_gate) = old_gate {
       if !auth {
@@ -104,6 +126,28 @@ pub(super) fn route_impact(
         vec![Impact::Public],
         "内网域名改成公网域名，未开启 auth".into(),
       );
+    }
+    if public {
+      if !before.allow_ips.is_empty() && route.allow_ips.is_empty() {
+        return (
+          vec![Impact::Public],
+          "清空来源 IP 白名单，域名对公网开放".into(),
+        );
+      }
+      let removed_internal = before
+        .internal_paths
+        .iter()
+        .any(|p| !route.internal_paths.contains(p));
+      let removed_deny = before
+        .deny_paths
+        .iter()
+        .any(|p| !route.deny_paths.contains(p));
+      if removed_internal || removed_deny {
+        return (
+          vec![Impact::Public],
+          "缩减访问限制路径，部分路径将对公网开放".into(),
+        );
+      }
     }
     if let Some(old_expiry) = before.expires_at {
       match route.expires_at {
@@ -204,5 +248,72 @@ mod tests {
         .skip_paths = paths.into_iter().map(str::to_owned).collect();
       assert_confirm(&current, &desired, confirm);
     }
+  }
+
+  #[test]
+  fn route_rules_impacts() {
+    use wharf_api_types::plan::Impact;
+
+    let host = "app.example.test";
+    let with_route = |spec: serde_json::Value| {
+      let mut w = World::default();
+      w.routes.insert(
+        host.into(),
+        RouteRow {
+          id: "r1".into(),
+          spec: serde_json::from_value(spec).unwrap(),
+          version: 1,
+        },
+      );
+      w
+    };
+    let impacts = |current: &World, desired: &World| {
+      let mut b = Builder::default();
+      config_items(
+        &mut b,
+        current,
+        desired,
+        &desired.writes_from(current),
+      );
+      b.items[0].impacts.clone()
+    };
+
+    // 新建即停用的路由不标 Public
+    let created_disabled = with_route(json!({
+      "hostname": host, "service": "app", "disabled": true
+    }));
+    assert!(
+      !impacts(&World::default(), &created_disabled)
+        .contains(&Impact::Public)
+    );
+
+    // 停用正在服务的域名标 Downtime；恢复未保护公网域名标 Public
+    let active =
+      with_route(json!({"hostname": host, "service": "app"}));
+    assert!(
+      impacts(&active, &created_disabled).contains(&Impact::Downtime)
+    );
+    assert!(
+      impacts(&created_disabled, &active).contains(&Impact::Public)
+    );
+
+    // 清空 allow_ips 或移除 internal_paths/deny_paths 标 Public
+    let ip_locked = with_route(json!({
+      "hostname": host, "service": "app", "allow_ips": ["203.0.113.5/32"]
+    }));
+    assert!(impacts(&ip_locked, &active).contains(&Impact::Public));
+    assert!(!impacts(&active, &ip_locked).contains(&Impact::Public));
+
+    let guarded = with_route(json!({
+      "hostname": host, "service": "app",
+      "internal_paths": ["/admin/*"],
+      "deny_paths": ["/debug/*"]
+    }));
+    let loosened = with_route(json!({
+      "hostname": host, "service": "app",
+      "internal_paths": ["/admin/*"]
+    }));
+    assert!(impacts(&guarded, &loosened).contains(&Impact::Public));
+    assert!(!impacts(&active, &guarded).contains(&Impact::Public));
   }
 }

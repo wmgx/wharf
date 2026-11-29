@@ -214,6 +214,7 @@ fn observe(
     let assessed = memory.health.get(host);
     let target = if world.gateways.contains_key(backup) {
       if memory.pinned.contains_key(host)
+        || route.spec.disabled
         || route.spec.expires_at.is_some_and(|at| at <= db::now_ms())
       {
         memory.streak.remove(host);
@@ -310,6 +311,7 @@ async fn assess(
       let primary = world.route_gateway(&route.spec)?;
       let backup = route.spec.backup_gateway.as_deref()?;
       (snap.account_for(host).is_some()
+        && !route.spec.disabled
         && route.spec.expires_at.is_none_or(|at| at > db::now_ms()))
       .then_some((host, &route.spec, primary, backup))
     })
@@ -451,7 +453,9 @@ async fn round(state: &Arc<AppState>) -> Result<(), ApiError> {
         return false;
       }
       let route = &snap.world.routes[*host].spec;
-      if route.expires_at.is_some_and(|at| at <= now) {
+      if route.disabled
+        || route.expires_at.is_some_and(|at| at <= now)
+      {
         return false;
       }
       if route.backup_gateway.is_none() {
@@ -1408,5 +1412,65 @@ pub(crate) mod tests {
       })
       .await
       .unwrap();
+  }
+
+  #[test]
+  fn disabled_route_skips_failover() {
+    let host = "paused.example.test";
+    let mut world = World::default();
+    for (name, server) in [("gw1", "s1"), ("gw2", "s2")] {
+      world.gateways.insert(
+        name.into(),
+        crate::world::GatewayRow {
+          spec: serde_json::from_value(serde_json::json!({
+            "kind": "caddy",
+            "server": server
+          }))
+          .unwrap(),
+          version: 1,
+        },
+      );
+    }
+    world.routes.insert(
+      host.into(),
+      crate::world::RouteRow {
+        id: "r1".into(),
+        spec: serde_json::from_value(serde_json::json!({
+          "hostname": host,
+          "gateway": "gw1",
+          "backup_gateway": "gw2",
+          "upstream": "127.0.0.1:8080",
+          "disabled": true
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let mut memory = Memory::default();
+    let health = BTreeMap::from([(
+      host.into(),
+      FailoverHealthSnapshot {
+        at: db::now_ms(),
+        primary: Some(wharf_api_types::view::FailoverEntryHealth {
+          ok: false,
+          stage: "gateway".into(),
+          detail: "offline".into(),
+          status: None,
+        }),
+        backup: Some(wharf_api_types::view::FailoverEntryHealth {
+          ok: true,
+          stage: "gateway".into(),
+          detail: "ok".into(),
+          status: Some(200),
+        }),
+        service_stopped: false,
+      },
+    )]);
+    for _ in 0..10 {
+      observe(&mut memory, &world, health.clone(), |_| true);
+    }
+    assert!(memory.pending.is_empty());
+    assert!(memory.streak.is_empty());
+    assert!(!memory.active.contains(host));
   }
 }

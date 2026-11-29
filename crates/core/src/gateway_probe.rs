@@ -58,6 +58,9 @@ pub(crate) async fn check_entry(
   if !project.is_some_and(ProjectState::all_running) {
     return entry(false, "gateway_stopped", "网关容器未运行");
   }
+  if route.disabled {
+    return entry(true, "disabled", "路由已临时停用，跳过入口探测");
+  }
   let upstream = if route.redirect.is_some() {
     None
   } else {
@@ -237,7 +240,10 @@ async fn verify(
   if !local.ok {
     return Err(conflict(host, gateway, &local.detail));
   }
-  if gw.kind != GatewayKind::Caddy || route.cf_origin_only {
+  if gw.kind != GatewayKind::Caddy
+    || route.cf_origin_only
+    || route.disabled
+  {
     return Ok(local);
   }
   let ip =

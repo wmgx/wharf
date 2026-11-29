@@ -44,6 +44,7 @@ use crate::{
 
 pub(crate) mod entry_protection;
 pub(crate) mod list_edits;
+pub(crate) mod route_rules;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -564,27 +565,12 @@ async fn dispatch_command(
         );
       }
       let spec = RouteSpec {
-        sso: None,
         hostname,
         service: name,
         port,
         gateway: Some(gw.name.clone()),
         expires_at: Some(expires.timestamp_millis()),
-        upstream: None,
-        redirect: None,
-        backup_gateway: None,
-        dns_ttl: None,
-        failover_minutes: None,
-        auth: false,
-        paths: vec![],
-        caddy: None,
-        caddy_file: None,
-        link: Default::default(),
-        rate_limit: None,
-        block_scanners: false,
-        internal: false,
-        core_mesh_only: false,
-        cf_origin_only: false,
+        ..Default::default()
       };
       changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
     }
@@ -5436,6 +5422,11 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
               } else {
                 ""
               }
+              + if r.spec.disabled {
+                "（已停用）"
+              } else {
+                ""
+              }
           );
           if let Some(note) = &r.note {
             println!("    备注：{note}");
@@ -5445,8 +5436,15 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             println!("    DNS TTL：{ttl}");
           }
           for p in &r.spec.paths {
+            let suffix = if p.strip_prefix {
+              "（剥前缀）".to_string()
+            } else if let Some(rw) = &p.rewrite {
+              format!("（改写 → {rw}）")
+            } else {
+              String::new()
+            };
             println!(
-              "    {}  →  {}",
+              "    {}  →  {}{suffix}",
               p.path,
               p.upstream
                 .as_deref()
@@ -5463,6 +5461,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       service,
       upstream,
       redirect,
+      redirect_status,
+      unset_redirect_status,
+      default_path,
+      unset_default_path,
       port,
       gateway,
       backup_gateway,
@@ -5476,6 +5478,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       no_paths,
       add_path,
       rm_path,
+      add_path_redirect,
+      rm_path_redirect,
+      clear_path_redirects,
       tunnel,
       no_tunnel,
       internal,
@@ -5495,6 +5500,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         && !(service.is_some()
           || upstream.is_some()
           || redirect.is_some()
+          || redirect_status.is_some()
+          || unset_redirect_status
+          || default_path.is_some()
+          || unset_default_path
           || port.is_some()
           || unset_port
           || gateway.is_some()
@@ -5510,6 +5519,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           || !add_path.is_empty()
           || !rm_path.is_empty()
           || no_paths
+          || !add_path_redirect.is_empty()
+          || !rm_path_redirect.is_empty()
+          || clear_path_redirects
           || tunnel
           || no_tunnel
           || internal
@@ -5531,6 +5543,12 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         service,
         upstream,
         redirect,
+        redirect_status: redirect_status
+          .map(Some)
+          .or(unset_redirect_status.then_some(None)),
+        default_path: default_path
+          .map(Some)
+          .or(unset_default_path.then_some(None)),
         port,
         gateway,
         backup_gateway: backup_gateway
@@ -5560,6 +5578,12 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         &mut spec.paths,
         &add_path,
         &rm_path,
+      )?;
+      route_rules::apply_path_redirect_edits(
+        &mut spec.path_redirects,
+        &add_path_redirect,
+        &rm_path_redirect,
+        clear_path_redirects,
       )?;
       if unset_port {
         spec.port = None;
@@ -5851,43 +5875,19 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       }
       changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
     }
-    RouteCmd::Guard {
-      name,
-      rate,
-      no_rate,
-      block,
-      no_block,
-      off,
-      apply,
-    } => {
-      let mut spec = c
-        .get::<Vec<RouteView>>("/api/routes")
-        .await?
-        .into_iter()
-        .find(|r| {
-          r.spec.hostname == wharf_api_types::normalize_host(&name)
-        })
-        .ok_or_else(|| {
-          ApiError::not_found(format!("路由 {name} 不存在"))
-            .suggest("wharf route list")
-        })?
-        .spec;
-      if rate.is_none() && !no_rate && !block && !no_block && !off {
-        apply.check_read_only()?;
-        out(
-          j,
-          &json!({"rate_limit": spec.rate_limit, "block_scanners": spec.block_scanners}),
-          pretty,
-        );
-        return Ok(());
-      }
-      if rate.is_some() || no_rate || off {
-        spec.rate_limit = rate;
-      }
-      if block || no_block || off {
-        spec.block_scanners = block;
-      }
-      changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
+    RouteCmd::Guard(args) => route_rules::run_guard(c, args, j).await,
+    RouteCmd::Headers(args) => {
+      route_rules::run_headers(c, args, j).await
+    }
+    RouteCmd::ErrorPage(args) => {
+      route_rules::run_error_page(c, args, j).await
+    }
+    RouteCmd::Disable { hostname, apply } => {
+      route_rules::run_set_disabled(c, hostname, true, apply, j).await
+    }
+    RouteCmd::Enable { hostname, apply } => {
+      route_rules::run_set_disabled(c, hostname, false, apply, j)
+        .await
     }
     RouteCmd::Cert { name, retry } => {
       use wharf_api_types::view::{CertState, CertStatus};
@@ -6024,6 +6024,8 @@ struct RouteAddArgs {
   service: Option<String>,
   upstream: Option<String>,
   redirect: Option<String>,
+  redirect_status: Option<Option<u16>>,
+  default_path: Option<Option<String>>,
   port: Option<String>,
   gateway: Option<String>,
   backup_gateway: Option<String>,
@@ -6059,26 +6061,7 @@ fn route_add_spec(
     }
     None => RouteSpec {
       hostname: a.hostname.clone(),
-      service: String::new(),
-      upstream: None,
-      port: None,
-      gateway: None,
-      backup_gateway: None,
-      dns_ttl: None,
-      failover_minutes: None,
-      sso: None,
-      auth: false,
-      paths: vec![],
-      caddy: None,
-      caddy_file: None,
-      link: Default::default(),
-      redirect: None,
-      rate_limit: None,
-      block_scanners: false,
-      internal: false,
-      core_mesh_only: false,
-      cf_origin_only: false,
-      expires_at: None,
+      ..Default::default()
     },
   };
   spec.hostname = a.hostname;
@@ -6100,6 +6083,37 @@ fn route_add_spec(
     spec.internal = false;
     spec.rate_limit = None;
     spec.block_scanners = false;
+    spec.default_path = None;
+    spec.path_redirects.clear();
+    spec.deny_paths.clear();
+    spec.deny_status = None;
+    spec.headers = Default::default();
+    spec.allow_ips.clear();
+    spec.internal_paths.clear();
+    spec.allow_methods.clear();
+    spec.allow_referers.clear();
+    spec.security_headers = false;
+    spec.noindex = false;
+    spec.error_page = None;
+    spec.error_page_404 = None;
+  } else {
+    spec.redirect_status = None;
+  }
+  if let Some(status) = a.redirect_status {
+    if let Some(code) = status
+      && !matches!(code, 301 | 302 | 307 | 308)
+    {
+      return Err(
+        ApiError::invalid(format!(
+          "跳转状态码 {code} 不支持，只能是 301、302、307 或 308"
+        ))
+        .into(),
+      );
+    }
+    spec.redirect_status = status;
+  }
+  if let Some(path) = a.default_path {
+    spec.default_path = path;
   }
   if a.port.is_some() {
     spec.port = a.port;
@@ -6137,12 +6151,40 @@ fn route_add_spec(
   Ok(spec)
 }
 
-fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
-  let (path, target) = arg.split_once('=').ok_or_else(|| {
+pub(super) fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
+  let (path, rhs) = arg.split_once('=').ok_or_else(|| {
     ApiError::invalid(format!(
       "--path {arg} 要写成 路径=目标，例如 /ws=relay"
     ))
   })?;
+  let (target, strip_prefix, rewrite) = match rhs.split_once(',') {
+    None => (rhs, false, None),
+    Some((t, "strip" | "strip_prefix")) => (t, true, None),
+    Some((t, opt)) => {
+      let Some(rw) = opt.strip_prefix("rewrite=") else {
+        return Err(
+          ApiError::invalid(format!(
+            "--path {arg} 后缀无效，只支持 ,strip 或 ,rewrite=<路径>"
+          ))
+          .into(),
+        );
+      };
+      if rw.is_empty() || rw.contains(',') {
+        return Err(
+          ApiError::invalid(format!(
+            "--path {arg} 的 rewrite 目标无效"
+          ))
+          .into(),
+        );
+      }
+      (t, false, Some(rw.to_string()))
+    }
+  };
+  if target.is_empty() {
+    return Err(
+      ApiError::invalid(format!("--path {arg} 缺少目标")).into(),
+    );
+  }
   let (host, port) = match target.rsplit_once(':') {
     Some((h, p)) => (h, Some(p)),
     None => (target, None),
@@ -6158,6 +6200,8 @@ fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
       port.map(str::to_string)
     },
     upstream: address.then(|| target.to_string()),
+    strip_prefix,
+    rewrite,
   })
 }
 
@@ -7665,6 +7709,8 @@ mod tests {
         service: None,
         upstream: None,
         redirect: None,
+        redirect_status: None,
+        default_path: None,
         port: None,
         gateway: None,
         backup_gateway: Some("edge2".into()),

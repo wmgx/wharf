@@ -389,3 +389,55 @@ async fn portless_worker_reports_crash_diagnostics() {
       && c.detail.contains("内存不够被杀")));
   }
 }
+
+#[tokio::test]
+async fn allow_ips_methods_and_disabled_route() {
+  let mut snap = fixture();
+  add_route(&mut snap, json!([]));
+  let route =
+    &mut snap.world.routes.get_mut("app.example.test").unwrap().spec;
+  route.allow_ips = vec!["203.0.113.5/32".into()];
+  let probe = HttpProbe::for_route(route, false, None);
+  assert!(probe.allow_ips);
+  let (status, detail, bad) =
+    http_status(reqwest::StatusCode::FORBIDDEN, &probe, false, b"");
+  assert_eq!((status, bad), (CheckStatus::Ok, false));
+  assert!(detail.contains("来源 IP 白名单"));
+
+  route.allow_ips.clear();
+  route.allow_methods = vec!["POST".into()];
+  let probe = HttpProbe::for_route(route, false, None);
+  assert!(probe.blocks_get);
+  let (status, detail, bad) = http_status(
+    reqwest::StatusCode::METHOD_NOT_ALLOWED,
+    &probe,
+    false,
+    b"",
+  );
+  assert_eq!((status, bad), (CheckStatus::Ok, false));
+  assert!(detail.contains("HTTP 方法"));
+
+  // 临时停用域名在 doctor 中跳过检查并给出明确停用说明。
+  route.allow_methods.clear();
+  route.disabled = true;
+  let state = crate::rules::tests::test_state();
+  let net = snap.net(&snap.world);
+  let clients = Clients::new(&snap).unwrap();
+  let live = LiveMap::default();
+  let ctx = RouteChecks {
+    s: &state,
+    snap: &snap,
+    net: &net,
+    live: &live,
+    clients: &clients,
+    manual: true,
+  };
+  let (diag, _) = ctx.route("app.example.test").await.unwrap();
+  let dns = diag.checks.iter().find(|c| c.layer == "dns").unwrap();
+  let https =
+    diag.checks.iter().find(|c| c.layer == "https").unwrap();
+  assert_eq!(dns.status, CheckStatus::Skip);
+  assert_eq!(dns.detail, "域名已临时停用");
+  assert_eq!(https.status, CheckStatus::Skip);
+  assert_eq!(https.detail, "域名已临时停用");
+}

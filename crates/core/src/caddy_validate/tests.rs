@@ -416,3 +416,140 @@ fn plan_time_caddy_syntax_precheck() {
   assert!(check_caddyfile(file).is_ok());
   assert!(check_caddyfile(file.trim_end_matches("}\n")).is_err());
 }
+
+#[test]
+fn route_rules_validation_and_injection_guards() {
+  use crate::world::ServiceRow;
+  use std::collections::BTreeMap;
+  use wharf_api_types::spec::{Change, RouteSpec};
+
+  let mut base = World::default();
+  base.servers.insert(
+    "s1".into(),
+    ServerRow {
+      settings: Default::default(),
+      version: 1,
+    },
+  );
+  base.services.insert(
+    "app".into(),
+    ServiceRow {
+      instance_id: "svc_app".into(),
+      frozen_defaults: Default::default(),
+      host_groups: Default::default(),
+      spec: serde_json::from_value(json!({
+        "server": "s1",
+        "source": {"image": "nginx:1"},
+        "ports": [{"name": "http", "container": 80}]
+      }))
+      .unwrap(),
+      host_ports: BTreeMap::from([("http".into(), 20001)]),
+      import: None,
+      pins: Default::default(),
+      commit: None,
+      version: 1,
+    },
+  );
+  base.gateways.insert(
+    "edge".into(),
+    GatewayRow {
+      spec: serde_json::from_value(json!({
+        "kind": "caddy",
+        "server": "s1",
+        "default": true
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  base.gateways.insert(
+    "cf".into(),
+    GatewayRow {
+      spec: serde_json::from_value(json!({
+        "kind": "cloudflare_tunnel",
+        "server": "s1",
+        "account": "acc"
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+
+  let try_route = |spec_json: serde_json::Value| {
+    let mut w = base.clone();
+    let spec: RouteSpec = serde_json::from_value(spec_json).unwrap();
+    w.apply_changes(&[Change::UpsertRoute { spec }])?;
+    w.validate()
+  };
+
+  for bad in [
+    // strip_prefix 与 rewrite 互斥，且 strip_prefix 仅限 /* 前缀
+    json!({"hostname":"a.example.test","service":"app","paths":[{"path":"/api/*","service":"app","strip_prefix":true,"rewrite":"/v2/*"}]}),
+    json!({"hostname":"a.example.test","service":"app","paths":[{"path":"/api","service":"app","strip_prefix":true}]}),
+    // 非前缀路径配通配 rewrite
+    json!({"hostname":"a.example.test","service":"app","paths":[{"path":"/api","service":"app","rewrite":"/v2/*"}]}),
+    // default_path 为 / 或 //evil.test
+    json!({"hostname":"a.example.test","service":"app","default_path":"/"}),
+    json!({"hostname":"a.example.test","service":"app","default_path":"//evil.test/x"}),
+    // path_redirects 非法状态码、非法目标与自循环
+    json!({"hostname":"a.example.test","service":"app","path_redirects":[{"from":"/a","to":"/b","status":404}]}),
+    json!({"hostname":"a.example.test","service":"app","path_redirects":[{"from":"/a","to":"/a"}]}),
+    json!({"hostname":"a.example.test","service":"app","path_redirects":[{"from":"/a","to":"/b/*"}]}),
+    // 请求/响应头占位符注入、换行注入、禁改头
+    json!({"hostname":"a.example.test","service":"app","headers":{"request_set":{"X-A":"{file./etc/passwd}"}}}),
+    json!({"hostname":"a.example.test","service":"app","headers":{"request_set":{"X-A":"{$SECRET}"}}}),
+    json!({"hostname":"a.example.test","service":"app","headers":{"response_set":{"X-A":"a\r\nb"}}}),
+    json!({"hostname":"a.example.test","service":"app","headers":{"request_set":{"X-Wharf-Key":"1"}}}),
+    json!({"hostname":"a.example.test","service":"app","headers":{"request_set":{"X-Forwarded-For":"1.2.3.4"}}}),
+    json!({"hostname":"a.example.test","service":"app","sso":{"mode":"header"},"headers":{"request_set":{"Remote-User":"admin"}}}),
+    json!({"hostname":"a.example.test","service":"app","headers":{"response_set":{"Set-Cookie":"a=1"}}}),
+    // allow_referers 非法泛域名 / 协议头
+    json!({"hostname":"a.example.test","service":"app","allow_referers":["*.com"]}),
+    json!({"hostname":"a.example.test","service":"app","allow_referers":["https://a.example.test"]}),
+    // 错误页占位符、heredoc 闭合符与超长
+    json!({"hostname":"a.example.test","service":"app","error_page":"<p>{file./etc/caddy/Caddyfile}</p>"}),
+    json!({"hostname":"a.example.test","service":"app","error_page_404":"<p>{system.hostname}</p>"}),
+    json!({"hostname":"a.example.test","service":"app","error_page":"WHARF_ERROR_PAGE"}),
+    // deny_status 不能脱离 deny_paths
+    json!({"hostname":"a.example.test","service":"app","deny_status":403}),
+    // Cloudflare 隧道拒绝 Caddy 专属 24-1 字段
+    json!({"hostname":"a.example.test","service":"app","gateway":"cf","security_headers":true}),
+    json!({"hostname":"a.example.test","service":"app","gateway":"cf","default_path":"/ui/"}),
+    json!({"hostname":"a.example.test","service":"app","gateway":"cf","allow_ips":["203.0.113.5"]}),
+  ] {
+    assert!(try_route(bad.clone()).is_err(), "应当拒绝：{bad}");
+  }
+
+  // Cloudflare 隧道允许 disabled，以及 path_redirects 支持 /* 跳根路径。
+  assert!(
+    try_route(json!({"hostname":"a.example.test","service":"app","gateway":"cf","disabled":true}))
+      .is_ok()
+  );
+  assert!(
+    try_route(json!({"hostname":"a.example.test","service":"app","path_redirects":[{"from":"/old/*","to":"/*","status":302}]}))
+      .is_ok()
+  );
+
+  // 停用控制面自身域名在 snapshot 渲染阶段被拒绝。
+  let mut w = base.clone();
+  w.routes.insert(
+    "core.example.test".into(),
+    RouteRow {
+      id: "core".into(),
+      spec: serde_json::from_value(json!({
+        "hostname": "core.example.test",
+        "upstream": "127.0.0.1:7700",
+        "disabled": true
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let net = render::Net {
+    core_server: Some("s1".into()),
+    core_listener: Some((7700, false)),
+    gate_login: Some("https://core.example.test".into()),
+    ..Default::default()
+  };
+  assert!(crate::snapshot::gateway_render(&w, &net, "edge").is_err());
+}

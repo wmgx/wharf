@@ -22,7 +22,8 @@ use wharf_api_types::{
   agent::{BUILD_IMAGE_PREFIX, TRIAL_PROJECT_PREFIX},
   spec::{
     BuildSource, GatewayKind, GatewaySpec, GatewayTls, LoginTakeover,
-    PortSpec, PrivateAddr, ServiceSpec, Source,
+    PathRedirect, PortSpec, PrivateAddr, RouteHeadersSpec,
+    ServiceSpec, Source,
   },
 };
 
@@ -30,6 +31,7 @@ use crate::world::{ServerRow, World, gateway_project};
 
 mod frp;
 mod gate;
+mod route_rules;
 
 pub use frp::{FrpcRender, frpc_compose, frpc_render, frps_compose};
 
@@ -2194,6 +2196,30 @@ pub fn upstream(
 pub const FRPS_IMAGE: &str = "snowdreamtech/frps:0.61.1";
 pub const FRPC_IMAGE: &str = "snowdreamtech/frpc:0.61.1";
 
+/// 站点内的一条路径转发。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SitePath {
+  pub path: String,
+  pub upstream: String,
+  pub strip_prefix: bool,
+  pub rewrite: Option<String>,
+}
+
+#[cfg(test)]
+impl SitePath {
+  pub fn simple(
+    path: impl Into<String>,
+    upstream: impl Into<String>,
+  ) -> Self {
+    Self {
+      path: path.into(),
+      upstream: upstream.into(),
+      strip_prefix: false,
+      rewrite: None,
+    }
+  }
+}
+
 /// 一条 Caddy 站点：hostname → 上游。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Site {
@@ -2202,10 +2228,40 @@ pub struct Site {
   pub upstream: String,
   /// 登录保护的账号，没开是 `None`。
   pub auth: Option<BasicAuth>,
-  /// 按路径转发：（路径，上游）。
-  pub paths: Vec<(String, String)>,
+  /// 按路径转发。
+  pub paths: Vec<SitePath>,
   /// 跳转目标。有值时这个站点只做跳转，`upstream`、`auth`、`paths` 不用。
   pub redirect: Option<String>,
+  /// 整域名跳转状态码（默认 301 / permanent）。
+  pub redirect_status: Option<u16>,
+  /// 根路径默认跳转目标。
+  pub default_path: Option<String>,
+  /// 子路径跳转规则。
+  pub path_redirects: Vec<PathRedirect>,
+  /// 显式屏蔽的路径。
+  pub deny_paths: Vec<String>,
+  /// 屏蔽路径返回的状态码（默认 404）。
+  pub deny_status: Option<u16>,
+  /// 上下游请求/响应头改写。
+  pub headers: RouteHeadersSpec,
+  /// 静态来源 IP / CIDR 白名单。
+  pub allow_ips: Vec<String>,
+  /// 仅允许内网/组网来源访问的路径。
+  pub internal_paths: Vec<String>,
+  /// 允许的 HTTP 方法白名单。
+  pub allow_methods: Vec<String>,
+  /// 防盗链 Referer 域名白名单。
+  pub allow_referers: Vec<String>,
+  /// 一键安全响应头。
+  pub security_headers: bool,
+  /// 禁止搜索引擎收录。
+  pub noindex: bool,
+  /// 按域名的 502/503/504 错误页 HTML。
+  pub error_page: Option<String>,
+  /// 按域名的 404 错误页 HTML。
+  pub error_page_404: Option<String>,
+  /// 临时停用：入口不再转发流量。
+  pub disabled: bool,
   /// 每分钟限速次数，没开是 `None`。
   pub rate_limit: Option<u32>,
   /// 拦截常见扫描。
@@ -2390,19 +2446,15 @@ pub fn caddyfile_with_fill(
     GatewayTls::Off => out.push_str("\tauto_https off\n"),
   }
   crate::entry_protection::render_abort_order(&mut out, sites);
-  if sites
-    .iter()
-    .any(|s| s.redirect.is_none() && s.block_scanners)
-  {
+  if sites.iter().any(route_rules::needs_respond_order) {
     out.push_str("\torder respond before basic_auth\n");
   }
-  if sites
-    .iter()
-    .any(|s| s.redirect.is_none() && s.rate_limit.is_some())
-  {
+  if sites.iter().any(|s| {
+    !s.disabled && s.redirect.is_none() && s.rate_limit.is_some()
+  }) {
     out.push_str("\torder rate_limit before basic_auth\n");
   }
-  if sites.iter().any(|s| s.gate.is_some()) {
+  if sites.iter().any(|s| !s.disabled && s.gate.is_some()) {
     out.push_str("\torder wharf_sso before basic_auth\n");
   }
   crate::entry_protection::render_servers(
@@ -2430,11 +2482,12 @@ pub fn caddyfile_with_fill(
     &mut out,
     trusted_proxies,
   );
-  if sites.iter().any(|s| s.block_scanners) {
+  if sites.iter().any(|s| !s.disabled && s.block_scanners) {
     out.push_str(&format!(
       "\n(wharf_scanners) {{\n\t@wharf_scanner_path path {SCANNER_PATHS}\n\t@wharf_scanner_ua header_regexp User-Agent \"{SCANNER_UA}\"\n\trespond @wharf_scanner_path 404\n\trespond @wharf_scanner_ua 404\n}}\n"
     ));
   }
+  route_rules::render_global_snippets(&mut out, sites);
   out.push_str("\nimport /etc/caddy/extra.d/*.caddy\n");
   let scheme = match spec.tls {
     GatewayTls::Off => "http://",
@@ -2460,13 +2513,33 @@ pub fn caddyfile_with_fill(
     if !site.internal {
       out.push_str("\timport wharf_access\n");
     }
-    if let Some(target) = &site.redirect {
-      out.push_str(&format!(
-        "\tredir {target}{{uri}} permanent\n}}\n"
-      ));
+    if site.disabled {
+      if let Some(subdomain) = &site.dns {
+        out.push_str(&dns_tls(name, subdomain, fill));
+      }
+      if site.internal {
+        let ranges = if site.internal_ranges.is_empty() {
+          "127.0.0.0/8 ::1/128".to_string()
+        } else {
+          site.internal_ranges.join(" ")
+        };
+        out.push_str(&format!(
+          "\t@wharf_outside not remote_ip {ranges}\n\tabort @wharf_outside\n"
+        ));
+      }
+      out.push_str("\timport wharf_disabled\n}\n");
       continue;
     }
-    out.push_str("\timport wharf_errors\n");
+    if let Some(target) = &site.redirect {
+      let code =
+        route_rules::redirect_code_token(site.redirect_status);
+      out.push_str(&format!("\tredir {target}{{uri}} {code}\n}}\n"));
+      continue;
+    }
+    route_rules::render_site_error_page(
+      &mut out,
+      site.error_page.as_deref(),
+    );
     if !trusted_proxies.is_empty() {
       out.push_str("\timport wharf_strip_forwarded\n");
     }
@@ -2487,6 +2560,11 @@ pub fn caddyfile_with_fill(
       };
       out.push_str(&format!("\t@wharf_outside not remote_ip {ranges}\n\tabort @wharf_outside\n"));
     }
+    route_rules::render_access_controls(
+      &mut out,
+      &site,
+      trusted_proxies,
+    );
     if site.block_scanners {
       out.push_str("\timport wharf_scanners\n");
     }
@@ -2501,6 +2579,7 @@ pub fn caddyfile_with_fill(
         "\trate_limit {{\n\t\tzone wharf_{zone} {{\n\t\t\tkey {key}\n\t\t\tevents {n}\n\t\t\twindow 1m\n\t\t}}\n\t}}\n"
       ));
     }
+    route_rules::render_response_headers(&mut out, spec, &site);
     if let Some(custom) = &site.custom {
       for line in custom.lines() {
         let line = line.trim_end();
@@ -2525,16 +2604,7 @@ pub fn caddyfile_with_fill(
         a.user, a.hash
       ));
     }
-    // 带路径的 reverse_proxy 由 Caddy 排在不带路径的前面。
-    for (path, upstream) in &site.paths {
-      out.push_str(&format!(
-        "\treverse_proxy {path} {upstream} {{\n\t\timport wharf_upstream\n\t}}\n"
-      ));
-    }
-    out.push_str(&format!(
-      "\treverse_proxy {} {{\n\t\timport wharf_upstream\n\t}}\n}}\n",
-      site.upstream
-    ));
+    route_rules::render_paths_and_upstreams(&mut out, &site);
   }
   crate::entry_protection::render_http_fallback(&mut out, spec);
   // frpc 按 IP 连进来，用固定 SNI 校验集群 CA 签发的证书。
@@ -3903,7 +3973,7 @@ mod tests {
           hostname: "a.example.com".into(),
           upstream: "100.1.1.1:2".into(),
           auth: None,
-          paths: vec![("/ws".into(), "127.0.0.1:17891".into())],
+          paths: vec![SitePath::simple("/ws", "127.0.0.1:17891")],
           redirect: None,
           ..Default::default()
         },
@@ -4039,7 +4109,7 @@ mod tests {
       hostname: "a.example.com".into(),
       upstream: "127.0.0.1:20000".into(),
       auth: None,
-      paths: vec![("/api".into(), "100.64.0.1:20001".into())],
+      paths: vec![SitePath::simple("/api", "100.64.0.1:20001")],
       redirect: None,
       ..Default::default()
     };
@@ -4513,5 +4583,323 @@ mod tests {
       udp: false,
     }];
     assert_eq!(build_image("app", &build, &ports), expected);
+  }
+
+  #[test]
+  fn upgrade_existing_routes_zero_drift() {
+    use crate::world::{GatewayRow, RouteRow, ServerRow, ServiceRow};
+    use serde_json::json;
+    use wharf_api_types::spec::RouteSpec;
+
+    let legacy_specs = [
+      json!({
+        "hostname": "a-basic.example.test",
+        "service": "app",
+        "paths": [{"path": "/ws", "upstream": "127.0.0.1:17891"}]
+      }),
+      json!({
+        "hostname": "b-auth.example.test",
+        "service": "app",
+        "auth": true,
+        "rate_limit": 600,
+        "block_scanners": true
+      }),
+      json!({
+        "hostname": "c-redirect.example.test",
+        "redirect": "https://a-basic.example.test"
+      }),
+      json!({
+        "hostname": "d-internal.example.test",
+        "upstream": "127.0.0.1:8080",
+        "internal": true
+      }),
+      json!({
+        "hostname": "e-share.example.test",
+        "service": "app",
+        "expires_at": 1_800_000_000_000_i64
+      }),
+      json!({
+        "hostname": "f-gate.example.test",
+        "service": "app",
+        "sso": {"mode": "gate"}
+      }),
+      json!({
+        "hostname": "g-custom.example.test",
+        "service": "app",
+        "caddy": "@old path /old/*\nrespond @old 410"
+      }),
+      json!({
+        "hostname": "h-cf.example.test",
+        "service": "app",
+        "cf_origin_only": true
+      }),
+      json!({
+        "hostname": "t.example.test",
+        "service": "app",
+        "gateway": "cf"
+      }),
+    ];
+    const NEW_KEYS: &[&str] = &[
+      "redirect_status",
+      "default_path",
+      "path_redirects",
+      "deny_paths",
+      "deny_status",
+      "headers",
+      "allow_ips",
+      "internal_paths",
+      "allow_methods",
+      "allow_referers",
+      "security_headers",
+      "noindex",
+      "error_page",
+      "error_page_404",
+      "disabled",
+    ];
+    let mut world = World::default();
+    world.servers.insert(
+      "s1".into(),
+      ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    world.services.insert(
+      "app".into(),
+      ServiceRow {
+        instance_id: "svc_app".into(),
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        spec: serde_json::from_value(json!({
+          "server": "s1",
+          "source": {"image": "nginx:1"},
+          "ports": [{"name": "http", "container": 80}]
+        }))
+        .unwrap(),
+        host_ports: BTreeMap::from([("http".into(), 20001)]),
+        import: None,
+        pins: Default::default(),
+        commit: None,
+        version: 1,
+      },
+    );
+    world.gateways.insert(
+      "edge".into(),
+      GatewayRow {
+        spec: serde_json::from_value(json!({
+          "kind": "caddy",
+          "server": "s1",
+          "default": true,
+          "error_page": "fixture",
+          "wildcard": ["example.test"]
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    world.gateways.insert(
+      "cf".into(),
+      GatewayRow {
+        spec: serde_json::from_value(json!({
+          "kind": "cloudflare_tunnel",
+          "server": "s1",
+          "account": "acc"
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    for (i, raw) in legacy_specs.into_iter().enumerate() {
+      let spec: RouteSpec = serde_json::from_value(raw).unwrap();
+      assert!(!spec.has_caddy_route_rules());
+      let serialized = serde_json::to_value(&spec).unwrap();
+      let obj = serialized.as_object().unwrap();
+      for key in NEW_KEYS {
+        assert!(!obj.contains_key(*key), "不应序列化新字段 {key}");
+      }
+      if let Some(paths) = obj.get("paths").and_then(|v| v.as_array())
+      {
+        for p in paths {
+          assert!(p.get("strip_prefix").is_none());
+          assert!(p.get("rewrite").is_none());
+        }
+      }
+      world.routes.insert(
+        spec.hostname.clone(),
+        RouteRow {
+          id: format!("r{i}"),
+          spec,
+          version: 1,
+        },
+      );
+    }
+    let mut net = Net {
+      core_server: Some("s1".into()),
+      core_listener: Some((7700, false)),
+      gate_public: Some("pub".into()),
+      gate_login: Some("https://core.example.test".into()),
+      cloudflare_ips: vec!["173.245.48.0/20".into()],
+      ..Default::default()
+    };
+    net.basic_auth.insert(
+      route_auth_secret("b-auth.example.test"),
+      BasicAuth::parse("admin $2b$12$abc").unwrap(),
+    );
+
+    let edge =
+      crate::snapshot::gateway_render(&world, &net, "edge").unwrap();
+    crate::caddy_validate::check_caddyfile(&edge.config).unwrap();
+    let expected_head = format!(
+      concat!(
+        "# 由 Wharf 生成，不要手改。网关：edge\n",
+        "# 手写的站点放到 conf/extra.d/*.caddy\n",
+        "{{\n",
+        "\tadmin {admin}\n",
+        "\tmetrics {{\n",
+        "\t\tper_host\n",
+        "\t}}\n",
+        "\torder abort first\n",
+        "\torder respond before basic_auth\n",
+        "\torder rate_limit before basic_auth\n",
+        "\torder wharf_sso before basic_auth\n",
+        "\tgrace_period 10s\n",
+        "\tservers {{\n",
+        "\t\ttimeouts {{\n",
+        "\t\t\tread_header 10s\n",
+        "\t\t\tidle 2m\n",
+        "\t\t}}\n",
+        "\t}}\n",
+        "}}\n",
+      ),
+      admin = CADDY_ADMIN,
+    );
+    assert!(edge.config.starts_with(&expected_head));
+
+    let sites_part = edge
+      .config
+      .split_once("\nimport /etc/caddy/extra.d/*.caddy\n")
+      .unwrap()
+      .1;
+    let expected_sites = format!(
+      concat!(
+        "\n*.example.test {{\n",
+        "\ttls {{\n",
+        "\t\tdns acmedns {{\n",
+        "\t\t\tusername edge\n",
+        "\t\t\tpassword {key}\n",
+        "\t\t\tsubdomain example.test\n",
+        "\t\t\tserver_url {url}\n",
+        "\t\t}}\n",
+        "\t}}\n",
+        "\tabort\n",
+        "}}\n",
+        "\na-basic.example.test {{\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\treverse_proxy /ws 127.0.0.1:17891 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\nb-auth.example.test {{\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\timport wharf_scanners\n",
+        "\trate_limit {{\n",
+        "\t\tzone wharf_b-auth_example_test {{\n",
+        "\t\t\tkey {{remote_host}}\n",
+        "\t\t\tevents 600\n",
+        "\t\t\twindow 1m\n",
+        "\t\t}}\n",
+        "\t}}\n",
+        "\tbasic_auth {{\n",
+        "\t\tadmin $2b$12$abc\n",
+        "\t}}\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\nc-redirect.example.test {{\n",
+        "\timport wharf_access\n",
+        "\tredir https://a-basic.example.test{{uri}} permanent\n",
+        "}}\n",
+        "\nd-internal.example.test {{\n",
+        "\timport wharf_errors\n",
+        "\t@wharf_outside not remote_ip 127.0.0.0/8 ::1/128\n",
+        "\tabort @wharf_outside\n",
+        "\treverse_proxy 127.0.0.1:8080 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\ne-share.example.test {{\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\t@wharf_expired expression `int({{time.now.unix}}) >= 1800000000`\n",
+        "\tabort @wharf_expired\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\nf-gate.example.test {{\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\t@wharf_site path /_wharf/*\n",
+        "\thandle @wharf_site {{\n",
+        "\t\turi replace /_wharf/ /gate/site/\n",
+        "\t\treverse_proxy http://127.0.0.1:7700 {{\n",
+        "\t\t}}\n",
+        "\t}}\n",
+        "\twharf_sso {{\n",
+        "\t\tpublic_key pub\n",
+        "\t\tcore http://127.0.0.1:7700\n",
+        "\t\tlogin https://core.example.test\n",
+        "\t}}\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\ng-custom.example.test {{\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\t@old path /old/*\n",
+        "\trespond @old 410\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\nhttp://h-cf.example.test {{\n",
+        "\t@wharf_non_cf not remote_ip 173.245.48.0/20\n",
+        "\tabort @wharf_non_cf\n",
+        "\tredir https://h-cf.example.test{{uri}} 308\n",
+        "}}\n",
+        "\nh-cf.example.test {{\n",
+        "\t@wharf_non_cf not remote_ip 173.245.48.0/20\n",
+        "\tabort @wharf_non_cf\n",
+        "\timport wharf_access\n",
+        "\timport wharf_errors\n",
+        "\treverse_proxy 127.0.0.1:20001 {{\n",
+        "\t\timport wharf_upstream\n",
+        "\t}}\n",
+        "}}\n",
+        "\nhttp://:80 {{\n",
+        "\tabort\n",
+        "}}\n",
+      ),
+      key = ACME_DNS_KEY,
+      url = ACME_DNS_URL,
+    );
+    assert_eq!(sites_part, expected_sites);
+
+    let cf =
+      crate::snapshot::gateway_render(&world, &net, "cf").unwrap();
+    assert_eq!(
+      cf.tunnel_rules(),
+      vec![(
+        "t.example.test".into(),
+        "http://127.0.0.1:20001".into()
+      )]
+    );
   }
 }

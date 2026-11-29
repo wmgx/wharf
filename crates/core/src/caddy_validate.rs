@@ -1,12 +1,15 @@
 //! 校验插入 Caddyfile 的配置值，以及自定义片段的修改权限。
 
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 use wharf_api_types::{
   ApiError, ErrorCode,
   plan::{Action, Layer, Plan},
-  spec::{GatewaySpec, RouteSpec},
+  spec::{
+    GatewaySpec, PathRedirect, RouteHeadersSpec, RouteSpec, SsoMode,
+  },
 };
 
 pub(crate) fn normalized_caddy(raw: Option<&str>) -> Option<&str> {
@@ -71,6 +74,18 @@ fn has_env_placeholder(text: &str) -> bool {
       .as_bytes()
       .windows(5)
       .any(|s| s.eq_ignore_ascii_case(b"{env."))
+}
+
+fn has_route_caddy_placeholder(text: &str) -> bool {
+  has_env_placeholder(text)
+    || text
+      .as_bytes()
+      .windows(6)
+      .any(|s| s.eq_ignore_ascii_case(b"{file."))
+    || text
+      .as_bytes()
+      .windows(8)
+      .any(|s| s.eq_ignore_ascii_case(b"{system."))
 }
 
 pub(crate) fn check_custom_caddy_boundaries(
@@ -582,6 +597,340 @@ pub(crate) fn check_error_page(
     )));
   }
   Ok(())
+}
+
+pub(crate) fn check_route_error_page(
+  host: &str,
+  label: &str,
+  page: &str,
+) -> Result<(), ApiError> {
+  if page.len() > 64 * 1024 {
+    return Err(
+      ApiError::invalid(format!("路由 {host} 的{label}超过 64 KB"))
+        .with_hint("图片用外链，或压缩后再放"),
+    );
+  }
+  if page.contains(crate::render::ERROR_PAGE_END) {
+    return Err(ApiError::invalid(format!(
+      "路由 {host} 的{label}里不能出现 {}",
+      crate::render::ERROR_PAGE_END
+    )));
+  }
+  if has_route_caddy_placeholder(page) {
+    return Err(
+      ApiError::invalid(format!(
+        "路由 {host} 的{label}里不能使用敏感占位符"
+      ))
+      .with_hint(
+        "避免使用 {$...}、{env....}、{file....}、{system....}",
+      ),
+    );
+  }
+  if has_control_chars(page) {
+    return Err(ApiError::invalid(format!(
+      "路由 {host} 的{label}里不能使用控制字符或孤立的回车"
+    )));
+  }
+  Ok(())
+}
+
+pub(crate) fn valid_redirect_status(code: u16) -> bool {
+  matches!(code, 301 | 302 | 307 | 308)
+}
+
+pub(crate) fn validate_rewrite_target(
+  path: &str,
+  rewrite: &str,
+) -> Result<(), &'static str> {
+  if rewrite.len() > 200
+    || !rewrite.starts_with('/')
+    || !ascii_with(rewrite, b"/_-.*")
+  {
+    return Err(
+      "要以 / 开头，最多 200 字节，只能用字母、数字和 / _ - . *",
+    );
+  }
+  if !unambiguous_path(rewrite) {
+    return Err("不能包含 //、. 或 .. 路径段");
+  }
+  let base = rewrite.strip_suffix("/*").unwrap_or(rewrite);
+  if base.contains('*') {
+    return Err("通配符只能放在末尾的 /*");
+  }
+  let norm = base.trim_end_matches('/');
+  if norm
+    .split('/')
+    .nth(1)
+    .is_some_and(|segment| segment.eq_ignore_ascii_case("_wharf"))
+  {
+    return Err("不能重写到 /_wharf");
+  }
+  if rewrite.ends_with("/*") {
+    if !path.ends_with("/*") {
+      return Err("非前缀路径的 rewrite 不能以 /* 结尾");
+    }
+    if rewrite == path {
+      return Err("rewrite 目标不能与原路径完全相同");
+    }
+  }
+  Ok(())
+}
+
+fn safe_redirect_chars(text: &str) -> bool {
+  !text.is_empty()
+    && !text.bytes().any(|b| {
+      b.is_ascii_control()
+        || b.is_ascii_whitespace()
+        || matches!(b, b'{' | b'}' | b'"' | b'`' | b'#' | b'\\')
+    })
+}
+
+pub(crate) fn validate_default_path(
+  target: &str,
+) -> Result<(), &'static str> {
+  if target.len() > 512 || !safe_redirect_chars(target) {
+    return Err(
+      "最多 512 字节，不能包含空白、控制字符或 { } \" ` # \\",
+    );
+  }
+  if !target.starts_with('/') || target.starts_with("//") {
+    return Err("要以单个 / 开头，不能是 // 开头的协议相对地址");
+  }
+  let path_part = target.split('?').next().unwrap_or(target);
+  if path_part == "/" {
+    return Err("不能设为 /（会导致无限跳转）");
+  }
+  if !unambiguous_path(path_part) {
+    return Err("不能包含 //、. 或 .. 路径段");
+  }
+  if path_part
+    .split('/')
+    .nth(1)
+    .is_some_and(|segment| segment.eq_ignore_ascii_case("_wharf"))
+  {
+    return Err("不能跳转到 /_wharf");
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_path_redirect(
+  rule: &PathRedirect,
+) -> Result<(), &'static str> {
+  validate_route_path(&rule.from)?;
+  if rule.status.is_some_and(|c| !valid_redirect_status(c)) {
+    return Err("跳转状态码只支持 301、302、307、308");
+  }
+  if rule.to.len() > 2048 || !safe_redirect_chars(&rule.to) {
+    return Err(
+      "目标最多 2048 字节，不能包含空白、控制字符或 { } \" ` # \\",
+    );
+  }
+  if rule.to.ends_with("/*") && !rule.from.ends_with("/*") {
+    return Err("非前缀路径的跳转目标不能以 /* 结尾");
+  }
+  if rule.to == rule.from {
+    return Err("不能跳转到自身");
+  }
+  let stripped = rule.to.strip_suffix("/*").unwrap_or(&rule.to);
+  if rule.to == "/*" {
+    return Ok(());
+  }
+  if let Some(rest) = stripped.strip_prefix('/') {
+    if rest.starts_with('/') {
+      return Err("站内目标不能以 // 开头");
+    }
+    let path_part = stripped.split('?').next().unwrap_or(stripped);
+    if !unambiguous_path(path_part) {
+      return Err("目标路径不能包含 //、. 或 .. 路径段");
+    }
+    if rule.to.ends_with("/*") && stripped.contains('?') {
+      return Err("保留后缀的 /* 跳转目标不能包含查询参数 ?");
+    }
+  } else {
+    let check = stripped.split('?').next().unwrap_or(stripped);
+    if http_target(check).is_none() {
+      return Err("目标要以 / 开头，或写成合法的 http(s):// 地址");
+    }
+    if rule.to.ends_with("/*") && stripped.contains('?') {
+      return Err("保留后缀的 /* 跳转目标不能包含查询参数 ?");
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_route_headers(
+  host: &str,
+  headers: &RouteHeadersSpec,
+  sso_header: Option<&str>,
+) -> Result<(), ApiError> {
+  let bad = |msg: String| {
+    Err(ApiError::invalid(format!("路由 {host}：{msg}")))
+  };
+  let total = headers.request_set.len()
+    + headers.request_remove.len()
+    + headers.response_set.len()
+    + headers.response_remove.len();
+  if total > 32 {
+    return bad("请求/响应头改写规则最多 32 条".into());
+  }
+  let valid_name = |name: &str| {
+    (1..=64).contains(&name.len())
+      && name.as_bytes()[0].is_ascii_alphabetic()
+      && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+  };
+  let valid_value = |value: &str| {
+    value.len() <= 1024
+      && !value
+        .bytes()
+        .any(|b| b.is_ascii_control() || matches!(b, b'{' | b'}'))
+  };
+  let forbidden_req = |lower: &str| {
+    lower.starts_with("x-wharf-")
+      || lower.starts_with("x-forwarded-")
+      || matches!(
+        lower,
+        "x-real-ip"
+          | "forwarded"
+          | "cf-connecting-ip"
+          | "true-client-ip"
+          | "proxy-authorization"
+          | "connection"
+          | "keep-alive"
+          | "te"
+          | "trailer"
+          | "transfer-encoding"
+          | "upgrade"
+          | "content-length"
+      )
+      || sso_header.is_some_and(|h| lower.eq_ignore_ascii_case(h))
+  };
+  let forbidden_resp = |lower: &str| {
+    matches!(
+      lower,
+      "set-cookie"
+        | "content-length"
+        | "transfer-encoding"
+        | "connection"
+        | "keep-alive"
+        | "proxy-authenticate"
+        | "proxy-authorization"
+        | "te"
+        | "trailer"
+        | "upgrade"
+        | "host"
+    )
+  };
+  let mut req_seen = BTreeSet::new();
+  for (name, value) in &headers.request_set {
+    if !valid_name(name) {
+      return bad(format!("请求头名 {name} 不合法"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden_req(&lower) {
+      return bad(format!("不允许改写受保护的请求头 {name}"));
+    }
+    if !req_seen.insert(lower) {
+      return bad(format!("请求头 {name} 重复"));
+    }
+    if !valid_value(value) {
+      return bad(format!(
+        "请求头 {name} 的值不能超过 1024 字节，且不能包含控制字符或 {{ }}"
+      ));
+    }
+  }
+  for name in &headers.request_remove {
+    if !valid_name(name) {
+      return bad(format!("请求头名 {name} 不合法"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden_req(&lower) {
+      return bad(format!("不允许删除受保护的请求头 {name}"));
+    }
+    if !req_seen.insert(lower) {
+      return bad(format!("请求头 {name} 不能同时设置和删除"));
+    }
+  }
+  let mut resp_seen = BTreeSet::new();
+  for (name, value) in &headers.response_set {
+    if !valid_name(name) {
+      return bad(format!("响应头名 {name} 不合法"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden_resp(&lower) {
+      return bad(format!("不允许改写受保护的响应头 {name}"));
+    }
+    if !resp_seen.insert(lower) {
+      return bad(format!("响应头 {name} 重复"));
+    }
+    if !valid_value(value) {
+      return bad(format!(
+        "响应头 {name} 的值不能超过 1024 字节，且不能包含控制字符或 {{ }}"
+      ));
+    }
+  }
+  for name in &headers.response_remove {
+    if !valid_name(name) {
+      return bad(format!("响应头名 {name} 不合法"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if forbidden_resp(&lower) {
+      return bad(format!("不允许删除受保护的响应头 {name}"));
+    }
+    if !resp_seen.insert(lower) {
+      return bad(format!("响应头 {name} 不能同时设置和删除"));
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn valid_http_method(method: &str) -> bool {
+  matches!(
+    method,
+    "GET"
+      | "HEAD"
+      | "OPTIONS"
+      | "POST"
+      | "PUT"
+      | "PATCH"
+      | "DELETE"
+      | "PROPFIND"
+      | "PROPPATCH"
+      | "MKCOL"
+      | "COPY"
+      | "MOVE"
+      | "LOCK"
+      | "UNLOCK"
+      | "REPORT"
+  )
+}
+
+pub(crate) fn validate_referer_pattern(
+  raw: &str,
+) -> Result<(), &'static str> {
+  if let Some(domain) = raw.strip_prefix("*.") {
+    if !domain.contains('.') {
+      return Err("通配 Referer 不能是顶级域，例如 *.example.com");
+    }
+    crate::world::normalize_hostname(domain)
+      .ok()
+      .filter(|n| n == domain)
+      .ok_or("通配 Referer 域名不合法，例如 *.example.com")?;
+    Ok(())
+  } else {
+    crate::world::normalize_hostname(raw)
+      .ok()
+      .filter(|n| n == raw)
+      .ok_or("Referer 域名不合法，例如 blog.example.com")?;
+    Ok(())
+  }
+}
+
+pub(crate) fn sso_header_name(route: &RouteSpec) -> Option<&str> {
+  route
+    .sso
+    .as_ref()
+    .filter(|s| s.mode == SsoMode::Header)
+    .map(|s| s.header.as_deref().unwrap_or("Remote-User"))
 }
 
 pub(crate) fn valid_basic_auth_user(user: &str) -> bool {

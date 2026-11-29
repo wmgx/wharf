@@ -639,15 +639,20 @@ impl RouteChecks<'_> {
       None
     };
     let stopped = crate::rules::lifecycle::stopped_route(world, spec);
+    let stop_reason = if spec.disabled {
+      "域名已临时停用"
+    } else {
+      "服务已停用"
+    };
     let probe_url = probe_path.map(|p| {
       let path = p.path.trim_end_matches('*');
       format!("{}{path}", view.url.trim_end_matches('/'))
     });
     let (dns, (mut https, cert_expires, bad_gateway)) = if stopped {
       (
-        check("dns", host, CheckStatus::Skip, "服务已停用"),
+        check("dns", host, CheckStatus::Skip, stop_reason),
         (
-          check("https", host, CheckStatus::Skip, "服务已停用"),
+          check("https", host, CheckStatus::Skip, stop_reason),
           None,
           false,
         ),
@@ -1072,6 +1077,8 @@ struct HttpProbe<'a> {
   basic_auth: bool,
   gate: bool,
   header: bool,
+  allow_ips: bool,
+  blocks_get: bool,
   cookie: Option<reqwest::header::HeaderValue>,
   monitor: Option<&'a MonitorSpec>,
   internal: bool,
@@ -1084,8 +1091,13 @@ impl<'a> HttpProbe<'a> {
     gated: bool,
     monitor: Option<&'a MonitorSpec>,
   ) -> Self {
+    let allow_ips = !spec.allow_ips.is_empty();
+    let blocks_get = !spec.allow_methods.is_empty()
+      && !spec.allow_methods.iter().any(|m| m == "GET");
     let monitor = monitor.filter(|m| {
       gated
+        && !allow_ips
+        && !blocks_get
         // 自定义请求头只发给 agent 探测的本机服务端口。
         && m.headers.is_empty()
         && !spec.auth
@@ -1102,6 +1114,8 @@ impl<'a> HttpProbe<'a> {
           .sso
           .as_ref()
           .is_some_and(|s| s.mode == SsoMode::Header),
+      allow_ips,
+      blocks_get,
       monitor,
       ..Self::default()
     }
@@ -1116,6 +1130,20 @@ fn http_status(
 ) -> (CheckStatus, String, bool) {
   let n = code.as_u16();
   let bad_gateway = matches!(n, 502 | 504);
+  if probe.allow_ips && n == 403 {
+    return (
+      CheckStatus::Ok,
+      "HTTP 403（已启用来源 IP 白名单）".into(),
+      false,
+    );
+  }
+  if probe.blocks_get && n == 405 {
+    return (
+      CheckStatus::Ok,
+      "HTTP 405（已限制允许的 HTTP 方法）".into(),
+      false,
+    );
+  }
   let mut detail = format!("HTTP {n}");
   let status = if code.is_server_error() {
     if bad_gateway {
