@@ -721,10 +721,9 @@ async fn deploy_recipe_produces_standard_plan_with_route_and_blocks_missing_or_c
 #[tokio::test]
 async fn recipe_handlers_reject_scoped_token() {
   let state = crate::rules::tests::test_state();
-  let scoped = auth(Some(&["app"]));
   let err = list(
     State(state.clone()),
-    scoped.clone(),
+    auth(Some(&["app"])),
     Query(ListQuery::default()),
   )
   .await
@@ -733,7 +732,7 @@ async fn recipe_handlers_reject_scoped_token() {
 
   let err = deploy(
     State(state),
-    scoped,
+    auth(Some(&["app"])),
     Query(DeployQuery::default()),
     Extension(AuditSlot::default()),
     Path("demo".into()),

@@ -134,14 +134,7 @@ pub struct RecipeSecretParam {
 
 /// 路由接入建议（绝不包含真实域名、网关名或原始 Caddy 片段）。
 #[derive(
-  Debug,
-  Clone,
-  Default,
-  PartialEq,
-  Eq,
-  Serialize,
-  Deserialize,
-  JsonSchema,
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct RecipeRouteHint {
   #[serde(default, skip_serializing_if = "Option::is_none")]

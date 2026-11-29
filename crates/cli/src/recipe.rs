@@ -169,7 +169,7 @@ pub async fn run(
     RecipeCmd::List { tag, q, limit } => {
       let path = list_query_path(tag.as_deref(), q.as_deref(), limit);
       let rows: Vec<RecipeSummary> = c.get(&path).await?;
-      out(j, &rows, print_list);
+      out(j, &rows, |rows| print_list(rows));
       Ok(())
     }
     RecipeCmd::Show { name } => {
@@ -582,8 +582,8 @@ fn print_list(rows: &[RecipeSummary]) {
       )
     };
     println!(
-      "{}  {}  ({src})  变量:{} 密钥:{}{tags}",
-      r.name, title, r.var_count, r.secret_count
+      "{}  {title}  ({src})  变量:{} 密钥:{}{tags}",
+      r.name, r.var_count, r.secret_count
     );
   }
 }
@@ -649,7 +649,7 @@ fn print_view(view: &RecipeView) {
         .as_deref()
         .map(|d| format!("（默认 {d}）"))
         .unwrap_or_default();
-      println!("  {}  {}{}", v.key, v.description, def);
+      println!("  {}  {}{def}", v.key, v.description);
     }
   }
   if !s.secrets.is_empty() {
