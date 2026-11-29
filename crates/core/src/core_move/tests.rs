@@ -468,6 +468,129 @@ async fn source_commit_bounds_check_old_on_a_stale_connection() {
   assert_eq!(error.0.code, ErrorCode::AgentOffline);
 }
 
+#[tokio::test]
+async fn force_fence_commit_evicts_stale_source_and_advances() {
+  use std::sync::atomic::AtomicUsize;
+
+  let (_dir, mut state, fence) = cutover_fixture("staged").await;
+  Arc::get_mut(&mut state).unwrap().core_move.takeover = true;
+  let mut p = state
+    .db
+    .call(|c| Ok(cutover::load(c)?.unwrap()))
+    .await
+    .unwrap();
+  p.participants = vec!["s1".into(), "s2".into()];
+  p.old_container_id = "old-id".into();
+  persist_phase(&state, &p).await.unwrap();
+
+  let checks = Arc::new(AtomicUsize::new(0));
+  let seen_checks = checks.clone();
+  state.hub.mock_core_move_agent("s1", move |op| {
+    assert!(matches!(
+      op,
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::CheckOld { .. },
+        ..
+      })
+    ));
+    seen_checks.fetch_add(1, Ordering::Relaxed);
+    None
+  });
+  let target_url = Arc::new(AtomicBool::new(false));
+  let seen_url = target_url.clone();
+  state.hub.mock_core_move_agent("s2", move |op| match op {
+    AgentOp::SetCoreUrl(_) => {
+      seen_url.store(true, Ordering::Relaxed);
+      Some(Ok(serde_json::Value::Null))
+    }
+    _ => panic!("unexpected RPC: {op:?}"),
+  });
+  let make_auth = || Auth {
+    name: "administrator".into(),
+    perms: Default::default(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: false,
+  };
+  let make_fence = || FenceRequest {
+    move_id: fence.move_id.clone(),
+    confirm: fence.confirm.clone(),
+    fence_token: fence.fence_token.clone(),
+  };
+
+  tokio::time::pause();
+  let started = tokio::time::Instant::now();
+  let first = cutover::commit_inner(
+    &state,
+    make_auth(),
+    cutover::CommitRequest {
+      fence: make_fence(),
+      force_fence: true,
+    },
+  )
+  .await
+  .unwrap_err();
+  let elapsed = started.elapsed();
+  tokio::time::resume();
+
+  assert_eq!(first.0.code, ErrorCode::AgentOffline);
+  assert!(elapsed < Duration::from_secs(35));
+  assert!(!state.hub.is_online("s1"));
+  assert_eq!(checks.load(Ordering::Relaxed), 1);
+
+  let second = cutover::commit_inner(
+    &state,
+    make_auth(),
+    cutover::CommitRequest {
+      fence: make_fence(),
+      force_fence: true,
+    },
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(second.0.code, ErrorCode::NotFound);
+  assert_eq!(checks.load(Ordering::Relaxed), 1);
+  assert!(target_url.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn thaw_times_out_instead_of_hanging_when_write_guard_is_held()
+{
+  let (_dir, state) = restarted_fence(true).await;
+  let held = state.core_move.writes.clone().read_owned().await;
+  tokio::time::pause();
+  let error = tokio::time::timeout(
+    Duration::from_secs(90),
+    recovery::thaw(
+      &state,
+      "move".into(),
+      "administrator".into(),
+      None,
+      "测试",
+    ),
+  )
+  .await
+  .unwrap()
+  .unwrap_err();
+  tokio::time::resume();
+  assert_eq!(error.code, ErrorCode::Busy);
+  assert!(state.core_move.frozen());
+
+  drop(held);
+  let status = recovery::thaw(
+    &state,
+    "move".into(),
+    "administrator".into(),
+    None,
+    "测试",
+  )
+  .await
+  .unwrap();
+  assert_eq!(status.phase, "unfrozen");
+  assert!(!state.core_move.frozen());
+}
+
 #[tokio::test(start_paused = true)]
 async fn freeze_drains_writes_without_delaying_reads() {
   use axum::routing::{get, post};

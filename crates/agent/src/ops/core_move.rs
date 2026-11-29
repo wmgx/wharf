@@ -397,7 +397,16 @@ impl Ops {
           return Err(invalid());
         }
         let lock = self.lock_for(&project);
-        let _gateway = lock.lock().await;
+        let _gateway = tokio::select! {
+          biased;
+          _ = ctx.cancel.cancelled() => {
+            return Err(ApiError::new(
+              ErrorCode::Cancelled,
+              "控制面搬迁操作已取消",
+            ));
+          }
+          guard = lock.lock() => guard,
+        };
         let conf = self.docker.project_dir(&project).join("conf");
         if watch.next_gateways.get(&project).map_or_else(
           || {
@@ -761,7 +770,18 @@ impl Ops {
   pub(crate) async fn fallback_core_url(
     &self,
   ) -> Result<bool, ApiError> {
-    let _guard = self.core_move.lock().await;
+    self.fallback_core_url_within(Duration::from_secs(5)).await
+  }
+
+  async fn fallback_core_url_within(
+    &self,
+    wait: Duration,
+  ) -> Result<bool, ApiError> {
+    let Ok(_guard) =
+      tokio::time::timeout(wait, self.core_move.lock()).await
+    else {
+      return Ok(false);
+    };
     let paths =
       fs::read_dir(&self.data_dir).map_err(|_| journal_error())?;
     for entry in paths.flatten() {
@@ -961,5 +981,27 @@ esac
     assert!(
       watch.stop_at < watch.deadline && watch.stop_at.is_some()
     );
+  }
+
+  #[tokio::test]
+  async fn fallback_core_url_returns_when_core_move_lock_is_busy() {
+    let (dir, docker) = crate::docker::fake_docker("exit 1");
+    let ops = Ops::new(
+      docker.clone(),
+      crate::report::Reporter::new(docker.clone(), None),
+      "https://core.example.test".into(),
+      crate::host_shell::HostShell::prepare(docker, "s2".into())
+        .await,
+      dir.path().into(),
+    );
+    let _held = ops.core_move.lock().await;
+    let reverted = tokio::time::timeout(
+      Duration::from_secs(2),
+      ops.fallback_core_url_within(Duration::from_millis(50)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!reverted);
   }
 }

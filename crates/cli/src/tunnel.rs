@@ -282,8 +282,12 @@ async fn handshake(
     kx: share.public.clone(),
     nonce: hex::encode(nonce),
   };
-  ws.send(Message::text(serde_json::to_string(&hello)?))
-    .await?;
+  tokio::time::timeout(
+    SOCKET_WRITE_TIMEOUT,
+    ws.send(Message::text(serde_json::to_string(&hello)?)),
+  )
+  .await
+  .context("发送握手超时")??;
   let welcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
     loop {
       match ws.next().await {
@@ -335,6 +339,15 @@ async fn pipe(
   url: &str,
   core_key: &VerifyingKey,
 ) -> anyhow::Result<()> {
+  pipe_with(sock, url, core_key, Duration::from_secs(5)).await
+}
+
+async fn pipe_with(
+  sock: TcpStream,
+  url: &str,
+  core_key: &VerifyingKey,
+  drain: Duration,
+) -> anyhow::Result<()> {
   let (ws, mut sealer, mut opener) = handshake(url, core_key).await?;
   let (mut sink, mut stream) = ws.split();
   let (mut rx, mut tx) = sock.into_split();
@@ -350,7 +363,8 @@ async fn pipe(
         .await
         .context("发送超时")??;
     }
-    let _ = sink.close().await;
+    let _ =
+      tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.close()).await;
     anyhow::Ok(())
   };
   let down = async move {
@@ -368,7 +382,14 @@ async fn pipe(
     let _ = tx.shutdown().await;
     anyhow::Ok(())
   };
-  tokio::try_join!(up, down)?;
+  tokio::pin!(up, down);
+  tokio::select! {
+    res = &mut up => {
+      res?;
+      let _ = tokio::time::timeout(drain, down).await;
+    }
+    res = &mut down => res?,
+  }
   Ok(())
 }
 
@@ -444,5 +465,52 @@ async fn cli_tunnel_accepts_old_and_new_core_keys_in_window() {
     let message = ws.next().await.unwrap().unwrap().into_data();
     assert_eq!(opener.open(&message).unwrap(), b"fixture");
   }
+  server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cli_tunnel_pipe_exits_when_local_closes_against_stalled_peer()
+ {
+  use ed25519_dalek::{Signer, SigningKey};
+  let key = SigningKey::from_bytes(&[29; 32]);
+  let public = key.verifying_key();
+  let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let url = format!("ws://{}", ws_listener.local_addr().unwrap());
+  let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+  let server = tokio::spawn(async move {
+    let (socket, _) = ws_listener.accept().await.unwrap();
+    let mut ws =
+      tokio_tungstenite::accept_async(socket).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    let hello: TunnelHello =
+      serde_json::from_str(hello.to_text().unwrap()).unwrap();
+    let share = KeyShare::generate();
+    let payload =
+      tunnel_payload(&hello.nonce, &share.public, &hello.kx);
+    let welcome = TunnelWelcome {
+      signature: hex::encode(key.sign(&payload).to_bytes()),
+      alt_signature: None,
+      kx: share.public.clone(),
+    };
+    ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+      .await
+      .unwrap();
+    let _ = hold_rx.await;
+    drop(ws);
+  });
+  let local_listener =
+    TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let local_addr = local_listener.local_addr().unwrap();
+  let client = TcpStream::connect(local_addr).await.unwrap();
+  let (server_sock, _) = local_listener.accept().await.unwrap();
+  drop(client);
+  tokio::time::timeout(
+    Duration::from_secs(3),
+    pipe_with(server_sock, &url, &public, Duration::from_millis(100)),
+  )
+  .await
+  .unwrap()
+  .unwrap();
+  let _ = hold_tx.send(());
   server.await.unwrap();
 }

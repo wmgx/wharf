@@ -393,7 +393,15 @@ async fn retry_until(
         ) => {}
       Err(e) => return Err(e),
     }
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let remaining =
+      until.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+      return Err(
+        ApiError::new(ErrorCode::Timeout, "等待控制面切换超时")
+          .into(),
+      );
+    }
+    tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
   }
 }
 
@@ -662,6 +670,8 @@ pub(crate) async fn run(
   {
     password = Some(args.read_password()?);
   }
+  let mut cutover_started =
+    session.takeover || session.status.phase == "cutting_over";
   let cut = prepare_and_switch(
     source,
     target,
@@ -670,11 +680,15 @@ pub(crate) async fn run(
     &fence,
     timeout,
     j,
+    &mut cutover_started,
   )
   .await;
   if let Err(error) = cut {
-    if !matches!(session.status.phase.as_str(), "committed" | "done")
-    {
+    if should_auto_rollback(
+      &session.status.phase,
+      args.force_fence,
+      cutover_started,
+    ) {
       progress(j, "执行回退");
       if roll_back(target, old, &session, &fence, timeout)
         .await
@@ -684,6 +698,11 @@ pub(crate) async fn run(
       } else {
         return Err(partial(error, j));
       }
+    } else if !matches!(
+      session.status.phase.as_str(),
+      "committed" | "done"
+    ) {
+      return Err(partial(error, j));
     }
     return Err(error);
   }
@@ -736,6 +755,16 @@ fn partial(error: CliError, j: bool) -> CliError {
   }
 }
 
+fn should_auto_rollback(
+  phase: &str,
+  force_fence: bool,
+  cutover_started: bool,
+) -> bool {
+  !matches!(phase, "committed" | "done")
+    && !(force_fence && cutover_started)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_switch(
   source: &Client,
   target: &Client,
@@ -744,6 +773,7 @@ async fn prepare_and_switch(
   fence: &Value,
   timeout: Duration,
   j: bool,
+  cutover_started: &mut bool,
 ) -> CliResult<()> {
   if matches!(session.status.phase.as_str(), "committed" | "done") {
     return Ok(());
@@ -776,6 +806,7 @@ async fn prepare_and_switch(
     )
     .await?;
   }
+  *cutover_started = true;
   let until =
     tokio::time::Instant::now() + timeout + Duration::from_secs(90);
   if !session.takeover {
@@ -995,5 +1026,15 @@ mod tests {
     for arg in command.get_arguments() {
       assert!(arg.get_help().is_some(), "{}", arg.get_id());
     }
+  }
+
+  #[test]
+  fn force_fence_skips_auto_rollback_only_after_cutover() {
+    assert!(should_auto_rollback("staged", false, true));
+    assert!(should_auto_rollback("staged", true, false));
+    assert!(!should_auto_rollback("staged", true, true));
+    assert!(!should_auto_rollback("cutting_over", true, true));
+    assert!(!should_auto_rollback("committed", false, false));
+    assert!(!should_auto_rollback("done", false, false));
   }
 }

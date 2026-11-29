@@ -109,6 +109,17 @@ pub async fn session(
   }))
 }
 
+fn control_step(action: &CoreMoveAction) -> Option<&'static str> {
+  match action {
+    CoreMoveAction::SwitchGateway { .. } => Some("SwitchGateway"),
+    CoreMoveAction::StopOld { .. } => Some("StopOld"),
+    CoreMoveAction::CheckOld { .. } => Some("CheckOld"),
+    CoreMoveAction::Retire { .. } => Some("Retire"),
+    CoreMoveAction::Ack => Some("Ack"),
+    _ => None,
+  }
+}
+
 pub(super) async fn control(
   s: &AppState,
   p: &PendingCoreMove,
@@ -117,15 +128,7 @@ pub(super) async fn control(
   timeout: Duration,
   cancel: &CancellationToken,
 ) -> Result<CoreMoveControlResult, ApiError> {
-  let step = match &action {
-    CoreMoveAction::SwitchGateway { .. } => Some("SwitchGateway"),
-    CoreMoveAction::StopOld { .. } => Some("StopOld"),
-    CoreMoveAction::CheckOld { .. } => Some("CheckOld"),
-    CoreMoveAction::Retire { .. } => Some("Retire"),
-    CoreMoveAction::Ack => Some("Ack"),
-    _ => None,
-  };
-  if let Some(step) = step {
+  if let Some(step) = control_step(&action) {
     report_cutover(s, format!("等待 {server} 的 agent 完成 {step}"));
   }
   s.hub
@@ -140,6 +143,40 @@ pub(super) async fn control(
       cancel,
     )
     .await
+}
+
+async fn control_from(
+  s: &AppState,
+  p: &PendingCoreMove,
+  action: CoreMoveAction,
+  timeout: Duration,
+  cancel: &CancellationToken,
+) -> Result<CoreMoveControlResult, ApiError> {
+  let server = p.status.from.as_str();
+  let Some((conn_id, _)) = s.hub.connected_identity(server) else {
+    return Err(crate::hub::offline(server));
+  };
+  if let Some(step) = control_step(&action) {
+    report_cutover(s, format!("等待 {server} 的 agent 完成 {step}"));
+  }
+  let call = s.hub.call_bound(
+    (server, conn_id),
+    AgentOp::CoreMoveControl(CoreMoveControlJob {
+      move_id: p.status.move_id.clone(),
+      action,
+    }),
+    timeout,
+    None,
+    cancel,
+  );
+  match tokio::time::timeout(timeout, call).await {
+    Ok(result) => result,
+    Err(_) => {
+      // 旧机静默无应答时逐出僵死连接，避免后续强切或重试一直被旧连接拦住。
+      s.hub.disconnect_conn(server, conn_id);
+      Err(crate::hub::offline(server))
+    }
+  }
 }
 
 pub(super) fn report_cutover(s: &AppState, step: String) {
@@ -498,7 +535,8 @@ pub(super) async fn cutover_inner(
   s: &Arc<AppState>,
   req: &FenceRequest,
 ) -> Result<CoreMoveStatus, ApiError> {
-  let _operation = s.core_move.operation.lock().await;
+  let _operation =
+    s.core_move.operation.try_lock().map_err(|_| busy())?;
   if s.core_move.takeover {
     return Ok(checked_fence(s, req).await?.status);
   }
@@ -646,10 +684,9 @@ async fn stop_old(
   p: &PendingCoreMove,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
-  control(
+  control_from(
     s,
     p,
-    &p.status.from,
     CoreMoveAction::StopOld {
       container_id: p.old_container_id.clone(),
       watchdog_secs: cutover_watch(p) + 30,
@@ -714,23 +751,16 @@ pub(super) async fn commit_inner(
     } else {
       RPC_TIMEOUT
     };
-    let check = control(
+    let check = control_from(
       s,
       &p,
-      &p.status.from,
       CoreMoveAction::CheckOld {
         container_id: p.old_container_id.clone(),
       },
       timeout,
       &cancel,
-    );
-    let check = if on_source {
-      tokio::time::timeout(timeout, check)
-        .await
-        .map_err(|_| crate::hub::offline(&p.status.from))??
-    } else {
-      check.await?
-    };
+    )
+    .await?;
     if check.rolled_back {
       return Err(
         ApiError::new(ErrorCode::Conflict, "旧机看门狗已回退切流")
@@ -792,10 +822,9 @@ pub(super) async fn commit_inner(
   let now = db::now_ms();
   let expires_at = now.saturating_add(RETAIN_MS);
   if !forced {
-    control(
+    control_from(
       s,
       &p,
-      &p.status.from,
       CoreMoveAction::Retire {
         container_id: p.old_container_id.clone(),
         expires_at,
@@ -850,14 +879,20 @@ pub(super) async fn commit_inner(
   )
   .await;
   // 核心两端都 ACK 后才放开写入。旧数据库继续保留围栏。
-  for name in [&p.status.to, &p.status.from]
-    .into_iter()
-    .filter(|name| !(forced && name.as_str() == p.status.from))
-  {
-    control(s, &p, name, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
+  control(
+    s,
+    &p,
+    &p.status.to,
+    CoreMoveAction::Ack,
+    RPC_TIMEOUT,
+    &cancel,
+  )
+  .await?;
+  if !forced {
+    control_from(s, &p, CoreMoveAction::Ack, RPC_TIMEOUT, &cancel)
       .await?;
   }
-  let _writes = s.core_move.writes.write().await;
+  let _writes = s.core_move.drain_writes().await?;
   p.status.phase = "committed".into();
   p.staged_container = local.container_id;
   let saved = p.clone();
@@ -917,7 +952,8 @@ pub async fn finish(
   require_move(&auth)?;
   require_sealed(sealed)?;
   auth.require(Perm::Confirm)?;
-  let _operation = s.core_move.operation.lock().await;
+  let _operation =
+    s.core_move.operation.try_lock().map_err(|_| busy())?;
   let mut p = checked_fence(&s, &req.fence).await?;
   if p.status.phase == "done" {
     return Ok(Json(p.status));
@@ -1012,7 +1048,7 @@ async fn cancel_rollback_fence(
   s: &AppState,
   p: &PendingCoreMove,
 ) -> Result<(), ApiError> {
-  let _writes = s.core_move.writes.write().await;
+  let _writes = s.core_move.drain_writes().await?;
   let done = p.status.phase == "done";
   s.db
     .call(move |c| {
