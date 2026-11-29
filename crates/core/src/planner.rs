@@ -9078,7 +9078,7 @@ mod tests {
     let mut current = world();
     current.gateways.insert(
       "edge".into(),
-      GatewayRow {
+      crate::world::GatewayRow {
         spec: serde_json::from_value(json!({
           "kind": "caddy",
           "server": "s1",

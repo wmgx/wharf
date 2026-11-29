@@ -1451,13 +1451,13 @@ pub(crate) mod tests {
       host.into(),
       FailoverHealthSnapshot {
         at: db::now_ms(),
-        primary: Some(FailoverEntryHealth {
+        primary: Some(wharf_api_types::view::FailoverEntryHealth {
           ok: false,
           stage: "gateway".into(),
           detail: "offline".into(),
           status: None,
         }),
-        backup: Some(FailoverEntryHealth {
+        backup: Some(wharf_api_types::view::FailoverEntryHealth {
           ok: true,
           stage: "gateway".into(),
           detail: "ok".into(),

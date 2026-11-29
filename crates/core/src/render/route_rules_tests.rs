@@ -379,31 +379,34 @@ fn snapshot_error_pages_and_disabled() {
   assert!(!out.contains("order rate_limit"));
   assert!(!out.contains("(wharf_scanners)"));
 
-  let expected_custom = format!(concat!(
-    "app.example.test {{\n",
-    "\timport wharf_access\n",
-    "\thandle_errors 502 503 504 {{\n",
-    "\t\theader Content-Type \"text/html; charset=utf-8\"\n",
-    "\t\trespond <<WHARF_ERROR_PAGE\n",
-    "\t\t<p>down {{err.status_code}}</p>\n",
-    "\t\tWHARF_ERROR_PAGE {{err.status_code}}\n",
-    "\t}}\n",
-    "\treverse_proxy /api/* 127.0.0.1:8001 {{\n",
-    "\t\timport wharf_upstream\n",
-    "\t\t@wharf_404 status 404\n",
-    "\t\thandle_response @wharf_404 {{\n",
-    "\t\t\timport {snippet}\n",
-    "\t\t}}\n",
-    "\t}}\n",
-    "\treverse_proxy 127.0.0.1:8000 {{\n",
-    "\t\timport wharf_upstream\n",
-    "\t\t@wharf_404 status 404\n",
-    "\t\thandle_response @wharf_404 {{\n",
-    "\t\t\timport {snippet}\n",
-    "\t\t}}\n",
-    "\t}}\n",
-    "}}\n",
-  ));
+  let expected_custom = format!(
+    concat!(
+      "app.example.test {{\n",
+      "\timport wharf_access\n",
+      "\thandle_errors 502 503 504 {{\n",
+      "\t\theader Content-Type \"text/html; charset=utf-8\"\n",
+      "\t\trespond <<WHARF_ERROR_PAGE\n",
+      "\t\t<p>down {{err.status_code}}</p>\n",
+      "\t\tWHARF_ERROR_PAGE {{err.status_code}}\n",
+      "\t}}\n",
+      "\treverse_proxy /api/* 127.0.0.1:8001 {{\n",
+      "\t\timport wharf_upstream\n",
+      "\t\t@wharf_404 status 404\n",
+      "\t\thandle_response @wharf_404 {{\n",
+      "\t\t\timport {snippet}\n",
+      "\t\t}}\n",
+      "\t}}\n",
+      "\treverse_proxy 127.0.0.1:8000 {{\n",
+      "\t\timport wharf_upstream\n",
+      "\t\t@wharf_404 status 404\n",
+      "\t\thandle_response @wharf_404 {{\n",
+      "\t\t\timport {snippet}\n",
+      "\t\t}}\n",
+      "\t}}\n",
+      "}}\n",
+    ),
+    snippet = snippet
+  );
   assert_eq!(site_block(&out, "app.example.test"), expected_custom);
   assert_eq!(
     site_block(&out, "paused.example.test"),

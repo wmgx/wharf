@@ -2205,6 +2205,7 @@ pub struct SitePath {
   pub rewrite: Option<String>,
 }
 
+#[cfg(test)]
 impl SitePath {
   pub fn simple(
     path: impl Into<String>,
