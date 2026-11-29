@@ -30,6 +30,9 @@ export function routeTone(d?: RouteDiagnosis): { tone: Tone; text: string; detai
   if (bad) return { tone: "bad", text: `打不开 · ${LAYER[bad.layer] ?? bad.layer}`, detail: bad.detail };
   const warn = d.checks.find((c) => c.status === "warn");
   if (warn) return { tone: "warn", text: `能打开 · ${LAYER[warn.layer] ?? warn.layer}有提醒`, detail: warn.detail };
+  if (d.checks.length > 0 && d.checks.every((c) => c.status === "skip")) {
+    return { tone: "idle", text: d.checks[0]?.detail ?? "已停用" };
+  }
   return { tone: "ok", text: "能打开" };
 }
 

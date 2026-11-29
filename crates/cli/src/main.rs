@@ -194,6 +194,7 @@ pub enum AppAccountCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // 命令行参数，只解析一次
 pub enum Command {
   /// 统一登录：应用账号、代登录测试、OIDC 信息和邮箱。
   #[command(subcommand)]
@@ -1937,6 +1938,7 @@ pub enum GatewayCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // 命令行参数，只解析一次
 pub enum RouteCmd {
   List(list_filters::RouteFilters),
   /// 查看主备状态，或手动切备、切回、解除锁定。
@@ -1977,9 +1979,21 @@ pub enum RouteCmd {
     /// 不归 Wharf 管的上游，写网关所在机器能访问到的 主机:端口，例如 127.0.0.1:7700。
     #[arg(long)]
     upstream: Option<String>,
-    /// 只做跳转：整个域名 301 到这个网址，保留路径和参数，例如 https://a.com。只支持 caddy 网关。
+    /// 只做跳转：整个域名跳转到这个网址，保留路径和参数，例如 https://a.com。只支持 caddy 网关。
     #[arg(long, conflicts_with = "upstream")]
     redirect: Option<String>,
+    /// 整域名跳转状态码（301、302、307、308），默认 301。
+    #[arg(long, conflicts_with = "unset_redirect_status")]
+    redirect_status: Option<u16>,
+    /// 跳转状态码恢复默认 301。
+    #[arg(long)]
+    unset_redirect_status: bool,
+    /// 访问 `/` 时 302 跳转到的默认路径，例如 /management.html。
+    #[arg(long, conflicts_with = "unset_default_path")]
+    default_path: Option<String>,
+    /// 清除默认跳转路径。
+    #[arg(long)]
+    unset_default_path: bool,
     /// 端口名，服务只有一个端口时可以不填。
     #[arg(long)]
     port: Option<String>,
@@ -2012,11 +2026,11 @@ pub enum RouteCmd {
     /// 关闭登录保护。
     #[arg(long)]
     no_auth: bool,
-    /// 按路径转发，可以多次给：`/ws=服务[:端口名]` 或 `/ws=127.0.0.1:17891`（不归 Wharf 管的上游）。
-    /// `/api/*` 匹配前缀。只支持 caddy 网关。给出后替换全部路径转发。
+    /// 按路径转发，可以多次给：`/ws=服务[:端口名]` 或 `/ws=127.0.0.1:17891`。
+    /// `/api/*` 匹配前缀，可选 `,strip` 剥前缀或 `,rewrite=/新前缀/*` 改写路径。给出后替换全部路径转发。
     #[arg(
       long = "path",
-      value_name = "PATH=TARGET",
+      value_name = "PATH=TARGET[,strip|rewrite=PATH]",
       conflicts_with = "no_paths"
     )]
     paths: Vec<String>,
@@ -2027,6 +2041,19 @@ pub enum RouteCmd {
     add_path: Vec<String>,
     #[arg(long, conflicts_with_all = ["paths", "no_paths"])]
     rm_path: Vec<String>,
+    /// 追加子路径跳转：`原路径=目标[,状态码]`，如 `/old/*=/new/*,302`。
+    #[arg(long, value_name = "FROM=TO[,CODE]")]
+    add_path_redirect: Vec<String>,
+    /// 移除指定原路径的子路径跳转。
+    #[arg(
+      long,
+      value_name = "FROM",
+      conflicts_with = "clear_path_redirects"
+    )]
+    rm_path_redirect: Vec<String>,
+    /// 清空全部子路径跳转。
+    #[arg(long)]
+    clear_path_redirects: bool,
     /// 总是走反向隧道。不给时自动选：同机、能直连内网地址就直连，否则走隧道。
     #[arg(long, conflicts_with = "no_tunnel")]
     tunnel: bool,
@@ -2092,23 +2119,21 @@ pub enum RouteCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
-  /// 防护：按来源 IP 限速、拦截常见扫描。例：`wharf route guard a.example.com --rate 600 --block --apply`。
-  Guard {
-    name: String,
-    /// 每个来源 IP 每分钟最多多少次请求，超过返回 429。
-    #[arg(long, conflicts_with = "no_rate")]
-    rate: Option<u32>,
-    /// 关闭限速。
-    #[arg(long)]
-    no_rate: bool,
-    /// 拦截常见扫描路径和扫描器，返回 404。
-    #[arg(long, conflicts_with = "no_block")]
-    block: bool,
-    /// 关闭拦截。
-    #[arg(long)]
-    no_block: bool,
-    #[arg(long, conflicts_with_all = ["rate", "no_rate", "block", "no_block"])]
-    off: bool,
+  /// 防护与访问控制：限速、拦扫描、IP 白名单、内网路径、屏蔽路径、方法限制、防盗链、安全响应头和禁止收录。
+  Guard(commands::route_rules::RouteGuardArgs),
+  /// 请求头和响应头改写；不给参数时查看当前配置。
+  Headers(commands::route_rules::RouteHeadersArgs),
+  /// 按域名自定义 502/503/504 和 404 错误页；不给参数时查看当前配置。
+  ErrorPage(commands::route_rules::RouteErrorPageArgs),
+  /// 临时停用域名：返回 503 停用页，保留配置、证书和 DNS。
+  Disable {
+    hostname: String,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+  /// 恢复已停用的域名。
+  Enable {
+    hostname: String,
     #[command(flatten)]
     apply: ApplyFlags,
   },

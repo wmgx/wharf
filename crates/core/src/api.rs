@@ -2321,6 +2321,7 @@ struct RouteListQuery {
   public: bool,
   internal: bool,
   unprotected: bool,
+  disabled: bool,
 }
 
 fn matches_route(q: &RouteListQuery, v: &RouteView) -> bool {
@@ -2337,8 +2338,10 @@ fn matches_route(q: &RouteListQuery, v: &RouteView) -> bool {
     })
     && (!q.public || !v.spec.internal)
     && (!q.internal || v.spec.internal)
+    && (!q.disabled || v.spec.disabled)
     && (!q.unprotected
       || (!v.spec.internal
+        && !v.spec.disabled
         && !v.spec.auth
         && v.spec.sso.as_ref().is_none_or(|s| s.public)))
 }

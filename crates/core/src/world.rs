@@ -16,8 +16,12 @@ use wharf_api_types::{
 
 use crate::{
   caddy_validate::{
-    check_custom_caddy_boundaries, check_error_page, redirect_host,
-    valid_upstream, validate_gateway, validate_route_hostname,
+    check_custom_caddy_boundaries, check_error_page,
+    check_route_error_page, redirect_host, sso_header_name,
+    valid_http_method, valid_redirect_status, valid_upstream,
+    validate_default_path, validate_gateway, validate_path_redirect,
+    validate_referer_pattern, validate_rewrite_target,
+    validate_route_headers, validate_route_hostname,
     validate_route_path,
   },
   db::{ResourceRow, Write, json_err},
@@ -790,6 +794,7 @@ impl World {
         Change::UpsertRoute { spec } => {
           let mut spec = spec.clone();
           spec.hostname = normalize_hostname(&spec.hostname)?;
+          normalize_route_rules(&mut spec)?;
           let existing = self.routes.get(&spec.hostname);
           if let Some(expires) = spec.expires_at
             && existing.and_then(|r| r.spec.expires_at)
@@ -1069,6 +1074,24 @@ impl World {
       if !seen.insert(p.path.as_str()) {
         return bad(format!("路径 {} 重复", p.path));
       }
+      if p.strip_prefix && p.rewrite.is_some() {
+        return bad(format!(
+          "路径 {}：strip_prefix 和 rewrite 不能同时设置",
+          p.path
+        ));
+      }
+      if p.strip_prefix && !p.path.ends_with("/*") {
+        return bad(format!(
+          "路径 {}：strip_prefix 只适用于以 /* 结尾的前缀路径",
+          p.path
+        ));
+      }
+      if let Some(rewrite) = &p.rewrite
+        && let Err(message) =
+          validate_rewrite_target(&p.path, rewrite)
+      {
+        return bad(format!("路径 {} 的 rewrite：{message}", p.path));
+      }
       match (&p.service, &p.upstream) {
         (Some(service), None) => {
           if !self.services.contains_key(service) {
@@ -1182,9 +1205,30 @@ impl World {
       || !route.paths.is_empty()
       || route.auth
       || route.link != LinkMode::Auto
+      || route.default_path.is_some()
+      || !route.path_redirects.is_empty()
+      || !route.deny_paths.is_empty()
+      || route.deny_status.is_some()
+      || !route.headers.is_empty()
+      || !route.allow_ips.is_empty()
+      || !route.internal_paths.is_empty()
+      || !route.allow_methods.is_empty()
+      || !route.allow_referers.is_empty()
+      || route.security_headers
+      || route.noindex
+      || route.error_page.is_some()
+      || route.error_page_404.is_some()
     {
       return Err(ApiError::invalid(format!(
-        "路由 {host}：跳转不能和服务、上游、端口、按路径转发、登录保护、反向隧道同时设置"
+        "路由 {host}：跳转不能和服务、上游、端口、路径规则、访问控制、响应头、错误页、登录保护、反向隧道同时设置"
+      )));
+    }
+    if route
+      .redirect_status
+      .is_some_and(|code| !valid_redirect_status(code))
+    {
+      return Err(ApiError::invalid(format!(
+        "路由 {host}：跳转状态码只支持 301、302、307、308"
       )));
     }
     let target_host = redirect_host(target).ok_or_else(|| {
@@ -1206,6 +1250,141 @@ impl World {
       return Err(ApiError::invalid(format!(
         "路由 {host}：跳转只支持 caddy 网关"
       )));
+    }
+    Ok(())
+  }
+
+  fn validate_route_rules(
+    &self,
+    host: &str,
+    route: &RouteSpec,
+  ) -> Result<(), ApiError> {
+    let bad =
+      |m: String| Err(ApiError::invalid(format!("路由 {host}：{m}")));
+    if route.has_caddy_route_rules()
+      && self.route_gateways(route).iter().any(|name| {
+        self
+          .gateways
+          .get(*name)
+          .is_some_and(|g| g.spec.kind != GatewayKind::Caddy)
+      })
+    {
+      return bad(
+        "路径规则、访问控制、响应头和按域名错误页只支持 caddy 网关"
+          .into(),
+      );
+    }
+    if route.redirect.is_none() && route.redirect_status.is_some() {
+      return bad("redirect_status 只能配合 --redirect 使用".into());
+    }
+    if let Some(target) = &route.default_path
+      && let Err(msg) = validate_default_path(target)
+    {
+      return bad(format!("default_path {target}：{msg}"));
+    }
+    if route.path_redirects.len() > 50 {
+      return bad("子路径跳转最多 50 条".into());
+    }
+    let mut seen_redirects = BTreeSet::new();
+    for rule in &route.path_redirects {
+      if let Err(msg) = validate_path_redirect(rule) {
+        return bad(format!("子路径跳转 {}：{msg}", rule.from));
+      }
+      if !seen_redirects.insert(rule.from.as_str()) {
+        return bad(format!("子路径跳转 {} 重复", rule.from));
+      }
+      if route.paths.iter().any(|p| p.path == rule.from) {
+        return bad(format!(
+          "子路径跳转 {} 与按路径转发冲突",
+          rule.from
+        ));
+      }
+    }
+    if route.deny_paths.len() > 64 {
+      return bad("屏蔽路径最多 64 条".into());
+    }
+    let mut seen_deny = BTreeSet::new();
+    for path in &route.deny_paths {
+      if let Err(msg) = validate_route_path(path) {
+        return bad(format!("屏蔽路径 {path}：{msg}"));
+      }
+      if !seen_deny.insert(path.as_str()) {
+        return bad(format!("屏蔽路径 {path} 重复"));
+      }
+    }
+    if let Some(status) = route.deny_status {
+      if route.deny_paths.is_empty() {
+        return bad("deny_status 需要同时配置 deny_paths".into());
+      }
+      if !matches!(status, 403 | 404) {
+        return bad("deny_status 只支持 403 或 404".into());
+      }
+    }
+    if !route.headers.is_empty() {
+      validate_route_headers(
+        host,
+        &route.headers,
+        sso_header_name(route),
+      )?;
+    }
+    if route.allow_ips.len() > 64 {
+      return bad("来源 IP 白名单最多 64 条".into());
+    }
+    let mut seen_ips = BTreeSet::new();
+    for raw in &route.allow_ips {
+      let cidr = wharf_api_types::trusted_proxies::parse_cidr(raw)
+        .map_err(|e| {
+          ApiError::invalid(format!(
+            "路由 {host}：来源 IP 白名单 {}：{raw}",
+            e.message
+          ))
+        })?
+        .to_string();
+      if !seen_ips.insert(cidr) {
+        return bad(format!("来源 IP 白名单 {raw} 重复"));
+      }
+    }
+    if route.internal_paths.len() > 32 {
+      return bad("内网限定路径最多 32 条".into());
+    }
+    let mut seen_internal = BTreeSet::new();
+    for path in &route.internal_paths {
+      if let Err(msg) = validate_route_path(path) {
+        return bad(format!("内网限定路径 {path}：{msg}"));
+      }
+      if !seen_internal.insert(path.as_str()) {
+        return bad(format!("内网限定路径 {path} 重复"));
+      }
+    }
+    if route.allow_methods.len() > 16 {
+      return bad("允许的 HTTP 方法最多 16 个".into());
+    }
+    let mut seen_methods = BTreeSet::new();
+    for method in &route.allow_methods {
+      if !valid_http_method(method) {
+        return bad(format!("不支持的 HTTP 方法 {method}"));
+      }
+      if !seen_methods.insert(method.as_str()) {
+        return bad(format!("HTTP 方法 {method} 重复"));
+      }
+    }
+    if route.allow_referers.len() > 32 {
+      return bad("Referer 白名单最多 32 条".into());
+    }
+    let mut seen_referers = BTreeSet::new();
+    for referer in &route.allow_referers {
+      if let Err(msg) = validate_referer_pattern(referer) {
+        return bad(format!("Referer 白名单 {referer}：{msg}"));
+      }
+      if !seen_referers.insert(referer.as_str()) {
+        return bad(format!("Referer 白名单 {referer} 重复"));
+      }
+    }
+    if let Some(page) = &route.error_page {
+      check_route_error_page(host, "错误页", page)?;
+    }
+    if let Some(page) = &route.error_page_404 {
+      check_route_error_page(host, "404 错误页", page)?;
     }
     Ok(())
   }
@@ -1619,6 +1798,7 @@ impl World {
         self.check_redirect(host, &route.spec, target)?;
         continue;
       }
+      self.validate_route_rules(host, &route.spec)?;
       if let Some(up) = &route.spec.upstream {
         if !route.spec.service.is_empty() || route.spec.port.is_some()
         {
@@ -2137,6 +2317,45 @@ pub fn normalize_hostname(
 ) -> Result<String, ApiError> {
   wharf_providers::validate::normalize_hostname(hostname)
     .map_err(|e| ApiError::invalid(e.message))
+}
+
+fn normalize_route_rules(
+  spec: &mut RouteSpec,
+) -> Result<(), ApiError> {
+  spec.default_path = spec
+    .default_path
+    .take()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+  spec.error_page =
+    spec.error_page.take().filter(|s| !s.trim().is_empty());
+  spec.error_page_404 =
+    spec.error_page_404.take().filter(|s| !s.trim().is_empty());
+  if !spec.allow_ips.is_empty() {
+    let mut normalized = BTreeSet::new();
+    for raw in &spec.allow_ips {
+      let cidr = wharf_api_types::trusted_proxies::parse_cidr(raw)?;
+      normalized.insert(cidr.to_string());
+    }
+    spec.allow_ips = normalized.into_iter().collect();
+  }
+  if !spec.allow_methods.is_empty() {
+    let normalized: BTreeSet<String> = spec
+      .allow_methods
+      .iter()
+      .map(|m| m.trim().to_ascii_uppercase())
+      .collect();
+    spec.allow_methods = normalized.into_iter().collect();
+  }
+  if !spec.allow_referers.is_empty() {
+    let normalized: BTreeSet<String> = spec
+      .allow_referers
+      .iter()
+      .map(|r| r.trim().trim_end_matches('.').to_ascii_lowercase())
+      .collect();
+    spec.allow_referers = normalized.into_iter().collect();
+  }
+  Ok(())
 }
 
 pub(crate) fn is_reserved_host_port(port: u16) -> bool {
@@ -4059,27 +4278,9 @@ services:
       },
       Change::UpsertRoute {
         spec: RouteSpec {
-          sso: None,
           hostname: "Who.EXAMPLE.com".into(),
           service: "who".into(),
-          port: None,
-          gateway: None,
-          backup_gateway: None,
-          dns_ttl: None,
-          failover_minutes: None,
-          auth: false,
-          paths: vec![],
-          caddy: None,
-          caddy_file: None,
-          upstream: None,
-          link: Default::default(),
-          redirect: None,
-          rate_limit: None,
-          block_scanners: false,
-          internal: false,
-          core_mesh_only: false,
-          cf_origin_only: false,
-          expires_at: None,
+          ..Default::default()
         },
       },
     ])
@@ -4154,27 +4355,10 @@ services:
       grace_period: None,
     };
     let route = |backup: &str| RouteSpec {
-      sso: None,
       hostname: "who.example.com".into(),
       service: "who".into(),
-      port: None,
-      gateway: None,
       backup_gateway: Some(backup.into()),
-      dns_ttl: None,
-      failover_minutes: None,
-      auth: false,
-      paths: vec![],
-      caddy: None,
-      caddy_file: None,
-      upstream: None,
-      link: Default::default(),
-      redirect: None,
-      rate_limit: None,
-      block_scanners: false,
-      internal: false,
-      core_mesh_only: false,
-      cf_origin_only: false,
-      expires_at: None,
+      ..Default::default()
     };
     w.apply_changes(&[
       Change::UpsertService {

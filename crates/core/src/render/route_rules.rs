@@ -1,0 +1,428 @@
+//! 24-1 路由静态规则、路径增强、错误页与临时停用的 Caddyfile 渲染纯函数。
+
+use std::{collections::BTreeSet, fmt::Write};
+
+use wharf_api_types::spec::{GatewaySpec, GatewayTls};
+
+use super::{ERROR_PAGE_END, Site, SitePath, hash};
+
+/// 内置的域名临时停用页（503）。
+const DEFAULT_DISABLED_PAGE: &str = concat!(
+  "<!doctype html>\n",
+  "<html lang=\"zh-CN\">\n",
+  "<head>\n",
+  "  <meta charset=\"utf-8\">\n",
+  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+  "  <title>域名已临时停用</title>\n",
+  "  <style>\n",
+  "    :root{color-scheme:light dark}\n",
+  "    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f7f8;color:#202124;font-family:system-ui,sans-serif}\n",
+  "    main{padding:24px;text-align:center}\n",
+  "    h1{font-size:clamp(22px,5vw,32px);font-weight:600}\n",
+  "    p{font-size:14px;color:#686b70}\n",
+  "    @media(prefers-color-scheme:dark){body{background:#18191b;color:#e8eaed}p{color:#a5a8af}}\n",
+  "  </style>\n",
+  "</head>\n",
+  "<body>\n",
+  "  <main>\n",
+  "    <h1>域名已临时停用</h1>\n",
+  "    <p>当前入口已暂停转发，请稍后再试</p>\n",
+  "  </main>\n",
+  "</body>\n",
+  "</html>\n",
+);
+
+pub(super) fn needs_respond_order(site: &Site) -> bool {
+  !site.disabled
+    && site.redirect.is_none()
+    && (site.block_scanners
+      || !site.deny_paths.is_empty()
+      || !site.allow_ips.is_empty()
+      || (!site.internal && !site.internal_paths.is_empty())
+      || !site.allow_methods.is_empty()
+      || !site.allow_referers.is_empty())
+}
+
+pub(super) fn err404_snippet_name(hostname: &str) -> String {
+  format!("wharf_err404_{}", &hash(hostname)[..12])
+}
+
+pub(super) fn render_global_snippets(
+  out: &mut String,
+  sites: &[Site],
+) {
+  if sites.iter().any(|s| s.disabled) {
+    out.push_str(
+      "\n(wharf_disabled) {\n\theader Cache-Control \"no-store\"\n\theader Content-Type \"text/html; charset=utf-8\"\n\trespond <<",
+    );
+    out.push_str(ERROR_PAGE_END);
+    out.push('\n');
+    for line in DEFAULT_DISABLED_PAGE.lines() {
+      if !line.is_empty() {
+        out.push('\t');
+        out.push_str(line);
+      }
+      out.push('\n');
+    }
+    writeln!(out, "\t{ERROR_PAGE_END} 503\n}}").unwrap();
+  }
+  let mut err404_sites: Vec<&Site> = sites
+    .iter()
+    .filter(|s| {
+      !s.disabled
+        && s.redirect.is_none()
+        && s.error_page_404.is_some()
+    })
+    .collect();
+  err404_sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+  for site in err404_sites {
+    let Some(page) = site.error_page_404.as_deref() else {
+      continue;
+    };
+    let name = err404_snippet_name(&site.hostname);
+    writeln!(
+      out,
+      "\n({name}) {{\n\theader Content-Type \"text/html; charset=utf-8\"\n\trespond <<{ERROR_PAGE_END}"
+    )
+    .unwrap();
+    for line in page.lines() {
+      if !line.is_empty() {
+        out.push('\t');
+        out.push_str(line);
+      }
+      out.push('\n');
+    }
+    writeln!(out, "\t{ERROR_PAGE_END} 404\n}}").unwrap();
+  }
+}
+
+pub(super) fn render_site_error_page(
+  out: &mut String,
+  page: Option<&str>,
+) {
+  let Some(page) = page else {
+    out.push_str("\timport wharf_errors\n");
+    return;
+  };
+  writeln!(
+    out,
+    "\thandle_errors 502 503 504 {{\n\t\theader Content-Type \"text/html; charset=utf-8\"\n\t\trespond <<{ERROR_PAGE_END}"
+  )
+  .unwrap();
+  for line in page.lines() {
+    if !line.is_empty() {
+      out.push_str("\t\t");
+      out.push_str(line);
+    }
+    out.push('\n');
+  }
+  writeln!(out, "\t\t{ERROR_PAGE_END} {{err.status_code}}\n\t}}")
+    .unwrap();
+}
+
+pub(super) fn redirect_code_token(status: Option<u16>) -> String {
+  match status {
+    None | Some(301) => "permanent".into(),
+    Some(code) => code.to_string(),
+  }
+}
+
+pub(super) fn expand_guard_paths(paths: &[String]) -> Vec<String> {
+  let mut out = Vec::new();
+  for path in paths {
+    if let Some(root) = path.strip_suffix("/*")
+      && !root.is_empty()
+      && !out.iter().any(|p| p == root)
+    {
+      out.push(root.to_string());
+    }
+    if !out.contains(path) {
+      out.push(path.clone());
+    }
+  }
+  out
+}
+
+fn caddy_quote(value: &str) -> String {
+  let mut out = String::with_capacity(value.len() + 2);
+  out.push('"');
+  for ch in value.chars() {
+    match ch {
+      '\\' => out.push_str("\\\\"),
+      '"' => out.push_str("\\\""),
+      _ => out.push(ch),
+    }
+  }
+  out.push('"');
+  out
+}
+
+fn referer_host_regex(pattern: &str) -> String {
+  let escape = |s: &str| s.replace('.', "\\.");
+  if let Some(domain) = pattern.strip_prefix("*.") {
+    format!("(?:[a-z0-9-]+\\.)+{}", escape(domain))
+  } else {
+    escape(pattern)
+  }
+}
+
+fn allowed_referer_regex(site: &Site) -> String {
+  let mut hosts = BTreeSet::new();
+  hosts.insert(site.hostname.clone());
+  if let Some(gate) = &site.gate
+    && let Ok(url) = reqwest::Url::parse(&gate.login)
+    && let Some(host) = url.host_str()
+  {
+    hosts.insert(host.to_ascii_lowercase());
+  }
+  for r in &site.allow_referers {
+    hosts.insert(r.clone());
+  }
+  let alts: Vec<String> =
+    hosts.iter().map(|h| referer_host_regex(h)).collect();
+  format!("^(?i)https?://(?:{})(?::[0-9]+)?(?:/|$)", alts.join("|"))
+}
+
+pub(super) fn render_access_controls(
+  out: &mut String,
+  site: &Site,
+  trusted_proxies: &[String],
+) {
+  let ip_matcher = if trusted_proxies.is_empty() {
+    "remote_ip"
+  } else {
+    "client_ip"
+  };
+  if !site.allow_ips.is_empty() {
+    writeln!(
+      out,
+      "\t@wharf_allow_ips not {ip_matcher} {}\n\trespond @wharf_allow_ips 403",
+      site.allow_ips.join(" ")
+    )
+    .unwrap();
+  }
+  if !site.internal && !site.internal_paths.is_empty() {
+    let ranges = if site.internal_ranges.is_empty() {
+      "127.0.0.0/8 ::1/128".to_string()
+    } else {
+      site.internal_ranges.join(" ")
+    };
+    let paths = expand_guard_paths(&site.internal_paths);
+    writeln!(
+      out,
+      "\t@wharf_internal_paths {{\n\t\tpath {}\n\t\tnot {ip_matcher} {ranges}\n\t}}\n\trespond @wharf_internal_paths 403",
+      paths.join(" ")
+    )
+    .unwrap();
+  }
+  if !site.deny_paths.is_empty() {
+    let paths = expand_guard_paths(&site.deny_paths);
+    let status = site.deny_status.unwrap_or(404);
+    writeln!(
+      out,
+      "\t@wharf_deny_path path {}\n\trespond @wharf_deny_path {status}",
+      paths.join(" ")
+    )
+    .unwrap();
+  }
+  if !site.allow_methods.is_empty() {
+    let methods = site.allow_methods.join(" ");
+    let allow_header = site.allow_methods.join(", ");
+    if site.gate.is_some() {
+      writeln!(
+        out,
+        "\t@wharf_disallow_method {{\n\t\tnot method {methods}\n\t\tnot path /_wharf/*\n\t}}"
+      )
+      .unwrap();
+    } else {
+      writeln!(out, "\t@wharf_disallow_method not method {methods}")
+        .unwrap();
+    }
+    writeln!(
+      out,
+      "\theader @wharf_disallow_method Allow \"{allow_header}\"\n\trespond @wharf_disallow_method 405"
+    )
+    .unwrap();
+  }
+  if !site.allow_referers.is_empty() {
+    let regex = allowed_referer_regex(site);
+    out.push_str("\t@wharf_bad_referer {\n");
+    if site.gate.is_some() {
+      out.push_str("\t\tnot path /_wharf/*\n");
+    }
+    writeln!(
+      out,
+      "\t\theader_regexp Referer \".+\"\n\t\tnot header_regexp Referer `{regex}`\n\t}}\n\trespond @wharf_bad_referer 403"
+    )
+    .unwrap();
+  }
+}
+
+pub(super) fn render_response_headers(
+  out: &mut String,
+  spec: &GatewaySpec,
+  site: &Site,
+) {
+  if site.security_headers {
+    out.push_str("\theader {\n");
+    if spec.tls != GatewayTls::Off {
+      out.push_str(
+        "\t\tStrict-Transport-Security \"max-age=31536000\"\n",
+      );
+    }
+    out.push_str("\t\tX-Frame-Options \"SAMEORIGIN\"\n");
+    out.push_str("\t\tX-Content-Type-Options \"nosniff\"\n");
+    out.push_str(
+      "\t\tReferrer-Policy \"strict-origin-when-cross-origin\"\n",
+    );
+    out.push_str("\t}\n");
+  }
+  if site.noindex {
+    out.push_str("\theader X-Robots-Tag \"noindex, nofollow\"\n");
+  }
+  if !site.headers.response_set.is_empty()
+    || !site.headers.response_remove.is_empty()
+  {
+    out.push_str("\theader {\n");
+    for (name, value) in &site.headers.response_set {
+      writeln!(out, "\t\t{name} {}", caddy_quote(value)).unwrap();
+    }
+    for name in &site.headers.response_remove {
+      writeln!(out, "\t\t-{name}").unwrap();
+    }
+    out.push_str("\t}\n");
+  }
+}
+
+fn path_specificity_key(
+  path: &str,
+) -> (bool, std::cmp::Reverse<usize>, &str) {
+  (
+    path.ends_with("/*"),
+    std::cmp::Reverse(path.strip_suffix("/*").unwrap_or(path).len()),
+    path,
+  )
+}
+
+fn uses_handle_paths(site: &Site) -> bool {
+  site.default_path.is_some()
+    || !site.path_redirects.is_empty()
+    || site
+      .paths
+      .iter()
+      .any(|p| p.strip_prefix || p.rewrite.is_some())
+}
+
+fn render_reverse_proxy_body(
+  out: &mut String,
+  site: &Site,
+  indent: &str,
+) {
+  writeln!(out, "{indent}import wharf_upstream").unwrap();
+  for (name, value) in &site.headers.request_set {
+    writeln!(out, "{indent}header_up {name} {}", caddy_quote(value))
+      .unwrap();
+  }
+  for name in &site.headers.request_remove {
+    writeln!(out, "{indent}header_up -{name}").unwrap();
+  }
+  if site.error_page_404.is_some() {
+    let snippet = err404_snippet_name(&site.hostname);
+    writeln!(
+      out,
+      "{indent}@wharf_404 status 404\n{indent}handle_response @wharf_404 {{\n{indent}\timport {snippet}\n{indent}}}"
+    )
+    .unwrap();
+  }
+}
+
+pub(super) fn render_paths_and_upstreams(
+  out: &mut String,
+  site: &Site,
+) {
+  if let Some(target) = &site.default_path {
+    writeln!(out, "\thandle / {{\n\t\tredir * {target} 302\n\t}}")
+      .unwrap();
+  }
+  if !site.path_redirects.is_empty() {
+    let mut redirects: Vec<_> = site.path_redirects.iter().collect();
+    redirects.sort_by_key(|r| path_specificity_key(&r.from));
+    for rule in redirects {
+      let code = rule.status.unwrap_or(301);
+      if let Some(prefix) = rule.to.strip_suffix("/*") {
+        let strip =
+          rule.from.strip_suffix("/*").unwrap_or(&rule.from);
+        writeln!(
+          out,
+          "\thandle {} {{\n\t\troute {{\n\t\t\turi strip_prefix {strip}\n\t\t\tredir * {prefix}{{uri}} {code}\n\t\t}}\n\t}}",
+          rule.from
+        )
+        .unwrap();
+      } else {
+        writeln!(
+          out,
+          "\thandle {} {{\n\t\tredir * {} {code}\n\t}}",
+          rule.from, rule.to
+        )
+        .unwrap();
+      }
+    }
+  }
+  if uses_handle_paths(site) {
+    let mut paths: Vec<&SitePath> = site.paths.iter().collect();
+    paths.sort_by_key(|p| path_specificity_key(&p.path));
+    for p in paths {
+      if p.strip_prefix {
+        let strip = p.path.strip_suffix("/*").unwrap_or(&p.path);
+        writeln!(
+          out,
+          "\thandle {} {{\n\t\turi strip_prefix {strip}\n\t\treverse_proxy {} {{",
+          p.path, p.upstream
+        )
+        .unwrap();
+        render_reverse_proxy_body(out, site, "\t\t\t");
+        out.push_str("\t\t}\n\t}\n");
+      } else if let Some(rewrite) = &p.rewrite {
+        writeln!(out, "\thandle {} {{", p.path).unwrap();
+        if let (Some(from_prefix), Some(to_prefix)) =
+          (p.path.strip_suffix('*'), rewrite.strip_suffix('*'))
+        {
+          writeln!(
+            out,
+            "\t\turi replace {from_prefix} {to_prefix} 1"
+          )
+          .unwrap();
+        } else {
+          writeln!(out, "\t\trewrite * {rewrite}").unwrap();
+        }
+        writeln!(out, "\t\treverse_proxy {} {{", p.upstream).unwrap();
+        render_reverse_proxy_body(out, site, "\t\t\t");
+        out.push_str("\t\t}\n\t}\n");
+      } else {
+        writeln!(
+          out,
+          "\thandle {} {{\n\t\treverse_proxy {} {{",
+          p.path, p.upstream
+        )
+        .unwrap();
+        render_reverse_proxy_body(out, site, "\t\t\t");
+        out.push_str("\t\t}\n\t}\n");
+      }
+    }
+  } else {
+    // 存量无路径增强时保持原有裸 reverse_proxy 渲染，确保升级零漂移。
+    for p in &site.paths {
+      writeln!(out, "\treverse_proxy {} {} {{", p.path, p.upstream)
+        .unwrap();
+      render_reverse_proxy_body(out, site, "\t\t");
+      out.push_str("\t}\n");
+    }
+  }
+  writeln!(out, "\treverse_proxy {} {{", site.upstream).unwrap();
+  render_reverse_proxy_body(out, site, "\t\t");
+  out.push_str("\t}\n}\n");
+}
+
+#[cfg(test)]
+#[path = "route_rules_tests.rs"]
+mod tests;

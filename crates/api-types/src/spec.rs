@@ -1189,7 +1189,7 @@ impl GatewayTls {
 }
 
 #[derive(
-  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct RouteSpec {
   /// 例如 `blog.example.com`。
@@ -1255,6 +1255,129 @@ pub struct RouteSpec {
   /// 临时分享：到这个时间（毫秒时间戳）以后，网关直接断开这个域名的请求；路由和 DNS 记录留着，等人删除。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<i64>,
+  /// 整域名跳转状态码：301（默认）、302、307、308。仅配合 `redirect` 使用。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub redirect_status: Option<u16>,
+  /// 访问根路径 `/` 时自动 302 跳转到的默认入口路径，例如 `/ui/`。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub default_path: Option<String>,
+  /// 子路径跳转规则。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub path_redirects: Vec<PathRedirect>,
+  /// 显式屏蔽的路径（返回 404 或 `deny_status`，不转给上游）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub deny_paths: Vec<String>,
+  /// 屏蔽路径返回的状态码：404（默认）或 403。仅配合 `deny_paths` 使用。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub deny_status: Option<u16>,
+  /// 上下游请求/响应头改写。只支持 caddy 网关。
+  #[serde(
+    default,
+    skip_serializing_if = "RouteHeadersSpec::is_empty"
+  )]
+  pub headers: RouteHeadersSpec,
+  /// 静态来源 IP / CIDR 白名单（非空时仅放行匹配来源，其余返回 403）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allow_ips: Vec<String>,
+  /// 仅允许内网/组网来源访问的路径（外部访问返回 403）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub internal_paths: Vec<String>,
+  /// 允许的 HTTP 方法白名单（非空时其余返回 405；只读即 `GET`/`HEAD`/`OPTIONS`）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allow_methods: Vec<String>,
+  /// 防盗链 Referer 域名白名单（允许本站、白名单域名与空 Referer，其余返回 403）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allow_referers: Vec<String>,
+  /// 一键添加常用安全响应头（HTTPS 下加 HSTS，通用加 X-Frame-Options/nosniff/Referrer-Policy）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub security_headers: bool,
+  /// 禁止搜索引擎收录（返回 `X-Robots-Tag: noindex, nofollow`）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub noindex: bool,
+  /// 按域名的 502/503/504 错误页 HTML（覆盖网关错误页）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error_page: Option<String>,
+  /// 按域名的 404 错误页 HTML（覆盖上游 404 响应）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error_page_404: Option<String>,
+  /// 临时停用：保留路由配置和 DNS 解析，入口不再转发流量（返回 503 停用页）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub disabled: bool,
+}
+
+impl RouteSpec {
+  /// 是否启用了 24-1 新增的 Caddy 专属路由规则（不含同时支持隧道的 `disabled`）。
+  pub fn has_caddy_route_rules(&self) -> bool {
+    self.redirect_status.is_some()
+      || self.default_path.is_some()
+      || !self.path_redirects.is_empty()
+      || !self.deny_paths.is_empty()
+      || self.deny_status.is_some()
+      || !self.headers.is_empty()
+      || !self.allow_ips.is_empty()
+      || !self.internal_paths.is_empty()
+      || !self.allow_methods.is_empty()
+      || !self.allow_referers.is_empty()
+      || self.security_headers
+      || self.noindex
+      || self.error_page.is_some()
+      || self.error_page_404.is_some()
+      || self
+        .paths
+        .iter()
+        .any(|p| p.strip_prefix || p.rewrite.is_some())
+  }
+
+  /// 是否处于网关层只读模式（仅放行 `GET`/`HEAD`/`OPTIONS`）。
+  pub fn is_read_only(&self) -> bool {
+    self.allow_methods.len() == 3
+      && self
+        .allow_methods
+        .iter()
+        .all(|m| matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS"))
+  }
+}
+
+/// 子路径跳转规则。只支持 caddy 网关。
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct PathRedirect {
+  /// 匹配路径，例如 `/.well-known/caldav` 或 `/old/*`。
+  pub from: String,
+  /// 跳转目标：站内绝对路径（如 `/remote.php/dav`）或 `http(s)://...`；以 `/*` 结尾时保留后缀路径和参数。
+  pub to: String,
+  /// HTTP 状态码：301（默认）、302、307、308。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+}
+
+/// 路由级请求/响应头改写。只支持 caddy 网关。
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RouteHeadersSpec {
+  /// 发往上游前设置或覆盖的请求头（Caddy `header_up`）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub request_set: BTreeMap<String, String>,
+  /// 发往上游前删除的请求头（Caddy `header_up -Name`）。
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  pub request_remove: BTreeSet<String>,
+  /// 返回客户端前设置或覆盖的响应头（Caddy `header`）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub response_set: BTreeMap<String, String>,
+  /// 返回客户端前删除的响应头（Caddy `header -Name`）。
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  pub response_remove: BTreeSet<String>,
+}
+
+impl RouteHeadersSpec {
+  pub fn is_empty(&self) -> bool {
+    self.request_set.is_empty()
+      && self.request_remove.is_empty()
+      && self.response_set.is_empty()
+      && self.response_remove.is_empty()
+  }
 }
 
 #[derive(
@@ -1335,7 +1458,7 @@ impl LinkMode {
 
 /// 路由里的一条路径转发。`service` 和 `upstream` 二选一。
 #[derive(
-  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct PathRoute {
   /// Caddy 的路径匹配：`/ws` 只匹配这个路径，`/api/*` 匹配前缀。
@@ -1349,6 +1472,12 @@ pub struct PathRoute {
   /// 不归 Wharf 管的上游，例如网关所在机器上的 `127.0.0.1:17891`。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub upstream: Option<String>,
+  /// 转发前剥离匹配的路径前缀（Caddy `handle_path`）。与 `rewrite` 互斥，只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub strip_prefix: bool,
+  /// 路径重写目标：前缀路径 `/v1/*` 配 `/openai/v1/*` 做前缀替换，不带 `/*` 时重写为固定路径。与 `strip_prefix` 互斥。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rewrite: Option<String>,
 }
 
 /// 边缘应用的种类。

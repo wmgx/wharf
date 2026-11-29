@@ -1123,6 +1123,14 @@ pub fn compact_status(status: &mut Status) {
     if let Some(caddy) = view.spec.caddy.take() {
       view.omitted.insert("spec.caddy".into(), caddy.len());
     }
+    if let Some(page) = view.spec.error_page.take() {
+      view.omitted.insert("spec.error_page".into(), page.len());
+    }
+    if let Some(page) = view.spec.error_page_404.take() {
+      view
+        .omitted
+        .insert("spec.error_page_404".into(), page.len());
+    }
     if let Some(script) = view
       .spec
       .sso
@@ -1185,5 +1193,33 @@ mod tests {
     assert_eq!(view.omitted["spec.files[/etc/app.conf]"], 4);
     assert_eq!(view.spec.files[0].content, "");
     assert_eq!(view.status.unwrap().summary, "运行中");
+  }
+
+  #[test]
+  fn compact_status_omits_route_error_pages() {
+    let mut status: Status =
+      serde_json::from_value(serde_json::json!({
+        "servers": [],
+        "services": [],
+        "gateways": [],
+        "routes": [{
+          "id": "r1",
+          "spec": {
+            "hostname": "a.example.test",
+            "service": "app",
+            "error_page": "<p>502</p>",
+            "error_page_404": "<p>404</p>"
+          },
+          "url": "https://a.example.test",
+          "version": 1
+        }]
+      }))
+      .unwrap();
+    compact_status(&mut status);
+    let route = &status.routes[0];
+    assert!(route.spec.error_page.is_none());
+    assert!(route.spec.error_page_404.is_none());
+    assert_eq!(route.omitted["spec.error_page"], 10);
+    assert_eq!(route.omitted["spec.error_page_404"], 10);
   }
 }

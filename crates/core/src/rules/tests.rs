@@ -1645,3 +1645,66 @@ async fn retention_validation_and_backup_spike_rule_fires_under_op_silence()
     assert_eq!(firing_since("backup_spike", "web").is_some(), firing);
   }
 }
+
+#[tokio::test]
+async fn disabled_route_suppresses_alerts() {
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "web").await;
+  let mut before = state
+    .db
+    .call(|c| World::from_rows(db::all_resources(c)?))
+    .await
+    .unwrap();
+  before.routes.insert(
+    "app.example.test".into(),
+    crate::world::RouteRow {
+      id: "r1".into(),
+      spec: serde_json::from_value(json!({
+        "hostname": "app.example.test",
+        "service": "web"
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  assert!(!lifecycle::stopped_route(
+    &before,
+    &before.routes["app.example.test"].spec
+  ));
+  let mut after = before.clone();
+  after
+    .routes
+    .get_mut("app.example.test")
+    .unwrap()
+    .spec
+    .disabled = true;
+  assert!(lifecycle::stopped_route(
+    &after,
+    &after.routes["app.example.test"].spec
+  ));
+
+  observe_at(&state, 10, "cert.days", "app.example.test", 2.0, "")
+    .await;
+  assert!(
+    firing_since("cert_expiring", "app.example.test").is_some()
+  );
+  let changes = lifecycle::Changes::between(&before, &after);
+  state
+    .db
+    .call(move |c| {
+      let tx = c.transaction().map_err(db::sql_err)?;
+      changes.clear_storage(&tx)?;
+      tx.commit().map_err(db::sql_err)?;
+      changes.clear_after_commit();
+      Ok(())
+    })
+    .await
+    .unwrap();
+  reset_memory();
+  ensure_loaded(&state).await;
+  assert!(
+    firing_since("cert_expiring", "app.example.test").is_none()
+  );
+}

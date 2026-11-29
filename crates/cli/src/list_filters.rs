@@ -62,6 +62,8 @@ pub struct RouteFilters {
   internal: bool,
   #[arg(long)]
   unprotected: bool,
+  #[arg(long)]
+  disabled: bool,
 }
 
 impl RouteFilters {
@@ -74,6 +76,7 @@ impl RouteFilters {
         ("public", self.public.then_some("true")),
         ("internal", self.internal.then_some("true")),
         ("unprotected", self.unprotected.then_some("true")),
+        ("disabled", self.disabled.then_some("true")),
       ],
     )
   }

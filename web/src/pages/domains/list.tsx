@@ -53,6 +53,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
     </Link> : <span className="block font-mono text-xs text-muted-foreground md:max-w-40 md:truncate">
       {route?.spec.redirect ? `→ ${route.spec.redirect}` : route?.spec.upstream}
     </span>;
+    const disabled = route?.spec.disabled && <Badge variant="secondary">已停用</Badge>;
     const backup = route?.on_backup && <Badge variant="destructive">正走备用</Badge>;
     if (mobile) return <div key={key} className="min-w-0 cursor-pointer" {...link}>
       <Panel className="grid gap-1.5 p-3">
@@ -62,7 +63,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
           </div>
           {operations}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">{checks}{backup}</div>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">{checks}{disabled}{backup}</div>
         <div className="flex min-w-0 items-baseline gap-2 text-sm">
           <span className="shrink-0 text-xs text-muted-foreground">指向</span>
           <div className="min-w-0 wrap-anywhere">{target}</div>
@@ -74,7 +75,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
       <TableCell className="font-mono text-xs">
         <OpenLink value={hostname} />
         {route?.spec.expires_at != null && <div className={`font-sans text-xs ${route.spec.expires_at <= Date.now() ? "text-warning" : "text-muted-foreground"}`}>{route.spec.expires_at <= Date.now() ? "已失效" : `临时分享，${new Date(route.spec.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })} 到期`}</div>}
-        {backup}
+        {(disabled || backup) && <div className="mt-1 flex flex-wrap gap-1">{disabled}{backup}</div>}
         {note}
       </TableCell>
       <TableCell>{checks}</TableCell>

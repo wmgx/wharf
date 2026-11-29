@@ -296,6 +296,8 @@ fn read_when_no_args(command: &str) -> bool {
       | "route sso"
       | "route caddy"
       | "route guard"
+      | "route headers"
+      | "route error-page"
       | "route add"
       | "alert set"
       | "alert options"

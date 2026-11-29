@@ -1669,6 +1669,7 @@ pub fn compact_plan(plan: &mut Plan) {
               | "compose"
               | "dockerfile_content"
               | "error_page"
+              | "error_page_404"
               | "caddy"
           ) =>
       {
@@ -4108,6 +4109,22 @@ fn gateway_items(
         && !hub.supports_safe_rollback(server)
       {
         let warning = crate::apply::safe_rollback_warning(server);
+        if !b.warnings.contains(&warning) {
+          b.warnings.push(warning);
+        }
+      }
+      if gw.spec.kind == GatewayKind::Caddy
+        && online
+        && !hub.supports_safe_gateway(server)
+        && desired.routes.values().any(|route| {
+          desired.route_gateways(&route.spec).contains(&name.as_str())
+            && (route.spec.has_caddy_route_rules()
+              || route.spec.disabled)
+        })
+      {
+        let warning = format!(
+          "服务器 {server} 的 agent 版本旧，不支持下发前网关配置预检与自动回滚，建议先执行 wharf server upgrade {server}"
+        );
         if !b.warnings.contains(&warning) {
           b.warnings.push(warning);
         }
@@ -9055,6 +9072,78 @@ mod tests {
     assert_eq!(b.items[0].impacts, vec![Impact::Public]);
     assert_eq!(b.items[0].reason, "去掉门禁后这个域名对公网开放");
   }
+
+  #[test]
+  fn legacy_agent_warns_on_24_1_route_rules() {
+    let mut current = world();
+    current.gateways.insert(
+      "edge".into(),
+      GatewayRow {
+        spec: serde_json::from_value(json!({
+          "kind": "caddy",
+          "server": "s1",
+          "default": true
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let snap = Snapshot {
+      world: current.clone(),
+      ..Default::default()
+    };
+    let net = Net::default();
+    let legacy = crate::hub::Hub::default();
+    legacy.mock_agent("s1", false, |_| panic!("计划不可下发操作"));
+    let modern = crate::hub::Hub::default();
+    modern
+      .mock_safe_gateway_agent("s1", |_| panic!("计划不可下发操作"));
+
+    let run = |spec: serde_json::Value, hub: &crate::hub::Hub| {
+      let mut desired = current.clone();
+      desired.routes.insert(
+        "app.example.test".into(),
+        RouteRow {
+          id: "r1".into(),
+          spec: serde_json::from_value(spec).unwrap(),
+          version: 1,
+        },
+      );
+      let mut b = Builder::default();
+      gateway_items(
+        &mut b,
+        &snap,
+        (&current, &net),
+        (&desired, &net),
+        &StatusMap::new(),
+        hub,
+      )
+      .unwrap();
+      b.warnings
+    };
+
+    // 存量普通路由不触发 24-1 升级提醒
+    let w = run(
+      json!({"hostname": "app.example.test", "service": "app"}),
+      &legacy,
+    );
+    assert!(!w.iter().any(|msg| msg.contains("预检与自动回滚")));
+
+    // 开启 24-1 路由规则或临时停用时，旧 agent 触发明确升级提醒
+    for spec in [
+      json!({"hostname": "app.example.test", "service": "app", "security_headers": true}),
+      json!({"hostname": "app.example.test", "service": "app", "disabled": true}),
+    ] {
+      let w = run(spec.clone(), &legacy);
+      assert!(
+        w.iter().any(|msg| msg.contains("wharf server upgrade s1"))
+      );
+      let w_new = run(spec, &modern);
+      assert!(
+        !w_new.iter().any(|msg| msg.contains("预检与自动回滚"))
+      );
+    }
+  }
 }
 
 #[test]
@@ -9064,7 +9153,7 @@ fn status_and_plan_brief_mode() {
     "plan_id": "fixture", "status": "pending", "created_at": now, "expires_at": now,
     "base_versions": {}, "items": [
       {"id":1, "address":"route/a.test", "layer":"config", "action":"create", "reason":"fixture",
-       "after":{"config":"a.test {}", "sites":["a.test"]}},
+       "after":{"config":"a.test {}", "sites":["a.test"], "error_page":"<p>502</p>", "error_page_404":"<p>404</p>"}},
       {"id":2, "address":"service/app", "layer":"config", "action":"update", "reason":"fixture",
        "before":{"port":80}, "after":{"port":81}, "changes":[{"path":"port","before":80,"after":81}]}
     ]
@@ -9073,6 +9162,8 @@ fn status_and_plan_brief_mode() {
   let created = plan.items[0].after.as_ref().unwrap();
   assert_eq!(created["sites"], json!(["a.test"]));
   assert_eq!(created["config"], "<omitted 9 bytes>");
+  assert_eq!(created["error_page"], "<omitted 10 bytes>");
+  assert_eq!(created["error_page_404"], "<omitted 10 bytes>");
   assert!(plan.items[1].after.is_none());
   assert_eq!(plan.items[1].changes.len(), 1);
 }
