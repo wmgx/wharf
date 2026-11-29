@@ -247,7 +247,8 @@ esac
       &Ctx::detached(),
     )
     .await
-    .unwrap_err();
+    .err()
+    .unwrap();
     assert_eq!(err.code, ErrorCode::AgentFailed);
     let log = fs::read_to_string(dir.path().join("log")).unwrap();
     assert!(log.contains("--name wharf-helper-core-probe-"));
