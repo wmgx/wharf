@@ -35,6 +35,7 @@ mod external;
 mod files;
 mod fleet;
 mod gh;
+mod knowledge;
 mod lint_cmd;
 mod list_filters;
 mod log_options;
@@ -221,6 +222,9 @@ pub enum Command {
   Brief(brief::BriefArgs),
   /// 查看或修改集群级全局备忘（不传正文时查看；加 --append 追加，加 --file - 从标准输入读取）。
   Note(note::GlobalNoteArgs),
+  /// 知识层记录：事故记录、决策记录、会话交接与错误提示积累。
+  #[command(subcommand)]
+  Kb(knowledge::KbCmd),
   /// 全局资源或镜像排行。server usage 看单台用量均值，server disk 看目录和卷，server host 看整机概况。
   Top(top::TopArgs),
   /// 周期指标和告警摘要报告（默认对比近 7 天与上一个 7 天）。

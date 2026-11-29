@@ -223,6 +223,24 @@ fn print_brief(v: &BriefView) {
     }
   }
 
+  if !v.handoffs.is_empty() {
+    println!("未关闭交接：");
+    for h in &v.handoffs {
+      let target = h
+        .target
+        .as_deref()
+        .map(|t| format!(" [{t}]"))
+        .unwrap_or_default();
+      println!("  {}{target}  {}", h.id, h.summary);
+      if !h.remaining.is_empty() {
+        println!("    待处理：{}", h.remaining);
+      }
+      if !h.caveats.is_empty() {
+        println!("    注意点：{}", h.caveats);
+      }
+    }
+  }
+
   if v.global_note.is_some() || v.has_sealed_global_note {
     println!("全局备忘：");
     if let Some(note) = &v.global_note {

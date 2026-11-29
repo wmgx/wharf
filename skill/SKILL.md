@@ -17,7 +17,7 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 6. `direct` 写操作会直接执行，即使省略 `--apply`。先用同组的 `show`、`list`、`get` 或明确说明为只读的 `--dry-run` 核对对象与影响，再取得授权。遇到带标志才写入的命令，先用 `wharf schema <命令路径>` 核对参数说明。改动可加 `--reason '<原因>'`，计划可加 `--note '<备注>'`。
 7. 宿主机执行、清理、基线调整、升级等操作先说明影响并取得授权。宿主机操作还需要令牌有 `host` 权限且服务器打开相应能力。
 8. `--port`、`--path` 替换整个列表。单独增删用 `--add-port` / `--rm-port` 或 `--add-path` / `--rm-path`。
-9. 计划结果里的 `notes` 会自动带出涉及服务、路由和服务器的公开备注，修改前先核对。排查后有跨服务经验或维护约定，用 `wharf note --append '<结论>'` 记入全局备忘。
+9. 计划结果里的 `notes` 会自动带出涉及服务、路由、网关和服务器的公开备注及生效决策，修改前先核对。排查完故障记 `wharf kb incident add`，关键取舍记 `wharf kb decision add`，排障解法沉淀到 `wharf kb hint add`，结束会话写 `wharf kb handoff add`；跨服务通用约定用 `wharf note --append` 记入全局备忘。
 
 退出码：`0` 成功，`1` 出错，`2` 需确认，`3` 计划过期（重新 plan），`4` 部分失败。
 `server exec` 和 `service exec` 会立即运行远端命令，并透传远端退出码，包括 JSON 模式。排障先用 `wharf server host-units s1 --json` 或 `wharf service show app --json` 确认目标和状态。
@@ -33,7 +33,7 @@ wharf note --json
 wharf ops whoami --json
 ```
 
-会话开局优先用 `wharf brief --json` 一次拿到控制面状态、服务器、需关注服务、待处理事项、最近执行和全局备忘。全局备忘用 `wharf note` 查看或 `--append` 追加。
+会话开局优先用 `wharf brief --json` 一次拿到控制面状态、服务器、需关注服务、待处理事项、最近执行、未关闭交接和全局备忘。全局备忘用 `wharf note` 查看或 `--append` 追加；事故/决策/交接/错误提示查 `wharf commands kb`。
 
 ## 查服务和服务器
 

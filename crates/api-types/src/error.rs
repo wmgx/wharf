@@ -62,6 +62,36 @@ impl ErrorCode {
     }
   }
 
+  /// 支持 PascalCase（如 `AgentFailed`）与 snake_case（如 `agent_failed`），大小写不敏感。
+  pub fn parse(raw: &str) -> Option<Self> {
+    let key: String = raw
+      .trim()
+      .chars()
+      .filter(|c| *c != '_' && *c != '-')
+      .map(|c| c.to_ascii_lowercase())
+      .collect();
+    Some(match key.as_str() {
+      "invalidinput" => Self::InvalidInput,
+      "notfound" => Self::NotFound,
+      "alreadyexists" => Self::AlreadyExists,
+      "conflict" => Self::Conflict,
+      "unauthorized" => Self::Unauthorized,
+      "forbidden" => Self::Forbidden,
+      "passwordrequired" => Self::PasswordRequired,
+      "planstale" => Self::PlanStale,
+      "confirmrequired" => Self::ConfirmRequired,
+      "busy" => Self::Busy,
+      "agentoffline" => Self::AgentOffline,
+      "agentfailed" => Self::AgentFailed,
+      "timeout" => Self::Timeout,
+      "cancelled" | "canceled" => Self::Cancelled,
+      "provider" => Self::Provider,
+      "notimplemented" => Self::NotImplemented,
+      "internal" => Self::Internal,
+      _ => return None,
+    })
+  }
+
   /// API 返回时使用的 HTTP 状态码。
   pub fn http_status(self) -> u16 {
     match self {

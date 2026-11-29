@@ -109,6 +109,7 @@ pub(crate) fn collect_plan_notes(
   }
   let mut services = BTreeSet::new();
   let mut routes = BTreeSet::new();
+  let mut gateways = BTreeSet::new();
   let mut servers = BTreeSet::new();
 
   let add_service =
@@ -130,6 +131,7 @@ pub(crate) fn collect_plan_notes(
     } else if let Some(host) = item.address.strip_prefix("route/") {
       routes.insert(host.to_string());
     } else if let Some(gw) = item.address.strip_prefix("gateway/") {
+      gateways.insert(gw.to_string());
       if let Some(row) = snap.world.gateways.get(gw) {
         servers.insert(row.spec.server.clone());
       }
@@ -178,35 +180,83 @@ pub(crate) fn collect_plan_notes(
   }
 
   let mut collected = Vec::new();
-  let mut push = |address: String, raw: Option<&String>| {
-    let Some(raw) = raw else { return };
-    let (plain, _) = wharf_api_types::split_note(raw);
-    let plain = plain.trim();
-    if plain.is_empty() {
-      return;
+  let mut push = |address: String,
+                  raw: Option<&String>,
+                  decisions: Option<&Vec<String>>| {
+    let mut parts = Vec::new();
+    if let Some(raw) = raw {
+      let (plain, _) = wharf_api_types::split_note(raw);
+      let plain = plain.trim();
+      if !plain.is_empty() {
+        parts.push(crate::log_redact::redact_text(plain));
+      }
     }
-    let clean = crate::log_redact::redact_text(plain);
-    collected.push(PlanNote {
-      address,
-      note: clean,
-    });
+    if let Some(decisions) = decisions {
+      for line in decisions {
+        let clean = crate::log_redact::redact_text(line.trim());
+        if !clean.is_empty() {
+          parts.push(clean);
+        }
+      }
+    }
+    if !parts.is_empty() {
+      collected.push(PlanNote {
+        address,
+        note: parts.join("\n"),
+      });
+    }
   };
 
   for name in &services {
-    // 仅查存在于当前世界的服务，避免已删服务的残留备注污染新建计划。
-    if snap.world.services.contains_key(name) {
-      push(format!("service/{name}"), snap.notes.get(name));
-    }
+    let address = format!("service/{name}");
+    // 仅查存在于当前世界的服务备注，避免已删服务的残留备注污染新建计划。
+    let raw = snap
+      .world
+      .services
+      .contains_key(name)
+      .then(|| snap.notes.get(name))
+      .flatten();
+    let decisions = (snap.world.services.contains_key(name)
+      || desired.services.contains_key(name))
+    .then(|| snap.decisions.get(&address))
+    .flatten();
+    push(address, raw, decisions);
   }
   for host in &routes {
-    if snap.world.routes.contains_key(host) {
-      push(format!("route/{host}"), snap.route_notes.get(host));
-    }
+    let address = format!("route/{host}");
+    let raw = snap
+      .world
+      .routes
+      .contains_key(host)
+      .then(|| snap.route_notes.get(host))
+      .flatten();
+    let decisions = (snap.world.routes.contains_key(host)
+      || desired.routes.contains_key(host))
+    .then(|| snap.decisions.get(&address))
+    .flatten();
+    push(address, raw, decisions);
+  }
+  for gw in &gateways {
+    let address = format!("gateway/{gw}");
+    let decisions = (snap.world.gateways.contains_key(gw)
+      || desired.gateways.contains_key(gw))
+    .then(|| snap.decisions.get(&address))
+    .flatten();
+    push(address, None, decisions);
   }
   for srv in &servers {
-    if snap.world.servers.contains_key(srv) {
-      push(format!("server/{srv}"), snap.server_notes.get(srv));
-    }
+    let address = format!("server/{srv}");
+    let raw = snap
+      .world
+      .servers
+      .contains_key(srv)
+      .then(|| snap.server_notes.get(srv))
+      .flatten();
+    let decisions = (snap.world.servers.contains_key(srv)
+      || desired.servers.contains_key(srv))
+    .then(|| snap.decisions.get(&address))
+    .flatten();
+    push(address, raw, decisions);
   }
 
   if collected.len() > MAX_PLAN_NOTES {
@@ -273,11 +323,18 @@ pub async fn show(
   let status =
     crate::views::status(&s, auth.services.as_ref()).await?;
   let scoped = auth.services.is_some();
-  let (agent_metrics, global_raw, global_updated_at) = if scoped {
-    (BTreeMap::new(), None, None)
-  } else {
-    s.db
-      .call(|c| {
+  let scope_services = auth.services.clone();
+  let visible_routes: BTreeSet<String> = status
+    .routes
+    .iter()
+    .map(|route| route.spec.hostname.clone())
+    .collect();
+  let (agent_metrics, global_raw, global_updated_at, handoffs) = s
+    .db
+    .call(move |c| {
+      let (metrics, raw, updated) = if scoped {
+        (BTreeMap::new(), None, None)
+      } else {
         let mut metrics = BTreeMap::new();
         for agent in db::agents(c)? {
           if let Some(m) =
@@ -294,10 +351,17 @@ pub async fn show(
           }
         }
         let (raw, updated) = notes::load_global_note(c)?;
-        Ok((metrics, raw, updated))
-      })
-      .await?
-  };
+        (metrics, raw, updated)
+      };
+      let handoffs = crate::knowledge::handoffs::list_open_for_brief(
+        c,
+        scope_services.as_ref(),
+        &visible_routes,
+        5,
+      )?;
+      Ok((metrics, raw, updated, handoffs))
+    })
+    .await?;
 
   let runs =
     crate::apply::list_runs(&s, &auth, runs_limit, None).await?;
@@ -496,6 +560,7 @@ pub async fn show(
     global_note_truncated,
     has_sealed_global_note,
     global_note_updated_at,
+    handoffs,
   }))
 }
 

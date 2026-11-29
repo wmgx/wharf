@@ -26,6 +26,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("status", schema_for!(view::Status)),
     ("brief", schema_for!(knowledge::BriefView)),
     ("global_note", schema_for!(knowledge::GlobalNoteView)),
+    ("kb_incident", schema_for!(knowledge::IncidentView)),
+    ("kb_decision", schema_for!(knowledge::DecisionView)),
+    ("kb_handoff", schema_for!(knowledge::HandoffView)),
+    ("kb_error_hint", schema_for!(knowledge::ErrorHintView)),
     ("file_entry", schema_for!(wharf_api_types::agent::FileEntry)),
     (
       "file_tail",
@@ -323,6 +327,10 @@ fn command_output_schema(
         | "wharf secret unused"
         | "wharf inspect audit"
         | "wharf inspect top"
+        | "wharf kb incident list"
+        | "wharf kb decision list"
+        | "wharf kb handoff list"
+        | "wharf kb hint list"
     )
   ) {
     return schema;
@@ -433,11 +441,21 @@ mod tests {
     assert!(all.contains_key("brief"));
     assert!(all.contains_key("global_note"));
     assert!(all.contains_key("plan_note"));
+    assert!(all.contains_key("kb_incident"));
+    assert!(all.contains_key("kb_decision"));
+    assert!(all.contains_key("kb_handoff"));
+    assert!(all.contains_key("kb_error_hint"));
     let plan_schema = serde_json::to_value(&all["plan"]).unwrap();
     assert!(
       super::paths(&plan_schema)
         .iter()
         .any(|row| row["path"] == "notes[].address")
+    );
+    let brief_schema = serde_json::to_value(&all["brief"]).unwrap();
+    assert!(
+      super::paths(&brief_schema)
+        .iter()
+        .any(|row| row["path"] == "handoffs[].summary")
     );
   }
 

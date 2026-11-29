@@ -515,3 +515,238 @@ async fn brief_and_global_note_read_only_when_frozen() {
     .unwrap();
   assert_eq!(put_resp.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn plan_attaches_active_decisions_and_keeps_zero_drift() {
+  use wharf_api_types::knowledge::{
+    CreateDecisionRequest, DecisionStatus, UpdateDecisionRequest,
+  };
+
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      db::apply_write(
+        c,
+        &db::Write::Upsert {
+          kind: "server".into(),
+          name: "s1".into(),
+          spec: json!({}),
+          meta: json!({}),
+        },
+      )?;
+      db::apply_write(
+        c,
+        &db::Write::Upsert {
+          kind: "service".into(),
+          name: "blog".into(),
+          spec: json!({"server":"s1","source":{"image":"nginx:1"}}),
+          meta: json!({}),
+        },
+      )
+    })
+    .await
+    .unwrap();
+  let before = crate::snapshot::load_inner(&state.db).await.unwrap();
+  let before_hash = crate::snapshot::service_hash(
+    &before.world,
+    &before.net(&before.world),
+    "blog",
+    &before.render_values(&before.world, "blog"),
+    None,
+  )
+  .unwrap();
+
+  let Json(active_dec) = crate::knowledge::decisions::create(
+    State(state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Json(CreateDecisionRequest {
+      target: Some("service/blog".into()),
+      title: "坚持单实例".into(),
+      reason: "SQLite 不支持多容器写锁".into(),
+      alternatives: String::new(),
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  let Json(old_dec) = crate::knowledge::decisions::create(
+    State(state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Json(CreateDecisionRequest {
+      target: Some("service/blog".into()),
+      title: "历史过期方案".into(),
+      reason: "已废弃".into(),
+      alternatives: String::new(),
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  crate::knowledge::decisions::update(
+    State(state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    axum::extract::Path(old_dec.id),
+    Json(UpdateDecisionRequest {
+      status: Some(DecisionStatus::Archived),
+      ..Default::default()
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+
+  let snap = crate::snapshot::load_inner(&state.db).await.unwrap();
+  let after_hash = crate::snapshot::service_hash(
+    &snap.world,
+    &snap.net(&snap.world),
+    "blog",
+    &snap.render_values(&snap.world, "blog"),
+    None,
+  )
+  .unwrap();
+  assert_eq!(before_hash, after_hash);
+
+  let (attached, _) = collect_plan_notes(
+    &snap,
+    &snap.world,
+    &[item("service/blog", Action::Update)],
+    &[],
+  );
+  assert_eq!(attached.len(), 1);
+  assert_eq!(attached[0].address, "service/blog");
+  assert!(attached[0].note.contains(&active_dec.id));
+  assert!(attached[0].note.contains("坚持单实例"));
+  assert!(!attached[0].note.contains("历史过期方案"));
+}
+
+#[tokio::test]
+async fn brief_includes_open_handoffs_and_kb_stays_read_only_when_frozen()
+ {
+  use wharf_api_types::knowledge::{
+    CreateHandoffRequest, HandoffStatus, UpdateHandoffRequest,
+  };
+
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("core.db");
+  let seed_state = {
+    let mut s = crate::rules::tests::test_state();
+    Arc::get_mut(&mut s).unwrap().db = db::Db::open(&path).unwrap();
+    s
+  };
+  let Json(global_hof) = crate::knowledge::handoffs::create(
+    State(seed_state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Json(CreateHandoffRequest {
+      target: None,
+      summary: "全局交接事项".into(),
+      remaining: "观察重启".into(),
+      ..Default::default()
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  let Json(done_hof) = crate::knowledge::handoffs::create(
+    State(seed_state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Json(CreateHandoffRequest {
+      target: None,
+      summary: "已完结交接".into(),
+      ..Default::default()
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  crate::knowledge::handoffs::update(
+    State(seed_state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    axum::extract::Path(done_hof.id),
+    Json(UpdateHandoffRequest {
+      status: Some(HandoffStatus::Done),
+      ..Default::default()
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  crate::knowledge::handoffs::create(
+    State(seed_state.clone()),
+    auth(None),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Json(CreateHandoffRequest {
+      target: Some("service/svc-a".into()),
+      summary: "svc-a 专属交接".into(),
+      ..Default::default()
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  seed_state
+    .db
+    .call(|c| db::set_setting(c, "core_move.fence", Some("move")))
+    .await
+    .unwrap();
+  drop(seed_state);
+
+  let mut state = crate::rules::tests::test_state();
+  let s = Arc::get_mut(&mut state).unwrap();
+  s.db = db::Db::open(&path).unwrap();
+  s.core_move = crate::core_move::CoreMove::load_fence_on_boot(
+    &s.db, &s.locks, None, None, None,
+  )
+  .await
+  .unwrap();
+  assert!(state.core_move.frozen());
+
+  let Json(full) = show(
+    State(state.clone()),
+    auth(None),
+    Query(BriefApiQuery::default()),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert_eq!(full.handoffs.len(), 2);
+  assert!(full.handoffs.iter().any(|h| h.id == global_hof.id));
+  assert!(!full.handoffs.iter().any(|h| h.summary == "已完结交接"));
+
+  let Json(scoped) = show(
+    State(state.clone()),
+    auth(Some(&["svc-a"])),
+    Query(BriefApiQuery::default()),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert_eq!(scoped.handoffs.len(), 1);
+  assert_eq!(scoped.handoffs[0].summary, "svc-a 专属交接");
+
+  // 冻结态下全部 KB GET 正常只读返回
+  assert!(
+    crate::knowledge::incidents::list(
+      State(state.clone()),
+      auth(None),
+      Query(Default::default()),
+    )
+    .await
+    .is_ok()
+  );
+  assert!(
+    crate::error_hints::list(
+      State(state.clone()),
+      auth(None),
+      Query(Default::default()),
+    )
+    .await
+    .is_ok()
+  );
+}
