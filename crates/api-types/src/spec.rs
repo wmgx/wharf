@@ -1280,6 +1280,14 @@ pub struct GatewaySpec {
   /// caddy：重载时等待正在处理的请求（秒），默认 10。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub grace_period: Option<u32>,
+  #[serde(default, skip_serializing_if = "AcmeChallenge::is_http")]
+  pub acme_challenge: AcmeChallenge,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub acme_ca: Option<AcmeCaSpec>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_cert: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_key: Option<String>,
 }
 
 /// 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。
@@ -1327,6 +1335,105 @@ pub enum GatewayTls {
 impl GatewayTls {
   pub fn is_auto(&self) -> bool {
     *self == Self::Auto
+  }
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcmeChallenge {
+  #[default]
+  Http,
+  Dns,
+}
+
+impl AcmeChallenge {
+  pub fn is_http(&self) -> bool {
+    *self == Self::Http
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Http => "http",
+      Self::Dns => "dns",
+    }
+  }
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcmeCaProvider {
+  Letsencrypt,
+  Zerossl,
+  Google,
+  Custom,
+}
+
+impl AcmeCaProvider {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Letsencrypt => "letsencrypt",
+      Self::Zerossl => "zerossl",
+      Self::Google => "google",
+      Self::Custom => "custom",
+    }
+  }
+
+  pub fn default_directory(self) -> Option<&'static str> {
+    match self {
+      Self::Letsencrypt => {
+        Some("https://acme-v02.api.letsencrypt.org/directory")
+      }
+      Self::Zerossl => Some("https://acme.zerossl.com/v2/DV90"),
+      Self::Google => {
+        Some("https://dv.acme-v02.api.pki.goog/directory")
+      }
+      Self::Custom => None,
+    }
+  }
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct AcmeCaSpec {
+  pub provider: AcmeCaProvider,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub directory: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub eab_kid_secret: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub eab_hmac_secret: Option<String>,
+}
+
+impl AcmeCaSpec {
+  pub fn directory_url(&self) -> Option<&str> {
+    match self.provider {
+      AcmeCaProvider::Custom => self.directory.as_deref(),
+      other => other.default_directory(),
+    }
+  }
+
+  pub fn has_eab(&self) -> bool {
+    self.eab_kid_secret.is_some() || self.eab_hmac_secret.is_some()
   }
 }
 
@@ -1501,6 +1608,10 @@ pub struct RouteSpec {
   /// 自定义 410 已下线页 HTML（仅配合 `offline` 使用）。只支持 caddy 网关。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub offline_page: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_cert: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_key: Option<String>,
 }
 
 impl RouteSpec {

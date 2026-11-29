@@ -97,6 +97,7 @@ struct Conn {
   container_probe: bool,
   ssh_logins: bool,
   gateway_extra_files: bool,
+  gateway_certs: bool,
   backup_isolation: bool,
   safe_delete: bool,
   named_networks_v1: bool,
@@ -1004,6 +1005,12 @@ impl Hub {
     lock(&self.conns)
       .get(server)
       .map(|c| !c.upgrade_only && c.gateway_extra_files)
+  }
+
+  pub fn gateway_certs(&self, server: &str) -> Option<bool> {
+    lock(&self.conns)
+      .get(server)
+      .map(|c| !c.upgrade_only && c.gateway_certs)
   }
 
   pub fn supports_net_probe(
@@ -2328,6 +2335,7 @@ async fn handle_socket(
     container_probe,
     ssh_logins,
     gateway_extra_files,
+    gateway_certs,
     core_probe,
     backup_isolation,
     safe_delete,
@@ -2541,6 +2549,7 @@ async fn handle_socket(
     container_probe,
     ssh_logins,
     gateway_extra_files,
+    gateway_certs,
     backup_isolation,
     safe_delete,
     named_networks_v1,

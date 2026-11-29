@@ -18,6 +18,7 @@ use tokio::{
 struct Request {
   method: String,
   path: String,
+  headers: String,
   body: Value,
   raw_body: Vec<u8>,
 }
@@ -132,6 +133,7 @@ impl Fixture {
           let request = Request {
             method: first.next().unwrap().into(),
             path: first.next().unwrap().into(),
+            headers,
             body: if raw_body.is_empty() {
               Value::Null
             } else {
@@ -600,4 +602,96 @@ async fn tunnel_get_rules_parses_ingress_and_handles_404() {
     id: "gone".into(),
   };
   assert_eq!(tunnels.get_rules(&missing_ref).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn origin_cert_uses_user_service_key_and_bearer_fallback() {
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let rec = seen.clone();
+  let fixture = Fixture::start(move |request| {
+    rec.lock().unwrap().push((
+      request.method.clone(),
+      request.path.clone(),
+      request.headers.to_ascii_lowercase(),
+      request.body.clone(),
+    ));
+    Response::ok(json!({
+      "id": "cert-123",
+      "certificate": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+      "expires_on": "2041-11-30 00:00:00 +0000 UTC",
+      "hostnames": ["example.com", "*.example.com"]
+    }))
+  })
+  .await;
+  let client = fixture.client(Duration::from_secs(2));
+  let hosts = vec!["example.com".into(), "*.example.com".into()];
+  let csr = "-----BEGIN CERTIFICATE REQUEST-----\nCSR\n-----END CERTIFICATE REQUEST-----\n";
+
+  let with_key = client
+    .create_origin_cert(Some("v1.0-ca-key-secret"), csr, &hosts, 5475)
+    .await
+    .unwrap();
+  assert_eq!(with_key.id, "cert-123");
+  assert!(with_key.certificate.contains("BEGIN CERTIFICATE"));
+  assert_eq!(with_key.hostnames, hosts);
+
+  let with_bearer = client
+    .create_origin_cert(None, csr, &hosts, 365)
+    .await
+    .unwrap();
+  assert_eq!(with_bearer.id, "cert-123");
+
+  let calls = seen.lock().unwrap();
+  assert_eq!(calls.len(), 2);
+  assert_eq!(calls[0].0, "POST");
+  assert_eq!(calls[0].1, "/certificates");
+  assert!(
+    calls[0]
+      .2
+      .contains("x-auth-user-service-key: v1.0-ca-key-secret")
+  );
+  assert!(!calls[0].2.contains("authorization: bearer"));
+  assert_eq!(calls[0].3["request_type"], "origin-ecc");
+  assert_eq!(calls[0].3["requested_validity"], 5475);
+
+  assert!(
+    calls[1].2.contains("authorization: bearer fixture-secret")
+  );
+  assert!(!calls[1].2.contains("x-auth-user-service-key"));
+  assert_eq!(calls[1].3["requested_validity"], 365);
+}
+
+#[tokio::test]
+async fn origin_cert_redacts_ca_key_and_rejects_invalid_validity() {
+  let fixture = Fixture::start(|_| Response {
+    status: 403,
+    body: json!({
+      "success": false,
+      "errors": [{"code": 10000, "message": "denied for v1.0-super-secret-key"}]
+    }),
+    delay: Duration::ZERO,
+  })
+  .await;
+  let client = fixture.client(Duration::from_secs(2));
+  let hosts = vec!["example.com".into()];
+  let csr = "-----BEGIN CERTIFICATE REQUEST-----\nCSR\n-----END CERTIFICATE REQUEST-----\n";
+
+  let invalid = client
+    .create_origin_cert(None, csr, &hosts, 100)
+    .await
+    .unwrap_err();
+  assert_eq!(invalid.code, crate::error::code::INVALID_CONFIG);
+
+  let err = client
+    .create_origin_cert(
+      Some("v1.0-super-secret-key"),
+      csr,
+      &hosts,
+      5475,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, crate::error::code::AUTH_FAILED);
+  assert!(!err.message.contains("v1.0-super-secret-key"));
+  assert!(err.message.contains("***"));
 }

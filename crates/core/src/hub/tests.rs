@@ -32,6 +32,7 @@ fn old_hello_has_no_host_shell_capability() {
     ssh_logins,
     core_probe,
     gateway_extra_files,
+    gateway_certs,
     backup_isolation,
     safe_delete,
     named_networks_v1,
@@ -85,6 +86,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!ssh_logins);
   assert!(!core_probe);
   assert!(!gateway_extra_files);
+  assert!(!gateway_certs);
   assert!(!backup_isolation);
   assert!(!safe_delete);
   assert!(!named_networks_v1);
@@ -175,6 +177,7 @@ fn old_core_ignores_new_hello_capability() {
     container_probe: true,
     ssh_logins: true,
     gateway_extra_files: true,
+    gateway_certs: true,
     core_probe: true,
     backup_isolation: true,
     safe_delete: true,
@@ -249,6 +252,13 @@ impl Hub {
 
   pub(crate) fn enable_mock_crash_guard(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().crash_guard = true;
+  }
+
+  pub(crate) fn enable_mock_gateway_certs(&self, server: &str) {
+    let mut conns = lock(&self.conns);
+    let conn = conns.get_mut(server).unwrap();
+    conn.gateway_extra_files = true;
+    conn.gateway_certs = true;
   }
 
   pub(crate) fn enable_mock_service_copy(&self, server: &str) {
@@ -384,6 +394,7 @@ impl Hub {
       container_probe: false,
       ssh_logins: false,
       gateway_extra_files: false,
+      gateway_certs: false,
       backup_isolation: false,
       safe_delete: false,
       named_networks_v1: false,
@@ -667,6 +678,7 @@ impl Hub {
         container_probe: false,
         ssh_logins: false,
         gateway_extra_files,
+        gateway_certs: false,
         backup_isolation,
         safe_delete: false,
         named_networks_v1: false,
@@ -864,6 +876,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     container_probe: false,
     ssh_logins: false,
     gateway_extra_files: false,
+    gateway_certs: false,
     backup_isolation: false,
     safe_delete: false,
     named_networks_v1: false,
@@ -971,6 +984,7 @@ fn probe_connection(
     container_probe: false,
     ssh_logins: false,
     gateway_extra_files: false,
+    gateway_certs: false,
     backup_isolation: false,
     safe_delete: false,
     named_networks_v1: false,

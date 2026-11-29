@@ -442,6 +442,12 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
     "link_cert_expiring" | "link_ca_expiring" => {
       "/domains?tab=entries".into()
     }
+    "custom_cert_expiring" => match subject.split_once(':') {
+      Some(("route", host)) => {
+        format!("/domains?open={}", urlencoding::encode(host))
+      }
+      _ => "/domains?tab=entries".into(),
+    },
     "link_loss"
     | "tailnet_relay"
     | "tailnet_key_expiring"

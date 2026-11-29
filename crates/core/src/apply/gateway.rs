@@ -24,8 +24,10 @@ pub(super) async fn caddyfile_for_apply(
   gateway: &str,
   mut rendered: GatewayRender,
 ) -> Result<GatewayRender, ApiError> {
+  let gw_spec = &world.gateways[gateway].spec;
+  load_custom_certs(state, gw_spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {
-    let server = &world.gateways[gateway].spec.server;
+    let server = &gw_spec.server;
     crate::link_cert::require_gateway_agent(
       &state.hub, server, gateway,
     )?;
@@ -46,7 +48,7 @@ pub(super) async fn caddyfile_for_apply(
         run_id,
         world,
         gateway,
-        &world.gateways[gateway].spec,
+        gw_spec,
         &rendered,
         resolved_url.as_deref(),
       )
@@ -55,18 +57,23 @@ pub(super) async fn caddyfile_for_apply(
   } else {
     None
   };
+  let acme_eab = load_acme_eab(state, gw_spec).await?;
   let revocation_key =
     if rendered.sites.iter().any(|site| site.gate.is_some()) {
       Some(revocations::config_key(&state.db).await?)
     } else {
       None
     };
-  if acme.is_some() || revocation_key.is_some() {
+  if acme.is_some() || acme_eab.is_some() || revocation_key.is_some()
+  {
     let fill = render::CaddyFill {
       acme_dns_url: None,
       acme_dns: acme
         .as_ref()
         .map(|(key, url)| render::AcmeDnsFill { key, url }),
+      acme_eab: acme_eab.as_ref().map(|(key_id, mac_key)| {
+        render::AcmeEabFill { key_id, mac_key }
+      }),
       gate_revocation_key: revocation_key.as_deref(),
       ..Default::default()
     };
@@ -75,6 +82,98 @@ pub(super) async fn caddyfile_for_apply(
         .config;
   }
   Ok(rendered)
+}
+
+async fn load_custom_certs(
+  state: &AppState,
+  gw_spec: &GatewaySpec,
+  gateway: &str,
+  rendered: &mut GatewayRender,
+) -> Result<(), ApiError> {
+  if rendered.custom_certs.is_empty() {
+    return Ok(());
+  }
+  crate::cert_board::require_gateway_certs_agent(
+    &state.hub,
+    &gw_spec.server,
+    gateway,
+  )?;
+  let refs = rendered.custom_certs.clone();
+  let loaded: Vec<(String, String, String)> = state
+    .db
+    .call_credentials(move |c, key| {
+      let mut out = Vec::with_capacity(refs.len());
+      for item in refs {
+        let cert =
+          key.secret(c, &item.cert_secret)?.ok_or_else(|| {
+            ApiError::invalid(format!(
+              "找不到自带证书密钥 {}",
+              item.cert_secret
+            ))
+          })?;
+        let priv_key =
+          key.secret(c, &item.key_secret)?.ok_or_else(|| {
+            ApiError::invalid(format!(
+              "找不到自带私钥密钥 {}",
+              item.key_secret
+            ))
+          })?;
+        if crate::cert::pem_info(&cert).is_none() {
+          return Err(ApiError::invalid(format!(
+            "密钥 {} 不是合法的 PEM 证书",
+            item.cert_secret
+          )));
+        }
+        if !crate::cert::valid_private_key_pem(&priv_key) {
+          return Err(ApiError::invalid(format!(
+            "密钥 {} 不是合法的 PEM 私钥",
+            item.key_secret
+          )));
+        }
+        out.push((item.stem, cert, priv_key));
+      }
+      Ok(out)
+    })
+    .await?;
+  for (stem, cert, key) in loaded {
+    rendered
+      .extra_files
+      .insert(format!("certs/{stem}.crt"), cert);
+    rendered
+      .extra_files
+      .insert(format!("certs/{stem}.key"), key);
+  }
+  Ok(())
+}
+
+async fn load_acme_eab(
+  state: &AppState,
+  gw_spec: &GatewaySpec,
+) -> Result<Option<(String, String)>, ApiError> {
+  if gw_spec.tls == wharf_api_types::spec::GatewayTls::Auto
+    && let Some(ca) = &gw_spec.acme_ca
+    && let (Some(kid_name), Some(hmac_name)) =
+      (&ca.eab_kid_secret, &ca.eab_hmac_secret)
+  {
+    let kid_n = kid_name.clone();
+    let hmac_n = hmac_name.clone();
+    let (kid, hmac): (String, String) = state
+      .db
+      .call_credentials(move |c, key| {
+        let kid = key.secret(c, &kid_n)?.ok_or_else(|| {
+          ApiError::invalid(format!("找不到 ACME EAB 密钥 {kid_n}"))
+        })?;
+        let hmac = key.secret(c, &hmac_n)?.ok_or_else(|| {
+          ApiError::invalid(format!("找不到 ACME EAB 密钥 {hmac_n}"))
+        })?;
+        Ok((kid, hmac))
+      })
+      .await?;
+    crate::caddy_validate::validate_acme_eab_fill(&kid, &hmac)?;
+    Ok(Some((kid, hmac)))
+  } else {
+    Ok(None)
+  }
 }
 
 /// 仅供运行时热重载（如动态 IP 规则/封禁生效）调用：只读已有证书与密钥，不写 run_changes。
@@ -89,6 +188,7 @@ pub(crate) async fn reload_caddy_gateway(
   })?;
   let server = &gw.spec.server;
   let mut rendered = snapshot::gateway_render(world, net, gateway)?;
+  load_custom_certs(state, &gw.spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {
     let gw_name = gateway.to_string();
     let pair = state
@@ -137,18 +237,23 @@ pub(crate) async fn reload_caddy_gateway(
   } else {
     None
   };
+  let acme_eab = load_acme_eab(state, &gw.spec).await?;
   let revocation_key =
     if rendered.sites.iter().any(|site| site.gate.is_some()) {
       Some(revocations::config_key(&state.db).await?)
     } else {
       None
     };
-  if acme.is_some() || revocation_key.is_some() {
+  if acme.is_some() || acme_eab.is_some() || revocation_key.is_some()
+  {
     let fill = render::CaddyFill {
       acme_dns_url: None,
       acme_dns: acme
         .as_ref()
         .map(|(key, url)| render::AcmeDnsFill { key, url }),
+      acme_eab: acme_eab.as_ref().map(|(key_id, mac_key)| {
+        render::AcmeEabFill { key_id, mac_key }
+      }),
       gate_revocation_key: revocation_key.as_deref(),
       ..Default::default()
     };
@@ -233,8 +338,11 @@ pub(super) fn fill_link_certificate(
 ) {
   let fingerprint =
     crate::link_cert::fingerprint(&pair.cert, &pair.key);
-  r.config_hash =
-    crate::link_cert::config_hash(&r.config, &fingerprint);
+  r.config_hash = crate::snapshot::gateway_config_hash(
+    &r.config,
+    Some(&fingerprint),
+    &r.secret_hash_tags,
+  );
   r.extra_files.insert("link.crt".into(), pair.cert);
   r.extra_files.insert("link.key".into(), pair.key);
 }
@@ -294,13 +402,21 @@ fn check_acme_bootstrap(
   {
     return Err(ApiError::invalid(format!("控制面的域名 {host} 在入口 {gateway} 的泛域名证书 *.{zone} 下，开了以后签证书时连不回控制面")).with_hint(hint));
   }
-  if route.spec.internal
-    && rendered
-      .sites
-      .iter()
-      .any(|s| s.hostname == host && s.dns.is_some())
+  if rendered
+    .sites
+    .iter()
+    .any(|s| s.hostname == host && s.dns.is_some())
   {
-    return Err(ApiError::invalid(format!("控制面的域名 {host} 是内网域名，证书要用 DNS 验证签，签的时候连不回控制面")).with_hint(hint));
+    let msg = if route.spec.internal {
+      format!(
+        "控制面的域名 {host} 是内网域名，证书要用 DNS 验证签，签的时候连不回控制面"
+      )
+    } else {
+      format!(
+        "控制面的域名 {host} 在入口 {gateway} 上强制走 DNS-01 签证书，签的时候连不回控制面"
+      )
+    };
+    return Err(ApiError::invalid(msg).with_hint(hint));
   }
   Ok(())
 }
@@ -348,7 +464,6 @@ mod tests {
       .is_ok()
     );
   }
-
   #[test]
   fn acme_dns_same_zone_wildcard_uses_direct_core_fallback() {
     let mut w = World::default();
@@ -404,5 +519,41 @@ mod tests {
       snapshot::acme_dns_url_for(&w, &net, "edge", &r.sites),
       None
     );
+  }
+
+  #[test]
+  fn acme_bootstrap_rejects_own_domain_on_forced_dns01_gateway() {
+    let mut w = World::default();
+    let spec = serde_json::from_str(
+      r#"{"kind":"caddy","server":"s1","acme_challenge":"dns"}"#,
+    )
+    .unwrap();
+    w.gateways.insert(
+      "edge".into(),
+      crate::world::GatewayRow { spec, version: 1 },
+    );
+    w.routes.insert(
+      "core.example.test".into(),
+      crate::world::RouteRow {
+        id: "rt_core".into(),
+        version: 1,
+        spec: serde_json::from_str(
+          r#"{"hostname":"core.example.test","gateway":"edge","upstream":"127.0.0.1:7700"}"#,
+        )
+        .unwrap(),
+      },
+    );
+    let r =
+      snapshot::gateway_render(&w, &Net::default(), "edge").unwrap();
+    let spec = &w.gateways["edge"].spec;
+    let err = check_acme_bootstrap(
+      &w,
+      "edge",
+      spec,
+      &r,
+      "https://core.example.test",
+    )
+    .unwrap_err();
+    assert!(err.message.contains("DNS-01"));
   }
 }

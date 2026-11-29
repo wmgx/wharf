@@ -4116,3 +4116,127 @@ pub struct UptimeNoisyView {
   pub tracking_since: Option<i64>,
   pub rows: Vec<NoisyRuleRow>,
 }
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CertSource {
+  Acme,
+  Wildcard,
+  Custom,
+  Internal,
+  CloudflareEdge,
+  Link,
+  LinkCa,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CertHealth {
+  Ok,
+  Expiring,
+  Expired,
+  Error,
+  Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CertBoardItem {
+  pub id: String,
+  pub name: String,
+  pub source: CertSource,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gateway: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub server: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub covered_hosts: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub challenge: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ca: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub issuer: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<DateTime<Utc>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub days_left: Option<i64>,
+  pub status: CertHealth,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret_name: Option<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CertBoardSummary {
+  pub total: usize,
+  pub ok: usize,
+  pub expiring: usize,
+  pub expired: usize,
+  pub error: usize,
+  pub unknown: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CertBoardView {
+  pub checked_at: DateTime<Utc>,
+  pub summary: CertBoardSummary,
+  pub items: Vec<CertBoardItem>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct OriginCertRequest {
+  #[serde(default)]
+  pub hostnames: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ca_key_secret: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub validity_days: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cert_secret: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub key_secret: Option<String>,
+  #[serde(default)]
+  pub bind: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OriginCertResponse {
+  pub gateway: String,
+  pub account: String,
+  pub certificate_id: String,
+  pub hostnames: Vec<String>,
+  pub validity_days: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<DateTime<Utc>>,
+  pub cert_secret: String,
+  pub key_secret: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plan_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plan: Option<crate::plan::Plan>,
+}

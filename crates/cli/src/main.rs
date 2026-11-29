@@ -16,6 +16,7 @@ mod brief;
 mod bundle;
 mod capacity;
 mod catalog;
+mod cert;
 mod client;
 mod command_paths;
 mod commands;
@@ -652,6 +653,9 @@ pub enum Command {
   /// 等到某件事发生再返回：服务正常运行、域名各层都通、“需要注意”清空。每 5 秒查一次，超时退出码 1。
   #[command(subcommand)]
   Wait(WaitCmd),
+  /// 证书看板与续签管理：查看全集群 HTTPS 证书覆盖范围、颁发机构与到期状态。
+  #[command(subcommand)]
+  Cert(cert::CertCmd),
   /// 全部命令和参数的机器可读说明（JSON），不需要连接控制面。给了前缀只列这一组，例如 `wharf commands service`。
   #[command(visible_alias = "describe")]
   Commands {
@@ -2179,6 +2183,9 @@ pub enum GatewayCmd {
     /// 证书方式：auto（默认，公网签证书）、internal（自签）、off（只走 HTTP，内网用）。
     #[arg(long, value_parser = ["auto", "internal", "off"])]
     tls: Option<String>,
+    /// ACME 验证方式：http（默认 HTTP-01）或 dns（强制 DNS-01）。
+    #[arg(long, value_parser = ["http", "dns"])]
+    acme_challenge: Option<String>,
     #[arg(long, conflicts_with = "default")]
     no_default: bool,
     #[arg(long, conflicts_with = "email")]
@@ -2218,6 +2225,12 @@ pub enum GatewayCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+  /// 查看或配置网关 ACME 策略（强制 DNS-01、切换 ACME CA 与 EAB 密钥）。
+  Acme(cert::GatewayAcmeArgs),
+  /// 查看或配置网关默认自带 TLS 证书（引用 Wharf 密钥）。
+  Cert(cert::GatewayCertArgs),
+  /// 调用 Cloudflare Origin CA 签发 15 年源站证书并写入密钥库，可选生成绑定计划。
+  OriginCert(cert::GatewayOriginCertArgs),
   /// 配置可信上游代理。不带修改参数时查看当前配置。
   TrustedProxies {
     name: String,
@@ -2411,6 +2424,23 @@ pub enum RouteCmd {
     unset_backup_gateway: bool,
     #[arg(long, conflicts_with = "port")]
     unset_port: bool,
+    /// 自带证书 PEM 密钥名（路由级覆盖网关默认证书，须与 --tls-key 成对设置）。
+    #[arg(
+      long,
+      requires = "tls_key",
+      conflicts_with = "unset_tls_cert"
+    )]
+    tls_cert: Option<String>,
+    /// 自带私钥 PEM 密钥名（须与 --tls-cert 成对设置）。
+    #[arg(
+      long,
+      requires = "tls_cert",
+      conflicts_with = "unset_tls_cert"
+    )]
+    tls_key: Option<String>,
+    /// 清除路由级自带证书，恢复跟随网关配置。
+    #[arg(long)]
+    unset_tls_cert: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },

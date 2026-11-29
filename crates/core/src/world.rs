@@ -7,8 +7,9 @@ use wharf_api_types::{
   ApiError,
   agent::TRIAL_PROJECT_PREFIX,
   spec::{
-    AdoptSpec, BookmarkSpec, BuildSource, Change, EdgeAppSpec, Fleet,
-    GatewayKind, GatewaySpec, GatewayTls, LinkMode, ManagedDnsSpec,
+    AcmeCaProvider, AcmeChallenge, AdoptSpec, BookmarkSpec,
+    BuildSource, Change, EdgeAppSpec, Fleet, GatewayKind,
+    GatewaySpec, GatewayTls, LinkMode, ManagedDnsSpec,
     RemoveServiceRoutes, RouteDnsMode, RouteSpec, ServerSettings,
     ServiceSpec, Source, UpstreamProtocol,
   },
@@ -1737,7 +1738,92 @@ impl World {
             "网关 {name}：泛域名证书只适用于 caddy 网关"
           )));
         }
+        if s.acme_challenge != AcmeChallenge::Http
+          || s.acme_ca.is_some()
+          || s.tls_cert.is_some()
+          || s.tls_key.is_some()
+        {
+          return Err(ApiError::invalid(format!(
+            "网关 {name}：ACME 策略与自带证书只适用于 caddy 网关"
+          )));
+        }
         continue;
+      }
+      if gateway.spec.acme_challenge == AcmeChallenge::Dns
+        && gateway.spec.tls != GatewayTls::Auto
+      {
+        return Err(ApiError::invalid(format!(
+          "入口 {name} 没有启用自动签证书（tls != auto），不能开启强制 DNS-01"
+        )));
+      }
+      if let Some(ca) = &gateway.spec.acme_ca {
+        if gateway.spec.tls != GatewayTls::Auto {
+          return Err(ApiError::invalid(format!(
+            "入口 {name} 没有启用自动签证书（tls != auto），不能配置自定义 ACME CA"
+          )));
+        }
+        match ca.provider {
+          AcmeCaProvider::Custom => {
+            let dir = ca.directory.as_deref().ok_or_else(|| {
+              ApiError::invalid(format!(
+                "入口 {name}：custom ACME CA 必须提供 directory 地址"
+              ))
+            })?;
+            crate::caddy_validate::validate_acme_directory(dir)?;
+          }
+          _ => {
+            if ca.directory.is_some() {
+              return Err(ApiError::invalid(format!(
+                "入口 {name}：只有 custom ACME CA 才能指定 directory 地址"
+              )));
+            }
+          }
+        }
+        if ca.eab_kid_secret.is_some() != ca.eab_hmac_secret.is_some()
+        {
+          return Err(ApiError::invalid(format!(
+            "入口 {name}：ACME EAB 的 eab_kid_secret 和 eab_hmac_secret 必须成对设置"
+          )));
+        }
+        for secret in [&ca.eab_kid_secret, &ca.eab_hmac_secret]
+          .into_iter()
+          .flatten()
+        {
+          crate::api::check_secret_name(secret)?;
+          crate::secret_policy::refuse_managed(secret)?;
+          crate::secret_policy::reject_system_secret(
+            secret, "ACME EAB",
+          )?;
+        }
+      }
+      if gateway.spec.tls_cert.is_some()
+        != gateway.spec.tls_key.is_some()
+      {
+        return Err(ApiError::invalid(format!(
+          "入口 {name}：tls_cert 和 tls_key 必须成对设置"
+        )));
+      }
+      if let (Some(cert), Some(key)) =
+        (&gateway.spec.tls_cert, &gateway.spec.tls_key)
+      {
+        if gateway.spec.tls != GatewayTls::Auto {
+          return Err(ApiError::invalid(format!(
+            "入口 {name} 的 tls 不是 auto，不能同时配置自带证书"
+          )));
+        }
+        if !gateway.spec.wildcard.is_empty() {
+          return Err(ApiError::invalid(format!(
+            "入口 {name} 不能同时配置自带证书和泛域名证书（wildcard）"
+          )));
+        }
+        for secret in [cert, key] {
+          crate::api::check_secret_name(secret)?;
+          crate::secret_policy::refuse_managed(secret)?;
+          crate::secret_policy::reject_system_secret(
+            secret,
+            "网关证书",
+          )?;
+        }
       }
       if gateway.spec.tls == GatewayTls::Off
         && !gateway.spec.wildcard.is_empty()
@@ -2053,6 +2139,20 @@ impl World {
             ),
           );
         }
+        if let Some(gw) = self.route_gateway(&route.spec)
+          && self.gateways[gw].spec.acme_challenge
+            == AcmeChallenge::Dns
+          && route.spec.tls_cert.is_none()
+          && self.gateways[gw].spec.tls_cert.is_none()
+          && !host.split_once('.').is_some_and(|(_, zone)| {
+            self.gateways[gw].spec.wildcard.iter().any(|z| z == zone)
+          })
+        {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：手动 DNS 无法在入口 {gw} 上使用强制 DNS-01"
+          ))
+          .with_hint("切到 --dns auto，或配置自带证书"));
+        }
       }
       if route.spec.internal {
         if route.spec.redirect.is_some() {
@@ -2136,6 +2236,32 @@ impl World {
             "路由 {host}：临时分享的域名要在入口 {gw} 的泛域名证书下"
           )).suggest(format!("wharf gateway wildcard {gw} --zone <zone> --apply"))
             .with_hint(format!("要关掉泛域名证书，先删掉这个分享：wharf route rm {host} --apply")));
+        }
+      }
+      if route.spec.tls_cert.is_some() != route.spec.tls_key.is_some()
+      {
+        return Err(ApiError::invalid(format!(
+          "路由 {host}：tls_cert 和 tls_key 必须成对设置"
+        )));
+      }
+      if let (Some(cert), Some(key)) =
+        (&route.spec.tls_cert, &route.spec.tls_key)
+      {
+        if self.route_gateways(&route.spec).iter().any(|name| {
+          let gw = &self.gateways[*name].spec;
+          gw.kind != GatewayKind::Caddy || gw.tls == GatewayTls::Off
+        }) {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：自带证书只支持开启 HTTPS 的 caddy 网关"
+          )));
+        }
+        for secret in [cert, key] {
+          crate::api::check_secret_name(secret)?;
+          crate::secret_policy::refuse_managed(secret)?;
+          crate::secret_policy::reject_system_secret(
+            secret,
+            "路由证书",
+          )?;
         }
       }
       if is_wildcard_hostname(host) {
@@ -5070,6 +5196,10 @@ services:
         read_header_timeout: None,
         idle_timeout: None,
         grace_period: None,
+        acme_challenge: Default::default(),
+        acme_ca: None,
+        tls_cert: None,
+        tls_key: None,
       },
     }])
     .unwrap();
@@ -5122,6 +5252,10 @@ services:
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      acme_challenge: Default::default(),
+      acme_ca: None,
+      tls_cert: None,
+      tls_key: None,
     };
     let route = |backup: &str| RouteSpec {
       hostname: "who.example.com".into(),

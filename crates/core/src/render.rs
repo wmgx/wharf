@@ -77,6 +77,10 @@ fn caddy_image_at_least(
 pub const ACME_DNS_KEY: &str = "[[WHARF_ACME_DNS_KEY]]";
 /// Caddyfile 里控制面地址的占位，执行时换成 join::default_url。
 pub const ACME_DNS_URL: &str = "[[WHARF_ACME_DNS_URL]]";
+/// Caddyfile 里 ACME EAB key_id 的占位，执行时换成密钥值。
+pub const ACME_EAB_KID: &str = "[[WHARF_ACME_EAB_KID]]";
+/// Caddyfile 里 ACME EAB mac_key 的占位，执行时换成密钥值。
+pub const ACME_EAB_HMAC: &str = "[[WHARF_ACME_EAB_HMAC]]";
 pub const DEFAULT_CLOUDFLARED_IMAGE: &str =
   "cloudflare/cloudflared:2026.9.3";
 /// 隧道连接器 compose 里 token 的占位，执行时才替换，不进计划、不算进哈希。
@@ -124,6 +128,8 @@ pub struct Net {
   pub link_certs: BTreeMap<String, crate::link_cert::LinkCertState>,
   /// 动态来源 IP 封禁与临时敲门放行快照（空表时零漂移）。
   pub ip_acl: crate::ip_acl::IpAclSnapshot,
+  /// 网关或路由引用的自带证书及 ACME EAB 密钥指纹（密钥名 -> sha256）。
+  pub gateway_secrets: BTreeMap<String, String>,
 }
 
 impl Net {
@@ -2355,6 +2361,8 @@ pub struct Site {
   pub wildcard: bool,
   /// DNS 验证的 subdomain（zone 或域名本身）。
   pub dns: Option<String>,
+  /// 自带证书（容器内路径：cert_path, key_path）。
+  pub tls_cert: Option<(String, String)>,
 }
 
 /// 渲染四层转发时的单条规则（含已解析的来源 IP 白名单与封禁列表）。
@@ -2424,10 +2432,17 @@ pub struct AcmeDnsFill<'a> {
   pub url: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub struct AcmeEabFill<'a> {
+  pub key_id: &'a str,
+  pub mac_key: &'a str,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct CaddyFill<'a> {
   pub acme_dns_url: Option<&'a str>,
   pub acme_dns: Option<AcmeDnsFill<'a>>,
+  pub acme_eab: Option<AcmeEabFill<'a>>,
   pub gate_revocation_key: Option<&'a str>,
   pub gate_prev_public: Option<&'a str>,
 }
@@ -2450,6 +2465,19 @@ fn dns_tls(
   format!(
     "\ttls {{\n\t\tdns acmedns {{\n\t\t\tusername {gateway}\n\t\t\tpassword {key}\n\t\t\tsubdomain {subdomain}\n\t\t\tserver_url {url}\n\t\t}}\n\t}}\n"
   )
+}
+
+fn render_site_tls(
+  out: &mut String,
+  gateway: &str,
+  site: &Site,
+  fill: CaddyFill<'_>,
+) {
+  if let Some((cert, key)) = &site.tls_cert {
+    out.push_str(&format!("\ttls {cert} {key}\n"));
+  } else if let Some(subdomain) = &site.dns {
+    out.push_str(&dns_tls(gateway, subdomain, fill));
+  }
 }
 
 const ACCESS_LOG_SNIPPET: &str = r#"
@@ -2571,7 +2599,23 @@ pub fn caddyfile_with_layer4(
     out.push_str(&format!("\temail {email}\n"));
   }
   match spec.tls {
-    GatewayTls::Auto => {}
+    GatewayTls::Auto => {
+      if let Some(ca) = &spec.acme_ca {
+        if let Some(dir) = ca.directory_url() {
+          out.push_str(&format!("\tacme_ca {dir}\n"));
+        }
+        if ca.has_eab() {
+          let (kid, hmac) = fill
+            .acme_eab
+            .map_or((ACME_EAB_KID, ACME_EAB_HMAC), |e| {
+              (e.key_id, e.mac_key)
+            });
+          out.push_str(&format!(
+            "\tacme_eab {{\n\t\tkey_id {kid}\n\t\tmac_key {hmac}\n\t}}\n"
+          ));
+        }
+      }
+    }
     GatewayTls::Internal => out.push_str("\tlocal_certs\n"),
     GatewayTls::Off => out.push_str("\tauto_https off\n"),
   }
@@ -2692,9 +2736,7 @@ pub fn caddyfile_with_layer4(
       out.push_str("\timport wharf_access\n");
     }
     if site.disabled {
-      if let Some(subdomain) = &site.dns {
-        out.push_str(&dns_tls(name, subdomain, fill));
-      }
+      render_site_tls(&mut out, name, &site, fill);
       if site.internal {
         let ranges = if site.internal_ranges.is_empty() {
           "127.0.0.0/8 ::1/128".to_string()
@@ -2709,9 +2751,7 @@ pub fn caddyfile_with_layer4(
       continue;
     }
     if site.offline {
-      if let Some(subdomain) = &site.dns {
-        out.push_str(&dns_tls(name, subdomain, fill));
-      }
+      render_site_tls(&mut out, name, &site, fill);
       if site.internal {
         let ranges = if site.internal_ranges.is_empty() {
           "127.0.0.0/8 ::1/128".to_string()
@@ -2730,9 +2770,7 @@ pub fn caddyfile_with_layer4(
       continue;
     }
     if let Some(target) = &site.redirect {
-      if let Some(subdomain) = &site.dns {
-        out.push_str(&dns_tls(name, subdomain, fill));
-      }
+      render_site_tls(&mut out, name, &site, fill);
       let code =
         route_rules::redirect_code_token(site.redirect_status);
       out.push_str(&format!("\tredir {target}{{uri}} {code}\n}}\n"));
@@ -2751,9 +2789,7 @@ pub fn caddyfile_with_layer4(
         ms / 1000
       ));
     }
-    if let Some(subdomain) = &site.dns {
-      out.push_str(&dns_tls(name, subdomain, fill));
-    }
+    render_site_tls(&mut out, name, &site, fill);
     if site.internal {
       let ranges = if site.internal_ranges.is_empty() {
         "127.0.0.0/8 ::1/128".to_string()
@@ -4244,6 +4280,10 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      acme_challenge: Default::default(),
+      acme_ca: None,
+      tls_cert: None,
+      tls_key: None,
     };
     let out = caddyfile(
       "edge",
@@ -4488,6 +4528,10 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      acme_challenge: Default::default(),
+      acme_ca: None,
+      tls_cert: None,
+      tls_key: None,
     };
     let out = caddyfile(
       "edge",
@@ -4527,6 +4571,10 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      acme_challenge: Default::default(),
+      acme_ca: None,
+      tls_cert: None,
+      tls_key: None,
     };
     let out = tunnel_compose("cf", &spec, None);
     assert!(

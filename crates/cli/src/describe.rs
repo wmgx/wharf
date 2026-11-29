@@ -356,6 +356,8 @@ fn read_when_no_args(command: &str) -> bool {
       | "gateway add"
       | "gateway forward"
       | "gateway wildcard"
+      | "gateway acme"
+      | "gateway cert"
       | "gateway error-page"
       | "gateway trusted-proxies"
       | "gateway timeouts"
@@ -489,6 +491,9 @@ fn effect(
   }
   if command == "gateway rotate-link" {
     return ("direct", &["apply"]);
+  }
+  if command == "gateway origin-cert" {
+    return ("direct", &["admin"]);
   }
   if command == "egress presets" {
     return ("read", &[]);
@@ -759,6 +764,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "gateway logs" => "access_logs",
     "server probe" => "net_probe",
     "route cert" => "cert",
+    "cert list" => "cert_board",
+    "gateway origin-cert" => "origin_cert",
     "route dns-check" => "dns_check",
     "external list" => "external",
     "audit" => "audit",

@@ -39,7 +39,7 @@ pub fn alert_in_scope(
     {
       services.contains(service)
     } else {
-      matches!(
+      (matches!(
         rule_id,
         "domain_down"
           | "cert_expiring"
@@ -50,7 +50,11 @@ pub fn alert_in_scope(
           | "route_429_surge"
           | "route_401_403_surge"
           | "route_slow_degradation"
-      ) && route_in_scope(services, world, subject)
+      ) && route_in_scope(services, world, subject))
+        || (rule_id == "custom_cert_expiring"
+          && subject.strip_prefix("route:").is_some_and(|host| {
+            route_in_scope(services, world, host)
+          }))
     }
   })
 }

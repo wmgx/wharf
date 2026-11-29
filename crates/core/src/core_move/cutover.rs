@@ -502,12 +502,37 @@ async fn render_gateways(
         crate::gate::revocations::config_key(&s.db).await?
       });
     }
+    let acme_eab = if row.spec.tls
+      == wharf_api_types::spec::GatewayTls::Auto
+      && let Some(ca) = &row.spec.acme_ca
+      && let (Some(kid_name), Some(hmac_name)) =
+        (&ca.eab_kid_secret, &ca.eab_hmac_secret)
+    {
+      let kid = snap.secrets.get(kid_name).ok_or_else(|| {
+        ApiError::not_found(format!(
+          "网关缺少 ACME EAB 密钥 {kid_name}"
+        ))
+      })?;
+      let hmac = snap.secrets.get(hmac_name).ok_or_else(|| {
+        ApiError::not_found(format!(
+          "网关缺少 ACME EAB 密钥 {hmac_name}"
+        ))
+      })?;
+      crate::caddy_validate::validate_acme_eab_fill(kid, hmac)?;
+      Some(crate::render::AcmeEabFill {
+        key_id: kid,
+        mac_key: hmac,
+      })
+    } else {
+      None
+    };
     let config = crate::snapshot::gateway_render_with_fill(
       &updated,
       &target,
       name,
       crate::render::CaddyFill {
         acme_dns: acme,
+        acme_eab,
         gate_revocation_key: key.as_deref(),
         ..Default::default()
       },

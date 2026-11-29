@@ -18,10 +18,11 @@ use wharf_api_types::{
     ServiceAction,
   },
   spec::{
-    BackupSpec, Change, Fleet, GatewayKind, GatewaySpec, GatewayTls,
-    NetworkMode, PathRoute, PortSpec, PrivateAddr, PrivateNetwork,
-    Region, RouteSpec, ServerSettings, ServiceSpec, Source, SsoMode,
-    UpdateIgnoreScope, UpdateIgnoreSpec, VolumeSpec, image_repo,
+    AcmeChallenge, BackupSpec, Change, Fleet, GatewayKind,
+    GatewaySpec, GatewayTls, NetworkMode, PathRoute, PortSpec,
+    PrivateAddr, PrivateNetwork, Region, RouteSpec, ServerSettings,
+    ServiceSpec, Source, SsoMode, UpdateIgnoreScope,
+    UpdateIgnoreSpec, VolumeSpec, image_repo,
   },
   view::{
     AccountView, AppAccountView, AutoUpdateResult,
@@ -1172,6 +1173,7 @@ async fn dispatch_command(
     }
     Command::Edge(cmd) => crate::edge::edge(c, cmd, j).await,
     Command::Dns(cmd) => crate::dns::run(c, cmd, j).await,
+    Command::Cert(cmd) => crate::cert::run(c, cmd, j).await,
     Command::Var(cmd) => crate::variables::run(c, cmd, j).await,
     Command::Bookmark(cmd) => {
       crate::bookmark::bookmark(c, cmd, j).await
@@ -5907,6 +5909,15 @@ async fn gateway(
       changes(c, vec![Change::UpsertGateway { name, spec }], apply, j)
         .await
     }
+    GatewayCmd::Acme(args) => {
+      crate::cert::gateway_acme(c, args, j).await
+    }
+    GatewayCmd::Cert(args) => {
+      crate::cert::gateway_cert(c, args, j).await
+    }
+    GatewayCmd::OriginCert(args) => {
+      crate::cert::gateway_origin_cert(c, args, j).await
+    }
     GatewayCmd::Timeouts(args) => {
       entry_protection::timeouts(c, args, j).await
     }
@@ -6069,6 +6080,7 @@ async fn gateway(
       email,
       image,
       tls,
+      acme_challenge,
       no_default,
       unset_account,
       unset_email,
@@ -6090,6 +6102,7 @@ async fn gateway(
           || email.is_some()
           || image.is_some()
           || tls.is_some()
+          || acme_challenge.is_some()
           || unset_email
           || unset_image
           || unset_account
@@ -6116,6 +6129,11 @@ async fn gateway(
         "off" => GatewayTls::Off,
         _ => GatewayTls::Auto,
       });
+      let acme_challenge =
+        acme_challenge.map(|ch| match ch.as_str() {
+          "dns" => AcmeChallenge::Dns,
+          _ => AcmeChallenge::Http,
+        });
       let spec = match old {
         Some(old) => {
           if kind.is_some_and(|k| k != old.kind) {
@@ -6133,6 +6151,8 @@ async fn gateway(
             email: email.unwrap_or_else(|| old.email.clone()),
             image: image.unwrap_or_else(|| old.image.clone()),
             tls: tls.unwrap_or(old.tls),
+            acme_challenge: acme_challenge
+              .unwrap_or(old.acme_challenge),
             account: account.unwrap_or_else(|| old.account.clone()),
             ..old.clone()
           }
@@ -6190,6 +6210,10 @@ async fn gateway(
             read_header_timeout: None,
             idle_timeout: None,
             grace_period: None,
+            acme_challenge: acme_challenge.unwrap_or_default(),
+            acme_ca: None,
+            tls_cert: None,
+            tls_key: None,
           }
         }
       };
@@ -6477,6 +6501,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       protection,
       unset_port,
       unset_backup_gateway,
+      tls_cert,
+      tls_key,
+      unset_tls_cert,
       apply,
     } => {
       let host = wharf_api_types::normalize_host(&hostname);
@@ -6516,7 +6543,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           || no_tunnel
           || internal
           || no_internal
-          || protection.has_edits())
+          || protection.has_edits()
+          || tls_cert.is_some()
+          || tls_key.is_some()
+          || unset_tls_cert)
       {
         apply.check_read_only()?;
         wharf_api_types::filter_note(
@@ -6589,6 +6619,13 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       )?;
       if unset_port {
         spec.port = None;
+      }
+      if unset_tls_cert {
+        spec.tls_cert = None;
+        spec.tls_key = None;
+      } else if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+        spec.tls_cert = Some(cert);
+        spec.tls_key = Some(key);
       }
       protection.set(&mut spec);
       changes(

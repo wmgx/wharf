@@ -129,6 +129,7 @@ async fn round(
     .collect();
   crate::rules::sync_unavailable_gateways(state, down_gateways).await;
   observe_link_certificates(state, &snap).await;
+  crate::cert_board::observe_custom_certificates(state, &snap).await;
   for (name, online) in &servers {
     crate::rules::observe(
       state,

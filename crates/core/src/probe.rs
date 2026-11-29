@@ -15,12 +15,35 @@ use wharf_api_types::view::{
 
 use crate::state::AppState;
 
+#[derive(Debug, Clone)]
+pub struct CertProbeMeta {
+  pub issuer: Option<String>,
+  pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
 static LAST: Mutex<BTreeMap<String, ProbeView>> =
+  Mutex::new(BTreeMap::new());
+static CERT_META: Mutex<BTreeMap<String, CertProbeMeta>> =
   Mutex::new(BTreeMap::new());
 
 /// 这个域名最近一次的探测结果。
 pub fn last(host: &str) -> Option<ProbeView> {
   LAST.lock().ok()?.get(host).cloned()
+}
+
+pub fn record_cert_meta(
+  host: &str,
+  issuer: Option<String>,
+  expires_at: chrono::DateTime<chrono::Utc>,
+) {
+  if let Ok(mut meta) = CERT_META.lock() {
+    meta
+      .insert(host.to_string(), CertProbeMeta { issuer, expires_at });
+  }
+}
+
+pub fn cert_meta(host: &str) -> Option<CertProbeMeta> {
+  CERT_META.lock().ok()?.get(host).cloned()
 }
 
 /// 连续失败够次数的域名。
@@ -66,6 +89,9 @@ pub(crate) fn forget(hosts: &BTreeSet<String>) {
   if let Ok(mut last) = LAST.lock() {
     last.retain(|host, _| !hosts.contains(host));
   }
+  if let Ok(mut meta) = CERT_META.lock() {
+    meta.retain(|host, _| !hosts.contains(host));
+  }
 }
 
 /// 每轮完整体检后调用。
@@ -94,6 +120,9 @@ pub async fn observe(state: &AppState, report: &DoctorReport) {
     .cloned()
     .collect::<BTreeSet<_>>();
   if let Ok(mut m) = LAST.lock() {
+    m.retain(|h, _| active.contains(h));
+  }
+  if let Ok(mut m) = CERT_META.lock() {
     m.retain(|h, _| active.contains(h));
   }
   crate::rules::retain_subjects(state, "domain_down", &active).await;

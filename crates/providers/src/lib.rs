@@ -653,6 +653,37 @@ pub fn factory(kind: &str) -> Option<&'static ProviderFactory> {
   REGISTRY.iter().find(|f| f.kind == kind)
 }
 
+/// Cloudflare Origin CA 支持的证书有效期（天）。
+pub const ORIGIN_CERT_VALIDITY_DAYS: &[u32] =
+  &[7, 30, 90, 365, 730, 1095, 5475];
+
+/// Cloudflare Origin CA 签发结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginCertResult {
+  pub id: String,
+  pub certificate: String,
+  pub expires_on: Option<String>,
+  pub hostnames: Vec<String>,
+}
+
+/// 调用 Cloudflare Origin CA 接口签发源站证书。
+pub async fn cloudflare_create_origin_cert(
+  token: &str,
+  origin_ca_key: Option<&str>,
+  csr: &str,
+  hostnames: &[String],
+  requested_validity: u32,
+) -> Result<OriginCertResult, ProviderError> {
+  cloudflare::create_origin_cert(
+    token,
+    origin_ca_key,
+    csr,
+    hostnames,
+    requested_validity,
+  )
+  .await
+}
+
 /// Longest-suffix zone match: the zone `hostname` belongs to.
 pub fn match_zone<'a>(
   zones: &'a [String],

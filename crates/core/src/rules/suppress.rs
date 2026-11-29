@@ -131,6 +131,19 @@ pub(super) fn related_servers(
       .get(subject)
       .map(|row| vec![row.spec.server.clone()])
       .unwrap_or_default(),
+    "custom_cert_expiring" => {
+      if let Some(gateway) = subject.strip_prefix("gateway:") {
+        world
+          .gateways
+          .get(gateway)
+          .map(|row| vec![row.spec.server.clone()])
+          .unwrap_or_default()
+      } else if let Some(host) = subject.strip_prefix("route:") {
+        route_servers(world, host, false)
+      } else {
+        vec![]
+      }
+    }
     "link_loss" | "tailnet_relay" => match subject.split_once('>') {
       Some((from, to)) => vec![from.to_string(), to.to_string()],
       None => vec![],

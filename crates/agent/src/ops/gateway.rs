@@ -1,5 +1,5 @@
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   fs,
   io::ErrorKind,
   path::{Path, PathBuf},
@@ -19,12 +19,36 @@ use crate::{
 use super::{CADDY_ADMIN, Ops, recovery_error};
 
 const MANAGED_GATEWAY_FILES: [&str; 2] = ["link.crt", "link.key"];
+const CERTS_SUBDIR: &str = "certs";
+
+fn is_managed_cert_file(name: &str) -> bool {
+  let Some(file) = name.strip_prefix("certs/") else {
+    return false;
+  };
+  let Some(stem) = file
+    .strip_suffix(".crt")
+    .or_else(|| file.strip_suffix(".key"))
+  else {
+    return false;
+  };
+  !stem.is_empty()
+    && stem.len() <= 80
+    && !stem.starts_with('.')
+    && !stem.contains("..")
+    && stem.bytes().all(|b| {
+      b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || matches!(b, b'.' | b'_' | b'-')
+    })
+}
 
 fn validate_names(
   extra: &BTreeMap<String, String>,
 ) -> Result<(), ApiError> {
   for name in extra.keys() {
-    if !MANAGED_GATEWAY_FILES.contains(&name.as_str()) {
+    if !MANAGED_GATEWAY_FILES.contains(&name.as_str())
+      && !is_managed_cert_file(name)
+    {
       return Err(ApiError::invalid(format!(
         "不支持的网关附属文件：{name}"
       )));
@@ -60,9 +84,44 @@ impl GatewayFiles {
       cert_changed: false,
       committed: false,
     };
-    for name in ["Caddyfile"].into_iter().chain(MANAGED_GATEWAY_FILES)
+    let mut cert_names: BTreeSet<String> = extra
+      .keys()
+      .filter(|name| is_managed_cert_file(name))
+      .cloned()
+      .collect();
+    let certs_dir = conf.join(CERTS_SUBDIR);
+    match fs::read_dir(&certs_dir) {
+      Ok(entries) => {
+        for entry in entries {
+          let entry = entry.map_err(io_err(&certs_dir))?;
+          let Some(file_name) =
+            entry.file_name().to_str().map(str::to_string)
+          else {
+            continue;
+          };
+          let rel = format!("{CERTS_SUBDIR}/{file_name}");
+          if is_managed_cert_file(&rel) {
+            cert_names.insert(rel);
+          }
+        }
+      }
+      Err(e) if e.kind() == ErrorKind::NotFound => {}
+      Err(e) => return Err(io_err(&certs_dir)(e)),
+    }
+    let has_new_certs =
+      extra.keys().any(|name| is_managed_cert_file(name));
+    if has_new_certs {
+      fs::create_dir_all(&certs_dir).map_err(io_err(&certs_dir))?;
+    }
+    let managed: Vec<String> = MANAGED_GATEWAY_FILES
+      .iter()
+      .map(|s| (*s).to_string())
+      .chain(cert_names)
+      .collect();
+    for name in std::iter::once("Caddyfile".to_string())
+      .chain(managed.iter().cloned())
     {
-      let path = conf.join(name);
+      let path = conf.join(&name);
       let old = match fs::read_to_string(&path) {
         Ok(old) => Some(old),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -75,13 +134,14 @@ impl GatewayFiles {
       } else {
         None
       };
-      if let Some(new) = extra.get(name) {
-        files.cert_changed |= old.as_ref() != Some(new);
+      if name != "Caddyfile" {
+        files.cert_changed |=
+          old.as_deref() != extra.get(&name).map(String::as_str);
       }
       files.backups.push((path, backup));
     }
     // 校验看到的文件必须与应用成功后留在磁盘上的一致。
-    for name in MANAGED_GATEWAY_FILES {
+    for name in &managed {
       let path = conf.join(name);
       if let Some(content) = extra.get(name) {
         write_private(&path, content)?;
@@ -124,6 +184,7 @@ impl Drop for GatewayFiles {
     if let Err(error) = remove(&self.conf.join("Caddyfile.next")) {
       tracing::error!("清理网关待校验配置失败：{}", error.message);
     }
+    let _ = fs::remove_dir(self.conf.join(CERTS_SUBDIR));
   }
 }
 
@@ -373,6 +434,86 @@ mod tests {
         .iter()
         .all(|name| !conf.join(name).exists())
     );
+  }
+
+  #[test]
+  fn gateway_certs_dir_validates_writes_rolls_back_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for bad in [
+      "certs/../evil.crt",
+      "certs/sub/a.crt",
+      "certs/.hidden.crt",
+      "certs/a..b.crt",
+      "certs/UPPER.crt",
+      "certs/gw.pem",
+      "certs/.crt",
+    ] {
+      assert!(
+        validate_names(&BTreeMap::from([(
+          bad.into(),
+          String::new()
+        )]))
+        .is_err(),
+        "{bad}"
+      );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path();
+    let v1 = BTreeMap::from([
+      ("certs/gw.crt".into(), "CERT_V1".into()),
+      ("certs/gw.key".into(), "KEY_V1".into()),
+    ]);
+    assert!(validate_names(&v1).is_ok());
+
+    // 首次校验失败回滚：连空 certs 目录一并清掉。
+    drop(GatewayFiles::stage(conf, "cfg1", &v1).unwrap());
+    assert_eq!(fs::read_dir(conf).unwrap().count(), 0);
+
+    // 首次提交成功，权限 0600，cert_changed 为 true。
+    let files = GatewayFiles::stage(conf, "cfg1", &v1).unwrap();
+    assert!(files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h1").unwrap();
+    for (k, v) in &v1 {
+      let path = conf.join(k);
+      assert_eq!(fs::read_to_string(&path).unwrap(), *v);
+      assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+      );
+    }
+
+    // 内容相同再次下发，cert_changed 应为 false。
+    let files = GatewayFiles::stage(conf, "cfg1", &v1).unwrap();
+    assert!(!files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h1").unwrap();
+
+    // 轮换证书失败回滚，应完整恢复旧证书。
+    let v2 = BTreeMap::from([
+      ("certs/gw.crt".into(), "CERT_V2".into()),
+      ("certs/gw.key".into(), "KEY_V2".into()),
+      ("certs/route-0123456789abcdef.crt".into(), "R_CERT".into()),
+      ("certs/route-0123456789abcdef.key".into(), "R_KEY".into()),
+    ]);
+    let files = GatewayFiles::stage(conf, "cfg2", &v2).unwrap();
+    assert!(files.cert_changed);
+    drop(files);
+    assert_eq!(
+      fs::read_to_string(conf.join("certs/gw.crt")).unwrap(),
+      "CERT_V1"
+    );
+    assert!(!conf.join("certs/route-0123456789abcdef.crt").exists());
+
+    // 清空自带证书后提交，旧文件与空 certs 目录自动清理，且 cert_changed 为 true。
+    let empty = BTreeMap::new();
+    let files = GatewayFiles::stage(conf, "cfg3", &empty).unwrap();
+    assert!(files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h3").unwrap();
+    assert!(!conf.join("certs").exists());
   }
 }
 

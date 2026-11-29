@@ -15,7 +15,9 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use wharf_api_types::spec::{GatewayKind, RouteDnsMode};
+use wharf_api_types::spec::{
+  AcmeChallenge, GatewayKind, GatewayTls, RouteDnsMode,
+};
 use wharf_providers::{Owner, RemoteRecord};
 
 use crate::{snapshot, state::AppState, world::World};
@@ -120,13 +122,18 @@ pub fn secret_name(gateway: &str) -> String {
 }
 
 pub fn allowed(world: &World, gateway: &str) -> Vec<String> {
-  let mut names = world
-    .gateways
-    .get(gateway)
-    .map(|g| g.spec.wildcard.clone())
-    .unwrap_or_default();
+  let gw = world.gateways.get(gateway);
+  let mut names =
+    gw.map(|g| g.spec.wildcard.clone()).unwrap_or_default();
+  let force_dns = gw.is_some_and(|g| {
+    g.spec.tls == GatewayTls::Auto
+      && g.spec.acme_challenge == AcmeChallenge::Dns
+  });
+  let gw_byo = gw.is_some_and(|g| g.spec.tls_cert.is_some());
   for (host, r) in &world.routes {
-    if r.spec.dns == RouteDnsMode::Manual
+    if gw_byo
+      || r.spec.tls_cert.is_some()
+      || r.spec.dns == RouteDnsMode::Manual
       || !world.route_gateways(&r.spec).contains(&gateway)
     {
       continue;
@@ -135,7 +142,9 @@ pub fn allowed(world: &World, gateway: &str) -> Vec<String> {
       if !names.iter().any(|n| n == suffix) {
         names.push(suffix.to_string());
       }
-    } else if r.spec.internal && !names.iter().any(|n| n == host) {
+    } else if (r.spec.internal || force_dns)
+      && !names.iter().any(|n| n == host)
+    {
       names.push(host.clone());
     }
   }
@@ -348,6 +357,16 @@ mod tests {
     );
     assert!(
       !allowed(&world, "other").contains(&"s3.example.com".into())
+    );
+    world.gateways.get_mut("edge").unwrap().spec.acme_challenge =
+      AcmeChallenge::Dns;
+    assert!(
+      allowed(&world, "edge").contains(&"a.example.com".into())
+    );
+    world.routes.get_mut("a.example.com").unwrap().spec.tls_cert =
+      Some("CERT_A".into());
+    assert!(
+      !allowed(&world, "edge").contains(&"a.example.com".into())
     );
   }
 

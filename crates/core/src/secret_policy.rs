@@ -274,9 +274,27 @@ pub fn other_secret_refs<'a>(
       refs.push(format!("server:{server}"));
     }
   }
+  for (gateway, row) in &world.gateways {
+    if row.spec.tls_cert.as_deref() == Some(name)
+      || row.spec.tls_key.as_deref() == Some(name)
+    {
+      refs.push(format!("gateway_cert:{gateway}"));
+    }
+    if row.spec.acme_ca.as_ref().is_some_and(|ca| {
+      ca.eab_kid_secret.as_deref() == Some(name)
+        || ca.eab_hmac_secret.as_deref() == Some(name)
+    }) {
+      refs.push(format!("gateway_acme_eab:{gateway}"));
+    }
+  }
   for (host, row) in &world.routes {
     if row.spec.auth && render::route_auth_secret(host) == name {
       refs.push(format!("route_auth:{host}"));
+    }
+    if row.spec.tls_cert.as_deref() == Some(name)
+      || row.spec.tls_key.as_deref() == Some(name)
+    {
+      refs.push(format!("route_cert:{host}"));
     }
     if route_login(&row.spec).is_some_and(|login| {
       crate::sso_login::secret_refs(login).contains(name)
