@@ -310,14 +310,17 @@ redirect=$(https -H 'Accept: text/html' -o /dev/null -w '%{redirect_url}' "$app_
 [[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]] || fail "目标控制面内存上限不符"
 wharf data backup core --json | jq -e '.to == "s1"' >/dev/null || fail "控制面备份未移到 s1"
 wharf data backup core --verify-password < "$fixture/password"
-wharf upgrade
+wharf ops upgrade
 passed "E1 / $via" "$begin"
 
 [[ $scenario != core-http ]] || exit 0
 
 begin=$SECONDS
-id=$(wharf data cleanup --server s1 --json | jq -er \
-  '.items[] | select(.kind == "core_move_retired" and .target == "/var/lib/wharf-core" and .blocked and (.expired | not) and .size_bytes > 0) | .id')
+retired=$(wharf data cleanup --server s1 --kind core_move_retired --json)
+if ! id=$(jq -er '.items[] | select(.target == "/var/lib/wharf-core" and .blocked and (.expired | not) and .size_bytes > 0) | .id' <<< "$retired"); then
+  jq -c '{items, warnings, skipped_servers}' <<< "$retired"
+  fail "旧控制面缺少保留期保护或目录大小"
+fi
 wharf data cleanup --id "$id" --apply --confirm "data-cleanup/$id" --json | jq -e --arg id "$id" \
   '.deleted == 0 and .blocked == 1 and .results[0].id == $id and (.results[0].reason | contains("保留期"))' >/dev/null
 old_stopped

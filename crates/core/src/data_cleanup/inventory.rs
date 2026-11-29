@@ -754,10 +754,13 @@ pub(super) async fn list(
         };
         warnings
           .push(format!("{server} 的清理扫描未完成（{status}）"));
+        let e = crate::log_redact::redact_error(e);
         skipped.push(CleanupSkippedServer {
           server: server.clone(),
           reason: status.into(),
-          hint: e.hint,
+          hint: e
+            .hint
+            .or((status == "scan_failed").then_some(e.message)),
         });
         (None, Some(status.to_string()))
       }
