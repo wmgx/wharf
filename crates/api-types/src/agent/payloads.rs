@@ -88,6 +88,47 @@ pub struct ServiceDisk {
   /// 挂载的命名卷：卷名 → 大小。
   #[serde(default)]
   pub volumes: std::collections::BTreeMap<String, u64>,
+  /// 容器可写层（`SizeRw`）合计字节数。
+  #[serde(default)]
+  pub writable: u64,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ContainerProcRow {
+  pub container: String,
+  pub pid: String,
+  pub user: String,
+  pub cpu_pct: f32,
+  pub mem_pct: f32,
+  pub rss_kb: u64,
+  pub command: String,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ServiceTopResult {
+  pub service: String,
+  #[serde(default)]
+  pub rows: Vec<ContainerProcRow>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct DeletedFileEntry {
+  pub pid: u32,
+  pub process: String,
+  pub path: String,
+  pub bytes: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub service: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container_name: Option<String>,
 }
 
 /// [super::AgentOp::RemoveContainers] 的结果。
@@ -857,6 +898,18 @@ pub struct GatewayApply {
 #[derive(
   Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
+pub struct HealthLogEntry {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+  pub exit_code: i64,
+  pub output: String,
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
 pub struct ContainerInfo {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub container_id: Option<String>,
@@ -873,6 +926,8 @@ pub struct ContainerInfo {
   pub status: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub health: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub health_log: Vec<HealthLogEntry>,
   #[serde(default)]
   pub image: String,
   /// 同名 compose 项目里不是 Wharf 部署的容器（compose 工作目录不是 Wharf 的项目目录）。

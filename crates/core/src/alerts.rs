@@ -80,7 +80,7 @@ async fn round(
   crate::rules::retain_subjects(state, "server_offline", &keep).await;
 
   let live = crate::views::cached_live(state, &snap.world).await;
-  let restarting: Vec<(String, bool)> = snap
+  let restarting: Vec<(String, bool, String)> = snap
     .world
     .services
     .iter()
@@ -89,12 +89,21 @@ async fn round(
       let server =
         crate::snapshot::service_runtime_server(&snap, name)?;
       let projects = live.get(server)?.as_ref().ok()?;
-      let seen = projects.get(name).is_some_and(|p| {
-        p.containers
-          .iter()
-          .any(|c| !c.foreign && c.state == "restarting")
-      });
-      Some((name.clone(), seen))
+      let (seen, detail) =
+        projects.get(name).map_or((false, String::new()), |p| {
+          let seen = p
+            .containers
+            .iter()
+            .any(|c| !c.foreign && c.state == "restarting");
+          let detail = if seen {
+            crate::status::containers_failure_hint(&p.containers)
+              .unwrap_or_default()
+          } else {
+            String::new()
+          };
+          (seen, detail)
+        });
+      Some((name.clone(), seen, detail))
     })
     .collect();
 
@@ -129,13 +138,13 @@ async fn round(
     )
     .await;
   }
-  for (name, seen) in &restarting {
+  for (name, seen, detail) in &restarting {
     crate::rules::observe(
       state,
       "container.restarting",
       name,
       f64::from(u8::from(*seen)),
-      "",
+      detail,
     )
     .await;
   }

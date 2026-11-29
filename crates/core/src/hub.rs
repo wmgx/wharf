@@ -99,6 +99,7 @@ struct Conn {
   files_upload_v2: bool,
   host_ops_v1: bool,
   service_sessions: bool,
+  obs_v1: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -440,6 +441,12 @@ impl Hub {
     lock(&self.conns)
       .get(server)
       .is_some_and(|conn| conn.host_shell)
+  }
+
+  pub fn can_obs(&self, server: &str) -> bool {
+    lock(&self.conns)
+      .get(server)
+      .is_some_and(|conn| !conn.upgrade_only && conn.obs_v1)
   }
 
   pub fn supports_runtime_v2(&self, server: &str) -> bool {
@@ -1447,6 +1454,21 @@ impl Hub {
     {
       return Err(old_host_ops_agent(server));
     }
+    if matches!(
+      &op,
+      AgentOp::ServiceTop { .. } | AgentOp::DiskGhostFiles { .. }
+    ) && (conn.upgrade_only || !conn.obs_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::AgentFailed,
+          format!("服务器 {server} 的 agent 版本旧，不支持深度观测"),
+        )
+        .with_hint(format!(
+          "运行 wharf server upgrade {server} 后重试"
+        )),
+      );
+    }
     if matches!(&op, AgentOp::CrashGuard(_))
       && (conn.upgrade_only || !conn.crash_guard)
     {
@@ -2053,6 +2075,7 @@ async fn handle_socket(
     files_upload_v2,
     host_ops_v1,
     service_sessions,
+    obs_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2257,6 +2280,7 @@ async fn handle_socket(
     files_upload_v2,
     host_ops_v1,
     service_sessions,
+    obs_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,

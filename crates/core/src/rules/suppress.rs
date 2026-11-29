@@ -61,6 +61,8 @@ pub(super) fn related_servers(
     "server_offline" => vec![],
     "host_cpu_high"
     | "host_mem_high"
+    | "host_swap_high"
+    | "host_swap_thrash"
     | "inode_high"
     | "agent_mem_high"
     | "traffic_quota"

@@ -120,6 +120,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(wharf_api_types::view::ExtractedSecretItem),
     ),
     ("server_view", schema_for!(view::ServerView)),
+    ("server_disk", schema_for!(view::DiskView)),
     ("service_render", schema_for!(view::ServiceRenderView)),
     ("crash-guard", schema_for!(view::CrashGuardView)),
     ("service-repair", schema_for!(view::RepairView)),

@@ -72,6 +72,8 @@ fn expiry_ok(c: &Ctx) -> Event {
 pub(super) const RULES: &[Rule] = &[
   resources::HOST_CPU,
   resources::HOST_MEM,
+  resources::HOST_SWAP,
+  resources::HOST_SWAP_THRASH,
   resources::SERVICE_MEM,
   resources::INODE,
   resources::MEM_FORECAST,
@@ -288,10 +290,15 @@ pub(super) const RULES: &[Rule] = &[
     default_level: AlertLevel::Urgent,
     key: |s| format!("restart.{s}"),
     fire: |c| {
+      let extra = if c.detail.is_empty() {
+        String::new()
+      } else {
+        format!("\n容器状态：{}\n", c.detail)
+      };
       ev(
         format!("服务 {} 的容器在反复重启", c.subject),
         format!(
-          "最近 10 分钟里有 {} 次看到容器处于重启中，多半是启动就崩溃。看日志：wharf service logs {}",
+          "最近 10 分钟里有 {} 次看到容器处于重启中，多半是启动就崩溃。{extra}看日志：wharf service logs {}",
           c.for_n, c.subject
         ),
       )

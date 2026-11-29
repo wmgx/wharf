@@ -61,6 +61,7 @@ fn old_hello_has_no_host_shell_capability() {
     files_upload_v2,
     host_ops_v1,
     service_sessions,
+    obs_v1,
     gateway_probe,
     frpc_reload,
     ..
@@ -104,6 +105,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!files_upload_v2);
   assert!(!host_ops_v1);
   assert!(!service_sessions);
+  assert!(!obs_v1);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -198,6 +200,7 @@ fn old_core_ignores_new_hello_capability() {
     files_upload_v2: false,
     host_ops_v1: false,
     service_sessions: false,
+    obs_v1: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -540,6 +543,7 @@ impl Hub {
         files_upload_v2: false,
         host_ops_v1: false,
         service_sessions: false,
+        obs_v1: false,
         upgrade_only: false,
       },
     );
@@ -729,6 +733,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     files_upload_v2: false,
     host_ops_v1: false,
     service_sessions: false,
+    obs_v1: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -828,9 +833,54 @@ fn probe_connection(
     files_upload_v2: false,
     host_ops_v1: false,
     service_sessions: false,
+    obs_v1: false,
     upgrade_only: false,
   };
   (conn, rx)
+}
+
+impl Hub {
+  pub(crate) fn set_obs_v1(&self, server: &str, enabled: bool) {
+    if let Some(conn) = lock(&self.conns).get_mut(server) {
+      conn.obs_v1 = enabled;
+    }
+  }
+}
+
+#[tokio::test]
+async fn obs_v1_capability_defaults_false_for_old_agent() {
+  let state = crate::rules::tests::test_state();
+  let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let hit = called.clone();
+  state.hub.mock_agent("s1", false, move |_| {
+    hit.store(true, Ordering::SeqCst);
+    Ok(serde_json::Value::Null)
+  });
+  assert!(!state.hub.can_obs("s1"));
+  for op in [
+    AgentOp::ServiceTop {
+      project: "web".into(),
+      limit: 5,
+    },
+    AgentOp::DiskGhostFiles {
+      min_bytes: 0,
+      limit: 10,
+    },
+  ] {
+    let err = state
+      .hub
+      .call::<serde_json::Value>(
+        "s1",
+        op,
+        Duration::from_secs(2),
+        None,
+        &CancellationToken::new(),
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AgentFailed);
+  }
+  assert!(!called.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
-use wharf_api_types::agent::AgentOp;
+use wharf_api_types::agent::{
+  AgentOp, ContainerProcRow, ServiceTopResult,
+};
 
 use crate::{db, notify::Event, snapshot, state::AppState};
 
@@ -103,6 +105,16 @@ pub async fn enrich(
         crate::disk::top_text(&top)
       ));
     }
+    if let Some(ghost) =
+      crate::disk::ghost_summary(state, server).await
+    {
+      event.body.push_str(&format!("\n{ghost}"));
+    }
+  }
+  if let Some(section) =
+    capture_process_snapshot(state, rule, subject, &event.title).await
+  {
+    event.body.push_str(&section);
   }
   if let Some(url) = crate::join::default_url(state).await {
     event.body.push_str(&format!(
@@ -112,6 +124,187 @@ pub async fn enrich(
     ));
   }
   event
+}
+
+async fn capture_process_snapshot(
+  state: &AppState,
+  rule: &str,
+  subject: Option<&str>,
+  title: &str,
+) -> Option<String> {
+  let subject = subject?;
+  let is_host_rule = matches!(
+    rule,
+    "host_cpu_high"
+      | "host_mem_high"
+      | "host_swap_high"
+      | "host_swap_thrash"
+  );
+  let is_svc_rule = !is_host_rule
+    && (matches!(rule, "svc_mem_near_limit" | "oom_killed")
+      || is_custom_resource_rule(state, rule).await);
+  if !is_host_rule && !is_svc_rule {
+    return None;
+  }
+  let snap = snapshot::load(&state.db).await.ok()?;
+  let (server, service, limit) = if is_svc_rule {
+    let server =
+      snapshot::service_runtime_server(&snap, subject)?.to_string();
+    (server, subject.to_string(), 8u32)
+  } else {
+    let by_cpu = rule == "host_cpu_high";
+    let svc = top_service_on_server(&snap, subject, by_cpu)?;
+    (subject.to_string(), svc, 5u32)
+  };
+  if !state.hub.can_obs(&server) {
+    return None;
+  }
+  let top = tokio::time::timeout(
+    Duration::from_secs(6),
+    state.hub.call::<ServiceTopResult>(
+      &server,
+      AgentOp::ServiceTop {
+        project: service.clone(),
+        limit,
+      },
+      Duration::from_secs(5),
+      None,
+      &CancellationToken::new(),
+    ),
+  )
+  .await
+  .ok()?
+  .ok()?;
+  if top.rows.is_empty() {
+    return None;
+  }
+  let table = format_process_snapshot(&top.rows);
+  save_resource_snapshot(state, &service, rule, title, &table).await;
+  Some(format!("\n进程快照（服务 {service}）：\n{table}"))
+}
+
+async fn is_custom_resource_rule(
+  state: &AppState,
+  rule: &str,
+) -> bool {
+  let name = rule.to_string();
+  state
+    .db
+    .call(move |c| {
+      let metric: Option<String> = c
+        .query_row(
+          "SELECT metric FROM alert_custom_rules WHERE name = ?1",
+          [name],
+          |r| r.get(0),
+        )
+        .optional()
+        .map_err(db::sql_err)?;
+      Ok(matches!(
+        metric.as_deref(),
+        Some("svc.cpu" | "svc.mem" | "svc.mem_pct")
+      ))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn top_service_on_server(
+  snap: &snapshot::Snapshot,
+  server: &str,
+  by_cpu: bool,
+) -> Option<String> {
+  if let Some(metrics) = snap
+    .agent(server)
+    .and_then(|a| a.report.as_ref())
+    .and_then(|r| r.metrics.as_ref())
+  {
+    let best = metrics
+      .projects
+      .iter()
+      .filter(|(name, _)| {
+        snap.world.services.get(name.as_str()).is_some_and(|row| {
+          !row.spec.stopped
+            && snapshot::service_runtime_server(snap, name)
+              == Some(server)
+        })
+      })
+      .max_by(|(_, a), (_, b)| {
+        if by_cpu {
+          a.cpu.total_cmp(&b.cpu)
+        } else {
+          a.mem.cmp(&b.mem)
+        }
+      })
+      .map(|(name, _)| name.clone());
+    if best.is_some() {
+      return best;
+    }
+  }
+  snap
+    .world
+    .services
+    .iter()
+    .find(|(name, row)| {
+      !row.spec.stopped
+        && snapshot::service_runtime_server(snap, name)
+          == Some(server)
+    })
+    .map(|(name, _)| name.clone())
+}
+
+fn format_process_snapshot(rows: &[ContainerProcRow]) -> String {
+  rows
+    .iter()
+    .map(|r| {
+      format!(
+        "  {}  PID {}  CPU {:.1}%  RSS {:.1} MiB  {}",
+        r.container,
+        r.pid,
+        r.cpu_pct,
+        r.rss_kb as f64 / 1024.0,
+        r.command
+      )
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+async fn save_resource_snapshot(
+  state: &AppState,
+  service: &str,
+  rule: &str,
+  title: &str,
+  snapshot_text: &str,
+) {
+  let Some(_write) = state.core_move.background_write("保存进程快照")
+  else {
+    return;
+  };
+  let now = db::now_ms();
+  let cutoff = now - 14 * 86_400_000;
+  let service = service.to_string();
+  let rule = rule.to_string();
+  let title = title.to_string();
+  let snapshot_text = snapshot_text.to_string();
+  let _ = state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO resource_snapshots (at, service, rule, title, snapshot)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![now, service, rule, title, snapshot_text],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "DELETE FROM resource_snapshots
+         WHERE at < ?1
+            OR id NOT IN (SELECT id FROM resource_snapshots ORDER BY id DESC LIMIT 200)",
+        [cutoff],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await;
 }
 
 /// 服务器恢复在线：离线了多久，这台机器上的服务现在是不是都起来了。
@@ -206,8 +399,10 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
   let name = urlencoding::encode(subject);
   match rule {
     "server_offline" | "host_cpu_high" | "host_mem_high"
-    | "inode_high" | "agent_mem_high" | "clock_skew"
-    | "traffic_quota" => format!("/servers/{name}"),
+    | "host_swap_high" | "host_swap_thrash" | "inode_high"
+    | "agent_mem_high" | "clock_skew" | "traffic_quota" => {
+      format!("/servers/{name}")
+    }
     "disk_forecast" => format!("/servers/{name}?tab=disk"),
     "container_restarting" | "http_5xx" | "oom_killed" => {
       format!("/services/{name}?tab=logs")
@@ -353,5 +548,89 @@ mod tests {
     let out = redact_and_trim(&logs, &[]);
     assert!(out.len() <= 2000);
     assert_eq!(out.lines().last(), logs.lines().last());
+  }
+
+  #[tokio::test]
+  async fn resource_alert_captures_snapshot_and_merges_timeline() {
+    let state = crate::rules::tests::test_state();
+    state
+      .db
+      .call(|c| {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "service".into(),
+            name: "web".into(),
+            spec: serde_json::json!({
+              "server": "s1",
+              "source": {"image": "nginx:alpine"}
+            }),
+            meta: serde_json::json!({}),
+          },
+        )?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    state.hub.mock_agent("s1", false, |op| match op {
+      AgentOp::ServiceTop { project, .. } => Ok(serde_json::json!({
+        "service": project,
+        "rows": [{
+          "container": "web",
+          "pid": "42",
+          "user": "app",
+          "cpu_pct": 95.0,
+          "mem_pct": 88.0,
+          "rss_kb": 524288,
+          "command": "node server.js"
+        }]
+      })),
+      other => Err(wharf_api_types::ApiError::invalid(format!(
+        "unexpected {other:?}"
+      ))),
+    });
+    state.hub.set_obs_v1("s1", true);
+
+    let ev = enrich(
+      &state,
+      "svc_mem_near_limit",
+      Some("web"),
+      Event {
+        title: "服务 web 内存接近上限".into(),
+        body: "当前 92%".into(),
+      },
+    )
+    .await;
+    assert!(ev.body.contains("进程快照（服务 web）"));
+    assert!(ev.body.contains("PID 42"));
+    assert!(ev.body.contains("node server.js"));
+
+    let items = state
+      .db
+      .call(|c| {
+        crate::timeline::read_for_test(c, "web", i64::MAX, 20)
+          .map_err(db::sql_err)
+      })
+      .await
+      .unwrap();
+    let snap_item = items
+      .iter()
+      .find(|i| i.kind == "resource")
+      .expect("时间线应包含进程快照");
+    assert!(
+      snap_item
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("node server.js"))
+    );
   }
 }

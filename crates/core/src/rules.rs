@@ -175,6 +175,8 @@ pub(crate) fn subject_resources<'a>(
   match rule {
     "host_cpu_high"
     | "host_mem_high"
+    | "host_swap_high"
+    | "host_swap_thrash"
     | "inode_high"
     | "agent_mem_high"
     | "traffic_quota"

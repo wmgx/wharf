@@ -423,6 +423,18 @@ impl Docker {
                   .get(&c.name)
                   .filter(|o| o.container_id.is_some())
                   .map(|o| o.observed_at),
+                health_log: finished
+                  .get(&c.name)
+                  .filter(|o| {
+                    c.health.as_deref() != Some("healthy")
+                      || c.state != "running"
+                      || o
+                        .health_log
+                        .last()
+                        .is_some_and(|e| e.exit_code != 0)
+                  })
+                  .map(|o| o.health_log.clone())
+                  .unwrap_or_default(),
                 ..c
               })
               .collect(),
@@ -2519,6 +2531,7 @@ pub fn parse_ps(
         state: ps.state,
         status: ps.status,
         health,
+        health_log: Vec::new(),
         image: ps.image,
         foreign: false,
         finished_at: None,
@@ -3405,7 +3418,7 @@ case "$1" in
   inspect)
     for name in "$@"; do
       if [ "$name" = app-init ]; then
-        printf '/app-init\t2026-01-01T00:00:00Z\t0\tno\t0\n'
+        printf '{"name":"/app-init","id":"","restart_count":0,"finished_at":"2026-01-01T00:00:00Z","exit_code":0,"restart_policy":"no","max_retry":0,"health_log":[]}\n'
       fi
     done
     ;;

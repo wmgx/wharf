@@ -861,6 +861,27 @@ impl Ops {
         .await?;
         Ok(Value::Null)
       }
+      AgentOp::ServiceTop { project, limit } => {
+        check_project(&project)?;
+        to_value(
+          crate::top_snapshot::collect(
+            &self.docker,
+            &project,
+            limit,
+            ctx,
+          )
+          .await?,
+        )
+      }
+      AgentOp::DiskGhostFiles { min_bytes, limit } => to_value(
+        crate::ghost_files::collect(
+          &self.docker,
+          min_bytes,
+          limit,
+          ctx,
+        )
+        .await?,
+      ),
       // 要接收输入，由连接那边直接处理。
       AgentOp::Terminal(_)
       | AgentOp::HostTerminal { .. }

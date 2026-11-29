@@ -1497,7 +1497,14 @@ fn container_of_service(
         || (c.is_running()
           && c.health.as_deref() == Some("unhealthy"))
     })
-    .map(|c| format!("{} {}", c.service, c.status))
+    .map(|c| {
+      let detail = crate::status::container_failure_detail(c);
+      if detail.is_empty() {
+        format!("{} {}", c.service, c.status)
+      } else {
+        format!("{} {}［{detail}］", c.service, c.status)
+      }
+    })
     .collect();
   let expected =
     crate::render::service_expected_components(service, &row.spec);

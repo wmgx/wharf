@@ -2411,53 +2411,83 @@ async fn server(
     }
     ServerCmd::Disk { name, measure } => {
       let path = format!("/api/servers/{}/disk", seg(&name));
-      let mut v: Value = if measure {
+      let mut v: wharf_api_types::view::DiskView = if measure {
         c.post(&format!("{path}/measure"), &json!({})).await?
       } else {
         c.get(&path).await?
       };
-      if let Some(rows) = v["rows"].as_array_mut() {
-        rows.sort_by_key(|r| {
-          std::cmp::Reverse(r["total"].as_u64().unwrap_or(0))
-        });
-      }
+      v.rows.sort_by_key(|r| std::cmp::Reverse(r.total));
       out(j, &v, |v| {
-        let rows = v["rows"].as_array().cloned().unwrap_or_default();
-        if rows.is_empty() {
+        if v.rows.is_empty() && v.ghost_files.is_empty() {
           println!("还没有测量结果，用 --measure 现在测一次");
           return;
         }
-        let gb = |b: &Value| {
-          let b = b.as_f64().unwrap_or(0.0);
+        let sz = |b: u64| {
+          let b = b as f64;
           if b >= 1024.0 * 1024.0 * 1024.0 {
             format!("{:.1}G", b / 1024.0 / 1024.0 / 1024.0)
           } else {
             format!("{:.0}M", b / 1024.0 / 1024.0)
           }
         };
-        println!(
-          "{:<24}{:>8}{:>8}{:>8}{:>8}{:>10}",
-          "服务", "合计", "数据", "日志", "数据卷", "7 天增长"
-        );
-        for r in rows {
-          let name = r["name"].as_str().unwrap_or("");
-          let name = if r["shared"].as_bool() == Some(true) {
-            format!("{name}（共用卷）")
-          } else {
-            name.to_string()
-          };
-          let week = match r["week"].as_i64() {
-            Some(w) if w >= 0 => format!("+{}", gb(&json!(w))),
-            Some(w) => format!("-{}", gb(&json!(-w))),
-            None => "-".into(),
-          };
+        if !v.rows.is_empty() {
           println!(
-            "{name:<24}{:>8}{:>8}{:>8}{:>8}{week:>10}",
-            gb(&r["total"]),
-            gb(&r["data"]),
-            gb(&r["logs"]),
-            gb(&r["vols"])
+            "{:<24}{:>8}{:>8}{:>8}{:>8}{:>8}{:>10}",
+            "服务",
+            "合计",
+            "数据",
+            "日志",
+            "数据卷",
+            "可写层",
+            "7 天增长"
           );
+          for r in &v.rows {
+            let name = if r.shared {
+              format!("{}（共用卷）", r.name)
+            } else {
+              r.name.clone()
+            };
+            let week = match r.week {
+              Some(w) if w >= 0 => format!("+{}", sz(w as u64)),
+              Some(w) => format!("-{}", sz(w.unsigned_abs())),
+              None => "-".into(),
+            };
+            println!(
+              "{name:<24}{:>8}{:>8}{:>8}{:>8}{:>8}{week:>10}",
+              sz(r.total),
+              sz(r.data),
+              sz(r.logs),
+              sz(r.vols),
+              sz(r.writable)
+            );
+          }
+          for r in &v.rows {
+            if let Some(hint) = &r.writable_hint {
+              println!("提示 [{}]：{hint}", r.name);
+            }
+          }
+        }
+        if !v.ghost_files.is_empty() {
+          println!(
+            "\n未释放的已删除大文件（合计 {}，重启对应容器/进程可释放）：",
+            sz(v.ghost_bytes)
+          );
+          for f in &v.ghost_files {
+            let owner = match (&f.service, &f.container_name) {
+              (Some(svc), Some(cname)) => format!("{svc}/{cname}"),
+              (Some(svc), None) => svc.clone(),
+              (None, Some(cname)) => cname.clone(),
+              (None, None) => {
+                format!("宿主机 pid={} {}", f.pid, f.process)
+              }
+            };
+            println!(
+              "  {:>8}  {:<28}  {}",
+              sz(f.bytes),
+              owner,
+              f.path
+            );
+          }
         }
       });
       Ok(())
@@ -3017,6 +3047,7 @@ async fn service(
               .join("、")
           );
         }
+        print::container_diagnostics(&v.containers);
       });
       Ok(())
     }
@@ -3423,6 +3454,11 @@ async fn service(
             result,
             item.actor.as_deref().unwrap_or_default()
           );
+          if let Some(detail) = item.detail.as_deref() {
+            for line in detail.lines() {
+              println!("    {line}");
+            }
+          }
         }
       });
       Ok(())

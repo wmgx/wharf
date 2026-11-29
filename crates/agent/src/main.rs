@@ -36,6 +36,7 @@ mod exposure;
 mod external;
 mod files;
 mod forward;
+mod ghost_files;
 mod gw_stats;
 mod helper;
 mod host;
@@ -65,6 +66,7 @@ mod sync;
 mod task;
 mod task_artifacts;
 mod terminal;
+mod top_snapshot;
 mod upgrade;
 mod workload_egress;
 

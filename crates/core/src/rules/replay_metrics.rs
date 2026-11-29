@@ -41,6 +41,8 @@ impl ReplayMetric {
     match rule_id {
       "host_cpu_high" => Some(Self::Direct("host.cpu")),
       "host_mem_high" => Some(Self::HostMemPct),
+      "host_swap_high" => Some(Self::Direct("host.swap_pct")),
+      "host_swap_thrash" => Some(Self::Direct("host.swap_io")),
       "inode_high" => Some(Self::Direct("host.inode_pct")),
       "agent_mem_high" => Some(Self::AgentMemPct),
       "svc_mem_near_limit" => Some(Self::SvcMemPct),
@@ -61,6 +63,12 @@ impl ReplayMetric {
       "p95" | "req.p95" => Ok((Self::Direct("req.p95"), "req.p95")),
       "host.cpu" => Ok((Self::Direct("host.cpu"), "host.cpu")),
       "host.mem_pct" => Ok((Self::HostMemPct, "host.mem_pct")),
+      "host.swap_pct" => {
+        Ok((Self::Direct("host.swap_pct"), "host.swap_pct"))
+      }
+      "host.swap_io" => {
+        Ok((Self::Direct("host.swap_io"), "host.swap_io"))
+      }
       "host.inode_pct" => {
         Ok((Self::Direct("host.inode_pct"), "host.inode_pct"))
       }
@@ -78,6 +86,8 @@ impl ReplayMetric {
     match self {
       Self::Direct(name) => match name {
         "host.cpu" => &["host.cpu"],
+        "host.swap_pct" => &["host.swap_pct"],
+        "host.swap_io" => &["host.swap_io"],
         "host.inode_pct" => &["host.inode_pct"],
         "link.loss" => &["link.loss"],
         "svc.cpu" => &["svc.cpu"],
@@ -105,8 +115,13 @@ impl ReplayMetric {
   fn is_report_metric(self) -> bool {
     matches!(
       self,
-      Self::Direct("host.cpu" | "host.inode_pct" | "svc.cpu")
-        | Self::SvcMemMb
+      Self::Direct(
+        "host.cpu"
+          | "host.swap_pct"
+          | "host.swap_io"
+          | "host.inode_pct"
+          | "svc.cpu"
+      ) | Self::SvcMemMb
         | Self::HostMemPct
         | Self::AgentMemPct
         | Self::SvcMemPct
