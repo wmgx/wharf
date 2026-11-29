@@ -13,7 +13,7 @@ use wharf_api_types::{
 
 use crate::{
   docker::{CONFIG_HASH_FILE, io_err, write_private},
-  exec::{Cmd, Ctx},
+  exec::Ctx,
 };
 
 use super::{CADDY_ADMIN, Ops, recovery_error};
@@ -166,16 +166,9 @@ impl Ops {
         &apply.extra_files,
       )?;
       ctx.say("校验 Caddy 配置");
-      Cmd::new(&self.docker.bin)
-        .args([
-          "run",
-          "--rm",
-          "--label",
-          "wharf.temp=1",
-          "--network",
-          "none",
-          "-v",
-        ])
+      let helper = crate::helper::name("caddy-validate");
+      let cmd = crate::helper::run_cmd(&self.docker, &helper)
+        .args(["--network", "none", "-v"])
         .arg(format!("{}:/etc/caddy:ro", conf.display()))
         .args([
           apply.image.as_str(),
@@ -186,8 +179,8 @@ impl Ops {
           "--adapter",
           "caddyfile",
         ])
-        .timeout(Duration::from_secs(60))
-        .run(ctx)
+        .timeout(Duration::from_secs(60));
+      crate::helper::run_and_cleanup(&self.docker, &helper, cmd, ctx)
         .await?
         .check("caddy validate")?;
 

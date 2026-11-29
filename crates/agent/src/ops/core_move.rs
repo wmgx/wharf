@@ -329,7 +329,7 @@ impl Ops {
         }
         if uses_core_data(&core) && watch.retired_inode.is_none() {
           watch.retired_inode =
-            Some(self.retired_inode(&core, &job.move_id, ctx).await?);
+            Some(self.retired_inode(&core, ctx).await?);
         }
         watch.retire_at = Some(
           expires_at.max(unix_ms().saturating_add(7 * 86_400_000)),
@@ -361,7 +361,7 @@ impl Ops {
         }
         if uses_core_data(&core) && watch.retired_inode.is_none() {
           watch.retired_inode =
-            Some(self.retired_inode(&core, &job.move_id, ctx).await?);
+            Some(self.retired_inode(&core, ctx).await?);
         }
         watch
           .retire_at
@@ -600,16 +600,28 @@ impl Ops {
   async fn retired_inode(
     &self,
     core: &serde_json::Value,
-    move_id: &str,
     ctx: &Ctx,
   ) -> Result<String, ApiError> {
     let image = core_image(core)?;
-    let name = format!("wharf-core-retention-{move_id}");
-    let result = self.docker.cmd().args([
-      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
-      "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
-      "--entrypoint", "/usr/bin/stat", image, "-c", "%d:%i", "/retired"
-    ]).timeout(Duration::from_secs(20)).run(ctx).await;
+    let name = crate::helper::name("core-retention");
+    let cmd = crate::helper::run_cmd(&self.docker, &name)
+      .args([
+        "--pull=never",
+        "--network",
+        "none",
+        "--mount",
+        "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
+        "--entrypoint",
+        "/usr/bin/stat",
+        image,
+        "-c",
+        "%d:%i",
+        "/retired",
+      ])
+      .timeout(Duration::from_secs(20));
+    let result =
+      crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
+        .await;
     match result {
       Ok(out)
         if out.success
@@ -622,10 +634,7 @@ impl Ops {
       {
         Ok(out.stdout.trim().to_owned())
       }
-      _ => {
-        crate::build::remove_container(&self.docker, &name).await;
-        Err(journal_error())
-      }
+      _ => Err(journal_error()),
     }
   }
 
@@ -642,36 +651,48 @@ impl Ops {
     if !uses_core_data(&core) {
       return Err(invalid());
     }
-    let mut blocked_by = self
+    let mut blockers = self
       .docker
-      .bind_mount_users(Path::new("/var/lib/wharf-core"), ctx)
+      .bind_mount_blockers(Path::new("/var/lib/wharf-core"), ctx)
       .await?;
     if core["State"]["Status"] == "exited" {
-      blocked_by.retain(|name| name != "wharf-core");
+      blockers.retain(|b| b.container != "wharf-core");
     }
+    let blocked_by = blockers
+      .iter()
+      .map(crate::docker::MountBlocker::display)
+      .collect();
     let mut stat = PathCleanupStat {
       exists: true,
       blocked_by,
       ..Default::default()
     };
     if sizes {
-      let name = format!("wharf-core-scan-{move_id}");
-      let result = self.docker.cmd().args([
-        "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
-        "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
-        "--entrypoint", "/usr/bin/du", core_image(&core)?, "-sbx", "/retired",
-      ]).timeout(Duration::from_secs(10)).run(ctx).await;
-      match result {
-        Ok(out) if out.success => {
-          stat.size_bytes = out
-            .stdout
-            .split_whitespace()
-            .next()
-            .and_then(|bytes| bytes.parse().ok());
-        }
-        _ => {
-          crate::build::remove_container(&self.docker, &name).await
-        }
+      let name = crate::helper::name("core-scan");
+      let cmd = crate::helper::run_cmd(&self.docker, &name)
+        .args([
+          "--pull=never",
+          "--network",
+          "none",
+          "--mount",
+          "type=bind,src=/var/lib/wharf-core,dst=/retired,readonly,bind-recursive=disabled",
+          "--entrypoint",
+          "/usr/bin/du",
+          core_image(&core)?,
+          "-sbx",
+          "/retired",
+        ])
+        .timeout(Duration::from_secs(10));
+      if let Ok(out) =
+        crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
+          .await
+        && out.success
+      {
+        stat.size_bytes = out
+          .stdout
+          .split_whitespace()
+          .next()
+          .and_then(|bytes| bytes.parse().ok());
       }
     }
     Ok(stat)
@@ -707,10 +728,10 @@ impl Ops {
       || !uses_core_data(&core)
       || !self
         .docker
-        .bind_mount_users(Path::new(DATA), ctx)
+        .bind_mount_blockers(Path::new(DATA), ctx)
         .await?
         .iter()
-        .any(|name| name != "wharf-core")
+        .any(|b| b.container != "wharf-core")
     {
       return Err(ApiError::new(
         ErrorCode::Conflict,
@@ -733,19 +754,16 @@ impl Ops {
         "旧数据目录没有可验证的保留记录",
       )
     })?;
-    let name = format!(
-      "wharf-core-cleanup-{}",
-      req.extra_project.as_deref().unwrap_or_default()
-    );
+    let name = crate::helper::name("core-cleanup");
     let result = self.core_docker(&[
-      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--pull=never", "--network", "none",
+      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--label", crate::helper::LABEL, "--pull=never", "--network", "none",
       "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,bind-recursive=disabled",
       "--entrypoint", "/bin/sh", image, "-ec",
       "test \"$(stat -c '%d:%i' /retired)\" = \"$1\" && exec find /retired -xdev -mindepth 1 -delete",
       "cleanup", inode
     ], ctx).await;
     if result.is_err() {
-      crate::build::remove_container(&self.docker, &name).await;
+      crate::helper::force_remove(&self.docker, &name).await;
       result?;
     }
     self.core_docker(&["rm", id], ctx).await?;

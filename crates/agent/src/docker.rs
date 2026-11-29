@@ -1082,8 +1082,8 @@ impl Docker {
     self.write_project_env(project, None)?;
     if remove_srv_data {
       let path = Path::new("/srv").join(project);
-      let users = self.bind_mount_users(&path, ctx).await?;
-      if let Err(e) = check_purge_mounts(project, &users) {
+      let blockers = self.bind_mount_blockers(&path, ctx).await?;
+      if let Err(e) = check_purge_mounts(project, &blockers) {
         ctx.say(e.message.clone());
         let _ = clean_project_dir(&dir);
         return Err(e);
@@ -1100,14 +1100,14 @@ impl Docker {
     Ok(())
   }
 
-  pub async fn bind_mount_users(
+  pub(crate) async fn bind_mount_blockers(
     &self,
     target: &Path,
     ctx: &Ctx,
-  ) -> Result<Vec<String>, ApiError> {
+  ) -> Result<Vec<MountBlocker>, ApiError> {
     let mounts =
       self.inspect_container_mounts(true, false, ctx).await?;
-    Ok(containers_using_path(target, &mounts))
+    Ok(containers_using_path_blockers(target, &mounts))
   }
 
   pub async fn inspect_bind_mount_users(
@@ -1137,7 +1137,7 @@ impl Docker {
       mount_users(
         &[PathBuf::from(&query.path)],
         query.writable_only,
-        mounts.into_iter().filter(|m| {
+        mounts.into_iter().map(|m| m.user).filter(|m| {
           m.project
             .as_ref()
             .is_none_or(|p| !query.exclude_projects.contains(p))
@@ -1157,7 +1157,12 @@ impl Docker {
   {
     let mounts =
       self.inspect_container_mounts(false, false, ctx).await?;
-    Ok(active_mount_users(targets, project, writable_only, mounts))
+    Ok(active_mount_users(
+      targets,
+      project,
+      writable_only,
+      mounts.into_iter().map(|m| m.user).collect(),
+    ))
   }
 
   async fn inspect_container_mounts(
@@ -1165,8 +1170,7 @@ impl Docker {
     all: bool,
     include_volumes: bool,
     ctx: &Ctx,
-  ) -> Result<Vec<wharf_api_types::agent::BindMountUser>, ApiError>
-  {
+  ) -> Result<Vec<ContainerMount>, ApiError> {
     let timeout = Duration::from_secs(30);
     let out = self
       .cmd()
@@ -1181,11 +1185,7 @@ impl Docker {
     }
     let out = self
       .cmd()
-      .args([
-        "inspect",
-        "--format",
-        r#"{{json .Name}} {{json (index .Config.Labels "wharf.system")}} {{json (index .Config.Labels "com.docker.compose.project")}} {{json .Mounts}}"#,
-      ])
+      .args(["inspect", "--format", BIND_MOUNT_INSPECT_FORMAT])
       .args(ids.iter().copied())
       .timeout(timeout)
       .run(ctx)
@@ -1784,6 +1784,80 @@ pub(crate) fn normalize_abs(path: &Path) -> Option<PathBuf> {
   Some(result)
 }
 
+pub(crate) const BIND_MOUNT_INSPECT_FORMAT: &str = r#"[{{json .Name}},{{json .State.Status}},{{json .Config.Labels}},{{json .Mounts}}]"#;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContainerMount {
+  pub(crate) user: wharf_api_types::agent::BindMountUser,
+  pub(crate) state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountBlocker {
+  pub(crate) container: String,
+  pub(crate) state: Option<String>,
+}
+
+impl MountBlocker {
+  pub(crate) fn is_stopped(&self) -> bool {
+    matches!(
+      self.state.as_deref(),
+      Some("created" | "exited" | "dead")
+    )
+  }
+
+  /// 面向用户的占用展示：区分运行中与未启动/已停止（Created/Exited/Dead）容器。
+  pub(crate) fn display(&self) -> String {
+    match self.state.as_deref() {
+      Some("created") => {
+        format!("{}（未启动/Created）", self.container)
+      }
+      Some("exited") => {
+        format!("{}（已停止/Exited）", self.container)
+      }
+      Some("dead") => {
+        format!("{}（已异常停止/Dead）", self.container)
+      }
+      _ => self.container.clone(),
+    }
+  }
+}
+
+pub(crate) fn format_mount_blockers(
+  blockers: &[MountBlocker],
+) -> String {
+  let mut running = Vec::new();
+  let mut stopped = Vec::new();
+  let mut unknown = Vec::new();
+  for b in blockers {
+    match b.state.as_deref() {
+      Some("created" | "exited" | "dead") => {
+        stopped.push(b.display());
+      }
+      Some("running" | "restarting" | "paused") => {
+        running.push(b.container.clone());
+      }
+      _ => unknown.push(b.container.clone()),
+    }
+  }
+  let mut parts = Vec::new();
+  if !running.is_empty() {
+    parts.push(format!("运行中：{}", running.join("、")));
+  }
+  if !stopped.is_empty() {
+    parts.push(format!("未运行：{}", stopped.join("、")));
+  }
+  if !unknown.is_empty() {
+    parts.push(unknown.join("、"));
+  }
+  parts.join("；")
+}
+
+/// 清数据挂载检查只认目标目录本身或其子目录，不把挂载 `/`、`/srv` 等上级目录算作占用。
+fn mount_targets_path(target: &Path, mount: &Path) -> bool {
+  mount.starts_with(target)
+}
+
 fn paths_overlap(target: &Path, mount: &Path) -> bool {
   mount.starts_with(target) || target.starts_with(mount)
 }
@@ -1791,7 +1865,7 @@ fn paths_overlap(target: &Path, mount: &Path) -> bool {
 pub(crate) fn parse_bind_mounts(
   output: &str,
   include_volumes: bool,
-) -> Result<Vec<wharf_api_types::agent::BindMountUser>, ApiError> {
+) -> Result<Vec<ContainerMount>, ApiError> {
   #[derive(Deserialize)]
   #[serde(rename_all = "PascalCase")]
   struct Mount {
@@ -1807,23 +1881,37 @@ pub(crate) fn parse_bind_mounts(
   fn default_rw() -> bool {
     true
   }
+  #[derive(Deserialize)]
+  struct Row(
+    String,
+    Option<String>,
+    Option<BTreeMap<String, String>>,
+    Option<Vec<Mount>>,
+  );
 
   let invalid =
     || ApiError::internal("Docker 返回的容器挂载信息无效");
   let mut users = Vec::new();
   for line in output.lines() {
-    let mut fields = serde_json::Deserializer::from_str(line)
-      .into_iter::<Option<String>>();
-    let mut field =
-      || fields.next().ok_or_else(invalid)?.map_err(|_| invalid());
-    let name = field()?.ok_or_else(invalid)?;
-    let role = field()?;
-    let project = field()?.filter(|value| !value.is_empty());
-    let system =
-      matches!(role.as_deref(), Some("agent" | "core" | "1"));
-    let mounts: Option<Vec<Mount>> =
-      serde_json::from_str(&line[fields.byte_offset()..])
-        .map_err(|_| invalid())?;
+    let Row(name, status, labels, mounts) =
+      serde_json::from_str(line).map_err(|_| invalid())?;
+    let container = name.trim_start_matches('/');
+    if crate::helper::is_helper_container(container, &labels) {
+      continue;
+    }
+    let role = labels
+      .as_ref()
+      .and_then(|map| map.get("wharf.system"))
+      .map(String::as_str);
+    let project = labels
+      .as_ref()
+      .and_then(|map| map.get("com.docker.compose.project"))
+      .filter(|value| !value.is_empty())
+      .cloned();
+    let system = matches!(role, Some("agent" | "core" | "1"));
+    let state = status
+      .filter(|s| !s.is_empty())
+      .map(|s| s.to_ascii_lowercase());
     for m in mounts.into_iter().flatten().filter(|m| {
       (m.kind == "bind" || (include_volumes && m.kind == "volume"))
         && !(system
@@ -1833,11 +1921,14 @@ pub(crate) fn parse_bind_mounts(
       if !m.source.is_absolute() {
         return Err(invalid());
       }
-      users.push(wharf_api_types::agent::BindMountUser {
-        container: name.trim_start_matches('/').to_string(),
-        project: project.clone(),
-        source: m.source.display().to_string(),
-        rw: m.rw,
+      users.push(ContainerMount {
+        user: wharf_api_types::agent::BindMountUser {
+          container: container.to_string(),
+          project: project.clone(),
+          source: m.source.display().to_string(),
+          rw: m.rw,
+        },
+        state: state.clone(),
       });
     }
   }
@@ -1850,20 +1941,36 @@ fn mount_paths(path: &Path) -> impl Iterator<Item = PathBuf> {
     .chain(std::fs::canonicalize(path).ok())
 }
 
+pub(crate) fn containers_using_path_blockers(
+  target: &Path,
+  mounts: &[ContainerMount],
+) -> Vec<MountBlocker> {
+  let targets: Vec<_> = mount_paths(target).collect();
+  let mut by_name: BTreeMap<String, Option<String>> = BTreeMap::new();
+  for m in mounts {
+    if mount_paths(Path::new(&m.user.source))
+      .any(|p| targets.iter().any(|t| mount_targets_path(t, &p)))
+    {
+      let entry =
+        by_name.entry(m.user.container.clone()).or_default();
+      if entry.is_none() && m.state.is_some() {
+        *entry = m.state.clone();
+      }
+    }
+  }
+  by_name
+    .into_iter()
+    .map(|(container, state)| MountBlocker { container, state })
+    .collect()
+}
+
 pub(crate) fn containers_using_path(
   target: &Path,
-  mounts: &[wharf_api_types::agent::BindMountUser],
+  mounts: &[ContainerMount],
 ) -> Vec<String> {
-  let targets: Vec<_> = mount_paths(target).collect();
-  mounts
+  containers_using_path_blockers(target, mounts)
     .iter()
-    .filter(|m| {
-      mount_paths(Path::new(&m.source))
-        .any(|p| targets.iter().any(|t| paths_overlap(t, &p)))
-    })
-    .map(|m| m.container.clone())
-    .collect::<BTreeSet<_>>()
-    .into_iter()
+    .map(MountBlocker::display)
     .collect()
 }
 
@@ -1899,28 +2006,45 @@ fn mount_users(
 
 fn check_purge_mounts(
   project: &str,
-  users: &[String],
+  blockers: &[MountBlocker],
 ) -> Result<(), ApiError> {
-  if users.is_empty() {
+  if blockers.is_empty() {
     return Ok(());
   }
-  Err(ApiError::new(ErrorCode::Conflict, format!(
-    "已删除 {project} 的容器，但拒绝删除 /srv/{project}：仍有容器挂载该目录（{}）",
-    users.join("、"),
-  )).with_hint("先停止并移除挂载该目录的容器，再重新执行删除或手动清理"))
+  let only_stopped = blockers.iter().all(MountBlocker::is_stopped);
+  let hint = if only_stopped {
+    "上述容器当前未运行但仍挂载该目录，先移除这些容器后再重新执行删除或手动清理"
+  } else {
+    "先停止并移除挂载该目录的容器，再重新执行删除或手动清理"
+  };
+  Err(
+    ApiError::new(
+      ErrorCode::Conflict,
+      format!(
+        "已删除 {project} 的容器，但拒绝删除 /srv/{project}：仍有容器挂载该目录（{}）",
+        format_mount_blockers(blockers),
+      ),
+    )
+    .with_hint(hint),
+  )
 }
 
 #[test]
 fn down_purge_refuses_delete_when_other_container_mounts_srv() {
-  let inspect = r#""/reader" "" "reader" [{"Type":"bind","Source":"/srv/photos/originals","Destination":"/photos","RW":false}]"#;
+  let inspect = r#"["/reader","running",{"com.docker.compose.project":"reader"},[{"Type":"bind","Source":"/srv/photos/originals","Destination":"/photos","RW":false}]]"#;
   let mounts = parse_bind_mounts(inspect, false).unwrap();
-  let users =
-    containers_using_path(Path::new("/srv/photos"), &mounts);
-  assert_eq!(users, ["reader"]);
+  let blockers =
+    containers_using_path_blockers(Path::new("/srv/photos"), &mounts);
   assert_eq!(
-    check_purge_mounts("photos", &users).unwrap_err().code,
-    ErrorCode::Conflict
+    blockers
+      .iter()
+      .map(|b| b.container.as_str())
+      .collect::<Vec<_>>(),
+    ["reader"]
   );
+  let err = check_purge_mounts("photos", &blockers).unwrap_err();
+  assert_eq!(err.code, ErrorCode::Conflict);
+  assert!(err.message.contains("运行中：reader"));
 }
 
 pub fn io_err(
@@ -2323,12 +2447,14 @@ mod tests {
   }
 
   #[test]
-  fn containers_using_path_catches_exact_child_and_parent_mounts() {
+  fn containers_using_path_catches_exact_and_child_mounts_not_parents()
+   {
     use std::path::Path;
-    let inspect = r#""/indexer" "" "" [{"Type":"bind","Source":"/srv/photos/originals"}]
-"/backup-tool" "" "" [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
-"/other" "" "" [{"Type":"bind","Source":"/srv/photos2"}]
-"/exact" "" "" [{"Type":"bind","Source":"/srv/photos"}]"#;
+    let inspect = r#"["/indexer","running",{},[{"Type":"bind","Source":"/srv/photos/originals"}]]
+["/backup-tool","running",{},[{"Type":"bind","Source":"/srv","Destination":"/srv"}]]
+["/host-reader","running",{},[{"Type":"bind","Source":"/","Destination":"/rootfs","RW":false}]]
+["/other","running",{},[{"Type":"bind","Source":"/srv/photos2"}]]
+["/exact","running",{},[{"Type":"bind","Source":"/srv/photos"}]]"#;
     let containers =
       super::parse_bind_mounts(inspect, false).unwrap();
     assert_eq!(
@@ -2336,18 +2462,80 @@ mod tests {
         Path::new("/srv/photos"),
         &containers
       ),
-      ["backup-tool", "exact", "indexer"]
+      ["exact", "indexer"]
+    );
+  }
+
+  #[test]
+  fn purge_mounts_ignores_helpers_and_parent_mounts_and_distinguishes_stopped()
+   {
+    use std::path::Path;
+    // 复现线上现象：16 个 Created/运行中辅助容器挂 `/`、非辅助容器挂 `/` 或 `/srv`
+    // 都不得误判为占用 `/srv/t3-proxy`。
+    let helpers_and_parents = r#"["/bold_thompson","created",{"wharf.system":"agent","wharf.temp":"1"},[{"Type":"bind","Source":"/","Destination":"/host","RW":false}]]
+["/wharf-exposure-1764300000","created",{"wharf.system":"agent","wharf.temp":"1"},[{"Type":"bind","Source":"/","Destination":"/host","RW":false}]]
+["/wharf-helper-host-info-1-aabbcc","running",{"wharf.helper":"1","wharf.temp":"1"},[{"Type":"bind","Source":"/srv/t3-proxy","Destination":"/probe","RW":false}]]
+["/host-monitor","running",{},[{"Type":"bind","Source":"/","Destination":"/rootfs","RW":false}]]
+["/srv-scanner","running",{},[{"Type":"bind","Source":"/srv","Destination":"/srv","RW":false}]]
+["/sibling","running",{},[{"Type":"bind","Source":"/srv/t3-proxy2","Destination":"/data","RW":true}]]"#;
+    let mounts =
+      super::parse_bind_mounts(helpers_and_parents, false).unwrap();
+    let blockers = super::containers_using_path_blockers(
+      Path::new("/srv/t3-proxy"),
+      &mounts,
+    );
+    assert!(blockers.is_empty());
+    assert!(super::check_purge_mounts("t3-proxy", &blockers).is_ok());
+
+    // 真实挂载目标目录或其子目录的非辅助容器（含运行中的 restic 备份）：
+    // Created/Exited 仍算占用，且提示里与运行中区分。
+    let real_users = r#"["/app-live","running",{},[{"Type":"bind","Source":"/srv/t3-proxy/data","Destination":"/data","RW":true}]]
+["/wharf-restic-t3-proxy-1","running",{"wharf.temp":"1","wharf.restic.service":"t3-proxy"},[{"Type":"bind","Source":"/srv/t3-proxy","Destination":"/data","RW":false}]]
+["/app-old","exited",{},[{"Type":"bind","Source":"/srv/t3-proxy","Destination":"/data","RW":true}]]
+["/app-created","created",{},[{"Type":"bind","Source":"/srv/t3-proxy/sub","Destination":"/sub","RW":false}]]"#;
+    let mounts = super::parse_bind_mounts(real_users, false).unwrap();
+    let blockers = super::containers_using_path_blockers(
+      Path::new("/srv/t3-proxy"),
+      &mounts,
+    );
+    let err =
+      super::check_purge_mounts("t3-proxy", &blockers).unwrap_err();
+    assert_eq!(err.code, wharf_api_types::ErrorCode::Conflict);
+    assert!(
+      err
+        .message
+        .contains("运行中：app-live、wharf-restic-t3-proxy-1")
+    );
+    assert!(err.message.contains(
+      "未运行：app-created（未启动/Created）、app-old（已停止/Exited）"
+    ));
+
+    // 仅有未运行非辅助容器时，提示与建议明确指出容器未运行。
+    let stopped_only: Vec<_> = blockers
+      .into_iter()
+      .filter(MountBlocker::is_stopped)
+      .collect();
+    let err = super::check_purge_mounts("t3-proxy", &stopped_only)
+      .unwrap_err();
+    assert!(!err.message.contains("运行中："));
+    assert!(err.message.contains("未运行："));
+    assert!(
+      err.hint.as_deref().is_some_and(|h| h.contains("未运行"))
     );
   }
 
   #[test]
   fn bind_mount_active_users_distinguishes_rw_and_ro() {
     use std::path::PathBuf;
-    let inspect = r#""/writer" "" "other" [{"Type":"bind","Source":"/srv/s1/data","RW":true}]
-"/reader" null null [{"Type":"bind","Source":"/srv/s1/data","RW":false}]
-"/wharf-agent" "agent" null [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
-"/self" "" "s1" [{"Type":"bind","Source":"/srv/s1/data"}]"#;
-    let mounts = super::parse_bind_mounts(inspect, false).unwrap();
+    let inspect = r#"["/writer","running",{"com.docker.compose.project":"other"},[{"Type":"bind","Source":"/srv/s1/data","RW":true}]]
+["/reader","running",null,[{"Type":"bind","Source":"/srv/s1/data","RW":false}]]
+["/wharf-agent","running",{"wharf.system":"agent"},[{"Type":"bind","Source":"/srv","Destination":"/srv"}]]
+["/self","running",{"com.docker.compose.project":"s1"},[{"Type":"bind","Source":"/srv/s1/data"}]]"#;
+    let mounts: Vec<_> = super::parse_bind_mounts(inspect, false)
+      .unwrap()
+      .into_iter()
+      .map(|m| m.user)
+      .collect();
     let paths = [PathBuf::from("/srv/s1")];
     let backup =
       super::active_mount_users(&paths, "s1", true, mounts.clone());
@@ -2433,10 +2621,10 @@ esac
 
   #[test]
   fn bind_mount_users_ignores_only_system_management_mounts() {
-    let inspect = r#""/wharf-agent" "agent" "" [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
-"/wharf-agent-old" "1" "" [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
-"/wharf-core" "core" "" [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
-"/dedicated" "core" "" [{"Type":"bind","Source":"/srv/s1","Destination":"/data"}]"#;
+    let inspect = r#"["/wharf-agent","running",{"wharf.system":"agent"},[{"Type":"bind","Source":"/srv","Destination":"/srv"}]]
+["/wharf-agent-old","running",{"wharf.system":"1"},[{"Type":"bind","Source":"/srv","Destination":"/srv"}]]
+["/wharf-core","running",{"wharf.system":"core"},[{"Type":"bind","Source":"/srv","Destination":"/srv"}]]
+["/dedicated","running",{"wharf.system":"core"},[{"Type":"bind","Source":"/srv/s1","Destination":"/data"}]]"#;
     let containers =
       super::parse_bind_mounts(inspect, false).unwrap();
     assert_eq!(

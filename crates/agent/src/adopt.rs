@@ -121,6 +121,7 @@ fn labels(container: &Json) -> BTreeMap<&str, &str> {
 fn wharf_owned(labels: &BTreeMap<&str, &str>) -> bool {
   [
     "wharf.temp",
+    "wharf.helper",
     "wharf.system",
     "wharf.service",
     "wharf.gateway",
@@ -519,26 +520,12 @@ async fn run_temp_compose_config(
   args: Vec<String>,
   ctx: &Ctx,
 ) -> Result<crate::exec::Output, ApiError> {
-  static NEXT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-  let temp = format!(
-    "wharf-temp-adopt-{}-{}-{}",
-    chrono_suffix(),
-    std::process::id(),
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-  );
+  let temp = crate::helper::name("adopt-config");
   let wrapped = Path::new("/.dockerenv").exists();
   let cmd = if wrapped {
     let image = self_image(docker, ctx).await?;
-    docker
-      .cmd()
+    crate::helper::run_cmd(docker, &temp)
       .args([
-        "run",
-        "--rm",
-        "--name",
-        &temp,
-        "--label",
-        "wharf.temp=1",
         "--network",
         "none",
         "--env",
@@ -556,16 +543,12 @@ async fn run_temp_compose_config(
       .env("COMPOSE_PROFILES", "")
       .args(args)
   };
-  let out = cmd.timeout(Duration::from_secs(120)).run(ctx).await;
-  if wrapped && !out.as_ref().is_ok_and(|out| out.success) {
-    let _ = docker
-      .cmd()
-      .args(["rm", "-f", &temp])
-      .timeout(Duration::from_secs(10))
-      .run(&Ctx::detached())
-      .await;
-  }
-  let out = out?;
+  let cmd = cmd.timeout(Duration::from_secs(120));
+  let out = if wrapped {
+    crate::helper::run_and_cleanup(docker, &temp, cmd, ctx).await?
+  } else {
+    cmd.run(ctx).await?
+  };
   if !out.success {
     let err =
       ApiError::new(ErrorCode::AgentFailed, "读取 compose 配置失败");
@@ -973,6 +956,7 @@ mod observation_tests {
       ("foo", "bar"),
       ("wharf.temp", "1")
     ])));
+    assert!(wharf_owned(&BTreeMap::from([("wharf.helper", "1")])));
     assert!(wharf_owned(&BTreeMap::from([(
       "com.wharf.host-shell",
       "1"

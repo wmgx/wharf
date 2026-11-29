@@ -370,18 +370,12 @@ async fn run_source(
   if source.contains([',', '"', '\n', '\r', '\0']) {
     return Err(ApiError::invalid("外部数据卷路径含不支持的字符"));
   }
-  let name = format!("wharf-adopt-{}", crate::build::random_suffix());
+  let name = crate::helper::name("adopt-data");
   let mount = format!(
     "type=bind,src={source},dst=/src,readonly,bind-recursive=disabled"
   );
   let encoded = source.replace('\\', "\\134").replace(' ', "\\040");
-  let mut command = docker.cmd().args([
-    "run",
-    "--rm",
-    "--name",
-    &name,
-    "--label",
-    "wharf.temp=1",
+  let mut command = crate::helper::run_cmd(docker, &name).args([
     "--network",
     "none",
     "--pull",
@@ -415,7 +409,7 @@ async fn run_source(
     exec rsync -aHS --numeric-ids --stats --exclude='.wharf-adopt-*' /src/ /dst/
   "#
   );
-  let result = command
+  let command = command
     .args([
       "--entrypoint",
       "/bin/sh",
@@ -432,18 +426,10 @@ async fn run_source(
     } else {
       25
     }))
-    .stream(stage.is_some())
-    .run(ctx)
-    .await;
-  if !result.as_ref().is_ok_and(|out| out.success) {
-    let _ = docker
-      .cmd()
-      .args(["rm", "-f", &name])
-      .timeout(Duration::from_secs(15))
-      .run(&Ctx::detached())
-      .await;
-  }
-  let out = result?;
+    .stream(stage.is_some());
+  let out =
+    crate::helper::run_and_cleanup(docker, &name, command, ctx)
+      .await?;
   match out.code {
     Some(44) => Err(ApiError::invalid(
       "外部挂载解析后与原路径不同，可能穿过软链",

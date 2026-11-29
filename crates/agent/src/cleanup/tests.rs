@@ -53,9 +53,17 @@ async fn restore_backup_delete_blocks_when_container_mounts_it() {
   let (tmp, docker) = crate::docker::fake_docker(
     r#"
 case "$1:$2" in
-  ps:-aq) echo c1 ;;
+  ps:-aq) printf 'c1\nc2\nc3\n' ;;
   container:inspect)
-    printf '%s\t%s\n' '"/reader" "" "reader" [{"Type":"bind","Source":"/srv/.wharf-restore","Destination":"/data","RW":false}]' '["c1","/reader","exited","2026-11-01T12:00:00Z","image",{},[],{}]' ;;
+    printf '%s\t%s\n' \
+      '["/reader","exited",{"com.docker.compose.project":"reader"},[{"Type":"bind","Source":"/srv/.wharf-restore/app-before-20261101-120000-a1b2c3d4","Destination":"/data","RW":false}]]' \
+      '["c1","/reader","exited","2026-11-01T12:00:00Z","image",{},[],{}]'
+    printf '%s\t%s\n' \
+      '["/wharf-exposure-123","created",{"wharf.temp":"1"},[{"Type":"bind","Source":"/","Destination":"/host","RW":false}]]' \
+      '["c2","/wharf-exposure-123","created","2026-11-01T12:00:00Z","image",{"wharf.temp":"1"},[],{}]'
+    printf '%s\t%s\n' \
+      '["/srv-parent","running",{},[{"Type":"bind","Source":"/srv","Destination":"/srv","RW":false}]]' \
+      '["c3","/srv-parent","running","2026-11-01T12:00:00Z","image",{},[],{}]' ;;
 esac
   "#,
   );
@@ -88,7 +96,7 @@ esac
   .await
   .unwrap();
   assert!(!result.removed);
-  assert_eq!(result.blocked_by, ["reader"]);
+  assert_eq!(result.blocked_by, ["reader（已停止/Exited）"]);
 }
 
 #[tokio::test]
@@ -99,7 +107,7 @@ async fn orphan_image_removes_multiple_tags_without_force_and_protects_reference
 case "$1:$2" in
   ps:-aq) echo c1 ;;
   container:inspect)
-    printf '%s\t%s\n' '"/reader" "" "" []' '["c1","/reader","exited","2026-11-01T12:00:00Z","used-image",{},[],{}]' ;;
+    printf '%s\t%s\n' '["/reader","exited",{},[]]' '["c1","/reader","exited","2026-11-01T12:00:00Z","used-image",{},[],{}]' ;;
   image:ls) printf '%s\n' free-image used-image ;;
   image:inspect)
     printf '%s\n' '["free-image",["wharf-build/app:1","wharf-build/app:2"],17,"2026-11-01T12:00:00Z",{}]' '["used-image",["wharf-build/app:3","wharf-build/app:4"],17,"2026-11-01T12:00:00Z",{}]' ;;

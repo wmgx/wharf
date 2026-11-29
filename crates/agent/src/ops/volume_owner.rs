@@ -142,19 +142,10 @@ async fn image_ids(
   if let Some(ids) = parse_uid_gid(&user) {
     return Ok(Some(ids));
   }
-  let name =
-    format!("wharf-owner-check-{}", crate::build::random_suffix());
+  let name = crate::helper::name("owner-check");
   let result = async {
-    docker
-      .cmd()
+    crate::helper::create_cmd(docker, &name)
       .args([
-        "create",
-        "--pull",
-        "never",
-        "--name",
-        &name,
-        "--label",
-        "wharf.temp=1",
         "--network",
         "none",
         "--entrypoint",

@@ -37,6 +37,7 @@ mod external;
 mod files;
 mod forward;
 mod gw_stats;
+mod helper;
 mod host;
 mod host_dir;
 mod host_shell;
@@ -267,6 +268,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     data_dir: cli.data_dir.clone(),
   };
   tokio::spawn(service_repair::sweep(docker.clone()));
+  tokio::spawn(helper::sweep_loop(docker.clone()));
   let cleanup_docker = docker.clone();
   tokio::spawn(async move {
     restic::cleanup_containers(&cleanup_docker).await;

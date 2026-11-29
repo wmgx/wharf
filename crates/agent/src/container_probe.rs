@@ -185,22 +185,12 @@ async fn run_helper(
   ctx: &Ctx,
 ) -> Result<NetProbeResult, ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let mut random = [0; 8];
-  getrandom::fill(&mut random)
-    .map_err(|_| ApiError::internal("无法生成探测容器名"))?;
-  let name = format!("wharf-probe-{}", hex::encode(random));
+  let name = crate::helper::name("probe");
   let encoded = encode_job(job)
     .map_err(|_| ApiError::internal("无法编码探测任务"))?;
   let timeout = Duration::from_secs(u64::from(job.timeout_secs) + 10);
-  let output = docker
-    .cmd()
+  let cmd = crate::helper::run_cmd(docker, &name)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
-      "--name",
-      &name,
       "--pull=never",
       "--read-only",
       "--cap-drop",
@@ -222,9 +212,9 @@ async fn run_helper(
       "net-probe",
       &encoded,
     ])
-    .timeout(timeout)
-    .run(ctx)
-    .await;
+    .timeout(timeout);
+  let output =
+    crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
   if let Ok(out) = &output
     && out.success
     && let Ok(result) =
@@ -233,12 +223,6 @@ async fn run_helper(
     return Ok(result);
   }
 
-  let _ = docker
-    .cmd()
-    .args(["rm", "-f", &name])
-    .timeout(Duration::from_secs(5))
-    .run(&Ctx::detached())
-    .await;
   let out = output?;
   let message = if out.success {
     "无法解析探测容器的输出"

@@ -218,27 +218,10 @@ impl Ops {
     conf: &Path,
     ctx: &Ctx,
   ) -> Result<(), ApiError> {
-    let mut suffix = [0; 8];
-    getrandom::fill(&mut suffix).map_err(|_| {
-      ApiError::internal("无法生成 frpc 校验容器名称")
-    })?;
-    let name = format!("wharf-frpc-verify-{}", hex::encode(suffix));
+    let name = crate::helper::name("frpc-verify");
     ctx.say("校验 frpc 配置");
-    let verify = self
-      .docker
-      .cmd()
-      .args([
-        "run",
-        "--rm",
-        "--name",
-        &name,
-        "--label",
-        "wharf.temp=1",
-        "--pull=never",
-        "--network",
-        "none",
-        "-v",
-      ])
+    let cmd = crate::helper::run_cmd(&self.docker, &name)
+      .args(["--pull=never", "--network", "none", "-v"])
       .arg(format!("{}:/etc/frp:ro", conf.display()))
       .args([
         "--entrypoint",
@@ -248,18 +231,10 @@ impl Ops {
         "-c",
         "/etc/frp/frpc.toml.next",
       ])
-      .timeout(Duration::from_secs(60))
-      .run(ctx)
-      .await;
-    if verify.as_ref().is_err() {
-      let _ = self
-        .docker
-        .cmd()
-        .args(["rm", "-f", &name])
-        .timeout(Duration::from_secs(10))
-        .run(&Ctx::detached())
+      .timeout(Duration::from_secs(60));
+    let verify =
+      crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
         .await;
-    }
     if !verify?.success {
       // frpc 的解析错误可能回显含密钥的 TOML。
       return Err(ApiError::new(

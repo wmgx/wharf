@@ -107,7 +107,11 @@ impl HostShell {
 
   fn name(&self) -> String {
     let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("wharf-shell-{}-{id}", self.generation)
+    format!(
+      "{}shell-{}-{id}",
+      crate::helper::NAME_PREFIX,
+      self.generation
+    )
   }
 
   fn run_args(
@@ -132,6 +136,10 @@ impl HostShell {
       "--net=host".into(),
       "--name".into(),
       name.into(),
+      "--label".into(),
+      "wharf.temp=1".into(),
+      "--label".into(),
+      crate::helper::LABEL.into(),
       "--label".into(),
       FEATURE_LABEL.into(),
       "--label".into(),
@@ -482,25 +490,17 @@ async fn prepare(
 ) -> Result<Prepared, ApiError> {
   let ctx = Ctx::detached();
   let image = crate::adopt::self_image(docker, &ctx).await?;
-  let check = docker
-    .cmd()
-    .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
-      "--entrypoint",
-      "sh",
-      &image,
-      "-c",
-    ])
+  let helper = crate::helper::name("host-shell-check");
+  let cmd = crate::helper::run_cmd(docker, &helper)
+    .args(["--entrypoint", "sh", &image, "-c"])
     .arg(
       "command -v nsenter >/dev/null && nsenter --version >/dev/null",
     )
-    .timeout(Duration::from_secs(60))
-    .run(&ctx)
-    .await?
-    .check("检查 nsenter")?;
+    .timeout(Duration::from_secs(60));
+  let check =
+    crate::helper::run_and_cleanup(docker, &helper, cmd, &ctx)
+      .await?
+      .check("检查 nsenter")?;
   drop(check);
   tokio::time::timeout(CLEANUP_TIMEOUT, cleanup_old(docker, server))
     .await
