@@ -1812,14 +1812,15 @@ pub(crate) fn parse_bind_mounts(
     || ApiError::internal("Docker 返回的容器挂载信息无效");
   let mut users = Vec::new();
   for line in output.lines() {
-    let mut fields =
-      serde_json::Deserializer::from_str(line).into_iter::<String>();
+    let mut fields = serde_json::Deserializer::from_str(line)
+      .into_iter::<Option<String>>();
     let mut field =
       || fields.next().ok_or_else(invalid)?.map_err(|_| invalid());
-    let name = field()?;
+    let name = field()?.ok_or_else(invalid)?;
     let role = field()?;
-    let project = field()?;
-    let system = matches!(role.as_str(), "agent" | "core" | "1");
+    let project = field()?.filter(|value| !value.is_empty());
+    let system =
+      matches!(role.as_deref(), Some("agent" | "core" | "1"));
     let mounts: Option<Vec<Mount>> =
       serde_json::from_str(&line[fields.byte_offset()..])
         .map_err(|_| invalid())?;
@@ -1834,7 +1835,7 @@ pub(crate) fn parse_bind_mounts(
       }
       users.push(wharf_api_types::agent::BindMountUser {
         container: name.trim_start_matches('/').to_string(),
-        project: (!project.is_empty()).then(|| project.clone()),
+        project: project.clone(),
         source: m.source.display().to_string(),
         rw: m.rw,
       });
@@ -2343,8 +2344,8 @@ mod tests {
   fn bind_mount_active_users_distinguishes_rw_and_ro() {
     use std::path::PathBuf;
     let inspect = r#""/writer" "" "other" [{"Type":"bind","Source":"/srv/s1/data","RW":true}]
-"/reader" "" "" [{"Type":"bind","Source":"/srv/s1/data","RW":false}]
-"/wharf-agent" "agent" "" [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
+"/reader" null null [{"Type":"bind","Source":"/srv/s1/data","RW":false}]
+"/wharf-agent" "agent" null [{"Type":"bind","Source":"/srv","Destination":"/srv"}]
 "/self" "" "s1" [{"Type":"bind","Source":"/srv/s1/data"}]"#;
     let mounts = super::parse_bind_mounts(inspect, false).unwrap();
     let paths = [PathBuf::from("/srv/s1")];

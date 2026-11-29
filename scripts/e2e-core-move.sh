@@ -2,8 +2,8 @@
 # 在两个独立 DinD daemon 中演练。外层 daemon 只运行临时实验容器。
 set -euo pipefail
 
-scenario=${1:?direct、core-http、watchdog 或 force-fence}
-case "$scenario" in direct|core-http|watchdog|force-fence) ;; *) exit 2 ;; esac
+scenario=${1:?direct、core-http、rollback、watchdog 或 force-fence}
+case "$scenario" in direct|core-http|rollback|watchdog|force-fence) ;; *) exit 2 ;; esac
 umask 077
 fixture=$(mktemp -d)
 prefix="wharf-move-${fixture##*.}"
@@ -199,7 +199,7 @@ plan_empty
 
 move=(ops core move --to s2 --image "$core_image:move" --listen 127.0.0.1:7700)
 via=core-http
-[[ $scenario != direct ]] || via=direct
+case "$scenario" in direct|rollback) via=direct ;; esac
 move+=(--via "$via" --cutover-timeout 45)
 apply=(--apply --confirm core-move/s2 --passphrase-file /fixture/password)
 begin=$SECONDS
@@ -311,21 +311,24 @@ redirect=$(https -H 'Accept: text/html' -o /dev/null -w '%{redirect_url}' "$app_
 wharf data backup core --json | jq -e '.to == "s1"' >/dev/null || fail "控制面备份未移到 s1"
 wharf data backup core --verify-password < "$fixture/password"
 wharf ops upgrade
-passed "E1 / $via" "$begin"
+[[ $scenario == rollback ]] || passed "E1 / $via" "$begin"
 
 [[ $scenario != core-http ]] || exit 0
 
-begin=$SECONDS
-retired=$(wharf data cleanup --server s1 --kind core_move_retired --json)
-if ! id=$(jq -er '.items[] | select(.target == "/var/lib/wharf-core" and .blocked and (.expired | not) and .size_bytes > 0) | .id' <<< "$retired"); then
-  jq -c '{items, warnings, skipped_servers}' <<< "$retired"
-  fail "旧控制面缺少保留期保护或目录大小"
+if [[ $scenario == direct ]]; then
+  begin=$SECONDS
+  retired=$(wharf data cleanup --server s1 --kind core_move_retired --json)
+  if ! id=$(jq -er '.items[] | select(.target == "/var/lib/wharf-core" and .blocked and (.expired | not) and .size_bytes > 0) | .id' <<< "$retired"); then
+    jq -c '{items, warnings, skipped_servers}' <<< "$retired"
+    fail "旧控制面缺少保留期保护或目录大小"
+  fi
+  wharf data cleanup --id "$id" --apply --confirm "data-cleanup/$id" --json | jq -e --arg id "$id" \
+    '.deleted == 0 and .blocked == 1 and .results[0].id == $id and (.results[0].reason | contains("保留期"))' >/dev/null
+  old_stopped
+  docker exec "$s1" test -s "$core_data/wharf.db"
+  passed E4 "$begin"
+  exit 0
 fi
-wharf data cleanup --id "$id" --apply --confirm "data-cleanup/$id" --json | jq -e --arg id "$id" \
-  '.deleted == 0 and .blocked == 1 and .results[0].id == $id and (.results[0].reason | contains("保留期"))' >/dev/null
-old_stopped
-docker exec "$s1" test -s "$core_data/wharf.db"
-passed E4 "$begin"
 
 begin=$SECONDS
 wharf ops core move --rollback --confirm core-move/rollback --json | jq -e '.phase == "unfrozen"' >/dev/null
