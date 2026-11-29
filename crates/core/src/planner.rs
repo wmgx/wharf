@@ -510,7 +510,7 @@ async fn build_agent_warnings(
   if !push_targets.is_empty() {
     let configured: BTreeSet<String> = state
       .db
-      .call(crate::registry_creds::load_all)
+      .call(|c| crate::registry_creds::load_all(c))
       .await?
       .into_iter()
       .map(|row| row.host)

@@ -1512,7 +1512,7 @@ mod build_v2_tests {
         sink.lock().unwrap().push(line);
       })),
     };
-    let masked_ctx = redacted_ctx(&base_ctx, &values);
+    let masked_ctx = redacted_ctx(&base_ctx, &values, &job.pull);
     masked_ctx.say("leak tok_secret_123456 here");
     assert_eq!(
       captured.lock().unwrap().as_slice(),
