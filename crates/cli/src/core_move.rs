@@ -760,8 +760,10 @@ fn should_auto_rollback(
   force_fence: bool,
   cutover_started: bool,
 ) -> bool {
-  !matches!(phase, "committed" | "done")
-    && !(force_fence && cutover_started)
+  if matches!(phase, "committed" | "done") {
+    return false;
+  }
+  !(force_fence && cutover_started)
 }
 
 #[allow(clippy::too_many_arguments)]
