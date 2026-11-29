@@ -568,6 +568,9 @@ async fn data_pull_push_security_scope_and_limits() {
     auth,
     Path("other".into()),
     Extension(AuditSlot::default()),
+    Extension(crate::core_move::WriteAdmitted::for_test(
+      &state.core_move,
+    )),
     Json(req),
   )
   .await;

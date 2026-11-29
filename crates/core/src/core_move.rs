@@ -330,6 +330,17 @@ pub(crate) struct WriteAdmitted {
   _write: Arc<ActiveWrite>,
 }
 
+#[cfg(test)]
+impl WriteAdmitted {
+  pub(crate) fn for_test(core_move: &CoreMove) -> Self {
+    Self {
+      _write: Arc::new(
+        core_move.background_write("测试请求").expect("测试写许可"),
+      ),
+    }
+  }
+}
+
 pub async fn freeze_guard(
   State(s): State<Arc<AppState>>,
   mut req: Request,

@@ -503,7 +503,7 @@ async fn drain_waits_for_an_admitted_doctor_request() {
   doctor_edge_fixture(&state).await;
   let locked = Arc::new(Notify::new());
   let entered = locked.clone();
-  let (release, blocked) = std::sync::mpsc::channel();
+  let (release, blocked) = std::sync::mpsc::channel::<()>();
   let db = state.db.clone();
   let hold = tokio::spawn(async move {
     db.call(move |c| {

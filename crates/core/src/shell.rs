@@ -487,9 +487,12 @@ mod tests {
         "stdout":"hi","stderr":"","truncated":false,"duration_ms":1,"output_bytes":2}))
     });
     state.hub.enable_mock_host_shell("s1");
+    let write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
     let response = exec(
       State(state),
       auth([Perm::Host, Perm::Admin], false),
+      Extension(write),
       AxumPath("s1".into()),
       Query(ExecQuery { stream: true }),
       Json(ExecRequest {
