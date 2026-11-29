@@ -40,7 +40,8 @@ pub fn normalize_id(raw: &str) -> Result<String, ApiError> {
   let id = raw.trim().to_ascii_lowercase();
   let ok = !id.is_empty()
     && id.len() <= 128
-    && id.as_bytes()[0].is_ascii_alphanumeric()
+    && (id.as_bytes()[0].is_ascii_alphanumeric()
+      || id.as_bytes()[0] == b'_')
     && id.bytes().all(|b| {
       b.is_ascii_lowercase()
         || b.is_ascii_digit()
@@ -50,7 +51,7 @@ pub fn normalize_id(raw: &str) -> Result<String, ApiError> {
     return Err(
       ApiError::invalid(format!("DNS 记录 ID '{raw}' 不合法"))
         .with_hint(
-          "ID 长度 1 到 128，以字母或数字开头，只能含小写字母、数字、点、短横线或下划线",
+          "ID 长度 1 到 128，以字母、数字或下划线开头，只能含小写字母、数字、点、短横线或下划线",
         ),
     );
   }

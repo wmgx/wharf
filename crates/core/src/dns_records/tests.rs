@@ -29,7 +29,7 @@ pub(super) fn base_world() -> World {
     ServerRow {
       settings: serde_json::from_value(json!({
         "public_ip": "203.0.113.10",
-        "private_addr": { "ip": "10.0.0.1", "kind": "lan" }
+        "private_addr": { "ip": "10.0.0.1", "network": "lan" }
       }))
       .unwrap(),
       version: 1,
@@ -254,6 +254,17 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
     .unwrap();
   state.hub.mock_agent("s1", false, |op| match op {
     AgentOp::ProjectStatus { .. } => Ok(json!([])),
+    AgentOp::ResolveImages(job) => Ok(json!(
+      job
+        .images
+        .into_iter()
+        .map(|image| json!({
+          "image": image,
+          "digest": format!("sha256:{}", "a".repeat(64)),
+          "config": "new-image",
+        }))
+        .collect::<Vec<_>>()
+    )),
     _ => Ok(json!({})),
   });
 
