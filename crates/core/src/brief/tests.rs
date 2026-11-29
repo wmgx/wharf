@@ -585,7 +585,7 @@ async fn plan_attaches_active_decisions_and_keeps_zero_drift() {
   .await
   .map_err(|e| e.0)
   .unwrap();
-  crate::knowledge::decisions::update(
+  let _ = crate::knowledge::decisions::update(
     State(state.clone()),
     auth(None),
     axum::Extension(crate::audit::AuditSlot::default()),
@@ -664,7 +664,7 @@ async fn brief_includes_open_handoffs_and_kb_stays_read_only_when_frozen()
   .await
   .map_err(|e| e.0)
   .unwrap();
-  crate::knowledge::handoffs::update(
+  let _ = crate::knowledge::handoffs::update(
     State(seed_state.clone()),
     auth(None),
     axum::Extension(crate::audit::AuditSlot::default()),
@@ -677,7 +677,7 @@ async fn brief_includes_open_handoffs_and_kb_stays_read_only_when_frozen()
   .await
   .map_err(|e| e.0)
   .unwrap();
-  crate::knowledge::handoffs::create(
+  let _ = crate::knowledge::handoffs::create(
     State(seed_state.clone()),
     auth(None),
     axum::Extension(crate::audit::AuditSlot::default()),

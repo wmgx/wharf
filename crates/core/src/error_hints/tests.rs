@@ -140,7 +140,7 @@ async fn error_hint_crud_rejects_scoped_token_and_duplicates() {
   );
   assert_eq!(parsed.suggest, vec!["wharf service list"]);
 
-  delete(
+  let _ = delete(
     State(state.clone()),
     auth(None),
     Extension(AuditSlot::default()),

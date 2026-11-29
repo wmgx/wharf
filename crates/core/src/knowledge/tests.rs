@@ -95,7 +95,7 @@ async fn incident_decision_handoff_crud_and_archive() {
   .unwrap();
   assert_eq!(arch_list.len(), 1);
 
-  incidents::delete(
+  let _ = incidents::delete(
     State(state.clone()),
     auth(None),
     Extension(AuditSlot::default()),
@@ -136,7 +136,7 @@ async fn incident_decision_handoff_crud_and_archive() {
     active.get("route/blog.example.test").map(Vec::len),
     Some(1)
   );
-  decisions::update(
+  let _ = decisions::update(
     State(state.clone()),
     auth(None),
     Extension(AuditSlot::default()),
@@ -235,7 +235,7 @@ async fn kb_scope_isolation_enforces_service_and_route_boundaries() {
     Some("service/blog"),
     Some("route/blog.example.test"),
   ] {
-    incidents::create(
+    let _ = incidents::create(
       State(state.clone()),
       auth(None),
       Extension(AuditSlot::default()),
