@@ -47,6 +47,7 @@ mod print;
 mod probe;
 mod report;
 mod runtime_options;
+mod schedule;
 mod schema;
 mod secret_import;
 mod selfcmd;
@@ -229,6 +230,8 @@ pub enum Command {
   Top(top::TopArgs),
   /// 周期指标和告警摘要报告（默认对比近 7 天与上一个 7 天）。
   Report(report::ReportArgs),
+  /// 未来计划日程表（定时任务、备份、自动更新、磁盘扫描和定时重启）及同机冲突检查。
+  Schedule(schedule::ScheduleArgs),
   /// 部署本机代码目录：打包上传，在服务器上构建并运行。
   /// Python、Node、Go、静态站点自动识别，有 Dockerfile 就用。再次执行就是发布新版本。
   Deploy {
@@ -527,6 +530,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum CoreCmd {
+  /// 查看控制面自身健康状态、存储占用、数据库维护、外部心跳和后台循环。
+  Status,
   /// 预检、迁移或回退控制面。
   #[command(group(clap::ArgGroup::new("core_move_mode").required(true).args(["to", "resume", "rollback", "status"])))]
   Move(Box<core_move::MoveArgs>),

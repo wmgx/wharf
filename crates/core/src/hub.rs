@@ -368,6 +368,13 @@ impl Hub {
     lock(&self.conns).contains_key(server)
   }
 
+  pub fn online_servers(&self) -> Vec<String> {
+    let mut servers: Vec<String> =
+      lock(&self.conns).keys().cloned().collect();
+    servers.sort();
+    servers
+  }
+
   pub fn ssh_login_servers(&self) -> Vec<String> {
     lock(&self.conns)
       .iter()

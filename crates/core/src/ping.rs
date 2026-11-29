@@ -43,6 +43,13 @@ pub async fn check_due(
   let TaskKind::Ping { token, .. } = &spec.how else {
     return;
   };
+  check_running_timeouts(
+    state,
+    name,
+    spec.timeout_secs,
+    until.timestamp_millis(),
+  )
+  .await;
   for due in dues_in(cron, grace_mins, after, until) {
     let task = name.to_string();
     let (since, before) = ping_window(cron, due);
@@ -119,6 +126,153 @@ async fn record(
     tasks::notify_result(state, name, id, status, output, None).await;
   }
   Ok(recorded.is_some())
+}
+
+async fn check_running_timeouts(
+  state: &AppState,
+  name: &str,
+  timeout_secs: u64,
+  now_ms: i64,
+) {
+  let limit_ms = i64::try_from(timeout_secs)
+    .unwrap_or(i64::MAX)
+    .saturating_mul(1000);
+  let task = name.to_string();
+  let timed_out = state
+    .db
+    .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
+      let mut stmt = tx
+        .prepare(
+          "SELECT id, started_at FROM task_runs
+           WHERE task = ?1 AND status = 'running' AND trigger = 'ping'
+             AND started_at + ?2 <= ?3",
+        )
+        .map_err(sql_err)?;
+      let rows: Vec<(i64, i64)> = stmt
+        .query_map(params![task, limit_ms, now_ms], |r| {
+          Ok((r.get(0)?, r.get(1)?))
+        })
+        .and_then(Iterator::collect)
+        .map_err(sql_err)?;
+      drop(stmt);
+      let mut expired = Vec::with_capacity(rows.len());
+      let offset = crate::config_api::offset(&tx)
+        .unwrap_or_else(|_| chrono::FixedOffset::east_opt(8 * 3600).expect("东八区"));
+      for (id, started_at) in rows {
+        let start_str = crate::db::to_time(started_at)
+          .with_timezone(&offset)
+          .format("%m-%d %H:%M");
+        let msg = format!(
+          "外部脚本已于 {start_str} 开始运行，超过 {timeout_secs} 秒仍未报到完成，可能已卡死"
+        );
+        let updated = tx
+          .execute(
+            "UPDATE task_runs SET status = 'timed_out', ended_at = ?2, output = ?3
+             WHERE id = ?1 AND status = 'running'",
+            params![id, now_ms, msg],
+          )
+          .map_err(sql_err)?;
+        if updated > 0 {
+          expired.push((id, msg));
+        }
+      }
+      tx.commit().map_err(sql_err)?;
+      Ok(expired)
+    })
+    .await;
+  if let Ok(expired) = timed_out {
+    for (id, msg) in expired {
+      tasks::notify_result(
+        state,
+        name,
+        id,
+        TaskStatus::TimedOut,
+        &msg,
+        None,
+      )
+      .await;
+    }
+  }
+}
+
+/// `GET/POST /ping/{token}/start`：记录外部脚本开始运行时间，用于耗时统计与超时预警。
+pub async fn start(
+  State(s): State<Arc<AppState>>,
+  Path(token): Path<String>,
+  ConnectInfo(peer): ConnectInfo<SocketAddr>,
+  headers: HeaderMap,
+  body: String,
+) -> (StatusCode, &'static str) {
+  handle_start(
+    &s,
+    &token,
+    body,
+    &crate::login::client_key(peer.ip(), &headers),
+    crate::db::now_ms(),
+  )
+  .await
+}
+
+async fn handle_start(
+  s: &AppState,
+  token: &str,
+  body: String,
+  source: &str,
+  now_ms: i64,
+) -> (StatusCode, &'static str) {
+  if INVALID
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .blocked(source, PER_MINUTE)
+  {
+    return LIMITED;
+  }
+  let Ok(all) = tasks::load(s).await else {
+    return (StatusCode::SERVICE_UNAVAILABLE, "稍后再试\n");
+  };
+  let found = all.into_iter().find(|(_, spec, _)| {
+    matches!(&spec.how, TaskKind::Ping { token: t, .. } if !t.is_empty() && tasks::constant_time_eq(t, token))
+  });
+  let Some((name, spec, _)) = found else {
+    if !INVALID
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .record(source, PER_MINUTE)
+    {
+      return LIMITED;
+    }
+    return (StatusCode::NOT_FOUND, "没有这个报到地址\n");
+  };
+  if !accept_token(token) {
+    return LIMITED;
+  }
+  if !spec.enabled {
+    return (StatusCode::FORBIDDEN, "任务已停用\n");
+  }
+  let output = clean_output(body, token);
+  match tasks::start_ping(s, &name, token, &output, now_ms).await {
+    Ok(Some(_)) => (StatusCode::OK, "ok\n"),
+    Ok(None) => {
+      (StatusCode::FORBIDDEN, "任务已停用或报到地址已变更\n")
+    }
+    Err(e) => {
+      tracing::warn!("记录 {name} 的开始报到失败：{e}");
+      (StatusCode::SERVICE_UNAVAILABLE, "稍后再试\n")
+    }
+  }
+}
+
+fn clean_output(body: String, token: &str) -> String {
+  let mut output = body.replace(token, "…");
+  if output.len() > MAX_OUTPUT {
+    let mut cut = MAX_OUTPUT;
+    while !output.is_char_boundary(cut) {
+      cut -= 1;
+    }
+    output.truncate(cut);
+  }
+  output
 }
 
 /// `GET/POST /ping/{token}`：报到成功。请求体（可选）记为输出。
@@ -211,17 +365,49 @@ async fn handle(
   if !spec.enabled {
     return (StatusCode::FORBIDDEN, "任务已停用\n");
   }
-  let mut output = body.replace(token, "…");
-  if output.len() > MAX_OUTPUT {
-    let mut cut = MAX_OUTPUT;
-    while !output.is_char_boundary(cut) {
-      cut -= 1;
+  let mut output = clean_output(body, token);
+  let mut status = status;
+  if status == TaskStatus::Succeeded
+    && let Some(reason) =
+      tasks::check_output_expectation(&spec, &output)
+  {
+    status = TaskStatus::Failed;
+    if !output.is_empty() && !output.ends_with('\n') {
+      output.push('\n');
     }
-    output.truncate(cut);
+    output.push_str(&reason);
   }
-  match record(s, &name, token, status, "ping", &output).await {
-    Ok(true) => (StatusCode::OK, "ok\n"),
-    Ok(false) => {
+  match tasks::finish_ping_at(
+    s,
+    &name,
+    token,
+    status,
+    "ping",
+    &output,
+    crate::db::now_ms(),
+  )
+  .await
+  {
+    Ok(Some((id, started_at, ended_at))) => {
+      tasks::notify_result(s, &name, id, status, &output, None).await;
+      if status == TaskStatus::Succeeded {
+        tasks::check_duration_spike(
+          s,
+          &name,
+          id,
+          &spec,
+          (ended_at - started_at).max(0),
+          None,
+        )
+        .await;
+        tasks::check_output_change(
+          s, &name, id, &spec, &output, None,
+        )
+        .await;
+      }
+      (StatusCode::OK, "ok\n")
+    }
+    Ok(None) => {
       (StatusCode::FORBIDDEN, "任务已停用或报到地址已变更\n")
     }
     Err(e) => {
@@ -390,5 +576,92 @@ mod tests {
     assert!(
       dues_in(&cron, 30, at(20, 30), at(20, 31)).next().is_none()
     );
+  }
+
+  #[tokio::test]
+  async fn ping_start_tracks_duration_and_times_out_stalled_run() {
+    let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+    crate::rules::tests::reset_memory();
+    let state = crate::rules::tests::test_state();
+    let token = "ping-start-fixture-token";
+    let spec = serde_json::json!({
+      "server": "s1",
+      "schedule": "0 * * * *",
+      "kind": "ping",
+      "token": token,
+      "grace_mins": 10,
+      "timeout_secs": 300
+    })
+    .to_string();
+    state
+      .db
+      .call(move |c| {
+        c.execute(
+          "INSERT INTO tasks (name, spec, created_at, updated_at)
+           VALUES ('ext-job', ?1, 0, 0)",
+          [spec],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    // 1. /start 建 running 行，控制面重启 recover 不误杀
+    let t0 = 1_700_000_000_000_i64;
+    let (code, _) =
+      handle_start(&state, token, "starting".into(), "peer-1", t0)
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    tasks::recover(&state).await.unwrap();
+    let status_after_recover: String = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT status FROM task_runs WHERE task = 'ext-job' ORDER BY id DESC LIMIT 1",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(status_after_recover, "running");
+
+    // 2. 完成报到原地更新，保留真实耗时
+    let (_, started, ended) = tasks::finish_ping_at(
+      &state,
+      "ext-job",
+      token,
+      TaskStatus::Succeeded,
+      "ping",
+      "done",
+      t0 + 45_000,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ended - started, 45_000);
+
+    // 3. 新一轮 /start 后卡住超时（> 300s），由 check_running_timeouts 标 timed_out
+    let t1 = t0 + 100_000;
+    let (code, _) =
+      handle_start(&state, token, String::new(), "peer-1", t1).await;
+    assert_eq!(code, StatusCode::OK);
+    check_running_timeouts(&state, "ext-job", 300, t1 + 301_000)
+      .await;
+    let final_status: String = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT status FROM task_runs WHERE task = 'ext-job' ORDER BY id DESC LIMIT 1",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(final_status, "timed_out");
   }
 }

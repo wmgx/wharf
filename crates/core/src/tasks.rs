@@ -18,6 +18,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
@@ -48,6 +49,10 @@ const TICK: Duration = Duration::from_secs(15);
 const KEEP_RUNS: i64 = 50;
 const HOST_MAX: u64 = 600;
 const OTHER_MAX: u64 = 6 * 3600;
+const SLOW_MIN_DURATION_MS: i64 = 60_000;
+const SLOW_BASELINE_MIN_SAMPLES: usize = 3;
+const SLOW_BASELINE_WINDOW: i64 = 7;
+const SLOW_MULTIPLIER: f64 = 3.0;
 
 /// 正在跑的任务，同一个任务不并发。
 static RUNNING: LazyLock<Mutex<HashMap<String, ActiveRun>>> =
@@ -171,9 +176,20 @@ pub fn spawn(state: Arc<AppState>) {
       if let Some(_write) =
         state.core_move.background_write("定时任务")
         && !state.is_safe_mode()
-        && let Err(e) = tick(&state, checked, now).await
       {
-        tracing::warn!("检查定时任务失败：{e}");
+        match tick(&state, checked, now).await {
+          Ok(()) => {
+            crate::core_status::record_loop("tasks", true, None);
+          }
+          Err(e) => {
+            tracing::warn!("检查定时任务失败：{e}");
+            crate::core_status::record_loop(
+              "tasks",
+              false,
+              Some(e.message),
+            );
+          }
+        }
       }
       checked = now;
       tokio::time::sleep(TICK).await;
@@ -632,12 +648,13 @@ async fn start_with_guard(
   let (started, ready) = tokio::sync::oneshot::channel();
   let task = tokio::spawn(async move {
     let _write = write;
+    let started_ms = now_ms();
     let (id, guard) = insert_run_at(
       &state,
       &name,
       status,
       &trigger,
-      now_ms(),
+      started_ms,
       run_service(&spec, &snap),
       guard.filter(|_| skip.is_none()),
     )
@@ -671,11 +688,21 @@ async fn start_with_guard(
       &cancel,
     )
     .await;
-    let (status, code, output) = if cancel.is_cancelled() {
+    let (mut status, code, mut output) = if cancel.is_cancelled() {
       (TaskStatus::Cancelled, None, "已手动取消".into())
     } else {
       (status, code, output)
     };
+    if status == TaskStatus::Succeeded
+      && let Some(reason) = check_output_expectation(&spec, &output)
+    {
+      status = TaskStatus::Failed;
+      if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+      }
+      output.push_str(&reason);
+    }
+    let ended_ms = now_ms();
     finish(&state, id, status, code, &output, mem_peak, artifacts)
       .await;
     drop(guard);
@@ -688,6 +715,27 @@ async fn start_with_guard(
       Some(&spec.server),
     )
     .await;
+    if status == TaskStatus::Succeeded {
+      let duration_ms = (ended_ms - started_ms).max(0);
+      check_duration_spike(
+        &state,
+        &name,
+        id,
+        &spec,
+        duration_ms,
+        Some(&spec.server),
+      )
+      .await;
+      check_output_change(
+        &state,
+        &name,
+        id,
+        &spec,
+        &output,
+        Some(&spec.server),
+      )
+      .await;
+    }
     Ok::<_, ApiError>(())
   });
   match ready.await {
@@ -760,6 +808,223 @@ pub(crate) async fn notify_result(
 
 fn task_notice_key(name: &str) -> String {
   format!("notify.state.task.{name}")
+}
+
+fn task_output_hash_key(name: &str) -> String {
+  format!("task.output_hash.{name}")
+}
+
+fn compile_expect_regex(
+  pattern: &str,
+) -> Result<regex::Regex, ApiError> {
+  regex::RegexBuilder::new(pattern)
+    .size_limit(1024 * 1024)
+    .dfa_size_limit(128 * 1024)
+    .build()
+    .map_err(|e| {
+      ApiError::invalid(format!("expect_output 正则无效：{e}"))
+        .with_hint(
+          "检查正则表达式，或去掉 --expect-regex 按普通文本匹配",
+        )
+    })
+}
+
+pub(crate) fn check_output_expectation(
+  spec: &TaskSpec,
+  output: &str,
+) -> Option<String> {
+  if spec.warn_if_empty && output.trim().is_empty() {
+    return Some(
+      "[假成功校验失败] 退出码为 0 但输出为空（warn_if_empty）"
+        .into(),
+    );
+  }
+  if let Some(ref pat) = spec.expect_output {
+    let matched = if spec.expect_regex {
+      compile_expect_regex(pat).is_ok_and(|re| re.is_match(output))
+    } else {
+      output.contains(pat.as_str())
+    };
+    if !matched {
+      return Some(format!(
+        "[假成功校验失败] 输出未匹配期望条件：{pat}"
+      ));
+    }
+  }
+  None
+}
+
+pub(crate) async fn check_duration_spike(
+  state: &AppState,
+  name: &str,
+  run_id: i64,
+  spec: &TaskSpec,
+  duration_ms: i64,
+  target: Option<&str>,
+) {
+  if state.is_safe_mode()
+    || !spec.notify
+    || duration_ms <= SLOW_MIN_DURATION_MS
+  {
+    return;
+  }
+  let task = name.to_string();
+  let Ok(durations) = state
+    .db
+    .call(move |c| {
+      let mut stmt = c
+        .prepare(
+          "SELECT ended_at - started_at FROM task_runs
+           WHERE task = ?1 AND id < ?2 AND status = 'succeeded'
+             AND ended_at IS NOT NULL AND ended_at > started_at
+           ORDER BY id DESC LIMIT ?3",
+        )
+        .map_err(sql_err)?;
+      stmt
+        .query_map(params![task, run_id, SLOW_BASELINE_WINDOW], |r| {
+          r.get::<_, i64>(0)
+        })
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(sql_err)
+    })
+    .await
+  else {
+    return;
+  };
+  if durations.len() < SLOW_BASELINE_MIN_SAMPLES {
+    return;
+  }
+  let avg_ms =
+    durations.iter().sum::<i64>() as f64 / durations.len() as f64;
+  if avg_ms <= 0.0 || (duration_ms as f64) <= avg_ms * SLOW_MULTIPLIER
+  {
+    return;
+  }
+  let ratio = duration_ms as f64 / avg_ms;
+  let curr_s = duration_ms as f64 / 1000.0;
+  let avg_s = avg_ms / 1000.0;
+  crate::rules::notice(
+    state,
+    "task_slow",
+    Some(name),
+    None,
+    false,
+    crate::notify::Event {
+      title: format!(
+        "定时任务 {name} 耗时突增（{curr_s:.0} 秒，平时约 {avg_s:.0} 秒）"
+      ),
+      body: format!(
+        "服务器 {}\n本次耗时 {curr_s:.1} 秒，超过近 {} 次成功均值（{avg_s:.1} 秒）的 {ratio:.1} 倍。",
+        target.unwrap_or(&spec.server),
+        durations.len()
+      ),
+    },
+  )
+  .await;
+}
+
+fn normalize_output(output: &str) -> String {
+  output.replace("\r\n", "\n").trim().to_string()
+}
+
+fn clip_line(s: &str, max: usize) -> String {
+  if s.chars().count() <= max {
+    return s.to_string();
+  }
+  let mut out: String = s.chars().take(max).collect();
+  out.push('…');
+  out
+}
+
+fn output_diff_summary(prev: &str, curr: &str) -> String {
+  let prev_lines: Vec<&str> = prev.lines().collect();
+  let curr_lines: Vec<&str> = curr.lines().collect();
+  let mut removed = Vec::new();
+  let mut added = Vec::new();
+  for line in &prev_lines {
+    if !curr_lines.contains(line) {
+      removed.push(format!("- {}", clip_line(line, 160)));
+      if removed.len() >= 10 {
+        break;
+      }
+    }
+  }
+  for line in &curr_lines {
+    if !prev_lines.contains(line) {
+      added.push(format!("+ {}", clip_line(line, 160)));
+      if added.len() >= 10 {
+        break;
+      }
+    }
+  }
+  if removed.is_empty() && added.is_empty() {
+    return format!("最新输出：\n{}", last_lines(curr, 10));
+  }
+  let mut parts = Vec::with_capacity(removed.len() + added.len());
+  parts.extend(removed);
+  parts.extend(added);
+  parts.join("\n")
+}
+
+pub(crate) async fn check_output_change(
+  state: &AppState,
+  name: &str,
+  run_id: i64,
+  spec: &TaskSpec,
+  output: &str,
+  target: Option<&str>,
+) {
+  if state.is_safe_mode() || !spec.notify_on_change {
+    return;
+  }
+  let norm = normalize_output(output);
+  let hash = hex::encode(Sha256::digest(norm.as_bytes()));
+  let key = task_output_hash_key(name);
+  let task = name.to_string();
+  let prev_out = state
+    .db
+    .call(move |c| {
+      let prev = db::setting(c, &key)?;
+      db::set_setting(c, &key, Some(&hash))?;
+      match prev {
+        None => Ok(None),
+        Some(old) if old == hash => Ok(None),
+        Some(_) => {
+          let out: Option<String> = c
+            .query_row(
+              "SELECT output FROM task_runs
+               WHERE task = ?1 AND id < ?2 AND status = 'succeeded'
+               ORDER BY id DESC LIMIT 1",
+              params![task, run_id],
+              |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+          Ok(Some(out.unwrap_or_default()))
+        }
+      }
+    })
+    .await;
+  let Ok(Some(prev_raw)) = prev_out else {
+    return;
+  };
+  let summary =
+    output_diff_summary(&normalize_output(&prev_raw), &norm);
+  crate::rules::notice(
+    state,
+    "task_output_changed",
+    Some(name),
+    None,
+    true,
+    crate::notify::Event {
+      title: format!("定时任务 {name} 输出发生变化"),
+      body: format!(
+        "服务器 {}\n{summary}",
+        target.unwrap_or(&spec.server)
+      ),
+    },
+  )
+  .await;
 }
 
 fn release(name: &str) {
@@ -1219,6 +1484,131 @@ async fn insert_run_at(
     .await
 }
 
+pub(crate) async fn start_ping(
+  state: &AppState,
+  name: &str,
+  token: &str,
+  output: &str,
+  at: i64,
+) -> Result<Option<i64>, ApiError> {
+  let (name, token, output) =
+    (name.to_string(), token.to_string(), output.to_string());
+  state
+    .db
+    .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
+      let valid: Option<i64> = tx
+        .query_row(
+          "SELECT 1 FROM tasks
+           WHERE name = ?1 AND json_extract(spec, '$.kind') = 'ping'
+             AND json_extract(spec, '$.token') = ?2
+             AND COALESCE(json_extract(spec, '$.enabled'), 1) = 1",
+          params![name, token],
+          |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+      if valid.is_none() {
+        return Ok(None);
+      }
+      tx.execute(
+        "UPDATE task_runs SET status = 'failed', ended_at = ?2,
+           output = CASE WHEN output = '' THEN '未收到完成报到即开始了新一轮'
+                         ELSE output || '\n未收到完成报到即开始了新一轮' END
+         WHERE task = ?1 AND status = 'running' AND trigger = 'ping'",
+        params![name, at],
+      )
+      .map_err(sql_err)?;
+      tx.execute(
+        "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
+         VALUES (?1, 'running', 'ping', ?2, NULL, ?3)",
+        params![name, at, output],
+      )
+      .map_err(sql_err)?;
+      let id = tx.last_insert_rowid();
+      tx.execute(
+        "DELETE FROM task_runs WHERE task = ?1 AND id NOT IN (SELECT id FROM task_runs WHERE task = ?1 ORDER BY id DESC LIMIT ?2)",
+        params![name, KEEP_RUNS],
+      )
+      .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      Ok(Some(id))
+    })
+    .await
+}
+
+pub(crate) async fn finish_ping_at(
+  state: &AppState,
+  name: &str,
+  token: &str,
+  status: TaskStatus,
+  trigger: &str,
+  output: &str,
+  at: i64,
+) -> Result<Option<(i64, i64, i64)>, ApiError> {
+  let (name, token, trigger, output) = (
+    name.to_string(),
+    token.to_string(),
+    trigger.to_string(),
+    output.to_string(),
+  );
+  let status = enc(status);
+  state
+    .db
+    .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
+      let valid: Option<i64> = tx
+        .query_row(
+          "SELECT 1 FROM tasks
+           WHERE name = ?1 AND json_extract(spec, '$.kind') = 'ping'
+             AND json_extract(spec, '$.token') = ?2
+             AND COALESCE(json_extract(spec, '$.enabled'), 1) = 1",
+          params![name, token],
+          |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+      if valid.is_none() {
+        return Ok(None);
+      }
+      if trigger == "ping"
+        && let Some((id, started_at)) = tx
+          .query_row(
+            "SELECT id, started_at FROM task_runs
+             WHERE task = ?1 AND status = 'running' AND trigger = 'ping'
+             ORDER BY id DESC LIMIT 1",
+            params![name],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+          )
+          .optional()
+          .map_err(sql_err)?
+      {
+        tx.execute(
+          "UPDATE task_runs SET status = ?2, ended_at = ?3, output = ?4 WHERE id = ?1",
+          params![id, status, at, output],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        return Ok(Some((id, started_at, at)));
+      }
+      tx.execute(
+        "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+        params![name, status, trigger, at, output],
+      )
+      .map_err(sql_err)?;
+      let id = tx.last_insert_rowid();
+      tx.execute(
+        "DELETE FROM task_runs WHERE task = ?1 AND id NOT IN (SELECT id FROM task_runs WHERE task = ?1 ORDER BY id DESC LIMIT ?2)",
+        params![name, KEEP_RUNS],
+      )
+      .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      Ok(Some((id, at, at)))
+    })
+    .await
+}
+
 pub(crate) async fn record_ping(
   state: &AppState,
   name: &str,
@@ -1227,34 +1617,19 @@ pub(crate) async fn record_ping(
   trigger: &str,
   output: &str,
 ) -> Result<Option<i64>, ApiError> {
-  let (name, token, trigger, output) = (
-    name.to_string(),
-    token.to_string(),
-    trigger.to_string(),
-    output.to_string(),
-  );
-  let status = enc(status);
-  state.db.call(move |c| {
-    let tx = c.transaction().map_err(sql_err)?;
-    let at = now_ms();
-    if tx.execute(
-      "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
-       SELECT name, ?3, ?4, ?5, ?5, ?6 FROM tasks
-       WHERE name = ?1 AND json_extract(spec, '$.kind') = 'ping'
-         AND json_extract(spec, '$.token') = ?2
-         AND COALESCE(json_extract(spec, '$.enabled'), 1) = 1",
-      params![name, token, status, trigger, at, output],
-    ).map_err(sql_err)? == 0 {
-      return Ok(None);
-    }
-    let id = tx.last_insert_rowid();
-    tx.execute(
-      "DELETE FROM task_runs WHERE task = ?1 AND id NOT IN (SELECT id FROM task_runs WHERE task = ?1 ORDER BY id DESC LIMIT ?2)",
-      params![name, KEEP_RUNS],
-    ).map_err(sql_err)?;
-    tx.commit().map_err(sql_err)?;
-    Ok(Some(id))
-  }).await
+  Ok(
+    finish_ping_at(
+      state,
+      name,
+      token,
+      status,
+      trigger,
+      output,
+      now_ms(),
+    )
+    .await?
+    .map(|(id, _, _)| id),
+  )
 }
 
 async fn finish(
@@ -1356,7 +1731,7 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
           output = CASE WHEN task LIKE '@restart/%' AND json_valid(output)
                         THEN json_set(output, '$.detail', '控制面重启，执行中断')
                         ELSE '控制面重启，执行中断' END,
-          ended_at = ?1 WHERE status = 'running'",
+          ended_at = ?1 WHERE status = 'running' AND trigger != 'ping'",
         params![now_ms()],
       )
       .map_err(sql_err)
@@ -1538,6 +1913,21 @@ fn validate(
       }
     }
   }
+  if spec.expect_regex && spec.expect_output.is_none() {
+    return Err(ApiError::invalid(
+      "开启 expect_regex 时必须同时指定 expect_output",
+    ));
+  }
+  if let Some(ref pat) = spec.expect_output {
+    if pat.is_empty() || pat.len() > 4096 {
+      return Err(ApiError::invalid(
+        "expect_output 长度须为 1 到 4096 字节",
+      ));
+    }
+    if spec.expect_regex {
+      compile_expect_regex(pat)?;
+    }
+  }
   Ok(())
 }
 
@@ -1707,7 +2097,10 @@ pub async fn put(
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
     if old_cli && old.is_some_and(|old| (old.limits.is_some() && spec.limits.is_none())
-      || (old.inherit_server_limits && !spec.inherit_server_limits))
+      || (old.inherit_server_limits && !spec.inherit_server_limits)
+      || (old.expect_output.is_some() && spec.expect_output.is_none())
+      || (old.warn_if_empty && !spec.warn_if_empty)
+      || (old.notify_on_change && !spec.notify_on_change))
     {
       return Err(crate::api::old_cli_runtime_options());
     }
@@ -1736,6 +2129,9 @@ pub async fn put(
     ).map_err(sql_err)?;
     if !spec.enabled || !spec.notify {
       crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
+    }
+    if !spec.notify_on_change {
+      crate::db::set_setting(&tx, &task_output_hash_key(&name), None)?;
     }
     tx.commit().map_err(sql_err)?;
     index_hooks(&load_rows(c)?);
@@ -1804,6 +2200,7 @@ pub async fn remove(
     tx.execute("DELETE FROM tasks WHERE name = ?1", params![name]).map_err(sql_err)?;
     tx.execute("DELETE FROM task_runs WHERE task = ?1", params![name]).map_err(sql_err)?;
     crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
+    crate::db::set_setting(&tx, &task_output_hash_key(&name), None)?;
     tx.commit().map_err(sql_err)?;
     index_hooks(&load_rows(c)?);
     Ok(servers)
@@ -3013,4 +3410,174 @@ async fn temporary_env_masks_only_long_values_without_persisting_settings()
     )
     .unwrap()
   );
+}
+
+#[tokio::test]
+async fn task_expect_output_warn_empty_and_duration_spike_trigger_correctly()
+ {
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  crate::rules::tests::reset_memory();
+  let state = crate::rules::tests::test_state();
+
+  let mut spec: TaskSpec =
+    serde_json::from_value(serde_json::json!({
+      "server": "s1",
+      "schedule": "0 * * * *",
+      "kind": "host",
+      "command": "echo ok",
+      "warn_if_empty": true,
+      "expect_output": "rows=[1-9][0-9]*",
+      "expect_regex": true
+    }))
+    .unwrap();
+  assert!(check_output_expectation(&spec, "   \n").is_some());
+  assert!(check_output_expectation(&spec, "rows=0").is_some());
+  assert!(check_output_expectation(&spec, "rows=42").is_none());
+
+  spec.expect_regex = false;
+  spec.expect_output = Some("DONE".into());
+  assert!(check_output_expectation(&spec, "all DONE").is_none());
+  assert!(check_output_expectation(&spec, "failed").is_some());
+
+  // 写入 3 条 10 秒基线记录，再触发一次 90 秒运行（> 60s 且 > 3x）
+  let run_id = state
+    .db
+    .call(|c| {
+      for i in 1..=3_i64 {
+        let start = i * 100_000;
+        c.execute(
+          "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
+           VALUES ('slow-job', 'succeeded', 'schedule', ?1, ?2, 'ok')",
+          params![start, start + 10_000],
+        )
+        .map_err(sql_err)?;
+      }
+      c.execute(
+        "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
+         VALUES ('slow-job', 'succeeded', 'schedule', 500000, 590000, 'ok')",
+        [],
+      )
+      .map_err(sql_err)?;
+      Ok(c.last_insert_rowid())
+    })
+    .await
+    .unwrap();
+
+  check_duration_spike(
+    &state,
+    "slow-job",
+    run_id,
+    &spec,
+    90_000,
+    Some("s1"),
+  )
+  .await;
+  let digest_count: i64 = state
+    .db
+    .call(|c| {
+      c.query_row(
+        "SELECT COUNT(*) FROM alert_digest WHERE source = 'task_slow' AND subject = 'slow-job'",
+        [],
+        |r| r.get(0),
+      )
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert_eq!(digest_count, 1);
+}
+
+#[tokio::test]
+async fn task_notify_on_change_baselines_first_run_and_alerts_on_diff()
+ {
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  crate::rules::tests::reset_memory();
+  let state = crate::rules::tests::test_state();
+  let spec: TaskSpec = serde_json::from_value(serde_json::json!({
+    "server": "s1",
+    "schedule": "0 * * * *",
+    "kind": "host",
+    "command": "check",
+    "notify_on_change": true
+  }))
+  .unwrap();
+
+  let (id1, id2, id3) = state
+    .db
+    .call(|c| {
+      let mut ids = Vec::new();
+      for (i, out) in ["price=100", "price=100\n", "price=88"]
+        .into_iter()
+        .enumerate()
+      {
+        c.execute(
+          "INSERT INTO task_runs (task, status, trigger, started_at, ended_at, output)
+           VALUES ('watch', 'succeeded', 'schedule', ?1, ?1, ?2)",
+          params![(i as i64 + 1) * 1000, out],
+        )
+        .map_err(sql_err)?;
+        ids.push(c.last_insert_rowid());
+      }
+      Ok((ids[0], ids[1], ids[2]))
+    })
+    .await
+    .unwrap();
+
+  // 首次成功仅落基线，不发通知
+  check_output_change(
+    &state,
+    "watch",
+    id1,
+    &spec,
+    "price=100",
+    Some("s1"),
+  )
+  .await;
+  // 输出无变化（仅换行符差异），不发通知
+  check_output_change(
+    &state,
+    "watch",
+    id2,
+    &spec,
+    "price=100\n",
+    Some("s1"),
+  )
+  .await;
+  let before: i64 = state
+    .db
+    .call(|c| {
+      c.query_row(
+        "SELECT COUNT(*) FROM alert_history WHERE source = 'task_output_changed'",
+        [],
+        |r| r.get(0),
+      )
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert_eq!(before, 0);
+
+  // 输出变化，触发 task_output_changed
+  check_output_change(
+    &state,
+    "watch",
+    id3,
+    &spec,
+    "price=88",
+    Some("s1"),
+  )
+  .await;
+  let after: i64 = state
+    .db
+    .call(|c| {
+      c.query_row(
+        "SELECT COUNT(*) FROM alert_history WHERE source = 'task_output_changed' AND subject = 'watch'",
+        [],
+        |r| r.get(0),
+      )
+      .map_err(sql_err)
+    })
+    .await
+    .unwrap();
+  assert_eq!(after, 1);
 }

@@ -23,6 +23,13 @@ pub(super) const NOTICES: &[(&str, &str, AlertLevel)] = &[
     "登录或门禁触发防爆破锁定",
     AlertLevel::Urgent,
   ),
+  ("db_corrupt", "控制面数据库巡检异常", AlertLevel::Urgent),
+  ("task_slow", "定时任务耗时突增", AlertLevel::Digest),
+  (
+    "task_output_changed",
+    "定时任务输出发生变化",
+    AlertLevel::Urgent,
+  ),
 ];
 
 fn expiry_fire(c: &Ctx) -> Event {

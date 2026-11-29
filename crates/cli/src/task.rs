@@ -163,6 +163,18 @@ pub struct AddArgs {
   /// 保留最近多少次运行的产物。
   #[arg(long, value_parser = clap::value_parser!(u32).range(1..=20))]
   artifacts_keep: Option<u32>,
+  /// 假成功检测：输出必须包含该子串（配合 `--expect-regex` 按正则匹配）。
+  #[arg(long)]
+  expect_output: Option<String>,
+  /// 将 `--expect-output` 视为正则表达式。
+  #[arg(long, requires = "expect_output")]
+  expect_regex: bool,
+  /// 假成功检测：输出去空白后为空则判定失败。
+  #[arg(long)]
+  warn_if_empty: bool,
+  /// 成功输出相对上次发生变化时发送通知。
+  #[arg(long)]
+  notify_on_change: bool,
   /// 用 `sh -c` 执行的命令，可以写 `[[密钥]]`。
   #[arg(last = true)]
   command: Vec<String>,
@@ -313,7 +325,10 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
     }
     if let Some(url) = &t.ping_url {
       if reveal {
-        println!("\n报到：脚本成功后 curl -fsS -m 10 {url}");
+        println!(
+          "\n开始时（可选，记录耗时与超时）：curl -fsS -m 10 {url}/start"
+        );
+        println!("报到：脚本成功后 curl -fsS -m 10 {url}");
         println!("失败时：curl -fsS -m 10 {url}/fail");
       } else {
         println!("\n报到地址：{url}");
@@ -526,6 +541,10 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
     catch_up_mins: a.catch_up,
     artifacts_max_mb: a.artifacts_max_mb,
     artifacts_keep: a.artifacts_keep,
+    expect_output: a.expect_output,
+    expect_regex: a.expect_regex,
+    warn_if_empty: a.warn_if_empty,
+    notify_on_change: a.notify_on_change,
   };
   a.resources.apply(&mut spec)?;
   if a.rotate_token
@@ -719,4 +738,50 @@ fn shell_join_preserves_multiword_argument() {
     shell_join(&["echo".into(), "a'b".into()]),
     "echo 'a'\\''b'"
   );
+}
+
+#[test]
+fn cli_parses_core_status_schedule_and_task_28_2_flags() {
+  let app = crate::command_paths::app();
+  for argv in [
+    &["wharf", "ops", "core", "status"][..],
+    &["wharf", "core", "status"][..],
+  ] {
+    let (cli, _) = crate::command_paths::parse(&app, argv).unwrap();
+    assert!(matches!(
+      cli.command,
+      crate::Command::Core(crate::CoreCmd::Status)
+    ));
+  }
+  let (cli, _) = crate::command_paths::parse(
+    &app,
+    &[
+      "wharf",
+      "ops",
+      "task",
+      "add",
+      "chk",
+      "--server",
+      "s1",
+      "--host",
+      "--schedule",
+      "0 * * * *",
+      "--expect-output",
+      "^OK",
+      "--expect-regex",
+      "--warn-if-empty",
+      "--notify-on-change",
+      "--",
+      "echo",
+      "OK",
+    ],
+  )
+  .unwrap();
+  let crate::Command::Task(TaskCmd::Add(args)) = cli.command else {
+    panic!("未解析到 TaskCmd::Add");
+  };
+  assert_eq!(args.expect_output.as_deref(), Some("^OK"));
+  assert!(args.expect_regex);
+  assert!(args.warn_if_empty);
+  assert!(args.notify_on_change);
 }

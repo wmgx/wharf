@@ -3688,12 +3688,15 @@ export type TaskSpec = ({
    */
   catch_up_mins?: number | null;
   enabled: boolean;
+  expect_output?: string | null;
+  expect_regex?: boolean;
   inherit_server_limits?: boolean;
   limits?: Limits | null;
   /**
    * 失败和恢复时发通知。
    */
   notify: boolean;
+  notify_on_change?: boolean;
   /**
    * 5 段 cron（分 时 日 月 周），北京时间。
    */
@@ -3708,6 +3711,7 @@ export type TaskSpec = ({
    */
   timeout_secs: number;
   use_egress?: boolean;
+  warn_if_empty?: boolean;
 };
 
 export type TaskStatus = "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "cancelled";
