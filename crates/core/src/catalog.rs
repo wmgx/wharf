@@ -77,6 +77,28 @@ pub async fn refs(
     let hits = s.db.call(move |c| alert_refs(c, kind, &name)).await?;
     report.refs.extend(hits);
   }
+  if kind == "secret"
+    && !(auth.services.is_some()
+      && (crate::secret_policy::is_system_secret(&report.name)
+        || crate::secret_policy::is_managed_secret(&report.name)))
+  {
+    let secret = report.name.clone();
+    let services = s
+      .db
+      .call(move |c| crate::deploy_hook::secret_refs(c, &secret))
+      .await?;
+    for svc in services {
+      if visible(auth.services.as_ref(), &svc) {
+        report.refs.push(RefHit {
+          kind: "deploy_hook".into(),
+          name: svc,
+          field: "secret".into(),
+          relation: "uses_secret".into(),
+          detail: None,
+        });
+      }
+    }
+  }
   if auth.services.is_none() && kind == "route" {
     let host = report.name.clone();
     let gate_keys: Vec<String> = s.db.call(move |c| {

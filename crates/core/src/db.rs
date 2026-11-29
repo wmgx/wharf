@@ -400,6 +400,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::knowledge::MIGRATION,
   SHELL_LOG_KIND_MIGRATION,
   crate::gate::ACCESS_MIGRATION,
+  crate::deploy_hook::MIGRATION,
 ];
 
 /// 放开 shell_log.kind 的旧 CHECK 约束，允许记录服务终端、宿主机打包、会话结束、apt 等审计类型。
@@ -956,6 +957,13 @@ pub fn apply_write(
             params![format!("pack.origin.{name}")],
           )
           .map_err(sql_err)?;
+        conn
+          .execute(
+            "DELETE FROM deploy_hooks WHERE service = ?1",
+            params![name],
+          )
+          .map_err(sql_err)?;
+        crate::deploy_hook::clear_debounce(name);
       }
       if kind == crate::world::KIND_GATEWAY {
         delete_scoped_secrets(conn, crate::link::GATEWAY_SECRET_PREFIXES, name)?;

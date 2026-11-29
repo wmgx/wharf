@@ -168,6 +168,14 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/hook/{token}",
       get(crate::tasks::hook).post(crate::tasks::hook),
     )
+    .route(
+      "/deploy-hook/{token}",
+      post(crate::deploy_hook::trigger).layer(
+        axum::extract::DefaultBodyLimit::max(
+          crate::deploy_hook::MAX_BODY,
+        ),
+      ),
+    )
     .route("/agent/ws", get(hub::agent_ws))
     .route(
       wharf_api_types::tunnel::TUNNEL_PATH,
@@ -599,6 +607,16 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route(
       "/api/services/{name}/rebuild",
       post(crate::build::rebuild_now),
+    )
+    .route(
+      "/api/services/{name}/code",
+      get(crate::uploads::service_code),
+    )
+    .route(
+      "/api/services/{name}/deploy-hook",
+      get(crate::deploy_hook::show)
+        .put(crate::deploy_hook::set)
+        .delete(crate::deploy_hook::remove),
     )
     .route(
       "/api/services/{name}/restart",
@@ -2709,6 +2727,7 @@ async fn read_secret_views(
     let previous = db::previous_secrets(c, key, now_ms())?;
     let values = db::secrets(c, key)?;
     let restrictions = crate::secret_restrictions::load(c)?;
+    let hook_refs = crate::deploy_hook::all_secret_refs(c)?;
     let mut stmt = c.prepare("SELECT name, updated_at, prev_expires_at FROM secrets ORDER BY name")
       .map_err(sql_err)?;
     let rows = stmt.query_map([], |r| {
@@ -2717,6 +2736,17 @@ async fn read_secret_views(
     rows.map(|row| {
       let (name, updated_at, prev_expires_at) = row.map_err(sql_err)?;
       let old = previous.get(&name);
+      let mut other_refs = crate::secret_policy::other_secret_refs(
+        &world,
+        tasks.iter().map(|(name, spec, _)| (name.as_str(), &spec.how)),
+        &name,
+      );
+      if let Some(services) = hook_refs.get(&name) {
+        other_refs.extend(
+          services.iter().map(|svc| format!("deploy_hook:{svc}")),
+        );
+        other_refs.sort();
+      }
       Ok(SecretView {
         allowed_services: restrictions.get(&name)
           .map(|allowed| allowed.iter().cloned().collect()),
@@ -2724,9 +2754,7 @@ async fn read_secret_views(
         has_previous: old.is_some(),
         prev_expires_at: old.and(prev_expires_at).map(to_time),
         prev_fingerprint: old.map(|value| db::secret_fingerprint(value)),
-        other_refs: crate::secret_policy::other_secret_refs(
-          &world, tasks.iter().map(|(name, spec, _)| (name.as_str(), &spec.how)), &name,
-        ),
+        other_refs,
         used_by: secret_users(&world, &name),
         managed: managed_secret(&name),
         system: system_secret(&name).map(str::to_string),
@@ -3417,7 +3445,8 @@ async fn export(
 ) -> ApiResult<Fleet> {
   auth.require(Perm::Read)?;
   let snap = snapshot::load(&s.db).await?;
-  let mut fleet = views::export(&snap.world);
+  let tasks = s.db.call(|c| crate::tasks::load_rows(c)).await?;
+  let mut fleet = views::export_with_tasks(&snap.world, &tasks);
   if let Some(allowed) = &auth.services {
     crate::scope_filter::filter_export(allowed, &mut fleet);
   }

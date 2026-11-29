@@ -868,5 +868,16 @@ pub(crate) fn fleet_secret_refs(
       );
     }
   }
+  for task in fleet.tasks.values() {
+    for text in task_templates(&task.how) {
+      for p in placeholders_checked(text, false, false)
+        .filter_map(Result::ok)
+      {
+        if !is_system_secret(p.name) && known.contains_key(p.name) {
+          refs.insert(p.name.to_string());
+        }
+      }
+    }
+  }
   (refs, warnings)
 }

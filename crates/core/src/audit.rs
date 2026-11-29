@@ -319,9 +319,14 @@ pub fn should_record(method: &Method, path: &str) -> bool {
       || path.starts_with("/api/sso/accounts/")
       || path.ends_with("/terminal")
       || (path.starts_with("/api/services/")
-        && ["/files/download", "/files/tail", "/files/grep"]
-          .iter()
-          .any(|&suffix| path.ends_with(suffix)))
+        && [
+          "/files/download",
+          "/files/tail",
+          "/files/grep",
+          "/code",
+        ]
+        .iter()
+        .any(|&suffix| path.ends_with(suffix)))
       || path.ends_with("/artifacts/download")
       || path.ends_with("/connect"))
 }

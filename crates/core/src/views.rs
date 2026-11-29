@@ -14,7 +14,8 @@ use wharf_api_types::{
   view::{
     BookmarkView, EdgeAppView, EdgeLive, EdgeProjectView,
     GatewayView, ImportRecord, Issue, IssueLevel, IssueSubject,
-    LiveState, RouteView, ServerView, ServiceView, Status, Tone,
+    LiveState, RouteView, ServerView, ServiceView, Status, TaskSpec,
+    Tone,
   },
 };
 
@@ -1024,6 +1025,13 @@ pub fn edge_view(snap: &Snapshot, name: &str) -> Option<EdgeAppView> {
 }
 
 pub fn export(world: &World) -> Fleet {
+  export_with_tasks(world, &[])
+}
+
+pub fn export_with_tasks(
+  world: &World,
+  tasks: &[(String, TaskSpec, i64)],
+) -> Fleet {
   Fleet {
     vars: world
       .vars
@@ -1061,6 +1069,12 @@ pub fn export(world: &World) -> Fleet {
       .map(|(n, r)| (n.clone(), r.spec.clone()))
       .collect(),
     routes: world.routes.values().map(|r| r.spec.clone()).collect(),
+    tasks: tasks
+      .iter()
+      .map(|(name, spec, _)| {
+        (name.clone(), crate::redact::redact_task_spec(spec))
+      })
+      .collect(),
   }
 }
 
@@ -1211,5 +1225,140 @@ mod tests {
     assert!(route.spec.error_page_404.is_none());
     assert_eq!(route.omitted["spec.error_page"], 10);
     assert_eq!(route.omitted["spec.error_page_404"], 10);
+  }
+
+  #[test]
+  fn export_includes_redacted_tasks_and_scopes_to_allowed_services() {
+    use std::collections::BTreeSet;
+    use wharf_api_types::view::{ScriptRuntime, TaskKind};
+
+    let tasks = [
+      (
+        "app-clean".into(),
+        TaskSpec {
+          limits: None,
+          inherit_server_limits: false,
+          server: "s1".into(),
+          schedule: "0 3 * * *".into(),
+          how: TaskKind::Exec {
+            service: "app".into(),
+            container: None,
+            command: "echo ok".into(),
+          },
+          timeout_secs: 600,
+          enabled: true,
+          notify: true,
+          skip_if_stopped: false,
+          catch_up_mins: None,
+          artifacts_max_mb: None,
+          artifacts_keep: None,
+          use_egress: false,
+          expect_output: None,
+          expect_regex: false,
+          warn_if_empty: false,
+          notify_on_change: false,
+        },
+        0,
+      ),
+      (
+        "other-clean".into(),
+        TaskSpec {
+          limits: None,
+          inherit_server_limits: false,
+          server: "s1".into(),
+          schedule: "0 3 * * *".into(),
+          how: TaskKind::Exec {
+            service: "other".into(),
+            container: None,
+            command: "echo other".into(),
+          },
+          timeout_secs: 600,
+          enabled: true,
+          notify: true,
+          skip_if_stopped: false,
+          catch_up_mins: None,
+          artifacts_max_mb: None,
+          artifacts_keep: None,
+          use_egress: false,
+          expect_output: None,
+          expect_regex: false,
+          warn_if_empty: false,
+          notify_on_change: false,
+        },
+        0,
+      ),
+      (
+        "hook-job".into(),
+        TaskSpec {
+          limits: None,
+          inherit_server_limits: false,
+          server: "s1".into(),
+          schedule: "0 4 * * *".into(),
+          how: TaskKind::Script {
+            runtime: ScriptRuntime::Shell,
+            code: "echo hi".into(),
+            deps: String::new(),
+            image: None,
+            env: BTreeMap::new(),
+            hook: Some("secret_hook_token_1234567890".into()),
+          },
+          timeout_secs: 600,
+          enabled: true,
+          notify: true,
+          skip_if_stopped: false,
+          catch_up_mins: None,
+          artifacts_max_mb: None,
+          artifacts_keep: None,
+          use_egress: false,
+          expect_output: None,
+          expect_regex: false,
+          warn_if_empty: false,
+          notify_on_change: false,
+        },
+        0,
+      ),
+      (
+        "ping-job".into(),
+        TaskSpec {
+          limits: None,
+          inherit_server_limits: false,
+          server: "s1".into(),
+          schedule: "0 5 * * *".into(),
+          how: TaskKind::Ping {
+            token: "secret_ping_token_1234567890".into(),
+            grace_mins: 60,
+          },
+          timeout_secs: 600,
+          enabled: true,
+          notify: true,
+          skip_if_stopped: false,
+          catch_up_mins: None,
+          artifacts_max_mb: None,
+          artifacts_keep: None,
+          use_egress: false,
+          expect_output: None,
+          expect_regex: false,
+          warn_if_empty: false,
+          notify_on_change: false,
+        },
+        0,
+      ),
+    ];
+    let mut fleet = export_with_tasks(&World::default(), &tasks);
+    assert_eq!(fleet.tasks.len(), 4);
+    assert!(matches!(
+      &fleet.tasks["hook-job"].how,
+      TaskKind::Script { hook: Some(h), .. } if h.is_empty()
+    ));
+    assert!(matches!(
+      &fleet.tasks["ping-job"].how,
+      TaskKind::Ping { token, .. } if token.is_empty()
+    ));
+    let allowed = BTreeSet::from(["app".to_string()]);
+    crate::scope_filter::filter_export(&allowed, &mut fleet);
+    assert_eq!(
+      fleet.tasks.keys().cloned().collect::<Vec<_>>(),
+      ["app-clean"]
+    );
   }
 }

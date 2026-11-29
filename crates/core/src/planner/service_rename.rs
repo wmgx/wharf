@@ -748,6 +748,7 @@ pub(crate) async fn execute(
     })
     .await?;
   crate::rules::rename_service_cache(&job.source, &job.target);
+  crate::deploy_hook::clear_debounce(&job.source);
   progress(format!("已改名为 {}，正在清理旧项目", job.target));
   retire(state, server, job, &progress, cancel)
     .await
@@ -786,6 +787,11 @@ fn switch_name(
   .map_err(db::sql_err)?;
   tx.execute(
     "UPDATE alert_custom_rules SET service=?2 WHERE service=?1",
+    rusqlite::params![job.source, job.target],
+  )
+  .map_err(db::sql_err)?;
+  tx.execute(
+    "UPDATE deploy_hooks SET service=?2 WHERE service=?1",
     rusqlite::params![job.source, job.target],
   )
   .map_err(db::sql_err)?;

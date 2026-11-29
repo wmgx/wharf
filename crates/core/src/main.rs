@@ -52,6 +52,7 @@ mod db_maint;
 mod db_snapshot;
 mod deadman;
 mod dependent_confirm;
+mod deploy_hook;
 mod disk;
 mod disk_forecast;
 mod dns_check;

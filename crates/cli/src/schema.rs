@@ -227,6 +227,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("schedule", schema_for!(view::ScheduleView)),
     ("oidc", schema_for!(view::OidcView)),
     ("timeline", schema_for!(view::Timeline)),
+    ("pull_code", schema_for!(crate::deploy::PullCodeResult)),
+    ("deploy_hook", schema_for!(view::DeployHookView)),
   ])
 }
 

@@ -6,7 +6,7 @@
 //! - 当前配置和近 30 天部署记录都没引用的包，由定时任务删除。
 
 use std::{
-  collections::HashMap,
+  collections::{BTreeSet, HashMap},
   path::{Path as FsPath, PathBuf},
   sync::{Arc, Mutex},
   time::{Duration, Instant, SystemTime},
@@ -15,16 +15,21 @@ use std::{
 use axum::{
   Json,
   body::Body,
-  extract::{Path, State},
+  extract::{Path, Query, State},
   http::{HeaderMap, StatusCode, header},
   response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use wharf_api_types::{ApiError, spec::Source, view::Perm};
+use wharf_api_types::{
+  ApiError,
+  spec::{ServiceSpec, Source},
+  view::Perm,
+};
 
 use crate::{
   api::{ApiResult, AppError},
@@ -42,6 +47,8 @@ pub const MAX_UPLOAD: usize = 512 * 1024 * 1024;
 const TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
 /// 没被引用的包保留多久。
 const KEEP_UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
+/// 每个服务实例额外保留最近几个不同的上传代码包版本（即使超过 30 天，保证回滚与拉回代码）。
+const KEEP_VERSIONS_PER_SERVICE: usize = 5;
 
 /// 签发出去还没用掉的下载口令：口令 → (sha256, 过期时间)。
 #[derive(Default)]
@@ -335,32 +342,205 @@ pub async fn agent_put(
   }
 }
 
-/// 删除没人引用、超过 30 天的代码包（当前配置和近 30 天的部署记录都算引用）。
-pub async fn cleanup(state: &AppState) -> Result<(), ApiError> {
-  let snap = snapshot::load(&state.db).await?;
-  let mut used: Vec<String> = snap
+#[derive(Default, Deserialize)]
+pub struct PullCodeQuery {
+  #[serde(default)]
+  pub deployment: Option<i64>,
+}
+
+async fn resolve_service_code_sha(
+  s: &AppState,
+  name: &str,
+  deployment: Option<i64>,
+) -> Result<String, ApiError> {
+  let snap = snapshot::load(&s.db).await?;
+  let row = snap
     .world
     .services
-    .values()
-    .filter_map(|s| match &s.spec.source {
-      Source::Build(b) => b.upload.clone(),
-      _ => None,
-    })
-    .collect();
+    .get(name)
+    .ok_or_else(|| crate::api::service_not_found(name))?;
+  let spec = if let Some(id) = deployment {
+    let svc = name.to_string();
+    let instance_id = row.instance_id.clone();
+    let raw: Option<String> = s
+      .db
+      .call(move |c| {
+        c.query_row(
+          "SELECT spec FROM deployments WHERE id = ?1 AND service = ?2 AND instance_id = ?3",
+          params![id, svc, instance_id],
+          |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+      })
+      .await?
+      .ok_or_else(|| {
+        ApiError::not_found(format!(
+          "服务 {name} 没有部署记录 #{id}"
+        ))
+        .suggest(format!("wharf service history {name}"))
+      })?;
+    let raw = raw.ok_or_else(|| {
+      ApiError::invalid(format!(
+        "部署记录 #{id} 没有保存当时的服务配置"
+      ))
+    })?;
+    serde_json::from_str::<ServiceSpec>(&raw)
+      .map_err(crate::db::json_err)?
+  } else {
+    row.spec.clone()
+  };
+  match &spec.source {
+    Source::Build(build) => {
+      if let Some(sha) = &build.upload {
+        check_sha(sha)?;
+        Ok(sha.clone())
+      } else if let Some(git) = &build.git {
+        Err(
+          ApiError::invalid(format!(
+            "服务 {name} 是 Git 仓库构建，控制面不存源码包"
+          ))
+          .with_hint(format!("直接克隆仓库：git clone {}", git.repo)),
+        )
+      } else {
+        Err(ApiError::invalid(format!(
+          "服务 {name} 没有可下载的本地代码包"
+        )))
+      }
+    }
+    _ => Err(ApiError::invalid(format!(
+      "服务 {name} 不是从本地代码包构建的"
+    ))),
+  }
+}
+
+/// `GET /api/services/{name}/code`：拉回当前或指定部署版本的本地代码包（tar.gz）。
+pub async fn service_code(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+  Query(query): Query<PullCodeQuery>,
+) -> Result<Response, AppError> {
+  auth.require(Perm::Read)?;
+  let sha =
+    resolve_service_code_sha(&s, &name, query.deployment).await?;
+  let path = file(&s, &sha);
+  let f = tokio::fs::File::open(&path).await.map_err(|_| {
+    ApiError::not_found(format!(
+      "代码包 {} 不在控制面上（可能已被清理）",
+      &sha[..12]
+    ))
+    .with_hint("若需重新上传请执行 wharf deploy")
+  })?;
+  let size =
+    f.metadata().await.map_err(|e| io_error(&path, e))?.len();
+  Ok(
+    (
+      [
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+        (header::CONTENT_LENGTH, size.to_string()),
+        (
+          header::CONTENT_DISPOSITION,
+          format!(
+            "attachment; filename=\"{name}-{}.tar.gz\"",
+            &sha[..12]
+          ),
+        ),
+        (header::HeaderName::from_static("x-wharf-code-sha256"), sha),
+      ],
+      Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+    )
+      .into_response(),
+  )
+}
+
+fn extract_upload_sha(spec_json: &str) -> Option<String> {
+  let spec: ServiceSpec = serde_json::from_str(spec_json).ok()?;
+  let Source::Build(build) = spec.source else {
+    return None;
+  };
+  let sha = build.upload?;
+  check_sha(&sha).ok()?;
+  Some(sha)
+}
+
+fn collect_kept_uploads(
+  snap: &snapshot::Snapshot,
+  deployments: &[(String, String, String, i64)],
+  since_ms: i64,
+  keep_per_service: usize,
+) -> BTreeSet<String> {
+  let mut keep = BTreeSet::new();
+  for svc in snap.world.services.values() {
+    if let Source::Build(build) = &svc.spec.source
+      && let Some(sha) = &build.upload
+      && check_sha(sha).is_ok()
+    {
+      keep.insert(sha.clone());
+    }
+  }
+  for app in snap.world.edge_apps.values() {
+    if let Some(sha) =
+      app.spec.source.as_ref().and_then(|src| src.upload.as_ref())
+      && check_sha(sha).is_ok()
+    {
+      keep.insert(sha.clone());
+    }
+  }
+  let mut per_service: HashMap<(&str, &str), BTreeSet<String>> =
+    HashMap::new();
+  for (service, instance_id, spec_json, created_at) in deployments {
+    let Some(sha) = extract_upload_sha(spec_json) else {
+      continue;
+    };
+    if *created_at >= since_ms {
+      keep.insert(sha.clone());
+    }
+    let seen = per_service
+      .entry((service.as_str(), instance_id.as_str()))
+      .or_default();
+    if seen.len() < keep_per_service && seen.insert(sha.clone()) {
+      keep.insert(sha);
+    }
+  }
+  keep
+}
+
+/// 删除没人引用且超期的代码包：保留当前服务、当前边缘应用、近 30 天部署记录、
+/// 以及每个服务实例最近 5 个不同的上传代码包版本。
+pub async fn cleanup(state: &AppState) -> Result<(), ApiError> {
+  cleanup_with_age(state, KEEP_UNUSED).await
+}
+
+async fn cleanup_with_age(
+  state: &AppState,
+  max_age: Duration,
+) -> Result<(), ApiError> {
+  let snap = snapshot::load(&state.db).await?;
   let since = crate::db::now_ms() - KEEP_UNUSED.as_millis() as i64;
-  let specs: Vec<String> = state
+  let deployments: Vec<(String, String, String, i64)> = state
     .db
     .call(move |c| {
       let mut stmt = c
-        .prepare("SELECT spec FROM deployments WHERE created_at >= ?1 AND spec IS NOT NULL")
+        .prepare(
+          "SELECT service, COALESCE(instance_id, ''), spec, created_at FROM deployments
+           WHERE spec IS NOT NULL ORDER BY id DESC",
+        )
         .map_err(sql_err)?;
       let rows = stmt
-        .query_map(params![since], |r| r.get(0))
+        .query_map([], |r| {
+          Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .map_err(sql_err)?;
       rows.collect::<Result<_, _>>().map_err(sql_err)
     })
     .await?;
-  used.extend(specs);
+  let keep = collect_kept_uploads(
+    &snap,
+    &deployments,
+    since,
+    KEEP_VERSIONS_PER_SERVICE,
+  );
   let Ok(entries) = std::fs::read_dir(dir(state)) else {
     return Ok(());
   };
@@ -369,13 +549,17 @@ pub async fn cleanup(state: &AppState) -> Result<(), ApiError> {
     let Some(sha) = name.strip_suffix(".tar.gz") else {
       continue;
     };
-    let old = entry
-      .metadata()
-      .and_then(|m| m.modified())
-      .ok()
-      .and_then(|t| SystemTime::now().duration_since(t).ok())
-      .is_some_and(|age| age > KEEP_UNUSED);
-    if old && !used.iter().any(|u| u.contains(sha)) {
+    let old = if max_age.is_zero() {
+      true
+    } else {
+      entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age > max_age)
+    };
+    if old && !keep.contains(sha) {
       tracing::info!("删除不再使用的代码包 {sha}");
       let _ = std::fs::remove_file(entry.path());
     }
@@ -472,5 +656,227 @@ mod security_tests {
     // 同一口令再次请求返回 401
     let resp = app.oneshot(head(&missing_sha, &token)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+  }
+
+  #[tokio::test]
+  async fn cleanup_preserves_edge_app_uploads_and_recent_service_versions()
+   {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    std::fs::create_dir_all(dir(&state)).unwrap();
+
+    let sha = |ch: char| ch.to_string().repeat(64);
+    let edge_sha = sha('e');
+    let cur_sha = sha('0');
+    let hist_shas: Vec<String> = ['1', '2', '3', '4', '5', '6']
+      .into_iter()
+      .map(sha)
+      .collect();
+    let orphan_sha = sha('f');
+    for s in std::iter::once(&edge_sha)
+      .chain(std::iter::once(&cur_sha))
+      .chain(hist_shas.iter())
+      .chain(std::iter::once(&orphan_sha))
+    {
+      std::fs::write(file(&state, s), b"tar").unwrap();
+    }
+
+    let edge_spec = json!({
+      "account": "cf",
+      "kind": "worker",
+      "project": "demo-worker",
+      "source": { "upload": edge_sha }
+    });
+    let cur_spec = json!({
+      "server": "s1",
+      "source": { "build": { "upload": cur_sha } }
+    });
+    let old_time = crate::db::now_ms() - 45 * 24 * 3600 * 1000_i64;
+    let hist_specs: Vec<String> = hist_shas
+      .iter()
+      .map(|s| {
+        json!({
+          "server": "s1",
+          "source": { "build": { "upload": s } }
+        })
+        .to_string()
+      })
+      .collect();
+    state
+      .db
+      .call(move |c| {
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: json!({}),
+            meta: json!({}),
+          },
+        )?;
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "edge".into(),
+            name: "demo-edge".into(),
+            spec: edge_spec,
+            meta: json!({}),
+          },
+        )?;
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "service".into(),
+            name: "app".into(),
+            spec: cur_spec,
+            meta: json!({ "instance_id": "svc_1" }),
+          },
+        )?;
+        // 按旧到新插入：hist_shas[0] 最旧（第 6 个），hist_shas[1..=5] 为最近 5 个不同版本。
+        for (idx, spec) in hist_specs.iter().enumerate() {
+          c.execute(
+            "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, spec, instance_id, started)
+             VALUES ('app', 's1', ?1, 'h', '', '[]', ?2, ?3, 'svc_1', 1)",
+            params![format!("r{idx}"), old_time + idx as i64, spec],
+          )
+          .map_err(sql_err)?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    cleanup_with_age(&state, Duration::ZERO).await.unwrap();
+
+    // 边缘应用上传包（修前误删、修后保留）
+    assert!(file(&state, &edge_sha).is_file());
+    // 当前服务引用 + 最近 5 个历史版本（均早于 30 天）保留
+    assert!(file(&state, &cur_sha).is_file());
+    for keep_sha in &hist_shas[1..] {
+      assert!(file(&state, keep_sha).is_file(), "应保留 {keep_sha}");
+    }
+    // 超过每服务 5 个版本的第 6 个旧包和孤儿包被清理
+    assert!(!file(&state, &hist_shas[0]).exists());
+    assert!(!file(&state, &orphan_sha).exists());
+  }
+
+  #[tokio::test]
+  async fn service_code_download_checks_source_and_deployment_scope()
+  {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    std::fs::create_dir_all(dir(&state)).unwrap();
+
+    let sha_cur = "a".repeat(64);
+    let sha_old = "b".repeat(64);
+    std::fs::write(file(&state, &sha_cur), b"cur-archive").unwrap();
+    std::fs::write(file(&state, &sha_old), b"old-archive").unwrap();
+
+    let cur_spec = json!({
+      "server": "s1",
+      "source": { "build": { "upload": sha_cur } }
+    });
+    let old_spec = json!({
+      "server": "s1",
+      "source": { "build": { "upload": sha_old } }
+    })
+    .to_string();
+    let git_spec = json!({
+      "server": "s1",
+      "source": { "build": { "git": { "repo": "https://example.test/team/app", "ref": "main" } } }
+    });
+    let dep_id: i64 = state
+      .db
+      .call(move |c| {
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: json!({}),
+            meta: json!({}),
+          },
+        )?;
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "service".into(),
+            name: "app".into(),
+            spec: cur_spec,
+            meta: json!({ "instance_id": "svc_app" }),
+          },
+        )?;
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "service".into(),
+            name: "git-app".into(),
+            spec: git_spec,
+            meta: json!({ "instance_id": "svc_git" }),
+          },
+        )?;
+        c.execute(
+          "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, spec, instance_id, started)
+           VALUES ('app', 's1', 'r1', 'h', '', '[]', 1, ?1, 'svc_app', 1)",
+          params![old_spec],
+        )
+        .map_err(sql_err)?;
+        Ok(c.last_insert_rowid())
+      })
+      .await
+      .unwrap();
+
+    let reader = Auth {
+      name: "reader".into(),
+      perms: [Perm::Read].into_iter().collect(),
+      expires_at: None,
+      allowed_from: vec![],
+      services: None,
+      human: false,
+    };
+    let resp = service_code(
+      State(state.clone()),
+      reader,
+      Path("app".into()),
+      Query(PullCodeQuery { deployment: None }),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+      resp
+        .headers()
+        .get("x-wharf-code-sha256")
+        .and_then(|v| v.to_str().ok()),
+      Some(sha_cur.as_str())
+    );
+    assert_eq!(
+      resolve_service_code_sha(&state, "app", Some(dep_id))
+        .await
+        .unwrap(),
+      sha_old
+    );
+    // 跨服务查部署记录 ID 报 NotFound
+    assert_eq!(
+      resolve_service_code_sha(&state, "git-app", Some(dep_id))
+        .await
+        .unwrap_err()
+        .code,
+      wharf_api_types::ErrorCode::NotFound
+    );
+    // Git 来源提示直接 git clone
+    let git_err = resolve_service_code_sha(&state, "git-app", None)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      git_err.code,
+      wharf_api_types::ErrorCode::InvalidInput
+    );
+    assert!(git_err.hint.unwrap().contains("git clone"));
   }
 }

@@ -212,6 +212,7 @@ pub(crate) async fn export(
   fleet.gateways.clear();
   fleet.bookmarks.clear();
   fleet.edge_apps.clear();
+  fleet.tasks.clear();
   let (references, mut warnings) =
     crate::secret_policy::fleet_secret_refs(&fleet, &snap.secrets);
   let mut secrets = BTreeMap::new();
@@ -303,6 +304,7 @@ pub(crate) async fn import(
   fleet.gateways.clear();
   fleet.bookmarks.clear();
   fleet.edge_apps.clear();
+  fleet.tasks.clear();
   let mut missing_servers = BTreeSet::new();
   let mut missing_gateways = BTreeSet::new();
   let mut backup_warnings = Vec::new();
