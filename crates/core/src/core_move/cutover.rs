@@ -14,6 +14,7 @@ pub(super) const LOCAL_TAKEOVER: &str = "core_move.local_takeover";
 pub(crate) const RETIRED: &str = "core_move.retired.";
 const RETAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const SOURCE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RetiredCore {
@@ -421,7 +422,9 @@ async fn render_gateways(
         "控制面切流需要支持本地回滚的 Caddy 网关",
       ));
     }
-    s.hub.require_core_move(&row.spec.server)?;
+    if preflight {
+      s.hub.require_core_move(&row.spec.server)?;
+    }
     if !p.participants.contains(&row.spec.server) {
       return Err(ApiError::new(
         ErrorCode::Conflict,
@@ -491,11 +494,14 @@ pub async fn cutover(
     .map_err(Into::into)
 }
 
-async fn cutover_inner(
+pub(super) async fn cutover_inner(
   s: &Arc<AppState>,
   req: &FenceRequest,
 ) -> Result<CoreMoveStatus, ApiError> {
   let _operation = s.core_move.operation.lock().await;
+  if s.core_move.takeover {
+    return Ok(checked_fence(s, req).await?.status);
+  }
   let mut p = source_fence(s, req).await?;
   if !matches!(p.status.phase.as_str(), "staged" | "cutting_over") {
     return Err(ApiError::new(
@@ -503,65 +509,47 @@ async fn cutover_inner(
       "须先还原目标控制面",
     ));
   }
-  if staged_container(s, &p).await?.is_none() {
-    return Err(ApiError::new(
-      ErrorCode::Conflict,
-      "目标控制面未就绪，请续做还原",
-    ));
-  }
-  let changes = gateways(s, &p).await?;
-  let watch = p
-    .cutover_timeout_secs
-    .unwrap_or(CORE_MOVE_WATCHDOG_SECS)
-    .max(CORE_MOVE_WATCHDOG_MIN_SECS);
-  p.status.phase = "cutting_over".into();
-  // 旧机停掉后永远不能靠冻结 TTL 自行恢复为可写。
-  let persisted = p.clone();
-  s.db
-    .call(move |c| {
-      with_fence_write(c, |c| {
-        let tx = c.transaction().map_err(db::sql_err)?;
-        db::set_setting(&tx, FENCE_EXPIRY, None)?;
-        crate::pending::put_core_move(
-          &tx,
-          &persisted.status.move_id,
-          &persisted,
-        )?;
-        tx.commit().map_err(db::sql_err)
+  let changes = if p.status.phase == "staged" {
+    if staged_container(s, &p).await?.is_none() {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "目标控制面未就绪，请续做还原",
+      ));
+    }
+    let changes = gateways(s, &p).await?;
+    p.status.phase = "cutting_over".into();
+    // 旧机停掉后永远不能靠冻结 TTL 自行恢复为可写。
+    let persisted = p.clone();
+    s.db
+      .call(move |c| {
+        with_fence_write(c, |c| {
+          let tx = c.transaction().map_err(db::sql_err)?;
+          db::set_setting(&tx, FENCE_EXPIRY, None)?;
+          crate::pending::put_core_move(
+            &tx,
+            &persisted.status.move_id,
+            &persisted,
+          )?;
+          tx.commit().map_err(db::sql_err)
+        })
       })
-    })
-    .await?;
+      .await?;
+    changes
+  } else {
+    let snap = crate::snapshot::load(&s.db).await?;
+    render_gateways(s, &snap, &p, false).await?
+  };
   let cancelled = CancellationToken::new();
   let _cancel = cancelled.clone().drop_guard();
-  futures_util::future::try_join_all(changes.into_iter().map(
-    |change| {
-      let cancel = &cancelled;
-      let p = &p;
-      async move {
-        control(
-          s,
-          p,
-          &change.server,
-          CoreMoveAction::SwitchGateway {
-            project: change.project,
-            config: change.config,
-            hash: change.hash,
-            watchdog_secs: watch,
-          },
-          RPC_TIMEOUT,
-          cancel,
-        )
-        .await
-      }
-    },
-  ))
-  .await?;
-  let listen: SocketAddr = p
-    .plan
-    .listen
-    .parse()
-    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-  let local_url = format!("http://{listen}");
+  let resume = p.cutover_gateways_queued;
+  let changes = changes
+    .into_iter()
+    .filter(|change| !resume || s.hub.is_online(&change.server));
+  switch_gateways(s, &p, changes, &cancelled).await?;
+  if !p.cutover_gateways_queued {
+    p.cutover_gateways_queued = true;
+    persist_phase(s, &p).await?;
+  }
   futures_util::future::try_join_all(
     p.participants
       .iter()
@@ -577,48 +565,109 @@ async fn cutover_inner(
           name,
           p.plan.core_url.clone(),
           !p.plan.core_routes.is_empty(),
-          watch,
+          cutover_watch(&p),
           &cancelled,
         )
       }),
   )
   .await?;
+  switch_tunnels(s, &p, false, &cancelled).await?;
+  if !p.cutover_target_url_started || s.hub.is_online(&p.status.to) {
+    if !p.cutover_target_url_started {
+      s.hub.require_core_move(&p.status.to)?;
+      // 地址写入后目标 agent 可能已离开，即使旧核没收到回执。
+      p.cutover_target_url_started = true;
+      persist_phase(s, &p).await?;
+    }
+    change_target_url(s, &p, &cancelled).await?;
+  }
+  stop_old(s, &p, &cancelled).await?;
+  Ok(p.status)
+}
+
+fn cutover_watch(p: &PendingCoreMove) -> u64 {
+  p.cutover_timeout_secs
+    .unwrap_or(CORE_MOVE_WATCHDOG_SECS)
+    .max(CORE_MOVE_WATCHDOG_MIN_SECS)
+}
+
+async fn switch_gateways(
+  s: &AppState,
+  p: &PendingCoreMove,
+  changes: impl Iterator<Item = GatewaySwitch> + Send,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  futures_util::future::join_all(changes.map(|change| async move {
+    control(
+      s,
+      p,
+      &change.server,
+      CoreMoveAction::SwitchGateway {
+        project: change.project,
+        config: change.config,
+        hash: change.hash,
+        watchdog_secs: cutover_watch(p),
+      },
+      RPC_TIMEOUT,
+      cancel,
+    )
+    .await
+    .map(|_| ())
+  }))
+  .await
+  .into_iter()
+  .collect()
+}
+
+async fn change_target_url(
+  s: &AppState,
+  p: &PendingCoreMove,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  let listen: SocketAddr = p
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
   change_url(
     s,
-    &p,
+    p,
     &p.status.to,
-    local_url,
+    format!("http://{listen}"),
     false,
-    watch,
-    &cancelled,
+    cutover_watch(p),
+    cancel,
   )
-  .await?;
-  if let Err(error) = switch_tunnels(s, &p, false, &cancelled).await {
-    switch_tunnels(s, &p, true, &cancelled).await?;
-    return Err(error);
-  }
+  .await
+}
+
+async fn stop_old(
+  s: &AppState,
+  p: &PendingCoreMove,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
   control(
     s,
-    &p,
+    p,
     &p.status.from,
     CoreMoveAction::StopOld {
       container_id: p.old_container_id.clone(),
-      watchdog_secs: watch + 30,
+      watchdog_secs: cutover_watch(p) + 30,
       url: p.plan.core_url.clone(),
     },
     RPC_TIMEOUT,
-    &cancelled,
+    cancel,
   )
   .await?;
-  Ok(p.status)
+  Ok(())
 }
 
 #[derive(Deserialize)]
 pub struct CommitRequest {
   #[serde(flatten)]
-  fence: FenceRequest,
+  pub(super) fence: FenceRequest,
   #[serde(default)]
-  force_fence: bool,
+  pub(super) force_fence: bool,
 }
 
 pub async fn commit(
@@ -635,7 +684,7 @@ pub async fn commit(
     .map_err(|_| ApiError::internal("提交控制面搬迁异常结束"))?
 }
 
-async fn commit_inner(
+pub(super) async fn commit_inner(
   s: &Arc<AppState>,
   auth: Auth,
   req: CommitRequest,
@@ -658,7 +707,13 @@ async fn commit_inner(
   if on_target {
     p.status.warnings = wait_for_agents(s, &p, forced)?;
   }
+  let mut resume_cutover = false;
   if on_source || (on_target && !forced) {
+    let timeout = if on_source {
+      SOURCE_CHECK_TIMEOUT
+    } else {
+      RPC_TIMEOUT
+    };
     let check = control(
       s,
       &p,
@@ -666,10 +721,16 @@ async fn commit_inner(
       CoreMoveAction::CheckOld {
         container_id: p.old_container_id.clone(),
       },
-      RPC_TIMEOUT,
+      timeout,
       &cancel,
-    )
-    .await?;
+    );
+    let check = if on_source {
+      tokio::time::timeout(timeout, check)
+        .await
+        .map_err(|_| crate::hub::offline(&p.status.from))??
+    } else {
+      check.await?
+    };
     if check.rolled_back {
       return Err(
         ApiError::new(ErrorCode::Conflict, "旧机看门狗已回退切流")
@@ -677,9 +738,12 @@ async fn commit_inner(
       );
     }
     if on_target && !check.stopped {
-      return Err(
-        ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
-      );
+      if check.stop_scheduled {
+        return Err(
+          ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
+        );
+      }
+      resume_cutover = true;
     }
   }
   if !on_target {
@@ -687,6 +751,7 @@ async fn commit_inner(
       ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
     );
   }
+  change_target_url(s, &p, &cancel).await?;
   report_cutover(
     s,
     format!("等待 {} 的 agent 完成 ProbeCoreHost", p.status.to),
@@ -704,6 +769,17 @@ async fn commit_inner(
         "目标控制面的同机校验未通过",
       )
       .into(),
+    );
+  }
+  if resume_cutover {
+    // 源机 agent 可能已沿入口迁走，剩余步骤必须由目标控制面发出。
+    let snap = crate::snapshot::load(&s.db).await?;
+    let changes = render_gateways(s, &snap, &p, false).await?;
+    switch_gateways(s, &p, changes.into_iter(), &cancel).await?;
+    switch_tunnels(s, &p, false, &cancel).await?;
+    stop_old(s, &p, &cancel).await?;
+    return Err(
+      ApiError::new(ErrorCode::Busy, "等待旧控制面停止").into(),
     );
   }
   p.force_fenced = forced;

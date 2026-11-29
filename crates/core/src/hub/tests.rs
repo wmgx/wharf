@@ -371,6 +371,24 @@ impl Hub {
     conn.closed.clone()
   }
 
+  pub(crate) fn mock_core_move_agent(
+    &self,
+    server: &str,
+    mut handle: impl FnMut(AgentOp) -> Option<Result<Value, ApiError>>
+    + Send
+    + 'static,
+  ) {
+    self.mock_agent_options(
+      server,
+      false,
+      false,
+      false,
+      false,
+      move |op, _| handle(op),
+    );
+    lock(&self.conns).get_mut(server).unwrap().core_move_v1 = true;
+  }
+
   pub(crate) fn mock_agent_with_backup(
     &self,
     server: &str,

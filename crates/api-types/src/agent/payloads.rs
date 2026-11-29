@@ -1741,6 +1741,7 @@ pub enum CoreMoveAction {
 #[serde(default)]
 pub struct CoreMoveControlResult {
   pub stopped: bool,
+  pub stop_scheduled: bool,
   pub container_id: Option<String>,
   pub rolled_back: bool,
 }

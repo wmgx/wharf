@@ -668,10 +668,15 @@ async fn session(
           crate::outbound::ProgressLog::new(progress_tx.clone(), id)
         });
         let session = session_cancel.clone();
-        let change_address = matches!(&op, AgentOp::SetCoreUrl(_))
-          .then(|| {
-            (joined.core_url.clone(), reconnect_after.clone())
-          });
+        let change_address = matches!(
+          &op,
+          AgentOp::SetCoreUrl(_)
+            | AgentOp::CoreMoveControl(wharf_api_types::agent::CoreMoveControlJob {
+              action: wharf_api_types::agent::CoreMoveAction::Rollback { .. },
+              ..
+            })
+        )
+        .then(|| (joined.core_url.clone(), reconnect_after.clone()));
         tokio::spawn(async move {
           let progress = if let Some(log) = &log {
             Some(log.callback())
@@ -755,16 +760,21 @@ async fn session(
             }
           }
           running.lock().await.remove(&id);
-          if let Some((previous, reconnect)) = change_address
-            && result.is_ok()
-            && Joined::load(&ops.data_dir)
+          let reconnect = change_address.filter(|(previous, _)| {
+            Joined::load(&ops.data_dir)
               .ok()
               .flatten()
-              .is_some_and(|j| j.core_url != previous)
-          {
+              .is_some_and(|j| j.core_url != *previous)
+          });
+          if let Some((_, reconnect)) = &reconnect {
             reconnect.store(id, Ordering::Release);
           }
-          let _ = tx.send(AgentMsg::Response { id, result }).await;
+          let sent = tx.send(AgentMsg::Response { id, result }).await;
+          if reconnect.is_some()
+            && (sent.is_err() || session.is_cancelled())
+          {
+            ops.move_reconnect.notify_one();
+          }
         });
       }
       CoreMsg::Cancel { id } => {
