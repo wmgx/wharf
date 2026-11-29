@@ -34,7 +34,43 @@ fn json_single_doc_exit_code_and_detect_only() {
   let detected: serde_json::Value =
     serde_json::from_slice(&detected.stdout).unwrap();
   assert_eq!(detected["language"], "python");
+  assert_eq!(detected["package_manager"], "pip");
   assert_eq!(detected["default_port"]["port"], 8000);
+
+  let uv_dir = tempfile::tempdir().unwrap();
+  std::fs::write(
+    uv_dir.path().join("pyproject.toml"),
+    "[project]\nname = 'demo'\n",
+  )
+  .unwrap();
+  std::fs::write(uv_dir.path().join("uv.lock"), "version = 1\n")
+    .unwrap();
+  std::fs::write(uv_dir.path().join("main.py"), "print('uv')\n")
+    .unwrap();
+  let uv_out = Command::new(wharf)
+    .arg("deploy")
+    .arg(uv_dir.path())
+    .args([
+      "--name",
+      "demo",
+      "--detect-only",
+      "--json",
+      "--url",
+      "http://127.0.0.1:1",
+    ])
+    .output()
+    .unwrap();
+  assert!(uv_out.status.success());
+  assert!(uv_out.stderr.is_empty());
+  let uv_json: serde_json::Value =
+    serde_json::from_slice(&uv_out.stdout).unwrap();
+  assert_eq!(uv_json["package_manager"], "uv");
+  assert!(
+    uv_json["dockerfile"]
+      .as_str()
+      .unwrap()
+      .contains("--mount=type=cache,target=/root/.cache/uv")
+  );
 }
 
 #[test]

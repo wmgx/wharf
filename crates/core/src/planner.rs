@@ -232,6 +232,8 @@ pub enum Step {
   /// 构建来源：按固定的 commit 重新构建并部署（没固定过的拉最新代码）。单独发起，不来自计划。
   Rebuild {
     service: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_cache: bool,
   },
   ServiceDown {
     server: String,
@@ -448,14 +450,19 @@ fn build_agent_warnings(
       continue;
     };
     let server = &row.spec.server;
-    if state.hub.is_online(server)
-      && !state.hub.supports_build_v2(server)
-    {
-      if build.git.as_ref().is_some_and(|g| g.user.is_some()) {
-        return Err(crate::build::old_git_agent(server));
+    if state.hub.is_online(server) {
+      if !state.hub.supports_build_v2(server) {
+        if build.git.as_ref().is_some_and(|g| g.user.is_some()) {
+          return Err(crate::build::old_git_agent(server));
+        }
+        if warned.insert(server) {
+          b.warnings.push(crate::build::old_agent_warning(server));
+        }
       }
-      if warned.insert(server) {
-        b.warnings.push(crate::build::old_agent_warning(server));
+      if let Some(what) = crate::build::build_v3_feature(build, false)
+        && !state.hub.supports_build_v3(server)
+      {
+        return Err(crate::build::old_build_v3_agent(server, what));
       }
     }
   }

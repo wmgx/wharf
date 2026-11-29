@@ -53,6 +53,7 @@ fn old_hello_has_no_host_shell_capability() {
     core_move_v1,
     backup_v2,
     build_v2,
+    build_v3,
     safe_rollback,
     key_rotation,
     extra_logs_v1,
@@ -91,6 +92,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!core_move_v1);
   assert!(!backup_v2);
   assert!(!build_v2);
+  assert!(!build_v3);
   assert!(!safe_rollback);
   assert!(!key_rotation);
   assert!(!extra_logs_v1);
@@ -179,6 +181,7 @@ fn old_core_ignores_new_hello_capability() {
     core_move_v1: false,
     backup_v2: false,
     build_v2: true,
+    build_v3: false,
     deploy_v2: false,
     safe_rollback: true,
     files_v2: true,
@@ -294,6 +297,10 @@ impl Hub {
 
   pub(crate) fn enable_mock_build_v2(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().build_v2 = true;
+  }
+
+  pub(crate) fn enable_mock_build_v3(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().build_v3 = true;
   }
 
   pub(crate) fn enable_mock_failover_features(&self, server: &str) {
@@ -494,6 +501,7 @@ impl Hub {
         core_move_v1: false,
         backup_v2: false,
         build_v2: false,
+        build_v3: false,
         deploy_v2: false,
         safe_rollback: false,
         files_v2: false,
@@ -660,6 +668,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     core_move_v1: false,
     backup_v2: false,
     build_v2: false,
+    build_v3: false,
     deploy_v2: false,
     safe_rollback: false,
     files_v2: false,
@@ -752,6 +761,7 @@ fn probe_connection(
     core_move_v1: false,
     backup_v2: false,
     build_v2: false,
+    build_v3: false,
     deploy_v2: false,
     safe_rollback: false,
     files_v2: false,
@@ -1260,4 +1270,102 @@ async fn commit_probe_ignores_the_old_persisted_core() {
     old_requests.try_recv(),
     Err(mpsc::error::TryRecvError::Empty)
   ));
+}
+
+#[tokio::test]
+async fn old_agent_blocks_build_v3_features_and_allows_legacy() {
+  use std::collections::BTreeMap;
+  use wharf_api_types::agent::{
+    BuildFetch, BuildJob, BuildSecret, OneTimeSecret, PullPolicy,
+  };
+  let hub = Hub::default();
+  hub.mock_agent("s1", false, |op| {
+    let AgentOp::Build(job) = op else {
+      panic!("旧 agent 只应收到普通 Build");
+    };
+    assert!(job.build_args.is_empty());
+    assert!(job.target.is_none());
+    assert!(job.build_secrets.is_empty());
+    assert!(!job.no_cache);
+    Ok(serde_json::json!({"skipped": true}))
+  });
+  let base = BuildJob {
+    expected_commit: None,
+    service: "app".into(),
+    image: "wharf-build/app:123456789012".into(),
+    fetch: BuildFetch::Upload {
+      sha256: "a".repeat(64),
+      token: OneTimeSecret("tok".into()),
+    },
+    path: None,
+    dockerfile: None,
+    base: None,
+    start: None,
+    template: None,
+    install: None,
+    dockerfile_content: None,
+    port: 8080,
+    build_env: BTreeMap::new(),
+    build_args: BTreeMap::new(),
+    target: None,
+    build_secrets: vec![],
+    force: false,
+    no_cache: false,
+    pull: PullPolicy {
+      mirrors: BTreeMap::new(),
+      mirrors_only: false,
+      attempt_timeout_secs: 10,
+      git_proxy: None,
+      github_mirror: None,
+      registry_proxy: None,
+    },
+  };
+  let cancel = CancellationToken::new();
+  // 旧字段构建请求在旧 agent 上照常放行。
+  let _: Value = hub
+    .call(
+      "s1",
+      AgentOp::Build(Box::new(base.clone())),
+      Duration::from_secs(1),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap();
+  // 任一 build_v3 特性在旧 agent 上被硬拦，不发 RPC。
+  let cases = [
+    BuildJob {
+      build_args: BTreeMap::from([("A".into(), "1".into())]),
+      ..base.clone()
+    },
+    BuildJob {
+      target: Some("prod".into()),
+      ..base.clone()
+    },
+    BuildJob {
+      build_secrets: vec![BuildSecret {
+        id: "k".into(),
+        value: OneTimeSecret("v".into()),
+      }],
+      ..base.clone()
+    },
+    BuildJob {
+      no_cache: true,
+      ..base
+    },
+  ];
+  for job in cases {
+    let err = hub
+      .call::<Value>(
+        "s1",
+        AgentOp::Build(Box::new(job)),
+        Duration::from_secs(1),
+        None,
+        &cancel,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AgentFailed);
+    assert_eq!(err.suggest, ["wharf server upgrade s1"]);
+  }
 }

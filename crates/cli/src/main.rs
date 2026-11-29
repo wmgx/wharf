@@ -784,6 +784,54 @@ pub struct BuildOpts {
   /// 只打印会用的 Dockerfile，不部署（只支持本机目录）。
   #[arg(long)]
   pub print_dockerfile: bool,
+  /// 构建参数 `KEY=VALUE`（可重复，增量写入；禁止引用密钥占位符）。
+  #[arg(long = "build-arg", visible_alias = "add-build-arg")]
+  pub build_arg: Vec<String>,
+  /// 移除一个构建参数。
+  #[arg(
+    long = "rm-build-arg",
+    visible_alias = "unset-build-arg",
+    conflicts_with = "clear_build_args"
+  )]
+  pub rm_build_arg: Vec<String>,
+  /// 清空全部构建参数。
+  #[arg(
+    long = "clear-build-args",
+    conflicts_with_all = ["build_arg", "rm_build_arg"]
+  )]
+  pub clear_build_args: bool,
+  /// 多阶段 Dockerfile 的目标阶段（`docker build --target`）。
+  #[arg(
+    long,
+    conflicts_with_all = [
+      "unset_target",
+      "template",
+      "base",
+      "install",
+      "start",
+      "start_file"
+    ]
+  )]
+  pub target: Option<String>,
+  /// 清除多阶段构建目标阶段。
+  #[arg(long, conflicts_with = "target")]
+  pub unset_target: bool,
+  /// 构建期密钥 `ID=密钥名` 或 `密钥名`（BuildKit `--secret`，可重复，增量写入）。
+  #[arg(long = "build-secret", visible_alias = "add-build-secret")]
+  pub build_secret: Vec<String>,
+  /// 按 BuildKit secret id 移除构建期密钥。
+  #[arg(
+    long = "rm-build-secret",
+    visible_alias = "unset-build-secret",
+    conflicts_with = "clear_build_secrets"
+  )]
+  pub rm_build_secret: Vec<String>,
+  /// 清空全部构建期密钥。
+  #[arg(
+    long = "clear-build-secrets",
+    conflicts_with_all = ["build_secret", "rm_build_secret"]
+  )]
+  pub clear_build_secrets: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -1556,6 +1604,9 @@ pub enum ServiceCmd {
   /// 要换成最新代码用 `wharf service update`。
   Rebuild {
     name: String,
+    /// 构建时忽略 Docker 层缓存（`--no-cache`）。
+    #[arg(long)]
+    no_cache: bool,
     /// 用本机 gh 的登录写入或覆盖控制面 GITHUB_TOKEN。
     #[arg(long)]
     sync_gh_token: bool,

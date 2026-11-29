@@ -491,6 +491,20 @@ fn collect_refs(
             "uses_secret",
           );
         }
+        if kind == "secret"
+          && let Source::Build(build) = &spec.source
+        {
+          for (id, secret) in &build.build_secrets {
+            if secret == name {
+              add(
+                "service",
+                service,
+                &format!("source.build.build_secrets.{id}"),
+                "uses_secret",
+              );
+            }
+          }
+        }
       }
       "server" => {
         if spec.server == name {

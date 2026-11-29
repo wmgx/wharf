@@ -4743,6 +4743,7 @@ async fn service(
     }
     ServiceCmd::Rebuild {
       name,
+      no_cache,
       no_wait,
       sync_gh_token,
     } => {
@@ -4757,11 +4758,13 @@ async fn service(
         }
         crate::gh::refresh(c).await?;
       }
+      let body = if no_cache {
+        json!({ "no_cache": true })
+      } else {
+        json!({})
+      };
       let r: ApplyResponse = c
-        .post(
-          &format!("/api/services/{}/rebuild", seg(&name)),
-          &json!({}),
-        )
+        .post(&format!("/api/services/{}/rebuild", seg(&name)), &body)
         .await?;
       finish_task(c, &r.run_id, !no_wait, j).await
     }

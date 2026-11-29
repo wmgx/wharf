@@ -469,9 +469,8 @@ pub(crate) async fn start_with_actor(
     .steps
     .iter()
     .filter_map(|step| match &step.step {
-      Step::ServiceUp { service, .. } | Step::Rebuild { service } => {
-        Some(service.as_str())
-      }
+      Step::ServiceUp { service, .. }
+      | Step::Rebuild { service, .. } => Some(service.as_str()),
       _ => None,
     })
     .collect();
@@ -1118,7 +1117,7 @@ pub(crate) fn apply_writes(
         Step::VolumeSync { service, to, .. } => (service, Some(to)),
         Step::ServiceUp { service, .. }
         | Step::ServiceStart { service, .. }
-        | Step::Rebuild { service } => (service, None),
+        | Step::Rebuild { service, .. } => (service, None),
         _ => continue,
       };
       if let Some(row) = desired.services.get(service)
@@ -1623,7 +1622,7 @@ async fn execute(
     if result.is_ok() {
       match &step.step {
         Step::ServiceUp { service, .. }
-        | Step::Rebuild { service } => {
+        | Step::Rebuild { service, .. } => {
           crate::heal::clear(&state, service).await
         }
         Step::ServiceRestart { service, .. }
@@ -2088,6 +2087,7 @@ async fn run_step_with_dns(
         &snap,
         service,
         false,
+        false,
         (
           expect.as_deref(),
           Some(images),
@@ -2139,7 +2139,7 @@ async fn run_step_with_dns(
       )
       .await?;
     }
-    Step::Rebuild { service } => {
+    Step::Rebuild { service, no_cache } => {
       crate::build::require_not_migrating(&snap, service)?;
       service_up(
         state,
@@ -2147,6 +2147,7 @@ async fn run_step_with_dns(
         &snap,
         service,
         true,
+        *no_cache,
         (None, None, None),
         progress,
         cancel,
@@ -3508,6 +3509,7 @@ async fn service_up(
   snap: &snapshot::Snapshot,
   service: &str,
   force: bool,
+  no_cache: bool,
   (expect, images, refresh_files_from): (
     Option<&str>,
     Option<&crate::pins::ImageSelection>,
@@ -3645,7 +3647,7 @@ async fn service_up(
   // 先比对指纹再构建：计划过期时不用白构建一次。
   check_expect(expect, &hash, &format!("服务 {service}"))?;
   let commit = crate::build::ensure_image(
-    state, snap, service, force, &progress, cancel,
+    state, snap, service, force, no_cache, &progress, cancel,
   )
   .await?;
   let template = snapshot::service_template(world, &net, service)?;
@@ -5213,6 +5215,7 @@ mod tests {
       .await;
     let step = Step::Rebuild {
       service: "notes".into(),
+      no_cache: false,
     };
     let error = run_step(
       &state,

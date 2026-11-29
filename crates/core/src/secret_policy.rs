@@ -200,6 +200,16 @@ fn git_token(spec: &ServiceSpec) -> Option<&str> {
   }
 }
 
+fn build_secrets(spec: &ServiceSpec) -> impl Iterator<Item = &str> {
+  match &spec.source {
+    Source::Build(build) => Some(build.build_secrets.values()),
+    _ => None,
+  }
+  .into_iter()
+  .flatten()
+  .map(String::as_str)
+}
+
 pub(crate) fn service_render_refs(
   spec: &ServiceSpec,
 ) -> impl Iterator<Item = &str> {
@@ -233,6 +243,7 @@ pub(crate) fn service_render_refs(
 pub fn service_uses_secret(spec: &ServiceSpec, name: &str) -> bool {
   service_render_refs(spec)
     .chain(git_token(spec))
+    .chain(build_secrets(spec))
     .any(|secret| secret == name)
 }
 
@@ -385,7 +396,9 @@ fn direct_refs<'a>(
   service: &str,
 ) -> impl Iterator<Item = &'a str> {
   world.services.get(service).into_iter().flat_map(|r| {
-    service_render_refs(&r.spec).chain(git_token(&r.spec))
+    service_render_refs(&r.spec)
+      .chain(git_token(&r.spec))
+      .chain(build_secrets(&r.spec))
   })
 }
 
@@ -506,6 +519,9 @@ pub fn validate_world(world: &World) -> Result<(), ApiError> {
       }
     }
     if let Some(secret) = git_token(&row.spec) {
+      reject_system_secret(secret, &context)?;
+    }
+    for secret in build_secrets(&row.spec) {
       reject_system_secret(secret, &context)?;
     }
   }
@@ -757,7 +773,10 @@ pub fn borrows_other_service_secret(
       && let Ok(spec) =
         serde_json::from_value::<ServiceSpec>(after.clone())
     {
-      for name in service_render_refs(&spec).chain(git_token(&spec)) {
+      for name in service_render_refs(&spec)
+        .chain(git_token(&spec))
+        .chain(build_secrets(&spec))
+      {
         if !is_system_secret(name)
           && borrowing(current_world, service, name).is_some()
         {
@@ -807,6 +826,7 @@ pub(crate) fn fleet_secret_refs(
     refs.extend(
       service_render_refs(spec)
         .chain(git_token(spec))
+        .chain(build_secrets(spec))
         .filter(|n| known.contains_key(*n))
         .map(str::to_string),
     );

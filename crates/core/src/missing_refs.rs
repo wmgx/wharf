@@ -322,6 +322,16 @@ pub(crate) fn collect_plan_missing(
         exists_secret(secret),
       );
     }
+    if let Source::Build(build) = &spec.source {
+      for (id, secret) in &build.build_secrets {
+        add(
+          "secret",
+          secret,
+          &format!("{source} source.build.build_secrets.{id}"),
+          exists_secret(secret),
+        );
+      }
+    }
     for vol in &spec.volumes {
       if let Some(raw) = &vol.from_service
         && let Ok((owner, vol)) =
@@ -605,4 +615,41 @@ fn plan_precheck_accepts_compose_owned_volume() {
   );
   snap.world.merge_with(&fleet).unwrap();
   check_plan(&snap.world, &snap).unwrap();
+}
+
+#[test]
+fn plan_precheck_reports_missing_build_secrets() {
+  let snap = Snapshot::default();
+  let fleet = serde_json::from_value(json!({
+    "services": {
+      "app": {
+        "server": "s1",
+        "source": {
+          "build": {
+            "upload": "a".repeat(64),
+            "build_secrets": {"npmrc": "NPM_TOKEN"}
+          }
+        }
+      }
+    }
+  }))
+  .unwrap();
+  let mut world = World::default();
+  world.servers.insert(
+    "s1".into(),
+    crate::world::ServerRow {
+      settings: Default::default(),
+      version: 0,
+    },
+  );
+  world.merge_with(&fleet).unwrap();
+  let error = check_plan(&world, &snap).unwrap_err();
+  assert_eq!(error.code, wharf_api_types::ErrorCode::InvalidInput);
+  let details = error.details.unwrap();
+  assert_eq!(details["total"], 1);
+  assert_eq!(details["missing"][0]["target"], "NPM_TOKEN");
+  assert_eq!(
+    details["missing"][0]["source"],
+    "service/app source.build.build_secrets.npmrc"
+  );
 }

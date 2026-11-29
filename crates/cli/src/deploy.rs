@@ -68,6 +68,14 @@ impl BuildArgs {
       || o.start.is_some()
       || o.start_file.is_some()
       || o.print_dockerfile
+      || !o.build_arg.is_empty()
+      || !o.rm_build_arg.is_empty()
+      || o.clear_build_args
+      || o.target.is_some()
+      || o.unset_target
+      || !o.build_secret.is_empty()
+      || !o.rm_build_secret.is_empty()
+      || o.clear_build_secrets
   }
 }
 
@@ -104,7 +112,15 @@ pub async fn source(
     || o.base.is_some()
     || o.install.is_some()
     || o.start.is_some()
-    || o.start_file.is_some();
+    || o.start_file.is_some()
+    || !o.build_arg.is_empty()
+    || !o.rm_build_arg.is_empty()
+    || o.clear_build_args
+    || o.target.is_some()
+    || o.unset_target
+    || !o.build_secret.is_empty()
+    || !o.rm_build_secret.is_empty()
+    || o.clear_build_secrets;
   let old = match existing {
     Some(Source::Build(old)) => Some(old),
     _ => None,
@@ -195,10 +211,97 @@ fn read_file(path: &Path) -> CliResult<String> {
   })
 }
 
+fn parse_build_arg(raw: &str) -> CliResult<(String, String)> {
+  let (key, value) = raw.split_once('=').ok_or_else(|| {
+    ApiError::invalid(format!("--build-arg 要写成 KEY=VALUE：{raw}"))
+  })?;
+  let key = key.trim();
+  if !build::is_valid_build_arg_key(key) {
+    return Err(
+      ApiError::invalid(format!(
+        "构建参数名 {key} 不合法或属于系统保留变量名"
+      ))
+      .into(),
+    );
+  }
+  if value.contains('\0') || value.len() > build::MAX_BUILD_ARG_VALUE
+  {
+    return Err(
+      ApiError::invalid(format!("构建参数 {key} 的值不合法或过长"))
+        .into(),
+    );
+  }
+  Ok((key.to_string(), value.to_string()))
+}
+
+fn parse_build_secret(raw: &str) -> CliResult<(String, String)> {
+  let (id, secret) = match raw.split_once('=') {
+    Some((id, secret)) => (id.trim(), secret.trim()),
+    None => {
+      let name = raw.trim();
+      (name, name)
+    }
+  };
+  if !build::is_valid_build_secret_id(id) {
+    return Err(
+      ApiError::invalid(format!("构建期密钥 id {id} 不合法")).into(),
+    );
+  }
+  let ok = !secret.is_empty()
+    && secret.len() <= 64
+    && secret
+      .bytes()
+      .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+  if !ok {
+    return Err(
+      ApiError::invalid(format!(
+        "密钥名 {secret} 不合法，只能用字母、数字、_ 和 -"
+      ))
+      .into(),
+    );
+  }
+  Ok((id.to_string(), secret.to_string()))
+}
+
+fn remove_map_key(
+  map: &mut std::collections::BTreeMap<String, String>,
+  key: &str,
+  label: &str,
+) -> CliResult<()> {
+  if map.remove(key).is_none() {
+    let hint = if map.is_empty() {
+      format!("当前没有已配置的{label}")
+    } else {
+      let names = map.keys().cloned().collect::<Vec<_>>().join("、");
+      format!("现有{label}：{names}")
+    };
+    return Err(
+      ApiError::invalid(format!("{label} {key} 不存在"))
+        .with_hint(hint)
+        .into(),
+    );
+  }
+  Ok(())
+}
+
 /// 把命令行选项合进构建来源。写 Dockerfile 和用模板互斥，换一种时清掉另一种的设置。
 fn apply_opts(b: &mut BuildSource, o: &BuildOpts) -> CliResult<()> {
   if let Some(p) = &o.path {
     b.path = Some(p.clone());
+  }
+  let template_opts = o.template.is_some()
+    || o.base.is_some()
+    || o.install.is_some()
+    || o.start.is_some()
+    || o.start_file.is_some();
+  if o.target.is_some() && template_opts {
+    return Err(
+      ApiError::invalid("--target 不能和模板选项同时指定")
+        .with_hint(
+          "--target 仅用于仓库 Dockerfile 或 --dockerfile-file 的多阶段构建",
+        )
+        .into(),
+    );
   }
   if let Some(file) = &o.dockerfile_file {
     *b = BuildSource {
@@ -206,47 +309,79 @@ fn apply_opts(b: &mut BuildSource, o: &BuildOpts) -> CliResult<()> {
       upload: b.upload.take(),
       git: b.git.take(),
       path: b.path.take(),
+      build_args: std::mem::take(&mut b.build_args),
+      target: b.target.take(),
+      build_secrets: std::mem::take(&mut b.build_secrets),
       ..BuildSource::default()
     };
-    return Ok(());
+  } else {
+    if o.dockerfile.is_some() && template_opts {
+      return Err(ApiError::invalid("--dockerfile 和模板选项不能同时指定")
+        .with_hint("用仓库里的 Dockerfile 就只传 --dockerfile，用内置模板就只传模板选项").into());
+    }
+    if let Some(p) = &o.dockerfile {
+      b.dockerfile = Some(p.clone());
+      b.dockerfile_content = None;
+      b.template = None;
+      b.base = None;
+      b.install = None;
+      b.start = None;
+    }
+    if template_opts {
+      b.dockerfile = None;
+      b.dockerfile_content = None;
+      b.target = None;
+    }
+    match o.template.as_deref() {
+      Some("auto") => b.template = None,
+      Some(t) => b.template = Some(t.to_string()),
+      None => {}
+    }
+    if let Some(v) = &o.base {
+      b.base = Some(v.clone());
+    }
+    if let Some(v) = &o.install {
+      b.install = Some(v.clone());
+    }
+    if let Some(v) = &o.start {
+      b.start = Some(v.clone());
+    }
+    if let Some(file) = &o.start_file {
+      b.start = Some(read_file(file)?.trim_end().to_string());
+    }
   }
-  let template_opts = o.template.is_some()
-    || o.base.is_some()
-    || o.install.is_some()
-    || o.start.is_some()
-    || o.start_file.is_some();
-  if o.dockerfile.is_some() && template_opts {
-    return Err(ApiError::invalid("--dockerfile 和模板选项不能同时指定")
-      .with_hint("用仓库里的 Dockerfile 就只传 --dockerfile，用内置模板就只传模板选项").into());
+  if o.unset_target {
+    b.target = None;
   }
-  if let Some(p) = &o.dockerfile {
-    b.dockerfile = Some(p.clone());
-    b.dockerfile_content = None;
-    b.template = None;
-    b.base = None;
-    b.install = None;
-    b.start = None;
+  if let Some(target) = &o.target {
+    let target = target.trim();
+    if !build::is_valid_build_target(target) {
+      return Err(
+        ApiError::invalid(format!("构建目标阶段 {target} 不合法"))
+          .into(),
+      );
+    }
+    b.target = Some(target.to_string());
   }
-  if template_opts {
-    b.dockerfile = None;
-    b.dockerfile_content = None;
+  if o.clear_build_args {
+    b.build_args.clear();
   }
-  match o.template.as_deref() {
-    Some("auto") => b.template = None,
-    Some(t) => b.template = Some(t.to_string()),
-    None => {}
+  for key in &o.rm_build_arg {
+    remove_map_key(&mut b.build_args, key.trim(), "构建参数")?;
   }
-  if let Some(v) = &o.base {
-    b.base = Some(v.clone());
+  for raw in &o.build_arg {
+    let (key, value) = parse_build_arg(raw)?;
+    b.build_args.insert(key, value);
   }
-  if let Some(v) = &o.install {
-    b.install = Some(v.clone());
+  if o.clear_build_secrets {
+    b.build_secrets.clear();
   }
-  if let Some(v) = &o.start {
-    b.start = Some(v.clone());
+  for id in &o.rm_build_secret {
+    remove_map_key(&mut b.build_secrets, id.trim(), "构建期密钥")?;
   }
-  if let Some(file) = &o.start_file {
-    b.start = Some(read_file(file)?.trim_end().to_string());
+  for raw in &o.build_secret {
+    let (id, secret) = parse_build_secret(raw)?;
+    b.build_secrets.insert(id, secret);
   }
   Ok(())
 }
@@ -273,6 +408,8 @@ pub struct DetectResult {
   mode: &'static str,
   path: Option<String>,
   language: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  package_manager: Option<&'static str>,
   template: Option<String>,
   start: Option<String>,
   default_port: ExposedPort,
@@ -399,6 +536,7 @@ fn detect(
     mode,
     path,
     language,
+    package_manager,
     template,
     start,
     dockerfile,
@@ -407,12 +545,12 @@ fn detect(
     ResolvedDockerfile::Inline { content, .. } => {
       let port =
         exposed_port(&content).unwrap_or(ExposedPort::tcp(8080));
-      ("inline", None, None, None, None, content, port)
+      ("inline", None, None, None, None, None, content, port)
     }
     ResolvedDockerfile::File { path, content, .. } => {
       let port =
         exposed_port(&content).unwrap_or(ExposedPort::tcp(8080));
-      ("file", Some(path), None, None, None, content, port)
+      ("file", Some(path), None, None, None, None, content, port)
     }
     ResolvedDockerfile::Template(mut generated) => {
       let default = generated.default_port();
@@ -427,6 +565,7 @@ fn detect(
         "template",
         b.path.clone(),
         Some(language),
+        generated.package_manager,
         template,
         Some(generated.start),
         generated.dockerfile,
@@ -438,6 +577,7 @@ fn detect(
     mode,
     path,
     language,
+    package_manager,
     template,
     start,
     default_port,
@@ -699,5 +839,78 @@ mod tests {
     );
     assert_eq!(other.reference, "main");
     assert!(other.token_secret.is_none() && other.user.is_none());
+  }
+
+  #[test]
+  fn deploy_build_opts_incremental_and_dockerfile_file() {
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let df = tmp.path().join("Dockerfile");
+    std::fs::write(&df, "FROM alpine AS prod\n").unwrap();
+    let mut b = BuildSource {
+      build_args: BTreeMap::from([
+        ("A".into(), "1".into()),
+        ("B".into(), "2".into()),
+      ]),
+      build_secrets: BTreeMap::from([("old".into(), "OLD_S".into())]),
+      ..Default::default()
+    };
+    apply_opts(
+      &mut b,
+      &BuildOpts {
+        dockerfile_file: Some(df),
+        rm_build_arg: vec!["A".into()],
+        build_arg: vec!["B=3".into(), "C=4".into()],
+        target: Some("prod".into()),
+        rm_build_secret: vec!["old".into()],
+        build_secret: vec![
+          "npmrc=NPM_TOKEN".into(),
+          "GITHUB_TOKEN".into(),
+        ],
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert!(b.dockerfile_content.is_some());
+    assert_eq!(b.target.as_deref(), Some("prod"));
+    assert_eq!(
+      b.build_args,
+      BTreeMap::from([
+        ("B".into(), "3".into()),
+        ("C".into(), "4".into()),
+      ])
+    );
+    assert_eq!(
+      b.build_secrets,
+      BTreeMap::from([
+        ("GITHUB_TOKEN".into(), "GITHUB_TOKEN".into()),
+        ("npmrc".into(), "NPM_TOKEN".into()),
+      ])
+    );
+
+    assert!(
+      apply_opts(
+        &mut b,
+        &BuildOpts {
+          rm_build_arg: vec!["MISSING".into()],
+          ..Default::default()
+        },
+      )
+      .is_err()
+    );
+    apply_opts(
+      &mut b,
+      &BuildOpts {
+        unset_target: true,
+        clear_build_args: true,
+        clear_build_secrets: true,
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert!(b.target.is_none());
+    assert!(b.build_args.is_empty());
+    assert!(b.build_secrets.is_empty());
   }
 }

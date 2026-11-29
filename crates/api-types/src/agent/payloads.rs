@@ -919,6 +919,12 @@ pub struct ProjectUpResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildSecret {
+  pub id: String,
+  pub value: OneTimeSecret,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildJob {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expected_commit: Option<String>,
@@ -946,9 +952,21 @@ pub struct BuildJob {
   /// 作为 `--build-arg` 传入（镜像源等）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub build_env: BTreeMap<String, String>,
+  /// 服务级构建参数（覆盖同名的 server `build_env`）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub build_args: BTreeMap<String, String>,
+  /// 多阶段构建目标阶段。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target: Option<String>,
+  /// 构建期 BuildKit 密钥。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub build_secrets: Vec<BuildSecret>,
   /// 镜像已存在也重新构建。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub force: bool,
+  /// 构建时加 `--no-cache`，忽略 Docker 层缓存。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub no_cache: bool,
   pub pull: PullPolicy,
 }
 

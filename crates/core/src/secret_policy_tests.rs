@@ -676,3 +676,78 @@ fn secret_api_rejects_reserved_prefix() {
     policy::refuse_managed(name).unwrap();
   }
 }
+
+#[test]
+fn build_secrets_policy_refs_and_borrowing() {
+  let mut world = World::default();
+  let sha = "a".repeat(64);
+  let build_a = json!({
+    "server": "s1",
+    "source": {
+      "build": {
+        "upload": sha,
+        "build_secrets": {"npmrc": "NPM_TOKEN"}
+      }
+    }
+  });
+  add_service(&mut world, "a", build_a.clone());
+  assert!(policy::service_uses_secret(
+    &world.services["a"].spec,
+    "NPM_TOKEN"
+  ));
+  let all = BTreeMap::from([
+    ("NPM_TOKEN".into(), "tok-123456".into()),
+    ("OTHER".into(), "other-123".into()),
+  ]);
+  let owned = policy::service_secrets(&world, "a", &all);
+  assert_eq!(
+    owned.get("NPM_TOKEN").map(String::as_str),
+    Some("tok-123456")
+  );
+  assert!(!owned.contains_key("OTHER"));
+
+  let fleet = wharf_api_types::spec::Fleet {
+    services: BTreeMap::from([(
+      "a".into(),
+      world.services["a"].spec.clone(),
+    )]),
+    ..Default::default()
+  };
+  let (bundled, _) = policy::fleet_secret_refs(&fleet, &all);
+  assert!(bundled.contains("NPM_TOKEN"));
+
+  let restrictions =
+    [("NPM_TOKEN".into(), ["only-other".into()].into())].into();
+  assert_eq!(
+    policy::validate_restrictions(&world, &restrictions)
+      .unwrap_err()
+      .code,
+    ErrorCode::InvalidInput
+  );
+
+  let mut bad = World::default();
+  add_service(
+    &mut bad,
+    "a",
+    json!({
+      "server": "s1",
+      "source": {
+        "build": {
+          "upload": sha,
+          "build_secrets": {"k": "WHARF_INTERNAL"}
+        }
+      }
+    }),
+  );
+  assert_eq!(
+    policy::validate_world(&bad).unwrap_err().code,
+    ErrorCode::InvalidInput
+  );
+
+  let p = plan("service/b", json!(null), build_a);
+  assert_eq!(
+    policy::require_apply(&p, &world, false).unwrap_err().code,
+    ErrorCode::Forbidden
+  );
+  policy::require_apply(&p, &world, true).unwrap();
+}

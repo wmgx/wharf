@@ -516,6 +516,14 @@ export interface BuildSource {
    */
   base?: string | null;
   /**
+   * 传给 `docker build --build-arg` 的非敏感构建参数。
+   */
+  build_args?: Record<string, string>;
+  /**
+   * 构建期 BuildKit 密钥映射：`BuildKit secret id -> Wharf 密钥名`。
+   */
+  build_secrets?: Record<string, string>;
+  /**
    * Dockerfile 路径（相对构建目录）。不填时有 `Dockerfile` 就用，没有就按语言用内置模板。
    */
   dockerfile?: string | null;
@@ -537,6 +545,10 @@ export interface BuildSource {
    * 可以多行（启动脚本），用 `sh -c` 执行。
    */
   start?: string | null;
+  /**
+   * 多阶段 Dockerfile 的目标阶段（`docker build --target`）。
+   */
+  target?: string | null;
   /**
    * 内置模板：`python` / `node` / `go` / `static`，不填时按文件识别。
    */

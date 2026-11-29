@@ -109,6 +109,7 @@ struct Conn {
   core_move_v1: bool,
   backup_v2: bool,
   build_v2: bool,
+  build_v3: bool,
   deploy_v2: bool,
   safe_rollback: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
@@ -615,6 +616,26 @@ impl Hub {
         !c.closed.is_cancelled() && !c.upgrade_only && c.build_v2
       })
       .map(|c| c.conn_id)
+  }
+
+  pub fn supports_build_v3(&self, server: &str) -> bool {
+    self.build_v3_conn_id(server, "").is_ok()
+  }
+
+  pub(crate) fn build_v3_conn_id(
+    &self,
+    server: &str,
+    what: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.build_v3 {
+      return Err(crate::build::old_build_v3_agent(server, what));
+    }
+    Ok(conn.conn_id)
   }
 
   pub fn supports_safe_rollback(&self, server: &str) -> bool {
@@ -1465,6 +1486,24 @@ impl Hub {
         progress(crate::build::old_agent_warning(server));
       }
     }
+    if let AgentOp::Build(job) = &op {
+      let v3_what = if !job.build_secrets.is_empty() {
+        Some("构建期密钥（build_secrets）")
+      } else if !job.build_args.is_empty() {
+        Some("构建参数（build_args）")
+      } else if job.target.is_some() {
+        Some("多阶段构建目标（target）")
+      } else if job.no_cache {
+        Some("无缓存重建（--no-cache）")
+      } else {
+        None
+      };
+      if let Some(what) = v3_what
+        && (conn.upgrade_only || !conn.build_v3)
+      {
+        return Err(crate::build::old_build_v3_agent(server, what));
+      }
+    }
     let workload_egress = match &op {
       AgentOp::WorkloadEgressStatus => true,
       AgentOp::ProjectUp(up) => up.workload_egress,
@@ -1887,6 +1926,7 @@ async fn handle_socket(
     core_move_v1,
     backup_v2,
     build_v2,
+    build_v3,
     deploy_v2,
     safe_rollback,
     key_rotation,
@@ -2083,6 +2123,7 @@ async fn handle_socket(
     core_move_v1,
     backup_v2,
     build_v2,
+    build_v3,
     deploy_v2,
     safe_rollback,
     upgrade_only,

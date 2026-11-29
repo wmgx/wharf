@@ -224,6 +224,15 @@ fn service_warnings(
       warnings.push(format!("的 env 变量 {key} {detail}"));
     }
   }
+  if let Source::Build(build) = &spec.source {
+    for (key, value) in &build.build_args {
+      if let Some(detail) = env_secret(key, value, secrets) {
+        warnings.push(format!(
+          "的 build_args 参数 {key} {detail}，构建期凭据请改用 --build-secret"
+        ));
+      }
+    }
+  }
   if let Some(m) = &spec.monitor {
     for (key, value) in &m.headers {
       let check_key = if crate::monitor::sensitive_header(key) {
@@ -731,4 +740,20 @@ fn warns_on_stopped_service_config_update() {
       .iter()
       .any(|w| w.contains("明文密码"))
   );
+}
+
+#[test]
+fn lint_warns_on_secret_in_build_args() {
+  let spec: ServiceSpec = serde_json::from_value(serde_json::json!({
+    "server": "s1",
+    "source": {
+      "build": {
+        "upload": "a".repeat(64),
+        "build_args": {"NPM_TOKEN": "fixture-secret-token"}
+      }
+    }
+  }))
+  .unwrap();
+  let warnings = service_warnings(&spec, false, &BTreeMap::new());
+  assert!(warnings.iter().any(|w| w.contains("--build-secret")));
 }
