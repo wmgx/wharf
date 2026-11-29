@@ -627,7 +627,17 @@ mod tests {
             meta: json!({}),
           },
         )?;
-        db::set_setting(c, crate::core_node::SERVER_KEY, Some("s1"))
+        c.execute(
+          "INSERT INTO agents (server, public_key) VALUES ('s1', 'pk-s1')",
+          [],
+        )
+        .map_err(db::sql_err)?;
+        db::set_setting(c, crate::core_node::SERVER_KEY, Some("s1"))?;
+        db::set_setting(
+          c,
+          crate::core_node::PUBKEY_KEY,
+          Some("pk-s1"),
+        )
       })
       .await
       .unwrap();

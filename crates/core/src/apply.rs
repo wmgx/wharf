@@ -630,7 +630,9 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
-  let human = auth.is_some_and(|auth| auth.human);
+  let human = auth.is_some_and(|auth| auth.human)
+    || (auth.is_none()
+      && system_actor == crate::armed_apply::AUTO_ROLLBACK_ACTOR);
   if !stored.body.deployment_privilege_reviewed {
     let snap = snapshot::load(&state.db).await?;
     stored.check_deployment_privilege(&stored.steps, &snap.world)?;

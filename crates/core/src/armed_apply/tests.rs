@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 use axum::{Extension, Json, extract::State};
 use wharf_api_types::{
@@ -24,6 +24,7 @@ async fn seed_server(
   reset_day: Option<u8>,
 ) {
   let settings = ServerSettings {
+    host_system: true,
     traffic_reset_day: reset_day,
     ..Default::default()
   };
@@ -57,6 +58,7 @@ async fn apply_server_update_armed(
       changes: vec![Change::UpdateServer {
         name: server.into(),
         settings: ServerSettings {
+          host_system: true,
           traffic_reset_day: Some(new_reset_day),
           ..Default::default()
         },
@@ -77,7 +79,7 @@ async fn apply_server_update_armed(
       confirm_within_secs: Some(30),
       wait_lock_secs: None,
     },
-    &BTreeSet::from([Perm::Admin, Perm::Apply, Perm::Confirm]),
+    &Perm::ALL.into_iter().collect(),
     None,
   )
   .await
