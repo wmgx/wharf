@@ -57,6 +57,7 @@ mod deploy_hook;
 mod disk;
 mod disk_forecast;
 mod dns_check;
+mod dns_records;
 mod docker_proxy;
 mod docker_run;
 mod doctor;

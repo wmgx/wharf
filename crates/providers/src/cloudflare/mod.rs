@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::{
   BoxFut, Credentials, Discovery, DnsProvider, DnsRecordSpec,
   DnsRecordType, Owner, ProviderFactory, ProviderSet, RemoteRecord,
-  dns_canonical,
+  ZoneRemoteRecord, dns_canonical_record,
   error::{ProviderError, code},
 };
 
@@ -101,6 +101,19 @@ impl CloudflareDns {
   }
 }
 
+fn parse_u16(value: &Value) -> Option<u16> {
+  value.as_u64().and_then(|n| u16::try_from(n).ok())
+}
+
+fn valid_dns_target(target: &str) -> bool {
+  let target = target.trim_end_matches('.');
+  !target.is_empty()
+    && target.len() <= 253
+    && target.bytes().all(|c| {
+      c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_')
+    })
+}
+
 fn record_from(
   zone: &str,
   value: &Value,
@@ -113,14 +126,56 @@ fn record_from(
   };
   let record_type = value["type"].as_str().ok_or_else(bad)?;
   let ttl = value["ttl"].as_u64().unwrap_or(1) as u32;
+  let (content, priority, weight, port) =
+    if record_type.eq_ignore_ascii_case("SRV") {
+      let data = &value["data"];
+      if let Some(target) = data["target"].as_str() {
+        (
+          target.to_string(),
+          parse_u16(&data["priority"])
+            .or_else(|| parse_u16(&value["priority"])),
+          parse_u16(&data["weight"]),
+          parse_u16(&data["port"]),
+        )
+      } else {
+        let raw = value["content"].as_str().ok_or_else(bad)?;
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        if parts.len() != 3 {
+          return Err(bad());
+        }
+        (
+          parts[2].to_string(),
+          parse_u16(&value["priority"]),
+          parts[0].parse::<u16>().ok(),
+          parts[1].parse::<u16>().ok(),
+        )
+      }
+    } else if record_type.eq_ignore_ascii_case("MX") {
+      (
+        value["content"].as_str().ok_or_else(bad)?.to_string(),
+        parse_u16(&value["priority"]),
+        None,
+        None,
+      )
+    } else {
+      (
+        value["content"].as_str().ok_or_else(bad)?.to_string(),
+        None,
+        None,
+        None,
+      )
+    };
   Ok(RemoteRecord {
     remote_id: value["id"].as_str().ok_or_else(bad)?.to_string(),
     scope: zone.to_string(),
-    canonical: dns_canonical(
+    canonical: dns_canonical_record(
       record_type,
-      value["content"].as_str().ok_or_else(bad)?,
+      &content,
       ttl,
       value["proxied"].as_bool().unwrap_or(false),
+      priority,
+      weight,
+      port,
     ),
     marker: value["comment"].as_str().map(str::to_string),
   })
@@ -137,6 +192,17 @@ impl DnsProvider for CloudflareDns {
         "An exact hostname is required",
       ));
     }
+    if spec.proxied
+      && matches!(
+        spec.record_type,
+        DnsRecordType::TXT | DnsRecordType::MX | DnsRecordType::SRV
+      )
+    {
+      return Err(ProviderError::invalid(format!(
+        "{} 记录不能开启代理",
+        spec.record_type.as_str()
+      )));
+    }
     let content_ok = match spec.record_type {
       DnsRecordType::A => {
         spec.content.parse::<std::net::Ipv4Addr>().is_ok()
@@ -144,12 +210,21 @@ impl DnsProvider for CloudflareDns {
       DnsRecordType::AAAA => {
         spec.content.parse::<std::net::Ipv6Addr>().is_ok()
       }
-      DnsRecordType::CNAME => {
+      DnsRecordType::CNAME => valid_dns_target(&spec.content),
+      DnsRecordType::TXT => {
         !spec.content.is_empty()
-          && spec.content.bytes().all(|c| {
-            c.is_ascii_alphanumeric()
-              || matches!(c, b'-' | b'.' | b'_')
-          })
+          && spec.content.len() <= 2048
+          && !spec.content.contains(['\0', '\r', '\n'])
+      }
+      DnsRecordType::MX => {
+        valid_dns_target(&spec.content) && spec.priority.is_some()
+      }
+      DnsRecordType::SRV => {
+        (spec.content.trim() == "."
+          || valid_dns_target(&spec.content))
+          && spec.priority.is_some()
+          && spec.weight.is_some()
+          && spec.port.is_some()
       }
     };
     if !content_ok {
@@ -182,6 +257,75 @@ impl DnsProvider for CloudflareDns {
         })
         .map(|r| record_from(&zone.id, r))
         .collect()
+    })
+  }
+
+  fn list_records<'a>(
+    &'a self,
+    hostname: &'a str,
+    record_type: Option<DnsRecordType>,
+  ) -> BoxFut<'a, Vec<RemoteRecord>> {
+    Box::pin(async move {
+      let zone = self.zone_for(hostname).await?;
+      self
+        .client
+        .list_dns(&zone.id, hostname)
+        .await?
+        .iter()
+        .filter(|r| match (record_type, r["type"].as_str()) {
+          (Some(want), Some(actual)) => actual == want.as_str(),
+          (
+            None,
+            Some("A" | "AAAA" | "CNAME" | "TXT" | "MX" | "SRV"),
+          ) => true,
+          _ => false,
+        })
+        .map(|r| record_from(&zone.id, r))
+        .collect()
+    })
+  }
+
+  fn list_zone_records<'a>(
+    &'a self,
+    zone_name: &'a str,
+  ) -> BoxFut<'a, Vec<ZoneRemoteRecord>> {
+    Box::pin(async move {
+      let zones = self.client.list_zones().await?;
+      let zone = zones
+        .into_iter()
+        .find(|z| {
+          z.name.eq_ignore_ascii_case(zone_name)
+            && (self.zones.is_empty()
+              || self
+                .zones
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&z.name)))
+        })
+        .ok_or_else(|| {
+          ProviderError::new(
+            code::ZONE_NOT_FOUND,
+            format!("没有可用的 Cloudflare zone '{zone_name}'"),
+          )
+        })?;
+      let mut out = Vec::new();
+      for raw in self.client.list_zone_dns(&zone.id).await? {
+        if !matches!(
+          raw["type"].as_str(),
+          Some("A" | "AAAA" | "CNAME" | "TXT" | "MX" | "SRV")
+        ) {
+          continue;
+        }
+        let Some(name) = raw["name"].as_str() else {
+          continue;
+        };
+        let hostname =
+          name.trim_end_matches('.').to_ascii_lowercase();
+        out.push(ZoneRemoteRecord {
+          hostname,
+          record: record_from(&zone.id, &raw)?,
+        });
+      }
+      Ok(out)
     })
   }
 
@@ -239,14 +383,48 @@ impl DnsProvider for CloudflareDns {
     existing: Option<&'a RemoteRecord>,
   ) -> BoxFut<'a, RemoteRecord> {
     Box::pin(async move {
-      let body = json!({
-        "type": spec.record_type.as_str(),
-        "name": hostname,
-        "content": spec.content,
-        "ttl": if spec.proxied { 1 } else { spec.ttl },
-        "proxied": spec.proxied,
-        "comment": owner.marker(),
-      });
+      let ttl = if spec.proxied || spec.ttl == 0 {
+        1
+      } else {
+        spec.ttl
+      };
+      let body = match spec.record_type {
+        DnsRecordType::TXT => json!({
+          "type": "TXT",
+          "name": hostname,
+          "content": spec.content,
+          "ttl": ttl,
+          "comment": owner.marker(),
+        }),
+        DnsRecordType::MX => json!({
+          "type": "MX",
+          "name": hostname,
+          "content": spec.content,
+          "priority": spec.priority.unwrap_or(0),
+          "ttl": ttl,
+          "comment": owner.marker(),
+        }),
+        DnsRecordType::SRV => json!({
+          "type": "SRV",
+          "name": hostname,
+          "ttl": ttl,
+          "comment": owner.marker(),
+          "data": {
+            "priority": spec.priority.unwrap_or(0),
+            "weight": spec.weight.unwrap_or(0),
+            "port": spec.port.unwrap_or(0),
+            "target": spec.content,
+          },
+        }),
+        _ => json!({
+          "type": spec.record_type.as_str(),
+          "name": hostname,
+          "content": spec.content,
+          "ttl": ttl,
+          "proxied": spec.proxied,
+          "comment": owner.marker(),
+        }),
+      };
       let (zone, result) = match existing {
         Some(existing) => (
           existing.scope.clone(),
@@ -296,6 +474,7 @@ impl DnsProvider for CloudflareDns {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::dns_canonical;
 
   #[test]
   fn record_from_normalizes() {
@@ -309,6 +488,40 @@ mod tests {
     assert_eq!(
       record.canonical,
       dns_canonical("A", "1.2.3.4", 300, false)
+    );
+  }
+
+  #[test]
+  fn record_from_preserves_txt_case_and_parses_mx_srv() {
+    let txt = record_from(
+      "z1",
+      &json!({"id":"r2","type":"TXT","content":"\"v=DKIM1; p=AbCdEf\"","ttl":120,"comment":"wharf:dns:dkim"}),
+    )
+    .unwrap();
+    assert_eq!(
+      txt.canonical,
+      json!({"type":"TXT","content":"v=DKIM1; p=AbCdEf","ttl":120,"proxied":false})
+    );
+    let mx = record_from(
+      "z1",
+      &json!({"id":"r3","type":"MX","content":"Mail.Example.TEST.","priority":10,"ttl":300}),
+    )
+    .unwrap();
+    assert_eq!(
+      mx.canonical,
+      json!({"type":"MX","content":"mail.example.test","priority":10,"ttl":300,"proxied":false})
+    );
+    let srv = record_from(
+      "z1",
+      &json!({
+        "id":"r4","type":"SRV","ttl":60,
+        "data":{"priority":5,"weight":10,"port":5060,"target":"SIP.Example.TEST."}
+      }),
+    )
+    .unwrap();
+    assert_eq!(
+      srv.canonical,
+      json!({"type":"SRV","content":"sip.example.test","priority":5,"weight":10,"port":5060,"ttl":60,"proxied":false})
     );
   }
 }

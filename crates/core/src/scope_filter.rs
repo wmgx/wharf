@@ -132,6 +132,7 @@ pub fn filter_export(services: &BTreeSet<String>, fleet: &mut Fleet) {
   fleet.servers.clear();
   fleet.gateways.clear();
   fleet.edge_apps.clear();
+  fleet.dns_records.clear();
   fleet.services.retain(|name, _| services.contains(name));
   fleet
     .routes

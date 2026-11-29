@@ -28,6 +28,7 @@ mod data_sync;
 mod defaults;
 mod deploy;
 mod describe;
+mod dns;
 mod dotenv;
 mod edge;
 mod env_sync;
@@ -204,6 +205,9 @@ pub enum Command {
   /// 统一登录：应用账号、代登录测试、OIDC 信息和邮箱。
   #[command(subcommand)]
   Sso(SsoCmd),
+  /// 纯 DNS 记录纳管、解析发现导入与换根域名。
+  #[command(subcommand)]
+  Dns(dns::DnsCmd),
   /// 保存控制面地址和 token（token 从标准输入读取，不回显）。
   Login {
     #[arg(long)]
@@ -882,7 +886,9 @@ pub struct ApplyFlags {
 }
 
 impl ApplyFlags {
-  fn check_read_only(&self) -> Result<(), wharf_api_types::ApiError> {
+  pub(crate) fn check_read_only(
+    &self,
+  ) -> Result<(), wharf_api_types::ApiError> {
     if self.apply || self.note.is_some() || !self.confirm.is_empty() {
       return Err(
         wharf_api_types::ApiError::invalid("没有指定要修改的配置项")
@@ -2098,6 +2104,9 @@ pub enum RouteCmd {
     /// 恢复默认的 DNS TTL 策略。
     #[arg(long)]
     no_dns_ttl: bool,
+    /// DNS 管理模式：auto 由 Wharf 自动管理（默认），manual 仅下发网关配置、由你自己维护 DNS。
+    #[arg(long, value_parser = ["auto", "manual"])]
+    dns: Option<String>,
     /// 登录保护：访问时要输入账号密码。账号用 `wharf secret set BASIC_AUTH_<域名，. 换成 _>` 设置。
     #[arg(long, conflicts_with = "no_auth")]
     auth: bool,

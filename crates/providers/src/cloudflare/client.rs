@@ -416,6 +416,44 @@ impl CloudflareClient {
     )
   }
 
+  /// 分页列出整个 zone 的全部 DNS 记录。
+  pub async fn list_zone_dns(
+    &self,
+    zone: &str,
+  ) -> Result<Vec<Value>> {
+    let zone = segment(zone)?;
+    let mut records = Vec::new();
+    for page in 1..=200 {
+      let data = self
+        .request(
+          Method::GET,
+          &format!(
+            "/zones/{zone}/dns_records?page={page}&per_page=100"
+          ),
+          None,
+        )
+        .await?;
+      let items = data["result"]
+        .as_array()
+        .ok_or_else(|| malformed("dns result is not an array"))?;
+      records.extend(items.iter().cloned());
+      if items.len() < 100
+        || data["result_info"]["total_pages"]
+          .as_u64()
+          .is_some_and(|n| page >= n)
+      {
+        return Ok(records);
+      }
+    }
+    Err(
+      ProviderError::new(
+        code::PROVIDER_RESPONSE,
+        "DNS pagination limit exceeded",
+      )
+      .with_detail("more than 200 pages of zone dns records"),
+    )
+  }
+
   /// `None` if the record doesn't exist.
   pub async fn get_dns(
     &self,

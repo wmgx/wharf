@@ -112,6 +112,9 @@ impl TunnelProvider for CloudflareTunnel {
       content: format!("{}.cfargotunnel.com", tunnel.id),
       ttl: 1,
       proxied: true,
+      priority: None,
+      weight: None,
+      port: None,
     }
   }
 }

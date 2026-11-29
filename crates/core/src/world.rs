@@ -8,8 +8,8 @@ use wharf_api_types::{
   agent::TRIAL_PROJECT_PREFIX,
   spec::{
     AdoptSpec, BookmarkSpec, BuildSource, Change, EdgeAppSpec, Fleet,
-    GatewayKind, GatewaySpec, GatewayTls, LinkMode, RouteSpec,
-    ServerSettings, ServiceSpec, Source,
+    GatewayKind, GatewaySpec, GatewayTls, LinkMode, ManagedDnsSpec,
+    RouteDnsMode, RouteSpec, ServerSettings, ServiceSpec, Source,
   },
   validate_name,
 };
@@ -34,6 +34,7 @@ pub const KIND_ROUTE: &str = "route";
 pub const KIND_EDGE: &str = "edge";
 pub const KIND_BOOKMARK: &str = "bookmark";
 pub const KIND_VAR: &str = "var";
+pub const KIND_DNS: &str = "dns";
 
 /// 网关的 compose project 名前缀，服务名不能用。
 pub const GATEWAY_PROJECT_PREFIX: &str = "wharf-gw-";
@@ -94,6 +95,12 @@ pub struct RouteRow {
   pub version: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DnsRecordRow {
+  pub spec: ManagedDnsSpec,
+  pub version: u64,
+}
+
 pub const BACKUP_DEFAULT_DNS_TTL: u32 = 60;
 
 pub fn effective_dns_ttl(route: &RouteSpec, proxied: bool) -> u32 {
@@ -118,6 +125,8 @@ pub struct World {
   pub vars: BTreeMap<String, VarRow>,
   /// key 是 hostname。
   pub routes: BTreeMap<String, RouteRow>,
+  /// key 是纯 DNS 记录 id。
+  pub dns_records: BTreeMap<String, DnsRecordRow>,
 }
 
 /// git 构建来源的 `仓库#分支`，和部署记录里的写法一致。
@@ -255,6 +264,16 @@ impl World {
             },
           );
         }
+        KIND_DNS => {
+          world.dns_records.insert(
+            row.name,
+            DnsRecordRow {
+              spec: serde_json::from_value(row.spec)
+                .map_err(json_err)?,
+              version,
+            },
+          );
+        }
         other => tracing::warn!("未知资源类型 {other}，忽略"),
       }
     }
@@ -294,6 +313,9 @@ impl World {
     }
     for (name, row) in &self.vars {
       out.insert(format!("{KIND_VAR}/{name}"), row.version);
+    }
+    for (id, row) in &self.dns_records {
+      out.insert(format!("{KIND_DNS}/{id}"), row.version);
     }
     out
   }
@@ -857,6 +879,23 @@ impl World {
             );
           }
         }
+        Change::UpsertDnsRecord { id, spec } => {
+          let id = crate::dns_records::normalize_id(id)?;
+          let spec =
+            crate::dns_records::normalize_spec(spec.clone())?;
+          let version =
+            self.dns_records.get(&id).map_or(0, |r| r.version);
+          self.dns_records.insert(id, DnsRecordRow { spec, version });
+        }
+        Change::RemoveDnsRecord { id } => {
+          let id = crate::dns_records::normalize_id(id)?;
+          if self.dns_records.remove(&id).is_none() {
+            return Err(
+              ApiError::not_found(format!("DNS 记录 {id} 不存在"))
+                .suggest("wharf dns list"),
+            );
+          }
+        }
       }
     }
     Ok(())
@@ -879,9 +918,15 @@ impl World {
       .gateways
       .retain(|name, _| fleet.gateways.contains_key(name));
     self.routes.retain(|host, _| keep_routes.contains(host));
+    let keep_dns: BTreeSet<String> = fleet
+      .dns_records
+      .keys()
+      .map(|id| crate::dns_records::normalize_id(id))
+      .collect::<Result<_, _>>()?;
     self
       .bookmarks
       .retain(|id, _| fleet.bookmarks.contains_key(id));
+    self.dns_records.retain(|id, _| keep_dns.contains(id));
     self.merge_with(fleet)
   }
 
@@ -936,6 +981,19 @@ impl World {
     }
     for spec in &fleet.routes {
       changes.push(Change::UpsertRoute { spec: spec.clone() });
+    }
+    let mut seen_dns = BTreeSet::new();
+    for (id, spec) in &fleet.dns_records {
+      let norm = crate::dns_records::normalize_id(id)?;
+      if !seen_dns.insert(norm.clone()) {
+        return Err(ApiError::invalid(format!(
+          "意图文件中 DNS 记录 ID '{norm}' 重复"
+        )));
+      }
+      changes.push(Change::UpsertDnsRecord {
+        id: norm,
+        spec: spec.clone(),
+      });
     }
     self.apply_changes(&changes)
   }
@@ -1740,6 +1798,39 @@ impl World {
           )));
         }
       }
+      if route.spec.dns == RouteDnsMode::Manual {
+        if self.route_gateways(&route.spec).iter().any(|name| {
+          self.gateways[*name].spec.kind
+            == GatewayKind::CloudflareTunnel
+        }) {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：Cloudflare 隧道必须自动管理 DNS，不能设为手动 DNS"
+          )));
+        }
+        if route.spec.backup_gateway.is_some() {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：手动 DNS 模式不能配置备用入口（无法自动切换 DNS）"
+          )));
+        }
+        if route.spec.dns_ttl.is_some() {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：手动 DNS 模式由你自己维护解析，不能设置 dns_ttl"
+          )));
+        }
+        if route.spec.internal
+          && let Some(gw) = self.route_gateway(&route.spec)
+          && self.gateways[gw].spec.tls == GatewayTls::Auto
+        {
+          return Err(
+            ApiError::invalid(format!(
+              "路由 {host}：手动 DNS + 内网域名无法走 DNS-01 自动签发公网证书"
+            ))
+            .with_hint(
+              "切到 --dns auto，或把网关证书模式改为 internal / off",
+            ),
+          );
+        }
+      }
       if route.spec.internal {
         if route.spec.redirect.is_some() {
           return Err(ApiError::invalid(format!(
@@ -1889,6 +1980,7 @@ impl World {
       }
       self.validate_paths(host, &route.spec)?;
     }
+    crate::dns_records::validate_world(self)?;
     Ok(())
   }
 
@@ -2062,6 +2154,13 @@ impl World {
       &current.bookmarks,
       &self.bookmarks,
       KIND_BOOKMARK,
+      |r| (to_json(&r.spec), json!({})),
+      &mut out,
+    );
+    diff_map(
+      &current.dns_records,
+      &self.dns_records,
+      KIND_DNS,
       |r| (to_json(&r.spec), json!({})),
       &mut out,
     );

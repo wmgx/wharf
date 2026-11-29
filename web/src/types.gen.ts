@@ -693,6 +693,13 @@ export type Change = {
 } | {
   name: string;
   op: "remove_edge_app";
+} | {
+  id: string;
+  op: "upsert_dns_record";
+  spec: ManagedDnsSpec;
+} | {
+  id: string;
+  op: "remove_dns_record";
 };
 
 export type CheckStatus = "ok" | "warn" | "bad" | "skip";
@@ -2089,6 +2096,19 @@ export type LoginWrite = {
 };
 };
 
+export interface ManagedDnsSpec {
+  content: string;
+  hostname: string;
+  port?: number | null;
+  priority?: number | null;
+  proxied?: boolean;
+  ttl?: number | null;
+  type: ManagedDnsType;
+  weight?: number | null;
+}
+
+export type ManagedDnsType = "A" | "AAAA" | "CNAME" | "TXT" | "MX" | "SRV";
+
 /**
  * 单个指标的本期值、上期值与环比变化百分比。
  */
@@ -2814,6 +2834,8 @@ export interface RouteDiagnosis {
   url: string;
 }
 
+export type RouteDnsMode = "auto" | "manual";
+
 export interface RouteFailoverRequest {
   force: boolean;
   reason?: string | null;
@@ -2914,6 +2936,7 @@ export interface RouteSpec {
    * 临时停用：保留路由配置和 DNS 解析，入口不再转发流量（返回 503 停用页）。
    */
   disabled?: boolean;
+  dns?: RouteDnsMode;
   dns_ttl?: number | null;
   /**
    * 按域名的 502/503/504 错误页 HTML（覆盖网关错误页）。只支持 caddy 网关。

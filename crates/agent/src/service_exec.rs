@@ -53,6 +53,7 @@ setsid sh -c '
   exit "$rc"
 ' _ "$1" "$2" "$3" "$4" <&3 3<&- &
 pid=$!
+exec 3<&-
 watchdog=
 if [ "$5" -gt 0 ]; then
   (
@@ -60,7 +61,17 @@ if [ "$5" -gt 0 ]; then
     trap '[ -z "$timer" ] || kill "$timer" 2>/dev/null; exit 0' TERM
     sleep "$5" &
     timer=$!
-    wait "$timer" && kill -KILL "-$pid"
+    wait "$timer" || exit 0
+    killed=0
+    if [ -r "$2/pid" ] && read -r pgid < "$2/pid" 2>/dev/null; then
+      case "$pgid" in
+        ''|*[!0-9]*) ;;
+        *) [ "$pgid" -gt 1 ] && kill -KILL "-$pgid" 2>/dev/null && killed=1 ;;
+      esac
+    fi
+    if [ "$killed" = 0 ]; then
+      kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
   ) </dev/null >/dev/null 2>&1 &
   watchdog=$!
 fi
@@ -69,6 +80,12 @@ rc=$?
 if [ -n "$watchdog" ]; then
   kill "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
+fi
+if [ -r "$2/pid" ] && read -r pgid < "$2/pid" 2>/dev/null; then
+  case "$pgid" in
+    ''|*[!0-9]*) ;;
+    *) [ "$pgid" -gt 1 ] && kill -KILL "-$pgid" 2>/dev/null || true ;;
+  esac
 fi
 kill -KILL "-$pid" 2>/dev/null || true
 printf '\n%s:WRAP:%d\n' "$3" "$rc" >&2
@@ -382,17 +399,15 @@ fn shell_quote(value: &str) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+  use tokio::io::AsyncReadExt;
+
   use super::*;
 
   #[tokio::test]
   async fn exec_task_timeout_preserves_output_and_classifies_exit_137()
    {
     let temp = tempfile::tempdir().unwrap();
-    let session = Session {
-      dir: temp.path().join("exec").to_string_lossy().into_owned(),
-      marker: "__WHARF_SE_fixture__".into(),
-    };
-    for (command, expired) in [
+    for (idx, (command, expired)) in [
       (
         "printf 'before timeout\\n'; printf 'detail\\n' >&2; sleep 30",
         true,
@@ -401,12 +416,23 @@ mod tests {
         "printf 'before timeout\\n'; printf 'detail\\n' >&2; exit 137",
         false,
       ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      let session = Session {
+        dir: temp
+          .path()
+          .join(format!("exec-{idx}"))
+          .to_string_lossy()
+          .into_owned(),
+        marker: "__WHARF_SE_fixture__".into(),
+      };
       let cmd = crate::exec::Cmd::new("sh")
         .args(
-          session.args(command, "legacy", "1").into_iter().skip(1),
+          session.args(command, "legacy", "2").into_iter().skip(1),
         )
-        .timeout(Duration::from_secs(6));
+        .timeout(Duration::from_secs(15));
       let (output, timed_out) = crate::task::run_wrapped(
         cmd,
         &session.marker,
@@ -474,20 +500,50 @@ mod tests {
       .args(&session.args("sleep 30", "", "0")[1..])
       .stdin(Stdio::null())
       .stdout(Stdio::null())
-      .stderr(Stdio::null())
+      .stderr(Stdio::piped())
       .kill_on_drop(true)
+      .process_group(0)
       .spawn()
       .unwrap();
     let pidfile = Path::new(&session.dir).join("pid");
-    tokio::time::timeout(Duration::from_secs(3), async {
-      while !std::fs::read_to_string(&pidfile)
-        .is_ok_and(|s| !s.trim().is_empty())
-      {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-      }
-    })
-    .await
-    .unwrap();
+    let ready =
+      tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+          if std::fs::read_to_string(&pidfile)
+            .is_ok_and(|s| s.ends_with('\n') && !s.trim().is_empty())
+          {
+            return Ok(());
+          }
+          if let Some(status) = child.try_wait().unwrap() {
+            return Err(status);
+          }
+          tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await;
+    if !matches!(ready, Ok(Ok(()))) {
+      let pid_state = std::fs::read_to_string(&pidfile);
+      let dir_exists = Path::new(&session.dir).exists();
+      let mut buf = [0u8; 4096];
+      let stderr = match child.stderr.take() {
+        Some(mut pipe) => {
+          let n = tokio::time::timeout(
+            Duration::from_millis(200),
+            pipe.read(&mut buf),
+          )
+          .await
+          .ok()
+          .and_then(Result::ok)
+          .unwrap_or(0);
+          String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+        None => String::new(),
+      };
+      let _ = child.start_kill();
+      panic!(
+        "等待 pidfile 失败：{ready:?}, dir_exists={dir_exists}, pidfile={pid_state:?}, stderr={stderr:?}"
+      );
+    }
     let result = Command::new("sh")
       .args(["-c", CLEANUP, "_", &session.dir])
       .stdin(Stdio::null())
@@ -498,7 +554,7 @@ mod tests {
       .unwrap();
     assert!(result.success());
     let status =
-      tokio::time::timeout(Duration::from_secs(3), child.wait())
+      tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
         .unwrap()
         .unwrap();

@@ -824,6 +824,9 @@ impl EdgeProvider for CloudflareEdge {
           .unwrap_or_else(|| format!("{}.pages.dev", project.name)),
         ttl: 1,
         proxied: true,
+        priority: None,
+        weight: None,
+        port: None,
       }),
     }
   }

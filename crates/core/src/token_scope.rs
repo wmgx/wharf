@@ -518,6 +518,9 @@ pub fn require_plan_request(
       partial.bookmarks.keys().map(|n| format!("bookmark/{n}")),
     );
     blocked.extend(
+      partial.dns_records.keys().map(|id| format!("dns/{id}")),
+    );
+    blocked.extend(
       partial
         .services
         .keys()
@@ -567,6 +570,8 @@ pub fn require_plan_request(
           .is_none_or(|r| !route_allowed(&r.spec))
           .then(|| format!("route/{host}"))
       }
+      Change::UpsertDnsRecord { id, .. }
+      | Change::RemoveDnsRecord { id } => Some(format!("dns/{id}")),
     };
     blocked.extend(address);
   }

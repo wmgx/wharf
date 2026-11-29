@@ -122,3 +122,70 @@ pub struct DnsResolver {
   pub verdict: DnsVerdict,
   pub elapsed_ms: u64,
 }
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsDiscoverMode {
+  Route,
+  Dns,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DnsDiscoverItem {
+  pub account: String,
+  pub zone: String,
+  pub remote_id: String,
+  pub hostname: String,
+  #[serde(rename = "type")]
+  pub record_type: crate::spec::ManagedDnsType,
+  pub content: String,
+  pub ttl: u32,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub proxied: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub priority: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub weight: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub port: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub matched_server: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub matched_gateway: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub conflict_with: Option<String>,
+  pub suggested_mode: DnsDiscoverMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DnsDiscoverResponse {
+  pub items: Vec<DnsDiscoverItem>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MigrateZoneRequest {
+  pub from: String,
+  pub to: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub only: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub exclude: Vec<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub no_redirect: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub include_dns: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
+}

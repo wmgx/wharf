@@ -673,6 +673,13 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::access_logs::route),
     )
     .route("/api/routes/{hostname}/note", put(crate::notes::route))
+    .route("/api/dns", get(crate::dns_records::list))
+    .route("/api/dns/discover", get(crate::dns_records::discover))
+    .route(
+      "/api/dns/migrate-zone",
+      post(crate::dns_records::migrate_zone),
+    )
+    .route("/api/dns/{id}", get(crate::dns_records::get))
     .route("/api/accounts", get(list_accounts).post(add_account))
     .route(
       "/api/accounts/{name}",

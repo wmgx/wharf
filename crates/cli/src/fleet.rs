@@ -113,6 +113,7 @@ fn merge_fleets(
     merge!(bookmarks, "书签");
     merge!(vars, "变量");
     merge!(tasks, "定时任务");
+    merge!(dns_records, "DNS 记录");
     merged
       .routes
       .extend(part.routes.into_iter().filter(|route| {
@@ -593,6 +594,22 @@ pub fn validate(path: &Path) -> serde_json::Value {
       }
     }
   }
+  for (id, rec) in &fleet.dns_records {
+    let host = rec.hostname.trim().trim_end_matches('.');
+    if host.is_empty() || !host.contains('.') {
+      errors.push(format!(
+        "DNS 记录 {id} 的域名 {:?} 不完整",
+        rec.hostname
+      ));
+    }
+    if let Some(server) = rec.server_ref()
+      && !fleet.servers.contains_key(server)
+    {
+      missing.push(format!(
+        "DNS 记录 {id} 引用的服务器 {server} 文件里没有"
+      ));
+    }
+  }
   for what in missing {
     if complete {
       errors.push(what);
@@ -614,6 +631,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
       "edge_apps": fleet.edge_apps.len(),
       "routes": fleet.routes.len(),
       "tasks": fleet.tasks.len(),
+      "dns_records": fleet.dns_records.len(),
     },
     "errors": errors,
     "warnings": warnings,

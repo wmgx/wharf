@@ -221,6 +221,12 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "dns_check",
       schema_for!(wharf_api_types::external::DnsCheck),
     ),
+    ("dns_record", schema_for!(spec::ManagedDnsSpec)),
+    ("dns_record_view", schema_for!(view::DnsRecordView)),
+    (
+      "dns_discover",
+      schema_for!(wharf_api_types::external::DnsDiscoverResponse),
+    ),
     (
       "external",
       schema_for!(wharf_api_types::external::ExternalStatus),

@@ -438,6 +438,39 @@ fn check_all(
         );
       }
     }
+    if !world.dns_records.is_empty() {
+      let net = snap.net(world);
+      for (id, row) in &world.dns_records {
+        let subject = format!("dns/{id}");
+        if snap.account_for(&row.spec.hostname).is_none() {
+          add(
+            "dns_missing_account",
+            Warning,
+            subject.clone(),
+            format!(
+              "纯 DNS 记录 {} 所在域名没有匹配的厂商账号",
+              row.spec.hostname
+            ),
+            "wharf account list".into(),
+          );
+        }
+        if let Err(err) =
+          crate::dns_records::resolve(id, &row.spec, &net)
+        {
+          add(
+            "dns_server_ip_invalid",
+            Warning,
+            subject,
+            err.message,
+            err
+              .suggest
+              .into_iter()
+              .next()
+              .unwrap_or_else(|| format!("wharf dns show {id}")),
+          );
+        }
+      }
+    }
   }
 
   let services = world

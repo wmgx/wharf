@@ -924,6 +924,7 @@ async fn dispatch_command(
       Box::pin(crate::task::task(c, cmd, j)).await
     }
     Command::Edge(cmd) => crate::edge::edge(c, cmd, j).await,
+    Command::Dns(cmd) => crate::dns::run(c, cmd, j).await,
     Command::Var(cmd) => crate::variables::run(c, cmd, j).await,
     Command::Bookmark(cmd) => {
       crate::bookmark::bookmark(c, cmd, j).await
@@ -5717,6 +5718,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             println!("    备注：{note}");
           }
           print_failover_pending(r);
+          if r.spec.dns == wharf_api_types::spec::RouteDnsMode::Manual
+          {
+            println!("    DNS：手动 DNS");
+          }
           if let Some(ttl) = r.spec.dns_ttl {
             println!("    DNS TTL：{ttl}");
           }
@@ -5757,6 +5762,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       no_failover_minutes,
       dns_ttl,
       no_dns_ttl,
+      dns,
       auth,
       no_auth,
       paths,
@@ -5798,6 +5804,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           || no_failover_minutes
           || dns_ttl.is_some()
           || no_dns_ttl
+          || dns.is_some()
           || auth
           || no_auth
           || !paths.is_empty()
@@ -5839,6 +5846,18 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         backup_gateway: backup_gateway
           .or_else(|| unset_backup_gateway.then(String::new)),
         dns_ttl: dns_ttl.map(Some).or(no_dns_ttl.then_some(None)),
+        dns: dns
+          .as_deref()
+          .map(|v| match v {
+            "manual" => {
+              Ok(wharf_api_types::spec::RouteDnsMode::Manual)
+            }
+            "auto" => Ok(wharf_api_types::spec::RouteDnsMode::Auto),
+            _ => Err(ApiError::invalid(format!(
+              "不支持的 DNS 模式 '{v}'，可选 auto 或 manual"
+            ))),
+          })
+          .transpose()?,
         failover_minutes: failover_minutes
           .map(Some)
           .or(no_failover_minutes.then_some(None)),
@@ -6315,6 +6334,7 @@ struct RouteAddArgs {
   gateway: Option<String>,
   backup_gateway: Option<String>,
   dns_ttl: Option<Option<u32>>,
+  dns: Option<wharf_api_types::spec::RouteDnsMode>,
   failover_minutes: Option<Option<u32>>,
   auth: Option<bool>,
   paths: Option<Vec<PathRoute>>,
@@ -6416,6 +6436,9 @@ fn route_add_spec(
   }
   if let Some(ttl) = a.dns_ttl {
     spec.dns_ttl = ttl;
+  }
+  if let Some(mode) = a.dns {
+    spec.dns = mode;
   }
   if let Some(v) = a.auth {
     spec.auth = v;
@@ -7980,6 +8003,7 @@ mod tests {
         gateway: None,
         backup_gateway: Some("edge2".into()),
         dns_ttl: Some(Some(120)),
+        dns: None,
         failover_minutes: Some(Some(2)),
         auth: None,
         paths: None,

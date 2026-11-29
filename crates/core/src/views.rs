@@ -1075,6 +1075,11 @@ pub fn export_with_tasks(
         (name.clone(), crate::redact::redact_task_spec(spec))
       })
       .collect(),
+    dns_records: world
+      .dns_records
+      .iter()
+      .map(|(id, r)| (id.clone(), r.spec.clone()))
+      .collect(),
   }
 }
 

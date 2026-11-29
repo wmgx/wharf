@@ -26,7 +26,7 @@ use wharf_api_types::{
     ApplyRequest, ApplyResponse, Layer, Plan, PlanStatus, Run,
     RunStatus, RunStep, StepStatus,
   },
-  spec::{GatewayKind, ServiceSpec, Source},
+  spec::{GatewayKind, RouteDnsMode, ServiceSpec, Source},
   view::{LastOp, OpStatus, Perm},
 };
 use wharf_providers::{Owner, RemoteRecord};
@@ -1115,6 +1115,18 @@ pub(crate) fn apply_writes(
     &desired,
     &crate::app_accounts::account_links(tx)?,
   )?;
+  for (host, new_route) in &desired.routes {
+    if new_route.spec.dns == RouteDnsMode::Manual
+      && let Some(old_route) = current.routes.get(host)
+      && old_route.spec.dns != RouteDnsMode::Manual
+    {
+      tx.execute(
+        "DELETE FROM owned_records WHERE route_id = ?1",
+        [&old_route.id],
+      )
+      .map_err(sql_err)?;
+    }
+  }
   if let Some((state, steps)) = waiting {
     for step in steps {
       let (service, destination) = match &step.step {
@@ -2871,6 +2883,69 @@ async fn run_step_with_dns(
             &remote.scope,
             &remote.remote_id,
             owner.as_ref(),
+          ),
+        ),
+      )
+      .await?;
+      remove_owned(state, account, remote).await?;
+    }
+    Step::DnsRecordUpsert {
+      id,
+      hostname,
+      account,
+      spec,
+      existing,
+      extra,
+    } => {
+      if !world.dns_records.contains_key(id) {
+        return Err(ApiError::new(
+          ErrorCode::PlanStale,
+          format!("DNS 记录 {id} 已被移除"),
+        ));
+      }
+      let account_row = find_account(&snap, account)?;
+      let provider = snapshot::dns_provider(account_row)?;
+      let owner = Owner {
+        id: crate::dns_records::owner_id(id),
+      };
+      progress(format!(
+        "{hostname} → {} {}",
+        spec.record_type.as_str(),
+        spec.content
+      ));
+      upsert_dns(
+        state,
+        provider.as_ref(),
+        (hostname, account),
+        &owner,
+        &spec.to_provider(),
+        (existing.as_ref(), extra),
+        cancel,
+      )
+      .await?;
+    }
+    Step::DnsRecordDelete {
+      id,
+      hostname,
+      account,
+      remote,
+      owner,
+    } => {
+      let account_row = find_account(&snap, account)?;
+      let provider = snapshot::dns_provider(account_row)?;
+      let owner = Owner { id: owner.clone() };
+      progress(format!(
+        "删除 {hostname}（{id}）的记录 {}",
+        remote.remote_id
+      ));
+      cancellable(
+        cancel,
+        snapshot::with_timeout(
+          "删除 DNS 记录",
+          provider.delete(
+            &remote.scope,
+            &remote.remote_id,
+            Some(&owner),
           ),
         ),
       )
@@ -5342,6 +5417,9 @@ mod tests {
         .into(),
         ttl: 1,
         proxied: ty == DnsRecordType::CNAME,
+        priority: None,
+        weight: None,
+        port: None,
       };
       upsert_dns(
         &state,
@@ -5383,6 +5461,9 @@ mod tests {
       content: "203.0.113.10".into(),
       ttl: 60,
       proxied: false,
+      priority: None,
+      weight: None,
+      port: None,
     };
     let records = [
       RemoteRef {
