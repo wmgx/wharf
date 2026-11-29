@@ -404,6 +404,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::notify::P28_1_MIGRATION,
   crate::registry_creds::MIGRATION,
   RESOURCE_SNAPSHOTS_MIGRATION,
+  crate::recipes::MIGRATION,
 ];
 
 const RESOURCE_SNAPSHOTS_MIGRATION: &str = r#"

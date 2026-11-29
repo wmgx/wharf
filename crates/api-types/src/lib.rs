@@ -23,6 +23,7 @@ pub mod host_ops;
 pub mod knowledge;
 pub mod net_probe;
 pub mod plan;
+pub mod recipe;
 pub mod references;
 pub mod report;
 pub mod resources;

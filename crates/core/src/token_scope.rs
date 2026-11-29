@@ -945,3 +945,22 @@ fn scoped_token_cannot_mount_out_of_scope_service_volume() {
     ErrorCode::Forbidden
   );
 }
+
+#[test]
+fn scoped_token_cannot_access_recipes() {
+  let scope = BTreeSet::from(["app".into()]);
+  for (method, path) in [
+    (Method::GET, "/api/recipes"),
+    (Method::GET, "/api/recipes/demo"),
+    (Method::POST, "/api/recipes"),
+    (Method::POST, "/api/recipes/from-service"),
+    (Method::PUT, "/api/recipes/demo"),
+    (Method::DELETE, "/api/recipes/demo"),
+    (Method::POST, "/api/recipes/demo/deploy"),
+  ] {
+    assert!(
+      !check_service_scope(&scope, &method, path),
+      "{method} {path} 应对受限令牌拒绝"
+    );
+  }
+}

@@ -246,6 +246,10 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--end": {"effect": "direct", "perms": ["exec"]}
         });
       }
+      "recipe extract" | "recipe edit" | "recipe rm"
+      | "recipe import" => {
+        entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
+      }
       _ => {}
     }
     Some(entry)
@@ -339,6 +343,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "var set"
       | "note"
       | "dns set"
+      | "recipe edit"
   )
 }
 
@@ -516,6 +521,7 @@ fn effect(
       | "task artifacts"
       | "backup diff"
       | "backup extract"
+      | "recipe export"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -581,6 +587,11 @@ fn returns(command: &str) -> Option<&'static str> {
     | "kb handoff edit" | "kb handoff done" => "kb_handoff",
     "kb hint list" | "kb hint show" | "kb hint add"
     | "kb hint edit" => "kb_error_hint",
+    "recipe list" => "recipe_summary",
+    "recipe show" | "recipe extract" | "recipe edit"
+    | "recipe import" => "recipe",
+    "recipe export" => "recipe_export",
+    "recipe deploy" => "plan",
     "plan" | "plan show" => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -694,6 +705,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["note"]
           | ["kb", "hint", ..]
           | ["core", "status"]
+          | ["recipe", ..]
       ) && me["services"]
         .as_array()
         .is_some_and(|scope| !scope.is_empty())
@@ -1078,6 +1090,55 @@ mod tests {
         .iter()
         .any(|c| c["command"] == "wharf kb hint list")
     );
+  }
+
+  #[test]
+  fn recipe_commands_report_metadata_and_respect_scope() {
+    use serde_json::json;
+
+    let all = super::commands(&["recipe".into()]);
+    let entries = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      entries.iter().find(|e| e["command"] == name).unwrap()
+    };
+    assert_eq!(find("wharf recipe list")["effect"], "read");
+    assert_eq!(
+      find("wharf recipe list")["returns"],
+      "recipe_summary"
+    );
+    assert_eq!(find("wharf recipe show")["returns"], "recipe");
+    assert_eq!(find("wharf recipe export")["effect"], "read");
+    assert_eq!(
+      find("wharf recipe export")["returns"],
+      "recipe_export"
+    );
+    assert_eq!(find("wharf recipe extract")["dry_run"], true);
+    assert_eq!(
+      find("wharf recipe extract")["perms_by_flag"]["--dry-run"],
+      json!(["read"])
+    );
+    assert_eq!(find("wharf recipe edit")["read_when_no_args"], true);
+    assert_eq!(find("wharf recipe deploy")["effect"], "plan");
+    assert_eq!(find("wharf recipe deploy")["perms"], json!(["plan"]));
+    assert_eq!(find("wharf recipe deploy")["returns"], "plan");
+
+    let scoped = super::usable(
+      &["recipe".into()],
+      &json!({"perms": ["read", "plan", "apply"], "services": ["app"]}),
+    );
+    assert!(scoped["commands"].as_array().unwrap().is_empty());
+
+    let readonly = super::usable(
+      &["recipe".into()],
+      &json!({"perms": ["read"], "services": []}),
+    );
+    let ro_edit = readonly["commands"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|c| c["command"] == "wharf recipe edit")
+      .unwrap();
+    assert_eq!(ro_edit["usable_mode"], "read_only");
   }
 }
 

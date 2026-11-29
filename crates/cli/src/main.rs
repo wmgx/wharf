@@ -48,6 +48,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod recipe;
 mod registry;
 mod report;
 mod runtime_options;
@@ -235,6 +236,9 @@ pub enum Command {
   /// 知识层记录：事故记录、决策记录、会话交接与错误提示积累。
   #[command(subcommand)]
   Kb(knowledge::KbCmd),
+  /// 应用配方：从已部署服务提炼脱敏蓝图、TOML 导出/导入与按配方生成部署计划。
+  #[command(subcommand)]
+  Recipe(recipe::RecipeCmd),
   /// 全局资源或镜像排行。server usage 看单台用量均值，server disk 看目录和卷，server host 看整机概况。
   Top(top::TopArgs),
   /// 周期指标和告警摘要报告（默认对比近 7 天与上一个 7 天）。

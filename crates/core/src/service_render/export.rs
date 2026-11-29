@@ -43,11 +43,124 @@ fn unsupported(field: &str) -> ApiError {
     .with_hint("将密钥改成 Wharf 引用，或先提供可拉取镜像／外部文件")
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
   !s.is_empty()
     && s.bytes().all(|b| {
       b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
     })
+}
+
+pub(crate) fn check_image_ref(image: &str) -> bool {
+  !image.is_empty()
+    && image
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b"-._/:@".contains(&b))
+    && !image.starts_with(wharf_api_types::agent::BUILD_IMAGE_PREFIX)
+}
+
+pub(crate) fn validate_compose_root(
+  root: &mut Mapping,
+) -> Result<(), ApiError> {
+  root.retain(|key, _| {
+    !key
+      .as_str()
+      .is_some_and(|k| k.starts_with("x-") || k == "version")
+  });
+  for (key, value) in root.iter() {
+    let key = key.as_str().ok_or_else(|| unsupported("compose"))?;
+    match key {
+      "services" => {}
+      "name" if value.as_str().is_some_and(identifier) => {}
+      "volumes" | "networks"
+        if value.as_mapping().is_some_and(|map| {
+          map.iter().all(|(k, v)| {
+            k.as_str().is_some_and(identifier)
+              && (v.is_null()
+                || v.as_mapping().is_some_and(Mapping::is_empty))
+          })
+        }) => {}
+      "include" => return Err(unsupported("include")),
+      _ => return Err(unsupported("compose")),
+    }
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_compose_static_field(
+  key: &str,
+  value: &Value,
+) -> bool {
+  match key {
+    "restart" => value.as_str().is_some_and(|s| {
+      matches!(s, "no" | "always" | "unless-stopped" | "on-failure")
+        || s
+          .strip_prefix("on-failure:")
+          .is_some_and(|s| s.parse::<u32>().is_ok())
+    }),
+    "stop_signal" => value.as_str().is_some_and(|s| {
+      wharf_api_types::compose::normalize_stop_signal(s).is_ok()
+    }),
+    "pull_policy" => value
+      .as_str()
+      .is_some_and(|s| matches!(s, "always" | "missing" | "never")),
+    "hostname" => value.as_str().is_some_and(identifier),
+    "pids_limit" => value.as_i64().is_some(),
+    "cap_add" | "group_add" => {
+      value.as_sequence().is_some_and(|values| {
+        values.iter().all(|v| {
+          v.as_str().is_some_and(identifier) || v.as_u64().is_some()
+        })
+      })
+    }
+    "ulimits" => value.as_mapping().is_some_and(|limits| {
+      limits.iter().all(|(key, limit)| {
+        key.as_str().is_some_and(identifier)
+          && (limit.as_i64().is_some()
+            || limit.as_mapping().is_some_and(|pair| {
+              pair.len() == 2
+                && ["soft", "hard"].iter().all(|key| {
+                  pair.get(*key).and_then(Value::as_i64).is_some()
+                })
+            }))
+      })
+    }),
+    "logging" => value.as_mapping().is_some_and(|logging| {
+      logging.len() == 2
+        && logging.get("driver").and_then(Value::as_str)
+          == Some("json-file")
+        && logging
+          .get("options")
+          .and_then(Value::as_mapping)
+          .is_some_and(|options| {
+            options.len() == 2
+              && ["max-size", "max-file"].iter().all(|key| {
+                options
+                  .get(*key)
+                  .and_then(Value::as_str)
+                  .is_some_and(|s| s.parse::<u64>().is_ok())
+              })
+          })
+    }),
+    "stop_grace_period" | "cpus" | "mem_limit" | "shm_size" => {
+      value.as_f64().is_some()
+        || value.as_str().is_some_and(|s| {
+          s.bytes().all(|b| {
+            b.is_ascii_digit() || b".smhbkgtBKMG".contains(&b)
+          })
+        })
+    }
+    "depends_on" | "networks" => {
+      value.as_sequence().is_some_and(|items| {
+        items
+          .iter()
+          .all(|item| item.as_str().is_some_and(identifier))
+      })
+    }
+    "init" | "read_only" | "tty" | "stdin_open" => {
+      value.as_bool().is_some()
+    }
+    _ => false,
+  }
 }
 
 struct Export<'a> {
@@ -291,14 +404,14 @@ impl Export<'_> {
   }
 }
 
-fn env_name(s: &str) -> bool {
+pub(crate) fn env_name(s: &str) -> bool {
   s.bytes()
     .next()
     .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
     && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn safe_target(
+pub(crate) fn safe_target(
   target: &str,
   known: &[String],
 ) -> Result<(), ApiError> {
@@ -311,7 +424,7 @@ fn safe_target(
   safe_tree(&Value::String(target.into()), "volumes.target", known)
 }
 
-fn safe_tree(
+pub(crate) fn safe_tree(
   value: &Value,
   field: &str,
   known: &[String],
@@ -342,7 +455,7 @@ fn safe_tree(
   }
 }
 
-fn env_map(value: Value) -> Result<Mapping, ApiError> {
+pub(crate) fn env_map(value: Value) -> Result<Mapping, ApiError> {
   match value {
     Value::Null => Ok(Mapping::new()),
     Value::Mapping(value) => Ok(value),
@@ -441,28 +554,7 @@ fn export(
   };
   let root =
     doc.as_mapping_mut().ok_or_else(|| unsupported("compose"))?;
-  root.retain(|key, _| {
-    !key
-      .as_str()
-      .is_some_and(|k| k.starts_with("x-") || k == "version")
-  });
-  for (key, value) in root.iter() {
-    let key = key.as_str().ok_or_else(|| unsupported("compose"))?;
-    match key {
-      "services" => {}
-      "name" if value.as_str().is_some_and(identifier) => {}
-      "volumes" | "networks"
-        if value.as_mapping().is_some_and(|map| {
-          map.iter().all(|(k, v)| {
-            k.as_str().is_some_and(identifier)
-              && (v.is_null()
-                || v.as_mapping().is_some_and(Mapping::is_empty))
-          })
-        }) => {}
-      "include" => return Err(unsupported("include")),
-      _ => return Err(unsupported("compose")),
-    }
-  }
+  validate_compose_root(root)?;
   let services = root
     .get_mut("services")
     .and_then(Value::as_mapping_mut)
@@ -559,14 +651,7 @@ fn export(
     for (key, value) in &mut *body {
       match key.as_str().unwrap_or_default() {
         "image" => {
-          if !value.as_str().is_some_and(|s| {
-            !s.is_empty()
-              && s.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"-._/:@".contains(&b)
-              })
-          }) || value.as_str().is_some_and(|s| {
-            s.starts_with(wharf_api_types::agent::BUILD_IMAGE_PREFIX)
-          }) {
+          if !value.as_str().is_some_and(check_image_ref) {
             return Err(unsupported("image"));
           }
         }
@@ -663,83 +748,9 @@ fn export(
             ctx.result.warnings.push("保留模板显式端口映射".into());
           }
         }
-        "restart"
-          if value.as_str().is_some_and(|s| {
-            matches!(
-              s,
-              "no" | "always" | "unless-stopped" | "on-failure"
-            ) || s
-              .strip_prefix("on-failure:")
-              .is_some_and(|s| s.parse::<u32>().is_ok())
-          }) => {}
-        "stop_signal"
-          if value.as_str().is_some_and(|s| {
-            wharf_api_types::compose::normalize_stop_signal(s).is_ok()
-          }) => {}
-        "pull_policy"
-          if value.as_str().is_some_and(|s| {
-            matches!(s, "always" | "missing" | "never")
-          }) => {}
-        "hostname" if value.as_str().is_some_and(identifier) => {}
-        "pids_limit" if value.as_i64().is_some() => {}
-        "cap_add" | "group_add"
-          if value.as_sequence().is_some_and(|values| {
-            values.iter().all(|v| {
-              v.as_str().is_some_and(identifier)
-                || v.as_u64().is_some()
-            })
-          }) => {}
-        "ulimits"
-          if value.as_mapping().is_some_and(|limits| {
-            limits.iter().all(|(key, limit)| {
-              key.as_str().is_some_and(identifier)
-                && (limit.as_i64().is_some()
-                  || limit.as_mapping().is_some_and(|pair| {
-                    pair.len() == 2
-                      && ["soft", "hard"].iter().all(|key| {
-                        pair
-                          .get(*key)
-                          .and_then(Value::as_i64)
-                          .is_some()
-                      })
-                  }))
-            })
-          }) => {}
-        "logging"
-          if value.as_mapping().is_some_and(|logging| {
-            logging.len() == 2
-              && logging.get("driver").and_then(Value::as_str)
-                == Some("json-file")
-              && logging
-                .get("options")
-                .and_then(Value::as_mapping)
-                .is_some_and(|options| {
-                  options.len() == 2
-                    && ["max-size", "max-file"].iter().all(|key| {
-                      options
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.parse::<u64>().is_ok())
-                    })
-                })
-          }) => {}
-        "stop_grace_period" | "cpus" | "mem_limit" | "shm_size"
-          if value.as_f64().is_some()
-            || value.as_str().is_some_and(|s| {
-              s.bytes().all(|b| {
-                b.is_ascii_digit() || b".smhbkgtBKMG".contains(&b)
-              })
-            }) => {}
-        "depends_on" | "networks"
-          if value.as_sequence().is_some_and(|items| {
-            items
-              .iter()
-              .all(|item| item.as_str().is_some_and(identifier))
-          }) => {}
-        "init" | "read_only" | "tty" | "stdin_open"
-          if value.as_bool().is_some() => {}
         "extends" => return Err(unsupported("services.extends")),
         "build" => return Err(unsupported("services.build")),
+        other if validate_compose_static_field(other, value) => {}
         _ => return Err(unsupported("services")),
       }
     }

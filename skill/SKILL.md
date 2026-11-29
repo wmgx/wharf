@@ -102,3 +102,4 @@ wharf ops core logs --since 1h --errors --json
 - 资源曲线、日程表（`inspect schedule`）、审计、引用、拓扑和容量疏散查 `wharf commands inspect`（如 `wharf inspect capacity --evacuate s1 --json`）。新建服务选机用 `wharf server recommend --json`。
 - 宿主机程序启停、精细化清理、单镜像点删与全机监听端口表查 `wharf commands server`（如 `server ports`、`server image ls/rm`、`server prune --dry-run`、`server host-unit`；关键系统服务受保护禁止启停）。
 - 全局配置用 `wharf config list` 或 `wharf config get <键>` 核对；`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置；专用模板查 `wharf commands config defaults`。
+- 应用配方查 `wharf commands recipe`：用 `wharf recipe extract <服务> --dry-run --json` 从已跑通服务提炼脱敏蓝图（绝不保存明文密钥或真实域名），`wharf recipe export/import` 读写中立 TOML，`wharf recipe deploy <配方> --server <机器> --name <新服务> --var ... --secret ... --json` 生成标准部署计划。
