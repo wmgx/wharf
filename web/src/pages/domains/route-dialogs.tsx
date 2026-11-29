@@ -1,11 +1,10 @@
 import { useState } from "react";
 import { CodeEditor } from "@/components/code-editor";
-import { Field, Segmented } from "@/components/fields";
+import { Field } from "@/components/fields";
 import { TargetFields, sameTarget, targetError, type Target } from "@/components/target-fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { useStatus } from "@/status";
 
 /** 修改指向：只改详情里的本地状态，由底部“预览改动”统一提交。 */
@@ -121,54 +120,6 @@ export function CaddyDialog({ hostname, value, onSave, onClose }: { hostname: st
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>取消</Button>
           <Button disabled={text === value} onClick={() => { onSave(text); onClose(); }}>确定</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/** 按域名自定义 502/503/504 与 404 错误页 HTML。 */
-export function RouteErrorPageDialog({
-  hostname,
-  page5xx,
-  page404,
-  onSave,
-  onClose,
-}: {
-  hostname: string;
-  page5xx: string;
-  page404: string;
-  onSave: (next5xx: string, next404: string) => void;
-  onClose: () => void;
-}) {
-  const [tab, setTab] = useState<"5xx" | "404">("5xx");
-  const [v5xx, setV5xx] = useState(page5xx);
-  const [v404, setV404] = useState(page404);
-  const changed = v5xx !== page5xx || v404 !== page404;
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-xl" aria-describedby={undefined}>
-        <DialogHeader><DialogTitle className="break-all">{hostname} 的错误页</DialogTitle></DialogHeader>
-        <div className="grid gap-3">
-          <Segmented
-            value={tab}
-            options={[["5xx", "502 / 503 / 504"], ["404", "404 页面"]]}
-            onChange={(v) => setTab(v as "5xx" | "404")}
-          />
-          {tab === "5xx" ? (
-            <Field label="服务不可用错误页 HTML" htmlFor="route-error-5xx" help="留空则继承入口错误页。可写 {err.status_code} 显示状态码。">
-              <Textarea id="route-error-5xx" className="min-h-60 font-mono text-xs" value={v5xx} onChange={(e) => setV5xx(e.target.value)} />
-            </Field>
-          ) : (
-            <Field label="上游 404 错误页 HTML" htmlFor="route-error-404" help="留空则直接返回上游的 404 页面。">
-              <Textarea id="route-error-404" className="min-h-60 font-mono text-xs" value={v404} onChange={(e) => setV404(e.target.value)} />
-            </Field>
-          )}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => { if (tab === "5xx") setV5xx(""); else setV404(""); }}>恢复默认</Button>
-          <Button variant="ghost" onClick={onClose}>取消</Button>
-          <Button disabled={!changed} onClick={() => { onSave(v5xx, v404); onClose(); }}>确定</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

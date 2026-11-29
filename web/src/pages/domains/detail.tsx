@@ -20,23 +20,10 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { sameTarget, targetText, type Target } from "@/components/target-fields";
 import type { AppAccountView, SsoTestResult } from "@/types.gen";
 import { CertProgress } from "./cert-status";
-import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog, RouteErrorPageDialog } from "./route-dialogs";
+import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog } from "./route-dialogs";
 import type { GateKeyView, RouteSpec, RouteView, Status } from "@/types";
-import { Badge } from "@/components/ui/badge";
 
 type PathRoute = NonNullable<RouteSpec["paths"]>[number];
-
-function isReadOnlyMethods(methods?: string[]): boolean {
-  return !!methods && methods.length === 3 && methods.every((m) => m === "GET" || m === "HEAD" || m === "OPTIONS");
-}
-
-function headerRuleCount(headers?: RouteSpec["headers"]): number {
-  if (!headers) return 0;
-  return Object.keys(headers.request_set ?? {}).length
-    + (headers.request_remove?.length ?? 0)
-    + Object.keys(headers.response_set ?? {}).length
-    + (headers.response_remove?.length ?? 0);
-}
 
 function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; status: Status; onClose: () => void; onDirty: (dirty: boolean) => void }) {
   const actions = useActions();
@@ -73,22 +60,13 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
   const [internal, setInternal] = useState(!!route.spec.internal);
   const [coreMeshOnly, setCoreMeshOnly] = useState(!!route.spec.core_mesh_only);
   const [cfOriginOnly, setCfOriginOnly] = useState(!!route.spec.cf_origin_only);
-  const [disabled, setDisabled] = useState(!!route.spec.disabled);
-  const [securityHeaders, setSecurityHeaders] = useState(!!route.spec.security_headers);
-  const [noindex, setNoindex] = useState(!!route.spec.noindex);
-  const savedReadOnly = isReadOnlyMethods(route.spec.allow_methods);
-  const customMethods = !!route.spec.allow_methods?.length && !savedReadOnly;
-  const [readOnly, setReadOnly] = useState(savedReadOnly);
-  const [errorPage, setErrorPage] = useState(route.spec.error_page ?? "");
-  const [errorPage404, setErrorPage404] = useState(route.spec.error_page_404 ?? "");
   const [caddy, setCaddy] = useState(route.spec.caddy ?? "");
-  const [dialog, setDialog] = useState<"target" | "path" | "caddy" | "error-page" | null>(null);
+  const [dialog, setDialog] = useState<"target" | "path" | "caddy" | null>(null);
   const saved = status.gateways.find((g) => g.name === route.gateway);
   const gateway = status.gateways.find((g) => g.name === gw);
   const tunnel = gateway?.spec.kind === "cloudflare_tunnel";
   const choices = status.gateways.filter((g) => g.spec.server !== gateway?.spec.server);
   const backupNow = choices.some((g) => g.name === backup) ? backup : "";
-  const headersCount = headerRuleCount(route.spec.headers);
   // 隧道入口不支持的设置，按改动后的状态算。
   const blockers = [
     (route.spec.sso || route.spec.auth) && "访问保护",
@@ -98,17 +76,6 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
     coreMeshOnly && "控制面页面只在组网内打开",
     cfOriginOnly && "仅允许 Cloudflare 回源",
     forwards.length > 0 && "按路径转发",
-    route.spec.default_path && "默认路径",
-    (route.spec.path_redirects?.length ?? 0) > 0 && "子路径跳转",
-    (route.spec.deny_paths?.length ?? 0) > 0 && "屏蔽路径",
-    headersCount > 0 && "请求或响应头",
-    (route.spec.allow_ips?.length ?? 0) > 0 && "来源 IP 白名单",
-    (route.spec.internal_paths?.length ?? 0) > 0 && "内网限定路径",
-    (readOnly || customMethods) && "方法限制",
-    (route.spec.allow_referers?.length ?? 0) > 0 && "防盗链",
-    securityHeaders && "安全响应头",
-    noindex && "禁止收录",
-    (errorPage.trim() || errorPage404.trim()) && "自定义错误页",
     caddy.trim() && "Caddy 配置",
     isRedirect && "跳转",
   ].filter(Boolean) as string[];
@@ -123,15 +90,10 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
     ["只在内网访问", internal !== !!route.spec.internal],
     ["控制面页面只在组网内打开", coreMeshOnly !== !!route.spec.core_mesh_only],
     ["仅允许 Cloudflare 回源", cfOriginOnly !== !!route.spec.cf_origin_only],
-    ["临时停用", disabled !== !!route.spec.disabled],
     ["走法", link !== route.spec.link],
     ["备用入口", backupNow !== (route.spec.backup_gateway ?? "")],
     ["限速", rate !== (route.spec.rate_limit ?? null)],
     ["拦截常见扫描", block !== !!route.spec.block_scanners],
-    ["安全响应头", securityHeaders !== !!route.spec.security_headers],
-    ["禁止收录", noindex !== !!route.spec.noindex],
-    ["只读模式", !customMethods && readOnly !== savedReadOnly],
-    ["错误页", errorPage !== (route.spec.error_page ?? "") || errorPage404 !== (route.spec.error_page_404 ?? "")],
     ["Caddy 配置", caddy !== (route.spec.caddy ?? "")],
   ];
   const changedList = diff.filter(([, v]) => v).map(([k]) => k);
@@ -145,31 +107,13 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
     internal: internal || undefined,
     core_mesh_only: coreMeshOnly || undefined,
     cf_origin_only: cfOriginOnly || undefined,
-    disabled: disabled || undefined,
     link,
     backup_gateway: backupNow || undefined,
     rate_limit: rate ?? undefined,
     block_scanners: block || undefined,
-    security_headers: securityHeaders || undefined,
-    noindex: noindex || undefined,
-    allow_methods: customMethods ? route.spec.allow_methods : readOnly ? ["GET", "HEAD", "OPTIONS"] : undefined,
-    error_page: errorPage.trim() ? errorPage : undefined,
-    error_page_404: errorPage404.trim() ? errorPage404 : undefined,
     caddy: caddy.trim() ? caddy : undefined,
   });
   const pathText = (f: PathRoute) => f.service ? (f.port ? `${f.service}:${f.port}` : f.service) : f.upstream;
-  const extraRules: [string, React.ReactNode][] = [
-    ["跳转状态码", isRedirect && route.spec.redirect_status != null && <span className="font-mono text-xs">{route.spec.redirect_status}</span>],
-    ["默认路径", !!route.spec.default_path && <span className="break-all font-mono text-xs">{route.spec.default_path}</span>],
-    ["子路径跳转", !!route.spec.path_redirects?.length && <span className="break-all font-mono text-xs">{route.spec.path_redirects.map((r) => `${r.from} → ${r.to}${r.status ? ` (${r.status})` : ""}`).join("、")}</span>],
-    ["请求/响应头", headersCount > 0 && <span>{headersCount} 条改写规则</span>],
-    ["允许来源 IP", !!route.spec.allow_ips?.length && <span className="break-all font-mono text-xs">{route.spec.allow_ips.join("、")}</span>],
-    ["仅限内网路径", !!route.spec.internal_paths?.length && <span className="break-all font-mono text-xs">{route.spec.internal_paths.join("、")}</span>],
-    ["屏蔽路径", !!route.spec.deny_paths?.length && <span className="break-all font-mono text-xs">{route.spec.deny_paths.join("、")}（{route.spec.deny_status ?? 404}）</span>],
-    ["允许方法", customMethods && <span className="font-mono text-xs">{route.spec.allow_methods!.join("、")}</span>],
-    ["防盗链白名单", !!route.spec.allow_referers?.length && <span className="break-all font-mono text-xs">{route.spec.allow_referers.join("、")}</span>],
-  ];
-  const hasExtraRules = extraRules.some(([, v]) => Boolean(v));
   return <>
     <SheetHeader className="border-b">
       <SheetTitle className="font-mono">
@@ -226,8 +170,6 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
               <span className="shrink-0 font-mono text-xs">{f.path}</span>
               <span className="text-muted-foreground">→</span>
               <span className="min-w-0 flex-1 break-all font-mono text-xs">{pathText(f)}</span>
-              {f.strip_prefix && <Badge variant="secondary">剥前缀</Badge>}
-              {f.rewrite && <Badge variant="secondary" className="font-mono">{f.rewrite}</Badge>}
               <Button variant="outline" size="xs" onClick={() => setForwards(forwards.filter((v) => v.path !== f.path))}>移除</Button>
             </Row>)}
           </Rows> : <p className="text-sm text-muted-foreground">所有路径都转给{target.kind === "service" ? "这个服务" : "这个地址"}</p>}
@@ -251,10 +193,6 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
         <label className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}>
           <Checkbox checked={cfOriginOnly} disabled={tunnel && !cfOriginOnly} onCheckedChange={(v) => setCfOriginOnly(v === true)} />仅允许 Cloudflare 回源
         </label>
-        {(!route.core || disabled) && <label className="flex items-center gap-2 text-sm">
-          <Checkbox checked={disabled} onCheckedChange={(v) => setDisabled(v === true)} />临时停用
-          <span className="text-xs text-muted-foreground">返回 503 停用页，保留配置、证书和 DNS</span>
-        </label>}
         {target.kind === "service" && !isRedirect && !tunnel && <label className="flex items-center gap-2 text-sm">
           <Checkbox checked={link === "tunnel"} onCheckedChange={(v) => setLink(v === true ? "tunnel" : undefined)} />总是走反向隧道</label>}
         {(choices.length > 0 || route.spec.backup_gateway) && <Field label="备用入口" htmlFor="backup-gateway" help="入口所在的机器离线 5 分钟后，DNS 自动切到备用入口，恢复 5 分钟后切回。">
@@ -293,7 +231,7 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
       </Panel>
       <SectionTitle>防护</SectionTitle>
       <Panel className="grid gap-3 p-4 text-sm">
-        {!isRedirect && (tunnel ? <span className="text-muted-foreground">隧道入口不支持限速、拦截扫描和响应头规则</span> : <>
+        {!isRedirect && (tunnel ? <span className="text-muted-foreground">隧道入口不支持限速和拦截扫描</span> : <>
           <label className="flex flex-wrap items-center gap-2">
             <Checkbox checked={rate !== null} onCheckedChange={(v) => setRate(v === true ? 600 : null)} />限速
             {rate !== null && <><Input aria-label="限速次数" className="w-24" type="number" min={10} max={100000} value={rate} onChange={(e) => setRate(Number(e.target.value))} /><span>次/分钟/IP</span></>}
@@ -301,30 +239,8 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
           <label className="flex items-center gap-2">
             <Checkbox checked={block} onCheckedChange={(v) => setBlock(v === true)} />拦截常见扫描
           </label>
-          <label className="flex items-center gap-2">
-            <Checkbox checked={securityHeaders} onCheckedChange={(v) => setSecurityHeaders(v === true)} />常用安全响应头
-          </label>
-          <label className="flex items-center gap-2">
-            <Checkbox checked={noindex} onCheckedChange={(v) => setNoindex(v === true)} />禁止搜索引擎收录
-          </label>
-          {!customMethods && <label className="flex items-center gap-2">
-            <Checkbox checked={readOnly} onCheckedChange={(v) => setReadOnly(v === true)} />只读模式（仅允许 GET、HEAD、OPTIONS）
-          </label>}
         </>)}
-        {hasExtraRules && <div className={!isRedirect && !tunnel ? "border-t pt-3" : ""}>
-          <Facts items={extraRules} />
-        </div>}
       </Panel>
-      {!isRedirect && <>
-        <SectionTitle action={!tunnel && <Button variant="outline" size="xs" onClick={() => setDialog("error-page")}>{errorPage.trim() || errorPage404.trim() ? "编辑" : "自定义"}</Button>}>错误页</SectionTitle>
-        {tunnel ? <p className="text-sm text-muted-foreground">隧道入口不支持自定义错误页</p>
-          : <Panel className="p-4">
-            <Facts items={[
-              ["502 / 503 / 504", errorPage.trim() ? "自定义" : "继承入口"],
-              ["404", errorPage404.trim() ? "自定义" : "上游默认"],
-            ]} />
-          </Panel>}
-      </>}
       {!isRedirect && <>
         <SectionTitle action={!tunnel && <Button variant="outline" size="xs" onClick={() => setDialog("caddy")}>{caddy.trim() ? "编辑" : "添加"}</Button>}>Caddy 配置</SectionTitle>
         {tunnel ? <p className="text-sm text-muted-foreground">隧道入口不支持 Caddy 配置</p>
@@ -350,7 +266,6 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
       : <EditTargetDialog hostname={route.spec.hostname} target={target} onSave={setTarget} onClose={() => setDialog(null)} />)}
     {dialog === "path" && <AddPathDialog taken={forwards.map((f) => f.path)} onAdd={(path, t) => setForwards([...forwards, t.kind === "service" ? { path, service: t.service, port: t.port } : { path, upstream: t.upstream.trim() }])} onClose={() => setDialog(null)} />}
     {dialog === "caddy" && <CaddyDialog hostname={route.spec.hostname} value={caddy} onSave={setCaddy} onClose={() => setDialog(null)} />}
-    {dialog === "error-page" && <RouteErrorPageDialog hostname={route.spec.hostname} page5xx={errorPage} page404={errorPage404} onSave={(v5, v4) => { setErrorPage(v5); setErrorPage404(v4); }} onClose={() => setDialog(null)} />}
     <Dialog open={testOpen} onOpenChange={setTestOpen}>
       <DialogContent aria-describedby={undefined} className="max-h-[85vh] overflow-auto">
         <DialogHeader><DialogTitle>代登录测试</DialogTitle></DialogHeader>

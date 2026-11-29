@@ -52,8 +52,6 @@ export const serviceOps: Op<ServiceView>[] = [
 export const routeOps: Op<RouteView>[] = [
   { id: "open", label: "打开", icon: ArrowUpRightIcon, group: "more", run: (r) => window.open(r.url, "_blank", "noreferrer") },
   { id: "protection", label: "访问保护", icon: LockIcon, group: "more", run: (r, c) => c.nav(`/domains?protection=${encodeURIComponent(r.spec.hostname)}`) },
-  { id: "disable", label: "停用", icon: SquareIcon, group: "more", show: (r) => !r.spec.disabled && !r.core, run: (r, c) => c.actions.plan({ title: `停用 ${r.spec.hostname}`, changes: [{ op: "upsert_route", spec: { ...r.spec, disabled: true } }] }) },
-  { id: "enable", label: "启用", icon: PlayIcon, group: "more", show: (r) => !!r.spec.disabled, run: (r, c) => c.actions.plan({ title: `启用 ${r.spec.hostname}`, changes: [{ op: "upsert_route", spec: { ...r.spec, disabled: undefined } }] }) },
   { id: "remove", label: "移除域名", icon: Trash2Icon, group: "danger", run: (r, c) => c.actions.removeRoute(r.spec.hostname) },
 ];
 

@@ -237,26 +237,9 @@ export interface RouteSpec {
     service?: string;
     port?: string;
     upstream?: string;
-    strip_prefix?: boolean;
-    rewrite?: string;
   }[];
   /** 自定义 Caddy 配置，原样插进网关里这个域名的站点块。 */
   caddy?: string;
-  redirect_status?: number;
-  default_path?: string;
-  path_redirects?: Gen.PathRedirect[];
-  deny_paths?: string[];
-  deny_status?: number;
-  headers?: Gen.RouteHeadersSpec;
-  allow_ips?: string[];
-  internal_paths?: string[];
-  allow_methods?: string[];
-  allow_referers?: string[];
-  security_headers?: boolean;
-  noindex?: boolean;
-  error_page?: string;
-  error_page_404?: string;
-  disabled?: boolean;
 }
 
 export interface RouteView {
