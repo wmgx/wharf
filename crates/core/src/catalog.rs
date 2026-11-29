@@ -218,10 +218,19 @@ pub async fn search(
     );
   }
   let snap = snapshot::load_inner(&s.db).await?;
-  let tasks = s.db.call(|c| crate::tasks::load_rows(c)).await?;
-  Ok(Json(search_snapshot(
+  let (tasks, global_note) = s
+    .db
+    .call(|c| {
+      Ok((
+        crate::tasks::load_rows(c)?,
+        crate::notes::load_global_note(c)?.0,
+      ))
+    })
+    .await?;
+  Ok(Json(search_snapshot_with_global(
     &snap,
     &tasks,
+    global_note.as_deref(),
     auth.services.as_ref(),
     &q,
   )))
@@ -741,9 +750,20 @@ fn env_reference(text: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn search_snapshot(
   snap: &Snapshot,
   tasks: &Tasks,
+  scope: Option<&BTreeSet<String>>,
+  q: &SearchQuery,
+) -> SearchResponse {
+  search_snapshot_with_global(snap, tasks, None, scope, q)
+}
+
+fn search_snapshot_with_global(
+  snap: &Snapshot,
+  tasks: &Tasks,
+  global_note: Option<&str>,
   scope: Option<&BTreeSet<String>>,
   q: &SearchQuery,
 ) -> SearchResponse {
@@ -897,6 +917,9 @@ fn search_snapshot(
         "url",
         &crate::redact::redact_command(&row.spec.url),
       );
+    }
+    if let Some(note) = global_note {
+      add("note", "global", "note", note);
     }
   }
   SearchResponse { total, hits }
@@ -1154,6 +1177,32 @@ mod tests {
     assert_eq!(search("REDIS").hits[0].field, "env.REDIS_HOST");
     assert_eq!(search("fixture-private-999").total, 0);
     assert_eq!(search("fixture-cipher").total, 0);
+  }
+
+  #[test]
+  fn search_includes_global_note_and_skips_sealed() {
+    let snap = seeded();
+    let note = Some("s1 出口慢\nwharf-enc:v1:SECRET_XYZ");
+    let query = |q: &str, scope: Option<&BTreeSet<String>>| {
+      search_snapshot_with_global(
+        &snap,
+        &vec![],
+        note,
+        scope,
+        &SearchQuery {
+          q: q.into(),
+          kind: None,
+          limit: None,
+        },
+      )
+    };
+    let hit = query("出口慢", None);
+    assert_eq!(hit.total, 1);
+    assert_eq!(hit.hits[0].kind, "note");
+    assert_eq!(hit.hits[0].name, "global");
+    assert_eq!(query("SECRET_XYZ", None).total, 0);
+    let scoped: BTreeSet<String> = ["api".into()].into();
+    assert_eq!(query("出口慢", Some(&scoped)).total, 0);
   }
 }
 

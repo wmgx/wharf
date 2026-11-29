@@ -316,6 +316,18 @@ pub fn plan_with(p: &Plan, next_step: bool) {
       }
     }
   }
+  if !p.notes.is_empty() {
+    println!("相关备注：");
+    for entry in &p.notes {
+      let mut lines = entry.note.lines();
+      if let Some(first) = lines.next() {
+        println!("  {}：{first}", entry.address);
+        for line in lines {
+          println!("    {line}");
+        }
+      }
+    }
+  }
   for w in &p.warnings {
     println!("提醒：{w}");
   }

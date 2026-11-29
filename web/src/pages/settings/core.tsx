@@ -7,10 +7,13 @@ import { checkUpdate, type VersionView } from "@/components/upgrade";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useStatus } from "@/status";
+import type { GlobalNoteView } from "@/types";
 import { CoreBackup } from "../core-backup";
+import { ResourceNote } from "../service/note";
 
 export function Core() {
   const { data: version, refresh } = usePoll<VersionView>("/api/version", 600000);
+  const { data: globalNote } = usePoll<GlobalNoteView>("/api/note", 60000);
   const { status } = useStatus();
   const actions = useActions();
   const outdated = (status?.servers ?? []).filter((s) => s.agent_outdated);
@@ -32,5 +35,9 @@ export function Core() {
       </p>}
     </Panel>
     <CoreBackup />
+    <SectionTitle>全局备忘</SectionTitle>
+    <Panel className="p-4">
+      <ResourceNote path="/api/note" value={globalNote?.note ?? undefined} />
+    </Panel>
   </>;
 }

@@ -12,6 +12,7 @@ mod alert;
 mod audit;
 mod backup_extract;
 mod bookmark;
+mod brief;
 mod bundle;
 mod catalog;
 mod client;
@@ -216,6 +217,10 @@ pub enum Command {
     #[arg(long)]
     brief: bool,
   },
+  /// 开局摘要：一次返回控制面状态、服务器、需关注服务、待处理事项、最近执行和全局备忘。
+  Brief(brief::BriefArgs),
+  /// 查看或修改集群级全局备忘（不传正文时查看；加 --append 追加，加 --file - 从标准输入读取）。
+  Note(note::GlobalNoteArgs),
   /// 全局资源或镜像排行。server usage 看单台用量均值，server disk 看目录和卷，server host 看整机概况。
   Top(top::TopArgs),
   /// 周期指标和告警摘要报告（默认对比近 7 天与上一个 7 天）。

@@ -2356,6 +2356,10 @@ export interface Plan {
    * 生成计划时写的备注。
    */
   note?: string | null;
+  /**
+   * 本次计划涉及资源的公开备注（自动带出，不含页面加密内容）。
+   */
+  notes?: PlanNote[];
   plan_id: string;
   service_action?: PlannedServiceAction | null;
   status: PlanStatus;
@@ -2395,6 +2399,11 @@ export interface PlanItem {
   layer: Layer;
   reason: string;
   stopping_service?: boolean;
+}
+
+export interface PlanNote {
+  address: string;
+  note: string;
 }
 
 export type PlanStatus = "pending" | "applied" | "expired";

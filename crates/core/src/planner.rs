@@ -1581,6 +1581,16 @@ fn finish_plan(
       ));
     }
   }
+  let (notes, omitted_notes) = crate::brief::collect_plan_notes(
+    snap, desired, &b.items, &b.steps,
+  );
+  if omitted_notes > 0 {
+    b.warnings.push(format!(
+      "本次计划涉及资源共有 {} 条备注，仅展示前 {} 条",
+      notes.len() + omitted_notes,
+      notes.len(),
+    ));
+  }
   let now = Utc::now();
   let plan = Plan {
     plan_id,
@@ -1603,6 +1613,7 @@ fn finish_plan(
       .map(str::trim)
       .filter(|n| !n.is_empty())
       .map(|n| n.chars().take(500).collect()),
+    notes,
   };
   Planned {
     plan,
@@ -1676,6 +1687,7 @@ pub fn compact_plan(plan: &mut Plan) {
       item.after = None;
     }
   }
+  crate::brief::compact_plan_notes(&mut plan.notes);
 }
 
 fn to_json<T: Serialize>(v: &T) -> Value {

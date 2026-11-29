@@ -436,6 +436,7 @@ export interface Plan {
   plan_id: string;
   expires_at: string;
   items: PlanItem[];
+  notes?: Gen.PlanNote[];
   warnings?: string[];
   needs_host?: string[];
   needs_confirm?: string[];
@@ -833,3 +834,9 @@ export type TimelineItem = Gen.TimelineItem;
 export type Timeline = Gen.Timeline;
 export type GateKeyView = Gen.GateKeyView;
 export type GateKeyRequest = Gen.GateKeyRequest;
+
+export interface GlobalNoteView {
+  note?: string | null;
+  has_sealed_note?: boolean;
+  updated_at?: string | null;
+}

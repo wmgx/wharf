@@ -463,6 +463,17 @@ pub struct Plan {
   /// 生成计划时写的备注。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub note: Option<String>,
+  /// 本次计划涉及资源的公开备注（自动带出，不含页面加密内容）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub notes: Vec<PlanNote>,
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct PlanNote {
+  pub address: String,
+  pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

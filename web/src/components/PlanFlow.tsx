@@ -264,6 +264,19 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
           </div>
         </div>
       )}
+      {(plan.notes?.length ?? 0) > 0 && (
+        <Notice kind="info">
+          <div className="mb-1.5 font-medium">相关备注</div>
+          <div className="grid gap-1.5">
+            {plan.notes!.map((entry) => (
+              <div key={entry.address} className="min-w-0">
+                <div className="font-mono text-xs text-muted-foreground">{entry.address}</div>
+                <div className="break-words whitespace-pre-wrap">{entry.note}</div>
+              </div>
+            ))}
+          </div>
+        </Notice>
+      )}
       <Warnings plan={plan} />
     </div>
   );

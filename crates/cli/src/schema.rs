@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
-use wharf_api_types::{ApiError, backup, plan, spec, view};
+use wharf_api_types::{
+  ApiError, backup, knowledge, plan, spec, view,
+};
 
 use crate::{client::CliResult, commands::out, print};
 
@@ -17,10 +19,13 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("route", schema_for!(spec::RouteSpec)),
     ("change", schema_for!(spec::Change)),
     ("plan", schema_for!(plan::Plan)),
+    ("plan_note", schema_for!(plan::PlanNote)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
     ("run", schema_for!(plan::Run)),
     ("status", schema_for!(view::Status)),
+    ("brief", schema_for!(knowledge::BriefView)),
+    ("global_note", schema_for!(knowledge::GlobalNoteView)),
     ("file_entry", schema_for!(wharf_api_types::agent::FileEntry)),
     (
       "file_tail",
@@ -425,6 +430,15 @@ mod tests {
         assert!(all.contains_key(schema));
       }
     }
+    assert!(all.contains_key("brief"));
+    assert!(all.contains_key("global_note"));
+    assert!(all.contains_key("plan_note"));
+    let plan_schema = serde_json::to_value(&all["plan"]).unwrap();
+    assert!(
+      super::paths(&plan_schema)
+        .iter()
+        .any(|row| row["path"] == "notes[].address")
+    );
   }
 
   #[test]

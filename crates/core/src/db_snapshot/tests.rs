@@ -51,6 +51,7 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     needs_confirm,
     suggest: vec![],
     note: None,
+    notes: vec![],
   }
 }
 

@@ -5770,6 +5770,7 @@ mod tests {
       needs_confirm: vec![],
       suggest: vec![],
       note: None,
+      notes: vec![],
     };
     assert_eq!(
       crate::host_access::require_plan_host(
