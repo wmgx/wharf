@@ -389,6 +389,7 @@ impl Snapshot {
       ),
       reach: self.reach.clone(),
       cloudflare_ips: crate::cloudflare_ips::cached_cidrs(),
+      ip_acl: crate::ip_acl::cached_snapshot(),
       tailnet_ips: self
         .secrets
         .get(crate::tailscale::OAUTH_SECRET)
@@ -845,6 +846,8 @@ impl GatewayRender {
       .map(|s| {
         let service = if s.disabled {
           "http_status:503".into()
+        } else if s.offline {
+          "http_status:410".into()
         } else {
           format!("http://{}", s.upstream)
         };
@@ -955,6 +958,18 @@ pub fn gateway_render_with_fill(
       host,
       &route.spec,
     )?;
+    let site_dns = if let Some(suffix) = host.strip_prefix("*.") {
+      (gateway.spec.tls == GatewayTls::Auto)
+        .then(|| suffix.to_string())
+    } else {
+      (route.spec.internal
+        && gateway.spec.tls == GatewayTls::Auto
+        && !host.split_once('.').is_some_and(|(_, zone)| {
+          gateway.spec.wildcard.iter().any(|z| z == zone)
+        }))
+      .then(|| host.clone())
+    };
+    let banned_ips = net.ip_acl.banned_for_route(name, host);
     if route.spec.disabled {
       if crate::gate::is_core_host(world, net, host) {
         return Err(
@@ -968,6 +983,7 @@ pub fn gateway_render_with_fill(
         protection,
         hostname: host.clone(),
         disabled: true,
+        banned_ips,
         internal: route.spec.internal,
         internal_ranges: if route.spec.internal {
           crate::source_trust::internal_route_ranges(
@@ -977,12 +993,40 @@ pub fn gateway_render_with_fill(
         } else {
           vec![]
         },
-        dns: (route.spec.internal
-          && gateway.spec.tls == GatewayTls::Auto
-          && !host.split_once('.').is_some_and(|(_, zone)| {
-            gateway.spec.wildcard.iter().any(|z| z == zone)
-          }))
-        .then(|| host.clone()),
+        dns: site_dns,
+        ..Default::default()
+      });
+      continue;
+    }
+    if route.spec.offline {
+      if crate::gate::is_core_host(world, net, host) {
+        return Err(
+          ApiError::invalid("控制面自己的域名不能设为已下线")
+            .with_hint(
+              "如需替换控制面入口，请先准备备用入口后再删除路由",
+            ),
+        );
+      }
+      sites.push(render::Site {
+        protection,
+        hostname: host.clone(),
+        offline: true,
+        offline_page: route
+          .spec
+          .offline_page
+          .clone()
+          .filter(|p| !p.trim().is_empty()),
+        banned_ips,
+        internal: route.spec.internal,
+        internal_ranges: if route.spec.internal {
+          crate::source_trust::internal_route_ranges(
+            net,
+            &gateway.spec.server,
+          )
+        } else {
+          vec![]
+        },
+        dns: site_dns,
         ..Default::default()
       });
       continue;
@@ -996,6 +1040,8 @@ pub fn gateway_render_with_fill(
         paths: Vec::new(),
         redirect: Some(target.clone()),
         redirect_status: route.spec.redirect_status,
+        banned_ips,
+        dns: site_dns,
         ..Default::default()
       });
       continue;
@@ -1164,8 +1210,20 @@ pub fn gateway_render_with_fill(
     } else {
       None
     };
-    let need_internal_ranges =
-      route.spec.internal || !route.spec.internal_paths.is_empty();
+    let need_internal_ranges = route.spec.internal
+      || !route.spec.internal_paths.is_empty()
+      || route.spec.mask_5xx;
+    let allow_ips_configured = !route.spec.allow_ips.is_empty();
+    let allow_ips = if allow_ips_configured {
+      let leases = net.ip_acl.leases_for_route(host);
+      crate::ip_acl::resolve_allow_ips(
+        &route.spec.allow_ips,
+        &net.public_ip,
+        &leases,
+      )
+    } else {
+      vec![]
+    };
     sites.push(render::Site {
       protection,
       gate,
@@ -1180,12 +1238,7 @@ pub fn gateway_render_with_fill(
         vec![]
       },
       expires_at: route.spec.expires_at,
-      dns: (route.spec.internal
-        && gateway.spec.tls == GatewayTls::Auto
-        && !host.split_once('.').is_some_and(|(_, zone)| {
-          gateway.spec.wildcard.iter().any(|z| z == zone)
-        }))
-      .then(|| host.clone()),
+      dns: site_dns,
       rate_limit: route.spec.rate_limit,
       block_scanners: route.spec.block_scanners,
       custom: route
@@ -1200,7 +1253,9 @@ pub fn gateway_render_with_fill(
       deny_paths: route.spec.deny_paths.clone(),
       deny_status: route.spec.deny_status,
       headers: route.spec.headers.clone(),
-      allow_ips: route.spec.allow_ips.clone(),
+      allow_ips,
+      allow_ips_configured,
+      banned_ips,
       internal_paths: route.spec.internal_paths.clone(),
       allow_methods: route.spec.allow_methods.clone(),
       allow_referers: route.spec.allow_referers.clone(),
@@ -1217,6 +1272,21 @@ pub fn gateway_render_with_fill(
         .clone()
         .filter(|p| !p.trim().is_empty()),
       disabled: false,
+      offline: false,
+      offline_page: None,
+      upstream_protocol: route.spec.upstream_protocol,
+      upstream_tls_insecure: route.spec.upstream_tls_insecure,
+      upstream_backups: route.spec.upstream_backups.clone(),
+      upstream_retry: route.spec.upstream_retry.clone(),
+      max_in_flight: route.spec.max_in_flight,
+      profile: route.spec.profile,
+      max_body_mb: route.spec.max_body_mb,
+      upstream_timeout_secs: route.spec.upstream_timeout_secs,
+      compress: route.spec.compress,
+      cache_static: route.spec.cache_static,
+      mask_5xx: route.spec.mask_5xx,
+      well_known: route.spec.well_known.clone(),
+      cors: route.spec.cors.clone(),
       paths,
       auth: route
         .spec
@@ -1236,9 +1306,10 @@ pub fn gateway_render_with_fill(
   let mut needs_acme_dns = false;
   let needs_link_cert = gateway.spec.kind == GatewayKind::Caddy
     && crate::link::caddy_site(world, net, name, &gateway.spec)?;
-  let mut forwards = Vec::new();
+  let mut forwards: Vec<render::Layer4Render> = Vec::new();
   let (compose, config) = match gateway.spec.kind {
     GatewayKind::Caddy => {
+      let gw_bans = net.ip_acl.banned_for_gateway(name);
       for f in &gateway.spec.layer4 {
         let upstream = if let Some(up) = &f.upstream {
           up.clone()
@@ -1280,13 +1351,36 @@ pub fn gateway_render_with_fill(
             f.listen
           )));
         };
-        forwards.push((f.udp, f.listen, upstream));
+        let allow_ips_configured = !f.allow_ips.is_empty();
+        let allow_ips = if allow_ips_configured {
+          let leases =
+            net.ip_acl.leases_for_layer4(name, f.udp, f.listen);
+          crate::ip_acl::resolve_allow_ips(
+            &f.allow_ips,
+            &net.public_ip,
+            &leases,
+          )
+        } else {
+          vec![]
+        };
+        forwards.push(render::Layer4Render {
+          udp: f.udp,
+          listen: f.listen,
+          upstream,
+          allow_ips_configured,
+          allow_ips,
+          banned_ips: gw_bans.clone(),
+        });
       }
-      forwards.sort_by_key(|(udp, listen, _)| (*udp, *listen));
+      forwards.sort_by_key(|f| (f.udp, f.listen));
       let mut caddy_sites = sites.clone();
       for zone in &gateway.spec.wildcard {
+        let host = format!("*.{zone}");
+        if caddy_sites.iter().any(|s| s.hostname == host) {
+          continue;
+        }
         caddy_sites.push(render::Site {
-          hostname: format!("*.{zone}"),
+          hostname: host,
           wildcard: true,
           dns: (gateway.spec.tls == GatewayTls::Auto)
             .then(|| zone.clone()),
@@ -1296,7 +1390,7 @@ pub fn gateway_render_with_fill(
       needs_acme_dns = caddy_sites.iter().any(|s| s.dns.is_some());
       (
         render::gateway_compose(name, &gateway.spec),
-        render::caddyfile_with_fill(
+        render::caddyfile_with_layer4(
           name,
           &gateway.spec,
           &caddy_sites,
@@ -1322,6 +1416,8 @@ pub fn gateway_render_with_fill(
         .map(|s| {
           let service = if s.disabled {
             "http_status:503".into()
+          } else if s.offline {
+            "http_status:410".into()
           } else {
             format!("http://{}", s.upstream)
           };

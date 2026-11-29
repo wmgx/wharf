@@ -1,4 +1,11 @@
-use wharf_api_types::{ApiError, spec::GatewaySpec};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use wharf_api_types::{
+  ApiError,
+  agent::{AgentOp, GatewayApply, ProjectUp, ProjectUpResult},
+  spec::GatewaySpec,
+};
 
 use crate::{
   db,
@@ -6,7 +13,7 @@ use crate::{
   render::{self, Net},
   snapshot::{self, GatewayRender},
   state::AppState,
-  world::World,
+  world::{World, gateway_project},
 };
 
 pub(super) async fn caddyfile_for_apply(
@@ -61,6 +68,126 @@ pub(super) async fn caddyfile_for_apply(
         .config;
   }
   Ok(rendered)
+}
+
+/// 仅供运行时热重载（如动态 IP 规则/封禁生效）调用：只读已有证书与密钥，不写 run_changes。
+pub(crate) async fn reload_caddy_gateway(
+  state: &AppState,
+  world: &World,
+  net: &Net,
+  gateway: &str,
+) -> Result<(), ApiError> {
+  let gw = world.gateways.get(gateway).ok_or_else(|| {
+    ApiError::not_found(format!("网关 {gateway} 不存在"))
+  })?;
+  let server = &gw.spec.server;
+  let mut rendered = snapshot::gateway_render(world, net, gateway)?;
+  if rendered.needs_link_cert {
+    let gw_name = gateway.to_string();
+    let pair = state
+      .db
+      .call_credentials(move |c, key| {
+        let cert = key
+          .secret(c, &format!("{}{gw_name}", crate::link::CERT_PREFIX))?;
+        let priv_key = key
+          .secret(c, &format!("{}{gw_name}", crate::link::KEY_PREFIX))?;
+        Ok(cert.zip(priv_key).map(|(cert, key)| {
+          crate::link_cert::CertPair { cert, key }
+        }))
+      })
+      .await?
+      .ok_or_else(|| {
+        ApiError::invalid(format!(
+          "入口 {gateway} 尚未初始化隧道证书，请先运行一次 wharf apply"
+        ))
+      })?;
+    fill_link_certificate(&mut rendered, pair);
+  }
+  let acme = if rendered.needs_acme_dns {
+    let url = net.acme_dns_url.as_deref().ok_or_else(|| {
+      ApiError::invalid(format!(
+        "控制面没有对外地址，入口 {gateway} 无法填充 DNS 验证配置"
+      ))
+    })?;
+    let secret_name = crate::acme_dns::secret_name(gateway);
+    let key = state
+      .db
+      .call_credentials(move |c, key| key.secret(c, &secret_name))
+      .await?
+      .ok_or_else(|| {
+        ApiError::invalid(format!(
+          "入口 {gateway} 尚未初始化 DNS 验证凭据，请先运行一次 wharf apply"
+        ))
+      })?;
+    crate::caddy_validate::validate_acme_dns_fill(&key, url)?;
+    Some((key, url.to_string()))
+  } else {
+    None
+  };
+  let revocation_key =
+    if rendered.sites.iter().any(|site| site.gate.is_some()) {
+      Some(revocations::config_key(&state.db).await?)
+    } else {
+      None
+    };
+  if acme.is_some() || revocation_key.is_some() {
+    let fill = render::CaddyFill {
+      acme_dns_url: None,
+      acme_dns: acme
+        .as_ref()
+        .map(|(key, url)| render::AcmeDnsFill { key, url }),
+      gate_revocation_key: revocation_key.as_deref(),
+    };
+    rendered.config =
+      snapshot::gateway_render_with_fill(world, net, gateway, fill)?
+        .config;
+  }
+  let result: ProjectUpResult = state
+    .hub
+    .call(
+      server,
+      AgentOp::GatewayApply(GatewayApply {
+        up: ProjectUp {
+          image_pull_mode: None,
+          local_images: Default::default(),
+          project: gateway_project(gateway),
+          compose: rendered.compose,
+          hash: rendered.compose_hash,
+          pull: snapshot::pull_policy(&world.servers[server]),
+          pull_missing_only: false,
+          retire: None,
+          rollback: false,
+          pins: Default::default(),
+          expected_images: Default::default(),
+          no_start: false,
+          trial: None,
+          start_timeout_secs: None,
+          readiness: None,
+          init: None,
+          networks: Default::default(),
+          project_env: None,
+          host_binds: Vec::new(),
+          volume_owners: Default::default(),
+          project_files: Vec::new(),
+          workload_egress: false,
+          refresh_files_from: None,
+        },
+        caddyfile: rendered.config,
+        caddyfile_hash: rendered.config_hash,
+        extra_files: rendered.extra_files,
+        image: render::gateway_image(&gw.spec),
+      }),
+      Duration::from_secs(90),
+      None,
+      &CancellationToken::new(),
+    )
+    .await?;
+  super::ensure_running(
+    &result,
+    &format!("网关 {gateway}"),
+    &format!("wharf gateway logs {gateway}"),
+    &[],
+  )
 }
 
 async fn ensure_link_certificate(

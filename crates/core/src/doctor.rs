@@ -649,12 +649,23 @@ impl RouteChecks<'_> {
     let stopped = crate::rules::lifecycle::stopped_route(world, spec);
     let stop_reason = if spec.disabled {
       "域名已临时停用"
+    } else if spec.offline {
+      "服务已下线"
     } else {
       "服务已停用"
     };
+    let probe_host_owned = host
+      .strip_prefix("*.")
+      .map(|suffix| format!("wharf-probe.{suffix}"));
+    let probe_host = probe_host_owned.as_deref().unwrap_or(host);
+    let probe_base_url = if probe_host != host {
+      view.url.replacen(host, probe_host, 1)
+    } else {
+      view.url.clone()
+    };
     let probe_url = probe_path.map(|p| {
       let path = p.path.trim_end_matches('*');
-      format!("{}{path}", view.url.trim_end_matches('/'))
+      format!("{}{path}", probe_base_url.trim_end_matches('/'))
     });
     let (dns, (mut https, cert_expires, bad_gateway)) = if stopped {
       (
@@ -681,7 +692,7 @@ impl RouteChecks<'_> {
       tokio::join!(
         dns(
           self.clients,
-          host,
+          probe_host,
           use_egress,
           expected,
           spec.cf_origin_only,
@@ -689,8 +700,8 @@ impl RouteChecks<'_> {
           false
         ),
         self.route_https(
-          host,
-          probe_url.as_deref().unwrap_or(&view.url),
+          probe_host,
+          probe_url.as_deref().unwrap_or(&probe_base_url),
           spec,
           gateway_spec,
           service

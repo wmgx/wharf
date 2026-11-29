@@ -22,8 +22,9 @@ use wharf_api_types::{
   agent::{BUILD_IMAGE_PREFIX, TRIAL_PROJECT_PREFIX},
   spec::{
     BuildSource, GatewayKind, GatewaySpec, GatewayTls, LoginTakeover,
-    PathRedirect, PortSpec, PrivateAddr, RouteHeadersSpec,
-    ServiceSpec, Source,
+    PathRedirect, PortSpec, PrivateAddr, RouteCorsSpec,
+    RouteHeadersSpec, RouteProfile, ServiceSpec, Source,
+    UpstreamProtocol, UpstreamRetrySpec,
   },
 };
 
@@ -43,6 +44,18 @@ pub const DEFAULT_CADDY_IMAGE: &str =
 /// 检查网关镜像是否包含 24-3 新增的 `wharf_sso` 能力（`X-Wharf-Path` 与 `share_mode`）。
 /// 非官方 `wharf-caddy` 自定义镜像视为未知（返回 true 避免误报）。
 pub(crate) fn caddy_image_supports_24_3(image: Option<&str>) -> bool {
+  caddy_image_at_least(image, (2, 11, 9, 11))
+}
+
+/// 检查网关镜像是否包含 24-2 新增的 `wharf_inflight` 并发保护插件。
+pub(crate) fn caddy_image_supports_24_2(image: Option<&str>) -> bool {
+  caddy_image_at_least(image, (2, 11, 9, 12))
+}
+
+fn caddy_image_at_least(
+  image: Option<&str>,
+  min_version: (u32, u32, u32, u32),
+) -> bool {
   let image = image.unwrap_or(DEFAULT_CADDY_IMAGE);
   let Some((_, tag)) = image.rsplit_once("wharf-caddy:") else {
     return true;
@@ -57,7 +70,7 @@ pub(crate) fn caddy_image_supports_24_3(image: Option<&str>) -> bool {
     return true;
   };
   let rev = rev.parse::<u32>().unwrap_or(0);
-  (maj, min, pat, rev) >= (2, 11, 9, 11)
+  (maj, min, pat, rev) >= min_version
 }
 
 /// Caddyfile 里 acme-dns 密码的占位，执行时换成入口的密钥。
@@ -108,6 +121,8 @@ pub struct Net {
   pub link_ca_cert: Option<String>,
   pub link_token_hashes: BTreeMap<String, String>,
   pub link_certs: BTreeMap<String, crate::link_cert::LinkCertState>,
+  /// 动态来源 IP 封禁与临时敲门放行快照（空表时零漂移）。
+  pub ip_acl: crate::ip_acl::IpAclSnapshot,
 }
 
 impl Net {
@@ -2264,8 +2279,12 @@ pub struct Site {
   pub deny_status: Option<u16>,
   /// 上下游请求/响应头改写。
   pub headers: RouteHeadersSpec,
-  /// 静态来源 IP / CIDR 白名单。
+  /// 来源 IP / CIDR 白名单（展开 `@server:` 与 `allow-me` 租约后）。
   pub allow_ips: Vec<String>,
+  /// 路由是否显式配置了 `allow_ips`（用于解析为空时 fail-closed 拒绝全部）。
+  pub allow_ips_configured: bool,
+  /// 生效的手动封禁来源 IP / CIDR 列表。
+  pub banned_ips: Vec<String>,
   /// 仅允许内网/组网来源访问的路径。
   pub internal_paths: Vec<String>,
   /// 允许的 HTTP 方法白名单。
@@ -2280,8 +2299,38 @@ pub struct Site {
   pub error_page: Option<String>,
   /// 按域名的 404 错误页 HTML。
   pub error_page_404: Option<String>,
-  /// 临时停用：入口不再转发流量。
+  /// 临时停用：入口不再转发流量（503）。
   pub disabled: bool,
+  /// 服务已下线：入口返回 410 已下线页。
+  pub offline: bool,
+  /// 自定义 410 已下线页 HTML。
+  pub offline_page: Option<String>,
+  /// 显式上游传输协议。
+  pub upstream_protocol: Option<UpstreamProtocol>,
+  /// 上游自签 HTTPS/gRPCS 忽略校验。
+  pub upstream_tls_insecure: bool,
+  /// 外部备用上游地址列表。
+  pub upstream_backups: Vec<String>,
+  /// 上游失败重试与非幂等防重放策略。
+  pub upstream_retry: Option<UpstreamRetrySpec>,
+  /// 单路由最大并发在途请求数。
+  pub max_in_flight: Option<u32>,
+  /// 流量场景预设。
+  pub profile: Option<RouteProfile>,
+  /// 请求体上限（MB）。
+  pub max_body_mb: Option<u32>,
+  /// 上游读写与响应头超时（秒）。
+  pub upstream_timeout_secs: Option<u32>,
+  /// 实时响应压缩。
+  pub compress: bool,
+  /// 浏览器端静态缓存头预设。
+  pub cache_static: bool,
+  /// 公网隐藏上游 5xx 错误堆栈。
+  pub mask_5xx: bool,
+  /// `/.well-known/` 静态验证文件。
+  pub well_known: BTreeMap<String, String>,
+  /// 路由级 CORS 跨域策略。
+  pub cors: Option<RouteCorsSpec>,
   /// 每分钟限速次数，没开是 `None`。
   pub rate_limit: Option<u32>,
   /// 拦截常见扫描。
@@ -2298,6 +2347,17 @@ pub struct Site {
   pub wildcard: bool,
   /// DNS 验证的 subdomain（zone 或域名本身）。
   pub dns: Option<String>,
+}
+
+/// 渲染四层转发时的单条规则（含已解析的来源 IP 白名单与封禁列表）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Layer4Render {
+  pub udp: bool,
+  pub listen: u16,
+  pub upstream: String,
+  pub allow_ips_configured: bool,
+  pub allow_ips: Vec<String>,
+  pub banned_ips: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2456,6 +2516,38 @@ pub fn caddyfile_with_fill(
   trusted_proxies: &[String],
   fill: CaddyFill<'_>,
 ) -> String {
+  let forwards: Vec<Layer4Render> = forwards
+    .iter()
+    .map(|(udp, listen, upstream)| Layer4Render {
+      udp: *udp,
+      listen: *listen,
+      upstream: upstream.clone(),
+      ..Default::default()
+    })
+    .collect();
+  caddyfile_with_layer4(
+    name,
+    spec,
+    sites,
+    &forwards,
+    link,
+    gate_public,
+    trusted_proxies,
+    fill,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn caddyfile_with_layer4(
+  name: &str,
+  spec: &GatewaySpec,
+  sites: &[Site],
+  forwards: &[Layer4Render],
+  link: bool,
+  gate_public: Option<&str>,
+  trusted_proxies: &[String],
+  fill: CaddyFill<'_>,
+) -> String {
   let mut out = format!(
     "# 由 Wharf 生成，不要手改。网关：{name}\n# 手写的站点放到 conf/extra.d/*.caddy\n{{\n\tadmin {CADDY_ADMIN}\n\tmetrics {{\n\t\tper_host\n\t}}\n"
   );
@@ -2478,12 +2570,26 @@ pub fn caddyfile_with_fill(
     out.push_str("\torder respond before basic_auth\n");
   }
   if sites.iter().any(|s| {
-    !s.disabled && s.redirect.is_none() && s.rate_limit.is_some()
+    !s.disabled
+      && !s.offline
+      && s.redirect.is_none()
+      && s.rate_limit.is_some()
   }) {
     out.push_str("\torder rate_limit before basic_auth\n");
   }
-  if sites.iter().any(|s| !s.disabled && s.gate.is_some()) {
+  if sites
+    .iter()
+    .any(|s| !s.disabled && !s.offline && s.gate.is_some())
+  {
     out.push_str("\torder wharf_sso before basic_auth\n");
+  }
+  if sites.iter().any(|s| {
+    !s.disabled
+      && !s.offline
+      && s.redirect.is_none()
+      && s.max_in_flight.is_some()
+  }) {
+    out.push_str("\torder wharf_inflight before reverse_proxy\n");
   }
   crate::entry_protection::render_servers(
     &mut out,
@@ -2493,10 +2599,40 @@ pub fn caddyfile_with_fill(
   if !forwards.is_empty() {
     out.push_str("\tlayer4 {\n");
     let mut forwards = forwards.to_vec();
-    forwards.sort_by_key(|(udp, listen, _)| (*udp, *listen));
-    for (udp, listen, upstream) in forwards {
-      let protocol = if udp { "udp/" } else { "" };
-      out.push_str(&format!("\t\t{protocol}:{listen} {{\n\t\t\troute {{\n\t\t\t\tproxy {protocol}{upstream}\n\t\t\t}}\n\t\t}}\n"));
+    forwards.sort_by_key(|f| (f.udp, f.listen));
+    for f in forwards {
+      let protocol = if f.udp { "udp/" } else { "" };
+      if !f.allow_ips_configured && f.banned_ips.is_empty() {
+        out.push_str(&format!(
+          "\t\t{protocol}:{} {{\n\t\t\troute {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n\t\t}}\n",
+          f.listen, f.upstream
+        ));
+        continue;
+      }
+      out.push_str(&format!("\t\t{protocol}:{} {{\n", f.listen));
+      if !f.banned_ips.is_empty() {
+        out.push_str(&format!(
+          "\t\t\t@wharf_ban remote_ip {}\n\t\t\troute @wharf_ban {{\n\t\t\t\tclose\n\t\t\t}}\n",
+          f.banned_ips.join(" ")
+        ));
+      }
+      if f.allow_ips_configured {
+        if f.allow_ips.is_empty() {
+          out.push_str("\t\t\troute {\n\t\t\t\tclose\n\t\t\t}\n");
+        } else {
+          out.push_str(&format!(
+            "\t\t\t@wharf_allow remote_ip {}\n\t\t\troute @wharf_allow {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n\t\t\troute {{\n\t\t\t\tclose\n\t\t\t}}\n",
+            f.allow_ips.join(" "),
+            f.upstream
+          ));
+        }
+      } else {
+        out.push_str(&format!(
+          "\t\t\troute {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n",
+          f.upstream
+        ));
+      }
+      out.push_str("\t\t}\n");
     }
     out.push_str("\t}\n");
   }
@@ -2510,7 +2646,10 @@ pub fn caddyfile_with_fill(
     &mut out,
     trusted_proxies,
   );
-  if sites.iter().any(|s| !s.disabled && s.block_scanners) {
+  if sites
+    .iter()
+    .any(|s| !s.disabled && !s.offline && s.block_scanners)
+  {
     out.push_str(&format!(
       "\n(wharf_scanners) {{\n\t@wharf_scanner_path path {SCANNER_PATHS}\n\t@wharf_scanner_ua header_regexp User-Agent \"{SCANNER_UA}\"\n\trespond @wharf_scanner_path 404\n\trespond @wharf_scanner_ua 404\n}}\n"
     ));
@@ -2538,6 +2677,7 @@ pub fn caddyfile_with_fill(
       out.push_str("\tabort\n}\n");
       continue;
     }
+    route_rules::render_bans(&mut out, &site, trusted_proxies);
     if !site.internal {
       out.push_str("\timport wharf_access\n");
     }
@@ -2558,7 +2698,31 @@ pub fn caddyfile_with_fill(
       out.push_str("\timport wharf_disabled\n}\n");
       continue;
     }
+    if site.offline {
+      if let Some(subdomain) = &site.dns {
+        out.push_str(&dns_tls(name, subdomain, fill));
+      }
+      if site.internal {
+        let ranges = if site.internal_ranges.is_empty() {
+          "127.0.0.0/8 ::1/128".to_string()
+        } else {
+          site.internal_ranges.join(" ")
+        };
+        out.push_str(&format!(
+          "\t@wharf_outside not remote_ip {ranges}\n\tabort @wharf_outside\n"
+        ));
+      }
+      route_rules::render_site_offline_page(
+        &mut out,
+        site.offline_page.as_deref(),
+      );
+      out.push_str("}\n");
+      continue;
+    }
     if let Some(target) = &site.redirect {
+      if let Some(subdomain) = &site.dns {
+        out.push_str(&dns_tls(name, subdomain, fill));
+      }
       let code =
         route_rules::redirect_code_token(site.redirect_status);
       out.push_str(&format!("\tredir {target}{{uri}} {code}\n}}\n"));
@@ -2593,11 +2757,13 @@ pub fn caddyfile_with_fill(
       &site,
       trusted_proxies,
     );
+    route_rules::render_well_known(&mut out, &site);
+    route_rules::render_cors(&mut out, &site);
     if site.block_scanners {
       out.push_str("\timport wharf_scanners\n");
     }
     if let Some(n) = site.rate_limit {
-      let zone = site.hostname.replace('.', "_");
+      let zone = site.hostname.replace(['.', '*'], "_");
       let key = if trusted_proxies.is_empty() {
         "{remote_host}"
       } else {
@@ -2608,6 +2774,7 @@ pub fn caddyfile_with_fill(
       ));
     }
     route_rules::render_response_headers(&mut out, spec, &site);
+    route_rules::render_traffic_controls(&mut out, &site);
     if let Some(custom) = &site.custom {
       for line in custom.lines() {
         let line = line.trim_end();
@@ -2632,7 +2799,11 @@ pub fn caddyfile_with_fill(
         a.user, a.hash
       ));
     }
-    route_rules::render_paths_and_upstreams(&mut out, &site);
+    route_rules::render_paths_and_upstreams(
+      &mut out,
+      &site,
+      trusted_proxies,
+    );
   }
   crate::entry_protection::render_http_fallback(&mut out, spec);
   // frpc 按 IP 连进来，用固定 SNI 校验集群 CA 签发的证书。
@@ -4759,6 +4930,21 @@ mod tests {
       "error_page",
       "error_page_404",
       "disabled",
+      "upstream_protocol",
+      "upstream_tls_insecure",
+      "upstream_backups",
+      "upstream_retry",
+      "max_in_flight",
+      "profile",
+      "max_body_mb",
+      "upstream_timeout_secs",
+      "compress",
+      "cache_static",
+      "mask_5xx",
+      "well_known",
+      "cors",
+      "offline",
+      "offline_page",
     ];
     let mut world = World::default();
     world.servers.insert(

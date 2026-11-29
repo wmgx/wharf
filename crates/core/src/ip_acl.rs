@@ -1,0 +1,699 @@
+//! 24-2 动态来源 IP 规则：手动封禁（ip_bans）、临时敲门放行（wharf allow-me）与 @server:<机> 跟随。
+
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+  sync::{Arc, Mutex, RwLock},
+  time::Duration,
+};
+
+use rusqlite::Connection;
+use wharf_api_types::{
+  ApiError,
+  spec::GatewayKind,
+  view::{AllowLeaseTargetKind, IpAclSyncResult, IpBanScopeKind},
+};
+
+use crate::{
+  db::{self, Db, now_ms, sql_err},
+  snapshot,
+  state::AppState,
+  world::World,
+};
+
+mod api;
+#[cfg(test)]
+pub(crate) use api::{
+  BanWrite, LeaseWrite, upsert_ban_row, upsert_lease_row,
+};
+pub use api::{
+  allow_me, create_ban, list_bans, list_leases, remove_ban,
+  remove_lease,
+};
+
+pub const SERVER_REF_PREFIX: &str = "@server:";
+const DEFAULT_LEASE_TTL_SECS: u64 = 4 * 3600;
+const MIN_TTL_SECS: u64 = 60;
+const MAX_LEASE_TTL_SECS: u64 = 7 * 86400;
+const MAX_BAN_TTL_SECS: u64 = 365 * 86400;
+const MAX_TEXT_CHARS: usize = 200;
+const REAP_FIRST_TICK: Duration = Duration::from_secs(30);
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+pub const MIGRATION: &str = r#"
+CREATE TABLE ip_bans (
+  id TEXT PRIMARY KEY,
+  cidr TEXT NOT NULL,
+  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('global', 'gateway', 'route')),
+  scope_target TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER
+);
+CREATE INDEX ip_bans_expires_idx ON ip_bans (expires_at);
+CREATE UNIQUE INDEX ip_bans_unique_idx ON ip_bans (cidr, scope_kind, scope_target);
+
+CREATE TABLE ip_allow_leases (
+  id TEXT PRIMARY KEY,
+  cidr TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('route', 'layer4')),
+  target_key TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX ip_allow_leases_expires_idx ON ip_allow_leases (expires_at);
+CREATE UNIQUE INDEX ip_allow_leases_unique_idx ON ip_allow_leases (cidr, target_kind, target_key);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpBanRule {
+  pub cidr: String,
+  pub scope_kind: IpBanScopeKind,
+  pub scope_target: String,
+  pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowLeaseRule {
+  pub cidr: String,
+  pub target_kind: AllowLeaseTargetKind,
+  pub target_key: String,
+  pub expires_at: i64,
+}
+
+/// 供渲染阶段同步读取的内存快照；空表时零漂移。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpAclSnapshot {
+  pub bans: Vec<IpBanRule>,
+  pub leases: Vec<AllowLeaseRule>,
+}
+
+impl IpAclSnapshot {
+  pub fn banned_for_route(
+    &self,
+    gateway: &str,
+    host: &str,
+  ) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for ban in &self.bans {
+      let matched = match ban.scope_kind {
+        IpBanScopeKind::Global => true,
+        IpBanScopeKind::Gateway => ban.scope_target == gateway,
+        IpBanScopeKind::Route => ban.scope_target == host,
+      };
+      if matched {
+        set.insert(ban.cidr.clone());
+      }
+    }
+    set.into_iter().collect()
+  }
+
+  pub fn banned_for_gateway(&self, gateway: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for ban in &self.bans {
+      let matched = match ban.scope_kind {
+        IpBanScopeKind::Global => true,
+        IpBanScopeKind::Gateway => ban.scope_target == gateway,
+        IpBanScopeKind::Route => false,
+      };
+      if matched {
+        set.insert(ban.cidr.clone());
+      }
+    }
+    set.into_iter().collect()
+  }
+
+  pub fn leases_for_route(&self, host: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for lease in &self.leases {
+      if lease.target_kind == AllowLeaseTargetKind::Route
+        && lease.target_key == host
+      {
+        set.insert(lease.cidr.clone());
+      }
+    }
+    set.into_iter().collect()
+  }
+
+  pub fn leases_for_layer4(
+    &self,
+    gateway: &str,
+    udp: bool,
+    listen: u16,
+  ) -> Vec<String> {
+    let key = format_layer4_key(gateway, udp, listen);
+    let mut set = BTreeSet::new();
+    for lease in &self.leases {
+      if lease.target_kind == AllowLeaseTargetKind::Layer4
+        && lease.target_key == key
+      {
+        set.insert(lease.cidr.clone());
+      }
+    }
+    set.into_iter().collect()
+  }
+}
+
+static CACHE: RwLock<IpAclSnapshot> = RwLock::new(IpAclSnapshot {
+  bans: Vec::new(),
+  leases: Vec::new(),
+});
+static SERVER_PUBLIC_IPS: Mutex<BTreeMap<String, Option<String>>> =
+  Mutex::new(BTreeMap::new());
+static SYNC_LOCK: tokio::sync::Mutex<()> =
+  tokio::sync::Mutex::const_new(());
+
+pub fn parse_server_ref(raw: &str) -> Option<&str> {
+  raw
+    .trim()
+    .strip_prefix(SERVER_REF_PREFIX)
+    .filter(|name| !name.is_empty())
+}
+
+pub fn format_layer4_key(
+  gateway: &str,
+  udp: bool,
+  listen: u16,
+) -> String {
+  if udp {
+    format!("{gateway}:udp/{listen}")
+  } else {
+    format!("{gateway}:{listen}")
+  }
+}
+
+pub fn parse_layer4_key(
+  raw: &str,
+) -> Result<(String, bool, u16), ApiError> {
+  let raw = raw.trim();
+  let (gw, rest) = raw.rsplit_once(':').ok_or_else(|| {
+    ApiError::invalid(
+      "四层转发目标格式应为 <网关>:<端口> 或 <网关>:udp/<端口>",
+    )
+  })?;
+  wharf_api_types::validate_name("网关", gw)?;
+  let (udp, port_str) = if let Some(p) = rest.strip_prefix("udp/") {
+    (true, p)
+  } else if let Some(p) = rest.strip_prefix("tcp/") {
+    (false, p)
+  } else {
+    (false, rest)
+  };
+  let port: u16 = port_str.parse().map_err(|_| {
+    ApiError::invalid(format!("四层转发端口 {port_str} 不合法"))
+  })?;
+  if port == 0 {
+    return Err(ApiError::invalid("四层转发端口不能为 0"));
+  }
+  Ok((gw.to_string(), udp, port))
+}
+
+pub fn ip_to_single_cidr(ip: IpAddr) -> String {
+  match ip.to_canonical() {
+    IpAddr::V4(v4) => format!("{v4}/32"),
+    IpAddr::V6(v6) => format!("{v6}/128"),
+  }
+}
+
+/// 展开静态 CIDR、`@server:<机>` 动态公网 IP 与临时敲门租约。
+pub fn resolve_allow_ips(
+  configured: &[String],
+  public_ips: &BTreeMap<String, String>,
+  leases: &[String],
+) -> Vec<String> {
+  let mut set = BTreeSet::new();
+  for entry in configured {
+    if let Some(server) = parse_server_ref(entry) {
+      if let Some(ip) = public_ips
+        .get(server)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+      {
+        set.insert(ip_to_single_cidr(ip));
+      }
+    } else {
+      set.insert(entry.clone());
+    }
+  }
+  for lease in leases {
+    set.insert(lease.clone());
+  }
+  set.into_iter().collect()
+}
+
+pub fn parse_ban_cidr(
+  raw: &str,
+  caller_ip: Option<IpAddr>,
+  force: bool,
+) -> Result<String, ApiError> {
+  let net = wharf_api_types::trusted_proxies::parse_cidr(raw)?;
+  if net.prefix_len() == 0 {
+    return Err(ApiError::invalid("不能封禁全网地址段（/0）"));
+  }
+  if net.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+    || net.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST))
+  {
+    return Err(ApiError::invalid("不能封禁本机回环地址"));
+  }
+  if !force
+    && let Some(ip) = caller_ip
+    && net.contains(&ip.to_canonical())
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "封禁网段 {net} 包含当前请求来源 IP（{}），可能把自己锁在门外",
+        ip.to_canonical()
+      ))
+      .with_hint("如确认需要封禁，请显式加 --force"),
+    );
+  }
+  Ok(net.to_string())
+}
+
+fn scope_kind_str(kind: IpBanScopeKind) -> &'static str {
+  match kind {
+    IpBanScopeKind::Global => "global",
+    IpBanScopeKind::Gateway => "gateway",
+    IpBanScopeKind::Route => "route",
+  }
+}
+
+fn parse_scope_kind(raw: &str) -> IpBanScopeKind {
+  match raw {
+    "gateway" => IpBanScopeKind::Gateway,
+    "route" => IpBanScopeKind::Route,
+    _ => IpBanScopeKind::Global,
+  }
+}
+
+fn target_kind_str(kind: AllowLeaseTargetKind) -> &'static str {
+  match kind {
+    AllowLeaseTargetKind::Route => "route",
+    AllowLeaseTargetKind::Layer4 => "layer4",
+  }
+}
+
+fn parse_target_kind(raw: &str) -> AllowLeaseTargetKind {
+  match raw {
+    "layer4" => AllowLeaseTargetKind::Layer4,
+    _ => AllowLeaseTargetKind::Route,
+  }
+}
+
+pub(crate) fn load_snapshot_from_conn(
+  c: &Connection,
+  now: i64,
+) -> Result<IpAclSnapshot, ApiError> {
+  let mut ban_stmt = c
+    .prepare(
+      "SELECT cidr, scope_kind, scope_target, expires_at
+       FROM ip_bans
+       WHERE expires_at IS NULL OR expires_at > ?1",
+    )
+    .map_err(sql_err)?;
+  let bans = ban_stmt
+    .query_map([now], |r| {
+      Ok(IpBanRule {
+        cidr: r.get(0)?,
+        scope_kind: parse_scope_kind(&r.get::<_, String>(1)?),
+        scope_target: r.get(2)?,
+        expires_at: r.get(3)?,
+      })
+    })
+    .and_then(Iterator::collect)
+    .map_err(sql_err)?;
+  let mut lease_stmt = c
+    .prepare(
+      "SELECT cidr, target_kind, target_key, expires_at
+       FROM ip_allow_leases
+       WHERE expires_at > ?1",
+    )
+    .map_err(sql_err)?;
+  let leases = lease_stmt
+    .query_map([now], |r| {
+      Ok(AllowLeaseRule {
+        cidr: r.get(0)?,
+        target_kind: parse_target_kind(&r.get::<_, String>(1)?),
+        target_key: r.get(2)?,
+        expires_at: r.get(3)?,
+      })
+    })
+    .and_then(Iterator::collect)
+    .map_err(sql_err)?;
+  Ok(IpAclSnapshot { bans, leases })
+}
+
+fn refresh_cache_from_conn(c: &Connection) -> Result<(), ApiError> {
+  let snap = load_snapshot_from_conn(c, now_ms())?;
+  *CACHE.write().unwrap_or_else(|e| e.into_inner()) = snap;
+  Ok(())
+}
+
+pub fn cached_snapshot() -> IpAclSnapshot {
+  let now = now_ms();
+  let guard = CACHE.read().unwrap_or_else(|e| e.into_inner());
+  IpAclSnapshot {
+    bans: guard
+      .bans
+      .iter()
+      .filter(|b| b.expires_at.is_none_or(|t| t > now))
+      .cloned()
+      .collect(),
+    leases: guard
+      .leases
+      .iter()
+      .filter(|l| l.expires_at > now)
+      .cloned()
+      .collect(),
+  }
+}
+
+pub async fn init(db: &Db) {
+  let loaded = db
+    .call(|c| {
+      let snap = load_snapshot_from_conn(c, now_ms())?;
+      let agents = db::agents(c)?;
+      let ips: BTreeMap<String, Option<String>> = agents
+        .into_iter()
+        .map(|a| (a.server, a.report.and_then(|r| r.public_ip)))
+        .collect();
+      Ok((snap, ips))
+    })
+    .await;
+  match loaded {
+    Ok((snap, ips)) => {
+      *CACHE.write().unwrap_or_else(|e| e.into_inner()) = snap;
+      *SERVER_PUBLIC_IPS.lock().unwrap_or_else(|e| e.into_inner()) =
+        ips;
+    }
+    Err(e) => {
+      tracing::warn!("加载 IP 访问控制缓存失败：{}", e.message)
+    }
+  }
+}
+
+fn affected_gateways_for_ban(
+  world: &World,
+  kind: IpBanScopeKind,
+  target: &str,
+) -> BTreeSet<String> {
+  match kind {
+    IpBanScopeKind::Global => world
+      .gateways
+      .iter()
+      .filter(|(_, g)| g.spec.kind == GatewayKind::Caddy)
+      .map(|(n, _)| n.clone())
+      .collect(),
+    IpBanScopeKind::Gateway => world
+      .gateways
+      .get(target)
+      .filter(|g| g.spec.kind == GatewayKind::Caddy)
+      .map(|_| target.to_string())
+      .into_iter()
+      .collect(),
+    IpBanScopeKind::Route => world
+      .routes
+      .get(target)
+      .map(|r| {
+        world
+          .route_gateways(&r.spec)
+          .into_iter()
+          .filter(|g| {
+            world
+              .gateways
+              .get(*g)
+              .is_some_and(|gw| gw.spec.kind == GatewayKind::Caddy)
+          })
+          .map(str::to_string)
+          .collect()
+      })
+      .unwrap_or_default(),
+  }
+}
+
+fn affected_gateways_for_lease(
+  world: &World,
+  kind: AllowLeaseTargetKind,
+  key: &str,
+) -> BTreeSet<String> {
+  match kind {
+    AllowLeaseTargetKind::Route => {
+      affected_gateways_for_ban(world, IpBanScopeKind::Route, key)
+    }
+    AllowLeaseTargetKind::Layer4 => parse_layer4_key(key)
+      .ok()
+      .filter(|(gw, _, _)| {
+        world
+          .gateways
+          .get(gw)
+          .is_some_and(|g| g.spec.kind == GatewayKind::Caddy)
+      })
+      .map(|(gw, _, _)| gw)
+      .into_iter()
+      .collect(),
+  }
+}
+
+pub(crate) fn gateways_referencing_server(
+  world: &World,
+  server: &str,
+) -> BTreeSet<String> {
+  let mut out = BTreeSet::new();
+  for route in world.routes.values() {
+    if route
+      .spec
+      .allow_ips
+      .iter()
+      .any(|raw| parse_server_ref(raw) == Some(server))
+    {
+      for gw in world.route_gateways(&route.spec) {
+        if world
+          .gateways
+          .get(gw)
+          .is_some_and(|g| g.spec.kind == GatewayKind::Caddy)
+        {
+          out.insert(gw.to_string());
+        }
+      }
+    }
+  }
+  for (name, gw) in &world.gateways {
+    if gw.spec.kind == GatewayKind::Caddy
+      && gw.spec.layer4.iter().any(|f| {
+        f.allow_ips
+          .iter()
+          .any(|raw| parse_server_ref(raw) == Some(server))
+      })
+    {
+      out.insert(name.clone());
+    }
+  }
+  out
+}
+
+pub async fn sync_gateways(
+  state: &AppState,
+  gateways: &BTreeSet<String>,
+) -> IpAclSyncResult {
+  let mut result = IpAclSyncResult::default();
+  if gateways.is_empty() {
+    return result;
+  }
+  if state.is_safe_mode() || state.core_move.is_frozen() {
+    result.sync_warnings.push(
+      "控制面处于安全模式或换机冻结中，已跳过网关热重载".into(),
+    );
+    return result;
+  }
+  let _guard = SYNC_LOCK.lock().await;
+  let snap = match snapshot::load(&state.db).await {
+    Ok(s) => s,
+    Err(e) => {
+      result
+        .sync_warnings
+        .push(format!("加载快照失败，未能同步网关：{}", e.message));
+      return result;
+    }
+  };
+  let net = snap.net(&snap.world);
+  for name in gateways {
+    let Some(gw) = snap.world.gateways.get(name) else {
+      continue;
+    };
+    if gw.spec.kind != GatewayKind::Caddy {
+      continue;
+    }
+    if !state.hub.is_online(&gw.spec.server) {
+      result.sync_warnings.push(format!(
+        "入口 {name} 所在服务器 {} 当前离线，规则已保存，待上线后同步",
+        gw.spec.server
+      ));
+      continue;
+    }
+    match crate::apply::gateway::reload_caddy_gateway(
+      state,
+      &snap.world,
+      &net,
+      name,
+    )
+    .await
+    {
+      Ok(()) => result.synced_gateways.push(name.clone()),
+      Err(e) => result
+        .sync_warnings
+        .push(format!("入口 {name} 热重载失败：{}", e.message)),
+    }
+  }
+  result
+}
+
+/// 心跳上报后检测服务器公网 IP 变动，若有 `@server:<机>` 引用则异步热重载受影响网关。
+pub fn observe_server_public_ip(
+  state: Arc<AppState>,
+  server: String,
+  public_ip: Option<String>,
+) {
+  let changed = {
+    let mut map =
+      SERVER_PUBLIC_IPS.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&server) {
+      Some(prev) if *prev == public_ip => false,
+      _ => {
+        map.insert(server.clone(), public_ip);
+        true
+      }
+    }
+  };
+  if !changed {
+    return;
+  }
+  tokio::spawn(async move {
+    let Ok(snap) = snapshot::load(&state.db).await else {
+      return;
+    };
+    let gateways = gateways_referencing_server(&snap.world, &server);
+    if gateways.is_empty() {
+      return;
+    }
+    let res = sync_gateways(&state, &gateways).await;
+    for w in res.sync_warnings {
+      tracing::warn!("更新 @server:{server} 动态白名单：{w}");
+    }
+  });
+}
+
+pub(crate) struct ReapedIpAcl {
+  pub bans: Vec<(IpBanScopeKind, String)>,
+  pub leases: Vec<(AllowLeaseTargetKind, String)>,
+}
+
+pub(crate) fn reap_expired_rows(
+  c: &Connection,
+  now: i64,
+) -> Result<ReapedIpAcl, ApiError> {
+  let mut ban_stmt = c
+    .prepare(
+      "SELECT scope_kind, scope_target FROM ip_bans
+       WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+    )
+    .map_err(sql_err)?;
+  let bans: Vec<(IpBanScopeKind, String)> = ban_stmt
+    .query_map([now], |r| {
+      Ok((parse_scope_kind(&r.get::<_, String>(0)?), r.get(1)?))
+    })
+    .and_then(Iterator::collect)
+    .map_err(sql_err)?;
+  let mut lease_stmt = c
+    .prepare(
+      "SELECT target_kind, target_key FROM ip_allow_leases
+       WHERE expires_at <= ?1",
+    )
+    .map_err(sql_err)?;
+  let leases: Vec<(AllowLeaseTargetKind, String)> = lease_stmt
+    .query_map([now], |r| {
+      Ok((parse_target_kind(&r.get::<_, String>(0)?), r.get(1)?))
+    })
+    .and_then(Iterator::collect)
+    .map_err(sql_err)?;
+  if bans.is_empty() && leases.is_empty() {
+    return Ok(ReapedIpAcl { bans, leases });
+  }
+  let tx = c.unchecked_transaction().map_err(sql_err)?;
+  tx.execute(
+    "DELETE FROM ip_bans WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+    [now],
+  )
+  .map_err(sql_err)?;
+  tx.execute(
+    "DELETE FROM ip_allow_leases WHERE expires_at <= ?1",
+    [now],
+  )
+  .map_err(sql_err)?;
+  tx.commit().map_err(sql_err)?;
+  Ok(ReapedIpAcl { bans, leases })
+}
+
+pub fn spawn(state: Arc<AppState>) {
+  tokio::spawn(async move {
+    tokio::time::sleep(REAP_FIRST_TICK).await;
+    loop {
+      if let Some(_write) =
+        state.core_move.background_write("清理过期 IP 规则")
+      {
+        let res = state
+          .db
+          .call(|c| {
+            let reaped = reap_expired_rows(c, now_ms())?;
+            if !reaped.bans.is_empty() || !reaped.leases.is_empty() {
+              refresh_cache_from_conn(c)?;
+            }
+            Ok(reaped)
+          })
+          .await;
+        match res {
+          Ok(reaped) => {
+            if (!reaped.bans.is_empty() || !reaped.leases.is_empty())
+              && let Ok(snap) = snapshot::load(&state.db).await
+            {
+              let mut gateways = BTreeSet::new();
+              for (kind, target) in reaped.bans {
+                gateways.extend(affected_gateways_for_ban(
+                  &snap.world,
+                  kind,
+                  &target,
+                ));
+              }
+              for (kind, key) in reaped.leases {
+                gateways.extend(affected_gateways_for_lease(
+                  &snap.world,
+                  kind,
+                  &key,
+                ));
+              }
+              let sync = sync_gateways(&state, &gateways).await;
+              for w in sync.sync_warnings {
+                tracing::warn!("回收过期 IP 规则同步警告：{w}");
+              }
+            }
+            crate::core_status::record_loop("ip_acl", true, None);
+          }
+          Err(e) => {
+            tracing::warn!("清理过期 IP 规则失败：{}", e.message);
+            crate::core_status::record_loop(
+              "ip_acl",
+              false,
+              Some(e.message),
+            );
+          }
+        }
+      }
+      tokio::time::sleep(REAP_INTERVAL).await;
+    }
+  });
+}
+
+#[cfg(test)]
+#[path = "ip_acl_tests.rs"]
+mod tests;

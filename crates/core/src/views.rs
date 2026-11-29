@@ -584,13 +584,18 @@ pub(crate) fn route_view_with_upstream_error(
   let on_backup = row.spec.backup_gateway.is_some()
     && crate::failover::active(hostname);
   let gw_spec = gateway.as_ref().and_then(|g| world.gateways.get(g));
-  let (upstream, upstream_error) = match gw_spec
-    .map(|g| world.route_upstream(net, &g.spec, hostname, &row.spec))
-  {
-    Some(Ok(upstream)) => (Some(upstream), None),
-    Some(Err(error)) => (None, Some(error)),
-    None => (None, None),
-  };
+  let (upstream, upstream_error) =
+    if row.spec.offline || row.spec.redirect.is_some() {
+      (None, None)
+    } else {
+      match gw_spec.map(|g| {
+        world.route_upstream(net, &g.spec, hostname, &row.spec)
+      }) {
+        Some(Ok(upstream)) => (Some(upstream), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+      }
+    };
   let url = route_url(hostname, gw_spec.map(|g| &g.spec));
   Some((
     RouteView {

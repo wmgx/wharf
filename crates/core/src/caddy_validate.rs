@@ -1,6 +1,6 @@
 //! 校验插入 Caddyfile 的配置值，以及自定义片段的修改权限。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
@@ -8,7 +8,8 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   plan::{Action, Layer, Plan},
   spec::{
-    GatewaySpec, PathRedirect, RouteHeadersSpec, RouteSpec, SsoMode,
+    GatewaySpec, PathRedirect, RouteCorsSpec, RouteHeadersSpec,
+    RouteSpec, SsoMode, UpstreamRetrySpec,
   },
 };
 
@@ -498,7 +499,7 @@ pub(crate) fn validate_route_hostname(
   host: &str,
   hostname: &str,
 ) -> Result<(), ApiError> {
-  if crate::world::normalize_hostname(host)? != host
+  if crate::world::normalize_route_hostname(host)? != host
     || hostname != host
   {
     return Err(ApiError::invalid(format!(
@@ -956,6 +957,167 @@ pub(crate) fn validate_acme_dns_fill(
     return Err(ApiError::internal(
       "不能生成 DNS 验证配置，密钥或控制面地址格式不合法",
     ));
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_allow_ip_entry(
+  raw: &str,
+) -> Result<String, ApiError> {
+  let trimmed = raw.trim();
+  if let Some(server) = crate::ip_acl::parse_server_ref(trimmed) {
+    wharf_api_types::validate_name("服务器", server)?;
+    return Ok(format!(
+      "{}{server}",
+      crate::ip_acl::SERVER_REF_PREFIX
+    ));
+  }
+  Ok(
+    wharf_api_types::trusted_proxies::parse_cidr(trimmed)?
+      .to_string(),
+  )
+}
+
+pub(crate) fn validate_upstream_retry(
+  host: &str,
+  retry: &UpstreamRetrySpec,
+) -> Result<(), ApiError> {
+  let bad = |msg: String| {
+    Err(ApiError::invalid(format!("路由 {host}：{msg}")))
+  };
+  if let Some(secs) = retry.duration_secs
+    && secs > 60
+  {
+    return bad("上游重试总时长须在 0 到 60 秒之间".into());
+  }
+  if let Some(ms) = retry.interval_ms
+    && !(50..=5000).contains(&ms)
+  {
+    return bad("上游重试间隔须在 50 到 5000 毫秒之间".into());
+  }
+  if let Some(n) = retry.retries
+    && n > 10
+  {
+    return bad("上游重试次数须在 0 到 10 次之间".into());
+  }
+  Ok(())
+}
+
+pub(crate) fn normalize_well_known_key(raw: &str) -> String {
+  let trimmed = raw.trim();
+  let stripped = trimmed
+    .strip_prefix("/.well-known/")
+    .or_else(|| trimmed.strip_prefix(".well-known/"))
+    .unwrap_or(trimmed);
+  stripped.trim_start_matches('/').to_string()
+}
+
+pub(crate) fn validate_well_known(
+  host: &str,
+  entries: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+  let bad = |msg: String| {
+    Err(ApiError::invalid(format!("路由 {host}：{msg}")))
+  };
+  if entries.len() > 32 {
+    return bad("well_known 验证文件最多 32 条".into());
+  }
+  for (key, value) in entries {
+    if key.is_empty()
+      || key.len() > 128
+      || key.starts_with('/')
+      || key.ends_with('/')
+      || !ascii_with(key, b"._/-")
+      || !unambiguous_path(&format!("/{key}"))
+    {
+      return bad(format!(
+        "well_known 路径 {key} 不合法（仅允许字母、数字和 . _ / -，不能含 .. 或首尾 /）"
+      ));
+    }
+    let first = key.split('/').next().unwrap_or("");
+    if first.eq_ignore_ascii_case("acme-challenge") {
+      return bad(
+        "well_known 不能覆盖 acme-challenge（保留给自动签发证书）"
+          .into(),
+      );
+    }
+    if value.len() > 16 * 1024 {
+      return bad(format!("well_known/{key} 内容不能超过 16 KiB"));
+    }
+    if value.bytes().any(|b| {
+      b == 0 || (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+    }) {
+      return bad(format!("well_known/{key} 内容包含非法控制字符"));
+    }
+    if value.contains("WHARF_WELL_KNOWN") {
+      return bad(format!(
+        "well_known/{key} 内容不能包含保留标记 WHARF_WELL_KNOWN"
+      ));
+    }
+  }
+  Ok(())
+}
+
+fn valid_cors_origin(raw: &str) -> bool {
+  if raw == "*" {
+    return true;
+  }
+  http_target(raw).is_some_and(|(_, path)| path.is_empty())
+}
+
+pub(crate) fn validate_route_cors(
+  host: &str,
+  cors: &RouteCorsSpec,
+) -> Result<(), ApiError> {
+  let bad = |msg: String| {
+    Err(ApiError::invalid(format!("路由 {host}：{msg}")))
+  };
+  if cors.origins.is_empty() || cors.origins.len() > 32 {
+    return bad("CORS origins 数量须在 1 到 32 条之间".into());
+  }
+  let mut seen_origins = BTreeSet::new();
+  for origin in &cors.origins {
+    if !valid_cors_origin(origin) {
+      return bad(format!(
+        "CORS 来源 {origin} 不合法（写成 * 或 https://主机[:端口]，不带路径）"
+      ));
+    }
+    if !seen_origins.insert(origin.as_str()) {
+      return bad(format!("CORS 来源 {origin} 重复"));
+    }
+  }
+  if cors.credentials && cors.origins.iter().any(|o| o == "*") {
+    return bad("CORS 开启 credentials 时不能使用通配符 *".into());
+  }
+  if cors.methods.len() > 16 {
+    return bad("CORS 允许的方法最多 16 个".into());
+  }
+  let mut seen_methods = BTreeSet::new();
+  for m in &cors.methods {
+    if !valid_http_method(m) {
+      return bad(format!("CORS 不支持的 HTTP 方法 {m}"));
+    }
+    if !seen_methods.insert(m.as_str()) {
+      return bad(format!("CORS 方法 {m} 重复"));
+    }
+  }
+  if cors.headers.len() > 32 {
+    return bad("CORS 允许的请求头最多 32 个".into());
+  }
+  let mut seen_headers = BTreeSet::new();
+  for h in &cors.headers {
+    let valid_h = (1..=64).contains(&h.len())
+      && h.as_bytes()[0].is_ascii_alphabetic()
+      && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid_h {
+      return bad(format!("CORS 请求头名 {h} 不合法"));
+    }
+    if !seen_headers.insert(h.to_ascii_lowercase()) {
+      return bad(format!("CORS 请求头 {h} 重复"));
+    }
+  }
+  if cors.max_age.is_some_and(|s| s > 86400) {
+    return bad("CORS max_age 不能超过 86400 秒".into());
   }
   Ok(())
 }

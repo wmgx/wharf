@@ -9,7 +9,8 @@ use wharf_api_types::{
   spec::{
     AdoptSpec, BookmarkSpec, BuildSource, Change, EdgeAppSpec, Fleet,
     GatewayKind, GatewaySpec, GatewayTls, LinkMode, ManagedDnsSpec,
-    RouteDnsMode, RouteSpec, ServerSettings, ServiceSpec, Source,
+    RemoveServiceRoutes, RouteDnsMode, RouteSpec, ServerSettings,
+    ServiceSpec, Source, UpstreamProtocol,
   },
   validate_name,
 };
@@ -17,12 +18,14 @@ use wharf_api_types::{
 use crate::{
   caddy_validate::{
     check_custom_caddy_boundaries, check_error_page,
-    check_route_error_page, redirect_host, sso_header_name,
-    valid_http_method, valid_redirect_status, valid_upstream,
-    validate_default_path, validate_gateway, validate_path_redirect,
+    check_route_error_page, normalize_well_known_key, redirect_host,
+    sso_header_name, valid_http_method, valid_redirect_status,
+    valid_upstream, validate_allow_ip_entry, validate_default_path,
+    validate_gateway, validate_path_redirect,
     validate_referer_pattern, validate_rewrite_target,
-    validate_route_headers, validate_route_hostname,
-    validate_route_path,
+    validate_route_cors, validate_route_headers,
+    validate_route_hostname, validate_route_path,
+    validate_upstream_retry, validate_well_known,
   },
   db::{ResourceRow, Write, json_err},
 };
@@ -793,12 +796,71 @@ impl World {
             crate::pins::retag(&row.spec.source, image, tag)?;
           row.pins.remove(image);
         }
-        Change::RemoveService { name, .. } => {
+        Change::RemoveService { name, routes, .. } => {
           if self.services.remove(name).is_none() {
             return Err(
               ApiError::not_found(format!("服务 {name} 不存在"))
                 .suggest("wharf service list"),
             );
+          }
+          if let Some(action) = routes {
+            let mut to_remove = Vec::new();
+            for (host, row) in &mut self.routes {
+              if row.spec.service == *name {
+                match action {
+                  RemoveServiceRoutes::Delete => {
+                    to_remove.push(host.clone());
+                  }
+                  RemoveServiceRoutes::Redirect {
+                    target,
+                    status,
+                  } => {
+                    let old = &row.spec;
+                    row.spec = RouteSpec {
+                      hostname: old.hostname.clone(),
+                      gateway: old.gateway.clone(),
+                      backup_gateway: old.backup_gateway.clone(),
+                      dns: old.dns,
+                      dns_ttl: old.dns_ttl,
+                      failover_minutes: old.failover_minutes,
+                      cf_origin_only: old.cf_origin_only,
+                      core_mesh_only: old.core_mesh_only,
+                      redirect: Some(target.clone()),
+                      redirect_status: *status,
+                      ..Default::default()
+                    };
+                  }
+                  RemoveServiceRoutes::Offline { page } => {
+                    let old = &row.spec;
+                    let page = page
+                      .as_deref()
+                      .filter(|p| !p.trim().is_empty())
+                      .map(str::to_string);
+                    row.spec = RouteSpec {
+                      hostname: old.hostname.clone(),
+                      gateway: old.gateway.clone(),
+                      backup_gateway: old.backup_gateway.clone(),
+                      dns: old.dns,
+                      dns_ttl: old.dns_ttl,
+                      failover_minutes: old.failover_minutes,
+                      internal: old.internal,
+                      cf_origin_only: old.cf_origin_only,
+                      core_mesh_only: old.core_mesh_only,
+                      offline: true,
+                      offline_page: page,
+                      ..Default::default()
+                    };
+                  }
+                }
+              } else {
+                row.spec.paths.retain(|p| {
+                  p.service.as_deref() != Some(name.as_str())
+                });
+              }
+            }
+            for host in to_remove {
+              self.routes.remove(&host);
+            }
           }
         }
         Change::UpsertGateway { name, spec } => {
@@ -808,6 +870,15 @@ impl World {
             validate_gateway_proxies(name, spec.kind, tp)?;
             if tp.is_empty() {
               spec.trusted_proxies = None;
+            }
+          }
+          for f in &mut spec.layer4 {
+            if !f.allow_ips.is_empty() {
+              let mut normalized = BTreeSet::new();
+              for raw in &f.allow_ips {
+                normalized.insert(validate_allow_ip_entry(raw)?);
+              }
+              f.allow_ips = normalized.into_iter().collect();
             }
           }
           let version =
@@ -826,7 +897,7 @@ impl World {
         }
         Change::UpsertRoute { spec } => {
           let mut spec = spec.clone();
-          spec.hostname = normalize_hostname(&spec.hostname)?;
+          spec.hostname = normalize_route_hostname(&spec.hostname)?;
           normalize_route_rules(&mut spec)?;
           let existing = self.routes.get(&spec.hostname);
           if let Some(expires) = spec.expires_at
@@ -882,7 +953,7 @@ impl World {
           }
         }
         Change::RemoveRoute { hostname } => {
-          let hostname = normalize_hostname(hostname)?;
+          let hostname = normalize_route_hostname(hostname)?;
           if self.routes.remove(&hostname).is_none() {
             return Err(
               ApiError::not_found(format!("路由 {hostname} 不存在"))
@@ -1287,9 +1358,24 @@ impl World {
       || route.noindex
       || route.error_page.is_some()
       || route.error_page_404.is_some()
+      || route.upstream_protocol.is_some()
+      || route.upstream_tls_insecure
+      || !route.upstream_backups.is_empty()
+      || route.upstream_retry.is_some()
+      || route.max_in_flight.is_some()
+      || route.profile.is_some()
+      || route.max_body_mb.is_some()
+      || route.upstream_timeout_secs.is_some()
+      || route.compress
+      || route.cache_static
+      || route.mask_5xx
+      || !route.well_known.is_empty()
+      || route.cors.is_some()
+      || route.offline
+      || route.offline_page.is_some()
     {
       return Err(ApiError::invalid(format!(
-        "路由 {host}：跳转不能和服务、上游、端口、路径规则、访问控制、响应头、错误页、登录保护、反向隧道同时设置"
+        "路由 {host}：跳转不能和服务、上游、端口、路径规则、访问控制、响应头、错误页、登录保护、反向隧道或已下线页同时设置"
       )));
     }
     if route
@@ -1401,15 +1487,21 @@ impl World {
     }
     let mut seen_ips = BTreeSet::new();
     for raw in &route.allow_ips {
-      let cidr = wharf_api_types::trusted_proxies::parse_cidr(raw)
-        .map_err(|e| {
-          ApiError::invalid(format!(
-            "路由 {host}：来源 IP 白名单 {}：{raw}",
-            e.message
-          ))
-        })?
-        .to_string();
-      if !seen_ips.insert(cidr) {
+      let normalized = validate_allow_ip_entry(raw).map_err(|e| {
+        ApiError::invalid(format!(
+          "路由 {host}：来源 IP 白名单 {}：{raw}",
+          e.message
+        ))
+      })?;
+      if let Some(server) =
+        crate::ip_acl::parse_server_ref(&normalized)
+        && !self.servers.contains_key(server)
+      {
+        return bad(format!(
+          "来源 IP 白名单引用了不存在的服务器 {server}"
+        ));
+      }
+      if !seen_ips.insert(normalized) {
         return bad(format!("来源 IP 白名单 {raw} 重复"));
       }
     }
@@ -1454,6 +1546,74 @@ impl World {
     }
     if let Some(page) = &route.error_page_404 {
       check_route_error_page(host, "404 错误页", page)?;
+    }
+    if route.offline_page.is_some() && !route.offline {
+      return bad("offline_page 只能配合 offline 使用".into());
+    }
+    if route.upstream_tls_insecure
+      && !matches!(
+        route.upstream_protocol,
+        Some(UpstreamProtocol::Https | UpstreamProtocol::Grpcs)
+      )
+    {
+      return bad(
+        "upstream_tls_insecure 只能在 upstream_protocol 为 https 或 grpcs 时开启"
+          .into(),
+      );
+    }
+    if !route.upstream_backups.is_empty() {
+      let Some(primary) = route.upstream.as_deref() else {
+        return bad(
+          "upstream_backups 只能配合外部上游 upstream 使用".into(),
+        );
+      };
+      if route.upstream_backups.len() > 8 {
+        return bad("外部备用上游最多 8 个".into());
+      }
+      let mut seen = BTreeSet::from([primary]);
+      for up in &route.upstream_backups {
+        if !valid_upstream(up) {
+          return bad(format!(
+            "备用上游 {up} 要写成 主机:端口，例如 127.0.0.1:8080"
+          ));
+        }
+        if crate::host_access::is_metadata_upstream(up) {
+          return bad(format!(
+            "备用上游 {up} 不能指向云元数据或链路本地地址"
+          ));
+        }
+        if !seen.insert(up.as_str()) {
+          return bad(format!(
+            "备用上游 {up} 与主上游或其他备用重复"
+          ));
+        }
+      }
+    }
+    if let Some(retry) = &route.upstream_retry {
+      validate_upstream_retry(host, retry)?;
+    }
+    if let Some(max) = route.max_in_flight
+      && !(1..=10_000).contains(&max)
+    {
+      return bad("max_in_flight 须在 1 到 10000 之间".into());
+    }
+    if let Some(mb) = route.max_body_mb
+      && !(1..=102_400).contains(&mb)
+    {
+      return bad("max_body_mb 须在 1 到 102400 MB 之间".into());
+    }
+    if let Some(secs) = route.upstream_timeout_secs
+      && !(1..=3600).contains(&secs)
+    {
+      return bad(
+        "upstream_timeout_secs 须在 1 到 3600 秒之间".into(),
+      );
+    }
+    if !route.well_known.is_empty() {
+      validate_well_known(host, &route.well_known)?;
+    }
+    if let Some(cors) = &route.cors {
+      validate_route_cors(host, cors)?;
     }
     Ok(())
   }
@@ -1639,6 +1799,34 @@ impl World {
           return Err(ApiError::invalid(format!(
             "服务器 {server} 上的端口 {listen} 被多个四层转发使用"
           )));
+        }
+        if f.allow_ips.len() > 64 {
+          return Err(ApiError::invalid(format!(
+            "入口 {name} 的四层转发 {listen}：来源 IP 白名单最多 64 条"
+          )));
+        }
+        let mut seen_l4_ips = BTreeSet::new();
+        for raw in &f.allow_ips {
+          let normalized =
+            validate_allow_ip_entry(raw).map_err(|e| {
+              ApiError::invalid(format!(
+                "入口 {name} 的四层转发 {listen}：来源 IP 白名单 {}：{raw}",
+                e.message
+              ))
+            })?;
+          if let Some(srv) =
+            crate::ip_acl::parse_server_ref(&normalized)
+            && !self.servers.contains_key(srv)
+          {
+            return Err(ApiError::invalid(format!(
+              "入口 {name} 的四层转发 {listen}：来源 IP 白名单引用了不存在的服务器 {srv}"
+            )));
+          }
+          if !seen_l4_ips.insert(normalized) {
+            return Err(ApiError::invalid(format!(
+              "入口 {name} 的四层转发 {listen}：来源 IP 白名单 {raw} 重复"
+            )));
+          }
         }
         for (svc, service) in &self.services {
           if service.spec.server == *server
@@ -1925,6 +2113,50 @@ impl World {
           )).suggest(format!("wharf gateway wildcard {gw} --zone <zone> --apply"))
             .with_hint(format!("要关掉泛域名证书，先删掉这个分享：wharf route rm {host} --apply")));
         }
+      }
+      if is_wildcard_hostname(host) {
+        if self.route_gateways(&route.spec).iter().any(|name| {
+          self.gateways[*name].spec.kind != GatewayKind::Caddy
+        }) {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：泛子域名转发只支持 caddy 网关"
+          )));
+        }
+        if route.spec.sso.is_some()
+          || route.spec.expires_at.is_some()
+          || route.spec.core_mesh_only
+        {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：泛子域名转发不支持门禁、临时分享或控制面组网限制"
+          )));
+        }
+      }
+      if route.spec.offline {
+        if !route.spec.service.is_empty()
+          || route.spec.upstream.is_some()
+          || route.spec.redirect.is_some()
+          || route.spec.port.is_some()
+          || !route.spec.paths.is_empty()
+          || route.spec.sso.is_some()
+          || route.spec.auth
+          || route.spec.expires_at.is_some()
+          || route.spec.disabled
+        {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：已下线页不能与服务、上游、跳转、路径转发、门禁、基础认证、临时分享或临时停用同时设置"
+          )));
+        }
+        if let Some(page) = &route.spec.offline_page {
+          if self.route_gateways(&route.spec).iter().any(|name| {
+            self.gateways[*name].spec.kind != GatewayKind::Caddy
+          }) {
+            return Err(ApiError::invalid(format!(
+              "路由 {host}：自定义已下线页只支持 caddy 网关"
+            )));
+          }
+          check_route_error_page(host, "已下线页", page)?;
+        }
+        continue;
       }
       if let Some(target) = &route.spec.redirect {
         self.check_redirect(host, &route.spec, target)?;
@@ -2432,7 +2664,7 @@ pub fn server_not_found(name: &str) -> ApiError {
 fn route_hosts(fleet: &Fleet) -> Result<BTreeSet<String>, ApiError> {
   let mut hosts = BTreeSet::new();
   for route in &fleet.routes {
-    let hostname = normalize_hostname(&route.hostname)?;
+    let hostname = normalize_route_hostname(&route.hostname)?;
     if !hosts.insert(hostname.clone()) {
       return Err(ApiError::invalid(format!(
         "意图文件里路由 {hostname} 出现了两次"
@@ -2462,6 +2694,17 @@ pub fn normalize_hostname(
     .map_err(|e| ApiError::invalid(e.message))
 }
 
+pub fn is_wildcard_hostname(hostname: &str) -> bool {
+  wharf_providers::validate::is_wildcard_hostname(hostname)
+}
+
+pub fn normalize_route_hostname(
+  hostname: &str,
+) -> Result<String, ApiError> {
+  wharf_providers::validate::normalize_route_hostname(hostname)
+    .map_err(|e| ApiError::invalid(e.message))
+}
+
 fn normalize_route_rules(
   spec: &mut RouteSpec,
 ) -> Result<(), ApiError> {
@@ -2474,11 +2717,12 @@ fn normalize_route_rules(
     spec.error_page.take().filter(|s| !s.trim().is_empty());
   spec.error_page_404 =
     spec.error_page_404.take().filter(|s| !s.trim().is_empty());
+  spec.offline_page =
+    spec.offline_page.take().filter(|s| !s.trim().is_empty());
   if !spec.allow_ips.is_empty() {
     let mut normalized = BTreeSet::new();
     for raw in &spec.allow_ips {
-      let cidr = wharf_api_types::trusted_proxies::parse_cidr(raw)?;
-      normalized.insert(cidr.to_string());
+      normalized.insert(validate_allow_ip_entry(raw)?);
     }
     spec.allow_ips = normalized.into_iter().collect();
   }
@@ -2497,6 +2741,53 @@ fn normalize_route_rules(
       .map(|r| r.trim().trim_end_matches('.').to_ascii_lowercase())
       .collect();
     spec.allow_referers = normalized.into_iter().collect();
+  }
+  if !spec.upstream_backups.is_empty() {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in &spec.upstream_backups {
+      let item = raw.trim().to_string();
+      if !item.is_empty() && seen.insert(item.clone()) {
+        out.push(item);
+      }
+    }
+    spec.upstream_backups = out;
+  }
+  if !spec.well_known.is_empty() {
+    let mut normalized = BTreeMap::new();
+    for (k, v) in std::mem::take(&mut spec.well_known) {
+      let key = normalize_well_known_key(&k);
+      normalized.insert(key, v);
+    }
+    spec.well_known = normalized;
+  }
+  if let Some(cors) = &mut spec.cors {
+    cors.origins = cors
+      .origins
+      .iter()
+      .map(|o| o.trim().trim_end_matches('/').to_string())
+      .filter(|o| !o.is_empty())
+      .collect();
+    cors.methods = cors
+      .methods
+      .iter()
+      .map(|m| m.trim().to_ascii_uppercase())
+      .filter(|m| !m.is_empty())
+      .collect();
+    cors.headers = cors
+      .headers
+      .iter()
+      .map(|h| h.trim().to_string())
+      .filter(|h| !h.is_empty())
+      .collect();
+    if cors.origins.is_empty()
+      && cors.methods.is_empty()
+      && cors.headers.is_empty()
+      && !cors.credentials
+      && cors.max_age.is_none()
+    {
+      spec.cors = None;
+    }
   }
   Ok(())
 }
@@ -4569,6 +4860,7 @@ services:
     w.apply_changes(&[Change::RemoveService {
       name: "a".into(),
       purge_data: false,
+      routes: None,
     }])
     .unwrap();
     w.allocate_ports().unwrap();
@@ -4964,5 +5256,233 @@ services:
     assert!(
       w.validate().unwrap_err().message.contains("只有 header")
     );
+  }
+
+  #[test]
+  fn route_advanced_validation() {
+    let mut w = sample();
+    w.servers.insert(
+      "home".into(),
+      ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    w.apply_changes(&[
+      Change::UpsertGateway {
+        name: "edge".into(),
+        spec: serde_json::from_value(json!({
+          "kind": "caddy",
+          "server": "node1",
+          "default": true,
+          "layer4": [{
+            "listen": 5432,
+            "upstream": "127.0.0.1:5432",
+            "allow_ips": ["@server:home", "203.0.113.5"]
+          }]
+        }))
+        .unwrap(),
+      },
+      Change::UpsertRoute {
+        spec: serde_json::from_value(json!({
+          "hostname": "*.s3.example.test",
+          "upstream": "10.0.0.1:9000",
+          "allow_ips": ["@server:home"],
+          "upstream_protocol": "https",
+          "upstream_tls_insecure": true,
+          "upstream_backups": ["10.0.0.2:9000"],
+          "max_in_flight": 16,
+          "max_body_mb": 256,
+          "upstream_timeout_secs": 120,
+          "well_known": {"atproto-did": "did:plc:123"},
+          "cors": {"origins": ["https://app.example.test"], "credentials": true}
+        }))
+        .unwrap(),
+      },
+    ])
+    .unwrap();
+    w.validate().unwrap();
+    assert_eq!(
+      w.gateways["edge"].spec.layer4[0].allow_ips,
+      vec!["203.0.113.5/32", "@server:home"]
+    );
+
+    // 1. tls_insecure 不能配 http
+    let mut bad = w.clone();
+    bad
+      .routes
+      .get_mut("*.s3.example.test")
+      .unwrap()
+      .spec
+      .upstream_protocol =
+      Some(wharf_api_types::spec::UpstreamProtocol::Http);
+    assert!(bad.validate().is_err());
+
+    // 2. upstream_backups 禁止云厂商元数据地址
+    let mut bad = w.clone();
+    bad
+      .routes
+      .get_mut("*.s3.example.test")
+      .unwrap()
+      .spec
+      .upstream_backups = vec!["169.254.169.254:80".into()];
+    assert!(bad.validate().is_err());
+
+    // 3. CORS credentials 不能配 `*`
+    let mut bad = w.clone();
+    bad
+      .routes
+      .get_mut("*.s3.example.test")
+      .unwrap()
+      .spec
+      .cors
+      .as_mut()
+      .unwrap()
+      .origins = vec!["*".into()];
+    assert!(bad.validate().is_err());
+
+    // 4. @server:<不存在的机器> 在路由与四层均报错
+    let mut bad = w.clone();
+    bad
+      .routes
+      .get_mut("*.s3.example.test")
+      .unwrap()
+      .spec
+      .allow_ips = vec!["@server:missing".into()];
+    assert!(bad.validate().is_err());
+
+    let mut bad = w.clone();
+    bad.gateways.get_mut("edge").unwrap().spec.layer4[0].allow_ips =
+      vec!["@server:missing".into()];
+    assert!(bad.validate().is_err());
+
+    // 5. offline 不能同时指定 service 或 upstream，也不能和 redirect 混用
+    let mut bad = w.clone();
+    bad
+      .routes
+      .get_mut("*.s3.example.test")
+      .unwrap()
+      .spec
+      .offline = true;
+    assert!(bad.validate().is_err());
+
+    // 6. 泛子域名禁止单段通配 `*.com`
+    let mut bad = w.clone();
+    assert!(
+      bad
+        .apply_changes(&[Change::UpsertRoute {
+          spec: serde_json::from_value(json!({
+            "hostname": "*.com",
+            "upstream": "127.0.0.1:80"
+          }))
+          .unwrap(),
+        }])
+        .is_err()
+    );
+  }
+
+  #[test]
+  fn remove_service_route_dispositions() {
+    let setup = || {
+      let mut w = sample();
+      w.apply_changes(&[
+        Change::UpsertGateway {
+          name: "edge".into(),
+          spec: serde_json::from_value(json!({
+            "kind": "caddy", "server": "node1", "default": true
+          }))
+          .unwrap(),
+        },
+        Change::UpsertService {
+          no_defaults: false,
+          pins: None,
+          commit: None,
+          migrate: None,
+          name: "app".into(),
+          spec: image_service("node1"),
+          adopt: None,
+        },
+        Change::UpsertService {
+          no_defaults: false,
+          pins: None,
+          commit: None,
+          migrate: None,
+          name: "hub".into(),
+          spec: image_service("node1"),
+          adopt: None,
+        },
+        Change::UpsertRoute {
+          spec: serde_json::from_value(json!({
+            "hostname": "app.example.test",
+            "service": "app",
+            "rate_limit": 60
+          }))
+          .unwrap(),
+        },
+        Change::UpsertRoute {
+          spec: serde_json::from_value(json!({
+            "hostname": "hub.example.test",
+            "service": "hub",
+            "paths": [{"path": "/app/*", "service": "app"}]
+          }))
+          .unwrap(),
+        },
+      ])
+      .unwrap();
+      w.validate().unwrap();
+      w
+    };
+
+    // delete 模式：连带删除主路由并移除其他路由指向该服务的 path
+    let mut w_del = setup();
+    w_del
+      .apply_changes(&[Change::RemoveService {
+        name: "app".into(),
+        purge_data: false,
+        routes: Some(RemoveServiceRoutes::Delete),
+      }])
+      .unwrap();
+    w_del.validate().unwrap();
+    assert!(!w_del.routes.contains_key("app.example.test"));
+    assert!(w_del.routes["hub.example.test"].spec.paths.is_empty());
+
+    // redirect 模式：改整域名跳转并清理不兼容规则（如 rate_limit）
+    let mut w_redir = setup();
+    w_redir
+      .apply_changes(&[Change::RemoveService {
+        name: "app".into(),
+        purge_data: false,
+        routes: Some(RemoveServiceRoutes::Redirect {
+          target: "https://new.example.test".into(),
+          status: Some(302),
+        }),
+      }])
+      .unwrap();
+    w_redir.validate().unwrap();
+    let r = &w_redir.routes["app.example.test"].spec;
+    assert_eq!(
+      r.redirect.as_deref(),
+      Some("https://new.example.test")
+    );
+    assert_eq!(r.redirect_status, Some(302));
+    assert!(r.service.is_empty());
+    assert_eq!(r.rate_limit, None);
+
+    // offline 模式：改为 410 已下线页
+    let mut w_off = setup();
+    w_off
+      .apply_changes(&[Change::RemoveService {
+        name: "app".into(),
+        purge_data: false,
+        routes: Some(RemoveServiceRoutes::Offline {
+          page: Some("<h1>下线</h1>".into()),
+        }),
+      }])
+      .unwrap();
+    w_off.validate().unwrap();
+    let r = &w_off.routes["app.example.test"].spec;
+    assert!(r.offline);
+    assert_eq!(r.offline_page.as_deref(), Some("<h1>下线</h1>"));
+    assert!(r.service.is_empty());
   }
 }

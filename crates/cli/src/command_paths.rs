@@ -44,6 +44,7 @@ pub const MOVES: &[(&str, &str)] = &[
   ("exec", "server"),
   ("shell-log", "server"),
   ("share", "route"),
+  ("allow-me", "route"),
 ];
 
 pub fn group(name: &str) -> Option<&'static str> {

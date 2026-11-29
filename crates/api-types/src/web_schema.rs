@@ -17,6 +17,15 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::GatePassCreated>();
   let _ = generator.subschema_for::<view::ShareProtection>();
   let _ = generator.subschema_for::<view::ShareView>();
+  let _ = generator.subschema_for::<view::IpBanScopeKind>();
+  let _ = generator.subschema_for::<view::IpBanView>();
+  let _ = generator.subschema_for::<view::IpBanRequest>();
+  let _ = generator.subschema_for::<view::AllowLeaseTargetKind>();
+  let _ = generator.subschema_for::<view::AllowLeaseView>();
+  let _ = generator.subschema_for::<view::AllowMeRequest>();
+  let _ = generator.subschema_for::<view::IpAclSyncResult>();
+  let _ = generator.subschema_for::<view::IpBanCreateResult>();
+  let _ = generator.subschema_for::<view::AllowMeResult>();
   let _ = generator.subschema_for::<view::OidcView>();
   let _ = generator.subschema_for::<view::OidcSettingsRequest>();
   let _ = generator.subschema_for::<view::OidcSecretView>();

@@ -168,7 +168,10 @@ fn core_public_paths() -> String {
 }
 
 pub(crate) fn render_abort_order(out: &mut String, sites: &[Site]) {
-  if sites.iter().any(|s| s.protection.enabled()) {
+  if sites
+    .iter()
+    .any(|s| s.protection.enabled() || !s.banned_ips.is_empty())
+  {
     out.push_str("\torder abort first\n");
   } else if sites.iter().any(|s| s.internal || s.expires_at.is_some())
   {

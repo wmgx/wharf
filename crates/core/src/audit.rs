@@ -657,7 +657,7 @@ fn target_patterns(
     return Err(ApiError::invalid("审计目标应写成 类型/名称"));
   }
   let name = if kind == "route" {
-    crate::world::normalize_hostname(name)?
+    crate::world::normalize_route_hostname(name)?
   } else {
     name.to_string()
   };

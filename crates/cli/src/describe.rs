@@ -325,12 +325,17 @@ fn read_when_no_args(command: &str) -> bool {
       | "route guard"
       | "route headers"
       | "route error-page"
+      | "route upstream"
+      | "route traffic"
+      | "route cors"
+      | "route well-known"
       | "route add"
       | "alert set"
       | "alert options"
       | "token set"
       | "gate key set"
       | "share"
+      | "allow-me"
       | "sso email"
       | "secret restrict"
       | "external set"
@@ -370,6 +375,8 @@ fn effect(
       | "token explain"
       | "gate key list"
       | "gate pass list"
+      | "route ban list"
+      | "allow-me list"
       | "core snapshot list"
   ) {
     return ("read", &["admin"]);
@@ -547,6 +554,10 @@ fn effect(
         | "sso oidc"
         | "server prune"
         | "server image rm"
+        | "route ban add"
+        | "route ban rm"
+        | "allow-me"
+        | "allow-me rm"
     )
   {
     return ("direct", &["admin"]);
@@ -599,6 +610,11 @@ fn returns(command: &str) -> Option<&'static str> {
     "service list" | "service show" => "service_view",
     "gateway list" | "gateway show" => "gateway_view",
     "route list" => "route_view",
+    "route ban list" => "ip_ban",
+    "route ban add" => "ip_ban_created",
+    "route ban rm" | "allow-me rm" => "ip_acl_sync",
+    "allow-me list" => "allow_lease",
+    "allow-me" => "allow_me_result",
     "share list" => "share_view",
     "gate key list" => "gate_key",
     "gate pass list" => "gate_pass",
@@ -726,7 +742,9 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if command["read_when_no_args"] == true
         && !matches!(
           path,
-          ["token", "set"] | ["server", "watch-unit" | "baseline"]
+          ["token", "set"]
+            | ["allow-me"]
+            | ["server", "watch-unit" | "baseline"]
         )
         && has(&json!("read"))
       {

@@ -151,6 +151,7 @@ pub fn check_service_scope(
       | ["", "api", "runs", _, "logs"]
       | ["", "api", "plans" | "runs", _]
       | ["", "api", "kb", "incidents" | "decisions" | "handoffs"]
+      | ["", "api", "ip-acl", "leases"]
       | [
         "",
         "api",
@@ -177,12 +178,14 @@ pub fn check_service_scope(
       ["", "api", "routes", _, "cert", "retry"]
       | ["", "api", "routes", _, "failover"]
       | ["", "api", "routes", _, "sso", "test"]
+      | ["", "api", "ip-acl", "allow-me"]
       | ["", "api", "plan" | "apply"]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "runs", _, "cancel" | "retry"]
       | ["", "api", "convert", "docker-run"] => {
         *method == Method::POST
       }
+      ["", "api", "ip-acl", "leases", _] => *method == Method::DELETE,
       ["", "api", "routes", _, "note"] => *method == Method::PUT,
       ["", "api", "kb", "incidents" | "decisions" | "handoffs"] => {
         *method == Method::POST
@@ -444,7 +447,8 @@ pub fn require_plan_request(
     |route: &RouteSpec| route_spec_in_scope(services, route);
   let upsert_route =
     |route: &RouteSpec| -> Result<Option<String>, ApiError> {
-      let host = crate::world::normalize_hostname(&route.hostname)?;
+      let host =
+        crate::world::normalize_route_hostname(&route.hostname)?;
       let before = current.routes.get(&host).map(|r| &r.spec);
       Ok(
         (!route_allowed(route)
@@ -533,11 +537,28 @@ pub fn require_plan_request(
   }
   for change in &req.changes {
     let address = match change {
+      Change::RemoveService { name, routes, .. } => {
+        if !services.contains(name) {
+          Some(format!("service/{name}"))
+        } else {
+          if routes.is_some() {
+            for (host, r) in &current.routes {
+              let touches = r.spec.service == *name
+                || r.spec.paths.iter().any(|p| {
+                  p.service.as_deref() == Some(name.as_str())
+                });
+              if touches && !route_allowed(&r.spec) {
+                blocked.insert(format!("route/{host}"));
+              }
+            }
+          }
+          None
+        }
+      }
       Change::AdoptData { service: name, .. }
       | Change::EditServiceTags { name, .. }
       | Change::SetCrashGuard { name, .. }
       | Change::UpsertService { name, .. }
-      | Change::RemoveService { name, .. }
       | Change::RefreshImages { name, .. }
       | Change::RetagImage { name, .. } => {
         (!services.contains(name)).then(|| format!("service/{name}"))
@@ -563,7 +584,7 @@ pub fn require_plan_request(
       }
       Change::UpsertRoute { spec } => upsert_route(spec)?,
       Change::RemoveRoute { hostname } => {
-        let host = crate::world::normalize_hostname(hostname)?;
+        let host = crate::world::normalize_route_hostname(hostname)?;
         current
           .routes
           .get(&host)

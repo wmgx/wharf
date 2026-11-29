@@ -61,6 +61,13 @@ pub(crate) async fn check_entry(
   if route.disabled {
     return entry(true, "disabled", "路由已临时停用，跳过入口探测");
   }
+  if route.offline {
+    return entry(
+      true,
+      "offline",
+      "路由已设为已下线页，跳过入口探测",
+    );
+  }
   let upstream = if route.redirect.is_some() {
     None
   } else {
@@ -95,8 +102,12 @@ pub(crate) async fn check_entry(
     } else {
       None
     };
+    let probe_host = host
+      .strip_prefix("*.")
+      .map(|suffix| format!("wharf-probe.{suffix}"))
+      .unwrap_or_else(|| host.into());
     let job = GatewayProbeJob {
-      hostname: host.into(),
+      hostname: probe_host,
       path: path(snap, net, host, route).into(),
       tls: gw.tls != GatewayTls::Off,
       allow_pending_cert: gw.tls == GatewayTls::Auto,
@@ -242,7 +253,8 @@ async fn verify(
   }
   if gw.kind != GatewayKind::Caddy
     || route.cf_origin_only
-    || route.disabled
+    || route.is_inactive()
+    || crate::world::is_wildcard_hostname(host)
   {
     return Ok(local);
   }

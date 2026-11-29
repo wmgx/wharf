@@ -1290,6 +1290,9 @@ pub struct Layer4Forward {
   pub port: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub upstream: Option<String>,
+  /// 来源 IP / CIDR 白名单（支持 `@server:<机>` 动态跟随；非空时仅放行匹配来源，其余关闭连接）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allow_ips: Vec<String>,
 }
 
 /// 网关的证书方式。
@@ -1411,7 +1414,7 @@ pub struct RouteSpec {
     skip_serializing_if = "RouteHeadersSpec::is_empty"
   )]
   pub headers: RouteHeadersSpec,
-  /// 静态来源 IP / CIDR 白名单（非空时仅放行匹配来源，其余返回 403）。只支持 caddy 网关。
+  /// 来源 IP / CIDR 白名单（支持静态 IP/CIDR 与 `@server:<机>` 动态跟随；非空时仅放行匹配来源，其余返回 403）。只支持 caddy 网关。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub allow_ips: Vec<String>,
   /// 仅允许内网/组网来源访问的路径（外部访问返回 403）。只支持 caddy 网关。
@@ -1447,10 +1450,55 @@ pub struct RouteSpec {
   /// 临时分享允许解锁/访问的最大次数。与 `sso`、`auth` 互斥。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub share_max_uses: Option<u32>,
+  /// 显式上游协议（`http`/`https`/`h2c`/`grpc`/`grpcs`）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upstream_protocol: Option<UpstreamProtocol>,
+  /// 上游为自签 HTTPS/gRPCS 时忽略证书校验。仅配合 `https`/`grpcs` 使用，只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub upstream_tls_insecure: bool,
+  /// 外部上游备用地址列表（配合 `upstream` 使用，按顺序主备切换）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub upstream_backups: Vec<String>,
+  /// 上游失败重试与非幂等防重放策略。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upstream_retry: Option<UpstreamRetrySpec>,
+  /// 单路由最大并发在途请求数保护（超限短暂排队后返回 503）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-12+`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_in_flight: Option<u32>,
+  /// 流量场景预设（`stream` 流式、`long_conn` 长连接、`large_upload` 大文件上传）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub profile: Option<RouteProfile>,
+  /// 请求体大小上限（MB，1～102400；不填时 `large_upload` 预设默认 2048 MB）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_body_mb: Option<u32>,
+  /// 上游读写与响应头超时（秒，1～3600；覆写预设默认超时）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upstream_timeout_secs: Option<u32>,
+  /// 开启实时响应压缩（`encode zstd gzip`；`stream`/`grpc`/`grpcs` 自动跳过）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub compress: bool,
+  /// 开启浏览器端静态资源缓存头预设（对 `.js`/`.css`/图片/字体补 `Cache-Control`）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub cache_static: bool,
+  /// 公网隐藏上游 5xx 原始错误详情（替换为干净错误页，内网/组网来源保留原始响应）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub mask_5xx: bool,
+  /// `/.well-known/<键>` 静态验证文件内容（键为相对路径，如 `atproto-did`）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub well_known: BTreeMap<String, String>,
+  /// 路由级 CORS 跨域策略。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cors: Option<RouteCorsSpec>,
+  /// 服务已下线：不绑定服务或上游，保留路由与 DNS，返回 410 已下线页。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub offline: bool,
+  /// 自定义 410 已下线页 HTML（仅配合 `offline` 使用）。只支持 caddy 网关。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub offline_page: Option<String>,
 }
 
 impl RouteSpec {
-  /// 是否启用了 24-1 新增的 Caddy 专属路由规则（不含同时支持隧道的 `disabled`）。
+  /// 是否启用了 Caddy 专属路由规则（不含同时支持隧道的 `disabled` / `offline`）。
   pub fn has_caddy_route_rules(&self) -> bool {
     self.redirect_status.is_some()
       || self.default_path.is_some()
@@ -1466,10 +1514,29 @@ impl RouteSpec {
       || self.noindex
       || self.error_page.is_some()
       || self.error_page_404.is_some()
+      || self.upstream_protocol.is_some()
+      || self.upstream_tls_insecure
+      || !self.upstream_backups.is_empty()
+      || self.upstream_retry.is_some()
+      || self.max_in_flight.is_some()
+      || self.profile.is_some()
+      || self.max_body_mb.is_some()
+      || self.upstream_timeout_secs.is_some()
+      || self.compress
+      || self.cache_static
+      || self.mask_5xx
+      || !self.well_known.is_empty()
+      || self.cors.is_some()
+      || self.offline_page.is_some()
       || self
         .paths
         .iter()
         .any(|p| p.strip_prefix || p.rewrite.is_some())
+  }
+
+  /// 是否处于停用或已下线状态（不再转发上游流量）。
+  pub fn is_inactive(&self) -> bool {
+    self.disabled || self.offline
   }
 
   /// 是否处于网关层只读模式（仅放行 `GET`/`HEAD`/`OPTIONS`）。
@@ -1490,6 +1557,109 @@ impl RouteSpec {
   pub fn uses_gate(&self) -> bool {
     self.sso.is_some() || self.uses_share_gate()
   }
+}
+
+/// 路由上游传输协议。只支持 caddy 网关。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamProtocol {
+  Http,
+  Https,
+  H2c,
+  Grpc,
+  Grpcs,
+}
+
+/// 路由上游重试与防重放策略。只支持 caddy 网关。
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UpstreamRetrySpec {
+  /// 重试总时长（秒）；0 表示关闭重试，默认 8（0～60）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub duration_secs: Option<u16>,
+  /// 重试间隔（毫秒），默认 250（50～5000）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub interval_ms: Option<u32>,
+  /// 单次请求最多重试次数（0～10）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub retries: Option<u8>,
+  /// 是否允许重试非幂等方法（POST/PATCH/DELETE）；默认 false（仅重试 GET/HEAD/OPTIONS）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub non_idempotent: bool,
+}
+
+/// 路由流量场景预设。只支持 caddy 网关。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteProfile {
+  /// 流式输出（AI/SSE）：禁用响应缓冲、跳过压缩、长响应超时。
+  Stream,
+  /// 长连接（WebSocket/终端）：禁用响应缓冲、长读写超时。
+  LongConn,
+  /// 大文件上传/下载：放宽请求体大小上限（默认 2048 MB）与长读写超时。
+  LargeUpload,
+}
+
+/// 路由级 CORS 跨域策略。只支持 caddy 网关。
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RouteCorsSpec {
+  /// 允许的跨域来源（如 `https://app.example.com` 或 `*`）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub origins: Vec<String>,
+  /// 允许的 HTTP 方法（默认 GET, POST, PUT, PATCH, DELETE, OPTIONS）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub methods: Vec<String>,
+  /// 允许的请求头（默认 Authorization, Content-Type）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub headers: Vec<String>,
+  /// 是否允许携带凭证；不可与 `*` 来源同时开启。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub credentials: bool,
+  /// 预检响应缓存时间（秒，0～86400），默认 600。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_age: Option<u32>,
+}
+
+/// 删除服务时，指向该服务的路由去向。
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RemoveServiceRoutes {
+  /// 连带删除指向该服务的路由及其托管 DNS 记录。
+  Delete,
+  /// 将指向该服务的路由改为整域名跳转。
+  Redirect {
+    target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+  },
+  /// 将指向该服务的路由改为 410 已下线页，保留域名和 DNS。
+  Offline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<String>,
+  },
 }
 
 /// 子路径跳转规则。只支持 caddy 网关。
@@ -1954,6 +2124,9 @@ pub enum Change {
     /// 连同数据一起删：`/srv/<服务>` 目录和 compose 声明的命名卷。外部目录不动。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     purge_data: bool,
+    /// 删除服务时，指向该服务的路由去向（不填时若仍有路由引用则报错）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routes: Option<RemoveServiceRoutes>,
   },
   /// 检查更新：重新查镜像标签（image 来源）或分支（git 构建来源）现在对应的版本，有新版本时计划里会更新。
   RefreshImages {

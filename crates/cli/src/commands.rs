@@ -44,7 +44,9 @@ use crate::{
 };
 
 pub(crate) mod entry_protection;
+pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod route_advanced;
 pub(crate) mod route_rules;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
@@ -222,7 +224,7 @@ pub(crate) fn pretty<T: serde::Serialize>(value: &T) {
   }
 }
 
-fn out_quiet<T: serde::Serialize>(
+pub(crate) fn out_quiet<T: serde::Serialize>(
   j: bool,
   value: &T,
   keys: impl FnOnce(&T) -> Vec<String>,
@@ -489,6 +491,9 @@ async fn dispatch_command(
     }
     Command::Share { cmd, create } => {
       crate::share::run(c, cmd, *create, j).await
+    }
+    Command::AllowMe { cmd, create } => {
+      ip_acl::run_allow_me(c, cmd, *create, j).await
     }
     Command::Exec {
       server,
@@ -4837,11 +4842,28 @@ async fn service(
     ServiceCmd::Rm {
       name,
       purge_data,
+      routes,
+      redirect_status,
+      offline_page,
       apply,
     } => {
+      let routes = routes
+        .as_deref()
+        .map(|raw| {
+          route_advanced::parse_remove_service_routes(
+            raw,
+            redirect_status,
+            offline_page,
+          )
+        })
+        .transpose()?;
       changes(
         c,
-        vec![Change::RemoveService { name, purge_data }],
+        vec![Change::RemoveService {
+          name,
+          purge_data,
+          routes,
+        }],
         apply,
         j,
       )
@@ -5402,6 +5424,8 @@ async fn gateway(
       service,
       port,
       upstream,
+      allow_ip,
+      clear_allow_ips,
       rm,
       apply,
     } => {
@@ -5409,7 +5433,12 @@ async fn gateway(
         .get::<GatewayView>(&format!("/api/gateways/{}", seg(&name)))
         .await?
         .spec;
-      if !rm && service.is_none() && upstream.is_none() {
+      if !rm
+        && service.is_none()
+        && upstream.is_none()
+        && allow_ip.is_empty()
+        && !clear_allow_ips
+      {
         apply.check_read_only()?;
         let list: Vec<_> = spec
           .layer4
@@ -5424,6 +5453,11 @@ async fn gateway(
       }
       let listen =
         listen.ok_or_else(|| ApiError::invalid("要给 --listen"))?;
+      let existing = spec
+        .layer4
+        .iter()
+        .find(|f| f.listen == listen && f.udp == udp)
+        .cloned();
       let before = spec.layer4.len();
       spec.layer4.retain(|f| f.listen != listen || f.udp != udp);
       if rm {
@@ -5437,17 +5471,44 @@ async fn gateway(
           );
         }
       } else {
-        if service.is_none() && upstream.is_none() {
-          return Err(
-            ApiError::invalid("要给 --service 或 --upstream").into(),
-          );
+        let mut parsed_allow = Vec::new();
+        for raw in &allow_ip {
+          let entry = route_advanced::parse_allow_ip_arg(raw)?;
+          if !parsed_allow.contains(&entry) {
+            parsed_allow.push(entry);
+          }
         }
+        let (service, port, upstream, allow_ips) =
+          if service.is_none() && upstream.is_none() {
+            let Some(old) = existing else {
+              return Err(
+                ApiError::invalid("要给 --service 或 --upstream")
+                  .into(),
+              );
+            };
+            let ips = if clear_allow_ips {
+              Vec::new()
+            } else {
+              parsed_allow
+            };
+            (old.service, old.port, old.upstream, ips)
+          } else {
+            let ips = if clear_allow_ips {
+              Vec::new()
+            } else if !parsed_allow.is_empty() {
+              parsed_allow
+            } else {
+              existing.map(|e| e.allow_ips).unwrap_or_default()
+            };
+            (service, port, upstream, ips)
+          };
         spec.layer4.push(wharf_api_types::spec::Layer4Forward {
           listen,
           udp,
           service,
           port,
           upstream,
+          allow_ips,
         });
       }
       spec.layer4.sort_by_key(|f| (f.udp, f.listen));
@@ -6280,6 +6341,19 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     RouteCmd::ErrorPage(args) => {
       route_rules::run_error_page(c, args, j).await
     }
+    RouteCmd::Upstream(args) => {
+      route_advanced::run_upstream(c, args, j).await
+    }
+    RouteCmd::Traffic(args) => {
+      route_advanced::run_traffic(c, args, j).await
+    }
+    RouteCmd::Cors(args) => {
+      route_advanced::run_cors(c, args, j).await
+    }
+    RouteCmd::WellKnown(args) => {
+      route_advanced::run_well_known(c, args, j).await
+    }
+    RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {
       route_rules::run_set_disabled(c, hostname, true, apply, j).await
     }
