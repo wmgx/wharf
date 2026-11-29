@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, BuildFetch, BuildJob, BuildResult, OneTimeSecret,
-    ResolveCommit,
+    AgentOp, BuildFetch, BuildJob, BuildResult, BuildSecret,
+    OneTimeSecret, ResolveCommit,
   },
   build::{GIT_CREDENTIAL_HELPER, git_no_proxy},
   spec::{BuildSource, GitSource, ServiceSpec, Source},
@@ -34,6 +34,37 @@ pub(crate) fn old_git_agent(server: &str) -> ApiError {
     ),
   )
   .suggest("wharf upgrade")
+}
+
+pub(crate) fn old_build_v3_agent(
+  server: &str,
+  what: &str,
+) -> ApiError {
+  ApiError::new(
+    ErrorCode::AgentFailed,
+    format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
+  )
+  .with_hint(format!(
+    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf upgrade）"
+  ))
+  .suggest(format!("wharf server upgrade {server}"))
+}
+
+pub(crate) fn build_v3_feature(
+  build: &BuildSource,
+  no_cache: bool,
+) -> Option<&'static str> {
+  if !build.build_secrets.is_empty() {
+    Some("构建期密钥（build_secrets）")
+  } else if !build.build_args.is_empty() {
+    Some("构建参数（build_args）")
+  } else if build.target.is_some() {
+    Some("多阶段构建目标（target）")
+  } else if no_cache {
+    Some("无缓存重建（--no-cache）")
+  } else {
+    None
+  }
 }
 
 pub(crate) fn old_agent_warning(server: &str) -> String {
@@ -295,6 +326,7 @@ pub async fn ensure_image(
   snap: &Snapshot,
   service: &str,
   force: bool,
+  no_cache: bool,
   progress: &ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<Option<String>, ApiError> {
@@ -303,6 +335,9 @@ pub async fn ensure_image(
     return Ok(None);
   };
   let server = &row.spec.server;
+  let v3_conn = build_v3_feature(build, no_cache)
+    .map(|what| state.hub.build_v3_conn_id(server, what))
+    .transpose()?;
   let last =
     last_commit(state, service, &row.instance_id, build).await?;
   // 计划时固定的 commit 优先；没固定的（旧数据）沿用上次部署的，重新构建时拉最新。
@@ -312,6 +347,7 @@ pub async fn ensure_image(
     .or_else(|| if force { None } else { last.clone() });
   // 镜像名只看构建配置，换了 commit 名字不变，要强制重新构建。
   let force = force
+    || no_cache
     || row.commit.as_deref().is_some_and(|expected| {
       last.as_deref().is_none_or(|sha| !sha.starts_with(expected))
     })
@@ -324,52 +360,82 @@ pub async fn ensure_image(
       &commit[..commit.len().min(12)]
     ));
   }
+  let allowed = crate::secret_policy::service_secrets(
+    &snap.world,
+    service,
+    &snap.secrets,
+  );
   let fetch = code_fetch(
     state,
-    &crate::secret_policy::service_secrets(
-      &snap.world,
-      service,
-      &snap.secrets,
-    ),
+    &allowed,
     &format!("服务 {service}"),
     build.upload.as_ref(),
     build.git.as_ref(),
     pinned.clone(),
   )?;
+  let mut build_secrets =
+    Vec::with_capacity(build.build_secrets.len());
+  for (id, secret_name) in &build.build_secrets {
+    crate::secret_policy::reject_system_secret(
+      secret_name,
+      &format!("服务 {service}"),
+    )?;
+    let value =
+      allowed.get(secret_name).cloned().ok_or_else(|| {
+        ApiError::invalid(format!("密钥 {secret_name} 不存在"))
+          .suggest(format!("wharf secret set {secret_name}"))
+      })?;
+    build_secrets.push(BuildSecret {
+      id: id.clone(),
+      value: OneTimeSecret(value),
+    });
+  }
   let server_row = &snap.world.servers[server];
-  let result: BuildResult = state
-    .hub
-    .call(
-      server,
-      AgentOp::Build(Box::new(BuildJob {
-        expected_commit: build.git.as_ref().and(pinned.clone()),
-        service: service.to_string(),
-        image: render::build_image(service, build, &row.spec.ports),
-        fetch,
-        path: build.path.clone(),
-        dockerfile: build.dockerfile.clone(),
-        base: build.base.clone(),
-        start: build.start.clone(),
-        template: build.template.clone(),
-        install: build.install.clone(),
-        dockerfile_content: build.dockerfile_content.clone(),
-        port: render::build_port(&row.spec.ports),
-        build_env: server_row.settings.build_env.clone(),
-        force,
-        pull: snapshot::pull_policy(server_row),
-      })),
-      BUILD_TIMEOUT,
-      Some(progress.clone()),
-      cancel,
-    )
-    .await
-    .map_err(|e| {
-      if e.code == ErrorCode::Timeout && e.hint.is_none() {
-        e.with_hint("构建超过 60 分钟。国内机器可以给服务器配置 build_env（PIP_INDEX_URL、GOPROXY）")
-      } else {
-        e
-      }
-    })?;
+  let op = AgentOp::Build(Box::new(BuildJob {
+    expected_commit: build.git.as_ref().and(pinned.clone()),
+    service: service.to_string(),
+    image: render::build_image(service, build, &row.spec.ports),
+    fetch,
+    path: build.path.clone(),
+    dockerfile: build.dockerfile.clone(),
+    base: build.base.clone(),
+    start: build.start.clone(),
+    template: build.template.clone(),
+    install: build.install.clone(),
+    dockerfile_content: build.dockerfile_content.clone(),
+    port: render::build_port(&row.spec.ports),
+    build_env: server_row.settings.build_env.clone(),
+    build_args: build.build_args.clone(),
+    target: build.target.clone(),
+    build_secrets,
+    force,
+    no_cache,
+    pull: snapshot::pull_policy(server_row),
+  }));
+  let call = if let Some(conn) = v3_conn {
+    state
+      .hub
+      .call_bound(
+        (server, conn),
+        op,
+        BUILD_TIMEOUT,
+        Some(progress.clone()),
+        cancel,
+      )
+      .await
+  } else {
+    state
+      .hub
+      .call(server, op, BUILD_TIMEOUT, Some(progress.clone()), cancel)
+      .await
+  };
+  let result: BuildResult = call.map_err(|e| {
+    if e.code == ErrorCode::Timeout && e.hint.is_none() {
+      e.with_hint("构建超过 60 分钟。国内机器可以给服务器配置 build_env（PIP_INDEX_URL、GOPROXY）")
+    } else {
+      e
+    }
+  })?;
   // 跳过构建时镜像还是上次那份代码。
   Ok(result.commit.or(pinned))
 }
@@ -408,6 +474,13 @@ pub fn require_not_migrating(
   Ok(())
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RebuildRequest {
+  #[serde(default)]
+  pub no_cache: bool,
+}
+
 /// `POST /api/services/{name}/rebuild`：按固定的 commit 重新构建并部署（没固定过的拉最新代码）。
 pub async fn rebuild_now(
   axum::extract::State(s): axum::extract::State<
@@ -415,6 +488,7 @@ pub async fn rebuild_now(
   >,
   auth: crate::auth::Auth,
   axum::extract::Path(name): axum::extract::Path<String>,
+  body: Option<axum::Json<RebuildRequest>>,
 ) -> crate::api::ApiResult<wharf_api_types::plan::ApplyResponse> {
   auth.require(wharf_api_types::view::Perm::Apply)?;
   let snap = snapshot::load(&s.db).await?;
@@ -424,18 +498,25 @@ pub async fn rebuild_now(
     .services
     .get(&name)
     .ok_or_else(|| crate::api::service_not_found(&name))?;
-  if !matches!(row.spec.source, Source::Build(_)) {
+  let Source::Build(build) = &row.spec.source else {
     return Err(
       ApiError::invalid(format!("服务 {name} 不是从代码构建的"))
         .with_hint("镜像来源用 wharf service deploy 更新")
         .into(),
     );
+  };
+  let no_cache = body.is_some_and(|b| b.0.no_cache);
+  if let Some(what) = build_v3_feature(build, no_cache) {
+    s.hub.build_v3_conn_id(&row.spec.server, what)?;
   }
   Ok(axum::Json(
     crate::apply::start_task_by(
       s.clone(),
       format!("重新构建 {name}"),
-      crate::planner::Step::Rebuild { service: name },
+      crate::planner::Step::Rebuild {
+        service: name,
+        no_cache,
+      },
       Some(crate::apply::format_actor(&auth)),
     )
     .await?,
@@ -568,6 +649,7 @@ mod tests {
         &snap,
         "app",
         false,
+        false,
         &progress,
         &CancellationToken::new()
       )
@@ -576,6 +658,117 @@ mod tests {
       .as_deref(),
       Some(sha)
     );
+  }
+
+  #[tokio::test]
+  async fn rebuild_no_cache_roundtrip_and_compat() {
+    let legacy_step: crate::planner::Step = serde_json::from_value(
+      serde_json::json!({"kind": "rebuild", "service": "app"}),
+    )
+    .unwrap();
+    assert_eq!(
+      legacy_step,
+      crate::planner::Step::Rebuild {
+        service: "app".into(),
+        no_cache: false,
+      }
+    );
+    let empty_req: RebuildRequest =
+      serde_json::from_str("{}").unwrap();
+    assert!(!empty_req.no_cache);
+    let no_cache_req: RebuildRequest =
+      serde_json::from_str(r#"{"no_cache":true}"#).unwrap();
+    assert!(no_cache_req.no_cache);
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    std::sync::Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    let sha = "b".repeat(64);
+    let dir = crate::uploads::dir(&state);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{sha}.tar.gz")), b"ok").unwrap();
+    let mut snap = Snapshot::default();
+    snap.world.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    snap.secrets.insert("NPM_TOKEN".into(), "tok-9981".into());
+    let spec: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": {
+          "build": {
+            "upload": sha,
+            "dockerfile": "Dockerfile",
+            "build_args": {"NODE_ENV": "production"},
+            "target": "prod",
+            "build_secrets": {"npmrc": "NPM_TOKEN"}
+          }
+        }
+      }))
+      .unwrap();
+    snap.world.services.insert(
+      "app".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        instance_id: "svc_1".into(),
+        spec,
+        host_ports: Default::default(),
+        import: None,
+        pins: Default::default(),
+        commit: None,
+        version: 1,
+      },
+    );
+    state.hub.mock_agent("s1", false, |op| {
+      let AgentOp::Build(job) = op else {
+        panic!("意外的 agent 请求");
+      };
+      assert!(job.no_cache && job.force);
+      assert_eq!(
+        job.build_args.get("NODE_ENV").map(String::as_str),
+        Some("production")
+      );
+      assert_eq!(job.target.as_deref(), Some("prod"));
+      assert_eq!(job.build_secrets.len(), 1);
+      assert_eq!(job.build_secrets[0].id, "npmrc");
+      assert_eq!(job.build_secrets[0].value.0, "tok-9981");
+      Ok(serde_json::json!({"skipped": false}))
+    });
+    let progress: ProgressFn = std::sync::Arc::new(|_| {});
+    // 旧 agent 未报 build_v3 时被拦截，不发出任何 RPC。
+    assert_eq!(
+      ensure_image(
+        &state,
+        &snap,
+        "app",
+        true,
+        true,
+        &progress,
+        &CancellationToken::new()
+      )
+      .await
+      .unwrap_err()
+      .code,
+      ErrorCode::AgentFailed
+    );
+    state.hub.enable_mock_build_v3("s1");
+    ensure_image(
+      &state,
+      &snap,
+      "app",
+      true,
+      true,
+      &progress,
+      &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
   }
 
   #[tokio::test]

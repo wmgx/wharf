@@ -111,7 +111,7 @@ pub(crate) fn steps_scope(steps: &[StepPlan]) -> BTreeSet<Target> {
   for step in steps {
     let target = match &step.step {
       Step::ServiceUp { service, .. }
-      | Step::Rebuild { service }
+      | Step::Rebuild { service, .. }
       | Step::VolumeSync { service, .. }
       | Step::Backup { service, .. }
       | Step::Restore { service, .. }

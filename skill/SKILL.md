@@ -51,7 +51,7 @@ wharf service history app --json
 wharf service rollback app --json
 ```
 
-三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、Dockerfile 和默认端口。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
+三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、包管理器（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`）、Dockerfile 和默认端口；源码构建支持 `--build-arg`、`--target`、`--build-secret`（敏感构建凭据勿放 `--build-arg`）以及 `wharf service rebuild <名> --no-cache`。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
 更新已有服务时只传要调整的参数。执行后检查 `service show` 和日志，回滚可用 `--to <部署记录ID>` 指定版本。
 
 `wharf service restart app --json` 会立即重启指定服务，省略 `--apply` 也会执行。先用 `wharf service show app --json` 和 `wharf inspect refs service/app --json` 核对运行状态和依赖，再获准重启。

@@ -280,6 +280,15 @@ pub struct BuildSource {
   /// 存在 Wharf 里的 Dockerfile 内容，优先于代码里的 Dockerfile 和模板。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dockerfile_content: Option<String>,
+  /// 传给 `docker build --build-arg` 的非敏感构建参数。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub build_args: BTreeMap<String, String>,
+  /// 多阶段 Dockerfile 的目标阶段（`docker build --target`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target: Option<String>,
+  /// 构建期 BuildKit 密钥映射：`BuildKit secret id -> Wharf 密钥名`。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub build_secrets: BTreeMap<String, String>,
 }
 
 #[derive(

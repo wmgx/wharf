@@ -140,7 +140,12 @@ function SettingsFields({ svc, active, draft, set, dirty, changed, onReset, onSu
           <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `检查 ${svc.name} 的 ${image} 的更新`, changes: [{ op: "refresh_images", name: svc.name, image }] })}>检查更新</Button>
         </div>)}
       </div>}
-      {build && <BuildEditor value={how} onChange={(value) => { setHow(value); set({ source: { build: { git: build.git, path: build.path, ...cleanHow(value) } } }); }} />}
+      {build && <BuildEditor value={how} onChange={(value) => {
+        setHow(value);
+        const nextHow = cleanHow(value);
+        const nextTarget = nextHow.template || nextHow.base || nextHow.install || nextHow.start ? undefined : build.target;
+        set({ source: { build: { ...build, ...nextHow, target: nextTarget } } });
+      }} />}
       {svc.import && <div className="text-xs text-muted-foreground">
         {importText(svc.import)}
       </div>}

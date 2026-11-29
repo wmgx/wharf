@@ -322,6 +322,7 @@ async fn handshake(
     container_probe: true,
     files_v2: true,
     extra_logs_v1: true,
+    build_v3: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

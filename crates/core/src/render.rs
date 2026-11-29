@@ -4486,4 +4486,32 @@ mod tests {
       "reverse_proxy 127.0.0.1:8080 {\n\t\timport wharf_upstream\n\t}"
     ));
   }
+
+  #[test]
+  fn legacy_build_source_hash_unchanged() {
+    let legacy_json = serde_json::json!({
+      "upload": "a".repeat(64),
+      "template": "python"
+    });
+    let build: BuildSource =
+      serde_json::from_value(legacy_json.clone()).unwrap();
+    let roundtrip = serde_json::to_value(&build).unwrap();
+    assert_eq!(roundtrip, legacy_json);
+    assert!(roundtrip.get("build_args").is_none());
+    assert!(roundtrip.get("target").is_none());
+    assert!(roundtrip.get("build_secrets").is_none());
+    let expected_input =
+      serde_json::json!({ "build": legacy_json, "port": 8000 });
+    let expected = format!(
+      "wharf-build/app:{}",
+      &hash(&expected_input.to_string())[..12]
+    );
+    let ports = [PortSpec {
+      name: "http".into(),
+      container: Some(8000),
+      host: None,
+      udp: false,
+    }];
+    assert_eq!(build_image("app", &build, &ports), expected);
+  }
 }

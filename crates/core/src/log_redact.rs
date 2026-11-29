@@ -89,6 +89,11 @@ pub fn service_values(spec: &ServiceSpec) -> Vec<String> {
   for (key, text) in &spec.env {
     value(&mut out, text, redact::is_sensitive_env_key(key));
   }
+  if let Source::Build(build) = &spec.source {
+    for (key, text) in &build.build_args {
+      value(&mut out, text, redact::is_sensitive_env_key(key));
+    }
+  }
   if let Source::Compose {
     content: Some(content),
     ..

@@ -16,7 +16,54 @@ pub const GO_BASE: &str = "golang:1.25-alpine";
 pub const GO_RUNTIME: &str = "alpine:3.22";
 pub const PYTHON_BASE: &str = "python:3.13-slim";
 pub const NODE_BASE: &str = "node:22-bookworm-slim";
+pub const BUN_BASE: &str = "oven/bun:1-slim";
+pub const UV_IMAGE: &str = "ghcr.io/astral-sh/uv:0.7";
 pub const STATIC_BASE: &str = "caddy:2-alpine";
+
+pub const MAX_BUILD_ARGS: usize = 64;
+pub const MAX_BUILD_ARG_VALUE: usize = 4096;
+pub const MAX_BUILD_SECRETS: usize = 32;
+
+/// `build_args` 键名：合法 Dockerfile ARG 标识符，且避开宿主机/Docker 进程高危变量名。
+pub fn is_valid_build_arg_key(key: &str) -> bool {
+  let bytes = key.as_bytes();
+  if bytes.is_empty()
+    || bytes.len() > 128
+    || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+    || !bytes
+      .iter()
+      .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+  {
+    return false;
+  }
+  let upper = key.to_ascii_uppercase();
+  !matches!(upper.as_str(), "PATH" | "HOME" | "TMPDIR")
+    && !["DOCKER_", "BUILDX_", "WHARF_", "LD_", "DYLD_", "XDG_"]
+      .iter()
+      .any(|prefix| upper.starts_with(prefix))
+}
+
+/// 多阶段 Dockerfile 目标阶段名：首字符字母或数字，其余限 `[A-Za-z0-9._-]`。
+pub fn is_valid_build_target(target: &str) -> bool {
+  let bytes = target.as_bytes();
+  !bytes.is_empty()
+    && bytes.len() <= 128
+    && bytes[0].is_ascii_alphanumeric()
+    && bytes.iter().all(|&b| {
+      b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+    })
+}
+
+/// BuildKit `--secret id=<id>` 的 id：首字符字母或数字，其余限 `[A-Za-z0-9._-]`。
+pub fn is_valid_build_secret_id(id: &str) -> bool {
+  let bytes = id.as_bytes();
+  !bytes.is_empty()
+    && bytes.len() <= 64
+    && bytes[0].is_ascii_alphanumeric()
+    && bytes.iter().all(|&b| {
+      b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+    })
+}
 
 /// 可选的模板：（id，名字，默认基础镜像）。
 pub const TEMPLATES: [(&str, &str, &str); 4] = [
@@ -51,6 +98,8 @@ pub struct Options<'a> {
 pub struct Generated {
   /// 用的模板：`go` / `node` / `python` / `static`。
   pub language: &'static str,
+  /// 识别到的包管理器（`go`/`pip`/`uv`/`npm`/`pnpm`/`yarn`/`bun`）。
+  pub package_manager: Option<&'static str>,
   pub dockerfile: String,
   /// 给人看的启动方式。
   pub start: String,
@@ -172,6 +221,7 @@ pub fn detect(
 fn has_python_files(tree: &dyn SourceTree) -> bool {
   tree.exists("requirements.txt")
     || tree.exists("pyproject.toml")
+    || tree.exists("uv.lock")
     || tree.list("").iter().any(|f| f.ends_with(".py"))
 }
 
@@ -243,9 +293,9 @@ ARG GOPROXY
 ARG GOSUMDB
 WORKDIR /src
 COPY go.mod{sum} ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/app {pkg}
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -trimpath -tags timetzdata -ldflags="-s -w" -o /out/app {pkg}
 
 FROM {GO_RUNTIME}
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -258,6 +308,7 @@ EXPOSE {port}
   );
   Ok(Generated {
     language: "go",
+    package_manager: Some("go"),
     dockerfile,
     start: opts
       .start
@@ -376,6 +427,37 @@ fn python(
     )?,
   };
   let base = opts.base.unwrap_or(PYTHON_BASE);
+  let use_uv = opts.install.is_none()
+    && tree.exists("uv.lock")
+    && pyproject.is_some();
+  if use_uv {
+    let steps = python_uv_install(start.extra, true);
+    let dockerfile = format!(
+      r#"# Wharf 按 Python 模板生成
+FROM {UV_IMAGE} AS uv
+
+FROM {base}
+ARG PIP_INDEX_URL
+ARG PIP_TRUSTED_HOST
+ARG UV_DEFAULT_INDEX
+ENV PYTHONUNBUFFERED=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PATH="/app/.venv/bin:$PATH" PORT={port}
+WORKDIR /app
+{steps}
+EXPOSE {port}
+{run}
+"#,
+      port = opts.port,
+      steps = steps.join("\n"),
+      run = cmd_line(&start.cmd),
+    );
+    return Ok(Generated {
+      language: "python",
+      package_manager: Some("uv"),
+      dockerfile,
+      start: start.cmd,
+      images: vec![UV_IMAGE.to_string(), base.to_string()],
+    });
+  }
   let steps = python_install(
     requirements.as_deref(),
     pyproject.as_deref(),
@@ -388,7 +470,7 @@ fn python(
 FROM {base}
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PORT={port}
+ENV PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PORT={port}
 WORKDIR /app
 {steps}
 EXPOSE {port}
@@ -400,6 +482,7 @@ EXPOSE {port}
   );
   Ok(Generated {
     language: "python",
+    package_manager: Some("pip"),
     dockerfile,
     start: start.cmd,
     images: vec![base.to_string()],
@@ -504,6 +587,28 @@ fn requirements_needs_tree(req: &str) -> bool {
   })
 }
 
+fn python_uv_install(extra: Option<&str>, copy: bool) -> Vec<String> {
+  let mut steps = vec!["COPY --from=uv /uv /bin/uv".to_string()];
+  if copy {
+    steps.push("COPY pyproject.toml uv.lock ./".into());
+    steps.push(
+      r#"RUN --mount=type=cache,target=/root/.cache/uv UV_DEFAULT_INDEX="${UV_DEFAULT_INDEX:-$PIP_INDEX_URL}" uv sync --frozen --no-dev --no-install-project"#
+        .into(),
+    );
+    steps.push("COPY . .".into());
+  }
+  steps.push(
+    r#"RUN --mount=type=cache,target=/root/.cache/uv UV_DEFAULT_INDEX="${UV_DEFAULT_INDEX:-$PIP_INDEX_URL}" uv sync --frozen --no-dev --no-editable"#
+      .into(),
+  );
+  if let Some(extra) = extra {
+    steps.push(format!(
+      r#"RUN --mount=type=cache,target=/root/.cache/uv UV_DEFAULT_INDEX="${{UV_DEFAULT_INDEX:-$PIP_INDEX_URL}}" uv pip install --python /app/.venv/bin/python {extra}"#
+    ));
+  }
+  steps
+}
+
 fn python_install(
   requirements: Option<&str>,
   pyproject: Option<&str>,
@@ -517,7 +622,10 @@ fn python_install(
     && requirements.is_some_and(|r| !requirements_needs_tree(r));
   if early_install {
     steps.push("COPY requirements.txt ./".into());
-    steps.push("RUN pip install -r requirements.txt".into());
+    steps.push(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt"
+        .into(),
+    );
   }
   if copy {
     steps.push("COPY . .".into());
@@ -525,14 +633,22 @@ fn python_install(
   if let Some(install) = install {
     steps.push(run_line(install));
   } else if requirements.is_some() && !early_install {
-    steps.push("RUN pip install -r requirements.txt".into());
+    steps.push(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt"
+        .into(),
+    );
   } else if requirements.is_none()
     && pyproject.is_some_and(|p| p.contains("[project]"))
   {
-    steps.push("RUN pip install --no-cache-dir .".into());
+    steps.push(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install ."
+        .into(),
+    );
   }
   if let Some(extra) = extra {
-    steps.push(format!("RUN pip install {extra}"));
+    steps.push(format!(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install {extra}"
+    ));
   }
   steps
 }
@@ -544,6 +660,99 @@ fn run_line(script: &str) -> String {
   format!("RUN {json}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodePm {
+  Npm,
+  Pnpm,
+  Yarn { berry: bool },
+  Bun,
+}
+
+impl NodePm {
+  fn name(self) -> &'static str {
+    match self {
+      Self::Npm => "npm",
+      Self::Pnpm => "pnpm",
+      Self::Yarn { .. } => "yarn",
+      Self::Bun => "bun",
+    }
+  }
+
+  fn uses_corepack(self) -> bool {
+    matches!(self, Self::Pnpm | Self::Yarn { berry: true })
+  }
+
+  fn build_cmd(self) -> &'static str {
+    match self {
+      Self::Npm => "RUN npm run build",
+      Self::Pnpm => "RUN pnpm run build",
+      Self::Yarn { .. } => "RUN yarn build",
+      Self::Bun => "RUN bun run build",
+    }
+  }
+
+  fn start_script_cmd(self) -> &'static str {
+    match self {
+      Self::Npm => "npm start",
+      Self::Pnpm => "pnpm start",
+      Self::Yarn { .. } => "yarn start",
+      Self::Bun => "bun run start",
+    }
+  }
+
+  fn runtime_bin(self) -> &'static str {
+    match self {
+      Self::Bun => "bun",
+      _ => "node",
+    }
+  }
+}
+
+fn detect_node_pm(
+  tree: &dyn SourceTree,
+  pkg: &serde_json::Value,
+) -> NodePm {
+  if let Some(pm) = pkg["packageManager"].as_str() {
+    if pm.starts_with("bun@") {
+      return NodePm::Bun;
+    }
+    if pm.starts_with("pnpm@") {
+      return NodePm::Pnpm;
+    }
+    if pm.starts_with("yarn@") {
+      return NodePm::Yarn {
+        berry: !pm.starts_with("yarn@1."),
+      };
+    }
+    if pm.starts_with("npm@") {
+      return NodePm::Npm;
+    }
+  }
+  if tree.exists("bun.lock") || tree.exists("bun.lockb") {
+    return NodePm::Bun;
+  }
+  if tree.exists("pnpm-lock.yaml") {
+    return NodePm::Pnpm;
+  }
+  if tree.exists("yarn.lock") {
+    return NodePm::Yarn {
+      berry: tree.exists(".yarnrc.yml"),
+    };
+  }
+  NodePm::Npm
+}
+
+fn node_preamble(pm: NodePm) -> String {
+  let mut lines = vec!["ARG NPM_CONFIG_REGISTRY"];
+  if pm.uses_corepack() {
+    lines.push("ARG COREPACK_NPM_REGISTRY");
+    lines.push("ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0");
+  } else if matches!(pm, NodePm::Yarn { berry: false }) {
+    lines.push("ARG YARN_REGISTRY");
+  }
+  lines.join("\n")
+}
+
 struct NodeStart {
   cmd: String,
   verify: Option<String>,
@@ -553,13 +762,15 @@ fn node_start(
   tree: &dyn SourceTree,
   pkg: &serde_json::Value,
   build: bool,
+  pm: NodePm,
 ) -> Option<NodeStart> {
   if pkg["scripts"]["start"].is_string() {
     return Some(NodeStart {
-      cmd: "npm start".into(),
+      cmd: pm.start_script_cmd().into(),
       verify: None,
     });
   }
+  let bin = pm.runtime_bin();
   if let Some(main) =
     pkg["main"].as_str().map(|s| s.trim_start_matches("./"))
     && !main.is_empty()
@@ -572,18 +783,154 @@ fn node_start(
     let exists = tree.exists(main);
     if exists || build {
       return Some(NodeStart {
-        cmd: format!("node ./{main}"),
+        cmd: format!("{bin} ./{main}"),
         verify: (!exists).then(|| main.to_string()),
       });
     }
   }
-  ["server.js", "index.js", "app.js", "main.js"]
-    .into_iter()
+  let candidates: &[&str] = if pm == NodePm::Bun {
+    &[
+      "server.ts",
+      "index.ts",
+      "app.ts",
+      "main.ts",
+      "server.js",
+      "index.js",
+      "app.js",
+      "main.js",
+    ]
+  } else {
+    &["server.js", "index.js", "app.js", "main.js"]
+  };
+  candidates
+    .iter()
+    .copied()
     .find(|file| tree.exists(file))
     .map(|file| NodeStart {
-      cmd: format!("node {file}"),
+      cmd: format!("{bin} {file}"),
       verify: None,
     })
+}
+
+fn node_install_steps(
+  tree: &dyn SourceTree,
+  pm: NodePm,
+  install: Option<&str>,
+) -> Vec<String> {
+  let mut steps = Vec::new();
+  if pm.uses_corepack() {
+    let tool = if pm == NodePm::Pnpm { "pnpm" } else { "yarn" };
+    steps.push(format!(
+      r#"RUN --mount=type=cache,target=/root/.cache/node/corepack COREPACK_NPM_REGISTRY="${{COREPACK_NPM_REGISTRY:-$NPM_CONFIG_REGISTRY}}" corepack enable {tool}"#
+    ));
+  }
+  if let Some(install) = install {
+    steps.push("COPY . .".to_string());
+    steps.push(run_line(install));
+    return steps;
+  }
+  if tree.exists("package.json") {
+    match pm {
+      NodePm::Npm => {
+        let lock = tree.exists("package-lock.json");
+        steps.push(
+          if lock {
+            "COPY package.json package-lock.json ./"
+          } else {
+            "COPY package.json ./"
+          }
+          .to_string(),
+        );
+        steps.push(
+          if lock {
+            "RUN --mount=type=cache,target=/root/.npm npm ci"
+          } else {
+            "RUN --mount=type=cache,target=/root/.npm npm install"
+          }
+          .to_string(),
+        );
+      }
+      NodePm::Pnpm => {
+        let mut files = vec!["package.json"];
+        let lock = tree.exists("pnpm-lock.yaml");
+        if lock {
+          files.push("pnpm-lock.yaml");
+        }
+        if tree.exists("pnpm-workspace.yaml") {
+          files.push("pnpm-workspace.yaml");
+        }
+        steps.push(format!("COPY {} ./", files.join(" ")));
+        steps.push(
+          if lock {
+            "RUN --mount=type=cache,target=/root/.pnpm-store pnpm install --frozen-lockfile --store-dir /root/.pnpm-store"
+          } else {
+            "RUN --mount=type=cache,target=/root/.pnpm-store pnpm install --store-dir /root/.pnpm-store"
+          }
+          .to_string(),
+        );
+      }
+      NodePm::Yarn { berry: true } => {
+        let mut files = vec!["package.json"];
+        let lock = tree.exists("yarn.lock");
+        if lock {
+          files.push("yarn.lock");
+        }
+        if tree.exists(".yarnrc.yml") {
+          files.push(".yarnrc.yml");
+        }
+        steps.push(format!("COPY {} ./", files.join(" ")));
+        steps.push(
+          if lock {
+            "RUN --mount=type=cache,target=/root/.yarn/berry/cache yarn install --immutable"
+          } else {
+            "RUN --mount=type=cache,target=/root/.yarn/berry/cache yarn install"
+          }
+          .to_string(),
+        );
+      }
+      NodePm::Yarn { berry: false } => {
+        let lock = tree.exists("yarn.lock");
+        steps.push(
+          if lock {
+            "COPY package.json yarn.lock ./"
+          } else {
+            "COPY package.json ./"
+          }
+          .to_string(),
+        );
+        steps.push(
+          if lock {
+            r#"RUN --mount=type=cache,target=/root/.cache/yarn YARN_CACHE_FOLDER=/root/.cache/yarn YARN_REGISTRY="${YARN_REGISTRY:-$NPM_CONFIG_REGISTRY}" yarn install --frozen-lockfile"#
+          } else {
+            r#"RUN --mount=type=cache,target=/root/.cache/yarn YARN_CACHE_FOLDER=/root/.cache/yarn YARN_REGISTRY="${YARN_REGISTRY:-$NPM_CONFIG_REGISTRY}" yarn install"#
+          }
+          .to_string(),
+        );
+      }
+      NodePm::Bun => {
+        let mut files = vec!["package.json"];
+        let has_text = tree.exists("bun.lock");
+        let has_bin = tree.exists("bun.lockb");
+        if has_text {
+          files.push("bun.lock");
+        }
+        if has_bin {
+          files.push("bun.lockb");
+        }
+        steps.push(format!("COPY {} ./", files.join(" ")));
+        steps.push(
+          if has_text || has_bin {
+            "RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile"
+          } else {
+            "RUN --mount=type=cache,target=/root/.bun/install/cache bun install"
+          }
+          .to_string(),
+        );
+      }
+    }
+  }
+  steps.push("COPY . .".to_string());
+  steps
 }
 
 fn node(
@@ -594,12 +941,13 @@ fn node(
     .read("package.json")
     .and_then(|s| serde_json::from_str(&s).ok())
     .unwrap_or_default();
+  let pm = detect_node_pm(tree, &pkg);
   let has_build = pkg["scripts"]["build"].is_string();
   let req = tree.read("requirements.txt");
   let project = tree.read("pyproject.toml");
   let (start, verify, extra, mixed) = if let Some(cmd) = opts.start {
     (cmd.to_string(), None, None, has_build && runs_python(cmd))
-  } else if let Some(start) = node_start(tree, &pkg, has_build) {
+  } else if let Some(start) = node_start(tree, &pkg, has_build, pm) {
     (start.cmd, start.verify, None, false)
   } else if has_build
     && opts.template.is_none()
@@ -612,56 +960,42 @@ fn node(
     return Err(ApiError::invalid("猜不出 Node 服务的启动命令")
       .with_hint("在 package.json 里加 start 脚本，或用 --start 指定，监听端口用环境变量 $PORT"));
   };
-  let base = opts.base.unwrap_or(NODE_BASE);
-  let mut steps = Vec::new();
-  match opts.install {
-    Some(install) => {
-      steps.push("COPY . .".to_string());
-      steps.push(run_line(install));
-    }
-    None => {
-      let lock = tree.exists("package-lock.json");
-      if tree.exists("package.json") {
-        steps.push(
-          if lock {
-            "COPY package.json package-lock.json ./"
-          } else {
-            "COPY package.json ./"
-          }
-          .to_string(),
-        );
-        steps.push(
-          if lock {
-            "RUN npm ci"
-          } else {
-            "RUN npm install"
-          }
-          .to_string(),
-        );
-      }
-      steps.push("COPY . .".to_string());
-    }
-  }
+  let default_base = if pm == NodePm::Bun {
+    BUN_BASE
+  } else {
+    NODE_BASE
+  };
+  let base = opts.base.unwrap_or(default_base);
+  let mut steps = node_install_steps(tree, pm, opts.install);
   if has_build {
-    steps.push("RUN npm run build".into());
+    steps.push(pm.build_cmd().into());
   }
   if let Some(entry) = &verify {
     steps.push(format!("RUN test -f '{entry}' || {{ echo '构建完成但找不到 package.json 声明的入口文件：{entry}' >&2; exit 1; }}"));
   }
   if mixed {
-    let pip = python_install(
-      req.as_deref(),
-      project.as_deref(),
-      None,
-      extra,
-      false,
-    );
-    return Ok(node_then_python(opts, base, steps, start, &pip));
+    let py_uv = tree.exists("uv.lock") && project.is_some();
+    let py_steps = if py_uv {
+      python_uv_install(extra, false)
+    } else {
+      python_install(
+        req.as_deref(),
+        project.as_deref(),
+        None,
+        extra,
+        false,
+      )
+    };
+    return Ok(node_then_python(
+      opts, base, pm, steps, start, &py_steps, py_uv,
+    ));
   }
+  let preamble = node_preamble(pm);
+  let bin = pm.runtime_bin();
   let dockerfile = format!(
     r#"# Wharf 按 Node 模板生成
 FROM {base}
-ARG NPM_CONFIG_REGISTRY
+{preamble}
 ENV PORT={port}
 WORKDIR /app
 {steps}
@@ -672,12 +1006,13 @@ EXPOSE {port}
     steps = steps.join("\n"),
     run = match verify {
       Some(entry) =>
-        format!("CMD {}", serde_json::json!(["node", entry])),
+        format!("CMD {}", serde_json::json!([bin, entry])),
       None => cmd_line(&start),
     },
   );
   Ok(Generated {
     language: "node",
+    package_manager: Some(pm.name()),
     dockerfile,
     start,
     images: vec![base.to_string()],
@@ -715,14 +1050,33 @@ fn runs_python(start: &str) -> bool {
 fn node_then_python(
   opts: &Options,
   base: &str,
+  pm: NodePm,
   steps: Vec<String>,
   start: String,
-  pip: &[String],
+  py_steps: &[String],
+  py_uv: bool,
 ) -> Generated {
+  let preamble = node_preamble(pm);
+  let uv_stage = if py_uv {
+    format!("FROM {UV_IMAGE} AS uv\n\n")
+  } else {
+    String::new()
+  };
+  let py_env = if py_uv {
+    format!(
+      "ARG UV_DEFAULT_INDEX\nENV PYTHONUNBUFFERED=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PATH=\"/app/.venv/bin:$PATH\" PORT={}",
+      opts.port
+    )
+  } else {
+    format!(
+      "ENV PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PORT={}",
+      opts.port
+    )
+  };
   let dockerfile = format!(
     r#"# Wharf 按 Node 模板生成：Node 构建，Python 运行
-FROM {base} AS build
-ARG NPM_CONFIG_REGISTRY
+{uv_stage}FROM {base} AS build
+{preamble}
 WORKDIR /app
 {steps}
 RUN rm -rf node_modules
@@ -730,23 +1084,30 @@ RUN rm -rf node_modules
 FROM {PYTHON_BASE}
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
-ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PORT={port}
+{py_env}
 WORKDIR /app
 COPY --from=build /app /app
-{pip}
+{py_steps}
 EXPOSE {port}
 {run}
 "#,
     port = opts.port,
     steps = steps.join("\n"),
     run = cmd_line(&start),
-    pip = pip.join("\n"),
+    py_steps = py_steps.join("\n"),
   );
+  let mut images = Vec::new();
+  if py_uv {
+    images.push(UV_IMAGE.to_string());
+  }
+  images.push(base.to_string());
+  images.push(PYTHON_BASE.to_string());
   Generated {
     language: "node_then_python",
+    package_manager: Some(if py_uv { "uv" } else { pm.name() }),
     dockerfile,
     start,
-    images: vec![base.to_string(), PYTHON_BASE.to_string()],
+    images,
   }
 }
 
@@ -770,6 +1131,7 @@ EXPOSE {port}
   );
   Generated {
     language: "static",
+    package_manager: None,
     dockerfile,
     start,
     images: vec![base.to_string()],
@@ -971,7 +1333,7 @@ dependencies = [
     assert_eq!(g.default_port(), 8000);
     assert_eq!(g.images, [NODE_BASE, PYTHON_BASE]);
     assert!(g.dockerfile.contains(
-      "RUN pip install --no-cache-dir .\nRUN pip install uvicorn"
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install .\nRUN --mount=type=cache,target=/root/.cache/pip pip install uvicorn"
     ));
   }
 
@@ -986,7 +1348,7 @@ dependencies = [
       ("main.py", "app = FastAPI()"),
     ]));
     let g = generate(&tree, &opts(None)).unwrap();
-    assert!(g.dockerfile.contains("COPY . .\nRUN pip install -r requirements.txt\nRUN pip install uvicorn"));
+    assert!(g.dockerfile.contains("COPY . .\nRUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt\nRUN --mount=type=cache,target=/root/.cache/pip pip install uvicorn"));
   }
 
   #[test]
@@ -1000,11 +1362,11 @@ dependencies = [
     ]));
     let g = generate(&tree, &opts(None)).unwrap();
     assert_eq!(g.language, "node");
+    assert_eq!(g.package_manager, Some("npm"));
     assert_eq!(g.start, "npm start");
-    assert!(
-      g.dockerfile
-        .contains("RUN npm ci\nCOPY . .\nRUN npm run build")
-    );
+    assert!(g.dockerfile.contains(
+      "RUN --mount=type=cache,target=/root/.npm npm ci\nCOPY . .\nRUN npm run build"
+    ));
   }
 
   #[test]
@@ -1079,10 +1441,12 @@ dependencies = [
       g.start,
       "uvicorn main:api --host 0.0.0.0 --port $PORT"
     );
-    assert!(
-      g.dockerfile.contains("RUN pip install -r requirements.txt")
-    );
-    assert!(g.dockerfile.contains("RUN pip install uvicorn"));
+    assert!(g.dockerfile.contains(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt"
+    ));
+    assert!(g.dockerfile.contains(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install uvicorn"
+    ));
     assert!(g.dockerfile.contains(
       r#"CMD ["sh","-c","uvicorn main:api --host 0.0.0.0 --port $PORT"]"#
     ));
@@ -1108,5 +1472,208 @@ dependencies = [
   fn from_images_skips_stages_and_scratch() {
     let df = "FROM --platform=linux/amd64 golang:1.25 AS build # 注释\nFROM build\nFROM SCRATCH\nFROM alpine:3.22\n";
     assert_eq!(from_images(df), vec!["golang:1.25", "alpine:3.22"]);
+  }
+
+  #[test]
+  fn templates_emit_buildkit_cache_mounts_without_syntax_header() {
+    let go = generate(
+      &Mem(BTreeMap::from([
+        ("go.mod", "module x"),
+        ("main.go", "package main\nfunc main() {}"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert!(go.dockerfile.contains(
+      "RUN --mount=type=cache,target=/go/pkg/mod go mod download"
+    ));
+    assert!(
+      go.dockerfile
+        .contains("--mount=type=cache,target=/root/.cache/go-build")
+    );
+    assert!(!go.dockerfile.contains("# syntax="));
+
+    let py = generate(
+      &Mem(BTreeMap::from([
+        ("pyproject.toml", "[project]\nname = 'a'\n"),
+        ("main.py", "print(1)"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert!(py.dockerfile.contains(
+      "RUN --mount=type=cache,target=/root/.cache/pip pip install ."
+    ));
+    assert!(!py.dockerfile.contains("PIP_NO_CACHE_DIR"));
+    assert!(!py.dockerfile.contains("--no-cache-dir"));
+    assert!(!py.dockerfile.contains("# syntax="));
+
+    let js = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"start":"node a.js"}}"#),
+        ("package-lock.json", "{}"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert!(
+      js.dockerfile
+        .contains("RUN --mount=type=cache,target=/root/.npm npm ci")
+    );
+    assert!(!js.dockerfile.contains("# syntax="));
+  }
+
+  #[test]
+  fn templates_detect_modern_package_managers() {
+    let pnpm = generate(
+      &Mem(BTreeMap::from([
+        (
+          "package.json",
+          r#"{"scripts":{"build":"vite build","start":"node dist/index.js"}}"#,
+        ),
+        ("pnpm-lock.yaml", "lockfileVersion: '9.0'"),
+        ("pnpm-workspace.yaml", "packages:\n  - app\n"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(pnpm.package_manager, Some("pnpm"));
+    assert_eq!(pnpm.start, "pnpm start");
+    assert!(pnpm.dockerfile.contains("corepack enable pnpm"));
+    assert!(pnpm.dockerfile.contains(
+      "COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./"
+    ));
+    assert!(pnpm.dockerfile.contains(
+      "pnpm install --frozen-lockfile --store-dir /root/.pnpm-store"
+    ));
+    assert!(pnpm.dockerfile.contains("RUN pnpm run build"));
+
+    let yarn_v1 = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"start":"node index.js"}}"#),
+        ("yarn.lock", "# yarn lockfile v1"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(yarn_v1.package_manager, Some("yarn"));
+    assert!(!yarn_v1.dockerfile.contains("corepack"));
+    assert!(
+      yarn_v1
+        .dockerfile
+        .contains("yarn install --frozen-lockfile")
+    );
+
+    let yarn_berry = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"start":"node index.js"}}"#),
+        ("yarn.lock", ""),
+        (".yarnrc.yml", "nodeLinker: node-modules"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert!(yarn_berry.dockerfile.contains("corepack enable yarn"));
+    assert!(
+      yarn_berry.dockerfile.contains("yarn install --immutable")
+    );
+
+    let bun = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"build":"bun build"}}"#),
+        ("bun.lock", "{}"),
+        ("server.ts", "Bun.serve({})"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(bun.package_manager, Some("bun"));
+    assert_eq!(bun.images, [BUN_BASE]);
+    assert_eq!(bun.start, "bun server.ts");
+    assert!(bun.dockerfile.contains("bun install --frozen-lockfile"));
+    assert!(bun.dockerfile.contains("RUN bun run build"));
+
+    let bun_bin = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"start":"bun run app.ts"}}"#),
+        ("bun.lockb", "bin"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(bun_bin.package_manager, Some("bun"));
+    assert!(
+      bun_bin
+        .dockerfile
+        .contains("COPY package.json bun.lockb ./")
+    );
+
+    let uv = generate(
+      &Mem(BTreeMap::from([
+        (
+          "pyproject.toml",
+          "[project]\nname='api'\ndependencies=['fastapi']\n",
+        ),
+        ("uv.lock", "version = 1"),
+        ("main.py", "app = FastAPI()"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(uv.package_manager, Some("uv"));
+    assert_eq!(uv.images, [UV_IMAGE, PYTHON_BASE]);
+    assert!(
+      uv.dockerfile.contains(&format!("FROM {UV_IMAGE} AS uv"))
+    );
+    assert!(uv.dockerfile.contains("UV_PYTHON_DOWNLOADS=never"));
+    assert!(uv.dockerfile.contains("uv sync --frozen --no-dev"));
+    assert!(uv.dockerfile.contains(
+      "uv pip install --python /app/.venv/bin/python uvicorn"
+    ));
+
+    let mixed_uv = generate(
+      &Mem(BTreeMap::from([
+        ("package.json", r#"{"scripts":{"build":"vite build"}}"#),
+        ("pnpm-lock.yaml", ""),
+        ("pyproject.toml", "[project]\nname='mix'\n"),
+        ("uv.lock", "version = 1"),
+        ("main.py", "app = FastAPI()"),
+      ])),
+      &opts(None),
+    )
+    .unwrap();
+    assert_eq!(mixed_uv.language, "node_then_python");
+    assert_eq!(mixed_uv.images, [UV_IMAGE, NODE_BASE, PYTHON_BASE]);
+    assert!(mixed_uv.dockerfile.contains("corepack enable pnpm"));
+    assert!(
+      mixed_uv.dockerfile.contains("uv sync --frozen --no-dev")
+    );
+  }
+
+  #[test]
+  fn build_validators_check_args_target_and_secret_id() {
+    assert!(is_valid_build_arg_key("NODE_ENV"));
+    assert!(is_valid_build_arg_key("_FOO_1"));
+    assert!(!is_valid_build_arg_key(""));
+    assert!(!is_valid_build_arg_key("1ABC"));
+    assert!(!is_valid_build_arg_key("A=B"));
+    assert!(!is_valid_build_arg_key("DOCKER_HOST"));
+    assert!(!is_valid_build_arg_key("docker_config"));
+    assert!(!is_valid_build_arg_key("PATH"));
+    assert!(!is_valid_build_arg_key("LD_PRELOAD"));
+    assert!(!is_valid_build_arg_key("WHARF_TOKEN"));
+
+    assert!(is_valid_build_target("prod"));
+    assert!(is_valid_build_target("build_stage-1.2"));
+    assert!(!is_valid_build_target(""));
+    assert!(!is_valid_build_target("-prod"));
+    assert!(!is_valid_build_target("a b"));
+
+    assert!(is_valid_build_secret_id("npmrc"));
+    assert!(is_valid_build_secret_id("NPM_TOKEN-1.0"));
+    assert!(!is_valid_build_secret_id(""));
+    assert!(!is_valid_build_secret_id("-bad"));
+    assert!(!is_valid_build_secret_id("a,src=/etc/passwd"));
+    assert!(!is_valid_build_secret_id("a=b"));
   }
 }

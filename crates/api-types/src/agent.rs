@@ -222,6 +222,8 @@ pub enum AgentMsg {
     workload_egress_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     extra_logs_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    build_v3: bool,
   },
   KeyReady {
     core_public_key: String,

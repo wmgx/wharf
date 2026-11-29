@@ -2036,6 +2036,66 @@ fn check_build(name: &str, b: &BuildSource) -> Result<(), ApiError> {
       );
     }
   }
+  if b.build_args.len() > wharf_api_types::build::MAX_BUILD_ARGS {
+    return bad(&format!(
+      "构建参数不能超过 {} 个",
+      wharf_api_types::build::MAX_BUILD_ARGS
+    ));
+  }
+  for (key, value) in &b.build_args {
+    if !wharf_api_types::build::is_valid_build_arg_key(key) {
+      return bad(&format!(
+        "构建参数名 {key} 不合法或属于系统保留变量名"
+      ));
+    }
+    if value.contains('\0')
+      || value.len() > wharf_api_types::build::MAX_BUILD_ARG_VALUE
+    {
+      return bad(&format!("构建参数 {key} 的值不合法或过长"));
+    }
+    if crate::render::placeholders(value).next().is_some() {
+      return Err(
+        ApiError::invalid(format!(
+          "服务 {name} 的构建参数 {key} 不能引用密钥占位符"
+        ))
+        .with_hint(
+          "--build-arg 会写入镜像历史，敏感凭据请改用 --build-secret",
+        ),
+      );
+    }
+  }
+  if let Some(target) = &b.target {
+    if !wharf_api_types::build::is_valid_build_target(target) {
+      return bad(&format!("构建目标阶段 {target} 不合法"));
+    }
+    if b.template.is_some()
+      || b.base.is_some()
+      || b.install.is_some()
+      || b.start.is_some()
+    {
+      return Err(
+        ApiError::invalid(format!(
+          "服务 {name} 指定 target 时不能同时使用内置模板选项"
+        ))
+        .with_hint(
+          "--target 仅用于仓库 Dockerfile 或 --dockerfile-file 的多阶段构建",
+        ),
+      );
+    }
+  }
+  if b.build_secrets.len() > wharf_api_types::build::MAX_BUILD_SECRETS
+  {
+    return bad(&format!(
+      "构建期密钥不能超过 {} 个",
+      wharf_api_types::build::MAX_BUILD_SECRETS
+    ));
+  }
+  for (id, secret) in &b.build_secrets {
+    if !wharf_api_types::build::is_valid_build_secret_id(id) {
+      return bad(&format!("构建期密钥 id {id} 不合法"));
+    }
+    crate::api::check_secret_name(secret)?;
+  }
   Ok(())
 }
 
@@ -2954,6 +3014,52 @@ mod tests {
       .unwrap_err()
       .message
       .contains("不能同时")
+    );
+  }
+
+  #[test]
+  fn build_source_args_and_target_validation() {
+    use wharf_api_types::ErrorCode;
+    let valid: BuildSource = serde_json::from_value(json!({
+      "upload": "a".repeat(64),
+      "dockerfile": "Dockerfile",
+      "build_args": {"NODE_ENV": "production"},
+      "target": "prod",
+      "build_secrets": {"npmrc": "NPM_TOKEN"}
+    }))
+    .unwrap();
+    assert!(check_build("app", &valid).is_ok());
+
+    let mut bad_key = valid.clone();
+    bad_key.build_args.insert("DOCKER_HOST".into(), "x".into());
+    assert_eq!(
+      check_build("app", &bad_key).unwrap_err().code,
+      ErrorCode::InvalidInput
+    );
+
+    let mut secret_in_arg = valid.clone();
+    secret_in_arg
+      .build_args
+      .insert("API_KEY".into(), "[[SECRET_A]]".into());
+    let err = check_build("app", &secret_in_arg).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(err.hint.unwrap().contains("--build-secret"));
+
+    let mut conflict_target = valid.clone();
+    conflict_target.dockerfile = None;
+    conflict_target.template = Some("node".into());
+    assert_eq!(
+      check_build("app", &conflict_target).unwrap_err().code,
+      ErrorCode::InvalidInput
+    );
+
+    let mut bad_secret_id = valid.clone();
+    bad_secret_id
+      .build_secrets
+      .insert("a,src=/etc/passwd".into(), "NPM_TOKEN".into());
+    assert_eq!(
+      check_build("app", &bad_secret_id).unwrap_err().code,
+      ErrorCode::InvalidInput
     );
   }
 

@@ -38,7 +38,7 @@ pub(super) fn step_services(step: &Step) -> Vec<String> {
       ..
     }
     | Step::Restore { service, .. }
-    | Step::Rebuild { service }
+    | Step::Rebuild { service, .. }
     | Step::ServiceRestart { service, .. }
     | Step::ServiceStart { service, .. }
     | Step::ServiceStop { service }
@@ -390,6 +390,7 @@ mod tests {
         "foreign",
         Step::Rebuild {
           service: "other".into(),
+          no_cache: false,
         },
         false,
       ),
@@ -407,6 +408,7 @@ mod tests {
         "own",
         Step::Rebuild {
           service: "blog".into(),
+          no_cache: false,
         },
         true,
       ),

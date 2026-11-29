@@ -371,7 +371,7 @@ async fn require_retry_access(
       _ => {}
     }
     let deploy;
-    let step = if let Step::Rebuild { service } = &step.step {
+    let step = if let Step::Rebuild { service, .. } = &step.step {
       deploy = Step::ServiceUp {
         images: Default::default(),
         service: service.clone(),
@@ -533,6 +533,7 @@ fn select_retry_steps_only_failed_and_skipped() {
       title: service.into(),
       step: Step::Rebuild {
         service: service.into(),
+        no_cache: false,
       },
     })
     .collect();
