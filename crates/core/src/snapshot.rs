@@ -1456,7 +1456,10 @@ pub fn gateway_render_with_fill(
     compose,
     config,
     sites,
-    forwards,
+    forwards: forwards
+      .into_iter()
+      .map(|f| (f.udp, f.listen, f.upstream))
+      .collect(),
     needs_acme_dns,
     needs_link_cert,
     extra_files: BTreeMap::new(),

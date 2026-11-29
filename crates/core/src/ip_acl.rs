@@ -501,7 +501,7 @@ pub async fn sync_gateways(
   if gateways.is_empty() {
     return result;
   }
-  if state.is_safe_mode() || state.core_move.is_frozen() {
+  if state.is_safe_mode() || state.core_move.frozen() {
     result.sync_warnings.push(
       "控制面处于安全模式或换机冻结中，已跳过网关热重载".into(),
     );

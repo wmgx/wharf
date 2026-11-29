@@ -30,9 +30,9 @@ use super::{
   sync_gateways, target_kind_str,
 };
 use crate::{
+  api::AppError,
   auth::Auth,
   db::{now_ms, sql_err},
-  error::AppError,
   snapshot,
   state::AppState,
   world::{new_id, normalize_route_hostname},
@@ -430,7 +430,7 @@ pub async fn allow_me(
         ApiError::not_found(format!("路由 {host} 不存在"))
       })?;
       if let Some(allowed) = &auth.services {
-        auth.require(Perm::Deploy)?;
+        auth.require(Perm::Apply)?;
         if !crate::token_scope::route_spec_in_scope(
           allowed,
           &route.spec,
@@ -559,7 +559,7 @@ pub async fn remove_lease(
   };
   let kind = parse_target_kind(&kind_str);
   if let Some(allowed) = &auth.services {
-    auth.require(Perm::Deploy)?;
+    auth.require(Perm::Apply)?;
     let permitted = kind == AllowLeaseTargetKind::Route
       && snap.world.routes.get(&key).is_some_and(|r| {
         crate::token_scope::route_spec_in_scope(allowed, &r.spec)
