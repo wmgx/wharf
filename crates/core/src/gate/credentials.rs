@@ -85,7 +85,7 @@ fn probe_cookie_is_audience_bound_and_short_lived() {
   assert!(verify(&key, &token, "app.example.test", 130).is_none());
 }
 
-pub(super) fn rt_sign(
+pub(crate) fn rt_sign(
   key: &[u8],
   hash: &str,
   host: &str,
@@ -297,7 +297,7 @@ mod tests {
     let response = site_gate(
       State(state),
       Query(SiteQuery {
-        code: code.clone(),
+        code: Some(code.clone()),
         rd: None,
       }),
       ConnectInfo("203.0.113.19:12345".parse().unwrap()),
