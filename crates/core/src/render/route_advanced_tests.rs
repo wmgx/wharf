@@ -352,7 +352,7 @@ fn mask_5xx_preserves_internal_render() {
     ],
     ..Default::default()
   };
-  let out = render_sites(&[site.clone()], &[]);
+  let out = render_sites(std::slice::from_ref(&site), &[]);
   assert!(out.contains("\n(wharf_mask_5xx) {\n"));
   let blk = site_block(&out, "api.example.test");
   assert!(blk.contains("\t\t@wharf_5xx status 5xx\n"));

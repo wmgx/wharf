@@ -2505,6 +2505,7 @@ fn caddyfile(
   )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn caddyfile_with_fill(
   name: &str,
