@@ -6,12 +6,19 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  time::Duration,
+  time::{Duration, Instant},
 };
 
-use wharf_api_types::{ApiError, agent::HostUnit};
+use wharf_api_types::{
+  ApiError, ErrorCode,
+  agent::HostUnit,
+  host_ops::{
+    HostUnitAction, HostUnitActionResult, is_protected_host_unit,
+    normalize_host_unit_name,
+  },
+};
 
-use crate::{docker::Docker, exec::Ctx};
+use crate::{docker::Docker, exec::Ctx, host_shell::HostShell};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -63,6 +70,171 @@ pub async fn logs(
     lines.clamp(1, 2000)
   );
   run(docker, &script, ctx).await
+}
+
+fn parse_show_props(out: &str) -> BTreeMap<String, String> {
+  out
+    .lines()
+    .filter_map(|line| line.split_once('='))
+    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+    .collect()
+}
+
+fn display_state(active: &str, sub: &str) -> String {
+  if active == "failed" {
+    "failed".into()
+  } else if !sub.is_empty() {
+    sub.into()
+  } else if !active.is_empty() {
+    active.into()
+  } else {
+    "unknown".into()
+  }
+}
+
+/// 校验 systemd 元数据：确认已加载、规范名与全部别名均不在保护清单且属于允许纳管范围。
+fn validate_unit_action_meta(
+  requested: &str,
+  show_out: &str,
+) -> Result<(String, String), ApiError> {
+  let props = parse_show_props(show_out);
+  let load = props.get("LoadState").map(String::as_str).unwrap_or("");
+  if load != "loaded" {
+    return Err(
+      ApiError::not_found(format!(
+        "宿主机上不存在已加载的服务 {requested}"
+      ))
+      .with_hint("先运行 wharf server host-units 查看宿主机程序"),
+    );
+  }
+  let id = props
+    .get("Id")
+    .filter(|s| !s.is_empty())
+    .cloned()
+    .unwrap_or_else(|| requested.to_string());
+  let mut names = vec![id.as_str()];
+  if let Some(raw_names) = props.get("Names") {
+    names.extend(raw_names.split_whitespace());
+  }
+  if names.iter().any(|name| is_protected_host_unit(name)) {
+    return Err(
+      ApiError::new(
+        ErrorCode::Forbidden,
+        format!("系统关键服务 {id} 受保护，禁止通过 Wharf 启停或重启"),
+      )
+      .with_hint(
+        "sshd、docker、containerd、tailscaled、wharf 等关键服务仅允许人工在宿主机操作",
+      ),
+    );
+  }
+  let fragment =
+    props.get("FragmentPath").map(String::as_str).unwrap_or("");
+  if !interesting(&id, fragment) {
+    return Err(
+      ApiError::new(
+        ErrorCode::Forbidden,
+        format!("{id} 不是由用户安装或纳管的宿主机服务，禁止操作"),
+      )
+      .with_hint(
+        "仅支持操作位于 /etc/systemd/system/ 下的自有服务或宿主机入口服务",
+      ),
+    );
+  }
+  let active =
+    props.get("ActiveState").map(String::as_str).unwrap_or("");
+  let sub = props.get("SubState").map(String::as_str).unwrap_or("");
+  Ok((id, display_state(active, sub)))
+}
+
+/// 启停或重启宿主机上的非关键 systemd `.service` 单元。
+pub async fn action(
+  host_shell: &HostShell,
+  unit: &str,
+  action: HostUnitAction,
+  ctx: &Ctx,
+) -> Result<HostUnitActionResult, ApiError> {
+  let started = Instant::now();
+  let normalized = normalize_host_unit_name(unit)?;
+  if is_protected_host_unit(&normalized) {
+    return Err(
+      ApiError::new(
+        ErrorCode::Forbidden,
+        format!(
+          "系统关键服务 {normalized} 受保护，禁止通过 Wharf 启停或重启"
+        ),
+      )
+      .with_hint(
+        "sshd、docker、containerd、tailscaled、wharf 等关键服务仅允许人工在宿主机操作",
+      ),
+    );
+  }
+  let (show_code, show_out, show_err) = host_shell
+    .run_argv(
+      &[
+        "systemctl",
+        "show",
+        "--",
+        &normalized,
+        "-p",
+        "Id,Names,FragmentPath,LoadState,ActiveState,SubState",
+      ],
+      Duration::from_secs(15),
+      ctx,
+    )
+    .await?;
+  if show_code != 0 {
+    let detail = show_err.trim();
+    return Err(ApiError::new(
+      ErrorCode::AgentFailed,
+      format!("读取宿主机服务状态失败：{detail}"),
+    ));
+  }
+  let (id, before_state) =
+    validate_unit_action_meta(&normalized, &show_out)?;
+  let (code, stdout, stderr) = host_shell
+    .run_argv(
+      &["systemctl", action.as_str(), "--", &id],
+      Duration::from_secs(60),
+      ctx,
+    )
+    .await?;
+  if code != 0 {
+    let detail = if !stderr.trim().is_empty() {
+      stderr.trim()
+    } else {
+      stdout.trim()
+    };
+    return Err(ApiError::new(
+      ErrorCode::AgentFailed,
+      format!(
+        "执行 systemctl {} {id} 失败：{detail}",
+        action.as_str()
+      ),
+    ));
+  }
+  let (_, after_out, _) = host_shell
+    .run_argv(
+      &["systemctl", "show", "--", &id, "-p", "ActiveState,SubState"],
+      Duration::from_secs(15),
+      ctx,
+    )
+    .await?;
+  let after_props = parse_show_props(&after_out);
+  let active_state =
+    after_props.get("ActiveState").cloned().unwrap_or_default();
+  let sub_state =
+    after_props.get("SubState").cloned().unwrap_or_default();
+  let after_state = display_state(&active_state, &sub_state);
+  Ok(HostUnitActionResult {
+    server: String::new(),
+    unit: id,
+    action,
+    before_state,
+    after_state,
+    active_state,
+    sub_state,
+    duration_ms: started.elapsed().as_millis() as u64,
+  })
 }
 
 async fn run(
@@ -530,5 +702,53 @@ static.example.com {
       nginx_sites(ng),
       vec![("b.example.com".into(), Some(9000))]
     );
+  }
+
+  #[test]
+  fn host_unit_action_blocks_protected_aliases_and_allows_inactive_custom()
+   {
+    let ssh_alias = "\
+Id=sshd.service
+Names=sshd.service ssh.service alias.service
+FragmentPath=/etc/systemd/system/alias.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+";
+    assert_eq!(
+      validate_unit_action_meta("alias.service", ssh_alias)
+        .unwrap_err()
+        .code,
+      ErrorCode::Forbidden
+    );
+
+    let system_unit = "\
+Id=foo.service
+Names=foo.service
+FragmentPath=/lib/systemd/system/foo.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+";
+    assert_eq!(
+      validate_unit_action_meta("foo.service", system_unit)
+        .unwrap_err()
+        .code,
+      ErrorCode::Forbidden
+    );
+
+    let custom_stopped = "\
+Id=demo.service
+Names=demo.service
+FragmentPath=/etc/systemd/system/demo.service
+LoadState=loaded
+ActiveState=inactive
+SubState=dead
+";
+    let (id, before) =
+      validate_unit_action_meta("demo.service", custom_stopped)
+        .unwrap();
+    assert_eq!(id, "demo.service");
+    assert_eq!(before, "dead");
   }
 }

@@ -228,6 +228,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       | "kb hint rm" => {
         entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
       }
+      "server prune" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {"effect": "read", "perms": ["read"], "returns": "prune_preview"}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -360,6 +365,7 @@ fn effect(
       | "server watch-unit"
       | "server host-units"
       | "server host-logs"
+      | "server host-unit status"
   ) {
     let effect = if matches!(
       command,
@@ -370,6 +376,14 @@ fn effect(
       "read"
     };
     return (effect, &["host"]);
+  }
+  if matches!(
+    command,
+    "server host-unit start"
+      | "server host-unit stop"
+      | "server host-unit restart"
+  ) {
+    return ("direct", &["apply", "host"]);
   }
   match command {
     "core move" => return ("plan", &["admin", "host"]),
@@ -465,6 +479,9 @@ fn effect(
       | "server host"
       | "server disk"
       | "server host-units"
+      | "server ports"
+      | "server recommend"
+      | "capacity"
       | "secret explain"
       | "sso oidc"
       | "network acl"
@@ -498,7 +515,12 @@ fn effect(
     || command.starts_with("notify ")
     || matches!(
       command,
-      "upgrade" | "egress api" | "sso email" | "sso oidc"
+      "upgrade"
+        | "egress api"
+        | "sso email"
+        | "sso oidc"
+        | "server prune"
+        | "server image rm"
     )
   {
     return ("direct", &["admin"]);
@@ -610,6 +632,15 @@ fn returns(command: &str) -> Option<&'static str> {
     "core status" => "core_status",
     "sso oidc" => "oidc",
     "service timeline" => "timeline",
+    "capacity" => "capacity",
+    "server recommend" => "placement",
+    "server ports" => "server_ports",
+    "server image ls" => "server_images",
+    "server image rm" => "image_remove",
+    "server prune" => "run",
+    "server host-unit start"
+    | "server host-unit stop"
+    | "server host-unit restart" => "host_unit_action",
     _ => return None,
   })
 }
@@ -1056,5 +1087,33 @@ mod view_meta_tests {
       assert_eq!(entry["perms"][0], perm);
       assert_eq!(entry["returns"], schema);
     }
+    for (name, perm, schema) in [
+      ("wharf inspect capacity", "read", "capacity"),
+      ("wharf server recommend", "read", "placement"),
+      ("wharf server ports", "read", "server_ports"),
+      ("wharf server image ls", "read", "server_images"),
+      ("wharf server image rm", "admin", "image_remove"),
+      (
+        "wharf server host-unit restart",
+        "apply",
+        "host_unit_action",
+      ),
+    ] {
+      let entry = commands
+        .iter()
+        .find(|entry| entry["command"] == name)
+        .unwrap();
+      assert_eq!(entry["perms"][0], perm, "{name}");
+      assert_eq!(entry["returns"], schema, "{name}");
+    }
+    let prune = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf server prune")
+      .unwrap();
+    assert_eq!(prune["dry_run"], true);
+    assert_eq!(
+      prune["flag_variants"]["--dry-run"]["returns"],
+      "prune_preview"
+    );
   }
 }

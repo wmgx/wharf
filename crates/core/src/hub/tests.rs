@@ -58,6 +58,7 @@ fn old_hello_has_no_host_shell_capability() {
     key_rotation,
     extra_logs_v1,
     files_upload_v2,
+    host_ops_v1,
     gateway_probe,
     frpc_reload,
     ..
@@ -98,6 +99,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!key_rotation);
   assert!(!extra_logs_v1);
   assert!(!files_upload_v2);
+  assert!(!host_ops_v1);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -189,6 +191,7 @@ fn old_core_ignores_new_hello_capability() {
     files_v2: true,
     extra_logs_v1: false,
     files_upload_v2: false,
+    host_ops_v1: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -295,6 +298,10 @@ impl Hub {
     let conn = conns.get_mut(server).unwrap();
     conn.data_ops = true;
     conn.files_upload_v2 = true;
+  }
+
+  pub(crate) fn enable_mock_host_ops_v1(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().host_ops_v1 = true;
   }
 
   pub(crate) fn enable_mock_exec_v2(&self, server: &str) {
@@ -517,6 +524,7 @@ impl Hub {
         files_v2: false,
         extra_logs_v1: false,
         files_upload_v2: false,
+        host_ops_v1: false,
         upgrade_only: false,
       },
     );
@@ -694,6 +702,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     files_v2: false,
     extra_logs_v1: false,
     files_upload_v2: false,
+    host_ops_v1: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -788,9 +797,48 @@ fn probe_connection(
     files_v2: false,
     extra_logs_v1: false,
     files_upload_v2: false,
+    host_ops_v1: false,
     upgrade_only: false,
   };
   (conn, rx)
+}
+
+#[tokio::test]
+async fn old_agent_rejects_host_ops_v1_without_sending_rpc() {
+  let state = crate::rules::tests::test_state();
+  let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let hit = called.clone();
+  state.hub.mock_agent("s1", false, move |_| {
+    hit.store(true, Ordering::SeqCst);
+    Ok(serde_json::json!({}))
+  });
+  let cancel = CancellationToken::new();
+  for op in [
+    AgentOp::HostUnitAction {
+      unit: "demo.service".into(),
+      action: wharf_api_types::host_ops::HostUnitAction::Restart,
+    },
+    AgentOp::PruneV2(wharf_api_types::host_ops::PruneJob::default()),
+    AgentOp::RemoveImage {
+      target: "demo:1".into(),
+    },
+    AgentOp::HostPorts,
+  ] {
+    let err = state
+      .hub
+      .call::<serde_json::Value>(
+        "s1",
+        op,
+        Duration::from_secs(5),
+        None,
+        &cancel,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AgentFailed);
+    assert_eq!(err.suggest, ["wharf server upgrade s1"]);
+  }
+  assert!(!called.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -80,6 +80,9 @@ pub enum HostTarget<'a> {
   HostUnits {
     server: &'a str,
   },
+  HostUnitControl {
+    server: &'a str,
+  },
   RemoveUnmanaged {
     server: &'a str,
     target: &'a str,
@@ -115,6 +118,12 @@ pub fn assess(target: HostTarget<'_>) -> HostAccess {
       Some((server, HostSystem)),
       vec![format!(
         "查看或管理服务器 {server} 上的宿主机 systemd 程序"
+      )],
+    ),
+    HostTarget::HostUnitControl { server } => (
+      Some((server, HostSystem)),
+      vec![format!(
+        "启停或重启服务器 {server} 上的宿主机 systemd 程序"
       )],
     ),
     HostTarget::RemoveUnmanaged { server, target } => (

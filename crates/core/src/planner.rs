@@ -329,6 +329,10 @@ pub enum Step {
     server: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<wharf_api_types::host_ops::PruneScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_days: Option<u32>,
   },
   /// 边缘应用回滚到厂商那边的旧版本。单独发起，不来自计划。
   EdgeRollback {

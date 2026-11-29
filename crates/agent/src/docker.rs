@@ -1241,6 +1241,128 @@ impl Docker {
     Ok(format!("释放了{}", freed.join("，")))
   }
 
+  /// 精细化清理或只读预览（支持 `--dry-run`、`--keep-days`、`--only`）。
+  pub async fn prune_v2(
+    &self,
+    job: &wharf_api_types::host_ops::PruneJob,
+    ctx: &Ctx,
+  ) -> Result<serde_json::Value, ApiError> {
+    if let Some(days) = job.keep_days
+      && days > 3650
+    {
+      return Err(ApiError::invalid("保留天数须在 0 到 3650 之间"));
+    }
+    let keep_days = job.keep_days.filter(|&d| d > 0);
+    if job.dry_run {
+      let now = chrono::Utc::now();
+      let mut warnings = Vec::new();
+      let (images, image_bytes) = if job.scope.includes_images() {
+        let listed = crate::images::list(self, ctx).await?;
+        let self_id = crate::images::self_image_id(self, ctx).await;
+        let (rows, bytes) = filter_prune_images(
+          &listed,
+          self_id.as_deref(),
+          keep_days,
+          now,
+        );
+        if rows.len() > 1 {
+          warnings
+            .push("镜像体积为表观之和，共享层只释放一次".into());
+        }
+        (rows, bytes)
+      } else {
+        (Vec::new(), 0)
+      };
+      let (build_cache_count, build_cache_bytes) =
+        if job.scope.includes_build_cache() {
+          let verbose = self
+            .cmd()
+            .args(["system", "df", "-v", "--format", "{{json .}}"])
+            .timeout(Duration::from_secs(30))
+            .run(ctx)
+            .await
+            .ok()
+            .filter(|o| o.success)
+            .map(|o| o.stdout);
+          let fallback = if verbose.is_none() {
+            crate::host::docker_df(self, ctx)
+              .await
+              .into_iter()
+              .find(|row| row.kind == "Build Cache")
+              .map(|row| row.reclaimable)
+          } else {
+            None
+          };
+          let (count, bytes, extra) = parse_build_cache_preview(
+            verbose.as_deref().unwrap_or(""),
+            fallback.as_deref(),
+            keep_days,
+            now,
+          );
+          warnings.extend(extra);
+          (count, bytes)
+        } else {
+          (0, 0)
+        };
+      let preview = wharf_api_types::host_ops::PrunePreview {
+        server: String::new(),
+        scope: job.scope,
+        keep_days: job.keep_days,
+        images,
+        image_bytes,
+        build_cache_count,
+        build_cache_bytes,
+        restore_count: 0,
+        restore_bytes: 0,
+        total_bytes: image_bytes.saturating_add(build_cache_bytes),
+        warnings,
+      };
+      return serde_json::to_value(preview)
+        .map_err(|e| ApiError::internal(e.to_string()));
+    }
+
+    let filter =
+      keep_days.map(|d| format!("until={}h", u64::from(d) * 24));
+    let mut freed = Vec::new();
+    let mut targets: Vec<(&str, Vec<&str>)> = Vec::new();
+    if job.scope.includes_images() {
+      let mut args = vec!["image", "prune", "--all", "--force"];
+      if let Some(ref f) = filter {
+        args.push("--filter");
+        args.push(f.as_str());
+      }
+      targets.push(("镜像", args));
+    }
+    if job.scope.includes_build_cache() {
+      let mut args = vec!["builder", "prune", "--all", "--force"];
+      if let Some(ref f) = filter {
+        args.push("--filter");
+        args.push(f.as_str());
+      }
+      targets.push(("构建缓存", args));
+    }
+    for (what, args) in targets {
+      ctx.say(format!("清理没在用的{what}"));
+      let out = self
+        .cmd()
+        .args(args.iter().copied())
+        .timeout(Duration::from_secs(600))
+        .run(ctx)
+        .await?
+        .check(&format!("docker {}", args[..2].join(" ")))?;
+      let total = out
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Total reclaimed space:"))
+        .map(str::trim)
+        .unwrap_or("0B");
+      ctx.say(format!("{what}释放 {total}"));
+      freed.push(format!("{what} {total}"));
+    }
+    serde_json::to_value(format!("释放了{}", freed.join("，")))
+      .map_err(|e| ApiError::internal(e.to_string()))
+  }
+
   async fn active_project_containers(
     &self,
     project: &str,
@@ -3022,4 +3144,227 @@ services:
     std::fs::read_to_string(user_dotenv).unwrap(),
     "VALUE=from-user-file\n"
   );
+}
+
+fn parse_docker_time(
+  raw: &str,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+  let s = raw.trim();
+  if s.is_empty() {
+    return None;
+  }
+  if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+    return Some(dt.with_timezone(&chrono::Utc));
+  }
+  // Docker `system df -v` 常见格式：`2026-11-20 01:02:03 +0000 UTC`
+  let parts: Vec<&str> = s.split_whitespace().collect();
+  if parts.len() >= 3 {
+    let joined = format!("{} {} {}", parts[0], parts[1], parts[2]);
+    if let Ok(dt) = chrono::DateTime::parse_from_str(
+      &joined,
+      "%Y-%m-%d %H:%M:%S %z",
+    ) {
+      return Some(dt.with_timezone(&chrono::Utc));
+    }
+  }
+  None
+}
+
+fn parse_docker_bytes(raw: &str) -> u64 {
+  let token = raw.split_whitespace().next().unwrap_or("");
+  let split = token
+    .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+    .unwrap_or(token.len());
+  let (num, unit) = token.split_at(split);
+  let n: f64 = num.parse().unwrap_or(0.0);
+  let mul: f64 = match unit.trim() {
+    "kB" | "KB" => 1e3,
+    "MB" => 1e6,
+    "GB" => 1e9,
+    "TB" => 1e12,
+    "KiB" => 1024.0,
+    "MiB" => 1024.0 * 1024.0,
+    "GiB" => 1024.0 * 1024.0 * 1024.0,
+    "TiB" => 1024f64.powi(4),
+    _ => 1.0,
+  };
+  (n * mul) as u64
+}
+
+struct PruneImageBucket {
+  size: u64,
+  tags: Vec<String>,
+  created_at: Option<String>,
+  in_use: bool,
+}
+
+fn filter_prune_images(
+  images: &[wharf_api_types::agent::LocalImage],
+  self_image_id: Option<&str>,
+  keep_days: Option<u32>,
+  now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<wharf_api_types::host_ops::PruneImagePreview>, u64) {
+  let cutoff =
+    keep_days.map(|d| now - chrono::Duration::days(i64::from(d)));
+  let mut by_id: BTreeMap<&str, PruneImageBucket> = BTreeMap::new();
+  for row in images {
+    let entry = by_id.entry(row.id.as_str()).or_insert_with(|| {
+      PruneImageBucket {
+        size: row.size,
+        tags: Vec::new(),
+        created_at: row.created_at.clone(),
+        in_use: false,
+      }
+    });
+    if row.image != row.id && !entry.tags.contains(&row.image) {
+      entry.tags.push(row.image.clone());
+    }
+    if !row.used_by.is_empty() {
+      entry.in_use = true;
+    }
+  }
+  let mut out = Vec::new();
+  let mut total = 0u64;
+  for (id, bucket) in by_id {
+    if bucket.in_use || self_image_id.is_some_and(|own| own == id) {
+      continue;
+    }
+    if let Some(cutoff) = cutoff {
+      let Some(created) =
+        bucket.created_at.as_deref().and_then(parse_docker_time)
+      else {
+        continue;
+      };
+      if created >= cutoff {
+        continue;
+      }
+    }
+    total = total.saturating_add(bucket.size);
+    out.push(wharf_api_types::host_ops::PruneImagePreview {
+      id: id.to_string(),
+      tags: bucket.tags,
+      size: bucket.size,
+      created_at: bucket.created_at,
+    });
+  }
+  out.sort_by(|a, b| {
+    b.size.cmp(&a.size).then_with(|| a.id.cmp(&b.id))
+  });
+  (out, total)
+}
+
+fn parse_build_cache_preview(
+  df_json: &str,
+  fallback_reclaimable: Option<&str>,
+  keep_days: Option<u32>,
+  now: chrono::DateTime<chrono::Utc>,
+) -> (u64, u64, Vec<String>) {
+  let cutoff =
+    keep_days.map(|d| now - chrono::Duration::days(i64::from(d)));
+  let parsed: Option<serde_json::Value> =
+    serde_json::from_str(df_json.trim()).ok();
+  if let Some(rows) = parsed
+    .as_ref()
+    .and_then(|v| v.get("BuildCache"))
+    .and_then(|v| v.as_array())
+  {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for row in rows {
+      if row.get("InUse").and_then(|v| v.as_bool()).unwrap_or(false) {
+        continue;
+      }
+      if let Some(cutoff) = cutoff {
+        let stamp = row
+          .get("LastUsedAt")
+          .or_else(|| row.get("CreatedAt"))
+          .and_then(|v| v.as_str())
+          .and_then(parse_docker_time);
+        if let Some(ts) = stamp
+          && ts >= cutoff
+        {
+          continue;
+        }
+      }
+      let size = row
+        .get("Size")
+        .and_then(|v| v.as_str())
+        .map(parse_docker_bytes)
+        .or_else(|| row.get("Size").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+      count += 1;
+      bytes = bytes.saturating_add(size);
+    }
+    return (count, bytes, Vec::new());
+  }
+  let mut warnings = Vec::new();
+  if let Some(raw) = fallback_reclaimable {
+    if keep_days.is_some() {
+      warnings.push(
+        "当前 Docker 版本无法按 --keep-days 细分构建缓存，返回总可回收估算"
+          .into(),
+      );
+    }
+    return (0, parse_docker_bytes(raw), warnings);
+  }
+  (0, 0, warnings)
+}
+
+#[cfg(test)]
+#[test]
+fn prune_v2_preview_filters_keep_days_and_excludes_in_use_and_self() {
+  let now =
+    chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+      .unwrap()
+      .with_timezone(&chrono::Utc);
+  let images = vec![
+    wharf_api_types::agent::LocalImage {
+      id: "sha256:old".into(),
+      image: "old:1".into(),
+      size: 300,
+      used_by: vec![],
+      created_at: Some("2026-11-19T00:00:00Z".into()),
+    },
+    wharf_api_types::agent::LocalImage {
+      id: "sha256:old".into(),
+      image: "old:2".into(),
+      size: 300,
+      used_by: vec![],
+      created_at: Some("2026-11-19T00:00:00Z".into()),
+    },
+    wharf_api_types::agent::LocalImage {
+      id: "sha256:recent".into(),
+      image: "recent:1".into(),
+      size: 400,
+      used_by: vec![],
+      created_at: Some("2026-11-27T00:00:00Z".into()),
+    },
+    wharf_api_types::agent::LocalImage {
+      id: "sha256:used".into(),
+      image: "used:1".into(),
+      size: 500,
+      used_by: vec!["web-1".into()],
+      created_at: Some("2026-11-10T00:00:00Z".into()),
+    },
+    wharf_api_types::agent::LocalImage {
+      id: "sha256:self".into(),
+      image: "wharf-agent:1".into(),
+      size: 600,
+      used_by: vec![],
+      created_at: Some("2026-11-10T00:00:00Z".into()),
+    },
+  ];
+  let (rows, bytes) =
+    filter_prune_images(&images, Some("sha256:self"), Some(7), now);
+  assert_eq!(rows.len(), 1);
+  assert_eq!(rows[0].id, "sha256:old");
+  assert_eq!(rows[0].tags, vec!["old:1", "old:2"]);
+  assert_eq!(bytes, 300);
+
+  let df = r#"{"BuildCache":[{"ID":"a","InUse":false,"Size":"10MiB","LastUsedAt":"2026-11-15 00:00:00 +0000 UTC"},{"ID":"b","InUse":false,"Size":"20MiB","LastUsedAt":"2026-11-28 00:00:00 +0000 UTC"},{"ID":"c","InUse":true,"Size":"30MiB","LastUsedAt":"2026-11-10 00:00:00 +0000 UTC"}]}"#;
+  let (cnt, cache_bytes, warnings) =
+    parse_build_cache_preview(df, None, Some(7), now);
+  assert_eq!(cnt, 1);
+  assert_eq!(cache_bytes, 10 << 20);
+  assert!(warnings.is_empty());
 }

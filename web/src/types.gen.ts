@@ -1813,6 +1813,7 @@ export interface ImageInfo {
 export type ImagePullMode = "if_missing" | "never" | "always";
 
 export interface ImageRow {
+  created_at?: string | null;
   id: string;
   image: string;
   server: string;

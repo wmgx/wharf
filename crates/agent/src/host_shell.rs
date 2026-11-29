@@ -458,6 +458,68 @@ impl HostShell {
     })
   }
 
+  /// 直接以 argv 在宿主机命名空间执行命令，不经 `sh -c` 拼接。
+  pub async fn run_argv(
+    &self,
+    argv: &[&str],
+    timeout: Duration,
+    ctx: &Ctx,
+  ) -> Result<(i32, String, String), ApiError> {
+    if argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+      return Err(ApiError::invalid("宿主机命令参数不合法"));
+    }
+    let image = self.image().await?;
+    let name = self.name();
+    let mut args = self.run_args(&name, "/", false, &image);
+    args.extend(argv.iter().map(|arg| (*arg).to_string()));
+    let mut command = tokio::process::Command::new(&self.docker.bin);
+    command
+      .args(args)
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .kill_on_drop(true)
+      .process_group(0);
+    let mut child = command.spawn().map_err(|e| {
+      ApiError::new(
+        ErrorCode::AgentFailed,
+        format!("无法启动宿主机命令：{e}"),
+      )
+    })?;
+    let mut stdout =
+      tokio::spawn(capture(child.stdout.take(), None, false));
+    let mut stderr =
+      tokio::spawn(capture(child.stderr.take(), None, true));
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let end = tokio::select! {
+      status = child.wait() => status
+        .map(|s| s.code().unwrap_or(1))
+        .map_err(|e| ApiError::internal(format!("等待宿主机命令失败：{e}"))),
+      _ = &mut deadline => Err(ApiError::new(
+        ErrorCode::Timeout,
+        format!("宿主机命令超过 {} 秒未完成，已终止", timeout.as_secs()),
+      )),
+      _ = ctx.cancel.cancelled() => Err(ApiError::new(
+        ErrorCode::Cancelled,
+        "宿主机命令已取消",
+      )),
+    };
+    let first_cleanup = self.remove(&name).await;
+    let _ = child.start_kill();
+    let _ =
+      tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let second_cleanup = self.remove(&name).await;
+    let out = finish_capture(&mut stdout).await;
+    let err = finish_capture(&mut stderr).await;
+    first_cleanup.and(second_cleanup)?;
+    let code = end?;
+    let (stdout, stderr, _) = complete_output(out, err, None);
+    Ok((code, stdout, stderr))
+  }
+
   async fn remove(&self, name: &str) -> Result<(), ApiError> {
     let ctx = Ctx::detached();
     let out = tokio::time::timeout(

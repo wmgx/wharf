@@ -2309,11 +2309,15 @@ async fn run_step_with_dns(
     Step::Prune {
       server,
       restore_days,
+      scope,
+      keep_days,
     } => {
       crate::prune::prune(
         state,
         server,
         *restore_days,
+        scope.unwrap_or_default(),
+        *keep_days,
         progress,
         cancel,
       )

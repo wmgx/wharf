@@ -642,6 +642,11 @@ mod tests {
       "/api/note",
       "/api/kb/error-hints",
       "/api/kb/error-hints/hnt_1",
+      "/api/capacity",
+      "/api/servers/recommend",
+      "/api/servers/s1/ports",
+      "/api/servers/s1/images",
+      "/api/servers/s1/prune/preview",
     ] {
       assert!(
         !check_service_scope(&scope, &Method::GET, path),
@@ -659,6 +664,15 @@ mod tests {
       &Method::DELETE,
       "/api/kb/error-hints/hnt_1"
     ));
+    for path in [
+      "/api/servers/s1/images/rm",
+      "/api/servers/s1/host-units/demo.service/action",
+    ] {
+      assert!(
+        !check_service_scope(&scope, &Method::POST, path),
+        "{path}"
+      );
+    }
   }
 
   #[test]

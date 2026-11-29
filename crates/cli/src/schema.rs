@@ -229,6 +229,34 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("timeline", schema_for!(view::Timeline)),
     ("pull_code", schema_for!(crate::deploy::PullCodeResult)),
     ("deploy_hook", schema_for!(view::DeployHookView)),
+    (
+      "capacity",
+      schema_for!(wharf_api_types::host_ops::CapacityView),
+    ),
+    (
+      "placement",
+      schema_for!(wharf_api_types::host_ops::PlacementRecommendation),
+    ),
+    (
+      "server_ports",
+      schema_for!(wharf_api_types::host_ops::ServerPortsView),
+    ),
+    (
+      "server_images",
+      schema_for!(wharf_api_types::host_ops::ServerImagesView),
+    ),
+    (
+      "image_remove",
+      schema_for!(wharf_api_types::host_ops::ImageRemoveResult),
+    ),
+    (
+      "prune_preview",
+      schema_for!(wharf_api_types::host_ops::PrunePreview),
+    ),
+    (
+      "host_unit_action",
+      schema_for!(wharf_api_types::host_ops::HostUnitActionResult),
+    ),
   ])
 }
 
@@ -339,6 +367,7 @@ fn command_output_schema(
         | "wharf kb decision list"
         | "wharf kb handoff list"
         | "wharf kb hint list"
+        | "wharf server recommend"
     )
   ) {
     return schema;

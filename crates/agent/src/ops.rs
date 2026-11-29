@@ -216,6 +216,9 @@ impl Ops {
       AgentOp::ListImages => {
         to_value(crate::images::list(&self.docker, ctx).await?)
       }
+      AgentOp::RemoveImage { target } => to_value(
+        crate::images::remove(&self.docker, &target, ctx).await?,
+      ),
       AgentOp::ResolveCommit(job) => to_value(
         crate::build::resolve_commit(&self.docker, &job, ctx).await?,
       ),
@@ -680,6 +683,7 @@ impl Ops {
         crate::upgrade::prepare(&self.docker, &job, ctx).await?,
       ),
       AgentOp::Prune => to_value(self.docker.prune(ctx).await?),
+      AgentOp::PruneV2(job) => self.docker.prune_v2(&job, ctx).await,
       // 文件 IO 不长，但还是放到阻塞线程，不卡住连接。
       AgentOp::Files(op) => {
         let _guard = match &op {
@@ -706,12 +710,24 @@ impl Ops {
       AgentOp::Exposure => {
         to_value(crate::exposure::collect(&self.docker, ctx).await?)
       }
+      AgentOp::HostPorts => to_value(
+        crate::exposure::collect_ports(&self.docker, ctx).await?,
+      ),
       AgentOp::HostUnits => {
         to_value(crate::host_units::list(&self.docker, ctx).await?)
       }
       AgentOp::HostUnitLogs { unit, lines } => to_value(
         crate::host_units::logs(&self.docker, &unit, lines, ctx)
           .await?,
+      ),
+      AgentOp::HostUnitAction { unit, action } => to_value(
+        crate::host_units::action(
+          &self.host_shell,
+          &unit,
+          action,
+          ctx,
+        )
+        .await?,
       ),
       AgentOp::ContainerLogs {
         container,
