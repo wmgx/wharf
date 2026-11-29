@@ -27,17 +27,18 @@ use wharf_api_types::{
     AccountView, AppAccountView, AutoUpdateResult,
     BackupUnlockResult, BackupsView, CheckStatus, DataView,
     DeploymentView, DoctorReport, GatewayView, ImportPreview,
-    ImportRequest, JoinInfo, NetworkView, RestoreRequest,
+    ImportRequest, JoinInfo, NetworkView, NotifyChannelView,
+    NotifyTestRequest, NotifyTestResult, RestoreRequest,
     RollbackTarget, RouteView, ScriptRuntime, SecretView, ServerView,
     ServiceView, ShellLog, SsoStepResult, SsoTestResult, Status,
-    Unmanaged,
+    Unmanaged, WebhookTestRequest, WebhookTestResult,
   },
 };
 
 use crate::{
   AccountCmd, AppAccountCmd, ApplyFlags, BackupCmd, BuildArgs, Cli,
   Command, EgressCmd, GatewayCmd, NotifyCmd, RouteCmd, RunCmd,
-  SecretCmd, ServerCmd, ServiceCmd,
+  SecretCmd, ServerCmd, ServiceCmd, WebhookCmd,
   client::{CliError, CliResult, Client, Config, read_secret, seg},
   fleet, print,
 };
@@ -651,10 +652,129 @@ async fn dispatch_command(
       });
       Ok(())
     }
-    Command::Notify(NotifyCmd::Test) => {
-      let r: Value = c.post("/api/notify/test", &json!({})).await?;
-      out(j, &r, |_| println!("已发送测试消息"));
+    Command::Notify(NotifyCmd::List) => {
+      let rows: Vec<NotifyChannelView> =
+        c.get("/api/notify/channels").await?;
+      out_quiet(
+        j,
+        &rows,
+        |rows| rows.iter().map(|r| r.id.clone()).collect(),
+        |rows| {
+          for r in rows {
+            let status = if r.configured {
+              if r.signed {
+                "已配置（已签名）"
+              } else {
+                "已配置"
+              }
+            } else {
+              "未配置"
+            };
+            let missing = if r.missing_secrets.is_empty() {
+              String::new()
+            } else {
+              format!("  缺少：{}", r.missing_secrets.join(", "))
+            };
+            println!(
+              "{:<10} {:<12} {:<16}{missing}",
+              r.id, r.name, status
+            );
+          }
+        },
+      );
       Ok(())
+    }
+    Command::Notify(NotifyCmd::Test { channel }) => {
+      let res: NotifyTestResult = c
+        .post("/api/notify/test", &NotifyTestRequest { channel })
+        .await?;
+      out(j, &res, |res| {
+        for ch in &res.channels {
+          if ch.ok {
+            let code = ch
+              .status
+              .map(|s| format!(" HTTP {s}"))
+              .unwrap_or_default();
+            println!(
+              "{:<10} 成功{code}（{} ms）",
+              ch.channel, ch.duration_ms
+            );
+          } else {
+            println!(
+              "{:<10} 失败（{} ms）：{}",
+              ch.channel,
+              ch.duration_ms,
+              ch.error.as_deref().unwrap_or("未知错误")
+            );
+          }
+        }
+      });
+      if res.ok {
+        Ok(())
+      } else {
+        Err(CliError::Exit(1))
+      }
+    }
+    Command::Webhook(WebhookCmd::Test {
+      dry_run,
+      title,
+      body,
+    }) => {
+      let res: WebhookTestResult = c
+        .post(
+          "/api/webhooks/test",
+          &WebhookTestRequest {
+            dry_run,
+            title,
+            body,
+          },
+        )
+        .await?;
+      out(j, &res, |res| {
+        let sign = if res.signed { "已签名" } else { "未签名" };
+        if res.dry_run {
+          println!(
+            "Webhook 预检（未发送）：{}（{sign}）",
+            res.target_host
+          );
+          println!("请求头：");
+          for (k, v) in &res.headers {
+            println!("  {k}: {v}");
+          }
+          if let Ok(pretty) =
+            serde_json::to_string_pretty(&res.payload)
+          {
+            println!("载荷：\n{pretty}");
+          }
+        } else if res.ok {
+          let code = res
+            .status
+            .map(|s| format!("HTTP {s}"))
+            .unwrap_or_else(|| "成功".into());
+          println!(
+            "Webhook 测试成功：{}  {code}（{} ms，{sign}）",
+            res.target_host, res.duration_ms
+          );
+          if let Some(preview) = &res.response_preview {
+            println!("响应：{preview}");
+          }
+        } else {
+          println!(
+            "Webhook 测试失败：{}（{} ms，{sign}）：{}",
+            res.target_host,
+            res.duration_ms,
+            res.error.as_deref().unwrap_or("未知错误")
+          );
+          if let Some(preview) = &res.response_preview {
+            println!("响应：{preview}");
+          }
+        }
+      });
+      if res.ok {
+        Ok(())
+      } else {
+        Err(CliError::Exit(1))
+      }
     }
     Command::Notify(NotifyCmd::Key(cmd)) => {
       match cmd {

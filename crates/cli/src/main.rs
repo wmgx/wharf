@@ -299,10 +299,13 @@ pub enum Command {
     #[command(subcommand)]
     cmd: Option<EgressCmd>,
   },
-  /// 通知：发一条测试消息。渠道用密钥配置，飞书群机器人设 NOTIFY_FEISHU_WEBHOOK
-  /// （开了签名校验再设 NOTIFY_FEISHU_SECRET）。
+  /// 通知：查看已配置渠道、发测试消息，或管理给脚本用的通知地址。
+  /// 渠道用密钥配置（飞书、Webhook、Bark、Telegram、钉钉）。
   #[command(subcommand)]
   Notify(NotifyCmd),
+  /// 出站通知 Webhook 联调自测（支持 `--dry-run` 签名预览）。
+  #[command(subcommand)]
+  Webhook(WebhookCmd),
   /// 只读诊断：沿每个域名逐层检查（解析 → HTTPS → 网关 → 网关连上游 → 容器）。
   /// 有不通的项时退出码为 1。
   Doctor {
@@ -2789,7 +2792,8 @@ fn quiet_supported(
             | "token"
             | "secret"
             | "bookmark"
-            | "external",
+            | "external"
+            | "notify",
           "list"
         ]
         | ["plan", "list"]
@@ -2886,12 +2890,34 @@ async fn main() {
 
 #[derive(Subcommand)]
 pub enum NotifyCmd {
-  /// 给所有已配置的渠道发一条测试消息。
-  Test,
+  /// 列出全部支持的通知渠道及其配置状态。
+  List,
+  /// 给已配置的渠道发一条测试消息（可按 `--channel` 定向单发）。
+  Test {
+    /// 只测试指定渠道。
+    #[arg(long, value_parser = ["feishu", "webhook", "bark", "telegram", "dingtalk"])]
+    channel: Option<String>,
+  },
   /// 通知地址：给自己的服务和脚本发通知用，`POST <地址>`，正文就是消息，
-  /// 或者发 JSON `{"title": "...", "text": "..."}`。每个凭证每分钟最多 20 条。
+  /// 或者发 JSON `{"title": "...", "text": "...", "level": "urgent|digest", "dedupe_key": "...", "cooldown": "10m"}`。每个凭证每分钟最多 20 条。
   #[command(subcommand)]
   Key(NotifyKeyCmd),
+}
+
+#[derive(Subcommand)]
+pub enum WebhookCmd {
+  /// 自测出站通用 Webhook 渠道（支持 `--dry-run` 预览签名与载荷）。
+  Test {
+    /// 只构建载荷与 HMAC 签名头，不发实际 HTTP 请求。
+    #[arg(long)]
+    dry_run: bool,
+    /// 自定义测试标题。
+    #[arg(long)]
+    title: Option<String>,
+    /// 自定义测试正文。
+    #[arg(long)]
+    body: Option<String>,
+  },
 }
 
 #[derive(Subcommand)]

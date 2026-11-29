@@ -21,6 +21,7 @@ pub const MOVES: &[(&str, &str)] = &[
   ("whoami", "ops"),
   ("core", "ops"),
   ("notify", "ops"),
+  ("webhook", "ops"),
   ("alert", "ops"),
   ("account", "ops"),
   ("bookmark", "ops"),

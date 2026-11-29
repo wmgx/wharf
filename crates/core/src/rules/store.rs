@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 
-use wharf_api_types::view::{AlertHistoryView, AlertSuppressionView};
+use rusqlite::{params_from_iter, types::Value as SqlValue};
+use wharf_api_types::{
+  ApiError,
+  view::{AlertHistoryView, AlertSuppressionView},
+};
 
 use super::{CONFIG_KEY, with};
 use crate::{db, notify::Event, state::AppState};
@@ -386,8 +390,17 @@ pub(super) async fn record_at(
   ok: bool,
   skipped: Option<String>,
 ) {
-  record_delivery(state, now, id, subject, event, ok, skipped, None)
-    .await;
+  record_delivery(
+    state,
+    now,
+    id,
+    subject,
+    event,
+    ok,
+    skipped,
+    Vec::new(),
+  )
+  .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -399,7 +412,7 @@ pub(super) async fn record_delivery(
   event: &Event,
   ok: bool,
   skipped: Option<String>,
-  retry: Option<String>,
+  retries: Vec<(Option<String>, String)>,
 ) {
   let id = id.to_string();
   let event = crate::notify::redact_event(event);
@@ -410,8 +423,16 @@ pub(super) async fn record_delivery(
       "INSERT INTO alert_history (at, source, subject, title, ok, skipped) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
       rusqlite::params![now, id, subject, event.title, ok, skipped],
     ).map_err(db::sql_err)?;
-    if let Some(error) = retry {
-      crate::notify::enqueue(&tx, tx.last_insert_rowid(), &event, &error).map_err(db::sql_err)?;
+    let history_id = tx.last_insert_rowid();
+    for (channel, error) in retries {
+      crate::notify::enqueue_channel(
+        &tx,
+        history_id,
+        channel.as_deref(),
+        &event,
+        &error,
+      )
+      .map_err(db::sql_err)?;
     }
     tx.execute("DELETE FROM alert_history WHERE at < ?1", [now - KEEP_HISTORY_MS])
       .map_err(db::sql_err)?;
@@ -425,31 +446,108 @@ pub(super) async fn record_delivery(
 /// 最近的推送，新的在前。
 pub(super) async fn history(
   state: &AppState,
-) -> Vec<(AlertHistoryView, Option<String>)> {
+) -> Vec<AlertHistoryView> {
+  query_history(
+    state,
+    HistoryFilter {
+      limit: HISTORY,
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap_or_else(|e| {
+    tracing::warn!("读推送记录失败：{}", e.message);
+    vec![]
+  })
+}
+
+#[derive(Default)]
+pub(super) struct HistoryFilter {
+  pub subject: Option<String>,
+  pub rule: Option<String>,
+  pub skipped: Option<bool>,
+  pub ok: Option<bool>,
+  pub since: Option<i64>,
+  pub until: Option<i64>,
+  pub limit: usize,
+}
+
+fn escape_like(s: &str) -> String {
+  let mut out = String::with_capacity(s.len());
+  for ch in s.chars() {
+    if matches!(ch, '\\' | '%' | '_') {
+      out.push('\\');
+    }
+    out.push(ch);
+  }
+  out
+}
+
+/// 按条件筛选告警历史，条件在 SQL LIMIT 之前生效。
+pub(super) async fn query_history(
+  state: &AppState,
+  filter: HistoryFilter,
+) -> Result<Vec<AlertHistoryView>, ApiError> {
   state
     .db
-    .call(|c| {
-      let mut stmt = c
-        .prepare(
-          "SELECT at, source, title, ok, skipped, subject FROM alert_history ORDER BY id DESC LIMIT ?1",
-        )
-        .map_err(db::sql_err)?;
+    .call(move |c| {
+      let mut clauses: Vec<&'static str> = Vec::new();
+      let mut values: Vec<SqlValue> = Vec::new();
+      if let Some(subj) = filter.subject {
+        clauses.push(
+          "(subject = ? OR subject LIKE ? ESCAPE '\\' OR subject = ? OR subject = ?)",
+        );
+        values.push(SqlValue::Text(subj.clone()));
+        values.push(SqlValue::Text(format!("{}:%", escape_like(&subj))));
+        values.push(SqlValue::Text(format!("服务 {subj}")));
+        values.push(SqlValue::Text(format!("服务器 {subj}")));
+      }
+      if let Some(rule) = filter.rule {
+        clauses.push("source = ?");
+        values.push(SqlValue::Text(rule));
+      }
+      if let Some(skipped) = filter.skipped {
+        clauses.push(if skipped {
+          "skipped IS NOT NULL"
+        } else {
+          "skipped IS NULL"
+        });
+      }
+      if let Some(ok) = filter.ok {
+        clauses.push("ok = ?");
+        values.push(SqlValue::Integer(i64::from(ok)));
+      }
+      if let Some(since) = filter.since {
+        clauses.push("at >= ?");
+        values.push(SqlValue::Integer(since));
+      }
+      if let Some(until) = filter.until {
+        clauses.push("at <= ?");
+        values.push(SqlValue::Integer(until));
+      }
+      let mut sql = String::from(
+        "SELECT at, source, subject, title, ok, skipped FROM alert_history",
+      );
+      if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+      }
+      sql.push_str(" ORDER BY id DESC LIMIT ?");
+      values.push(SqlValue::Integer(filter.limit as i64));
+      let mut stmt = c.prepare(&sql).map_err(db::sql_err)?;
       stmt
-        .query_map([HISTORY as i64], |r| {
-          Ok((AlertHistoryView {
+        .query_map(params_from_iter(values), |r| {
+          Ok(AlertHistoryView {
             at: r.get(0)?,
             source: r.get(1)?,
-            title: r.get(2)?,
-            ok: r.get(3)?,
-            skipped: r.get(4)?,
-          }, r.get(5)?))
+            subject: r.get(2)?,
+            title: r.get(3)?,
+            ok: r.get(4)?,
+            skipped: r.get(5)?,
+          })
         })
         .and_then(Iterator::collect)
         .map_err(db::sql_err)
     })
     .await
-    .unwrap_or_else(|e| {
-      tracing::warn!("读推送记录失败：{}", e.message);
-      vec![]
-    })
 }

@@ -175,6 +175,7 @@ export interface AlertHistoryView {
    * 规则或事件通知的 id。
    */
   source: string;
+  subject?: string | null;
   title: string;
 }
 
@@ -2338,6 +2339,15 @@ export interface NoticeView {
   level: AlertLevel;
   muted_until?: number | null;
   name: string;
+}
+
+export interface NotifyChannelView {
+  configured: boolean;
+  id: string;
+  missing_secrets: string[];
+  name: string;
+  secrets: string[];
+  signed: boolean;
 }
 
 /**

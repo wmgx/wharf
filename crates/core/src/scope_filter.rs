@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use wharf_api_types::{
   spec::Fleet,
   view::{
-    AlertsView, DataView, DoctorReport, Issue, SecretView,
-    ServiceView, Status,
+    AlertHistoryView, AlertsView, DataView, DoctorReport, Issue,
+    SecretView, ServiceView, Status,
   },
 };
 
@@ -159,11 +159,31 @@ pub fn filter_secrets(
   });
 }
 
+pub fn history_entry_in_scope(
+  services: &BTreeSet<String>,
+  world: &World,
+  custom_map: &BTreeMap<String, String>,
+  tasks: &BTreeSet<String>,
+  entry: &AlertHistoryView,
+) -> bool {
+  let rule = &entry.source;
+  let subject = entry.subject.as_deref();
+  if let Some(service) = custom_map.get(rule) {
+    // 规则删掉后可以同名重建，必须确认历史记录里的服务。
+    return subject == Some(service.as_str())
+      && services.contains(service);
+  }
+  if rule == "task" {
+    subject.is_some_and(|name| tasks.contains(name))
+  } else {
+    alert_in_scope(services, world, None, rule, subject)
+  }
+}
+
 pub fn filter_alerts(
   services: &BTreeSet<String>,
   world: &World,
   alerts: &mut AlertsView,
-  history_subjects: &[(String, Option<String>)],
   tasks: &BTreeSet<String>,
 ) {
   alerts.rules.retain(|r| {
@@ -191,26 +211,8 @@ pub fn filter_alerts(
     }
     alert_in_scope(services, world, custom, &f.rule, Some(&f.subject))
   });
-  let mut subjects = history_subjects.iter();
-  alerts.history.retain(|_| {
-    subjects.next().is_some_and(|(rule, subject)| {
-      if let Some(service) = custom_map.get(rule) {
-        // 规则删掉后可以同名重建，必须确认历史记录里的服务。
-        return subject.as_deref() == Some(service.as_str())
-          && services.contains(service);
-      }
-      if rule == "task" {
-        subject.as_ref().is_some_and(|name| tasks.contains(name))
-      } else {
-        alert_in_scope(
-          services,
-          world,
-          None,
-          rule,
-          subject.as_deref(),
-        )
-      }
-    })
+  alerts.history.retain(|entry| {
+    history_entry_in_scope(services, world, &custom_map, tasks, entry)
   });
 }
 

@@ -1,14 +1,19 @@
-use std::sync::Arc;
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
 
 use axum::{
   Json,
-  extract::{Path, State},
+  extract::{Path, Query, State},
 };
+use serde::Deserialize;
 use wharf_api_types::{
   ApiError,
   view::{
-    AlertAckView, AlertOptions, AlertPatch, AlertRuleView,
-    AlertsView, BuiltinSuppressionView, FiringView, NoticeView, Perm,
+    AlertAckView, AlertHistoryView, AlertOptions, AlertPatch,
+    AlertRuleView, AlertsView, BuiltinSuppressionView, FiringView,
+    NoticeView, Perm,
   },
 };
 
@@ -123,12 +128,6 @@ async fn build_view(
     })
     .collect();
   let history = store::history(state).await;
-  let subjects = allowed.map(|_| {
-    history
-      .iter()
-      .map(|(entry, subject)| (entry.source.clone(), subject.clone()))
-      .collect::<Vec<_>>()
-  });
   let mut alerts = with(|m| {
     let firing = m
       .firing
@@ -163,16 +162,32 @@ async fn build_view(
       rules,
       notices,
       firing,
-      history: history.into_iter().map(|(entry, _)| entry).collect(),
+      history,
       builtin_suppressions,
       suppressions,
       service_overrides,
       custom_rules,
     }
   });
-  if let (Some(allowed), Some(subjects)) = (allowed, subjects) {
+  if let Some(allowed) = allowed {
     let snap = crate::snapshot::load(&state.db).await?;
-    let tasks = crate::tasks::load(state)
+    let tasks = scoped_tasks(state, allowed).await?;
+    crate::scope_filter::filter_alerts(
+      allowed,
+      &snap.world,
+      &mut alerts,
+      &tasks,
+    );
+  }
+  Ok(alerts)
+}
+
+async fn scoped_tasks(
+  state: &AppState,
+  allowed: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, ApiError> {
+  Ok(
+    crate::tasks::load(state)
       .await?
       .into_iter()
       .filter_map(|(name, spec, _)| {
@@ -186,16 +201,109 @@ async fn build_view(
           None
         }
       })
-      .collect();
-    crate::scope_filter::filter_alerts(
-      allowed,
-      &snap.world,
-      &mut alerts,
-      &subjects,
-      &tasks,
-    );
+      .collect(),
+  )
+}
+
+#[derive(Default, Deserialize)]
+pub struct AlertHistoryQuery {
+  pub subject: Option<String>,
+  #[serde(alias = "source")]
+  pub rule: Option<String>,
+  pub skipped: Option<bool>,
+  pub ok: Option<bool>,
+  pub since: Option<String>,
+  pub until: Option<String>,
+  pub limit: Option<usize>,
+}
+
+/// `GET /api/alerts/history`：按对象/规则/时间窗口筛选告警历史。
+pub async fn history_api(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Query(q): Query<AlertHistoryQuery>,
+) -> ApiResult<Vec<AlertHistoryView>> {
+  auth.require(Perm::Read)?;
+  ensure_loaded(&s).await;
+  let limit = q.limit.unwrap_or(50).clamp(1, 200);
+  let now = now_ms();
+  let offset = if q.since.is_some() || q.until.is_some() {
+    Some(s.db.call(|c| crate::config_api::offset(c)).await?)
+  } else {
+    None
+  };
+  let since = q
+    .since
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(|raw| {
+      crate::audit::parse_time_bound_at(
+        raw,
+        false,
+        offset.expect("offset 已加载"),
+        now,
+        "告警历史时间格式不对",
+      )
+    })
+    .transpose()?;
+  let until = q
+    .until
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+    .map(|raw| {
+      crate::audit::parse_time_bound_at(
+        raw,
+        true,
+        offset.expect("offset 已加载"),
+        now,
+        "告警历史时间格式不对",
+      )
+    })
+    .transpose()?;
+  if let (Some(a), Some(b)) = (since, until)
+    && a > b
+  {
+    return Err(ApiError::invalid("起始时间不能晚于截止时间").into());
   }
-  Ok(alerts)
+  let filter = store::HistoryFilter {
+    subject: q
+      .subject
+      .map(|v| v.trim().to_string())
+      .filter(|v| !v.is_empty()),
+    rule: q
+      .rule
+      .map(|v| v.trim().to_string())
+      .filter(|v| !v.is_empty()),
+    skipped: q.skipped,
+    ok: q.ok,
+    since,
+    until,
+    limit: if auth.services.is_some() { 2000 } else { limit },
+  };
+  let mut rows = store::query_history(&s, filter).await?;
+  if let Some(allowed) = &auth.services {
+    let snap = crate::snapshot::load(&s.db).await?;
+    let tasks = scoped_tasks(&s, allowed).await?;
+    let custom_map: BTreeMap<String, String> = with(|m| {
+      m.custom_rules
+        .values()
+        .map(|r| (r.name.clone(), r.service.clone()))
+        .collect()
+    });
+    rows.retain(|entry| {
+      crate::scope_filter::history_entry_in_scope(
+        allowed,
+        &snap.world,
+        &custom_map,
+        &tasks,
+        entry,
+      )
+    });
+    rows.truncate(limit);
+  }
+  Ok(Json(rows))
 }
 
 /// `GET /api/alerts`

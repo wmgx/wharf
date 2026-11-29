@@ -2143,6 +2143,8 @@ pub struct AlertHistoryView {
   pub at: i64,
   /// 规则或事件通知的 id。
   pub source: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub subject: Option<String>,
   pub title: String,
   /// true 是恢复。
   pub ok: bool,
@@ -2223,6 +2225,157 @@ pub struct AlertDigestPreview {
   pub body: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub last_sent_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifyChannelView {
+  pub id: String,
+  pub name: String,
+  pub configured: bool,
+  pub signed: bool,
+  #[serde(default)]
+  pub secrets: Vec<String>,
+  #[serde(default)]
+  pub missing_secrets: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct NotifyTestRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub channel: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChannelTestOutcome {
+  pub channel: String,
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+  pub duration_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifyTestResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub channels: Vec<ChannelTestOutcome>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct WebhookTestRequest {
+  #[serde(default)]
+  pub dry_run: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookTestResult {
+  pub ok: bool,
+  pub dry_run: bool,
+  pub signed: bool,
+  pub target_host: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+  pub duration_ms: u64,
+  #[serde(default)]
+  pub headers: BTreeMap<String, String>,
+  pub payload: serde_json::Value,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub response_preview: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct AlertTestRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rule: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub subject: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub metric: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub op: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub threshold: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub for_n: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pattern: Option<String>,
+  #[serde(default)]
+  pub regex: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub window_mins: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub min_count: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub since: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub until: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub assume_firing: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub test_suppress_source: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub test_suppress_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AlertTestEvent {
+  pub at: i64,
+  pub kind: String,
+  pub subject: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub value: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub suppressed_by: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sample: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SuppressionCheckView {
+  pub suppressed: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub suppressed_by: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub matched_suppression: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AlertTestResult {
+  pub mode: String,
+  pub rule: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub subject: Option<String>,
+  pub condition: String,
+  pub replayable: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reason: Option<String>,
+  pub window_start: i64,
+  pub window_end: i64,
+  pub sampled_points: usize,
+  pub fire_count: usize,
+  pub suppressed_count: usize,
+  #[serde(default)]
+  pub events: Vec<AlertTestEvent>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub suppression_check: Option<SuppressionCheckView>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub warnings: Vec<String>,
 }
 
 /// 一条操作记录或登录记录。

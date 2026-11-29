@@ -145,19 +145,10 @@ fn scope_filter_trims_status_export_secrets_and_alerts() {
     "firing":[{"rule":"http_5xx","subject":"blog","title":"blog","since":1},
               {"rule":"http_5xx","subject":"other","title":"other","since":1},
               {"rule":"server_offline","subject":"s1","title":"s1","since":1}],
-    "history":[{"at":1,"source":"http_5xx","title":"blog","ok":false},
-               {"at":2,"source":"server_offline","title":"s1","ok":false}]
+    "history":[{"at":1,"source":"http_5xx","subject":"blog","title":"blog","ok":false},
+               {"at":2,"source":"server_offline","subject":"s1","title":"s1","ok":false}]
   })).unwrap();
-  filter_alerts(
-    &allowed,
-    &world,
-    &mut alerts,
-    &[
-      ("http_5xx".into(), Some("blog".into())),
-      ("server_offline".into(), Some("s1".into())),
-    ],
-    &BTreeSet::new(),
-  );
+  filter_alerts(&allowed, &world, &mut alerts, &BTreeSet::new());
   assert_eq!(alerts.firing.len(), 1);
   assert_eq!(alerts.firing[0].subject, "blog");
   assert_eq!(alerts.history.len(), 1);

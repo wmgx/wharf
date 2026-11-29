@@ -64,9 +64,15 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
     }
     crate::egress::TOKEN_SECRET => ("外网代理", true, true),
     crate::tailscale::OAUTH_SECRET => ("Tailscale 组网", false, true),
-    crate::notify::FEISHU_WEBHOOK | crate::notify::FEISHU_SECRET => {
-      ("通知", false, true)
-    }
+    crate::notify::FEISHU_WEBHOOK
+    | crate::notify::FEISHU_SECRET
+    | crate::notify::WEBHOOK_URL
+    | crate::notify::WEBHOOK_SECRET
+    | crate::notify::BARK_URL
+    | crate::notify::TELEGRAM_BOT_TOKEN
+    | crate::notify::DINGTALK_WEBHOOK
+    | crate::notify::DINGTALK_SECRET => ("通知", false, true),
+    crate::notify::TELEGRAM_CHAT_ID => ("通知", false, false),
     n if render::is_auth_secret(n) => ("登录保护", false, false),
     _ => return None,
   };

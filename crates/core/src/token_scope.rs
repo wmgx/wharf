@@ -137,6 +137,7 @@ pub fn check_service_scope(
         | "export" | "plans" | "runs" | "secrets" | "tasks" | "refs"
         | "tree" | "search" | "lint",
       ]
+      | ["", "api", "alerts", "history"]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "data", "cleanup", "policy"]
       | ["", "api", "logs", "services"]
@@ -166,7 +167,7 @@ pub fn check_service_scope(
       ["", "api", "alerts", _, "services", name] => {
         *method == Method::PUT && contains_service(services, name)
       }
-      ["", "api", "alerts", "ack" | "unack" | "custom"] => {
+      ["", "api", "alerts", "ack" | "unack" | "custom" | "test"] => {
         *method == Method::POST
       }
       ["", "api", "alerts", "custom", _] => *method == Method::DELETE,

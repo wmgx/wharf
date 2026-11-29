@@ -151,6 +151,11 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("data_cleanup_policy", schema_for!(view::DataCleanupPolicy)),
     ("exposure", schema_for!(view::ExposureView)),
     ("alerts", schema_for!(view::AlertsView)),
+    ("alert_history", schema_for!(view::AlertHistoryView)),
+    ("alert_test", schema_for!(view::AlertTestResult)),
+    ("notify_channel", schema_for!(view::NotifyChannelView)),
+    ("notify_test", schema_for!(view::NotifyTestResult)),
+    ("webhook_test", schema_for!(view::WebhookTestResult)),
     ("task", schema_for!(view::TaskView)),
     ("task_run", schema_for!(view::TaskRunView)),
     ("apply_response", schema_for!(plan::ApplyResponse)),
@@ -351,6 +356,8 @@ fn command_output_schema(
         | "wharf gateway list"
         | "wharf route list"
         | "wharf ops account list"
+        | "wharf ops alert history"
+        | "wharf ops notify list"
         | "wharf ops task ls"
         | "wharf ops task logs"
         | "wharf ops token list"

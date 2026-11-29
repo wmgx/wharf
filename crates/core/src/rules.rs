@@ -43,6 +43,8 @@ mod digest;
 pub(crate) mod lifecycle;
 #[path = "rules/op_silence.rs"]
 pub(crate) mod op_silence;
+#[path = "rules/replay.rs"]
+mod replay;
 #[path = "rules/service_checks.rs"]
 mod service_checks;
 #[path = "rules/service_overrides.rs"]
@@ -63,7 +65,7 @@ use store::{
 };
 
 pub use ack::{ack_api, unack_api};
-pub use api::{list, patch, set_options};
+pub use api::{history_api, list, patch, set_options};
 pub(crate) use custom::{
   MIGRATION as CUSTOM_MIGRATION, delete_service_rows,
 };
@@ -72,6 +74,7 @@ pub use custom::{
   on_service_deleted, rm_api as custom_rm_api,
 };
 pub use digest::{preview_api as digest_preview_api, spawn};
+pub use replay::test_api;
 pub use service_overrides::patch_service;
 pub(crate) use store::MIGRATION;
 pub use store::ensure_loaded;
@@ -248,7 +251,31 @@ fn display_name(id: &str) -> &str {
   if id == digest::SOURCE_ID {
     return "每日汇总";
   }
+  if id == "notify" {
+    return "通知出口";
+  }
   id
+}
+
+pub(crate) async fn enqueue_notify_digest(
+  state: &AppState,
+  subject: &str,
+  title: &str,
+  now: i64,
+) -> Result<(), wharf_api_types::ApiError> {
+  let (subject, title) = (subject.to_string(), title.to_string());
+  state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO alert_digest (source, subject, title, fired_at, recovered_at, is_notice)
+         VALUES ('notify', ?1, ?2, ?3, NULL, 1)",
+        rusqlite::params![subject, title, now],
+      )
+      .map(|_| ())
+      .map_err(crate::db::sql_err)
+    })
+    .await
 }
 
 /// 页面上改过的值，没改的字段用默认。
@@ -855,24 +882,62 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
   } else {
     event
   };
-  let (skipped, retry) =
+  let (skipped, retries) =
     match notify::deliver_tracked(state, &event).await {
-      Ok(()) => (None, None),
+      Ok(report) if report.failed.is_empty() => (None, Vec::new()),
+      Ok(report) => {
+        let mut retries = Vec::new();
+        let mut perm_msgs = Vec::new();
+        let mut retry_msgs = Vec::new();
+        for fail in report.failed {
+          let ch = fail.channel.as_str().to_string();
+          if fail.retryable {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败，等待重试：{}",
+              fail.error.message
+            );
+            retry_msgs.push(format!("{ch}：{}", fail.error.message));
+            retries.push((Some(ch), fail.error.message));
+          } else {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败：{}",
+              fail.error.message
+            );
+            perm_msgs.push(format!("{ch}：{}", fail.error.message));
+          }
+        }
+        let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
+          Some(format!(
+            "发送失败（重试中）：{}",
+            retry_msgs.join("；")
+          ))
+        } else if !retries.is_empty() {
+          Some(format!(
+            "部分发送失败（部分重试中）：{}",
+            perm_msgs.join("；")
+          ))
+        } else if !report.succeeded.is_empty() {
+          Some(format!("部分发送失败：{}", perm_msgs.join("；")))
+        } else {
+          Some(format!("发送失败：{}", perm_msgs.join("；")))
+        };
+        (skipped, retries)
+      }
       Err(notify::SendErr::Retryable(e)) => {
         tracing::warn!("发送通知失败，等待重试：{}", e.message);
         (
           Some(format!("发送失败（重试中）：{}", e.message)),
-          Some(e.message),
+          vec![(None, e.message)],
         )
       }
       Err(notify::SendErr::Permanent(e))
         if e.code == wharf_api_types::ErrorCode::NotFound =>
       {
-        (Some("没有配置通知渠道".into()), None)
+        (Some("没有配置通知渠道".into()), Vec::new())
       }
       Err(notify::SendErr::Permanent(e)) => {
         tracing::warn!("发送通知失败：{}", e.message);
-        (Some(format!("发送失败：{}", e.message)), None)
+        (Some(format!("发送失败：{}", e.message)), Vec::new())
       }
     };
   if tracked
@@ -887,7 +952,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     .await;
   }
   store::record_delivery(
-    state, now, id, subject, &event, ok, skipped, retry,
+    state, now, id, subject, &event, ok, skipped, retries,
   )
   .await;
 }
