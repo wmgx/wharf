@@ -62,6 +62,7 @@ mod edge_plan;
 mod edge_sync;
 mod egress;
 mod entry_protection;
+mod error_hints;
 mod exec_stream;
 mod exposure;
 mod external_checks;
@@ -82,6 +83,7 @@ mod import_api;
 mod jobs;
 mod join;
 mod key_rotation;
+mod knowledge;
 mod link;
 mod link_cert;
 mod lint;
@@ -340,6 +342,9 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!(e.message))?;
   cloudflare_ips::init(&state.db).await;
   tailnet_ips::init(&state.db).await;
+  error_hints::init(&state.db)
+    .await
+    .map_err(|e| anyhow::anyhow!(e.message))?;
   tasks::load_hooks(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;

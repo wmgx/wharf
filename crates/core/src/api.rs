@@ -56,8 +56,10 @@ impl IntoResponse for AppError {
   fn into_response(self) -> Response {
     let status = StatusCode::from_u16(self.0.code.http_status())
       .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(crate::log_redact::redact_error(self.0)))
-      .into_response()
+    let error = crate::error_hints::enrich(
+      crate::log_redact::redact_error(self.0),
+    );
+    (status, Json(error)).into_response()
   }
 }
 
@@ -235,6 +237,49 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route(
       "/api/note",
       get(crate::notes::global_get).put(crate::notes::global_put),
+    )
+    .route(
+      "/api/kb/incidents",
+      get(crate::knowledge::incidents::list)
+        .post(crate::knowledge::incidents::create),
+    )
+    .route(
+      "/api/kb/incidents/{id}",
+      get(crate::knowledge::incidents::get)
+        .put(crate::knowledge::incidents::update)
+        .delete(crate::knowledge::incidents::delete),
+    )
+    .route(
+      "/api/kb/decisions",
+      get(crate::knowledge::decisions::list)
+        .post(crate::knowledge::decisions::create),
+    )
+    .route(
+      "/api/kb/decisions/{id}",
+      get(crate::knowledge::decisions::get)
+        .put(crate::knowledge::decisions::update)
+        .delete(crate::knowledge::decisions::delete),
+    )
+    .route(
+      "/api/kb/handoffs",
+      get(crate::knowledge::handoffs::list)
+        .post(crate::knowledge::handoffs::create),
+    )
+    .route(
+      "/api/kb/handoffs/{id}",
+      get(crate::knowledge::handoffs::get)
+        .put(crate::knowledge::handoffs::update)
+        .delete(crate::knowledge::handoffs::delete),
+    )
+    .route(
+      "/api/kb/error-hints",
+      get(crate::error_hints::list).post(crate::error_hints::create),
+    )
+    .route(
+      "/api/kb/error-hints/{id}",
+      get(crate::error_hints::get)
+        .put(crate::error_hints::update)
+        .delete(crate::error_hints::delete),
     )
     .route("/api/home/favicon", get(crate::favicon::get))
     .route("/api/version", get(crate::agent_upgrade::version))

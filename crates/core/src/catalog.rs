@@ -218,19 +218,21 @@ pub async fn search(
     );
   }
   let snap = snapshot::load_inner(&s.db).await?;
-  let (tasks, global_note) = s
+  let (tasks, global_note, kb_rows) = s
     .db
     .call(|c| {
       Ok((
         crate::tasks::load_rows(c)?,
         crate::notes::load_global_note(c)?.0,
+        crate::knowledge::load_search_rows(c)?,
       ))
     })
     .await?;
-  Ok(Json(search_snapshot_with_global(
+  Ok(Json(search_snapshot_with_kb(
     &snap,
     &tasks,
     global_note.as_deref(),
+    &kb_rows,
     auth.services.as_ref(),
     &q,
   )))
@@ -771,13 +773,25 @@ fn search_snapshot(
   scope: Option<&BTreeSet<String>>,
   q: &SearchQuery,
 ) -> SearchResponse {
-  search_snapshot_with_global(snap, tasks, None, scope, q)
+  search_snapshot_with_kb(snap, tasks, None, &[], scope, q)
 }
 
+#[cfg(test)]
 fn search_snapshot_with_global(
   snap: &Snapshot,
   tasks: &Tasks,
   global_note: Option<&str>,
+  scope: Option<&BTreeSet<String>>,
+  q: &SearchQuery,
+) -> SearchResponse {
+  search_snapshot_with_kb(snap, tasks, global_note, &[], scope, q)
+}
+
+fn search_snapshot_with_kb(
+  snap: &Snapshot,
+  tasks: &Tasks,
+  global_note: Option<&str>,
+  kb_rows: &[crate::knowledge::KbSearchRow],
   scope: Option<&BTreeSet<String>>,
   q: &SearchQuery,
 ) -> SearchResponse {
@@ -934,6 +948,29 @@ fn search_snapshot_with_global(
     }
     if let Some(note) = global_note {
       add("note", "global", "note", note);
+    }
+  }
+  for row in kb_rows {
+    let visible = match scope {
+      None => true,
+      Some(_) if row.kind == "error_hint" => false,
+      Some(allowed) => match row.target_kind.as_str() {
+        "service" => allowed.contains(&row.target_name),
+        "route" => {
+          world.routes.get(&row.target_name).is_some_and(|r| {
+            crate::token_scope::route_spec_in_scope(allowed, &r.spec)
+          })
+        }
+        _ => false,
+      },
+    };
+    if !visible {
+      continue;
+    }
+    for (field, text) in &row.fields {
+      if !text.is_empty() {
+        add(row.kind, &row.id, field, text);
+      }
     }
   }
   SearchResponse { total, hits }
@@ -1217,6 +1254,60 @@ mod tests {
     assert_eq!(query("SECRET_XYZ", None).total, 0);
     let scoped: BTreeSet<String> = ["api".into()].into();
     assert_eq!(query("出口慢", Some(&scoped)).total, 0);
+  }
+
+  #[test]
+  fn search_includes_kb_records_and_respects_scope() {
+    let snap = seeded();
+    let kb_rows = vec![
+      crate::knowledge::KbSearchRow {
+        kind: "decision",
+        id: "dec_1".into(),
+        target_kind: "service".into(),
+        target_name: "api".into(),
+        fields: vec![("reason", "保留单实例写锁".into())],
+      },
+      crate::knowledge::KbSearchRow {
+        kind: "incident",
+        id: "inc_1".into(),
+        target_kind: "global".into(),
+        target_name: String::new(),
+        fields: vec![("title", "集群写锁异常".into())],
+      },
+      crate::knowledge::KbSearchRow {
+        kind: "error_hint",
+        id: "hnt_1".into(),
+        target_kind: "global".into(),
+        target_name: String::new(),
+        fields: vec![("hint", "排查写锁占用".into())],
+      },
+    ];
+    let q = SearchQuery {
+      q: "写锁".into(),
+      kind: None,
+      limit: None,
+    };
+    let full = search_snapshot_with_kb(
+      &snap,
+      &vec![],
+      None,
+      &kb_rows,
+      None,
+      &q,
+    );
+    assert_eq!(full.total, 3);
+    let scoped: BTreeSet<String> = ["api".into()].into();
+    let limited = search_snapshot_with_kb(
+      &snap,
+      &vec![],
+      None,
+      &kb_rows,
+      Some(&scoped),
+      &q,
+    );
+    assert_eq!(limited.total, 1);
+    assert_eq!(limited.hits[0].kind, "decision");
+    assert_eq!(limited.hits[0].name, "dec_1");
   }
 }
 

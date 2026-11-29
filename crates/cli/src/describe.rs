@@ -221,7 +221,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         entry["perms_by_flag"] =
           json!({"--core":["admin"], "--confirm":["confirm"]});
       }
-      "note" => {
+      "note" | "kb incident add" | "kb incident edit"
+      | "kb incident rm" | "kb decision add" | "kb decision edit"
+      | "kb decision rm" | "kb handoff add" | "kb handoff edit"
+      | "kb handoff rm" | "kb hint add" | "kb hint edit"
+      | "kb hint rm" => {
         entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
       }
       _ => {}
@@ -510,6 +514,20 @@ fn returns(command: &str) -> Option<&'static str> {
     "status" => "status",
     "brief" => "brief",
     "note" => "global_note",
+    "kb incident list"
+    | "kb incident show"
+    | "kb incident add"
+    | "kb incident edit"
+    | "kb incident archive" => "kb_incident",
+    "kb decision list"
+    | "kb decision show"
+    | "kb decision add"
+    | "kb decision edit"
+    | "kb decision archive" => "kb_decision",
+    "kb handoff list" | "kb handoff show" | "kb handoff add"
+    | "kb handoff edit" | "kb handoff done" => "kb_handoff",
+    "kb hint list" | "kb hint show" | "kb hint add"
+    | "kb hint edit" => "kb_error_hint",
     "plan" | "plan show" => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -589,7 +607,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
         .skip(1)
         .collect();
       let path = command_paths::business_path(&path);
-      if matches!(path, ["var", ..] | ["note"])
+      if matches!(path, ["var", ..] | ["note"] | ["kb", "hint", ..])
         && me["services"]
           .as_array()
           .is_some_and(|scope| !scope.is_empty())
@@ -924,6 +942,56 @@ mod tests {
       .find(|c| c["command"] == "wharf note")
       .unwrap();
     assert_eq!(ro_note["usable_mode"], "read_only");
+  }
+
+  #[test]
+  fn kb_commands_report_metadata_and_respect_scope() {
+    use serde_json::json;
+
+    let all = super::commands(&["kb".into()]);
+    let entries = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      entries.iter().find(|e| e["command"] == name).unwrap()
+    };
+    assert_eq!(find("wharf kb incident list")["effect"], "read");
+    assert_eq!(
+      find("wharf kb incident list")["returns"],
+      "kb_incident"
+    );
+    assert_eq!(find("wharf kb incident add")["effect"], "direct");
+    assert_eq!(find("wharf kb incident add")["dry_run"], true);
+    assert_eq!(
+      find("wharf kb decision add")["returns"],
+      "kb_decision"
+    );
+    assert_eq!(
+      find("wharf kb handoff done")["returns"],
+      "kb_handoff"
+    );
+    assert_eq!(
+      find("wharf kb hint list")["returns"],
+      "kb_error_hint"
+    );
+    assert_eq!(
+      find("wharf kb hint add")["perms_by_flag"]["--dry-run"],
+      json!(["read"])
+    );
+
+    let scoped = super::usable(
+      &["kb".into()],
+      &json!({"perms": ["read", "apply"], "services": ["app"]}),
+    );
+    let scoped_cmds = scoped["commands"].as_array().unwrap();
+    assert!(
+      scoped_cmds
+        .iter()
+        .any(|c| c["command"] == "wharf kb incident add")
+    );
+    assert!(
+      !scoped_cmds
+        .iter()
+        .any(|c| c["command"] == "wharf kb hint list")
+    );
   }
 }
 

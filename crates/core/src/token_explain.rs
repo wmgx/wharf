@@ -236,6 +236,22 @@ fn fixed_items(
       scoped.then_some("受限令牌只看到名下的服务和域名，不含服务器与全局备忘"),
     ),
     ("读写全局备忘", Method::PUT, "/api/note", Apply, None),
+    (
+      "读写知识记录",
+      Method::POST,
+      "/api/kb/incidents",
+      Apply,
+      scoped.then_some(
+        "受限令牌只能读写名下服务和域名的事故、决策与交接记录",
+      ),
+    ),
+    (
+      "管理错误提示",
+      Method::POST,
+      "/api/kb/error-hints",
+      Apply,
+      None,
+    ),
     ("查看服务", Method::GET, "/api/services/{svc}", Read, None),
     (
       "看服务日志",
@@ -444,7 +460,7 @@ mod tests {
       };
       let result =
         explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-      assert_eq!(result.items.len(), 19);
+      assert_eq!(result.items.len(), 21);
       let item = |op: &str| {
         result.items.iter().find(|item| item.op == op).unwrap()
       };
@@ -454,6 +470,10 @@ mod tests {
           (
             "看开局摘要",
             "受限令牌只看到名下的服务和域名，不含服务器与全局备忘",
+          ),
+          (
+            "读写知识记录",
+            "受限令牌只能读写名下服务和域名的事故、决策与交接记录",
           ),
           ("生成计划", "计划内容还要按服务范围核对"),
           ("确认告警", "受限令牌只能确认名下服务和域名的告警"),
@@ -466,6 +486,10 @@ mod tests {
         }
         assert_eq!(
           item("读写全局备忘").verdict,
+          if scoped { Deny } else { Allow }
+        );
+        assert_eq!(
+          item("管理错误提示").verdict,
           if scoped { Deny } else { Allow }
         );
         let apply = item("执行计划").reason.as_deref().unwrap();
@@ -517,7 +541,7 @@ mod tests {
     row.expires_at = Some(0);
     let result =
       explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-    assert_eq!(result.items.len(), 19);
+    assert_eq!(result.items.len(), 21);
     for item in result.items {
       assert_eq!(item.verdict, ExplainVerdict::Deny);
       assert_eq!(

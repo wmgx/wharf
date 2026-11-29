@@ -148,7 +148,15 @@ pub fn check_service_scope(
       | ["", "api", "tasks", _, "runs", _, "artifacts", "download"]
       | ["", "api", "tasks", _, "runs", _]
       | ["", "api", "runs", _, "logs"]
-      | ["", "api", "plans" | "runs", _] => true,
+      | ["", "api", "plans" | "runs", _]
+      | ["", "api", "kb", "incidents" | "decisions" | "handoffs"]
+      | [
+        "",
+        "api",
+        "kb",
+        "incidents" | "decisions" | "handoffs",
+        _,
+      ] => true,
       _ => false,
     },
     _ => match path.as_slice() {
@@ -175,6 +183,18 @@ pub fn check_service_scope(
         *method == Method::POST
       }
       ["", "api", "routes", _, "note"] => *method == Method::PUT,
+      ["", "api", "kb", "incidents" | "decisions" | "handoffs"] => {
+        *method == Method::POST
+      }
+      [
+        "",
+        "api",
+        "kb",
+        "incidents" | "decisions" | "handoffs",
+        _,
+      ] => {
+        matches!(*method, Method::PUT | Method::DELETE)
+      }
       ["", "api", "uploads", _] => {
         matches!(*method, Method::PUT | Method::POST)
       }
@@ -620,6 +640,8 @@ mod tests {
       "/api/audit",
       "/api/shell-log",
       "/api/note",
+      "/api/kb/error-hints",
+      "/api/kb/error-hints/hnt_1",
     ] {
       assert!(
         !check_service_scope(&scope, &Method::GET, path),
@@ -627,6 +649,16 @@ mod tests {
       );
     }
     assert!(!check_service_scope(&scope, &Method::PUT, "/api/note"));
+    assert!(!check_service_scope(
+      &scope,
+      &Method::POST,
+      "/api/kb/error-hints"
+    ));
+    assert!(!check_service_scope(
+      &scope,
+      &Method::DELETE,
+      "/api/kb/error-hints/hnt_1"
+    ));
   }
 
   #[test]
@@ -667,6 +699,10 @@ mod tests {
     for path in [
       "/api/status",
       "/api/brief",
+      "/api/kb/incidents",
+      "/api/kb/decisions",
+      "/api/kb/handoffs",
+      "/api/kb/incidents/inc_1",
       "/api/services/blog",
       "/api/services/blog/logs",
       "/api/services/blog/files/download",
