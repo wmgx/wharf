@@ -91,19 +91,28 @@ pub(super) async fn make_plan(
 > {
   let snap = crate::snapshot::load(&s.db).await?;
   let world = &snap.world;
-  let from = crate::core_node::server_of(&snap).ok_or_else(|| {
-    ApiError::invalid("还未识别现控制面所在的服务器")
-      .suggest("wharf ops core addresses")
-  })?;
-  if from == req.to {
-    return Err(ApiError::invalid("目标机已经是控制面所在服务器"));
-  }
   if !world.servers.contains_key(&req.to) {
     return Err(crate::world::server_not_found(&req.to));
   }
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let source =
+    crate::core_node::require_verified_readonly(s, &cancel).await?;
+  let from = source.server.clone();
+  let container_id =
+    source.container_id.clone().ok_or_else(|| {
+      ApiError::invalid("无法确认旧控制面的容器所在服务器")
+    })?;
+  if !world.servers.contains_key(&from) {
+    return Err(crate::world::server_not_found(&from));
+  }
+  if from == req.to {
+    return Err(ApiError::invalid("目标机已经是控制面所在服务器"));
+  }
   s.hub.require_core_move(&from)?;
   s.hub.require_core_move(&req.to)?;
-  let net = snap.net(world);
+  let mut net = snap.net(world);
+  net.core_server = Some(from.clone());
   let private_pair = net.private.contains_key(&from)
     && net.private.contains_key(&req.to);
   let transfer = match req.via.as_deref().unwrap_or("auto") {
@@ -212,8 +221,6 @@ pub(super) async fn make_plan(
       "内存至少为 64 MiB，内存与 swap 总上限不能低于内存上限",
     ));
   }
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
   crate::core_export::preflight(&s.data_dir)?;
   if transfer == "direct" {
     crate::link::require_reach(
@@ -288,15 +295,6 @@ pub(super) async fn make_plan(
     memory_swap_bytes,
     needed_disk_bytes,
   )?;
-  let source =
-    crate::core_node::require_verified_readonly(s, &cancel).await?;
-  let container_id = source
-    .container_id
-    .clone()
-    .filter(|_| source.server == from)
-    .ok_or_else(|| {
-      ApiError::invalid("无法确认旧控制面的容器所在服务器")
-    })?;
   let image = if let Some(image) = req.image {
     image
   } else {
