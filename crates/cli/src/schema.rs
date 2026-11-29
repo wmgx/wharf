@@ -334,6 +334,30 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ),
     ("uptime", schema_for!(view::UptimeView)),
     ("uptime_noisy", schema_for!(view::UptimeNoisyView)),
+    (
+      "armed_apply",
+      schema_for!(wharf_api_types::exec_guard::ArmedApplyView),
+    ),
+    (
+      "undo_status",
+      schema_for!(wharf_api_types::exec_guard::UndoStatusView),
+    ),
+    (
+      "lock_queue",
+      schema_for!(wharf_api_types::exec_guard::LockQueueView),
+    ),
+    (
+      "upgrade_preflight",
+      schema_for!(wharf_api_types::exec_guard::UpgradePreflightView),
+    ),
+    (
+      "core_rollback_preview",
+      schema_for!(wharf_api_types::exec_guard::CoreRollbackPreview),
+    ),
+    (
+      "core_rollback_result",
+      schema_for!(wharf_api_types::exec_guard::CoreRollbackResult),
+    ),
   ])
 }
 

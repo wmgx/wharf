@@ -389,6 +389,7 @@ mod tests {
       edge_syncing: Default::default(),
       cleanup_cache: Default::default(),
       core_move: Default::default(),
+      armed: Default::default(),
     };
     let mut auth = crate::host_access::tests::auth(
       [wharf_api_types::view::Perm::Apply],

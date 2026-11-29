@@ -398,9 +398,11 @@ export interface ApplyRequest {
    * 确认高风险项的地址。
    */
   confirm?: string[];
+  confirm_within_secs?: number | null;
   plan_id: string;
   skip_snapshot?: boolean;
   verify_before_dns?: boolean | null;
+  wait_lock_secs?: number | null;
 }
 
 /**

@@ -416,6 +416,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/network/probe", post(crate::network::probe))
     .route("/api/upgrade", post(crate::agent_upgrade::upgrade_core))
     .route(
+      "/api/upgrade/preflight",
+      get(crate::upgrade_guard::preflight),
+    )
+    .route(
+      "/api/upgrade/rollback",
+      get(crate::upgrade_guard::rollback_preview)
+        .post(crate::upgrade_guard::rollback),
+    )
+    .route(
       "/api/core-backup",
       get(crate::core_backup::show).post(crate::core_backup::enable),
     )
@@ -955,6 +964,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/plans", get(list_plans))
     .route("/api/plans/{id}", get(show_plan))
     .route("/api/apply", post(apply_plan))
+    .route("/api/apply/armed", get(crate::armed_apply::show))
+    .route("/api/apply/confirm", post(crate::armed_apply::confirm))
+    .route("/api/apply/rollback", post(crate::armed_apply::rollback))
+    .route(
+      "/api/undo",
+      get(crate::undo::status).post(crate::undo::create_plan),
+    )
+    .route("/api/locks", get(crate::locks::show))
     .route("/api/runs", get(list_runs))
     .route("/api/runs/{id}", get(show_run))
     .route("/api/runs/{id}/cancel", post(cancel_run))

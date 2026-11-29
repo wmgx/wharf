@@ -657,6 +657,8 @@ pub(crate) async fn cleanup_expired(
       confirm,
       verify_before_dns: None,
       skip_snapshot: false,
+      confirm_within_secs: None,
+      wait_lock_secs: None,
     },
     &BTreeSet::from([
       Perm::Read,

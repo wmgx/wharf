@@ -272,6 +272,23 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       | "recipe import" => {
         entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
       }
+      "undo" => {
+        entry["flag_variants"] = json!({
+          "--status": {"effect": "read", "perms": ["read"], "returns": "undo_status"},
+          "--apply": {"returns": "plan_run"}
+        });
+      }
+      "core rollback" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {"effect": "read", "perms": ["read"], "returns": "core_rollback_preview"}
+        });
+      }
+      "upgrade" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {"effect": "read", "perms": ["read"], "returns": "upgrade_preflight"},
+          "--rollback": {"effect": "direct", "perms": ["admin"], "returns": "core_rollback_result"}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -572,6 +589,8 @@ fn effect(
       | "recipe export"
       | "pubsvc bindings"
       | "pubsvc usage"
+      | "run armed"
+      | "run queue"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -652,9 +671,11 @@ fn returns(command: &str) -> Option<&'static str> {
     | "recipe import" => "recipe",
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
-    "plan" | "plan show" => "plan",
+    "plan" | "plan show" | "undo" => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
+    "run armed" | "run confirm" | "run rollback" => "armed_apply",
+    "run queue" => "lock_queue",
     "server list" | "server show" => "server_view",
     "service list" | "service show" => "service_view",
     "gateway list" | "gateway show" => "gateway_view",
@@ -709,6 +730,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "backup unlock" => "backup_unlock",
     "core resume" => "core_safe_mode",
     "core move" => "core_move_plan",
+    "core rollback" => "core_rollback_result",
     "service history" => "deployment",
     "edge list" | "edge show" => "edge",
     "edge split" => "run",
@@ -1347,6 +1369,12 @@ mod view_meta_tests {
       ("wharf network sso oidc rotate", "admin", "oidc_rotate"),
       ("wharf network sso oidc revoke", "admin", "oidc_revoke"),
       ("wharf network sso refresh", "admin", "sso_refresh"),
+      ("wharf undo", "plan", "plan"),
+      ("wharf run armed", "read", "armed_apply"),
+      ("wharf run confirm", "apply", "armed_apply"),
+      ("wharf run rollback", "apply", "armed_apply"),
+      ("wharf run queue", "read", "lock_queue"),
+      ("wharf ops core rollback", "admin", "core_rollback_result"),
     ] {
       let entry = commands
         .iter()

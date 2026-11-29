@@ -159,6 +159,12 @@ enum Command {
     /// 换容器与就绪检查的总超时秒数。
     #[arg(long, default_value_t = upgrade::REPLACE_TOTAL_SECS)]
     total_timeout_secs: u64,
+    /// 保留旧镜像不自动清理（控制面自身回滚使用）。
+    #[arg(long)]
+    keep_old: bool,
+    /// 停掉旧控制面后、启动回滚容器前恢复指定的本机热快照。
+    #[arg(long)]
+    restore_snapshot: Option<String>,
   },
 }
 
@@ -211,19 +217,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
       ready,
       health_url,
       total_timeout_secs,
+      keep_old,
+      restore_snapshot,
     } => {
       let docker = docker::Docker {
         bin: cli.docker,
         data_dir: cli.data_dir,
       };
-      return upgrade::replace(
+      return upgrade::replace_with(
         &docker,
         &container,
         &image,
         &old_image,
         &ready,
-        health_url,
-        total_timeout_secs,
+        upgrade::ReplaceConfig {
+          keep_old,
+          restore_snapshot,
+          ..upgrade::ReplaceConfig::production(
+            health_url,
+            total_timeout_secs,
+          )
+        },
       )
       .await;
     }

@@ -630,6 +630,8 @@ async fn execute(
         confirm: vec![],
         verify_before_dns: None,
         skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
       },
       &BTreeSet::from([Perm::Read, Perm::Plan, Perm::Apply]),
       None,

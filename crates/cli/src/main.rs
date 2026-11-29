@@ -35,6 +35,7 @@ mod edge;
 mod env_sync;
 mod events;
 mod exec_command;
+mod exec_guard;
 mod external;
 mod files;
 mod fleet;
@@ -374,6 +375,24 @@ pub enum Command {
     /// 紧急跳过数据库热快照，需要 Admin。
     #[arg(long)]
     skip_snapshot: bool,
+    /// 只做升级前健康体检与预览，不执行升级。
+    #[arg(long, conflicts_with = "force")]
+    dry_run: bool,
+    /// 忽略非冻结类的升级体检阻塞项，强制执行升级。
+    #[arg(long, conflicts_with = "rollback")]
+    force: bool,
+    /// 回滚控制面到上一版或 `--to` 指定的版本（等同 `wharf ops core rollback`）。
+    #[arg(long)]
+    rollback: bool,
+    /// 与 `--rollback` 一起用：指定回滚镜像标签（如 sha-abc1234）。
+    #[arg(long, requires = "rollback")]
+    to: Option<String>,
+    /// 与 `--rollback` 一起用：同步恢复升级前数据库热快照。
+    #[arg(long, requires = "rollback")]
+    restore_db: bool,
+    /// 与 `--rollback --restore-db` 一起用：指定要恢复的热快照 ID。
+    #[arg(long, requires_all = ["rollback", "restore_db"])]
+    snapshot: Option<String>,
   },
   /// 把本机 CLI 换成和控制面同一构建的版本，顺带更新已装的 Skill。
   SelfUpdate,
@@ -584,10 +603,18 @@ pub enum Command {
     /// 确认高风险项，可以多次使用。
     #[arg(long)]
     confirm: Vec<String>,
+    /// 带保险的执行：主执行成功后须在此窗口内确认（如 180s、3m），超时或目标机断线自动回滚。
+    #[arg(long)]
+    confirm_within: Option<String>,
+    /// 遇到锁冲突时按先进先出排队等待最多多少秒（1～600），超时返回 Busy。
+    #[arg(long)]
+    wait_lock: Option<u64>,
     /// 不等待执行结束，只返回 run_id。
     #[arg(long)]
     no_wait: bool,
   },
+  /// 撤销最近一次可逆计划执行（默认仅生成反向计划预览，加 `--apply` 执行）。
+  Undo(exec_guard::UndoArgs),
   /// 执行记录。
   #[command(subcommand)]
   Run(RunCmd),
@@ -673,6 +700,8 @@ pub enum CoreCmd {
   Addresses,
   /// 立即检查控制面有没有新构建。
   Check,
+  /// 回滚控制面镜像到上一版或指定标签，可选同步恢复升级前数据库热快照。
+  Rollback(exec_guard::CoreRollbackArgs),
 
   /// 控制面自己的日志。例：`wharf core logs --since 1h --errors`。
   Logs(LogArgs),
@@ -995,13 +1024,24 @@ pub struct ApplyFlags {
   /// 计划备注，随计划保存，执行时记进操作记录。
   #[arg(long)]
   pub note: Option<String>,
+  /// 和 `--apply` 一起用：带保险执行，须在此窗口内确认（如 180s、3m），否则自动回滚。
+  #[arg(long, requires = "apply")]
+  pub confirm_within: Option<String>,
+  /// 和 `--apply` 一起用：遇锁冲突时排队等待最多多少秒（1～600）。
+  #[arg(long, requires = "apply")]
+  pub wait_lock: Option<u64>,
 }
 
 impl ApplyFlags {
   pub(crate) fn check_read_only(
     &self,
   ) -> Result<(), wharf_api_types::ApiError> {
-    if self.apply || self.note.is_some() || !self.confirm.is_empty() {
+    if self.apply
+      || self.note.is_some()
+      || !self.confirm.is_empty()
+      || self.confirm_within.is_some()
+      || self.wait_lock.is_some()
+    {
       return Err(
         wharf_api_types::ApiError::invalid("没有指定要修改的配置项")
           .with_hint(
@@ -2857,6 +2897,20 @@ pub enum RunCmd {
   Cancel {
     run_id: String,
   },
+  /// 查看当前或最近一次带保险执行的状态与倒计时。
+  Armed,
+  /// 确认带保险执行生效并解除自动回滚。
+  Confirm {
+    run_id: Option<String>,
+  },
+  /// 主动撤回等待确认中的带保险执行。
+  Rollback {
+    run_id: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+  },
+  /// 查看当前正在执行和排队等待的操作锁队列。
+  Queue,
 }
 
 #[derive(Subcommand)]
@@ -3007,6 +3061,7 @@ fn quiet_supported(
   if flag("print_dockerfile")
     || flag("detect_only")
     || (path == ["pubsvc", "bind"] && flag("dry_run"))
+    || (path == ["undo"] && flag("status"))
   {
     return false;
   }
@@ -3607,6 +3662,92 @@ mod quiet_arg_tests {
         &app,
         &["wharf", "inspect", "metrics", "web", "--prometheus"],
       )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn exec_guard_v1_cli_commands_parse_and_route() {
+    use super::{Command, CoreCmd, RunCmd, command_paths};
+    let app = command_paths::app();
+    let parse = |args: &[&str]| command_paths::parse(&app, args);
+    assert!(matches!(
+      parse(&[
+        "wharf",
+        "apply",
+        "p1",
+        "--confirm-within",
+        "3m",
+        "--wait-lock",
+        "60"
+      ])
+      .unwrap()
+      .0
+      .command,
+      Command::Apply {
+        confirm_within: Some(_),
+        wait_lock: Some(60),
+        ..
+      }
+    ));
+    assert!(matches!(
+      parse(&["wharf", "undo", "--status"]).unwrap().0.command,
+      Command::Undo(args) if args.status
+    ));
+    assert!(matches!(
+      parse(&["wharf", "undo", "--force", "--apply"]).unwrap().0.command,
+      Command::Undo(args) if args.force && args.apply.apply
+    ));
+    assert!(matches!(
+      parse(&["wharf", "run", "armed"]).unwrap().0.command,
+      Command::Run(RunCmd::Armed)
+    ));
+    assert!(matches!(
+      parse(&["wharf", "run", "confirm", "r1"]).unwrap().0.command,
+      Command::Run(RunCmd::Confirm { run_id: Some(_) })
+    ));
+    assert!(matches!(
+      parse(&["wharf", "run", "rollback", "--reason", "测试"])
+        .unwrap()
+        .0
+        .command,
+      Command::Run(RunCmd::Rollback {
+        reason: Some(_),
+        ..
+      })
+    ));
+    assert!(matches!(
+      parse(&["wharf", "run", "queue"]).unwrap().0.command,
+      Command::Run(RunCmd::Queue)
+    ));
+    assert!(matches!(
+      parse(&["wharf", "ops", "upgrade", "--dry-run"])
+        .unwrap()
+        .0
+        .command,
+      Command::Upgrade { dry_run: true, .. }
+    ));
+    assert!(matches!(
+      parse(&["wharf", "ops", "core", "rollback", "--dry-run"])
+        .unwrap()
+        .0
+        .command,
+      Command::Core(CoreCmd::Rollback(args)) if args.dry_run
+    ));
+    // --status 与 --apply 互斥，应直接报错。
+    assert!(
+      parse(&["wharf", "undo", "--status", "--apply"]).is_err()
+    );
+    // --snapshot 必须搭配 --restore-db。
+    assert!(
+      parse(&[
+        "wharf",
+        "ops",
+        "core",
+        "rollback",
+        "--snapshot",
+        "s1"
+      ])
       .is_err()
     );
   }

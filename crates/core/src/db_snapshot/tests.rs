@@ -152,6 +152,8 @@ async fn apply_snapshot_failure_is_atomic_and_admin_skip_is_audited()
     confirm: vec!["service/app".into()],
     skip_snapshot,
     verify_before_dns: None,
+    confirm_within_secs: None,
+    wait_lock_secs: None,
   };
   let path = s.data_dir.join("snapshots");
   fs::write(&path, b"blocked").unwrap();
@@ -244,24 +246,36 @@ async fn upgrade_snapshot_gates_dispatch() {
     Ok(UpgradePreparation {
       image: "test".into(),
       image_id: Some("sha256:test".into()),
+      current_image_id: None,
     })
   };
   fs::write(&dir, b"blocked").unwrap();
-  let err = upgrade_with_snapshot(&s, None, &prepare, async |_| {
-    panic!("升级不应派发")
-  })
-  .await
-  .unwrap_err();
+  let err =
+    upgrade_with_snapshot(&s, None, &prepare, async |_, _, _| {
+      panic!("升级不应派发")
+    })
+    .await
+    .unwrap_err();
   assert_eq!(err.code, ErrorCode::Conflict);
   fs::remove_file(&dir).unwrap();
-  upgrade_with_snapshot(&s, None, prepare, async |image_id| {
-    assert_eq!(image_id, "sha256:test");
-    assert_eq!(entries(&dir)?[0].trigger, "upgrade");
-    Ok(UpgradeResult {
-      started: true,
-      image: "test".into(),
-    })
-  })
+  upgrade_with_snapshot(
+    &s,
+    None,
+    prepare,
+    async |_, image_id, snapshot_id| {
+      assert_eq!(image_id, "sha256:test");
+      let entries = entries(&dir)?;
+      assert_eq!(entries[0].trigger, "upgrade");
+      assert_eq!(
+        snapshot_id.as_deref(),
+        Some(entries[0].id.as_str())
+      );
+      Ok(UpgradeResult {
+        started: true,
+        image: "test".into(),
+      })
+    },
+  )
   .await
   .unwrap();
   assert_eq!(entries(&dir).unwrap().len(), 1);
@@ -293,9 +307,10 @@ async fn noop_upgrade_bypasses_snapshot_preflight() {
       Ok(UpgradePreparation {
         image: "test".into(),
         image_id: None,
+        current_image_id: None,
       })
     },
-    async |_| panic!("空升级不应派发"),
+    async |_, _, _| panic!("空升级不应派发"),
   )
   .await
   .unwrap();

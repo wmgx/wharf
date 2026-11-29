@@ -436,6 +436,7 @@ mod tests {
       edge_syncing: Default::default(),
       cleanup_cache: Default::default(),
       core_move: Default::default(),
+      armed: Default::default(),
     });
     state
       .db

@@ -40,6 +40,7 @@ fn state_with_db(db: db::Db) -> Arc<AppState> {
     edge_syncing: Default::default(),
     cleanup_cache: Default::default(),
     core_move: Default::default(),
+    armed: Default::default(),
   })
 }
 

@@ -82,6 +82,7 @@ async fn lockout_notice_records_alert_history() {
     edge_syncing: Default::default(),
     cleanup_cache: Default::default(),
     core_move: Default::default(),
+    armed: Default::default(),
   };
   let mut table = LockoutTable::default();
   let now = Instant::now();

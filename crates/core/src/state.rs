@@ -22,6 +22,7 @@ pub struct AppState {
   pub edge_syncing: crate::edge_sync::Syncing,
   pub(crate) core_move: crate::core_move::CoreMove,
   pub cleanup_cache: crate::data_cleanup::CleanupCache,
+  pub armed: crate::armed_apply::ArmedState,
 }
 
 impl AppState {

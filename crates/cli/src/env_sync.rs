@@ -589,6 +589,11 @@ async fn execute(
   if plan.items.is_empty() {
     return Ok((secrets, plan, None));
   }
+  let confirm_within_secs = crate::exec_guard::parse_confirm_within(
+    args.flags.confirm_within.as_deref(),
+  )?;
+  let wait_lock_secs =
+    crate::exec_guard::validate_wait_lock(args.flags.wait_lock)?;
   let applying: ApplyResponse = c
     .post(
       "/api/apply",
@@ -597,6 +602,8 @@ async fn execute(
         confirm: args.flags.confirm,
         skip_snapshot: false,
         verify_before_dns: args.flags.dns_verify.mode(),
+        confirm_within_secs,
+        wait_lock_secs,
       },
     )
     .await?;

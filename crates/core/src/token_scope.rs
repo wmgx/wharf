@@ -689,6 +689,11 @@ mod tests {
       "/api/servers/s1/ports",
       "/api/servers/s1/images",
       "/api/servers/s1/prune/preview",
+      "/api/apply/armed",
+      "/api/undo",
+      "/api/locks",
+      "/api/upgrade/preflight",
+      "/api/upgrade/rollback",
     ] {
       assert!(
         !check_service_scope(&scope, &Method::GET, path),
@@ -709,6 +714,10 @@ mod tests {
     for path in [
       "/api/servers/s1/images/rm",
       "/api/servers/s1/host-units/demo.service/action",
+      "/api/apply/confirm",
+      "/api/apply/rollback",
+      "/api/undo",
+      "/api/upgrade/rollback",
     ] {
       assert!(
         !check_service_scope(&scope, &Method::POST, path),

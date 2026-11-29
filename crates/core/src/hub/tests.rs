@@ -70,6 +70,7 @@ fn old_hello_has_no_host_shell_capability() {
     troubleshoot_v1,
     gateway_probe,
     frpc_reload,
+    exec_guard_v1,
     ..
   } = hello
   else {
@@ -119,6 +120,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!project_recover_v1);
   assert!(!troubleshoot_v1);
   assert!(!gateway_probe && !frpc_reload);
+  assert!(!exec_guard_v1);
 }
 
 #[test]
@@ -220,6 +222,7 @@ fn old_core_ignores_new_hello_capability() {
     project_recover_v1: false,
     troubleshoot_v1: false,
     key_rotation: true,
+    exec_guard_v1: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
   let old = serde_json::from_str::<OldAgentMsg>(&json);
@@ -426,6 +429,7 @@ impl Hub {
       project_recover_v1: false,
       troubleshoot_v1: false,
       upgrade_only: false,
+      exec_guard_v1: false,
     };
     let closed = conn.closed.clone();
     self.register(server, conn.clone());
@@ -488,6 +492,9 @@ impl Hub {
     lock(&self.conns).get_mut(server).unwrap().build_v3 = true;
   }
 
+  pub(crate) fn enable_mock_exec_guard_v1(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().exec_guard_v1 = true;
+  }
   pub(crate) fn enable_mock_failover_features(&self, server: &str) {
     let mut conns = lock(&self.conns);
     let conn = conns.get_mut(server).unwrap();
@@ -704,6 +711,7 @@ impl Hub {
         edge_v2: false,
         project_recover_v1: false,
         troubleshoot_v1: false,
+        exec_guard_v1: false,
         upgrade_only: false,
       },
     );
@@ -900,6 +908,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     edge_v2: false,
     project_recover_v1: false,
     troubleshoot_v1: false,
+    exec_guard_v1: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -1006,6 +1015,7 @@ fn probe_connection(
     edge_v2: false,
     project_recover_v1: false,
     troubleshoot_v1: false,
+    exec_guard_v1: false,
     upgrade_only: false,
   };
   (conn, rx)
@@ -1967,6 +1977,9 @@ fn test_upgrade_prepare_op() -> AgentOp {
     total_timeout_secs: None,
     pull_stall_timeout_secs: Some(180),
     pull_max_timeout_secs: Some(1800),
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   })
 }
 
@@ -2111,4 +2124,67 @@ async fn progress_timeout_enforces_30m_total_cap() {
     start.elapsed()
   );
   agent.abort();
+}
+
+#[tokio::test]
+async fn old_agent_rejects_exec_guard_v1_rollback_and_allows_legacy_hello()
+ {
+  let state = crate::rules::tests::test_state();
+  state.hub.mock_agent("s1", false, |_| {
+    Ok(serde_json::json!({"image":"wharf-core-rollback:prev","started":true}))
+  });
+  let err = state.hub.exec_guard_v1_conn_id("s1").unwrap_err();
+  assert_eq!(err.code, ErrorCode::Conflict);
+  assert_eq!(err.suggest, ["wharf server upgrade s1"]);
+
+  let job = wharf_api_types::agent::UpgradeJob {
+    tag: None,
+    pull: wharf_api_types::agent::PullPolicy {
+      mirrors: Default::default(),
+      mirrors_only: false,
+      attempt_timeout_secs: 60,
+      git_proxy: None,
+      github_mirror: None,
+      registry_proxy: None,
+      creds: Default::default(),
+    },
+    container: Some("cid".into()),
+    ready: Some("http://127.0.0.1:7700/healthz".into()),
+    expected_image: None,
+    health_url: None,
+    total_timeout_secs: None,
+    pull_stall_timeout_secs: None,
+    pull_max_timeout_secs: None,
+    keep_old_image: false,
+    rollback_image: Some("wharf-core-rollback:prev".into()),
+    restore_snapshot: None,
+  };
+  let cancel = CancellationToken::new();
+  let send_err: ApiError = state
+    .hub
+    .call::<wharf_api_types::agent::UpgradeResult>(
+      "s1",
+      AgentOp::Upgrade(job.clone()),
+      Duration::from_secs(5),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(send_err.code, ErrorCode::Conflict);
+
+  state.hub.enable_mock_exec_guard_v1("s1");
+  assert!(state.hub.exec_guard_v1_conn_id("s1").is_ok());
+  let ok: wharf_api_types::agent::UpgradeResult = state
+    .hub
+    .call(
+      "s1",
+      AgentOp::Upgrade(job),
+      Duration::from_secs(5),
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap();
+  assert!(ok.started);
 }
