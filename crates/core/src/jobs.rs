@@ -44,6 +44,9 @@ pub(crate) fn cleanup_policy(
 
 /// 边缘应用现状的刷新间隔。
 const EDGE_REFRESH: Duration = Duration::from_secs(5 * 60);
+/// 过期临时分享自动清理的检查间隔与启动首跑延迟。
+const SHARE_CLEANUP_TICK: Duration = Duration::from_secs(5 * 60);
+const SHARE_FIRST_TICK: Duration = Duration::from_secs(60);
 
 fn core_backup_error(
   result: Result<wharf_api_types::plan::ApplyResponse, ApiError>,
@@ -108,6 +111,18 @@ pub fn spawn(state: Arc<AppState>) {
       tokio::time::sleep(EDGE_REFRESH).await;
     }
   });
+  let share_state = state.clone();
+  tokio::spawn(async move {
+    tokio::time::sleep(SHARE_FIRST_TICK).await;
+    loop {
+      if let Err(e) =
+        crate::share::cleanup_expired(&share_state).await
+      {
+        tracing::warn!("自动清理过期临时分享失败：{e}");
+      }
+      tokio::time::sleep(SHARE_CLEANUP_TICK).await;
+    }
+  });
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
@@ -156,6 +171,24 @@ pub fn spawn(state: Arc<AppState>) {
         {
           tracing::warn!("清理门禁吊销名单失败：{e}");
           last_err = Some(e.to_string());
+        }
+        if let Ok(snap) = snapshot::load(&state.db).await {
+          let live: std::collections::BTreeSet<String> =
+            snap.world.routes.keys().cloned().collect();
+          if let Err(e) = state
+            .db
+            .call(move |c| {
+              crate::gate::passes::cleanup_expired_rows(
+                c,
+                &live,
+                now_ms(),
+              )
+            })
+            .await
+          {
+            tracing::warn!("清理过期门禁通行证与临时会话失败：{e}");
+            last_err = Some(e.to_string());
+          }
         }
         match state
           .db

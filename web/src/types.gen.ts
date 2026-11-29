@@ -1506,17 +1506,112 @@ export interface FoundContainer {
 }
 
 export interface GateKeyRequest {
+  /**
+   * 允许的来源 IP/CIDR，空表示不限来源。
+   */
+  allowed_from?: string[];
+  /**
+   * 过期时间（毫秒时间戳），为空表示永不过期。
+   */
+  expires_at?: number | null;
   hosts: string[];
+  /**
+   * 最大使用次数（1～1000000），为空表示不限次数。
+   */
+  max_uses?: number | null;
+  /**
+   * 允许访问的路径规则（如 `/api/*` 或 `/metrics`），空表示不限路径。
+   */
+  paths?: string[];
 }
 
 /**
  * 门禁访问凭证；列表不包含明文或哈希。
  */
 export interface GateKeyView {
+  /**
+   * 允许的来源 IP/CIDR，空表示不限来源。
+   */
+  allowed_from?: string[];
   created_at: number;
+  /**
+   * 是否已超过有效期。
+   */
+  expired: boolean;
+  /**
+   * 过期时间（毫秒时间戳），为空表示永不过期。
+   */
+  expires_at?: number | null;
   hosts: string[];
   last_used_at: number | null;
+  /**
+   * 最大使用次数，为空表示不限次数；用完最后一次后立即自动销毁。
+   */
+  max_uses?: number | null;
   name: string;
+  /**
+   * 允许访问的路径规则（如 `/api/*` 或 `/metrics`），空表示不限路径。
+   */
+  paths?: string[];
+  /**
+   * 已使用次数。
+   */
+  used_count: number;
+}
+
+/**
+ * 创建门禁临时通行证的请求。
+ */
+export interface GatePassCreateRequest {
+  host: string;
+  /**
+   * 最多可核销次数，默认 1，范围 1～1000。
+   */
+  max_uses: number;
+  /**
+   * 备注说明，最多 200 个字符。
+   */
+  note?: string;
+  /**
+   * 核销后临时登录态持续时长（秒），默认等于 `ttl_secs`（范围 300～604800）。
+   */
+  session_ttl_secs?: number | null;
+  /**
+   * 通行链接的有效期（秒），默认 7200（2 小时），范围 60～604800。
+   */
+  ttl_secs: number;
+}
+
+/**
+ * 创建临时通行证的响应，包含只显示一次的通行链接。
+ */
+export interface GatePassCreated {
+  pass: GatePassView;
+  url: string;
+}
+
+/**
+ * 门禁一次性/限次临时通行证视图；不包含明文通行码。
+ */
+export interface GatePassView {
+  /**
+   * 当前仍有效的临时会话数量。
+   */
+  active_sessions: number;
+  created_at: number;
+  exhausted: boolean;
+  expired: boolean;
+  expires_at: number;
+  host: string;
+  id: string;
+  last_used_at: number | null;
+  max_uses: number;
+  note?: string;
+  /**
+   * 核销后签发的临时会话时长（秒）。
+   */
+  session_ttl_secs: number;
+  used_count: number;
 }
 
 export type GatewayKind = "caddy" | "cloudflare_tunnel";
@@ -2818,7 +2913,7 @@ export interface RouteSpec {
    */
   error_page_404?: string | null;
   /**
-   * 临时分享：到这个时间（毫秒时间戳）以后，网关直接断开这个域名的请求；路由和 DNS 记录留着，等人删除。
+   * 临时分享：到这个时间（毫秒时间戳）以后，网关直接断开这个域名的请求；默认到期后自动清理路由和 DNS。
    */
   expires_at?: number | null;
   /**
@@ -2886,6 +2981,18 @@ export interface RouteSpec {
    * 目标服务。和 `upstream`、`redirect` 三选一。边缘应用的域名写在边缘应用的 `domains` 里。
    */
   service?: string;
+  /**
+   * 临时分享到期后保留路由和 DNS 记录，不自动清理（仍会在到期时断开访问）。
+   */
+  share_keep?: boolean;
+  /**
+   * 临时分享允许解锁/访问的最大次数。与 `sso`、`auth` 互斥。
+   */
+  share_max_uses?: number | null;
+  /**
+   * 临时分享访问密码哈希（PBKDF2-HMAC-SHA256，不存明文）。与 `sso`、`auth` 互斥。
+   */
+  share_pin_hash?: string | null;
   /**
    * 门禁。
    */
@@ -3553,6 +3660,30 @@ export interface SessionRow {
   current: boolean;
   id: string;
   last_seen_at: number | null;
+}
+
+/**
+ * 临时分享的访问保护方式。
+ */
+export type ShareProtection = "public" | "gate" | "auth" | "pin";
+
+/**
+ * 临时分享列表项。
+ */
+export interface ShareView {
+  exhausted: boolean;
+  expired: boolean;
+  expires_at: number;
+  gateway?: string | null;
+  has_pin: boolean;
+  hostname: string;
+  keep: boolean;
+  max_uses?: number | null;
+  port?: string | null;
+  protection: ShareProtection;
+  service: string;
+  url: string;
+  used_count: number;
 }
 
 export interface ShellLog {

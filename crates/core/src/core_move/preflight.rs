@@ -69,7 +69,7 @@ pub(super) fn route_agents<'a>(
     .routes
     .iter()
     .filter(|(name, row)| {
-      core_routes.contains(name) || row.spec.sso.is_some()
+      core_routes.contains(name) || row.spec.uses_gate()
     })
     .flat_map(|(_, row)| world.route_gateways(&row.spec))
     .filter_map(|name| world.gateways.get(name))

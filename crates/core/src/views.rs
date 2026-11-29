@@ -10,7 +10,7 @@ use std::{
 use wharf_api_types::{
   ApiError,
   agent::ProjectState,
-  spec::{Fleet, GatewayKind, GatewayTls},
+  spec::{Fleet, GatewayKind},
   view::{
     BookmarkView, EdgeAppView, EdgeLive, EdgeProjectView,
     GatewayView, ImportRecord, Issue, IssueLevel, IssueSubject,
@@ -527,7 +527,7 @@ pub fn gateway_view(
   });
   let gate_core = if routes
     .iter()
-    .any(|host| world.routes[host].spec.sso.is_some())
+    .any(|host| world.routes[host].spec.uses_gate())
   {
     snapshot::gateway_render(world, net, name)
       .ok()
@@ -559,18 +559,7 @@ pub(crate) fn route_url(
   hostname: &str,
   gw_spec: Option<&wharf_api_types::spec::GatewaySpec>,
 ) -> String {
-  match gw_spec {
-    Some(g) if g.tls == GatewayTls::Off => {
-      match g.http_port.filter(|p| *p != 80) {
-        Some(port) => format!("http://{hostname}:{port}"),
-        None => format!("http://{hostname}"),
-      }
-    }
-    g => match g.and_then(|g| g.https_port).filter(|p| *p != 443) {
-      Some(port) => format!("https://{hostname}:{port}"),
-      None => format!("https://{hostname}"),
-    },
-  }
+  wharf_api_types::spec::route_url(hostname, gw_spec)
 }
 
 pub fn route_view(

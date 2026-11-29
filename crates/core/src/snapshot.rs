@@ -1028,74 +1028,114 @@ pub fn gateway_render_with_fill(
         rewrite: p.rewrite.clone(),
       });
     }
-    let gate = route
-      .spec
-      .sso
-      .as_ref()
-      .map(|sso| {
-        let login = net
-          .gate_login
-          .as_ref()
-          .filter(|u| u.starts_with("https://"))
-          .ok_or_else(|| {
-            ApiError::invalid("控制面还没有公网域名，开不了门禁")
-              .with_hint("先给控制面加一个域名")
-          })?;
-        let url = reqwest::Url::parse(login).map_err(|_| {
+    let gate = if let Some(sso) = route.spec.sso.as_ref() {
+      let login = net
+        .gate_login
+        .as_ref()
+        .filter(|u| u.starts_with("https://"))
+        .ok_or_else(|| {
           ApiError::invalid("控制面还没有公网域名，开不了门禁")
+            .with_hint("先给控制面加一个域名")
         })?;
-        if url.host_str() == Some(host.as_str())
-          || crate::gate::is_core_host(world, net, host)
-        {
-          return Err(ApiError::invalid(
-            "控制面自己的域名不能开门禁",
-          ));
-        }
-        let core = url
-          .host_str()
-          .and_then(|h| world.routes.get(h))
-          .filter(|r| world.route_gateways(&r.spec).contains(&name))
-          .map(|r| {
-            world.route_upstream(
-              net,
-              &gateway.spec,
-              &r.spec.hostname,
-              &r.spec,
-            )
-          })
-          .transpose()?
-          .map(|u| format!("http://{u}"))
-          .or_else(|| gate_core_direct(net, &gateway.spec.server))
-          .unwrap_or_else(|| login.clone());
-        Ok(render::Gate {
-          public: sso.public,
-          site_endpoints: crate::gate::site_endpoints(sso),
-          app_login: sso.mode
-            == wharf_api_types::spec::SsoMode::Login,
-          user_header: (sso.mode
-            == wharf_api_types::spec::SsoMode::Header)
-            .then(|| {
-              sso
-                .header
-                .clone()
-                .unwrap_or_else(|| "Remote-User".into())
-            }),
-          trusted: if sso.trust_internal {
-            crate::gate::trusted_ranges(net, &gateway.spec.server)
-          } else {
-            vec![]
-          },
-          login: login.clone(),
-          core,
-          skip_paths: sso.skip_paths.clone(),
-          takeover: sso.login.as_ref().and_then(|login| {
-            login.takeover.clone().map(|takeover| {
-              (takeover, login.entry.as_deref().unwrap_or("/").into())
-            })
-          }),
+      let url = reqwest::Url::parse(login).map_err(|_| {
+        ApiError::invalid("控制面还没有公网域名，开不了门禁")
+      })?;
+      if url.host_str() == Some(host.as_str())
+        || crate::gate::is_core_host(world, net, host)
+      {
+        return Err(ApiError::invalid("控制面自己的域名不能开门禁"));
+      }
+      let core = url
+        .host_str()
+        .and_then(|h| world.routes.get(h))
+        .filter(|r| world.route_gateways(&r.spec).contains(&name))
+        .map(|r| {
+          world.route_upstream(
+            net,
+            &gateway.spec,
+            &r.spec.hostname,
+            &r.spec,
+          )
         })
+        .transpose()?
+        .map(|u| format!("http://{u}"))
+        .or_else(|| gate_core_direct(net, &gateway.spec.server))
+        .unwrap_or_else(|| login.clone());
+      Some(render::Gate {
+        public: sso.public,
+        site_endpoints: crate::gate::site_endpoints(sso),
+        app_login: sso.mode == wharf_api_types::spec::SsoMode::Login,
+        user_header: (sso.mode
+          == wharf_api_types::spec::SsoMode::Header)
+          .then(|| {
+            sso.header.clone().unwrap_or_else(|| "Remote-User".into())
+          }),
+        trusted: if sso.trust_internal {
+          crate::gate::trusted_ranges(net, &gateway.spec.server)
+        } else {
+          vec![]
+        },
+        login: login.clone(),
+        core,
+        skip_paths: sso.skip_paths.clone(),
+        takeover: sso.login.as_ref().and_then(|login| {
+          login.takeover.clone().map(|takeover| {
+            (takeover, login.entry.as_deref().unwrap_or("/").into())
+          })
+        }),
+        share_mode: None,
       })
-      .transpose()?;
+    } else if route.spec.uses_share_gate() {
+      let login_url = net.gate_login.as_ref().filter(|u| {
+        u.starts_with("https://") || u.starts_with("http://")
+      });
+      let same_gw_core = login_url
+        .and_then(|u| reqwest::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_string))
+        .and_then(|h| world.routes.get(&h))
+        .filter(|r| world.route_gateways(&r.spec).contains(&name))
+        .map(|r| {
+          world.route_upstream(
+            net,
+            &gateway.spec,
+            &r.spec.hostname,
+            &r.spec,
+          )
+        })
+        .transpose()?
+        .map(|u| format!("http://{u}"));
+      let core = same_gw_core
+        .or_else(|| gate_core_direct(net, &gateway.spec.server))
+        .or_else(|| login_url.cloned())
+        .ok_or_else(|| {
+          ApiError::invalid(
+            "找不到控制面地址，无法启用临时分享访问密码或次数限制",
+          )
+          .with_hint(
+            "给控制面加一个域名，或让网关所在机器与控制面连通",
+          )
+        })?;
+      let login = login_url.cloned().unwrap_or_else(|| core.clone());
+      let mode = if route.spec.share_pin_hash.is_some() {
+        render::ShareGateMode::Pin
+      } else {
+        render::ShareGateMode::Count
+      };
+      Some(render::Gate {
+        public: false,
+        site_endpoints: true,
+        app_login: false,
+        user_header: None,
+        trusted: vec![],
+        login,
+        core,
+        skip_paths: vec![],
+        takeover: None,
+        share_mode: Some(mode),
+      })
+    } else {
+      None
+    };
     let need_internal_ranges =
       route.spec.internal || !route.spec.internal_paths.is_empty();
     sites.push(render::Site {

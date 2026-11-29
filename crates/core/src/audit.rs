@@ -494,7 +494,7 @@ pub(crate) fn cleanup_rows(
   const DAY: i64 = 24 * 3600 * 1000;
   c.execute(
     "DELETE FROM audit_log WHERE at < ?1
-       OR (method IN ('login_failed', 'gate_key_failed') AND at < ?2)
+       OR (method IN ('login_failed', 'gate_key_failed', 'share_pin_failed', 'gate_pass_failed') AND at < ?2)
        OR (actor = 'anonymous' AND status IN (401, 403) AND at < ?2)",
     params![
       now
@@ -711,7 +711,7 @@ fn query_rows(
      FROM audit_log WHERE (?1 IS NULL OR actor = ?1) AND (?2 IS NULL OR kind = ?2)
      AND (?3 IS NULL OR id < ?3) AND (?4 IS NULL OR at >= ?4) AND (?5 IS NULL OR at <= ?5)
      AND (?6 IS NULL OR status = ?6)
-     AND (NOT ?7 OR status >= 400 OR method IN ('login_failed', 'gate_key_failed'))"
+     AND (NOT ?7 OR status >= 400 OR method IN ('login_failed', 'gate_key_failed', 'share_pin_failed', 'gate_pass_failed'))"
   );
   let limit = q.limit.unwrap_or(100).min(500);
   let errors = match q.errors.as_deref() {

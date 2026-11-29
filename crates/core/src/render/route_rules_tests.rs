@@ -216,6 +216,7 @@ fn snapshot_access_control_and_headers() {
       core: "http://127.0.0.1:7700".into(),
       skip_paths: vec![],
       takeover: None,
+      share_mode: None,
     }),
     ..Default::default()
   };

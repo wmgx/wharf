@@ -712,7 +712,7 @@ pub async fn freeze(
   };
   cutover::validate_gateways(&s, &snap, &pending).await?;
   let needs_gate =
-    snap.world.routes.values().any(|row| row.spec.sso.is_some());
+    snap.world.routes.values().any(|row| row.spec.uses_gate());
   let status = pending.status.clone();
   let request_source = crate::login::source(peer.ip(), &headers);
   let detail = format!(

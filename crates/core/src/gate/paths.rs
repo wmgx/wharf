@@ -29,7 +29,7 @@ pub(crate) fn takeover_path(raw: &str) -> Option<String> {
   Some(path.into_owned())
 }
 
-pub(super) fn login_rd(rd: &str) -> &str {
+pub(crate) fn login_rd(rd: &str) -> &str {
   if takeover_path(rd).is_some() { rd } else { "/" }
 }
 

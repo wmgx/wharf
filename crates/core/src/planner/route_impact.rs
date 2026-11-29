@@ -41,7 +41,8 @@ pub(super) fn route_impact(
     return (vec![], "修改配置".into());
   };
   let gate = gated(route.sso.as_ref());
-  let auth = route.auth || gate.is_some();
+  let auth =
+    route.auth || gate.is_some() || route.share_pin_hash.is_some();
   let public = !auth
     && !route.internal
     && route.redirect.is_none()
@@ -116,6 +117,12 @@ pub(super) fn route_impact(
       }) {
         return (vec![Impact::Public], "免登录路径对公网开放".into());
       }
+    }
+    if before.share_pin_hash.is_some() && public {
+      return (
+        vec![Impact::Public],
+        "去掉分享访问密码后这个域名对公网开放".into(),
+      );
     }
     if before.internal
       && !route.internal
@@ -192,10 +199,14 @@ mod tests {
   fn only_unprotected_temporary_shares_require_confirm() {
     let host = "share.example.test";
     let current = World::default();
+    let pin_hash =
+      wharf_api_types::share_pin::hash_pin("246810").unwrap();
     for (protection, confirm) in [
       (json!({}), true),
       (json!({"auth":true}), false),
       (json!({"sso":{"mode":"gate"}}), false),
+      (json!({"share_pin_hash": pin_hash}), false),
+      (json!({"share_max_uses": 3}), true),
       (json!({"internal":true}), false),
     ] {
       let mut spec = json!({"hostname":host,"service":"app","expires_at":1700000000000_i64});

@@ -2376,10 +2376,123 @@ pub struct GateKeyView {
   pub hosts: Vec<String>,
   pub created_at: i64,
   pub last_used_at: Option<i64>,
+  /// 过期时间（毫秒时间戳），为空表示永不过期。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<i64>,
+  /// 允许访问的路径规则（如 `/api/*` 或 `/metrics`），空表示不限路径。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// 允许的来源 IP/CIDR，空表示不限来源。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allowed_from: Vec<String>,
+  /// 最大使用次数，为空表示不限次数；用完最后一次后立即自动销毁。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+  /// 已使用次数。
+  #[serde(default)]
+  pub used_count: u32,
+  /// 是否已超过有效期。
+  #[serde(default)]
+  pub expired: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GateKeyRequest {
   pub hosts: Vec<String>,
+  /// 过期时间（毫秒时间戳），为空表示永不过期。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<i64>,
+  /// 允许访问的路径规则（如 `/api/*` 或 `/metrics`），空表示不限路径。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// 允许的来源 IP/CIDR，空表示不限来源。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allowed_from: Vec<String>,
+  /// 最大使用次数（1～1000000），为空表示不限次数。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+}
+
+/// 门禁一次性/限次临时通行证视图；不包含明文通行码。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GatePassView {
+  pub id: String,
+  pub host: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub note: String,
+  pub max_uses: u32,
+  pub used_count: u32,
+  /// 核销后签发的临时会话时长（秒）。
+  pub session_ttl_secs: u64,
+  pub created_at: i64,
+  pub expires_at: i64,
+  pub last_used_at: Option<i64>,
+  pub expired: bool,
+  pub exhausted: bool,
+  /// 当前仍有效的临时会话数量。
+  pub active_sessions: u32,
+}
+
+/// 创建门禁临时通行证的请求。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GatePassCreateRequest {
+  pub host: String,
+  /// 通行链接的有效期（秒），默认 7200（2 小时），范围 60～604800。
+  pub ttl_secs: u64,
+  /// 最多可核销次数，默认 1，范围 1～1000。
+  pub max_uses: u32,
+  /// 核销后临时登录态持续时长（秒），默认等于 `ttl_secs`（范围 300～604800）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_ttl_secs: Option<u64>,
+  /// 备注说明，最多 200 个字符。
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub note: String,
+}
+
+/// 创建临时通行证的响应，包含只显示一次的通行链接。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GatePassCreated {
+  pub pass: GatePassView,
+  pub url: String,
+}
+
+/// 临时分享的访问保护方式。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareProtection {
+  Public,
+  Gate,
+  Auth,
+  Pin,
+}
+
+/// 临时分享列表项。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ShareView {
+  pub hostname: String,
+  pub url: String,
+  pub service: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub port: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gateway: Option<String>,
+  pub expires_at: i64,
+  pub expired: bool,
+  pub keep: bool,
+  pub protection: ShareProtection,
+  pub has_pin: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+  pub used_count: u32,
+  pub exhausted: bool,
 }
 
 /// 证书申请状态，从网关最近的日志里读出来。

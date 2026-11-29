@@ -6,17 +6,20 @@ use crate::{
   state::AppState,
 };
 use axum::{
+  Form,
   extract::{ConnectInfo, Path, Query, State},
   http::{HeaderMap, header},
   response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::SigningKey;
+use ipnet::IpNet;
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
+  net::IpAddr,
   sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 use wharf_api_types::{
@@ -25,15 +28,60 @@ use wharf_api_types::{
 };
 
 mod credentials;
+pub(crate) mod passes;
 mod paths;
 pub(crate) mod revocations;
 use credentials::{
-  access_cookie, credential_host, rt_parse, rt_sign, rt_user,
+  access_cookie, credential_host, rt_parse, rt_user,
 };
-use paths::{login_rd, rd_url, site_gate_rd};
+pub(crate) use credentials::{access_cookie_capped, rt_sign};
 pub(crate) use paths::{
-  normalize_skip_path, site_endpoints, takeover_path,
+  login_rd, normalize_skip_path, site_endpoints, takeover_path,
 };
+use paths::{rd_url, site_gate_rd};
+
+/// 24-3 唯一数据库迁移：扩展 `gate_keys`，新增临时通行证、临时会话和分享次数表。
+pub const ACCESS_MIGRATION: &str = r#"
+ALTER TABLE gate_keys ADD COLUMN expires_at INTEGER;
+ALTER TABLE gate_keys ADD COLUMN paths TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE gate_keys ADD COLUMN allowed_from TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE gate_keys ADD COLUMN max_uses INTEGER;
+ALTER TABLE gate_keys ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE gate_passes (
+  id TEXT PRIMARY KEY,
+  hash TEXT UNIQUE NOT NULL,
+  host TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  max_uses INTEGER NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  session_ttl_secs INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX gate_passes_host_idx ON gate_passes (host, expires_at);
+
+CREATE TABLE gate_temp_sessions (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX gate_temp_sessions_ref_idx ON gate_temp_sessions (kind, ref_id);
+CREATE INDEX gate_temp_sessions_exp_idx ON gate_temp_sessions (expires_at);
+
+CREATE TABLE share_uses (
+  hostname TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+"#;
 
 // 同步渲染只读的启动参数和公钥，不保存私钥。
 static RENDER: OnceLock<(String, u16, Option<String>, bool)> =
@@ -95,7 +143,7 @@ pub(crate) fn seed(
     .and_then(|b| b.try_into().ok())
     .ok_or_else(|| ApiError::internal("门禁密钥格式不对"))
 }
-async fn key(db: &Db) -> Result<SigningKey, ApiError> {
+pub(crate) async fn key(db: &Db) -> Result<SigningKey, ApiError> {
   db.call(|c| Ok(SigningKey::from_bytes(&seed(c, "gate.key")?)))
     .await
 }
@@ -114,7 +162,7 @@ pub(crate) async fn probe_cookie(
   Some(cookie)
 }
 
-async fn rt_key(db: &Db) -> Result<[u8; 32], ApiError> {
+pub(crate) async fn rt_key(db: &Db) -> Result<[u8; 32], ApiError> {
   db.call(|c| seed(c, RT_SEED)).await
 }
 pub async fn init(
@@ -140,7 +188,7 @@ pub fn render_context(
   world: &crate::world::World,
   net: &crate::render::Net,
 ) -> (Option<String>, Option<String>) {
-  if !world.routes.values().any(|r| r.spec.sso.is_some()) {
+  if !world.routes.values().any(|r| r.spec.uses_gate()) {
     return (None, None);
   }
   let Some((public, port, fallback, _)) = RENDER.get() else {
@@ -191,7 +239,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
     })
 }
-fn response(
+pub(crate) fn response(
   status: u16,
   location: Option<&str>,
   body: &str,
@@ -215,10 +263,22 @@ fn response(
   }
   r
 }
-fn gate_cookie(name: &str, value: &str, age: i64) -> String {
+pub(crate) fn is_https(peer: IpAddr, headers: &HeaderMap) -> bool {
+  crate::source_trust::forwarded_proto(peer, headers) != Some("http")
+}
+pub(crate) fn gate_cookie_secure(
+  name: &str,
+  value: &str,
+  age: i64,
+  secure: bool,
+) -> String {
+  let sec = if secure { "; Secure" } else { "" };
   format!(
-    "{name}={value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={age}"
+    "{name}={value}; Path=/; HttpOnly{sec}; SameSite=Lax; Max-Age={age}"
   )
+}
+fn gate_cookie(name: &str, value: &str, age: i64) -> String {
+  gate_cookie_secure(name, value, age, true)
 }
 fn take_ticket(
   tickets: &mut BTreeMap<String, Ticket>,
@@ -380,7 +440,17 @@ pub async fn login(
 }
 #[derive(Deserialize)]
 pub struct SiteQuery {
-  code: String,
+  #[serde(default)]
+  code: Option<String>,
+  rd: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct SitePostForm {
+  #[serde(default)]
+  code: Option<String>,
+  #[serde(default)]
+  pin: Option<String>,
+  #[serde(default)]
   rd: Option<String>,
 }
 pub async fn site_gate(
@@ -392,10 +462,27 @@ pub async fn site_gate(
   let Some(host) = credential_host(peer.ip(), &headers) else {
     return Ok(response(403, None, "请求未经过可信网关", &[]));
   };
+  if let Some(code) = q.code.as_deref()
+    && code.starts_with("wgp_")
+  {
+    return passes::redeem_get(
+      &s,
+      peer.ip(),
+      &headers,
+      &host,
+      code,
+      q.rd.as_deref(),
+    )
+    .await;
+  }
+  let Some(code) = q.code.as_deref() else {
+    return crate::share::site_pin_get(&s, &host, q.rd.as_deref())
+      .await;
+  };
   let now = now_ms() / 1000;
   let ticket = take_ticket(
     &mut TICKETS.lock().unwrap_or_else(|e| e.into_inner()),
-    &q.code,
+    code,
     &host,
     now,
   );
@@ -429,6 +516,38 @@ pub async fn site_gate(
     &cookies,
   ))
 }
+pub async fn site_gate_post(
+  State(s): State<Arc<AppState>>,
+  ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+  headers: HeaderMap,
+  Form(form): Form<SitePostForm>,
+) -> Result<Response, AppError> {
+  let Some(host) = credential_host(peer.ip(), &headers) else {
+    return Ok(response(403, None, "请求未经过可信网关", &[]));
+  };
+  if let Some(code) = form.code.as_deref()
+    && code.starts_with("wgp_")
+  {
+    return passes::redeem_post(
+      &s,
+      peer.ip(),
+      &headers,
+      &host,
+      code,
+      form.rd.as_deref(),
+    )
+    .await;
+  }
+  crate::share::site_pin_post(
+    &s,
+    peer.ip(),
+    &headers,
+    &host,
+    form.pin.as_deref(),
+    form.rd.as_deref(),
+  )
+  .await
+}
 pub async fn refresh(
   State(s): State<Arc<AppState>>,
   ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
@@ -437,24 +556,66 @@ pub async fn refresh(
   let Some(host) = credential_host(peer.ip(), &headers) else {
     return Ok(response(401, None, "{\"error\":\"需要登录\"}", &[]));
   };
-  let now = now_ms() / 1000;
+  let now_millis = now_ms();
+  let now = now_millis / 1000;
   let rt_key = rt_key(&s.db).await?;
+  let secure = is_https(peer.ip(), &headers);
   if let Some(hash) = cookie(&headers, "wharf_gate_rt")
     .and_then(|t| rt_parse(&rt_key, t, &host, now))
-    && let Some((user, _)) = session(&s.db, hash).await?
   {
-    let mut r = response(
-      200,
-      None,
-      "",
-      &[access_cookie(&key(&s.db).await?, &user, &host, now)],
-    );
-    if let Ok(value) = user.parse() {
-      r.headers_mut().insert("X-Wharf-User", value);
+    if let Some((user, _)) = session(&s.db, hash.clone()).await? {
+      let mut r = response(
+        200,
+        None,
+        "",
+        &[access_cookie(&key(&s.db).await?, &user, &host, now)],
+      );
+      if let Ok(value) = user.parse() {
+        r.headers_mut().insert("X-Wharf-User", value);
+      }
+      return Ok(r);
     }
-    return Ok(r);
+    let host_lookup = host.clone();
+    if let Some((subject, exp_secs, kind, _ref_id)) = s
+      .db
+      .call(move |c| {
+        passes::temp_session(c, &hash, &host_lookup, now_millis)
+      })
+      .await?
+    {
+      let snap = crate::snapshot::load(&s.db).await?;
+      let valid = match kind.as_str() {
+        "pass" => {
+          passes::route_allows_pass(&snap.world, &host).is_ok()
+        }
+        "share" => snap.world.routes.get(&host).is_some_and(|r| {
+          r.spec.uses_share_gate()
+            && r.spec.expires_at.is_some_and(|ms| ms > now_millis)
+        }),
+        _ => false,
+      };
+      if valid && exp_secs > now {
+        let mut r = response(
+          200,
+          None,
+          "",
+          &[access_cookie_capped(
+            &key(&s.db).await?,
+            &subject,
+            &host,
+            now,
+            exp_secs - now,
+            secure,
+          )],
+        );
+        if let Ok(value) = subject.parse() {
+          r.headers_mut().insert("X-Wharf-User", value);
+        }
+        return Ok(r);
+      }
+    }
   }
-  let cookies = [gate_cookie("wharf_gate_rt", "", 0)];
+  let cookies = [gate_cookie_secure("wharf_gate_rt", "", 0, secure)];
   if let Some(rd) =
     credentials::refresh_return_url(peer.ip(), &headers, &host)
   {
@@ -529,7 +690,7 @@ pub async fn site_login(
   let authenticated =
     revocations::access_user(&s.db, &signing, &headers, &host)
       .await?
-      .is_some()
+      .is_some_and(|user| !user.starts_with('_'))
       || rt_user(&s.db, &headers, &host).await?.is_some();
   if !authenticated {
     let target = format!(
@@ -659,19 +820,186 @@ pub fn trusted_ranges(
   crate::source_trust::gate_trusted_ranges(net, server)
 }
 
+pub(crate) fn normalize_key_path(
+  raw: &str,
+) -> Result<String, ApiError> {
+  let raw = raw.trim();
+  if raw.is_empty()
+    || raw.len() > 200
+    || !raw.starts_with('/')
+    || raw.contains("//")
+    || raw.split('/').any(|p| matches!(p, "." | ".."))
+    || raw == "/_wharf"
+    || raw.starts_with("/_wharf/")
+    || !raw
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b"/_-.*".contains(&b))
+  {
+    return Err(
+      ApiError::invalid(format!("路径规则 {raw} 无效"))
+        .with_hint("必须以 / 开头，通配符只允许写成末尾 /*，例如 /api/* 或 /metrics"),
+    );
+  }
+  if let Some(prefix) = raw.strip_suffix("/*") {
+    if prefix.contains('*') {
+      return Err(ApiError::invalid(format!(
+        "路径规则 {raw} 只能把 * 放在末尾 /*"
+      )));
+    }
+    return Ok(raw.to_string());
+  }
+  if raw.contains('*') {
+    return Err(ApiError::invalid(format!(
+      "路径规则 {raw} 只能把 * 放在末尾 /*"
+    )));
+  }
+  let trimmed = raw.trim_end_matches('/');
+  Ok(if trimmed.is_empty() {
+    "/".into()
+  } else {
+    trimmed.to_string()
+  })
+}
+
+fn normalize_key_paths(
+  raw: &[String],
+) -> Result<Vec<String>, ApiError> {
+  let mut out = Vec::with_capacity(raw.len());
+  for item in raw {
+    out.push(normalize_key_path(item)?);
+  }
+  out.sort_unstable();
+  out.dedup();
+  Ok(out)
+}
+
+fn normalize_allowed_from(
+  raw: &[String],
+) -> Result<Vec<String>, ApiError> {
+  let mut out = Vec::with_capacity(raw.len());
+  for value in raw {
+    let text = value.trim();
+    if text.is_empty() {
+      return Err(ApiError::invalid("allowed_from 里不能有空项"));
+    }
+    let range = text
+      .parse::<IpNet>()
+      .or_else(|_| text.parse::<IpAddr>().map(IpNet::from))
+      .map_err(|_| {
+        ApiError::invalid(format!(
+          "来源地址 {text} 不是合法的地址或网段"
+        ))
+        .with_hint(
+          "例如 100.64.0.0/10、fd7a:115c:a1e0::/48 或 203.0.113.7",
+        )
+      })?;
+    out.push(range.trunc().to_string());
+  }
+  out.sort_unstable();
+  out.dedup();
+  Ok(out)
+}
+
+fn path_matches_patterns(
+  req_path: &str,
+  raw_path: Option<&str>,
+  patterns: &[String],
+) -> bool {
+  if !req_path.starts_with('/') {
+    return false;
+  }
+  let normalized = req_path.trim_end_matches('/');
+  let normalized = if normalized.is_empty() {
+    "/"
+  } else {
+    normalized
+  };
+  for pattern in patterns {
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+      if prefix.is_empty() {
+        return true;
+      }
+      if let Some(raw) = raw_path
+        && !raw.starts_with(&format!("{prefix}/"))
+      {
+        continue;
+      }
+      if normalized == prefix
+        || normalized.starts_with(&format!("{prefix}/"))
+      {
+        return true;
+      }
+    } else if raw_path.is_none() && normalized == pattern {
+      return true;
+    }
+  }
+  false
+}
+
 pub async fn list_keys(
   State(s): State<Arc<AppState>>,
   auth: Auth,
 ) -> Result<axum::Json<Vec<GateKeyView>>, AppError> {
   auth.require(Perm::Admin)?;
-  Ok(axum::Json(s.db.call(|c| {
-    let mut stmt = c.prepare("SELECT name, hosts, created_at, last_used_at FROM gate_keys ORDER BY name").map_err(sql_err)?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, i64>(2)?,r.get::<_, Option<i64>>(3)?))).map_err(sql_err)?;
-    rows.map(|r| {
-      let (name, hosts, created_at, last_used_at) = r.map_err(sql_err)?;
-      Ok(GateKeyView { name, hosts: serde_json::from_str(&hosts).map_err(|_| ApiError::internal("访问凭证域名格式不对"))?, created_at, last_used_at })
-    }).collect()
-  }).await?))
+  let now = now_ms();
+  Ok(axum::Json(
+    s.db
+      .call(move |c| {
+        let mut stmt = c
+          .prepare(
+            "SELECT name, hosts, created_at, last_used_at,
+                    expires_at, paths, allowed_from, max_uses, used_count
+             FROM gate_keys ORDER BY name",
+          )
+          .map_err(sql_err)?;
+        let rows = stmt
+          .query_map([], |r| {
+            Ok((
+              r.get::<_, String>(0)?,
+              r.get::<_, String>(1)?,
+              r.get::<_, i64>(2)?,
+              r.get::<_, Option<i64>>(3)?,
+              r.get::<_, Option<i64>>(4)?,
+              r.get::<_, String>(5)?,
+              r.get::<_, String>(6)?,
+              r.get::<_, Option<u32>>(7)?,
+              r.get::<_, u32>(8)?,
+            ))
+          })
+          .map_err(sql_err)?;
+        rows
+          .map(|r| {
+            let (
+              name,
+              hosts,
+              created_at,
+              last_used_at,
+              expires_at,
+              paths,
+              allowed_from,
+              max_uses,
+              used_count,
+            ) = r.map_err(sql_err)?;
+            Ok(GateKeyView {
+              name,
+              hosts: serde_json::from_str(&hosts).map_err(|_| {
+                ApiError::internal("访问凭证域名格式不对")
+              })?,
+              created_at,
+              last_used_at,
+              expires_at,
+              paths: serde_json::from_str(&paths).unwrap_or_default(),
+              allowed_from: serde_json::from_str(&allowed_from)
+                .unwrap_or_default(),
+              max_uses,
+              used_count,
+              expired: expires_at.is_some_and(|e| e <= now),
+            })
+          })
+          .collect()
+      })
+      .await?,
+  ))
 }
 
 pub async fn put_key(
@@ -685,32 +1013,131 @@ pub async fn put_key(
   if req.hosts.is_empty() {
     return Err(ApiError::invalid("至少选一个域名").into());
   }
-  let world = crate::snapshot::load(&s.db).await?.world;
+  let mut hosts = Vec::with_capacity(req.hosts.len());
   for host in &req.hosts {
-    if world
-      .routes
-      .get(host)
-      .and_then(|r| r.spec.sso.as_ref())
-      .is_none_or(|s| !s.gated())
-    {
+    hosts.push(crate::world::normalize_hostname(host)?);
+  }
+  hosts.sort_unstable();
+  hosts.dedup();
+  let paths = normalize_key_paths(&req.paths)?;
+  let allowed_from = normalize_allowed_from(&req.allowed_from)?;
+  if let Some(max_uses) = req.max_uses
+    && !(1..=1_000_000).contains(&max_uses)
+  {
+    return Err(
+      ApiError::invalid("最大使用次数须在 1 到 1000000 之间").into(),
+    );
+  }
+  let world = crate::snapshot::load(&s.db).await?.world;
+  let mut legacy_gateways = BTreeSet::new();
+  for host in &hosts {
+    let Some(route) = world.routes.get(host) else {
+      return Err(
+        ApiError::invalid(format!("域名 {host} 没开门禁")).into(),
+      );
+    };
+    if route.spec.sso.as_ref().is_none_or(|s| !s.gated()) {
       return Err(
         ApiError::invalid(format!("域名 {host} 没开门禁")).into(),
       );
     }
-  }
-  Ok(axum::Json(s.db.call(move |c| {
-    let hosts = serde_json::to_string(&req.hosts).map_err(|_| ApiError::internal("访问凭证域名格式不对"))?;
-    let tx = c.unchecked_transaction().map_err(sql_err)?;
-    let changed = tx.execute("UPDATE gate_keys SET hosts=?2 WHERE name=?1", params![name,hosts]).map_err(sql_err)?;
-    let mut result = json!({"name":name,"hosts":req.hosts});
-    if changed == 0 {
-      let key = format!("wgk_{}", new_token());
-      tx.execute("INSERT INTO gate_keys (name,hash,hosts,created_at) VALUES (?1,?2,?3,?4)",params![name,hash_token(&key),hosts,now_ms()]).map_err(sql_err)?;
-      result["key"] = key.into();
+    if !paths.is_empty() {
+      for gw_name in world.route_gateways(&route.spec) {
+        if let Some(gw) = world.gateways.get(gw_name)
+          && !crate::render::caddy_image_supports_24_3(
+            gw.spec.image.as_deref(),
+          )
+        {
+          legacy_gateways.insert(gw_name.to_string());
+        }
+      }
     }
-    tx.commit().map_err(sql_err)?;
-    Ok(result)
-  }).await?))
+  }
+  let warning = (!legacy_gateways.is_empty()).then(|| {
+    format!(
+      "入口 {} 当前网关镜像早于 wharf-caddy:2.11.9-11，升级镜像前带路径限制的密钥会默认拒绝",
+      legacy_gateways.into_iter().collect::<Vec<_>>().join("、")
+    )
+  });
+  let expires_at = req.expires_at;
+  let max_uses = req.max_uses;
+  let now = now_ms();
+  Ok(axum::Json(
+    s.db
+      .call(move |c| {
+        let hosts_json = serde_json::to_string(&hosts)
+          .map_err(|_| ApiError::internal("访问凭证域名格式不对"))?;
+        let paths_json = serde_json::to_string(&paths)
+          .map_err(|_| ApiError::internal("访问凭证路径格式不对"))?;
+        let from_json = serde_json::to_string(&allowed_from)
+          .map_err(|_| ApiError::internal("访问凭证来源格式不对"))?;
+        let tx = c.unchecked_transaction().map_err(sql_err)?;
+        let existing: Option<(Option<i64>, u32)> = tx
+          .query_row(
+            "SELECT expires_at, used_count FROM gate_keys WHERE name = ?1",
+            [&name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+          )
+          .optional()
+          .map_err(sql_err)?;
+        if let Some(exp) = expires_at {
+          let unchanged = existing.is_some_and(|(old, _)| old == Some(exp));
+          if !unchanged && exp <= now {
+            return Err(ApiError::invalid("有效期必须晚于现在"));
+          }
+        }
+        if let Some((_, used_count)) = existing
+          && let Some(limit) = max_uses
+          && limit < used_count
+        {
+          return Err(ApiError::invalid(format!(
+            "最大使用次数（{limit}）不能小于已使用次数（{used_count}）"
+          )));
+        }
+        let mut result = json!({
+          "name": name,
+          "hosts": hosts,
+          "expires_at": expires_at,
+          "paths": paths,
+          "allowed_from": allowed_from,
+          "max_uses": max_uses,
+        });
+        if let Some(w) = warning {
+          result["warning"] = w.into();
+        }
+        if existing.is_some() {
+          tx.execute(
+            "UPDATE gate_keys
+             SET hosts = ?2, expires_at = ?3, paths = ?4, allowed_from = ?5, max_uses = ?6
+             WHERE name = ?1",
+            params![name, hosts_json, expires_at, paths_json, from_json, max_uses],
+          )
+          .map_err(sql_err)?;
+        } else {
+          let key = format!("wgk_{}", new_token());
+          tx.execute(
+            "INSERT INTO gate_keys
+             (name, hash, hosts, created_at, expires_at, paths, allowed_from, max_uses, used_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+            params![
+              name,
+              hash_token(&key),
+              hosts_json,
+              now,
+              expires_at,
+              paths_json,
+              from_json,
+              max_uses
+            ],
+          )
+          .map_err(sql_err)?;
+          result["key"] = key.into();
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(result)
+      })
+      .await?,
+  ))
 }
 
 pub async fn remove_key(
@@ -729,28 +1156,146 @@ pub async fn remove_key(
   Ok(axum::Json(json!({"removed":removed > 0})))
 }
 
-fn key_allowed(
+#[derive(Debug, PartialEq, Eq)]
+enum KeyVerdict {
+  Allowed { exhausted_name: Option<String> },
+  FrozenBlocked,
+  Denied { missing_path_header: bool },
+}
+
+struct KeyCheckInput<'a> {
+  key: &'a str,
+  host: &'a str,
+  path: Option<&'a str>,
+  raw_path: Option<&'a str>,
+  client_ip: Option<IpAddr>,
+  now_ms: i64,
+  can_write: bool,
+}
+
+fn check_key_row(
   c: &rusqlite::Connection,
-  key: &str,
-  host: &str,
-  track_at: Option<i64>,
-) -> Result<bool, ApiError> {
-  let hash = hash_token(key);
-  let hosts: Option<String> = c
+  input: KeyCheckInput<'_>,
+) -> Result<KeyVerdict, ApiError> {
+  let hash = hash_token(input.key);
+  let tx = c.unchecked_transaction().map_err(sql_err)?;
+  let row: Option<(
+    String,
+    String,
+    Option<i64>,
+    String,
+    String,
+    Option<u32>,
+    u32,
+  )> = tx
     .query_row(
-      "SELECT hosts FROM gate_keys WHERE hash=?1",
+      "SELECT name, hosts, expires_at, paths, allowed_from, max_uses, used_count
+       FROM gate_keys WHERE hash = ?1",
       [&hash],
-      |r| r.get(0),
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+        ))
+      },
     )
     .optional()
     .map_err(sql_err)?;
-  let allowed = hosts
-    .and_then(|h| serde_json::from_str::<Vec<String>>(&h).ok())
-    .is_some_and(|h| h.iter().any(|h| h == host));
-  if allowed && let Some(now) = track_at {
-    c.execute("UPDATE gate_keys SET last_used_at=?2 WHERE hash=?1 AND (last_used_at IS NULL OR last_used_at<=?2-60000)",params![hash,now]).map_err(sql_err)?;
+  let Some((
+    name,
+    hosts_raw,
+    expires_at,
+    paths_raw,
+    from_raw,
+    max_uses,
+    used_count,
+  )) = row
+  else {
+    return Ok(KeyVerdict::Denied {
+      missing_path_header: false,
+    });
+  };
+  let host_ok = serde_json::from_str::<Vec<String>>(&hosts_raw)
+    .ok()
+    .is_some_and(|hosts| hosts.iter().any(|h| h == input.host));
+  if !host_ok || expires_at.is_some_and(|exp| exp <= input.now_ms) {
+    return Ok(KeyVerdict::Denied {
+      missing_path_header: false,
+    });
   }
-  Ok(allowed)
+  let allowed_from: Vec<String> =
+    serde_json::from_str(&from_raw).unwrap_or_default();
+  if !allowed_from.is_empty()
+    && !input.client_ip.is_some_and(|ip| {
+      wharf_api_types::token::ip_in_ranges(ip, &allowed_from)
+    })
+  {
+    return Ok(KeyVerdict::Denied {
+      missing_path_header: false,
+    });
+  }
+  let paths: Vec<String> =
+    serde_json::from_str(&paths_raw).unwrap_or_default();
+  if !paths.is_empty() {
+    let Some(req_path) = input.path else {
+      return Ok(KeyVerdict::Denied {
+        missing_path_header: true,
+      });
+    };
+    if !path_matches_patterns(req_path, input.raw_path, &paths) {
+      return Ok(KeyVerdict::Denied {
+        missing_path_header: false,
+      });
+    }
+  }
+  if let Some(limit) = max_uses {
+    if !input.can_write {
+      return Ok(KeyVerdict::FrozenBlocked);
+    }
+    let changed = tx
+      .execute(
+        "UPDATE gate_keys
+         SET used_count = used_count + 1, last_used_at = ?2
+         WHERE hash = ?1 AND used_count < max_uses",
+        params![hash, input.now_ms],
+      )
+      .map_err(sql_err)?;
+    if changed == 0 {
+      tx.execute("DELETE FROM gate_keys WHERE hash = ?1", [&hash])
+        .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      return Ok(KeyVerdict::Denied {
+        missing_path_header: false,
+      });
+    }
+    let new_used = used_count.saturating_add(1);
+    let exhausted_name = if new_used >= limit {
+      tx.execute("DELETE FROM gate_keys WHERE hash = ?1", [&hash])
+        .map_err(sql_err)?;
+      Some(name)
+    } else {
+      None
+    };
+    tx.commit().map_err(sql_err)?;
+    return Ok(KeyVerdict::Allowed { exhausted_name });
+  }
+  if input.can_write {
+    tx.execute(
+      "UPDATE gate_keys SET last_used_at = ?2
+       WHERE hash = ?1 AND (last_used_at IS NULL OR last_used_at <= ?2 - 60000)",
+      params![hash, input.now_ms],
+    )
+    .map_err(sql_err)?;
+    tx.commit().map_err(sql_err)?;
+  }
+  Ok(KeyVerdict::Allowed {
+    exhausted_name: None,
+  })
 }
 
 pub async fn check_key(
@@ -763,8 +1308,13 @@ pub async fn check_key(
   let Some(host) = credential_host(peer.ip(), &headers) else {
     return Ok(response(403, None, "请求未经过可信网关", &[]));
   };
-
   let source = crate::login::client_key(peer.ip(), &headers);
+  if headers.get("x-wharf-share").and_then(|v| v.to_str().ok())
+    == Some("consume")
+  {
+    return crate::share::consume_share(&s, &host, &source).await;
+  }
+
   if lockout::locked(LockScope::GateKey, &source).is_some() {
     tracing::warn!(source = %source, "门禁访问凭证来源已锁定");
     return Ok(response(
@@ -779,17 +1329,69 @@ pub async fn check_key(
     .and_then(|v| v.to_str().ok())
     .unwrap_or_default()
     .to_string();
+  let req_path = headers
+    .get("x-wharf-path")
+    .and_then(|v| v.to_str().ok())
+    .map(str::to_string);
+  let raw_path = headers
+    .get("x-wharf-raw-path")
+    .and_then(|v| v.to_str().ok())
+    .map(str::to_string);
+  let client_ip = source.parse::<IpAddr>().ok();
   let key_host = host.clone();
   let activity = s.core_move.background_write("记录门禁密钥使用");
-  let track_at = activity.is_some().then(now_ms);
-  let allowed = s
+  let can_write = activity.is_some();
+  let now = now_ms();
+  let verdict = s
     .db
-    .call(move |c| key_allowed(c, &key, &key_host, track_at))
+    .call(move |c| {
+      check_key_row(
+        c,
+        KeyCheckInput {
+          key: &key,
+          host: &key_host,
+          path: req_path.as_deref(),
+          raw_path: raw_path.as_deref(),
+          client_ip,
+          now_ms: now,
+          can_write,
+        },
+      )
+    })
     .await?;
   drop(activity);
-  if allowed {
-    lockout::clear(LockScope::GateKey, &source);
-    return Ok(response(200, None, "", &[]));
+  match verdict {
+    KeyVerdict::Allowed { exhausted_name } => {
+      lockout::clear(LockScope::GateKey, &source);
+      if let Some(name) = exhausted_name {
+        crate::audit::login_event(
+          &s,
+          "gate_key_exhausted",
+          &name,
+          format!("{host} {source}"),
+        )
+        .await;
+      }
+      return Ok(response(200, None, "", &[]));
+    }
+    KeyVerdict::FrozenBlocked => {
+      return Ok(response(
+        503,
+        None,
+        "{\"error\":\"控制面正在搬迁，限次访问凭证暂时不可用\"}",
+        &[],
+      ));
+    }
+    KeyVerdict::Denied {
+      missing_path_header,
+    } => {
+      if missing_path_header {
+        tracing::warn!(
+          host = %host,
+          "网关镜像版本过旧，未传 X-Wharf-Path，拒绝带路径限制的门禁密钥"
+        );
+      }
+    }
   }
   lockout::record_and_notify(
     &s,
@@ -870,8 +1472,31 @@ mod tests {
   fn key_db() -> rusqlite::Connection {
     let c = rusqlite::Connection::open_in_memory().unwrap();
     c.execute_batch("CREATE TABLE gate_keys (name TEXT PRIMARY KEY,hash TEXT UNIQUE,hosts TEXT,created_at INTEGER,last_used_at INTEGER);").unwrap();
-    c.execute("INSERT INTO gate_keys VALUES ('k1',?1,'[\"a.example.test\"]',0,NULL)",[hash_token("lab-key")]).unwrap();
+    c.execute_batch(ACCESS_MIGRATION).unwrap();
+    c.execute("INSERT INTO gate_keys (name,hash,hosts,created_at,last_used_at) VALUES ('k1',?1,'[\"a.example.test\"]',0,NULL)",[hash_token("lab-key")]).unwrap();
     c
+  }
+  fn key_allowed(
+    c: &rusqlite::Connection,
+    key: &str,
+    host: &str,
+    track_at: Option<i64>,
+  ) -> Result<bool, ApiError> {
+    Ok(matches!(
+      check_key_row(
+        c,
+        KeyCheckInput {
+          key,
+          host,
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: track_at.unwrap_or(100_000),
+          can_write: track_at.is_some(),
+        },
+      )?,
+      KeyVerdict::Allowed { .. }
+    ))
   }
   #[test]
   fn key_scope_and_last_use() {
@@ -920,6 +1545,204 @@ mod tests {
     assert!(
       !key_allowed(&c, "lab-key", "a.example.test", Some(100001))
         .unwrap()
+    );
+  }
+  #[test]
+  fn key_expires_paths_from_restrictions() {
+    let c = key_db();
+    c.execute(
+      "INSERT INTO gate_keys (name,hash,hosts,created_at,expires_at,paths,allowed_from)
+       VALUES ('ci',?1,'[\"a.example.test\"]',0,200000,'[\"/api/*\",\"/metrics\"]','[\"10.0.0.0/8\",\"203.0.113.7/32\"]')",
+      [hash_token("ci-key")],
+    )
+    .unwrap();
+    let check = |now_ms, path, raw_path, ip: Option<&str>| {
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "ci-key",
+          host: "a.example.test",
+          path,
+          raw_path,
+          client_ip: ip.and_then(|s| s.parse().ok()),
+          now_ms,
+          can_write: true,
+        },
+      )
+      .unwrap()
+    };
+    // 过期拒绝
+    assert_eq!(
+      check(200_000, Some("/api/v1"), None, Some("10.1.2.3")),
+      KeyVerdict::Denied {
+        missing_path_header: false
+      }
+    );
+    // IP 不在范围拒绝
+    assert_eq!(
+      check(100_000, Some("/api/v1"), None, Some("198.51.100.1")),
+      KeyVerdict::Denied {
+        missing_path_header: false
+      }
+    );
+    // 旧网关镜像未传 X-Wharf-Path 时 fail-closed
+    assert_eq!(
+      check(100_000, None, None, Some("10.1.2.3")),
+      KeyVerdict::Denied {
+        missing_path_header: true
+      }
+    );
+    // 路径不匹配或编码斜杠绕过拒绝
+    assert_eq!(
+      check(100_000, Some("/admin"), None, Some("10.1.2.3")),
+      KeyVerdict::Denied {
+        missing_path_header: false
+      }
+    );
+    assert_eq!(
+      check(
+        100_000,
+        Some("/api/x"),
+        Some("/other%2f..%2fapi/x"),
+        Some("10.1.2.3")
+      ),
+      KeyVerdict::Denied {
+        missing_path_header: false
+      }
+    );
+    // 精确匹配与前缀匹配放行
+    assert_eq!(
+      check(100_000, Some("/metrics"), None, Some("203.0.113.7")),
+      KeyVerdict::Allowed {
+        exhausted_name: None
+      }
+    );
+    assert_eq!(
+      check(100_000, Some("/api/v1/items"), None, Some("10.1.2.3")),
+      KeyVerdict::Allowed {
+        exhausted_name: None
+      }
+    );
+    assert!(normalize_key_path("/api/*").is_ok());
+    assert!(normalize_key_path("/a/*/b").is_err());
+    assert!(normalize_key_path("/_wharf/gate").is_err());
+  }
+  #[test]
+  fn key_max_uses_atomically_destroys_on_exhaustion() {
+    let c = key_db();
+    c.execute(
+      "INSERT INTO gate_keys (name,hash,hosts,created_at,max_uses,used_count)
+       VALUES ('once',?1,'[\"a.example.test\"]',0,2,0)",
+      [hash_token("once-key")],
+    )
+    .unwrap();
+    // 控制面冻结时：限次密钥 fail-closed，不限次密钥只读放行。
+    assert_eq!(
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "once-key",
+          host: "a.example.test",
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: 100_000,
+          can_write: false,
+        },
+      )
+      .unwrap(),
+      KeyVerdict::FrozenBlocked
+    );
+    assert_eq!(
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "lab-key",
+          host: "a.example.test",
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: 100_000,
+          can_write: false,
+        },
+      )
+      .unwrap(),
+      KeyVerdict::Allowed {
+        exhausted_name: None
+      }
+    );
+    // 第 1 次使用：保留，used_count = 1
+    assert_eq!(
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "once-key",
+          host: "a.example.test",
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: 100_000,
+          can_write: true,
+        },
+      )
+      .unwrap(),
+      KeyVerdict::Allowed {
+        exhausted_name: None
+      }
+    );
+    let used: u32 = c
+      .query_row(
+        "SELECT used_count FROM gate_keys WHERE name='once'",
+        [],
+        |r| r.get(0),
+      )
+      .unwrap();
+    assert_eq!(used, 1);
+    // 第 2 次使用：放行并立即销毁
+    assert_eq!(
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "once-key",
+          host: "a.example.test",
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: 100_001,
+          can_write: true,
+        },
+      )
+      .unwrap(),
+      KeyVerdict::Allowed {
+        exhausted_name: Some("once".into())
+      }
+    );
+    let remaining: u32 = c
+      .query_row(
+        "SELECT COUNT(*) FROM gate_keys WHERE name='once'",
+        [],
+        |r| r.get(0),
+      )
+      .unwrap();
+    assert_eq!(remaining, 0);
+    // 第 3 次拒绝
+    assert_eq!(
+      check_key_row(
+        &c,
+        KeyCheckInput {
+          key: "once-key",
+          host: "a.example.test",
+          path: None,
+          raw_path: None,
+          client_ip: None,
+          now_ms: 100_002,
+          can_write: true,
+        },
+      )
+      .unwrap(),
+      KeyVerdict::Denied {
+        missing_path_header: false
+      }
     );
   }
   #[test]

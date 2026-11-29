@@ -44,6 +44,7 @@ type Takeover struct {
 
 type SSO struct {
 	Public             bool           `json:"public,omitempty"`
+	ShareMode          string         `json:"share_mode,omitempty"`
 	Takeover           *Takeover      `json:"takeover,omitempty"`
 	AppLogin           bool           `json:"app_login,omitempty"`
 	PublicKey          string         `json:"public_key"`
@@ -106,6 +107,12 @@ func (s *SSO) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				s.RevocationInterval = caddy.Duration(interval)
 			case "public":
 				s.Public = true
+			case "share_mode":
+				var value string
+				if !d.Args(&value) || (value != "pin" && value != "count") {
+					return d.Err("分享保护模式只能是 pin 或 count")
+				}
+				s.ShareMode = value
 			case "takeover":
 				var value string
 				if !d.Args(&value) {
@@ -311,13 +318,33 @@ func (s *SSO) fetchRefresh(r *http.Request, token string, key [32]byte, cached b
 	close(result.done)
 	s.mu.Unlock()
 }
-func (s *SSO) checkKey(w http.ResponseWriter, r *http.Request, key string) (bool, error) {
+func clientIP(r *http.Request) string {
+	if raw, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string); ok {
+		raw = strings.TrimSpace(raw)
+		if ip, err := netip.ParseAddr(raw); err == nil {
+			return ip.Unmap().String()
+		}
+		if ap, err := netip.ParseAddrPort(raw); err == nil {
+			return ap.Addr().Unmap().String()
+		}
+	}
+	if peer, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return peer.Addr().Unmap().String()
+	}
+	return ""
+}
+
+func (s *SSO) checkKey(w http.ResponseWriter, r *http.Request, key, cleanPath, encodedPath string) (bool, error) {
 	req, err := http.NewRequestWithContext(r.Context(), "GET", strings.TrimRight(s.Core, "/")+"/gate/key", nil)
 	if err == nil {
 		req.Header.Set("X-Wharf-Key", key)
 		req.Header.Set("X-Forwarded-Host", r.Host)
-		if peer, e := netip.ParseAddrPort(r.RemoteAddr); e == nil {
-			req.Header.Set("X-Forwarded-For", peer.Addr().Unmap().String())
+		req.Header.Set("X-Wharf-Path", cleanPath)
+		if encodedPath != "" {
+			req.Header.Set("X-Wharf-Raw-Path", encodedPath)
+		}
+		if ip := clientIP(r); ip != "" {
+			req.Header.Set("X-Forwarded-For", ip)
 		}
 		var resp *http.Response
 		resp, err = s.client.Do(req)
@@ -342,6 +369,56 @@ func (s *SSO) checkKey(w http.ResponseWriter, r *http.Request, key string) (bool
 	}
 	http.Error(w, "登录服务暂时连不上", http.StatusBadGateway)
 	return false, nil
+}
+
+func (s *SSO) consumeShare(w http.ResponseWriter, r *http.Request) (bool, error) {
+	req, err := http.NewRequestWithContext(r.Context(), "GET", strings.TrimRight(s.Core, "/")+"/gate/key", nil)
+	if err == nil {
+		req.Header.Set("X-Wharf-Share", "consume")
+		req.Header.Set("X-Forwarded-Host", r.Host)
+		if ip := clientIP(r); ip != "" {
+			req.Header.Set("X-Forwarded-For", ip)
+		}
+		var resp *http.Response
+		resp, err = s.client.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return true, nil
+			}
+			body, e := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			if e == nil {
+				if ct := resp.Header.Get("Content-Type"); ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				if location := resp.Header.Get("Location"); location != "" {
+					w.Header().Set("Location", location)
+				}
+				w.WriteHeader(resp.StatusCode)
+				_, e = w.Write(body)
+				return false, e
+			}
+		}
+	}
+	http.Error(w, "登录服务暂时连不上", http.StatusBadGateway)
+	return false, nil
+}
+
+func (s *SSO) shareFallback(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler, html bool) error {
+	if html {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/_wharf/gate?rd="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
+		return nil
+	}
+	if s.ShareMode == "count" {
+		ok, err := s.consumeShare(w, r)
+		if ok {
+			return next.ServeHTTP(w, r)
+		}
+		return err
+	}
+	http.Error(w, "需要输入分享访问密码", http.StatusUnauthorized)
+	return nil
 }
 func requestHost(r *http.Request) string {
 	host := strings.TrimSpace(r.Host)
@@ -484,6 +561,9 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 	}
 	keyValues, hasKey := r.Header["X-Wharf-Key"]
 	r.Header.Del("X-Wharf-Key")
+	r.Header.Del("X-Wharf-Share")
+	r.Header.Del("X-Wharf-Path")
+	r.Header.Del("X-Wharf-Raw-Path")
 	if strings.HasPrefix(clean, "/_wharf/") && (!s.Public || s.AppLogin || s.Takeover != nil) {
 		if s.Public && s.Takeover != nil && clean == "/_wharf/native" {
 			s.native(w, r)
@@ -524,8 +604,8 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 			}
 		}
 	}
-	if hasKey {
-		ok, err := s.checkKey(w, r, strings.Join(keyValues, ","))
+	if hasKey && s.ShareMode == "" {
+		ok, err := s.checkKey(w, r, strings.Join(keyValues, ","), clean, encodedPath)
 		if ok {
 			return next.ServeHTTP(w, r)
 		}
@@ -561,6 +641,9 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 			}
 			return next.ServeHTTP(w, r)
 		}
+		if s.ShareMode != "" {
+			return s.shareFallback(w, r, next, html)
+		}
 		if s.Public {
 			s.silentLogin(w, r, takeoverPath)
 			return nil
@@ -571,6 +654,9 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 		w.WriteHeader(result.status)
 		_, err := w.Write(result.body)
 		return err
+	}
+	if s.ShareMode != "" {
+		return s.shareFallback(w, r, next, html)
 	}
 	if s.Public {
 		s.silentLogin(w, r, takeoverPath)

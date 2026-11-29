@@ -984,6 +984,28 @@ pub(crate) async fn make_plan_inner(
   {
     warnings.push("还没开两步验证，门禁只有密码一道".into());
   }
+  {
+    let mut legacy_share_gateways = BTreeSet::new();
+    for route in desired.routes.values() {
+      if route.spec.uses_share_gate() {
+        for gw_name in desired.route_gateways(&route.spec) {
+          if let Some(gw) = desired.gateways.get(gw_name)
+            && gw.spec.kind == GatewayKind::Caddy
+            && !crate::render::caddy_image_supports_24_3(
+              gw.spec.image.as_deref(),
+            )
+          {
+            legacy_share_gateways.insert(gw_name.to_string());
+          }
+        }
+      }
+    }
+    for gw in legacy_share_gateways {
+      warnings.push(format!(
+        "入口 {gw} 当前网关镜像版本不支持临时分享的访问密码或次数限制（需要 wharf-caddy:2.11.9-11 或更新版本）"
+      ));
+    }
+  }
   crate::pins::resolve_commits(
     state,
     &snap,
