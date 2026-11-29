@@ -545,7 +545,7 @@ impl Client {
     "本机 wharf 可能比控制面旧，更新后再试：wharf self-update".into()
   }
 
-  /// 读取分块响应（日志流），收到一块就交给 `on_chunk`，直到服务端结束。
+  /// 读取分块响应（日志流），协商 SSE 保活并跳过注释保活帧；旧控制面返回纯文本时原样透传。
   pub async fn follow(
     &self,
     path: &str,
@@ -554,6 +554,10 @@ impl Client {
     let req = self
       .http
       .get(format!("{}{path}", self.endpoint))
+      .header(
+        reqwest::header::ACCEPT,
+        "text/event-stream, text/plain;q=0.9",
+      )
       .timeout(Duration::from_secs(2 * 3600));
     let req = match &self.token {
       Some(token) => req.bearer_auth(token),
@@ -569,10 +573,27 @@ impl Client {
           .into(),
       );
     }
+    let is_sse = resp
+      .headers()
+      .get(reqwest::header::CONTENT_TYPE)
+      .and_then(|v| v.to_str().ok())
+      .is_some_and(|v| {
+        v.to_ascii_lowercase().starts_with("text/event-stream")
+      });
+    let mut pending = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
       ApiError::internal(format!("日志流中断：{}", e.without_url()))
     })? {
-      on_chunk(&chunk);
+      if is_sse {
+        pending.extend_from_slice(&chunk);
+        drain_sse_lines(&mut pending, &mut on_chunk);
+      } else {
+        on_chunk(&chunk);
+      }
+    }
+    if is_sse && !pending.is_empty() {
+      pending.push(b'\n');
+      drain_sse_lines(&mut pending, &mut on_chunk);
     }
     Ok(())
   }
@@ -1200,5 +1221,69 @@ async fn local_bearer_bypasses_environment_proxy() {
     tokio::time::timeout(Duration::from_millis(50), proxy.accept())
       .await
       .is_err()
+  );
+}
+
+fn drain_sse_lines(
+  buf: &mut Vec<u8>,
+  on_chunk: &mut impl FnMut(&[u8]),
+) {
+  while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+    let mut line = buf.drain(..=pos).collect::<Vec<u8>>();
+    line.pop();
+    if line.last() == Some(&b'\r') {
+      line.pop();
+    }
+    if line.is_empty() || line[0] == b':' {
+      continue;
+    }
+    let payload = if let Some(rest) = line.strip_prefix(b"data: ") {
+      rest
+    } else if let Some(rest) = line.strip_prefix(b"data:") {
+      rest
+    } else {
+      continue;
+    };
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.extend_from_slice(payload);
+    out.push(b'\n');
+    on_chunk(&out);
+  }
+}
+
+#[tokio::test]
+async fn follow_parses_sse_and_skips_keepalive_comments() {
+  use tokio::io::AsyncWriteExt;
+
+  let listener =
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let endpoint = format!("http://{}", listener.local_addr().unwrap());
+  let server = tokio::spawn(async move {
+    let (mut s, _) = listener.accept().await.unwrap();
+    let mut req = Vec::new();
+    while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+      req.push(s.read_u8().await.unwrap());
+    }
+    let req_str = String::from_utf8_lossy(&req).to_ascii_lowercase();
+    assert!(req_str.contains("accept: text/event-stream"));
+    let body = ": keepalive\n\ndata: first line\n\n: keepalive\n\ndata: second line\n\n";
+    let resp = format!(
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+      body.len()
+    );
+    s.write_all(resp.as_bytes()).await.unwrap();
+  });
+  let client = Client::test_endpoint(endpoint);
+  let mut collected = Vec::new();
+  client
+    .follow("/api/services/app/logs/stream", |chunk| {
+      collected.extend_from_slice(chunk);
+    })
+    .await
+    .unwrap();
+  server.await.unwrap();
+  assert_eq!(
+    String::from_utf8(collected).unwrap(),
+    "first line\nsecond line\n"
   );
 }

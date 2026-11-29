@@ -24,6 +24,8 @@ use wharf_api_types::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_EVERY: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const FRAME: usize = 64 * 1024;
 
 pub struct Tunnel {
@@ -41,6 +43,23 @@ pub fn parse_core_key(hex_key: &str) -> anyhow::Result<VerifyingKey> {
   VerifyingKey::from_bytes(&bytes).context("控制面公钥无效")
 }
 
+fn ws_url(base: &str) -> String {
+  let full = format!("{base}{TUNNEL_PATH}");
+  if full
+    .get(..7)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+  {
+    format!("ws://{}", &full[7..])
+  } else if full
+    .get(..8)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+  {
+    format!("wss://{}", &full[8..])
+  } else {
+    full
+  }
+}
+
 /// 必须在 tokio 运行时里调用。
 pub fn start(
   base: &str,
@@ -50,9 +69,7 @@ pub fn start(
   listener.set_nonblocking(true)?;
   let local = format!("http://{}", listener.local_addr()?);
   let listener = TcpListener::from_std(listener)?;
-  let url = format!("{base}{TUNNEL_PATH}")
-    .replacen("http://", "ws://", 1)
-    .replacen("https://", "wss://", 1);
+  let url = ws_url(base);
   let last_error: Arc<Mutex<Option<String>>> = Default::default();
   let errors = last_error.clone();
   tokio::spawn(async move {
@@ -152,6 +169,7 @@ async fn via_proxy(
   let socket = TcpStream::connect((host, port))
     .await
     .context("无法连接代理")?;
+  let _ = socket.set_nodelay(true);
   let mut socket: Box<dyn Transport> = if url.scheme() == "https" {
     use tokio_rustls::rustls::{
       ClientConfig, RootCertStore, pki_types::ServerName,
@@ -262,6 +280,13 @@ async fn connect_ws(raw: &str) -> anyhow::Result<Ws> {
     {
       anyhow!("控制面版本太旧，不支持加密通道，请先升级控制面")
     }
+    tokio_tungstenite::tungstenite::Error::Http(resp)
+      if resp.status() == 429 =>
+    {
+      anyhow!(
+        "加密通道握手过于频繁或并发已满（HTTP 429），请稍后重试"
+      )
+    }
     _ => anyhow!("连接控制面失败"),
   })
 }
@@ -283,7 +308,7 @@ async fn handshake(
     nonce: hex::encode(nonce),
   };
   tokio::time::timeout(
-    SOCKET_WRITE_TIMEOUT,
+    HANDSHAKE_TIMEOUT,
     ws.send(Message::text(serde_json::to_string(&hello)?)),
   )
   .await
@@ -348,49 +373,195 @@ async fn pipe_with(
   core_key: &VerifyingKey,
   drain: Duration,
 ) -> anyhow::Result<()> {
-  let (ws, mut sealer, mut opener) = handshake(url, core_key).await?;
-  let (mut sink, mut stream) = ws.split();
+  let (mut ws, mut sealer, mut opener) =
+    handshake(url, core_key).await?;
+  let _ = sock.set_nodelay(true);
   let (mut rx, mut tx) = sock.into_split();
-  let up = async move {
-    let mut buf = vec![0u8; FRAME];
-    loop {
-      let n = rx.read(&mut buf).await?;
-      if n == 0 {
-        break;
-      }
-      let frame = Message::Binary(sealer.seal(&buf[..n]).into());
-      tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.send(frame))
-        .await
-        .context("发送超时")??;
+  let mut buf = vec![0u8; FRAME];
+  let mut up_open = true;
+  let mut drain_deadline: Option<std::time::Instant> = None;
+  let mut ping = tokio::time::interval(PING_EVERY);
+  ping
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  ping.tick().await;
+  let mut last_seen = std::time::Instant::now();
+  // 单循环独占 ws：不拆 split() 避免 Pong 饿死；本地 TCP 半关闭不调 ws.close() 保留未读完响应，
+  // 若对端在 drain 窗口内无响应则直接退出，防止失联卡死。
+  loop {
+    let idle_left = IDLE_TIMEOUT.saturating_sub(last_seen.elapsed());
+    if idle_left.is_zero() {
+      bail!("加密通道空闲超时");
     }
-    let _ =
-      tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.close()).await;
-    anyhow::Ok(())
-  };
-  let down = async move {
-    while let Some(msg) = stream.next().await {
-      match msg? {
-        Message::Binary(frame) => {
+    let drain_left = drain_deadline.map(|deadline| {
+      deadline.saturating_duration_since(std::time::Instant::now())
+    });
+    if drain_left.is_some_and(|d| d.is_zero()) {
+      break;
+    }
+    let wait = drain_left.map_or(idle_left, |d| idle_left.min(d));
+    let timeout = tokio::time::sleep(wait);
+    tokio::select! {
+      n = rx.read(&mut buf), if up_open => {
+        let n = n?;
+        let frame = Message::Binary(sealer.seal(&buf[..n]).into());
+        tokio::time::timeout(SOCKET_WRITE_TIMEOUT, ws.send(frame))
+          .await
+          .context("发送超时")??;
+        if n == 0 {
+          up_open = false;
+          drain_deadline = Some(std::time::Instant::now() + drain);
+        }
+      }
+      msg = ws.next() => match msg {
+        Some(Ok(Message::Binary(frame))) => {
+          last_seen = std::time::Instant::now();
           let plain =
             opener.open(&frame).map_err(|e| anyhow!("{e}"))?;
-          tx.write_all(&plain).await?;
+          if !plain.is_empty() {
+            tx.write_all(&plain).await?;
+            if drain_deadline.is_some() {
+              drain_deadline = Some(std::time::Instant::now() + drain);
+            }
+          }
         }
-        Message::Close(_) => break,
-        _ => {}
+        Some(Ok(Message::Ping(p))) => {
+          last_seen = std::time::Instant::now();
+          tokio::time::timeout(
+            SOCKET_WRITE_TIMEOUT,
+            ws.send(Message::Pong(p)),
+          )
+          .await
+          .context("回复心跳超时")??;
+        }
+        Some(Ok(Message::Pong(_))) => {
+          last_seen = std::time::Instant::now();
+        }
+        Some(Ok(Message::Close(_))) | None => break,
+        Some(Ok(_)) => {
+          last_seen = std::time::Instant::now();
+        }
+        Some(Err(e)) => return Err(e.into()),
+      },
+      _ = ping.tick() => {
+        tokio::time::timeout(
+          SOCKET_WRITE_TIMEOUT,
+          ws.send(Message::Ping(Vec::new().into())),
+        )
+        .await
+        .context("发送心跳超时")??;
+      }
+      _ = timeout => {
+        if drain_deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+          break;
+        }
+        bail!("加密通道空闲超时");
       }
     }
-    let _ = tx.shutdown().await;
-    anyhow::Ok(())
-  };
-  tokio::pin!(up, down);
-  tokio::select! {
-    res = &mut up => {
-      res?;
-      let _ = tokio::time::timeout(drain, down).await;
-    }
-    res = &mut down => res?,
   }
+  let _ = tx.shutdown().await;
   Ok(())
+}
+
+#[test]
+fn ws_url_handles_uppercase_scheme() {
+  assert_eq!(
+    ws_url("HTTPS://core.example.test"),
+    "wss://core.example.test/api/tunnel"
+  );
+  assert_eq!(
+    ws_url("HTTP://127.0.0.1:7700"),
+    "ws://127.0.0.1:7700/api/tunnel"
+  );
+}
+
+#[tokio::test]
+async fn tunnel_pipe_replies_pong_and_preserves_response_after_tcp_half_close()
+ {
+  use ed25519_dalek::{Signer, SigningKey};
+
+  let core_key = SigningKey::from_bytes(&[9u8; 32]);
+  let verifying = core_key.verifying_key();
+  let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let ws_addr = ws_listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    let (tcp, _) = ws_listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let Message::Text(hello_text) = ws.next().await.unwrap().unwrap()
+    else {
+      panic!("应收到 TunnelHello");
+    };
+    let hello: TunnelHello =
+      serde_json::from_str(&hello_text).unwrap();
+    let share = KeyShare::generate();
+    let sig = core_key.sign(&tunnel_payload(
+      &hello.nonce,
+      &share.public,
+      &hello.kx,
+    ));
+    let welcome = TunnelWelcome {
+      kx: share.public.clone(),
+      signature: hex::encode(sig.to_bytes()),
+      alt_signature: None,
+    };
+    ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+      .await
+      .unwrap();
+    let (mut sealer, mut opener) =
+      share.finish(&hello.kx, &hello.nonce, Role::Core).unwrap();
+
+    // 收到请求明文 + 空明文半关闭帧
+    let Message::Binary(req_frame) =
+      ws.next().await.unwrap().unwrap()
+    else {
+      panic!("应收到密文请求帧");
+    };
+    assert_eq!(opener.open(&req_frame).unwrap(), b"ping-req");
+    let Message::Binary(eof_frame) =
+      ws.next().await.unwrap().unwrap()
+    else {
+      panic!("应收到半关闭空帧");
+    };
+    assert!(opener.open(&eof_frame).unwrap().is_empty());
+
+    // 半关闭后发送 Ping，验证 CLI 能正常回 Pong 且连接未被提前 close
+    ws.send(Message::Ping(b"probe".to_vec().into()))
+      .await
+      .unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(2), async {
+      loop {
+        if let Some(Ok(Message::Pong(p))) = ws.next().await {
+          return p;
+        }
+      }
+    })
+    .await
+    .expect("应及时回复 Pong");
+    assert_eq!(pong.as_ref(), b"probe");
+
+    // 延迟返回响应后再关闭，验证客户端读到完整响应
+    ws.send(Message::Binary(sealer.seal(b"late-resp").into()))
+      .await
+      .unwrap();
+    ws.close(None).await.unwrap();
+  });
+
+  let local_listener =
+    TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let local_addr = local_listener.local_addr().unwrap();
+  let client = tokio::spawn(async move {
+    let mut c = TcpStream::connect(local_addr).await.unwrap();
+    c.write_all(b"ping-req").await.unwrap();
+    c.shutdown().await.unwrap();
+    let mut resp = Vec::new();
+    c.read_to_end(&mut resp).await.unwrap();
+    resp
+  });
+  let (sock, _) = local_listener.accept().await.unwrap();
+  let url = format!("ws://{ws_addr}{TUNNEL_PATH}");
+  pipe(sock, &url, &verifying).await.unwrap();
+  let resp = client.await.unwrap();
+  assert_eq!(resp, b"late-resp");
+  server.await.unwrap();
 }
 
 #[test]

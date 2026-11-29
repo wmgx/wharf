@@ -172,6 +172,11 @@ impl FromRequestParts<Arc<AppState>> for Auth {
     state: &Arc<AppState>,
   ) -> Result<Self, Self::Rejection> {
     let auth = authenticate(parts, state).await?;
+    if let Some(authed) =
+      parts.extensions.get::<crate::cli_tunnel::TunnelAuthed>()
+    {
+      authed.mark();
+    }
     if let Some(slot) =
       parts.extensions.get::<crate::audit::AuditSlot>()
     {

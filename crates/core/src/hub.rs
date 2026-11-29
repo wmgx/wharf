@@ -61,7 +61,10 @@ struct Conn {
   core_probe: bool,
   key_rotation: bool,
   authenticated_core: Option<String>,
-  tx: mpsc::Sender<CoreMsg>,
+  /// 控制帧专用通道（Request/Cancel/LogWatches/AgentMemory），不被高频 Input 挤满。
+  ctrl_tx: mpsc::Sender<CoreMsg>,
+  /// 终端与端口转发输入通道，满队只断开对应会话而不踢断整台 Agent。
+  input_tx: mpsc::Sender<CoreMsg>,
   pending: Arc<Mutex<HashMap<u64, Pending>>>,
   closed: CancellationToken,
   /// 最近一次 ping 的往返延迟，毫秒。
@@ -95,6 +98,7 @@ struct Conn {
   extra_logs_v1: bool,
   files_upload_v2: bool,
   host_ops_v1: bool,
+  service_sessions: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -216,7 +220,7 @@ impl Drop for InFlight<'_> {
     if lock(&self.conn.pending).remove(&self.id).is_some()
       && self
         .conn
-        .tx
+        .ctrl_tx
         .try_send(CoreMsg::Cancel { id: self.id })
         .is_err()
     {
@@ -862,7 +866,10 @@ impl Hub {
   ) {
     if let Some(conn) = lock(&self.conns).get(server)
       && !conn.upgrade_only
-      && conn.tx.try_send(CoreMsg::LogWatches { watches }).is_err()
+      && conn
+        .ctrl_tx
+        .try_send(CoreMsg::LogWatches { watches })
+        .is_err()
     {
       conn.closed.cancel();
     }
@@ -899,7 +906,7 @@ impl Hub {
     self.next_id.fetch_add(1, Ordering::Relaxed) + 1
   }
 
-  /// 给进行中的请求发输入。连接已断开时什么也不做。
+  /// 给进行中的请求发输入。连接已断开或输入队列满时返回 false（仅断开该会话，不踢断 Agent）。
   pub async fn input(
     &self,
     server: &str,
@@ -912,7 +919,7 @@ impl Hub {
     };
     tokio::time::timeout(
       Duration::from_secs(1),
-      conn.tx.send(CoreMsg::Input { id, input }),
+      conn.input_tx.send(CoreMsg::Input { id, input }),
     )
     .await
     .is_ok_and(|result| result.is_ok())
@@ -1729,6 +1736,22 @@ impl Hub {
         "agent 版本旧，升级后能看到原因（wharf upgrade）",
       ));
     }
+    if matches!(
+      &op,
+      AgentOp::ServiceSessions { .. }
+        | AgentOp::ServiceSessionKill { .. }
+    ) && !conn.service_sessions
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 还不支持服务终端会话管理"
+          ),
+        )
+        .with_hint("请先运行 wharf upgrade"),
+      );
+    }
     let (done, mut rx) = oneshot::channel();
     lock(&conn.pending).insert(id, Pending { done, progress });
     let _in_flight = InFlight { conn: &conn, id };
@@ -1747,7 +1770,7 @@ impl Hub {
       _ = conn.closed.cancelled() => return Err(offline(server)),
       sent = tokio::time::timeout(
       Duration::from_secs(5),
-      conn.tx.send(CoreMsg::Request {
+      conn.ctrl_tx.send(CoreMsg::Request {
         id,
         timeout_ms: timeout.as_millis() as u64,
         op,
@@ -1763,7 +1786,7 @@ impl Hub {
     }
     let abort = |code: ErrorCode, message: String| {
       lock(&conn.pending).remove(&id);
-      if conn.tx.try_send(CoreMsg::Cancel { id }).is_err() {
+      if conn.ctrl_tx.try_send(CoreMsg::Cancel { id }).is_err() {
         conn.closed.cancel();
       }
       ApiError::new(code, message)
@@ -1779,7 +1802,7 @@ impl Hub {
       _ = cancel.cancelled() => {
         if let Some(grace) = cancel_grace {
           // 数据操作先等 agent 收尾。停服已成功时仍需返回原容器列表。
-          if conn.tx.try_send(CoreMsg::Cancel { id }).is_err() {
+          if conn.ctrl_tx.try_send(CoreMsg::Cancel { id }).is_err() {
             conn.closed.cancel();
           }
           tokio::select! {
@@ -1979,6 +2002,7 @@ async fn handle_socket(
     extra_logs_v1,
     files_upload_v2,
     host_ops_v1,
+    service_sessions,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2139,14 +2163,16 @@ async fn handle_socket(
       (None, None, None)
     };
 
-  let (tx, mut rx) = mpsc::channel(4096);
+  let (ctrl_tx, mut ctrl_rx) = mpsc::channel(1024);
+  let (input_tx, mut input_rx) = mpsc::channel(1024);
   let conn = Conn {
     conn_id: state.hub.next_conn.fetch_add(1, Ordering::Relaxed),
     public_key,
     core_probe: core_probe && !upgrade_only,
     key_rotation,
     authenticated_core,
-    tx,
+    ctrl_tx,
+    input_tx,
     pending: Default::default(),
     closed: CancellationToken::new(),
     rtt_ms: Arc::new(AtomicU64::new(u64::MAX)),
@@ -2179,6 +2205,7 @@ async fn handle_socket(
     extra_logs_v1,
     files_upload_v2,
     host_ops_v1,
+    service_sessions,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2295,7 +2322,7 @@ async fn handle_socket(
     tokio::select! {
       biased;
       _ = conn.closed.cancelled() => break Ok(()),
-      out = rx.recv() => {
+      out = ctrl_rx.recv() => {
         let Some(out) = out else { break Ok(()) };
         match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.send(wire.encode(&out)?)).await {
           Ok(Ok(())) => {}
@@ -2369,6 +2396,14 @@ async fn handle_socket(
           }
           Ok(AgentMsg::Hello { .. } | AgentMsg::KeyReady { .. }) => {}
           Err(e) => tracing::debug!("无法解析 {server} 的消息：{:?}", e.classify()),
+        }
+      }
+      out = input_rx.recv() => {
+        let Some(out) = out else { break Ok(()) };
+        match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, sink.send(wire.encode(&out)?)).await {
+          Ok(Ok(())) => {}
+          Ok(Err(e)) => break Err(e.into()),
+          Err(_) => break Err(anyhow::anyhow!("发送 WebSocket 消息超时")),
         }
       }
     }
@@ -2550,7 +2585,10 @@ async fn report_worker(
       if !conn.upgrade_only
         && let Some(bytes) = settings.as_ref().map(|s| s.0)
         && agent_memory != Some(bytes)
-        && conn.tx.try_send(CoreMsg::AgentMemory { bytes }).is_ok()
+        && conn
+          .ctrl_tx
+          .try_send(CoreMsg::AgentMemory { bytes })
+          .is_ok()
       {
         agent_memory = Some(bytes);
       }

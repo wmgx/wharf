@@ -99,6 +99,9 @@ pub struct TerminalInput {
   pub data: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub size: Option<TerminalSize>,
+  /// `Forward` 转发的流控信用额度（补充可发送的块数），旧 agent 自动忽略。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub credit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -229,6 +232,9 @@ pub enum AgentMsg {
     files_upload_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_ops_v1: bool,
+    /// 支持服务容器终端会话列表与手动结束。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    service_sessions: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -698,6 +704,16 @@ pub enum AgentOp {
     session: String,
     to: String,
   },
+  /// 指定服务当前活跃的容器终端会话列表，结果是 `Vec<ServiceSession>`。
+  ServiceSessions {
+    project: String,
+  },
+  /// 结束指定服务的容器终端会话（`container` 为空时结束全部），结果是结束数量 `usize`。
+  ServiceSessionKill {
+    project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
+  },
   /// 在宿主机命名空间里执行一次命令。结果是 [HostExecOutcome]。
   HostExec(HostExecJob),
   ServiceExec(ServiceExecJob),
@@ -1084,6 +1100,9 @@ pub struct ForwardJob {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub service: Option<String>,
   pub port: u16,
+  /// 控制面下发的初始发送窗口（块数）；旧控制面省略时 agent 不限流。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub window: Option<u32>,
 }
 
 /// 宿主机上的一个 tmux 会话。
@@ -1094,6 +1113,21 @@ pub struct HostSession {
   pub attached: u32,
   /// 创建时间，unix 秒。
   pub created: i64,
+}
+
+/// 容器终端会话（`wharf service sessions`）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ServiceSession {
+  pub container: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub service: Option<String>,
+  /// 现在有几个终端连着它。
+  pub attached: u32,
+  /// 创建时间，unix 秒。
+  pub created: i64,
+  /// 无人连接后已闲置多少秒；有人连接时为 null。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

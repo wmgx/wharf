@@ -649,6 +649,15 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/services/{name}/terminal",
       get(crate::terminal::open),
     )
+    .route(
+      "/api/services/{name}/sessions",
+      get(crate::terminal::list_sessions)
+        .delete(crate::terminal::kill_all_sessions),
+    )
+    .route(
+      "/api/services/{name}/sessions/{session}",
+      axum::routing::delete(crate::terminal::kill_session),
+    )
     .route("/api/services/{name}/connect", get(crate::connect::open))
     .route("/api/gateways", get(list_gateways))
     .route("/api/gateways/{name}", get(show_gateway))
@@ -1806,6 +1815,8 @@ async fn project_logs(
   ))
 }
 
+const MAX_LOG_TAIL: u32 = 5000;
+
 /// 取日志并按 `q` 筛选。`op` 由行数和时间范围生成 agent 操作。
 async fn fetch_logs(
   s: &AppState,
@@ -1815,7 +1826,8 @@ async fn fetch_logs(
   op: impl Fn(u32, Option<String>, Option<String>) -> AgentOp,
 ) -> Result<Value, ApiError> {
   let (since, until) = q.window()?;
-  let search = q.search(q.tail.max(1) as usize, until.as_deref())?;
+  let tail = q.tail.clamp(1, MAX_LOG_TAIL);
+  let search = q.search(tail as usize, until.as_deref())?;
   let files_conn = until
     .as_ref()
     .map(|_| s.hub.files_v2_conn_id(server, "按 --until 查日志"))
@@ -1825,8 +1837,11 @@ async fn fetch_logs(
   {
     return Err(crate::hub::offline(server));
   }
-  let op =
-    op(if q.filtering() { 5000 } else { q.tail }, since, until);
+  let op = op(
+    if q.filtering() { MAX_LOG_TAIL } else { tail },
+    since,
+    until,
+  );
   let cancel = tokio_util::sync::CancellationToken::new();
   let logs: String = s
     .hub
@@ -1887,8 +1902,7 @@ async fn agent_logs(
   ))
 }
 
-/// `GET /api/core/logs`：控制面自己的日志。控制面按自己的容器 id 挨台问，
-/// 和它在同一台机器上的 agent 能读到。
+/// `GET /api/core/logs`：控制面自己的日志。优先查已知控制面所在机，其余在线机器兜底，单机出错不打断。
 async fn core_logs(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -1904,15 +1918,37 @@ async fn core_logs(
       ApiError::invalid("控制面不在容器里运行，看不了它的日志")
         .with_hint("在控制面所在的机器上直接看进程的输出")
     })?;
+  Ok(Json(core_logs_for_id(&s, &id, &q).await?))
+}
+
+async fn core_logs_for_id(
+  s: &AppState,
+  id: &str,
+  q: &LogsQuery,
+) -> Result<Value, ApiError> {
   let snap = snapshot::load(&s.db).await?;
+  let preferred = crate::core_node::server_of(&snap);
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(ref host) = preferred
+    && snap.world.servers.contains_key(host)
+    && s.hub.is_online(host)
+  {
+    candidates.push(host.clone());
+  }
   for name in snap.world.servers.keys() {
-    if !s.hub.is_online(name) {
-      continue;
+    if preferred.as_deref() != Some(name.as_str())
+      && s.hub.is_online(name)
+    {
+      candidates.push(name.clone());
     }
+  }
+  let mut preferred_err: Option<ApiError> = None;
+  let mut last_err: Option<ApiError> = None;
+  for name in candidates {
     let found =
-      fetch_logs(&s, name, &q, None, |tail, since, until| {
+      fetch_logs(s, &name, q, None, |tail, since, until| {
         AgentOp::ContainerLogs {
-          container: id.clone(),
+          container: id.to_string(),
           tail,
           since,
           until,
@@ -1920,7 +1956,7 @@ async fn core_logs(
       })
       .await;
     match found {
-      Ok(v) => return Ok(Json(v)),
+      Ok(v) => return Ok(v),
       // 不在这台机器上：问下一台。
       Err(e) if matches!(e.code, ErrorCode::NotFound) => continue,
       Err(e)
@@ -1931,9 +1967,9 @@ async fn core_logs(
         let present = s
           .hub
           .call::<String>(
-            name,
+            &name,
             AgentOp::ContainerLogs {
-              container: id.clone(),
+              container: id.to_string(),
               tail: 0,
               since: None,
               until: None,
@@ -1943,23 +1979,45 @@ async fn core_logs(
             &tokio_util::sync::CancellationToken::new(),
           )
           .await;
-        if present
-          .is_err_and(|probe| probe.code == ErrorCode::NotFound)
-        {
-          continue;
+        match present {
+          Ok(_) => return Err(e),
+          Err(probe) if probe.code == ErrorCode::NotFound => continue,
+          Err(probe) => {
+            tracing::warn!(
+              "探测服务器 {name} 控制面容器失败：{}",
+              probe.message
+            );
+            if preferred.as_deref() == Some(name.as_str()) {
+              preferred_err = Some(e);
+            } else {
+              last_err = Some(probe);
+            }
+          }
         }
-        return Err(e.into());
       }
-      Err(e) => return Err(e.into()),
+      Err(e) if e.code == ErrorCode::InvalidInput => return Err(e),
+      Err(e) => {
+        tracing::warn!(
+          "查询服务器 {name} 上的控制面日志失败：{}",
+          e.message
+        );
+        if preferred.as_deref() == Some(name.as_str()) {
+          preferred_err = Some(e);
+        } else {
+          last_err = Some(e);
+        }
+      }
     }
+  }
+  if let Some(err) = preferred_err.or(last_err) {
+    return Err(err);
   }
   Err(
     ApiError::new(
       ErrorCode::AgentFailed,
       "找不到和控制面在同一台机器上、在线的 agent",
     )
-    .with_hint("控制面所在机器的 agent 要在线，并且是最新版本：wharf server upgrade --all")
-    .into(),
+    .with_hint("控制面所在机器的 agent 要在线，并且是最新版本：wharf server upgrade --all"),
   )
 }
 
@@ -4432,4 +4490,63 @@ async fn unused_secrets_skip_basic_auth_and_require_global_scope() {
   .await
   .unwrap_err();
   assert_eq!(error.0.code, ErrorCode::Forbidden);
+}
+
+#[tokio::test]
+async fn core_logs_prioritizes_core_server_and_skips_other_server_errors()
+ {
+  let s = crate::rules::tests::test_state();
+  s.db
+    .call(|c| {
+      for name in ["a-bad", "z-core"] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: name.into(),
+            spec: json!({}),
+            meta: json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let seen_tail = Arc::new(std::sync::atomic::AtomicU32::new(0));
+  let tail_cap = seen_tail.clone();
+  // 字母序排在前面的无关服务器返回超时错误，不应中断后续查询。
+  s.hub.mock_agent("a-bad", false, |_| {
+    Err(ApiError::new(ErrorCode::Timeout, "模拟无关服务器超时"))
+  });
+  s.hub.mock_agent("z-core", false, move |op| match op {
+    AgentOp::ContainerLogs { tail, .. } => {
+      tail_cap.store(tail, std::sync::atomic::Ordering::SeqCst);
+      Ok(json!("core-ok\n"))
+    }
+    other => panic!("意外操作：{other:?}"),
+  });
+  let q: LogsQuery =
+    serde_json::from_value(json!({ "tail": 999999 })).unwrap();
+  let v = core_logs_for_id(&s, "0123456789ab", &q).await.unwrap();
+  assert_eq!(v["server"], "z-core");
+  assert_eq!(v["logs"], "core-ok\n");
+  assert_eq!(
+    seen_tail.load(std::sync::atomic::Ordering::SeqCst),
+    MAX_LOG_TAIL
+  );
+
+  // 配置 core.server 后应优先查目标机器，不再先访问排在前面的无关服务器。
+  s.db
+    .call(|c| {
+      db::set_setting(c, crate::core_node::SERVER_KEY, Some("z-core"))
+    })
+    .await
+    .unwrap();
+  s.hub.mock_agent("a-bad", false, |_| {
+    panic!("配置 core.server 后不应先查无关服务器")
+  });
+  let v = core_logs_for_id(&s, "0123456789ab", &q).await.unwrap();
+  assert_eq!(v["server"], "z-core");
+  assert_eq!(v["logs"], "core-ok\n");
 }

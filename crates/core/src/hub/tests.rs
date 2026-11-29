@@ -59,6 +59,7 @@ fn old_hello_has_no_host_shell_capability() {
     extra_logs_v1,
     files_upload_v2,
     host_ops_v1,
+    service_sessions,
     gateway_probe,
     frpc_reload,
     ..
@@ -100,6 +101,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!extra_logs_v1);
   assert!(!files_upload_v2);
   assert!(!host_ops_v1);
+  assert!(!service_sessions);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -192,6 +194,7 @@ fn old_core_ignores_new_hello_capability() {
     extra_logs_v1: false,
     files_upload_v2: false,
     host_ops_v1: false,
+    service_sessions: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -302,6 +305,11 @@ impl Hub {
 
   pub(crate) fn enable_mock_host_ops_v1(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().host_ops_v1 = true;
+  }
+
+  pub(crate) fn enable_mock_service_sessions(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().service_sessions =
+      true;
   }
 
   pub(crate) fn enable_mock_exec_v2(&self, server: &str) {
@@ -457,7 +465,8 @@ impl Hub {
     + Send
     + 'static,
   ) {
-    let (tx, mut rx) = mpsc::channel(16);
+    let (ctrl_tx, mut rx) = mpsc::channel(16);
+    let (input_tx, mut input_rx) = mpsc::channel(16);
     let pending =
       Arc::new(Mutex::new(HashMap::<u64, Pending>::new()));
     let closed = CancellationToken::new();
@@ -473,7 +482,8 @@ impl Hub {
         core_probe,
         key_rotation,
         authenticated_core: None,
-        tx,
+        ctrl_tx,
+        input_tx,
         pending: pending.clone(),
         closed: closed.clone(),
         rtt_ms: Default::default(),
@@ -525,14 +535,22 @@ impl Hub {
         extra_logs_v1: false,
         files_upload_v2: false,
         host_ops_v1: false,
+        service_sessions: false,
         upgrade_only: false,
       },
     );
     tokio::spawn(async move {
+      let mut input_open = true;
       loop {
         let msg = tokio::select! {
           () = closed.cancelled() => break,
           msg = rx.recv() => msg,
+          msg = input_rx.recv(), if input_open => {
+            if msg.is_none() {
+              input_open = false;
+            }
+            continue;
+          }
         };
         let Some(msg) = msg else {
           break;
@@ -556,7 +574,7 @@ impl Hub {
     server: &str,
   ) -> mpsc::Receiver<CoreMsg> {
     let (tx, rx) = mpsc::channel(16);
-    lock(&self.conns).get_mut(server).unwrap().tx = tx;
+    lock(&self.conns).get_mut(server).unwrap().ctrl_tx = tx;
     rx
   }
 }
@@ -566,7 +584,7 @@ async fn dispatched_cleanup_releases_apply_lock_and_sends_cancel() {
   let state = crate::rules::tests::test_state();
   state.hub.mock_safe_delete_agent("s1", |_| unreachable!());
   let (tx, mut rx) = mpsc::channel(4);
-  lock(&state.hub.conns).get_mut("s1").unwrap().tx = tx;
+  lock(&state.hub.conns).get_mut("s1").unwrap().ctrl_tx = tx;
   let guard = state
     .locks
     .acquire(
@@ -644,14 +662,16 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     })
     .await
     .unwrap();
-  let (tx, mut rx) = mpsc::channel(1);
+  let (ctrl_tx, mut rx) = mpsc::channel(1);
+  let (input_tx, _input_rx) = mpsc::channel(1);
   let conn = Conn {
     conn_id: 1,
     public_key: String::new(),
     core_probe: false,
     key_rotation: false,
     authenticated_core: None,
-    tx,
+    ctrl_tx,
+    input_tx,
     pending: Default::default(),
     closed: CancellationToken::new(),
     rtt_ms: Arc::new(AtomicU64::new(u64::MAX)),
@@ -703,6 +723,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     extra_logs_v1: false,
     files_upload_v2: false,
     host_ops_v1: false,
+    service_sessions: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -739,14 +760,16 @@ fn probe_connection(
   id: u64,
   key: &str,
 ) -> (Conn, mpsc::Receiver<CoreMsg>) {
-  let (tx, rx) = mpsc::channel(8);
+  let (ctrl_tx, rx) = mpsc::channel(8);
+  let (input_tx, _input_rx) = mpsc::channel(8);
   let conn = Conn {
     conn_id: id,
     public_key: key.into(),
     core_probe: true,
     key_rotation: false,
     authenticated_core: None,
-    tx,
+    ctrl_tx,
+    input_tx,
     pending: Default::default(),
     closed: CancellationToken::new(),
     rtt_ms: Arc::new(AtomicU64::new(u64::MAX)),
@@ -798,6 +821,7 @@ fn probe_connection(
     extra_logs_v1: false,
     files_upload_v2: false,
     host_ops_v1: false,
+    service_sessions: false,
     upgrade_only: false,
   };
   (conn, rx)
@@ -1438,4 +1462,28 @@ async fn old_agent_blocks_build_v3_features_and_allows_legacy() {
     assert_eq!(err.code, ErrorCode::AgentFailed);
     assert_eq!(err.suggest, ["wharf server upgrade s1"]);
   }
+}
+
+#[tokio::test]
+async fn full_input_queue_does_not_disconnect_agent_or_block_control()
+{
+  let hub = Hub::default();
+  let (mut conn, mut ctrl_rx) = probe_connection(1, "pk");
+  let (input_tx, _input_rx) = mpsc::channel(1);
+  conn.input_tx = input_tx;
+  hub.register("s1", conn.clone());
+
+  // 填满输入通道：第二条 input 超时失败，但不能断开整台 agent。
+  assert!(hub.input("s1", 1, TerminalInput::default()).await);
+  assert!(!hub.input("s1", 1, TerminalInput::default()).await);
+  assert!(!conn.closed.is_cancelled());
+  assert!(hub.is_online("s1"));
+
+  // 控制通道完全不受输入通道积压影响。
+  hub.log_watches("s1", vec![]);
+  assert!(matches!(
+    ctrl_rx.try_recv(),
+    Ok(CoreMsg::LogWatches { .. })
+  ));
+  assert!(!conn.closed.is_cancelled());
 }

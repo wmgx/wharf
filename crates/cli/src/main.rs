@@ -1421,6 +1421,13 @@ pub enum ServiceCmd {
     /// 数据目录下的相对路径。
     path: String,
   },
+  /// 查看或结束服务容器的终端会话（`--end` 结束全部，`--end <容器或组件>` 结束单个）。
+  Sessions {
+    name: String,
+    /// 结束容器终端会话；不填目标时结束该服务全部活跃会话。需要 exec 权限。
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    end: Option<String>,
+  },
   /// 部署历史。
   History {
     name: String,
