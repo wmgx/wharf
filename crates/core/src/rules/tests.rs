@@ -1743,7 +1743,7 @@ async fn alert_history_api_filters_in_sql_before_limit_and_enforces_token_scope(
 
   let admin = crate::auth::Auth {
     name: "admin".into(),
-    perms: BTreeSet::from([Perm::Admin]),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
     expires_at: None,
     allowed_from: Vec::new(),
     services: None,
@@ -1820,7 +1820,7 @@ async fn metric_replay_converts_svc_mem_bytes_to_mib_warns_compaction_and_has_no
   let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
   let auth = crate::auth::Auth {
     name: "admin".into(),
-    perms: BTreeSet::from([Perm::Admin]),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
     expires_at: None,
     allowed_from: Vec::new(),
     services: None,
@@ -1887,7 +1887,7 @@ async fn non_replayable_rule_returns_reason_and_evaluates_assume_firing_suppress
   let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
   let auth = crate::auth::Auth {
     name: "admin".into(),
-    perms: BTreeSet::from([Perm::Admin]),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
     expires_at: None,
     allowed_from: Vec::new(),
     services: None,
