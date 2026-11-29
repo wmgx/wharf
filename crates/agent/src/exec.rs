@@ -241,7 +241,8 @@ impl Cmd {
     if ctx.cancel.is_cancelled() {
       return false;
     }
-    let Ok(mut child) = self.command().spawn() else {
+    let mut command = self.command();
+    let Ok(mut child) = spawn_retry(&mut command).await else {
       return false;
     };
     let pid = child.id();
@@ -274,8 +275,9 @@ impl Cmd {
     ctx: &Ctx,
     limit: u64,
   ) -> Option<Vec<u8>> {
-    let mut child =
-      self.command().stderr(Stdio::null()).spawn().ok()?;
+    let mut command = self.command();
+    command.stderr(Stdio::null());
+    let mut child = spawn_retry(&mut command).await.ok()?;
     let pid = child.id();
     let mut stdout = child.stdout.take()?.take(limit + 1);
     let mut bytes = Vec::new();
@@ -307,9 +309,9 @@ impl Cmd {
     if ctx.cancel.is_cancelled() {
       return Err(cancelled(&what));
     }
-    let mut child = self
-      .command()
-      .spawn()
+    let mut command = self.command();
+    let mut child = spawn_retry(&mut command)
+      .await
       .map_err(|_| ApiError::internal("无法启动读取操作"))?;
     let pid = child.id();
     let stderr = child.stderr.take();
@@ -355,7 +357,7 @@ impl Cmd {
     if self.input.is_some() {
       command.stdin(Stdio::piped());
     }
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = spawn_retry(&mut command).await.map_err(|e| {
       ApiError::new(
         ErrorCode::AgentFailed,
         format!("无法执行 {}：{e}", self.program),
@@ -498,6 +500,28 @@ impl Cmd {
       stderr: stderr_text,
     })
   }
+}
+
+/// Linux 多线程并发写临时可执行脚本并 fork+exec 时，
+/// 其他线程的子进程在 exec 前短暂持有继承的写句柄会触发 ETXTBSY，短退避重试即可消除。
+async fn spawn_retry(
+  command: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
+  for attempt in 0..10u32 {
+    match command.spawn() {
+      Ok(child) => return Ok(child),
+      Err(e)
+        if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 9 =>
+      {
+        tokio::time::sleep(Duration::from_millis(
+          5u64 << attempt.min(6),
+        ))
+        .await;
+      }
+      Err(e) => return Err(e),
+    }
+  }
+  unreachable!()
 }
 
 async fn wait_for_stall(
@@ -867,6 +891,33 @@ mod tests {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     assert!(!alive, "grandchild {pid} still alive");
+  }
+
+  #[tokio::test]
+  async fn cmd_retries_when_executable_is_temporarily_busy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("busy.sh");
+    std::fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(
+      &bin,
+      std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    // 持有写句柄一小段时间，在 Linux 上触发 ETXTBSY，验证退避重试后正常执行。
+    let writer =
+      std::fs::OpenOptions::new().append(true).open(&bin).unwrap();
+    let releaser = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      drop(writer);
+    });
+    let bin_path = bin.display().to_string();
+    let out =
+      Cmd::new(&bin_path).run(&Ctx::detached()).await.unwrap();
+    releaser.await.unwrap();
+    assert_eq!(out.code, Some(0));
+    assert_eq!(out.stdout.trim(), "ok");
   }
 }
 

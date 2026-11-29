@@ -14,13 +14,13 @@ pub(super) fn check_project(project: &str) -> Result<(), ApiError> {
   )
 }
 
-/// 只允许读 Wharf 自己的容器：agent 本身，或者控制面按容器 id 指定的它自己。
+/// 只允许读 Wharf 自己的容器：agent 本身（空串或 wharf-agent，由 agent 自解析容器 ID），或者控制面按容器 id 指定的它自己。
 pub(super) fn check_own_container(
   container: &str,
 ) -> Result<(), ApiError> {
   let hex_id = (12..=64).contains(&container.len())
     && container.bytes().all(|b| b.is_ascii_hexdigit());
-  if container == "wharf-agent" || hex_id {
+  if container.is_empty() || container == "wharf-agent" || hex_id {
     return Ok(());
   }
   Err(ApiError::invalid(format!(
@@ -104,5 +104,13 @@ mod tests {
     assert!(data_dir_relative("/etc/x").is_err());
     assert!(data_dir_relative("/srv/../etc").is_err());
     assert!(data_dir_relative("srv/a").is_err());
+  }
+
+  #[test]
+  fn agent_container_logs_resolves_self_or_falls_back() {
+    assert!(check_own_container("").is_ok());
+    assert!(check_own_container("wharf-agent").is_ok());
+    assert!(check_own_container("0123456789abcdef").is_ok());
+    assert!(check_own_container("random-app").is_err());
   }
 }

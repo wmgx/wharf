@@ -241,6 +241,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--dry-run": {"effect": "read", "perms": ["admin"], "returns": "webhook_test"}
         });
       }
+      "service sessions" => {
+        entry["flag_variants"] = json!({
+          "--end": {"effect": "direct", "perms": ["exec"]}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -486,6 +491,7 @@ fn effect(
       | "server usage"
       | "server traffic"
       | "server sessions"
+      | "service sessions"
       | "server host"
       | "server disk"
       | "server host-units"
@@ -555,6 +561,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files rm" => "file_rm",
     "service files mv" => "file_mv",
     "service files mkdir" => "file_mkdir",
+    "service sessions" => "service_session",
     "wait server" | "wait dns" | "wait cert" => "wait",
     "status" => "status",
     "brief" => "brief",

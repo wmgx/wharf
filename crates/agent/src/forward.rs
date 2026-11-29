@@ -34,6 +34,9 @@ pub async fn run(
   mut input: mpsc::Receiver<TerminalInput>,
   out: &DataSender,
 ) -> Result<Value, ApiError> {
+  if job.port == 0 {
+    return Err(ApiError::invalid("转发端口不能为 0"));
+  }
   let addr = target(docker, job, ctx).await?;
   let stream = tokio::select! {
     r = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)) => match r {
@@ -50,12 +53,18 @@ pub async fn run(
   let mut buf = vec![0u8; CHUNK];
   let mut total: u64 = 0;
   let mut input_open = true;
+  let mut write_closed = false;
+  let mut credit = job.window.map(|w| w.max(1));
   loop {
+    let can_read = credit.is_none_or(|c| c > 0);
     tokio::select! {
-      n = rd.read(&mut buf) => {
+      n = rd.read(&mut buf), if can_read => {
         let n = n.map_err(io)?;
         if n == 0 {
           break;
+        }
+        if let Some(c) = credit.as_mut() {
+          *c = c.saturating_sub(1);
         }
         total += n as u64;
         let line = STANDARD.encode(&buf[..n]);
@@ -63,15 +72,23 @@ pub async fn run(
       }
       msg = input.recv(), if input_open => match msg {
         Some(m) => {
+          if let Some(add) = m.credit
+            && let Some(c) = credit.as_mut()
+          {
+            *c = c.saturating_add(add);
+          }
+          if write_closed {
+            continue;
+          }
           let Some(data) = m.data.and_then(|d| STANDARD.decode(d).ok()) else { continue };
-          // 空数据表示对端不再发送：半关闭写方向，继续收目标的回应。
+          // 空数据表示对端不再发送：半关闭写方向，但保持 input_open 以便继续接收流控 credit。
           if data.is_empty() {
             tokio::select! {
               _ = ctx.cancel.cancelled() => return Err(cancelled()),
               r = tokio::time::timeout(SHUTDOWN_TIMEOUT, wr.shutdown()) =>
                 r.map_err(|_| ApiError::new(ErrorCode::Timeout, "关闭目标端口写入超时"))?.map_err(io)?,
             }
-            input_open = false;
+            write_closed = true;
             continue;
           }
           total += data.len() as u64;
@@ -229,5 +246,124 @@ mod tests {
     .unwrap()
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
+  }
+
+  #[tokio::test]
+  async fn forward_respects_window_credit_and_rejects_port_zero() {
+    let (_dir, docker) = crate::docker::fake_docker("exit 1");
+    let (mut outbound, _ctrl, _logs, mux) =
+      crate::outbound::Outbound::new();
+    let out = mux.register(1, 8);
+    let (_in_tx, in_rx) = mpsc::channel(8);
+    let err = run(
+      &docker,
+      &ForwardJob {
+        project: None,
+        service: None,
+        port: 0,
+        window: Some(1),
+      },
+      &Ctx::detached(),
+      in_rx,
+      &out,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+
+    // 验证信用窗口：window=1 时发完第一块就暂停读目标，收到 credit=2 后发完剩余并正常结束。
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let payload = vec![b'x'; CHUNK + 128];
+    let server = tokio::spawn({
+      let payload = payload.clone();
+      async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(&payload).await.unwrap();
+        s.shutdown().await.unwrap();
+      }
+    });
+    let (in_tx, in_rx) = mpsc::channel(8);
+    let out2 = mux.register(2, 8);
+    let task = tokio::spawn({
+      let docker = docker.clone();
+      async move {
+        run(
+          &docker,
+          &ForwardJob {
+            project: None,
+            service: None,
+            port,
+            window: Some(1),
+          },
+          &Ctx::detached(),
+          in_rx,
+          &out2,
+        )
+        .await
+      }
+    });
+
+    // 首帧为空进度（ready），第二帧为第一个 CHUNK
+    let mut got = Vec::new();
+    let mut ready_seen = false;
+    while got.is_empty() {
+      let msg =
+        tokio::time::timeout(Duration::from_secs(2), outbound.recv())
+          .await
+          .unwrap()
+          .unwrap();
+      if let wharf_api_types::agent::AgentMsg::Progress {
+        line, ..
+      } = msg
+      {
+        if line.is_empty() {
+          ready_seen = true;
+        } else {
+          got.extend_from_slice(&STANDARD.decode(line).unwrap());
+        }
+      }
+    }
+    assert!(ready_seen);
+    assert!(got.len() <= CHUNK);
+    // 窗口已耗尽：短时间内不应继续收到第二块
+    assert!(
+      tokio::time::timeout(
+        Duration::from_millis(120),
+        outbound.recv()
+      )
+      .await
+      .is_err()
+    );
+    // 补充 credit 后应把剩余数据发完并结束
+    in_tx
+      .send(TerminalInput {
+        data: None,
+        size: None,
+        credit: Some(4),
+      })
+      .await
+      .unwrap();
+    while got.len() < payload.len() {
+      let msg =
+        tokio::time::timeout(Duration::from_secs(2), outbound.recv())
+          .await
+          .unwrap()
+          .unwrap();
+      if let wharf_api_types::agent::AgentMsg::Progress {
+        line, ..
+      } = msg
+        && !line.is_empty()
+      {
+        got.extend_from_slice(&STANDARD.decode(line).unwrap());
+      }
+    }
+    assert_eq!(got, payload);
+    assert_eq!(
+      task.await.unwrap().unwrap().as_u64(),
+      Some(payload.len() as u64)
+    );
+    server.await.unwrap();
   }
 }

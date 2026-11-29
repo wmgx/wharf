@@ -3598,6 +3598,45 @@ async fn service(
     ServiceCmd::Upload { name, local, path } => {
       crate::files::upload(c, &name, &local, &path, j).await
     }
+    ServiceCmd::Sessions { name, end } => {
+      let encoded = seg(&name);
+      if let Some(target) = end {
+        let path = if target.is_empty() {
+          format!("/api/services/{encoded}/sessions")
+        } else {
+          format!("/api/services/{encoded}/sessions/{}", seg(&target))
+        };
+        let value: Value = c.delete(&path).await?;
+        let killed = value["killed"].as_u64().unwrap_or(0);
+        out(j, &value, |_| {
+          if target.is_empty() {
+            println!("已结束服务 {name} 的 {killed} 个终端会话");
+          } else {
+            println!(
+              "已结束服务 {name} 的终端会话 {target}（{killed} 个）"
+            );
+          }
+        });
+      } else {
+        let rows: Vec<wharf_api_types::agent::ServiceSession> =
+          c.get(&format!("/api/services/{encoded}/sessions")).await?;
+        out(j, &rows, |rows| {
+          if rows.is_empty() {
+            println!("服务 {name} 当前没有活跃的容器终端会话");
+            return;
+          }
+          for row in rows {
+            let comp = row.service.as_deref().unwrap_or("-");
+            let state = match row.idle_secs {
+              Some(secs) => format!("无人连接，已闲置 {secs}s"),
+              None => format!("{} 个终端连接中", row.attached),
+            };
+            println!("{}  ({comp})  {state}", row.container);
+          }
+        });
+      }
+      Ok(())
+    }
     ServiceCmd::Repair {
       name,
       status,

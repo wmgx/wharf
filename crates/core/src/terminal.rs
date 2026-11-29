@@ -13,7 +13,7 @@ use std::{
 };
 
 use axum::{
-  Extension,
+  Extension, Json,
   extract::{
     Path, Query, State, WebSocketUpgrade,
     ws::{Message, WebSocket},
@@ -22,16 +22,19 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{AgentOp, TerminalInput, TerminalJob, TerminalSize},
+  agent::{
+    AgentOp, ServiceSession, TerminalInput, TerminalJob, TerminalSize,
+  },
   view::Perm,
 };
 
 use crate::{
-  api::{AppError, service_not_found},
+  api::{ApiResult, AppError, service_not_found},
   auth::Auth,
   hub::ProgressFn,
   shell::{End, finish, start},
@@ -117,6 +120,120 @@ pub async fn open(
     session(s, server, Target::Service(job), socket, Some(audit_id))
       .await;
   }))
+}
+
+const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `GET /api/services/{name}/sessions`：查看该服务在 agent 上存活的容器终端会话。
+pub async fn list_sessions(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+) -> ApiResult<Vec<ServiceSession>> {
+  auth.require(Perm::Read)?;
+  crate::token_scope::require_service(&auth, &name)?;
+  let snap = snapshot::load(&s.db).await?;
+  let server = snapshot::service_runtime_server(&snap, &name)
+    .ok_or_else(|| service_not_found(&name))?;
+  if !s.hub.is_online(server) {
+    return Err(crate::hub::offline(server).into());
+  }
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let rows: Vec<ServiceSession> = s
+    .hub
+    .call(
+      server,
+      AgentOp::ServiceSessions { project: name },
+      SESSION_OP_TIMEOUT,
+      None,
+      &cancel,
+    )
+    .await?;
+  Ok(Json(rows))
+}
+
+/// `DELETE /api/services/{name}/sessions`：结束该服务的全部容器终端会话。
+pub async fn kill_all_sessions(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
+  Path(name): Path<String>,
+) -> ApiResult<Value> {
+  do_kill_sessions(s, auth, write, name, None).await
+}
+
+/// `DELETE /api/services/{name}/sessions/{session}`：结束指定容器/组件的终端会话。
+pub async fn kill_session(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
+  Path((name, session)): Path<(String, String)>,
+) -> ApiResult<Value> {
+  do_kill_sessions(s, auth, write, name, Some(session)).await
+}
+
+async fn do_kill_sessions(
+  s: Arc<AppState>,
+  auth: Auth,
+  write: crate::core_move::WriteAdmitted,
+  name: String,
+  target: Option<String>,
+) -> ApiResult<Value> {
+  auth.require(Perm::Exec)?;
+  crate::token_scope::require_service(&auth, &name)?;
+  let snap = snapshot::load(&s.db).await?;
+  let server = snapshot::service_runtime_server(&snap, &name)
+    .ok_or_else(|| service_not_found(&name))?
+    .to_string();
+  if !s.hub.is_online(&server) {
+    return Err(crate::hub::offline(&server).into());
+  }
+  let label = match target.as_deref() {
+    Some(t) => format!("{name}/{t}"),
+    None => name.clone(),
+  };
+  let audit = start(
+    &s.db,
+    &auth.name,
+    &server,
+    "service_terminal.kill",
+    Some(&label),
+  )
+  .await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let result: Result<usize, ApiError> = tokio::spawn(async move {
+    let _write = write;
+    let result: Result<usize, ApiError> = s
+      .hub
+      .call(
+        &server,
+        AgentOp::ServiceSessionKill {
+          project: name,
+          container: target,
+        },
+        SESSION_OP_TIMEOUT,
+        None,
+        &cancel,
+      )
+      .await;
+    let end = match &result {
+      Ok(_) => End {
+        exit_code: Some(0),
+        duration_ms: None,
+        output_bytes: None,
+        error: None,
+      },
+      Err(e) => End::error(e),
+    };
+    finish(&s.db, audit, end).await;
+    result
+  })
+  .await
+  .map_err(|e| ApiError::internal(e.to_string()))?;
+  let killed = result?;
+  Ok(Json(json!({ "killed": killed })))
 }
 
 /// `GET /api/servers/{name}/terminal`（WebSocket）
@@ -254,6 +371,7 @@ async fn session(
           if !state.hub.input(&server, id, TerminalInput {
             data: m.data.map(|d| STANDARD.encode(d)),
             size,
+            credit: None,
           }).await {
             break None;
           }
@@ -389,6 +507,96 @@ mod tests {
     assert_eq!(
       row,
       ("service_terminal".into(), Some("app/web".into()), Some(0))
+    );
+  }
+
+  #[tokio::test]
+  async fn service_sessions_api_checks_capability_and_audits_kill() {
+    let state = crate::migrate::tests::seed_service(false).await;
+    state.hub.mock_agent("s2", false, |op| match op {
+      AgentOp::ServiceSessions { project } => {
+        assert_eq!(project, "notes");
+        Ok(json!([{
+          "container": "notes-web-1",
+          "service": "web",
+          "attached": 1,
+          "created": 1700000000,
+          "idle_secs": null
+        }]))
+      }
+      AgentOp::ServiceSessionKill { project, container } => {
+        assert_eq!(project, "notes");
+        assert_eq!(container.as_deref(), Some("web"));
+        Ok(json!(1))
+      }
+      other => panic!("意外操作：{other:?}"),
+    });
+    let auth = || Auth {
+      name: "fixture".into(),
+      perms: [Perm::Read, Perm::Exec].into_iter().collect(),
+      services: Some(["notes".into()].into()),
+      allowed_from: vec![],
+      expires_at: None,
+      human: false,
+    };
+
+    // 旧 agent 缺少 service_sessions 能力位：返回 Conflict 提示升级。
+    let err = list_sessions(
+      State(state.clone()),
+      auth(),
+      Path("notes".into()),
+    )
+    .await
+    .err()
+    .unwrap()
+    .0;
+    assert_eq!(err.code, ErrorCode::Conflict);
+
+    // 启用能力位后：列表与结束均成功且写入 shell_log 审计。
+    state.hub.enable_mock_service_sessions("s2");
+    let Json(rows) = list_sessions(
+      State(state.clone()),
+      auth(),
+      Path("notes".into()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].container, "notes-web-1");
+
+    let write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
+    let Json(killed) = kill_session(
+      State(state.clone()),
+      auth(),
+      Extension(write),
+      Path(("notes".into(), "web".into())),
+    )
+    .await
+    .map_err(|e| e.0)
+    .unwrap();
+    assert_eq!(killed["killed"], 1);
+
+    let row: (String, Option<String>, Option<i32>) = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT kind, command, exit_code FROM shell_log WHERE server = 's2'",
+          [],
+          |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(crate::db::sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(
+      row,
+      (
+        "service_terminal.kill".into(),
+        Some("notes/web".into()),
+        Some(0)
+      )
     );
   }
 }

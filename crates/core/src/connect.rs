@@ -3,9 +3,17 @@
 //! 一条 WebSocket 对应一条 TCP 连接，双向都是二进制帧。CLI 发空帧表示自己不再发送（半关闭）。
 //! agent 连上目标前不读 CLI 的数据，连不上时发一条文本帧说明原因再关闭。
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+  collections::{BTreeMap, VecDeque},
+  sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::{Duration, Instant},
+};
 
 use axum::{
+  body::Bytes,
   extract::{
     Path, Query, State, WebSocketUpgrade,
     ws::{Message, WebSocket},
@@ -33,7 +41,14 @@ use crate::{
 
 /// 一条转发连接最长开这么久。
 const SESSION_MAX: Duration = Duration::from_secs(12 * 60 * 60);
-const BACKLOG: usize = 4096;
+/// 降单连接内存占用（96 × ~44 KiB ≈ 4 MiB），配合信用窗口把背压传回 agent。
+const BACKLOG: usize = 96;
+const FLOW_WINDOW: u32 = 64;
+const CREDIT_BATCH: u32 = 16;
+const EARLY_INPUT_CAP: usize = 32;
+const MAX_WS_MESSAGE: usize = 256 * 1024;
+const PING_EVERY: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
@@ -44,23 +59,34 @@ pub struct ConnectQuery {
   component: Option<String>,
 }
 
-/// `GET /api/services/{name}/connect`（WebSocket）
-pub async fn open(
-  State(s): State<Arc<AppState>>,
-  auth: Auth,
-  Path(name): Path<String>,
-  Query(q): Query<ConnectQuery>,
-  ws: WebSocketUpgrade,
-) -> Result<Response, AppError> {
+async fn prepare(
+  s: &AppState,
+  auth: &Auth,
+  name: &str,
+  q: ConnectQuery,
+) -> Result<(String, ForwardJob), AppError> {
   // 能直连服务的任意端口（数据库等），和执行全部操作同一权限。
   auth.require(Perm::Exec)?;
+  crate::token_scope::require_service(auth, name)?;
   let snap = snapshot::load(&s.db).await?;
   let row = snap
     .world
     .services
-    .get(&name)
-    .ok_or_else(|| service_not_found(&name))?;
-  let server = snapshot::service_runtime_server(&snap, &name)
+    .get(name)
+    .ok_or_else(|| service_not_found(name))?;
+  if row.spec.stopped {
+    return Err(
+      ApiError::invalid(format!("服务 {name} 已停止"))
+        .with_hint(format!("先启动：wharf service start {name}"))
+        .into(),
+    );
+  }
+  crate::service_container::validate(
+    row,
+    name,
+    q.component.as_deref(),
+  )?;
+  let server = snapshot::service_runtime_server(&snap, name)
     .unwrap_or(&row.spec.server);
   let empty_ports = BTreeMap::new();
   let (spec, host_ports) = if server == row.spec.server {
@@ -69,16 +95,19 @@ pub async fn open(
     (
       snap
         .applied
-        .get(&name)
+        .get(name)
         .and_then(|a| a.spec.as_ref())
         .unwrap_or(&row.spec),
       &empty_ports,
     )
   };
-  // 迁移中可能仍用旧部署的端口，按实际运行机检查保留端口和网关冲突。
-  if spec
-    .find_port(q.port.as_deref())
-    .is_some_and(|p| p.host.is_some())
+  let job =
+    target(name, spec, host_ports, q.port.as_deref(), q.component)?;
+  // 走宿主机端口映射时，按实际运行机检查保留端口和网关冲突。
+  if job.project.is_none()
+    && spec
+      .find_port(q.port.as_deref())
+      .is_some_and(|p| p.host.is_some())
   {
     let actual;
     let checked = if spec.server == server {
@@ -92,20 +121,33 @@ pub async fn open(
     };
     crate::host_access::validate_service_ports(
       &snap.world,
-      &name,
+      name,
       checked,
     )?;
   }
-  let job =
-    target(&name, spec, host_ports, q.port.as_deref(), q.component)?;
   if !s.hub.is_online(server) {
     return Err(crate::hub::offline(server).into());
   }
-  let server = server.to_string();
-  Ok(ws.on_upgrade(move |socket| session(s, server, job, socket)))
+  Ok((server.to_string(), job))
 }
 
-/// 声明过的端口走宿主机端口（agent 在宿主机网络里），其余数字当作容器端口。
+/// `GET /api/services/{name}/connect`（WebSocket）
+pub async fn open(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+  Query(q): Query<ConnectQuery>,
+  ws: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+  let (server, job) = prepare(&s, &auth, &name, q).await?;
+  Ok(
+    ws.max_message_size(MAX_WS_MESSAGE)
+      .on_upgrade(move |socket| session(s, server, job, socket)),
+  )
+}
+
+/// 声明过的端口在未指定组件时优先走宿主机端口（agent 在宿主机网络里）；
+/// 显式指定 `--component` 或其余数字端口直接连容器网络。
 fn target(
   name: &str,
   spec: &ServiceSpec,
@@ -113,6 +155,9 @@ fn target(
   port: Option<&str>,
   component: Option<String>,
 ) -> Result<ForwardJob, ApiError> {
+  if port == Some("0") {
+    return Err(ApiError::invalid("端口号必须在 1 到 65535 之间"));
+  }
   if let Some(p) = spec.find_port(port) {
     if p.udp {
       let port = &p.name;
@@ -120,26 +165,47 @@ fn target(
         "服务 {name} 的端口 {port} 是 UDP，wharf connect 只转发 TCP"
       )));
     }
-    if let Some(host) = host_ports.get(&p.name).copied().or(p.host) {
+    if component.is_none()
+      && let Some(host) = host_ports
+        .get(&p.name)
+        .copied()
+        .or(p.host)
+        .filter(|&h| h > 0)
+    {
       return Ok(ForwardJob {
         project: None,
         service: None,
         port: host,
+        window: Some(FLOW_WINDOW),
       });
     }
-    if let Some(container) = p.container {
+    if let Some(container) = p.container.filter(|&c| c > 0) {
       return Ok(ForwardJob {
         project: Some(name.to_string()),
         service: component,
         port: container,
+        window: Some(FLOW_WINDOW),
       });
+    }
+    if component.is_some() {
+      return Err(
+        ApiError::invalid(format!(
+          "服务 {name} 的端口 {} 没有容器端口，不能和 --component 一起用",
+          p.name
+        ))
+        .with_hint("改用 --port 指定具体容器端口号"),
+      );
     }
   }
   if let Some(n) = port.and_then(|p| p.parse::<u16>().ok()) {
+    if n == 0 {
+      return Err(ApiError::invalid("端口号必须在 1 到 65535 之间"));
+    }
     return Ok(ForwardJob {
       project: Some(name.to_string()),
       service: component,
       port: n,
+      window: Some(FLOW_WINDOW),
     });
   }
   let names: Vec<&str> =
@@ -163,10 +229,13 @@ async fn session(
 ) {
   let id = state.hub.new_id();
   let cancel = CancellationToken::new();
+  let overflow = Arc::new(AtomicBool::new(false));
   let (out_tx, mut out_rx) = mpsc::channel::<String>(BACKLOG);
   let progress_cancel = cancel.clone();
+  let progress_overflow = overflow.clone();
   let progress: ProgressFn = Arc::new(move |chunk| {
     if out_tx.try_send(chunk).is_err() {
+      progress_overflow.store(true, Ordering::Release);
       progress_cancel.cancel();
     }
   });
@@ -190,8 +259,20 @@ async fn session(
   };
   tokio::pin!(call);
   let mut ready = false;
+  let mut pending_in: VecDeque<Vec<u8>> = VecDeque::new();
   let mut out_open = true;
+  let mut pending_credit: u32 = 0;
+  let mut ping = tokio::time::interval(PING_EVERY);
+  ping
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  ping.tick().await;
+  let mut last_seen = Instant::now();
   let end = loop {
+    let idle_left = IDLE_TIMEOUT.saturating_sub(last_seen.elapsed());
+    if idle_left.is_zero() {
+      break None;
+    }
+    let idle = tokio::time::sleep(idle_left);
     tokio::select! {
       chunk = out_rx.recv(), if out_open => {
         let Some(chunk) = chunk else {
@@ -200,25 +281,71 @@ async fn session(
         };
         if chunk.is_empty() {
           ready = true;
+          while let Some(data) = pending_in.pop_front() {
+            if !state.hub.input(&server, id, TerminalInput {
+              data: Some(STANDARD.encode(&data)),
+              size: None,
+              credit: None,
+            }).await {
+              cancel.cancel();
+              return;
+            }
+          }
           continue;
         }
         let Ok(bytes) = STANDARD.decode(chunk) else { continue };
         if !send(&mut socket, Message::Binary(bytes.into())).await {
           break None;
         }
-      }
-      msg = socket.recv(), if ready => match msg {
-        Some(Ok(Message::Binary(data))) => {
+        pending_credit += 1;
+        if pending_credit >= CREDIT_BATCH {
+          let credit = std::mem::take(&mut pending_credit);
           if !state.hub.input(&server, id, TerminalInput {
-            data: Some(STANDARD.encode(&data)),
+            data: None,
             size: None,
+            credit: Some(credit),
           }).await {
             break None;
           }
         }
+      }
+      msg = socket.recv() => match msg {
+        Some(Ok(Message::Binary(data))) => {
+          last_seen = Instant::now();
+          if ready {
+            if !state.hub.input(&server, id, TerminalInput {
+              data: Some(STANDARD.encode(&data)),
+              size: None,
+              credit: None,
+            }).await {
+              break None;
+            }
+          } else if pending_in.len() >= EARLY_INPUT_CAP {
+            break None;
+          } else {
+            pending_in.push_back(data.to_vec());
+          }
+        }
+        Some(Ok(Message::Ping(p))) => {
+          last_seen = Instant::now();
+          if !send(&mut socket, Message::Pong(p)).await {
+            break None;
+          }
+        }
+        Some(Ok(Message::Pong(_))) => {
+          last_seen = Instant::now();
+        }
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break None,
-        Some(Ok(_)) => {}
+        Some(Ok(_)) => {
+          last_seen = Instant::now();
+        }
       },
+      _ = ping.tick() => {
+        if !send(&mut socket, Message::Ping(Bytes::new())).await {
+          break None;
+        }
+      }
+      _ = idle => break None,
       result = &mut call => break Some(result),
     }
   };
@@ -234,7 +361,15 @@ async fn session(
       return;
     }
   }
-  if let Ok(Err(e)) = result {
+  if overflow.load(Ordering::Acquire) {
+    let _ = send(
+      &mut socket,
+      Message::Text(
+        "转发输出过快（接收端来不及消费），已断开".into(),
+      ),
+    )
+    .await;
+  } else if let Ok(Err(e)) = result {
     let text = match &e.hint {
       Some(h) => format!("{}（{h}）", e.message),
       None => e.message.clone(),
@@ -314,8 +449,48 @@ mod tests {
     let hp = BTreeMap::from([("pg".to_string(), 20001)]);
     let j = target("db", &spec, &hp, None, None).unwrap();
     assert_eq!((j.project, j.port), (None, 20001));
+    assert_eq!(j.window, Some(FLOW_WINDOW));
     let j = target("db", &spec, &hp, Some("6379"), None).unwrap();
     assert_eq!((j.project.as_deref(), j.port), (Some("db"), 6379));
     assert!(target("db", &spec, &hp, Some("x"), None).is_err());
+
+    // 显式指定 component 时不再走 host_ports，保留 component 走容器转发。
+    let j =
+      target("db", &spec, &hp, Some("pg"), Some("worker".into()))
+        .unwrap();
+    assert_eq!(j.project.as_deref(), Some("db"));
+    assert_eq!(j.service.as_deref(), Some("worker"));
+    assert_eq!(j.port, 5432);
+
+    // 拒绝端口 0。
+    assert!(target("db", &spec, &hp, Some("0"), None).is_err());
+  }
+
+  #[tokio::test]
+  async fn open_rejects_stopped_service_before_upgrade() {
+    let state = crate::migrate::tests::seed_service(true).await;
+    state.hub.mock_agent("s2", false, |_| unreachable!());
+    let auth = Auth {
+      name: "fixture".into(),
+      perms: [Perm::Read, Perm::Exec].into_iter().collect(),
+      services: Some(["notes".into()].into()),
+      allowed_from: vec![],
+      expires_at: None,
+      human: false,
+    };
+    let err = prepare(
+      &state,
+      &auth,
+      "notes",
+      ConnectQuery {
+        port: Some("5432".into()),
+        component: None,
+      },
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert_eq!(err.code, wharf_api_types::ErrorCode::InvalidInput);
+    assert!(err.message.contains("已停止"));
   }
 }

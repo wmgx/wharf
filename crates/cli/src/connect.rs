@@ -4,20 +4,28 @@
 //! 先逐个探测直连地址，通了就直连；都不通或端口没发布到宿主机时走中转。
 //! 到期（`--ttl`）或 Ctrl-C 时停止监听并断开所有连接。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::{
   io::{AsyncReadExt, AsyncWriteExt},
   net::{TcpListener, TcpStream},
+  sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::Message;
-use wharf_api_types::{ApiError, view::ServiceView};
+use wharf_api_types::{
+  ApiError,
+  spec::{PortSpec, ServiceSpec},
+  view::ServiceView,
+};
 
 use crate::client::{CliResult, Client, seg};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_EVERY: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CHUNK: usize = 32 * 1024;
 
 #[derive(Serialize)]
@@ -41,32 +49,65 @@ pub struct Args {
   pub relay: bool,
 }
 
+fn validate_connect_target<'a>(
+  service: &str,
+  spec: &'a ServiceSpec,
+  port: Option<&str>,
+  local: Option<u16>,
+) -> Result<Option<&'a PortSpec>, ApiError> {
+  if spec.stopped {
+    return Err(
+      ApiError::invalid(format!("服务 {service} 已停止"))
+        .with_hint(format!("先启动：wharf service start {service}")),
+    );
+  }
+  if local == Some(0) {
+    return Err(ApiError::invalid("本机端口必须在 1 到 65535 之间"));
+  }
+  if port == Some("0") {
+    return Err(ApiError::invalid("端口号必须在 1 到 65535 之间"));
+  }
+  if let Some(p) = spec.find_port(port) {
+    if p.udp {
+      return Err(ApiError::invalid(format!(
+        "服务 {service} 的端口 {} 是 UDP，wharf connect 只转发 TCP",
+        p.name
+      )));
+    }
+    return Ok(Some(p));
+  }
+  if port
+    .and_then(|p| p.parse::<u16>().ok())
+    .is_some_and(|n| n > 0)
+  {
+    return Ok(None);
+  }
+  let names: Vec<&str> =
+    spec.ports.iter().map(|p| p.name.as_str()).collect();
+  let message = match port {
+    Some(p) => format!("服务 {service} 没有端口 {p}"),
+    None if names.is_empty() => {
+      format!("服务 {service} 没有声明端口")
+    }
+    None => {
+      format!("服务 {service} 要指定端口，现有：{}", names.join("、"))
+    }
+  };
+  Err(
+    ApiError::invalid(message)
+      .with_hint("用 --port 指定端口名或容器端口"),
+  )
+}
+
 pub async fn run(c: &Client, a: Args, j: bool) -> CliResult<()> {
   let view: ServiceView =
     c.get(&format!("/api/services/{}", seg(&a.service))).await?;
-  let declared = view.spec.find_port(a.port.as_deref());
-  if declared.is_none()
-    && a
-      .port
-      .as_deref()
-      .and_then(|p| p.parse::<u16>().ok())
-      .is_none()
-  {
-    let names: Vec<&str> =
-      view.spec.ports.iter().map(|p| p.name.as_str()).collect();
-    return Err(
-      ApiError::invalid(match &a.port {
-        Some(p) => format!("服务 {} 没有端口 {p}", a.service),
-        None => format!(
-          "服务 {} 要指定端口，现有：{}",
-          a.service,
-          names.join("、")
-        ),
-      })
-      .with_hint("用 --port 指定端口名或容器端口")
-      .into(),
-    );
-  }
+  let declared = validate_connect_target(
+    &a.service,
+    &view.spec,
+    a.port.as_deref(),
+    a.local,
+  )?;
   let candidates: Vec<String> = match declared {
     Some(p) if a.component.is_none() && !a.relay => view
       .addresses
@@ -144,8 +185,12 @@ pub async fn run(c: &Client, a: Args, j: bool) -> CliResult<()> {
   }
   let serve = async {
     loop {
-      let Ok((sock, _)) = listener.accept().await else {
-        continue;
+      let (sock, _) = match listener.accept().await {
+        Ok(pair) => pair,
+        Err(_) => {
+          tokio::time::sleep(Duration::from_millis(50)).await;
+          continue;
+        }
       };
       let _ = sock.set_nodelay(true);
       let direct = direct.clone();
@@ -179,12 +224,15 @@ pub fn parse_ttl(s: &str) -> Result<Duration, String> {
     s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()),
   );
   let n: u64 = num.parse().map_err(|_| format!("时长写错了：{s}"))?;
-  let secs = match unit {
-    "s" => n,
-    "" | "m" => n * 60,
-    "h" => n * 3600,
-    "d" => n * 86400,
+  let mult: u64 = match unit {
+    "s" => 1,
+    "" | "m" => 60,
+    "h" => 3600,
+    "d" => 86400,
     _ => return Err(format!("时长单位只能是 s、m、h、d：{s}")),
+  };
+  let Some(secs) = n.checked_mul(mult) else {
+    return Err("时长要在 1 秒到 12 小时之间".into());
   };
   if secs == 0 || secs > 12 * 3600 {
     return Err("时长要在 1 秒到 12 小时之间".into());
@@ -226,50 +274,151 @@ async fn pipe_relay(
   sock: TcpStream,
   req: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> Result<(), String> {
-  let (ws, _) = tokio::time::timeout(
+  let (mut ws, _) = tokio::time::timeout(
     Duration::from_secs(15),
     tokio_tungstenite::connect_async(req),
   )
   .await
   .map_err(|_| "连接控制面超时".to_string())?
   .map_err(ws_err)?;
-  let (mut tx, mut rx) = ws.split();
   let (mut rd, mut wr) = sock.into_split();
-  let upload = async {
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-      let n = rd.read(&mut buf).await.map_err(|e| e.to_string())?;
-      // 空帧告诉对端这边不再发送。
-      tx.send(Message::Binary(buf[..n].to_vec().into()))
-        .await
-        .map_err(|e| e.to_string())?;
-      if n == 0 {
-        return Ok::<_, String>(());
-      }
-    }
-  };
-  let download = async {
-    while let Some(msg) = rx.next().await {
-      match msg.map_err(|e| e.to_string())? {
-        Message::Binary(b) => {
-          wr.write_all(&b).await.map_err(|e| e.to_string())?
-        }
-        Message::Text(t) => return Err(t.to_string()),
-        Message::Close(_) => break,
-        _ => {}
-      }
+  let (wr_tx, mut wr_rx) = mpsc::channel::<Vec<u8>>(32);
+  let writer = tokio::spawn(async move {
+    while let Some(chunk) = wr_rx.recv().await {
+      wr.write_all(&chunk).await.map_err(|e| e.to_string())?;
     }
     let _ = wr.shutdown().await;
-    Ok(())
-  };
-  tokio::pin!(download);
-  tokio::select! {
-    r = upload => match r {
-      // 本地发完了，等对端把回应送完。
-      Ok(()) => download.await,
-      Err(e) => Err(e),
-    },
-    r = &mut download => r,
+    Ok::<(), String>(())
+  });
+  let mut buf = vec![0u8; CHUNK];
+  let mut up_open = true;
+  let mut ping = tokio::time::interval(PING_EVERY);
+  ping
+    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  ping.tick().await;
+  let mut last_seen = Instant::now();
+  let mut result = Ok(());
+  // 单循环独占 ws，避免 split() 导致 Pong 饿死。
+  loop {
+    let idle_left = IDLE_TIMEOUT.saturating_sub(last_seen.elapsed());
+    if idle_left.is_zero() {
+      result = Err("转发连接空闲超时".to_string());
+      break;
+    }
+    let idle = tokio::time::sleep(idle_left);
+    tokio::select! {
+      n = rd.read(&mut buf), if up_open => {
+        let n = match n {
+          Ok(n) => n,
+          Err(e) => {
+            result = Err(e.to_string());
+            break;
+          }
+        };
+        // 空帧告诉对端这边不再发送。
+        let send_res = tokio::time::timeout(
+          SOCKET_WRITE_TIMEOUT,
+          ws.send(Message::Binary(buf[..n].to_vec().into())),
+        )
+        .await;
+        match send_res {
+          Ok(Ok(())) => {}
+          Ok(Err(e)) => {
+            result = Err(e.to_string());
+            break;
+          }
+          Err(_) => {
+            result = Err("转发发送超时".to_string());
+            break;
+          }
+        }
+        if n == 0 {
+          up_open = false;
+        }
+      }
+      msg = ws.next() => match msg {
+        Some(Ok(Message::Binary(b))) => {
+          last_seen = Instant::now();
+          match tokio::time::timeout(
+            SOCKET_WRITE_TIMEOUT,
+            wr_tx.send(b.to_vec()),
+          )
+          .await
+          {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+              result = Err("本地连接已关闭".to_string());
+              break;
+            }
+            Err(_) => {
+              result = Err("写入本地连接超时".to_string());
+              break;
+            }
+          }
+        }
+        Some(Ok(Message::Text(t))) => {
+          result = Err(t.to_string());
+          break;
+        }
+        Some(Ok(Message::Ping(p))) => {
+          last_seen = Instant::now();
+          if !matches!(
+            tokio::time::timeout(
+              SOCKET_WRITE_TIMEOUT,
+              ws.send(Message::Pong(p)),
+            )
+            .await,
+            Ok(Ok(()))
+          ) {
+            result = Err("转发回复心跳失败".to_string());
+            break;
+          }
+        }
+        Some(Ok(Message::Pong(_))) => {
+          last_seen = Instant::now();
+        }
+        Some(Ok(Message::Close(_))) | None => break,
+        Some(Ok(_)) => {
+          last_seen = Instant::now();
+        }
+        Some(Err(e)) => {
+          result = Err(e.to_string());
+          break;
+        }
+      },
+      _ = ping.tick() => {
+        if !matches!(
+          tokio::time::timeout(
+            SOCKET_WRITE_TIMEOUT,
+            ws.send(Message::Ping(Vec::new().into())),
+          )
+          .await,
+          Ok(Ok(()))
+        ) {
+          result = Err("转发心跳发送失败".to_string());
+          break;
+        }
+      }
+      _ = idle => {
+        result = Err("转发连接空闲超时".to_string());
+        break;
+      }
+    }
+  }
+  drop(ws);
+  drop(wr_tx);
+  if result.is_err() {
+    writer.abort();
+    return result;
+  }
+  let abort = writer.abort_handle();
+  match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, writer).await {
+    Ok(Ok(res)) => res,
+    Ok(Err(e)) => Err(e.to_string()),
+    Err(_) => {
+      abort.abort();
+      Err("写入本地连接超时".to_string())
+    }
   }
 }
 
@@ -288,5 +437,57 @@ fn ws_err(e: tokio_tungstenite::tungstenite::Error) -> String {
         })
     }
     other => other.to_string(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_ttl_rejects_overflow_and_validates_bounds() {
+    assert_eq!(parse_ttl("30m").unwrap(), Duration::from_secs(1800));
+    assert_eq!(parse_ttl("90s").unwrap(), Duration::from_secs(90));
+    assert!(parse_ttl("0s").is_err());
+    assert!(parse_ttl("13h").is_err());
+    // u64 乘法溢出不能 panic 或回绕绕过 12h 上限
+    assert!(parse_ttl("307445734561825861m").is_err());
+    assert!(parse_ttl("18446744073709551615d").is_err());
+  }
+
+  #[test]
+  fn connect_rejects_udp_and_port_zero() {
+    let mut spec: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": { "image": "dns:1" },
+        "ports": [{ "name": "dns", "container": 53, "udp": true }]
+      }))
+      .unwrap();
+    assert!(
+      validate_connect_target("dns", &spec, Some("dns"), None)
+        .unwrap_err()
+        .message
+        .contains("UDP")
+    );
+    assert!(
+      validate_connect_target("dns", &spec, Some("0"), None).is_err()
+    );
+    assert!(
+      validate_connect_target("dns", &spec, Some("5353"), Some(0))
+        .is_err()
+    );
+    assert!(
+      validate_connect_target("dns", &spec, Some("5353"), Some(5353))
+        .is_ok()
+    );
+
+    spec.stopped = true;
+    assert!(
+      validate_connect_target("dns", &spec, Some("5353"), None)
+        .unwrap_err()
+        .message
+        .contains("已停止")
+    );
   }
 }

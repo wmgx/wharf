@@ -736,11 +736,18 @@ impl Ops {
         until,
       } => {
         check_own_container(&container)?;
+        let target =
+          if container.is_empty() || container == "wharf-agent" {
+            crate::upgrade::self_container()
+              .unwrap_or_else(|_| "wharf-agent".into())
+          } else {
+            container
+          };
         to_value(
           self
             .docker
             .container_logs(
-              &container,
+              &target,
               tail,
               since.as_deref(),
               until.as_deref(),
@@ -786,6 +793,21 @@ impl Ops {
       AgentOp::HostSessionRename { session, to } => to_value(
         self.host_shell.rename_session(&session, &to, ctx).await?,
       ),
+      AgentOp::ServiceSessions { project } => {
+        check_project(&project)?;
+        to_value(crate::terminal::sessions(&project))
+      }
+      AgentOp::ServiceSessionKill { project, container } => {
+        check_project(&project)?;
+        to_value(
+          crate::terminal::kill_session(
+            &self.docker,
+            &project,
+            container.as_deref(),
+          )
+          .await?,
+        )
+      }
       AgentOp::ServiceExec(job) => to_value(
         crate::service_exec::run(&self.docker, job, ctx).await,
       ),

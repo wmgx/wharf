@@ -22,7 +22,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{TerminalInput, TerminalJob, TerminalSize},
+  agent::{ServiceSession, TerminalInput, TerminalJob, TerminalSize},
 };
 
 use crate::{docker::Docker, exec::Ctx};
@@ -45,7 +45,10 @@ const REPLAY: usize = 64 * 1024;
 
 /// 一个容器一个会话：断开只是离开，重新打开接着用，和宿主机终端的 tmux 会话一样。
 struct Session {
+  project: String,
+  service: Option<String>,
   container: String,
+  created: i64,
   master: OwnedFd,
   input_tx: mpsc::Sender<Vec<u8>>,
   /// 最近的输出和订阅放在同一把锁里，补发和实时输出不会重复也不会漏。
@@ -152,6 +155,83 @@ pub async fn shutdown_all() {
   .await;
 }
 
+/// 列出指定服务当前活跃的容器终端会话。
+pub fn sessions(project: &str) -> Vec<ServiceSession> {
+  let mut rows: Vec<ServiceSession> = SESSIONS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .values()
+    .filter(|s| s.project == project && s.exited.borrow().is_none())
+    .map(|s| {
+      let attached = s.viewers.load(Ordering::Acquire) as u32;
+      let idle_secs = if attached == 0 {
+        s.detached_at
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .map(|at| at.elapsed().as_secs())
+      } else {
+        None
+      };
+      ServiceSession {
+        container: s.container.clone(),
+        service: s.service.clone(),
+        attached,
+        created: s.created,
+        idle_secs,
+      }
+    })
+    .collect();
+  rows.sort_by(|a, b| a.container.cmp(&b.container));
+  rows
+}
+
+/// 结束指定服务的容器终端会话（`target` 为空时结束全部；否则按容器名或组件名匹配）。
+pub async fn kill_session(
+  docker: &Docker,
+  project: &str,
+  target: Option<&str>,
+) -> Result<usize, ApiError> {
+  let matched: Vec<Arc<Session>> = SESSIONS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .values()
+    .filter(|s| {
+      s.project == project
+        && s.exited.borrow().is_none()
+        && target.is_none_or(|t| {
+          s.container == t || s.service.as_deref() == Some(t)
+        })
+    })
+    .cloned()
+    .collect();
+  if matched.is_empty() {
+    if let Some(t) = target {
+      return Err(ApiError::not_found(format!(
+        "服务 {project} 没有活跃的终端会话 {t}"
+      )));
+    }
+    return Ok(0);
+  }
+  let count = matched.len();
+  let mut exits = Vec::with_capacity(count);
+  for session in matched {
+    let mut exited = session.exited.clone();
+    let pid = *session.pid.borrow();
+    if let Some(pid) = pid {
+      hang_up(docker, &session.container, pid, &mut exited).await;
+    }
+    session.terminate.cancel();
+    exits.push(exited);
+  }
+  let _ = tokio::time::timeout(Duration::from_secs(3), async {
+    for mut rx in exits {
+      let _ = rx.wait_for(|v| v.is_some()).await;
+    }
+  })
+  .await;
+  Ok(count)
+}
+
 pub async fn run(
   docker: &Docker,
   job: &TerminalJob,
@@ -170,8 +250,10 @@ pub async fn run(
         format!("{} 没有在运行的容器", job.project),
       )
     })?;
+  let service = (!container.service.is_empty())
+    .then_some(container.service.as_str());
   let session = get_or_spawn(&container.name, job.size, || {
-    spawn(docker, &container.name, job.size)
+    spawn(docker, &job.project, service, &container.name, job.size)
   })
   .await?;
   attach(session, ctx, input).await
@@ -265,6 +347,8 @@ async fn attach(
 /// 在容器里开一个新 shell，起读输出、写输入、等退出、空闲挂断后台任务。
 fn spawn(
   docker: &Docker,
+  project: &str,
+  service: Option<&str>,
   container: &str,
   size: TerminalSize,
 ) -> Result<Arc<Session>, ApiError> {
@@ -274,6 +358,8 @@ fn spawn(
     .arg(container)
     .args(["sh", "-c", SHELL]);
   spawn_command(
+    project,
+    service,
     container,
     cmd,
     size,
@@ -283,7 +369,10 @@ fn spawn(
   )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_command(
+  project: &str,
+  service: Option<&str>,
   container: &str,
   mut cmd: tokio::process::Command,
   size: TerminalSize,
@@ -315,7 +404,10 @@ fn spawn_command(
   let terminate = CancellationToken::new();
   let mut writer = File::from(master.try_clone().map_err(io)?);
   let session = Arc::new(Session {
+    project: project.to_string(),
+    service: service.map(str::to_string),
     container: container.to_string(),
+    created: chrono::Utc::now().timestamp(),
     input_tx,
     out: std::sync::Mutex::new((
       VecDeque::new(),
@@ -540,6 +632,8 @@ mod tests {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.args(["-c", "while :; do echo tick; sleep 0.03; done"]);
     let session = spawn_command(
+      "test-proj",
+      Some("web"),
       &name,
       cmd,
       TerminalSize { cols: 80, rows: 24 },
@@ -569,6 +663,8 @@ mod tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "exec sleep 5"]);
         spawn_command(
+          "test-proj",
+          Some("web"),
           &name,
           cmd,
           TerminalSize { cols: 80, rows: 24 },
@@ -602,6 +698,8 @@ mod tests {
     // 不读取 stdin，让 PTY 缓冲被大量输入填满。
     cmd.args(["-c", "exec sleep 10"]);
     let session = spawn_command(
+      "test-proj",
+      Some("web"),
       &name,
       cmd,
       TerminalSize { cols: 80, rows: 24 },
@@ -620,6 +718,7 @@ mod tests {
           .send(TerminalInput {
             data: Some(chunk.clone()),
             size: None,
+            credit: None,
           })
           .await
           .is_err()
@@ -648,6 +747,8 @@ mod tests {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.args(["-c", "exit 0"]);
     let session = spawn_command(
+      "test-proj",
+      Some("web"),
       &name,
       cmd,
       TerminalSize { cols: 80, rows: 24 },
@@ -666,5 +767,52 @@ mod tests {
     .unwrap();
     assert_eq!(*code, Some(0));
     session.terminate.cancel();
+  }
+
+  #[tokio::test]
+  async fn service_sessions_list_and_kill_terminates_matching_session()
+   {
+    let (_dir, docker) = crate::docker::fake_docker("exit 0");
+    let proj = format!("proj-{}", crate::build::random_suffix());
+    let cname = format!("{proj}-web-1");
+    let _session = get_or_spawn(
+      &cname,
+      TerminalSize { cols: 80, rows: 24 },
+      || {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        spawn_command(
+          &proj,
+          Some("web"),
+          &cname,
+          cmd,
+          TerminalSize { cols: 80, rows: 24 },
+          None,
+          Duration::from_secs(30),
+          Duration::from_secs(5),
+        )
+      },
+    )
+    .await
+    .unwrap();
+
+    let rows = sessions(&proj);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].container, cname);
+    assert_eq!(rows[0].service.as_deref(), Some("web"));
+    assert_eq!(rows[0].attached, 0);
+    assert!(rows[0].idle_secs.is_some());
+
+    // 匹配不到目标返回 NotFound
+    let err = kill_session(&docker, &proj, Some("missing"))
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    // 按组件名结束会话
+    let killed =
+      kill_session(&docker, &proj, Some("web")).await.unwrap();
+    assert_eq!(killed, 1);
+    assert!(sessions(&proj).is_empty());
   }
 }

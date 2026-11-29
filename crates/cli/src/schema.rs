@@ -268,6 +268,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "host_unit_action",
       schema_for!(wharf_api_types::host_ops::HostUnitActionResult),
     ),
+    (
+      "service_session",
+      schema_for!(wharf_api_types::agent::ServiceSession),
+    ),
   ])
 }
 
@@ -359,6 +363,7 @@ fn command_output_schema(
         | "wharf service files"
         | "wharf service files ls"
         | "wharf service history"
+        | "wharf service sessions"
         | "wharf gateway list"
         | "wharf route list"
         | "wharf ops account list"
