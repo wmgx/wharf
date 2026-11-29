@@ -141,10 +141,10 @@ pub async fn layer(
   mut req: Request,
   next: Next,
 ) -> Response {
-  let write_admitted = req
+  let admitted = req
     .extensions()
     .get::<crate::core_move::WriteAdmitted>()
-    .is_some();
+    .cloned();
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let started = Instant::now();
@@ -190,7 +190,7 @@ pub async fn layer(
       && actor.is_some()
       && (required || should_record(&method, &path)))
   {
-    let _write = if write_admitted {
+    let _write = if admitted.is_some() {
       None
     } else {
       let Some(write) =
@@ -247,6 +247,15 @@ pub async fn layer(
     }
     let result = if let Some(id) = started_row {
       finish_started(&state, id, row).await
+    } else if required && admitted.is_some() {
+      // 文件日志的强制审计即使在客户端断开后也要完成。
+      state
+        .db
+        .call(move |c| {
+          let _write = admitted;
+          insert_on(c, row).map(|_| ())
+        })
+        .await
     } else {
       insert(&state, row).await
     };

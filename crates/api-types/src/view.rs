@@ -2843,6 +2843,12 @@ pub struct CoreMovePreflight {
   pub port_in_use: bool,
 }
 
+// 从网关第一次切流开始：切流余量 210 秒，提交上限约 273 秒。
+pub const CORE_MOVE_WATCHDOG_SECS: u64 = 540;
+pub const CORE_MOVE_WATCHDOG_MIN_SECS: u64 = 510;
+// 旧机额外留 30 秒，agent 看门狗最大支持 600 秒。
+pub const CORE_MOVE_WATCHDOG_MAX_SECS: u64 = 570;
+
 #[derive(
   Default, Debug, Clone, Serialize, Deserialize, JsonSchema,
 )]

@@ -324,6 +324,11 @@ pub(crate) async fn refresh_services(
   state: &AppState,
   names: BTreeSet<String>,
 ) {
+  let Some(_write) =
+    state.core_move.background_write("部署后刷新版本")
+  else {
+    return;
+  };
   let _guard = VERSION_CHECK.lock().await;
   refresh(state, Some(&names)).await;
 }

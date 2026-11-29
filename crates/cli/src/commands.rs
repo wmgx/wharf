@@ -2493,7 +2493,7 @@ async fn upgrade_agents(
 /// 控制面重启后，等它带着新构建号回来、agent 重新连上。
 const CORE_RESTART_WAIT: Duration = Duration::from_secs(300);
 /// 控制面拉新镜像可能很慢（控制面那边最多 540 秒）。
-const CORE_UPGRADE_REQUEST: Duration = Duration::from_secs(600);
+const CORE_UPGRADE_REQUEST: Duration = Duration::from_secs(750);
 const AGENT_RECONNECT_WAIT: Duration = Duration::from_secs(60);
 
 /// 连不上或者代理报 5xx：请求没有拿到控制面自己的答复。
@@ -7111,9 +7111,10 @@ async fn backup(
       ..
     } => {
       let value: BackupUnlockResult = c
-        .post(
+        .post_timeout(
           "/api/core-backup/unlock",
           &json!({ "stale_only": stale_only }),
+          Duration::from_secs(360),
         )
         .await?;
       out(j, &value, |v| {
@@ -7130,7 +7131,7 @@ async fn backup(
         .post_timeout(
           "/api/core-backup/verify-password",
           &json!({"password": password}),
-          Duration::from_secs(390),
+          Duration::from_secs(540),
         )
         .await?;
       out(j, &v, |v| {

@@ -12,7 +12,10 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   agent::OneTimeSecret,
   plan::{ApplyResponse, RunStatus},
-  view::{CoreMovePlan, CoreMoveStatus},
+  view::{
+    CORE_MOVE_WATCHDOG_MAX_SECS, CORE_MOVE_WATCHDOG_MIN_SECS,
+    CORE_MOVE_WATCHDOG_SECS, CoreMovePlan, CoreMoveStatus,
+  },
 };
 
 use crate::{
@@ -23,6 +26,8 @@ use crate::{
 const RPC: Duration = Duration::from_secs(8);
 const PREFLIGHT: Duration = Duration::from_secs(480);
 const STATUS: &str = "/api/core/move/status";
+const SETTLED_STATUS: &str = "/api/core/move/status?settled=true";
+const CUTOVER_RPC: Duration = Duration::from_secs(300);
 
 #[derive(Args)]
 pub struct MoveArgs {
@@ -77,8 +82,8 @@ pub struct MoveArgs {
   /// 确认离线旧控制面已被持久隔离，允许目标提交搬迁。
   #[arg(long, conflicts_with_all = ["rollback", "status"])]
   force_fence: bool,
-  /// 切换等待超时，单位秒，默认 90。
-  #[arg(long, value_parser = clap::value_parser!(u64).range(15..=300))]
+  /// 切流看门狗超时，单位秒，默认 540，范围 510–570。
+  #[arg(long, value_parser = clap::value_parser!(u64).range(CORE_MOVE_WATCHDOG_MIN_SECS..=CORE_MOVE_WATCHDOG_MAX_SECS))]
   cutover_timeout: Option<u64>,
   /// 拉取镜像超时，单位秒，默认 540。
   #[arg(long, requires = "to", value_parser = clap::value_parser!(u64).range(1..=1800))]
@@ -282,10 +287,7 @@ async fn freeze(
 
 async fn confirmed_not_started(c: &Client) -> bool {
   match c
-    .get_timeout::<Option<CoreMoveStatus>>(
-      "/api/core/move/status?settled=true",
-      RPC,
-    )
+    .get_timeout::<Option<CoreMoveStatus>>(SETTLED_STATUS, RPC)
     .await
   {
     Ok(None) => true,
@@ -331,7 +333,11 @@ async fn retry_until(
       .post_timeout::<_, CoreMoveStatus>(
         path,
         body,
-        remaining.min(RPC),
+        if path == "/api/core/move/commit" {
+          remaining
+        } else {
+          remaining.min(RPC)
+        },
       )
       .await
     {
@@ -399,6 +405,28 @@ pub(crate) async fn run(
   j: bool,
 ) -> CliResult<()> {
   let mut local = local_state()?;
+  if args.rollback
+    && let Some(state) = &local
+  {
+    let source = if c.is_for(&state.source_url) {
+      None
+    } else {
+      Some(c.retarget(&state.source_url).await?)
+    };
+    let source = source.as_ref().unwrap_or(c);
+    if matches!(
+      source
+        .get_timeout::<Option<CoreMoveStatus>>(SETTLED_STATUS, RPC)
+        .await,
+      Ok(None)
+    ) {
+      clear_local()?;
+      out(j, &json!({"phase":"unfrozen"}), |_| {
+        println!("已清除本机残留的搬迁记录");
+      });
+      return Ok(());
+    }
+  }
   let alternate = if let Some(state) =
     local.as_ref().filter(|state| !c.is_for(&state.target_url))
   {
@@ -417,18 +445,6 @@ pub(crate) async fn run(
     return Ok(());
   }
 
-  if args.rollback
-    && local
-      .as_ref()
-      .is_some_and(|state| state.preparing.is_some())
-    && confirmed_not_started(c).await
-  {
-    clear_local()?;
-    out(j, &json!({"phase":"unfrozen"}), |_| {
-      println!("已清除本机未开始的搬迁记录");
-    });
-    return Ok(());
-  }
   let mut password = None;
   let mut planned_target = None;
   let (session, source, confirm) = if let Some(to) =
@@ -593,7 +609,8 @@ pub(crate) async fn run(
     args
       .cutover_timeout
       .or(session.cutover_timeout_secs)
-      .unwrap_or(90),
+      .unwrap_or(CORE_MOVE_WATCHDOG_SECS)
+      .max(CORE_MOVE_WATCHDOG_MIN_SECS),
   );
   if args.rollback {
     let status =
@@ -719,11 +736,12 @@ async fn prepare_and_switch(
     )
     .await?;
   }
-  let until = tokio::time::Instant::now() + timeout;
+  let until =
+    tokio::time::Instant::now() + timeout + Duration::from_secs(90);
   if !session.takeover {
     progress(j, "切换入口并等待 agent 重连");
     let cut: CliResult<CoreMoveStatus> = source
-      .post_timeout("/api/core/move/cutover", fence, timeout)
+      .post_timeout("/api/core/move/cutover", fence, CUTOVER_RPC)
       .await;
     if let Err(CliError::Api(e)) = cut
       && !matches!(

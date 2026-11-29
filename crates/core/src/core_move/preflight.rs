@@ -375,7 +375,17 @@ pub(super) async fn make_plan(
   ))
 }
 
-pub(super) fn validate_url(url: &str) -> Result<(), ApiError> {
+fn validate_url(url: &str) -> Result<(), ApiError> {
+  if crate::caddy_validate::valid_public_url(url) {
+    Ok(())
+  } else {
+    Err(ApiError::invalid(
+      "控制面连接地址不符合 WHARF_PUBLIC_URL 的启动要求",
+    ))
+  }
+}
+
+pub(super) fn validate_source_url(url: &str) -> Result<(), ApiError> {
   let parsed = reqwest::Url::parse(url)
     .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
   if !matches!(parsed.scheme(), "http" | "https")

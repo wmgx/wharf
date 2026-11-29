@@ -221,6 +221,10 @@ pub(super) async fn tick(
     }
     let state = state.clone();
     tokio::spawn(async move {
+      let Some(_write) = state.core_move.background_write("定时重启")
+      else {
+        return;
+      };
       if let Err(error) =
         execute(&state, &service, identity, due, trigger, guard).await
       {

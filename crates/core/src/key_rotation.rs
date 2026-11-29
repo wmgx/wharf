@@ -354,7 +354,12 @@ pub async fn rotate_agent(
 ) -> ApiResult<AgentKeyRotation> {
   auth.require(Perm::Admin)?;
   let source = crate::login::source(peer.ip(), &headers);
+  let write = s
+    .core_move
+    .background_write("在线轮换 agent 密钥")
+    .ok_or_else(crate::core_move::busy)?;
   let response = tokio::spawn(async move {
+    let _write = write;
     let lock = s.key.operation.lock().await;
     let result = rotate_agent_inner(&s, &server).await?;
     drop(lock);
@@ -506,7 +511,12 @@ pub async fn rotate(
     );
   }
   let source = crate::login::source(peer.ip(), &headers);
+  let write = s
+    .core_move
+    .background_write("在线轮换控制面密钥")
+    .ok_or_else(crate::core_move::busy)?;
   let view = tokio::spawn(async move {
+    let _write = write;
     let lock = s.key.operation.lock().await;
     let pending_agents = rotate_core(&s, hours, req.force).await?;
     let mut view = s.core_keys().view();
@@ -732,7 +742,12 @@ async fn finish_request(
   rollback: bool,
 ) -> Result<Json<CoreKeyView>, AppError> {
   auth.require(Perm::Admin)?;
+  let write = s
+    .core_move
+    .background_write("结束控制面密钥轮换")
+    .ok_or_else(crate::core_move::busy)?;
   let view = tokio::spawn(async move {
+    let _write = write;
     let _lock = s.key.operation.lock().await;
     expire(&s).await?;
     finish(&s, rollback, false).await

@@ -57,8 +57,6 @@ impl VerifiedCore {
   }
 }
 
-static VERIFY: tokio::sync::Mutex<()> =
-  tokio::sync::Mutex::const_new(());
 pub fn server_of(snap: &Snapshot) -> Option<String> {
   snap
     .core_server
@@ -125,27 +123,27 @@ pub async fn require_verified(
   state: &AppState,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  require_verified_with(state, true, cancel).await
+  find_verified(state, true, cancel).await
 }
 
 pub(crate) async fn require_verified_readonly(
   state: &AppState,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  require_verified_with(state, false, cancel).await
+  find_verified(state, false, cancel).await
 }
 
-async fn require_verified_with(
+pub(super) async fn require_verified_target(
   state: &AppState,
-  persist: bool,
+  server: &str,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  let _guard = tokio::select! {
-    biased;
-    _ = cancel.cancelled() => return Err(cancelled()),
-    guard = VERIFY.lock() => guard,
-  };
-  find_verified(state, persist, cancel).await
+  match probe_one(state, server, None, None, false, cancel).await {
+    Ok(Some(node)) => Ok(node),
+    result => {
+      Err(no_verified_core(false, &[probe_failure(server, result)?]))
+    }
+  }
 }
 
 async fn find_verified(
@@ -153,37 +151,77 @@ async fn find_verified(
   persist: bool,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
+  use futures_util::{StreamExt, stream::FuturesUnordered};
+
   let persisted = state.db.call(|c| load_persisted(c)).await?;
   let (mut candidates, legacy) = state.hub.core_probe_servers();
-  candidates.sort_unstable_by_key(|name| {
-    persisted.as_ref().is_none_or(|p| &p.0 != name)
-  });
   let mut failures = Vec::new();
-  for server in candidates {
-    if cancel.is_cancelled() {
-      return Err(cancelled());
-    }
-    let reason = match probe_one(
+  if let Some((server, _)) = persisted.as_ref()
+    && let Some(i) = candidates.iter().position(|name| name == server)
+  {
+    candidates.swap_remove(i);
+    let result = probe_one(
       state,
-      &server,
+      server,
       None,
       persisted.as_ref(),
       persist,
       cancel,
     )
-    .await
-    {
-      Ok(Some(verified)) => return Ok(verified),
-      Ok(None) => probe_reason(None),
-      Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-      Err(e) => probe_reason(Some(e.code)),
-    };
-    tracing::warn!(
-      "服务器 {server} 的控制面同机校验未完成：{reason}"
-    );
-    failures.push(format!("{server}：{reason}"));
+    .await;
+    if let Ok(Some(node)) = result {
+      return Ok(node);
+    }
+    failures.push(probe_failure(server, result)?);
+  }
+  // 已登记的节点优先。其余节点共享一轮 75 秒预算，只有胜出的证明才落库。
+  let mut probes: FuturesUnordered<_> = candidates
+    .iter()
+    .map(|server| async move {
+      (
+        server,
+        probe_one(state, server, None, None, false, cancel).await,
+      )
+    })
+    .collect();
+  while let Some((server, result)) = probes.next().await {
+    match result {
+      Ok(Some(node)) => {
+        if !persist {
+          return Ok(node);
+        }
+        let candidate = node.clone();
+        if state
+          .db
+          .call(move |c| store_verified(c, &candidate))
+          .await?
+        {
+          refresh_proxy_cache(state).await;
+          return Ok(node);
+        }
+        failures.push(probe_failure(
+          server,
+          Err(crate::hub::offline(server)),
+        )?);
+      }
+      result => failures.push(probe_failure(server, result)?),
+    }
   }
   Err(no_verified_core(legacy, &failures))
+}
+
+fn probe_failure(
+  server: &str,
+  result: Result<Option<VerifiedCore>, ApiError>,
+) -> Result<String, ApiError> {
+  let code = match result {
+    Ok(_) => None,
+    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+    Err(e) => Some(e.code),
+  };
+  let reason = probe_reason(code);
+  tracing::warn!("服务器 {server} 的控制面同机校验未完成：{reason}");
+  Ok(format!("{server}：{reason}"))
 }
 
 fn probe_reason(code: Option<ErrorCode>) -> String {

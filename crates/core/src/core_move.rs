@@ -42,7 +42,10 @@ use wharf_api_types::{
     AgentOp, CoreMovePrepareJob, CoreMovePrepareResult,
     CoreMoveStageJob, CoreMoveStageResult, OneTimeSecret,
   },
-  view::{CoreMovePlan, CoreMoveStatus, Perm},
+  view::{
+    CORE_MOVE_WATCHDOG_MAX_SECS, CORE_MOVE_WATCHDOG_MIN_SECS,
+    CORE_MOVE_WATCHDOG_SECS, CoreMovePlan, CoreMoveStatus, Perm,
+  },
 };
 
 use crate::{
@@ -71,7 +74,7 @@ pub(crate) struct CoreMove {
   writes: Arc<tokio::sync::RwLock<()>>,
   draining: AtomicBool,
   next_write: AtomicU64,
-  active_writes: Mutex<std::collections::BTreeMap<u64, String>>,
+  active_writes: Arc<Mutex<std::collections::BTreeMap<u64, String>>>,
   operation: Arc<tokio::sync::Mutex<()>>,
   lock: Mutex<Option<OpLockGuard>>,
   download: Mutex<Option<Arc<Bundle>>>,
@@ -118,16 +121,15 @@ struct Bundle {
   expires: Instant,
 }
 
-pub(crate) struct ActiveWrite<'a> {
-  core_move: &'a CoreMove,
+pub(crate) struct ActiveWrite {
+  active_writes: Arc<Mutex<std::collections::BTreeMap<u64, String>>>,
   id: u64,
-  _guard: tokio::sync::RwLockReadGuard<'a, ()>,
+  _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
-impl Drop for ActiveWrite<'_> {
+impl Drop for ActiveWrite {
   fn drop(&mut self) {
     self
-      .core_move
       .active_writes
       .lock()
       .unwrap_or_else(|e| e.into_inner())
@@ -151,15 +153,15 @@ impl CoreMove {
   pub(crate) fn background_write(
     &self,
     name: &str,
-  ) -> Option<ActiveWrite<'_>> {
+  ) -> Option<ActiveWrite> {
     self.enter_write(|| name.to_owned())
   }
 
   fn enter_write(
     &self,
     label: impl FnOnce() -> String,
-  ) -> Option<ActiveWrite<'_>> {
-    let guard = self.writes.try_read().ok()?;
+  ) -> Option<ActiveWrite> {
+    let guard = self.writes.clone().try_read_owned().ok()?;
     if self.frozen() || self.draining.load(Ordering::Acquire) {
       return None;
     }
@@ -170,7 +172,7 @@ impl CoreMove {
       .unwrap_or_else(|e| e.into_inner())
       .insert(id, label());
     Some(ActiveWrite {
-      core_move: self,
+      active_writes: self.active_writes.clone(),
       id,
       _guard: guard,
     })
@@ -285,15 +287,9 @@ fn wait_for_agents(
         || forced && server.as_str() == p.status.from)
     })
     .collect();
-  let limit = p
-    .cutover_timeout_secs
-    .unwrap_or(90)
-    .saturating_sub(14)
-    .min(45);
+  let limit = Duration::from_secs(45);
   let since = s.core_move.waiting_agents_at.get_or_init(Instant::now);
-  if !waiting.is_empty()
-    && since.elapsed() < Duration::from_secs(limit)
-  {
+  if !waiting.is_empty() && since.elapsed() < limit {
     return Err(ApiError::new(
       ErrorCode::Busy,
       "正在等待其他在线 agent 重连",
@@ -324,13 +320,15 @@ async fn completion_receipt(
   .await;
 }
 
-fn busy() -> ApiError {
+pub(crate) fn busy() -> ApiError {
   ApiError::new(ErrorCode::Busy, "控制面正在搬迁（只读冻结中）")
     .suggest("wharf ops core unfreeze-move")
 }
 
 #[derive(Clone)]
-pub(crate) struct WriteAdmitted;
+pub(crate) struct WriteAdmitted {
+  _write: Arc<ActiveWrite>,
+}
 
 pub async fn freeze_guard(
   State(s): State<Arc<AppState>>,
@@ -351,6 +349,12 @@ pub async fn freeze_guard(
         | "/api/core/move/finish"
         | "/api/core/move/rollback"
     );
+  let audit_file = path.starts_with("/api/services/")
+    && path.ends_with("/logs")
+    && axum::extract::Query::<crate::api::LogsQuery>::try_from_uri(
+      req.uri(),
+    )
+    .is_ok_and(|query| query.file.is_some());
   let read = matches!(
     *req.method(),
     Method::GET | Method::HEAD | Method::OPTIONS
@@ -372,20 +376,30 @@ pub async fn freeze_guard(
   if move_operation {
     req.extensions_mut().insert(SkipAuthActivity);
   }
-  if move_operation || read {
+  if move_operation || (read && !audit_file) {
     return next.run(req).await;
   }
-  let Some(_write) = s.core_move.enter_write(|| {
+  let write = s.core_move.enter_write(|| {
     let route = req
       .extensions()
       .get::<axum::extract::MatchedPath>()
       .map_or("<未匹配的路由>", |route| route.as_str());
     format!("{} {route}", req.method())
-  }) else {
-    return AppError(busy()).into_response();
+  });
+  let Some(write) = write else {
+    return if read {
+      next.run(req).await
+    } else {
+      AppError(busy()).into_response()
+    };
   };
-  req.extensions_mut().insert(WriteAdmitted);
-  next.run(req).await
+  let admitted = WriteAdmitted {
+    _write: Arc::new(write),
+  };
+  req.extensions_mut().insert(admitted.clone());
+  let response = next.run(req).await;
+  drop(admitted);
+  response
 }
 
 fn require_sealed(
@@ -547,16 +561,18 @@ pub async fn freeze(
     return Err(confirm_required(&req.plan.to).into());
   }
   if let Some(url) = req.source_url.as_deref() {
-    preflight::validate_url(url)?;
+    preflight::validate_source_url(url)?;
   }
   let pull_timeout = req.pull_timeout_secs.unwrap_or(540);
-  let cutover_timeout = req.cutover_timeout_secs.unwrap_or(90);
+  let cutover_timeout =
+    req.cutover_timeout_secs.unwrap_or(CORE_MOVE_WATCHDOG_SECS);
   if !(1..=1800).contains(&pull_timeout)
-    || !(15..=300).contains(&cutover_timeout)
+    || !(CORE_MOVE_WATCHDOG_MIN_SECS..=CORE_MOVE_WATCHDOG_MAX_SECS)
+      .contains(&cutover_timeout)
   {
     return Err(
       ApiError::invalid(
-        "拉取超时须为 1–1800 秒，切换超时须为 15–300 秒",
+        format!("拉取超时须为 1–1800 秒，切换超时须为 {CORE_MOVE_WATCHDOG_MIN_SECS}–{CORE_MOVE_WATCHDOG_MAX_SECS} 秒"),
       )
       .into(),
     );

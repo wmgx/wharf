@@ -428,3 +428,126 @@ async fn freeze_drains_writes_without_delaying_reads() {
     );
   }
 }
+
+const READ_TOKEN: &str = "test-core-move-read";
+
+async fn doctor_edge_fixture(state: &AppState) {
+  state.db.call(|c| {
+    c.execute(
+      "INSERT INTO api_tokens (name, hash, scope, created_at) VALUES ('fixture', ?1, 'read', 0)",
+      [crate::auth::hash_token(READ_TOKEN)],
+    ).map_err(db::sql_err)?;
+    db::apply_write(c, &db::Write::Upsert {
+      kind: crate::world::KIND_EDGE.into(),
+      name: "app".into(),
+      spec: serde_json::json!({"kind": "worker", "account": "example"}),
+      meta: serde_json::json!({}),
+    })
+  }).await.unwrap();
+}
+
+fn read_request(path: &str) -> Request {
+  let mut request = Request::builder()
+    .uri(path)
+    .header(header::AUTHORIZATION, format!("Bearer {READ_TOKEN}"))
+    .body(Body::empty())
+    .unwrap();
+  request.extensions_mut().insert(crate::cli_tunnel::Sealed);
+  request
+}
+
+#[tokio::test]
+async fn frozen_doctor_and_edge_gets_do_not_attempt_database_writes()
+{
+  use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+  let state = crate::rules::tests::test_state();
+  doctor_edge_fixture(&state).await;
+  let writes = Arc::new(AtomicU64::new(0));
+  let seen = writes.clone();
+  state
+    .db
+    .call(move |c| {
+      query_only(c, true)?;
+      c.authorizer(Some(move |event: AuthContext<'_>| {
+        if matches!(
+          event.action,
+          AuthAction::Insert { .. }
+            | AuthAction::Update { .. }
+            | AuthAction::Delete { .. }
+        ) {
+          seen.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+      }));
+      Ok(())
+    })
+    .await
+    .unwrap();
+  state.core_move.frozen.store(true, Ordering::Release);
+
+  let router = crate::api::router(state);
+  for path in ["/api/doctor", "/api/edge/app?sync=1"] {
+    let response =
+      router.clone().oneshot(read_request(path)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+  }
+  assert_eq!(writes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn drain_waits_for_an_admitted_doctor_request() {
+  use tokio::{sync::Notify, time::timeout};
+
+  let state = crate::rules::tests::test_state();
+  doctor_edge_fixture(&state).await;
+  let locked = Arc::new(Notify::new());
+  let entered = locked.clone();
+  let (release, blocked) = std::sync::mpsc::channel();
+  let db = state.db.clone();
+  let hold = tokio::spawn(async move {
+    db.call(move |c| {
+      // 放过鉴权查询，只暂停 doctor 读取配置。
+      c.authorizer(Some(
+        move |event: rusqlite::hooks::AuthContext<'_>| {
+          if matches!(
+            event.action,
+            rusqlite::hooks::AuthAction::Read {
+              table_name: "resources",
+              ..
+            }
+          ) {
+            entered.notify_one();
+            let _ = blocked.recv();
+          }
+          rusqlite::hooks::Authorization::Allow
+        },
+      ));
+      Ok(())
+    })
+    .await
+    .unwrap();
+  });
+  hold.await.unwrap();
+  let doctor = tokio::spawn(
+    crate::api::router(state.clone())
+      .oneshot(read_request("/api/doctor")),
+  );
+  timeout(Duration::from_secs(5), locked.notified())
+    .await
+    .unwrap();
+  let _draining = state.core_move.start_drain();
+  let drain = state.core_move.drain_writes();
+  tokio::pin!(drain);
+  assert!(
+    timeout(Duration::from_millis(25), &mut drain)
+      .await
+      .is_err()
+  );
+  drop(release);
+  assert_eq!(doctor.await.unwrap().unwrap().status(), StatusCode::OK);
+  timeout(Duration::from_secs(5), drain)
+    .await
+    .unwrap()
+    .unwrap();
+}

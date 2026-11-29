@@ -707,12 +707,16 @@ pub(crate) async fn manual_api(
     .unwrap_or_default();
   audit.set_detail(format!("{host} {:?} {reason}", req.target));
   // 客户端断开时仍要完成 DNS 与状态的提交。
-  let response =
-    tokio::spawn(
-      async move { manual(&state, &host, req, &auth).await },
-    )
-    .await
-    .map_err(|_| ApiError::internal("手动切换任务异常退出"))??;
+  let write = state
+    .core_move
+    .background_write("手动切换入口")
+    .ok_or_else(crate::core_move::busy)?;
+  let response = tokio::spawn(async move {
+    let _write = write;
+    manual(&state, &host, req, &auth).await
+  })
+  .await
+  .map_err(|_| ApiError::internal("手动切换任务异常退出"))??;
   Ok(Json(response))
 }
 

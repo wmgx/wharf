@@ -529,6 +529,8 @@ async fn round(state: &Arc<AppState>) {
           .and_then(|row| target(&state, &current, &name, row))
           .as_ref()
           == Some(&observed)
+        && let Some(_write) =
+          state.core_move.background_write("记录服务探针结果")
       {
         record(&state, &name, observed, at, ok, &detail, false).await;
       }

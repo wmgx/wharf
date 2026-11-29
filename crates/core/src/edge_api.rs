@@ -75,8 +75,20 @@ async fn synced(
     return Err(edge_not_found(name));
   }
   if sync || !snap.edge_cache.contains_key(name) {
-    edge_sync::sync_app(s, &snap, name, false).await?;
-    return snapshot::load(&s.db).await;
+    if let Some(write) =
+      s.core_move.background_write("同步边缘应用详情")
+    {
+      let s = s.clone();
+      let name = name.to_owned();
+      return tokio::spawn(async move {
+        let _write = write;
+        edge_sync::sync_app(&s, &snap, &name, false).await?;
+        snapshot::load(&s.db).await
+      })
+      .await
+      .map_err(|_| ApiError::internal("边缘应用同步任务异常结束"))?;
+    }
+    return Ok(snap);
   }
   edge_sync::sync_if_stale(s, &snap, name);
   Ok(snap)
@@ -107,9 +119,21 @@ pub async fn discover(
   auth.require(Perm::Read)?;
   let snap = snapshot::load(&s.db).await?;
   edge::account(&snap, &account)?;
-  let mut list = match snap.edge_accounts.get(&account) {
-    Some(list) if !q.sync => list.clone(),
-    _ => edge_sync::sync_account(&s, &snap, &account).await?,
+  let cached = snap.edge_accounts.get(&account);
+  let mut list = if (q.sync || cached.is_none())
+    && let Some(write) = s.core_move.background_write("同步边缘账号")
+  {
+    return tokio::spawn(async move {
+      let _write = write;
+      let mut list =
+        edge_sync::sync_account(&s, &snap, &account).await?;
+      edge_sync::mark_managed(&snap, &mut list);
+      Ok(Json(list))
+    })
+    .await
+    .map_err(|_| ApiError::internal("边缘账号同步任务异常结束"))?;
+  } else {
+    cached.cloned().unwrap_or_default()
   };
   edge_sync::mark_managed(&snap, &mut list);
   Ok(Json(list))

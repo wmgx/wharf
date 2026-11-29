@@ -130,6 +130,7 @@ pub(crate) async fn pull(
   auth: Auth,
   Path(name): Path<String>,
   Extension(audit): Extension<AuditSlot>,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Json(req): Json<PullRequest>,
 ) -> Result<Response, AppError> {
   auth.require(Perm::Read)?;
@@ -152,6 +153,7 @@ pub(crate) async fn pull(
   let (send, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
   audit.skip_record();
   tokio::spawn(async move {
+    let _write = write;
     let mut summary = DataSyncSummary::default();
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(

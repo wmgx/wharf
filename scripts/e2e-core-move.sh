@@ -116,7 +116,7 @@ inner "$s2" run -d --name wharf-cli --network host --entrypoint sleep \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt -e XDG_CONFIG_HOME=/tmp/wharf-config \
   "$core_image:move" infinity >/dev/null
 wharf() {
-  timeout 420 docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
+  timeout 720 docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL "$s2" \
     docker exec -i -e WHARF_TOKEN -e WHARF_CORE_KEY -e WHARF_URL wharf-cli wharf "$@"
 }
 online() {
@@ -216,7 +216,7 @@ move=(ops core move --to s2 --listen 127.0.0.1:7700)
 [[ $scenario == source-defaults ]] || move+=(--image "$core_image:move")
 via=core-http
 case "$scenario" in direct|rollback) via=direct ;; esac
-move+=(--via "$via" --cutover-timeout 45)
+move+=(--via "$via" --cutover-timeout 510)
 apply=(--apply --confirm core-move/s2 --password-file /fixture/password)
 begin=$SECONDS
 echo "开始演练 $scenario"
@@ -247,11 +247,13 @@ if [[ $scenario == password ]]; then
     -X POST "$public_url/api/secrets/M4_WRITABLE/generate" >/dev/null
   inner "$s2" exec wharf-cli test ! -e "$state"
 
-  # 模拟冻结前 CLI 退出后仅留下本机续做记录。
-  jq -n --arg url "$public_url" '{source_url:$url,target_url:$url,to:"s2",preparing:{to:"s2"}}' |
-    inner "$s2" exec -i wharf-cli sh -c 'mkdir -p "$(dirname "$1")"; cat > "$1"' _ "$state"
-  wharf ops core move --rollback | grep -Fx '已清除本机未开始的搬迁记录'
-  inner "$s2" exec wharf-cli test ! -e "$state"
+  # 两个阶段都用记录中的源机核验，当前 CLI 地址指向不可用的入口。
+  for preparing in '{"to":"s2"}' null; do
+    jq -n --arg url "$public_url" --argjson preparing "$preparing"       '{source_url:$url,target_url:$url,to:"s2"} + (if $preparing == null then {} else {preparing:$preparing} end)' |
+      inner "$s2" exec -i wharf-cli sh -c 'mkdir -p "$(dirname "$1")"; cat > "$1"' _ "$state"
+    WHARF_URL=http://127.0.0.1:1 wharf ops core move --rollback | grep -Fx '已清除本机残留的搬迁记录'
+    inner "$s2" exec wharf-cli test ! -e "$state"
+  done
 fi
 
 if [[ $scenario == force-fence ]]; then
@@ -297,7 +299,7 @@ if [[ $scenario == watchdog ]]; then
   wait_for 20 both_online
   printf 'ok\n' | wharf secret set WATCHDOG_RECOVERED >/dev/null
   latency=$(( $(date +%s) - $(cat "$fixture/fault-start") ))
-  (( latency <= 150 )) || fail "看门狗恢复耗时 ${latency} 秒"
+  (( latency <= 670 )) || fail "看门狗恢复耗时 ${latency} 秒"
   printf '### E6 通过（%s 秒）\n' "$latency" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
   exit 0
 fi

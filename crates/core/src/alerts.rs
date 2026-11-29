@@ -39,7 +39,10 @@ pub fn spawn(state: Arc<AppState>) {
     // 刚启动时 agent 还在陆续连回来。
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-      if let Err(e) = round(&state).await {
+      if let Some(_write) =
+        state.core_move.background_write("检查告警")
+        && let Err(e) = round(&state).await
+      {
         tracing::warn!("告警检查失败：{}", e.message);
       }
       tokio::time::sleep(EVERY).await;

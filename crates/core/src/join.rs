@@ -62,7 +62,7 @@ pub(crate) fn default_url_with(
   port: u16,
   public_url: Option<&str>,
 ) -> Option<String> {
-  let own = own_ipv4s();
+  let own = core_ips(net);
   core_routes(world, net, net.core_server.as_deref(), &own, port)
     .into_iter()
     .next()
@@ -138,6 +138,13 @@ pub fn route_urls(
     .collect()
 }
 
+fn core_ips(net: &Net) -> std::borrow::Cow<'_, BTreeSet<String>> {
+  match &net.core_ips {
+    Some(ips) => std::borrow::Cow::Borrowed(ips),
+    None => std::borrow::Cow::Owned(own_ipv4s()),
+  }
+}
+
 pub(crate) fn own_ipv4s() -> BTreeSet<String> {
   if_addrs::get_if_addrs()
     .unwrap_or_default()
@@ -163,7 +170,7 @@ pub(crate) fn is_core_route(
   port: u16,
 ) -> bool {
   core_upstream(route, port).is_some_and(|host| {
-    let own = own_ipv4s();
+    let own = core_ips(net);
     is_core_upstream(
       world,
       net,

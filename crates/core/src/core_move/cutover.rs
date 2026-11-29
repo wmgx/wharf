@@ -188,7 +188,24 @@ fn target_net(
     .listen
     .parse()
     .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-  net.core_server = Some(p.status.to.clone());
+  let to = &p.status.to;
+  net.core_server = Some(to.clone());
+  net.core_ips = Some(
+    net
+      .lan_ips
+      .get(to)
+      .into_iter()
+      .chain(net.lan_addrs.get(to))
+      .flatten()
+      .cloned()
+      .chain((!listen.ip().is_loopback()).then(
+        || match listen.ip() {
+          std::net::IpAddr::V4(ip) => ip.to_string(),
+          std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        },
+      ))
+      .collect(),
+  );
   net.core_listener =
     Some((listen.port(), listen.ip().is_loopback()));
   let url = crate::join::default_url_with(
@@ -262,13 +279,18 @@ pub(super) async fn switch_tunnels(
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let snap = crate::snapshot::load(&s.db).await?;
-  for (name, config) in move_tunnel_configs(&snap, p, restore)? {
-    crate::tunnel::switch_existing_rules(
-      &snap, &name, &config, cancel,
-    )
-    .await?;
-  }
-  Ok(())
+  let configs = move_tunnel_configs(&snap, p, restore)?;
+  // 等所有厂商请求结束后再决定是否回退，避免恢复与仍在切换的请求交错。
+  futures_util::future::join_all(configs.iter().map(
+    |(name, config)| {
+      crate::tunnel::switch_existing_rules(
+        &snap, name, config, cancel,
+      )
+    },
+  ))
+  .await
+  .into_iter()
+  .collect()
 }
 
 pub(super) struct GatewaySwitch {
@@ -461,7 +483,10 @@ async fn cutover_inner(
     ));
   }
   let changes = gateways(s, &p).await?;
-  let watch = p.cutover_timeout_secs.unwrap_or(90);
+  let watch = p
+    .cutover_timeout_secs
+    .unwrap_or(CORE_MOVE_WATCHDOG_SECS)
+    .max(CORE_MOVE_WATCHDOG_MIN_SECS);
   p.status.phase = "cutting_over".into();
   // 旧机停掉后永远不能靠冻结 TTL 自行恢复为可写。
   let persisted = p.clone();
@@ -588,7 +613,8 @@ async fn commit_inner(
   auth: Auth,
   req: CommitRequest,
 ) -> ApiResult<CoreMoveStatus> {
-  let _operation = s.core_move.operation.lock().await;
+  let _operation =
+    s.core_move.operation.try_lock().map_err(|_| busy())?;
   let mut p = checked_fence(s, &req.fence).await?;
   if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
@@ -603,18 +629,8 @@ async fn commit_inner(
   }
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  let local =
-    crate::core_node::require_verified_readonly(s, &cancel).await?;
-  if local.server != p.status.to || local.container_id.is_none() {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        "目标控制面的同机校验未通过",
-      )
-      .into(),
-    );
-  }
   let forced = req.force_fence && !s.hub.is_online(&p.status.from);
+  p.status.warnings = wait_for_agents(s, &p, forced)?;
   if !forced {
     let check = control(
       s,
@@ -633,7 +649,21 @@ async fn commit_inner(
       );
     }
   }
-  p.status.warnings = wait_for_agents(s, &p, forced)?;
+  let local = crate::core_node::require_verified_target(
+    s,
+    &p.status.to,
+    &cancel,
+  )
+  .await?;
+  if local.container_id.is_none() {
+    return Err(
+      ApiError::new(
+        ErrorCode::Conflict,
+        "目标控制面的同机校验未通过",
+      )
+      .into(),
+    );
+  }
   p.force_fenced = forced;
   if forced {
     p.status.warnings.push(format!(

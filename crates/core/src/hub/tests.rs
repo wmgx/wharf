@@ -1178,3 +1178,68 @@ async fn failed_core_probe_identifies_each_candidate_without_raw_errors()
     task.await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn commit_probe_ignores_the_old_persisted_core() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut state = crate::rules::tests::test_state();
+  Arc::get_mut(&mut state).unwrap().data_dir =
+    dir.path().to_path_buf();
+  state
+    .db
+    .call(|c| {
+      crate::db::set_setting(
+        c,
+        crate::core_node::SERVER_KEY,
+        Some("s1"),
+      )?;
+      crate::db::set_setting(
+        c,
+        crate::core_node::PUBKEY_KEY,
+        Some("s1"),
+      )
+    })
+    .await
+    .unwrap();
+  let (old, mut old_requests) = probe_connection(1, "s1");
+  state.hub.register("s1", old);
+  let (target, mut requests) = probe_connection(2, "s2");
+  state.hub.register("s2", target.clone());
+  let answer = async {
+    let CoreMsg::Request {
+      id,
+      op: AgentOp::ProbeCoreHost(probe),
+      ..
+    } = requests.recv().await.unwrap()
+    else {
+      panic!("应收到目标机同机挑战");
+    };
+    let token = std::fs::read_to_string(
+      dir.path().join(".core-probe").join(probe.challenge_id),
+    )
+    .unwrap();
+    lock(&target.pending)
+      .remove(&id)
+      .unwrap()
+      .done
+      .send(Ok(serde_json::json!({"token": token})))
+      .unwrap();
+  };
+  let cancel = CancellationToken::new();
+  let (local, ()) =
+    tokio::time::timeout(Duration::from_secs(5), async {
+      tokio::join!(
+        crate::core_node::require_verified_target(
+          &state, "s2", &cancel
+        ),
+        answer
+      )
+    })
+    .await
+    .unwrap();
+  assert_eq!(local.unwrap().server, "s2");
+  assert!(matches!(
+    old_requests.try_recv(),
+    Err(mpsc::error::TryRecvError::Empty)
+  ));
+}
