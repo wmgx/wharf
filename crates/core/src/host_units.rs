@@ -389,9 +389,9 @@ pub async fn action(
     );
   }
   let conn = s.hub.host_ops_v1_conn_id(&server)?;
-  let kind = format!("host_unit.{}", body.action.as_str());
+  let command = format!("systemctl {} {unit}", body.action.as_str());
   let audit =
-    shell::start(&s.db, &auth.name, &server, &kind, Some(&unit))
+    shell::start(&s.db, &auth.name, &server, "exec", Some(&command))
       .await?;
   let result = s
     .hub
@@ -542,7 +542,7 @@ mod action_tests {
       .db
       .call(|c| {
         c.query_row(
-          "SELECT count(*) FROM shell_log WHERE kind = 'host_unit.start' AND command = 'demo.service'",
+          "SELECT count(*) FROM shell_log WHERE kind = 'exec' AND command = 'systemctl start demo.service'",
           [],
           |r| r.get(0),
         )
