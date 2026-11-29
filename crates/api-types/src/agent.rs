@@ -240,6 +240,9 @@ pub enum AgentMsg {
     registry_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     obs_v1: bool,
+    /// 支持按已接管列表查询宿主机程序（放行 /lib/systemd 等）与批量采集。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_units_v2: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -637,6 +640,11 @@ pub enum AgentOp {
   Discover,
   /// 宿主机上 systemd 跑的、自己装的程序（只读），结果是 `Vec<HostUnit>`。
   HostUnits,
+  /// 带已接管名单的宿主机程序列表（放行已接管的 `/lib/systemd` 服务），结果是 `Vec<HostUnit>`。
+  HostUnitsWith {
+    #[serde(default)]
+    watched: Vec<String>,
+  },
   /// 结果是 [ExposureReport]。
   Exposure,
   /// 宿主机程序最近的日志（journalctl -u），结果是字符串。
