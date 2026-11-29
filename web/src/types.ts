@@ -794,25 +794,12 @@ export interface NoticeView {
   customized?: boolean;
 }
 
-export type NotifyChannelView = Gen.NotifyChannelView;
-
-export interface NotifyTestResult {
-  ok: boolean;
-  channels: {
-    channel: string;
-    ok: boolean;
-    status?: number | null;
-    duration_ms: number;
-    error?: string | null;
-  }[];
-}
-
 export interface AlertsView {
   include_logs?: boolean;
   rules: AlertRuleView[];
   notices: NoticeView[];
   firing: { rule: string; subject: string; title: string; since: number; ack?: AlertAckView | null }[];
-  history: { at: number; source: string; subject?: string | null; title: string; ok: boolean; skipped?: string | null }[];
+  history: { at: number; source: string; title: string; ok: boolean; skipped?: string | null }[];
   builtin_suppressions?: BuiltinSuppressionView[];
   suppressions?: AlertSuppressionView[];
   service_overrides?: ServiceAlertOverrideView[];

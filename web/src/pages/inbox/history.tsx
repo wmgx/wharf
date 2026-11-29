@@ -11,9 +11,7 @@ export function History() {
   const nameOf = (id: string) =>
     id === "daily_digest"
       ? "每日汇总"
-      : id === "notify"
-        ? "通知出口"
-        : (v.rules.find((r) => r.id === id)?.name ?? v.notices.find((n) => n.id === id)?.name ?? id);
+      : (v.rules.find((r) => r.id === id)?.name ?? v.notices.find((n) => n.id === id)?.name ?? id);
   return (
     <>
       <SectionTitle count={v.history.length}>最近推送</SectionTitle>
@@ -23,9 +21,6 @@ export function History() {
             <div key={i} className="flex flex-wrap items-center gap-2">
               <span className="w-24 shrink-0 text-xs text-muted-foreground tabular-nums">{clock(h.at)}</span>
               <StatusBadge tone={h.ok ? "ok" : "bad"}>{h.ok ? "恢复" : "告警"}</StatusBadge>
-              {h.subject && (
-                <span className="font-mono text-xs text-muted-foreground">{h.subject}</span>
-              )}
               <span className="min-w-0">{h.title}</span>
               {h.skipped && <span className="text-xs text-muted-foreground">（没发：{h.skipped}）</span>}
               <span className="ml-auto text-xs text-muted-foreground">{nameOf(h.source)}</span>
