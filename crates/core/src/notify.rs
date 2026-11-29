@@ -342,13 +342,13 @@ pub async fn list_channels(
 }
 
 fn validate_channel_url(raw: &str) -> Result<reqwest::Url, SendErr> {
-  let trimmed = raw.trim();
-  if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+  if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
     return Err(SendErr::Permanent(
       ApiError::invalid("通知地址包含非法控制字符")
         .with_hint("重新设置对应通知密钥"),
     ));
   }
+  let trimmed = raw.trim();
   let url = reqwest::Url::parse(trimmed).map_err(|_| {
     SendErr::Permanent(
       ApiError::invalid("通知地址格式不对")
