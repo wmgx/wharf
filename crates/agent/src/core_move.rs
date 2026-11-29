@@ -109,47 +109,34 @@ pub async fn check(
       return Err(ApiError::invalid("源控制面容器 ID 不合法"));
     }
     let container = crate::upgrade::inspect(docker, &id, ctx).await?;
-    let source_image_id = container["Image"]
+    let Some(named) = container["Config"]["Image"]
       .as_str()
-      .ok_or_else(|| failed("无法识别旧控制面镜像 ID"))?;
-    let image =
-      crate::upgrade::inspect(docker, source_image_id, ctx).await?;
-    let configured = container["Config"]["Image"]
-      .as_str()
-      .ok_or_else(|| failed("无法识别旧控制面镜像引用"))?;
-    let named = image_reference(configured, None).or_else(|_| {
-      image["RepoTags"]
+      .and_then(|configured| image_reference(configured, None).ok())
+    else {
+      return Ok(CoreMoveCheckResult::default());
+    };
+    let (registry, path, _) = crate::docker::split_image(&named.0);
+    let mut digest = named.1;
+    if digest.is_none()
+      && let Some(source_image_id) = container["Image"].as_str()
+    {
+      let image =
+        crate::upgrade::inspect(docker, source_image_id, ctx).await?;
+      digest = image["RepoDigests"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .find_map(|tag| image_reference(tag, None).ok())
-        .ok_or_else(|| {
-          failed("无法识别旧控制面镜像名称，请显式指定 --image")
-        })
-    })?;
-    let (registry, path, _) = crate::docker::split_image(&named.0);
-    let digest = named
-      .1
-      .or_else(|| {
-        image["RepoDigests"]
-          .as_array()
-          .into_iter()
-          .flatten()
-          .filter_map(serde_json::Value::as_str)
-          .filter_map(|reference| reference.split_once('@'))
-          .find_map(|(name, digest)| {
-            let (r, p, _) = crate::docker::split_image(name);
-            (r == registry && p == path && valid_image_id(digest))
-              .then(|| digest.to_string())
-          })
-      })
-      .ok_or_else(|| {
-        failed("旧控制面镜像没有可拉取的 digest，请显式指定 --image")
-      })?;
+        .filter_map(|reference| reference.split_once('@'))
+        .find_map(|(name, digest)| {
+          let (r, p, _) = crate::docker::split_image(name);
+          (r == registry && p == path && valid_image_id(digest))
+            .then(|| digest.to_string())
+        });
+    }
     return Ok(CoreMoveCheckResult {
       source_image: Some(named.0),
-      source_image_digest: Some(digest),
+      source_image_digest: digest,
       ..Default::default()
     });
   }

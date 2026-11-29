@@ -84,20 +84,39 @@ pub async fn doctor(
 ) -> ApiResult<DoctorReport> {
   auth.require(Perm::Read)?;
   let scope = q.scope()?;
-  if scope == DoctorScope::All && auth.services.is_none() {
+  let all = scope == DoctorScope::All && auth.services.is_none();
+  let scoped =
+    matches!(scope, DoctorScope::Host(_) | DoctorScope::Service(_));
+  let write = (all || scoped)
+    .then(|| s.core_move.background_write("GET /api/doctor"))
+    .flatten();
+  let report = if all {
     let (mut report, vendors) = tokio::try_join!(
       run(&s, &scope, true, None),
       crate::vendor_checks::checks(&s),
     )?;
     report.vendors = vendors;
-    crate::vendor_checks::record(&s, &report.vendors).await;
-    crate::probe::observe_routes(&s, &report.routes).await;
+    report
+  } else {
+    run(&s, &scope, true, Some(&auth)).await?
+  };
+  let report = if let Some(write) = write {
+    tokio::spawn(async move {
+      let _write = write;
+      if all {
+        crate::vendor_checks::record(&s, &report.vendors).await;
+      }
+      crate::probe::observe_routes(&s, &report.routes).await;
+      report
+    })
+    .await
+    .map_err(|_| ApiError::internal("巡检结果写入任务异常结束"))?
+  } else {
+    report
+  };
+  if all {
     remember(report.clone());
-    return Ok(Json(report));
-  }
-  let report = run(&s, &scope, true, Some(&auth)).await?;
-  if matches!(scope, DoctorScope::Host(_) | DoctorScope::Service(_)) {
-    crate::probe::observe_routes(&s, &report.routes).await;
+  } else if scoped {
     remember_routes(&report.routes);
   }
   Ok(Json(report))
@@ -144,7 +163,8 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) = state.core_move.background_write("巡检")
+      {
         match run(&state, &DoctorScope::All, false, None).await {
           Ok(report) => {
             crate::probe::observe(&state, &report).await;

@@ -327,6 +327,11 @@ pub fn sync_if_stale(
   if !stale {
     return;
   }
+  let Some(write) =
+    state.core_move.background_write("刷新边缘应用缓存")
+  else {
+    return;
+  };
   {
     let mut running = state
       .edge_syncing
@@ -340,6 +345,7 @@ pub fn sync_if_stale(
   let state = state.clone();
   let name = name.to_string();
   tokio::spawn(async move {
+    let _write = write;
     if let Ok(snap) = snapshot::load(&state.db).await
       && let Err(e) = sync_app(&state, &snap, &name, false).await
     {

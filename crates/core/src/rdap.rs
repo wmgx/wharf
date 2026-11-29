@@ -152,7 +152,8 @@ pub fn spawn(state: Arc<AppState>) {
     };
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("查询域名注册")
         && let Err(e) = round(&state, &client).await
       {
         tracing::warn!("到期检查失败：{}", e.message);

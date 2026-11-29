@@ -193,8 +193,17 @@ async fn authenticate(
     }
   };
   let unauthorized = || AppError::from(invalid_token());
+  let skip_activity =
+    parts.extensions.get::<SkipAuthActivity>().is_some();
+  let write_admitted = parts
+    .extensions
+    .get::<crate::core_move::WriteAdmitted>()
+    .is_some();
+  let activity = (!skip_activity && !write_admitted)
+    .then(|| state.core_move.background_write("记录登录活动"))
+    .flatten();
   let track_activity =
-    parts.extensions.get::<SkipAuthActivity>().is_none();
+    !skip_activity && (write_admitted || activity.is_some());
   let token = parts
     .headers
     .get(axum::http::header::AUTHORIZATION)

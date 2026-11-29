@@ -61,6 +61,7 @@ pub fn hash(content: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Net {
   pub core_server: Option<String>,
+  pub core_ips: Option<std::collections::BTreeSet<String>>,
   pub core_listener: Option<(u16, bool)>,
   pub acme_dns_url: Option<String>,
   pub gate_public: Option<String>,

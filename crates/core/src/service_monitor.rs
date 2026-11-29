@@ -670,13 +670,17 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      if let Some(_write) = ports.core_move.background_write().await {
+      if let Some(_write) =
+        ports.core_move.background_write("检测端口占用")
+      {
         check_ports(&ports).await;
       }
     }
   });
   tokio::spawn(async move {
-    if let Some(_write) = state.core_move.background_write().await {
+    if let Some(_write) =
+      state.core_move.background_write("检查服务状态")
+    {
       sync_watches(&state, None).await;
     }
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -685,7 +689,9 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       tick.tick().await;
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("采集服务状态")
+      {
         tokio::join!(logs(&state), heartbeat::round(&state));
       }
     }

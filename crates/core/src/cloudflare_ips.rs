@@ -188,7 +188,7 @@ pub fn spawn(state: std::sync::Arc<crate::state::AppState>) {
     }
     loop {
       let delay = if let Some(_write) =
-        state.core_move.background_write().await
+        state.core_move.background_write("刷新 Cloudflare 地址")
       {
         match sync(&state.db).await {
           Ok(()) => EXPIRES,

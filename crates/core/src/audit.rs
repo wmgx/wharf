@@ -141,6 +141,10 @@ pub async fn layer(
   mut req: Request,
   next: Next,
 ) -> Response {
+  let admitted = req
+    .extensions()
+    .get::<crate::core_move::WriteAdmitted>()
+    .cloned();
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let started = Instant::now();
@@ -186,6 +190,16 @@ pub async fn layer(
       && actor.is_some()
       && (required || should_record(&method, &path)))
   {
+    let _write = if admitted.is_some() {
+      None
+    } else {
+      let Some(write) =
+        state.core_move.background_write("记录 API 审计")
+      else {
+        return resp;
+      };
+      Some(write)
+    };
     let (actor, detail) = rejection.map_or_else(
       || (actor.unwrap_or_else(|| "anonymous".into()), detail),
       |(actor, detail)| (actor, Some(detail)),
@@ -233,6 +247,15 @@ pub async fn layer(
     }
     let result = if let Some(id) = started_row {
       finish_started(&state, id, row).await
+    } else if required && admitted.is_some() {
+      // 文件日志的强制审计即使在客户端断开后也要完成。
+      state
+        .db
+        .call(move |c| {
+          let _write = admitted;
+          insert_on(c, row).map(|_| ())
+        })
+        .await
     } else {
       insert(&state, row).await
     };
@@ -494,9 +517,10 @@ pub async fn login_event(
   actor: &str,
   source: String,
 ) {
-  if state.core_move.frozen() {
+  let Some(_write) = state.core_move.background_write("记录登录审计")
+  else {
     return;
-  }
+  };
   let _ = insert(
     state,
     AuditEntry {

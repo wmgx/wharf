@@ -13,6 +13,7 @@ use std::{
 };
 
 use axum::{
+  Extension,
   extract::{
     Path, Query, State, WebSocketUpgrade,
     ws::{Message, WebSocket},
@@ -106,6 +107,7 @@ pub async fn open(
 pub async fn open_host(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Path(name): Path<String>,
   Query(q): Query<OpenQuery>,
   ws: WebSocketUpgrade,
@@ -148,7 +150,8 @@ pub async fn open_host(
     cols: q.cols,
     rows: q.rows,
   };
-  Ok(ws.on_upgrade(move |socket| {
+  Ok(ws.on_upgrade(move |socket| async move {
+    let _write = write;
     session(
       s,
       name,
@@ -156,6 +159,7 @@ pub async fn open_host(
       socket,
       Some(audit_id),
     )
+    .await;
   }))
 }
 

@@ -62,7 +62,7 @@ pub(crate) fn default_url_with(
   port: u16,
   public_url: Option<&str>,
 ) -> Option<String> {
-  let own = own_ipv4s();
+  let own = core_ips(net);
   core_routes(world, net, net.core_server.as_deref(), &own, port)
     .into_iter()
     .next()
@@ -130,17 +130,19 @@ pub fn route_urls(
   core_routes(world, net, server.as_deref(), &own, port)
     .into_iter()
     .map(|h| {
-      let scheme = world
-        .route_gateway(&world.routes[&h].spec)
-        .and_then(|g| world.gateways.get(g))
-        .filter(|g| {
-          g.spec.tls == wharf_api_types::spec::GatewayTls::Off
-        })
-        .map(|_| "http")
-        .unwrap_or("https");
-      format!("{scheme}://{h}")
+      let gw = world
+        .live_gateway(&h, &world.routes[&h].spec)
+        .and_then(|name| world.gateways.get(name));
+      views::route_url(&h, gw.map(|g| &g.spec))
     })
     .collect()
+}
+
+fn core_ips(net: &Net) -> std::borrow::Cow<'_, BTreeSet<String>> {
+  match &net.core_ips {
+    Some(ips) => std::borrow::Cow::Borrowed(ips),
+    None => std::borrow::Cow::Owned(own_ipv4s()),
+  }
 }
 
 pub(crate) fn own_ipv4s() -> BTreeSet<String> {
@@ -168,7 +170,7 @@ pub(crate) fn is_core_route(
   port: u16,
 ) -> bool {
   core_upstream(route, port).is_some_and(|host| {
-    let own = own_ipv4s();
+    let own = core_ips(net);
     is_core_upstream(
       world,
       net,

@@ -40,6 +40,7 @@ pub async fn exec(
   State(state): State<Arc<AppState>>,
   auth: Auth,
   Extension(slot): Extension<AuditSlot>,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Path(service): Path<String>,
   Query(query): Query<ExecQuery>,
   Json(req): Json<Request>,
@@ -99,6 +100,7 @@ pub async fn exec(
     )
     .await?;
   let run = Execution {
+    _write: write,
     state,
     conn,
     server: server.clone(),
@@ -145,6 +147,7 @@ pub async fn exec(
 }
 
 struct Execution {
+  _write: crate::core_move::WriteAdmitted,
   state: Arc<AppState>,
   conn: u64,
   server: String,

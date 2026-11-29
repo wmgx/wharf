@@ -442,7 +442,8 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(180)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("检查端口暴露")
         && let Ok(snap) = snapshot::load(&state.db).await
       {
         LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(

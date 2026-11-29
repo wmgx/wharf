@@ -120,7 +120,8 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(FIRST_TICK).await;
     let mut records: HashMap<String, Record> = HashMap::new();
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("自动修复")
         && let Err(e) = tick(&state, &mut records).await
       {
         tracing::warn!("巡检失败：{e}");

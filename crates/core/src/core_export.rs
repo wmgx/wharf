@@ -477,13 +477,7 @@ async fn build(
   build_locked(state, password, cancel).await
 }
 
-pub(crate) async fn build_locked(
-  state: Arc<AppState>,
-  password: String,
-  cancel: CancellationToken,
-) -> Result<(TempDir, PathBuf, u64, String), ApiError> {
-  let _key = state.key.operation.lock().await;
-  let data_dir = &state.data_dir;
+fn check_export_space(data_dir: &Path) -> Result<(), ApiError> {
   let needed = ["wharf.db", "wharf.db-wal"]
     .iter()
     .try_fold(0_u64, |sum, name| {
@@ -498,6 +492,56 @@ pub(crate) async fn build_locked(
   if db_snapshot::free_bytes(data_dir)? < needed {
     return Err(conflict("磁盘空间不足，无法导出控制面备份"));
   }
+  Ok(())
+}
+
+fn export_keys(
+  dir: &Path,
+  files: &mut Vec<Artifact>,
+) -> Result<Vec<Vec<u8>>, ApiError> {
+  let mut keys = Vec::new();
+  // 密钥与 token 直接送进加密流，暂存目录仅用于 SQLite。
+  for name in REQUIRED[1..].iter().chain(OPTIONAL.iter()) {
+    match open_regular(&dir.join(name)) {
+      Ok(source) => {
+        let mut bytes = Vec::new();
+        source
+          .take(65537)
+          .read_to_end(&mut bytes)
+          .map_err(io_error)?;
+        if bytes.len() > 65536 {
+          return Err(conflict("控制面凭据文件超出大小限制"));
+        }
+        files.push(Artifact {
+          name: (*name).into(),
+          size: bytes.len() as u64,
+          sha256: hex::encode(Sha256::digest(&bytes)),
+        });
+        keys.push(bytes);
+      }
+      Err(e)
+        if e.kind() == io::ErrorKind::NotFound
+          && OPTIONAL.contains(name) => {}
+      Err(e) => return Err(io_error(e)),
+    }
+  }
+  Ok(keys)
+}
+
+pub(crate) fn preflight(data_dir: &Path) -> Result<(), ApiError> {
+  check_export_space(data_dir)?;
+  export_keys(data_dir, &mut Vec::new())?;
+  Ok(())
+}
+
+pub(crate) async fn build_locked(
+  state: Arc<AppState>,
+  password: String,
+  cancel: CancellationToken,
+) -> Result<(TempDir, PathBuf, u64, String), ApiError> {
+  let _key = state.key.operation.lock().await;
+  let data_dir = &state.data_dir;
+  check_export_space(data_dir)?;
   let stage = TempDir::new(data_dir, ".wharf-export-stage-")?;
   let output = TempDir::new(data_dir, ".wharf-export-out-")?;
   let path = output.0.join("backup.enc");
@@ -533,32 +577,7 @@ pub(crate) async fn build_locked(
   let exported = path.clone();
   let (size, sha256) = tokio::task::spawn_blocking(move || {
     let mut files = vec![Artifact::read(&stage.0, "wharf.db")?];
-    let mut keys = Vec::new();
-    // 密钥与 token 直接送进加密流，暂存目录仅用于 SQLite。
-    for name in REQUIRED[1..].iter().chain(OPTIONAL.iter()) {
-      match open_regular(&dir.join(name)) {
-        Ok(source) => {
-          let mut bytes = Vec::new();
-          source
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-          if bytes.len() > 65536 {
-            return Err(conflict("控制面凭据文件超出大小限制"));
-          }
-          files.push(Artifact {
-            name: (*name).into(),
-            size: bytes.len() as u64,
-            sha256: hex::encode(Sha256::digest(&bytes)),
-          });
-          keys.push(bytes);
-        }
-        Err(e)
-          if e.kind() == io::ErrorKind::NotFound
-            && OPTIONAL.contains(name) => {}
-        Err(e) => return Err(io_error(e)),
-      }
-    }
+    let keys = export_keys(&dir, &mut files)?;
     let manifest = Manifest {
       format: FORMAT.into(),
       created_at: chrono::Utc::now(),

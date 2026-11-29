@@ -447,7 +447,9 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(90)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("采集服务指标")
+      {
         round(&state).await;
       }
       tokio::time::sleep(TICK).await;
@@ -527,6 +529,8 @@ async fn round(state: &Arc<AppState>) {
           .and_then(|row| target(&state, &current, &name, row))
           .as_ref()
           == Some(&observed)
+        && let Some(_write) =
+          state.core_move.background_write("记录服务探针结果")
       {
         record(&state, &name, observed, at, ok, &detail, false).await;
       }

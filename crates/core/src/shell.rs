@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{
-  Json,
+  Extension, Json,
   extract::{Path as AxumPath, Query, State},
   response::{IntoResponse, Response},
 };
@@ -71,18 +71,11 @@ impl ExecRequest {
   }
 }
 
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-  fn drop(&mut self) {
-    self.0.cancel();
-  }
-}
-
 /// `POST /api/servers/{name}/exec`
 pub async fn exec(
   State(state): State<Arc<AppState>>,
   auth: Auth,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   AxumPath(name): AxumPath<String>,
   Query(query): Query<ExecQuery>,
   Json(req): Json<ExecRequest>,
@@ -96,10 +89,16 @@ pub async fn exec(
   )?;
   let mut job = req.job()?;
   if !query.stream {
-    return Ok(
-      Json(run_host(state, &auth.name, name, job).await?)
-        .into_response(),
-    );
+    let cancel = CancellationToken::new();
+    let _cancel = cancel.clone().drop_guard();
+    let result = tokio::spawn(async move {
+      let _write = write;
+      run_host_cancellable(state, &auth.name, name, job, None, cancel)
+        .await
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    return Ok(Json(result).into_response());
   }
   let (conn, supported) = state.hub.host_exec_connection(&name)?;
   job.stream = supported;
@@ -109,6 +108,7 @@ pub async fn exec(
   Ok(exec_stream::response(
     snap.log_values.as_ref().clone(),
     move |progress, cancel| async move {
+      let _write = write;
       run_audited(
         state,
         name,
@@ -123,16 +123,7 @@ pub async fn exec(
   ))
 }
 
-/// 在宿主机执行一次命令：检查开关、记审计。页面、CLI 和定时任务共用。
-pub async fn run_host(
-  state: Arc<AppState>,
-  actor: &str,
-  name: String,
-  job: HostExecJob,
-) -> Result<HostExecResponse, ApiError> {
-  run_host_with_audit(state, actor, name, job, None).await
-}
-
+#[cfg(test)]
 pub async fn run_host_with_audit(
   state: Arc<AppState>,
   actor: &str,
@@ -182,10 +173,7 @@ pub async fn run_host_cancellable(
     return Err(error);
   }
 
-  let _cancel_on_drop = CancelOnDrop(cancel.clone());
-  tokio::spawn(run_audited(state, name, job, audit_id, None, cancel))
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
+  run_audited(state, name, job, audit_id, None, cancel).await
 }
 
 async fn run_audited(
@@ -499,9 +487,12 @@ mod tests {
         "stdout":"hi","stderr":"","truncated":false,"duration_ms":1,"output_bytes":2}))
     });
     state.hub.enable_mock_host_shell("s1");
+    let write =
+      crate::core_move::WriteAdmitted::for_test(&state.core_move);
     let response = exec(
       State(state),
       auth([Perm::Host, Perm::Admin], false),
+      Extension(write),
       AxumPath("s1".into()),
       Query(ExecQuery { stream: true }),
       Json(ExecRequest {

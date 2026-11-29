@@ -147,7 +147,7 @@ head -c 128 "$f""#,
       "_",
       challenge,
     ])
-    .timeout(Duration::from_secs(20))
+    .timeout(Duration::from_secs(60))
     .run(ctx)
     .await;
   match out {

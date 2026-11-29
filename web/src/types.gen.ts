@@ -784,6 +784,7 @@ export interface CoreMovePlan {
   core_routes: string[];
   core_url: string;
   from: string;
+  image: string;
   listen: string;
   memory_bytes: number;
   memory_swap_bytes: number;

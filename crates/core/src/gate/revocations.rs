@@ -177,7 +177,22 @@ pub(crate) async fn list(
     &mut key,
   )
   .map_err(|_| unauthorized())?;
-  callback_mac(&s.db.call(|c| callback_seed(c)).await?)
+  let activity = s.core_move.background_write("初始化门禁回调密钥");
+  let can_initialize = activity.is_some();
+  let seed = s
+    .db
+    .call(move |c| {
+      if !can_initialize
+        && db::setting(c, SEED)?.is_none()
+        && db::setting(c, super::RT_SEED)?.is_none()
+      {
+        return Err(unauthorized());
+      }
+      callback_seed(c)
+    })
+    .await?;
+  drop(activity);
+  callback_mac(&seed)
     .verify_slice(&key)
     .map_err(|_| unauthorized())?;
   let values = s

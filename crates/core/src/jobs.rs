@@ -72,7 +72,7 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
       if let Some(_write) =
-        cleanup_state.core_move.background_write().await
+        cleanup_state.core_move.background_write("刷新清理清单")
         && let Err(e) =
           crate::data_cleanup::refresh_cache(&cleanup_state).await
       {
@@ -87,7 +87,7 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
       if let Some(_write) =
-        reach_state.core_move.background_write().await
+        reach_state.core_move.background_write("探测机器连通性")
         && let Err(e) = crate::network::probe_all(&reach_state).await
       {
         tracing::warn!("探测机器之间的连通性失败：{e}");
@@ -99,7 +99,7 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
       if let Some(_write) =
-        edge_state.core_move.background_write().await
+        edge_state.core_move.background_write("同步边缘应用")
         && !edge_state.is_safe_mode()
         && let Err(e) = crate::edge_sync::sync_all(&edge_state).await
       {
@@ -115,7 +115,9 @@ pub fn spawn(state: Arc<AppState>) {
         tokio::time::sleep(TICK).await;
         continue;
       }
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("运行备份、清理和指标压缩")
+      {
         if let Err(e) = cleanups(&state).await {
           tracing::warn!("清理迁移留下的旧数据失败：{e}");
         }

@@ -147,7 +147,8 @@ pub fn spawn(state: std::sync::Arc<crate::state::AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(15)).await;
     loop {
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("刷新组网地址")
         && let Err(error) = sync(&state.db).await
       {
         tracing::warn!("同步 Tailscale 设备地址失败：{error}");

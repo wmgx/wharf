@@ -157,7 +157,11 @@ pub async fn record_and_notify(
   let zone = classify_zone(key);
   let triggered = table().record_at(scope, zone, key, Instant::now());
   let Some(event) = triggered else { return };
-  notify(state, event, target).await;
+  if let Some(_write) =
+    state.core_move.background_write("记录凭据锁定事件")
+  {
+    notify(state, event, target).await;
+  }
 }
 
 async fn notify(

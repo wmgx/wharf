@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{AgentOp, CoreMoveCheckJob},
+  agent::{AgentOp, CoreMoveCheckJob, CoreMoveCheckResult},
   spec::GatewayKind,
   view::{CoreMovePlan, CoreMovePreflight},
 };
@@ -28,6 +28,7 @@ pub struct PlanQuery {
   pub(super) to: String,
   listen: Option<SocketAddr>,
   core_url: Option<String>,
+  image: Option<String>,
   backup_to: Option<String>,
   memory: Option<u64>,
   memory_swap: Option<u64>,
@@ -46,7 +47,7 @@ pub async fn plan(
   axum::extract::Query(req): axum::extract::Query<PlanQuery>,
 ) -> ApiResult<CoreMovePlan> {
   require_move(&auth)?;
-  Ok(Json(make_plan(&s, req).await?))
+  Ok(Json(make_plan(&s, req).await?.0))
 }
 
 fn memory_ok(
@@ -79,22 +80,39 @@ pub(super) fn route_agents<'a>(
 pub(super) async fn make_plan(
   s: &AppState,
   req: PlanQuery,
-) -> Result<CoreMovePlan, ApiError> {
+) -> Result<
+  (
+    CoreMovePlan,
+    String,
+    crate::snapshot::Snapshot,
+    Option<String>,
+  ),
+  ApiError,
+> {
   let snap = crate::snapshot::load(&s.db).await?;
   let world = &snap.world;
-  let from = crate::core_node::server_of(&snap).ok_or_else(|| {
-    ApiError::invalid("还未识别现控制面所在的服务器")
-      .suggest("wharf ops core addresses")
-  })?;
-  if from == req.to {
-    return Err(ApiError::invalid("目标机已经是控制面所在服务器"));
-  }
   if !world.servers.contains_key(&req.to) {
     return Err(crate::world::server_not_found(&req.to));
   }
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let source =
+    crate::core_node::require_verified_readonly(s, &cancel).await?;
+  let from = source.server.clone();
+  let container_id =
+    source.container_id.clone().ok_or_else(|| {
+      ApiError::invalid("无法确认旧控制面的容器所在服务器")
+    })?;
+  if !world.servers.contains_key(&from) {
+    return Err(crate::world::server_not_found(&from));
+  }
+  if from == req.to {
+    return Err(ApiError::invalid("目标机已经是控制面所在服务器"));
+  }
   s.hub.require_core_move(&from)?;
   s.hub.require_core_move(&req.to)?;
-  let net = snap.net(world);
+  let mut net = snap.net(world);
+  net.core_server = Some(from.clone());
   let private_pair = net.private.contains_key(&from)
     && net.private.contains_key(&req.to);
   let transfer = match req.via.as_deref().unwrap_or("auto") {
@@ -143,6 +161,22 @@ pub(super) async fn make_plan(
   {
     return Err(ApiError::invalid("监听地址不属于目标服务器"));
   }
+  let core_url = req
+    .core_url
+    .or_else(|| {
+      crate::join::route_urls(world, &net, s.listen_port)
+        .into_iter()
+        .next()
+    })
+    .ok_or_else(|| {
+      ApiError::invalid(
+        "没有控制面路由，需通过 --core-url 指定新控制面地址",
+      )
+    })?;
+  validate_url(&core_url)?;
+  if transfer != "core-http" && s.core_move.listen.is_none() {
+    return Err(ApiError::internal("无法读取源控制面的监听地址"));
+  }
   let core_routes =
     move_routes(world, &net, s.listen_port, &req.to, listen)?;
   for gateway in core_routes
@@ -170,23 +204,6 @@ pub(super) async fn make_plan(
   {
     s.hub.require_core_move(server)?;
   }
-  let core_url = if let Some(url) = req.core_url {
-    validate_url(&url)?;
-    url
-  } else if core_routes.is_empty() {
-    return Err(ApiError::invalid(
-      "没有控制面路由，需通过 --core-url 指定新控制面地址",
-    ));
-  } else {
-    s.public_url
-      .clone()
-      .or_else(|| {
-        crate::join::route_urls(world, &net, s.listen_port)
-          .into_iter()
-          .next()
-      })
-      .ok_or_else(|| ApiError::invalid("无法确定控制面连接地址"))?
-  };
   let backup_target =
     s.db.call(|c| crate::core_backup::target(c)).await?;
   let backup_to = backup_destination(
@@ -204,6 +221,44 @@ pub(super) async fn make_plan(
       "内存至少为 64 MiB，内存与 swap 总上限不能低于内存上限",
     ));
   }
+  crate::core_export::preflight(&s.data_dir)?;
+  if transfer == "direct" {
+    crate::link::require_reach(
+      s,
+      &net,
+      &from,
+      &req.to,
+      "直连搬迁",
+      crate::link::ProbeMode::Plan,
+    )
+    .await?;
+  }
+  if let Some(backup) = &backup_to {
+    for server in [&req.to, backup] {
+      crate::backup::require_safe_backup(s, server)?;
+      crate::backup::require_isolation(s, server)?;
+      if !s.hub.supports_backup_move(server)
+        || !net.private.contains_key(server)
+      {
+        return Err(ApiError::invalid(format!(
+          "备份服务器 {server} 需要内网地址和支持备份迁移的 agent"
+        )));
+      }
+    }
+    crate::link::require_reach(
+      s,
+      &net,
+      &req.to,
+      backup,
+      "迁移备份仓库",
+      crate::link::ProbeMode::Plan,
+    )
+    .await?;
+    crate::backup_move::check_for_core_move(
+      s, &snap, &req.to, backup, &cancel,
+    )
+    .await?;
+  }
   let base = s
     .data_dir
     .join("wharf.db")
@@ -219,8 +274,6 @@ pub(super) async fn make_plan(
     .saturating_add(wal)
     .saturating_mul(3)
     .saturating_add(64 * MIB);
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
   let preflight: CoreMovePreflight = s
     .hub
     .call(
@@ -242,6 +295,26 @@ pub(super) async fn make_plan(
     memory_swap_bytes,
     needed_disk_bytes,
   )?;
+  let image = if let Some(image) = req.image {
+    image
+  } else {
+    let info: CoreMoveCheckResult = source
+      .call(
+        s,
+        AgentOp::CoreMoveCheck(CoreMoveCheckJob {
+          listen,
+          source_container: Some(container_id.clone()),
+        }),
+        PROBE,
+        None,
+        &cancel,
+      )
+      .await?;
+    info.source_image.zip(info.source_image_digest)
+      .map(|(image, digest)| format!("{image}@{digest}"))
+      .or_else(crate::agent_upgrade::core_build_image)
+      .ok_or_else(|| ApiError::invalid("旧镜像没有可拉取的 digest，且控制面没有构建号，请显式指定 --image"))?
+  };
   let mut warnings = Vec::new();
   let (links, _) =
     crate::quality::view(&[from.clone(), req.to.clone()]);
@@ -277,26 +350,42 @@ pub(super) async fn make_plan(
       ));
     }
   }
-  Ok(CoreMovePlan {
-    from,
-    to: req.to,
-    listen: listen.to_string(),
-    core_url,
-    core_routes,
-    transfer: transfer.into(),
-    transfer_timeout_secs: req.transfer_timeout_secs,
-    bwlimit_kbps: req.bwlimit,
-    memory_bytes,
-    memory_swap_bytes,
-    needed_disk_bytes,
-    preflight,
-    backup_to,
-    warnings,
-    archive_existing: req.archive_existing,
-  })
+  Ok((
+    CoreMovePlan {
+      from,
+      to: req.to,
+      listen: listen.to_string(),
+      core_url,
+      image,
+      core_routes,
+      transfer: transfer.into(),
+      transfer_timeout_secs: req.transfer_timeout_secs,
+      bwlimit_kbps: req.bwlimit,
+      memory_bytes,
+      memory_swap_bytes,
+      needed_disk_bytes,
+      preflight,
+      backup_to,
+      warnings,
+      archive_existing: req.archive_existing,
+    },
+    container_id,
+    snap,
+    backup_target,
+  ))
 }
 
-pub(super) fn validate_url(url: &str) -> Result<(), ApiError> {
+fn validate_url(url: &str) -> Result<(), ApiError> {
+  if crate::caddy_validate::valid_public_url(url) {
+    Ok(())
+  } else {
+    Err(ApiError::invalid(
+      "控制面连接地址不符合 WHARF_PUBLIC_URL 的启动要求",
+    ))
+  }
+}
+
+pub(super) fn validate_source_url(url: &str) -> Result<(), ApiError> {
   let parsed = reqwest::Url::parse(url)
     .map_err(|_| ApiError::invalid("控制面连接地址无效"))?;
   if !matches!(parsed.scheme(), "http" | "https")

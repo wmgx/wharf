@@ -21,6 +21,8 @@ use crate::{
   db, hub::ProgressFn, snapshot::Snapshot, state::AppState,
 };
 
+const PROBE_SECS: u64 = 75;
+
 pub const SERVER_KEY: &str = "core.server";
 pub const PUBKEY_KEY: &str = "core.server_key";
 
@@ -55,8 +57,6 @@ impl VerifiedCore {
   }
 }
 
-static VERIFY: tokio::sync::Mutex<()> =
-  tokio::sync::Mutex::const_new(());
 pub fn server_of(snap: &Snapshot) -> Option<String> {
   snap
     .core_server
@@ -89,10 +89,6 @@ pub fn spawn_probe_on_connect(
   closed: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
-    let Some(_write) = state.core_move.background_write().await
-    else {
-      return;
-    };
     let persisted = tokio::select! {
       biased;
       _ = closed.cancelled() => return,
@@ -112,10 +108,12 @@ pub fn spawn_probe_on_connect(
       }
       Err(e) => Err(e),
     };
-    if let Err(e) = result {
-      tracing::debug!(
-        "服务器 {server} 的上线校验未完成：{:?}",
-        e.code
+    if let Err(e) = result
+      && e.code != ErrorCode::Cancelled
+    {
+      tracing::warn!(
+        "服务器 {server} 的上线校验未完成：{}",
+        probe_reason(Some(e.code))
       );
     }
   })
@@ -125,27 +123,27 @@ pub async fn require_verified(
   state: &AppState,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  require_verified_with(state, true, cancel).await
+  find_verified(state, true, cancel).await
 }
 
 pub(crate) async fn require_verified_readonly(
   state: &AppState,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  require_verified_with(state, false, cancel).await
+  find_verified(state, false, cancel).await
 }
 
-async fn require_verified_with(
+pub(super) async fn require_verified_target(
   state: &AppState,
-  persist: bool,
+  server: &str,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
-  let _guard = tokio::select! {
-    biased;
-    _ = cancel.cancelled() => return Err(cancelled()),
-    guard = VERIFY.lock() => guard,
-  };
-  find_verified(state, persist, cancel).await
+  match probe_one(state, server, None, None, false, cancel).await {
+    Ok(Some(node)) => Ok(node),
+    result => {
+      Err(no_verified_core(false, &[probe_failure(server, result)?]))
+    }
+  }
 }
 
 async fn find_verified(
@@ -153,42 +151,115 @@ async fn find_verified(
   persist: bool,
   cancel: &CancellationToken,
 ) -> Result<VerifiedCore, ApiError> {
+  use futures_util::{StreamExt, stream::FuturesUnordered};
+
+  if cancel.is_cancelled() {
+    return Err(cancelled());
+  }
   let persisted = state.db.call(|c| load_persisted(c)).await?;
   let (mut candidates, legacy) = state.hub.core_probe_servers();
-  candidates.sort_unstable_by_key(|name| {
-    persisted.as_ref().is_none_or(|p| &p.0 != name)
-  });
-  for server in candidates {
-    if cancel.is_cancelled() {
-      return Err(cancelled());
-    }
-    match probe_one(
+  let mut failures = Vec::new();
+  if let Some((server, _)) = persisted.as_ref()
+    && let Some(i) = candidates.iter().position(|name| name == server)
+  {
+    candidates.swap_remove(i);
+    let result = probe_one(
       state,
-      &server,
+      server,
       None,
       persisted.as_ref(),
       persist,
       cancel,
     )
-    .await
-    {
-      Ok(Some(verified)) => return Ok(verified),
-      Ok(None) => {}
-      Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
-      Err(e) => tracing::debug!(
-        "服务器 {server} 的控制面同机校验未完成：{:?}",
-        e.code
-      ),
+    .await;
+    if let Ok(Some(node)) = result {
+      return Ok(node);
+    }
+    failures.push(probe_failure(server, result)?);
+  }
+  // 已登记的节点优先。其余节点共享一轮 75 秒预算，只有胜出的证明才落库。
+  let mut probes: FuturesUnordered<_> = candidates
+    .iter()
+    .map(|server| async move {
+      (
+        server,
+        probe_one(state, server, None, None, false, cancel).await,
+      )
+    })
+    .collect();
+  while let Some((server, result)) = probes.next().await {
+    match result {
+      Ok(Some(node)) => {
+        if !persist {
+          return Ok(node);
+        }
+        let candidate = node.clone();
+        if state
+          .db
+          .call(move |c| store_verified(c, &candidate))
+          .await?
+        {
+          refresh_proxy_cache(state).await;
+          return Ok(node);
+        }
+        failures.push(probe_failure(
+          server,
+          Err(crate::hub::offline(server)),
+        )?);
+      }
+      result => failures.push(probe_failure(server, result)?),
     }
   }
-  if legacy {
-    return Err(ApiError::new(
-      ErrorCode::Conflict,
-      "找不到已完成可信校验的控制面所在节点（存在未升级的旧版 agent）",
-    ).with_hint("先运行 wharf server upgrade --all 升级 agent，再重试"));
+  Err(no_verified_core(legacy, &failures))
+}
+
+fn probe_failure(
+  server: &str,
+  result: Result<Option<VerifiedCore>, ApiError>,
+) -> Result<String, ApiError> {
+  let code = match result {
+    Ok(_) => None,
+    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+    Err(e) => Some(e.code),
+  };
+  let reason = probe_reason(code);
+  tracing::warn!("服务器 {server} 的控制面同机校验未完成：{reason}");
+  Ok(format!("{server}：{reason}"))
+}
+
+fn probe_reason(code: Option<ErrorCode>) -> String {
+  match code {
+    None | Some(ErrorCode::NotFound) => {
+      "不在同一台机器或数据目录挂载不同".into()
+    }
+    Some(ErrorCode::Timeout) => {
+      format!("同机校验超时（控制面上限 {PROBE_SECS} 秒）")
+    }
+    Some(ErrorCode::AgentOffline) => "agent 已断开".into(),
+    Some(code) => format!("同机校验失败（{code:?}）"),
   }
-  Err(ApiError::not_found("找不到和控制面在同一台机器上的在线 agent")
-    .with_hint("确认控制面所在机器的 wharf-agent 在运行、已加入控制面，且数据目录挂载一致"))
+}
+
+fn no_verified_core(legacy: bool, failures: &[String]) -> ApiError {
+  let (error, guidance) = if legacy {
+    (
+      ApiError::new(
+        ErrorCode::Conflict,
+        "找不到已完成可信校验的控制面所在节点（存在未升级的旧版 agent）",
+      ),
+      "先运行 wharf server upgrade --all 升级 agent，再重试",
+    )
+  } else {
+    (
+      ApiError::not_found("找不到和控制面在同一台机器上的在线 agent"),
+      "确认控制面所在机器的 wharf-agent 在运行、已加入控制面，且数据目录挂载一致",
+    )
+  };
+  if failures.is_empty() {
+    error.with_hint(guidance)
+  } else {
+    error.with_hint(format!("{}。{guidance}", failures.join("；")))
+  }
 }
 
 async fn probe_one(
@@ -199,10 +270,13 @@ async fn probe_one(
   persist: bool,
   cancel: &CancellationToken,
 ) -> Result<Option<VerifiedCore>, ApiError> {
+  if cancel.is_cancelled() {
+    return Err(cancelled());
+  }
   let Some((conn_id, public_key)) =
     state.hub.core_probe_identity(server)
   else {
-    return Ok(None);
+    return Err(crate::hub::offline(server));
   };
   if expected_conn.is_some_and(|expected| conn_id != expected) {
     return Ok(None);
@@ -251,15 +325,25 @@ async fn probe_one(
   let response = tokio::select! {
     biased;
     _ = cancel.cancelled() => return Err(cancelled()),
-    response = verified.call(state, probe, Duration::from_secs(25), None, cancel) => response,
+    response = verified.call(state, probe, Duration::from_secs(PROBE_SECS), None, cancel) => response,
   };
   drop(challenge);
   if state.hub.core_probe_identity(server).as_ref()
     != Some(&(conn_id, verified.public_key.clone()))
   {
-    return Ok(None);
+    return Err(crate::hub::offline(server));
   }
   if persist {
+    let _write = if expected_conn.is_some() {
+      let Some(write) =
+        state.core_move.background_write("登记控制面同机校验结果")
+      else {
+        return Ok(None);
+      };
+      Some(write)
+    } else {
+      None
+    };
     return finish_probe(
       state, verified, persisted, &expected, response,
     )

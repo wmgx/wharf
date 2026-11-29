@@ -362,6 +362,24 @@ impl Move {
   }
 }
 
+pub(crate) async fn check_for_core_move(
+  s: &AppState,
+  snap: &WorldSnapshot,
+  from: &str,
+  to: &str,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  let movement = Move {
+    service: core_backup::REPO.into(),
+    is_core: true,
+    from: from.into(),
+    to: to.into(),
+  };
+  movement.current_pending(snap)?;
+  movement.source(s, snap, cancel).await?;
+  Ok(())
+}
+
 pub(crate) fn old_agent(server: &str) -> ApiError {
   ApiError::new(
     ErrorCode::Conflict,

@@ -130,6 +130,7 @@ pub(crate) async fn pull(
   auth: Auth,
   Path(name): Path<String>,
   Extension(audit): Extension<AuditSlot>,
+  Extension(write): Extension<crate::core_move::WriteAdmitted>,
   Json(req): Json<PullRequest>,
 ) -> Result<Response, AppError> {
   auth.require(Perm::Read)?;
@@ -174,6 +175,7 @@ pub(crate) async fn pull(
         tx.service, req.subpath, summary.files, summary.bytes, req.sqlite_safe)),
       source: None,
     }).await;
+    drop(write);
     if let Err(e) = result {
       send_pull_error(&send, e).await;
     }
@@ -566,6 +568,9 @@ async fn data_pull_push_security_scope_and_limits() {
     auth,
     Path("other".into()),
     Extension(AuditSlot::default()),
+    Extension(crate::core_move::WriteAdmitted::for_test(
+      &state.core_move,
+    )),
     Json(req),
   )
   .await;

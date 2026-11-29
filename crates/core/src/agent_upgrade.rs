@@ -153,7 +153,8 @@ const AGENTS_AFTER_DELAY: Duration = Duration::from_secs(60);
 pub fn spawn_agents_after(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(AGENTS_AFTER_DELAY).await;
-    let Some(_write) = state.core_move.background_write().await
+    let Some(_write) =
+      state.core_move.background_write("自动升级 agent")
     else {
       return;
     };
@@ -195,6 +196,16 @@ pub struct UpgradeCore {
 
 /// 发布 Wharf 的仓库，查有没有新构建用。
 const REPO: &str = "wmgx/wharf";
+
+fn build_tag() -> Option<String> {
+  (!BUILD.is_empty() && BUILD != "dev")
+    .then(|| format!("sha-{BUILD}"))
+}
+
+pub(crate) fn core_build_image() -> Option<String> {
+  let (owner, _) = REPO.split_once('/')?;
+  build_tag().map(|tag| format!("ghcr.io/{owner}/wharf-core:{tag}"))
+}
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// 最近一次查新构建的结果：（查的时间，更新的构建，查失败的原因）。
@@ -412,7 +423,7 @@ pub async fn upgrade(
       .with_hint("在服务器上手动换一次 agent 镜像，之后就能用 wharf server upgrade"),
     );
   }
-  let tag = (BUILD != "dev").then(|| format!("sha-{BUILD}"));
+  let tag = build_tag();
   let before = state.hub.conn_id(server);
   let result: UpgradeResult = state
     .hub

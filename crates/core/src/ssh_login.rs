@@ -67,7 +67,9 @@ pub fn spawn(state: Arc<AppState>) {
     );
     loop {
       interval.tick().await;
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("采集 SSH 登录")
+      {
         let servers = state.hub.ssh_login_servers();
         futures_util::future::join_all(servers.into_iter().map(
           |server| {
@@ -76,8 +78,9 @@ pub fn spawn(state: Arc<AppState>) {
               match poll(&state, &server).await {
                 Ok(logins) if !logins.is_empty() => {
                   tokio::spawn(async move {
-                    if let Some(_write) =
-                      state.core_move.background_write().await
+                    if let Some(_write) = state
+                      .core_move
+                      .background_write("补录 SSH 登录")
                     {
                       send(&state, &server, logins).await;
                     }

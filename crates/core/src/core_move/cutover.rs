@@ -116,6 +116,17 @@ pub(super) async fn control(
   timeout: Duration,
   cancel: &CancellationToken,
 ) -> Result<CoreMoveControlResult, ApiError> {
+  let step = match &action {
+    CoreMoveAction::SwitchGateway { .. } => Some("SwitchGateway"),
+    CoreMoveAction::StopOld { .. } => Some("StopOld"),
+    CoreMoveAction::CheckOld { .. } => Some("CheckOld"),
+    CoreMoveAction::Retire { .. } => Some("Retire"),
+    CoreMoveAction::Ack => Some("Ack"),
+    _ => None,
+  };
+  if let Some(step) = step {
+    report_cutover(s, format!("等待 {server} 的 agent 完成 {step}"));
+  }
   s.hub
     .call(
       server,
@@ -130,6 +141,18 @@ pub(super) async fn control(
     .await
 }
 
+pub(super) fn report_cutover(s: &AppState, step: String) {
+  let mut current = s
+    .core_move
+    .progress
+    .lock()
+    .unwrap_or_else(|e| e.into_inner());
+  if current.as_ref() != Some(&step) {
+    tracing::info!("控制面搬迁：{step}");
+    *current = Some(step);
+  }
+}
+
 async fn change_url(
   s: &AppState,
   p: &PendingCoreMove,
@@ -139,6 +162,10 @@ async fn change_url(
   watchdog_secs: u64,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  report_cutover(
+    s,
+    format!("等待 {server} 的 agent 完成 SetCoreUrl"),
+  );
   s.hub
     .call::<serde_json::Value>(
       server,
@@ -177,6 +204,57 @@ fn routes_for_move(
   Ok(new)
 }
 
+fn target_net(
+  snap: &crate::snapshot::Snapshot,
+  world: &crate::world::World,
+  mut net: crate::render::Net,
+  p: &PendingCoreMove,
+) -> Result<crate::render::Net, ApiError> {
+  let listen: SocketAddr = p
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
+  let to = &p.status.to;
+  net.core_server = Some(to.clone());
+  net.core_ips = Some(
+    net
+      .lan_ips
+      .get(to)
+      .into_iter()
+      .chain(net.lan_addrs.get(to))
+      .flatten()
+      .cloned()
+      .chain((!listen.ip().is_loopback()).then(
+        || match listen.ip() {
+          std::net::IpAddr::V4(ip) => ip.to_string(),
+          std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        },
+      ))
+      .collect(),
+  );
+  net.core_listener =
+    Some((listen.port(), listen.ip().is_loopback()));
+  let url = crate::join::default_url_with(
+    world,
+    &net,
+    listen.port(),
+    Some(&p.plan.core_url),
+  );
+  if net.gate_public.is_some() {
+    net.gate_login = url.clone();
+  }
+  net.acme_dns_url =
+    url.filter(|url| crate::caddy_validate::valid_public_url(url));
+  net.heartbeat_url = Some(
+    snap
+      .heartbeat_url
+      .clone()
+      .unwrap_or_else(|| p.plan.core_url.clone()),
+  );
+  Ok(net)
+}
+
 fn move_tunnel_configs(
   snap: &crate::snapshot::Snapshot,
   p: &PendingCoreMove,
@@ -206,17 +284,10 @@ fn move_tunnel_configs(
     );
   }
   let mut net = snap.net(&world);
-  if !restore {
-    let listen: SocketAddr = p
-      .plan
-      .listen
-      .parse()
-      .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-    net.core_server = Some(p.status.to.clone());
-    net.core_listener =
-      Some((listen.port(), listen.ip().is_loopback()));
-  } else {
+  if restore {
     net.core_server = Some(p.status.from.clone());
+  } else {
+    net = target_net(snap, &world, net, p)?;
   }
   names
     .into_iter()
@@ -235,13 +306,18 @@ pub(super) async fn switch_tunnels(
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let snap = crate::snapshot::load(&s.db).await?;
-  for (name, config) in move_tunnel_configs(&snap, p, restore)? {
-    crate::tunnel::switch_existing_rules(
-      &snap, &name, &config, cancel,
-    )
-    .await?;
-  }
-  Ok(())
+  let configs = move_tunnel_configs(&snap, p, restore)?;
+  // 等所有厂商请求结束后再决定是否回退，避免恢复与仍在切换的请求交错。
+  futures_util::future::join_all(configs.iter().map(
+    |(name, config)| {
+      crate::tunnel::switch_existing_rules(
+        &snap, name, config, cancel,
+      )
+    },
+  ))
+  .await
+  .into_iter()
+  .collect()
 }
 
 pub(super) struct GatewaySwitch {
@@ -256,20 +332,19 @@ pub(super) async fn gateways(
   p: &PendingCoreMove,
 ) -> Result<Vec<GatewaySwitch>, ApiError> {
   let snap = crate::snapshot::load(&s.db).await?;
-  let world = &snap.world;
-  let updated = routes_for_move(world, p)?;
-  let current = snap.net(world);
-  let listen: SocketAddr = p
+  let listen = p
     .plan
     .listen
-    .parse()
+    .parse::<SocketAddr>()
     .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
   let remote: std::collections::BTreeSet<_> = p
     .plan
     .core_routes
     .iter()
-    .flat_map(|host| world.route_gateways(&world.routes[host].spec))
-    .map(|name| world.gateways[name].spec.server.as_str())
+    .filter_map(|host| snap.world.routes.get(host))
+    .flat_map(|route| snap.world.route_gateways(&route.spec))
+    .filter_map(|name| snap.world.gateways.get(name))
+    .map(|row| row.spec.server.as_str())
     .filter(|name| *name != p.status.to)
     .collect();
   let cancel = CancellationToken::new();
@@ -304,18 +379,29 @@ pub(super) async fn gateways(
     },
   ))
   .await?;
-  let mut target = current.clone();
-  target.core_server = Some(p.status.to.clone());
-  target.core_listener =
-    Some((listen.port(), listen.ip().is_loopback()));
-  if current.gate_public.is_some() {
-    target.gate_login = crate::join::default_url_with(
-      &updated,
-      &target,
-      listen.port(),
-      Some(&p.plan.core_url),
-    );
-  }
+  render_gateways(s, &snap, p, false).await
+}
+
+pub(super) async fn validate_gateways(
+  s: &AppState,
+  snap: &crate::snapshot::Snapshot,
+  p: &PendingCoreMove,
+) -> Result<(), ApiError> {
+  render_gateways(s, snap, p, true).await?;
+  move_tunnel_configs(snap, p, false)?;
+  Ok(())
+}
+
+async fn render_gateways(
+  s: &AppState,
+  snap: &crate::snapshot::Snapshot,
+  p: &PendingCoreMove,
+  preflight: bool,
+) -> Result<Vec<GatewaySwitch>, ApiError> {
+  let world = &snap.world;
+  let updated = routes_for_move(world, p)?;
+  let current = snap.net(world);
+  let target = target_net(snap, &updated, current.clone(), p)?;
   let mut key = None;
   let mut changes = Vec::new();
   for (name, row) in &world.gateways {
@@ -360,7 +446,12 @@ pub(super) async fn gateways(
     if key.is_none()
       && after.sites.iter().any(|site| site.gate.is_some())
     {
-      key = Some(crate::gate::revocations::config_key(&s.db).await?);
+      // 真实密钥在冻结事务里初始化。
+      key = Some(if preflight {
+        "0".repeat(64)
+      } else {
+        crate::gate::revocations::config_key(&s.db).await?
+      });
     }
     let config = crate::snapshot::gateway_render_with_fill(
       &updated,
@@ -419,7 +510,10 @@ async fn cutover_inner(
     ));
   }
   let changes = gateways(s, &p).await?;
-  let watch = p.cutover_timeout_secs.unwrap_or(90);
+  let watch = p
+    .cutover_timeout_secs
+    .unwrap_or(CORE_MOVE_WATCHDOG_SECS)
+    .max(CORE_MOVE_WATCHDOG_MIN_SECS);
   p.status.phase = "cutting_over".into();
   // 旧机停掉后永远不能靠冻结 TTL 自行恢复为可写。
   let persisted = p.clone();
@@ -546,34 +640,25 @@ async fn commit_inner(
   auth: Auth,
   req: CommitRequest,
 ) -> ApiResult<CoreMoveStatus> {
-  let _operation = s.core_move.operation.lock().await;
+  let _operation =
+    s.core_move.operation.try_lock().map_err(|_| busy())?;
   let mut p = checked_fence(s, &req.fence).await?;
   if matches!(p.status.phase.as_str(), "committed" | "done") {
     return Ok(Json(p.status));
   }
-  if !s.core_move.takeover
-    || !s.core_move.frozen()
-    || !matches!(p.status.phase.as_str(), "staged" | "cutting_over")
-  {
-    return Err(
-      ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
-    );
-  }
+  let on_target = s.core_move.takeover
+    && s.core_move.frozen()
+    && matches!(p.status.phase.as_str(), "staged" | "cutting_over");
+  let on_source =
+    !s.core_move.takeover && p.status.phase == "cutting_over";
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  let local =
-    crate::core_node::require_verified_readonly(s, &cancel).await?;
-  if local.server != p.status.to || local.container_id.is_none() {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        "目标控制面的同机校验未通过",
-      )
-      .into(),
-    );
+  let forced =
+    on_target && req.force_fence && !s.hub.is_online(&p.status.from);
+  if on_target {
+    p.status.warnings = wait_for_agents(s, &p, forced)?;
   }
-  let forced = req.force_fence && !s.hub.is_online(&p.status.from);
-  if !forced {
+  if on_source || (on_target && !forced) {
     let check = control(
       s,
       &p,
@@ -585,13 +670,42 @@ async fn commit_inner(
       &cancel,
     )
     .await?;
-    if !check.stopped {
+    if check.rolled_back {
+      return Err(
+        ApiError::new(ErrorCode::Conflict, "旧机看门狗已回退切流")
+          .into(),
+      );
+    }
+    if on_target && !check.stopped {
       return Err(
         ApiError::new(ErrorCode::Busy, "旧控制面尚未停止").into(),
       );
     }
   }
-  p.status.warnings = wait_for_agents(s, &p, forced)?;
+  if !on_target {
+    return Err(
+      ApiError::new(ErrorCode::Busy, "等待切换到目标控制面").into(),
+    );
+  }
+  report_cutover(
+    s,
+    format!("等待 {} 的 agent 完成 ProbeCoreHost", p.status.to),
+  );
+  let local = crate::core_node::require_verified_target(
+    s,
+    &p.status.to,
+    &cancel,
+  )
+  .await?;
+  if local.container_id.is_none() {
+    return Err(
+      ApiError::new(
+        ErrorCode::Conflict,
+        "目标控制面的同机校验未通过",
+      )
+      .into(),
+    );
+  }
   p.force_fenced = forced;
   if forced {
     p.status.warnings.push(format!(
@@ -935,7 +1049,8 @@ pub(super) async fn rollback_inner(
       ));
     }
     if !s.core_move.frozen() {
-      let _writes = s.core_move.writes.write().await;
+      let _draining = s.core_move.start_drain();
+      let _writes = s.core_move.drain_writes().await?;
       let lock = s.locks.acquire(LockSpec::Global, "控制面回退")?;
       p.previously_safe = s.safe_mode.load(Ordering::Acquire);
       let saved = p.clone();

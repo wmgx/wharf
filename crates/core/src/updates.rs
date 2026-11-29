@@ -257,7 +257,9 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(FIRST_TICK).await;
     let mut n = 0u32;
     loop {
-      if let Some(_write) = state.core_move.background_write().await {
+      if let Some(_write) =
+        state.core_move.background_write("检查更新")
+      {
         if n.is_multiple_of(VERSIONS_EVERY) {
           versions(&state).await;
         }
@@ -322,6 +324,11 @@ pub(crate) async fn refresh_services(
   state: &AppState,
   names: BTreeSet<String>,
 ) {
+  let Some(_write) =
+    state.core_move.background_write("部署后刷新版本")
+  else {
+    return;
+  };
   let _guard = VERSION_CHECK.lock().await;
   refresh(state, Some(&names)).await;
 }

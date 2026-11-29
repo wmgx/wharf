@@ -2075,7 +2075,7 @@ async fn handle_socket(
     safe_rollback,
     upgrade_only,
   };
-  let write = state.core_move.background_write().await;
+  let write = state.core_move.background_write("登记 agent 公钥");
   let frozen = write.is_none();
   let state_on_db = state.clone();
   let socket_server = server.clone();
@@ -2372,7 +2372,8 @@ async fn report_worker(
   let process = async {
     loop {
       let report = reports.next().await;
-      let Some(_write) = state.core_move.background_write().await
+      let Some(_write) =
+        state.core_move.background_write("接收 agent 上报")
       else {
         continue;
       };

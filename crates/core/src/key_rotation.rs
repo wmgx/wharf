@@ -177,7 +177,9 @@ impl AppState {
       {
         let s = self.clone();
         tokio::spawn(async move {
-          if let Some(_write) = s.core_move.background_write().await {
+          if let Some(_write) =
+            s.core_move.background_write("轮换密钥")
+          {
             let _lock = s.key.operation.lock().await;
             if let Err(error) = expire(&s).await {
               tracing::warn!("清理过期控制面公钥失败：{error}");
@@ -352,7 +354,12 @@ pub async fn rotate_agent(
 ) -> ApiResult<AgentKeyRotation> {
   auth.require(Perm::Admin)?;
   let source = crate::login::source(peer.ip(), &headers);
+  let write = s
+    .core_move
+    .background_write("在线轮换 agent 密钥")
+    .ok_or_else(crate::core_move::busy)?;
   let response = tokio::spawn(async move {
+    let _write = write;
     let lock = s.key.operation.lock().await;
     let result = rotate_agent_inner(&s, &server).await?;
     drop(lock);
@@ -504,7 +511,12 @@ pub async fn rotate(
     );
   }
   let source = crate::login::source(peer.ip(), &headers);
+  let write = s
+    .core_move
+    .background_write("在线轮换控制面密钥")
+    .ok_or_else(crate::core_move::busy)?;
   let view = tokio::spawn(async move {
+    let _write = write;
     let lock = s.key.operation.lock().await;
     let pending_agents = rotate_core(&s, hours, req.force).await?;
     let mut view = s.core_keys().view();
@@ -730,7 +742,12 @@ async fn finish_request(
   rollback: bool,
 ) -> Result<Json<CoreKeyView>, AppError> {
   auth.require(Perm::Admin)?;
+  let write = s
+    .core_move
+    .background_write("结束控制面密钥轮换")
+    .ok_or_else(crate::core_move::busy)?;
   let view = tokio::spawn(async move {
+    let _write = write;
     let _lock = s.key.operation.lock().await;
     expire(&s).await?;
     finish(&s, rollback, false).await
@@ -778,7 +795,8 @@ pub async fn sync_agent(
   trusted_primary: Option<String>,
   trusted_alt: Option<String>,
 ) {
-  let Some(_write) = s.core_move.background_write().await else {
+  let Some(_write) = s.core_move.background_write("清理旧密钥")
+  else {
     return;
   };
   let _lock = s.key.operation.lock().await;

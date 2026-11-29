@@ -168,7 +168,8 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
       let now = minute_floor(Utc::now());
-      if let Some(_write) = state.core_move.background_write().await
+      if let Some(_write) =
+        state.core_move.background_write("定时任务")
         && !state.is_safe_mode()
         && let Err(e) = tick(&state, checked, now).await
       {
@@ -363,6 +364,11 @@ async fn tick(
       let state = state.clone();
       let server = server.to_string();
       tokio::spawn(async move {
+        let Some(_write) =
+          state.core_move.background_write("通知定时任务补跑失败")
+        else {
+          return;
+        };
         notify_result(
           &state,
           &name,
@@ -615,29 +621,46 @@ async fn start_with_guard(
   } else {
     TaskStatus::Running
   };
-  let (id, guard) = insert_run_at(
-    state,
-    name,
-    status,
-    trigger,
-    now_ms(),
-    service,
-    guard.filter(|_| skip.is_none()),
-  )
-  .await?;
-  if let Some(reason) = skip {
-    finish(state, id, TaskStatus::Skipped, None, &reason, None, None)
-      .await;
-    return Ok((id, true));
-  }
-  let server = target.expect("可执行任务已有目标").to_string();
-  let mut spec = spec;
-  spec.server = server;
-  let guard = guard.expect("任务持有运行锁");
-  let cancel = guard.cancel.clone();
+  let write = state
+    .core_move
+    .background_write(&format!("执行任务 {name}"))
+    .ok_or_else(crate::core_move::busy)?;
+  let target = target.ok().map(str::to_owned);
   let state = state.clone();
   let name = name.to_string();
-  tokio::spawn(async move {
+  let trigger = trigger.to_string();
+  let (started, ready) = tokio::sync::oneshot::channel();
+  let task = tokio::spawn(async move {
+    let _write = write;
+    let (id, guard) = insert_run_at(
+      &state,
+      &name,
+      status,
+      &trigger,
+      now_ms(),
+      run_service(&spec, &snap),
+      guard.filter(|_| skip.is_none()),
+    )
+    .await?;
+    if let Some(reason) = skip {
+      finish(
+        &state,
+        id,
+        TaskStatus::Skipped,
+        None,
+        &reason,
+        None,
+        None,
+      )
+      .await;
+      let _ = started.send((id, true));
+      return Ok(());
+    }
+    let mut spec = spec;
+    spec.server = target.expect("可执行任务已有目标");
+    let guard = guard.expect("任务持有运行锁");
+    let cancel = guard.cancel.clone();
+    let _ = started.send((id, false));
     let (status, code, output, mem_peak, artifacts) = execute(
       &state,
       (id, &name),
@@ -665,8 +688,17 @@ async fn start_with_guard(
       Some(&spec.server),
     )
     .await;
+    Ok::<_, ApiError>(())
   });
-  Ok((id, false))
+  match ready.await {
+    Ok(result) => Ok(result),
+    Err(_) => {
+      task
+        .await
+        .map_err(|_| ApiError::internal("启动任务异常退出"))??;
+      Err(ApiError::internal("任务未返回执行编号"))
+    }
+  }
 }
 
 /// 任务失败和恢复时推送（任务开了通知时）。
