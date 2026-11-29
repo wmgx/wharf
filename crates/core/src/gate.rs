@@ -146,10 +146,12 @@ pub fn render_context(
   let Some((public, port, fallback, _)) = RENDER.get() else {
     return (None, None);
   };
-  let login = crate::join::route_urls(world, net, *port)
-    .into_iter()
-    .next()
-    .or_else(|| fallback.clone());
+  let login = crate::join::default_url_with(
+    world,
+    net,
+    *port,
+    fallback.as_deref(),
+  );
   (Some(public.clone()), login)
 }
 pub fn is_core_host(

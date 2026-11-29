@@ -305,6 +305,8 @@ fi
 wait_for 45 both_online
 core_on s2
 plan_empty
+redirect=$(https -H 'Accept: text/html' -o /dev/null -w '%{redirect_url}' "$app_url/")
+[[ $redirect == "$public_url"/gate/login\?* ]] || fail "门禁登录跳转未保留网关 HTTPS 端口"
 [[ $(inner "$s2" inspect -f '{{.HostConfig.Memory}}' wharf-core) == 268435456 ]] || fail "目标控制面内存上限不符"
 wharf data backup core --json | jq -e '.to == "s1"' >/dev/null || fail "控制面备份未移到 s1"
 wharf data backup core --verify-password < "$fixture/password"

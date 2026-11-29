@@ -308,10 +308,13 @@ pub(super) async fn gateways(
   target.core_server = Some(p.status.to.clone());
   target.core_listener =
     Some((listen.port(), listen.ip().is_loopback()));
-  if current.gate_public.is_some()
-    && p.plan.core_url.starts_with("https://")
-  {
-    target.gate_login = Some(p.plan.core_url.clone());
+  if current.gate_public.is_some() {
+    target.gate_login = crate::join::default_url_with(
+      &updated,
+      &target,
+      listen.port(),
+      Some(&p.plan.core_url),
+    );
   }
   let mut key = None;
   let mut changes = Vec::new();
