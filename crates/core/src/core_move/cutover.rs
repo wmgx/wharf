@@ -177,6 +177,40 @@ fn routes_for_move(
   Ok(new)
 }
 
+fn target_net(
+  snap: &crate::snapshot::Snapshot,
+  world: &crate::world::World,
+  mut net: crate::render::Net,
+  p: &PendingCoreMove,
+) -> Result<crate::render::Net, ApiError> {
+  let listen: SocketAddr = p
+    .plan
+    .listen
+    .parse()
+    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
+  net.core_server = Some(p.status.to.clone());
+  net.core_listener =
+    Some((listen.port(), listen.ip().is_loopback()));
+  let url = crate::join::default_url_with(
+    world,
+    &net,
+    listen.port(),
+    Some(&p.plan.core_url),
+  );
+  if net.gate_public.is_some() {
+    net.gate_login = url.clone();
+  }
+  net.acme_dns_url =
+    url.filter(|url| crate::caddy_validate::valid_public_url(url));
+  net.heartbeat_url = Some(
+    snap
+      .heartbeat_url
+      .clone()
+      .unwrap_or_else(|| p.plan.core_url.clone()),
+  );
+  Ok(net)
+}
+
 fn move_tunnel_configs(
   snap: &crate::snapshot::Snapshot,
   p: &PendingCoreMove,
@@ -206,17 +240,10 @@ fn move_tunnel_configs(
     );
   }
   let mut net = snap.net(&world);
-  if !restore {
-    let listen: SocketAddr = p
-      .plan
-      .listen
-      .parse()
-      .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-    net.core_server = Some(p.status.to.clone());
-    net.core_listener =
-      Some((listen.port(), listen.ip().is_loopback()));
-  } else {
+  if restore {
     net.core_server = Some(p.status.from.clone());
+  } else {
+    net = target_net(snap, &world, net, p)?;
   }
   names
     .into_iter()
@@ -325,23 +352,7 @@ async fn render_gateways(
   let world = &snap.world;
   let updated = routes_for_move(world, p)?;
   let current = snap.net(world);
-  let listen: SocketAddr = p
-    .plan
-    .listen
-    .parse()
-    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-  let mut target = current.clone();
-  target.core_server = Some(p.status.to.clone());
-  target.core_listener =
-    Some((listen.port(), listen.ip().is_loopback()));
-  if current.gate_public.is_some() {
-    target.gate_login = crate::join::default_url_with(
-      &updated,
-      &target,
-      listen.port(),
-      Some(&p.plan.core_url),
-    );
-  }
+  let target = target_net(snap, &updated, current.clone(), p)?;
   let mut key = None;
   let mut changes = Vec::new();
   for (name, row) in &world.gateways {

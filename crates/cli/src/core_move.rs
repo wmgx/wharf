@@ -21,6 +21,7 @@ use crate::{
 };
 
 const RPC: Duration = Duration::from_secs(8);
+const PREFLIGHT: Duration = Duration::from_secs(480);
 const STATUS: &str = "/api/core/move/status";
 
 #[derive(Args)]
@@ -262,7 +263,7 @@ async fn freeze(
     .post_timeout(
       "/api/core/move/freeze",
       &body,
-      Duration::from_secs(pull + 240),
+      PREFLIGHT + Duration::from_secs(pull + 60),
     )
     .await;
   if let Err(mut error) = frozen {
@@ -382,10 +383,13 @@ async fn make_plan(
       }
     }
   }
-  c.get(&format!(
-    "/api/core/move/plan?{}",
-    url.query().unwrap_or_default()
-  ))
+  c.get_timeout(
+    &format!(
+      "/api/core/move/plan?{}",
+      url.query().unwrap_or_default()
+    ),
+    PREFLIGHT,
+  )
   .await
 }
 

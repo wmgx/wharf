@@ -212,6 +212,8 @@ pub(super) async fn make_plan(
       "内存至少为 64 MiB，内存与 swap 总上限不能低于内存上限",
     ));
   }
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
   crate::core_export::preflight(&s.data_dir)?;
   if transfer == "direct" {
     crate::link::require_reach(
@@ -236,9 +238,6 @@ pub(super) async fn make_plan(
         )));
       }
     }
-    if !snap.secrets.contains_key(crate::core_backup::KEY_SECRET) {
-      return Err(ApiError::not_found("找不到源备份仓库凭据"));
-    }
     crate::link::require_reach(
       s,
       &net,
@@ -246,6 +245,10 @@ pub(super) async fn make_plan(
       backup,
       "迁移备份仓库",
       crate::link::ProbeMode::Plan,
+    )
+    .await?;
+    crate::backup_move::check_for_core_move(
+      s, &snap, &req.to, backup, &cancel,
     )
     .await?;
   }
@@ -264,8 +267,6 @@ pub(super) async fn make_plan(
     .saturating_add(wal)
     .saturating_mul(3)
     .saturating_add(64 * MIB);
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
   let preflight: CoreMovePreflight = s
     .hub
     .call(
