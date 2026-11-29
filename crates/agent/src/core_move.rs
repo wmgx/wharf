@@ -525,19 +525,13 @@ fn restore_command(
   staged: &str,
   archive: bool,
 ) -> crate::exec::Cmd {
-  let mut command = docker.cmd().args([
-    "run",
-    "--rm",
+  let mut command = crate::helper::run_cmd(docker, name).args([
     "-i",
-    "--label",
-    "wharf.temp=1",
     "--log-driver",
     "none",
     "--network",
     "none",
     "--pull=never",
-    "--name",
-    name,
     "-v",
     "/var/lib/wharf-core:/var/lib/wharf-core",
     "--mount",
@@ -559,23 +553,15 @@ async fn check_restore_dir(
   image: &str,
   ctx: &Ctx,
 ) -> Result<(bool, u64), ApiError> {
-  let name =
-    format!("wharf-core-check-{}", crate::build::random_suffix());
-  let out = docker
-    .cmd()
+  let name = crate::helper::name("core-check");
+  let cmd = crate::helper::run_cmd(docker, &name)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--log-driver",
       "none",
       "--pull=never",
       "--label=wharf.system=core",
-      "--name",
-      &name,
       "--entrypoint",
       "sh",
       "--mount",
@@ -596,9 +582,9 @@ fi
 space=$(df -Pk -- "$data")
 printf '%s\n' "$space" | awk 'NR == 2 { print $4 }'"#,
     ])
-    .timeout(QUICK)
-    .run(ctx)
-    .await;
+    .timeout(QUICK);
+  let out =
+    crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
   match out {
     Ok(out) if out.success => {
       let (nonempty, kib) = out
@@ -614,10 +600,7 @@ printf '%s\n' "$space" | awk 'NR == 2 { print $4 }'"#,
       Ok((nonempty == "1", bytes))
     }
     Ok(_) => Err(conflict("无法安全访问目标机控制面数据目录")),
-    Err(e) => {
-      crate::build::remove_container(docker, &name).await;
-      Err(e)
-    }
+    Err(e) => Err(e),
   }
 }
 
@@ -738,10 +721,10 @@ pub async fn stage(
       "type=bind,src={source}/core-move/{},dst=/stage,readonly",
       job.move_id
     );
-    let name = format!("wharf-core-restore-{}", job.move_id);
+    let name = crate::helper::name("core-restore");
     let password = std::mem::take(&mut job.password.0).into_bytes();
     // 从 stdin 读到 EOF 就结束，省去追加换行时扩容形成的副本。
-    let result = restore_command(
+    let cmd = restore_command(
       docker,
       &job.image_id,
       &name,
@@ -749,9 +732,9 @@ pub async fn stage(
       job.archive_existing,
     )
     .input(password)
-    .timeout(Duration::from_secs(600))
-    .run(ctx)
-    .await;
+    .timeout(Duration::from_secs(600));
+    let result =
+      crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
     match result {
       Ok(out) if out.success => {}
       Ok(_) => {
@@ -759,10 +742,7 @@ pub async fn stage(
           "离线还原控制面失败，请检查目标目录和解密密码",
         ));
       }
-      Err(e) => {
-        crate::build::remove_container(docker, &name).await;
-        return Err(e);
-      }
+      Err(e) => return Err(e),
     }
     let mut file = OpenOptions::new()
       .write(true)

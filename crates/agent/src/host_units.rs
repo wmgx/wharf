@@ -71,13 +71,9 @@ async fn run(
   ctx: &Ctx,
 ) -> Result<String, ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-units");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
       "--pid",
       "host",
       "--network",
@@ -97,8 +93,8 @@ async fn run(
       "sh",
     ])
     .args([image.as_str(), "-c", script])
-    .timeout(TIMEOUT)
-    .run(ctx)
+    .timeout(TIMEOUT);
+  let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("读取宿主机程序")?;
   Ok(out.stdout)

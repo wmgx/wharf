@@ -30,22 +30,9 @@ async fn collect_inner(
   ctx: &Ctx,
 ) -> Result<ExposureReport, ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let helper = format!(
-    "wharf-exposure-{}",
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .unwrap_or_default()
-      .as_nanos()
-  );
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("exposure");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
-      "--name",
-      &helper,
       "--pid",
       "host",
       "--network",
@@ -74,20 +61,10 @@ for pid in $(printf '%s\n' "$ss" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
   printf '\n'
 done"#,
     ])
-    .timeout(Duration::from_secs(30))
-    .run(ctx)
-    .await;
-  // docker CLI 被取消不会停止容器，显式回收只读辅助容器。
-  let cleanup = docker
-    .cmd()
-    .args(["rm", "-f", &helper])
-    .timeout(Duration::from_secs(5))
-    .run(&Ctx::detached())
-    .await;
-  let out = out?.check("读取监听端口")?;
-  if cleanup.is_err() {
-    tracing::debug!("回收暴露面辅助容器失败");
-  }
+    .timeout(Duration::from_secs(30));
+  let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
+    .await?
+    .check("读取监听端口")?;
   let (ss, rest) = out
     .stdout
     .split_once("@range\n")

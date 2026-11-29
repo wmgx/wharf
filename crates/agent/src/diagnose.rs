@@ -285,30 +285,17 @@ async fn listeners(
   }
 
   let image = crate::adopt::self_image(docker, ctx).await.ok()?;
-  let mut random = [0u8; 8];
-  getrandom::fill(&mut random).ok()?;
-  let name = format!("wharf-diagnose-{}", hex::encode(random));
-  let result = docker.cmd()
-    .args(["run", "--rm", "--label", "wharf.temp=1", "--name", &name,
-      "--pull=never", "--read-only", "--network"])
+  let name = crate::helper::name("diagnose");
+  let cmd = crate::helper::run_cmd(docker, &name)
+    .args(["--pull=never", "--read-only", "--network"])
     .arg(format!("container:{}", c.id))
     .args(["--entrypoint", "/usr/bin/timeout", "--", &image, "-s", "KILL", "4s", "sh", "-c",
       "cat /proc/net/tcp && if [ -r /proc/net/tcp6 ]; then cat /proc/net/tcp6; fi"])
-    .timeout(Duration::from_secs(7))
-    .run(ctx)
-    .await;
-  match result {
+    .timeout(Duration::from_secs(7));
+  match crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await
+  {
     Ok(out) if out.success => Some(parse_tcp(&out.stdout)),
-    _ => {
-      // Docker CLI 被取消时，辅助容器可能还未启动。
-      let _ = docker
-        .cmd()
-        .args(["rm", "-f", &name])
-        .timeout(QUICK)
-        .run(&Ctx::detached())
-        .await;
-      None
-    }
+    _ => None,
   }
 }
 

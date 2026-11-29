@@ -300,19 +300,10 @@ async fn verify_image_dirs(
       doc["services"][component]["image"].as_str().ok_or_else(
         || ApiError::invalid("专用目录校验需要目标组件指定镜像"),
       )?;
-    let name =
-      format!("wharf-files-check-{}", crate::build::random_suffix());
+    let name = crate::helper::name("files-check");
     let outcome = async {
-      docker
-        .cmd()
+      crate::helper::create_cmd(docker, &name)
         .args([
-          "create",
-          "--pull",
-          "never",
-          "--name",
-          &name,
-          "--label",
-          "wharf.temp=1",
           "--network",
           "none",
           "--entrypoint",

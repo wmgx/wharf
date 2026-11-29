@@ -992,27 +992,18 @@ async fn core_root(
   ctx: &Ctx,
 ) -> Result<PathBuf, ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let found = docker
-    .cmd()
-    .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
-      "--network",
-      "none",
-      "--entrypoint",
-      "cat",
-      "--mount",
-    ])
+  let helper = crate::helper::name("core-backup");
+  let cmd = crate::helper::run_cmd(docker, &helper)
+    .args(["--network", "none", "--entrypoint", "cat", "--mount"])
     .arg(format!("type=bind,src={CORE_BACKUP_DIR},dst=/c,readonly"))
     .args([image.as_str(), "/c/.marker"])
-    .timeout(SHORT_TIMEOUT)
-    .run(ctx)
-    .await
-    .ok()
-    .filter(|o| o.success)
-    .map(|o| o.stdout);
+    .timeout(SHORT_TIMEOUT);
+  let found =
+    crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
+      .await
+      .ok()
+      .filter(|o| o.success)
+      .map(|o| o.stdout);
   let root = PathBuf::from(CORE_BACKUP_DIR);
   if found.as_deref().map(str::trim) != Some(marker) {
     return Err(ApiError::new(

@@ -120,17 +120,9 @@ pub async fn list(
 ) -> Result<Vec<String>, ApiError> {
   let path = check_path(path)?;
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let cname =
-    format!("wharf-hostdir-{}", crate::build::random_suffix());
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-dir-list");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--name",
-      &cname,
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--entrypoint",
@@ -141,16 +133,9 @@ pub async fn list(
     .arg(image)
     .args(["-1pA", "--"])
     .arg(format!("/host{path}/"))
-    .timeout(LIST_TIMEOUT)
-    .run(ctx)
-    .await;
-  let out = match out {
-    Ok(out) => out,
-    Err(e) => {
-      crate::build::remove_container(docker, &cname).await;
-      return Err(e);
-    }
-  };
+    .timeout(LIST_TIMEOUT);
+  let out =
+    crate::helper::run_and_cleanup(docker, &helper, cmd, ctx).await?;
   if !out.success {
     return Err(ApiError::invalid(format!(
       "读不了 {path}：{}",
@@ -238,19 +223,11 @@ pub async fn pack(
   })?;
   let name = format!("pack-{}.tar.gz", crate::build::random_suffix());
   let file = tmp.join(&name);
-  let cname =
-    format!("wharf-hostdir-{}", crate::build::random_suffix());
   ctx
     .say(format!("打包 {path}（按 .gitignore、.dockerignore 排除）"));
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-dir-pack");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--name",
-      &cname,
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--entrypoint",
@@ -264,12 +241,9 @@ pub async fn pack(
     .args(["pack", "--out"])
     .arg(format!("/out/{name}"))
     .arg(format!("/host{path}"))
-    .timeout(PACK_TIMEOUT)
-    .run(ctx)
-    .await;
-  if out.is_err() {
-    crate::build::remove_container(docker, &cname).await;
-  }
+    .timeout(PACK_TIMEOUT);
+  let out =
+    crate::helper::run_and_cleanup(docker, &helper, cmd, ctx).await;
   let transfer = async {
     let out = out?;
     if !out.success {

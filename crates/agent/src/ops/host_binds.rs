@@ -72,19 +72,11 @@ pub(super) async fn validate_sources(
       .as_deref()
       .ok_or_else(|| ApiError::invalid("外部卷缺少路径"))?;
     validate_host_bind(source, &bind.target)?;
-    let name =
-      format!("wharf-bind-check-{}", crate::build::random_suffix());
+    let name = crate::helper::name("bind-check");
     let mount =
       format!("type=bind,src={source},dst=/source,readonly");
-    let result = docker
-      .cmd()
+    let cmd = crate::helper::run_cmd(docker, &name)
       .args([
-        "run",
-        "--rm",
-        "--name",
-        &name,
-        "--label",
-        "wharf.temp=1",
         "--network",
         "none",
         "--pull",
@@ -101,17 +93,9 @@ pub(super) async fn validate_sources(
       ])
       .arg(&image)
       .args(["-c", CHECK, "wharf-bind-check", source, CHECK_MOUNTS])
-      .timeout(TIMEOUT)
-      .run(ctx)
-      .await;
-    if !result.as_ref().is_ok_and(|out| out.success) {
-      let _ = docker
-        .cmd()
-        .args(["rm", "-f", &name])
-        .timeout(TIMEOUT)
-        .run(&Ctx::detached())
-        .await;
-    }
+      .timeout(TIMEOUT);
+    let result =
+      crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
     if !result?.success {
       return Err(error(source));
     }

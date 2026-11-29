@@ -1,6 +1,6 @@
 use crate::{
   dirfd::{self, DirFd},
-  docker::{Docker, containers_using_path, io_err},
+  docker::{ContainerMount, Docker, containers_using_path, io_err},
   exec::Ctx,
   ops::Ops,
 };
@@ -14,7 +14,7 @@ use std::{
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentCleanupEntry, BACKUP_ROOT, BindMountUser, CORE_BACKUP_ROOT,
+    AgentCleanupEntry, BACKUP_ROOT, CORE_BACKUP_ROOT,
     CleanupDeleteRequest, CleanupDeleteResult,
     CleanupKind::{self, *},
     CleanupScanRequest, CleanupScanResult, PathCleanupStat,
@@ -309,7 +309,7 @@ fn stat_path(
   Ok(stat)
 }
 
-fn blockers(target: &Path, binds: &[BindMountUser]) -> Vec<String> {
+fn blockers(target: &Path, binds: &[ContainerMount]) -> Vec<String> {
   let filtered: Vec<_> = binds
     .iter()
     .filter(|m| {
@@ -320,8 +320,8 @@ fn blockers(target: &Path, binds: &[BindMountUser]) -> Vec<String> {
       .iter()
       .any(|(root, project)| {
         target.starts_with(root)
-          && m.source == *root
-          && m.project.as_deref() == Some(project)
+          && m.user.source == *root
+          && m.user.project.as_deref() == Some(project)
       })
     })
     .cloned()

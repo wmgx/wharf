@@ -118,21 +118,13 @@ async fn read_host(
     })?;
     return result(raw);
   };
-  let name =
-    format!("wharf-core-probe-{}", crate::build::random_suffix());
-  let out = docker
-    .cmd()
+  let name = crate::helper::name("core-probe");
+  let cmd = crate::helper::run_cmd(docker, &name)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
       "--log-driver",
       "none",
       "--network",
       "none",
-      "--name",
-      &name,
       "--entrypoint",
       "sh",
       "--mount",
@@ -147,9 +139,9 @@ head -c 128 "$f""#,
       "_",
       challenge,
     ])
-    .timeout(Duration::from_secs(60))
-    .run(ctx)
-    .await;
+    .timeout(Duration::from_secs(60));
+  let out =
+    crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
   match out {
     Ok(out) if out.success => result(out.stdout),
     Ok(out)
@@ -162,11 +154,7 @@ head -c 128 "$f""#,
       ErrorCode::AgentFailed,
       "无法在宿主机读取控制面挑战",
     )),
-
-    Err(e) => {
-      crate::build::remove_container(docker, &name).await;
-      Err(e)
-    }
+    Err(e) => Err(e),
   }
 }
 
@@ -236,5 +224,34 @@ mod tests {
         .token
         == local_value
     );
+  }
+
+  #[tokio::test]
+  async fn failed_host_probe_uses_helper_label_and_force_removes_container()
+   {
+    let (dir, docker) = crate::docker::fake_docker(
+      r#"
+echo "$*" >> log
+case "$1" in
+  run) exit 125 ;;
+  rm) exit 0 ;;
+esac
+"#,
+    );
+    let challenge = "a".repeat(64);
+    let err = read_host(
+      &docker,
+      "/var/lib/wharf-core",
+      &challenge,
+      Some("example.test/agent"),
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AgentFailed);
+    let log = fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.contains("--name wharf-helper-core-probe-"));
+    assert!(log.contains("--label wharf.helper=1"));
+    assert!(log.contains("rm -f wharf-helper-core-probe-"));
   }
 }

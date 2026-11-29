@@ -1,6 +1,9 @@
 use super::{CORE, entry, frpc_project, reserved, valid};
 use crate::{
-  docker::{Docker, parse_bind_mounts},
+  docker::{
+    BIND_MOUNT_INSPECT_FORMAT, ContainerMount, Docker,
+    parse_bind_mounts,
+  },
   exec::Ctx,
 };
 use chrono::{DateTime, Utc};
@@ -9,8 +12,8 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use wharf_api_types::{
   ApiError,
   agent::{
-    AgentCleanupEntry, BUILD_IMAGE_PREFIX, BindMountUser,
-    CleanupKind::*, TASK_DATA_PREFIX,
+    AgentCleanupEntry, BUILD_IMAGE_PREFIX, CleanupKind::*,
+    TASK_DATA_PREFIX,
   },
 };
 
@@ -62,7 +65,7 @@ struct Volume(String, Option<Labels>);
 #[derive(Default)]
 pub(super) struct Runtime {
   pub(super) containers: Vec<Container>,
-  pub(super) binds: Vec<BindMountUser>,
+  pub(super) binds: Vec<ContainerMount>,
   volumes: Vec<Volume>,
   networks: Vec<Network>,
   images: Vec<Image>,
@@ -126,19 +129,19 @@ impl Runtime {
     &self,
     docker: &Docker,
     project: &str,
-  ) -> Vec<BindMountUser> {
+  ) -> Vec<ContainerMount> {
     self
       .binds
       .iter()
       .filter(|m| {
         !self.containers.iter().any(|c| {
-          c.1.trim_start_matches('/') == m.container
+          c.1.trim_start_matches('/') == m.user.container
             && (label(&c.5, PROJECT) == Some(project)
               && Self::removable_stopped(docker, project, c)
               || (label(&c.5, "wharf.system") == Some("agent")
                 || (label(&c.5, "wharf.system") == Some("1")
-                  && m.container == "wharf-agent"))
-                && Path::new(&m.source) == docker.data_dir)
+                  && m.user.container == "wharf-agent"))
+                && Path::new(&m.user.source) == docker.data_dir)
         })
       })
       .cloned()
@@ -204,18 +207,11 @@ pub(super) async fn containers(
 ) -> Result<Runtime, ApiError> {
   let ids =
     docker_output(docker, &["ps", "-aq", "--no-trunc"], ctx).await?;
-  let out = inspect(
-    docker,
-    "container",
-    &ids,
-    concat!(
-      r#"{{json .Name}} {{json (index .Config.Labels "wharf.system")}} {{json (index .Config.Labels "com.docker.compose.project")}} {{json .Mounts}}"#,
-      "\t",
-      r#"[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .Created}},{{json .Image}},{{json .Config.Labels}},{{json .Mounts}},{{json .NetworkSettings.Networks}}]"#,
-    ),
-    ctx,
-  )
-  .await?;
+  let format = format!(
+    "{BIND_MOUNT_INSPECT_FORMAT}\t{}",
+    r#"[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .Created}},{{json .Image}},{{json .Config.Labels}},{{json .Mounts}},{{json .NetworkSettings.Networks}}]"#
+  );
+  let out = inspect(docker, "container", &ids, &format, ctx).await?;
   let mut bind_rows = String::new();
   let mut rows = String::new();
   for line in out.lines() {
@@ -329,7 +325,8 @@ pub(super) fn docker_entries(
     let restic = label(labels, "wharf.restic.service");
     let ephemeral = task.is_some()
       || restic.is_some()
-      || label(labels, "wharf.temp") == Some("1");
+      || label(labels, "wharf.temp") == Some("1")
+      || label(labels, crate::helper::LABEL_KEY) == Some("1");
     let stopped =
       matches!(state.as_str(), "exited" | "dead" | "created");
     let owned = project.is_some_and(|p| {
@@ -480,6 +477,7 @@ fn orphan_docker_resources_skip_in_use_and_third_party() {
 #[test]
 fn upgraded_agent_root_mount_is_ignored_only_for_project_cleanup() {
   use serde_json::json;
+  use wharf_api_types::agent::BindMountUser;
 
   let (_tmp, docker) = crate::docker::fake_docker("exit 0");
   let mut current = Runtime::default();
@@ -494,19 +492,30 @@ fn upgraded_agent_root_mount_is_ignored_only_for_project_cleanup() {
       ]))
       .unwrap(),
     );
-    current.binds.push(BindMountUser {
-      container: name.into(),
-      project: None,
-      source: source.display().to_string(),
-      rw: true,
+    current.binds.push(ContainerMount {
+      user: BindMountUser {
+        container: name.into(),
+        project: None,
+        source: source.display().to_string(),
+        rw: true,
+      },
+      state: Some("running".into()),
     });
   }
   for project in ["wharf-gw-old", "wharf-link-old"] {
-    let users = crate::docker::containers_using_path(
-      &docker.project_dir(project),
-      &current.project_binds(&docker, project),
+    let binds = current.project_binds(&docker, project);
+    assert_eq!(
+      crate::docker::containers_using_path(&docker.data_dir, &binds),
+      ["backup"]
     );
-    assert_eq!(users, ["backup"]);
+    // 上级目录 data_dir 的挂载不算作子项目目录的占用。
+    assert!(
+      crate::docker::containers_using_path(
+        &docker.project_dir(project),
+        &binds
+      )
+      .is_empty()
+    );
   }
 }
 

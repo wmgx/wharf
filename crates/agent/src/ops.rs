@@ -848,18 +848,22 @@ impl Ops {
       )));
     }
     let root = Path::new("/srv");
-    let blocked_by = self
+    let blockers = self
       .docker
-      .bind_mount_users(&root.join(service), ctx)
+      .bind_mount_blockers(&root.join(service), ctx)
       .await?;
-    let removed = blocked_by.is_empty();
+    let removed = blockers.is_empty();
+    let blocked_by: Vec<String> = blockers
+      .iter()
+      .map(crate::docker::MountBlocker::display)
+      .collect();
     if removed {
       crate::dirfd::remove_service(root, service, ctx).await?;
       ctx.say(format!("清理 /srv/{service}"));
     } else {
       ctx.say(format!(
         "保留 /srv/{service}：仍有容器挂载该目录（{}）",
-        blocked_by.join("、")
+        crate::docker::format_mount_blockers(&blockers)
       ));
     }
     Ok(serde_json::json!(

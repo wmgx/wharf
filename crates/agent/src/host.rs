@@ -63,13 +63,9 @@ pub async fn info(
     .map(|o| o.stdout.trim().to_string())
     .unwrap_or_else(|| "/var/lib/docker".into());
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-info");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--entrypoint",
@@ -80,8 +76,8 @@ pub async fn info(
     ])
     .arg(format!("ROOT={root}"))
     .args([image.as_str(), "-c", SCRIPT])
-    .timeout(PROBE_TIMEOUT)
-    .run(ctx)
+    .timeout(PROBE_TIMEOUT);
+  let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("读取宿主机信息")?;
   parse_script(&out.stdout, &mut info);
@@ -103,15 +99,11 @@ pub async fn ssh_logins(
 ) -> Result<(DateTime<Utc>, Vec<SshLogin>), ApiError> {
   let image = crate::adopt::self_image(docker, ctx).await?;
   let at = Utc::now();
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-ssh");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
       "--pull",
       "never",
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--entrypoint",
@@ -122,8 +114,8 @@ pub async fn ssh_logins(
       "-c",
       SSH_SCRIPT,
     ])
-    .timeout(Duration::from_secs(30))
-    .run(ctx)
+    .timeout(Duration::from_secs(30));
+  let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("读取 SSH 登录")?;
   let logins =
@@ -382,13 +374,9 @@ echo "data .wharf-restore $bytes"
     }
   }
   let image = crate::adopt::self_image(docker, ctx).await?;
-  let out = docker
-    .cmd()
+  let helper = crate::helper::name("host-disk");
+  let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
       "--network",
       "none",
       "--entrypoint",
@@ -399,8 +387,8 @@ echo "data .wharf-restore $bytes"
     ])
     .arg(format!("ROOT={root}"))
     .args([image.as_str(), "-n", "19", "sh", "-c", &script])
-    .timeout(Duration::from_secs(1800))
-    .run(ctx)
+    .timeout(Duration::from_secs(1800));
+  let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("测量磁盘占用")?;
   Ok(parse_disk(&out.stdout))
