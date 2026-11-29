@@ -75,10 +75,8 @@ fn parse_capacity_query(
         }
         out.days = d;
       }
-      "evacuate" => {
-        if !val.trim().is_empty() {
-          out.evacuate = Some(val.trim().to_string());
-        }
+      "evacuate" if !val.trim().is_empty() => {
+        out.evacuate = Some(val.trim().to_string());
       }
       "add" => {
         for part in

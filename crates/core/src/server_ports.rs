@@ -265,11 +265,15 @@ pub(crate) fn reconcile_ports(
       )
     } else if let Some((name, _)) =
       service_ports.get_key_value(project).or_else(|| {
-        service_ports.iter().find(|(_, ports)| {
-          ports
-            .iter()
-            .any(|(proto, port)| proto == &l.proto && *port == l.port)
-        })
+        if l.container.is_none() && l.process == "docker-proxy" {
+          service_ports.iter().find(|(_, ports)| {
+            ports.iter().any(|(proto, port)| {
+              proto == &l.proto && *port == l.port
+            })
+          })
+        } else {
+          None
+        }
       })
     {
       ("service", name.clone())

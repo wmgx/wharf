@@ -89,7 +89,7 @@ fn match_container_services(
   containers: &[String],
 ) -> Vec<String> {
   let mut services = BTreeSet::new();
-  for (name, _) in &snap.world.services {
+  for name in snap.world.services.keys() {
     if snapshot::service_runtime_server(snap, name) != Some(server) {
       continue;
     }
@@ -416,30 +416,32 @@ mod tests {
         compose: None,
       },
     );
-    let raw = vec![
-      LocalImage {
-        id: "sha256:abcdef123456".into(),
-        image: "local/app:v1".into(),
-        size: 1000,
-        used_by: vec![],
-        created_at: Some("2026-11-20T00:00:00Z".into()),
-      },
-      LocalImage {
-        id: "sha256:abcdef123456".into(),
-        image: "local/app:latest".into(),
-        size: 1000,
-        used_by: vec![],
-        created_at: Some("2026-11-20T00:00:00Z".into()),
-      },
-      LocalImage {
-        id: "sha256:999999888888".into(),
-        image: "spare:1".into(),
-        size: 400,
-        used_by: vec![],
-        created_at: None,
-      },
-    ];
-    let view = aggregate_images(&snap, "s1", raw.clone(), false);
+    let make_raw = || {
+      vec![
+        LocalImage {
+          id: "sha256:abcdef123456".into(),
+          image: "local/app:v1".into(),
+          size: 1000,
+          used_by: vec![],
+          created_at: Some("2026-11-20T00:00:00Z".into()),
+        },
+        LocalImage {
+          id: "sha256:abcdef123456".into(),
+          image: "local/app:latest".into(),
+          size: 1000,
+          used_by: vec![],
+          created_at: Some("2026-11-20T00:00:00Z".into()),
+        },
+        LocalImage {
+          id: "sha256:999999888888".into(),
+          image: "spare:1".into(),
+          size: 400,
+          used_by: vec![],
+          created_at: None,
+        },
+      ]
+    };
+    let view = aggregate_images(&snap, "s1", make_raw(), false);
     assert_eq!(view.rows.len(), 2);
     assert_eq!(view.total_bytes, 1400);
     assert_eq!(view.unused_bytes, 1400);
@@ -448,7 +450,7 @@ mod tests {
       pinned_services_for_target(&snap, "s1", "abcdef12"),
       vec!["offline-app"]
     );
-    let unused_only = aggregate_images(&snap, "s1", raw, true);
+    let unused_only = aggregate_images(&snap, "s1", make_raw(), true);
     assert_eq!(unused_only.rows.len(), 1);
     assert_eq!(unused_only.rows[0].id, "sha256:999999888888");
   }

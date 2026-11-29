@@ -216,6 +216,7 @@ async fn capacity_and_recommend_are_strictly_read_only_under_query_only_db()
     RawQuery(Some("days=7".into())),
   )
   .await
+  .map_err(|e| e.0)
   .unwrap();
   assert_eq!(cap.days, 7);
   assert_eq!(cap.safety_threshold_pct, SAFETY_THRESHOLD_PCT);
@@ -226,6 +227,7 @@ async fn capacity_and_recommend_are_strictly_read_only_under_query_only_db()
     Query(RecommendQuery::default()),
   )
   .await
+  .map_err(|e| e.0)
   .unwrap();
   assert!(recs.is_empty());
 }

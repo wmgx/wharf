@@ -460,7 +460,8 @@ mod action_tests {
           &db::Write::Upsert {
             kind: crate::world::KIND_SERVER.into(),
             name: "s1".into(),
-            body: serde_json::to_string(&settings).unwrap(),
+            spec: serde_json::to_value(&settings).unwrap(),
+            meta: serde_json::json!({}),
           },
         )?;
         db::set_setting(c, "core.server", Some("s1"))
@@ -532,6 +533,7 @@ mod action_tests {
       }),
     )
     .await
+    .map_err(|e| e.0)
     .unwrap();
     assert_eq!(res.server, "s1");
     assert_eq!(res.unit, "demo.service");

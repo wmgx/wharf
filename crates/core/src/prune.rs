@@ -332,8 +332,9 @@ mod tests {
           &crate::db::Write::Upsert {
             kind: crate::world::KIND_SERVER.into(),
             name: "s1".into(),
-            body: serde_json::to_string(&ServerSettings::default())
+            spec: serde_json::to_value(ServerSettings::default())
               .unwrap(),
+            meta: serde_json::json!({}),
           },
         )
       })

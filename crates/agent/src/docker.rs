@@ -3191,6 +3191,13 @@ fn parse_docker_bytes(raw: &str) -> u64 {
   (n * mul) as u64
 }
 
+struct PruneImageBucket {
+  size: u64,
+  tags: Vec<String>,
+  created_at: Option<String>,
+  in_use: bool,
+}
+
 fn filter_prune_images(
   images: &[wharf_api_types::agent::LocalImage],
   self_image_id: Option<&str>,
@@ -3199,30 +3206,32 @@ fn filter_prune_images(
 ) -> (Vec<wharf_api_types::host_ops::PruneImagePreview>, u64) {
   let cutoff =
     keep_days.map(|d| now - chrono::Duration::days(i64::from(d)));
-  let mut by_id: BTreeMap<
-    &str,
-    (u64, Vec<String>, Option<String>, bool),
-  > = BTreeMap::new();
+  let mut by_id: BTreeMap<&str, PruneImageBucket> = BTreeMap::new();
   for row in images {
     let entry = by_id.entry(row.id.as_str()).or_insert_with(|| {
-      (row.size, Vec::new(), row.created_at.clone(), false)
+      PruneImageBucket {
+        size: row.size,
+        tags: Vec::new(),
+        created_at: row.created_at.clone(),
+        in_use: false,
+      }
     });
-    if row.image != row.id && !entry.1.contains(&row.image) {
-      entry.1.push(row.image.clone());
+    if row.image != row.id && !entry.tags.contains(&row.image) {
+      entry.tags.push(row.image.clone());
     }
     if !row.used_by.is_empty() {
-      entry.3 = true;
+      entry.in_use = true;
     }
   }
   let mut out = Vec::new();
   let mut total = 0u64;
-  for (id, (size, tags, created_at, in_use)) in by_id {
-    if in_use || self_image_id.is_some_and(|own| own == id) {
+  for (id, bucket) in by_id {
+    if bucket.in_use || self_image_id.is_some_and(|own| own == id) {
       continue;
     }
     if let Some(cutoff) = cutoff {
       let Some(created) =
-        created_at.as_deref().and_then(parse_docker_time)
+        bucket.created_at.as_deref().and_then(parse_docker_time)
       else {
         continue;
       };
@@ -3230,12 +3239,12 @@ fn filter_prune_images(
         continue;
       }
     }
-    total = total.saturating_add(size);
+    total = total.saturating_add(bucket.size);
     out.push(wharf_api_types::host_ops::PruneImagePreview {
       id: id.to_string(),
-      tags,
-      size,
-      created_at,
+      tags: bucket.tags,
+      size: bucket.size,
+      created_at: bucket.created_at,
     });
   }
   out.sort_by(|a, b| {
