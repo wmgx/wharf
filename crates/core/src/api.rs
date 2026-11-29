@@ -44,6 +44,7 @@ use crate::{
   world::{KIND_SERVER, gateway_project, server_not_found},
 };
 
+#[derive(Debug)]
 pub struct AppError(pub ApiError);
 
 impl From<ApiError> for AppError {
@@ -705,7 +706,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024),
       ),
     )
+    .route("/api/notify/channels", get(crate::notify::list_channels))
     .route("/api/notify/test", post(crate::notify::test))
+    .route("/api/webhooks/test", post(crate::notify::test_webhook))
     .route("/api/notify/keys", get(crate::notify_keys::list))
     .route(
       "/api/notify/keys/{name}",
@@ -713,6 +716,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .delete(crate::notify_keys::remove),
     )
     .route("/api/alerts", get(crate::rules::list))
+    .route("/api/alerts/history", get(crate::rules::history_api))
+    .route("/api/alerts/test", post(crate::rules::test_api))
     .route("/api/alerts/options", put(crate::rules::set_options))
     .route("/api/alerts/ack", post(crate::rules::ack_api))
     .route("/api/alerts/unack", post(crate::rules::unack_api))

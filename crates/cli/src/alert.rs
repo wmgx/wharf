@@ -3,9 +3,10 @@ use serde_json::json;
 use wharf_api_types::{
   ApiError,
   view::{
-    AlertAckRequest, AlertAckView, AlertDigestPreview, AlertLevel,
-    AlertOptions, AlertPatch, AlertSuppressionRequest,
-    AlertSuppressionView, AlertUnackRequest, AlertsView,
+    AlertAckRequest, AlertAckView, AlertDigestPreview,
+    AlertHistoryView, AlertLevel, AlertOptions, AlertPatch,
+    AlertSuppressionRequest, AlertSuppressionView, AlertTestRequest,
+    AlertTestResult, AlertUnackRequest, AlertsView,
     CustomAlertRuleRequest, CustomAlertRuleView,
   },
 };
@@ -93,6 +94,87 @@ pub enum AlertCmd {
   },
   /// 取消一条告警的确认状态。
   Unack { rule: String, subject: String },
+  /// 查看告警推送历史（默认最近 50 条，支持按对象、规则、状态、时间筛选）。
+  History {
+    /// 按对象筛选（如服务名、服务器名或域名）。
+    #[arg(long)]
+    subject: Option<String>,
+    /// 按规则或通知源 id 筛选（如 http_5xx、notify）。
+    #[arg(long)]
+    rule: Option<String>,
+    /// 只看未发出/被抑制/失败的记录。
+    #[arg(long, conflicts_with = "sent")]
+    skipped: bool,
+    /// 只看实际发出的记录。
+    #[arg(long)]
+    sent: bool,
+    /// 只看触发（非恢复）记录。
+    #[arg(long, conflicts_with = "ok")]
+    firing_only: bool,
+    /// 只看恢复记录。
+    #[arg(long)]
+    ok: bool,
+    /// 起始时间（如 24h、2026-11-28 或 RFC3339）。
+    #[arg(long)]
+    since: Option<String>,
+    /// 截止时间（如 2026-11-28 或 RFC3339）。
+    #[arg(long)]
+    until: Option<String>,
+    /// 返回条数（1..=200，默认 50）。
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=200))]
+    limit: u32,
+  },
+  /// 只读试跑告警规则或日志关键字（回放历史数据并模拟抑制，不写状态、不发通知）。
+  Test {
+    /// 内置规则 id、自定义规则名，或 log_keyword。
+    #[arg(long)]
+    rule: Option<String>,
+    /// 对象（服务名、服务器名或链路 `<from>><to>`）。
+    #[arg(long)]
+    subject: Option<String>,
+    /// 临时试跑指标（cpu/mem/mem_pct/err/p95 或完整指标名）。
+    #[arg(long)]
+    metric: Option<String>,
+    /// 比较符（>、<、>=，或 gt、lt、ge）。
+    #[arg(long)]
+    op: Option<String>,
+    /// 临时覆盖阈值。
+    #[arg(long)]
+    threshold: Option<f64>,
+    /// 临时覆盖连续次数。
+    #[arg(long = "for")]
+    for_n: Option<u32>,
+    /// 临时日志关键字或正则（自动进入日志试跑）。
+    #[arg(long)]
+    pattern: Option<String>,
+    /// 按正则解释 `--pattern`。
+    #[arg(long)]
+    regex: bool,
+    /// 日志滑窗分钟数（默认 5）。
+    #[arg(long = "window")]
+    window_mins: Option<u32>,
+    /// 日志窗口内最少命中次数（默认 1）。
+    #[arg(long)]
+    min_count: Option<u32>,
+    /// 指定子容器名（用于多容器 compose 日志试跑）。
+    #[arg(long)]
+    container: Option<String>,
+    /// 起始时间（默认 24h，最长 7d）。
+    #[arg(long)]
+    since: Option<String>,
+    /// 截止时间（默认当前时间）。
+    #[arg(long)]
+    until: Option<String>,
+    /// 模拟某条告警正在触发（格式 `<rule>:<subject>`，可重复）。
+    #[arg(long)]
+    assume_firing: Vec<String>,
+    /// 候选抑制上游（格式 `<rule>[:<subject>]`，与 `--ignore` 同用）。
+    #[arg(long, requires = "ignore")]
+    suppress: Option<String>,
+    /// 候选抑制下游（格式 `<rule>[:<subject>]`，与 `--suppress` 同用）。
+    #[arg(long, requires = "suppress")]
+    ignore: Option<String>,
+  },
   /// 预览当前待发送的每日汇总内容（不发送）。
   Digest {
     #[arg(long, hide = true)]
@@ -426,10 +508,108 @@ fn print_view(v: &AlertsView) {
       );
     }
   }
+  if !v.history.is_empty() {
+    println!(
+      "最近推送（最多 10 条，完整记录见 wharf ops alert history）："
+    );
+    for h in v.history.iter().take(10) {
+      println!("  {}", format_history_line(h));
+    }
+  }
   println!(
     "告警附带日志：{}",
     if v.include_logs { "开" } else { "关" }
   );
+}
+
+fn format_history_line(h: &AlertHistoryView) -> String {
+  let subj = h
+    .subject
+    .as_deref()
+    .map(|s| format!(" [{s}]"))
+    .unwrap_or_default();
+  let state = if h.ok { "恢复" } else { "触发" };
+  let skipped = match &h.skipped {
+    Some(reason) => format!("  （{reason}）"),
+    None => String::new(),
+  };
+  format!(
+    "{}  {:<18} {state}{subj}  {}{skipped}",
+    fmt_ms(h.at),
+    h.source,
+    h.title
+  )
+}
+
+fn print_test_result(r: &AlertTestResult) {
+  let subj = r
+    .subject
+    .as_deref()
+    .map(|s| format!(" / {s}"))
+    .unwrap_or_default();
+  println!("告警试跑（{}）：{}{subj}", r.mode, r.rule);
+  println!("条件：{}", r.condition);
+  println!(
+    "窗口：{} ～ {}",
+    fmt_ms(r.window_start),
+    fmt_ms(r.window_end)
+  );
+  if !r.replayable {
+    println!(
+      "回放：不支持（{}）",
+      r.reason.as_deref().unwrap_or("无历史数据")
+    );
+  } else {
+    println!(
+      "采样：{} 条  触发：{} 次  其中被抑制：{} 次",
+      r.sampled_points, r.fire_count, r.suppressed_count
+    );
+    if r.events.is_empty() {
+      println!("事件：（窗口内无触发记录）");
+    } else {
+      println!("事件：");
+      for ev in &r.events {
+        let val = ev
+          .value
+          .map(|v| format!("  值={v:.2}"))
+          .unwrap_or_default();
+        let supp = ev
+          .suppressed_by
+          .as_deref()
+          .map(|s| format!("  [被抑制：{s}]"))
+          .unwrap_or_default();
+        let sample = ev
+          .sample
+          .as_deref()
+          .map(|s| format!("  | {s}"))
+          .unwrap_or_default();
+        println!(
+          "  {}  {:<7} {}{val}{supp}{sample}",
+          fmt_ms(ev.at),
+          ev.kind,
+          ev.subject
+        );
+      }
+    }
+  }
+  if let Some(check) = &r.suppression_check {
+    if check.suppressed {
+      let via = check
+        .matched_suppression
+        .as_deref()
+        .map(|s| format!("（{s}）"))
+        .unwrap_or_default();
+      println!(
+        "抑制判定：会被抑制{via}，原因：{}",
+        check.suppressed_by.as_deref().unwrap_or("-")
+      );
+    } else {
+      println!("抑制判定：不会被抑制");
+    }
+  }
+  for w in &r.warnings {
+    println!("提示：{w}");
+  }
 }
 
 pub async fn run(
@@ -694,6 +874,96 @@ pub async fn run(
         );
       });
     }
+    AlertCmd::History {
+      subject,
+      rule,
+      skipped,
+      sent,
+      firing_only,
+      ok,
+      since,
+      until,
+      limit,
+    } => {
+      let mut qs = vec![format!("limit={limit}")];
+      if let Some(s) = subject {
+        qs.push(format!("subject={}", seg(&s)));
+      }
+      if let Some(r) = rule {
+        qs.push(format!("rule={}", seg(&r)));
+      }
+      if skipped {
+        qs.push("skipped=true".into());
+      } else if sent {
+        qs.push("skipped=false".into());
+      }
+      if ok {
+        qs.push("ok=true".into());
+      } else if firing_only {
+        qs.push("ok=false".into());
+      }
+      if let Some(s) = since {
+        qs.push(format!("since={}", seg(&s)));
+      }
+      if let Some(u) = until {
+        qs.push(format!("until={}", seg(&u)));
+      }
+      let rows: Vec<AlertHistoryView> = c
+        .get(&format!("/api/alerts/history?{}", qs.join("&")))
+        .await?;
+      out(j, &rows, |rows| {
+        if rows.is_empty() {
+          println!("没有匹配的告警推送记录");
+          return;
+        }
+        for h in rows {
+          println!("{}", format_history_line(h));
+        }
+      });
+    }
+    AlertCmd::Test {
+      rule,
+      subject,
+      metric,
+      op,
+      threshold,
+      for_n,
+      pattern,
+      regex,
+      window_mins,
+      min_count,
+      container,
+      since,
+      until,
+      assume_firing,
+      suppress,
+      ignore,
+    } => {
+      let res: AlertTestResult = c
+        .post(
+          "/api/alerts/test",
+          &AlertTestRequest {
+            rule,
+            subject,
+            metric,
+            op,
+            threshold,
+            for_n,
+            pattern,
+            regex,
+            window_mins,
+            min_count,
+            container,
+            since,
+            until,
+            assume_firing,
+            test_suppress_source: suppress,
+            test_suppress_target: ignore,
+          },
+        )
+        .await?;
+      out(j, &res, print_test_result);
+    }
     AlertCmd::Rm { name } => {
       let v: AlertsView = c
         .delete(&format!("/api/alerts/custom/{}", seg(&name)))
@@ -704,4 +974,62 @@ pub async fn run(
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn alert_history_line_includes_subject_and_skipped_reason() {
+    let line = format_history_line(&AlertHistoryView {
+      at: 1_700_000_000_000,
+      source: "http_5xx".into(),
+      subject: Some("web".into()),
+      title: "服务 web 的 5xx 变多".into(),
+      ok: false,
+      skipped: Some("被抑制：服务器离线".into()),
+    });
+    assert!(line.contains("[web]"));
+    assert!(line.contains("触发"));
+    assert!(line.contains("被抑制：服务器离线"));
+  }
+
+  #[test]
+  fn cli_parses_alert_history_test_notify_and_webhook_commands() {
+    let app = crate::command_paths::app();
+    for argv in [
+      &[
+        "wharf",
+        "ops",
+        "alert",
+        "history",
+        "--subject",
+        "web",
+        "--limit",
+        "20",
+      ][..],
+      &[
+        "wharf",
+        "ops",
+        "alert",
+        "test",
+        "--rule",
+        "host_cpu_high",
+        "--threshold",
+        "80",
+        "--assume-firing",
+        "server_offline:s1",
+      ][..],
+      &["wharf", "ops", "notify", "test", "--channel", "webhook"][..],
+      &["wharf", "ops", "notify", "list"][..],
+      &["wharf", "ops", "webhook", "test", "--dry-run"][..],
+      &["wharf", "webhook", "test", "--dry-run"][..],
+    ] {
+      assert!(
+        crate::command_paths::parse(&app, argv).is_ok(),
+        "{argv:?}"
+      );
+    }
+  }
 }

@@ -670,9 +670,18 @@ fn secret_api_rejects_reserved_prefix() {
       ErrorCode::Forbidden
     );
   }
-  for name in
-    ["TAILSCALE_OAUTH", "NOTIFY_FEISHU_SECRET", "BASIC_AUTH_X"]
-  {
+  for name in [
+    "TAILSCALE_OAUTH",
+    "NOTIFY_FEISHU_SECRET",
+    "NOTIFY_WEBHOOK_URL",
+    "NOTIFY_WEBHOOK_SECRET",
+    "NOTIFY_BARK_URL",
+    "NOTIFY_TELEGRAM_BOT_TOKEN",
+    "NOTIFY_TELEGRAM_CHAT_ID",
+    "NOTIFY_DINGTALK_WEBHOOK",
+    "NOTIFY_DINGTALK_SECRET",
+    "BASIC_AUTH_X",
+  ] {
     policy::refuse_managed(name).unwrap();
   }
 }
@@ -750,4 +759,37 @@ fn build_secrets_policy_refs_and_borrowing() {
     ErrorCode::Forbidden
   );
   policy::require_apply(&p, &world, true).unwrap();
+}
+
+#[test]
+fn notify_channel_secrets_are_system_and_chat_id_skips_redaction() {
+  for name in [
+    "NOTIFY_WEBHOOK_URL",
+    "NOTIFY_WEBHOOK_SECRET",
+    "NOTIFY_BARK_URL",
+    "NOTIFY_TELEGRAM_BOT_TOKEN",
+    "NOTIFY_TELEGRAM_CHAT_ID",
+    "NOTIFY_DINGTALK_WEBHOOK",
+    "NOTIFY_DINGTALK_SECRET",
+  ] {
+    assert!(policy::is_system_secret(name), "{name}");
+    assert!(!policy::is_managed_secret(name), "{name}");
+  }
+  let all = BTreeMap::from([
+    (
+      "NOTIFY_WEBHOOK_URL".into(),
+      "https://hooks.example.test/secret-path".into(),
+    ),
+    (
+      "NOTIFY_TELEGRAM_BOT_TOKEN".into(),
+      "123456:ABCDEF-token".into(),
+    ),
+    ("NOTIFY_TELEGRAM_CHAT_ID".into(), "-1001234567890".into()),
+    ("NOTIFY_DINGTALK_SECRET".into(), "SECdingtalksecret".into()),
+  ]);
+  let redacted = policy::redact_values(&all);
+  assert!(redacted.iter().any(|v| v.contains("secret-path")));
+  assert!(redacted.iter().any(|v| v == "123456:ABCDEF-token"));
+  assert!(redacted.iter().any(|v| v == "SECdingtalksecret"));
+  assert!(!redacted.iter().any(|v| v == "-1001234567890"));
 }

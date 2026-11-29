@@ -43,15 +43,41 @@ pub const MIN_PREVIOUS_RATIO: f64 = 0.8;
 
 #[derive(Deserialize)]
 pub struct ReportQuery {
-  /// 统计天数，只支持 1 或 7，默认 7。
+  /// 统计天数，支持 1..=14，默认 7。
   pub days: Option<u32>,
+  /// 统计截止时间（RFC3339、日期、毫秒时间戳或相对时间如 `3d`），默认当前时间。
+  pub until: Option<String>,
   /// 只统计指定服务器及其上的服务。
   pub server: Option<String>,
   /// 只统计指定服务。
   pub service: Option<String>,
 }
 
-/// `GET /api/report?days=7&server=&service=`
+fn resolve_period_end(
+  raw: Option<&str>,
+  offset: chrono::FixedOffset,
+  real_now: i64,
+) -> Result<i64, ApiError> {
+  let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+    return Ok(real_now);
+  };
+  let end = crate::audit::parse_time_bound_at(
+    raw,
+    true,
+    offset,
+    real_now,
+    "截止时间格式不对",
+  )?;
+  if end > real_now {
+    return Err(
+      ApiError::invalid("截止时间不能晚于当前时间")
+        .with_hint("例如：--until 2026-11-28 或 --until 3d"),
+    );
+  }
+  Ok(end)
+}
+
+/// `GET /api/report?days=7&until=&server=&service=`
 pub async fn show(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -75,24 +101,35 @@ pub async fn show(
   }
   let allowed = auth.services;
   let days = q.days.unwrap_or(7);
-  if days != 1 && days != 7 {
+  if !(1..=14).contains(&days) {
     return Err(
-      ApiError::invalid("days 只支持 1 或 7")
-        .with_hint("用法：wharf report --days 1 或 --days 7")
+      ApiError::invalid("days 须在 1 到 14 之间")
+        .with_hint(
+          "用法：wharf inspect report --days 1..14 [--until <时间>]",
+        )
         .into(),
     );
   }
+  let real_now = now_ms();
+  let period_end =
+    if q.until.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+      let offset =
+        s.db.call(|c| crate::config_api::offset(c)).await?;
+      resolve_period_end(q.until.as_deref(), offset, real_now)?
+    } else {
+      real_now
+    };
   let snap = snapshot::load(&s.db).await?;
   let server_filter = q.server.clone();
   let service_filter = q.service.clone();
-  let now = now_ms();
   let view = s
     .db
     .call(move |c| {
-      compute_at(
+      compute_at_window(
         c,
         &snap,
-        now,
+        real_now,
+        period_end,
         days,
         server_filter.as_deref(),
         service_filter.as_deref(),
@@ -476,11 +513,37 @@ fn alert_matches_filter(
   }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_at(
   c: &Connection,
   snap: &snapshot::Snapshot,
   now: i64,
+  days: u32,
+  server_filter: Option<&str>,
+  service_filter: Option<&str>,
+  max_points: usize,
+  allowed_services: Option<&BTreeSet<String>>,
+) -> Result<ReportView, ApiError> {
+  compute_at_window(
+    c,
+    snap,
+    now,
+    now,
+    days,
+    server_filter,
+    service_filter,
+    max_points,
+    allowed_services,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_at_window(
+  c: &Connection,
+  snap: &snapshot::Snapshot,
+  real_now: i64,
+  period_end: i64,
   days: u32,
   server_filter: Option<&str>,
   service_filter: Option<&str>,
@@ -541,8 +604,7 @@ fn compute_at(
     selected_services.retain(|(name, _, _)| allowed.contains(name));
   }
   let span = i64::from(days) * DAY_MS;
-  let period_end = now;
-  let period_start = now - span;
+  let period_start = period_end - span;
   let previous_end = period_start;
   let previous_start = period_start - span;
   let windows = [
@@ -555,7 +617,7 @@ fn compute_at(
       end: period_end,
     },
   ];
-  let cutoffs = metrics::cutoffs(now);
+  let cutoffs = metrics::cutoffs(real_now);
   let mut raw_peaks = summary::RawPeaks::default();
 
   let mut scanned: usize = 0;

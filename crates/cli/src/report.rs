@@ -9,18 +9,25 @@ use crate::{
 };
 
 fn parse_days(s: &str) -> Result<u32, String> {
-  match s.trim() {
-    "1" => Ok(1),
-    "7" => Ok(7),
-    _ => Err("只支持 1 或 7".into()),
+  let n: u32 = s
+    .trim()
+    .parse()
+    .map_err(|_| "天数须为 1 到 14 的整数".to_string())?;
+  if (1..=14).contains(&n) {
+    Ok(n)
+  } else {
+    Err("天数须在 1 到 14 之间".into())
   }
 }
 
 #[derive(Args)]
 pub struct ReportArgs {
-  /// 统计天数（1 或 7，默认 7）。
+  /// 统计天数（1..=14，默认 7）。
   #[arg(long, default_value = "7", value_parser = parse_days)]
   days: u32,
+  /// 截止时间（RFC3339、日期如 2026-11-28 或相对时间如 3d；默认当前时间）。
+  #[arg(long)]
+  until: Option<String>,
   /// 只看这台服务器及其上的服务。
   #[arg(long)]
   server: Option<String>,
@@ -83,11 +90,15 @@ fn fmt_delta(d: &MetricDelta, fmt: impl Fn(f64) -> String) -> String {
   format!("{} ({change})", fmt(curr))
 }
 
-fn print_report(v: &ReportView) {
+fn print_report(v: &ReportView, has_until: bool) {
   let cov = &v.coverage;
+  let head = if has_until {
+    format!("周期报告：{} 天窗口", v.days)
+  } else {
+    format!("周期报告：最近 {} 天", v.days)
+  };
   println!(
-    "周期报告：最近 {} 天（{} ～ {}）",
-    v.days,
+    "{head}（{} ～ {}）",
     fmt_ms(cov.period_start),
     fmt_ms(cov.period_end)
   );
@@ -170,6 +181,10 @@ pub async fn run(
   json: bool,
 ) -> CliResult<()> {
   let mut path = format!("/api/report?days={}", args.days);
+  let has_until = args.until.is_some();
+  if let Some(u) = &args.until {
+    path.push_str(&format!("&until={}", seg(u)));
+  }
   if let Some(s) = &args.server {
     path.push_str(&format!("&server={}", seg(s)));
   }
@@ -177,6 +192,21 @@ pub async fn run(
     path.push_str(&format!("&service={}", seg(s)));
   }
   let view: ReportView = c.get(&path).await?;
-  out(json, &view, print_report);
+  out(json, &view, |v| print_report(v, has_until));
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn report_days_accepts_1_to_14_and_rejects_out_of_range() {
+    for d in ["1", "3", "7", "14"] {
+      assert!(parse_days(d).is_ok(), "{d}");
+    }
+    for bad in ["0", "15", "-1", "abc"] {
+      assert!(parse_days(bad).is_err(), "{bad}");
+    }
+  }
 }

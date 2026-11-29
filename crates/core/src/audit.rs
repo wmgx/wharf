@@ -562,9 +562,24 @@ pub(crate) fn parse_time_bound(
   is_until: bool,
   offset: chrono::FixedOffset,
 ) -> Result<i64, ApiError> {
+  parse_time_bound_at(
+    raw,
+    is_until,
+    offset,
+    now_ms(),
+    "审计时间格式不对",
+  )
+}
+
+pub(crate) fn parse_time_bound_at(
+  raw: &str,
+  is_until: bool,
+  offset: chrono::FixedOffset,
+  now: i64,
+  err_msg: &str,
+) -> Result<i64, ApiError> {
   use chrono::TimeZone;
   let raw = raw.trim();
-  let now = now_ms();
   if raw == "now" {
     return Ok(now);
   }
@@ -606,7 +621,7 @@ pub(crate) fn parse_time_bound(
     .and_then(|at| offset.from_local_datetime(&at).single())
     .map(|at| at.timestamp_millis())
     .ok_or_else(|| {
-      ApiError::invalid("审计时间格式不对").with_hint(
+      ApiError::invalid(err_msg).with_hint(
         "可以用 24h、2026-11-28、2026-11-28 10:00 或 RFC3339 时间",
       )
     })

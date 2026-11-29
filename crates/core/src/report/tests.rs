@@ -424,3 +424,71 @@ async fn report_weights_err_by_qps_integrates_real_gaps_and_scopes_coverage()
     Ok(())
   }).await.unwrap();
 }
+
+#[tokio::test]
+async fn report_until_uses_real_now_cutoffs_and_supports_custom_days()
+{
+  Db::memory()
+    .call(|c| {
+      let snap = snapshot::Snapshot {
+        world: seed_world(c),
+        ..Default::default()
+      };
+      let real_now = 1_750_000_000_000 / HOUR_MS * HOUR_MS;
+      let period_end = real_now - 2 * DAY_MS;
+      for i in 0..6_i64 {
+        let at = period_end - HOUR_MS + i * COARSE_MS;
+        insert_point(c, "host.net_rx", "s1", at, 10_000_000.0);
+      }
+      let view_3d = compute_at_window(
+        c,
+        &snap,
+        real_now,
+        period_end,
+        3,
+        None,
+        None,
+        MAX_SCAN_POINTS,
+        None,
+      )?;
+      assert_eq!(view_3d.days, 3);
+      assert_eq!(view_3d.coverage.period_end, period_end);
+      assert_eq!(
+        view_3d.coverage.period_start,
+        period_end - 3 * DAY_MS
+      );
+      // 6 个 10 分钟聚合点 × 600s × 10 MB/s = 36 GB（若误用 period_end 会少算 10 倍）
+      assert_eq!(
+        view_3d.servers[0].net_rx_bytes.current,
+        Some(36_000_000_000.0)
+      );
+
+      let view_10d = compute_at_window(
+        c,
+        &snap,
+        real_now,
+        period_end,
+        10,
+        None,
+        None,
+        MAX_SCAN_POINTS,
+        None,
+      )?;
+      assert_eq!(view_10d.days, 10);
+      assert_eq!(
+        view_10d.coverage.period_start,
+        period_end - 10 * DAY_MS
+      );
+
+      let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+      let future = (real_now + 60_000).to_string();
+      assert!(
+        resolve_period_end(Some(&future), offset, real_now).is_err()
+      );
+      let past = resolve_period_end(Some("2d"), offset, real_now)?;
+      assert_eq!(past, period_end);
+      Ok(())
+    })
+    .await
+    .unwrap();
+}

@@ -145,6 +145,7 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<egress::EgressSpec>();
   let _ = generator.subschema_for::<view::AlertRuleView>();
   let _ = generator.subschema_for::<view::NoticeView>();
+  let _ = generator.subschema_for::<view::NotifyChannelView>();
   let _ = generator.subschema_for::<view::AlertsView>();
   let _ = generator.subschema_for::<view::AlertPatch>();
   let _ = generator.subschema_for::<view::AuditEntry>();

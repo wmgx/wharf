@@ -1276,7 +1276,6 @@ async fn expired_service_mute_global_disable_and_subpath_suppress() {
     }),
   )
   .await
-  .ok()
   .expect("disable global http_5xx rule");
   assert!(firing_since("http_5xx", "web").is_some());
   assert!(firing_since("http_5xx", "api").is_none());
@@ -1707,4 +1706,279 @@ async fn disabled_route_suppresses_alerts() {
   assert!(
     firing_since("cert_expiring", "app.example.test").is_none()
   );
+}
+
+#[tokio::test]
+async fn alert_history_api_filters_in_sql_before_limit_and_enforces_token_scope()
+ {
+  use axum::extract::{Query, State};
+  use wharf_api_types::view::Perm;
+
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "svc-a").await;
+  seed_server_service(&state, "s1", "svc-b").await;
+  state
+    .db
+    .call(|c| {
+      c.execute(
+        "INSERT INTO alert_history (at, source, subject, title, ok, skipped)
+         VALUES (1000, 'http_5xx', 'svc-a', 'svc-a 5xx', 0, NULL)",
+        [],
+      )
+      .map_err(db::sql_err)?;
+      for i in 0..210_i64 {
+        c.execute(
+          "INSERT INTO alert_history (at, source, subject, title, ok, skipped)
+           VALUES (?1, 'http_5xx', 'svc-b', 'svc-b 5xx', 0, NULL)",
+          [2000 + i],
+        )
+        .map_err(db::sql_err)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let admin = crate::auth::Auth {
+    name: "admin".into(),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
+    expires_at: None,
+    allowed_from: Vec::new(),
+    services: None,
+    human: true,
+  };
+  let axum::Json(found) = api::history_api(
+    State(state.clone()),
+    admin,
+    Query(api::AlertHistoryQuery {
+      subject: Some("svc-a".into()),
+      limit: Some(10),
+      ..Default::default()
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(found.len(), 1);
+  assert_eq!(found[0].subject.as_deref(), Some("svc-a"));
+  assert_eq!(found[0].title, "svc-a 5xx");
+
+  let scoped = crate::auth::Auth {
+    name: "svc-a-token".into(),
+    perms: BTreeSet::from([Perm::Read]),
+    expires_at: None,
+    allowed_from: Vec::new(),
+    services: Some(BTreeSet::from(["svc-a".into()])),
+    human: false,
+  };
+  let axum::Json(scoped_rows) = api::history_api(
+    State(state.clone()),
+    scoped,
+    Query(api::AlertHistoryQuery {
+      limit: Some(50),
+      ..Default::default()
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(scoped_rows.len(), 1);
+  assert_eq!(scoped_rows[0].subject.as_deref(), Some("svc-a"));
+}
+
+#[tokio::test]
+async fn metric_replay_converts_svc_mem_bytes_to_mib_warns_compaction_and_has_no_side_effects()
+ {
+  use wharf_api_types::view::{AlertTestRequest, Perm};
+
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "web").await;
+  let real_now = 1_700_200_000_000_i64;
+  let start = real_now - 30 * 3_600_000;
+  state
+    .db
+    .call(move |c| {
+      for (i, mb) in
+        [100_u64, 300, 320, 340, 80].into_iter().enumerate()
+      {
+        let at = start + (i as i64 + 1) * 60_000;
+        c.execute(
+          "INSERT INTO points (name, subject, at, value)
+           VALUES ('svc.mem', 'web', ?1, ?2)",
+          rusqlite::params![at, (mb * (1 << 20)) as f64],
+        )
+        .map_err(db::sql_err)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let snap = crate::snapshot::load(&state.db).await.unwrap();
+  let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+  let auth = crate::auth::Auth {
+    name: "admin".into(),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
+    expires_at: None,
+    allowed_from: Vec::new(),
+    services: None,
+    human: true,
+  };
+  let res = replay::run_test(
+    &state,
+    &auth,
+    &snap,
+    offset,
+    real_now,
+    AlertTestRequest {
+      subject: Some("web".into()),
+      metric: Some("mem".into()),
+      op: Some(">".into()),
+      threshold: Some(256.0),
+      for_n: Some(2),
+      since: Some("36h".into()),
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+
+  assert!(res.replayable);
+  assert_eq!(res.mode, "metric");
+  assert_eq!(res.sampled_points, 5);
+  assert_eq!(res.fire_count, 1);
+  assert_eq!(res.events.len(), 2);
+  assert_eq!(res.events[0].kind, "fire");
+  assert_eq!(res.events[0].value, Some(320.0));
+  assert_eq!(res.events[1].kind, "recover");
+  assert!(res.warnings.iter().any(|w| w.contains("24 小时")));
+
+  state
+    .db
+    .call(|c| {
+      for tbl in ["alert_firing", "alert_history", "alert_digest"] {
+        let n: i64 = c
+          .query_row(
+            &format!("SELECT COUNT(*) FROM {tbl}"),
+            [],
+            |r| r.get(0),
+          )
+          .map_err(db::sql_err)?;
+        assert_eq!(n, 0, "{tbl} 不应被试跑写入");
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_replayable_rule_returns_reason_and_evaluates_assume_firing_suppression()
+ {
+  use wharf_api_types::view::{AlertTestRequest, Perm};
+
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "web").await;
+  let snap = crate::snapshot::load(&state.db).await.unwrap();
+  let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+  let auth = crate::auth::Auth {
+    name: "admin".into(),
+    perms: BTreeSet::from([Perm::Read, Perm::Admin]),
+    expires_at: None,
+    allowed_from: Vec::new(),
+    services: None,
+    human: true,
+  };
+  let res = replay::run_test(
+    &state,
+    &auth,
+    &snap,
+    offset,
+    1_700_200_000_000,
+    AlertTestRequest {
+      rule: Some("container_restarting".into()),
+      subject: Some("web".into()),
+      assume_firing: vec!["server_offline:s1".into()],
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+
+  assert!(!res.replayable);
+  assert!(
+    res.reason.as_deref().is_some_and(|r| r.contains("不支持"))
+  );
+  let check = res.suppression_check.unwrap();
+  assert!(check.suppressed);
+  assert!(
+    check
+      .suppressed_by
+      .as_deref()
+      .is_some_and(|s| s.contains("server_offline"))
+  );
+}
+
+#[test]
+fn log_replay_evaluates_regex_sliding_window_without_agent() {
+  use wharf_api_types::service_checks::LogAlertSpec;
+
+  let spec = LogAlertSpec {
+    pattern: "ERROR\\s+db\\s+timeout".into(),
+    regex: true,
+    window_mins: 5,
+    min_count: 2,
+    container: None,
+  };
+  let re = spec.compile().unwrap();
+  let logs = "\
+web-1 | 2026-11-28T10:00:00Z INFO ok\n\
+web-1 | 2026-11-28T10:01:00Z ERROR db timeout #1\n\
+web-1 | 2026-11-28T10:03:00Z ERROR db timeout #2\n\
+web-1 | 2026-11-28T10:10:00Z INFO back to normal\n";
+  let start =
+    chrono::DateTime::parse_from_rfc3339("2026-11-28T09:55:00Z")
+      .unwrap()
+      .timestamp_millis();
+  let end =
+    chrono::DateTime::parse_from_rfc3339("2026-11-28T10:15:00Z")
+      .unwrap()
+      .timestamp_millis();
+  let world = World::default();
+  let sim = replay::SuppressionSim {
+    firing: BTreeMap::new(),
+    unavailable_gateways: BTreeSet::new(),
+    cfg: BTreeMap::new(),
+    base_suppressions: Vec::new(),
+    candidate: None,
+    custom_rules: BTreeMap::new(),
+  };
+  let (scanned, fires, supp, events, clipped) =
+    replay::replay_log_lines(
+      logs,
+      &spec,
+      re.as_ref(),
+      "web",
+      start,
+      end,
+      &world,
+      &sim,
+    );
+  assert_eq!(scanned, 4);
+  assert_eq!(fires, 1);
+  assert_eq!(supp, 0);
+  assert!(!clipped);
+  assert_eq!(events.len(), 2);
+  assert_eq!(events[0].kind, "fire");
+  assert!(
+    events[0]
+      .sample
+      .as_deref()
+      .is_some_and(|s| s.contains("timeout #2"))
+  );
+  assert_eq!(events[1].kind, "recover");
 }

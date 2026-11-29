@@ -401,6 +401,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   SHELL_LOG_KIND_MIGRATION,
   crate::gate::ACCESS_MIGRATION,
   crate::deploy_hook::MIGRATION,
+  crate::notify::P28_1_MIGRATION,
 ];
 
 /// 放开 shell_log.kind 的旧 CHECK 约束，允许记录服务终端、宿主机打包、会话结束、apt 等审计类型。

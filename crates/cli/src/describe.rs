@@ -233,6 +233,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--dry-run": {"effect": "read", "perms": ["read"], "returns": "prune_preview"}
         });
       }
+      "webhook test" => {
+        entry["flag_variants"] = json!({
+          "--dry-run": {"effect": "read", "perms": ["admin"], "returns": "webhook_test"}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -487,6 +492,8 @@ fn effect(
       | "network acl"
       | "service files"
       | "alert firing"
+      | "alert history"
+      | "alert test"
       | "refs"
       | "tree"
       | "search"
@@ -513,6 +520,7 @@ fn effect(
     || command.starts_with("external ")
     || command.starts_with("gate ")
     || command.starts_with("notify ")
+    || command.starts_with("webhook ")
     || matches!(
       command,
       "upgrade"
@@ -578,6 +586,11 @@ fn returns(command: &str) -> Option<&'static str> {
     "data cleanup policy" => "data_cleanup_policy",
     "server exposure" => "exposure",
     "alert list" => "alerts",
+    "alert history" => "alert_history",
+    "alert test" => "alert_test",
+    "notify list" => "notify_channel",
+    "notify test" => "notify_test",
+    "webhook test" => "webhook_test",
     "task ls" | "task show" => "task",
     "task logs" => "task_run",
     "backup move" => "run",
@@ -1079,6 +1092,11 @@ mod view_meta_tests {
       ("wharf inspect schedule", "read", "schedule"),
       ("wharf service pull-code", "read", "pull_code"),
       ("wharf service deploy-hook", "apply", "deploy_hook"),
+      ("wharf ops alert history", "read", "alert_history"),
+      ("wharf ops alert test", "read", "alert_test"),
+      ("wharf ops notify list", "read", "notify_channel"),
+      ("wharf ops notify test", "admin", "notify_test"),
+      ("wharf ops webhook test", "admin", "webhook_test"),
     ] {
       let entry = commands
         .iter()
