@@ -810,7 +810,7 @@ async fn upload_streams_chunks_and_aborts_temp_on_failure() {
   let state = crate::migrate::tests::seed_service(false).await;
   let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
   let log = seen.clone();
-  state.hub.mock_agent("s1", false, move |op| match op {
+  state.hub.mock_agent("s2", false, move |op| match op {
     AgentOp::Files(FilesOp::Write {
       offset,
       last,
@@ -830,7 +830,7 @@ async fn upload_streams_chunks_and_aborts_temp_on_failure() {
     }
     other => panic!("意外操作：{other:?}"),
   });
-  state.hub.enable_mock_files_upload_v2("s1");
+  state.hub.enable_mock_files_upload_v2("s2");
   let auth = Auth {
     name: "fixture".into(),
     perms: [Perm::Read, Perm::Exec].into_iter().collect(),
@@ -871,7 +871,7 @@ async fn upload_streams_to_legacy_agent_without_upload_id() {
   let state = crate::migrate::tests::seed_service(false).await;
   let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
   let log = chunks.clone();
-  state.hub.mock_agent("s1", false, move |op| match op {
+  state.hub.mock_agent("s2", false, move |op| match op {
     AgentOp::Files(FilesOp::Write {
       offset,
       last,
