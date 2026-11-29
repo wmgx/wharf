@@ -124,7 +124,7 @@ fn replace_cache(rules: Vec<CachedHint>) {
 
 /// 启动时加载错误提示缓存（纯只读 `SELECT`，冻结态亦可安全执行）。
 pub async fn init(db: &db::Db) -> Result<(), ApiError> {
-  let rules = db.call(load_cached).await?;
+  let rules = db.call(|c| load_cached(c)).await?;
   replace_cache(rules);
   Ok(())
 }

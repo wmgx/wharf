@@ -127,8 +127,11 @@ async fn incident_decision_handoff_crud_and_archive() {
   .map_err(|e| e.0)
   .unwrap();
   assert_eq!(dec.target.as_deref(), Some("route/blog.example.test"));
-  let active =
-    state.db.call(decisions::active_by_target).await.unwrap();
+  let active = state
+    .db
+    .call(|c| decisions::active_by_target(c))
+    .await
+    .unwrap();
   assert_eq!(
     active.get("route/blog.example.test").map(Vec::len),
     Some(1)
@@ -146,8 +149,11 @@ async fn incident_decision_handoff_crud_and_archive() {
   .await
   .map_err(|e| e.0)
   .unwrap();
-  let after_archive =
-    state.db.call(decisions::active_by_target).await.unwrap();
+  let after_archive = state
+    .db
+    .call(|c| decisions::active_by_target(c))
+    .await
+    .unwrap();
   assert!(after_archive.is_empty());
 
   // 3. 会话交接：新增 → 标记完成
