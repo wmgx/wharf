@@ -22,8 +22,10 @@ use crate::{
 };
 
 pub(crate) const QUICK: Duration = Duration::from_secs(30);
-/// 换容器与健康/就绪检查默认总超时（3 分钟）。
+/// 换容器与健康/就绪检查默认无进展超时（3 分钟）。
 pub(crate) const REPLACE_TOTAL_SECS: u64 = 180;
+/// 就绪日志等待有进展（容器仍在运行且日志增长或正在重连）时的总上限（10 分钟）。
+pub(crate) const REPLACE_MAX_SECS: u64 = 600;
 /// 单个 docker 变更命令超时（高负载宿主机 `docker create/start` 常需数十秒）。
 const OP_TIMEOUT: Duration = Duration::from_secs(90);
 /// 接班容器启动后先等旧容器把答复发出去。
@@ -1033,10 +1035,7 @@ fn parse_created_id(stdout: &str) -> Option<String> {
     .map(str::to_string)
 }
 
-fn check_state_failed(
-  state: &ContainerState,
-  restart_policy: &str,
-) -> Option<String> {
+fn check_state_failed(state: &ContainerState) -> Option<String> {
   match state.status.as_str() {
     "created" => Some("新容器启动后仍停留在 Created 状态".into()),
     "dead" => Some(format!(
@@ -1047,11 +1046,7 @@ fn check_state_failed(
         format!("：{}", state.error)
       }
     )),
-    "exited"
-      if restart_policy.is_empty()
-        || restart_policy == "no"
-        || state.restart_count >= CRASH_LOOP_RESTARTS =>
-    {
+    "exited" => {
       Some(format!("新容器已退出（exit {}）", state.exit_code))
     }
     _ if state.restart_count >= CRASH_LOOP_RESTARTS => Some(format!(
@@ -1077,7 +1072,7 @@ async fn health_ok(http: &reqwest::Client, url: &str) -> bool {
 async fn wait_core_healthy(
   docker: &Docker,
   ctx: &Ctx,
-  (spec, new_id): (&NewContainerSpec<'_>, &str),
+  new_id: &str,
   url: &str,
   deadline: tokio::time::Instant,
   cfg: &ReplaceConfig,
@@ -1101,8 +1096,7 @@ async fn wait_core_healthy(
     }
     if let Some(state) =
       inspect_state(docker, ctx, new_id, rem.min(QUICK)).await
-      && let Some(reason) =
-        check_state_failed(&state, spec.restart_policy)
+      && let Some(reason) = check_state_failed(&state)
     {
       return Err(reason);
     }
@@ -1120,57 +1114,160 @@ async fn wait_core_healthy(
   }
 }
 
+fn logs_show_reconnecting(stdout: &str, stderr: &str) -> bool {
+  const MARKERS: &[&str] =
+    &["连接控制面失败", "与控制面的连接断开", "重连"];
+  MARKERS
+    .iter()
+    .any(|m| stdout.contains(m) || stderr.contains(m))
+}
+
+struct ReadyWait {
+  idle_window: Duration,
+  hard_limit: Duration,
+  idle_deadline: Duration,
+  last_log_len: usize,
+}
+
+enum ReadyOutcome {
+  Ready,
+  KeepWaiting(Duration),
+  Failed(String),
+}
+
+impl ReadyWait {
+  fn new(initial_deadline: Duration, cfg: &ReplaceConfig) -> Self {
+    let hard_limit = cfg.max_ready_timeout.max(cfg.total_timeout);
+    Self {
+      idle_window: cfg.total_timeout,
+      hard_limit,
+      idle_deadline: initial_deadline.min(hard_limit),
+      last_log_len: 0,
+    }
+  }
+
+  fn log_budget(&self, elapsed: Duration) -> Duration {
+    self.idle_deadline.saturating_sub(elapsed)
+  }
+
+  fn timeout_err(&self) -> String {
+    let waited =
+      self.idle_deadline.as_secs().max(self.idle_window.as_secs());
+    format!("新容器在 {waited} 秒内未出现就绪日志")
+  }
+
+  fn inspect_budget(
+    &self,
+    elapsed: Duration,
+    logs: Option<&(String, String)>,
+  ) -> Duration {
+    let progressed = logs.is_some_and(|(stdout, stderr)| {
+      stdout.len() + stderr.len() > self.last_log_len
+        || logs_show_reconnecting(stdout, stderr)
+    });
+    let limit = if progressed {
+      self.hard_limit
+    } else {
+      self.idle_deadline
+    };
+    limit.saturating_sub(elapsed)
+  }
+
+  fn step(
+    &mut self,
+    ready: &str,
+    elapsed: Duration,
+    poll_interval: Duration,
+    logs: Option<&(String, String)>,
+    state: Option<&ContainerState>,
+  ) -> ReadyOutcome {
+    let mut log_grew = false;
+    let mut reconnecting = false;
+    if let Some((stdout, stderr)) = logs {
+      if stdout.contains(ready) || stderr.contains(ready) {
+        return ReadyOutcome::Ready;
+      }
+      let len = stdout.len() + stderr.len();
+      if len > self.last_log_len {
+        self.last_log_len = len;
+        log_grew = true;
+      }
+      reconnecting = logs_show_reconnecting(stdout, stderr);
+    }
+    if let Some(state) = state {
+      if let Some(reason) = check_state_failed(state) {
+        return ReadyOutcome::Failed(reason);
+      }
+      if state.status == "running" && (log_grew || reconnecting) {
+        self.idle_deadline = elapsed
+          .saturating_add(self.idle_window)
+          .min(self.hard_limit);
+      }
+    }
+    let rem = self.idle_deadline.saturating_sub(elapsed);
+    if rem.is_zero() {
+      return ReadyOutcome::Failed(self.timeout_err());
+    }
+    ReadyOutcome::KeepWaiting(poll_interval.min(rem))
+  }
+}
+
 async fn wait_log_ready(
   docker: &Docker,
   ctx: &Ctx,
   (spec, new_id): (&NewContainerSpec<'_>, &str),
-  deadline: tokio::time::Instant,
+  (start, deadline): (tokio::time::Instant, tokio::time::Instant),
   cfg: &ReplaceConfig,
 ) -> Result<(), String> {
+  let mut wait =
+    ReadyWait::new(deadline.saturating_duration_since(start), cfg);
   loop {
-    let rem = remaining(deadline);
-    if rem.is_zero() {
-      return Err(format!(
-        "新容器在 {} 秒内未出现就绪日志",
-        cfg.total_timeout.as_secs()
-      ));
+    let log_budget = wait.log_budget(start.elapsed());
+    if log_budget.is_zero() {
+      return Err(wait.timeout_err());
     }
-    if let Ok(out) =
-      docker_run(docker, ctx, &["logs", new_id], rem.min(QUICK)).await
-      && out.success
-      && (out.stdout.contains(spec.ready)
-        || out.stderr.contains(spec.ready))
-    {
+    let logs = docker_run(
+      docker,
+      ctx,
+      &["logs", new_id],
+      log_budget.min(QUICK),
+    )
+    .await
+    .ok()
+    .and_then(|out| out.success.then_some((out.stdout, out.stderr)));
+    if logs.as_ref().is_some_and(|(stdout, stderr)| {
+      stdout.contains(spec.ready) || stderr.contains(spec.ready)
+    }) {
       return Ok(());
     }
-    let rem = remaining(deadline);
-    if rem.is_zero() {
-      return Err(format!(
-        "新容器在 {} 秒内未出现就绪日志",
-        cfg.total_timeout.as_secs()
-      ));
+    let inspect_budget =
+      wait.inspect_budget(start.elapsed(), logs.as_ref());
+    if inspect_budget.is_zero() {
+      return Err(wait.timeout_err());
     }
-    if let Some(state) =
-      inspect_state(docker, ctx, new_id, rem.min(QUICK)).await
-      && let Some(reason) =
-        check_state_failed(&state, spec.restart_policy)
-    {
-      return Err(reason);
+    let state =
+      inspect_state(docker, ctx, new_id, inspect_budget.min(QUICK))
+        .await;
+    match wait.step(
+      spec.ready,
+      start.elapsed(),
+      cfg.poll_interval,
+      logs.as_ref(),
+      state.as_ref(),
+    ) {
+      ReadyOutcome::Ready => return Ok(()),
+      ReadyOutcome::Failed(err) => return Err(err),
+      ReadyOutcome::KeepWaiting(sleep_for) => {
+        tokio::time::sleep(sleep_for).await;
+      }
     }
-    let sleep_for = cfg.poll_interval.min(remaining(deadline));
-    if sleep_for.is_zero() {
-      return Err(format!(
-        "新容器在 {} 秒内未出现就绪日志",
-        cfg.total_timeout.as_secs()
-      ));
-    }
-    tokio::time::sleep(sleep_for).await;
   }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReplaceConfig {
   pub total_timeout: Duration,
+  pub max_ready_timeout: Duration,
   pub op_timeout: Duration,
   pub settle_delay: Duration,
   pub poll_interval: Duration,
@@ -1186,8 +1283,12 @@ impl ReplaceConfig {
     health_url: Option<String>,
     total_timeout_secs: u64,
   ) -> Self {
+    let total_timeout =
+      Duration::from_secs(total_timeout_secs.max(30));
     Self {
-      total_timeout: Duration::from_secs(total_timeout_secs.max(30)),
+      total_timeout,
+      max_ready_timeout: Duration::from_secs(REPLACE_MAX_SECS)
+        .max(total_timeout),
       op_timeout: OP_TIMEOUT,
       settle_delay: SETTLE_DELAY,
       poll_interval: POLL_INTERVAL,
@@ -1209,7 +1310,6 @@ struct NewContainerSpec<'a> {
   cmd: &'a [String],
   ready: &'a str,
   health_url: Option<&'a str>,
-  restart_policy: &'a str,
 }
 
 struct NewContainerFailure {
@@ -1221,7 +1321,7 @@ async fn create_start_and_wait(
   docker: &Docker,
   ctx: &Ctx,
   spec: &NewContainerSpec<'_>,
-  deadline: tokio::time::Instant,
+  (start, deadline): (tokio::time::Instant, tokio::time::Instant),
   cfg: &ReplaceConfig,
 ) -> Result<(), NewContainerFailure> {
   let rem = remaining(deadline);
@@ -1310,17 +1410,16 @@ async fn create_start_and_wait(
   }
 
   let wait_res = if let Some(url) = spec.health_url {
-    wait_core_healthy(
+    wait_core_healthy(docker, ctx, &new_id, url, deadline, cfg).await
+  } else {
+    wait_log_ready(
       docker,
       ctx,
       (spec, &new_id),
-      url,
-      deadline,
+      (start, deadline),
       cfg,
     )
     .await
-  } else {
-    wait_log_ready(docker, ctx, (spec, &new_id), deadline, cfg).await
   };
   match wait_res {
     Ok(()) => Ok(()),
@@ -1694,10 +1793,6 @@ pub(crate) async fn replace_with(
     .filter(|id| !id.is_empty())
     .unwrap_or(container)
     .to_string();
-  let restart_policy =
-    str_at(&old, &["HostConfig", "RestartPolicy", "Name"])
-      .unwrap_or("no")
-      .to_string();
   let health_url = cfg.health_url.clone().or_else(|| {
     (name == "wharf-core" || ready == " 监听 ")
       .then(|| resolve_core_health_url(&old))
@@ -1713,7 +1808,8 @@ pub(crate) async fn replace_with(
   }
   let cmd: Vec<String> = strs_at(&old, &["Config", "Cmd"]);
 
-  let deadline = tokio::time::Instant::now() + cfg.total_timeout;
+  let start = tokio::time::Instant::now();
+  let deadline = start + cfg.total_timeout;
   if let Ok(Some(stale)) =
     inspect_identity_state(docker, &ctx, &backup, cfg.op_timeout)
       .await
@@ -1796,10 +1892,15 @@ pub(crate) async fn replace_with(
     cmd: &cmd,
     ready,
     health_url: health_url.as_deref(),
-    restart_policy: &restart_policy,
   };
-  match create_start_and_wait(docker, &ctx, &spec, deadline, &cfg)
-    .await
+  match create_start_and_wait(
+    docker,
+    &ctx,
+    &spec,
+    (start, deadline),
+    &cfg,
+  )
+  .await
   {
     Ok(()) => {
       let _ = docker_ok(
