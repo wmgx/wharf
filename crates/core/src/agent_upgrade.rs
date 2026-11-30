@@ -350,8 +350,7 @@ async fn check_pending_core_upgrade(
   }
   let detail = format_rollback_detail(&pending, &log);
   let now = crate::db::now_ms();
-  let duration_ms =
-    now.saturating_sub(pending.started_at).max(0) as u64;
+  let duration_ms = now.saturating_sub(pending.started_at).max(0);
   let _ = crate::audit::insert(
     state,
     AuditEntry {
