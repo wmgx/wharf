@@ -4,15 +4,16 @@
 //! 同步顺序：找到或创建隧道 → 写入入口规则 → 部署连接器 → 等隧道变成 healthy。
 //! 连接器的 token 只在执行时取，写进 0600 的 compose，不进计划、不算进哈希。
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use rusqlite::params;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{AgentOp, ProjectUp, ProjectUpResult},
+  spec::{GatewaySpec, TunnelOriginSpec},
 };
-use wharf_providers::{TunnelProvider, TunnelRef};
+use wharf_providers::{TunnelProvider, TunnelRef, TunnelRule};
 
 use crate::{
   apply::cancellable,
@@ -29,6 +30,126 @@ const HEALTHY_WAIT: Duration = Duration::from_secs(60);
 
 pub fn tunnel_name(gateway: &str) -> String {
   format!("wharf-{gateway}")
+}
+
+pub(crate) fn ingress_rules(
+  world: &crate::world::World,
+  gateway: &GatewaySpec,
+  sites: &[render::Site],
+) -> Result<Vec<TunnelRule>, ApiError> {
+  let default = TunnelOriginSpec::default();
+  let base = gateway.tunnel_origin.as_ref().unwrap_or(&default);
+  let mut rules = Vec::new();
+  for site in sites {
+    let hostname = Some(site.hostname.clone());
+    if site.disabled || site.offline {
+      rules.push(TunnelRule {
+        hostname,
+        service: if site.disabled {
+          "http_status:503"
+        } else {
+          "http_status:410"
+        }
+        .into(),
+        ..Default::default()
+      });
+      continue;
+    }
+    let route = world.routes[&site.hostname]
+      .spec
+      .tunnel_origin
+      .as_ref()
+      .unwrap_or(&default);
+    let https = route.https.or(base.https).unwrap_or(false);
+    let http2_origin = route.http2_origin.or(base.http2_origin);
+    if http2_origin == Some(true) && !https {
+      return Err(ApiError::invalid(format!(
+        "路由 {}：http2_origin 需要启用 HTTPS 回源",
+        site.hostname
+      )));
+    }
+    let scheme = if https { "https" } else { "http" };
+    let origin_request: BTreeMap<_, _> = [
+      (
+        "noTLSVerify",
+        route
+          .no_tls_verify
+          .or(base.no_tls_verify)
+          .map(serde_json::Value::from),
+      ),
+      ("http2Origin", http2_origin.map(serde_json::Value::from)),
+      (
+        "httpHostHeader",
+        route
+          .http_host_header
+          .as_ref()
+          .or(base.http_host_header.as_ref())
+          .map(|host| serde_json::Value::from(host.as_str())),
+      ),
+      (
+        "originServerName",
+        route
+          .origin_server_name
+          .as_ref()
+          .or(base.origin_server_name.as_ref())
+          .map(|host| serde_json::Value::from(host.as_str())),
+      ),
+      (
+        "connectTimeout",
+        route
+          .connect_timeout_secs
+          .or(base.connect_timeout_secs)
+          .map(serde_json::Value::from),
+      ),
+      (
+        "tlsTimeout",
+        route
+          .tls_timeout_secs
+          .or(base.tls_timeout_secs)
+          .map(serde_json::Value::from),
+      ),
+      (
+        "keepAliveTimeout",
+        route
+          .keep_alive_timeout_secs
+          .or(base.keep_alive_timeout_secs)
+          .map(serde_json::Value::from),
+      ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| {
+      value.map(|value| (key.to_owned(), value))
+    })
+    .collect();
+    let mut paths: Vec<_> = site.paths.iter().collect();
+    paths.sort_by_key(|p| render::path_specificity_key(&p.path));
+    for path in paths {
+      let pattern = if let Some(prefix) = path.path.strip_suffix('*')
+      {
+        format!("(?i)^{}.*$", regex::escape(prefix))
+      } else {
+        format!("(?i)^{}$", regex::escape(&path.path))
+      };
+      let mut origin_request = origin_request.clone();
+      if let Some(host) = &path.upstream_host {
+        origin_request
+          .insert("httpHostHeader".into(), host.as_str().into());
+      }
+      rules.push(TunnelRule {
+        hostname: hostname.clone(),
+        path: Some(pattern),
+        service: format!("{scheme}://{}", path.upstream),
+        origin_request,
+      });
+    }
+    rules.push(TunnelRule {
+      hostname,
+      path: None,
+      service: format!("{scheme}://{}", site.upstream),
+      origin_request,
+    });
+  }
+  Ok(rules)
 }
 
 pub(crate) fn ready<'a>(
@@ -62,7 +183,7 @@ pub(crate) async fn switch_existing_rules(
   match call_checked(
     cancel,
     "切换控制面隧道入口规则",
-    provider.put_rules(&tunnel, &render.tunnel_rules()),
+    provider.put_rules(&tunnel, &render.tunnel_rules),
   )
   .await?
   {
@@ -240,7 +361,7 @@ async fn sync_tunnel_rules_and_token(
   provider: &dyn TunnelProvider,
   gateway: &str,
   account_name: &str,
-  rules: &[(String, String)],
+  rules: &[TunnelRule],
   progress: &ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(TunnelRef, String), ApiError> {
@@ -256,8 +377,10 @@ async fn sync_tunnel_rules_and_token(
   .await?;
   loop {
     progress(format!("写入隧道入口规则（{} 条）", rules.len()));
-    for (host, service) in rules {
-      progress(format!("  {host} → {service}"));
+    for rule in rules {
+      let host = rule.hostname.as_deref().unwrap_or("*");
+      let path = rule.path.as_deref().unwrap_or("");
+      progress(format!("  {host} {path} → {}", rule.service));
     }
     let missing_err = match call_checked(
       cancel,
@@ -396,14 +519,13 @@ pub async fn sync(
     snapshot::tunnel_provider(account(snap, account_name)?)?;
   let net = snap.net(world);
   let r = snapshot::gateway_render(world, &net, gateway)?;
-  let rules = r.tunnel_rules();
   let (tunnel, token) = sync_tunnel_rules_and_token(
     state,
     snap,
     provider.as_ref(),
     gateway,
     account_name,
-    &rules,
+    &r.tunnel_rules,
     &progress,
     cancel,
   )
@@ -573,7 +695,7 @@ mod tests {
     fn put_rules<'a>(
       &'a self,
       tunnel: &'a TunnelRef,
-      _rules: &'a [(String, String)],
+      _rules: &'a [TunnelRule],
     ) -> BoxFut<'a, ()> {
       let stale = tunnel.id == self.stale_id;
       Box::pin(async move {
@@ -591,7 +713,7 @@ mod tests {
     fn get_rules<'a>(
       &'a self,
       _tunnel: &'a TunnelRef,
-    ) -> BoxFut<'a, Option<Vec<(String, String)>>> {
+    ) -> BoxFut<'a, Option<Vec<TunnelRule>>> {
       Box::pin(async { Ok(Some(vec![])) })
     }
 
@@ -676,7 +798,11 @@ mod tests {
       &mock,
       "gw",
       "cf",
-      &[("a.example.test".into(), "http://127.0.0.1:20000".into())],
+      &[TunnelRule {
+        hostname: Some("a.example.test".into()),
+        service: "http://127.0.0.1:20000".into(),
+        ..Default::default()
+      }],
       &progress,
       &cancel,
     )

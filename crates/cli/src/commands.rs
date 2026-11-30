@@ -6106,6 +6106,9 @@ async fn gateway(
       image,
       tls,
       acme_challenge,
+      tunnel_protocol,
+      tunnel_origin,
+      unset_tunnel_origin,
       no_default,
       unset_account,
       unset_email,
@@ -6128,6 +6131,9 @@ async fn gateway(
           || image.is_some()
           || tls.is_some()
           || acme_challenge.is_some()
+          || tunnel_protocol.is_some()
+          || tunnel_origin.is_some()
+          || unset_tunnel_origin
           || unset_email
           || unset_image
           || unset_account
@@ -6159,6 +6165,13 @@ async fn gateway(
           "dns" => AcmeChallenge::Dns,
           _ => AcmeChallenge::Http,
         });
+      use wharf_api_types::spec::TunnelProtocol;
+      let tunnel_protocol =
+        tunnel_protocol.as_deref().map(|protocol| match protocol {
+          "http2" => TunnelProtocol::Http2,
+          "quic" => TunnelProtocol::Quic,
+          _ => TunnelProtocol::Auto,
+        });
       let spec = match old {
         Some(old) => {
           if kind.is_some_and(|k| k != old.kind) {
@@ -6179,6 +6192,13 @@ async fn gateway(
             acme_challenge: acme_challenge
               .unwrap_or(old.acme_challenge),
             account: account.unwrap_or_else(|| old.account.clone()),
+            tunnel_protocol: tunnel_protocol
+              .unwrap_or(old.tunnel_protocol),
+            tunnel_origin: if unset_tunnel_origin {
+              None
+            } else {
+              tunnel_origin.or_else(|| old.tunnel_origin.clone())
+            },
             ..old.clone()
           }
         }
@@ -6239,6 +6259,8 @@ async fn gateway(
             acme_ca: None,
             tls_cert: None,
             tls_key: None,
+            tunnel_protocol: tunnel_protocol.unwrap_or_default(),
+            tunnel_origin,
           }
         }
       };
@@ -6480,8 +6502,14 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             } else {
               String::new()
             };
+            let host = p
+              .upstream_host
+              .as_deref()
+              .map_or_else(String::new, |host| {
+                format!(",host={host}")
+              });
             println!(
-              "    {}  →  {}{suffix}",
+              "    {}  →  {}{suffix}{host}",
               p.path,
               p.upstream
                 .as_deref()
@@ -6512,6 +6540,8 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       dns,
       auth,
       no_auth,
+      tunnel_origin,
+      unset_tunnel_origin,
       paths,
       no_paths,
       add_path,
@@ -6557,6 +6587,8 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           || dns.is_some()
           || auth
           || no_auth
+          || tunnel_origin.is_some()
+          || unset_tunnel_origin
           || !paths.is_empty()
           || !add_path.is_empty()
           || !rm_path.is_empty()
@@ -6651,6 +6683,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       } else if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
         spec.tls_cert = Some(cert);
         spec.tls_key = Some(key);
+      }
+      if unset_tunnel_origin || tunnel_origin.is_some() {
+        spec.tunnel_origin = tunnel_origin;
       }
       protection.set(&mut spec);
       changes(
@@ -7322,29 +7357,39 @@ pub(super) fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
       "--path {arg} 要写成 路径=目标，例如 /ws=relay"
     ))
   })?;
-  let (target, strip_prefix, rewrite) = match rhs.split_once(',') {
-    None => (rhs, false, None),
-    Some((t, "strip" | "strip_prefix")) => (t, true, None),
-    Some((t, opt)) => {
-      let Some(rw) = opt.strip_prefix("rewrite=") else {
-        return Err(
-          ApiError::invalid(format!(
-            "--path {arg} 后缀无效，只支持 ,strip 或 ,rewrite=<路径>"
-          ))
-          .into(),
-        );
-      };
-      if rw.is_empty() || rw.contains(',') {
-        return Err(
-          ApiError::invalid(format!(
-            "--path {arg} 的 rewrite 目标无效"
-          ))
-          .into(),
-        );
+  let mut parts = rhs.split(',');
+  let target = parts.next().unwrap_or_default();
+  let mut strip_prefix = false;
+  let mut rewrite = None;
+  let mut upstream_host = None;
+  for opt in parts {
+    match opt.split_once('=') {
+      None
+        if matches!(opt, "strip" | "strip_prefix")
+          && !strip_prefix
+          && rewrite.is_none() =>
+      {
+        strip_prefix = true;
       }
-      (t, false, Some(rw.to_string()))
+      Some(("rewrite", value))
+        if !value.is_empty()
+          && !strip_prefix
+          && rewrite.is_none() =>
+      {
+        rewrite = Some(value.to_string());
+      }
+      Some(("host", value))
+        if !value.is_empty() && upstream_host.is_none() =>
+      {
+        upstream_host = Some(value.to_string());
+      }
+      _ => {
+        return Err(ApiError::invalid(format!(
+          "--path {arg} 后缀无效，只支持 ,strip 或 ,rewrite=<路径>，以及 ,host=<主机>"
+        )).into());
+      }
     }
-  };
+  }
   if target.is_empty() {
     return Err(
       ApiError::invalid(format!("--path {arg} 缺少目标")).into(),
@@ -7365,6 +7410,7 @@ pub(super) fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
       port.map(str::to_string)
     },
     upstream: address.then(|| target.to_string()),
+    upstream_host,
     strip_prefix,
     rewrite,
   })

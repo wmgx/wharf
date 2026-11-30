@@ -402,7 +402,7 @@ fn valid_port(port: &str) -> bool {
     && port.parse::<u16>().is_ok()
 }
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
   if let Some(ip) =
     host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
   {
@@ -424,6 +424,10 @@ pub(crate) fn valid_upstream(up: &str) -> bool {
     && up.rsplit_once(':').is_some_and(|(host, port)| {
       valid_host(host) && valid_port(port)
     })
+}
+
+pub(crate) fn valid_http_host(host: &str) -> bool {
+  valid_host(host) || valid_upstream(host)
 }
 
 fn unambiguous_path(path: &str) -> bool {

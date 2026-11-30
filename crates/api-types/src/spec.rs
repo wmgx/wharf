@@ -1257,6 +1257,10 @@ pub struct GatewaySpec {
   /// cloudflare_tunnel：在哪个厂商账号下建隧道（`wharf account list`）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub account: Option<String>,
+  #[serde(default, skip_serializing_if = "TunnelProtocol::is_auto")]
+  pub tunnel_protocol: TunnelProtocol,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tunnel_origin: Option<TunnelOriginSpec>,
   /// caddy：网关连不上服务时（502、503、504）显示的 HTML。不填用内置的默认页。
   /// 内容里可以写 `{err.status_code}`，显示时换成状态码。
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1288,6 +1292,63 @@ pub struct GatewaySpec {
   pub tls_cert: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tls_key: Option<String>,
+}
+
+/// cloudflared 到 Cloudflare 边缘的连接协议。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelProtocol {
+  #[default]
+  Auto,
+  Http2,
+  Quic,
+}
+
+impl TunnelProtocol {
+  pub fn is_auto(&self) -> bool {
+    *self == Self::Auto
+  }
+}
+
+/// 隧道回源参数。路由仅覆盖自己设置的字段。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelOriginSpec {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub https: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub no_tls_verify: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub http2_origin: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub http_host_header: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub origin_server_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub connect_timeout_secs: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_timeout_secs: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keep_alive_timeout_secs: Option<u32>,
 }
 
 /// 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。
@@ -1484,6 +1545,8 @@ pub struct RouteSpec {
   /// 网关到服务的走法。不填为自动：同机、能直连内网地址就直连，否则走反向隧道。
   #[serde(default, skip_serializing_if = "LinkMode::is_auto")]
   pub link: LinkMode,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tunnel_origin: Option<TunnelOriginSpec>,
   /// 跳转：整个域名 301 到这个网址，保留路径和参数，例如 `https://a.com`。
   /// 和 `service`、`upstream` 三选一。只支持 caddy 网关。
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2058,7 +2121,7 @@ impl LinkMode {
   Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct PathRoute {
-  /// Caddy 的路径匹配：`/ws` 只匹配这个路径，`/api/*` 匹配前缀。
+  /// `/ws` 只匹配这个路径，`/api/*` 匹配前缀。
   pub path: String,
   /// 目标服务。
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2069,6 +2132,8 @@ pub struct PathRoute {
   /// 不归 Wharf 管的上游，例如网关所在机器上的 `127.0.0.1:17891`。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub upstream: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub upstream_host: Option<String>,
   /// 转发前剥离匹配的路径前缀（Caddy `handle_path`）。与 `rewrite` 互斥，只支持 caddy 网关。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub strip_prefix: bool,

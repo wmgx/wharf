@@ -6,6 +6,7 @@
 
 use std::{collections::BTreeMap, fmt, future::Future, pin::Pin};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod cloudflare;
@@ -290,6 +291,23 @@ pub struct TunnelRef {
   pub id: String,
 }
 
+#[derive(
+  Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TunnelRule {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hostname: Option<String>,
+  #[serde(
+    default,
+    rename = "originRequest",
+    skip_serializing_if = "BTreeMap::is_empty"
+  )]
+  pub origin_request: BTreeMap<String, Value>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
+  pub service: String,
+}
+
 /// Tunnels for `cloudflare_tunnel`-like gateways. Wharf creates the
 /// tunnel and owns it entirely: the whole ingress configuration is
 /// written by Wharf, so there is nothing to merge.
@@ -303,20 +321,20 @@ pub trait TunnelProvider: Send + Sync {
 
   fn create<'a>(&'a self, name: &'a str) -> BoxFut<'a, TunnelRef>;
 
-  /// Replace the ingress with `rules` (hostname, origin url), followed
+  /// Replace the ingress with `rules`, followed
   /// by a catch-all 404.
   fn put_rules<'a>(
     &'a self,
     tunnel: &'a TunnelRef,
-    rules: &'a [(String, String)],
+    rules: &'a [TunnelRule],
   ) -> BoxFut<'a, ()>;
 
-  /// Read the current ingress rules `(hostname, service)` (excluding default catch-all).
+  /// Read the current ingress rules (excluding default catch-all).
   /// Returns `Ok(None)` if the tunnel no longer exists on the provider (HTTP 404).
   fn get_rules<'a>(
     &'a self,
     tunnel: &'a TunnelRef,
-  ) -> BoxFut<'a, Option<Vec<(String, String)>>>;
+  ) -> BoxFut<'a, Option<Vec<TunnelRule>>>;
 
   /// Connector credential. Never log it.
   fn token<'a>(&'a self, tunnel: &'a TunnelRef)

@@ -33,6 +33,7 @@ use crate::world::{ServerRow, World, gateway_project};
 mod frp;
 mod gate;
 mod route_rules;
+pub(crate) use route_rules::path_specificity_key;
 
 pub use frp::{FrpcRender, frpc_compose, frpc_render, frps_compose};
 
@@ -2028,6 +2029,17 @@ pub fn tunnel_compose(
   token: Option<&str>,
 ) -> String {
   let project = gateway_project(name);
+  use wharf_api_types::spec::TunnelProtocol;
+  let mut command =
+    ["tunnel", "--no-autoupdate"].map(String::from).to_vec();
+  if let Some(protocol) = match spec.tunnel_protocol {
+    TunnelProtocol::Auto => None,
+    TunnelProtocol::Http2 => Some("http2"),
+    TunnelProtocol::Quic => Some("quic"),
+  } {
+    command.extend(["--protocol".into(), protocol.into()]);
+  }
+  command.push("run".into());
   let file = ComposeFile {
     configs: BTreeMap::new(),
     name: project,
@@ -2044,11 +2056,7 @@ pub fn tunnel_compose(
         network_mode: Some("host"),
         entrypoint: None,
         runtime: BTreeMap::new(),
-        command: Some(
-          ["tunnel", "--no-autoupdate", "run"]
-            .map(String::from)
-            .to_vec(),
-        ),
+        command: Some(command),
         environment: BTreeMap::from([(
           "TUNNEL_TOKEN".to_string(),
           token.map_or_else(
@@ -2250,6 +2258,7 @@ pub const FRPC_IMAGE: &str = "snowdreamtech/frpc:0.61.1";
 pub struct SitePath {
   pub path: String,
   pub upstream: String,
+  pub upstream_host: Option<String>,
   pub strip_prefix: bool,
   pub rewrite: Option<String>,
 }
@@ -2263,6 +2272,7 @@ impl SitePath {
     Self {
       path: path.into(),
       upstream: upstream.into(),
+      upstream_host: None,
       strip_prefix: false,
       rewrite: None,
     }
@@ -4284,6 +4294,8 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      tunnel_protocol: Default::default(),
+      tunnel_origin: None,
     };
     let out = caddyfile(
       "edge",
@@ -4532,6 +4544,8 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      tunnel_protocol: Default::default(),
+      tunnel_origin: None,
     };
     let out = caddyfile(
       "edge",
@@ -4575,6 +4589,8 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      tunnel_protocol: Default::default(),
+      tunnel_origin: None,
     };
     let out = tunnel_compose("cf", &spec, None);
     assert!(
@@ -4583,6 +4599,27 @@ mod tests {
     );
     assert!(out.contains("network_mode: host"));
     assert!(out.contains(DEFAULT_CLOUDFLARED_IMAGE));
+    assert!(!out.contains("--protocol"));
+    for (protocol, name) in [
+      (wharf_api_types::spec::TunnelProtocol::Http2, "http2"),
+      (wharf_api_types::spec::TunnelProtocol::Quic, "quic"),
+    ] {
+      let configured = GatewaySpec {
+        tunnel_protocol: protocol,
+        ..spec.clone()
+      };
+      let out = tunnel_compose("cf", &configured, None);
+      let compose: Value = serde_yaml_ng::from_str(&out).unwrap();
+      let command = compose["services"]["cloudflared"]["command"]
+        .as_sequence()
+        .unwrap();
+      let args: Vec<_> =
+        command.iter().filter_map(Value::as_str).collect();
+      assert_eq!(
+        args,
+        ["tunnel", "--no-autoupdate", "--protocol", name, "run"]
+      );
+    }
   }
 
   #[test]
@@ -5274,11 +5311,12 @@ mod tests {
     let cf =
       crate::snapshot::gateway_render(&world, &net, "cf").unwrap();
     assert_eq!(
-      cf.tunnel_rules(),
-      vec![(
-        "t.example.test".into(),
-        "http://127.0.0.1:20001".into()
-      )]
+      cf.tunnel_rules,
+      vec![wharf_providers::TunnelRule {
+        hostname: Some("t.example.test".into()),
+        service: "http://127.0.0.1:20001".into(),
+        ..Default::default()
+      }]
     );
   }
 }

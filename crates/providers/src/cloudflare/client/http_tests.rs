@@ -311,10 +311,12 @@ async fn tunnel_find_or_create_writes_whole_config_and_fetches_token()
   assert_eq!(tunnels.find("wharf-edge").await.unwrap(), None);
   let t = tunnels.create("wharf-edge").await.unwrap();
   assert_eq!((t.scope.as_str(), t.id.as_str()), ("acc1", "tun1"));
-  let rules = vec![(
-    "blog.example.com".to_string(),
-    "http://127.0.0.1:20000".to_string(),
-  )];
+  let rules = vec![crate::TunnelRule {
+    hostname: Some("blog.example.com".into()),
+    path: Some("^/api/.*$".into()),
+    service: "https://127.0.0.1:20000".into(),
+    origin_request: [("connectTimeout".into(), json!(10))].into(),
+  }];
   tunnels.put_rules(&t, &rules).await.unwrap();
   assert_eq!(tunnels.token(&t).await.unwrap(), "connector-token");
   assert_eq!(tunnels.dns_target(&t).content, "tun1.cfargotunnel.com");
@@ -332,7 +334,7 @@ async fn tunnel_find_or_create_writes_whole_config_and_fetches_token()
   assert_eq!(
     put.2,
     json!({ "config": { "ingress": [
-      { "hostname": "blog.example.com", "service": "http://127.0.0.1:20000" },
+      { "hostname": "blog.example.com", "path": "^/api/.*$", "service": "https://127.0.0.1:20000", "originRequest": { "connectTimeout": 10 } },
       { "service": "http_status:404" }
     ]}})
   );
@@ -574,7 +576,12 @@ async fn tunnel_get_rules_parses_ingress_and_handles_404() {
       return Response::ok(json!({
         "config": {
           "ingress": [
-            { "hostname": "Blog.Example.com", "service": "http://127.0.0.1:20000" },
+            {
+              "hostname": "Blog.Example.com",
+              "path": "^/api/.*$",
+              "service": "https://127.0.0.1:20000",
+              "originRequest": { "connectTimeout": 10, "disableChunkedEncoding": false }
+            },
             { "service": "http_status:404" }
           ]
         }
@@ -592,10 +599,12 @@ async fn tunnel_get_rules_parses_ingress_and_handles_404() {
   };
   assert_eq!(
     tunnels.get_rules(&ok_ref).await.unwrap(),
-    Some(vec![(
-      "blog.example.com".into(),
-      "http://127.0.0.1:20000".into(),
-    )])
+    Some(vec![crate::TunnelRule {
+      hostname: Some("blog.example.com".into()),
+      path: Some("^/api/.*$".into()),
+      service: "https://127.0.0.1:20000".into(),
+      origin_request: [("connectTimeout".into(), json!(10))].into(),
+    }])
   );
   let missing_ref = TunnelRef {
     scope: "acc1".into(),

@@ -56,18 +56,21 @@ fn snapshot_path_strip_rewrite_redirects_and_default() {
       SitePath {
         path: "/api/*".into(),
         upstream: "127.0.0.1:8001".into(),
+        upstream_host: Some("api.origin.test:8080".into()),
         strip_prefix: true,
         rewrite: None,
       },
       SitePath {
         path: "/v1/*".into(),
         upstream: "127.0.0.1:8002".into(),
+        upstream_host: None,
         strip_prefix: false,
         rewrite: Some("/openai/v1/*".into()),
       },
       SitePath {
         path: "/old".into(),
         upstream: "127.0.0.1:8003".into(),
+        upstream_host: None,
         strip_prefix: false,
         rewrite: Some("/new".into()),
       },
@@ -120,6 +123,7 @@ fn snapshot_path_strip_rewrite_redirects_and_default() {
     "\t\turi strip_prefix /api\n",
     "\t\treverse_proxy 127.0.0.1:8001 {\n",
     "\t\t\timport wharf_upstream\n",
+    "\t\t\theader_up Host api.origin.test:8080\n",
     "\t\t}\n",
     "\t}\n",
     "\thandle /v1/* {\n",
@@ -475,8 +479,12 @@ fn snapshot_error_pages_and_disabled() {
   let rendered =
     gateway_render(&world, &Net::default(), "cf").unwrap();
   assert_eq!(
-    rendered.tunnel_rules(),
-    vec![("paused.example.test".into(), "http_status:503".into())]
+    rendered.tunnel_rules,
+    vec![wharf_providers::TunnelRule {
+      hostname: Some("paused.example.test".into()),
+      service: "http_status:503".into(),
+      ..Default::default()
+    }]
   );
   assert!(rendered.config.contains("\"http_status:503\""));
 }
