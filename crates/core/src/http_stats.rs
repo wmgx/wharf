@@ -149,12 +149,13 @@ pub(crate) fn route_window_snapshot(
   let mut out = BTreeMap::new();
   for (host, by_server) in windows.iter() {
     let mut agg = RouteWindowAgg::default();
-    let (mut p50_sum, mut p95_sum, mut total_secs) = (0.0, 0.0, 0.0);
+    let (mut p50_sum, mut p95_sum, mut total_secs) =
+      (0.0_f64, 0.0_f64, 0.0_f64);
     for (server, samples) in by_server {
       if server_filter.is_some_and(|f| f != server) {
         continue;
       }
-      let mut srv_secs = 0.0;
+      let mut srv_secs = 0.0_f64;
       let mut any = false;
       for (stamp, s) in samples {
         if *stamp <= at && at - *stamp < window_ms {
