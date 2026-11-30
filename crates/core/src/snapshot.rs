@@ -406,6 +406,7 @@ impl Snapshot {
       link_certs: crate::link_cert::LinkCertState::from_secrets(
         &self.secrets,
       ),
+      gateway_secrets: gateway_secret_hashes(world, &self.secrets),
       reach: self.reach.clone(),
       cloudflare_ips: crate::cloudflare_ips::cached_cidrs(),
       ip_acl: crate::ip_acl::cached_snapshot(),
@@ -833,6 +834,80 @@ pub fn service_template(
   with_files(world, net, name, &text, mounts, None, false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomCertRef {
+  pub stem: String,
+  pub cert_secret: String,
+  pub key_secret: String,
+}
+
+pub(crate) fn gateway_cert_stem() -> &'static str {
+  "gw"
+}
+
+pub(crate) fn route_cert_stem(host: &str) -> String {
+  format!("route-{}", &render::hash(host)[..16])
+}
+
+pub(crate) fn cert_container_paths(stem: &str) -> (String, String) {
+  (
+    format!("/etc/caddy/certs/{stem}.crt"),
+    format!("/etc/caddy/certs/{stem}.key"),
+  )
+}
+
+fn gateway_secret_hashes(
+  world: &World,
+  secrets: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+  let mut out = BTreeMap::new();
+  let mut record = |name: Option<&str>| {
+    if let Some(name) = name
+      && let Some(value) = secrets.get(name)
+    {
+      out.insert(name.to_string(), render::hash(value));
+    }
+  };
+  for row in world.gateways.values() {
+    record(row.spec.tls_cert.as_deref());
+    record(row.spec.tls_key.as_deref());
+    if let Some(ca) = &row.spec.acme_ca {
+      record(ca.eab_kid_secret.as_deref());
+      record(ca.eab_hmac_secret.as_deref());
+    }
+  }
+  for row in world.routes.values() {
+    record(row.spec.tls_cert.as_deref());
+    record(row.spec.tls_key.as_deref());
+  }
+  out
+}
+
+pub(crate) fn gateway_config_hash(
+  config: &str,
+  link_tag: Option<&str>,
+  secret_tags: &[(String, String)],
+) -> String {
+  if secret_tags.is_empty() {
+    return match link_tag {
+      Some(tag) => crate::link_cert::config_hash(config, tag),
+      None => render::hash(config),
+    };
+  }
+  let mut buf = String::from(config);
+  if let Some(tag) = link_tag {
+    buf.push_str("\n#wharf-link-cert:");
+    buf.push_str(tag);
+  }
+  for (key, value) in secret_tags {
+    buf.push_str("\n#wharf-secret:");
+    buf.push_str(key);
+    buf.push('=');
+    buf.push_str(value);
+  }
+  render::hash(&buf)
+}
+
 /// 网关的 compose、Caddyfile，以及它承载的站点。
 pub struct GatewayRender {
   /// cloudflare_tunnel 的 compose 里 token 是占位，执行时才替换。
@@ -845,6 +920,8 @@ pub struct GatewayRender {
   pub forwards: Vec<(bool, u16, String)>,
   pub needs_acme_dns: bool,
   pub needs_link_cert: bool,
+  pub custom_certs: Vec<CustomCertRef>,
+  pub secret_hash_tags: Vec<(String, String)>,
   pub extra_files: BTreeMap<String, String>,
 }
 
@@ -933,7 +1010,7 @@ pub(crate) fn acme_dns_bootstrap_deadlock(
   let Some(host) = parsed.host_str() else {
     return false;
   };
-  let Some(route) = world
+  let Some(_) = world
     .routes
     .get(host)
     .filter(|r| world.route_gateways(&r.spec).contains(&gateway))
@@ -945,8 +1022,7 @@ pub(crate) fn acme_dns_bootstrap_deadlock(
   {
     return true;
   }
-  route.spec.internal
-    && sites.iter().any(|s| s.hostname == host && s.dns.is_some())
+  sites.iter().any(|s| s.hostname == host && s.dns.is_some())
 }
 
 /// 网关签发 DNS-01 证书时回连控制面的地址：
@@ -1029,6 +1105,19 @@ fn gateway_render_inner(
     ApiError::not_found(format!("网关 {name} 不存在"))
   })?;
   let mut sites = Vec::new();
+  let mut custom_certs_map: BTreeMap<String, (String, String)> =
+    BTreeMap::new();
+  let caddy_tls_on = gateway.spec.kind == GatewayKind::Caddy
+    && gateway.spec.tls != GatewayTls::Off;
+  if caddy_tls_on
+    && let (Some(cert), Some(key)) =
+      (&gateway.spec.tls_cert, &gateway.spec.tls_key)
+  {
+    custom_certs_map.insert(
+      gateway_cert_stem().into(),
+      (cert.clone(), key.clone()),
+    );
+  }
   for (host, route) in &world.routes {
     if !world.route_gateways(&route.spec).contains(&name) {
       continue;
@@ -1040,11 +1129,33 @@ fn gateway_render_inner(
       host,
       &route.spec,
     )?;
-    let site_dns = if let Some(suffix) = host.strip_prefix("*.") {
+    let tls_cert = if caddy_tls_on {
+      if let (Some(cert), Some(key)) =
+        (&route.spec.tls_cert, &route.spec.tls_key)
+      {
+        let stem = route_cert_stem(host);
+        custom_certs_map
+          .insert(stem.clone(), (cert.clone(), key.clone()));
+        Some(cert_container_paths(&stem))
+      } else if gateway.spec.tls_cert.is_some()
+        && gateway.spec.tls_key.is_some()
+      {
+        Some(cert_container_paths(gateway_cert_stem()))
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+    let site_dns = if tls_cert.is_some() {
+      None
+    } else if let Some(suffix) = host.strip_prefix("*.") {
       (gateway.spec.tls == GatewayTls::Auto)
         .then(|| suffix.to_string())
     } else {
-      (route.spec.internal
+      ((gateway.spec.acme_challenge
+        == wharf_api_types::spec::AcmeChallenge::Dns
+        || route.spec.internal)
         && gateway.spec.tls == GatewayTls::Auto
         && !host.split_once('.').is_some_and(|(_, zone)| {
           gateway.spec.wildcard.iter().any(|z| z == zone)
@@ -1076,6 +1187,7 @@ fn gateway_render_inner(
           vec![]
         },
         dns: site_dns,
+        tls_cert,
         ..Default::default()
       });
       continue;
@@ -1109,6 +1221,7 @@ fn gateway_render_inner(
           vec![]
         },
         dns: site_dns,
+        tls_cert,
         ..Default::default()
       });
       continue;
@@ -1124,6 +1237,7 @@ fn gateway_render_inner(
         redirect_status: route.spec.redirect_status,
         banned_ips,
         dns: site_dns,
+        tls_cert,
         ..Default::default()
       });
       continue;
@@ -1321,6 +1435,7 @@ fn gateway_render_inner(
       },
       expires_at: route.spec.expires_at,
       dns: site_dns,
+      tls_cert,
       rate_limit: route.spec.rate_limit,
       block_scanners: route.spec.block_scanners,
       custom: route
@@ -1521,8 +1636,45 @@ fn gateway_render_inner(
       )
     }
   };
-  let config_hash = if needs_link_cert {
-    let tag = match net.link_certs.get(name) {
+  let custom_certs: Vec<CustomCertRef> = custom_certs_map
+    .into_iter()
+    .map(|(stem, (cert_secret, key_secret))| CustomCertRef {
+      stem,
+      cert_secret,
+      key_secret,
+    })
+    .collect();
+  let mut secret_hash_tags = Vec::new();
+  for cert in &custom_certs {
+    let c = net
+      .gateway_secrets
+      .get(&cert.cert_secret)
+      .map_or("missing", String::as_str);
+    let k = net
+      .gateway_secrets
+      .get(&cert.key_secret)
+      .map_or("missing", String::as_str);
+    secret_hash_tags
+      .push((format!("cert:{}", cert.stem), format!("{c}:{k}")));
+  }
+  if gateway.spec.kind == GatewayKind::Caddy
+    && gateway.spec.tls == GatewayTls::Auto
+    && let Some(ca) = &gateway.spec.acme_ca
+    && let (Some(kid), Some(hmac)) =
+      (&ca.eab_kid_secret, &ca.eab_hmac_secret)
+  {
+    let k = net
+      .gateway_secrets
+      .get(kid)
+      .map_or("missing", String::as_str);
+    let h = net
+      .gateway_secrets
+      .get(hmac)
+      .map_or("missing", String::as_str);
+    secret_hash_tags.push(("eab".into(), format!("{k}:{h}")));
+  }
+  let link_tag =
+    needs_link_cert.then(|| match net.link_certs.get(name) {
       Some(cert)
         if !crate::link_cert::needs_renew(
           cert.expires_at,
@@ -1533,11 +1685,9 @@ fn gateway_render_inner(
       }
       Some(_) => "renew",
       None => "pending",
-    };
-    crate::link_cert::config_hash(&config, tag)
-  } else {
-    render::hash(&config)
-  };
+    });
+  let config_hash =
+    gateway_config_hash(&config, link_tag, &secret_hash_tags);
   Ok(GatewayRender {
     compose_hash: render::hash(&compose),
     config_hash,
@@ -1550,6 +1700,8 @@ fn gateway_render_inner(
       .collect(),
     needs_acme_dns,
     needs_link_cert,
+    custom_certs,
+    secret_hash_tags,
     extra_files: BTreeMap::new(),
   })
 }
@@ -2108,6 +2260,8 @@ mod tests {
       forwards: Vec::new(),
       needs_acme_dns: false,
       needs_link_cert: false,
+      custom_certs: Vec::new(),
+      secret_hash_tags: Vec::new(),
       extra_files: BTreeMap::new(),
     }
     .fingerprint()

@@ -966,6 +966,112 @@ impl CloudflareClient {
     }
     Ok(())
   }
+
+  /// 向 Cloudflare Origin CA 申请源站证书（`POST /certificates`）。
+  /// `origin_ca_key` 存在时走 `X-Auth-User-Service-Key` 认证，否则回退账号 Bearer token。
+  pub async fn create_origin_cert(
+    &self,
+    origin_ca_key: Option<&str>,
+    csr: &str,
+    hostnames: &[String],
+    requested_validity: u32,
+  ) -> Result<crate::OriginCertResult> {
+    if !crate::ORIGIN_CERT_VALIDITY_DAYS.contains(&requested_validity)
+    {
+      return Err(ProviderError::invalid(format!(
+        "Cloudflare Origin CA 有效期只支持 7、30、90、365、730、1095 或 5475 天，收到 {requested_validity}"
+      )));
+    }
+    if hostnames.is_empty() || csr.trim().is_empty() {
+      return Err(ProviderError::invalid(
+        "签发 Origin CA 证书需要非空域名列表和 CSR",
+      ));
+    }
+    let ca_key =
+      origin_ca_key.map(str::trim).filter(|k| !k.is_empty());
+    let body = serde_json::json!({
+      "csr": csr,
+      "hostnames": hostnames,
+      "request_type": "origin-ecc",
+      "requested_validity": requested_validity,
+    });
+    let path = "/certificates";
+    let response = self
+      .client
+      .send(|c| {
+        let req = c.request(Method::POST, self.endpoint(path));
+        let req = if let Some(key) = ca_key {
+          req.header("X-Auth-User-Service-Key", key)
+        } else {
+          req.bearer_auth(&self.token)
+        };
+        req.json(&body)
+      })
+      .await
+      .map_err(|e| {
+        let mut err = self.send_error(e);
+        if let Some(key) = ca_key {
+          err.message = redact(&err.message, key);
+          err.detail = err.detail.map(|d| redact(&d, key));
+        }
+        err
+      })?;
+    let status = response.status();
+    if !status.is_success() {
+      let mut err =
+        self.http_error(status, &Method::POST, path, response).await;
+      if let Some(key) = ca_key {
+        err.message = redact(&err.message, key);
+        err.detail = err.detail.map(|d| redact(&d, key));
+      }
+      return Err(err);
+    }
+    let text = response
+      .text()
+      .await
+      .map_err(|e| malformed(&e.without_url().to_string()))?;
+    let data: Value = serde_json::from_str(&text)
+      .map_err(|e| malformed(&e.to_string()))?;
+    if data["success"] != true {
+      return Err(
+        ProviderError::new(
+          code::PROVIDER_REJECTED,
+          "Cloudflare 拒绝了 Origin CA 证书签发请求",
+        )
+        .with_detail("success=false on POST /certificates"),
+      );
+    }
+    let result = &data["result"];
+    let id = result["id"]
+      .as_str()
+      .filter(|s| !s.is_empty())
+      .ok_or_else(|| malformed("origin cert missing id"))?
+      .to_string();
+    let certificate = result["certificate"]
+      .as_str()
+      .filter(|s| s.contains("BEGIN CERTIFICATE"))
+      .ok_or_else(|| {
+        malformed("origin cert missing certificate PEM")
+      })?
+      .to_string();
+    let expires_on =
+      result["expires_on"].as_str().map(str::to_string);
+    let hostnames = result["hostnames"].as_array().map_or_else(
+      || hostnames.to_vec(),
+      |arr| {
+        arr
+          .iter()
+          .filter_map(|v| v.as_str().map(str::to_string))
+          .collect()
+      },
+    );
+    Ok(crate::OriginCertResult {
+      id,
+      certificate,
+      expires_on,
+      hostnames,
+    })
+  }
 }
 
 #[cfg(test)]

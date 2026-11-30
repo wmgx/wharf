@@ -382,6 +382,7 @@ async fn handshake(
     project_recover_v1: true,
     troubleshoot_v1: true,
     exec_guard_v1: true,
+    gateway_certs: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

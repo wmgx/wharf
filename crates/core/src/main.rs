@@ -30,6 +30,7 @@ mod caddy_validate;
 mod capacity;
 mod catalog;
 mod cert;
+mod cert_board;
 mod cert_status;
 mod cli_dist;
 mod cli_tunnel;

@@ -45,16 +45,106 @@ fn issuer_and_rest(der: &[u8]) -> Option<(&[u8], &[u8])> {
   Some((issuer, rest))
 }
 
-pub fn pem_not_after(pem: &str) -> Option<DateTime<Utc>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PemCertInfo {
+  pub not_after: DateTime<Utc>,
+  pub issuer: Option<String>,
+  pub subject_cn: Option<String>,
+  pub san: Vec<String>,
+}
+
+/// 抽取 PEM 文本中第一张证书（叶证书）的 DER 字节，兼容多张证书拼接的 fullchain。
+pub fn first_pem_der(pem: &str) -> Option<Vec<u8>> {
   use base64::{Engine, engine::general_purpose::STANDARD};
-  let base64: String = pem
-    .trim()
-    .strip_prefix("-----BEGIN CERTIFICATE-----")?
-    .strip_suffix("-----END CERTIFICATE-----")?
-    .lines()
-    .map(str::trim)
-    .collect();
-  not_after(&STANDARD.decode(base64).ok()?)
+  const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+  const END: &str = "-----END CERTIFICATE-----";
+  let rest = pem.split_once(BEGIN)?.1;
+  let body = rest.split_once(END)?.0;
+  let base64: String =
+    body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+  if base64.is_empty() {
+    return None;
+  }
+  STANDARD.decode(base64).ok()
+}
+
+pub fn pem_not_after(pem: &str) -> Option<DateTime<Utc>> {
+  not_after(&first_pem_der(pem)?)
+}
+
+pub fn inspect_der(der: &[u8]) -> Option<PemCertInfo> {
+  let (issuer, rest) = issuer_and_rest(der)?;
+  let (0x30, validity, rest) = tlv(rest)? else {
+    return None;
+  };
+  let (0x30, subject, rest) = tlv(rest)? else {
+    return None;
+  };
+  let (_, _, rest) = tlv(rest)?;
+  let not_after = expiry(validity)?;
+  let subject_cn = attribute(subject, 3);
+  let issuer = attribute(issuer, 3).or_else(|| attribute(issuer, 10));
+  let mut san = Vec::new();
+  if let Some(names) = alternative_names(rest) {
+    for (tag, name) in elements(names) {
+      if tag == 0x82
+        && let Ok(name) = std::str::from_utf8(name)
+        && san.len() < 32
+      {
+        san.push(name.to_string());
+      }
+    }
+  }
+  Some(PemCertInfo {
+    not_after,
+    issuer,
+    subject_cn,
+    san,
+  })
+}
+
+pub fn pem_info(pem: &str) -> Option<PemCertInfo> {
+  inspect_der(&first_pem_der(pem)?)
+}
+
+pub fn pem_matches_host(info: &PemCertInfo, host: &str) -> bool {
+  if !info.san.is_empty() {
+    info.san.iter().any(|name| dns_name_matches(name, host))
+  } else {
+    info
+      .subject_cn
+      .as_deref()
+      .is_some_and(|cn| dns_name_matches(cn, host))
+  }
+}
+
+pub fn valid_private_key_pem(pem: &str) -> bool {
+  use base64::{Engine, engine::general_purpose::STANDARD};
+  if pem.contains('\0') {
+    return false;
+  }
+  const MARKERS: &[(&str, &str)] = &[
+    ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+    (
+      "-----BEGIN EC PRIVATE KEY-----",
+      "-----END EC PRIVATE KEY-----",
+    ),
+    (
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "-----END RSA PRIVATE KEY-----",
+    ),
+  ];
+  MARKERS.iter().any(|(begin, end)| {
+    let Some((_, rest)) = pem.split_once(begin) else {
+      return false;
+    };
+    let Some((body, _)) = rest.split_once(end) else {
+      return false;
+    };
+    let base64: String =
+      body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    STANDARD.decode(base64).is_ok_and(|bytes| bytes.len() >= 16)
+  })
 }
 
 pub fn not_after(der: &[u8]) -> Option<DateTime<Utc>> {
@@ -261,5 +351,47 @@ mod tests {
       "2027-02-03T04:05:06+00:00"
     );
     assert!(not_after(&der[..10]).is_none());
+  }
+
+  #[test]
+  fn pem_info_reads_fullchain_and_matches_hosts() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let der = include_bytes!("testdata/net-probe.der");
+    let b64 = STANDARD.encode(der);
+    let leaf = format!(
+      "-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n"
+    );
+    let fullchain = format!(
+      "{leaf}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+    );
+    assert_eq!(pem_not_after(&fullchain), not_after(der));
+    let info = pem_info(&fullchain).unwrap();
+    assert_eq!(info.issuer.as_deref(), Some("probe.example.test"));
+    assert_eq!(
+      info.san,
+      ["probe.example.test", "*.probe.example.test"]
+    );
+    assert!(pem_matches_host(&info, "probe.example.test"));
+    assert!(pem_matches_host(&info, "app.probe.example.test"));
+    assert!(!pem_matches_host(&info, "a.b.probe.example.test"));
+    assert!(!pem_matches_host(&info, "other.example.test"));
+  }
+
+  #[test]
+  fn validates_private_key_pem() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let body = STANDARD.encode([7u8; 32]);
+    let pkcs8 = format!(
+      "-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"
+    );
+    let ec = format!(
+      "-----BEGIN EC PRIVATE KEY-----\n{body}\n-----END EC PRIVATE KEY-----\n"
+    );
+    assert!(valid_private_key_pem(&pkcs8));
+    assert!(valid_private_key_pem(&ec));
+    assert!(!valid_private_key_pem("not a key"));
+    assert!(!valid_private_key_pem(
+      "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+    ));
   }
 }

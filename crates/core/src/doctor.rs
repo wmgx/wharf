@@ -479,6 +479,12 @@ pub(crate) async fn run(
         check("gateway", format!("网关 {gateway}"), status, detail)
       }),
   );
+  report.config.extend(crate::cert_board::doctor_checks(
+    &snap,
+    &selected.gateways,
+    &selected.hosts,
+    now,
+  ));
   if let Some(allowed) = auth.and_then(|a| a.services.as_ref()) {
     crate::scope_filter::filter_doctor(
       allowed,
@@ -1037,11 +1043,23 @@ impl RouteChecks<'_> {
         );
       }
     };
-    let expires = response
+    let cert_info = response
       .extensions()
       .get::<reqwest::tls::TlsInfo>()
       .and_then(|t| t.peer_certificate())
-      .and_then(crate::cert::not_after);
+      .and_then(crate::cert::inspect_der);
+    if let Some(info) = &cert_info
+      && let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    {
+      crate::probe::record_cert_meta(
+        &host,
+        info.issuer.clone(),
+        info.not_after,
+      );
+    }
+    let expires = cert_info.map(|info| info.not_after);
     let (code, gate_rejected, body) = match inspect(
       response,
       options.gate,

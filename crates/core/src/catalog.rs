@@ -684,6 +684,12 @@ fn collect_refs(
         {
           add("route", host, "sso.login", "uses_secret");
         }
+        if spec.tls_cert.as_deref() == Some(name) {
+          add("route", host, "tls_cert", "uses_secret");
+        }
+        if spec.tls_key.as_deref() == Some(name) {
+          add("route", host, "tls_key", "uses_secret");
+        }
       }
       _ => {}
     }
@@ -749,6 +755,32 @@ fn collect_refs(
               gateway,
               &format!("layer4:{}", rule.listen),
               "route_target",
+            );
+          }
+        }
+      }
+      if kind == "secret" {
+        if row.spec.tls_cert.as_deref() == Some(name) {
+          add("gateway", gateway, "tls_cert", "uses_secret");
+        }
+        if row.spec.tls_key.as_deref() == Some(name) {
+          add("gateway", gateway, "tls_key", "uses_secret");
+        }
+        if let Some(ca) = &row.spec.acme_ca {
+          if ca.eab_kid_secret.as_deref() == Some(name) {
+            add(
+              "gateway",
+              gateway,
+              "acme_ca.eab_kid_secret",
+              "uses_secret",
+            );
+          }
+          if ca.eab_hmac_secret.as_deref() == Some(name) {
+            add(
+              "gateway",
+              gateway,
+              "acme_ca.eab_hmac_secret",
+              "uses_secret",
             );
           }
         }

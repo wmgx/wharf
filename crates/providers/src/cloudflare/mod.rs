@@ -23,6 +23,24 @@ pub const FACTORY: ProviderFactory = ProviderFactory {
   discover,
 };
 
+pub(crate) async fn create_origin_cert(
+  token: &str,
+  origin_ca_key: Option<&str>,
+  csr: &str,
+  hostnames: &[String],
+  requested_validity: u32,
+) -> Result<crate::OriginCertResult, ProviderError> {
+  let client = CloudflareClient::new(token)?;
+  client
+    .create_origin_cert(
+      origin_ca_key,
+      csr,
+      hostnames,
+      requested_validity,
+    )
+    .await
+}
+
 fn discover(token: String) -> BoxFut<'static, Discovery> {
   Box::pin(async move {
     let client = CloudflareClient::new(&token)?;

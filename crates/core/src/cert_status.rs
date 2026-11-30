@@ -264,6 +264,16 @@ fn gateway_of(
       "入口 {name} 不自动签证书（Cloudflare 隧道、自签证书或只走 HTTP），没有申请过程"
     )));
   }
+  if route.spec.tls_cert.is_some() || gw.spec.tls_cert.is_some() {
+    return Err(
+      ApiError::invalid(format!(
+        "域名 {host} 使用自带证书，没有 ACME 自动申请过程"
+      ))
+      .with_hint(
+        "如需续期，请更新对应密钥后执行 wharf plan && wharf apply，或重新签发 Origin CA 证书",
+      ),
+    );
+  }
   Ok((name, gw.spec.server.clone(), gw.spec.wildcard.clone()))
 }
 

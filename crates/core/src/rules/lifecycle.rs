@@ -272,6 +272,10 @@ pub(crate) async fn reconcile_world(
   let certs = crate::link_cert::leaf_expiries(&snap, &net)
     .map(|(name, _)| name.to_string())
     .collect::<BTreeSet<_>>();
+  let custom_certs = crate::cert_board::custom_cert_expiries(&snap)
+    .into_iter()
+    .map(|item| item.subject)
+    .collect::<BTreeSet<_>>();
   let domain_expiries = snap
     .world
     .routes
@@ -343,6 +347,7 @@ pub(crate) async fn reconcile_world(
       "link_ca_expiring" => {
         crate::link_cert::ca_expiry(&snap).is_some()
       }
+      "custom_cert_expiring" => custom_certs.contains(subject),
       "domain_down"
       | "route_5xx"
       | "route_429_surge"
@@ -545,6 +550,13 @@ impl Changes {
       || (rule == "cert_expiring" && self.certs.contains(subject))
       || (rule == "link_cert_expiring"
         && self.gateways.contains(subject))
+      || (rule == "custom_cert_expiring"
+        && (subject
+          .strip_prefix("gateway:")
+          .is_some_and(|g| self.gateways.contains(g))
+          || subject
+            .strip_prefix("route:")
+            .is_some_and(|h| self.routes.contains(h))))
       || self
         .servers
         .iter()

@@ -87,6 +87,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/routes/{hostname}/cert/retry",
       post(crate::cert_status::retry),
     )
+    .route("/api/certs", get(crate::cert_board::list))
     .route(
       "/api/routes/{hostname}/failover",
       get(crate::failover::status_api)
@@ -766,6 +767,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/gateways/{name}", get(show_gateway))
     .route("/api/gateways/{name}/config", get(gateway_config))
     .route("/api/gateways/{name}/link/rotate", post(link::rotate))
+    .route(
+      "/api/gateways/{name}/origin-cert",
+      post(crate::cert_board::issue_origin_cert),
+    )
     .route("/api/gateways/{name}/logs", get(gateway_logs))
     .route(
       "/api/gateways/{name}/access-logs",

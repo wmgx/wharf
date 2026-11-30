@@ -560,6 +560,55 @@ pub(super) const RULES: &[Rule] = &[
     ok: |_| ev("集群隧道 CA 证书已续期".into(), String::new()),
   },
   Rule {
+    id: "custom_cert_expiring",
+    name: "自带证书快到期",
+    metric: "custom_cert.days",
+    op: Op::Lt,
+    threshold: crate::cert_board::CUSTOM_CERT_ALERT_DAYS as f64,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: None,
+    every: "每分钟一次",
+    period_secs: 60,
+    default_level: AlertLevel::Digest,
+    key: |s| format!("custom_cert.{s}"),
+    fire: |c| {
+      let label = c
+        .subject
+        .strip_prefix("gateway:")
+        .map(|g| format!("网关 {g}"))
+        .or_else(|| {
+          c.subject
+            .strip_prefix("route:")
+            .map(|h| format!("域名 {h}"))
+        })
+        .unwrap_or_else(|| c.subject.to_string());
+      let detail = if c.value <= 0.0 {
+        "已过期".into()
+      } else {
+        format!("证书还剩 {:.0} 天", c.value)
+      };
+      ev(format!("{label} 的自带证书快到期"), detail)
+    },
+    ok: |c| {
+      let label = c
+        .subject
+        .strip_prefix("gateway:")
+        .map(|g| format!("网关 {g}"))
+        .or_else(|| {
+          c.subject
+            .strip_prefix("route:")
+            .map(|h| format!("域名 {h}"))
+        })
+        .unwrap_or_else(|| c.subject.to_string());
+      ev(
+        format!("{label} 的自带证书已续期"),
+        format!("证书还剩 {:.0} 天", c.value),
+      )
+    },
+  },
+  Rule {
     id: "link_loss",
     name: "内网链路丢包",
     metric: "link.loss",

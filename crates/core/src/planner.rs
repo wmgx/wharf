@@ -4713,11 +4713,18 @@ fn gateway_items_with_remote(
     if gw.spec.kind == GatewayKind::Caddy
       && gw.spec.tls == GatewayTls::Auto
     {
+      let force_dns = gw.spec.acme_challenge
+        == wharf_api_types::spec::AcmeChallenge::Dns;
       for (host, route) in &desired.routes {
         if !desired
           .route_gateways(&route.spec)
           .contains(&name.as_str())
         {
+          continue;
+        }
+        let uses_byo =
+          route.spec.tls_cert.is_some() || gw.spec.tls_cert.is_some();
+        if uses_byo {
           continue;
         }
         if let Some(suffix) = host.strip_prefix("*.") {
@@ -4726,22 +4733,130 @@ fn gateway_items_with_remote(
           }
           continue;
         }
-        if route.spec.internal
+        if (route.spec.internal || force_dns)
           && !host.split_once('.').is_some_and(|(_, zone)| {
             gw.spec.wildcard.iter().any(|z| z == zone)
           })
           && snap.account_for(host).is_none()
         {
-          b.warnings.push(format!("内网域名 {host} 的证书要用 DNS 验证签，但没有厂商账号管理它，证书签不出来"));
+          if route.spec.internal {
+            b.warnings.push(format!("内网域名 {host} 的证书要用 DNS 验证签，但没有厂商账号管理它，证书签不出来"));
+          } else {
+            b.warnings.push(format!("域名 {host} 在入口 {name} 上强制走 DNS-01 签证书，但没有厂商账号管理它，证书签不出来"));
+          }
+        }
+      }
+      if let Some(ca) = &gw.spec.acme_ca {
+        if let (Some(kid_name), Some(hmac_name)) =
+          (&ca.eab_kid_secret, &ca.eab_hmac_secret)
+        {
+          let kid = snap.secrets.get(kid_name).ok_or_else(|| {
+            ApiError::invalid(format!(
+              "入口 {name} 引用的 ACME EAB 密钥 {kid_name} 不存在"
+            ))
+            .suggest(format!("wharf secret set {kid_name}"))
+          })?;
+          let hmac =
+            snap.secrets.get(hmac_name).ok_or_else(|| {
+              ApiError::invalid(format!(
+                "入口 {name} 引用的 ACME EAB 密钥 {hmac_name} 不存在"
+              ))
+              .suggest(format!("wharf secret set {hmac_name}"))
+            })?;
+          crate::caddy_validate::validate_acme_eab_fill(kid, hmac)?;
+        } else if ca.provider
+          == wharf_api_types::spec::AcmeCaProvider::Google
+        {
+          b.warnings.push(format!(
+            "入口 {name} 使用 Google Public CA，通常必须配置 EAB 密钥（--eab-kid-secret / --eab-hmac-secret）"
+          ));
+        } else if ca.provider
+          == wharf_api_types::spec::AcmeCaProvider::Zerossl
+          && gw.spec.email.is_none()
+        {
+          b.warnings.push(format!(
+            "入口 {name} 使用 ZeroSSL 且未配置 EAB 密钥或 email，可能无法自动注册 ACME 账号"
+          ));
         }
       }
     }
     let server = &gw.spec.server;
     let project = gateway_project(name);
     let r = snapshot::gateway_render(desired, net, name)?;
+    if !r.custom_certs.is_empty() {
+      let now = chrono::Utc::now();
+      for cert_ref in &r.custom_certs {
+        let cert_pem = snap
+          .secrets
+          .get(&cert_ref.cert_secret)
+          .ok_or_else(|| {
+            ApiError::invalid(format!(
+              "入口 {name} 引用的证书密钥 {} 不存在",
+              cert_ref.cert_secret
+            ))
+            .suggest(format!(
+              "wharf secret set {}",
+              cert_ref.cert_secret
+            ))
+          })?;
+        let key_pem = snap
+          .secrets
+          .get(&cert_ref.key_secret)
+          .ok_or_else(|| {
+            ApiError::invalid(format!(
+              "入口 {name} 引用的私钥密钥 {} 不存在",
+              cert_ref.key_secret
+            ))
+            .suggest(format!(
+              "wharf secret set {}",
+              cert_ref.key_secret
+            ))
+          })?;
+        let info =
+          crate::cert::pem_info(cert_pem).ok_or_else(|| {
+            ApiError::invalid(format!(
+              "密钥 {} 不是合法的 PEM 证书",
+              cert_ref.cert_secret
+            ))
+          })?;
+        if !crate::cert::valid_private_key_pem(key_pem) {
+          return Err(ApiError::invalid(format!(
+            "密钥 {} 不是合法的 PEM 私钥",
+            cert_ref.key_secret
+          )));
+        }
+        if info.not_after <= now {
+          b.warnings.push(format!(
+            "密钥 {} 里的自带证书已过期（到期：{}）",
+            cert_ref.cert_secret,
+            info.not_after.format("%Y-%m-%d")
+          ));
+        }
+        let target_path =
+          format!("/etc/caddy/certs/{}.crt", cert_ref.stem);
+        for site in &r.sites {
+          if site
+            .tls_cert
+            .as_ref()
+            .is_some_and(|(p, _)| p == &target_path)
+            && !crate::cert::pem_matches_host(&info, &site.hostname)
+          {
+            b.warnings.push(format!(
+              "自带证书 {} 的 SAN/CN 未覆盖域名 {}",
+              cert_ref.cert_secret, site.hostname
+            ));
+          }
+        }
+      }
+    }
     let online = hub.is_online(server);
     if r.needs_link_cert && online {
       crate::link_cert::require_gateway_agent(hub, server, name)?;
+    }
+    if !r.custom_certs.is_empty() && online {
+      crate::cert_board::require_gateway_certs_agent(
+        hub, server, name,
+      )?;
     }
     let after = Some(json!({
       "server": server,

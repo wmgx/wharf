@@ -260,6 +260,8 @@ pub enum AgentMsg {
     troubleshoot_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     exec_guard_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gateway_certs: bool,
   },
   KeyReady {
     core_public_key: String,

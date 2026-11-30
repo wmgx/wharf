@@ -25,6 +25,10 @@ pub(crate) fn route_caddy_changed(
     != normalized_caddy(after.and_then(|r| r.caddy.as_deref()))
     || before.is_some_and(|r| r.core_mesh_only)
       != after.is_some_and(|r| r.core_mesh_only)
+    || before.and_then(|r| r.tls_cert.as_deref())
+      != after.and_then(|r| r.tls_cert.as_deref())
+    || before.and_then(|r| r.tls_key.as_deref())
+      != after.and_then(|r| r.tls_key.as_deref())
 }
 
 fn caddy_field(spec: Option<&Value>) -> Option<&str> {
@@ -36,6 +40,13 @@ fn core_mesh_field(spec: Option<&Value>) -> bool {
     .and_then(|spec| spec.get("core_mesh_only"))
     .and_then(Value::as_bool)
     == Some(true)
+}
+
+fn tls_secret_field<'a>(
+  spec: Option<&'a Value>,
+  key: &str,
+) -> Option<&'a str> {
+  spec?.get(key)?.as_str()
 }
 
 pub(crate) fn require_route_caddy(
@@ -50,12 +61,16 @@ pub(crate) fn require_route_caddy(
         && (caddy_field(item.before.as_ref())
           != caddy_field(item.after.as_ref())
           || core_mesh_field(item.before.as_ref())
-            != core_mesh_field(item.after.as_ref()))
+            != core_mesh_field(item.after.as_ref())
+          || tls_secret_field(item.before.as_ref(), "tls_cert")
+            != tls_secret_field(item.after.as_ref(), "tls_cert")
+          || tls_secret_field(item.before.as_ref(), "tls_key")
+            != tls_secret_field(item.after.as_ref(), "tls_key"))
     })
   {
     return Err(ApiError::new(
       ErrorCode::Forbidden,
-      "修改路由的自定义 Caddy 配置或控制面组网限制需要 admin 权限",
+      "修改路由的自定义 Caddy 配置、控制面组网限制或自带证书需要 admin 权限",
     ));
   }
   Ok(())
@@ -1118,6 +1133,61 @@ pub(crate) fn validate_route_cors(
   }
   if cors.max_age.is_some_and(|s| s > 86400) {
     return bad("CORS max_age 不能超过 86400 秒".into());
+  }
+  Ok(())
+}
+
+pub(crate) fn valid_acme_eab_value(value: &str) -> bool {
+  (1..=256).contains(&value.len())
+    && value.bytes().all(|b| {
+      (0x21..=0x7e).contains(&b)
+        && !matches!(
+          b,
+          b'{' | b'}' | b'"' | b'\'' | b'#' | b'`' | b'\\'
+        )
+    })
+}
+
+pub(crate) fn validate_acme_eab_fill(
+  kid: &str,
+  hmac: &str,
+) -> Result<(), ApiError> {
+  if !valid_acme_eab_value(kid) || !valid_acme_eab_value(hmac) {
+    return Err(ApiError::invalid(
+      "ACME EAB 凭据格式不合法，不能包含空白、引号、花括号或控制字符",
+    ));
+  }
+  Ok(())
+}
+
+pub(crate) fn validate_acme_directory(
+  url: &str,
+) -> Result<(), ApiError> {
+  if url.len() > 512
+    || url.contains(char::is_whitespace)
+    || url.bytes().any(|b| {
+      !(0x21..=0x7e).contains(&b)
+        || matches!(
+          b,
+          b'{' | b'}' | b'"' | b'\'' | b'#' | b'`' | b'\\'
+        )
+    })
+  {
+    return Err(ApiError::invalid(
+      "自定义 ACME directory 地址格式不合法",
+    ));
+  }
+  let parsed = reqwest::Url::parse(url).map_err(|_| {
+    ApiError::invalid("自定义 ACME directory 地址格式不合法")
+  })?;
+  if parsed.scheme() != "https"
+    || parsed.host_str().is_none()
+    || !parsed.username().is_empty()
+    || parsed.password().is_some()
+  {
+    return Err(ApiError::invalid(
+      "自定义 ACME directory 必须是 https:// 地址且不能包含凭据",
+    ));
   }
   Ok(())
 }

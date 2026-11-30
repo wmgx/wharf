@@ -202,6 +202,11 @@ pub(crate) fn subject_resources<'a>(
       vec![("route", subject)]
     }
     "link_cert_expiring" => vec![("gateway", subject)],
+    "custom_cert_expiring" => match split_unit(subject) {
+      ("gateway", name) => vec![("gateway", name)],
+      ("route", host) => vec![("route", host)],
+      _ => vec![],
+    },
     "expiry_soon" | "expiry_urgent" => match split_unit(subject) {
       ("domain", name) => vec![("route", name)],
       ("server", name) => vec![("server", name)],

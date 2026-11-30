@@ -252,6 +252,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(wharf_api_types::net_probe::NetProbeReport),
     ),
     ("cert", schema_for!(view::CertStatus)),
+    ("cert_board", schema_for!(view::CertBoardView)),
+    ("origin_cert", schema_for!(view::OriginCertResponse)),
     (
       "dns_check",
       schema_for!(wharf_api_types::external::DnsCheck),

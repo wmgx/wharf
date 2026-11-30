@@ -493,6 +493,13 @@ fn alert_matches_filter(
           .is_some_and(|d| idx.root_domains.contains(d))
     }
     "link_cert_expiring" => idx.gateways.contains(s),
+    "custom_cert_expiring" => {
+      s.strip_prefix("gateway:")
+        .is_some_and(|g| idx.gateways.contains(g))
+        || s
+          .strip_prefix("route:")
+          .is_some_and(|h| idx.routes.contains(h))
+    }
     "task" => idx.tasks.contains(s),
     "backup" => idx.services.contains(s) || idx.backups.contains(s),
     "heal" | "auto_update" | "update" => idx.services.contains(s),

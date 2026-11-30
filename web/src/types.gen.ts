@@ -50,6 +50,17 @@ export interface AclView {
   tagOwners: Record<string, string[]>;
 }
 
+export type AcmeCaProvider = "letsencrypt" | "zerossl" | "google" | "custom";
+
+export interface AcmeCaSpec {
+  directory?: string | null;
+  eab_hmac_secret?: string | null;
+  eab_kid_secret?: string | null;
+  provider: AcmeCaProvider;
+}
+
+export type AcmeChallenge = "http" | "dns";
+
 export type Action = "create" | "update" | "delete" | "adopt";
 
 export type Actual = "running" | "restarting" | "stopped" | "partial" | "missing" | "offline" | "unknown";
@@ -1728,6 +1739,8 @@ export interface GatewaySpec {
    * cloudflare_tunnel：在哪个厂商账号下建隧道（`wharf account list`）。
    */
   account?: string | null;
+  acme_ca?: AcmeCaSpec | null;
+  acme_challenge?: AcmeChallenge;
   /**
    * 默认入口：添加路由时不选网关就用它。最多一个。
    */
@@ -1778,6 +1791,8 @@ export interface GatewaySpec {
    * caddy：证书方式，默认 `auto`（公网签证书）。
    */
   tls?: GatewayTls;
+  tls_cert?: string | null;
+  tls_key?: string | null;
   /**
    * caddy：可信上游代理（Cloudflare 官方网段、集群网关/组网地址、自定义 CIDR）。
    */
@@ -3398,6 +3413,8 @@ export interface RouteSpec {
    * 门禁。
    */
   sso?: SsoSpec | null;
+  tls_cert?: string | null;
+  tls_key?: string | null;
   /**
    * 不归 Wharf 管的上游，写网关所在机器能访问到的 `主机:端口`，例如 `127.0.0.1:7700`。
    */
