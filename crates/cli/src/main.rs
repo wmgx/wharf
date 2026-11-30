@@ -1072,6 +1072,9 @@ pub enum ServerCmd {
     /// 开始安装系统更新。
     #[arg(long)]
     apply: bool,
+    /// 预览或安装仅安全更新。
+    #[arg(long)]
+    security_only: bool,
   },
   /// 列出宿主机目录。
   Dirs {

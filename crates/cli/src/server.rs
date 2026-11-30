@@ -101,10 +101,64 @@ pub async fn apt(
   c: &Client,
   name: &str,
   apply: bool,
+  security_only: bool,
   j: bool,
 ) -> CliResult<()> {
   let path = format!("/api/servers/{}/apt", seg(name));
-  if apply {
+  if security_only {
+    if apply {
+      let value: String = c
+        .put_timeout(&path, &json!({}), Duration::from_secs(900))
+        .await?;
+      out(j, &value, |v| println!("{v}"));
+    } else {
+      let value: Value = c
+        .get_timeout(
+          &format!("{path}?security_only=true"),
+          Duration::from_secs(300),
+        )
+        .await?;
+      if !value["security_plan"].is_object() {
+        return Err(
+          wharf_api_types::ApiError::invalid(
+            "控制面不支持 --security-only 预览",
+          )
+          .into(),
+        );
+      }
+      out(j, &value["security_plan"], |v| {
+        println!(
+          "{}，读取时间 {}",
+          v["source"].as_str().unwrap_or_default(),
+          v["checked_at"].as_str().unwrap_or_default(),
+        );
+        let color =
+          std::io::IsTerminal::is_terminal(&std::io::stdout());
+        if let Some(packages) = v["packages"].as_array() {
+          for pkg in packages {
+            let impact = if pkg["high_impact"] == true {
+              if color {
+                "\x1b[31m高影响\x1b[0m "
+              } else {
+                "高影响 "
+              }
+            } else {
+              ""
+            };
+            println!(
+              "{impact}{} {} → {}",
+              pkg["name"].as_str().unwrap_or_default(),
+              pkg["installed"].as_str().unwrap_or_default(),
+              pkg["target"].as_str().unwrap_or_default(),
+            );
+          }
+          if packages.is_empty() {
+            println!("没有可安装的安全更新");
+          }
+        }
+      });
+    }
+  } else if apply {
     let value: String = c.post(&path, &json!({})).await?;
     out(j, &value, |v| println!("已开始安装系统更新 {v}"));
   } else {

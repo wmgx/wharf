@@ -383,6 +383,7 @@ async fn handshake(
     troubleshoot_v1: true,
     exec_guard_v1: true,
     gateway_certs: true,
+    alpine_secdb_v1: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

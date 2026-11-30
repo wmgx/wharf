@@ -544,7 +544,9 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/updates/auto", post(auto_update_now))
     .route(
       "/api/servers/{name}/apt",
-      get(crate::apt::status).post(crate::apt::upgrade),
+      get(crate::apt::status)
+        .post(crate::apt::upgrade)
+        .put(crate::apt::upgrade_security),
     )
     .route(
       "/api/servers/{name}/traffic",

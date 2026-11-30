@@ -658,6 +658,10 @@ impl Ops {
         }
         to_value(crate::net_probe::run(&job, ctx).await)
       }
+      AgentOp::AlpineSecDb { release, proxy } => tokio::select! {
+        result = crate::probe::alpine_secdb(&release, proxy.as_deref()) => to_value(result?),
+        _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      },
       AgentOp::HttpFetch(job) => {
         tokio::select! {
           result = crate::probe::fetch(job) => to_value(result),
