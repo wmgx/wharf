@@ -772,7 +772,12 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::edge_api::discover),
     )
     .route("/api/edge", get(crate::edge_api::list))
+    .route("/api/edge/quota", get(crate::edge_quota::list))
     .route("/api/edge/{name}", get(crate::edge_api::show))
+    .route(
+      "/api/edge/{name}/logs/stream",
+      get(crate::edge_tail::stream),
+    )
     .route("/api/edge/{name}/script", get(crate::edge_api::script))
     .route(
       "/api/edge/{name}/versions",

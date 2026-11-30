@@ -156,6 +156,42 @@ pub(super) const RULES: &[Rule] = &[
     },
   },
   Rule {
+    id: "edge_quota",
+    name: "Workers 免费额度快用完",
+    metric: "edge.quota_pct",
+    op: Op::Ge,
+    threshold: 80.0,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: Some(70.0),
+    every: "每 15 分钟一次，按当天 UTC 用量",
+    period_secs: 900,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("edge.quota.{s}"),
+    fire: |c| {
+      ev(
+        format!(
+          "账号 {} 的 Workers 今日请求已达免费额度 {:.0}%",
+          c.subject, c.value
+        ),
+        format!(
+          "{}。Cloudflare Workers 免费层每天 UTC 100,000 次请求，超限后可能返回 429；查看分布：wharf edge quota --account {}；付费账号可关闭此规则：wharf ops alert set edge_quota --off",
+          c.detail, c.subject
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!(
+          "账号 {} 的 Workers 今日请求回到免费额度内",
+          c.subject
+        ),
+        c.detail.into(),
+      )
+    },
+  },
+  Rule {
     id: "clock_skew",
     name: "时间不准",
     metric: "clock.skew_s",

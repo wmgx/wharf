@@ -34,6 +34,7 @@ pub async fn edge_items(
 ) -> Result<(), ApiError> {
   deploy_items(state, b, snap, current, desired).await?;
   env_items(b, snap, desired)?;
+  cron_items(b, snap, desired);
   domain_items(b, snap, desired).await?;
   route_items(b, snap, desired);
   Ok(())
@@ -84,6 +85,18 @@ pub fn encode_env_state(
     keys: vars.iter().map(|v| v.name.clone()).collect(),
   })
   .unwrap_or_default()
+}
+
+pub fn crons_key(app: &str) -> String {
+  format!("edge.crons.{app}")
+}
+
+pub fn parse_crons_state(raw: &str) -> Vec<String> {
+  serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub fn encode_crons_state(crons: &[String]) -> String {
+  serde_json::to_string(crons).unwrap_or_default()
 }
 
 /// 发布开始时写入，成功后换成配置指纹；停在这个值说明上次发布没做完。
@@ -244,6 +257,49 @@ fn env_items(
     );
   }
   Ok(())
+}
+
+fn cron_items(b: &mut Builder, snap: &Snapshot, desired: &World) {
+  for (name, app) in &desired.edge_apps {
+    let previous =
+      snap.edge_crons.get(name).map(|s| parse_crons_state(s));
+    if app.spec.crons.is_empty() && previous.is_none() {
+      continue;
+    }
+    if previous.as_ref() == Some(&app.spec.crons) {
+      continue;
+    }
+    let action = if app.spec.crons.is_empty() {
+      Action::Delete
+    } else if previous.is_some() {
+      Action::Update
+    } else {
+      Action::Create
+    };
+    let reason = if app.spec.crons.is_empty() {
+      "清空 Worker 定时触发器".to_string()
+    } else {
+      format!(
+        "同步 Worker 定时触发器（{} 条，按 UTC 触发）",
+        app.spec.crons.len()
+      )
+    };
+    let id = b.item(
+      format!("{KIND_EDGE}/{name}"),
+      Layer::Edge,
+      action,
+      previous.map(|p| json!({ "crons": p })),
+      (!app.spec.crons.is_empty())
+        .then(|| json!({ "crons": app.spec.crons })),
+      vec![],
+      reason,
+    );
+    b.step(
+      vec![id],
+      format!("同步 {name} 的定时触发器"),
+      Step::EdgeSyncCrons { app: name.clone() },
+    );
+  }
 }
 
 fn wanted_routes(desired: &World) -> Vec<EdgeRouteRow> {
@@ -1170,4 +1226,80 @@ async fn edge_plan_unifies_domain_key_detects_remote_drift_and_uses_want_account
     .await
     .unwrap_err();
   assert!(err.message.contains("cf-missing"), "{err:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn edge_crons_plan_sync_and_zero_drift() {
+  use std::collections::BTreeMap;
+
+  // 1. 存量空 crons 应用零漂移
+  let mut world = World::default();
+  world.edge_apps.insert(
+    "api".into(),
+    crate::world::EdgeRow {
+      spec: serde_json::from_value(json!({
+        "account": "cf", "kind": "worker",
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let mut b = Builder::default();
+  cron_items(&mut b, &Snapshot::default(), &world);
+  assert!(b.steps.is_empty());
+
+  // 2. Pages 配置 crons 或非法 cron 被校验拒绝
+  let pages_bad: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "pages",
+    "crons": ["*/5 * * * *"],
+  }))
+  .unwrap();
+  assert!(
+    crate::edge::validate_app(&world, "site", &pages_bad).is_err()
+  );
+
+  let invalid_cron: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "worker",
+    "crons": ["99 * * * *"],
+  }))
+  .unwrap();
+  assert!(
+    crate::edge::validate_app(&world, "api", &invalid_cron).is_err()
+  );
+
+  // 3. 合法 cron 生成 Step::EdgeSyncCrons；写入同步状态后零漂移
+  let with_cron: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "worker",
+    "crons": ["*/5 * * * *"],
+  }))
+  .unwrap();
+  crate::edge::validate_app(&world, "api", &with_cron).unwrap();
+  world.edge_apps.get_mut("api").unwrap().spec = with_cron;
+  let mut b = Builder::default();
+  cron_items(&mut b, &Snapshot::default(), &world);
+  assert_eq!(b.steps.len(), 1);
+  assert!(matches!(
+    &b.steps[0].step,
+    Step::EdgeSyncCrons { app } if app == "api"
+  ));
+
+  let encoded = encode_crons_state(&["*/5 * * * *".into()]);
+  let snap_synced = Snapshot {
+    edge_crons: BTreeMap::from([("api".into(), encoded)]),
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  cron_items(&mut b, &snap_synced, &world);
+  assert!(b.steps.is_empty());
+
+  // 4. 清空 crons 后产出删除计划项
+  world.edge_apps.get_mut("api").unwrap().spec.crons.clear();
+  let mut b = Builder::default();
+  cron_items(&mut b, &snap_synced, &world);
+  assert_eq!(b.steps.len(), 1);
+  assert_eq!(b.items[0].action, Action::Delete);
 }

@@ -863,6 +863,7 @@ pub async fn status(
   issues.extend(crate::oom::issues(&snap.world));
   issues.extend(crate::crash_guard::issues(&snap));
   issues.extend(crate::traffic::issues(&snap.world));
+  issues.extend(crate::edge_quota::issues(&snap.world));
   issues.extend(crate::baseline::issues());
   issues.extend(crate::host_units::issues(&snap.world));
   issues.extend(crate::net_conflict::issues(&snap));

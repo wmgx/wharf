@@ -518,6 +518,7 @@ fn effect(
       | "route cert"
       | "route dns-check"
       | "dns discover"
+      | "edge quota"
       | "gateway config"
       | "service origin"
       | "service render"
@@ -690,6 +691,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service history" => "deployment",
     "edge list" | "edge show" => "edge",
     "edge split" => "run",
+    "edge quota" => "edge_quota",
     "account list" => "account",
     "secret list" | "secret unused" => "secret",
     "registry list" | "registry show" | "registry set" => "registry",

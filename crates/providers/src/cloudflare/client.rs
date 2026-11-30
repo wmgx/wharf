@@ -444,6 +444,62 @@ impl CloudflareClient {
     self.request(method, path, body).await
   }
 
+  /// Cloudflare GraphQL Analytics API (`POST /graphql`, returns `data` without `success: true`).
+  pub async fn graphql(
+    &self,
+    query: &str,
+    variables: Value,
+  ) -> Result<Value> {
+    let payload = serde_json::json!({
+      "query": query,
+      "variables": variables,
+    });
+    let response = self
+      .client
+      .send(|c| {
+        c.post(self.endpoint("/graphql"))
+          .bearer_auth(&self.token)
+          .json(&payload)
+      })
+      .await
+      .map_err(|e| self.send_error(e))?;
+    let status = response.status();
+    if !status.is_success() {
+      return Err(
+        self
+          .http_error(status, &Method::POST, "/graphql", response)
+          .await,
+      );
+    }
+    let text = response
+      .text()
+      .await
+      .map_err(|e| malformed(&e.without_url().to_string()))?;
+    let data: Value = serde_json::from_str(&text)
+      .map_err(|e| malformed(&e.to_string()))?;
+    if let Some(reason) = cf_errors(&text) {
+      let clean = redact(&reason, &self.token);
+      let lc = clean.to_ascii_lowercase();
+      let err_code = if lc.contains("not authorized")
+        || lc.contains("authentication")
+        || lc.contains("permission")
+        || lc.contains("forbidden")
+      {
+        code::AUTH_FAILED
+      } else {
+        code::PROVIDER_REJECTED
+      };
+      return Err(
+        ProviderError::new(
+          err_code,
+          format!("Cloudflare GraphQL 查询失败（{clean}）"),
+        )
+        .with_detail("errors on POST /graphql"),
+      );
+    }
+    Ok(data["data"].clone())
+  }
+
   /// True if the error is a provider 404 (`GET` of a missing object).
   pub fn is_not_found(error: &ProviderError) -> bool {
     error.is_not_found()

@@ -14,15 +14,15 @@ use wharf_api_types::{
   plan::ApplyResponse,
   spec::{Change, EdgeAppSpec, EdgeKind, EdgeSource},
   view::{
-    AccountView, EdgeAppView, EdgeProjectView, EdgeScript,
-    EdgeVersionView,
+    AccountView, EdgeAppView, EdgeProjectView, EdgeQuotaView,
+    EdgeScript, EdgeVersionView,
   },
 };
 
 use crate::{
   ApplyFlags,
   client::{CliError, CliResult, Client, seg},
-  commands::{changes, finish_task, out, pretty},
+  commands::{changes, finish_task, follow_logs, out, pretty},
   deploy::{merge_git, upload, upload_file},
 };
 
@@ -186,6 +186,28 @@ pub enum EdgeCmd {
     #[arg(long)]
     no_wait: bool,
   },
+  /// 实时查看 Worker Tail 日志（仅 Worker 支持，Ctrl-C 或达到 `--duration` 结束）。
+  Logs {
+    name: String,
+    /// 按结果过滤：`ok`、`error`、`canceled`。
+    #[arg(long, value_parser = ["ok", "error", "canceled"])]
+    status: Option<String>,
+    /// 按 HTTP 方法过滤，例如 `GET`、`POST`。
+    #[arg(long)]
+    method: Option<String>,
+    /// 按关键词搜索日志。
+    #[arg(long)]
+    search: Option<String>,
+    /// 最长跟随秒数（1–1800），到点自动结束。
+    #[arg(long)]
+    duration: Option<u64>,
+  },
+  /// 查看 Cloudflare 账号当天（UTC）Workers 请求数与免费额度占比。
+  Quota {
+    /// 只看指定 Cloudflare 账号（默认全部含托管 Worker 的账号）。
+    #[arg(long)]
+    account: Option<String>,
+  },
   /// 不再纳管（厂商那边的项目保留，Wharf 绑定的域名和路由会解绑）。
   Rm {
     name: String,
@@ -201,6 +223,9 @@ pub enum EdgeCmd {
   /// 边缘应用环境变量与 `[[密钥]]` 引用（同步到 Cloudflare）。
   #[command(subcommand)]
   Env(EdgeEnvCmd),
+  /// Worker 定时触发器（Cloudflare Cron Triggers，按 UTC 触发）。
+  #[command(subcommand)]
+  Cron(EdgeCronCmd),
 }
 
 #[derive(Subcommand)]
@@ -258,6 +283,26 @@ pub enum EdgeEnvCmd {
     name: String,
     #[arg(required = true)]
     keys: Vec<String>,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+}
+
+#[derive(Subcommand)]
+pub enum EdgeCronCmd {
+  /// 列出已配置的 Worker 定时触发器（UTC）。
+  List { name: String },
+  /// 新增一条 Worker 定时触发器（标准 5 段 UTC cron，如 `"*/5 * * * *"`）。生成计划。
+  Add {
+    name: String,
+    expr: String,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+  /// 移除一条 Worker 定时触发器。生成计划。
+  Remove {
+    name: String,
+    expr: String,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -344,6 +389,7 @@ pub async fn edge(
         domains: Vec::new(),
         routes: Vec::new(),
         env: Default::default(),
+        crons: Vec::new(),
       };
       let applied = apply.apply;
       changes(
@@ -662,8 +708,12 @@ pub async fn edge(
           .as_ref()
           .map(|b| b.domains.clone())
           .unwrap_or_default(),
-        routes: base.map(|b| b.routes).unwrap_or_default(),
+        routes: base
+          .as_ref()
+          .map(|b| b.routes.clone())
+          .unwrap_or_default(),
         env: env_map,
+        crons: base.map(|b| b.crons).unwrap_or_default(),
       };
       changes(c, vec![Change::UpsertEdgeApp { name, spec }], apply, j)
         .await
@@ -926,6 +976,155 @@ pub async fn edge(
         .await
       }
     },
+    EdgeCmd::Logs {
+      name,
+      status,
+      method,
+      search,
+      duration,
+    } => {
+      let path = edge_logs_path(
+        &name,
+        status.as_deref(),
+        method.as_deref(),
+        search.as_deref(),
+        duration,
+        j,
+      );
+      follow_logs(c, &path).await
+    }
+    EdgeCmd::Quota { account } => {
+      let path = match account
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+      {
+        Some(a) => {
+          format!("/api/edge/quota?sync=1&account={}", seg(a))
+        }
+        None => "/api/edge/quota?sync=1".to_string(),
+      };
+      let list: Vec<EdgeQuotaView> = c.get(&path).await?;
+      out(j, &list, |list| {
+        if list.is_empty() {
+          println!("当前没有已纳管的 Worker，不需要统计免费额度");
+          return;
+        }
+        for q in list {
+          if let Some(err) = &q.error {
+            println!("{:<16} 读取失败：{err}", q.account);
+            continue;
+          }
+          println!(
+            "{:<16} {} UTC  {:>8} / {} ({:.1}%)",
+            q.account,
+            q.date_utc,
+            q.requests,
+            q.daily_limit,
+            q.used_pct
+          );
+          for s in q.by_script.iter().take(5) {
+            println!(
+              "  - {:<24} {:>8} 次（错误 {}）",
+              s.script, s.requests, s.errors
+            );
+          }
+        }
+      });
+      Ok(())
+    }
+    EdgeCmd::Cron(cmd) => match cmd {
+      EdgeCronCmd::List { name } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        out(
+          j,
+          &json!({ "edge": name, "crons": v.spec.crons }),
+          |_| {
+            if v.spec.crons.is_empty() {
+              println!("{name} 没有配置 Worker 定时触发器");
+            } else {
+              for expr in &v.spec.crons {
+                println!("{expr}  (UTC)");
+              }
+            }
+          },
+        );
+        Ok(())
+      }
+      EdgeCronCmd::Add { name, expr, apply } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let expr =
+          expr.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut spec = v.spec;
+        if !spec.crons.contains(&expr) {
+          spec.crons.push(expr);
+        } else if !j {
+          println!("没有变化");
+          return Ok(());
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+      EdgeCronCmd::Remove { name, expr, apply } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let expr =
+          expr.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut spec = v.spec;
+        let before = spec.crons.len();
+        spec.crons.retain(|c| c != &expr);
+        if spec.crons.len() == before && !j {
+          println!("没有变化");
+          return Ok(());
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+    },
+  }
+}
+
+fn edge_logs_path(
+  name: &str,
+  status: Option<&str>,
+  method: Option<&str>,
+  search: Option<&str>,
+  duration: Option<u64>,
+  json_mode: bool,
+) -> String {
+  let mut params = Vec::new();
+  if let Some(s) = status {
+    params.push(format!("status={}", seg(s)));
+  }
+  if let Some(m) = method {
+    params.push(format!("method={}", seg(m)));
+  }
+  if let Some(q) = search {
+    params.push(format!("search={}", seg(q)));
+  }
+  if let Some(d) = duration {
+    params.push(format!("duration={d}"));
+  }
+  if json_mode {
+    params.push("format=json".to_string());
+  }
+  let base = format!("/api/edge/{}/logs/stream", seg(name));
+  if params.is_empty() {
+    base
+  } else {
+    format!("{base}?{}", params.join("&"))
   }
 }
 
@@ -1316,5 +1515,61 @@ mod source_tests {
     );
     assert!(parse_split_weights(&["aaa".into()]).is_err());
     assert_eq!(edge_build_image(Some("".into()), None), None);
+  }
+
+  #[test]
+  fn edge_p26_6_cli_parsing_and_query_building() {
+    use clap::Parser;
+
+    for argv in [
+      &["wharf", "edge", "logs", "api"][..],
+      &[
+        "wharf",
+        "edge",
+        "logs",
+        "api",
+        "--status",
+        "error",
+        "--method",
+        "POST",
+        "--search",
+        "timeout",
+        "--duration",
+        "30",
+      ],
+      &["wharf", "edge", "cron", "list", "api"],
+      &["wharf", "edge", "cron", "add", "api", "*/5 * * * *"],
+      &["wharf", "edge", "cron", "remove", "api", "*/5 * * * *"],
+      &["wharf", "edge", "quota"],
+      &["wharf", "edge", "quota", "--account", "cf"],
+    ] {
+      assert!(
+        crate::Cli::try_parse_from(argv).is_ok(),
+        "failed to parse: {argv:?}"
+      );
+    }
+
+    assert!(
+      crate::Cli::try_parse_from([
+        "wharf", "edge", "logs", "api", "--status", "bogus",
+      ])
+      .is_err()
+    );
+
+    assert_eq!(
+      edge_logs_path(
+        "api",
+        Some("error"),
+        Some("POST"),
+        Some("a b"),
+        Some(15),
+        true
+      ),
+      "/api/edge/api/logs/stream?status=error&method=POST&search=a%20b&duration=15&format=json"
+    );
+    assert_eq!(
+      edge_logs_path("api", None, None, None, None, false),
+      "/api/edge/api/logs/stream"
+    );
   }
 }

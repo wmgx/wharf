@@ -2446,6 +2446,10 @@ async fn run_step_with_dns(
       crate::edge::sync_env(state, &snap, app, &progress, cancel)
         .await?;
     }
+    Step::EdgeSyncCrons { app } => {
+      crate::edge::sync_crons(state, &snap, app, &progress, cancel)
+        .await?;
+    }
     Step::EdgeAttach {
       hostname,
       app,
