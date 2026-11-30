@@ -210,21 +210,25 @@ pub(crate) fn sync_key_cache_from_conn(
   *KEYS.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
   Ok(())
 }
-pub(crate) fn cached_key_slot(
-  now: i64,
-) -> Option<(String, Option<String>, Option<i64>, Option<i64>)> {
+pub(crate) struct GateKeySlot {
+  pub public: String,
+  pub prev_public: Option<String>,
+  pub prev_expires_at: Option<i64>,
+  pub rotated_at: Option<i64>,
+}
+pub(crate) fn cached_key_slot(now: i64) -> Option<GateKeySlot> {
   let guard = KEYS.read().unwrap_or_else(|e| e.into_inner());
   let cache = guard.as_ref()?;
   let active_prev = cache
     .prev_expires_at
     .filter(|exp| *exp > now)
     .and_then(|exp| Some((cache.prev_public.clone()?, exp)));
-  Some((
-    cache.public.clone(),
-    active_prev.as_ref().map(|(p, _)| p.clone()),
-    active_prev.map(|(_, exp)| exp),
-    cache.rotated_at,
-  ))
+  Some(GateKeySlot {
+    public: cache.public.clone(),
+    prev_public: active_prev.as_ref().map(|(p, _)| p.clone()),
+    prev_expires_at: active_prev.map(|(_, exp)| exp),
+    rotated_at: cache.rotated_at,
+  })
 }
 pub(crate) async fn probe_cookie(
   db: &Db,

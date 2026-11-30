@@ -229,7 +229,7 @@ pub(crate) fn generate_rsa_der() -> Result<Vec<u8>, ApiError> {
 pub(crate) fn sync_ring_from_conn(
   c: &rusqlite::Connection,
   now: i64,
-) -> Result<OidcKeyRing, ApiError> {
+) -> Result<(), ApiError> {
   let der = if let Some(text) = db::setting(c, RSA_SETTING)? {
     hex::decode(text)
       .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"))?
@@ -259,9 +259,8 @@ pub(crate) fn sync_ring_from_conn(
     previous,
     rotated_at,
   };
-  *SIGNER.write().unwrap_or_else(|e| e.into_inner()) =
-    Some(ring.clone());
-  Ok(ring)
+  *SIGNER.write().unwrap_or_else(|e| e.into_inner()) = Some(ring);
+  Ok(())
 }
 
 pub(crate) async fn ensure_ring(db: &Db) -> Result<(), ApiError> {

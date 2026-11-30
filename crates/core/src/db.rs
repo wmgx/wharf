@@ -2076,19 +2076,6 @@ pub fn cleanup_expired_token_prevs(
     .map_err(sql_err)
 }
 
-pub fn token_scope(
-  conn: &Connection,
-  hash: &str,
-  track_activity: bool,
-) -> Result<Option<TokenRow>, ApiError> {
-  let now = now_ms();
-  let found = find_token_row(conn, hash, now)?;
-  if track_activity && let Some(row) = &found {
-    touch_token_used(conn, &row.name, now)?;
-  }
-  Ok(found)
-}
-
 pub fn token_count(conn: &Connection) -> Result<i64, ApiError> {
   conn
     .query_row("SELECT COUNT(*) FROM api_tokens", [], |r| r.get(0))

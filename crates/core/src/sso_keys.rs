@@ -51,15 +51,14 @@ async fn build_status(
   ensure_gate_cache(s).await?;
   crate::oidc::ensure_ring(&s.db).await?;
   let now = now_ms();
-  let (gate_pub, gate_prev, gate_prev_exp, gate_rot) =
-    crate::gate::cached_key_slot(now)
-      .ok_or_else(|| ApiError::internal("门禁密钥缓存未初始化"))?;
+  let slot = crate::gate::cached_key_slot(now)
+    .ok_or_else(|| ApiError::internal("门禁密钥缓存未初始化"))?;
   let gate = SsoKeySlotView {
-    current_id: gate_fingerprint(&gate_pub),
-    rotated_at: gate_rot.map(to_time),
-    previous_id: gate_prev.as_deref().map(gate_fingerprint),
-    previous_expires_at: gate_prev_exp.map(to_time),
-    in_grace: gate_prev.is_some(),
+    current_id: gate_fingerprint(&slot.public),
+    rotated_at: slot.rotated_at.map(to_time),
+    previous_id: slot.prev_public.as_deref().map(gate_fingerprint),
+    previous_expires_at: slot.prev_expires_at.map(to_time),
+    in_grace: slot.prev_public.is_some(),
   };
   let oidc = crate::oidc::status_slot(now)?;
 
