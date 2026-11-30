@@ -209,7 +209,8 @@ fn max_in_flight_render_and_image_guard() {
   let blk = site_block(&out, "busy.example.test");
   assert!(blk.contains("\twharf_inflight 16 2s\n"));
 
-  assert!(caddy_image_supports_24_2(None));
+  assert!(!caddy_image_supports_24_2(None));
+  assert!(caddy_image_supports_24_2(Some("custom/caddy:latest")));
   assert!(caddy_image_supports_24_2(Some(
     "ghcr.io/lht-dev/wharf-caddy:2.11.9-12"
   )));
@@ -678,7 +679,7 @@ fn dynamic_ip_acl_http_and_layer4_render() {
   );
   assert!(admin_blk.contains("\tabort @wharf_ban\n"));
   assert!(admin_blk.contains(
-    "@wharf_not_allowed not remote_ip 198.51.100.10/32 203.0.113.9/32"
+    "@wharf_allow_ips not remote_ip 198.51.100.10/32 203.0.113.9/32"
   ));
 
   // 未解析出公网 IP 的 `@server:ghost` 必须 fail-closed（直接拒绝全部）。
