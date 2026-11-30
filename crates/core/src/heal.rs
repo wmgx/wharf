@@ -425,7 +425,7 @@ async fn tick(
   // 先在持写闸门之外完成只读快照加载和所有远程 ProjectStatus RPC，避免慢 RPC 拖住控制面换机排空。
   let snap = snapshot::load(&state.db).await?;
   let core_backup_target =
-    state.db.call(crate::core_backup::target).await?;
+    state.db.call(|c| crate::core_backup::target(c)).await?;
   let net = snap.net(&snap.world);
   // 重连/快速复核路径绕过 30s 全局 LIVE_CACHE，确保立刻看到重连后的实时容器态。
   let live = match server_filter {
