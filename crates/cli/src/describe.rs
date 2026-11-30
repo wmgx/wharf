@@ -401,7 +401,10 @@ fn effect(
   ) {
     return ("read", &["admin"]);
   }
-  if matches!(command, "sso account list" | "sso account show") {
+  if matches!(
+    command,
+    "sso account list" | "sso account show" | "sso oidc logs"
+  ) {
     return ("read", &["admin"]);
   }
   if matches!(
@@ -577,6 +580,10 @@ fn effect(
         | "egress api"
         | "sso email"
         | "sso oidc"
+        | "sso oidc rotate"
+        | "sso oidc revoke"
+        | "sso refresh"
+        | "sso test"
         | "server prune"
         | "server image rm"
         | "route ban add"
@@ -711,6 +718,10 @@ fn returns(command: &str) -> Option<&'static str> {
     "core key" => "core_key",
     "core status" => "core_status",
     "sso oidc" => "oidc",
+    "sso oidc logs" => "oidc_logs",
+    "sso oidc rotate" => "oidc_rotate",
+    "sso oidc revoke" => "oidc_revoke",
+    "sso refresh" => "sso_refresh",
     "service timeline" => "timeline",
     "capacity" => "capacity",
     "uptime" => "uptime",
@@ -1296,6 +1307,10 @@ mod view_meta_tests {
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),
+      ("wharf network sso oidc logs", "admin", "oidc_logs"),
+      ("wharf network sso oidc rotate", "admin", "oidc_rotate"),
+      ("wharf network sso oidc revoke", "admin", "oidc_revoke"),
+      ("wharf network sso refresh", "admin", "sso_refresh"),
     ] {
       let entry = commands
         .iter()

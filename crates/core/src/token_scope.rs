@@ -177,7 +177,8 @@ pub fn check_service_scope(
       }
       ["", "api", "routes", _, "cert", "retry"]
       | ["", "api", "routes", _, "failover"]
-      | ["", "api", "routes", _, "sso", "test"]
+      | ["", "api", "routes", _, "sso", "test" | "refresh"]
+      | ["", "api", "sso", "test-all"]
       | ["", "api", "ip-acl", "allow-me"]
       | ["", "api", "plan" | "apply"]
       | ["", "api", "data", "cleanup"]

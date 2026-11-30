@@ -398,6 +398,9 @@ pub async fn run(
     skip_paths: vec![],
     public: false,
     oidc: None,
+    session_max_age_secs: None,
+    step_up: false,
+    step_up_max_age_secs: None,
   });
   let spec = RouteSpec {
     sso,

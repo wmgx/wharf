@@ -186,8 +186,9 @@ pub(super) async fn skip_sample(
     | "http_5xx" => {
       service_overrides::service_of_subject(rule.id, subject)
     }
-    "domain_down" | "route_5xx" | "server_offline"
-    | "host_unit_down" | "link_loss" | "tailnet_relay" => None,
+    "domain_down" | "route_5xx" | "sso_login_failed"
+    | "server_offline" | "host_unit_down" | "link_loss"
+    | "tailnet_relay" => None,
     _ => return false,
   };
   if !enabled() || !state.locks.has_alert_windows(now) {
@@ -200,7 +201,10 @@ pub(super) async fn skip_sample(
     {
       targets.insert(Target::Docker(row.spec.server.clone()));
     }
-  } else if matches!(rule.id, "domain_down" | "route_5xx") {
+  } else if matches!(
+    rule.id,
+    "domain_down" | "route_5xx" | "sso_login_failed"
+  ) {
     let Some(world) = suppress::load_world(state).await else {
       return false;
     };

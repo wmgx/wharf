@@ -60,6 +60,7 @@ mod selfcmd;
 mod server;
 mod service_checks;
 mod share;
+mod sso_ops;
 mod task;
 mod task_artifacts;
 mod token;
@@ -148,14 +149,30 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum SsoCmd {
   #[command(
-    long_about = "实际登录一次应用并检查结果。开启 use_account 时，用 wharf sso account set 保存账号，再用 wharf sso account link <名称> <域名> --default 设为默认。用 wharf route sso <域名> --mode login --file <文件> --apply 应用代登录配置，再运行 wharf sso test <域名>。"
+    long_about = "实际登录一次应用并检查结果。传 --file <文件> 时试跑本地草稿 YAML/JSON，不修改线上配置也不覆盖最近状态；传 --all 时批量测试全部代登录域名。"
   )]
-  Test { hostname: String },
-  /// Wharf 当 OIDC 身份提供方的信息：issuer、发现地址、各应用的 client_id 和密钥引用。
+  Test {
+    /// 目标域名（传 --all 时省略）。
+    hostname: Option<String>,
+    /// 本地代登录草稿 YAML 或 JSON 文件（- 从标准输入读），不改线上配置也不覆盖最近状态。
+    #[arg(long, conflicts_with = "all")]
+    file: Option<String>,
+    /// 批量测试全部启用代登录的域名（跳过已停用或已停服务的域名）。
+    #[arg(long, conflicts_with_all = ["hostname", "file"])]
+    all: bool,
+  },
+  /// 使指定域名的代登录缓存失效，下次打开页面立即重新执行代登录。
+  Refresh { hostname: String },
+  /// Wharf 当 OIDC 身份提供方的信息、失败日志、密钥轮换和单应用撤销。
   #[command(
-    long_about = "给了域名就只看这个应用。接入步骤：先 wharf route sso <域名> --mode oidc --redirect <回调路径> --apply；再把这里输出的 issuer、client_id、secret_ref 写进服务环境变量（secret_ref 原样写，例如 [[OIDC_BLOG_EXAMPLE_COM]]，部署时自动换成密钥），重新部署服务。很多应用要求邮箱，没设时用 wharf sso email <邮箱> 设置。"
+    args_conflicts_with_subcommands = true,
+    long_about = "不带子命令时查看 issuer、发现地址与各应用接入信息（给了域名只看该应用）。子命令：logs 查看最近 20 条脱敏失败日志；rotate 轮换单个应用密钥；revoke 撤销单个应用的离线刷新令牌。"
   )]
-  Oidc { hostname: Option<String> },
+  Oidc {
+    #[command(subcommand)]
+    action: Option<sso_ops::SsoOidcCmd>,
+    hostname: Option<String>,
+  },
   /// 设置发给应用的邮箱；--clear 清除。
   Email {
     email: Option<String>,
@@ -2283,6 +2300,8 @@ pub enum RouteCmd {
     unset_skip: bool,
     #[arg(long, requires = "mode", conflicts_with = "header")]
     unset_header: bool,
+    #[command(flatten)]
+    extra: sso_ops::RouteSsoExtraArgs,
     #[command(flatten)]
     apply: ApplyFlags,
   },

@@ -409,6 +409,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   EDGE_ROUTES_MIGRATION,
   crate::uptime::MIGRATION,
   crate::public_services::MIGRATION,
+  P24_4_MIGRATION,
 ];
 
 const EDGE_ROUTES_MIGRATION: &str = r#"
@@ -420,6 +421,31 @@ CREATE TABLE edge_routes (
   remote_id TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL
 );
+"#;
+
+const P24_4_MIGRATION: &str = r#"
+ALTER TABLE sessions ADD COLUMN step_up_at INTEGER;
+CREATE TABLE oidc_client_secrets (
+  client_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL DEFAULT 0,
+  rotated_at INTEGER NOT NULL,
+  prev_version INTEGER,
+  prev_expires_at INTEGER
+);
+CREATE TABLE oidc_refresh_tokens (
+  hash TEXT PRIMARY KEY,
+  family TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  session_hash TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  auth_time INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX oidc_refresh_tokens_client ON oidc_refresh_tokens (client_id, revoked_at, expires_at);
+CREATE INDEX oidc_refresh_tokens_family ON oidc_refresh_tokens (family);
 "#;
 
 const RESOURCE_SNAPSHOTS_MIGRATION: &str = r#"

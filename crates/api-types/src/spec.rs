@@ -1843,6 +1843,39 @@ pub struct SsoSpec {
   /// oidc 方式：应用用 Wharf 账号登录（Wharf 当 OIDC 身份提供方）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub oidc: Option<OidcClientSpec>,
+  /// 按域名覆写门禁会话时长（秒，60 秒到 30 天）；为空时沿用浏览器主会话时长。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_max_age_secs: Option<u64>,
+  /// 敏感后台二次认证：进入前需再验一次 TOTP（未开启时验密码）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub step_up: bool,
+  /// 二次认证有效窗口（秒，60 秒到 24 小时）；仅开启 `step_up` 时有效，默认 900 秒。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub step_up_max_age_secs: Option<u64>,
+}
+/// OIDC 自定义 claim 的标量值。
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(untagged)]
+pub enum OidcClaimScalar {
+  Bool(bool),
+  Int(i64),
+  Text(String),
+}
+/// OIDC 自定义 claim 的值：单个标量或标量列表。
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(untagged)]
+pub enum OidcClaimValue {
+  Scalar(OidcClaimScalar),
+  List(Vec<OidcClaimScalar>),
+}
+impl OidcClaimValue {
+  pub fn to_json_value(&self) -> serde_json::Value {
+    serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+  }
 }
 /// OIDC 客户端。client_id 就是域名，密钥由 Wharf 生成，
 /// 服务环境变量里用 `[[OIDC_<域名大写，. 和 - 换成 _>]]` 引用。
@@ -1853,6 +1886,12 @@ pub struct OidcClientSpec {
   /// 登录完成后的回调地址。`/` 开头的是本域名下的路径；
   /// 也可以写本域名的完整 https 地址，或手机 app 的自定义协议（如 `app.immich:///oauth-callback`）。
   pub redirect_uris: Vec<String>,
+  /// 是否为公开客户端（无 client_secret，强制使用 PKCE S256）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub public_client: bool,
+  /// 按应用自定义的固定 claims，写入 id_token 与 userinfo（不能覆盖标准保留字段）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub claims: BTreeMap<String, OidcClaimValue>,
 }
 impl SsoSpec {
   /// 网关是否挡住没登录的访问。
@@ -2210,6 +2249,9 @@ pub struct LoginSpec {
   pub entry: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub takeover: Option<LoginTakeover>,
+  /// 定期自动巡检间隔（小时，1 到 168）；为空时不自动巡检。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub check_every_hours: Option<u16>,
 }
 fn login_ttl() -> u16 {
   24

@@ -75,6 +75,11 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::scope_filter::test_route_sso),
     )
     .route(
+      "/api/routes/{hostname}/sso/refresh",
+      post(crate::sso_login::ops::refresh_host),
+    )
+    .route("/api/sso/test-all", post(crate::sso_login::ops::test_all))
+    .route(
       "/api/routes/{hostname}/cert",
       get(crate::cert_status::status),
     )
@@ -131,6 +136,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/oidc/logout", get(crate::oidc::logout))
     .route("/api/oidc", get(crate::oidc::show))
+    .route("/api/oidc/logs", get(crate::oidc::ops::list_logs))
     .route(
       "/api/oidc/settings",
       axum::routing::put(crate::oidc::settings),
@@ -139,7 +145,19 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/oidc/clients/{host}/secret",
       get(crate::oidc::secret),
     )
+    .route(
+      "/api/oidc/clients/{host}/rotate",
+      post(crate::oidc::ops::rotate_secret),
+    )
+    .route(
+      "/api/oidc/clients/{host}/revoke",
+      post(crate::oidc::ops::revoke_client),
+    )
     .route("/gate/login", get(crate::gate::login))
+    .route(
+      "/gate/step-up",
+      get(crate::gate::step_up::get).post(crate::gate::step_up::post),
+    )
     .route("/gate/refresh", axum::routing::any(crate::gate::refresh))
     .route("/gate/site/login", get(crate::gate::site_login))
     .route(
@@ -3244,6 +3262,7 @@ fn revoke_credentials(
   crate::gate::revocations::record_all(&tx)?;
   crate::gate::revocations::rotate_refresh_seed(&tx)?;
   crate::oidc::rotate_refresh_seed(&tx)?;
+  crate::oidc::revoke_all_tokens(&tx, crate::db::now_ms())?;
   tx.commit().map_err(sql_err)?;
   crate::gate::clear_tickets();
   crate::oidc::clear_codes();

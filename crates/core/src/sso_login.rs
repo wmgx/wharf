@@ -27,8 +27,10 @@ use wharf_api_types::{
     Extract, LoginScript, LoginSpec, LoginStep, LoginWrite, SsoMode,
     SsoSpec,
   },
-  view::{Perm, SsoStepResult, SsoTestResult},
+  view::{Perm, SsoStepResult, SsoTestRequest, SsoTestResult},
 };
+
+pub(crate) mod ops;
 
 type Values = BTreeMap<String, String>;
 type CookieJar = BTreeMap<String, (String, String)>;
@@ -225,6 +227,13 @@ pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
   }
   if !(1..=720).contains(&login.ttl_hours) {
     return Err(fail("ttl_hours 须为 1 到 720"));
+  }
+  if let Some(hours) = login.check_every_hours
+    && !(1..=168).contains(&hours)
+  {
+    return Err(fail(
+      "check_every_hours 须为 1 到 168（1 小时到 7 天）",
+    ));
   }
   if let Some(script) = &login.script {
     tasks::validate_script(
@@ -698,7 +707,23 @@ async fn execute(
   state: &Arc<AppState>,
   hostname: &str,
   wait_for_deps: bool,
+  draft: Option<&LoginSpec>,
 ) -> Result<Outcome, ApiError> {
+  if let Some(draft_login) = draft {
+    let synthetic = SsoSpec {
+      login: Some(draft_login.clone()),
+      header: None,
+      trust_internal: false,
+      mode: SsoMode::Login,
+      skip_paths: vec![],
+      public: false,
+      oidc: None,
+      session_max_age_secs: None,
+      step_up: false,
+      step_up_max_age_secs: None,
+    };
+    validate(hostname, &synthetic)?;
+  }
   let lock = {
     let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     locks.retain(|_, v| v.strong_count() > 0);
@@ -724,18 +749,41 @@ async fn execute(
   let route = snap.world.routes.get(hostname).ok_or_else(|| {
     ApiError::not_found(format!("域名 {hostname} 不存在"))
   })?;
-  let login = route
-    .spec
-    .sso
-    .as_ref()
-    .filter(|s| s.mode == SsoMode::Login)
-    .and_then(|s| s.login.as_ref())
-    .ok_or_else(|| ApiError::invalid("域名没有配置代登录"))?;
-  let secrets = crate::secret_policy::login_secrets(
-    &snap.world,
-    &route.spec,
-    &snap.secrets,
-  );
+  let (login, secrets) = if let Some(draft_login) = draft {
+    let mut draft_route = route.spec.clone();
+    draft_route.sso = Some(SsoSpec {
+      login: Some(draft_login.clone()),
+      header: None,
+      trust_internal: false,
+      mode: SsoMode::Login,
+      skip_paths: vec![],
+      public: false,
+      oidc: None,
+      session_max_age_secs: None,
+      step_up: false,
+      step_up_max_age_secs: None,
+    });
+    let secrets = crate::secret_policy::login_secrets(
+      &snap.world,
+      &draft_route,
+      &snap.secrets,
+    );
+    (draft_login, secrets)
+  } else {
+    let login = route
+      .spec
+      .sso
+      .as_ref()
+      .filter(|s| s.mode == SsoMode::Login)
+      .and_then(|s| s.login.as_ref())
+      .ok_or_else(|| ApiError::invalid("域名没有配置代登录"))?;
+    let secrets = crate::secret_policy::login_secrets(
+      &snap.world,
+      &route.spec,
+      &snap.secrets,
+    );
+    (login, secrets)
+  };
   let vars =
     account_vars(&state.db, hostname, login.use_account).await?;
   if !snap.world.services.contains_key(&route.spec.service) {
@@ -1089,19 +1137,33 @@ pub async fn record(
   ok: bool,
   error: Option<String>,
 ) -> Result<(), ApiError> {
-  let host = host.to_string();
+  let host_owned = host.to_string();
   let result = wharf_api_types::view::SsoLoginState {
     at: crate::db::now_ms(),
     ok,
     error: error.map(|error| crate::log_redact::redact_text(&error)),
   };
+  let detail = result.error.clone().unwrap_or_default();
   state.db.call(move |c| {
     let value = serde_json::to_string(&result).map_err(|_| ApiError::internal("代登录结果格式不对"))?;
     let tx = c.unchecked_transaction().map_err(crate::db::sql_err)?;
-    crate::db::set_setting(&tx, &format!("sso.login.{host}"), Some(&value))?;
-    tx.execute("INSERT INTO audit_log (at,kind,actor,method,path,status,detail) VALUES (?1,'api','Wharf','sso',?2,?3,?4)", rusqlite::params![result.at, host, if ok {200} else {400}, result.error]).map_err(crate::db::sql_err)?;
+    crate::db::set_setting(&tx, &format!("sso.login.{host_owned}"), Some(&value))?;
+    tx.execute("INSERT INTO audit_log (at,kind,actor,method,path,status,detail) VALUES (?1,'api','Wharf','sso',?2,?3,?4)", rusqlite::params![result.at, host_owned, if ok {200} else {400}, result.error]).map_err(crate::db::sql_err)?;
     tx.commit().map_err(crate::db::sql_err)
-  }).await
+  }).await?;
+  crate::rules::observe(
+    state,
+    "sso_login.ok",
+    host,
+    f64::from(u8::from(ok)),
+    if ok {
+      "代登录恢复正常"
+    } else {
+      detail.as_str()
+    },
+  )
+  .await;
+  Ok(())
 }
 pub fn issues(
   snap: &snapshot::Snapshot,
@@ -1149,7 +1211,7 @@ async fn run_with_deps(
   hostname: &str,
   wait_for_deps: bool,
 ) -> Result<Outcome, ApiError> {
-  let outcome = execute(state, hostname, wait_for_deps).await;
+  let outcome = execute(state, hostname, wait_for_deps, None).await;
   let (ok, error) = match &outcome {
     Ok(o) => (
       o.ok,
@@ -1166,33 +1228,54 @@ async fn run_with_deps(
   outcome
 }
 
-pub async fn test(
-  State(state): State<Arc<AppState>>,
-  auth: Auth,
-  Path(hostname): Path<String>,
-) -> ApiResult<SsoTestResult> {
-  auth.require(Perm::Admin)?;
-  let outcome = tokio::time::timeout(
-    TEST_TIMEOUT,
-    run_with_deps(&state, &hostname, true),
-  )
-  .await
-  .map_err(|_| {
-    ApiError::new(ErrorCode::Timeout, "代登录测试超时")
-  })??;
+async fn summarize_test_outcome(
+  state: &Arc<AppState>,
+  hostname: &str,
+  outcome: Outcome,
+  draft: Option<&LoginSpec>,
+) -> Result<SsoTestResult, ApiError> {
   let mut would_write = Vec::new();
   if outcome.ok {
     let snap = snapshot::load(&state.db).await?;
     let route = snap
       .world
       .routes
-      .get(&hostname)
+      .get(hostname)
       .ok_or_else(|| ApiError::invalid("代登录配置已改变"))?;
-    let secrets = crate::secret_policy::login_secrets(
-      &snap.world,
-      &route.spec,
-      &snap.secrets,
-    );
+    let (login, secrets) = if let Some(draft_login) = draft {
+      let mut draft_route = route.spec.clone();
+      draft_route.sso = Some(SsoSpec {
+        login: Some(draft_login.clone()),
+        header: None,
+        trust_internal: false,
+        mode: SsoMode::Login,
+        skip_paths: vec![],
+        public: false,
+        oidc: None,
+        session_max_age_secs: None,
+        step_up: false,
+        step_up_max_age_secs: None,
+      });
+      let secrets = crate::secret_policy::login_secrets(
+        &snap.world,
+        &draft_route,
+        &snap.secrets,
+      );
+      (draft_login, secrets)
+    } else {
+      let login = route
+        .spec
+        .sso
+        .as_ref()
+        .and_then(|s| s.login.as_ref())
+        .ok_or_else(|| ApiError::invalid("代登录配置已改变"))?;
+      let secrets = crate::secret_policy::login_secrets(
+        &snap.world,
+        &route.spec,
+        &snap.secrets,
+      );
+      (login, secrets)
+    };
     let hidden: Vec<_> = secrets
       .values()
       .chain(outcome.vars.values())
@@ -1223,13 +1306,6 @@ pub async fn test(
         ));
       }
     } else {
-      let login = snap
-        .world
-        .routes
-        .get(&hostname)
-        .and_then(|r| r.spec.sso.as_ref())
-        .and_then(|s| s.login.as_ref())
-        .ok_or_else(|| ApiError::invalid("代登录配置已改变"))?;
       for write in &login.write {
         let summary = match write {
           LoginWrite::Cookies(_) => format!(
@@ -1259,13 +1335,60 @@ pub async fn test(
       }
     }
   }
-  Ok(Json(SsoTestResult {
+  Ok(SsoTestResult {
     ok: outcome.ok,
     steps: outcome.steps,
     check: outcome.check,
     would_write,
     script_log: outcome.script_log,
-  }))
+  })
+}
+
+pub(crate) async fn test_live_route(
+  state: &Arc<AppState>,
+  hostname: &str,
+  wait_for_deps: bool,
+) -> Result<SsoTestResult, ApiError> {
+  let outcome = tokio::time::timeout(
+    TEST_TIMEOUT,
+    run_with_deps(state, hostname, wait_for_deps),
+  )
+  .await
+  .map_err(|_| {
+    ApiError::new(ErrorCode::Timeout, "代登录测试超时")
+  })??;
+  summarize_test_outcome(state, hostname, outcome, None).await
+}
+
+pub async fn test(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+  Path(hostname): Path<String>,
+  body: axum::body::Bytes,
+) -> ApiResult<SsoTestResult> {
+  auth.require(Perm::Admin)?;
+  let hostname = wharf_api_types::normalize_host(&hostname);
+  let req: SsoTestRequest = if body.is_empty() {
+    SsoTestRequest::default()
+  } else {
+    serde_json::from_slice(&body)
+      .map_err(|_| ApiError::invalid("代登录测试请求体格式不对"))?
+  };
+  let result = if let Some(draft) = req.login.as_ref() {
+    let outcome = tokio::time::timeout(
+      TEST_TIMEOUT,
+      execute(&state, &hostname, true, Some(draft)),
+    )
+    .await
+    .map_err(|_| {
+      ApiError::new(ErrorCode::Timeout, "代登录测试超时")
+    })??;
+    summarize_test_outcome(&state, &hostname, outcome, Some(draft))
+      .await?
+  } else {
+    test_live_route(&state, &hostname, true).await?
+  };
+  Ok(Json(result))
 }
 
 #[cfg(test)]

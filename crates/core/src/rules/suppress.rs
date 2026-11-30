@@ -106,6 +106,7 @@ pub(super) fn related_servers(
     }
     "domain_down"
     | "cert_expiring"
+    | "sso_login_failed"
     | "failover"
     | "route_5xx"
     | "route_429_surge"
@@ -204,7 +205,13 @@ pub(super) fn match_reason(
   let gateway_on =
     cfg.get(BUILTIN_GATEWAY).is_none_or(Override::enabled);
   if gateway_on
-    && matches!(id, "domain_down" | "cert_expiring" | "route_5xx")
+    && matches!(
+      id,
+      "domain_down"
+        | "cert_expiring"
+        | "route_5xx"
+        | "sso_login_failed"
+    )
     && let (Some(host), Some(world)) = (subject, world)
     && let Some(route) = world.routes.get(host)
     && let Some(gw_name) = world.live_gateway(host, &route.spec)

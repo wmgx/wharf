@@ -515,6 +515,9 @@ pub(super) fn build_route(
       skip_paths: hint.sso_skip_paths.clone(),
       public: false,
       oidc: None,
+      session_max_age_secs: None,
+      step_up: false,
+      step_up_max_age_secs: None,
     }),
     Some(SsoMode::Header) => {
       if hint.sso_header.is_some() {
@@ -526,6 +529,9 @@ pub(super) fn build_route(
           skip_paths: hint.sso_skip_paths.clone(),
           public: false,
           oidc: None,
+          session_max_age_secs: None,
+          step_up: false,
+          step_up_max_age_secs: None,
         })
       } else {
         warnings.push(
@@ -546,7 +552,12 @@ pub(super) fn build_route(
           public: hint.sso_public,
           oidc: Some(OidcClientSpec {
             redirect_uris: hint.sso_oidc_redirect_paths.clone(),
+            public_client: false,
+            claims: Default::default(),
           }),
+          session_max_age_secs: None,
+          step_up: false,
+          step_up_max_age_secs: None,
         })
       } else {
         warnings.push(

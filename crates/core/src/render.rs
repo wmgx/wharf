@@ -5015,6 +5015,16 @@ mod tests {
           assert!(p.get("rewrite").is_none());
         }
       }
+      if let Some(sso) = obj.get("sso").and_then(|v| v.as_object()) {
+        for key in
+          ["session_max_age_secs", "step_up", "step_up_max_age_secs"]
+        {
+          assert!(
+            !sso.contains_key(key),
+            "不应序列化 SSO 新字段 {key}"
+          );
+        }
+      }
       world.routes.insert(
         spec.hostname.clone(),
         RouteRow {

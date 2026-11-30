@@ -344,6 +344,16 @@ pub(crate) async fn reconcile_world(
       | "route_429_surge"
       | "route_401_403_surge"
       | "route_slow_degradation" => active_route(world, subject, now),
+      "sso_login_failed" => {
+        active_route(world, subject, now)
+          && world
+            .routes
+            .get(subject)
+            .and_then(|r| r.spec.sso.as_ref())
+            .is_some_and(|s| {
+              s.mode == wharf_api_types::spec::SsoMode::Login
+            })
+      }
       "cert_expiring" => {
         active_route(world, subject, now)
           && route_has_tls(world, subject)
@@ -522,6 +532,7 @@ impl Changes {
         rule,
         "domain_down"
           | "cert_expiring"
+          | "sso_login_failed"
           | "route_5xx"
           | "route_429_surge"
           | "route_401_403_surge"

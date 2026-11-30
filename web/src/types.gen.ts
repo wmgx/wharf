@@ -2209,6 +2209,10 @@ export interface LoginScript {
 export interface LoginSpec {
   check?: LoginStep | null;
   /**
+   * 定期自动巡检间隔（小时，1 到 168）；为空时不自动巡检。
+   */
+  check_every_hours?: number | null;
+  /**
    * 代登录完成后跳到的路径，例如后台 `/ghost/`；不填就是 `/`。
    */
   entry?: string | null;
@@ -2538,10 +2542,28 @@ export interface NotifyChannelView {
 }
 
 /**
+ * OIDC 自定义 claim 的标量值。
+ */
+export type OidcClaimScalar = boolean | number | string;
+
+/**
+ * OIDC 自定义 claim 的值：单个标量或标量列表。
+ */
+export type OidcClaimValue = OidcClaimScalar | OidcClaimScalar[];
+
+/**
  * OIDC 客户端。client_id 就是域名，密钥由 Wharf 生成，
  * 服务环境变量里用 `[[OIDC_<域名大写，. 和 - 换成 _>]]` 引用。
  */
 export interface OidcClientSpec {
+  /**
+   * 按应用自定义的固定 claims，写入 id_token 与 userinfo（不能覆盖标准保留字段）。
+   */
+  claims?: Record<string, OidcClaimValue>;
+  /**
+   * 是否为公开客户端（无 client_secret，强制使用 PKCE S256）。
+   */
+  public_client?: boolean;
   /**
    * 登录完成后的回调地址。`/` 开头的是本域名下的路径；
    * 也可以写本域名的完整 https 地址，或手机 app 的自定义协议（如 `app.immich:///oauth-callback`）。
@@ -2550,13 +2572,79 @@ export interface OidcClientSpec {
 }
 
 export interface OidcClientView {
+  /**
+   * 该应用当前有效的离线刷新令牌数量。
+   */
+  active_refresh_tokens: number;
+  /**
+   * 按应用自定义的固定 claims。
+   */
+  claims?: Record<string, OidcClaimValue>;
   client_id: string;
   public: boolean;
+  /**
+   * 是否为公开客户端（无 client_secret，强制 PKCE S256）。
+   */
+  public_client?: boolean;
   redirect_uris: string[];
   /**
-   * 服务环境变量里引用密钥的写法，例如 `[[OIDC_BLOG_EXAMPLE_COM]]`。
+   * 旧密钥宽限期截止毫秒时间戳；为空表示无宽限期或已过期。
+   */
+  secret_prev_expires_at?: number | null;
+  /**
+   * 服务环境变量里引用密钥的写法，例如 `[[OIDC_BLOG_EXAMPLE_COM]]`；公开客户端为空。
    */
   secret_ref: string;
+  /**
+   * 上次轮换 client_secret 的毫秒时间戳。
+   */
+  secret_rotated_at?: number | null;
+  /**
+   * client_secret 当前轮换代次（0 表示初始派生版本）。
+   */
+  secret_version: number;
+}
+
+/**
+ * 脱敏的 OIDC 失败调试日志条目（仅内存保留最近 20 条，不含密钥、令牌或授权码）。
+ */
+export interface OidcLogEntry {
+  at: number;
+  client_id?: string | null;
+  detail: string;
+  endpoint: string;
+  error: string;
+}
+
+/**
+ * `POST /api/oidc/clients/{host}/revoke` 返回值。
+ */
+export interface OidcRevokeResult {
+  client_id: string;
+  revoked_codes: number;
+  revoked_tokens: number;
+}
+
+/**
+ * `POST /api/oidc/clients/{host}/rotate` 请求体。
+ */
+export interface OidcRotateRequest {
+  /**
+   * 旧密钥保留宽限期（秒，最长 7 天）；为空或 0 表示旧密钥立即失效。
+   */
+  grace_secs?: number | null;
+}
+
+/**
+ * `POST /api/oidc/clients/{host}/rotate` 返回值（不回显明文密钥）。
+ */
+export interface OidcRotateResult {
+  client_id: string;
+  next: string;
+  prev_expires_at?: number | null;
+  rotated_at: number;
+  secret_ref: string;
+  version: number;
 }
 
 export interface OidcSecretView {
@@ -4063,6 +4151,16 @@ export interface SsoLoginState {
 
 export type SsoMode = "gate" | "header" | "login" | "oidc";
 
+/**
+ * `POST /api/routes/{hostname}/sso/refresh` 返回值。
+ */
+export interface SsoRefreshResult {
+  hostname: string;
+  login_url: string;
+  public: boolean;
+  refreshed_at: number;
+}
+
 export interface SsoSpec {
   header?: string | null;
   login?: LoginSpec | null;
@@ -4078,9 +4176,21 @@ export interface SsoSpec {
    */
   public?: boolean;
   /**
+   * 按域名覆写门禁会话时长（秒，60 秒到 30 天）；为空时沿用浏览器主会话时长。
+   */
+  session_max_age_secs?: number | null;
+  /**
    * 不过门禁的路径前缀。
    */
   skip_paths?: string[];
+  /**
+   * 敏感后台二次认证：进入前需再验一次 TOTP（未开启时验密码）。
+   */
+  step_up?: boolean;
+  /**
+   * 二次认证有效窗口（秒，60 秒到 24 小时）；仅开启 `step_up` 时有效，默认 900 秒。
+   */
+  step_up_max_age_secs?: number | null;
   trust_internal?: boolean;
 }
 
@@ -4092,6 +4202,39 @@ export interface SsoStepResult {
   number: number;
   path: string;
   status: number | null;
+}
+
+/**
+ * `POST /api/sso/test-all` 单条域名测试结果。
+ */
+export interface SsoTestAllItem {
+  error?: string | null;
+  hostname: string;
+  ok: boolean;
+  result?: SsoTestResult | null;
+  skip_reason?: string | null;
+  skipped?: boolean;
+}
+
+/**
+ * `POST /api/sso/test-all` 汇总结果。
+ */
+export interface SsoTestAllResult {
+  failed: number;
+  ok: number;
+  results: SsoTestAllItem[];
+  skipped: number;
+  total: number;
+}
+
+/**
+ * `POST /api/routes/{hostname}/sso/test` 可选请求体。
+ */
+export interface SsoTestRequest {
+  /**
+   * 本地草稿代登录配置；传入时仅试跑草稿，不修改线上配置也不覆盖最近登录状态。
+   */
+  login?: LoginSpec | null;
 }
 
 export interface SsoTestResult {

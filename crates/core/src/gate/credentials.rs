@@ -17,12 +17,10 @@ pub(super) fn credential_host(
   crate::source_trust::forwarded_host(peer, headers)
 }
 
-pub(super) fn refresh_return_url(
-  peer: std::net::IpAddr,
+pub(super) fn refresh_return_uri(
   headers: &HeaderMap,
-  host: &str,
 ) -> Option<String> {
-  use crate::source_trust::{forwarded_proto, single_header};
+  use crate::source_trust::single_header;
   if single_header(headers, "x-forwarded-method") != Some("GET")
     || !headers
       .get(axum::http::header::ACCEPT)
@@ -31,11 +29,20 @@ pub(super) fn refresh_return_url(
   {
     return None;
   }
-  let proto = forwarded_proto(peer, headers)?;
   let uri = single_header(headers, "x-forwarded-uri")?;
   (uri.starts_with('/')
     && !uri.chars().any(|ch| ch.is_control() || ch == '\\'))
-  .then(|| format!("{proto}://{host}{uri}"))
+  .then(|| uri.to_string())
+}
+
+pub(super) fn refresh_return_url(
+  peer: std::net::IpAddr,
+  headers: &HeaderMap,
+  host: &str,
+) -> Option<String> {
+  let uri = refresh_return_uri(headers)?;
+  let proto = crate::source_trust::forwarded_proto(peer, headers)?;
+  Some(format!("{proto}://{host}{uri}"))
 }
 
 fn sign(
@@ -100,38 +107,62 @@ pub(crate) fn rt_sign(
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
   )
 }
+pub(super) fn rt_sign_at(
+  key: &[u8],
+  hash: &str,
+  host: &str,
+  exp: i64,
+  iat: i64,
+) -> String {
+  let raw =
+    format!("{hash}.{}.{exp}.{iat}", URL_SAFE_NO_PAD.encode(host));
+  let mut mac = Hmac::<Sha256>::new_from_slice(key)
+    .expect("HMAC 接受任意长度密钥");
+  mac.update(raw.as_bytes());
+  format!(
+    "{raw}.{}",
+    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+  )
+}
+/// 解析刷新凭据，返回 `(session_hash, exp_secs, iat_secs)`；兼容旧 3 段无 `iat` 凭据（`iat = 0`）。
+pub(super) fn rt_parse_detail(
+  key: &[u8],
+  text: &str,
+  host: &str,
+  now: i64,
+) -> Option<(String, i64, i64)> {
+  let (raw, sig) = text.rsplit_once('.')?;
+  let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+  mac.update(raw.as_bytes());
+  mac.verify_slice(&URL_SAFE_NO_PAD.decode(sig).ok()?).ok()?;
+  let parts: Vec<&str> = raw.split('.').collect();
+  let (hash, audience, exp_str, iat) = match parts.as_slice() {
+    [hash, audience, exp] => (*hash, *audience, *exp, 0),
+    [hash, audience, exp, iat] => {
+      (*hash, *audience, *exp, iat.parse::<i64>().ok()?)
+    }
+    _ => return None,
+  };
+  let exp = exp_str.parse::<i64>().ok()?;
+  if host.is_empty()
+    || URL_SAFE_NO_PAD.decode(audience).ok()?.as_slice()
+      != host.as_bytes()
+    || hash.len() != 64
+    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    || exp <= now
+  {
+    return None;
+  }
+  Some((hash.into(), exp, iat))
+}
 pub(super) fn rt_parse(
   key: &[u8],
   text: &str,
   host: &str,
   now: i64,
 ) -> Option<String> {
-  let (raw, sig) = text.rsplit_once('.')?;
-  let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-  mac.update(raw.as_bytes());
-  mac.verify_slice(&URL_SAFE_NO_PAD.decode(sig).ok()?).ok()?;
-  let (hash, rest) = raw.split_once('.')?;
-  let (audience, exp) = rest.split_once('.')?;
-  if host.is_empty()
-    || URL_SAFE_NO_PAD.decode(audience).ok()?.as_slice()
-      != host.as_bytes()
-    || hash.len() != 64
-    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-    || exp.parse::<i64>().ok()? <= now
-  {
-    return None;
-  }
-  Some(hash.into())
+  rt_parse_detail(key, text, host, now).map(|(hash, _, _)| hash)
 }
-pub(super) fn access_cookie(
-  key: &SigningKey,
-  user: &str,
-  host: &str,
-  now: i64,
-) -> String {
-  access_cookie_capped(key, user, host, now, ACCESS_TTL, true)
-}
-
 pub(crate) fn access_cookie_capped(
   key: &SigningKey,
   user: &str,
