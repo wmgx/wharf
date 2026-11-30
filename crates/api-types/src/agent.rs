@@ -1350,6 +1350,9 @@ pub struct UpgradeResult {
   pub image: String,
   /// `false`：已经是这个镜像，没有换容器。
   pub started: bool,
+  /// 检查最新构建失败的原因（未能确认是否有新构建时附带，用于提示而非误报"已经是最新版本"）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub check_error: Option<String>,
 }
 
 /// 探测目标：连上 `addr` 后对方要回 `wharf <server>`。

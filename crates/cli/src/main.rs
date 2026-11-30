@@ -381,6 +381,9 @@ pub enum Command {
     /// 忽略非冻结类的升级体检阻塞项，强制执行升级。
     #[arg(long, conflicts_with = "rollback")]
     force: bool,
+    /// 指定控制面目标镜像标签（例如 `sha-4d08beb` 或 `latest`）；不填时自动升级到最新构建。
+    #[arg(long, value_name = "TAG", conflicts_with = "rollback")]
+    tag: Option<String>,
     /// 回滚控制面到上一版或 `--to` 指定的版本（等同 `wharf ops core rollback`）。
     #[arg(long)]
     rollback: bool,

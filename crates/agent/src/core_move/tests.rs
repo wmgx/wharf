@@ -298,3 +298,62 @@ async fn target_preflight_checks_readonly_host_disk_and_rejects_volume()
   assert!(args.contains("type=bind,src=/var/lib,dst=/host,readonly"));
   assert!(args.contains("df -Pk"));
 }
+
+#[tokio::test]
+async fn prepare_normalizes_pinned_sha_image_to_latest_tag() {
+  use wharf_api_types::agent::PullPolicy;
+
+  let image_id = format!("sha256:{}", "e".repeat(64));
+  let script = r#"
+printf '%s\n' "$*" >> commands
+case "$1" in
+  info) echo linux/x86_64 ;;
+  pull|tag) ;;
+  image)
+    case "$4" in
+      '{{.Id}}') echo "$IMAGE_ID_FIXTURE" ;;
+      '{{.Os}}/{{.Architecture}}') echo linux/amd64 ;;
+    esac
+    ;;
+  *) exit 1 ;;
+esac
+"#
+  .replace("$IMAGE_ID_FIXTURE", &image_id);
+  let (tmp, docker) = crate::docker::fake_docker(&script);
+  let policy = PullPolicy {
+    mirrors: Default::default(),
+    mirrors_only: false,
+    attempt_timeout_secs: 10,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  };
+  let prepared = prepare(
+    &docker,
+    CoreMovePrepareJob {
+      image: "ghcr.io/wmgx/wharf-core:sha-0442ec5".into(),
+      digest: None,
+      pull: policy,
+    },
+    &Ctx::detached(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(prepared.image, "ghcr.io/wmgx/wharf-core:latest");
+  assert_eq!(prepared.image_id, image_id);
+  let commands =
+    std::fs::read_to_string(tmp.path().join("commands")).unwrap();
+  assert!(
+    commands.contains(
+      "pull --platform linux/amd64 ghcr.io/wmgx/wharf-core:sha-0442ec5"
+    ),
+    "仍应先拉取源构建对应的 sha-* 镜像：\n{commands}"
+  );
+  assert!(
+    commands.contains(&format!(
+      "tag {image_id} ghcr.io/wmgx/wharf-core:latest"
+    )),
+    "拉取后应标记为可升级的 :latest 引用：\n{commands}"
+  );
+}

@@ -158,6 +158,7 @@ async fn core_upgrade_job_gates_health_url_by_safe_upgrade_capability()
     "home",
     test_pull(),
     "a".repeat(64),
+    None,
   );
   assert!(old_job.health_url.is_none());
   assert!(old_job.total_timeout_secs.is_none());
@@ -169,6 +170,7 @@ async fn core_upgrade_job_gates_health_url_by_safe_upgrade_capability()
     "home",
     test_pull(),
     "a".repeat(64),
+    None,
   );
   assert_eq!(
     new_job.health_url.as_deref(),
@@ -188,6 +190,7 @@ async fn core_upgrade_job_gates_health_url_by_safe_upgrade_capability()
     "home",
     test_pull(),
     "a".repeat(64),
+    None,
   );
   assert_eq!(
     pull_v2_job.pull_stall_timeout_secs,
@@ -586,4 +589,227 @@ async fn agent_upgrade_legacy_agent_without_upgrade_pull_v2_uses_single_upgrade(
   let progress: ProgressFn = Arc::new(|_| {});
   upgrade(&state, "legacy", progress, &cancel).await.unwrap();
   agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn core_upgrade_tag_resolves_pinned_sha_to_newer_or_latest_and_supports_override()
+ {
+  let state = crate::rules::tests::test_state();
+
+  // 1. 当前镜像是固定 sha-* 标签且 newer 存在：目标必须切到 sha-<newer>，不能再发 None。
+  let tag_newer = resolve_core_upgrade_tag(
+    None,
+    Some("ghcr.io/wmgx/wharf-core:sha-0442ec5"),
+    Some("4d08beb"),
+  );
+  assert_eq!(tag_newer.as_deref(), Some("sha-4d08beb"));
+  let job = build_core_upgrade_job(
+    &state,
+    "home",
+    test_pull(),
+    "a".repeat(64),
+    tag_newer,
+  );
+  assert_eq!(job.tag.as_deref(), Some("sha-4d08beb"));
+
+  // 2. 当前镜像是固定 sha-* 或 @sha256:... 但 newer 缺失：退回 latest。
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      None,
+      Some("ghcr.io/wmgx/wharf-core:sha-0442ec5"),
+      None,
+    )
+    .as_deref(),
+    Some("latest")
+  );
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      None,
+      Some("ghcr.io/wmgx/wharf-core@sha256:0123456789abcdef"),
+      None,
+    )
+    .as_deref(),
+    Some("latest")
+  );
+
+  // 3. 官方 :latest 有 newer 时直拉 sha-<newer>，无 newer 时用 latest。
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      None,
+      Some("ghcr.io/wmgx/wharf-core:latest"),
+      Some("4d08beb"),
+    )
+    .as_deref(),
+    Some("sha-4d08beb")
+  );
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      None,
+      Some("ghcr.io/wmgx/wharf-core:latest"),
+      None,
+    )
+    .as_deref(),
+    Some("latest")
+  );
+
+  // 4. 自定义可变标签（例如私有通道或测试 :move）不强改标签，也不触发 GitHub 查询。
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      None,
+      Some("127.0.0.1:5000/wharf-core:move"),
+      Some("4d08beb"),
+    ),
+    None
+  );
+  assert!(!needs_latest_check(
+    None,
+    Some("127.0.0.1:5000/wharf-core:move")
+  ));
+  assert!(needs_latest_check(
+    None,
+    Some("ghcr.io/wmgx/wharf-core:sha-0442ec5")
+  ));
+
+  // 5. 显式 --tag 始终优先，非法标签被拒绝。
+  assert_eq!(
+    resolve_core_upgrade_tag(
+      Some("sha-1234567"),
+      Some("ghcr.io/wmgx/wharf-core:sha-0442ec5"),
+      Some("4d08beb"),
+    )
+    .as_deref(),
+    Some("sha-1234567")
+  );
+  assert!(!needs_latest_check(
+    Some("sha-1234567"),
+    Some("ghcr.io/wmgx/wharf-core:sha-0442ec5")
+  ));
+  assert_eq!(
+    validate_upgrade_tag(" sha-4d08beb ").unwrap(),
+    "sha-4d08beb"
+  );
+  assert_eq!(validate_upgrade_tag("latest").unwrap(), "latest");
+  for bad in ["", " ", "-bad", ".bad", "a/b", "a:b", "a@sha256:1"] {
+    assert!(
+      validate_upgrade_tag(bad).is_err(),
+      "应拒绝非法标签 {bad:?}"
+    );
+  }
+
+  // 6. 未启动升级且未手动指定 tag 时带出 check_error，已启动或手动指定 tag 时不附带。
+  let mut unchanged = UpgradeResult {
+    image: "ghcr.io/wmgx/wharf-core:latest".into(),
+    started: false,
+    check_error: None,
+  };
+  attach_check_error(
+    &mut unchanged,
+    None,
+    Some("连不上 GitHub：TLS reset".into()),
+  );
+  assert_eq!(
+    unchanged.check_error.as_deref(),
+    Some("连不上 GitHub：TLS reset")
+  );
+
+  let mut explicit = UpgradeResult {
+    image: "ghcr.io/wmgx/wharf-core:sha-4d08beb".into(),
+    started: false,
+    check_error: None,
+  };
+  attach_check_error(
+    &mut explicit,
+    Some("sha-4d08beb"),
+    Some("连不上 GitHub：TLS reset".into()),
+  );
+  assert!(explicit.check_error.is_none());
+
+  let mut started = UpgradeResult {
+    image: "ghcr.io/wmgx/wharf-core:latest".into(),
+    started: true,
+    check_error: None,
+  };
+  attach_check_error(
+    &mut started,
+    None,
+    Some("连不上 GitHub：TLS reset".into()),
+  );
+  assert!(started.check_error.is_none());
+}
+
+#[tokio::test]
+async fn core_check_proxies_collects_via_git_proxy_and_pull_proxy() {
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call_credentials(|c, key| {
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "server".into(),
+          name: "exit-node".into(),
+          spec: json!({
+            "egress": { "presets": ["github"] },
+            "private_addr": { "ip": "100.64.0.9", "network": "tailscale" }
+          }),
+          meta: json!({}),
+        },
+      )?;
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "server".into(),
+          name: "core-node".into(),
+          spec: json!({
+            "via": "exit-node",
+            "git_proxy": "http://100.64.0.9:8118",
+            "pull_proxy": "http://100.64.0.9:8119"
+          }),
+          meta: json!({}),
+        },
+      )?;
+      crate::db::set_setting(
+        c,
+        crate::core_node::SERVER_KEY,
+        Some("core-node"),
+      )?;
+      crate::db::set_setting(
+        c,
+        crate::core_node::PUBKEY_KEY,
+        Some("pub-fixture"),
+      )?;
+      key.put_secret(
+        c,
+        crate::egress::TOKEN_SECRET,
+        "tok123",
+        crate::db::now_ms(),
+        false,
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let snap = snapshot::load(&state.db).await.unwrap();
+  let proxies = core_check_proxies(&snap, None);
+  assert_eq!(
+    proxies,
+    vec![
+      wharf_providers::http::ProxyEndpoint::from_url(
+        crate::egress::local_url()
+      ),
+      wharf_providers::http::ProxyEndpoint {
+        url: format!(
+          "http://100.64.0.9:{}",
+          wharf_api_types::egress::SERVE_PORT
+        ),
+        basic_auth: Some(("wharf".into(), "tok123".into())),
+      },
+      wharf_providers::http::ProxyEndpoint::from_url(
+        "http://100.64.0.9:8118"
+      ),
+      wharf_providers::http::ProxyEndpoint::from_url(
+        "http://100.64.0.9:8119"
+      ),
+    ]
+  );
 }

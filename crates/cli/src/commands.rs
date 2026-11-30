@@ -622,6 +622,7 @@ async fn dispatch_command(
       skip_snapshot,
       dry_run,
       force,
+      tag,
       rollback,
       to,
       restore_db,
@@ -643,7 +644,7 @@ async fn dispatch_command(
       } else if dry_run {
         crate::exec_guard::upgrade_preflight(c, j).await
       } else {
-        upgrade(c, skip_snapshot, force, j).await
+        upgrade(c, skip_snapshot, force, tag, j).await
       }
     }
     Command::SelfUpdate => crate::selfcmd::self_update(c, j).await,
@@ -2866,6 +2867,7 @@ async fn upgrade(
   c: &Client,
   skip_snapshot: bool,
   force: bool,
+  tag: Option<String>,
   j: bool,
 ) -> CliResult<()> {
   let mut data = json!({"pre_agents": null, "core": null, "post_agents": null, "cli": null});
@@ -2891,8 +2893,15 @@ async fn upgrade(
     if !j && let Some(warning) = warnings.last() {
       eprintln!("{warning}");
     }
-    data["core"] =
-      upgrade_core(c, skip_snapshot, force, j, &mut warnings).await?;
+    data["core"] = upgrade_core(
+      c,
+      skip_snapshot,
+      force,
+      tag.as_deref(),
+      j,
+      &mut warnings,
+    )
+    .await?;
     let (run, passed) = upgrade_agents(c, j).await?;
     data["post_agents"] = run;
     if !passed {
@@ -2949,6 +2958,7 @@ async fn upgrade_core(
   c: &Client,
   skip_snapshot: bool,
   force: bool,
+  tag: Option<&str>,
   j: bool,
   warnings: &mut Vec<String>,
 ) -> CliResult<Value> {
@@ -2961,6 +2971,9 @@ async fn upgrade_core(
   }
   if force {
     body.insert("force".into(), json!(true));
+  }
+  if let Some(tag) = tag {
+    body.insert("tag".into(), json!(tag));
   }
   let body = Value::Object(body);
   let (r, lost) = match c
@@ -2983,6 +2996,7 @@ async fn upgrade_core(
         UpgradeResult {
           image: "新版本".into(),
           started: true,
+          check_error: None,
         },
         Some(e),
       )
@@ -2990,7 +3004,16 @@ async fn upgrade_core(
     Err(e) => return Err(e),
   };
   if !r.started {
-    if !j {
+    if let Some(err) = r.check_error.as_deref() {
+      let warning = format!(
+        "未能确认是否有新版本（{err}）；当前镜像 {} 未发现更新，可用 wharf ops upgrade --tag <sha-xxxxxxx> 指定目标构建",
+        r.image
+      );
+      if !j {
+        eprintln!("{warning}");
+      }
+      warnings.push(warning);
+    } else if !j {
       println!("控制面已经是最新版本");
     }
   } else {

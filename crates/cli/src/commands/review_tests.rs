@@ -889,3 +889,64 @@ async fn moved_alert_options_keep_read_and_write_responses() {
     assert_eq!(requests, vec![json!({"include_logs":true})]);
   }
 }
+
+#[tokio::test]
+async fn upgrade_forwards_tag_and_reports_check_error_instead_of_up_to_date()
+ {
+  // 1. --tag 会透传给 POST /api/upgrade。
+  let (code, body, requests) = fixture_requests(
+    &["ops", "upgrade", "--tag", "sha-4d08beb", "--json"],
+    vec![
+      ("POST /api/servers/upgrade ", json!({})),
+      ("GET /api/version ", json!({"build": "0442ec5"})),
+      (
+        "POST /api/upgrade ",
+        json!({"image": "ghcr.io/wmgx/wharf-core:sha-4d08beb", "started": false}),
+      ),
+      ("GET /api/servers ", json!([])),
+      ("POST /api/servers/upgrade ", json!({"run_id": "r_fixture"})),
+      ("GET /api/runs/r_fixture ", run_response("failed")),
+    ],
+  )
+  .await;
+  assert_eq!(code, 4);
+  assert_eq!(requests[1], json!({"tag": "sha-4d08beb"}));
+  assert_eq!(
+    body["core"]["image"],
+    "ghcr.io/wmgx/wharf-core:sha-4d08beb"
+  );
+
+  // 2. 控制面查新版本失败且未换镜像时，输出具体失败原因和 --tag 提示，不误报"已经是最新版本"。
+  let (code, stdout, stderr, _) = fixture_output(
+    &["ops", "upgrade"],
+    vec![
+      ("POST /api/servers/upgrade ", json!({})),
+      ("GET /api/version ", json!({"build": "0442ec5"})),
+      (
+        "POST /api/upgrade ",
+        json!({
+          "image": "ghcr.io/wmgx/wharf-core:latest",
+          "started": false,
+          "check_error": "连不上 GitHub：TLS reset"
+        }),
+      ),
+      ("GET /api/servers ", json!([])),
+      ("POST /api/servers/upgrade ", json!({})),
+      ("GET /api/version ", json!({"build": "dev"})),
+    ],
+  )
+  .await;
+  assert_eq!(code, 1);
+  assert!(
+    stderr.contains("连不上 GitHub：TLS reset"),
+    "stderr 应包含查新版本失败原因：\nstdout={stdout}\nstderr={stderr}"
+  );
+  assert!(
+    stderr.contains("--tag"),
+    "stderr 应提示可用 --tag 指定目标构建：\nstderr={stderr}"
+  );
+  assert!(
+    !stdout.contains("控制面已经是最新版本"),
+    "查新版本失败时不应误报已经是最新版本：\nstdout={stdout}"
+  );
+}

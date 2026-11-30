@@ -482,8 +482,9 @@ wharf data backup core --verify-password < "$fixture/password"
 if [[ $scenario == source-defaults ]]; then
   wharf ops core addresses --json | jq -e --arg old "$source_public_url" --arg url "$public_url" '
     all(.addresses[]; .url != $old) and any(.addresses[]; .url == $url)' >/dev/null
-  inner "$s2" inspect wharf-core | jq -e --arg url "$public_url" --arg image "$official_core" '
-    .[0].Config.Image == $image and (.[0].Config.Env | index("WHARF_PUBLIC_URL=" + $url) != null)' >/dev/null
+  official_id=$(inner "$s2" image inspect -f '{{.Id}}' "$official_core")
+  inner "$s2" inspect wharf-core | jq -e --arg url "$public_url" --arg id "$official_id" '
+    .[0].Config.Image == "ghcr.io/wmgx/wharf-core:latest" and .[0].Image == $id and (.[0].Config.Env | index("WHARF_PUBLIC_URL=" + $url) != null)' >/dev/null
   passed E7 "$begin"
   exit 0
 fi

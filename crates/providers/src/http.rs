@@ -143,11 +143,28 @@ fn should_fallback_direct(
     && elapsed + Duration::from_millis(500) < effective_timeout
 }
 
+#[derive(Clone)]
 pub struct Http {
   timeout: Duration,
   direct: Client,
   /// 经出口的共享客户端和规则。
   exit: Option<(Client, Route)>,
+}
+
+/// 查更新等场景按服务器配置回退使用的 HTTP 代理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyEndpoint {
+  pub url: String,
+  pub basic_auth: Option<(String, String)>,
+}
+
+impl ProxyEndpoint {
+  pub fn from_url(url: impl Into<String>) -> Self {
+    Self {
+      url: url.into(),
+      basic_auth: None,
+    }
+  }
 }
 
 impl Http {
@@ -212,37 +229,73 @@ pub async fn limited_body(
   Ok(body)
 }
 
-/// 查 GitHub 上最新发布的 Wharf 构建（`build-<短提交号>`），和 `current` 比。
-/// 返回 `Some(短提交号)` 表示有更新的构建，`None` 表示已经是最新。
-pub async fn newer_build(
+fn redact_url_credentials(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(scheme_end) = rest.find("://") {
+    let after_scheme = scheme_end + 3;
+    out.push_str(&rest[..after_scheme]);
+    rest = &rest[after_scheme..];
+    let authority_end = rest
+      .find(|c: char| {
+        c.is_whitespace()
+          || matches!(c, '/' | '?' | '#' | ')' | ']' | '"' | '\'')
+      })
+      .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some((_, host)) = authority.rsplit_once('@') {
+      out.push_str("***@");
+      out.push_str(host);
+    } else {
+      out.push_str(authority);
+    }
+    rest = &rest[authority_end..];
+  }
+  out.push_str(rest);
+  out
+}
+
+enum NewerFetchError {
+  Retryable(String),
+  Fatal(String),
+}
+
+async fn fetch_newer_build<F, Fut>(
+  api_base: &str,
   repo: &str,
   current: &str,
-) -> Result<Option<String>, String> {
-  let http =
-    Http::new(Duration::from_secs(15)).map_err(|e| e.to_string())?;
+  send_get: F,
+) -> Result<Option<String>, NewerFetchError>
+where
+  F: Fn(String) -> Fut,
+  Fut: std::future::Future<Output = Result<Response, reqwest::Error>>,
+{
   let get = |url: String| {
-    let http = &http;
+    let send_get = &send_get;
     async move {
-      let r = http
-        .send(|c| {
-          c.get(&url)
-            .header("user-agent", "wharf")
-            .header("accept", "application/vnd.github+json")
-        })
-        .await
-        .map_err(|e| format!("连不上 GitHub：{e}"))?;
+      let r = send_get(url).await.map_err(|e| {
+        NewerFetchError::Retryable(format!(
+          "连不上 GitHub：{}",
+          redact_url_credentials(&e.without_url().to_string())
+        ))
+      })?;
       if !r.status().is_success() {
-        return Err(format!("GitHub 返回 {}", r.status()));
+        return Err(NewerFetchError::Retryable(format!(
+          "GitHub 返回 {}",
+          r.status()
+        )));
       }
-      r.json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("GitHub 返回的内容不对：{e}"))
+      r.json::<serde_json::Value>().await.map_err(|e| {
+        NewerFetchError::Fatal(format!(
+          "GitHub 返回的内容不对：{}",
+          e.without_url()
+        ))
+      })
     }
   };
-  let releases = get(format!(
-    "https://api.github.com/repos/{repo}/releases?per_page=5"
-  ))
-  .await?;
+  let base = api_base.trim_end_matches('/');
+  let releases =
+    get(format!("{base}/repos/{repo}/releases?per_page=5")).await?;
   let latest = releases
     .as_array()
     .into_iter()
@@ -251,19 +304,117 @@ pub async fn newer_build(
       r["tag_name"].as_str()?.strip_prefix("build-")?;
       r["target_commitish"].as_str().map(str::to_string)
     })
-    .ok_or("GitHub 上还没有发布过构建")?;
+    .ok_or_else(|| {
+      NewerFetchError::Fatal("GitHub 上还没有发布过构建".into())
+    })?;
   if latest.starts_with(current) {
     return Ok(None);
   }
   // 发布可能比自己旧（新提交的发布还在打包），比一下先后。
-  let cmp = get(format!(
-    "https://api.github.com/repos/{repo}/compare/{current}...{latest}"
-  ))
-  .await?;
+  let cmp =
+    get(format!("{base}/repos/{repo}/compare/{current}...{latest}"))
+      .await?;
   Ok(
     (cmp["status"].as_str() == Some("ahead"))
       .then(|| latest.chars().take(7).collect()),
   )
+}
+
+async fn newer_build_at(
+  api_base: &str,
+  repo: &str,
+  current: &str,
+  proxies: &[ProxyEndpoint],
+) -> Result<Option<String>, String> {
+  let http =
+    Http::new(Duration::from_secs(15)).map_err(|e| e.to_string())?;
+  let first_err =
+    match fetch_newer_build(api_base, repo, current, |url| {
+      let http = http.clone();
+      async move {
+        http
+          .send(|c| {
+            c.get(&url)
+              .header("user-agent", "wharf")
+              .header("accept", "application/vnd.github+json")
+          })
+          .await
+      }
+    })
+    .await
+    {
+      Ok(newer) => return Ok(newer),
+      Err(NewerFetchError::Fatal(msg)) => return Err(msg),
+      Err(NewerFetchError::Retryable(err)) => err,
+    };
+  let mut last_proxy_err = None;
+  for proxy in proxies {
+    let mut req_proxy = match reqwest::Proxy::all(&proxy.url) {
+      Ok(p) => p,
+      Err(e) => {
+        last_proxy_err =
+          Some(redact_url_credentials(&e.without_url().to_string()));
+        continue;
+      }
+    };
+    if let Some((user, pass)) = &proxy.basic_auth {
+      req_proxy = req_proxy.basic_auth(user, pass);
+    }
+    let client = match base_builder()
+      .proxy(req_proxy)
+      .timeout(Duration::from_secs(15))
+      .build()
+    {
+      Ok(c) => c,
+      Err(e) => {
+        last_proxy_err =
+          Some(redact_url_credentials(&e.without_url().to_string()));
+        continue;
+      }
+    };
+    match fetch_newer_build(api_base, repo, current, |url| {
+      let client = client.clone();
+      async move {
+        client
+          .get(&url)
+          .header("user-agent", "wharf")
+          .header("accept", "application/vnd.github+json")
+          .send()
+          .await
+      }
+    })
+    .await
+    {
+      Ok(newer) => return Ok(newer),
+      Err(NewerFetchError::Fatal(msg)) => return Err(msg),
+      Err(NewerFetchError::Retryable(err)) => {
+        last_proxy_err = Some(err);
+      }
+    }
+  }
+  if let Some(proxy_err) = last_proxy_err {
+    return Err(format!("{first_err}；经代理重试失败：{proxy_err}"));
+  }
+  Err(first_err)
+}
+
+/// 查 GitHub 上最新发布的 Wharf 构建（`build-<短提交号>`），和 `current` 比。
+/// 返回 `Some(短提交号)` 表示有更新的构建，`None` 表示已经是最新。
+pub async fn newer_build(
+  repo: &str,
+  current: &str,
+) -> Result<Option<String>, String> {
+  newer_build_with_proxies(repo, current, &[]).await
+}
+
+/// 与 [newer_build] 相同，但直连（或全局出口）失败时依次回退尝试给定的代理列表。
+pub async fn newer_build_with_proxies(
+  repo: &str,
+  current: &str,
+  proxies: &[ProxyEndpoint],
+) -> Result<Option<String>, String> {
+  newer_build_at("https://api.github.com", repo, current, proxies)
+    .await
 }
 
 #[cfg(test)]
@@ -424,5 +575,98 @@ mod tests {
     server.abort();
     direct_srv.abort();
     stall_srv.abort();
+  }
+
+  #[tokio::test]
+  async fn newer_build_falls_back_to_proxy_when_direct_fails() {
+    let _guard = ROUTE_TEST_LOCK.lock().await;
+    set_route(None);
+
+    // 1. 模拟直连 GitHub 被立刻断开（例如 TLS 重置）。
+    let dead_listener =
+      TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    let dead_srv = tokio::spawn(async move {
+      while let Ok((stream, _)) = dead_listener.accept().await {
+        drop(stream);
+      }
+    });
+
+    // 2. 模拟服务器设置的 HTTP 代理能正常访问 releases 与 compare 接口。
+    let proxy_listener =
+      TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_srv = tokio::spawn(async move {
+      while let Ok((mut stream, _)) = proxy_listener.accept().await {
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          let Ok(n) = stream.read(&mut buf).await else {
+            return;
+          };
+          if n == 0 {
+            return;
+          }
+          let req = String::from_utf8_lossy(&buf[..n]);
+          let first = req.lines().next().unwrap_or("");
+          let body = if first.contains("/releases") {
+            r#"[{"tag_name":"build-4d08beb","target_commitish":"4d08bebc1234567890"}]"#
+          } else if first
+            .contains("/compare/0442ec5...4d08bebc1234567890")
+          {
+            r#"{"status":"ahead"}"#
+          } else {
+            "{}"
+          };
+          let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = stream.write_all(resp.as_bytes()).await;
+        });
+      }
+    });
+
+    let dead_base = format!("http://{dead_addr}");
+    // 没有回退代理时直接报错。
+    assert!(
+      newer_build_at(&dead_base, "wmgx/wharf", "0442ec5", &[])
+        .await
+        .is_err()
+    );
+    // 配了回退代理时自动走代理拿到最新构建。
+    let newer = newer_build_at(
+      &dead_base,
+      "wmgx/wharf",
+      "0442ec5",
+      &[ProxyEndpoint::from_url(format!("http://{proxy_addr}"))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(newer.as_deref(), Some("4d08beb"));
+
+    // 代理也失败时不得在错误里泄露代理口令。
+    let err = newer_build_at(
+      &dead_base,
+      "wmgx/wharf",
+      "0442ec5",
+      &[ProxyEndpoint::from_url(format!(
+        "http://u:secret-pass@{dead_addr}"
+      ))],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+      !err.contains("secret-pass"),
+      "错误信息不应泄露代理口令：{err}"
+    );
+    assert_eq!(
+      redact_url_credentials(
+        "err http://u:secret-pass@100.64.0.9:8118/x"
+      ),
+      "err http://***@100.64.0.9:8118/x"
+    );
+
+    dead_srv.abort();
+    proxy_srv.abort();
   }
 }

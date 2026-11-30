@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, BUILD, ErrorCode, VERSION,
   agent::{
-    AgentOp, PullPolicy, UpgradeJob, UpgradePreparation,
-    UpgradeResult,
+    AgentOp, CoreMoveCheckJob, CoreMoveCheckResult, PullPolicy,
+    UpgradeJob, UpgradePreparation, UpgradeResult,
   },
   plan::ApplyResponse,
   view::{AuditEntry, Perm},
@@ -496,11 +496,12 @@ pub(crate) fn build_core_upgrade_job(
   server: &str,
   pull: PullPolicy,
   container_id: String,
+  tag: Option<String>,
 ) -> UpgradeJob {
   let safe_upgrade = state.hub.supports_safe_upgrade(server);
   let upgrade_pull_v2 = state.hub.supports_upgrade_pull_v2(server);
   UpgradeJob {
-    tag: None,
+    tag,
     pull,
     container: Some(container_id),
     ready: Some(CORE_READY.into()),
@@ -767,6 +768,9 @@ pub struct UpgradeCore {
   pub skip_snapshot: bool,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub force: bool,
+  /// 显式指定目标镜像标签（例如 `sha-4d08beb` 或 `latest`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tag: Option<String>,
 }
 
 /// 发布 Wharf 的仓库，查有没有新构建用。
@@ -799,12 +803,192 @@ type Latest = (i64, Option<String>, Option<String>);
 static LATEST: std::sync::Mutex<Option<Latest>> =
   std::sync::Mutex::new(None);
 
-async fn check_latest() {
-  if BUILD == "dev" {
-    return;
+pub(crate) fn validate_upgrade_tag(
+  raw: &str,
+) -> Result<String, ApiError> {
+  let tag = raw.trim();
+  let ok = !tag.is_empty()
+    && tag.len() <= 128
+    && !tag.starts_with(['.', '-'])
+    && tag.bytes().all(|b| {
+      b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+    });
+  if !ok {
+    return Err(
+      ApiError::invalid(format!("镜像标签不合法：{raw}"))
+        .with_hint("例如 --tag sha-4d08beb 或 --tag latest"),
+    );
   }
+  Ok(tag.to_string())
+}
+
+fn image_repository(image: &str) -> &str {
+  let without_digest = image.split('@').next().unwrap_or(image);
+  match without_digest.rsplit_once(':') {
+    Some((repo, tag)) if !tag.contains('/') => repo,
+    _ => without_digest,
+  }
+}
+
+fn image_tag(image: &str) -> Option<&str> {
+  let without_digest = image.split('@').next().unwrap_or(image);
+  match without_digest.rsplit_once(':') {
+    Some((_, tag)) if !tag.contains('/') && !tag.is_empty() => {
+      Some(tag)
+    }
+    _ => None,
+  }
+}
+
+fn is_pinned_image(image: &str) -> bool {
+  image.contains('@')
+    || image_tag(image).is_some_and(|tag| {
+      tag.strip_prefix("sha-").is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn is_official_core_repo(image: &str) -> bool {
+  let Some((owner, _)) = REPO.split_once('/') else {
+    return false;
+  };
+  let official = format!("ghcr.io/{owner}/wharf-core");
+  image_repository(image).eq_ignore_ascii_case(&official)
+}
+
+pub(crate) fn needs_latest_check(
+  requested: Option<&str>,
+  current_image: Option<&str>,
+) -> bool {
+  if requested.is_some() {
+    return false;
+  }
+  match current_image {
+    Some(img) => {
+      is_pinned_image(img)
+        || (is_official_core_repo(img)
+          && matches!(image_tag(img), None | Some("latest")))
+    }
+    None => true,
+  }
+}
+
+/// 决定控制面升级发给 agent 的镜像标签：
+/// - 显式 `--tag` 始终优先；
+/// - 当前镜像是固定引用（`sha-*` 或 `@sha256:...`）时不再沿用当前标签，有 `newer` 升到 `sha-<newer>`，否则退回 `latest`；
+/// - 官方仓库 `:latest`（或无标签）有 `newer` 升到 `sha-<newer>`，否则用 `latest`；
+/// - 自定义可变标签（例如私有通道 `:stable` / 测试 `:move`）保留 `None` 按原标签拉取；
+/// - 读不到当前镜像时有 `newer` 用 `sha-<newer>`，否则交由 agent 兜底处理。
+pub(crate) fn resolve_core_upgrade_tag(
+  requested: Option<&str>,
+  current_image: Option<&str>,
+  newer: Option<&str>,
+) -> Option<String> {
+  if let Some(tag) = requested {
+    return Some(tag.to_string());
+  }
+  let newer_tag =
+    newer.map(str::trim).filter(|s| !s.is_empty()).map(|sha| {
+      if sha.starts_with("sha-") {
+        sha.to_string()
+      } else {
+        format!("sha-{sha}")
+      }
+    });
+  match current_image {
+    Some(img)
+      if is_pinned_image(img)
+        || (is_official_core_repo(img)
+          && matches!(image_tag(img), None | Some("latest"))) =>
+    {
+      Some(newer_tag.unwrap_or_else(|| "latest".to_string()))
+    }
+    Some(_) => None,
+    None => newer_tag,
+  }
+}
+
+pub(crate) fn attach_check_error(
+  result: &mut UpgradeResult,
+  requested_tag: Option<&str>,
+  check_error: Option<String>,
+) {
+  if !result.started && requested_tag.is_none() {
+    result.check_error = check_error;
+  }
+}
+
+/// 收集控制面所在服务器配置的可回退代理（出口本机/远端代理、`git_proxy`、`pull_proxy`）。
+pub(crate) fn core_check_proxies(
+  snap: &snapshot::Snapshot,
+  core_server: Option<&str>,
+) -> Vec<wharf_providers::http::ProxyEndpoint> {
+  let server = core_server
+    .map(str::to_string)
+    .or_else(|| crate::core_node::server_of(snap));
+  let Some(server) = server else {
+    return Vec::new();
+  };
+  let Some(row) = snap.world.servers.get(&server) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  let mut push = |endpoint: wharf_providers::http::ProxyEndpoint| {
+    if !endpoint.url.is_empty() && !out.contains(&endpoint) {
+      out.push(endpoint);
+    }
+  };
+  if let Some(exit) = crate::egress::via(&row.settings) {
+    push(wharf_providers::http::ProxyEndpoint::from_url(
+      crate::egress::local_url(),
+    ));
+    if let Ok(route) = crate::egress::route(exit, snap)
+      && wharf_api_types::egress::via_exit(
+        "api.github.com",
+        route.all,
+        &route.domains,
+      )
+      && let Some((ip, _)) = route.exit.rsplit_once(':')
+    {
+      let address = crate::render::host_port(
+        ip,
+        wharf_api_types::egress::SERVE_PORT,
+      );
+      push(wharf_providers::http::ProxyEndpoint {
+        url: format!("http://{address}"),
+        basic_auth: Some(("wharf".into(), route.token)),
+      });
+    }
+  }
+  for raw in [&row.settings.git_proxy, &row.settings.pull_proxy] {
+    if let Some(url) = raw.as_deref().map(str::trim)
+      && !url.is_empty()
+    {
+      push(wharf_providers::http::ProxyEndpoint::from_url(url));
+    }
+  }
+  out
+}
+
+async fn check_latest(
+  state: &AppState,
+  core_server: Option<&str>,
+) -> (Option<String>, Option<String>) {
+  if BUILD == "dev" {
+    return (None, None);
+  }
+  let proxies = match snapshot::load(&state.db).await {
+    Ok(snap) => core_check_proxies(&snap, core_server),
+    Err(e) => {
+      tracing::debug!("加载快照读取更新代理失败：{}", e.message);
+      Vec::new()
+    }
+  };
   let (newer, error) =
-    match wharf_providers::http::newer_build(REPO, BUILD).await {
+    match wharf_providers::http::newer_build_with_proxies(
+      REPO, BUILD, &proxies,
+    )
+    .await
+    {
       Ok(n) => (n, None),
       Err(e) => {
         tracing::debug!("查新版本失败：{e}");
@@ -818,15 +1002,83 @@ async fn check_latest() {
       }
     };
   if let Ok(mut l) = LATEST.lock() {
-    *l = Some((crate::db::now_ms(), newer, error));
+    *l = Some((crate::db::now_ms(), newer.clone(), error.clone()));
+  }
+  (newer, error)
+}
+
+async fn resolve_latest_for_upgrade(
+  state: &AppState,
+  core_server: &str,
+) -> (Option<String>, Option<String>) {
+  if BUILD == "dev" {
+    let cached = LATEST.lock().ok().and_then(|l| l.clone());
+    return (
+      cached.as_ref().and_then(|l| l.1.clone()),
+      cached.and_then(|l| l.2),
+    );
+  }
+  match tokio::time::timeout(
+    Duration::from_secs(25),
+    check_latest(state, Some(core_server)),
+  )
+  .await
+  {
+    Ok(pair) => pair,
+    Err(_) => {
+      let prev =
+        LATEST.lock().ok().and_then(|l| l.clone()).and_then(|l| l.1);
+      let err = "检查最新版本超时".to_string();
+      if let Ok(mut l) = LATEST.lock() {
+        *l = Some((
+          crate::db::now_ms(),
+          prev.clone(),
+          Some(err.clone()),
+        ));
+      }
+      (prev, Some(err))
+    }
+  }
+}
+
+async fn inspect_core_image(
+  state: &AppState,
+  core: &crate::core_node::VerifiedCore,
+  container_id: &str,
+  cancel: &CancellationToken,
+) -> Option<String> {
+  let listen = state.core_move.listen().unwrap_or_else(|| {
+    std::net::SocketAddr::from(([127, 0, 0, 1], state.listen_port))
+  });
+  let res: Result<CoreMoveCheckResult, ApiError> = core
+    .call(
+      state,
+      AgentOp::CoreMoveCheck(CoreMoveCheckJob {
+        listen,
+        source_container: Some(container_id.to_string()),
+      }),
+      Duration::from_secs(15),
+      None,
+      cancel,
+    )
+    .await;
+  match res {
+    Ok(info) => info.source_image,
+    Err(e) => {
+      tracing::debug!(
+        "读取当前控制面镜像失败，将按默认策略决定升级标签：{}",
+        e.message
+      );
+      None
+    }
   }
 }
 
 /// 启动后每 6 小时查一次有没有新构建。
-pub fn spawn_check() {
-  tokio::spawn(async {
+pub fn spawn_check(state: Arc<AppState>) {
+  tokio::spawn(async move {
     loop {
-      check_latest().await;
+      let _ = check_latest(&state, None).await;
       tokio::time::sleep(CHECK_EVERY).await;
     }
   });
@@ -853,14 +1105,17 @@ pub async fn version(auth: Auth) -> ApiResult<Value> {
 }
 
 /// `POST /api/version/check`：马上查一次有没有新构建。
-pub async fn check(auth: Auth) -> ApiResult<Value> {
+pub async fn check(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+) -> ApiResult<Value> {
   auth.require(Perm::Read)?;
   if BUILD == "dev" {
     return Err(
       ApiError::invalid("本地构建（dev）不检查更新").into(),
     );
   }
-  check_latest().await;
+  let _ = check_latest(&s, None).await;
   Ok(Json(version_json()))
 }
 
@@ -877,6 +1132,8 @@ pub async fn upgrade_core(
 ) -> ApiResult<UpgradeResult> {
   auth.require(Perm::Admin)?;
   let req = body.map(|b| b.0).unwrap_or_default();
+  let requested_tag =
+    req.tag.as_deref().map(validate_upgrade_tag).transpose()?;
   crate::upgrade_guard::check_before_upgrade(&s, req.force).await?;
   let _guard = s
     .locks
@@ -914,15 +1171,34 @@ pub async fn upgrade_core(
     .skip_snapshot
     .then(|| crate::db_snapshot::api_actor(&auth, peer, &headers));
   let split_pull = s.hub.supports_upgrade_pull_v2(&core.server);
+  let current_image = if requested_tag.is_none() {
+    inspect_core_image(&s, &core, &id, &cancel).await
+  } else {
+    None
+  };
+  let (newer, check_error) = if needs_latest_check(
+    requested_tag.as_deref(),
+    current_image.as_deref(),
+  ) {
+    resolve_latest_for_upgrade(&s, &core.server).await
+  } else {
+    (None, None)
+  };
+  let target_tag = resolve_core_upgrade_tag(
+    requested_tag.as_deref(),
+    current_image.as_deref(),
+    newer.as_deref(),
+  );
   let job = build_core_upgrade_job(
     &s,
     &core.server,
     snapshot::pull_policy(row),
     id.clone(),
+    target_tag,
   );
   let expected_servers: Vec<String> =
     snap.world.servers.keys().cloned().collect();
-  let r = upgrade_with_snapshot(
+  let mut r = upgrade_with_snapshot(
     &s,
     skip.as_ref(),
     async || {
@@ -1042,6 +1318,7 @@ pub async fn upgrade_core(
     },
   )
   .await?;
+  attach_check_error(&mut r, requested_tag.as_deref(), check_error);
   _guard.finish_silence(r.started);
   Ok(Json(r))
 }
@@ -1061,6 +1338,7 @@ pub(crate) async fn upgrade_with_snapshot(
     return Ok(UpgradeResult {
       image: prepared.image,
       started: false,
+      check_error: None,
     });
   };
   let snapshot = crate::db_snapshot::before(
