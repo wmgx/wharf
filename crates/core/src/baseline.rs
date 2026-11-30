@@ -839,6 +839,7 @@ mod tests {
       }
       other => panic!("unexpected op: {other:?}"),
     });
+    state.hub.enable_mock_host_shell(server);
     let b = Baseline {
       timezone: Some("Asia/Shanghai".into()),
       ..Default::default()
