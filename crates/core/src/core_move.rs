@@ -156,6 +156,11 @@ impl CoreMove {
     self.frozen.load(Ordering::Acquire)
   }
 
+  #[cfg(test)]
+  pub(crate) fn set_frozen_for_test(&self, frozen: bool) {
+    self.frozen.store(frozen, Ordering::Release);
+  }
+
   pub(crate) fn background_write(
     &self,
     name: &str,

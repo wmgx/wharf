@@ -32,19 +32,19 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
   collections::BTreeMap,
-  sync::{Arc, LazyLock, Mutex, OnceLock},
+  sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
 };
 use wharf_api_types::{
   ApiError,
   spec::{OidcClientSpec, SsoMode, SsoSpec},
   view::{
     OidcClientView, OidcSecretView, OidcSettingsRequest, OidcView,
-    Perm,
+    Perm, SsoKeySlotView,
   },
 };
 
 #[cfg(test)]
-mod extra_tests;
+pub(crate) mod extra_tests;
 pub(crate) mod ops;
 
 pub(crate) use ops::{mark_reauth, revoke_all_tokens};
@@ -52,14 +52,29 @@ pub(crate) use ops::{mark_reauth, revoke_all_tokens};
 const CODE_TTL: i64 = 60;
 const TOKEN_TTL: i64 = 3600;
 const MAX_CODES: usize = 1000;
+pub(crate) const RSA_SETTING: &str = "oidc.rsa";
+pub(crate) const PREV_RSA_SETTING: &str = "oidc.rsa.prev";
+pub(crate) const PREV_EXPIRES_SETTING: &str =
+  "oidc.rsa.prev_expires_at";
+pub(crate) const ROTATED_AT_SETTING: &str = "oidc.rsa.rotated_at";
 
+#[derive(Clone)]
 struct Signer {
-  pair: RsaKeyPair,
+  pair: Arc<RsaKeyPair>,
   kid: String,
   n: String,
   e: String,
 }
-static SIGNER: OnceLock<Signer> = OnceLock::new();
+
+#[derive(Clone)]
+struct OidcKeyRing {
+  current: Signer,
+  previous: Option<(Signer, i64)>,
+  rotated_at: Option<i64>,
+}
+
+static SIGNER: LazyLock<RwLock<Option<OidcKeyRing>>> =
+  LazyLock::new(|| RwLock::new(None));
 static CODES: LazyLock<Mutex<BTreeMap<String, Code>>> =
   LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -182,10 +197,106 @@ pub(crate) fn route_is_oidc(
   route.sso.as_ref().is_some_and(is_oidc)
 }
 
+fn parse_signer(der: &[u8]) -> Result<Signer, ApiError> {
+  let pair = RsaKeyPair::from_pkcs8(der)
+    .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"))?;
+  let public = pair.public_key();
+  let n = URL_SAFE_NO_PAD
+    .encode(public.modulus().big_endian_without_leading_zero());
+  let e = URL_SAFE_NO_PAD
+    .encode(public.exponent().big_endian_without_leading_zero());
+  let kid = hex::encode(&Sha256::digest(n.as_bytes())[..8]);
+  Ok(Signer {
+    pair: Arc::new(pair),
+    kid,
+    n,
+    e,
+  })
+}
+
+pub(crate) fn generate_rsa_der() -> Result<Vec<u8>, ApiError> {
+  let pair = RsaKeyPair::generate(KeySize::Rsa2048)
+    .map_err(|_| ApiError::internal("生成 OIDC 签名密钥失败"))?;
+  Ok(
+    pair
+      .as_der()
+      .map_err(|_| ApiError::internal("导出 OIDC 签名密钥失败"))?
+      .as_ref()
+      .to_vec(),
+  )
+}
+
+pub(crate) fn sync_ring_from_conn(
+  c: &rusqlite::Connection,
+  now: i64,
+) -> Result<OidcKeyRing, ApiError> {
+  let der = if let Some(text) = db::setting(c, RSA_SETTING)? {
+    hex::decode(text)
+      .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"))?
+  } else {
+    let der = generate_rsa_der()?;
+    db::set_setting(c, RSA_SETTING, Some(&hex::encode(&der)))?;
+    der
+  };
+  let current = parse_signer(&der)?;
+  let previous = match (
+    db::setting(c, PREV_RSA_SETTING)?,
+    db::setting(c, PREV_EXPIRES_SETTING)?
+      .and_then(|s| s.parse::<i64>().ok()),
+  ) {
+    (Some(text), Some(exp)) if exp > now => {
+      let prev_der = hex::decode(text).map_err(|_| {
+        ApiError::internal("旧 OIDC 签名密钥格式不对")
+      })?;
+      Some((parse_signer(&prev_der)?, exp))
+    }
+    _ => None,
+  };
+  let rotated_at = db::setting(c, ROTATED_AT_SETTING)?
+    .and_then(|s| s.parse::<i64>().ok());
+  let ring = OidcKeyRing {
+    current,
+    previous,
+    rotated_at,
+  };
+  *SIGNER.write().unwrap_or_else(|e| e.into_inner()) =
+    Some(ring.clone());
+  Ok(ring)
+}
+
+pub(crate) async fn ensure_ring(db: &Db) -> Result<(), ApiError> {
+  if SIGNER.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+    return Ok(());
+  }
+  let now = now_ms();
+  db.call(move |c| {
+    sync_ring_from_conn(c, now)?;
+    Ok(())
+  })
+  .await
+}
+
+pub(crate) fn status_slot(
+  now: i64,
+) -> Result<SsoKeySlotView, ApiError> {
+  let ring = signer_ring()?;
+  let prev = ring.previous.as_ref().filter(|(_, exp)| *exp > now);
+  Ok(SsoKeySlotView {
+    current_id: ring.current.kid,
+    rotated_at: ring.rotated_at.map(db::to_time),
+    previous_id: prev.map(|(s, _)| s.kid.clone()),
+    previous_expires_at: prev.map(|(_, exp)| db::to_time(*exp)),
+    in_grace: prev.is_some(),
+  })
+}
+
 pub async fn init(s: &AppState) -> Result<(), ApiError> {
-  let der = s
-    .db
-    .call(|c| {
+  if SIGNER.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+    return Err(ApiError::internal("OIDC 重复初始化"));
+  }
+  let now = now_ms();
+  s.db
+    .call(move |c| {
       let _ =
         CLIENT_KEY.set(crate::gate::seed(c, "oidc.client_key")?);
       ops::load_secret_states(c)?;
@@ -195,42 +306,25 @@ pub async fn init(s: &AppState) -> Result<(), ApiError> {
           hex::encode(&crate::gate::seed(c, "oidc.sub_seed")?[..16]);
         db::set_setting(c, "oidc.sub", Some(&sub))?;
       }
-      if let Some(text) = db::setting(c, "oidc.rsa")? {
-        return hex::decode(text)
-          .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"));
-      }
-      let pair = RsaKeyPair::generate(KeySize::Rsa2048)
-        .map_err(|_| ApiError::internal("生成 OIDC 签名密钥失败"))?;
-      let der = pair
-        .as_der()
-        .map_err(|_| ApiError::internal("导出 OIDC 签名密钥失败"))?
-        .as_ref()
-        .to_vec();
-      db::set_setting(c, "oidc.rsa", Some(&hex::encode(&der)))?;
-      Ok(der)
+      sync_ring_from_conn(c, now)?;
+      Ok(())
     })
-    .await?;
-  let pair = RsaKeyPair::from_pkcs8(&der)
-    .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"))?;
-  let public = pair.public_key();
-  let n = URL_SAFE_NO_PAD
-    .encode(public.modulus().big_endian_without_leading_zero());
-  let e = URL_SAFE_NO_PAD
-    .encode(public.exponent().big_endian_without_leading_zero());
-  let kid = hex::encode(&Sha256::digest(n.as_bytes())[..8]);
-  SIGNER
-    .set(Signer { pair, kid, n, e })
-    .map_err(|_| ApiError::internal("OIDC 重复初始化"))
+    .await
 }
 
-fn signer() -> Result<&'static Signer, ApiError> {
+fn signer_ring() -> Result<OidcKeyRing, ApiError> {
   SIGNER
-    .get()
+    .read()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()
     .ok_or_else(|| ApiError::internal("OIDC 没有初始化"))
 }
 
-fn sign(claims: &Value, typ: &str) -> Result<String, ApiError> {
-  let signer = signer()?;
+pub(crate) fn sign(
+  claims: &Value,
+  typ: &str,
+) -> Result<String, ApiError> {
+  let signer = signer_ring()?.current;
   let header = URL_SAFE_NO_PAD.encode(
     json!({"alg":"RS256","typ":typ,"kid":signer.kid}).to_string(),
   );
@@ -251,16 +345,33 @@ fn sign(claims: &Value, typ: &str) -> Result<String, ApiError> {
   Ok(format!("{raw}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }
 
-fn verify(token: &str, issuer: &str, now: i64) -> Option<Value> {
-  let signer = signer().ok()?;
-  let (raw, sig) = token.rsplit_once('.')?;
-  let (_, body) = raw.split_once('.')?;
+fn verify_with(signer: &Signer, raw: &str, sig: &[u8]) -> bool {
   UnparsedPublicKey::new(
     &RSA_PKCS1_2048_8192_SHA256,
     signer.pair.public_key().as_ref(),
   )
-  .verify(raw.as_bytes(), &URL_SAFE_NO_PAD.decode(sig).ok()?)
-  .ok()?;
+  .verify(raw.as_bytes(), sig)
+  .is_ok()
+}
+
+pub(crate) fn verify(
+  token: &str,
+  issuer: &str,
+  now: i64,
+) -> Option<Value> {
+  let ring = signer_ring().ok()?;
+  let (raw, sig) = token.rsplit_once('.')?;
+  let (_, body) = raw.split_once('.')?;
+  let sig_bytes = URL_SAFE_NO_PAD.decode(sig).ok()?;
+  let valid = verify_with(&ring.current, raw, &sig_bytes)
+    || ring
+      .previous
+      .as_ref()
+      .filter(|(_, exp)| *exp > now.saturating_mul(1000))
+      .is_some_and(|(prev, _)| verify_with(prev, raw, &sig_bytes));
+  if !valid {
+    return None;
+  }
   let claims: Value =
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?)
       .ok()?;
@@ -454,11 +565,29 @@ pub async fn discovery(
 }
 
 pub async fn jwks() -> Result<Response, AppError> {
-  let signer = signer()?;
-  Ok(cors(
-    Json(json!({"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":signer.kid,"n":signer.n,"e":signer.e}]}))
-      .into_response(),
-  ))
+  let ring = signer_ring()?;
+  let now = now_ms();
+  let mut keys = vec![json!({
+    "kty": "RSA",
+    "use": "sig",
+    "alg": "RS256",
+    "kid": ring.current.kid,
+    "n": ring.current.n,
+    "e": ring.current.e,
+  })];
+  if let Some((prev, exp)) = &ring.previous
+    && *exp > now
+  {
+    keys.push(json!({
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": prev.kid,
+      "n": prev.n,
+      "e": prev.e,
+    }));
+  }
+  Ok(cors(Json(json!({"keys": keys})).into_response()))
 }
 
 #[derive(Deserialize)]
@@ -1357,18 +1486,25 @@ mod tests {
     assert!(!pkce_ok(&challenge, Some("wrong")));
     assert!(!pkce_ok(&challenge, None));
   }
-  #[test]
-  fn rs256_sign_and_verify() {
+  #[tokio::test]
+  async fn rs256_sign_and_verify() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let _oidc_lock = super::extra_tests::OIDC_TEST_LOCK.lock().await;
     let pair = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
     let public = pair.public_key();
     let n = URL_SAFE_NO_PAD
       .encode(public.modulus().big_endian_without_leading_zero());
-    let _ = SIGNER.set(Signer {
-      pair,
-      kid: "k".into(),
-      n,
-      e: "AQAB".into(),
-    });
+    *SIGNER.write().unwrap_or_else(|e| e.into_inner()) =
+      Some(OidcKeyRing {
+        current: Signer {
+          pair: Arc::new(pair),
+          kid: "k".into(),
+          n,
+          e: "AQAB".into(),
+        },
+        previous: None,
+        rotated_at: None,
+      });
     let token = sign(
       &json!({"iss":"https://w.example.test","sub":"x","exp":200}),
       "JWT",

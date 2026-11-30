@@ -1003,6 +1003,33 @@ pub fn firing_subjects(rule: &str) -> Vec<(String, String)> {
   })
 }
 
+/// 聚合当前正在触发的告警总数与紧急级别告警数（不含任何对象名称，供 `/api/summary` 使用）。
+pub async fn firing_counts(state: &AppState) -> (usize, usize) {
+  ensure_loaded(state).await;
+  let cfg = config(state).await;
+  with(|m| {
+    let total = m.firing.len();
+    let urgent = m
+      .firing
+      .keys()
+      .filter(|(rule, subject)| {
+        let level =
+          service_overrides::service_of_subject(rule, subject)
+            .and_then(|svc| {
+              m.service_overrides
+                .get(&(rule.clone(), svc.to_string()))
+                .and_then(|o| o.level)
+            })
+            .or_else(|| m.custom_rules.get(rule).map(|r| r.level))
+            .or_else(|| cfg.get(rule).and_then(|o| o.level))
+            .unwrap_or_else(|| default_level(rule));
+        level == AlertLevel::Urgent
+      })
+      .count();
+    (total, urgent)
+  })
+}
+
 /// 给“需要注意”条目对上正在触发的告警键和确认状态。
 pub fn issue_alert(
   rule: &str,

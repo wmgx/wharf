@@ -52,7 +52,43 @@ pub(crate) mod route_rules;
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
   match cli.command {
-    Command::Login { url, core_key, token_file, token_cmd } => login(url, core_key, token_file, token_cmd, j).await,
+    Command::Login {
+      url,
+      core_key,
+      token_file,
+      token_cmd,
+      browser,
+      name,
+      perms,
+      scope,
+      expires,
+      from,
+      services,
+      max_uses,
+    } => {
+      if browser {
+        crate::device_login::run(
+          crate::device_login::BrowserLoginArgs {
+            url,
+            core_key,
+            name,
+            perms,
+            scope,
+            expires,
+            from,
+            services,
+            max_uses,
+          },
+          j,
+        )
+        .await
+      } else {
+        let key = core_key.ok_or_else(|| {
+          ApiError::invalid("需要 --core-key，或改用 --browser 登录")
+        })?;
+        login(url, key, token_file, token_cmd, j).await
+      }
+    }
     Command::Schema { resource, paths, command_query } => crate::schema::run(&resource, command_query, paths, j),
     Command::Validate { file } => {
       let v = fleet::validate(&file);
@@ -290,7 +326,123 @@ async fn dispatch_command(
     Command::Sso(crate::SsoCmd::Refresh { hostname }) => {
       crate::sso_ops::run_refresh(c, hostname, j).await
     }
-    Command::Status { brief } => {
+    Command::Sso(crate::SsoCmd::RotateKeys {
+      target,
+      grace,
+      immediate,
+      finalize,
+    }) => {
+      let print_slot =
+        |label: &str,
+         slot: &wharf_api_types::view::SsoKeySlotView| {
+          let rot = slot
+            .rotated_at
+            .map(|t| format!("（轮换于 {}）", beijing_time(t)))
+            .unwrap_or_default();
+          println!("  {label}：当前 {}{rot}", slot.current_id);
+          if let (Some(prev), Some(exp)) =
+            (&slot.previous_id, slot.previous_expires_at)
+          {
+            println!(
+              "    过渡旧槽：{prev}（截止 {}）",
+              beijing_time(exp)
+            );
+          }
+        };
+      let print_status =
+        |st: &wharf_api_types::view::SsoKeysStatusView| {
+          println!("签名私钥状态：");
+          print_slot("门禁（Ed25519）", &st.gate);
+          print_slot("OIDC（RS256）", &st.oidc);
+          if !st.gateways_need_sync.is_empty() {
+            println!(
+              "  待同步网关：{}",
+              st.gateways_need_sync.join("、")
+            );
+          }
+        };
+      let Some(target) = target else {
+        let st: wharf_api_types::view::SsoKeysStatusView =
+          c.get("/api/sso/keys").await?;
+        out(j, &st, print_status);
+        return Ok(());
+      };
+      let target = match target.as_str() {
+        "gate" => wharf_api_types::view::SsoKeyTarget::Gate,
+        "oidc" => wharf_api_types::view::SsoKeyTarget::Oidc,
+        "all" => wharf_api_types::view::SsoKeyTarget::All,
+        _ => {
+          return Err(
+            ApiError::invalid("target 只能是 gate、oidc 或 all")
+              .into(),
+          );
+        }
+      };
+      let grace_secs = grace
+        .as_deref()
+        .map(crate::token::parse_grace_secs)
+        .transpose()?;
+      let res: wharf_api_types::view::SsoRotateKeysResult = c
+        .post(
+          "/api/sso/rotate-keys",
+          &wharf_api_types::view::SsoRotateKeysRequest {
+            target,
+            grace_secs,
+            immediate,
+            finalize,
+          },
+        )
+        .await?;
+      out(j, &res, |r| {
+        if !r.rotated.is_empty() {
+          println!("已轮换签名私钥：{}", r.rotated.join("、"));
+        }
+        if !r.finalized.is_empty() {
+          println!("已收口过渡旧槽：{}", r.finalized.join("、"));
+        }
+        if r.revoked {
+          println!("已触发全量门禁/OIDC 会话与授权码吊销");
+        }
+        print_status(&r.status);
+        if let Some(next) = &r.next {
+          println!("下一步：{next}");
+        }
+      });
+      Ok(())
+    }
+    Command::Status { brief, summary } => {
+      if summary {
+        let sum: wharf_api_types::view::SummaryView =
+          c.get("/api/summary").await?;
+        out(j, &sum, |v| {
+          println!(
+            "服务器：{}/{} 在线（{} 离线）",
+            v.servers_online, v.servers_total, v.servers_offline
+          );
+          println!(
+            "服务：{} 个（{} 运行中，{} 停止，{} 异常）",
+            v.services_total,
+            v.services_running,
+            v.services_stopped,
+            v.services_unhealthy
+          );
+          println!(
+            "路由：{} 条（{} 停用）",
+            v.routes_total, v.routes_disabled
+          );
+          println!(
+            "告警：{} 条触发（{} 条紧急） · 待处理问题：{} 项",
+            v.alerts_firing, v.alerts_urgent, v.issues_total
+          );
+          if let Some(pct) = v.traffic_quota_max_pct {
+            println!("月流量最高使用率：{pct:.1}%");
+          }
+          if v.safe_mode {
+            println!("安全模式：已开启");
+          }
+        });
+        return Ok(());
+      }
       let mut s: Status = c
         .get(
           crate::plan_cmd::brief_path("/api/status", brief).as_ref(),
@@ -8079,14 +8231,19 @@ mod tests {
       core_key,
       token_file,
       token_cmd,
+      ..
     } = cli.command
     else {
       panic!("应解析为 login");
     };
-    let (config, token) =
-      login_credentials(&url, &core_key, token_file, token_cmd)
-        .await
-        .unwrap();
+    let (config, token) = login_credentials(
+      &url,
+      core_key.as_deref().unwrap(),
+      token_file,
+      token_cmd,
+    )
+    .await
+    .unwrap();
     assert!(token == fixture);
     config.save_to(&saved).unwrap();
     let text = std::fs::read_to_string(saved).unwrap();

@@ -4,7 +4,7 @@ use axum::http::Uri;
 use wharf_api_types::spec::{OidcClaimScalar, OidcClaimValue};
 
 /// 串行化共享全局 OIDC 状态（SIGNER / CLIENT_KEY / CLIENT_SECRETS / LOGS / REAUTH）的测试。
-static OIDC_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+pub(crate) static OIDC_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
   LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn admin_auth() -> Auth {
@@ -62,11 +62,28 @@ async fn setup_oidc_state(routes: &[(&str, Value)]) -> Arc<AppState> {
     .await
     .unwrap();
   // 初始化全局 RSA 签名器与 CLIENT_KEY（若其他测试尚未初始化）。
-  if SIGNER.get().is_none() || CLIENT_KEY.get().is_none() {
-    let _ = init(&state).await;
-  } else {
-    state.db.call(|c| ops::load_secret_states(c)).await.unwrap();
-  }
+  let now = now_ms();
+  let need_signer =
+    SIGNER.read().unwrap_or_else(|e| e.into_inner()).is_none();
+  state
+    .db
+    .call(move |c| {
+      let _ =
+        CLIENT_KEY.set(crate::gate::seed(c, "oidc.client_key")?);
+      ops::load_secret_states(c)?;
+      crate::gate::seed(c, "oidc.refresh_key")?;
+      if db::setting(c, "oidc.sub")?.is_none() {
+        let sub =
+          hex::encode(&crate::gate::seed(c, "oidc.sub_seed")?[..16]);
+        db::set_setting(c, "oidc.sub", Some(&sub))?;
+      }
+      if need_signer {
+        sync_ring_from_conn(c, now)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
   state
 }
 

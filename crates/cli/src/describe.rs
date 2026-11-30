@@ -586,6 +586,7 @@ fn effect(
         | "sso oidc revoke"
         | "sso refresh"
         | "sso test"
+        | "sso rotate-keys"
         | "server prune"
         | "server image rm"
         | "route ban add"
@@ -707,6 +708,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service env sync" => "service_env_sync",
     "task artifacts" => "task_artifacts",
     "token list" => "token",
+    "token rotate" => "token_rotate",
     "token explain" => "token_explain",
     "report" => "report",
     "schedule" => "schedule",
@@ -725,6 +727,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "sso oidc rotate" => "oidc_rotate",
     "sso oidc revoke" => "oidc_revoke",
     "sso refresh" => "sso_refresh",
+    "sso rotate-keys" => "sso_rotate_keys",
     "service timeline" => "timeline",
     "capacity" => "capacity",
     "uptime" => "uptime",

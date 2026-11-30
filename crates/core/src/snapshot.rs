@@ -368,8 +368,10 @@ impl Snapshot {
       .filter(|url| crate::caddy_validate::valid_public_url(url));
     let (gate_public, gate_login) =
       crate::gate::render_context(world, &base);
+    let gate_prev_public = crate::gate::render_prev_public(world);
     Net {
       gate_public,
+      gate_prev_public,
       gate_login,
       heartbeat_url: self.heartbeat_url.clone().or_else(|| {
         crate::service_monitor::heartbeat::base_url(
@@ -1422,6 +1424,7 @@ pub fn gateway_render_with_fill(
           ),
           render::CaddyFill {
             acme_dns_url: net.acme_dns_url.as_deref(),
+            gate_prev_public: net.gate_prev_public.as_deref(),
             ..fill
           },
         ),

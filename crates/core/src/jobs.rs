@@ -221,6 +221,20 @@ pub fn spawn(state: Arc<AppState>) {
             last_err = Some(e.to_string());
           }
         }
+        if let Err(e) = state
+          .db
+          .call(|c| {
+            crate::db::cleanup_expired_token_prevs(c, now_ms())
+          })
+          .await
+        {
+          tracing::warn!("清理过期令牌旧值失败：{e}");
+          last_err = Some(e.to_string());
+        }
+        if let Err(e) = crate::sso_keys::cleanup(&state).await {
+          tracing::warn!("清理过期门禁/OIDC 签名私钥旧槽失败：{e}");
+          last_err = Some(e.to_string());
+        }
         if let Err(e) = crate::key_rotation::cleanup(&state).await {
           tracing::warn!("清理过期通信密钥失败：{e}");
           last_err = Some(e.to_string());

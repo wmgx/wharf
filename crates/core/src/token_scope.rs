@@ -713,6 +713,7 @@ mod tests {
       expires_at: None,
       allowed_from: vec![],
       services: vec![],
+      max_uses: None,
     };
     assert_eq!(
       settings.normalize().unwrap_err().code,

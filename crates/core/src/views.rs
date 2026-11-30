@@ -832,6 +832,7 @@ pub async fn status(
   }
   issues.extend(crate::link_cert::issues(&snap, &net));
   issues.extend(crate::totp::issues(&state.db).await?);
+  issues.extend(crate::tokens::expiring_issues(&state.db).await?);
   issues.extend(crate::core_backup::issues(&state.db).await?);
   issues.extend(crate::db_maint::issues());
   issues.extend(crate::data_cleanup::issues(state, &snap).await?);

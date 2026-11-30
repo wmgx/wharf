@@ -215,7 +215,7 @@ pub(crate) async fn list(
 
 pub(super) async fn access_user(
   db: &Db,
-  key: &SigningKey,
+  keys: &[SigningKey],
   headers: &HeaderMap,
   host: &str,
 ) -> Result<Option<String>, ApiError> {
@@ -223,7 +223,9 @@ pub(super) async fn access_user(
   let Some(token) = cookie(headers, "wharf_gate") else {
     return Ok(None);
   };
-  let Some(user) = verify(key, token, host, now) else {
+  let Some(user) =
+    keys.iter().find_map(|key| verify(key, token, host, now))
+  else {
     return Ok(None);
   };
   // iat 已由上面的验签覆盖。旧 Cookie 的时间精度也是秒。

@@ -110,6 +110,9 @@ fn only_gateway_peers_supply_forwarded_client_ip() {
     expires_at: None,
     allowed_from: Some("100.64.0.1/32".into()),
     services: None,
+    max_uses: None,
+    used_count: 0,
+    prev_expires_at: None,
   };
   let peer = resolve("100.64.0.9", &headers);
   assert!(

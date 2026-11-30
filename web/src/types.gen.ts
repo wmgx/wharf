@@ -919,6 +919,7 @@ export interface CoreSnapshotsView {
 export interface CreatedToken {
   allowed_from: string[];
   expires_at: string | null;
+  max_uses?: number | null;
   name: string;
   perms: Perm[];
   services: string[];
@@ -2749,7 +2750,7 @@ export interface PendingCheck {
 /**
  * 权限点。token 持有一组；页面登录的会话有全部权限。
  */
-export type Perm = "read" | "plan" | "apply" | "confirm" | "exec" | "host" | "admin";
+export type Perm = "summary" | "read" | "plan" | "apply" | "confirm" | "exec" | "host" | "admin";
 
 export interface Plan {
   /**
@@ -3087,6 +3088,26 @@ export interface RollbackTarget {
   service: string;
   spec: ServiceSpec;
   warnings?: string[];
+}
+
+/**
+ * 轮换访问令牌的响应。
+ */
+export interface RotatedToken {
+  allowed_from: string[];
+  expires_at: string | null;
+  max_uses?: number | null;
+  name: string;
+  perms: Perm[];
+  /**
+   * 旧令牌继续有效的截止时间；立即轮换时省略。
+   */
+  prev_expires_at?: string | null;
+  services: string[];
+  /**
+   * 新令牌明文，只返回这一次。
+   */
+  token: string;
 }
 
 /**
@@ -4147,6 +4168,40 @@ export interface SshLogin {
   user: string;
 }
 
+/**
+ * 门禁或 OIDC 签名私钥槽位状态。
+ */
+export interface SsoKeySlotView {
+  /**
+   * 当前签名公钥指纹（gate）或 kid（oidc）。
+   */
+  current_id: string;
+  in_grace: boolean;
+  previous_expires_at?: string | null;
+  /**
+   * 过渡期内的上一代签名公钥指纹或 kid；无旧槽或已过期时省略。
+   */
+  previous_id?: string | null;
+  rotated_at?: string | null;
+}
+
+/**
+ * 签名私钥轮换目标。
+ */
+export type SsoKeyTarget = "gate" | "oidc" | "all";
+
+/**
+ * `GET /api/sso/keys`：门禁与 OIDC 签名私钥状态。
+ */
+export interface SsoKeysStatusView {
+  gate: SsoKeySlotView;
+  /**
+   * 仍需执行 plan/apply 同步门禁公钥的网关名。
+   */
+  gateways_need_sync?: string[];
+  oidc: SsoKeySlotView;
+}
+
 export interface SsoLoginState {
   at: number;
   error: string | null;
@@ -4163,6 +4218,36 @@ export interface SsoRefreshResult {
   login_url: string;
   public: boolean;
   refreshed_at: number;
+}
+
+/**
+ * `POST /api/sso/rotate-keys`：轮换或收口门禁/OIDC 签名私钥。
+ */
+export interface SsoRotateKeysRequest {
+  /**
+   * 收口模式：不生成新密钥，立即清除过渡旧槽。
+   */
+  finalize?: boolean;
+  /**
+   * 过渡宽限期（秒）；默认 86400（24 小时），范围 60 秒 ～ 30 天。
+   */
+  grace_secs?: number | null;
+  /**
+   * 应急模式：立刻清除旧槽并吊销全部既有门禁会话与 OIDC 授权码/刷新种子。
+   */
+  immediate?: boolean;
+  target: SsoKeyTarget;
+}
+
+/**
+ * `POST /api/sso/rotate-keys` 的结果。
+ */
+export interface SsoRotateKeysResult {
+  finalized?: string[];
+  next?: string | null;
+  revoked?: boolean;
+  rotated?: string[];
+  status: SsoKeysStatusView;
 }
 
 export interface SsoSpec {
@@ -4277,6 +4362,30 @@ export interface Status {
 }
 
 export type StepStatus = "pending" | "running" | "done" | "failed" | "skipped";
+
+/**
+ * `GET /api/summary`：极低权限纯聚合摘要（不含主机名、服务名、域名或配置详情）。
+ */
+export interface SummaryView {
+  alerts_firing: number;
+  alerts_urgent: number;
+  issues_total: number;
+  routes_disabled: number;
+  routes_total: number;
+  safe_mode: boolean;
+  servers_offline: number;
+  servers_online: number;
+  servers_total: number;
+  services_running: number;
+  services_stopped: number;
+  services_total: number;
+  services_unhealthy: number;
+  /**
+   * 所有设了月流量额度的服务器中最高的已用百分比（保留 1 位小数）。
+   */
+  traffic_quota_max_pct?: number | null;
+  updated_at: string;
+}
 
 export interface TailnetKey {
   expires: string | null;
@@ -4484,9 +4593,28 @@ export interface TokenExplainItem {
   verdict: ExplainVerdict;
 }
 
+/**
+ * `POST /api/tokens/{name}/rotate`：轮换访问令牌（可选保留旧值过渡窗口）。
+ */
+export interface TokenRotateRequest {
+  /**
+   * 设为 true 时清除到期时间（永不过期）。
+   */
+  clear_expiry?: boolean;
+  /**
+   * 新的到期时间；不传时沿用旧令牌的到期时间。
+   */
+  expires_at?: string | null;
+  /**
+   * 旧令牌保留过渡窗口（秒）；0 或省略表示立即作废旧值，最大 30 天。
+   */
+  grace_secs?: number | null;
+}
+
 export interface TokenSettings {
   allowed_from: string[];
   expires_at: string | null;
+  max_uses?: number | null;
   perms: Perm[];
   services: string[];
 }
@@ -4496,9 +4624,21 @@ export interface TokenView {
   created_at: string;
   expires_at: string | null;
   last_used_at?: string | null;
+  /**
+   * 令牌最大使用次数；未设置时无限次，达到上限后自动销毁。
+   */
+  max_uses?: number | null;
   name: string;
   perms: Perm[];
+  /**
+   * 平滑轮换旧值的截止时间；无旧值或已过期时省略。
+   */
+  prev_expires_at?: string | null;
   services: string[];
+  /**
+   * 已使用次数（配合 max_uses 使用）。
+   */
+  used_count?: number;
 }
 
 /**

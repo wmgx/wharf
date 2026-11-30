@@ -43,15 +43,20 @@ impl TokenSettings {
     }
     self.services.sort_unstable();
     self.services.dedup();
+    if self.max_uses == Some(0) {
+      return Err(ApiError::invalid("max_uses 必须大于 0"));
+    }
     if self.perms.is_empty() {
       return Err(
         ApiError::invalid("perms 不能为空，至少要指定一个权限点")
           .with_hint(
-            "可选：read、plan、apply、confirm、exec、host、admin",
+            "可选：summary、read、plan、apply、confirm、exec、host、admin",
           ),
       );
     }
-    self.perms.push(Perm::Read);
+    if self.perms.iter().any(|p| *p != Perm::Summary) {
+      self.perms.push(Perm::Read);
+    }
     self.perms.sort_unstable();
     self.perms.dedup();
     Ok(())

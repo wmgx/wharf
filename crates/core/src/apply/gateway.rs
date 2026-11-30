@@ -62,6 +62,7 @@ pub(super) async fn caddyfile_for_apply(
         .as_ref()
         .map(|(key, url)| render::AcmeDnsFill { key, url }),
       gate_revocation_key: revocation_key.as_deref(),
+      ..Default::default()
     };
     rendered.config =
       snapshot::gateway_render_with_fill(world, net, gateway, fill)?
@@ -137,6 +138,7 @@ pub(crate) async fn reload_caddy_gateway(
         .as_ref()
         .map(|(key, url)| render::AcmeDnsFill { key, url }),
       gate_revocation_key: revocation_key.as_deref(),
+      ..Default::default()
     };
     rendered.config =
       snapshot::gateway_render_with_fill(world, net, gateway, fill)?
