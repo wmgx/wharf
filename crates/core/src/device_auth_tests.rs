@@ -5,7 +5,10 @@ use axum::{
 };
 use tower::ServiceExt;
 
-use crate::rules::tests::{TEST_LOCK, reset_memory, test_state};
+use crate::{
+  auth::hash_token,
+  rules::tests::{TEST_LOCK, reset_memory, test_state},
+};
 
 #[tokio::test]
 async fn device_auth_e2e_seal_approve_poll_once_and_deny() {

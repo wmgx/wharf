@@ -7,7 +7,7 @@ use axum::{Json, extract::State};
 use chrono::Utc;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  view::{IssueLevel, Perm, SummaryView, Tone},
+  view::{Actual, IssueLevel, Perm, SummaryView, Tone},
 };
 
 use crate::{api::ApiResult, auth::Auth, state::AppState};
@@ -36,7 +36,9 @@ pub async fn get(
     .services
     .iter()
     .filter(|sv| {
-      sv.live.as_ref().is_some_and(|l| l.state == "running")
+      sv.status
+        .as_ref()
+        .is_some_and(|s| s.actual == Actual::Running)
     })
     .count();
   let services_stopped = st
@@ -44,7 +46,10 @@ pub async fn get(
     .iter()
     .filter(|sv| {
       sv.spec.stopped
-        || sv.live.as_ref().is_some_and(|l| l.state == "stopped")
+        || sv
+          .status
+          .as_ref()
+          .is_some_and(|s| s.actual == Actual::Stopped)
     })
     .count();
   let services_unhealthy = st

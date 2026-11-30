@@ -406,7 +406,7 @@ async fn expiring_issues_at(
       .into_iter()
       .map(|(name, expires_at)| {
         let left_hours =
-          (expires_at - now).max(0).div_ceil(3_600_000);
+          ((expires_at - now).max(0) as u64).div_ceil(3_600_000);
         let left_text = if left_hours >= 24 {
           format!("{} 天内", left_hours.div_ceil(24))
         } else {
