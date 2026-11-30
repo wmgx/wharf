@@ -120,17 +120,17 @@ mod tests {
     let line = format_audit_row(&AuditEntry {
       id: 41,
       at: 1_700_000_000_000,
-      kind: "login".into(),
+      kind: "plan".into(),
       actor: "admin".into(),
       method: "POST".into(),
-      path: "/api/login".into(),
+      path: "/api/plans".into(),
       status: Some(200),
       duration_ms: Some(12),
-      detail: Some("登录成功".into()),
+      detail: Some("创建计划".into()),
       source: Some("203.0.113.9".into()),
     });
     assert!(line.starts_with("#41  "), "line={line}");
     assert!(line.contains("203.0.113.9"), "line={line}");
-    assert!(line.contains("登录成功"), "line={line}");
+    assert!(line.contains("创建计划"), "line={line}");
   }
 }
