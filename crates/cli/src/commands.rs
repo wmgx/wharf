@@ -38,8 +38,8 @@ use wharf_api_types::{
 
 use crate::{
   AccountCmd, AppAccountCmd, ApplyFlags, BackupCmd, BuildArgs, Cli,
-  Command, EgressCmd, GatewayCmd, NotifyCmd, RouteCmd, RunCmd,
-  SecretCmd, ServerCmd, ServiceCmd, WebhookCmd,
+  Command, EgressCmd, GatewayAddArgs, GatewayCmd, NotifyCmd,
+  RouteCmd, RunCmd, SecretCmd, ServerCmd, ServiceCmd, WebhookCmd,
   client::{CliError, CliResult, Client, Config, read_secret, seg},
   fleet, print,
 };
@@ -6193,34 +6193,35 @@ async fn gateway(
       changes(c, vec![Change::UpsertGateway { name, spec }], apply, j)
         .await
     }
-    GatewayCmd::Add {
-      name,
-      server,
-      kind,
-      account,
-      default,
-      http_port,
-      https_port,
-      email,
-      image,
-      tls,
-      acme_challenge,
-      tunnel_protocol,
-      tunnel_origin,
-      unset_tunnel_origin,
-      http3,
-      memory_mb,
-      cpu_milli,
-      pids,
-      unset_limits,
-      no_default,
-      unset_account,
-      unset_email,
-      unset_image,
-      unset_http_port,
-      unset_https_port,
-      apply,
-    } => {
+    GatewayCmd::Add(args) => {
+      let GatewayAddArgs {
+        name,
+        server,
+        kind,
+        account,
+        default,
+        http_port,
+        https_port,
+        email,
+        image,
+        tls,
+        acme_challenge,
+        tunnel_protocol,
+        tunnel_origin,
+        unset_tunnel_origin,
+        http3,
+        memory_mb,
+        cpu_milli,
+        pids,
+        unset_limits,
+        no_default,
+        unset_account,
+        unset_email,
+        unset_image,
+        unset_http_port,
+        unset_https_port,
+        apply,
+      } = *args;
       let gateways: Vec<GatewayView> = c.get("/api/gateways").await?;
       let old = gateways.iter().find(|g| g.name == name);
       if let Some(old) = old
@@ -9217,11 +9218,14 @@ fn gateway_runtime_options_parse() {
     "64",
   ])
   .unwrap();
-  assert!(
-    matches!(add.command, crate::Command::Gateway(GatewayCmd::Add {
-    http3: Some(ref mode), memory_mb: Some(96), cpu_milli: Some(250), pids: Some(64), ..
-  }) if mode == "off")
-  );
+  let crate::Command::Gateway(GatewayCmd::Add(args)) = add.command
+  else {
+    panic!("expected gateway add");
+  };
+  assert_eq!(args.http3.as_deref(), Some("off"));
+  assert_eq!(args.memory_mb, Some(96));
+  assert_eq!(args.cpu_milli, Some(250));
+  assert_eq!(args.pids, Some(64));
   let update = crate::Cli::try_parse_from([
     "wharf", "gateway", "update", "edge", "--tag", "2.11",
   ])

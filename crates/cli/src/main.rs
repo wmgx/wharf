@@ -2217,74 +2217,7 @@ pub enum GatewayCmd {
   ))]
   Logs(access_logs::GatewayArgs),
   /// 在某台服务器上新建网关。修改已有网关时只改给出的参数。
-  Add {
-    name: String,
-    /// 新建时必填。
-    #[arg(long)]
-    server: Option<String>,
-    /// caddy（默认）：服务器要有公网 IP 和 80/443；cloudflare_tunnel：走 Cloudflare 隧道，不用开端口。
-    #[arg(long, value_parser = ["caddy", "cloudflare_tunnel"])]
-    kind: Option<String>,
-    /// cloudflare_tunnel：在哪个厂商账号下建隧道，只有一个账号时可以不填。
-    #[arg(long)]
-    account: Option<String>,
-    /// 设为默认入口，原来的默认入口在同一个计划里取消。
-    #[arg(long)]
-    default: bool,
-    #[arg(long)]
-    http_port: Option<u16>,
-    #[arg(long)]
-    https_port: Option<u16>,
-    #[arg(long)]
-    email: Option<String>,
-    /// 镜像：caddy 默认 Wharf 自建的 wharf-caddy，cloudflare_tunnel 默认 cloudflare/cloudflared。
-    #[arg(long)]
-    image: Option<String>,
-    /// 证书方式：auto（默认，公网签证书）、internal（自签）、off（只走 HTTP，内网用）。
-    #[arg(long, value_parser = ["auto", "internal", "off"])]
-    tls: Option<String>,
-    /// ACME 验证方式：http（默认 HTTP-01）或 dns（强制 DNS-01）。
-    #[arg(long, value_parser = ["http", "dns"])]
-    acme_challenge: Option<String>,
-    /// Cloudflare 隧道连接器协议，默认 auto。
-    #[arg(long, value_parser = ["auto", "http2", "quic"])]
-    tunnel_protocol: Option<String>,
-    /// Cloudflare 隧道回源参数（JSON），例如 '{"https":true,"connect_timeout_secs":10}'。
-    #[arg(long, conflicts_with = "unset_tunnel_origin", value_parser = parse_tunnel_origin)]
-    tunnel_origin: Option<wharf_api_types::spec::TunnelOriginSpec>,
-    /// 清除本级回源参数。
-    #[arg(long)]
-    unset_tunnel_origin: bool,
-    /// Caddy HTTP/3 开关，默认 on。
-    #[arg(long, value_parser = ["on", "off"])]
-    http3: Option<String>,
-    /// 网关和其反向隧道容器的内存上限（MB），0 清除这一项。
-    #[arg(long)]
-    memory_mb: Option<u32>,
-    /// CPU 上限（千分之一核），0 清除这一项。
-    #[arg(long)]
-    cpu_milli: Option<u32>,
-    /// PID 上限，0 清除这一项。
-    #[arg(long)]
-    pids: Option<u32>,
-    /// 清除资源上限。
-    #[arg(long, conflicts_with_all = ["memory_mb", "cpu_milli", "pids"])]
-    unset_limits: bool,
-    #[arg(long, conflicts_with = "default")]
-    no_default: bool,
-    #[arg(long, conflicts_with = "email")]
-    unset_email: bool,
-    #[arg(long, conflicts_with = "image")]
-    unset_image: bool,
-    #[arg(long, conflicts_with = "account")]
-    unset_account: bool,
-    #[arg(long, conflicts_with = "http_port")]
-    unset_http_port: bool,
-    #[arg(long, conflicts_with = "https_port")]
-    unset_https_port: bool,
-    #[command(flatten)]
-    apply: ApplyFlags,
-  },
+  Add(Box<GatewayAddArgs>),
   /// 错误页：网关连不上服务时（502、503、504）显示的页面。
   /// 例：`wharf gateway error-page edge --file 502.html --apply`；`--default` 换回内置页。
   ErrorPage {
@@ -2368,6 +2301,77 @@ pub enum GatewayCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+}
+
+#[derive(Args)]
+#[group(id = "Add")]
+pub struct GatewayAddArgs {
+  name: String,
+  /// 新建时必填。
+  #[arg(long)]
+  server: Option<String>,
+  /// caddy（默认）：服务器要有公网 IP 和 80/443；cloudflare_tunnel：走 Cloudflare 隧道，不用开端口。
+  #[arg(long, value_parser = ["caddy", "cloudflare_tunnel"])]
+  kind: Option<String>,
+  /// cloudflare_tunnel：在哪个厂商账号下建隧道，只有一个账号时可以不填。
+  #[arg(long)]
+  account: Option<String>,
+  /// 设为默认入口，原来的默认入口在同一个计划里取消。
+  #[arg(long)]
+  default: bool,
+  #[arg(long)]
+  http_port: Option<u16>,
+  #[arg(long)]
+  https_port: Option<u16>,
+  #[arg(long)]
+  email: Option<String>,
+  /// 镜像：caddy 默认 Wharf 自建的 wharf-caddy，cloudflare_tunnel 默认 cloudflare/cloudflared。
+  #[arg(long)]
+  image: Option<String>,
+  /// 证书方式：auto（默认，公网签证书）、internal（自签）、off（只走 HTTP，内网用）。
+  #[arg(long, value_parser = ["auto", "internal", "off"])]
+  tls: Option<String>,
+  /// ACME 验证方式：http（默认 HTTP-01）或 dns（强制 DNS-01）。
+  #[arg(long, value_parser = ["http", "dns"])]
+  acme_challenge: Option<String>,
+  /// Cloudflare 隧道连接器协议，默认 auto。
+  #[arg(long, value_parser = ["auto", "http2", "quic"])]
+  tunnel_protocol: Option<String>,
+  /// Cloudflare 隧道回源参数（JSON），例如 '{"https":true,"connect_timeout_secs":10}'。
+  #[arg(long, conflicts_with = "unset_tunnel_origin", value_parser = parse_tunnel_origin)]
+  tunnel_origin: Option<wharf_api_types::spec::TunnelOriginSpec>,
+  /// 清除本级回源参数。
+  #[arg(long)]
+  unset_tunnel_origin: bool,
+  /// Caddy HTTP/3 开关，默认 on。
+  #[arg(long, value_parser = ["on", "off"])]
+  http3: Option<String>,
+  /// 网关和其反向隧道容器的内存上限（MB），0 清除这一项。
+  #[arg(long)]
+  memory_mb: Option<u32>,
+  /// CPU 上限（千分之一核），0 清除这一项。
+  #[arg(long)]
+  cpu_milli: Option<u32>,
+  /// PID 上限，0 清除这一项。
+  #[arg(long)]
+  pids: Option<u32>,
+  /// 清除资源上限。
+  #[arg(long, conflicts_with_all = ["memory_mb", "cpu_milli", "pids"])]
+  unset_limits: bool,
+  #[arg(long, conflicts_with = "default")]
+  no_default: bool,
+  #[arg(long, conflicts_with = "email")]
+  unset_email: bool,
+  #[arg(long, conflicts_with = "image")]
+  unset_image: bool,
+  #[arg(long, conflicts_with = "account")]
+  unset_account: bool,
+  #[arg(long, conflicts_with = "http_port")]
+  unset_http_port: bool,
+  #[arg(long, conflicts_with = "https_port")]
+  unset_https_port: bool,
+  #[command(flatten)]
+  apply: ApplyFlags,
 }
 
 #[derive(Subcommand)]
