@@ -148,6 +148,13 @@ pub fn allowed(world: &World, gateway: &str) -> Vec<String> {
       names.push(host.clone());
     }
   }
+  if force_dns && !gw_byo {
+    for (host, entry) in world.layer4_tls_hosts() {
+      if entry == gateway && !names.iter().any(|n| n == host) {
+        names.push(host.to_string());
+      }
+    }
+  }
   names
 }
 

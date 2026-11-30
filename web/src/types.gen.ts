@@ -1628,6 +1628,15 @@ export interface FoundContainer {
   volumes?: string[];
 }
 
+export interface FrpcSpec {
+  compression?: boolean;
+  fast_heartbeat?: boolean;
+  /**
+   * 为已有 frp 服务附加的 UDP 端口名，按服务分组。
+   */
+  udp_ports?: Record<string, string[]>;
+}
+
 export interface GateKeyRequest {
   /**
    * 允许的来源 IP/CIDR，空表示不限来源。
@@ -1789,6 +1798,10 @@ export interface GatewaySpec {
    * 由 Wharf 管理的额外 Caddy 文件。
    */
   extra_d?: Record<string, string>;
+  /**
+   * 反向隧道的客户端附加配置，只作用于已使用反向隧道的项目。
+   */
+  frpc?: FrpcSpec | null;
   /**
    * caddy：重载时等待正在处理的请求（秒），默认 10。
    */
@@ -2187,7 +2200,15 @@ export interface Layer4Forward {
   allow_ips?: string[];
   listen: number;
   port?: string | null;
+  /**
+   * 向 TCP 后端发送的 PROXY Protocol 版本。
+   */
+  proxy_protocol?: ProxyProtocol | null;
   service?: string | null;
+  /**
+   * 在入口终结 TLS，要求客户端使用这个 SNI。
+   */
+  tls_host?: string | null;
   udp?: boolean;
   upstream?: string | null;
 }
@@ -3042,6 +3063,8 @@ export interface ProtectionPlan {
   note?: string | null;
   protection: Protection;
 }
+
+export type ProxyProtocol = "v1" | "v2";
 
 /**
  * `from` 所在机器能不能连到 `to` 的内网地址。

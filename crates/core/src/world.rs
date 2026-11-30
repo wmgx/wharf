@@ -917,6 +917,9 @@ impl World {
             }
           }
           for f in &mut spec.layer4 {
+            if let Some(host) = &mut f.tls_host {
+              *host = normalize_route_hostname(host)?;
+            }
             if !f.allow_ips.is_empty() {
               let mut normalized = BTreeSet::new();
               for raw in &f.allow_ips {
@@ -1193,11 +1196,32 @@ impl World {
       .map(|(n, a)| (n.as_str(), a))
   }
 
+  pub fn layer4_tls_hosts(
+    &self,
+  ) -> impl Iterator<Item = (&str, &str)> {
+    self.gateways.iter().flat_map(|(name, gateway)| {
+      gateway.spec.layer4.iter().filter_map(move |forward| {
+        forward
+          .tls_host
+          .as_deref()
+          .map(|host| (host, name.as_str()))
+      })
+    })
+  }
+
   /// Wharf 写的 DNS 记录归谁：路由用路由 id，边缘域名用 `edge:<域名>`。
   pub fn dns_owner(&self, host: &str) -> Option<String> {
     match self.routes.get(host) {
       Some(r) => Some(r.id.clone()),
-      None => self.edge_domain(host).map(|_| edge_owner(host)),
+      None => self
+        .edge_domain(host)
+        .map(|_| edge_owner(host))
+        .or_else(|| {
+          self
+            .layer4_tls_hosts()
+            .any(|(name, _)| name == host)
+            .then(|| format!("l4:{host}"))
+        }),
     }
   }
 
@@ -1744,6 +1768,7 @@ impl World {
       )));
     }
     let mut forwards = BTreeSet::new();
+    let mut tls_hosts = BTreeMap::new();
     let mut caddy_ports: BTreeMap<(&str, bool, u16), &str> =
       BTreeMap::new();
     for (name, gateway) in &self.gateways {
@@ -1759,6 +1784,33 @@ impl World {
       crate::entry_protection::validate_gateway(name, &gateway.spec)?;
       if !self.servers.contains_key(&gateway.spec.server) {
         return Err(server_not_found(&gateway.spec.server));
+      }
+      if let Some(frpc) = &gateway.spec.frpc {
+        if crate::link::link_gateway(self, &gateway.spec.server)
+          .map(|(carrier, _)| carrier)
+          != Some(name.as_str())
+        {
+          return Err(ApiError::invalid(format!(
+            "网关 {name} 没有承载 frp，不能配置 frpc"
+          )));
+        }
+        for (service, ports) in &frpc.udp_ports {
+          let row = self.services.get(service).ok_or_else(|| {
+            ApiError::invalid(format!("frpc 服务 {service} 不存在"))
+          })?;
+          for port in ports {
+            if !row
+              .spec
+              .ports
+              .iter()
+              .any(|p| p.name == *port && p.udp)
+            {
+              return Err(ApiError::invalid(format!(
+                "frpc 服务 {service} 的端口 {port} 不是已配置的 UDP 端口"
+              )));
+            }
+          }
+        }
       }
       if let Some(tp) = &gateway.spec.trusted_proxies {
         validate_gateway_proxies(
@@ -1939,6 +1991,45 @@ impl World {
       }
       for f in &gateway.spec.layer4 {
         let listen = f.listen;
+        if f.udp
+          && (f.proxy_protocol.is_some() || f.tls_host.is_some())
+        {
+          return Err(ApiError::invalid(format!(
+            "入口 {name} 的四层转发 {listen}：TLS 和 PROXY Protocol 只支持 TCP"
+          )));
+        }
+        if let Some(host) = f.tls_host.as_deref() {
+          validate_route_hostname(host, host)?;
+          if is_wildcard_hostname(host)
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || gateway.spec.tls == GatewayTls::Off
+            || gateway.spec.tls_cert.is_some()
+          {
+            return Err(ApiError::invalid(format!(
+              "入口 {name} 的四层转发 {listen}：需要具体的 TLS 域名和网关自动证书"
+            )));
+          }
+          if self.routes.keys().any(|route| {
+            route == host
+              || route.strip_prefix("*.").is_some_and(|suffix| {
+                host
+                  .split_once('.')
+                  .is_some_and(|(_, domain)| domain == suffix)
+              })
+          }) || self.edge_domain(host).is_some()
+            || self
+              .dns_records
+              .values()
+              .any(|record| record.spec.hostname == host)
+            || tls_hosts
+              .insert(host, name)
+              .is_some_and(|other| other != name)
+          {
+            return Err(ApiError::invalid(format!(
+              "四层 TLS 域名 {host} 已被其他入口或 DNS 配置使用"
+            )));
+          }
+        }
         match (&f.service, &f.upstream) {
           (Some(svc), None) => {
             let service = self.services.get(svc).ok_or_else(|| ApiError::invalid(format!("入口 {name} 的四层转发 {listen} 指向的服务 {svc} 不存在")).suggest("wharf service list"))?;
@@ -5426,6 +5517,7 @@ services:
         snippets: Default::default(),
         extra_d: Default::default(),
         scanner: None,
+        frpc: None,
         tunnel_protocol: Default::default(),
         tunnel_origin: None,
       },
@@ -5489,6 +5581,7 @@ services:
       snippets: Default::default(),
       extra_d: Default::default(),
       scanner: None,
+      frpc: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };

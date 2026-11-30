@@ -3314,6 +3314,21 @@ async fn run_step_with_dns(
           format!("域名 {hostname} 已经没有路由或边缘应用使用"),
         )
       })?;
+      if owner_id.starts_with("l4:")
+        && crate::planner::desired_record_at(
+          &snap, world, &net, hostname, None,
+        )?
+        .content
+          != spec.content
+      {
+        return Err(
+          ApiError::new(
+            ErrorCode::PlanStale,
+            format!("四层 TLS 域名 {hostname} 的目标 IP 已变化"),
+          )
+          .suggest("wharf plan"),
+        );
+      }
       let spec = resolve_dns_tunnel(&snap, spec)?;
       let account_row = find_account(&snap, account)?;
       let provider = snapshot::dns_provider(account_row)?;

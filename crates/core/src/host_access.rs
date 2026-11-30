@@ -314,6 +314,9 @@ fn item_reasons(
       {
         reasons.push("修改网关镜像（网关以 host 网络运行）".into());
       }
+      if frpc_udp_changed(old.map(|g| &g.spec), &gateway.spec) {
+        reasons.push("为现有反向隧道新增回环 UDP 入口".into());
+      }
       for f in &gateway.spec.layer4 {
         if let Some(up) = &f.upstream
           && is_host_local_upstream(up)
@@ -487,6 +490,16 @@ pub fn mark_plan(
   let mut addresses = BTreeSet::new();
   let mut requirements = Vec::new();
   for item in items {
+    if item.layer == Layer::Config
+      && let Some(name) = item.address.strip_prefix("gateway/")
+      && let Some(gateway) = desired.gateways.get(name)
+      && frpc_udp_changed(
+        current.gateways.get(name).map(|g| &g.spec),
+        &gateway.spec,
+      )
+    {
+      item.impacts.push(Impact::Privilege);
+    }
     if item.layer == Layer::Config
       && let Some(name) = item.address.strip_prefix("gateway/")
     {
@@ -667,6 +680,22 @@ pub fn validate_adopt(
     }
   }
   Ok(())
+}
+
+fn frpc_udp_changed(
+  before: Option<&GatewaySpec>,
+  after: &GatewaySpec,
+) -> bool {
+  after.frpc.as_ref().is_some_and(|opts| {
+    !opts.udp_ports.is_empty()
+      && before.is_none_or(|old| {
+        old.server != after.server
+          || old
+            .frpc
+            .as_ref()
+            .is_none_or(|old| old.udp_ports != opts.udp_ports)
+      })
+  })
 }
 
 fn layer4_changed(

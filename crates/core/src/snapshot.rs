@@ -1608,6 +1608,8 @@ fn gateway_render_inner(
         };
         forwards.push(render::Layer4Render {
           udp: f.udp,
+          proxy_protocol: f.proxy_protocol,
+          tls_host: f.tls_host.clone(),
           listen: f.listen,
           upstream,
           allow_ips_configured,
@@ -1627,6 +1629,32 @@ fn gateway_render_inner(
           wildcard: true,
           dns: (gateway.spec.tls == GatewayTls::Auto)
             .then(|| zone.clone()),
+          ..Default::default()
+        });
+      }
+      for host in forwards
+        .iter()
+        .filter_map(|forward| forward.tls_host.as_deref())
+      {
+        if caddy_sites.iter().any(|site| {
+          site.hostname == host
+            || site.hostname.strip_prefix("*.").is_some_and(
+              |suffix| {
+                host
+                  .split_once('.')
+                  .is_some_and(|(_, zone)| suffix == zone)
+              },
+            )
+        }) {
+          continue;
+        }
+        caddy_sites.push(render::Site {
+          hostname: host.to_string(),
+          wildcard: true,
+          dns: (gateway.spec.tls == GatewayTls::Auto
+            && gateway.spec.acme_challenge
+              == wharf_api_types::spec::AcmeChallenge::Dns)
+            .then(|| host.to_string()),
           ..Default::default()
         });
       }

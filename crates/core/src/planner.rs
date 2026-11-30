@@ -5445,6 +5445,26 @@ pub(crate) fn desired_record_at(
   hostname: &str,
   target: Option<&str>,
 ) -> Result<DnsSpec, ApiError> {
+  if let Some((_, gateway)) = desired
+    .layer4_tls_hosts()
+    .find(|(host, _)| *host == hostname)
+  {
+    let server = &desired.gateways[gateway].spec.server;
+    let ip: std::net::IpAddr = net.public_ip.get(server).and_then(|ip| ip.parse().ok()).ok_or_else(|| {
+      ApiError::invalid(format!("网关 {gateway} 没有公网 IP，无法配置四层 TLS 域名 {hostname} 的 DNS"))
+    })?;
+    return Ok(DnsSpec {
+      record_type: if ip.is_ipv4() {
+        "A".into()
+      } else {
+        "AAAA".into()
+      },
+      content: ip.to_string(),
+      proxied: false,
+      ttl: 1,
+      tunnel: None,
+    });
+  }
   let route = &desired.routes[hostname];
   let gateway = target
     .or_else(|| desired.live_gateway(hostname, &route.spec))
@@ -5629,6 +5649,15 @@ fn affected_hosts(
       out.extend(app.spec.domains.iter().cloned());
     }
   }
+  let prior: BTreeMap<_, _> = current.layer4_tls_hosts().collect();
+  for (host, gateway) in desired.layer4_tls_hosts() {
+    if prior.get(host) != Some(&gateway)
+      || desired_record(snap, current, before_net, host).ok()
+        != desired_record(snap, desired, net, host).ok()
+    {
+      out.insert(host.to_string());
+    }
+  }
   out
 }
 
@@ -5730,11 +5759,16 @@ async fn dns_items(
       a.spec.domains.iter().map(|d| crate::world::edge_owner(d))
     })
     .collect();
+  let layer4_ids: BTreeMap<String, String> = desired
+    .layer4_tls_hosts()
+    .map(|(host, _)| (host.to_string(), format!("l4:{host}")))
+    .collect();
   let live_ids: BTreeSet<&str> = desired
     .routes
     .values()
     .map(|r| r.id.as_str())
     .chain(edge_ids.iter().map(String::as_str))
+    .chain(layer4_ids.values().map(String::as_str))
     .collect();
   let mut deleting_owned: DnsRemovals<'_> = snap
     .owned
@@ -5830,6 +5864,14 @@ async fn dns_items(
     })
     .map(|(host, r)| (host.clone(), r.id.clone(), None))
     .collect();
+  if target_gateway.is_none() {
+    targets.extend(
+      layer4_ids
+        .into_iter()
+        .filter(|(host, _)| in_scope(host))
+        .map(|(host, owner)| (host, owner, None)),
+    );
+  }
   for (name, app) in &desired.edge_apps {
     if app.spec.kind != EdgeKind::Pages {
       continue;
@@ -5886,7 +5928,7 @@ async fn dns_items(
         .validate(host, &want)
         .map_err(snapshot::provider_error)?;
     }
-    let records = match fetched.remove(host) {
+    let mut records = match fetched.remove(host) {
       Some(records) => records?,
       None => {
         snapshot::with_timeout(
@@ -5896,6 +5938,14 @@ async fn dns_items(
         .await?
       }
     };
+    if owner_id.starts_with("l4:") {
+      records.retain(|record| {
+        matches!(
+          record.canonical["type"].as_str(),
+          Some("A" | "AAAA" | "CNAME")
+        )
+      });
+    }
     let (mut ours, foreign, handover) = classify_dns_records(
       &records,
       &account.name,
@@ -8018,6 +8068,60 @@ mod tests {
     snap.world = desired.clone();
     assert!(snap.pending.dns_cutovers.contains(host));
     assert_cleanup(&plan(&snap));
+  }
+
+  #[test]
+  fn layer4_tls_names_are_scoped_and_use_gateway_ip_family() {
+    let before = world();
+    let mut desired = before.clone();
+    let host = "stream.example.test";
+    let mut gateway = gateway_fixture("caddy", "s1");
+    gateway.spec.layer4 = serde_json::from_value(json!([{
+      "listen":9443,"upstream":"127.0.0.1:20000","tls_host":host
+    }]))
+    .unwrap();
+    desired.gateways.insert("edge".into(), gateway);
+    desired.validate().unwrap();
+    let snap = Snapshot::default();
+    let mut net = Net::default();
+    net.public_ip.insert("s1".into(), "203.0.113.7".into());
+    assert!(
+      affected_hosts(&snap, &before, &net, &desired, &net)
+        .contains(host)
+    );
+    assert_eq!(
+      desired.dns_owner(host).as_deref(),
+      Some("l4:stream.example.test")
+    );
+    assert_eq!(
+      desired_record(&snap, &desired, &net, host)
+        .unwrap()
+        .record_type,
+      "A"
+    );
+    net.public_ip.insert("s1".into(), "2001:db8::7".into());
+    assert_eq!(
+      desired_record(&snap, &desired, &net, host)
+        .unwrap()
+        .record_type,
+      "AAAA"
+    );
+    let rendered =
+      snapshot::gateway_render(&desired, &net, "edge").unwrap();
+    assert!(
+      rendered
+        .config
+        .contains("stream.example.test {\n\tabort\n}")
+    );
+    desired.gateways.get_mut("edge").unwrap().spec.layer4[0].udp =
+      true;
+    assert!(
+      desired
+        .validate()
+        .unwrap_err()
+        .message
+        .contains("只支持 TCP")
+    );
   }
 
   #[test]

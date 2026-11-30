@@ -2301,6 +2301,14 @@ pub enum GatewayCmd {
     /// 清空该四层转发的来源 IP 白名单。
     #[arg(long, requires = "listen", conflicts_with = "rm")]
     clear_allow_ips: bool,
+    /// 向 TCP 后端发送 PROXY Protocol。
+    #[arg(long, requires = "listen", conflicts_with_all = ["rm", "udp"], value_parser = ["v1", "v2", "off"])]
+    proxy_protocol: Option<String>,
+    /// 按指定 SNI 终结 TLS。
+    #[arg(long, requires = "listen", conflicts_with_all = ["rm", "udp", "clear_tls_host"])]
+    tls_host: Option<String>,
+    #[arg(long, requires = "listen", conflicts_with_all = ["rm", "udp"])]
+    clear_tls_host: bool,
     #[arg(long, requires = "listen", visible_alias = "off", conflicts_with_all = ["service", "upstream", "port"])]
     rm: bool,
     #[command(flatten)]

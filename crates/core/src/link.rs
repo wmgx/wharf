@@ -279,6 +279,7 @@ pub struct Tunnel {
   pub port: String,
   pub local_port: u16,
   pub remote_port: u16,
+  pub udp: bool,
 }
 
 /// 全部要走隧道的端口。隧道端口按名字散列取，增删别的隧道时基本不变。
@@ -325,7 +326,68 @@ pub fn tunnels(
       port,
       local_port,
       remote_port,
+      udp: false,
     });
+  }
+  let active: BTreeSet<_> = out
+    .iter()
+    .map(|t| (t.gateway_server.clone(), t.service.clone()))
+    .collect();
+  for (gateway_server, service) in active {
+    let Some((_, spec)) = link_gateway(world, &gateway_server) else {
+      continue;
+    };
+    let Some(ports) = spec
+      .frpc
+      .as_ref()
+      .and_then(|frpc| frpc.udp_ports.get(&service))
+    else {
+      continue;
+    };
+    let row = &world.services[&service];
+    let ports = ports.iter().collect::<BTreeSet<_>>();
+    let taken = used.entry(gateway_server.clone()).or_default();
+    taken.extend(
+      world
+        .gateways
+        .values()
+        .filter(|g| g.spec.server == gateway_server)
+        .flat_map(|g| {
+          g.spec.layer4.iter().map(|f| f.listen).chain(
+            crate::world::gateway_ports(&g.spec)
+              .into_iter()
+              .map(|(port, _)| port),
+          )
+        }),
+    );
+    for port in ports {
+      let Some(&local_port) = row.host_ports.get(port) else {
+        return Err(ApiError::invalid(format!(
+          "frpc 服务 {service} 的 UDP 端口 {port} 没有分配"
+        )));
+      };
+      if service_port_bind(row, port) == PortBind::LoopbackV6Only {
+        return Err(ApiError::invalid(format!(
+          "frpc 服务 {service} 的 UDP 端口 {port} 必须能通过 IPv4 回环访问"
+        )));
+      }
+      let remote_port =
+        pick_port(&format!("udp/{service}/{port}"), taken)
+          .ok_or_else(|| {
+            ApiError::invalid(format!(
+              "服务器 {gateway_server} 上的隧道端口用完了"
+            ))
+          })?;
+      out.push(Tunnel {
+        gateway_server: gateway_server.clone(),
+        service_server: row.spec.server.clone(),
+        service: service.clone(),
+        port: port.clone(),
+        local_port,
+        remote_port,
+        udp: true,
+      });
+    }
   }
   Ok(out)
 }
@@ -415,7 +477,8 @@ pub fn tunnel_upstream(
   tunnels(world, net)?
     .into_iter()
     .find(|t| {
-      t.gateway_server == gateway_server
+      !t.udp
+        && t.gateway_server == gateway_server
         && t.service == service
         && t.port == port
     })
@@ -528,28 +591,37 @@ pub fn projects_for_servers(
     let (gateway, spec) = carrier(gateway_server)?;
     let port = spec.https_port.unwrap_or(443);
     let project = client_project(gateway_server);
-    let proxies: Vec<(String, u16, u16)> = list
+    let proxies: Vec<render::FrpcProxy> = list
       .iter()
       .map(|t| {
         (
           format!("{}.{}", t.service, t.port),
           t.local_port,
           t.remote_port,
+          t.udp,
         )
       })
       .collect();
     let compose = render::frpc_compose(
       &project,
-      &addr,
-      port,
+      (&addr, port),
       &proxies,
-      token(gateway),
-      ca,
+      (token(gateway), ca),
+      spec.frpc.as_ref(),
       spec.limits.as_ref(),
     );
     let names: Vec<String> = list
       .iter()
-      .map(|t| format!("{}:{}", t.service, t.port))
+      .map(|t| {
+        if t.udp {
+          format!(
+            "{}:{}（UDP 127.0.0.1:{}）",
+            t.service, t.port, t.remote_port
+          )
+        } else {
+          format!("{}:{}", t.service, t.port)
+        }
+      })
       .collect();
     let mut rendered = LinkProject {
       gateway: gateway.to_string(),
@@ -579,8 +651,8 @@ pub fn projects_for_servers(
         (&addr, port),
         admin_port,
         &proxies,
-        token(gateway),
-        ca,
+        (token(gateway), ca),
+        spec.frpc.as_ref(),
         spec.limits.as_ref(),
       );
       rendered.hash = render::hash(&reload.compose);
@@ -1038,6 +1110,32 @@ mod tests {
       net.reach.insert(("edge1".into(), "home1".into()), ok);
     }
     net
+  }
+
+  #[test]
+  fn udp_uses_only_existing_frp_projects() {
+    let mut w = world();
+    w.routes.get_mut("app.example.com").unwrap().spec.port =
+      Some("http".into());
+    w.services.get_mut("app").unwrap().spec.ports.push(
+      serde_json::from_value(
+        json!({"name":"dns","container":53,"udp":true}),
+      )
+      .unwrap(),
+    );
+    w.allocate_ports().unwrap();
+    let unreachable = net(Some(false));
+    let before = tunnels(&w, &unreachable).unwrap();
+    w.gateways.get_mut("edge").unwrap().spec.frpc = Some(
+      serde_json::from_value(json!({"udp_ports":{"app":["dns"]}}))
+        .unwrap(),
+    );
+    let enhanced = tunnels(&w, &unreachable).unwrap();
+    assert_eq!(enhanced[0], before[0]);
+    assert_eq!(enhanced.len(), 2);
+    assert!(enhanced[1].udp);
+    assert_eq!(enhanced[1].port, "dns");
+    assert!(tunnels(&w, &net(Some(true))).unwrap().is_empty());
   }
 
   #[test]

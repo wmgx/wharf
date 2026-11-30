@@ -35,7 +35,9 @@ mod gate;
 mod route_rules;
 pub(crate) use route_rules::path_specificity_key;
 
-pub use frp::{FrpcRender, frpc_compose, frpc_render, frps_compose};
+pub use frp::{
+  FrpcProxy, FrpcRender, frpc_compose, frpc_render, frps_compose,
+};
 
 /// 网关默认镜像：官方 Caddy 加 layer4、限速、Cloudflare DNS 插件（deploy/caddy/Dockerfile）。
 /// 标签只在 Caddy 或插件版本变化时改，改了会重建所有没指定镜像的 caddy 网关。
@@ -2403,6 +2405,8 @@ pub struct Layer4Render {
   pub allow_ips_configured: bool,
   pub allow_ips: Vec<String>,
   pub banned_ips: Vec<String>,
+  pub proxy_protocol: Option<wharf_api_types::spec::ProxyProtocol>,
+  pub tls_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2692,13 +2696,6 @@ pub fn caddyfile_with_layer4(
     forwards.sort_by_key(|f| (f.udp, f.listen));
     for f in forwards {
       let protocol = if f.udp { "udp/" } else { "" };
-      if !f.allow_ips_configured && f.banned_ips.is_empty() {
-        out.push_str(&format!(
-          "\t\t{protocol}:{} {{\n\t\t\troute {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n\t\t}}\n",
-          f.listen, f.upstream
-        ));
-        continue;
-      }
       out.push_str(&format!("\t\t{protocol}:{} {{\n", f.listen));
       if !f.banned_ips.is_empty() {
         out.push_str(&format!(
@@ -2706,21 +2703,42 @@ pub fn caddyfile_with_layer4(
           f.banned_ips.join(" ")
         ));
       }
-      if f.allow_ips_configured {
-        if f.allow_ips.is_empty() {
-          out.push_str("\t\t\troute {\n\t\t\t\tclose\n\t\t\t}\n");
+      let gated = f.allow_ips_configured || f.tls_host.is_some();
+      if !f.allow_ips_configured || !f.allow_ips.is_empty() {
+        if f.tls_host.is_none() && f.allow_ips_configured {
+          out.push_str(&format!("\t\t\t@wharf_allow remote_ip {}\n\t\t\troute @wharf_allow {{\n", f.allow_ips.join(" ")));
+        } else if gated {
+          out.push_str("\t\t\t@wharf_allow {\n");
+          if f.allow_ips_configured {
+            out.push_str(&format!(
+              "\t\t\t\tremote_ip {}\n",
+              f.allow_ips.join(" ")
+            ));
+          }
+          if let Some(host) = &f.tls_host {
+            out.push_str(&format!("\t\t\t\ttls sni {host}\n"));
+          }
+          out.push_str("\t\t\t}\n\t\t\troute @wharf_allow {\n");
         } else {
-          out.push_str(&format!(
-            "\t\t\t@wharf_allow remote_ip {}\n\t\t\troute @wharf_allow {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n\t\t\troute {{\n\t\t\t\tclose\n\t\t\t}}\n",
-            f.allow_ips.join(" "),
-            f.upstream
-          ));
+          out.push_str("\t\t\troute {\n");
         }
-      } else {
+        if f.tls_host.is_some() {
+          out.push_str("\t\t\t\ttls\n");
+        }
         out.push_str(&format!(
-          "\t\t\troute {{\n\t\t\t\tproxy {protocol}{}\n\t\t\t}}\n",
+          "\t\t\t\tproxy {protocol}{}",
           f.upstream
         ));
+        if let Some(version) = f.proxy_protocol {
+          out.push_str(&format!(
+            " {{\n\t\t\t\t\tproxy_protocol {}\n\t\t\t\t}}",
+            version.as_str()
+          ));
+        }
+        out.push_str("\n\t\t\t}\n");
+      }
+      if gated {
+        out.push_str("\t\t\troute {\n\t\t\t\tclose\n\t\t\t}\n");
       }
       out.push_str("\t\t}\n");
     }
@@ -2981,11 +2999,10 @@ mod tests {
         "frpc",
         frpc_compose(
           "wharf-link-s1",
-          "203.0.113.1",
-          443,
+          ("203.0.113.1", 443),
           &[],
-          "fixture-token",
-          "fixture-ca",
+          ("fixture-token", "fixture-ca"),
+          None,
           limits,
         ),
       ),
@@ -2996,8 +3013,8 @@ mod tests {
           ("203.0.113.1", 443),
           47401,
           &[],
-          "fixture-token",
-          "fixture-ca",
+          ("fixture-token", "fixture-ca"),
+          None,
           limits,
         )
         .compose,
@@ -4433,6 +4450,7 @@ mod tests {
       snippets: Default::default(),
       extra_d: Default::default(),
       scanner: None,
+      frpc: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
@@ -4688,6 +4706,7 @@ mod tests {
       snippets: Default::default(),
       extra_d: Default::default(),
       scanner: None,
+      frpc: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
@@ -4738,6 +4757,7 @@ mod tests {
       snippets: Default::default(),
       extra_d: Default::default(),
       scanner: None,
+      frpc: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
