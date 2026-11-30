@@ -245,9 +245,10 @@ if [[ $scenario == upgrade-rollback ]]; then
   wait_for 120 helper_exited || fail "接班容器未在超时内完成回滚退出"
   [[ $(inner "$s1" inspect -f '{{.State.ExitCode}}' wharf-agent-upgrade) != 0 ]] ||
     fail "新镜像 start 失败时接班容器意外返回 0"
-  inner "$s1" logs wharf-agent-upgrade 2>&1 | grep -q '恢复旧容器' || {
-    inner "$s1" logs wharf-agent-upgrade 2>&1 | redact_diagnostics || true
-    fail "接班容器日志未记录恢复旧容器"
+  helper_logs=$(inner "$s1" logs wharf-agent-upgrade 2>&1 || true)
+  grep -q '已恢复旧容器' <<< "$helper_logs" || {
+    redact_diagnostics <<< "$helper_logs" || true
+    fail "接班容器日志未记录已恢复旧容器"
   }
   wait_for 60 http -f "$source_url/healthz" >/dev/null 2>&1 ||
     fail "回滚后控制面健康检查未恢复"

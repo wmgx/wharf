@@ -877,25 +877,63 @@ async fn inspect_state(
   })
 }
 
-async fn container_id_of(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContainerIdentityState {
+  id: String,
+  running: bool,
+  status: String,
+}
+
+/// 原子查询容器名当前对应的 ID、Running 与 Status；区分“明确不存在”与“查询出错”。
+async fn inspect_identity_state(
   docker: &Docker,
   ctx: &Ctx,
   target: &str,
   timeout: Duration,
-) -> Option<String> {
-  let out = docker_run(
+) -> Result<Option<ContainerIdentityState>, String> {
+  match docker_run(
     docker,
     ctx,
-    &["inspect", "-f", "{{.Id}}", target],
+    &[
+      "inspect",
+      "-f",
+      "{{.Id}}|{{.State.Running}}|{{.State.Status}}",
+      target,
+    ],
     timeout,
   )
   .await
-  .ok()?;
-  if !out.success {
-    return None;
+  {
+    Ok(out) if out.success => {
+      let mut parts = out.stdout.trim().splitn(3, '|');
+      let id = parts.next().unwrap_or_default().trim();
+      let running = parts.next().unwrap_or_default().trim();
+      let status = parts.next().unwrap_or_default().trim();
+      if id.is_empty() || status.is_empty() {
+        return Err(format!(
+          "inspect 返回异常格式：{}",
+          out.stdout.trim()
+        ));
+      }
+      Ok(Some(ContainerIdentityState {
+        id: id.to_string(),
+        running: running == "true",
+        status: status.to_string(),
+      }))
+    }
+    Ok(out) if is_missing_container(&out.stderr) => Ok(None),
+    Ok(out) => Err(err_tail(&out)),
+    Err(e) => Err(e.message),
   }
-  let id = out.stdout.trim();
-  (!id.is_empty()).then(|| id.to_string())
+}
+
+fn parse_created_id(stdout: &str) -> Option<String> {
+  stdout
+    .lines()
+    .rev()
+    .map(str::trim)
+    .find(|line| !line.is_empty())
+    .map(str::to_string)
 }
 
 fn check_state_failed(
@@ -942,7 +980,7 @@ async fn health_ok(http: &reqwest::Client, url: &str) -> bool {
 async fn wait_core_healthy(
   docker: &Docker,
   ctx: &Ctx,
-  spec: &NewContainerSpec<'_>,
+  (spec, new_id): (&NewContainerSpec<'_>, &str),
   url: &str,
   deadline: tokio::time::Instant,
   cfg: &ReplaceConfig,
@@ -965,7 +1003,7 @@ async fn wait_core_healthy(
       ));
     }
     if let Some(state) =
-      inspect_state(docker, ctx, spec.name, rem.min(QUICK)).await
+      inspect_state(docker, ctx, new_id, rem.min(QUICK)).await
       && let Some(reason) =
         check_state_failed(&state, spec.restart_policy)
     {
@@ -988,7 +1026,7 @@ async fn wait_core_healthy(
 async fn wait_log_ready(
   docker: &Docker,
   ctx: &Ctx,
-  spec: &NewContainerSpec<'_>,
+  (spec, new_id): (&NewContainerSpec<'_>, &str),
   deadline: tokio::time::Instant,
   cfg: &ReplaceConfig,
 ) -> Result<(), String> {
@@ -1001,8 +1039,7 @@ async fn wait_log_ready(
       ));
     }
     if let Ok(out) =
-      docker_run(docker, ctx, &["logs", spec.name], rem.min(QUICK))
-        .await
+      docker_run(docker, ctx, &["logs", new_id], rem.min(QUICK)).await
       && out.success
       && (out.stdout.contains(spec.ready)
         || out.stderr.contains(spec.ready))
@@ -1017,7 +1054,7 @@ async fn wait_log_ready(
       ));
     }
     if let Some(state) =
-      inspect_state(docker, ctx, spec.name, rem.min(QUICK)).await
+      inspect_state(docker, ctx, new_id, rem.min(QUICK)).await
       && let Some(reason) =
         check_state_failed(&state, spec.restart_policy)
     {
@@ -1064,6 +1101,7 @@ impl ReplaceConfig {
 
 struct NewContainerSpec<'a> {
   name: &'a str,
+  old_id: &'a str,
   args: &'a [String],
   env: &'a [(String, String)],
   image: &'a str,
@@ -1073,16 +1111,24 @@ struct NewContainerSpec<'a> {
   restart_policy: &'a str,
 }
 
+struct NewContainerFailure {
+  new_id: Option<String>,
+  reason: String,
+}
+
 async fn create_start_and_wait(
   docker: &Docker,
   ctx: &Ctx,
   spec: &NewContainerSpec<'_>,
   deadline: tokio::time::Instant,
   cfg: &ReplaceConfig,
-) -> Result<(), String> {
+) -> Result<(), NewContainerFailure> {
   let rem = remaining(deadline);
   if rem.is_zero() {
-    return Err("创建新容器前总超时已耗尽".into());
+    return Err(NewContainerFailure {
+      new_id: None,
+      reason: "创建新容器前总超时已耗尽".into(),
+    });
   }
   let mut argv: Vec<&str> =
     spec.args.iter().map(String::as_str).collect();
@@ -1092,61 +1138,95 @@ async fn create_start_and_wait(
     .env
     .iter()
     .fold(docker.cmd().args(argv), |cmd, (k, v)| cmd.env(k, v));
-  match create_cmd.timeout(rem.min(cfg.op_timeout)).run(ctx).await {
-    Ok(out) if out.success => {}
+  let new_id = match create_cmd
+    .timeout(rem.min(cfg.op_timeout))
+    .run(ctx)
+    .await
+  {
+    Ok(out) if out.success => match parse_created_id(&out.stdout) {
+      Some(id) if id != spec.old_id => id,
+      _ => match inspect_identity_state(
+        docker,
+        ctx,
+        spec.name,
+        remaining(deadline)
+          .min(cfg.op_timeout)
+          .max(Duration::from_secs(5)),
+      )
+      .await
+      {
+        Ok(Some(st)) if st.id != spec.old_id => st.id,
+        _ => {
+          return Err(NewContainerFailure {
+            new_id: None,
+            reason: "创建新容器后读不到有效的新容器 ID".into(),
+          });
+        }
+      },
+    },
     Ok(out) => {
-      return Err(format!("创建新容器失败：{}", err_tail(&out)));
+      return Err(NewContainerFailure {
+        new_id: None,
+        reason: format!("创建新容器失败：{}", err_tail(&out)),
+      });
     }
     Err(e) => {
-      return Err(format!("创建新容器超时或中断：{}", e.message));
+      return Err(NewContainerFailure {
+        new_id: None,
+        reason: format!("创建新容器超时或中断：{}", e.message),
+      });
     }
-  }
+  };
 
   let rem = remaining(deadline);
   if rem.is_zero() {
-    return Err("启动新容器前总超时已耗尽".into());
+    return Err(NewContainerFailure {
+      new_id: Some(new_id),
+      reason: "启动新容器前总超时已耗尽".into(),
+    });
   }
   match docker_run(
     docker,
     ctx,
-    &["start", spec.name],
+    &["start", &new_id],
     rem.min(cfg.op_timeout),
   )
   .await
   {
     Ok(out) if out.success => {}
     Ok(out) => {
-      return Err(format!("启动新容器失败：{}", err_tail(&out)));
+      return Err(NewContainerFailure {
+        new_id: Some(new_id),
+        reason: format!("启动新容器失败：{}", err_tail(&out)),
+      });
     }
     Err(e) => {
-      return Err(format!("启动新容器超时或中断：{}", e.message));
+      return Err(NewContainerFailure {
+        new_id: Some(new_id),
+        reason: format!("启动新容器超时或中断：{}", e.message),
+      });
     }
   }
 
-  if let Some(url) = spec.health_url {
-    wait_core_healthy(docker, ctx, spec, url, deadline, cfg).await
+  let wait_res = if let Some(url) = spec.health_url {
+    wait_core_healthy(
+      docker,
+      ctx,
+      (spec, &new_id),
+      url,
+      deadline,
+      cfg,
+    )
+    .await
   } else {
-    wait_log_ready(docker, ctx, spec, deadline, cfg).await
-  }
-}
-
-async fn start_with_retry(
-  docker: &Docker,
-  ctx: &Ctx,
-  target: &str,
-  deadline: tokio::time::Instant,
-  cfg: &ReplaceConfig,
-) -> bool {
-  loop {
-    if docker_ok(docker, ctx, &["start", target], cfg.op_timeout)
-      .await
-    {
-      return true;
-    }
-    if tokio::time::Instant::now() >= deadline {
-      return false;
-    }
-    tokio::time::sleep(cfg.rollback_retry).await;
+    wait_log_ready(docker, ctx, (spec, &new_id), deadline, cfg).await
+  };
+  match wait_res {
+    Ok(()) => Ok(()),
+    Err(reason) => Err(NewContainerFailure {
+      new_id: Some(new_id),
+      reason,
+    }),
   }
 }
 
@@ -1154,6 +1234,7 @@ struct RollbackTarget<'a> {
   name: &'a str,
   backup: &'a str,
   old_id: &'a str,
+  new_id: Option<&'a str>,
   image: &'a str,
   old_image: &'a str,
 }
@@ -1169,6 +1250,7 @@ async fn rollback(
     name,
     backup,
     old_id: old_container_id,
+    new_id,
     image,
     old_image,
   } = *target;
@@ -1186,84 +1268,229 @@ async fn rollback(
     )
     .await;
   }
-  tracing::warn!("新容器没有起来（{reason}），恢复旧容器");
-  if let Some(state) =
-    inspect_state(docker, ctx, name, diag_timeout).await
+  tracing::warn!("新容器没有起来（{reason}），开始恢复旧容器");
+  if let Some(nid) =
+    new_id.filter(|id| !id.is_empty() && *id != old_container_id)
   {
-    tracing::warn!(
-      "新容器状态：status={} exit={} restarts={} error={}",
-      state.status,
-      state.exit_code,
-      state.restart_count,
-      state.error
-    );
-  }
-  if let Ok(out) = docker_run(
-    docker,
-    ctx,
-    &["logs", "--tail", "20", name],
-    diag_timeout,
-  )
-  .await
-    && out.success
-  {
-    let text = format!("{}{}", out.stdout, out.stderr);
-    if !text.trim().is_empty() {
-      tracing::warn!("新容器的日志：\n{text}");
+    if let Some(state) =
+      inspect_state(docker, ctx, nid, diag_timeout).await
+    {
+      tracing::warn!(
+        "新容器状态：status={} exit={} restarts={} error={}",
+        state.status,
+        state.exit_code,
+        state.restart_count,
+        state.error
+      );
+    }
+    if let Ok(out) = docker_run(
+      docker,
+      ctx,
+      &["logs", "--tail", "20", nid],
+      diag_timeout,
+    )
+    .await
+      && out.success
+    {
+      let text = format!("{}{}", out.stdout, out.stderr);
+      if !text.trim().is_empty() {
+        tracing::warn!("新容器的日志：\n{text}");
+      }
     }
   }
 
-  let rename_deadline =
+  let mut tracked_new_id: Option<String> = new_id
+    .filter(|id| !id.is_empty() && *id != old_container_id)
+    .map(str::to_string);
+  let rollback_deadline =
     tokio::time::Instant::now() + cfg.rollback_max_wait;
-  let mut renamed = false;
+  let mut restored = false;
+  let mut last_err = String::new();
   loop {
-    // 若 name 已经是旧容器本体，说明改名已完成，切勿误删。
-    if container_id_of(docker, ctx, name, cfg.op_timeout)
+    // 1. 仅按确认的新容器 ID 删除，绝不按容器名盲删。
+    if let Some(nid) = tracked_new_id.as_deref() {
+      match docker_run(
+        docker,
+        ctx,
+        &["rm", "-f", nid],
+        cfg.op_timeout,
+      )
       .await
-      .as_deref()
-      == Some(old_container_id)
-    {
-      renamed = true;
-      break;
+      {
+        Ok(out)
+          if out.success || is_missing_container(&out.stderr) =>
+        {
+          tracked_new_id = None;
+        }
+        Ok(out) => {
+          last_err =
+            format!("删除新容器 {nid} 失败：{}", err_tail(&out));
+          tracing::warn!("回滚{last_err}");
+        }
+        Err(e) => {
+          last_err =
+            format!("删除新容器 {nid} 超时或失败：{}", e.message);
+          tracing::warn!("回滚{last_err}");
+        }
+      }
     }
-    let _ =
-      docker_run(docker, ctx, &["rm", "-f", name], cfg.op_timeout)
+
+    // 2. 原子核查 name 当前对应的容器 ID 与运行状态，全部后续操作严格按 ID 执行。
+    match inspect_identity_state(docker, ctx, name, cfg.op_timeout)
+      .await
+    {
+      Ok(Some(st))
+        if st.id == old_container_id
+          && st.running
+          && st.status == "running" =>
+      {
+        restored = true;
+        break;
+      }
+      Ok(Some(st)) if st.id == old_container_id => {
+        // 旧容器已经叫原名，只按旧容器 ID 启动，绝不误删。
+        let _ = docker_run(
+          docker,
+          ctx,
+          &["start", old_container_id],
+          cfg.op_timeout,
+        )
         .await;
-    if docker_ok(
-      docker,
-      ctx,
-      &["rename", backup, name],
-      cfg.op_timeout,
-    )
-    .await
-    {
-      renamed = true;
-      break;
+      }
+      Ok(Some(other)) => {
+        // 兜住 create 超时后 dockerd 延迟提交的新容器：只按查到的非旧容器 ID 删除。
+        let other_id = other.id;
+        tracked_new_id = Some(other_id.clone());
+        match docker_run(
+          docker,
+          ctx,
+          &["rm", "-f", &other_id],
+          cfg.op_timeout,
+        )
+        .await
+        {
+          Ok(out)
+            if out.success || is_missing_container(&out.stderr) =>
+          {
+            tracked_new_id = None;
+            if docker_ok(
+              docker,
+              ctx,
+              &["rename", old_container_id, name],
+              cfg.op_timeout,
+            )
+            .await
+            {
+              let _ = docker_run(
+                docker,
+                ctx,
+                &["start", old_container_id],
+                cfg.op_timeout,
+              )
+              .await;
+            }
+          }
+          Ok(out) => {
+            last_err = format!(
+              "删除占用 {name} 的非旧容器 {other_id} 失败：{}",
+              err_tail(&out)
+            );
+          }
+          Err(e) => {
+            last_err = format!(
+              "删除占用 {name} 的非旧容器 {other_id} 超时：{}",
+              e.message
+            );
+          }
+        }
+      }
+      Ok(None) => {
+        // name 当前空闲：按旧容器 ID 改回原名并启动。
+        if docker_ok(
+          docker,
+          ctx,
+          &["rename", old_container_id, name],
+          cfg.op_timeout,
+        )
+        .await
+        {
+          let _ = docker_run(
+            docker,
+            ctx,
+            &["start", old_container_id],
+            cfg.op_timeout,
+          )
+          .await;
+        } else {
+          last_err =
+            format!("将旧容器 {old_container_id} 改回 {name} 失败");
+        }
+      }
+      Err(e) => {
+        // inspect 超时或异常时绝不误删，等待下一轮重试。
+        last_err = format!("检查 {name} 状态失败：{e}");
+        tracing::warn!("回滚{last_err}");
+        if tokio::time::Instant::now() >= rollback_deadline {
+          break;
+        }
+        tokio::time::sleep(cfg.rollback_retry).await;
+        continue;
+      }
     }
-    if tokio::time::Instant::now() >= rename_deadline {
+
+    // 3. 每轮结束前通过 docker inspect 确认 name 是旧容器 ID 且处于 Running。
+    match inspect_identity_state(docker, ctx, name, cfg.op_timeout)
+      .await
+    {
+      Ok(Some(st))
+        if st.id == old_container_id
+          && st.running
+          && st.status == "running" =>
+      {
+        restored = true;
+        break;
+      }
+      Ok(Some(st)) if st.id != old_container_id => {
+        last_err = format!(
+          "{name} 当前指向非旧容器 {}（期望 {old_container_id}）",
+          st.id
+        );
+      }
+      Ok(Some(st)) => {
+        last_err = format!(
+          "{name}（{old_container_id}）启动后未处于 Running：running={} status={}",
+          st.running, st.status
+        );
+      }
+      Ok(None) => {
+        last_err = format!("回滚后仍找不到容器 {name}");
+      }
+      Err(e) => {
+        last_err = format!("核验 {name} 状态失败：{e}");
+      }
+    }
+
+    if tokio::time::Instant::now() >= rollback_deadline {
       break;
     }
     tokio::time::sleep(cfg.rollback_retry).await;
   }
 
-  if !renamed {
+  if !restored {
+    // 兜底保留现场（绝不删旧容器），并尝试按旧容器 ID 启动一次以便尽快恢复服务，但明确报回滚失败。
+    let _ = docker_run(
+      docker,
+      ctx,
+      &["start", old_container_id],
+      cfg.op_timeout,
+    )
+    .await;
     tracing::error!(
-      "回滚时无法将 {backup} 改回 {name}，尝试直接启动 {backup} 兜底"
+      "回滚失败：{name}（旧容器 {old_container_id}，原备份名 {backup}）未确认恢复运行（{last_err}），已保留现场"
     );
-    let fallback_deadline =
-      tokio::time::Instant::now() + cfg.rollback_max_wait;
-    let _ =
-      start_with_retry(docker, ctx, backup, fallback_deadline, cfg)
-        .await;
     anyhow::bail!(
-      "升级失败（{reason}），且无法恢复容器名 {name}（已尝试启动 {backup}）"
+      "升级失败（{reason}），回滚失败：{name}（旧容器 {old_container_id}）未恢复运行（{last_err}）"
     );
-  }
-
-  let start_deadline =
-    tokio::time::Instant::now() + cfg.rollback_max_wait;
-  if !start_with_retry(docker, ctx, name, start_deadline, cfg).await {
-    anyhow::bail!("升级失败（{reason}），旧容器 {name} 启动失败");
   }
   tracing::warn!("升级失败，已恢复旧容器：{reason}");
   Ok(())
@@ -1333,48 +1560,62 @@ pub(crate) async fn replace_with(
   let cmd: Vec<String> = strs_at(&old, &["Config", "Cmd"]);
 
   let deadline = tokio::time::Instant::now() + cfg.total_timeout;
-  let _ =
-    docker_run(docker, &ctx, &["rm", "-f", &backup], cfg.op_timeout)
-      .await;
-  anyhow::ensure!(
-    docker_ok(
+  if let Ok(Some(stale)) =
+    inspect_identity_state(docker, &ctx, &backup, cfg.op_timeout)
+      .await
+    && stale.id != old_container_id
+  {
+    let _ = docker_run(
       docker,
       &ctx,
-      &["rename", container, &backup],
+      &["rm", "-f", &stale.id],
       cfg.op_timeout,
     )
-    .await,
-    "旧容器改名失败"
-  );
-  let rb_target = RollbackTarget {
-    name: &name,
-    backup: &backup,
-    old_id: &old_container_id,
-    image,
-    old_image,
-  };
+    .await;
+  }
+  let renamed_to_backup = docker_ok(
+    docker,
+    &ctx,
+    &["rename", &old_container_id, &backup],
+    cfg.op_timeout,
+  )
+  .await
+    || matches!(
+      inspect_identity_state(docker, &ctx, &backup, cfg.op_timeout).await,
+      Ok(Some(st)) if st.id == old_container_id
+    );
+  anyhow::ensure!(renamed_to_backup, "旧容器改名失败");
   let stop_timeout = remaining(deadline)
     .min(cfg.op_timeout)
     .max(Duration::from_secs(15));
   let stopped = docker_ok(
     docker,
     &ctx,
-    &["stop", "-t", "10", &backup],
+    &["stop", "-t", "10", &old_container_id],
     stop_timeout,
   )
   .await;
   if !stopped
-    && inspect_state(docker, &ctx, &backup, cfg.op_timeout)
+    && inspect_state(docker, &ctx, &old_container_id, cfg.op_timeout)
       .await
       .is_some_and(|s| s.status == "running")
   {
     let reason = format!("停止旧容器 {backup} 失败");
+    let rb_target = RollbackTarget {
+      name: &name,
+      backup: &backup,
+      old_id: &old_container_id,
+      new_id: None,
+      image,
+      old_image,
+    };
     rollback(docker, &ctx, &rb_target, &cfg, &reason).await?;
     anyhow::bail!("升级失败，已恢复旧容器：{reason}");
   }
 
   let spec = NewContainerSpec {
     name: &name,
+    old_id: &old_container_id,
     args: &args,
     env: &env,
     image,
@@ -1390,7 +1631,7 @@ pub(crate) async fn replace_with(
       let _ = docker_ok(
         docker,
         &ctx,
-        &["rm", "-f", &backup],
+        &["rm", "-f", &old_container_id],
         cfg.op_timeout,
       )
       .await;
@@ -1404,9 +1645,18 @@ pub(crate) async fn replace_with(
         docker_ok(docker, &ctx, &["rm", "-f", HELPER], QUICK).await;
       Ok(())
     }
-    Err(reason) => {
-      rollback(docker, &ctx, &rb_target, &cfg, &reason).await?;
-      anyhow::bail!("升级失败，已恢复旧容器：{reason}")
+    Err(failure) => {
+      let rb_target = RollbackTarget {
+        name: &name,
+        backup: &backup,
+        old_id: &old_container_id,
+        new_id: failure.new_id.as_deref(),
+        image,
+        old_image,
+      };
+      rollback(docker, &ctx, &rb_target, &cfg, &failure.reason)
+        .await?;
+      anyhow::bail!("升级失败，已恢复旧容器：{}", failure.reason)
     }
   }
 }
