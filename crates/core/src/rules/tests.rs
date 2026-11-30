@@ -20,6 +20,7 @@ fn v(points: &[f64]) -> VecDeque<f64> {
 
 pub(crate) fn reset_memory() {
   with(|m| *m = Memory::default());
+  crate::http_stats::clear_for_test();
 }
 
 fn state_with_db(db: db::Db) -> Arc<AppState> {

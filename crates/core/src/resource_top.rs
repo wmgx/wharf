@@ -1,25 +1,34 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+  time::Duration,
+};
 
 use axum::{
   Json,
   extract::{Query, State},
 };
+use rusqlite::params;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{AgentOp, AgentReport, LocalImage, ProjectMetrics},
   resources::{
-    AgentUsage, ComponentUsage, ImageRow, ImagesView, UsageKind,
-    UsageRow, percent,
+    AgentUsage, ComponentUsage, ImageRow, ImagesView, RouteTopView,
+    RouteTrafficRow, UsageKind, UsageRow, percent,
   },
-  spec::ServerSettings,
+  spec::{RouteSpec, ServerSettings},
   view::Perm,
 };
 
 use crate::{
-  api::ApiResult, auth::Auth, rules::resources::service_limit,
-  snapshot, state::AppState,
+  api::ApiResult,
+  auth::Auth,
+  db::{now_ms, sql_err},
+  rules::resources::service_limit,
+  snapshot,
+  state::AppState,
 };
 
 mod limits;
@@ -325,4 +334,405 @@ pub async fn images(
       .then_with(|| a.image.image.cmp(&b.image.image))
   });
   Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+pub struct RouteFilter {
+  server: Option<String>,
+  service: Option<String>,
+  range: Option<String>,
+  by: Option<String>,
+}
+
+fn route_target(spec: &RouteSpec) -> (String, String) {
+  if let Some(up) = &spec.upstream {
+    return (up.clone(), "upstream".into());
+  }
+  if let Some(redir) = &spec.redirect {
+    return (redir.clone(), "redirect".into());
+  }
+  if !spec.service.is_empty()
+    && spec.paths.iter().all(|p| {
+      p.upstream.is_none()
+        && p.service.as_deref().is_none_or(|s| s == spec.service)
+    })
+  {
+    return (spec.service.clone(), "service".into());
+  }
+  if !spec.service.is_empty() {
+    (format!("{}（多路径）", spec.service), "multi".into())
+  } else {
+    ("多路径".into(), "multi".into())
+  }
+}
+
+fn route_matches_service(spec: &RouteSpec, service: &str) -> bool {
+  spec.service == service
+    || spec
+      .paths
+      .iter()
+      .any(|p| p.service.as_deref() == Some(service))
+}
+
+pub async fn routes(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+  Query(filter): Query<RouteFilter>,
+) -> ApiResult<RouteTopView> {
+  auth.require(Perm::Read)?;
+  let view = routes_at(&state, &auth, &filter, now_ms()).await?;
+  Ok(Json(view))
+}
+
+async fn routes_at(
+  state: &AppState,
+  auth: &Auth,
+  filter: &RouteFilter,
+  now: i64,
+) -> Result<RouteTopView, ApiError> {
+  let range = filter.range.as_deref().unwrap_or("1h");
+  if !matches!(range, "5m" | "1h" | "today" | "7d" | "30d" | "month")
+  {
+    return Err(ApiError::invalid(
+      "range 仅支持 5m、1h、today、7d、30d、month",
+    ));
+  }
+  let by = filter.by.as_deref().unwrap_or("bytes");
+  if !matches!(by, "bytes" | "reqs" | "err" | "4xx" | "5xx" | "p95") {
+    return Err(ApiError::invalid(
+      "by 仅支持 bytes、reqs、err、4xx、5xx、p95",
+    ));
+  }
+  let snap = snapshot::load(&state.db).await?;
+  if let Some(server) = filter.server.as_deref()
+    && !snap.world.servers.contains_key(server)
+  {
+    return Err(crate::world::server_not_found(server));
+  }
+  if let Some(service) = filter.service.as_deref() {
+    crate::token_scope::require_service(auth, service)?;
+    if !snap.world.services.contains_key(service) {
+      return Err(ApiError::not_found(format!(
+        "服务 {service} 不存在"
+      )));
+    }
+  }
+
+  let mut rows: Vec<RouteTrafficRow> = Vec::new();
+  if matches!(range, "5m" | "1h") {
+    let win = if range == "5m" { 300_000 } else { 3_600_000 };
+    let mem = crate::http_stats::route_window_snapshot(
+      now,
+      win,
+      filter.server.as_deref(),
+    );
+    for (host, agg) in mem {
+      let route = snap.world.routes.get(&host);
+      if let Some(svc) = filter.service.as_deref()
+        && !route.is_some_and(|r| route_matches_service(&r.spec, svc))
+      {
+        continue;
+      }
+      let (target, target_kind) = route
+        .map(|r| route_target(&r.spec))
+        .unwrap_or_else(|| ("(已删路由)".into(), "unknown".into()));
+      let bytes_total = agg.bytes_in.saturating_add(agg.bytes_out);
+      let err_pct = if agg.reqs > 0 {
+        100.0 * agg.c5xx as f64 / agg.reqs as f64
+      } else {
+        0.0
+      };
+      rows.push(RouteTrafficRow {
+        host,
+        target,
+        target_kind,
+        servers: agg.servers.into_iter().collect(),
+        reqs: agg.reqs,
+        c2xx: agg.c2xx,
+        c4xx: agg.c4xx,
+        c5xx: agg.c5xx,
+        c429: agg.c429,
+        c401_403: agg.c401_403,
+        bytes_in: agg.bytes_in,
+        bytes_out: agg.bytes_out,
+        bytes_total,
+        err_pct,
+        p50_ms: agg.p50_ms,
+        p95_ms: agg.p95_ms,
+        qps: Some(agg.qps),
+      });
+    }
+  } else {
+    let from = match range {
+      "today" => crate::traffic::current_day_start(now),
+      "7d" => crate::traffic::current_day_start(now - 6 * 86_400_000),
+      "30d" => {
+        crate::traffic::current_day_start(now - 29 * 86_400_000)
+      }
+      "month" => {
+        let reset = filter
+          .server
+          .as_deref()
+          .and_then(|s| snap.world.servers.get(s))
+          .and_then(|r| r.settings.traffic_reset_day)
+          .unwrap_or(1) as u32;
+        crate::traffic::billing_since_ms(reset)
+      }
+      _ => unreachable!(),
+    };
+    let rollup = crate::traffic::host_rollup(
+      &state.db,
+      from,
+      filter.server.as_deref(),
+    )
+    .await?;
+    let p95_map: BTreeMap<String, f64> = state
+      .db
+      .call(move |c| {
+        let mut stmt = c
+          .prepare(
+            "SELECT subject, AVG(value) FROM points
+             WHERE name = 'route.p95' AND at >= ?1
+             GROUP BY subject",
+          )
+          .map_err(sql_err)?;
+        let rows = stmt
+          .query_map(params![from], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+          })
+          .map_err(sql_err)?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+          let (host, val) = row.map_err(sql_err)?;
+          if val.is_finite() && val >= 0.0 {
+            map.insert(host, val);
+          }
+        }
+        Ok(map)
+      })
+      .await?;
+    for (host, agg) in rollup {
+      let route = snap.world.routes.get(&host);
+      if let Some(svc) = filter.service.as_deref()
+        && !route.is_some_and(|r| route_matches_service(&r.spec, svc))
+      {
+        continue;
+      }
+      let (target, target_kind) = route
+        .map(|r| route_target(&r.spec))
+        .unwrap_or_else(|| ("(已删路由)".into(), "unknown".into()));
+      let bytes_total = agg.bytes_in.saturating_add(agg.bytes_out);
+      let err_pct = if agg.reqs > 0 {
+        100.0 * agg.c5xx as f64 / agg.reqs as f64
+      } else {
+        0.0
+      };
+      rows.push(RouteTrafficRow {
+        p95_ms: p95_map.get(&host).copied(),
+        host,
+        target,
+        target_kind,
+        servers: agg.servers.into_iter().collect(),
+        reqs: agg.reqs,
+        c2xx: agg.c2xx,
+        c4xx: agg.c4xx,
+        c5xx: agg.c5xx,
+        c429: agg.c429,
+        c401_403: agg.c401_403,
+        bytes_in: agg.bytes_in,
+        bytes_out: agg.bytes_out,
+        bytes_total,
+        err_pct,
+        p50_ms: None,
+        qps: None,
+      });
+    }
+  }
+
+  rows.sort_by(|a, b| match by {
+    "reqs" => b
+      .reqs
+      .cmp(&a.reqs)
+      .then_with(|| b.bytes_total.cmp(&a.bytes_total))
+      .then_with(|| a.host.cmp(&b.host)),
+    "err" => b
+      .err_pct
+      .total_cmp(&a.err_pct)
+      .then_with(|| b.c5xx.cmp(&a.c5xx))
+      .then_with(|| a.host.cmp(&b.host)),
+    "4xx" => b
+      .c4xx
+      .cmp(&a.c4xx)
+      .then_with(|| b.c429.cmp(&a.c429))
+      .then_with(|| a.host.cmp(&b.host)),
+    "5xx" => b
+      .c5xx
+      .cmp(&a.c5xx)
+      .then_with(|| b.reqs.cmp(&a.reqs))
+      .then_with(|| a.host.cmp(&b.host)),
+    "p95" => b
+      .p95_ms
+      .unwrap_or(0.0)
+      .total_cmp(&a.p95_ms.unwrap_or(0.0))
+      .then_with(|| a.host.cmp(&b.host)),
+    _ => b
+      .bytes_total
+      .cmp(&a.bytes_total)
+      .then_with(|| b.reqs.cmp(&a.reqs))
+      .then_with(|| a.host.cmp(&b.host)),
+  });
+
+  Ok(RouteTopView {
+    range: range.into(),
+    by: by.into(),
+    rows,
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::db;
+  use wharf_api_types::agent::HostTraffic;
+
+  #[tokio::test]
+  async fn routes_view_merges_memory_and_daily_rollups() {
+    let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+    crate::rules::tests::reset_memory();
+    crate::http_stats::clear_for_test();
+    let state = crate::rules::tests::test_state();
+    state
+      .db
+      .call(|c| {
+        for w in [
+          db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+          db::Write::Upsert {
+            kind: "gateway".into(),
+            name: "gw1".into(),
+            spec: serde_json::json!({
+              "kind": "caddy",
+              "server": "s1"
+            }),
+            meta: serde_json::json!({}),
+          },
+          db::Write::Upsert {
+            kind: "route".into(),
+            name: "big.example.com".into(),
+            spec: serde_json::json!({
+              "hostname": "big.example.com",
+              "upstream": "127.0.0.1:8080",
+              "gateway": "gw1"
+            }),
+            meta: serde_json::json!({}),
+          },
+          db::Write::Upsert {
+            kind: "route".into(),
+            name: "err.example.com".into(),
+            spec: serde_json::json!({
+              "hostname": "err.example.com",
+              "upstream": "127.0.0.1:8081",
+              "gateway": "gw1"
+            }),
+            meta: serde_json::json!({}),
+          },
+        ] {
+          db::apply_write(c, &w)?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+    state.hub.mock_agent("s1", false, |_| unreachable!());
+
+    let now = now_ms();
+    crate::http_stats::record_at(
+      &state,
+      "s1",
+      now,
+      BTreeMap::from([
+        (
+          "big.example.com".into(),
+          HostTraffic {
+            reqs: 100,
+            errors: 1,
+            secs: 60.0,
+            p50_ms: 10.0,
+            p95_ms: 40.0,
+            c2xx: Some(95),
+            c4xx: Some(4),
+            c429: Some(0),
+            c401_403: Some(0),
+            bytes_in: Some(10_000),
+            bytes_out: Some(50_000_000),
+          },
+        ),
+        (
+          "err.example.com".into(),
+          HostTraffic {
+            reqs: 20,
+            errors: 10,
+            secs: 60.0,
+            p50_ms: 50.0,
+            p95_ms: 300.0,
+            c2xx: Some(5),
+            c4xx: Some(5),
+            c429: Some(3),
+            c401_403: Some(2),
+            bytes_in: Some(100),
+            bytes_out: Some(1000),
+          },
+        ),
+      ]),
+    )
+    .await;
+
+    let auth = Auth {
+      name: "test".into(),
+      perms: BTreeSet::from([Perm::Read]),
+      expires_at: None,
+      allowed_from: Vec::new(),
+      services: None,
+      human: false,
+    };
+    let by_bytes = routes_at(
+      &state,
+      &auth,
+      &RouteFilter {
+        server: Some("s1".into()),
+        service: None,
+        range: Some("1h".into()),
+        by: Some("bytes".into()),
+      },
+      now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_bytes.rows.len(), 2);
+    assert_eq!(by_bytes.rows[0].host, "big.example.com");
+    assert_eq!(by_bytes.rows[0].target_kind, "upstream");
+    assert_eq!(by_bytes.rows[0].bytes_total, 50_010_000);
+
+    let by_err = routes_at(
+      &state,
+      &auth,
+      &RouteFilter {
+        server: Some("s1".into()),
+        service: None,
+        range: Some("today".into()),
+        by: Some("err".into()),
+      },
+      now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_err.rows[0].host, "err.example.com");
+    assert_eq!(by_err.rows[0].c5xx, 10);
+    assert_eq!(by_err.rows[0].c429, 3);
+    assert!(by_err.rows[0].p95_ms.is_some());
+  }
 }

@@ -282,6 +282,12 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(wharf_api_types::agent::ServiceSession),
     ),
     ("registry", schema_for!(view::RegistryCredView)),
+    (
+      "route_top",
+      schema_for!(wharf_api_types::resources::RouteTopView),
+    ),
+    ("uptime", schema_for!(view::UptimeView)),
+    ("uptime_noisy", schema_for!(view::UptimeNoisyView)),
   ])
 }
 

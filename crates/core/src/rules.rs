@@ -191,7 +191,13 @@ pub(crate) fn subject_resources<'a>(
       .strip_prefix("服务器 ")
       .map(|s| vec![("server", s)])
       .unwrap_or_default(),
-    "domain_down" | "cert_expiring" | "failover" => {
+    "domain_down"
+    | "cert_expiring"
+    | "failover"
+    | "route_5xx"
+    | "route_429_surge"
+    | "route_401_403_surge"
+    | "route_slow_degradation" => {
       vec![("route", subject)]
     }
     "link_cert_expiring" => vec![("gateway", subject)],
@@ -572,10 +578,12 @@ pub(crate) async fn observe_at(
     {
       return None;
     }
-    if metric.starts_with("req.") && now < *at {
+    if (metric.starts_with("req.") || metric.starts_with("route."))
+      && now < *at
+    {
       return None;
     }
-    if metric.starts_with("req.")
+    if (metric.starts_with("req.") || metric.starts_with("route."))
       && *at > 0
       && at.div_euclid(60_000) == now.div_euclid(60_000)
     {

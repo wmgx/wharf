@@ -2,7 +2,11 @@
 //! 乘上离上一次上报的时间就是这段时间的流量，按北京时间的天累加成 `traffic.rx` / `traffic.tx` 事件点
 //! （保留 90 天）。查询时从这个周期的重置日加到今天。agent 重启后的第一次采样只记基准，那一段不计。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+  time::Duration,
+};
 
 use axum::{
   Json,
@@ -13,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use wharf_api_types::{
   ApiError,
+  agent::HostTraffic,
   view::{Issue, IssueLevel, IssueSubject, Perm},
 };
 
@@ -95,6 +100,246 @@ pub fn add(
       .map_err(sql_err)?;
   }
   Ok(())
+}
+
+/// 按天原地累加某台网关服务器上各域名的请求状态码分布与出入字节（保留 90 天）。
+pub(crate) async fn record_hosts(
+  state: &AppState,
+  server: &str,
+  at: i64,
+  hosts: Vec<(String, HostTraffic)>,
+) {
+  if hosts.is_empty() {
+    return;
+  }
+  let server = server.to_string();
+  let day = day_start(at);
+  let result = state
+    .db
+    .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
+      {
+        let mut stmt = tx
+          .prepare_cached(
+            "INSERT INTO points (name, subject, at, value) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (subject, name, at) DO UPDATE SET value = value + excluded.value",
+          )
+          .map_err(sql_err)?;
+        for (host, t) in hosts {
+          let subject = format!("{server}\t{host}");
+          let items = [
+            ("traffic.host_reqs", t.reqs),
+            ("traffic.host_2xx", t.c2xx.unwrap_or(0)),
+            ("traffic.host_4xx", t.c4xx.unwrap_or(0)),
+            ("traffic.host_5xx", t.errors),
+            ("traffic.host_429", t.c429.unwrap_or(0)),
+            ("traffic.host_401_403", t.c401_403.unwrap_or(0)),
+            ("traffic.host_rx", t.bytes_in.unwrap_or(0)),
+            ("traffic.host_tx", t.bytes_out.unwrap_or(0)),
+          ];
+          for (name, v) in items {
+            if v > 0 {
+              stmt
+                .execute(params![name, subject, day, v as f64])
+                .map_err(sql_err)?;
+            }
+          }
+        }
+      }
+      tx.commit().map_err(sql_err)
+    })
+    .await;
+  if let Err(e) = result {
+    tracing::warn!("写入域名流量累计失败：{}", e.message);
+  }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostRollup {
+  pub servers: BTreeSet<String>,
+  pub reqs: u64,
+  pub c2xx: u64,
+  pub c4xx: u64,
+  pub c5xx: u64,
+  pub c429: u64,
+  pub c401_403: u64,
+  pub bytes_in: u64,
+  pub bytes_out: u64,
+}
+
+pub(crate) fn current_day_start(at_ms: i64) -> i64 {
+  day_start(at_ms)
+}
+
+pub(crate) fn billing_since_ms(reset_day: u32) -> i64 {
+  let today = Utc::now().with_timezone(&beijing()).date_naive();
+  midnight(period_start(today, reset_day))
+}
+
+/// 汇总 `at >= from` 的按域名持久化计数，按 host 合并多网关。
+pub(crate) async fn host_rollup(
+  db: &Db,
+  from: i64,
+  server: Option<&str>,
+) -> Result<BTreeMap<String, HostRollup>, ApiError> {
+  let server = server.map(str::to_string);
+  db.call(move |c| {
+    let mut map: BTreeMap<String, HostRollup> = BTreeMap::new();
+    let mut handle = |subject: String, name: String, val: f64| {
+      let Some((srv, host)) = subject.split_once('\t') else {
+        return;
+      };
+      let v = if val.is_finite() && val > 0.0 {
+        val as u64
+      } else {
+        0
+      };
+      let entry = map.entry(host.to_string()).or_default();
+      entry.servers.insert(srv.to_string());
+      match name.as_str() {
+        "traffic.host_reqs" => {
+          entry.reqs = entry.reqs.saturating_add(v);
+        }
+        "traffic.host_2xx" => {
+          entry.c2xx = entry.c2xx.saturating_add(v);
+        }
+        "traffic.host_4xx" => {
+          entry.c4xx = entry.c4xx.saturating_add(v);
+        }
+        "traffic.host_5xx" => {
+          entry.c5xx = entry.c5xx.saturating_add(v);
+        }
+        "traffic.host_429" => {
+          entry.c429 = entry.c429.saturating_add(v);
+        }
+        "traffic.host_401_403" => {
+          entry.c401_403 = entry.c401_403.saturating_add(v);
+        }
+        "traffic.host_rx" => {
+          entry.bytes_in = entry.bytes_in.saturating_add(v);
+        }
+        "traffic.host_tx" => {
+          entry.bytes_out = entry.bytes_out.saturating_add(v);
+        }
+        _ => {}
+      }
+    };
+    if let Some(srv) = server {
+      let lo = format!("{srv}\t");
+      let hi = format!("{srv}\n");
+      let mut stmt = c
+        .prepare(
+          "SELECT subject, name, COALESCE(SUM(value), 0)
+           FROM points
+           WHERE subject >= ?1 AND subject < ?2 AND at >= ?3
+             AND name LIKE 'traffic.host_%'
+           GROUP BY subject, name",
+        )
+        .map_err(sql_err)?;
+      let rows = stmt
+        .query_map(params![lo, hi, from], |r| {
+          Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+          ))
+        })
+        .map_err(sql_err)?;
+      for row in rows {
+        let (s, n, v) = row.map_err(sql_err)?;
+        handle(s, n, v);
+      }
+    } else {
+      let mut stmt = c
+        .prepare(
+          "SELECT subject, name, COALESCE(SUM(value), 0)
+           FROM points
+           WHERE at >= ?1 AND name LIKE 'traffic.host_%'
+           GROUP BY subject, name",
+        )
+        .map_err(sql_err)?;
+      let rows = stmt
+        .query_map(params![from], |r| {
+          Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, f64>(2)?,
+          ))
+        })
+        .map_err(sql_err)?;
+      for row in rows {
+        let (s, n, v) = row.map_err(sql_err)?;
+        handle(s, n, v);
+      }
+    }
+    Ok(map)
+  })
+  .await
+}
+
+/// 本计费周期内某台服务器流量最大的前 N 个域名（按出入字节合计）。
+pub(crate) async fn top_hosts(
+  db: &Db,
+  reset_day: u32,
+  server: &str,
+  limit: usize,
+) -> Result<Vec<(String, u64)>, ApiError> {
+  let from = billing_since_ms(reset_day);
+  let prefix = format!("{server}\t");
+  let lo = prefix.clone();
+  let hi = format!("{server}\n");
+  db.call(move |c| {
+    let mut stmt = c
+      .prepare(
+        "SELECT subject, COALESCE(SUM(value), 0)
+         FROM points
+         WHERE subject >= ?1 AND subject < ?2 AND at >= ?3
+           AND name IN ('traffic.host_rx', 'traffic.host_tx')
+         GROUP BY subject
+         ORDER BY 2 DESC
+         LIMIT ?4",
+      )
+      .map_err(sql_err)?;
+    let rows = stmt
+      .query_map(params![lo, hi, from, limit as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+      })
+      .map_err(sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+      let (subject, bytes) = row.map_err(sql_err)?;
+      let bytes = if bytes.is_finite() && bytes > 0.0 {
+        bytes as u64
+      } else {
+        0
+      };
+      if bytes == 0 {
+        continue;
+      }
+      if let Some(host) = subject.strip_prefix(&prefix) {
+        out.push((host.to_string(), bytes));
+      }
+    }
+    Ok(out)
+  })
+  .await
+}
+
+pub(crate) fn format_top_hosts(rows: &[(String, u64)]) -> String {
+  const GB: f64 = (1_u64 << 30) as f64;
+  const MB: f64 = (1_u64 << 20) as f64;
+  rows
+    .iter()
+    .map(|(host, bytes)| {
+      let b = *bytes as f64;
+      if b >= GB {
+        format!("{host} {:.1} GB", b / GB)
+      } else {
+        format!("{host} {:.0} MB", (b / MB).max(1.0))
+      }
+    })
+    .collect::<Vec<_>>()
+    .join("、")
 }
 
 /// 当前周期的开始日：今天的日子到了重置日就是本月的重置日，否则是上个月的。
@@ -213,10 +458,19 @@ pub fn spawn(state: Arc<AppState>) {
                 };
               let used_gb =
                 (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
-              let detail = format!(
+              let top = top_hosts(&state.db, reset, name, 3)
+                .await
+                .unwrap_or_default();
+              let mut detail = format!(
                 "本期已用 {used_gb:.1} GB（额度 {:.1} GB）",
                 quota as f64,
               );
+              if !top.is_empty() {
+                detail.push_str(&format!(
+                  "；大户域名：{}",
+                  format_top_hosts(&top)
+                ));
+              }
               rules::observe(
                 &state,
                 "traffic.used_pct",
@@ -349,5 +603,58 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(total, 6000.0);
+  }
+
+  #[tokio::test]
+  async fn top_hosts_ranks_billing_period_domains() {
+    let db = Db::memory();
+    let from = billing_since_ms(1);
+    db.call(move |c| {
+      for (name, subject, at, val) in [
+        ("traffic.host_tx", "s1\told.example.com", from - 1, 9e9),
+        (
+          "traffic.host_rx",
+          "s1\ta.example.com",
+          from,
+          (2_u64 << 30) as f64,
+        ),
+        (
+          "traffic.host_tx",
+          "s1\ta.example.com",
+          from,
+          (1_u64 << 30) as f64,
+        ),
+        (
+          "traffic.host_tx",
+          "s1\tb.example.com",
+          from + 1,
+          (500_u64 << 20) as f64,
+        ),
+        (
+          "traffic.host_tx",
+          "s2\tother.example.com",
+          from,
+          (9_u64 << 30) as f64,
+        ),
+      ] {
+        c.execute(
+          "INSERT INTO points (name, subject, at, value) VALUES (?1, ?2, ?3, ?4)",
+          params![name, subject, at, val],
+        )
+        .map_err(sql_err)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+    let top = top_hosts(&db, 1, "s1", 3).await.unwrap();
+    assert_eq!(top.len(), 2);
+    assert_eq!(top[0].0, "a.example.com");
+    assert_eq!(top[0].1, 3_u64 << 30);
+    assert_eq!(top[1].0, "b.example.com");
+    assert_eq!(
+      format_top_hosts(&top),
+      "a.example.com 3.0 GB、b.example.com 500 MB"
+    );
   }
 }

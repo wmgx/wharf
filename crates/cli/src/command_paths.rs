@@ -16,6 +16,7 @@ pub const MOVES: &[(&str, &str)] = &[
   ("search", "inspect"),
   ("lint", "inspect"),
   ("capacity", "inspect"),
+  ("uptime", "inspect"),
   ("upgrade", "ops"),
   ("self-update", "ops"),
   ("whoami", "ops"),

@@ -275,37 +275,59 @@ pub(super) async fn set_firing(
     .call(move |c| {
       let (rule, subject) = key;
       match fire {
-        Some(f) if update => c.execute(
-          "UPDATE alert_firing SET title = ?3, body = ?4 WHERE rule = ?1 AND subject = ?2",
-          rusqlite::params![rule, subject, f.title, f.body],
-        ),
-        Some(f) => c.execute(
-          "INSERT OR REPLACE INTO alert_firing (rule, subject, since, title, body, delivery, suppressed)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-          rusqlite::params![
-            rule,
-            subject,
+        Some(f) if update => c
+          .execute(
+            "UPDATE alert_firing SET title = ?3, body = ?4 WHERE rule = ?1 AND subject = ?2",
+            rusqlite::params![rule, subject, f.title, f.body],
+          )
+          .map(|_| ())
+          .map_err(db::sql_err),
+        Some(f) => {
+          let tx = c.transaction().map_err(db::sql_err)?;
+          tx.execute(
+            "INSERT OR REPLACE INTO alert_firing (rule, subject, since, title, body, delivery, suppressed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+              rule,
+              subject,
+              f.since,
+              f.title,
+              f.body,
+              f.delivery.as_str(),
+              i64::from(f.suppressed),
+            ],
+          )
+          .map_err(db::sql_err)?;
+          crate::uptime::open_interval(
+            &tx,
+            &rule,
+            &subject,
             f.since,
-            f.title,
-            f.body,
-            f.delivery.as_str(),
-            i64::from(f.suppressed),
-          ],
-        ),
+            &f.title,
+          )?;
+          if f.suppressed {
+            crate::uptime::mark_suppressed(&tx, &rule, &subject)?;
+          }
+          tx.commit().map_err(db::sql_err)
+        }
         None => {
           let tx = c.transaction().map_err(db::sql_err)?;
           // 告警清除和汇总恢复同事务，即使静默期间也记恢复时刻。
-          super::digest::mark_recovered(&tx, &rule, Some(&subject), now)?;
-          let deleted = tx.execute(
+          super::digest::mark_recovered(
+            &tx,
+            &rule,
+            Some(&subject),
+            now,
+          )?;
+          tx.execute(
             "DELETE FROM alert_firing WHERE rule = ?1 AND subject = ?2",
             rusqlite::params![rule, subject],
-          ).map_err(db::sql_err)?;
-          tx.commit().map_err(db::sql_err)?;
-          Ok(deleted)
-        },
+          )
+          .map_err(db::sql_err)?;
+          crate::uptime::close_interval(&tx, &rule, &subject, now)?;
+          tx.commit().map_err(db::sql_err)
+        }
       }
-      .map(|_| ())
-      .map_err(db::sql_err)
     })
     .await;
   if let Err(e) = result {
@@ -371,8 +393,11 @@ pub(super) async fn set_firing_suppressed(
         "UPDATE alert_firing SET suppressed = ?3 WHERE rule = ?1 AND subject = ?2",
         rusqlite::params![rule, subject, i64::from(suppressed)],
       )
-      .map(|_| ())
-      .map_err(db::sql_err)
+      .map_err(db::sql_err)?;
+      if suppressed {
+        crate::uptime::mark_suppressed(c, &rule, &subject)?;
+      }
+      Ok(())
     })
     .await
   {

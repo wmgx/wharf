@@ -10,7 +10,7 @@ use wharf_api_types::{
 
 use crate::{token_scope::route_spec_in_scope, world::World};
 
-fn route_in_scope(
+pub(crate) fn route_in_scope(
   services: &BTreeSet<String>,
   world: &World,
   host: &str,
@@ -45,6 +45,10 @@ pub fn alert_in_scope(
           | "cert_expiring"
           | "failover"
           | "failover_error"
+          | "route_5xx"
+          | "route_429_surge"
+          | "route_401_403_surge"
+          | "route_slow_degradation"
       ) && route_in_scope(services, world, subject)
     }
   })
@@ -189,7 +193,15 @@ pub fn filter_alerts(
 ) {
   alerts.rules.retain(|r| {
     crate::rules::service_overrides::is_service_rule(&r.id)
-      || matches!(r.id.as_str(), "domain_down" | "cert_expiring")
+      || matches!(
+        r.id.as_str(),
+        "domain_down"
+          | "cert_expiring"
+          | "route_5xx"
+          | "route_429_surge"
+          | "route_401_403_surge"
+          | "route_slow_degradation"
+      )
   });
   alerts.notices.clear();
   alerts.builtin_suppressions.clear();

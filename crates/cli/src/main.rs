@@ -64,6 +64,7 @@ mod task_artifacts;
 mod token;
 mod top;
 mod tunnel;
+mod uptime;
 mod variables;
 mod view;
 mod wait;
@@ -247,6 +248,8 @@ pub enum Command {
   Schedule(schedule::ScheduleArgs),
   /// 集群容量余量、整机疏散沙盘推演与新增负载模拟（纯只读）。
   Capacity(capacity::CapacityArgs),
+  /// 全集群历史可用率账本（保留 90 天）与高频噪音告警排行。
+  Uptime(uptime::UptimeArgs),
   /// 部署本机代码目录：打包上传，在服务器上构建并运行。
   /// Python、Node、Go、静态站点自动识别，有 Dockerfile 就用。再次执行就是发布新版本。
   Deploy {

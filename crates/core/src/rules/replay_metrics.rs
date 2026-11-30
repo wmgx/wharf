@@ -212,7 +212,15 @@ pub(super) async fn run_metric_test(
     if let Some(builtin) = RULES.iter().find(|r| r.id == rule_id) {
       if let Some(allowed) = &auth.services
         && !service_overrides::is_service_rule(builtin.id)
-        && !matches!(builtin.id, "domain_down" | "cert_expiring")
+        && !matches!(
+          builtin.id,
+          "domain_down"
+            | "cert_expiring"
+            | "route_5xx"
+            | "route_429_surge"
+            | "route_401_403_surge"
+            | "route_slow_degradation"
+        )
       {
         return Err(crate::token_scope::forbidden(
           &auth.name,
