@@ -248,13 +248,14 @@ async fn event_webhook_crud_signing_and_retry_queue() {
   );
 
   // 删除订阅级联清理待投递与加密密钥。
-  delete_webhook(
+  let Json(deleted) = delete_webhook(
     State(state.clone()),
     admin(),
     Path("ops-hook".into()),
   )
   .await
   .unwrap();
+  assert_eq!(deleted["deleted"], "ops-hook");
   let remaining_secret: Option<String> = state
     .db
     .call_credentials(|c, key| {
@@ -310,7 +311,7 @@ async fn event_webhook_live_dispatch_and_retry_backoff() {
   });
 
   let state = test_state();
-  upsert_webhook(
+  let _ = upsert_webhook(
     State(state.clone()),
     admin(),
     Json(EventWebhookUpsertRequest {
@@ -324,7 +325,7 @@ async fn event_webhook_live_dispatch_and_retry_backoff() {
   )
   .await
   .unwrap();
-  upsert_webhook(
+  let _ = upsert_webhook(
     State(state.clone()),
     admin(),
     Json(EventWebhookUpsertRequest {
