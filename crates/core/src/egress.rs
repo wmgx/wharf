@@ -9,7 +9,8 @@
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, EgressConfig, EgressLogResult, EgressRoute, EgressServe,
+    AgentOp, EgressConfig, EgressLogResult, EgressRoute,
+    EgressRuntimeState, EgressServe,
   },
   egress::{EgressSpec, LOCAL_PORT, SERVE_PORT},
   spec::ServerSettings,
@@ -229,18 +230,21 @@ pub fn config_for(
   Ok(EgressConfig { serve, route })
 }
 
-/// 计划用：这台出口相关的有效设置（自己的规则、经哪台、那台的规则）。
-#[derive(PartialEq, serde::Serialize)]
+/// 计划用：这台出口相关的有效设置（自己的规则、监听 IP、经哪台、那台的出口地址与规则）。
+#[derive(Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Effective {
   pub egress: Option<EgressSpec>,
+  pub serve_bind: Option<String>,
   pub via: Vec<String>,
+  pub via_exits: Vec<String>,
   pub via_rules: Vec<Option<EgressSpec>>,
   pub strict: bool,
 }
 
-pub fn effective(
+pub(crate) fn effective(
   server: &str,
   world: &crate::world::World,
+  net: &crate::render::Net,
 ) -> Option<Effective> {
   let settings = &world.servers.get(server)?.settings;
   let via: Vec<_> =
@@ -248,6 +252,24 @@ pub fn effective(
   if settings.egress.is_none() && via.is_empty() {
     return None;
   }
+  let serve_bind = settings
+    .egress
+    .as_ref()
+    .and_then(|_| net.private.get(server).map(|a| a.ip.clone()));
+  let via_exits = via
+    .iter()
+    .map(|exit| {
+      if wharf_api_types::egress::upstream_url(exit).is_some() {
+        exit.clone()
+      } else {
+        net
+          .private
+          .get(exit)
+          .map(|a| crate::render::host_port(&a.ip, SERVE_PORT))
+          .unwrap_or_default()
+      }
+    })
+    .collect();
   let via_rules = via
     .iter()
     .map(|exit| {
@@ -259,10 +281,50 @@ pub fn effective(
     .collect();
   Some(Effective {
     egress: settings.egress.clone(),
+    serve_bind,
     via,
+    via_exits,
     via_rules,
     strict: settings.egress_strict,
   })
+}
+
+/// 核对 agent 上报的运行态是否与当前期望出口一致（旧 agent 无 runtime 字段时不调用）。
+pub(crate) fn runtime_matches(
+  desired: Option<&Effective>,
+  runtime: &EgressRuntimeState,
+) -> bool {
+  let Some(eff) = desired else {
+    return runtime.serve_bind.is_none() && runtime.exits.is_empty();
+  };
+  if runtime.serve_bind != eff.serve_bind {
+    return false;
+  }
+  if eff.via.is_empty() {
+    return runtime.exits.is_empty();
+  }
+  if runtime.exits != eff.via_exits {
+    return false;
+  }
+  let (want_all, want_domains, want_strict) =
+    if wharf_api_types::egress::upstream_url(&eff.via[0]).is_some() {
+      let rules = eff.egress.as_ref();
+      (
+        rules.is_none_or(|r| r.all),
+        rules.map_or_else(Vec::new, EgressSpec::domains),
+        false,
+      )
+    } else {
+      let rules = eff.via_rules.first().and_then(Option::as_ref);
+      (
+        rules.is_some_and(|r| r.all),
+        rules.map_or_else(Vec::new, EgressSpec::domains),
+        eff.strict,
+      )
+    };
+  runtime.all == want_all
+    && runtime.domains == want_domains
+    && runtime.strict == want_strict
 }
 
 /// 没有就生成口令，返回它。
@@ -511,5 +573,73 @@ mod tests {
     assert!(err.hint.unwrap().contains("wharf egress --off"));
     validate_api_via(&current, &desired, None).unwrap();
     validate_api_via(&current, &current, Some("vultr")).unwrap();
+  }
+
+  #[test]
+  fn egress_plan_detects_ip_and_runtime_drift() {
+    let mut world = World::default();
+    world.servers.insert(
+      "exit1".into(),
+      ServerRow {
+        settings: serde_json::from_value(json!({
+          "egress": {"presets": ["github"]}
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    world.servers.insert(
+      "app1".into(),
+      ServerRow {
+        settings: serde_json::from_value(json!({
+          "via": "exit1"
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let mut net_before = crate::render::Net::default();
+    net_before.private.insert(
+      "exit1".into(),
+      wharf_api_types::spec::PrivateAddr {
+        network: wharf_api_types::spec::PrivateNetwork::Tailscale,
+        ip: "100.64.0.1".into(),
+      },
+    );
+    let mut net_after = crate::render::Net::default();
+    net_after.private.insert(
+      "exit1".into(),
+      wharf_api_types::spec::PrivateAddr {
+        network: wharf_api_types::spec::PrivateNetwork::Tailscale,
+        ip: "100.64.0.9".into(),
+      },
+    );
+
+    let before_exit =
+      effective("exit1", &world, &net_before).unwrap();
+    let after_exit = effective("exit1", &world, &net_after).unwrap();
+    assert_ne!(before_exit, after_exit);
+    assert_eq!(after_exit.serve_bind.as_deref(), Some("100.64.0.9"));
+
+    let before_app = effective("app1", &world, &net_before).unwrap();
+    let after_app = effective("app1", &world, &net_after).unwrap();
+    assert_ne!(before_app, after_app);
+    assert_eq!(after_app.via_exits, vec!["100.64.0.9:8118"]);
+
+    let dead_runtime = EgressRuntimeState::default();
+    assert!(!runtime_matches(Some(&after_exit), &dead_runtime));
+    let stale_runtime = EgressRuntimeState {
+      serve_bind: None,
+      exits: vec!["100.64.0.1:8118".into()],
+      all: false,
+      domains: after_exit.egress.as_ref().unwrap().domains(),
+      strict: false,
+    };
+    assert!(!runtime_matches(Some(&after_app), &stale_runtime));
+    let synced_runtime = EgressRuntimeState {
+      exits: vec!["100.64.0.9:8118".into()],
+      ..stale_runtime
+    };
+    assert!(runtime_matches(Some(&after_app), &synced_runtime));
   }
 }

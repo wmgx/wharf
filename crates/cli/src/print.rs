@@ -585,7 +585,10 @@ pub fn status(s: &Status) {
           "  {}  →  跳转 {}  经 {}",
           r.url,
           target,
-          r.gateway.as_deref().unwrap_or("-")
+          r.live_gateway
+            .as_deref()
+            .or(r.gateway.as_deref())
+            .unwrap_or("-")
         );
         continue;
       }
@@ -598,7 +601,10 @@ pub fn status(s: &Status) {
         r.url,
         r.spec.service,
         r.spec.port.as_deref().unwrap_or("默认端口"),
-        r.gateway.as_deref().unwrap_or("-"),
+        r.live_gateway
+          .as_deref()
+          .or(r.gateway.as_deref())
+          .unwrap_or("-"),
         r.upstream.as_deref().unwrap_or("-")
       );
     }
@@ -765,7 +771,10 @@ fn external_upstream_line(
       .as_deref()
       .or(r.spec.upstream.as_deref())
       .unwrap_or("-"),
-    r.gateway.as_deref().unwrap_or("-")
+    r.live_gateway
+      .as_deref()
+      .or(r.gateway.as_deref())
+      .unwrap_or("-")
   )
 }
 

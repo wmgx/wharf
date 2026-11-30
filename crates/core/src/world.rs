@@ -458,6 +458,11 @@ impl World {
               "流量重置日要在 1 到 28 之间",
             ));
           }
+          if settings.traffic_quota_gb == Some(0) {
+            return Err(ApiError::invalid(
+              "月流量额度须大于 0，关闭请留空",
+            ));
+          }
           if let Some(v) = &settings.renew_at
             && chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
               .is_err()
@@ -558,6 +563,7 @@ impl World {
           let old = self.services.get(name);
           crate::host_access::validate_adopt(
             self,
+            &spec.server,
             name,
             old,
             adopt.as_ref(),

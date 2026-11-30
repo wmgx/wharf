@@ -348,7 +348,36 @@ async fn record(s: &AppState, result: ExternalStatus) {
   }
 }
 
+fn merge_fetch_error(
+  existing: Option<&ExternalStatus>,
+  name: &str,
+  page: &Page,
+  error: &FetchError,
+) -> ExternalStatus {
+  if let Some(prev) = existing
+    && prev.enabled == page.enabled
+    && prev.url == page.url
+    && prev.indicator.as_deref().and_then(severity) == Some(true)
+  {
+    let mut kept = prev.clone();
+    kept.checked_at = Some(Utc::now());
+    let note = format!("最近刷新失败（{}）", error.reason());
+    if !kept.description.contains(&note) {
+      kept.description = if kept.description.is_empty() {
+        note
+      } else {
+        format!("{}；{note}", kept.description)
+      };
+    }
+    return kept;
+  }
+  unavailable(name, page, error)
+}
+
 pub async fn refresh(s: &AppState) -> Result<(), ApiError> {
+  if s.core_move.frozen() {
+    return Ok(());
+  }
   // 加减条目与后台检查互斥，避免关掉后还写回一条旧检查结果。
   let _update = UPDATE.lock().await;
   let pages = pages(s).await?;
@@ -358,18 +387,38 @@ pub async fn refresh(s: &AppState) -> Result<(), ApiError> {
     .filter(|(_, p)| p.enabled)
     .map(|(name, _)| name.clone())
     .collect();
-  rules::retain_subjects(s, "external_incident", &keep).await;
-  futures_util::future::join_all(
+  let fetched = futures_util::future::join_all(
     pages.iter().filter(|(_, p)| p.enabled).map(
       |(name, page)| async move {
-        let result = check(name, page)
-          .await
-          .unwrap_or_else(|e| unavailable(name, page, &e));
-        record(s, result).await;
+        let res = check(name, page).await;
+        (name.clone(), page.clone(), res)
       },
     ),
   )
   .await;
+  let results: Vec<ExternalStatus> = {
+    let cache = CACHE.read().ok();
+    fetched
+      .into_iter()
+      .map(|(name, page, res)| match res {
+        Ok(status) => status,
+        Err(e) => merge_fetch_error(
+          cache.as_ref().and_then(|c| c.get(&name)),
+          &name,
+          &page,
+          &e,
+        ),
+      })
+      .collect()
+  };
+  let Some(_write) = s.core_move.background_write("检查外部服务")
+  else {
+    return Ok(());
+  };
+  rules::retain_subjects(s, "external_incident", &keep).await;
+  for result in results {
+    record(s, result).await;
+  }
   Ok(())
 }
 
@@ -719,5 +768,49 @@ mod tests {
       unavailable("Docker Hub", &page, &err).description,
       "状态页查不到（超时）"
     );
+  }
+
+  #[test]
+  fn external_status_preserves_outage_on_fetch_error() {
+    let page = Page {
+      url: "https://status.example.test".into(),
+      enabled: true,
+    };
+    let outage = ExternalStatus {
+      name: "Cloudflare".into(),
+      url: page.url.clone(),
+      enabled: true,
+      indicator: Some("major".into()),
+      description: "Partial System Outage".into(),
+      incidents: vec![ExternalIncident {
+        name: "API outage".into(),
+        url: "https://status.example.test/incidents/1".into(),
+      }],
+      checked_at: Some(Utc::now()),
+    };
+    let kept = merge_fetch_error(
+      Some(&outage),
+      "Cloudflare",
+      &page,
+      &FetchError::Timeout,
+    );
+    assert_eq!(kept.indicator.as_deref(), Some("major"));
+    assert_eq!(kept.incidents.len(), 1);
+    assert!(kept.description.contains("Partial System Outage"));
+    assert!(kept.description.contains("超时"));
+
+    // 正常状态遇到抓取失败仍降级为 unavailable。
+    let ok_prev = ExternalStatus {
+      indicator: Some("none".into()),
+      incidents: vec![],
+      ..outage
+    };
+    let dropped = merge_fetch_error(
+      Some(&ok_prev),
+      "Cloudflare",
+      &page,
+      &FetchError::Timeout,
+    );
+    assert_eq!(dropped.indicator, None);
   }
 }

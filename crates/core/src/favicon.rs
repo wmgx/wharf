@@ -17,11 +17,14 @@ use tokio::sync::{Mutex, OnceCell, Semaphore};
 use wharf_api_types::view::Perm;
 
 use crate::{
-  api::ApiResult, auth::Auth, db, render::Net, snapshot::Snapshot,
-  state::AppState, views, world::World,
+  api::ApiResult,
+  auth::Auth,
+  snapshot::{self, Snapshot},
+  state::AppState,
+  views,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(3);
+const TIMEOUT: Duration = Duration::from_secs(5);
 const TTL: Duration = Duration::from_secs(300);
 const MAX_BYTES: usize = 128 * 1024;
 const MAX_ENTRIES: usize = 128;
@@ -33,6 +36,48 @@ static REQUESTS: Semaphore = Semaphore::const_new(8);
 #[derive(Deserialize)]
 pub(crate) struct IconQuery {
   origin: String,
+}
+
+fn is_allowed_origin(snap: &Snapshot, url: &Url) -> bool {
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  let origin = url.origin();
+  let same_origin = |value: &str| {
+    Url::parse(value).is_ok_and(|u| u.origin() == origin)
+  };
+  let net = snap.net(&snap.world);
+  views::route_view(snap, &net, host)
+    .is_some_and(|route| same_origin(&route.url))
+    || snap
+      .world
+      .bookmarks
+      .values()
+      .any(|b| same_origin(&b.spec.url))
+    || snap.world.edge_apps.iter().any(|(name, row)| {
+      row
+        .spec
+        .domains
+        .iter()
+        .any(|d| same_origin(&format!("https://{d}")))
+        || views::edge_view(snap, name)
+          .and_then(|edge| edge.live?.url)
+          .is_some_and(|value| same_origin(&value))
+    })
+    || snap
+      .edge_domains
+      .iter()
+      .any(|d| same_origin(&format!("https://{}", d.hostname)))
+}
+
+fn literal_ip_blocked(url: &Url) -> bool {
+  let Some(host) = url.host_str() else {
+    return true;
+  };
+  host
+    .trim_matches(['[', ']'])
+    .parse::<IpAddr>()
+    .is_ok_and(|ip| !public_ip(ip))
 }
 
 pub(crate) async fn get(
@@ -48,8 +93,17 @@ pub(crate) async fn get(
   else {
     return Ok(Json(None));
   };
-  let origin = url.origin();
-  let key = origin.ascii_serialization();
+  if literal_ip_blocked(&url) {
+    return Ok(Json(None));
+  }
+  // 先校验白名单再写缓存，避免未配置域名挤占缓存槽位。
+  let Ok(snap) = snapshot::load(&state.db).await else {
+    return Ok(Json(None));
+  };
+  if !is_allowed_origin(&snap, &url) {
+    return Ok(Json(None));
+  }
+  let key = url.origin().ascii_serialization();
   let cached = {
     let now = Instant::now();
     let mut cache = CACHE.lock().await;
@@ -70,56 +124,13 @@ pub(crate) async fn get(
       icon
     }
   };
+  let proxy = crate::egress::api_proxy(&snap).map(|(_, p)| p);
 
   let icon = cached
     .get_or_init(|| async {
       tokio::time::timeout(TIMEOUT, async {
         let _permit = REQUESTS.acquire().await.ok()?;
-        let snap = state
-          .db
-          .call(|conn| {
-            let edge_cache = db::edge_cache(conn)?
-              .into_iter()
-              .filter_map(|(key, (data, _))| {
-                Some((
-                  key.strip_prefix("app:")?.to_owned(),
-                  serde_json::from_str(&data).ok()?,
-                ))
-              })
-              .collect();
-            Ok(Snapshot {
-              world: World::from_rows(db::all_resources(conn)?)?,
-              edge_cache,
-              ..Snapshot::default()
-            })
-          })
-          .await
-          .ok()?;
-        let same_origin = |value: &str| {
-          Url::parse(value).is_ok_and(|u| u.origin() == origin)
-        };
-        let host = url.host_str()?;
-        let configured =
-          views::route_view(&snap, &Net::default(), host)
-            .is_some_and(|route| same_origin(&route.url))
-            || snap
-              .world
-              .bookmarks
-              .values()
-              .any(|b| same_origin(&b.spec.url))
-            || snap.world.edge_apps.iter().any(|(name, row)| {
-              if let Some(domain) = row.spec.domains.first() {
-                same_origin(&format!("https://{domain}"))
-              } else {
-                views::edge_view(&snap, name)
-                  .and_then(|edge| edge.live?.url)
-                  .is_some_and(|value| same_origin(&value))
-              }
-            });
-        if !configured {
-          return None;
-        }
-        fetch(&url).await
+        fetch(&url, proxy).await
       })
       .await
       .ok()
@@ -162,35 +173,20 @@ fn public_ip(ip: IpAddr) -> bool {
   }
 }
 
-async fn fetch(url: &Url) -> Option<String> {
-  let host = url.host_str()?;
-  let port = url.port_or_known_default()?;
-  let addresses =
-    tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-      .await
-      .ok()?
-      .filter(|addr| public_ip(addr.ip()))
-      .collect::<Vec<_>>();
-  if addresses.is_empty() {
-    return None;
-  }
-  let origin = url.origin();
-  // 固定使用检查过的地址，跳转也必须留在同一来源。
-  let client = Client::builder()
-    .no_proxy()
-    .resolve_to_addrs(host, &addresses)
-    .redirect(Policy::custom(move |attempt| {
-      if attempt.previous().len() <= 3
-        && web_url(attempt.url())
-        && attempt.url().origin() == origin
-      {
-        attempt.follow()
-      } else {
-        attempt.stop()
-      }
-    }))
-    .build()
-    .ok()?;
+fn same_origin_redirect(origin: String) -> Policy {
+  Policy::custom(move |attempt| {
+    if attempt.previous().len() <= 3
+      && web_url(attempt.url())
+      && attempt.url().origin().ascii_serialization() == origin
+    {
+      attempt.follow()
+    } else {
+      attempt.stop()
+    }
+  })
+}
+
+async fn read_icon(client: &Client, url: &Url) -> Option<String> {
   let mut response = client
     .get(url.join("/favicon.ico").ok()?)
     .header(header::ACCEPT, "image/*")
@@ -220,6 +216,45 @@ async fn fetch(url: &Url) -> Option<String> {
     bytes.extend_from_slice(&chunk);
   }
   data_url(&bytes, svg)
+}
+
+async fn fetch(
+  url: &Url,
+  proxy: Option<reqwest::Proxy>,
+) -> Option<String> {
+  if literal_ip_blocked(url) {
+    return None;
+  }
+  let origin = url.origin().ascii_serialization();
+  // 配了控制面出口代理时优先走代理（代理侧已执行 PublicOnly SSRF 防护），失败再回落直连。
+  if let Some(proxy) = proxy
+    && let Ok(client) = Client::builder()
+      .proxy(proxy)
+      .redirect(same_origin_redirect(origin.clone()))
+      .build()
+    && let Some(icon) = read_icon(&client, url).await
+  {
+    return Some(icon);
+  }
+  let host = url.host_str()?;
+  let port = url.port_or_known_default()?;
+  let addresses =
+    tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+      .await
+      .ok()?
+      .filter(|addr| public_ip(addr.ip()))
+      .collect::<Vec<_>>();
+  if addresses.is_empty() {
+    return None;
+  }
+  // 固定使用检查过的地址，跳转也必须留在同一来源。
+  let client = Client::builder()
+    .no_proxy()
+    .resolve_to_addrs(host, &addresses)
+    .redirect(same_origin_redirect(origin))
+    .build()
+    .ok()?;
+  read_icon(&client, url).await
 }
 
 fn data_url(bytes: &[u8], svg: bool) -> Option<String> {
@@ -267,5 +302,75 @@ mod tests {
     assert!(!public_ip("100.64.0.1".parse().unwrap()));
     assert!(!public_ip("::ffff:127.0.0.1".parse().unwrap()));
     assert!(!public_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+  }
+
+  #[tokio::test]
+  async fn favicon_allows_edge_domains_checks_allowlist_before_cache_and_blocks_private_ip()
+   {
+    let mut snap = Snapshot::default();
+    snap.world.edge_apps.insert(
+      "docs".into(),
+      crate::world::EdgeRow {
+        spec: serde_json::from_value(serde_json::json!({
+          "account": "cf",
+          "kind": "pages",
+          "domains": ["first.example.com", "second.example.com"]
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    snap.edge_domains.push(crate::db::EdgeDomainRow {
+      hostname: "extra.example.org".into(),
+      app: "docs".into(),
+      account: "cf".into(),
+      kind: "pages".into(),
+      project: "docs".into(),
+    });
+    assert!(is_allowed_origin(
+      &snap,
+      &Url::parse("https://second.example.com").unwrap()
+    ));
+    assert!(is_allowed_origin(
+      &snap,
+      &Url::parse("https://extra.example.org").unwrap()
+    ));
+    assert!(!is_allowed_origin(
+      &snap,
+      &Url::parse("https://evil.example.net").unwrap()
+    ));
+    assert!(literal_ip_blocked(
+      &Url::parse("http://127.0.0.1:8080").unwrap()
+    ));
+    assert!(literal_ip_blocked(
+      &Url::parse("http://100.64.0.5").unwrap()
+    ));
+    assert!(!literal_ip_blocked(
+      &Url::parse("https://1.1.1.1").unwrap()
+    ));
+
+    // 未在白名单内的来源直接返回 None，且不写入 CACHE。
+    let state = crate::rules::tests::test_state();
+    let auth = Auth {
+      name: "admin".into(),
+      perms: std::collections::BTreeSet::from([Perm::Read]),
+      expires_at: None,
+      allowed_from: vec![],
+      services: None,
+      human: true,
+    };
+    let unconfigured = "https://not-configured-p30-8.example.invalid";
+    let Json(res) = get(
+      State(state),
+      auth,
+      Query(IconQuery {
+        origin: unconfigured.into(),
+      }),
+    )
+    .await
+    .unwrap();
+    assert!(res.is_none());
+    let cache = CACHE.lock().await;
+    assert!(!cache.contains_key(unconfigured));
   }
 }

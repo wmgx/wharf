@@ -431,12 +431,98 @@ async fn oom_alert_names_compose_limit_with_empty_override() {
     "s1",
     db::now_ms(),
     Some(vec!["web".into()]),
+    vec![],
   )
   .await;
   assert!(with(|m| {
     m.firing[&("oom_killed".into(), "web".into())]
       .body
       .contains("Compose 上限 256")
+  }));
+}
+
+#[tokio::test]
+async fn oom_records_subcontainer_and_infra_without_dropping() {
+  use wharf_api_types::agent::OomEvent;
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "web").await;
+  state
+    .db
+    .call(|c| {
+      c.execute_batch(
+        "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at, instance_id)
+         SELECT 'web', 's1', 'r1', 'v1', '', '[]', 1, json_extract(meta, '$.instance_id')
+         FROM resources WHERE kind = 'service' AND name = 'web';
+         INSERT INTO tasks (name, spec, created_at, updated_at) VALUES
+           ('nightly', '{\"server\":\"s1\",\"kind\":\"script\",\"runtime\":\"shell\",\"code\":\"echo ok\",\"schedule\":\"0 1 * * *\"}', 1, 1);",
+      )
+      .map_err(db::sql_err)
+    })
+    .await
+    .unwrap();
+  let now = db::now_ms();
+  crate::oom::record_at(
+    &state,
+    "s1",
+    now,
+    Some(vec!["web".into()]),
+    vec![
+      OomEvent {
+        at_ms: now,
+        container: "web-worker-1".into(),
+        project: Some("web".into()),
+        service: Some("worker".into()),
+        task: None,
+      },
+      OomEvent {
+        at_ms: now,
+        container: "wharf-agent".into(),
+        project: None,
+        service: None,
+        task: None,
+      },
+      OomEvent {
+        at_ms: now,
+        container: "wharf-task-nightly".into(),
+        project: None,
+        service: None,
+        task: Some("nightly".into()),
+      },
+    ],
+  )
+  .await;
+  assert!(with(|m| {
+    m.firing[&("oom_killed".into(), "web".into())]
+      .body
+      .contains("容器 worker")
+  }));
+  assert!(with(|m| {
+    m.firing.contains_key(&(
+      "infra_oom_killed".into(),
+      "server:s1:wharf-agent".into(),
+    )) && m.firing.contains_key(&(
+      "infra_oom_killed".into(),
+      "task:nightly".into(),
+    ))
+  }));
+  let snap = crate::snapshot::load(&state.db).await.unwrap();
+  let issues = crate::oom::issues(&snap.world);
+  assert!(issues.iter().any(|i| i.code == "oom_killed"));
+  assert!(issues.iter().any(|i| {
+    i.code == "infra_oom_killed"
+      && i
+        .subject
+        .as_ref()
+        .is_some_and(|s| s.kind == "server" && s.name == "s1")
+  }));
+  assert!(issues.iter().any(|i| {
+    i.code == "infra_oom_killed"
+      && i
+        .subject
+        .as_ref()
+        .is_some_and(|s| s.kind == "task" && s.name == "nightly")
   }));
 }
 

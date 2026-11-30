@@ -7,7 +7,8 @@ use std::{
 };
 
 use wharf_api_types::agent::{
-  ComponentMetrics, Metrics, ProjectMetrics, TRIAL_PROJECT_PREFIX,
+  ComponentMetrics, Metrics, OomEvent as ApiOomEvent, ProjectMetrics,
+  TRIAL_PROJECT_PREFIX,
 };
 
 use crate::{docker::Docker, exec::Ctx};
@@ -17,6 +18,8 @@ const STATS_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub struct Sampler {
   prev: Option<Prev>,
+  gateway_per_gw:
+    HashMap<String, HashMap<String, crate::gw_stats::Totals>>,
   gateway:
     Option<(Instant, HashMap<String, crate::gw_stats::Totals>)>,
   events_since: Option<u64>,
@@ -43,7 +46,12 @@ impl Sampler {
     disk: Option<crate::report::DiskSample>,
     ctx: &Ctx,
   ) -> Option<Metrics> {
-    let gw_now = crate::gw_stats::collect().await;
+    let (gw_present, gw_fetched) = crate::gw_stats::collect().await;
+    let gw_now = crate::gw_stats::merge_gateways(
+      &mut self.gateway_per_gw,
+      &gw_present,
+      gw_fetched,
+    );
     let now = Instant::now();
     let hosts = match self.gateway.replace((now, gw_now.clone())) {
       Some((at, old)) => crate::gw_stats::diff(
@@ -96,7 +104,7 @@ impl Sampler {
       |delta: u64, secs: f64| (delta as f64 / secs).round() as u64;
     let rx_bytes = net.0.saturating_sub(prev.net.0);
     let tx_bytes = net.1.saturating_sub(prev.net.1);
-    let oom = if let Some(since) =
+    let (oom, oom_events_list) = if let Some(since) =
       self.events_since.filter(|since| *since <= unix_now)
     {
       let from = since.max(unix_now.saturating_sub(600));
@@ -104,7 +112,7 @@ impl Sampler {
       self.accept_oom(unix_now, events)
     } else {
       self.events_since = Some(unix_now);
-      None
+      (None, Vec::new())
     };
     let (total, idle) = (
       cpu.0.saturating_sub(prev.cpu.0),
@@ -174,6 +182,7 @@ impl Sampler {
       projects,
       hosts,
       oom,
+      oom_events: oom_events_list,
       swap_used: swap.map(|(used, _)| used),
       swap_total: swap.map(|(_, total)| total),
       swap_in_ps,
@@ -186,29 +195,35 @@ impl Sampler {
     &mut self,
     until: u64,
     events: Option<Vec<OomEvent>>,
-  ) -> Option<Vec<String>> {
-    let events = events?;
+  ) -> (Option<Vec<String>>, Vec<ApiOomEvent>) {
+    let Some(events) = events else {
+      return (None, Vec::new());
+    };
     self.events_since = Some(until);
     let cutoff = until.saturating_sub(120) * 1_000_000_000;
     self.seen_oom.retain(|(at, _)| *at >= cutoff);
     let mut projects = BTreeSet::new();
+    let mut out_events = Vec::new();
     for event in events {
       let key = (event.at, event.id);
       if !self.seen_oom.contains(&key) {
         if event.at >= cutoff {
           self.seen_oom.push_back(key);
         }
-        projects.insert(event.project);
+        if let Some(p) = &event.event.project {
+          projects.insert(p.clone());
+        }
+        out_events.push(event.event);
       }
     }
-    Some(projects.into_iter().collect())
+    (Some(projects.into_iter().collect()), out_events)
   }
 }
 
 struct OomEvent {
   at: u64,
   id: String,
-  project: String,
+  event: ApiOomEvent,
 }
 
 async fn oom_events(
@@ -230,7 +245,7 @@ async fn oom_events(
       "--filter".into(),
       "event=oom".into(),
       "--format".into(),
-      "{{.TimeNano}} {{.Actor.ID}} {{index .Actor.Attributes \"com.docker.compose.project\"}}".into(),
+      "{{json .}}".into(),
     ])
     .timeout(STATS_TIMEOUT)
     .run(ctx)
@@ -248,22 +263,94 @@ async fn oom_events(
   }
 }
 
+fn non_empty_attr(
+  attrs: Option<&serde_json::Map<String, serde_json::Value>>,
+  key: &str,
+) -> Option<String> {
+  attrs
+    .and_then(|a| a.get(key))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty() && *s != "<no value>")
+    .map(str::to_string)
+}
+
+fn is_wharf_standalone(container: &str, system_label: bool) -> bool {
+  system_label
+    || container == "wharf-core"
+    || container == "wharf-agent"
+    || container.starts_with("wharf-core-")
+    || container.starts_with("wharf-agent-")
+    || container.starts_with("wharf-task-")
+}
+
 fn parse_oom(text: &str) -> Vec<OomEvent> {
   text
     .lines()
     .filter_map(|line| {
-      let mut fields = line.splitn(3, ' ');
-      let at = fields.next()?.parse().ok()?;
-      let id = fields.next()?;
-      let project = fields.next()?.trim();
-      (!id.is_empty()
-        && !project.is_empty()
-        && project != "<no value>")
-        .then(|| OomEvent {
-          at,
-          id: id.into(),
-          project: project.into(),
-        })
+      let line = line.trim();
+      if line.is_empty() {
+        return None;
+      }
+      let v: serde_json::Value = serde_json::from_str(line).ok()?;
+      let at =
+        v.get("timeNano").and_then(|n| n.as_u64()).or_else(|| {
+          v.get("time")
+            .and_then(|n| n.as_u64())
+            .map(|s| s.saturating_mul(1_000_000_000))
+        })?;
+      let id = v
+        .get("Actor")
+        .and_then(|a| a.get("ID"))
+        .and_then(|s| s.as_str())
+        .or_else(|| v.get("id").and_then(|s| s.as_str()))
+        .unwrap_or("")
+        .trim();
+      if id.is_empty() {
+        return None;
+      }
+      let attrs = v
+        .get("Actor")
+        .and_then(|a| a.get("Attributes"))
+        .and_then(|a| a.as_object());
+      let container = non_empty_attr(attrs, "name")
+        .map(|s| s.trim_start_matches('/').to_string())
+        .unwrap_or_default();
+      let project =
+        non_empty_attr(attrs, "com.docker.compose.project");
+      let service =
+        non_empty_attr(attrs, "com.docker.compose.service");
+      let task = non_empty_attr(attrs, "wharf.task").or_else(|| {
+        container
+          .strip_prefix("wharf-task-")
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+      });
+      let system_label =
+        non_empty_attr(attrs, "wharf.system").is_some();
+      if project
+        .as_deref()
+        .is_some_and(|p| p.starts_with(TRIAL_PROJECT_PREFIX))
+      {
+        return None;
+      }
+      if project.is_none()
+        && task.is_none()
+        && !is_wharf_standalone(&container, system_label)
+      {
+        return None;
+      }
+      Some(OomEvent {
+        at,
+        id: id.into(),
+        event: ApiOomEvent {
+          at_ms: (at / 1_000_000) as i64,
+          container,
+          project,
+          service,
+          task,
+        },
+      })
     })
     .collect()
 }
@@ -514,19 +601,53 @@ mod tests {
       events_since: Some(5),
       ..Sampler::default()
     };
-    assert_eq!(sampler.accept_oom(10, None), None);
+    assert_eq!(sampler.accept_oom(10, None), (None, vec![]));
     assert_eq!(sampler.events_since, Some(5));
     let events = || {
-      Some(parse_oom(
-        "10000000000 c1 web\n10000000000 c2 <no value>\n",
-      ))
+      Some(parse_oom(concat!(
+        r#"{"timeNano":10000000000,"Actor":{"ID":"c1","Attributes":{"name":"web-db-1","com.docker.compose.project":"web","com.docker.compose.service":"db"}}}"#,
+        "\n",
+        r#"{"timeNano":10000000000,"Actor":{"ID":"c2","Attributes":{"name":"random-other"}}}"#,
+        "\n",
+      )))
     };
-    assert_eq!(
-      sampler.accept_oom(10, events()),
-      Some(vec!["web".into()])
-    );
+    let (projects, details) = sampler.accept_oom(10, events());
+    assert_eq!(projects, Some(vec!["web".into()]));
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].service.as_deref(), Some("db"));
     assert_eq!(sampler.events_since, Some(10));
-    assert_eq!(sampler.accept_oom(11, events()), Some(vec![]));
+    assert_eq!(
+      sampler.accept_oom(11, events()),
+      (Some(vec![]), vec![])
+    );
+  }
+
+  #[test]
+  fn parse_oom_keeps_infra_task_and_subcontainer() {
+    let raw = concat!(
+      r#"{"timeNano":1700000000000000000,"Actor":{"ID":"c1","Attributes":{"name":"shop-worker-1","com.docker.compose.project":"shop","com.docker.compose.service":"worker"}}}"#,
+      "\n",
+      r#"{"timeNano":1700000000000000001,"Actor":{"ID":"c2","Attributes":{"name":"wharf-agent"}}}"#,
+      "\n",
+      r#"{"timeNano":1700000000000000002,"Actor":{"ID":"c3","Attributes":{"name":"wharf-task-nightly","wharf.task":"nightly"}}}"#,
+      "\n",
+      r#"{"timeNano":1700000000000000003,"Actor":{"ID":"c4","Attributes":{"name":"wharf-gw-main-caddy-1","com.docker.compose.project":"wharf-gw-main","com.docker.compose.service":"caddy"}}}"#,
+      "\n",
+      r#"{"timeNano":1700000000000000004,"Actor":{"ID":"c5","Attributes":{"name":"wharf-try-app-1","com.docker.compose.project":"wharf-try-app"}}}"#,
+      "\n",
+      r#"{"timeNano":1700000000000000005,"Actor":{"ID":"c6","Attributes":{"name":"unmanaged-nginx"}}}"#,
+      "\n",
+    );
+    let got = parse_oom(raw);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[0].event.project.as_deref(), Some("shop"));
+    assert_eq!(got[0].event.service.as_deref(), Some("worker"));
+    assert_eq!(got[1].event.container, "wharf-agent");
+    assert_eq!(got[2].event.task.as_deref(), Some("nightly"));
+    assert_eq!(
+      got[3].event.project.as_deref(),
+      Some("wharf-gw-main")
+    );
   }
 
   #[test]

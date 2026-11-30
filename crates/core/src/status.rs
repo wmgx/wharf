@@ -12,6 +12,7 @@ pub struct Inputs<'a> {
   pub want_running: bool,
   pub expected_components: &'a [String],
   pub desired_hash: Option<String>,
+  pub desired_error: Option<String>,
   pub applied: Option<&'a Applied>,
   /// 这台服务器的查询结果；`None` 表示没查。
   pub live: Option<&'a Result<&'a ProjectState, &'a ApiError>>,
@@ -43,7 +44,7 @@ pub fn service_status(i: Inputs<'_>) -> ServiceStatus {
   }
   let error = match i.live {
     Some(Err(e)) => Some(e.message.clone()),
-    _ => None,
+    _ => i.desired_error.clone(),
   };
   let health = health_of(containers);
   let (tone, summary) = summarize(
@@ -166,6 +167,9 @@ fn summarize(
     Health::Starting => return (Tone::Warn, "启动中".into()),
     _ => {}
   }
+  if i.desired_error.is_some() {
+    return (Tone::Warn, "配置渲染失败".into());
+  }
   if let Some(applied) = applied {
     if i.desired_hash.as_deref().is_some_and(|d| d != applied) {
       return (Tone::Warn, "配置有改动，未部署".into());
@@ -273,6 +277,7 @@ mod tests {
       want_running,
       expected_components,
       desired_hash: None,
+      desired_error: None,
       applied: None,
       live: Some(&Ok(&p)),
       last_op: None,
@@ -337,6 +342,7 @@ mod tests {
         want_running: true,
         expected_components: &[],
         desired_hash: Some(desired.into()),
+        desired_error: None,
         applied: Some(&applied),
         live: Some(&live),
         last_op: op,

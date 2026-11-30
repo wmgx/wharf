@@ -375,7 +375,7 @@ pub enum Command {
     #[arg(long, conflicts_with = "apply")]
     detect_only: bool,
     #[command(flatten)]
-    build: BuildOpts,
+    build: Box<BuildOpts>,
     #[command(flatten)]
     ops: Box<DeployOps>,
     #[command(flatten)]
@@ -540,7 +540,7 @@ pub enum Command {
   /// 在浏览器中以人类会话打开宿主机终端。
   Shell { server: String },
   /// 操作记录和登录记录：谁在什么时候做了什么。
-  Audit(audit::AuditArgs),
+  Audit(Box<audit::AuditArgs>),
   /// 查看资源被哪些对象引用。
   Refs { target: String },
   /// 查看路由、入口和服务的拓扑。
@@ -3357,20 +3357,26 @@ async fn main() {
   if let Some(reason) = &cli.reason {
     let _ = client::REASON.set(reason.clone());
   }
-  let key: Vec<String> = std::env::args()
-    .skip(1)
-    .filter(|a| {
-      a != "--changed"
-        && !a.starts_with("--changed=")
-        && a != "--include-volatile"
+  let changed_url = cli
+    .url
+    .clone()
+    .or_else(|| std::env::var("WHARF_URL").ok())
+    .or_else(|| {
+      client::Config::load_checked().ok().and_then(|cfg| cfg.url)
     })
-    .collect();
+    .unwrap_or_default();
+  let matched_cmd_path = command_paths::matched_path(&matches);
+  let canonical_cmd_path =
+    command_paths::business_path(&matched_cmd_path);
+  let canonical_args = collect_changed_args(&matches);
   view::set(
     cli.page_size.map(|size| (size, cli.page)),
-    cli
-      .changed
-      .as_deref()
-      .map(|cursor| (cursor, key.as_slice())),
+    cli.changed.as_deref().map(|cursor| view::ChangedKey {
+      cursor,
+      url: changed_url.as_str(),
+      cmd_path: canonical_cmd_path,
+      args: &canonical_args,
+    }),
     cli.include_volatile,
   );
   let as_json = cli.json;
@@ -3391,6 +3397,49 @@ async fn main() {
     }
   };
   std::process::exit(code);
+}
+
+fn collect_changed_args(
+  matches: &clap::ArgMatches,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+  let mut out = std::collections::BTreeMap::new();
+  let mut cur = Some(matches);
+  let mut depth = 0usize;
+  while let Some(m) = cur {
+    for id in m.ids() {
+      let key = id.as_str();
+      if matches!(
+        key,
+        "changed"
+          | "include_volatile"
+          | "json"
+          | "quiet"
+          | "url"
+          | "token"
+          | "reason"
+      ) {
+        continue;
+      }
+      if m.value_source(key)
+        != Some(clap::parser::ValueSource::CommandLine)
+      {
+        continue;
+      }
+      let vals: Vec<String> = if let Some(raw) = m.get_raw(key) {
+        raw.map(|s| s.to_string_lossy().into_owned()).collect()
+      } else if let Ok(Some(b)) = m.try_get_one::<bool>(key) {
+        vec![b.to_string()]
+      } else if let Ok(Some(n)) = m.try_get_one::<u8>(key) {
+        vec![n.to_string()]
+      } else {
+        vec!["true".into()]
+      };
+      out.insert(format!("{depth}:{key}"), vals);
+    }
+    depth += 1;
+    cur = m.subcommand().map(|(_, sub)| sub);
+  }
+  out
 }
 
 #[derive(Subcommand)]

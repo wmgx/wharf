@@ -99,6 +99,17 @@ pub fn active(host: &str) -> bool {
   with(|m| m.active.contains(host))
 }
 
+#[cfg(test)]
+pub(crate) fn set_active_for_test(host: &str, on: bool) {
+  with(|m| {
+    if on {
+      m.active.insert(host.to_string());
+    } else {
+      m.active.remove(host);
+    }
+  });
+}
+
 fn load_memory(c: &rusqlite::Connection) -> Result<Memory, ApiError> {
   Ok(Memory {
     active: load_active_from_conn(c)?,

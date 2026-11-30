@@ -448,8 +448,8 @@ async fn send_channel_with_retry(
   delays: &[u64],
   is_test: bool,
 ) -> Result<u16, SendErr> {
+  let http = Http::new(TIMEOUT).map_err(request_error)?;
   for delay in delays.iter().copied().map(Some).chain([None]) {
-    let http = Http::new(TIMEOUT).map_err(request_error)?;
     let result = send_channel_once(&http, ch, event, is_test).await;
     match (result, delay) {
       (Err(SendErr::Retryable(_)), Some(secs)) => {

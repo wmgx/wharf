@@ -638,6 +638,7 @@ pub fn require_legacy_replan(
 
 pub fn validate_adopt(
   world: &World,
+  server: &str,
   name: &str,
   old: Option<&ServiceRow>,
   adopt: Option<&AdoptSpec>,
@@ -653,7 +654,7 @@ pub fn validate_adopt(
       return Err(ApiError::invalid("接管的项目名不能为空"));
     }
     if (project != name || !world.services.contains_key(project))
-      && crate::import_api::managed(world, project)
+      && crate::import_api::managed(world, server, project)
     {
       return Err(ApiError::invalid(format!(
         "项目 {project} 属于 Wharf 管理，不能被服务 {name} 接管"

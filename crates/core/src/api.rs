@@ -1854,6 +1854,7 @@ async fn list_services(
   let updates = crate::updates::current(&snap);
   let history = crate::data::history(&s.db).await?;
   let live = views::cached_live(&s, &snap.world).await;
+  let deps = views::ServiceDeps::build(&snap.world);
   Ok(Json(
     snap
       .world
@@ -1866,13 +1867,14 @@ async fn list_services(
           .is_none_or(|allowed| allowed.contains(*n))
       })
       .filter_map(|n| {
-        let mut view = views::service_view(
+        let mut view = views::service_view_with_deps(
           &s,
           &snap,
           &net,
           n,
           Some(&live),
           &history,
+          Some(&deps),
         )?;
         view.has_update = updates
           .as_ref()
@@ -2244,11 +2246,8 @@ async fn fetch_logs(
   {
     return Err(crate::hub::offline(server));
   }
-  let op = op(
-    if q.filtering() { MAX_LOG_TAIL } else { tail },
-    since,
-    until,
-  );
+  let fetch_limit = if q.filtering() { MAX_LOG_TAIL } else { tail };
+  let op = op(fetch_limit, since, until);
   let cancel = tokio_util::sync::CancellationToken::new();
   let logs: String = s
     .hub
@@ -2269,7 +2268,33 @@ async fn fetch_logs(
   } else {
     crate::log_redact::redact_text(&logs)
   };
-  Ok(filter_logs(server, search, &cleaned))
+  let mut v = filter_logs(server, search, &cleaned);
+  mark_tail_truncated(
+    &mut v,
+    &cleaned,
+    fetch_limit as usize,
+    q.filtering(),
+  );
+  Ok(v)
+}
+
+fn mark_tail_truncated(
+  v: &mut Value,
+  logs: &str,
+  fetch_limit: usize,
+  filtering: bool,
+) {
+  if filtering
+    && fetch_limit > 0
+    && logs.lines().count() >= fetch_limit
+  {
+    v["truncated"] = json!(true);
+    if v.get("hint").is_none() {
+      v["hint"] = json!(format!(
+        "仅扫描了最近 {fetch_limit} 行日志（已达上限截断），可用 --since / --until 缩小时间范围"
+      ));
+    }
+  }
 }
 
 fn filter_logs(
@@ -2283,6 +2308,12 @@ fn filter_logs(
   let mut v =
     serde_json::to_value(search.text(logs)).unwrap_or_default();
   v["server"] = json!(server);
+  if v["truncated"].as_bool() == Some(true) && v.get("hint").is_none()
+  {
+    v["hint"] = json!(
+      "结果已截断，可用 --since / --until 或更精确的 --grep 缩小范围"
+    );
+  }
   v
 }
 
@@ -2664,14 +2695,15 @@ async fn previous_logs(
   } else {
     s.hub.runtime_v2_conn_id(server)?
   };
+  let fetch_limit = if q.filtering() {
+    2000
+  } else {
+    q.tail.min(2000)
+  };
   let op = AgentOp::PreviousLogs {
     project,
     index: q.previous.unwrap_or(1),
-    tail: if q.filtering() {
-      2000
-    } else {
-      q.tail.min(2000)
-    },
+    tail: fetch_limit,
     since,
     list: q.previous_list,
     until,
@@ -2698,6 +2730,12 @@ async fn previous_logs(
     crate::log_redact::redact_text_with(&out.logs, values)
   };
   let mut v = filter_logs(server, search, &logs);
+  mark_tail_truncated(
+    &mut v,
+    &logs,
+    fetch_limit as usize,
+    q.filtering(),
+  );
   v["previous"] = json!({ "index": out.index, "at": out.at, "reason": out.reason, "available": out.available });
   Ok(v)
 }

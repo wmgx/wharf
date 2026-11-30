@@ -354,6 +354,33 @@ pub struct AgentReport {
   pub host_subnets: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub docker_subnets: Vec<DockerSubnet>,
+  /// 本机出口代理运行态摘要（不含口令），旧版本 agent 没有。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub egress_runtime: Option<EgressRuntimeState>,
+}
+
+/// agent 当前出口代理的运行态摘要（不含口令），用于检测监听或上游地址漂移。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct EgressRuntimeState {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub serve_bind: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub exits: Vec<String>,
+  #[serde(default)]
+  pub all: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub domains: Vec<String>,
+  #[serde(default)]
+  pub strict: bool,
 }
 
 #[derive(
@@ -453,6 +480,9 @@ pub struct Metrics {
   /// 旧 agent 没有这个字段；新 agent 每次都带，没有就是空列表。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub oom: Option<Vec<String>>,
+  /// 结构化 OOM 事件（含子容器名、底座容器与定时任务）。旧 agent 为空。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub oom_events: Vec<OomEvent>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub swap_used: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +493,30 @@ pub struct Metrics {
   pub swap_out_ps: Option<f64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pgmajfault_ps: Option<f64>,
+}
+
+/// 单条容器 OOM 事件。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct OomEvent {
+  #[serde(default)]
+  pub at_ms: i64,
+  #[serde(default)]
+  pub container: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub project: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub service: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub task: Option<String>,
 }
 
 /// 一个域名在上报间隔内经网关的请求（只算转发到上游的）。

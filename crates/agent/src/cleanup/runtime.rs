@@ -179,6 +179,22 @@ fn decode_rows<T: serde::de::DeserializeOwned>(
     .collect()
 }
 
+fn is_vanished_stderr(stderr: &str) -> bool {
+  let mut saw_any = false;
+  for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty())
+  {
+    saw_any = true;
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("no such container")
+      || lower.contains("no such image")
+      || lower.contains("no such object"))
+    {
+      return false;
+    }
+  }
+  saw_any
+}
+
 async fn inspect(
   docker: &Docker,
   kind: &str,
@@ -194,11 +210,16 @@ async fn inspect(
   }
   let mut args = vec![kind, "inspect", "--format", format, "--"];
   args.extend(ids.iter().copied());
-  let out = docker_output(docker, &args, ctx).await?;
-  if out.lines().count() != ids.len() {
-    return Err(ApiError::internal("Docker 返回的清理清单不完整"));
+  let out = docker
+    .cmd()
+    .args(args.iter().copied())
+    .timeout(Duration::from_secs(25))
+    .run(ctx)
+    .await?;
+  if out.success || is_vanished_stderr(&out.stderr) {
+    return Ok(out.stdout);
   }
-  Ok(out)
+  out.check("读取 Docker 清单").map(|o| o.stdout)
 }
 
 pub(super) async fn containers(

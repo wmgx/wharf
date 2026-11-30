@@ -7,6 +7,10 @@ use wharf_api_types::report::{
 const MAX_SUMMARY_ITEMS: usize = 5;
 const SUMMARY_CHANGE_PCT: f64 = 30.0;
 const PEAK_LIMIT_PCT: f64 = 85.0;
+const YOY_SCORE_CAP: f64 = 100.0;
+const TIER_PEAK: u8 = 3;
+const TIER_NEW_ALERT: u8 = 2;
+const TIER_YOY: u8 = 1;
 
 fn fmt_bytes(bytes: f64) -> String {
   let sign = if bytes < 0.0 { "-" } else { "" };
@@ -35,9 +39,11 @@ fn fmt_count(n: f64) -> String {
 }
 
 fn push_change(
-  out: &mut Vec<(f64, String)>,
+  out: &mut Vec<(u8, f64, String)>,
   label: &str,
   delta: &MetricDelta,
+  min_base: f64,
+  min_delta: f64,
   fmt: impl Fn(f64) -> String,
 ) {
   let (Some(curr), Some(prev), Some(pct)) =
@@ -45,12 +51,19 @@ fn push_change(
   else {
     return;
   };
-  if pct.abs() < SUMMARY_CHANGE_PCT || (curr - prev).abs() < 1e-6 {
+  let abs_delta = (curr - prev).abs();
+  if pct.abs() < SUMMARY_CHANGE_PCT
+    || prev.abs().max(curr.abs()) < min_base
+    || abs_delta < min_delta.max(1e-6)
+  {
     return;
   }
   let dir = if pct > 0.0 { "上升" } else { "下降" };
+  // 同比分数封顶，绝不压过高水位资源预警（tier 3）与新增告警（tier 2）。
+  let capped = pct.abs().min(YOY_SCORE_CAP);
   out.push((
-    pct.abs(),
+    TIER_YOY,
+    capped + (pct.abs() / (pct.abs() + 100.0)),
     format!(
       "{label}较上期{dir} {:.1}%（{} → {}）",
       pct.abs(),
@@ -73,16 +86,18 @@ pub(super) fn build_summary(
   alerts: &[AlertReport],
   raw: &RawPeaks,
 ) -> Vec<String> {
-  let mut items: Vec<(f64, String)> = Vec::new();
+  let mut items: Vec<(u8, f64, String)> = Vec::new();
   let pct_fmt = |v: f64| format!("{v:.1}%");
   let ms_fmt = |v: f64| format!("{v:.0}ms");
+  const MIB: f64 = 1024.0 * 1024.0;
 
   for (s, &(cpu_peak, mem_peak)) in servers.iter().zip(&raw.servers) {
     if let Some(peak) = cpu_peak
       && peak >= PEAK_LIMIT_PCT
     {
       items.push((
-        200.0 + peak,
+        TIER_PEAK,
+        peak,
         format!(
           "服务器 {} CPU 峰值达到 {peak:.1}%，接近上限",
           s.name
@@ -95,7 +110,8 @@ pub(super) fn build_summary(
       let pct = peak / total * 100.0;
       if pct >= PEAK_LIMIT_PCT {
         items.push((
-          200.0 + pct,
+          TIER_PEAK,
+          pct,
           format!(
             "服务器 {} 内存峰值占整机 {pct:.1}%（{}/{}），接近上限",
             s.name,
@@ -111,7 +127,8 @@ pub(super) fn build_summary(
       let pct = used / total * 100.0;
       if pct >= PEAK_LIMIT_PCT {
         items.push((
-          200.0 + pct,
+          TIER_PEAK,
+          pct,
           format!(
             "服务器 {} 磁盘已用 {pct:.1}%（{}/{}），接近上限",
             s.name,
@@ -125,36 +142,48 @@ pub(super) fn build_summary(
       &mut items,
       &format!("服务器 {} CPU 均值", s.name),
       &s.cpu_avg,
+      5.0,
+      3.0,
       pct_fmt,
     );
     push_change(
       &mut items,
       &format!("服务器 {} CPU 峰值", s.name),
       &s.cpu_peak,
+      10.0,
+      5.0,
       pct_fmt,
     );
     push_change(
       &mut items,
       &format!("服务器 {} 内存均值", s.name),
       &s.mem_avg,
+      64.0 * MIB,
+      32.0 * MIB,
       fmt_bytes,
     );
     push_change(
       &mut items,
       &format!("服务器 {} 内存峰值", s.name),
       &s.mem_peak,
+      64.0 * MIB,
+      32.0 * MIB,
       fmt_bytes,
     );
     push_change(
       &mut items,
       &format!("服务器 {} 网络接收总量", s.name),
       &s.net_rx_bytes,
+      100.0 * MIB,
+      50.0 * MIB,
       fmt_bytes,
     );
     push_change(
       &mut items,
       &format!("服务器 {} 网络发送总量", s.name),
       &s.net_tx_bytes,
+      100.0 * MIB,
+      50.0 * MIB,
       fmt_bytes,
     );
   }
@@ -166,7 +195,8 @@ pub(super) fn build_summary(
       let pct = peak / limit as f64 * 100.0;
       if pct >= PEAK_LIMIT_PCT {
         items.push((
-          200.0 + pct,
+          TIER_PEAK,
+          pct,
           format!(
             "服务 {} 内存峰值占上限 {pct:.1}%（{}/{}），接近上限",
             svc.name,
@@ -180,36 +210,48 @@ pub(super) fn build_summary(
       &mut items,
       &format!("服务 {} CPU 均值", svc.name),
       &svc.cpu_avg,
+      5.0,
+      3.0,
       pct_fmt,
     );
     push_change(
       &mut items,
       &format!("服务 {} 内存均值", svc.name),
       &svc.mem_avg,
+      32.0 * MIB,
+      16.0 * MIB,
       fmt_bytes,
     );
     push_change(
       &mut items,
       &format!("服务 {} 内存峰值", svc.name),
       &svc.mem_peak,
+      32.0 * MIB,
+      16.0 * MIB,
       fmt_bytes,
     );
     push_change(
       &mut items,
       &format!("服务 {} 请求数", svc.name),
       &svc.requests,
+      100.0,
+      50.0,
       fmt_count,
     );
     push_change(
       &mut items,
       &format!("服务 {} 5xx 占比", svc.name),
       &svc.err_pct,
+      0.5,
+      0.3,
       pct_fmt,
     );
     push_change(
       &mut items,
       &format!("服务 {} p95 延迟", svc.name),
       &svc.p95_ms,
+      20.0,
+      15.0,
       ms_fmt,
     );
   }
@@ -217,7 +259,8 @@ pub(super) fn build_summary(
   for a in alerts {
     if a.previous == Some(0) && a.current > 0 {
       items.push((
-        150.0 + a.current as f64,
+        TIER_NEW_ALERT,
+        a.current as f64,
         format!(
           "新出现告警 {}（{}），本期触发 {} 次",
           a.name, a.rule, a.current
@@ -225,10 +268,14 @@ pub(super) fn build_summary(
       ));
     } else if let (Some(prev), Some(pct)) = (a.previous, a.change_pct)
       && pct.abs() >= SUMMARY_CHANGE_PCT
+      && a.current.max(prev) >= 3
+      && a.current.abs_diff(prev) >= 2
     {
       let dir = if pct > 0.0 { "上升" } else { "下降" };
+      let capped = pct.abs().min(YOY_SCORE_CAP);
       items.push((
-        pct.abs(),
+        TIER_YOY,
+        capped + (pct.abs() / (pct.abs() + 100.0)),
         format!(
           "告警 {}（{}）触发次数较上期{dir} {:.1}%（{prev} → {} 次）",
           a.name,
@@ -243,11 +290,15 @@ pub(super) fn build_summary(
   if items.is_empty() {
     return vec!["和上期相比没有明显变化".into()];
   }
-  items
-    .sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+  items.sort_by(|a, b| {
+    b.0
+      .cmp(&a.0)
+      .then_with(|| b.1.total_cmp(&a.1))
+      .then_with(|| a.2.cmp(&b.2))
+  });
   items
     .into_iter()
     .take(MAX_SUMMARY_ITEMS)
-    .map(|(_, text)| text)
+    .map(|(_, _, text)| text)
     .collect()
 }

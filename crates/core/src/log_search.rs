@@ -67,6 +67,8 @@ pub struct Found {
   pub rows: Option<Vec<Map<String, Value>>>,
   #[serde(skip_serializing_if = "is_zero")]
   pub non_json_skipped: usize,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub truncated: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -91,8 +93,90 @@ pub(crate) fn split(line: &str) -> (&str, Option<&str>, &str) {
   }
 }
 
+fn strip_benign_error_tokens(lower: &str) -> String {
+  let bytes = lower.as_bytes();
+  let mut out = String::with_capacity(lower.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if let Some(skip) = match_benign_error_at(&lower[i..]) {
+      out.push(' ');
+      i += skip;
+      continue;
+    }
+    let ch = lower[i..].chars().next().unwrap();
+    out.push(ch);
+    i += ch.len_utf8();
+  }
+  out
+}
+
+fn match_benign_error_at(rest: &str) -> Option<usize> {
+  // 1) "no error" / "no errors" / "without error" / "without errors" / "0 error(s)" / "0 failed" / "0 failures"
+  for phrase in [
+    "without errors",
+    "without error",
+    "no errors",
+    "no error",
+    "0 errors",
+    "0 error",
+    "0 failed",
+    "0 failures",
+  ] {
+    if rest.starts_with(phrase)
+      && rest[phrase.len()..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+    {
+      return Some(phrase.len());
+    }
+  }
+  // 2) JSON / logfmt 键值：`"errors": 0`, `"error": null`, `error=nil`, `err=<nil>`, `failed=0`
+  let bytes = rest.as_bytes();
+  let mut pos = 0;
+  let quoted = bytes.first() == Some(&b'"');
+  if quoted {
+    pos += 1;
+  }
+  let key = ["errors", "error", "failed", "failures", "err"]
+    .into_iter()
+    .find(|k| rest[pos..].starts_with(k))?;
+  pos += key.len();
+  if quoted {
+    if bytes.get(pos) != Some(&b'"') {
+      return None;
+    }
+    pos += 1;
+  }
+  while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+    pos += 1;
+  }
+  if !matches!(bytes.get(pos), Some(b':' | b'=')) {
+    return None;
+  }
+  pos += 1;
+  while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+    pos += 1;
+  }
+  let val_rest = &rest[pos..];
+  for benign_val in
+    ["\"\"", "''", "<nil>", "null", "none", "false", "nil", "0"]
+  {
+    if val_rest.starts_with(benign_val) {
+      let after = pos + benign_val.len();
+      let boundary = rest[after..].chars().next().is_none_or(|c| {
+        !c.is_ascii_alphanumeric() && c != '_' && c != '.'
+      });
+      if boundary {
+        return Some(after);
+      }
+    }
+  }
+  None
+}
+
 fn is_error(line: &str) -> bool {
-  let l = line.to_lowercase();
+  let l = strip_benign_error_tokens(&line.to_lowercase());
   ERROR_WORDS.iter().any(|w| l.contains(w))
 }
 
@@ -574,6 +658,7 @@ impl RunSearch {
         columns,
         rows,
         non_json_skipped: self.non_json_skipped,
+        truncated,
       },
       truncated,
     )
@@ -807,5 +892,43 @@ web-1  | 2026-11-22T02:00:03.1Z panic: boom
     assert_eq!(since_arg("2d").as_deref(), Some("48h"));
     assert_eq!(since_arg("30m").as_deref(), Some("30m"));
     assert!(since_arg("yesterday").is_none());
+  }
+
+  #[test]
+  fn log_search_ignores_zero_errors_and_marks_truncation() {
+    let raw = concat!(
+      "web-1  | 2026-11-22T02:00:00Z {\"status\":200,\"errors\":0,\"error\":null,\"failed\":0}\n",
+      "web-1  | 2026-11-22T02:00:01Z done with 0 errors and err=<nil>\n",
+      "web-1  | 2026-11-22T02:00:02Z completed without errors\n",
+      "web-1  | 2026-11-22T02:00:03Z {\"status\":500,\"errors\":1,\"error\":\"db down\"}\n",
+    );
+    let o = Options {
+      grep: None,
+      errors: true,
+      max_line: 500,
+      limit: 20,
+      filters: None,
+      until: None,
+    };
+    let f = search(raw, &o).unwrap();
+    assert_eq!(f.matched, 1);
+    assert!(!f.truncated);
+
+    // 命中超预算时 Found.truncated 为 true。
+    let rs = RunSearch::new(
+      &Options {
+        grep: Some("hit"),
+        errors: false,
+        max_line: 100,
+        limit: 10,
+        filters: None,
+        until: None,
+      },
+      30,
+      false,
+    )
+    .unwrap();
+    let f2 = rs.text("hit line one 1111111111\nhit line two 2222222222\nhit line three 3333333333\n");
+    assert!(f2.truncated);
   }
 }

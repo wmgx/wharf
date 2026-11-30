@@ -32,6 +32,53 @@ pub struct AuditArgs {
   /// 按 HTTP 状态码筛选。
   #[arg(long)]
   status: Option<u16>,
+  /// 翻页游标：只看小于该记录 ID 的更早记录。
+  #[arg(long)]
+  before: Option<i64>,
+}
+
+fn build_audit_path(args: &AuditArgs) -> String {
+  let mut path =
+    format!("/api/audit?limit={}&errors={}", args.limit, args.errors);
+  for (key, value) in [
+    ("actor", args.actor.clone()),
+    ("kind", args.kind.clone()),
+    ("since", args.since.clone()),
+    ("until", args.until.clone()),
+    ("target", args.target.clone()),
+    ("status", args.status.map(|status| status.to_string())),
+    ("before", args.before.map(|id| id.to_string())),
+  ] {
+    if let Some(value) = value {
+      path.push_str(&format!("&{key}={}", seg(&value)));
+    }
+  }
+  path
+}
+
+fn format_audit_row(row: &AuditEntry) -> String {
+  let at = chrono::DateTime::from_timestamp_millis(row.at)
+    .map(|t| {
+      t.with_timezone(&chrono::Local)
+        .format("%m-%d %H:%M")
+        .to_string()
+    })
+    .unwrap_or_default();
+  let source = row
+    .source
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .unwrap_or("-");
+  format!(
+    "#{}  {at}  {}  {source}  {} {}  {}  {}",
+    row.id,
+    row.actor,
+    row.method,
+    row.path,
+    row.status.map(|s| s.to_string()).unwrap_or_default(),
+    row.detail.as_deref().unwrap_or_default(),
+  )
 }
 
 pub async fn audit(
@@ -39,39 +86,51 @@ pub async fn audit(
   args: AuditArgs,
   j: bool,
 ) -> CliResult<()> {
-  let mut path =
-    format!("/api/audit?limit={}&errors={}", args.limit, args.errors);
-  for (key, value) in [
-    ("actor", args.actor),
-    ("kind", args.kind),
-    ("since", args.since),
-    ("until", args.until),
-    ("target", args.target),
-    ("status", args.status.map(|status| status.to_string())),
-  ] {
-    if let Some(value) = value {
-      path.push_str(&format!("&{key}={}", seg(&value)));
-    }
-  }
+  let path = build_audit_path(&args);
   let rows: Vec<AuditEntry> = c.get(&path).await?;
   out(j, &rows, |rows| {
     for row in rows {
-      let at = chrono::DateTime::from_timestamp_millis(row.at)
-        .map(|t| {
-          t.with_timezone(&chrono::Local)
-            .format("%m-%d %H:%M")
-            .to_string()
-        })
-        .unwrap_or_default();
-      println!(
-        "{at}  {}  {} {}  {}  {}",
-        row.actor,
-        row.method,
-        row.path,
-        row.status.map(|s| s.to_string()).unwrap_or_default(),
-        row.detail.as_deref().unwrap_or_default(),
-      );
+      println!("{}", format_audit_row(row));
     }
   });
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use clap::Parser;
+
+  #[derive(Parser)]
+  struct Wrap {
+    #[command(flatten)]
+    args: AuditArgs,
+  }
+
+  #[test]
+  fn audit_supports_before_and_shows_source() {
+    let parsed = Wrap::parse_from([
+      "audit", "--before", "42", "--kind", "login", "--limit", "20",
+    ]);
+    assert_eq!(parsed.args.before, Some(42));
+    let path = build_audit_path(&parsed.args);
+    assert!(path.contains("before=42"), "path={path}");
+    assert!(path.contains("kind=login"), "path={path}");
+
+    let line = format_audit_row(&AuditEntry {
+      id: 41,
+      at: 1_700_000_000_000,
+      kind: "plan".into(),
+      actor: "admin".into(),
+      method: "POST".into(),
+      path: "/api/plans".into(),
+      status: Some(200),
+      duration_ms: Some(12),
+      detail: Some("创建计划".into()),
+      source: Some("203.0.113.9".into()),
+    });
+    assert!(line.starts_with("#41  "), "line={line}");
+    assert!(line.contains("203.0.113.9"), "line={line}");
+    assert!(line.contains("创建计划"), "line={line}");
+  }
 }

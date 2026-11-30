@@ -3757,6 +3757,7 @@ fn parse_project_mounts(
         kind: kind.into(),
         source: source.into(),
         target: mount["Destination"].as_str()?.into(),
+        read_only: mount["RW"].as_bool() == Some(false),
       })
     })
     .collect()

@@ -1765,7 +1765,13 @@ async fn make_plan_scoped(
     .await?;
 
   if b.service_targets.is_none() {
-    egress_items(&mut b, &snap, &current, &desired);
+    egress_items(
+      &mut b,
+      &snap,
+      &current,
+      &desired,
+      (&before_net, &net),
+    );
   }
   for (name, row) in desired.services.iter().filter(|(name, row)| {
     row.spec.use_egress
@@ -4137,7 +4143,11 @@ fn move_items(
   let mut left: Vec<String> = mounts
     .iter()
     .filter(|m| {
-      matches!(m.kind, DataKind::ExternalDir | DataKind::NamedVolume)
+      !crate::data::is_readonly_system_mount(m)
+        && matches!(
+          m.kind,
+          DataKind::ExternalDir | DataKind::NamedVolume
+        )
     })
     .map(crate::data::describe)
     .collect();
@@ -4145,6 +4155,7 @@ fn move_items(
     left.extend(
       crate::data::undeclared_mounts(name, &mounts, actual)
         .iter()
+        .filter(|m| !crate::data::is_readonly_system_mount(m))
         .map(|m| {
           let component = m
             .container
@@ -4407,19 +4418,28 @@ fn link_items(
   Ok(())
 }
 
-/// 出口设置变了（自己的规则、经哪台、那台的规则）：让这台的 agent 重新起出口和本地分流。
-/// 排在 dockerd 代理前面，那边要用本机的分流代理。
+/// 出口设置变了（自己的规则、监听 IP、经哪台、那台的地址与规则）或运行态漂移：
+/// 让这台的 agent 重新起出口和本地分流。排在 dockerd 代理前面，那边要用本机的分流代理。
 fn egress_items(
   b: &mut Builder,
   snap: &Snapshot,
   current: &World,
   desired: &World,
+  (before_net, net): (&Net, &Net),
 ) {
-  use crate::egress::effective;
+  use crate::egress::{effective, runtime_matches};
   for server in desired.servers.keys() {
-    let after = effective(server, desired);
-    let before = effective(server, current);
-    if after == before && !snap.pending.egresses.contains(server) {
+    let after = effective(server, desired, net);
+    let before = effective(server, current, before_net);
+    let runtime_drift = snap
+      .agent(server)
+      .and_then(|a| a.report.as_ref())
+      .and_then(|r| r.egress_runtime.as_ref())
+      .is_some_and(|rt| !runtime_matches(after.as_ref(), rt));
+    if after == before
+      && !runtime_drift
+      && !snap.pending.egresses.contains(server)
+    {
       continue;
     }
     let show = |e: &Option<crate::egress::Effective>| {
@@ -4449,7 +4469,9 @@ fn egress_items(
         ));
       }
     }
-    let reason = if what.is_empty() {
+    let reason = if after == before && runtime_drift {
+      format!("漂移：{server} 的外网代理监听或上游地址与期望不一致")
+    } else if what.is_empty() {
       format!("{server} 不再当外网代理或借道，相关请求改为直连")
     } else {
       format!("{server}：{}", what.join("；"))
@@ -9355,7 +9377,14 @@ mod tests {
     );
     let world = &snap.world;
     let mut b = Builder::default();
-    egress_items(&mut b, &snap, world, world);
+    let empty_net = Net::default();
+    egress_items(
+      &mut b,
+      &snap,
+      world,
+      world,
+      (&empty_net, &empty_net),
+    );
     baseline_items(&mut b, &snap, world, world);
     docker_proxy_items(&mut b, &snap, world, world);
     service_items(

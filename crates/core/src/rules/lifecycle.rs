@@ -276,17 +276,27 @@ pub(crate) async fn reconcile_world(
     .into_iter()
     .map(|item| item.subject)
     .collect::<BTreeSet<_>>();
-  let domain_expiries = snap
-    .world
-    .routes
-    .keys()
-    .flat_map(|host| crate::rdap::candidates(host))
+  let domain_expiries = crate::rdap::tracked_hosts(&snap)
+    .into_iter()
+    .flat_map(|host| crate::rdap::candidates(&host))
     .collect::<BTreeSet<_>>();
   let log_watches = crate::service_monitor::watches(&snap.world)
     .into_values()
     .flatten()
     .map(|watch| watch.id)
     .collect::<BTreeSet<_>>();
+  let task_names: BTreeSet<String> = state
+    .db
+    .call(|c| {
+      let mut stmt = c
+        .prepare("SELECT name FROM tasks")
+        .map_err(crate::db::sql_err)?;
+      let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(crate::db::sql_err)?;
+      Ok(rows.flatten().collect())
+    })
+    .await?;
   super::ensure_loaded(state).await;
   let (cfg, overrides, custom) = with(|m| {
     (
@@ -325,10 +335,11 @@ pub(crate) async fn reconcile_world(
       "host_cpu_high" | "host_mem_high" | "host_swap_high"
       | "host_swap_thrash" | "inode_high" | "agent_mem_high"
       | "clock_skew" | "disk_forecast" => server(),
-      "traffic_quota" => world
-        .servers
-        .get(subject)
-        .is_some_and(|row| row.settings.traffic_quota_gb.is_some()),
+      "traffic_quota" => {
+        world.servers.get(subject).is_some_and(|row| {
+          row.settings.traffic_quota_gb.is_some_and(|g| g > 0)
+        })
+      }
       "edge_quota" => world.edge_apps.values().any(|row| {
         row.spec.kind == wharf_api_types::spec::EdgeKind::Worker
           && row.spec.account == subject
@@ -368,6 +379,19 @@ pub(crate) async fn reconcile_world(
           && route_has_tls(world, subject)
       }
       "container_restarting" | "oom_killed" | "http_5xx" => service(),
+      "infra_oom_killed" => {
+        if let Some(rest) = subject.strip_prefix("server:") {
+          rest
+            .split_once(':')
+            .is_some_and(|(srv, _)| world.servers.contains_key(srv))
+        } else if let Some(gw) = subject.strip_prefix("gateway:") {
+          world.gateways.contains_key(gw)
+        } else if let Some(task) = subject.strip_prefix("task:") {
+          task_names.contains(task)
+        } else {
+          false
+        }
+      }
       "svc_mem_near_limit" => {
         service()
           && service_limit(&world.services[subject].spec).is_some()

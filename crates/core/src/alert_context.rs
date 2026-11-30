@@ -407,6 +407,19 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
     "container_restarting" | "http_5xx" | "oom_killed" => {
       format!("/services/{name}?tab=logs")
     }
+    "infra_oom_killed" => {
+      if let Some(rest) = subject.strip_prefix("server:")
+        && let Some((srv, _)) = rest.split_once(':')
+      {
+        format!("/servers/{}", urlencoding::encode(srv))
+      } else if subject.starts_with("gateway:") {
+        "/domains?tab=entries".into()
+      } else if subject.starts_with("task:") {
+        "/tasks".into()
+      } else {
+        "/alerts".into()
+      }
+    }
     "monitor_failed" | "svc_mem_near_limit" | "heartbeat_late" => {
       format!("/services/{name}?tab=metrics")
     }

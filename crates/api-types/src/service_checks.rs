@@ -184,6 +184,8 @@ pub struct LogWatch {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PortCheck {
   pub port: u16,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub host: Option<String>,
   pub udp: Option<PortCheckSpec>,
 }
 

@@ -22,6 +22,7 @@ use wharf_api_types::{
 use crate::state::AppState;
 
 const EVERY: Duration = Duration::from_secs(300);
+const MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::seconds(900);
 const COUNT: u8 = 10;
 const BAD_LOSS: f64 = 20.0;
 /// 中转两段各自都要好于这个丢包率，合计还要比直连少一半以上。
@@ -50,10 +51,7 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-      if let Some(_write) =
-        state.core_move.background_write("探测链路质量")
-        && let Err(e) = round(&state).await
-      {
+      if let Err(e) = round(&state).await {
         tracing::warn!("链路质量检查失败：{}", e.message);
       }
       tokio::time::sleep(EVERY).await;
@@ -61,16 +59,28 @@ pub fn spawn(state: Arc<AppState>) {
   });
 }
 
-/// 最近一轮的结果和中转建议，只保留 `known` 里的机器。
+fn is_fresh(
+  at: chrono::DateTime<chrono::Utc>,
+  now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+  now - at <= MAX_AGE
+}
+
+/// 最近一轮的结果和中转建议，只保留 `known` 里的机器且未超过陈旧阈值。
 pub fn view(known: &[String]) -> (Vec<LinkView>, Vec<RelayHint>) {
   let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
   let Some(m) = guard.as_ref() else {
     return (vec![], vec![]);
   };
+  let now = chrono::Utc::now();
   let links: Vec<LinkView> = m
     .latest
     .values()
-    .filter(|l| known.contains(&l.from) && known.contains(&l.to))
+    .filter(|l| {
+      known.contains(&l.from)
+        && known.contains(&l.to)
+        && is_fresh(l.at, now)
+    })
     .cloned()
     .collect();
   let relays = relays(&links);
@@ -112,7 +122,38 @@ fn relays(links: &[LinkView]) -> Vec<RelayHint> {
   out
 }
 
+fn select_targets(
+  from: &str,
+  names: &[String],
+  is_online: impl Fn(&str) -> bool,
+  has_private: impl Fn(&str) -> bool,
+) -> Vec<String> {
+  names
+    .iter()
+    .filter(|t| *t != from && is_online(t) && has_private(t))
+    .cloned()
+    .collect()
+}
+
+fn prune_latest(
+  latest: &mut BTreeMap<Pair, LinkView>,
+  known: &std::collections::BTreeSet<String>,
+  is_online: impl Fn(&str) -> bool,
+  now: chrono::DateTime<chrono::Utc>,
+) {
+  latest.retain(|(f, t), v| {
+    known.contains(f)
+      && known.contains(t)
+      && is_online(f)
+      && is_online(t)
+      && is_fresh(v.at, now)
+  });
+}
+
 async fn round(state: &AppState) -> Result<(), ApiError> {
+  if state.core_move.frozen() {
+    return Ok(());
+  }
   let snap = crate::snapshot::load(&state.db).await?;
   let net = snap.net(&snap.world);
   let names: Vec<String> =
@@ -126,16 +167,16 @@ async fn round(state: &AppState) -> Result<(), ApiError> {
         .map(move |to| format!("{from}>{to}"))
     })
     .collect();
-  crate::rules::retain_subjects(state, "link_loss", &keep).await;
   let calls = names
     .iter()
     .filter(|from| state.hub.is_online(from))
     .map(|from| {
-      let to: Vec<String> = names
-        .iter()
-        .filter(|t| *t != from && net.private.contains_key(*t))
-        .cloned()
-        .collect();
+      let to = select_targets(
+        from,
+        &names,
+        |t| state.hub.is_online(t),
+        |t| net.private.contains_key(t),
+      );
       let targets = to
         .iter()
         .map(|t| {
@@ -186,12 +227,9 @@ async fn round(state: &AppState) -> Result<(), ApiError> {
       .into_iter()
       .flatten()
       .collect();
-  if results.is_empty() {
-    return Ok(());
-  }
 
   let current = crate::snapshot::load(&state.db).await?;
-  let names = current
+  let known = current
     .world
     .servers
     .keys()
@@ -201,7 +239,10 @@ async fn round(state: &AppState) -> Result<(), ApiError> {
   let views: Vec<LinkView> = results
     .iter()
     .filter(|((from, to), _)| {
-      names.contains(from) && names.contains(to)
+      known.contains(from)
+        && known.contains(to)
+        && state.hub.is_online(from)
+        && state.hub.is_online(to)
     })
     .map(|((from, to), s)| LinkView {
       from: from.clone(),
@@ -211,26 +252,37 @@ async fn round(state: &AppState) -> Result<(), ApiError> {
       at,
     })
     .collect();
-  crate::metrics::record_links(state, &views).await;
 
   {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let m = guard.get_or_insert_with(Memory::default);
-    m.latest
-      .retain(|(f, t), _| names.contains(f) && names.contains(t));
+    prune_latest(
+      &mut m.latest,
+      &known,
+      |s| state.hub.is_online(s),
+      at,
+    );
     for v in &views {
       m.latest.insert((v.from.clone(), v.to.clone()), v.clone());
     }
   }
-  for v in &views {
-    crate::rules::observe(
-      state,
-      "link.loss",
-      &format!("{}>{}", v.from, v.to),
-      v.loss,
-      "",
-    )
-    .await;
+  let Some(_write) = state.core_move.background_write("探测链路质量")
+  else {
+    return Ok(());
+  };
+  crate::rules::retain_subjects(state, "link_loss", &keep).await;
+  if !views.is_empty() {
+    crate::metrics::record_links(state, &views).await;
+    for v in &views {
+      crate::rules::observe(
+        state,
+        "link.loss",
+        &format!("{}>{}", v.from, v.to),
+        v.loss,
+        "",
+      )
+      .await;
+    }
   }
   Ok(())
 }
@@ -278,5 +330,54 @@ mod tests {
       link("relay", "edge", 10.0),
     ];
     assert!(relays(&links).is_empty());
+  }
+
+  #[test]
+  fn quality_skips_offline_targets_and_prunes_stale_entries() {
+    let names = vec!["a".into(), "b".into(), "c".into()];
+    let targets = select_targets("a", &names, |s| s != "c", |_| true);
+    assert_eq!(targets, vec!["b"]);
+
+    let now = chrono::Utc::now();
+    let known = std::collections::BTreeSet::from([
+      "a".to_string(),
+      "b".to_string(),
+      "c".to_string(),
+    ]);
+    let mut latest = BTreeMap::from([
+      (
+        ("a".into(), "b".into()),
+        LinkView {
+          from: "a".into(),
+          to: "b".into(),
+          ms: Some(12.0),
+          loss: 0.0,
+          at: now - chrono::TimeDelta::seconds(60),
+        },
+      ),
+      (
+        ("b".into(), "a".into()),
+        LinkView {
+          from: "b".into(),
+          to: "a".into(),
+          ms: Some(12.0),
+          loss: 0.0,
+          at: now - MAX_AGE - chrono::TimeDelta::seconds(1),
+        },
+      ),
+      (
+        ("a".into(), "c".into()),
+        LinkView {
+          from: "a".into(),
+          to: "c".into(),
+          ms: Some(12.0),
+          loss: 0.0,
+          at: now,
+        },
+      ),
+    ]);
+    prune_latest(&mut latest, &known, |s| s != "c", now);
+    assert_eq!(latest.len(), 1);
+    assert!(latest.contains_key(&("a".into(), "b".into())));
   }
 }

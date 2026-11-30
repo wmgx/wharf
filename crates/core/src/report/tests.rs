@@ -492,3 +492,59 @@ async fn report_until_uses_real_now_cutoffs_and_supports_custom_days()
     .await
     .unwrap();
 }
+
+#[test]
+fn report_summary_caps_yoy_below_high_usage_and_alerts() {
+  use wharf_api_types::report::{
+    AlertReport, MetricDelta, ServerReport, ServiceReport,
+  };
+  let delta = |prev: f64, curr: f64| MetricDelta {
+    current: Some(curr),
+    previous: Some(prev),
+    change_pct: Some((curr - prev) / prev * 100.0),
+  };
+  let servers = vec![ServerReport {
+    name: "s1".into(),
+    cpu_avg: delta(10.0, 90.0), // +800% 同比
+    cpu_peak: MetricDelta::default(),
+    mem_avg: MetricDelta::default(),
+    mem_peak: MetricDelta::default(),
+    mem_total: Some(1024.0 * 1024.0 * 1024.0),
+    disk_used: Some(920.0 * 1024.0 * 1024.0), // 89.8% 接近上限
+    disk_total: Some(1024.0 * 1024.0 * 1024.0),
+    disk_change: MetricDelta::default(),
+    net_rx_bytes: delta(100.0, 5000.0), // 极小基数噪声，应被过滤
+    net_tx_bytes: MetricDelta::default(),
+    previous_ratio: None,
+  }];
+  let services = vec![ServiceReport {
+    name: "web".into(),
+    server: "s1".into(),
+    cpu_avg: MetricDelta::default(),
+    mem_avg: MetricDelta::default(),
+    mem_peak: MetricDelta::default(),
+    mem_limit: None,
+    requests: delta(100.0, 50_000.0), // +49900% 同比
+    err_pct: MetricDelta::default(),
+    p95_ms: MetricDelta::default(),
+    previous_ratio: None,
+  }];
+  let alerts = vec![AlertReport {
+    rule: "oom_killed".into(),
+    name: "内存超限被杀".into(),
+    current: 2,
+    previous: Some(0),
+    change_pct: None,
+  }];
+  let raw = summary::RawPeaks {
+    servers: vec![(Some(95.0), None)],
+    services: vec![None],
+  };
+  let lines =
+    summary::build_summary(&servers, &services, &alerts, &raw);
+  // 高水位（CPU 峰值、磁盘）稳居前两条，其次是新告警，同比变化绝不压过它们，且极小基数网络噪声被过滤。
+  assert!(lines[0].contains("CPU 峰值"), "lines={lines:?}");
+  assert!(lines[1].contains("磁盘已用"), "lines={lines:?}");
+  assert!(lines[2].contains("新出现告警"), "lines={lines:?}");
+  assert!(!lines.iter().any(|l| l.contains("网络接收总量")));
+}

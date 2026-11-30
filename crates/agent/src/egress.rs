@@ -31,7 +31,7 @@ use wharf_api_types::{
   ApiError,
   agent::{
     EgressConfig, EgressHostSummary, EgressLogEntry, EgressLogResult,
-    EgressRoute,
+    EgressRoute, EgressRuntimeState,
   },
   egress::{LOCAL_PORT, SERVE_PORT, via_exit},
 };
@@ -252,9 +252,11 @@ enum Policy {
   AllowLoopbackForTest,
 }
 
-/// 正在运行的配置和停止它用的 token。
-static RUNNING: Mutex<Option<(EgressConfig, CancellationToken)>> =
-  Mutex::new(None);
+/// 正在运行的配置、停止 token 与代次号。
+static RUNNING: Mutex<
+  Option<(u64, EgressConfig, CancellationToken)>,
+> = Mutex::new(None);
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// agent 启动时按上次保存的配置恢复。
 pub fn restore(data_dir: &Path, core_url: &str) {
@@ -299,7 +301,11 @@ pub async fn apply(
 ) -> Result<(), ApiError> {
   let same = RUNNING
     .lock()
-    .map(|r| r.as_ref().map(|(c, _)| c) == Some(&cfg))
+    .map(|r| {
+      r.as_ref().is_some_and(|(_, c, cancel)| {
+        c == &cfg && !cancel.is_cancelled()
+      })
+    })
     .unwrap_or(false);
   if same {
     return Ok(());
@@ -325,7 +331,7 @@ fn write_private(path: &Path, text: &str) -> Result<(), ApiError> {
 
 fn stop() {
   if let Ok(mut r) = RUNNING.lock()
-    && let Some((_, cancel)) = r.take()
+    && let Some((_, _, cancel)) = r.take()
   {
     cancel.cancel();
   }
@@ -382,7 +388,9 @@ fn start(
     ));
     tracing::info!("本地分流代理监听 {LOCAL_PORT}，出口 {}", r.exit);
   }
+  crate::network_subnets::refresh_bridge_cidrs_from_ifaces();
   let cancel = CancellationToken::new();
+  let epoch = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
   for (listener, mode) in listeners {
     let stop = cancel.clone();
     let core = core.clone();
@@ -415,36 +423,100 @@ fn start(
           }
         });
       }
+      if !stop.is_cancelled() {
+        stop.cancel();
+        if let Ok(mut r) = RUNNING.lock()
+          && r.as_ref().is_some_and(|(g, _, _)| *g == epoch)
+        {
+          *r = None;
+        }
+      }
     });
   }
   if let Ok(mut r) = RUNNING.lock() {
-    *r = Some((cfg, cancel));
+    *r = Some((epoch, cfg, cancel));
   }
   Ok(())
 }
 
 pub(crate) fn workload_ready() -> bool {
   RUNNING.lock().is_ok_and(|state| {
-    state.as_ref().is_some_and(|(cfg, cancel)| {
+    state.as_ref().is_some_and(|(_, cfg, cancel)| {
       cfg.route.is_some() && !cancel.is_cancelled()
     })
   })
 }
 
-/// 本地分流只接受本机和 docker 网段（172.16.0.0/12）来的连接。
-pub(crate) fn local_peer(peer: SocketAddr) -> bool {
-  match peer.ip() {
-    IpAddr::V4(ip) => {
-      let o = ip.octets();
-      ip.is_loopback() || (o[0] == 172 && (16..32).contains(&o[1]))
-    }
-    IpAddr::V6(ip) => {
-      ip.is_loopback()
-        || ip.to_ipv4_mapped().is_some_and(|v4| {
-          local_peer(SocketAddr::new(IpAddr::V4(v4), peer.port()))
-        })
-    }
+pub(crate) fn runtime_state() -> EgressRuntimeState {
+  let Ok(state) = RUNNING.lock() else {
+    return EgressRuntimeState::default();
+  };
+  let Some((_, cfg, cancel)) = state.as_ref() else {
+    return EgressRuntimeState::default();
+  };
+  if cancel.is_cancelled() {
+    return EgressRuntimeState::default();
   }
+  let serve_bind = cfg.serve.as_ref().map(|s| s.bind.clone());
+  let (exits, all, domains, strict) = match &cfg.route {
+    Some(r) => {
+      let mut exits = Vec::with_capacity(1 + r.alternates.len());
+      exits.push(r.exit.clone());
+      exits.extend(r.alternates.iter().map(|a| a.exit.clone()));
+      (exits, r.all, r.domains.clone(), r.strict)
+    }
+    None => (vec![], false, vec![], false),
+  };
+  EgressRuntimeState {
+    serve_bind,
+    exits,
+    all,
+    domains,
+    strict,
+  }
+}
+
+/// 本地分流只接受本机和动态发现的 Docker 网桥网段（未发现时兜底 172.16.0.0/12）。
+pub(crate) fn local_peer(peer: SocketAddr) -> bool {
+  let ip = match peer.ip() {
+    IpAddr::V6(v6) => {
+      if let Some(v4) = v6.to_ipv4_mapped() {
+        IpAddr::V4(v4)
+      } else {
+        IpAddr::V6(v6)
+      }
+    }
+    v4 => v4,
+  };
+  if ip.is_loopback() {
+    return true;
+  }
+  if let Some(matched) =
+    crate::network_subnets::is_docker_bridge_ip(ip)
+  {
+    return matched;
+  }
+  match ip {
+    IpAddr::V4(v4) => {
+      let o = v4.octets();
+      o[0] == 172 && (16..32).contains(&o[1])
+    }
+    IpAddr::V6(_) => false,
+  }
+}
+
+#[cfg(test)]
+fn local_peer_with_cidrs(
+  peer: SocketAddr,
+  cidrs: &[crate::network_subnets::IpCidr],
+) -> bool {
+  let ip = match peer.ip() {
+    IpAddr::V6(v6) => {
+      v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
+    }
+    v4 => v4,
+  };
+  ip.is_loopback() || cidrs.iter().any(|c| c.contains(ip))
 }
 
 async fn handle(
@@ -1528,5 +1600,37 @@ mod tests {
       .find(|h| h.host == "bad.example.com")
       .unwrap();
     assert_eq!(bad.failed, 60);
+  }
+
+  #[test]
+  fn local_peer_accepts_dynamic_docker_bridge_subnet() {
+    let cidrs = vec![
+      crate::network_subnets::IpCidr::parse("10.200.0.0/16").unwrap(),
+      crate::network_subnets::IpCidr::parse("fd00:200::/64").unwrap(),
+    ];
+    assert!(local_peer_with_cidrs(
+      "10.200.1.9:1234".parse().unwrap(),
+      &cidrs
+    ));
+    assert!(local_peer_with_cidrs(
+      "[::ffff:10.200.1.9]:1234".parse().unwrap(),
+      &cidrs
+    ));
+    assert!(local_peer_with_cidrs(
+      "[fd00:200::42]:1234".parse().unwrap(),
+      &cidrs
+    ));
+    assert!(local_peer_with_cidrs(
+      "127.0.0.1:9".parse().unwrap(),
+      &cidrs
+    ));
+    assert!(!local_peer_with_cidrs(
+      "172.17.0.2:1".parse().unwrap(),
+      &cidrs
+    ));
+    assert!(!local_peer_with_cidrs(
+      "100.64.0.2:1".parse().unwrap(),
+      &cidrs
+    ));
   }
 }

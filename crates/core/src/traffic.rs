@@ -344,6 +344,7 @@ pub(crate) fn format_top_hosts(rows: &[(String, u64)]) -> String {
 
 /// 当前周期的开始日：今天的日子到了重置日就是本月的重置日，否则是上个月的。
 fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
+  let reset_day = reset_day.clamp(1, 28);
   let this = today.with_day(reset_day).unwrap_or(today);
   if today.day() >= reset_day {
     return this;
@@ -381,8 +382,11 @@ pub async fn traffic(
     .get(&name)
     .ok_or_else(|| crate::world::server_not_found(&name))?;
   let reset = row.settings.traffic_reset_day.unwrap_or(1) as u32;
-  let quota =
-    row.settings.traffic_quota_gb.map(|g| g as u64 * (1 << 30));
+  let quota = row
+    .settings
+    .traffic_quota_gb
+    .filter(|&g| g > 0)
+    .map(|g| g as u64 * (1 << 30));
   let (since, rx, tx) = period_usage(&s.db, reset, &name).await?;
   Ok(Json(TrafficView {
     since,
@@ -457,14 +461,16 @@ pub fn spawn(state: Arc<AppState>) {
               .servers
               .iter()
               .filter(|(_, row)| {
-                row.settings.traffic_quota_gb.is_some()
+                row.settings.traffic_quota_gb.is_some_and(|g| g > 0)
               })
               .map(|(name, _)| name.clone())
               .collect();
             rules::retain_subjects(&state, "traffic_quota", &keep)
               .await;
             for (name, row) in &snap.world.servers {
-              let Some(quota) = row.settings.traffic_quota_gb else {
+              let Some(quota) =
+                row.settings.traffic_quota_gb.filter(|&g| g > 0)
+              else {
                 continue;
               };
               let reset =
@@ -520,10 +526,9 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
   rules::firing_subjects("traffic_quota")
     .into_iter()
     .filter(|(name, _)| {
-      world
-        .servers
-        .get(name)
-        .is_some_and(|row| row.settings.traffic_quota_gb.is_some())
+      world.servers.get(name).is_some_and(|row| {
+        row.settings.traffic_quota_gb.is_some_and(|g| g > 0)
+      })
     })
     .map(|(name, title)| {
       let (alert, ack) = rules::issue_alert("traffic_quota", &name);
@@ -680,5 +685,40 @@ mod tests {
       format_top_hosts(&top),
       "a.example.com 3.0 GB、b.example.com 500 MB"
     );
+  }
+
+  #[test]
+  fn traffic_rejects_zero_quota_and_guards_reset_day() {
+    // period_start 对异常重置日 0/31 夹紧到 1..=28，避免退化为 today。
+    let d = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+    assert_eq!(
+      period_start(d, 0),
+      NaiveDate::from_ymd_opt(2026, 3, 1).unwrap()
+    );
+    assert_eq!(
+      period_start(d, 31),
+      NaiveDate::from_ymd_opt(2026, 2, 28).unwrap()
+    );
+
+    // world::apply_changes 拒绝 traffic_quota_gb = Some(0)。
+    let mut world =
+      crate::world::World::from_rows(vec![crate::db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        spec: serde_json::json!({}),
+        meta: serde_json::json!({}),
+        version: 1,
+      }])
+      .unwrap();
+    let err = world
+      .apply_changes(&[wharf_api_types::spec::Change::UpdateServer {
+        name: "s1".into(),
+        settings: wharf_api_types::spec::ServerSettings {
+          traffic_quota_gb: Some(0),
+          ..Default::default()
+        },
+      }])
+      .unwrap_err();
+    assert!(err.message.contains("大于 0"));
   }
 }
