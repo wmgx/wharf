@@ -6,7 +6,27 @@ name: images
 on:
   push:
     branches: [main]
+  # PR 上只在动到换机/升级/镜像相关代码时跑双机演练（约 25 分钟）；其余 PR 合并后由 main 上的完整运行兜底。
   pull_request:
+    paths:
+      - "crates/core/src/core_move.rs"
+      - "crates/core/src/core_move/**"
+      - "crates/core/src/agent_upgrade.rs"
+      - "crates/core/src/hub/**"
+      - "crates/core/src/main.rs"
+      - "crates/agent/src/upgrade.rs"
+      - "crates/agent/src/core_move.rs"
+      - "crates/agent/src/core_probe.rs"
+      - "crates/agent/src/conn.rs"
+      - "crates/agent/src/main.rs"
+      - "crates/agent/src/ops/core_move.rs"
+      - "crates/api-types/src/agent.rs"
+      - "scripts/e2e*.sh"
+      - "Dockerfile*"
+      - "deploy/**"
+      - "Cargo.lock"
+      - ".github/workflows/images.yml"
+      - ".github/workflows/core-move.yml"
   workflow_dispatch:
 
 permissions:
