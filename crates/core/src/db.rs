@@ -1025,6 +1025,7 @@ pub fn apply_write(
       }
       if kind == crate::world::KIND_EDGE {
         set_setting(conn, &crate::edge_plan::env_key(name), None)?;
+        set_setting(conn, &crate::edge_plan::crons_key(name), None)?;
         set_setting(
           conn,
           &crate::edge_plan::deployed_key(name),

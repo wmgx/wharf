@@ -2042,6 +2042,9 @@ pub struct EdgeAppSpec {
   /// 环境变量。值里可用 `[[SECRET_NAME]]` 引用密钥；纯文本写明文变量，含 `[[密钥]]` 的写加密 secret，发布及密钥轮换时自动同步到 Cloudflare。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub env: BTreeMap<String, String>,
+  /// Worker 定时触发器（Cloudflare Cron Triggers，标准 5 段 UTC cron，如 `0 3 * * *`）；仅 Worker 支持。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub crons: Vec<String>,
 }
 
 impl EdgeAppSpec {

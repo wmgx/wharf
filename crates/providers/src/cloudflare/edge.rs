@@ -14,9 +14,10 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::{
-  BoxFut, DnsRecordSpec, DnsRecordType, EdgeEnvVar, EdgeKind,
-  EdgeProject, EdgeProvider, EdgeSplitTarget, EdgeVersion,
-  EdgeVersionEnv, WorkerScript,
+  BoxFut, DnsRecordSpec, DnsRecordType, EdgeAccountUsage, EdgeEnvVar,
+  EdgeKind, EdgeProject, EdgeProvider, EdgeSplitTarget,
+  EdgeTailFilter, EdgeTailSession, EdgeVersion, EdgeVersionEnv,
+  WorkerScript,
   error::{ProviderError, code},
   match_zone,
 };
@@ -573,6 +574,89 @@ pub fn pages_env_patch(
       "preview": { "env_vars": map },
     }
   }))
+}
+
+/// 构造 Workers Tail `POST /tails` 请求体。
+pub fn tail_start_body(filter: &EdgeTailFilter) -> Value {
+  let mut filters = Vec::new();
+  if let Some(status) = filter.status.as_deref() {
+    let outcomes: Vec<&str> = match status {
+      "ok" => vec!["ok"],
+      "error" => vec![
+        "exception",
+        "exceededCpu",
+        "exceededMemory",
+        "scriptNotFound",
+        "responseStreamDisconnected",
+        "unknown",
+      ],
+      "canceled" => vec!["canceled"],
+      _ => vec![],
+    };
+    if !outcomes.is_empty() {
+      filters.push(json!({ "outcome": outcomes }));
+    }
+  }
+  if let Some(method) =
+    filter.method.as_deref().filter(|m| !m.is_empty())
+  {
+    filters.push(json!({ "method": [method.to_ascii_uppercase()] }));
+  }
+  if let Some(search) =
+    filter.search.as_deref().filter(|s| !s.is_empty())
+  {
+    filters.push(json!({ "query": search }));
+  }
+  if filters.is_empty() {
+    json!({})
+  } else {
+    json!({ "filters": filters })
+  }
+}
+
+/// 构造 Worker Cron Triggers `PUT /schedules` 请求体（空列表会清空远端触发器）。
+pub fn worker_crons_body(crons: &[String]) -> Value {
+  Value::Array(
+    crons.iter().map(|cron| json!({ "cron": cron })).collect(),
+  )
+}
+
+/// 解析 Cloudflare GraphQL `workersInvocationsAdaptive` 返回的账户级当日用量。
+pub fn parse_workers_daily_usage(
+  data: &Value,
+) -> Result<EdgeAccountUsage> {
+  let Some(accounts) = data["viewer"]["accounts"].as_array() else {
+    return Err(ProviderError::new(
+      code::PROVIDER_RESPONSE,
+      "Cloudflare Analytics 返回格式异常（缺少 viewer.accounts）",
+    ));
+  };
+  let mut usage = EdgeAccountUsage::default();
+  for account in accounts {
+    let Some(rows) = account["workersInvocationsAdaptive"].as_array()
+    else {
+      continue;
+    };
+    for row in rows {
+      let requests = row["sum"]["requests"].as_u64().unwrap_or(0);
+      let errors = row["sum"]["errors"].as_u64().unwrap_or(0);
+      let subrequests =
+        row["sum"]["subrequests"].as_u64().unwrap_or(0);
+      usage.total_requests =
+        usage.total_requests.saturating_add(requests);
+      usage.total_errors = usage.total_errors.saturating_add(errors);
+      usage.total_subrequests =
+        usage.total_subrequests.saturating_add(subrequests);
+      if let Some(script) = str_of(&row["dimensions"]["scriptName"]) {
+        let entry = usage.by_script.entry(script).or_default();
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.errors = entry.errors.saturating_add(errors);
+        entry.subrequests =
+          entry.subrequests.saturating_add(subrequests);
+      }
+    }
+  }
+  Ok(usage)
 }
 
 /// 上传单文件 Worker 的 metadata：沿用现有设置，保留现有绑定。
@@ -1269,6 +1353,139 @@ impl EdgeProvider for CloudflareEdge {
     })
   }
 
+  fn start_worker_tail<'a>(
+    &'a self,
+    name: &'a str,
+    filter: &'a EdgeTailFilter,
+  ) -> BoxFut<'a, EdgeTailSession> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      let body = tail_start_body(filter);
+      let resp = self
+        .client
+        .call(
+          Method::POST,
+          &format!(
+            "/accounts/{}/workers/scripts/{}/tails",
+            segment(&account)?,
+            segment(name)?
+          ),
+          Some(&body),
+        )
+        .await?;
+      let id = str_of(&resp["result"]["id"]).ok_or_else(|| {
+        ProviderError::new(
+          code::PROVIDER_RESPONSE,
+          "Cloudflare 创建 Worker Tail 会话未返回 id",
+        )
+      })?;
+      let url = str_of(&resp["result"]["url"])
+        .filter(|u| {
+          u.starts_with("wss://") || u.starts_with("ws://")
+        })
+        .ok_or_else(|| {
+          ProviderError::new(
+            code::PROVIDER_RESPONSE,
+            "Cloudflare 创建 Worker Tail 会话未返回有效的 WebSocket 地址",
+          )
+        })?;
+      Ok(EdgeTailSession {
+        id,
+        url,
+        expires_at: str_of(&resp["result"]["expires_at"]),
+      })
+    })
+  }
+
+  fn stop_worker_tail<'a>(
+    &'a self,
+    name: &'a str,
+    tail_id: &'a str,
+  ) -> BoxFut<'a, ()> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      match self
+        .client
+        .call(
+          Method::DELETE,
+          &format!(
+            "/accounts/{}/workers/scripts/{}/tails/{}",
+            segment(&account)?,
+            segment(name)?,
+            segment(tail_id)?
+          ),
+          None,
+        )
+        .await
+      {
+        Ok(_) => Ok(()),
+        Err(e) if CloudflareClient::is_not_found(&e) => Ok(()),
+        Err(e) => Err(e),
+      }
+    })
+  }
+
+  fn sync_worker_crons<'a>(
+    &'a self,
+    name: &'a str,
+    crons: &'a [String],
+  ) -> BoxFut<'a, ()> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      let body = worker_crons_body(crons);
+      self
+        .client
+        .call(
+          Method::PUT,
+          &format!(
+            "/accounts/{}/workers/scripts/{}/schedules",
+            segment(&account)?,
+            segment(name)?
+          ),
+          Some(&body),
+        )
+        .await?;
+      Ok(())
+    })
+  }
+
+  fn workers_daily_usage<'a>(
+    &'a self,
+    since_utc: &'a str,
+    until_utc: &'a str,
+  ) -> BoxFut<'a, EdgeAccountUsage> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      const QUERY: &str = r#"
+        query($accountTag: String!, $since: Time!, $until: Time!) {
+          viewer {
+            accounts(filter: { accountTag: $accountTag }) {
+              workersInvocationsAdaptive(
+                limit: 1000
+                filter: { datetime_geq: $since, datetime_lt: $until }
+              ) {
+                sum { requests errors subrequests }
+                dimensions { scriptName }
+              }
+            }
+          }
+        }
+      "#;
+      let data = self
+        .client
+        .graphql(
+          QUERY,
+          json!({
+            "accountTag": account,
+            "since": since_utc,
+            "until": until_utc,
+          }),
+        )
+        .await?;
+      parse_workers_daily_usage(&data)
+    })
+  }
+
   fn domain_dns(
     &self,
     kind: EdgeKind,
@@ -1511,4 +1728,72 @@ fn pages_preview_versions_and_worker_split_percentages() {
   assert_eq!(v.env.as_deref(), Some("preview"));
   assert_eq!(v.branch.as_deref(), Some("feat-1"));
   assert_eq!(v.url.as_deref(), Some("https://feat-1.site.pages.dev"));
+}
+
+#[cfg(test)]
+#[test]
+fn worker_tail_filter_body_maps_outcome_method_and_search() {
+  assert_eq!(tail_start_body(&EdgeTailFilter::default()), json!({}));
+  let body = tail_start_body(&EdgeTailFilter {
+    status: Some("error".into()),
+    method: Some("post".into()),
+    search: Some("timeout".into()),
+  });
+  let filters = body["filters"].as_array().unwrap();
+  assert_eq!(filters.len(), 3);
+  assert!(
+    filters[0]["outcome"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .any(|v| v == "exception")
+  );
+  assert_eq!(filters[1], json!({ "method": ["POST"] }));
+  assert_eq!(filters[2], json!({ "query": "timeout" }));
+}
+
+#[cfg(test)]
+#[test]
+fn worker_crons_body_builds_schedule_entries() {
+  assert_eq!(worker_crons_body(&[]), json!([]));
+  assert_eq!(
+    worker_crons_body(&["*/5 * * * *".into(), "0 3 * * *".into()]),
+    json!([
+      { "cron": "*/5 * * * *" },
+      { "cron": "0 3 * * *" },
+    ])
+  );
+}
+
+#[cfg(test)]
+#[test]
+fn workers_daily_usage_aggregates_scripts_and_totals() {
+  let data = json!({
+    "viewer": {
+      "accounts": [{
+        "workersInvocationsAdaptive": [
+          {
+            "sum": { "requests": 50000, "errors": 12, "subrequests": 3000 },
+            "dimensions": { "scriptName": "api" }
+          },
+          {
+            "sum": { "requests": 25000, "errors": 3, "subrequests": 1000 },
+            "dimensions": { "scriptName": "api" }
+          },
+          {
+            "sum": { "requests": 10000, "errors": 0, "subrequests": 500 },
+            "dimensions": { "scriptName": "web" }
+          }
+        ]
+      }]
+    }
+  });
+  let usage = parse_workers_daily_usage(&data).unwrap();
+  assert_eq!(usage.total_requests, 85_000);
+  assert_eq!(usage.total_errors, 15);
+  assert_eq!(usage.total_subrequests, 4_500);
+  assert_eq!(usage.by_script["api"].requests, 75_000);
+  assert_eq!(usage.by_script["api"].errors, 15);
+  assert_eq!(usage.by_script["web"].requests, 10_000);
+  assert!(parse_workers_daily_usage(&json!({})).is_err());
 }

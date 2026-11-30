@@ -325,6 +325,10 @@ pub(crate) async fn reconcile_world(
         .servers
         .get(subject)
         .is_some_and(|row| row.settings.traffic_quota_gb.is_some()),
+      "edge_quota" => world.edge_apps.values().any(|row| {
+        row.spec.kind == wharf_api_types::spec::EdgeKind::Worker
+          && row.spec.account == subject
+      }),
       "link_loss" => pair(&|name| world.servers.contains_key(name)),
       "tailnet_relay" => pair(&|name| tailnet.contains_key(name)),
       "tailnet_key_expiring" => oauth && server(),

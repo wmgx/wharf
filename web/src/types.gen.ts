@@ -1251,6 +1251,10 @@ export interface EdgeAppSpec {
    */
   builder?: string | null;
   /**
+   * Worker 定时触发器（Cloudflare Cron Triggers，标准 5 段 UTC cron，如 `0 3 * * *`）；仅 Worker 支持。
+   */
+  crons?: string[];
+  /**
    * 绑定的自定义域名，不经过网关。Worker 的 DNS 由 Cloudflare 管；Pages 由 Wharf 写 CNAME。
    */
   domains?: string[];

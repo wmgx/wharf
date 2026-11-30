@@ -4,7 +4,7 @@
 //!
 //! Adding a vendor = one new module + one line in [REGISTRY].
 
-use std::{fmt, future::Future, pin::Pin};
+use std::{collections::BTreeMap, fmt, future::Future, pin::Pin};
 
 use serde_json::{Value, json};
 
@@ -399,6 +399,42 @@ pub struct EdgeSplitTarget {
   pub percentage: u8,
 }
 
+/// Active Cloudflare Workers Tail session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeTailSession {
+  pub id: String,
+  pub url: String,
+  pub expires_at: Option<String>,
+}
+
+/// Optional server-side filters for Cloudflare Workers Tail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeTailFilter {
+  /// `"ok"`, `"error"`, or `"canceled"`.
+  pub status: Option<String>,
+  /// Uppercase HTTP method, e.g. `"GET"`.
+  pub method: Option<String>,
+  /// Free-text search query.
+  pub search: Option<String>,
+}
+
+/// Per-Worker request metrics within a UTC day.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeScriptUsage {
+  pub requests: u64,
+  pub errors: u64,
+  pub subrequests: u64,
+}
+
+/// Account-wide Workers usage aggregated over a UTC day.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeAccountUsage {
+  pub total_requests: u64,
+  pub total_errors: u64,
+  pub total_subrequests: u64,
+  pub by_script: BTreeMap<String, EdgeScriptUsage>,
+}
+
 /// The main module of a Worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerScript {
@@ -531,6 +567,34 @@ pub trait EdgeProvider: Send + Sync {
     pattern: &'a str,
     remote_id: Option<&'a str>,
   ) -> BoxFut<'a, ()>;
+
+  /// Start a live Workers Tail session (returns WebSocket URL and tail id).
+  fn start_worker_tail<'a>(
+    &'a self,
+    name: &'a str,
+    filter: &'a EdgeTailFilter,
+  ) -> BoxFut<'a, EdgeTailSession>;
+
+  /// Stop a live Workers Tail session. No-op if already expired or deleted.
+  fn stop_worker_tail<'a>(
+    &'a self,
+    name: &'a str,
+    tail_id: &'a str,
+  ) -> BoxFut<'a, ()>;
+
+  /// Replace a Worker's Cron Triggers (`[]` clears all triggers).
+  fn sync_worker_crons<'a>(
+    &'a self,
+    name: &'a str,
+    crons: &'a [String],
+  ) -> BoxFut<'a, ()>;
+
+  /// Query account-wide Workers request usage over `[since_utc, until_utc)` via GraphQL Analytics.
+  fn workers_daily_usage<'a>(
+    &'a self,
+    since_utc: &'a str,
+    until_utc: &'a str,
+  ) -> BoxFut<'a, EdgeAccountUsage>;
 
   /// The DNS record a custom hostname needs, when the provider does not
   /// create it with the binding (Pages). `None`: the provider manages it.

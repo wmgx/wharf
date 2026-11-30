@@ -1094,6 +1094,9 @@ fn search_snapshot_with_all(
       for route in &row.spec.routes {
         add("edge", name, "routes", route);
       }
+      for cron in &row.spec.crons {
+        add("edge", name, "crons", cron);
+      }
     }
     for (id, row) in &world.bookmarks {
       add("bookmark", id, "title", &row.spec.title);

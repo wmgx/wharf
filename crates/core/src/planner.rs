@@ -292,6 +292,10 @@ pub enum Step {
   EdgeSyncEnv {
     app: String,
   },
+  /// 同步 Worker 的定时触发器（Cloudflare Cron Triggers）。
+  EdgeSyncCrons {
+    app: String,
+  },
   /// 把自定义域名绑定到边缘应用。`takeover`：覆盖已有的 DNS 记录（Workers）。
   EdgeAttach {
     hostname: String,
@@ -445,7 +449,9 @@ impl Step {
       Self::GatewaySync {
         after_dns: true, ..
       } => 7,
-      Self::GatewaySync { .. } | Self::EdgeSyncEnv { .. } => 4,
+      Self::GatewaySync { .. }
+      | Self::EdgeSyncEnv { .. }
+      | Self::EdgeSyncCrons { .. } => 4,
       Self::LinkUp {
         after_dns: true, ..
       } => 7,

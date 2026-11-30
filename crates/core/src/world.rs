@@ -947,6 +947,13 @@ impl World {
             .collect::<Result<_, _>>()?;
           spec.routes.sort();
           spec.routes.dedup();
+          spec.crons = spec
+            .crons
+            .iter()
+            .map(|c| crate::edge::normalize_cron(c))
+            .collect::<Result<_, _>>()?;
+          spec.crons.sort();
+          spec.crons.dedup();
           self
             .edge_apps
             .insert(name.clone(), EdgeRow { spec, version });

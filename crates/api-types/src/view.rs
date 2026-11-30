@@ -998,6 +998,47 @@ pub struct EdgeScript {
   pub modules: bool,
 }
 
+/// 单个 Worker 脚本在当天 UTC 的请求用量明细。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EdgeScriptQuota {
+  pub script: String,
+  pub requests: u64,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub errors: u64,
+  #[serde(default, skip_serializing_if = "is_zero_u64")]
+  pub subrequests: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+  *v == 0
+}
+
+/// Cloudflare 账号当天（UTC）Workers 请求数与免费额度占比。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EdgeQuotaView {
+  /// Wharf 里的 Cloudflare 账号名。
+  pub account: String,
+  /// 统计窗口对应的 UTC 日期（`YYYY-MM-DD`）。
+  pub date_utc: String,
+  /// 当天 UTC 累计请求数（账号下全部 Worker 合计）。
+  pub requests: u64,
+  /// 免费日额度上限（默认 100,000）。
+  pub daily_limit: u64,
+  /// 占免费日额度的百分比（0.0–100.0+）。
+  pub used_pct: f64,
+  /// 当天按 Worker 拆分的请求分布（按请求数降序）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub by_script: Vec<EdgeScriptQuota>,
+  /// 本账号在 Wharf 中纳管的 Worker 列表。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub managed_workers: Vec<String>,
+  /// 最近一次查询时间。
+  pub checked_at: DateTime<Utc>,
+  /// 读取失败或缺少 Analytics 读权限时的说明。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AccountView {
   pub name: String,

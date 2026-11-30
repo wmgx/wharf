@@ -65,7 +65,9 @@ mod doctor_diagnose;
 mod edge;
 mod edge_api;
 mod edge_plan;
+mod edge_quota;
 mod edge_sync;
+mod edge_tail;
 mod egress;
 mod entry_protection;
 mod error_hints;
@@ -399,6 +401,7 @@ async fn main() -> anyhow::Result<()> {
   disk_forecast::spawn(state.clone());
   mem_forecast::spawn(state.clone());
   traffic::spawn(state.clone());
+  edge_quota::spawn(state.clone());
   http_stats::spawn(state.clone());
   host_units::spawn(state.clone());
   ssh_login::spawn(state.clone());

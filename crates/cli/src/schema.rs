@@ -211,6 +211,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("core_safe_mode", schema_for!(view::CoreSafeModeView)),
     ("deployment", schema_for!(view::DeploymentView)),
     ("edge", schema_for!(view::EdgeAppView)),
+    ("edge_quota", schema_for!(view::EdgeQuotaView)),
     ("account", schema_for!(view::AccountView)),
     ("secret", schema_for!(view::SecretView)),
     ("secret_import", schema_for!(view::SecretImportResponse)),
@@ -415,6 +416,7 @@ fn command_output_schema(
         | "wharf ops task logs"
         | "wharf ops token list"
         | "wharf network edge list"
+        | "wharf network edge quota"
         | "wharf network external list"
         | "wharf config"
         | "wharf config list"

@@ -86,6 +86,8 @@ pub struct Snapshot {
   pub edge_deployed: BTreeMap<String, String>,
   /// 边缘应用上次同步成功的环境变量摘要（含托管键列表，不含明文值）。
   pub edge_env: BTreeMap<String, String>,
+  /// 边缘应用上次同步成功的 Worker Cron Triggers（JSON 数组）。
+  pub edge_crons: BTreeMap<String, String>,
   /// 连通性探测结果。
   pub reach: db::Reach,
 }
@@ -303,6 +305,7 @@ pub(crate) async fn load_inner(
         edge_expected: db::edge_expected(c)?,
         edge_deployed: db::settings_with_prefix(c, "edge.deployed.")?,
         edge_env: db::settings_with_prefix(c, "edge.env.")?,
+        edge_crons: db::settings_with_prefix(c, "edge.crons.")?,
         reach: db::reach(c)?,
       }
       .with_edge_cache(db::edge_cache(c)?),

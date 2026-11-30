@@ -99,6 +99,16 @@ pub fn validate_env_key(key: &str) -> Result<(), ApiError> {
   Ok(())
 }
 
+pub fn normalize_cron(raw: &str) -> Result<String, ApiError> {
+  let normalized =
+    raw.split_whitespace().collect::<Vec<_>>().join(" ");
+  if normalized.is_empty() {
+    return Err(ApiError::invalid("Worker Cron 表达式不能为空"));
+  }
+  crate::cron::Cron::parse(&normalized)?;
+  Ok(normalized)
+}
+
 pub fn validate_branch(raw: &str) -> Result<String, ApiError> {
   let branch = raw.trim();
   if branch.is_empty()
@@ -246,6 +256,24 @@ pub fn validate_app(
       return Err(ApiError::invalid(format!(
         "边缘应用 {name} 的环境变量 {key} 超过 64 KiB"
       )));
+    }
+  }
+  if !spec.crons.is_empty() {
+    if spec.kind != EdgeKind::Worker {
+      return Err(
+        ApiError::invalid(format!(
+          "边缘应用 {name}：定时触发器 crons 只用于 Worker，Pages 不支持"
+        ))
+        .with_hint("Pages 不支持 Cloudflare Cron Triggers"),
+      );
+    }
+    if spec.crons.len() > 20 {
+      return Err(ApiError::invalid(format!(
+        "边缘应用 {name} 的定时触发器不能超过 20 条"
+      )));
+    }
+    for expr in &spec.crons {
+      normalize_cron(expr)?;
     }
   }
   if let Some(builder) = &spec.builder
@@ -706,6 +734,45 @@ pub async fn sync_env(
   let key = crate::edge_plan::env_key(name);
   let encoded = (!spec.env.is_empty())
     .then(|| crate::edge_plan::encode_env_state(name, spec, &vars));
+  state
+    .db
+    .call(move |c| db::set_setting(c, &key, encoded.as_deref()))
+    .await
+}
+
+pub async fn sync_crons(
+  state: &AppState,
+  snap: &Snapshot,
+  name: &str,
+  progress: &ProgressFn,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  let spec = app(snap, name)?;
+  if spec.kind != EdgeKind::Worker {
+    return Err(ApiError::invalid(format!(
+      "{name} 是 Pages，不支持定时触发器"
+    )));
+  }
+  let account = account(snap, &spec.account)?;
+  let provider = snapshot::edge_provider(account)?;
+  let project = spec.project_name(name);
+  progress(if spec.crons.is_empty() {
+    format!("清空 {name} 的 Worker 定时触发器")
+  } else {
+    format!(
+      "同步 {name} 的 Worker 定时触发器（{} 条，按 UTC 触发）",
+      spec.crons.len()
+    )
+  });
+  call(
+    cancel,
+    &format!("同步 {name} 的定时触发器"),
+    provider.sync_worker_crons(project, &spec.crons),
+  )
+  .await?;
+  let key = crate::edge_plan::crons_key(name);
+  let encoded = (!spec.crons.is_empty())
+    .then(|| crate::edge_plan::encode_crons_state(&spec.crons));
   state
     .db
     .call(move |c| db::set_setting(c, &key, encoded.as_deref()))
