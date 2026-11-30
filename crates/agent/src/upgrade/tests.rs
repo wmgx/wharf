@@ -106,6 +106,12 @@ case "$1" in
         '{{{{.Id}}}}')
           cat "c_${{key}}_id"
           ;;
+        '{{{{.Id}}}}|{{{{.State.Running}}}}|{{{{.State.Status}}}}')
+          id=$(cat "c_${{key}}_id")
+          st=$(cat "c_${{key}}_status")
+          if [ "$st" = "running" ]; then run=true; else run=false; fi
+          printf '%s|%s|%s\n' "$id" "$run" "$st"
+          ;;
         '{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}|{{{{.RestartCount}}}}|{{{{.State.Error}}}}')
           st=$(cat "c_${{key}}_status")
           printf '%s|0|0|\n' "$st"
@@ -436,8 +442,14 @@ async fn core_replace_rolls_back_when_new_container_start_fails() {
   assert!(!dir.path().join("c_wharf-core-old_id").exists());
   let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
   assert!(log.contains("create --name wharf-core"));
-  assert!(log.contains("start wharf-core"));
-  assert!(log.contains("rename wharf-core-old wharf-core"));
+  assert!(log.contains("start new-container-id"));
+  assert!(log.contains("rm -f new-container-id"));
+  assert!(log.contains("rename old-core-id wharf-core"));
+  assert!(log.contains("start old-core-id"));
+  assert!(
+    !log.contains("rm -f wharf-core\n"),
+    "回滚不得按容器名盲删：\n{log}"
+  );
 }
 
 #[tokio::test]
@@ -543,6 +555,15 @@ async fn core_replace_retries_rollback_when_late_create_causes_rename_conflict()
     "running"
   );
   assert!(!dir.path().join("c_wharf-core-old_id").exists());
+  let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+  assert!(
+    log.contains("rm -f new-late-id"),
+    "延迟创建的容器必须按确认 ID 删除：\n{log}"
+  );
+  assert!(
+    !log.contains("rm -f wharf-core\n"),
+    "回滚不得按容器名盲删：\n{log}"
+  );
 }
 
 #[tokio::test]
@@ -578,8 +599,8 @@ async fn core_replace_succeeds_after_create_start_and_health_ok() {
   let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
   assert!(log.contains("create --name wharf-core"));
   assert!(log.contains("--label wharf.system=core"));
-  assert!(log.contains("start wharf-core"));
-  assert!(log.contains("rm -f wharf-core-old"));
+  assert!(log.contains("start new-container-id"));
+  assert!(log.contains("rm -f old-core-id"));
 }
 
 #[tokio::test]
@@ -892,5 +913,386 @@ esac
       && !log.contains("create ")
       && !log.contains("start "),
     "拉镜像失败不应影响当前运行容器：\n{log}"
+  );
+}
+
+#[tokio::test]
+async fn core_rollback_does_not_delete_old_container_when_rename_commits_late_and_inspect_errors()
+ {
+  // 模拟竞态：回滚 rename 已在 dockerd 生效但 CLI 超时返回失败，紧接着下一次 inspect 瞬态报错。
+  // 旧逻辑把 inspect 报错折叠成 None 后执行 `rm -f wharf-core` 会误删已改回名的旧容器；
+  // 新逻辑按 ID 操作且遇到 inspect 报错绝不盲删，重试后确认旧容器运行。
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+if [ ! -f init-done ]; then
+  printf 'old-core-id' > c_wharf-core_id
+  printf 'running' > c_wharf-core_status
+  touch init-done
+fi
+
+resolve_target() {
+  t="$1"
+  if [ -f "c_${t}_id" ]; then printf '%s' "$t"; return 0; fi
+  for f in c_*_id; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" = "$t" ]; then
+      b="${f#c_}"
+      printf '%s' "${b%_id}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "$1" in
+  inspect)
+    if [ "$2" = "-f" ]; then
+      fmt="$3"
+      target="$4"
+      if [ "$target" = "wharf-core" ] && [ -f fail-next-inspect ]; then
+        rm -f fail-next-inspect
+        echo "Cannot connect to the Docker daemon" >&2
+        exit 1
+      fi
+      key=$(resolve_target "$target") || {
+        echo "Error response from daemon: No such object: $target" >&2
+        exit 1
+      }
+      id=$(cat "c_${key}_id")
+      st=$(cat "c_${key}_status")
+      if [ "$st" = "running" ]; then run=true; else run=false; fi
+      case "$fmt" in
+        '{{.Id}}') printf '%s\n' "$id" ;;
+        '{{.Id}}|{{.State.Running}}|{{.State.Status}}') printf '%s|%s|%s\n' "$id" "$run" "$st" ;;
+        '{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.Error}}') printf '%s|0|0|\n' "$st" ;;
+        *) printf '%s\n' "$run" ;;
+      esac
+      exit 0
+    fi
+    key=$(resolve_target "$2") || { echo "No such object: $2" >&2; exit 1; }
+    id=$(cat "c_${key}_id")
+    printf '[{"Id":"%s","Name":"/%s","Image":"sha256:old","Config":{"Image":"ghcr.io/wmgx/wharf-core:latest","Env":["WHARF_LISTEN=127.0.0.1:17700"],"Labels":{"wharf.system":"core"},"Cmd":[]},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}}}]\n' "$id" "$key"
+    ;;
+  rename)
+    src="$2"
+    dst="$3"
+    key=$(resolve_target "$src") || exit 1
+    mv "c_${key}_id" "c_${dst}_id"
+    mv "c_${key}_status" "c_${dst}_status"
+    if [ "$dst" = "wharf-core" ] && [ ! -f rename-late ]; then
+      touch rename-late
+      touch fail-next-inspect
+      echo "context deadline exceeded" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  stop)
+    key=$(resolve_target "$4") || exit 1
+    printf 'exited' > "c_${key}_status"
+    exit 0
+    ;;
+  create)
+    printf 'new-container-id' > c_wharf-core_id
+    printf 'created' > c_wharf-core_status
+    echo "new-container-id"
+    exit 0
+    ;;
+  start)
+    key=$(resolve_target "$2") || exit 1
+    id=$(cat "c_${key}_id")
+    if [ "$id" = "new-container-id" ]; then
+      echo "Error: failed to start containers: wharf-core" >&2
+      exit 125
+    fi
+    printf 'running' > "c_${key}_status"
+    exit 0
+    ;;
+  rm)
+    shift
+    while [ "$1" = "-f" ]; do shift; done
+    target="$1"
+    if [ "$target" = "wharf-core" ] || [ "$target" = "old-core-id" ]; then
+      touch bad-rm
+    fi
+    if key=$(resolve_target "$target"); then
+      rm -f "c_${key}_id" "c_${key}_status"
+      exit 0
+    fi
+    echo "Error response from daemon: No such container: $target" >&2
+    exit 1
+    ;;
+  logs|tag|rmi) exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+  );
+  let err = replace_with(
+    &docker,
+    "old-core-id",
+    "ghcr.io/wmgx/wharf-core:latest",
+    "sha256:old",
+    " 监听 ",
+    fast_cfg(Some("http://127.0.0.1:1/healthz".into())),
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    err.to_string().contains("已恢复旧容器"),
+    "实际错误：{err}"
+  );
+  assert!(
+    !dir.path().join("bad-rm").exists(),
+    "不得按名字或旧容器 ID 误删旧容器"
+  );
+  assert!(dir.path().join("rename-late").exists());
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-core_id"))
+      .unwrap(),
+    "old-core-id"
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-core_status"))
+      .unwrap(),
+    "running"
+  );
+  assert!(!dir.path().join("c_wharf-core-old_id").exists());
+}
+
+#[tokio::test]
+async fn core_rollback_reports_failure_instead_of_recovered_when_restored_container_missing()
+ {
+  // 模拟 rename/start 返回 0 但回滚结束后 wharf-core 实际不存在：
+  // 旧逻辑未做最终 inspect 核验，会误报“已恢复旧容器”；
+  // 新逻辑必须持续重试并在超时后报“回滚失败”，绝不能报“已恢复旧容器”。
+  let (_dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+if [ ! -f init-done ]; then
+  printf 'old-core-id' > c_wharf-core_id
+  printf 'running' > c_wharf-core_status
+  touch init-done
+fi
+
+resolve_target() {
+  t="$1"
+  if [ -f "c_${t}_id" ]; then printf '%s' "$t"; return 0; fi
+  for f in c_*_id; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" = "$t" ]; then
+      b="${f#c_}"
+      printf '%s' "${b%_id}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "$1" in
+  inspect)
+    if [ "$2" = "-f" ]; then
+      fmt="$3"
+      target="$4"
+      key=$(resolve_target "$target") || {
+        echo "Error response from daemon: No such object: $target" >&2
+        exit 1
+      }
+      id=$(cat "c_${key}_id")
+      st=$(cat "c_${key}_status")
+      if [ "$st" = "running" ]; then run=true; else run=false; fi
+      case "$fmt" in
+        '{{.Id}}') printf '%s\n' "$id" ;;
+        '{{.Id}}|{{.State.Running}}|{{.State.Status}}') printf '%s|%s|%s\n' "$id" "$run" "$st" ;;
+        '{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.Error}}') printf '%s|0|0|\n' "$st" ;;
+        *) printf '%s\n' "$run" ;;
+      esac
+      exit 0
+    fi
+    key=$(resolve_target "$2") || { echo "No such object: $2" >&2; exit 1; }
+    id=$(cat "c_${key}_id")
+    printf '[{"Id":"%s","Name":"/%s","Image":"sha256:old","Config":{"Image":"ghcr.io/wmgx/wharf-core:latest","Env":["WHARF_LISTEN=127.0.0.1:17700"],"Labels":{"wharf.system":"core"},"Cmd":[]},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}}}]\n' "$id" "$key"
+    ;;
+  rename)
+    src="$2"
+    dst="$3"
+    if [ "$dst" = "wharf-core" ]; then
+      # 假装 rename 成功但未产生 wharf-core（模拟异常/消失）。
+      exit 0
+    fi
+    key=$(resolve_target "$src") || exit 1
+    mv "c_${key}_id" "c_${dst}_id"
+    mv "c_${key}_status" "c_${dst}_status"
+    exit 0
+    ;;
+  stop)
+    key=$(resolve_target "$4") || exit 1
+    printf 'exited' > "c_${key}_status"
+    exit 0
+    ;;
+  create)
+    printf 'new-container-id' > c_wharf-core_id
+    printf 'created' > c_wharf-core_status
+    echo "new-container-id"
+    exit 0
+    ;;
+  start)
+    if [ "$2" = "new-container-id" ]; then
+      echo "Error: failed to start containers: wharf-core" >&2
+      exit 125
+    fi
+    # 假装 start 返回 0，但 wharf-core 并不存在。
+    exit 0
+    ;;
+  rm)
+    shift
+    while [ "$1" = "-f" ]; do shift; done
+    if key=$(resolve_target "$1"); then
+      rm -f "c_${key}_id" "c_${key}_status"
+      exit 0
+    fi
+    echo "Error response from daemon: No such container: $1" >&2
+    exit 1
+    ;;
+  logs|tag|rmi) exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+  );
+  let mut cfg = fast_cfg(Some("http://127.0.0.1:1/healthz".into()));
+  cfg.rollback_max_wait = Duration::from_millis(300);
+  let err = replace_with(
+    &docker,
+    "old-core-id",
+    "ghcr.io/wmgx/wharf-core:latest",
+    "sha256:old",
+    " 监听 ",
+    cfg,
+  )
+  .await
+  .unwrap_err();
+  let msg = err.to_string();
+  assert!(msg.contains("回滚失败"), "应明确报回滚失败，实际：{msg}");
+  assert!(
+    !msg.contains("已恢复旧容器"),
+    "容器不存在时绝不能报已恢复旧容器，实际：{msg}"
+  );
+}
+
+#[tokio::test]
+async fn core_rollback_reports_failure_when_old_container_not_running_after_start()
+ {
+  // 模拟 docker start 返回 0 但旧容器未进入 Running（仍为 exited）：
+  // 必须报“回滚失败”并保留旧容器现场，不能报“已恢复旧容器”。
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+if [ ! -f init-done ]; then
+  printf 'old-core-id' > c_wharf-core_id
+  printf 'running' > c_wharf-core_status
+  touch init-done
+fi
+
+resolve_target() {
+  t="$1"
+  if [ -f "c_${t}_id" ]; then printf '%s' "$t"; return 0; fi
+  for f in c_*_id; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" = "$t" ]; then
+      b="${f#c_}"
+      printf '%s' "${b%_id}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "$1" in
+  inspect)
+    if [ "$2" = "-f" ]; then
+      fmt="$3"
+      target="$4"
+      key=$(resolve_target "$target") || {
+        echo "Error response from daemon: No such object: $target" >&2
+        exit 1
+      }
+      id=$(cat "c_${key}_id")
+      st=$(cat "c_${key}_status")
+      if [ "$st" = "running" ]; then run=true; else run=false; fi
+      case "$fmt" in
+        '{{.Id}}') printf '%s\n' "$id" ;;
+        '{{.Id}}|{{.State.Running}}|{{.State.Status}}') printf '%s|%s|%s\n' "$id" "$run" "$st" ;;
+        '{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.Error}}') printf '%s|0|0|\n' "$st" ;;
+        *) printf '%s\n' "$run" ;;
+      esac
+      exit 0
+    fi
+    key=$(resolve_target "$2") || { echo "No such object: $2" >&2; exit 1; }
+    id=$(cat "c_${key}_id")
+    printf '[{"Id":"%s","Name":"/%s","Image":"sha256:old","Config":{"Image":"ghcr.io/wmgx/wharf-core:latest","Env":["WHARF_LISTEN=127.0.0.1:17700"],"Labels":{"wharf.system":"core"},"Cmd":[]},"HostConfig":{"NetworkMode":"host","RestartPolicy":{"Name":"unless-stopped"}}}]\n' "$id" "$key"
+    ;;
+  rename)
+    key=$(resolve_target "$2") || exit 1
+    mv "c_${key}_id" "c_${3}_id"
+    mv "c_${key}_status" "c_${3}_status"
+    exit 0
+    ;;
+  stop)
+    key=$(resolve_target "$4") || exit 1
+    printf 'exited' > "c_${key}_status"
+    exit 0
+    ;;
+  create)
+    printf 'new-container-id' > c_wharf-core_id
+    printf 'created' > c_wharf-core_status
+    echo "new-container-id"
+    exit 0
+    ;;
+  start)
+    if [ "$2" = "new-container-id" ]; then
+      echo "Error: failed to start containers: wharf-core" >&2
+      exit 125
+    fi
+    # start 返回 0 但容器依然停在 exited，未进入 Running。
+    exit 0
+    ;;
+  rm)
+    shift
+    while [ "$1" = "-f" ]; do shift; done
+    if key=$(resolve_target "$1"); then
+      rm -f "c_${key}_id" "c_${key}_status"
+      exit 0
+    fi
+    echo "Error response from daemon: No such container: $1" >&2
+    exit 1
+    ;;
+  logs|tag|rmi) exit 0 ;;
+  *) exit 2 ;;
+esac
+"#,
+  );
+  let mut cfg = fast_cfg(Some("http://127.0.0.1:1/healthz".into()));
+  cfg.rollback_max_wait = Duration::from_millis(300);
+  let err = replace_with(
+    &docker,
+    "old-core-id",
+    "ghcr.io/wmgx/wharf-core:latest",
+    "sha256:old",
+    " 监听 ",
+    cfg,
+  )
+  .await
+  .unwrap_err();
+  let msg = err.to_string();
+  assert!(msg.contains("回滚失败"), "应明确报回滚失败，实际：{msg}");
+  assert!(
+    !msg.contains("已恢复旧容器"),
+    "旧容器未进入 Running 时不能报已恢复旧容器，实际：{msg}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-core_id"))
+      .unwrap(),
+    "old-core-id",
+    "回滚失败后应保留旧容器现场"
   );
 }
