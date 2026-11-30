@@ -30,13 +30,19 @@ const DEFAULT_COMPAT_DATE: &str = "2025-09-01";
 
 pub(super) struct CloudflareEdge {
   pub(super) client: Arc<CloudflareClient>,
+  /// 允许操作的 zone 白名单；空表示放行 token 可见的全部 zone。
+  zones: Vec<String>,
   account: Mutex<Option<String>>,
 }
 
 impl CloudflareEdge {
-  pub(super) fn new(client: Arc<CloudflareClient>) -> Self {
+  pub(super) fn new(
+    client: Arc<CloudflareClient>,
+    zones: Vec<String>,
+  ) -> Self {
     Self {
       client,
+      zones,
       account: Mutex::new(None),
     }
   }
@@ -72,13 +78,13 @@ impl CloudflareEdge {
     &self,
     account: &str,
   ) -> Result<Vec<Value>> {
-    let data = self
-      .get(&format!(
-        "/accounts/{}/workers/scripts",
-        segment(account)?
-      ))
-      .await?;
-    Ok(data["result"].as_array().cloned().unwrap_or_default())
+    self
+      .client
+      .list_pages(
+        &format!("/accounts/{}/workers/scripts", segment(account)?),
+        "worker scripts",
+      )
+      .await
   }
 
   /// 账户的 workers.dev 子域名，没开通时为空。
@@ -120,15 +126,19 @@ impl CloudflareEdge {
     {
       project.url = Some(format!("https://{name}.{sub}.workers.dev"));
     }
-    if let Some(d) =
-      self.get_opt(&format!("{base}/deployments")).await?
+    if let Some(list) = self
+      .client
+      .list_pages_field_opt(
+        &format!("{base}/deployments"),
+        "deployments",
+        "worker deployments",
+      )
+      .await?
     {
-      let latest = d["result"]["deployments"]
-        .as_array()
-        .and_then(|list| {
-          list.iter().max_by_key(|x| {
-            x["created_on"].as_str().unwrap_or_default().to_string()
-          })
+      let latest = list
+        .iter()
+        .max_by_key(|x| {
+          x["created_on"].as_str().unwrap_or_default().to_string()
         })
         .cloned();
       if let Some(latest) = latest {
@@ -149,20 +159,25 @@ impl CloudflareEdge {
       segment(account)?,
       segment(name)?
     );
-    let deployments =
-      self.get_opt(&format!("{base}/deployments")).await?;
+    let deployments = self
+      .client
+      .list_pages_field_opt(
+        &format!("{base}/deployments"),
+        "deployments",
+        "worker deployments",
+      )
+      .await?;
     let (active, last, percentages) = worker_deployment_index(
-      deployments
-        .as_ref()
-        .and_then(|d| d["result"]["deployments"].as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default(),
+      deployments.as_deref().unwrap_or_default(),
     );
-    let data = self.get(&format!("{base}/versions")).await?;
-    let mut items: Vec<Value> = data["result"]["items"]
-      .as_array()
-      .cloned()
-      .unwrap_or_default();
+    let mut items = self
+      .client
+      .list_pages_field(
+        &format!("{base}/versions"),
+        "items",
+        "worker versions",
+      )
+      .await?;
     items.sort_by_key(|v| {
       std::cmp::Reverse(v["number"].as_i64().unwrap_or(0))
     });
@@ -192,21 +207,28 @@ impl CloudflareEdge {
 
   async fn zone_id(&self, hostname: &str) -> Result<String> {
     let zones = self.client.list_zones().await?;
-    let names: Vec<String> =
-      zones.iter().map(|z| z.name.clone()).collect();
+    let names: Vec<String> = zones
+      .iter()
+      .filter(|z| {
+        self.zones.is_empty()
+          || self
+            .zones
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&z.name))
+      })
+      .map(|z| z.name.clone())
+      .collect();
     let zone = match_zone(&names, hostname).ok_or_else(|| {
       ProviderError::new(
         code::ZONE_NOT_FOUND,
-        format!("这个 token 管不到 {hostname} 所在的 zone"),
+        format!("没有可用的 Cloudflare zone 包含 '{hostname}'"),
       )
     })?;
-    Ok(
-      zones
-        .iter()
-        .find(|z| z.name == zone)
-        .map(|z| z.id.clone())
-        .unwrap_or_default(),
-    )
+    zones
+      .into_iter()
+      .find(|z| z.name == zone)
+      .map(|z| z.id)
+      .ok_or_else(|| ProviderError::internal("匹配到的 zone 不见了"))
   }
 
   async fn worker_domains(
@@ -214,24 +236,22 @@ impl CloudflareEdge {
     account: &str,
     name: &str,
   ) -> Result<Vec<Value>> {
-    let data = self
-      .get(&format!(
-        "/accounts/{}/workers/domains?service={}",
-        segment(account)?,
-        segment(name)?
-      ))
+    let list = self
+      .client
+      .list_pages(
+        &format!(
+          "/accounts/{}/workers/domains?service={}",
+          segment(account)?,
+          segment(name)?
+        ),
+        "worker domains",
+      )
       .await?;
     Ok(
-      data["result"]
-        .as_array()
-        .map(|list| {
-          list
-            .iter()
-            .filter(|d| d["service"].as_str() == Some(name))
-            .cloned()
-            .collect()
-        })
-        .unwrap_or_default(),
+      list
+        .into_iter()
+        .filter(|d| d["service"].as_str() == Some(name))
+        .collect(),
     )
   }
 
@@ -273,23 +293,29 @@ impl CloudflareEdge {
       EdgeVersionEnv::Preview => "?env=preview",
       EdgeVersionEnv::All => "",
     };
-    let data =
-      self.get(&format!("{base}/deployments{query}")).await?;
+    let items = self
+      .client
+      .list_pages(
+        &format!("{base}/deployments{query}"),
+        "pages deployments",
+      )
+      .await?;
     Ok(
-      data["result"]
-        .as_array()
-        .into_iter()
-        .flatten()
+      items
+        .iter()
         .filter_map(|d| pages_version(d, canonical.as_deref()))
         .collect(),
     )
   }
 
   async fn worker_routes(&self, zone_id: &str) -> Result<Vec<Value>> {
-    let data = self
-      .get(&format!("/zones/{}/workers/routes", segment(zone_id)?))
-      .await?;
-    Ok(data["result"].as_array().cloned().unwrap_or_default())
+    self
+      .client
+      .list_pages(
+        &format!("/zones/{}/workers/routes", segment(zone_id)?),
+        "worker routes",
+      )
+      .await
   }
 }
 
@@ -601,18 +627,15 @@ impl EdgeProvider for CloudflareEdge {
         .map(|s| (EdgeKind::Worker, worker_project(s)))
         .collect();
       let pages = self
-        .get(&format!(
-          "/accounts/{}/pages/projects",
-          segment(&account)?
-        ))
+        .client
+        .list_pages(
+          &format!("/accounts/{}/pages/projects", segment(&account)?),
+          "pages projects",
+        )
         .await;
       match pages {
-        Ok(data) => out.extend(
-          data["result"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| (EdgeKind::Pages, pages_project(p))),
+        Ok(list) => out.extend(
+          list.iter().map(|p| (EdgeKind::Pages, pages_project(p))),
         ),
         // token 没有 Pages 权限时只列 Workers。
         Err(e) if e.code == code::AUTH_FAILED => {}
@@ -1034,15 +1057,17 @@ impl EdgeProvider for CloudflareEdge {
           .filter_map(|d| str_of(&d["hostname"]))
           .collect(),
         EdgeKind::Pages => self
-          .get(&format!(
-            "/accounts/{}/pages/projects/{}/domains",
-            segment(&account)?,
-            segment(name)?
-          ))
-          .await?["result"]
-          .as_array()
-          .into_iter()
-          .flatten()
+          .client
+          .list_pages(
+            &format!(
+              "/accounts/{}/pages/projects/{}/domains",
+              segment(&account)?,
+              segment(name)?
+            ),
+            "pages domains",
+          )
+          .await?
+          .iter()
           .filter_map(|d| str_of(&d["name"]))
           .collect(),
       };

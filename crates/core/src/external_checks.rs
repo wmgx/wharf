@@ -41,21 +41,13 @@ pub fn spawn(state: Arc<AppState>) {
   });
   tokio::spawn(async move {
     loop {
-      if let Some(_write) =
-        key.core_move.background_write("刷新供应商密钥")
-      {
-        let _ = vendor_checks::refresh_keys(&key).await;
-      }
+      let _ = vendor_checks::refresh_keys(&key).await;
       tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
     }
   });
   tokio::spawn(async move {
     loop {
-      if let Some(_write) =
-        vendor.core_move.background_write("检查供应商")
-      {
-        let _ = vendor_checks::refresh(&vendor).await;
-      }
+      let _ = vendor_checks::refresh(&vendor).await;
       tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
     }
   });

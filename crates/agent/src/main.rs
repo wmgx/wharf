@@ -273,6 +273,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
   restic::cleanup_temp_keys(&cli.data_dir);
   restic::cleanup_stale_restore_work(std::path::Path::new("/srv"));
   host_dir::cleanup_tmp(&cli.data_dir);
+  build::cleanup_stale_dirs(&cli.data_dir);
   tokio::task::spawn_blocking(|| {
     files::cleanup_stale_uploads(
       std::path::Path::new("/srv"),
@@ -293,6 +294,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
   tokio::spawn(async move {
     restic::cleanup_containers(&cleanup_docker).await;
     host_dir::cleanup_temp_containers(&cleanup_docker).await;
+    build::cleanup_temp_containers(&cleanup_docker).await;
   });
   let reporter = report::Reporter::new(docker.clone(), cli.public_ip);
   let host_shell = host_shell::HostShell::prepare(

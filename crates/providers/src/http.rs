@@ -162,7 +162,7 @@ impl Http {
   /// `req` 拼出请求；命中出口规则的经出口发，出口建连失败或建连超时时换直连再发。
   pub async fn send(
     &self,
-    req: impl Fn(&Client) -> RequestBuilder,
+    req: impl FnOnce(&Client) -> RequestBuilder,
   ) -> reqwest::Result<Response> {
     let mut request = req(&self.direct).build()?;
     if request.timeout().is_none() {

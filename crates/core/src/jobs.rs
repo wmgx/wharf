@@ -101,9 +101,7 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(10)).await;
     loop {
-      if let Some(_write) =
-        edge_state.core_move.background_write("同步边缘应用")
-        && !edge_state.is_safe_mode()
+      if !edge_state.is_safe_mode()
         && let Err(e) = crate::edge_sync::sync_all(&edge_state).await
       {
         tracing::warn!("同步边缘应用失败：{e}");

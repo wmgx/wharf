@@ -19,14 +19,16 @@ use wharf_api_types::{
 
 use crate::{
   build::{
-    checked_path, checked_subdir, fetch_code, random_suffix,
-    relative, remove_container, to_value,
+    BuildWorkDir, checked_path, checked_subdir, fetch_code,
+    random_suffix, relative, to_value, usable_proxy,
   },
   docker::{Docker, io_err},
   exec::Ctx,
 };
 
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const EDGE_NO_PROXY: &str =
+  "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
 
 const WRANGLER_CONFIGS: [&str; 3] =
   ["wrangler.toml", "wrangler.json", "wrangler.jsonc"];
@@ -201,6 +203,176 @@ else
   $W deploy --name "$PROJECT" --keep-vars || fail_cf $?
 fi"#;
 
+fn edge_memory_limit_mib(total_bytes: Option<u64>) -> u64 {
+  const DEFAULT_MIB: u64 = 1536;
+  const MIN_MIB: u64 = 512;
+  const MAX_MIB: u64 = 2048;
+  match total_bytes {
+    Some(bytes) if bytes > 0 => {
+      let total_mib = bytes / (1024 * 1024);
+      (total_mib * 3 / 4).clamp(MIN_MIB, MAX_MIB)
+    }
+    _ => DEFAULT_MIB,
+  }
+}
+
+fn read_host_mem_total_bytes() -> Option<u64> {
+  let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+  for line in raw.lines() {
+    if let Some(rest) = line.strip_prefix("MemTotal:") {
+      let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+      return kb.checked_mul(1024);
+    }
+  }
+  None
+}
+
+fn edge_progress_ctx(
+  ctx: &Ctx,
+  token: &str,
+  pull: &wharf_api_types::agent::PullPolicy,
+) -> Ctx {
+  let mut masked = crate::external::wrangler_progress(ctx, token);
+  if let Some(progress) = masked.progress.take() {
+    let pull = pull.clone();
+    masked.progress = Some(std::sync::Arc::new(move |line| {
+      progress(pull.redact(&line));
+    }));
+  }
+  masked
+}
+
+fn edge_error(
+  mut error: ApiError,
+  token: &str,
+  pull: &wharf_api_types::agent::PullPolicy,
+) -> ApiError {
+  error.message = pull.redact(&error.message);
+  crate::external::wrangler_error(error, token)
+}
+
+struct EdgeContainerSpec {
+  args: Vec<String>,
+  envs: Vec<(String, String)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_edge_container_spec(
+  name: &str,
+  job: &EdgeBuildJob,
+  context: &Path,
+  npm_cache: &Path,
+  extra_cache: Option<&(std::path::PathBuf, &'static str)>,
+  output: &str,
+  pm: EdgePm,
+  image: &str,
+  proxy: Option<&str>,
+  memory_mib: u64,
+) -> EdgeContainerSpec {
+  let mut args: Vec<String> = [
+    "create",
+    "--label",
+    "wharf.temp=1",
+    "--name",
+    name,
+    "--network",
+    "host",
+    "--memory",
+  ]
+  .into_iter()
+  .map(str::to_string)
+  .collect();
+  args.push(format!("{memory_mib}m"));
+  args.extend([
+    "-v".into(),
+    format!("{}:/app", context.display()),
+    "-w".into(),
+    "/app".into(),
+    "-v".into(),
+    format!("{}:/root/.npm", npm_cache.display()),
+  ]);
+  if let Some((dir, target)) = extra_cache {
+    args.push("-v".into());
+    args.push(format!("{}:{target}", dir.display()));
+  }
+  for key in [
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "KIND",
+    "PROJECT",
+    "BRANCH",
+    "OUTPUT",
+    "BUILD_CMD",
+    "PKG_MANAGER",
+    "UPLOAD_ONLY",
+    "MESSAGE",
+    "WRANGLER_VERSION",
+  ] {
+    args.push("-e".into());
+    args.push(key.into());
+  }
+  args.extend([
+    "-e".into(),
+    "CI=true".into(),
+    "-e".into(),
+    "WRANGLER_SEND_METRICS=false".into(),
+  ]);
+  let mut envs: Vec<(String, String)> = vec![
+    ("CLOUDFLARE_API_TOKEN".into(), job.api_token.0.clone()),
+    ("CLOUDFLARE_ACCOUNT_ID".into(), job.account_id.clone()),
+    ("KIND".into(), job.kind.as_str().into()),
+    ("PROJECT".into(), job.project.clone()),
+    (
+      "BRANCH".into(),
+      job.branch.as_deref().unwrap_or("main").into(),
+    ),
+    ("OUTPUT".into(), output.into()),
+    (
+      "BUILD_CMD".into(),
+      job.build.as_deref().unwrap_or_default().into(),
+    ),
+    ("PKG_MANAGER".into(), pm.as_env().into()),
+    (
+      "UPLOAD_ONLY".into(),
+      if job.upload_only { "1" } else { "0" }.into(),
+    ),
+    (
+      "MESSAGE".into(),
+      job.message.as_deref().unwrap_or_default().into(),
+    ),
+    ("WRANGLER_VERSION".into(), WRANGLER_VERSION.into()),
+  ];
+  if let Some(p) = proxy {
+    for (k, v) in [
+      ("HTTP_PROXY", p),
+      ("HTTPS_PROXY", p),
+      ("http_proxy", p),
+      ("https_proxy", p),
+      ("NO_PROXY", EDGE_NO_PROXY),
+      ("no_proxy", EDGE_NO_PROXY),
+    ] {
+      if !job.build_env.contains_key(k) {
+        args.push("-e".into());
+        args.push(k.into());
+        envs.push((k.into(), v.into()));
+      }
+    }
+  }
+  for (key, value) in &job.build_env {
+    args.push("-e".into());
+    args.push(key.clone());
+    envs.push((key.clone(), value.clone()));
+  }
+  args.extend([
+    "--entrypoint".into(),
+    "sh".into(),
+    image.into(),
+    "-c".into(),
+    SCRIPT.into(),
+  ]);
+  EdgeContainerSpec { args, envs }
+}
+
 pub async fn run(
   docker: &Docker,
   core_url: &str,
@@ -208,16 +380,13 @@ pub async fn run(
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
   validate_name("边缘应用", &job.app)?;
-  let work = docker.data_dir.join("builds").join(format!(
-    "edge-{}-{}",
-    job.app,
-    random_suffix()
-  ));
-  std::fs::create_dir_all(&work).map_err(io_err(&work))?;
-  let result = deploy_in(docker, core_url, job, &work, ctx).await;
-  if let Err(e) = std::fs::remove_dir_all(&work) {
-    tracing::warn!("删除构建目录 {} 失败：{e}", work.display());
-  }
+  let work = BuildWorkDir::create(
+    &docker.data_dir,
+    &format!("edge-{}", job.app),
+  )?;
+  let result =
+    deploy_in(docker, core_url, job, work.path(), ctx).await;
+  drop(work);
   to_value(result?)
 }
 
@@ -282,8 +451,17 @@ async fn deploy_in(
     std::fs::create_dir_all(dir).map_err(io_err(dir))?;
   }
 
-  let name = format!("wharf-edge-{}", job.app);
-  remove_container(docker, &name).await;
+  let name = format!("wharf-edge-{}-{}", job.app, random_suffix());
+  let fallback_egress =
+    crate::egress::workload_ready().then(crate::egress::local_url);
+  let proxy_candidate = job
+    .pull
+    .git_proxy
+    .as_deref()
+    .filter(|p| !p.trim().is_empty())
+    .or(fallback_egress.as_deref());
+  let proxy = usable_proxy(proxy_candidate, ctx).await;
+  let memory_mib = edge_memory_limit_mib(read_host_mem_total_bytes());
   ctx.say(match (job.kind, job.upload_only) {
     (EdgeKind::Worker, true) => {
       format!(
@@ -298,80 +476,32 @@ async fn deploy_in(
       format!("发布 Pages {}（目录 {output}）", job.project)
     }
   });
-  let mut cmd = docker
-    .cmd()
-    .args([
-      "run",
-      "--rm",
-      "--label",
-      "wharf.temp=1",
-      "--name",
-      &name,
-      "--network",
-      "host",
-    ])
-    .args([
-      "-v",
-      &format!("{}:/app", context.display()),
-      "-w",
-      "/app",
-    ])
-    .args(["-v", &format!("{}:/root/.npm", npm_cache.display())]);
-  if let Some((dir, target)) = &extra_cache {
-    cmd = cmd.args(["-v", &format!("{}:{target}", dir.display())]);
+  let spec = build_edge_container_spec(
+    &name,
+    job,
+    &context,
+    &npm_cache,
+    extra_cache.as_ref(),
+    &output,
+    pm,
+    image,
+    proxy.as_deref(),
+    memory_mib,
+  );
+  let mut cmd = docker.cmd().args(spec.args);
+  for (key, value) in spec.envs {
+    cmd = cmd.env(&key, &value);
   }
-  cmd = cmd
-    .args([
-      "-e",
-      "CLOUDFLARE_API_TOKEN",
-      "-e",
-      "CLOUDFLARE_ACCOUNT_ID",
-      "-e",
-      "KIND",
-      "-e",
-      "PROJECT",
-      "-e",
-      "BRANCH",
-      "-e",
-      "OUTPUT",
-      "-e",
-      "BUILD_CMD",
-      "-e",
-      "PKG_MANAGER",
-      "-e",
-      "UPLOAD_ONLY",
-      "-e",
-      "MESSAGE",
-      "-e",
-      "WRANGLER_VERSION",
-    ])
-    .args(["-e", "CI=true", "-e", "WRANGLER_SEND_METRICS=false"]);
-  for (key, value) in &job.build_env {
-    cmd = cmd.env_arg("-e", key, value);
-  }
-  let result = cmd
-    .args(["--entrypoint", "sh", image, "-c", SCRIPT])
-    .env("CLOUDFLARE_API_TOKEN", &job.api_token.0)
-    .env("CLOUDFLARE_ACCOUNT_ID", &job.account_id)
-    .env("KIND", job.kind.as_str())
-    .env("PROJECT", &job.project)
-    .env("BRANCH", job.branch.as_deref().unwrap_or("main"))
-    .env("OUTPUT", &output)
-    .env("BUILD_CMD", job.build.as_deref().unwrap_or_default())
-    .env("PKG_MANAGER", pm.as_env())
-    .env("UPLOAD_ONLY", if job.upload_only { "1" } else { "0" })
-    .env("MESSAGE", job.message.as_deref().unwrap_or_default())
-    .env("WRANGLER_VERSION", WRANGLER_VERSION)
-    .timeout(DEPLOY_TIMEOUT)
-    .stream(true)
-    .run(&crate::external::wrangler_progress(ctx, &job.api_token.0))
-    .await;
-  if result.is_err() {
-    remove_container(docker, &name).await;
-  }
-  let out = result?.check("发布").map_err(|e| {
-    crate::external::wrangler_error(e, &job.api_token.0)
-  })?;
+  let cmd = cmd.timeout(DEPLOY_TIMEOUT).stream(true);
+  let progress_ctx =
+    edge_progress_ctx(ctx, &job.api_token.0, &job.pull);
+  let result =
+    crate::helper::run_and_cleanup(docker, &name, cmd, &progress_ctx)
+      .await;
+  let out = result
+    .map_err(|e| edge_error(e, &job.api_token.0, &job.pull))?
+    .check("发布")
+    .map_err(|e| edge_error(e, &job.api_token.0, &job.pull))?;
   let combined = format!("{}\n{}", out.stdout, out.stderr);
   let (version_id, preview_url) =
     parse_wrangler_output(&combined, job.kind, job.upload_only);
@@ -443,5 +573,86 @@ Version Preview URL: https://12345678-my-worker.demo.workers.dev
       parse_wrangler_output(pages_out, EdgeKind::Pages, false);
     assert!(vid.is_none());
     assert_eq!(url.as_deref(), Some("https://feat-1.site.pages.dev"));
+  }
+
+  #[test]
+  fn edge_container_args_include_proxy_memory_and_random_name() {
+    use std::collections::BTreeMap;
+    use wharf_api_types::agent::{
+      BuildFetch, OneTimeSecret, PullPolicy,
+    };
+
+    assert_eq!(edge_memory_limit_mib(None), 1536);
+    assert_eq!(edge_memory_limit_mib(Some(512 * 1024 * 1024)), 512);
+    assert_eq!(edge_memory_limit_mib(Some(1024 * 1024 * 1024)), 768);
+    assert_eq!(
+      edge_memory_limit_mib(Some(8 * 1024 * 1024 * 1024)),
+      2048
+    );
+
+    let pull = PullPolicy {
+      mirrors: BTreeMap::new(),
+      mirrors_only: false,
+      attempt_timeout_secs: 10,
+      git_proxy: Some("http://u:proxy_secret@127.0.0.1:8119".into()),
+      github_mirror: None,
+      registry_proxy: None,
+      creds: BTreeMap::new(),
+    };
+    let job = EdgeBuildJob {
+      app: "site".into(),
+      kind: EdgeKind::Pages,
+      project: "site".into(),
+      fetch: BuildFetch::Upload {
+        sha256: "a".repeat(64),
+        token: OneTimeSecret("dl".into()),
+      },
+      path: None,
+      build: Some("npm run build".into()),
+      output: Some("dist".into()),
+      branch: None,
+      account_id: "acc1".into(),
+      api_token: OneTimeSecret("cf_secret_tok".into()),
+      build_env: BTreeMap::from([("CUSTOM_FLAG".into(), "1".into())]),
+      build_image: None,
+      upload_only: false,
+      message: None,
+      pull: pull.clone(),
+    };
+    let name = format!("wharf-edge-{}-{}", job.app, random_suffix());
+    assert_ne!(name, "wharf-edge-site");
+    let spec = build_edge_container_spec(
+      &name,
+      &job,
+      Path::new("/tmp/src"),
+      Path::new("/tmp/npm"),
+      None,
+      "dist",
+      EdgePm::Npm,
+      NODE_IMAGE,
+      Some("http://127.0.0.1:8119"),
+      768,
+    );
+    assert_eq!(spec.args[0], "create");
+    assert!(spec.args.windows(2).any(|w| w == ["--memory", "768m"]));
+    assert!(spec.envs.iter().any(
+      |(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:8119"
+    ));
+    assert!(
+      spec
+        .envs
+        .iter()
+        .any(|(k, v)| k == "NO_PROXY" && v == EDGE_NO_PROXY)
+    );
+
+    let err = edge_error(
+      ApiError::internal(
+        "failed with cf_secret_tok via http://u:proxy_secret@127.0.0.1:8119",
+      ),
+      &job.api_token.0,
+      &pull,
+    );
+    assert!(!err.message.contains("cf_secret_tok"));
+    assert!(!err.message.contains("proxy_secret"));
   }
 }

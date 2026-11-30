@@ -45,6 +45,36 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 /// 每个服务保留几个旧镜像，回滚到最近的版本时不用重新构建。
 const KEEP_IMAGES: usize = 3;
 
+/// 构建临时目录守卫：无论正常结束、返回错误还是任务取消/panic，都自动删除目录。
+pub(crate) struct BuildWorkDir(PathBuf);
+
+impl BuildWorkDir {
+  pub(crate) fn create(
+    data_dir: &Path,
+    prefix: &str,
+  ) -> Result<Self, ApiError> {
+    let work = data_dir
+      .join("builds")
+      .join(format!("{prefix}-{}", random_suffix()));
+    std::fs::create_dir_all(&work).map_err(io_err(&work))?;
+    Ok(Self(work))
+  }
+
+  pub(crate) fn path(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for BuildWorkDir {
+  fn drop(&mut self) {
+    if let Err(e) = std::fs::remove_dir_all(&self.0)
+      && e.kind() != std::io::ErrorKind::NotFound
+    {
+      tracing::warn!("删除构建目录 {} 失败：{e}", self.0.display());
+    }
+  }
+}
+
 pub async fn run(
   docker: &Docker,
   core_url: &str,
@@ -72,16 +102,10 @@ pub async fn run(
       pushed: None,
     });
   }
-  let work = docker.data_dir.join("builds").join(format!(
-    "{}-{}",
-    job.service,
-    random_suffix()
-  ));
-  std::fs::create_dir_all(&work).map_err(io_err(&work))?;
-  let result = build_in(docker, core_url, job, &work, ctx).await;
-  if let Err(e) = std::fs::remove_dir_all(&work) {
-    tracing::warn!("删除构建目录 {} 失败：{e}", work.display());
-  }
+  let work = BuildWorkDir::create(&docker.data_dir, &job.service)?;
+  let result =
+    build_in(docker, core_url, job, work.path(), ctx).await;
+  drop(work);
   let result = result?;
   prune_old_images(docker, &job.service, &job.image).await;
   to_value(result)
@@ -825,14 +849,12 @@ async fn clone(
     None => ctx.say(format!("拉取代码 {repo} @ {reference}")),
   }
   let mirror = mirror.filter(|_| token.is_none());
-  let name = format!("wharf-git-{service}");
-  remove_container(docker, &name).await;
+  let name = format!("wharf-git-{service}-{}", random_suffix());
   let script = format!("{GIT_AUTH}\n{CLONE_SCRIPT}");
-  let result = docker
+  let cmd = docker
     .cmd()
     .args([
-      "run",
-      "--rm",
+      "create",
       "--label",
       "wharf.temp=1",
       "--name",
@@ -867,12 +889,9 @@ async fn clone(
     .env("NO_PROXY", &git_no_proxy(mirror))
     .env("no_proxy", &git_no_proxy(mirror))
     .envs(github_mirror_env(mirror))
-    .timeout(CLONE_TIMEOUT)
-    .run(ctx)
-    .await;
-  if result.is_err() {
-    remove_container(docker, &name).await;
-  }
+    .timeout(CLONE_TIMEOUT);
+  let result =
+    crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await;
   let hide = |mut e: ApiError| {
     if let Some(m) = mirror {
       e.message = wharf_api_types::agent::redact_addr(&e.message, m);
@@ -1101,6 +1120,83 @@ pub(crate) async fn remove_container(docker: &Docker, name: &str) {
     .timeout(Duration::from_secs(30))
     .run(&Ctx::detached())
     .await;
+}
+
+/// 启动时清理上次异常退出遗留的构建临时目录和 Docker 登录凭据目录。
+pub(crate) fn cleanup_stale_dirs(data_dir: &Path) {
+  let builds = data_dir.join("builds");
+  if let Ok(entries) = std::fs::read_dir(&builds) {
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let res = if path.is_dir() {
+        std::fs::remove_dir_all(&path)
+      } else {
+        std::fs::remove_file(&path)
+      };
+      if let Err(e) = res
+        && e.kind() != std::io::ErrorKind::NotFound
+      {
+        tracing::warn!(
+          "清理遗留构建目录 {} 失败：{e}",
+          path.display()
+        );
+      }
+    }
+  }
+  let auth = data_dir.join("docker-auth");
+  if let Ok(entries) = std::fs::read_dir(&auth) {
+    for entry in entries.flatten() {
+      let path = entry.path();
+      let config = path.join("config.json");
+      if let Ok(meta) = std::fs::metadata(&config) {
+        let len = meta.len().min(1024 * 1024) as usize;
+        let _ = std::fs::write(&config, vec![0u8; len]);
+      }
+      let res = if path.is_dir() {
+        std::fs::remove_dir_all(&path)
+      } else {
+        std::fs::remove_file(&path)
+      };
+      if let Err(e) = res
+        && e.kind() != std::io::ErrorKind::NotFound
+      {
+        tracing::warn!(
+          "清理遗留临时凭据目录 {} 失败：{e}",
+          path.display()
+        );
+      }
+    }
+  }
+}
+
+/// 启动时清理上次异常退出遗留的 git 克隆与边缘构建临时容器。
+pub(crate) async fn cleanup_temp_containers(docker: &Docker) {
+  for prefix in ["^/wharf-git-", "^/wharf-edge-"] {
+    let Ok(out) = docker
+      .cmd()
+      .args([
+        "ps",
+        "-aq",
+        "--filter",
+        "label=wharf.temp=1",
+        "--filter",
+        &format!("name={prefix}"),
+      ])
+      .timeout(Duration::from_secs(15))
+      .run(&Ctx::detached())
+      .await
+    else {
+      continue;
+    };
+    if !out.success {
+      continue;
+    }
+    for id in
+      out.stdout.lines().map(str::trim).filter(|s| !s.is_empty())
+    {
+      remove_container(docker, id).await;
+    }
+  }
 }
 
 /// 删掉这个服务更早的镜像，保留最近几个。正在用的删不掉，忽略错误。
@@ -1534,5 +1630,30 @@ mod build_v2_tests {
     drop(guard);
     assert!(!secret_path.exists());
     assert!(!work.path().join("secrets").exists());
+  }
+
+  #[test]
+  fn build_work_dir_drop_and_startup_cleanup_remove_stale_dirs() {
+    let data = tempfile::tempdir().unwrap();
+    let work_path = {
+      let guard = BuildWorkDir::create(data.path(), "demo").unwrap();
+      let path = guard.path().to_path_buf();
+      assert!(path.is_dir());
+      std::fs::write(path.join("marker"), b"ok").unwrap();
+      path
+    };
+    assert!(!work_path.exists());
+
+    let stale_build = data.path().join("builds").join("orphan-1234");
+    std::fs::create_dir_all(&stale_build).unwrap();
+    std::fs::write(stale_build.join("file"), b"data").unwrap();
+    let stale_auth = data.path().join("docker-auth").join("abcd");
+    std::fs::create_dir_all(&stale_auth).unwrap();
+    std::fs::write(stale_auth.join("config.json"), b"{\"auths\":{}}")
+      .unwrap();
+
+    cleanup_stale_dirs(data.path());
+    assert!(!stale_build.exists());
+    assert!(!stale_auth.exists());
   }
 }

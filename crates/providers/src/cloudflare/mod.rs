@@ -55,12 +55,15 @@ fn build(creds: Credentials) -> Result<ProviderSet, ProviderError> {
   Ok(ProviderSet {
     dns: Some(Box::new(CloudflareDns {
       client: client.clone(),
-      zones: creds.zones,
+      zones: creds.zones.clone(),
     })),
     tunnel: Some(Box::new(tunnel::CloudflareTunnel {
       client: client.clone(),
     })),
-    edge: Some(Box::new(edge::CloudflareEdge::new(client))),
+    edge: Some(Box::new(edge::CloudflareEdge::new(
+      client,
+      creds.zones,
+    ))),
   })
 }
 

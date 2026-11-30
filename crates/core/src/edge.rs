@@ -443,6 +443,16 @@ fn is_module(
 
 // DEPLOY
 
+async fn call<T>(
+  cancel: &CancellationToken,
+  what: &str,
+  fut: impl std::future::Future<
+    Output = Result<T, wharf_providers::ProviderError>,
+  >,
+) -> Result<T, ApiError> {
+  crate::apply::cancellable(cancel, with_timeout(what, fut)).await
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DeployOptions {
   pub commit: Option<String>,
@@ -486,7 +496,11 @@ pub async fn deploy(
       Some(p) => format!("{}/{script}", p.trim_end_matches('/')),
       None => script.clone(),
     };
-    let content = crate::uploads::read_file(state, sha, &path)?;
+    let content = crate::apply::cancellable(
+      cancel,
+      crate::uploads::read_file(state, sha, &path),
+    )
+    .await?;
     let filename = path.rsplit('/').next().unwrap_or("worker.js");
     let script = WorkerScript {
       filename: filename.to_string(),
@@ -497,7 +511,8 @@ pub async fn deploy(
       progress(format!(
         "上传 {filename} 为 Worker {project} 新版本（不切换线上流量）"
       ));
-      let version_id = with_timeout(
+      let version_id = call(
+        cancel,
         &format!("上传 Worker {project} 新版本"),
         provider.upload_worker_version(
           project,
@@ -514,7 +529,8 @@ pub async fn deploy(
       progress(format!(
         "上传 {filename} 到 Worker {project}（保留面板里的变量和绑定）"
       ));
-      with_timeout(
+      call(
+        cancel,
         &format!("上传 Worker {project}"),
         provider.upload_worker(project, &script),
       )
@@ -539,7 +555,8 @@ pub async fn deploy(
     }
     let (branch, pages_subdomain) = match spec.kind {
       EdgeKind::Pages => {
-        let p = with_timeout(
+        let p = call(
+          cancel,
           &format!("准备 Pages 项目 {project}"),
           provider.ensure_pages(project),
         )
@@ -551,7 +568,7 @@ pub async fn deploy(
       EdgeKind::Worker => (None, None),
     };
     let account_id =
-      with_timeout("读取 Cloudflare 账户", provider.account_id())
+      call(cancel, "读取 Cloudflare 账户", provider.account_id())
         .await?;
     let fetch = crate::build::code_fetch(
       state,
@@ -654,6 +671,7 @@ pub async fn sync_env(
   snap: &Snapshot,
   name: &str,
   progress: &ProgressFn,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let spec = app(snap, name)?;
   let account = account(snap, &spec.account)?;
@@ -674,7 +692,8 @@ pub async fn sync_env(
     vars.len(),
     remove.len()
   ));
-  with_timeout(
+  call(
+    cancel,
     &format!("同步 {name} 的环境变量"),
     provider.sync_env(
       provider_kind(spec.kind),
@@ -698,12 +717,14 @@ pub async fn attach_route(
   snap: &Snapshot,
   pattern: &str,
   name: &str,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let spec = app(snap, name)?;
   let account = account(snap, &spec.account)?;
   let provider = snapshot::edge_provider(account)?;
   let project = spec.project_name(name);
-  let remote_id = with_timeout(
+  let remote_id = call(
+    cancel,
     &format!("绑定路由 {pattern}"),
     provider.attach_route(project, pattern),
   )
@@ -722,12 +743,14 @@ pub async fn detach_route(
   state: &AppState,
   snap: &Snapshot,
   row: &EdgeRouteRow,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let account = account(snap, &row.account)?;
   let provider = snapshot::edge_provider(account)?;
   let remote_id =
     (!row.remote_id.is_empty()).then_some(row.remote_id.as_str());
-  with_timeout(
+  call(
+    cancel,
     &format!("解绑路由 {}", row.pattern),
     provider.detach_route(&row.project, &row.pattern, remote_id),
   )
@@ -747,12 +770,14 @@ pub async fn attach_domain(
   hostname: &str,
   name: &str,
   takeover: bool,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let spec = app(snap, name)?;
   let account = account(snap, &spec.account)?;
   let provider = snapshot::edge_provider(account)?;
   let project = spec.project_name(name);
-  with_timeout(
+  call(
+    cancel,
     &format!("绑定 {hostname}"),
     provider.attach_domain(
       provider_kind(spec.kind),
@@ -776,13 +801,15 @@ pub async fn detach_domain(
   state: &AppState,
   snap: &Snapshot,
   row: &EdgeDomainRow,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let kind = parse_kind(&row.kind).ok_or_else(|| {
     ApiError::internal(format!("未知的边缘应用类型 {}", row.kind))
   })?;
   let account = account(snap, &row.account)?;
   let provider = snapshot::edge_provider(account)?;
-  with_timeout(
+  call(
+    cancel,
     &format!("解绑 {}", row.hostname),
     provider.detach_domain(
       provider_kind(kind),
@@ -890,6 +917,7 @@ pub async fn split(
   targets: &[EdgeSplitTarget],
   message: Option<&str>,
   progress: &ProgressFn,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let spec = app(snap, name)?;
   if spec.kind != EdgeKind::Worker {
@@ -909,7 +937,8 @@ pub async fn split(
     .collect::<Vec<_>>()
     .join(" / ");
   progress(format!("设置 {name} 灰度分流：{summary}"));
-  with_timeout(
+  call(
+    cancel,
     &format!("设置 {name} 灰度分流"),
     provider.split_worker(spec.project_name(name), targets, message),
   )
@@ -984,13 +1013,15 @@ pub async fn rollback(
   name: &str,
   version: &str,
   progress: &ProgressFn,
+  cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let spec = app(snap, name)?;
   let provider =
     snapshot::edge_provider(account(snap, &spec.account)?)?;
   let short: String = version.chars().take(8).collect();
   progress(format!("切换到版本 {short}"));
-  let confirmed = with_timeout(
+  let confirmed = call(
+    cancel,
     &format!("回滚 {name}"),
     provider.rollback(
       provider_kind(spec.kind),
@@ -1229,5 +1260,21 @@ mod module_tests {
     let literal = "const text = `\nexport default {}\n`; addEventListener('fetch', f);";
     assert!(is_module("worker.js", literal).is_err());
     assert!(!is_module("worker.cjs", literal).unwrap());
+  }
+
+  #[tokio::test]
+  async fn edge_provider_calls_respect_cancellation() {
+    let cancel = super::CancellationToken::new();
+    cancel.cancel();
+    let err = super::call(
+      &cancel,
+      "慢厂商调用",
+      std::future::pending::<
+        Result<(), wharf_providers::ProviderError>,
+      >(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, wharf_api_types::ErrorCode::Cancelled);
   }
 }

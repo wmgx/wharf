@@ -311,6 +311,13 @@ pub trait TunnelProvider: Send + Sync {
     rules: &'a [(String, String)],
   ) -> BoxFut<'a, ()>;
 
+  /// Read the current ingress rules `(hostname, service)` (excluding default catch-all).
+  /// Returns `Ok(None)` if the tunnel no longer exists on the provider (HTTP 404).
+  fn get_rules<'a>(
+    &'a self,
+    tunnel: &'a TunnelRef,
+  ) -> BoxFut<'a, Option<Vec<(String, String)>>>;
+
   /// Connector credential. Never log it.
   fn token<'a>(&'a self, tunnel: &'a TunnelRef)
   -> BoxFut<'a, String>;
