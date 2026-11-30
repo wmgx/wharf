@@ -220,17 +220,14 @@ async fn finish_rollback(
   let hooks =
     crate::protection::complete_hooks(state, &record, false).await;
   let outcome = run_reverse_apply(state, &record).await;
-  let outcome = outcome.and_then(|run| match hooks {
-    Ok(()) => Ok(run),
-    Err(err) => Err((run, err)),
-  });
-  match outcome {
-    Ok(rollback_run_id) => {
+  match (outcome, hooks) {
+    (Ok(rollback_run_id), Ok(())) => {
       record.status = ArmedStatus::RolledBack;
       record.rollback_run_id = rollback_run_id;
       record.rollback_error = None;
     }
-    Err((rollback_run_id, err)) => {
+    (Err((rollback_run_id, err)), _)
+    | (Ok(rollback_run_id), Err(err)) => {
       record.status = ArmedStatus::RollbackFailed;
       record.rollback_run_id = rollback_run_id;
       record.rollback_error = Some(err.message);
