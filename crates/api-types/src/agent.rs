@@ -262,6 +262,9 @@ pub enum AgentMsg {
     exec_guard_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gateway_certs: bool,
+    /// 能从本机按分流配置读取 Alpine SecDB。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alpine_secdb_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -725,6 +728,11 @@ pub enum AgentOp {
   },
   /// 代登录请求，不记录请求和应答内容。
   HttpFetch(HttpFetch),
+  AlpineSecDb {
+    release: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
+  },
   NetProbe(NetProbeJob),
   /// 链路质量：对每个目标连 `count` 次，结果是 `Vec<LinkSample>`（和 `targets` 一一对应）。
   Quality {

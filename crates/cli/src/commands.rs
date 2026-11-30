@@ -1982,9 +1982,11 @@ async fn server(
 ) -> CliResult<()> {
   match cmd {
     ServerCmd::Probe(args) => crate::probe::server(c, args, j).await,
-    ServerCmd::Apt { name, apply } => {
-      crate::server::apt(c, &name, apply, j).await
-    }
+    ServerCmd::Apt {
+      name,
+      apply,
+      security_only,
+    } => crate::server::apt(c, &name, apply, security_only, j).await,
     ServerCmd::Dirs { name, path } => {
       crate::server::dirs(c, &name, &path, j).await
     }

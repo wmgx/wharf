@@ -226,6 +226,7 @@ fn old_core_ignores_new_hello_capability() {
     troubleshoot_v1: false,
     key_rotation: true,
     exec_guard_v1: true,
+    alpine_secdb_v1: false,
   };
   let json = serde_json::to_string(&hello).unwrap();
   let old = serde_json::from_str::<OldAgentMsg>(&json);
@@ -441,6 +442,7 @@ impl Hub {
       troubleshoot_v1: false,
       upgrade_only: false,
       exec_guard_v1: false,
+      alpine_secdb_v1: false,
     };
     let closed = conn.closed.clone();
     self.register(server, conn.clone());
@@ -724,6 +726,7 @@ impl Hub {
         project_recover_v1: false,
         troubleshoot_v1: false,
         exec_guard_v1: false,
+        alpine_secdb_v1: false,
         upgrade_only: false,
       },
     );
@@ -922,6 +925,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     project_recover_v1: false,
     troubleshoot_v1: false,
     exec_guard_v1: false,
+    alpine_secdb_v1: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -1030,6 +1034,7 @@ fn probe_connection(
     project_recover_v1: false,
     troubleshoot_v1: false,
     exec_guard_v1: false,
+    alpine_secdb_v1: false,
     upgrade_only: false,
   };
   (conn, rx)

@@ -8,9 +8,9 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
   Json,
-  extract::{Path, State},
+  extract::{Path, Query, State},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
@@ -25,7 +25,17 @@ use crate::{
   state::AppState,
 };
 
+mod alpine;
+
 const TIMEOUT_SECS: u64 = 60;
+
+#[derive(Default, Deserialize)]
+pub(crate) struct AptQuery {
+  #[serde(default)]
+  security_only: bool,
+}
+
+const DETECT_ALPINE: &str = "if [ -r /etc/alpine-release ] && command -v apk >/dev/null 2>&1; then echo apk; fi";
 
 const START: &str = r#"
 command -v apt-get >/dev/null 2>&1 || { echo "这台机器不是 apt 系统"; exit 3; }
@@ -60,6 +70,16 @@ async fn run(
   command: &str,
   cancel: &CancellationToken,
 ) -> Result<(i32, String), ApiError> {
+  run_with_timeout(s, server, command, TIMEOUT_SECS, cancel).await
+}
+
+async fn run_with_timeout(
+  s: &AppState,
+  server: &str,
+  command: &str,
+  timeout_secs: u64,
+  cancel: &CancellationToken,
+) -> Result<(i32, String), ApiError> {
   let outcome: HostExecOutcome = s
     .hub
     .call(
@@ -68,10 +88,10 @@ async fn run(
         workload_no_proxy: None,
         stream: false,
         command: command.into(),
-        timeout_secs: TIMEOUT_SECS,
+        timeout_secs,
         cwd: "/".into(),
       }),
-      Duration::from_secs(TIMEOUT_SECS + 30),
+      Duration::from_secs(timeout_secs + 30),
       None,
       cancel,
     )
@@ -90,6 +110,8 @@ pub struct AptStatus {
   pub state: &'static str,
   /// 日志最后 40 行。
   pub log: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  security_plan: Option<alpine::SecurityPlan>,
 }
 
 /// `GET /api/servers/{name}/apt`：最近一次装更新的状态。
@@ -97,6 +119,7 @@ pub async fn status(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Query(query): Query<AptQuery>,
 ) -> ApiResult<AptStatus> {
   check_server(
     &s,
@@ -107,11 +130,21 @@ pub async fn status(
   .await?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
+  if query.security_only {
+    let (security_plan, _) =
+      prepare_security(&s, &name, &cancel).await?;
+    return Ok(Json(AptStatus {
+      state: "preview",
+      log: String::new(),
+      security_plan: Some(security_plan),
+    }));
+  }
   let (_, out) = run(&s, &name, STATUS, &cancel).await?;
   let (head, log) = out.split_once('\n').unwrap_or((&out, ""));
   Ok(Json(AptStatus {
     state: parse_state(head),
     log: log.to_string(),
+    security_plan: None,
   }))
 }
 
@@ -149,11 +182,41 @@ fn parse_state(head: &str) -> &'static str {
   }
 }
 
-/// `POST /api/servers/{name}/apt`：开始装更新，立刻返回。
+async fn prepare_security(
+  state: &AppState,
+  server: &str,
+  cancel: &CancellationToken,
+) -> Result<(alpine::SecurityPlan, Option<String>), ApiError> {
+  let (code, manager) =
+    run(state, server, DETECT_ALPINE, cancel).await?;
+  if code == 0 && manager.trim() == "apk" {
+    return alpine::prepare(state, server, cancel).await;
+  }
+  Err(ApiError::invalid("该服务器暂不支持 --security-only"))
+}
+
+/// `POST /api/servers/{name}/apt`：安装系统更新。
 pub async fn upgrade(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+) -> ApiResult<String> {
+  apply_updates(s, auth, name, false).await
+}
+
+pub async fn upgrade_security(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+) -> ApiResult<String> {
+  apply_updates(s, auth, name, true).await
+}
+
+async fn apply_updates(
+  s: Arc<AppState>,
+  auth: Auth,
+  name: String,
+  security_only: bool,
 ) -> ApiResult<String> {
   check_server(
     &s,
@@ -162,9 +225,28 @@ pub async fn upgrade(
     crate::host_access::HostTarget::HostApt { server: &name },
   )
   .await?;
-  let audit =
-    start(&s.db, &auth.name, &name, "apt.upgrade", None).await?;
-  let result = run(&s, &name, START, &CancellationToken::new()).await;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let command = if security_only {
+    let (_, command) = prepare_security(&s, &name, &cancel).await?;
+    let Some(command) = command else {
+      return Ok(Json("没有可安装的安全更新".into()));
+    };
+    command
+  } else {
+    START.to_string()
+  };
+  let audit = start(
+    &s.db,
+    &auth.name,
+    &name,
+    "apt.upgrade",
+    security_only.then_some("--security-only"),
+  )
+  .await?;
+  let timeout = if security_only { 600 } else { TIMEOUT_SECS };
+  let result =
+    run_with_timeout(&s, &name, &command, timeout, &cancel).await;
   let end = match &result {
     Ok((code, out)) => End {
       exit_code: Some(*code),
@@ -178,6 +260,9 @@ pub async fn upgrade(
   let (code, out) = result?;
   if code != 0 {
     return Err(ApiError::invalid(out.trim().to_string()).into());
+  }
+  if security_only {
+    return Ok(Json("Alpine 安全更新已安装".into()));
   }
   Ok(Json(out.trim().to_string()))
 }

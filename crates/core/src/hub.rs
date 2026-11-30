@@ -143,6 +143,7 @@ struct Conn {
   deploy_v2: bool,
   safe_rollback: bool,
   exec_guard_v1: bool,
+  alpine_secdb_v1: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -1992,6 +1993,17 @@ impl Hub {
         .with_hint("运行 wharf upgrade"),
       );
     }
+    if matches!(&op, AgentOp::AlpineSecDb { .. })
+      && (conn.upgrade_only || !conn.alpine_secdb_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "agent 不支持查询 Alpine SecDB",
+        )
+        .suggest(format!("wharf server upgrade {server}")),
+      );
+    }
     if let AgentOp::Upgrade(job) = &op
       && (job.rollback_image.is_some()
         || job.restore_snapshot.is_some())
@@ -2384,6 +2396,7 @@ async fn handle_socket(
     safe_rollback,
     key_rotation,
     exec_guard_v1,
+    alpine_secdb_v1,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2595,6 +2608,7 @@ async fn handle_socket(
     deploy_v2,
     safe_rollback,
     exec_guard_v1,
+    alpine_secdb_v1,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");

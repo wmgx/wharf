@@ -994,6 +994,23 @@ impl Client {
       .await
   }
 
+  pub async fn put_timeout<B: Serialize, T: DeserializeOwned>(
+    &self,
+    path: &str,
+    body: &B,
+    timeout: Duration,
+  ) -> CliResult<T> {
+    self
+      .send(
+        self
+          .http
+          .put(format!("{}{path}", self.endpoint))
+          .timeout(timeout)
+          .json(body),
+      )
+      .await
+  }
+
   /// 上传二进制内容（代码包），大文件慢，单独给 30 分钟。
   pub async fn put_bytes<T: DeserializeOwned>(
     &self,

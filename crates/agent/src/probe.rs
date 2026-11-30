@@ -357,6 +357,65 @@ fn is_probe_peer_allowed(ip: IpAddr) -> bool {
   }
 }
 
+pub(crate) async fn alpine_secdb(
+  release: &str,
+  proxy: Option<&str>,
+) -> Result<[String; 2], wharf_api_types::ApiError> {
+  use wharf_api_types::{ApiError, ErrorCode};
+
+  let valid_part = |part: &str| {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+  };
+  if release.len() > 12
+    || !release
+      .strip_prefix('v')
+      .and_then(|v| v.split_once('.'))
+      .is_some_and(|(major, minor)| {
+        valid_part(major) && valid_part(minor)
+      })
+  {
+    return Err(ApiError::invalid("Alpine 发行版版本无效"));
+  }
+  let err = || {
+    ApiError::new(ErrorCode::AgentFailed, "读取 Alpine SecDB 失败")
+  };
+  let mut builder = Client::builder()
+    .timeout(Duration::from_secs(15))
+    .redirect(reqwest::redirect::Policy::none())
+    .user_agent("wharf");
+  if let Some(proxy) = proxy {
+    builder = builder
+      .no_proxy()
+      .proxy(reqwest::Proxy::all(proxy).map_err(|_| err())?);
+  }
+  let client = builder.build().map_err(|_| err())?;
+  let fetch = async |repo: &str| {
+    let mut response = client
+      .get(format!(
+        "https://secdb.alpinelinux.org/{release}/{repo}.json"
+      ))
+      .send()
+      .await
+      .map_err(|_| err())?;
+    if response.status() != StatusCode::OK {
+      return Err(err());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) =
+      response.chunk().await.map_err(|_| err())?
+    {
+      if body.len() + chunk.len() > 2 * 1024 * 1024 {
+        return Err(err());
+      }
+      body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| err())
+  };
+  let (main, community) =
+    tokio::try_join!(fetch("main"), fetch("community"))?;
+  Ok([main, community])
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
