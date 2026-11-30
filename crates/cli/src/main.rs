@@ -52,6 +52,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod protection;
 mod proxy;
 mod public_service;
 mod recipe;
@@ -247,6 +248,11 @@ pub enum AppAccountCmd {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // 命令行参数，只解析一次
 pub enum Command {
+  /// 生成 SSH、防火墙、组网策略或应急隔离的带保险计划。
+  Protect {
+    #[command(subcommand)]
+    cmd: protection::ProtectCmd,
+  },
   /// 统一登录：应用账号、代登录测试、OIDC 信息和邮箱。
   #[command(subcommand)]
   Sso(SsoCmd),

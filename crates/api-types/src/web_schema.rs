@@ -122,6 +122,8 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::CoreSnapshotsView>();
   let _ = generator.subschema_for::<view::RestoreRequest>();
   let _ = generator.subschema_for::<plan::ApplyRequest>();
+  let _ =
+    generator.subschema_for::<crate::protection::ProtectionPlan>();
   let _ = generator.subschema_for::<spec::NetworkMode>();
   let _ = generator.subschema_for::<view::NetworkView>();
   let _ =

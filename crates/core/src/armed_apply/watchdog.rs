@@ -177,6 +177,7 @@ pub(crate) async fn execute_rollback(
     Some(wait_for_write(&state, "带保险执行自动回滚").await)
   };
 
+  let _completion = state.armed.completion.lock().await;
   let claimed = {
     let run_id = run_id.clone();
     let trigger = trigger.to_string();
@@ -204,19 +205,29 @@ pub(crate) async fn execute_rollback(
       })
       .await
   };
-  let Ok(Some(mut record)) = claimed else {
+  let Ok(Some(record)) = claimed else {
     return;
   };
-  state.armed.cancel_watchdog(&run_id);
+  finish_rollback(&state, record).await;
+}
 
-  let outcome = run_reverse_apply(&state, &record).await;
-  match outcome {
-    Ok(rollback_run_id) => {
+async fn finish_rollback(
+  state: &Arc<AppState>,
+  mut record: ArmedRecord,
+) {
+  state.armed.cancel_watchdog(&record.run_id);
+
+  let hooks =
+    crate::protection::complete_hooks(state, &record, false).await;
+  let outcome = run_reverse_apply(state, &record).await;
+  match (outcome, hooks) {
+    (Ok(rollback_run_id), Ok(())) => {
       record.status = ArmedStatus::RolledBack;
       record.rollback_run_id = rollback_run_id;
       record.rollback_error = None;
     }
-    Err((rollback_run_id, err)) => {
+    (Err((rollback_run_id, err)), _)
+    | (Ok(rollback_run_id), Err(err)) => {
       record.status = ArmedStatus::RollbackFailed;
       record.rollback_run_id = rollback_run_id;
       record.rollback_error = Some(err.message);
@@ -309,6 +320,13 @@ pub fn spawn_recovery(state: Arc<AppState>) {
       ArmedStatus::PendingConfirm => {
         let cancel = state.armed.register_watchdog(&record.run_id);
         watchdog_loop(state, record.run_id, cancel).await;
+      }
+      ArmedStatus::RollingBack
+        if !record.rollback_hooks.is_empty() =>
+      {
+        let _write = wait_for_write(&state, "恢复带保险回滚").await;
+        let _completion = state.armed.completion.lock().await;
+        finish_rollback(&state, record).await;
       }
       ArmedStatus::Running => {
         let status = crate::apply::load_run(&state, &record.run_id)

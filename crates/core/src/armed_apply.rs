@@ -49,6 +49,7 @@ const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
 #[derive(Clone, Default)]
 pub struct ArmedState {
   inner: Arc<Mutex<ArmedRuntime>>,
+  pub(crate) completion: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -238,6 +239,9 @@ pub(crate) fn validate_window(secs: u64) -> Result<(), ApiError> {
 
 fn step_servers(step: &Step, world: &World) -> Vec<String> {
   match step {
+    Step::Protected { operation } => {
+      operation.server().map(str::to_string).into_iter().collect()
+    }
     Step::EnsureDirs { server, .. }
     | Step::AdoptData { server, .. }
     | Step::ServiceLimitsUpdate { server, .. }
@@ -364,7 +368,17 @@ pub(crate) fn prepare_in_tx(
       .with_hint("请去掉 --confirm-within 或拆分不可逆变更"),
     );
   }
-  if undo.inverse_changes.is_empty() {
+  let rollback_hooks = steps
+    .iter()
+    .filter_map(|entry| {
+      if let Step::Protected { operation } = &entry.step {
+        Some(operation.hook())
+      } else {
+        None
+      }
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+  if undo.inverse_changes.is_empty() && rollback_hooks.is_empty() {
     return Err(
       ApiError::new(
         ErrorCode::Conflict,
@@ -391,7 +405,7 @@ pub(crate) fn prepare_in_tx(
     watch_servers,
     disconnected_servers: Vec::new(),
     undo_changes: undo.inverse_changes.clone(),
-    rollback_hooks: Vec::new(),
+    rollback_hooks,
   })
 }
 
@@ -464,7 +478,62 @@ pub async fn confirm(
 ) -> ApiResult<ArmedApplyView> {
   auth.require(Perm::Apply)?;
   let req = body.map(|b| b.0).unwrap_or_default();
+  let write = s
+    .core_move
+    .background_write("确认带保险执行")
+    .ok_or_else(|| {
+      ApiError::new(
+        ErrorCode::Conflict,
+        "控制面正在迁移，请稍后重试确认",
+      )
+    })?;
+  let record = tokio::spawn(async move {
+    let _write = write;
+    confirm_record(s, auth, req).await
+  })
+  .await
+  .map_err(|_| ApiError::internal("确认执行异常中断"))??;
+  audit.set_detail(format!("确认带保险执行 {}", record.run_id));
+  Ok(Json(record.to_view(now_ms())))
+}
+
+async fn confirm_record(
+  s: Arc<AppState>,
+  auth: Auth,
+  req: ArmedConfirmRequest,
+) -> Result<ArmedRecord, ApiError> {
+  let _completion = s.armed.completion.lock().await;
   let now = now_ms();
+  let active = s.db.call(|c| load_from_conn(c)).await?;
+  if let Some(record) = &active
+    && !record.rollback_hooks.is_empty()
+  {
+    crate::protection::require_admin(&auth)?;
+    if record
+      .rollback_hooks
+      .iter()
+      .any(|hook| hook.server.is_some())
+    {
+      auth.require(Perm::Host).map_err(|e| e.0)?;
+    }
+    if record.status == ArmedStatus::PendingConfirm
+      && req
+        .run_id
+        .as_ref()
+        .is_none_or(|expected| expected == &record.run_id)
+    {
+      if record
+        .deadline_at_ms
+        .is_some_and(|deadline| now >= deadline)
+      {
+        return Err(ApiError::new(
+          ErrorCode::Conflict,
+          "确认窗口已经结束",
+        ));
+      }
+      crate::protection::complete_hooks(&s, record, true).await?;
+    }
+  }
   let record = s
     .db
     .call(move |c| {
@@ -510,8 +579,7 @@ pub async fn confirm(
     })
     .await?;
   s.armed.cancel_watchdog(&record.run_id);
-  audit.set_detail(format!("确认带保险执行 {}", record.run_id));
-  Ok(Json(record.to_view(now_ms())))
+  Ok(record)
 }
 
 /// `POST /api/apply/rollback`：在确认窗口内主动触发回滚。
@@ -528,6 +596,9 @@ pub async fn rollback(
     .call(|c| load_from_conn(c))
     .await?
     .ok_or_else(|| ApiError::not_found("当前没有带保险执行记录"))?;
+  if !record.rollback_hooks.is_empty() {
+    crate::protection::require_admin(&auth)?;
+  }
   if let Some(expected) = &req.run_id
     && &record.run_id != expected
   {
@@ -569,14 +640,24 @@ pub async fn rollback(
     "手动回滚带保险执行 {}（{reason}）",
     record.run_id
   ));
-  execute_rollback(
-    s.clone(),
-    record.run_id.clone(),
-    reason,
-    Vec::new(),
-    true,
-  )
-  .await;
+  let write = s
+    .core_move
+    .background_write("手动回滚带保险执行")
+    .ok_or_else(|| {
+      ApiError::new(
+        ErrorCode::Conflict,
+        "控制面正在迁移，请稍后重试回滚",
+      )
+    })?;
+  let state = s.clone();
+  let reason = reason.to_string();
+  tokio::spawn(async move {
+    let _write = write;
+    execute_rollback(state, record.run_id, &reason, Vec::new(), true)
+      .await;
+  })
+  .await
+  .map_err(|_| ApiError::internal("回滚执行异常中断"))?;
   let updated = s
     .db
     .call(|c| load_from_conn(c))

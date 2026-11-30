@@ -2973,6 +2973,37 @@ export interface ProjectMetrics {
   net_tx: number;
 }
 
+export type Protection = {
+  action: "ssh";
+  disable_password: boolean;
+  public_keys: string[];
+  server: string;
+  user: string;
+} | {
+  action: "firewall";
+  /**
+   * 替换 Wharf 管理的入站来源封禁列表，空列表清除这些封禁。
+   */
+  deny: string[];
+  server: string;
+} | {
+  action: "tailnet_acl";
+  policy: string;
+} | {
+  action: "close_public";
+} | {
+  action: "isolate";
+  service: string;
+} | {
+  action: "unisolate";
+  service: string;
+};
+
+export interface ProtectionPlan {
+  note?: string | null;
+  protection: Protection;
+}
+
 /**
  * `from` 所在机器能不能连到 `to` 的内网地址。
  */

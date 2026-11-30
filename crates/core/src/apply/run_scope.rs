@@ -28,6 +28,14 @@ pub(super) fn encode(
 
 pub(super) fn step_services(step: &Step) -> Vec<String> {
   match step {
+    Step::Protected { operation } => match operation.as_ref() {
+      crate::protection::ProtectedOperation::Host {
+        command:
+          crate::protection::HostChange::Isolate { service, .. },
+        ..
+      } => vec![service.clone()],
+      _ => vec![],
+    },
     Step::ServiceLimitsUpdate { job, .. } => {
       vec![job.project.clone()]
     }

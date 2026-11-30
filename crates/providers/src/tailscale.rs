@@ -250,6 +250,80 @@ pub async fn policy(
   Ok((raw, modified))
 }
 
+pub async fn policy_versioned(
+  token: &str,
+) -> Result<(String, String), ReadError> {
+  let client = read_client()?;
+  let resp = client
+    .send(|c| {
+      c.get(format!("{API}/tailnet/-/acl"))
+        .bearer_auth(token)
+        .header(reqwest::header::ACCEPT, "application/hujson")
+    })
+    .await
+    .map_err(|_| ReadError::Unavailable)?;
+  let resp = checked(resp).await?;
+  let etag = resp
+    .headers()
+    .get(reqwest::header::ETAG)
+    .and_then(|value| value.to_str().ok())
+    .filter(|value| !value.is_empty() && *value != "*")
+    .ok_or(ReadError::Unavailable)?
+    .to_owned();
+  let bytes = crate::http::limited_body(resp, 1024 * 1024)
+    .await
+    .map_err(|_| ReadError::Unavailable)?;
+  let raw =
+    String::from_utf8(bytes).map_err(|_| ReadError::Unavailable)?;
+  Ok((raw, etag))
+}
+
+pub async fn validate_policy(
+  token: &str,
+  policy: &str,
+) -> Result<(), ReadError> {
+  let client = read_client()?;
+  let resp = client
+    .send(|c| {
+      c.post(format!("{API}/tailnet/-/acl/validate"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/hujson")
+        .body(policy.to_owned())
+    })
+    .await
+    .map_err(|_| ReadError::Unavailable)?;
+  checked(resp).await?;
+  Ok(())
+}
+
+pub async fn replace_policy(
+  token: &str,
+  policy: &str,
+  etag: &str,
+) -> Result<Option<String>, ReadError> {
+  let client = read_client()?;
+  let resp = client
+    .send(|c| {
+      c.post(format!("{API}/tailnet/-/acl"))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/hujson")
+        .header(reqwest::header::ACCEPT, "application/hujson")
+        .header(reqwest::header::IF_MATCH, etag)
+        .body(policy.to_owned())
+    })
+    .await
+    .map_err(|_| ReadError::Unavailable)?;
+  Ok(
+    checked(resp)
+      .await?
+      .headers()
+      .get(reqwest::header::ETAG)
+      .and_then(|value| value.to_str().ok())
+      .filter(|value| !value.is_empty() && *value != "*")
+      .map(str::to_owned),
+  )
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

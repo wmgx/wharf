@@ -291,6 +291,9 @@ async fn dispatch_command(
   j: bool,
 ) -> CliResult<()> {
   match command {
+    Command::Protect { cmd } => {
+      crate::protection::run(c, cmd, j).await
+    }
     Command::Login { .. }
     | Command::Schema { .. }
     | Command::Validate { .. }

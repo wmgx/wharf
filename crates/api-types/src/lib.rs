@@ -24,6 +24,7 @@ pub mod host_ops;
 pub mod knowledge;
 pub mod net_probe;
 pub mod plan;
+pub mod protection;
 pub mod public_service;
 pub mod recipe;
 pub mod references;

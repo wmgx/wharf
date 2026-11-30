@@ -459,6 +459,13 @@ fn effect(
   }
   match command {
     "core move" => return ("plan", &["admin", "host"]),
+    "protect ssh" | "protect firewall" | "protect isolate"
+    | "protect unisolate" => {
+      return ("plan", &["plan", "admin", "host"]);
+    }
+    "protect close-public" | "protect tailnet-acl" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "data pull" => return ("read", &["read"]),
     "data push" => return ("direct", &["read"]),
     "service adopt-data" => {
@@ -683,6 +690,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
     "plan" | "plan show" | "undo" => "plan",
+    command if command.starts_with("protect ") => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
     "run armed" | "run confirm" | "run rollback" => "armed_apply",
