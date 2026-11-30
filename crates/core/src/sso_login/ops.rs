@@ -170,11 +170,11 @@ pub async fn test_all(
   let now = now_ms();
   let mut targets: Vec<(String, Option<String>)> = Vec::new();
   for (host, route) in &snap.world.routes {
-    if !route
+    if route
       .spec
       .sso
       .as_ref()
-      .is_some_and(|s| s.mode == SsoMode::Login)
+      .is_none_or(|s| s.mode != SsoMode::Login)
     {
       continue;
     }

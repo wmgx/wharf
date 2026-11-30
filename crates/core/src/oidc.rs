@@ -972,7 +972,7 @@ pub async fn token(
         )));
       }
       if spec.public_client
-        && !found.challenge.as_ref().is_some_and(|(_, m)| m == "S256")
+        && found.challenge.as_ref().is_none_or(|(_, m)| m != "S256")
       {
         return Ok(invalid("公开客户端缺少 S256 PKCE 挑战"));
       }

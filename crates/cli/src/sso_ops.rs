@@ -213,9 +213,8 @@ pub fn apply_route_sso_extra(
     sso.step_up_max_age_secs = Some(dur.as_secs());
   }
   if extra.has_oidc_edits() {
-    let Some(oidc) = (sso.mode == SsoMode::Oidc)
-      .then(|| sso.oidc.as_mut())
-      .flatten()
+    let Some(oidc) =
+      sso.oidc.as_mut().filter(|_| sso.mode == SsoMode::Oidc)
     else {
       return Err(ApiError::invalid(
         "只有 oidc 方式才能设置 --public-client 或自定义 claims",
@@ -238,9 +237,8 @@ pub fn apply_route_sso_extra(
     }
   }
   if extra.has_login_edits() {
-    let Some(login) = (sso.mode == SsoMode::Login)
-      .then(|| sso.login.as_mut())
-      .flatten()
+    let Some(login) =
+      sso.login.as_mut().filter(|_| sso.mode == SsoMode::Login)
     else {
       return Err(ApiError::invalid(
         "只有 login 方式才能设置 --check-every",
