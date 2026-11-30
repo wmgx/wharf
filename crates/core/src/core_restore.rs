@@ -15,7 +15,7 @@ use wharf_api_types::{
 
 use crate::{
   backup,
-  core_export::{decrypt_to_staging, open_regular},
+  core_export::{decrypt_to_staging, is_upload_entry, open_regular},
   db, db_snapshot,
 };
 
@@ -172,9 +172,15 @@ fn install(
   files: &[String],
   yes: bool,
 ) -> Result<(), ApiError> {
+  let (upload_files, top_files): (Vec<&str>, Vec<&str>) = files
+    .iter()
+    .map(String::as_str)
+    .partition(|name| is_upload_entry(name));
   let archive = private_dir(data, ".wharf-before-restore-")?;
-  let mut archived = Vec::new();
-  let mut installed = Vec::new();
+  let mut archived: Vec<String> = Vec::new();
+  let mut installed: Vec<&str> = Vec::new();
+  let mut created_data_uploads = false;
+  let mut created_archive_uploads = false;
   let result = (|| {
     for name in REQUIRED.into_iter().chain(OPTIONAL).chain([
       "wharf.db-wal",
@@ -186,7 +192,7 @@ fn install(
         Ok(m) if m.is_file() && yes => {
           fs::rename(&current, archive.join(name))
             .map_err(io_error)?;
-          archived.push(name);
+          archived.push(name.to_owned());
         }
         Ok(m) if m.is_file() => return Err(confirm_restore()),
         Ok(_) => {
@@ -198,16 +204,72 @@ fn install(
         Err(e) => return Err(io_error(e)),
       }
     }
+    if !upload_files.is_empty() {
+      let data_uploads = data.join("uploads");
+      match fs::symlink_metadata(&data_uploads) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+          return Err(ApiError::invalid(
+            "现有控制面 uploads 目录不是普通目录",
+          ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+          fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data_uploads)
+            .map_err(io_error)?;
+          created_data_uploads = true;
+        }
+        Err(e) => return Err(io_error(e)),
+      }
+      for &name in &upload_files {
+        let current = data.join(name);
+        match fs::symlink_metadata(&current) {
+          Ok(m) if m.is_file() && yes => {
+            if !created_archive_uploads {
+              fs::DirBuilder::new()
+                .mode(0o700)
+                .create(archive.join("uploads"))
+                .map_err(io_error)?;
+              created_archive_uploads = true;
+            }
+            fs::rename(&current, archive.join(name))
+              .map_err(io_error)?;
+            archived.push(name.to_owned());
+          }
+          Ok(m) if m.is_file() => return Err(confirm_restore()),
+          Ok(_) => {
+            return Err(ApiError::invalid(
+              "现有控制面代码包不是普通文件",
+            ));
+          }
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+          Err(e) => return Err(io_error(e)),
+        }
+      }
+      if created_archive_uploads {
+        File::open(archive.join("uploads"))
+          .and_then(|f| f.sync_all())
+          .map_err(io_error)?;
+      }
+    }
     File::open(&archive)
       .and_then(|f| f.sync_all())
       .map_err(io_error)?;
     File::open(data)
       .and_then(|f| f.sync_all())
       .map_err(io_error)?;
-    for name in files {
+    for name in
+      top_files.into_iter().chain(upload_files.iter().copied())
+    {
       fs::rename(stage.join(name), data.join(name))
         .map_err(io_error)?;
       installed.push(name);
+    }
+    if !upload_files.is_empty() {
+      File::open(data.join("uploads"))
+        .and_then(|f| f.sync_all())
+        .map_err(io_error)?;
     }
     File::open(data)
       .and_then(|f| f.sync_all())
@@ -221,13 +283,19 @@ fn install(
     }
     for name in archived.into_iter().rev() {
       rollback_ok &=
-        fs::rename(archive.join(name), data.join(name)).is_ok();
+        fs::rename(archive.join(&name), data.join(&name)).is_ok();
     }
     if !rollback_ok {
       return Err(error.with_hint(format!(
         "回滚未完成，原文件可能在 {}",
         archive.display()
       )));
+    }
+    if created_archive_uploads {
+      let _ = fs::remove_dir(archive.join("uploads"));
+    }
+    if created_data_uploads {
+      let _ = fs::remove_dir(data.join("uploads"));
     }
     let _ = fs::remove_dir(&archive);
     let _ = File::open(data).and_then(|f| f.sync_all());
@@ -372,6 +440,36 @@ pub(crate) fn validate_staging(
     ));
   }
   db::verify_snapshot_decryptable(&c, &stage.join("secrets.key"))?;
+  let uploads_dir = stage.join("uploads");
+  match fs::symlink_metadata(&uploads_dir) {
+    Ok(m) if m.is_dir() => {
+      let mut upload_files = Vec::new();
+      for entry in fs::read_dir(&uploads_dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let name = name
+          .to_str()
+          .ok_or_else(|| ApiError::invalid("恢复代码包文件名无效"))?;
+        let rel = format!("uploads/{name}");
+        if !entry.file_type().map_err(io_error)?.is_file()
+          || !is_upload_entry(&rel)
+        {
+          return Err(ApiError::invalid(
+            "灾备包 uploads 中包含无效文件或软链",
+          ));
+        }
+        open_regular(&entry.path()).map_err(io_error)?;
+        upload_files.push(rel);
+      }
+      upload_files.sort();
+      files.extend(upload_files);
+    }
+    Ok(_) => {
+      return Err(ApiError::invalid("灾备包 uploads 必须是目录"));
+    }
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    Err(e) => return Err(io_error(e)),
+  }
   Ok(files)
 }
 

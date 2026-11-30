@@ -31,6 +31,7 @@ fn config_item(
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    hint: None,
   }
 }
 

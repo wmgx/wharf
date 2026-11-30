@@ -14,6 +14,10 @@ use tokio::{
 use wharf_api_types::{agent::ProbeTarget, gateway_http::inspect};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 连通性探测单次超时与重试：DERP 中继高延迟加偶发丢包时，TCP 重传会超过 3 秒。
+const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_ATTEMPTS: usize = 2;
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(150);
 /// TCP 第一次重传 SYN 大约在 1 秒后。
 const RETRANSMIT_MS: f64 = 1000.0;
 
@@ -62,23 +66,56 @@ pub async fn check(targets: Vec<ProbeTarget>) -> Vec<bool> {
 }
 
 async fn one(target: &ProbeTarget) -> bool {
+  one_with(
+    target,
+    PROBE_ATTEMPT_TIMEOUT,
+    PROBE_ATTEMPTS,
+    PROBE_RETRY_DELAY,
+  )
+  .await
+}
+
+async fn one_with(
+  target: &ProbeTarget,
+  timeout: Duration,
+  attempts: usize,
+  retry_delay: Duration,
+) -> bool {
+  let attempts = attempts.max(1);
+  for attempt in 0..attempts {
+    match one_once(target, timeout).await {
+      Some(matched) => return matched,
+      None if attempt + 1 < attempts => {
+        tokio::time::sleep(retry_delay).await;
+      }
+      None => return false,
+    }
+  }
+  false
+}
+
+/// 返回 `Some(true)` 表示匹配，`Some(false)` 表示对端返回了不匹配的应答（无需重试），
+/// `None` 表示建连失败、断连或超时（可能是慢链路/丢包，可重试）。
+async fn one_once(
+  target: &ProbeTarget,
+  timeout: Duration,
+) -> Option<bool> {
   let attempt = async {
     let stream = TcpStream::connect(&target.addr).await.ok()?;
     if target.plain {
       return Some(true);
     }
     let mut line = String::new();
-    BufReader::new(stream.take(256))
+    let n = BufReader::new(stream.take(256))
       .read_line(&mut line)
       .await
       .ok()?;
+    if n == 0 {
+      return None;
+    }
     Some(line == banner(&target.server))
   };
-  tokio::time::timeout(CONNECT_TIMEOUT, attempt)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+  tokio::time::timeout(timeout, attempt).await.ok().flatten()
 }
 
 /// 链路质量：每个目标间隔 200 毫秒连 `count` 次，记建连耗时，所有目标并行。
@@ -458,4 +495,38 @@ async fn http_check_propagates_body_read_error() {
     "读响应体提前断连必须报错而不是伪装成 HTTP 200：{result:?}"
   );
   assert_eq!(result.status, None);
+}
+
+#[tokio::test]
+async fn probe_tolerates_slow_link_and_transient_loss() {
+  // 1. 超过旧 3 秒超时但在 4 秒窗口内的慢链路（如 DERP 中继 + TCP 重传）应判为连通。
+  let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let slow_target = ProbeTarget {
+    server: "s1".into(),
+    addr: slow.local_addr().unwrap().to_string(),
+    plain: false,
+  };
+  let slow_peer = tokio::spawn(async move {
+    let (mut socket, _) = slow.accept().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    let _ = socket.write_all(banner("s1").as_bytes()).await;
+  });
+  assert!(one(&slow_target).await);
+  slow_peer.await.unwrap();
+
+  // 2. 首次建连遇丢包断连、重试后应答正确 banner 时应判为连通。
+  let flaky = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let flaky_target = ProbeTarget {
+    server: "s1".into(),
+    addr: flaky.local_addr().unwrap().to_string(),
+    plain: false,
+  };
+  let flaky_peer = tokio::spawn(async move {
+    let (dropped, _) = flaky.accept().await.unwrap();
+    drop(dropped);
+    let (mut second, _) = flaky.accept().await.unwrap();
+    let _ = second.write_all(banner("s1").as_bytes()).await;
+  });
+  assert!(one(&flaky_target).await);
+  flaky_peer.await.unwrap();
 }

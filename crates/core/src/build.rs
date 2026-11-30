@@ -380,6 +380,15 @@ pub async fn ensure_image(
       &commit[..commit.len().min(12)]
     ));
   }
+  let image = render::build_image(service, build, &row.spec.ports);
+  if !force
+    && let Some(sha) = build.upload.as_ref()
+    && !crate::uploads::exists(state, sha)
+    && local_image_exists(state, server, &image, cancel).await
+  {
+    progress(format!("镜像 {image} 已在 {server} 上，跳过构建"));
+    return Ok(None);
+  }
   let allowed = crate::secret_policy::service_secrets(
     &snap.world,
     service,
@@ -414,7 +423,7 @@ pub async fn ensure_image(
   let op = AgentOp::Build(Box::new(BuildJob {
     expected_commit: build.git.as_ref().and(pinned.clone()),
     service: service.to_string(),
-    image: render::build_image(service, build, &row.spec.ports),
+    image,
     fetch,
     path: build.path.clone(),
     dockerfile: build.dockerfile.clone(),
@@ -462,6 +471,34 @@ pub async fn ensure_image(
   }
   // 跳过构建时镜像还是上次那份代码。
   Ok(result.commit.or(pinned))
+}
+
+async fn local_image_exists(
+  state: &AppState,
+  server: &str,
+  image: &str,
+  cancel: &CancellationToken,
+) -> bool {
+  let result: Result<
+    Vec<wharf_api_types::agent::ImageInfo>,
+    ApiError,
+  > = state
+    .hub
+    .call(
+      server,
+      AgentOp::InspectLocalImages {
+        images: vec![image.to_string()],
+      },
+      Duration::from_secs(20),
+      None,
+      cancel,
+    )
+    .await;
+  result.is_ok_and(|infos| {
+    infos
+      .iter()
+      .any(|info| info.image == image && !info.id.is_empty())
+  })
 }
 
 pub fn require_not_migrating(
@@ -835,5 +872,93 @@ mod tests {
       ),
     };
     assert_eq!(plan_commit(&state, "s1", job).await.unwrap(), sha);
+  }
+
+  #[tokio::test]
+  async fn ensure_image_skips_missing_upload_when_local_image_exists()
+  {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    std::sync::Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    let sha = "c".repeat(64);
+    let spec: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": { "build": { "upload": sha } }
+      }))
+      .unwrap();
+    let expected_image = match &spec.source {
+      Source::Build(b) => render::build_image("app", b, &spec.ports),
+      _ => unreachable!(),
+    };
+    let mut snap = Snapshot::default();
+    snap.world.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    snap.world.services.insert(
+      "app".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        instance_id: "svc_app".into(),
+        spec,
+        host_ports: Default::default(),
+        import: None,
+        pins: Default::default(),
+        commit: None,
+        version: 1,
+      },
+    );
+    {
+      let image = expected_image.clone();
+      state.hub.mock_agent("s1", false, move |op| match op {
+        AgentOp::InspectLocalImages { images } => {
+          assert_eq!(images, vec![image.clone()]);
+          Ok(serde_json::json!([{ "image": image, "id": "sha256:existing" }]))
+        }
+        other => panic!("已有本地镜像时不应触发构建：{other:?}"),
+      });
+    }
+    let progress: ProgressFn = std::sync::Arc::new(|_| {});
+    assert_eq!(
+      ensure_image(
+        &state,
+        &snap,
+        "app",
+        false,
+        false,
+        &progress,
+        &CancellationToken::new(),
+      )
+      .await
+      .unwrap(),
+      None
+    );
+
+    // 目标机没有该镜像时仍报错提示重新上传。
+    let image = expected_image;
+    state.hub.mock_agent("s1", false, move |op| match op {
+      AgentOp::InspectLocalImages { .. } => {
+        Ok(serde_json::json!([{ "image": image, "id": "" }]))
+      }
+      other => panic!("缺少代码包时不应下发构建：{other:?}"),
+    });
+    let err = ensure_image(
+      &state,
+      &snap,
+      "app",
+      false,
+      false,
+      &progress,
+      &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("不在控制面上"));
   }
 }

@@ -28,7 +28,7 @@ pub(crate) fn forget_server(server: &str) {
     relays.retain(|r| r.from != server && r.to != server);
   }
 }
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn addresses(snap: &Snapshot) -> BTreeMap<String, String> {
   snap

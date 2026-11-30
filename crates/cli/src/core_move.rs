@@ -153,6 +153,8 @@ struct Session {
   status: CoreMoveStatus,
   plan: CoreMovePlan,
   takeover: bool,
+  #[serde(default)]
+  normal_recreated: bool,
   source_url: Option<String>,
   cutover_timeout_secs: Option<u64>,
   fence_token: OneTimeSecret,
@@ -706,40 +708,92 @@ pub(crate) async fn run(
     }
     return Err(error);
   }
-  progress(j, "重建正常模式的控制面");
-  let status = retry_until(
-    target,
-    "/api/core/move/finish",
-    &fence,
-    tokio::time::Instant::now() + Duration::from_secs(150),
-    RPC,
-  )
-  .await
-  .map_err(|error| partial(error, j))?;
-  let status = if status.phase == "done" {
-    status
+  let (status, completed) =
+    finish_after_commit(target, &session, fence, j).await?;
+  if completed {
+    clear_local()?;
+  }
+  print_status(j, &Some(status));
+  Ok(())
+}
+
+fn error_reason(error: &CliError) -> String {
+  match error {
+    CliError::Api(error) => error.message.clone(),
+    CliError::Exit(_) => "备份仓库迁移失败".into(),
+  }
+}
+
+async fn finish_after_commit(
+  target: &Client,
+  session: &Session,
+  fence: Value,
+  j: bool,
+) -> CliResult<(CoreMoveStatus, bool)> {
+  if session.status.phase == "done" {
+    return Ok((session.status.clone(), true));
+  }
+  let backup_only =
+    session.status.phase == "committed" && session.normal_recreated;
+  let mut status = if backup_only {
+    session.status.clone()
   } else {
-    if let Some(backup_to) = &session.plan.backup_to {
-      progress(j, "迁移控制面备份仓库");
-      move_backup(target, &session.status.to, backup_to, j)
-        .await
-        .map_err(|error| partial(error, j))?;
-    }
-    let mut complete = fence;
-    complete["complete"] = json!(true);
+    progress(j, "重建正常模式的控制面");
     retry_until(
       target,
       "/api/core/move/finish",
-      &complete,
-      tokio::time::Instant::now() + Duration::from_secs(45),
+      &fence,
+      tokio::time::Instant::now() + Duration::from_secs(150),
       RPC,
     )
     .await
     .map_err(|error| partial(error, j))?
   };
-  clear_local()?;
-  print_status(j, &Some(status));
-  Ok(())
+  if status.phase == "done" {
+    return Ok((status, true));
+  }
+  if let Some(backup_to) = &session.plan.backup_to {
+    progress(j, "迁移控制面备份仓库");
+    if let Err(error) =
+      move_backup(target, &session.status.to, backup_to, j).await
+    {
+      let reason = error_reason(&error);
+      let resume_cmd = format!(
+        "wharf ops core move --resume --confirm core-move/{}",
+        session.status.to
+      );
+      if backup_only {
+        return Err(partial(
+          ApiError::new(
+            ErrorCode::AgentFailed,
+            format!("控制面已切换，备份仓库仍未迁移：{reason}"),
+          )
+          .suggest(resume_cmd)
+          .into(),
+          j,
+        ));
+      }
+      status
+        .warnings
+        .push(format!("已切换成功，备份仓库未迁移：{reason}"));
+      status
+        .warnings
+        .push(format!("单独续做迁移备份仓库：{resume_cmd}"));
+      return Ok((status, false));
+    }
+  }
+  let mut complete = fence;
+  complete["complete"] = json!(true);
+  let status = retry_until(
+    target,
+    "/api/core/move/finish",
+    &complete,
+    tokio::time::Instant::now() + Duration::from_secs(45),
+    RPC,
+  )
+  .await
+  .map_err(|error| partial(error, j))?;
+  Ok((status, true))
 }
 
 fn partial(error: CliError, j: bool) -> CliError {
@@ -937,13 +991,19 @@ async fn move_backup(
     .await?;
   let run = wait_run(c, &result.run_id, j, &[]).await?;
   if run.status != RunStatus::Succeeded {
+    let detail = run
+      .steps
+      .iter()
+      .find_map(|step| {
+        step.error.as_ref().map(|e| e.message.as_str())
+      })
+      .unwrap_or("备份仓库迁移失败");
     return Err(
-      ApiError::new(
-        ErrorCode::AgentFailed,
-        "控制面已切换，备份仓库迁移失败",
-      )
-      .suggest("wharf ops core move --resume")
-      .into(),
+      ApiError::new(ErrorCode::AgentFailed, detail)
+        .suggest(format!(
+          "wharf ops core move --resume --confirm core-move/{from}"
+        ))
+        .into(),
     );
   }
   Ok(())
@@ -1038,5 +1098,176 @@ mod tests {
     assert!(!should_auto_rollback("cutting_over", true, true));
     assert!(!should_auto_rollback("committed", false, false));
     assert!(!should_auto_rollback("done", false, false));
+  }
+
+  #[tokio::test]
+  async fn backup_failure_after_commit_reports_warning_and_resume_only_migrates_backup()
+   {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_req(
+      socket: &mut tokio::net::TcpStream,
+    ) -> (String, String) {
+      let mut raw = Vec::new();
+      while !raw.ends_with(b"\r\n\r\n") {
+        raw.push(socket.read_u8().await.unwrap());
+      }
+      let head = String::from_utf8(raw).unwrap();
+      let first = head.lines().next().unwrap().to_string();
+      let len = head
+        .lines()
+        .find_map(|line| {
+          let (k, v) = line.split_once(':')?;
+          k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+        })
+        .unwrap_or(0);
+      let mut body = vec![0u8; len];
+      if len > 0 {
+        socket.read_exact(&mut body).await.unwrap();
+      }
+      (first, String::from_utf8(body).unwrap())
+    }
+
+    async fn reply(
+      socket: &mut tokio::net::TcpStream,
+      status: &str,
+      body: &str,
+    ) {
+      let raw = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      socket.write_all(raw.as_bytes()).await.unwrap();
+    }
+
+    // 阶段 1：切流已提交，重建正常模式后备份迁移失败 -> 不报错退出，输出提醒和续做命令。
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::test_endpoint(format!(
+      "http://{}",
+      listener.local_addr().unwrap()
+    ));
+    let server = tokio::spawn(async move {
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, body) = read_req(&mut s).await;
+      assert!(line.starts_with("POST /api/core/move/finish "));
+      assert!(!body.contains("\"complete\":true"));
+      reply(
+        &mut s,
+        "200 OK",
+        r#"{"move_id":"m1","from":"s1","to":"s2","phase":"committed","started_at":1}"#,
+      )
+      .await;
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, _) = read_req(&mut s).await;
+      assert!(line.starts_with("GET /api/core-backup "));
+      reply(&mut s, "200 OK", r#"{"to":"s2"}"#).await;
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, _) = read_req(&mut s).await;
+      assert!(line.starts_with("POST /api/core-backup/move "));
+      reply(
+        &mut s,
+        "400 Bad Request",
+        r#"{"code":"InvalidInput","message":"s2 连不上 s1 的内网地址，不能迁移备份仓库"}"#,
+      )
+      .await;
+    });
+
+    let mut session = Session {
+      status: CoreMoveStatus {
+        move_id: "m1".into(),
+        from: "s1".into(),
+        to: "s2".into(),
+        phase: "committed".into(),
+        started_at: 1,
+        transfer_progress: None,
+        warnings: vec![],
+      },
+      plan: CoreMovePlan {
+        from: "s1".into(),
+        to: "s2".into(),
+        backup_to: Some("s1".into()),
+        ..Default::default()
+      },
+      takeover: true,
+      normal_recreated: false,
+      source_url: None,
+      cutover_timeout_secs: None,
+      fence_token: OneTimeSecret("tok".into()),
+    };
+    let fence = session.fence("core-move/s2");
+    let (status, completed) =
+      finish_after_commit(&client, &session, fence.clone(), true)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(!completed);
+    assert_eq!(status.phase, "committed");
+    assert!(
+      status
+        .warnings
+        .iter()
+        .any(|w| w.contains("已切换成功，备份仓库未迁移"))
+    );
+    assert!(status.warnings.iter().any(|w| {
+      w.contains(
+        "wharf ops core move --resume --confirm core-move/s2",
+      )
+    }));
+
+    // 阶段 2：--resume 在 committed + normal_recreated 状态只补迁移备份仓库并收尾。
+    session.normal_recreated = true;
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::test_endpoint(format!(
+      "http://{}",
+      listener.local_addr().unwrap()
+    ));
+    let server = tokio::spawn(async move {
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, _) = read_req(&mut s).await;
+      assert!(
+        line.starts_with("GET /api/core-backup "),
+        "committed 续做不应重复重建控制面，实际首个请求：{line}"
+      );
+      reply(&mut s, "200 OK", r#"{"to":"s2"}"#).await;
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, _) = read_req(&mut s).await;
+      assert!(line.starts_with("POST /api/core-backup/move "));
+      reply(&mut s, "200 OK", r#"{"run_id":"r1"}"#).await;
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, _) = read_req(&mut s).await;
+      assert!(line.starts_with("GET /api/runs/r1 "));
+      reply(
+        &mut s,
+        "200 OK",
+        r#"{"run_id":"r1","plan_id":"","status":"succeeded","started_at":"2026-11-30T00:00:00Z","steps":[]}"#,
+      )
+      .await;
+
+      let (mut s, _) = listener.accept().await.unwrap();
+      let (line, body) = read_req(&mut s).await;
+      assert!(line.starts_with("POST /api/core/move/finish "));
+      assert!(body.contains("\"complete\":true"));
+      reply(
+        &mut s,
+        "200 OK",
+        r#"{"move_id":"m1","from":"s1","to":"s2","phase":"done","started_at":1}"#,
+      )
+      .await;
+    });
+    let (status, completed) =
+      finish_after_commit(&client, &session, fence, true)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(completed);
+    assert_eq!(status.phase, "done");
   }
 }

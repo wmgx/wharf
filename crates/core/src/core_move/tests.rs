@@ -39,6 +39,7 @@ async fn restarted_fence(
           cutover_timeout_secs: None,
           source_url: None,
           force_fenced: false,
+          normal_recreated: false,
         },
       )
     })
@@ -818,4 +819,145 @@ async fn shutdown_wal_checkpoint_skips_when_frozen() {
   assert!(
     state.core_move.background_write("停机 WAL 落盘").is_none()
   );
+}
+
+#[tokio::test]
+async fn finish_in_committed_state_skips_recreate_on_resume() {
+  use std::sync::atomic::AtomicUsize;
+
+  let (dir, mut state) = restarted_fence(true).await;
+  Arc::get_mut(&mut state).unwrap().data_dir =
+    dir.path().to_path_buf();
+  let token = cutover::proof(&state, "move").unwrap();
+  let mut p = state
+    .db
+    .call(|c| Ok(cutover::load(c)?.unwrap()))
+    .await
+    .unwrap();
+  p.status.from = "s1".into();
+  p.status.to = "s2".into();
+  p.status.phase = "committed".into();
+  p.plan.listen = "127.0.0.1:7700".into();
+  p.plan.backup_to = Some("s1".into());
+  p.staged_container = Some("staged-id".into());
+  p.fence_hash = hash(&token.0);
+  state
+    .db
+    .call(move |c| {
+      with_fence_write(c, |c| {
+        db::set_setting(c, FENCE, None)?;
+        db::set_setting(c, cutover::LOCAL_TAKEOVER, Some("move"))?;
+        crate::pending::put_core_move(c, "move", &p)
+      })?;
+      query_only(c, false)
+    })
+    .await
+    .unwrap();
+  state.core_move.frozen.store(false, Ordering::Release);
+
+  let recreate_calls = Arc::new(AtomicUsize::new(0));
+  let cleanup_calls = Arc::new(AtomicUsize::new(0));
+  {
+    let r = recreate_calls.clone();
+    let c = cleanup_calls.clone();
+    state.hub.mock_core_move_agent("s2", move |op| match op {
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::RecreateNormal { .. },
+        ..
+      }) => {
+        r.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(serde_json::json!({})))
+      }
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::CleanupStage,
+        ..
+      }) => {
+        c.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(serde_json::json!({})))
+      }
+      _ => panic!("unexpected s2 RPC: {op:?}"),
+    });
+  }
+  {
+    let c = cleanup_calls.clone();
+    state.hub.mock_core_move_agent("s1", move |op| match op {
+      AgentOp::CoreMoveControl(CoreMoveControlJob {
+        action: CoreMoveAction::CleanupStage,
+        ..
+      }) => {
+        c.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(serde_json::json!({})))
+      }
+      _ => panic!("unexpected s1 RPC: {op:?}"),
+    });
+  }
+
+  let make_auth = || Auth {
+    name: "administrator".into(),
+    perms: [Perm::Admin, Perm::Host, Perm::Confirm]
+      .into_iter()
+      .collect(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: false,
+  };
+  let make_fence = || FenceRequest {
+    move_id: "move".into(),
+    confirm: "core-move/s2".into(),
+    fence_token: token.clone(),
+  };
+  let sealed = Some(Extension(crate::cli_tunnel::Sealed));
+
+  let first = cutover::finish(
+    State(state.clone()),
+    make_auth(),
+    ConnectInfo("127.0.0.1:7700".parse().unwrap()),
+    HeaderMap::new(),
+    sealed,
+    Json(cutover::FinishRequest {
+      fence: make_fence(),
+      complete: false,
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap()
+  .0;
+  assert_eq!(first.phase, "committed");
+  assert_eq!(recreate_calls.load(Ordering::Relaxed), 1);
+  assert_eq!(cleanup_calls.load(Ordering::Relaxed), 2);
+
+  let session = cutover::session(
+    State(state.clone()),
+    make_auth(),
+    sealed,
+    Json(cutover::SessionRequest {
+      confirm: "core-move/s2".into(),
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap()
+  .0;
+  assert!(session.normal_recreated);
+
+  let done = cutover::finish(
+    State(state.clone()),
+    make_auth(),
+    ConnectInfo("127.0.0.1:7700".parse().unwrap()),
+    HeaderMap::new(),
+    sealed,
+    Json(cutover::FinishRequest {
+      fence: make_fence(),
+      complete: true,
+    }),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap()
+  .0;
+  assert_eq!(done.phase, "done");
+  assert_eq!(recreate_calls.load(Ordering::Relaxed), 1);
+  assert_eq!(cleanup_calls.load(Ordering::Relaxed), 2);
 }

@@ -19,8 +19,8 @@ use wharf_api_types::{
     Action, Impact, Layer, Plan, PlanItem, PlanRequest, PlanStatus,
   },
   spec::{
-    BuildSource, EdgeAppSpec, EdgeKind, GatewayKind, GatewayTls,
-    NetworkMode, RouteDnsMode, RouteSpec, Source,
+    EdgeAppSpec, EdgeKind, GatewayKind, GatewayTls, NetworkMode,
+    RouteDnsMode, RouteSpec, Source,
   },
   view::DataKind,
 };
@@ -582,6 +582,138 @@ async fn build_agent_warnings(
   Ok(())
 }
 
+/// 控制面缺少本地上传的代码包时，不因其他服务阻断整个 plan：
+/// - 无需重建（未产生 `Step::ServiceUp`）或目标机本地已有同指纹 `wharf-build/<服务>:<hash>` 镜像时，不视为阻断；
+/// - 确实需要重建且目标机也没有对应构建镜像时，将该服务单独标成需要重新上传并附 hint。
+async fn check_missing_uploads(
+  state: &AppState,
+  desired: &World,
+  status: &StatusMap,
+  b: &mut Builder,
+) {
+  let mut up_item_ids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+  for step in &b.steps {
+    if let Step::ServiceUp { service, .. } = &step.step {
+      up_item_ids
+        .entry(service.clone())
+        .or_default()
+        .extend(&step.items);
+    }
+  }
+  if up_item_ids.is_empty() {
+    return;
+  }
+  let missing: Vec<(&str, &crate::world::ServiceRow, &str, String)> =
+    desired
+      .services
+      .iter()
+      .filter(|(name, _)| up_item_ids.contains_key(name.as_str()))
+      .filter_map(|(name, svc)| {
+        let Source::Build(build) = &svc.spec.source else {
+          return None;
+        };
+        let sha = build.upload.as_deref()?;
+        (!crate::uploads::exists(state, sha)).then(|| {
+          let image =
+            crate::render::build_image(name, build, &svc.spec.ports);
+          (name.as_str(), svc, sha, image)
+        })
+      })
+      .collect();
+  if missing.is_empty() {
+    return;
+  }
+  let mut to_inspect: BTreeMap<&str, BTreeSet<String>> =
+    BTreeMap::new();
+  for (name, svc, _, image) in &missing {
+    let server = svc.spec.server.as_str();
+    let live = status
+      .get(server)
+      .and_then(|s| s.as_ref())
+      .and_then(|p| p.get(*name));
+    let running_with_image = live.is_some_and(|st| {
+      st.containers
+        .iter()
+        .any(|c| !c.foreign && c.image == *image)
+    });
+    if !running_with_image && state.hub.is_online(server) {
+      to_inspect.entry(server).or_default().insert(image.clone());
+    }
+  }
+  let inspect_futs =
+    to_inspect.into_iter().map(|(server, images)| {
+      let images: Vec<String> = images.into_iter().collect();
+      async move {
+        let result: Result<
+          Vec<wharf_api_types::agent::ImageInfo>,
+          ApiError,
+        > = state
+          .hub
+          .call(
+            server,
+            wharf_api_types::agent::AgentOp::InspectLocalImages {
+              images,
+            },
+            STATUS_TIMEOUT,
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+          )
+          .await;
+        (server, result)
+      }
+    });
+  let mut local_present: BTreeSet<(&str, String)> = BTreeSet::new();
+  for (server, result) in
+    futures_util::future::join_all(inspect_futs).await
+  {
+    if let Ok(infos) = result {
+      for info in infos {
+        if !info.id.is_empty() {
+          local_present.insert((server, info.image));
+        }
+      }
+    }
+  }
+  for (name, svc, sha, image) in missing {
+    let server = svc.spec.server.as_str();
+    let live = status
+      .get(server)
+      .and_then(|s| s.as_ref())
+      .and_then(|p| p.get(name));
+    let running_with_image = live.is_some_and(|st| {
+      st.containers.iter().any(|c| !c.foreign && c.image == image)
+    });
+    let has_image = running_with_image
+      || local_present.contains(&(server, image.clone()));
+    if has_image {
+      continue;
+    }
+    let Some(item_ids) = up_item_ids.get(name) else {
+      continue;
+    };
+    let short_sha = &sha[..sha.len().min(12)];
+    let build_suffix = format!("（镜像不在 {server} 上时先构建）");
+    let hint = format!(
+      "请运行 wharf deploy <目录> 重新上传服务 {name} 的代码包"
+    );
+    for item in &mut b.items {
+      if item_ids.contains(&item.id) {
+        let base = item
+          .reason
+          .strip_suffix(&build_suffix)
+          .unwrap_or(&item.reason);
+        item.reason = format!(
+          "{base}；需要重新上传代码包（控制面缺少代码包 {short_sha}，且 {server} 上没有镜像 {image}）"
+        );
+        item.hint = Some(hint.clone());
+      }
+    }
+    b.warnings.push(format!(
+      "服务 {name} 需要重新构建，但代码包 {short_sha} 不在控制面上且 {server} 上缺少镜像 {image}；{hint}"
+    ));
+  }
+}
+
 impl Builder {
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn item(
@@ -615,6 +747,7 @@ impl Builder {
       dependents: vec![],
       hidden_dependents: 0,
       stopping_service: false,
+      hint: None,
     });
     id
   }
@@ -1155,20 +1288,6 @@ pub(crate) async fn make_plan_inner(
   )
   .await?;
   mark("定版本");
-  for (name, svc) in &desired.services {
-    if let Source::Build(BuildSource {
-      upload: Some(sha), ..
-    }) = &svc.spec.source
-      && !crate::uploads::exists(state, sha)
-    {
-      return Err(
-        ApiError::invalid(format!(
-          "服务 {name} 的代码包还没有上传到控制面"
-        ))
-        .with_hint("用 wharf deploy <目录> 部署，CLI 会先上传代码"),
-      );
-    }
-  }
   for (name, row) in &desired.servers {
     if row.settings.network_mode == Some(NetworkMode::Lan)
       && row.settings.private_addr.is_none()
@@ -1457,6 +1576,7 @@ pub(crate) async fn make_plan_inner(
     &mut b, &snap, &current, &desired, &net, &status, &writes,
   )?;
   pubsvc_revoke_items(&mut b, &snap, &current, &desired);
+  check_missing_uploads(state, &desired, &status, &mut b).await;
   b.warnings.extend(adoption_warnings);
   for job in adoption.into_values() {
     crate::adopt_data::add_step(&mut b, &desired, job);
@@ -1983,6 +2103,7 @@ pub(crate) fn append_pubsvc_revoke(
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    hint: None,
   };
   let needs_confirm = item.needs_confirm();
   planned.plan.items.push(item);
@@ -9882,6 +10003,253 @@ mod tests {
     assert_eq!(b.steps.len(), 1);
     assert!(b.items[0].reason.contains("找不到这条隧道"));
     assert!(b.warnings.iter().any(|w| w.contains("DNS")));
+  }
+
+  #[tokio::test]
+  async fn missing_upload_is_noop_when_image_present_and_marks_only_rebuild_needed()
+   {
+    use wharf_api_types::{
+      agent::AgentOp,
+      spec::{BuildSource, ServiceSpec},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    std::sync::Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+
+    let sha_app1 = "a".repeat(64);
+    let sha_app2 = "b".repeat(64);
+    let build_row = |name: &str, sha: &str| {
+      let spec: ServiceSpec = serde_json::from_value(json!({
+        "server": "s1",
+        "source": { "build": { "upload": sha } }
+      }))
+      .unwrap();
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        instance_id: format!("svc_{name}"),
+        spec,
+        host_ports: Default::default(),
+        import: None,
+        pins: Default::default(),
+        commit: None,
+        version: 1,
+      }
+    };
+    let build_image_for = |name: &str, sha: &str| {
+      let build: BuildSource =
+        serde_json::from_value(json!({ "upload": sha })).unwrap();
+      crate::render::build_image(name, &build, &[])
+    };
+
+    // 1. 仅存在代码包缺失但运行中且已有同 hash 构建镜像的服务 -> plan 视为无变化。
+    let mut only_app1 = World::default();
+    only_app1.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    only_app1
+      .services
+      .insert("app1".into(), build_row("app1", &sha_app1));
+    let app1_hash = snapshot::service_resolved(
+      &only_app1,
+      &Net::default(),
+      "app1",
+      &BTreeMap::new(),
+    )
+    .unwrap()
+    .1;
+    let app1_image = build_image_for("app1", &sha_app1);
+    {
+      let hash = app1_hash.clone();
+      let image = app1_image.clone();
+      state.hub.mock_agent("s1", false, move |op| match op {
+        AgentOp::ProjectStatus { .. } => Ok(json!([
+          {
+            "project": "app1",
+            "hash": hash,
+            "containers": [{
+              "service": "app1",
+              "name": "app1-app1-1",
+              "state": "running",
+              "status": "Up",
+              "image": image,
+            }]
+          }
+        ])),
+        other => panic!("意外的 agent 请求：{other:?}"),
+      });
+    }
+    let noop = make_plan_inner(
+      &state,
+      PlanRequest::default(),
+      Snapshot {
+        world: only_app1.clone(),
+        ..Default::default()
+      },
+      false,
+      true,
+    )
+    .await
+    .unwrap();
+    assert!(noop.plan.items.is_empty());
+    assert!(noop.plan.warnings.is_empty());
+
+    // 2. 混合场景：app1 无需重建（无变化）、web 正常部署、app2 缺镜像需重建 ->
+    // 整个 plan 不失败，仅将 app2 单独标成需要重新上传（带 hint）。
+    let mut mixed = only_app1;
+    mixed
+      .services
+      .insert("app2".into(), build_row("app2", &sha_app2));
+    let web_spec: ServiceSpec = serde_json::from_value(json!({
+      "server": "s1",
+      "source": { "image": "nginx:1" }
+    }))
+    .unwrap();
+    let mut web_pins = BTreeMap::new();
+    web_pins
+      .insert("nginx:1".into(), format!("sha256:{}", "f".repeat(64)));
+    mixed.services.insert(
+      "web".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        instance_id: "svc_web".into(),
+        spec: web_spec,
+        host_ports: Default::default(),
+        import: None,
+        pins: web_pins,
+        commit: None,
+        version: 1,
+      },
+    );
+    let app2_image = build_image_for("app2", &sha_app2);
+    {
+      let hash = app1_hash.clone();
+      let image = app1_image.clone();
+      let expected_app2 = app2_image.clone();
+      state.hub.mock_agent("s1", false, move |op| match op {
+        AgentOp::ProjectStatus { .. } => Ok(json!([
+          {
+            "project": "app1",
+            "hash": hash,
+            "containers": [{
+              "service": "app1",
+              "name": "app1-app1-1",
+              "state": "running",
+              "status": "Up",
+              "image": image,
+            }]
+          }
+        ])),
+        AgentOp::InspectLocalImages { images } => {
+          assert_eq!(images, vec![expected_app2.clone()]);
+          Ok(json!([{ "image": expected_app2, "id": "" }]))
+        }
+        other => panic!("意外的 agent 请求：{other:?}"),
+      });
+    }
+    let planned = make_plan_inner(
+      &state,
+      PlanRequest::default(),
+      Snapshot {
+        world: mixed.clone(),
+        ..Default::default()
+      },
+      false,
+      true,
+    )
+    .await
+    .unwrap();
+    assert!(
+      !planned
+        .plan
+        .items
+        .iter()
+        .any(|i| i.address == "service/app1")
+    );
+    let web_item = planned
+      .plan
+      .items
+      .iter()
+      .find(|i| i.address == "service/web")
+      .unwrap();
+    assert!(web_item.hint.is_none());
+    let app2_item = planned
+      .plan
+      .items
+      .iter()
+      .find(|i| i.address == "service/app2")
+      .unwrap();
+    assert!(app2_item.reason.contains("需要重新上传代码包"));
+    assert!(
+      app2_item
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("wharf deploy"))
+    );
+    assert!(
+      planned
+        .plan
+        .warnings
+        .iter()
+        .any(|w| w.contains("app2") && w.contains("wharf deploy"))
+    );
+
+    // 3. 若目标机本地已有同 hash 构建镜像，即使需要重新部署也不标成需要重新上传。
+    {
+      let hash = app1_hash;
+      let image = app1_image;
+      let expected_app2 = app2_image;
+      state.hub.mock_agent("s1", false, move |op| match op {
+        AgentOp::ProjectStatus { .. } => Ok(json!([
+          {
+            "project": "app1",
+            "hash": hash,
+            "containers": [{
+              "service": "app1",
+              "name": "app1-app1-1",
+              "state": "running",
+              "status": "Up",
+              "image": image,
+            }]
+          }
+        ])),
+        AgentOp::InspectLocalImages { images } => {
+          assert_eq!(images, vec![expected_app2.clone()]);
+          Ok(
+            json!([{ "image": expected_app2, "id": "sha256:local" }]),
+          )
+        }
+        other => panic!("意外的 agent 请求：{other:?}"),
+      });
+    }
+    let reused = make_plan_inner(
+      &state,
+      PlanRequest::default(),
+      Snapshot {
+        world: mixed,
+        ..Default::default()
+      },
+      false,
+      true,
+    )
+    .await
+    .unwrap();
+    let app2_item = reused
+      .plan
+      .items
+      .iter()
+      .find(|i| i.address == "service/app2")
+      .unwrap();
+    assert!(app2_item.hint.is_none());
+    assert!(!app2_item.reason.contains("需要重新上传代码包"));
+    assert!(!reused.plan.warnings.iter().any(|w| w.contains("app2")));
   }
 }
 

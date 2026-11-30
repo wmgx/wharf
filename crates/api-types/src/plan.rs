@@ -212,6 +212,10 @@ pub struct PlanItem {
   pub hidden_dependents: usize,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub stopping_service: bool,
+  /// 可选的操作提示（例如控制面缺少代码包时需要重新上传）。旧计划里没有。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[schemars(skip)]
+  pub hint: Option<String>,
 }
 
 fn count_zero(n: &usize) -> bool {
@@ -638,6 +642,7 @@ mod tests {
       dependents: vec![],
       hidden_dependents: 0,
       stopping_service: false,
+      hint: None,
     };
     assert!(item("service/a", vec![Impact::Remove]).needs_confirm());
     // 删除网关、隧道只提示，不用确认。

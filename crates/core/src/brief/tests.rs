@@ -38,6 +38,7 @@ fn item(address: &str, action: Action) -> PlanItem {
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    hint: None,
   }
 }
 

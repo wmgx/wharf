@@ -28,6 +28,7 @@ fn fixture(root: &Path, password: &str) -> PathBuf {
   encrypt(
     &source.join("wharf.db"),
     &keys,
+    &[],
     &output,
     &manifest,
     password,
@@ -173,4 +174,115 @@ fn core_restore_from_export_file_validates_and_archives_old() {
     ErrorCode::InvalidInput,
   );
   assert_eq!(fs::read(dest.join("wharf.db")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn core_move_export_and_restore_carry_only_referenced_uploads()
+{
+  let dir = tempfile::tempdir().unwrap();
+  let source = dir.path().join("source");
+  fs::create_dir_all(source.join("uploads")).unwrap();
+
+  let used_bytes = b"used-upload-tarball-fixture";
+  let cached_bytes = b"stale-build-cache-fixture";
+  let used_sha = hex::encode(Sha256::digest(used_bytes));
+  let cached_sha = hex::encode(Sha256::digest(cached_bytes));
+  fs::write(
+    source.join("uploads").join(format!("{used_sha}.tar.gz")),
+    used_bytes,
+  )
+  .unwrap();
+  fs::write(
+    source.join("uploads").join(format!("{cached_sha}.tar.gz")),
+    cached_bytes,
+  )
+  .unwrap();
+  fs::write(source.join("core.key"), hex::encode([19; 32])).unwrap();
+
+  let mut state = crate::rules::tests::test_state();
+  {
+    let s = Arc::get_mut(&mut state).unwrap();
+    s.data_dir = source.clone();
+    s.db = crate::db::Db::open(&source.join("wharf.db")).unwrap();
+  }
+  let sha_for_db = used_sha.clone();
+  state
+    .db
+    .call(move |c| {
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "server".into(),
+          name: "s1".into(),
+          spec: serde_json::json!({}),
+          meta: serde_json::json!({}),
+        },
+      )?;
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "service".into(),
+          name: "app".into(),
+          spec: serde_json::json!({
+            "server": "s1",
+            "source": { "build": { "upload": sha_for_db } }
+          }),
+          meta: serde_json::json!({}),
+        },
+      )
+    })
+    .await
+    .unwrap();
+
+  let password = crate::backup::random_hex();
+  // 搬迁导出（include_uploads = true）：只带当前服务引用的代码包，跳过未引用缓存。
+  let (_out_dir, bundle, _, _) = build_locked(
+    state.clone(),
+    password.clone(),
+    true,
+    CancellationToken::new(),
+  )
+  .await
+  .unwrap();
+  let dest = dir.path().join("dest");
+  fs::create_dir(&dest).unwrap();
+  crate::core_restore::restore(&dest, &bundle, true, || {
+    Ok(password.clone())
+  })
+  .unwrap();
+
+  let restored_used =
+    dest.join("uploads").join(format!("{used_sha}.tar.gz"));
+  assert_eq!(fs::read(&restored_used).unwrap(), used_bytes);
+  assert_eq!(
+    fs::metadata(&restored_used).unwrap().permissions().mode()
+      & 0o777,
+    0o600
+  );
+  assert!(
+    !dest
+      .join("uploads")
+      .join(format!("{cached_sha}.tar.gz"))
+      .exists()
+  );
+
+  // 普通灾备导出（include_uploads = false）：不携带 uploads。
+  let (_plain_dir, plain_bundle, _, _) = build_locked(
+    state,
+    password.clone(),
+    false,
+    CancellationToken::new(),
+  )
+  .await
+  .unwrap();
+  let dest_plain = dir.path().join("dest-plain");
+  fs::create_dir(&dest_plain).unwrap();
+  crate::core_restore::restore(
+    &dest_plain,
+    &plain_bundle,
+    true,
+    || Ok(password.clone()),
+  )
+  .unwrap();
+  assert!(!dest_plain.join("uploads").exists());
 }

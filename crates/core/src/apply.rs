@@ -6049,6 +6049,7 @@ mod tests {
         dependents: vec![],
         hidden_dependents: 0,
         stopping_service: false,
+        hint: None,
       }],
       warnings: vec![],
       needs_host: vec![],

@@ -74,6 +74,7 @@ fn plan(
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    hint: None,
   }];
   let (needs_host, _) =
     mark_plan(current, desired, &mut items, steps);

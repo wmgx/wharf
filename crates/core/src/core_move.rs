@@ -112,6 +112,8 @@ pub(crate) struct PendingCoreMove {
   source_url: Option<String>,
   #[serde(default)]
   force_fenced: bool,
+  #[serde(default)]
+  normal_recreated: bool,
 }
 
 struct Bundle {
@@ -713,6 +715,7 @@ pub async fn freeze(
     cutover_timeout_secs: req.cutover_timeout_secs,
     source_url: req.source_url,
     force_fenced: false,
+    normal_recreated: false,
   };
   cutover::validate_gateways(&s, &snap, &pending).await?;
   let needs_gate =
@@ -950,8 +953,13 @@ pub async fn export_bundle(
   persist_phase(&s, &pending).await?;
   let state = s.clone();
   let (directory, path, size, sha256) = tokio::spawn(async move {
-    crate::core_export::build_locked(state, req.password.0, cancel)
-      .await
+    crate::core_export::build_locked(
+      state,
+      req.password.0,
+      true,
+      cancel,
+    )
+    .await
   })
   .await
   .map_err(|_| ApiError::internal("搬迁加密包导出异常结束"))??;
