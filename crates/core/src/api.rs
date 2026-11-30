@@ -3333,6 +3333,20 @@ async fn write_secret(
 ) -> Result<RotateSecretResponse, AppError> {
   check_secret_name(&name)?;
   refuse_managed(&name)?;
+  if name == crate::protection::ACL_SECRET
+    && !req.value.split_once(':').is_some_and(|(id, secret)| {
+      !id.trim().is_empty()
+        && !secret.trim().is_empty()
+        && !req.value.contains(char::is_whitespace)
+    })
+  {
+    return Err(
+      ApiError::invalid(
+        "ACL 写入凭据格式应为 client_id:client_secret",
+      )
+      .into(),
+    );
+  }
   if req.keep_days.is_some_and(|days| days > 30) {
     return Err(
       ApiError::invalid("保留天数须在 0 到 30 之间")
@@ -3351,6 +3365,7 @@ async fn write_secret(
   let n = name.clone();
   s.db
     .call_credentials(move |c, key| {
+      crate::protection::guard_acl_secret_change(c, &n)?;
       let now = now_ms();
       let keep_days = match req.keep_days {
         Some(days) => days,
@@ -3378,6 +3393,7 @@ async fn rollback_secret(
   let result = s
     .db
     .call_credentials(move |c, key| {
+      crate::protection::guard_acl_secret_change(c, &n)?;
       key.rollback_secret(c, &n, now_ms())
     })
     .await;
@@ -3503,6 +3519,7 @@ async fn remove_secret(
     .db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
+      crate::protection::guard_acl_secret_change(&tx, &db_name)?;
       let world =
         crate::world::World::from_rows(db::all_resources(&tx)?)?;
       let tasks = crate::tasks::load_rows(&tx)?;
@@ -3647,15 +3664,43 @@ async fn auto_update_now(
   Ok(Json(crate::auto_update::run(&s).await))
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PlanInput {
+  Protected(wharf_api_types::protection::ProtectionPlan),
+  Standard(Box<PlanRequest>),
+}
+
 async fn make_plan(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Query(query): Query<BriefQuery>,
   axum::Extension(audit): axum::Extension<crate::audit::AuditSlot>,
   headers: axum::http::HeaderMap,
-  Json(req): Json<PlanRequest>,
+  Json(input): Json<PlanInput>,
 ) -> ApiResult<Plan> {
   auth.require(Perm::Plan)?;
+  let req = match input {
+    PlanInput::Protected(req) => {
+      if query.preview_secrets.is_some() {
+        return Err(
+          ApiError::invalid("高危操作不支持密钥预览").into(),
+        );
+      }
+      let planned = crate::protection::plan(&s, &auth, req).await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 高危运维",
+        planned.plan.plan_id
+      ));
+      let mut plan = planned.plan;
+      if query.brief() {
+        planner::compact_plan(&mut plan);
+      }
+      return Ok(Json(plan));
+    }
+    PlanInput::Standard(req) => *req,
+  };
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
   {
@@ -4095,7 +4140,7 @@ mod tests {
         Query(BriefQuery::default()),
         axum::Extension(crate::audit::AuditSlot::default()),
         HeaderMap::new(),
-        Json(request.clone()),
+        Json(PlanInput::Standard(Box::new(request.clone()))),
       )
       .await
       .unwrap_err()
@@ -4172,7 +4217,7 @@ mod tests {
       }),
       axum::Extension(crate::audit::AuditSlot::default()),
       Default::default(),
-      Json(PlanRequest::default()),
+      Json(PlanInput::Standard(Box::default())),
     )
     .await
     .map_err(|e| e.0)

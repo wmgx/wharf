@@ -97,6 +97,9 @@ impl DnsSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Step {
+  Protected {
+    operation: Box<crate::protection::ProtectedOperation>,
+  },
   DnsDelete {
     hostname: String,
     account: String,
@@ -434,7 +437,7 @@ impl Step {
       | Self::EdgeDetach { .. }
       | Self::EdgeDetachRoute { .. } => 0,
       // 先换好拉镜像的路，后面起服务时就用上。
-      Self::DockerProxy { .. } => 1,
+      Self::DockerProxy { .. } | Self::Protected { .. } => 1,
       Self::Baseline { .. } => 1,
       Self::Egress { .. } => 1,
       Self::EnsureDirs { after_sync, .. } => {
@@ -1964,7 +1967,7 @@ async fn make_plan_scoped(
   ))
 }
 
-fn finish_plan(
+pub(crate) fn finish_plan(
   snap: &Snapshot,
   desired: &World,
   mut b: Builder,

@@ -26,6 +26,7 @@ enum Kind {
   DeadmanUrl,
   Email,
   Server,
+  ProtectionHosts,
   Readonly,
 }
 
@@ -85,6 +86,11 @@ static CONFIG_ITEMS: &[Item] = &[
     Kind::Number(0, 30, db::DEFAULT_SECRET_KEEP_DAYS),
     "轮换后的旧密钥保留天数",
   ),
+  Item(
+    crate::protection::HOSTS_KEY,
+    Kind::ProtectionHosts,
+    "允许 SSH 与防火墙纳管的服务器，逗号分隔",
+  ),
   Item("core_backup.to", Kind::Readonly, "控制面备份服务器"),
 ];
 
@@ -110,6 +116,7 @@ fn view(
     Kind::Defaults => (json!({}), "service_defaults"),
     Kind::Url | Kind::DeadmanUrl => (Value::Null, "url"),
     Kind::Email => (Value::Null, "email"),
+    Kind::ProtectionHosts => (Value::Null, "string"),
     Kind::Server | Kind::Readonly => (Value::Null, "server"),
   };
   let value = match (kind, saved.as_deref()) {
@@ -238,6 +245,26 @@ pub async fn set(
           return Err(
             invalid().with_hint("例如 ops@example.test").into(),
           );
+        }
+        Kind::ProtectionHosts => {
+          crate::protection::require_admin(&auth)?;
+          let world = s
+            .db
+            .call(|c| {
+              crate::world::World::from_rows(db::all_resources(c)?)
+            })
+            .await?;
+          for server in text
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+          {
+            if !world.servers.contains_key(server) {
+              return Err(
+                crate::world::server_not_found(server).into(),
+              );
+            }
+          }
         }
         Kind::Server => {
           let snap = crate::snapshot::load_inner(&s.db).await?;

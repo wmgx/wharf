@@ -362,6 +362,35 @@ pub(crate) async fn start_with_actor(
   let auth = caller.as_ref().map(|(auth, _)| *auth);
   let stored = stored_plan(&state, &req.plan_id).await?;
   let plan = &stored.body.plan;
+  if stored
+    .steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::Protected { .. }))
+  {
+    if !perms.contains(&Perm::Admin)
+      || auth.is_none_or(|auth| auth.services.is_some())
+    {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        "高危运维需要不受服务范围限制的管理员权限",
+      ));
+    }
+    if req.confirm_within_secs.is_none() {
+      return Err(
+        ApiError::new(
+          ErrorCode::ConfirmRequired,
+          "高危运维必须使用带保险执行",
+        )
+        .with_hint("加 --confirm-within 3m 后重试"),
+      );
+    }
+    let snap = snapshot::load(&state.db).await?;
+    for entry in &stored.steps {
+      if let Step::Protected { operation } = &entry.step {
+        operation.recheck(&state, &snap, perms).await?;
+      }
+    }
+  }
   if plan.service_action.as_ref().is_some_and(|action| {
     action.action == wharf_api_types::plan::ServiceActionKind::Rename
   }) {
@@ -2229,6 +2258,12 @@ async fn run_step_with_dns(
     }
   }
   match step {
+    Step::Protected { operation } => {
+      crate::protection::execute(
+        state, &snap, run_id, operation, cancel,
+      )
+      .await?;
+    }
     Step::CrashStop { service, evidence } => {
       crate::crash_guard::stop(
         state, &snap, run_id, service, evidence, progress, cancel,

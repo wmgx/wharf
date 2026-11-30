@@ -169,6 +169,24 @@ pub fn assess(target: HostTarget<'_>) -> HostAccess {
         Some((server.as_str(), HostDocker)),
         vec![format!("收编服务 {} 的外部数据", job.service)],
       ),
+      Step::Protected { operation } => {
+        use crate::protection::{HostChange, ProtectedOperation};
+        match operation.as_ref() {
+          ProtectedOperation::Host { server, command } => {
+            let cap = if matches!(command, HostChange::Isolate { .. })
+            {
+              HostDocker
+            } else {
+              HostSystem
+            };
+            (
+              Some((server.as_str(), cap)),
+              vec!["执行带保险的宿主机安全变更".into()],
+            )
+          }
+          _ => (None, vec![]),
+        }
+      }
       Step::Baseline { server }
       | Step::DockerProxy { server }
       | Step::Egress { server }

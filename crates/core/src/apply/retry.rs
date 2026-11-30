@@ -257,6 +257,16 @@ async fn require_retry_access(
   let core_server = crate::join::core_server_of(snap);
   if !original.plan_id.is_empty() {
     let stored = stored_plan(state, &original.plan_id).await?;
+    if stored
+      .steps
+      .iter()
+      .any(|entry| matches!(entry.step, Step::Protected { .. }))
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "高危运维失败后须先核对恢复状态，再重新生成计划",
+      ));
+    }
     stored.check_deployment_privilege(steps, &snap.world)?;
     let mut plan = stored.body.plan;
     crate::dependent_confirm::check_retry_with_pubsvc(

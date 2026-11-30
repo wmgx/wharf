@@ -70,6 +70,9 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
       ("Headscale 组网", false, true)
     }
     crate::tailscale::OAUTH_SECRET => ("Tailscale 组网", false, true),
+    crate::protection::ACL_SECRET => {
+      ("Tailscale ACL 写入", false, true)
+    }
     crate::notify::FEISHU_WEBHOOK
     | crate::notify::FEISHU_SECRET
     | crate::notify::WEBHOOK_URL
