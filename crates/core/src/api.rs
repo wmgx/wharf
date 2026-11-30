@@ -323,6 +323,29 @@ pub fn router(state: Arc<AppState>) -> Router {
         .delete(crate::recipes::delete),
     )
     .route("/api/recipes/{name}/deploy", post(crate::recipes::deploy))
+    .route(
+      "/api/public-services",
+      get(crate::public_services::list)
+        .post(crate::public_services::create),
+    )
+    .route(
+      "/api/public-services/bindings",
+      get(crate::public_services::list_bindings),
+    )
+    .route(
+      "/api/public-services/{name}",
+      get(crate::public_services::show)
+        .put(crate::public_services::update)
+        .delete(crate::public_services::delete),
+    )
+    .route(
+      "/api/public-services/{name}/bind",
+      post(crate::public_services::bind),
+    )
+    .route(
+      "/api/public-services/{name}/unbind",
+      post(crate::public_services::unbind),
+    )
     .route("/api/home/favicon", get(crate::favicon::get))
     .route("/api/version", get(crate::agent_upgrade::version))
     .route("/api/version/check", post(crate::agent_upgrade::check))
@@ -2860,6 +2883,7 @@ async fn read_secret_views(
     let restrictions = crate::secret_restrictions::load(c)?;
     let hook_refs = crate::deploy_hook::all_secret_refs(c)?;
     let registry_refs = crate::registry_creds::all_secret_refs(c)?;
+    let pubsvc_refs = crate::public_services::all_secret_refs(c)?;
     let mut stmt = c.prepare("SELECT name, updated_at, prev_expires_at FROM secrets ORDER BY name")
       .map_err(sql_err)?;
     let rows = stmt.query_map([], |r| {
@@ -2883,8 +2907,14 @@ async fn read_secret_views(
           hosts.iter().map(|host| format!("registry:{host}")),
         );
       }
+      if let Some(providers) = pubsvc_refs.get(&name) {
+        other_refs.extend(
+          providers.iter().map(|p| format!("pubsvc:{p}")),
+        );
+      }
       if hook_refs.contains_key(&name)
         || registry_refs.contains_key(&name)
+        || pubsvc_refs.contains_key(&name)
       {
         other_refs.sort();
       }

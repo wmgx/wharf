@@ -48,6 +48,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod public_service;
 mod recipe;
 mod registry;
 mod report;
@@ -240,6 +241,9 @@ pub enum Command {
   /// 应用配方：从已部署服务提炼脱敏蓝图、TOML 导出/导入与按配方生成部署计划。
   #[command(subcommand)]
   Recipe(recipe::RecipeCmd),
+  /// 公共服务管理：登记 SMTP/S3 等共享提供方，为应用分配独立受控凭据与自动回收。
+  #[command(name = "pubsvc", subcommand)]
+  PubSvc(public_service::PubSvcCmd),
   /// 全局资源或镜像排行。server usage 看单台用量均值，server disk 看目录和卷，server host 看整机概况。
   Top(top::TopArgs),
   /// 周期指标和告警摘要报告（默认对比近 7 天与上一个 7 天）。
@@ -1796,6 +1800,9 @@ pub enum ServiceCmd {
     /// 配合 `--routes offline` 使用的自定义 410 已下线页 HTML 文件；`-` 从标准输入读。
     #[arg(long, requires = "routes")]
     offline_page: Option<String>,
+    /// 同时清空并删除该服务绑定的公共服务持久化数据（如 S3 存储桶；默认保留数据仅回收账号/密钥）。
+    #[arg(long)]
+    purge_public_data: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -2845,7 +2852,10 @@ fn quiet_supported(
       .copied()
       .unwrap_or_default()
   };
-  if flag("print_dockerfile") || flag("detect_only") {
+  if flag("print_dockerfile")
+    || flag("detect_only")
+    || (path == ["pubsvc", "bind"] && flag("dry_run"))
+  {
     return false;
   }
   if path == ["gateway", "rotate-link"]
@@ -2878,6 +2888,7 @@ fn quiet_supported(
         | ["allow-me"]
         | ["allow-me", "list"]
         | ["route", "ban", "list"]
+        | ["pubsvc", "list" | "bindings"]
         | [
           "server"
             | "service"

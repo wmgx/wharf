@@ -392,6 +392,14 @@ pub enum Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
   },
+  /// 回收公共服务为消费应用分配的账号/子 key、受控密钥及可选持久化数据实体（如 S3 桶）。
+  PubSvcRevoke {
+    provider: String,
+    service: String,
+    binding_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    purge_data: bool,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,7 +473,8 @@ impl Step {
       | Self::CleanupData { .. }
       | Self::CleanupArchive { .. }
       | Self::EdgeRollback { .. }
-      | Self::EdgeSplit { .. } => 9,
+      | Self::EdgeSplit { .. }
+      | Self::PubSvcRevoke { .. } => 9,
     }
   }
 }
@@ -504,6 +513,8 @@ pub(crate) struct Builder {
   explicit_pins: BTreeSet<String>,
   /// 删除时连同数据一起删的服务。
   purge_data: BTreeSet<String>,
+  /// 删除时连同公共服务数据实体（如 S3 桶）一起删的服务。
+  purge_public_data: BTreeSet<String>,
 }
 
 async fn build_agent_warnings(
@@ -1224,6 +1235,18 @@ pub(crate) async fn make_plan_inner(
         _ => None,
       })
       .collect(),
+    purge_public_data: req
+      .changes
+      .iter()
+      .filter_map(|c| match c {
+        wharf_api_types::spec::Change::RemoveService {
+          name,
+          purge_public_data: true,
+          ..
+        } => Some(name.clone()),
+        _ => None,
+      })
+      .collect(),
     ..Builder::default()
   };
   config_items(&mut b, &current, &desired, &writes);
@@ -1433,6 +1456,7 @@ pub(crate) async fn make_plan_inner(
   service_items(
     &mut b, &snap, &current, &desired, &net, &status, &writes,
   )?;
+  pubsvc_revoke_items(&mut b, &snap, &current, &desired);
   b.warnings.extend(adoption_warnings);
   for job in adoption.into_values() {
     crate::adopt_data::add_step(&mut b, &desired, job);
@@ -1714,9 +1738,11 @@ fn finish_plan(
       }
     }
   }
-  crate::dependent_confirm::mark(
+  crate::dependent_confirm::mark_with_pubsvc(
     &snap.world,
     desired,
+    &snap.public_services,
+    &snap.public_service_bindings,
     &mut b.items,
     &b.steps,
   );
@@ -1802,6 +1828,189 @@ fn finish_plan(
     steps: b.steps,
     writes,
   }
+}
+
+fn pubsvc_revoke_meta(
+  binding: &crate::public_services::PublicServiceBindingRow,
+  purge_data: bool,
+) -> (Vec<Impact>, String, String, Option<String>) {
+  let purge_entity = purge_data && binding.kind.has_data_entity();
+  let impacts = if purge_entity {
+    vec![Impact::Remove, Impact::DataLoss]
+  } else {
+    vec![Impact::Remove]
+  };
+  let resource = binding.resource_label();
+  let (reason, warning) = match binding.kind {
+    wharf_api_types::public_service::PublicServiceKind::Smtp => (
+      format!(
+        "回收公共服务 {} 为 {} 分配的 SMTP 凭据与受控密钥",
+        binding.provider, binding.service
+      ),
+      None,
+    ),
+    wharf_api_types::public_service::PublicServiceKind::S3 => {
+      let bucket = resource.as_deref().unwrap_or("(未记录)");
+      if purge_entity {
+        (
+          format!(
+            "回收公共服务 {} 为 {} 分配的 S3 凭据与受控密钥，并清空永久删除存储桶 {bucket}",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 的 S3 存储桶 {bucket} 将被清空并永久删除，不可恢复",
+            binding.provider
+          )),
+        )
+      } else {
+        (
+          format!(
+            "回收公共服务 {} 为 {} 分配的 S3 凭据与受控密钥（存储桶 {bucket} 默认保留）",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 的存储桶 {bucket} 默认保留；如需连桶一起删除，请加 --purge-public-data 并确认",
+            binding.provider
+          )),
+        )
+      }
+    }
+  };
+  let title = if purge_entity {
+    format!(
+      "回收公共服务 {} ({}) 凭据并删除数据",
+      binding.provider, binding.service
+    )
+  } else {
+    format!(
+      "回收公共服务 {} ({}) 凭据与受控密钥",
+      binding.provider, binding.service
+    )
+  };
+  (impacts, reason, title, warning)
+}
+
+fn pubsvc_revoke_items(
+  b: &mut Builder,
+  snap: &Snapshot,
+  current: &World,
+  desired: &World,
+) {
+  for name in current.services.keys() {
+    if desired.services.contains_key(name) {
+      continue;
+    }
+    let purge = b.purge_public_data.contains(name);
+    for binding in &snap.public_service_bindings {
+      if binding.service != *name {
+        continue;
+      }
+      let (impacts, reason, title, warning) =
+        pubsvc_revoke_meta(binding, purge);
+      let id = b.item(
+        format!("pubsvc/{}/{}", binding.provider, binding.service),
+        Layer::Config,
+        Action::Delete,
+        Some(json!({
+          "provider": binding.provider,
+          "service": binding.service,
+          "resource": binding.resource_label(),
+          "secrets": binding.secrets,
+          "purge_public_data": purge && binding.kind.has_data_entity(),
+        })),
+        None,
+        impacts,
+        reason,
+      );
+      if let Some(w) = warning
+        && !b.warnings.contains(&w)
+      {
+        b.warnings.push(w);
+      }
+      b.step(
+        vec![id],
+        title,
+        Step::PubSvcRevoke {
+          provider: binding.provider.clone(),
+          service: binding.service.clone(),
+          binding_id: binding.id.clone(),
+          purge_data: purge && binding.kind.has_data_entity(),
+        },
+      );
+    }
+    for ps in snap.public_services.values() {
+      if ps.service_name() == Some(name.as_str()) {
+        b.warnings.push(format!(
+          "服务 {name} 是公共服务 {} 的提供方；删服后请用 wharf pubsvc rm/edit 清理或迁移提供方登记",
+          ps.name
+        ));
+      }
+    }
+  }
+}
+
+pub(crate) fn append_pubsvc_revoke(
+  planned: &mut Planned,
+  binding: &crate::public_services::PublicServiceBindingRow,
+  purge_data: bool,
+) {
+  let (impacts, reason, title, warning) =
+    pubsvc_revoke_meta(binding, purge_data);
+  let next_id =
+    planned.plan.items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+  let address =
+    format!("pubsvc/{}/{}", binding.provider, binding.service);
+  let item = PlanItem {
+    id: next_id,
+    address: address.clone(),
+    layer: Layer::Config,
+    action: Action::Delete,
+    before: Some(json!({
+      "provider": binding.provider,
+      "service": binding.service,
+      "resource": binding.resource_label(),
+      "secrets": binding.secrets,
+      "purge_public_data": purge_data && binding.kind.has_data_entity(),
+    })),
+    after: None,
+    impacts,
+    reason,
+    changes: vec![],
+    host_access: vec![],
+    dependents: vec![],
+    hidden_dependents: 0,
+    stopping_service: false,
+  };
+  let needs_confirm = item.needs_confirm();
+  planned.plan.items.push(item);
+  if let Some(w) = warning
+    && !planned.plan.warnings.contains(&w)
+  {
+    planned.plan.warnings.push(w);
+  }
+  planned.steps.push(StepPlan {
+    items: vec![next_id],
+    title,
+    step: Step::PubSvcRevoke {
+      provider: binding.provider.clone(),
+      service: binding.service.clone(),
+      binding_id: binding.id.clone(),
+      purge_data: purge_data && binding.kind.has_data_entity(),
+    },
+  });
+  if needs_confirm && !planned.plan.needs_confirm.contains(&address) {
+    planned.plan.needs_confirm.push(address);
+    planned.plan.needs_confirm.sort();
+    planned.plan.needs_confirm.dedup();
+  }
+  let confirms: String = planned
+    .plan
+    .needs_confirm
+    .iter()
+    .map(|a| format!(" --confirm {a}"))
+    .collect();
+  planned.plan.suggest =
+    vec![format!("wharf apply {}{confirms}", planned.plan.plan_id)];
 }
 
 /// 服务实际在哪台服务器上：最近一次成功部署的位置，没部署过就看配置。

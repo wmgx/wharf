@@ -259,8 +259,10 @@ async fn require_retry_access(
     let stored = stored_plan(state, &original.plan_id).await?;
     stored.check_deployment_privilege(steps, &snap.world)?;
     let mut plan = stored.body.plan;
-    crate::dependent_confirm::check_retry(
+    crate::dependent_confirm::check_retry_with_pubsvc(
       &snap.world,
+      &snap.public_services,
+      &snap.public_service_bindings,
       &plan,
       steps,
       post_instances,
@@ -730,6 +732,7 @@ async fn retry_requires_confirm_only_for_remaining_risky_steps() {
         name: "notes".into(),
         purge_data: true,
         routes: None,
+        purge_public_data: false,
       }],
       ..Default::default()
     },

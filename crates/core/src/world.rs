@@ -4868,6 +4868,7 @@ services:
       name: "a".into(),
       purge_data: false,
       routes: None,
+      purge_public_data: false,
     }])
     .unwrap();
     w.allocate_ports().unwrap();
@@ -5447,6 +5448,7 @@ services:
         name: "app".into(),
         purge_data: false,
         routes: Some(RemoveServiceRoutes::Delete),
+        purge_public_data: false,
       }])
       .unwrap();
     w_del.validate().unwrap();
@@ -5463,6 +5465,7 @@ services:
           target: "https://new.example.test".into(),
           status: Some(302),
         }),
+        purge_public_data: false,
       }])
       .unwrap();
     w_redir.validate().unwrap();
@@ -5484,6 +5487,7 @@ services:
         routes: Some(RemoveServiceRoutes::Offline {
           page: Some("<h1>下线</h1>".into()),
         }),
+        purge_public_data: false,
       }])
       .unwrap();
     w_off.validate().unwrap();

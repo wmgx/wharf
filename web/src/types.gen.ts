@@ -710,6 +710,10 @@ export type Change = {
    */
   purge_data?: boolean;
   /**
+   * 回收公共服务绑定时同时清空并删除存储桶等持久化数据实体（默认保留）。
+   */
+  purge_public_data?: boolean;
+  /**
    * 删除服务时，指向该服务的路由去向（不填时若仍有路由引用则报错）。
    */
   routes?: RemoveServiceRoutes | null;

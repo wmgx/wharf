@@ -62,6 +62,9 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
     n if n.starts_with(crate::notify_keys::SECRET_PREFIX) => {
       ("通知", true, true)
     }
+    n if n.starts_with(crate::public_services::SECRET_PREFIX) => {
+      ("公共服务", true, true)
+    }
     crate::egress::TOKEN_SECRET => ("外网代理", true, true),
     crate::tailscale::OAUTH_SECRET => ("Tailscale 组网", false, true),
     crate::notify::FEISHU_WEBHOOK
@@ -84,8 +87,10 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
 }
 
 pub fn system_label(name: &str) -> Option<&'static str> {
-  // 通知 URL 由控制面管理，但业务服务仍可引用。
-  if name.starts_with(crate::notify_keys::SECRET_PREFIX) {
+  // 通知 URL 与公共服务受控密钥由控制面管理，但业务服务仍可按白名单引用。
+  if name.starts_with(crate::notify_keys::SECRET_PREFIX)
+    || name.starts_with(crate::public_services::SECRET_PREFIX)
+  {
     return None;
   }
   describe(name).map(|meta| meta.label)
@@ -128,7 +133,7 @@ pub fn pem_body(value: &str) -> impl Iterator<Item = &str> {
 pub fn refuse_managed(name: &str) -> Result<(), ApiError> {
   if is_managed_secret(name) {
     return Err(ApiError::new(ErrorCode::Forbidden, format!("{name} 是 Wharf 内部保留密钥，不能直接修改或删除"))
-      .with_hint("业务密钥请换一个不以 WHARF_、OIDC_、ACME_DNS_、NOTIFY_URL_ 开头的名字；隧道密钥用 wharf gateway rotate-link"));
+      .with_hint("业务密钥请换一个不以 WHARF_、OIDC_、ACME_DNS_、NOTIFY_URL_、PUBSVC_ 开头的名字；隧道密钥用 wharf gateway rotate-link"));
   }
   Ok(())
 }

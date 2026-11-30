@@ -396,6 +396,9 @@ async fn dispatch_command(
     Command::Note(args) => crate::note::run_global(c, args, j).await,
     Command::Kb(cmd) => crate::knowledge::run(c, cmd, j).await,
     Command::Recipe(cmd) => crate::recipe::run(c, cmd, j).await,
+    Command::PubSvc(cmd) => {
+      crate::public_service::run(c, cmd, j).await
+    }
     Command::Deploy {
       dir,
       name,
@@ -4846,6 +4849,7 @@ async fn service(
       routes,
       redirect_status,
       offline_page,
+      purge_public_data,
       apply,
     } => {
       let routes = routes
@@ -4864,6 +4868,7 @@ async fn service(
           name,
           purge_data,
           routes,
+          purge_public_data,
         }],
         apply,
         j,

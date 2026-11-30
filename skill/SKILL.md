@@ -104,3 +104,4 @@ wharf ops core logs --since 1h --errors --json
 - 宿主机程序启停、精细化清理、单镜像点删与全机监听端口表查 `wharf commands server`（如 `server ports`、`server image ls/rm`、`server prune --dry-run`、`server host-unit`；关键系统服务受保护禁止启停）。
 - 全局配置用 `wharf config list` 或 `wharf config get <键>` 核对；`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置；专用模板查 `wharf commands config defaults`。
 - 应用配方查 `wharf commands recipe`：用 `wharf recipe extract <服务> --dry-run --json` 从已跑通服务提炼脱敏蓝图（绝不保存明文密钥或真实域名），`wharf recipe export/import` 读写中立 TOML，`wharf recipe deploy <配方> --server <机器> --name <新服务> --var ... --secret ... --json` 生成标准部署计划。
+- 公共服务（SMTP 发信 / S3 对象存储提供方登记、应用绑定受控密钥与解绑回收）查 `wharf commands pubsvc`；删除绑定了公共服务的消费应用时默认回收子账号并保留桶，连桶清空需显式加 `--purge-public-data`。

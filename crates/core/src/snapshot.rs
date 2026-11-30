@@ -75,6 +75,11 @@ pub struct Snapshot {
   pub route_notes: BTreeMap<String, String>,
   /// 按资源规范地址（如 `service/blog`）分组的生效决策摘要。
   pub decisions: BTreeMap<String, Vec<String>>,
+  /// 已登记的公共服务提供方与消费绑定。
+  pub public_services:
+    BTreeMap<String, crate::public_services::PublicServiceRow>,
+  pub public_service_bindings:
+    Vec<crate::public_services::PublicServiceBindingRow>,
   /// Wharf 记录的线上版本。
   pub edge_expected: BTreeMap<String, db::EdgeExpected>,
   /// 边缘应用上次发布成功的配置指纹（或"发布中"）。
@@ -285,6 +290,9 @@ pub(crate) async fn load_inner(
           crate::world::KIND_ROUTE,
         )?,
         decisions: crate::knowledge::decisions::active_by_target(c)?,
+        public_services: crate::public_services::load_providers(c)?,
+        public_service_bindings:
+          crate::public_services::load_bindings(c)?,
         imports: db::imports(c)?,
         tunnels: db::tunnels(c)?,
         edge_domains: db::edge_domains(c)?,

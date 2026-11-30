@@ -8,9 +8,10 @@ use wharf_api_types::{
 };
 
 use crate::{
-  catalog::{dependent_visible, direct_dependents},
+  catalog::{dependent_visible, direct_dependents_with_pubsvc},
   db::{ResourceRow, Write},
   planner::{Step, StepPlan},
+  public_services::{PublicServiceBindingRow, PublicServiceRow},
   state::AppState,
   world::World,
 };
@@ -23,11 +24,15 @@ fn stale() -> ApiError {
 fn impacts(
   current: &World,
   desired: &World,
+  pubsvcs: &BTreeMap<String, PublicServiceRow>,
+  bindings: &[PublicServiceBindingRow],
   name: &str,
 ) -> Vec<Dependent> {
   use DependentDisposition::*;
-  let before = direct_dependents(current, name);
-  let after = direct_dependents(desired, name);
+  let before =
+    direct_dependents_with_pubsvc(current, pubsvcs, bindings, name);
+  let after =
+    direct_dependents_with_pubsvc(desired, pubsvcs, bindings, name);
   before
     .union(&after)
     .cloned()
@@ -60,9 +65,28 @@ fn impacts(
     .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn mark(
   current: &World,
   desired: &World,
+  items: &mut [PlanItem],
+  steps: &[StepPlan],
+) {
+  mark_with_pubsvc(
+    current,
+    desired,
+    &BTreeMap::new(),
+    &[],
+    items,
+    steps,
+  );
+}
+
+pub(crate) fn mark_with_pubsvc(
+  current: &World,
+  desired: &World,
+  pubsvcs: &BTreeMap<String, PublicServiceRow>,
+  bindings: &[PublicServiceBindingRow],
   items: &mut [PlanItem],
   steps: &[StepPlan],
 ) {
@@ -90,7 +114,8 @@ pub(crate) fn mark(
             | Step::ServiceUp { service, .. } if service == name)
         }));
     if remove || stop {
-      item.dependents = impacts(current, desired, name);
+      item.dependents =
+        impacts(current, desired, pubsvcs, bindings, name);
       item.stopping_service = stop;
     }
   }
@@ -159,10 +184,12 @@ pub(crate) async fn check_apply(
     return Ok(());
   }
   let changes = writes.to_vec();
-  let (before, after) = state
+  let (before, after, pubsvcs, bindings) = state
     .db
     .call(move |c| {
       let rows = crate::db::all_resources(c)?;
+      let pubsvcs = crate::public_services::load_providers(c)?;
+      let bindings = crate::public_services::load_bindings(c)?;
       let mut after = rows
         .iter()
         .cloned()
@@ -195,6 +222,8 @@ pub(crate) async fn check_apply(
       Ok((
         World::from_rows(rows)?,
         World::from_rows(after.into_values().collect())?,
+        pubsvcs,
+        bindings,
       ))
     })
     .await?;
@@ -203,7 +232,14 @@ pub(crate) async fn check_apply(
     item.dependents.clear();
     item.stopping_service = false;
   }
-  mark(&before, &after, &mut checked, steps);
+  mark_with_pubsvc(
+    &before,
+    &after,
+    &pubsvcs,
+    &bindings,
+    &mut checked,
+    steps,
+  );
   for (current, original) in checked.iter().zip(&plan.items) {
     if current.dependents != original.dependents
       || (current.stopping_service
@@ -217,8 +253,27 @@ pub(crate) async fn check_apply(
   Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn check_retry(
   world: &World,
+  plan: &Plan,
+  steps: &[StepPlan],
+  instances: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+  check_retry_with_pubsvc(
+    world,
+    &BTreeMap::new(),
+    &[],
+    plan,
+    steps,
+    instances,
+  )
+}
+
+pub(crate) fn check_retry_with_pubsvc(
+  world: &World,
+  pubsvcs: &BTreeMap<String, PublicServiceRow>,
+  bindings: &[PublicServiceBindingRow],
   plan: &Plan,
   steps: &[StepPlan],
   instances: &BTreeMap<String, String>,
@@ -241,7 +296,8 @@ pub(crate) fn check_retry(
       }
       _ => continue,
     };
-    let deps = direct_dependents(world, name);
+    let deps =
+      direct_dependents_with_pubsvc(world, pubsvcs, bindings, name);
     if deps.is_empty() {
       continue;
     }

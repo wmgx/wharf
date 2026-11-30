@@ -50,6 +50,7 @@ pub(super) fn step_services(step: &Step) -> Vec<String> {
     | Step::ResumeProtected { service, .. }
     | Step::ServiceUp { service, .. }
     | Step::ServiceDown { service, .. }
+    | Step::PubSvcRevoke { service, .. }
     | Step::CleanupData { service, .. }
     | Step::VolumeSync { service, .. } => vec![service.clone()],
     Step::RenameService { job } => job.services.clone(),

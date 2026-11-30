@@ -66,6 +66,9 @@ pub async fn refs(
   if kind == "var" {
     crate::variables::require_global(&auth)?;
   }
+  if kind == "public_service" {
+    crate::public_services::require_unscoped(&auth)?;
+  }
   let snap = snapshot::load_inner(&s.db).await?;
   let tasks = s.db.call(|c| crate::tasks::load_rows(c)).await?;
   let mut report =
@@ -110,6 +113,31 @@ pub async fn refs(
           name: host,
           field: "secret".into(),
           relation: "uses_secret".into(),
+          detail: None,
+        });
+      }
+      let secret = report.name.clone();
+      let pubsvc_refs = s
+        .db
+        .call(move |c| {
+          crate::public_services::secret_refs(c, &secret)
+        })
+        .await?;
+      for provider in pubsvc_refs.providers {
+        report.refs.push(RefHit {
+          kind: "public_service".into(),
+          name: provider,
+          field: "config".into(),
+          relation: "uses_secret".into(),
+          detail: None,
+        });
+      }
+      for (provider, svc) in pubsvc_refs.bindings {
+        report.refs.push(RefHit {
+          kind: "public_service_binding".into(),
+          name: format!("{provider}/{svc}"),
+          field: "secrets".into(),
+          relation: "owns_secret".into(),
           detail: None,
         });
       }
@@ -299,6 +327,7 @@ fn parse_target(
     "rt" | "route" => "route",
     "path" => "path",
     "var" => "var",
+    "pubsvc" | "public_service" => "public_service",
     _ => return Err(ApiError::invalid("不支持的引用目标类型")),
   };
   Ok((kind, name))
@@ -333,8 +362,13 @@ fn secret_matches(text: &str, name: &str) -> bool {
   })
 }
 
-pub(crate) fn direct_dependents(
+pub(crate) fn direct_dependents_with_pubsvc(
   world: &crate::world::World,
+  pubsvcs: &std::collections::BTreeMap<
+    String,
+    crate::public_services::PublicServiceRow,
+  >,
+  bindings: &[crate::public_services::PublicServiceBindingRow],
   target: &str,
 ) -> std::collections::BTreeSet<wharf_api_types::plan::Dependent> {
   use wharf_api_types::plan::{Dependent, DependentDisposition};
@@ -406,6 +440,19 @@ pub(crate) fn direct_dependents(
       }
     }
   }
+  for ps in pubsvcs.values() {
+    if ps.service_name() == Some(target) {
+      for b in bindings {
+        if b.provider == ps.name && b.service != target {
+          add(
+            format!("service/{}", b.service),
+            "public_service",
+            format!("pubsvc:{}", ps.name),
+          );
+        }
+      }
+    }
+  }
   out
 }
 
@@ -448,13 +495,42 @@ fn collect_refs(
       });
     };
   if kind == "service" {
-    for dep in direct_dependents(world, name) {
+    for dep in direct_dependents_with_pubsvc(
+      world,
+      &snap.public_services,
+      &snap.public_service_bindings,
+      name,
+    ) {
       if scope.is_none_or(|allowed| {
         dependent_visible(world, allowed, &dep.address)
       }) && let Some((kind, resource)) =
         dep.address.split_once('/')
       {
         add(kind, resource, &dep.field, &dep.kind);
+      }
+    }
+    if scope.is_none() {
+      for ps in snap.public_services.values() {
+        if ps.service_name() == Some(name) {
+          add(
+            "public_service",
+            &ps.name,
+            "source.service",
+            "provides",
+          );
+        }
+      }
+    }
+  }
+  if kind == "public_service" && scope.is_none() {
+    if let Some(ps) = snap.public_services.get(name)
+      && let Some(svc) = ps.service_name()
+    {
+      add("service", svc, "source.service", "provided_by");
+    }
+    for b in &snap.public_service_bindings {
+      if b.provider == name {
+        add("service", &b.service, "pubsvc", "consumes");
       }
     }
   }
@@ -1052,6 +1128,16 @@ fn search_snapshot_with_all(
       }
       if !recipe.note.is_empty() {
         add("recipe", &recipe.name, "note", &recipe.note);
+      }
+    }
+    for ps in snap.public_services.values() {
+      add("public_service", &ps.name, "name", &ps.name);
+      add("public_service", &ps.name, "kind", ps.kind.as_str());
+      if let Some(svc) = ps.service_name() {
+        add("public_service", &ps.name, "service", svc);
+      }
+      if !ps.note.is_empty() {
+        add("public_service", &ps.name, "note", &ps.note);
       }
     }
   }
