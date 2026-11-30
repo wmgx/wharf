@@ -24,12 +24,11 @@ pub(super) fn build_tree(
   let explicit_route = q
     .route
     .as_deref()
-    .map(crate::world::normalize_hostname)
+    .map(crate::world::normalize_route_hostname)
     .transpose()?;
-  let inferred_route = q
-    .target
-    .as_deref()
-    .and_then(|name| crate::world::normalize_hostname(name).ok());
+  let inferred_route = q.target.as_deref().and_then(|name| {
+    crate::world::normalize_route_hostname(name).ok()
+  });
   let mut route = explicit_route.as_deref();
   let mut gateway = q.gateway.as_deref();
   let choices = [server, service, route, gateway]

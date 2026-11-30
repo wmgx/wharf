@@ -214,7 +214,7 @@ fn observe(
     let assessed = memory.health.get(host);
     let target = if world.gateways.contains_key(backup) {
       if memory.pinned.contains_key(host)
-        || route.spec.disabled
+        || route.spec.is_inactive()
         || route.spec.expires_at.is_some_and(|at| at <= db::now_ms())
       {
         memory.streak.remove(host);
@@ -312,7 +312,7 @@ async fn assess(
       let backup = route.spec.backup_gateway.as_deref()?;
       (route.spec.dns != RouteDnsMode::Manual
         && snap.account_for(host).is_some()
-        && !route.spec.disabled
+        && !route.spec.is_inactive()
         && route.spec.expires_at.is_none_or(|at| at > db::now_ms()))
       .then_some((host, &route.spec, primary, backup))
     })
@@ -459,7 +459,7 @@ async fn round(state: &Arc<AppState>) -> Result<(), ApiError> {
         return false;
       }
       let route = &snap.world.routes[*host].spec;
-      if route.disabled
+      if route.is_inactive()
         || route.expires_at.is_some_and(|at| at <= now)
       {
         return false;
@@ -685,7 +685,7 @@ pub(crate) async fn status_api(
   Path(host): Path<String>,
 ) -> ApiResult<RouteFailoverView> {
   auth.require(Perm::Read)?;
-  let host = crate::world::normalize_hostname(&host)?;
+  let host = crate::world::normalize_route_hostname(&host)?;
   let snap = snapshot::load(&state.db).await?;
   crate::token_scope::require_route_by_host(
     &auth,
@@ -703,7 +703,7 @@ pub(crate) async fn manual_api(
   Json(req): Json<RouteFailoverRequest>,
 ) -> ApiResult<RouteFailoverView> {
   auth.require(Perm::Apply)?;
-  let host = crate::world::normalize_hostname(&host)?;
+  let host = crate::world::normalize_route_hostname(&host)?;
   let snap = snapshot::load(&state.db).await?;
   crate::token_scope::require_route_by_host(
     &auth,

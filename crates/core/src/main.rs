@@ -86,6 +86,7 @@ mod http_stats;
 mod hub;
 mod import;
 mod import_api;
+mod ip_acl;
 mod jobs;
 mod join;
 mod key_rotation;
@@ -354,6 +355,7 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!(e.message))?;
   cloudflare_ips::init(&state.db).await;
   tailnet_ips::init(&state.db).await;
+  ip_acl::init(&state.db).await;
   error_hints::init(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;
@@ -365,6 +367,7 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!(e.message))?;
   cloudflare_ips::spawn(state.clone());
   tailnet_ips::spawn(state.clone());
+  ip_acl::spawn(state.clone());
   core_backup::cleanup_staged(&state.data_dir);
   core_export::cleanup_stale(&state.data_dir);
   if !frozen {

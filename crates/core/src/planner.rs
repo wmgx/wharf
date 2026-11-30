@@ -1051,6 +1051,7 @@ pub(crate) async fn make_plan_inner(
   }
   {
     let mut legacy_share_gateways = BTreeSet::new();
+    let mut legacy_inflight_gateways = BTreeSet::new();
     for route in desired.routes.values() {
       if route.spec.uses_share_gate() {
         for gw_name in desired.route_gateways(&route.spec) {
@@ -1064,10 +1065,27 @@ pub(crate) async fn make_plan_inner(
           }
         }
       }
+      if route.spec.max_in_flight.is_some() {
+        for gw_name in desired.route_gateways(&route.spec) {
+          if let Some(gw) = desired.gateways.get(gw_name)
+            && gw.spec.kind == GatewayKind::Caddy
+            && !crate::render::caddy_image_supports_24_2(
+              gw.spec.image.as_deref(),
+            )
+          {
+            legacy_inflight_gateways.insert(gw_name.to_string());
+          }
+        }
+      }
     }
     for gw in legacy_share_gateways {
       warnings.push(format!(
         "入口 {gw} 当前网关镜像版本不支持临时分享的访问密码或次数限制（需要 wharf-caddy:2.11.9-11 或更新版本）"
+      ));
+    }
+    for gw in legacy_inflight_gateways {
+      warnings.push(format!(
+        "入口 {gw} 当前网关镜像版本不支持并发上限保护 max_in_flight（需要 wharf-caddy:2.11.9-12 或更新版本）"
       ));
     }
   }
@@ -1156,6 +1174,7 @@ pub(crate) async fn make_plan_inner(
         wharf_api_types::spec::Change::RemoveService {
           name,
           purge_data: true,
+          ..
         } => Some(name.clone()),
         _ => None,
       })
@@ -4083,10 +4102,19 @@ fn gateway_items(
       && gw.spec.tls == GatewayTls::Auto
     {
       for (host, route) in &desired.routes {
-        if desired
+        if !desired
           .route_gateways(&route.spec)
           .contains(&name.as_str())
-          && route.spec.internal
+        {
+          continue;
+        }
+        if let Some(suffix) = host.strip_prefix("*.") {
+          if snap.account_for(suffix).is_none() {
+            b.warnings.push(format!("泛子域名 {host} 的证书要用 DNS 验证签，但没有厂商账号管理 {suffix}，证书签不出来"));
+          }
+          continue;
+        }
+        if route.spec.internal
           && !host.split_once('.').is_some_and(|(_, zone)| {
             gw.spec.wildcard.iter().any(|z| z == zone)
           })
@@ -4236,7 +4264,7 @@ fn gateway_items(
         && desired.routes.values().any(|route| {
           desired.route_gateways(&route.spec).contains(&name.as_str())
             && (route.spec.has_caddy_route_rules()
-              || route.spec.disabled)
+              || route.spec.is_inactive())
         })
       {
         let warning = format!(

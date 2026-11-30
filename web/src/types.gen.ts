@@ -289,6 +289,55 @@ export interface AlertsView {
 export type AllCookies = "all";
 
 /**
+ * 临时敲门放行（`wharf allow-me`）目标类型。
+ */
+export type AllowLeaseTargetKind = "route" | "layer4";
+
+/**
+ * 一条临时敲门放行租约记录。
+ */
+export interface AllowLeaseView {
+  actor?: string;
+  cidr: string;
+  created_at: number;
+  expired: boolean;
+  expires_at: number;
+  id: string;
+  note?: string;
+  target_key: string;
+  target_kind: AllowLeaseTargetKind;
+}
+
+/**
+ * 临时敲门放行请求（`route` 与 `forward` 二选一）。
+ */
+export interface AllowMeRequest {
+  /**
+   * 四层转发目标，格式 `<网关>:<端口>` 或 `<网关>:udp/<端口>`。
+   */
+  forward?: string | null;
+  /**
+   * 显式指定放行 IP/CIDR；为空时自动取当前请求来源 IP。
+   */
+  ip?: string | null;
+  note: string;
+  route?: string | null;
+  /**
+   * 放行时长（秒），默认 14400（4 小时），范围 60～604800。
+   */
+  ttl_secs?: number | null;
+}
+
+/**
+ * 新增临时敲门放行结果。
+ */
+export interface AllowMeResult {
+  lease: AllowLeaseView;
+  sync_warnings?: string[];
+  synced_gateways: string[];
+}
+
+/**
  * 统一错误格式。`message` 可以直接给用户看，不含 token 和厂商原始响应。
  */
 export interface ApiError {
@@ -660,6 +709,10 @@ export type Change = {
    * 连同数据一起删：`/srv/<服务>` 目录和 compose 声明的命名卷。外部目录不动。
    */
   purge_data?: boolean;
+  /**
+   * 删除服务时，指向该服务的路由去向（不填时若仍有路由引用则报错）。
+   */
+  routes?: RemoveServiceRoutes | null;
 } | {
   /**
    * 只检查这一个镜像（compose 里写的名字）；不填检查服务里的全部镜像。
@@ -1897,6 +1950,61 @@ export interface ImportRecord {
   server: string;
 }
 
+/**
+ * IP 规则同步到在线网关后的回执。
+ */
+export interface IpAclSyncResult {
+  sync_warnings?: string[];
+  synced_gateways: string[];
+}
+
+/**
+ * 新增封禁结果。
+ */
+export interface IpBanCreateResult {
+  ban: IpBanView;
+  sync_warnings?: string[];
+  synced_gateways: string[];
+}
+
+/**
+ * 创建来源 IP/CIDR 封禁请求。
+ */
+export interface IpBanRequest {
+  cidr: string;
+  /**
+   * 允许封禁包含当前调用方 IP 的网段（默认拦截防自锁）。
+   */
+  force: boolean;
+  reason: string;
+  scope_kind: IpBanScopeKind;
+  scope_target: string;
+  /**
+   * 临时封禁时长（秒）；为空表示永久封禁（直到手动解除）。
+   */
+  ttl_secs?: number | null;
+}
+
+/**
+ * 手动封禁来源 IP 的生效范围。
+ */
+export type IpBanScopeKind = "global" | "gateway" | "route";
+
+/**
+ * 一条来源 IP/CIDR 封禁记录。
+ */
+export interface IpBanView {
+  actor?: string;
+  cidr: string;
+  created_at: number;
+  expired: boolean;
+  expires_at?: number | null;
+  id: string;
+  reason?: string;
+  scope_kind: IpBanScopeKind;
+  scope_target?: string;
+}
+
 export interface Issue {
   ack?: AlertAckView | null;
   alert?: AlertTarget | null;
@@ -1968,6 +2076,10 @@ export type Layer = "volume" | "container" | "gateway" | "dns" | "tunnel" | "con
  * 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。
  */
 export interface Layer4Forward {
+  /**
+   * 来源 IP / CIDR 白名单（支持 `@server:<机>` 动态跟随；非空时仅放行匹配来源，其余关闭连接）。
+   */
+  allow_ips?: string[];
   listen: number;
   port?: string | null;
   service?: string | null;
@@ -2740,6 +2852,20 @@ export interface RelayHint {
 }
 
 /**
+ * 删除服务时，指向该服务的路由去向。
+ */
+export type RemoveServiceRoutes = {
+  mode: "delete";
+} | {
+  mode: "redirect";
+  status?: number | null;
+  target: string;
+} | {
+  mode: "offline";
+  page?: string | null;
+};
+
+/**
  * 报告实际覆盖的时间范围。
  */
 export interface ReportCoverage {
@@ -2837,6 +2963,32 @@ export interface RollbackTarget {
   warnings?: string[];
 }
 
+/**
+ * 路由级 CORS 跨域策略。只支持 caddy 网关。
+ */
+export interface RouteCorsSpec {
+  /**
+   * 是否允许携带凭证；不可与 `*` 来源同时开启。
+   */
+  credentials?: boolean;
+  /**
+   * 允许的请求头（默认 Authorization, Content-Type）。
+   */
+  headers?: string[];
+  /**
+   * 预检响应缓存时间（秒，0～86400），默认 600。
+   */
+  max_age?: number | null;
+  /**
+   * 允许的 HTTP 方法（默认 GET, POST, PUT, PATCH, DELETE, OPTIONS）。
+   */
+  methods?: string[];
+  /**
+   * 允许的跨域来源（如 `https://app.example.com` 或 `*`）。
+   */
+  origins?: string[];
+}
+
 export interface RouteDiagnosis {
   /**
    * HTTPS 证书到期时间，连不上或不是 HTTPS 时没有。
@@ -2899,9 +3051,14 @@ export interface RouteHeadersSpec {
   response_set?: Record<string, string>;
 }
 
+/**
+ * 路由流量场景预设。只支持 caddy 网关。
+ */
+export type RouteProfile = "stream" | "long_conn" | "large_upload";
+
 export interface RouteSpec {
   /**
-   * 静态来源 IP / CIDR 白名单（非空时仅放行匹配来源，其余返回 403）。只支持 caddy 网关。
+   * 来源 IP / CIDR 白名单（支持静态 IP/CIDR 与 `@server:<机>` 动态跟随；非空时仅放行匹配来源，其余返回 403）。只支持 caddy 网关。
    */
   allow_ips?: string[];
   /**
@@ -2925,6 +3082,10 @@ export interface RouteSpec {
    */
   block_scanners?: boolean;
   /**
+   * 开启浏览器端静态资源缓存头预设（对 `.js`/`.css`/图片/字体补 `Cache-Control`）。只支持 caddy 网关。
+   */
+  cache_static?: boolean;
+  /**
    * 自定义 Caddy 配置：原样插进网关里这个域名的站点块，例如按路径拦截、加响应头。
    * 网关下发前会用 Caddy 校验，写错了不会生效。只支持 caddy 网关。
    */
@@ -2938,9 +3099,17 @@ export interface RouteSpec {
    */
   cf_origin_only?: boolean;
   /**
+   * 开启实时响应压缩（`encode zstd gzip`；`stream`/`grpc`/`grpcs` 自动跳过）。只支持 caddy 网关。
+   */
+  compress?: boolean;
+  /**
    * 仅向组网内来源开放控制面页面。
    */
   core_mesh_only?: boolean;
+  /**
+   * 路由级 CORS 跨域策略。只支持 caddy 网关。
+   */
+  cors?: RouteCorsSpec | null;
   /**
    * 访问根路径 `/` 时自动 302 跳转到的默认入口路径，例如 `/ui/`。只支持 caddy 网关。
    */
@@ -3000,9 +3169,29 @@ export interface RouteSpec {
    */
   link?: LinkMode;
   /**
+   * 公网隐藏上游 5xx 原始错误详情（替换为干净错误页，内网/组网来源保留原始响应）。只支持 caddy 网关。
+   */
+  mask_5xx?: boolean;
+  /**
+   * 请求体大小上限（MB，1～102400；不填时 `large_upload` 预设默认 2048 MB）。只支持 caddy 网关。
+   */
+  max_body_mb?: number | null;
+  /**
+   * 单路由最大并发在途请求数保护（超限短暂排队后返回 503）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-12+`）。
+   */
+  max_in_flight?: number | null;
+  /**
    * 禁止搜索引擎收录（返回 `X-Robots-Tag: noindex, nofollow`）。只支持 caddy 网关。
    */
   noindex?: boolean;
+  /**
+   * 服务已下线：不绑定服务或上游，保留路由与 DNS，返回 410 已下线页。
+   */
+  offline?: boolean;
+  /**
+   * 自定义 410 已下线页 HTML（仅配合 `offline` 使用）。只支持 caddy 网关。
+   */
+  offline_page?: string | null;
   /**
    * 子路径跳转规则。只支持 caddy 网关。
    */
@@ -3015,6 +3204,10 @@ export interface RouteSpec {
    * 目标端口名。服务只有一个端口时可以不填；边缘应用不填。
    */
   port?: string | null;
+  /**
+   * 流量场景预设（`stream` 流式、`long_conn` 长连接、`large_upload` 大文件上传）。只支持 caddy 网关。
+   */
+  profile?: RouteProfile | null;
   /**
    * 限速：同一个来源 IP 每分钟最多这么多次请求，超过的返回 429。只支持 caddy 网关。
    */
@@ -3056,6 +3249,30 @@ export interface RouteSpec {
    * 不归 Wharf 管的上游，写网关所在机器能访问到的 `主机:端口`，例如 `127.0.0.1:7700`。
    */
   upstream?: string | null;
+  /**
+   * 外部上游备用地址列表（配合 `upstream` 使用，按顺序主备切换）。只支持 caddy 网关。
+   */
+  upstream_backups?: string[];
+  /**
+   * 显式上游协议（`http`/`https`/`h2c`/`grpc`/`grpcs`）。只支持 caddy 网关。
+   */
+  upstream_protocol?: UpstreamProtocol | null;
+  /**
+   * 上游失败重试与非幂等防重放策略。只支持 caddy 网关。
+   */
+  upstream_retry?: UpstreamRetrySpec | null;
+  /**
+   * 上游读写与响应头超时（秒，1～3600；覆写预设默认超时）。只支持 caddy 网关。
+   */
+  upstream_timeout_secs?: number | null;
+  /**
+   * 上游为自签 HTTPS/gRPCS 时忽略证书校验。仅配合 `https`/`grpcs` 使用，只支持 caddy 网关。
+   */
+  upstream_tls_insecure?: boolean;
+  /**
+   * `/.well-known/<键>` 静态验证文件内容（键为相对路径，如 `atproto-did`）。只支持 caddy 网关。
+   */
+  well_known?: Record<string, string>;
 }
 
 export interface RouteView {
@@ -4175,6 +4392,33 @@ export interface UpdatesView {
 }
 
 export type Upstream = "docker_hub" | "git_hub" | "cloudflare";
+
+/**
+ * 路由上游传输协议。只支持 caddy 网关。
+ */
+export type UpstreamProtocol = "http" | "https" | "h2c" | "grpc" | "grpcs";
+
+/**
+ * 路由上游重试与防重放策略。只支持 caddy 网关。
+ */
+export interface UpstreamRetrySpec {
+  /**
+   * 重试总时长（秒）；0 表示关闭重试，默认 8（0～60）。
+   */
+  duration_secs?: number | null;
+  /**
+   * 重试间隔（毫秒），默认 250（50～5000）。
+   */
+  interval_ms?: number | null;
+  /**
+   * 是否允许重试非幂等方法（POST/PATCH/DELETE）；默认 false（仅重试 GET/HEAD/OPTIONS）。
+   */
+  non_idempotent?: boolean;
+  /**
+   * 单次请求最多重试次数（0～10）。
+   */
+  retries?: number | null;
+}
 
 export type UsageKind = "service" | "gateway" | "agent";
 

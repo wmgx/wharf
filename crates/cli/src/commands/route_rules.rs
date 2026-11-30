@@ -5,7 +5,6 @@ use serde_json::json;
 use wharf_api_types::{
   ApiError, normalize_host,
   spec::{PathRedirect, RouteSpec},
-  trusted_proxies::parse_cidr,
 };
 
 use super::{
@@ -28,13 +27,13 @@ pub struct RouteGuardArgs {
   /// 关闭拦截。
   #[arg(long)]
   no_block: bool,
-  /// 追加允许访问的来源 IP 或 CIDR，可多次使用。
-  #[arg(long, value_name = "IP|CIDR")]
+  /// 追加允许访问的来源 IP、CIDR 或 `@server:<机>`，可多次使用。
+  #[arg(long, value_name = "IP|CIDR|@server:NAME")]
   add_allow_ip: Vec<String>,
-  /// 移除允许访问的来源 IP 或 CIDR，可多次使用。
+  /// 移除允许访问的来源 IP、CIDR 或 `@server:<机>`，可多次使用。
   #[arg(
     long,
-    value_name = "IP|CIDR",
+    value_name = "IP|CIDR|@server:NAME",
     conflicts_with = "clear_allow_ips"
   )]
   rm_allow_ip: Vec<String>,
@@ -273,7 +272,10 @@ pub struct RouteErrorPageArgs {
   apply: ApplyFlags,
 }
 
-async fn find_route(c: &Client, name: &str) -> CliResult<RouteSpec> {
+pub(super) async fn find_route(
+  c: &Client,
+  name: &str,
+) -> CliResult<RouteSpec> {
   let host = normalize_host(name);
   c.get::<Vec<RouteView>>("/api/routes")
     .await?
@@ -345,18 +347,18 @@ fn apply_guard_edits(
     spec.allow_ips.clear();
   }
   for raw in &args.rm_allow_ip {
-    let cidr = parse_cidr(raw)?.to_string();
+    let entry = super::route_advanced::parse_allow_ip_arg(raw)?;
     remove_named(
       &mut spec.allow_ips,
-      &cidr,
+      &entry,
       "允许来源 IP",
       String::as_str,
     )?;
   }
   for raw in &args.add_allow_ip {
-    let cidr = parse_cidr(raw)?.to_string();
-    if !spec.allow_ips.contains(&cidr) {
-      spec.allow_ips.push(cidr);
+    let entry = super::route_advanced::parse_allow_ip_arg(raw)?;
+    if !spec.allow_ips.contains(&entry) {
+      spec.allow_ips.push(entry);
     }
   }
   if args.clear_internal_paths {
@@ -573,7 +575,7 @@ fn apply_header_side(
   Ok(())
 }
 
-fn read_text_or_stdin(path: &str) -> CliResult<String> {
+pub(super) fn read_text_or_stdin(path: &str) -> CliResult<String> {
   (if path == "-" {
     std::io::read_to_string(std::io::stdin())
   } else {

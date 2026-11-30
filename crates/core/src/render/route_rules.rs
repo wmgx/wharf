@@ -2,9 +2,66 @@
 
 use std::{collections::BTreeSet, fmt::Write};
 
-use wharf_api_types::spec::{GatewaySpec, GatewayTls};
+use wharf_api_types::spec::{
+  GatewaySpec, GatewayTls, RouteProfile, UpstreamProtocol,
+};
 
 use super::{ERROR_PAGE_END, Site, SitePath, hash};
+
+const WELL_KNOWN_END: &str = "WHARF_WELL_KNOWN";
+const DEFAULT_LARGE_UPLOAD_MB: u32 = 2048;
+
+/// 内置的服务已下线页（410）。
+const DEFAULT_OFFLINE_PAGE: &str = concat!(
+  "<!doctype html>\n",
+  "<html lang=\"zh-CN\">\n",
+  "<head>\n",
+  "  <meta charset=\"utf-8\">\n",
+  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+  "  <title>服务已下线</title>\n",
+  "  <style>\n",
+  "    :root{color-scheme:light dark}\n",
+  "    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f7f8;color:#202124;font-family:system-ui,sans-serif}\n",
+  "    main{padding:24px;text-align:center}\n",
+  "    h1{font-size:clamp(22px,5vw,32px);font-weight:600}\n",
+  "    p{font-size:14px;color:#686b70}\n",
+  "    @media(prefers-color-scheme:dark){body{background:#18191b;color:#e8eaed}p{color:#a5a8af}}\n",
+  "  </style>\n",
+  "</head>\n",
+  "<body>\n",
+  "  <main>\n",
+  "    <h1>服务已下线</h1>\n",
+  "    <p>该域名对应的服务已停止提供</p>\n",
+  "  </main>\n",
+  "</body>\n",
+  "</html>\n",
+);
+
+/// 公网隐藏后端 5xx 堆栈时的默认错误页。
+const DEFAULT_MASK_5XX_PAGE: &str = concat!(
+  "<!doctype html>\n",
+  "<html lang=\"zh-CN\">\n",
+  "<head>\n",
+  "  <meta charset=\"utf-8\">\n",
+  "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+  "  <title>服务暂时不可用</title>\n",
+  "  <style>\n",
+  "    :root{color-scheme:light dark}\n",
+  "    body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f7f8;color:#202124;font-family:system-ui,sans-serif}\n",
+  "    main{padding:24px;text-align:center}\n",
+  "    h1{font-size:clamp(22px,5vw,32px);font-weight:600}\n",
+  "    p{font-size:14px;color:#686b70}\n",
+  "    @media(prefers-color-scheme:dark){body{background:#18191b;color:#e8eaed}p{color:#a5a8af}}\n",
+  "  </style>\n",
+  "</head>\n",
+  "<body>\n",
+  "  <main>\n",
+  "    <h1>服务暂时不可用</h1>\n",
+  "    <p>服务器处理请求时出现内部错误，请稍后再试</p>\n",
+  "  </main>\n",
+  "</body>\n",
+  "</html>\n",
+);
 
 /// 内置的域名临时停用页（503）。
 const DEFAULT_DISABLED_PAGE: &str = concat!(
@@ -34,13 +91,17 @@ const DEFAULT_DISABLED_PAGE: &str = concat!(
 
 pub(super) fn needs_respond_order(site: &Site) -> bool {
   !site.disabled
+    && !site.offline
     && site.redirect.is_none()
     && (site.block_scanners
       || !site.deny_paths.is_empty()
+      || site.allow_ips_configured
       || !site.allow_ips.is_empty()
       || (!site.internal && !site.internal_paths.is_empty())
       || !site.allow_methods.is_empty()
-      || !site.allow_referers.is_empty())
+      || !site.allow_referers.is_empty()
+      || !site.well_known.is_empty()
+      || site.cors.is_some())
 }
 
 pub(super) fn err404_snippet_name(hostname: &str) -> String {
@@ -66,10 +127,44 @@ pub(super) fn render_global_snippets(
     }
     writeln!(out, "\t{ERROR_PAGE_END} 503\n}}").unwrap();
   }
+  if sites.iter().any(|s| s.offline && s.offline_page.is_none()) {
+    out.push_str(
+      "\n(wharf_offline) {\n\theader Cache-Control \"no-store\"\n\theader Content-Type \"text/html; charset=utf-8\"\n\trespond <<",
+    );
+    out.push_str(ERROR_PAGE_END);
+    out.push('\n');
+    for line in DEFAULT_OFFLINE_PAGE.lines() {
+      if !line.is_empty() {
+        out.push('\t');
+        out.push_str(line);
+      }
+      out.push('\n');
+    }
+    writeln!(out, "\t{ERROR_PAGE_END} 410\n}}").unwrap();
+  }
+  if sites.iter().any(|s| {
+    !s.disabled && !s.offline && s.redirect.is_none() && s.mask_5xx
+  }) {
+    out.push_str(
+      "\n(wharf_mask_5xx) {\n\theader Cache-Control \"no-store\"\n\theader Content-Type \"text/html; charset=utf-8\"\n\trespond <<",
+    );
+    out.push_str(ERROR_PAGE_END);
+    out.push('\n');
+    for line in DEFAULT_MASK_5XX_PAGE.lines() {
+      if !line.is_empty() {
+        out.push('\t');
+        out.push_str(line);
+      }
+      out.push('\n');
+    }
+    writeln!(out, "\t{ERROR_PAGE_END} {{rp.status_code}}\n}}")
+      .unwrap();
+  }
   let mut err404_sites: Vec<&Site> = sites
     .iter()
     .filter(|s| {
       !s.disabled
+        && !s.offline
         && s.redirect.is_none()
         && s.error_page_404.is_some()
     })
@@ -94,6 +189,50 @@ pub(super) fn render_global_snippets(
     }
     writeln!(out, "\t{ERROR_PAGE_END} 404\n}}").unwrap();
   }
+}
+
+pub(super) fn render_site_offline_page(
+  out: &mut String,
+  page: Option<&str>,
+) {
+  let Some(page) = page else {
+    out.push_str("\timport wharf_offline\n");
+    return;
+  };
+  writeln!(
+    out,
+    "\theader Cache-Control \"no-store\"\n\theader Content-Type \"text/html; charset=utf-8\"\n\trespond <<{ERROR_PAGE_END}"
+  )
+  .unwrap();
+  for line in page.lines() {
+    if !line.is_empty() {
+      out.push('\t');
+      out.push_str(line);
+    }
+    out.push('\n');
+  }
+  writeln!(out, "\t{ERROR_PAGE_END} 410").unwrap();
+}
+
+pub(super) fn render_bans(
+  out: &mut String,
+  site: &Site,
+  trusted_proxies: &[String],
+) {
+  if site.banned_ips.is_empty() {
+    return;
+  }
+  let ip_matcher = if trusted_proxies.is_empty() {
+    "remote_ip"
+  } else {
+    "client_ip"
+  };
+  writeln!(
+    out,
+    "\t@wharf_ban {ip_matcher} {}\n\tabort @wharf_ban",
+    site.banned_ips.join(" ")
+  )
+  .unwrap();
 }
 
 pub(super) fn render_site_error_page(
@@ -193,7 +332,9 @@ pub(super) fn render_access_controls(
   } else {
     "client_ip"
   };
-  if !site.allow_ips.is_empty() {
+  if site.allow_ips_configured && site.allow_ips.is_empty() {
+    out.push_str("\trespond 403\n");
+  } else if !site.allow_ips.is_empty() {
     writeln!(
       out,
       "\t@wharf_allow_ips not {ip_matcher} {}\n\trespond @wharf_allow_ips 403",
@@ -313,12 +454,210 @@ fn uses_handle_paths(site: &Site) -> bool {
       .any(|p| p.strip_prefix || p.rewrite.is_some())
 }
 
+pub(super) fn render_well_known(out: &mut String, site: &Site) {
+  for (idx, (rel, body)) in site.well_known.iter().enumerate() {
+    let trimmed = body.trim();
+    let content_type = if (trimmed.starts_with('{')
+      || trimmed.starts_with('['))
+      && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+      "application/json; charset=utf-8"
+    } else {
+      "text/plain; charset=utf-8"
+    };
+    writeln!(
+      out,
+      "\t@wharf_wk_{idx} {{\n\t\tmethod GET HEAD\n\t\tpath /.well-known/{rel}\n\t}}\n\theader @wharf_wk_{idx} Content-Type \"{content_type}\"\n\trespond @wharf_wk_{idx} <<{WELL_KNOWN_END}"
+    )
+    .unwrap();
+    for line in body.lines() {
+      if !line.is_empty() {
+        out.push('\t');
+        out.push_str(line);
+      }
+      out.push('\n');
+    }
+    writeln!(out, "\t{WELL_KNOWN_END} 200").unwrap();
+  }
+}
+
+pub(super) fn render_cors(out: &mut String, site: &Site) {
+  let Some(cors) = &site.cors else {
+    return;
+  };
+  let methods = if cors.methods.is_empty() {
+    "GET, POST, PUT, PATCH, DELETE, OPTIONS".to_string()
+  } else {
+    cors.methods.join(", ")
+  };
+  let headers = if cors.headers.is_empty() {
+    "Authorization, Content-Type".to_string()
+  } else {
+    cors.headers.join(", ")
+  };
+  let max_age = cors.max_age.unwrap_or(600);
+  if cors.origins.iter().any(|o| o == "*") {
+    writeln!(
+      out,
+      "\t@wharf_cors_preflight {{\n\t\tmethod OPTIONS\n\t\theader Origin *\n\t\theader Access-Control-Request-Method *\n\t}}\n\theader {{\n\t\tAccess-Control-Allow-Origin \"*\"\n\t\tAccess-Control-Allow-Methods \"{methods}\"\n\t\tAccess-Control-Allow-Headers \"{headers}\"\n\t}}\n\theader @wharf_cors_preflight Access-Control-Max-Age \"{max_age}\"\n\trespond @wharf_cors_preflight 204"
+    )
+    .unwrap();
+    return;
+  }
+  let escaped: Vec<String> =
+    cors.origins.iter().map(|o| o.replace('.', "\\.")).collect();
+  let regex = format!("^(?:{})$", escaped.join("|"));
+  writeln!(
+    out,
+    "\t@wharf_cors_origin header_regexp Origin `{regex}`\n\t@wharf_cors_preflight {{\n\t\tmethod OPTIONS\n\t\theader_regexp Origin `{regex}`\n\t\theader Access-Control-Request-Method *\n\t}}"
+  )
+  .unwrap();
+  out.push_str("\theader @wharf_cors_origin {\n");
+  out.push_str(
+    "\t\tAccess-Control-Allow-Origin \"{http.request.header.Origin}\"\n",
+  );
+  writeln!(out, "\t\tAccess-Control-Allow-Methods \"{methods}\"")
+    .unwrap();
+  writeln!(out, "\t\tAccess-Control-Allow-Headers \"{headers}\"")
+    .unwrap();
+  if cors.credentials {
+    out.push_str("\t\tAccess-Control-Allow-Credentials \"true\"\n");
+  }
+  out.push_str("\t\t+Vary \"Origin\"\n\t}\n");
+  writeln!(
+    out,
+    "\theader @wharf_cors_preflight Access-Control-Max-Age \"{max_age}\"\n\trespond @wharf_cors_preflight 204"
+  )
+  .unwrap();
+}
+
+pub(super) fn render_traffic_controls(out: &mut String, site: &Site) {
+  let max_body_mb = site.max_body_mb.or_else(|| {
+    (site.profile == Some(RouteProfile::LargeUpload))
+      .then_some(DEFAULT_LARGE_UPLOAD_MB)
+  });
+  if let Some(mb) = max_body_mb {
+    writeln!(out, "\trequest_body {{\n\t\tmax_size {mb}MB\n\t}}")
+      .unwrap();
+  }
+  let skip_compress = site.profile == Some(RouteProfile::Stream)
+    || matches!(
+      site.upstream_protocol,
+      Some(UpstreamProtocol::Grpc | UpstreamProtocol::Grpcs)
+    );
+  if site.compress && !skip_compress {
+    out.push_str("\tencode zstd gzip\n");
+  }
+  if site.cache_static {
+    out.push_str(
+      "\t@wharf_static {\n\t\tmethod GET HEAD\n\t\tpath *.js *.css *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.ico *.woff *.woff2 *.ttf *.eot *.otf\n\t}\n\theader @wharf_static ?Cache-Control \"public, max-age=604800\"\n",
+    );
+  }
+  if let Some(max) = site.max_in_flight {
+    writeln!(out, "\twharf_inflight {max} 2s").unwrap();
+  }
+}
+
 fn render_reverse_proxy_body(
   out: &mut String,
   site: &Site,
   indent: &str,
+  trusted_proxies: &[String],
+  primary: bool,
 ) {
-  writeln!(out, "{indent}import wharf_upstream").unwrap();
+  if let Some(retry) = &site.upstream_retry {
+    if retry.duration_secs != Some(0) {
+      let dur = retry.duration_secs.unwrap_or(8);
+      let interval = retry.interval_ms.unwrap_or(250);
+      writeln!(out, "{indent}lb_try_duration {dur}s").unwrap();
+      writeln!(out, "{indent}lb_try_interval {interval}ms").unwrap();
+      if let Some(r) = retry.retries.filter(|n| *n > 0) {
+        writeln!(out, "{indent}lb_retries {r}").unwrap();
+      }
+      if retry.non_idempotent {
+        writeln!(
+          out,
+          "{indent}lb_retry_match method GET HEAD OPTIONS PUT DELETE POST PATCH"
+        )
+        .unwrap();
+      } else {
+        writeln!(
+          out,
+          "{indent}lb_retry_match method GET HEAD OPTIONS"
+        )
+        .unwrap();
+      }
+    }
+  } else {
+    writeln!(out, "{indent}import wharf_upstream").unwrap();
+    if primary && !site.upstream_backups.is_empty() {
+      writeln!(out, "{indent}lb_retry_match method GET HEAD OPTIONS")
+        .unwrap();
+    }
+  }
+  if primary && !site.upstream_backups.is_empty() {
+    writeln!(out, "{indent}lb_policy first").unwrap();
+    writeln!(out, "{indent}fail_duration 30s").unwrap();
+    writeln!(out, "{indent}max_fails 2").unwrap();
+    writeln!(out, "{indent}unhealthy_status 502 503 504").unwrap();
+  }
+  if matches!(
+    site.profile,
+    Some(RouteProfile::Stream | RouteProfile::LongConn)
+  ) || matches!(
+    site.upstream_protocol,
+    Some(UpstreamProtocol::Grpc | UpstreamProtocol::Grpcs)
+  ) {
+    writeln!(out, "{indent}flush_interval -1").unwrap();
+  }
+  let mut transport = Vec::new();
+  if primary {
+    match site.upstream_protocol {
+      Some(UpstreamProtocol::Https) => {
+        transport.push("tls".to_string());
+        if site.upstream_tls_insecure {
+          transport.push("tls_insecure_skip_verify".to_string());
+        }
+      }
+      Some(UpstreamProtocol::H2c | UpstreamProtocol::Grpc) => {
+        transport.push("versions h2c 2".to_string());
+      }
+      Some(UpstreamProtocol::Grpcs) => {
+        transport.push("versions 2".to_string());
+        transport.push("tls".to_string());
+        if site.upstream_tls_insecure {
+          transport.push("tls_insecure_skip_verify".to_string());
+        }
+      }
+      None | Some(UpstreamProtocol::Http) => {}
+    }
+  }
+  if let Some(secs) = site.upstream_timeout_secs {
+    transport.push(format!("response_header_timeout {secs}s"));
+    transport.push(format!("read_timeout {secs}s"));
+    transport.push(format!("write_timeout {secs}s"));
+  } else {
+    match site.profile {
+      Some(RouteProfile::Stream) => {
+        transport.push("response_header_timeout 600s".to_string());
+        transport.push("read_timeout 600s".to_string());
+        transport.push("write_timeout 600s".to_string());
+      }
+      Some(RouteProfile::LongConn | RouteProfile::LargeUpload) => {
+        transport.push("response_header_timeout 600s".to_string());
+        transport.push("read_timeout 1800s".to_string());
+        transport.push("write_timeout 1800s".to_string());
+      }
+      None => {}
+    }
+  }
+  if !transport.is_empty() {
+    writeln!(out, "{indent}transport http {{").unwrap();
+    for line in transport {
+      writeln!(out, "{indent}\t{line}").unwrap();
+    }
+    writeln!(out, "{indent}}}").unwrap();
+  }
   for (name, value) in &site.headers.request_set {
     writeln!(out, "{indent}header_up {name} {}", caddy_quote(value))
       .unwrap();
@@ -334,11 +673,29 @@ fn render_reverse_proxy_body(
     )
     .unwrap();
   }
+  if site.mask_5xx {
+    let ip_matcher = if trusted_proxies.is_empty() {
+      "remote_ip"
+    } else {
+      "client_ip"
+    };
+    let ranges = if site.internal_ranges.is_empty() {
+      "127.0.0.0/8 ::1/128".to_string()
+    } else {
+      site.internal_ranges.join(" ")
+    };
+    writeln!(
+      out,
+      "{indent}@wharf_5xx status 5xx\n{indent}handle_response @wharf_5xx {{\n{indent}\t@wharf_mask_internal {ip_matcher} {ranges}\n{indent}\thandle @wharf_mask_internal {{\n{indent}\t\tcopy_response\n{indent}\t}}\n{indent}\thandle {{\n{indent}\t\timport wharf_mask_5xx\n{indent}\t}}\n{indent}}}"
+    )
+    .unwrap();
+  }
 }
 
 pub(super) fn render_paths_and_upstreams(
   out: &mut String,
   site: &Site,
+  trusted_proxies: &[String],
 ) {
   if let Some(target) = &site.default_path {
     writeln!(out, "\thandle / {{\n\t\tredir * {target} 302\n\t}}")
@@ -380,7 +737,13 @@ pub(super) fn render_paths_and_upstreams(
           p.path, p.upstream
         )
         .unwrap();
-        render_reverse_proxy_body(out, site, "\t\t\t");
+        render_reverse_proxy_body(
+          out,
+          site,
+          "\t\t\t",
+          trusted_proxies,
+          false,
+        );
         out.push_str("\t\t}\n\t}\n");
       } else if let Some(rewrite) = &p.rewrite {
         writeln!(out, "\thandle {} {{", p.path).unwrap();
@@ -396,7 +759,13 @@ pub(super) fn render_paths_and_upstreams(
           writeln!(out, "\t\trewrite * {rewrite}").unwrap();
         }
         writeln!(out, "\t\treverse_proxy {} {{", p.upstream).unwrap();
-        render_reverse_proxy_body(out, site, "\t\t\t");
+        render_reverse_proxy_body(
+          out,
+          site,
+          "\t\t\t",
+          trusted_proxies,
+          false,
+        );
         out.push_str("\t\t}\n\t}\n");
       } else {
         writeln!(
@@ -405,7 +774,13 @@ pub(super) fn render_paths_and_upstreams(
           p.path, p.upstream
         )
         .unwrap();
-        render_reverse_proxy_body(out, site, "\t\t\t");
+        render_reverse_proxy_body(
+          out,
+          site,
+          "\t\t\t",
+          trusted_proxies,
+          false,
+        );
         out.push_str("\t\t}\n\t}\n");
       }
     }
@@ -414,15 +789,30 @@ pub(super) fn render_paths_and_upstreams(
     for p in &site.paths {
       writeln!(out, "\treverse_proxy {} {} {{", p.path, p.upstream)
         .unwrap();
-      render_reverse_proxy_body(out, site, "\t\t");
+      render_reverse_proxy_body(
+        out,
+        site,
+        "\t\t",
+        trusted_proxies,
+        false,
+      );
       out.push_str("\t}\n");
     }
   }
-  writeln!(out, "\treverse_proxy {} {{", site.upstream).unwrap();
-  render_reverse_proxy_body(out, site, "\t\t");
+  let upstreams = if site.upstream_backups.is_empty() {
+    site.upstream.clone()
+  } else {
+    format!("{} {}", site.upstream, site.upstream_backups.join(" "))
+  };
+  writeln!(out, "\treverse_proxy {upstreams} {{").unwrap();
+  render_reverse_proxy_body(out, site, "\t\t", trusted_proxies, true);
   out.push_str("\t}\n}\n");
 }
 
 #[cfg(test)]
 #[path = "route_rules_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "route_advanced_tests.rs"]
+mod advanced_tests;

@@ -693,6 +693,20 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/routes", get(list_routes))
     .route("/api/shares", get(crate::share::list))
     .route(
+      "/api/ip-acl/bans",
+      get(crate::ip_acl::list_bans).post(crate::ip_acl::create_ban),
+    )
+    .route(
+      "/api/ip-acl/bans/{id}",
+      axum::routing::delete(crate::ip_acl::remove_ban),
+    )
+    .route("/api/ip-acl/leases", get(crate::ip_acl::list_leases))
+    .route(
+      "/api/ip-acl/leases/{id}",
+      axum::routing::delete(crate::ip_acl::remove_lease),
+    )
+    .route("/api/ip-acl/allow-me", post(crate::ip_acl::allow_me))
+    .route(
       "/api/routes/{host}/access-logs",
       get(crate::access_logs::route),
     )
@@ -2538,7 +2552,7 @@ fn matches_route(q: &RouteListQuery, v: &RouteView) -> bool {
     && (!q.disabled || v.spec.disabled)
     && (!q.unprotected
       || (!v.spec.internal
-        && !v.spec.disabled
+        && !v.spec.is_inactive()
         && !v.spec.auth
         && v.spec.share_pin_hash.is_none()
         && v.spec.sso.as_ref().is_none_or(|s| s.public)))
@@ -3286,7 +3300,7 @@ async fn make_plan(
     visible_routes.extend(submitted_routes.filter_map(|spec| {
       crate::token_scope::route_spec_in_scope(services, spec)
         .then(|| {
-          crate::world::normalize_hostname(&spec.hostname).ok()
+          crate::world::normalize_route_hostname(&spec.hostname).ok()
         })
         .flatten()
     }));

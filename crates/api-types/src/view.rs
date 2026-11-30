@@ -3436,3 +3436,143 @@ pub struct DiskView {
   #[serde(default)]
   pub ghost_bytes: u64,
 }
+
+/// 手动封禁来源 IP 的生效范围。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IpBanScopeKind {
+  Global,
+  Gateway,
+  Route,
+}
+
+/// 一条来源 IP/CIDR 封禁记录。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct IpBanView {
+  pub id: String,
+  pub cidr: String,
+  pub scope_kind: IpBanScopeKind,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub scope_target: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub reason: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub actor: String,
+  pub created_at: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<i64>,
+  pub expired: bool,
+}
+
+/// 创建来源 IP/CIDR 封禁请求。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct IpBanRequest {
+  pub cidr: String,
+  #[serde(default = "default_ban_scope")]
+  pub scope_kind: IpBanScopeKind,
+  #[serde(default)]
+  pub scope_target: String,
+  /// 临时封禁时长（秒）；为空表示永久封禁（直到手动解除）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+  #[serde(default)]
+  pub reason: String,
+  /// 允许封禁包含当前调用方 IP 的网段（默认拦截防自锁）。
+  #[serde(default)]
+  pub force: bool,
+}
+
+fn default_ban_scope() -> IpBanScopeKind {
+  IpBanScopeKind::Global
+}
+
+/// 临时敲门放行（`wharf allow-me`）目标类型。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowLeaseTargetKind {
+  Route,
+  Layer4,
+}
+
+/// 一条临时敲门放行租约记录。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AllowLeaseView {
+  pub id: String,
+  pub cidr: String,
+  pub target_kind: AllowLeaseTargetKind,
+  pub target_key: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub actor: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub note: String,
+  pub created_at: i64,
+  pub expires_at: i64,
+  pub expired: bool,
+}
+
+/// 临时敲门放行请求（`route` 与 `forward` 二选一）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AllowMeRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub route: Option<String>,
+  /// 四层转发目标，格式 `<网关>:<端口>` 或 `<网关>:udp/<端口>`。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub forward: Option<String>,
+  /// 放行时长（秒），默认 14400（4 小时），范围 60～604800。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+  /// 显式指定放行 IP/CIDR；为空时自动取当前请求来源 IP。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ip: Option<String>,
+  #[serde(default)]
+  pub note: String,
+}
+
+/// IP 规则同步到在线网关后的回执。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct IpAclSyncResult {
+  #[serde(default)]
+  pub synced_gateways: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub sync_warnings: Vec<String>,
+}
+
+/// 新增封禁结果。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct IpBanCreateResult {
+  pub ban: IpBanView,
+  #[serde(default)]
+  pub synced_gateways: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub sync_warnings: Vec<String>,
+}
+
+/// 新增临时敲门放行结果。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AllowMeResult {
+  pub lease: AllowLeaseView,
+  #[serde(default)]
+  pub synced_gateways: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub sync_warnings: Vec<String>,
+}

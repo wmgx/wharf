@@ -370,6 +370,15 @@ pub enum Command {
     #[command(flatten)]
     create: Box<share::ShareCreateArgs>,
   },
+  /// 临时敲门放行：无参数列出全部临时放行；指定 `--route` 或 `--forward` 将当前公网 IP 临时加入白名单。
+  /// 例：`wharf allow-me --route admin.example.com --ttl 4h`、`wharf allow-me --forward edge:5432 --ttl 2h`。
+  #[command(args_conflicts_with_subcommands = true)]
+  AllowMe {
+    #[command(subcommand)]
+    cmd: Option<commands::ip_acl::AllowMeCmd>,
+    #[command(flatten)]
+    create: Box<commands::ip_acl::AllowMeArgs>,
+  },
   /// 在宿主机执行一次非交互 shell 命令。
   Exec {
     server: String,
@@ -1775,6 +1784,15 @@ pub enum ServiceCmd {
     /// 连同数据一起删：/srv/<服务> 目录和 compose 声明的命名卷，不能恢复。外部目录不动。
     #[arg(long)]
     purge_data: bool,
+    /// 指向该服务的路由去向：`delete`（连带删）、`offline`（挂 410 已下线页）或 `redirect=https://...`（改跳转）。
+    #[arg(long, value_name = "delete|offline|redirect=URL")]
+    routes: Option<String>,
+    /// 配合 `--routes redirect=...` 使用的跳转状态码（301/302/307/308）。
+    #[arg(long, requires = "routes")]
+    redirect_status: Option<u16>,
+    /// 配合 `--routes offline` 使用的自定义 410 已下线页 HTML 文件；`-` 从标准输入读。
+    #[arg(long, requires = "routes")]
+    offline_page: Option<String>,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -2054,6 +2072,12 @@ pub enum GatewayCmd {
     port: Option<String>,
     #[arg(long, requires = "listen")]
     upstream: Option<String>,
+    /// 允许访问的来源 IP/CIDR 或 `@server:<机>`（可多次使用；替换该转发的白名单）。
+    #[arg(long, requires = "listen", value_name = "IP|CIDR|@server:NAME", conflicts_with_all = ["rm", "clear_allow_ips"])]
+    allow_ip: Vec<String>,
+    /// 清空该四层转发的来源 IP 白名单。
+    #[arg(long, requires = "listen", conflicts_with = "rm")]
+    clear_allow_ips: bool,
     #[arg(long, requires = "listen", visible_alias = "off", conflicts_with_all = ["service", "upstream", "port"])]
     rm: bool,
     #[command(flatten)]
@@ -2258,6 +2282,17 @@ pub enum RouteCmd {
   Headers(commands::route_rules::RouteHeadersArgs),
   /// 按域名自定义 502/503/504 和 404 错误页；不给参数时查看当前配置。
   ErrorPage(commands::route_rules::RouteErrorPageArgs),
+  /// 上游传输协议、自签 HTTPS、外部主备上游、重试防重放、超时与最大并发保护；不给参数时查看当前配置。
+  Upstream(Box<commands::route_advanced::RouteUpstreamArgs>),
+  /// 流量体验开关：场景预设（流式/长连接/大文件）、请求体上限、压缩、静态缓存、5xx 脱敏与 410 已下线页；不给参数时查看当前配置。
+  Traffic(Box<commands::route_advanced::RouteTrafficArgs>),
+  /// 路由级 CORS 跨域策略；不给参数时查看当前配置。
+  Cors(Box<commands::route_advanced::RouteCorsArgs>),
+  /// 路由级 `/.well-known/` 静态验证文件；不给参数时查看当前配置。
+  WellKnown(Box<commands::route_advanced::RouteWellKnownArgs>),
+  /// 手动封禁/解封来源 IP 或 CIDR（立即热重载在线 Caddy 网关）。
+  #[command(subcommand)]
+  Ban(commands::ip_acl::RouteBanCmd),
   /// 临时停用域名：返回 503 停用页，保留配置、证书和 DNS。
   Disable {
     hostname: String,
@@ -2837,6 +2872,9 @@ fn quiet_supported(
         | ["gate", "pass", "list"]
         | ["share"]
         | ["share", "list"]
+        | ["allow-me"]
+        | ["allow-me", "list"]
+        | ["route", "ban", "list"]
         | [
           "server"
             | "service"
@@ -3015,6 +3053,11 @@ fn limits_autoupdate_serverset_watchunit_readonly() {
     &["server", "set", "s1"],
     &["server", "watch-unit", "s1", "app.service"],
     &["route", "guard", "a.test"],
+    &["route", "upstream", "a.test"],
+    &["route", "traffic", "a.test"],
+    &["route", "cors", "a.test"],
+    &["route", "well-known", "a.test"],
+    &["allow-me"],
     &["token", "set", "example"],
     &["gate", "key", "set", "example"],
     &["share"],

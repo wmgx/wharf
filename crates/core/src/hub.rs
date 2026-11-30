@@ -2669,6 +2669,11 @@ async fn report_worker(
         }
       };
       let agent_ms = report.time_ms;
+      crate::ip_acl::observe_server_public_ip(
+        state.clone(),
+        server.clone(),
+        report.public_ip.clone(),
+      );
       crate::clock::record(&state, &server, agent_ms).await;
       let settings =
         crate::rules::resources::settings(&state, &server).await;

@@ -57,9 +57,34 @@ pub fn normalize_hostname(
   Ok(hostname)
 }
 
+/// 判断规范化后的路由主机名是否是泛子域名（例如 `*.s3.example.com`）。
+pub fn is_wildcard_hostname(hostname: &str) -> bool {
+  hostname.starts_with("*.")
+}
+
+/// 规范化路由主机名：除精确域名外，还允许单级泛子域名 `*.<至少两段合法域名>`。
+pub fn normalize_route_hostname(
+  hostname: &str,
+) -> Result<String, ProviderError> {
+  let trimmed =
+    hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+  if let Some(rest) = trimmed.strip_prefix("*.") {
+    let base = normalize_hostname(rest).map_err(|_| {
+      ProviderError::invalid(format!(
+        "Invalid wildcard hostname '{trimmed}': must be '*.<domain>' with at least two domain labels, eg. *.s3.example.com"
+      ))
+    })?;
+    return Ok(format!("*.{base}"));
+  }
+  normalize_hostname(&trimmed)
+}
+
 #[cfg(test)]
 mod tests {
-  use super::normalize_hostname;
+  use super::{
+    is_wildcard_hostname, normalize_hostname,
+    normalize_route_hostname,
+  };
 
   #[test]
   fn hostnames() {
@@ -69,6 +94,29 @@ mod tests {
     );
     for bad in ["localhost", "a..b", "a_b.top", "-a.top", "*.a.top"] {
       assert!(normalize_hostname(bad).is_err(), "{bad}");
+    }
+  }
+
+  #[test]
+  fn wildcard_route_hostnames() {
+    assert_eq!(
+      normalize_route_hostname(" *.S3.Example.COM. ").unwrap(),
+      "*.s3.example.com"
+    );
+    assert_eq!(
+      normalize_route_hostname("*.example.com").unwrap(),
+      "*.example.com"
+    );
+    assert!(is_wildcard_hostname("*.s3.example.com"));
+    assert!(!is_wildcard_hostname("s3.example.com"));
+    for bad in [
+      "*.com",
+      "*.*.example.com",
+      "a.*.example.com",
+      "*a.example.com",
+      "*.a_b.com",
+    ] {
+      assert!(normalize_route_hostname(bad).is_err(), "{bad}");
     }
   }
 }

@@ -433,7 +433,7 @@ fn collect_refs(
 ) -> RefReport {
   let world = &snap.world;
   let route_name = (kind == "route")
-    .then(|| crate::world::normalize_hostname(name).ok())
+    .then(|| crate::world::normalize_route_hostname(name).ok())
     .flatten();
   let name = route_name.as_deref().unwrap_or(name);
   let mut hits = Vec::new();

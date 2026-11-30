@@ -28,17 +28,20 @@ pub fn allowed(world: &World, gateway: &str) -> Vec<String> {
     .get(gateway)
     .map(|g| g.spec.wildcard.clone())
     .unwrap_or_default();
-  names.extend(
-    world
-      .routes
-      .iter()
-      .filter(|(_, r)| {
-        r.spec.internal
-          && r.spec.dns != RouteDnsMode::Manual
-          && world.route_gateways(&r.spec).contains(&gateway)
-      })
-      .map(|(host, _)| host.clone()),
-  );
+  for (host, r) in &world.routes {
+    if r.spec.dns == RouteDnsMode::Manual
+      || !world.route_gateways(&r.spec).contains(&gateway)
+    {
+      continue;
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+      if !names.iter().any(|n| n == suffix) {
+        names.push(suffix.to_string());
+      }
+    } else if r.spec.internal && !names.iter().any(|n| n == host) {
+      names.push(host.clone());
+    }
+  }
   names
 }
 
@@ -221,6 +224,26 @@ mod tests {
       .backup_gateway = Some("other".into());
     assert!(
       allowed(&world, "other").contains(&"i.example.com".into())
+    );
+    // 泛子域名路由也应自动放行其后缀域名的 DNS-01 验证。
+    world.routes.insert(
+      "*.s3.example.com".into(),
+      crate::world::RouteRow {
+        id: "wild".into(),
+        spec: serde_json::from_value(json!({
+          "hostname": "*.s3.example.com",
+          "gateway": "edge",
+          "upstream": "127.0.0.1:9000"
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    assert!(
+      allowed(&world, "edge").contains(&"s3.example.com".into())
+    );
+    assert!(
+      !allowed(&world, "other").contains(&"s3.example.com".into())
     );
   }
 

@@ -729,6 +729,7 @@ async fn retry_requires_confirm_only_for_remaining_risky_steps() {
       changes: vec![Change::RemoveService {
         name: "notes".into(),
         purge_data: true,
+        routes: None,
       }],
       ..Default::default()
     },

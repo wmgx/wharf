@@ -46,11 +46,14 @@ pub(super) fn route_impact(
   let public = !auth
     && !route.internal
     && route.redirect.is_none()
-    && !route.disabled;
+    && !route.is_inactive();
 
   if action == Action::Create {
     if route.disabled {
       return (vec![], "新增已临时停用的路由".into());
+    }
+    if route.offline {
+      return (vec![], "新增已下线页路由".into());
     }
     if route.redirect.is_some() {
       return (vec![], "新增跳转".into());
@@ -93,15 +96,21 @@ pub(super) fn route_impact(
         "临时停用域名，停止转发流量".into(),
       );
     }
-    if before.disabled && !route.disabled {
+    if !before.offline && route.offline {
+      return (
+        vec![Impact::Downtime],
+        "域名改为 410 已下线页，停止转发流量".into(),
+      );
+    }
+    if before.is_inactive() && !route.is_inactive() {
       return if public {
         (vec![Impact::Public], "恢复公网域名，未开启 auth".into())
       } else {
         (vec![], "恢复域名转发".into())
       };
     }
-    if route.disabled {
-      return (vec![], "修改已停用路由配置".into());
+    if route.is_inactive() {
+      return (vec![], "修改已停用或已下线路由配置".into());
     }
     let old_gate = gated(before.sso.as_ref());
     if let Some(old_gate) = old_gate {

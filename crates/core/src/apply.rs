@@ -50,7 +50,7 @@ const SHORT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// 每个步骤最多保留的日志行数。
 const MAX_LOG_LINES: usize = 400;
 
-mod gateway;
+pub(crate) mod gateway;
 #[path = "apply/run_scope.rs"]
 mod run_scope;
 
@@ -4745,6 +4745,7 @@ mod tests {
         changes: vec![Change::RemoveService {
           name: "blog".into(),
           purge_data: true,
+          routes: None,
         }],
         ..Default::default()
       },
