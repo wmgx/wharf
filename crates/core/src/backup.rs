@@ -321,6 +321,7 @@ pub(crate) fn job(
         git_proxy: None,
         github_mirror: None,
         registry_proxy: None,
+        creds: Default::default(),
       }),
     core_marker: None,
     bwlimit_kbps: None,

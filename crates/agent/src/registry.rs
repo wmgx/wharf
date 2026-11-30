@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{PullPolicy, ResolveImages, ResolvedImage},
+  agent::{PullPolicy, RegistryCred, ResolveImages, ResolvedImage},
 };
 
 use crate::{docker::split_image, exec::Ctx};
@@ -31,13 +31,20 @@ struct Clients {
 }
 
 impl Clients {
-  fn repo(&self, mirror: bool, host: &str, path: &str) -> Repo<'_> {
+  fn repo<'a>(
+    &'a self,
+    mirror: bool,
+    host: &str,
+    path: &str,
+    cred: Option<&'a RegistryCred>,
+  ) -> Repo<'a> {
     let proxy = self.proxy.as_ref().filter(|_| !mirror);
     Repo::new(
       proxy.unwrap_or(&self.direct),
       proxy.is_some(),
       host,
       path,
+      if mirror { None } else { cred },
     )
   }
 }
@@ -160,10 +167,14 @@ async fn resolve_one(
     .to_string();
   let mut errors = Vec::new();
   let mut best: Option<Found> = None;
+  let cred_key =
+    wharf_api_types::build::normalize_registry_host(&registry)
+      .unwrap_or_else(|_| registry.to_ascii_lowercase());
+  let cred = policy.creds.get(&cred_key);
   let candidates = hosts(&registry, policy);
   let count = candidates.len();
   for (index, (host, mirror)) in candidates.into_iter().enumerate() {
-    let mut repo = clients.repo(mirror, &host, &path);
+    let mut repo = clients.repo(mirror, &host, &path, cred);
     match repo.head(&reference).await {
       Ok(digest) => {
         // 给后续源留出时间，首源 blob 超时后还能查询平台。
@@ -222,8 +233,12 @@ async fn newer_tags(
   else {
     return vec![];
   };
+  let cred_key =
+    wharf_api_types::build::normalize_registry_host(&registry)
+      .unwrap_or_else(|_| registry.to_ascii_lowercase());
+  let cred = policy.creds.get(&cred_key);
   for (host, mirror) in hosts(&registry, policy) {
-    let mut repo = clients.repo(mirror, &host, &path);
+    let mut repo = clients.repo(mirror, &host, &path, cred);
     if let Ok(tags) = repo.tags().await {
       return pick(&current, &tags);
     }
@@ -309,6 +324,8 @@ struct Repo<'a> {
   base: String,
   path: String,
   token: Option<String>,
+  cred: Option<&'a RegistryCred>,
+  use_basic: bool,
 }
 
 impl<'a> Repo<'a> {
@@ -317,6 +334,7 @@ impl<'a> Repo<'a> {
     proxied: bool,
     host: &str,
     path: &str,
+    cred: Option<&'a RegistryCred>,
   ) -> Self {
     let scheme = if host.starts_with("127.0.0.1:")
       || host.starts_with("localhost:")
@@ -341,6 +359,8 @@ impl<'a> Repo<'a> {
       path: path.to_string(),
       origin,
       token: None,
+      cred,
+      use_basic: false,
     }
   }
 
@@ -402,7 +422,7 @@ impl<'a> Repo<'a> {
     Ok(page.into())
   }
 
-  /// 请求仓库；遇到 401 匿名换 token 再试一次。
+  /// 请求仓库；遇到 401 时按挑战换 Bearer token（带私有仓凭据或匿名）或改用 Basic 认证重试一次。
   async fn send(
     &mut self,
     url: &str,
@@ -418,6 +438,10 @@ impl<'a> Repo<'a> {
       .header(header::ACCEPT, ACCEPT);
       if let Some(t) = &self.token {
         req = req.bearer_auth(t);
+      } else if self.use_basic
+        && let Some(cred) = self.cred
+      {
+        req = req.basic_auth(&cred.username, Some(&cred.password.0));
       }
       let resp = req.send().await.map_err(err)?;
       if resp.status() == StatusCode::UNAUTHORIZED && !retry {
@@ -427,15 +451,30 @@ impl<'a> Repo<'a> {
           .and_then(|v| v.to_str().ok())
           .unwrap_or_default()
           .to_string();
-        self.token = Some(
-          token(
-            &self.origin,
-            &challenge,
-            self.proxied.then_some(self.client),
-          )
-          .await?,
-        );
-        continue;
+        if challenge
+          .get(..7)
+          .is_some_and(|p| p.eq_ignore_ascii_case("Bearer "))
+        {
+          self.token = Some(
+            token_with_cred(
+              &self.origin,
+              &challenge,
+              self.proxied.then_some(self.client),
+              self.cred,
+            )
+            .await?,
+          );
+          continue;
+        }
+        if challenge
+          .get(..5)
+          .is_some_and(|p| p.eq_ignore_ascii_case("Basic"))
+          && self.cred.is_some()
+        {
+          self.use_basic = true;
+          continue;
+        }
+        return Err("仓库要求登录".into());
       }
       if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
@@ -596,8 +635,22 @@ pub(crate) async fn token(
   challenge: &str,
   proxy: Option<&reqwest::Client>,
 ) -> Result<String, String> {
+  token_with_cred(origin, challenge, proxy, None).await
+}
+
+async fn token_with_cred(
+  origin: &str,
+  challenge: &str,
+  proxy: Option<&reqwest::Client>,
+  cred: Option<&RegistryCred>,
+) -> Result<String, String> {
   let params = challenge
-    .strip_prefix("Bearer ")
+    .get(7..)
+    .filter(|_| {
+      challenge
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("Bearer "))
+    })
     .ok_or_else(|| "仓库要求登录".to_string())?;
   let mut realm = None;
   let mut query = Vec::new();
@@ -624,9 +677,13 @@ pub(crate) async fn token(
       direct = pinned_client(&url, origin).await?;
       &direct
     };
-    client
-      .get(url)
-      .query(&query)
+    let mut req = client.get(url.clone()).query(&query);
+    if let Some(cred) = cred
+      && (url.scheme() == "https" || local_realm(&url, origin))
+    {
+      req = req.basic_auth(&cred.username, Some(&cred.password.0));
+    }
+    req
       .send()
       .await
       .and_then(|r| r.error_for_status())
@@ -688,19 +745,14 @@ fn local_realm(url: &reqwest::Url, origin: &str) -> bool {
       .is_ok_and(|origin| url.origin() == origin.origin())
 }
 
-fn validate_realm_url(
-  raw: &str,
-  origin: Option<&str>,
-) -> Result<reqwest::Url, String> {
-  let url = reqwest::Url::parse(raw).map_err(|_| realm_denied())?;
+pub(crate) fn validate_public_https_url(
+  url: &reqwest::Url,
+) -> Result<(), String> {
   if !url.username().is_empty()
     || url.password().is_some()
     || url.port_or_known_default().is_none_or(|port| port == 0)
   {
     return Err(realm_denied());
-  }
-  if origin.is_some_and(|origin| local_realm(&url, origin)) {
-    return Ok(url);
   }
   let host = url
     .host_str()
@@ -719,6 +771,24 @@ fn validate_realm_url(
   {
     return Err(realm_denied());
   }
+  Ok(())
+}
+
+fn validate_realm_url(
+  raw: &str,
+  origin: Option<&str>,
+) -> Result<reqwest::Url, String> {
+  let url = reqwest::Url::parse(raw).map_err(|_| realm_denied())?;
+  if !url.username().is_empty()
+    || url.password().is_some()
+    || url.port_or_known_default().is_none_or(|port| port == 0)
+  {
+    return Err(realm_denied());
+  }
+  if origin.is_some_and(|origin| local_realm(&url, origin)) {
+    return Ok(url);
+  }
+  validate_public_https_url(&url)?;
   Ok(url)
 }
 
@@ -740,7 +810,8 @@ mod tests {
       direct: client(None).unwrap(),
       proxy: Some(client(Some(&proxy)).unwrap()),
     };
-    let mut repo = clients.repo(false, "127.0.0.1:1", "org/app");
+    let mut repo =
+      clients.repo(false, "127.0.0.1:1", "org/app", None);
     let serve = async {
       for (expected, response) in [
         (
@@ -929,6 +1000,7 @@ fn registry_prefix_and_pagination_are_origin_bound() {
     false,
     "ghcr.example.test/tok_secret_123456",
     "org/app",
+    None,
   );
   assert_eq!(
     repo.base,
@@ -946,4 +1018,166 @@ fn registry_prefix_and_pagination_are_origin_bound() {
     validate_realm_url("https://169.254.169.254/latest", None)
       .is_err()
   );
+}
+
+#[tokio::test]
+async fn resolve_authenticates_bearer_and_basic_and_skips_creds_on_mirror()
+ {
+  use base64::{Engine as _, engine::general_purpose::STANDARD};
+  use std::collections::BTreeMap;
+  use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+  };
+  use wharf_api_types::agent::OneTimeSecret;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap().to_string();
+  let expected_basic =
+    format!("Basic {}", STANDARD.encode("bot:pat_123456"));
+  let bearer_digest = format!("sha256:{}", "1".repeat(64));
+  let basic_digest = format!("sha256:{}", "2".repeat(64));
+
+  let srv_addr = addr.clone();
+  let srv_basic = expected_basic.clone();
+  let srv_bearer_digest = bearer_digest.clone();
+  let srv_basic_digest = basic_digest.clone();
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((stream, _)) = listener.accept().await else {
+        break;
+      };
+      let mut reader = BufReader::new(stream);
+      let mut req_line = String::new();
+      if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+        continue;
+      }
+      let mut auth: Option<String> = None;
+      loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+          || line == "\r\n"
+          || line == "\n"
+        {
+          break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+          && k.eq_ignore_ascii_case("authorization")
+        {
+          auth = Some(v.trim().to_string());
+        }
+      }
+      let parts: Vec<&str> = req_line.split_whitespace().collect();
+      let (method, path) = (
+        parts.first().copied().unwrap_or(""),
+        parts.get(1).copied().unwrap_or(""),
+      );
+      let resp = if path.starts_with("/token") {
+        if auth.as_deref() == Some(srv_basic.as_str()) {
+          let body = r#"{"token":"tok_abc"}"#;
+          format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          )
+        } else {
+          "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .into()
+        }
+      } else if method == "HEAD"
+        && path == "/v2/org/bearer/manifests/v1"
+      {
+        if auth.as_deref() == Some("Bearer tok_abc") {
+          format!(
+            "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {srv_bearer_digest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          )
+        } else {
+          format!(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://{srv_addr}/token\",service=\"reg\",scope=\"repository:org/bearer:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          )
+        }
+      } else if method == "HEAD"
+        && path == "/v2/org/basic/manifests/v1"
+      {
+        if auth.as_deref() == Some(srv_basic.as_str()) {
+          format!(
+            "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {srv_basic_digest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          )
+        } else {
+          "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Registry\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .into()
+        }
+      } else if path == "/v2/org/mirror/manifests/v1" {
+        assert!(
+          auth.is_none(),
+          "镜像源绝不能收到私有仓库凭据: {auth:?}"
+        );
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Mirror\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          .into()
+      } else {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          .into()
+      };
+      let _ = reader.into_inner().write_all(resp.as_bytes()).await;
+    }
+  });
+
+  let clients = Clients {
+    direct: client(None).unwrap(),
+    proxy: None,
+  };
+  let empty_policy = PullPolicy {
+    mirrors: BTreeMap::new(),
+    mirrors_only: false,
+    attempt_timeout_secs: 10,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: BTreeMap::new(),
+  };
+  // 无凭据访问私有仓失败
+  assert!(
+    resolve_one(
+      &clients,
+      &format!("{addr}/org/bearer:v1"),
+      &empty_policy,
+      "linux/amd64"
+    )
+    .await
+    .is_err()
+  );
+
+  // 配置凭据后 Bearer 与 Basic 均成功
+  let mut authed = empty_policy.clone();
+  authed.creds.insert(
+    addr.clone(),
+    RegistryCred {
+      username: "bot".into(),
+      password: OneTimeSecret("pat_123456".into()),
+    },
+  );
+  let (d1, _, _) = resolve_one(
+    &clients,
+    &format!("{addr}/org/bearer:v1"),
+    &authed,
+    "linux/amd64",
+  )
+  .await
+  .unwrap();
+  assert_eq!(d1, bearer_digest);
+  let (d2, _, _) = resolve_one(
+    &clients,
+    &format!("{addr}/org/basic:v1"),
+    &authed,
+    "linux/amd64",
+  )
+  .await
+  .unwrap();
+  assert_eq!(d2, basic_digest);
+
+  // 镜像源不带凭据（若发送了 Authorization 服务端会 panic）
+  let mut mirror_repo =
+    clients.repo(true, &addr, "org/mirror", authed.creds.get(&addr));
+  assert!(mirror_repo.head("v1").await.is_err());
+
+  server.abort();
 }

@@ -288,6 +288,7 @@ impl Extract {
         git_proxy: None,
         github_mirror: None,
         registry_proxy: None,
+        creds: Default::default(),
       },
       action,
       core_marker: None,

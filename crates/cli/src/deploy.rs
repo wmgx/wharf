@@ -120,7 +120,9 @@ pub async fn source(
     || o.unset_target
     || !o.build_secret.is_empty()
     || !o.rm_build_secret.is_empty()
-    || o.clear_build_secrets;
+    || o.clear_build_secrets
+    || o.push_to.is_some()
+    || o.unset_push_to;
   let old = match existing {
     Some(Source::Build(old)) => Some(old),
     _ => None,
@@ -312,6 +314,7 @@ fn apply_opts(b: &mut BuildSource, o: &BuildOpts) -> CliResult<()> {
       build_args: std::mem::take(&mut b.build_args),
       target: b.target.take(),
       build_secrets: std::mem::take(&mut b.build_secrets),
+      push_to: b.push_to.take(),
       ..BuildSource::default()
     };
   } else {
@@ -382,6 +385,13 @@ fn apply_opts(b: &mut BuildSource, o: &BuildOpts) -> CliResult<()> {
   for raw in &o.build_secret {
     let (id, secret) = parse_build_secret(raw)?;
     b.build_secrets.insert(id, secret);
+  }
+  if o.unset_push_to {
+    b.push_to = None;
+  }
+  if let Some(push_to) = &o.push_to {
+    let trimmed = push_to.trim();
+    b.push_to = Some(build::validate_push_to(trimmed)?);
   }
   Ok(())
 }
@@ -1240,5 +1250,58 @@ mod tests {
       unpack_code_archive(&bad_archive, &bad_target, false).is_err()
     );
     assert!(!bad_target.exists());
+  }
+
+  #[test]
+  fn deploy_build_opts_push_to_and_unset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let df = tmp.path().join("Dockerfile");
+    std::fs::write(&df, "FROM alpine\n").unwrap();
+    let mut b = BuildSource::default();
+    apply_opts(
+      &mut b,
+      &BuildOpts {
+        push_to: Some("ghcr.io/team/app:prod".into()),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert_eq!(b.push_to.as_deref(), Some("ghcr.io/team/app:prod"));
+
+    // 切换 --dockerfile-file 保留已有 push_to
+    apply_opts(
+      &mut b,
+      &BuildOpts {
+        dockerfile_file: Some(df),
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert_eq!(b.push_to.as_deref(), Some("ghcr.io/team/app:prod"));
+
+    // --unset-push-to 清除推送目标
+    apply_opts(
+      &mut b,
+      &BuildOpts {
+        unset_push_to: true,
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert!(b.push_to.is_none());
+
+    // 非法推送目标被拒
+    for bad in ["https://ghcr.io/team/app", "my-app"] {
+      assert!(
+        apply_opts(
+          &mut b,
+          &BuildOpts {
+            push_to: Some(bad.into()),
+            ..Default::default()
+          }
+        )
+        .is_err()
+      );
+    }
   }
 }

@@ -44,6 +44,7 @@ struct Rows {
   overrides: Vec<(String, String)>,
   suppressions: Vec<Suppression>,
   deploy_hook_secrets: BTreeSet<String>,
+  registry_secrets: BTreeSet<String>,
 }
 
 pub async fn report(
@@ -79,6 +80,10 @@ pub async fn report(
         .and_then(Iterator::collect).map_err(db::sql_err)?;
       rows.deploy_hook_secrets =
         crate::deploy_hook::all_secret_refs(c)?
+          .into_keys()
+          .collect();
+      rows.registry_secrets =
+        crate::registry_creds::all_secret_refs(c)?
           .into_keys()
           .collect();
     }
@@ -428,6 +433,7 @@ fn check_all(
         )
         .is_empty()
         && !rows.deploy_hook_secrets.contains(name)
+        && !rows.registry_secrets.contains(name)
       {
         add(
           "orphan_secret",

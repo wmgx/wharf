@@ -542,6 +542,10 @@ export interface BuildSource {
    */
   path?: string | null;
   /**
+   * 构建完成后自动推送到的目标镜像仓库（如 `ghcr.io/org/app` 或 `ghcr.io/org/app:prod`）。
+   */
+  push_to?: string | null;
+  /**
    * 内置模板的启动命令，例如 `uvicorn main:app --host 0.0.0.0 --port $PORT`。
    * 可以多行（启动脚本），用 `sh -c` 执行。
    */

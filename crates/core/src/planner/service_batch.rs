@@ -358,7 +358,7 @@ async fn make_batch_plan(
       service_items(
         &mut b, &snap, current, &desired, &net, &status, &writes,
       )?;
-      build_agent_warnings(state, &desired, &mut b)?;
+      build_agent_warnings(state, &desired, &mut b).await?;
       select_planned_service_images(state, &snap, &desired, &mut b)
         .await?;
     }

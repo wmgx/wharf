@@ -48,6 +48,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod registry;
 mod report;
 mod runtime_options;
 mod schedule;
@@ -441,6 +442,9 @@ pub enum Command {
   /// 密钥。服务的环境变量里用 `[[NAME]]` 引用。
   #[command(subcommand)]
   Secret(SecretCmd),
+  /// 私有镜像仓库凭据（绑定 Wharf 密钥，供拉取、构建、查版本和推送使用）。
+  #[command(subcommand)]
+  Registry(registry::RegistryCmd),
   /// 备份：服务的 /srv/<服务>/ 每天用 restic 备份到另一台服务器。
   #[command(subcommand)]
   Backup(BackupCmd),
@@ -844,6 +848,12 @@ pub struct BuildOpts {
     conflicts_with_all = ["build_secret", "rm_build_secret"]
   )]
   pub clear_build_secrets: bool,
+  /// 构建完成后推送到目标镜像仓库（如 `ghcr.io/org/app` 或 `ghcr.io/org/app:prod`）。
+  #[arg(long = "push-to", conflicts_with = "unset_push_to")]
+  pub push_to: Option<String>,
+  /// 清除构建后推送目标。
+  #[arg(long = "unset-push-to", conflicts_with = "push_to")]
+  pub unset_push_to: bool,
 }
 
 #[derive(Args, Clone, Default)]

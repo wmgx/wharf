@@ -65,6 +65,220 @@ pub fn is_valid_build_secret_id(id: &str) -> bool {
     })
 }
 
+/// 规范化镜像仓库主机名（如 `index.docker.io` → `docker.io`，支持 `host:port`）。
+pub fn normalize_registry_host(
+  raw: &str,
+) -> Result<String, ApiError> {
+  let trimmed = raw
+    .trim()
+    .trim_start_matches("https://")
+    .trim_start_matches("http://")
+    .trim_end_matches('/');
+  if trimmed.eq_ignore_ascii_case("index.docker.io/v1") {
+    return Ok("docker.io".to_string());
+  }
+  if trimmed.is_empty()
+    || trimmed.len() > 253
+    || trimmed.bytes().any(|b| {
+      b.is_ascii_whitespace()
+        || b.is_ascii_control()
+        || matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\')
+    })
+  {
+    return Err(ApiError::invalid(format!(
+      "镜像仓库主机名 {raw:?} 不合法"
+    )));
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  let (host, port) = match lower.rsplit_once(':') {
+    Some((h, p)) if !h.contains(':') => {
+      let parsed: u16 = p.parse().map_err(|_| {
+        ApiError::invalid(format!("镜像仓库端口 {p:?} 不合法"))
+      })?;
+      if parsed == 0 {
+        return Err(ApiError::invalid("镜像仓库端口不能为 0"));
+      }
+      (h, Some(parsed))
+    }
+    _ => (lower.as_str(), None),
+  };
+  let valid_host = !host.is_empty()
+    && !host.starts_with('.')
+    && !host.ends_with('.')
+    && !host.starts_with('-')
+    && !host.ends_with('-')
+    && !host.contains("..")
+    && host
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    && (host.contains('.') || port.is_some() || host == "localhost");
+  if !valid_host {
+    return Err(ApiError::invalid(format!(
+      "镜像仓库主机名 {raw:?} 不合法"
+    )));
+  }
+  if port.is_none()
+    && matches!(
+      host,
+      "docker.io"
+        | "index.docker.io"
+        | "registry-1.docker.io"
+        | "registry.hub.docker.com"
+    )
+  {
+    return Ok("docker.io".to_string());
+  }
+  Ok(match port {
+    Some(p) => format!("{host}:{p}"),
+    None => host.to_string(),
+  })
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+  let bytes = seg.as_bytes();
+  !bytes.is_empty()
+    && bytes.len() <= 128
+    && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+    && bytes
+      .last()
+      .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    && bytes.iter().all(|&b| {
+      b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || matches!(b, b'.' | b'_' | b'-')
+    })
+}
+
+fn is_valid_image_tag(tag: &str) -> bool {
+  let bytes = tag.as_bytes();
+  !bytes.is_empty()
+    && bytes.len() <= 128
+    && bytes[0].is_ascii_alphanumeric()
+    && bytes.iter().all(|&b| {
+      b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+    })
+}
+
+/// 解析构建后推送目标，返回 `(规范化主机名, 规范化仓库路径, 可选标签)`。
+pub fn parse_push_to(
+  raw: &str,
+) -> Result<(String, String, Option<String>), ApiError> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.len() > 255
+    || trimmed.contains("://")
+    || trimmed.contains('@')
+    || trimmed.contains("..")
+    || trimmed.contains("[[")
+    || trimmed.bytes().any(|b| {
+      b.is_ascii_whitespace()
+        || b.is_ascii_control()
+        || matches!(b, b'?' | b'#' | b'\\')
+    })
+  {
+    return Err(
+      ApiError::invalid(format!("推送目标 {raw:?} 不合法"))
+        .with_hint("填写形如 ghcr.io/org/app 或 registry.example.com/team/app:prod（不含 @digest）"),
+    );
+  }
+  let last_slash = trimmed.rfind('/').ok_or_else(|| {
+    ApiError::invalid(format!(
+      "推送目标 {raw:?} 须包含命名空间或仓库主机名"
+    ))
+    .with_hint("例如 ghcr.io/org/app 或 docker.io/user/app")
+  })?;
+  let (repo_part, tag) =
+    match trimmed[last_slash + 1..].split_once(':') {
+      Some((tail, tag)) => {
+        if !is_valid_image_tag(tag) {
+          return Err(ApiError::invalid(format!(
+            "推送目标标签 {tag:?} 不合法"
+          )));
+        }
+        (
+          format!("{}/{tail}", &trimmed[..last_slash]),
+          Some(tag.to_string()),
+        )
+      }
+      None => (trimmed.to_string(), None),
+    };
+  let Some((first, rest)) = repo_part.split_once('/') else {
+    return Err(ApiError::invalid(format!(
+      "推送目标 {raw:?} 不合法"
+    )));
+  };
+  if first == "wharf-build" {
+    return Err(ApiError::invalid(
+      "推送目标不能使用本地保留前缀 wharf-build/",
+    ));
+  }
+  let (host, repo) = if first.contains('.')
+    || first.contains(':')
+    || first == "localhost"
+  {
+    let host = normalize_registry_host(first)?;
+    if rest.is_empty() || !rest.split('/').all(is_valid_repo_segment)
+    {
+      return Err(ApiError::invalid(format!(
+        "推送目标仓库路径 {rest:?} 不合法（须为小写字母、数字及 ._ -）"
+      )));
+    }
+    (host.clone(), format!("{host}/{rest}"))
+  } else {
+    if !is_valid_repo_segment(first)
+      || rest.is_empty()
+      || !rest.split('/').all(is_valid_repo_segment)
+    {
+      return Err(ApiError::invalid(format!(
+        "推送目标仓库路径 {repo_part:?} 不合法（须为小写字母、数字及 ._ -）"
+      )));
+    }
+    ("docker.io".to_string(), format!("docker.io/{first}/{rest}"))
+  };
+  Ok((host, repo, tag))
+}
+
+/// 校验并规范化 `BuildSource.push_to`。
+pub fn validate_push_to(raw: &str) -> Result<String, ApiError> {
+  let (_, repo, tag) = parse_push_to(raw)?;
+  Ok(match tag {
+    Some(t) => format!("{repo}:{t}"),
+    None => repo,
+  })
+}
+
+/// 生成本次构建要推送的目标标签列表：不可变构建标签在前，业务标签（显式 tag 或 `latest`）在后。
+pub fn push_tags(
+  raw: &str,
+  immutable_tag: &str,
+) -> Result<(String, String, Vec<String>), ApiError> {
+  let (host, repo, custom_tag) = parse_push_to(raw)?;
+  let primary = custom_tag.unwrap_or_else(|| "latest".to_string());
+  let mut refs = vec![format!("{repo}:{immutable_tag}")];
+  let primary_ref = format!("{repo}:{primary}");
+  if refs[0] != primary_ref {
+    refs.push(primary_ref);
+  }
+  Ok((host, repo, refs))
+}
+
+/// 从 `docker push` 输出提取 `sha256:<64位十六进制>` 摘要。
+pub fn parse_push_digest(output: &str) -> Option<String> {
+  for line in output.lines().rev() {
+    let Some((_, after)) = line.split_once("digest:") else {
+      continue;
+    };
+    let token = after.split_whitespace().next()?;
+    if let Some(hex) = token.strip_prefix("sha256:")
+      && hex.len() == 64
+      && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+      return Some(format!("sha256:{}", hex.to_ascii_lowercase()));
+    }
+  }
+  None
+}
+
 /// 可选的模板：（id，名字，默认基础镜像）。
 pub const TEMPLATES: [(&str, &str, &str); 4] = [
   ("python", "Python", PYTHON_BASE),
@@ -1675,5 +1889,76 @@ dependencies = [
     assert!(!is_valid_build_secret_id("-bad"));
     assert!(!is_valid_build_secret_id("a,src=/etc/passwd"));
     assert!(!is_valid_build_secret_id("a=b"));
+  }
+
+  #[test]
+  fn push_to_validation_and_tag_plan() {
+    assert_eq!(
+      normalize_registry_host("https://index.docker.io/").unwrap(),
+      "docker.io"
+    );
+    assert_eq!(
+      normalize_registry_host("https://index.docker.io/v1/").unwrap(),
+      "docker.io"
+    );
+    assert_eq!(
+      normalize_registry_host("REGISTRY-1.DOCKER.IO").unwrap(),
+      "docker.io"
+    );
+    assert_eq!(
+      normalize_registry_host("GHCR.IO").unwrap(),
+      "ghcr.io"
+    );
+    assert_eq!(
+      normalize_registry_host("registry.example.test:5000").unwrap(),
+      "registry.example.test:5000"
+    );
+    assert!(normalize_registry_host("ghcr.io/org").is_err());
+    assert!(normalize_registry_host("bare").is_err());
+    assert!(normalize_registry_host("ghcr.io:0").is_err());
+
+    assert_eq!(
+      validate_push_to("ghcr.io/org/app").unwrap(),
+      "ghcr.io/org/app"
+    );
+    assert_eq!(
+      validate_push_to("alice/web:prod").unwrap(),
+      "docker.io/alice/web:prod"
+    );
+    assert_eq!(
+      validate_push_to("registry.example.test:5000/team/app:v1")
+        .unwrap(),
+      "registry.example.test:5000/team/app:v1"
+    );
+    assert!(validate_push_to("nginx").is_err());
+    assert!(validate_push_to("wharf-build/app").is_err());
+    assert!(validate_push_to("ghcr.io/org/app@sha256:abc").is_err());
+    assert!(validate_push_to("ghcr.io/Org/App").is_err());
+
+    let (host, repo, refs) =
+      push_tags("ghcr.io/org/app", "git-abcdef123456").unwrap();
+    assert_eq!(host, "ghcr.io");
+    assert_eq!(repo, "ghcr.io/org/app");
+    assert_eq!(
+      refs,
+      ["ghcr.io/org/app:git-abcdef123456", "ghcr.io/org/app:latest"]
+    );
+    let (_, _, custom) =
+      push_tags("ghcr.io/org/app:prod", "build-112233445566")
+        .unwrap();
+    assert_eq!(
+      custom,
+      ["ghcr.io/org/app:build-112233445566", "ghcr.io/org/app:prod"]
+    );
+
+    let sha = "a".repeat(64);
+    let out = format!(
+      "The push refers to repository [ghcr.io/org/app]\nlatest: digest: sha256:{sha} size: 1234\n"
+    );
+    assert_eq!(
+      parse_push_digest(&out).as_deref(),
+      Some(format!("sha256:{sha}").as_str())
+    );
+    assert!(parse_push_digest("no digest here").is_none());
   }
 }

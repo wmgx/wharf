@@ -235,6 +235,9 @@ pub enum AgentMsg {
     /// 支持服务容器终端会话列表与手动结束。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     service_sessions: bool,
+    /// 支持私有镜像仓库凭据（`PullPolicy.creds`）与构建后推送（`BuildJob.push_to`）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    registry_v1: bool,
   },
   KeyReady {
     core_public_key: String,

@@ -1,9 +1,11 @@
 //! `wharf-agent mirror`：镜像仓库和 GitHub 的反向代理，部署在海外机器上，前面挂 HTTPS 网关。
 //!
 //! 按请求域名的第一段选上游，换机器、换根域名都不用改配置：
-//! - `ghcr.*` → ghcr.io，`docker.*` 或 `hub.*` → Docker Hub：只转发拉取（GET / HEAD）；
-//!   上游要的 token 由这里匿名去换，镜像层的跳转（到 CDN）也在这里跟随，客户端只连这一个地址；
-//! - `github.*` 或 `gh.*` → github.com：转发 git 的 HTTP 请求（clone、fetch、ls-remote）。
+//! - `ghcr.*` → ghcr.io、`docker.*`/`hub.*` → Docker Hub、`lscr.*` → lscr.io、
+//!   `quay.*` → quay.io、`gcr.*` → gcr.io、`mcr.*` → mcr.microsoft.com、`k8s.*` → registry.k8s.io：
+//!   只转发拉取（GET / HEAD）；上游要的 token 由这里匿名去换，镜像层跳转（到 CDN）也在这里跟随；
+//! - `github.*` 或 `gh.*` → github.com：转发 git 只读 HTTP、Release 附件下载和源码压缩包下载；
+//! - `raw.*` → raw.githubusercontent.com：只读转发原始文件（GET / HEAD）。
 //!
 //! 认证：路径第一段是访问口令（`MIRROR_TOKEN`），不对时一律 404。
 //! 镜像源写成 `ghcr.<域名>/<口令>`，`docker pull ghcr.<域名>/<口令>/owner/image` 就能用，不用 `docker login`。
@@ -33,6 +35,7 @@ const TOKEN_TTL: Duration = Duration::from_secs(50);
 enum Kind {
   Registry,
   Git,
+  Raw,
 }
 
 fn upstream(host: &str) -> Option<(&'static str, Kind)> {
@@ -42,7 +45,13 @@ fn upstream(host: &str) -> Option<(&'static str, Kind)> {
     "docker" | "hub" => {
       ("https://registry-1.docker.io", Kind::Registry)
     }
+    "lscr" => ("https://lscr.io", Kind::Registry),
+    "quay" => ("https://quay.io", Kind::Registry),
+    "gcr" => ("https://gcr.io", Kind::Registry),
+    "mcr" => ("https://mcr.microsoft.com", Kind::Registry),
+    "k8s" => ("https://registry.k8s.io", Kind::Registry),
     "github" | "gh" => ("https://github.com", Kind::Git),
+    "raw" => ("https://raw.githubusercontent.com", Kind::Raw),
     _ => return None,
   })
 }
@@ -54,16 +63,33 @@ struct Mirror {
   tokens: Mutex<HashMap<String, (String, Instant)>>,
 }
 
+fn build_mirror_client() -> anyhow::Result<reqwest::Client> {
+  Ok(
+    reqwest::Client::builder()
+      .connect_timeout(Duration::from_secs(15))
+      .read_timeout(Duration::from_secs(120))
+      .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+          return attempt.error("上游重定向次数过多");
+        }
+        if crate::registry::validate_public_https_url(attempt.url())
+          .is_err()
+        {
+          return attempt.error("上游重定向目标不合法，已拒绝访问");
+        }
+        attempt.follow()
+      }))
+      .build()?,
+  )
+}
+
 pub async fn run(listen: &str) -> anyhow::Result<()> {
   let token = std::env::var("MIRROR_TOKEN").unwrap_or_default();
   anyhow::ensure!(
     token.len() >= 16,
     "MIRROR_TOKEN 没设或太短（至少 16 个字符）"
   );
-  let client = reqwest::Client::builder()
-    .connect_timeout(Duration::from_secs(15))
-    .read_timeout(Duration::from_secs(120))
-    .build()?;
+  let client = build_mirror_client()?;
   let state = Arc::new(Mirror {
     token,
     client,
@@ -96,7 +122,7 @@ fn strip_token<'a>(
 ) -> Option<&'a str> {
   let rest = match kind {
     Kind::Registry => path.strip_prefix("/v2/")?,
-    Kind::Git => path.strip_prefix('/')?,
+    Kind::Git | Kind::Raw => path.strip_prefix('/')?,
   };
   let (given, rest) = rest.split_once('/')?;
   same(given, token).then_some(rest)
@@ -145,11 +171,14 @@ async fn handle(
   {
     return StatusCode::METHOD_NOT_ALLOWED.into_response();
   }
+  if kind == Kind::Raw && !is_allowed_raw_request(&method, rest) {
+    return StatusCode::METHOD_NOT_ALLOWED.into_response();
+  }
   let query =
     uri.query().map(|q| format!("?{q}")).unwrap_or_default();
   let url = match kind {
     Kind::Registry => format!("{base}/v2/{rest}{query}"),
-    Kind::Git => format!("{base}/{rest}{query}"),
+    Kind::Git | Kind::Raw => format!("{base}/{rest}{query}"),
   };
   let result = match kind {
     Kind::Registry => {
@@ -160,6 +189,7 @@ async fn handle(
         .await
     }
     Kind::Git => git(&m, method, &url, &headers, body).await,
+    Kind::Raw => raw(&m, method, &url, &headers).await,
   };
   match result {
     Ok(resp) => {
@@ -261,6 +291,23 @@ async fn git(
   headers: &HeaderMap,
   body: Body,
 ) -> Result<reqwest::Response, String> {
+  if method == Method::GET || method == Method::HEAD {
+    return copy(
+      headers,
+      &[
+        header::ACCEPT,
+        header::RANGE,
+        header::IF_NONE_MATCH,
+        header::AUTHORIZATION,
+        header::USER_AGENT,
+        header::HeaderName::from_static("git-protocol"),
+      ],
+      m.client.request(method, url),
+    )
+    .send()
+    .await
+    .map_err(|e| e.without_url().to_string());
+  }
   let body: Bytes = axum::body::to_bytes(body, MAX_BODY)
     .await
     .map_err(|e| format!("读请求体失败：{e}"))?;
@@ -283,14 +330,37 @@ async fn git(
     .map_err(|e| e.without_url().to_string())
 }
 
+async fn raw(
+  m: &Mirror,
+  method: Method,
+  url: &str,
+  headers: &HeaderMap,
+) -> Result<reqwest::Response, String> {
+  copy(
+    headers,
+    &[
+      header::ACCEPT,
+      header::RANGE,
+      header::IF_NONE_MATCH,
+      header::AUTHORIZATION,
+      header::USER_AGENT,
+    ],
+    m.client.request(method, url),
+  )
+  .send()
+  .await
+  .map_err(|e| e.without_url().to_string())
+}
+
 /// 上游的回复原样流回去，只带客户端用得到的头。
 fn relay(resp: reqwest::Response) -> Response {
-  const KEEP: [&str; 9] = [
+  const KEEP: [&str; 10] = [
     "link",
     "content-type",
     "content-length",
     "content-encoding",
     "content-range",
+    "content-disposition",
     "accept-ranges",
     "etag",
     "docker-content-digest",
@@ -319,6 +389,28 @@ fn relay(resp: reqwest::Response) -> Response {
     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
+fn safe_owner_or_repo(s: &str) -> bool {
+  !s.is_empty()
+    && !matches!(s, "." | "..")
+    && s
+      .bytes()
+      .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+fn safe_path_segment(s: &str) -> bool {
+  if s.is_empty()
+    || matches!(s, "." | "..")
+    || s.contains('\\')
+    || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+  {
+    return false;
+  }
+  let lower = s.to_ascii_lowercase();
+  !lower.contains("%2e")
+    && !lower.contains("%2f")
+    && !lower.contains("%5c")
+}
+
 fn is_allowed_git_request(
   method: &Method,
   rest: &str,
@@ -330,23 +422,61 @@ fn is_allowed_git_request(
   let Some((repo, action)) = rest.split_once('/') else {
     return false;
   };
-  let component = |s: &str| {
-    !s.is_empty()
-      && !matches!(s, "." | "..")
-      && s
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+  if !safe_owner_or_repo(owner) || !safe_owner_or_repo(repo) {
+    return false;
+  }
+  if matches!(
+    (method, action, query),
+    (
+      &Method::GET,
+      "info/refs",
+      None | Some("" | "service=git-upload-pack")
+    ) | (&Method::POST, "git-upload-pack", None | Some(""))
+  ) {
+    return true;
+  }
+  if !matches!(*method, Method::GET | Method::HEAD) {
+    return false;
+  }
+  if let Some(tail) = action.strip_prefix("releases/download/") {
+    let parts: Vec<&str> = tail.split('/').collect();
+    return parts.len() == 2
+      && safe_path_segment(parts[0])
+      && safe_path_segment(parts[1]);
+  }
+  if let Some(file) = action.strip_prefix("releases/latest/download/")
+  {
+    return !file.contains('/') && safe_path_segment(file);
+  }
+  if let Some(tail) = action.strip_prefix("archive/") {
+    let parts: Vec<&str> = tail.split('/').collect();
+    let archive_ext =
+      [".tar.gz", ".tgz", ".zip", ".tar.xz", ".tar.bz2"]
+        .iter()
+        .any(|ext| tail.ends_with(ext));
+    return !parts.is_empty()
+      && parts.len() <= 6
+      && archive_ext
+      && parts.iter().all(|p| safe_path_segment(p));
+  }
+  false
+}
+
+fn is_allowed_raw_request(method: &Method, rest: &str) -> bool {
+  if !matches!(*method, Method::GET | Method::HEAD) {
+    return false;
+  }
+  let Some((owner, tail)) = rest.split_once('/') else {
+    return false;
   };
-  component(owner)
-    && component(repo)
-    && matches!(
-      (method, action, query),
-      (
-        &Method::GET,
-        "info/refs",
-        None | Some("" | "service=git-upload-pack")
-      ) | (&Method::POST, "git-upload-pack", None | Some(""))
-    )
+  let Some((repo, path)) = tail.split_once('/') else {
+    return false;
+  };
+  if !safe_owner_or_repo(owner) || !safe_owner_or_repo(repo) {
+    return false;
+  }
+  let parts: Vec<&str> = path.split('/').collect();
+  parts.len() >= 2 && parts.iter().all(|p| safe_path_segment(p))
 }
 
 #[cfg(test)]
@@ -451,5 +581,94 @@ async fn mirror_rejects_git_writes_and_preserves_registry_links() {
   assert_eq!(
     relay(reqwest::Response::from(upstream)).headers()[header::LINK],
     link
+  );
+}
+
+#[test]
+fn mirror_extended_registries_releases_and_raw_routing() {
+  for (host, expected_base, expected_kind) in [
+    ("lscr.example.com", "https://lscr.io", Kind::Registry),
+    ("quay.example.com", "https://quay.io", Kind::Registry),
+    ("gcr.example.com", "https://gcr.io", Kind::Registry),
+    (
+      "mcr.example.com",
+      "https://mcr.microsoft.com",
+      Kind::Registry,
+    ),
+    ("k8s.example.com", "https://registry.k8s.io", Kind::Registry),
+    (
+      "raw.example.com",
+      "https://raw.githubusercontent.com",
+      Kind::Raw,
+    ),
+  ] {
+    assert_eq!(upstream(host), Some((expected_base, expected_kind)));
+  }
+
+  let tok = "0123456789abcdef";
+  assert_eq!(
+    strip_token(
+      "/0123456789abcdef/org/repo/main/README.md",
+      Kind::Raw,
+      tok
+    ),
+    Some("org/repo/main/README.md")
+  );
+
+  // Release 附件与源码压缩包（仅 GET/HEAD）
+  for path in [
+    "org/repo/releases/download/v1.2.3/app-linux-amd64.tar.gz",
+    "org/repo/releases/latest/download/app.bin",
+    "org/repo/archive/refs/tags/v1.2.3.tar.gz",
+    "org/repo/archive/refs/heads/main.zip",
+  ] {
+    assert!(is_allowed_git_request(&Method::GET, path, None));
+    assert!(is_allowed_git_request(&Method::HEAD, path, None));
+    assert!(!is_allowed_git_request(&Method::POST, path, None));
+  }
+  for bad in [
+    "org/repo/releases/download/../v1/app.bin",
+    "org/repo/releases/download/v1/%2e%2e/app.bin",
+    "org/repo/releases/download/v1/extra/app.bin",
+    "org/repo/archive/refs/tags/v1.exe",
+    "org/repo/blob/main/README.md",
+  ] {
+    assert!(
+      !is_allowed_git_request(&Method::GET, bad, None),
+      "{bad}"
+    );
+  }
+
+  // Raw 只读与穿越拦截
+  assert!(is_allowed_raw_request(
+    &Method::GET,
+    "org/repo/main/dir/config.yaml"
+  ));
+  assert!(is_allowed_raw_request(
+    &Method::HEAD,
+    "org/repo/refs/heads/main/script.sh"
+  ));
+  assert!(!is_allowed_raw_request(
+    &Method::POST,
+    "org/repo/main/script.sh"
+  ));
+  assert!(!is_allowed_raw_request(
+    &Method::GET,
+    "org/repo/main/..%2fsecret"
+  ));
+  assert!(!is_allowed_raw_request(&Method::GET, "org/repo/only-ref"));
+
+  // Content-Disposition 透传
+  let dl = axum::http::Response::builder()
+    .header(
+      header::CONTENT_DISPOSITION,
+      "attachment; filename=\"app.tar.gz\"",
+    )
+    .body("fixture")
+    .unwrap();
+  assert_eq!(
+    relay(reqwest::Response::from(dl)).headers()
+      [header::CONTENT_DISPOSITION],
+    "attachment; filename=\"app.tar.gz\""
   );
 }

@@ -289,6 +289,9 @@ pub struct BuildSource {
   /// 构建期 BuildKit 密钥映射：`BuildKit secret id -> Wharf 密钥名`。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub build_secrets: BTreeMap<String, String>,
+  /// 构建完成后自动推送到的目标镜像仓库（如 `ghcr.io/org/app` 或 `ghcr.io/org/app:prod`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub push_to: Option<String>,
 }
 
 #[derive(

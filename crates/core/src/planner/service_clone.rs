@@ -312,7 +312,7 @@ pub(crate) async fn plan(
     },
   );
   b.warnings.push("确认外部依赖后再显式启动新服务".into());
-  build_agent_warnings(state, &desired, &mut b)?;
+  build_agent_warnings(state, &desired, &mut b).await?;
   select_planned_service_images(state, &snap, &desired, &mut b)
     .await?;
   let mut planned = finish_plan(

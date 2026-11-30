@@ -461,12 +461,13 @@ pub(crate) struct Builder {
   purge_data: BTreeSet<String>,
 }
 
-fn build_agent_warnings(
+async fn build_agent_warnings(
   state: &AppState,
   desired: &World,
   b: &mut Builder,
 ) -> Result<(), ApiError> {
   let mut warned = BTreeSet::new();
+  let mut push_targets: Vec<(String, String, String)> = Vec::new();
   for step in &b.steps {
     let Step::ServiceUp { service, .. } = &step.step else {
       continue;
@@ -489,6 +490,36 @@ fn build_agent_warnings(
         && !state.hub.supports_build_v3(server)
       {
         return Err(crate::build::old_build_v3_agent(server, what));
+      }
+      if build.push_to.is_some()
+        && !state.hub.supports_registry_v1(server)
+      {
+        return Err(crate::build::old_registry_v1_agent(
+          server,
+          "构建后推送镜像（push_to）",
+        ));
+      }
+    }
+    if let Some(push_to) = &build.push_to
+      && let Ok((host, _, _)) =
+        wharf_api_types::build::parse_push_to(push_to)
+    {
+      push_targets.push((service.clone(), push_to.clone(), host));
+    }
+  }
+  if !push_targets.is_empty() {
+    let configured: BTreeSet<String> = state
+      .db
+      .call(|c| crate::registry_creds::load_all(c))
+      .await?
+      .into_iter()
+      .map(|row| row.host)
+      .collect();
+    for (service, push_to, host) in push_targets {
+      if !configured.contains(&host) {
+        b.warnings.push(format!(
+          "服务 {service} 配置了构建后推送目标 {push_to}，但尚未配置 {host} 的仓库凭据；如为私有仓库请先运行 wharf ops registry set {host} --user <用户名> --secret <密钥>"
+        ));
       }
     }
   }
@@ -1342,7 +1373,7 @@ pub(crate) async fn make_plan_inner(
   for job in adoption.into_values() {
     crate::adopt_data::add_step(&mut b, &desired, job);
   }
-  build_agent_warnings(state, &desired, &mut b)?;
+  build_agent_warnings(state, &desired, &mut b).await?;
   let old_agents: BTreeSet<_> = b
     .steps
     .iter()

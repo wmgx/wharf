@@ -2405,6 +2405,9 @@ fn check_build(name: &str, b: &BuildSource) -> Result<(), ApiError> {
     }
     crate::api::check_secret_name(secret)?;
   }
+  if let Some(push_to) = &b.push_to {
+    wharf_api_types::build::validate_push_to(push_to)?;
+  }
   Ok(())
 }
 
@@ -3409,6 +3412,50 @@ mod tests {
       check_build("app", &bad_secret_id).unwrap_err().code,
       ErrorCode::InvalidInput
     );
+  }
+
+  #[test]
+  fn build_source_push_to_validation_and_zero_drift() {
+    use wharf_api_types::ErrorCode;
+    let legacy_json = json!({
+      "upload": "a".repeat(64),
+      "dockerfile": "Dockerfile"
+    });
+    let legacy: BuildSource =
+      serde_json::from_value(legacy_json.clone()).unwrap();
+    assert!(legacy.push_to.is_none());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("push_to").is_none());
+    let legacy_img = crate::render::build_image("app", &legacy, &[]);
+
+    let mut with_push = legacy.clone();
+    with_push.push_to = Some("ghcr.io/team/app:prod".into());
+    assert!(check_build("app", &with_push).is_ok());
+    assert_ne!(
+      crate::render::build_image("app", &with_push, &[]),
+      legacy_img
+    );
+
+    with_push.push_to = None;
+    assert_eq!(
+      crate::render::build_image("app", &with_push, &[]),
+      legacy_img
+    );
+
+    for bad in [
+      "https://ghcr.io/team/app",
+      "ghcr.io/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "ghcr.io/Team/App",
+      "my-app",
+    ] {
+      let mut invalid = legacy.clone();
+      invalid.push_to = Some(bad.into());
+      assert_eq!(
+        check_build("app", &invalid).unwrap_err().code,
+        ErrorCode::InvalidInput,
+        "push_to={bad}"
+      );
+    }
   }
 
   use wharf_api_types::spec::PortSpec;

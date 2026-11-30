@@ -919,6 +919,7 @@ async fn dispatch_command(
     Command::Route(cmd) => route(c, cmd, j).await,
     Command::Account(cmd) => account(c, cmd, j).await,
     Command::Secret(cmd) => secret(c, cmd, j).await,
+    Command::Registry(cmd) => crate::registry::run(c, cmd, j).await,
     Command::Backup(cmd) => backup(c, cmd, j).await,
     Command::Task(cmd) => {
       Box::pin(crate::task::task(c, cmd, j)).await
