@@ -424,6 +424,7 @@ impl Hub {
       upgrade_pull_v2: false,
       edge_v2: false,
       project_recover_v1: false,
+      troubleshoot_v1: false,
       upgrade_only: false,
     };
     let closed = conn.closed.clone();
