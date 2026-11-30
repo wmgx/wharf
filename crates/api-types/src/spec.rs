@@ -1310,6 +1310,9 @@ pub struct GatewaySpec {
   pub extra_d: BTreeMap<String, String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub scanner: Option<GatewayScannerSpec>,
+  /// 反向隧道的客户端附加配置，只作用于已使用反向隧道的项目。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub frpc: Option<FrpcSpec>,
 }
 
 /// 网关扫描拦截补充规则。仅作用于已开启 block_scanners 的路由。
@@ -1430,6 +1433,57 @@ pub struct Layer4Forward {
   /// 来源 IP / CIDR 白名单（支持 `@server:<机>` 动态跟随；非空时仅放行匹配来源，其余关闭连接）。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub allow_ips: Vec<String>,
+  /// 向 TCP 后端发送的 PROXY Protocol 版本。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proxy_protocol: Option<ProxyProtocol>,
+  /// 在入口终结 TLS，要求客户端使用这个 SNI。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tls_host: Option<String>,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+  V1,
+  V2,
+}
+
+impl ProxyProtocol {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::V1 => "v1",
+      Self::V2 => "v2",
+    }
+  }
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct FrpcSpec {
+  /// 为已有 frp 服务附加的 UDP 端口名，按服务分组。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub udp_ports: BTreeMap<String, Vec<String>>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub compression: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub fast_heartbeat: bool,
 }
 
 /// 网关的证书方式。

@@ -720,3 +720,35 @@ fn dynamic_ip_acl_http_and_layer4_render() {
     "\t\t:5432 {\n\t\t\troute {\n\t\t\t\tproxy 127.0.0.1:5432\n\t\t\t}\n\t\t}\n"
   ));
 }
+
+#[test]
+fn layer4_tls_and_proxy_protocol_preserve_source_checks() {
+  use wharf_api_types::spec::ProxyProtocol;
+  let rendered = caddyfile_with_layer4(
+    "edge",
+    &caddy_gw(),
+    &[],
+    &[Layer4Render {
+      listen: 853,
+      tls_host: Some("dns.example.test".into()),
+      proxy_protocol: Some(ProxyProtocol::V2),
+      upstream: "127.0.0.1:20000".into(),
+      allow_ips_configured: true,
+      allow_ips: vec!["203.0.113.1/32".into()],
+      banned_ips: vec!["203.0.113.2/32".into()],
+      ..Default::default()
+    }],
+    false,
+    None,
+    &[],
+    CaddyFill::default(),
+  );
+  check_caddyfile(&rendered).unwrap();
+  assert!(rendered.contains("@wharf_allow {\n\t\t\t\tremote_ip 203.0.113.1/32\n\t\t\t\ttls sni dns.example.test"));
+  assert!(rendered.contains("route @wharf_allow {\n\t\t\t\ttls\n\t\t\t\tproxy 127.0.0.1:20000 {\n\t\t\t\t\tproxy_protocol v2"));
+  assert!(
+    rendered.find("route @wharf_ban").unwrap()
+      < rendered.find("route @wharf_allow").unwrap()
+  );
+  assert_eq!(rendered.matches("proxy 127.0.0.1:20000").count(), 1);
+}

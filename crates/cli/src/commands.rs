@@ -6187,6 +6187,9 @@ async fn gateway(
       upstream,
       allow_ip,
       clear_allow_ips,
+      proxy_protocol,
+      tls_host,
+      clear_tls_host,
       rm,
       apply,
     } => {
@@ -6199,6 +6202,9 @@ async fn gateway(
         && upstream.is_none()
         && allow_ip.is_empty()
         && !clear_allow_ips
+        && proxy_protocol.is_none()
+        && tls_host.is_none()
+        && !clear_tls_host
       {
         apply.check_read_only()?;
         let list: Vec<_> = spec
@@ -6239,29 +6245,36 @@ async fn gateway(
             parsed_allow.push(entry);
           }
         }
-        let (service, port, upstream, allow_ips) =
+        let old = existing.as_ref();
+        let allow_ips = if clear_allow_ips || !parsed_allow.is_empty()
+        {
+          parsed_allow
+        } else {
+          old.map(|f| f.allow_ips.clone()).unwrap_or_default()
+        };
+        let proxy_protocol = match proxy_protocol.as_deref() {
+          Some("v1") => {
+            Some(wharf_api_types::spec::ProxyProtocol::V1)
+          }
+          Some("v2") => {
+            Some(wharf_api_types::spec::ProxyProtocol::V2)
+          }
+          Some(_) => None,
+          None => old.and_then(|f| f.proxy_protocol),
+        };
+        let tls_host = if clear_tls_host {
+          None
+        } else {
+          tls_host.or_else(|| old.and_then(|f| f.tls_host.clone()))
+        };
+        let (service, port, upstream) =
           if service.is_none() && upstream.is_none() {
-            let Some(old) = existing else {
-              return Err(
-                ApiError::invalid("要给 --service 或 --upstream")
-                  .into(),
-              );
-            };
-            let ips = if clear_allow_ips {
-              Vec::new()
-            } else {
-              parsed_allow
-            };
-            (old.service, old.port, old.upstream, ips)
+            let old = existing.ok_or_else(|| {
+              ApiError::invalid("要给 --service 或 --upstream")
+            })?;
+            (old.service, old.port, old.upstream)
           } else {
-            let ips = if clear_allow_ips {
-              Vec::new()
-            } else if !parsed_allow.is_empty() {
-              parsed_allow
-            } else {
-              existing.map(|e| e.allow_ips).unwrap_or_default()
-            };
-            (service, port, upstream, ips)
+            (service, port, upstream)
           };
         spec.layer4.push(wharf_api_types::spec::Layer4Forward {
           listen,
@@ -6270,6 +6283,8 @@ async fn gateway(
           port,
           upstream,
           allow_ips,
+          proxy_protocol,
+          tls_host,
         });
       }
       spec.layer4.sort_by_key(|f| (f.udp, f.listen));
@@ -6457,6 +6472,7 @@ async fn gateway(
             snippets: Default::default(),
             extra_d: Default::default(),
             scanner: None,
+            frpc: None,
             tunnel_protocol: tunnel_protocol.unwrap_or_default(),
             tunnel_origin,
           }
@@ -9309,6 +9325,27 @@ fn gateway_add_unset() {
 #[test]
 fn gateway_runtime_options_parse() {
   use clap::Parser;
+  let forward = crate::Cli::try_parse_from([
+    "wharf",
+    "gateway",
+    "forward",
+    "edge",
+    "--listen",
+    "9443",
+    "--tls-host",
+    "stream.example.test",
+    "--proxy-protocol",
+    "v2",
+  ])
+  .unwrap();
+  assert!(matches!(
+    forward.command,
+    crate::Command::Gateway(GatewayCmd::Forward {
+      tls_host: Some(_),
+      proxy_protocol: Some(_),
+      ..
+    })
+  ));
   let add = crate::Cli::try_parse_from([
     "wharf",
     "gateway",

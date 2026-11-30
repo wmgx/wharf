@@ -77,12 +77,15 @@ pub fn frps_compose(
   compose(project, FRPS_IMAGE, "frps", config, None, limits)
 }
 
+pub type FrpcProxy = (String, u16, u16, bool);
+
 fn frpc_config(
   server_addr: &str,
   server_port: u16,
-  proxies: &[(String, u16, u16)],
+  proxies: &[FrpcProxy],
   token: &str,
   admin: Option<(u16, &str)>,
+  options: Option<&wharf_api_types::spec::FrpcSpec>,
 ) -> String {
   let mut config = format!(
     "serverAddr = \"{server_addr}\"\nserverPort = {server_port}\nloginFailExit = false\nauth.method = \"token\"\nauth.token = \"{token}\"\ntransport.protocol = \"wss\"\ntransport.tls.enable = true\ntransport.tls.serverName = \"{}\"\ntransport.tls.trustedCaFile = \"{CA_FILE}\"\n",
@@ -93,25 +96,37 @@ fn frpc_config(
       "webServer.addr = \"127.0.0.1\"\nwebServer.port = {port}\nwebServer.user = \"wharf\"\nwebServer.password = \"{password}\"\n"
     ));
   }
-  for (name, local, remote) in proxies {
+  if options.is_some_and(|opts| opts.fast_heartbeat) {
+    config.push_str("transport.heartbeatInterval = 10\ntransport.heartbeatTimeout = 30\n");
+  }
+  for (name, local, remote, udp) in proxies {
+    let protocol = if *udp { "udp" } else { "tcp" };
     config.push_str(&format!(
-      "\n[[proxies]]\nname = \"{name}\"\ntype = \"tcp\"\nlocalIP = \"127.0.0.1\"\nlocalPort = {local}\nremotePort = {remote}\ntransport.useEncryption = true\n"
+      "\n[[proxies]]\nname = \"{name}\"\ntype = \"{protocol}\"\nlocalIP = \"127.0.0.1\"\nlocalPort = {local}\nremotePort = {remote}\ntransport.useEncryption = true\n"
     ));
+    if options.is_some_and(|opts| opts.compression) {
+      config.push_str("transport.useCompression = true\n");
+    }
   }
   config
 }
 
 pub fn frpc_compose(
   project: &str,
-  server_addr: &str,
-  server_port: u16,
-  proxies: &[(String, u16, u16)],
-  token: &str,
-  ca: &str,
+  (server_addr, server_port): (&str, u16),
+  proxies: &[FrpcProxy],
+  (token, ca): (&str, &str),
+  options: Option<&wharf_api_types::spec::FrpcSpec>,
   limits: Option<&Limits>,
 ) -> String {
-  let config =
-    frpc_config(server_addr, server_port, proxies, token, None);
+  let config = frpc_config(
+    server_addr,
+    server_port,
+    proxies,
+    token,
+    None,
+    options,
+  );
   compose(project, FRPC_IMAGE, "frpc", config, Some(ca), limits)
 }
 
@@ -127,9 +142,9 @@ pub fn frpc_render(
   project: &str,
   (server_addr, server_port): (&str, u16),
   admin_port: u16,
-  proxies: &[(String, u16, u16)],
-  token: &str,
-  ca: &str,
+  proxies: &[FrpcProxy],
+  (token, ca): (&str, &str),
+  options: Option<&wharf_api_types::spec::FrpcSpec>,
   limits: Option<&Limits>,
 ) -> FrpcRender {
   let password =
@@ -140,9 +155,15 @@ pub fn frpc_render(
     proxies,
     token,
     Some((admin_port, &password[..32])),
+    options,
   );
+  let heartbeat = if options.is_some_and(|opts| opts.fast_heartbeat) {
+    "\0heartbeat=10/30"
+  } else {
+    ""
+  };
   let base_hash = hash(&format!(
-    "{server_addr}\0{server_port}\0{admin_port}\0{token}\0{ca}"
+    "{server_addr}\0{server_port}\0{admin_port}\0{token}\0{ca}{heartbeat}"
   ));
   let compose = to_yaml(&ComposeFile {
     name: project.into(),
@@ -193,23 +214,68 @@ mod tests {
   use super::*;
 
   #[test]
+  fn frpc_udp_compression_and_heartbeat_are_opt_in() {
+    let proxies = [("demo.dns".into(), 20000, 30000, true)];
+    let plain = frpc_render(
+      "wharf-link-s1",
+      ("203.0.113.1", 443),
+      47401,
+      &proxies,
+      ("test-token", "test-ca"),
+      None,
+      None,
+    );
+    let options = wharf_api_types::spec::FrpcSpec {
+      compression: true,
+      fast_heartbeat: true,
+      ..Default::default()
+    };
+    let enhanced = frpc_render(
+      "wharf-link-s1",
+      ("203.0.113.1", 443),
+      47401,
+      &proxies,
+      ("test-token", "test-ca"),
+      Some(&options),
+      None,
+    );
+    assert!(
+      enhanced
+        .config
+        .contains("type = \"udp\"\nlocalIP = \"127.0.0.1\"")
+    );
+    assert!(
+      enhanced.config.contains("transport.useCompression = true")
+    );
+    assert!(
+      enhanced.config.contains("transport.heartbeatInterval = 10")
+    );
+    assert!(
+      enhanced.config.contains("transport.heartbeatTimeout = 30")
+    );
+    assert!(!plain.config.contains("useCompression"));
+    assert_ne!(plain.compose, enhanced.compose);
+  }
+
+  #[test]
   fn only_connection_settings_change_the_compose() {
-    let render = |proxies: &[(_, _, _)], token: &str| {
+    let render = |proxies: &[FrpcProxy], token: &str| {
       frpc_render(
         "wharf-link-s1",
         ("203.0.113.1", 443),
         47401,
         proxies,
-        token,
-        "fixture-ca",
+        (token, "fixture-ca"),
+        None,
         None,
       )
     };
-    let one = render(&[("app.http".into(), 80, 30000)], "fixture-a");
+    let one =
+      render(&[("app.http".into(), 80, 30000, false)], "fixture-a");
     let two = render(
       &[
-        ("app.http".into(), 80, 30000),
-        ("app2.http".into(), 81, 30001),
+        ("app.http".into(), 80, 30000, false),
+        ("app2.http".into(), 81, 30001, false),
       ],
       "fixture-a",
     );

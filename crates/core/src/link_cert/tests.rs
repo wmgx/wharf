@@ -187,17 +187,16 @@ fn frp_uses_inline_configs_and_encrypts_every_proxy() {
   let rotated = auth::new_token();
   let (ca, _) = generate_ca(OffsetDateTime::now_utc()).unwrap();
   let proxies = [
-    ("app.http".into(), 20000, 30000),
-    ("app.admin".into(), 20001, 30001),
+    ("app.http".into(), 20000, 30000, false),
+    ("app.admin".into(), 20001, 30001, false),
   ];
   let client = |secret| {
     render::frpc_compose(
       "wharf-link-s1",
-      "203.0.113.1",
-      443,
+      ("203.0.113.1", 443),
       &proxies,
-      secret,
-      &ca.pem(),
+      (secret, &ca.pem()),
+      None,
       None,
     )
   };
