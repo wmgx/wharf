@@ -565,7 +565,7 @@ fn wildcard_route_dns_and_caddy_render() {
     1
   );
   let blk = site_block(&rendered.config, "*.s3.example.test");
-  assert!(blk.contains("dns acme_dns"));
+  assert!(blk.contains("dns acmedns"));
   assert!(blk.contains("zone wharf___s3_example_test"));
   assert!(blk.contains("reverse_proxy 127.0.0.1:20001"));
   assert!(!blk.contains("\tabort\n"));

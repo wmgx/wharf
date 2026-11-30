@@ -33,13 +33,13 @@ fn parse_and_edit_advanced_route_commands() {
     "10.0.0.2:8080",
     "--add-backup",
     "10.0.0.3:8080",
-    "--retry-duration",
+    "--retry-secs",
     "10",
     "--retry-interval-ms",
     "400",
     "--retries",
     "3",
-    "--timeout",
+    "--timeout-secs",
     "60",
     "--max-in-flight",
     "32",
@@ -72,8 +72,9 @@ fn parse_and_edit_advanced_route_commands() {
     "api.example.test",
     "--rm-backup",
     "10.0.0.2:8080",
-    "--no-retry",
-    "--clear-max-in-flight",
+    "--retry-secs",
+    "0",
+    "--unset-max-in-flight",
   ])
   .unwrap();
   let Command::Route(RouteCmd::Upstream(up_args2)) = cli.command
