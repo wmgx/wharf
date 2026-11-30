@@ -199,6 +199,19 @@ pub fn sanitize_report(r: &mut AgentReport) {
       clean(s, 128);
     }
   }
+  if let Some(rt) = &mut r.egress_runtime {
+    if let Some(bind) = &mut rt.serve_bind {
+      clean(bind, 64);
+    }
+    rt.exits.truncate(16);
+    for exit in &mut rt.exits {
+      clean(exit, 128);
+    }
+    rt.domains.truncate(256);
+    for d in &mut rt.domains {
+      clean(d, 256);
+    }
+  }
   sanitize_log_hits(&mut r.log_hits);
   if let Some(m) = &mut r.metrics {
     sanitize_metrics(m);
@@ -244,6 +257,16 @@ pub(crate) fn sanitize_metrics(m: &mut Metrics) {
   m.swap_in_ps = m.swap_in_ps.map(nonnegative_f64);
   m.swap_out_ps = m.swap_out_ps.map(nonnegative_f64);
   m.pgmajfault_ps = m.pgmajfault_ps.map(nonnegative_f64);
+  m.oom_events.truncate(64);
+  for ev in &mut m.oom_events {
+    clean(&mut ev.container, 128);
+    for field in [&mut ev.project, &mut ev.service, &mut ev.task]
+      .into_iter()
+      .flatten()
+    {
+      clean(field, 128);
+    }
+  }
 }
 
 fn nonnegative(n: f32) -> f32 {
@@ -395,6 +418,31 @@ pub fn filter_owned_metrics(
     oom.retain(|p| services.contains(p.as_str()));
     oom.truncate(64);
   }
+  m.oom_events.retain(|ev| {
+    if let Some(project) = ev.project.as_deref() {
+      services.contains(project)
+        || gateways.contains(project)
+        || is_owned_infra_project(project)
+    } else if ev.task.as_deref().is_some_and(|t| !t.is_empty()) {
+      true
+    } else {
+      ev.container == "wharf-agent"
+        || ev.container == "wharf-core"
+        || ev.container.starts_with("wharf-agent-")
+        || ev.container.starts_with("wharf-core-")
+    }
+  });
+  m.oom_events.truncate(64);
+}
+
+fn is_owned_infra_project(project: &str) -> bool {
+  matches!(
+    project,
+    "wharf-link"
+      | "wharf-tailscale"
+      | "wharf-backup"
+      | "wharf-backup-core"
+  ) || project.starts_with("wharf-link-")
 }
 
 fn trim_map<V>(map: &mut BTreeMap<String, V>, max: usize) {
@@ -497,6 +545,7 @@ pub async fn record_report(
     }
     if let Some(m) = &mut stored.metrics {
       m.oom = None;
+      m.oom_events.clear();
       m.hosts.clear();
       m.net_rx_bytes = None;
       m.net_tx_bytes = None;

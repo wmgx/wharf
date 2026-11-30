@@ -5,9 +5,9 @@
 //! 测量要遍历文件，放在低优先级的辅助容器里跑，一天一次。
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
-  sync::Arc,
-  time::Duration,
+  collections::{BTreeMap, BTreeSet, HashMap},
+  sync::{Arc, Mutex},
+  time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,7 +18,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   agent::{AgentOp, DeletedFileEntry, ServiceDisk},
   view::{DiskRow, DiskView, Perm},
 };
@@ -33,13 +33,58 @@ use crate::{
 };
 
 const EVERY_MS: i64 = 24 * 3600 * 1000;
-const SETTING: &str = "disk.measured_at";
+const LEGACY_SETTING: &str = "disk.measured_at";
+const FAIL_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const DAY_MS: i64 = 24 * 3600 * 1000;
 const WRITABLE_WARN_BYTES: u64 = 512 * 1024 * 1024;
 const WRITABLE_DAY_WARN_BYTES: i64 = 200 * 1024 * 1024;
 const WRITABLE_TOP_NOTE_BYTES: u64 = 256 * 1024 * 1024;
 const GHOST_MIN_BYTES: u64 = 10 * 1024 * 1024;
 const GHOST_WARN_BYTES: u64 = 100 * 1024 * 1024;
+
+static MEASURING: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+static FAILED_AT: Mutex<Option<HashMap<String, Instant>>> =
+  Mutex::new(None);
+
+struct MeasureGuard(String);
+
+impl Drop for MeasureGuard {
+  fn drop(&mut self) {
+    if let Ok(mut g) = MEASURING.lock()
+      && let Some(set) = g.as_mut()
+    {
+      set.remove(&self.0);
+    }
+  }
+}
+
+fn try_lock_server(server: &str) -> Option<MeasureGuard> {
+  let mut g = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+  let set = g.get_or_insert_with(BTreeSet::new);
+  set
+    .insert(server.to_string())
+    .then(|| MeasureGuard(server.to_string()))
+}
+
+fn in_fail_cooldown(server: &str) -> bool {
+  let g = FAILED_AT.lock().unwrap_or_else(|e| e.into_inner());
+  g.as_ref()
+    .and_then(|m| m.get(server))
+    .is_some_and(|at| at.elapsed() < FAIL_COOLDOWN)
+}
+
+fn mark_failed(server: &str) {
+  let mut g = FAILED_AT.lock().unwrap_or_else(|e| e.into_inner());
+  g.get_or_insert_with(HashMap::new)
+    .insert(server.to_string(), Instant::now());
+}
+
+fn clear_failed(server: &str) {
+  let mut g = FAILED_AT.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some(m) = g.as_mut() {
+    m.remove(server);
+  }
+}
 
 #[derive(Serialize, Deserialize)]
 struct GhostCache {
@@ -51,37 +96,62 @@ fn ghost_setting_key(server: &str) -> String {
   format!("disk.ghost.{server}")
 }
 
+pub(crate) fn measured_setting_key(server: &str) -> String {
+  format!("disk.measured_at.{server}")
+}
+
+pub(crate) fn last_measured_at_sync(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<i64, ApiError> {
+  if let Some(v) = db::setting(c, &measured_setting_key(server))?
+    .and_then(|s| s.parse::<i64>().ok())
+  {
+    return Ok(v);
+  }
+  Ok(
+    db::setting(c, LEGACY_SETTING)?
+      .and_then(|s| s.parse::<i64>().ok())
+      .unwrap_or(0),
+  )
+}
+
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(600)).await;
     loop {
-      if let Some(_write) =
-        state.core_move.background_write("采集磁盘使用")
+      if !state.core_move.frozen()
+        && let Ok(snap) = snapshot::load(&state.db).await
       {
-        let last = state
-          .db
-          .call(|c| db::setting(c, SETTING))
-          .await
-          .ok()
-          .flatten()
-          .and_then(|v| v.parse::<i64>().ok())
-          .unwrap_or(0);
-        if now_ms() - last >= EVERY_MS {
-          let at = now_ms().to_string();
-          let _ = state
+        let now = now_ms();
+        for server in snap.world.servers.keys() {
+          if state.core_move.frozen() {
+            break;
+          }
+          if !state.hub.is_online(server) || in_fail_cooldown(server)
+          {
+            continue;
+          }
+          let srv = server.clone();
+          let last = state
             .db
-            .call(move |c| db::set_setting(c, SETTING, Some(&at)))
-            .await;
-          if let Ok(snap) = snapshot::load(&state.db).await {
-            for server in snap.world.servers.keys() {
-              if state.hub.is_online(server)
-                && let Err(e) = measure(&state, server).await
-              {
-                tracing::warn!(
-                  "测量 {server} 的磁盘占用失败：{}",
-                  e.message
-                );
-              }
+            .call(move |c| last_measured_at_sync(c, &srv))
+            .await
+            .unwrap_or(0);
+          if now - last < EVERY_MS {
+            continue;
+          }
+          let Some(_guard) = try_lock_server(server) else {
+            continue;
+          };
+          match measure_locked(&state, server, true).await {
+            Ok(()) => clear_failed(server),
+            Err(e) => {
+              mark_failed(server);
+              tracing::warn!(
+                "测量 {server} 的磁盘占用失败：{}",
+                e.message
+              );
             }
           }
         }
@@ -91,12 +161,16 @@ pub fn spawn(state: Arc<AppState>) {
   });
 }
 
-/// 测一台机器并记打点。
-async fn measure(
+/// 测一台机器并记打点（调用方须已持有该机 MeasureGuard）。
+async fn measure_locked(
   state: &AppState,
   server: &str,
+  background: bool,
 ) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
+  if !snap.world.servers.contains_key(server) {
+    return Err(server_not_found(server));
+  }
   let services: Vec<String> = snap
     .world
     .services
@@ -143,7 +217,17 @@ async fn measure(
   } else {
     None
   };
+  let _bg = if background {
+    match state.core_move.background_write("采集磁盘使用") {
+      Some(w) => Some(w),
+      None => return Ok(()),
+    }
+  } else {
+    None
+  };
   let ghost_key = ghost_setting_key(server);
+  let measured_key = measured_setting_key(server);
+  let at_str = at.to_string();
   state
     .db
     .call(move |c| {
@@ -166,6 +250,7 @@ async fn measure(
           db::set_setting(c, &ghost_key, Some(&raw))?;
         }
       }
+      db::set_setting(c, &measured_key, Some(&at_str))?;
       Ok(())
     })
     .await
@@ -240,7 +325,18 @@ pub async fn measure_now(
   Path(server): Path<String>,
 ) -> ApiResult<DiskView> {
   auth.require(Perm::Plan)?;
-  measure(&s, &server).await?;
+  let snap = snapshot::load(&s.db).await?;
+  if !snap.world.servers.contains_key(&server) {
+    return Err(server_not_found(&server).into());
+  }
+  let _guard = try_lock_server(&server).ok_or_else(|| {
+    ApiError::new(
+      ErrorCode::Busy,
+      format!("服务器 {server} 正在测量磁盘占用，请稍后再试"),
+    )
+  })?;
+  measure_locked(&s, &server, false).await?;
+  clear_failed(&server);
   show(State(s), auth, Path(server)).await
 }
 
@@ -364,7 +460,7 @@ async fn view(
       };
       let now = now_ms();
       let mut rows = Vec::new();
-      let mut row = |name: String, subject: &str, kinds: &[&str], shared: bool| -> Result<(), ApiError> {
+      let make_row = |name: String, subject: &str, kinds: &[&str], shared: bool| -> Result<Option<DiskRow>, ApiError> {
         let mut parts = [0u64; 4];
         let mut at = None;
         for (i, k) in kinds.iter().enumerate() {
@@ -373,7 +469,7 @@ async fn view(
             at = Some(at.map_or(t, |a: i64| a.max(t)));
           }
         }
-        let Some(at) = at else { return Ok(()) };
+        let Some(at) = at else { return Ok(None) };
         let total: u64 = parts.iter().sum();
         let ago = |ms: i64| -> Result<Option<i64>, ApiError> {
           let mut sum = 0f64;
@@ -405,7 +501,7 @@ async fn view(
           "容器可写层过大，检查是否忘挂卷或应将临时目录改用 tmpfs"
             .into()
         });
-        rows.push(DiskRow {
+        Ok(Some(DiskRow {
           name,
           shared,
           data,
@@ -418,19 +514,23 @@ async fn view(
           writable_day,
           writable_hint,
           at,
-        });
-        Ok(())
+        }))
       };
       for svc in &services {
-        row(
+        if let Some(r) = make_row(
           svc.clone(),
           svc,
           &["disk.data", "disk.logs", "disk.vols", "disk.rw"],
           false,
-        )?;
+        )? {
+          rows.push(r);
+        }
       }
+      let service_count = rows.len();
       let restore = format!("{server}/.wharf-restore");
-      row("恢复保留（.wharf-restore）".into(), &restore, &["disk.data"], false)?;
+      if let Some(r) = make_row("恢复保留（.wharf-restore）".into(), &restore, &["disk.data"], false)? {
+        rows.push(r);
+      }
       let prefix = format!("{server}/");
       let mut stmt = c
         .prepare("SELECT DISTINCT subject FROM points WHERE name = 'disk.shared' AND subject LIKE ?1")
@@ -442,14 +542,28 @@ async fn view(
         .map_err(sql_err)?;
       for subject in shared {
         let name = subject.trim_start_matches(&prefix).to_string();
-        row(name, &subject, &["disk.shared"], true)?;
+        if let Some(r) = make_row(name, &subject, &["disk.shared"], true)? {
+          rows.push(r);
+        }
       }
-      // "上一次测量"之前的点（每天一次）：只留最近一次测量里出现的行。
-      let latest = rows.iter().map(|r| r.at).max();
-      if let Some(latest) = latest {
-        rows.retain(|r| latest - r.at < 3600 * 1000);
+      // 当前属于本机的服务行永不因其他服务刚迁入或有更新时间戳而被 1 小时窗口抹空；
+      // 仅对本机扫描产生的共用卷与 .wharf-restore 按最近一次扫描时间裁剪已消失项。
+      let mut aux_rows = rows.split_off(service_count);
+      let server_measured =
+        db::setting(c, &measured_setting_key(&server))?
+          .and_then(|s| s.parse::<i64>().ok());
+      let aux_latest = aux_rows
+        .iter()
+        .map(|r| r.at)
+        .chain(server_measured)
+        .max()
+        .or_else(|| rows.iter().map(|r| r.at).max());
+      if let Some(ref_at) = aux_latest {
+        aux_rows.retain(|r| ref_at.saturating_sub(r.at) < 3600 * 1000);
       }
-      rows.retain(|r| r.name != "恢复保留（.wharf-restore）" || r.total > 0);
+      aux_rows.retain(|r| r.name != "恢复保留（.wharf-restore）" || r.total > 0);
+      rows.extend(aux_rows);
+      let latest = rows.iter().map(|r| r.at).chain(server_measured).max();
       rows.sort_by(|a, b| b.week.unwrap_or(0).cmp(&a.week.unwrap_or(0)).then(b.total.cmp(&a.total)));
       let ghost_cache = db::setting(c, &ghost_setting_key(&server))?
         .and_then(|raw| serde_json::from_str::<GhostCache>(&raw).ok());
@@ -576,5 +690,77 @@ mod tests {
     let summary = ghost_summary(&state, "s1").await.unwrap();
     assert!(summary.contains("300 MB"));
     assert!(summary.contains("blog"));
+  }
+
+  #[tokio::test]
+  async fn disk_per_server_timestamp_view_keeps_services_and_locks_measure()
+   {
+    let state = crate::rules::tests::test_state();
+    let now = now_ms();
+    let old = now - 6 * 3600 * 1000;
+    state
+      .db
+      .call(move |c| {
+        db::set_setting(c, LEGACY_SETTING, Some(&old.to_string()))?;
+        db::set_setting(
+          c,
+          &measured_setting_key("s1"),
+          Some(&now.to_string()),
+        )?;
+        // 服务 old_svc 6 小时前测过，migrated_svc 刚刚迁入并在别机测过；
+        // 旧版 1 小时窗口会把 old_svc 抹空，修后必须保留两行。
+        c.execute(
+          "INSERT INTO points (name, subject, at, value) VALUES ('disk.data', 'old_svc', ?1, 500)",
+          params![old],
+        )
+        .map_err(sql_err)?;
+        c.execute(
+          "INSERT INTO points (name, subject, at, value) VALUES ('disk.data', 'migrated_svc', ?1, 100)",
+          params![now],
+        )
+        .map_err(sql_err)?;
+        // 过期共用卷（6 小时前，而 s1 刚测过）应被裁掉。
+        c.execute(
+          "INSERT INTO points (name, subject, at, value) VALUES ('disk.shared', 's1/stale_vol', ?1, 999)",
+          params![old],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    // 按机读取时间戳：s1 读独立值，s2 回退旧键。
+    let (t1, t2) = state
+      .db
+      .call(|c| {
+        Ok((
+          last_measured_at_sync(c, "s1")?,
+          last_measured_at_sync(c, "s2")?,
+        ))
+      })
+      .await
+      .unwrap();
+    assert_eq!(t1, now);
+    assert_eq!(t2, old);
+
+    let v = view(
+      &state,
+      "s1",
+      vec!["old_svc".into(), "migrated_svc".into()],
+    )
+    .await
+    .unwrap();
+    let names: Vec<_> =
+      v.rows.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"old_svc"));
+    assert!(names.contains(&"migrated_svc"));
+    assert!(!names.contains(&"stale_vol"));
+
+    // 按机互斥锁。
+    let g1 = try_lock_server("lock-test-srv").unwrap();
+    assert!(try_lock_server("lock-test-srv").is_none());
+    drop(g1);
+    assert!(try_lock_server("lock-test-srv").is_some());
   }
 }

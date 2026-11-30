@@ -123,6 +123,9 @@ pub(super) fn simulate_evacuation(
 
     let mut manual_data_blockers = Vec::new();
     for m in crate::data::mounts(name, &row.spec) {
+      if crate::data::is_readonly_system_mount(&m) {
+        continue;
+      }
       match m.kind {
         DataKind::ExternalDir => manual_data_blockers
           .push(format!("外部目录：{} -> {}", m.source, m.target)),

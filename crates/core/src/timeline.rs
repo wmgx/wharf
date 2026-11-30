@@ -189,24 +189,48 @@ fn read(
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
   );
+  let mem_subject = format!("服务 {name}");
+  let unit_prefix = format!("{name}:");
   let mut stmt = c.prepare(
       "SELECT at, title, ok FROM (
          SELECT at, title, ok, DENSE_RANK() OVER (ORDER BY at DESC) AS page
-         FROM alert_history WHERE subject = ?1 AND source IN ('container_restarting', 'monitor_failed', 'http_5xx', 'svc_mem_near_limit', 'oom_killed') AND at < ?2
+         FROM alert_history
+         WHERE at < ?2 AND (
+           (subject = ?1 AND (
+             source IN (
+               'container_restarting', 'monitor_failed', 'http_5xx',
+               'svc_mem_near_limit', 'oom_killed', 'heartbeat_late',
+               'backup_spike', 'crash_guard', 'backup', 'heal',
+               'auto_update', 'update'
+             )
+             OR source IN (SELECT name FROM alert_custom_rules WHERE service = ?1)
+           ))
+           OR (source = 'mem_forecast' AND subject = ?4)
+           OR (source IN ('port_down', 'log_keyword') AND substr(subject, 1, length(?5)) = ?5)
+         )
        ) WHERE page <= ?3 ORDER BY at DESC",
     )?;
   rows.extend(
     stmt
-      .query_map(params![name, before, limit as i64 + 1], |r| {
-        Ok(TimelineItem {
-          at: r.get(0)?,
-          kind: "alert".into(),
-          title: r.get(1)?,
-          ok: Some(r.get(2)?),
-          actor: None,
-          detail: None,
-        })
-      })?
+      .query_map(
+        params![
+          name,
+          before,
+          limit as i64 + 1,
+          mem_subject,
+          unit_prefix
+        ],
+        |r| {
+          Ok(TimelineItem {
+            at: r.get(0)?,
+            kind: "alert".into(),
+            title: r.get(1)?,
+            ok: Some(r.get(2)?),
+            actor: None,
+            detail: None,
+          })
+        },
+      )?
       .collect::<rusqlite::Result<Vec<_>>>()?,
   );
   let mut stmt = c.prepare(
@@ -229,30 +253,34 @@ fn read(
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
   );
+  let audit_prefix = format!("/api/services/{name}/");
   let mut stmt = c.prepare(
       "SELECT at, actor, method, path, status FROM (
          SELECT at, actor, method, path, status, DENSE_RANK() OVER (ORDER BY at DESC) AS page
-         FROM audit_log WHERE kind = 'api' AND path LIKE '/api/services/' || ?1 || '/%' AND at < ?2
+         FROM audit_log WHERE kind = 'api' AND substr(path, 1, length(?4)) = ?4 AND at < ?2
        ) WHERE page <= ?3 ORDER BY at DESC",
     )?;
   rows.extend(
     stmt
-      .query_map(params![name, before, limit as i64 + 1], |r| {
-        let path: String = r.get(3)?;
-        let prefix = format!("/api/services/{name}");
-        Ok(TimelineItem {
-          at: r.get(0)?,
-          kind: "op".into(),
-          title: format!(
-            "{} {}",
-            r.get::<_, String>(2)?,
-            &path[prefix.len()..]
-          ),
-          ok: Some(r.get::<_, u16>(4)? < 400),
-          actor: Some(r.get(1)?),
-          detail: None,
-        })
-      })?
+      .query_map(
+        params![name, before, limit as i64 + 1, audit_prefix],
+        |r| {
+          let path: String = r.get(3)?;
+          let prefix = format!("/api/services/{name}");
+          Ok(TimelineItem {
+            at: r.get(0)?,
+            kind: "op".into(),
+            title: format!(
+              "{} {}",
+              r.get::<_, String>(2)?,
+              &path[prefix.len()..]
+            ),
+            ok: Some(r.get::<_, u16>(4)? < 400),
+            actor: Some(r.get(1)?),
+            detail: None,
+          })
+        },
+      )?
       .collect::<rusqlite::Result<Vec<_>>>()?,
   );
   Ok(rows)
@@ -354,4 +382,40 @@ async fn rebind_exec_task_preserves_timeline() {
     assert!(read(c, "web", Some("other"), i64::MAX, 10).map_err(sql_err)?.is_empty());
     Ok(())
   }).await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn timeline_includes_p13_alerts_and_escapes_underscore_service_audit()
+ {
+  let db = crate::db::Db::memory();
+  db.call(|c| {
+    c.execute_batch(
+      "INSERT INTO alert_history (at, source, subject, title, ok) VALUES
+        (100, 'heartbeat_late', 'app_a', '心跳超时', 0),
+        (101, 'port_down', 'app_a:web', '端口不通', 0),
+        (102, 'log_keyword', 'app_a:err', '日志命中', 0),
+        (103, 'mem_forecast', '服务 app_a', '内存预计满', 0),
+        (104, 'crash_guard', 'app_a', '崩溃回滚', 0),
+        (105, 'port_down', 'app_a2:web', '其他服务端口', 0);
+       INSERT INTO audit_log (at, kind, actor, method, path, status) VALUES
+        (200, 'api', 'admin', 'POST', '/api/services/app_a/restart', 200),
+        (201, 'api', 'admin', 'POST', '/api/services/appxa/restart', 200);",
+    )
+    .map_err(sql_err)?;
+    let rows = read(c, "app_a", None, i64::MAX, 50).map_err(sql_err)?;
+    let titles: Vec<_> = rows.iter().map(|r| r.title.as_str()).collect();
+    assert!(titles.contains(&"心跳超时"));
+    assert!(titles.contains(&"端口不通"));
+    assert!(titles.contains(&"日志命中"));
+    assert!(titles.contains(&"内存预计满"));
+    assert!(titles.contains(&"崩溃回滚"));
+    assert!(!titles.contains(&"其他服务端口"));
+    let ops: Vec<_> = rows.iter().filter(|r| r.kind == "op").collect();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].at, 200);
+    Ok(())
+  })
+  .await
+  .unwrap();
 }

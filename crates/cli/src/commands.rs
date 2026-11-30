@@ -535,7 +535,7 @@ async fn dispatch_command(
         unset_volume: vec![],
         build: Box::new(BuildArgs {
           dir: Some(dir),
-          opts: build,
+          opts: *build,
           ..Default::default()
         }),
         ops,
@@ -637,7 +637,7 @@ async fn dispatch_command(
     Command::Config { cmd } => {
       crate::config_cmd::run(c, cmd, j).await
     }
-    Command::Audit(args) => crate::audit::audit(c, args, j).await,
+    Command::Audit(args) => crate::audit::audit(c, *args, j).await,
     Command::ShellLog { server, limit } => {
       shell_log(c, server, limit, j).await
     }
@@ -3197,9 +3197,14 @@ pub(crate) async fn show_logs(
         meta["available"]
       );
     }
+    let trunc = if v["truncated"].as_bool() == Some(true) {
+      "，已截断"
+    } else {
+      ""
+    };
     if let Some(groups) = v["groups"].as_array() {
       if groups.is_empty() {
-        println!("没有报错（看了 {} 行）", v["scanned"]);
+        println!("没有报错（看了 {} 行{trunc}）", v["scanned"]);
       }
       for g in groups {
         println!(
@@ -3213,7 +3218,7 @@ pub(crate) async fn show_logs(
     } else if !crate::log_options::print_rows(v) {
       print!("{}", v["logs"].as_str().unwrap_or_default());
       if let Some(n) = v["matched"].as_u64() {
-        eprintln!("命中 {n} 行（看了 {} 行）", v["scanned"]);
+        eprintln!("命中 {n} 行（看了 {} 行{trunc}）", v["scanned"]);
       }
     }
     if let Some(hint) = v["hint"].as_str() {
@@ -4457,14 +4462,7 @@ async fn service(
         |v| v.iter().map(|d| d.id.to_string()).collect(),
         |v| {
           for d in v {
-            let images: Vec<String> = d
-              .commit
-              .iter()
-              .map(|c| format!("commit {}", &c[..c.len().min(12)]))
-              .chain(d.images.iter().map(|i| {
-                i.digest.clone().unwrap_or_else(|| i.image.clone())
-              }))
-              .collect();
+            let images = format_deployment_images(d);
             println!(
               "#{} {} {} {}  {}",
               d.id,
@@ -6572,7 +6570,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
               .as_deref()
               .or(r.spec.upstream.as_deref())
               .unwrap_or(&r.spec.service),
-            r.gateway.as_deref().unwrap_or("-"),
+            r.live_gateway
+              .as_deref()
+              .or(r.gateway.as_deref())
+              .unwrap_or("-"),
             failover_label(r),
             r.spec
               .expires_at
@@ -9196,6 +9197,38 @@ fn parse_volume_arg_handles_local_shared_alias_and_ro() {
   assert!(parse_volume_arg("a:b:c:/x").is_err());
 }
 
+fn format_deployment_images(d: &DeploymentView) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(c) = d.commit.as_deref().filter(|s| !s.is_empty()) {
+    out.push(format!("commit {}", &c[..c.len().min(12)]));
+  }
+  if let Some(Source::Build(build)) =
+    d.spec.as_ref().map(|s| &s.source)
+    && let Some(upload) =
+      build.upload.as_deref().filter(|s| !s.is_empty())
+  {
+    out.push(format!("upload {}", &upload[..upload.len().min(12)]));
+  }
+  for i in &d.images {
+    if let Some(digest) = &i.digest {
+      out.push(digest.clone());
+    } else {
+      let short_id =
+        i.id.strip_prefix("sha256:").unwrap_or(i.id.as_str()).trim();
+      if short_id.is_empty() {
+        out.push(i.image.clone());
+      } else {
+        out.push(format!(
+          "{} ({})",
+          i.image,
+          &short_id[..short_id.len().min(12)]
+        ));
+      }
+    }
+  }
+  out
+}
+
 #[test]
 fn gateway_add_unset() {
   assert_eq!(gateway_text(Some(" ".into()), false), Some(None));
@@ -9240,6 +9273,41 @@ fn gateway_runtime_options_parse() {
   );
 }
 
+#[test]
+fn service_history_shows_upload_fingerprint_and_image_id() {
+  let dep = DeploymentView {
+    started: true,
+    id: 7,
+    service: "web".into(),
+    original_service: None,
+    server: "s1".into(),
+    run_id: "run_1".into(),
+    compose: String::new(),
+    images: vec![wharf_api_types::agent::ImageInfo {
+      image: "wharf-build/web:local".into(),
+      id: "sha256:abcdef0123456789fedcba".into(),
+      digest: None,
+    }],
+    spec: Some(
+      serde_json::from_value(json!({
+        "server": "s1",
+        "source": { "build": { "upload": "99887766554433221100" } }
+      }))
+      .unwrap(),
+    ),
+    hash: "h".into(),
+    created_at: chrono::Utc::now(),
+    commit: None,
+  };
+  let parts = format_deployment_images(&dep);
+  assert_eq!(
+    parts,
+    vec![
+      "upload 998877665544",
+      "wharf-build/web:local (abcdef012345)",
+    ]
+  );
+}
 #[cfg(test)]
 #[path = "commands/review_tests.rs"]
 mod review_tests;

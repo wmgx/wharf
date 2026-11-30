@@ -46,6 +46,16 @@ pub fn cert_meta(host: &str) -> Option<CertProbeMeta> {
   CERT_META.lock().ok()?.get(host).cloned()
 }
 
+fn cert_expired(host: &str, title: &str) -> bool {
+  if title.contains("已过期") || title.contains("已到期") {
+    return true;
+  }
+  if last(host).and_then(|p| p.cert_days).is_some_and(|d| d <= 0) {
+    return true;
+  }
+  cert_meta(host).is_some_and(|m| m.expires_at <= chrono::Utc::now())
+}
+
 /// 连续失败够次数的域名。
 pub fn issues(world: &crate::world::World) -> Vec<Issue> {
   ["domain_down", "cert_expiring"]
@@ -64,13 +74,17 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
         .map(move |(name, title)| {
           let (alert, ack) = crate::rules::issue_alert(rule, &name);
           let down = rule == "domain_down";
+          let level = if down
+            || (rule == "cert_expiring"
+              && cert_expired(&name, &title))
+          {
+            IssueLevel::Fault
+          } else {
+            IssueLevel::Warn
+          };
           Issue {
             code: if down { "route_down" } else { rule }.into(),
-            level: if down {
-              IssueLevel::Fault
-            } else {
-              IssueLevel::Warn
-            },
+            level,
             subject: Some(IssueSubject {
               kind: "route".into(),
               name,
@@ -176,8 +190,9 @@ async fn observe_one(
   };
   let ok = web.status != CheckStatus::Bad;
   let host = r.hostname.clone();
-  let cert_days =
-    r.cert_expires.map(|t| (t - chrono::Utc::now()).num_days());
+  let cert_days = r
+    .cert_expires
+    .map(|t| crate::link_cert::days_left(t, chrono::Utc::now()));
   if let Ok(mut m) = LAST.lock() {
     if m
       .get(&host)
@@ -324,4 +339,67 @@ async fn manual_failures_do_not_count_as_scheduled_failures() {
   route.checks[0].status = CheckStatus::Skip;
   observe_routes(&state, &[route]).await;
   assert!(last(host).is_none());
+}
+
+#[tokio::test]
+async fn expired_cert_is_fault_and_half_day_rounds_up() {
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  crate::rules::tests::reset_memory();
+  let state = crate::rules::tests::test_state();
+  let host = "p30-8-cert.example.test";
+  let now = chrono::Utc::now();
+  // 剩余 12 小时不应截断为 0 天（误报已过期）。
+  let half_day = RouteDiagnosis {
+    hostname: host.into(),
+    url: format!("https://{host}"),
+    checks: vec![crate::doctor::check(
+      "https",
+      host,
+      CheckStatus::Ok,
+      "HTTP 200",
+    )],
+    cert_expires: Some(now + chrono::TimeDelta::hours(12)),
+    domain_expires: None,
+    edge_app: None,
+  };
+  observe_one(&state, &half_day, true, true).await;
+  assert_eq!(last(host).unwrap().cert_days, Some(1));
+
+  // 已过期证书必须升级为 Fault。
+  let expired = RouteDiagnosis {
+    cert_expires: Some(now - chrono::TimeDelta::hours(2)),
+    ..half_day
+  };
+  observe_one(&state, &expired, true, true).await;
+  let world = crate::world::World::from_rows(vec![
+    crate::db::ResourceRow {
+      kind: "server".into(),
+      name: "s1".into(),
+      spec: serde_json::json!({}),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+    crate::db::ResourceRow {
+      kind: "gateway".into(),
+      name: "gw1".into(),
+      spec: serde_json::json!({"server": "s1", "kind": "caddy"}),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+    crate::db::ResourceRow {
+      kind: "route".into(),
+      name: host.into(),
+      spec: serde_json::json!({"hostname": host, "gateway": "gw1", "upstream": "127.0.0.1:8080"}),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+  ])
+  .unwrap();
+  let list = issues(&world);
+  let cert_issue = list
+    .iter()
+    .find(|i| i.code == "cert_expiring")
+    .expect("应生成 cert_expiring 告警");
+  assert_eq!(cert_issue.level, IssueLevel::Fault);
+  forget(&BTreeSet::from([host.to_string()]));
 }

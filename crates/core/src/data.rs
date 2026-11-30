@@ -9,7 +9,7 @@ use serde_yaml_ng::Value;
 use wharf_api_types::{
   ApiError,
   agent::{BackupSummary, EscapedMount},
-  compose::{Mount, is_managed_dir, parse_mount},
+  compose::{Mount, is_managed_dir, parse_mount_with_mode},
   spec::{ServiceSpec, Source},
   view::{DataKind, DataMount, DataStatus, DataView, ServiceData},
 };
@@ -149,7 +149,7 @@ pub fn undeclared_mounts(
         && m.source.bytes().all(|b| b.is_ascii_hexdigit());
       Some(DataMount {
         from_service: None,
-        read_only: false,
+        read_only: m.read_only,
         resolved: None,
         kind,
         source: if anonymous {
@@ -164,6 +164,35 @@ pub fn undeclared_mounts(
     .collect()
 }
 
+/// 只读挂载的宿主机系统信息/证书路径（如 `/etc/localtime:ro`），不算需要备份或迁移的业务数据。
+pub(crate) fn is_readonly_system_mount(m: &DataMount) -> bool {
+  if m.kind != DataKind::ExternalDir || !m.read_only {
+    return false;
+  }
+  let p = m.source.trim_end_matches('/');
+  matches!(
+    p,
+    "/etc/localtime"
+      | "/etc/timezone"
+      | "/etc/os-release"
+      | "/etc/ssl/certs"
+      | "/etc/ca-certificates"
+      | "/etc/pki"
+      | "/usr/share/zoneinfo"
+      | "/proc"
+      | "/sys"
+      | "/dev"
+      | "/lib/modules"
+  ) || p.starts_with("/usr/share/zoneinfo/")
+    || p.starts_with("/etc/ssl/certs/")
+    || p.starts_with("/etc/ca-certificates/")
+    || p.starts_with("/etc/pki/")
+    || p.starts_with("/proc/")
+    || p.starts_with("/sys/")
+    || p.starts_with("/dev/")
+    || p.starts_with("/lib/modules/")
+}
+
 #[test]
 fn undeclared_mounts_detects_image_anonymous_volume() {
   let m = wharf_api_types::agent::ContainerMount {
@@ -172,6 +201,7 @@ fn undeclared_mounts_detects_image_anonymous_volume() {
     kind: "volume".into(),
     source: "a".repeat(64),
     target: "/var/lib/db/".into(),
+    read_only: false,
   };
   let mounts = undeclared_mounts("notes", &[], &[m]);
   assert_eq!(mounts[0].target, "/var/lib/db");
@@ -186,7 +216,9 @@ pub fn status(
   last_failed: Option<DateTime<Utc>>,
   now: DateTime<Utc>,
 ) -> DataStatus {
-  if mounts.iter().all(|m| m.kind == DataKind::Shared) {
+  if mounts.iter().all(|m| {
+    m.kind == DataKind::Shared || is_readonly_system_mount(m)
+  }) {
     return DataStatus::None;
   }
   if !backup {
@@ -205,7 +237,11 @@ pub fn status(
     return DataStatus::Stale;
   }
   if mounts.iter().any(|m| {
-    matches!(m.kind, DataKind::ExternalDir | DataKind::NamedVolume)
+    !is_readonly_system_mount(m)
+      && matches!(
+        m.kind,
+        DataKind::ExternalDir | DataKind::NamedVolume
+      )
   }) {
     return DataStatus::Uncovered;
   }
@@ -347,7 +383,10 @@ pub async fn overview(
     let ok = observed.and_then(|h| h.ok);
     let last_ok = from_ms(ok);
     let last_failed = from_ms(observed.and_then(|h| h.failed));
-    let repo_empty = !mounts.is_empty()
+    let has_backup_data = mounts.iter().any(|m| {
+      m.kind != DataKind::Shared && !is_readonly_system_mount(m)
+    });
+    let repo_empty = has_backup_data
       && target.as_ref().is_some_and(|t| {
         repo_verified_empty(state, &snap, t, name, observed)
       });
@@ -409,7 +448,9 @@ pub(crate) fn compose_mounts(
       continue;
     };
     for v in list {
-      let Some((kind, source, target)) = parse_mount(v) else {
+      let Some((kind, source, target, read_only)) =
+        parse_mount_with_mode(v)
+      else {
         continue;
       };
       let (kind, source) = match kind {
@@ -427,7 +468,7 @@ pub(crate) fn compose_mounts(
       };
       out.push(DataMount {
         from_service: None,
-        read_only: false,
+        read_only,
         resolved: None,
         kind,
         source,
@@ -757,4 +798,47 @@ async fn empty_backup_repo_does_not_mark_service_without_data_stale()
   let view = overview(&state).await.unwrap();
   assert_eq!(view.services[0].status, DataStatus::None);
   assert!(!view.services[0].repo_empty);
+}
+
+#[test]
+fn compose_parses_ro_and_data_ignores_readonly_system_mounts() {
+  let yaml = r#"
+services:
+  app:
+    image: nginx
+    volumes:
+      - /srv/web/data:/data
+      - /etc/localtime:/etc/localtime:ro
+      - type: bind
+        source: /etc/ssl/certs
+        target: /etc/ssl/certs
+        read_only: true
+      - /etc/localtime:/etc/localtime-rw
+"#;
+  let mounts = compose_mounts("web", yaml);
+  assert_eq!(mounts.len(), 4);
+  assert!(!mounts[0].read_only);
+  assert!(mounts[1].read_only);
+  assert!(is_readonly_system_mount(&mounts[1]));
+  assert!(mounts[2].read_only);
+  assert!(is_readonly_system_mount(&mounts[2]));
+  assert!(!mounts[3].read_only);
+  assert!(!is_readonly_system_mount(&mounts[3]));
+
+  let now = Utc::now();
+  // 只有托管目录 + 只读系统挂载时，备份状态为 Ok 而非 Uncovered。
+  assert_eq!(
+    status(true, &mounts[..3], Some(now), None, now),
+    DataStatus::Ok
+  );
+  // 仅有只读系统挂载时，无业务数据。
+  assert_eq!(
+    status(false, &mounts[1..3], None, None, now),
+    DataStatus::None
+  );
+  // 含可写外部目录时仍报 Uncovered。
+  assert_eq!(
+    status(true, &mounts, Some(now), None, now),
+    DataStatus::Uncovered
+  );
 }

@@ -129,6 +129,10 @@ export interface AgentReport {
   docker_subnets?: DockerSubnet[];
   docker_version?: string | null;
   egress_info?: EgressInfo | null;
+  /**
+   * 本机出口代理运行态摘要（不含口令），旧版本 agent 没有。
+   */
+  egress_runtime?: EgressRuntimeState | null;
   host_subnets?: string[];
   hostname: string;
   /**
@@ -1429,6 +1433,17 @@ export interface EgressInfo {
 }
 
 /**
+ * agent 当前出口代理的运行态摘要（不含口令），用于检测监听或上游地址漂移。
+ */
+export interface EgressRuntimeState {
+  all: boolean;
+  domains?: string[];
+  exits?: string[];
+  serve_bind?: string | null;
+  strict: boolean;
+}
+
+/**
  * 服务器设置 `egress`：这台提供出口，以及经它出去的规则。
  */
 export interface EgressSpec {
@@ -2375,6 +2390,10 @@ export interface Metrics {
    * 旧 agent 没有这个字段；新 agent 每次都带，没有就是空列表。
    */
   oom?: string[] | null;
+  /**
+   * 结构化 OOM 事件（含子容器名、底座容器与定时任务）。旧 agent 为空。
+   */
+  oom_events?: OomEvent[];
   pgmajfault_ps?: number | null;
   /**
    * compose project 名到它的容器合计。
@@ -2723,6 +2742,17 @@ export interface OidcView {
    */
   issuer: string | null;
   username: string;
+}
+
+/**
+ * 单条容器 OOM 事件。
+ */
+export interface OomEvent {
+  at_ms: number;
+  container: string;
+  project?: string | null;
+  service?: string | null;
+  task?: string | null;
 }
 
 export type OpStatus = "running" | "succeeded" | "failed";
@@ -3509,11 +3539,15 @@ export interface RouteView {
   failover_pending?: FailoverPendingView | null;
   failover_pinned?: FailoverPinTarget | null;
   /**
-   * 实际使用的网关（spec 里没填时是默认网关）。
+   * 期望主网关（spec 里没填时是默认网关）。
    */
   gateway?: string | null;
   has_sealed_note?: boolean;
   id: string;
+  /**
+   * 当前实际生效的网关（故障转移期间可能指向备用网关）。
+   */
+  live_gateway?: string | null;
   note?: string | null;
   omitted?: Record<string, number>;
   /**

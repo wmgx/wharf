@@ -811,9 +811,12 @@ pub struct RouteView {
   pub sso_login: Option<SsoLoginState>,
   pub id: String,
   pub spec: RouteSpec,
-  /// 实际使用的网关（spec 里没填时是默认网关）。
+  /// 期望主网关（spec 里没填时是默认网关）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub gateway: Option<String>,
+  /// 当前实际生效的网关（故障转移期间可能指向备用网关）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub live_gateway: Option<String>,
   /// 网关转发到的上游地址。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub upstream: Option<String>,

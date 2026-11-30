@@ -6,7 +6,7 @@
 //! 需要 Caddyfile 全局开 `metrics { per_host }`，否则没有 host 标签，这里什么也拿不到。
 
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, BTreeSet, HashMap},
   time::Duration,
 };
 
@@ -36,17 +36,21 @@ pub struct Totals {
   buckets: BTreeMap<String, (f64, u64)>,
 }
 
-/// 本机所有 Caddy 网关的累计值合在一起，按域名。
-pub async fn collect() -> HashMap<String, Totals> {
-  let mut all = HashMap::new();
+/// 按本机各 Caddy 网关分别采集，返回当前存在的网关目录集合与成功抓到的计数表。
+/// 单个网关管理口短时不可达时只缺席 `fetched`，调用方保留其上次快照，不抹空历史基线。
+pub async fn collect()
+-> (BTreeSet<String>, HashMap<String, HashMap<String, Totals>>) {
+  let mut present = BTreeSet::new();
+  let mut fetched = HashMap::new();
   let Ok(dir) = std::fs::read_dir("/srv") else {
-    return all;
+    return (present, fetched);
   };
   for entry in dir.flatten() {
     let name = entry.file_name().to_string_lossy().to_string();
     if !name.starts_with("wharf-gw-") {
       continue;
     }
+    present.insert(name.clone());
     let sock = entry.path().join("config/caddy-admin.sock");
     if !sock.exists() {
       continue;
@@ -56,8 +60,26 @@ pub async fn collect() -> HashMap<String, Totals> {
     else {
       continue;
     };
-    for (host, t) in parse(&text) {
-      let e: &mut Totals = all.entry(host).or_default();
+    fetched.insert(name, parse(&text));
+  }
+  (present, fetched)
+}
+
+/// 将本轮按网关采集的结果与各网关上次快照合并为总表（仅删除已移除的网关目录；
+/// 短时抓取失败的网关沿用上次快照，避免把上次基线清零）。
+pub fn merge_gateways(
+  prev: &mut HashMap<String, HashMap<String, Totals>>,
+  present: &BTreeSet<String>,
+  fetched: HashMap<String, HashMap<String, Totals>>,
+) -> HashMap<String, Totals> {
+  prev.retain(|gw, _| present.contains(gw));
+  for (gw, totals) in fetched {
+    prev.insert(gw, totals);
+  }
+  let mut all: HashMap<String, Totals> = HashMap::new();
+  for hosts in prev.values() {
+    for (host, t) in hosts {
+      let e = all.entry(host.clone()).or_default();
       e.count = e.count.saturating_add(t.count);
       e.errors = e.errors.saturating_add(t.errors);
       e.c2xx = e.c2xx.saturating_add(t.c2xx);
@@ -66,8 +88,8 @@ pub async fn collect() -> HashMap<String, Totals> {
       e.c401_403 = e.c401_403.saturating_add(t.c401_403);
       e.bytes_in = e.bytes_in.saturating_add(t.bytes_in);
       e.bytes_out = e.bytes_out.saturating_add(t.bytes_out);
-      for (k, (le, n)) in t.buckets {
-        e.buckets.entry(k).or_insert((le, 0)).1 += n;
+      for (k, (le, n)) in &t.buckets {
+        e.buckets.entry(k.clone()).or_insert((*le, 0)).1 += *n;
       }
     }
   }
@@ -213,19 +235,20 @@ fn parse_labels(s: &str) -> HashMap<String, String> {
   out
 }
 
-/// 和上一次的累计值相减。计数变小（网关重启）的域名这一轮不算。
+/// 和上一次的累计值相减。首次出现的新域名或网关重载/重启后计数回落时，按零基线统计本轮增量。
 pub fn diff(
   now: &HashMap<String, Totals>,
   prev: &HashMap<String, Totals>,
   secs: f64,
 ) -> BTreeMap<String, HostTraffic> {
+  let zero = Totals::default();
   let mut out = BTreeMap::new();
   for (host, cur) in now {
-    let Some(old) = prev.get(host) else { continue };
-    if cur.count < old.count || cur.errors < old.errors {
-      continue;
-    }
-    let reqs = cur.count - old.count;
+    let old = match prev.get(host) {
+      Some(old) if !counter_reset(cur, old) => old,
+      _ => &zero,
+    };
+    let reqs = cur.count.saturating_sub(old.count);
     let mut buckets: Vec<(f64, u64)> = cur
       .buckets
       .iter()
@@ -248,7 +271,7 @@ pub fn diff(
       host.clone(),
       HostTraffic {
         reqs,
-        errors: cur.errors - old.errors,
+        errors: cur.errors.saturating_sub(old.errors),
         secs: secs as f32,
         p50_ms: quantile(&buckets, reqs, 0.5) * 1000.0,
         p95_ms: quantile(&buckets, reqs, 0.95) * 1000.0,
@@ -262,6 +285,20 @@ pub fn diff(
     );
   }
   out
+}
+
+fn counter_reset(cur: &Totals, old: &Totals) -> bool {
+  cur.count < old.count
+    || cur.errors < old.errors
+    || cur.c2xx < old.c2xx
+    || cur.c4xx < old.c4xx
+    || cur.c429 < old.c429
+    || cur.c401_403 < old.c401_403
+    || cur.bytes_in < old.bytes_in
+    || cur.bytes_out < old.bytes_out
+    || cur.buckets.iter().any(|(k, (_, n))| {
+      old.buckets.get(k).is_some_and(|(_, o)| n < o)
+    })
 }
 
 /// 累计直方图里取分位，桶内线性插值；落在 +Inf 桶时取上一个上界。
@@ -318,10 +355,37 @@ caddy_http_request_duration_seconds_count{code="502",handler="reverse_proxy",hos
     assert_eq!(a.c2xx, Some(90));
     assert!((a.p50_ms - 62.5).abs() < 0.1);
     assert!(a.p95_ms > 100.0 && a.p95_ms < 1000.0);
-    // 计数变小（网关重启）不算。
-    assert!(diff(&parse(BEFORE), &parse(AFTER), 60.0).is_empty());
+    // 计数变小（网关重载/重启）按零基线统计本轮增量，不再丢首分钟。
+    let reset = diff(&parse(BEFORE), &parse(AFTER), 60.0);
+    assert_eq!(reset["a.example.com"].reqs, 10);
+    assert_eq!(reset["b.example.com"].reqs, 5);
     // 没有 reverse_proxy 那层时用 subroute。
     assert_eq!(parse(BEFORE)["b.example.com"].count, 5);
+  }
+
+  #[test]
+  fn gw_stats_counts_first_window_and_counter_reset() {
+    let empty: HashMap<String, Totals> = HashMap::new();
+    let first = diff(&parse(BEFORE), &empty, 60.0);
+    assert_eq!(first["a.example.com"].reqs, 10);
+    assert_eq!(first["b.example.com"].reqs, 5);
+
+    let mut per_gw = HashMap::new();
+    let present = BTreeSet::from(["wharf-gw-main".to_string()]);
+    let initial = merge_gateways(
+      &mut per_gw,
+      &present,
+      HashMap::from([("wharf-gw-main".into(), parse(AFTER))]),
+    );
+    // 短时抓不到管理口时不抹空上次快照。
+    let during_glitch =
+      merge_gateways(&mut per_gw, &present, HashMap::new());
+    assert_eq!(
+      during_glitch["a.example.com"].count,
+      initial["a.example.com"].count
+    );
+    let d_glitch = diff(&during_glitch, &initial, 60.0);
+    assert_eq!(d_glitch["a.example.com"].reqs, 0);
   }
 
   #[test]

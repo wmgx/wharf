@@ -359,17 +359,47 @@ pub fn log_views(
   })
 }
 
+fn compose_bind_hosts(
+  row: &ServiceRow,
+) -> BTreeMap<(u16, bool), String> {
+  let wharf_api_types::spec::Source::Compose {
+    content: Some(content),
+    ..
+  } = &row.spec.source
+  else {
+    return BTreeMap::new();
+  };
+  let Ok(published) =
+    crate::host_access::compose_published_ports(content)
+  else {
+    return BTreeMap::new();
+  };
+  let mut hosts = BTreeMap::new();
+  for p in published {
+    let Some(ip) = p.host_ip else { continue };
+    let mapped = match ip.as_str() {
+      "0.0.0.0" | "127.0.0.1" => continue,
+      "::" => "::1".to_string(),
+      _ => ip,
+    };
+    hosts.entry((p.host_port, p.udp)).or_insert(mapped);
+  }
+  hosts
+}
+
 pub(crate) fn ports(
   row: &ServiceRow,
 ) -> impl Iterator<Item = (&str, PortCheck)> {
-  row.spec.ports.iter().filter_map(|p| {
+  let bind_hosts = compose_bind_hosts(row);
+  row.spec.ports.iter().filter_map(move |p| {
     let port = row.host_ports.get(&p.name).copied().or(p.host)?;
     let udp = match (p.udp, row.spec.port_checks.get(&p.name)) {
       (_, Some(PortCheckSpec::Off)) | (true, None) => return None,
       (true, check) => check.cloned(),
       (false, _) => None,
     };
-    Some((p.name.as_str(), PortCheck { port, udp }))
+    let host = bind_hosts.get(&(port, p.udp)).cloned();
+    Some((p.name.as_str(), PortCheck { port, host, udp }))
   })
 }
 
@@ -635,8 +665,11 @@ async fn check_ports(state: &AppState) {
       } else {
         "TCP"
       };
-      let detail =
-        format!("{suffix} 127.0.0.1:{}", target.check.port);
+      let host = target.check.host.as_deref().unwrap_or("127.0.0.1");
+      let detail = format!(
+        "{suffix} {}",
+        crate::render::host_port(host, target.check.port)
+      );
       if !record_port(id.clone(), target, started_at, ok) {
         continue;
       }
@@ -714,14 +747,15 @@ pub fn stopped_issue(
   containers: &[ContainerInfo],
   now: i64,
 ) -> Option<Issue> {
-  let mut latest = i64::MIN;
+  let mut latest: Option<i64> = None;
   for c in containers.iter().filter(|c| !c.foreign) {
     if c.is_active() {
       return None;
     }
-    latest = latest.max(c.finished_at?.timestamp_millis());
+    let finished = c.finished_at?.timestamp_millis();
+    latest = Some(latest.map_or(finished, |cur| cur.max(finished)));
   }
-  let elapsed = now.checked_sub(latest)?;
+  let elapsed = now.saturating_sub(latest?);
   (elapsed > 7 * DAY).then(|| Issue {
     code: "service_stopped_long".into(),
     level: IssueLevel::Info,

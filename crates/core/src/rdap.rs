@@ -74,7 +74,31 @@ pub fn expires_of(host: &str) -> Option<DateTime<Utc>> {
     .find_map(|h| cache.get(h).and_then(|e| e.expires))
 }
 
-pub fn issues(world: &crate::world::World) -> Vec<Issue> {
+pub(crate) fn tracked_hosts(
+  snap: &snapshot::Snapshot,
+) -> BTreeSet<String> {
+  let mut out: BTreeSet<String> =
+    snap.world.routes.keys().cloned().collect();
+  for app in snap.world.edge_apps.values() {
+    for d in &app.spec.domains {
+      let d = d.trim();
+      if !d.is_empty() {
+        out.insert(d.to_string());
+      }
+    }
+  }
+  for row in &snap.edge_domains {
+    let d = row.hostname.trim();
+    if !d.is_empty() {
+      out.insert(d.to_string());
+    }
+  }
+  out
+}
+
+pub fn issues(snap: &snapshot::Snapshot) -> Vec<Issue> {
+  let world = &snap.world;
+  let hosts = tracked_hosts(snap);
   let mut firing = BTreeMap::new();
   for (rule, urgent) in
     [("expiry_soon", false), ("expiry_urgent", true)]
@@ -90,9 +114,8 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
       let (kind, name) = s.split_once(':')?;
       let domain = kind == "domain";
       let exists = if domain {
-        world
-          .routes
-          .keys()
+        hosts
+          .iter()
           .any(|host| candidates(host).iter().any(|n| n == name))
       } else {
         world
@@ -152,10 +175,7 @@ pub fn spawn(state: Arc<AppState>) {
     };
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
-      if let Some(_write) =
-        state.core_move.background_write("查询域名注册")
-        && let Err(e) = round(&state, &client).await
-      {
+      if let Err(e) = round(&state, &client).await {
         tracing::warn!("到期检查失败：{}", e.message);
       }
       tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -163,17 +183,28 @@ pub fn spawn(state: Arc<AppState>) {
   });
 }
 
+fn rdap_status_means_walk_up(status: reqwest::StatusCode) -> bool {
+  status == reqwest::StatusCode::NOT_FOUND
+    || status == reqwest::StatusCode::BAD_REQUEST
+}
+
 async fn round(
   state: &AppState,
   client: &reqwest::Client,
 ) -> Result<(), ApiError> {
+  if state.core_move.frozen() {
+    return Ok(());
+  }
   let snap = snapshot::load(&state.db).await?;
   let hosts: Vec<_> =
-    snap.world.routes.keys().map(|h| candidates(h)).collect();
+    tracked_hosts(&snap).iter().map(|h| candidates(h)).collect();
   let all: BTreeSet<_> = hosts.iter().flatten().cloned().collect();
-  // true 表示 404，才能继续试更短的候选；失败不能继续往下查。
+  // true 表示 404/400（当前子域无 RDAP 记录），继续上探父域；其他失败不继续。
   let mut checked = BTreeMap::new();
   for host in &hosts {
+    if state.core_move.frozen() {
+      return Ok(());
+    }
     for name in host {
       if let Some(missing) = checked.get(name) {
         if *missing {
@@ -197,7 +228,7 @@ async fn round(
           .send()
           .await;
         let expires = match response {
-          Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+          Ok(r) if rdap_status_means_walk_up(r.status()) => {
             Some(None)
           }
           Ok(r) if r.status() == reqwest::StatusCode::OK => {
@@ -269,6 +300,10 @@ async fn round(
       .unwrap_or(9999);
     days.insert(format!("server:{name}"), n);
   }
+  let Some(_write) = state.core_move.background_write("查询域名注册")
+  else {
+    return Ok(());
+  };
   for (subject, n) in &days {
     rules::observe(state, "expiry.days", subject, *n as f64, "")
       .await;
@@ -334,5 +369,42 @@ mod tests {
     assert_eq!(days_until("2027-01-31", today), Some(10));
     assert_eq!(days_until("2027-01-20", today), Some(-1));
     assert_eq!(days_until("2027-02-30", today), None);
+  }
+
+  #[test]
+  fn rdap_tracks_edge_domains_and_walks_up_on_400() {
+    assert!(rdap_status_means_walk_up(
+      reqwest::StatusCode::NOT_FOUND
+    ));
+    assert!(rdap_status_means_walk_up(
+      reqwest::StatusCode::BAD_REQUEST
+    ));
+    assert!(!rdap_status_means_walk_up(
+      reqwest::StatusCode::TOO_MANY_REQUESTS
+    ));
+
+    let mut snap = snapshot::Snapshot::default();
+    snap.world.edge_apps.insert(
+      "site".into(),
+      crate::world::EdgeRow {
+        spec: serde_json::from_value(serde_json::json!({
+          "account": "cf",
+          "kind": "pages",
+          "domains": ["www.edge-a.example.com"]
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    snap.edge_domains.push(crate::db::EdgeDomainRow {
+      hostname: "api.edge-b.example.org".into(),
+      app: "site".into(),
+      account: "cf".into(),
+      kind: "pages".into(),
+      project: "site".into(),
+    });
+    let hosts = tracked_hosts(&snap);
+    assert!(hosts.contains("www.edge-a.example.com"));
+    assert!(hosts.contains("api.edge-b.example.org"));
   }
 }

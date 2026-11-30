@@ -115,6 +115,11 @@ pub async fn remove(
       let n = tx
         .execute("DELETE FROM notify_keys WHERE name = ?1", [&name])
         .map_err(sql_err)?;
+      tx.execute(
+        "DELETE FROM notify_dedupe WHERE key_name = ?1",
+        [&name],
+      )
+      .map_err(sql_err)?;
       tx.execute("DELETE FROM secrets WHERE name = ?1", [&secret])
         .map_err(sql_err)?;
       tx.commit().map_err(sql_err)?;
@@ -872,4 +877,58 @@ async fn notify_dedupe_suppresses_within_cooldown_and_allows_after_expiry()
   .await;
   assert_eq!(bad_cd, StatusCode::BAD_REQUEST);
   server.abort();
+}
+
+#[tokio::test]
+async fn notify_keys_remove_clears_dedupe_rows() {
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      c.execute(
+        "INSERT INTO notify_keys (name, hash, created_at) VALUES ('cron', 'h', 1)",
+        [],
+      )
+      .map_err(sql_err)?;
+      c.execute(
+        "INSERT INTO notify_dedupe (key_name, dedupe_key, expires_at, suppressed_count)
+         VALUES ('cron', 'job-1', 9999999999999, 2), ('other', 'job-2', 9999999999999, 1)",
+        [],
+      )
+      .map_err(sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let auth = Auth {
+    name: "admin".into(),
+    perms: std::collections::BTreeSet::from([Perm::Admin]),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: true,
+  };
+  let Json(res) =
+    remove(State(state.clone()), auth, Path("cron".into()))
+      .await
+      .unwrap();
+  assert_eq!(res["removed"], true);
+  let remaining: Vec<String> = state
+    .db
+    .call(|c| {
+      let mut stmt = c
+        .prepare(
+          "SELECT key_name FROM notify_dedupe ORDER BY key_name",
+        )
+        .map_err(sql_err)?;
+      let rows = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+      Ok(rows)
+    })
+    .await
+    .unwrap();
+  assert_eq!(remaining, vec!["other"]);
 }

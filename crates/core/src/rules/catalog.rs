@@ -390,6 +390,36 @@ pub(super) const RULES: &[Rule] = &[
     },
   },
   Rule {
+    id: "infra_oom_killed",
+    name: "底座/任务内存超限被杀",
+    metric: "infra.oom",
+    op: Op::Ge,
+    threshold: 1.0,
+    threshold_editable: false,
+    for_n: 1,
+    mode: Mode::Window(30),
+    recover: None,
+    every: "每分钟一次",
+    period_secs: 60,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("infra_oom.{s}"),
+    fire: |c| {
+      ev(
+        format!("{} 因内存超限被杀", c.detail),
+        format!(
+          "底座或任务容器内存超限被系统杀掉（{}）。检查所在机器剩余内存、容器限额与日志。",
+          c.detail
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("{} 没有再因内存超限被杀", c.subject),
+        "最近 30 分钟没有再发生".into(),
+      )
+    },
+  },
+  Rule {
     id: "monitor_failed",
     name: "服务监控失败",
     metric: "monitor.ok",

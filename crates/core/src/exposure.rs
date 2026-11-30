@@ -44,6 +44,26 @@ fn outdated(snap: &Snapshot, server: &str) -> bool {
   )
 }
 
+fn is_wharf_system_project(project: &str) -> bool {
+  matches!(
+    project,
+    "wharf-link"
+      | "wharf-tailscale"
+      | "wharf-backup"
+      | "wharf-backup-core"
+  ) || project.starts_with("wharf-gw-")
+    || project.starts_with("wharf-link-")
+    || project.starts_with("wharf-try-")
+    || project.starts_with("wharf-task-")
+}
+
+fn is_wharf_system_container(name: &str) -> bool {
+  matches!(name, "wharf-agent" | "wharf-core")
+    || name.starts_with("wharf-agent-")
+    || name.starts_with("wharf-core-")
+    || name.starts_with("wharf-task-")
+}
+
 fn public_ip<'a>(
   snap: &'a Snapshot,
   server: &str,
@@ -119,11 +139,11 @@ fn classify(
     || l.container.as_deref() == Some("wharf-agent");
   let wharf = agent
     || l.process == "wharf-core"
-    || project.starts_with("wharf-")
+    || is_wharf_system_project(project)
     || l
       .container
       .as_deref()
-      .is_some_and(|c| c.starts_with("wharf-"));
+      .is_some_and(is_wharf_system_container);
   let (owner, name, expected) = if let Some((name, _, _)) = gateway {
     ("gateway", name.clone(), true)
   } else if wharf {
@@ -225,17 +245,16 @@ fn rows(
       gateways.push((name.clone(), String::new(), 0));
       continue;
     }
-    for port in [
-      g.spec.http_port.unwrap_or(80),
-      g.spec.https_port.unwrap_or(443),
-    ] {
-      gateways.push((name.clone(), "tcp".into(), port));
-    }
     gateways.push((
       name.clone(),
-      "udp".into(),
-      g.spec.https_port.unwrap_or(443),
+      "tcp".into(),
+      g.spec.http_port.unwrap_or(80),
     ));
+    if g.spec.tls != wharf_api_types::spec::GatewayTls::Off {
+      let https = g.spec.https_port.unwrap_or(443);
+      gateways.push((name.clone(), "tcp".into(), https));
+      gateways.push((name.clone(), "udp".into(), https));
+    }
     for f in &g.spec.layer4 {
       gateways.push((
         name.clone(),
@@ -273,11 +292,9 @@ fn rows(
     .containers
     .iter()
     .map(|c| {
-      let own = c
-        .project
-        .as_deref()
-        .is_some_and(|p| p.starts_with("wharf-"))
-        || matches!(c.name.as_str(), "wharf-agent" | "wharf-core");
+      let own =
+        c.project.as_deref().is_some_and(is_wharf_system_project)
+          || is_wharf_system_container(&c.name);
       RiskRow {
         container: c.name.clone(),
         project: c.project.clone(),
@@ -357,7 +374,14 @@ pub async fn refresh(
   state: &AppState,
   server: &str,
 ) -> Result<(), ApiError> {
-  let _guard = WRITE.lock().await;
+  refresh_inner(state, server, false).await
+}
+
+async fn refresh_inner(
+  state: &AppState,
+  server: &str,
+  background: bool,
+) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   if !snap.world.servers.contains_key(server) {
     return Err(crate::world::server_not_found(server));
@@ -368,6 +392,7 @@ pub async fn refresh(
         .with_hint("先升级这台服务器的 agent"),
     );
   }
+  // 先无锁执行最长达 40s 的 Agent RPC，避免阻塞 ack() 与控制面换机写排空。
   let report: ExposureReport = state
     .hub
     .call(
@@ -378,38 +403,56 @@ pub async fn refresh(
       &CancellationToken::new(),
     )
     .await?;
-  let (ports, _) = rows(&snap, server, &report);
-  let mut seen = setting(state, "exposure.seen").await?;
-  let new = new_ports(
-    &ports,
-    seen.get(server),
-    has_public_reach(&snap, server),
-  );
-  let body = new
-    .iter()
-    .map(|p| format!("{} · {}", port_key(p), p.name))
-    .collect::<Vec<_>>()
-    .join("\n");
-  let current: BTreeSet<_> = ports.iter().map(port_key).collect();
-  let mut absent =
-    ABSENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-  sync_seen(
-    server,
-    seen.entry(server.into()).or_default(),
-    &current,
-    &mut absent,
-  );
-  let value = serde_json::to_string(&seen)
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-  state
-    .db
-    .call(move |c| db::set_setting(c, "exposure.seen", Some(&value)))
-    .await?;
-  *ABSENT.lock().unwrap_or_else(|e| e.into_inner()) = absent;
-  LAST
-    .lock()
-    .unwrap_or_else(|e| e.into_inner())
-    .insert(server.into(), (db::now_ms(), report));
+  let _bg = if background {
+    match state.core_move.background_write("检查端口暴露") {
+      Some(w) => Some(w),
+      None => return Ok(()),
+    }
+  } else {
+    None
+  };
+  let body = {
+    let _guard = WRITE.lock().await;
+    let snap = snapshot::load(&state.db).await?;
+    if !snap.world.servers.contains_key(server) {
+      return Err(crate::world::server_not_found(server));
+    }
+    let (ports, _) = rows(&snap, server, &report);
+    let mut seen = setting(state, "exposure.seen").await?;
+    let new = new_ports(
+      &ports,
+      seen.get(server),
+      has_public_reach(&snap, server),
+    );
+    let body = new
+      .iter()
+      .map(|p| format!("{} · {}", port_key(p), p.name))
+      .collect::<Vec<_>>()
+      .join("\n");
+    let current: BTreeSet<_> = ports.iter().map(port_key).collect();
+    let mut absent =
+      ABSENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sync_seen(
+      server,
+      seen.entry(server.into()).or_default(),
+      &current,
+      &mut absent,
+    );
+    let value = serde_json::to_string(&seen)
+      .map_err(|e| ApiError::internal(e.to_string()))?;
+    state
+      .db
+      .call(move |c| {
+        db::set_setting(c, "exposure.seen", Some(&value))
+      })
+      .await?;
+    *ABSENT.lock().unwrap_or_else(|e| e.into_inner()) = absent;
+    LAST
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .insert(server.into(), (db::now_ms(), report));
+    body
+  };
   if !body.is_empty() {
     crate::rules::notice(
       state,
@@ -442,8 +485,7 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(180)).await;
     loop {
-      if let Some(_write) =
-        state.core_move.background_write("检查端口暴露")
+      if !state.core_move.frozen()
         && let Ok(snap) = snapshot::load(&state.db).await
       {
         LAST.lock().unwrap_or_else(|e| e.into_inner()).retain(
@@ -452,6 +494,9 @@ pub fn spawn(state: Arc<AppState>) {
           },
         );
         for server in snap.world.servers.keys() {
+          if state.core_move.frozen() {
+            break;
+          }
           let checked_at = LAST
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -462,7 +507,8 @@ pub fn spawn(state: Arc<AppState>) {
             outdated(&snap, server),
             checked_at,
             db::now_ms(),
-          ) && let Err(e) = refresh(&state, server).await
+          ) && let Err(e) =
+            refresh_inner(&state, server, true).await
           {
             tracing::warn!("检查 {server} 暴露面失败：{e}");
           }
@@ -573,7 +619,7 @@ pub fn service_risks(server: &str, service: &str) -> Vec<String> {
         .iter()
         .filter(|c| {
           c.project.as_deref() == Some(service)
-            && !service.starts_with("wharf-")
+            && !is_wharf_system_project(service)
         })
         .flat_map(|c| c.risks.clone())
         .collect::<BTreeSet<_>>()
@@ -608,6 +654,28 @@ pub struct Ack {
   acked: bool,
 }
 
+fn validate_ack_port(raw: &str) -> Result<(), ApiError> {
+  let Some((proto, port)) = raw.split_once('/') else {
+    return Err(ApiError::invalid(
+      "端口格式应为 tcp/8080 或 udp/8080",
+    ));
+  };
+  let Ok(num) = port.parse::<u16>() else {
+    return Err(ApiError::invalid(
+      "端口格式应为 tcp/8080 或 udp/8080",
+    ));
+  };
+  if !matches!(proto, "tcp" | "udp")
+    || num == 0
+    || port != num.to_string()
+  {
+    return Err(ApiError::invalid(
+      "端口格式应为 tcp/8080 或 udp/8080",
+    ));
+  }
+  Ok(())
+}
+
 pub async fn ack(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -615,19 +683,7 @@ pub async fn ack(
   Json(body): Json<Ack>,
 ) -> ApiResult<ExposureView> {
   auth.require(Perm::Apply)?;
-  let Some((proto, port)) = body.port.split_once('/') else {
-    return Err(
-      ApiError::invalid("端口格式应为 tcp/8080 或 udp/8080").into(),
-    );
-  };
-  if !matches!(proto, "tcp" | "udp")
-    || port.parse::<u16>().is_err()
-    || port == "0"
-  {
-    return Err(
-      ApiError::invalid("端口格式应为 tcp/8080 或 udp/8080").into(),
-    );
-  }
+  validate_ack_port(&body.port)?;
   let _guard = WRITE.lock().await;
   view(&s, &name).await?;
   let mut a = setting(&s, "exposure.ack").await?;
@@ -926,4 +982,96 @@ fn wharf_core_public_flagged_and_seen_expires_after_two_rounds() {
   assert!(seen.contains("tcp/8080"));
   sync_seen("s1", &mut seen, &BTreeSet::new(), &mut absent);
   assert!(seen.is_empty());
+}
+
+#[test]
+fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
+  for bad in [
+    "tcp/0", "tcp/00", "tcp/+0", "tcp/+80", "tcp/0080", "icmp/80",
+  ] {
+    assert!(validate_ack_port(bad).is_err(), "{bad} 应被拒");
+  }
+  assert!(validate_ack_port("tcp/80").is_ok());
+  assert!(validate_ack_port("udp/443").is_ok());
+
+  let world = crate::world::World::from_rows(vec![
+    crate::db::ResourceRow {
+      kind: "server".into(),
+      name: "s1".into(),
+      spec: serde_json::json!({}),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+    crate::db::ResourceRow {
+      kind: "gateway".into(),
+      name: "http-only".into(),
+      spec: serde_json::json!({
+        "server": "s1",
+        "kind": "caddy",
+        "tls": "off"
+      }),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+    crate::db::ResourceRow {
+      kind: "service".into(),
+      name: "wharf-lab".into(),
+      spec: serde_json::json!({
+        "server": "s1",
+        "source": {"image": "nginx:1"},
+        "ports": [{"name": "web", "container": 80, "host": 8080}]
+      }),
+      meta: serde_json::json!({}),
+      version: 1,
+    },
+  ])
+  .unwrap();
+  let mut snap = Snapshot {
+    world,
+    ..Default::default()
+  };
+  snap.agents.push(crate::db::AgentRow {
+    server: "s1".into(),
+    report: Some(AgentReport {
+      public_ip: Some("203.0.113.10".into()),
+      ..Default::default()
+    }),
+    public_key: None,
+    last_seen: None,
+  });
+  let report = ExposureReport {
+    listens: vec![
+      Listen {
+        port: 443,
+        addr: "0.0.0.0".into(),
+        proto: "tcp".into(),
+        process: "caddy".into(),
+        project: Some("wharf-gw-http-only".into()),
+        ..Default::default()
+      },
+      Listen {
+        port: 8080,
+        addr: "0.0.0.0".into(),
+        proto: "tcp".into(),
+        container: Some("wharf-lab-app-1".into()),
+        project: Some("wharf-lab".into()),
+        ..Default::default()
+      },
+    ],
+    containers: vec![wharf_api_types::agent::ContainerRisk {
+      name: "wharf-lab-app-1".into(),
+      project: Some("wharf-lab".into()),
+      risks: vec!["privileged".into()],
+    }],
+  };
+  let (ports, risks) = rows(&snap, "s1", &report);
+  // 纯 HTTP 网关（tls=off）的 443 不算预期网关端口。
+  let p443 = ports.iter().find(|p| p.port == 443).unwrap();
+  assert!(!p443.expected);
+  // 用户自建服务 wharf-lab 不被当成 Wharf 底座隐藏。
+  let p8080 = ports.iter().find(|p| p.port == 8080).unwrap();
+  assert_eq!(p8080.owner, "service");
+  assert_eq!(p8080.name, "wharf-lab");
+  assert!(!risks[0].own);
+  assert_eq!(risks[0].service.as_deref(), Some("wharf-lab"));
 }

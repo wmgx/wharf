@@ -967,6 +967,8 @@ pub struct ContainerMount {
   pub kind: String,
   pub source: String,
   pub target: String,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

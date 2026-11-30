@@ -99,10 +99,15 @@ pub fn print_rows(value: &Value) -> bool {
   };
   let skipped = value["non_json_skipped"].as_u64().unwrap_or(0);
   let scanned = value["scanned"].as_u64().unwrap_or(0);
-  let summary = if skipped > 0 {
-    format!("看了 {scanned} 行，跳过 {skipped} 行非 JSON")
+  let trunc = if value["truncated"].as_bool() == Some(true) {
+    "，已截断"
   } else {
-    format!("看了 {scanned} 行")
+    ""
+  };
+  let summary = if skipped > 0 {
+    format!("看了 {scanned} 行，跳过 {skipped} 行非 JSON{trunc}")
+  } else {
+    format!("看了 {scanned} 行{trunc}")
   };
   if rows.is_empty() {
     println!("没有匹配的 JSON 日志（{summary}）");

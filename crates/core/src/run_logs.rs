@@ -364,6 +364,7 @@ pub fn query(
     found.remove("scanned");
     found.remove("matched");
   }
+  found.remove("truncated");
   result.as_object_mut().unwrap().extend(found);
   Ok(result)
 }

@@ -87,8 +87,11 @@ pub async fn usage(
     }
   }
   for server in servers {
+    let online = state.hub.is_online(server);
     let report = snap.agent(server).and_then(|a| a.report.as_ref());
-    let sample = report.and_then(|r| r.metrics.as_deref());
+    let sample = online
+      .then(|| report.and_then(|r| r.metrics.as_deref()))
+      .flatten();
     let project =
       |name: &str| sample.and_then(|m| m.projects.get(name));
     for (name, row) in
@@ -280,6 +283,24 @@ fn servers<'a>(
   }
 }
 
+fn calc_unused_image_bytes(images: &[LocalImage]) -> u64 {
+  let in_use: BTreeSet<&str> = images
+    .iter()
+    .filter(|img| !img.used_by.is_empty())
+    .map(|img| img.id.as_str())
+    .collect();
+  let mut seen_unused = BTreeSet::new();
+  let mut unused = 0_u64;
+  for image in images {
+    if !in_use.contains(image.id.as_str())
+      && seen_unused.insert(image.id.as_str())
+    {
+      unused = unused.saturating_add(image.size);
+    }
+  }
+  unused
+}
+
 pub async fn images(
   State(state): State<Arc<AppState>>,
   auth: Auth,
@@ -287,7 +308,17 @@ pub async fn images(
 ) -> ApiResult<ImagesView> {
   auth.require(Perm::Read)?;
   let snap = snapshot::load(&state.db).await?;
-  let results = futures_util::future::join_all(servers(&snap, &filter)?.into_iter().map(|server| {
+  let target_servers = servers(&snap, &filter)?;
+  let mut view = ImagesView::default();
+  let mut online_servers = Vec::new();
+  for server in target_servers {
+    if state.hub.is_online(server) {
+      online_servers.push(server);
+    } else {
+      view.errors.insert(server.into(), "服务器离线".into());
+    }
+  }
+  let results = futures_util::future::join_all(online_servers.into_iter().map(|server| {
     let hub = &state.hub;
     async move {
       let cancel = CancellationToken::new();
@@ -297,24 +328,18 @@ pub async fn images(
         result = &mut call => result,
         _ = tokio::time::sleep(IMAGE_TIMEOUT) => {
           cancel.cancel();
-          let _ = call.await;
+          let _ = tokio::time::timeout(Duration::from_secs(1), call).await;
           Err(ApiError::new(ErrorCode::Timeout, "镜像查询超过 15 秒"))
         }
       };
       (server, result)
     }
   })).await;
-  let mut view = ImagesView::default();
   for (server, result) in results {
     match result {
       Ok(images) => {
-        let mut ids = BTreeSet::new();
-        let mut unused = 0_u64;
+        let unused = calc_unused_image_bytes(&images);
         for image in images {
-          if image.used_by.is_empty() && ids.insert(image.id.clone())
-          {
-            unused = unused.saturating_add(image.size);
-          }
           view.rows.push(ImageRow {
             server: server.into(),
             image,
@@ -734,5 +759,83 @@ mod tests {
     assert_eq!(by_err.rows[0].c5xx, 10);
     assert_eq!(by_err.rows[0].c429, 3);
     assert!(by_err.rows[0].p95_ms.is_some());
+  }
+
+  #[tokio::test]
+  async fn resource_top_skips_offline_and_dedups_multi_tag_images() {
+    // 同一 image.id 有两个 tag，其中一个在用、另一个未标 used_by（例如异构顺序或局部视图）：
+    // 决不能将该镜像大小算入 unused 可回收空间。
+    let imgs = vec![
+      LocalImage {
+        id: "sha256:shared".into(),
+        image: "app:v1".into(),
+        size: 500,
+        used_by: vec![],
+        created_at: None,
+      },
+      LocalImage {
+        id: "sha256:shared".into(),
+        image: "app:latest".into(),
+        size: 500,
+        used_by: vec!["app-web-1".into()],
+        created_at: None,
+      },
+      LocalImage {
+        id: "sha256:free".into(),
+        image: "old:1".into(),
+        size: 200,
+        used_by: vec![],
+        created_at: None,
+      },
+      LocalImage {
+        id: "sha256:free".into(),
+        image: "old:2".into(),
+        size: 200,
+        used_by: vec![],
+        created_at: None,
+      },
+    ];
+    assert_eq!(calc_unused_image_bytes(&imgs), 200);
+
+    let state = crate::rules::tests::test_state();
+    state
+      .db
+      .call(|c| {
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "server".into(),
+            name: "offline1".into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )
+      })
+      .await
+      .unwrap();
+    let auth = Auth {
+      name: "test".into(),
+      perms: BTreeSet::from([Perm::Read]),
+      expires_at: None,
+      allowed_from: Vec::new(),
+      services: None,
+      human: false,
+    };
+    let Json(view) = images(
+      State(state),
+      auth,
+      Query(Filter {
+        server: None,
+        service: None,
+        containers: false,
+      }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      view.errors.get("offline1").map(String::as_str),
+      Some("服务器离线")
+    );
+    assert!(view.rows.is_empty());
   }
 }

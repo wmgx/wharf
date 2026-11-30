@@ -2926,6 +2926,7 @@ async fn ingest_backfill(
         server, &mut m, &world, &deployed, &pending,
       );
       let oom = m.oom.take();
+      let oom_events = std::mem::take(&mut m.oom_events);
       let hosts = std::mem::take(&mut m.hosts);
       if !hosts.is_empty() {
         crate::http_stats::record_at(state, server, at, hosts).await;
@@ -2934,7 +2935,7 @@ async fn ingest_backfill(
       if let Some((_, limits)) = &settings {
         alerts.push_backfill((at, m, limits.clone(), None)).await;
       }
-      crate::oom::record_at(state, server, at, oom).await;
+      crate::oom::record_at(state, server, at, oom, oom_events).await;
     }
     applied += 1;
   }
@@ -3104,6 +3105,7 @@ async fn report_worker(
       }
       if let Some(m) = report.metrics.as_mut() {
         let oom = m.oom.take();
+        let oom_events = std::mem::take(&mut m.oom_events);
         let hosts = std::mem::take(&mut m.hosts);
         if !hosts.is_empty() {
           crate::http_stats::record_at(
@@ -3123,7 +3125,10 @@ async fn report_worker(
             .filter(|_| wanted > 0);
           alerts.push((received, m.as_ref().clone(), limits, limit));
         }
-        crate::oom::record_at(&state, &server, received, oom).await;
+        crate::oom::record_at(
+          &state, &server, received, oom, oom_events,
+        )
+        .await;
       }
     }
   };

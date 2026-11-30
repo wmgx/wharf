@@ -118,6 +118,7 @@ impl Reporter {
       log_hits: vec![],
       host_subnets,
       docker_subnets,
+      egress_runtime: Some(crate::egress::runtime_state()),
     }
   }
 

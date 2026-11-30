@@ -28,7 +28,8 @@ pub(crate) fn forget_server(server: &str) {
     relays.retain(|r| r.from != server && r.to != server);
   }
 }
-const TIMEOUT: Duration = Duration::from_secs(15);
+const TIMEOUT: Duration = Duration::from_secs(35);
+const HOST_EXEC_TIMEOUT_SECS: u64 = 25;
 
 pub fn addresses(snap: &Snapshot) -> BTreeMap<String, String> {
   snap
@@ -226,12 +227,49 @@ fn connection(peer: &Peer, now: DateTime<Utc>) -> Connection<'_> {
   }
 }
 
-async fn status(s: &AppState, server: &str) -> Option<Status> {
+fn tailscale_container_discovery() -> &'static str {
+  "TS_C=$(docker ps -q --filter label=com.docker.compose.project=wharf-tailscale --filter label=com.docker.compose.service=tailscale 2>/dev/null | head -n1); [ -n \"$TS_C\" ] || TS_C=wharf-tailscale-tailscale-1"
+}
+
+fn status_command(peer_ips: &[String]) -> String {
+  let valid_ips: Vec<String> = peer_ips
+    .iter()
+    .filter_map(|ip| {
+      ip.parse::<std::net::IpAddr>().ok().map(|a| a.to_string())
+    })
+    .collect();
+  let ips = valid_ips.join(",");
+  let discover = tailscale_container_discovery();
+  format!(
+    "{discover}; run_ts() {{ if command -v tailscale >/dev/null 2>&1; then if timeout 8 tailscale status --json 2>/dev/null; then return 0; fi; fi; docker exec \"$TS_C\" timeout 8 tailscale status --json 2>/dev/null; }}; IPS='{ips}'; export IPS; if [ -n \"$IPS\" ] && command -v jq >/dev/null 2>&1; then run_ts | jq -c --arg ips \"$IPS\" '($ips|split(\",\")) as $w | {{Peer: ((.Peer // {{}}) | with_entries(select((.value.TailscaleIPs // []) | any(. as $i | $w | index($i)))) | map_values({{TailscaleIPs, CurAddr, Relay, PeerRelay, Active, LastWrite}}))}}'; elif [ -n \"$IPS\" ] && command -v python3 >/dev/null 2>&1; then run_ts | python3 -c 'import json,os,sys; w=set(os.environ[\"IPS\"].split(\",\")); d=json.load(sys.stdin); p={{k:{{f:v.get(f) for f in (\"TailscaleIPs\",\"CurAddr\",\"Relay\",\"PeerRelay\",\"Active\",\"LastWrite\") if f in v}} for k,v in (d.get(\"Peer\") or {{}}).items() if any(i in w for i in (v.get(\"TailscaleIPs\") or []))}}; json.dump({{\"Peer\":p}},sys.stdout,separators=(\",\",\":\"))'; else run_ts; fi"
+  )
+}
+
+fn filter_status_peers(
+  raw: &str,
+  peer_ips: &[String],
+) -> Option<Status> {
+  let mut status: Status = serde_json::from_str(raw).ok()?;
+  if !peer_ips.is_empty() {
+    status.peer.retain(|_, peer| {
+      peer
+        .ips
+        .as_ref()
+        .is_some_and(|ips| ips.iter().any(|ip| peer_ips.contains(ip)))
+    });
+  }
+  Some(status)
+}
+
+async fn status(
+  s: &AppState,
+  server: &str,
+  peer_ips: &[String],
+) -> Option<Status> {
   if !s.hub.supports_host_shell(server) {
     return None;
   }
-  // 系统客户端可用时优先用它。容器名由现有固定 compose 项目生成。
-  let command = "if command -v tailscale >/dev/null 2>&1; then if timeout 4 tailscale status --json 2>/dev/null; then exit 0; fi; fi; docker exec wharf-tailscale-tailscale-1 timeout 4 tailscale status --json 2>/dev/null";
+  let command = status_command(peer_ips);
   let result = s
     .hub
     .call::<HostExecOutcome>(
@@ -239,8 +277,8 @@ async fn status(s: &AppState, server: &str) -> Option<Status> {
       AgentOp::HostExec(HostExecJob {
         workload_no_proxy: None,
         stream: false,
-        command: command.into(),
-        timeout_secs: 8,
+        command,
+        timeout_secs: HOST_EXEC_TIMEOUT_SECS,
         cwd: "/".into(),
       }),
       TIMEOUT,
@@ -253,7 +291,7 @@ async fn status(s: &AppState, server: &str) -> Option<Status> {
     HostExecOutcome::Finished(r)
       if r.exit_code == 0 && !r.truncated =>
     {
-      serde_json::from_str(&r.stdout).ok()
+      filter_status_peers(&r.stdout, peer_ips)
     }
     _ => None,
   }
@@ -271,8 +309,9 @@ pub(crate) async fn punch(
       "源机 agent 不支持 Tailscale 探测",
     ));
   }
+  let discover = tailscale_container_discovery();
   let command = format!(
-    "if command -v tailscale >/dev/null 2>&1; then timeout 7 tailscale ping --c 3 --timeout 2s {ip}; else docker exec wharf-tailscale-tailscale-1 timeout 7 tailscale ping --c 3 --timeout 2s {ip}; fi"
+    "{discover}; if command -v tailscale >/dev/null 2>&1; then if timeout 10 tailscale ping --c 3 --timeout 2s {ip}; then exit 0; fi; fi; docker exec \"$TS_C\" timeout 10 tailscale ping --c 3 --timeout 2s {ip}"
   );
   let result: HostExecOutcome = s
     .hub
@@ -282,17 +321,18 @@ pub(crate) async fn punch(
         workload_no_proxy: None,
         stream: false,
         command,
-        timeout_secs: 9,
+        timeout_secs: HOST_EXEC_TIMEOUT_SECS,
         cwd: "/".into(),
       }),
-      Duration::from_secs(15),
+      TIMEOUT,
       None,
       &CancellationToken::new(),
     )
     .await?;
   match result {
     HostExecOutcome::Finished(r) if r.exit_code == 0 => {
-      let Some(status) = status(s, from).await else {
+      let target = [ip.to_string()];
+      let Some(status) = status(s, from, &target).await else {
         return Ok(false);
       };
       Ok(status.peer.values().any(|peer| {
@@ -308,23 +348,51 @@ pub(crate) async fn punch(
   }
 }
 
+fn preserved_relay(
+  prev: &[TailnetRelay],
+  from: &str,
+  to: &str,
+) -> Option<TailnetRelay> {
+  prev
+    .iter()
+    .find(|r| {
+      (r.from == from && r.to == to) || (r.from == to && r.to == from)
+    })
+    .cloned()
+}
+
 pub async fn refresh(
   s: &AppState,
 ) -> Result<(), wharf_api_types::ApiError> {
+  if s.core_move.frozen() {
+    return Ok(());
+  }
   let snap = snapshot::load(&s.db).await?;
   let addresses = addresses(&snap);
   if addresses.len() < 2 {
-    rules::retain_subjects(s, "tailnet_relay", &Default::default())
-      .await;
+    if let Some(_write) = s.core_move.background_write("检查组网中继")
+    {
+      rules::retain_subjects(s, "tailnet_relay", &Default::default())
+        .await;
+    }
     if let Ok(mut relays) = RELAYS.write() {
       relays.clear();
     }
     return Ok(());
   }
+  let all_ips: Vec<String> = addresses.values().cloned().collect();
   let statuses =
-    futures_util::future::join_all(addresses.keys().map(
-      |server| async move { (server, status(s, server).await) },
-    ))
+    futures_util::future::join_all(addresses.keys().map(|server| {
+      let peer_ips: Vec<String> = all_ips
+        .iter()
+        .filter(|ip| {
+          Some(ip.as_str())
+            != addresses.get(server).map(String::as_str)
+        })
+        .cloned()
+        .collect();
+      async move { (server, status(s, server, &peer_ips).await) }
+    }))
     .await;
   let latest = snapshot::load(&s.db).await?;
   let names: Vec<_> = addresses
@@ -339,31 +407,43 @@ pub async fn refresh(
       names[i + 1..].iter().map(move |to| format!("{from}>{to}"))
     })
     .collect();
-  rules::retain_subjects(s, "tailnet_relay", &keep).await;
+  let prev_relays =
+    RELAYS.read().map(|r| r.clone()).unwrap_or_default();
   let now = Utc::now();
   let mut current = Vec::new();
+  let mut observations: Vec<(String, f64, String)> = Vec::new();
   for (i, from) in names.iter().enumerate() {
     for to in &names[i + 1..] {
-      let get = |from: &String, to: &String| {
-        statuses
-          .iter()
-          .find(|(server, _)| *server == from)
-          .and_then(|(_, status)| status.as_ref())
-          .and_then(|status| {
-            status.peer.values().find(|peer| {
+      let get =
+        |from: &String, to: &String| -> Option<Connection<'_>> {
+          let status = statuses
+            .iter()
+            .find(|(server, _)| *server == from)
+            .and_then(|(_, status)| status.as_ref())?;
+          let conn = status
+            .peer
+            .values()
+            .find(|peer| {
               peer
                 .ips
                 .as_ref()
                 .is_some_and(|ips| ips.contains(&addresses[to]))
             })
-          })
-          .map_or(Connection::Idle, |peer| connection(peer, now))
-      };
+            .map_or(Connection::Idle, |peer| connection(peer, now));
+          Some(conn)
+        };
       let conn = (get(from, to), get(to, from));
+      if matches!(conn, (None, None)) {
+        if let Some(prev) = preserved_relay(&prev_relays, from, to) {
+          current.push(prev);
+        }
+        continue;
+      }
       let retry = match conn {
-        (Connection::Direct, _) | (_, Connection::Direct) => None,
-        (Connection::Derp(_), _) => Some((from, to)),
-        (_, Connection::Derp(_)) => Some((to, from)),
+        (Some(Connection::Direct), _)
+        | (_, Some(Connection::Direct)) => None,
+        (Some(Connection::Derp(_)), _) => Some((from, to)),
+        (_, Some(Connection::Derp(_))) => Some((to, from)),
         _ => None,
       };
       let recovered = if let Some((source, target)) = retry
@@ -374,14 +454,15 @@ pub async fn refresh(
         false
       };
       let (value, detail) = match conn {
-        (Connection::Direct, _) | (_, Connection::Direct) => {
+        (Some(Connection::Direct), _)
+        | (_, Some(Connection::Direct)) => {
           (0.0, format!("{from} 和 {to} 已恢复直连"))
         }
         _ if recovered => {
           (0.0, format!("{from} 和 {to} 打洞后已恢复直连"))
         }
-        (Connection::Derp(relay), _)
-        | (_, Connection::Derp(relay)) => {
+        (Some(Connection::Derp(relay)), _)
+        | (_, Some(Connection::Derp(relay))) => {
           current.push(TailnetRelay {
             from: (*from).clone(),
             to: (*to).clone(),
@@ -396,18 +477,19 @@ pub async fn refresh(
         }
         _ => (0.5, String::new()),
       };
-      rules::observe(
-        s,
-        "tailnet.relay",
-        &format!("{from}>{to}"),
-        value,
-        &detail,
-      )
-      .await;
+      observations.push((format!("{from}>{to}"), value, detail));
     }
   }
   if let Ok(mut relays) = RELAYS.write() {
     *relays = current;
+  }
+  if let Some(_write) = s.core_move.background_write("检查组网中继")
+  {
+    rules::retain_subjects(s, "tailnet_relay", &keep).await;
+    for (subject, value, detail) in observations {
+      rules::observe(s, "tailnet.relay", &subject, value, &detail)
+        .await;
+    }
   }
   Ok(())
 }
@@ -441,5 +523,68 @@ mod tests {
         expected
       );
     }
+  }
+
+  #[test]
+  fn tailnet_probe_filters_large_json_and_preserves_cache_on_failure()
+  {
+    let cmd =
+      status_command(&["100.64.0.2".into(), "bad;rm -rf /".into()]);
+    assert!(cmd.contains("100.64.0.2"));
+    assert!(!cmd.contains("rm -rf"));
+    assert!(
+      cmd.contains("com.docker.compose.project=wharf-tailscale")
+    );
+
+    // 超过 64 KiB 的 Peer JSON，裁剪后只保留目标 Wharf 节点。
+    let mut peers = serde_json::Map::new();
+    for i in 0..300 {
+      peers.insert(
+        format!("nodekey:extra-{i}"),
+        json!({
+          "TailscaleIPs": [format!("100.64.1.{}", i % 250)],
+          "CurAddr": "198.51.100.1:41641",
+          "Relay": "sin",
+          "Active": true,
+          "Padding": "x".repeat(256)
+        }),
+      );
+    }
+    peers.insert(
+      "nodekey:target".into(),
+      json!({
+        "TailscaleIPs": ["100.64.0.9"],
+        "CurAddr": "",
+        "Relay": "hkg",
+        "Active": true,
+        "LastWrite": Utc::now()
+      }),
+    );
+    let raw =
+      serde_json::to_string(&json!({ "Peer": peers })).unwrap();
+    assert!(raw.len() > 65536);
+    let filtered =
+      filter_status_peers(&raw, &["100.64.0.9".into()]).unwrap();
+    assert_eq!(filtered.peer.len(), 1);
+    assert_eq!(
+      connection(&filtered.peer["nodekey:target"], Utc::now()),
+      Connection::Derp("hkg")
+    );
+
+    // 探针瞬态双端失败时保留已有中继记录。
+    let prev = vec![TailnetRelay {
+      from: "s1".into(),
+      to: "s2".into(),
+      relay: "hkg".into(),
+    }];
+    assert_eq!(
+      preserved_relay(&prev, "s1", "s2").unwrap().relay,
+      "hkg"
+    );
+    assert_eq!(
+      preserved_relay(&prev, "s2", "s1").unwrap().relay,
+      "hkg"
+    );
+    assert!(preserved_relay(&prev, "s1", "s3").is_none());
   }
 }

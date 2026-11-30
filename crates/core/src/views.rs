@@ -3,7 +3,10 @@
 use chrono::{DateTime, Utc};
 use std::{
   collections::BTreeMap,
-  sync::{Arc, Mutex},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
   time::{Duration, Instant},
 };
 
@@ -146,25 +149,44 @@ fn observed_at(server: &str) -> Option<DateTime<Utc>> {
 }
 
 /// 后台每隔 [LIVE_EVERY] 查一次各服务器现状，`status` 读这份缓存，不用等最慢的那台。
-static LIVE_CACHE: Mutex<Option<(Instant, LiveMap)>> =
+static LIVE_GEN: AtomicU64 = AtomicU64::new(1);
+static LIVE_CACHE: Mutex<Option<(u64, Instant, LiveMap)>> =
   Mutex::new(None);
 const LIVE_EVERY: Duration = Duration::from_secs(5);
 /// 缓存比这更旧（后台卡住）时 `status` 自己现查。
 const LIVE_STALE: Duration = Duration::from_secs(30);
 
-async fn refresh_live(state: &AppState) -> Result<LiveMap, ApiError> {
+fn commit_live(epoch: u64, live: LiveMap) -> bool {
+  if let Ok(mut c) = LIVE_CACHE.lock()
+    && c.as_ref().is_none_or(|(cur, _, _)| epoch > *cur)
+  {
+    *c = Some((epoch, Instant::now(), live));
+    return true;
+  }
+  false
+}
+
+async fn refresh_live_with_gen(
+  state: &AppState,
+  epoch: u64,
+) -> Result<LiveMap, ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let live = live_states(state, &snap.world).await;
-  if let Ok(mut c) = LIVE_CACHE.lock() {
-    *c = Some((Instant::now(), live.clone()));
-  }
+  commit_live(epoch, live.clone());
   Ok(live)
+}
+
+async fn refresh_live(state: &AppState) -> Result<LiveMap, ApiError> {
+  let epoch = LIVE_GEN.fetch_add(1, Ordering::SeqCst);
+  refresh_live_with_gen(state, epoch).await
 }
 
 /// 有改动执行完一步时调用：马上刷新一次，页面不用等下一轮。
 pub fn refresh_live_soon(state: Arc<AppState>) {
+  // 在 spawn 前同步分配版本号，保证已经发起的旧刷新完成时不会覆盖本次刷新。
+  let epoch = LIVE_GEN.fetch_add(1, Ordering::SeqCst);
   tokio::spawn(async move {
-    let _ = refresh_live(&state).await;
+    let _ = refresh_live_with_gen(&state, epoch).await;
   });
 }
 
@@ -185,10 +207,15 @@ pub async fn cached_live(state: &AppState, world: &World) -> LiveMap {
     .lock()
     .ok()
     .and_then(|c| c.clone())
-    .filter(|(at, _)| at.elapsed() < LIVE_STALE);
+    .filter(|(_, at, _)| at.elapsed() < LIVE_STALE);
   match cached {
-    Some((_, live)) => live,
-    None => live_states(state, world).await,
+    Some((_, _, live)) => live,
+    None => {
+      let epoch = LIVE_GEN.fetch_add(1, Ordering::SeqCst);
+      let live = live_states(state, world).await;
+      commit_live(epoch, live.clone());
+      live
+    }
   }
 }
 
@@ -197,7 +224,7 @@ pub(crate) fn peek_live() -> LiveMap {
   LIVE_CACHE
     .lock()
     .ok()
-    .and_then(|c| c.as_ref().map(|(_, live)| live.clone()))
+    .and_then(|c| c.as_ref().map(|(_, _, live)| live.clone()))
     .unwrap_or_default()
 }
 
@@ -277,6 +304,30 @@ fn empty_project(name: &str) -> ProjectState {
   }
 }
 
+/// 批量构建服务视图时预计算共享卷依赖表，避免逐服 O(N^2) 扫描。
+pub(crate) struct ServiceDeps {
+  uses: BTreeMap<String, Vec<String>>,
+  used_by: BTreeMap<String, Vec<String>>,
+}
+
+impl ServiceDeps {
+  pub(crate) fn build(world: &World) -> Self {
+    let mut uses = BTreeMap::new();
+    let mut used_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, row) in &world.services {
+      let deps = crate::shared_volumes::uses(&row.spec);
+      for target in &deps {
+        used_by
+          .entry(target.clone())
+          .or_default()
+          .push(name.clone());
+      }
+      uses.insert(name.clone(), deps);
+    }
+    Self { uses, used_by }
+  }
+}
+
 pub fn service_view(
   state: &AppState,
   snap: &Snapshot,
@@ -284,6 +335,18 @@ pub fn service_view(
   name: &str,
   live: Option<&LiveMap>,
   history: &crate::data::History,
+) -> Option<ServiceView> {
+  service_view_with_deps(state, snap, net, name, live, history, None)
+}
+
+pub(crate) fn service_view_with_deps(
+  state: &AppState,
+  snap: &Snapshot,
+  net: &Net,
+  name: &str,
+  live: Option<&LiveMap>,
+  history: &crate::data::History,
+  deps: Option<&ServiceDeps>,
 ) -> Option<ServiceView> {
   let row = snap.world.services.get(name)?;
   let addresses = row
@@ -364,21 +427,26 @@ pub fn service_view(
         .collect()
     })
     .unwrap_or_default();
-  let hash = live.and_then(|live| {
-    let observed = live
-      .get(&row.spec.server)
-      .and_then(|r| r.as_ref().ok())
-      .and_then(|states| states.get(name))
-      .and_then(|p| p.hash.as_deref());
-    snapshot::service_hash(
-      &snap.world,
-      net,
-      name,
-      &snap.render_values(&snap.world, name),
-      observed,
-    )
-    .ok()
-  });
+  let (hash, hash_error) = match live {
+    Some(live) => {
+      let observed = live
+        .get(&row.spec.server)
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|states| states.get(name))
+        .and_then(|p| p.hash.as_deref());
+      match snapshot::service_hash(
+        &snap.world,
+        net,
+        name,
+        &snap.render_values(&snap.world, name),
+        observed,
+      ) {
+        Ok(h) => (Some(h), None),
+        Err(e) => (None, Some(e.message)),
+      }
+    }
+    None => (None, None),
+  };
   let status =
     live.map(|live| {
       let project = live
@@ -394,6 +462,7 @@ pub fn service_view(
               name, &row.spec,
             ),
           desired_hash: hash.clone(),
+          desired_error: hash_error.clone(),
           applied: snap.applied.get(name),
           live: project.as_ref(),
           last_op: snap.ops.get(name),
@@ -416,6 +485,24 @@ pub fn service_view(
     .map(|p| p.containers.clone())
     .unwrap_or_default();
   let silenced = crate::rules::op_silence::service_busy(state, name);
+  let uses = deps
+    .and_then(|d| d.uses.get(name).cloned())
+    .unwrap_or_else(|| crate::shared_volumes::uses(&row.spec));
+  let used_by = deps
+    .map(|d| d.used_by.get(name).cloned().unwrap_or_default())
+    .unwrap_or_else(|| {
+      snap
+        .world
+        .services
+        .iter()
+        .filter(|(_, r)| {
+          crate::shared_volumes::uses(&r.spec)
+            .iter()
+            .any(|u| u == name)
+        })
+        .map(|(n, _)| n.clone())
+        .collect()
+    });
   Some(ServiceView {
     has_update: false,
     omitted: Default::default(),
@@ -469,18 +556,8 @@ pub fn service_view(
       net.heartbeat_url.as_deref(),
       false,
     ),
-    uses: crate::shared_volumes::uses(&row.spec),
-    used_by: snap
-      .world
-      .services
-      .iter()
-      .filter(|(_, r)| {
-        crate::shared_volumes::uses(&r.spec)
-          .iter()
-          .any(|u| u == name)
-      })
-      .map(|(n, _)| n.clone())
-      .collect(),
+    uses,
+    used_by,
   })
 }
 
@@ -589,11 +666,15 @@ pub(crate) fn route_view_with_upstream_error(
 ) -> Option<(RouteView, Option<ApiError>)> {
   let world = &snap.world;
   let row = world.routes.get(hostname)?;
-  let gateway =
+  let gateway = world.route_gateway(&row.spec).map(str::to_string);
+  let live_gateway =
     world.live_gateway(hostname, &row.spec).map(str::to_string);
   let on_backup = row.spec.backup_gateway.is_some()
     && crate::failover::active(hostname);
-  let gw_spec = gateway.as_ref().and_then(|g| world.gateways.get(g));
+  let gw_spec = live_gateway
+    .as_ref()
+    .or(gateway.as_ref())
+    .and_then(|g| world.gateways.get(g));
   let (upstream, upstream_error) =
     if row.spec.offline || row.spec.redirect.is_some() {
       (None, None)
@@ -625,6 +706,7 @@ pub(crate) fn route_view_with_upstream_error(
       id: row.id.clone(),
       spec: row.spec.clone(),
       gateway,
+      live_gateway,
       upstream,
       probe: crate::probe::last(hostname),
       url,
@@ -736,12 +818,21 @@ pub async fn status(
     }
   }
   let history = crate::data::history(&state.db).await?;
+  let deps = ServiceDeps::build(&snap.world);
   let services: Vec<ServiceView> = snap
     .world
     .services
     .keys()
     .filter_map(|n| {
-      service_view(state, &snap, &net, n, Some(&live), &history)
+      service_view_with_deps(
+        state,
+        &snap,
+        &net,
+        n,
+        Some(&live),
+        &history,
+        Some(&deps),
+      )
     })
     .collect();
   let gateways: Vec<GatewayView> = snap
@@ -868,7 +959,7 @@ pub async fn status(
       crate::db::now_ms(),
     )
   }));
-  issues.extend(crate::rdap::issues(&snap.world));
+  issues.extend(crate::rdap::issues(&snap));
   issues.extend(crate::disk_forecast::issues(&snap.world));
   issues.extend(crate::mem_forecast::issues(&snap.world));
   issues.extend(crate::clock::issues(&snap.world));
@@ -1390,6 +1481,160 @@ mod tests {
     assert_eq!(
       fleet.tasks.keys().cloned().collect::<Vec<_>>(),
       ["app-clean"]
+    );
+  }
+
+  #[test]
+  fn live_cache_rejects_stale_generation() {
+    let newer = LIVE_GEN.fetch_add(10, Ordering::SeqCst) + 5;
+    let older = newer - 1;
+    let mut fresh_map = LiveMap::new();
+    fresh_map.insert("fresh".into(), Ok(BTreeMap::new()));
+    let mut stale_map = LiveMap::new();
+    stale_map.insert("stale".into(), Ok(BTreeMap::new()));
+    assert!(commit_live(newer, fresh_map));
+    assert!(!commit_live(older, stale_map));
+    let peek = peek_live();
+    assert!(peek.contains_key("fresh"));
+    assert!(!peek.contains_key("stale"));
+  }
+
+  #[test]
+  fn route_view_separates_desired_and_live_gateway() {
+    let host = "p30-8-failover.example.test";
+    let world = World::from_rows(vec![
+      crate::db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        spec: serde_json::json!({}),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+      crate::db::ResourceRow {
+        kind: "gateway".into(),
+        name: "gw-main".into(),
+        spec: serde_json::json!({"server": "s1", "kind": "caddy"}),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+      crate::db::ResourceRow {
+        kind: "gateway".into(),
+        name: "gw-bak".into(),
+        spec: serde_json::json!({"server": "s1", "kind": "caddy"}),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+      crate::db::ResourceRow {
+        kind: "route".into(),
+        name: host.into(),
+        spec: serde_json::json!({
+          "hostname": host,
+          "gateway": "gw-main",
+          "backup_gateway": "gw-bak",
+          "upstream": "127.0.0.1:8080"
+        }),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+    ])
+    .unwrap();
+    let snap = Snapshot {
+      world,
+      ..Default::default()
+    };
+    let net = snap.net(&snap.world);
+    crate::failover::set_active_for_test(host, true);
+    let view = route_view(&snap, &net, host).unwrap();
+    crate::failover::set_active_for_test(host, false);
+    assert!(view.on_backup);
+    // gateway 保持期望主入口 gw-main，live_gateway 标示当前备入口 gw-bak。
+    assert_eq!(view.gateway.as_deref(), Some("gw-main"));
+    assert_eq!(view.live_gateway.as_deref(), Some("gw-bak"));
+  }
+
+  #[test]
+  fn import_managed_checks_server_and_service_view_surfaces_hash_error()
+   {
+    let state = crate::rules::tests::test_state();
+    let world = World::from_rows(vec![
+      crate::db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        spec: serde_json::json!({}),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+      crate::db::ResourceRow {
+        kind: "server".into(),
+        name: "s2".into(),
+        spec: serde_json::json!({}),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+      crate::db::ResourceRow {
+        kind: "service".into(),
+        name: "redis".into(),
+        spec: serde_json::json!({
+          "server": "s1",
+          "source": {"image": "redis:7"},
+          "env": {"PASS": "[[MISSING_SECRET]]"}
+        }),
+        meta: serde_json::json!({}),
+        version: 1,
+      },
+    ])
+    .unwrap();
+    // 同名项目只在所在机器 s1 算已纳管，在 s2 上不算已纳管。
+    assert!(crate::import_api::managed(&world, "s1", "redis"));
+    assert!(!crate::import_api::managed(&world, "s2", "redis"));
+
+    // service_hash 缺密钥报错时不得伪装绿色“运行中”。
+    let snap = Snapshot {
+      world,
+      ..Default::default()
+    };
+    let net = snap.net(&snap.world);
+    let mut live = LiveMap::new();
+    live.insert(
+      "s1".into(),
+      Ok(BTreeMap::from([(
+        "redis".into(),
+        ProjectState {
+          project: "redis".into(),
+          hash: Some("old".into()),
+          config_hash: None,
+          acme_dns_url_hash: None,
+          frpc_admin_port: None,
+          containers: vec![
+            serde_json::from_value(serde_json::json!({
+              "name": "redis-redis-1",
+              "service": "redis",
+              "image": "redis:7",
+              "state": "running",
+              "status": "Up",
+              "exit_code": 0,
+            }))
+            .unwrap(),
+          ],
+        },
+      )])),
+    );
+    let view = service_view(
+      &state,
+      &snap,
+      &net,
+      "redis",
+      Some(&live),
+      &crate::data::History::new(),
+    )
+    .unwrap();
+    let st = view.status.unwrap();
+    assert_eq!(st.tone, Tone::Warn);
+    assert_eq!(st.summary, "配置渲染失败");
+    assert!(
+      st.error
+        .as_deref()
+        .is_some_and(|e| e.contains("MISSING_SECRET"))
     );
   }
 }

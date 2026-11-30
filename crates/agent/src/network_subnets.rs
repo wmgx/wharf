@@ -2,7 +2,8 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  net::Ipv4Addr,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+  sync::RwLock,
   time::{Duration, Instant},
 };
 
@@ -14,12 +15,175 @@ use crate::{docker::Docker, exec::Ctx};
 const QUICK: Duration = Duration::from_secs(5);
 const TTL: Duration = Duration::from_secs(5 * 60);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpCidr {
+  V4 { net: u32, mask: u32 },
+  V6 { net: u128, mask: u128 },
+}
+
+impl IpCidr {
+  pub(crate) fn parse(text: &str) -> Option<Self> {
+    let (addr, prefix) = text.trim().split_once('/')?;
+    let prefix: u32 = prefix.parse().ok()?;
+    match addr.parse::<IpAddr>().ok()? {
+      IpAddr::V4(v4) if prefix <= 32 => {
+        let mask = if prefix == 0 {
+          0
+        } else {
+          !0u32 << (32 - prefix)
+        };
+        Some(Self::V4 {
+          net: u32::from(v4) & mask,
+          mask,
+        })
+      }
+      IpAddr::V6(v6) if prefix <= 128 => {
+        let mask = if prefix == 0 {
+          0
+        } else {
+          !0u128 << (128 - prefix)
+        };
+        Some(Self::V6 {
+          net: u128::from(v6) & mask,
+          mask,
+        })
+      }
+      _ => None,
+    }
+  }
+
+  pub(crate) fn from_v4_mask(
+    addr: Ipv4Addr,
+    mask: Ipv4Addr,
+  ) -> Option<Self> {
+    let mask = u32::from(mask);
+    let prefix = mask.leading_ones();
+    (prefix != 0 && prefix + mask.trailing_zeros() == 32).then_some(
+      Self::V4 {
+        net: u32::from(addr) & mask,
+        mask,
+      },
+    )
+  }
+
+  pub(crate) fn from_v6_mask(
+    addr: Ipv6Addr,
+    mask: Ipv6Addr,
+  ) -> Option<Self> {
+    let mask = u128::from(mask);
+    let prefix = mask.leading_ones();
+    (prefix != 0 && prefix + mask.trailing_zeros() == 128).then_some(
+      Self::V6 {
+        net: u128::from(addr) & mask,
+        mask,
+      },
+    )
+  }
+
+  pub(crate) fn contains(self, ip: IpAddr) -> bool {
+    match (self, ip) {
+      (Self::V4 { net, mask }, IpAddr::V4(v4)) => {
+        (u32::from(v4) & mask) == net
+      }
+      (Self::V6 { net, mask }, IpAddr::V6(v6)) => {
+        (u128::from(v6) & mask) == net
+      }
+      _ => false,
+    }
+  }
+}
+
+static BRIDGE_CIDRS: RwLock<Option<Vec<IpCidr>>> = RwLock::new(None);
+static LAST_IFADDR_REFRESH: RwLock<Option<Instant>> =
+  RwLock::new(None);
+
+fn iface_bridge_cidrs(
+  extra_ifaces: &BTreeSet<String>,
+) -> Vec<IpCidr> {
+  let mut out = Vec::new();
+  for iface in if_addrs::get_if_addrs().unwrap_or_default() {
+    if !is_bridge(&iface.name) && !extra_ifaces.contains(&iface.name)
+    {
+      continue;
+    }
+    let parsed = match iface.addr {
+      if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => {
+        IpCidr::from_v4_mask(v4.ip, v4.netmask)
+      }
+      if_addrs::IfAddr::V6(v6) if !v6.ip.is_loopback() => {
+        IpCidr::from_v6_mask(v6.ip, v6.netmask)
+      }
+      _ => None,
+    };
+    if let Some(c) = parsed
+      && !out.contains(&c)
+    {
+      out.push(c);
+    }
+  }
+  out
+}
+
+pub(crate) fn refresh_bridge_cidrs_from_ifaces() {
+  let should = LAST_IFADDR_REFRESH
+    .read()
+    .ok()
+    .and_then(|g| *g)
+    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+  if !should {
+    return;
+  }
+  if let Ok(mut last) = LAST_IFADDR_REFRESH.write() {
+    *last = Some(Instant::now());
+  }
+  let extra = iface_bridge_cidrs(&BTreeSet::new());
+  if extra.is_empty() {
+    return;
+  }
+  if let Ok(mut guard) = BRIDGE_CIDRS.write() {
+    let list = guard.get_or_insert_with(Vec::new);
+    for c in extra {
+      if !list.contains(&c) {
+        list.push(c);
+      }
+    }
+  }
+}
+
+pub(crate) fn is_docker_bridge_ip(ip: IpAddr) -> Option<bool> {
+  if let Ok(guard) = BRIDGE_CIDRS.read()
+    && let Some(cidrs) = guard.as_ref()
+    && !cidrs.is_empty()
+  {
+    if cidrs.iter().any(|c| c.contains(ip)) {
+      return Some(true);
+    }
+    drop(guard);
+    refresh_bridge_cidrs_from_ifaces();
+    if let Ok(guard) = BRIDGE_CIDRS.read()
+      && let Some(cidrs) = guard.as_ref()
+      && !cidrs.is_empty()
+    {
+      return Some(cidrs.iter().any(|c| c.contains(ip)));
+    }
+  }
+  refresh_bridge_cidrs_from_ifaces();
+  if let Ok(guard) = BRIDGE_CIDRS.read()
+    && let Some(cidrs) = guard.as_ref()
+    && !cidrs.is_empty()
+  {
+    return Some(cidrs.iter().any(|c| c.contains(ip)));
+  }
+  None
+}
+
 #[derive(Default)]
 pub struct Cache {
   ids: Vec<String>,
   inspected_at: Option<Instant>,
   subnets: Vec<DockerSubnet>,
   bridge_ifaces: BTreeSet<String>,
+  bridge_cidrs: Vec<IpCidr>,
 }
 
 impl Cache {
@@ -82,24 +246,36 @@ impl Cache {
             {
               self.bridge_ifaces.insert(name.clone());
             }
-            self.subnets.extend(
-              bridge.ipam.config.into_iter().flatten().filter_map(
-                |pool| {
-                  let subnet = pool.subnet?;
-                  subnet
-                    .split_once('/')?
-                    .0
-                    .parse::<Ipv4Addr>()
-                    .ok()?;
-                  Some(DockerSubnet {
-                    name: bridge.name.clone(),
-                    subnet,
-                  })
-                },
-              ),
-            );
+            for pool in bridge.ipam.config.into_iter().flatten() {
+              let Some(subnet) = pool.subnet else { continue };
+              if let Some(parsed) = IpCidr::parse(&subnet)
+                && !self.bridge_cidrs.contains(&parsed)
+              {
+                self.bridge_cidrs.push(parsed);
+              }
+              if subnet
+                .split_once('/')
+                .and_then(|(ip, _)| ip.parse::<Ipv4Addr>().ok())
+                .is_some()
+              {
+                self.subnets.push(DockerSubnet {
+                  name: bridge.name.clone(),
+                  subnet,
+                });
+              }
+            }
           }
         }
+      }
+      for c in iface_bridge_cidrs(&self.bridge_ifaces) {
+        if !self.bridge_cidrs.contains(&c) {
+          self.bridge_cidrs.push(c);
+        }
+      }
+      if !self.bridge_cidrs.is_empty()
+        && let Ok(mut guard) = BRIDGE_CIDRS.write()
+      {
+        *guard = Some(self.bridge_cidrs.clone());
       }
     }
     (host_subnets(&self.bridge_ifaces), self.subnets.clone())

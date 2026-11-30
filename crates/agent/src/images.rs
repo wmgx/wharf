@@ -12,6 +12,32 @@ use crate::{docker::Docker, exec::Ctx};
 const TIMEOUT: Duration = Duration::from_secs(15);
 const RM_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn is_vanished_inspect_stderr(stderr: &str) -> bool {
+  let mut saw_any = false;
+  for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty())
+  {
+    saw_any = true;
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("no such container")
+      || lower.contains("no such image")
+      || lower.contains("no such object"))
+    {
+      return false;
+    }
+  }
+  saw_any
+}
+
+fn tolerate_vanished_inspect(
+  out: crate::exec::Output,
+) -> Result<String, ApiError> {
+  if out.success || is_vanished_inspect_stderr(&out.stderr) {
+    Ok(out.stdout)
+  } else {
+    out.check("docker 镜像查询").map(|o| o.stdout)
+  }
+}
+
 pub async fn list(
   docker: &Docker,
   ctx: &Ctx,
@@ -24,12 +50,27 @@ pub async fn list(
       )
     }
   };
+  let run_inspect = |args: Vec<&str>| {
+    let cmd = docker.cmd().args(args).timeout(TIMEOUT);
+    async move {
+      let out = cmd.run(ctx).await?;
+      tolerate_vanished_inspect(out)
+    }
+  };
   let (image_ids, containers) = tokio::try_join!(
     run(vec!["image", "ls", "-aq", "--no-trunc"]),
     run(vec!["ps", "-aq", "--no-trunc"]),
   )?;
-  let image_ids: BTreeSet<_> = image_ids.lines().collect();
-  let containers: Vec<_> = containers.lines().collect();
+  let image_ids: BTreeSet<_> = image_ids
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .collect();
+  let containers: Vec<_> = containers
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .collect();
   let (inspect, usage) = tokio::try_join!(
     async {
       if image_ids.is_empty() {
@@ -40,31 +81,30 @@ pub async fn list(
         "inspect",
         "-f",
         "{{.Id}}\t{{.Size}}\t{{.Created}}\t{{json .RepoTags}}",
+        "--",
       ];
       args.extend(image_ids.iter().copied());
-      run(args).await
+      run_inspect(args).await
     },
     async {
       if containers.is_empty() {
         return Ok(String::new());
       }
-      let mut args =
-        vec!["container", "inspect", "-f", "{{.Image}}\t{{.Name}}"];
+      let mut args = vec![
+        "container",
+        "inspect",
+        "-f",
+        "{{.Image}}\t{{.Name}}",
+        "--",
+      ];
       args.extend(containers.iter().copied());
-      run(args).await
+      run_inspect(args).await
     }
   )?;
-  if inspect.lines().count() != image_ids.len()
-    || usage.lines().count() != containers.len()
-  {
-    return Err(ApiError::internal(
-      "Docker 镜像或容器列表不完整，请重试",
-    ));
-  }
   let bad_row =
     || ApiError::internal("Docker 镜像或容器信息无法解析");
   let mut used = BTreeMap::<_, Vec<_>>::new();
-  for line in usage.lines() {
+  for line in usage.lines().filter(|l| !l.trim().is_empty()) {
     let (id, name) = line.split_once('\t').ok_or_else(bad_row)?;
     used
       .entry(id)
@@ -72,7 +112,7 @@ pub async fn list(
       .push(name.trim_start_matches('/').to_string());
   }
   let mut images = Vec::new();
-  for line in inspect.lines() {
+  for line in inspect.lines().filter(|l| !l.trim().is_empty()) {
     let mut fields = line.splitn(4, '\t');
     let id = fields.next().ok_or_else(bad_row)?;
     let size = fields
@@ -383,5 +423,29 @@ mod tests {
     );
     assert_eq!(untagged, vec!["app:v1"]);
     assert_eq!(deleted, 2);
+  }
+
+  #[test]
+  fn images_tolerates_vanished_container() {
+    let vanished = crate::exec::Output {
+      success: false,
+      code: Some(1),
+      stdout: "sha256:aaa\t/app-1\n".into(),
+      stderr:
+        "Error response from daemon: No such container: gone123\n"
+          .into(),
+    };
+    assert_eq!(
+      tolerate_vanished_inspect(vanished).unwrap(),
+      "sha256:aaa\t/app-1\n"
+    );
+
+    let real_err = crate::exec::Output {
+      success: false,
+      code: Some(1),
+      stdout: String::new(),
+      stderr: "Cannot connect to the Docker daemon\n".into(),
+    };
+    assert!(tolerate_vanished_inspect(real_err).is_err());
   }
 }

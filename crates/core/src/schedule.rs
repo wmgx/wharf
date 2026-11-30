@@ -23,11 +23,7 @@ use wharf_api_types::{
 };
 
 use crate::{
-  api::ApiResult,
-  auth::Auth,
-  cron::Cron,
-  db::{self, to_time},
-  snapshot,
+  api::ApiResult, auth::Auth, cron::Cron, db::to_time, snapshot,
   state::AppState,
 };
 
@@ -102,15 +98,19 @@ pub(crate) async fn compute(
   {
     return Err(crate::world::server_not_found(srv));
   }
-  let (offset, core_backup_target, disk_measured_at) = s
+  let server_names: Vec<String> =
+    snap.world.servers.keys().cloned().collect();
+  let (offset, core_backup_target, disk_measured_by_server) = s
     .db
-    .call(|c| {
+    .call(move |c| {
       let offset = crate::config_api::offset(c)?;
       let core_target = crate::core_backup::target(c)?;
-      let disk_at = db::setting(c, "disk.measured_at")?
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-      Ok((offset, core_target, disk_at))
+      let mut by_server = BTreeMap::new();
+      for srv in &server_names {
+        let at = crate::disk::last_measured_at_sync(c, srv)?;
+        by_server.insert(srv.clone(), at);
+      }
+      Ok((offset, core_target, by_server))
     })
     .await?;
   let task_rows = crate::tasks::load(s).await?;
@@ -275,21 +275,23 @@ pub(crate) async fn compute(
     }
   }
 
-  // 5. 每日磁盘扫描（仅全局令牌可见）
+  // 5. 每日磁盘扫描（仅全局令牌可见，按机独立时间戳展开）
   if allowed_services.is_none() {
-    let disk_times = expand_daily_from(
-      (disk_measured_at > 0).then_some(disk_measured_at),
-      now_ms,
-      window_start,
-      window_end,
-    );
     for server in snap.world.servers.keys() {
       if server_filter.is_some_and(|f| f != server) {
         continue;
       }
-      for at in &disk_times {
+      let last_at =
+        disk_measured_by_server.get(server).copied().unwrap_or(0);
+      let disk_times = expand_daily_from(
+        (last_at > 0).then_some(last_at),
+        now_ms,
+        window_start,
+        window_end,
+      );
+      for at in disk_times {
         items.push(ScheduleItemView {
-          at: *at,
+          at,
           server: server.clone(),
           kind: "disk_scan".into(),
           name: server.clone(),
@@ -496,6 +498,7 @@ mod tests {
   use serde_json::json;
 
   use super::*;
+  use crate::db;
 
   #[tokio::test]
   async fn schedule_merges_sources_detects_15m_conflicts_and_scopes_tokens()

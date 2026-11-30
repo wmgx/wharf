@@ -25,10 +25,19 @@ use crate::{
   world::{World, gateway_project, server_not_found},
 };
 
-/// Wharf 自己的 compose 项目：服务、网关、备份。
-pub(crate) fn managed(world: &World, project: &str) -> bool {
-  world.services.contains_key(project)
-    || world.gateways.keys().any(|g| gateway_project(g) == project)
+/// 指定服务器上属于 Wharf 自己管理的 compose 项目：本机服务、本机网关、底座与临时项目。
+pub(crate) fn managed(
+  world: &World,
+  server: &str,
+  project: &str,
+) -> bool {
+  world
+    .services
+    .get(project)
+    .is_some_and(|row| row.spec.server == server)
+    || world.gateways.iter().any(|(g, row)| {
+      row.spec.server == server && gateway_project(g) == project
+    })
     || matches!(
       project,
       render::BACKUP_PROJECT | render::CORE_BACKUP_PROJECT
@@ -76,7 +85,7 @@ pub(crate) async fn discover(
   let mut out = Vec::new();
   for c in found {
     match c.project.clone() {
-      Some(p) if managed(world, &p) => {}
+      Some(p) if managed(world, server, &p) => {}
       Some(p) => projects.entry(p).or_default().push(c),
       None => out.push(Unmanaged {
         server: server.to_string(),
@@ -134,7 +143,8 @@ pub async fn preview(
   if !snap.world.servers.contains_key(&req.server) {
     return Err(server_not_found(&req.server).into());
   }
-  if kind == "project" && managed(&snap.world, raw_name) {
+  if kind == "project" && managed(&snap.world, &req.server, raw_name)
+  {
     return Err(
       ApiError::new(
         ErrorCode::Forbidden,
@@ -375,7 +385,7 @@ pub async fn remove(
   if !snap.world.servers.contains_key(&server) {
     return Err(server_not_found(&server).into());
   }
-  if kind == "project" && managed(&snap.world, name) {
+  if kind == "project" && managed(&snap.world, &server, name) {
     return Err(
       ApiError::invalid(format!(
         "{name} 是 Wharf 管理的，不能在这里删"
@@ -507,6 +517,6 @@ mod tests {
       assert!(err.message.contains(reason));
     }
     assert!(check(&[Perm::Host, Perm::Confirm], true).is_ok());
-    assert!(managed(&World::default(), "wharf-tailscale"));
+    assert!(managed(&World::default(), "s1", "wharf-tailscale"));
   }
 }

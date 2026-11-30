@@ -454,7 +454,11 @@ fn port_target_changes_with_server_connection_and_check() {
   let target = |server, conn, port| {
     super::port_target(
       &row,
-      PortCheck { port, udp: None },
+      PortCheck {
+        port,
+        host: None,
+        udp: None,
+      },
       server,
       conn,
     )
@@ -463,6 +467,41 @@ fn port_target_changes_with_server_connection_and_check() {
   assert!(before != target("s2", 2, 8080));
   assert!(before != target("s1", 2, 8080));
   assert!(before != target("s1", 1, 9090));
+}
+
+#[test]
+fn stopped_issue_handles_empty_timestamps_without_overflow() {
+  assert!(super::stopped_issue("web", &[], 1_000).is_none());
+  assert!(super::stopped_issue("web", &[], -5).is_none());
+  // Compose 绑定非 127.0.0.1 内网地址时提取 host。
+  let row = crate::world::World::from_rows(vec![crate::db::ResourceRow {
+    kind: "service".into(),
+    name: "dns".into(),
+    spec: serde_json::json!({
+      "server": "s1",
+      "source": {
+        "compose": {
+          "content": "services:\n  app:\n    image: coredns\n    ports:\n      - \"10.0.0.5:5353:53/udp\"\n      - \"[::]:8080:80/tcp\"\n"
+        }
+      },
+      "ports": [
+        {"name": "dns", "container": 53, "host": 5353, "udp": true},
+        {"name": "http", "container": 80, "host": 8080}
+      ],
+      "port_checks": {
+        "dns": {"kind": "dns", "domain": "example.test"}
+      }
+    }),
+    meta: serde_json::json!({}),
+    version: 1,
+  }])
+  .unwrap()
+  .services
+  .remove("dns")
+  .unwrap();
+  let got: BTreeMap<_, _> = super::ports(&row).collect();
+  assert_eq!(got["dns"].host.as_deref(), Some("10.0.0.5"));
+  assert_eq!(got["http"].host.as_deref(), Some("::1"));
 }
 
 #[tokio::test]

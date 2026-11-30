@@ -1,6 +1,6 @@
 use std::{
   io,
-  net::{Ipv4Addr, SocketAddrV4},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
   time::Duration,
 };
 
@@ -16,8 +16,34 @@ pub async fn run(checks: Vec<PortCheck>, ctx: &Ctx) -> Vec<bool> {
   }
 }
 
+fn target_addr(check: &PortCheck) -> Option<SocketAddr> {
+  let ip = match check
+    .host
+    .as_deref()
+    .map(str::trim)
+    .filter(|h| !h.is_empty())
+  {
+    None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    Some(raw) => {
+      // 仅允许合法 IP 字面量，拒绝主机名防止 DNS/SSRF。
+      let ip: IpAddr = raw.parse().ok()?;
+      if ip.is_unspecified() {
+        match ip {
+          IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+          IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        }
+      } else {
+        ip
+      }
+    }
+  };
+  Some(SocketAddr::new(ip, check.port))
+}
+
 async fn check(check: &PortCheck) -> bool {
-  let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, check.port);
+  let Some(addr) = target_addr(check) else {
+    return false;
+  };
   let Some(probe) = &check.udp else {
     return tokio::time::timeout(
       Duration::from_secs(5),
@@ -32,7 +58,7 @@ async fn check(check: &PortCheck) -> bool {
 }
 
 async fn udp(
-  addr: SocketAddrV4,
+  addr: SocketAddr,
   probe: &PortCheckSpec,
 ) -> io::Result<bool> {
   if probe.validate_stored(true).is_err() {
@@ -53,14 +79,25 @@ async fn udp(
       false,
     ),
   };
-  let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+  let bind_addr = match addr {
+    SocketAddr::V4(_) => {
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    }
+    SocketAddr::V6(_) => {
+      SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    }
+  };
+  let sock = UdpSocket::bind(bind_addr).await?;
   sock.connect(addr).await?;
   sock.send(&send).await?;
   let mut buf = vec![0; if dns { 12 } else { expect.len() }];
   let len = sock.recv(&mut buf).await?;
   Ok(
     buf[..len].starts_with(&expect)
-      && (!dns || len >= 12 && buf[2] & 0x80 != 0),
+      && (!dns
+        || (len >= 12
+          && (buf[2] & 0x80 != 0)
+          && (buf[3] & 0x0f == 0))),
   )
 }
 
@@ -88,6 +125,7 @@ mod tests {
         .unwrap();
     let mut target = PortCheck {
       port: listener.local_addr().unwrap().port(),
+      host: None,
       udp: None,
     };
     let wire = serde_json::to_vec(
@@ -129,5 +167,46 @@ mod tests {
     });
     assert!(!check(&target).await);
     echo.await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn port_check_uses_bind_host_and_checks_dns_rcode() {
+    // 拒绝非 IP 主机名，防止 DNS/SSRF。
+    assert!(
+      !check(&PortCheck {
+        port: 80,
+        host: Some("example.com".into()),
+        udp: None,
+      })
+      .await
+    );
+
+    // UDP DNS 返回 SERVFAIL (RCODE=2) 必须判失败，NOERROR (RCODE=0) 才通过。
+    let sock =
+      UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let responder = tokio::spawn(async move {
+      let mut buf = [0u8; 512];
+      // 第一次：返回 QR=1, RCODE=2 (SERVFAIL)
+      let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+      buf[2] |= 0x80;
+      buf[3] = (buf[3] & 0xf0) | 2;
+      sock.send_to(&buf[..n], peer).await.unwrap();
+      // 第二次：返回 QR=1, RCODE=0 (NOERROR)
+      let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+      buf[2] |= 0x80;
+      buf[3] &= 0xf0;
+      sock.send_to(&buf[..n], peer).await.unwrap();
+    });
+    let dns_check = PortCheck {
+      port,
+      host: Some("127.0.0.1".into()),
+      udp: Some(PortCheckSpec::Dns {
+        domain: "example.test".into(),
+      }),
+    };
+    assert!(!check(&dns_check).await);
+    assert!(check(&dns_check).await);
+    responder.await.unwrap();
   }
 }

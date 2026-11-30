@@ -158,20 +158,25 @@ pub enum Mount {
   Volume,
 }
 
-/// 短写法 `源:目标[:选项]` 或长写法 `{type, source, target}`；tmpfs 不算数据。
-pub fn parse_mount(v: &Value) -> Option<(Mount, String, String)> {
+/// 短写法 `源:目标[:选项]` 或长写法 `{type, source, target, read_only}`；tmpfs 不算数据。
+pub fn parse_mount_with_mode(
+  v: &Value,
+) -> Option<(Mount, String, String, bool)> {
   if let Some(s) = v.as_str() {
     let mut parts = s.splitn(3, ':');
     let first = parts.next()?.to_string();
     return Some(match parts.next() {
-      None => (Mount::Volume, String::new(), first),
+      None => (Mount::Volume, String::new(), first, false),
       Some(target) => {
         let kind = if is_path(&first) {
           Mount::Bind
         } else {
           Mount::Volume
         };
-        (kind, first, target.to_string())
+        let ro = parts.next().is_some_and(|opts| {
+          opts.split(',').any(|o| o.trim() == "ro")
+        });
+        (kind, first, target.to_string(), ro)
       }
     });
   }
@@ -179,11 +184,18 @@ pub fn parse_mount(v: &Value) -> Option<(Mount, String, String)> {
     |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
   let target = get("target").to_string();
   let source = get("source").to_string();
+  let ro =
+    v.get("read_only").and_then(Value::as_bool).unwrap_or(false);
   match get("type") {
-    "bind" => Some((Mount::Bind, source, target)),
-    "volume" | "" => Some((Mount::Volume, source, target)),
+    "bind" => Some((Mount::Bind, source, target, ro)),
+    "volume" | "" => Some((Mount::Volume, source, target, ro)),
     _ => None,
   }
+}
+
+/// 短写法 `源:目标[:选项]` 或长写法 `{type, source, target}`；tmpfs 不算数据。
+pub fn parse_mount(v: &Value) -> Option<(Mount, String, String)> {
+  parse_mount_with_mode(v).map(|(k, s, t, _)| (k, s, t))
 }
 
 fn is_path(s: &str) -> bool {
