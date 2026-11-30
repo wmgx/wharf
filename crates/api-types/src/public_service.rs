@@ -261,21 +261,18 @@ impl PublicServiceConfig {
 
   /// 返回该提供方引用的全部 Wharf 普通密钥名（去重保序）。
   pub fn secret_refs(&self) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut push = |opt: Option<&str>| {
-      if let Some(name) = opt
-        && !name.is_empty()
-        && !out.contains(&name)
-      {
-        out.push(name);
-      }
+    let candidates: &[Option<&str>] = match self {
+      Self::Smtp(c) => &[c.password_secret.as_deref()],
+      Self::S3(c) => &[
+        c.access_key_secret.as_deref(),
+        c.secret_key_secret.as_deref(),
+        c.admin_token_secret.as_deref(),
+      ],
     };
-    match self {
-      Self::Smtp(c) => push(c.password_secret.as_deref()),
-      Self::S3(c) => {
-        push(c.access_key_secret.as_deref());
-        push(c.secret_key_secret.as_deref());
-        push(c.admin_token_secret.as_deref());
+    let mut out = Vec::new();
+    for name in candidates.iter().flatten().copied() {
+      if !name.is_empty() && !out.contains(&name) {
+        out.push(name);
       }
     }
     out
