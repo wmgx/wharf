@@ -123,10 +123,10 @@ mod tests {
       .db
       .call(|c| {
         c.execute(
-          "INSERT INTO resources (kind, name, spec, version, updated_at) VALUES \
-           ('server', 'secret-prod-box', '{\"traffic_quota_gb\":100}', 1, 0), \
-           ('service', 'internal-billing', '{\"server\":\"secret-prod-box\",\"source\":{\"image\":\"nginx:latest\"}}', 1, 0), \
-           ('route', 'billing.secret.test', '{\"hostname\":\"billing.secret.test\",\"service\":\"internal-billing\",\"disabled\":true}', 1, 0)",
+          "INSERT INTO resources (kind, name, spec, version, created_at, updated_at) VALUES \
+           ('server', 'secret-prod-box', '{\"traffic_quota_gb\":100}', 1, 0, 0), \
+           ('service', 'internal-billing', '{\"server\":\"secret-prod-box\",\"source\":{\"image\":\"nginx:latest\"}}', 1, 0, 0), \
+           ('route', 'billing.secret.test', '{\"hostname\":\"billing.secret.test\",\"service\":\"internal-billing\",\"disabled\":true}', 1, 0, 0)",
           [],
         )
         .map_err(sql_err)?;

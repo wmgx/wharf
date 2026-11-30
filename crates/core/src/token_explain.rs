@@ -545,7 +545,7 @@ mod tests {
     row.expires_at = Some(0);
     let result =
       explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-    assert_eq!(result.items.len(), 21);
+    assert_eq!(result.items.len(), 22);
     for item in result.items {
       assert_eq!(item.verdict, ExplainVerdict::Deny);
       assert_eq!(
