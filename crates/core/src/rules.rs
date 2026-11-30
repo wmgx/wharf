@@ -193,6 +193,7 @@ pub(crate) fn subject_resources<'a>(
       .unwrap_or_default(),
     "domain_down"
     | "cert_expiring"
+    | "sso_login_failed"
     | "failover"
     | "route_5xx"
     | "route_429_surge"

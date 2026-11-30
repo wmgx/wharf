@@ -8,6 +8,10 @@ pub fn web_schema() -> Value {
   let mut generator =
     SchemaGenerator::new(SchemaSettings::default().for_serialize());
   let _ = generator.subschema_for::<view::SsoTestResult>();
+  let _ = generator.subschema_for::<view::SsoTestRequest>();
+  let _ = generator.subschema_for::<view::SsoRefreshResult>();
+  let _ = generator.subschema_for::<view::SsoTestAllItem>();
+  let _ = generator.subschema_for::<view::SsoTestAllResult>();
   let _ = generator.subschema_for::<view::CertStatus>();
   let _ = generator.subschema_for::<view::AppAccountView>();
   let _ = generator.subschema_for::<view::GateKeyView>();
@@ -29,6 +33,10 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::OidcView>();
   let _ = generator.subschema_for::<view::OidcSettingsRequest>();
   let _ = generator.subschema_for::<view::OidcSecretView>();
+  let _ = generator.subschema_for::<view::OidcLogEntry>();
+  let _ = generator.subschema_for::<view::OidcRotateRequest>();
+  let _ = generator.subschema_for::<view::OidcRotateResult>();
+  let _ = generator.subschema_for::<view::OidcRevokeResult>();
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();

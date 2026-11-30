@@ -2524,10 +2524,32 @@ pub struct OidcView {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OidcClientView {
   pub client_id: String,
-  /// 服务环境变量里引用密钥的写法，例如 `[[OIDC_BLOG_EXAMPLE_COM]]`。
+  /// 服务环境变量里引用密钥的写法，例如 `[[OIDC_BLOG_EXAMPLE_COM]]`；公开客户端为空。
   pub secret_ref: String,
   pub redirect_uris: Vec<String>,
   pub public: bool,
+  /// 是否为公开客户端（无 client_secret，强制 PKCE S256）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub public_client: bool,
+  /// 按应用自定义的固定 claims。
+  #[serde(
+    default,
+    skip_serializing_if = "std::collections::BTreeMap::is_empty"
+  )]
+  pub claims:
+    std::collections::BTreeMap<String, crate::spec::OidcClaimValue>,
+  /// client_secret 当前轮换代次（0 表示初始派生版本）。
+  #[serde(default)]
+  pub secret_version: u32,
+  /// 上次轮换 client_secret 的毫秒时间戳。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret_rotated_at: Option<i64>,
+  /// 旧密钥宽限期截止毫秒时间戳；为空表示无宽限期或已过期。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret_prev_expires_at: Option<i64>,
+  /// 该应用当前有效的离线刷新令牌数量。
+  #[serde(default)]
+  pub active_refresh_tokens: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OidcSettingsRequest {
@@ -2537,6 +2559,43 @@ pub struct OidcSettingsRequest {
 pub struct OidcSecretView {
   pub client_id: String,
   pub client_secret: String,
+}
+/// 脱敏的 OIDC 失败调试日志条目（仅内存保留最近 20 条，不含密钥、令牌或授权码）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OidcLogEntry {
+  pub at: i64,
+  pub endpoint: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_id: Option<String>,
+  pub error: String,
+  pub detail: String,
+}
+/// `POST /api/oidc/clients/{host}/rotate` 请求体。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct OidcRotateRequest {
+  /// 旧密钥保留宽限期（秒，最长 7 天）；为空或 0 表示旧密钥立即失效。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub grace_secs: Option<u64>,
+}
+/// `POST /api/oidc/clients/{host}/rotate` 返回值（不回显明文密钥）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OidcRotateResult {
+  pub client_id: String,
+  pub version: u32,
+  pub secret_ref: String,
+  pub rotated_at: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prev_expires_at: Option<i64>,
+  pub next: String,
+}
+/// `POST /api/oidc/clients/{host}/revoke` 返回值。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OidcRevokeResult {
+  pub client_id: String,
+  pub revoked_tokens: usize,
+  pub revoked_codes: usize,
 }
 
 /// 门禁访问凭证；列表不包含明文或哈希。
@@ -2721,6 +2780,50 @@ pub struct SsoTestResult {
   pub would_write: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub script_log: Option<String>,
+}
+
+/// `POST /api/routes/{hostname}/sso/test` 可选请求体。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct SsoTestRequest {
+  /// 本地草稿代登录配置；传入时仅试跑草稿，不修改线上配置也不覆盖最近登录状态。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub login: Option<crate::spec::LoginSpec>,
+}
+
+/// `POST /api/routes/{hostname}/sso/refresh` 返回值。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoRefreshResult {
+  pub hostname: String,
+  pub refreshed_at: i64,
+  pub public: bool,
+  pub login_url: String,
+}
+
+/// `POST /api/sso/test-all` 单条域名测试结果。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoTestAllItem {
+  pub hostname: String,
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub skipped: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub skip_reason: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub result: Option<SsoTestResult>,
+}
+
+/// `POST /api/sso/test-all` 汇总结果。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoTestAllResult {
+  pub total: usize,
+  pub ok: usize,
+  pub failed: usize,
+  pub skipped: usize,
+  pub results: Vec<SsoTestAllItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

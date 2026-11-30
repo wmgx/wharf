@@ -261,50 +261,8 @@ async fn dispatch_command(
     Command::Sso(crate::SsoCmd::Account(cmd)) => {
       app_account(c, cmd, j).await
     }
-    Command::Sso(crate::SsoCmd::Oidc { hostname }) => {
-      let mut view: wharf_api_types::view::OidcView =
-        c.get("/api/oidc").await?;
-      if let Some(host) = hostname {
-        let host = wharf_api_types::normalize_host(&host);
-        view.clients.retain(|c| c.client_id == host);
-        if view.clients.is_empty() {
-          return Err(
-            ApiError::not_found(format!("域名 {host} 没有用 oidc 方式"))
-              .suggest(format!(
-                "wharf route sso {host} --mode oidc --redirect <回调路径>"
-              ))
-              .into(),
-          );
-        }
-      }
-      out(j, &view, |v| {
-        println!(
-          "issuer：{}",
-          v.issuer
-            .as_deref()
-            .unwrap_or("不可用（控制面没有对外 https 地址）")
-        );
-        if let Some(d) = &v.discovery {
-          println!("发现地址：{d}");
-        }
-        println!(
-          "用户：{}  邮箱：{}",
-          v.username,
-          v.email.as_deref().unwrap_or("没设")
-        );
-        for client in &v.clients {
-          println!(
-            "{}  密钥 {}{}",
-            client.client_id,
-            client.secret_ref,
-            if client.public { "  公开站点" } else { "" }
-          );
-          for uri in &client.redirect_uris {
-            println!("    回调 {uri}");
-          }
-        }
-      });
-      Ok(())
+    Command::Sso(crate::SsoCmd::Oidc { action, hostname }) => {
+      crate::sso_ops::run_oidc(c, action, hostname, j).await
     }
     Command::Sso(crate::SsoCmd::Email { email, clear }) => {
       if email.is_none() && !clear {
@@ -324,35 +282,13 @@ async fn dispatch_command(
       out(j, &json!({"ok": true}), |_| println!("已保存"));
       Ok(())
     }
-    Command::Sso(crate::SsoCmd::Test { hostname }) => {
-      let result: SsoTestResult = match c
-        .post_timeout(
-          &format!(
-            "/api/routes/{}/sso/test",
-            seg(&wharf_api_types::normalize_host(&hostname))
-          ),
-          &json!({}),
-          Duration::from_secs(14 * 60),
-        )
-        .await
-      {
-        Err(CliError::Api(e)) if !j => {
-          if let Some(hint) = e.hint {
-            eprintln!("提示：{hint}");
-          }
-          for suggestion in e.suggest {
-            eprintln!("可以试试：{suggestion}");
-          }
-          eprintln!("登录失败：{}", e.message);
-          return Err(CliError::Exit(e.code.exit_code()));
-        }
-        result => result?,
-      };
-      out(j, &result, print_sso_test);
-      if !result.ok {
-        return Err(CliError::Exit(1));
-      }
-      Ok(())
+    Command::Sso(crate::SsoCmd::Test {
+      hostname,
+      file,
+      all,
+    }) => crate::sso_ops::run_test(c, hostname, file, all, j).await,
+    Command::Sso(crate::SsoCmd::Refresh { hostname }) => {
+      crate::sso_ops::run_refresh(c, hostname, j).await
     }
     Command::Status { brief } => {
       let mut s: Status = c
@@ -6073,6 +6009,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       off,
       unset_skip,
       unset_header,
+      extra,
       apply,
     } => {
       let route = c
@@ -6090,10 +6027,11 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         [&add_skip, &rm_skip, &add_redirect, &rm_redirect]
           .iter()
           .any(|values| !values.is_empty());
+      let has_extra_edits = extra.has_edits();
       let Some(mode) =
         mode.or_else(|| off.then(|| "off".to_string()))
       else {
-        if has_list_edits {
+        if has_list_edits || has_extra_edits {
           let sso = spec.sso.as_mut().ok_or_else(|| {
             ApiError::invalid("请先用 --mode 设置门禁方式")
           })?;
@@ -6104,6 +6042,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             &add_redirect,
             &rm_redirect,
           )?;
+          crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
           return changes(
             c,
             vec![Change::UpsertRoute { spec }],
@@ -6185,6 +6124,23 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
               takeover.native_minutes
             );
           }
+          if let Some(hours) = login.check_every_hours {
+            println!("巡检：每 {hours} 小时自动检查一次");
+          }
+          if let Some(secs) = sso.session_max_age_secs {
+            println!(
+              "会话时长：{}",
+              crate::sso_ops::format_secs_short(secs)
+            );
+          }
+          if sso.step_up {
+            println!(
+              "二次认证：已开启（有效 {}）",
+              crate::sso_ops::format_secs_short(
+                sso.step_up_max_age_secs.unwrap_or(900)
+              )
+            );
+          }
           if let Some(last) = &route.sso_login
             && let Some(at) =
               chrono::DateTime::from_timestamp_millis(last.at)
@@ -6202,26 +6158,48 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             "{}",
             sso
               .as_ref()
-              .map(|s| if s.mode == wharf_api_types::spec::SsoMode::Oidc {
-                format!(
-                  "用 Wharf 账号登录（OIDC）{}，看接入信息：wharf sso oidc {}",
-                  if s.public { "，公开站点" } else { "，加门禁" },
-                  spec.hostname
-                )
-              } else if s.public {
-                format!(
-                  "公开站点，代登录入口：https://{}/_wharf/login",
-                  spec.hostname
-                )
-              } else {
-                format!(
-                  "门禁：已开启{}",
-                  if s.skip_paths.is_empty() {
-                    String::new()
-                  } else {
-                    format!("，排除 {}", s.skip_paths.join("、"))
-                  }
-                )
+              .map(|s| {
+                let mut base = if s.mode == wharf_api_types::spec::SsoMode::Oidc {
+                  format!(
+                    "用 Wharf 账号登录（OIDC）{}{}，看接入信息：wharf sso oidc {}",
+                    if s.public { "，公开站点" } else { "，加门禁" },
+                    if s.oidc.as_ref().is_some_and(|o| o.public_client) {
+                      "，公开客户端（PKCE）"
+                    } else {
+                      ""
+                    },
+                    spec.hostname
+                  )
+                } else if s.public {
+                  format!(
+                    "公开站点，代登录入口：https://{}/_wharf/login",
+                    spec.hostname
+                  )
+                } else {
+                  format!(
+                    "门禁：已开启{}",
+                    if s.skip_paths.is_empty() {
+                      String::new()
+                    } else {
+                      format!("，排除 {}", s.skip_paths.join("、"))
+                    }
+                  )
+                };
+                if let Some(secs) = s.session_max_age_secs {
+                  base.push_str(&format!(
+                    "，会话时长 {}",
+                    crate::sso_ops::format_secs_short(secs)
+                  ));
+                }
+                if s.step_up {
+                  base.push_str(&format!(
+                    "，二次认证（有效 {}）",
+                    crate::sso_ops::format_secs_short(
+                      s.step_up_max_age_secs.unwrap_or(900)
+                    )
+                  ));
+                }
+                base
               })
               .unwrap_or_else(|| "门禁：没开".into())
           )
@@ -6229,7 +6207,11 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         return Ok(());
       };
       if mode == "off" {
-        if file.is_some() || !redirect.is_empty() || has_list_edits {
+        if file.is_some()
+          || !redirect.is_empty()
+          || has_list_edits
+          || has_extra_edits
+        {
           return Err(
             ApiError::invalid("关闭门禁时不能增删门禁设置").into(),
           );
@@ -6262,23 +6244,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       } else {
         redirect
       };
+      let old_oidc = old.and_then(|s| s.oidc.as_ref());
+      let old_session_max_age =
+        old.and_then(|s| s.session_max_age_secs);
+      let old_step_up = old.is_some_and(|s| s.step_up);
+      let old_step_up_max_age =
+        old.and_then(|s| s.step_up_max_age_secs);
       spec.sso = Some(wharf_api_types::spec::SsoSpec {
         login: if mode == "login" {
           if let Some(file) = file {
-            let text = if file == "-" {
-              std::io::read_to_string(std::io::stdin())
-                .map_err(|_| ApiError::invalid("读取登录配置失败"))?
-            } else {
-              std::fs::read_to_string(file)
-                .map_err(|_| ApiError::invalid("读取登录配置失败"))?
-            };
-            let value: serde_json::Value =
-              serde_yaml_ng::from_str(&text).map_err(|_| {
-                ApiError::invalid("登录配置不是有效的 YAML 或 JSON")
-              })?;
-            Some(serde_json::from_value(value).map_err(|_| {
-              ApiError::invalid("登录配置字段不符合要求")
-            })?)
+            Some(crate::sso_ops::load_login_file(&file)?)
           } else {
             Some(old.and_then(|s| s.login.clone()).ok_or_else(
               || ApiError::invalid("login 方式需要 --file"),
@@ -6303,6 +6278,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           }
           Some(wharf_api_types::spec::OidcClientSpec {
             redirect_uris: redirect,
+            public_client: old_oidc.is_some_and(|o| o.public_client),
+            claims: old_oidc
+              .map(|o| o.claims.clone())
+              .unwrap_or_default(),
           })
         } else if !redirect.is_empty() {
           return Err(
@@ -6328,6 +6307,13 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             || spec.sso.as_ref().is_some_and(|s| s.trust_internal)),
         skip_paths: skip,
         public,
+        session_max_age_secs: if public {
+          None
+        } else {
+          old_session_max_age
+        },
+        step_up: old_step_up,
+        step_up_max_age_secs: old_step_up_max_age,
       });
       if let Some(sso) = spec.sso.as_mut() {
         list_edits::apply_sso_list_edits(
@@ -6337,6 +6323,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           &add_redirect,
           &rm_redirect,
         )?;
+        crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
       }
       changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
     }
@@ -6745,7 +6732,7 @@ async fn account(
   }
 }
 
-fn print_sso_test(result: &SsoTestResult) {
+pub(crate) fn print_sso_test(result: &SsoTestResult) {
   for step in &result.steps {
     print_sso_step(&format!("第 {} 步", step.number), step);
   }
@@ -6811,7 +6798,9 @@ fn print_sso_step(label: &str, step: &SsoStepResult) {
   }
 }
 
-fn beijing_time(at: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn beijing_time(
+  at: chrono::DateTime<chrono::Utc>,
+) -> String {
   at.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
     .format("%m-%d %H:%M")
     .to_string()

@@ -479,6 +479,7 @@ fn alert_matches_filter(
   match source {
     "domain_down"
     | "cert_expiring"
+    | "sso_login_failed"
     | "failover"
     | "failover_error"
     | "route_5xx"

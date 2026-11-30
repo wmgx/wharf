@@ -31,10 +31,12 @@ mod credentials;
 pub(crate) mod passes;
 mod paths;
 pub(crate) mod revocations;
-use credentials::{
-  access_cookie, credential_host, rt_parse, rt_user,
-};
+pub(crate) mod step_up;
 pub(crate) use credentials::{access_cookie_capped, rt_sign};
+use credentials::{
+  credential_host, refresh_return_uri, rt_parse_detail, rt_sign_at,
+  rt_user,
+};
 pub(crate) use paths::{
   login_rd, normalize_skip_path, site_endpoints, takeover_path,
 };
@@ -360,8 +362,27 @@ pub async fn login(
   {
     let hash =
       hash_token(crate::login::cookie_value(&headers).unwrap());
-    let code = new_token();
     let now = now_ms() / 1000;
+    let host_str = url.host_str().unwrap();
+    let route_sso = snap
+      .world
+      .routes
+      .get(host_str)
+      .and_then(|r| r.spec.sso.as_ref());
+    let info = step_up::session_info(&s.db, hash.clone()).await?;
+    if info
+      .as_ref()
+      .and_then(|i| step_up::effective_domain_exp(route_sso, i, now))
+      .is_none()
+    {
+      return Ok(response(
+        302,
+        Some(&step_up::step_up_path(&q.rd)),
+        "",
+        &[],
+      ));
+    }
+    let code = new_token();
     {
       let mut tickets =
         TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -377,7 +398,7 @@ pub async fn login(
       tickets.insert(
         code.clone(),
         Ticket {
-          host: url.host_str().unwrap().into(),
+          host: host_str.into(),
           session_hash: hash,
           expires: now + 60,
         },
@@ -396,7 +417,7 @@ pub async fn login(
       .query_pairs_mut()
       .append_pair("code", &code)
       .append_pair("rd", &rd);
-    let host = url.host_str().unwrap().to_string();
+    let host = host_str.to_string();
     s.db.call(move|c|{c.execute("INSERT INTO audit_log (at,kind,actor,method,path) VALUES (?1,'login',?2,'gate',?3)",params![now_ms(),user,host]).map_err(sql_err)?;Ok(())}).await?;
     return Ok(response(302, Some(target.as_str()), "", &[]));
   }
@@ -491,22 +512,45 @@ pub async fn site_gate(
   let Some(ticket) = ticket else {
     return Ok(expired());
   };
-  let Some((user, exp)) =
-    session(&s.db, ticket.session_hash.clone()).await?
+  let Some(info) =
+    step_up::session_info(&s.db, ticket.session_hash.clone()).await?
   else {
     return Ok(expired());
   };
+  let snap = crate::snapshot::load(&s.db).await?;
+  let route_sso = snap
+    .world
+    .routes
+    .get(&ticket.host)
+    .and_then(|r| r.spec.sso.as_ref());
+  let Some(exp) =
+    step_up::effective_domain_exp(route_sso, &info, now)
+  else {
+    return Ok(expired());
+  };
+  let secure = is_https(peer.ip(), &headers);
+  let now_millis = now_ms();
+  let remaining = (exp - now).max(1);
   let cookies = vec![
-    access_cookie(&key(&s.db).await?, &user, &ticket.host, now),
-    gate_cookie(
+    access_cookie_capped(
+      &key(&s.db).await?,
+      &info.username,
+      &ticket.host,
+      now,
+      remaining,
+      secure,
+    ),
+    gate_cookie_secure(
       "wharf_gate_rt",
-      &rt_sign(
+      &rt_sign_at(
         &rt_key(&s.db).await?,
         &ticket.session_hash,
         &ticket.host,
         exp,
+        now_millis,
       ),
-      exp - now,
+      remaining,
+      secure,
     ),
   ];
   Ok(response(
@@ -560,20 +604,92 @@ pub async fn refresh(
   let now = now_millis / 1000;
   let rt_key = rt_key(&s.db).await?;
   let secure = is_https(peer.ip(), &headers);
-  if let Some(hash) = cookie(&headers, "wharf_gate_rt")
-    .and_then(|t| rt_parse(&rt_key, t, &host, now))
+  if let Some((hash, rt_exp, rt_iat)) =
+    cookie(&headers, "wharf_gate_rt")
+      .and_then(|t| rt_parse_detail(&rt_key, t, &host, now))
   {
-    if let Some((user, _)) = session(&s.db, hash.clone()).await? {
-      let mut r = response(
-        200,
-        None,
-        "",
-        &[access_cookie(&key(&s.db).await?, &user, &host, now)],
-      );
-      if let Ok(value) = user.parse() {
-        r.headers_mut().insert("X-Wharf-User", value);
+    if let Some(info) =
+      step_up::session_info(&s.db, hash.clone()).await?
+    {
+      let snap = crate::snapshot::load(&s.db).await?;
+      let route_sso = snap
+        .world
+        .routes
+        .get(&host)
+        .and_then(|r| r.spec.sso.as_ref());
+      if let Some(domain_exp) =
+        step_up::effective_domain_exp(route_sso, &info, now)
+      {
+        let capped_exp = rt_exp.min(domain_exp);
+        if capped_exp > now {
+          let remaining = (capped_exp - now).max(1);
+          let access = access_cookie_capped(
+            &key(&s.db).await?,
+            &info.username,
+            &host,
+            now,
+            remaining,
+            secure,
+          );
+          let is_login_route = route_sso.is_some_and(|sso| {
+            sso.mode == wharf_api_types::spec::SsoMode::Login
+          });
+          let refresh_at = if is_login_route {
+            let host_key = format!("sso.refresh.{host}");
+            s.db
+              .call(move |c| db::setting(c, &host_key))
+              .await?
+              .and_then(|v| v.parse::<i64>().ok())
+          } else {
+            None
+          };
+          if let Some(at) = refresh_at.filter(|at| *at > rt_iat) {
+            let clear_sso =
+              gate_cookie_secure("wharf_sso", "", 0, secure);
+            let clear_native =
+              gate_cookie_secure("wharf_native", "", 0, secure);
+            if let Some(uri) = refresh_return_uri(&headers) {
+              let refreshed_rt = gate_cookie_secure(
+                "wharf_gate_rt",
+                &rt_sign_at(
+                  &rt_key,
+                  &hash,
+                  &host,
+                  capped_exp,
+                  now_millis.max(at),
+                ),
+                remaining,
+                secure,
+              );
+              let login_target = format!(
+                "/_wharf/login?rd={}",
+                urlencoding::encode(&uri)
+              );
+              return Ok(response(
+                302,
+                Some(&login_target),
+                "",
+                &[access, refreshed_rt, clear_sso, clear_native],
+              ));
+            }
+            let mut r = response(
+              200,
+              None,
+              "",
+              &[access, clear_sso, clear_native],
+            );
+            if let Ok(value) = info.username.parse() {
+              r.headers_mut().insert("X-Wharf-User", value);
+            }
+            return Ok(r);
+          }
+          let mut r = response(200, None, "", &[access]);
+          if let Ok(value) = info.username.parse() {
+            r.headers_mut().insert("X-Wharf-User", value);
+          }
+          return Ok(r);
+        }
       }
-      return Ok(r);
     }
     let host_lookup = host.clone();
     if let Some((subject, exp_secs, kind, _ref_id)) = s
@@ -789,6 +905,21 @@ pub async fn site_login(
     "1",
     i64::from(login.ttl_hours) * 3600,
   ));
+  // 若通过直达 `/_wharf/login` 完成重登，顺带更新 `wharf_gate_rt` 的签发时间，避免下次访问重复触发刷新跳转。
+  let now_millis = now_ms();
+  let now = now_millis / 1000;
+  let rt_secret = rt_key(&s.db).await?;
+  if let Some((hash, rt_exp, _)) = cookie(&headers, "wharf_gate_rt")
+    .and_then(|t| rt_parse_detail(&rt_secret, t, &host, now))
+  {
+    let remaining = (rt_exp - now).max(1);
+    cookies.push(gate_cookie_secure(
+      "wharf_gate_rt",
+      &rt_sign_at(&rt_secret, &hash, &host, rt_exp, now_millis),
+      remaining,
+      is_https(peer.ip(), &headers),
+    ));
+  }
   if storage.is_empty() {
     return Ok(response(302, Some(rd), "", &cookies));
   }

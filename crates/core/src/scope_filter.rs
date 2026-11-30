@@ -43,6 +43,7 @@ pub fn alert_in_scope(
         rule_id,
         "domain_down"
           | "cert_expiring"
+          | "sso_login_failed"
           | "failover"
           | "failover_error"
           | "route_5xx"
@@ -197,6 +198,7 @@ pub fn filter_alerts(
         r.id.as_str(),
         "domain_down"
           | "cert_expiring"
+          | "sso_login_failed"
           | "route_5xx"
           | "route_429_surge"
           | "route_401_403_surge"
@@ -233,6 +235,7 @@ pub async fn test_route_sso(
   state: axum::extract::State<std::sync::Arc<crate::state::AppState>>,
   auth: crate::auth::Auth,
   host: axum::extract::Path<String>,
+  body: axum::body::Bytes,
 ) -> crate::api::ApiResult<wharf_api_types::view::SsoTestResult> {
   auth.require(wharf_api_types::view::Perm::Admin)?;
   if auth.services.is_some() {
@@ -243,7 +246,7 @@ pub async fn test_route_sso(
       &host.0,
     )?;
   }
-  crate::sso_login::test(state, auth, host).await
+  crate::sso_login::test(state, auth, host, body).await
 }
 
 #[cfg(test)]

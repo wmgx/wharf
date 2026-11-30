@@ -1871,6 +1871,7 @@ impl World {
       )?;
       if let Some(sso) = &route.spec.sso {
         crate::sso_login::validate(host, sso)?;
+        crate::gate::step_up::validate_sso_session(host, sso)?;
         if let Some(header) = &sso.header {
           if sso.mode != wharf_api_types::spec::SsoMode::Header {
             return Err(ApiError::invalid(format!(

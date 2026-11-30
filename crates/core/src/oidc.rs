@@ -26,7 +26,7 @@ use base64::{
   engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use hmac::{Hmac, Mac};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,12 @@ use wharf_api_types::{
     Perm,
   },
 };
+
+#[cfg(test)]
+mod extra_tests;
+pub(crate) mod ops;
+
+pub(crate) use ops::{mark_reauth, revoke_all_tokens};
 
 const CODE_TTL: i64 = 60;
 const TOKEN_TTL: i64 = 3600;
@@ -86,6 +92,14 @@ pub(crate) fn fixture_code(insert: bool) -> bool {
 
 pub(crate) fn clear_codes() {
   CODES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+  ops::clear_reauth();
+}
+
+pub(crate) fn remove_codes_for_client(client_id: &str) -> usize {
+  let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+  let before = codes.len();
+  codes.retain(|_, c| c.client_id != client_id);
+  before - codes.len()
 }
 
 #[derive(Clone)]
@@ -117,27 +131,20 @@ fn mac(key: &[u8], text: &str) -> Hmac<Sha256> {
   mac
 }
 
-/// client 密钥由主密钥派生，不单独存，部署时一定存在。
+/// client 密钥由主密钥派生，结合单应用轮换代次，不单独存明文，部署时一定存在。
 fn client_secret(key: &[u8], client_id: &str) -> String {
-  hex::encode(
-    mac(key, &format!("client:{client_id}"))
-      .finalize()
-      .into_bytes(),
-  )
+  ops::current_secret(key, client_id)
 }
 
+#[cfg(test)]
 fn secret_ok(key: &[u8], client_id: &str, secret: &str) -> bool {
-  hex::decode(secret).is_ok_and(|b| {
-    mac(key, &format!("client:{client_id}"))
-      .verify_slice(&b)
-      .is_ok()
-  })
+  ops::verify_secret(key, client_id, secret, now_ms())
 }
 
 /// 启动时读出的 client 主密钥；只在内存里，用来派生各 client 的密钥。
 static CLIENT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// 给密钥表补上 world 里各 client 的密钥，`[[OIDC_…]]` 就能直接替换。
+/// 给密钥表补上 world 里各机密 client 的密钥，`[[OIDC_…]]` 就能直接替换（公开客户端跳过）。
 /// 规划时传 desired world，同一次计划里新加的 client 也能用。
 pub fn with_client_secrets(
   world: &crate::world::World,
@@ -146,8 +153,11 @@ pub fn with_client_secrets(
   let mut out = secrets.clone();
   if let Some(key) = CLIENT_KEY.get() {
     for (host, r) in &world.routes {
-      if r.spec.sso.as_ref().is_some_and(is_oidc) {
+      if let Some(spec) = client(world, host)
+        && !spec.public_client
+      {
         // 派生值优先：手动设的同名密钥会和校验用的值对不上。
+        let _ = r;
         out.insert(secret_name(host), client_secret(key, host));
       }
     }
@@ -157,6 +167,13 @@ pub fn with_client_secrets(
 
 fn is_oidc(sso: &SsoSpec) -> bool {
   sso.mode == SsoMode::Oidc
+}
+
+pub(crate) fn has_client(
+  world: &crate::world::World,
+  id: &str,
+) -> bool {
+  client(world, id).is_some()
 }
 
 pub(crate) fn route_is_oidc(
@@ -171,6 +188,7 @@ pub async fn init(s: &AppState) -> Result<(), ApiError> {
     .call(|c| {
       let _ =
         CLIENT_KEY.set(crate::gate::seed(c, "oidc.client_key")?);
+      ops::load_secret_states(c)?;
       crate::gate::seed(c, "oidc.refresh_key")?;
       if db::setting(c, "oidc.sub")?.is_none() {
         let sub =
@@ -266,7 +284,7 @@ fn no_issuer() -> ApiError {
   .with_hint("给控制面加一个域名，或用 --public-url 启动控制面")
 }
 
-fn client<'a>(
+pub(super) fn client<'a>(
   world: &'a crate::world::World,
   id: &str,
 ) -> Option<&'a OidcClientSpec> {
@@ -335,16 +353,18 @@ pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
       )));
     }
   }
+  ops::validate_claims(host, &spec.claims)?;
   Ok(())
 }
 
-/// 两个域名换算出同一个密钥名时拒绝（例如 a-b.com 和 a.b.com）。
+/// 两个非公开客户端域名换算出同一个密钥名时拒绝（例如 a-b.com 和 a.b.com）。
 pub fn validate_names(
   world: &crate::world::World,
 ) -> Result<(), ApiError> {
   let mut seen = BTreeMap::new();
-  for (host, r) in &world.routes {
-    if r.spec.sso.as_ref().is_some_and(is_oidc)
+  for host in world.routes.keys() {
+    if let Some(spec) = client(world, host)
+      && !spec.public_client
       && let Some(other) = seen.insert(secret_name(host), host)
     {
       return Err(ApiError::invalid(format!(
@@ -423,7 +443,7 @@ pub async fn discovery(
       "grant_types_supported": ["authorization_code", "refresh_token"],
       "subject_types_supported": ["public"],
       "id_token_signing_alg_values_supported": ["RS256"],
-      "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+      "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
       "code_challenge_methods_supported": ["S256", "plain"],
       "scopes_supported": ["openid", "profile", "email", "groups", "offline_access"],
       "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "name", "preferred_username", "email", "email_verified", "groups"],
@@ -456,6 +476,7 @@ pub struct AuthorizeQuery {
   code_challenge: Option<String>,
   code_challenge_method: Option<String>,
   prompt: Option<String>,
+  max_age: Option<String>,
   hop: Option<String>,
 }
 
@@ -479,19 +500,42 @@ pub async fn authorize(
   let issuer = issuer(&s).await.ok_or_else(no_issuer)?;
   let snap = crate::snapshot::load(&s.db).await?;
   let Some(spec) = client(&snap.world, &q.client_id) else {
+    ops::record_failure(
+      "authorize",
+      Some(&q.client_id),
+      "invalid_client",
+      "client_id 未在 Wharf 配置为 OIDC 应用",
+    );
     return Ok(page(
       StatusCode::BAD_REQUEST,
       "这个应用没有配置用 Wharf 登录",
     ));
   };
-  if !redirect_uris(&q.client_id, spec).contains(&q.redirect_uri) {
+  let allowed_redirects = redirect_uris(&q.client_id, spec);
+  if !allowed_redirects.contains(&q.redirect_uri) {
+    ops::record_failure(
+      "authorize",
+      Some(&q.client_id),
+      "invalid_redirect_uri",
+      format!(
+        "回调地址不匹配：收到 {}，当前配置了 {} 个回调地址",
+        ops::sanitize_uri_for_log(&q.redirect_uri),
+        allowed_redirects.len()
+      ),
+    );
     return Ok(page(
       StatusCode::BAD_REQUEST,
       "回调地址不在这个应用的配置里",
     ));
   }
   let state = q.state.clone().unwrap_or_default();
-  let fail = |error: &str| {
+  let fail = |error: &str, detail: &str| {
+    ops::record_failure(
+      "authorize",
+      Some(&q.client_id),
+      error,
+      detail,
+    );
     let mut pairs = vec![("error", error), ("iss", issuer.as_str())];
     if q.state.is_some() {
       pairs.push(("state", state.as_str()));
@@ -499,11 +543,39 @@ pub async fn authorize(
     redirect(&with_params(&q.redirect_uri, &pairs))
   };
   if q.response_type != "code" {
-    return Ok(fail("unsupported_response_type"));
+    return Ok(fail(
+      "unsupported_response_type",
+      "仅支持 response_type=code",
+    ));
   }
   if !q.scope.split(' ').any(|v| v == "openid") {
-    return Ok(fail("invalid_scope"));
+    return Ok(fail("invalid_scope", "scope 必须包含 openid"));
   }
+  let prompts: Vec<&str> = q
+    .prompt
+    .as_deref()
+    .map(|p| p.split_whitespace().collect())
+    .unwrap_or_default();
+  let prompt_none = prompts.contains(&"none");
+  let prompt_login = prompts.contains(&"login");
+  if prompt_none && prompt_login {
+    return Ok(fail(
+      "invalid_request",
+      "prompt 不能同时包含 none 和 login",
+    ));
+  }
+  let max_age = match q.max_age.as_deref() {
+    None | Some("") => None,
+    Some(raw) => match raw.parse::<i64>() {
+      Ok(secs) if secs >= 0 => Some(secs),
+      _ => {
+        return Ok(fail(
+          "invalid_request",
+          "max_age 必须是非负整数秒",
+        ));
+      }
+    },
+  };
   let challenge =
     match (&q.code_challenge, q.code_challenge_method.as_deref()) {
       (None, _) => None,
@@ -511,12 +583,31 @@ pub async fn authorize(
         Some((c.clone(), "plain".into()))
       }
       (Some(c), Some("S256")) => Some((c.clone(), "S256".into())),
-      _ => return Ok(fail("invalid_request")),
+      _ => {
+        return Ok(fail(
+          "invalid_request",
+          "不支持的 code_challenge_method",
+        ));
+      }
     };
+  if spec.public_client {
+    let pkce_s256 = challenge.as_ref().is_some_and(|(c, m)| {
+      m == "S256" && (43..=128).contains(&c.len())
+    });
+    if !pkce_s256 {
+      return Ok(fail(
+        "invalid_request",
+        "公开客户端必须携带 S256 方式的 PKCE code_challenge",
+      ));
+    }
+  }
   let Some(user) = crate::login::session_user(&s, &headers).await?
   else {
-    if q.prompt.as_deref() == Some("none") {
-      return Ok(fail("login_required"));
+    if prompt_none {
+      return Ok(fail(
+        "login_required",
+        "prompt=none 但浏览器未登录",
+      ));
     }
     // 会话 cookie 是 SameSite=Strict，从应用跳过来时带不上；先在本站跳一次。
     let path = uri
@@ -543,27 +634,57 @@ pub async fn authorize(
   let hash =
     hash_token(crate::login::cookie_value(&headers).unwrap());
   let now = now_ms() / 1000;
-  let session_hash = hash.clone();
-  let auth_time = s
-    .db
-    .call(move |c| {
-      c.query_row(
-        "SELECT created_at FROM sessions WHERE hash=?1",
-        params![session_hash],
-        |r| r.get::<_, i64>(0),
+  let info =
+    crate::gate::step_up::session_info(&s.db, hash.clone()).await?;
+  let Some(info) = info else {
+    return Ok(fail("login_required", "浏览器会话已过期"));
+  };
+  let auth_time = info
+    .step_up_at_secs
+    .unwrap_or(info.created_at_secs)
+    .max(info.created_at_secs);
+  let route_sso = snap
+    .world
+    .routes
+    .get(&q.client_id)
+    .and_then(|r| r.spec.sso.as_ref());
+  let needs_step_up = route_sso.is_some_and(|sso| {
+    sso.step_up
+      && crate::gate::step_up::effective_domain_exp(
+        Some(sso),
+        &info,
+        now,
       )
-      .optional()
-      .map_err(sql_err)
-    })
-    .await?
-    .map(|ms| ms / 1000)
-    .unwrap_or(now);
+      .is_none()
+  });
+  let needs_prompt_login =
+    prompt_login && !ops::take_reauth(&hash, &q.client_id, now);
+  let needs_max_age =
+    max_age.is_some_and(|secs| now.saturating_sub(auth_time) > secs);
+  if needs_prompt_login || needs_max_age || needs_step_up {
+    if prompt_none {
+      return Ok(fail(
+        "login_required",
+        "认证时间已超过 max_age 或需要二次认证，prompt=none 无法交互",
+      ));
+    }
+    let clean_path = uri
+      .path_and_query()
+      .map(|p| p.as_str().replace("&hop=1", ""))
+      .unwrap_or_default();
+    return Ok(redirect(&crate::gate::step_up::step_up_path(
+      &clean_path,
+    )));
+  }
   let code = new_token();
   {
     let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
     codes.retain(|_, c| c.expires > now);
     if codes.len() >= MAX_CODES {
-      return Ok(fail("temporarily_unavailable"));
+      return Ok(fail(
+        "temporarily_unavailable",
+        "待换授权码已达上限",
+      ));
     }
     codes.insert(
       code.clone(),
@@ -610,11 +731,11 @@ pub struct TokenForm {
   refresh_token: Option<String>,
 }
 
-/// client 认证：Basic 头或表单里的 client_id/client_secret。
+/// client 认证：Basic 头或表单里的 client_id（机密客户端需 client_secret，公开客户端可不传密钥）。
 fn credentials(
   headers: &HeaderMap,
   form: &TokenForm,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
   if let Some(basic) = headers
     .get(header::AUTHORIZATION)
     .and_then(|v| v.to_str().ok())
@@ -625,10 +746,10 @@ fn credentials(
     let (id, secret) = text.split_once(':')?;
     return Some((
       urlencoding::decode(id).ok()?.into_owned(),
-      urlencoding::decode(secret).ok()?.into_owned(),
+      Some(urlencoding::decode(secret).ok()?.into_owned()),
     ));
   }
-  Some((form.client_id.clone()?, form.client_secret.clone()?))
+  Some((form.client_id.clone()?, form.client_secret.clone()))
 }
 
 fn pkce_ok(
@@ -645,6 +766,7 @@ fn pkce_ok(
   }
 }
 
+#[cfg(test)]
 fn refresh_sign(
   key: &[u8],
   session_hash: &str,
@@ -737,6 +859,12 @@ pub async fn token(
   Form(form): Form<TokenForm>,
 ) -> Result<Response, AppError> {
   let Some(issuer) = issuer(&s).await else {
+    ops::record_failure(
+      "token",
+      form.client_id.as_deref(),
+      "invalid_request",
+      "控制面没有对外的 https 地址",
+    );
     return Ok(token_error(
       StatusCode::BAD_REQUEST,
       "invalid_request",
@@ -747,81 +875,221 @@ pub async fn token(
   let key = *CLIENT_KEY
     .get()
     .ok_or_else(|| ApiError::internal("OIDC 没有初始化"))?;
-  let Some((client_id, _)) =
-    credentials(&headers, &form).filter(|(id, secret)| {
-      client(&snap.world, id).is_some() && secret_ok(&key, id, secret)
-    })
+  let Some((client_id, client_secret_opt)) =
+    credentials(&headers, &form)
   else {
+    ops::record_failure(
+      "token",
+      None,
+      "invalid_client",
+      "缺少 client_id 或客户端认证头",
+    );
     return Ok(token_error(
       StatusCode::UNAUTHORIZED,
       "invalid_client",
       "应用的 client_id 或密钥不对",
     ));
   };
-  let refresh_key = s
-    .db
-    .call(|c| crate::gate::seed(c, "oidc.refresh_key"))
-    .await?;
-  let now = now_ms() / 1000;
-  let invalid = || {
+  let Some(spec) = client(&snap.world, &client_id) else {
+    ops::record_failure(
+      "token",
+      Some(&client_id),
+      "invalid_client",
+      "client_id 未在 Wharf 配置为 OIDC 应用",
+    );
+    return Ok(token_error(
+      StatusCode::UNAUTHORIZED,
+      "invalid_client",
+      "应用的 client_id 或密钥不对",
+    ));
+  };
+  let now_millis = now_ms();
+  let now = now_millis / 1000;
+  let auth_ok = if spec.public_client {
+    client_secret_opt.as_deref().is_none_or(str::is_empty)
+  } else {
+    client_secret_opt.as_deref().is_some_and(|sec| {
+      ops::verify_secret(&key, &client_id, sec, now_millis)
+    })
+  };
+  if !auth_ok {
+    ops::record_failure(
+      "token",
+      Some(&client_id),
+      "invalid_client",
+      if spec.public_client {
+        "公开客户端不应携带 client_secret"
+      } else {
+        "client_secret 校验失败或缺失"
+      },
+    );
+    return Ok(token_error(
+      StatusCode::UNAUTHORIZED,
+      "invalid_client",
+      "应用的 client_id 或密钥不对",
+    ));
+  }
+  let invalid = |detail: &str| {
+    ops::record_failure(
+      "token",
+      Some(&client_id),
+      "invalid_grant",
+      detail,
+    );
     token_error(
       StatusCode::BAD_REQUEST,
       "invalid_grant",
       "授权码或 refresh token 无效，重新登录",
     )
   };
-  let (session_hash, scope, nonce, auth_time) =
-    match form.grant_type.as_str() {
-      "authorization_code" => {
-        let code = form.code.as_deref().unwrap_or("");
-        let found = CODES
-          .lock()
-          .unwrap_or_else(|e| e.into_inner())
-          .remove(code)
-          .filter(|c| c.expires > now && c.client_id == client_id);
-        let Some(found) = found.filter(|c| {
-          form.redirect_uri.as_deref()
-            == Some(c.redirect_uri.as_str())
-            && pkce_ok(&c.challenge, form.code_verifier.as_deref())
-        }) else {
-          return Ok(invalid());
-        };
-        (
-          found.session_hash,
-          found.scope,
-          found.nonce,
-          found.auth_time,
+  let has_offline = |scope: &str| {
+    scope.split_whitespace().any(|v| v == "offline_access")
+  };
+  let (scope, nonce, auth_time, refresh_out): (
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+  ) = match form.grant_type.as_str() {
+    "authorization_code" => {
+      let code = form.code.as_deref().unwrap_or("");
+      let found = CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(code)
+        .filter(|c| c.expires > now && c.client_id == client_id);
+      let Some(found) = found else {
+        return Ok(invalid("授权码不存在、已过期或不属于该应用"));
+      };
+      if form.redirect_uri.as_deref()
+        != Some(found.redirect_uri.as_str())
+      {
+        return Ok(invalid(&format!(
+          "换码时 redirect_uri 不匹配：收到 {}",
+          ops::sanitize_uri_for_log(
+            form.redirect_uri.as_deref().unwrap_or("")
+          )
+        )));
+      }
+      if spec.public_client
+        && found.challenge.as_ref().is_none_or(|(_, m)| m != "S256")
+      {
+        return Ok(invalid("公开客户端缺少 S256 PKCE 挑战"));
+      }
+      if !pkce_ok(&found.challenge, form.code_verifier.as_deref()) {
+        return Ok(invalid("PKCE code_verifier 校验失败"));
+      }
+      if crate::gate::session(&s.db, found.session_hash.clone())
+        .await?
+        .is_none()
+      {
+        return Ok(invalid("签发授权码对应的浏览器会话已失效"));
+      }
+      let refresh = if has_offline(&found.scope) {
+        let cid = client_id.clone();
+        let sh = found.session_hash.clone();
+        let sc = found.scope.clone();
+        let at = found.auth_time;
+        Some(
+          s.db
+            .call(move |c| {
+              ops::issue_refresh_token(
+                c, &cid, &sh, &sc, at, now_millis,
+              )
+            })
+            .await?,
         )
+      } else {
+        None
+      };
+      (found.scope, found.nonce, found.auth_time, refresh)
+    }
+    "refresh_token" => {
+      let Some(raw_rt) =
+        form.refresh_token.as_deref().filter(|s| !s.is_empty())
+      else {
+        return Ok(invalid("缺少 refresh_token"));
+      };
+      let cid = client_id.clone();
+      let raw_owned = raw_rt.to_string();
+      let rotated = s
+        .db
+        .call(move |c| {
+          ops::rotate_refresh_token(c, &cid, &raw_owned, now_millis)
+        })
+        .await?;
+      match rotated {
+        ops::RotateRefreshOutcome::Ok {
+          new_token,
+          scope,
+          auth_time,
+        } => (scope, None, auth_time, Some(new_token)),
+        ops::RotateRefreshOutcome::Reused => {
+          return Ok(invalid(
+            "检测到已轮换的 refresh_token 被重放，已撤销该会话族全部刷新令牌",
+          ));
+        }
+        ops::RotateRefreshOutcome::Invalid => {
+          // 兼容升级前签发的旧 HMAC refresh_token（含 '.'），仍绑定原浏览器会话且升级为持久化轮换令牌。
+          let refresh_key = s
+            .db
+            .call(|c| crate::gate::seed(c, "oidc.refresh_key"))
+            .await?;
+          let Some((hash, _, scope, auth_time)) = raw_rt
+            .contains('.')
+            .then(|| refresh_parse(&refresh_key, raw_rt))
+            .flatten()
+            .filter(|(_, c, _, _)| *c == client_id)
+          else {
+            return Ok(invalid("refresh_token 无效、已过期或已撤销"));
+          };
+          if crate::gate::session(&s.db, hash.clone())
+            .await?
+            .is_none()
+          {
+            return Ok(invalid(
+              "旧 refresh_token 绑定的浏览器会话已失效",
+            ));
+          }
+          let next = if has_offline(&scope) {
+            let cid = client_id.clone();
+            let sc = scope.clone();
+            Some(
+              s.db
+                .call(move |c| {
+                  ops::issue_refresh_token(
+                    c, &cid, &hash, &sc, auth_time, now_millis,
+                  )
+                })
+                .await?,
+            )
+          } else {
+            None
+          };
+          (scope, None, auth_time, next)
+        }
       }
-      "refresh_token" => {
-        let Some((hash, _, scope, auth_time)) = form
-          .refresh_token
-          .as_deref()
-          .and_then(|t| refresh_parse(&refresh_key, t))
-          .filter(|(_, c, _, _)| *c == client_id)
-        else {
-          return Ok(invalid());
-        };
-        (hash, scope, None, auth_time)
-      }
-      _ => {
-        return Ok(token_error(
-          StatusCode::BAD_REQUEST,
-          "unsupported_grant_type",
-          "只支持 authorization_code 和 refresh_token",
-        ));
-      }
-    };
-  if crate::gate::session(&s.db, session_hash.clone())
-    .await?
-    .is_none()
-  {
-    return Ok(invalid());
-  }
+    }
+    _ => {
+      ops::record_failure(
+        "token",
+        Some(&client_id),
+        "unsupported_grant_type",
+        format!("不支持的 grant_type：{}", form.grant_type),
+      );
+      return Ok(token_error(
+        StatusCode::BAD_REQUEST,
+        "unsupported_grant_type",
+        "只支持 authorization_code 和 refresh_token",
+      ));
+    }
+  };
   let who = identity(&s.db).await?;
   let mut id_claims = profile(&who, &scope);
+  ops::apply_custom_claims(&mut id_claims, &spec.claims);
   for (k, v) in [
     ("iss", json!(issuer)),
+    ("sub", json!(who.sub)),
     ("aud", json!(client_id)),
     ("azp", json!(client_id)),
     ("iat", json!(now)),
@@ -838,31 +1106,30 @@ pub async fn token(
     "at+jwt",
   )?;
   let id_token = sign(&Value::Object(id_claims), "JWT")?;
-  let refresh = refresh_sign(
-    &refresh_key,
-    &session_hash,
-    &client_id,
-    &scope,
-    auth_time,
-  );
-  Ok(no_store(
-    Json(json!({
-      "access_token": access,
-      "token_type": "Bearer",
-      "expires_in": TOKEN_TTL,
-      "id_token": id_token,
-      "refresh_token": refresh,
-      "scope": scope,
-    }))
-    .into_response(),
-  ))
+  let mut payload = json!({
+    "access_token": access,
+    "token_type": "Bearer",
+    "expires_in": TOKEN_TTL,
+    "id_token": id_token,
+    "scope": scope,
+  });
+  if let Some(refresh) = refresh_out {
+    payload["refresh_token"] = json!(refresh);
+  }
+  Ok(no_store(Json(payload).into_response()))
 }
 
 pub async fn userinfo(
   State(s): State<Arc<AppState>>,
   headers: HeaderMap,
 ) -> Result<Response, AppError> {
-  let unauthorized = || {
+  let unauthorized = |client_id: Option<&str>, detail: &str| {
+    ops::record_failure(
+      "userinfo",
+      client_id,
+      "invalid_token",
+      detail,
+    );
     let mut r = token_error(
       StatusCode::UNAUTHORIZED,
       "invalid_token",
@@ -875,7 +1142,7 @@ pub async fn userinfo(
     r
   };
   let Some(issuer) = issuer(&s).await else {
-    return Ok(unauthorized());
+    return Ok(unauthorized(None, "控制面没有对外的 https 地址"));
   };
   let Some(claims) = headers
     .get(header::AUTHORIZATION)
@@ -883,18 +1150,29 @@ pub async fn userinfo(
     .and_then(|v| v.strip_prefix("Bearer "))
     .and_then(|t| verify(t.trim(), &issuer, now_ms() / 1000))
   else {
-    return Ok(unauthorized());
+    return Ok(unauthorized(
+      None,
+      "Bearer access_token 缺失、签名无效或已过期",
+    ));
   };
   let who = identity(&s.db).await?;
-  if claims["sub"] != who.sub.as_str()
-    || claims.get("client_id").is_none()
-  {
-    return Ok(unauthorized());
+  let Some(client_id) = claims["client_id"].as_str() else {
+    return Ok(unauthorized(None, "access_token 缺少 client_id"));
+  };
+  if claims["sub"] != who.sub.as_str() {
+    return Ok(unauthorized(
+      Some(client_id),
+      "access_token 的 sub 不匹配",
+    ));
   }
   let scope = claims["scope"].as_str().unwrap_or("openid");
-  Ok(cors(no_store(
-    Json(Value::Object(profile(&who, scope))).into_response(),
-  )))
+  let mut out = profile(&who, scope);
+  let snap = crate::snapshot::load(&s.db).await?;
+  if let Some(spec) = client(&snap.world, client_id) {
+    ops::apply_custom_claims(&mut out, &spec.claims);
+  }
+  out.insert("sub".into(), json!(who.sub));
+  Ok(cors(no_store(Json(Value::Object(out)).into_response())))
 }
 
 #[derive(Deserialize)]
@@ -940,17 +1218,36 @@ pub async fn show(
   let issuer = issuer(&s).await;
   let snap = crate::snapshot::load(&s.db).await?;
   let who = identity(&s.db).await?;
+  let now = now_ms();
+  let counts = s
+    .db
+    .call(move |c| ops::active_refresh_counts(c, now))
+    .await?;
   let clients = snap
     .world
     .routes
     .iter()
     .filter_map(|(host, r)| {
       let sso = r.spec.sso.as_ref().filter(|s| is_oidc(s))?;
+      let spec = sso.oidc.as_ref()?;
+      let st = ops::secret_state(host);
+      let prev_expires_at =
+        st.prev_expires_at.filter(|exp| *exp > now);
       Some(OidcClientView {
         client_id: host.clone(),
-        secret_ref: format!("[[{}]]", secret_name(host)),
-        redirect_uris: redirect_uris(host, sso.oidc.as_ref()?),
+        secret_ref: if spec.public_client {
+          String::new()
+        } else {
+          format!("[[{}]]", secret_name(host))
+        },
+        redirect_uris: redirect_uris(host, spec),
         public: sso.public,
+        public_client: spec.public_client,
+        claims: spec.claims.clone(),
+        secret_version: st.version,
+        secret_rotated_at: st.rotated_at,
+        secret_prev_expires_at: prev_expires_at,
+        active_refresh_tokens: counts.get(host).copied().unwrap_or(0),
       })
     })
     .collect();
@@ -1004,10 +1301,18 @@ pub async fn secret(
   auth.require(Perm::Admin)?;
   crate::login::require_human(&auth)?;
   let snap = crate::snapshot::load(&s.db).await?;
-  if client(&snap.world, &host).is_none() {
+  let Some(spec) = client(&snap.world, &host) else {
     return Err(
       ApiError::not_found(format!("域名 {host} 没有用 oidc 方式"))
         .into(),
+    );
+  };
+  if spec.public_client {
+    return Err(
+      ApiError::invalid(format!(
+        "域名 {host} 是公开客户端，没有 client_secret，请使用 PKCE（S256）认证"
+      ))
+      .into(),
     );
   }
   let key = *CLIENT_KEY
@@ -1017,6 +1322,21 @@ pub async fn secret(
     client_secret: client_secret(&key, &host),
     client_id: host,
   }))
+}
+
+pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
+  let now = now_ms();
+  let prev_cleared = s
+    .db
+    .call(move |c| {
+      ops::cleanup_refresh_tokens(c, now)?;
+      ops::cleanup_expired_secret_prevs(c, now)
+    })
+    .await?;
+  if prev_cleared > 0 {
+    crate::log_redact::refresh(&s.db).await;
+  }
+  Ok(())
 }
 
 #[cfg(test)]

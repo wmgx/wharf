@@ -24,6 +24,7 @@ use crate::{
 const REACH_REFRESH: Duration = Duration::from_secs(6 * 3600);
 const TICK: Duration = Duration::from_secs(10 * 60);
 const FIRST_TICK: Duration = Duration::from_secs(2 * 60);
+const SSO_CHECK_TICK: Duration = Duration::from_secs(5 * 60);
 const BACKUP_EVERY_MS: i64 = 24 * 3600 * 1000;
 const RETRY_AFTER_MS: i64 = 3600 * 1000;
 /// 迁移后旧数据保留多久。
@@ -123,6 +124,20 @@ pub fn spawn(state: Arc<AppState>) {
       tokio::time::sleep(SHARE_CLEANUP_TICK).await;
     }
   });
+  let sso_check_state = state.clone();
+  tokio::spawn(async move {
+    tokio::time::sleep(FIRST_TICK).await;
+    loop {
+      if !sso_check_state.is_safe_mode()
+        && let Err(e) =
+          crate::sso_login::ops::periodic_check(&sso_check_state)
+            .await
+      {
+        tracing::warn!("定期巡检代登录失败：{e}");
+      }
+      tokio::time::sleep(SSO_CHECK_TICK).await;
+    }
+  });
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
@@ -170,6 +185,10 @@ pub fn spawn(state: Arc<AppState>) {
           crate::gate::revocations::cleanup(&state).await
         {
           tracing::warn!("清理门禁吊销名单失败：{e}");
+          last_err = Some(e.to_string());
+        }
+        if let Err(e) = crate::oidc::cleanup(&state).await {
+          tracing::warn!("清理过期 OIDC 令牌与轮换旧密钥失败：{e}");
           last_err = Some(e.to_string());
         }
         if let Ok(snap) = snapshot::load(&state.db).await {

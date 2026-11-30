@@ -411,6 +411,36 @@ pub(super) const RULES: &[Rule] = &[
     },
   },
   Rule {
+    id: "sso_login_failed",
+    name: "代登录失效",
+    metric: "sso_login.ok",
+    op: Op::Lt,
+    threshold: 1.0,
+    threshold_editable: false,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: None,
+    every: "按域名巡检周期",
+    period_secs: 3600,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("sso_login.{s}"),
+    fire: |c| {
+      ev(
+        format!("域名 {} 代登录失败", c.subject),
+        format!(
+          "代登录检查失败：{}。排查：wharf sso test {}",
+          c.detail, c.subject
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("域名 {} 代登录恢复了", c.subject),
+        c.detail.to_string(),
+      )
+    },
+  },
+  Rule {
     id: "cert_expiring",
     name: "证书快到期",
     metric: "cert.days",

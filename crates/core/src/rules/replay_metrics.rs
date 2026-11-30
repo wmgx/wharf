@@ -216,6 +216,7 @@ pub(super) async fn run_metric_test(
           builtin.id,
           "domain_down"
             | "cert_expiring"
+            | "sso_login_failed"
             | "route_5xx"
             | "route_429_surge"
             | "route_401_403_surge"
