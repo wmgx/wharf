@@ -55,6 +55,29 @@ impl VerifiedCore {
       )
       .await
   }
+
+  /// 绑定到这条连接执行按进度判活的请求（如控制面升级拉取镜像）。
+  pub async fn call_with_progress_timeout<
+    T: serde::de::DeserializeOwned,
+  >(
+    &self,
+    state: &AppState,
+    op: AgentOp,
+    timeout: crate::hub::ProgressTimeout,
+    progress: Option<ProgressFn>,
+    cancel: &CancellationToken,
+  ) -> Result<T, ApiError> {
+    state
+      .hub
+      .call_bound_with_progress_timeout(
+        (&self.server, self.conn_id),
+        op,
+        timeout,
+        progress,
+        cancel,
+      )
+      .await
+  }
 }
 
 pub fn server_of(snap: &Snapshot) -> Option<String> {

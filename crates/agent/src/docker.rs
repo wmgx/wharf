@@ -43,6 +43,15 @@ pub struct Previous {
   pub images: BTreeMap<String, String>,
 }
 
+/// 升级拉取镜像的进度超时预算：只要层进度持续推进就不超时，直到触及无进展阈值或总上限。
+#[derive(Debug, Clone, Copy)]
+pub struct PullBudget {
+  /// 连续无层进度（已下载/已解压层数未变化）的超时上限。
+  pub stall_timeout: Duration,
+  /// 整个拉镜像过程的总时长上限（覆盖所有镜像源尝试）。
+  pub max_timeout: Duration,
+}
+
 struct TempCompose(PathBuf);
 
 impl Drop for TempCompose {
@@ -820,13 +829,44 @@ impl Docker {
     timeout: Duration,
     ctx: &Ctx,
   ) -> Result<crate::exec::Output, ApiError> {
+    self
+      .pull_once_tracked(
+        candidate,
+        platform,
+        auth_host,
+        policy,
+        (timeout, None),
+        ctx,
+      )
+      .await
+      .0
+  }
+
+  /// 带层进度统计与可选无进展超时的单次镜像拉取。
+  async fn pull_once_tracked(
+    &self,
+    candidate: &str,
+    platform: Option<&str>,
+    auth_host: Option<&str>,
+    policy: &PullPolicy,
+    (timeout, stall): (Duration, Option<Duration>),
+    ctx: &Ctx,
+  ) -> (
+    Result<crate::exec::Output, ApiError>,
+    Option<(usize, usize)>,
+  ) {
     let _auth = match auth_host {
-      Some(host) => {
-        DockerAuthDir::create(&self.data_dir, policy, Some(&[host]))?
-      }
+      Some(host) => match DockerAuthDir::create(
+        &self.data_dir,
+        policy,
+        Some(&[host]),
+      ) {
+        Ok(auth) => auth,
+        Err(e) => return (Err(e), None),
+      },
       None => None,
     };
-    let pull_ctx = layer_progress(ctx, policy);
+    let (pull_ctx, layers) = layer_progress_tracked(ctx, policy);
     let ticker = {
       let ctx = ctx.clone();
       let done = CancellationToken::new();
@@ -849,7 +889,7 @@ impl Docker {
       cmd = cmd
         .env("DOCKER_CONFIG", auth.path().to_string_lossy().as_ref());
     }
-    let result = cmd
+    cmd = cmd
       .arg("pull")
       .args(
         platform
@@ -858,13 +898,33 @@ impl Docker {
       )
       .arg(candidate)
       .timeout(timeout)
-      .stream(true)
+      .stream(true);
+    if let Some(stall_limit) = stall {
+      let mut stall_layers = Layers::default();
+      cmd = cmd.stall_timeout(stall_limit, move |line| {
+        stall_layers.feed(line).is_some()
+      });
+    }
+    let result = cmd
       .run(&pull_ctx)
       .await
+      .map_err(|mut e| {
+        if let Some(stall_limit) = stall
+          && e.code == ErrorCode::Timeout
+          && e.message.contains("长时间无进展")
+        {
+          e.message = format!(
+            "docker pull {candidate} 连续 {} 秒无进展，已终止",
+            stall_limit.as_secs()
+          );
+        }
+        e
+      })
       .and_then(|o| o.check(&format!("docker pull {candidate}")));
     ticker.0.cancel();
     let _ = ticker.1.await;
-    result
+    let counts = layers.lock().ok().and_then(|l| l.counts());
+    (result, counts)
   }
 
   /// 按计划固定的 digest 拉取（按镜像源顺序），再打回 `image` 这个标签，compose 不用改。
@@ -1046,6 +1106,110 @@ impl Docker {
       ),
       image, rate,
     ))
+  }
+
+  /// 升级场景专用镜像拉取：按层进度判活（连续无进度超时 + 总时长上限），
+  /// 失败时绝不静默回退到旧本地镜像，并在提示里附带已拉取层数以便重试续传。
+  pub async fn pull_upgrade(
+    &self,
+    image: &str,
+    policy: &PullPolicy,
+    budget: PullBudget,
+    ctx: &Ctx,
+  ) -> Result<(), ApiError> {
+    let deadline = tokio::time::Instant::now() + budget.max_timeout;
+    let (registry, _, _) = split_image(image);
+    let mut errors = Vec::new();
+    let mut rate = crate::external::RateLimit::None;
+    let mut timed_out = false;
+    let mut best_layers: Option<(usize, usize)> = None;
+    for candidate in pull_candidates(image, policy) {
+      let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        timed_out = true;
+        errors.push(format!(
+          "拉取总时长超过 {} 秒，已终止",
+          budget.max_timeout.as_secs()
+        ));
+        break;
+      }
+      ctx.say(policy.redact(&format!("拉取 {candidate}")));
+      let auth_host =
+        (candidate == image).then_some(registry.as_str());
+      let (result, layers) = self
+        .pull_once_tracked(
+          &candidate,
+          None,
+          auth_host,
+          policy,
+          (remaining, Some(budget.stall_timeout)),
+          ctx,
+        )
+        .await;
+      if let Some((pulled, total)) = layers
+        && best_layers
+          .is_none_or(|(bp, bt)| (pulled, total) > (bp, bt))
+      {
+        best_layers = Some((pulled, total));
+      }
+      match result {
+        Ok(_) => {
+          if candidate != image {
+            self
+              .cmd()
+              .args(["tag", &candidate, image])
+              .timeout(Duration::from_secs(15))
+              .run(ctx)
+              .await
+              .and_then(|out| out.check("docker tag"))
+              .map_err(|error| redact_pull_error(policy, error))?;
+            let _ = self
+              .cmd()
+              .args(["image", "rm", &candidate])
+              .timeout(Duration::from_secs(15))
+              .run(ctx)
+              .await;
+          }
+          ctx.say(format!("已拉取 {image}"));
+          return Ok(());
+        }
+        Err(e) if e.code == ErrorCode::Cancelled => {
+          return Err(attach_pull_resume_hint(
+            redact_pull_error(policy, e),
+            best_layers,
+          ));
+        }
+        Err(e) => {
+          if e.code == ErrorCode::Timeout {
+            timed_out = true;
+          }
+          rate = rate
+            .max(crate::external::rate_limit(&candidate, &e.message));
+          let message = policy.redact(&e.message);
+          ctx.say(format!("失败：{message}"));
+          errors
+            .push(policy.redact(&format!("{candidate}：{message}")));
+        }
+      }
+    }
+    let code = if timed_out {
+      ErrorCode::Timeout
+    } else {
+      ErrorCode::AgentFailed
+    };
+    let err = crate::external::image_error(
+      ApiError::new(
+        code,
+        format!("镜像 {image} 拉取失败：\n{}", errors.join("\n")),
+      )
+      .with_hint(
+        "检查服务器的 registry_mirrors 设置，例如 wharf server set <server> --mirror docker.io=docker.1ms.run",
+      ),
+      image,
+      rate,
+    );
+    Err(attach_pull_resume_hint(err, best_layers))
   }
 
   /// 构建完成后给镜像打目标仓库标签并推送，结束时清理临时远端标签。
@@ -2793,6 +2957,11 @@ struct Layers {
 }
 
 impl Layers {
+  fn counts(&self) -> Option<(usize, usize)> {
+    let total = self.seen.len();
+    (total > 0).then_some((self.downloaded.len(), total))
+  }
+
   fn feed(&mut self, line: &str) -> Option<String> {
     let (id, status) = line.split_once(": ")?;
     let id = id.trim();
@@ -2823,6 +2992,49 @@ impl Layers {
       now.1, now.0, now.2, now.0
     ))
   }
+}
+
+fn attach_pull_resume_hint(
+  mut err: ApiError,
+  layers: Option<(usize, usize)>,
+) -> ApiError {
+  let Some((pulled, total)) = layers.filter(|&(_, total)| total > 0)
+  else {
+    return err;
+  };
+  let resume = format!("镜像已拉取 {pulled}/{total} 层，重试会续传");
+  match err.hint.take() {
+    Some(existing) if existing.contains("重试会续传") => {
+      err.hint = Some(existing);
+    }
+    Some(existing) if !existing.is_empty() => {
+      err.hint = Some(format!("{resume}；{existing}"));
+    }
+    _ => {
+      err.hint = Some(resume);
+    }
+  }
+  err
+}
+
+fn layer_progress_tracked(
+  ctx: &Ctx,
+  policy: &PullPolicy,
+) -> (Ctx, Arc<Mutex<Layers>>) {
+  let outer = ctx.progress.clone();
+  let layers = Arc::new(Mutex::new(Layers::default()));
+  let tracked = layers.clone();
+  let policy = policy.clone();
+  let pull_ctx = Ctx {
+    cancel: ctx.cancel.clone(),
+    progress: Some(Arc::new(move |line: String| {
+      let msg = layers.lock().ok().and_then(|mut l| l.feed(&line));
+      if let (Some(msg), Some(outer)) = (msg, &outer) {
+        outer(policy.redact(&msg));
+      }
+    })),
+  };
+  (pull_ctx, tracked)
 }
 
 fn layer_progress(ctx: &Ctx, policy: &PullPolicy) -> Ctx {
@@ -4099,5 +4311,127 @@ esac
   assert!(
     calls.contains("restart -- api"),
     "对 running (unhealthy) 的子容器应补做 restart，实际调用：\n{calls}"
+  );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pull_upgrade_tolerates_slow_progress_past_stall_limit() {
+  let (_dir, docker) = fake_docker(
+    r#"
+case "$1" in
+  pull)
+    echo "sha-new: Pulling from wmgx/wharf-agent"
+    echo "111111111111: Pulling fs layer"
+    echo "222222222222: Pulling fs layer"
+    echo "333333333333: Pulling fs layer"
+    echo "444444444444: Pulling fs layer"
+    for id in 111111111111 222222222222 333333333333 444444444444; do
+      sleep 0.5
+      echo "${id}: Download complete"
+      echo "${id}: Pull complete"
+    done
+    echo "Status: Downloaded newer image for ghcr.io/wmgx/wharf-agent:sha-new"
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+  );
+  let policy = PullPolicy {
+    mirrors: BTreeMap::new(),
+    mirrors_only: false,
+    attempt_timeout_secs: 60,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  };
+  let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+  let sink = lines.clone();
+  let ctx = Ctx {
+    cancel: CancellationToken::new(),
+    progress: Some(Arc::new(move |line| {
+      sink.lock().unwrap().push(line);
+    })),
+  };
+  // 总耗时 ~2.0 秒超过 1.2 秒无进展上限，但每 0.5 秒推进一层，应成功完成。
+  docker
+    .pull_upgrade(
+      "ghcr.io/wmgx/wharf-agent:sha-new",
+      &policy,
+      PullBudget {
+        stall_timeout: Duration::from_millis(1200),
+        max_timeout: Duration::from_secs(10),
+      },
+      &ctx,
+    )
+    .await
+    .unwrap();
+  let joined = lines.lock().unwrap().join("\n");
+  assert!(
+    joined.contains("镜像层：已下载 4/4，已解压 4/4"),
+    "应输出层进度，实际：\n{joined}"
+  );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pull_upgrade_stalls_without_layer_progress_and_reports_pulled_layers()
+ {
+  let (_dir, docker) = fake_docker(
+    r#"
+case "$1" in
+  pull)
+    echo "sha-new: Pulling from wmgx/wharf-agent"
+    echo "111111111111: Pulling fs layer"
+    echo "222222222222: Pulling fs layer"
+    echo "333333333333: Pulling fs layer"
+    echo "444444444444: Pulling fs layer"
+    echo "555555555555: Pulling fs layer"
+    echo "111111111111: Already exists"
+    echo "222222222222: Download complete"
+    # 只输出非进展噪音，层数不再变化，应触发无进展超时。
+    while :; do
+      echo "333333333333: Retrying in 1 seconds"
+      sleep 0.2
+    done
+    ;;
+  image)
+    # 即便本地已有同名旧镜像，pull_upgrade 失败也不得静默回退。
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+  );
+  let policy = PullPolicy {
+    mirrors: BTreeMap::new(),
+    mirrors_only: false,
+    attempt_timeout_secs: 60,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  };
+  let err = docker
+    .pull_upgrade(
+      "ghcr.io/wmgx/wharf-agent:sha-new",
+      &policy,
+      PullBudget {
+        stall_timeout: Duration::from_millis(700),
+        max_timeout: Duration::from_secs(10),
+      },
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(
+    err
+      .hint
+      .as_deref()
+      .is_some_and(|h| h.contains("镜像已拉取 2/5 层，重试会续传")),
+    "无进展超时应带已拉取 2/5 层提示，实际：{err:?}"
   );
 }

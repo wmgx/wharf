@@ -377,6 +377,7 @@ async fn handshake(
     obs_v1: true,
     host_units_v2: true,
     safe_upgrade: true,
+    upgrade_pull_v2: true,
     edge_v2: true,
     project_recover_v1: true,
   };

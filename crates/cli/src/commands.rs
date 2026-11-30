@@ -2562,10 +2562,18 @@ async fn upgrade(
       if !j {
         return Err(CliError::Exit(4));
       }
-      return Err(
-        ApiError::new(ErrorCode::AgentFailed, "有 agent 没升级成功")
-          .into(),
-      );
+      let step_hint = data["post_agents"]["steps"]
+        .as_array()
+        .and_then(|steps| {
+          steps.iter().find_map(|s| s["error"]["hint"].as_str())
+        })
+        .map(str::to_string);
+      let mut err =
+        ApiError::new(ErrorCode::AgentFailed, "有 agent 没升级成功");
+      if let Some(hint) = step_hint {
+        err = err.with_hint(hint);
+      }
+      return Err(err.into());
     }
     data["cli"] = crate::selfcmd::self_update_data(c, j).await?;
     Ok(())

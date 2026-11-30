@@ -196,9 +196,21 @@ async fn resolve_image(
     None => current.to_string(),
   };
   if job.expected_image.is_none() {
-    docker
-      .pull(&pulled, &job.pull, ctx, &mut Vec::new())
-      .await?;
+    if let Some(stall_secs) = job.pull_stall_timeout_secs {
+      let max_secs = job
+        .pull_max_timeout_secs
+        .unwrap_or(job.pull.attempt_timeout_secs)
+        .max(10);
+      let budget = crate::docker::PullBudget {
+        stall_timeout: Duration::from_secs(stall_secs.max(1)),
+        max_timeout: Duration::from_secs(max_secs),
+      };
+      docker.pull_upgrade(&pulled, &job.pull, budget, ctx).await?;
+    } else {
+      docker
+        .pull(&pulled, &job.pull, ctx, &mut Vec::new())
+        .await?;
+    }
   }
   let new_id = str_at(&inspect(docker, &pulled, ctx).await?, &["Id"])
     .ok_or_else(|| ApiError::internal("读不到目标镜像 ID"))?
