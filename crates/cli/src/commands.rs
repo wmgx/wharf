@@ -618,8 +618,33 @@ async fn dispatch_command(
     Command::ShellLog { server, limit } => {
       shell_log(c, server, limit, j).await
     }
-    Command::Upgrade { skip_snapshot } => {
-      upgrade(c, skip_snapshot, j).await
+    Command::Upgrade {
+      skip_snapshot,
+      dry_run,
+      force,
+      rollback,
+      to,
+      restore_db,
+      snapshot,
+    } => {
+      if rollback {
+        crate::exec_guard::core_rollback(
+          c,
+          crate::exec_guard::CoreRollbackArgs {
+            to,
+            snapshot,
+            restore_db,
+            skip_snapshot,
+            dry_run,
+          },
+          j,
+        )
+        .await
+      } else if dry_run {
+        crate::exec_guard::upgrade_preflight(c, j).await
+      } else {
+        upgrade(c, skip_snapshot, force, j).await
+      }
     }
     Command::SelfUpdate => crate::selfcmd::self_update(c, j).await,
     Command::Whoami => crate::selfcmd::whoami(c, j).await,
@@ -715,6 +740,9 @@ async fn dispatch_command(
         c.post("/api/version/check", &json!({})).await?;
       out(j, &value, pretty);
       Ok(())
+    }
+    Command::Core(crate::CoreCmd::Rollback(args)) => {
+      crate::exec_guard::core_rollback(c, args, j).await
     }
     Command::Core(crate::CoreCmd::Logs(args)) => {
       show_logs(c, "/api/core/logs", &args, j).await
@@ -1210,7 +1238,15 @@ async fn dispatch_command(
       no_wait,
       skip_snapshot,
       dns_verify,
+      confirm_within,
+      wait_lock,
     } => {
+      let confirm_within_secs =
+        crate::exec_guard::parse_confirm_within(
+          confirm_within.as_deref(),
+        )?;
+      let wait_lock_secs =
+        crate::exec_guard::validate_wait_lock(wait_lock)?;
       apply(
         c,
         ApplyRequest {
@@ -1218,6 +1254,8 @@ async fn dispatch_command(
           confirm,
           skip_snapshot,
           verify_before_dns: dns_verify.mode(),
+          confirm_within_secs,
+          wait_lock_secs,
         },
         !no_wait,
         j,
@@ -1226,6 +1264,7 @@ async fn dispatch_command(
       )
       .await
     }
+    Command::Undo(args) => crate::exec_guard::undo(c, args, j).await,
     Command::Run(cmd) => run_cmd(c, cmd, j).await,
     Command::Import(args) => crate::bundle::import(c, args, j).await,
     Command::Export {
@@ -1521,11 +1560,18 @@ async fn finish_prepared_plan(
   if !j && !print::is_quiet() {
     print::plan_with(&plan, false);
   }
+  let confirm_within_secs = crate::exec_guard::parse_confirm_within(
+    flags.confirm_within.as_deref(),
+  )?;
+  let wait_lock_secs =
+    crate::exec_guard::validate_wait_lock(flags.wait_lock)?;
   let req = ApplyRequest {
     plan_id: plan.plan_id.clone(),
     confirm: flags.confirm,
     skip_snapshot: false,
     verify_before_dns,
+    confirm_within_secs,
+    wait_lock_secs,
   };
   if let Some((key, value)) = context
     && j
@@ -1563,13 +1609,20 @@ async fn apply(
   plan: Option<(Plan, Option<crate::deploy::DetectResult>)>,
   brief: bool,
 ) -> CliResult<()> {
+  let armed = req.confirm_within_secs.is_some();
   let resp: ApplyResponse = c.post("/api/apply", &req).await?;
   if !wait {
     out(j, &resp, |r| {
       println!(
         "已开始执行 {}。查看：wharf run show {}",
         r.run_id, r.run_id
-      )
+      );
+      if armed {
+        println!(
+          "带保险执行完成后请在窗口内确认：wharf run confirm {}",
+          r.run_id
+        );
+      }
     });
     return Ok(());
   }
@@ -1594,6 +1647,10 @@ async fn apply(
     println!("{}", run.run_id);
   } else {
     print::run_summary(&run);
+    if armed && run.status == RunStatus::Succeeded {
+      crate::exec_guard::print_armed_banner_if_needed(c, &run.run_id)
+        .await;
+    }
   }
   match run.status {
     RunStatus::Succeeded => Ok(()),
@@ -1815,6 +1872,14 @@ async fn run_cmd(c: &Client, cmd: RunCmd, j: bool) -> CliResult<()> {
       out(j, &v, |_| println!("正在取消 {run_id}"));
       Ok(())
     }
+    RunCmd::Armed => crate::exec_guard::run_armed(c, j).await,
+    RunCmd::Confirm { run_id } => {
+      crate::exec_guard::run_confirm(c, run_id, j).await
+    }
+    RunCmd::Rollback { run_id, reason } => {
+      crate::exec_guard::run_rollback(c, run_id, reason, j).await
+    }
+    RunCmd::Queue => crate::exec_guard::run_queue(c, j).await,
   }
 }
 
@@ -2800,6 +2865,7 @@ async fn core_snapshot(
 async fn upgrade(
   c: &Client,
   skip_snapshot: bool,
+  force: bool,
   j: bool,
 ) -> CliResult<()> {
   let mut data = json!({"pre_agents": null, "core": null, "post_agents": null, "cli": null});
@@ -2826,7 +2892,7 @@ async fn upgrade(
       eprintln!("{warning}");
     }
     data["core"] =
-      upgrade_core(c, skip_snapshot, j, &mut warnings).await?;
+      upgrade_core(c, skip_snapshot, force, j, &mut warnings).await?;
     let (run, passed) = upgrade_agents(c, j).await?;
     data["post_agents"] = run;
     if !passed {
@@ -2882,17 +2948,21 @@ async fn upgrade(
 async fn upgrade_core(
   c: &Client,
   skip_snapshot: bool,
+  force: bool,
   j: bool,
   warnings: &mut Vec<String>,
 ) -> CliResult<Value> {
   let before: Value = c.get("/api/version").await?;
   // 请求可能在控制面拉镜像或重启时被代理掐断（超时、502/524），这时按"正在换"处理，
   // 等新构建号出现；等不到再报原来的错误。
-  let body = if skip_snapshot {
-    json!({"skip_snapshot": true})
-  } else {
-    json!({})
-  };
+  let mut body = serde_json::Map::new();
+  if skip_snapshot {
+    body.insert("skip_snapshot".into(), json!(true));
+  }
+  if force {
+    body.insert("force".into(), json!(true));
+  }
+  let body = Value::Object(body);
   let (r, lost) = match c
     .post_timeout::<_, UpgradeResult>(
       "/api/upgrade",

@@ -24,6 +24,7 @@ fn fast_cfg(health_url: Option<String>) -> ReplaceConfig {
     rollback_retry: Duration::from_millis(50),
     rollback_max_wait: Duration::from_secs(2),
     health_url,
+    ..ReplaceConfig::production(None, REPLACE_TOTAL_SECS)
   }
 }
 
@@ -348,6 +349,9 @@ esac
     total_timeout_secs: Some(180),
     pull_stall_timeout_secs: None,
     pull_max_timeout_secs: None,
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   };
   let err = start_with_agent(&docker, &job, &Ctx::detached(), || {
     Ok("agent-cid".into())
@@ -400,6 +404,9 @@ esac
     total_timeout_secs: None,
     pull_stall_timeout_secs: None,
     pull_max_timeout_secs: None,
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   };
   let err = start_with_agent(&docker, &job, &Ctx::detached(), || {
     Ok("agent-cid".into())
@@ -777,6 +784,9 @@ esac
     total_timeout_secs: None,
     pull_stall_timeout_secs: None,
     pull_max_timeout_secs: None,
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   };
 
   // 1. HELPER 忙碌时提前返回 Busy，不得打 docker tag。
@@ -896,6 +906,9 @@ esac
     total_timeout_secs: None,
     pull_stall_timeout_secs: Some(1),
     pull_max_timeout_secs: Some(10),
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   };
   let err =
     prepare(&docker, &job, &Ctx::detached()).await.unwrap_err();
@@ -1294,5 +1307,44 @@ esac
       .unwrap(),
     "old-core-id",
     "回滚失败后应保留旧容器现场"
+  );
+}
+
+#[test]
+fn replace_keep_old_and_restore_snapshot_args() {
+  let old = serde_json::json!({
+    "Config": {
+      "Env": ["WHARF_DATA_DIR=/data", "OTHER=ignore"],
+      "User": "1000:1000"
+    },
+    "HostConfig": {
+      "Binds": ["/var/lib/wharf-core:/data"]
+    }
+  });
+  let (args, env) = snapshot_restore_args(
+    &old,
+    CORE_ROLLBACK_TAG,
+    "20261130-010000Z-upgrade-abcd",
+  );
+  assert_eq!(env, vec![("WHARF_DATA_DIR".into(), "/data".into())]);
+  assert_eq!(
+    args,
+    vec![
+      "run",
+      "--rm",
+      "--label",
+      "wharf.temp=1",
+      "-e",
+      "WHARF_DATA_DIR",
+      "-u",
+      "1000:1000",
+      "-v",
+      "/var/lib/wharf-core:/data",
+      "wharf-core-rollback:prev",
+      "snapshot",
+      "restore",
+      "20261130-010000Z-upgrade-abcd",
+      "--yes"
+    ]
   );
 }

@@ -141,6 +141,7 @@ struct Conn {
   troubleshoot_v1: bool,
   deploy_v2: bool,
   safe_rollback: bool,
+  exec_guard_v1: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -512,6 +513,30 @@ impl Hub {
           format!("服务器 {server} 的 agent 版本较旧，不支持该功能"),
         )
         .with_hint("运行 wharf upgrade 升级 agent"),
+      );
+    }
+    Ok(conn.conn_id)
+  }
+
+  pub(crate) fn exec_guard_v1_conn_id(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.exec_guard_v1 {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本较旧，不支持控制面回滚与执行保护"
+          ),
+        )
+        .with_hint("先升级该服务器的 agent 后重试")
+        .suggest(format!("wharf server upgrade {server}")),
       );
     }
     Ok(conn.conn_id)
@@ -1960,6 +1985,22 @@ impl Hub {
         .with_hint("运行 wharf upgrade"),
       );
     }
+    if let AgentOp::Upgrade(job) = &op
+      && (job.rollback_image.is_some()
+        || job.restore_snapshot.is_some())
+      && (conn.upgrade_only || !conn.exec_guard_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!(
+            "服务器 {server} 的 agent 版本较旧，不支持控制面回滚"
+          ),
+        )
+        .with_hint("先升级该服务器的 agent 后重试")
+        .suggest(format!("wharf server upgrade {server}")),
+      );
+    }
     if conn.upgrade_only
       && !matches!(
         &op,
@@ -2334,6 +2375,7 @@ async fn handle_socket(
     deploy_v2,
     safe_rollback,
     key_rotation,
+    exec_guard_v1,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2543,6 +2585,7 @@ async fn handle_socket(
     troubleshoot_v1,
     deploy_v2,
     safe_rollback,
+    exec_guard_v1,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");

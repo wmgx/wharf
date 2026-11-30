@@ -528,6 +528,10 @@ pub struct ApplyRequest {
   pub skip_snapshot: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub verify_before_dns: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub confirm_within_secs: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub wait_lock_secs: Option<u64>,
 }
 
 #[derive(

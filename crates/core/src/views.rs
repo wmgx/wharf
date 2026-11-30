@@ -949,6 +949,7 @@ pub async fn status(
     }
   }
   issues.extend(crate::auto_update::issues());
+  issues.extend(crate::armed_apply::issues(state).await);
   issues.extend(crate::share::issues(
     &snap.world,
     Utc::now().timestamp_millis(),

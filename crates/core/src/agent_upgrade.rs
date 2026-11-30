@@ -43,7 +43,8 @@ const RECONNECT_WAIT: Duration = Duration::from_secs(240);
 const FIRST_REPORT_WAIT: Duration = Duration::from_secs(15);
 
 /// 拉控制面镜像的最长总时长（家里出口慢，给足），短于 CLI 的 CORE_UPGRADE_REQUEST（750 秒）。
-const CORE_PULL_TIMEOUT: Duration = Duration::from_secs(540);
+pub(crate) const CORE_PULL_TIMEOUT: Duration =
+  Duration::from_secs(540);
 /// 接班容器切换与健康/就绪检查总超时（3 分钟）。
 const UPGRADE_REPLACE_TOTAL_SECS: u64 = 180;
 /// 控制面开始服务时打的日志，见 main.rs。
@@ -490,7 +491,7 @@ fn core_health_url(state: &AppState) -> String {
   )
 }
 
-fn build_core_upgrade_job(
+pub(crate) fn build_core_upgrade_job(
   state: &AppState,
   server: &str,
   pull: PullPolicy,
@@ -511,6 +512,9 @@ fn build_core_upgrade_job(
       .then_some(PULL_STALL_TIMEOUT.as_secs()),
     pull_max_timeout_secs: upgrade_pull_v2
       .then_some(CORE_PULL_TIMEOUT.as_secs()),
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
   }
 }
 
@@ -761,6 +765,8 @@ pub struct UpgradeCore {
   pub then_agents: bool,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub skip_snapshot: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub force: bool,
 }
 
 /// 发布 Wharf 的仓库，查有没有新构建用。
@@ -771,9 +777,20 @@ fn build_tag() -> Option<String> {
     .then(|| format!("sha-{BUILD}"))
 }
 
+pub(crate) fn core_image_for_tag(tag: &str) -> String {
+  let owner = REPO.split_once('/').map_or("wmgx", |(o, _)| o);
+  format!("ghcr.io/{owner}/wharf-core:{tag}")
+}
+
 pub(crate) fn core_build_image() -> Option<String> {
-  let (owner, _) = REPO.split_once('/')?;
-  build_tag().map(|tag| format!("ghcr.io/{owner}/wharf-core:{tag}"))
+  build_tag().map(|tag| core_image_for_tag(&tag))
+}
+
+pub(crate) fn latest_known_build() -> Option<String> {
+  LATEST
+    .lock()
+    .ok()
+    .and_then(|l| l.as_ref().and_then(|v| v.1.clone()))
 }
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -860,6 +877,7 @@ pub async fn upgrade_core(
 ) -> ApiResult<UpgradeResult> {
   auth.require(Perm::Admin)?;
   let req = body.map(|b| b.0).unwrap_or_default();
+  crate::upgrade_guard::check_before_upgrade(&s, req.force).await?;
   let _guard = s
     .locks
     .acquire(crate::locks::LockSpec::Global, "升级控制面")?;
@@ -904,12 +922,11 @@ pub async fn upgrade_core(
   );
   let expected_servers: Vec<String> =
     snap.world.servers.keys().cloned().collect();
-  let prepared_image = std::sync::Mutex::new(String::new());
   let r = upgrade_with_snapshot(
     &s,
     skip.as_ref(),
     async || {
-      let prep: UpgradePreparation = if split_pull {
+      if split_pull {
         let tracker = Arc::new(std::sync::Mutex::new(
           PullProgressTracker::default(),
         ));
@@ -933,7 +950,7 @@ pub async fn upgrade_core(
             let layers =
               tracker.lock().ok().and_then(|t| t.best_layers());
             attach_pull_resume_hint(err, layers)
-          })?
+          })
       } else {
         core
           .call(
@@ -943,21 +960,30 @@ pub async fn upgrade_core(
             None,
             &cancel,
           )
-          .await?
-      };
-      if let Ok(mut slot) = prepared_image.lock() {
-        *slot = prep.image.clone();
+          .await
       }
-      Ok(prep)
     },
-    async |image_id| {
-      let target_image = match prepared_image.lock() {
-        Ok(g) => g.clone(),
-        Err(_) => String::new(),
-      };
+    async |prepared, image_id, snapshot_id| {
+      let keep_old_image = prepared.current_image_id.is_some()
+        && s.hub.exec_guard_v1_conn_id(&core.server).is_ok();
+      if keep_old_image {
+        crate::upgrade_guard::record_rollback_target(
+          &s,
+          wharf_api_types::exec_guard::CoreRollbackTarget {
+            previous_version: VERSION.to_string(),
+            previous_build: BUILD.to_string(),
+            previous_image: core_build_image()
+              .unwrap_or_else(|| core_image_for_tag("latest")),
+            previous_image_id: prepared.current_image_id,
+            snapshot_id,
+            upgraded_at_ms: crate::db::now_ms(),
+          },
+        )
+        .await?;
+      }
       let pending = PendingCoreUpgrade {
         from_build: BUILD.to_string(),
-        target_image,
+        target_image: prepared.image,
         actor: actor.clone(),
         server: core.server.clone(),
         container_id: id.clone(),
@@ -988,6 +1014,7 @@ pub async fn upgrade_core(
           &s,
           AgentOp::Upgrade(UpgradeJob {
             expected_image: Some(image_id),
+            keep_old_image,
             pull_stall_timeout_secs: None,
             pull_max_timeout_secs: None,
             ..job.clone()
@@ -1023,16 +1050,20 @@ pub(crate) async fn upgrade_with_snapshot(
   s: &AppState,
   skip: Option<&crate::security_receipt::Actor>,
   prepare: impl AsyncFnOnce() -> Result<UpgradePreparation, ApiError>,
-  run: impl AsyncFnOnce(String) -> Result<UpgradeResult, ApiError>,
+  run: impl AsyncFnOnce(
+    UpgradePreparation,
+    String,
+    Option<String>,
+  ) -> Result<UpgradeResult, ApiError>,
 ) -> Result<UpgradeResult, ApiError> {
-  let prepared = prepare().await?;
-  let Some(image_id) = prepared.image_id else {
+  let mut prepared = prepare().await?;
+  let Some(image_id) = prepared.image_id.take() else {
     return Ok(UpgradeResult {
       image: prepared.image,
       started: false,
     });
   };
-  crate::db_snapshot::before(
+  let snapshot = crate::db_snapshot::before(
     s,
     crate::db_snapshot::Trigger::Upgrade,
     "升级控制面".into(),
@@ -1040,7 +1071,7 @@ pub(crate) async fn upgrade_with_snapshot(
     skip,
   )
   .await?;
-  run(image_id).await
+  run(prepared, image_id, snapshot.map(|info| info.id)).await
 }
 
 pub async fn upgrade(
@@ -1111,6 +1142,9 @@ pub(crate) async fn upgrade_with_timeouts(
           pull_max_timeout_secs: Some(
             timeouts.pull_max.as_secs().max(10),
           ),
+          keep_old_image: false,
+          rollback_image: None,
+          restore_snapshot: None,
         }),
         crate::hub::ProgressTimeout {
           stall: timeouts.pull_stall + timeouts.pull_stall_grace,
@@ -1148,6 +1182,9 @@ pub(crate) async fn upgrade_with_timeouts(
             .then_some(UPGRADE_REPLACE_TOTAL_SECS),
           pull_stall_timeout_secs: None,
           pull_max_timeout_secs: None,
+          keep_old_image: false,
+          rollback_image: None,
+          restore_snapshot: None,
         }),
         timeouts.swap,
         Some(progress.clone()),
@@ -1180,6 +1217,9 @@ pub(crate) async fn upgrade_with_timeouts(
             .then_some(UPGRADE_REPLACE_TOTAL_SECS),
           pull_stall_timeout_secs: None,
           pull_max_timeout_secs: None,
+          keep_old_image: false,
+          rollback_image: None,
+          restore_snapshot: None,
         }),
         timeouts.legacy_pull,
         Some(wrapped),
@@ -1252,7 +1292,7 @@ pub(crate) async fn upgrade_with_timeouts(
 }
 
 /// agent 连上后会立刻上报，上报里带构建号。
-async fn reported_build(
+pub(crate) async fn reported_build(
   state: &AppState,
   server: &str,
 ) -> Result<Option<String>, ApiError> {

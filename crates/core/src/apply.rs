@@ -51,6 +51,8 @@ const SHORT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const MAX_LOG_LINES: usize = 400;
 
 pub(crate) mod gateway;
+#[path = "apply/parallel.rs"]
+mod parallel;
 #[path = "apply/run_scope.rs"]
 mod run_scope;
 
@@ -378,6 +380,24 @@ pub(crate) async fn start_with_actor(
       &stored.body.route_effects,
     )?;
   }
+  if let Some(wait_secs) = req.wait_lock_secs
+    && (wait_secs == 0
+      || wait_secs > wharf_api_types::exec_guard::WAIT_LOCK_MAX_SECS)
+  {
+    return Err(ApiError::invalid(format!(
+      "--wait-lock 必须在 1 到 {} 秒之间",
+      wharf_api_types::exec_guard::WAIT_LOCK_MAX_SECS
+    )));
+  }
+  if let Some(confirm_secs) = req.confirm_within_secs {
+    crate::armed_apply::validate_window(confirm_secs)?;
+    if auth.is_some_and(|a| a.services.is_some()) {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        "带保险的执行需要不限制服务范围的令牌",
+      ));
+    }
+  }
 
   let mut services: BTreeSet<_> = stored
     .steps
@@ -479,14 +499,22 @@ pub(crate) async fn start_with_actor(
       _ => {}
     }
   }
-  let guard = state.locks.acquire(
-    LockSpec::Apply {
-      services,
-      block_backups,
-      bind_sources,
-    },
-    "执行计划",
-  )?;
+  let actor_label =
+    auth.map_or_else(|| system_actor.to_string(), format_actor);
+  let wait = Duration::from_secs(req.wait_lock_secs.unwrap_or(0));
+  let guard = state
+    .locks
+    .acquire_or_wait(
+      LockSpec::Apply {
+        services,
+        block_backups,
+        bind_sources,
+      },
+      "执行计划",
+      Some(&actor_label),
+      wait,
+    )
+    .await?;
   if plan.status == PlanStatus::Applied {
     return Err(
       ApiError::new(ErrorCode::PlanStale, "这个计划已经执行过了")
@@ -602,7 +630,9 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
-  let human = auth.is_some_and(|auth| auth.human);
+  let human = auth.is_some_and(|auth| auth.human)
+    || (auth.is_none()
+      && system_actor == crate::armed_apply::AUTO_ROLLBACK_ACTOR);
   if !stored.body.deployment_privilege_reviewed {
     let snap = snapshot::load(&state.db).await?;
     stored.check_deployment_privilege(&stored.steps, &snap.world)?;
@@ -832,9 +862,7 @@ pub(crate) async fn start_with_actor(
   steps.extend(stored.steps.iter().map(pending_run_step));
   let run = Run {
     run_id: run_id.clone(),
-    actor: Some(
-      auth.map_or_else(|| system_actor.to_string(), format_actor),
-    ),
+    actor: Some(actor_label),
     retry_of: None,
     plan_id: plan.plan_id.clone(),
     status: if stored.steps.is_empty() {
@@ -847,6 +875,7 @@ pub(crate) async fn start_with_actor(
     steps,
   };
   silence_steps(&guard, &stored.steps, run.actor.as_deref());
+  let confirm_within_secs = req.confirm_within_secs;
   {
     let account_refs = stored.body.account_refs;
     let base_instances = stored.body.base_instances;
@@ -894,13 +923,57 @@ pub(crate) async fn start_with_actor(
           base_instances.as_ref(),
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
+        let before_world =
+          crate::world::World::from_rows(db::all_resources(&tx)?)?;
+        let mut undo_record = crate::undo::build_record(
+          &before_world,
+          &writes,
+          &step_plans,
+          &run_id,
+          &plan_id,
+          actor_name.clone(),
+          now_ms(),
+        );
         let alert_changes = apply_writes_with_key(&tx, Some(key), &policy_plan, &writes, admin, Some((&checked_state, &step_plans)))?;
+        let after_world =
+          crate::world::World::from_rows(db::all_resources(&tx)?)?;
         if let Some(dns_gateways) = dns_gateways.filter(|m| !m.is_empty()) {
-          let world = crate::world::World::from_rows(db::all_resources(&tx)?)?;
           let active = crate::failover::load_active_from_conn(&tx)?;
           for (host, gateway) in &dns_gateways {
-            check_dns_gateway(&world, &active, host, gateway)?;
+            check_dns_gateway(&after_world, &active, host, gateway)?;
           }
+        }
+        if !writes.is_empty() {
+          let undone_source = policy_plan
+            .note
+            .as_deref()
+            .and_then(|n| {
+              n.strip_prefix("撤销执行 ")
+                .or_else(|| n.strip_prefix("带保险自动回滚 "))
+            });
+          if let Some(src_run_id) = undone_source {
+            crate::undo::mark_undone_in_tx(&tx, src_run_id)?;
+          } else {
+            crate::undo::finalize_after_versions(
+              &mut undo_record,
+              &writes,
+              &after_world,
+            );
+            crate::undo::save_in_tx(&tx, &undo_record)?;
+          }
+        }
+        if let Some(confirm_secs) = confirm_within_secs {
+          let armed = crate::armed_apply::prepare_in_tx(
+            &tx,
+            &checked_state,
+            &before_world,
+            &after_world,
+            &writes,
+            &step_plans,
+            &undo_record,
+            confirm_secs,
+          )?;
+          crate::armed_apply::save_in_tx(&tx, &armed)?;
         }
         crate::pending::stage(&tx, &run_id, &policy_plan, &writes, &step_plans)?;
         tx.execute(
@@ -975,6 +1048,14 @@ pub(crate) async fn start_with_actor(
       .into_iter()
       .collect();
     emit_deploy_event(&state, &run, services).await;
+    drop(guard);
+    if confirm_within_secs.is_some() {
+      crate::armed_apply::on_run_finished(
+        state.clone(),
+        run_id.clone(),
+        run.status,
+      );
+    }
   }
   if !stored.writes.is_empty() {
     crate::security_receipt::committed_config(
@@ -1575,6 +1656,215 @@ fn spawn_run(
   })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_step_body(
+  state: Arc<AppState>,
+  run: Arc<Mutex<Run>>,
+  run_id: String,
+  step: StepPlan,
+  index: usize,
+  scope_services: Option<Vec<String>>,
+  verify: Option<bool>,
+  manual_gateway: Option<String>,
+  actor: Option<crate::security_receipt::Actor>,
+  cancel: CancellationToken,
+  cleanup_guard: Option<OpLockGuard>,
+) -> (bool, Option<String>) {
+  let writer =
+    Arc::new(Mutex::new(Some(crate::run_logs::StepLogWriter::open(
+      &state.data_dir,
+      &run_id,
+      index,
+    ))));
+  let progress: ProgressFn = {
+    let run = run.clone();
+    let writer = writer.clone();
+    Arc::new(move |line: String| {
+      if let Some(writer) = lock(&writer).as_mut() {
+        append_step_log(&mut lock(&run).steps[index], writer, &line);
+      }
+    })
+  };
+  tracing::info!("[{run_id}] {}", step.title);
+  let started = std::time::Instant::now();
+  let op = service_op(&step.step);
+  if let Some((service, action)) = op {
+    record_op(
+      &state,
+      service,
+      action,
+      &run_id,
+      OpStatus::Running,
+      None,
+    )
+    .await;
+  }
+  let result = match &step.step {
+    Step::CleanupData {
+      service,
+      server,
+      instance_id,
+    } => match crate::jobs::auto_cleanup_enabled(&state).await {
+      Ok(true) => {
+        crate::jobs::cleanup_data(
+          &state,
+          (service, server, instance_id.as_deref()),
+          progress,
+          &cancel,
+          cleanup_guard.expect("清理任务必须先持有 apply 锁"),
+        )
+        .await
+      }
+      Ok(false) => {
+        progress("自动清理已暂停".into());
+        Ok(())
+      }
+      Err(e) => Err(e),
+    },
+    Step::CleanupArchive { server, entry } => {
+      crate::data_cleanup::expire_archive(
+        &state,
+        server,
+        entry.clone(),
+        progress,
+        &cancel,
+      )
+      .await
+    }
+    _ => {
+      run_step_with_dns(
+        &state,
+        &run_id,
+        &step.step,
+        progress,
+        &cancel,
+        (verify, manual_gateway.as_deref()),
+      )
+      .await
+    }
+  };
+  let result = if matches!(
+    step.step,
+    Step::CleanupData { .. } | Step::CleanupArchive { .. }
+  ) {
+    let audit = crate::data_cleanup::audit_auto_cleanup(
+      &state,
+      &run_id,
+      &step.title,
+      result.is_ok(),
+    )
+    .await;
+    result.and(audit)
+  } else {
+    result
+  };
+  let result = match result {
+    Ok(()) => crate::pending::finish_step(&state, &step.step).await,
+    Err(e) => Err(e),
+  };
+  let finished_log = lock(&writer).take();
+  if let Some(writer) = finished_log {
+    let _ =
+      tokio::task::spawn_blocking(move || writer.finish()).await;
+  }
+  crate::security_receipt::completed_step(
+    &state,
+    actor.as_ref(),
+    &step.step,
+    &result,
+  )
+  .await;
+  if result.is_ok() {
+    match &step.step {
+      Step::ServiceUp { service, .. }
+      | Step::Rebuild { service, .. } => {
+        crate::heal::clear(&state, service).await
+      }
+      Step::ServiceRestart { service, .. }
+        if !step
+          .title
+          .starts_with(crate::heal::AUTO_RESTART_TITLE) =>
+      {
+        crate::heal::clear(&state, service).await;
+      }
+      Step::GatewaySync { gateway, .. } => {
+        crate::heal::clear_gateway(&state, gateway).await;
+      }
+      Step::LinkUp {
+        server, project, ..
+      } => {
+        crate::heal::clear_infra(&state, server, project).await;
+      }
+      Step::TailscaleUp { server } => {
+        crate::heal::clear_infra(
+          &state,
+          server,
+          crate::tailscale::PROJECT,
+        )
+        .await;
+      }
+      _ => {}
+    }
+  }
+  let mut deployed_service = None;
+  if let Some((service, action)) = op {
+    let (status, error) = match &result {
+      Ok(()) => (OpStatus::Succeeded, None),
+      Err(e) => (
+        OpStatus::Failed,
+        Some(crate::log_redact::redact_text(&e.message)),
+      ),
+    };
+    if result.is_ok()
+      && matches!(
+        step.step,
+        Step::ServiceUp { .. } | Step::Rebuild { .. }
+      )
+    {
+      deployed_service = Some(service.to_string());
+      if matches!(step.step, Step::ServiceUp { .. })
+        && let Ok(snap) = snapshot::load(&state.db).await
+        && let Some(server) =
+          snapshot::service_runtime_server(&snap, service)
+      {
+        crate::service_monitor::sync_watches(&state, Some(server))
+          .await;
+      }
+    }
+    record_op(&state, service, action, &run_id, status, error).await;
+  }
+  crate::metrics::step_done(
+    &state,
+    &step.step,
+    started.elapsed(),
+    result.is_ok(),
+  )
+  .await;
+  let step_failed = {
+    let mut r = lock(&run);
+    let s = &mut r.steps[index];
+    s.finished_at = Some(Utc::now());
+    match result {
+      Ok(()) => {
+        s.status = StepStatus::Done;
+        false
+      }
+      Err(e) => {
+        let e = crate::log_redact::redact_error(e);
+        tracing::warn!("[{run_id}] {} 失败：{e}", step.title);
+        s.status = StepStatus::Failed;
+        s.error = Some(e);
+        true
+      }
+    }
+  };
+  let snapshot_run = lock(&run).clone();
+  let _ =
+    persist(&state, &snapshot_run, scope_services.as_deref()).await;
+  crate::views::refresh_live_soon(state);
+  (step_failed, deployed_service)
+}
+
 async fn execute(
   state: Arc<AppState>,
   run: Arc<Mutex<Run>>,
@@ -1595,216 +1885,93 @@ async fn execute(
   let scope_services = lock(&state.runs.active)
     .get(&run_id)
     .and_then(|a| a.scope_services.clone());
-  let scope_services = scope_services.as_deref();
+  let world = state
+    .db
+    .call(|c| crate::world::World::from_rows(db::all_resources(c)?))
+    .await
+    .unwrap_or_default();
+  let batches = parallel::plan_batches(&steps, &world);
   // 部署过服务就重新查一次版本，免得页面还按旧镜像提示升级。
   let mut deployed = std::collections::BTreeSet::new();
-  for (i, step) in steps.iter().enumerate() {
-    let index = offset + i;
+  for batch in batches {
     if (failed && !independent) || cancel.is_cancelled() {
       let mut r = lock(&run);
-      r.steps[index].status = StepStatus::Skipped;
+      for i in batch {
+        r.steps[offset + i].status = StepStatus::Skipped;
+      }
       continue;
     }
+    let started_at = Utc::now();
     {
       let mut r = lock(&run);
-      r.steps[index].status = StepStatus::Running;
-      r.steps[index].started_at = Some(Utc::now());
+      for &i in &batch {
+        r.steps[offset + i].status = StepStatus::Running;
+        r.steps[offset + i].started_at = Some(started_at);
+      }
     }
     let snapshot_run = lock(&run).clone();
-    let _ = persist(&state, &snapshot_run, scope_services).await;
-    let writer = Arc::new(Mutex::new(Some(
-      crate::run_logs::StepLogWriter::open(
-        &state.data_dir,
-        &run_id,
-        index,
-      ),
-    )));
-    let progress: ProgressFn = {
-      let run = run.clone();
-      let writer = writer.clone();
-      Arc::new(move |line: String| {
-        if let Some(writer) = lock(&writer).as_mut() {
-          append_step_log(
-            &mut lock(&run).steps[index],
-            writer,
-            &line,
-          );
-        }
-      })
-    };
-    tracing::info!("[{run_id}] {}", step.title);
-    let started = std::time::Instant::now();
-    let op = service_op(&step.step);
-    if let Some((service, action)) = op {
-      record_op(
-        &state,
-        service,
-        action,
-        &run_id,
-        OpStatus::Running,
-        None,
+    let _ =
+      persist(&state, &snapshot_run, scope_services.as_deref()).await;
+    if batch.len() == 1 {
+      let i = batch[0];
+      let cleanup_guard =
+        matches!(steps[i].step, Step::CleanupData { .. })
+          .then(|| guard.take())
+          .flatten();
+      let (step_failed, svc) = execute_step_body(
+        state.clone(),
+        run.clone(),
+        run_id.clone(),
+        steps[i].clone(),
+        offset + i,
+        scope_services.clone(),
+        verify,
+        manual_gateway.clone(),
+        actor.clone(),
+        cancel.clone(),
+        cleanup_guard,
       )
       .await;
-    }
-    let result = match &step.step {
-      Step::CleanupData {
-        service,
-        server,
-        instance_id,
-      } => match crate::jobs::auto_cleanup_enabled(&state).await {
-        Ok(true) => {
-          crate::jobs::cleanup_data(
-            &state,
-            (service, server, instance_id.as_deref()),
-            progress,
-            &cancel,
-            guard.take().expect("清理任务必须先持有 apply 锁"),
-          )
-          .await
-        }
-        Ok(false) => {
-          progress("自动清理已暂停".into());
-          Ok(())
-        }
-        Err(e) => Err(e),
-      },
-      Step::CleanupArchive { server, entry } => {
-        crate::data_cleanup::expire_archive(
-          &state,
-          server,
-          entry.clone(),
-          progress,
-          &cancel,
-        )
-        .await
+      if step_failed {
+        failed = true;
       }
-      _ => {
-        run_step_with_dns(
-          &state,
-          &run_id,
-          &step.step,
-          progress,
-          &cancel,
-          (verify, manual_gateway.as_deref()),
-        )
-        .await
+      if let Some(svc) = svc {
+        deployed.insert(svc);
       }
-    };
-    let result = if matches!(
-      step.step,
-      Step::CleanupData { .. } | Step::CleanupArchive { .. }
-    ) {
-      let audit = crate::data_cleanup::audit_auto_cleanup(
-        &state,
-        &run_id,
-        &step.title,
-        result.is_ok(),
-      )
-      .await;
-      result.and(audit)
     } else {
-      result
-    };
-    let result = match result {
-      Ok(()) => crate::pending::finish_step(&state, &step.step).await,
-      Err(e) => Err(e),
-    };
-    let finished_log = lock(&writer).take();
-    if let Some(writer) = finished_log {
-      let _ =
-        tokio::task::spawn_blocking(move || writer.finish()).await;
-    }
-    crate::security_receipt::completed_step(
-      &state,
-      actor.as_ref(),
-      &step.step,
-      &result,
-    )
-    .await;
-    if result.is_ok() {
-      match &step.step {
-        Step::ServiceUp { service, .. }
-        | Step::Rebuild { service, .. } => {
-          crate::heal::clear(&state, service).await
-        }
-        Step::ServiceRestart { service, .. }
-          if !step
-            .title
-            .starts_with(crate::heal::AUTO_RESTART_TITLE) =>
-        {
-          crate::heal::clear(&state, service).await;
-        }
-        Step::GatewaySync { gateway, .. } => {
-          crate::heal::clear_gateway(&state, gateway).await;
-        }
-        Step::LinkUp {
-          server, project, ..
-        } => {
-          crate::heal::clear_infra(&state, server, project).await;
-        }
-        Step::TailscaleUp { server } => {
-          crate::heal::clear_infra(
-            &state,
-            server,
-            crate::tailscale::PROJECT,
-          )
-          .await;
-        }
-        _ => {}
+      let mut set = tokio::task::JoinSet::new();
+      for i in batch {
+        set.spawn(execute_step_body(
+          state.clone(),
+          run.clone(),
+          run_id.clone(),
+          steps[i].clone(),
+          offset + i,
+          scope_services.clone(),
+          verify,
+          manual_gateway.clone(),
+          actor.clone(),
+          cancel.clone(),
+          None,
+        ));
       }
-    }
-    if let Some((service, action)) = op {
-      let (status, error) = match &result {
-        Ok(()) => (OpStatus::Succeeded, None),
-        Err(e) => (
-          OpStatus::Failed,
-          Some(crate::log_redact::redact_text(&e.message)),
-        ),
-      };
-      if result.is_ok()
-        && matches!(
-          step.step,
-          Step::ServiceUp { .. } | Step::Rebuild { .. }
-        )
-      {
-        deployed.insert(service.to_string());
-        if matches!(step.step, Step::ServiceUp { .. })
-          && let Ok(snap) = snapshot::load(&state.db).await
-          && let Some(server) =
-            snapshot::service_runtime_server(&snap, service)
-        {
-          crate::service_monitor::sync_watches(&state, Some(server))
-            .await;
-        }
-      }
-      record_op(&state, service, action, &run_id, status, error)
-        .await;
-    }
-    crate::metrics::step_done(
-      &state,
-      &step.step,
-      started.elapsed(),
-      result.is_ok(),
-    )
-    .await;
-    {
-      let mut r = lock(&run);
-      let s = &mut r.steps[index];
-      s.finished_at = Some(Utc::now());
-      match result {
-        Ok(()) => s.status = StepStatus::Done,
-        Err(e) => {
-          let e = crate::log_redact::redact_error(e);
-          tracing::warn!("[{run_id}] {} 失败：{e}", step.title);
-          s.status = StepStatus::Failed;
-          s.error = Some(e);
-          failed = true;
+      while let Some(res) = set.join_next().await {
+        match res {
+          Ok((step_failed, svc)) => {
+            if step_failed {
+              failed = true;
+            }
+            if let Some(svc) = svc {
+              deployed.insert(svc);
+            }
+          }
+          Err(err) => {
+            tracing::error!("[{run_id}] 并发步骤任务异常：{err}");
+            failed = true;
+          }
         }
       }
     }
-    let snapshot_run = lock(&run).clone();
-    let _ = persist(&state, &snapshot_run, scope_services).await;
-    crate::views::refresh_live_soon(state.clone());
   }
   if failed || cancel.is_cancelled() {
     recover_skipped_migrations(&state, &run, &steps, offset).await;
@@ -1824,19 +1991,29 @@ async fn execute(
   if let Some(guard) = &guard {
     guard.finish_silence(final_run.status == RunStatus::Succeeded);
   }
-  if let Err(e) = persist(&state, &final_run, scope_services).await {
+  if let Err(e) =
+    persist(&state, &final_run, scope_services.as_deref()).await
+  {
     tracing::error!("保存执行记录 {run_id} 失败：{e}");
   }
   let event_services: Vec<String> = steps
     .iter()
     .flat_map(|s| run_scope::step_services(&s.step))
-    .chain(scope_services.into_iter().flatten().cloned())
+    .chain(scope_services.into_iter().flatten())
     .collect::<BTreeSet<_>>()
     .into_iter()
     .collect();
   emit_deploy_event(&state, &final_run, event_services).await;
   lock(&state.runs.active).remove(&run_id);
   tracing::info!("[{run_id}] 结束：{:?}", final_run.status);
+  if !independent {
+    drop(guard.take());
+  }
+  crate::armed_apply::on_run_finished(
+    state.clone(),
+    run_id.clone(),
+    final_run.status,
+  );
   crate::dns_check::after_apply(
     state.clone(),
     &steps,
@@ -4932,6 +5109,8 @@ mod tests {
         confirm: vec![],
         verify_before_dns: None,
         skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
       },
       &BTreeSet::from([Perm::Admin]),
       None,
@@ -4998,6 +5177,8 @@ mod tests {
         confirm: vec![],
         verify_before_dns: None,
         skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
       },
       &BTreeSet::from([Perm::Admin]),
       None,
@@ -5085,6 +5266,8 @@ mod tests {
         confirm: vec!["service/blog".into()],
         verify_before_dns: None,
         skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
       },
       &BTreeSet::from([Perm::Admin, Perm::Confirm]),
       None,
@@ -6224,4 +6407,116 @@ async fn purge_delete_rejects_old_agent_without_shared_volumes() {
   .unwrap_err();
   assert_eq!(e.code, ErrorCode::Conflict);
   assert_eq!(e.suggest, ["wharf upgrade"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execute_runs_independent_cross_server_steps_concurrently() {
+  use std::sync::Condvar;
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      for srv in ["s1", "s2"] {
+        db::apply_write(
+          c,
+          &Write::Upsert {
+            kind: crate::world::KIND_SERVER.into(),
+            name: srv.into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+  for srv in ["s1", "s2"] {
+    let gate = gate.clone();
+    state.hub.mock_agent(srv, false, move |op| match op {
+      AgentOp::EnsureDirs { .. } => {
+        let (lock_count, cvar) = &*gate;
+        let mut count = lock_count.lock().unwrap();
+        *count += 1;
+        cvar.notify_all();
+        let (_guard, wait) = cvar
+          .wait_timeout_while(count, Duration::from_secs(3), |c| {
+            *c < 2
+          })
+          .unwrap();
+        assert!(
+          !wait.timed_out(),
+          "不同服务器的独立步骤必须并发执行"
+        );
+        Ok(serde_json::json!({}))
+      }
+      _ => Ok(serde_json::json!({})),
+    });
+  }
+  let steps = vec![
+    StepPlan {
+      items: vec![1],
+      title: "在 s1 建目录".into(),
+      step: Step::EnsureDirs {
+        server: "s1".into(),
+        dirs: vec!["/srv/a".into()],
+        after_sync: false,
+      },
+    },
+    StepPlan {
+      items: vec![2],
+      title: "在 s2 建目录".into(),
+      step: Step::EnsureDirs {
+        server: "s2".into(),
+        dirs: vec!["/srv/b".into()],
+        after_sync: false,
+      },
+    },
+  ];
+  let run_id = "r_parallel_test".to_string();
+  let run = Run {
+    run_id: run_id.clone(),
+    actor: Some("测试".into()),
+    retry_of: None,
+    plan_id: "p_parallel".into(),
+    status: RunStatus::Running,
+    started_at: Utc::now(),
+    finished_at: None,
+    steps: steps.iter().map(pending_run_step).collect(),
+  };
+  let body = serde_json::to_string(&run).unwrap();
+  let rid = run_id.clone();
+  state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO runs (id, plan_id, status, body, started_at, actor) VALUES (?1, 'p_parallel', 'running', ?2, ?3, '测试')",
+        params![rid, body, now_ms()],
+      )
+      .map_err(sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let guard = state
+    .locks
+    .acquire(LockSpec::apply([]), "并发测试")
+    .unwrap();
+  let shared = Arc::new(Mutex::new(run));
+  let cancel = CancellationToken::new();
+  execute(
+    state.clone(),
+    shared.clone(),
+    steps,
+    (0, false, None, None),
+    None,
+    cancel,
+    guard,
+  )
+  .await;
+  let final_run = lock(&shared).clone();
+  assert_eq!(final_run.status, RunStatus::Succeeded);
+  assert_eq!(final_run.steps[0].status, StepStatus::Done);
+  assert_eq!(final_run.steps[1].status, StepStatus::Done);
 }

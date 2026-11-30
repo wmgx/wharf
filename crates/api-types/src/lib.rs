@@ -17,6 +17,7 @@ pub mod compose;
 pub mod data_sync;
 pub mod egress;
 pub mod error;
+pub mod exec_guard;
 pub mod external;
 pub mod gateway_http;
 pub mod host_ops;

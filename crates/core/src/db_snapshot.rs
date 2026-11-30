@@ -255,6 +255,47 @@ fn latest_upgrade(entries: &[DbSnapshotInfo]) -> Option<&str> {
     .map(|e| e.id.as_str())
 }
 
+pub(crate) fn latest_upgrade_id(
+  data_dir: &Path,
+) -> Result<Option<String>, ApiError> {
+  let dir = data_dir.join("snapshots");
+  if !dir.is_dir() {
+    return Ok(None);
+  }
+  let list = entries(&dir)?;
+  Ok(latest_upgrade(&list).map(ToOwned::to_owned))
+}
+
+pub(crate) fn exists(
+  data_dir: &Path,
+  id: &str,
+) -> Result<bool, ApiError> {
+  validate_id(id)?;
+  let db = data_dir.join("snapshots").join(format!("{id}.db"));
+  Ok(metadata(&db, false)?.is_some())
+}
+
+pub(crate) fn check_space_readonly(
+  data_dir: &Path,
+) -> Result<(u64, u64), ApiError> {
+  let required = ["wharf.db", "wharf.db-wal"]
+    .into_iter()
+    .try_fold(0_u64, |sum, name| {
+      Ok::<_, ApiError>(sum.saturating_add(
+        metadata(&data_dir.join(name), false)?.map_or(0, |m| m.len()),
+      ))
+    })?
+    .saturating_mul(2)
+    .saturating_add(MIN_FREE_AFTER_BYTES);
+  let target = if data_dir.join("snapshots").is_dir() {
+    data_dir.join("snapshots")
+  } else {
+    data_dir.to_path_buf()
+  };
+  let free = free_bytes(&target)?;
+  Ok((free, required))
+}
+
 // 输入按创建时间倒序。
 fn plan_pruning(
   entries: &[DbSnapshotInfo],

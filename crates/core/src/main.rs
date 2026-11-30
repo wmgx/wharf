@@ -16,6 +16,7 @@ mod api;
 mod app_accounts;
 mod apply;
 mod apt;
+mod armed_apply;
 mod audit;
 mod auth;
 mod auto_update;
@@ -186,7 +187,9 @@ mod tokens;
 mod totp;
 mod traffic;
 mod tunnel;
+mod undo;
 mod updates;
+mod upgrade_guard;
 mod uploads;
 mod uptime;
 mod variables;
@@ -349,6 +352,7 @@ async fn main() -> anyhow::Result<()> {
     downloads: Default::default(),
     edge_syncing: Default::default(),
     cleanup_cache: Default::default(),
+    armed: Default::default(),
     safe_mode: (cli.safe_mode || frozen).into(),
     resumed_at: Default::default(),
   });
@@ -385,6 +389,7 @@ async fn main() -> anyhow::Result<()> {
     apply::recover(&state).await?;
     shell::recover(&state).await?;
     tasks::recover(&state).await?;
+    armed_apply::spawn_recovery(state.clone());
   }
   core_move::spawn_expiry(state.clone());
   jobs::spawn(state.clone());

@@ -258,6 +258,8 @@ pub enum AgentMsg {
     /// 支持无侵入排障操作（出口代理日志、容器运行态检查、生效环境变量脱敏与临时排障容器）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     troubleshoot_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exec_guard_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -1310,6 +1312,15 @@ pub struct UpgradeJob {
   /// 拉镜像总时长上限秒数；不填时沿用 `pull.attempt_timeout_secs`。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pull_max_timeout_secs: Option<u64>,
+  /// 升级完成后保留旧镜像并打回滚标签，供控制面自身回滚使用。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub keep_old_image: bool,
+  /// 直接回滚到指定的本地或远端镜像引用，优先使用本地缓存镜像。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rollback_image: Option<String>,
+  /// 停掉旧控制面后、启动回滚容器前要恢复的本机热快照 ID。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub restore_snapshot: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1317,6 +1328,8 @@ pub struct UpgradePreparation {
   pub image: String,
   /// 当前容器已经使用该镜像时为空。
   pub image_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub current_image_id: Option<String>,
 }
 
 /// 从 `/proc/self/mountinfo` 认出当前所在的容器 id：

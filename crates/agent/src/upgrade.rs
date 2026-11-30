@@ -37,6 +37,7 @@ const ROLLBACK_MAX_WAIT: Duration = Duration::from_secs(90);
 const CRASH_LOOP_RESTARTS: u64 = 3;
 /// 接班容器的名字，同一时间只有一个。
 const HELPER: &str = "wharf-agent-upgrade";
+pub const CORE_ROLLBACK_TAG: &str = "wharf-core-rollback:prev";
 /// agent 连上控制面时打的日志，见 conn.rs。
 pub const CONNECTED: &str = "已连接控制面";
 const SOCK: &str = "/var/run/docker.sock";
@@ -191,6 +192,29 @@ async fn resolve_image(
   current: &str,
   ctx: &Ctx,
 ) -> Result<(String, String), ApiError> {
+  if let Some(rollback) = &job.rollback_image {
+    let target = rollback.trim();
+    if target.is_empty() || target.starts_with('-') {
+      return Err(ApiError::invalid("回滚镜像引用不合法"));
+    }
+    if let Ok(info) = inspect(docker, target, ctx).await
+      && let Some(id) = str_at(&info, &["Id"])
+    {
+      return Ok((target.to_string(), id.to_string()));
+    }
+    if job.tag.is_some() {
+      docker.pull(target, &job.pull, ctx, &mut Vec::new()).await?;
+      let new_id =
+        str_at(&inspect(docker, target, ctx).await?, &["Id"])
+          .ok_or_else(|| ApiError::internal("读不到目标镜像 ID"))?
+          .to_string();
+      return Ok((target.to_string(), new_id));
+    }
+    return Err(
+      ApiError::not_found(format!("本机未找到可回滚镜像 {target}"))
+        .with_hint("请使用 --to <镜像标签> 指定远端旧版本标签回滚"),
+    );
+  }
   let pulled = match &job.tag {
     Some(tag) => format!("{}:{tag}", repository(current)),
     None => current.to_string(),
@@ -226,12 +250,14 @@ pub async fn prepare(
   let (_, me) = target(docker, job, ctx).await?;
   let current = str_at(&me, &["Config", "Image"])
     .ok_or_else(|| ApiError::internal("读不到容器的镜像名"))?;
+  let current_image_id = str_at(&me, &["Image"]).map(str::to_string);
   let (image, new_id) =
     resolve_image(docker, job, current, ctx).await?;
   Ok(UpgradePreparation {
     image,
-    image_id: (str_at(&me, &["Image"]) != Some(new_id.as_str()))
+    image_id: (current_image_id.as_deref() != Some(new_id.as_str()))
       .then_some(new_id),
+    current_image_id,
   })
 }
 
@@ -250,6 +276,15 @@ pub(crate) async fn start_with_agent(
   ctx: &Ctx,
   agent_container: fn() -> Result<String, ApiError>,
 ) -> Result<UpgradeResult, ApiError> {
+  if let Some(snap) = &job.restore_snapshot
+    && (snap.is_empty()
+      || snap.len() > 80
+      || !snap
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+  {
+    return Err(ApiError::invalid("热快照 ID 格式不对"));
+  }
   let (id, me) = target(docker, job, ctx).await?;
   let current = str_at(&me, &["Config", "Image"])
     .ok_or_else(|| ApiError::internal("读不到容器的镜像名"))?;
@@ -265,7 +300,7 @@ pub(crate) async fn start_with_agent(
         .with_hint("重新运行 wharf upgrade"),
     );
   }
-  if new_id == old_id {
+  if new_id == old_id && job.restore_snapshot.is_none() {
     ctx.say(format!("已经是 {pulled}，不用升级"));
     return Ok(UpgradeResult {
       image: pulled,
@@ -300,6 +335,15 @@ pub(crate) async fn start_with_agent(
       ));
     }
     Err(e) => return Err(e),
+  }
+  // 升级控制面时给旧镜像打固定回滚标签，供自身回滚使用。
+  if job.keep_old_image && job.container.is_some() {
+    let _ = docker
+      .cmd()
+      .args(["tag", old_id, CORE_ROLLBACK_TAG])
+      .timeout(QUICK)
+      .run(ctx)
+      .await;
   }
   // 新镜像打上旧容器用的名字，新容器的配置和旧的完全一样。
   let retagged = pulled != current && !current.contains('@');
@@ -351,6 +395,12 @@ pub(crate) async fn start_with_agent(
     if let Some(secs) = job.total_timeout_secs {
       create =
         create.args(["--total-timeout-secs", &secs.to_string()]);
+    }
+    if job.keep_old_image {
+      create = create.args(["--keep-old"]);
+    }
+    if let Some(snap) = &job.restore_snapshot {
+      create = create.args(["--restore-snapshot", snap]);
     }
     let created = create.timeout(OP_TIMEOUT).run(ctx).await;
     let create_ok = match created {
@@ -1080,6 +1130,8 @@ pub(crate) struct ReplaceConfig {
   pub rollback_retry: Duration,
   pub rollback_max_wait: Duration,
   pub health_url: Option<String>,
+  pub keep_old: bool,
+  pub restore_snapshot: Option<String>,
 }
 
 impl ReplaceConfig {
@@ -1095,6 +1147,8 @@ impl ReplaceConfig {
       rollback_retry: ROLLBACK_RETRY,
       rollback_max_wait: ROLLBACK_MAX_WAIT,
       health_url,
+      keep_old: false,
+      restore_snapshot: None,
     }
   }
 }
@@ -1496,27 +1550,80 @@ async fn rollback(
   Ok(())
 }
 
-/// 第二段，在独立接班容器里执行：分步 create -> start -> 健康/就绪检查，失败时自动回滚。
-pub async fn replace(
-  docker: &Docker,
-  container: &str,
+fn snapshot_restore_args(
+  old: &Value,
   image: &str,
-  old_image: &str,
-  ready: &str,
-  health_url: Option<String>,
-  total_timeout_secs: u64,
-) -> anyhow::Result<()> {
-  replace_with(
-    docker,
-    container,
-    image,
-    old_image,
-    ready,
-    ReplaceConfig::production(health_url, total_timeout_secs),
-  )
-  .await
+  snap_id: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+  let mut args = vec![
+    "run".into(),
+    "--rm".into(),
+    "--label".into(),
+    "wharf.temp=1".into(),
+  ];
+  let mut env = Vec::new();
+  for entry in strs_at(old, &["Config", "Env"]) {
+    if let Some((key, value)) = entry.split_once('=')
+      && key == "WHARF_DATA_DIR"
+    {
+      args.push("-e".into());
+      args.push(key.into());
+      env.push((key.to_string(), value.to_string()));
+    }
+  }
+  if let Some(user) =
+    str_at(old, &["Config", "User"]).filter(|u| !u.is_empty())
+  {
+    args.push("-u".into());
+    args.push(user.into());
+  }
+  for bind in strs_at(old, &["HostConfig", "Binds"]) {
+    args.push("-v".into());
+    args.push(bind);
+  }
+  args.extend([
+    image.into(),
+    "snapshot".into(),
+    "restore".into(),
+    snap_id.into(),
+    "--yes".into(),
+  ]);
+  (args, env)
 }
 
+async fn restore_core_snapshot(
+  docker: &Docker,
+  ctx: &Ctx,
+  old: &Value,
+  image: &str,
+  snap_id: &str,
+) -> bool {
+  let (args, env) = snapshot_restore_args(old, image, snap_id);
+  let cmd = env.iter().fold(
+    docker.cmd().args(args.iter().map(String::as_str)),
+    |cmd, (k, v)| cmd.env(k, v),
+  );
+  match cmd.timeout(Duration::from_secs(90)).run(ctx).await {
+    Ok(out) if out.success => {
+      tracing::info!("已恢复控制面热快照 {snap_id}");
+      true
+    }
+    Ok(out) => {
+      tracing::error!(
+        "恢复控制面热快照 {snap_id} 失败：{}{}",
+        out.stdout,
+        out.stderr
+      );
+      false
+    }
+    Err(err) => {
+      tracing::error!("恢复控制面热快照 {snap_id} 出错：{err}");
+      false
+    }
+  }
+}
+
+/// 第二段，在独立接班容器里执行：分步 create -> start -> 健康/就绪检查，失败时自动回滚。
 pub(crate) async fn replace_with(
   docker: &Docker,
   container: &str,
@@ -1613,6 +1720,26 @@ pub(crate) async fn replace_with(
     anyhow::bail!("升级失败，已恢复旧容器：{reason}");
   }
 
+  if let Some(snap_id) = &cfg.restore_snapshot
+    && (!stopped
+      || !restore_core_snapshot(
+        docker, &ctx, &old, old_image, snap_id,
+      )
+      .await)
+  {
+    let reason = format!("恢复数据库热快照 {snap_id} 失败");
+    let target = RollbackTarget {
+      name: &name,
+      backup: &backup,
+      old_id: &old_container_id,
+      new_id: None,
+      image,
+      old_image,
+    };
+    rollback(docker, &ctx, &target, &cfg, &reason).await?;
+    anyhow::bail!("升级失败，已恢复旧容器：{reason}");
+  }
+
   let spec = NewContainerSpec {
     name: &name,
     old_id: &old_container_id,
@@ -1636,9 +1763,15 @@ pub(crate) async fn replace_with(
       )
       .await;
       // 旧镜像没有别的容器在用时删掉；在用就删不掉，不影响。
-      let _ =
-        docker_ok(docker, &ctx, &["rmi", old_image], cfg.op_timeout)
-          .await;
+      if !cfg.keep_old {
+        let _ = docker_ok(
+          docker,
+          &ctx,
+          &["rmi", old_image],
+          cfg.op_timeout,
+        )
+        .await;
+      }
       tracing::info!("升级完成：{name} 已换成 {image}");
       // 成功就不留接班容器（自己删自己，放在最后）；失败才留着日志给人看。
       let _ =
