@@ -5070,9 +5070,10 @@ mod tests {
       .await
       .unwrap();
 
-    remove_server(State(state.clone()), admin(), Path("s2".into()))
-      .await
-      .unwrap();
+    let _ =
+      remove_server(State(state.clone()), admin(), Path("s2".into()))
+        .await
+        .unwrap();
     let (cleanups_left, reach_left): (i64, i64) = state
       .db
       .call(|c| {
@@ -5170,9 +5171,13 @@ mod tests {
       })
       .await
       .unwrap();
-    remove_account(State(state.clone()), admin(), Path("cf".into()))
-      .await
-      .unwrap();
+    let _ = remove_account(
+      State(state.clone()),
+      admin(),
+      Path("cf".into()),
+    )
+    .await
+    .unwrap();
     let cache_left: i64 = state
       .db
       .call(|c| {

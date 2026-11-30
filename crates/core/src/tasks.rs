@@ -3788,7 +3788,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     })),
     _ => panic!("意外的 agent 请求"),
   });
-  remove(
+  let _ = remove(
     State(state.clone()),
     admin(),
     Path("job".into()),

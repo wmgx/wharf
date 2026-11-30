@@ -75,12 +75,13 @@ pub async fn remove(
         .timeout(QUICK)
         .run(ctx)
         .await?;
-      if !r.success {
-        if is_missing_container(&r.stderr) {
-          continue;
-        }
-        r.check("docker inspect")?;
-      }
+      let r = if r.success {
+        r
+      } else if is_missing_container(&r.stderr) {
+        continue;
+      } else {
+        r.check("docker inspect")?
+      };
       for v in named_volumes(&r.stdout) {
         if !vols.contains(&v) {
           vols.push(v);
