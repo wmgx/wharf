@@ -215,6 +215,10 @@ impl CoreMove {
     })
   }
 
+  pub(crate) fn listen(&self) -> Option<SocketAddr> {
+    self.listen
+  }
+
   pub(crate) async fn load_fence_on_boot(
     db: &db::Db,
     locks: &crate::locks::OpLocks,

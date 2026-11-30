@@ -7,8 +7,8 @@ if [[ ${1:-} == --inner ]]; then
   mode=inner
   shift
 fi
-scenario=${1:?direct、core-http、rollback、watchdog、force-fence、source-defaults 或 password}
-case "$scenario" in direct|core-http|rollback|watchdog|force-fence|source-defaults|password) ;; *) exit 2 ;; esac
+scenario=${1:?direct、core-http、rollback、watchdog、force-fence、source-defaults、password 或 upgrade-rollback}
+case "$scenario" in direct|core-http|rollback|watchdog|force-fence|source-defaults|password|upgrade-rollback) ;; *) exit 2 ;; esac
 umask 077
 if [[ $mode == outer ]]; then
   fixture=$(mktemp -d)
@@ -216,6 +216,63 @@ for host in "$s1" "$s2"; do
   unset WHARF_JOIN_TOKEN
   wait_for 45 online "$name"
 done
+
+if [[ $scenario == upgrade-rollback ]]; then
+  begin=$SECONDS
+  wait_for 30 core_on s1
+  reported() {
+    wharf server show "${1:?}" --json 2>/dev/null |
+      jq -e '(.report.build // "") != ""' >/dev/null
+  }
+  wait_for 60 reported s1 || fail "s1 agent 未完成首次构建号上报"
+  old_id=$(inner "$s1" inspect -f '{{.Id}}' wharf-core)
+  old_image=$(inner "$s1" inspect -f '{{.Image}}' wharf-core)
+  # 构造一个 create 成功但 start 必败的新控制面镜像推到原 tag，验证自动回滚并写操作记录/告警。
+  printf 'FROM %s\nENTRYPOINT ["/nonexistent-wharf-core-binary"]\n' "$source_image" |
+    inner "$s1" build -q -t "$source_image" - >/dev/null
+  inner "$s1" push -q "$source_image" >/dev/null
+  code=$(http --max-time 60 -o "$fixture/upgrade.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer $WHARF_TOKEN" \
+    -H 'Content-Type: application/json' -d '{"skip_snapshot":true}' \
+    "$source_url/api/upgrade")
+  if [[ $code != 200 ]] || ! jq -e '.started == true' "$fixture/upgrade.json" >/dev/null; then
+    cat "$fixture/upgrade.json" >&2 || true
+    fail "控制面升级未启动接班容器（HTTP $code）"
+  fi
+  helper_exited() {
+    [[ $(inner "$s1" inspect -f '{{.State.Status}}' wharf-agent-upgrade 2>/dev/null || true) == exited ]]
+  }
+  wait_for 120 helper_exited || fail "接班容器未在超时内完成回滚退出"
+  [[ $(inner "$s1" inspect -f '{{.State.ExitCode}}' wharf-agent-upgrade) != 0 ]] ||
+    fail "新镜像 start 失败时接班容器意外返回 0"
+  inner "$s1" logs wharf-agent-upgrade 2>&1 | grep -q '恢复旧容器' || {
+    inner "$s1" logs wharf-agent-upgrade 2>&1 | redact_diagnostics || true
+    fail "接班容器日志未记录恢复旧容器"
+  }
+  wait_for 60 http -f "$source_url/healthz" >/dev/null 2>&1 ||
+    fail "回滚后控制面健康检查未恢复"
+  [[ $(inner "$s1" inspect -f '{{.Id}}' wharf-core) == "$old_id" ]] ||
+    fail "回滚后 wharf-core 不是原旧容器"
+  [[ $(inner "$s1" inspect -f '{{.Image}}' wharf-core) == "$old_image" ]] ||
+    fail "回滚后 wharf-core 镜像与旧版本不一致"
+  [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-core) == true ]] ||
+    fail "回滚后 wharf-core 未处于运行状态"
+  ! inner "$s1" inspect wharf-core-old >/dev/null 2>&1 ||
+    fail "回滚后仍残留 wharf-core-old"
+  wait_for 45 online s1 || fail "回滚后 s1 agent 未重连"
+  rollback_audited() {
+    http -f -H "Authorization: Bearer $WHARF_TOKEN" "$source_url/api/audit" 2>/dev/null |
+      jq -e 'any(.[]; .method == "upgrade_rollback" and (.detail // "" | contains("已自动回滚")))' >/dev/null
+  }
+  wait_for 45 rollback_audited || fail "控制面重启后未将升级回滚写入操作记录"
+  rollback_alerted() {
+    http -f -H "Authorization: Bearer $WHARF_TOKEN" "$source_url/api/alerts" 2>/dev/null |
+      jq -e 'any(.history[]?; .source == "core_upgrade_rollback")' >/dev/null
+  }
+  wait_for 15 rollback_alerted || fail "控制面重启后未将升级回滚写入告警历史"
+  passed "E9 / upgrade-rollback" "$begin"
+  exit 0
+fi
 
 # 服务器宿主机设置走管理员页面的 plan/apply 授权。
 inner "$s1" exec wharf-core cat "$core_data/setup.code" > "$fixture/setup"

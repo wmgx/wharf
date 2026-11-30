@@ -205,7 +205,7 @@ pub async fn ssh_logins(
       "-c",
       SSH_SCRIPT,
     ])
-    .timeout(Duration::from_secs(30));
+    .timeout(Duration::from_secs(60));
   let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("读取 SSH 登录")?;
@@ -602,13 +602,15 @@ mod disk_tests {
 case "$1" in
   system) echo '' ;;
   info) echo '/var/lib/docker' ;;
-  run)
+  create) echo 'cid-host-info' ;;
+  start)
     echo run >> runs
     sleep 0.1
     echo 'os Debian 12'
     echo 'journal 1024'
     echo 'var_log 2048'
     ;;
+  rm) exit 0 ;;
   *) exit 0 ;;
 esac
 "#,

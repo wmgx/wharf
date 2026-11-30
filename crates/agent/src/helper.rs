@@ -25,6 +25,14 @@ pub(crate) const NAME_PREFIX: &str = "wharf-helper-";
 
 const RM_TIMEOUT: Duration = Duration::from_secs(30);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CREATE_TIMEOUT_MIN: Duration = Duration::from_secs(60);
+const CREATE_TIMEOUT_MAX: Duration = Duration::from_secs(120);
+const SHORT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const LATE_REMOVE_DELAYS: [Duration; 3] = [
+  Duration::from_secs(2),
+  Duration::from_secs(5),
+  Duration::from_secs(10),
+];
 const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 const STALE_MINUTES: i64 = 10;
 
@@ -48,11 +56,12 @@ pub(crate) fn name(kind: &str) -> String {
   format!("{NAME_PREFIX}{clean}-{seq}-{}", hex::encode(bytes))
 }
 
-/// 构造带统一名称和 `wharf.helper=1` 标签的 `docker run --rm` 命令。
+/// 构造带统一名称和 `wharf.helper=1` 标签的辅助容器创建命令。
+/// 配合 `run_and_cleanup` 按 `create -> start -a -> 等待退出 -> 保证删除` 执行，
+/// 避免 `docker run --rm` 在高负载超时只杀 CLI 而把容器留在 Created。
 pub(crate) fn run_cmd(docker: &Docker, name: &str) -> Cmd {
   docker.cmd().args([
-    "run",
-    "--rm",
+    "create",
     "--name",
     name,
     "--label",
@@ -77,28 +86,104 @@ pub(crate) fn create_cmd(docker: &Docker, name: &str) -> Cmd {
   ])
 }
 
-/// 执行辅助容器；超时、取消或非零退出（含 Created 启动失败）时强制删除容器。
+/// 统一按 `create -> start (-a [-i]) -> 等待退出 -> 保证强制删除` 执行辅助容器。
+/// 无论成功、失败、超时还是取消，都会保证删除容器；若超时/取消打断 CLI 时 dockerd
+/// 仍在后台提交 Created 容器，会补做延迟强制删除。
 pub(crate) async fn run_and_cleanup(
   docker: &Docker,
   name: &str,
   cmd: Cmd,
   ctx: &Ctx,
 ) -> Result<Output, ApiError> {
-  let result = cmd.run(ctx).await;
-  if !result.as_ref().is_ok_and(|out| out.success) {
-    force_remove(docker, name).await;
-  }
-  result
+  let run_timeout = cmd.timeout_duration();
+  let create_timeout = if run_timeout < SHORT_TEST_TIMEOUT {
+    run_timeout
+  } else {
+    run_timeout.clamp(CREATE_TIMEOUT_MIN, CREATE_TIMEOUT_MAX)
+  };
+  run_and_cleanup_with_timeouts(
+    docker,
+    name,
+    cmd,
+    create_timeout,
+    &LATE_REMOVE_DELAYS,
+    ctx,
+  )
+  .await
 }
 
-/// 强制删除单个辅助容器（使用独立上下文，不受原请求取消影响）。
-pub(crate) async fn force_remove(docker: &Docker, name: &str) {
-  let _ = docker
+pub(crate) async fn run_and_cleanup_with_timeouts(
+  docker: &Docker,
+  name: &str,
+  mut cmd: Cmd,
+  create_timeout: Duration,
+  late_delays: &[Duration],
+  ctx: &Ctx,
+) -> Result<Output, ApiError> {
+  let has_input = cmd.has_input();
+  let mut start_base = docker.cmd().args(["start", "-a"]);
+  if has_input {
+    start_base = start_base.arg("-i");
+  }
+  start_base = start_base.arg(name);
+  let start_cmd = cmd.take_start_cmd(start_base, create_timeout);
+
+  match cmd.run(ctx).await {
+    Ok(out) if out.success => {}
+    Ok(out) => {
+      ensure_removed(docker, name, false, late_delays).await;
+      return Ok(out);
+    }
+    Err(err) => {
+      ensure_removed(docker, name, true, late_delays).await;
+      return Err(err);
+    }
+  }
+
+  let started = start_cmd.run(ctx).await;
+  ensure_removed(docker, name, started.is_err(), late_delays).await;
+  started
+}
+
+async fn try_force_remove(docker: &Docker, name: &str) -> bool {
+  docker
     .cmd()
     .args(["rm", "-f", name])
     .timeout(RM_TIMEOUT)
     .run(&Ctx::detached())
-    .await;
+    .await
+    .is_ok_and(|out| out.success)
+}
+
+/// 强制删除单个辅助容器；当 `may_appear_late` 为真且首次 `rm -f` 未命中或失败
+/// （例如 CLI 超时退出但 dockerd 仍在提交 `ContainerCreate`）时，在后台按 `late_delays` 补删。
+pub(crate) async fn ensure_removed(
+  docker: &Docker,
+  name: &str,
+  may_appear_late: bool,
+  late_delays: &[Duration],
+) {
+  if try_force_remove(docker, name).await {
+    return;
+  }
+  if may_appear_late && !late_delays.is_empty() {
+    let docker = docker.clone();
+    let name = name.to_string();
+    let delays = late_delays.to_vec();
+    tokio::spawn(async move {
+      for delay in delays {
+        tokio::time::sleep(delay).await;
+        if try_force_remove(&docker, &name).await {
+          break;
+        }
+      }
+    });
+  }
+}
+
+/// 强制删除单个辅助容器（使用独立上下文，不受原请求取消影响）。
+pub(crate) async fn force_remove(docker: &Docker, name: &str) {
+  ensure_removed(docker, name, true, &LATE_REMOVE_DELAYS).await;
 }
 
 /// 判断容器是否为 wharf 辅助容器（用于清数据挂载检查中忽略辅助容器）。

@@ -82,7 +82,7 @@ for pid in $(printf '%s\n' "$ss" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
   printf '\n'
 done"#,
     ])
-    .timeout(Duration::from_secs(30));
+    .timeout(Duration::from_secs(60));
   let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("读取监听端口")?;

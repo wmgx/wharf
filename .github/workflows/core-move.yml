@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, core-http, rollback, watchdog, force-fence, source-defaults, password]
+        scenario: [direct, core-http, rollback, watchdog, force-fence, source-defaults, password, upgrade-rollback]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

@@ -8,7 +8,7 @@ use wharf_api_types::{
 
 use crate::{docker::Docker, exec::Ctx};
 
-const TIMEOUT: Duration = Duration::from_secs(25);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 const CHECK: &str = r#"
 set -eu

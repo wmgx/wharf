@@ -30,6 +30,11 @@ pub(super) const NOTICES: &[(&str, &str, AlertLevel)] = &[
     "定时任务输出发生变化",
     AlertLevel::Urgent,
   ),
+  (
+    "core_upgrade_rollback",
+    "控制面升级失败已自动回滚",
+    AlertLevel::Urgent,
+  ),
 ];
 
 fn expiry_fire(c: &Ctx) -> Event {

@@ -618,7 +618,7 @@ impl Ops {
         "%d:%i",
         "/retired",
       ])
-      .timeout(Duration::from_secs(20));
+      .timeout(Duration::from_secs(45));
     let result =
       crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
         .await;
@@ -682,7 +682,7 @@ impl Ops {
           "-sbx",
           "/retired",
         ])
-        .timeout(Duration::from_secs(10));
+        .timeout(Duration::from_secs(45));
       if let Ok(out) =
         crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
           .await
@@ -755,16 +755,30 @@ impl Ops {
       )
     })?;
     let name = crate::helper::name("core-cleanup");
-    let result = self.core_docker(&[
-      "run", "--rm", "--name", &name, "--label", "wharf.temp=1", "--label", crate::helper::LABEL, "--pull=never", "--network", "none",
-      "--mount", "type=bind,src=/var/lib/wharf-core,dst=/retired,bind-recursive=disabled",
-      "--entrypoint", "/bin/sh", image, "-ec",
-      "test \"$(stat -c '%d:%i' /retired)\" = \"$1\" && exec find /retired -xdev -mindepth 1 -delete",
-      "cleanup", inode
-    ], ctx).await;
-    if result.is_err() {
-      crate::helper::force_remove(&self.docker, &name).await;
-      result?;
+    let cmd = crate::helper::run_cmd(&self.docker, &name)
+      .args([
+        "--pull=never",
+        "--network",
+        "none",
+        "--mount",
+        "type=bind,src=/var/lib/wharf-core,dst=/retired,bind-recursive=disabled",
+        "--entrypoint",
+        "/bin/sh",
+        image,
+        "-ec",
+        "test \"$(stat -c '%d:%i' /retired)\" = \"$1\" && exec find /retired -xdev -mindepth 1 -delete",
+        "cleanup",
+        inode,
+      ])
+      .timeout(Duration::from_secs(60));
+    let out =
+      crate::helper::run_and_cleanup(&self.docker, &name, cmd, ctx)
+        .await?;
+    if !out.success {
+      return Err(ApiError::new(
+        ErrorCode::AgentFailed,
+        "控制面容器操作失败",
+      ));
     }
     self.core_docker(&["rm", id], ctx).await?;
     Ok(())

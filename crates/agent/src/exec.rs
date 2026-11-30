@@ -187,6 +187,33 @@ impl Cmd {
     self
   }
 
+  pub(crate) fn timeout_duration(&self) -> Duration {
+    self.timeout
+  }
+
+  pub(crate) fn has_input(&self) -> bool {
+    self.input.is_some()
+  }
+
+  /// 拆出用于 `docker start -a` 阶段的超时、stdin 和进度流式配置，当前命令保留为 `docker create`。
+  pub(crate) fn take_start_cmd(
+    &mut self,
+    mut start: Cmd,
+    create_timeout: Duration,
+  ) -> Cmd {
+    start.timeout = self.timeout;
+    start.input = self.input.take();
+    start.stall = self.stall.take();
+    start.stream = self.stream;
+    start.stream_stdout = self.stream_stdout;
+    start.carriage_progress = self.carriage_progress;
+    self.stream = false;
+    self.stream_stdout = false;
+    self.carriage_progress = false;
+    self.timeout = create_timeout;
+    start
+  }
+
   pub fn stall_timeout(
     mut self,
     duration: Duration,

@@ -5,7 +5,10 @@
 //! 2. 接班容器按旧容器的参数起新 agent：旧容器改名、停止，新容器启动，
 //!    日志里出现"已连接控制面"才删旧容器；否则删掉新容器、恢复旧容器。
 
-use std::time::Duration;
+use std::{
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  time::Duration,
+};
 
 use serde_json::Value;
 use wharf_api_types::{
@@ -15,14 +18,25 @@ use wharf_api_types::{
 
 use crate::{
   docker::Docker,
-  exec::{Cmd, Ctx},
+  exec::{Ctx, Output},
 };
 
 pub(crate) const QUICK: Duration = Duration::from_secs(30);
+/// 换容器与健康/就绪检查默认总超时（3 分钟）。
+pub(crate) const REPLACE_TOTAL_SECS: u64 = 180;
+/// 单个 docker 变更命令超时（高负载宿主机 `docker create/start` 常需数十秒）。
+const OP_TIMEOUT: Duration = Duration::from_secs(90);
+/// 接班容器启动后先等旧容器把答复发出去。
+const SETTLE_DELAY: Duration = Duration::from_secs(3);
+/// 健康检查 / 就绪日志轮询间隔。
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// 回滚重试间隔与最大等待时间（兜住 create 超时后 dockerd 延迟提交造成的冲突）。
+const ROLLBACK_RETRY: Duration = Duration::from_secs(2);
+const ROLLBACK_MAX_WAIT: Duration = Duration::from_secs(90);
+/// 连续重启达到该次数仍未就绪，提前判定启动失败并回滚。
+const CRASH_LOOP_RESTARTS: u64 = 3;
 /// 接班容器的名字，同一时间只有一个。
 const HELPER: &str = "wharf-agent-upgrade";
-/// 新 agent 要在这么长时间里连上控制面。
-const CONNECT_WAIT: Duration = Duration::from_secs(60);
 /// agent 连上控制面时打的日志，见 conn.rs。
 pub const CONNECTED: &str = "已连接控制面";
 const SOCK: &str = "/var/run/docker.sock";
@@ -32,7 +46,12 @@ pub fn sweep_helper() {
   tokio::spawn(async {
     tokio::time::sleep(Duration::from_secs(120)).await;
     let ctx = Ctx::detached();
-    let Ok(out) = Cmd::new("docker")
+    let docker = Docker {
+      bin: "docker".into(),
+      data_dir: Default::default(),
+    };
+    let Ok(out) = docker
+      .cmd()
       .args([
         "inspect",
         "-f",
@@ -46,7 +65,7 @@ pub fn sweep_helper() {
       return;
     };
     if out.success && out.stdout.trim() == "false 0" {
-      docker_ok(&ctx, &["rm", HELPER]).await;
+      docker_ok(&docker, &ctx, &["rm", HELPER], QUICK).await;
     }
   });
 }
@@ -69,10 +88,19 @@ pub(crate) async fn inspect(
   target: &str,
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
+  inspect_with_timeout(docker, target, QUICK, ctx).await
+}
+
+async fn inspect_with_timeout(
+  docker: &Docker,
+  target: &str,
+  timeout: Duration,
+  ctx: &Ctx,
+) -> Result<Value, ApiError> {
   let out = docker
     .cmd()
     .args(["inspect", target])
-    .timeout(QUICK)
+    .timeout(timeout)
     .run(ctx)
     .await?
     .check("docker inspect")?;
@@ -226,26 +254,34 @@ pub(crate) async fn start_with_agent(
       .check("docker tag")?;
   }
   // 上一次升级的接班容器还在跑：不能删，删了会把换到一半的容器丢下（旧的已停、新的没起）。
-  let running = docker
+  // 只有确认容器不存在或已停止时才继续；inspect 超时或报错绝不盲删。
+  match docker
     .cmd()
     .args(["inspect", "-f", "{{.State.Running}}", HELPER])
-    .timeout(QUICK)
+    .timeout(OP_TIMEOUT)
     .run(ctx)
     .await
-    .is_ok_and(|o| o.success && o.stdout.trim() == "true");
-  if running {
-    return Err(
-      ApiError::new(ErrorCode::Busy, "上一次升级还在进行").with_hint(
-        "等一两分钟再试；docker logs wharf-agent-upgrade 可以看进度",
-      ),
-    );
+  {
+    Ok(out) if out.success => {
+      if out.stdout.trim() == "true" {
+        return Err(
+          ApiError::new(ErrorCode::Busy, "上一次升级还在进行")
+            .with_hint(
+              "等一两分钟再试；docker logs wharf-agent-upgrade 可以看进度",
+            ),
+        );
+      }
+      crate::helper::force_remove(docker, HELPER).await;
+    }
+    Ok(out) if is_missing_container(&out.stderr) => {}
+    Ok(out) => {
+      return Err(ApiError::new(
+        ErrorCode::AgentFailed,
+        format!("检查接班容器状态失败：{}", err_tail(&out)),
+      ));
+    }
+    Err(e) => return Err(e),
   }
-  let _ = docker
-    .cmd()
-    .args(["rm", "-f", HELPER])
-    .timeout(QUICK)
-    .run(ctx)
-    .await;
   // 接班程序在 agent 镜像里：换自己时用新镜像，换别的容器（控制面）时用当前 agent 的镜像。
   // docker socket 的挂载也照 agent 自己的。
   let (helper_image, sock) = match &job.container {
@@ -256,20 +292,57 @@ pub(crate) async fn start_with_agent(
       (image.to_string(), sock_bind(&own))
     }
   };
+  let target_name = container_name(&me);
+  let health_url = job.health_url.clone().or_else(|| {
+    (job.container.is_some()
+      && (target_name == "wharf-core"
+        || job.ready.as_deref() == Some(" 监听 ")))
+    .then(|| resolve_core_health_url(&me))
+  });
   ctx.say(format!("启动接班容器，换成 {pulled}"));
-  docker
+  // 接班容器也分步 create -> start，任一步失败或超时都强制删掉，避免停在 Created。
+  let mut create = docker
     .cmd()
     // 不加 --rm：失败时留着日志给控制面看；成功时接班容器自己删掉。
-    .args(["run", "-d", "--label", "wharf.temp=1", "--name", HELPER])
+    .args(["create", "--label", "wharf.temp=1", "--name", HELPER]);
+  if health_url.is_some() {
+    // 探测新控制面健康检查端口需要宿主机网络可达，且助手仍与新旧控制面容器完全独立。
+    create = create.args(["--network", "host"]);
+  }
+  create = create
     .args(["-v", &sock])
     .args(["--entrypoint", "wharf-agent", &helper_image])
     .args(["replace", &id, current, old_id])
-    .args(["--ready", job.ready.as_deref().unwrap_or(CONNECTED)])
-    // 机器忙时（刚解压完新镜像、控制面正在重启）docker run 也可能要几十秒。
-    .timeout(Duration::from_secs(120))
+    .args(["--ready", job.ready.as_deref().unwrap_or(CONNECTED)]);
+  if let Some(url) = &health_url {
+    create = create.args(["--health-url", url]);
+  }
+  if let Some(secs) = job.total_timeout_secs {
+    create = create.args(["--total-timeout-secs", &secs.to_string()]);
+  }
+  let created = create.timeout(OP_TIMEOUT).run(ctx).await;
+  let create_ok = match created {
+    Ok(out) => out.check("创建接班容器").map(|_| ()),
+    Err(e) => Err(e),
+  };
+  if let Err(e) = create_ok {
+    crate::helper::force_remove(docker, HELPER).await;
+    return Err(e);
+  }
+  let started = docker
+    .cmd()
+    .args(["start", HELPER])
+    .timeout(OP_TIMEOUT)
     .run(ctx)
-    .await?
-    .check("启动接班容器")?;
+    .await;
+  let start_ok = match started {
+    Ok(out) => out.check("启动接班容器").map(|_| ()),
+    Err(e) => Err(e),
+  };
+  if let Err(e) = start_ok {
+    crate::helper::force_remove(docker, HELPER).await;
+    return Err(e);
+  }
   Ok(UpgradeResult {
     image: pulled,
     started: true,
@@ -277,8 +350,9 @@ pub(crate) async fn start_with_agent(
 }
 
 /// 接班容器最后的日志；没有这个容器时是空字符串。
-pub async fn helper_log(ctx: &Ctx) -> String {
-  match Cmd::new("docker")
+pub async fn helper_log(docker: &Docker, ctx: &Ctx) -> String {
+  match docker
+    .cmd()
     .args(["logs", "--tail", "40", HELPER])
     .timeout(QUICK)
     .run(ctx)
@@ -289,14 +363,122 @@ pub async fn helper_log(ctx: &Ctx) -> String {
   }
 }
 
-/// 按旧容器的配置拼 `docker run` 参数（不含镜像）。
-fn run_args(
+fn container_name(container: &Value) -> &str {
+  str_at(container, &["Name"])
+    .unwrap_or_default()
+    .trim_start_matches('/')
+}
+
+fn is_missing_container(stderr: &str) -> bool {
+  let lower = stderr.to_ascii_lowercase();
+  lower.contains("no such container")
+    || lower.contains("no such object")
+    || lower.contains("not found")
+}
+
+fn err_tail(out: &Output) -> String {
+  let text = if out.stderr.trim().is_empty() {
+    out.stdout.trim()
+  } else {
+    out.stderr.trim()
+  };
+  text
+    .lines()
+    .rev()
+    .find(|line| !line.trim().is_empty())
+    .map(str::trim)
+    .unwrap_or("docker 返回非零退出码")
+    .to_string()
+}
+
+fn probe_ip(ip: IpAddr) -> IpAddr {
+  match ip {
+    IpAddr::V4(v4) if v4.is_unspecified() => {
+      IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+    IpAddr::V6(v6) if v6.is_unspecified() => {
+      IpAddr::V6(Ipv6Addr::LOCALHOST)
+    }
+    other => other,
+  }
+}
+
+fn parse_listen_addr(old: &Value) -> SocketAddr {
+  let cmd = strs_at(old, &["Config", "Cmd"]);
+  let mut iter = cmd.iter();
+  while let Some(arg) = iter.next() {
+    if let Some(raw) = arg.strip_prefix("--listen=")
+      && let Ok(addr) = raw.parse::<SocketAddr>()
+    {
+      return addr;
+    }
+    if arg == "--listen"
+      && let Some(raw) = iter.next()
+      && let Ok(addr) = raw.parse::<SocketAddr>()
+    {
+      return addr;
+    }
+  }
+  for env in strs_at(old, &["Config", "Env"]) {
+    if let Some(raw) = env.strip_prefix("WHARF_LISTEN=")
+      && let Ok(addr) = raw.parse::<SocketAddr>()
+    {
+      return addr;
+    }
+  }
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7700)
+}
+
+/// 从旧控制面容器配置推导本机 `/healthz` 地址。
+pub(crate) fn resolve_core_health_url(old: &Value) -> String {
+  let listen = parse_listen_addr(old);
+  let net_mode =
+    str_at(old, &["HostConfig", "NetworkMode"]).unwrap_or("host");
+  if net_mode == "host" {
+    let addr = SocketAddr::new(probe_ip(listen.ip()), listen.port());
+    return format!("http://{addr}/healthz");
+  }
+  let port_key = format!("{}/tcp", listen.port());
+  if let Some(binds) = old
+    .pointer("/HostConfig/PortBindings")
+    .and_then(Value::as_object)
+    .and_then(|map| map.get(&port_key))
+    .and_then(Value::as_array)
+  {
+    for bind in binds {
+      if let Some(host_port) = bind["HostPort"]
+        .as_str()
+        .and_then(|p| p.parse::<u16>().ok())
+      {
+        let raw_ip = bind["HostIp"].as_str().unwrap_or_default();
+        let ip = raw_ip
+          .parse::<IpAddr>()
+          .map(probe_ip)
+          .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let addr = SocketAddr::new(ip, host_port);
+        return format!("http://{addr}/healthz");
+      }
+    }
+  }
+  if let Some(raw_ip) = str_at(old, &["NetworkSettings", "IPAddress"])
+    .filter(|s| !s.is_empty())
+    && let Ok(ip) = raw_ip.parse::<IpAddr>()
+  {
+    let addr = SocketAddr::new(probe_ip(ip), listen.port());
+    return format!("http://{addr}/healthz");
+  }
+  let addr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port());
+  format!("http://{addr}/healthz")
+}
+
+/// 按旧容器的配置拼 `docker create` 参数（不含镜像）。
+fn create_args(
   old: &Value,
   name: &str,
 ) -> (Vec<String>, Vec<(String, String)>) {
   let mut env = Vec::new();
-  let mut args =
-    vec!["run".into(), "-d".into(), "--name".into(), name.into()];
+  let mut args = vec!["create".into(), "--name".into(), name.into()];
   if old.pointer("/HostConfig/Privileged") == Some(&Value::Bool(true))
   {
     args.push("--privileged".into());
@@ -386,103 +568,588 @@ fn run_args(
   (args, env)
 }
 
-async fn docker_ok(ctx: &Ctx, args: &[&str]) -> bool {
-  Cmd::new("docker")
+async fn docker_run(
+  docker: &Docker,
+  ctx: &Ctx,
+  args: &[&str],
+  timeout: Duration,
+) -> Result<Output, ApiError> {
+  docker
+    .cmd()
     .args(args.iter().copied())
-    .timeout(QUICK)
+    .timeout(timeout)
     .run(ctx)
+    .await
+}
+
+async fn docker_ok(
+  docker: &Docker,
+  ctx: &Ctx,
+  args: &[&str],
+  timeout: Duration,
+) -> bool {
+  docker_run(docker, ctx, args, timeout)
     .await
     .is_ok_and(|o| o.success)
 }
 
-/// 等新容器的日志里出现 `ready`。
-async fn ready_in_time(ctx: &Ctx, name: &str, ready: &str) -> bool {
-  let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
-  while tokio::time::Instant::now() < deadline {
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let Ok(out) = Cmd::new("docker")
-      .args(["logs", name])
-      .timeout(QUICK)
-      .run(ctx)
-      .await
-    else {
-      continue;
-    };
-    if out.stdout.contains(ready) || out.stderr.contains(ready) {
-      return true;
-    }
-  }
-  false
+#[derive(Debug, Clone)]
+struct ContainerState {
+  status: String,
+  exit_code: i64,
+  restart_count: u64,
+  error: String,
 }
 
-/// 第二段，在接班容器里执行：换掉旧容器，失败时恢复。
+async fn inspect_state(
+  docker: &Docker,
+  ctx: &Ctx,
+  target: &str,
+  timeout: Duration,
+) -> Option<ContainerState> {
+  let out = docker_run(
+    docker,
+    ctx,
+    &[
+      "inspect",
+      "-f",
+      "{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.Error}}",
+      target,
+    ],
+    timeout,
+  )
+  .await
+  .ok()?;
+  if !out.success {
+    return None;
+  }
+  let mut parts = out.stdout.trim().splitn(4, '|');
+  let status = parts.next()?.trim().to_string();
+  let exit_code = parts.next()?.trim().parse::<i64>().ok()?;
+  let restart_count = parts.next()?.trim().parse::<u64>().ok()?;
+  let error = parts.next().unwrap_or_default().trim().to_string();
+  Some(ContainerState {
+    status,
+    exit_code,
+    restart_count,
+    error,
+  })
+}
+
+async fn container_id_of(
+  docker: &Docker,
+  ctx: &Ctx,
+  target: &str,
+  timeout: Duration,
+) -> Option<String> {
+  let out = docker_run(
+    docker,
+    ctx,
+    &["inspect", "-f", "{{.Id}}", target],
+    timeout,
+  )
+  .await
+  .ok()?;
+  if !out.success {
+    return None;
+  }
+  let id = out.stdout.trim();
+  (!id.is_empty()).then(|| id.to_string())
+}
+
+fn check_state_failed(
+  state: &ContainerState,
+  restart_policy: &str,
+) -> Option<String> {
+  match state.status.as_str() {
+    "created" => Some("新容器启动后仍停留在 Created 状态".into()),
+    "dead" => Some(format!(
+      "新容器处于 dead 状态{}",
+      if state.error.is_empty() {
+        String::new()
+      } else {
+        format!("：{}", state.error)
+      }
+    )),
+    "exited"
+      if restart_policy.is_empty()
+        || restart_policy == "no"
+        || state.restart_count >= CRASH_LOOP_RESTARTS =>
+    {
+      Some(format!("新容器已退出（exit {}）", state.exit_code))
+    }
+    _ if state.restart_count >= CRASH_LOOP_RESTARTS => Some(format!(
+      "新容器反复重启（已重启 {} 次）",
+      state.restart_count
+    )),
+    _ => None,
+  }
+}
+
+fn remaining(deadline: tokio::time::Instant) -> Duration {
+  deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
+async fn health_ok(http: &reqwest::Client, url: &str) -> bool {
+  let Ok(resp) = http.get(url).send().await else {
+    return false;
+  };
+  resp.status().is_success()
+    && resp.bytes().await.is_ok_and(|b| b.as_ref() == b"ok")
+}
+
+async fn wait_core_healthy(
+  docker: &Docker,
+  ctx: &Ctx,
+  spec: &NewContainerSpec<'_>,
+  url: &str,
+  deadline: tokio::time::Instant,
+  cfg: &ReplaceConfig,
+) -> Result<(), String> {
+  let http = reqwest::Client::builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(Duration::from_secs(2))
+    .build()
+    .map_err(|e| format!("初始化健康检查客户端失败：{e}"))?;
+  loop {
+    if health_ok(&http, url).await {
+      return Ok(());
+    }
+    let rem = remaining(deadline);
+    if rem.is_zero() {
+      return Err(format!(
+        "新容器在 {} 秒内未通过健康检查（{url}）",
+        cfg.total_timeout.as_secs()
+      ));
+    }
+    if let Some(state) =
+      inspect_state(docker, ctx, spec.name, rem.min(QUICK)).await
+      && let Some(reason) =
+        check_state_failed(&state, spec.restart_policy)
+    {
+      return Err(reason);
+    }
+    let sleep_for = cfg.poll_interval.min(remaining(deadline));
+    if sleep_for.is_zero() {
+      if health_ok(&http, url).await {
+        return Ok(());
+      }
+      return Err(format!(
+        "新容器在 {} 秒内未通过健康检查（{url}）",
+        cfg.total_timeout.as_secs()
+      ));
+    }
+    tokio::time::sleep(sleep_for).await;
+  }
+}
+
+async fn wait_log_ready(
+  docker: &Docker,
+  ctx: &Ctx,
+  spec: &NewContainerSpec<'_>,
+  deadline: tokio::time::Instant,
+  cfg: &ReplaceConfig,
+) -> Result<(), String> {
+  loop {
+    let rem = remaining(deadline);
+    if rem.is_zero() {
+      return Err(format!(
+        "新容器在 {} 秒内未出现就绪日志",
+        cfg.total_timeout.as_secs()
+      ));
+    }
+    if let Ok(out) =
+      docker_run(docker, ctx, &["logs", spec.name], rem.min(QUICK))
+        .await
+      && out.success
+      && (out.stdout.contains(spec.ready)
+        || out.stderr.contains(spec.ready))
+    {
+      return Ok(());
+    }
+    let rem = remaining(deadline);
+    if rem.is_zero() {
+      return Err(format!(
+        "新容器在 {} 秒内未出现就绪日志",
+        cfg.total_timeout.as_secs()
+      ));
+    }
+    if let Some(state) =
+      inspect_state(docker, ctx, spec.name, rem.min(QUICK)).await
+      && let Some(reason) =
+        check_state_failed(&state, spec.restart_policy)
+    {
+      return Err(reason);
+    }
+    let sleep_for = cfg.poll_interval.min(remaining(deadline));
+    if sleep_for.is_zero() {
+      return Err(format!(
+        "新容器在 {} 秒内未出现就绪日志",
+        cfg.total_timeout.as_secs()
+      ));
+    }
+    tokio::time::sleep(sleep_for).await;
+  }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReplaceConfig {
+  pub total_timeout: Duration,
+  pub op_timeout: Duration,
+  pub settle_delay: Duration,
+  pub poll_interval: Duration,
+  pub rollback_retry: Duration,
+  pub rollback_max_wait: Duration,
+  pub health_url: Option<String>,
+}
+
+impl ReplaceConfig {
+  pub(crate) fn production(
+    health_url: Option<String>,
+    total_timeout_secs: u64,
+  ) -> Self {
+    Self {
+      total_timeout: Duration::from_secs(total_timeout_secs.max(30)),
+      op_timeout: OP_TIMEOUT,
+      settle_delay: SETTLE_DELAY,
+      poll_interval: POLL_INTERVAL,
+      rollback_retry: ROLLBACK_RETRY,
+      rollback_max_wait: ROLLBACK_MAX_WAIT,
+      health_url,
+    }
+  }
+}
+
+struct NewContainerSpec<'a> {
+  name: &'a str,
+  args: &'a [String],
+  env: &'a [(String, String)],
+  image: &'a str,
+  cmd: &'a [String],
+  ready: &'a str,
+  health_url: Option<&'a str>,
+  restart_policy: &'a str,
+}
+
+async fn create_start_and_wait(
+  docker: &Docker,
+  ctx: &Ctx,
+  spec: &NewContainerSpec<'_>,
+  deadline: tokio::time::Instant,
+  cfg: &ReplaceConfig,
+) -> Result<(), String> {
+  let rem = remaining(deadline);
+  if rem.is_zero() {
+    return Err("创建新容器前总超时已耗尽".into());
+  }
+  let mut argv: Vec<&str> =
+    spec.args.iter().map(String::as_str).collect();
+  argv.push(spec.image);
+  argv.extend(spec.cmd.iter().map(String::as_str));
+  let create_cmd = spec
+    .env
+    .iter()
+    .fold(docker.cmd().args(argv), |cmd, (k, v)| cmd.env(k, v));
+  match create_cmd.timeout(rem.min(cfg.op_timeout)).run(ctx).await {
+    Ok(out) if out.success => {}
+    Ok(out) => {
+      return Err(format!("创建新容器失败：{}", err_tail(&out)));
+    }
+    Err(e) => {
+      return Err(format!("创建新容器超时或中断：{}", e.message));
+    }
+  }
+
+  let rem = remaining(deadline);
+  if rem.is_zero() {
+    return Err("启动新容器前总超时已耗尽".into());
+  }
+  match docker_run(
+    docker,
+    ctx,
+    &["start", spec.name],
+    rem.min(cfg.op_timeout),
+  )
+  .await
+  {
+    Ok(out) if out.success => {}
+    Ok(out) => {
+      return Err(format!("启动新容器失败：{}", err_tail(&out)));
+    }
+    Err(e) => {
+      return Err(format!("启动新容器超时或中断：{}", e.message));
+    }
+  }
+
+  if let Some(url) = spec.health_url {
+    wait_core_healthy(docker, ctx, spec, url, deadline, cfg).await
+  } else {
+    wait_log_ready(docker, ctx, spec, deadline, cfg).await
+  }
+}
+
+async fn start_with_retry(
+  docker: &Docker,
+  ctx: &Ctx,
+  target: &str,
+  deadline: tokio::time::Instant,
+  cfg: &ReplaceConfig,
+) -> bool {
+  loop {
+    if docker_ok(docker, ctx, &["start", target], cfg.op_timeout)
+      .await
+    {
+      return true;
+    }
+    if tokio::time::Instant::now() >= deadline {
+      return false;
+    }
+    tokio::time::sleep(cfg.rollback_retry).await;
+  }
+}
+
+struct RollbackTarget<'a> {
+  name: &'a str,
+  backup: &'a str,
+  old_id: &'a str,
+}
+
+async fn rollback(
+  docker: &Docker,
+  ctx: &Ctx,
+  target: &RollbackTarget<'_>,
+  cfg: &ReplaceConfig,
+  reason: &str,
+) -> anyhow::Result<()> {
+  let RollbackTarget {
+    name,
+    backup,
+    old_id: old_container_id,
+  } = *target;
+  let diag_timeout = cfg.op_timeout.min(QUICK);
+  tracing::warn!("新容器没有起来（{reason}），恢复旧容器");
+  if let Some(state) =
+    inspect_state(docker, ctx, name, diag_timeout).await
+  {
+    tracing::warn!(
+      "新容器状态：status={} exit={} restarts={} error={}",
+      state.status,
+      state.exit_code,
+      state.restart_count,
+      state.error
+    );
+  }
+  if let Ok(out) = docker_run(
+    docker,
+    ctx,
+    &["logs", "--tail", "20", name],
+    diag_timeout,
+  )
+  .await
+    && out.success
+  {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    if !text.trim().is_empty() {
+      tracing::warn!("新容器的日志：\n{text}");
+    }
+  }
+
+  let rename_deadline =
+    tokio::time::Instant::now() + cfg.rollback_max_wait;
+  let mut renamed = false;
+  loop {
+    // 若 name 已经是旧容器本体，说明改名已完成，切勿误删。
+    if container_id_of(docker, ctx, name, cfg.op_timeout)
+      .await
+      .as_deref()
+      == Some(old_container_id)
+    {
+      renamed = true;
+      break;
+    }
+    let _ =
+      docker_run(docker, ctx, &["rm", "-f", name], cfg.op_timeout)
+        .await;
+    if docker_ok(
+      docker,
+      ctx,
+      &["rename", backup, name],
+      cfg.op_timeout,
+    )
+    .await
+    {
+      renamed = true;
+      break;
+    }
+    if tokio::time::Instant::now() >= rename_deadline {
+      break;
+    }
+    tokio::time::sleep(cfg.rollback_retry).await;
+  }
+
+  if !renamed {
+    tracing::error!(
+      "回滚时无法将 {backup} 改回 {name}，尝试直接启动 {backup} 兜底"
+    );
+    let fallback_deadline =
+      tokio::time::Instant::now() + cfg.rollback_max_wait;
+    let _ =
+      start_with_retry(docker, ctx, backup, fallback_deadline, cfg)
+        .await;
+    anyhow::bail!(
+      "升级失败（{reason}），且无法恢复容器名 {name}（已尝试启动 {backup}）"
+    );
+  }
+
+  let start_deadline =
+    tokio::time::Instant::now() + cfg.rollback_max_wait;
+  if !start_with_retry(docker, ctx, name, start_deadline, cfg).await {
+    anyhow::bail!("升级失败（{reason}），旧容器 {name} 启动失败");
+  }
+  tracing::warn!("升级失败，已恢复旧容器：{reason}");
+  Ok(())
+}
+
+/// 第二段，在独立接班容器里执行：分步 create -> start -> 健康/就绪检查，失败时自动回滚。
 pub async fn replace(
+  docker: &Docker,
   container: &str,
   image: &str,
   old_image: &str,
   ready: &str,
+  health_url: Option<String>,
+  total_timeout_secs: u64,
+) -> anyhow::Result<()> {
+  replace_with(
+    docker,
+    container,
+    image,
+    old_image,
+    ready,
+    ReplaceConfig::production(health_url, total_timeout_secs),
+  )
+  .await
+}
+
+pub(crate) async fn replace_with(
+  docker: &Docker,
+  container: &str,
+  image: &str,
+  old_image: &str,
+  ready: &str,
+  cfg: ReplaceConfig,
 ) -> anyhow::Result<()> {
   let ctx = Ctx::detached();
   // 让旧容器先把回复发出去。
-  tokio::time::sleep(Duration::from_secs(3)).await;
-  let docker = Docker {
-    bin: "docker".into(),
-    data_dir: Default::default(),
-  };
-  let old = inspect(&docker, container, &ctx)
-    .await
-    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-  let name = str_at(&old, &["Name"])
-    .unwrap_or_default()
-    .trim_start_matches('/')
-    .to_string();
+  if !cfg.settle_delay.is_zero() {
+    tokio::time::sleep(cfg.settle_delay).await;
+  }
+  let old =
+    inspect_with_timeout(docker, container, cfg.op_timeout, &ctx)
+      .await
+      .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+  let name = container_name(&old).to_string();
   anyhow::ensure!(!name.is_empty(), "读不到旧容器的名字");
+  let old_container_id = str_at(&old, &["Id"])
+    .filter(|id| !id.is_empty())
+    .unwrap_or(container)
+    .to_string();
+  let restart_policy =
+    str_at(&old, &["HostConfig", "RestartPolicy", "Name"])
+      .unwrap_or("no")
+      .to_string();
+  let health_url = cfg.health_url.clone().or_else(|| {
+    (name == "wharf-core" || ready == " 监听 ")
+      .then(|| resolve_core_health_url(&old))
+  });
   let backup = format!("{name}-old");
-  let (mut args, env) = run_args(&old, &name);
-  args.extend(["--label".into(), "wharf.system=1".into()]);
+  let (mut args, env) = create_args(&old, &name);
+  let system_label =
+    str_at(&old, &["Config", "Labels", "wharf.system"])
+      .filter(|s| !s.is_empty())
+      .unwrap_or("1");
+  args.extend([
+    "--label".into(),
+    format!("wharf.system={system_label}"),
+  ]);
   let cmd: Vec<String> = strs_at(&old, &["Config", "Cmd"]);
 
-  docker_ok(&ctx, &["rm", "-f", &backup]).await;
+  let deadline = tokio::time::Instant::now() + cfg.total_timeout;
+  let _ =
+    docker_run(docker, &ctx, &["rm", "-f", &backup], cfg.op_timeout)
+      .await;
   anyhow::ensure!(
-    docker_ok(&ctx, &["rename", container, &backup]).await,
+    docker_ok(
+      docker,
+      &ctx,
+      &["rename", container, &backup],
+      cfg.op_timeout,
+    )
+    .await,
     "旧容器改名失败"
   );
-  docker_ok(&ctx, &["stop", "-t", "10", &backup]).await;
-  let mut run: Vec<&str> = args.iter().map(String::as_str).collect();
-  run.push(image);
-  run.extend(cmd.iter().map(String::as_str));
-  let command = env
-    .iter()
-    .fold(Cmd::new("docker").args(run), |cmd, (key, value)| {
-      cmd.env(key, value)
-    });
-  let started = command
-    .timeout(QUICK)
-    .run(&ctx)
-    .await
-    .is_ok_and(|out| out.success);
-  if started && ready_in_time(&ctx, &name, ready).await {
-    docker_ok(&ctx, &["rm", "-f", &backup]).await;
-    // 旧镜像没有别的容器在用时删掉；在用就删不掉，不影响。
-    docker_ok(&ctx, &["rmi", old_image]).await;
-    tracing::info!("升级完成：{name} 已换成 {image}");
-    // 成功就不留接班容器（自己删自己，放在最后）；失败才留着日志给人看。
-    docker_ok(&ctx, &["rm", "-f", HELPER]).await;
-    return Ok(());
+  let rb_target = RollbackTarget {
+    name: &name,
+    backup: &backup,
+    old_id: &old_container_id,
+  };
+  let stop_timeout = remaining(deadline)
+    .min(cfg.op_timeout)
+    .max(Duration::from_secs(15));
+  let stopped = docker_ok(
+    docker,
+    &ctx,
+    &["stop", "-t", "10", &backup],
+    stop_timeout,
+  )
+  .await;
+  if !stopped
+    && inspect_state(docker, &ctx, &backup, cfg.op_timeout)
+      .await
+      .is_some_and(|s| s.status == "running")
+  {
+    let reason = format!("停止旧容器 {backup} 失败");
+    rollback(docker, &ctx, &rb_target, &cfg, &reason).await?;
+    anyhow::bail!("升级失败，已恢复旧容器：{reason}");
   }
-  tracing::warn!("新容器没有起来，恢复旧容器");
-  if let Ok(out) = Cmd::new("docker")
-    .args(["logs", "--tail", "20", &name])
-    .timeout(QUICK)
-    .run(&ctx)
+
+  let spec = NewContainerSpec {
+    name: &name,
+    args: &args,
+    env: &env,
+    image,
+    cmd: &cmd,
+    ready,
+    health_url: health_url.as_deref(),
+    restart_policy: &restart_policy,
+  };
+  match create_start_and_wait(docker, &ctx, &spec, deadline, &cfg)
     .await
   {
-    tracing::warn!("新容器的日志：\n{}{}", out.stdout, out.stderr);
+    Ok(()) => {
+      let _ = docker_ok(
+        docker,
+        &ctx,
+        &["rm", "-f", &backup],
+        cfg.op_timeout,
+      )
+      .await;
+      // 旧镜像没有别的容器在用时删掉；在用就删不掉，不影响。
+      let _ =
+        docker_ok(docker, &ctx, &["rmi", old_image], cfg.op_timeout)
+          .await;
+      tracing::info!("升级完成：{name} 已换成 {image}");
+      // 成功就不留接班容器（自己删自己，放在最后）；失败才留着日志给人看。
+      let _ =
+        docker_ok(docker, &ctx, &["rm", "-f", HELPER], QUICK).await;
+      Ok(())
+    }
+    Err(reason) => {
+      rollback(docker, &ctx, &rb_target, &cfg, &reason).await?;
+      anyhow::bail!("升级失败，已恢复旧容器：{reason}")
+    }
   }
-  docker_ok(&ctx, &["rm", "-f", &name]).await;
-  docker_ok(&ctx, &["rename", &backup, &name]).await;
-  docker_ok(&ctx, &["start", &name]).await;
-  anyhow::bail!("升级失败，已恢复旧容器")
 }
 
 const MOVE_ENV: [&str; 3] = [
@@ -525,7 +1192,13 @@ pub(crate) async fn resume_core_recreate(
       return recreate_core_normal(docker, &core, listen).await;
     }
     let started = core["State"]["Running"] == true
-      || docker_ok(&ctx, &["start", "wharf-core"]).await;
+      || docker_ok(
+        docker,
+        &ctx,
+        &["start", "wharf-core"],
+        OP_TIMEOUT,
+      )
+      .await;
     if started
       && crate::core_move::wait_healthy(listen, &ctx).await.is_ok()
     {
@@ -533,14 +1206,15 @@ pub(crate) async fn resume_core_recreate(
         && old["Id"] == id
         && owned(&old)
       {
-        docker_ok(&ctx, &["rm", id]).await;
+        docker_ok(docker, &ctx, &["rm", id], QUICK).await;
       }
       return Ok(());
     }
     let old = inspect(docker, &backup, &ctx).await?;
     if old["Id"] != id
       || !owned(&old)
-      || !docker_ok(&ctx, &["rm", "-f", "wharf-core"]).await
+      || !docker_ok(docker, &ctx, &["rm", "-f", "wharf-core"], QUICK)
+        .await
     {
       return Err(ApiError::new(
         ErrorCode::Conflict,
@@ -551,7 +1225,8 @@ pub(crate) async fn resume_core_recreate(
   let old = inspect(docker, &backup, &ctx).await?;
   if old["Id"] != id
     || !owned(&old)
-    || !docker_ok(&ctx, &["rename", id, "wharf-core"]).await
+    || !docker_ok(docker, &ctx, &["rename", id, "wharf-core"], QUICK)
+      .await
   {
     return Err(ApiError::new(
       ErrorCode::Conflict,
@@ -590,20 +1265,25 @@ async fn recreate_core_normal(
       .map(Value::String)
       .collect(),
   );
-  let (args, env) = run_args(&without_takeover, "wharf-core");
-  if !docker_ok(&ctx, &["rename", id, &backup]).await {
+  let (args, env) = create_args(&without_takeover, "wharf-core");
+  if !docker_ok(docker, &ctx, &["rename", id, &backup], QUICK).await {
     return Err(error());
   }
   let replacement = async {
     if core["State"]["Running"] == true
-      && !docker_ok(&ctx, &["stop", "-t", "10", id]).await
+      && !docker_ok(
+        docker,
+        &ctx,
+        &["stop", "-t", "10", id],
+        OP_TIMEOUT,
+      )
+      .await
     {
       return Err(error());
     }
     let mut create = docker
       .cmd()
-      .arg("create")
-      .args(args.iter().skip(2))
+      .args(args.iter())
       .args(["--pull=never", "--label=wharf.system=core"])
       .arg(format!("--label=wharf.core-move={move_id}"))
       .args(["--", image])
@@ -611,13 +1291,19 @@ async fn recreate_core_normal(
     for (name, value) in env {
       create = create.env(&name, &value);
     }
-    let created = create.timeout(QUICK).run(&ctx).await?;
+    let created = create.timeout(OP_TIMEOUT).run(&ctx).await?;
     if !created.success {
       return Err(error());
     }
     let new = inspect(docker, "wharf-core", &ctx).await?;
     if new["Image"] != image_id
-      || !docker_ok(&ctx, &["start", "wharf-core"]).await
+      || !docker_ok(
+        docker,
+        &ctx,
+        &["start", "wharf-core"],
+        OP_TIMEOUT,
+      )
+      .await
     {
       return Err(error());
     }
@@ -626,17 +1312,20 @@ async fn recreate_core_normal(
   .await;
   match replacement {
     Ok(()) => {
-      docker_ok(&ctx, &["rm", id]).await;
+      docker_ok(docker, &ctx, &["rm", id], QUICK).await;
       Ok(())
     }
     Err(failure) => {
       if let Ok(new) = inspect(docker, "wharf-core", &ctx).await
         && new["Config"]["Labels"]["wharf.core-move"] == move_id
       {
-        docker_ok(&ctx, &["rm", "-f", "wharf-core"]).await;
+        docker_ok(docker, &ctx, &["rm", "-f", "wharf-core"], QUICK)
+          .await;
       }
-      if docker_ok(&ctx, &["rename", id, "wharf-core"]).await {
-        docker_ok(&ctx, &["start", id]).await;
+      if docker_ok(docker, &ctx, &["rename", id, "wharf-core"], QUICK)
+        .await
+      {
+        docker_ok(docker, &ctx, &["start", id], OP_TIMEOUT).await;
       }
       Err(failure)
     }
@@ -644,52 +1333,4 @@ async fn recreate_core_normal(
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn strips_tag_and_digest() {
-    assert_eq!(repository("ghcr.io/o/a:latest"), "ghcr.io/o/a");
-    assert_eq!(repository("localhost:5000/a"), "localhost:5000/a");
-    assert_eq!(repository("a@sha256:abc"), "a");
-  }
-
-  #[test]
-  fn carries_memory_limits() {
-    for bytes in [268435456, 0] {
-      let old = serde_json::json!({"HostConfig":{"Memory":bytes,"MemorySwap":bytes}});
-      let (args, _) = run_args(&old, "wharf-agent");
-      for flag in ["--memory", "--memory-swap"] {
-        let value = args
-          .windows(2)
-          .find(|w| w[0] == flag)
-          .map(|w| w[1].as_str());
-        let expected = (bytes > 0).then(|| bytes.to_string());
-        assert_eq!(value, expected.as_deref());
-      }
-    }
-  }
-
-  #[test]
-  fn copies_container_config() {
-    let old = serde_json::json!({
-      "Config": {"Env": ["A=1"], "User": ""},
-      "HostConfig": {
-        "Binds": ["/srv:/srv", "/run/d.sock:/var/run/docker.sock"],
-        "NetworkMode": "host",
-        "RestartPolicy": {"Name": "unless-stopped"},
-        "LogConfig": {"Type": "json-file", "Config": {}},
-      },
-    });
-    let (args, env) = run_args(&old, "wharf-agent");
-    let args = args.join(" ");
-    assert_eq!(env, vec![("A".to_string(), "1".to_string())]);
-    assert_eq!(
-      args,
-      "run -d --name wharf-agent -e A -v /srv:/srv \
-       -v /run/d.sock:/var/run/docker.sock --network host \
-       --restart unless-stopped --log-driver json-file"
-    );
-    assert_eq!(sock_bind(&old), "/run/d.sock:/var/run/docker.sock");
-  }
-}
+mod tests;
