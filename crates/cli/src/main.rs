@@ -2123,6 +2123,13 @@ impl FileOptions {
   }
 }
 
+fn parse_tunnel_origin(
+  raw: &str,
+) -> Result<wharf_api_types::spec::TunnelOriginSpec, String> {
+  serde_json::from_str(raw)
+    .map_err(|error| format!("回源参数 JSON 无效：{error}"))
+}
+
 #[derive(Subcommand)]
 pub enum GatewayCmd {
   List(list_filters::GatewayFilters),
@@ -2186,6 +2193,15 @@ pub enum GatewayCmd {
     /// ACME 验证方式：http（默认 HTTP-01）或 dns（强制 DNS-01）。
     #[arg(long, value_parser = ["http", "dns"])]
     acme_challenge: Option<String>,
+    /// Cloudflare 隧道连接器协议，默认 auto。
+    #[arg(long, value_parser = ["auto", "http2", "quic"])]
+    tunnel_protocol: Option<String>,
+    /// Cloudflare 隧道回源参数（JSON），例如 '{"https":true,"connect_timeout_secs":10}'。
+    #[arg(long, conflicts_with = "unset_tunnel_origin", value_parser = parse_tunnel_origin)]
+    tunnel_origin: Option<wharf_api_types::spec::TunnelOriginSpec>,
+    /// 清除本级回源参数。
+    #[arg(long)]
+    unset_tunnel_origin: bool,
     #[arg(long, conflicts_with = "default")]
     no_default: bool,
     #[arg(long, conflicts_with = "email")]
@@ -2378,11 +2394,17 @@ pub enum RouteCmd {
     /// 关闭登录保护。
     #[arg(long)]
     no_auth: bool,
+    /// Cloudflare 隧道回源参数（JSON），例如 '{"https":true,"connect_timeout_secs":10}'。
+    #[arg(long, conflicts_with = "unset_tunnel_origin", value_parser = parse_tunnel_origin)]
+    tunnel_origin: Option<wharf_api_types::spec::TunnelOriginSpec>,
+    /// 清除本级回源参数。
+    #[arg(long)]
+    unset_tunnel_origin: bool,
     /// 按路径转发，可以多次给：`/ws=服务[:端口名]` 或 `/ws=127.0.0.1:17891`。
-    /// `/api/*` 匹配前缀，可选 `,strip` 剥前缀或 `,rewrite=/新前缀/*` 改写路径。给出后替换全部路径转发。
+    /// `/api/*` 匹配前缀，`,host=主机` 覆写回源 Host。Caddy 可用 `,strip` 剥前缀或 `,rewrite=/新前缀/*` 改写。给出后替换全部路径转发。
     #[arg(
       long = "path",
-      value_name = "PATH=TARGET[,strip|rewrite=PATH]",
+      value_name = "PATH=TARGET[,strip|rewrite=PATH][,host=HOST]",
       conflicts_with = "no_paths"
     )]
     paths: Vec<String>,

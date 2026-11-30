@@ -24,7 +24,9 @@ use wharf_api_types::{
   },
   view::DataKind,
 };
-use wharf_providers::{DnsRecordSpec, DnsRecordType, RemoteRecord};
+use wharf_providers::{
+  DnsRecordSpec, DnsRecordType, RemoteRecord, TunnelRule,
+};
 
 use crate::{
   db::{self, Write},
@@ -4572,19 +4574,27 @@ fn tailscale_items(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RemoteTunnelState {
-  /// 远端当前入口规则 `(hostname, service)`。
-  Rules(Vec<(String, String)>),
+  /// 远端当前入口规则。
+  Rules(Vec<TunnelRule>),
   /// 远端隧道已不存在（HTTP 404）。
   Missing,
 }
 
 fn tunnel_rules_match(
-  remote: &[(String, String)],
-  want: &[(String, String)],
+  remote: &[TunnelRule],
+  want: &[TunnelRule],
 ) -> bool {
   remote.len() == want.len()
-    && remote.iter().zip(want.iter()).all(|((rh, rs), (wh, ws))| {
-      rh.eq_ignore_ascii_case(wh) && rs == ws
+    && remote.iter().zip(want).all(|(remote, want)| {
+      (match (&remote.hostname, &want.hostname) {
+        (Some(remote), Some(want)) => {
+          remote.eq_ignore_ascii_case(want)
+        }
+        (None, None) => true,
+        _ => false,
+      }) && remote.service == want.service
+        && remote.path == want.path
+        && remote.origin_request == want.origin_request
     })
 }
 
@@ -4995,7 +5005,7 @@ fn gateway_items_with_remote(
           if matches!(
             remote_tunnel,
             Some(RemoteTunnelState::Rules(remote))
-              if !tunnel_rules_match(remote, &r.tunnel_rules())
+              if !tunnel_rules_match(remote, &r.tunnel_rules)
           ) =>
         {
           Some((
@@ -5003,7 +5013,7 @@ fn gateway_items_with_remote(
             vec![],
             format!(
               "漂移：Cloudflare 远端隧道入口规则与本地配置不一致（应为 {} 条规则）",
-              r.tunnel_rules().len()
+              r.tunnel_rules.len()
             ),
           ))
         }
@@ -10155,11 +10165,15 @@ mod tests {
     gw.spec.account = Some("cf".into());
     w.gateways.insert("tun".into(), gw);
     let mut route = route_fixture();
+    route.spec.hostname = "app.example.test".into();
     route.spec.gateway = Some("tun".into());
     w.routes.insert("app.example.test".into(), route);
 
     let net = Snapshot::default().net(&w);
     let rendered = snapshot::gateway_render(&w, &net, "tun").unwrap();
+    assert_eq!(rendered.config, serde_json::to_string_pretty(&json!([{
+      "hostname": "app.example.test", "service": format!("http://{}", rendered.sites[0].upstream)
+    }])).unwrap());
     let snap = Snapshot {
       world: w.clone(),
       tunnels: BTreeMap::from([(
@@ -10187,11 +10201,12 @@ mod tests {
     let hub = crate::hub::Hub::default();
 
     // 1. 远端规则与本地一致（忽略大小写）→ 零漂移。
-    let upper_rules: Vec<(String, String)> = rendered
-      .tunnel_rules()
-      .into_iter()
-      .map(|(h, s)| (h.to_ascii_uppercase(), s))
-      .collect();
+    let mut upper_rules = rendered.tunnel_rules.clone();
+    for rule in &mut upper_rules {
+      if let Some(host) = &mut rule.hostname {
+        host.make_ascii_uppercase();
+      }
+    }
     let matching = BTreeMap::from([(
       "tun".into(),
       RemoteTunnelState::Rules(upper_rules),
@@ -10224,12 +10239,13 @@ mod tests {
     assert!(b.steps.is_empty());
 
     // 3. 远端规则被手工改过 → 检出漂移并计划更新。
+    let mut drifted = rendered.tunnel_rules.clone();
+    drifted[0]
+      .origin_request
+      .insert("connectTimeout".into(), json!(12));
     let drifted = BTreeMap::from([(
       "tun".into(),
-      RemoteTunnelState::Rules(vec![(
-        "app.example.test".into(),
-        "http://127.0.0.1:9999".into(),
-      )]),
+      RemoteTunnelState::Rules(drifted),
     )]);
     let mut b = Builder::default();
     gateway_items_with_remote(
@@ -10262,6 +10278,54 @@ mod tests {
     assert_eq!(b.steps.len(), 1);
     assert!(b.items[0].reason.contains("找不到这条隧道"));
     assert!(b.warnings.iter().any(|w| w.contains("DNS")));
+
+    w.gateways.get_mut("tun").unwrap().spec.tunnel_origin = Some(
+      serde_json::from_value(json!({
+        "https": true,
+        "http_host_header": "default.origin.test",
+        "no_tls_verify": true,
+        "connect_timeout_secs": 15
+      }))
+      .unwrap(),
+    );
+    let route =
+      &mut w.routes.get_mut("app.example.test").unwrap().spec;
+    route.tunnel_origin = Some(
+      serde_json::from_value(json!({
+        "no_tls_verify": false,
+        "http2_origin": true
+      }))
+      .unwrap(),
+    );
+    route.paths = serde_json::from_value(json!([
+      {"path": "/api/*", "upstream": "127.0.0.1:8443"},
+      {"path": "/api/v1", "upstream": "127.0.0.1:9443", "upstream_host": "api.origin.test"}
+    ])).unwrap();
+    w.validate().unwrap();
+    let rendered = snapshot::gateway_render(&w, &net, "tun").unwrap();
+    let rules = &rendered.tunnel_rules;
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].path.as_deref(), Some("(?i)^/api/v1$"));
+    assert_eq!(rules[1].path.as_deref(), Some("(?i)^/api/.*$"));
+    assert_eq!(rules[2].path, None);
+    assert_eq!(rules[0].service, "https://127.0.0.1:9443");
+    assert_eq!(
+      rules[0].origin_request["httpHostHeader"],
+      "api.origin.test"
+    );
+    assert_eq!(
+      rules[2].origin_request["httpHostHeader"],
+      "default.origin.test"
+    );
+    assert_eq!(rules[2].origin_request["noTLSVerify"], false);
+    assert_eq!(rules[2].origin_request["http2Origin"], true);
+    assert_eq!(rules[2].origin_request["connectTimeout"], 15);
+
+    w.routes.get_mut("app.example.test").unwrap().spec.paths[0]
+      .strip_prefix = true;
+    assert!(
+      w.validate().unwrap_err().message.contains("strip_prefix")
+    );
   }
 
   #[tokio::test]

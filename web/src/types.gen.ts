@@ -1797,6 +1797,8 @@ export interface GatewaySpec {
    * caddy：可信上游代理（Cloudflare 官方网段、集群网关/组网地址、自定义 CIDR）。
    */
   trusted_proxies?: TrustedProxiesSpec | null;
+  tunnel_origin?: TunnelOriginSpec | null;
+  tunnel_protocol?: TunnelProtocol;
   /**
    * caddy：签一张 *.<zone>，这个入口上 zone 下一级的域名都用它。
    */
@@ -2734,7 +2736,7 @@ export interface PathRedirect {
  */
 export interface PathRoute {
   /**
-   * Caddy 的路径匹配：`/ws` 只匹配这个路径，`/api/*` 匹配前缀。
+   * `/ws` 只匹配这个路径，`/api/*` 匹配前缀。
    */
   path: string;
   /**
@@ -2757,6 +2759,7 @@ export interface PathRoute {
    * 不归 Wharf 管的上游，例如网关所在机器上的 `127.0.0.1:17891`。
    */
   upstream?: string | null;
+  upstream_host?: string | null;
 }
 
 export interface PendingCheck {
@@ -3415,6 +3418,7 @@ export interface RouteSpec {
   sso?: SsoSpec | null;
   tls_cert?: string | null;
   tls_key?: string | null;
+  tunnel_origin?: TunnelOriginSpec | null;
   /**
    * 不归 Wharf 管的上游，写网关所在机器能访问到的 `主机:端口`，例如 `127.0.0.1:7700`。
    */
@@ -4694,6 +4698,25 @@ export interface TrustedProxiesSpec {
    */
   cluster?: boolean;
 }
+
+/**
+ * 隧道回源参数。路由仅覆盖自己设置的字段。
+ */
+export interface TunnelOriginSpec {
+  connect_timeout_secs?: number | null;
+  http2_origin?: boolean | null;
+  http_host_header?: string | null;
+  https?: boolean | null;
+  keep_alive_timeout_secs?: number | null;
+  no_tls_verify?: boolean | null;
+  origin_server_name?: string | null;
+  tls_timeout_secs?: number | null;
+}
+
+/**
+ * cloudflared 到 Cloudflare 边缘的连接协议。
+ */
+export type TunnelProtocol = "auto" | "http2" | "quic";
 
 export interface Ulimit {
   hard: number;

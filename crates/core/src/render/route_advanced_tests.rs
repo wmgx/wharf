@@ -496,8 +496,12 @@ fn offline_route_caddy_and_tunnel_render() {
   let rendered =
     gateway_render(&world, &Net::default(), "cf").unwrap();
   assert_eq!(
-    rendered.tunnel_rules(),
-    vec![("gone.example.test".into(), "http_status:410".into())]
+    rendered.tunnel_rules,
+    vec![wharf_providers::TunnelRule {
+      hostname: Some("gone.example.test".into()),
+      service: "http_status:410".into(),
+      ..Default::default()
+    }]
   );
 }
 

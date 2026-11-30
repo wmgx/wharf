@@ -11,7 +11,7 @@ use wharf_api_types::{
     BuildSource, Change, EdgeAppSpec, Fleet, GatewayKind,
     GatewaySpec, GatewayTls, LinkMode, ManagedDnsSpec,
     RemoveServiceRoutes, RouteDnsMode, RouteSpec, ServerSettings,
-    ServiceSpec, Source, UpstreamProtocol,
+    ServiceSpec, Source, TunnelOriginSpec, UpstreamProtocol,
   },
   validate_name,
 };
@@ -30,6 +30,42 @@ use crate::{
   },
   db::{ResourceRow, Write, json_err},
 };
+
+fn validate_tunnel_origin(
+  target: &str,
+  origin: &TunnelOriginSpec,
+) -> Result<(), ApiError> {
+  if origin
+    .http_host_header
+    .as_deref()
+    .is_some_and(|host| !crate::caddy_validate::valid_http_host(host))
+  {
+    return Err(ApiError::invalid(format!(
+      "{target}：http_host_header 要写成主机或主机:端口"
+    )));
+  }
+  if origin
+    .origin_server_name
+    .as_deref()
+    .is_some_and(|host| !crate::caddy_validate::valid_host(host))
+  {
+    return Err(ApiError::invalid(format!(
+      "{target}：origin_server_name 要写成主机名或 IP"
+    )));
+  }
+  for (name, value) in [
+    ("connect_timeout_secs", origin.connect_timeout_secs),
+    ("tls_timeout_secs", origin.tls_timeout_secs),
+    ("keep_alive_timeout_secs", origin.keep_alive_timeout_secs),
+  ] {
+    if value.is_some_and(|seconds| !(1..=3600).contains(&seconds)) {
+      return Err(ApiError::invalid(format!(
+        "{target}：{name} 必须在 1 到 3600 秒之间"
+      )));
+    }
+  }
+  Ok(())
+}
 
 pub const KIND_SERVER: &str = "server";
 pub const KIND_SERVICE: &str = "service";
@@ -1217,21 +1253,35 @@ impl World {
     }
     let bad =
       |m: String| Err(ApiError::invalid(format!("路由 {host}：{m}")));
-    if self.route_gateways(route).iter().any(|gw| {
-      self
-        .gateways
-        .get(*gw)
-        .is_some_and(|g| g.spec.kind != GatewayKind::Caddy)
-    }) {
-      return bad("按路径转发只支持 caddy 网关".into());
-    }
+    let tunnel = self.route_gateways(route).iter().any(|gw| {
+      self.gateways[*gw].spec.kind == GatewayKind::CloudflareTunnel
+    });
     let mut seen = BTreeSet::new();
     for p in &route.paths {
       if let Err(message) = validate_route_path(&p.path) {
         return bad(format!("路径 {}：{message}", p.path));
       }
-      if !seen.insert(p.path.as_str()) {
+      let match_path = if tunnel {
+        p.path.to_ascii_lowercase()
+      } else {
+        p.path.clone()
+      };
+      if !seen.insert(match_path) {
         return bad(format!("路径 {} 重复", p.path));
+      }
+      if tunnel && (p.strip_prefix || p.rewrite.is_some()) {
+        return bad(format!(
+          "路径 {}：strip_prefix 和 rewrite 只支持 caddy 网关",
+          p.path
+        ));
+      }
+      if p.upstream_host.as_deref().is_some_and(|host| {
+        !crate::caddy_validate::valid_http_host(host)
+      }) {
+        return bad(format!(
+          "路径 {}：upstream_host 要写成主机或主机:端口",
+          p.path
+        ));
       }
       if p.strip_prefix && p.rewrite.is_some() {
         return bad(format!(
@@ -1707,6 +1757,17 @@ impl World {
           gateway.spec.kind,
           &mut tp.clone(),
         )?;
+      }
+      if let Some(origin) = &gateway.spec.tunnel_origin {
+        validate_tunnel_origin(&format!("网关 {name}"), origin)?;
+      }
+      if gateway.spec.kind != GatewayKind::CloudflareTunnel
+        && (!gateway.spec.tunnel_protocol.is_auto()
+          || gateway.spec.tunnel_origin.is_some())
+      {
+        return Err(ApiError::invalid(format!(
+          "网关 {name}：tunnel_protocol 和 tunnel_origin 只支持 cloudflare_tunnel 网关"
+        )));
       }
       if gateway.spec.kind == GatewayKind::CloudflareTunnel {
         let s = &gateway.spec;
@@ -2263,6 +2324,17 @@ impl World {
             "路由证书",
           )?;
         }
+      }
+      if let Some(origin) = &route.spec.tunnel_origin {
+        if self.route_gateways(&route.spec).iter().all(|name| {
+          self.gateways[*name].spec.kind
+            != GatewayKind::CloudflareTunnel
+        }) {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：tunnel_origin 只支持 cloudflare_tunnel 网关"
+          )));
+        }
+        validate_tunnel_origin(&format!("路由 {host}"), origin)?;
       }
       if is_wildcard_hostname(host) {
         if self.route_gateways(&route.spec).iter().any(|name| {
@@ -5200,6 +5272,8 @@ services:
         acme_ca: None,
         tls_cert: None,
         tls_key: None,
+        tunnel_protocol: Default::default(),
+        tunnel_origin: None,
       },
     }])
     .unwrap();
@@ -5256,6 +5330,8 @@ services:
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      tunnel_protocol: Default::default(),
+      tunnel_origin: None,
     };
     let route = |backup: &str| RouteSpec {
       hostname: "who.example.com".into(),

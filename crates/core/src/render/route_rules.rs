@@ -435,7 +435,7 @@ pub(super) fn render_response_headers(
   }
 }
 
-fn path_specificity_key(
+pub(crate) fn path_specificity_key(
   path: &str,
 ) -> (bool, std::cmp::Reverse<usize>, &str) {
   (
@@ -564,6 +564,7 @@ fn render_reverse_proxy_body(
   indent: &str,
   trusted_proxies: &[String],
   primary: bool,
+  upstream_host: Option<&str>,
 ) {
   if let Some(retry) = &site.upstream_retry {
     if retry.duration_secs != Some(0) {
@@ -658,12 +659,23 @@ fn render_reverse_proxy_body(
     }
     writeln!(out, "{indent}}}").unwrap();
   }
+  if let Some(host) = upstream_host {
+    writeln!(out, "{indent}header_up Host {host}").unwrap();
+  }
   for (name, value) in &site.headers.request_set {
-    writeln!(out, "{indent}header_up {name} {}", caddy_quote(value))
+    if upstream_host.is_none() || !name.eq_ignore_ascii_case("host") {
+      writeln!(
+        out,
+        "{indent}header_up {name} {}",
+        caddy_quote(value)
+      )
       .unwrap();
+    }
   }
   for name in &site.headers.request_remove {
-    writeln!(out, "{indent}header_up -{name}").unwrap();
+    if upstream_host.is_none() || !name.eq_ignore_ascii_case("host") {
+      writeln!(out, "{indent}header_up -{name}").unwrap();
+    }
   }
   if site.error_page_404.is_some() {
     let snippet = err404_snippet_name(&site.hostname);
@@ -743,6 +755,7 @@ pub(super) fn render_paths_and_upstreams(
           "\t\t\t",
           trusted_proxies,
           false,
+          p.upstream_host.as_deref(),
         );
         out.push_str("\t\t}\n\t}\n");
       } else if let Some(rewrite) = &p.rewrite {
@@ -765,6 +778,7 @@ pub(super) fn render_paths_and_upstreams(
           "\t\t\t",
           trusted_proxies,
           false,
+          p.upstream_host.as_deref(),
         );
         out.push_str("\t\t}\n\t}\n");
       } else {
@@ -780,6 +794,7 @@ pub(super) fn render_paths_and_upstreams(
           "\t\t\t",
           trusted_proxies,
           false,
+          p.upstream_host.as_deref(),
         );
         out.push_str("\t\t}\n\t}\n");
       }
@@ -795,6 +810,7 @@ pub(super) fn render_paths_and_upstreams(
         "\t\t",
         trusted_proxies,
         false,
+        p.upstream_host.as_deref(),
       );
       out.push_str("\t}\n");
     }
@@ -805,7 +821,14 @@ pub(super) fn render_paths_and_upstreams(
     format!("{} {}", site.upstream, site.upstream_backups.join(" "))
   };
   writeln!(out, "\treverse_proxy {upstreams} {{").unwrap();
-  render_reverse_proxy_body(out, site, "\t\t", trusted_proxies, true);
+  render_reverse_proxy_body(
+    out,
+    site,
+    "\t\t",
+    trusted_proxies,
+    true,
+    None,
+  );
   out.push_str("\t}\n}\n");
 }
 

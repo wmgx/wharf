@@ -13,7 +13,7 @@ use wharf_api_types::{
   view::SsoLoginState,
 };
 use wharf_providers::{
-  Credentials, DnsProvider, ProviderError, error::code,
+  Credentials, DnsProvider, ProviderError, TunnelRule, error::code,
 };
 
 use crate::{
@@ -917,6 +917,7 @@ pub struct GatewayRender {
   pub config: String,
   pub config_hash: String,
   pub sites: Vec<render::Site>,
+  pub tunnel_rules: Vec<TunnelRule>,
   pub forwards: Vec<(bool, u16, String)>,
   pub needs_acme_dns: bool,
   pub needs_link_cert: bool,
@@ -932,24 +933,6 @@ impl GatewayRender {
       "{} {}",
       self.compose_hash, self.config_hash
     ))
-  }
-
-  /// 隧道的入口规则：`(hostname, service)`。
-  pub fn tunnel_rules(&self) -> Vec<(String, String)> {
-    self
-      .sites
-      .iter()
-      .map(|s| {
-        let service = if s.disabled {
-          "http_status:503".into()
-        } else if s.offline {
-          "http_status:410".into()
-        } else {
-          format!("http://{}", s.upstream)
-        };
-        (s.hostname.clone(), service)
-      })
-      .collect()
   }
 }
 
@@ -1262,11 +1245,6 @@ fn gateway_render_inner(
         )),
       );
     }
-    if tunnel && !route.spec.paths.is_empty() {
-      return Err(ApiError::invalid(format!(
-        "路由 {host}：按路径转发只支持 caddy 网关"
-      )));
-    }
     let mut paths = Vec::new();
     for p in &route.spec.paths {
       let upstream = match (&p.service, &p.upstream) {
@@ -1294,6 +1272,7 @@ fn gateway_render_inner(
       paths.push(render::SitePath {
         path: p.path.clone(),
         upstream,
+        upstream_host: p.upstream_host.clone(),
         strip_prefix: p.strip_prefix,
         rewrite: p.rewrite.clone(),
       });
@@ -1504,6 +1483,7 @@ fn gateway_render_inner(
   let needs_link_cert = gateway.spec.kind == GatewayKind::Caddy
     && crate::link::caddy_site(world, net, name, &gateway.spec)?;
   let mut forwards: Vec<render::Layer4Render> = Vec::new();
+  let mut tunnel_rules = Vec::new();
   let (compose, config) = match gateway.spec.kind {
     GatewayKind::Caddy => {
       let gw_bans = net.ip_acl.banned_for_gateway(name);
@@ -1614,25 +1594,12 @@ fn gateway_render_inner(
       )
     }
     GatewayKind::CloudflareTunnel => {
-      let rules: Vec<serde_json::Value> = sites
-        .iter()
-        .map(|s| {
-          let service = if s.disabled {
-            "http_status:503".into()
-          } else if s.offline {
-            "http_status:410".into()
-          } else {
-            format!("http://{}", s.upstream)
-          };
-          serde_json::json!({
-            "hostname": s.hostname,
-            "service": service,
-          })
-        })
-        .collect();
+      tunnel_rules =
+        crate::tunnel::ingress_rules(world, &gateway.spec, &sites)?;
       (
         render::tunnel_compose(name, &gateway.spec, None),
-        serde_json::to_string_pretty(&rules).unwrap_or_default(),
+        serde_json::to_string_pretty(&tunnel_rules)
+          .unwrap_or_default(),
       )
     }
   };
@@ -1694,6 +1661,7 @@ fn gateway_render_inner(
     compose,
     config,
     sites,
+    tunnel_rules,
     forwards: forwards
       .into_iter()
       .map(|f| (f.udp, f.listen, f.upstream))
@@ -2257,6 +2225,7 @@ mod tests {
       config: config.to_string(),
       config_hash: render::hash(config),
       sites: Vec::new(),
+      tunnel_rules: Vec::new(),
       forwards: Vec::new(),
       needs_acme_dns: false,
       needs_link_cert: false,
