@@ -196,15 +196,18 @@ pub(crate) fn redact_and_truncate(
       && !k.contains("://")
     {
       let key_clean = k.trim_start_matches('-').to_ascii_lowercase();
-      if is_sensitive_key(&key_clean)
-        || wharf_api_types::secret_detect::detect_secret_value(v)
-          .is_some()
-      {
+      if is_sensitive_key(&key_clean) {
         out.push(format!("{k}=***"));
         continue;
       }
       if let Some(redacted_v) = redact_url_userinfo(v) {
         out.push(format!("{k}={redacted_v}"));
+        continue;
+      }
+      if wharf_api_types::secret_detect::detect_secret_value(v)
+        .is_some()
+      {
+        out.push(format!("{k}=***"));
         continue;
       }
     }
