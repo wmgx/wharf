@@ -2335,16 +2335,23 @@ async fn run_step_with_dns(
       )
       .await?;
     }
-    Step::EdgeDeploy { app, commit } => {
+    Step::EdgeDeploy {
+      app,
+      commit,
+      branch,
+      upload_only,
+      source,
+      message,
+    } => {
+      let preview_or_upload = branch.is_some() || *upload_only;
       let key = crate::edge_plan::deployed_key(app);
       let spec = &world
         .edge_apps
         .get(app)
         .ok_or_else(|| crate::edge::edge_not_found(app))?
         .spec;
-      if spec
-        .source
-        .as_ref()
+      let effective_src = source.as_ref().or(spec.source.as_ref());
+      if effective_src
         .and_then(|src| src.git.as_ref())
         .is_some_and(|git| git.user.is_some())
       {
@@ -2352,26 +2359,39 @@ async fn run_step_with_dns(
         state.hub.require_build_v2(&server)?;
       }
       let fingerprint = crate::edge_plan::fingerprint(app, spec);
-      let k = key.clone();
-      state
-        .db
-        .call(move |c| {
-          db::set_setting(c, &k, Some(crate::edge_plan::DEPLOYING))
-        })
-        .await?;
+      if !preview_or_upload {
+        let k = key.clone();
+        state
+          .db
+          .call(move |c| {
+            db::set_setting(c, &k, Some(crate::edge_plan::DEPLOYING))
+          })
+          .await?;
+      }
       crate::edge::deploy(
         state,
         &snap,
         app,
-        commit.clone(),
+        crate::edge::DeployOptions {
+          commit: commit.clone(),
+          branch: branch.clone(),
+          upload_only: *upload_only,
+          source: source.clone(),
+          message: message.clone(),
+        },
         &progress,
         cancel,
       )
       .await?;
-      state
-        .db
-        .call(move |c| db::set_setting(c, &key, Some(&fingerprint)))
-        .await?;
+      if !preview_or_upload {
+        state
+          .db
+          .call(move |c| db::set_setting(c, &key, Some(&fingerprint)))
+          .await?;
+      }
+    }
+    Step::EdgeSyncEnv { app } => {
+      crate::edge::sync_env(state, &snap, app, &progress).await?;
     }
     Step::EdgeAttach {
       hostname,
@@ -2386,9 +2406,37 @@ async fn run_step_with_dns(
     Step::EdgeDetach { domain } => {
       crate::edge::detach_domain(state, &snap, domain).await?;
     }
+    Step::EdgeAttachRoute { pattern, app } => {
+      crate::edge::attach_route(state, &snap, pattern, app).await?;
+    }
+    Step::EdgeDetachRoute { route } => {
+      crate::edge::detach_route(state, &snap, route).await?;
+    }
     Step::EdgeRollback { app, version } => {
       crate::edge::rollback(state, &snap, app, version, &progress)
         .await?;
+    }
+    Step::EdgeSplit {
+      app,
+      versions,
+      message,
+    } => {
+      let targets: Vec<wharf_providers::EdgeSplitTarget> = versions
+        .iter()
+        .map(|v| wharf_providers::EdgeSplitTarget {
+          version_id: v.version_id.clone(),
+          percentage: v.percentage,
+        })
+        .collect();
+      crate::edge::split(
+        state,
+        &snap,
+        app,
+        &targets,
+        message.as_deref(),
+        &progress,
+      )
+      .await?;
     }
     Step::ServiceDown {
       server,

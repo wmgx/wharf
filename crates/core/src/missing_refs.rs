@@ -376,6 +376,16 @@ pub(crate) fn collect_plan_missing(
         exists_secret(secret),
       );
     }
+    for secret in
+      crate::secret_policy::edge_env_secret_refs(&row.spec)
+    {
+      add(
+        "secret",
+        secret,
+        &format!("{source} env"),
+        exists_secret(secret),
+      );
+    }
   }
   for (name, row) in &desired.gateways {
     add(

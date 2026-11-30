@@ -280,13 +280,8 @@ pub fn other_secret_refs<'a>(
     }
   }
   for (app, row) in &world.edge_apps {
-    if row
-      .spec
-      .source
-      .as_ref()
-      .and_then(|s| s.git.as_ref())
-      .and_then(|git| git.token_secret.as_deref())
-      == Some(name)
+    if edge_git_token(&row.spec) == Some(name)
+      || edge_env_secret_refs(&row.spec).any(|s| s == name)
     {
       refs.push(format!("edge:{app}"));
     }
@@ -352,7 +347,9 @@ pub fn validate_restrictions(
       }
     }
     for (app, row) in &world.edge_apps {
-      if edge_git_token(&row.spec) == Some(name) {
+      if edge_git_token(&row.spec) == Some(name)
+        || edge_env_secret_refs(&row.spec).any(|s| s == name)
+      {
         return Err(restricted_error(
           name,
           allowed,
@@ -395,6 +392,20 @@ fn edge_git_token(
   spec: &wharf_api_types::spec::EdgeAppSpec,
 ) -> Option<&str> {
   spec.source.as_ref()?.git.as_ref()?.token_secret.as_deref()
+}
+
+pub fn edge_env_secret_refs(
+  spec: &wharf_api_types::spec::EdgeAppSpec,
+) -> impl Iterator<Item = &str> {
+  spec.env.values().flat_map(|text| {
+    placeholders_checked(text, false, false)
+      .filter_map(Result::ok)
+      .map(|p| p.name)
+  })
+}
+
+pub fn edge_env_has_secret(raw: &str) -> bool {
+  placeholders_checked(raw, false, false).any(|p| p.is_ok())
 }
 
 fn direct_refs<'a>(
@@ -532,8 +543,21 @@ pub fn validate_world(world: &World) -> Result<(), ApiError> {
     }
   }
   for (name, app) in &world.edge_apps {
+    let context = format!("边缘应用 {name}");
     if let Some(secret) = edge_git_token(&app.spec) {
-      reject_system_secret(secret, &format!("边缘应用 {name}"))?;
+      reject_system_secret(secret, &context)?;
+    }
+    for text in app.spec.env.values() {
+      for inner in render::placeholders(text) {
+        if inner.trim().starts_with('@') {
+          return Err(ApiError::invalid(format!(
+            "{context} 运行在 Cloudflare，环境变量不能引用内网服务 [[{inner}]]"
+          )));
+        }
+      }
+      for p in placeholders_checked(text, false, false) {
+        reject_system_secret(p?.name, &context)?;
+      }
     }
   }
   for (name, server) in &world.servers {
@@ -874,6 +898,15 @@ pub(crate) fn fleet_secret_refs(
       );
     }
   }
+  for spec in fleet.edge_apps.values() {
+    refs.extend(
+      edge_git_token(spec)
+        .into_iter()
+        .chain(edge_env_secret_refs(spec))
+        .filter(|n| !is_system_secret(n) && known.contains_key(*n))
+        .map(str::to_string),
+    );
+  }
   for task in fleet.tasks.values() {
     for text in task_templates(&task.how) {
       for p in placeholders_checked(text, false, false)
@@ -886,4 +919,65 @@ pub(crate) fn fleet_secret_refs(
     }
   }
   (refs, warnings)
+}
+
+#[cfg(test)]
+mod edge_env_tests {
+  use super::*;
+  use serde_json::json;
+  use wharf_api_types::spec::EdgeAppSpec;
+
+  #[test]
+  fn edge_env_secret_policy_and_restrictions() {
+    let make = |env: serde_json::Value| -> World {
+      let spec: EdgeAppSpec = serde_json::from_value(json!({
+        "account": "cf",
+        "kind": "worker",
+        "env": env,
+      }))
+      .unwrap();
+      let mut world = World::default();
+      world.edge_apps.insert(
+        "api".into(),
+        crate::world::EdgeRow { spec, version: 1 },
+      );
+      world
+    };
+
+    // 正常业务密钥通过，且被 other_secret_refs / fleet_secret_refs 收集
+    let ok = make(json!({"API_KEY": "[[MY_KEY]]", "MODE": "prod"}));
+    validate_world(&ok).unwrap();
+    assert_eq!(
+      other_secret_refs(&ok, std::iter::empty(), "MY_KEY"),
+      vec!["edge:api"]
+    );
+    let known = BTreeMap::from([("MY_KEY".into(), "v".into())]);
+    let fleet = wharf_api_types::spec::Fleet {
+      edge_apps: BTreeMap::from([(
+        "api".into(),
+        ok.edge_apps["api"].spec.clone(),
+      )]),
+      ..Default::default()
+    };
+    let (refs, _) = fleet_secret_refs(&fleet, &known);
+    assert!(refs.contains("MY_KEY"));
+
+    // 拒绝受限密钥（仅允许其他服务引用）
+    let mut restrictions = Restrictions::new();
+    restrictions
+      .insert("MY_KEY".into(), BTreeSet::from(["svc-a".into()]));
+    assert!(validate_restrictions(&ok, &restrictions).is_err());
+
+    // 拒绝系统密钥、FILE 挂载与内网服务引用
+    assert!(
+      validate_world(&make(json!({"X": "[[WHARF_LINK_TOKEN]]"})))
+        .is_err()
+    );
+    assert!(
+      validate_world(&make(json!({"X": "[[FILE:MY_KEY]]"}))).is_err()
+    );
+    assert!(
+      validate_world(&make(json!({"X": "[[@backend]]"}))).is_err()
+    );
+  }
 }

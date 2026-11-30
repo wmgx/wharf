@@ -6,7 +6,7 @@
 //! - Workers 的自定义域名由 Cloudflare 连同 DNS 一起管；Pages 的自定义域名要另外写 CNAME。
 
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   sync::{Arc, Mutex},
 };
 
@@ -14,8 +14,9 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::{
-  BoxFut, DnsRecordSpec, DnsRecordType, EdgeKind, EdgeProject,
-  EdgeProvider, EdgeVersion, WorkerScript,
+  BoxFut, DnsRecordSpec, DnsRecordType, EdgeEnvVar, EdgeKind,
+  EdgeProject, EdgeProvider, EdgeSplitTarget, EdgeVersion,
+  EdgeVersionEnv, WorkerScript,
   error::{ProviderError, code},
   match_zone,
 };
@@ -150,7 +151,7 @@ impl CloudflareEdge {
     );
     let deployments =
       self.get_opt(&format!("{base}/deployments")).await?;
-    let (active, last) = worker_deployment_index(
+    let (active, last, percentages) = worker_deployment_index(
       deployments
         .as_ref()
         .and_then(|d| d["result"]["deployments"].as_array())
@@ -170,6 +171,7 @@ impl CloudflareEdge {
         .iter()
         .filter_map(|v| {
           let id = str_of(&v["id"])?;
+          let percentage = percentages.get(&id).copied();
           Some(EdgeVersion {
             active: active.contains(&id),
             last_deployed_at: last.get(&id).cloned(),
@@ -179,6 +181,9 @@ impl CloudflareEdge {
             source: str_of(&v["metadata"]["source"]),
             message: str_of(&v["annotations"]["workers/message"]),
             url: None,
+            env: None,
+            branch: None,
+            percentage,
           })
         })
         .collect(),
@@ -249,10 +254,11 @@ impl CloudflareEdge {
     )
   }
 
-  async fn pages_versions(
+  async fn pages_versions_env(
     &self,
     account: &str,
     name: &str,
+    env: EdgeVersionEnv,
   ) -> Result<Vec<EdgeVersion>> {
     let base = format!(
       "/accounts/{}/pages/projects/{}",
@@ -262,9 +268,13 @@ impl CloudflareEdge {
     let project = self.get(&base).await?;
     let canonical =
       str_of(&project["result"]["canonical_deployment"]["id"]);
-    let data = self
-      .get(&format!("{base}/deployments?env=production"))
-      .await?;
+    let query = match env {
+      EdgeVersionEnv::Production => "?env=production",
+      EdgeVersionEnv::Preview => "?env=preview",
+      EdgeVersionEnv::All => "",
+    };
+    let data =
+      self.get(&format!("{base}/deployments{query}")).await?;
     Ok(
       data["result"]
         .as_array()
@@ -273,6 +283,13 @@ impl CloudflareEdge {
         .filter_map(|d| pages_version(d, canonical.as_deref()))
         .collect(),
     )
+  }
+
+  async fn worker_routes(&self, zone_id: &str) -> Result<Vec<Value>> {
+    let data = self
+      .get(&format!("/zones/{}/workers/routes", segment(zone_id)?))
+      .await?;
+    Ok(data["result"].as_array().cloned().unwrap_or_default())
   }
 }
 
@@ -296,23 +313,28 @@ fn pages_version(
       &d["deployment_trigger"]["metadata"]["commit_message"],
     ),
     url: str_of(&d["url"]),
+    env: str_of(&d["environment"]),
+    branch: str_of(&d["deployment_trigger"]["metadata"]["branch"]),
+    percentage: None,
   })
 }
 
 fn worker_deployment_index(
   deployments: &[Value],
-) -> (Vec<String>, BTreeMap<String, String>) {
+) -> (Vec<String>, BTreeMap<String, String>, BTreeMap<String, f64>) {
   let mut deployments: Vec<_> = deployments.iter().collect();
   deployments.sort_by_key(|d| {
     std::cmp::Reverse(d["created_on"].as_str().unwrap_or_default())
   });
   let mut active = Vec::new();
   let mut last = BTreeMap::new();
+  let mut percentages = BTreeMap::new();
   for (index, deployment) in deployments.into_iter().enumerate() {
     for version in
       deployment["versions"].as_array().into_iter().flatten()
     {
-      if version["percentage"].as_f64().is_some_and(|p| p <= 0.0) {
+      let pct = version["percentage"].as_f64();
+      if pct.is_some_and(|p| p <= 0.0) {
         continue;
       }
       let Some(id) = str_of(&version["version_id"]) else {
@@ -320,6 +342,9 @@ fn worker_deployment_index(
       };
       if index == 0 {
         active.push(id.clone());
+        if let Some(p) = pct {
+          percentages.insert(id.clone(), p);
+        }
       }
       if let Some(time) = deployment["created_on"]
         .as_str()
@@ -329,7 +354,7 @@ fn worker_deployment_index(
       }
     }
   }
-  (active, last)
+  (active, last, percentages)
 }
 
 fn str_of(v: &Value) -> Option<String> {
@@ -410,6 +435,118 @@ fn host_segment(hostname: &str) -> Result<&str> {
     return Err(ProviderError::invalid("域名不合法"));
   }
   Ok(hostname)
+}
+
+/// 提取 Worker Route Pattern（如 `example.test/api/*` 或 `*.example.test/v1/*`）对应的 zone 主机名。
+pub fn route_host(pattern: &str) -> Result<&str> {
+  if pattern.is_empty()
+    || pattern.contains("://")
+    || pattern.contains(char::is_whitespace)
+    || pattern.contains('?')
+    || pattern.contains('#')
+  {
+    return Err(ProviderError::invalid(format!(
+      "Worker 路由模式 {pattern} 不合法"
+    )));
+  }
+  let Some((host, _path)) = pattern.split_once('/') else {
+    return Err(ProviderError::invalid(format!(
+      "Worker 路由模式 {pattern} 需要包含路径（如 example.test/api/*）"
+    )));
+  };
+  let bare = host.strip_prefix("*.").unwrap_or(host);
+  if bare.is_empty()
+    || !bare.contains('.')
+    || bare.starts_with('.')
+    || bare.ends_with('.')
+    || bare.contains("..")
+    || !bare
+      .bytes()
+      .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+  {
+    return Err(ProviderError::invalid(format!(
+      "Worker 路由模式 {pattern} 的主机名不合法"
+    )));
+  }
+  Ok(bare)
+}
+
+/// 生成 Worker `PATCH /settings` 请求体：仅更新 Wharf 托管的 `plain_text` 变量，
+/// 完整保留未纳管绑定并通过 `keep_bindings: ["secret_text"]` 保护全部加密密钥。
+pub fn worker_env_patch(
+  settings: Option<&Value>,
+  vars: &[EdgeEnvVar],
+  remove: &[String],
+) -> Option<Value> {
+  let existing = settings
+    .and_then(|s| s["bindings"].as_array())
+    .cloned()
+    .unwrap_or_default();
+  let non_secret_before: Vec<Value> = existing
+    .iter()
+    .filter(|b| b["type"].as_str() != Some("secret_text"))
+    .cloned()
+    .collect();
+  let touched: BTreeSet<&str> = vars
+    .iter()
+    .map(|v| v.name.as_str())
+    .chain(remove.iter().map(String::as_str))
+    .collect();
+  let mut bindings: Vec<Value> = non_secret_before
+    .iter()
+    .filter(|b| {
+      b["name"].as_str().is_none_or(|n| !touched.contains(n))
+    })
+    .cloned()
+    .collect();
+  for var in vars.iter().filter(|v| !v.secret) {
+    bindings.push(json!({
+      "type": "plain_text",
+      "name": var.name,
+      "text": var.value,
+    }));
+  }
+  if bindings == non_secret_before {
+    return None;
+  }
+  Some(json!({
+    "bindings": bindings,
+    "keep_bindings": ["secret_text"],
+  }))
+}
+
+/// 生成 Pages `PATCH /pages/projects/{name}` 的环境变量补丁（同时更新 production 与 preview）。
+pub fn pages_env_patch(
+  vars: &[EdgeEnvVar],
+  remove: &[String],
+) -> Option<Value> {
+  let mut env_vars = serde_json::Map::new();
+  let keep: BTreeSet<&str> =
+    vars.iter().map(|v| v.name.as_str()).collect();
+  for key in remove {
+    if !keep.contains(key.as_str()) {
+      env_vars.insert(key.clone(), Value::Null);
+    }
+  }
+  for var in vars {
+    env_vars.insert(
+      var.name.clone(),
+      json!({
+        "type": if var.secret { "secret_text" } else { "plain_text" },
+        "value": var.value,
+      }),
+    );
+  }
+  if env_vars.is_empty() {
+    return None;
+  }
+  let map = Value::Object(env_vars);
+  Some(json!({
+    "deployment_configs": {
+      "production": { "env_vars": map.clone() },
+      "preview": { "env_vars": map },
+    }
+  }))
 }
 
 /// 上传单文件 Worker 的 metadata：沿用现有设置，保留现有绑定。
@@ -591,6 +728,60 @@ impl EdgeProvider for CloudflareEdge {
     })
   }
 
+  fn upload_worker_version<'a>(
+    &'a self,
+    name: &'a str,
+    script: &'a WorkerScript,
+    message: Option<&'a str>,
+  ) -> BoxFut<'a, String> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      let base = format!(
+        "/accounts/{}/workers/scripts/{}",
+        segment(&account)?,
+        segment(name)?
+      );
+      let settings =
+        self.get_opt(&format!("{base}/settings")).await?;
+      let mut meta = upload_metadata(
+        script,
+        settings.as_ref().map(|s| &s["result"]),
+      );
+      if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+        meta["annotations"] = json!({ "workers/message": msg });
+      }
+      let meta = serde_json::to_vec(&meta)
+        .map_err(|e| ProviderError::internal(e.to_string()))?;
+      let (part, content_type) = if script.modules {
+        (script.filename.as_str(), "application/javascript+module")
+      } else {
+        ("script", "application/javascript")
+      };
+      let resp = self
+        .client
+        .send_multipart(
+          Method::POST,
+          &format!("{base}/versions"),
+          &[
+            ("metadata", "blob", "application/json", &meta),
+            (
+              part,
+              &script.filename,
+              content_type,
+              script.content.as_bytes(),
+            ),
+          ],
+        )
+        .await?;
+      str_of(&resp["result"]["id"]).ok_or_else(|| {
+        ProviderError::new(
+          code::PROVIDER_RESPONSE,
+          "Cloudflare 上传 Worker 版本未返回版本 id",
+        )
+      })
+    })
+  }
+
   fn ensure_pages<'a>(
     &'a self,
     name: &'a str,
@@ -612,10 +803,11 @@ impl EdgeProvider for CloudflareEdge {
     })
   }
 
-  fn versions<'a>(
+  fn versions_env<'a>(
     &'a self,
     kind: EdgeKind,
     name: &'a str,
+    env: EdgeVersionEnv,
   ) -> BoxFut<'a, Vec<EdgeVersion>> {
     Box::pin(async move {
       let account = self.account().await?;
@@ -623,7 +815,9 @@ impl EdgeProvider for CloudflareEdge {
         EdgeKind::Worker => {
           self.worker_versions(&account, name).await
         }
-        EdgeKind::Pages => self.pages_versions(&account, name).await,
+        EdgeKind::Pages => {
+          self.pages_versions_env(&account, name, env).await
+        }
       }
     })
   }
@@ -676,6 +870,152 @@ impl EdgeProvider for CloudflareEdge {
           )
         }
       }
+    })
+  }
+
+  fn split_worker<'a>(
+    &'a self,
+    name: &'a str,
+    versions: &'a [EdgeSplitTarget],
+    message: Option<&'a str>,
+  ) -> BoxFut<'a, ()> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      let body = json!({
+        "strategy": "percentage",
+        "versions": versions
+          .iter()
+          .map(|v| json!({
+            "version_id": v.version_id,
+            "percentage": v.percentage,
+          }))
+          .collect::<Vec<_>>(),
+        "annotations": {
+          "workers/message": message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("Wharf 灰度分流"),
+        },
+      });
+      self
+        .client
+        .call(
+          Method::POST,
+          &format!(
+            "/accounts/{}/workers/scripts/{}/deployments",
+            segment(&account)?,
+            segment(name)?
+          ),
+          Some(&body),
+        )
+        .await?;
+      Ok(())
+    })
+  }
+
+  fn sync_env<'a>(
+    &'a self,
+    kind: EdgeKind,
+    name: &'a str,
+    vars: &'a [EdgeEnvVar],
+    remove: &'a [String],
+  ) -> BoxFut<'a, ()> {
+    Box::pin(async move {
+      let account = self.account().await?;
+      match kind {
+        EdgeKind::Worker => {
+          let base = format!(
+            "/accounts/{}/workers/scripts/{}",
+            segment(&account)?,
+            segment(name)?
+          );
+          let settings =
+            self.get_opt(&format!("{base}/settings")).await?;
+          let existing_secrets: BTreeSet<String> = settings
+            .as_ref()
+            .and_then(|s| s["result"]["bindings"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"].as_str() == Some("secret_text"))
+            .filter_map(|b| str_of(&b["name"]))
+            .collect();
+          if let Some(patch) = worker_env_patch(
+            settings.as_ref().map(|s| &s["result"]),
+            vars,
+            remove,
+          ) {
+            let body = serde_json::to_vec(&patch)
+              .map_err(|e| ProviderError::internal(e.to_string()))?;
+            self
+              .client
+              .send_multipart(
+                Method::PATCH,
+                &format!("{base}/settings"),
+                &[("settings", "blob", "application/json", &body)],
+              )
+              .await?;
+          }
+          let drop_secrets: BTreeSet<&str> = remove
+            .iter()
+            .map(String::as_str)
+            .chain(
+              vars
+                .iter()
+                .filter(|v| !v.secret)
+                .map(|v| v.name.as_str()),
+            )
+            .collect();
+          for key in drop_secrets {
+            if !existing_secrets.contains(key) {
+              continue;
+            }
+            match self
+              .client
+              .call(
+                Method::DELETE,
+                &format!("{base}/secrets/{}", segment(key)?),
+                None,
+              )
+              .await
+            {
+              Ok(_) => {}
+              Err(e) if CloudflareClient::is_not_found(&e) => {}
+              Err(e) => return Err(e),
+            }
+          }
+          for var in vars.iter().filter(|v| v.secret) {
+            self
+              .client
+              .call(
+                Method::PUT,
+                &format!("{base}/secrets"),
+                Some(&json!({
+                  "name": var.name,
+                  "text": var.value,
+                  "type": "secret_text",
+                })),
+              )
+              .await?;
+          }
+        }
+        EdgeKind::Pages => {
+          let Some(patch) = pages_env_patch(vars, remove) else {
+            return Ok(());
+          };
+          self
+            .client
+            .call(
+              Method::PATCH,
+              &format!(
+                "/accounts/{}/pages/projects/{}",
+                segment(&account)?,
+                segment(name)?
+              ),
+              Some(&patch),
+            )
+            .await?;
+        }
+      }
+      Ok(())
     })
   }
 
@@ -809,6 +1149,101 @@ impl EdgeProvider for CloudflareEdge {
     })
   }
 
+  fn attach_route<'a>(
+    &'a self,
+    name: &'a str,
+    pattern: &'a str,
+  ) -> BoxFut<'a, String> {
+    Box::pin(async move {
+      let host = route_host(pattern)?;
+      let zone_id = self.zone_id(host).await?;
+      let existing = self.worker_routes(&zone_id).await?;
+      if let Some(found) = existing
+        .iter()
+        .find(|r| r["pattern"].as_str() == Some(pattern))
+      {
+        if found["script"].as_str() == Some(name) {
+          return str_of(&found["id"]).ok_or_else(|| {
+            ProviderError::new(
+              code::PROVIDER_RESPONSE,
+              format!("Cloudflare 路由 {pattern} 缺少 id"),
+            )
+          });
+        }
+        let owner = found["script"].as_str().unwrap_or("其他脚本");
+        return Err(ProviderError::new(
+          code::FOREIGN_CONFLICT,
+          format!(
+            "Cloudflare 上路由 {pattern} 已绑定到 Worker {owner}，拒绝覆盖"
+          ),
+        ));
+      }
+      let resp = self
+        .client
+        .call(
+          Method::POST,
+          &format!("/zones/{}/workers/routes", segment(&zone_id)?),
+          Some(&json!({
+            "pattern": pattern,
+            "script": name,
+          })),
+        )
+        .await?;
+      str_of(&resp["result"]["id"]).ok_or_else(|| {
+        ProviderError::new(
+          code::PROVIDER_RESPONSE,
+          format!("Cloudflare 创建路由 {pattern} 未返回 id"),
+        )
+      })
+    })
+  }
+
+  fn detach_route<'a>(
+    &'a self,
+    name: &'a str,
+    pattern: &'a str,
+    remote_id: Option<&'a str>,
+  ) -> BoxFut<'a, ()> {
+    Box::pin(async move {
+      let host = route_host(pattern)?;
+      let zone_id = self.zone_id(host).await?;
+      let id = if let Some(id) = remote_id.filter(|id| !id.is_empty())
+      {
+        id.to_string()
+      } else {
+        let existing = self.worker_routes(&zone_id).await?;
+        let Some(id) = existing
+          .iter()
+          .find(|r| {
+            r["pattern"].as_str() == Some(pattern)
+              && r["script"].as_str() == Some(name)
+          })
+          .and_then(|r| str_of(&r["id"]))
+        else {
+          return Ok(());
+        };
+        id
+      };
+      match self
+        .client
+        .call(
+          Method::DELETE,
+          &format!(
+            "/zones/{}/workers/routes/{}",
+            segment(&zone_id)?,
+            segment(&id)?
+          ),
+          None,
+        )
+        .await
+      {
+        Ok(_) => Ok(()),
+        Err(e) if CloudflareClient::is_not_found(&e) => Ok(()),
+        Err(e) => Err(e),
+      }
+    })
+  }
+
   fn domain_dns(
     &self,
     kind: EdgeKind,
@@ -902,11 +1337,15 @@ fn worker_deployment_index_tracks_all_traffic_history() {
     {"created_on":"t3", "versions":[{"version_id":"v3", "percentage":50}, {"version_id":"v4", "percentage":50}, {"version_id":"v2", "percentage":0}]},
     {"created_on":"t2", "versions":[{"version_id":"v3", "percentage":100}]}
   ]);
-  let (active, last) = worker_deployment_index(d.as_array().unwrap());
+  let (active, last, percentages) =
+    worker_deployment_index(d.as_array().unwrap());
   assert_eq!(active, ["v3", "v4"]);
   assert_eq!(last["v1"], "t1");
   assert_eq!(last["v3"], "t3");
   assert!(!last.contains_key("v2"));
+  assert_eq!(percentages.get("v3"), Some(&50.0));
+  assert_eq!(percentages.get("v4"), Some(&50.0));
+  assert!(!percentages.contains_key("v2"));
 }
 
 #[cfg(test)]
@@ -941,4 +1380,110 @@ fn pages_history_counts_only_served_production_deployments() {
       .last_deployed_at
       .is_none()
   );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_env_sync_and_pages_env_patch_preserve_unmanaged() {
+  let settings = json!({
+    "bindings": [
+      { "type": "kv_namespace", "name": "KV", "namespace_id": "ns1" },
+      { "type": "plain_text", "name": "DASHBOARD_VAR", "text": "keep-me" },
+      { "type": "plain_text", "name": "OLD_WHARF", "text": "old" },
+      { "type": "secret_text", "name": "DASHBOARD_SECRET" },
+    ]
+  });
+  let vars = vec![
+    EdgeEnvVar {
+      name: "MODE".into(),
+      value: "prod".into(),
+      secret: false,
+    },
+    EdgeEnvVar {
+      name: "API_TOKEN".into(),
+      value: "tok-123".into(),
+      secret: true,
+    },
+  ];
+  let patch = worker_env_patch(
+    Some(&settings),
+    &vars,
+    &["OLD_WHARF".to_string()],
+  )
+  .unwrap();
+  assert_eq!(patch["keep_bindings"], json!(["secret_text"]));
+  let bindings = patch["bindings"].as_array().unwrap();
+  assert!(bindings.iter().any(|b| b["name"] == "KV"));
+  assert!(bindings.iter().any(|b| b["name"] == "DASHBOARD_VAR"));
+  assert!(!bindings.iter().any(|b| b["name"] == "OLD_WHARF"));
+  assert!(
+    bindings
+      .iter()
+      .any(|b| b["name"] == "MODE" && b["text"] == "prod")
+  );
+  assert!(!bindings.iter().any(|b| b["name"] == "API_TOKEN"));
+
+  // 仅更新加密 secret 且未触碰明文绑定时无需 PATCH /settings
+  let secret_only = vec![EdgeEnvVar {
+    name: "API_TOKEN".into(),
+    value: "tok-456".into(),
+    secret: true,
+  }];
+  assert!(
+    worker_env_patch(Some(&settings), &secret_only, &[]).is_none()
+  );
+
+  // Pages 同时更新 production 与 preview，移除键写 null
+  let pages =
+    pages_env_patch(&vars, &["OLD_WHARF".to_string()]).unwrap();
+  for env in ["production", "preview"] {
+    let ev = &pages["deployment_configs"][env]["env_vars"];
+    assert_eq!(ev["OLD_WHARF"], Value::Null);
+    assert_eq!(
+      ev["MODE"],
+      json!({"type": "plain_text", "value": "prod"})
+    );
+    assert_eq!(
+      ev["API_TOKEN"],
+      json!({"type": "secret_text", "value": "tok-123"})
+    );
+  }
+}
+
+#[cfg(test)]
+#[test]
+fn worker_route_host_extracts_wildcard_and_plain_hosts() {
+  assert_eq!(
+    route_host("example.test/api/*").unwrap(),
+    "example.test"
+  );
+  assert_eq!(
+    route_host("*.sub.example.test/v1/*").unwrap(),
+    "sub.example.test"
+  );
+  assert!(route_host("https://example.test/api/*").is_err());
+  assert!(route_host("example.test").is_err());
+  assert!(route_host("example.test/api?x=1").is_err());
+  assert!(route_host("localhost/api/*").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn pages_preview_versions_and_worker_split_percentages() {
+  let preview = json!({
+    "id": "dep-preview-1",
+    "created_on": "2026-11-30T00:00:00Z",
+    "environment": "preview",
+    "url": "https://feat-1.site.pages.dev",
+    "latest_stage": {"status": "success"},
+    "deployment_trigger": {
+      "type": "ad_hoc",
+      "metadata": {"branch": "feat-1", "commit_message": "preview build"}
+    }
+  });
+  let v = pages_version(&preview, Some("dep-prod-1")).unwrap();
+  assert!(!v.active);
+  assert_eq!(v.env.as_deref(), Some("preview"));
+  assert_eq!(v.branch.as_deref(), Some("feat-1"));
+  assert_eq!(v.url.as_deref(), Some("https://feat-1.site.pages.dev"));
 }

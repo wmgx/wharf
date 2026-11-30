@@ -52,6 +52,8 @@ pub struct Snapshot {
   pub tunnels: BTreeMap<String, db::TunnelRow>,
   /// 已绑定到边缘应用的自定义域名。
   pub edge_domains: Vec<db::EdgeDomainRow>,
+  /// 已绑定到边缘应用的 Worker 子路径路由。
+  pub edge_routes: Vec<db::EdgeRouteRow>,
   /// 边缘应用的同步结果。
   pub edge_cache: BTreeMap<String, crate::edge_sync::AppCache>,
   /// 厂商账号里的 Workers / Pages（最近一次同步）。
@@ -77,6 +79,8 @@ pub struct Snapshot {
   pub edge_expected: BTreeMap<String, db::EdgeExpected>,
   /// 边缘应用上次发布成功的配置指纹（或"发布中"）。
   pub edge_deployed: BTreeMap<String, String>,
+  /// 边缘应用上次同步成功的环境变量摘要（含托管键列表，不含明文值）。
+  pub edge_env: BTreeMap<String, String>,
   /// 连通性探测结果。
   pub reach: db::Reach,
 }
@@ -284,11 +288,13 @@ pub(crate) async fn load_inner(
         imports: db::imports(c)?,
         tunnels: db::tunnels(c)?,
         edge_domains: db::edge_domains(c)?,
+        edge_routes: db::edge_routes(c)?,
         edge_cache: BTreeMap::new(),
         edge_accounts: BTreeMap::new(),
         edge_checked: BTreeMap::new(),
         edge_expected: db::edge_expected(c)?,
         edge_deployed: db::settings_with_prefix(c, "edge.deployed.")?,
+        edge_env: db::settings_with_prefix(c, "edge.env.")?,
         reach: db::reach(c)?,
       }
       .with_edge_cache(db::edge_cache(c)?),

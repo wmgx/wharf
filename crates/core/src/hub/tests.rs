@@ -64,6 +64,7 @@ fn old_hello_has_no_host_shell_capability() {
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    edge_v2,
     gateway_probe,
     frpc_reload,
     ..
@@ -110,6 +111,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!obs_v1);
   assert!(!host_units_v2);
   assert!(!safe_upgrade);
+  assert!(!edge_v2);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -207,6 +209,7 @@ fn old_core_ignores_new_hello_capability() {
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    edge_v2: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -559,6 +562,7 @@ impl Hub {
         obs_v1: false,
         host_units_v2: false,
         safe_upgrade: false,
+        edge_v2: false,
         upgrade_only: false,
       },
     );
@@ -751,6 +755,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    edge_v2: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -853,6 +858,7 @@ fn probe_connection(
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    edge_v2: false,
     upgrade_only: false,
   };
   (conn, rx)
@@ -862,6 +868,12 @@ impl Hub {
   pub(crate) fn set_obs_v1(&self, server: &str, enabled: bool) {
     if let Some(conn) = lock(&self.conns).get_mut(server) {
       conn.obs_v1 = enabled;
+    }
+  }
+
+  pub(crate) fn enable_mock_edge_v2(&self, server: &str) {
+    if let Some(conn) = lock(&self.conns).get_mut(server) {
+      conn.edge_v2 = true;
     }
   }
 }

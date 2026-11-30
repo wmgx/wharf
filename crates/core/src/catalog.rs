@@ -734,6 +734,12 @@ fn collect_refs(
       {
         add("edge", app, "source.git.token_secret", "uses_secret");
       }
+      if kind == "secret"
+        && crate::secret_policy::edge_env_secret_refs(spec)
+          .any(|s| s == name)
+      {
+        add("edge", app, "env", "uses_secret");
+      }
     }
     for (account, host) in &snap.account_links {
       if kind == "route" && host == name {
@@ -1008,6 +1014,9 @@ fn search_snapshot_with_all(
       add("edge", name, "name", name);
       for domain in &row.spec.domains {
         add("edge", name, "domains", domain);
+      }
+      for route in &row.spec.routes {
+        add("edge", name, "routes", route);
       }
     }
     for (id, row) in &world.bookmarks {

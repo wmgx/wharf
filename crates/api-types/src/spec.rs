@@ -1972,6 +1972,9 @@ pub struct EdgeSource {
   /// pages：要发布的目录（相对代码目录）。不填时有构建命令用 `dist`，否则用代码目录本身。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub output: Option<String>,
+  /// 覆盖默认构建镜像（默认 `node:22-slim`，bun 项目默认 `oven/bun:1-slim`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub build_image: Option<String>,
 }
 
 /// 边缘应用：Cloudflare Workers / Pages。没有端口、数据卷、迁移、备份。
@@ -1994,6 +1997,12 @@ pub struct EdgeAppSpec {
   /// 绑定的自定义域名，不经过网关。Worker 的 DNS 由 Cloudflare 管；Pages 由 Wharf 写 CNAME。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub domains: Vec<String>,
+  /// Worker 子路径路由匹配模式（如 `example.test/api/*`），走标准 plan/apply 管理；仅 Worker 支持。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub routes: Vec<String>,
+  /// 环境变量。值里可用 `[[SECRET_NAME]]` 引用密钥；纯文本写明文变量，含 `[[密钥]]` 的写加密 secret，发布及密钥轮换时自动同步到 Cloudflare。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub env: BTreeMap<String, String>,
 }
 
 impl EdgeAppSpec {

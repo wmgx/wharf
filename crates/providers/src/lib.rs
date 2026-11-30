@@ -354,7 +354,7 @@ pub struct EdgeProject {
   pub deployed_by: Option<String>,
 }
 
-/// One version (Worker) or production deployment (Pages).
+/// One version (Worker) or deployment (Pages).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeVersion {
   pub id: String,
@@ -364,6 +364,32 @@ pub struct EdgeVersion {
   pub message: Option<String>,
   pub active: bool,
   pub url: Option<String>,
+  pub env: Option<String>,
+  pub branch: Option<String>,
+  pub percentage: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EdgeVersionEnv {
+  #[default]
+  Production,
+  Preview,
+  All,
+}
+
+/// One resolved environment variable or encrypted secret synced to an edge app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeEnvVar {
+  pub name: String,
+  pub value: String,
+  pub secret: bool,
+}
+
+/// Traffic split entry for Cloudflare Workers percentage deployments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeSplitTarget {
+  pub version_id: String,
+  pub percentage: u8,
 }
 
 /// The main module of a Worker.
@@ -403,17 +429,35 @@ pub trait EdgeProvider: Send + Sync {
     script: &'a WorkerScript,
   ) -> BoxFut<'a, ()>;
 
+  /// Upload a single file Worker as a new inactive version (does not route 100% traffic).
+  fn upload_worker_version<'a>(
+    &'a self,
+    name: &'a str,
+    script: &'a WorkerScript,
+    message: Option<&'a str>,
+  ) -> BoxFut<'a, String>;
+
   /// Create the Pages project if missing.
   fn ensure_pages<'a>(
     &'a self,
     name: &'a str,
   ) -> BoxFut<'a, EdgeProject>;
 
-  /// Newest first.
+  /// Newest first (production deployments for Pages).
   fn versions<'a>(
     &'a self,
     kind: EdgeKind,
     name: &'a str,
+  ) -> BoxFut<'a, Vec<EdgeVersion>> {
+    self.versions_env(kind, name, EdgeVersionEnv::Production)
+  }
+
+  /// Newest first, filtered by environment for Pages.
+  fn versions_env<'a>(
+    &'a self,
+    kind: EdgeKind,
+    name: &'a str,
+    env: EdgeVersionEnv,
   ) -> BoxFut<'a, Vec<EdgeVersion>>;
 
   fn rollback<'a>(
@@ -422,6 +466,24 @@ pub trait EdgeProvider: Send + Sync {
     name: &'a str,
     version: &'a str,
   ) -> BoxFut<'a, String>;
+
+  /// Route Worker traffic across one or more versions by percentage (sum == 100).
+  fn split_worker<'a>(
+    &'a self,
+    name: &'a str,
+    versions: &'a [EdgeSplitTarget],
+    message: Option<&'a str>,
+  ) -> BoxFut<'a, ()>;
+
+  /// Sync Wharf-managed environment variables and secrets, removing only previously
+  /// Wharf-managed keys listed in `remove` while preserving unmanaged bindings.
+  fn sync_env<'a>(
+    &'a self,
+    kind: EdgeKind,
+    name: &'a str,
+    vars: &'a [EdgeEnvVar],
+    remove: &'a [String],
+  ) -> BoxFut<'a, ()>;
 
   /// Custom hostnames bound to the project.
   fn domains<'a>(
@@ -446,6 +508,21 @@ pub trait EdgeProvider: Send + Sync {
     kind: EdgeKind,
     name: &'a str,
     hostname: &'a str,
+  ) -> BoxFut<'a, ()>;
+
+  /// Attach a Worker route pattern (e.g. `example.test/api/*`), returning its remote route id.
+  fn attach_route<'a>(
+    &'a self,
+    name: &'a str,
+    pattern: &'a str,
+  ) -> BoxFut<'a, String>;
+
+  /// Detach a Worker route pattern. No-op if not bound.
+  fn detach_route<'a>(
+    &'a self,
+    name: &'a str,
+    pattern: &'a str,
+    remote_id: Option<&'a str>,
   ) -> BoxFut<'a, ()>;
 
   /// The DNS record a custom hostname needs, when the provider does not

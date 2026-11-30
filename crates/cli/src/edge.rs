@@ -110,6 +110,27 @@ pub enum EdgeCmd {
     /// Pages 发布的目录，默认有构建命令时 `dist`，没有时代码目录本身。
     #[arg(long)]
     output: Option<String>,
+    /// 覆盖默认构建镜像（空串恢复默认；bun 项目默认 `oven/bun:1-slim`）。
+    #[arg(long)]
+    build_image: Option<String>,
+    /// 环境变量 `K=V`（支持 `[[密钥]]`），可重复传。
+    #[arg(long = "env")]
+    env: Vec<String>,
+    /// 移除指定的环境变量键，可重复传。
+    #[arg(long)]
+    rm_env: Vec<String>,
+    /// Pages：发布到指定预览分支（不动生产环境，直接执行）。
+    #[arg(long, conflicts_with = "upload_only")]
+    branch: Option<String>,
+    /// Worker：只上传新版本不切线上流量（配合 `wharf edge split` 灰度，直接执行）。
+    #[arg(long, conflicts_with = "branch")]
+    upload_only: bool,
+    /// Worker `--upload-only` 时的版本备注。
+    #[arg(long)]
+    message: Option<String>,
+    /// `--branch` / `--upload-only` 直接执行时不等待完成。
+    #[arg(long)]
+    no_wait: bool,
     /// 执行 wrangler 的服务器，默认挑一台在线的海外服务器。
     #[arg(long)]
     server: Option<String>,
@@ -121,14 +142,28 @@ pub enum EdgeCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
-  /// 按现在的代码来源再发布一次（git 来源取最新）。
+  /// 按现在的代码来源再发布一次（git 来源取最新）；支持 `--branch` 与 `--upload-only`。
   Redeploy {
     name: String,
+    /// Pages：发布到指定预览分支，不动生产环境。
+    #[arg(long, conflicts_with = "upload_only")]
+    branch: Option<String>,
+    /// Worker：只上传新版本不切线上流量。
+    #[arg(long, conflicts_with = "branch")]
+    upload_only: bool,
+    /// Worker `--upload-only` 时的版本备注。
+    #[arg(long)]
+    message: Option<String>,
     #[arg(long)]
     no_wait: bool,
   },
   /// 厂商那边的版本，新的在前。
-  Versions { name: String },
+  Versions {
+    name: String,
+    /// Pages 版本范围：`production`（默认）、`preview` 或 `all`。
+    #[arg(long, value_parser = ["production", "preview", "all"])]
+    env: Option<String>,
+  },
   /// 以线上为准：线上版本被别处改过时，把现在的线上版本记为 Wharf 期望的版本。
   Accept { name: String },
   /// 回滚到上一个版本，或 `--to` 指定的版本。
@@ -139,7 +174,19 @@ pub enum EdgeCmd {
     #[arg(long)]
     no_wait: bool,
   },
-  /// 不再纳管（厂商那边的项目保留，Wharf 绑定的域名会解绑）。
+  /// Worker 按比例灰度分流，例如 `wharf edge split api <旧版>=90 <新版>=10`；切回全量传 `<版本>=100`。
+  Split {
+    name: String,
+    /// `<版本ID或前缀>=<整数百分比>`，总和须为 100。
+    #[arg(required = true)]
+    weights: Vec<String>,
+    /// 本次灰度分流说明。
+    #[arg(long)]
+    message: Option<String>,
+    #[arg(long)]
+    no_wait: bool,
+  },
+  /// 不再纳管（厂商那边的项目保留，Wharf 绑定的域名和路由会解绑）。
   Rm {
     name: String,
     #[command(flatten)]
@@ -148,6 +195,12 @@ pub enum EdgeCmd {
   /// 自定义域名：不经过网关，直接绑定到 Worker / Pages。
   #[command(subcommand)]
   Domain(DomainCmd),
+  /// Worker 子路径路由（Route Pattern，如 `example.test/api/*`）。
+  #[command(subcommand)]
+  Route(EdgeRouteCmd),
+  /// 边缘应用环境变量与 `[[密钥]]` 引用（同步到 Cloudflare）。
+  #[command(subcommand)]
+  Env(EdgeEnvCmd),
 }
 
 #[derive(Subcommand)]
@@ -163,6 +216,48 @@ pub enum DomainCmd {
   Remove {
     name: String,
     hostname: String,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+}
+
+#[derive(Subcommand)]
+pub enum EdgeRouteCmd {
+  /// 列出已配置的 Worker 子路径路由。
+  List { name: String },
+  /// 绑定 Worker 子路径路由，例如 `example.test/api/*`。
+  Add {
+    name: String,
+    pattern: String,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+  /// 解绑 Worker 子路径路由。
+  Remove {
+    name: String,
+    pattern: String,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+}
+
+#[derive(Subcommand)]
+pub enum EdgeEnvCmd {
+  /// 查看边缘应用已配置的环境变量（密钥显示为 `[[密钥名]]` 引用）。
+  List { name: String },
+  /// 设置一个或多个环境变量 `K=V`（支持 `[[密钥名]]`）。生成计划。
+  Set {
+    name: String,
+    #[arg(required = true)]
+    pairs: Vec<String>,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+  /// 移除一个或多个环境变量。生成计划。
+  Rm {
+    name: String,
+    #[arg(required = true)]
+    keys: Vec<String>,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -247,6 +342,8 @@ pub async fn edge(
         source: None,
         builder: None,
         domains: Vec::new(),
+        routes: Vec::new(),
+        env: Default::default(),
       };
       let applied = apply.apply;
       changes(
@@ -294,12 +391,140 @@ pub async fn edge(
       kind,
       build,
       output,
+      build_image,
+      env,
+      rm_env,
+      branch,
+      upload_only,
+      message,
+      no_wait,
       server,
       project,
       account,
       apply,
     } => {
       let existing = existing(c, &name).await?;
+      if branch.is_some() || upload_only {
+        if !env.is_empty() || !rm_env.is_empty() {
+          return Err(
+            ApiError::invalid(
+              "--branch / --upload-only 是一次性发布，请用 wharf edge env set/rm 修改环境变量",
+            )
+            .into(),
+          );
+        }
+        let app = existing.ok_or_else(|| {
+          ApiError::not_found(format!(
+            "边缘应用 {name} 尚未纳管，无法直接发布预览分支或上传版本"
+          ))
+          .with_hint(format!(
+            "请先执行 wharf edge deploy {name} --apply 创建或 wharf edge import 导入"
+          ))
+        })?;
+        let app_kind = app.spec.kind;
+        if branch.is_some() && app_kind != EdgeKind::Pages {
+          return Err(
+            ApiError::invalid(format!(
+              "{name} 是 Worker，不支持 --branch 预览分支"
+            ))
+            .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf edge split 灰度")
+            .into(),
+          );
+        }
+        if upload_only && app_kind != EdgeKind::Worker {
+          return Err(
+            ApiError::invalid(format!(
+              "{name} 是 Pages，不支持 --upload-only"
+            ))
+            .with_hint("Pages 请使用 --branch <分支> 发布预览分支")
+            .into(),
+          );
+        }
+        let old = app.spec.source;
+        let git_options = git_ref.is_some()
+          || git_token_secret.is_some()
+          || git_user.is_some();
+        let has_override = script.is_some()
+          || dir.is_some()
+          || git.is_some()
+          || git_options
+          || path.is_some()
+          || build.is_some()
+          || output.is_some()
+          || build_image.is_some();
+        let source = if has_override {
+          let effective_path = edge_path(path, old.as_ref());
+          let old_git = old.as_ref().and_then(|o| o.git.as_ref());
+          let mut src = match (script, dir, git) {
+            (Some(file), _, _) => script_source(c, &file).await?,
+            (None, _, Some(repo)) => EdgeSource {
+              git: Some(merge_git(
+                old_git,
+                &repo,
+                git_ref,
+                git_token_secret,
+                git_user,
+              )),
+              path: effective_path,
+              ..EdgeSource::default()
+            },
+            (None, Some(dir), None) => {
+              local_source(
+                c,
+                app_kind,
+                &dir,
+                old.as_ref(),
+                effective_path.as_deref(),
+              )
+              .await?
+            }
+            (None, None, None) => {
+              let mut src = old.clone().ok_or_else(|| {
+                ApiError::invalid(format!(
+                  "边缘应用 {name} 没有代码来源，请传 --dir / --script / --git"
+                ))
+              })?;
+              if src.script.is_none() {
+                src.path = effective_path;
+              }
+              if let Some(git) = old_git
+                && git_options
+              {
+                src.git = Some(merge_git(
+                  Some(git),
+                  &git.repo,
+                  git_ref,
+                  git_token_secret,
+                  git_user,
+                ));
+              }
+              src
+            }
+          };
+          src.build = build
+            .or_else(|| old.as_ref().and_then(|o| o.build.clone()));
+          src.output = output
+            .or_else(|| old.as_ref().and_then(|o| o.output.clone()));
+          src.build_image =
+            edge_build_image(build_image, old.as_ref());
+          Some(src)
+        } else {
+          None
+        };
+        let r: ApplyResponse = c
+          .post(
+            &format!("/api/edge/{}/redeploy", seg(&name)),
+            &json!({
+              "branch": branch,
+              "upload_only": upload_only,
+              "source": source,
+              "message": message,
+            }),
+          )
+          .await?;
+        return finish_task(c, &r.run_id, !no_wait, j).await;
+      }
+
       let kind = match (kind.as_deref(), &existing) {
         (Some("pages"), _) => EdgeKind::Pages,
         (Some(_), _) => EdgeKind::Worker,
@@ -328,6 +553,9 @@ pub async fn edge(
         || path.is_some()
         || build.is_some()
         || output.is_some()
+        || build_image.is_some()
+        || !env.is_empty()
+        || !rm_env.is_empty()
         || server.is_some()
         || account.is_some()
         || project.is_some();
@@ -404,12 +632,23 @@ pub async fn edge(
         build.or_else(|| old.as_ref().and_then(|o| o.build.clone()));
       source.output = output
         .or_else(|| old.as_ref().and_then(|o| o.output.clone()));
+      source.build_image =
+        edge_build_image(build_image, old.as_ref());
       let base = existing.map(|e| e.spec);
       let account = match (account, &base) {
         (Some(a), _) => a,
         (None, Some(b)) => b.account.clone(),
         (None, None) => pick_account(c, None).await?,
       };
+      let mut env_map =
+        base.as_ref().map(|b| b.env.clone()).unwrap_or_default();
+      for pair in &env {
+        let (k, v) = parse_env_pair(pair)?;
+        env_map.insert(k, v);
+      }
+      for key in &rm_env {
+        env_map.remove(key.trim());
+      }
       let spec = EdgeAppSpec {
         account,
         kind,
@@ -419,28 +658,66 @@ pub async fn edge(
         source: Some(source),
         builder: server
           .or_else(|| base.as_ref().and_then(|b| b.builder.clone())),
-        domains: base.map(|b| b.domains).unwrap_or_default(),
+        domains: base
+          .as_ref()
+          .map(|b| b.domains.clone())
+          .unwrap_or_default(),
+        routes: base.map(|b| b.routes).unwrap_or_default(),
+        env: env_map,
       };
       changes(c, vec![Change::UpsertEdgeApp { name, spec }], apply, j)
         .await
     }
-    EdgeCmd::Redeploy { name, no_wait } => {
+    EdgeCmd::Redeploy {
+      name,
+      branch,
+      upload_only,
+      message,
+      no_wait,
+    } => {
       let r: ApplyResponse = c
         .post(
           &format!("/api/edge/{}/redeploy", seg(&name)),
-          &json!({}),
+          &json!({
+            "branch": branch,
+            "upload_only": upload_only,
+            "message": message,
+          }),
         )
         .await?;
       finish_task(c, &r.run_id, !no_wait, j).await
     }
-    EdgeCmd::Versions { name } => {
+    EdgeCmd::Versions { name, env } => {
+      let query = match env.as_deref() {
+        Some(e) => format!("sync=1&env={e}"),
+        None => "sync=1".to_string(),
+      };
       let v: Vec<EdgeVersionView> = c
-        .get(&format!("/api/edge/{}/versions?sync=1", seg(&name)))
+        .get(&format!("/api/edge/{}/versions?{query}", seg(&name)))
         .await?;
       out(j, &v, |v| {
         for x in v {
+          let pct = x
+            .percentage
+            .map(|p| format!("{p:.0}%"))
+            .unwrap_or_default();
+          let env_tag = match (x.env.as_deref(), x.branch.as_deref())
+          {
+            (Some(e), Some(b)) => format!("[{e}/{b}] "),
+            (Some(e), None) => format!("[{e}] "),
+            (None, Some(b)) => format!("[{b}] "),
+            (None, None) => String::new(),
+          };
+          let extra_url = if x.env.as_deref() == Some("preview") {
+            x.url
+              .as_deref()
+              .map(|u| format!("  {u}"))
+              .unwrap_or_default()
+          } else {
+            String::new()
+          };
           println!(
-            "{} {:<12} {:<20} {:<10} {}",
+            "{} {:<12} {:<5} {:<20} {:<10} {env_tag}{}{extra_url}",
             if x.active {
               "*"
             } else if x.last_deployed_at.is_none() {
@@ -449,6 +726,7 @@ pub async fn edge(
               " "
             },
             &x.id[..12.min(x.id.len())],
+            pct,
             x.created_at.get(..19).unwrap_or(&x.created_at),
             x.source.as_deref().unwrap_or("-"),
             x.message.as_deref().unwrap_or("")
@@ -466,6 +744,27 @@ pub async fn edge(
         .post(
           &format!("/api/edge/{}/rollback", seg(&name)),
           &json!({ "version": to }),
+        )
+        .await?;
+      finish_task(c, &r.run_id, !no_wait, j).await
+    }
+    EdgeCmd::Split {
+      name,
+      weights,
+      message,
+      no_wait,
+    } => {
+      let parsed = parse_split_weights(&weights)?;
+      let versions: Vec<_> = parsed
+        .into_iter()
+        .map(|(version, percentage)| {
+          json!({ "version": version, "percentage": percentage })
+        })
+        .collect();
+      let r: ApplyResponse = c
+        .post(
+          &format!("/api/edge/{}/split", seg(&name)),
+          &json!({ "versions": versions, "message": message }),
         )
         .await?;
       finish_task(c, &r.run_id, !no_wait, j).await
@@ -509,6 +808,124 @@ pub async fn edge(
       changes(c, vec![Change::UpsertEdgeApp { name, spec }], apply, j)
         .await
     }
+    EdgeCmd::Route(cmd) => match cmd {
+      EdgeRouteCmd::List { name } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        out(
+          j,
+          &json!({ "edge": name, "routes": v.spec.routes }),
+          |_| {
+            if v.spec.routes.is_empty() {
+              println!("{name} 没有配置 Worker 子路径路由");
+            } else {
+              for r in &v.spec.routes {
+                println!("{r}");
+              }
+            }
+          },
+        );
+        Ok(())
+      }
+      EdgeRouteCmd::Add {
+        name,
+        pattern,
+        apply,
+      } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let pattern = pattern.trim().to_string();
+        let mut spec = v.spec;
+        if !spec.routes.contains(&pattern) {
+          spec.routes.push(pattern);
+        } else if !j {
+          println!("没有变化");
+          return Ok(());
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+      EdgeRouteCmd::Remove {
+        name,
+        pattern,
+        apply,
+      } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let pattern = pattern.trim();
+        let mut spec = v.spec;
+        let before = spec.routes.len();
+        spec.routes.retain(|r| r != pattern);
+        if spec.routes.len() == before && !j {
+          println!("没有变化");
+          return Ok(());
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+    },
+    EdgeCmd::Env(cmd) => match cmd {
+      EdgeEnvCmd::List { name } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        out(j, &json!({ "edge": name, "env": v.spec.env }), |_| {
+          if v.spec.env.is_empty() {
+            println!("{name} 没有配置环境变量");
+          } else {
+            for (k, val) in &v.spec.env {
+              println!("{k}={val}");
+            }
+          }
+        });
+        Ok(())
+      }
+      EdgeEnvCmd::Set { name, pairs, apply } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let mut spec = v.spec;
+        for pair in &pairs {
+          let (k, val) = parse_env_pair(pair)?;
+          spec.env.insert(k, val);
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+      EdgeEnvCmd::Rm { name, keys, apply } => {
+        let v: EdgeAppView =
+          c.get(&format!("/api/edge/{}", seg(&name))).await?;
+        let mut spec = v.spec;
+        let before = spec.env.len();
+        for key in &keys {
+          spec.env.remove(key.trim());
+        }
+        if spec.env.len() == before && !j {
+          println!("没有变化");
+          return Ok(());
+        }
+        changes(
+          c,
+          vec![Change::UpsertEdgeApp { name, spec }],
+          apply,
+          j,
+        )
+        .await
+      }
+    },
   }
 }
 
@@ -635,6 +1052,72 @@ fn edge_path(
   }
 }
 
+fn edge_build_image(
+  image: Option<String>,
+  old: Option<&EdgeSource>,
+) -> Option<String> {
+  match image {
+    Some(img) => (!img.trim().is_empty()).then_some(img),
+    None => old.and_then(|o| o.build_image.clone()),
+  }
+}
+
+fn parse_env_pair(pair: &str) -> Result<(String, String), ApiError> {
+  let Some((k, v)) = pair.split_once('=') else {
+    return Err(ApiError::invalid(format!(
+      "环境变量参数 {pair} 格式不对，需要 K=V"
+    )));
+  };
+  let key = k.trim();
+  if key.is_empty() {
+    return Err(ApiError::invalid("环境变量名不能为空"));
+  }
+  Ok((key.to_string(), v.to_string()))
+}
+
+fn parse_split_weights(
+  weights: &[String],
+) -> Result<Vec<(String, u8)>, ApiError> {
+  if weights.is_empty() {
+    return Err(ApiError::invalid(
+      "至少需要提供一个 <版本>=<比例>，例如 abc123=90 def456=10",
+    ));
+  }
+  let mut total: u32 = 0;
+  let mut out = Vec::with_capacity(weights.len());
+  for raw in weights {
+    let Some((ver, pct_str)) = raw.split_once('=') else {
+      return Err(ApiError::invalid(format!(
+        "分流参数 {raw} 格式不对，需要 <版本>=<百分比>"
+      )));
+    };
+    let ver = ver.trim();
+    if ver.is_empty() {
+      return Err(ApiError::invalid(format!(
+        "分流参数 {raw} 缺少版本 ID"
+      )));
+    }
+    let pct: u8 = pct_str.trim().parse().map_err(|_| {
+      ApiError::invalid(format!(
+        "分流比例 {pct_str} 不是有效的整数百分比（1–100）"
+      ))
+    })?;
+    if pct == 0 || pct > 100 {
+      return Err(ApiError::invalid(format!(
+        "版本 {ver} 的比例 {pct} 不合法，须在 1 到 100 之间"
+      )));
+    }
+    total += u32::from(pct);
+    out.push((ver.to_string(), pct));
+  }
+  if total != 100 {
+    return Err(ApiError::invalid(format!(
+      "灰度分流比例总和须为 100，当前为 {total}"
+    )));
+  }
+  Ok(out)
+}
+
 fn reusable_edge_source(
   old: Option<&EdgeSource>,
   adjust: bool,
@@ -749,5 +1232,89 @@ mod source_tests {
     );
     assert_eq!(edge_path(None, Some(&old)).as_deref(), Some("docs"));
     assert_eq!(edge_path(Some(".".into()), Some(&old)), None);
+  }
+
+  #[test]
+  fn edge_p26_5_cli_parsing_and_split_weights() {
+    use clap::Parser;
+
+    for argv in [
+      &["wharf", "edge", "env", "list", "api"][..],
+      &[
+        "wharf",
+        "edge",
+        "env",
+        "set",
+        "api",
+        "MODE=prod",
+        "KEY=[[S]]",
+      ],
+      &["wharf", "edge", "env", "rm", "api", "MODE"],
+      &["wharf", "edge", "route", "list", "api"],
+      &["wharf", "edge", "route", "add", "api", "example.test/api/*"],
+      &[
+        "wharf",
+        "edge",
+        "route",
+        "remove",
+        "api",
+        "example.test/api/*",
+      ],
+      &["wharf", "edge", "deploy", "site", "--branch", "feat-1"],
+      &[
+        "wharf",
+        "edge",
+        "deploy",
+        "api",
+        "--upload-only",
+        "--message",
+        "canary",
+      ],
+      &[
+        "wharf",
+        "edge",
+        "deploy",
+        "site",
+        "--build-image",
+        "oven/bun:1-slim",
+      ],
+      &["wharf", "edge", "versions", "site", "--env", "all"],
+      &["wharf", "edge", "split", "api", "aaa=90", "bbb=10"],
+    ] {
+      assert!(
+        crate::Cli::try_parse_from(argv).is_ok(),
+        "failed to parse: {argv:?}"
+      );
+    }
+
+    // --branch 与 --upload-only 互斥
+    assert!(
+      crate::Cli::try_parse_from([
+        "wharf",
+        "edge",
+        "deploy",
+        "api",
+        "--branch",
+        "feat-1",
+        "--upload-only",
+      ])
+      .is_err()
+    );
+
+    assert_eq!(
+      parse_split_weights(&["aaa=90".into(), "bbb=10".into()])
+        .unwrap(),
+      vec![("aaa".into(), 90), ("bbb".into(), 10)]
+    );
+    assert!(
+      parse_split_weights(&["aaa=80".into(), "bbb=10".into()])
+        .is_err()
+    );
+    assert!(
+      parse_split_weights(&["aaa=0".into(), "bbb=100".into()])
+        .is_err()
+    );
+    assert!(parse_split_weights(&["aaa".into()]).is_err());
+    assert_eq!(edge_build_image(Some("".into()), None), None);
   }
 }

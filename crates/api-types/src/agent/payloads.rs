@@ -1104,6 +1104,15 @@ pub struct EdgeBuildJob {
   /// 作为环境变量传入（NPM_CONFIG_REGISTRY 等）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub build_env: BTreeMap<String, String>,
+  /// 覆盖默认构建镜像。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub build_image: Option<String>,
+  /// Worker：仅上传新版本（`wrangler versions upload`），不切 100% 线上流量。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub upload_only: bool,
+  /// Worker 仅上传版本时的备注。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub message: Option<String>,
   pub pull: PullPolicy,
 }
 
@@ -1112,6 +1121,12 @@ pub struct EdgeBuildResult {
   /// git 来源实际发布的 commit。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub commit: Option<String>,
+  /// Worker `upload_only` 时新上传的版本 id。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub version_id: Option<String>,
+  /// 预览分支或新上传版本的预览地址。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preview_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

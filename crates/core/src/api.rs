@@ -739,6 +739,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/edge/{name}/rollback",
       post(crate::edge_api::rollback),
     )
+    .route("/api/edge/{name}/split", post(crate::edge_api::split))
     .route(
       "/api/edge/{name}/redeploy",
       post(crate::edge_api::redeploy),
@@ -3042,14 +3043,20 @@ async fn secret_rotation_response(
     crate::secret_import::affected(&snap.world, |secret| {
       secret == name
     });
-  let needs_plan =
-    !affected_services.is_empty() || !affected_gateways.is_empty();
+  let affected_edge_apps =
+    crate::secret_import::affected_edge_apps(&snap.world, |secret| {
+      secret == name
+    });
+  let needs_plan = !affected_services.is_empty()
+    || !affected_gateways.is_empty()
+    || !affected_edge_apps.is_empty();
   Ok(RotateSecretResponse {
     other_refs: secret.other_refs.clone(),
     secret,
     needs_plan,
     affected_services,
     affected_gateways,
+    affected_edge_apps,
     suggest: needs_plan
       .then(|| "wharf plan".into())
       .into_iter()

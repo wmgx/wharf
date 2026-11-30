@@ -1250,11 +1250,19 @@ export interface EdgeAppSpec {
    * 绑定的自定义域名，不经过网关。Worker 的 DNS 由 Cloudflare 管；Pages 由 Wharf 写 CNAME。
    */
   domains?: string[];
+  /**
+   * 环境变量。值里可用 `[[SECRET_NAME]]` 引用密钥；纯文本写明文变量，含 `[[密钥]]` 的写加密 secret，发布及密钥轮换时自动同步到 Cloudflare。
+   */
+  env?: Record<string, string>;
   kind: EdgeKind;
   /**
    * 厂商那边的脚本名 / 项目名。不填时等于边缘应用的名字。
    */
   project?: string | null;
+  /**
+   * Worker 子路径路由匹配模式（如 `example.test/api/*`），走标准 plan/apply 管理；仅 Worker 支持。
+   */
+  routes?: string[];
   /**
    * 不填表示只纳管：Wharf 显示状态、管域名、回滚，不发布代码。
    */
@@ -1330,6 +1338,10 @@ export interface EdgeSource {
    * pages：构建命令，例如 `npm run build`。不填就是静态目录。
    */
   build?: string | null;
+  /**
+   * 覆盖默认构建镜像（默认 `node:22-slim`，bun 项目默认 `oven/bun:1-slim`）。
+   */
+  build_image?: string | null;
   git?: GitSource | null;
   /**
    * pages：要发布的目录（相对代码目录）。不填时有构建命令用 `dist`，否则用代码目录本身。
@@ -1358,10 +1370,22 @@ export interface EdgeVersionView {
    * 正在线上的版本。
    */
   active: boolean;
+  /**
+   * Pages 对应的分支名。
+   */
+  branch?: string | null;
   created_at: string;
+  /**
+   * Pages 部署环境：`production` 或 `preview`。
+   */
+  env?: string | null;
   id: string;
   last_deployed_at?: string | null;
   message?: string | null;
+  /**
+   * Worker 当前灰度流量比例（0–100）。
+   */
+  percentage?: number | null;
   /**
    * `wrangler`、`dashboard`、`api` 等。
    */

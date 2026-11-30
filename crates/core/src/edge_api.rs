@@ -11,11 +11,12 @@ use serde::Deserialize;
 use wharf_api_types::{
   ApiError,
   plan::ApplyResponse,
-  spec::EdgeKind,
+  spec::{EdgeKind, EdgeSource},
   view::{
     EdgeAppView, EdgeProjectView, EdgeScript, EdgeVersionView, Perm,
   },
 };
+use wharf_providers::EdgeVersionEnv;
 
 use crate::{
   api::ApiResult,
@@ -23,7 +24,7 @@ use crate::{
   auth::Auth,
   edge::{self, edge_not_found},
   edge_sync,
-  planner::Step,
+  planner::{EdgeSplitEntry, Step},
   snapshot::{self, Snapshot, with_timeout},
   state::AppState,
   views,
@@ -193,14 +194,39 @@ pub async fn script(
   }))
 }
 
+#[derive(Deserialize, Default)]
+pub struct VersionsQuery {
+  #[serde(default, deserialize_with = "flag")]
+  sync: bool,
+  #[serde(default)]
+  env: Option<String>,
+}
+
 /// `GET /api/edge/{name}/versions`：厂商那边的版本，新的在前。
 pub async fn versions(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
-  Query(q): Query<SyncQuery>,
+  Query(q): Query<VersionsQuery>,
 ) -> ApiResult<Vec<EdgeVersionView>> {
   auth.require(Perm::Read)?;
+  let env = match q.env.as_deref() {
+    None | Some("production") => EdgeVersionEnv::Production,
+    Some("preview") => EdgeVersionEnv::Preview,
+    Some("all") => EdgeVersionEnv::All,
+    Some(other) => {
+      return Err(
+        ApiError::invalid(format!(
+          "不支持的版本环境 {other}，可选：production、preview、all"
+        ))
+        .into(),
+      );
+    }
+  };
+  if env != EdgeVersionEnv::Production {
+    let snap = snapshot::load(&s.db).await?;
+    return Ok(Json(edge::versions_env(&snap, &name, env).await?));
+  }
   let snap = synced(&s, &name, q.sync).await?;
   Ok(Json(
     snap
@@ -242,11 +268,26 @@ pub async fn rollback(
   ))
 }
 
-/// `POST /api/edge/{name}/redeploy`：按现在的代码来源再发布一次（git 来源取最新）。
-pub async fn redeploy(
+#[derive(Deserialize, Default)]
+pub struct SplitWeight {
+  version: String,
+  percentage: u8,
+}
+
+#[derive(Deserialize, Default)]
+pub struct SplitRequest {
+  #[serde(default)]
+  versions: Vec<SplitWeight>,
+  #[serde(default)]
+  message: Option<String>,
+}
+
+/// `POST /api/edge/{name}/split`：Worker 按比例灰度分流。
+pub async fn split(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Json(req): Json<SplitRequest>,
 ) -> ApiResult<ApplyResponse> {
   auth.require(Perm::Apply)?;
   let snap = snapshot::load(&s.db).await?;
@@ -255,7 +296,80 @@ pub async fn redeploy(
     .edge_apps
     .get(&name)
     .ok_or_else(|| edge_not_found(&name))?;
-  if app.spec.source.is_none() {
+  if app.spec.kind != EdgeKind::Worker {
+    return Err(
+      ApiError::invalid(format!(
+        "{name} 是 Pages，不支持按比例灰度分流"
+      ))
+      .with_hint(
+        "Pages 请使用 wharf edge deploy <应用> --branch <分支> 发布预览分支",
+      )
+      .into(),
+    );
+  }
+  let list = edge::versions(&snap, &name).await?;
+  let pairs: Vec<(String, u8)> = req
+    .versions
+    .into_iter()
+    .map(|w| (w.version, w.percentage))
+    .collect();
+  let resolved = edge::resolve_split_targets(&name, &list, &pairs)?;
+  let entries: Vec<EdgeSplitEntry> = resolved
+    .into_iter()
+    .map(|t| EdgeSplitEntry {
+      version_id: t.version_id,
+      percentage: t.percentage,
+    })
+    .collect();
+  Ok(Json(
+    start_task_by(
+      s.clone(),
+      format!("灰度分流 {name}"),
+      Step::EdgeSplit {
+        app: name,
+        versions: entries,
+        message: req.message,
+      },
+      Some(crate::apply::format_actor(&auth)),
+    )
+    .await?,
+  ))
+}
+
+#[derive(Deserialize, Default)]
+pub struct RedeployRequest {
+  #[serde(default)]
+  branch: Option<String>,
+  #[serde(default)]
+  upload_only: bool,
+  #[serde(default)]
+  source: Option<EdgeSource>,
+  #[serde(default)]
+  message: Option<String>,
+}
+
+/// `POST /api/edge/{name}/redeploy`：按现在的代码来源再发布一次，或发布 Pages 预览分支 / Worker 仅上传版本。
+pub async fn redeploy(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+  body: Option<Json<RedeployRequest>>,
+) -> ApiResult<ApplyResponse> {
+  auth.require(Perm::Apply)?;
+  let req = body.map(|Json(r)| r).unwrap_or_default();
+  if req.branch.is_some() && req.upload_only {
+    return Err(
+      ApiError::invalid("--branch 和 --upload-only 不能同时使用")
+        .into(),
+    );
+  }
+  let snap = snapshot::load(&s.db).await?;
+  let app = snap
+    .world
+    .edge_apps
+    .get(&name)
+    .ok_or_else(|| edge_not_found(&name))?;
+  if req.source.is_none() && app.spec.source.is_none() {
     return Err(
       ApiError::invalid(format!(
         "边缘应用 {name} 只纳管，没有代码来源"
@@ -264,13 +378,54 @@ pub async fn redeploy(
       .into(),
     );
   }
+  if let Some(src) = &req.source {
+    edge::validate_source(
+      &format!("边缘应用 {name}"),
+      app.spec.kind,
+      src,
+    )?;
+  }
+  let branch = if let Some(raw) = &req.branch {
+    if app.spec.kind != EdgeKind::Pages {
+      return Err(
+        ApiError::invalid(format!(
+          "{name} 是 Worker，不支持 --branch 预览分支"
+        ))
+        .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf edge split 灰度")
+        .into(),
+      );
+    }
+    Some(edge::validate_branch(raw)?)
+  } else {
+    None
+  };
+  if req.upload_only && app.spec.kind != EdgeKind::Worker {
+    return Err(
+      ApiError::invalid(format!(
+        "{name} 是 Pages，不支持 --upload-only"
+      ))
+      .with_hint("Pages 请使用 --branch <分支> 发布预览分支")
+      .into(),
+    );
+  }
+  let title = if let Some(b) = &branch {
+    format!("发布预览分支 {name} ({b})")
+  } else if req.upload_only {
+    format!("上传新版本 {name}")
+  } else {
+    format!("重新发布 {name}")
+  };
   Ok(Json(
     start_task_by(
       s.clone(),
-      format!("重新发布 {name}"),
+      title,
       Step::EdgeDeploy {
         app: name,
         commit: None,
+        branch,
+        upload_only: req.upload_only,
+        source: req.source,
+        message: req.message,
       },
       Some(crate::apply::format_actor(&auth)),
     )

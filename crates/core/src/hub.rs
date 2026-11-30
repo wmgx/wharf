@@ -120,6 +120,7 @@ struct Conn {
   build_v2: bool,
   build_v3: bool,
   registry_v1: bool,
+  edge_v2: bool,
   deploy_v2: bool,
   safe_rollback: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
@@ -746,6 +747,28 @@ impl Hub {
       return Err(crate::build::old_registry_v1_agent(server, what));
     }
     Ok(conn.conn_id)
+  }
+
+  pub fn supports_edge_v2(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      !c.closed.is_cancelled() && !c.upgrade_only && c.edge_v2
+    })
+  }
+
+  pub fn require_edge_v2(
+    &self,
+    server: &str,
+    what: &str,
+  ) -> Result<(), ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.edge_v2 {
+      return Err(old_edge_v2_agent(server, what));
+    }
+    Ok(())
   }
 
   pub fn supports_safe_rollback(&self, server: &str) -> bool {
@@ -1670,6 +1693,20 @@ impl Hub {
         ));
       }
     }
+    if let AgentOp::EdgeBuild(job) = &op {
+      let v2_what = if job.upload_only {
+        Some("Worker 仅上传版本（--upload-only）")
+      } else if job.build_image.is_some() {
+        Some("自定义边缘构建镜像（build_image）")
+      } else {
+        None
+      };
+      if let Some(what) = v2_what
+        && (conn.upgrade_only || !conn.edge_v2)
+      {
+        return Err(old_edge_v2_agent(server, what));
+      }
+    }
     let workload_egress = match &op {
       AgentOp::WorkloadEgressStatus => true,
       AgentOp::ProjectUp(up) => up.workload_egress,
@@ -2116,6 +2153,7 @@ async fn handle_socket(
     build_v2,
     build_v3,
     registry_v1,
+    edge_v2,
     deploy_v2,
     safe_rollback,
     key_rotation,
@@ -2322,6 +2360,7 @@ async fn handle_socket(
     build_v2,
     build_v3,
     registry_v1,
+    edge_v2,
     deploy_v2,
     safe_rollback,
     upgrade_only,
@@ -2736,6 +2775,16 @@ fn shared_volumes_required(server: &str) -> ApiError {
   )
   .with_hint("请先运行 wharf upgrade 升级 agent，再重试")
   .suggest("wharf upgrade")
+}
+
+fn old_edge_v2_agent(server: &str, what: &str) -> ApiError {
+  let upgrade = format!("wharf server upgrade {server}");
+  ApiError::new(
+    ErrorCode::Conflict,
+    format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
+  )
+  .with_hint(format!("先升级这台机器的 agent：{upgrade}"))
+  .suggest(upgrade)
 }
 
 #[cfg(test)]

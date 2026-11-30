@@ -168,6 +168,12 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--with-secrets": {"perms": ["admin"], "returns": "bundle-export-summary"}
         });
       }
+      "edge deploy" => {
+        entry["flag_variants"] = json!({
+          "--branch": {"effect": "direct", "perms": ["apply"], "returns": "run"},
+          "--upload-only": {"effect": "direct", "perms": ["apply"], "returns": "run"}
+        });
+      }
       "service import" => {
         entry["flag_variants"] = json!({
           "--extract-secrets": {"returns": "service-import-preview", "when": "无 --apply 且提取到密钥"}
@@ -657,6 +663,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "core move" => "core_move_plan",
     "service history" => "deployment",
     "edge list" | "edge show" => "edge",
+    "edge split" => "run",
     "account list" => "account",
     "secret list" | "secret unused" => "secret",
     "registry list" | "registry show" | "registry set" => "registry",

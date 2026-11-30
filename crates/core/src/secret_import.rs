@@ -314,10 +314,19 @@ fn store(
       .chain(&result.updated)
       .any(|n| n == name)
   });
+  let edge_apps = affected_edge_apps(&world, |name| {
+    result
+      .created
+      .iter()
+      .chain(&result.updated)
+      .any(|n| n == name)
+  });
   result.affected_services = services;
   result.affected_gateways = gateways;
+  result.affected_edge_apps = edge_apps;
   result.needs_plan = !result.affected_services.is_empty()
-    || !result.affected_gateways.is_empty();
+    || !result.affected_gateways.is_empty()
+    || !result.affected_edge_apps.is_empty();
   if result.needs_plan {
     result.suggest.push("wharf plan".into());
   }
@@ -350,6 +359,20 @@ pub(crate) fn affected(
     .into_iter()
     .collect();
   (services, gateways)
+}
+
+pub(crate) fn affected_edge_apps(
+  world: &World,
+  changed: impl Fn(&str) -> bool,
+) -> Vec<String> {
+  world
+    .edge_apps
+    .iter()
+    .filter(|(_, row)| {
+      secret_policy::edge_env_secret_refs(&row.spec).any(&changed)
+    })
+    .map(|(name, _)| name.clone())
+    .collect()
 }
 
 #[tokio::test]
