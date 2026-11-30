@@ -118,18 +118,9 @@ pub async fn apply(
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), ApiError> {
-  use std::{io::Write, os::unix::fs::OpenOptionsExt};
-  let mut f = std::fs::OpenOptions::new()
-    .create(true)
-    .write(true)
-    .truncate(true)
-    .mode(0o600)
-    .open(path)
-    .map_err(|e| {
-      ApiError::internal(format!("保存出口配置失败：{e}"))
-    })?;
-  f.write_all(text.as_bytes())
-    .map_err(|e| ApiError::internal(format!("保存出口配置失败：{e}")))
+  crate::docker::write_private(path, text).map_err(|e| {
+    ApiError::internal(format!("保存出口配置失败：{}", e.message))
+  })
 }
 
 fn stop() {

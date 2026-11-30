@@ -5,7 +5,7 @@ pub async fn inspect(
   mut response: Response,
   gated: bool,
   read_body: bool,
-) -> (StatusCode, bool, Vec<u8>) {
+) -> Result<(StatusCode, bool, Vec<u8>), reqwest::Error> {
   let code = response.status();
   let login_redirect = code == StatusCode::FOUND
     && response
@@ -16,18 +16,18 @@ pub async fn inspect(
   let mut body = Vec::new();
   if (gated && code == StatusCode::UNAUTHORIZED) || read_body {
     while body.len() < 64 * 1024 {
-      match response.chunk().await {
-        Ok(Some(chunk)) => body.extend_from_slice(
+      match response.chunk().await? {
+        Some(chunk) => body.extend_from_slice(
           &chunk[..chunk.len().min(64 * 1024 - body.len())],
         ),
-        _ => break,
+        None => break,
       }
     }
   }
   let gate_rejected = login_redirect
     || (code == StatusCode::UNAUTHORIZED
       && String::from_utf8_lossy(&body).trim() == "需要登录");
-  (code, gate_rejected, body)
+  Ok((code, gate_rejected, body))
 }
 
 pub fn tls_failed(error: &reqwest::Error) -> bool {

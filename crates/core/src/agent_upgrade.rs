@@ -45,7 +45,14 @@ const ROLLBACK_LOG_WAIT: Duration = Duration::from_secs(25);
 
 /// 本地构建的控制面没有构建号，不判断落后。
 pub fn outdated(agent_build: Option<&str>) -> bool {
-  BUILD != "dev" && agent_build != Some(BUILD)
+  outdated_for(agent_build, BUILD)
+}
+
+fn outdated_for(
+  agent_build: Option<&str>,
+  current_build: &str,
+) -> bool {
+  current_build != "dev" && agent_build != Some(current_build)
 }
 
 /// `POST /api/servers/{name}/upgrade`
@@ -103,6 +110,14 @@ async fn start_outdated(
       servers.push(name.clone());
     }
   }
+  start_outdated_servers(s, servers, actor).await
+}
+
+async fn start_outdated_servers(
+  s: &Arc<AppState>,
+  servers: Vec<String>,
+  actor: String,
+) -> Result<Option<ApplyResponse>, ApiError> {
   if servers.is_empty() {
     return Ok(None);
   }
@@ -155,8 +170,163 @@ pub async fn upgrade_each(
 
 /// 升级控制面时带上 `then_agents`：新控制面起来、agent 都连上后自己接着升级 agent。
 const AGENTS_AFTER_KEY: &str = "upgrade.agents_after";
-/// 新控制面启动后等 agent 重新连上的时间。
-const AGENTS_AFTER_DELAY: Duration = Duration::from_secs(60);
+/// 多轮跟升耗尽后仍未升上来的服务器列表，供 `views::status` 输出漏升告警。
+const AGENTS_MISSED_KEY: &str = "upgrade.agents_missed";
+/// 新控制面启动后的分轮重试间隔（每轮仅在临界区短暂持 `background_write`，绝不跨 sleep）。
+const AGENTS_AFTER_DELAYS: &[Duration] = &[
+  Duration::from_secs(60),
+  Duration::from_secs(60),
+  Duration::from_secs(120),
+  Duration::from_secs(180),
+  Duration::from_secs(300),
+];
+
+#[derive(
+  Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq,
+)]
+struct AgentsAfterState {
+  from: String,
+  #[serde(default)]
+  started_at: i64,
+  #[serde(default)]
+  expected: Vec<String>,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  serde::Serialize,
+  serde::Deserialize,
+  PartialEq,
+  Eq,
+)]
+struct AgentsMissedState {
+  build: String,
+  servers: Vec<String>,
+}
+
+fn parse_agents_after(raw: &str) -> AgentsAfterState {
+  serde_json::from_str::<AgentsAfterState>(raw).unwrap_or_else(|_| {
+    AgentsAfterState {
+      from: raw.to_string(),
+      started_at: 0,
+      expected: Vec::new(),
+    }
+  })
+}
+
+async fn clear_missed_server(state: &AppState, server: &str) {
+  let server = server.to_string();
+  let _ = state
+    .db
+    .call(move |c| {
+      let Some(raw) = crate::db::setting(c, AGENTS_MISSED_KEY)?
+      else {
+        return Ok(());
+      };
+      let Ok(mut missed) =
+        serde_json::from_str::<AgentsMissedState>(&raw)
+      else {
+        crate::db::set_setting(c, AGENTS_MISSED_KEY, None)?;
+        return Ok(());
+      };
+      let before = missed.servers.len();
+      missed.servers.retain(|s| s != &server);
+      if missed.servers.is_empty() {
+        crate::db::set_setting(c, AGENTS_MISSED_KEY, None)?;
+      } else if missed.servers.len() != before {
+        let json = serde_json::to_string(&missed)
+          .map_err(crate::db::json_err)?;
+        crate::db::set_setting(c, AGENTS_MISSED_KEY, Some(&json))?;
+      }
+      Ok(())
+    })
+    .await;
+}
+
+/// 返回 `Ok(true)` 表示本轮已彻底收尾（无需再重试），`Ok(false)` 表示下一轮继续核查。
+async fn agents_after_step(
+  state: &Arc<AppState>,
+  current_build: &str,
+  final_round: bool,
+) -> Result<bool, ApiError> {
+  let Some(_write) =
+    state.core_move.background_write("自动升级 agent")
+  else {
+    return Ok(false);
+  };
+  if state.is_safe_mode() {
+    return Ok(true);
+  }
+  let raw = state
+    .db
+    .call(|c| crate::db::setting(c, AGENTS_AFTER_KEY))
+    .await?;
+  let Some(raw) = raw else {
+    return Ok(true);
+  };
+  let pending = parse_agents_after(&raw);
+  // 升级失败时接班容器恢复的是旧控制面，构建号对不上就不升 agent。
+  if pending.from == current_build {
+    state
+      .db
+      .call(|c| crate::db::set_setting(c, AGENTS_AFTER_KEY, None))
+      .await?;
+    return Ok(true);
+  }
+  let snap = snapshot::load(&state.db).await?;
+  let mut online_outdated = Vec::new();
+  let mut remaining = Vec::new();
+  for name in snap.world.servers.keys() {
+    let build = reported_build(state, name).await?;
+    let need = outdated_for(build.as_deref(), current_build);
+    if !need {
+      continue;
+    }
+    if state.hub.is_online(name) {
+      online_outdated.push(name.clone());
+    }
+    remaining.push(name.clone());
+  }
+  if remaining.is_empty() {
+    state
+      .db
+      .call(|c| {
+        crate::db::set_setting(c, AGENTS_AFTER_KEY, None)?;
+        crate::db::set_setting(c, AGENTS_MISSED_KEY, None)
+      })
+      .await?;
+    return Ok(true);
+  }
+  if !online_outdated.is_empty()
+    && let Err(e) = start_outdated_servers(
+      state,
+      online_outdated,
+      "自动更新".into(),
+    )
+    .await
+  {
+    tracing::warn!("升级控制面后接着升级 agent 失败：{e}");
+  }
+  if final_round {
+    let missed = AgentsMissedState {
+      build: current_build.to_string(),
+      servers: remaining,
+    };
+    let json =
+      serde_json::to_string(&missed).map_err(crate::db::json_err)?;
+    state
+      .db
+      .call(move |c| {
+        crate::db::set_setting(c, AGENTS_MISSED_KEY, Some(&json))?;
+        crate::db::set_setting(c, AGENTS_AFTER_KEY, None)
+      })
+      .await?;
+    return Ok(true);
+  }
+  Ok(false)
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PendingCoreUpgrade {
@@ -384,38 +554,73 @@ async fn check_pending_core_upgrade(
 /// 控制面启动时调用。
 pub fn spawn_agents_after(state: Arc<AppState>) {
   tokio::spawn(async move {
-    tokio::time::sleep(AGENTS_AFTER_DELAY).await;
-    let Some(_write) =
-      state.core_move.background_write("自动升级 agent")
-    else {
-      return;
-    };
-    if state.is_safe_mode() {
-      return;
-    }
-    let flagged = state
-      .db
-      .call(|c| {
-        let v = crate::db::setting(c, AGENTS_AFTER_KEY)?;
-        if v.is_some() {
-          crate::db::set_setting(c, AGENTS_AFTER_KEY, None)?;
-        }
-        Ok(v)
-      })
-      .await;
-    match flagged {
-      // 升级失败时接班容器恢复的是旧控制面，构建号对不上就不升 agent。
-      Ok(Some(from)) if from != BUILD => {
-        if let Err(e) =
-          start_outdated(&state, "自动更新".into()).await
-        {
-          tracing::warn!("升级控制面后接着升级 agent 失败：{e}");
+    let last = AGENTS_AFTER_DELAYS.len() - 1;
+    for (idx, delay) in AGENTS_AFTER_DELAYS.iter().enumerate() {
+      tokio::time::sleep(*delay).await;
+      match agents_after_step(&state, BUILD, idx == last).await {
+        Ok(true) => break,
+        Ok(false) => {}
+        Err(e) => {
+          tracing::warn!("升级控制面后自动跟升 agent 出错：{e}");
         }
       }
-      Ok(_) => {}
-      Err(e) => tracing::warn!("读取升级标记失败：{e}"),
     }
   });
+}
+
+/// 控制面升级后未能自动跟升的 agent 告警（升级完成或删机后自动消失）。
+pub async fn issues(
+  state: &AppState,
+  snap: &snapshot::Snapshot,
+) -> Vec<wharf_api_types::view::Issue> {
+  issues_for(state, snap, BUILD).await
+}
+
+async fn issues_for(
+  state: &AppState,
+  snap: &snapshot::Snapshot,
+  current_build: &str,
+) -> Vec<wharf_api_types::view::Issue> {
+  if current_build == "dev" {
+    return Vec::new();
+  }
+  let Ok(Some(raw)) = state
+    .db
+    .call(|c| crate::db::setting(c, AGENTS_MISSED_KEY))
+    .await
+  else {
+    return Vec::new();
+  };
+  let Ok(missed) = serde_json::from_str::<AgentsMissedState>(&raw)
+  else {
+    return Vec::new();
+  };
+  if missed.build != current_build {
+    return Vec::new();
+  }
+  missed
+    .servers
+    .into_iter()
+    .filter(|server| snap.world.servers.contains_key(server))
+    .filter(|server| {
+      snap
+        .agent(server)
+        .and_then(|a| a.report.as_ref())
+        .is_none_or(|r| r.build != current_build)
+    })
+    .map(|server| wharf_api_types::view::Issue {
+      code: "agent_upgrade_missed".into(),
+      ack: None,
+      alert: None,
+      level: wharf_api_types::view::IssueLevel::Warn,
+      subject: Some(wharf_api_types::view::IssueSubject {
+        kind: "server".into(),
+        name: server.clone(),
+      }),
+      title: format!("控制面升级后 {server} 的 agent 未自动跟升"),
+      hint: Some(format!("wharf server upgrade {server}")),
+    })
+    .collect()
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -564,6 +769,8 @@ pub async fn upgrade_core(
     snapshot::pull_policy(row),
     id.clone(),
   );
+  let expected_servers: Vec<String> =
+    snap.world.servers.keys().cloned().collect();
   let deadline = tokio::time::Instant::now() + CORE_PULL_TIMEOUT;
   let prepared_image = std::sync::Mutex::new(String::new());
   let r = upgrade_with_snapshot(
@@ -598,6 +805,25 @@ pub async fn upgrade_core(
         started_at: crate::db::now_ms(),
       };
       save_pending_core_upgrade(&s, &pending).await?;
+      // 在下发 AgentOp::Upgrade 之前提前落库标记，避免接班容器先停掉控制面导致标记丢失。
+      if req.then_agents {
+        let marker = serde_json::to_string(&AgentsAfterState {
+          from: BUILD.to_string(),
+          started_at: crate::db::now_ms(),
+          expected: expected_servers.clone(),
+        })
+        .map_err(crate::db::json_err)?;
+        if let Err(err) = s
+          .db
+          .call(move |c| {
+            crate::db::set_setting(c, AGENTS_AFTER_KEY, Some(&marker))
+          })
+          .await
+        {
+          let _ = clear_pending_core_upgrade(&s).await;
+          return Err(err);
+        }
+      }
       let result: Result<UpgradeResult, ApiError> = core
         .call(
           &s,
@@ -615,20 +841,20 @@ pub async fn upgrade_core(
         Ok(res) if res.started => {}
         _ => {
           let _ = clear_pending_core_upgrade(&s).await;
+          if req.then_agents {
+            let _ = s
+              .db
+              .call(|c| {
+                crate::db::set_setting(c, AGENTS_AFTER_KEY, None)
+              })
+              .await;
+          }
         }
       }
       result
     },
   )
   .await?;
-  if req.then_agents && r.started {
-    let from = BUILD.to_string();
-    s.db
-      .call(move |c| {
-        crate::db::set_setting(c, AGENTS_AFTER_KEY, Some(&from))
-      })
-      .await?;
-  }
   _guard.finish_silence(r.started);
   Ok(Json(r))
 }
@@ -717,6 +943,7 @@ pub async fn upgrade(
     if now.is_some() && now != before {
       let build = reported_build(state, server).await?;
       if BUILD == "dev" || build.as_deref() == Some(BUILD) {
+        clear_missed_server(state, server).await;
         progress(format!(
           "新 agent 已上线，构建号 {}",
           build.unwrap_or_default()
@@ -808,6 +1035,5 @@ async fn helper_log(
     format!("。接班容器的日志：\n{log}")
   }
 }
-
 #[cfg(test)]
 mod tests;

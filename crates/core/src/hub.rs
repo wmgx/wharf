@@ -102,6 +102,7 @@ struct Conn {
   obs_v1: bool,
   host_units_v2: bool,
   safe_upgrade: bool,
+  project_recover_v1: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -873,6 +874,14 @@ impl Hub {
       .is_some_and(|c| !c.upgrade_only && c.safe_gateway)
   }
 
+  pub fn supports_project_recover(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      !c.closed.is_cancelled()
+        && !c.upgrade_only
+        && c.project_recover_v1
+    })
+  }
+
   pub fn supports_data_cleanup(&self, server: &str) -> bool {
     self.require_data_cleanup(server).is_ok()
   }
@@ -1552,6 +1561,8 @@ impl Hub {
     if (matches!(&op, AgentOp::GatewayProbe(_))
       && !conn.gateway_probe)
       || (matches!(&op, AgentOp::LinkApply(_)) && !conn.frpc_reload)
+      || (matches!(&op, AgentOp::ProjectRecover { .. })
+        && (conn.upgrade_only || !conn.project_recover_v1))
     {
       return Err(
         ApiError::new(
@@ -2134,6 +2145,7 @@ async fn handle_socket(
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    project_recover_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2342,6 +2354,7 @@ async fn handle_socket(
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    project_recover_v1,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2655,13 +2668,66 @@ async fn ingest_backfill(
   Ok(applied)
 }
 
+const AGENT_MEMORY_MAX_ATTEMPTS: u32 = 4;
+
+#[derive(Default)]
+struct AgentMemorySync {
+  target: Option<u64>,
+  attempts: u32,
+  last_sent: Option<tokio::time::Instant>,
+}
+
+impl AgentMemorySync {
+  fn retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(3);
+    Duration::from_secs(60 << shift)
+  }
+
+  fn should_send(
+    &mut self,
+    wanted: u64,
+    reported: Option<&wharf_api_types::agent::AgentMemory>,
+    now: tokio::time::Instant,
+  ) -> bool {
+    if self.target != Some(wanted) {
+      self.target = Some(wanted);
+      self.attempts = 0;
+      self.last_sent = None;
+    }
+    let applied = reported
+      .is_some_and(|m| m.error.is_none() && m.limit == Some(wanted));
+    if applied {
+      self.attempts = 0;
+      self.last_sent = None;
+      return false;
+    }
+    if self.attempts >= AGENT_MEMORY_MAX_ATTEMPTS {
+      return false;
+    }
+    if self.attempts == 0 {
+      return true;
+    }
+    self.last_sent.is_none_or(|at| {
+      now.saturating_duration_since(at)
+        >= Self::retry_backoff(self.attempts)
+    })
+  }
+
+  fn mark_sent(&mut self, now: tokio::time::Instant) {
+    self.attempts = self.attempts.saturating_add(1);
+    self.last_sent = Some(now);
+  }
+}
+
 async fn report_worker(
   state: Arc<AppState>,
   server: String,
   conn: Conn,
   reports: Arc<ReportSlot>,
 ) {
-  let mut agent_memory = None;
+  let mut agent_memory = AgentMemorySync::default();
+  let mut first_live = true;
+  let mut last_private_ip: Option<String> = None;
   let alerts = crate::rules::resources::report_queue(
     state.clone(),
     server.clone(),
@@ -2716,6 +2782,17 @@ async fn report_worker(
           continue;
         }
       };
+      if !conn.upgrade_only {
+        let cur_private =
+          report.private_addr.as_ref().map(|p| p.ip.clone());
+        if first_live
+          || (cur_private.is_some() && cur_private != last_private_ip)
+        {
+          crate::heal::trigger_server(&server);
+        }
+        first_live = false;
+        last_private_ip = cur_private;
+      }
       let agent_ms = report.time_ms;
       crate::ip_acl::observe_server_public_ip(
         state.clone(),
@@ -2725,15 +2802,20 @@ async fn report_worker(
       crate::clock::record(&state, &server, agent_ms).await;
       let settings =
         crate::rules::resources::settings(&state, &server).await;
+      let now = tokio::time::Instant::now();
       if !conn.upgrade_only
         && let Some(bytes) = settings.as_ref().map(|s| s.0)
-        && agent_memory != Some(bytes)
+        && agent_memory.should_send(
+          bytes,
+          report.agent_memory.as_ref(),
+          now,
+        )
         && conn
           .ctrl_tx
           .try_send(CoreMsg::AgentMemory { bytes })
           .is_ok()
       {
-        agent_memory = Some(bytes);
+        agent_memory.mark_sent(now);
       }
       if let Some(m) = report.metrics.as_mut() {
         let oom = m.oom.take();

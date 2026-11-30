@@ -135,6 +135,21 @@ pub(crate) fn steps_scope(steps: &[StepPlan]) -> BTreeSet<Target> {
       | Step::GatewayDown { gateway, .. } => {
         Target::Gateway(gateway.clone())
       }
+      Step::ProjectRecover {
+        server,
+        project,
+        service,
+      } => {
+        if let Some(service) = service {
+          Target::Service(service.clone())
+        } else if let Some(gw) = project.strip_prefix("wharf-gw-") {
+          Target::Gateway(gw.to_string())
+        } else if project == crate::tailscale::PROJECT {
+          Target::Tailnet(server.clone())
+        } else {
+          Target::Server(server.clone())
+        }
+      }
       _ => continue,
     };
     targets.insert(target);

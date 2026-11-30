@@ -365,6 +365,7 @@ pub fn script_command(
   core_key: &str,
   image: Option<&str>,
 ) -> String {
+  let core_url = core_url.trim_end_matches('/');
   let env = image
     .map(|i| format!("WHARF_AGENT_IMAGE={i} "))
     .unwrap_or_default();
@@ -387,6 +388,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 set -eu
 main() {
 CORE_URL="${1:?缺少控制面地址}"
+while [ "${CORE_URL%/}" != "$CORE_URL" ]; do CORE_URL="${CORE_URL%/}"; done
 TOKEN="${2:?缺少加入凭据}"
 CORE_KEY="${3:-}"
 IMAGE="${WHARF_AGENT_IMAGE:-{image}}"

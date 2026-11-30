@@ -249,6 +249,9 @@ pub enum AgentMsg {
     /// 支持边缘应用自定义构建镜像、现代包管理器（pnpm/bun/yarn）与 Worker 仅上传版本。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     edge_v2: bool,
+    /// 支持原地 `compose up -d --pull never` 自愈恢复容器（[AgentOp::ProjectRecover]）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    project_recover_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -601,11 +604,16 @@ pub enum AgentOp {
   GatewayReload {
     project: String,
   },
-  /// `docker compose stop`：停止容器但不删除。project 不存在时什么也不做。
+  /// `docker compose restart`：重启容器。
   ProjectRestart {
     project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     container: Option<String>,
+  },
+  /// 原地自愈恢复：`docker compose up -d --remove-orphans --pull never`（不拉镜像、不改配置），
+  /// 并重启原先处于 `running (unhealthy)` 的容器。结果是 [ProjectUpResult]。
+  ProjectRecover {
+    project: String,
   },
   ProjectStop {
     project: String,

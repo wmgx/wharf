@@ -65,6 +65,7 @@ fn old_hello_has_no_host_shell_capability() {
     host_units_v2,
     safe_upgrade,
     edge_v2,
+    project_recover_v1,
     gateway_probe,
     frpc_reload,
     ..
@@ -112,6 +113,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!host_units_v2);
   assert!(!safe_upgrade);
   assert!(!edge_v2);
+  assert!(!project_recover_v1);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -210,6 +212,7 @@ fn old_core_ignores_new_hello_capability() {
     host_units_v2: false,
     safe_upgrade: false,
     edge_v2: false,
+    project_recover_v1: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -333,6 +336,13 @@ impl Hub {
 
   pub(crate) fn enable_mock_safe_upgrade(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().safe_upgrade = true;
+  }
+
+  pub(crate) fn enable_mock_project_recover_v1(&self, server: &str) {
+    lock(&self.conns)
+      .get_mut(server)
+      .unwrap()
+      .project_recover_v1 = true;
   }
   pub(crate) fn enable_mock_exec_v2(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().exec_v2 = true;
@@ -563,6 +573,7 @@ impl Hub {
         host_units_v2: false,
         safe_upgrade: false,
         edge_v2: false,
+        project_recover_v1: false,
         upgrade_only: false,
       },
     );
@@ -756,6 +767,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     host_units_v2: false,
     safe_upgrade: false,
     edge_v2: false,
+    project_recover_v1: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -859,6 +871,7 @@ fn probe_connection(
     host_units_v2: false,
     safe_upgrade: false,
     edge_v2: false,
+    project_recover_v1: false,
     upgrade_only: false,
   };
   (conn, rx)
@@ -1680,4 +1693,62 @@ async fn old_agent_strips_registry_creds_and_rejects_push_to() {
     .unwrap_err();
   assert_eq!(err.code, ErrorCode::AgentFailed);
   assert_eq!(err.suggest, ["wharf server upgrade s1"]);
+}
+
+#[test]
+fn agent_memory_sync_retries_until_reported_and_caps_attempts() {
+  use wharf_api_types::agent::AgentMemory;
+  let mut sync = AgentMemorySync::default();
+  let t0 = tokio::time::Instant::now();
+  let wanted = 256 << 20;
+
+  // 首次上报无 agent_memory，应立刻下发。
+  assert!(sync.should_send(wanted, None, t0));
+  sync.mark_sent(t0);
+
+  // 失败回报但未过退避窗口，不重复发；过 60s 后自动重试。
+  let failed = AgentMemory {
+    limit: Some(0),
+    error: Some("docker busy".into()),
+  };
+  assert!(!sync.should_send(
+    wanted,
+    Some(&failed),
+    t0 + Duration::from_secs(30)
+  ));
+  assert!(sync.should_send(
+    wanted,
+    Some(&failed),
+    t0 + Duration::from_secs(60)
+  ));
+  sync.mark_sent(t0 + Duration::from_secs(60));
+
+  // agent 成功应用并回报一致上限后，停止下发并清零重试计数。
+  let ok = AgentMemory {
+    limit: Some(wanted),
+    error: None,
+  };
+  assert!(!sync.should_send(
+    wanted,
+    Some(&ok),
+    t0 + Duration::from_secs(90)
+  ));
+  assert_eq!(sync.attempts, 0);
+
+  // 更改目标值后立刻触发新一轮下发；旧 agent 永报 None 时最多发 4 次即止。
+  let next = 512 << 20;
+  let mut now = t0 + Duration::from_secs(100);
+  for i in 0..AGENT_MEMORY_MAX_ATTEMPTS {
+    assert!(
+      sync.should_send(next, None, now),
+      "第 {} 次应允许下发",
+      i + 1
+    );
+    sync.mark_sent(now);
+    now += Duration::from_secs(600);
+  }
+  assert!(
+    !sync.should_send(next, None, now),
+    "达到最大尝试次数后应停止重试"
+  );
 }

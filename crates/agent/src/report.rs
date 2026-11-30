@@ -30,6 +30,7 @@ const PUBLIC_IP_URLS: &[&str] = &[
 ];
 const PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
 const PUBLIC_IP_RETRY_TTL: Duration = Duration::from_secs(5 * 60);
+const PUBLIC_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 探测时间和结果。
 type CachedIp = (Instant, Option<String>);
@@ -81,7 +82,8 @@ impl Reporter {
       self.docker.versions(),
       async {
         let ipv4 = self.public_ip(refresh).await;
-        self.egress.lock().await.get(ipv4).await
+        crate::external::EgressCache::get_shared(&self.egress, ipv4)
+          .await
       },
       crate::external::quota(),
       async { self.subnets.lock().await.collect(&self.docker).await },
@@ -120,19 +122,22 @@ impl Reporter {
   }
 
   async fn public_ip(&self, refresh: bool) -> Option<String> {
-    let mut cache = self.cache.lock().await;
-    if let Some((at, ip)) = &*cache
-      && !refresh
-      && at.elapsed()
-        < if ip.is_some() {
-          PUBLIC_IP_TTL
-        } else {
-          PUBLIC_IP_RETRY_TTL
-        }
     {
-      return ip.clone();
+      let cache = self.cache.lock().await;
+      if let Some((at, ip)) = &*cache
+        && !refresh
+        && at.elapsed()
+          < if ip.is_some() {
+            PUBLIC_IP_TTL
+          } else {
+            PUBLIC_IP_RETRY_TTL
+          }
+      {
+        return ip.clone();
+      }
     }
     let ip = detect_public_ip().await;
+    let mut cache = self.cache.lock().await;
     *cache = Some((Instant::now(), ip.clone()));
     ip
   }
@@ -254,7 +259,10 @@ fn ifaces() -> Vec<Iface> {
 }
 
 fn detect_private() -> Option<PrivateAddr> {
-  let ifaces = ifaces();
+  detect_private_from(&ifaces())
+}
+
+fn detect_private_from(ifaces: &[Iface]) -> Option<PrivateAddr> {
   DETECTORS.iter().find_map(|(network, matches)| {
     ifaces.iter().find(|i| matches(i)).map(|i| PrivateAddr {
       ip: i.ip.to_string(),
@@ -281,9 +289,16 @@ fn filter_lan_ips(ifaces: &[Iface]) -> Vec<String> {
   ips
 }
 
-/// Tailscale 的地址段是 100.64.0.0/10。
+fn is_tailscale_iface(name: &str) -> bool {
+  let lower = name.to_ascii_lowercase();
+  lower.starts_with("tailscale") || lower.starts_with("utun")
+}
+
+/// Tailscale 的地址段是 100.64.0.0/10，且需匹配虚拟网卡名，避免把宽带/VPC CGNAT 网卡误认成 Tailscale。
 fn is_tailscale(iface: &Iface) -> bool {
-  !is_bridge(&iface.name) && is_cgnat(iface.ip)
+  !is_bridge(&iface.name)
+    && is_cgnat(iface.ip)
+    && is_tailscale_iface(&iface.name)
 }
 
 fn is_cgnat(ip: Ipv4Addr) -> bool {
@@ -319,36 +334,47 @@ async fn detect_public_ip_from(
   urls: &[&str],
   extract: impl Fn(&str) -> Option<Ipv4Addr>,
 ) -> Option<String> {
-  for url in urls {
-    let resp = match client.get(*url).send().await {
-      Ok(r) if r.status().is_success() => r,
-      Ok(r) => {
-        tracing::debug!(
-          "公网 IP 探测 {url} 返回 HTTP {}",
-          r.status().as_u16()
-        );
-        continue;
+  let extract = &extract;
+  let mut tasks: futures_util::stream::FuturesUnordered<_> = urls
+    .iter()
+    .map(|&url| async move {
+      let resp = match client.get(url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+          tracing::debug!(
+            "公网 IP 探测 {url} 返回 HTTP {}",
+            r.status().as_u16()
+          );
+          return None;
+        }
+        Err(e) => {
+          tracing::debug!("公网 IP 探测 {url} 失败：{e}");
+          return None;
+        }
+      };
+      let bytes =
+        crate::external::read_body_limited(resp, 4 * 1024).await?;
+      extract(&String::from_utf8_lossy(&bytes))
+        .map(|ip| ip.to_string())
+    })
+    .collect();
+  tokio::time::timeout(PUBLIC_IP_TOTAL_TIMEOUT, async {
+    use futures_util::StreamExt;
+    while let Some(res) = tasks.next().await {
+      if res.is_some() {
+        return res;
       }
-      Err(e) => {
-        tracing::debug!("公网 IP 探测 {url} 失败：{e}");
-        continue;
-      }
-    };
-    let Some(bytes) =
-      crate::external::read_body_limited(resp, 4 * 1024).await
-    else {
-      continue;
-    };
-    if let Some(ip) = extract(&String::from_utf8_lossy(&bytes)) {
-      return Some(ip.to_string());
     }
-  }
-  None
+    None
+  })
+  .await
+  .ok()
+  .flatten()
 }
 
 async fn detect_public_ip() -> Option<String> {
   let client = reqwest::Client::builder()
-    .timeout(Duration::from_secs(6))
+    .timeout(Duration::from_secs(5))
     .redirect(reqwest::redirect::Policy::none())
     .no_proxy()
     .user_agent("wharf-agent")
@@ -357,10 +383,38 @@ async fn detect_public_ip() -> Option<String> {
   detect_public_ip_from(&client, PUBLIC_IP_URLS, extract_ipv4).await
 }
 
+fn same_disk(
+  root_dev: u64,
+  root_fsid: u64,
+  data_dev: u64,
+  data_fsid: u64,
+) -> bool {
+  root_dev == data_dev || (root_fsid != 0 && root_fsid == data_fsid)
+}
+
+fn path_fs_id(path: &std::path::Path) -> Option<(u64, u64)> {
+  use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+  let dev = std::fs::metadata(path).ok()?.dev();
+  let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+  let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+  if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+    return None;
+  }
+  #[allow(clippy::unnecessary_cast)]
+  let fsid = st.f_fsid as u64;
+  Some((dev, fsid))
+}
+
 /// agent 容器的根目录是 overlay，statvfs 看到的是 Docker 存储目录所在的磁盘。
-/// 和数据目录是同一块盘（容量相同）时不重复报。
+/// 通过 `st_dev` / 非零 `f_fsid` 判同盘，避免两块同容量磁盘被误判为同一块盘。
 fn docker_disk(data_dir: &std::path::Path) -> Option<Disk> {
-  let d = disk(std::path::Path::new("/"))?;
+  let root = std::path::Path::new("/");
+  let d = disk(root)?;
+  if let (Some((r_dev, r_fsid)), Some((d_dev, d_fsid))) =
+    (path_fs_id(root), path_fs_id(data_dir))
+  {
+    return (!same_disk(r_dev, r_fsid, d_dev, d_fsid)).then_some(d);
+  }
   (disk(data_dir).map(|x| x.total) != Some(d.total)).then_some(d)
 }
 
@@ -482,5 +536,109 @@ mod tests {
       .as_deref(),
       Some("203.0.113.42")
     );
+  }
+
+  #[test]
+  fn detect_private_requires_tailscale_interface_name() {
+    let cgnat_non_ts = [
+      Iface {
+        name: "ppp0".into(),
+        ip: "100.64.10.2".parse().unwrap(),
+      },
+      Iface {
+        name: "eth0".into(),
+        ip: "100.100.1.5".parse().unwrap(),
+      },
+    ];
+    assert!(detect_private_from(&cgnat_non_ts).is_none());
+
+    let with_ts = [
+      Iface {
+        name: "ppp0".into(),
+        ip: "100.64.10.2".parse().unwrap(),
+      },
+      Iface {
+        name: "tailscale0".into(),
+        ip: "100.88.1.9".parse().unwrap(),
+      },
+    ];
+    assert_eq!(
+      detect_private_from(&with_ts).map(|p| p.ip),
+      Some("100.88.1.9".into())
+    );
+    let mac_utun = [Iface {
+      name: "utun3".into(),
+      ip: "100.88.2.9".parse().unwrap(),
+    }];
+    assert_eq!(
+      detect_private_from(&mac_utun).map(|p| p.ip),
+      Some("100.88.2.9".into())
+    );
+  }
+
+  #[test]
+  fn same_disk_distinguishes_same_size_disks_and_handles_overlay() {
+    // 同盘（直接 st_dev 相等）
+    assert!(same_disk(2049, 100, 2049, 100));
+    // Linux 容器 overlayfs 虚拟 st_dev 与宿主机绑定挂载不同，但底层非零 f_fsid 一致 -> 同一块盘
+    assert!(same_disk(48, 0x1234_5678, 2049, 0x1234_5678));
+    // 两块不同盘（即使容量相同，st_dev 与 f_fsid 均不同）-> 应分别上报
+    assert!(!same_disk(2049, 0x1111, 2065, 0x2222));
+    // f_fsid 为 0 且 st_dev 不同 -> 不误合并
+    assert!(!same_disk(10, 0, 11, 0));
+  }
+
+  #[tokio::test]
+  async fn detect_public_ip_races_concurrently_without_holding_cache_lock()
+   {
+    use tokio::{
+      io::{AsyncReadExt, AsyncWriteExt},
+      net::TcpListener,
+    };
+
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow.local_addr().unwrap();
+    let slow_task = tokio::spawn(async move {
+      if let Ok((mut s, _)) = slow.accept().await {
+        let mut buf = [0u8; 512];
+        let _ = s.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+      }
+    });
+    let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_addr = fast.local_addr().unwrap();
+    let fast_task = tokio::spawn(async move {
+      if let Ok((mut s, _)) = fast.accept().await {
+        let mut buf = [0u8; 512];
+        let _ = s.read(&mut buf).await;
+        let _ = s
+          .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n203.0.113.99",
+          )
+          .await;
+      }
+    });
+    let client = reqwest::Client::builder()
+      .timeout(Duration::from_secs(4))
+      .redirect(reqwest::redirect::Policy::none())
+      .no_proxy()
+      .user_agent("wharf-agent")
+      .build()
+      .unwrap();
+    let urls =
+      [format!("http://{slow_addr}"), format!("http://{fast_addr}")];
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let started = Instant::now();
+    let ip = detect_public_ip_from(&client, &refs, |text| {
+      extract_ipv4_with(text, |ip| ip.is_documentation())
+    })
+    .await;
+    assert_eq!(ip.as_deref(), Some("203.0.113.99"));
+    assert!(
+      started.elapsed() < Duration::from_secs(2),
+      "并发探测不应被第一个慢源阻塞"
+    );
+    slow_task.abort();
+    fast_task.abort();
   }
 }

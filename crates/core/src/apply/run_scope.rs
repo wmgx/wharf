@@ -40,6 +40,10 @@ pub(super) fn step_services(step: &Step) -> Vec<String> {
     | Step::Restore { service, .. }
     | Step::Rebuild { service, .. }
     | Step::ServiceRestart { service, .. }
+    | Step::ProjectRecover {
+      service: Some(service),
+      ..
+    }
     | Step::ServiceStart { service, .. }
     | Step::ServiceStop { service }
     | Step::CrashStop { service, .. }

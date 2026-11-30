@@ -44,43 +44,62 @@ pub struct EgressCache {
 }
 
 impl EgressCache {
-  pub async fn get(&mut self, ipv4: Option<String>) -> EgressInfo {
-    let changed = self.info.ipv4 != ipv4;
-    self.info.ipv4 = ipv4;
-    let previous_ipv6 = self.info.ipv6.clone();
-    if changed || self.ipv6_at.is_none_or(|at| at.elapsed() >= TTL_V6)
-    {
-      self.info.ipv6 = match client() {
+  pub async fn get_shared(
+    cache: &tokio::sync::Mutex<Self>,
+    ipv4: Option<String>,
+  ) -> EgressInfo {
+    let (need_v6, mut info, prev_ipv6, prev_geo) = {
+      let mut guard = cache.lock().await;
+      let changed = guard.info.ipv4 != ipv4;
+      guard.info.ipv4 = ipv4;
+      let need_v6 = changed
+        || guard.ipv6_at.is_none_or(|at| at.elapsed() >= TTL_V6);
+      (
+        need_v6,
+        guard.info.clone(),
+        guard.info.ipv6.clone(),
+        guard.geo,
+      )
+    };
+    if need_v6 {
+      info.ipv6 = match direct_client() {
         Some(c) => detect_ipv6_from(&c, IPV6_URLS).await,
         None => None,
       };
-      self.ipv6_at = Some(Instant::now());
     }
-    let ip = self
-      .info
+    let ip = info
       .ipv4
       .as_deref()
-      .or(self.info.ipv6.as_deref())
+      .or(info.ipv6.as_deref())
       .and_then(|ip| ip.parse().ok());
-    if previous_ipv6 != self.info.ipv6
-      || self.geo.is_none_or(|(at, previous, ok)| {
+    let need_geo = prev_ipv6 != info.ipv6
+      || prev_geo.is_none_or(|(at, previous, ok)| {
         let ttl = if ok { TTL_GEO } else { TTL_GEO_RETRY };
         at.elapsed() >= ttl || previous != ip
-      })
-    {
-      let looked_up = match ip {
+      });
+    let looked_up = if need_geo {
+      Some(match ip {
         Some(ip) => geo_lookup(ip).await,
         None => None,
-      };
+      })
+    } else {
+      None
+    };
+    let mut guard = cache.lock().await;
+    if need_v6 {
+      guard.info.ipv6 = info.ipv6.clone();
+      guard.ipv6_at = Some(Instant::now());
+    }
+    if let Some(looked_up) = looked_up {
       let ok = looked_up.is_some();
       let geo = looked_up.unwrap_or_default();
-      self.info.asn = geo.asn;
-      self.info.operator = geo.operator;
-      self.info.country = geo.country;
-      self.info.city = geo.city;
-      self.geo = Some((Instant::now(), ip, ok || ip.is_none()));
+      guard.info.asn = geo.asn;
+      guard.info.operator = geo.operator;
+      guard.info.country = geo.country;
+      guard.info.city = geo.city;
+      guard.geo = Some((Instant::now(), ip, ok || ip.is_none()));
     }
-    self.info.clone()
+    guard.info.clone()
   }
 }
 
@@ -226,50 +245,67 @@ async fn detect_ipv6_from(
   client: &reqwest::Client,
   urls: &[&str],
 ) -> Option<String> {
-  for url in urls {
-    let Ok(resp) = client.get(*url).send().await else {
-      continue;
-    };
-    if !resp.status().is_success() {
-      continue;
+  let mut tasks: futures_util::stream::FuturesUnordered<_> = urls
+    .iter()
+    .map(|&url| async move {
+      let resp = client.get(url).send().await.ok()?;
+      if !resp.status().is_success() {
+        return None;
+      }
+      let bytes = read_body_limited(resp, 4 * 1024).await?;
+      String::from_utf8_lossy(&bytes)
+        .trim()
+        .parse::<Ipv6Addr>()
+        .ok()
+        .map(|addr| addr.to_string())
+    })
+    .collect();
+  tokio::time::timeout(Duration::from_secs(6), async {
+    use futures_util::StreamExt;
+    while let Some(res) = tasks.next().await {
+      if res.is_some() {
+        return res;
+      }
     }
-    let Some(bytes) = read_body_limited(resp, 4 * 1024).await else {
-      continue;
-    };
-    if let Ok(address) =
-      String::from_utf8_lossy(&bytes).trim().parse::<Ipv6Addr>()
-    {
-      return Some(address.to_string());
-    }
-  }
-  None
+    None
+  })
+  .await
+  .ok()
+  .flatten()
 }
 
 async fn geo_lookup_from(
   client: &reqwest::Client,
   endpoints: &[(GeoProvider, String)],
 ) -> Option<Geo> {
-  for (provider, url) in endpoints {
-    let Ok(resp) = client.get(url).send().await else {
-      continue;
-    };
-    if !resp.status().is_success() {
-      continue;
+  let mut tasks: futures_util::stream::FuturesUnordered<_> =
+    endpoints
+      .iter()
+      .map(|(provider, url)| async move {
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+          return None;
+        }
+        let bytes = read_body_limited(resp, 64 * 1024).await?;
+        parse_geo(*provider, &bytes)
+      })
+      .collect();
+  tokio::time::timeout(Duration::from_secs(6), async {
+    use futures_util::StreamExt;
+    while let Some(res) = tasks.next().await {
+      if res.is_some() {
+        return res;
+      }
     }
-    let Some(bytes) = read_body_limited(resp, 64 * 1024).await else {
-      continue;
-    };
-    if let Some(geo) = parse_geo(*provider, &bytes) {
-      return Some(geo);
-    }
-  }
-  None
+    None
+  })
+  .await
+  .ok()
+  .flatten()
 }
 
-async fn geo_lookup(ip: IpAddr) -> Option<Geo> {
-  let client = client()?;
-  let endpoints = [
-    (GeoProvider::Sb, format!("{GEO_IP_SB}/{ip}")),
+fn geo_lookup_endpoints(ip: IpAddr) -> [(GeoProvider, String); 3] {
+  [
     (GeoProvider::WhoIs, format!("{GEO_IP_WHOIS}/{ip}")),
     (
       GeoProvider::Api,
@@ -277,35 +313,63 @@ async fn geo_lookup(ip: IpAddr) -> Option<Geo> {
         "{GEO_IP_API}/{ip}?fields=status,country,city,isp,org,as"
       ),
     ),
-  ];
+    (GeoProvider::Sb, format!("{GEO_IP_SB}/{ip}")),
+  ]
+}
+
+async fn geo_lookup(ip: IpAddr) -> Option<Geo> {
+  let client = external_client()?;
+  let endpoints = geo_lookup_endpoints(ip);
   geo_lookup_from(&client, &endpoints).await
 }
 
-fn client() -> Option<reqwest::Client> {
-  reqwest::Client::builder()
-    .timeout(Duration::from_secs(6))
+fn client_with_proxy(proxy: Option<&str>) -> Option<reqwest::Client> {
+  let mut builder = reqwest::Client::builder()
+    .timeout(Duration::from_secs(5))
     .redirect(reqwest::redirect::Policy::none())
-    .no_proxy()
-    .user_agent("wharf-agent")
-    .build()
-    .ok()
+    .user_agent("wharf-agent");
+  if let Some(url) = proxy {
+    builder = builder.proxy(reqwest::Proxy::all(url).ok()?);
+  } else {
+    builder = builder.no_proxy();
+  }
+  builder.build().ok()
+}
+
+/// 本机直连客户端：用于探测本机真实公网 IPv6。
+fn direct_client() -> Option<reqwest::Client> {
+  client_with_proxy(None)
+}
+
+/// 外部元数据客户端（Docker Hub 额度、按 IP 查归属）：本机出口代理就绪时走本地分流代理。
+fn external_client() -> Option<reqwest::Client> {
+  if crate::egress::workload_ready()
+    && let Some(c) =
+      client_with_proxy(Some(&crate::egress::local_url()))
+  {
+    return Some(c);
+  }
+  direct_client()
 }
 
 pub async fn quota() -> DockerQuota {
-  let mut saved = QUOTA.lock().await;
-  if let Some((at, quota)) = saved.as_ref() {
-    let ttl = if quota.error.is_none() {
-      quota.window_secs.map_or(TTL_QUOTA, |seconds| {
-        Duration::from_secs(u64::from(seconds)).min(TTL_QUOTA)
-      })
-    } else {
-      TTL_QUOTA_RETRY
-    };
-    if at.elapsed() < ttl {
-      return quota.clone();
+  {
+    let saved = QUOTA.lock().await;
+    if let Some((at, quota)) = saved.as_ref() {
+      let ttl = if quota.error.is_none() {
+        quota.window_secs.map_or(TTL_QUOTA, |seconds| {
+          Duration::from_secs(u64::from(seconds)).min(TTL_QUOTA)
+        })
+      } else {
+        TTL_QUOTA_RETRY
+      };
+      if at.elapsed() < ttl {
+        return quota.clone();
+      }
     }
   }
   let result = fetch_quota().await;
+  let mut saved = QUOTA.lock().await;
   *saved = Some((Instant::now(), result.clone()));
   result
 }
@@ -421,7 +485,7 @@ async fn fetch_quota_from(
 }
 
 async fn fetch_quota() -> DockerQuota {
-  let Some(client) = client() else {
+  let Some(client) = external_client() else {
     return quota_failed("客户端不可用");
   };
   fetch_quota_from(&client, DOCKER_AUTH, DOCKER_PREVIEW).await
@@ -779,6 +843,63 @@ mod tests {
     assert_eq!(q.remaining, Some(88));
     assert_eq!(q.limit, Some(100));
     assert_eq!(q.window_secs, Some(21600));
+    assert_eq!(q.error, None);
+  }
+
+  #[tokio::test]
+  async fn geo_lookup_prefers_domestic_friendly_order_and_proxy_client()
+   {
+    let endpoints = geo_lookup_endpoints("1.1.1.1".parse().unwrap());
+    assert_eq!(
+      endpoints
+        .each_ref()
+        .map(|(p, _)| matches!(p, GeoProvider::WhoIs)),
+      [true, false, false],
+      "国内可达的 ipwho.is 应排在 api.ip.sb 之前"
+    );
+    assert!(matches!(endpoints[1].0, GeoProvider::Api));
+    assert!(matches!(endpoints[2].0, GeoProvider::Sb));
+
+    // 指定出口代理时，fetch_quota_from 经代理发出请求。
+    let proxy_listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+      let mut seen = Vec::new();
+      for _ in 0..2 {
+        let Ok((mut s, _)) = proxy_listener.accept().await else {
+          break;
+        };
+        let mut buf = [0u8; 2048];
+        let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf)
+          .await
+          .unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let reply = if req.contains("/token") {
+          "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"token\":\"tok\"}"
+        } else {
+          "HTTP/1.1 200 OK\r\nConnection: close\r\nratelimit-limit: 100;w=21600\r\nratelimit-remaining: 77;w=21600\r\nContent-Length: 0\r\n\r\n"
+        };
+        let _ = tokio::io::AsyncWriteExt::write_all(
+          &mut s,
+          reply.as_bytes(),
+        )
+        .await;
+        seen.push(req);
+      }
+      seen
+    });
+    let proxy_url = format!("http://{proxy_addr}");
+    let client = client_with_proxy(Some(&proxy_url)).unwrap();
+    let q = fetch_quota_from(
+      &client,
+      "http://auth.docker.test/token",
+      "http://registry.docker.test/v2/manifest",
+    )
+    .await;
+    let seen = proxy_task.await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(q.remaining, Some(77));
     assert_eq!(q.error, None);
   }
 }

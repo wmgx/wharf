@@ -102,6 +102,14 @@ fn limits(config: &Value) -> (u64, i64) {
   )
 }
 
+fn memory_applied(memory: u64, swap: i64, wanted: u64) -> bool {
+  if wanted == 0 {
+    (memory == 0 || memory >= UNLIMITED_MEMORY) && swap <= 0
+  } else {
+    memory == wanted && swap <= 0
+  }
+}
+
 async fn apply(
   docker: &Docker,
   wanted: u64,
@@ -109,42 +117,147 @@ async fn apply(
   ctx: &Ctx,
 ) -> Result<(), ApiError> {
   let id = self_container()?;
-  let (memory, swap) = limits(&inspect(docker, &id, ctx).await?);
+  apply_with_id(docker, &id, wanted, observed, ctx).await
+}
+
+async fn apply_with_id(
+  docker: &Docker,
+  id: &str,
+  wanted: u64,
+  observed: &mut Option<u64>,
+  ctx: &Ctx,
+) -> Result<(), ApiError> {
+  let (memory, swap) = limits(&inspect(docker, id, ctx).await?);
   let display_limit =
     |mem| if mem >= UNLIMITED_MEMORY { 0 } else { mem };
   *observed = Some(display_limit(memory));
+  if memory_applied(memory, swap, wanted) {
+    return Ok(());
+  }
   let target = if wanted == 0 {
     UNLIMITED_MEMORY
   } else {
     wanted
   };
-  let target_swap = if wanted == 0 { -1 } else { wanted as i64 };
-  if (memory == 0 && swap <= 0 && wanted == 0)
-    || (memory, swap) == (target, target_swap)
-  {
-    return Ok(());
-  }
-  let out = docker
+  let target_str = target.to_string();
+  let mut out = docker
     .cmd()
     .args([
       "update",
       "--memory",
-      &target.to_string(),
+      &target_str,
       "--memory-swap",
-      &target_swap.to_string(),
-      &id,
+      "-1",
+      id,
     ])
     .timeout(QUICK)
     .run(ctx)
-    .await?
-    .check("docker update")?;
-  let (memory, swap) = limits(&inspect(docker, &id, ctx).await?);
+    .await?;
+  if !out.success
+    && swap == 0
+    && out.stderr.to_ascii_lowercase().contains("swap")
+  {
+    out = docker
+      .cmd()
+      .args(["update", "--memory", &target_str, id])
+      .timeout(QUICK)
+      .run(ctx)
+      .await?;
+  }
+  let out = out.check("docker update")?;
+  let (memory, swap) = limits(&inspect(docker, id, ctx).await?);
   *observed = Some(display_limit(memory));
-  if (memory, swap) != (target, target_swap) {
+  if !memory_applied(memory, swap, wanted) {
     return Err(ApiError::invalid(format!(
       "Docker 未应用内存上限 {}",
       out.stderr.trim()
     )));
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn allows_swap_and_tolerates_missing_swapaccount() {
+    let (dir, docker) = crate::docker::fake_docker(
+      r#"
+state="$WHARF_TEST_STATE"
+case "$1" in
+  inspect)
+    mem=0
+    [ -f "$state" ] && mem="$(cat "$state")"
+    printf '[{"HostConfig":{"Memory":%s,"MemorySwap":0}}]\n' "$mem"
+    ;;
+  update)
+    printf '%s\n' "$*" > "$state.args"
+    shift
+    mem=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --memory) mem="$2"; shift 2 ;;
+        --memory-swap) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s' "$mem" > "$state"
+    printf 'Your kernel does not support swap limit capabilities.\n' >&2
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let state_file = dir.path().join("mem-state");
+    // 通过 wrapper 脚本注入状态文件路径，避免污染全局环境变量。
+    let wrapper = dir.path().join("docker-wrap");
+    std::fs::write(
+      &wrapper,
+      format!(
+        "#!/bin/sh\nWHARF_TEST_STATE='{}' exec '{}' \"$@\"\n",
+        state_file.display(),
+        docker.bin
+      ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      std::fs::set_permissions(
+        &wrapper,
+        std::fs::Permissions::from_mode(0o755),
+      )
+      .unwrap();
+    }
+    let docker = Docker {
+      bin: wrapper.to_string_lossy().into_owned(),
+      data_dir: docker.data_dir,
+    };
+
+    let wanted = 256 * 1024 * 1024;
+    let mut observed = None;
+    apply_with_id(
+      &docker,
+      "wharf-agent",
+      wanted,
+      &mut observed,
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed, Some(wanted));
+    let args = std::fs::read_to_string(format!(
+      "{}.args",
+      state_file.display()
+    ))
+    .unwrap();
+    assert!(
+      args.contains("--memory-swap -1"),
+      "应放开 swap 上限而非锁死为 memory，实际参数：{args}"
+    );
+    assert!(memory_applied(wanted, 0, wanted));
+    assert!(memory_applied(wanted, -1, wanted));
+    assert!(!memory_applied(wanted, wanted as i64, wanted));
+  }
 }

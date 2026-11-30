@@ -318,7 +318,7 @@ impl Docker {
         "--filter",
         "label=com.docker.compose.project",
         "--format",
-        "{{json .}}",
+        PS_FORMAT,
       ])
       .timeout(Duration::from_secs(30))
       .run(ctx)
@@ -795,7 +795,7 @@ impl Docker {
         "image",
         "inspect",
         "--format",
-        "{{join .RepoDigests \",\"}}",
+        "{{json .RepoDigests}}",
         image,
       ])
       .timeout(Duration::from_secs(15))
@@ -803,10 +803,8 @@ impl Docker {
       .await
       .is_ok_and(|o| {
         o.success
-          && o
-            .stdout
-            .trim()
-            .split(',')
+          && parse_repo_digests(&o.stdout)
+            .iter()
             .any(|d| d.ends_with(&format!("@{digest}")))
       })
   }
@@ -1110,7 +1108,7 @@ impl Docker {
             "image",
             "inspect",
             "--format",
-            "{{join .RepoDigests \",\"}}",
+            "{{json .RepoDigests}}",
             first,
           ])
           .timeout(Duration::from_secs(15))
@@ -1118,7 +1116,8 @@ impl Docker {
           .await
         && out.success
       {
-        digest = pick_digest(first, out.stdout.trim());
+        let digests = parse_repo_digests(&out.stdout);
+        digest = pick_digest_list(first, &digests);
       }
       Ok(())
     }
@@ -1772,6 +1771,64 @@ impl Docker {
     })
   }
 
+  /// 原地自愈恢复：用已有 `compose.yaml` 执行 `compose up -d --remove-orphans --pull never`
+  /// 重建缺失网络并拉起 `created`/`exited`/`dead` 容器；对原处于 `running (unhealthy)` 的容器再补一次 `restart`。
+  pub async fn recover(
+    &self,
+    project: &str,
+    ctx: &Ctx,
+  ) -> Result<ProjectUpResult, ApiError> {
+    if !self.project_dir(project).join("compose.yaml").exists() {
+      return Err(ApiError::not_found(format!(
+        "未找到项目 {project} 的 compose.yaml，无法原地恢复"
+      )));
+    }
+    let before = self.one_status(project, ctx).await.ok();
+    let unhealthy_services: Vec<String> = before
+      .as_ref()
+      .into_iter()
+      .flat_map(|s| s.containers.iter())
+      .filter(|c| {
+        !c.foreign
+          && c.state == "running"
+          && c.health.as_deref() == Some("unhealthy")
+          && !c.service.is_empty()
+      })
+      .map(|c| c.service.clone())
+      .collect::<std::collections::BTreeSet<_>>()
+      .into_iter()
+      .collect();
+    self.up(project, false, 0, ctx).await?;
+    if !unhealthy_services.is_empty() {
+      ctx.say(format!(
+        "重启健康检查不通过的容器：{}",
+        unhealthy_services.join("、")
+      ));
+      self
+        .compose(project)
+        .args(["restart", "--"])
+        .args(unhealthy_services)
+        .timeout(stop_timeout(self.grace_secs(project)))
+        .stream(true)
+        .run(ctx)
+        .await?
+        .check("docker compose restart")?;
+    }
+    let containers = self.one_status(project, ctx).await?.containers;
+    let images = containers
+      .iter()
+      .map(|c| c.image.clone())
+      .collect::<std::collections::BTreeSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+    Ok(ProjectUpResult {
+      images: self.image_info(&images, ctx).await,
+      containers,
+      warnings: vec![],
+      retired: vec![],
+    })
+  }
+
   /// `stop` 或 `start`。project 没部署过时什么也不做。
   pub async fn stop_start(
     &self,
@@ -2003,9 +2060,8 @@ impl Docker {
           let line = o.stdout.trim().to_string();
           let (id, digests) =
             line.split_once('|').unwrap_or((&line, "[]"));
-          let digests: Vec<String> =
-            serde_json::from_str(digests).unwrap_or_default();
-          (id.to_string(), pick_digest(image, &digests.join(",")))
+          let digests = parse_repo_digests(digests);
+          (id.to_string(), pick_digest_list(image, &digests))
         }
         None => (String::new(), None),
       };
@@ -2451,18 +2507,45 @@ pub fn write_private(
   path: &Path,
   content: &str,
 ) -> Result<(), ApiError> {
-  use std::{io::Write, os::unix::fs::OpenOptionsExt};
-  let tmp = path.with_extension("tmp");
+  use std::{
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+  };
+  if let Some(dir) = path.parent()
+    && !dir.as_os_str().is_empty()
+  {
+    std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+  }
+  let name = path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .ok_or_else(|| ApiError::internal("文件名无效"))?;
+  let mut rand = [0u8; 16];
+  getrandom::fill(&mut rand)
+    .map_err(|_| ApiError::internal("生成临时文件名失败"))?;
+  let tmp =
+    path.with_file_name(format!(".{name}.{}.tmp", hex::encode(rand)));
   let mut file = std::fs::OpenOptions::new()
     .write(true)
-    .create(true)
-    .truncate(true)
+    .create_new(true)
     .mode(0o600)
     .open(&tmp)
     .map_err(io_err(&tmp))?;
-  file.write_all(content.as_bytes()).map_err(io_err(&tmp))?;
-  file.sync_all().map_err(io_err(&tmp))?;
-  std::fs::rename(&tmp, path).map_err(io_err(path))
+  let result = (|| -> std::io::Result<()> {
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+  })();
+  if let Err(err) = result {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(io_err(&tmp)(err));
+  }
+  if let Err(err) = std::fs::rename(&tmp, path) {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(io_err(path)(err));
+  }
+  Ok(())
 }
 
 fn acme_dns_url_hash(config: &str) -> Option<String> {
@@ -2482,6 +2565,9 @@ fn read_trimmed(path: &Path) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// 显式提取所需 compose 标签为独立 JSON 字符串字段，避免 `docker ps` 的扁平逗号串破坏含逗号标签值。
+const PS_FORMAT: &str = r#"{"Names":{{json .Names}},"State":{{json .State}},"Status":{{json .Status}},"Image":{{json .Image}},"Project":{{json (.Label "com.docker.compose.project")}},"Service":{{json (.Label "com.docker.compose.service")}},"WorkingDir":{{json (.Label "com.docker.compose.project.working_dir")}}}"#;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PsLine {
@@ -2494,10 +2580,35 @@ struct PsLine {
   #[serde(default)]
   image: String,
   #[serde(default)]
-  labels: String,
+  project: Option<String>,
+  #[serde(default)]
+  service: Option<String>,
+  #[serde(default)]
+  working_dir: Option<String>,
+  #[serde(default)]
+  labels: serde_json::Value,
 }
 
-/// 解析 `docker ps --format '{{json .}}'`，按 compose project 分组。
+fn ps_labels_fallback(
+  labels: &serde_json::Value,
+) -> BTreeMap<String, String> {
+  match labels {
+    serde_json::Value::Object(map) => map
+      .iter()
+      .filter_map(|(k, v)| {
+        v.as_str().map(|s| (k.clone(), s.to_string()))
+      })
+      .collect(),
+    serde_json::Value::String(text) => text
+      .split(',')
+      .filter_map(|kv| kv.split_once('='))
+      .map(|(k, v)| (k.to_string(), v.to_string()))
+      .collect(),
+    _ => BTreeMap::new(),
+  }
+}
+
+/// 解析 `docker ps --format` 输出（支持结构化 `.Label` JSON 字段并向后兼容旧 `Labels` 字段），按 compose project 分组。
 pub fn parse_ps(
   stdout: &str,
 ) -> BTreeMap<String, Vec<ContainerInfo>> {
@@ -2506,49 +2617,65 @@ pub fn parse_ps(
     let Ok(ps) = serde_json::from_str::<PsLine>(line) else {
       continue;
     };
-    let labels: BTreeMap<&str, &str> = ps
-      .labels
-      .split(',')
-      .filter_map(|kv| kv.split_once('='))
-      .collect();
-    let Some(project) = labels.get("com.docker.compose.project")
-    else {
-      continue;
-    };
+    let (project, service, working_dir) =
+      if let Some(project) = ps.project.filter(|s| !s.is_empty()) {
+        (
+          project,
+          ps.service.unwrap_or_default(),
+          ps.working_dir.filter(|s| !s.is_empty()),
+        )
+      } else {
+        let labels = ps_labels_fallback(&ps.labels);
+        let Some(project) =
+          labels.get("com.docker.compose.project").cloned()
+        else {
+          continue;
+        };
+        (
+          project,
+          labels
+            .get("com.docker.compose.service")
+            .cloned()
+            .unwrap_or_default(),
+          labels
+            .get("com.docker.compose.project.working_dir")
+            .filter(|w| !w.is_empty())
+            .cloned(),
+        )
+      };
     let health = ["healthy", "unhealthy", "health: starting"]
       .into_iter()
       .find(|h| ps.status.contains(&format!("({h})")))
       .map(|h| h.trim_start_matches("health: ").to_string());
-    out
-      .entry(project.to_string())
-      .or_default()
-      .push(ContainerInfo {
-        service: labels
-          .get("com.docker.compose.service")
-          .unwrap_or(&"")
-          .to_string(),
-        name: ps.names,
-        state: ps.state,
-        status: ps.status,
-        health,
-        health_log: Vec::new(),
-        image: ps.image,
-        foreign: false,
-        finished_at: None,
-        exit_code: None,
-        restart_policy: None,
-        container_id: None,
-        restart_count: None,
-        restart_observed_at: None,
-        working_dir: labels
-          .get("com.docker.compose.project.working_dir")
-          .map(|w| w.to_string()),
-      });
+    out.entry(project).or_default().push(ContainerInfo {
+      service,
+      name: ps.names,
+      state: ps.state,
+      status: ps.status,
+      health,
+      health_log: Vec::new(),
+      image: ps.image,
+      foreign: false,
+      finished_at: None,
+      exit_code: None,
+      restart_policy: None,
+      container_id: None,
+      restart_count: None,
+      restart_observed_at: None,
+      working_dir,
+    });
   }
   for containers in out.values_mut() {
     containers.sort_by(|a, b| a.name.cmp(&b.name));
   }
   out
+}
+
+fn parse_repo_digests(stdout: &str) -> Vec<String> {
+  serde_json::from_str::<Option<Vec<String>>>(stdout.trim())
+    .ok()
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// 镜像引用拆成 (registry, 路径, 标签或 digest 后缀)。
@@ -2566,7 +2693,7 @@ pub(crate) fn split_image(image: &str) -> (String, String, String) {
       }
     }
   };
-  let (registry, path) = match name.split_once('/') {
+  let (raw_registry, path) = match name.split_once('/') {
     Some((first, rest))
       if first.contains('.')
         || first.contains(':')
@@ -2575,6 +2702,12 @@ pub(crate) fn split_image(image: &str) -> (String, String, String) {
       (first.to_string(), rest.to_string())
     }
     _ => ("docker.io".to_string(), name.to_string()),
+  };
+  let registry = match raw_registry.to_ascii_lowercase().as_str() {
+    "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+      "docker.io".to_string()
+    }
+    _ => raw_registry,
   };
   let path = if registry == "docker.io" && !path.contains('/') {
     format!("library/{path}")
@@ -2616,10 +2749,16 @@ fn redact_pull_error(
   error
 }
 
-fn pick_digest(image: &str, digests: &str) -> Option<String> {
+fn pick_digest_list(
+  image: &str,
+  digests: &[String],
+) -> Option<String> {
   let (registry, path, _) = split_image(image);
-  let digests: Vec<&str> =
-    digests.split(',').filter(|d| !d.is_empty()).collect();
+  let digests: Vec<&str> = digests
+    .iter()
+    .map(String::as_str)
+    .filter(|d| !d.is_empty())
+    .collect();
   digests
     .iter()
     .find(|d| {
@@ -2631,6 +2770,16 @@ fn pick_digest(image: &str, digests: &str) -> Option<String> {
     .and_then(|d| {
       wharf_api_types::agent::normalize_image_digest(image, d)
     })
+}
+
+#[cfg(test)]
+fn pick_digest(image: &str, digests: &str) -> Option<String> {
+  let list: Vec<String> = digests
+    .split(',')
+    .filter(|d| !d.is_empty())
+    .map(str::to_string)
+    .collect();
+  pick_digest_list(image, &list)
 }
 
 /// `docker pull` 非终端输出是逐层状态行，如 `0a1b2c3d4e5f: Download complete`。
@@ -2706,21 +2855,61 @@ fn merge_by_time(stdout: &str, stderr: &str) -> String {
   out
 }
 
-/// 去掉终端颜色之类的控制序列（`ESC [ ... 字母`）。
+/// 去掉终端控制序列（ECMA-48 CSI `ESC [ ...`、OSC `ESC ] ... BEL/ST` 与常见双字节 ESC）。
 pub(crate) fn strip_ansi(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
-  let mut chars = text.chars();
+  let mut chars = text.chars().peekable();
   while let Some(c) = chars.next() {
     if c != '\x1b' {
       out.push(c);
       continue;
     }
-    if chars.next() == Some('[') {
-      for c in chars.by_ref() {
-        if c.is_ascii_alphabetic() {
-          break;
+    match chars.peek().copied() {
+      Some('[') => {
+        chars.next();
+        while let Some(&next) = chars.peek() {
+          let b = next as u32;
+          if (0x20..=0x3F).contains(&b) {
+            chars.next();
+          } else if (0x40..=0x7E).contains(&b) {
+            chars.next();
+            break;
+          } else {
+            // 截断或非法 CSI：停止吞字节，保留后续正文。
+            break;
+          }
         }
       }
+      Some(']') => {
+        chars.next();
+        while let Some(&next) = chars.peek() {
+          if next == '\x07' {
+            chars.next();
+            break;
+          }
+          if next == '\x1b' {
+            chars.next();
+            if chars.peek() == Some(&'\\') {
+              chars.next();
+            }
+            break;
+          }
+          if next == '\n' || next == '\r' {
+            break;
+          }
+          chars.next();
+        }
+      }
+      Some('(' | ')' | '*' | '+') => {
+        chars.next();
+        if chars.peek().is_some_and(char::is_ascii) {
+          chars.next();
+        }
+      }
+      Some(next) if (0x40..=0x7E).contains(&(next as u32)) => {
+        chars.next();
+      }
+      _ => {}
     }
   }
   out
@@ -3743,4 +3932,172 @@ fn prune_v2_preview_filters_keep_days_and_excludes_in_use_and_self() {
   assert_eq!(cnt, 1);
   assert_eq!(cache_bytes, 10 << 20);
   assert!(warnings.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn has_digest_and_push_parse_json_repo_digests() {
+  let sha = "a".repeat(64);
+  let script = format!(
+    r#"
+case "$1:$2:$4" in
+  'image:inspect:{{{{json .RepoDigests}}}}')
+    if [ "$5" = "null-img:latest" ]; then
+      printf 'null\n'
+    else
+      printf '["docker.io/library/nginx@sha256:{sha}"]\n'
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#
+  );
+  let (_dir, docker) = fake_docker(&script);
+  assert!(
+    docker
+      .has_digest(
+        "nginx:1.27",
+        &format!("sha256:{sha}"),
+        &Ctx::detached()
+      )
+      .await
+  );
+  assert!(
+    !docker
+      .has_digest(
+        "null-img:latest",
+        &format!("sha256:{sha}"),
+        &Ctx::detached()
+      )
+      .await
+  );
+}
+
+#[cfg(test)]
+#[test]
+fn split_image_normalizes_docker_hub_aliases() {
+  for input in [
+    "nginx:1.27",
+    "docker.io/nginx:1.27",
+    "index.docker.io/nginx:1.27",
+    "INDEX.DOCKER.IO/library/nginx:1.27",
+    "registry-1.docker.io/nginx:1.27",
+    "registry-1.docker.io/library/nginx:1.27",
+  ] {
+    assert_eq!(
+      split_image(input),
+      ("docker.io".into(), "library/nginx".into(), ":1.27".into()),
+      "输入 {input} 应统一归一为 docker.io/library/nginx"
+    );
+  }
+  let mut mirrors = std::collections::BTreeMap::new();
+  mirrors.insert("docker.io".into(), vec!["mirror.local".into()]);
+  let policy = PullPolicy {
+    mirrors,
+    mirrors_only: true,
+    attempt_timeout_secs: 30,
+    git_proxy: None,
+    github_mirror: None,
+    registry_proxy: None,
+    creds: Default::default(),
+  };
+  assert_eq!(
+    pull_candidates("index.docker.io/nginx:1.27", &policy),
+    vec!["mirror.local/library/nginx:1.27"]
+  );
+}
+
+#[cfg(test)]
+#[test]
+fn parse_ps_handles_structured_labels_with_commas() {
+  let out = r#"{"Names":"app-web-1","State":"created","Status":"Created","Image":"nginx:1.27","Project":"app","Service":"web","WorkingDir":"/srv/a,b=c/app"}"#;
+  let grouped = parse_ps(out);
+  let web = &grouped["app"][0];
+  assert_eq!(web.service, "web");
+  assert_eq!(web.state, "created");
+  assert_eq!(web.working_dir.as_deref(), Some("/srv/a,b=c/app"));
+}
+
+#[cfg(test)]
+#[test]
+fn strip_ansi_strips_osc_and_preserves_truncated_csi() {
+  // OSC with BEL and OSC with ST (ESC \)
+  assert_eq!(
+    strip_ansi(
+      "\x1b]0;Window Title\x07hello \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+    ),
+    "hello link"
+  );
+  // Truncated CSI before newline must not swallow following lines
+  assert_eq!(strip_ansi("a\x1b[31\nnext line"), "a\nnext line");
+  // CSI with non-alphabetic ECMA-48 final byte (~)
+  assert_eq!(strip_ansi("\x1b[15~ok"), "ok");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recover_runs_compose_up_pull_never_and_restarts_unhealthy() {
+  let (dir, docker) = fake_docker(
+    r#"
+log="$WHARF_RECOVER_LOG"
+printf '%s\n' "$*" >> "$log"
+case "$1" in
+  ps)
+    printf '{"Names":"app-api-1","State":"running","Status":"Up 5 minutes (unhealthy)","Image":"nginx:1.27","Project":"app","Service":"api","WorkingDir":""}\n'
+    printf '{"Names":"app-worker-1","State":"created","Status":"Created","Image":"nginx:1.27","Project":"app","Service":"worker","WorkingDir":""}\n'
+    ;;
+  inspect)
+    printf '[]\n'
+    ;;
+  image)
+    printf 'sha256:img|["docker.io/library/nginx@sha256:0000000000000000000000000000000000000000000000000000000000000000"]\n'
+    ;;
+  compose)
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+  );
+  let log = dir.path().join("calls.log");
+  let wrapper = dir.path().join("docker-wrap");
+  std::fs::write(
+    &wrapper,
+    format!(
+      "#!/bin/sh\nWHARF_RECOVER_LOG='{}' exec '{}' \"$@\"\n",
+      log.display(),
+      docker.bin
+    ),
+  )
+  .unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      &wrapper,
+      std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+  }
+  let docker = Docker {
+    bin: wrapper.to_string_lossy().into_owned(),
+    data_dir: docker.data_dir,
+  };
+  docker
+    .write_compose(
+      "app",
+      "services:\n  api:\n    image: nginx:1.27\n",
+    )
+    .unwrap();
+  let res = docker.recover("app", &Ctx::detached()).await.unwrap();
+  assert_eq!(res.containers.len(), 2);
+  let calls = std::fs::read_to_string(&log).unwrap();
+  assert!(
+    calls.contains("up -d --remove-orphans --pull never"),
+    "应执行 compose up -d --pull never，实际调用：\n{calls}"
+  );
+  assert!(
+    calls.contains("restart -- api"),
+    "对 running (unhealthy) 的子容器应补做 restart，实际调用：\n{calls}"
+  );
 }

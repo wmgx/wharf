@@ -637,3 +637,197 @@ async fn agent_replace_rolls_back_on_start_failure_and_ready_timeout()
     "running"
   );
 }
+
+#[test]
+fn inherits_mounts_labels_resources_ipv6_and_diffs_image_env() {
+  let old = serde_json::json!({
+    "Config": {
+      "Env": ["PATH=/usr/bin", "LANG=C.UTF-8", "WHARF_LOG=debug", "PATH=/custom"],
+      "Labels": {"wharf.system": "core", "custom.owner": "ops"},
+    },
+    "HostConfig": {
+      "Binds": ["/srv:/srv"],
+      "Mounts": [
+        {"Type": "bind", "Source": "/srv", "Target": "/srv"},
+        {"Type": "bind", "Source": "/run/docker.sock", "Target": "/var/run/docker.sock", "ReadOnly": false, "BindOptions": {"Propagation": "rslave"}},
+        {"Type": "volume", "Source": "wharf-data", "Target": "/data", "ReadOnly": true},
+        {"Type": "tmpfs", "Target": "/tmp", "TmpfsOptions": {"SizeBytes": 67108864, "Mode": 448}}
+      ],
+      "NanoCpus": 1500000000u64,
+      "CpuShares": 512u64,
+      "Dns": ["1.1.1.1", "8.8.8.8"],
+      "SecurityOpt": ["no-new-privileges:true"],
+      "Ulimits": [{"Name": "nofile", "Soft": 65536, "Hard": 131072}],
+      "RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 5},
+      "PortBindings": {
+        "7700/tcp": [{"HostIp": "::1", "HostPort": "7700"}],
+        "443/udp": [{"HostIp": "127.0.0.1", "HostPort": "443"}]
+      }
+    }
+  });
+  let old_image_env =
+    vec!["PATH=/usr/bin".into(), "LANG=C.UTF-8".into()];
+  let (args, env) =
+    create_args_with(&old, "wharf-core", &old_image_env);
+  let joined = args.join(" ");
+  assert_eq!(
+    env,
+    vec![
+      ("WHARF_LOG".to_string(), "debug".to_string()),
+      ("PATH".to_string(), "/custom".to_string()),
+    ]
+  );
+  assert!(joined.contains("--cpus 1.5"));
+  assert!(joined.contains("--cpu-shares 512"));
+  assert!(joined.contains("--label custom.owner=ops"));
+  assert!(joined.contains("--label wharf.system=core"));
+  assert_eq!(
+    joined.matches("/srv").count(),
+    2,
+    "Binds 与 Mounts 同目标应去重"
+  );
+  assert!(joined.contains(
+    "--mount type=bind,source=/run/docker.sock,target=/var/run/docker.sock,bind-propagation=rslave"
+  ));
+  assert!(joined.contains(
+    "--mount type=volume,source=wharf-data,target=/data,readonly"
+  ));
+  assert!(joined.contains(
+    "--mount type=tmpfs,target=/tmp,tmpfs-size=67108864,tmpfs-mode=700"
+  ));
+  assert!(joined.contains("--dns 1.1.1.1 --dns 8.8.8.8"));
+  assert!(joined.contains("--security-opt no-new-privileges:true"));
+  assert!(joined.contains("--ulimit nofile=65536:131072"));
+  assert!(joined.contains("--restart on-failure:5"));
+  assert!(joined.contains("-p [::1]:7700:7700"));
+  assert!(joined.contains("-p 127.0.0.1:443:443/udp"));
+  assert_eq!(
+    sock_bind(&old),
+    "/run/docker.sock:/var/run/docker.sock"
+  );
+}
+
+#[tokio::test]
+async fn start_checks_busy_before_tag_and_restores_tag_on_failure() {
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+log="$WHARF_UPGRADE_LOG"
+printf '%s\n' "$*" >> "$log"
+case "$1" in
+  inspect)
+    if [ "$2" = "-f" ] && [ "$4" = "wharf-agent-upgrade" ]; then
+      if [ "$WHARF_HELPER_BUSY" = "1" ]; then
+        printf 'true\n'
+      else
+        printf 'false\n'
+      fi
+    elif [ "$2" = "target-c" ]; then
+      printf '[{"Id":"target-c","Name":"/wharf-core","Image":"sha256:old","Config":{"Image":"ghcr.io/o/app:latest"},"HostConfig":{"Binds":[]}}]\n'
+    elif [ "$2" = "agent-c" ]; then
+      printf '[{"Id":"agent-c","Image":"sha256:agent","HostConfig":{"Binds":[]}}]\n'
+    elif [ "$2" = "ghcr.io/o/app:sha-new" ]; then
+      printf '[{"Id":"sha256:new"}]\n'
+    fi
+    ;;
+  pull) exit 0 ;;
+  tag) exit 0 ;;
+  rm) exit 0 ;;
+  create) exit 0 ;;
+  start)
+    printf 'simulated start failure\n' >&2
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+  );
+  let log = dir.path().join("calls.log");
+  let job = UpgradeJob {
+    tag: Some("sha-new".into()),
+    pull: test_policy(),
+    container: Some("target-c".into()),
+    ready: None,
+    expected_image: None,
+    health_url: None,
+    total_timeout_secs: None,
+  };
+
+  // 1. HELPER 忙碌时提前返回 Busy，不得打 docker tag。
+  let wrap_busy = dir.path().join("docker-busy");
+  std::fs::write(
+    &wrap_busy,
+    format!(
+      "#!/bin/sh\nWHARF_HELPER_BUSY=1 WHARF_UPGRADE_LOG='{}' exec '{}' \"$@\"\n",
+      log.display(),
+      docker.bin
+    ),
+  )
+  .unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      &wrap_busy,
+      std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+  }
+  let busy_docker = Docker {
+    bin: wrap_busy.to_string_lossy().into_owned(),
+    data_dir: docker.data_dir.clone(),
+  };
+  let err =
+    start_with_agent(&busy_docker, &job, &Ctx::detached(), || {
+      Ok("agent-c".into())
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Busy);
+  let calls = std::fs::read_to_string(&log).unwrap();
+  assert!(
+    !calls.contains("tag "),
+    "Busy 时不应提前改写镜像 tag：\n{calls}"
+  );
+
+  // 2. 启动接班容器失败时应还原旧镜像 tag。
+  let _ = std::fs::remove_file(&log);
+  let wrap_fail = dir.path().join("docker-fail");
+  std::fs::write(
+    &wrap_fail,
+    format!(
+      "#!/bin/sh\nWHARF_HELPER_BUSY=0 WHARF_UPGRADE_LOG='{}' exec '{}' \"$@\"\n",
+      log.display(),
+      docker.bin
+    ),
+  )
+  .unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+      &wrap_fail,
+      std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+  }
+  let fail_docker = Docker {
+    bin: wrap_fail.to_string_lossy().into_owned(),
+    data_dir: docker.data_dir,
+  };
+  let err =
+    start_with_agent(&fail_docker, &job, &Ctx::detached(), || {
+      Ok("agent-c".into())
+    })
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::AgentFailed);
+  let calls = std::fs::read_to_string(&log).unwrap();
+  assert!(
+    calls.contains("tag ghcr.io/o/app:sha-new ghcr.io/o/app:latest"),
+    "应先打新 tag：\n{calls}"
+  );
+  assert!(
+    calls.contains("tag sha256:old ghcr.io/o/app:latest"),
+    "启动失败后应还原旧镜像 tag：\n{calls}"
+  );
+}

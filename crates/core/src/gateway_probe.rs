@@ -353,7 +353,12 @@ async fn verify(
           Err(error) => return Ok(Err(network_error(&error))),
         };
         let (code, rejected, _) =
-          inspect(response, !pending && send_cookie, false).await;
+          match inspect(response, !pending && send_cookie, false)
+            .await
+          {
+            Ok(inspected) => inspected,
+            Err(error) => return Ok(Err(network_error(&error))),
+          };
         if !pending && send_cookie && rejected {
           return Ok(Err("Wharf 门禁未放行探测请求".into()));
         }
