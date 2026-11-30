@@ -261,7 +261,9 @@ mod tests {
       },
     );
     // 未设置 TAILSCALE_OAUTH 时，首次入网报错，已有容器重建成功且不写占位符。
-    assert!(deploy_compose(&state, &snap, "s1", false).await.is_err());
+    assert!(
+      deploy_compose(&state, &snap, "s1", false).await.is_err()
+    );
     let (rendered, hash) =
       deploy_compose(&state, &snap, "s1", true).await.unwrap();
     assert!(rendered.contains("TS_AUTHKEY: \"\""));
