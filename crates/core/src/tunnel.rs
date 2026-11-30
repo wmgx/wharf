@@ -325,7 +325,6 @@ async fn wait_healthy(
 ) -> Result<(), ApiError> {
   let deadline = tokio::time::Instant::now() + wait_limit;
   let mut last_status: Option<String> = None;
-  let mut last_err: Option<String> = None;
   loop {
     let polled = tokio::select! {
       () = cancel.cancelled() => {
@@ -336,25 +335,21 @@ async fn wait_healthy(
         provider.status(tunnel),
       ) => r,
     };
-    match polled {
+    let last_err = match polled {
       Ok(Ok(status)) => {
         if status == "healthy" {
           progress("隧道已连接（healthy）".into());
           return Ok(());
         }
         last_status = Some(status);
-        last_err = None;
+        None
       }
       Ok(Err(e)) if !e.retryable => {
         return Err(snapshot::provider_error(e));
       }
-      Ok(Err(e)) => {
-        last_err = Some(e.message);
-      }
-      Err(_) => {
-        last_err = Some("读取隧道状态超时".into());
-      }
-    }
+      Ok(Err(e)) => Some(e.message),
+      Err(_) => Some("读取隧道状态超时".into()),
+    };
     if tokio::time::Instant::now() > deadline {
       if changing_account {
         return Err(
@@ -365,7 +360,7 @@ async fn wait_healthy(
           .suggest("wharf plan"),
         );
       }
-      match (&last_status, &last_err) {
+      match (&last_status, last_err.as_deref()) {
         (None, Some(err)) => progress(format!(
           "提醒：读取隧道状态多次失败（{err}），cloudflared 可能尚未就绪，查看 wharf gateway logs {gateway}"
         )),

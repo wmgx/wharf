@@ -726,20 +726,18 @@ async fn cloudflare_with_base(
       )
       .await
       {
-        Ok(v) if v.is_array() => (
-          CheckStatus::Ok,
-          "能读 Cloudflare Tunnel，编辑权限未确认".into(),
-        ),
+        Ok(v) if v.is_array() => {
+          (CheckStatus::Ok, "能读 Cloudflare Tunnel，编辑权限未确认")
+        }
         Err(CheckStatus::Bad) => (
           CheckStatus::Bad,
-          "缺少 Cloudflare Tunnel 权限。在 Cloudflare 后台添加 Account → Cloudflare Tunnel → Edit"
-            .into(),
+          "缺少 Cloudflare Tunnel 权限。在 Cloudflare 后台添加 Account → Cloudflare Tunnel → Edit",
         ),
-        _ => (CheckStatus::Warn, "Cloudflare Tunnel 权限查不到".into()),
+        _ => (CheckStatus::Warn, "Cloudflare Tunnel 权限查不到"),
       },
       None => (
         CheckStatus::Warn,
-        "无法确定 Cloudflare 账户 ID，未能检查隧道权限".into(),
+        "无法确定 Cloudflare 账户 ID，未能检查隧道权限",
       ),
     };
     out.push(item("隧道", name, status, detail));
@@ -756,18 +754,17 @@ async fn cloudflare_with_base(
       .await
       {
         Ok(v) if v.is_array() => {
-          (CheckStatus::Ok, "能读 Workers 脚本，编辑权限未确认".into())
+          (CheckStatus::Ok, "能读 Workers 脚本，编辑权限未确认")
         }
         Err(CheckStatus::Bad) => (
           CheckStatus::Bad,
-          "缺少 Workers 权限。在 Cloudflare 后台添加 Account → Workers Scripts → Edit"
-            .into(),
+          "缺少 Workers 权限。在 Cloudflare 后台添加 Account → Workers Scripts → Edit",
         ),
-        _ => (CheckStatus::Warn, "Workers 权限查不到".into()),
+        _ => (CheckStatus::Warn, "Workers 权限查不到"),
       },
       None => (
         CheckStatus::Warn,
-        "无法确定 Cloudflare 账户 ID，未能检查 Workers 权限".into(),
+        "无法确定 Cloudflare 账户 ID，未能检查 Workers 权限",
       ),
     };
     out.push(item("Workers", name, status, detail));
@@ -783,20 +780,18 @@ async fn cloudflare_with_base(
       )
       .await
       {
-        Ok(v) if v.is_array() => (
-          CheckStatus::Ok,
-          "能读 Cloudflare Pages，编辑权限未确认".into(),
-        ),
+        Ok(v) if v.is_array() => {
+          (CheckStatus::Ok, "能读 Cloudflare Pages，编辑权限未确认")
+        }
         Err(CheckStatus::Bad) => (
           CheckStatus::Bad,
-          "缺少 Cloudflare Pages 权限。在 Cloudflare 后台添加 Account → Cloudflare Pages → Edit"
-            .into(),
+          "缺少 Cloudflare Pages 权限。在 Cloudflare 后台添加 Account → Cloudflare Pages → Edit",
         ),
-        _ => (CheckStatus::Warn, "Cloudflare Pages 权限查不到".into()),
+        _ => (CheckStatus::Warn, "Cloudflare Pages 权限查不到"),
       },
       None => (
         CheckStatus::Warn,
-        "无法确定 Cloudflare 账户 ID，未能检查 Pages 权限".into(),
+        "无法确定 Cloudflare 账户 ID，未能检查 Pages 权限",
       ),
     };
     out.push(item("Pages", name, status, detail));
