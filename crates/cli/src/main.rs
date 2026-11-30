@@ -1521,13 +1521,38 @@ pub enum ServiceCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
-  /// 有新版本时每天自动更新；--off 关闭。生成计划。
+  /// 有新版本时每天自动更新；--off 关闭。支持 --policy 和有卷服务放开。生成计划。
   AutoUpdate {
     name: String,
     #[arg(long)]
     off: bool,
     #[arg(long, conflicts_with = "off")]
     on: bool,
+    /// 自动更新策略：digest（默认，同标签更新）、patch（补丁版换标签）、minor（次版本换标签）。
+    #[arg(
+      long,
+      conflicts_with = "off",
+      value_parser = ["digest", "patch", "minor"]
+    )]
+    policy: Option<String>,
+    /// 放开有数据卷服务的自动更新（有备份策略时默认开启更新前自动备份）。
+    #[arg(
+      long,
+      conflicts_with_all = ["off", "disallow_stateful"]
+    )]
+    allow_stateful: bool,
+    /// 恢复禁止有数据卷服务自动更新。
+    #[arg(long, conflicts_with = "allow_stateful")]
+    disallow_stateful: bool,
+    /// 自动更新前先触发一次备份，备份失败则中止更新。
+    #[arg(
+      long,
+      conflicts_with_all = ["off", "no_backup_before_update"]
+    )]
+    backup_before_update: bool,
+    /// 关闭更新前自动备份。
+    #[arg(long, conflicts_with = "backup_before_update")]
+    no_backup_before_update: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },

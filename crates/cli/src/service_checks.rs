@@ -5,7 +5,7 @@ use wharf_api_types::{
   service_checks::{
     HeartbeatReportView, HeartbeatSpec, LogAlertSpec, PortCheckSpec,
   },
-  spec::{Change, ServiceSpec},
+  spec::{AutoUpdatePolicy, Change, ServiceSpec},
   view::ServiceView,
 };
 
@@ -304,19 +304,104 @@ pub async fn port(
   put(c, name, spec, apply, j).await
 }
 
+#[derive(Debug, Default)]
+pub struct AutoUpdateEdit {
+  pub on: bool,
+  pub off: bool,
+  pub policy: Option<String>,
+  pub allow_stateful: bool,
+  pub disallow_stateful: bool,
+  pub backup_before_update: bool,
+  pub no_backup_before_update: bool,
+}
+
+impl AutoUpdateEdit {
+  pub fn has_edits(&self) -> bool {
+    self.on
+      || self.off
+      || self.policy.is_some()
+      || self.allow_stateful
+      || self.disallow_stateful
+      || self.backup_before_update
+      || self.no_backup_before_update
+  }
+}
+
+pub fn apply_auto_update_opts(
+  spec: &mut ServiceSpec,
+  opts: &AutoUpdateEdit,
+) -> Result<(), ApiError> {
+  if opts.off {
+    spec.auto_update = false;
+  } else if opts.on
+    || opts.policy.is_some()
+    || opts.allow_stateful
+    || opts.backup_before_update
+  {
+    spec.auto_update = true;
+  }
+  if let Some(raw) = opts.policy.as_deref() {
+    let policy = AutoUpdatePolicy::parse(raw)?;
+    spec.auto_update_policy =
+      (policy != AutoUpdatePolicy::Digest).then_some(policy);
+  }
+  if opts.allow_stateful {
+    spec.auto_update_allow_stateful = true;
+    if !opts.no_backup_before_update && spec.backup.is_some() {
+      spec.auto_update_backup = true;
+    }
+  }
+  if opts.disallow_stateful {
+    spec.auto_update_allow_stateful = false;
+  }
+  if opts.backup_before_update {
+    spec.auto_update_backup = true;
+  }
+  if opts.no_backup_before_update {
+    spec.auto_update_backup = false;
+  }
+  Ok(())
+}
+
 pub fn show_auto_update(
   name: &str,
-  enabled: bool,
+  spec: &ServiceSpec,
   j: bool,
 ) -> CliResult<()> {
-  let hint = "不带参数现为只读查看；开启请加 --on，关闭请加 --off";
+  let policy = spec.effective_auto_update_policy().as_str();
+  let has_volumes = !spec.volumes.is_empty();
+  let has_backup = spec.backup.is_some();
+  let hint = "不带参数现为只读查看；开启请加 --on（可选 --policy digest|patch|minor、--allow-stateful、--backup-before-update），关闭请加 --off";
   out(
     j,
-    &json!({"service": name, "auto_update": enabled, "hint": hint}),
+    &json!({
+      "service": name,
+      "auto_update": spec.auto_update,
+      "policy": policy,
+      "allow_stateful": spec.auto_update_allow_stateful,
+      "backup_before_update": spec.auto_update_backup,
+      "has_volumes": has_volumes,
+      "has_backup": has_backup,
+      "hint": hint,
+    }),
     |_| {
       println!(
-        "{name} 自动更新：{}\n{hint}",
-        if enabled { "已开启" } else { "已关闭" }
+        "{name} 自动更新：{}（策略：{policy}，允许有卷：{}，更新前备份：{}）\n{hint}",
+        if spec.auto_update {
+          "已开启"
+        } else {
+          "已关闭"
+        },
+        if spec.auto_update_allow_stateful {
+          "是"
+        } else {
+          "否"
+        },
+        if spec.auto_update_backup {
+          "是"
+        } else {
+          "否"
+        },
       );
     },
   );
@@ -492,4 +577,104 @@ fn port_check_no_args_is_read_only() {
   }
   assert!(!edit(&["--json"]));
   assert!(edit(&["--on"]));
+}
+
+#[test]
+fn auto_update_cli_policy_and_stateful_flags() {
+  use clap::Parser;
+
+  let parse = |flags: &[&str]| {
+    let argv = ["wharf", "service", "auto-update", "app"]
+      .into_iter()
+      .chain(flags.iter().copied());
+    match crate::Cli::try_parse_from(argv).unwrap().command {
+      crate::Command::Service(crate::ServiceCmd::AutoUpdate {
+        on,
+        off,
+        policy,
+        allow_stateful,
+        disallow_stateful,
+        backup_before_update,
+        no_backup_before_update,
+        ..
+      }) => AutoUpdateEdit {
+        on,
+        off,
+        policy,
+        allow_stateful,
+        disallow_stateful,
+        backup_before_update,
+        no_backup_before_update,
+      },
+      _ => panic!("应解析成自动更新命令"),
+    }
+  };
+
+  assert!(!parse(&["--json"]).has_edits());
+  assert!(
+    crate::Cli::try_parse_from([
+      "wharf",
+      "service",
+      "auto-update",
+      "app",
+      "--policy",
+      "major",
+    ])
+    .is_err()
+  );
+  assert!(
+    crate::Cli::try_parse_from([
+      "wharf",
+      "service",
+      "auto-update",
+      "app",
+      "--off",
+      "--policy",
+      "patch",
+    ])
+    .is_err()
+  );
+
+  let mut spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": {"image": "app:1.2.3"},
+    "volumes": [{"name": "data", "target": "/data"}],
+    "backup": {"to": "s2"},
+  }))
+  .unwrap();
+
+  // 开启 --allow-stateful 且已有备份策略时，默认勾选更新前备份
+  apply_auto_update_opts(
+    &mut spec,
+    &parse(&["--policy", "patch", "--allow-stateful"]),
+  )
+  .unwrap();
+  assert!(spec.auto_update);
+  assert_eq!(spec.auto_update_policy, Some(AutoUpdatePolicy::Patch));
+  assert!(spec.auto_update_allow_stateful);
+  assert!(spec.auto_update_backup);
+
+  // 显式关闭更新前备份并切回 digest（规范化为 None）
+  apply_auto_update_opts(
+    &mut spec,
+    &parse(&[
+      "--policy",
+      "digest",
+      "--allow-stateful",
+      "--no-backup-before-update",
+    ]),
+  )
+  .unwrap();
+  assert_eq!(spec.auto_update_policy, None);
+  assert!(spec.auto_update_allow_stateful);
+  assert!(!spec.auto_update_backup);
+
+  // 关闭自动更新并恢复禁止有卷服务
+  apply_auto_update_opts(
+    &mut spec,
+    &parse(&["--off", "--disallow-stateful"]),
+  )
+  .unwrap();
+  assert!(!spec.auto_update);
+  assert!(!spec.auto_update_allow_stateful);
 }

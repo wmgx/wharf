@@ -402,9 +402,18 @@ pub struct ServiceSpec {
   /// 资源上限，不填不限。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub limits: Option<Limits>,
-  /// 自动更新：每天检查一次，有新版本就自动更新。只支持没有数据卷的服务（compose 来源看 compose 里有没有挂载）。
+  /// 自动更新：每天检查一次，有新版本就自动更新。默认只支持无数据卷服务，有数据卷需显式开启 `auto_update_allow_stateful`。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub auto_update: bool,
+  /// 自动更新策略：默认 `digest`（只跟当前标签）；`patch` / `minor` 按 SemVer 自动换标签，大版本只提醒不自动升。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub auto_update_policy: Option<AutoUpdatePolicy>,
+  /// 允许有数据卷的服务开启自动更新（更新失败不自动回滚）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub auto_update_allow_stateful: bool,
+  /// 有数据卷服务自动更新前先执行一次备份，备份失败则中止更新。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub auto_update_backup: bool,
   /// 镜像和构建版本的更新忽略规则。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub update_ignore: Vec<UpdateIgnoreSpec>,
@@ -697,6 +706,123 @@ pub enum UpdateIgnoreScope {
   Major,
 }
 
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoUpdatePolicy {
+  #[default]
+  Digest,
+  Patch,
+  Minor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemverBump {
+  Patch,
+  Minor,
+  Major,
+}
+
+/// 镜像标签里的语义化版本号：`v` 前缀 + 点分纯数字 + 后缀（例如 `-alpine`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemverTag {
+  pub v: bool,
+  pub nums: Vec<u64>,
+  pub rest: String,
+}
+
+impl SemverTag {
+  pub fn parse(tag: &str) -> Option<Self> {
+    let (v, t) = match tag.strip_prefix('v') {
+      Some(t) => (true, t),
+      None => (false, tag),
+    };
+    let end = t
+      .find(|c: char| !c.is_ascii_digit() && c != '.')
+      .unwrap_or(t.len());
+    let (head, rest) = t.split_at(end);
+    let nums = head
+      .split('.')
+      .map(|n| n.parse().ok())
+      .collect::<Option<Vec<u64>>>()?;
+    Some(Self {
+      v,
+      nums,
+      rest: rest.to_string(),
+    })
+  }
+
+  pub fn like(&self, other: &Self) -> bool {
+    self.v == other.v
+      && self.nums.len() == other.nums.len()
+      && self.rest == other.rest
+  }
+}
+
+/// 判断 `candidate` 相对 `current` 的 SemVer 升级级别；前缀、段数或后缀不同返回 `None`。
+pub fn semver_bump(
+  current: &str,
+  candidate: &str,
+) -> Option<SemverBump> {
+  let cur = SemverTag::parse(current)?;
+  let next = SemverTag::parse(candidate)?;
+  if !next.like(&cur) || next.nums <= cur.nums {
+    return None;
+  }
+  if next.nums[0] != cur.nums[0] {
+    Some(SemverBump::Major)
+  } else if cur.nums.len() >= 3 && next.nums[1] == cur.nums[1] {
+    Some(SemverBump::Patch)
+  } else {
+    Some(SemverBump::Minor)
+  }
+}
+
+impl AutoUpdatePolicy {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Digest => "digest",
+      Self::Patch => "patch",
+      Self::Minor => "minor",
+    }
+  }
+
+  pub fn parse(raw: &str) -> Result<Self, crate::ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+      "digest" => Ok(Self::Digest),
+      "patch" => Ok(Self::Patch),
+      "minor" => Ok(Self::Minor),
+      other => Err(
+        crate::ApiError::invalid(format!(
+          "不支持的自动更新策略 {other:?}，可选：digest、patch、minor"
+        ))
+        .with_hint(
+          "digest 只跟当前标签；patch 升同 minor 修订号；minor 升同 major 小版本（大版本只提醒不自动升）",
+        ),
+      ),
+    }
+  }
+
+  pub fn allows_bump(self, bump: SemverBump) -> bool {
+    match self {
+      Self::Digest => false,
+      Self::Patch => bump == SemverBump::Patch,
+      Self::Minor => {
+        matches!(bump, SemverBump::Patch | SemverBump::Minor)
+      }
+    }
+  }
+}
+
 pub fn image_repo(image: &str) -> &str {
   let image = image.split_once('@').map_or(image, |(repo, _)| repo);
   let segment = image.rfind('/').map_or(0, |i| i + 1);
@@ -754,6 +880,10 @@ pub fn parse_file_mode(mode: &str) -> Option<u32> {
 pub const HOST_GROUPS: &[&str] = &["video", "render", "dialout"];
 
 impl ServiceSpec {
+  pub fn effective_auto_update_policy(&self) -> AutoUpdatePolicy {
+    self.auto_update_policy.unwrap_or_default()
+  }
+
   pub fn host_groups(&self) -> impl Iterator<Item = &str> {
     self
       .group_add
@@ -2006,4 +2136,64 @@ fn cookie_http_only() -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum AllCookies {
   All,
+}
+
+#[cfg(test)]
+mod auto_update_policy_tests {
+  use super::*;
+
+  #[test]
+  fn semver_bump_classification_and_policy_filtering() {
+    assert_eq!(
+      semver_bump("1.2.3", "1.2.5"),
+      Some(SemverBump::Patch)
+    );
+    assert_eq!(
+      semver_bump("1.2.3", "1.3.0"),
+      Some(SemverBump::Minor)
+    );
+    assert_eq!(
+      semver_bump("1.2.3", "2.0.0"),
+      Some(SemverBump::Major)
+    );
+    assert_eq!(semver_bump("2.20", "2.22"), Some(SemverBump::Minor));
+    assert_eq!(semver_bump("2.20", "3.0"), Some(SemverBump::Major));
+    assert_eq!(semver_bump("15", "16"), Some(SemverBump::Major));
+    assert_eq!(
+      semver_bump("v1.2.3-alpine", "v1.2.4-alpine"),
+      Some(SemverBump::Patch)
+    );
+    // 后缀或前缀不一致、预发布或非递增均不匹配
+    assert_eq!(semver_bump("1.2.3", "1.2.4-rc1"), None);
+    assert_eq!(semver_bump("v1.2.3", "1.2.4"), None);
+    assert_eq!(semver_bump("1.2.3", "1.2.3"), None);
+    assert_eq!(semver_bump("1.2.3", "1.2.2"), None);
+    assert_eq!(semver_bump("latest", "1.2.3"), None);
+
+    assert!(!AutoUpdatePolicy::Digest.allows_bump(SemverBump::Patch));
+    assert!(AutoUpdatePolicy::Patch.allows_bump(SemverBump::Patch));
+    assert!(!AutoUpdatePolicy::Patch.allows_bump(SemverBump::Minor));
+    assert!(!AutoUpdatePolicy::Patch.allows_bump(SemverBump::Major));
+    assert!(AutoUpdatePolicy::Minor.allows_bump(SemverBump::Patch));
+    assert!(AutoUpdatePolicy::Minor.allows_bump(SemverBump::Minor));
+    assert!(!AutoUpdatePolicy::Minor.allows_bump(SemverBump::Major));
+
+    // 存量 ServiceSpec 零漂移：默认缺省且省略序列化
+    let legacy: ServiceSpec =
+      serde_json::from_value(serde_json::json!({
+        "server": "s1",
+        "source": { "image": "nginx:1.25.1" }
+      }))
+      .unwrap();
+    assert_eq!(
+      legacy.effective_auto_update_policy(),
+      AutoUpdatePolicy::Digest
+    );
+    assert!(!legacy.auto_update_allow_stateful);
+    assert!(!legacy.auto_update_backup);
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("auto_update_policy").is_none());
+    assert!(serialized.get("auto_update_allow_stateful").is_none());
+    assert!(serialized.get("auto_update_backup").is_none());
+  }
 }

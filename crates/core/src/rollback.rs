@@ -276,6 +276,16 @@ fn merge_settings(
     );
   }
   spec.auto_update = false;
+  spec.auto_update_policy = if matches!(spec.source, Source::Build(_))
+  {
+    None
+  } else {
+    current.auto_update_policy
+  };
+  spec.auto_update_allow_stateful =
+    current.auto_update_allow_stateful;
+  spec.auto_update_backup =
+    current.auto_update_backup && spec.backup.is_some();
   if spec.ports.is_empty()
     && let Source::Compose {
       content: Some(content),

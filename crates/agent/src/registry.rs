@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{PullPolicy, RegistryCred, ResolveImages, ResolvedImage},
+  spec::SemverTag as Version,
 };
 
 use crate::{docker::split_image, exec::Ctx};
@@ -247,7 +248,8 @@ async fn newer_tags(
 }
 
 fn pick(current: &Version, tags: &[String]) -> Vec<String> {
-  let mut same: Option<(Version, &String)> = None;
+  let mut patch: Option<(Version, &String)> = None;
+  let mut minor: Option<(Version, &String)> = None;
   let mut major: Option<(Version, &String)> = None;
   for tag in tags {
     let Some(v) = Version::parse(tag) else {
@@ -256,56 +258,36 @@ fn pick(current: &Version, tags: &[String]) -> Vec<String> {
     if !v.like(current) || v.nums <= current.nums {
       continue;
     }
-    let slot = if v.nums[0] == current.nums[0] {
-      &mut same
-    } else {
-      &mut major
-    };
-    if slot.as_ref().is_none_or(|(best, _)| v.nums > best.nums) {
-      *slot = Some((v, tag));
+    if v.nums[0] == current.nums[0] {
+      if v.nums.len() >= 3
+        && v.nums[1] == current.nums[1]
+        && patch.as_ref().is_none_or(|(best, _)| v.nums > best.nums)
+      {
+        patch = Some((v.clone(), tag));
+      }
+      if minor.as_ref().is_none_or(|(best, _)| v.nums > best.nums) {
+        minor = Some((v, tag));
+      }
+    } else if major
+      .as_ref()
+      .is_none_or(|(best, _)| v.nums > best.nums)
+    {
+      major = Some((v, tag));
     }
   }
-  same
-    .into_iter()
-    .chain(major)
-    .map(|(_, t)| t.clone())
-    .collect()
-}
-
-/// 标签里的版本号：`v` 前缀 + 点分数字 + 后缀（例如 `-alpine`）。
-#[derive(Debug)]
-struct Version {
-  v: bool,
-  nums: Vec<u64>,
-  rest: String,
-}
-
-impl Version {
-  fn parse(tag: &str) -> Option<Self> {
-    let (v, t) = match tag.strip_prefix('v') {
-      Some(t) => (true, t),
-      None => (false, tag),
-    };
-    let end = t
-      .find(|c: char| !c.is_ascii_digit() && c != '.')
-      .unwrap_or(t.len());
-    let (head, rest) = t.split_at(end);
-    let nums = head
-      .split('.')
-      .map(|n| n.parse().ok())
-      .collect::<Option<Vec<u64>>>()?;
-    Some(Self {
-      v,
-      nums,
-      rest: rest.to_string(),
-    })
+  let mut out = Vec::new();
+  if let Some((_, t)) = patch {
+    out.push(t.clone());
   }
-
-  fn like(&self, other: &Self) -> bool {
-    self.v == other.v
-      && self.nums.len() == other.nums.len()
-      && self.rest == other.rest
+  if let Some((_, t)) = minor
+    && !out.iter().any(|x| x == t)
+  {
+    out.push(t.clone());
   }
+  if let Some((_, t)) = major {
+    out.push(t.clone());
+  }
+  out
 }
 
 fn registry_host(registry: &str) -> &str {
@@ -989,6 +971,28 @@ mod tests {
       .to_vec();
     let cur = Version::parse("1.27-alpine").unwrap();
     assert_eq!(pick(&cur, &tags), vec!["1.28-alpine"]);
+  }
+
+  #[test]
+  fn picks_patch_minor_and_major_tags_separately() {
+    let tags: Vec<String> = [
+      "1.2.3",
+      "1.2.4",
+      "1.2.5",
+      "1.2.6-rc1",
+      "1.3.0",
+      "1.4.2",
+      "2.0.0",
+      "2.1.0",
+    ]
+    .map(String::from)
+    .to_vec();
+    let cur = Version::parse("1.2.3").unwrap();
+    assert_eq!(pick(&cur, &tags), vec!["1.2.5", "1.4.2", "2.1.0"]);
+
+    let patch_only: Vec<String> =
+      ["1.2.4", "1.2.5", "2.0.0"].map(String::from).to_vec();
+    assert_eq!(pick(&cur, &patch_only), vec!["1.2.5", "2.0.0"]);
   }
 }
 

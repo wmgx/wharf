@@ -144,6 +144,11 @@ pub fn config_only(old: &ServiceRow, new: &ServiceRow) -> bool {
   stripped.spec.crash_guard = old.spec.crash_guard;
   stripped.spec.log_alerts.clone_from(&old.spec.log_alerts);
   stripped.spec.port_checks.clone_from(&old.spec.port_checks);
+  stripped.spec.auto_update = old.spec.auto_update;
+  stripped.spec.auto_update_policy = old.spec.auto_update_policy;
+  stripped.spec.auto_update_allow_stateful =
+    old.spec.auto_update_allow_stateful;
+  stripped.spec.auto_update_backup = old.spec.auto_update_backup;
   stripped
     .spec
     .update_ignore

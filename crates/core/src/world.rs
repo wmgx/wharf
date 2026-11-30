@@ -645,14 +645,18 @@ impl World {
                     .with_hint("镜像写了 digest、用了变量或在本地构建时没法自动更新"),
                   );
                 }
-                if crate::import::compose_has_volumes(
-                  content.as_deref().unwrap_or_default(),
-                ) {
+                if !spec.auto_update_allow_stateful
+                  && crate::import::compose_has_volumes(
+                    content.as_deref().unwrap_or_default(),
+                  )
+                {
                   return Err(
                     ApiError::invalid(format!(
                       "服务 {name} 的 compose 里挂载了数据，不支持自动更新"
                     ))
-                    .with_hint("有数据的服务升级可能要迁移数据，请手动检查更新"),
+                    .with_hint(
+                      "有数据的服务升级可能要迁移数据；确认风险后可加 --allow-stateful 开启（建议同时配置备份与 --backup-before-update）",
+                    ),
                   );
                 }
               }
@@ -674,10 +678,17 @@ impl World {
               }
               _ => {}
             }
-            if !spec.volumes.is_empty() {
-              return Err(ApiError::invalid(format!(
-                "服务 {name} 有数据卷，新版本起不来时不能自动换回，不支持自动更新"
-              )).with_hint(format!("用 wharf service update {name} 手动更新")));
+            if !spec.auto_update_allow_stateful
+              && !spec.volumes.is_empty()
+            {
+              return Err(
+                ApiError::invalid(format!(
+                  "服务 {name} 有数据卷，新版本起不来时不能自动换回，不支持自动更新"
+                ))
+                .with_hint(format!(
+                  "用 wharf service update {name} 手动更新，或确认风险后加 --allow-stateful 开启（建议同时配置备份与 --backup-before-update）"
+                )),
+              );
             }
           }
           if spec.ports.is_empty()
@@ -2984,6 +2995,29 @@ fn validate_service(
       )));
     }
   }
+  if matches!(spec.source, Source::Build(_))
+    && spec.effective_auto_update_policy()
+      != wharf_api_types::spec::AutoUpdatePolicy::Digest
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "服务 {name} 是代码构建来源，自动更新策略只能为 digest"
+      ))
+      .with_hint(
+        "SemVer（patch / minor）策略只用于镜像和 Compose 来源",
+      ),
+    );
+  }
+  if spec.auto_update_backup && spec.backup.is_none() {
+    return Err(
+      ApiError::invalid(format!(
+        "服务 {name} 开启了更新前自动备份，但未配置备份策略"
+      ))
+      .with_hint(format!(
+        "先配置备份：wharf data backup set {name} --to <服务器>，或加 --no-backup-before-update 关闭"
+      )),
+    );
+  }
   match &spec.source {
     Source::Image(image) => {
       if image.trim().is_empty()
@@ -3951,6 +3985,9 @@ mod tests {
       heartbeat: None,
       limits: None,
       auto_update: false,
+      auto_update_policy: None,
+      auto_update_allow_stateful: false,
+      auto_update_backup: false,
       update_ignore: vec![],
       container: None,
       files: vec![],
@@ -4315,6 +4352,111 @@ services:
       }])
       .unwrap_err();
     assert!(err.message.contains("数据卷"));
+  }
+
+  #[test]
+  fn auto_update_stateful_policy_and_backup_validation() {
+    use wharf_api_types::spec::{
+      AutoUpdatePolicy, BackupSpec, VolumeSpec,
+    };
+
+    let mut w = sample();
+    w.servers.insert(
+      "node2".into(),
+      ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    let mut spec = image_service("node1");
+    spec.auto_update = true;
+    spec.auto_update_policy = Some(AutoUpdatePolicy::Patch);
+    spec.volumes.push(VolumeSpec {
+      from_service: None,
+      owner: None,
+      host_path: None,
+      read_only: false,
+      name: "data".into(),
+      target: "/data".into(),
+    });
+    // 未放开 allow_stateful 仍拒绝
+    assert!(
+      w.apply_changes(&[Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "app".into(),
+        spec: spec.clone(),
+        adopt: None,
+      }])
+      .is_err()
+    );
+
+    // 未配置 backup 时拒绝 auto_update_backup
+    let mut bad_backup = spec.clone();
+    bad_backup.auto_update_allow_stateful = true;
+    bad_backup.auto_update_backup = true;
+    let mut w_bad = w.clone();
+    w_bad
+      .apply_changes(&[Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "app".into(),
+        spec: bad_backup,
+        adopt: None,
+      }])
+      .unwrap();
+    assert!(w_bad.validate().is_err());
+
+    // 放开 allow_stateful 并配齐 backup 后通过
+    spec.auto_update_allow_stateful = true;
+    spec.auto_update_backup = true;
+    spec.backup = Some(BackupSpec {
+      to: "node2".into(),
+      exclude: vec![],
+      retention: None,
+    });
+    w.apply_changes(&[Change::UpsertService {
+      no_defaults: false,
+      pins: None,
+      commit: None,
+      migrate: None,
+      name: "app".into(),
+      spec: spec.clone(),
+      adopt: None,
+    }])
+    .unwrap();
+    w.validate().unwrap();
+
+    // 修改自动更新策略属于 config_only，不触发容器重建
+    let old_row = w.services["app"].clone();
+    let mut next_row = old_row.clone();
+    next_row.spec.auto_update_policy = Some(AutoUpdatePolicy::Minor);
+    assert!(crate::service_monitor::config_only(&old_row, &next_row));
+
+    // Git 构建来源拒绝 patch / minor 策略
+    let mut build_spec = image_service("node1");
+    build_spec.source = Source::Build(serde_json::from_value(json!({
+      "git": {"repo": "https://example.test/team/app", "ref": "main"}
+    })).unwrap());
+    build_spec.auto_update = true;
+    build_spec.auto_update_policy = Some(AutoUpdatePolicy::Minor);
+    let mut w_build = sample();
+    w_build
+      .apply_changes(&[Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "git-app".into(),
+        spec: build_spec,
+        adopt: None,
+      }])
+      .unwrap();
+    assert!(w_build.validate().is_err());
   }
 
   #[test]
