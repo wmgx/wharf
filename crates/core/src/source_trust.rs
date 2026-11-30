@@ -372,6 +372,30 @@ pub(crate) fn forwarded_host(
   )
 }
 
+/// 保留可信 `X-Forwarded-Host` 中的非默认端口（如 `:8443`），供回跳 URL 使用；
+/// 路由查表与凭据 `aud` 仍统一使用去端口的 [forwarded_host]。
+pub(crate) fn forwarded_authority_for_proto(
+  peer: IpAddr,
+  headers: &HeaderMap,
+  proto: &str,
+) -> Option<String> {
+  let auth = forwarded_host_with(is_direct_proxy(peer), headers)?;
+  let host = auth.host().to_ascii_lowercase();
+  let default_port = if proto.eq_ignore_ascii_case("https") {
+    Some(443)
+  } else if proto.eq_ignore_ascii_case("http") {
+    Some(80)
+  } else {
+    None
+  };
+  match auth.port_u16() {
+    Some(port) if Some(port) != default_port => {
+      Some(format!("{host}:{port}"))
+    }
+    _ => Some(host),
+  }
+}
+
 pub(crate) fn forwarded_proto_with(
   trusted: bool,
   headers: &HeaderMap,

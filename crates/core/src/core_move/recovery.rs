@@ -180,6 +180,9 @@ pub(super) async fn thaw(
     })
     .await?;
   recover_after_boot(s).await;
+  if let Err(e) = s.db.migrate_credentials().await {
+    tracing::warn!("解冻后迁移静态凭据失败：{}", e.message);
+  }
   Ok(status)
 }
 

@@ -508,6 +508,7 @@ pub fn stage(
         server,
         gateway,
         keep_tunnel,
+        ..
       } => {
         put_gateway_down(
           c,

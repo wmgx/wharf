@@ -24,6 +24,7 @@ async fn offline_gateway_blocks_gateway_sync_but_allows_frpc_recovery()
     gateway: "gw-a".into(),
     after_dns: false,
     expect: None,
+    stale_acme_domains: vec![],
   };
   let err = apply::run_step(
     &state,

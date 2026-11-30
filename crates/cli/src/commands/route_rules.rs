@@ -317,7 +317,16 @@ pub(super) async fn run_guard(
     return Ok(());
   }
   apply_guard_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn apply_guard_edits(
@@ -481,7 +490,16 @@ pub(super) async fn run_headers(
     return Ok(());
   }
   apply_header_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn apply_header_edits(
@@ -637,7 +655,16 @@ pub(super) async fn run_error_page(
       spec.error_page_404 = Some(read_text_or_stdin(path)?);
     }
   }
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 pub(super) async fn run_set_disabled(
@@ -649,7 +676,16 @@ pub(super) async fn run_set_disabled(
 ) -> CliResult<()> {
   let mut spec = find_route(c, &hostname).await?;
   spec.disabled = disabled;
-  changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    apply,
+    j,
+  )
+  .await
 }
 
 pub(super) fn parse_path_redirect(

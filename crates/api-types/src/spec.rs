@@ -2212,6 +2212,9 @@ pub enum Change {
   },
   UpsertRoute {
     spec: RouteSpec,
+    /// 随路由改动原子写入该域名的登录保护账号（`用户名:密码`），由控制面哈希后存入密钥表。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    basic_auth: Option<String>,
   },
   RemoveRoute {
     hostname: String,

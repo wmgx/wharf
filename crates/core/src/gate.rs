@@ -29,7 +29,7 @@ use wharf_api_types::{
 
 mod credentials;
 pub(crate) mod passes;
-mod paths;
+pub(crate) mod paths;
 pub(crate) mod revocations;
 pub(crate) mod step_up;
 pub(crate) use credentials::{access_cookie_capped, rt_sign};
@@ -131,23 +131,26 @@ pub(crate) fn clear_tickets() {
 
 pub(crate) fn rotate_seed(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
   name: &str,
 ) -> Result<(), ApiError> {
   let mut seed = [0; 32];
   getrandom::fill(&mut seed)
     .map_err(|_| ApiError::internal("随机数不可用"))?;
-  db::set_setting(c, name, Some(&hex::encode(seed)))
+  key.set_setting(c, name, Some(&hex::encode(seed)))
 }
 
 pub(crate) fn seed(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
   name: &str,
 ) -> Result<[u8; 32], ApiError> {
-  let text = match db::setting(c, name)? {
+  let text = match key.setting(c, name)? {
     Some(text) => text,
     None => {
-      rotate_seed(c, name)?;
-      db::setting(c, name)?
+      rotate_seed(c, key, name)?;
+      key
+        .setting(c, name)?
         .ok_or_else(|| ApiError::internal("门禁密钥未保存"))?
     }
   };
@@ -157,11 +160,14 @@ pub(crate) fn seed(
     .ok_or_else(|| ApiError::internal("门禁密钥格式不对"))
 }
 pub(crate) async fn key(db: &Db) -> Result<SigningKey, ApiError> {
-  db.call(|c| Ok(SigningKey::from_bytes(&seed(c, "gate.key")?)))
-    .await
+  db.call_credentials(|c, key| {
+    Ok(SigningKey::from_bytes(&seed(c, key, "gate.key")?))
+  })
+  .await
 }
 pub(crate) fn prev_key_from_conn(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
   now: i64,
 ) -> Result<Option<(SigningKey, i64)>, ApiError> {
   let Some(exp) = db::setting(c, PREV_EXPIRES_SETTING)?
@@ -170,7 +176,7 @@ pub(crate) fn prev_key_from_conn(
   else {
     return Ok(None);
   };
-  let Some(raw) = db::setting(c, PREV_KEY_SETTING)? else {
+  let Some(raw) = key.setting(c, PREV_KEY_SETTING)? else {
     return Ok(None);
   };
   let bytes: [u8; 32] = hex::decode(raw)
@@ -183,10 +189,10 @@ pub(crate) async fn verify_keys(
   db: &Db,
 ) -> Result<Vec<SigningKey>, ApiError> {
   let now = now_ms();
-  db.call(move |c| {
+  db.call_credentials(move |c, key| {
     let mut keys =
-      vec![SigningKey::from_bytes(&seed(c, "gate.key")?)];
-    if let Some((prev, _)) = prev_key_from_conn(c, now)? {
+      vec![SigningKey::from_bytes(&seed(c, key, "gate.key")?)];
+    if let Some((prev, _)) = prev_key_from_conn(c, key, now)? {
       keys.push(prev);
     }
     Ok(keys)
@@ -195,10 +201,11 @@ pub(crate) async fn verify_keys(
 }
 pub(crate) fn sync_key_cache_from_conn(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
   now: i64,
 ) -> Result<(), ApiError> {
-  let current = SigningKey::from_bytes(&seed(c, "gate.key")?);
-  let prev = prev_key_from_conn(c, now)?;
+  let current = SigningKey::from_bytes(&seed(c, key, "gate.key")?);
+  let prev = prev_key_from_conn(c, key, now)?;
   let rotated_at = db::setting(c, ROTATED_AT_SETTING)?
     .and_then(|s| s.parse::<i64>().ok());
   let cache = GateKeyCache {
@@ -234,7 +241,10 @@ pub(crate) async fn probe_cookie(
   db: &Db,
   host: &str,
 ) -> Option<axum::http::HeaderValue> {
-  let seed = db.call(|c| db::setting(c, "gate.key")).await.ok()??;
+  let seed = db
+    .call_credentials(|c, key| key.setting(c, "gate.key"))
+    .await
+    .ok()??;
   let seed = hex::decode(seed).ok()?.try_into().ok()?;
   let key = SigningKey::from_bytes(&seed);
   let token = credentials::probe_token(&key, host, now_ms() / 1000);
@@ -246,14 +256,18 @@ pub(crate) async fn probe_cookie(
 }
 
 pub(crate) async fn rt_key(db: &Db) -> Result<[u8; 32], ApiError> {
-  db.call(|c| seed(c, RT_SEED)).await
+  db.call_credentials(|c, key| seed(c, key, RT_SEED)).await
 }
 pub async fn init(
   s: &AppState,
   loopback_only: bool,
 ) -> Result<(), ApiError> {
   let now = now_ms();
-  s.db.call(move |c| sync_key_cache_from_conn(c, now)).await?;
+  s.db
+    .call_credentials(move |c, key| {
+      sync_key_cache_from_conn(c, key, now)
+    })
+    .await?;
   BOOT
     .set((s.listen_port, s.public_url.clone(), loopback_only))
     .map_err(|_| ApiError::internal("门禁重复初始化"))
@@ -911,10 +925,28 @@ pub async fn site_login(
       .is_some_and(|user| !user.starts_with('_'))
       || rt_user(&s.db, &headers, &host).await?.is_some();
   if !authenticated {
-    let target = format!(
-      "https://{host}/_wharf/login?rd={}",
-      urlencoding::encode(rd)
-    );
+    let origin = crate::source_trust::forwarded_authority_for_proto(
+      peer.ip(),
+      &headers,
+      "https",
+    )
+    .filter(|auth| {
+      auth == &host
+        || auth
+          .strip_prefix(&host)
+          .is_some_and(|rest| rest.starts_with(':'))
+    })
+    .map(|auth| format!("https://{auth}"))
+    .unwrap_or_else(|| {
+      let gw = snap
+        .world
+        .live_gateway(&host, &route.spec)
+        .and_then(|name| snap.world.gateways.get(name))
+        .map(|g| &g.spec);
+      wharf_api_types::spec::route_url(&host, gw)
+    });
+    let target =
+      format!("{origin}/_wharf/login?rd={}", urlencoding::encode(rd));
     let core = crate::join::default_url(&s).await.unwrap_or_default();
     return Ok(response(
       302,
@@ -1034,14 +1066,21 @@ pub async fn site_login(
   Ok(response)
 }
 
-pub async fn site_logout() -> Response {
+pub async fn site_logout(
+  ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+  headers: HeaderMap,
+) -> Response {
+  let secure = is_https(peer.ip(), &headers);
   response(
     200,
     None,
     "已退出",
     &[
-      gate_cookie("wharf_gate", "", 0),
-      gate_cookie("wharf_gate_rt", "", 0),
+      gate_cookie_secure("wharf_gate", "", 0, secure),
+      gate_cookie_secure("wharf_gate_rt", "", 0, secure),
+      gate_cookie_secure("wharf_sso", "", 0, secure),
+      gate_cookie_secure("wharf_native", "", 0, secure),
+      gate_cookie_secure("wharf_takeover", "", 0, secure),
     ],
   )
 }
@@ -2047,6 +2086,113 @@ mod tests {
     assert!(
       take_ticket(&mut tickets, "code", "a.example.test", 100)
         .is_none()
+    );
+  }
+
+  #[tokio::test]
+  async fn site_logout_clears_all_sso_cookies() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let mut w = world();
+    w.gateways.insert(
+      "edge".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(json!({
+          "kind": "caddy",
+          "server": "s1",
+          "default": true
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    crate::source_trust::refresh_core_proxies(
+      &w,
+      &Default::default(),
+    );
+    let peer: std::net::SocketAddr =
+      "127.0.0.1:12345".parse().unwrap();
+    let mut https_headers = HeaderMap::new();
+    https_headers
+      .insert("x-forwarded-proto", "https".parse().unwrap());
+    let res = site_logout(ConnectInfo(peer), https_headers).await;
+    let cookies: Vec<String> = res
+      .headers()
+      .get_all(header::SET_COOKIE)
+      .iter()
+      .map(|v| v.to_str().unwrap().to_string())
+      .collect();
+    for name in [
+      "wharf_gate",
+      "wharf_gate_rt",
+      "wharf_sso",
+      "wharf_native",
+      "wharf_takeover",
+    ] {
+      assert!(
+        cookies.iter().any(|c| {
+          c.starts_with(&format!("{name}="))
+            && c.contains("Max-Age=0")
+            && c.contains("; Secure")
+        }),
+        "missing cleared secure cookie {name}: {cookies:?}"
+      );
+    }
+    let mut http_headers = HeaderMap::new();
+    http_headers.insert("x-forwarded-proto", "http".parse().unwrap());
+    let http_res = site_logout(ConnectInfo(peer), http_headers).await;
+    assert!(
+      http_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .all(|v| !v.to_str().unwrap().contains("; Secure"))
+    );
+  }
+
+  #[tokio::test]
+  async fn non_443_gateway_rd_and_refresh_return_url() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let mut w = world();
+    w.gateways.insert(
+      "alt".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(json!({
+          "kind": "caddy",
+          "server": "s1",
+          "https_port": 8443
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    w.routes.get_mut("a.example.test").unwrap().spec.gateway =
+      Some("alt".into());
+    crate::source_trust::refresh_core_proxies(
+      &w,
+      &Default::default(),
+    );
+    assert!(rd_url(&w, "https://a.example.test:8443/app").is_some());
+    assert!(rd_url(&w, "https://a.example.test/app").is_some());
+    assert!(rd_url(&w, "https://a.example.test:9443/app").is_none());
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-method", "GET".parse().unwrap());
+    headers.insert(header::ACCEPT, "text/html".parse().unwrap());
+    headers.insert("x-forwarded-uri", "/home?x=1".parse().unwrap());
+    headers.insert("x-forwarded-proto", "https".parse().unwrap());
+    headers.insert(
+      "x-forwarded-host",
+      "a.example.test:8443".parse().unwrap(),
+    );
+    let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+      credentials::refresh_return_url(
+        peer,
+        &headers,
+        "a.example.test"
+      )
+      .as_deref(),
+      Some("https://a.example.test:8443/home?x=1")
     );
   }
 }

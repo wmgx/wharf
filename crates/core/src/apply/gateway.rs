@@ -34,6 +34,12 @@ pub(super) async fn caddyfile_for_apply(
     fill_link_certificate(&mut rendered, pair);
   }
   let acme = if rendered.needs_acme_dns {
+    let resolved_url = snapshot::acme_dns_url_for(
+      world,
+      net,
+      gateway,
+      &rendered.sites,
+    );
     Some(
       acme_credentials(
         state,
@@ -42,7 +48,7 @@ pub(super) async fn caddyfile_for_apply(
         gateway,
         &world.gateways[gateway].spec,
         &rendered,
-        net.acme_dns_url.as_deref(),
+        resolved_url.as_deref(),
       )
       .await?,
     )
@@ -105,7 +111,13 @@ pub(crate) async fn reload_caddy_gateway(
     fill_link_certificate(&mut rendered, pair);
   }
   let acme = if rendered.needs_acme_dns {
-    let url = net.acme_dns_url.as_deref().ok_or_else(|| {
+    let url = snapshot::acme_dns_url_for(
+      world,
+      net,
+      gateway,
+      &rendered.sites,
+    )
+    .ok_or_else(|| {
       ApiError::invalid(format!(
         "控制面没有对外地址，入口 {gateway} 无法填充 DNS 验证配置"
       ))
@@ -120,8 +132,8 @@ pub(crate) async fn reload_caddy_gateway(
           "入口 {gateway} 尚未初始化 DNS 验证凭据，请先运行一次 wharf apply"
         ))
       })?;
-    crate::caddy_validate::validate_acme_dns_fill(&key, url)?;
-    Some((key, url.to_string()))
+    crate::caddy_validate::validate_acme_dns_fill(&key, &url)?;
+    Some((key, url))
   } else {
     None
   };
@@ -334,6 +346,63 @@ mod tests {
         "https://core.example.net"
       )
       .is_ok()
+    );
+  }
+
+  #[test]
+  fn acme_dns_same_zone_wildcard_uses_direct_core_fallback() {
+    let mut w = World::default();
+    let spec = serde_json::from_str(
+      r#"{"kind":"caddy","server":"s1","wildcard":["example.test"]}"#,
+    )
+    .unwrap();
+    w.gateways.insert(
+      "edge".into(),
+      crate::world::GatewayRow { spec, version: 1 },
+    );
+    w.routes.insert(
+      "core.example.test".into(),
+      crate::world::RouteRow {
+        id: "rt_core".into(),
+        version: 1,
+        spec: serde_json::from_str(
+          r#"{"hostname":"core.example.test","gateway":"edge","upstream":"127.0.0.1:7700"}"#,
+        )
+        .unwrap(),
+      },
+    );
+    let mut net = Net {
+      core_server: Some("s1".into()),
+      core_listener: Some((7700, true)),
+      acme_dns_url: Some("https://core.example.test".into()),
+      ..Default::default()
+    };
+    let r = snapshot::gateway_render(&w, &net, "edge").unwrap();
+    let resolved =
+      snapshot::acme_dns_url_for(&w, &net, "edge", &r.sites).unwrap();
+    assert_eq!(resolved, "http://127.0.0.1:7700");
+    assert!(
+      check_acme_bootstrap(
+        &w,
+        "edge",
+        &w.gateways["edge"].spec,
+        &r,
+        &resolved
+      )
+      .is_ok()
+    );
+    // 非死锁场景保留原公网地址，保证存量网关零漂移。
+    net.acme_dns_url = Some("https://core.other.test".into());
+    assert_eq!(
+      snapshot::acme_dns_url_for(&w, &net, "edge", &r.sites)
+        .as_deref(),
+      Some("https://core.other.test")
+    );
+    // 未配置公网地址时保持 None，避免存量占位符渲染漂移。
+    net.acme_dns_url = None;
+    assert_eq!(
+      snapshot::acme_dns_url_for(&w, &net, "edge", &r.sites),
+      None
     );
   }
 }

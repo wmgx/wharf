@@ -231,7 +231,7 @@ pub(crate) async fn load_inner(
       secrets.clone(),
       Some(&render::service_account_refs(&world)),
     )?;
-    let accounts = db::accounts(c)?;
+    let accounts = db::accounts(c, key)?;
     let log_values =
       crate::log_redact::update(c, key, &world, &secrets, &accounts)?;
     let redact =
@@ -920,6 +920,55 @@ fn gate_core_direct(
   Some(format!("http://{}", std::net::SocketAddr::new(ip, port)))
 }
 
+pub(crate) fn acme_dns_bootstrap_deadlock(
+  world: &World,
+  gateway: &str,
+  spec: &wharf_api_types::spec::GatewaySpec,
+  sites: &[render::Site],
+  url: &str,
+) -> bool {
+  let Ok(parsed) = reqwest::Url::parse(url) else {
+    return false;
+  };
+  let Some(host) = parsed.host_str() else {
+    return false;
+  };
+  let Some(route) = world
+    .routes
+    .get(host)
+    .filter(|r| world.route_gateways(&r.spec).contains(&gateway))
+  else {
+    return false;
+  };
+  if let Some((_, zone)) = host.split_once('.')
+    && spec.wildcard.iter().any(|z| z == zone)
+  {
+    return true;
+  }
+  route.spec.internal
+    && sites.iter().any(|s| s.hostname == host && s.dns.is_some())
+}
+
+/// 网关签发 DNS-01 证书时回连控制面的地址：
+/// 优先沿用公网地址保持存量网关指纹零漂移；仅在会触发同 zone 泛域名/内网域名死锁时，
+/// 回退到同机回环或加密私网直连控制面地址；未配置公网地址时保持 `None` 以避免渲染漂移。
+pub(crate) fn acme_dns_url_for(
+  world: &World,
+  net: &Net,
+  gateway: &str,
+  sites: &[render::Site],
+) -> Option<String> {
+  let gw = world.gateways.get(gateway)?;
+  let public = net.acme_dns_url.as_deref()?;
+  if !acme_dns_bootstrap_deadlock(
+    world, gateway, &gw.spec, sites, public,
+  ) {
+    return Some(public.to_string());
+  }
+  gate_core_direct(net, &gw.spec.server)
+    .or_else(|| Some(public.to_string()))
+}
+
 pub(crate) fn gateway_config_matches(
   world: &World,
   net: &Net,
@@ -928,8 +977,10 @@ pub(crate) fn gateway_config_matches(
   applied: Option<&str>,
   observed_acme_dns: Option<&str>,
 ) -> bool {
+  let expected_acme_url =
+    acme_dns_url_for(world, net, name, &rendered.sites);
   if let (Some(observed), Some(expected)) =
-    (observed_acme_dns, &net.acme_dns_url)
+    (observed_acme_dns, expected_acme_url.as_deref())
     && rendered.needs_acme_dns
     && observed
       != render::hash(&format!(
@@ -948,12 +999,14 @@ pub(crate) fn gateway_config_matches(
   {
     return false;
   }
-  let legacy = Net {
-    acme_dns_url: None,
-    ..net.clone()
-  };
-  gateway_render(world, &legacy, name)
-    .is_ok_and(|r| applied == Some(r.config_hash.as_str()))
+  gateway_render_inner(
+    world,
+    net,
+    name,
+    render::CaddyFill::default(),
+    false,
+  )
+  .is_ok_and(|r| applied == Some(r.config_hash.as_str()))
 }
 
 pub fn gateway_render_with_fill(
@@ -961,6 +1014,16 @@ pub fn gateway_render_with_fill(
   net: &Net,
   name: &str,
   fill: render::CaddyFill<'_>,
+) -> Result<GatewayRender, ApiError> {
+  gateway_render_inner(world, net, name, fill, true)
+}
+
+fn gateway_render_inner(
+  world: &World,
+  net: &Net,
+  name: &str,
+  fill: render::CaddyFill<'_>,
+  include_acme_url: bool,
 ) -> Result<GatewayRender, ApiError> {
   let gateway = world.gateways.get(name).ok_or_else(|| {
     ApiError::not_found(format!("网关 {name} 不存在"))
@@ -1407,6 +1470,11 @@ pub fn gateway_render_with_fill(
         });
       }
       needs_acme_dns = caddy_sites.iter().any(|s| s.dns.is_some());
+      let resolved_acme_url = if include_acme_url && needs_acme_dns {
+        acme_dns_url_for(world, net, name, &caddy_sites)
+      } else {
+        None
+      };
       (
         render::gateway_compose(name, &gateway.spec),
         render::caddyfile_with_layer4(
@@ -1423,7 +1491,7 @@ pub fn gateway_render_with_fill(
             &net.cloudflare_ips,
           ),
           render::CaddyFill {
-            acme_dns_url: net.acme_dns_url.as_deref(),
+            acme_dns_url: resolved_acme_url.as_deref(),
             gate_prev_public: net.gate_prev_public.as_deref(),
             ..fill
           },

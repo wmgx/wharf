@@ -896,7 +896,7 @@ impl World {
             );
           }
         }
-        Change::UpsertRoute { spec } => {
+        Change::UpsertRoute { spec, .. } => {
           let mut spec = spec.clone();
           spec.hostname = normalize_route_hostname(&spec.hostname)?;
           normalize_route_rules(&mut spec)?;
@@ -1077,7 +1077,10 @@ impl World {
       });
     }
     for spec in &fleet.routes {
-      changes.push(Change::UpsertRoute { spec: spec.clone() });
+      changes.push(Change::UpsertRoute {
+        spec: spec.clone(),
+        basic_auth: None,
+      });
     }
     let mut seen_dns = BTreeSet::new();
     for (id, spec) in &fleet.dns_records {
@@ -1878,7 +1881,12 @@ impl World {
         &route.spec,
       )?;
       if let Some(sso) = &route.spec.sso {
-        crate::sso_login::validate(host, sso)?;
+        crate::sso_login::validate_route(
+          self,
+          host,
+          &route.spec,
+          sso,
+        )?;
         crate::gate::step_up::validate_sso_session(host, sso)?;
         if let Some(header) = &sso.header {
           if sso.mode != wharf_api_types::spec::SsoMode::Header {
@@ -3947,7 +3955,10 @@ mod tests {
     w.allocate_ports().unwrap();
     let now = chrono::Utc::now().timestamp_millis();
     let spec: RouteSpec = serde_json::from_value(json!({"hostname":"a.example.com","service":"app","expires_at":now + 60000})).unwrap();
-    let upsert = |spec| Change::UpsertRoute { spec };
+    let upsert = |spec| Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    };
     assert!(
       w.apply_changes(&[upsert(RouteSpec {
         expires_at: Some(now - 1),
@@ -4656,8 +4667,11 @@ services:
       json!({"hostname":"example.com","service":"app"}),
     )
     .unwrap();
-    w.apply_changes(&[Change::UpsertRoute { spec: route }])
-      .unwrap();
+    w.apply_changes(&[Change::UpsertRoute {
+      spec: route,
+      basic_auth: None,
+    }])
+    .unwrap();
     assert!(
       w.validate()
         .unwrap_err()
@@ -4981,6 +4995,7 @@ services:
           "rate_limit": 10
         }))
         .unwrap(),
+        basic_auth: None,
       },
     ])
     .unwrap();
@@ -5029,6 +5044,7 @@ services:
           service: "who".into(),
           ..Default::default()
         },
+        basic_auth: None,
       },
     ])
     .unwrap();
@@ -5063,12 +5079,18 @@ services:
     up.hostname = "core.example.com".into();
     up.service = String::new();
     up.upstream = Some("127.0.0.1:7700".into());
-    w.apply_changes(&[Change::UpsertRoute { spec: up.clone() }])
-      .unwrap();
+    w.apply_changes(&[Change::UpsertRoute {
+      spec: up.clone(),
+      basic_auth: None,
+    }])
+    .unwrap();
     w.validate().unwrap();
     up.service = "who".into();
-    w.apply_changes(&[Change::UpsertRoute { spec: up }])
-      .unwrap();
+    w.apply_changes(&[Change::UpsertRoute {
+      spec: up,
+      basic_auth: None,
+    }])
+    .unwrap();
     let err = w.validate().unwrap_err();
     assert!(err.message.contains("二选一"), "{}", err.message);
   }
@@ -5131,6 +5153,7 @@ services:
       },
       Change::UpsertRoute {
         spec: route("same"),
+        basic_auth: None,
       },
     ])
     .unwrap();
@@ -5138,6 +5161,7 @@ services:
     assert!(err.message.contains("同一台机器"), "{}", err.message);
     w.apply_changes(&[Change::UpsertRoute {
       spec: route("spare"),
+      basic_auth: None,
     }])
     .unwrap();
     w.validate().unwrap();
@@ -5245,7 +5269,7 @@ services:
         version: 1,
       },
     );
-    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"gate","skip_paths":["/api"]}})).unwrap()}]).unwrap();
+    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"gate","skip_paths":["/api"]}})).unwrap(),basic_auth:None}]).unwrap();
     w.validate().unwrap();
     w.routes.get_mut("a.example.com").unwrap().spec.auth = true;
     assert!(w.validate().unwrap_err().message.contains("只能开一个"));
@@ -5288,7 +5312,7 @@ services:
         version: 1,
       },
     );
-    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"header"}})).unwrap()}]).unwrap();
+    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"header"}})).unwrap(),basic_auth:None}]).unwrap();
     w.validate().unwrap();
     let sso = w
       .routes
@@ -5375,6 +5399,7 @@ services:
           "cors": {"origins": ["https://app.example.test"], "credentials": true}
         }))
         .unwrap(),
+        basic_auth: None,
       },
     ])
     .unwrap();
@@ -5453,6 +5478,7 @@ services:
             "upstream": "127.0.0.1:80"
           }))
           .unwrap(),
+          basic_auth: None,
         }])
         .is_err()
     );
@@ -5495,6 +5521,7 @@ services:
             "rate_limit": 60
           }))
           .unwrap(),
+          basic_auth: None,
         },
         Change::UpsertRoute {
           spec: serde_json::from_value(json!({
@@ -5503,6 +5530,7 @@ services:
             "paths": [{"path": "/app/*", "service": "app"}]
           }))
           .unwrap(),
+          basic_auth: None,
         },
       ])
       .unwrap();

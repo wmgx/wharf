@@ -70,10 +70,13 @@ pub(crate) fn due_check_routes(
     .collect()
 }
 
-/// 后台定期巡检代登录；仅在存在到期域名或需清理过时告警时申请写门控。
+/// 后台定期巡检代登录；仅在短写库/清告警时申请写门控，绝不跨慢 RPC 持有。
 pub(crate) async fn periodic_check(
   state: &Arc<AppState>,
 ) -> Result<(), ApiError> {
+  if state.core_move.frozen() {
+    return Ok(());
+  }
   let snap = snapshot::load(&state.db).await?;
   let now = now_ms();
   let active = active_login_hosts(&snap.world, now);
@@ -81,16 +84,19 @@ pub(crate) async fn periodic_check(
   let stale_alert = crate::rules::firing_subjects("sso_login_failed")
     .into_iter()
     .any(|(h, _)| !active.contains(&h));
-  if due.is_empty() && !stale_alert {
-    return Ok(());
+  if stale_alert {
+    let Some(_write) =
+      state.core_move.background_write("清理过期代登录告警")
+    else {
+      return Ok(());
+    };
+    crate::rules::retain_subjects(state, "sso_login_failed", &active)
+      .await;
   }
-  let Some(_write) = state.core_move.background_write("巡检代登录")
-  else {
-    return Ok(());
-  };
-  crate::rules::retain_subjects(state, "sso_login_failed", &active)
-    .await;
   for host in due {
+    if state.core_move.frozen() {
+      break;
+    }
     if let Err(e) = super::run_with_deps(state, &host, false).await {
       tracing::debug!("定期巡检代登录 {host} 失败：{}", e.message);
     }
@@ -410,7 +416,9 @@ mod tests {
     // 先生成旧 rt（iat 设为 100 秒前）
     let rt_secret = state
       .db
-      .call(|c| crate::gate::seed(c, "gate.rt_key"))
+      .call_credentials(|c, key| {
+        crate::gate::seed(c, key, "gate.rt_key")
+      })
       .await
       .unwrap();
     let old_rt_app = crate::gate::rt_sign(

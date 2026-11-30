@@ -155,6 +155,9 @@ pub enum Step {
     /// 计划时渲染出的 compose 和配置的指纹，执行前重算比对。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expect: Option<String>,
+    /// 本次网关变更后不再需要 DNS-01 验证的域名，应用成功后清理对应 `_acme-challenge.*` TXT。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stale_acme_domains: Vec<String>,
   },
   DnsUpsert {
     hostname: String,
@@ -188,6 +191,9 @@ pub enum Step {
     gateway: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keep_tunnel: bool,
+    /// 删网关后一并清理的 `_acme-challenge.*` TXT 域名清单。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    acme_domains: Vec<String>,
   },
   TunnelDelete {
     gateway: String,
@@ -900,6 +906,35 @@ pub(crate) async fn make_plan_inner(
   } else {
     desired.apply_changes(&req.changes)?;
   }
+  let mut extra_secrets: BTreeMap<String, String> = BTreeMap::new();
+  for change in &req.changes {
+    if let wharf_api_types::spec::Change::UpsertRoute {
+      spec,
+      basic_auth: Some(raw),
+    } = change
+    {
+      if !admin {
+        return Err(ApiError::new(
+          ErrorCode::Forbidden,
+          "设置路由登录保护账号需要 admin 权限",
+        ));
+      }
+      if !spec.auth {
+        return Err(ApiError::invalid(
+          "只有开启登录保护时才能随路由设置账号",
+        ));
+      }
+      let host =
+        crate::world::normalize_route_hostname(&spec.hostname)?;
+      if !desired.routes.get(&host).is_some_and(|r| r.spec.auth) {
+        continue;
+      }
+      let secret_name = crate::render::route_auth_secret(&host);
+      crate::api::check_secret_name(&secret_name)?;
+      let hashed = crate::login::hash_basic_auth(raw.clone()).await?;
+      extra_secrets.insert(secret_name, hashed);
+    }
+  }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -1353,7 +1388,13 @@ pub(crate) async fn make_plan_inner(
       }
     }
   }
-  let writes = desired.writes_from(&current);
+  let mut writes = desired.writes_from(&current);
+  for (name, value) in &extra_secrets {
+    writes.push(Write::UpsertSecret {
+      name: name.clone(),
+      value: value.clone(),
+    });
+  }
   let mut b = Builder {
     image_ids: resolved.image_ids,
     explicit_pins,
@@ -1425,6 +1466,9 @@ pub(crate) async fn make_plan_inner(
     }
   }
   let mut before_net = snap.net(&current);
+  for (name, value) in extra_secrets {
+    snap.secrets.insert(name, value);
+  }
   let mut net = snap.net(&desired);
   if let Some(public) = snap
     .heartbeat_url
@@ -2344,6 +2388,7 @@ fn config_items(
       | Write::Delete { kind, name } => {
         (kind.as_str(), name.as_str())
       }
+      Write::UpsertSecret { .. } => continue,
     };
     let before = spec_json(current, kind, name);
     let after = spec_json(desired, kind, name);
@@ -2649,6 +2694,7 @@ fn changed(writes: &[Write], kind: &str, name: &str) -> bool {
       kind: k, name: n, ..
     }
     | Write::Delete { kind: k, name: n } => k == kind && n == name,
+    Write::UpsertSecret { .. } => false,
   })
 }
 
@@ -4947,6 +4993,12 @@ fn gateway_items_with_remote(
       if !routes.is_empty() {
         b.route_effects.insert(id, routes);
       }
+      let next_allowed = crate::acme_dns::allowed(desired, name);
+      let stale_acme_domains: Vec<String> =
+        crate::acme_dns::allowed(current, name)
+          .into_iter()
+          .filter(|domain| !next_allowed.contains(domain))
+          .collect();
       b.step(
         vec![id],
         format!("在 {server} 上应用网关 {name}"),
@@ -4975,6 +5027,7 @@ fn gateway_items_with_remote(
                 }),
           expect: (gw.spec.kind == GatewayKind::Caddy)
             .then(|| r.fingerprint()),
+          stale_acme_domains,
         },
       );
     }
@@ -5028,6 +5081,11 @@ fn gateway_cleanup_items(
         "停止并删除网关容器"
       },
     );
+    let acme_domains = if keep_tunnel {
+      Vec::new()
+    } else {
+      crate::acme_dns::allowed(current, name)
+    };
     b.step(
       vec![id],
       format!("在 {server} 上删除网关 {name}"),
@@ -5035,6 +5093,7 @@ fn gateway_cleanup_items(
         server: server.clone(),
         gateway: name.clone(),
         keep_tunnel,
+        acme_domains,
       },
     );
   }
@@ -7802,7 +7861,7 @@ mod tests {
     .unwrap();
     for name in ["edge", "http"] {
       assert!(b.steps.iter().any(|s| matches!(&s.step,
-        Step::GatewayDown { server, gateway, keep_tunnel: true } if server == "s1" && gateway == name
+        Step::GatewayDown { server, gateway, keep_tunnel: true, .. } if server == "s1" && gateway == name
       ) && s.step.order() == 7));
     }
     assert!(b.steps.iter().any(|s| matches!(&s.step, Step::GatewaySync { gateway, .. } if gateway == "edge") && s.step.order() == 4));
@@ -8139,7 +8198,7 @@ mod tests {
       &StatusMap::new(),
     );
     assert!(
-      matches!(&b.steps[0].step, Step::GatewayDown { gateway, server, keep_tunnel: false } if gateway == "edge" && server == "s1")
+      matches!(&b.steps[0].step, Step::GatewayDown { gateway, server, keep_tunnel: false, .. } if gateway == "edge" && server == "s1")
     );
   }
 
@@ -8230,7 +8289,8 @@ mod tests {
         > Step::GatewaySync {
           gateway: "edge".into(),
           after_dns: false,
-          expect: None
+          expect: None,
+          stale_acme_domains: vec![],
         }
         .order()
     );

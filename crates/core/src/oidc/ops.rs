@@ -27,7 +27,7 @@ use wharf_api_types::{
 use crate::{
   api::AppError,
   auth::{Auth, hash_token, new_token},
-  db::{now_ms, sql_err},
+  db::{self, now_ms, sql_err},
   state::AppState,
 };
 
@@ -579,28 +579,121 @@ pub(crate) fn rotate_refresh_token(
   })
 }
 
+const REVOCATIONS_SETTING: &str = "oidc.revocations";
+const REVOCATION_ALL_KEY: &str = "_all";
+
+fn load_revocations(
+  c: &Connection,
+) -> Result<BTreeMap<String, i64>, ApiError> {
+  db::setting(c, REVOCATIONS_SETTING)?.map_or_else(
+    || Ok(BTreeMap::new()),
+    |raw| {
+      serde_json::from_str(&raw)
+        .map_err(|_| ApiError::internal("OIDC 吊销记录格式不对"))
+    },
+  )
+}
+
+fn save_revocations(
+  c: &Connection,
+  map: &BTreeMap<String, i64>,
+) -> Result<(), ApiError> {
+  if map.is_empty() {
+    return db::set_setting(c, REVOCATIONS_SETTING, None);
+  }
+  let raw = serde_json::to_string(map)
+    .map_err(|_| ApiError::internal("无法保存 OIDC 吊销记录"))?;
+  db::set_setting(c, REVOCATIONS_SETTING, Some(&raw))
+}
+
+fn prune_revocations(map: &mut BTreeMap<String, i64>, now_secs: i64) {
+  map.retain(|_, ts| *ts > now_secs - super::TOKEN_TTL);
+}
+
+fn record_revocation_key(
+  c: &Connection,
+  key: &str,
+  now_secs: i64,
+) -> Result<(), ApiError> {
+  let mut map = load_revocations(c)?;
+  prune_revocations(&mut map, now_secs);
+  let entry = map.entry(key.to_string()).or_insert(now_secs);
+  *entry = (*entry).max(now_secs);
+  save_revocations(c, &map)
+}
+
+pub(crate) fn record_all_revocation(
+  c: &Connection,
+  now_secs: i64,
+) -> Result<(), ApiError> {
+  record_revocation_key(c, REVOCATION_ALL_KEY, now_secs)
+}
+
+pub(crate) fn record_client_revocation(
+  c: &Connection,
+  client_id: &str,
+  now_secs: i64,
+) -> Result<(), ApiError> {
+  record_revocation_key(c, client_id, now_secs)
+}
+
+pub(crate) fn cleanup_revocations(
+  c: &Connection,
+  now_secs: i64,
+) -> Result<(), ApiError> {
+  let mut map = load_revocations(c)?;
+  let before = map.len();
+  prune_revocations(&mut map, now_secs);
+  if map.len() != before {
+    save_revocations(c, &map)?;
+  }
+  Ok(())
+}
+
+pub(crate) fn is_access_token_revoked(
+  c: &Connection,
+  client_id: &str,
+  iat: i64,
+  now_secs: i64,
+) -> Result<bool, ApiError> {
+  let mut map = load_revocations(c)?;
+  prune_revocations(&mut map, now_secs);
+  Ok(
+    map
+      .get(REVOCATION_ALL_KEY)
+      .is_some_and(|cutoff| iat <= *cutoff)
+      || map.get(client_id).is_some_and(|cutoff| iat <= *cutoff),
+  )
+}
+
 pub(crate) fn revoke_client_tokens(
   c: &Connection,
   client_id: &str,
   now_millis: i64,
 ) -> Result<usize, ApiError> {
-  c.execute(
-    "UPDATE oidc_refresh_tokens SET revoked_at = ?1
-     WHERE client_id = ?2 AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?1",
-    params![now_millis, client_id],
-  )
-  .map_err(sql_err)
+  let count = c
+    .execute(
+      "UPDATE oidc_refresh_tokens SET revoked_at = ?1
+       WHERE client_id = ?2 AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?1",
+      params![now_millis, client_id],
+    )
+    .map_err(sql_err)?;
+  record_client_revocation(c, client_id, now_millis / 1000)?;
+  Ok(count)
 }
 
 pub(crate) fn revoke_all_tokens(
   c: &Connection,
   now_millis: i64,
 ) -> Result<usize, ApiError> {
-  c.execute(
-    "UPDATE oidc_refresh_tokens SET revoked_at = ?1 WHERE revoked_at IS NULL",
-    [now_millis],
-  )
-  .map_err(sql_err)
+  let count = c
+    .execute(
+      "UPDATE oidc_refresh_tokens SET revoked_at = ?1 WHERE revoked_at IS NULL",
+      [now_millis],
+    )
+    .map_err(sql_err)?;
+  record_all_revocation(c, now_millis / 1000)?;
+  Ok(count)
 }
 
 pub(crate) fn active_refresh_counts(

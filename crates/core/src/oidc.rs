@@ -80,8 +80,9 @@ static CODES: LazyLock<Mutex<BTreeMap<String, Code>>> =
 
 pub(crate) fn rotate_refresh_seed(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
 ) -> Result<(), ApiError> {
-  crate::gate::rotate_seed(c, "oidc.refresh_key")
+  crate::gate::rotate_seed(c, key, "oidc.refresh_key")
 }
 
 #[cfg(test)]
@@ -228,19 +229,20 @@ pub(crate) fn generate_rsa_der() -> Result<Vec<u8>, ApiError> {
 
 pub(crate) fn sync_ring_from_conn(
   c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
   now: i64,
 ) -> Result<(), ApiError> {
-  let der = if let Some(text) = db::setting(c, RSA_SETTING)? {
+  let der = if let Some(text) = key.setting(c, RSA_SETTING)? {
     hex::decode(text)
       .map_err(|_| ApiError::internal("OIDC 签名密钥格式不对"))?
   } else {
     let der = generate_rsa_der()?;
-    db::set_setting(c, RSA_SETTING, Some(&hex::encode(&der)))?;
+    key.set_setting(c, RSA_SETTING, Some(&hex::encode(&der)))?;
     der
   };
   let current = parse_signer(&der)?;
   let previous = match (
-    db::setting(c, PREV_RSA_SETTING)?,
+    key.setting(c, PREV_RSA_SETTING)?,
     db::setting(c, PREV_EXPIRES_SETTING)?
       .and_then(|s| s.parse::<i64>().ok()),
   ) {
@@ -268,8 +270,8 @@ pub(crate) async fn ensure_ring(db: &Db) -> Result<(), ApiError> {
     return Ok(());
   }
   let now = now_ms();
-  db.call(move |c| {
-    sync_ring_from_conn(c, now)?;
+  db.call_credentials(move |c, key| {
+    sync_ring_from_conn(c, key, now)?;
     Ok(())
   })
   .await
@@ -295,17 +297,18 @@ pub async fn init(s: &AppState) -> Result<(), ApiError> {
   }
   let now = now_ms();
   s.db
-    .call(move |c| {
+    .call_credentials(move |c, key| {
       let _ =
-        CLIENT_KEY.set(crate::gate::seed(c, "oidc.client_key")?);
+        CLIENT_KEY.set(crate::gate::seed(c, key, "oidc.client_key")?);
       ops::load_secret_states(c)?;
-      crate::gate::seed(c, "oidc.refresh_key")?;
+      crate::gate::seed(c, key, "oidc.refresh_key")?;
       if db::setting(c, "oidc.sub")?.is_none() {
-        let sub =
-          hex::encode(&crate::gate::seed(c, "oidc.sub_seed")?[..16]);
+        let sub = hex::encode(
+          &crate::gate::seed(c, key, "oidc.sub_seed")?[..16],
+        );
         db::set_setting(c, "oidc.sub", Some(&sub))?;
       }
-      sync_ring_from_conn(c, now)?;
+      sync_ring_from_conn(c, key, now)?;
       Ok(())
     })
     .await
@@ -357,10 +360,19 @@ pub(crate) fn verify(
   token: &str,
   issuer: &str,
   now: i64,
+  expected_typ: &str,
 ) -> Option<Value> {
   let ring = signer_ring().ok()?;
   let (raw, sig) = token.rsplit_once('.')?;
-  let (_, body) = raw.split_once('.')?;
+  let (header_b64, body) = raw.split_once('.')?;
+  let header: Value =
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header_b64).ok()?)
+      .ok()?;
+  if header["alg"].as_str() != Some("RS256")
+    || header["typ"].as_str() != Some(expected_typ)
+  {
+    return None;
+  }
   let sig_bytes = URL_SAFE_NO_PAD.decode(sig).ok()?;
   let valid = verify_with(&ring.current, raw, &sig_bytes)
     || ring
@@ -406,17 +418,19 @@ pub(super) fn client<'a>(
     .and_then(|s| s.oidc.as_ref())
 }
 
-/// 把配置里的回调地址展开成完整地址。
-pub fn redirect_uris(
+/// 把配置里的回调地址按网关端口展开成完整地址。
+pub fn redirect_uris_for_gateway(
   host: &str,
   spec: &OidcClientSpec,
+  gw: Option<&wharf_api_types::spec::GatewaySpec>,
 ) -> Vec<String> {
+  let origin = wharf_api_types::spec::route_url(host, gw);
   spec
     .redirect_uris
     .iter()
     .map(|u| {
       if u.starts_with('/') {
-        format!("https://{host}{u}")
+        format!("{origin}{u}")
       } else {
         u.clone()
       }
@@ -424,8 +438,45 @@ pub fn redirect_uris(
     .collect()
 }
 
-/// 回调地址：本域名路径、本域名的 https 地址，或手机 app 的自定义协议。
+/// 把配置里的回调地址按路由绑定的所有网关（及默认 443 反代入口）展开并去重。
+pub(crate) fn redirect_uris_for_route(
+  world: &crate::world::World,
+  host: &str,
+  spec: &OidcClientSpec,
+) -> Vec<String> {
+  let mut out = Vec::new();
+  if let Some(route) = world.routes.get(host) {
+    for name in world.route_gateways(&route.spec) {
+      if let Some(gw) = world.gateways.get(name) {
+        for uri in
+          redirect_uris_for_gateway(host, spec, Some(&gw.spec))
+        {
+          if !out.contains(&uri) {
+            out.push(uri);
+          }
+        }
+      }
+    }
+  }
+  for uri in redirect_uris_for_gateway(host, spec, None) {
+    if !out.contains(&uri) {
+      out.push(uri);
+    }
+  }
+  out
+}
+
+/// 回调地址：本域名路径、本域名的 https 地址（可匹配网关非 443 端口），或手机 app 的自定义协议。
+#[cfg(test)]
 pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
+  validate_with_ports(host, sso, &[None])
+}
+
+pub(crate) fn validate_with_ports(
+  host: &str,
+  sso: &SsoSpec,
+  allowed_ports: &[Option<u16>],
+) -> Result<(), ApiError> {
   let fail = |s: &str| ApiError::invalid(format!("域名 {host}：{s}"));
   if is_oidc(sso) != sso.oidc.is_some() {
     return Err(fail(
@@ -438,7 +489,13 @@ pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
   if !(1..=10).contains(&spec.redirect_uris.len()) {
     return Err(fail("回调地址须为 1 到 10 个"));
   }
-  for uri in redirect_uris(host, spec) {
+  for raw in &spec.redirect_uris {
+    let is_relative = raw.starts_with('/');
+    let uri = if is_relative {
+      format!("https://{host}{raw}")
+    } else {
+      raw.clone()
+    };
     let ok = reqwest::Url::parse(&uri).is_ok_and(|u| {
       let custom = !matches!(
         u.scheme(),
@@ -449,17 +506,18 @@ pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
           | "file"
           | "vbscript"
       );
+      let port_ok = is_relative || allowed_ports.contains(&u.port());
       u.fragment().is_none()
         && u.username().is_empty()
         && u.password().is_none()
         && (custom
           || (u.scheme() == "https"
             && u.host_str() == Some(host)
-            && u.port().is_none()))
+            && port_ok))
     }) && !uri.contains(['\r', '\n', ' ']);
     if !ok {
       return Err(fail(&format!(
-        "回调地址 {uri} 写得不对：要是本域名的路径或 https 地址，或手机 app 的自定义协议"
+        "回调地址 {raw} 写得不对：要是本域名的路径或 https 地址，或手机 app 的自定义协议"
       )));
     }
   }
@@ -639,7 +697,8 @@ pub async fn authorize(
       "这个应用没有配置用 Wharf 登录",
     ));
   };
-  let allowed_redirects = redirect_uris(&q.client_id, spec);
+  let allowed_redirects =
+    redirect_uris_for_route(&snap.world, &q.client_id, spec);
   if !allowed_redirects.contains(&q.redirect_uri) {
     ops::record_failure(
       "authorize",
@@ -1161,7 +1220,9 @@ pub async fn token(
           // 兼容升级前签发的旧 HMAC refresh_token（含 '.'），仍绑定原浏览器会话且升级为持久化轮换令牌。
           let refresh_key = s
             .db
-            .call(|c| crate::gate::seed(c, "oidc.refresh_key"))
+            .call_credentials(|c, key| {
+              crate::gate::seed(c, key, "oidc.refresh_key")
+            })
             .await?;
           let Some((hash, _, scope, auth_time)) = raw_rt
             .contains('.')
@@ -1272,11 +1333,12 @@ pub async fn userinfo(
   let Some(issuer) = issuer(&s).await else {
     return Ok(unauthorized(None, "控制面没有对外的 https 地址"));
   };
+  let now_secs = now_ms() / 1000;
   let Some(claims) = headers
     .get(header::AUTHORIZATION)
     .and_then(|v| v.to_str().ok())
     .and_then(|v| v.strip_prefix("Bearer "))
-    .and_then(|t| verify(t.trim(), &issuer, now_ms() / 1000))
+    .and_then(|t| verify(t.trim(), &issuer, now_secs, "at+jwt"))
   else {
     return Ok(unauthorized(
       None,
@@ -1293,12 +1355,35 @@ pub async fn userinfo(
       "access_token 的 sub 不匹配",
     ));
   }
+  let Some(iat) = claims["iat"].as_i64() else {
+    return Ok(unauthorized(
+      Some(client_id),
+      "access_token 缺少签发时间 iat",
+    ));
+  };
+  let snap = crate::snapshot::load(&s.db).await?;
+  let Some(spec) = client(&snap.world, client_id) else {
+    return Ok(unauthorized(
+      Some(client_id),
+      "OIDC 应用已停用或不存在",
+    ));
+  };
+  let cid = client_id.to_string();
+  if s
+    .db
+    .call(move |c| {
+      ops::is_access_token_revoked(c, &cid, iat, now_secs)
+    })
+    .await?
+  {
+    return Ok(unauthorized(
+      Some(client_id),
+      "access_token 对应的会话或应用令牌已吊销",
+    ));
+  }
   let scope = claims["scope"].as_str().unwrap_or("openid");
   let mut out = profile(&who, scope);
-  let snap = crate::snapshot::load(&s.db).await?;
-  if let Some(spec) = client(&snap.world, client_id) {
-    ops::apply_custom_claims(&mut out, &spec.claims);
-  }
+  ops::apply_custom_claims(&mut out, &spec.claims);
   out.insert("sub".into(), json!(who.sub));
   Ok(cors(no_store(Json(Value::Object(out)).into_response())))
 }
@@ -1316,13 +1401,23 @@ pub async fn logout(
 ) -> Result<Response, AppError> {
   let snap = crate::snapshot::load(&s.db).await?;
   let target = q.post_logout_redirect_uri.as_deref().filter(|uri| {
-    reqwest::Url::parse(uri).is_ok_and(|u| {
-      u.scheme() == "https"
-        && u.port().is_none()
-        && u
-          .host_str()
-          .is_some_and(|h| client(&snap.world, h).is_some())
-    })
+    !uri.chars().any(|c| c.is_control() || c == ' ')
+      && reqwest::Url::parse(uri).is_ok_and(|u| {
+        u.scheme() == "https"
+          && u.username().is_empty()
+          && u.password().is_none()
+          && u.fragment().is_none()
+          && u.host_str().is_some_and(|h| {
+            snap.world.routes.get(h).is_some_and(|r| {
+              r.spec.sso.as_ref().is_some_and(is_oidc)
+                && crate::gate::paths::route_https_port_matches(
+                  &snap.world,
+                  &r.spec,
+                  u.port(),
+                )
+            })
+          })
+      })
   });
   Ok(match target {
     Some(uri) => {
@@ -1361,6 +1456,11 @@ pub async fn show(
       let st = ops::secret_state(host);
       let prev_expires_at =
         st.prev_expires_at.filter(|exp| *exp > now);
+      let gw = snap
+        .world
+        .route_gateway(&r.spec)
+        .and_then(|name| snap.world.gateways.get(name))
+        .map(|g| &g.spec);
       Some(OidcClientView {
         client_id: host.clone(),
         secret_ref: if spec.public_client {
@@ -1368,7 +1468,7 @@ pub async fn show(
         } else {
           format!("[[{}]]", secret_name(host))
         },
-        redirect_uris: redirect_uris(host, spec),
+        redirect_uris: redirect_uris_for_gateway(host, spec, gw),
         public: sso.public,
         public_client: spec.public_client,
         claims: spec.claims.clone(),
@@ -1458,6 +1558,7 @@ pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
     .db
     .call(move |c| {
       ops::cleanup_refresh_tokens(c, now)?;
+      ops::cleanup_revocations(c, now / 1000)?;
       ops::cleanup_expired_secret_prevs(c, now)
     })
     .await?;
@@ -1510,17 +1611,29 @@ mod tests {
     )
     .unwrap();
     assert_eq!(
-      verify(&token, "https://w.example.test", 100).unwrap()["sub"],
+      verify(&token, "https://w.example.test", 100, "JWT").unwrap()["sub"],
       "x"
     );
-    assert!(verify(&token, "https://w.example.test", 300).is_none());
     assert!(
-      verify(&token, "https://other.example.test", 100).is_none()
+      verify(&token, "https://w.example.test", 100, "at+jwt")
+        .is_none()
+    );
+    assert!(
+      verify(&token, "https://w.example.test", 300, "JWT").is_none()
+    );
+    assert!(
+      verify(&token, "https://other.example.test", 100, "JWT")
+        .is_none()
     );
     let (raw, _) = token.rsplit_once('.').unwrap();
     assert!(
-      verify(&format!("{raw}.AAAA"), "https://w.example.test", 100)
-        .is_none()
+      verify(
+        &format!("{raw}.AAAA"),
+        "https://w.example.test",
+        100,
+        "JWT"
+      )
+      .is_none()
     );
   }
   #[test]
@@ -1565,5 +1678,95 @@ mod tests {
     ] {
       assert!(validate(host, &sso(&[bad])).is_err(), "{bad}");
     }
+  }
+
+  #[tokio::test]
+  async fn verify_rejects_wrong_typ_and_alg() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let _oidc_lock = super::extra_tests::OIDC_TEST_LOCK.lock().await;
+    let pair = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let public = pair.public_key();
+    let n = URL_SAFE_NO_PAD
+      .encode(public.modulus().big_endian_without_leading_zero());
+    *SIGNER.write().unwrap_or_else(|e| e.into_inner()) =
+      Some(OidcKeyRing {
+        current: Signer {
+          pair: Arc::new(pair),
+          kid: "k".into(),
+          n,
+          e: "AQAB".into(),
+        },
+        previous: None,
+        rotated_at: None,
+      });
+    let at = sign(
+      &json!({"iss":"https://w.example.test","sub":"x","exp":200}),
+      "at+jwt",
+    )
+    .unwrap();
+    let id = sign(
+      &json!({"iss":"https://w.example.test","sub":"x","exp":200}),
+      "JWT",
+    )
+    .unwrap();
+    assert!(
+      verify(&at, "https://w.example.test", 100, "at+jwt").is_some()
+    );
+    assert!(
+      verify(&id, "https://w.example.test", 100, "at+jwt").is_none()
+    );
+    let (_, rest) = at.split_once('.').unwrap();
+    let fake_header =
+      URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"at+jwt"}"#);
+    assert!(
+      verify(
+        &format!("{fake_header}.{rest}"),
+        "https://w.example.test",
+        100,
+        "at+jwt"
+      )
+      .is_none()
+    );
+  }
+
+  #[test]
+  fn non_443_redirect_uris_and_validate() {
+    let sso: SsoSpec = serde_json::from_value(json!({
+      "mode": "oidc",
+      "oidc": {
+        "redirect_uris": ["/cb", "https://a.example.test:8443/done"]
+      }
+    }))
+    .unwrap();
+    let gw: wharf_api_types::spec::GatewaySpec =
+      serde_json::from_value(json!({
+        "kind": "caddy",
+        "server": "s1",
+        "https_port": 8443
+      }))
+      .unwrap();
+    let uris = redirect_uris_for_gateway(
+      "a.example.test",
+      sso.oidc.as_ref().unwrap(),
+      Some(&gw),
+    );
+    assert_eq!(
+      uris,
+      vec![
+        "https://a.example.test:8443/cb",
+        "https://a.example.test:8443/done",
+      ]
+    );
+    assert!(
+      validate_with_ports("a.example.test", &sso, &[Some(8443)])
+        .is_ok()
+    );
+    assert!(
+      validate_with_ports("a.example.test", &sso, &[None]).is_err()
+    );
+    assert!(
+      validate_with_ports("a.example.test", &sso, &[Some(9443)])
+        .is_err()
+    );
   }
 }

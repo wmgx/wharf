@@ -249,7 +249,10 @@ pub(super) fn build_migrate_zone_changes(
     }
     let mut new_spec = old.clone();
     new_spec.hostname = new_host.clone();
-    changes.push(Change::UpsertRoute { spec: new_spec });
+    changes.push(Change::UpsertRoute {
+      spec: new_spec,
+      basic_auth: None,
+    });
     if req.no_redirect {
       changes.push(Change::RemoveRoute {
         hostname: host.clone(),
@@ -281,6 +284,7 @@ pub(super) fn build_migrate_zone_changes(
           expires_at: None,
           ..Default::default()
         },
+        basic_auth: None,
       });
     }
     for (account, linked_host) in &snap.account_links {

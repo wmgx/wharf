@@ -61,6 +61,26 @@ pub(crate) fn normalize_skip_path(
   Ok(path)
 }
 
+/// 校验 URL 的 HTTPS 端口是否合法：默认 443（含外部代理/端口映射场景）始终允许，
+/// 显式非 443 端口须匹配该路由绑定的任一网关 `https_port`。
+pub(crate) fn route_https_port_matches(
+  world: &World,
+  route: &wharf_api_types::spec::RouteSpec,
+  port: Option<u16>,
+) -> bool {
+  if port.is_none() {
+    return true;
+  }
+  world.route_gateways(route).into_iter().any(|name| {
+    world
+      .gateways
+      .get(name)
+      .and_then(|gw| gw.spec.https_port)
+      .filter(|&p| p != 443)
+      == port
+  })
+}
+
 pub(super) fn rd_url(
   world: &World,
   rd: &str,
@@ -69,13 +89,15 @@ pub(super) fn rd_url(
   if url.scheme() != "https"
     || !url.username().is_empty()
     || url.password().is_some()
-    || url.port().is_some()
   {
     return None;
   }
-  world
+  let route = world
     .routes
     .get(url.host_str()?)
     .filter(|r| r.spec.sso.as_ref().is_some_and(site_endpoints))?;
+  if !route_https_port_matches(world, &route.spec, url.port()) {
+    return None;
+  }
   Some(url)
 }

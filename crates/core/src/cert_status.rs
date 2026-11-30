@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::Value;
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   sync::{Arc, LazyLock, Mutex},
   time::{Duration, Instant},
 };
@@ -26,6 +26,32 @@ const RETRY_GAP: Duration = Duration::from_secs(60);
 
 static LAST_RETRY: LazyLock<Mutex<BTreeMap<String, Instant>>> =
   LazyLock::new(Default::default);
+static RETRY_IN_FLIGHT: LazyLock<Mutex<BTreeSet<String>>> =
+  LazyLock::new(Default::default);
+
+struct RetryInFlightGuard(String);
+
+impl Drop for RetryInFlightGuard {
+  fn drop(&mut self) {
+    RETRY_IN_FLIGHT
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .remove(&self.0);
+  }
+}
+
+fn resolve_state(
+  parsed: Option<CertState>,
+  probe_cert_days: Option<i64>,
+) -> CertState {
+  parsed.unwrap_or_else(|| {
+    if probe_cert_days.is_some_and(|days| days > 0) {
+      CertState::Ok
+    } else {
+      CertState::Unknown
+    }
+  })
+}
 
 /// 从日志里读出的状态（不含域名和网关）。
 #[derive(Debug, Default, PartialEq)]
@@ -212,7 +238,7 @@ fn identifiers(host: &str, wildcard: &[String]) -> Vec<String> {
   ids
 }
 
-/// 域名用的入口（主入口），只有自动签证书的 caddy 入口才有申请过程。
+/// 域名当前生效入口（含切备），只有自动签证书的 caddy 入口才有申请过程。
 fn gateway_of(
   snap: &snapshot::Snapshot,
   host: &str,
@@ -223,12 +249,14 @@ fn gateway_of(
   })?;
   let name = snap
     .world
-    .route_gateway(&route.spec)
+    .live_gateway(host, &route.spec)
     .ok_or_else(|| {
       ApiError::invalid(format!("域名 {host} 没有入口"))
     })?
     .to_string();
-  let gw = &snap.world.gateways[&name];
+  let gw = snap.world.gateways.get(&name).ok_or_else(|| {
+    ApiError::invalid(format!("域名 {host} 对应的入口 {name} 不存在"))
+  })?;
   if gw.spec.kind != GatewayKind::Caddy
     || gw.spec.tls != GatewayTls::Auto
   {
@@ -276,12 +304,14 @@ pub async fn status(
     .error
     .as_deref()
     .map(|e| e.chars().take(400).collect::<String>());
+  let probe_days =
+    crate::probe::last(&host).and_then(|probe| probe.cert_days);
   Ok(Json(CertStatus {
     reason: p.error.as_deref().and_then(reason).map(str::to_string),
     error,
     hostname: host,
     gateway,
-    state: p.state.unwrap_or(CertState::Unknown),
+    state: resolve_state(p.state, probe_days),
     since: p.since,
     failed_at: p.failed_at,
     next_retry_at: p.next_retry_at,
@@ -304,8 +334,19 @@ pub async fn retry(
     &host,
   )?;
   let (gateway, server, _) = gateway_of(&snap, &host)?;
-  {
-    let mut last = LAST_RETRY.lock().unwrap();
+  let _in_flight = {
+    let mut in_flight =
+      RETRY_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if in_flight.contains(&gateway) {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          format!("入口 {gateway} 正在重新申请证书，请稍后再试"),
+        )
+        .into(),
+      );
+    }
+    let last = LAST_RETRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = last.get(&gateway)
       && t.elapsed() < RETRY_GAP
     {
@@ -318,8 +359,9 @@ pub async fn retry(
         .into(),
       );
     }
-    last.insert(gateway.clone(), Instant::now());
-  }
+    in_flight.insert(gateway.clone());
+    RetryInFlightGuard(gateway.clone())
+  };
   let _: String = s
     .hub
     .call(
@@ -335,6 +377,10 @@ pub async fn retry(
     .map_err(|e| {
       e.with_hint("确认入口所在机器的 agent 在线并已升级到最新版本")
     })?;
+  LAST_RETRY
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .insert(gateway.clone(), Instant::now());
   Ok(Json(serde_json::json!({ "gateway": gateway })))
 }
 
@@ -386,5 +432,71 @@ caddy-1  | 2026-11-21T17:16:08Z {"level":"error","ts":1795281368.05,"logger":"tl
       parse(&ok, &["a.example.com".into()]).state,
       Some(CertState::Ok)
     );
+  }
+
+  #[tokio::test]
+  async fn live_gateway_probe_fallback_and_retry_cooldown() {
+    assert_eq!(resolve_state(None, Some(30)), CertState::Ok);
+    assert_eq!(resolve_state(None, Some(0)), CertState::Unknown);
+    assert_eq!(resolve_state(None, None), CertState::Unknown);
+    assert_eq!(
+      resolve_state(Some(CertState::Failed), Some(30)),
+      CertState::Failed
+    );
+
+    let state = crate::rules::tests::test_state();
+    state
+      .db
+      .call(|c| {
+        for (kind, name, spec) in [
+          (
+            "gateway",
+            "gw-retry-test",
+            serde_json::json!({"kind":"caddy","server":"s-offline","default":true}),
+          ),
+          (
+            "route",
+            "retry.example.test",
+            serde_json::json!({"hostname":"retry.example.test","gateway":"gw-retry-test","upstream":"127.0.0.1:8080"}),
+          ),
+        ] {
+          crate::db::apply_write(
+            c,
+            &crate::db::Write::Upsert {
+              kind: kind.into(),
+              name: name.into(),
+              spec,
+              meta: serde_json::json!({}),
+            },
+          )?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+    let auth = || Auth {
+      name: "admin".into(),
+      perms: [Perm::Read, Perm::Apply, Perm::Admin]
+        .into_iter()
+        .collect(),
+      expires_at: None,
+      allowed_from: vec![],
+      services: None,
+      human: true,
+    };
+    // 离线 agent 导致 retry RPC 失败时，不得写入 60s 冷却锁死后续重试。
+    let err1 = retry(
+      State(state.clone()),
+      auth(),
+      Path("retry.example.test".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err1.0.code, ErrorCode::AgentOffline);
+    let err2 =
+      retry(State(state), auth(), Path("retry.example.test".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.0.code, ErrorCode::AgentOffline);
   }
 }

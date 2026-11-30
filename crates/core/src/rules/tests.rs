@@ -1502,6 +1502,7 @@ async fn tailnet_and_gateway_operations_silence_only_matching_samples()
       after_dns: false,
       gateway: "entry".into(),
       expect: None,
+      stale_acme_domains: vec![],
     },
   ]
   .map(|step| crate::planner::StepPlan {

@@ -586,7 +586,18 @@ pub fn require_plan_request(
       Change::UpsertVar { name, .. } | Change::RemoveVar { name } => {
         Some(format!("var/{name}"))
       }
-      Change::UpsertRoute { spec } => upsert_route(spec)?,
+      Change::UpsertRoute { spec, basic_auth } => {
+        if basic_auth.is_some() {
+          let host =
+            crate::world::normalize_route_hostname(&spec.hostname)?;
+          Some(format!(
+            "secret/{}",
+            crate::render::route_auth_secret(&host)
+          ))
+        } else {
+          upsert_route(spec)?
+        }
+      }
       Change::RemoveRoute { hostname } => {
         let host = crate::world::normalize_route_hostname(hostname)?;
         current
@@ -921,7 +932,10 @@ mod tests {
       spec.rate_limit = Some(60);
       for request in [
         PlanRequest {
-          changes: vec![Change::UpsertRoute { spec: spec.clone() }],
+          changes: vec![Change::UpsertRoute {
+            spec: spec.clone(),
+            basic_auth: None,
+          }],
           ..Default::default()
         },
         PlanRequest {

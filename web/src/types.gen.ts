@@ -740,6 +740,10 @@ export type Change = {
   name: string;
   op: "remove_gateway";
 } | {
+  /**
+   * 随路由改动原子写入该域名的登录保护账号（`用户名:密码`），由控制面哈希后存入密钥表。
+   */
+  basic_auth?: string | null;
   op: "upsert_route";
   spec: RouteSpec;
 } | {

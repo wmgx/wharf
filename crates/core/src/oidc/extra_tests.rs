@@ -67,18 +67,19 @@ async fn setup_oidc_state(routes: &[(&str, Value)]) -> Arc<AppState> {
     SIGNER.read().unwrap_or_else(|e| e.into_inner()).is_none();
   state
     .db
-    .call(move |c| {
+    .call_credentials(move |c, key| {
       let _ =
-        CLIENT_KEY.set(crate::gate::seed(c, "oidc.client_key")?);
+        CLIENT_KEY.set(crate::gate::seed(c, key, "oidc.client_key")?);
       ops::load_secret_states(c)?;
-      crate::gate::seed(c, "oidc.refresh_key")?;
+      crate::gate::seed(c, key, "oidc.refresh_key")?;
       if db::setting(c, "oidc.sub")?.is_none() {
-        let sub =
-          hex::encode(&crate::gate::seed(c, "oidc.sub_seed")?[..16]);
+        let sub = hex::encode(
+          &crate::gate::seed(c, key, "oidc.sub_seed")?[..16],
+        );
         db::set_setting(c, "oidc.sub", Some(&sub))?;
       }
       if need_signer {
-        sync_ring_from_conn(c, now)?;
+        sync_ring_from_conn(c, key, now)?;
       }
       Ok(())
     })
@@ -811,5 +812,159 @@ async fn oidc_prompt_login_and_max_age_trigger_step_up_or_login_required()
       .to_str()
       .unwrap()
       .contains("code=")
+  );
+}
+
+#[tokio::test]
+async fn userinfo_rejects_revoked_and_removed_client_and_logout_checks()
+ {
+  let _lock = OIDC_TEST_LOCK.lock().await;
+  ops::reset_test_state();
+  clear_codes();
+  let state = setup_oidc_state(&[
+    (
+      "a.example.test",
+      json!({"mode":"oidc","oidc":{"redirect_uris":["/cb"]}}),
+    ),
+    (
+      "b.example.test",
+      json!({"mode":"oidc","oidc":{"redirect_uris":["/cb"]}}),
+    ),
+  ])
+  .await;
+  state
+    .db
+    .call(|c| {
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "gateway".into(),
+          name: "alt".into(),
+          spec: json!({"kind":"caddy","server":"s2","https_port":8443}),
+          meta: json!({}),
+        },
+      )?;
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "route".into(),
+          name: "port.example.test".into(),
+          spec: json!({
+            "hostname": "port.example.test",
+            "gateway": "alt",
+            "upstream": "127.0.0.1:8080",
+            "sso": {"mode":"oidc","oidc":{"redirect_uris":["/cb"]}}
+          }),
+          meta: json!({}),
+        },
+      )
+    })
+    .await
+    .unwrap();
+  let now = now_ms() / 1000;
+  let make_token = |client_id: &str, typ: &str| {
+    sign(
+      &json!({
+        "iss": "https://core.example.test",
+        "sub": "sub-fixed-1",
+        "aud": client_id,
+        "client_id": client_id,
+        "scope": "openid profile",
+        "iat": now,
+        "exp": now + TOKEN_TTL,
+      }),
+      typ,
+    )
+    .unwrap()
+  };
+  let call_userinfo = |token: String| {
+    let state = state.clone();
+    async move {
+      let mut headers = HeaderMap::new();
+      headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+      );
+      userinfo(State(state), headers).await.ok().unwrap().status()
+    }
+  };
+  // 1. id_token (typ=JWT) 不能冒充 access_token
+  assert_eq!(
+    call_userinfo(make_token("a.example.test", "JWT")).await,
+    StatusCode::UNAUTHORIZED
+  );
+  // 2. 合法 access_token 在吊销前可用，revoke_client 后失效且不影响其他应用
+  let token_a = make_token("a.example.test", "at+jwt");
+  let token_b = make_token("b.example.test", "at+jwt");
+  assert_eq!(call_userinfo(token_a.clone()).await, StatusCode::OK);
+  assert_eq!(call_userinfo(token_b.clone()).await, StatusCode::OK);
+  let _ = ops::revoke_client(
+    State(state.clone()),
+    admin_auth(),
+    Path("a.example.test".into()),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(call_userinfo(token_a).await, StatusCode::UNAUTHORIZED);
+  assert_eq!(call_userinfo(token_b.clone()).await, StatusCode::OK);
+  // 3. 全局吊销后所有应用现有 access_token 立即失效
+  state
+    .db
+    .call(|c| {
+      ops::revoke_all_tokens(c, now_ms())?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  assert_eq!(call_userinfo(token_b).await, StatusCode::UNAUTHORIZED);
+  // 4. logout 拒绝 userinfo、fragment 与不匹配端口，放行 443 与匹配的非 443 网关端口
+  for bad in [
+    "https://evil@a.example.test/out",
+    "https://a.example.test/out#frag",
+    "https://a.example.test:8443/out",
+    "https://port.example.test:9443/out",
+  ] {
+    let res = logout(
+      State(state.clone()),
+      Query(LogoutQuery {
+        post_logout_redirect_uri: Some(bad.into()),
+        state: None,
+      }),
+    )
+    .await
+    .ok()
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "应拒绝跳回 {bad}");
+  }
+  let ok_default = logout(
+    State(state.clone()),
+    Query(LogoutQuery {
+      post_logout_redirect_uri: Some(
+        "https://port.example.test/out".into(),
+      ),
+      state: None,
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(ok_default.status(), StatusCode::FOUND);
+  let ok = logout(
+    State(state),
+    Query(LogoutQuery {
+      post_logout_redirect_uri: Some(
+        "https://port.example.test:8443/out".into(),
+      ),
+      state: Some("s1".into()),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(ok.status(), StatusCode::FOUND);
+  assert_eq!(
+    ok.headers()[header::LOCATION].to_str().unwrap(),
+    "https://port.example.test:8443/out?state=s1"
   );
 }

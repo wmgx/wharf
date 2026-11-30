@@ -527,6 +527,7 @@ async fn old_agent_defaults_and_capability_gate_only_tunnel_gateways()
     gateway: "gw-a".into(),
     after_dns: false,
     expect: None,
+    stale_acme_domains: vec![],
   };
   let cancel = tokio_util::sync::CancellationToken::new();
   let run = || {

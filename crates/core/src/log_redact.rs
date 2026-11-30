@@ -251,7 +251,7 @@ pub async fn refresh(db: &Db) {
         &world,
         &db::secrets(conn, key)?,
       );
-      update(conn, key, &world, &secrets, &db::accounts(conn)?)
+      update(conn, key, &world, &secrets, &db::accounts(conn, key)?)
     })
     .await;
   if result.is_err() {

@@ -842,7 +842,7 @@ pub(crate) async fn start_with_actor(
           base_instances.as_ref(),
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
-        let alert_changes = apply_writes(&tx, &policy_plan, &writes, admin, Some((&checked_state, &step_plans)))?;
+        let alert_changes = apply_writes_with_key(&tx, Some(key), &policy_plan, &writes, admin, Some((&checked_state, &step_plans)))?;
         if let Some(dns_gateways) = dns_gateways.filter(|m| !m.is_empty()) {
           let world = crate::world::World::from_rows(db::all_resources(&tx)?)?;
           let active = crate::failover::load_active_from_conn(&tx)?;
@@ -1060,12 +1060,29 @@ pub(crate) fn apply_writes(
   admin: bool,
   waiting: Option<(&AppState, &[StepPlan])>,
 ) -> Result<crate::rules::lifecycle::Changes, ApiError> {
+  apply_writes_with_key(tx, None, plan, writes, admin, waiting)
+}
+
+pub(crate) fn apply_writes_with_key(
+  tx: &rusqlite::Transaction<'_>,
+  key: Option<&db::CredentialsKey>,
+  plan: &Plan,
+  writes: &[crate::db::Write],
+  admin: bool,
+  waiting: Option<(&AppState, &[StepPlan])>,
+) -> Result<crate::rules::lifecycle::Changes, ApiError> {
   let current =
     crate::world::World::from_rows(db::all_resources(tx)?)?;
   crate::secret_policy::require_apply(plan, &current, admin)?;
   let reserved = crate::pending::load(tx)?.clones;
   crate::crash_guard::check_writes(tx, writes)?;
   for write in writes {
+    if matches!(write, Write::UpsertSecret { .. }) && !admin {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        "写入登录保护账号需要 admin 权限",
+      ));
+    }
     if let Write::Upsert { kind, name, .. } = write
       && kind == crate::world::KIND_SERVICE
       && reserved.contains(name)
@@ -1075,7 +1092,7 @@ pub(crate) fn apply_writes(
         "克隆目标仍由原执行保留",
       ));
     }
-    db::apply_write(tx, write)?;
+    db::apply_write_with_key(tx, key, write)?;
     match write {
       Write::Delete { kind, name }
         if kind == crate::world::KIND_SERVICE =>
@@ -2536,7 +2553,10 @@ async fn run_step_with_dns(
       return Err(ApiError::internal("清理只能由定时任务执行"));
     }
     Step::GatewaySync {
-      gateway, expect, ..
+      gateway,
+      expect,
+      stale_acme_domains,
+      ..
     } => {
       let gw = world.gateways.get(gateway).ok_or_else(|| {
         ApiError::new(
@@ -2625,12 +2645,35 @@ async fn run_step_with_dns(
           cancel,
         )
         .await?;
+      let needs_acme_dns = r.needs_acme_dns;
       ensure_running(
         &result,
         &format!("网关 {gateway}"),
         &format!("wharf gateway logs {gateway}"),
         &[],
       )?;
+      if !stale_acme_domains.is_empty() {
+        crate::acme_dns::cleanup_txt(
+          &snap,
+          gateway,
+          stale_acme_domains,
+        )
+        .await;
+      }
+      if !needs_acme_dns {
+        let secret = crate::acme_dns::secret_name(gateway);
+        let _ = state
+          .db
+          .call(move |c| {
+            c.execute(
+              "DELETE FROM secrets WHERE name = ?1",
+              params![secret],
+            )
+            .map(|_| ())
+            .map_err(sql_err)
+          })
+          .await;
+      }
     }
     Step::LinkUp {
       server,
@@ -2834,6 +2877,7 @@ async fn run_step_with_dns(
       server,
       gateway,
       keep_tunnel,
+      acme_domains,
     } => {
       gateway_down(
         state,
@@ -2847,6 +2891,10 @@ async fn run_step_with_dns(
         ),
       )
       .await?;
+      if !keep_tunnel && !acme_domains.is_empty() {
+        crate::acme_dns::cleanup_txt(&snap, gateway, acme_domains)
+          .await;
+      }
     }
     Step::TunnelDelete {
       gateway,
@@ -5801,6 +5849,7 @@ mod tests {
         gateway: "gw1".into(),
         after_dns: true,
         expect: None,
+        stale_acme_domains: vec![],
       },
     ]
     .into_iter()
@@ -6015,6 +6064,7 @@ mod tests {
         gateway: "gw".into(),
         after_dns: false,
         expect: None,
+        stale_acme_domains: vec![],
       }
     );
   }

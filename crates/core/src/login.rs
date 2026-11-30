@@ -405,8 +405,12 @@ pub(crate) async fn verify_browser_login(
         "已开启两步验证，请填写验证码",
       ));
     };
-    let result =
-      s.db.call(move |c| crate::totp::verify(c, &code)).await?;
+    let result = s
+      .db
+      .call_credentials(move |c, cred_key| {
+        crate::totp::verify(c, cred_key, &code)
+      })
+      .await?;
     match result {
       Some(recovery) => {
         if recovery {
@@ -635,8 +639,12 @@ pub async fn login(
         .into_response(),
       );
     };
-    let result =
-      s.db.call(move |c| crate::totp::verify(c, &code)).await?;
+    let result = s
+      .db
+      .call_credentials(move |c, cred_key| {
+        crate::totp::verify(c, cred_key, &code)
+      })
+      .await?;
     match result {
       Some(recovery) => {
         if recovery {

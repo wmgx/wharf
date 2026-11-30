@@ -222,9 +222,16 @@ pub struct Addresses {
 /// 登录保护账号的密钥名前缀。写入时值是 `用户名:密码`，保存的是 `用户名 bcrypt哈希`。
 const AUTH_PREFIX: &str = "BASIC_AUTH_";
 
-/// 某个域名的登录保护账号存在这个密钥里（域名里的 `.` 换成 `_`，域名本身没有 `_`，不会撞）。
+/// 某个域名的登录保护账号存在这个密钥里（<=64 字符保持旧名零漂移，超长域名截断并拼 8 位 hex 哈希防碰撞）。
 pub fn route_auth_secret(hostname: &str) -> String {
-  format!("{AUTH_PREFIX}{}", hostname.replace('.', "_"))
+  let raw = format!("{AUTH_PREFIX}{}", hostname.replace('.', "_"));
+  if raw.len() <= 64 {
+    return raw;
+  }
+  let hash = hex::encode(&Sha256::digest(hostname.as_bytes())[..4]);
+  let prefix: String = raw.chars().take(64 - 9).collect();
+  let prefix = prefix.trim_end_matches(['_', '-']);
+  format!("{prefix}_{hash}")
 }
 
 pub fn is_auth_secret(name: &str) -> bool {
@@ -4551,6 +4558,23 @@ mod tests {
     assert!(BasicAuth::hash_input("ad min:longenough").is_err());
     assert!(BasicAuth::hash_input("admin:short").is_err());
     assert!(BasicAuth::parse("admin plaintext").is_none());
+  }
+
+  #[test]
+  fn long_route_auth_secret_is_bounded_and_collision_free() {
+    let a =
+      "very-long-subdomain-alpha-1234567890-1234567890.a.example.com";
+    let b =
+      "very-long-subdomain-alpha-1234567890-1234567890.b.example.com";
+    let sa = route_auth_secret(a);
+    let sb = route_auth_secret(b);
+    assert!(sa.len() <= 64, "{sa}");
+    assert!(sb.len() <= 64, "{sb}");
+    assert!(is_auth_secret(&sa));
+    assert!(is_auth_secret(&sb));
+    assert_ne!(sa, sb);
+    crate::api::check_secret_name(&sa).unwrap();
+    crate::api::check_secret_name(&sb).unwrap();
   }
 
   #[test]
