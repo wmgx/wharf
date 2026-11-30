@@ -2176,6 +2176,18 @@ pub enum GatewayCmd {
   List(list_filters::GatewayFilters),
   Show {
     name: String,
+    /// 立即查询镜像和插件，需要 Plan 权限。
+    #[arg(long)]
+    refresh: bool,
+  },
+  /// 查询镜像并生成网关升级计划。
+  Update {
+    name: String,
+    /// 目标标签，缺省继续跟踪当前标签。
+    #[arg(long)]
+    tag: Option<String>,
+    #[command(flatten)]
+    apply: ApplyFlags,
   },
   /// 查看生成的 Caddyfile 和 compose。
   Config {
@@ -2243,6 +2255,21 @@ pub enum GatewayCmd {
     /// 清除本级回源参数。
     #[arg(long)]
     unset_tunnel_origin: bool,
+    /// Caddy HTTP/3 开关，默认 on。
+    #[arg(long, value_parser = ["on", "off"])]
+    http3: Option<String>,
+    /// 网关和其反向隧道容器的内存上限（MB），0 清除这一项。
+    #[arg(long)]
+    memory_mb: Option<u32>,
+    /// CPU 上限（千分之一核），0 清除这一项。
+    #[arg(long)]
+    cpu_milli: Option<u32>,
+    /// PID 上限，0 清除这一项。
+    #[arg(long)]
+    pids: Option<u32>,
+    /// 清除资源上限。
+    #[arg(long, conflicts_with_all = ["memory_mb", "cpu_milli", "pids"])]
+    unset_limits: bool,
     #[arg(long, conflicts_with = "default")]
     no_default: bool,
     #[arg(long, conflicts_with = "email")]

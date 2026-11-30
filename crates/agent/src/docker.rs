@@ -2197,6 +2197,30 @@ impl Docker {
   }
 
   /// 镜像 id 和 digest，写进部署历史用于回滚。
+  pub(crate) async fn image_digest(
+    &self,
+    image: &str,
+    id: &str,
+    ctx: &Ctx,
+  ) -> Option<String> {
+    let out = self
+      .cmd()
+      .args([
+        "image",
+        "inspect",
+        "--format",
+        "{{json .RepoDigests}}",
+        "--",
+        id,
+      ])
+      .timeout(Duration::from_secs(10))
+      .run(ctx)
+      .await
+      .ok()
+      .filter(|o| o.success)?;
+    pick_digest_list(image, &parse_repo_digests(out.stdout.trim()))
+  }
+
   pub async fn image_info(
     &self,
     images: &[String],

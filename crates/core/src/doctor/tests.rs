@@ -5,6 +5,38 @@ use crate::world::{
 use serde_json::json;
 use wharf_api_types::agent::{AgentReport, Disk};
 
+#[tokio::test]
+async fn http3_probe_checks_udp_reply_connection_ids() {
+  let peer =
+    tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+  let addr = peer.local_addr().unwrap();
+  let server = async {
+    let mut packet = [0; 1200];
+    let (size, source) = peer.recv_from(&mut packet).await.unwrap();
+    assert_eq!(size, 1200);
+    assert_eq!(&packet[1..5], &[0x0a, 0x1a, 0x2a, 0x3a]);
+    let mut ids = [0; 16];
+    ids[..8].copy_from_slice(&packet[6..14]);
+    ids[8..].copy_from_slice(&packet[15..23]);
+    let mut reply = [0; 27];
+    reply[0] = 0x80;
+    reply[5] = 8;
+    reply[14] = 8;
+    reply[26] = 1;
+    assert!(!quic_version_reply(&reply, &ids));
+    reply[6..14].copy_from_slice(&ids[8..]);
+    reply[15..23].copy_from_slice(&ids[..8]);
+    peer.send_to(&reply, source).await.unwrap();
+  };
+  let (result, ()) =
+    tokio::time::timeout(Duration::from_secs(2), async {
+      tokio::join!(quic_udp_probe(addr), server)
+    })
+    .await
+    .unwrap();
+  assert!(result.unwrap());
+}
+
 fn fixture() -> Snapshot {
   let mut snap = Snapshot::default();
   for name in ["s1", "s2"] {

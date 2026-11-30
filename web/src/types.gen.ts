@@ -1736,7 +1736,24 @@ export interface GatePassView {
   used_count: number;
 }
 
+export type GatewayHttp3 = "on" | "off";
+
+export interface GatewayImageView {
+  configured: string;
+  error?: string | null;
+  latest?: string | null;
+  newer?: boolean | null;
+  running?: GatewayRuntime | null;
+  tags?: string[];
+}
+
 export type GatewayKind = "caddy" | "cloudflare_tunnel";
+
+export interface GatewayRuntime {
+  digest?: string | null;
+  image: string;
+  plugins?: string[] | null;
+}
 
 export interface GatewaySpec {
   /**
@@ -1762,6 +1779,7 @@ export interface GatewaySpec {
    * caddy：重载时等待正在处理的请求（秒），默认 10。
    */
   grace_period?: number | null;
+  http3?: GatewayHttp3;
   /**
    * caddy：HTTP 端口，默认 80。改端口只用于测试，签证书需要 80。
    */
@@ -1783,6 +1801,7 @@ export interface GatewaySpec {
    * caddy：四层转发，只经过入口所在机器，服务自己的端口不对公网开放。
    */
   layer4?: Layer4Forward[];
+  limits?: Limits | null;
   /**
    * caddy：读取请求头的超时（秒），默认 10。
    */
@@ -1816,6 +1835,7 @@ export type GatewayTls = "auto" | "internal" | "off";
 
 export interface GatewayView {
   gate_core?: string | null;
+  image?: GatewayImageView | null;
   live?: LiveState | null;
   name: string;
   omitted?: Record<string, number>;

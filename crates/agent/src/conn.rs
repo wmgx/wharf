@@ -383,6 +383,7 @@ async fn handshake(
     troubleshoot_v1: true,
     exec_guard_v1: true,
     gateway_certs: true,
+    gateway_runtime: true,
     alpine_secdb_v1: true,
     forward_target_v1: true,
     egress_v2: true,

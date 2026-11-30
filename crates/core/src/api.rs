@@ -2810,19 +2810,42 @@ pub(crate) fn gateway_not_found(name: &str) -> ApiError {
     .suggest("wharf gateway list")
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GatewayQuery {
+  refresh: bool,
+  tag: Option<String>,
+}
+
 async fn show_gateway(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Query(q): Query<GatewayQuery>,
 ) -> ApiResult<GatewayView> {
   auth.require(Perm::Read)?;
+  let refresh = q.refresh || q.tag.is_some();
+  if refresh {
+    auth.require(Perm::Plan)?;
+  }
   let snap = snapshot::load(&s.db).await?;
   let net = snap.net(&snap.world);
   let live = views::cached_live(&s, &snap.world).await;
-  Ok(Json(
+  let mut gateway =
     views::gateway_view(&snap, &net, &name, Some(&live))
-      .ok_or_else(|| gateway_not_found(&name))?,
-  ))
+      .ok_or_else(|| gateway_not_found(&name))?;
+  gateway.image = Some(if refresh {
+    crate::updates::gateway_version(
+      &s,
+      &snap,
+      &name,
+      q.tag.as_deref(),
+    )
+    .await?
+  } else {
+    crate::updates::gateway_image_view(&name, &gateway.spec)
+  });
+  Ok(Json(gateway))
 }
 
 async fn gateway_config(

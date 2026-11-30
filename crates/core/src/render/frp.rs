@@ -1,3 +1,5 @@
+use wharf_api_types::spec::Limits;
+
 use super::{
   BTreeMap, ComposeConfigDef, ComposeConfigRef, ComposeFile,
   ComposeService, FRPC_IMAGE, FRPS_IMAGE, hash, to_yaml,
@@ -11,6 +13,7 @@ fn compose(
   bin: &str,
   config: String,
   ca: Option<&str>,
+  limits: Option<&Limits>,
 ) -> String {
   let config_path = format!("/etc/frp/{bin}.toml");
   let mut configs = BTreeMap::new();
@@ -55,18 +58,23 @@ fn compose(
         configs: mounts,
         extra_hosts: BTreeMap::new(),
         labels: BTreeMap::from([("wharf.link".into(), bin.into())]),
-      },
+      }
+      .with_limits(limits),
     )]),
     configs,
   })
 }
 
-pub fn frps_compose(project: &str, token: &str) -> String {
+pub fn frps_compose(
+  project: &str,
+  token: &str,
+  limits: Option<&Limits>,
+) -> String {
   let config = format!(
     "bindAddr = \"127.0.0.1\"\nbindPort = {}\nproxyBindAddr = \"127.0.0.1\"\nallowPorts = [{{ start = 30000, end = 39999 }}]\nauth.method = \"token\"\nauth.token = \"{token}\"\n",
     crate::link::FRPS_PORT
   );
-  compose(project, FRPS_IMAGE, "frps", config, None)
+  compose(project, FRPS_IMAGE, "frps", config, None, limits)
 }
 
 fn frpc_config(
@@ -100,10 +108,11 @@ pub fn frpc_compose(
   proxies: &[(String, u16, u16)],
   token: &str,
   ca: &str,
+  limits: Option<&Limits>,
 ) -> String {
   let config =
     frpc_config(server_addr, server_port, proxies, token, None);
-  compose(project, FRPC_IMAGE, "frpc", config, Some(ca))
+  compose(project, FRPC_IMAGE, "frpc", config, Some(ca), limits)
 }
 
 pub struct FrpcRender {
@@ -121,6 +130,7 @@ pub fn frpc_render(
   proxies: &[(String, u16, u16)],
   token: &str,
   ca: &str,
+  limits: Option<&Limits>,
 ) -> FrpcRender {
   let password =
     hash(&format!("wharf-frpc-admin\0{token}\0{project}"));
@@ -164,7 +174,8 @@ pub fn frpc_render(
           ("wharf.link".into(), "frpc".into()),
           ("wharf.link.base".into(), base_hash[..16].into()),
         ]),
-      },
+      }
+      .with_limits(limits),
     )]),
     configs: BTreeMap::new(),
   });
@@ -191,6 +202,7 @@ mod tests {
         proxies,
         token,
         "fixture-ca",
+        None,
       )
     };
     let one = render(&[("app.http".into(), 80, 30000)], "fixture-a");

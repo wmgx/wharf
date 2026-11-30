@@ -198,9 +198,11 @@ fn frp_uses_inline_configs_and_encrypts_every_proxy() {
       &proxies,
       secret,
       &ca.pem(),
+      None,
     )
   };
-  let server = |secret| render::frps_compose("wharf-link", secret);
+  let server =
+    |secret| render::frps_compose("wharf-link", secret, None);
   for (bin, compose, after) in [
     ("frps", server(&token), server(&rotated)),
     ("frpc", client(&token), client(&rotated)),

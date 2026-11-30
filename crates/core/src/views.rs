@@ -561,6 +561,7 @@ pub fn gateway_view(
     spec: row.spec.clone(),
     routes,
     version: row.version,
+    image: None,
     live,
   })
 }

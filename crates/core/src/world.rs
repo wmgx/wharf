@@ -904,6 +904,12 @@ impl World {
         Change::UpsertGateway { name, spec } => {
           validate_name("网关", name)?;
           let mut spec = spec.clone();
+          if let Some(limits) = &mut spec.limits {
+            validate_limits(limits)?;
+            if limits.is_empty() {
+              spec.limits = None;
+            }
+          }
           if let Some(tp) = &mut spec.trusted_proxies {
             validate_gateway_proxies(name, spec.kind, tp)?;
             if tp.is_empty() {
@@ -3065,7 +3071,9 @@ pub(crate) fn gateway_ports(spec: &GatewaySpec) -> Vec<(u16, bool)> {
   if spec.tls != GatewayTls::Off {
     let https = spec.https_port.unwrap_or(443);
     out.push((https, false));
-    out.push((https, true));
+    if spec.http3.is_on() {
+      out.push((https, true));
+    }
   }
   out
 }
@@ -5324,6 +5332,8 @@ services:
         read_header_timeout: None,
         idle_timeout: None,
         grace_period: None,
+        limits: None,
+        http3: Default::default(),
         acme_challenge: Default::default(),
         acme_ca: None,
         tls_cert: None,
@@ -5382,6 +5392,8 @@ services:
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      limits: None,
+      http3: Default::default(),
       acme_challenge: Default::default(),
       acme_ca: None,
       tls_cert: None,
@@ -5892,8 +5904,13 @@ services:
     .unwrap();
     assert!(w.validate().unwrap_err().message.contains("冲突"));
 
+    let spec = &mut w.gateways.get_mut("gw1").unwrap().spec;
+    spec.http3 = wharf_api_types::spec::GatewayHttp3::Off;
+    assert_eq!(gateway_ports(spec), vec![(80, false), (443, false)]);
+
     // 2. GatewayTls::Off 不虚占 443：同机另一网关或服务可以绑定 443
-    w.gateways.get_mut("gw1").unwrap().spec.tls = GatewayTls::Off;
+    spec.http3 = Default::default();
+    spec.tls = GatewayTls::Off;
     w.validate().unwrap();
     w.gateways.remove("gw2");
     let mut svc_443 = image_service("s1");

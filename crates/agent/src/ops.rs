@@ -268,6 +268,10 @@ impl Ops {
         }
         Ok(Value::Null)
       }
+      AgentOp::GatewayRuntime { project, caddy } => {
+        check_project(&project)?;
+        to_value(self.gateway_runtime(&project, caddy, ctx).await?)
+      }
       AgentOp::GatewayProbe(job) => {
         to_value(gateway_probe::run(&job, ctx).await?)
       }

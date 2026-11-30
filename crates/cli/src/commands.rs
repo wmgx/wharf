@@ -5880,11 +5880,47 @@ async fn gateway(
       });
       Ok(())
     }
-    GatewayCmd::Show { name } => {
-      let v: GatewayView =
-        c.get(&format!("/api/gateways/{}", seg(&name))).await?;
-      out(j, &v, pretty);
+    GatewayCmd::Show { name, refresh } => {
+      let mut path = format!("/api/gateways/{}", seg(&name));
+      if refresh {
+        path.push_str("?refresh=true");
+      }
+      let view: GatewayView =
+        c.get_timeout(&path, Duration::from_secs(150)).await?;
+      out(j, &view, pretty);
       Ok(())
+    }
+    GatewayCmd::Update { name, tag, apply } => {
+      let mut path =
+        format!("/api/gateways/{}?refresh=true", seg(&name));
+      if let Some(tag) = tag.as_deref() {
+        path.push_str(&format!("&tag={}", seg(tag)));
+      }
+      let view: GatewayView =
+        c.get_timeout(&path, Duration::from_secs(150)).await?;
+      let latest = view
+        .image
+        .as_ref()
+        .and_then(|image| image.latest.as_ref())
+        .ok_or_else(|| {
+          ApiError::invalid(
+            view
+              .image
+              .as_ref()
+              .and_then(|image| image.error.clone())
+              .unwrap_or_else(|| "未查到网关镜像摘要".into()),
+          )
+        })?;
+      if view.spec.image.as_ref() == Some(latest) {
+        out(j, &view, pretty);
+        return Ok(());
+      }
+      let spec = GatewaySpec {
+        image: Some(latest.clone()),
+        ..view.spec
+      };
+      changes(c, vec![Change::UpsertGateway { name, spec }], apply, j)
+        .await
     }
     GatewayCmd::Config { name } => {
       let v: Value = c
@@ -6172,6 +6208,11 @@ async fn gateway(
       tunnel_protocol,
       tunnel_origin,
       unset_tunnel_origin,
+      http3,
+      memory_mb,
+      cpu_milli,
+      pids,
+      unset_limits,
       no_default,
       unset_account,
       unset_email,
@@ -6197,6 +6238,11 @@ async fn gateway(
           || tunnel_protocol.is_some()
           || tunnel_origin.is_some()
           || unset_tunnel_origin
+          || http3.is_some()
+          || memory_mb.is_some()
+          || cpu_milli.is_some()
+          || pids.is_some()
+          || unset_limits
           || unset_email
           || unset_image
           || unset_account
@@ -6235,7 +6281,7 @@ async fn gateway(
           "quic" => TunnelProtocol::Quic,
           _ => TunnelProtocol::Auto,
         });
-      let spec = match old {
+      let mut spec = match old {
         Some(old) => {
           if kind.is_some_and(|k| k != old.kind) {
             return Err(
@@ -6318,6 +6364,8 @@ async fn gateway(
             read_header_timeout: None,
             idle_timeout: None,
             grace_period: None,
+            limits: None,
+            http3: Default::default(),
             acme_challenge: acme_challenge.unwrap_or_default(),
             acme_ca: None,
             tls_cert: None,
@@ -6327,6 +6375,24 @@ async fn gateway(
           }
         }
       };
+      if let Some(http3) = http3 {
+        spec.http3 = if http3 == "off" {
+          wharf_api_types::spec::GatewayHttp3::Off
+        } else {
+          wharf_api_types::spec::GatewayHttp3::On
+        };
+      }
+      if unset_limits {
+        spec.limits = None;
+      } else if memory_mb.is_some()
+        || cpu_milli.is_some()
+        || pids.is_some()
+      {
+        let limits = spec.limits.get_or_insert_with(Default::default);
+        limits.memory_mb = memory_mb.or(limits.memory_mb);
+        limits.cpu_milli = cpu_milli.or(limits.cpu_milli);
+        limits.pids = pids.or(limits.pids);
+      }
       // 默认入口只能有一个：设了新的，同一个计划里取消旧的。
       let mut list = Vec::new();
       if default {
@@ -9131,6 +9197,40 @@ fn gateway_add_unset() {
   assert_eq!(gateway_text(Some(" ".into()), false), Some(None));
   assert_eq!(gateway_port(Some(80), false, 80), Some(None));
   assert_eq!(gateway_port(Some(0), false, 443), Some(None));
+}
+
+#[test]
+fn gateway_runtime_options_parse() {
+  use clap::Parser;
+  let add = crate::Cli::try_parse_from([
+    "wharf",
+    "gateway",
+    "add",
+    "edge",
+    "--http3",
+    "off",
+    "--memory-mb",
+    "96",
+    "--cpu-milli",
+    "250",
+    "--pids",
+    "64",
+  ])
+  .unwrap();
+  assert!(
+    matches!(add.command, crate::Command::Gateway(GatewayCmd::Add {
+    http3: Some(ref mode), memory_mb: Some(96), cpu_milli: Some(250), pids: Some(64), ..
+  }) if mode == "off")
+  );
+  let update = crate::Cli::try_parse_from([
+    "wharf", "gateway", "update", "edge", "--tag", "2.11",
+  ])
+  .unwrap();
+  assert!(
+    matches!(update.command, crate::Command::Gateway(GatewayCmd::Update {
+    tag: Some(ref tag), ..
+  }) if tag == "2.11")
+  );
 }
 
 #[cfg(test)]

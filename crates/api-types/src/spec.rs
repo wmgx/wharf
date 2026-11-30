@@ -1290,6 +1290,10 @@ pub struct GatewaySpec {
   /// caddy：重载时等待正在处理的请求（秒），默认 10。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub grace_period: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub limits: Option<Limits>,
+  #[serde(default, skip_serializing_if = "GatewayHttp3::is_on")]
+  pub http3: GatewayHttp3,
   #[serde(default, skip_serializing_if = "AcmeChallenge::is_http")]
   pub acme_challenge: AcmeChallenge,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1355,6 +1359,30 @@ pub struct TunnelOriginSpec {
   pub tls_timeout_secs: Option<u32>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub keep_alive_timeout_secs: Option<u32>,
+}
+
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayHttp3 {
+  #[default]
+  On,
+  Off,
+}
+
+impl GatewayHttp3 {
+  pub fn is_on(&self) -> bool {
+    *self == Self::On
+  }
 }
 
 /// 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。

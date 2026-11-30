@@ -8,7 +8,7 @@ use std::{
 
 use wharf_api_types::{
   ApiError,
-  agent::{GatewayApply, ProjectUpResult},
+  agent::{GatewayApply, GatewayRuntime, ProjectUpResult},
 };
 
 use crate::{
@@ -189,6 +189,83 @@ impl Drop for GatewayFiles {
 }
 
 impl Ops {
+  pub(super) async fn gateway_runtime(
+    &self,
+    project: &str,
+    caddy: bool,
+    ctx: &Ctx,
+  ) -> Result<GatewayRuntime, ApiError> {
+    if !project.starts_with("wharf-gw-") {
+      return Err(ApiError::invalid("只能查询 Wharf 网关容器"));
+    }
+    let service = if caddy { "caddy" } else { "cloudflared" };
+    let state = self.docker.one_status(project, ctx).await?;
+    let container = state
+      .containers
+      .iter()
+      .find(|c| c.service == service && c.is_running())
+      .ok_or_else(|| ApiError::not_found("网关容器未运行"))?;
+    let out = self
+      .docker
+      .cmd()
+      .args([
+        "container",
+        "inspect",
+        "--format",
+        "{{.Config.Image}}|{{.Image}}",
+        "--",
+        &container.name,
+      ])
+      .timeout(Duration::from_secs(10))
+      .run(ctx)
+      .await?
+      .check("docker container inspect")?;
+    let (image, id) = out
+      .stdout
+      .trim()
+      .split_once('|')
+      .ok_or_else(|| ApiError::internal("无法读取网关容器镜像"))?;
+    let digest = self.docker.image_digest(image, id, ctx).await;
+    let plugins = if caddy {
+      let out = self
+        .docker
+        .cmd()
+        .args([
+          "exec",
+          "--",
+          &container.name,
+          "caddy",
+          "list-modules",
+          "--skip-standard",
+        ])
+        .timeout(Duration::from_secs(10))
+        .run(ctx)
+        .await;
+      out.ok().filter(|o| o.success).map(|o| {
+        o.stdout
+          .lines()
+          .map(str::trim)
+          .filter(|line| {
+            !line.is_empty()
+              && line.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                  || matches!(b, b'.' | b'_' | b'-')
+              })
+          })
+          .take(256)
+          .map(str::to_owned)
+          .collect()
+      })
+    } else {
+      None
+    };
+    Ok(GatewayRuntime {
+      image: image.into(),
+      digest,
+      plugins,
+    })
+  }
+
   pub(super) async fn gateway_apply(
     &self,
     apply: &GatewayApply,

@@ -493,9 +493,12 @@ pub fn projects_for_servers(
     tunnels.iter().map(|t| t.gateway_server.as_str()).collect();
   let mut out = Vec::new();
   for server in servers {
-    let (gateway, _) = carrier(server)?;
-    let compose =
-      render::frps_compose(SERVER_PROJECT, token(gateway));
+    let (gateway, spec) = carrier(server)?;
+    let compose = render::frps_compose(
+      SERVER_PROJECT,
+      token(gateway),
+      spec.limits.as_ref(),
+    );
     out.push(LinkProject {
       gateway: gateway.to_string(),
       server: server.to_string(),
@@ -542,6 +545,7 @@ pub fn projects_for_servers(
       &proxies,
       token(gateway),
       ca,
+      spec.limits.as_ref(),
     );
     let names: Vec<String> = list
       .iter()
@@ -577,6 +581,7 @@ pub fn projects_for_servers(
         &proxies,
         token(gateway),
         ca,
+        spec.limits.as_ref(),
       );
       rendered.hash = render::hash(&reload.compose);
       rendered.compose.clone_from(&reload.compose);

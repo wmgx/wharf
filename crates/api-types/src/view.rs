@@ -766,6 +766,23 @@ pub struct GatewayView {
   pub version: u64,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub live: Option<LiveState>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub image: Option<GatewayImageView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayImageView {
+  pub configured: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub running: Option<crate::agent::GatewayRuntime>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub latest: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub newer: Option<bool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tags: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

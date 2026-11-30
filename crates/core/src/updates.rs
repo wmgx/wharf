@@ -17,14 +17,17 @@ use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use wharf_api_types::{
   ApiError,
-  agent::{AgentOp, ResolveCommit, ResolveImages, ResolvedImage},
+  agent::{
+    AgentOp, GatewayRuntime, ResolveCommit, ResolveImages,
+    ResolvedImage, normalize_image_digest,
+  },
   spec::{
-    ServiceSpec, Source, UpdateIgnoreScope, UpdateIgnoreSpec,
-    image_repo,
+    GatewayKind, GatewaySpec, ServiceSpec, Source, UpdateIgnoreScope,
+    UpdateIgnoreSpec, image_repo,
   },
   view::{
-    ImageVersionCheck, NewerTag, PendingCheck, Perm, UpdatesView,
-    VersionCheck,
+    GatewayImageView, ImageVersionCheck, NewerTag, PendingCheck,
+    Perm, UpdatesView, VersionCheck,
   },
 };
 
@@ -51,6 +54,138 @@ static VERSION_CHECK: tokio::sync::Mutex<()> =
 static PENDING_CHECK: tokio::sync::Mutex<()> =
   tokio::sync::Mutex::const_new(());
 static LAST: RwLock<Option<UpdatesView>> = RwLock::new(None);
+
+static GATEWAY_VERSIONS: RwLock<
+  BTreeMap<String, (String, GatewayImageView)>,
+> = RwLock::new(BTreeMap::new());
+
+pub(crate) fn gateway_image_view(
+  name: &str,
+  spec: &GatewaySpec,
+) -> GatewayImageView {
+  let configured = crate::render::gateway_image(spec);
+  if let Ok(cache) = GATEWAY_VERSIONS.read()
+    && let Some((server, image)) = cache.get(name)
+    && server == &spec.server
+    && image.configured == configured
+  {
+    return image.clone();
+  }
+  GatewayImageView {
+    configured,
+    running: None,
+    latest: None,
+    newer: None,
+    tags: vec![],
+    error: None,
+  }
+}
+
+pub(crate) async fn gateway_version(
+  state: &AppState,
+  snap: &Snapshot,
+  name: &str,
+  tag: Option<&str>,
+) -> Result<GatewayImageView, ApiError> {
+  let spec = &snap.world.gateways[name].spec;
+  let configured = crate::render::gateway_image(spec);
+  let source = configured
+    .split_once('@')
+    .map_or(configured.as_str(), |(image, _)| image);
+  let source = if let Some(tag) = tag {
+    crate::pins::with_tag(source, tag)?
+  } else {
+    source.to_owned()
+  };
+  let pull = snap.pull_policy(&snap.world.servers[&spec.server])?;
+  let cancel = tokio_util::sync::CancellationToken::new();
+  let resolves = state.hub.call::<Vec<ResolvedImage>>(
+    &spec.server,
+    AgentOp::ResolveImages(ResolveImages {
+      images: vec![source.clone()],
+      pull,
+      tags: true,
+    }),
+    RESOLVE_TIMEOUT,
+    None,
+    &cancel,
+  );
+  let runtime = async {
+    if !state.hub.supports_gateway_runtime(&spec.server) {
+      return None;
+    }
+    state
+      .hub
+      .call::<GatewayRuntime>(
+        &spec.server,
+        AgentOp::GatewayRuntime {
+          project: crate::world::gateway_project(name),
+          caddy: spec.kind == GatewayKind::Caddy,
+        },
+        Duration::from_secs(50),
+        None,
+        &cancel,
+      )
+      .await
+      .ok()
+  };
+  let (resolved, running) = tokio::join!(resolves, runtime);
+  let found = resolved.and_then(|items| {
+    items
+      .into_iter()
+      .find(|item| item.image == source)
+      .ok_or_else(|| {
+        ApiError::internal("agent 没有返回网关镜像检查结果")
+      })
+  });
+  let (digest, tags, error) = match found {
+    Ok(found) => (found.digest, found.newer_tags, found.error),
+    Err(error) => (None, vec![], Some(error.message)),
+  };
+  let normalized = digest.and_then(|digest| {
+    normalize_image_digest(&source, &format!("{source}@{digest}"))
+  });
+  let newer = running
+    .as_ref()
+    .and_then(|r| r.digest.as_deref())
+    .zip(normalized.as_ref())
+    .map(|(current, latest)| {
+      current.rsplit_once('@').map(|(_, d)| d)
+        != latest.rsplit_once('@').map(|(_, d)| d)
+    });
+  let latest = normalized.and_then(|reference| {
+    let (_, digest) = reference.rsplit_once('@')?;
+    Some(format!("{source}@{digest}"))
+  });
+  Ok(GatewayImageView {
+    configured,
+    running,
+    latest,
+    newer,
+    tags,
+    error,
+  })
+}
+
+async fn refresh_gateways(state: &AppState, snap: &Snapshot) {
+  let names: Vec<_> = snap.world.gateways.keys().cloned().collect();
+  let entries = stream::iter(names)
+    .map(|name| async move {
+      gateway_version(state, snap, &name, None).await.ok().map(
+        |view| {
+          let server = snap.world.gateways[&name].spec.server.clone();
+          (name, (server, view))
+        },
+      )
+    })
+    .buffer_unordered(8)
+    .filter_map(std::future::ready)
+    .collect()
+    .await;
+  if let Ok(mut cache) = GATEWAY_VERSIONS.write() {
+    *cache = entries;
+  }
+}
 
 pub fn last() -> Option<UpdatesView> {
   LAST.read().ok().and_then(|l| l.clone())
@@ -348,9 +483,14 @@ async fn refresh(state: &AppState, only: Option<&BTreeSet<String>>) {
       return;
     }
   };
-  let ((mut images, mut tags), mut commits) = tokio::join!(
+  let ((mut images, mut tags), mut commits, ()) = tokio::join!(
     images(state, &snap, only),
-    commits(state, &snap, only)
+    commits(state, &snap, only),
+    async {
+      if only.is_none() {
+        refresh_gateways(state, &snap).await;
+      }
+    }
   );
   let Ok(fresh) = snapshot::load(&state.db).await else {
     return;
@@ -776,6 +916,63 @@ async fn commits(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn gateway_version_uses_runtime_capability_and_pins_selected_tag()
+   {
+    use serde_json::json;
+    let state = crate::rules::tests::test_state();
+    let mut snap = Snapshot::default();
+    snap.world.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    snap.world.gateways.insert(
+      "edge".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(
+          json!({"kind":"caddy","server":"s1","image":"caddy:2.10"}),
+        )
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let latest = format!("sha256:{}", "b".repeat(64));
+    let resolved = latest.clone();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      AgentOp::ResolveImages(job) => Ok(json!([{
+        "image": job.images[0], "digest": resolved, "newer_tags": ["2.11"]
+      }])),
+      AgentOp::GatewayRuntime { project, caddy } => {
+        assert_eq!(project, "wharf-gw-edge");
+        assert!(caddy);
+        Ok(json!({
+          "image": "caddy:2.10",
+          "digest": format!("caddy@sha256:{}", "a".repeat(64)),
+          "plugins": ["layer4"]
+        }))
+      }
+      _ => panic!("意外的网关镜像查询"),
+    });
+    let legacy =
+      gateway_version(&state, &snap, "edge", None).await.unwrap();
+    assert!(legacy.running.is_none());
+    assert_eq!(legacy.tags, ["2.11"]);
+    state.hub.enable_mock_gateway_runtime("s1");
+    let selected =
+      gateway_version(&state, &snap, "edge", Some("2.11"))
+        .await
+        .unwrap();
+    assert_eq!(selected.newer, Some(true));
+    assert_eq!(selected.latest, Some(format!("caddy:2.11@{latest}")));
+    assert_eq!(
+      selected.running.unwrap().plugins.unwrap(),
+      ["layer4"]
+    );
+  }
 
   #[tokio::test]
   async fn update_check_rejects_read_only_tokens() {
