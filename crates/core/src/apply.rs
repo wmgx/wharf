@@ -1854,6 +1854,9 @@ fn service_op(step: &Step) -> Option<(&str, &'static str)> {
     Step::AdoptData { job, .. } => Some((&job.service, "收编数据")),
     Step::Restore { service, .. } => Some((service, "恢复")),
     Step::ServiceDown { service, .. } => Some((service, "删除")),
+    Step::PubSvcRevoke { service, .. } => {
+      Some((service, "回收公共服务凭据"))
+    }
     _ => None,
   }
 }
@@ -2500,6 +2503,21 @@ async fn run_step_with_dns(
         (server, service),
         (*purge_data, instance_id.as_deref(), *has_relative_mounts),
         progress,
+        cancel,
+      )
+      .await?;
+    }
+    Step::PubSvcRevoke {
+      binding_id,
+      purge_data,
+      ..
+    } => {
+      crate::public_services::revoke_binding_step(
+        state,
+        &snap,
+        binding_id,
+        *purge_data,
+        &progress,
         cancel,
       )
       .await?;
@@ -4903,6 +4921,7 @@ mod tests {
           name: "blog".into(),
           purge_data: true,
           routes: None,
+          purge_public_data: false,
         }],
         ..Default::default()
       },

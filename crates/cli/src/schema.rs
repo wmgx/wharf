@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
 use wharf_api_types::{
-  ApiError, backup, knowledge, plan, recipe, spec, view,
+  ApiError, backup, knowledge, plan, public_service, recipe, spec,
+  view,
 };
 
 use crate::{client::CliResult, commands::out, print};
@@ -33,6 +34,22 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("recipe", schema_for!(recipe::RecipeView)),
     ("recipe_summary", schema_for!(recipe::RecipeSummary)),
     ("recipe_export", schema_for!(recipe::RecipeExportView)),
+    (
+      "public_service",
+      schema_for!(public_service::PublicServiceView),
+    ),
+    (
+      "public_service_summary",
+      schema_for!(public_service::PublicServiceSummary),
+    ),
+    (
+      "public_service_binding",
+      schema_for!(public_service::PublicServiceBindingView),
+    ),
+    (
+      "public_service_bind_result",
+      schema_for!(public_service::BindPublicServiceResult),
+    ),
     ("file_entry", schema_for!(wharf_api_types::agent::FileEntry)),
     (
       "file_tail",
@@ -401,6 +418,8 @@ fn command_output_schema(
         | "wharf kb decision list"
         | "wharf kb handoff list"
         | "wharf kb hint list"
+        | "wharf pubsvc list"
+        | "wharf pubsvc bindings"
         | "wharf server recommend"
         | "wharf recipe list"
     )
@@ -517,6 +536,10 @@ mod tests {
     assert!(all.contains_key("kb_decision"));
     assert!(all.contains_key("kb_handoff"));
     assert!(all.contains_key("kb_error_hint"));
+    assert!(all.contains_key("public_service"));
+    assert!(all.contains_key("public_service_summary"));
+    assert!(all.contains_key("public_service_binding"));
+    assert!(all.contains_key("public_service_bind_result"));
     let plan_schema = serde_json::to_value(&all["plan"]).unwrap();
     assert!(
       super::paths(&plan_schema)

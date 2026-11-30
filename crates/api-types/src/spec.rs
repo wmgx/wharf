@@ -2136,6 +2136,9 @@ pub enum Change {
     /// 删除服务时，指向该服务的路由去向（不填时若仍有路由引用则报错）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routes: Option<RemoveServiceRoutes>,
+    /// 回收公共服务绑定时同时清空并删除存储桶等持久化数据实体（默认保留）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    purge_public_data: bool,
   },
   /// 检查更新：重新查镜像标签（image 来源）或分支（git 构建来源）现在对应的版本，有新版本时计划里会更新。
   RefreshImages {

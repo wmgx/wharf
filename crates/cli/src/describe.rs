@@ -240,8 +240,15 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       | "kb incident rm" | "kb decision add" | "kb decision edit"
       | "kb decision rm" | "kb handoff add" | "kb handoff edit"
       | "kb handoff rm" | "kb hint add" | "kb hint edit"
-      | "kb hint rm" => {
+      | "kb hint rm" | "pubsvc add" | "pubsvc edit" | "pubsvc rm" => {
         entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
+      }
+      "pubsvc bind" => {
+        entry["perms_by_flag"] = json!({"--dry-run": ["read"]});
+        entry["flag_variants"] = json!({
+          "--dry-run": {"effect": "read", "perms": ["read"], "returns": "public_service_bind_result"},
+          "--apply": {"returns": "plan_run"}
+        });
       }
       "server prune" => {
         entry["flag_variants"] = json!({
@@ -361,6 +368,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "note"
       | "dns set"
       | "recipe edit"
+      | "pubsvc edit"
   )
 }
 
@@ -441,7 +449,9 @@ fn effect(
     "service repair" => {
       return ("direct", &["admin", "apply", "confirm"]);
     }
-    "import" => return ("plan", &["admin", "plan"]),
+    "import" | "pubsvc bind" | "pubsvc unbind" => {
+      return ("plan", &["admin", "plan"]);
+    }
     _ => {}
   }
   if matches!(
@@ -542,6 +552,7 @@ fn effect(
       | "backup diff"
       | "backup extract"
       | "recipe export"
+      | "pubsvc bindings"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -553,6 +564,7 @@ fn effect(
   if command.starts_with("token ")
     || command.starts_with("secret ")
     || command.starts_with("registry ")
+    || command.starts_with("pubsvc ")
     || command.starts_with("sso account ")
     || command.starts_with("core ")
     || command.starts_with("external ")
@@ -715,6 +727,11 @@ fn returns(command: &str) -> Option<&'static str> {
     "dns discover" => "dns_discover",
     "dns add" | "dns set" | "dns rm" | "dns import"
     | "dns migrate-zone" => "plan",
+    "pubsvc list" => "public_service_summary",
+    "pubsvc show" | "pubsvc add" | "pubsvc edit" => "public_service",
+    "pubsvc bindings" => "public_service_binding",
+    "pubsvc bind" => "public_service_bind_result",
+    "pubsvc unbind" => "plan",
     _ => return None,
   })
 }
@@ -732,7 +749,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       let path = command_paths::business_path(&path);
       if matches!(
         path,
-        ["var" | "dns" | "registry", ..]
+        ["var" | "dns" | "registry" | "pubsvc", ..]
           | ["note"]
           | ["kb", "hint", ..]
           | ["core", "status"]
@@ -1124,7 +1141,6 @@ mod tests {
         .any(|c| c["command"] == "wharf kb hint list")
     );
   }
-
   #[test]
   fn recipe_commands_report_metadata_and_respect_scope() {
     use serde_json::json;
@@ -1172,6 +1188,74 @@ mod tests {
       .find(|c| c["command"] == "wharf recipe edit")
       .unwrap();
     assert_eq!(ro_edit["usable_mode"], "read_only");
+  }
+
+  #[test]
+  fn pubsvc_commands_report_metadata_and_respect_scope() {
+    use serde_json::json;
+
+    let all = super::commands(&["pubsvc".into()]);
+    let entries = all["commands"].as_array().unwrap();
+    let find = |name: &str| {
+      entries.iter().find(|e| e["command"] == name).unwrap()
+    };
+    assert_eq!(find("wharf pubsvc list")["effect"], "read");
+    assert_eq!(
+      find("wharf pubsvc list")["returns"],
+      "public_service_summary"
+    );
+    assert_eq!(
+      find("wharf pubsvc show")["returns"],
+      "public_service"
+    );
+    assert_eq!(find("wharf pubsvc add")["effect"], "direct");
+    assert_eq!(find("wharf pubsvc add")["perms"], json!(["admin"]));
+    assert_eq!(
+      find("wharf pubsvc add")["perms_by_flag"]["--dry-run"],
+      json!(["read"])
+    );
+    assert_eq!(find("wharf pubsvc edit")["read_when_no_args"], true);
+    assert_eq!(find("wharf pubsvc bindings")["effect"], "read");
+    assert_eq!(
+      find("wharf pubsvc bindings")["returns"],
+      "public_service_binding"
+    );
+    assert_eq!(find("wharf pubsvc bind")["effect"], "plan");
+    assert_eq!(
+      find("wharf pubsvc bind")["perms"],
+      json!(["admin", "plan"])
+    );
+    assert_eq!(
+      find("wharf pubsvc bind")["returns"],
+      "public_service_bind_result"
+    );
+    assert_eq!(
+      find("wharf pubsvc bind")["perms_by_flag"]["--dry-run"],
+      json!(["read"])
+    );
+    assert_eq!(find("wharf pubsvc unbind")["effect"], "plan");
+    assert_eq!(find("wharf pubsvc unbind")["returns"], "plan");
+
+    let scoped = super::usable(
+      &["pubsvc".into()],
+      &json!({"perms": ["read", "admin", "plan", "apply"], "services": ["app"]}),
+    );
+    assert_eq!(scoped["commands"], json!([]));
+
+    let global_read = super::usable(
+      &["pubsvc".into()],
+      &json!({"perms": ["read"], "services": []}),
+    );
+    let global_cmds = global_read["commands"].as_array().unwrap();
+    assert!(
+      global_cmds
+        .iter()
+        .any(|c| c["command"] == "wharf pubsvc list")
+    );
+    assert!(global_cmds.iter().any(|c| {
+      c["command"] == "wharf pubsvc edit"
+        && c["usable_mode"] == "read_only"
+    }));
   }
 }
 

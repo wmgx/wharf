@@ -341,6 +341,9 @@ pub fn check_plan_scope(
               && addresses.iter().all(|a| routes.contains(a.as_str()))
           })
         }
+        "pubsvc" if item.action == Action::Delete => name
+          .split_once('/')
+          .is_some_and(|(_, svc)| services.contains(svc)),
         _ => false,
       };
       !allowed
@@ -966,7 +969,6 @@ fn scoped_token_cannot_mount_out_of_scope_service_volume() {
     ErrorCode::Forbidden
   );
 }
-
 #[test]
 fn scoped_token_cannot_access_recipes() {
   let scope = BTreeSet::from(["app".into()]);
@@ -984,4 +986,54 @@ fn scoped_token_cannot_access_recipes() {
       "{method} {path} 应对受限令牌拒绝"
     );
   }
+}
+
+#[test]
+fn scoped_token_cannot_access_pubsvc_and_allows_own_service_revoke() {
+  let scope = BTreeSet::from(["app".into()]);
+  for (method, path) in [
+    (Method::GET, "/api/public-services"),
+    (Method::GET, "/api/public-services/mail"),
+    (Method::GET, "/api/public-services/bindings"),
+    (Method::POST, "/api/public-services"),
+    (Method::PUT, "/api/public-services/mail"),
+    (Method::DELETE, "/api/public-services/mail"),
+    (Method::POST, "/api/public-services/mail/bind"),
+    (Method::POST, "/api/public-services/mail/unbind"),
+  ] {
+    assert!(
+      !check_service_scope(&scope, &method, path),
+      "{method} {path} 应对受限令牌拒绝"
+    );
+  }
+  let own_plan: Plan = serde_json::from_value(serde_json::json!({
+    "plan_id": "p1", "status": "pending",
+    "created_at": "2026-01-01T00:00:00Z",
+    "expires_at": "2026-01-01T00:01:00Z",
+    "base_versions": {}, "suggest": [],
+    "items": [{
+      "id": 1, "address": "pubsvc/mail/app",
+      "layer": "config", "action": "delete", "reason": "回收"
+    }]
+  }))
+  .unwrap();
+  assert!(
+    check_plan_scope(&scope, &own_plan, &Default::default()).is_ok()
+  );
+
+  let other_plan: Plan = serde_json::from_value(serde_json::json!({
+    "plan_id": "p2", "status": "pending",
+    "created_at": "2026-01-01T00:00:00Z",
+    "expires_at": "2026-01-01T00:01:00Z",
+    "base_versions": {}, "suggest": [],
+    "items": [{
+      "id": 1, "address": "pubsvc/mail/other",
+      "layer": "config", "action": "delete", "reason": "回收"
+    }]
+  }))
+  .unwrap();
+  assert!(
+    check_plan_scope(&scope, &other_plan, &Default::default())
+      .is_err()
+  );
 }

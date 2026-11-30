@@ -141,10 +141,10 @@ fn service(s: &TreeServiceNode) {
   println!("└── 服务：{}{server} {ports}{state}", s.name);
   if !s.dependency_details.is_empty() {
     for dep in &s.dependency_details {
-      let kind = if dep.kind == "shared_volume" {
-        "共享卷"
-      } else {
-        "服务引用"
+      let kind = match dep.kind.as_str() {
+        "shared_volume" => "共享卷",
+        "public_service" => "公共服务",
+        _ => "服务引用",
       };
       let server = dep
         .server

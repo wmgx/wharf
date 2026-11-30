@@ -119,6 +119,18 @@ pub(super) fn build_tree(
           .ok()?;
       Some((owner, "shared_volume"))
     }));
+    deps.extend(
+      snap
+        .public_service_bindings
+        .iter()
+        .filter(|b| b.service == name)
+        .filter_map(|b| {
+          let ps = snap.public_services.get(&b.provider)?;
+          let provider_svc = ps.service_name()?;
+          (provider_svc != name)
+            .then_some((provider_svc, "public_service"))
+        }),
+    );
     let dependency_details = deps
       .into_iter()
       .filter(|(n, _)| visible(scope, n))

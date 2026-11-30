@@ -124,6 +124,7 @@ mod planner;
 mod probe;
 mod project_files;
 mod prune;
+mod public_services;
 mod quality;
 mod rdap;
 mod recipes;

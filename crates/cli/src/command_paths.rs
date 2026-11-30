@@ -209,7 +209,7 @@ mod tests {
         .get_subcommands()
         .filter(|sub| !sub.is_hide_set())
         .count(),
-      25
+      26
     );
     let legacy = Cli::command();
     for &(old, parent) in MOVES {
