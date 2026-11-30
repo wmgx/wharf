@@ -354,7 +354,13 @@ pub async fn post(
   let mut used_recovery = false;
   let verified = if totp_enabled {
     let code = form.code.clone();
-    match s.db.call(move |c| crate::totp::verify(c, &code)).await? {
+    match s
+      .db
+      .call_credentials(move |c, cred_key| {
+        crate::totp::verify(c, cred_key, &code)
+      })
+      .await?
+    {
       Some(recovery) => {
         used_recovery = recovery;
         true

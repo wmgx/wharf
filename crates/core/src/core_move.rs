@@ -762,12 +762,12 @@ pub async fn freeze(
   let lock = s.locks.acquire(LockSpec::Global, "控制面搬迁")?;
   let state = s.clone();
   s.db
-    .call(move |c| {
+    .call_credentials(move |c, cred_key| {
       // 即使 CLI 断线，状态查询也要等围栏事务结束才能确认结果。
       let _guards = (operation, writes);
       let tx = c.transaction().map_err(db::sql_err)?;
       if needs_gate {
-        crate::gate::revocations::ensure_config_key(&tx)?;
+        crate::gate::revocations::ensure_config_key(&tx, cred_key)?;
       }
       db::set_setting(&tx, FENCE, Some(&move_id))?;
       let deadline =

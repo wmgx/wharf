@@ -165,13 +165,40 @@ pub(crate) fn takeover_rd<'a>(
 }
 
 pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
+  validate_with_ports(host, sso, &[None])
+}
+
+pub(crate) fn validate_route(
+  world: &crate::world::World,
+  host: &str,
+  route: &wharf_api_types::spec::RouteSpec,
+  sso: &SsoSpec,
+) -> Result<(), ApiError> {
+  // 默认 443（含外部反代/端口映射）始终允许，同时放行路由网关显式配置的非 443 端口。
+  let mut ports = vec![None];
+  for name in world.route_gateways(route) {
+    if let Some(gw) = world.gateways.get(name) {
+      let port = gw.spec.https_port.filter(|&p| p != 443);
+      if !ports.contains(&port) {
+        ports.push(port);
+      }
+    }
+  }
+  validate_with_ports(host, sso, &ports)
+}
+
+fn validate_with_ports(
+  host: &str,
+  sso: &SsoSpec,
+  oidc_ports: &[Option<u16>],
+) -> Result<(), ApiError> {
   let fail = |s: &str| ApiError::invalid(format!("域名 {host}：{s}"));
   if (sso.mode == SsoMode::Login) != sso.login.is_some() {
     return Err(fail(
       "只有 login 方式才能写代登录配置，login 方式必须有配置",
     ));
   }
-  crate::oidc::validate(host, sso)?;
+  crate::oidc::validate_with_ports(host, sso, oidc_ports)?;
   if sso.public
     && (!matches!(sso.mode, SsoMode::Login | SsoMode::Oidc)
       || sso.trust_internal
@@ -344,20 +371,79 @@ pub fn validate(host: &str, sso: &SsoSpec) -> Result<(), ApiError> {
   Ok(())
 }
 
-// 名字 -> (值, 原始 Set-Cookie)。不解释应用自己的 cookie 属性。
+fn parse_cookie_expires(raw: &str) -> Option<i64> {
+  let trimmed = raw.trim();
+  if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+    return Some(dt.timestamp());
+  }
+  for fmt in [
+    "%a, %d %b %Y %H:%M:%S GMT",
+    "%a, %d-%b-%Y %H:%M:%S GMT",
+    "%A, %d-%b-%y %H:%M:%S GMT",
+    "%a %b %e %H:%M:%S %Y",
+  ] {
+    if let Ok(dt) =
+      chrono::NaiveDateTime::parse_from_str(trimmed, fmt)
+    {
+      return Some(dt.and_utc().timestamp());
+    }
+  }
+  None
+}
+
+// 名字 -> (值, 原始 Set-Cookie)。处理过期删除、首尾引号与空名。
 fn jar_update(jar: &mut CookieJar, headers: &[(String, String)]) {
+  jar_update_at(jar, headers, crate::db::now_ms() / 1000);
+}
+
+fn jar_update_at(
+  jar: &mut CookieJar,
+  headers: &[(String, String)],
+  now_secs: i64,
+) {
   for (_, raw) in headers
     .iter()
     .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
   {
-    if let Some((name, value)) =
-      raw.split(';').next().unwrap_or("").split_once('=')
-    {
-      jar.insert(
-        name.trim().into(),
-        (value.trim().into(), raw.clone()),
-      );
+    let mut parts = raw.split(';');
+    let Some((raw_name, raw_val)) =
+      parts.next().and_then(|pair| pair.split_once('='))
+    else {
+      continue;
+    };
+    let name = raw_name.trim();
+    if name.is_empty() {
+      continue;
     }
+    let mut max_age: Option<i64> = None;
+    let mut expires: Option<i64> = None;
+    for attr in parts {
+      if let Some((k, v)) = attr.split_once('=') {
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("max-age") {
+          if let Ok(secs) = v.parse::<i64>() {
+            max_age = Some(secs);
+          }
+        } else if k.eq_ignore_ascii_case("expires") {
+          expires = parse_cookie_expires(v);
+        }
+      }
+    }
+    let expired = match max_age {
+      Some(secs) => secs <= 0,
+      None => expires.is_some_and(|ts| ts <= now_secs),
+    };
+    if expired {
+      jar.remove(name);
+      continue;
+    }
+    let trimmed = raw_val.trim();
+    let val = trimmed
+      .strip_prefix('"')
+      .and_then(|s| s.strip_suffix('"'))
+      .unwrap_or(trimmed);
+    jar.insert(name.into(), (val.into(), raw.clone()));
   }
 }
 fn extract(
@@ -516,7 +602,7 @@ pub fn cookie_header(
     return Err(ApiError::invalid("应用 cookie 格式不对"));
   }
   Ok(format!(
-    "{name}={value}; Path=/; Secure{}",
+    "{name}={value}; Path=/; Secure{}; SameSite=Lax",
     if http_only { "; HttpOnly" } else { "" }
   ))
 }
@@ -888,11 +974,10 @@ async fn execute(
           .for_each(|command| *command = mask(command, &hidden));
         e
       })?;
-    if wait_for_deps {
-      deadline = tokio::time::Instant::now()
-        + TOTAL_TIMEOUT
-          .saturating_sub(Duration::from_millis(result.duration_ms));
-    }
+    deadline = post_script_deadline(
+      tokio::time::Instant::now(),
+      Duration::from_millis(result.duration_ms),
+    );
     let json = result
       .result
       .as_deref()
@@ -1137,6 +1222,11 @@ pub async fn record(
   ok: bool,
   error: Option<String>,
 ) -> Result<(), ApiError> {
+  let Some(_write) =
+    state.core_move.background_write("记录代登录状态")
+  else {
+    return Ok(());
+  };
   let host_owned = host.to_string();
   let result = wharf_api_types::view::SsoLoginState {
     at: crate::db::now_ms(),
@@ -1164,6 +1254,18 @@ pub async fn record(
   )
   .await;
   Ok(())
+}
+
+const MIN_POST_SCRIPT_WINDOW: Duration = Duration::from_secs(20);
+
+fn post_script_deadline(
+  now: tokio::time::Instant,
+  script_elapsed: Duration,
+) -> tokio::time::Instant {
+  let remaining = TOTAL_TIMEOUT
+    .saturating_sub(script_elapsed)
+    .max(MIN_POST_SCRIPT_WINDOW);
+  now + remaining
 }
 pub fn issues(
   snap: &snapshot::Snapshot,
@@ -1569,7 +1671,7 @@ mod tests {
     .unwrap();
     assert_eq!(
       cookies["session"].1,
-      "session=abc; Path=/; Secure; HttpOnly"
+      "session=abc; Path=/; Secure; HttpOnly; SameSite=Lax"
     );
     assert_eq!(
       storage,
@@ -1672,5 +1774,51 @@ mod tests {
     );
     assert!(!s.contains("secret-value"));
     assert!(!s.contains("abc"));
+  }
+
+  #[test]
+  fn post_script_deadline_preserves_check_window() {
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+      post_script_deadline(now, Duration::from_secs(5)),
+      now + Duration::from_secs(55)
+    );
+    assert_eq!(
+      post_script_deadline(now, Duration::from_secs(75)),
+      now + MIN_POST_SCRIPT_WINDOW
+    );
+  }
+
+  #[test]
+  fn jar_update_handles_expiry_quotes_and_cookie_header_samesite() {
+    let mut jar = BTreeMap::new();
+    let now = 1_700_000_000;
+    jar_update_at(
+      &mut jar,
+      &[
+        ("Set-Cookie".into(), "sid=\"quoted-1\"; Path=/".into()),
+        ("Set-Cookie".into(), "temp=keep; Max-Age=60".into()),
+        ("Set-Cookie".into(), "=ignored".into()),
+      ],
+      now,
+    );
+    assert_eq!(jar["sid"].0, "quoted-1");
+    assert_eq!(jar["temp"].0, "keep");
+    assert!(!jar.contains_key(""));
+    jar_update_at(
+      &mut jar,
+      &[
+        ("Set-Cookie".into(), "sid=gone; Max-Age=0".into()),
+        (
+          "Set-Cookie".into(),
+          "temp=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT".into(),
+        ),
+      ],
+      now,
+    );
+    assert!(!jar.contains_key("sid"));
+    assert!(!jar.contains_key("temp"));
+    let header = cookie_header("app_sid", "v1", true).unwrap();
+    assert!(header.contains("SameSite=Lax"), "{header}");
   }
 }

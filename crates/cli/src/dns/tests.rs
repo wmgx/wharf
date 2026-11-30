@@ -126,7 +126,7 @@ fn import_builds_route_or_dns_and_rejects_external_to_route() {
   .unwrap();
   assert!(matches!(
     route_change,
-    Change::UpsertRoute { spec }
+    Change::UpsertRoute { spec, .. }
       if spec.hostname == "legacy.example.test"
         && spec.gateway.as_deref() == Some("edge")
         && spec.dns_ttl == Some(120)

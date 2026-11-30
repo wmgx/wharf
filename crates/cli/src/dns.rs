@@ -352,7 +352,10 @@ fn build_import_change(
       expires_at: None,
       ..Default::default()
     };
-    return Ok(Change::UpsertRoute { spec });
+    return Ok(Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    });
   }
   let content = if follow_server {
     let Some(srv) = &item.matched_server else {

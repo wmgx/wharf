@@ -37,34 +37,45 @@ fn callback_mac(seed: &[u8]) -> Hmac<Sha256> {
   mac
 }
 
-fn callback_seed(c: &Connection) -> Result<[u8; 32], ApiError> {
+fn callback_seed(
+  c: &Connection,
+  key: &db::CredentialsKey,
+) -> Result<[u8; 32], ApiError> {
   if db::setting(c, SEED)?.is_some() {
-    super::seed(c, SEED)
+    super::seed(c, key, SEED)
   } else {
-    super::seed(c, super::RT_SEED)
+    super::seed(c, key, super::RT_SEED)
   }
 }
 
 pub(crate) fn rotate_refresh_seed(
   c: &Connection,
+  key: &db::CredentialsKey,
 ) -> Result<(), ApiError> {
   if db::setting(c, SEED)?.is_none() {
-    db::set_setting(c, SEED, Some(&hex::encode(callback_seed(c)?)))?;
+    key.set_setting(
+      c,
+      SEED,
+      Some(&hex::encode(callback_seed(c, key)?)),
+    )?;
   }
-  super::rotate_seed(c, super::RT_SEED)
+  super::rotate_seed(c, key, super::RT_SEED)
 }
 
 pub(crate) fn ensure_config_key(
   c: &Connection,
+  key: &db::CredentialsKey,
 ) -> Result<(), ApiError> {
-  callback_seed(c).map(|_| ())
+  callback_seed(c, key).map(|_| ())
 }
 
 pub(crate) async fn config_key(db: &Db) -> Result<String, ApiError> {
   Ok(hex::encode(
-    callback_mac(&db.call(|c| callback_seed(c)).await?)
-      .finalize()
-      .into_bytes(),
+    callback_mac(
+      &db.call_credentials(|c, key| callback_seed(c, key)).await?,
+    )
+    .finalize()
+    .into_bytes(),
   ))
 }
 
@@ -136,6 +147,7 @@ pub(crate) fn sessions_removed(
 ) -> Result<(), ApiError> {
   if removed > 0 {
     record_all(c)?;
+    crate::oidc::ops::record_all_revocation(c, now_ms() / 1000)?;
   }
   Ok(())
 }
@@ -149,6 +161,7 @@ pub(crate) fn reset_admin(
   if let Some(user) = admin_name(&tx)? {
     record(&tx, user)?;
   }
+  crate::oidc::ops::record_all_revocation(&tx, now_ms() / 1000)?;
   crate::login::set_admin(&tx, name, hash)?;
   tx.commit().map_err(sql_err)
 }
@@ -188,14 +201,14 @@ pub(crate) async fn list(
   let can_initialize = activity.is_some();
   let seed = s
     .db
-    .call(move |c| {
+    .call_credentials(move |c, cred_key| {
       if !can_initialize
         && db::setting(c, SEED)?.is_none()
         && db::setting(c, super::RT_SEED)?.is_none()
       {
         return Err(unauthorized());
       }
-      callback_seed(c)
+      callback_seed(c, cred_key)
     })
     .await?;
   drop(activity);

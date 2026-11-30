@@ -479,7 +479,10 @@ fn route_rules_validation_and_injection_guards() {
   let try_route = |spec_json: serde_json::Value| {
     let mut w = base.clone();
     let spec: RouteSpec = serde_json::from_value(spec_json).unwrap();
-    w.apply_changes(&[Change::UpsertRoute { spec }])?;
+    w.apply_changes(&[Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }])?;
     w.validate()
   };
 

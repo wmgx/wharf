@@ -39,7 +39,9 @@ async fn ensure_gate_cache(s: &AppState) -> Result<(), ApiError> {
   let now = now_ms();
   if crate::gate::cached_key_slot(now).is_none() {
     s.db
-      .call(move |c| crate::gate::sync_key_cache_from_conn(c, now))
+      .call_credentials(move |c, key| {
+        crate::gate::sync_key_cache_from_conn(c, key, now)
+      })
       .await?;
   }
   Ok(())
@@ -187,7 +189,7 @@ pub async fn rotate(
 
   let (rotated, finalized, revoked) = s
     .db
-    .call(move |c| {
+    .call_credentials(move |c, key| {
       let tx = c.transaction().map_err(sql_err)?;
       let mut rotated = Vec::new();
       let mut finalized = Vec::new();
@@ -195,7 +197,11 @@ pub async fn rotate(
 
       if want_gate {
         if finalize {
-          db::set_setting(&tx, crate::gate::PREV_KEY_SETTING, None)?;
+          key.set_setting(
+            &tx,
+            crate::gate::PREV_KEY_SETTING,
+            None,
+          )?;
           db::set_setting(
             &tx,
             crate::gate::PREV_EXPIRES_SETTING,
@@ -203,10 +209,14 @@ pub async fn rotate(
           )?;
           finalized.push("gate".to_string());
         } else if let Some(seed) = new_gate_seed {
-          let old = db::setting(&tx, "gate.key")?;
-          db::set_setting(&tx, "gate.key", Some(&hex::encode(seed)))?;
+          let old = key.setting(&tx, "gate.key")?;
+          key.set_setting(
+            &tx,
+            "gate.key",
+            Some(&hex::encode(seed)),
+          )?;
           if let (Some(old_hex), Some(exp)) = (old, grace_exp) {
-            db::set_setting(
+            key.set_setting(
               &tx,
               crate::gate::PREV_KEY_SETTING,
               Some(&old_hex),
@@ -217,7 +227,7 @@ pub async fn rotate(
               Some(&exp.to_string()),
             )?;
           } else {
-            db::set_setting(
+            key.set_setting(
               &tx,
               crate::gate::PREV_KEY_SETTING,
               None,
@@ -235,7 +245,7 @@ pub async fn rotate(
           )?;
           if immediate {
             crate::gate::revocations::record_all(&tx)?;
-            crate::gate::revocations::rotate_refresh_seed(&tx)?;
+            crate::gate::revocations::rotate_refresh_seed(&tx, key)?;
             revoked = true;
           }
           rotated.push("gate".to_string());
@@ -244,7 +254,11 @@ pub async fn rotate(
 
       if want_oidc {
         if finalize {
-          db::set_setting(&tx, crate::oidc::PREV_RSA_SETTING, None)?;
+          key.set_setting(
+            &tx,
+            crate::oidc::PREV_RSA_SETTING,
+            None,
+          )?;
           db::set_setting(
             &tx,
             crate::oidc::PREV_EXPIRES_SETTING,
@@ -252,14 +266,14 @@ pub async fn rotate(
           )?;
           finalized.push("oidc".to_string());
         } else if let Some(der) = new_oidc_der {
-          let old = db::setting(&tx, crate::oidc::RSA_SETTING)?;
-          db::set_setting(
+          let old = key.setting(&tx, crate::oidc::RSA_SETTING)?;
+          key.set_setting(
             &tx,
             crate::oidc::RSA_SETTING,
             Some(&hex::encode(&der)),
           )?;
           if let (Some(old_hex), Some(exp)) = (old, grace_exp) {
-            db::set_setting(
+            key.set_setting(
               &tx,
               crate::oidc::PREV_RSA_SETTING,
               Some(&old_hex),
@@ -270,7 +284,7 @@ pub async fn rotate(
               Some(&exp.to_string()),
             )?;
           } else {
-            db::set_setting(
+            key.set_setting(
               &tx,
               crate::oidc::PREV_RSA_SETTING,
               None,
@@ -287,7 +301,7 @@ pub async fn rotate(
             Some(&now.to_string()),
           )?;
           if immediate {
-            crate::oidc::rotate_refresh_seed(&tx)?;
+            crate::oidc::rotate_refresh_seed(&tx, key)?;
             crate::oidc::revoke_all_tokens(&tx, now)?;
             revoked = true;
           }
@@ -297,13 +311,13 @@ pub async fn rotate(
 
       tx.commit().map_err(sql_err)?;
       if want_gate {
-        crate::gate::sync_key_cache_from_conn(c, now)?;
+        crate::gate::sync_key_cache_from_conn(c, key, now)?;
         if immediate && !finalize {
           crate::gate::clear_tickets();
         }
       }
       if want_oidc {
-        crate::oidc::sync_ring_from_conn(c, now)?;
+        crate::oidc::sync_ring_from_conn(c, key, now)?;
         if immediate && !finalize {
           crate::oidc::clear_codes();
         }
@@ -353,13 +367,13 @@ pub async fn rotate(
 pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
   let now = now_ms();
   s.db
-    .call(move |c| {
+    .call_credentials(move |c, key| {
       let mut gate_cleaned = false;
       if db::setting(c, crate::gate::PREV_EXPIRES_SETTING)?
         .and_then(|v| v.parse::<i64>().ok())
         .is_some_and(|exp| exp <= now)
       {
-        db::set_setting(c, crate::gate::PREV_KEY_SETTING, None)?;
+        key.set_setting(c, crate::gate::PREV_KEY_SETTING, None)?;
         db::set_setting(c, crate::gate::PREV_EXPIRES_SETTING, None)?;
         gate_cleaned = true;
       }
@@ -368,15 +382,15 @@ pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
         .and_then(|v| v.parse::<i64>().ok())
         .is_some_and(|exp| exp <= now)
       {
-        db::set_setting(c, crate::oidc::PREV_RSA_SETTING, None)?;
+        key.set_setting(c, crate::oidc::PREV_RSA_SETTING, None)?;
         db::set_setting(c, crate::oidc::PREV_EXPIRES_SETTING, None)?;
         oidc_cleaned = true;
       }
       if gate_cleaned {
-        crate::gate::sync_key_cache_from_conn(c, now)?;
+        crate::gate::sync_key_cache_from_conn(c, key, now)?;
       }
       if oidc_cleaned {
-        crate::oidc::sync_ring_from_conn(c, now)?;
+        crate::oidc::sync_ring_from_conn(c, key, now)?;
       }
       Ok(())
     })
@@ -385,8 +399,11 @@ pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
 
 /// 供单元测试验证门禁私钥公钥编码。
 #[cfg(test)]
-fn gate_public_from_db(c: &rusqlite::Connection) -> String {
-  let seed = crate::gate::seed(c, "gate.key").unwrap();
+fn gate_public_from_db(
+  c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
+) -> String {
+  let seed = crate::gate::seed(c, key, "gate.key").unwrap();
   crate::gate::public_b64(&ed25519_dalek::SigningKey::from_bytes(
     &seed,
   ))
@@ -414,10 +431,10 @@ mod tests {
     // 确保 gate/oidc 均初始化自当前测试库。
     state
       .db
-      .call(|c| {
+      .call_credentials(|c, key| {
         let now = now_ms();
-        crate::gate::sync_key_cache_from_conn(c, now)?;
-        crate::oidc::sync_ring_from_conn(c, now)?;
+        crate::gate::sync_key_cache_from_conn(c, key, now)?;
+        crate::oidc::sync_ring_from_conn(c, key, now)?;
         Ok(())
       })
       .await
@@ -469,8 +486,12 @@ mod tests {
       "JWT",
     )
     .unwrap();
-    assert!(crate::oidc::verify(&old_jwt, issuer, now_s).is_some());
-    assert!(crate::oidc::verify(&new_jwt, issuer, now_s).is_some());
+    assert!(
+      crate::oidc::verify(&old_jwt, issuer, now_s, "JWT").is_some()
+    );
+    assert!(
+      crate::oidc::verify(&new_jwt, issuer, now_s, "JWT").is_some()
+    );
     let jwks_grace = crate::oidc::jwks().await.unwrap();
     let grace_json: serde_json::Value = serde_json::from_slice(
       &axum::body::to_bytes(jwks_grace.into_body(), 16 * 1024)
@@ -497,12 +518,19 @@ mod tests {
     .unwrap();
     assert_eq!(fin_oidc.finalized, ["oidc"]);
     assert!(!fin_oidc.status.oidc.in_grace);
-    assert!(crate::oidc::verify(&old_jwt, issuer, now_s).is_none());
-    assert!(crate::oidc::verify(&new_jwt, issuer, now_s).is_some());
+    assert!(
+      crate::oidc::verify(&old_jwt, issuer, now_s, "JWT").is_none()
+    );
+    assert!(
+      crate::oidc::verify(&new_jwt, issuer, now_s, "JWT").is_some()
+    );
 
     // 4) Gate 双槽轮换：宽限期内 Caddyfile 输出 prev_public_key，无旧槽时零漂移。
-    let old_gate_pub =
-      state.db.call(|c| Ok(gate_public_from_db(c))).await.unwrap();
+    let old_gate_pub = state
+      .db
+      .call_credentials(|c, key| Ok(gate_public_from_db(c, key)))
+      .await
+      .unwrap();
     let gw_spec: GatewaySpec = serde_json::from_value(json!({
       "kind": "caddy",
       "server": "s1",
@@ -552,8 +580,11 @@ mod tests {
     .await
     .unwrap();
     assert!(rot_gate.status.gate.in_grace);
-    let new_gate_pub =
-      state.db.call(|c| Ok(gate_public_from_db(c))).await.unwrap();
+    let new_gate_pub = state
+      .db
+      .call_credentials(|c, key| Ok(gate_public_from_db(c, key)))
+      .await
+      .unwrap();
     assert_ne!(new_gate_pub, old_gate_pub);
     let with_prev = caddyfile_with_fill(
       "gw",

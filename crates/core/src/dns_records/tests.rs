@@ -182,6 +182,7 @@ fn manual_dns_validation_rejects_tunnel_backup_ttl_and_internal_auto()
     trial
       .apply_changes(&[Change::UpsertRoute {
         spec: route_spec(bad),
+        basic_auth: None,
       }])
       .unwrap();
     let err = trial.validate().unwrap_err();
@@ -197,6 +198,7 @@ fn manual_dns_validation_rejects_tunnel_backup_ttl_and_internal_auto()
       "internal": true,
       "dns": "manual"
     })),
+    basic_auth: None,
   }])
   .unwrap();
   ok.validate().unwrap();
@@ -275,6 +277,7 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
         "service": "app",
         "dns": "manual"
       })),
+      basic_auth: None,
     }],
     ..Default::default()
   };
@@ -304,6 +307,7 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
         "hostname": "ext.example.test",
         "service": "app"
       })),
+      basic_auth: None,
     }])
     .unwrap();
   w_manual
@@ -313,6 +317,7 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
         "service": "app",
         "dns": "manual"
       })),
+      basic_auth: None,
     }])
     .unwrap();
   let net_auto = snap.net(&w_auto);
@@ -390,6 +395,7 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
           "service": "app",
           "dns": "manual"
         })),
+        basic_auth: None,
       }],
       ..Default::default()
     },

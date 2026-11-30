@@ -503,12 +503,12 @@ fn migrate_zone_blocks_unsafe_routes_and_plans_clean_redirect() {
   .unwrap();
   assert!(changes.iter().any(|c| matches!(
     c,
-    Change::UpsertRoute { spec }
+    Change::UpsertRoute { spec, .. }
       if spec.hostname == "app.new.test" && spec.service == "app"
   )));
   assert!(changes.iter().any(|c| matches!(
     c,
-    Change::UpsertRoute { spec }
+    Change::UpsertRoute { spec, .. }
       if spec.hostname == "app.old.test"
         && spec.redirect.as_deref() == Some("https://app.new.test")
   )));
@@ -661,6 +661,7 @@ async fn scoped_token_isolation_for_dns_api_plan_and_export() {
         "service": "app",
         "dns": "manual"
       })),
+      basic_auth: None,
     }],
     ..Default::default()
   };

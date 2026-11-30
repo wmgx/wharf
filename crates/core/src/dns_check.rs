@@ -56,6 +56,7 @@ const RESOLVERS: &[Resolver] = &[
 ];
 const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_LIMIT: Duration = Duration::from_secs(600);
+const WATCH_MAX_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const CF_IPS: &str = "https://api.cloudflare.com/client/v4/ips";
 
 #[derive(Default)]
@@ -97,6 +98,13 @@ struct IpRangeLists {
 static CF_RANGES: tokio::sync::Mutex<Option<(Instant, Vec<IpNet>)>> =
   tokio::sync::Mutex::const_new(None);
 
+fn builtin_cf_ranges() -> Vec<IpNet> {
+  crate::cloudflare_ips::cached_cidrs()
+    .into_iter()
+    .filter_map(|cidr| cidr.parse::<IpNet>().ok())
+    .collect()
+}
+
 pub(crate) async fn cf_ranges() -> Option<Vec<IpNet>> {
   let mut cache = CF_RANGES.lock().await;
   if let Some((at, ranges)) = cache.as_ref()
@@ -104,35 +112,44 @@ pub(crate) async fn cf_ranges() -> Option<Vec<IpNet>> {
   {
     return Some(ranges.clone());
   }
-  let http = Http::new(Duration::from_secs(10)).ok()?;
-  let fresh = async {
-    let res = http
-      .send(|c| c.get(CF_IPS))
-      .await
-      .ok()?
-      .error_for_status()
-      .ok()?;
-    let ranges: IpRanges = res.json().await.ok()?;
-    if ranges.result.ipv4_cidrs.is_empty()
-      || ranges.result.ipv6_cidrs.is_empty()
-    {
-      return None;
+  let fresh = if let Ok(http) = Http::new(Duration::from_secs(10)) {
+    async {
+      let res = http
+        .send(|c| c.get(CF_IPS))
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+      let ranges: IpRanges = res.json().await.ok()?;
+      if ranges.result.ipv4_cidrs.is_empty()
+        || ranges.result.ipv6_cidrs.is_empty()
+      {
+        return None;
+      }
+      Some(
+        ranges
+          .result
+          .ipv4_cidrs
+          .into_iter()
+          .chain(ranges.result.ipv6_cidrs)
+          .collect::<Vec<_>>(),
+      )
     }
-    Some(
-      ranges
-        .result
-        .ipv4_cidrs
-        .into_iter()
-        .chain(ranges.result.ipv6_cidrs)
-        .collect::<Vec<_>>(),
-    )
-  }
-  .await;
+    .await
+  } else {
+    None
+  };
   if let Some(ranges) = fresh {
     *cache = Some((Instant::now(), ranges.clone()));
     Some(ranges)
   } else {
-    cache.as_ref().map(|(_, ranges)| ranges.clone())
+    cache
+      .as_ref()
+      .map(|(_, ranges)| ranges.clone())
+      .or_else(|| {
+        let fallback = builtin_cf_ranges();
+        (!fallback.is_empty()).then_some(fallback)
+      })
   }
 }
 
@@ -608,23 +625,52 @@ fn update(host: &str, started: Option<Instant>, result: &DnsCheck) {
   }
 }
 
+fn is_permanent_expectation_error(err: &ApiError) -> bool {
+  matches!(
+    err.code,
+    wharf_api_types::ErrorCode::InvalidInput
+      | wharf_api_types::ErrorCode::NotFound
+  ) && !err.message.contains("查不到")
+}
+
+fn remove_watch(host: &str, started: Instant) {
+  let mut watches = watches();
+  if watches.get(host).is_some_and(|w| w.started == started) {
+    watches.remove(host);
+  }
+}
+
 async fn watch(state: &AppState, host: &str, started: Instant) {
   let mut tick = tokio::time::interval(Duration::from_secs(30));
   tick
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
   loop {
     tick.tick().await;
-    if let Ok(snap) = snapshot::load(&state.db).await
-      && let Ok(want) = expectation(&snap, host).await
-    {
-      let result = check(&snap, host, want).await;
-      update(host, Some(started), &result);
-      if result.effective {
-        break;
+    if started.elapsed() >= WATCH_MAX_LIFETIME {
+      remove_watch(host, started);
+      break;
+    }
+    if state.core_move.frozen() {
+      continue;
+    }
+    if let Ok(snap) = snapshot::load(&state.db).await {
+      match expectation(&snap, host).await {
+        Ok(want) => {
+          let result = check(&snap, host, want).await;
+          update(host, Some(started), &result);
+          if result.effective {
+            break;
+          }
+        }
+        Err(err) if is_permanent_expectation_error(&err) => {
+          remove_watch(host, started);
+          break;
+        }
+        Err(_) => {}
       }
     }
     if started.elapsed() >= WATCH_LIMIT {
-      // 十分钟后降低频率，仍自动检查已记入「需要注意」的域名。
+      // 十分钟后降低频率，仍自动检查已记入「需要注意」的域名；超过 24 小时自动停止。
       tokio::time::sleep(Duration::from_secs(270)).await;
     }
   }
@@ -717,5 +763,19 @@ mod tests {
       Some(&["104.16.0.0/13".parse().unwrap()]),
     );
     assert_eq!(proxied, DnsVerdict::Matches);
+  }
+
+  #[test]
+  fn cf_ranges_fallback_and_permanent_expectation_stops_watch() {
+    let fallback = builtin_cf_ranges();
+    assert!(!fallback.is_empty());
+    let cf_ip: IpAddr = "104.16.0.1".parse().unwrap();
+    assert!(fallback.iter().any(|net| net.contains(&cf_ip)));
+    assert!(is_permanent_expectation_error(&ApiError::invalid(
+      "路由没有可用的网关"
+    )));
+    assert!(!is_permanent_expectation_error(&ApiError::invalid(
+      "Pages 期望记录查不到"
+    )));
   }
 }

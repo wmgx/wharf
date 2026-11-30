@@ -6498,7 +6498,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         spec.port = None;
       }
       protection.set(&mut spec);
-      changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
+      changes(
+        c,
+        vec![Change::UpsertRoute {
+          spec,
+          basic_auth: None,
+        }],
+        apply,
+        j,
+      )
+      .await
     }
     RouteCmd::Sso {
       name,
@@ -6553,7 +6562,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
           return changes(
             c,
-            vec![Change::UpsertRoute { spec }],
+            vec![Change::UpsertRoute {
+              spec,
+              basic_auth: None,
+            }],
             apply,
             j,
           )
@@ -6727,7 +6739,10 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         spec.sso = None;
         return changes(
           c,
-          vec![Change::UpsertRoute { spec }],
+          vec![Change::UpsertRoute {
+            spec,
+            basic_auth: None,
+          }],
           apply,
           j,
         )
@@ -6833,7 +6848,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         )?;
         crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
       }
-      changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
+      changes(
+        c,
+        vec![Change::UpsertRoute {
+          spec,
+          basic_auth: None,
+        }],
+        apply,
+        j,
+      )
+      .await
     }
     RouteCmd::Guard(args) => route_rules::run_guard(c, args, j).await,
     RouteCmd::Headers(args) => {
@@ -6974,7 +6998,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           (!text.trim().is_empty()).then_some(text)
         }
       };
-      changes(c, vec![Change::UpsertRoute { spec }], apply, j).await
+      changes(
+        c,
+        vec![Change::UpsertRoute {
+          spec,
+          basic_auth: None,
+        }],
+        apply,
+        j,
+      )
+      .await
     }
     RouteCmd::Rm { hostname, apply } => {
       let hostname = wharf_api_types::normalize_host(&hostname);

@@ -255,7 +255,10 @@ pub async fn run(
       }
       return changes(
         c,
-        vec![Change::UpsertRoute { spec }],
+        vec![Change::UpsertRoute {
+          spec,
+          basic_auth: None,
+        }],
         apply,
         j,
       )
@@ -415,8 +418,16 @@ pub async fn run(
     auth: create.auth,
     ..Default::default()
   };
-  changes(c, vec![Change::UpsertRoute { spec }], create.apply, j)
-    .await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    create.apply,
+    j,
+  )
+  .await
 }
 
 #[cfg(test)]

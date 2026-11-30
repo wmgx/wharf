@@ -149,6 +149,7 @@ pub async fn view(db: &Db) -> Result<TotpView, ApiError> {
 /// 返回 Some(true) 表示用掉恢复码，Some(false) 表示验证码；条件更新防并发重放。
 pub fn verify(
   c: &Connection,
+  key: &crate::db::CredentialsKey,
   code: &str,
 ) -> Result<Option<bool>, ApiError> {
   let (secret, last): (Option<String>, Option<u64>) = c
@@ -161,6 +162,7 @@ pub fn verify(
   let Some(secret) = secret else {
     return Ok(None);
   };
+  let secret = key.decrypt_admin_field("totp_secret", &secret)?;
   let code = normalized(code);
   if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
     let Some(step) =
@@ -333,7 +335,7 @@ pub async fn begin(
   let pending = secret.clone();
   let result = s
     .db
-    .call(move |c| {
+    .call_credentials(move |c, cred_key| {
       let tx = c.transaction().map_err(sql_err)?;
       if !password_current(&tx, &hash)? {
         return Ok(None);
@@ -346,16 +348,18 @@ pub async fn begin(
         )
         .map_err(sql_err)?;
       let recovery = if enabled {
-        let Some(recovery) = verify(&tx, &req.code)? else {
+        let Some(recovery) = verify(&tx, cred_key, &req.code)? else {
           return Ok(None);
         };
         recovery
       } else {
         false
       };
+      let encrypted =
+        cred_key.encrypt_admin_field("totp_pending", &pending)?;
       tx.execute(
         "UPDATE admin SET totp_pending = ?1 WHERE id = 1",
-        [&pending],
+        [&encrypted],
       )
       .map_err(sql_err)?;
       tx.commit().map_err(sql_err)?;
@@ -390,13 +394,14 @@ pub async fn enable(
 ) -> ApiResult<Value> {
   let key = guard(&auth, peer, &headers)?;
   let session_hash = login::cookie_value(&headers).map(hash_token);
-  let codes = s.db.call(move |c| {
+  let codes = s.db.call_credentials(move |c, cred_key| {
     let tx = c.transaction().map_err(sql_err)?;
-    let (secret, enabled): (Option<String>, bool) = tx.query_row(
+    let (raw_pending, enabled): (Option<String>, bool) = tx.query_row(
       "SELECT totp_pending, totp_secret IS NOT NULL FROM admin WHERE id = 1",
       [], |r| Ok((r.get(0)?, r.get(1)?)),
     ).map_err(sql_err)?;
-    let Some(secret) = secret else { return Ok(None); };
+    let Some(raw_pending) = raw_pending else { return Ok(None); };
+    let secret = cred_key.decrypt_admin_field("totp_pending", &raw_pending)?;
     let mut pending = PENDING_REBIND.lock().unwrap_or_else(|e| e.into_inner());
     match pending.as_ref().filter(|p| p.secret == secret) {
       Some(p) if Some(p.session_hash.as_str()) == session_hash.as_deref()
@@ -405,7 +410,9 @@ pub async fn enable(
       _ => return Ok(None),
     }
     let Some(step) = check(&secret, &req.code, now_ms() as u64 / 1000, None) else { return Ok(None); };
-    tx.execute("UPDATE admin SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = ?1 WHERE id = 1", [step]).map_err(sql_err)?;
+    // totp_secret 与 totp_pending 绑定不同的 AAD，必须以 totp_secret 重加密写入。
+    let encrypted = cred_key.encrypt_admin_field("totp_secret", &secret)?;
+    tx.execute("UPDATE admin SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = 1", params![encrypted, step]).map_err(sql_err)?;
     let codes = new_codes(&tx)?;
     tx.commit().map_err(sql_err)?;
     *pending = None;
@@ -450,10 +457,10 @@ async fn change(
         .await,
     );
   };
-  let result = s.db.call(move |c| {
+  let result = s.db.call_credentials(move |c, cred_key| {
     let tx = c.transaction().map_err(sql_err)?;
     if !password_current(&tx, &hash)? { return Ok(None); }
-    let Some(recovery) = verify(&tx, &req.code)? else { return Ok(None); };
+    let Some(recovery) = verify(&tx, cred_key, &req.code)? else { return Ok(None); };
     // 重新生成只接受认证器验证码；关闭也允许一次性恢复码。
     if recovery && !disable { return Ok(None); }
     let codes = if disable {
@@ -767,5 +774,103 @@ mod tests {
       bytes
     );
     assert_eq!(base32_decode("m z x w 6").unwrap(), b"foo");
+  }
+
+  #[tokio::test]
+  async fn begin_and_enable_encrypt_totp_secrets_with_distinct_aads()
+  {
+    use crate::{
+      rules::tests::{TEST_LOCK, reset_memory, test_state},
+      security_receipt::tests::auth,
+    };
+
+    let _lock = TEST_LOCK.lock().await;
+    reset_memory();
+    let state = test_state();
+    let password = "fixture-password";
+    state
+      .db
+      .call(move |c| {
+        login::set_admin(
+          c,
+          "operator",
+          &login::hash_password(password)?,
+        )
+      })
+      .await
+      .unwrap();
+    let peer: SocketAddr = "203.0.113.24:12345".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+      "cookie",
+      "wharf_session=fixture-totp-session".parse().unwrap(),
+    );
+    let Json(started) = begin(
+      State(state.clone()),
+      auth(true),
+      ConnectInfo(peer),
+      headers.clone(),
+      Json(Proof {
+        password: password.into(),
+        code: String::new(),
+      }),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let secret_b32 = started["secret"].as_str().unwrap().to_string();
+    let raw_pending: String = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT totp_pending FROM admin WHERE id = 1",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)
+      })
+      .await
+      .unwrap();
+    assert!(raw_pending.starts_with("enc:v1:"));
+    let raw_bytes = base32_decode(&secret_b32).unwrap();
+    let step_code = format!(
+      "{:06}",
+      code_at(&raw_bytes, now_ms() as u64 / 1000 / 30)
+    );
+    let _ = enable(
+      State(state.clone()),
+      auth(true),
+      ConnectInfo(peer),
+      headers,
+      Json(Proof {
+        password: String::new(),
+        code: step_code.clone(),
+      }),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let raw_secret: String = state
+      .db
+      .call(|c| {
+        c.execute("UPDATE admin SET totp_last_step = NULL", [])
+          .map_err(sql_err)?;
+        c.query_row(
+          "SELECT totp_secret FROM admin WHERE id = 1",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)
+      })
+      .await
+      .unwrap();
+    assert!(raw_secret.starts_with("enc:v1:"));
+    assert_ne!(raw_secret, raw_pending);
+    let verified = state
+      .db
+      .call_credentials(move |c, key| verify(c, key, &step_code))
+      .await
+      .unwrap();
+    assert_eq!(verified, Some(false));
   }
 }

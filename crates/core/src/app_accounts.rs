@@ -194,6 +194,41 @@ fn delete_account(
       )),
     );
   }
+  let mut stmt = conn
+    .prepare(
+      "SELECT name, spec FROM resources WHERE kind = 'service' ORDER BY name",
+    )
+    .map_err(sql_err)?;
+  let rows = stmt
+    .query_map([], |r| {
+      Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })
+    .map_err(sql_err)?;
+  let mut services = Vec::new();
+  for row in rows {
+    let (svc, spec_json) = row.map_err(sql_err)?;
+    let Ok(spec) = serde_json::from_str::<
+      wharf_api_types::spec::ServiceSpec,
+    >(&spec_json) else {
+      continue;
+    };
+    if crate::secret_policy::service_account_refs(&spec)
+      .any(|(_, account)| account == name)
+    {
+      services.push(svc);
+    }
+  }
+  if !services.is_empty() {
+    return Err(
+      ApiError::invalid(format!(
+        "应用账号 {name} 仍被服务 {} 引用",
+        services.join("、")
+      ))
+      .with_hint(format!(
+        "先从服务配置中移除 [[account.{name}.*]] 引用后再删除"
+      )),
+    );
+  }
   conn
     .execute("DELETE FROM app_accounts WHERE name = ?1", [name])
     .map_err(sql_err)?;
@@ -476,6 +511,33 @@ mod tests {
       assert!(error.message.contains("app.example.com"));
       assert!(error.hint.unwrap().contains("wharf sso account unlink"));
       assert!(account(c, "x").is_ok());
+      Ok(())
+    }).await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn delete_blocked_when_referenced_by_service() {
+    crate::db::Db::memory().call(|c| {
+      c.execute_batch(
+        "INSERT INTO app_accounts (name, username, password, updated_at) VALUES ('svc-acct', 'u', 'p', 0);",
+      )
+      .unwrap();
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "service".into(),
+          name: "blog".into(),
+          spec: json!({
+            "server": "s1",
+            "source": {"image": "nginx:1"},
+            "env": {"APP_PASS": "[[account.svc-acct.password]]"}
+          }),
+          meta: json!({}),
+        },
+      )?;
+      let err = delete_account(c, "svc-acct").unwrap_err();
+      assert!(err.message.contains("blog"), "{}", err.message);
+      assert!(account(c, "svc-acct").is_ok());
       Ok(())
     }).await.unwrap();
   }

@@ -431,7 +431,9 @@ mod tests {
     let state = crate::rules::tests::test_state();
     state
       .db
-      .call(|c| crate::gate::rotate_seed(c, "gate.key"))
+      .call_credentials(|c, key| {
+        crate::gate::rotate_seed(c, key, "gate.key")
+      })
       .await
       .unwrap();
     let mut snap = Snapshot::default();

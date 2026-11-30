@@ -42,7 +42,17 @@ pub(super) fn refresh_return_url(
 ) -> Option<String> {
   let uri = refresh_return_uri(headers)?;
   let proto = crate::source_trust::forwarded_proto(peer, headers)?;
-  Some(format!("{proto}://{host}{uri}"))
+  let authority = crate::source_trust::forwarded_authority_for_proto(
+    peer, headers, proto,
+  )
+  .filter(|auth| {
+    auth == host
+      || auth
+        .strip_prefix(host)
+        .is_some_and(|rest| rest.starts_with(':'))
+  })
+  .unwrap_or_else(|| host.to_string());
+  Some(format!("{proto}://{authority}{uri}"))
 }
 
 fn sign(

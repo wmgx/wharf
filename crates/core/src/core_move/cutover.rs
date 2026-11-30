@@ -470,6 +470,7 @@ async fn render_gateways(
         "网关未包含在冻结快照，请回退后重新搬迁",
       ));
     }
+    let acme_url;
     let acme = if after.needs_acme_dns {
       let secret = snap
         .secrets
@@ -477,11 +478,17 @@ async fn render_gateways(
         .ok_or_else(|| {
           ApiError::not_found("网关缺少已有 DNS 验证凭据")
         })?;
-      let url = target
-        .acme_dns_url
-        .as_deref()
-        .ok_or_else(|| ApiError::invalid("缺少 DNS 验证回调地址"))?;
-      Some(crate::render::AcmeDnsFill { key: secret, url })
+      acme_url = crate::snapshot::acme_dns_url_for(
+        &updated,
+        &target,
+        name,
+        &after.sites,
+      )
+      .ok_or_else(|| ApiError::invalid("缺少 DNS 验证回调地址"))?;
+      Some(crate::render::AcmeDnsFill {
+        key: secret,
+        url: &acme_url,
+      })
     } else {
       None
     };
@@ -932,6 +939,9 @@ pub(super) async fn commit_inner(
     .unwrap_or_else(|e| e.into_inner())
     .take();
   s.core_move.frozen.store(false, Ordering::Release);
+  if let Err(e) = s.db.migrate_credentials().await {
+    tracing::warn!("换机提交后迁移静态凭据失败：{}", e.message);
+  }
   Ok(Json(p.status))
 }
 
@@ -1094,6 +1104,9 @@ async fn cancel_rollback_fence(
     .take();
   s.core_move.frozen.store(false, Ordering::Release);
   super::recovery::recover_after_boot(s).await;
+  if let Err(e) = s.db.migrate_credentials().await {
+    tracing::warn!("解冻后迁移静态凭据失败：{}", e.message);
+  }
   Ok(())
 }
 

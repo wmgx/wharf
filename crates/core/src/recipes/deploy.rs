@@ -122,7 +122,10 @@ pub(crate) async fn run(
       view.spec.routes.first(),
       &mut deploy_warnings,
     );
-    changes.push(Change::UpsertRoute { spec: route });
+    changes.push(Change::UpsertRoute {
+      spec: route,
+      basic_auth: None,
+    });
   } else if !view.spec.routes.is_empty() {
     deploy_warnings.push(
       "配方包含路由接入建议；如需顺带配置域名，可补充 --host <域名>"

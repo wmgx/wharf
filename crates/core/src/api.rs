@@ -1002,7 +1002,28 @@ pub fn router(state: Arc<AppState>) -> Router {
       crate::core_move::freeze_guard,
     ))
     .layer(axum::middleware::from_fn(check_cli))
+    .layer(axum::middleware::from_fn(security_headers))
     .with_state(state)
+}
+
+async fn security_headers(
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> Response {
+  let mut res = next.run(req).await;
+  let headers = res.headers_mut();
+  headers
+    .entry(axum::http::header::X_FRAME_OPTIONS)
+    .or_insert(axum::http::HeaderValue::from_static("DENY"));
+  headers
+    .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+    .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+  headers
+    .entry(axum::http::header::REFERRER_POLICY)
+    .or_insert(axum::http::HeaderValue::from_static(
+      "strict-origin-when-cross-origin",
+    ));
+  res
 }
 
 pub(crate) fn cli_api(
@@ -1707,10 +1728,65 @@ pub(crate) fn service_not_found(name: &str) -> ApiError {
 
 /// 备注私密内容的数据密钥，由浏览器用登录密码包好后存在这里；控制面只存不解。
 const VAULT_KEY: &str = "note_vault";
+const VAULT_VERSION_KEY: &str = "note_vault.version";
 
 #[derive(Deserialize)]
 struct VaultRequest {
   vault: String,
+  #[serde(default)]
+  expected_version: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrappedVault {
+  v: u8,
+  salt: String,
+  iv: String,
+  key: String,
+}
+
+fn validate_vault_payload(raw: &str) -> Result<(), ApiError> {
+  use base64::{Engine, engine::general_purpose::STANDARD};
+  if raw.len() > 2000 {
+    return Err(ApiError::invalid("vault 格式不对"));
+  }
+  let parsed: WrappedVault = serde_json::from_str(raw)
+    .map_err(|_| ApiError::invalid("vault 格式不对"))?;
+  if parsed.v != 1 {
+    return Err(ApiError::invalid("vault 版本不支持"));
+  }
+  let salt = STANDARD
+    .decode(&parsed.salt)
+    .map_err(|_| ApiError::invalid("vault 格式不对"))?;
+  let iv = STANDARD
+    .decode(&parsed.iv)
+    .map_err(|_| ApiError::invalid("vault 格式不对"))?;
+  let key = STANDARD
+    .decode(&parsed.key)
+    .map_err(|_| ApiError::invalid("vault 格式不对"))?;
+  if salt.len() != 16
+    || iv.len() != 12
+    || !(32..=256).contains(&key.len())
+  {
+    return Err(ApiError::invalid("vault 字段长度不对"));
+  }
+  Ok(())
+}
+
+fn vault_version(
+  c: &rusqlite::Connection,
+  has_vault: bool,
+) -> Result<i64, ApiError> {
+  if !has_vault {
+    return Ok(0);
+  }
+  Ok(
+    crate::db::setting(c, VAULT_VERSION_KEY)?
+      .and_then(|v| v.parse::<i64>().ok())
+      .filter(|&v| v > 0)
+      .unwrap_or(1),
+  )
 }
 
 async fn show_vault(
@@ -1718,8 +1794,16 @@ async fn show_vault(
   auth: Auth,
 ) -> ApiResult<Value> {
   auth.require(Perm::Admin)?;
-  let vault = s.db.call(|c| crate::db::setting(c, VAULT_KEY)).await?;
-  Ok(Json(json!({ "vault": vault })))
+  crate::login::require_human(&auth)?;
+  let (vault, version) = s
+    .db
+    .call(|c| {
+      let vault = crate::db::setting(c, VAULT_KEY)?;
+      let version = vault_version(c, vault.is_some())?;
+      Ok((vault, version))
+    })
+    .await?;
+  Ok(Json(json!({ "vault": vault, "version": version })))
 }
 
 async fn set_vault(
@@ -1728,15 +1812,34 @@ async fn set_vault(
   Json(req): Json<VaultRequest>,
 ) -> ApiResult<Value> {
   auth.require(Perm::Admin)?;
-  if req.vault.len() > 2000 || !req.vault.starts_with('{') {
-    return Err(ApiError::invalid("vault 格式不对").into());
-  }
-  s.db
+  crate::login::require_human(&auth)?;
+  validate_vault_payload(&req.vault)?;
+  let version = s
+    .db
     .call(move |c| {
-      crate::db::set_setting(c, VAULT_KEY, Some(&req.vault))
+      let tx = c.transaction().map_err(sql_err)?;
+      let existing = crate::db::setting(&tx, VAULT_KEY)?;
+      let current = vault_version(&tx, existing.is_some())?;
+      if let Some(expected) = req.expected_version
+        && expected != current
+      {
+        return Err(ApiError::new(
+          ErrorCode::Conflict,
+          "私密备注密钥已被其他会话更新，请刷新后重试",
+        ));
+      }
+      let next = current + 1;
+      crate::db::set_setting(&tx, VAULT_KEY, Some(&req.vault))?;
+      crate::db::set_setting(
+        &tx,
+        VAULT_VERSION_KEY,
+        Some(&next.to_string()),
+      )?;
+      tx.commit().map_err(sql_err)?;
+      Ok(next)
     })
     .await?;
-  Ok(Json(json!({ "ok": true })))
+  Ok(Json(json!({ "ok": true, "version": version })))
 }
 
 #[derive(Default, Deserialize)]
@@ -2741,7 +2844,8 @@ async fn list_accounts(
   auth: Auth,
 ) -> ApiResult<Vec<AccountView>> {
   auth.require(Perm::Read)?;
-  let accounts = s.db.call(|c| db::accounts(c)).await?;
+  let accounts =
+    s.db.call_credentials(|c, key| db::accounts(c, key)).await?;
   Ok(Json(accounts.iter().map(account_view).collect()))
 }
 
@@ -2789,24 +2893,7 @@ async fn save_account(
   };
   let view = account_view(&row);
   s.db
-    .call(move |c| {
-      c.execute(
-        "INSERT INTO accounts (name, kind, token, zones, warnings, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, token = excluded.token,
-           zones = excluded.zones, warnings = excluded.warnings, updated_at = excluded.updated_at",
-        params![
-          row.name,
-          row.kind,
-          row.token,
-          serde_json::to_string(&row.zones).map_err(json_err)?,
-          serde_json::to_string(&row.warnings).map_err(json_err)?,
-          row.updated_at
-        ],
-      )
-      .map_err(sql_err)?;
-      Ok(())
-    })
+    .call_credentials(move |c, key| key.put_account(c, &row))
     .await?;
   crate::log_redact::refresh(&s.db).await;
   Ok(view)
@@ -2832,7 +2919,8 @@ async fn rediscover_account(
   Path(name): Path<String>,
 ) -> ApiResult<AccountView> {
   auth.require(Perm::Admin)?;
-  let accounts = s.db.call(|c| db::accounts(c)).await?;
+  let accounts =
+    s.db.call_credentials(|c, key| db::accounts(c, key)).await?;
   let account =
     accounts.into_iter().find(|a| a.name == name).ok_or_else(
       || ApiError::not_found(format!("账号 {name} 不存在")),
@@ -3285,7 +3373,7 @@ async fn revoke_all_credentials(
       .into(),
     );
   }
-  let revoked = s.db.call(revoke_credentials).await?;
+  let revoked = s.db.call_credentials(revoke_credentials).await?;
   let source = crate::login::source(peer.ip(), &headers);
   crate::audit::login_event(
     &s,
@@ -3312,6 +3400,7 @@ async fn revoke_all_credentials(
 
 fn revoke_credentials(
   c: &mut rusqlite::Connection,
+  key: &db::CredentialsKey,
 ) -> Result<Value, ApiError> {
   let tx = c.transaction().map_err(sql_err)?;
   let sessions =
@@ -3326,8 +3415,8 @@ fn revoke_credentials(
   ).map_err(sql_err)?;
   crate::gate::passes::revoke_all(&tx, crate::db::now_ms())?;
   crate::gate::revocations::record_all(&tx)?;
-  crate::gate::revocations::rotate_refresh_seed(&tx)?;
-  crate::oidc::rotate_refresh_seed(&tx)?;
+  crate::gate::revocations::rotate_refresh_seed(&tx, key)?;
+  crate::oidc::rotate_refresh_seed(&tx, key)?;
   crate::oidc::revoke_all_tokens(&tx, crate::db::now_ms())?;
   tx.commit().map_err(sql_err)?;
   crate::gate::clear_tickets();
@@ -3400,6 +3489,17 @@ async fn make_plan(
     audit.skip_record();
     return Err(error.into());
   }
+  if req.changes.iter().any(|change| {
+    matches!(
+      change,
+      wharf_api_types::spec::Change::UpsertRoute {
+        basic_auth: Some(_),
+        ..
+      }
+    )
+  }) {
+    auth.require(Perm::Admin)?;
+  }
   let mut visible_routes = std::collections::BTreeSet::new();
   if let Some(services) = &auth.services {
     visible_routes.extend(
@@ -3416,9 +3516,9 @@ async fn make_plan(
       .changes
       .iter()
       .filter_map(|change| match change {
-        wharf_api_types::spec::Change::UpsertRoute { spec } => {
-          Some(spec)
-        }
+        wharf_api_types::spec::Change::UpsertRoute {
+          spec, ..
+        } => Some(spec),
         _ => None,
       })
       .chain(req.partial.iter().flat_map(|fleet| &fleet.routes));
@@ -4444,13 +4544,19 @@ mod tests {
       ).map_err(sql_err)?;
       key.put_secret(c, "K1", "fixture-value", 0, false)?;
       key.put_secret(c, "NOTIFY_URL_n1", "fixture-url", 0, false)?;
-      Ok((db::setting(c, "gate.rt_key")?, hex::encode(crate::gate::seed(c, "oidc.refresh_key")?)))
+      Ok((
+        key.setting(c, "gate.rt_key")?,
+        hex::encode(crate::gate::seed(c, key, "oidc.refresh_key")?),
+      ))
     }).await.unwrap();
     assert!(refresh_before.is_none());
     let callback =
       crate::gate::revocations::config_key(&s.db).await.unwrap();
-    let seed =
-      s.db.call(|c| db::setting(c, "gate.rt_key")).await.unwrap();
+    let seed = s
+      .db
+      .call_credentials(|c, key| key.setting(c, "gate.rt_key"))
+      .await
+      .unwrap();
     assert!(crate::gate::fixture_ticket(true));
     assert!(crate::oidc::fixture_code(true));
     let response = revoke_all_credentials(
@@ -4487,10 +4593,13 @@ mod tests {
       callback
         == crate::gate::revocations::config_key(&s.db).await.unwrap()
     );
-    s.db.call(move |c| {
-      assert!(db::setting(c, "gate.revocation_seed")? == seed);
-      assert!(db::setting(c, "gate.rt_key")? != seed);
-      assert!(db::setting(c, "oidc.refresh_key")? != Some(oidc_before));
+    s.db.call_credentials(move |c, key| {
+      assert!(db::setting(c, "gate.revocation_seed")?.unwrap().starts_with("enc:v1:"));
+      assert!(db::setting(c, "gate.rt_key")?.unwrap().starts_with("enc:v1:"));
+      assert!(db::setting(c, "oidc.refresh_key")?.unwrap().starts_with("enc:v1:"));
+      assert!(key.setting(c, "gate.revocation_seed")? == seed);
+      assert!(key.setting(c, "gate.rt_key")? != seed);
+      assert!(key.setting(c, "oidc.refresh_key")? != Some(oidc_before));
       let cutoff: Value = serde_json::from_str(&db::setting(c, "gate.revocations")?.unwrap()).unwrap();
       assert!((now_ms() / 1000 - 5..=now_ms() / 1000).contains(&cutoff["admin"].as_i64().unwrap()));
       let still_present: (i64, i64, i64, i64) = c.query_row(
@@ -4723,4 +4832,230 @@ async fn core_logs_prioritizes_core_server_and_skips_other_server_errors()
   let v = core_logs_for_id(&s, "0123456789ab", &q).await.unwrap();
   assert_eq!(v["server"], "z-core");
   assert_eq!(v["logs"], "core-ok\n");
+}
+
+#[tokio::test]
+async fn vault_requires_human_validates_schema_and_cas() {
+  use base64::{Engine, engine::general_purpose::STANDARD};
+
+  let s = crate::rules::tests::test_state();
+  let auth = |human: bool| Auth {
+    name: "admin".into(),
+    perms: [Perm::Read, Perm::Admin].into_iter().collect(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human,
+  };
+  let valid = serde_json::to_string(&json!({
+    "v": 1,
+    "salt": STANDARD.encode([1u8; 16]),
+    "iv": STANDARD.encode([2u8; 12]),
+    "key": STANDARD.encode([3u8; 48]),
+  }))
+  .unwrap();
+
+  // 非 human（API token）不得读写 vault
+  assert_eq!(
+    show_vault(State(s.clone()), auth(false))
+      .await
+      .unwrap_err()
+      .0
+      .code,
+    ErrorCode::Forbidden
+  );
+  assert_eq!(
+    set_vault(
+      State(s.clone()),
+      auth(false),
+      Json(VaultRequest {
+        vault: valid.clone(),
+        expected_version: None,
+      }),
+    )
+    .await
+    .unwrap_err()
+    .0
+    .code,
+    ErrorCode::Forbidden
+  );
+
+  // 非法结构被拒
+  for bad in [
+    r#"{"v":2,"salt":"AA==","iv":"AA==","key":"AA=="}"#,
+    r#"{"v":1,"salt":"bad","iv":"bad","key":"bad"}"#,
+    r#"{"v":1,"salt":"AAAAAAAAAAAAAAAAAAAAAA==","iv":"AAAAAAAAAAAAAAAA","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","extra":1}"#,
+  ] {
+    assert_eq!(
+      set_vault(
+        State(s.clone()),
+        auth(true),
+        Json(VaultRequest {
+          vault: bad.into(),
+          expected_version: None,
+        }),
+      )
+      .await
+      .unwrap_err()
+      .0
+      .code,
+      ErrorCode::InvalidInput,
+      "{bad}"
+    );
+  }
+
+  let Json(initial) =
+    show_vault(State(s.clone()), auth(true)).await.ok().unwrap();
+  assert_eq!(initial["version"], 0);
+
+  let Json(v1) = set_vault(
+    State(s.clone()),
+    auth(true),
+    Json(VaultRequest {
+      vault: valid.clone(),
+      expected_version: Some(0),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(v1["version"], 1);
+
+  // 过期 expected_version 报 409 Conflict
+  assert_eq!(
+    set_vault(
+      State(s.clone()),
+      auth(true),
+      Json(VaultRequest {
+        vault: valid.clone(),
+        expected_version: Some(0),
+      }),
+    )
+    .await
+    .unwrap_err()
+    .0
+    .code,
+    ErrorCode::Conflict
+  );
+
+  let Json(v2) = set_vault(
+    State(s),
+    auth(true),
+    Json(VaultRequest {
+      vault: valid,
+      expected_version: Some(1),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(v2["version"], 2);
+}
+
+#[tokio::test]
+async fn security_headers_and_atomic_route_basic_auth_plan() {
+  use axum::{body::Body, http::Request};
+  use tower::ServiceExt;
+
+  let s = crate::rules::tests::test_state();
+  let app = router(s.clone());
+  let resp = app
+    .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+    .await
+    .unwrap();
+  assert_eq!(resp.headers()["x-frame-options"], "DENY");
+  assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+  assert_eq!(
+    resp.headers()["referrer-policy"],
+    "strict-origin-when-cross-origin"
+  );
+
+  s.db
+    .call(|c| {
+      for (kind, name, spec) in [
+        ("server", "s1", json!({"public_ip": "203.0.113.10"})),
+        (
+          "gateway",
+          "edge",
+          json!({"kind": "caddy", "server": "s1", "default": true}),
+        ),
+      ] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: kind.into(),
+            name: name.into(),
+            spec,
+            meta: json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let spec: wharf_api_types::spec::RouteSpec =
+    serde_json::from_value(json!({
+      "hostname": "protected.example.test",
+      "upstream": "127.0.0.1:8080",
+      "auth": true,
+      "dns": "manual"
+    }))
+    .unwrap();
+  let req = PlanRequest {
+    changes: vec![wharf_api_types::spec::Change::UpsertRoute {
+      spec,
+      basic_auth: Some("admin:long-secret-pass".into()),
+    }],
+    ..Default::default()
+  };
+  let snap = snapshot::load(&s.db).await.unwrap();
+  // 非 admin 不可随路由写入 Basic Auth 凭据
+  assert_eq!(
+    planner::make_plan_inner(&s, req.clone(), snap, true, false)
+      .await
+      .err()
+      .unwrap()
+      .code,
+    ErrorCode::Forbidden
+  );
+  let snap = snapshot::load(&s.db).await.unwrap();
+  let planned = planner::make_plan_inner(&s, req, snap, true, true)
+    .await
+    .unwrap();
+  let secret_name =
+    crate::render::route_auth_secret("protected.example.test");
+  assert!(planned.writes.iter().any(|w| matches!(
+    w,
+    db::Write::UpsertSecret { name, value }
+      if name == &secret_name && value.starts_with("admin $2")
+  )));
+  let plan_copy = planned.plan.clone();
+  let writes_copy = planned.writes.clone();
+  let secret_check = secret_name.clone();
+  s.db
+    .call_credentials(move |c, key| {
+      let tx = c.transaction().map_err(sql_err)?;
+      apply::apply_writes_with_key(
+        &tx,
+        Some(key),
+        &plan_copy,
+        &writes_copy,
+        true,
+        None,
+      )?;
+      tx.commit().map_err(sql_err)?;
+      assert!(key.secret(c, &secret_check)?.is_some());
+      db::apply_write(
+        c,
+        &db::Write::Delete {
+          kind: "route".into(),
+          name: "protected.example.test".into(),
+        },
+      )?;
+      assert!(key.secret(c, &secret_check)?.is_none());
+      Ok(())
+    })
+    .await
+    .unwrap();
 }

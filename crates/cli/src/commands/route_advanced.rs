@@ -197,7 +197,16 @@ pub(super) async fn run_upstream(
     return Ok(());
   }
   apply_upstream_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn apply_upstream_edits(
@@ -371,7 +380,16 @@ pub(super) async fn run_traffic(
     return Ok(());
   }
   apply_traffic_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn apply_traffic_edits(
@@ -503,7 +521,16 @@ pub(super) async fn run_cors(
     return Ok(());
   }
   apply_cors_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn apply_cors_edits(
@@ -596,7 +623,16 @@ pub(super) async fn run_well_known(
     return Ok(());
   }
   apply_well_known_edits(&mut spec, &args)?;
-  changes(c, vec![Change::UpsertRoute { spec }], args.apply, j).await
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
 }
 
 fn norm_wk_key(raw: &str) -> String {
