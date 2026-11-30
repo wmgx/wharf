@@ -481,7 +481,7 @@ async fn restart_counts(
   }
   let mut map = HashMap::new();
   for line in out.stdout.lines() {
-    let parts: Vec<&str> = line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = line.split_whitespace().collect();
     let parsed = match parts.as_slice() {
       [name, id, count] => count.parse::<u64>().ok().map(|n| {
         (
