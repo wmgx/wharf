@@ -25,14 +25,24 @@ use crate::{
   snapshot, state::AppState,
 };
 
-/// 拉镜像要的时间。
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// 旧 agent（未上报 `upgrade_pull_v2` 能力位）沿用的单次升级超时。
+const LEGACY_PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// 拉镜像连续无层进展（层下载/解压数未变化）的超时上限（3 分钟）。
+pub(crate) const PULL_STALL_TIMEOUT: Duration =
+  Duration::from_secs(180);
+/// 控制面侧无进展超时宽限，优先让 agent 侧先收尾并带回更完整的层数与错误细节。
+const PULL_STALL_GRACE: Duration = Duration::from_secs(15);
+/// agent 升级拉镜像的总时长上限（30 分钟）。
+pub(crate) const PULL_MAX_TIMEOUT: Duration =
+  Duration::from_secs(30 * 60);
+/// 镜像已拉好后的换容器阶段较短超时（3 分钟）。
+pub(crate) const SWAP_TIMEOUT: Duration = Duration::from_secs(180);
 /// 接班容器总超时 180 秒，失败再回滚旧容器，这里多留充足余量。
 const RECONNECT_WAIT: Duration = Duration::from_secs(240);
 /// agent 连上后立刻上报，留够这么长时间再看构建号。
 const FIRST_REPORT_WAIT: Duration = Duration::from_secs(15);
 
-/// 拉控制面镜像的时间（家里出口慢，给足），要短于 CLI 这个请求的超时（见 CLI 的 CORE_UPGRADE_REQUEST）。
+/// 拉控制面镜像的最长总时长（家里出口慢，给足），短于 CLI 的 CORE_UPGRADE_REQUEST（750 秒）。
 const CORE_PULL_TIMEOUT: Duration = Duration::from_secs(540);
 /// 接班容器切换与健康/就绪检查总超时（3 分钟）。
 const UPGRADE_REPLACE_TOTAL_SECS: u64 = 180;
@@ -42,6 +52,110 @@ const CORE_READY: &str = " 监听 ";
 const CORE_PENDING_KEY: &str = "upgrade.core_pending";
 /// 重启后最多等多久让同机 agent 连回以附带接班容器日志。
 const ROLLBACK_LOG_WAIT: Duration = Duration::from_secs(25);
+
+#[derive(Clone, Copy)]
+pub(crate) struct AgentUpgradeTimeouts {
+  pub pull_stall: Duration,
+  pub pull_stall_grace: Duration,
+  pub pull_max: Duration,
+  pub swap: Duration,
+  pub legacy_pull: Duration,
+}
+
+impl Default for AgentUpgradeTimeouts {
+  fn default() -> Self {
+    Self {
+      pull_stall: PULL_STALL_TIMEOUT,
+      pull_stall_grace: PULL_STALL_GRACE,
+      pull_max: PULL_MAX_TIMEOUT,
+      swap: SWAP_TIMEOUT,
+      legacy_pull: LEGACY_PULL_TIMEOUT,
+    }
+  }
+}
+
+/// 解析 agent 发回的逐层进度：`镜像层：已下载 x/y，已解压 z/y`。
+pub(crate) fn parse_layer_progress(
+  line: &str,
+) -> Option<(usize, usize, usize)> {
+  let rest = line.strip_prefix("镜像层：已下载 ")?;
+  let (dl, ex) = rest.split_once("，已解压 ")?;
+  let (downloaded, total_dl) = dl.split_once('/')?;
+  let (extracted, total_ex) = ex.split_once('/')?;
+  let downloaded: usize = downloaded.parse().ok()?;
+  let total_dl: usize = total_dl.parse().ok()?;
+  let extracted: usize = extracted.parse().ok()?;
+  let total_ex: usize = total_ex.parse().ok()?;
+  let total = total_dl.max(total_ex);
+  (total > 0).then_some((downloaded, extracted, total))
+}
+
+#[derive(Default)]
+pub(crate) struct PullProgressTracker {
+  current: Option<(usize, usize, usize)>,
+  best: Option<(usize, usize)>,
+  candidates: std::collections::HashSet<String>,
+  pull_done: bool,
+}
+
+impl PullProgressTracker {
+  /// 返回 `true` 表示观察到真实拉取进展（层下载/解压数变化，或首次切换到新镜像源）。
+  /// `仍在拉取，已用 N 分钟` 等心跳行与重复层数行不会刷新无进展计时器。
+  pub(crate) fn observe(&mut self, line: &str) -> bool {
+    if let Some((downloaded, extracted, total)) =
+      parse_layer_progress(line)
+    {
+      let advanced =
+        self.current != Some((downloaded, extracted, total));
+      self.current = Some((downloaded, extracted, total));
+      if self
+        .best
+        .is_none_or(|(bp, bt)| (downloaded, total) > (bp, bt))
+      {
+        self.best = Some((downloaded, total));
+      }
+      return advanced;
+    }
+    if line.starts_with("已拉取 ") || line.starts_with("启动接班容器")
+    {
+      self.pull_done = true;
+      return false;
+    }
+    if let Some(candidate) = line.strip_prefix("拉取 ")
+      && !candidate.is_empty()
+    {
+      self.current = None;
+      return self.candidates.insert(candidate.to_string());
+    }
+    false
+  }
+
+  pub(crate) fn best_layers(&self) -> Option<(usize, usize)> {
+    self.best
+  }
+
+  fn incomplete_layers(&self) -> Option<(usize, usize)> {
+    if self.pull_done { None } else { self.best }
+  }
+}
+
+fn attach_pull_resume_hint(
+  err: ApiError,
+  layers: Option<(usize, usize)>,
+) -> ApiError {
+  let Some((pulled, total)) = layers.filter(|&(_, total)| total > 0)
+  else {
+    return err;
+  };
+  let resume = format!("镜像已拉取 {pulled}/{total} 层，重试会续传");
+  match err.hint.as_deref() {
+    Some(existing) if existing.contains("重试会续传") => err,
+    Some(existing) if !existing.is_empty() => {
+      err.with_hint(format!("{resume}；{existing}"))
+    }
+    _ => err.with_hint(resume),
+  }
+}
 
 /// 本地构建的控制面没有构建号，不判断落后。
 pub fn outdated(agent_build: Option<&str>) -> bool {
@@ -140,6 +254,7 @@ pub async fn upgrade_each(
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   let mut failed = Vec::new();
+  let mut hints = Vec::new();
   for server in servers {
     if cancel.is_cancelled() {
       return Err(ApiError::new(ErrorCode::Cancelled, "已取消"));
@@ -149,6 +264,9 @@ pub async fn upgrade_each(
       Ok(()) => progress(format!("✓ {server}")),
       Err(e) => {
         progress(format!("✗ {server}：{e}"));
+        if let Some(hint) = &e.hint {
+          hints.push(format!("{server}：{hint}"));
+        }
         failed.push(server.as_str());
       }
     }
@@ -161,10 +279,14 @@ pub async fn upgrade_each(
   if failed.is_empty() {
     Ok(())
   } else {
-    Err(ApiError::new(
+    let mut err = ApiError::new(
       ErrorCode::AgentFailed,
       format!("{} 没有升级成功", failed.join("、")),
-    ))
+    );
+    if !hints.is_empty() {
+      err = err.with_hint(hints.join("；"));
+    }
+    Err(err)
   }
 }
 
@@ -370,6 +492,7 @@ fn build_core_upgrade_job(
   container_id: String,
 ) -> UpgradeJob {
   let safe_upgrade = state.hub.supports_safe_upgrade(server);
+  let upgrade_pull_v2 = state.hub.supports_upgrade_pull_v2(server);
   UpgradeJob {
     tag: None,
     pull,
@@ -379,6 +502,10 @@ fn build_core_upgrade_job(
     health_url: safe_upgrade.then(|| core_health_url(state)),
     total_timeout_secs: safe_upgrade
       .then_some(UPGRADE_REPLACE_TOTAL_SECS),
+    pull_stall_timeout_secs: upgrade_pull_v2
+      .then_some(PULL_STALL_TIMEOUT.as_secs()),
+    pull_max_timeout_secs: upgrade_pull_v2
+      .then_some(CORE_PULL_TIMEOUT.as_secs()),
   }
 }
 
@@ -763,6 +890,7 @@ pub async fn upgrade_core(
   let skip = req
     .skip_snapshot
     .then(|| crate::db_snapshot::api_actor(&auth, peer, &headers));
+  let split_pull = s.hub.supports_upgrade_pull_v2(&core.server);
   let job = build_core_upgrade_job(
     &s,
     &core.server,
@@ -771,21 +899,47 @@ pub async fn upgrade_core(
   );
   let expected_servers: Vec<String> =
     snap.world.servers.keys().cloned().collect();
-  let deadline = tokio::time::Instant::now() + CORE_PULL_TIMEOUT;
   let prepared_image = std::sync::Mutex::new(String::new());
   let r = upgrade_with_snapshot(
     &s,
     skip.as_ref(),
     async || {
-      let prep: UpgradePreparation = core
-        .call(
-          &s,
-          AgentOp::UpgradePrepare(job.clone()),
-          CORE_PULL_TIMEOUT,
-          None,
-          &cancel,
-        )
-        .await?;
+      let prep: UpgradePreparation = if split_pull {
+        let tracker = Arc::new(std::sync::Mutex::new(
+          PullProgressTracker::default(),
+        ));
+        let watch = tracker.clone();
+        core
+          .call_with_progress_timeout(
+            &s,
+            AgentOp::UpgradePrepare(job.clone()),
+            crate::hub::ProgressTimeout {
+              stall: PULL_STALL_TIMEOUT + PULL_STALL_GRACE,
+              max: CORE_PULL_TIMEOUT,
+              on_progress: Box::new(move |line| {
+                watch.lock().is_ok_and(|mut t| t.observe(line))
+              }),
+            },
+            None,
+            &cancel,
+          )
+          .await
+          .map_err(|err| {
+            let layers =
+              tracker.lock().ok().and_then(|t| t.best_layers());
+            attach_pull_resume_hint(err, layers)
+          })?
+      } else {
+        core
+          .call(
+            &s,
+            AgentOp::UpgradePrepare(job.clone()),
+            CORE_PULL_TIMEOUT,
+            None,
+            &cancel,
+          )
+          .await?
+      };
       if let Ok(mut slot) = prepared_image.lock() {
         *slot = prep.image.clone();
       }
@@ -829,10 +983,11 @@ pub async fn upgrade_core(
           &s,
           AgentOp::Upgrade(UpgradeJob {
             expected_image: Some(image_id),
+            pull_stall_timeout_secs: None,
+            pull_max_timeout_secs: None,
             ..job.clone()
           }),
-          deadline
-            .saturating_duration_since(tokio::time::Instant::now()),
+          SWAP_TIMEOUT,
           None,
           &cancel,
         )
@@ -889,6 +1044,23 @@ pub async fn upgrade(
   progress: ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  upgrade_with_timeouts(
+    state,
+    server,
+    progress,
+    cancel,
+    AgentUpgradeTimeouts::default(),
+  )
+  .await
+}
+
+pub(crate) async fn upgrade_with_timeouts(
+  state: &AppState,
+  server: &str,
+  progress: ProgressFn,
+  cancel: &CancellationToken,
+  timeouts: AgentUpgradeTimeouts,
+) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let row = snap.world.servers.get(server).ok_or_else(|| {
     ApiError::new(
@@ -908,26 +1080,113 @@ pub async fn upgrade(
   }
   let tag = build_tag();
   let safe_upgrade = state.hub.supports_safe_upgrade(server);
+  let split_pull = state.hub.supports_upgrade_pull_v2(server);
+  let pull = snapshot::pull_policy(row);
   let before = state.hub.conn_id(server);
-  let result: UpgradeResult = state
-    .hub
-    .call(
-      server,
-      AgentOp::Upgrade(UpgradeJob {
-        tag,
-        pull: snapshot::pull_policy(row),
-        container: None,
-        ready: None,
-        expected_image: None,
-        health_url: None,
-        total_timeout_secs: safe_upgrade
-          .then_some(UPGRADE_REPLACE_TOTAL_SECS),
-      }),
-      PULL_TIMEOUT,
-      Some(progress.clone()),
-      cancel,
-    )
-    .await?;
+  let result: UpgradeResult = if split_pull {
+    // 第一步：单独拉取新镜像，按层进度判活（连续无进展才超时，且失败不影响已在跑的 agent）。
+    let tracker =
+      Arc::new(std::sync::Mutex::new(PullProgressTracker::default()));
+    let watch = tracker.clone();
+    let prepared: UpgradePreparation = state
+      .hub
+      .call_with_progress_timeout(
+        server,
+        AgentOp::UpgradePrepare(UpgradeJob {
+          tag: tag.clone(),
+          pull: pull.clone(),
+          container: None,
+          ready: None,
+          expected_image: None,
+          health_url: None,
+          total_timeout_secs: None,
+          pull_stall_timeout_secs: Some(
+            timeouts.pull_stall.as_secs().max(1),
+          ),
+          pull_max_timeout_secs: Some(
+            timeouts.pull_max.as_secs().max(10),
+          ),
+        }),
+        crate::hub::ProgressTimeout {
+          stall: timeouts.pull_stall + timeouts.pull_stall_grace,
+          max: timeouts.pull_max,
+          on_progress: Box::new(move |line| {
+            watch.lock().is_ok_and(|mut t| t.observe(line))
+          }),
+        },
+        Some(progress.clone()),
+        cancel,
+      )
+      .await
+      .map_err(|err| {
+        let layers =
+          tracker.lock().ok().and_then(|t| t.best_layers());
+        attach_pull_resume_hint(err, layers)
+      })?;
+    let Some(image_id) = prepared.image_id else {
+      progress(format!("已经是 {}，不用升级", prepared.image));
+      return Ok(());
+    };
+    // 第二步：镜像已就绪，用原有较短超时执行换容器。
+    state
+      .hub
+      .call(
+        server,
+        AgentOp::Upgrade(UpgradeJob {
+          tag,
+          pull,
+          container: None,
+          ready: None,
+          expected_image: Some(image_id),
+          health_url: None,
+          total_timeout_secs: safe_upgrade
+            .then_some(UPGRADE_REPLACE_TOTAL_SECS),
+          pull_stall_timeout_secs: None,
+          pull_max_timeout_secs: None,
+        }),
+        timeouts.swap,
+        Some(progress.clone()),
+        cancel,
+      )
+      .await?
+  } else {
+    let tracker =
+      Arc::new(std::sync::Mutex::new(PullProgressTracker::default()));
+    let watch = tracker.clone();
+    let outer = progress.clone();
+    let wrapped: ProgressFn = Arc::new(move |line: String| {
+      if let Ok(mut t) = watch.lock() {
+        t.observe(&line);
+      }
+      outer(line);
+    });
+    state
+      .hub
+      .call(
+        server,
+        AgentOp::Upgrade(UpgradeJob {
+          tag,
+          pull,
+          container: None,
+          ready: None,
+          expected_image: None,
+          health_url: None,
+          total_timeout_secs: safe_upgrade
+            .then_some(UPGRADE_REPLACE_TOTAL_SECS),
+          pull_stall_timeout_secs: None,
+          pull_max_timeout_secs: None,
+        }),
+        timeouts.legacy_pull,
+        Some(wrapped),
+        cancel,
+      )
+      .await
+      .map_err(|err| {
+        let layers =
+          tracker.lock().ok().and_then(|t| t.incomplete_layers());
+        attach_pull_resume_hint(err, layers)
+      })?
+  };
   if !result.started {
     return Ok(());
   }

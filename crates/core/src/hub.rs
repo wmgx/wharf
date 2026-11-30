@@ -49,6 +49,21 @@ const GRACE: Duration = Duration::from_secs(15);
 
 pub type ProgressFn = Arc<dyn Fn(String) + Send + Sync>;
 
+/// 按进度判活的请求超时策略：持续有真实进展时不断续期，直到触及无进展阈值或总时长上限。
+pub struct ProgressTimeout {
+  /// 连续无真实进展的超时上限。
+  pub stall: Duration,
+  /// 整个请求的总时长硬上限（同时作为 wire `timeout_ms` 传给 agent）。
+  pub max: Duration,
+  /// 判断一条进度行是否属于真实进展（返回 `true` 才刷新无进展计时器）。
+  pub on_progress: Box<dyn FnMut(&str) -> bool + Send + 'static>,
+}
+
+enum CallTimeout {
+  Fixed(Duration),
+  Progress(ProgressTimeout),
+}
+
 struct Pending {
   done: oneshot::Sender<Result<Value, ApiError>>,
   progress: Option<ProgressFn>,
@@ -102,6 +117,7 @@ struct Conn {
   obs_v1: bool,
   host_units_v2: bool,
   safe_upgrade: bool,
+  upgrade_pull_v2: bool,
   project_recover_v1: bool,
   shared_volumes: bool,
   safe_gateway: bool,
@@ -249,6 +265,28 @@ impl Drop for InFlight<'_> {
         .is_err()
     {
       self.conn.closed.cancel();
+    }
+  }
+}
+
+async fn wait_for_stall(
+  stall: Option<(
+    Duration,
+    tokio::sync::watch::Receiver<tokio::time::Instant>,
+  )>,
+) {
+  let Some((interval, mut activity)) = stall else {
+    return std::future::pending().await;
+  };
+  loop {
+    let until = *activity.borrow_and_update() + interval;
+    match tokio::time::timeout_at(until, activity.changed()).await {
+      Ok(Ok(())) => {}
+      Ok(Err(_)) => {
+        tokio::time::sleep_until(until).await;
+        return;
+      }
+      Err(_) => return,
     }
   }
 }
@@ -917,6 +955,12 @@ impl Hub {
       .is_some_and(|c| !c.upgrade_only && c.safe_upgrade)
   }
 
+  pub fn supports_upgrade_pull_v2(&self, server: &str) -> bool {
+    lock(&self.conns)
+      .get(server)
+      .is_some_and(|c| c.upgrade_pull_v2)
+  }
+
   pub fn supports_backup_isolation(&self, server: &str) -> bool {
     lock(&self.conns)
       .get(server)
@@ -1035,7 +1079,33 @@ impl Hub {
       server,
       conn,
       op,
-      timeout,
+      CallTimeout::Fixed(timeout),
+      (progress, None),
+      cancel,
+    )
+    .await
+  }
+
+  /// 发一个按进度判活的请求：只要 `timeout.on_progress` 判定有真实进展就不超时，
+  /// 仅在连续 `stall` 无进展或总时长超过 `max` 时终止并通知 agent 取消。
+  pub async fn call_with_progress_timeout<T: DeserializeOwned>(
+    &self,
+    server: &str,
+    op: AgentOp,
+    timeout: ProgressTimeout,
+    progress: Option<ProgressFn>,
+    cancel: &CancellationToken,
+  ) -> Result<T, ApiError> {
+    let conn = lock(&self.conns)
+      .get(server)
+      .cloned()
+      .ok_or_else(|| offline(server))?;
+    Self::call_conn(
+      self.new_id(),
+      server,
+      conn,
+      op,
+      CallTimeout::Progress(timeout),
       (progress, None),
       cancel,
     )
@@ -1060,7 +1130,34 @@ impl Hub {
       server,
       conn,
       op,
-      timeout,
+      CallTimeout::Fixed(timeout),
+      (progress, None),
+      cancel,
+    )
+    .await
+  }
+
+  pub async fn call_bound_with_progress_timeout<
+    T: DeserializeOwned,
+  >(
+    &self,
+    (server, conn_id): (&str, u64),
+    op: AgentOp,
+    timeout: ProgressTimeout,
+    progress: Option<ProgressFn>,
+    cancel: &CancellationToken,
+  ) -> Result<T, ApiError> {
+    let conn = lock(&self.conns)
+      .get(server)
+      .filter(|c| c.conn_id == conn_id && !c.closed.is_cancelled())
+      .cloned()
+      .ok_or_else(|| offline(server))?;
+    Self::call_conn(
+      self.new_id(),
+      server,
+      conn,
+      op,
+      CallTimeout::Progress(timeout),
       (progress, None),
       cancel,
     )
@@ -1383,7 +1480,7 @@ impl Hub {
       AgentOp::RemoveData {
         service: service.to_string(),
       },
-      Duration::from_secs(30 * 60),
+      CallTimeout::Fixed(Duration::from_secs(30 * 60)),
       (Some(progress), Some((guard, service.to_string()))),
       cancel,
     )
@@ -1395,7 +1492,7 @@ impl Hub {
     server: &str,
     conn: Conn,
     mut op: AgentOp,
-    timeout: Duration,
+    timeout: CallTimeout,
     (progress, dispatch_guard): (
       Option<ProgressFn>,
       Option<(crate::locks::OpLockGuard, String)>,
@@ -1835,7 +1932,12 @@ impl Hub {
       );
     }
     if conn.upgrade_only
-      && !matches!(&op, AgentOp::Upgrade(_) | AgentOp::UpgradeLog)
+      && !matches!(
+        &op,
+        AgentOp::Upgrade(_)
+          | AgentOp::UpgradePrepare(_)
+          | AgentOp::UpgradeLog
+      )
     {
       return Err(
         ApiError::new(
@@ -1891,6 +1993,31 @@ impl Hub {
         .with_hint("请先运行 wharf upgrade"),
       );
     }
+    let (timeout, stall_wait, stall_secs, progress) = match timeout {
+      CallTimeout::Fixed(d) => (d, None, None, progress),
+      CallTimeout::Progress(pt) => {
+        let (activity_tx, activity_rx) =
+          tokio::sync::watch::channel(tokio::time::Instant::now());
+        let on_progress = std::sync::Mutex::new(pt.on_progress);
+        let outer = progress;
+        let wrapped: ProgressFn = Arc::new(move |line: String| {
+          let advanced =
+            on_progress.lock().is_ok_and(|mut check| check(&line));
+          if advanced {
+            activity_tx.send_replace(tokio::time::Instant::now());
+          }
+          if let Some(outer) = &outer {
+            outer(line);
+          }
+        });
+        (
+          pt.max,
+          Some((pt.stall, activity_rx)),
+          Some(pt.stall.as_secs()),
+          Some(wrapped),
+        )
+      }
+    };
     let (done, mut rx) = oneshot::channel();
     lock(&conn.pending).insert(id, Pending { done, progress });
     let _in_flight = InFlight { conn: &conn, id };
@@ -1934,6 +2061,13 @@ impl Hub {
       biased;
       result = &mut rx => result.unwrap_or_else(|_| Err(offline(server))),
       _ = conn.closed.cancelled() => Err(offline(server)),
+      _ = wait_for_stall(stall_wait) => Err(abort(
+        ErrorCode::Timeout,
+        format!(
+          "服务器 {server} 连续 {} 秒无进展，已终止",
+          stall_secs.unwrap_or(0)
+        ),
+      )),
       _ = tokio::time::sleep(timeout + cancel_grace.unwrap_or(GRACE)) => Err(abort(
         ErrorCode::Timeout,
         format!("服务器 {server} 超过 {} 秒没有响应", timeout.as_secs()),
@@ -2145,6 +2279,7 @@ async fn handle_socket(
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    upgrade_pull_v2,
     project_recover_v1,
     shared_volumes,
     safe_gateway,
@@ -2354,6 +2489,7 @@ async fn handle_socket(
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    upgrade_pull_v2,
     project_recover_v1,
     shared_volumes,
     safe_gateway,
@@ -2867,6 +3003,31 @@ fn old_edge_v2_agent(server: &str, what: &str) -> ApiError {
   )
   .with_hint(format!("先升级这台机器的 agent：{upgrade}"))
   .suggest(upgrade)
+}
+
+#[cfg(test)]
+pub(crate) struct MockRequest {
+  pub id: u64,
+  pub timeout_ms: u64,
+  pub op: AgentOp,
+  conn: Conn,
+}
+
+#[cfg(test)]
+impl MockRequest {
+  pub(crate) fn progress(&self, line: impl Into<String>) {
+    self.conn.deliver_reply(AgentMsg::Progress {
+      id: self.id,
+      line: line.into(),
+    });
+  }
+
+  pub(crate) fn reply(self, result: Result<Value, ApiError>) {
+    self.conn.deliver_reply(AgentMsg::Response {
+      id: self.id,
+      result,
+    });
+  }
 }
 
 #[cfg(test)]

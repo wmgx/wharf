@@ -340,6 +340,8 @@ esac
     expected_image: Some("sha256:new".into()),
     health_url: Some("http://127.0.0.1:17700/healthz".into()),
     total_timeout_secs: Some(180),
+    pull_stall_timeout_secs: None,
+    pull_max_timeout_secs: None,
   };
   let err = start_with_agent(&docker, &job, &Ctx::detached(), || {
     Ok("agent-cid".into())
@@ -390,6 +392,8 @@ esac
     expected_image: Some("sha256:new".into()),
     health_url: None,
     total_timeout_secs: None,
+    pull_stall_timeout_secs: None,
+    pull_max_timeout_secs: None,
   };
   let err = start_with_agent(&docker, &job, &Ctx::detached(), || {
     Ok("agent-cid".into())
@@ -750,6 +754,8 @@ esac
     expected_image: None,
     health_url: None,
     total_timeout_secs: None,
+    pull_stall_timeout_secs: None,
+    pull_max_timeout_secs: None,
   };
 
   // 1. HELPER 忙碌时提前返回 Busy，不得打 docker tag。
@@ -829,5 +835,62 @@ esac
   assert!(
     calls.contains("tag sha256:old ghcr.io/o/app:latest"),
     "启动失败后应还原旧镜像 tag：\n{calls}"
+  );
+}
+
+#[tokio::test]
+async fn prepare_uses_pull_budget_and_reports_layers_on_stall() {
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+case "$1" in
+  inspect)
+    if [ "$2" = "target-c" ]; then
+      printf '[{"Id":"target-c","Name":"/wharf-agent","Image":"sha256:old","Config":{"Image":"ghcr.io/o/wharf-agent:latest"}}]\n'
+      exit 0
+    fi
+    exit 1
+    ;;
+  pull)
+    echo "111111111111: Pulling fs layer"
+    echo "222222222222: Pulling fs layer"
+    echo "333333333333: Pulling fs layer"
+    echo "111111111111: Download complete"
+    sleep 10
+    ;;
+  image)
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+  );
+  let job = UpgradeJob {
+    tag: Some("sha-new".into()),
+    pull: test_policy(),
+    container: Some("target-c".into()),
+    ready: None,
+    expected_image: None,
+    health_url: None,
+    total_timeout_secs: None,
+    pull_stall_timeout_secs: Some(1),
+    pull_max_timeout_secs: Some(10),
+  };
+  let err =
+    prepare(&docker, &job, &Ctx::detached()).await.unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(
+    err
+      .hint
+      .as_deref()
+      .is_some_and(|h| h.contains("镜像已拉取 1/3 层，重试会续传")),
+    "prepare 拉取卡死应带已拉取 1/3 层提示，实际：{err:?}"
+  );
+  let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+  assert!(
+    !log.contains("tag ")
+      && !log.contains("create ")
+      && !log.contains("start "),
+    "拉镜像失败不应影响当前运行容器：\n{log}"
   );
 }

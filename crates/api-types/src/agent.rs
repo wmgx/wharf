@@ -246,6 +246,9 @@ pub enum AgentMsg {
     /// 支持独立助手分步 create/start、健康检查与可靠回滚升级。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_upgrade: bool,
+    /// 支持升级分步拉取镜像（UpgradePrepare）与按层进度判活的无进展超时。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    upgrade_pull_v2: bool,
     /// 支持边缘应用自定义构建镜像、现代包管理器（pnpm/bun/yarn）与 Worker 仅上传版本。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     edge_v2: bool,
@@ -1275,6 +1278,12 @@ pub struct UpgradeJob {
   /// 换容器与就绪等待的总超时秒数；不填由助手采用默认值。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub total_timeout_secs: Option<u64>,
+  /// 拉镜像连续无层进展超时秒数；不填时按原有固定超时行为。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pull_stall_timeout_secs: Option<u64>,
+  /// 拉镜像总时长上限秒数；不填时沿用 `pull.attempt_timeout_secs`。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pull_max_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

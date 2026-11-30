@@ -178,6 +178,25 @@ async fn core_upgrade_job_gates_health_url_by_safe_upgrade_capability()
     new_job.total_timeout_secs,
     Some(UPGRADE_REPLACE_TOTAL_SECS)
   );
+  assert!(new_job.pull_stall_timeout_secs.is_none());
+  assert!(new_job.pull_max_timeout_secs.is_none());
+
+  // 启用 upgrade_pull_v2 能力位后，下发无进展超时与拉取总上限。
+  state.hub.enable_mock_upgrade_pull_v2("home");
+  let pull_v2_job = build_core_upgrade_job(
+    &state,
+    "home",
+    test_pull(),
+    "a".repeat(64),
+  );
+  assert_eq!(
+    pull_v2_job.pull_stall_timeout_secs,
+    Some(PULL_STALL_TIMEOUT.as_secs())
+  );
+  assert_eq!(
+    pull_v2_job.pull_max_timeout_secs,
+    Some(CORE_PULL_TIMEOUT.as_secs())
+  );
 }
 
 #[tokio::test]
@@ -309,4 +328,262 @@ async fn agents_after_persists_before_upgrade_retries_and_reports_missed()
     list[0].subject.as_ref().map(|s| s.name.as_str()),
     Some("s2")
   );
+}
+
+async fn seed_outdated_server(state: &AppState, name: &str) {
+  let name = name.to_string();
+  state
+    .db
+    .call(move |c| {
+      crate::db::apply_write(
+        c,
+        &crate::db::Write::Upsert {
+          kind: "server".into(),
+          name: name.clone(),
+          spec: serde_json::json!({}),
+          meta: serde_json::json!({}),
+        },
+      )?;
+      let report =
+        serde_json::to_string(&wharf_api_types::agent::AgentReport {
+          build: "old1111".into(),
+          ..Default::default()
+        })
+        .map_err(crate::db::json_err)?;
+      c.execute(
+        "INSERT INTO agents (server, report) VALUES (?1, ?2)",
+        rusqlite::params![name, report],
+      )
+      .map_err(crate::db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_upgrade_slow_11m_pull_succeeds_and_uses_short_swap_timeout()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "home").await;
+  let (mut req_rx, _cancel_rx) = state.hub.mock_agent_channel("home");
+  state.hub.enable_mock_safe_upgrade("home");
+  state.hub.enable_mock_upgrade_pull_v2("home");
+
+  let start = tokio::time::Instant::now();
+  let agent = tokio::spawn(async move {
+    // 第一步：UpgradePrepare 单独拉镜像，总上限 30 分钟、无进展 3 分钟。
+    let prep_req = req_rx.recv().await.unwrap();
+    assert_eq!(
+      prep_req.timeout_ms,
+      PULL_MAX_TIMEOUT.as_millis() as u64
+    );
+    let AgentOp::UpgradePrepare(prep_job) = &prep_req.op else {
+      panic!("第一步应为 UpgradePrepare，实际 {:?}", prep_req.op);
+    };
+    assert!(prep_job.container.is_none());
+    assert!(prep_job.expected_image.is_none());
+    assert_eq!(
+      prep_job.pull_stall_timeout_secs,
+      Some(PULL_STALL_TIMEOUT.as_secs())
+    );
+    assert_eq!(
+      prep_job.pull_max_timeout_secs,
+      Some(PULL_MAX_TIMEOUT.as_secs())
+    );
+    prep_req.progress("拉取 ghcr.io/wmgx/wharf-agent:sha-new");
+    for step in 1..=12usize {
+      tokio::time::sleep(Duration::from_secs(55)).await;
+      prep_req.progress(format!("仍在拉取，已用 {step} 分钟"));
+      prep_req.progress(format!(
+        "镜像层：已下载 {step}/12，已解压 {step}/12"
+      ));
+    }
+    prep_req.reply(Ok(json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-new",
+      "image_id": "sha256:new"
+    })));
+
+    // 第二步：Upgrade 换容器携带 expected_image，且使用较短超时（180 秒）。
+    let swap_req = req_rx.recv().await.unwrap();
+    assert_eq!(swap_req.timeout_ms, SWAP_TIMEOUT.as_millis() as u64);
+    let AgentOp::Upgrade(swap_job) = &swap_req.op else {
+      panic!("第二步应为 Upgrade，实际 {:?}", swap_req.op);
+    };
+    assert_eq!(
+      swap_job.expected_image.as_deref(),
+      Some("sha256:new")
+    );
+    assert!(swap_job.pull_stall_timeout_secs.is_none());
+    assert!(swap_job.pull_max_timeout_secs.is_none());
+    assert_eq!(
+      swap_job.total_timeout_secs,
+      Some(UPGRADE_REPLACE_TOTAL_SECS)
+    );
+    swap_req.reply(Ok(json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-new",
+      "started": false
+    })));
+  });
+
+  let cancel = CancellationToken::new();
+  let progress: ProgressFn = Arc::new(|_| {});
+  upgrade_with_timeouts(
+    &state,
+    "home",
+    progress,
+    &cancel,
+    AgentUpgradeTimeouts::default(),
+  )
+  .await
+  .unwrap();
+  agent.await.unwrap();
+  assert!(
+    start.elapsed() >= Duration::from_secs(11 * 60),
+    "11 分钟持续有层进度的拉取不应超时，实际 {:?}",
+    start.elapsed()
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_upgrade_pull_stall_3m_fails_without_swapping_and_reports_layers()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "home").await;
+  let (mut req_rx, mut cancel_rx) =
+    state.hub.mock_agent_channel("home");
+  state.hub.enable_mock_upgrade_pull_v2("home");
+
+  let start = tokio::time::Instant::now();
+  let cancel = CancellationToken::new();
+  let progress: ProgressFn = Arc::new(|_| {});
+  let (res, ()) = tokio::join!(
+    upgrade_with_timeouts(
+      &state,
+      "home",
+      progress,
+      &cancel,
+      AgentUpgradeTimeouts {
+        pull_stall_grace: Duration::ZERO,
+        ..Default::default()
+      },
+    ),
+    async {
+      let prep_req = req_rx.recv().await.unwrap();
+      let prep_id = prep_req.id;
+      assert!(matches!(prep_req.op, AgentOp::UpgradePrepare(_)));
+      tokio::time::sleep(Duration::from_secs(10)).await;
+      prep_req.progress("镜像层：已下载 3/6，已解压 2/6");
+      tokio::select! {
+        cancelled = cancel_rx.recv() => {
+          assert_eq!(cancelled, Some(prep_id), "应通知 agent 取消拉取请求");
+        }
+        () = async {
+          for min in 1..=4u32 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            prep_req.progress(format!("仍在拉取，已用 {min} 分钟"));
+            prep_req.progress("镜像层：已下载 3/6，已解压 2/6");
+          }
+          std::future::pending::<()>().await;
+        } => {}
+      }
+    }
+  );
+  let err = res.unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(
+    err
+      .hint
+      .as_deref()
+      .is_some_and(|h| h.contains("镜像已拉取 3/6 层，重试会续传")),
+    "拉取无进展超时应提示已拉取层数并可续传，实际：{err:?}"
+  );
+  assert!(
+    start.elapsed() >= Duration::from_secs(190)
+      && start.elapsed() < Duration::from_secs(210),
+    "应在无进展 3 分钟时终止，实际 {:?}",
+    start.elapsed()
+  );
+  assert!(
+    req_rx.try_recv().is_err(),
+    "拉镜像超时后不得下发 Upgrade 换容器请求"
+  );
+}
+
+#[tokio::test]
+async fn upgrade_each_surfaces_pull_resume_hint_on_agent_pull_failure()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "home").await;
+  let (mut req_rx, _cancel_rx) = state.hub.mock_agent_channel("home");
+  state.hub.enable_mock_upgrade_pull_v2("home");
+
+  let agent = tokio::spawn(async move {
+    let req = req_rx.recv().await.unwrap();
+    assert!(matches!(req.op, AgentOp::UpgradePrepare(_)));
+    req.progress("镜像层：已下载 4/7，已解压 3/7");
+    req.reply(Err(ApiError::new(
+      ErrorCode::Timeout,
+      "docker pull 连续 180 秒无进展，已终止",
+    )));
+    // 拉镜像失败后不得再发 Upgrade 换容器请求。
+    assert!(req_rx.try_recv().is_err());
+  });
+
+  let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let logs_sink = logs.clone();
+  let progress: ProgressFn = Arc::new(move |line| {
+    logs_sink.lock().unwrap().push(line);
+  });
+  let cancel = CancellationToken::new();
+  let err = upgrade_each(&state, &["home".into()], progress, &cancel)
+    .await
+    .unwrap_err();
+  agent.await.unwrap();
+
+  assert_eq!(err.code, ErrorCode::AgentFailed);
+  assert!(
+    err
+      .hint
+      .as_deref()
+      .is_some_and(|h| h.contains("镜像已拉取 4/7 层，重试会续传")),
+    "upgrade_each 返回错误应带出层数续传提示，实际：{err:?}"
+  );
+  let joined = logs.lock().unwrap().join("\n");
+  assert!(
+    joined.contains("镜像已拉取 4/7 层，重试会续传"),
+    "进度日志应包含层数续传提示，实际：\n{joined}"
+  );
+}
+
+#[tokio::test]
+async fn agent_upgrade_legacy_agent_without_upgrade_pull_v2_uses_single_upgrade()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "legacy").await;
+  let (mut req_rx, _cancel_rx) =
+    state.hub.mock_agent_channel("legacy");
+
+  let agent = tokio::spawn(async move {
+    let req = req_rx.recv().await.unwrap();
+    assert_eq!(
+      req.timeout_ms,
+      LEGACY_PULL_TIMEOUT.as_millis() as u64
+    );
+    let AgentOp::Upgrade(job) = &req.op else {
+      panic!("旧 agent 应沿用单次 Upgrade，实际 {:?}", req.op);
+    };
+    assert!(job.expected_image.is_none());
+    assert!(job.pull_stall_timeout_secs.is_none());
+    assert!(job.pull_max_timeout_secs.is_none());
+    req.reply(Ok(json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-new",
+      "started": false
+    })));
+  });
+
+  let cancel = CancellationToken::new();
+  let progress: ProgressFn = Arc::new(|_| {});
+  upgrade(&state, "legacy", progress, &cancel).await.unwrap();
+  agent.await.unwrap();
 }

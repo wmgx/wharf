@@ -241,6 +241,8 @@ esac
       expected_image: None,
       health_url: None,
       total_timeout_secs: None,
+      pull_stall_timeout_secs: None,
+      pull_max_timeout_secs: None,
     };
     let result =
       crate::upgrade::prepare(&docker, &job, &ctx).await.unwrap();

@@ -64,6 +64,7 @@ fn old_hello_has_no_host_shell_capability() {
     obs_v1,
     host_units_v2,
     safe_upgrade,
+    upgrade_pull_v2,
     edge_v2,
     project_recover_v1,
     gateway_probe,
@@ -112,6 +113,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!obs_v1);
   assert!(!host_units_v2);
   assert!(!safe_upgrade);
+  assert!(!upgrade_pull_v2);
   assert!(!edge_v2);
   assert!(!project_recover_v1);
   assert!(!gateway_probe && !frpc_reload);
@@ -211,6 +213,7 @@ fn old_core_ignores_new_hello_capability() {
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    upgrade_pull_v2: false,
     edge_v2: false,
     project_recover_v1: false,
     key_rotation: true,
@@ -336,6 +339,127 @@ impl Hub {
 
   pub(crate) fn enable_mock_safe_upgrade(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().safe_upgrade = true;
+  }
+
+  pub(crate) fn enable_mock_upgrade_pull_v2(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().upgrade_pull_v2 = true;
+  }
+
+  pub(crate) fn mock_agent_channel(
+    &self,
+    server: &str,
+  ) -> (
+    mpsc::UnboundedReceiver<MockRequest>,
+    mpsc::UnboundedReceiver<u64>,
+  ) {
+    let (ctrl_tx, mut rx) = mpsc::channel(32);
+    let (input_tx, mut input_rx) = mpsc::channel(16);
+    let conn = Conn {
+      conn_id: self.next_conn.fetch_add(1, Ordering::Relaxed),
+      public_key: String::new(),
+      core_probe: false,
+      key_rotation: false,
+      authenticated_core: None,
+      ctrl_tx,
+      input_tx,
+      pending: Default::default(),
+      closed: CancellationToken::new(),
+      rtt_ms: Default::default(),
+      host_shell: false,
+      runtime_v2: false,
+      monitor_v2: false,
+      task_artifacts: false,
+      backfill: false,
+      forward: false,
+      service_checks: false,
+      container_diagnosis: false,
+      access_logs: false,
+      net_probe: false,
+      container_probe: false,
+      ssh_logins: false,
+      gateway_extra_files: false,
+      backup_isolation: false,
+      safe_delete: false,
+      named_networks_v1: false,
+      compose_env_v2: false,
+      safe_host_bind_v2: false,
+      project_files_v2: false,
+      workload_egress_v1: false,
+      service_runtime_opts: true,
+      live_limits_update: true,
+      task_resource_limits: true,
+      data_cleanup: false,
+      exec_v2: false,
+      shared_volumes: false,
+      safe_gateway: false,
+      gateway_probe: false,
+      frpc_reload: false,
+      safe_adopt: false,
+      safe_migrate: false,
+      migrate_v2: false,
+      service_copy: false,
+      crash_guard: false,
+      service_repair: false,
+      data_ops: false,
+      safe_backup: false,
+      backup_move: false,
+      core_move_v1: false,
+      backup_v2: false,
+      build_v2: false,
+      build_v3: false,
+      registry_v1: false,
+      deploy_v2: false,
+      safe_rollback: false,
+      files_v2: false,
+      extra_logs_v1: false,
+      files_upload_v2: false,
+      host_ops_v1: false,
+      service_sessions: false,
+      obs_v1: false,
+      host_units_v2: false,
+      safe_upgrade: false,
+      upgrade_pull_v2: false,
+      edge_v2: false,
+      project_recover_v1: false,
+      upgrade_only: false,
+    };
+    let closed = conn.closed.clone();
+    self.register(server, conn.clone());
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+      let mut input_open = true;
+      loop {
+        let msg = tokio::select! {
+          () = closed.cancelled() => break,
+          msg = rx.recv() => msg,
+          msg = input_rx.recv(), if input_open => {
+            if msg.is_none() {
+              input_open = false;
+            }
+            continue;
+          }
+        };
+        let Some(msg) = msg else {
+          break;
+        };
+        match msg {
+          CoreMsg::Request { id, timeout_ms, op } => {
+            let _ = req_tx.send(MockRequest {
+              id,
+              timeout_ms,
+              op,
+              conn: conn.clone(),
+            });
+          }
+          CoreMsg::Cancel { id } => {
+            let _ = cancel_tx.send(id);
+          }
+          _ => {}
+        }
+      }
+    });
+    (req_rx, cancel_rx)
   }
 
   pub(crate) fn enable_mock_project_recover_v1(&self, server: &str) {
@@ -572,6 +696,7 @@ impl Hub {
         obs_v1: false,
         host_units_v2: false,
         safe_upgrade: false,
+        upgrade_pull_v2: false,
         edge_v2: false,
         project_recover_v1: false,
         upgrade_only: false,
@@ -766,6 +891,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    upgrade_pull_v2: false,
     edge_v2: false,
     project_recover_v1: false,
     upgrade_only: true,
@@ -870,6 +996,7 @@ fn probe_connection(
     obs_v1: false,
     host_units_v2: false,
     safe_upgrade: false,
+    upgrade_pull_v2: false,
     edge_v2: false,
     project_recover_v1: false,
     upgrade_only: false,
@@ -1751,4 +1878,169 @@ fn agent_memory_sync_retries_until_reported_and_caps_attempts() {
     !sync.should_send(next, None, now),
     "达到最大尝试次数后应停止重试"
   );
+}
+
+fn test_upgrade_prepare_op() -> AgentOp {
+  AgentOp::UpgradePrepare(wharf_api_types::agent::UpgradeJob {
+    tag: Some("sha-test".into()),
+    pull: wharf_api_types::agent::PullPolicy {
+      mirrors: Default::default(),
+      mirrors_only: false,
+      attempt_timeout_secs: 1800,
+      git_proxy: None,
+      github_mirror: None,
+      registry_proxy: None,
+      creds: Default::default(),
+    },
+    container: None,
+    ready: None,
+    expected_image: None,
+    health_url: None,
+    total_timeout_secs: None,
+    pull_stall_timeout_secs: Some(180),
+    pull_max_timeout_secs: Some(1800),
+  })
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_timeout_allows_slow_11m_pull_with_advancing_layers()
+{
+  let hub = Hub::new();
+  let (mut req_rx, _cancel_rx) = hub.mock_agent_channel("home");
+  let start = tokio::time::Instant::now();
+  let agent = tokio::spawn(async move {
+    let req = req_rx.recv().await.unwrap();
+    assert_eq!(req.timeout_ms, 1_800_000);
+    req.progress("拉取 ghcr.io/wmgx/wharf-agent:sha-test");
+    // 12 层每层 55 秒 = 11 分钟（超过旧的 600 秒固定上限，但每层间隔 < 3 分钟）。
+    for step in 1..=12usize {
+      tokio::time::sleep(Duration::from_secs(55)).await;
+      req.progress(format!("仍在拉取，已用 {step} 分钟"));
+      req.progress(format!(
+        "镜像层：已下载 {step}/12，已解压 {step}/12"
+      ));
+    }
+    req.reply(Ok(serde_json::json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-test",
+      "image_id": "sha256:new"
+    })));
+  });
+  let mut tracker =
+    crate::agent_upgrade::PullProgressTracker::default();
+  let cancel = CancellationToken::new();
+  let prep: wharf_api_types::agent::UpgradePreparation = hub
+    .call_with_progress_timeout(
+      "home",
+      test_upgrade_prepare_op(),
+      ProgressTimeout {
+        stall: Duration::from_secs(180),
+        max: Duration::from_secs(30 * 60),
+        on_progress: Box::new(move |line| tracker.observe(line)),
+      },
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap();
+  agent.await.unwrap();
+  assert_eq!(prep.image_id.as_deref(), Some("sha256:new"));
+  assert!(
+    start.elapsed() >= Duration::from_secs(11 * 60),
+    "应完整跑过 11 分钟慢拉取，实际 {:?}",
+    start.elapsed()
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_timeout_aborts_after_3m_without_layer_progress() {
+  let hub = Hub::new();
+  let (mut req_rx, mut cancel_rx) = hub.mock_agent_channel("home");
+  let start = tokio::time::Instant::now();
+  let agent = tokio::spawn(async move {
+    let req = req_rx.recv().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    req.progress("镜像层：已下载 2/6，已解压 2/6");
+    // 之后只发心跳行与重复层数行，不能刷新 3 分钟无进展计时器。
+    for min in 1..=4u32 {
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      req.progress(format!("仍在拉取，已用 {min} 分钟"));
+      req.progress("镜像层：已下载 2/6，已解压 2/6");
+    }
+    let _ = req;
+  });
+  let mut tracker =
+    crate::agent_upgrade::PullProgressTracker::default();
+  let cancel = CancellationToken::new();
+  let err = hub
+    .call_with_progress_timeout::<wharf_api_types::agent::UpgradePreparation>(
+      "home",
+      test_upgrade_prepare_op(),
+      ProgressTimeout {
+        stall: Duration::from_secs(180),
+        max: Duration::from_secs(30 * 60),
+        on_progress: Box::new(move |line| tracker.observe(line)),
+      },
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(
+    err.message.contains("连续 180 秒无进展"),
+    "实际错误：{err}"
+  );
+  assert!(
+    cancel_rx.recv().await.is_some(),
+    "无进展超时后应向 agent 发送 Cancel"
+  );
+  let elapsed = start.elapsed();
+  assert!(
+    elapsed >= Duration::from_secs(190)
+      && elapsed < Duration::from_secs(210),
+    "应在最后一次进展后约 180 秒触发超时，实际 {elapsed:?}"
+  );
+  agent.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_timeout_enforces_30m_total_cap() {
+  let hub = Hub::new();
+  let (mut req_rx, mut cancel_rx) = hub.mock_agent_channel("home");
+  let start = tokio::time::Instant::now();
+  let agent = tokio::spawn(async move {
+    let req = req_rx.recv().await.unwrap();
+    for step in 1..=40usize {
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      req.progress(format!(
+        "镜像层：已下载 {step}/100，已解压 {step}/100"
+      ));
+    }
+    let _ = req;
+  });
+  let mut tracker =
+    crate::agent_upgrade::PullProgressTracker::default();
+  let cancel = CancellationToken::new();
+  let err = hub
+    .call_with_progress_timeout::<wharf_api_types::agent::UpgradePreparation>(
+      "home",
+      test_upgrade_prepare_op(),
+      ProgressTimeout {
+        stall: Duration::from_secs(180),
+        max: Duration::from_secs(30 * 60),
+        on_progress: Box::new(move |line| tracker.observe(line)),
+      },
+      None,
+      &cancel,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(cancel_rx.recv().await.is_some());
+  assert!(
+    start.elapsed() >= Duration::from_secs(30 * 60),
+    "应在达到 30 分钟总上限后终止，实际 {:?}",
+    start.elapsed()
+  );
+  agent.abort();
 }
