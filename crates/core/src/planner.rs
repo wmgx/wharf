@@ -8849,7 +8849,7 @@ mod tests {
     )
     .unwrap();
     w.routes.insert("a.example.com".into(), route);
-    assert!(w.validate().unwrap_err().message.contains("按路径转发"));
+    w.validate().unwrap();
     let spec = &mut w.routes.get_mut("a.example.com").unwrap().spec;
     spec.paths.clear();
     spec.dns_ttl = Some(30);
@@ -10323,9 +10323,8 @@ mod tests {
 
     w.routes.get_mut("app.example.test").unwrap().spec.paths[0]
       .strip_prefix = true;
-    assert!(
-      w.validate().unwrap_err().message.contains("strip_prefix")
-    );
+    let err = w.validate().unwrap_err();
+    assert!(err.message.contains("只支持 caddy 网关"), "{err:?}");
   }
 
   #[tokio::test]

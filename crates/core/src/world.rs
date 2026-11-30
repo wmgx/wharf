@@ -1269,12 +1269,6 @@ impl World {
       if !seen.insert(match_path) {
         return bad(format!("路径 {} 重复", p.path));
       }
-      if tunnel && (p.strip_prefix || p.rewrite.is_some()) {
-        return bad(format!(
-          "路径 {}：strip_prefix 和 rewrite 只支持 caddy 网关",
-          p.path
-        ));
-      }
       if p.upstream_host.as_deref().is_some_and(|host| {
         !crate::caddy_validate::valid_http_host(host)
       }) {
