@@ -50,6 +50,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "public_service_bind_result",
       schema_for!(public_service::BindPublicServiceResult),
     ),
+    (
+      "public_service_usage",
+      schema_for!(public_service::PublicServiceUsageReport),
+    ),
     ("file_entry", schema_for!(wharf_api_types::agent::FileEntry)),
     (
       "file_tail",
@@ -545,6 +549,7 @@ mod tests {
     assert!(all.contains_key("public_service_summary"));
     assert!(all.contains_key("public_service_binding"));
     assert!(all.contains_key("public_service_bind_result"));
+    assert!(all.contains_key("public_service_usage"));
     let plan_schema = serde_json::to_value(&all["plan"]).unwrap();
     assert!(
       super::paths(&plan_schema)

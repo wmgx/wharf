@@ -9,6 +9,10 @@ use crate::{
 use super::{
   PublicServiceConfig, PublicServiceSource, S3AdminMode,
   SavePublicServiceRequest, default_s3_region,
+  extended::{
+    validate_llm_config, validate_postgres_config,
+    validate_redis_config,
+  },
 };
 
 pub const PUBSVC_SECRET_PREFIX: &str = "PUBSVC_";
@@ -95,7 +99,7 @@ pub fn validate_env_prefix(raw: &str) -> Result<String, ApiError> {
   }
 }
 
-fn check_http_url(
+pub(super) fn check_http_url(
   field: &str,
   raw: &str,
 ) -> Result<String, ApiError> {
@@ -357,6 +361,15 @@ impl SavePublicServiceRequest {
             }
           }
         }
+      }
+      PublicServiceConfig::Postgres(cfg) => {
+        validate_postgres_config(cfg, is_external)?;
+      }
+      PublicServiceConfig::Redis(cfg) => {
+        validate_redis_config(cfg, is_external)?;
+      }
+      PublicServiceConfig::Llm(cfg) => {
+        validate_llm_config(cfg, is_external)?;
       }
     }
     Ok(())

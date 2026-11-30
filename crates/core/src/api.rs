@@ -351,10 +351,18 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::public_services::list_bindings),
     )
     .route(
+      "/api/public-services/usage",
+      get(crate::public_services::get_usage),
+    )
+    .route(
       "/api/public-services/{name}",
       get(crate::public_services::show)
         .put(crate::public_services::update)
         .delete(crate::public_services::delete),
+    )
+    .route(
+      "/api/public-services/{name}/usage",
+      get(crate::public_services::get_provider_usage),
     )
     .route(
       "/api/public-services/{name}/bind",

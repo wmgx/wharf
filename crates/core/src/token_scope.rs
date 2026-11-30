@@ -996,6 +996,8 @@ fn scoped_token_cannot_access_pubsvc_and_allows_own_service_revoke() {
     (Method::GET, "/api/public-services"),
     (Method::GET, "/api/public-services/mail"),
     (Method::GET, "/api/public-services/bindings"),
+    (Method::GET, "/api/public-services/usage"),
+    (Method::GET, "/api/public-services/mail/usage"),
     (Method::POST, "/api/public-services"),
     (Method::PUT, "/api/public-services/mail"),
     (Method::DELETE, "/api/public-services/mail"),

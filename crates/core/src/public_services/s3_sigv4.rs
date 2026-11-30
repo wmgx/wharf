@@ -343,3 +343,82 @@ pub(super) async fn empty_and_delete_bucket(
     ),
   ))
 }
+
+pub(super) struct BucketUsage {
+  pub bytes: u64,
+  pub objects: u64,
+  pub truncated: bool,
+}
+
+/// 分页统计 S3 存储桶的对象总数与占用字节数（受 `MAX_LIST_PAGES` 保护避免超时）。
+pub(super) async fn bucket_usage(
+  client: &reqwest::Client,
+  target: SigV4Target<'_>,
+  bucket: &str,
+  cancel: &CancellationToken,
+) -> Result<BucketUsage, ApiError> {
+  let bucket_path = format!("/{bucket}");
+  let mut continuation: Option<String> = None;
+  let mut bytes: u64 = 0;
+  let mut objects: u64 = 0;
+  let mut truncated = false;
+  for page in 0..MAX_LIST_PAGES {
+    let mut q: Vec<(&str, &str)> = vec![("list-type", "2")];
+    if let Some(tok) = continuation.as_deref() {
+      q.push(("continuation-token", tok));
+    }
+    let (status, body) = sigv4_request(
+      client,
+      target,
+      Method::GET,
+      &bucket_path,
+      &q,
+      vec![],
+      cancel,
+    )
+    .await?;
+    if status.as_u16() == 404 {
+      return Err(ApiError::not_found(format!(
+        "S3 存储桶 {bucket} 不存在"
+      )));
+    }
+    if !status.is_success() {
+      return Err(ApiError::new(
+        ErrorCode::Provider,
+        format!(
+          "统计 S3 存储桶 {bucket} 占用失败（HTTP {}）",
+          status.as_u16()
+        ),
+      ));
+    }
+    let sizes = xml_tag_values(&body, "Size");
+    let keys = xml_tag_values(&body, "Key");
+    objects = objects.saturating_add(keys.len() as u64);
+    for s in sizes {
+      if let Ok(n) = s.trim().parse::<u64>() {
+        bytes = bytes.saturating_add(n);
+      }
+    }
+    let is_more = xml_tag_values(&body, "IsTruncated")
+      .first()
+      .is_some_and(|v| v == "true");
+    if !is_more {
+      break;
+    }
+    if page + 1 == MAX_LIST_PAGES {
+      truncated = true;
+      break;
+    }
+    continuation = xml_tag_values(&body, "NextContinuationToken")
+      .into_iter()
+      .next();
+    if continuation.is_none() {
+      break;
+    }
+  }
+  Ok(BucketUsage {
+    bytes,
+    objects,
+    truncated,
+  })
+}
