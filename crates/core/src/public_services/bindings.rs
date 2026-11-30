@@ -66,7 +66,7 @@ pub async fn list_bindings(
 ) -> ApiResult<Vec<PublicServiceBindingView>> {
   auth.require(Perm::Read)?;
   require_unscoped(&auth)?;
-  let bindings = s.db.call(load_bindings).await?;
+  let bindings = s.db.call(|c| load_bindings(c)).await?;
   let list = bindings
     .into_iter()
     .filter(|b| {

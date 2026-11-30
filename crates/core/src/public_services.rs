@@ -36,9 +36,8 @@ use wharf_api_types::{
 
 #[cfg(test)]
 pub(crate) use bindings::BriefQuery;
-pub use bindings::{
-  bind, list_bindings, revoke_binding_step, unbind,
-};
+pub(crate) use bindings::revoke_binding_step;
+pub use bindings::{bind, list_bindings, unbind};
 
 use crate::{
   api::{ApiResult, check_secret_name, service_not_found},

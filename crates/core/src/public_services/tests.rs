@@ -421,7 +421,7 @@ async fn public_service_crud_and_binding_guard() {
   assert_eq!(before_spec, after_spec);
 
   // 管理员密钥出现在 all_secret_refs，不被误判为孤儿密钥
-  let refs = state.db.call(all_secret_refs).await.unwrap();
+  let refs = state.db.call(|c| all_secret_refs(c)).await.unwrap();
   assert_eq!(
     refs.get("SMTP_ADMIN_PASS"),
     Some(&vec!["mail".to_string()])
