@@ -1,6 +1,8 @@
 use std::{
+  collections::BTreeMap,
   fs::{self, OpenOptions},
   io::{ErrorKind, Read, Seek, SeekFrom},
+  net::IpAddr,
   os::unix::fs::OpenOptionsExt,
   path::Path,
 };
@@ -12,6 +14,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   access_logs::{
     AccessLogEntry, AccessLogsRequest, AccessLogsResult, MAX_TAIL,
+    ScannerIp, ScannerStats,
   },
   validate_name,
 };
@@ -30,6 +33,8 @@ struct Row {
   status: u16,
   duration: f64,
   size: u64,
+  #[serde(flatten)]
+  extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -122,8 +127,10 @@ fn scan(
 ) -> Result<AccessLogsResult, ApiError> {
   let mut result = AccessLogsResult {
     missing: true,
+    scanner_stats: job.scanners.then(ScannerStats::default),
     ..Default::default()
   };
+  let mut ips = BTreeMap::<IpAddr, usize>::new();
   check_cancel(cancel)?;
   match dir.canonicalize() {
     Ok(path) if path == dir => {}
@@ -180,7 +187,7 @@ fn scan(
     result.scanned_files += 1;
     result.missing = false;
     let mut offset = meta.len();
-    if tail == 0 {
+    if tail == 0 && !job.scanners {
       if offset > 0 {
         result.truncated = true;
         break;
@@ -222,13 +229,28 @@ fn scan(
           if cutoff.is_some_and(|cutoff| row.ts < cutoff) {
             break 'files;
           }
-          if let Some(entry) = filter(row, job) {
-            result.entries.push(entry);
+          let blocked = job.scanners
+            && row.status == 404
+            && row.extra.iter().any(|(key, value)| {
+              key.starts_with("wharf_scanner_")
+                && value.as_str() == Some("1")
+            });
+          if (!job.scanners || blocked)
+            && let Some(entry) = filter(row, job)
+          {
+            if let Some(stats) = &mut result.scanner_stats {
+              stats.blocked += 1;
+              if let Ok(ip) = entry.client_ip.parse() {
+                *ips.entry(ip).or_default() += 1;
+              }
+            } else {
+              result.entries.push(entry);
+            }
           }
         } else {
           result.skipped += 1;
         }
-        if result.entries.len() == tail
+        if (!job.scanners && result.entries.len() == tail)
           || result.scanned_lines == MAX_LINES
         {
           break 'files;
@@ -241,7 +263,20 @@ fn scan(
   }
   result.truncated |= scanned_bytes == MAX_BYTES
     || result.scanned_lines == MAX_LINES
-    || (tail > 0 && result.entries.len() == tail);
+    || (!job.scanners && tail > 0 && result.entries.len() == tail);
+  if let Some(stats) = &mut result.scanner_stats {
+    let mut top_ips: Vec<_> = ips.into_iter().collect();
+    top_ips
+      .sort_by_key(|&(ip, count)| (std::cmp::Reverse(count), ip));
+    stats.top_ips = top_ips
+      .into_iter()
+      .take(20)
+      .map(|(ip, count)| ScannerIp {
+        ip: ip.to_string(),
+        count,
+      })
+      .collect();
+  }
   // 并发请求可能不按时间戳写入。
   result.entries.reverse();
   result.entries.sort_by_key(|entry| entry.ts);
@@ -299,6 +334,43 @@ mod tests {
   use super::*;
 
   #[test]
+  fn scanner_stats_counts_marked_responses_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let row = |fields: &str| {
+      format!(
+        r#"{{"ts":1795607669.0,"request":{{"host":"a.test","method":"GET","uri":"/x","client_ip":"203.0.113.1"}},"status":404,"duration":0.1,"size":0{fields}}}"#
+      )
+    };
+    fs::write(
+      dir.join("access.log"),
+      format!(
+        "{}\n{}\n{}\n",
+        row(""),
+        row(r#","wharf_scanner_path":"1","wharf_scanner_ua":"1""#),
+        row(r#","wharf_scanner_ua":"1""#)
+      ),
+    )
+    .unwrap();
+    let job = AccessLogsRequest {
+      gateway: "edge".into(),
+      host: None,
+      status: None,
+      path: None,
+      method: None,
+      since: None,
+      tail: 1,
+      scanners: true,
+    };
+    let result = scan(&dir, &job, &CancellationToken::new()).unwrap();
+    assert!(!result.truncated);
+    let stats = result.scanner_stats.unwrap();
+    assert_eq!(stats.blocked, 2);
+    assert_eq!(stats.top_ips[0].ip, "203.0.113.1");
+    assert_eq!(stats.top_ips[0].count, 2);
+  }
+
+  #[test]
   fn scans_newest_file_and_stops_before_rotation() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
@@ -324,6 +396,7 @@ mod tests {
     .unwrap();
     let mut job = AccessLogsRequest {
       gateway: "edge".into(),
+      scanners: false,
       host: Some("a.test".into()),
       status: Some(vec![(500, 599)]),
       path: None,

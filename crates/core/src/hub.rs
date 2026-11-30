@@ -98,6 +98,7 @@ struct Conn {
   ssh_logins: bool,
   gateway_extra_files: bool,
   gateway_certs: bool,
+  gateway_snippets: bool,
   gateway_runtime: bool,
   backup_isolation: bool,
   safe_delete: bool,
@@ -1015,6 +1016,12 @@ impl Hub {
     lock(&self.conns)
       .get(server)
       .is_some_and(|c| !c.upgrade_only && c.gateway_runtime)
+  }
+
+  pub fn gateway_snippets(&self, server: &str) -> Option<bool> {
+    lock(&self.conns)
+      .get(server)
+      .map(|conn| !conn.upgrade_only && conn.gateway_snippets)
   }
 
   pub fn gateway_certs(&self, server: &str) -> Option<bool> {
@@ -2382,6 +2389,7 @@ async fn handle_socket(
     ssh_logins,
     gateway_extra_files,
     gateway_certs,
+    gateway_snippets,
     gateway_runtime,
     core_probe,
     backup_isolation,
@@ -2600,6 +2608,7 @@ async fn handle_socket(
     ssh_logins,
     gateway_extra_files,
     gateway_certs,
+    gateway_snippets,
     gateway_runtime,
     backup_isolation,
     safe_delete,

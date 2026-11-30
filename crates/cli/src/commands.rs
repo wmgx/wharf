@@ -5971,6 +5971,12 @@ async fn gateway(
         Ok(())
       }
     }
+    GatewayCmd::Snippet(args) => {
+      crate::gateway_snippets::snippet(c, args, j).await
+    }
+    GatewayCmd::Scanners(args) => {
+      crate::gateway_snippets::scanners(c, args, j).await
+    }
     GatewayCmd::Logs(args) => {
       crate::access_logs::gateway(c, args, j).await
     }
@@ -6374,6 +6380,9 @@ async fn gateway(
             acme_ca: None,
             tls_cert: None,
             tls_key: None,
+            snippets: Default::default(),
+            extra_d: Default::default(),
+            scanner: None,
             tunnel_protocol: tunnel_protocol.unwrap_or_default(),
             tunnel_origin,
           }
@@ -7281,6 +7290,8 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     RouteCmd::Caddy {
       name,
       file,
+      snippet,
+      clear_snippets,
       off,
       apply,
     } => {
@@ -7296,31 +7307,49 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             .suggest("wharf route list")
         })?
         .spec;
-      if file.is_none() && !off {
+      if file.is_none()
+        && !off
+        && snippet.is_empty()
+        && !clear_snippets
+      {
         apply.check_read_only()?;
-        out(j, &serde_json::json!({ "caddy": spec.caddy }), |_| {
-          match &spec.caddy {
-            Some(text) => print!("{text}"),
-            None => println!("没有自定义配置"),
-          }
-        });
+        out(
+          j,
+          &serde_json::json!({ "caddy": spec.caddy, "snippets": spec.snippets }),
+          |_| {
+            for name in &spec.snippets {
+              println!("引用片段 {name}");
+            }
+            match &spec.caddy {
+              Some(text) => print!("{text}"),
+              None => println!("没有自定义配置"),
+            }
+          },
+        );
         return Ok(());
       }
-      spec.caddy = match file {
-        None => None,
-        Some(path) => {
-          let text = (if path == "-" {
-            std::io::read_to_string(std::io::stdin())
-          } else {
-            std::fs::read_to_string(&path)
-          })
-          .map_err(|e| {
-            ApiError::invalid(format!("读不了文件 {path}：{e}"))
-              .with_hint("检查路径；从标准输入读用 --file -")
-          })?;
-          (!text.trim().is_empty()).then_some(text)
-        }
-      };
+      if clear_snippets {
+        spec.snippets.clear();
+      } else if !snippet.is_empty() {
+        spec.snippets = snippet;
+      }
+      if file.is_some() || off {
+        spec.caddy = match file {
+          None => None,
+          Some(path) => {
+            let text = (if path == "-" {
+              std::io::read_to_string(std::io::stdin())
+            } else {
+              std::fs::read_to_string(&path)
+            })
+            .map_err(|e| {
+              ApiError::invalid(format!("读不了文件 {path}：{e}"))
+                .with_hint("检查路径；从标准输入读用 --file -")
+            })?;
+            (!text.trim().is_empty()).then_some(text)
+          }
+        };
+      }
       changes(
         c,
         vec![Change::UpsertRoute {

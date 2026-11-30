@@ -32,6 +32,9 @@ pub struct GatewayArgs {
   /// 查看访问日志。例：wharf gateway logs edge --access --host blog.example.com --status 5xx。
   #[arg(long, conflicts_with_all = ["grep", "errors", "max_line", "until", "exclude", "regex", "after_context", "before_context", "context", "where_exprs", "cols"])]
   access: bool,
+  /// 统计访问日志里的扫描拦截次数和前 20 个来源。
+  #[arg(long, requires = "access")]
+  scanners: bool,
   /// 仅查看此域名，需要 --access。
   #[arg(long)]
   host: Option<String>,
@@ -83,6 +86,7 @@ pub async fn gateway(
       args.logs.tail,
       args.logs.since.as_deref(),
       args.host.as_deref(),
+      args.scanners,
       &args.filters,
       args.logs.filters.sanitize,
       json,
@@ -105,6 +109,7 @@ pub async fn route(
     args.tail,
     args.since.as_deref(),
     None,
+    false,
     &args.filters,
     args.sanitize,
     json,
@@ -119,6 +124,7 @@ async fn show(
   tail: u32,
   since: Option<&str>,
   host: Option<&str>,
+  scanners: bool,
   filters: &Filters,
   sanitize: bool,
   json: bool,
@@ -135,6 +141,9 @@ async fn show(
       path.push_str(&format!("&{key}={}", seg(value)));
     }
   }
+  if scanners {
+    path.push_str("&scanners=true");
+  }
   if sanitize {
     path.push_str("&sanitize=true");
   }
@@ -142,6 +151,16 @@ async fn show(
   out(json, &result, |result| {
     for warning in &result.warnings {
       eprintln!("{warning}");
+    }
+    if let Some(stats) = &result.scanner_stats {
+      println!("拦截 {} 次", stats.blocked);
+      for source in &stats.top_ips {
+        println!("{}  {}", source.ip, source.count);
+      }
+      if result.truncated {
+        println!("扫描到上限，缩小 --since 再查");
+      }
+      return;
     }
     for entry in &result.entries {
       let query_prefix =

@@ -489,6 +489,44 @@ pub fn mark_plan(
   for item in items {
     if item.layer == Layer::Config
       && let Some(name) = item.address.strip_prefix("gateway/")
+    {
+      let before = current.gateways.get(name).map(|row| &row.spec);
+      let after = desired.gateways.get(name).map(|row| &row.spec);
+      let managed = |spec: Option<&GatewaySpec>| {
+        spec.is_some_and(|spec| !spec.extra_d.is_empty())
+      };
+      if (managed(before) || managed(after))
+        && match (before, after) {
+          (Some(before), Some(after)) => {
+            before.server != after.server
+              || before.extra_d != after.extra_d
+          }
+          _ => true,
+        }
+      {
+        let reason = "修改或迁移宿主机上的 Caddy 托管片段";
+        item.host_access.push(reason.into());
+        if !item.impacts.contains(&Impact::Privilege) {
+          item.impacts.push(Impact::Privilege);
+        }
+        let servers: BTreeSet<_> = [before, after]
+          .into_iter()
+          .flatten()
+          .map(|spec| spec.server.clone())
+          .collect();
+        requirements.extend(servers.into_iter().map(|server| {
+          HostRequirement {
+            address: item.address.clone(),
+            server,
+            cap: HostCap::HostExec,
+            reason: reason.into(),
+          }
+        }));
+      }
+    }
+
+    if item.layer == Layer::Config
+      && let Some(name) = item.address.strip_prefix("gateway/")
       && layer4_changed(current, desired, name)
       && !item.impacts.contains(&Impact::Public)
     {

@@ -95,6 +95,16 @@ fn custom_caddy_requires_admin_to_change() {
     ErrorCode::Forbidden
   );
   assert!(require_route_caddy(&plan, true).is_ok());
+  plan.items[0].address = "gateway/edge".into();
+  plan.items[0].before =
+    Some(json!({"server":"s1", "extra_d":{"site":"demo"}}));
+  plan.items[0].after =
+    Some(json!({"server":"s2", "extra_d":{"site":"demo"}}));
+  assert_eq!(
+    require_route_caddy(&plan, false).unwrap_err().code,
+    ErrorCode::Forbidden
+  );
+  assert!(require_route_caddy(&plan, true).is_ok());
 }
 
 #[test]

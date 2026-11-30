@@ -358,6 +358,8 @@ fn read_when_no_args(command: &str) -> bool {
       | "gateway wildcard"
       | "gateway acme"
       | "gateway cert"
+      | "gateway snippet"
+      | "gateway scanners"
       | "gateway error-page"
       | "gateway trusted-proxies"
       | "gateway timeouts"

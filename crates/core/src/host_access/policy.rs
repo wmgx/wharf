@@ -199,6 +199,17 @@ pub fn require_plan_host(
     return require_legacy_replan(plan, steps);
   };
   if human {
+    for req in reqs.iter().filter(|req| req.cap == HostCap::HostExec)
+    {
+      let settings =
+        current.servers.get(&req.server).map(|row| &row.settings);
+      require_enabled(
+        HostCap::HostTerminal,
+        &req.server,
+        settings,
+        &req.reason,
+      )?;
+    }
     return Ok(());
   }
   for item in &plan.items {

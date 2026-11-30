@@ -16,6 +16,27 @@ use crate::{
   world::{World, gateway_project},
 };
 
+pub(crate) fn require_snippet_agent(
+  hub: &crate::hub::Hub,
+  spec: &GatewaySpec,
+  require_online: bool,
+) -> Result<(), ApiError> {
+  if !spec.extra_d.is_empty()
+    && !hub
+      .gateway_snippets(&spec.server)
+      .unwrap_or(!require_online)
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "服务器 {} 的 agent 不支持 Caddy 托管片段",
+        spec.server
+      ))
+      .suggest(format!("wharf server upgrade {}", spec.server)),
+    );
+  }
+  Ok(())
+}
+
 pub(super) async fn caddyfile_for_apply(
   state: &AppState,
   run_id: &str,
@@ -25,6 +46,7 @@ pub(super) async fn caddyfile_for_apply(
   mut rendered: GatewayRender,
 ) -> Result<GatewayRender, ApiError> {
   let gw_spec = &world.gateways[gateway].spec;
+  require_snippet_agent(&state.hub, gw_spec, true)?;
   load_custom_certs(state, gw_spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {
     let server = &gw_spec.server;
@@ -187,6 +209,7 @@ pub(crate) async fn reload_caddy_gateway(
     ApiError::not_found(format!("网关 {gateway} 不存在"))
   })?;
   let server = &gw.spec.server;
+  require_snippet_agent(&state.hub, &gw.spec, true)?;
   let mut rendered = snapshot::gateway_render(world, net, gateway)?;
   load_custom_certs(state, &gw.spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {

@@ -2652,6 +2652,13 @@ pub fn caddyfile_with_layer4(
   if sites.iter().any(route_rules::needs_respond_order) {
     out.push_str("\torder respond before basic_auth\n");
   }
+  if spec.scanner.as_ref().is_some_and(|scanner| scanner.stats)
+    && sites.iter().any(|site| {
+      site.block_scanners && !site.disabled && !site.offline
+    })
+  {
+    out.push_str("\torder log_append before respond\n");
+  }
   if sites.iter().any(|s| {
     !s.disabled
       && !s.offline
@@ -2733,12 +2740,51 @@ pub fn caddyfile_with_layer4(
     .iter()
     .any(|s| !s.disabled && !s.offline && s.block_scanners)
   {
-    out.push_str(&format!(
-      "\n(wharf_scanners) {{\n\t@wharf_scanner_path path {SCANNER_PATHS}\n\t@wharf_scanner_ua header_regexp User-Agent \"{SCANNER_UA}\"\n\trespond @wharf_scanner_path 404\n\trespond @wharf_scanner_ua 404\n}}\n"
-    ));
+    out.push_str(&format!("\n(wharf_scanners) {{\n\t@wharf_scanner_path path {SCANNER_PATHS}"));
+    if let Some(scanner) = &spec.scanner {
+      for path in &scanner.paths {
+        out.push(' ');
+        out.push_str(path);
+      }
+    }
+    out.push_str(&format!("\n\t@wharf_scanner_ua header_regexp User-Agent \"{SCANNER_UA}\"\n"));
+    if let Some(scanner) = &spec.scanner {
+      for (index, ua) in scanner.user_agents.iter().enumerate() {
+        let pattern = regex::escape(ua);
+        out.push_str(&format!("\t@wharf_scanner_ua_{index} header_regexp User-Agent \"(?i){pattern}\"\n"));
+      }
+    }
+    let stats = spec.scanner.as_ref().is_some_and(|s| s.stats);
+    let ua_count =
+      spec.scanner.as_ref().map_or(0, |s| s.user_agents.len());
+    for matcher in [
+      "wharf_scanner_path".to_owned(),
+      "wharf_scanner_ua".to_owned(),
+    ]
+    .into_iter()
+    .chain(
+      (0..ua_count).map(|index| format!("wharf_scanner_ua_{index}")),
+    ) {
+      if stats {
+        out.push_str(&format!(
+          "\tlog_append @{matcher} {matcher} 1\n"
+        ));
+      }
+      out.push_str(&format!("\trespond @{matcher} 404\n"));
+    }
+    out.push_str("}\n");
   }
   route_rules::render_global_snippets(&mut out, sites);
+  for (key, body) in &spec.snippets {
+    out.push_str(&format!("\n(wharf_user_{key}) {{\n{body}\n}}\n"));
+  }
   out.push_str("\nimport /etc/caddy/extra.d/*.caddy\n");
+  for (key, content) in &spec.extra_d {
+    out.push_str(&format!(
+      "import /etc/caddy/extra.d/wharf-managed/{key}.caddy # {}\n",
+      hash(content)
+    ));
+  }
   let scheme = match spec.tls {
     GatewayTls::Off => "http://",
     _ => "",
@@ -4384,6 +4430,9 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      snippets: Default::default(),
+      extra_d: Default::default(),
+      scanner: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
@@ -4636,6 +4685,9 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      snippets: Default::default(),
+      extra_d: Default::default(),
+      scanner: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
@@ -4683,6 +4735,9 @@ mod tests {
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      snippets: Default::default(),
+      extra_d: Default::default(),
+      scanner: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };

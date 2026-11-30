@@ -1466,11 +1466,28 @@ fn gateway_render_inner(
       tls_cert,
       rate_limit: route.spec.rate_limit,
       block_scanners: route.spec.block_scanners,
-      custom: route
-        .spec
-        .caddy
-        .clone()
-        .filter(|c| !c.trim().is_empty()),
+      custom: if route.spec.snippets.is_empty() {
+        route.spec.caddy.clone().filter(|c| !c.trim().is_empty())
+      } else {
+        let imports = route
+          .spec
+          .snippets
+          .iter()
+          .map(|key| format!("import wharf_user_{key}"))
+          .collect::<Vec<_>>()
+          .join("\n");
+        Some(
+          match route
+            .spec
+            .caddy
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+          {
+            Some(custom) => format!("{imports}\n{custom}"),
+            None => imports,
+          },
+        )
+      },
       redirect: None,
       redirect_status: None,
       default_path: route.spec.default_path.clone(),
@@ -1719,7 +1736,17 @@ fn gateway_render_inner(
     needs_link_cert,
     custom_certs,
     secret_hash_tags,
-    extra_files: BTreeMap::new(),
+    extra_files: gateway
+      .spec
+      .extra_d
+      .iter()
+      .map(|(key, content)| {
+        (
+          format!("extra.d/wharf-managed/{key}.caddy"),
+          content.clone(),
+        )
+      })
+      .collect(),
   })
 }
 
