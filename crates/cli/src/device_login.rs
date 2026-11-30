@@ -94,7 +94,7 @@ fn local_hostname() -> Option<String> {
     })
 }
 
-fn try_open_browser(url: &str) {
+pub(crate) fn try_open_browser(url: &str) {
   if std::env::var_os("WHARF_NO_BROWSER").is_some()
     || std::env::var_os("SSH_CONNECTION").is_some()
   {

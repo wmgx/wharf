@@ -24,6 +24,7 @@ mod config_cmd;
 mod connect;
 mod core_export;
 mod core_move;
+mod cp;
 mod data_cleanup;
 mod data_sync;
 mod defaults;
@@ -66,6 +67,7 @@ mod selfcmd;
 mod server;
 mod service_checks;
 mod share;
+mod shell_tty;
 mod sso_ops;
 mod task;
 mod task_artifacts;
@@ -519,12 +521,23 @@ pub enum Command {
   },
   /// 在宿主机执行一次非交互 shell 命令。
   Exec {
-    server: String,
+    #[arg(required_unless_present_any = ["servers", "all"], conflicts_with_all = ["servers", "all"])]
+    server: Option<String>,
+    /// 指定多台机器，逗号分隔。
+    #[arg(long, value_delimiter = ',', conflicts_with = "all")]
+    servers: Vec<String>,
+    /// 对全部已纳管机器逐台执行。
+    #[arg(long)]
+    all: bool,
     #[command(flatten)]
     args: exec_command::ExecArgs,
     #[arg(last = true, required_unless_present = "script")]
     command: Option<String>,
   },
+  /// 在宿主机之间或本机与宿主机之间复制普通文件，同名目标会被覆盖。
+  Cp { source: String, target: String },
+  /// 在浏览器中以人类会话打开宿主机终端。
+  Shell { server: String },
   /// 操作记录和登录记录：谁在什么时候做了什么。
   Audit(audit::AuditArgs),
   /// 查看资源被哪些对象引用。
@@ -1337,9 +1350,32 @@ pub enum ServerCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+  /// 生成加入命令，机器上线后预览基线与网络配置。
+  Onboard {
+    name: String,
+    #[arg(long)]
+    copy_from: String,
+    #[arg(long, value_parser = ["auto", "tailscale", "lan", "public"])]
+    network: Option<String>,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=600))]
+    wait_online: u64,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
+  /// 改名并更新现有配置中的机器引用。
+  Rename {
+    name: String,
+    to: String,
+  },
   /// 删除服务器（上面不能还有服务和网关）。
   Rm {
     name: String,
+    /// 报废机离线时撤销接入，保留配置及历史。
+    #[arg(long)]
+    force: bool,
+    /// 确认执行预览中的强制退役。
+    #[arg(long, requires = "force")]
+    apply: bool,
   },
   /// 机器基线：不带设置参数时立即检查并列出差异；带参数时修改基线，--apply 时纠正。
   /// 有差异时只加 --apply 也会纠正。不管 ssh 和防火墙。
@@ -1435,6 +1471,12 @@ pub enum ServerCmd {
 // 只在启动时解析一次，变体大小无所谓。
 #[allow(clippy::large_enum_variant)]
 pub enum ServiceCmd {
+  /// 在当前 TTY 打开容器终端。
+  Shell {
+    name: String,
+    #[arg(long)]
+    container: Option<String>,
+  },
   /// 查看或同步服务环境变量。
   Env(env_sync::ServiceEnvArgs),
   /// 从服务容器的网络探测一个目标。

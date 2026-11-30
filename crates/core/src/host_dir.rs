@@ -7,13 +7,19 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
   Extension, Json,
+  body::Body,
   extract::{Path, Query, State},
+  http::Method,
+  response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
-  agent::{AgentOp, HostPackJob, HostSession, PackedUpload},
+  agent::{
+    AgentOp, FILE_CHUNK, FilesOp, HostPackJob, HostSession,
+    PackedUpload,
+  },
   view::Perm,
 };
 
@@ -60,6 +66,8 @@ pub async fn check_server(
 pub struct DirQuery {
   #[serde(default = "root")]
   path: String,
+  #[serde(default)]
+  file: bool,
 }
 
 fn root() -> String {
@@ -72,7 +80,11 @@ pub async fn list(
   auth: Auth,
   Path(name): Path<String>,
   Query(q): Query<DirQuery>,
-) -> ApiResult<Vec<String>> {
+  Extension(audit): Extension<crate::audit::AuditSlot>,
+) -> Result<Response, AppError> {
+  if q.file {
+    return download(s, auth, name, q.path, audit).await;
+  }
   check_server(
     &s,
     &auth,
@@ -85,17 +97,137 @@ pub async fn list(
   .await?;
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();
-  Ok(Json(
-    s.hub
-      .call(
-        &name,
-        AgentOp::HostListDir { path: q.path },
-        LIST_TIMEOUT,
-        None,
-        &cancel,
+  let dirs: Vec<String> = s
+    .hub
+    .call(
+      &name,
+      AgentOp::HostListDir { path: q.path },
+      LIST_TIMEOUT,
+      None,
+      &cancel,
+    )
+    .await?;
+  Ok(Json(dirs).into_response())
+}
+
+async fn check_transfer(
+  s: &AppState,
+  auth: &Auth,
+  name: &str,
+  path: &str,
+) -> Result<(), AppError> {
+  auth.require(Perm::Exec)?;
+  if auth.services.is_some() {
+    return Err(
+      ApiError::new(
+        wharf_api_types::ErrorCode::Forbidden,
+        "服务范围令牌不能传输宿主机文件",
       )
-      .await?,
-  ))
+      .into(),
+    );
+  }
+  if path != path.trim() || path.ends_with('/') {
+    return Err(
+      ApiError::invalid("请指定宿主机文件的绝对路径").into(),
+    );
+  }
+  validate_pack_path(path)?;
+  check_server(
+    s,
+    auth,
+    name,
+    crate::host_access::HostTarget::HostDir {
+      server: name,
+      action: "传输宿主机文件",
+    },
+  )
+  .await
+}
+
+async fn download(
+  s: Arc<AppState>,
+  auth: Auth,
+  name: String,
+  path: String,
+  audit: crate::audit::AuditSlot,
+) -> Result<Response, AppError> {
+  check_transfer(&s, &auth, &name, &path).await?;
+  let _write = s
+    .core_move
+    .background_write("记录宿主机文件下载")
+    .ok_or_else(|| {
+      ApiError::new(
+        wharf_api_types::ErrorCode::Busy,
+        "控制面迁移期间暂停宿主机文件传输",
+      )
+    })?;
+  audit
+    .record_before_files(
+      &s,
+      &auth.name,
+      Method::GET,
+      format!("/api/servers/{name}/dirs"),
+      format!("下载宿主机文件 {name}:{path}"),
+    )
+    .await?;
+  let cancel = CancellationToken::new();
+  let guard = Arc::new(cancel.clone().drop_guard());
+  let file = path.clone();
+  crate::files_api::stream_download(
+    &path,
+    None,
+    move |offset, expect| {
+      let s = s.clone();
+      let name = name.clone();
+      let cancel = cancel.clone();
+      let guard = guard.clone();
+      let path = file.clone();
+      async move {
+        let _guard = guard;
+        crate::files_api::call(
+          &s,
+          &name,
+          FilesOp::HostRead {
+            path,
+            offset,
+            len: FILE_CHUNK,
+            expect,
+          },
+          &cancel,
+        )
+        .await
+      }
+    },
+  )
+  .await
+}
+
+/// `PUT /api/servers/{name}/dirs?file=true&path=`。
+pub async fn upload(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+  Query(q): Query<DirQuery>,
+  Extension(audit): Extension<crate::audit::AuditSlot>,
+  body: Body,
+) -> ApiResult<serde_json::Value> {
+  if !q.file {
+    return Err(ApiError::invalid("请指定 file=true").into());
+  }
+  check_transfer(&s, &auth, &name, &q.path).await?;
+  let _lock = s
+    .locks
+    .acquire(crate::locks::LockSpec::Global, "上传宿主机文件")?;
+  audit
+    .record_before_files(
+      &s,
+      &auth.name,
+      Method::PUT,
+      format!("/api/servers/{name}/dirs"),
+      format!("上传宿主机文件 {name}:{}", q.path),
+    )
+    .await?;
+  crate::files_api::upload_file(s, name, None, q.path, body).await
 }
 
 fn validate_pack_path(path: &str) -> Result<String, ApiError> {
@@ -382,6 +514,32 @@ mod tests {
       })
       .await
       .unwrap();
+  }
+
+  #[tokio::test]
+  async fn host_transfer_requires_unscoped_exec_and_host_access() {
+    let state = crate::rules::tests::test_state();
+    seed_host_dir_server(&state).await;
+    state.hub.mock_agent("s1", false, |_| unreachable!());
+    let valid = auth([Perm::Exec, Perm::Host, Perm::Admin], false);
+    assert!(
+      check_transfer(&state, &valid, "s1", "/tmp/file")
+        .await
+        .is_ok()
+    );
+    let mut scoped = valid;
+    scoped.services = Some(["app".into()].into());
+    for denied in [
+      scoped,
+      auth([Perm::Exec, Perm::Admin], false),
+      auth([Perm::Host, Perm::Admin], false),
+    ] {
+      let err = check_transfer(&state, &denied, "s1", "/tmp/file")
+        .await
+        .err()
+        .unwrap();
+      assert_eq!(err.0.code, ErrorCode::Forbidden);
+    }
   }
 
   #[tokio::test]

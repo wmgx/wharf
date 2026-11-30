@@ -708,6 +708,14 @@ impl Ops {
       AgentOp::PruneV2(job) => self.docker.prune_v2(&job, ctx).await,
       // 文件 IO 不长，但还是放到阻塞线程，不卡住连接。
       AgentOp::Files(op) => {
+        if matches!(
+          op,
+          wharf_api_types::agent::FilesOp::HostRead { .. }
+            | wharf_api_types::agent::FilesOp::HostWrite { .. }
+            | wharf_api_types::agent::FilesOp::HostAbort { .. }
+        ) {
+          return crate::host_dir::file(&self.docker, op, ctx).await;
+        }
         let _guard = match &op {
           wharf_api_types::agent::FilesOp::DataWrite {
             service,

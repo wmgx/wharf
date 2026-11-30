@@ -113,6 +113,7 @@ struct Conn {
   files_v2: bool,
   extra_logs_v1: bool,
   files_upload_v2: bool,
+  host_files_v1: bool,
   host_ops_v1: bool,
   service_sessions: bool,
   obs_v1: bool,
@@ -1620,6 +1621,25 @@ impl Hub {
     {
       return Err(data_ops_required(server));
     }
+    if matches!(
+      &op,
+      AgentOp::Files(
+        wharf_api_types::agent::FilesOp::HostRead { .. }
+          | wharf_api_types::agent::FilesOp::HostWrite { .. }
+          | wharf_api_types::agent::FilesOp::HostAbort { .. }
+      )
+    ) && (conn.upgrade_only || !conn.host_files_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::AgentFailed,
+          "agent 不支持宿主机文件传输",
+        )
+        .with_hint(format!(
+          "运行 wharf server upgrade {server} 后重试"
+        )),
+      );
+    }
     if matches!(&op, AgentOp::ServiceRepair(_))
       && (conn.upgrade_only || !conn.service_repair)
     {
@@ -2389,6 +2409,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
+    host_files_v1,
     host_ops_v1,
     service_sessions,
     obs_v1,
@@ -2440,18 +2461,21 @@ async fn handle_socket(
       "服务器 {server} 的 agent 协议版本 {protocol}，控制面要求 {PROTOCOL}：只接受升级请求，请运行 wharf upgrade"
     );
   }
-  let registered = {
+  let (canonical_server, registered) = {
     let server = server.clone();
     let public = public_key.clone();
     state
       .db
       .call(move |c| {
-        crate::key_rotation::accepts_agent(
+        let canonical =
+          crate::server_lifecycle::canonical(c, &server)?;
+        let accepted = crate::key_rotation::accepts_agent(
           c,
-          &server,
+          &canonical,
           &public,
           key_rotation,
-        )
+        )?;
+        Ok((canonical, accepted))
       })
       .await?
   };
@@ -2527,6 +2551,7 @@ async fn handle_socket(
     }
   };
   send_msg(&mut socket, &welcome).await?;
+  let server = canonical_server;
 
   // 第一个加密帧证明 agent 已验过 Welcome，之后才能提升注册公钥。
   let (authenticated_core, trusted_primary, trusted_alt) =
@@ -2605,6 +2630,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
+    host_files_v1,
     host_ops_v1,
     service_sessions,
     obs_v1,

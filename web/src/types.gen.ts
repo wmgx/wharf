@@ -3802,6 +3802,10 @@ export interface ServerView {
    */
   report?: AgentReport | null;
   /**
+   * 该报废机器已撤销接入，旧引用和历史仍可查询。
+   */
+  retired?: boolean;
+  /**
    * 控制面到 agent 的往返延迟（websocket ping），毫秒。
    */
   rtt_ms?: number | null;

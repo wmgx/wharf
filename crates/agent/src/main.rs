@@ -136,6 +136,9 @@ enum Command {
   /// 在可终止的子进程中校验并解包。
   #[command(hide = true)]
   Unpack { archive: PathBuf, to: PathBuf },
+  /// 在临时容器的宿主机挂载中处理一个文件分块。
+  #[command(hide = true)]
+  HostFileChunk,
   /// 在临时容器里执行网络探测。
   #[command(hide = true)]
   NetProbe { job: String },
@@ -173,6 +176,9 @@ fn main() -> anyhow::Result<()> {
   if let Some(Command::NetProbe { job }) = &cli.command {
     return container_probe::probe_cli(job);
   }
+  if matches!(cli.command, Some(Command::HostFileChunk)) {
+    return host_dir::file_cli();
+  }
   if let Some(Command::Unpack { archive, to }) = &cli.command {
     let result = wharf_pack::unpack_validated(archive, to);
     println!("{}", serde_json::to_string(&result)?);
@@ -207,6 +213,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     Command::Pack { .. }
     | Command::Mirror { .. }
     | Command::NetProbe { .. }
+    | Command::HostFileChunk
     | Command::Unpack { .. } => {
       unreachable!("前面已经处理")
     }

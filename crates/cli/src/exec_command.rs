@@ -237,3 +237,175 @@ mod tests {
     assert!(matches!(finish(2, false, true), Err(CliError::Exit(2))));
   }
 }
+
+pub(crate) async fn batch(
+  c: &Client,
+  mut servers: Vec<String>,
+  all: bool,
+  args: ExecArgs,
+  command: Vec<String>,
+  j: bool,
+) -> CliResult<()> {
+  use futures_util::{StreamExt, stream};
+  let command = read_exec_source(command, args.script.as_deref())?;
+  let seconds = args.timeout.unwrap_or(30);
+  if !(1..=600).contains(&seconds) {
+    return Err(
+      ApiError::invalid("超时必须在 1 到 600 秒之间").into(),
+    );
+  }
+  if all {
+    servers = c
+      .get::<Vec<wharf_api_types::view::ServerView>>("/api/servers")
+      .await?
+      .into_iter()
+      .filter(|row| !row.retired)
+      .map(|row| row.name)
+      .collect();
+  }
+  servers.sort();
+  servers.dedup();
+  if servers.is_empty() {
+    return Err(ApiError::invalid("没有可执行的目标机器").into());
+  }
+  let body =
+    json!({"command":command,"timeout_secs":seconds,"cwd":args.cwd});
+  let results = stream::iter(servers.into_iter().map(|server| {
+    let body = &body;
+    async move {
+      let path = format!("/api/servers/{}/exec", seg(&server));
+      let result = c
+        .post_timeout::<_, HostExecResponse>(
+          &path,
+          body,
+          Duration::from_secs(seconds + 45),
+        )
+        .await;
+      (server, result)
+    }
+  }))
+  .buffer_unordered(4);
+  let mut rows = tokio::select! {
+    _ = tokio::signal::ctrl_c() => return Err(CliError::Exit(130)),
+    rows = results.collect::<Vec<_>>() => rows,
+  };
+  rows.sort_by(|a, b| a.0.cmp(&b.0));
+  let ok = rows.iter().all(|(_, result)| {
+    result.as_ref().is_ok_and(|r| r.exit_code == 0)
+  });
+  if j {
+    print::json(
+      &rows
+        .iter()
+        .map(|(server, result)| match result {
+          Ok(result) => json!({"server":server,"result":result}),
+          Err(CliError::Api(error)) => {
+            json!({"server":server,"error":error})
+          }
+          Err(CliError::Exit(code)) => {
+            json!({"server":server,"exit_code":code})
+          }
+        })
+        .collect::<Vec<_>>(),
+    );
+  } else {
+    for (server, result) in rows {
+      match result {
+        Ok(result) => {
+          println!("[{server}] 退出码 {}", result.exit_code);
+          sync_output(&result.stdout, &result.stderr)?;
+          if result.truncated {
+            eprintln!("[{server}] 输出已截断");
+          }
+        }
+        Err(CliError::Api(error)) => {
+          eprintln!("[{server}] {}", error.message)
+        }
+        Err(CliError::Exit(code)) => {
+          eprintln!("[{server}] 退出码 {code}")
+        }
+      }
+    }
+  }
+  if ok { Ok(()) } else { Err(CliError::Exit(4)) }
+}
+
+#[tokio::test]
+async fn batch_exec_keeps_attempting_hosts_after_one_fails() {
+  use clap::Parser;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let cli = crate::Cli::try_parse_from([
+    "wharf",
+    "exec",
+    "--servers",
+    "s2,s1,s1",
+    "--timeout",
+    "2",
+    "--",
+    "pwd",
+  ])
+  .unwrap();
+  let crate::Command::Exec {
+    server: None,
+    servers,
+    all,
+    args,
+    command,
+  } = cli.command
+  else {
+    panic!("批量执行须接受 --servers，且不要求单机位置参数");
+  };
+  let listener =
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+      let (mut tcp, _) = listener.accept().await.unwrap();
+      let mut head = Vec::new();
+      while !head.ends_with(b"\r\n\r\n") {
+        head.push(tcp.read_u8().await.unwrap());
+      }
+      let head = String::from_utf8(head).unwrap();
+      let request = head.lines().next().unwrap();
+      let path =
+        request.split_whitespace().nth(1).unwrap().to_owned();
+      let length: usize = head
+        .lines()
+        .find_map(|line| {
+          let (field, value) = line.split_once(':')?;
+          field
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+      let mut body = vec![0; length];
+      tcp.read_exact(&mut body).await.unwrap();
+      assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["command"],
+        "pwd"
+      );
+      let code = if path.contains("/s1/") { 7 } else { 0 };
+      let body = json!({"exit_code":code,"stdout":"","stderr":"","truncated":false,"duration_ms":1}).to_string();
+      tcp.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+      seen.push(path);
+    }
+    seen.sort();
+    seen
+  });
+  let client = Client::test_endpoint(format!("http://{addr}"));
+  let result = batch(
+    &client,
+    servers,
+    all,
+    args,
+    command.into_iter().collect(),
+    true,
+  )
+  .await;
+  assert!(matches!(result, Err(CliError::Exit(4))));
+  assert_eq!(
+    server.await.unwrap(),
+    ["/api/servers/s1/exec", "/api/servers/s2/exec"]
+  );
+}

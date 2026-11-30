@@ -136,7 +136,6 @@ pub async fn run_forever(ops: Arc<Ops>, shutdown: CancellationToken) {
     let result = async {
       let joined = Joined::load(&ops.data_dir)?
         .context("agent 没有加入控制面")?;
-      ops.update_core_url(&joined.core_url);
       let key = identity::load_key(&ops.data_dir)?;
       session(
         &joined,
@@ -277,16 +276,18 @@ type HandshakeSocket = tokio_tungstenite::WebSocketStream<
   tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
 
-async fn handshake(
-  joined: &Joined,
-  key: &SigningKey,
-  data_dir: &Path,
-) -> anyhow::Result<(
+type Handshake = (
   HandshakeSocket,
   wharf_api_types::seal::Sealer,
   wharf_api_types::seal::Opener,
   bool,
-)> {
+);
+
+async fn handshake(
+  joined: &Joined,
+  key: &SigningKey,
+  data_dir: &Path,
+) -> anyhow::Result<Handshake> {
   let url = joined.ws_url();
   let (mut ws, _) = tokio::time::timeout(
     HANDSHAKE_TIMEOUT,
@@ -371,6 +372,7 @@ async fn handshake(
     extra_logs_v1: true,
     build_v3: true,
     files_upload_v2: true,
+    host_files_v1: true,
     host_ops_v1: true,
     service_sessions: true,
     registry_v1: true,
@@ -467,6 +469,32 @@ async fn handshake(
   Ok((ws, sealer, opener, backfill))
 }
 
+async fn handshake_candidates(
+  joined: &Joined,
+  key: &SigningKey,
+  data_dir: &Path,
+  urls: Vec<String>,
+) -> anyhow::Result<(String, Handshake)> {
+  let mut last = anyhow::anyhow!("没有可用的控制面入口");
+  let mut failed_auth = false;
+  for (index, core_url) in urls.into_iter().enumerate() {
+    let mut candidate = joined.clone();
+    candidate.core_url.clone_from(&core_url);
+    match handshake(&candidate, key, data_dir).await {
+      Ok(connection) => return Ok((core_url, connection)),
+      Err(error) => {
+        failed_auth |=
+          index == 0 && error.is::<AuthenticationFailed>();
+        last = error;
+      }
+    }
+  }
+  if failed_auth {
+    return Err(AuthenticationFailed.into());
+  }
+  Err(last)
+}
+
 async fn session(
   joined: &Joined,
   key: &SigningKey,
@@ -475,10 +503,18 @@ async fn session(
   telemetry: &Telemetry,
   shutdown: &CancellationToken,
 ) -> anyhow::Result<bool> {
-  let (ws, mut sealer, mut opener, backfill) = tokio::select! {
+  let extra =
+    std::env::var("WHARF_CORE_FALLBACK_URLS").unwrap_or_default();
+  let urls = wharf_api_types::core_urls::candidates(
+    &joined.core_url,
+    extra.split(','),
+  )
+  .map_err(|error| anyhow::anyhow!(error.message))?;
+  let (core_url, (ws, mut sealer, mut opener, backfill)) = tokio::select! {
     _ = shutdown.cancelled() => return Ok(false),
-    res = handshake(joined, key, &ops.data_dir) => res?,
+    res = handshake_candidates(joined, key, &ops.data_dir, urls) => res?,
   };
+  ops.update_core_url(&core_url);
   let _online = Online(&telemetry.online);
   telemetry.online.store(true, Ordering::Release);
   let (mut sink, mut stream) = ws.split();
@@ -502,9 +538,8 @@ async fn session(
     buffer.clear();
   }
   let hits = telemetry.hits.clone();
-  let url = joined.ws_url();
   tracing::info!(
-    "已连接控制面 {url}，服务器名 {}（通道已加密）",
+    "已连接控制面 {core_url}，服务器名 {}（通道已加密）",
     joined.server
   );
 
@@ -936,7 +971,7 @@ mod rotation_tests {
   };
 
   #[tokio::test]
-  async fn rejected_new_agent_key_rolls_back_and_reconnects_with_old_key()
+  async fn rejected_new_agent_key_rolls_back_and_reconnects_through_fallback()
    {
     let dir = tempfile::tempdir().unwrap();
     let old = identity::load_or_create_key(dir.path())
@@ -1050,7 +1085,19 @@ mod rotation_tests {
     }
     let key = identity::load_key(dir.path()).unwrap();
     assert_eq!(key.verifying_key(), old);
-    assert!(handshake(&joined, &key, dir.path()).await.is_ok());
+    let unavailable =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = unavailable.local_addr().unwrap();
+    drop(unavailable);
+    let (used, _) = handshake_candidates(
+      &joined,
+      &key,
+      dir.path(),
+      vec![format!("http://{dead}"), joined.core_url.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(used, joined.core_url);
     server.await.unwrap();
   }
 

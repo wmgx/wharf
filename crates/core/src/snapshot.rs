@@ -36,6 +36,7 @@ pub struct Snapshot {
   pub sso_login: BTreeMap<String, SsoLoginState>,
   pub log_values: Arc<Vec<String>>,
   pub agents: Vec<AgentRow>,
+  pub retired_servers: std::collections::BTreeSet<String>,
   pub accounts: Vec<AccountRow>,
   pub app_account_defaults: BTreeMap<String, String>,
   pub app_account_names: std::collections::BTreeSet<String>,
@@ -267,6 +268,12 @@ pub(crate) async fn load_inner(
         global_defaults: crate::service_defaults::load(c)?,
         container_timezone: db::setting(c, "core.timezone")?,
         agents,
+        retired_servers: db::settings_with_prefix(
+          c,
+          crate::server_lifecycle::RETIRED,
+        )?
+        .into_keys()
+        .collect(),
         core_server,
         api_via: db::setting(c, crate::egress::API_VIA)?,
         heartbeat_url: db::setting(c, "core.heartbeat_url")?,

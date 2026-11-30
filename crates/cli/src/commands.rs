@@ -170,8 +170,18 @@ pub async fn run(cli: Cli) -> CliResult<()> {
         "多服务合看不支持 -f，用 --since 看最近的日志，或单个服务用 -f",
       ).into())
     }
+    Command::Shell { server } => crate::shell_tty::host(cli.url, &server, j),
     command => {
-      let c = Client::new(cli.url, cli.token).await?;
+      let pinned = matches!(&command, Command::Core(cmd) if !matches!(
+        cmd,
+        crate::CoreCmd::Status | crate::CoreCmd::Key | crate::CoreCmd::Addresses | crate::CoreCmd::Logs(_)
+      ));
+      let c = if pinned {
+        // 操作控制面实例时须区分持有同一公钥的源端与目标端。
+        Client::with_key(cli.url, cli.token, None).await?
+      } else {
+        Client::new(cli.url, cli.token).await?
+      };
       dispatch(&c, command, j).await
     }
   }
@@ -190,7 +200,7 @@ async fn rotate_core_key(
   let mut config = crate::client::Config::load_checked()?;
   let env_key = std::env::var_os("WHARF_CORE_KEY").is_some();
   let same_server =
-    config.url.as_deref().is_some_and(|url| c.is_for(url));
+    config.primary_url().is_some_and(|url| c.is_for(url));
   if !commit && !env_key {
     if !same_server {
       return Err(
@@ -611,20 +621,26 @@ async fn dispatch_command(
     }
     Command::Exec {
       server,
+      servers,
+      all,
       args,
       command,
     } => {
-      crate::exec_command::run(
-        c,
-        &server,
-        false,
-        None,
-        args,
-        command.into_iter().collect(),
-        j,
-      )
-      .await
+      let command = command.into_iter().collect();
+      if let Some(server) = server {
+        crate::exec_command::run(
+          c, &server, false, None, args, command, j,
+        )
+        .await
+      } else {
+        crate::exec_command::batch(c, servers, all, args, command, j)
+          .await
+      }
     }
+    Command::Cp { source, target } => {
+      crate::cp::run(c, &source, &target, j).await
+    }
+    Command::Shell { .. } => unreachable!(),
     Command::Refs { target } => {
       crate::catalog::refs(c, &target, j).await
     }
@@ -2711,10 +2727,64 @@ async fn server(
       )
       .await
     }
-    ServerCmd::Rm { name } => {
-      let v: Value =
-        c.delete(&format!("/api/servers/{}", seg(&name))).await?;
-      out(j, &v, |_| println!("已删除服务器 {name}"));
+    ServerCmd::Onboard {
+      name,
+      copy_from,
+      network,
+      wait_online,
+      apply,
+    } => {
+      onboard(
+        c,
+        &name,
+        &copy_from,
+        network.as_deref(),
+        wait_online,
+        apply,
+        j,
+      )
+      .await
+    }
+    ServerCmd::Rename { name, to } => {
+      let value: Value = c
+        .put(
+          &format!("/api/servers/{}", seg(&name)),
+          &json!({"to":to}),
+        )
+        .await?;
+      out(j, &value, |_| println!("服务器 {name} 已改名为 {to}"));
+      Ok(())
+    }
+    ServerCmd::Rm { name, force, apply } => {
+      let suffix = match (force, apply) {
+        (true, true) => format!("?force=true&confirm={}", seg(&name)),
+        (true, false) => "?force=true".into(),
+        _ => String::new(),
+      };
+      let value: Value = c
+        .delete(&format!("/api/servers/{}{suffix}", seg(&name)))
+        .await?;
+      out(j, &value, |value| {
+        if force && !apply {
+          println!(
+            "退役预览 {name}：撤销 agent 接入，保留配置和历史。"
+          );
+          if let Some(references) = value["references"].as_array() {
+            for reference in
+              references.iter().filter_map(Value::as_str)
+            {
+              println!("  {reference}");
+            }
+          }
+          println!(
+            "确认后运行 wharf server rm {name} --force --apply"
+          );
+        } else if force {
+          println!("服务器 {name} 已退役，配置与历史已保留");
+        } else {
+          println!("已删除服务器 {name}");
+        }
+      });
       Ok(())
     }
     ServerCmd::Upgrade { name, all } => match (name, all) {
@@ -3450,6 +3520,10 @@ async fn service(
         print::container_diagnostics(&v.containers);
       });
       Ok(())
+    }
+    ServiceCmd::Shell { name, container } => {
+      crate::shell_tty::service(c, &name, container.as_deref(), j)
+        .await
     }
     ServiceCmd::Exec {
       name,
@@ -9148,4 +9222,127 @@ pub(crate) fn parse_server_mapping(
     .filter(|(old, new)| !old.is_empty() && !new.is_empty())
     .ok_or_else(|| "映射格式为 旧名=新名".to_string())?;
   Ok((old.into(), new.into()))
+}
+
+async fn onboard(
+  c: &Client,
+  name: &str,
+  copy_from: &str,
+  network: Option<&str>,
+  wait_online: u64,
+  apply: ApplyFlags,
+  j: bool,
+) -> CliResult<()> {
+  use wharf_api_types::view::ServerView;
+  if name == copy_from {
+    return Err(ApiError::invalid("开荒模板须来自另一台机器").into());
+  }
+  if j && wait_online > 0 {
+    return Err(
+      ApiError::invalid(
+        "JSON 模式请先取得加入命令，机器上线后再执行开荒计划",
+      )
+      .into(),
+    );
+  }
+  let source: ServerView =
+    c.get(&format!("/api/servers/{}", seg(copy_from))).await?;
+  let url = format!("/api/servers/{}", seg(name));
+  let mut target: ServerView = match c.get(&url).await {
+    Ok(view) => view,
+    Err(CliError::Api(err)) if err.code == ErrorCode::NotFound => {
+      let info: JoinInfo =
+        c.post("/api/servers", &json!({"name":name})).await?;
+      out(j, &info, |info| {
+        for (kind, command) in &info.commands {
+          println!("[{kind}]\n{command}");
+        }
+        println!("机器加入后再次执行本命令即可预览基线和组网。");
+      });
+      if wait_online == 0 {
+        return Ok(());
+      }
+      c.get(&url).await?
+    }
+    Err(error) => return Err(error),
+  };
+  if !target.online && wait_online > 0 {
+    target = tokio::time::timeout(
+      std::time::Duration::from_secs(wait_online),
+      async {
+        loop {
+          let current: ServerView = c.get(&url).await?;
+          if current.online {
+            return Ok::<_, CliError>(current);
+          }
+          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+      },
+    )
+    .await
+    .map_err(|_| {
+      ApiError::invalid("等待新机器上线超时，可在机器加入后重试")
+    })??;
+  }
+  if !target.online {
+    return Err(
+      ApiError::new(
+        ErrorCode::Conflict,
+        "机器未上线，请完成加入后重试",
+      )
+      .with_hint(format!(
+        "加入凭据过期时可运行 wharf server add {name}"
+      ))
+      .into(),
+    );
+  }
+  let settings =
+    onboard_settings(target.settings, source.settings, network)?;
+  plan_output(
+    c,
+    PlanRequest {
+      changes: vec![Change::UpdateServer {
+        name: name.to_owned(),
+        settings,
+      }],
+      ..Default::default()
+    },
+    apply,
+    j,
+    vec![],
+    None,
+  )
+  .await
+}
+
+fn onboard_settings(
+  mut settings: wharf_api_types::spec::ServerSettings,
+  source: wharf_api_types::spec::ServerSettings,
+  network: Option<&str>,
+) -> CliResult<wharf_api_types::spec::ServerSettings> {
+  use wharf_api_types::spec::NetworkMode;
+  settings.baseline = source.baseline;
+  settings.network_mode = match network {
+    None => settings.network_mode,
+    Some("auto") => None,
+    Some("tailscale") => Some(NetworkMode::Tailscale),
+    Some("lan") => Some(NetworkMode::Lan),
+    Some("public") => Some(NetworkMode::Public),
+    _ => return Err(ApiError::invalid("网络模式无效").into()),
+  };
+  Ok(settings)
+}
+
+#[test]
+fn onboard_copies_baseline_without_copying_host_permissions() {
+  let source = serde_json::from_value(json!({"baseline":{"timezone":"Etc/UTC"},"host_exec":true,"host_system":true})).unwrap();
+  let settings =
+    onboard_settings(Default::default(), source, Some("tailscale"))
+      .unwrap();
+  assert_eq!(settings.baseline.timezone.as_deref(), Some("Etc/UTC"));
+  assert_eq!(
+    settings.network_mode,
+    Some(wharf_api_types::spec::NetworkMode::Tailscale)
+  );
+  assert!(!settings.host_system && !settings.host_exec);
 }
