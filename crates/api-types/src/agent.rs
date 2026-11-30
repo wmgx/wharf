@@ -231,6 +231,8 @@ pub enum AgentMsg {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     files_upload_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_files_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_ops_v1: bool,
     /// 支持服务容器终端会话列表与手动结束。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -931,6 +933,23 @@ pub struct PackedUpload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum FilesOp {
+  HostRead {
+    path: String,
+    offset: u64,
+    len: u32,
+    expect: Option<FileVersion>,
+  },
+  HostWrite {
+    path: String,
+    offset: u64,
+    data: String,
+    last: bool,
+    upload: String,
+  },
+  HostAbort {
+    path: String,
+    upload: String,
+  },
   /// 结果是 `Vec<FileEntry>`。
   List {
     service: String,

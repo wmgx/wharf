@@ -142,6 +142,9 @@ pub struct ServerView {
   /// agent 是否已经加入（完成过 join）。
   pub joined: bool,
   pub online: bool,
+  /// 该报废机器已撤销接入，旧引用和历史仍可查询。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub retired: bool,
   /// 当前连接的 agent 支持宿主机终端和命令执行。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub host_shell: bool,

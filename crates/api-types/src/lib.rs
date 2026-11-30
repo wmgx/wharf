@@ -14,6 +14,7 @@ pub mod backup;
 pub mod build;
 pub mod bundle;
 pub mod compose;
+pub mod core_urls;
 pub mod data_sync;
 pub mod egress;
 pub mod error;

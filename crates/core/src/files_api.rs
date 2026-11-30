@@ -52,7 +52,7 @@ pub(crate) async fn server_of(
     .ok_or_else(|| service_not_found(service))
 }
 
-async fn call<T: serde::de::DeserializeOwned>(
+pub(crate) async fn call<T: serde::de::DeserializeOwned>(
   s: &AppState,
   server: &str,
   op: FilesOp,
@@ -235,13 +235,27 @@ fn encode(name: &str) -> String {
 struct AbortOnDrop {
   state: Arc<AppState>,
   server: String,
-  service: String,
+  service: Option<String>,
   path: String,
   upload: Option<String>,
   started: bool,
 }
 
 impl AbortOnDrop {
+  fn abort_op(&self, upload: String) -> FilesOp {
+    match &self.service {
+      Some(service) => FilesOp::AbortWrite {
+        service: service.clone(),
+        path: self.path.clone(),
+        upload,
+      },
+      None => FilesOp::HostAbort {
+        path: self.path.clone(),
+        upload,
+      },
+    }
+  }
+
   fn disarm(&mut self) {
     self.started = false;
   }
@@ -260,11 +274,7 @@ impl AbortOnDrop {
       .hub
       .call(
         &self.server,
-        AgentOp::Files(FilesOp::AbortWrite {
-          service: self.service.clone(),
-          path: self.path.clone(),
-          upload,
-        }),
+        AgentOp::Files(self.abort_op(upload)),
         Duration::from_secs(15),
         None,
         &cancel,
@@ -283,19 +293,14 @@ impl Drop for AbortOnDrop {
     };
     let state = self.state.clone();
     let server = self.server.clone();
-    let service = self.service.clone();
-    let path = self.path.clone();
+    let op = self.abort_op(upload);
     tokio::spawn(async move {
       let cancel = CancellationToken::new();
       let _: Result<serde_json::Value, _> = state
         .hub
         .call(
           &server,
-          AgentOp::Files(FilesOp::AbortWrite {
-            service,
-            path,
-            upload,
-          }),
+          AgentOp::Files(op),
           Duration::from_secs(15),
           None,
           &cancel,
@@ -322,19 +327,30 @@ pub async fn upload(
   crate::crash_guard::require_data_writable(&s, &name).await?;
   let server = server_of(&s, &name).await?;
   crate::pending::source_changed(&s, &name).await?;
-  let upload_id = if s.hub.supports_files_upload_v2(&server) {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-      .map_err(|_| ApiError::internal("随机数不可用"))?;
-    Some(hex::encode(bytes))
-  } else {
-    None
-  };
+  upload_file(s, server, Some(name), q.path, body).await
+}
+
+pub(crate) async fn upload_file(
+  s: Arc<AppState>,
+  server: String,
+  service: Option<String>,
+  path: String,
+  body: Body,
+) -> ApiResult<serde_json::Value> {
+  let upload_id =
+    if service.is_none() || s.hub.supports_files_upload_v2(&server) {
+      let mut bytes = [0u8; 16];
+      getrandom::fill(&mut bytes)
+        .map_err(|_| ApiError::internal("随机数不可用"))?;
+      Some(hex::encode(bytes))
+    } else {
+      None
+    };
   let mut abort = AbortOnDrop {
     state: s.clone(),
     server: server.clone(),
-    service: name.clone(),
-    path: q.path.clone(),
+    service: service.clone(),
+    path: path.clone(),
     upload: upload_id.clone(),
     started: false,
   };
@@ -347,13 +363,25 @@ pub async fn upload(
   let mut total = 0usize;
 
   let send_chunk = |offset: u64, data: &[u8], last: bool| {
-    let op = FilesOp::Write {
-      service: name.clone(),
-      path: q.path.clone(),
-      offset,
-      data: STANDARD.encode(data),
-      last,
-      upload: upload_id.clone(),
+    let data = STANDARD.encode(data);
+    let op = match &service {
+      Some(service) => FilesOp::Write {
+        service: service.clone(),
+        path: path.clone(),
+        offset,
+        data,
+        last,
+        upload: upload_id.clone(),
+      },
+      None => FilesOp::HostWrite {
+        path: path.clone(),
+        offset,
+        data,
+        last,
+        upload: upload_id
+          .clone()
+          .expect("宿主机传输必须有独立上传标识"),
+      },
     };
     call::<serde_json::Value>(&s, &server, op, &cancel)
   };
@@ -398,7 +426,10 @@ pub async fn upload(
     return Err(e.into());
   }
   abort.disarm();
-  tracing::info!("上传 {name}:{}（{total} 字节）", q.path);
+  tracing::info!(
+    "上传 {}:{path}（{total} 字节）",
+    service.as_deref().unwrap_or(&server)
+  );
   Ok(Json(serde_json::json!({ "size": total })))
 }
 

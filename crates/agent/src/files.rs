@@ -70,6 +70,66 @@ pub fn handle(
   handle_in(Path::new("/srv"), op, cancel)
 }
 
+pub(crate) fn handle_host(
+  root: &Path,
+  op: FilesOp,
+) -> Result<Value, ApiError> {
+  let path = match &op {
+    FilesOp::HostRead { path, .. }
+    | FilesOp::HostWrite { path, .. }
+    | FilesOp::HostAbort { path, .. } => path,
+    _ => return Err(ApiError::invalid("不是宿主机文件操作")),
+  };
+  if !path.starts_with('/') || path.ends_with('/') {
+    return Err(ApiError::invalid("宿主机文件需要绝对路径"));
+  }
+  host_file(DirFd::open_dir(root).map_err(io_err(root))?, op)
+}
+
+fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
+  match op {
+    FilesOp::HostRead {
+      path,
+      offset,
+      len,
+      expect,
+    } => {
+      to_value(read_root(root, &path, offset, len, expect.as_ref())?)
+    }
+    FilesOp::HostWrite {
+      path,
+      offset,
+      data,
+      last,
+      upload,
+    } => {
+      let segments = parse_rel(&path)?;
+      let (name, dirs) = segments
+        .split_last()
+        .ok_or_else(|| ApiError::invalid("路径不对"))?;
+      let parent = walk(root, dirs, &path, true)?;
+      write(
+        &parent,
+        name,
+        WriteOpts {
+          path: &path,
+          offset,
+          data: &data,
+          last,
+          upload: Some(&upload),
+          data_mode: Some(0o600),
+        },
+      )?;
+      Ok(Value::Null)
+    }
+    FilesOp::HostAbort { path, upload } => {
+      abort_at(root, &path, &upload)?;
+      Ok(Value::Null)
+    }
+    _ => unreachable!(),
+  }
+}
+
 fn handle_in(
   base: &Path,
   op: FilesOp,
@@ -315,16 +375,24 @@ fn abort_write(
   path: &str,
   upload: &str,
 ) -> Result<(), ApiError> {
-  validate_upload_id(upload)?;
-  let segs = parse_rel(path)?;
-  let (name, dirs) = segs
-    .split_last()
-    .ok_or_else(|| ApiError::invalid("路径不对"))?;
   let root = match DirFd::open_service_root(base, service) {
     Ok(root) => root,
     Err(e) if e.code == ErrorCode::NotFound => return Ok(()),
     Err(e) => return Err(e),
   };
+  abort_at(root, path, upload)
+}
+
+fn abort_at(
+  root: DirFd,
+  path: &str,
+  upload: &str,
+) -> Result<(), ApiError> {
+  validate_upload_id(upload)?;
+  let segs = parse_rel(path)?;
+  let (name, dirs) = segs
+    .split_last()
+    .ok_or_else(|| ApiError::invalid("路径不对"))?;
   let parent = match walk(root, dirs, path, false) {
     Ok(parent) => parent,
     Err(e) if e.code == ErrorCode::NotFound => return Ok(()),
@@ -495,6 +563,42 @@ mod tests {
     fs,
     os::unix::fs::{PermissionsExt, symlink},
   };
+
+  #[test]
+  fn host_file_transfer_replaces_only_after_last_chunk_and_rejects_symlinks()
+   {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("file");
+    fs::write(&target, b"old").unwrap();
+    let write =
+      |path: &str, offset, data: &[u8], last| FilesOp::HostWrite {
+        path: path.into(),
+        offset,
+        data: STANDARD.encode(data),
+        last,
+        upload: "1234567890abcdef1234567890abcdef".into(),
+      };
+    handle_host(tmp.path(), write("/file", 0, b"n", false)).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    handle_host(tmp.path(), write("/file", 1, b"ew", true)).unwrap();
+    let value = handle_host(
+      tmp.path(),
+      FilesOp::HostRead {
+        path: "/file".into(),
+        offset: 0,
+        len: 8,
+        expect: None,
+      },
+    )
+    .unwrap();
+    let chunk: FileChunk = serde_json::from_value(value).unwrap();
+    assert_eq!(STANDARD.decode(chunk.data).unwrap(), b"new");
+    symlink(&target, tmp.path().join("link")).unwrap();
+    assert!(
+      handle_host(tmp.path(), write("/link", 0, b"bad", true))
+        .is_err()
+    );
+  }
 
   #[test]
   fn read_rejects_file_replaced_between_chunks() {

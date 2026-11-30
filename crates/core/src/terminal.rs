@@ -376,6 +376,13 @@ async fn session(
             break None;
           }
         }
+        Some(Ok(Message::Binary(bytes))) => {
+          if !state.hub.input(&server, id, TerminalInput {
+            data: Some(STANDARD.encode(bytes)), size: None, credit: None,
+          }).await {
+            break None;
+          }
+        }
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break None,
         Some(Ok(_)) => {}
       },

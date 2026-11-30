@@ -478,7 +478,9 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route(
       "/api/servers/{name}",
-      get(show_server).delete(remove_server),
+      get(show_server)
+        .delete(remove_server)
+        .put(crate::server_lifecycle::rename),
     )
     .route(
       "/api/servers/{name}/upgrade",
@@ -538,7 +540,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::baseline::check_now),
     )
     .route("/api/servers/{name}/host", get(host_info))
-    .route("/api/servers/{name}/dirs", get(crate::host_dir::list))
+    .route(
+      "/api/servers/{name}/dirs",
+      get(crate::host_dir::list).put(crate::host_dir::upload),
+    )
     .route("/api/servers/{name}/pack", post(crate::host_dir::pack))
     .route("/api/updates/check", post(crate::updates::check_now))
     .route("/api/updates/auto", post(auto_update_now))
@@ -1388,6 +1393,9 @@ async fn add_server(
   s.db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
+      if crate::server_lifecycle::reserved(&tx, &name)? {
+        return Err(ApiError::new(ErrorCode::Conflict, "服务器名称已因改名或退役保留"));
+      }
       let joined: Option<Option<String>> = tx
         .query_row(
           "SELECT public_key FROM agents WHERE server = ?1",
@@ -1578,12 +1586,49 @@ async fn agent_join(
   }))
 }
 
+#[derive(Default, Deserialize)]
+struct RemoveServerQuery {
+  #[serde(default)]
+  force: bool,
+  #[serde(default)]
+  confirm: Option<String>,
+}
+
 async fn remove_server(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Query(query): Query<RemoveServerQuery>,
 ) -> ApiResult<Value> {
   auth.require(Perm::Admin)?;
+  if query.force {
+    if auth.services.is_some() {
+      return Err(
+        ApiError::new(
+          ErrorCode::Forbidden,
+          "强制退役需要全局 Admin 权限",
+        )
+        .into(),
+      );
+    }
+    if query
+      .confirm
+      .as_deref()
+      .is_some_and(|confirm| confirm != name)
+    {
+      return Err(
+        ApiError::invalid("退役确认须与服务器名一致").into(),
+      );
+    }
+    return Ok(Json(
+      crate::server_lifecycle::retire(
+        &s,
+        &name,
+        query.confirm.is_some(),
+      )
+      .await?,
+    ));
+  }
   let _guard = s
     .locks
     .acquire(crate::locks::LockSpec::Global, "删除服务器")?;
@@ -1598,81 +1643,7 @@ async fn remove_server(
       if !world.servers.contains_key(&name) {
         return Err(server_not_found(&name));
       }
-      let mut used: Vec<String> = world
-        .services
-        .iter()
-        .filter(|(_, r)| r.spec.server == name)
-        .map(|(n, _)| format!("服务 {n}"))
-        .chain(
-          world
-            .gateways
-            .iter()
-            .filter(|(_, r)| r.spec.server == name)
-            .map(|(n, _)| format!("网关 {n}")),
-        )
-        .chain(
-          world
-            .services
-            .iter()
-            .filter(|(_, r)| {
-              r.spec.backup.as_ref().is_some_and(|b| b.to == name)
-            })
-            .map(|(n, _)| format!("服务 {n} 的备份目标")),
-        )
-        .chain(
-          world
-            .edge_apps
-            .iter()
-            .filter(|(_, r)| {
-              r.spec.builder.as_deref() == Some(name.as_str())
-            })
-            .map(|(n, _)| format!("边缘应用 {n} 的构建机")),
-        )
-        .chain(
-          world
-            .servers
-            .iter()
-            .filter(|(other, r)| {
-              other.as_str() != name.as_str()
-                && crate::egress::via(&r.settings)
-                  == Some(name.as_str())
-            })
-            .map(|(other, _)| format!("服务器 {other} 的外网出口")),
-        )
-        .chain(
-          world
-            .dns_records
-            .iter()
-            .filter(|(_, r)| {
-              r.spec.server_ref() == Some(name.as_str())
-            })
-            .map(|(host, _)| format!("DNS 记录 {host}")),
-        )
-        .chain(
-          crate::ip_acl::gateways_referencing_server(&world, &name)
-            .into_iter()
-            .map(|gw| format!("入口 {gw} 的来源白名单")),
-        )
-        .collect();
-      if db::setting(&tx, crate::egress::API_VIA)?.as_deref()
-        == Some(name.as_str())
-      {
-        used.push("控制面外网出口".into());
-      }
-      if crate::core_backup::target(&tx)?.as_deref()
-        == Some(name.as_str())
-      {
-        used.push("控制面备份目标".into());
-      }
-      for (task_name, spec, _) in crate::tasks::load_rows(&tx)? {
-        if !matches!(
-          spec.how,
-          wharf_api_types::view::TaskKind::Exec { .. }
-        ) && spec.server == name
-        {
-          used.push(format!("定时任务 {task_name}"));
-        }
-      }
+      let used = server_references(&tx, &world, &name)?;
       if !used.is_empty() {
         return Err(
           ApiError::new(
@@ -1719,6 +1690,82 @@ async fn remove_server(
   .await;
   let _ = snapshot::sync_runtime(&s.db).await;
   Ok(Json(json!({ "removed": true })))
+}
+
+pub(crate) fn server_references(
+  c: &rusqlite::Connection,
+  world: &crate::world::World,
+  name: &str,
+) -> Result<Vec<String>, ApiError> {
+  let mut used: Vec<String> = world
+    .services
+    .iter()
+    .filter(|(_, r)| r.spec.server == name)
+    .map(|(n, _)| format!("服务 {n}"))
+    .chain(
+      world
+        .gateways
+        .iter()
+        .filter(|(_, r)| r.spec.server == name)
+        .map(|(n, _)| format!("网关 {n}")),
+    )
+    .chain(
+      world
+        .services
+        .iter()
+        .filter(|(_, r)| {
+          r.spec.backup.as_ref().is_some_and(|b| b.to == name)
+        })
+        .map(|(n, _)| format!("服务 {n} 的备份目标")),
+    )
+    .chain(
+      world
+        .edge_apps
+        .iter()
+        .filter(|(_, r)| r.spec.builder.as_deref() == Some(name))
+        .map(|(n, _)| format!("边缘应用 {n} 的构建机")),
+    )
+    .chain(
+      world
+        .servers
+        .iter()
+        .filter(|(other, r)| {
+          other.as_str() != name
+            && crate::egress::via_candidates(&r.settings)
+              .any(|exit| exit == name)
+        })
+        .map(|(other, _)| format!("服务器 {other} 的外网出口")),
+    )
+    .chain(
+      world
+        .dns_records
+        .iter()
+        .filter(|(_, r)| r.spec.server_ref() == Some(name))
+        .map(|(host, _)| format!("DNS 记录 {host}")),
+    )
+    .chain(
+      crate::ip_acl::gateways_referencing_server(world, name)
+        .into_iter()
+        .map(|gw| format!("入口 {gw} 的来源白名单")),
+    )
+    .collect();
+  if db::setting(c, crate::egress::API_VIA)?.as_deref() == Some(name)
+  {
+    used.push("控制面外网出口".into());
+  }
+  if crate::core_backup::target(c)?.as_deref() == Some(name) {
+    used.push("控制面备份目标".into());
+  }
+  for (task_name, spec, _) in crate::tasks::load_rows(c)? {
+    if !matches!(
+      spec.how,
+      wharf_api_types::view::TaskKind::Exec { .. }
+    ) && spec.server == name
+    {
+      used.push(format!("定时任务 {task_name}"));
+    }
+  }
+  Ok(used)
 }
 
 // SERVICES
@@ -5052,7 +5099,7 @@ mod tests {
           &db::Write::Upsert {
             kind: "server".into(),
             name: "s1".into(),
-            spec: json!({"via": "s2"}),
+            spec: json!({"via": "s3,s2"}),
             meta: json!({}),
           },
         )?;
@@ -5083,10 +5130,14 @@ mod tests {
       .await
       .unwrap();
 
-    let err =
-      remove_server(State(state.clone()), admin(), Path("s2".into()))
-        .await
-        .unwrap_err();
+    let err = remove_server(
+      State(state.clone()),
+      admin(),
+      Path("s2".into()),
+      Query(RemoveServerQuery::default()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.0.code, ErrorCode::Conflict);
     for needle in [
       "服务 app 的备份目标",
@@ -5139,10 +5190,14 @@ mod tests {
       .await
       .unwrap();
 
-    let _ =
-      remove_server(State(state.clone()), admin(), Path("s2".into()))
-        .await
-        .unwrap();
+    let _ = remove_server(
+      State(state.clone()),
+      admin(),
+      Path("s2".into()),
+      Query(RemoveServerQuery::default()),
+    )
+    .await
+    .unwrap();
     let (cleanups_left, reach_left): (i64, i64) = state
       .db
       .call(|c| {

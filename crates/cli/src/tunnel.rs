@@ -62,22 +62,24 @@ fn ws_url(base: &str) -> String {
 
 /// 必须在 tokio 运行时里调用。
 pub fn start(
-  base: &str,
+  bases: &[String],
   core_key: VerifyingKey,
 ) -> anyhow::Result<Tunnel> {
   let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
   listener.set_nonblocking(true)?;
   let local = format!("http://{}", listener.local_addr()?);
   let listener = TcpListener::from_std(listener)?;
-  let url = ws_url(base);
+  let urls: Arc<Vec<String>> =
+    Arc::new(bases.iter().map(|base| ws_url(base)).collect());
   let last_error: Arc<Mutex<Option<String>>> = Default::default();
   let errors = last_error.clone();
   tokio::spawn(async move {
     while let Ok((sock, _)) = listener.accept().await {
-      let url = url.clone();
+      let urls = urls.clone();
       let errors = errors.clone();
       tokio::spawn(async move {
-        if let Err(e) = pipe(sock, &url, &core_key).await {
+        if let Err(e) = pipe_candidates(sock, &urls, &core_key).await
+        {
           *errors.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(format!("{e:#}"));
         }
@@ -359,22 +361,43 @@ async fn handshake(
   Ok((ws, sealer, opener))
 }
 
-async fn pipe(
+async fn pipe_candidates(
   sock: TcpStream,
-  url: &str,
+  urls: &[String],
   core_key: &VerifyingKey,
 ) -> anyhow::Result<()> {
-  pipe_with(sock, url, core_key, Duration::from_secs(5)).await
+  use futures_util::stream::FuturesUnordered;
+  let mut attempts: FuturesUnordered<_> =
+    urls.iter().map(|url| handshake(url, core_key)).collect();
+  let mut error = anyhow!("没有可用的控制面入口");
+  while let Some(result) = attempts.next().await {
+    match result {
+      Ok(tunnel) => {
+        drop(attempts);
+        return pipe_verified(sock, tunnel, Duration::from_secs(5))
+          .await;
+      }
+      Err(err) => error = err,
+    }
+  }
+  Err(error)
 }
 
+#[cfg(test)]
 async fn pipe_with(
   sock: TcpStream,
   url: &str,
   core_key: &VerifyingKey,
   drain: Duration,
 ) -> anyhow::Result<()> {
-  let (mut ws, mut sealer, mut opener) =
-    handshake(url, core_key).await?;
+  pipe_verified(sock, handshake(url, core_key).await?, drain).await
+}
+
+async fn pipe_verified(
+  sock: TcpStream,
+  (mut ws, mut sealer, mut opener): (Ws, Sealer, Opener),
+  drain: Duration,
+) -> anyhow::Result<()> {
   let _ = sock.set_nodelay(true);
   let (mut rx, mut tx) = sock.into_split();
   let mut buf = vec![0u8; FRAME];
@@ -475,7 +498,7 @@ fn ws_url_handles_uppercase_scheme() {
 }
 
 #[tokio::test]
-async fn tunnel_pipe_replies_pong_and_preserves_response_after_tcp_half_close()
+async fn tunnel_fails_over_and_preserves_response_after_tcp_half_close()
  {
   use ed25519_dalek::{Signer, SigningKey};
 
@@ -483,6 +506,34 @@ async fn tunnel_pipe_replies_pong_and_preserves_response_after_tcp_half_close()
   let verifying = core_key.verifying_key();
   let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let ws_addr = ws_listener.local_addr().unwrap();
+  let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let wrong_addr = wrong.local_addr().unwrap();
+  let fake_ready = Arc::new(tokio::sync::Notify::new());
+  let ready = fake_ready.clone();
+  let impostor = tokio::spawn(async move {
+    let (tcp, _) = wrong.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    let hello: TunnelHello =
+      serde_json::from_str(hello.to_text().unwrap()).unwrap();
+    let key = SigningKey::from_bytes(&[8u8; 32]);
+    let share = KeyShare::generate();
+    let signature = key.sign(&tunnel_payload(
+      &hello.nonce,
+      &share.public,
+      &hello.kx,
+    ));
+    let welcome = TunnelWelcome {
+      kx: share.public,
+      signature: hex::encode(signature.to_bytes()),
+      alt_signature: None,
+    };
+    ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+      .await
+      .unwrap();
+    ready.notify_one();
+    assert!(!matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+  });
   let server = tokio::spawn(async move {
     let (tcp, _) = ws_listener.accept().await.unwrap();
     let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -492,6 +543,7 @@ async fn tunnel_pipe_replies_pong_and_preserves_response_after_tcp_half_close()
     };
     let hello: TunnelHello =
       serde_json::from_str(&hello_text).unwrap();
+    fake_ready.notified().await;
     let share = KeyShare::generate();
     let sig = core_key.sign(&tunnel_payload(
       &hello.nonce,
@@ -558,7 +610,17 @@ async fn tunnel_pipe_replies_pong_and_preserves_response_after_tcp_half_close()
   });
   let (sock, _) = local_listener.accept().await.unwrap();
   let url = format!("ws://{ws_addr}{TUNNEL_PATH}");
-  pipe(sock, &url, &verifying).await.unwrap();
+  let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let dead = unavailable.local_addr().unwrap();
+  drop(unavailable);
+  pipe_candidates(
+    sock,
+    &[format!("ws://{dead}"), format!("ws://{wrong_addr}"), url],
+    &verifying,
+  )
+  .await
+  .unwrap();
+  impostor.await.unwrap();
   let resp = client.await.unwrap();
   assert_eq!(resp, b"late-resp");
   server.await.unwrap();

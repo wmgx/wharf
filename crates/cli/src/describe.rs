@@ -119,6 +119,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         "data cleanup" => json!(["apply", "confirm"]),
         "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
+        "server rm" => json!(["admin"]),
         "service env sync" => json!(["plan", "apply"]),
         _ => json!(["apply"]),
       };
@@ -401,6 +402,14 @@ fn effect(
   command: &str,
   cmd: &clap::Command,
 ) -> (&'static str, &'static [&'static str]) {
+  match command {
+    "cp" => return ("direct", &["exec", "host"]),
+    "shell" => return ("read", &[]),
+    "service shell" => return ("direct", &["exec"]),
+    "server rename" | "server rm" => return ("direct", &["admin"]),
+    "server onboard" => return ("plan", &["admin", "read", "plan"]),
+    _ => {}
+  }
   if command == "defaults" {
     return ("direct", &["read"]);
   }
@@ -660,7 +669,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "data push" => "data-push-plan",
     "import" => "bundle-import-preview",
     "service adopt-data" | "service move" | "server set"
-    | "service import" | "service clone" | "service rename" => "plan",
+    | "service import" | "service clone" | "service rename"
+    | "server onboard" => "plan",
     "service files" | "service files ls" => "file_entry",
     "service files tail" => "file_tail",
     "service files grep" => "file_grep",

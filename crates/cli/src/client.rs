@@ -43,6 +43,8 @@ pub type CliResult<T> = Result<T, CliError>;
 pub struct Config {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub url: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub urls: Vec<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub token: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,6 +72,31 @@ impl Config {
     Self::load_from(&config_path())
   }
 
+  pub(crate) fn primary_url(&self) -> Option<&str> {
+    self.url.as_deref().or_else(|| {
+      self
+        .urls
+        .iter()
+        .map(|url| url.trim())
+        .find(|url| !url.is_empty())
+    })
+  }
+
+  fn candidate_urls(
+    &self,
+    url: Option<&str>,
+    extra: Option<&str>,
+  ) -> Result<Vec<String>, ApiError> {
+    let base = url.or_else(|| self.primary_url()).ok_or_else(|| {
+      ApiError::new(ErrorCode::InvalidInput, "不知道控制面地址")
+        .with_hint("设置 WHARF_URL、config.toml 的 urls，或执行 wharf login --url <地址>")
+    })?;
+    let alternatives = extra.into_iter().flat_map(|extra| {
+      self.urls.iter().map(String::as_str).chain(extra.split(','))
+    });
+    wharf_api_types::core_urls::candidates(base, alternatives)
+  }
+
   fn load_from(path: &Path) -> Result<Self, ApiError> {
     let failed = |reason: &str| {
       ApiError::invalid(format!(
@@ -89,8 +116,14 @@ impl Config {
   }
 
   /// 以 0600 保存配置，可能含明文 token。
-  pub fn save(&self) -> anyhow::Result<PathBuf> {
+  pub fn save(mut self) -> anyhow::Result<PathBuf> {
     let path = config_path();
+    if self.urls.is_empty()
+      && let Ok(previous) = Self::load_from(&path)
+      && previous.core_key == self.core_key
+    {
+      self.urls = previous.urls;
+    }
     self.save_to(&path)?;
     Ok(path)
   }
@@ -370,7 +403,7 @@ impl Client {
     url: Option<String>,
     token: Option<String>,
   ) -> CliResult<Self> {
-    Self::with_key(url, token, None).await
+    Self::connect(url, token, None, true).await
   }
 
   /// 所有请求都经加密通道（[crate::tunnel]），`core_key` 不填时用 WHARF_CORE_KEY 或配置里的。
@@ -379,6 +412,15 @@ impl Client {
     token: Option<String>,
     core_key: Option<String>,
   ) -> CliResult<Self> {
+    Self::connect(url, token, core_key, false).await
+  }
+
+  async fn connect(
+    url: Option<String>,
+    token: Option<String>,
+    core_key: Option<String>,
+    fallback: bool,
+  ) -> CliResult<Self> {
     let config =
       if url.is_some() && token.is_some() && core_key.is_some() {
         Config::default()
@@ -386,14 +428,12 @@ impl Client {
         Config::load_checked()?
       };
     let token = resolve_token(token, &config).await?;
-    let base = url.or(config.url).ok_or_else(|| {
-      ApiError::new(ErrorCode::InvalidInput, "不知道控制面地址")
-        .with_hint(
-          "设置环境变量 WHARF_URL，或执行 wharf login --url <地址>",
-        )
-        .suggest("wharf login --url http://100.101.102.103:7700")
-    })?;
-    let base = base.trim_end_matches('/').to_string();
+    let extras = fallback.then(|| {
+      std::env::var("WHARF_FALLBACK_URLS").unwrap_or_default()
+    });
+    let candidates =
+      config.candidate_urls(url.as_deref(), extras.as_deref())?;
+    let base = candidates[0].clone();
     let core_key = core_key
       .or_else(|| std::env::var("WHARF_CORE_KEY").ok())
       .or(config.core_key)
@@ -402,8 +442,8 @@ impl Client {
           .with_hint("在页面“设置 → CLI 与 AI 接入”复制带 --core-key 的 wharf login 命令重新登录，或设置环境变量 WHARF_CORE_KEY")
       })?;
     let verified_key = crate::tunnel::parse_core_key(&core_key)?;
-    let tunnel =
-      crate::tunnel::start(&base, verified_key).map_err(|e| {
+    let tunnel = crate::tunnel::start(&candidates, verified_key)
+      .map_err(|e| {
         ApiError::internal(format!("启动加密通道失败：{e:#}"))
       })?;
     Ok(Self {
@@ -1090,6 +1130,37 @@ pub fn read_secret(prompt: &str) -> anyhow::Result<String> {
     anyhow::bail!("没有读到内容");
   }
   Ok(value)
+}
+
+#[test]
+fn configured_core_urls_support_legacy_and_pinned_clients() {
+  let config: Config = toml::from_str(
+    r#"urls = ["https://core.test/", "https://backup.test"]"#,
+  )
+  .unwrap();
+  assert_eq!(
+    config
+      .candidate_urls(
+        None,
+        Some("https://backup.test,https://third.test")
+      )
+      .unwrap(),
+    [
+      "https://core.test",
+      "https://backup.test",
+      "https://third.test"
+    ],
+  );
+  assert_eq!(
+    config.candidate_urls(None, None).unwrap(),
+    ["https://core.test"]
+  );
+  let legacy: Config =
+    toml::from_str(r#"url = "https://legacy.test""#).unwrap();
+  assert_eq!(
+    legacy.candidate_urls(None, Some("")).unwrap(),
+    ["https://legacy.test"]
+  );
 }
 
 #[tokio::test]
