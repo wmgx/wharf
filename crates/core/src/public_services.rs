@@ -320,11 +320,17 @@ pub fn all_secret_refs(
   Ok(out)
 }
 
+/// 某个密钥在公共服务模块中的引用位置：提供方列表与绑定 `(provider, service)` 列表。
+pub struct PublicServiceSecretRefs {
+  pub providers: Vec<String>,
+  pub bindings: Vec<(String, String)>,
+}
+
 /// 供 `catalog::refs` 查询某个密钥被哪些公共服务提供方或绑定引用。
 pub fn secret_refs(
   conn: &Connection,
   secret: &str,
-) -> Result<(Vec<String>, Vec<(String, String)>), ApiError> {
+) -> Result<PublicServiceSecretRefs, ApiError> {
   let providers = load_providers(conn)?;
   let mut prov_hits = Vec::new();
   for (name, row) in providers {
@@ -338,7 +344,10 @@ pub fn secret_refs(
     .filter(|b| b.secrets.iter().any(|s| s == secret))
     .map(|b| (b.provider, b.service))
     .collect();
-  Ok((prov_hits, bind_hits))
+  Ok(PublicServiceSecretRefs {
+    providers: prov_hits,
+    bindings: bind_hits,
+  })
 }
 
 #[derive(Default, Deserialize)]

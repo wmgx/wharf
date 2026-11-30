@@ -117,13 +117,13 @@ pub async fn refs(
         });
       }
       let secret = report.name.clone();
-      let (pubsvc_providers, pubsvc_bindings) = s
+      let pubsvc_refs = s
         .db
         .call(move |c| {
           crate::public_services::secret_refs(c, &secret)
         })
         .await?;
-      for provider in pubsvc_providers {
+      for provider in pubsvc_refs.providers {
         report.refs.push(RefHit {
           kind: "public_service".into(),
           name: provider,
@@ -132,7 +132,7 @@ pub async fn refs(
           detail: None,
         });
       }
-      for (provider, svc) in pubsvc_bindings {
+      for (provider, svc) in pubsvc_refs.bindings {
         report.refs.push(RefHit {
           kind: "public_service_binding".into(),
           name: format!("{provider}/{svc}"),
