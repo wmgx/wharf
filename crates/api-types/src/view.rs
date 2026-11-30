@@ -2580,6 +2580,12 @@ pub struct WebhookTestRequest {
   pub title: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub body: Option<String>,
+  /// 指定事件订阅名称时测试对应事件订阅 Webhook；为空则测试通用通知 Webhook。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub subscription: Option<String>,
+  /// 事件订阅自测时使用的样例事件类型（默认 `deploy.succeeded`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub event_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2598,6 +2604,63 @@ pub struct WebhookTestResult {
   pub response_preview: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EventView {
+  pub id: u64,
+  pub at: DateTime<Utc>,
+  pub kind: String,
+  pub subject: String,
+  pub severity: String,
+  pub title: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub summary: String,
+  #[serde(default)]
+  pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EventListResponse {
+  pub events: Vec<EventView>,
+  pub next_cursor: u64,
+  pub has_more: bool,
+  pub latest_cursor: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EventWebhookView {
+  pub name: String,
+  pub url: String,
+  pub target_host: String,
+  pub signed: bool,
+  #[serde(default)]
+  pub kinds: Vec<String>,
+  pub enabled: bool,
+  pub last_cursor: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_sent_at: Option<DateTime<Utc>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_error: Option<String>,
+  pub pending_deliveries: u64,
+  pub created_at: DateTime<Utc>,
+  pub updated_at: DateTime<Utc>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct EventWebhookUpsertRequest {
+  pub name: String,
+  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret: Option<String>,
+  #[serde(default)]
+  pub clear_secret: bool,
+  #[serde(default)]
+  pub kinds: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
 }
 
 #[derive(

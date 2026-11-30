@@ -490,6 +490,12 @@ fn effect(
   if matches!(command, "config set" | "config unset") {
     return ("direct", &["admin"]);
   }
+  if command == "events webhook list" {
+    return ("read", &["admin"]);
+  }
+  if command.starts_with("events webhook ") {
+    return ("direct", &["admin"]);
+  }
   let leaf = cmd.get_name();
   if matches!(command, "task run" | "task cancel") {
     return ("direct", &["apply", "exec"]);
@@ -544,6 +550,7 @@ fn effect(
       | "server recommend"
       | "capacity"
       | "uptime"
+      | "events"
       | "secret explain"
       | "sso oidc"
       | "network acl"
@@ -673,6 +680,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "notify list" => "notify_channel",
     "notify test" => "notify_test",
     "webhook test" => "webhook_test",
+    "events" => "events",
+    "events webhook list" | "events webhook set" => "event_webhook",
     "task ls" | "task show" => "task",
     "task logs" => "task_run",
     "backup move" => "run",
@@ -783,6 +792,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["note"]
           | ["kb", "hint", ..]
           | ["core", "status"]
+          | ["events", "webhook", ..]
           | ["recipe", ..]
           | ["egress", "log"]
       ) && me["services"]
@@ -1349,6 +1359,13 @@ mod view_meta_tests {
       ("wharf inspect capacity", "read", "capacity"),
       ("wharf server disk", "read", "server_disk"),
       ("wharf inspect uptime", "read", "uptime"),
+      ("wharf inspect events", "read", "events"),
+      (
+        "wharf inspect events webhook list",
+        "admin",
+        "event_webhook",
+      ),
+      ("wharf inspect events webhook set", "admin", "event_webhook"),
       ("wharf server recommend", "read", "placement"),
       ("wharf server ports", "read", "server_ports"),
       ("wharf server image ls", "read", "server_images"),

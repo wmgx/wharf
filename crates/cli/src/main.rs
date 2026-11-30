@@ -33,6 +33,7 @@ mod dns;
 mod dotenv;
 mod edge;
 mod env_sync;
+mod events;
 mod exec_command;
 mod external;
 mod files;
@@ -391,9 +392,11 @@ pub enum Command {
   /// 渠道用密钥配置（飞书、Webhook、Bark、Telegram、钉钉）。
   #[command(subcommand)]
   Notify(NotifyCmd),
-  /// 出站通知 Webhook 联调自测（支持 `--dry-run` 签名预览）。
+  /// 出站通知与事件订阅 Webhook 联调自测（支持 `--dry-run` 签名预览）。
   #[command(subcommand)]
   Webhook(WebhookCmd),
+  /// 事件总线：按游标补拉结构化事件，或管理事件出站 Webhook 订阅。
+  Events(events::EventsArgs),
   /// 只读诊断：沿每个域名逐层检查（解析 → HTTPS → 网关 → 网关连上游 → 容器）。
   /// 有不通的项时退出码为 1。
   Doctor {
@@ -405,15 +408,22 @@ pub enum Command {
     #[arg(long)]
     server: Option<String>,
   },
-  /// 打点：服务器或服务的资源曲线（host.* / svc.*），以及部署、备份耗时等事件。
+  /// 打点：服务器或服务的资源曲线（host.* / svc.*），或加 `--prometheus` 导出 Prometheus 指标。
   Metrics {
-    /// 服务器名或服务名。
-    subject: String,
+    /// 服务器名或服务名（使用 `--prometheus` 时无需填写）。
+    #[arg(
+      required_unless_present = "prometheus",
+      conflicts_with = "prometheus"
+    )]
+    subject: Option<String>,
     /// 只看这些，逗号分隔，例如 host.cpu,host.mem。
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     names: Option<String>,
     #[arg(long, default_value = "24h", value_parser = ["1h", "24h", "7d", "14d", "30d"])]
     range: String,
+    /// 导出 Prometheus text 0.0.4 格式的集群/服务器/服务/路由指标。
+    #[arg(long)]
+    prometheus: bool,
   },
   /// 数据：每个服务的挂载和备份情况。
   Data {
@@ -3155,7 +3165,7 @@ pub enum NotifyCmd {
 
 #[derive(Subcommand)]
 pub enum WebhookCmd {
-  /// 自测出站通用 Webhook 渠道（支持 `--dry-run` 预览签名与载荷）。
+  /// 自测出站通用 Webhook 或指定事件订阅 Webhook（支持 `--dry-run` 预览签名与载荷）。
   Test {
     /// 只构建载荷与 HMAC 签名头，不发实际 HTTP 请求。
     #[arg(long)]
@@ -3166,6 +3176,12 @@ pub enum WebhookCmd {
     /// 自定义测试正文。
     #[arg(long)]
     body: Option<String>,
+    /// 指定事件订阅名（留空时测通用通知 Webhook）。
+    #[arg(long)]
+    subscription: Option<String>,
+    /// 测试事件订阅时的样例事件类型（默认 deploy.succeeded）。
+    #[arg(long, requires = "subscription")]
+    event_kind: Option<String>,
   },
 }
 
@@ -3509,5 +3525,89 @@ mod quiet_arg_tests {
     assert!(super::quiet_supported(&app, &plan));
     let plans = parse(&["wharf", "plan", "list", "-q"]).unwrap();
     assert!(super::quiet_supported(&app, &plans));
+  }
+
+  #[test]
+  fn p28_6_events_webhook_and_prometheus_cli_parse() {
+    let app = super::command_paths::app();
+    for argv in [
+      &[
+        "wharf",
+        "inspect",
+        "events",
+        "--since",
+        "10",
+        "--kind",
+        "deploy.*",
+        "--subject",
+        "web",
+        "--limit",
+        "20",
+      ][..],
+      &["wharf", "inspect", "events", "webhook", "list"][..],
+      &[
+        "wharf",
+        "inspect",
+        "events",
+        "webhook",
+        "set",
+        "ops",
+        "--url",
+        "https://example.com/hook",
+        "--secret",
+        "s1",
+        "--kind",
+        "deploy.*",
+        "--kind",
+        "expiry.*",
+      ][..],
+      &["wharf", "inspect", "events", "webhook", "rm", "ops"][..],
+      &[
+        "wharf",
+        "ops",
+        "webhook",
+        "test",
+        "--subscription",
+        "ops",
+        "--event-kind",
+        "deploy.failed",
+        "--dry-run",
+      ][..],
+      &["wharf", "inspect", "metrics", "--prometheus"][..],
+      &["wharf", "inspect", "metrics", "web", "--range", "1h"][..],
+    ] {
+      assert!(
+        super::command_paths::parse(&app, argv).is_ok(),
+        "{argv:?}"
+      );
+    }
+    assert!(
+      super::command_paths::parse(
+        &app,
+        &[
+          "wharf",
+          "ops",
+          "webhook",
+          "test",
+          "--event-kind",
+          "deploy.failed"
+        ],
+      )
+      .is_err()
+    );
+    assert!(
+      super::command_paths::parse(
+        &app,
+        &["wharf", "inspect", "metrics"],
+      )
+      .is_err()
+    );
+    assert!(
+      super::command_paths::parse(
+        &app,
+        &["wharf", "inspect", "metrics", "web", "--prometheus"],
+      )
+      .is_err()
+    );
   }
 }

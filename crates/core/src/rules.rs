@@ -1030,6 +1030,9 @@ pub async fn firing_counts(state: &AppState) -> (usize, usize) {
   })
 }
 
+pub(crate) fn firing_count() -> usize {
+  with(|m| m.firing.len())
+}
 /// 给“需要注意”条目对上正在触发的告警键和确认状态。
 pub fn issue_alert(
   rule: &str,

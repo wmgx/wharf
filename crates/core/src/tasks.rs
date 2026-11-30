@@ -763,6 +763,42 @@ pub(crate) async fn notify_result(
   {
     return;
   }
+  let (ev_kind, ev_sev, ev_status, ev_title) = match status {
+    TaskStatus::Succeeded => (
+      "task.succeeded",
+      "info",
+      "succeeded",
+      format!("定时任务 {name} 执行成功"),
+    ),
+    TaskStatus::TimedOut => (
+      "task.timed_out",
+      "error",
+      "timed_out",
+      format!("定时任务 {name} {}", status_text(status)),
+    ),
+    _ => (
+      "task.failed",
+      "error",
+      "failed",
+      format!("定时任务 {name} {}", status_text(status)),
+    ),
+  };
+  crate::events::emit(
+    state,
+    crate::events::EmitEvent {
+      kind: ev_kind.into(),
+      subject: name.to_string(),
+      severity: ev_sev,
+      title: ev_title,
+      summary: last_lines(output, 10),
+      data: serde_json::json!({
+        "run_id": run_id,
+        "status": ev_status,
+        "server": target,
+      }),
+    },
+  )
+  .await;
   let ok = status == TaskStatus::Succeeded;
   let task = name.to_string();
   let server = state.db.call(move |c| {
@@ -1022,6 +1058,21 @@ pub(crate) async fn check_output_change(
         "服务器 {}\n{summary}",
         target.unwrap_or(&spec.server)
       ),
+    },
+  )
+  .await;
+  crate::events::emit(
+    state,
+    crate::events::EmitEvent {
+      kind: "task.output_changed".into(),
+      subject: name.to_string(),
+      severity: "info",
+      title: format!("定时任务 {name} 输出发生变化"),
+      summary,
+      data: serde_json::json!({
+        "run_id": run_id,
+        "server": target.unwrap_or(&spec.server),
+      }),
     },
   )
   .await;

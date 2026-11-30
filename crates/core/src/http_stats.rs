@@ -46,6 +46,19 @@ static WINDOWS: Mutex<BTreeMap<String, Gateways>> =
   Mutex::new(BTreeMap::new());
 static ROUTE_WINDOWS: Mutex<BTreeMap<String, RouteGateways>> =
   Mutex::new(BTreeMap::new());
+static ROUTE_TOTALS: Mutex<BTreeMap<String, RouteTotal>> =
+  Mutex::new(BTreeMap::new());
+
+/// 进程生命周期内的单调递增路由累计，用于 Prometheus `_total` 计数器。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RouteTotal {
+  pub c2xx: u64,
+  pub c4xx: u64,
+  pub c5xx: u64,
+  pub other: u64,
+  pub bytes_in: u64,
+  pub bytes_out: u64,
+}
 
 #[derive(Debug, Clone, Default)]
 struct RouteSample {
@@ -119,6 +132,10 @@ pub(crate) fn forget_routes(routes: &BTreeSet<String>) {
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .retain(|host, _| !routes.contains(host));
+    ROUTE_TOTALS
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .retain(|host, _| !routes.contains(host));
   }
 }
 
@@ -136,6 +153,18 @@ pub(crate) fn clear_for_test() {
     .lock()
     .unwrap_or_else(|e| e.into_inner())
     .clear();
+  ROUTE_TOTALS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clear();
+}
+
+pub(crate) fn route_totals_snapshot() -> BTreeMap<String, RouteTotal>
+{
+  ROUTE_TOTALS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()
 }
 
 /// 读取内存滑窗内各域名的汇总流量，用于 `wharf top --routes` 的 5m/1h 视图。
@@ -425,6 +454,7 @@ pub async fn record_at(
   };
 
   let mut daily_hosts = Vec::new();
+  let mut new_totals = Vec::new();
   let route_events: Vec<RouteEval> = {
     let mut windows =
       ROUTE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -455,7 +485,9 @@ pub async fn record_at(
         if samples.len() == ROUTE_WINDOW {
           samples.pop_front();
         }
-        samples.push_back((at, RouteSample::from(t)));
+        let sample = RouteSample::from(t);
+        new_totals.push((host.clone(), sample.clone()));
+        samples.push_back((at, sample));
       }
       let online = |s: &str| state.hub.is_online(s);
       let (
@@ -487,6 +519,25 @@ pub async fn record_at(
     }
     out
   };
+  if !new_totals.is_empty() {
+    let mut totals =
+      ROUTE_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    for (host, sample) in new_totals {
+      let entry = totals.entry(host).or_default();
+      let known = sample
+        .c2xx
+        .saturating_add(sample.c4xx)
+        .saturating_add(sample.c5xx);
+      let other = sample.reqs.saturating_sub(known);
+      entry.c2xx = entry.c2xx.saturating_add(sample.c2xx);
+      entry.c4xx = entry.c4xx.saturating_add(sample.c4xx);
+      entry.c5xx = entry.c5xx.saturating_add(sample.c5xx);
+      entry.other = entry.other.saturating_add(other);
+      entry.bytes_in = entry.bytes_in.saturating_add(sample.bytes_in);
+      entry.bytes_out =
+        entry.bytes_out.saturating_add(sample.bytes_out);
+    }
+  }
 
   let mut points = Vec::new();
   for (service, sum, qps, _, _) in &events {

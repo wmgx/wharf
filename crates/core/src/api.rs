@@ -447,6 +447,11 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::resource_top::suggest_limits),
     )
     .route("/api/metrics/images", get(crate::resource_top::images))
+    .route(
+      "/api/metrics/prometheus",
+      get(crate::prometheus::export)
+        .layer(axum::Extension(crate::auth::SkipAuthActivity)),
+    )
     .route("/api/capacity", get(crate::capacity::show))
     .route("/api/report", get(crate::report::show))
     .route("/api/schedule", get(crate::schedule::show))
@@ -841,6 +846,16 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/notify/channels", get(crate::notify::list_channels))
     .route("/api/notify/test", post(crate::notify::test))
     .route("/api/webhooks/test", post(crate::notify::test_webhook))
+    .route("/api/events", get(crate::events::list))
+    .route(
+      "/api/events/webhooks",
+      get(crate::events::list_webhooks)
+        .post(crate::events::upsert_webhook),
+    )
+    .route(
+      "/api/events/webhooks/{name}",
+      axum::routing::delete(crate::events::delete_webhook),
+    )
     .route("/api/notify/keys", get(crate::notify_keys::list))
     .route(
       "/api/notify/keys/{name}",
