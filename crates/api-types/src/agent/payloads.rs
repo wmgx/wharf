@@ -1754,6 +1754,15 @@ pub fn normalize_image_digests(images: &mut [ImageInfo]) {
   }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayRuntime {
+  pub image: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub digest: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plugins: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayProbeJob {
   pub hostname: String,

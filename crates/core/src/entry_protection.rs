@@ -15,6 +15,11 @@ pub(crate) fn validate_gateway(
   name: &str,
   spec: &GatewaySpec,
 ) -> Result<(), ApiError> {
+  if spec.kind != GatewayKind::Caddy && !spec.http3.is_on() {
+    return Err(ApiError::invalid(format!(
+      "网关 {name}：http3 只支持 Caddy 网关"
+    )));
+  }
   if spec.kind != GatewayKind::Caddy
     && [
       spec.read_header_timeout,
@@ -190,6 +195,9 @@ pub(crate) fn render_servers(
     spec.grace_period.unwrap_or(10)
   )
   .unwrap();
+  if !spec.http3.is_on() {
+    out.push_str("\t\tprotocols h1 h2\n");
+  }
   crate::source_trust::render_proxy_options(out, trusted_proxies);
   let idle = spec
     .idle_timeout
@@ -216,6 +224,23 @@ pub(crate) fn render_http_fallback(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn http3_off_renders_only_tcp_protocols() {
+    let mut spec: GatewaySpec =
+      serde_json::from_str(r#"{"kind":"caddy","server":"s1"}"#)
+        .unwrap();
+    let mut out = String::new();
+    render_servers(&mut out, &spec, &[]);
+    assert!(!out.contains("protocols"));
+    assert!(
+      serde_json::to_value(&spec).unwrap().get("http3").is_none()
+    );
+    spec.http3 = wharf_api_types::spec::GatewayHttp3::Off;
+    out.clear();
+    render_servers(&mut out, &spec, &[]);
+    assert!(out.contains("protocols h1 h2\n"));
+  }
 
   #[test]
   fn core_mesh_guard_keeps_tunnel_and_uploads_public() {

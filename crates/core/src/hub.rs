@@ -98,6 +98,7 @@ struct Conn {
   ssh_logins: bool,
   gateway_extra_files: bool,
   gateway_certs: bool,
+  gateway_runtime: bool,
   backup_isolation: bool,
   safe_delete: bool,
   named_networks_v1: bool,
@@ -1010,6 +1011,12 @@ impl Hub {
       .map(|c| !c.upgrade_only && c.gateway_extra_files)
   }
 
+  pub fn supports_gateway_runtime(&self, server: &str) -> bool {
+    lock(&self.conns)
+      .get(server)
+      .is_some_and(|c| !c.upgrade_only && c.gateway_runtime)
+  }
+
   pub fn gateway_certs(&self, server: &str) -> Option<bool> {
     lock(&self.conns)
       .get(server)
@@ -1720,6 +1727,8 @@ impl Hub {
     }
     if (matches!(&op, AgentOp::GatewayProbe(_))
       && !conn.gateway_probe)
+      || (matches!(&op, AgentOp::GatewayRuntime { .. })
+        && (conn.upgrade_only || !conn.gateway_runtime))
       || (matches!(&op, AgentOp::LinkApply(_)) && !conn.frpc_reload)
       || (matches!(&op, AgentOp::ProjectRecover { .. })
         && (conn.upgrade_only || !conn.project_recover_v1))
@@ -2373,6 +2382,7 @@ async fn handle_socket(
     ssh_logins,
     gateway_extra_files,
     gateway_certs,
+    gateway_runtime,
     core_probe,
     backup_isolation,
     safe_delete,
@@ -2590,6 +2600,7 @@ async fn handle_socket(
     ssh_logins,
     gateway_extra_files,
     gateway_certs,
+    gateway_runtime,
     backup_isolation,
     safe_delete,
     named_networks_v1,

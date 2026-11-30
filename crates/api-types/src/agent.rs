@@ -262,6 +262,8 @@ pub enum AgentMsg {
     exec_guard_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gateway_certs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gateway_runtime: bool,
     /// 能从本机按分流配置读取 Alpine SecDB。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     alpine_secdb_v1: bool,
@@ -574,6 +576,10 @@ pub enum AgentOp {
   ProjectCheckLimits(ProjectLimitsJob),
   ProjectUpdateLimits(ProjectLimitsJob),
   GatewayProbe(GatewayProbeJob),
+  GatewayRuntime {
+    project: String,
+    caddy: bool,
+  },
   LinkApply(LinkApply),
   ProjectMounts {
     projects: Vec<String>,

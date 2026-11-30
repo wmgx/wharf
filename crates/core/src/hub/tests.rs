@@ -33,6 +33,7 @@ fn old_hello_has_no_host_shell_capability() {
     core_probe,
     gateway_extra_files,
     gateway_certs,
+    gateway_runtime,
     backup_isolation,
     safe_delete,
     named_networks_v1,
@@ -87,6 +88,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!core_probe);
   assert!(!gateway_extra_files);
   assert!(!gateway_certs);
+  assert!(!gateway_runtime);
   assert!(!backup_isolation);
   assert!(!safe_delete);
   assert!(!named_networks_v1);
@@ -178,6 +180,7 @@ fn old_core_ignores_new_hello_capability() {
     ssh_logins: true,
     gateway_extra_files: true,
     gateway_certs: true,
+    gateway_runtime: true,
     core_probe: true,
     backup_isolation: true,
     safe_delete: true,
@@ -255,6 +258,10 @@ impl Hub {
 
   pub(crate) fn enable_mock_crash_guard(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().crash_guard = true;
+  }
+
+  pub(crate) fn enable_mock_gateway_runtime(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().gateway_runtime = true;
   }
 
   pub(crate) fn enable_mock_gateway_certs(&self, server: &str) {
@@ -398,6 +405,7 @@ impl Hub {
       ssh_logins: false,
       gateway_extra_files: false,
       gateway_certs: false,
+      gateway_runtime: false,
       backup_isolation: false,
       safe_delete: false,
       named_networks_v1: false,
@@ -685,6 +693,7 @@ impl Hub {
         ssh_logins: false,
         gateway_extra_files,
         gateway_certs: false,
+        gateway_runtime: false,
         backup_isolation,
         safe_delete: false,
         named_networks_v1: false,
@@ -886,6 +895,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     ssh_logins: false,
     gateway_extra_files: false,
     gateway_certs: false,
+    gateway_runtime: false,
     backup_isolation: false,
     safe_delete: false,
     named_networks_v1: false,
@@ -997,6 +1007,7 @@ fn probe_connection(
     ssh_logins: false,
     gateway_extra_files: false,
     gateway_certs: false,
+    gateway_runtime: false,
     backup_isolation: false,
     safe_delete: false,
     named_networks_v1: false,

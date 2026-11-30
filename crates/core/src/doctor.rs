@@ -3,7 +3,10 @@
 //! 每层独立检查，第一个不通的就是要先看的地方。
 
 use std::{
-  collections::BTreeSet, net::IpAddr, sync::Arc, time::Duration,
+  collections::BTreeSet,
+  net::{IpAddr, SocketAddr},
+  sync::Arc,
+  time::Duration,
 };
 
 use axum::{
@@ -485,6 +488,11 @@ pub(crate) async fn run(
     &selected.hosts,
     now,
   ));
+  if manual && auth.is_none_or(|auth| auth.services.is_none()) {
+    report.config.extend(
+      http3_checks(&snap.world, &net, &selected.gateways).await,
+    );
+  }
   if let Some(allowed) = auth.and_then(|a| a.services.as_ref()) {
     crate::scope_filter::filter_doctor(
       allowed,
@@ -493,6 +501,95 @@ pub(crate) async fn run(
     );
   }
   Ok(report)
+}
+
+async fn http3_checks(
+  world: &World,
+  net: &Net,
+  gateways: &BTreeSet<String>,
+) -> Vec<DoctorCheck> {
+  use futures_util::{StreamExt, stream};
+  let targets: Vec<_> = gateways
+    .iter()
+    .filter_map(|name| {
+      let spec = &world.gateways[name].spec;
+      if spec.kind != GatewayKind::Caddy
+        || spec.tls != GatewayTls::Auto
+        || !spec.http3.is_on()
+        || !world.routes.values().any(|route| {
+          !route.spec.is_inactive()
+            && !route.spec.internal
+            && world
+              .route_gateways(&route.spec)
+              .contains(&name.as_str())
+        })
+      {
+        return None;
+      }
+      let ip =
+        net.public_ip.get(&spec.server)?.parse::<IpAddr>().ok()?;
+      let addr = SocketAddr::new(ip, spec.https_port.unwrap_or(443));
+      Some((name.clone(), addr))
+    })
+    .collect();
+  stream::iter(targets)
+    .map(|(name, addr)| async move {
+      let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        quic_udp_probe(addr),
+      )
+      .await;
+      let observed = matches!(result, Ok(Ok(true)));
+      let (status, detail) = if observed {
+        (CheckStatus::Ok, format!("{addr} 收到 QUIC 版本协商应答"))
+      } else {
+        let hint = "检查 UDP 入口、防火墙和 Caddy 监听";
+        (
+          CheckStatus::Warn,
+          format!("{addr} 未收到 QUIC 应答，{hint}"),
+        )
+      };
+      check("http3", format!("网关 {name}"), status, detail)
+    })
+    .buffered(8)
+    .collect()
+    .await
+}
+
+async fn quic_udp_probe(addr: SocketAddr) -> std::io::Result<bool> {
+  let bind = if addr.is_ipv4() {
+    "0.0.0.0:0"
+  } else {
+    "[::]:0"
+  };
+  let socket = tokio::net::UdpSocket::bind(bind).await?;
+  socket.connect(addr).await?;
+  let mut ids = [0u8; 16];
+  getrandom::fill(&mut ids)
+    .map_err(|_| std::io::Error::other("无法生成 QUIC 连接 ID"))?;
+  // RFC 9000 版本协商：使用保留版本并填充到 1200 字节。
+  let mut packet = [0u8; 1200];
+  packet[..6].copy_from_slice(&[0xc0, 0x0a, 0x1a, 0x2a, 0x3a, 8]);
+  packet[6..14].copy_from_slice(&ids[..8]);
+  packet[14] = 8;
+  packet[15..23].copy_from_slice(&ids[8..]);
+  socket.send(&packet).await?;
+  let mut reply = [0u8; 1200];
+  let n = socket.recv(&mut reply).await?;
+  Ok(quic_version_reply(&reply[..n], &ids))
+}
+
+fn quic_version_reply(reply: &[u8], ids: &[u8; 16]) -> bool {
+  reply.len() >= 27
+    && reply[0] & 0x80 != 0
+    && reply[1..6] == [0, 0, 0, 0, 8]
+    && reply[6..14] == ids[8..]
+    && reply[14] == 8
+    && reply[15..23] == ids[..8]
+    && (reply.len() - 23).is_multiple_of(4)
+    && reply[23..].chunks_exact(4).any(|version| {
+      version == [0, 0, 0, 1] || version == [0x6b, 0x33, 0x43, 0xcf]
+    })
 }
 
 pub(crate) fn check(

@@ -58,6 +58,7 @@ fn caddy_image_at_least(
   min_version: (u32, u32, u32, u32),
 ) -> bool {
   let image = image.unwrap_or(DEFAULT_CADDY_IMAGE);
+  let image = image.split_once('@').map_or(image, |(tag, _)| tag);
   let Some((_, tag)) = image.rsplit_once("wharf-caddy:") else {
     return true;
   };
@@ -375,6 +376,22 @@ struct ComposeService {
   extra_hosts: BTreeMap<String, std::net::IpAddr>,
   #[serde(flatten)]
   runtime: BTreeMap<&'static str, Value>,
+}
+
+impl ComposeService {
+  fn with_limits(
+    mut self,
+    limits: Option<&wharf_api_types::spec::Limits>,
+  ) -> Self {
+    if let Some(limits) = limits {
+      self.mem_limit = limits.memory_mb.map(|mb| format!("{mb}m"));
+      self.cpus = limits.cpu_milli.map(cpus_text);
+      if let Some(pids) = limits.pids {
+        self.runtime.insert("pids_limit", Value::from(pids));
+      }
+    }
+    self
+  }
 }
 
 fn to_yaml(file: &ComposeFile) -> String {
@@ -2071,7 +2088,8 @@ pub fn tunnel_compose(
           "wharf.gateway".to_string(),
           name.to_string(),
         )]),
-      },
+      }
+      .with_limits(spec.limits.as_ref()),
     )]),
   };
   to_yaml(&file)
@@ -2120,7 +2138,8 @@ pub fn gateway_compose(name: &str, spec: &GatewaySpec) -> String {
           "wharf.gateway".to_string(),
           name.to_string(),
         )]),
-      },
+      }
+      .with_limits(spec.limits.as_ref()),
     )]),
   };
   to_yaml(&file)
@@ -2877,6 +2896,75 @@ pub fn caddyfile_with_layer4(
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn gateway_limits_cover_connectors_and_frp_without_default_drift() {
+    let mut spec: GatewaySpec =
+      serde_json::from_str(r#"{"kind":"caddy","server":"s1"}"#)
+        .unwrap();
+    let yaml = gateway_compose("edge", &spec);
+    assert!(!yaml.contains("mem_limit"));
+    assert!(!yaml.contains("pids_limit"));
+    assert!(
+      !serde_json::to_value(&spec)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("limits")
+    );
+    spec.limits = Some(wharf_api_types::spec::Limits {
+      memory_mb: Some(96),
+      cpu_milli: Some(250),
+      pids: Some(64),
+    });
+    let limits = spec.limits.as_ref();
+    for (service, yaml) in [
+      ("caddy", gateway_compose("edge", &spec)),
+      (
+        "cloudflared",
+        tunnel_compose(
+          "edge",
+          &GatewaySpec {
+            kind: GatewayKind::CloudflareTunnel,
+            ..spec.clone()
+          },
+          None,
+        ),
+      ),
+      ("frps", frps_compose("wharf-link", "fixture-token", limits)),
+      (
+        "frpc",
+        frpc_compose(
+          "wharf-link-s1",
+          "203.0.113.1",
+          443,
+          &[],
+          "fixture-token",
+          "fixture-ca",
+          limits,
+        ),
+      ),
+      (
+        "frpc",
+        frpc_render(
+          "wharf-link-s1",
+          ("203.0.113.1", 443),
+          47401,
+          &[],
+          "fixture-token",
+          "fixture-ca",
+          limits,
+        )
+        .compose,
+      ),
+    ] {
+      let doc: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+      let fields = &doc["services"][service];
+      assert_eq!(fields["mem_limit"].as_str(), Some("96m"));
+      assert_eq!(fields["cpus"].as_str(), Some("0.25"));
+      assert_eq!(fields["pids_limit"].as_u64(), Some(64));
+    }
+  }
+
   #[test]
   fn expected_components_skips_profiles_and_explicit_no_restart() {
     let yaml = "services:\n  web: {}\n  worker: {}\n  tools: {profiles: [debug]}\n  init: {restart: \"no\"}\n";
@@ -4290,6 +4378,8 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      limits: None,
+      http3: Default::default(),
       acme_challenge: Default::default(),
       acme_ca: None,
       tls_cert: None,
@@ -4540,6 +4630,8 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      limits: None,
+      http3: Default::default(),
       acme_challenge: Default::default(),
       acme_ca: None,
       tls_cert: None,
@@ -4585,6 +4677,8 @@ mod tests {
       read_header_timeout: None,
       idle_timeout: None,
       grace_period: None,
+      limits: None,
+      http3: Default::default(),
       acme_challenge: Default::default(),
       acme_ca: None,
       tls_cert: None,
