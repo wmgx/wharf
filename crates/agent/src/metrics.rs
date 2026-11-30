@@ -30,6 +30,8 @@ struct Prev {
   cpu: (u64, u64),
   agent_cpu: Option<(bool, u64)>,
   net: (u64, u64),
+  /// /proc/vmstat 的 (pswpin, pswpout, pgmajfault)。
+  vmstat: Option<(u64, u64, u64)>,
   /// project 的容器网络累计 (收, 发)。
   projects: HashMap<String, (u64, u64)>,
 }
@@ -53,6 +55,7 @@ impl Sampler {
     };
     let cpu = cpu_ticks(&read("/proc/stat"))?;
     let net = host_net(&read("/proc/net/dev"));
+    let vmstat_now = parse_vmstat(&read("/proc/vmstat"));
     let agent = crate::agent_memory::sample();
     let host_at = Instant::now();
     let cpu_cores = cpu_count();
@@ -61,6 +64,7 @@ impl Sampler {
     let containers_at = Instant::now();
     let mem = read("/proc/meminfo");
     let mem_total = meminfo(&mem, "MemTotal:");
+    let swap = swap_from_meminfo(&mem);
     let projects_now: HashMap<String, (u64, u64)> = containers
       .iter()
       .map(|(p, s)| (p.clone(), (s.rx, s.tx)))
@@ -70,6 +74,7 @@ impl Sampler {
       containers_at,
       cpu,
       net,
+      vmstat: vmstat_now,
       projects: projects_now,
       agent_cpu: agent.0,
     });
@@ -142,6 +147,8 @@ impl Sampler {
         })
       },
     );
+    let (swap_in_ps, swap_out_ps, pgmajfault_ps) =
+      swap_rates(vmstat_now, prev.vmstat, host_secs);
     let inode = disk.and_then(|(_, inode)| inode);
     let disk = disk.map(|(disk, _)| disk);
     Some(Metrics {
@@ -167,6 +174,11 @@ impl Sampler {
       projects,
       hosts,
       oom,
+      swap_used: swap.map(|(used, _)| used),
+      swap_total: swap.map(|(_, total)| total),
+      swap_in_ps,
+      swap_out_ps,
+      pgmajfault_ps,
     })
   }
 
@@ -284,11 +296,63 @@ fn cpu_ticks(stat: &str) -> Option<(u64, u64)> {
 }
 
 fn meminfo(s: &str, key: &str) -> u64 {
+  meminfo_opt(s, key).unwrap_or(0)
+}
+
+fn meminfo_opt(s: &str, key: &str) -> Option<u64> {
   s.lines()
     .find_map(|l| l.strip_prefix(key))
     .and_then(|v| v.split_whitespace().next())
     .and_then(|v| v.parse::<u64>().ok())
-    .map_or(0, |kb| kb * 1024)
+    .map(|kb| kb.saturating_mul(1024))
+}
+
+fn swap_from_meminfo(s: &str) -> Option<(u64, u64)> {
+  let total = meminfo_opt(s, "SwapTotal:")?;
+  let free = meminfo_opt(s, "SwapFree:").unwrap_or(0);
+  Some((total.saturating_sub(free), total))
+}
+
+fn parse_vmstat(s: &str) -> Option<(u64, u64, u64)> {
+  let mut pswpin = None;
+  let mut pswpout = None;
+  let mut pgmajfault = 0u64;
+  for line in s.lines() {
+    let mut parts = line.split_whitespace();
+    let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
+      continue;
+    };
+    let Ok(n) = v.parse::<u64>() else { continue };
+    match k {
+      "pswpin" => pswpin = Some(n),
+      "pswpout" => pswpout = Some(n),
+      "pgmajfault" => pgmajfault = n,
+      _ => {}
+    }
+  }
+  Some((pswpin?, pswpout?, pgmajfault))
+}
+
+fn swap_rates(
+  now: Option<(u64, u64, u64)>,
+  prev: Option<(u64, u64, u64)>,
+  secs: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+  match (now, prev) {
+    (Some(n), Some(p)) => {
+      let rate = |cur: u64, old: u64| {
+        ((cur.saturating_sub(old) as f64 / secs.max(1.0)) * 10.0)
+          .round()
+          / 10.0
+      };
+      (
+        Some(rate(n.0, p.0)),
+        Some(rate(n.1, p.1)),
+        Some(rate(n.2, p.2)),
+      )
+    }
+    _ => (None, None, None),
+  }
 }
 
 /// 物理网卡的累计 (收, 发) 字节。组网网卡的流量已经算在物理网卡上了。
@@ -477,5 +541,22 @@ mod tests {
     );
     let dev = "h1\nh2\n  lo: 5 0 0 0 0 0 0 0 5 0\n  eth0: 100 1 0 0 0 0 0 0 200 1\n  docker0: 9 0 0 0 0 0 0 0 9 0\n  tailscale0: 7 0 0 0 0 0 0 0 7 0\n";
     assert_eq!(host_net(dev), (100, 200));
+  }
+
+  #[test]
+  fn parse_vmstat_and_swap_rate_compute_deltas() {
+    let mem = "MemTotal: 2048000 kB\nSwapTotal: 1048576 kB\nSwapFree: 262144 kB\n";
+    let (used, total) = swap_from_meminfo(mem).unwrap();
+    assert_eq!(total, 1048576 * 1024);
+    assert_eq!(used, (1048576 - 262144) * 1024);
+
+    let vm1 =
+      parse_vmstat("pswpin 100\npswpout 200\npgmajfault 50\n");
+    let vm2 =
+      parse_vmstat("pswpin 700\npswpout 1400\npgmajfault 230\n");
+    let (in_ps, out_ps, maj_ps) = swap_rates(vm2, vm1, 60.0);
+    assert_eq!(in_ps, Some(10.0));
+    assert_eq!(out_ps, Some(20.0));
+    assert_eq!(maj_ps, Some(3.0));
   }
 }

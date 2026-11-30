@@ -355,15 +355,52 @@ fn problem(state: &ProjectState) -> Option<String> {
     .filter(|c| !(c.foreign || has_running && c.is_completed_init()))
     .filter_map(|c| {
       if c.health.as_deref() == Some("unhealthy") {
-        Some(format!("{} 健康检查不通过", c.service))
+        let detail = container_detail(c);
+        Some(format!("{} 健康检查不通过{detail}", c.service))
       } else if !c.is_healthy_state(has_running) {
-        Some(format!("{} {}（{}）", c.service, c.state, c.status))
+        let detail = container_detail(c);
+        Some(format!(
+          "{} {}（{}）{detail}",
+          c.service, c.state, c.status
+        ))
       } else {
         None
       }
     })
     .collect();
   (!bad.is_empty()).then(|| bad.join("，"))
+}
+
+fn container_detail(
+  c: &wharf_api_types::agent::ContainerInfo,
+) -> String {
+  let mut parts = Vec::new();
+  if let Some(code) = c.exit_code
+    && (c.state != "running" || code != 0)
+  {
+    parts.push(format!("退出码 {code}"));
+  }
+  if let Some(restarts) = c.restart_count
+    && restarts > 0
+  {
+    parts.push(format!("重启 {restarts} 次"));
+  }
+  if let Some(last) = c.health_log.last()
+    && (c.health.as_deref() == Some("unhealthy")
+      || last.exit_code != 0)
+  {
+    let out = last.output.trim();
+    if out.is_empty() {
+      parts.push(format!("健康检查退出码 {}", last.exit_code));
+    } else {
+      parts.push(format!("健康检查({})：{out}", last.exit_code));
+    }
+  }
+  if parts.is_empty() {
+    String::new()
+  } else {
+    format!("［{}］", parts.join("；"))
+  }
 }
 
 fn failed(project: &str, why: String) -> ApiError {
@@ -537,6 +574,7 @@ esac
       state: state.into(),
       status: String::new(),
       health: health.map(str::to_string),
+      health_log: Vec::new(),
       image: String::new(),
       foreign: false,
       working_dir: None,
@@ -547,6 +585,30 @@ esac
       restart_count: None,
       restart_observed_at: None,
     }
+  }
+
+  #[test]
+  fn problem_includes_health_log_exit_code_and_restarts() {
+    let mut bad = container("running", Some("unhealthy"));
+    bad.restart_count = Some(3);
+    bad.health_log.push(wharf_api_types::agent::HealthLogEntry {
+      started_at: None,
+      ended_at: None,
+      exit_code: 1,
+      output: "connection refused".into(),
+    });
+    let state = ProjectState {
+      project: "app".into(),
+      hash: None,
+      config_hash: None,
+      acme_dns_url_hash: None,
+      frpc_admin_port: None,
+      containers: vec![bad],
+    };
+    let msg = problem(&state).unwrap();
+    assert!(msg.contains("健康检查不通过"));
+    assert!(msg.contains("重启 3 次"));
+    assert!(msg.contains("connection refused"));
   }
 
   #[test]

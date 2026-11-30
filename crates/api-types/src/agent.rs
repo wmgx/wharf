@@ -238,6 +238,8 @@ pub enum AgentMsg {
     /// 支持私有镜像仓库凭据（`PullPolicy.creds`）与构建后推送（`BuildJob.push_to`）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     registry_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    obs_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -416,6 +418,16 @@ pub struct Metrics {
   /// 旧 agent 没有这个字段；新 agent 每次都带，没有就是空列表。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub oom: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_used: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_total: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_in_ps: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_out_ps: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pgmajfault_ps: Option<f64>,
 }
 
 /// 一个域名在上报间隔内经网关的请求（只算转发到上游的）。
@@ -791,6 +803,19 @@ pub enum AgentOp {
   },
   /// 采集本机全量监听端口（含回环与私网），结果是 `Vec<Listen>`。
   HostPorts,
+  /// 采集服务运行中容器的前 N 个进程快照（只读 `docker top`，已脱敏），结果是 [ServiceTopResult]。
+  ServiceTop {
+    project: String,
+    #[serde(default)]
+    limit: u32,
+  },
+  /// 扫描宿主机与容器进程仍持有的已删除大文件句柄（`/proc/*/fd`），结果是 `Vec<DeletedFileEntry>`。
+  DiskGhostFiles {
+    #[serde(default)]
+    min_bytes: u64,
+    #[serde(default)]
+    limit: u32,
+  },
 }
 
 #[derive(
@@ -1048,6 +1073,10 @@ pub struct HostInfo {
   /// 近 30 天 sshd 的成功登录，最多 20 条，新的在前；读不到 journal 时为空。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub ssh_logins: Vec<SshLogin>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_total: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub swap_used: Option<u64>,
 }
 
 #[derive(

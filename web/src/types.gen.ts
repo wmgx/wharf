@@ -739,6 +739,7 @@ export interface ContainerInfo {
    */
   foreign?: boolean;
   health?: string | null;
+  health_log?: HealthLogEntry[];
   image: string;
   name: string;
   restart_count?: number | null;
@@ -1729,6 +1730,13 @@ export interface GitSource {
 
 export type Health = "healthy" | "unhealthy" | "starting" | "none";
 
+export interface HealthLogEntry {
+  ended_at?: string | null;
+  exit_code: number;
+  output: string;
+  started_at?: string | null;
+}
+
 export interface HeartbeatReportView {
   at: number;
   ok: boolean;
@@ -1785,6 +1793,8 @@ export interface HostInfo {
    * 近 30 天 sshd 的成功登录，最多 20 条，新的在前；读不到 journal 时为空。
    */
   ssh_logins?: SshLogin[];
+  swap_total?: number | null;
+  swap_used?: number | null;
   /**
    * 按上次 `apt update` 的结果算的待装更新；不是 apt 系统时为空。
    */
@@ -2161,10 +2171,15 @@ export interface Metrics {
    * 旧 agent 没有这个字段；新 agent 每次都带，没有就是空列表。
    */
   oom?: string[] | null;
+  pgmajfault_ps?: number | null;
   /**
    * compose project 名到它的容器合计。
    */
   projects?: Record<string, ProjectMetrics>;
+  swap_in_ps?: number | null;
+  swap_out_ps?: number | null;
+  swap_total?: number | null;
+  swap_used?: number | null;
 }
 
 export interface MigrateOptions {
@@ -4029,6 +4044,7 @@ export interface TimelineItem {
    */
   actor?: string | null;
   at: number;
+  detail?: string | null;
   /**
    * deploy / backup / task / heal / alert / op / auto_update
    */

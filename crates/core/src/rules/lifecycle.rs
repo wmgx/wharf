@@ -164,6 +164,8 @@ pub(crate) fn server_alert(
     | "traffic_quota"
     | "host_cpu_high"
     | "host_mem_high"
+    | "host_swap_high"
+    | "host_swap_thrash"
     | "inode_high"
     | "agent_mem_high"
     | "tailnet_key_expiring" => subject == server,
@@ -312,8 +314,9 @@ pub(crate) async fn reconcile_world(
             .agent(subject)
             .is_some_and(|row| row.public_key.is_some())
       }
-      "host_cpu_high" | "host_mem_high" | "inode_high"
-      | "agent_mem_high" | "clock_skew" | "disk_forecast" => server(),
+      "host_cpu_high" | "host_mem_high" | "host_swap_high"
+      | "host_swap_thrash" | "inode_high" | "agent_mem_high"
+      | "clock_skew" | "disk_forecast" => server(),
       "traffic_quota" => world
         .servers
         .get(subject)

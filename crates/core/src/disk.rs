@@ -15,12 +15,12 @@ use axum::{
   extract::{Path, State},
 };
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
-  agent::{AgentOp, ServiceDisk},
-  view::Perm,
+  agent::{AgentOp, DeletedFileEntry, ServiceDisk},
+  view::{DiskRow, DiskView, Perm},
 };
 
 use crate::{
@@ -35,6 +35,21 @@ use crate::{
 const EVERY_MS: i64 = 24 * 3600 * 1000;
 const SETTING: &str = "disk.measured_at";
 const DAY_MS: i64 = 24 * 3600 * 1000;
+const WRITABLE_WARN_BYTES: u64 = 512 * 1024 * 1024;
+const WRITABLE_DAY_WARN_BYTES: i64 = 200 * 1024 * 1024;
+const WRITABLE_TOP_NOTE_BYTES: u64 = 256 * 1024 * 1024;
+const GHOST_MIN_BYTES: u64 = 10 * 1024 * 1024;
+const GHOST_WARN_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct GhostCache {
+  at: i64,
+  files: Vec<DeletedFileEntry>,
+}
+
+fn ghost_setting_key(server: &str) -> String {
+  format!("disk.ghost.{server}")
+}
 
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
@@ -101,6 +116,34 @@ async fn measure(
     .await?;
   let rows = points(server, &found);
   let at = now_ms();
+  let ghost_files = if state.hub.can_obs(server) {
+    match state
+      .hub
+      .call::<Vec<DeletedFileEntry>>(
+        server,
+        AgentOp::DiskGhostFiles {
+          min_bytes: GHOST_MIN_BYTES,
+          limit: 20,
+        },
+        Duration::from_secs(30),
+        None,
+        &CancellationToken::new(),
+      )
+      .await
+    {
+      Ok(files) => Some(files),
+      Err(e) => {
+        tracing::warn!(
+          "扫描 {server} 未释放已删除文件失败：{}",
+          e.message
+        );
+        None
+      }
+    }
+  } else {
+    None
+  };
+  let ghost_key = ghost_setting_key(server);
   state
     .db
     .call(move |c| {
@@ -113,6 +156,15 @@ async fn measure(
         stmt
           .execute(params![name, subject, at, *value as f64])
           .map_err(sql_err)?;
+      }
+      if let Some(files) = ghost_files {
+        if files.is_empty() {
+          db::set_setting(c, &ghost_key, None)?;
+        } else if let Ok(raw) =
+          serde_json::to_string(&GhostCache { at, files })
+        {
+          db::set_setting(c, &ghost_key, Some(&raw))?;
+        }
       }
       Ok(())
     })
@@ -152,35 +204,12 @@ fn points(
     out.push(("disk.data", d.service.clone(), d.data));
     out.push(("disk.logs", d.service.clone(), d.logs));
     out.push(("disk.vols", d.service.clone(), own));
+    out.push(("disk.rw", d.service.clone(), d.writable));
   }
   for (v, bytes) in shared {
     out.push(("disk.shared", format!("{server}/{v}"), bytes));
   }
   out
-}
-
-#[derive(Serialize)]
-pub struct DiskRow {
-  /// 服务名，或共用卷的卷名。
-  name: String,
-  shared: bool,
-  data: u64,
-  logs: u64,
-  vols: u64,
-  total: u64,
-  /// 和一天前、七天前比的增长（没有那时的数据时为空）。
-  #[serde(skip_serializing_if = "Option::is_none")]
-  day: Option<i64>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  week: Option<i64>,
-  at: i64,
-}
-
-#[derive(Serialize)]
-pub struct DiskView {
-  rows: Vec<DiskRow>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  measured_at: Option<i64>,
 }
 
 /// `GET /api/servers/{name}/disk`
@@ -216,11 +245,12 @@ pub async fn measure_now(
 }
 
 /// 这台服务器上占磁盘最多的几个服务或共用卷（按最近一次测量），用在磁盘告警里。
+/// 返回 `(名称, 总字节, 容器可写层字节)`。
 pub async fn top(
   s: &AppState,
   server: &str,
   n: usize,
-) -> Vec<(String, u64)> {
+) -> Vec<(String, u64, u64)> {
   let Ok(snap) = snapshot::load(&s.db).await else {
     return vec![];
   };
@@ -234,20 +264,73 @@ pub async fn top(
   let Ok(v) = view(s, server, services).await else {
     return vec![];
   };
-  let mut rows: Vec<(String, u64)> =
-    v.rows.into_iter().map(|r| (r.name, r.total)).collect();
+  let mut rows: Vec<(String, u64, u64)> = v
+    .rows
+    .into_iter()
+    .map(|r| (r.name, r.total, r.writable))
+    .collect();
   rows.sort_by_key(|r| std::cmp::Reverse(r.1));
   rows.truncate(n);
   rows
 }
 
-/// `halo 3.2 GB、blog 512 MB`。
-pub fn top_text(rows: &[(String, u64)]) -> String {
+/// `halo 3.2 GB（含可写层 600 MB）、blog 512 MB`。
+pub fn top_text(rows: &[(String, u64, u64)]) -> String {
   rows
     .iter()
-    .map(|(name, bytes)| format!("{name} {}", human(*bytes)))
+    .map(|(name, bytes, rw)| {
+      if *rw >= WRITABLE_TOP_NOTE_BYTES {
+        format!("{name} {}（含可写层 {}）", human(*bytes), human(*rw))
+      } else {
+        format!("{name} {}", human(*bytes))
+      }
+    })
     .collect::<Vec<_>>()
     .join("、")
+}
+
+/// 若该机存在 ≥100 MB 的未释放已删除文件，返回可供磁盘告警/总览附带的摘要。
+pub async fn ghost_summary(
+  s: &AppState,
+  server: &str,
+) -> Option<String> {
+  let key = ghost_setting_key(server);
+  let files = s
+    .db
+    .call(move |c| {
+      let raw = db::setting(c, &key)?;
+      Ok(
+        raw
+          .and_then(|v| serde_json::from_str::<GhostCache>(&v).ok())
+          .map(|cache| cache.files)
+          .unwrap_or_default(),
+      )
+    })
+    .await
+    .ok()?;
+  format_ghost_summary(&files)
+}
+
+fn format_ghost_summary(
+  files: &[DeletedFileEntry],
+) -> Option<String> {
+  let total: u64 =
+    files.iter().map(|f| f.bytes).fold(0, u64::saturating_add);
+  if total < GHOST_WARN_BYTES {
+    return None;
+  }
+  let top = files.first()?;
+  let owner = top
+    .service
+    .as_deref()
+    .or(top.container_name.as_deref())
+    .unwrap_or(&top.process);
+  Some(format!(
+    "发现未释放的已删除文件共 {}（最大：{owner} {} {}），重启对应容器或进程可立即释放空间",
+    human(total),
+    top.path,
+    human(top.bytes)
+  ))
 }
 
 fn human(bytes: u64) -> String {
@@ -282,7 +365,7 @@ async fn view(
       let now = now_ms();
       let mut rows = Vec::new();
       let mut row = |name: String, subject: &str, kinds: &[&str], shared: bool| -> Result<(), ApiError> {
-        let mut parts = [0u64; 3];
+        let mut parts = [0u64; 4];
         let mut at = None;
         for (i, k) in kinds.iter().enumerate() {
           if let Some((t, v)) = value(k, subject, now)? {
@@ -303,26 +386,48 @@ async fn view(
           }
           Ok(any.then(|| total as i64 - sum as i64))
         };
-        let (data, logs, vols) = if shared {
-          (0, 0, parts[0])
+        let (data, logs, vols, writable) = if shared {
+          (0, 0, parts[0], 0)
         } else {
-          (parts[0], parts[1], parts[2])
+          (parts[0], parts[1], parts[2], parts[3])
         };
+        let writable_day = if !shared && kinds.contains(&"disk.rw") {
+          value("disk.rw", subject, at - DAY_MS + 3600 * 1000)?
+            .map(|(_, prev)| writable as i64 - prev as i64)
+        } else {
+          None
+        };
+        let writable_hint = (!shared
+          && (writable >= WRITABLE_WARN_BYTES
+            || writable_day
+              .is_some_and(|d| d >= WRITABLE_DAY_WARN_BYTES)))
+        .then(|| {
+          "容器可写层过大，检查是否忘挂卷或应将临时目录改用 tmpfs"
+            .into()
+        });
         rows.push(DiskRow {
           name,
           shared,
           data,
           logs,
           vols,
+          writable,
           total,
           day: ago(DAY_MS)?,
           week: ago(7 * DAY_MS)?,
+          writable_day,
+          writable_hint,
           at,
         });
         Ok(())
       };
       for svc in &services {
-        row(svc.clone(), svc, &["disk.data", "disk.logs", "disk.vols"], false)?;
+        row(
+          svc.clone(),
+          svc,
+          &["disk.data", "disk.logs", "disk.vols", "disk.rw"],
+          false,
+        )?;
       }
       let restore = format!("{server}/.wharf-restore");
       row("恢复保留（.wharf-restore）".into(), &restore, &["disk.data"], false)?;
@@ -346,7 +451,24 @@ async fn view(
       }
       rows.retain(|r| r.name != "恢复保留（.wharf-restore）" || r.total > 0);
       rows.sort_by(|a, b| b.week.unwrap_or(0).cmp(&a.week.unwrap_or(0)).then(b.total.cmp(&a.total)));
-      Ok(DiskView { measured_at: latest, rows })
+      let ghost_cache = db::setting(c, &ghost_setting_key(&server))?
+        .and_then(|raw| serde_json::from_str::<GhostCache>(&raw).ok());
+      let measured_at = latest
+        .into_iter()
+        .chain(ghost_cache.as_ref().map(|cache| cache.at))
+        .max();
+      let ghost_files =
+        ghost_cache.map(|cache| cache.files).unwrap_or_default();
+      let ghost_bytes = ghost_files
+        .iter()
+        .map(|f| f.bytes)
+        .fold(0u64, u64::saturating_add);
+      Ok(DiskView {
+        measured_at,
+        rows,
+        ghost_files,
+        ghost_bytes,
+      })
     })
     .await
 }
@@ -361,10 +483,14 @@ mod tests {
       (
         "halo".to_string(),
         3 * 1024 * 1024 * 1024 + 300 * 1024 * 1024,
+        600 * 1024 * 1024,
       ),
-      ("blog".to_string(), 512 * 1024 * 1024),
+      ("blog".to_string(), 512 * 1024 * 1024, 10 * 1024 * 1024),
     ];
-    assert_eq!(top_text(&rows), "halo 3.3 GB、blog 512 MB");
+    assert_eq!(
+      top_text(&rows),
+      "halo 3.3 GB（含可写层 600 MB）、blog 512 MB"
+    );
   }
 
   #[test]
@@ -377,6 +503,7 @@ mod tests {
         .iter()
         .map(|(v, b)| (v.to_string(), *b))
         .collect(),
+      writable: 0,
     };
     let p = points(
       "home",
@@ -388,5 +515,66 @@ mod tests {
     assert!(p.contains(&("disk.vols", "a".into(), 5)));
     assert!(p.contains(&("disk.vols", "b".into(), 0)));
     assert!(p.contains(&("disk.shared", "home/both".into(), 100)));
+  }
+
+  #[tokio::test]
+  async fn disk_view_includes_writable_hint_and_ghost_summary() {
+    let state = crate::rules::tests::test_state();
+    let now = now_ms();
+    let rw_big = 600 * 1024 * 1024_u64;
+    let ghost = GhostCache {
+      at: now,
+      files: vec![DeletedFileEntry {
+        pid: 42,
+        process: "nginx".into(),
+        path: "/var/log/nginx/access.log".into(),
+        bytes: 300 * 1024 * 1024,
+        container_id: Some("aaaaaaaaaaaa".into()),
+        service: Some("blog".into()),
+        container_name: Some("blog-web-1".into()),
+      }],
+    };
+    let ghost_raw = serde_json::to_string(&ghost).unwrap();
+    state
+      .db
+      .call(move |c| {
+        for (name, val) in [
+          ("disk.data", 10.0),
+          ("disk.logs", 20.0),
+          ("disk.vols", 0.0),
+          ("disk.rw", rw_big as f64),
+        ] {
+          c.execute(
+            "INSERT INTO points (name, subject, at, value) VALUES (?1, 'blog', ?2, ?3)",
+            params![name, now, val],
+          )
+          .map_err(sql_err)?;
+        }
+        db::set_setting(
+          c,
+          &ghost_setting_key("s1"),
+          Some(&ghost_raw),
+        )?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let v = view(&state, "s1", vec!["blog".into()]).await.unwrap();
+    assert_eq!(v.rows.len(), 1);
+    assert_eq!(v.rows[0].writable, rw_big);
+    assert_eq!(v.rows[0].total, rw_big + 30);
+    assert!(
+      v.rows[0]
+        .writable_hint
+        .as_deref()
+        .is_some_and(|h| h.contains("忘挂卷"))
+    );
+    assert_eq!(v.ghost_files.len(), 1);
+    assert_eq!(v.ghost_bytes, 300 * 1024 * 1024);
+
+    let summary = ghost_summary(&state, "s1").await.unwrap();
+    assert!(summary.contains("300 MB"));
+    assert!(summary.contains("blog"));
   }
 }

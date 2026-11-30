@@ -8591,6 +8591,7 @@ mod tests {
       state: state.into(),
       status: String::new(),
       health: None,
+      health_log: Vec::new(),
       image: String::new(),
       foreign: false,
       working_dir: None,

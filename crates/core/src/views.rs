@@ -685,18 +685,22 @@ pub async fn status(
         && low_disk(d)
       {
         let top = crate::disk::top(state, &s.name, 3).await;
-        let hint = format!(
+        let ghost = crate::disk::ghost_summary(state, &s.name).await;
+        let mut parts = Vec::new();
+        if !top.is_empty() {
+          parts.push(format!(
+            "占得最多的服务：{}",
+            crate::disk::top_text(&top)
+          ));
+        }
+        if let Some(ghost) = ghost {
+          parts.push(ghost);
+        }
+        parts.push(format!(
           "完整排行：wharf server disk {0}；镜像、构建缓存和日志：wharf server host {0}",
           s.name
-        );
-        let hint = if top.is_empty() {
-          hint
-        } else {
-          format!(
-            "占得最多的服务：{}。{hint}",
-            crate::disk::top_text(&top)
-          )
-        };
+        ));
+        let hint = parts.join("。");
         issues.push(Issue {
           code: "disk_low".into(),
           level: IssueLevel::Warn,
@@ -747,7 +751,8 @@ pub async fn status(
           name: s.name.clone(),
         }),
         title: format!("服务 {}：{}", s.name, st.summary),
-        hint: None,
+        hint: crate::status::containers_failure_hint(&s.containers)
+          .map(|h| format!("（{h}）")),
         ack: None,
         alert: None,
       });

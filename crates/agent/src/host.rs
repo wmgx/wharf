@@ -51,6 +51,11 @@ pub async fn info(
   let mem = read("/proc/meminfo");
   info.mem_total = meminfo(&mem, "MemTotal:");
   info.mem_available = meminfo(&mem, "MemAvailable:");
+  if let Some(swap_total) = meminfo_opt(&mem, "SwapTotal:") {
+    let swap_free = meminfo_opt(&mem, "SwapFree:").unwrap_or(0);
+    info.swap_total = Some(swap_total);
+    info.swap_used = Some(swap_total.saturating_sub(swap_free));
+  }
   info.docker = docker_df(docker, ctx).await;
   let root = docker
     .cmd()
@@ -338,6 +343,7 @@ fi
 echo "data .wharf-restore $bytes"
 "#,
   );
+  let mut rw_lines = String::new();
   for svc in services.iter().filter(|s| safe(s)) {
     script.push_str(&format!(
       "echo \"data {svc} $(du -sb /host/srv/{svc} 2>/dev/null | cut -f1)\"\n"
@@ -350,7 +356,26 @@ echo "data .wharf-restore $bytes"
       .run(ctx)
       .await?
       .check("docker ps")?;
-    for id in ids.stdout.lines().map(str::trim).filter(|i| safe(i)) {
+    let svc_ids: Vec<&str> = ids
+      .stdout
+      .lines()
+      .map(str::trim)
+      .filter(|i| safe(i))
+      .collect();
+    if !svc_ids.is_empty()
+      && let Ok(sz) = docker
+        .cmd()
+        .args(["inspect", "-s", "--format", "{{.SizeRw}}", "--"])
+        .args(svc_ids.iter().copied())
+        .timeout(Duration::from_secs(60))
+        .run(ctx)
+        .await
+      && sz.success
+    {
+      let rw = parse_size_rw_sum(&sz.stdout);
+      rw_lines.push_str(&format!("rw {svc} {rw}\n"));
+    }
+    for id in svc_ids {
       script.push_str(&format!(
         "echo \"logs {svc} $(find \"/host$ROOT/containers/{id}\" -name '*-json.log*' -printf '%s\\n' 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}')\"\n"
       ));
@@ -391,7 +416,27 @@ echo "data .wharf-restore $bytes"
   let out = crate::helper::run_and_cleanup(docker, &helper, cmd, ctx)
     .await?
     .check("测量磁盘占用")?;
-  Ok(parse_disk(&out.stdout))
+  let mut combined = out.stdout;
+  if !combined.ends_with('\n') {
+    combined.push('\n');
+  }
+  combined.push_str(&rw_lines);
+  Ok(parse_disk(&combined))
+}
+
+fn meminfo_opt(s: &str, key: &str) -> Option<u64> {
+  s.lines()
+    .find_map(|l| l.strip_prefix(key))
+    .and_then(|v| v.split_whitespace().next())
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(|kb| kb.saturating_mul(1024))
+}
+
+fn parse_size_rw_sum(out: &str) -> u64 {
+  out
+    .lines()
+    .filter_map(|l| l.trim().parse::<u64>().ok())
+    .fold(0u64, u64::saturating_add)
 }
 
 fn parse_disk(out: &str) -> Vec<wharf_api_types::agent::ServiceDisk> {
@@ -422,6 +467,9 @@ fn parse_disk(out: &str) -> Vec<wharf_api_types::agent::ServiceDisk> {
           e.volumes.insert(v.to_string(), num(parts.get(3)));
         }
       }
+      "rw" => {
+        e.writable = e.writable.saturating_add(num(parts.get(2)))
+      }
       _ => {}
     }
   }
@@ -443,5 +491,18 @@ mod disk_tests {
       v.iter().find(|d| d.service == "empty").unwrap().data,
       0
     );
+  }
+
+  #[test]
+  fn parse_size_rw_and_disk_usage_includes_writable() {
+    assert_eq!(
+      parse_size_rw_sum("1048576\n<no value>\n2097152\n"),
+      3_145_728
+    );
+    let out = "data app 10\nrw app 536870912\nrw app 1024\n";
+    let v = parse_disk(out);
+    let app = v.iter().find(|d| d.service == "app").unwrap();
+    assert_eq!(app.data, 10);
+    assert_eq!(app.writable, 536_871_936);
   }
 }

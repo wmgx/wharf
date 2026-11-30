@@ -403,7 +403,20 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::deploy_hook::MIGRATION,
   crate::notify::P28_1_MIGRATION,
   crate::registry_creds::MIGRATION,
+  RESOURCE_SNAPSHOTS_MIGRATION,
 ];
+
+const RESOURCE_SNAPSHOTS_MIGRATION: &str = r#"
+CREATE TABLE resource_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  service TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  title TEXT NOT NULL,
+  snapshot TEXT NOT NULL
+);
+CREATE INDEX resource_snapshots_svc_at ON resource_snapshots (service, at DESC);
+"#;
 
 /// 放开 shell_log.kind 的旧 CHECK 约束，允许记录服务终端、宿主机打包、会话结束、apt 等审计类型。
 const SHELL_LOG_KIND_MIGRATION: &str = r#"

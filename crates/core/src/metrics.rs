@@ -152,8 +152,22 @@ pub async fn record_report_at(
         m.inode_used.zip(m.inode_total).and_then(|(used, total)| {
           wharf_api_types::resources::percent(used, total)
         });
+      let swap_pct = m
+        .swap_used
+        .zip(m.swap_total)
+        .filter(|(_, total)| *total > 0)
+        .and_then(|(used, total)| {
+          wharf_api_types::resources::percent(used, total)
+        });
+      let swap_io =
+        m.swap_in_ps.zip(m.swap_out_ps).map(|(i, o)| i + o);
       for (name, value) in [
         ("host.inode_pct", inode_pct),
+        ("host.swap_used", m.swap_used.map(|v| v as f64)),
+        ("host.swap_total", m.swap_total.map(|v| v as f64)),
+        ("host.swap_pct", swap_pct),
+        ("host.swap_io", swap_io),
+        ("host.pgmajfault", m.pgmajfault_ps),
         ("agent.cpu", m.agent_cpu.map(f64::from)),
         ("agent.mem", m.agent_mem.map(|v| v as f64)),
       ] {

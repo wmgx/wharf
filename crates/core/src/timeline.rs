@@ -76,6 +76,7 @@ fn read(
           title: "部署".into(),
           ok: Some(true),
           actor: None,
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -95,6 +96,7 @@ fn read(
           title: "备份".into(),
           ok: Some(r.get(1)?),
           actor: None,
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -121,6 +123,7 @@ fn read(
               _ => Some(false),
             },
             actor: None,
+            detail: None,
           })
         },
       )?
@@ -141,6 +144,7 @@ fn read(
           title: "自动重启".into(),
           ok: None,
           actor: None,
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -160,6 +164,7 @@ fn read(
           title: "内存超限被杀".into(),
           ok: None,
           actor: None,
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -179,6 +184,7 @@ fn read(
           title: "自动更新".into(),
           ok: Some(r.get::<_, String>(1)? == "autoupdate.ok"),
           actor: None,
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -186,7 +192,7 @@ fn read(
   let mut stmt = c.prepare(
       "SELECT at, title, ok FROM (
          SELECT at, title, ok, DENSE_RANK() OVER (ORDER BY at DESC) AS page
-         FROM alert_history WHERE subject = ?1 AND source IN ('container_restarting', 'monitor_failed', 'http_5xx') AND at < ?2
+         FROM alert_history WHERE subject = ?1 AND source IN ('container_restarting', 'monitor_failed', 'http_5xx', 'svc_mem_near_limit', 'oom_killed') AND at < ?2
        ) WHERE page <= ?3 ORDER BY at DESC",
     )?;
   rows.extend(
@@ -198,6 +204,27 @@ fn read(
           title: r.get(1)?,
           ok: Some(r.get(2)?),
           actor: None,
+          detail: None,
+        })
+      })?
+      .collect::<rusqlite::Result<Vec<_>>>()?,
+  );
+  let mut stmt = c.prepare(
+      "SELECT at, title, snapshot FROM (
+         SELECT at, title, snapshot, DENSE_RANK() OVER (ORDER BY at DESC) AS page
+         FROM resource_snapshots WHERE service = ?1 AND at < ?2
+       ) WHERE page <= ?3 ORDER BY at DESC",
+    )?;
+  rows.extend(
+    stmt
+      .query_map(params![name, before, limit as i64 + 1], |r| {
+        Ok(TimelineItem {
+          at: r.get(0)?,
+          kind: "resource".into(),
+          title: r.get(1)?,
+          ok: Some(false),
+          actor: None,
+          detail: Some(r.get(2)?),
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -223,11 +250,22 @@ fn read(
           ),
           ok: Some(r.get::<_, u16>(4)? < 400),
           actor: Some(r.get(1)?),
+          detail: None,
         })
       })?
       .collect::<rusqlite::Result<Vec<_>>>()?,
   );
   Ok(rows)
+}
+
+#[cfg(test)]
+pub(crate) fn read_for_test(
+  c: &Connection,
+  name: &str,
+  before: i64,
+  limit: usize,
+) -> rusqlite::Result<Vec<TimelineItem>> {
+  read(c, name, None, before, limit)
 }
 
 fn merge(
@@ -259,6 +297,7 @@ mod tests {
           title: "部署".into(),
           ok: Some(true),
           actor: None,
+          detail: None,
         })
         .collect()
     };

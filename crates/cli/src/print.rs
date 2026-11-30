@@ -839,6 +839,12 @@ pub fn host(v: &wharf_api_types::agent::HostInfo) {
     gb(v.mem_available),
     gb(v.mem_total)
   );
+  if let Some(total) = v.swap_total.filter(|&t| t > 0) {
+    let used = v.swap_used.unwrap_or(0).min(total);
+    let pct = used as f64 / total as f64 * 100.0;
+    let sz = |b: u64| if b >= (1u64 << 30) { gb(b) } else { mb(b) };
+    println!("Swap  已用 {} / {}（{pct:.0}%）", sz(used), sz(total));
+  }
   if v.reboot_required {
     println!("需要重启");
   }
@@ -922,13 +928,18 @@ pub fn metrics(v: &serde_json::Value) {
 }
 
 fn metric_value(name: &str, x: f64) -> String {
-  if name.ends_with(".cpu") {
+  if name.ends_with(".cpu") || name.ends_with("_pct") {
     format!("{x:.1}%")
   } else if name.ends_with(".secs") {
     format!("{x:.0}s")
   } else if name.contains(".net_") {
     format!("{:.1}K/s", x / 1024.0)
+  } else if name.ends_with(".swap_io")
+    || name.ends_with(".pgmajfault")
+  {
+    format!("{x:.1} 页/秒")
   } else if name.contains("mem")
+    || name.contains("swap")
     || name.contains("disk")
     || name.ends_with(".added")
   {
@@ -1139,6 +1150,99 @@ pub fn monitor_settings(
           .join("、")
       );
     }
+  }
+}
+
+pub fn container_diagnostic_lines(
+  containers: &[wharf_api_types::agent::ContainerInfo],
+) -> Vec<String> {
+  let has_running = containers
+    .iter()
+    .any(wharf_api_types::agent::ContainerInfo::is_running);
+  let mut lines = Vec::new();
+  for c in containers.iter().filter(|c| !c.foreign) {
+    let abnormal = !c.is_healthy_state(has_running)
+      || c.health.as_deref() == Some("unhealthy")
+      || !c.health_log.is_empty()
+      || c.restart_count.is_some_and(|n| n > 0);
+    if !abnormal {
+      continue;
+    }
+    let mut parts = Vec::new();
+    if let Some(code) = c.exit_code
+      && (c.state != "running" || code != 0)
+    {
+      parts.push(format!("退出码 {code}"));
+    }
+    if let Some(restarts) = c.restart_count
+      && restarts > 0
+    {
+      parts.push(format!("重启 {restarts} 次"));
+    }
+    if let Some(last) = c.health_log.last()
+      && (c.health.as_deref() == Some("unhealthy")
+        || last.exit_code != 0)
+    {
+      let text = last.output.trim();
+      if text.is_empty() {
+        parts.push(format!("健康检查退出码 {}", last.exit_code));
+      } else {
+        parts.push(format!("健康检查({})：{text}", last.exit_code));
+      }
+    }
+    if !parts.is_empty() {
+      lines.push(format!(
+        "容器异常 [{}]：{}",
+        c.service,
+        parts.join("；")
+      ));
+    }
+  }
+  lines
+}
+
+pub fn container_diagnostics(
+  containers: &[wharf_api_types::agent::ContainerInfo],
+) {
+  for line in container_diagnostic_lines(containers) {
+    println!("{line}");
+  }
+}
+
+#[cfg(test)]
+mod obs_print_tests {
+  use super::{container_diagnostic_lines, metric_value};
+
+  #[test]
+  fn swap_metrics_and_container_diagnostics_format_cleanly() {
+    assert_eq!(metric_value("host.swap_pct", 82.4), "82.4%");
+    assert_eq!(
+      metric_value("host.swap_used", 512.0 * 1024.0 * 1024.0),
+      "512M"
+    );
+    assert_eq!(metric_value("host.swap_io", 64.5), "64.5 页/秒");
+    assert_eq!(metric_value("host.pgmajfault", 12.0), "12.0 页/秒");
+
+    let ok: wharf_api_types::agent::ContainerInfo =
+      serde_json::from_value(serde_json::json!({
+        "service": "ok", "name": "ok-1", "state": "running",
+        "status": "Up", "health": "healthy", "image": "x",
+      }))
+      .unwrap();
+    let bad: wharf_api_types::agent::ContainerInfo =
+      serde_json::from_value(serde_json::json!({
+        "service": "api", "name": "api-1", "state": "exited",
+        "status": "Exited (137)", "health": "unhealthy", "image": "x",
+        "exit_code": 137, "restart_count": 3,
+        "health_log": [{"exit_code": 1, "output": "dial tcp refused"}],
+      }))
+      .unwrap();
+    let lines = container_diagnostic_lines(&[ok, bad]);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("api"));
+    assert!(lines[0].contains("退出码 137"));
+    assert!(lines[0].contains("重启 3 次"));
+    assert!(lines[0].contains("健康检查(1)：dial tcp refused"));
   }
 }
 

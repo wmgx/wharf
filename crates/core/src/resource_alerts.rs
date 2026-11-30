@@ -37,6 +37,45 @@ pub(super) const HOST_MEM: Rule = Rule {
   ..REPORT_RULE
 };
 
+pub(super) const HOST_SWAP: Rule = Rule {
+  id: "host_swap_high",
+  name: "Swap 占用过高",
+  metric: "host.swap_pct",
+  threshold: 80.0,
+  recover: Some(70.0),
+  for_n: 10,
+  key: |s| format!("host.swap.high.{s}"),
+  fire: |c| host_fire(c, "Swap"),
+  ok: |c| host_ok(c, "Swap"),
+  ..REPORT_RULE
+};
+
+pub(super) const HOST_SWAP_THRASH: Rule = Rule {
+  id: "host_swap_thrash",
+  name: "Swap 换页颠簸",
+  metric: "host.swap_io",
+  threshold: 50.0,
+  recover: Some(10.0),
+  for_n: 5,
+  key: |s| format!("host.swap.thrash.{s}"),
+  fire: |c| {
+    ev(
+      format!("服务器 {} 出现持续 Swap 换页颠簸", c.subject),
+      format!(
+        "当前换页 {:.1} 页/秒（超过 {:.1} 页/秒已持续 {} 分钟），小内存机器可能正在卡顿或临近 OOM。{}",
+        c.value, c.threshold, c.for_n, c.detail
+      ),
+    )
+  },
+  ok: |c| {
+    ev(
+      format!("服务器 {} 的 Swap 换页恢复正常", c.subject),
+      format!("当前换页 {:.1} 页/秒", c.value),
+    )
+  },
+  ..REPORT_RULE
+};
+
 const REPORT_RULE: Rule = Rule {
   id: "",
   name: "",
@@ -162,6 +201,8 @@ pub(super) fn is_report_metric(metric: &str) -> bool {
     metric,
     "host.cpu"
       | "host.mem_pct"
+      | "host.swap_pct"
+      | "host.swap_io"
       | "svc.cpu"
       | "svc.mem"
       | "svc.mem_pct"
@@ -394,7 +435,8 @@ async fn observe_report(
     &top_projects(m, true),
   )
   .await;
-  if let Some(pct) = percent(m.mem_used, m.mem_total) {
+  let mem_pct = percent(m.mem_used, m.mem_total);
+  if let Some(pct) = mem_pct {
     observe_at(
       state,
       at,
@@ -404,6 +446,48 @@ async fn observe_report(
       &top_projects(m, false),
     )
     .await;
+  }
+  if let Some((swap_used, swap_total)) = m
+    .swap_used
+    .zip(m.swap_total)
+    .filter(|(_, total)| *total > 0)
+    && let Some(swap_pct) = percent(swap_used, swap_total)
+  {
+    let top = top_projects(m, false);
+    let swap_detail = format!(
+      "Swap {} / {}。{top}",
+      mib(swap_used as f64),
+      mib(swap_total as f64)
+    );
+    observe_at(
+      state,
+      at,
+      HOST_SWAP.metric,
+      server,
+      swap_pct,
+      &swap_detail,
+    )
+    .await;
+    if let Some((in_ps, out_ps)) = m.swap_in_ps.zip(m.swap_out_ps) {
+      let pressured =
+        mem_pct.is_some_and(|p| p >= 70.0) || swap_pct >= 50.0;
+      let rate = if pressured { in_ps + out_ps } else { 0.0 };
+      let maj = m
+        .pgmajfault_ps
+        .map_or(String::new(), |v| format!("，主缺页 {v:.1} 页/秒"));
+      let thrash_detail = format!(
+        "换入 {in_ps:.1} 页/秒、换出 {out_ps:.1} 页/秒{maj}；{swap_detail}"
+      );
+      observe_at(
+        state,
+        at,
+        HOST_SWAP_THRASH.metric,
+        server,
+        rate,
+        &thrash_detail,
+      )
+      .await;
+    }
   }
   for (name, v) in m.projects.iter().filter(|(name, _)| {
     !name.starts_with(crate::world::GATEWAY_PROJECT_PREFIX)
@@ -534,5 +618,72 @@ mod tests {
     assert!(matches!(judge(2.9), Verdict::Fire));
     assert!(matches!(judge(4.0), Verdict::Hold));
     assert!(matches!(judge(5.1), Verdict::Recover));
+  }
+
+  #[tokio::test]
+  async fn swap_high_and_thrash_alerts_fire_and_skip_no_swap() {
+    let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+    crate::rules::tests::reset_memory();
+    let state = crate::rules::tests::test_state();
+    let limits = Limits::default();
+
+    // 无 Swap 机器（swap_total == 0）不应触发 Swap 告警。
+    let no_swap = Metrics {
+      mem_used: 900 << 20,
+      mem_total: 1000 << 20,
+      swap_used: Some(0),
+      swap_total: Some(0),
+      swap_in_ps: Some(80.0),
+      swap_out_ps: Some(80.0),
+      ..Default::default()
+    };
+    for i in 0..12_i64 {
+      observe_report(
+        &state,
+        1_000_000 + i * 60_000,
+        "noswap",
+        &no_swap,
+        &limits,
+        None,
+      )
+      .await;
+    }
+    assert!(
+      crate::rules::firing_since("host_swap_high", "noswap")
+        .is_none()
+    );
+    assert!(
+      crate::rules::firing_since("host_swap_thrash", "noswap")
+        .is_none()
+    );
+
+    // 内存承压 + Swap 高占(>80%) + 高换页(>50页/秒) 应分别在 10/5 个周期触发。
+    let hot = Metrics {
+      mem_used: 850 << 20,
+      mem_total: 1000 << 20,
+      swap_used: Some(900 << 20),
+      swap_total: Some(1000 << 20),
+      swap_in_ps: Some(35.0),
+      swap_out_ps: Some(40.0),
+      pgmajfault_ps: Some(12.0),
+      ..Default::default()
+    };
+    for i in 0..10_i64 {
+      observe_report(
+        &state,
+        2_000_000 + i * 60_000,
+        "s1",
+        &hot,
+        &limits,
+        None,
+      )
+      .await;
+    }
+    assert!(
+      crate::rules::firing_since("host_swap_high", "s1").is_some()
+    );
+    assert!(
+      crate::rules::firing_since("host_swap_thrash", "s1").is_some()
+    );
   }
 }

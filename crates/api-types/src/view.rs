@@ -2405,6 +2405,8 @@ pub struct TimelineItem {
   /// 只有 op 有：谁做的。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub actor: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -3365,7 +3367,6 @@ pub struct DeployHookRequest {
   #[serde(default)]
   pub secret: Option<String>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DnsRecordView {
   pub id: String,
@@ -3380,7 +3381,6 @@ pub struct DnsRecordView {
   pub zone: Option<String>,
   pub version: u64,
 }
-
 /// 私有镜像仓库凭据视图（不返回明文密码）。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegistryCredView {
@@ -3398,4 +3398,41 @@ pub struct RegistryCredView {
 pub struct RegistryCredRequest {
   pub username: String,
   pub secret: String,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct DiskRow {
+  pub name: String,
+  pub shared: bool,
+  pub data: u64,
+  pub logs: u64,
+  pub vols: u64,
+  #[serde(default)]
+  pub writable: u64,
+  pub total: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub day: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub week: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub writable_day: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub writable_hint: Option<String>,
+  pub at: i64,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct DiskView {
+  #[serde(default)]
+  pub rows: Vec<DiskRow>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub measured_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub ghost_files: Vec<crate::agent::DeletedFileEntry>,
+  #[serde(default)]
+  pub ghost_bytes: u64,
 }

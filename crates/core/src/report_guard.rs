@@ -227,9 +227,20 @@ pub(crate) fn sanitize_metrics(m: &mut Metrics) {
     traffic.p95_ms = nonnegative(traffic.p95_ms);
     traffic.errors = traffic.errors.min(traffic.reqs);
   }
+  if let (Some(used), Some(total)) = (&mut m.swap_used, m.swap_total)
+  {
+    *used = (*used).min(total);
+  }
+  m.swap_in_ps = m.swap_in_ps.map(nonnegative_f64);
+  m.swap_out_ps = m.swap_out_ps.map(nonnegative_f64);
+  m.pgmajfault_ps = m.pgmajfault_ps.map(nonnegative_f64);
 }
 
 fn nonnegative(n: f32) -> f32 {
+  if n.is_finite() { n.max(0.0) } else { 0.0 }
+}
+
+fn nonnegative_f64(n: f64) -> f64 {
   if n.is_finite() { n.max(0.0) } else { 0.0 }
 }
 

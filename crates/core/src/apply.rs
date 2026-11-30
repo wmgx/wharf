@@ -3158,7 +3158,17 @@ fn ensure_running(
     .containers
     .iter()
     .filter(|c| !c.foreign && !c.is_healthy_state(has_running))
-    .map(|c| format!("{} {}（{}）", c.service, c.state, c.status))
+    .map(|c| {
+      let detail = crate::status::container_failure_detail(c);
+      if detail.is_empty() {
+        format!("{} {}（{}）", c.service, c.state, c.status)
+      } else {
+        format!(
+          "{} {}（{}）［{detail}］",
+          c.service, c.state, c.status
+        )
+      }
+    })
     .collect();
   if result.containers.iter().all(|c| c.foreign) {
     return Err(ApiError::new(

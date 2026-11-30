@@ -177,6 +177,52 @@ fn summarize(
   (Tone::Ok, "运行中".into())
 }
 
+pub(crate) fn container_failure_detail(c: &ContainerInfo) -> String {
+  let mut parts = Vec::new();
+  if let Some(code) = c.exit_code
+    && (c.state != "running" || code != 0)
+  {
+    parts.push(format!("退出码 {code}"));
+  }
+  if let Some(restarts) = c.restart_count
+    && restarts > 0
+  {
+    parts.push(format!("重启 {restarts} 次"));
+  }
+  if let Some(last) = c.health_log.last()
+    && (c.health.as_deref() == Some("unhealthy")
+      || last.exit_code != 0)
+  {
+    let out = last.output.trim();
+    if out.is_empty() {
+      parts.push(format!("健康检查退出码 {}", last.exit_code));
+    } else {
+      parts.push(format!("健康检查({})：{out}", last.exit_code));
+    }
+  }
+  parts.join("；")
+}
+
+pub(crate) fn containers_failure_hint(
+  containers: &[ContainerInfo],
+) -> Option<String> {
+  let has_running = containers.iter().any(ContainerInfo::is_running);
+  let items: Vec<String> = containers
+    .iter()
+    .filter(|c| !c.foreign)
+    .filter(|c| {
+      !c.is_healthy_state(has_running)
+        || c.health.as_deref() == Some("unhealthy")
+        || !c.health_log.is_empty()
+    })
+    .filter_map(|c| {
+      let d = container_failure_detail(c);
+      (!d.is_empty()).then(|| format!("{}：{d}", c.service))
+    })
+    .collect();
+  (!items.is_empty()).then(|| items.join(" | "))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -187,6 +233,27 @@ mod tests {
       "health": health, "image": "x",
     }))
     .unwrap()
+  }
+
+  #[test]
+  fn container_failure_detail_formats_health_log_exit_and_restarts() {
+    let mut c = container("exited", Some("unhealthy"));
+    c.exit_code = Some(137);
+    c.restart_count = Some(5);
+    c.health_log.push(wharf_api_types::agent::HealthLogEntry {
+      started_at: None,
+      ended_at: None,
+      exit_code: 7,
+      output: "curl: (7) connection refused".into(),
+    });
+    let detail = container_failure_detail(&c);
+    assert!(detail.contains("退出码 137"));
+    assert!(detail.contains("重启 5 次"));
+    assert!(
+      detail.contains("健康检查(7)：curl: (7) connection refused")
+    );
+    let hint = containers_failure_hint(&[c]).unwrap();
+    assert!(hint.starts_with("web："));
   }
 
   fn observed(

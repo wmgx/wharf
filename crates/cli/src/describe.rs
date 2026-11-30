@@ -661,6 +661,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service timeline" => "timeline",
     "capacity" => "capacity",
     "server recommend" => "placement",
+    "server disk" => "server_disk",
     "server ports" => "server_ports",
     "server image ls" => "server_images",
     "server image rm" => "image_remove",
@@ -1127,6 +1128,7 @@ mod view_meta_tests {
     }
     for (name, perm, schema) in [
       ("wharf inspect capacity", "read", "capacity"),
+      ("wharf server disk", "read", "server_disk"),
       ("wharf server recommend", "read", "placement"),
       ("wharf server ports", "read", "server_ports"),
       ("wharf server image ls", "read", "server_images"),
