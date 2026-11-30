@@ -3238,6 +3238,9 @@ mod tests {
       wait_for: Default::default(),
       wait_for_timeout_secs: None,
       restart_schedule: None,
+      display_name: None,
+      group: None,
+      hidden: false,
       server: "node1".into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

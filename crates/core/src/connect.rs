@@ -448,6 +448,9 @@ mod tests {
       wait_for: Default::default(),
       wait_for_timeout_secs: None,
       restart_schedule: None,
+      display_name: None,
+      group: None,
+      hidden: false,
     };
     let hp = BTreeMap::from([("pg".to_string(), 20001)]);
     let j = target("db", &spec, &hp, None, None).unwrap();

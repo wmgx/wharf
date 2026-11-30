@@ -589,6 +589,103 @@ async fn dispatch_command(
           });
           return Ok(());
         }
+        Some(EgressCmd::Log {
+          server,
+          limit,
+          failed,
+          direct,
+          via,
+          top,
+        }) => {
+          let mut path =
+            format!("/api/egress/log?server={}", seg(&server));
+          if let Some(limit) = limit {
+            path.push_str(&format!("&limit={limit}"));
+          }
+          if let Some(filter) = if failed {
+            Some("failed")
+          } else if direct {
+            Some("direct")
+          } else if via {
+            Some("via")
+          } else {
+            None
+          } {
+            path.push_str(&format!("&filter={filter}"));
+          }
+          if top {
+            path.push_str("&top=true");
+          }
+          let res: wharf_api_types::agent::EgressLogResult =
+            c.get(&path).await?;
+          out(j, &res, |r| {
+            if top {
+              if r.top_hosts.is_empty() {
+                println!(
+                  "{} 暂无出口代理记录（累计 {} 条）",
+                  r.server, r.total_recorded
+                );
+                return;
+              }
+              println!(
+                "{:<32} {:>6} {:>6} {:>6} {:>6} {:>6} {:>10} {:>10}",
+                "目标域名",
+                "总计",
+                "失败",
+                "出口",
+                "回退",
+                "直连",
+                "上传B",
+                "下载B"
+              );
+              for h in &r.top_hosts {
+                println!(
+                  "{:<32} {:>6} {:>6} {:>6} {:>6} {:>6} {:>10} {:>10}",
+                  h.host,
+                  h.requests,
+                  h.failed,
+                  h.via_exit,
+                  h.fallback,
+                  h.direct,
+                  h.bytes_tx,
+                  h.bytes_rx
+                );
+              }
+            } else {
+              if r.entries.is_empty() {
+                println!(
+                  "{} 暂无匹配的出口代理日志（缓冲容量 {}，累计 {} 条）",
+                  r.server, r.capacity, r.total_recorded
+                );
+                return;
+              }
+              for e in &r.entries {
+                let status = e
+                  .status
+                  .map(|s| s.to_string())
+                  .unwrap_or_else(|| "-".into());
+                let err = e
+                  .error
+                  .as_deref()
+                  .map(|s| format!("  err={s}"))
+                  .unwrap_or_default();
+                println!(
+                  "{}  {:<5} {:<8} {:<3} {:>5}ms  tx={}B rx={}B  {}{}",
+                  fmt_ms(e.at_ms),
+                  e.mode,
+                  e.path,
+                  status,
+                  e.duration_ms,
+                  e.bytes_tx,
+                  e.bytes_rx,
+                  e.target,
+                  err
+                );
+              }
+            }
+          });
+          return Ok(());
+        }
         None => c.get("/api/egress").await?,
       };
       out(j, &v, |v| match v["via"].as_str() {
@@ -2964,11 +3061,22 @@ async fn service(
       }
       out(j, &v, |v| {
         for s in v {
+          let mut extra = String::new();
+          if let Some(dn) = &s.spec.display_name {
+            extra.push_str(&format!("  「{dn}」"));
+          }
+          if let Some(group) = &s.spec.group {
+            extra.push_str(&format!("  [组:{group}]"));
+          }
+          if s.spec.hidden {
+            extra.push_str("  [隐藏]");
+          }
           println!(
-            "{:<14} {:<8} {}",
+            "{:<14} {:<8} {}{}",
             s.name,
             s.spec.server,
-            crate::print::service_state(s)
+            crate::print::service_state(s),
+            extra
           );
         }
       });
@@ -3013,6 +3121,239 @@ async fn service(
     } => {
       crate::exec_command::run(
         c, &name, true, container, args, command, j,
+      )
+      .await
+    }
+    ServiceCmd::Inspect { name, container } => {
+      let mut path = format!("/api/services/{}/inspect", seg(&name));
+      if let Some(container) = container {
+        path.push_str(&format!("?container={}", seg(&container)));
+      }
+      let res: wharf_api_types::agent::ServiceInspectResult =
+        c.get(&path).await?;
+      out(j, &res, |r| {
+        if r.containers.is_empty() {
+          println!("服务 {} 当前没有容器", r.service);
+          return;
+        }
+        for card in &r.containers {
+          println!(
+            "[{}] {} ({})  {}  {}",
+            card.service, card.name, card.id, card.image, card.status
+          );
+          println!(
+            "  restart={}  exit={}  oom={}  env={} 项（明文已剥离）",
+            card.restart_count,
+            card.exit_code,
+            card.oom_killed,
+            card.env_count
+          );
+          if let Some(rp) = &card.restart_policy {
+            println!("  restart_policy={rp}");
+          }
+          if card.user.is_some() || card.working_dir.is_some() {
+            println!(
+              "  user={}  workdir={}",
+              card.user.as_deref().unwrap_or("-"),
+              card.working_dir.as_deref().unwrap_or("-")
+            );
+          }
+          if !card.entrypoint.is_empty() {
+            println!("  entrypoint={}", card.entrypoint.join(" "));
+          }
+          if !card.cmd.is_empty() {
+            println!("  cmd={}", card.cmd.join(" "));
+          }
+          if card.memory_limit.is_some()
+            || card.cpu_quota_milli.is_some()
+            || card.pids_limit.is_some()
+          {
+            println!(
+              "  limits: mem={}  cpu_milli={}  pids={}",
+              card
+                .memory_limit
+                .map(|b| format!("{}MiB", b / (1024 * 1024)))
+                .unwrap_or_else(|| "-".into()),
+              card
+                .cpu_quota_milli
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".into()),
+              card
+                .pids_limit
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into())
+            );
+          }
+          if !card.networks.is_empty() {
+            let nets: Vec<String> = card
+              .networks
+              .iter()
+              .map(|n| match &n.ip {
+                Some(ip) => format!("{}({ip})", n.name),
+                None => n.name.clone(),
+              })
+              .collect();
+            println!("  networks={}", nets.join(", "));
+          }
+          if !card.ports.is_empty() {
+            println!("  ports={}", card.ports.join(", "));
+          }
+          if !card.mounts.is_empty() {
+            println!("  mounts:");
+            for m in &card.mounts {
+              let mode = if m.read_only { "ro" } else { "rw" };
+              println!(
+                "    [{}] {} -> {} ({mode})",
+                m.kind, m.source, m.target
+              );
+            }
+          }
+          if card.privileged
+            || card.read_only_rootfs
+            || !card.cap_add.is_empty()
+            || !card.cap_drop.is_empty()
+          {
+            println!(
+              "  security: ro_rootfs={}  privileged={}  cap_add={:?}  cap_drop={:?}",
+              card.read_only_rootfs,
+              card.privileged,
+              card.cap_add,
+              card.cap_drop
+            );
+          }
+          if !card.health_log.is_empty() {
+            println!("  health_log:");
+            for h in &card.health_log {
+              println!(
+                "    [exit={}] {} {}",
+                h.exit_code,
+                h.start.as_deref().unwrap_or("-"),
+                h.output
+              );
+            }
+          }
+        }
+      });
+      Ok(())
+    }
+    ServiceCmd::Debug {
+      name,
+      container,
+      image,
+      mount_data,
+      timeout,
+      command,
+    } => {
+      let timeout_secs = timeout.unwrap_or(30);
+      if !(1..=120).contains(&timeout_secs) {
+        return Err(
+          ApiError::invalid("超时必须在 1 到 120 秒之间").into(),
+        );
+      }
+      let req = wharf_api_types::view::ServiceDebugRequest {
+        container,
+        image,
+        mount_data,
+        command,
+        timeout_secs: Some(timeout_secs),
+      };
+      let res: wharf_api_types::view::ServiceDebugResponse = c
+        .post_timeout(
+          &format!("/api/services/{}/debug", seg(&name)),
+          &req,
+          Duration::from_secs(u64::from(timeout_secs) + 100),
+        )
+        .await?;
+      if j {
+        print::json(&res);
+      } else {
+        use std::io::Write as _;
+        let _ = std::io::stdout().write_all(res.stdout.as_bytes());
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().write_all(res.stderr.as_bytes());
+        let _ = std::io::stderr().flush();
+        if res.truncated {
+          eprintln!("\n[输出已截断]");
+        }
+      }
+      if res.exit_code == 0 {
+        Ok(())
+      } else {
+        Err(CliError::Exit(res.exit_code))
+      }
+    }
+    ServiceCmd::Set {
+      name,
+      display_name,
+      unset_display_name,
+      group,
+      unset_group,
+      hidden,
+      no_hidden,
+      apply,
+    } => {
+      let base = format!("/api/services/{}", seg(&name));
+      if !(display_name.is_some()
+        || unset_display_name
+        || group.is_some()
+        || unset_group
+        || hidden
+        || no_hidden)
+      {
+        apply.check_read_only()?;
+        let view: ServiceView = c.get(&base).await?;
+        let summary = json!({
+          "service": view.name,
+          "display_name": view.spec.display_name,
+          "group": view.spec.group,
+          "hidden": view.spec.hidden,
+        });
+        out(j, &summary, |_| {
+          println!("服务：{}", view.name);
+          println!(
+            "展示名称：{}",
+            view.spec.display_name.as_deref().unwrap_or("（未设置）")
+          );
+          println!(
+            "分组：{}",
+            view.spec.group.as_deref().unwrap_or("（未设置）")
+          );
+          println!(
+            "隐藏：{}",
+            if view.spec.hidden { "是" } else { "否" }
+          );
+        });
+        return Ok(());
+      }
+      let mut spec = c.get::<ServiceView>(&base).await?.spec;
+      if unset_display_name {
+        spec.display_name = None;
+      } else if let Some(dn) = display_name {
+        spec.display_name = Some(dn);
+      }
+      if unset_group {
+        spec.group = None;
+      } else if let Some(g) = group {
+        spec.group = Some(g);
+      }
+      if hidden {
+        spec.hidden = true;
+      } else if no_hidden {
+        spec.hidden = false;
+      }
+      changes(
+        c,
+        vec![Change::UpsertService {
+          no_defaults: false,
+          name,
+          spec,
+          adopt: None,
+          pins: None,
+          commit: None,
+          migrate: None,
+        }],
+        apply,
+        j,
       )
       .await
     }
@@ -3099,6 +3440,7 @@ async fn service(
       names,
       tail,
       container,
+      filters,
       follow: true,
       ..
     } => {
@@ -3109,6 +3451,9 @@ async fn service(
       if let Some(container) = container {
         c.require_exec_v2_core().await?;
         path.push_str(&format!("&container={}", seg(&container)));
+      }
+      if filters.sanitize {
+        path.push_str("&sanitize=true");
       }
       follow_logs(c, &path).await
     }
@@ -4044,6 +4389,9 @@ async fn service(
             wait_for: Default::default(),
             wait_for_timeout_secs: None,
             restart_schedule: None,
+            display_name: None,
+            group: None,
+            hidden: false,
           }
         }
       };

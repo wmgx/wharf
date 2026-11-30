@@ -3869,6 +3869,7 @@ export interface ServiceSpec {
   container?: string | null;
   container_limits?: Record<string, Limits>;
   crash_guard?: boolean;
+  display_name?: string | null;
   /**
    * 环境变量。值里可以用 `[[SECRET_NAME]]` 引用密钥；compose 来源加到 `container` 指定的容器上，
    * compose 文件内容也会做同样的替换。
@@ -3883,8 +3884,10 @@ export interface ServiceSpec {
    * 应用自己改写的内容下次部署会被覆盖。
    */
   files?: FileSpec[];
+  group?: string | null;
   group_add?: string[];
   heartbeat?: HeartbeatSpec | null;
+  hidden?: boolean;
   hostname?: string | null;
   init?: boolean | null;
   /**

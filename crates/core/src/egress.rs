@@ -8,7 +8,9 @@
 
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{AgentOp, EgressConfig, EgressRoute, EgressServe},
+  agent::{
+    AgentOp, EgressConfig, EgressLogResult, EgressRoute, EgressServe,
+  },
   egress::{EgressSpec, LOCAL_PORT, SERVE_PORT},
   spec::ServerSettings,
 };
@@ -277,6 +279,75 @@ pub async fn put(
     via,
     presets: presets(),
   }))
+}
+
+#[derive(serde::Deserialize)]
+pub struct EgressLogQuery {
+  server: String,
+  #[serde(default)]
+  limit: Option<u32>,
+  #[serde(default)]
+  filter: Option<String>,
+  #[serde(default)]
+  top: bool,
+}
+
+/// `GET /api/egress/log`：查询指定服务器出口分流代理的内存环形日志与域名汇总（R29.1）。
+pub async fn log(
+  axum::extract::State(s): axum::extract::State<
+    std::sync::Arc<AppState>,
+  >,
+  auth: crate::auth::Auth,
+  axum::extract::Query(q): axum::extract::Query<EgressLogQuery>,
+) -> crate::api::ApiResult<EgressLogResult> {
+  auth.require(wharf_api_types::view::Perm::Read)?;
+  let server = q.server.trim().to_string();
+  if server.is_empty() {
+    return Err(ApiError::invalid("需要指定服务器名").into());
+  }
+  let snap = crate::snapshot::load(&s.db).await?;
+  if !snap.world.servers.contains_key(&server) {
+    return Err(crate::world::server_not_found(&server).into());
+  }
+  let filter = match q
+    .filter
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+  {
+    Some(raw) => {
+      let lower = raw.to_ascii_lowercase();
+      if !matches!(
+        lower.as_str(),
+        "failed" | "direct" | "via" | "exit" | "blocked" | "all"
+      ) {
+        return Err(
+          ApiError::invalid(format!("未知过滤条件：{raw}"))
+            .with_hint("可选：failed、direct、via、blocked")
+            .into(),
+        );
+      }
+      Some(lower)
+    }
+    None => None,
+  };
+  let limit = q.limit.unwrap_or(50).clamp(1, 200);
+  let mut res: EgressLogResult = s
+    .hub
+    .call(
+      &server,
+      AgentOp::EgressLog {
+        limit,
+        filter,
+        top: q.top,
+      },
+      std::time::Duration::from_secs(15),
+      None,
+      &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
+  res.server = server;
+  Ok(axum::Json(res))
 }
 
 /// 计划步骤：按设置让这台的 agent 起停出口、本地分流。

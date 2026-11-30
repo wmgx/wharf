@@ -1,10 +1,12 @@
 use std::{
   cmp::Reverse,
-  collections::BTreeMap,
-  sync::{Arc, RwLock},
+  collections::{BTreeMap, BTreeSet},
+  net::IpAddr,
+  sync::{Arc, LazyLock, RwLock},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use regex::Regex;
 use serde_yaml_ng::Value;
 use wharf_api_types::{
   ApiError,
@@ -301,6 +303,320 @@ pub fn redact_run(run: &mut Run) {
   }
 }
 
+/// 面向提 issue 场景的日志隐私脱敏上下文（8.66 `--sanitize`）。
+#[derive(Debug, Clone, Default)]
+pub struct SanitizeContext {
+  root_domains: Vec<(String, String)>,
+  server_ips: Vec<(String, String)>,
+}
+
+const TWO_LEVEL_TLDS: &[&str] = &[
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn",
+  "gov.cn", "edu.cn", "com.hk", "com.tw", "com.au", "net.au",
+  "org.au", "co.jp", "ne.jp", "or.jp", "co.kr", "com.sg", "com.br",
+  "com.mx", "co.nz", "co.in", "co.za", "com.tr", "eu.org",
+];
+
+fn extract_root_domain(raw: &str) -> Option<String> {
+  let host = raw
+    .trim()
+    .trim_start_matches("*.")
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+  if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+    return None;
+  }
+  let labels: Vec<&str> = host.split('.').collect();
+  if labels.len() < 2
+    || labels.iter().any(|l| {
+      l.is_empty()
+        || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+  {
+    return None;
+  }
+  let last = *labels.last()?;
+  if matches!(
+    last,
+    "localhost"
+      | "local"
+      | "internal"
+      | "lan"
+      | "home"
+      | "arpa"
+      | "localdomain"
+      | "example"
+      | "invalid"
+      | "test"
+  ) {
+    return None;
+  }
+  let last_two = format!(
+    "{}.{}",
+    labels[labels.len() - 2],
+    labels[labels.len() - 1]
+  );
+  if matches!(
+    last_two.as_str(),
+    "ts.net" | "example.com" | "example.net" | "example.org"
+  ) {
+    return None;
+  }
+  if labels.len() >= 3 && TWO_LEVEL_TLDS.contains(&last_two.as_str())
+  {
+    Some(format!("{}.{last_two}", labels[labels.len() - 3]))
+  } else {
+    Some(last_two)
+  }
+}
+
+fn is_maskable_server_ip(ip: &str) -> bool {
+  let s = ip.trim();
+  if s.is_empty() {
+    return false;
+  }
+  match s.parse::<IpAddr>() {
+    Ok(IpAddr::V4(v4)) => !v4.is_loopback() && !v4.is_unspecified(),
+    Ok(IpAddr::V6(v6)) => !v6.is_loopback() && !v6.is_unspecified(),
+    Err(_) => false,
+  }
+}
+
+impl SanitizeContext {
+  pub fn from_parts(
+    hostnames: impl IntoIterator<Item = String>,
+    ips: impl IntoIterator<Item = String>,
+  ) -> Self {
+    let mut domains = BTreeSet::new();
+    for host in hostnames {
+      if let Some(root) = extract_root_domain(&host) {
+        domains.insert(root);
+      }
+    }
+    let mut domain_list: Vec<String> = domains.into_iter().collect();
+    domain_list.sort_by(|a, b| {
+      (Reverse(a.len()), a).cmp(&(Reverse(b.len()), b))
+    });
+    let root_domains = domain_list
+      .into_iter()
+      .enumerate()
+      .map(|(i, d)| (d, format!("domain-{}.example", i + 1)))
+      .collect();
+
+    let mut ip_set = BTreeSet::new();
+    for ip in ips {
+      let s = ip.trim();
+      if is_maskable_server_ip(s) {
+        ip_set.insert(s.to_ascii_lowercase());
+      }
+    }
+    let mut ip_list: Vec<String> = ip_set.into_iter().collect();
+    ip_list.sort_by(|a, b| {
+      (Reverse(a.len()), a).cmp(&(Reverse(b.len()), b))
+    });
+    let server_ips = ip_list
+      .into_iter()
+      .enumerate()
+      .map(|(i, ip)| (ip, format!("<server-ip-{}>", i + 1)))
+      .collect();
+
+    Self {
+      root_domains,
+      server_ips,
+    }
+  }
+
+  pub fn from_snapshot(snap: &crate::snapshot::Snapshot) -> Self {
+    let mut hostnames = Vec::new();
+    hostnames.extend(snap.world.routes.keys().cloned());
+    hostnames
+      .extend(snap.edge_domains.iter().map(|d| d.hostname.clone()));
+    hostnames.extend(
+      snap
+        .world
+        .dns_records
+        .values()
+        .map(|r| r.spec.hostname.clone()),
+    );
+    let mut ips = Vec::new();
+    for row in snap.world.servers.values() {
+      if let Some(ip) = &row.settings.public_ip {
+        ips.push(ip.clone());
+      }
+    }
+    for agent in &snap.agents {
+      if let Some(report) = &agent.report {
+        if let Some(ip) = &report.public_ip {
+          ips.push(ip.clone());
+        }
+        if let Some(priv_addr) = &report.private_addr {
+          ips.push(priv_addr.ip.clone());
+        }
+        ips.extend(report.lan_ips.iter().cloned());
+      }
+    }
+    Self::from_parts(hostnames, ips)
+  }
+}
+
+static RE_AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r#"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s"',;}\]]+"#,
+  )
+  .unwrap()
+});
+static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap()
+});
+static RE_BASIC: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(r"(?i)\b(basic\s+)[A-Za-z0-9+/=]{12,}").unwrap()
+});
+static RE_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(r#"(?i)\b((?:set-)?cookie\s*[:=]\s*)[^\r\n"]+"#).unwrap()
+});
+static RE_URL_CREDS: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(r"(://)[^/\s@:]+:[^/\s@]+(@)").unwrap()
+});
+static RE_QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r#"(?i)([?&](?:access_token|refresh_token|id_token|api_key|apikey|token|secret|password|passwd|auth|signature|sig|session|jwt)=)[^&\s"'#<>]+"#,
+  )
+  .unwrap()
+});
+static RE_KNOWN_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|xox[bp]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
+  )
+  .unwrap()
+});
+static RE_IPV4: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b",
+  )
+  .unwrap()
+});
+
+fn replace_domain_ci(
+  text: &str,
+  domain: &str,
+  replacement: &str,
+) -> String {
+  if domain.is_empty() || text.len() < domain.len() {
+    return text.to_string();
+  }
+  let lower = text.to_ascii_lowercase();
+  let bytes = lower.as_bytes();
+  let mut out = String::with_capacity(text.len());
+  let mut cursor = 0;
+  while let Some(rel) = lower[cursor..].find(domain) {
+    let start = cursor + rel;
+    let end = start + domain.len();
+    let prev_ok = start == 0 || {
+      let b = bytes[start - 1];
+      !b.is_ascii_alphanumeric() && b != b'-'
+    };
+    let next_ok = end == bytes.len() || {
+      let b = bytes[end];
+      !b.is_ascii_alphanumeric() && b != b'-' && b != b'.'
+    };
+    if prev_ok && next_ok {
+      out.push_str(&text[cursor..start]);
+      out.push_str(replacement);
+      cursor = end;
+    } else {
+      out.push_str(&text[cursor..start + 1]);
+      cursor = start + 1;
+    }
+  }
+  out.push_str(&text[cursor..]);
+  out
+}
+
+fn replace_ip_token(
+  text: &str,
+  ip: &str,
+  replacement: &str,
+) -> String {
+  if ip.is_empty() || text.len() < ip.len() {
+    return text.to_string();
+  }
+  let is_v6 = ip.contains(':');
+  let lower = text.to_ascii_lowercase();
+  let bytes = lower.as_bytes();
+  let mut out = String::with_capacity(text.len());
+  let mut cursor = 0;
+  while let Some(rel) = lower[cursor..].find(ip) {
+    let start = cursor + rel;
+    let end = start + ip.len();
+    let bad = |b: u8| {
+      b.is_ascii_alphanumeric() || b == b'.' || (is_v6 && b == b':')
+    };
+    let prev_ok = start == 0 || !bad(bytes[start - 1]);
+    let next_ok = end == bytes.len() || !bad(bytes[end]);
+    if prev_ok && next_ok {
+      out.push_str(&text[cursor..start]);
+      out.push_str(replacement);
+      cursor = end;
+    } else {
+      out.push_str(&text[cursor..start + 1]);
+      cursor = start + 1;
+    }
+  }
+  out.push_str(&text[cursor..]);
+  out
+}
+
+fn sanitize_patterns(text: &str, ctx: &SanitizeContext) -> String {
+  let out = RE_AUTH_HEADER.replace_all(text, "${1}<redacted>");
+  let out = RE_BEARER.replace_all(&out, "${1}<redacted>");
+  let out = RE_BASIC.replace_all(&out, "${1}<redacted>");
+  let out = RE_COOKIE.replace_all(&out, "${1}<redacted>");
+  let out = RE_URL_CREDS.replace_all(&out, "${1}***:***${2}");
+  let out = RE_QUERY_SECRET.replace_all(&out, "${1}<redacted>");
+  let out = RE_KNOWN_SECRET.replace_all(&out, "<redacted>");
+  let mut out = out.into_owned();
+  for (domain, placeholder) in &ctx.root_domains {
+    out = replace_domain_ci(&out, domain, placeholder);
+  }
+  for (ip, placeholder) in &ctx.server_ips {
+    out = replace_ip_token(&out, ip, placeholder);
+  }
+  let snapshot_bytes = out.as_bytes().to_vec();
+  RE_IPV4
+    .replace_all(&out, |caps: &regex::Captures| {
+      let m = caps.get(0).unwrap();
+      let ip = m.as_str();
+      let prev_dot =
+        m.start() > 0 && snapshot_bytes[m.start() - 1] == b'.';
+      let next_dot = m.end() < snapshot_bytes.len()
+        && snapshot_bytes[m.end()] == b'.';
+      if prev_dot
+        || next_dot
+        || ip.starts_with("127.")
+        || ip == "0.0.0.0"
+      {
+        ip.to_string()
+      } else {
+        "<ip>".to_string()
+      }
+    })
+    .into_owned()
+}
+
+pub fn sanitize_text(text: &str, ctx: &SanitizeContext) -> String {
+  let redacted = redact_text(text);
+  sanitize_patterns(&redacted, ctx)
+}
+
+pub fn sanitize_text_with(
+  text: &str,
+  extra: &[String],
+  ctx: &SanitizeContext,
+) -> String {
+  let redacted = redact_text_with(text, extra);
+  sanitize_patterns(&redacted, ctx)
+}
+
 #[cfg(test)]
 mod tests {
   #[test]
@@ -450,5 +766,48 @@ mod tests {
     )
     .unwrap();
     assert_eq!(found.matched, 0);
+  }
+
+  #[test]
+  fn sanitize_text_masks_bearer_cookie_domains_and_ips() {
+    let ctx = SanitizeContext::from_parts(
+      ["api.myhome.io".to_string(), "blog.myorg.co.uk".to_string()],
+      ["203.0.113.10".to_string(), "100.64.0.9".to_string()],
+    );
+    let raw = concat!(
+      "Authorization: Bearer tok_1234567890abcdef\n",
+      "Cookie: sid=secret-cookie-val; theme=dark\n",
+      "GET https://admin:s3cr3t@api.myhome.io/v1?token=abc987&page=1\n",
+      "host=blog.myorg.co.uk srv=203.0.113.10:443 wg=100.64.0.9 client=198.51.100.42\n",
+      "listen=127.0.0.1:8080 bind=0.0.0.0:80 ver=v1.2.3.4\n",
+      "gh=ghp_123456789012345678901234567890123456"
+    );
+    // 普通 redact_text 不会脱敏非 Wharf 已知密钥的令牌、域名与 IP。
+    let plain = redact_text(raw);
+    assert!(plain.contains("tok_1234567890abcdef"));
+    assert!(plain.contains("api.myhome.io"));
+    assert!(plain.contains("203.0.113.10"));
+
+    let out = sanitize_text(raw, &ctx);
+    assert!(!out.contains("tok_1234567890abcdef"));
+    assert!(!out.contains("secret-cookie-val"));
+    assert!(!out.contains("admin:s3cr3t"));
+    assert!(!out.contains("abc987"));
+    assert!(!out.contains("myhome.io"));
+    assert!(!out.contains("myorg.co.uk"));
+    assert!(!out.contains("203.0.113.10"));
+    assert!(!out.contains("100.64.0.9"));
+    assert!(!out.contains("198.51.100.42"));
+    assert!(!out.contains("ghp_1234567890"));
+    assert!(out.contains("Authorization: Bearer <redacted>"));
+    assert!(out.contains("Cookie: <redacted>"));
+    assert!(out.contains("api.domain-2.example"));
+    assert!(out.contains("blog.domain-1.example"));
+    assert!(out.contains("<server-ip-1>:443"));
+    assert!(out.contains("<server-ip-2>"));
+    assert!(out.contains("client=<ip>"));
+    assert!(out.contains("127.0.0.1:8080"));
+    assert!(out.contains("0.0.0.0:80"));
+    assert!(out.contains("v1.2.3.4"));
   }
 }

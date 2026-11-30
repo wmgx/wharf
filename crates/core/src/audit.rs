@@ -156,7 +156,7 @@ pub async fn layer(
   let slot = AuditSlot::default();
   if method == Method::POST
     && path.starts_with("/api/services/")
-    && path.ends_with("/exec")
+    && (path.ends_with("/exec") || path.ends_with("/debug"))
   {
     slot
       .0

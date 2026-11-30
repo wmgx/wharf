@@ -1359,6 +1359,56 @@ pub enum ServiceCmd {
     #[arg(last = true, required_unless_present = "script")]
     command: Vec<String>,
   },
+  /// 查看服务容器的脱敏运行态诊断卡（绝不返回环境变量明文）。
+  Inspect {
+    name: String,
+    /// Compose 子容器名；不填则显示全部容器。
+    #[arg(long)]
+    container: Option<String>,
+  },
+  /// 启动共享目标容器网络命名空间的只读临时排障容器。
+  Debug {
+    name: String,
+    /// Compose 子容器名；只有一个运行容器时可省略。
+    #[arg(long)]
+    container: Option<String>,
+    /// 自定义调试镜像（默认 nicolaka/netshoot:latest）。
+    #[arg(long)]
+    image: Option<String>,
+    /// 以只读方式挂载服务托管数据目录到 /data。
+    #[arg(long)]
+    mount_data: bool,
+    /// 执行超时秒数（1～120，默认 30）。
+    #[arg(long)]
+    timeout: Option<u32>,
+    /// 在排障容器中执行的命令（留空默认输出网卡与监听端口）。
+    #[arg(last = true)]
+    command: Vec<String>,
+  },
+  /// 查看或修改服务展示元数据（展示名、分组、隐藏标记，命中配置快路零重建）。
+  Set {
+    name: String,
+    /// 自定义展示名称（1～64 个非控制字符）。
+    #[arg(long, conflicts_with = "unset_display_name")]
+    display_name: Option<String>,
+    /// 清除展示名称。
+    #[arg(long)]
+    unset_display_name: bool,
+    /// 服务分组名（1～40 个非控制字符）。
+    #[arg(long, conflicts_with = "unset_group")]
+    group: Option<String>,
+    /// 清除服务分组。
+    #[arg(long)]
+    unset_group: bool,
+    /// 在首页默认折叠隐藏该服务。
+    #[arg(long, conflicts_with = "no_hidden")]
+    hidden: bool,
+    /// 取消隐藏该服务。
+    #[arg(long)]
+    no_hidden: bool,
+    #[command(flatten)]
+    apply: ApplyFlags,
+  },
   /// 预览展开后的 Compose，密钥自动打码。
   Render {
     name: String,
@@ -3073,6 +3123,25 @@ pub enum EgressCmd {
   },
   /// 列出预置分组和包含的域名。
   Presets,
+  /// 查看指定服务器出口分流代理的内存环形日志与按域名汇总。
+  Log {
+    server: String,
+    /// 最多返回多少条（1～200，默认 50）。
+    #[arg(long)]
+    limit: Option<u32>,
+    /// 只看失败连接。
+    #[arg(long, conflicts_with_all = ["direct", "via"])]
+    failed: bool,
+    /// 只看直连记录。
+    #[arg(long, conflicts_with_all = ["failed", "via"])]
+    direct: bool,
+    /// 只看走出口或回退直连的记录。
+    #[arg(long, conflicts_with_all = ["failed", "direct"])]
+    via: bool,
+    /// 按目标域名聚合显示请求数、分流路径与字节数排行。
+    #[arg(long)]
+    top: bool,
+  },
 }
 
 #[test]
@@ -3083,6 +3152,11 @@ fn limits_autoupdate_serverset_watchunit_readonly() {
     &["service", "heartbeat", "app"],
     &["service", "limits", "app"],
     &["service", "auto-update", "app"],
+    &["service", "set", "app"],
+    &["service", "inspect", "app"],
+    &["service", "env", "live", "app"],
+    &["service", "debug", "app"],
+    &["egress", "log", "s1"],
     &["server", "set", "s1"],
     &["server", "watch-unit", "s1", "app.service"],
     &["route", "guard", "a.test"],

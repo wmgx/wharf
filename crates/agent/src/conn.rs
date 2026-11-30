@@ -380,6 +380,7 @@ async fn handshake(
     upgrade_pull_v2: true,
     edge_v2: true,
     project_recover_v1: true,
+    troubleshoot_v1: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

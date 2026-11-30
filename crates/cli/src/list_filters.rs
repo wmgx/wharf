@@ -22,6 +22,8 @@ pub struct ServiceFilters {
   #[arg(long)]
   tag: Option<String>,
   #[arg(long)]
+  group: Option<String>,
+  #[arg(long)]
   server: Option<String>,
   #[arg(long, value_parser = ["running", "stopped", "restarting", "partial", "missing", "offline", "unknown", "unhealthy", "abnormal"])]
   status: Option<String>,
@@ -41,6 +43,7 @@ impl ServiceFilters {
       &[
         ("server", self.server.as_deref()),
         ("tag", self.tag.as_deref()),
+        ("group", self.group.as_deref()),
         ("status", self.status.as_deref()),
         ("no_backup", self.no_backup.then_some("true")),
         ("has_update", self.has_update.then_some("true")),

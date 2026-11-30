@@ -90,7 +90,10 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     entry["effect"] = json!(effect);
     entry["perms"] = json!(perms);
     entry["returns"] = json!(returns(&command));
-    if matches!(command.as_str(), "exec" | "service exec") {
+    if matches!(
+      command.as_str(),
+      "exec" | "service exec" | "service debug"
+    ) {
       entry["exit_code"] = json!("remote");
     }
     if perms.is_empty() {
@@ -327,6 +330,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "service update-ignore"
       | "service file"
       | "service deploy"
+      | "service set"
       | "service deploy-hook"
       | "server note"
       | "server set"
@@ -490,7 +494,7 @@ fn effect(
   if matches!(command, "task run" | "task cancel") {
     return ("direct", &["apply", "exec"]);
   }
-  if matches!(command, "connect" | "service exec") {
+  if matches!(command, "connect" | "service exec" | "service debug") {
     return ("direct", &["exec"]);
   }
   if matches!(
@@ -505,6 +509,7 @@ fn effect(
       | "metrics"
       | "data"
       | "egress"
+      | "egress log"
       | "network"
       | "export"
       | "audit"
@@ -522,6 +527,8 @@ fn effect(
       | "gateway config"
       | "service origin"
       | "service render"
+      | "service inspect"
+      | "service env live"
       | "service history"
       | "service timeline"
       | "server exposure"
@@ -670,6 +677,9 @@ fn returns(command: &str) -> Option<&'static str> {
     "backup move" => "run",
     "exec" => "host_exec",
     "service exec" => "service_exec",
+    "service debug" => "service_debug",
+    "service inspect" => "service_inspect",
+    "service set" => "plan",
     "service render" => "service_render",
     "service restart-schedule" => "restart_schedule",
     "service crash-guard" => "crash-guard",
@@ -704,7 +714,9 @@ fn returns(command: &str) -> Option<&'static str> {
     | "config set" | "config unset" => "config",
     "secret import" => "secret_import",
     "service env" | "service env list" => "service_env",
+    "service env live" => "service_env_live",
     "service env sync" => "service_env_sync",
+    "egress log" => "egress_log",
     "task artifacts" => "task_artifacts",
     "token list" => "token",
     "token explain" => "token_explain",
@@ -769,6 +781,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
           | ["kb", "hint", ..]
           | ["core", "status"]
           | ["recipe", ..]
+          | ["egress", "log"]
       ) && me["services"]
         .as_array()
         .is_some_and(|scope| !scope.is_empty())
@@ -1375,5 +1388,29 @@ mod view_meta_tests {
       prune["flag_variants"]["--dry-run"]["returns"],
       "prune_preview"
     );
+    for (name, perm, schema) in [
+      ("wharf network egress log", "read", "egress_log"),
+      ("wharf service inspect", "read", "service_inspect"),
+      ("wharf service env live", "read", "service_env_live"),
+      ("wharf service debug", "exec", "service_debug"),
+      ("wharf service set", "plan", "plan"),
+    ] {
+      let entry = commands
+        .iter()
+        .find(|entry| entry["command"] == name)
+        .unwrap();
+      assert_eq!(entry["perms"][0], perm, "{name}");
+      assert_eq!(entry["returns"], schema, "{name}");
+    }
+    let debug_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf service debug")
+      .unwrap();
+    assert_eq!(debug_cmd["exit_code"], "remote");
+    let set_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf service set")
+      .unwrap();
+    assert_eq!(set_cmd["read_when_no_args"], true);
   }
 }

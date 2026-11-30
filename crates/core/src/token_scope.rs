@@ -988,7 +988,6 @@ fn scoped_token_cannot_access_recipes() {
     );
   }
 }
-
 #[test]
 fn scoped_token_cannot_access_pubsvc_and_allows_own_service_revoke() {
   let scope = BTreeSet::from(["app".into()]);
@@ -1039,4 +1038,30 @@ fn scoped_token_cannot_access_pubsvc_and_allows_own_service_revoke() {
     check_plan_scope(&scope, &other_plan, &Default::default())
       .is_err()
   );
+}
+
+#[test]
+fn scoped_token_allows_service_troubleshoot_and_rejects_egress_log() {
+  let scope = BTreeSet::from(["app".into()]);
+  for (method, path) in [
+    (Method::GET, "/api/services/app/inspect"),
+    (Method::GET, "/api/services/app/env/live"),
+    (Method::POST, "/api/services/app/debug"),
+  ] {
+    assert!(
+      check_service_scope(&scope, &method, path),
+      "{method} {path} 应对范围内服务放行"
+    );
+  }
+  for (method, path) in [
+    (Method::GET, "/api/services/other/inspect"),
+    (Method::GET, "/api/services/other/env/live"),
+    (Method::POST, "/api/services/other/debug"),
+    (Method::GET, "/api/egress/log"),
+  ] {
+    assert!(
+      !check_service_scope(&scope, &method, path),
+      "{method} {path} 应对受限令牌拒绝"
+    );
+  }
 }

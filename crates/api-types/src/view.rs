@@ -257,6 +257,33 @@ pub struct ServiceExecResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ServiceDebugRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub image: Option<String>,
+  #[serde(default)]
+  pub mount_data: bool,
+  #[serde(default)]
+  pub command: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timeout_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ServiceDebugResponse {
+  pub service: String,
+  pub server: String,
+  pub container: String,
+  pub image: String,
+  pub exit_code: i32,
+  pub stdout: String,
+  pub stderr: String,
+  pub truncated: bool,
+  pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecStreamEvent {
   Stdout {

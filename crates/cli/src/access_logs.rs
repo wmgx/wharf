@@ -48,6 +48,9 @@ pub struct RouteArgs {
   /// 只看这段时间内的：30m、2h、3d，或 RFC 3339 时间。
   #[arg(long)]
   since: Option<String>,
+  /// 隐私脱敏输出（打码令牌、Cookie、个人根域名与真实 IP，便于提 issue）。
+  #[arg(long)]
+  sanitize: bool,
   #[command(flatten)]
   filters: Filters,
 }
@@ -67,11 +70,12 @@ pub async fn gateway(
         .into(),
       );
     }
-    follow_logs(
-      c,
-      &format!("{base}/logs/stream?tail={}", args.logs.tail),
-    )
-    .await
+    let mut stream_path =
+      format!("{base}/logs/stream?tail={}", args.logs.tail);
+    if args.logs.filters.sanitize {
+      stream_path.push_str("&sanitize=true");
+    }
+    follow_logs(c, &stream_path).await
   } else if args.access {
     show(
       c,
@@ -80,6 +84,7 @@ pub async fn gateway(
       args.logs.since.as_deref(),
       args.host.as_deref(),
       &args.filters,
+      args.logs.filters.sanitize,
       json,
     )
     .await
@@ -101,11 +106,13 @@ pub async fn route(
     args.since.as_deref(),
     None,
     &args.filters,
+    args.sanitize,
     json,
   )
   .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn show(
   c: &Client,
   base: &str,
@@ -113,6 +120,7 @@ async fn show(
   since: Option<&str>,
   host: Option<&str>,
   filters: &Filters,
+  sanitize: bool,
   json: bool,
 ) -> CliResult<()> {
   let mut path = format!("{base}/access-logs?tail={tail}");
@@ -126,6 +134,9 @@ async fn show(
     if let Some(value) = value {
       path.push_str(&format!("&{key}={}", seg(value)));
     }
+  }
+  if sanitize {
+    path.push_str("&sanitize=true");
   }
   let result: AccessLogsResult = c.get(&path).await?;
   out(json, &result, |result| {

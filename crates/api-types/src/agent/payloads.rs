@@ -131,6 +131,223 @@ pub struct DeletedFileEntry {
   pub container_name: Option<String>,
 }
 
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct EgressLogEntry {
+  pub at_ms: i64,
+  pub target: String,
+  pub mode: String,
+  pub path: String,
+  pub ok: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub status: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  pub duration_ms: u64,
+  pub bytes_tx: u64,
+  pub bytes_rx: u64,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct EgressHostSummary {
+  pub host: String,
+  pub requests: u64,
+  pub failed: u64,
+  pub direct: u64,
+  pub via_exit: u64,
+  pub fallback: u64,
+  pub blocked: u64,
+  pub bytes_tx: u64,
+  pub bytes_rx: u64,
+  pub last_at_ms: i64,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct EgressLogResult {
+  #[serde(default)]
+  pub server: String,
+  #[serde(default)]
+  pub capacity: u32,
+  #[serde(default)]
+  pub total_recorded: u64,
+  #[serde(default)]
+  pub entries: Vec<EgressLogEntry>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub top_hosts: Vec<EgressHostSummary>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct InspectNetwork {
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ip: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub aliases: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct InspectMount {
+  pub kind: String,
+  pub source: String,
+  pub target: String,
+  #[serde(default)]
+  pub read_only: bool,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct HealthLogEntry {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub start: Option<String>,
+  pub exit_code: i32,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub output: String,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ContainerInspectCard {
+  pub service: String,
+  pub name: String,
+  pub id: String,
+  pub image: String,
+  pub state: String,
+  pub status: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub started_at: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub finished_at: Option<String>,
+  #[serde(default)]
+  pub oom_killed: bool,
+  #[serde(default)]
+  pub exit_code: i32,
+  #[serde(default)]
+  pub restart_count: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub health: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub health_log: Vec<HealthLogEntry>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub restart_policy: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub user: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub working_dir: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub entrypoint: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub cmd: Vec<String>,
+  pub env_count: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub memory_limit: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cpu_quota_milli: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pids_limit: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub network_mode: Option<String>,
+  #[serde(default)]
+  pub networks: Vec<InspectNetwork>,
+  #[serde(default)]
+  pub ports: Vec<String>,
+  #[serde(default)]
+  pub mounts: Vec<InspectMount>,
+  #[serde(default)]
+  pub read_only_rootfs: bool,
+  #[serde(default)]
+  pub privileged: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub cap_add: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub cap_drop: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ServiceInspectResult {
+  pub service: String,
+  #[serde(default)]
+  pub server: String,
+  #[serde(default)]
+  pub containers: Vec<ContainerInspectCard>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct LiveEnvEntry {
+  pub key: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub value: Option<String>,
+  #[serde(default)]
+  pub sensitive: bool,
+  pub fingerprint: String,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ContainerEnvLive {
+  pub service: String,
+  pub name: String,
+  pub state: String,
+  #[serde(default)]
+  pub entries: Vec<LiveEnvEntry>,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ServiceEnvLiveResult {
+  pub service: String,
+  #[serde(default)]
+  pub server: String,
+  #[serde(default)]
+  pub containers: Vec<ContainerEnvLive>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceDebugJob {
+  pub project: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub image: Option<String>,
+  #[serde(default)]
+  pub mount_data: bool,
+  #[serde(default)]
+  pub command: Vec<String>,
+  #[serde(default)]
+  pub timeout_secs: u32,
+}
+
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ServiceDebugResult {
+  pub container: String,
+  pub image: String,
+  pub exit_code: i32,
+  pub stdout: String,
+  pub stderr: String,
+  #[serde(default)]
+  pub truncated: bool,
+  #[serde(default)]
+  pub duration_ms: u64,
+}
+
 /// [super::AgentOp::RemoveContainers] 的结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemovedContainers {

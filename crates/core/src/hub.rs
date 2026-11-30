@@ -138,6 +138,7 @@ struct Conn {
   build_v3: bool,
   registry_v1: bool,
   edge_v2: bool,
+  troubleshoot_v1: bool,
   deploy_v2: bool,
   safe_rollback: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
@@ -808,6 +809,13 @@ impl Hub {
       return Err(old_edge_v2_agent(server, what));
     }
     Ok(())
+  }
+
+  #[cfg(test)]
+  pub fn supports_troubleshoot_v1(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      !c.closed.is_cancelled() && !c.upgrade_only && c.troubleshoot_v1
+    })
   }
 
   pub fn supports_safe_rollback(&self, server: &str) -> bool {
@@ -1612,6 +1620,26 @@ impl Hub {
         )),
       );
     }
+    if matches!(
+      &op,
+      AgentOp::EgressLog { .. }
+        | AgentOp::ServiceInspect { .. }
+        | AgentOp::ServiceEnvLive { .. }
+        | AgentOp::ServiceDebug(_)
+    ) && (conn.upgrade_only || !conn.troubleshoot_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::AgentFailed,
+          format!(
+            "服务器 {server} 的 agent 版本旧，不支持无侵入排障操作"
+          ),
+        )
+        .with_hint(format!(
+          "运行 wharf server upgrade {server} 后重试"
+        )),
+      );
+    }
     if matches!(&op, AgentOp::HostUnitsWith { .. })
       && (conn.upgrade_only || !conn.host_units_v2)
     {
@@ -1693,6 +1721,7 @@ impl Hub {
     let cancel_grace = match &op {
       AgentOp::HostExec(_)
       | AgentOp::ServiceExec(_)
+      | AgentOp::ServiceDebug(_)
       | AgentOp::TaskRun(_) => Some(Duration::from_secs(15)),
       AgentOp::LinkApply(_) => Some(Duration::from_secs(90)),
       AgentOp::ServiceStopForData { .. } => {
@@ -2301,6 +2330,7 @@ async fn handle_socket(
     build_v3,
     registry_v1,
     edge_v2,
+    troubleshoot_v1,
     deploy_v2,
     safe_rollback,
     key_rotation,
@@ -2510,6 +2540,7 @@ async fn handle_socket(
     build_v3,
     registry_v1,
     edge_v2,
+    troubleshoot_v1,
     deploy_v2,
     safe_rollback,
     upgrade_only,
