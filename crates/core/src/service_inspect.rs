@@ -176,7 +176,7 @@ pub(crate) fn apply_core_defense(
   let mut known: Vec<String> =
     crate::log_redact::service_values(spec);
   for (name, val) in &snap.secrets {
-    if !secret_policy::describe(name).is_some_and(|m| !m.redact)
+    if secret_policy::describe(name).is_none_or(|m| m.redact)
       && val.len() >= 6
     {
       known.push(val.clone());
@@ -236,11 +236,13 @@ mod tests {
         }
       }))
       .unwrap();
-    let mut snap = snapshot::Snapshot::default();
-    snap.secrets = BTreeMap::from([(
-      "MY_API_TOKEN".into(),
-      "plain-looking-secret-value".into(),
-    )]);
+    let snap = snapshot::Snapshot {
+      secrets: BTreeMap::from([(
+        "MY_API_TOKEN".into(),
+        "plain-looking-secret-value".into(),
+      )]),
+      ..Default::default()
+    };
     let mut res = ServiceEnvLiveResult {
       service: "app".into(),
       server: "s1".into(),
