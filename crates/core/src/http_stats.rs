@@ -448,7 +448,6 @@ pub async fn record_at(
       }
       let expected: BTreeSet<&str> =
         report_guard::caddy_servers(&snap.world, &route.spec)
-          .into_iter()
           .collect();
       let by_server = windows.entry(host.clone()).or_default();
       let samples = by_server.entry(server.to_string()).or_default();
@@ -674,9 +673,7 @@ pub(crate) async fn sweep(state: &AppState, at: i64) {
         return false;
       };
       let expected: BTreeSet<&str> =
-        report_guard::caddy_servers(&world, &route.spec)
-          .into_iter()
-          .collect();
+        report_guard::caddy_servers(&world, &route.spec).collect();
       let online = |s: &str| state.hub.is_online(s);
       let (_, _, pct_5xx, _, w5_429, w5_401, _) =
         accumulate_route(by_server, at, |s| {
