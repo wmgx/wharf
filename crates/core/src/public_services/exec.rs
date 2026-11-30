@@ -174,7 +174,7 @@ pub(super) fn redact_text(
   snap: &Snapshot,
   extra: &[String],
 ) -> String {
-  let mut values = snap.log_values.clone();
+  let mut values = snap.log_values.as_ref().clone();
   for v in extra {
     if !v.is_empty() {
       values.push(v.clone());
