@@ -143,7 +143,13 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       }
       "top" => {
         entry["flag_variants"] = json!({
-          "--suggest-limits": {"effect": "read", "perms": ["read"], "returns": "limits-suggest"}
+          "--suggest-limits": {"effect": "read", "perms": ["read"], "returns": "limits-suggest"},
+          "--routes": {"effect": "read", "perms": ["read"], "returns": "route_top"}
+        });
+      }
+      "uptime" => {
+        entry["flag_variants"] = json!({
+          "--noisy": {"effect": "read", "perms": ["read"], "returns": "uptime_noisy"}
         });
       }
       "service restart" | "service stop" | "service update" => {
@@ -516,6 +522,7 @@ fn effect(
       | "server ports"
       | "server recommend"
       | "capacity"
+      | "uptime"
       | "secret explain"
       | "sso oidc"
       | "network acl"
@@ -694,6 +701,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "sso oidc" => "oidc",
     "service timeline" => "timeline",
     "capacity" => "capacity",
+    "uptime" => "uptime",
     "server recommend" => "placement",
     "server disk" => "server_disk",
     "server ports" => "server_ports",
@@ -1215,6 +1223,7 @@ mod view_meta_tests {
     for (name, perm, schema) in [
       ("wharf inspect capacity", "read", "capacity"),
       ("wharf server disk", "read", "server_disk"),
+      ("wharf inspect uptime", "read", "uptime"),
       ("wharf server recommend", "read", "placement"),
       ("wharf server ports", "read", "server_ports"),
       ("wharf server image ls", "read", "server_images"),
@@ -1232,6 +1241,22 @@ mod view_meta_tests {
       assert_eq!(entry["perms"][0], perm, "{name}");
       assert_eq!(entry["returns"], schema, "{name}");
     }
+    let top = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf inspect top")
+      .unwrap();
+    assert_eq!(
+      top["flag_variants"]["--routes"]["returns"],
+      "route_top"
+    );
+    let uptime = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf inspect uptime")
+      .unwrap();
+    assert_eq!(
+      uptime["flag_variants"]["--noisy"]["returns"],
+      "uptime_noisy"
+    );
     let prune = commands
       .iter()
       .find(|entry| entry["command"] == "wharf server prune")

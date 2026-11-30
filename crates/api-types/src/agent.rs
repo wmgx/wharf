@@ -451,6 +451,18 @@ pub struct HostTraffic {
   pub secs: f32,
   pub p50_ms: f32,
   pub p95_ms: f32,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub c2xx: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub c4xx: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub c429: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub c401_403: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bytes_in: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bytes_out: Option<u64>,
 }
 
 #[derive(

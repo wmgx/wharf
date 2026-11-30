@@ -221,11 +221,21 @@ pub(crate) fn sanitize_metrics(m: &mut Metrics) {
     });
     trim_map(&mut project.components, 128);
   }
+  const MAX_HOST_SAMPLE_BYTES: u64 = 100 << 30;
   for traffic in m.hosts.values_mut() {
     traffic.secs = nonnegative(traffic.secs).clamp(1.0, 3600.0);
     traffic.p50_ms = nonnegative(traffic.p50_ms);
     traffic.p95_ms = nonnegative(traffic.p95_ms);
     traffic.errors = traffic.errors.min(traffic.reqs);
+    traffic.c2xx = traffic.c2xx.map(|n| n.min(traffic.reqs));
+    traffic.c4xx = traffic.c4xx.map(|n| n.min(traffic.reqs));
+    let max_4xx = traffic.c4xx.unwrap_or(traffic.reqs);
+    traffic.c429 = traffic.c429.map(|n| n.min(max_4xx));
+    traffic.c401_403 = traffic.c401_403.map(|n| n.min(max_4xx));
+    traffic.bytes_in =
+      traffic.bytes_in.map(|n| n.min(MAX_HOST_SAMPLE_BYTES));
+    traffic.bytes_out =
+      traffic.bytes_out.map(|n| n.min(MAX_HOST_SAMPLE_BYTES));
   }
   if let (Some(used), Some(total)) = (&mut m.swap_used, m.swap_total)
   {
@@ -393,7 +403,7 @@ fn trim_map<V>(map: &mut BTreeMap<String, V>, max: usize) {
   }
 }
 
-fn route_on_caddy_server(
+pub(crate) fn route_on_caddy_server(
   world: &World,
   server: &str,
   hostname: &str,

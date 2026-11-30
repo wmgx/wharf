@@ -104,7 +104,13 @@ pub(super) fn related_servers(
         vec![]
       }
     }
-    "domain_down" | "cert_expiring" | "failover" => {
+    "domain_down"
+    | "cert_expiring"
+    | "failover"
+    | "route_5xx"
+    | "route_429_surge"
+    | "route_401_403_surge"
+    | "route_slow_degradation" => {
       route_servers(world, subject, rule == "failover")
     }
     "backup" => world
@@ -198,7 +204,7 @@ pub(super) fn match_reason(
   let gateway_on =
     cfg.get(BUILTIN_GATEWAY).is_none_or(Override::enabled);
   if gateway_on
-    && matches!(id, "domain_down" | "cert_expiring")
+    && matches!(id, "domain_down" | "cert_expiring" | "route_5xx")
     && let (Some(host), Some(world)) = (subject, world)
     && let Some(route) = world.routes.get(host)
     && let Some(gw_name) = world.live_gateway(host, &route.spec)

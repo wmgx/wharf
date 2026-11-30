@@ -178,6 +178,7 @@ mod traffic;
 mod tunnel;
 mod updates;
 mod uploads;
+mod uptime;
 mod variables;
 mod vendor_checks;
 mod views;

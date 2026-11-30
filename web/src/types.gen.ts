@@ -1889,6 +1889,12 @@ export interface HostInfo {
  * 一个域名在上报间隔内经网关的请求（只算转发到上游的）。
  */
 export interface HostTraffic {
+  bytes_in?: number | null;
+  bytes_out?: number | null;
+  c2xx?: number | null;
+  c401_403?: number | null;
+  c429?: number | null;
+  c4xx?: number | null;
   /**
    * 5xx 的个数。
    */

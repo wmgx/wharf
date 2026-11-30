@@ -34,7 +34,7 @@ const COARSE_KEEP_MS: i64 = 7 * DAY_MS;
 const KEEP_RESOURCE_MS: i64 = 14 * DAY_MS;
 
 /// 合成和按时间段平均的只有资源点，事件点原样保留。
-const RESOURCE: &str = "(name LIKE 'host.%' OR name LIKE 'svc.%' OR name LIKE 'link.%' OR name LIKE 'req.%' OR name LIKE 'agent.%')";
+const RESOURCE: &str = "(name LIKE 'host.%' OR name LIKE 'svc.%' OR name LIKE 'link.%' OR name LIKE 'req.%' OR name LIKE 'route.%' OR name LIKE 'agent.%')";
 
 fn insert(
   c: &Connection,

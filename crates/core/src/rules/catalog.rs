@@ -132,8 +132,16 @@ pub(super) const RULES: &[Rule] = &[
     default_level: AlertLevel::Digest,
     key: |s| format!("traffic.{s}"),
     fire: |c| {
+      let top = c
+        .detail
+        .split_once("；大户域名：")
+        .map(|(_, t)| format!("（大户：{t}）"))
+        .unwrap_or_default();
       ev(
-        format!("服务器 {} 本期流量已用 {:.0}%", c.subject, c.value),
+        format!(
+          "服务器 {} 本期流量已用 {:.0}%{top}",
+          c.subject, c.value
+        ),
         format!(
           "{}。到额度后可能被限速或产生额外费用，可以在服务器设置里调整额度或重置日",
           c.detail
@@ -546,6 +554,132 @@ pub(super) const RULES: &[Rule] = &[
       ev(
         format!("服务 {} 的 5xx 已恢复", c.subject),
         format!("最近 5 分钟 5xx 占比 {:.1}%", c.value),
+      )
+    },
+  },
+  Rule {
+    id: "route_5xx",
+    name: "外部上游路由 5xx 变多",
+    metric: "route.err_pct_5m",
+    op: Op::Gt,
+    threshold: 10.0,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: Some(2.0),
+    every: "每分钟一次，最近 5 分钟合计",
+    period_secs: 300,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("route5xx.{s}"),
+    fire: |c| {
+      ev(
+        format!("域名 {} 的 5xx 变多", c.subject),
+        format!(
+          "最近 5 分钟经网关的请求里 {:.1}% 返回 5xx。{}。查看排行：wharf top --routes",
+          c.value, c.detail
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("域名 {} 的 5xx 已恢复", c.subject),
+        format!("最近 5 分钟 5xx 占比 {:.1}%", c.value),
+      )
+    },
+  },
+  Rule {
+    id: "route_429_surge",
+    name: "域名 429 限流激增",
+    metric: "route.429_5m",
+    op: Op::Gt,
+    threshold: 30.0,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: Some(5.0),
+    every: "每分钟一次，最近 5 分钟合计",
+    period_secs: 300,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("route429.{s}"),
+    fire: |c| {
+      ev(
+        format!(
+          "域名 {} 429 限流激增（{:.0} 次/5分钟）",
+          c.subject, c.value
+        ),
+        format!(
+          "{}。可能是爬虫突发或客户端重试风暴，查看：wharf top --routes --by 4xx",
+          c.detail
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("域名 {} 的 429 限流回落", c.subject),
+        format!("最近 5 分钟 429 降至 {:.0} 次", c.value),
+      )
+    },
+  },
+  Rule {
+    id: "route_401_403_surge",
+    name: "域名 401/403 异常激增",
+    metric: "route.401_403_5m",
+    op: Op::Gt,
+    threshold: 50.0,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: Some(10.0),
+    every: "每分钟一次，最近 5 分钟合计",
+    period_secs: 300,
+    default_level: AlertLevel::Urgent,
+    key: |s| format!("route401.{s}"),
+    fire: |c| {
+      ev(
+        format!(
+          "域名 {} 401/403 异常激增（{:.0} 次/5分钟）",
+          c.subject, c.value
+        ),
+        format!(
+          "{}。可能是撞库扫描或门禁/凭据失效，查看：wharf top --routes --by 4xx",
+          c.detail
+        ),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("域名 {} 的 401/403 异常回落", c.subject),
+        format!("最近 5 分钟 401/403 降至 {:.0} 次", c.value),
+      )
+    },
+  },
+  Rule {
+    id: "route_slow_degradation",
+    name: "域名响应慢退化",
+    metric: "route.p95_ratio",
+    op: Op::Gt,
+    threshold: 3.0,
+    threshold_editable: true,
+    for_n: 1,
+    mode: Mode::Consecutive,
+    recover: Some(2.0),
+    every: "每小时一次，对比上周基线 p95",
+    period_secs: 3600,
+    default_level: AlertLevel::Digest,
+    key: |s| format!("routeslow.{s}"),
+    fire: |c| {
+      ev(
+        format!(
+          "域名 {} 连续 2 天 p95 慢于上周基线（{:.1}x）",
+          c.subject, c.value
+        ),
+        format!("{}。建议查看该服务资源占用与慢查询", c.detail),
+      )
+    },
+    ok: |c| {
+      ev(
+        format!("域名 {} 响应延迟回到基线附近", c.subject),
+        format!("当前相对上周基线 {:.1}x", c.value),
       )
     },
   },

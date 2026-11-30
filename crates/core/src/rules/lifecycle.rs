@@ -84,13 +84,16 @@ pub(super) fn clear_rows(
     "SELECT rule, subject FROM alert_firing
       UNION SELECT rule, subject FROM alert_acks
       UNION SELECT source, subject FROM alert_digest
-        WHERE is_notice = 0 AND recovered_at IS NULL AND subject IS NOT NULL",
+        WHERE is_notice = 0 AND recovered_at IS NULL AND subject IS NOT NULL
+      UNION SELECT rule, subject FROM uptime_intervals
+        WHERE ended_at IS NULL",
   ).map_err(db::sql_err)?;
   let subjects: Vec<(String, String)> = stmt
     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
     .and_then(Iterator::collect)
     .map_err(db::sql_err)?;
   let custom = super::custom::load_from_db(c)?;
+  let now = db::now_ms();
   for (rule, subject) in subjects {
     if !remove(&rule, &subject) {
       continue;
@@ -109,6 +112,7 @@ pub(super) fn clear_rows(
       "DELETE FROM alert_digest WHERE source = ?1 AND subject = ?2 AND is_notice = 0 AND recovered_at IS NULL",
       params![rule, subject],
     ).map_err(db::sql_err)?;
+    crate::uptime::close_interval(c, &rule, &subject, now)?;
     if let Some(r) = RULES.iter().find(|r| r.id == rule) {
       db::set_setting(
         c,
@@ -335,7 +339,11 @@ pub(crate) async fn reconcile_world(
       "link_ca_expiring" => {
         crate::link_cert::ca_expiry(&snap).is_some()
       }
-      "domain_down" => active_route(world, subject, now),
+      "domain_down"
+      | "route_5xx"
+      | "route_429_surge"
+      | "route_401_403_surge"
+      | "route_slow_degradation" => active_route(world, subject, now),
       "cert_expiring" => {
         active_route(world, subject, now)
           && route_has_tls(world, subject)
@@ -510,8 +518,15 @@ impl Changes {
       || (rule == "monitor_failed" && self.monitors.contains(subject))
       || (rule == "heartbeat_late"
         && self.heartbeats.contains(subject))
-      || (matches!(rule, "domain_down" | "cert_expiring")
-        && self.routes.contains(subject))
+      || (matches!(
+        rule,
+        "domain_down"
+          | "cert_expiring"
+          | "route_5xx"
+          | "route_429_surge"
+          | "route_401_403_surge"
+          | "route_slow_degradation"
+      ) && self.routes.contains(subject))
       || (rule == "cert_expiring" && self.certs.contains(subject))
       || (rule == "link_cert_expiring"
         && self.gateways.contains(subject))
@@ -544,6 +559,7 @@ impl Changes {
       return false;
     }
     crate::http_stats::forget(&self.services);
+    crate::http_stats::forget_routes(&self.routes);
     crate::probe::forget(&self.routes);
     crate::monitor::forget(&self.services, &self.monitors);
     for server in &self.servers {

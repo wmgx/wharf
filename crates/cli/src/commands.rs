@@ -919,6 +919,7 @@ async fn dispatch_command(
     Command::Report(args) => crate::report::run(c, args, j).await,
     Command::Schedule(args) => crate::schedule::run(c, args, j).await,
     Command::Capacity(args) => crate::capacity::run(c, args, j).await,
+    Command::Uptime(args) => crate::uptime::run(c, args, j).await,
     // 部署和同步的异步状态较大，隔离它们，避免撑大整个命令分发的栈。
     Command::Service(cmd) => Box::pin(service(c, cmd, j)).await,
     Command::Gateway(cmd) => gateway(c, cmd, j).await,

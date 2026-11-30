@@ -42,6 +42,7 @@ pub fn spawn(state: Arc<AppState>) {
       if let Some(_write) =
         state.core_move.background_write("检查告警")
       {
+        crate::uptime::reconcile_open_once(&state).await;
         match round(&state).await {
           Ok(()) => {
             crate::core_status::record_loop("alerts", true, None);

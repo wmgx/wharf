@@ -134,8 +134,8 @@ pub fn check_service_scope(
         "api",
         "status" | "brief" | "services" | "routes" | "shares"
         | "data" | "alerts" | "doctor" | "report" | "schedule"
-        | "export" | "plans" | "runs" | "secrets" | "tasks" | "refs"
-        | "tree" | "search" | "lint",
+        | "uptime" | "export" | "plans" | "runs" | "secrets"
+        | "tasks" | "refs" | "tree" | "search" | "lint",
       ]
       | ["", "api", "alerts", "history"]
       | ["", "api", "data", "cleanup"]

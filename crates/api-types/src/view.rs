@@ -3412,7 +3412,6 @@ pub struct RegistryCredRequest {
   pub username: String,
   pub secret: String,
 }
-
 #[derive(
   Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
 )]
@@ -3588,4 +3587,72 @@ pub struct AllowMeResult {
   pub synced_gateways: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub sync_warnings: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UptimeOutage {
+  pub started_at: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ended_at: Option<i64>,
+  pub duration_secs: u64,
+  pub rule: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub reason: String,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UptimeTargetRow {
+  pub kind: String,
+  pub target: String,
+  pub uptime_pct: f64,
+  pub incidents: u64,
+  pub downtime_secs: u64,
+  pub longest_secs: u64,
+  pub ongoing: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub recent: Vec<UptimeOutage>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UptimeView {
+  pub range: String,
+  pub window_start: i64,
+  pub window_end: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tracking_since: Option<i64>,
+  pub rows: Vec<UptimeTargetRow>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct NoisyRuleRow {
+  pub rule: String,
+  pub name: String,
+  pub fires: u64,
+  pub resolved: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avg_recovery_secs: Option<u64>,
+  pub suppressed: u64,
+  pub suppressed_pct: f64,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub subjects: Vec<String>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UptimeNoisyView {
+  pub range: String,
+  pub window_start: i64,
+  pub window_end: i64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tracking_since: Option<i64>,
+  pub rows: Vec<NoisyRuleRow>,
 }

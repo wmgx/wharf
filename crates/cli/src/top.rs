@@ -1,6 +1,9 @@
 use clap::{Args, ValueEnum};
 use wharf_api_types::{
-  resources::{ImagesView, LimitSuggestion, UsageKind, UsageRow},
+  ApiError,
+  resources::{
+    ImagesView, LimitSuggestion, RouteTopView, UsageKind, UsageRow,
+  },
   view::ServerView,
 };
 
@@ -12,12 +15,18 @@ use crate::{
 
 #[derive(Args)]
 #[command(
-  long_about = "按最近一次资源采样排列各服务器的服务、网关和 agent，或用 --images 现查镜像体积。\nserver usage 看单台机器最近 10 分钟的平均用量，server disk 看服务的目录、日志和卷，server host 看宿主机概况。"
+  long_about = "按最近一次资源采样排列各服务器的服务、网关和 agent，或用 --routes 看域名流量排行、--images 现查镜像体积。\nserver usage 看单台机器最近 10 分钟的平均用量，server disk 看服务的目录、日志和卷，server host 看宿主机概况。"
 )]
 pub struct TopArgs {
-  /// CPU、内存或网络收发合计，默认按 CPU 排。
+  /// 排序键：默认资源排行为 cpu/mem/net；--routes 时为 bytes/reqs/err/4xx/5xx/p95。
   #[arg(long, value_enum, conflicts_with_all = ["images", "suggest_limits"])]
   by: Option<Sort>,
+  /// 按域名排行请求数、2xx/4xx/5xx、429、出入字节与延迟。
+  #[arg(long, conflicts_with_all = ["images", "suggest_limits", "containers"])]
+  routes: bool,
+  /// --routes 统计窗口：5m、1h（默认）、today、7d、30d 或 month。
+  #[arg(long, requires = "routes")]
+  range: Option<String>,
   /// 根据历史样本估算服务资源上限。
   #[arg(long, conflicts_with = "images")]
   suggest_limits: bool,
@@ -41,6 +50,14 @@ enum Sort {
   Cpu,
   Mem,
   Net,
+  Bytes,
+  Reqs,
+  Err,
+  #[value(name = "4xx")]
+  C4xx,
+  #[value(name = "5xx")]
+  C5xx,
+  P95,
 }
 
 pub fn parse_agent_memory(value: &str) -> Result<String, String> {
@@ -101,7 +118,64 @@ pub async fn run(
       args.containers
     ));
   }
-  if args.suggest_limits {
+  if args.routes {
+    let by = match args.by.unwrap_or(Sort::Bytes) {
+      Sort::Bytes => "bytes",
+      Sort::Reqs => "reqs",
+      Sort::Err => "err",
+      Sort::C4xx => "4xx",
+      Sort::C5xx => "5xx",
+      Sort::P95 => "p95",
+      Sort::Cpu | Sort::Mem | Sort::Net => {
+        return Err(
+          ApiError::invalid(
+            "--routes 的 --by 仅支持 bytes、reqs、err、4xx、5xx、p95",
+          )
+          .into(),
+        );
+      }
+    };
+    let mut query = vec![
+      format!("range={}", seg(args.range.as_deref().unwrap_or("1h"))),
+      format!("by={by}"),
+    ];
+    if let Some(s) = args.server.as_deref() {
+      query.push(format!("server={}", seg(s)));
+    }
+    if let Some(svc) = args.service.as_deref() {
+      query.push(format!("service={}", seg(svc)));
+    }
+    let view: RouteTopView = c
+      .get(&format!("/api/metrics/routes?{}", query.join("&")))
+      .await?;
+    out(json, &view, |v| {
+      if v.rows.is_empty() {
+        println!("窗口 {} 内暂无域名流量数据", v.range);
+        return;
+      }
+      println!(
+        "域名\t目标\t请求\t2xx\t4xx\t5xx\t429\t入流量\t出流量\tp95"
+      );
+      for r in &v.rows {
+        let p95 = r
+          .p95_ms
+          .map(|ms| format!("{ms:.0}ms"))
+          .unwrap_or_else(|| "-".into());
+        println!(
+          "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{p95}",
+          r.host,
+          r.target,
+          r.reqs,
+          r.c2xx,
+          r.c4xx,
+          r.c5xx,
+          r.c429,
+          size(r.bytes_in),
+          size(r.bytes_out),
+        );
+      }
+    });
+  } else if args.suggest_limits {
     let days = args.days.unwrap_or(14);
     let rows: Vec<LimitSuggestion> = c
       .get(&format!(
@@ -180,9 +254,18 @@ pub async fn run(
       }
     });
   } else {
+    let sort = args.by.unwrap_or(Sort::Cpu);
+    if !matches!(sort, Sort::Cpu | Sort::Mem | Sort::Net) {
+      return Err(
+        ApiError::invalid(
+          "资源排行 --by 仅支持 cpu、mem、net；按域名排行请加 --routes",
+        )
+        .into(),
+      );
+    }
     let mut rows: Vec<UsageRow> =
       c.get(&format!("/api/metrics/top?{filter}")).await?;
-    match args.by.unwrap_or(Sort::Cpu) {
+    match sort {
       Sort::Cpu => rows.sort_by(|a, b| {
         b.cpu
           .partial_cmp(&a.cpu)
@@ -197,6 +280,7 @@ pub async fn run(
             .map(|(rx, tx)| rx.saturating_add(tx)),
         )
       }),
+      _ => unreachable!(),
     }
     out(json, &rows, |rows| {
       println!(

@@ -148,6 +148,42 @@ pub struct ImagesView {
   pub errors: BTreeMap<String, String>,
 }
 
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RouteTrafficRow {
+  pub host: String,
+  pub target: String,
+  pub target_kind: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub servers: Vec<String>,
+  pub reqs: u64,
+  pub c2xx: u64,
+  pub c4xx: u64,
+  pub c5xx: u64,
+  pub c429: u64,
+  pub c401_403: u64,
+  pub bytes_in: u64,
+  pub bytes_out: u64,
+  pub bytes_total: u64,
+  pub err_pct: f64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub p50_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub p95_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub qps: Option<f64>,
+}
+
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct RouteTopView {
+  pub range: String,
+  pub by: String,
+  pub rows: Vec<RouteTrafficRow>,
+}
+
 pub fn percent(used: u64, total: u64) -> Option<f64> {
   (total > 0).then(|| used as f64 / total as f64 * 100.0)
 }

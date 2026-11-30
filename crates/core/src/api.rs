@@ -381,6 +381,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/metrics", get(crate::metrics::query))
     .route("/api/metrics/usage", get(crate::metrics::usage))
     .route("/api/metrics/top", get(crate::resource_top::usage))
+    .route("/api/metrics/routes", get(crate::resource_top::routes))
     .route(
       "/api/metrics/limits-suggest",
       get(crate::resource_top::suggest_limits),
@@ -389,6 +390,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/capacity", get(crate::capacity::show))
     .route("/api/report", get(crate::report::show))
     .route("/api/schedule", get(crate::schedule::show))
+    .route("/api/uptime", get(crate::uptime::show))
     .route(
       "/api/core-backup/recovery-key",
       post(crate::core_backup::recovery_key),

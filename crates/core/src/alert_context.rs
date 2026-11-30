@@ -430,7 +430,12 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
         "/alerts".into()
       }
     }
-    "domain_down" | "cert_expiring" => {
+    "domain_down"
+    | "cert_expiring"
+    | "route_5xx"
+    | "route_429_surge"
+    | "route_401_403_surge"
+    | "route_slow_degradation" => {
       format!("/domains?open={name}")
     }
     "link_cert_expiring" | "link_ca_expiring" => {
