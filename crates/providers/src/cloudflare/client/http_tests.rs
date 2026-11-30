@@ -664,12 +664,11 @@ async fn origin_cert_uses_user_service_key_and_bearer_fallback() {
 #[tokio::test]
 async fn origin_cert_redacts_ca_key_and_rejects_invalid_validity() {
   let fixture = Fixture::start(|_| Response {
-    status: 403,
     body: json!({
       "success": false,
       "errors": [{"code": 10000, "message": "denied for v1.0-super-secret-key"}]
     }),
-    delay: Duration::ZERO,
+    ..Response::error(403)
   })
   .await;
   let client = fixture.client(Duration::from_secs(2));
