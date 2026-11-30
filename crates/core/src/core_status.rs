@@ -36,6 +36,14 @@ fn started_at() -> DateTime<Utc> {
   *STARTED_AT.get_or_init(Utc::now)
 }
 
+pub(crate) fn uptime_seconds() -> f64 {
+  Utc::now()
+    .signed_duration_since(started_at())
+    .num_milliseconds()
+    .max(0) as f64
+    / 1000.0
+}
+
 /// 记录某条后台循环一次执行的结果（纯内存，不写库）。
 pub(crate) fn record_loop(
   name: &str,

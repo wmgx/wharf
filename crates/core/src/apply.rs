@@ -143,9 +143,61 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
     .await;
     persist(state, &stored.run, stored.scope_services.as_deref())
       .await?;
+    emit_deploy_event(
+      state,
+      &stored.run,
+      stored.scope_services.unwrap_or_default(),
+    )
+    .await;
     tracing::warn!("执行记录 {id} 因控制面重启而中断");
   }
   Ok(())
+}
+
+async fn emit_deploy_event(
+  state: &AppState,
+  run: &Run,
+  services: Vec<String>,
+) {
+  let (kind, severity, label) = match run.status {
+    RunStatus::Succeeded => ("deploy.succeeded", "info", "完成"),
+    RunStatus::Failed => ("deploy.failed", "error", "失败"),
+    RunStatus::Cancelled => ("deploy.cancelled", "warn", "已取消"),
+    RunStatus::Running => return,
+  };
+  let subject = if services.len() == 1 {
+    services[0].clone()
+  } else {
+    run.run_id.clone()
+  };
+  let summary = run
+    .steps
+    .iter()
+    .find_map(|s| s.error.as_ref().map(|e| e.message.clone()))
+    .unwrap_or_else(|| format!("共 {} 个步骤", run.steps.len()));
+  let title = if services.is_empty() {
+    format!("变更 {} {label}", run.run_id)
+  } else {
+    format!("部署 {} {label}", services.join("、"))
+  };
+  crate::events::emit(
+    state,
+    crate::events::EmitEvent {
+      kind: kind.into(),
+      subject,
+      severity,
+      title,
+      summary,
+      data: serde_json::json!({
+        "run_id": run.run_id,
+        "plan_id": run.plan_id,
+        "actor": run.actor,
+        "services": services,
+        "steps": run.steps.len(),
+      }),
+    },
+  )
+  .await;
 }
 
 #[derive(serde::Deserialize)]
@@ -906,6 +958,23 @@ pub(crate) async fn start_with_actor(
       cancel,
       guard,
     ));
+  } else {
+    let services: Vec<String> = stored
+      .writes
+      .iter()
+      .filter_map(|w| match w {
+        db::Write::Upsert { kind, name, .. }
+        | db::Write::Delete { kind, name }
+          if kind == crate::world::KIND_SERVICE =>
+        {
+          Some(name.clone())
+        }
+        _ => None,
+      })
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .collect();
+    emit_deploy_event(&state, &run, services).await;
   }
   if !stored.writes.is_empty() {
     crate::security_receipt::committed_config(
@@ -1758,6 +1827,14 @@ async fn execute(
   if let Err(e) = persist(&state, &final_run, scope_services).await {
     tracing::error!("保存执行记录 {run_id} 失败：{e}");
   }
+  let event_services: Vec<String> = steps
+    .iter()
+    .flat_map(|s| run_scope::step_services(&s.step))
+    .chain(scope_services.into_iter().flatten().cloned())
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+  emit_deploy_event(&state, &final_run, event_services).await;
   lock(&state.runs.active).remove(&run_id);
   tracing::info!("[{run_id}] 结束：{:?}", final_run.status);
   crate::dns_check::after_apply(

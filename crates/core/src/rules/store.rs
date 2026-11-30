@@ -250,7 +250,7 @@ pub(super) async fn set_firing(
   fire: Option<FiringEntry>,
   now: i64,
 ) {
-  let update = with(|m| match &fire {
+  let transition = with(|m| match &fire {
     Some(v) => {
       if let Some(old) = m.firing.get_mut(&key) {
         if old.title == v.title && old.body == v.body {
@@ -258,18 +258,60 @@ pub(super) async fn set_firing(
         }
         old.title.clone_from(&v.title);
         old.body.clone_from(&v.body);
-        Some(true)
+        Some((true, None))
       } else {
         m.firing.insert(key.clone(), v.clone());
-        Some(false)
+        Some((false, None))
       }
     }
     None => {
       m.unsuppress_grace.remove(&key);
-      m.firing.remove(&key).map(|_| false)
+      m.firing.remove(&key).map(|old| (false, Some(old.title)))
     }
   });
-  let Some(update) = update else { return };
+  let Some((update, prev_title)) = transition else {
+    return;
+  };
+  let event_emit = if update {
+    None
+  } else {
+    let expiry = crate::events::is_expiry_rule(&key.0);
+    Some(match &fire {
+      Some(f) => crate::events::EmitEvent {
+        kind: if expiry {
+          "expiry.firing"
+        } else {
+          "alert.firing"
+        }
+        .into(),
+        subject: key.1.clone(),
+        severity: if f.suppressed { "warn" } else { "error" },
+        title: f.title.clone(),
+        summary: f.body.clone(),
+        data: serde_json::json!({
+          "rule": key.0,
+          "suppressed": f.suppressed,
+        }),
+      },
+      None => crate::events::EmitEvent {
+        kind: if expiry {
+          "expiry.resolved"
+        } else {
+          "alert.resolved"
+        }
+        .into(),
+        subject: key.1.clone(),
+        severity: "info",
+        title: format!(
+          "已恢复：{}",
+          prev_title
+            .unwrap_or_else(|| super::rule_display_name(&key.0))
+        ),
+        summary: String::new(),
+        data: serde_json::json!({ "rule": key.0 }),
+      },
+    })
+  };
   let result = state
     .db
     .call(move |c| {
@@ -332,6 +374,8 @@ pub(super) async fn set_firing(
     .await;
   if let Err(e) = result {
     tracing::warn!("记录正在触发的告警失败：{}", e.message);
+  } else if let Some(ev) = event_emit {
+    crate::events::emit(state, ev).await;
   }
 }
 

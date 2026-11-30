@@ -913,6 +913,8 @@ async fn dispatch_command(
       dry_run,
       title,
       body,
+      subscription,
+      event_kind,
     }) => {
       let res: WebhookTestResult = c
         .post(
@@ -921,6 +923,8 @@ async fn dispatch_command(
             dry_run,
             title,
             body,
+            subscription,
+            event_kind,
           },
         )
         .await?;
@@ -1025,11 +1029,30 @@ async fn dispatch_command(
       }
       Ok(())
     }
+    Command::Events(args) => crate::events::run(c, args, j).await,
     Command::Metrics {
       subject,
       names,
       range,
+      prometheus,
     } => {
+      if prometheus {
+        let text = c.get_text("/api/metrics/prometheus").await?;
+        if j {
+          print::json(&json!({
+            "content_type": "text/plain; version=0.0.4; charset=utf-8",
+            "metrics": text,
+          }));
+        } else {
+          print!("{text}");
+        }
+        return Ok(());
+      }
+      let subject = subject.ok_or_else(|| {
+        ApiError::invalid(
+          "需要提供服务器名或服务名，或加 --prometheus",
+        )
+      })?;
       let mut path = format!(
         "/api/metrics?subject={}&range={range}",
         seg(&subject)

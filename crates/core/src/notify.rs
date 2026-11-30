@@ -39,10 +39,11 @@ pub const DINGTALK_WEBHOOK: &str = "NOTIFY_DINGTALK_WEBHOOK";
 pub const DINGTALK_SECRET: &str = "NOTIFY_DINGTALK_SECRET";
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 const IMMEDIATE_DELAYS: &[u64] = &[1, 3];
-const RETRY_DELAYS_MS: [i64; 4] = [30_000, 120_000, 300_000, 900_000];
-const RETRY_TTL_MS: i64 = 3_600_000;
+pub(crate) const RETRY_DELAYS_MS: [i64; 4] =
+  [30_000, 120_000, 300_000, 900_000];
+pub(crate) const RETRY_TTL_MS: i64 = 3_600_000;
 const MAX_RETRY_QUEUE: i64 = 100;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: usize = 512;
@@ -133,7 +134,7 @@ impl SendErr {
     }
   }
 
-  fn retryable(&self) -> bool {
+  pub(crate) fn retryable(&self) -> bool {
     matches!(self, Self::Retryable(_))
   }
 }
@@ -149,7 +150,7 @@ pub(crate) struct DeliveryReport {
   pub failed: Vec<ChannelFailure>,
 }
 
-fn request_error(e: reqwest::Error) -> SendErr {
+pub(crate) fn request_error(e: reqwest::Error) -> SendErr {
   let permanent = e.is_builder() || e.is_decode();
   let error = ApiError::new(
     ErrorCode::Provider,
@@ -341,7 +342,9 @@ pub async fn list_channels(
   Ok(Json(channel_views(&secrets)))
 }
 
-fn validate_channel_url(raw: &str) -> Result<reqwest::Url, SendErr> {
+pub(crate) fn validate_channel_url(
+  raw: &str,
+) -> Result<reqwest::Url, SendErr> {
   if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
     return Err(SendErr::Permanent(
       ApiError::invalid("通知地址包含非法控制字符")
@@ -366,7 +369,7 @@ fn validate_channel_url(raw: &str) -> Result<reqwest::Url, SendErr> {
   Ok(url)
 }
 
-fn target_host(url: &reqwest::Url) -> String {
+pub(crate) fn target_host(url: &reqwest::Url) -> String {
   let host = url.host_str().unwrap_or("");
   match url.port() {
     Some(port) => format!("{}://{host}:{port}", url.scheme()),
@@ -898,6 +901,16 @@ pub async fn test_webhook(
 ) -> ApiResult<WebhookTestResult> {
   auth.require(Perm::Admin)?;
   let req = body.map(|Json(v)| v).unwrap_or_default();
+  if let Some(sub) = req
+    .subscription
+    .as_deref()
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
+  {
+    return Ok(Json(
+      crate::events::test_subscription(&s, sub, &req).await?,
+    ));
+  }
   if !req.dry_run && s.is_safe_mode() {
     return Err(
       ApiError::new(
@@ -1110,9 +1123,10 @@ fn build_webhook_request(
   (payload, raw, headers)
 }
 
-type WebhookRawErr = (Option<u16>, Option<String>, SendErr);
+pub(crate) type WebhookRawErr =
+  (Option<u16>, Option<String>, SendErr);
 
-async fn send_webhook_raw(
+pub(crate) async fn send_webhook_raw(
   http: &Http,
   url: &str,
   raw_body: &[u8],
@@ -1815,6 +1829,7 @@ async fn test_webhook_supports_dry_run_and_live_delivery() {
       dry_run: true,
       title: Some("联调".into()),
       body: Some("预览正文".into()),
+      ..Default::default()
     })),
   )
   .await
@@ -1833,6 +1848,7 @@ async fn test_webhook_supports_dry_run_and_live_delivery() {
       dry_run: false,
       title: Some("联调".into()),
       body: Some("实发正文".into()),
+      ..Default::default()
     })),
   )
   .await

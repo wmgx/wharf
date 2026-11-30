@@ -187,6 +187,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("notify_channel", schema_for!(view::NotifyChannelView)),
     ("notify_test", schema_for!(view::NotifyTestResult)),
     ("webhook_test", schema_for!(view::WebhookTestResult)),
+    ("events", schema_for!(view::EventListResponse)),
+    ("event_webhook", schema_for!(view::EventWebhookView)),
     ("task", schema_for!(view::TaskView)),
     ("task_run", schema_for!(view::TaskRunView)),
     ("apply_response", schema_for!(plan::ApplyResponse)),
@@ -441,6 +443,7 @@ fn command_output_schema(
         | "wharf secret list"
         | "wharf secret unused"
         | "wharf inspect audit"
+        | "wharf inspect events webhook list"
         | "wharf inspect top"
         | "wharf kb incident list"
         | "wharf kb decision list"

@@ -135,7 +135,7 @@ pub fn check_service_scope(
         "status" | "brief" | "services" | "routes" | "shares"
         | "data" | "alerts" | "doctor" | "report" | "schedule"
         | "uptime" | "export" | "plans" | "runs" | "secrets"
-        | "tasks" | "refs" | "tree" | "search" | "lint",
+        | "tasks" | "refs" | "tree" | "search" | "lint" | "events",
       ]
       | ["", "api", "alerts", "history"]
       | ["", "api", "data", "cleanup"]
@@ -713,6 +713,23 @@ mod tests {
       assert!(
         !check_service_scope(&scope, &Method::POST, path),
         "{path}"
+      );
+    }
+  }
+
+  #[test]
+  fn scoped_token_events_and_prometheus_boundary() {
+    let scope = BTreeSet::from(["blog".into()]);
+    assert!(check_service_scope(&scope, &Method::GET, "/api/events"));
+    for (method, path) in [
+      (Method::GET, "/api/events/webhooks"),
+      (Method::POST, "/api/events/webhooks"),
+      (Method::DELETE, "/api/events/webhooks/ops"),
+      (Method::GET, "/api/metrics/prometheus"),
+    ] {
+      assert!(
+        !check_service_scope(&scope, &method, path),
+        "{method} {path}"
       );
     }
   }

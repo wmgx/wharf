@@ -774,6 +774,38 @@ impl Client {
       .await
   }
 
+  pub async fn get_text(&self, path: &str) -> CliResult<String> {
+    let req = self.http.get(format!("{}{path}", self.endpoint));
+    let req = match &self.token {
+      Some(token) => req.bearer_auth(token),
+      None => req,
+    };
+    let resp = req.send().await.map_err(|e| self.conn_error(e))?;
+    self.check_build(resp.headers());
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|e| {
+      ApiError::internal(format!("读取响应失败：{e}"))
+    })?;
+    if !status.is_success() {
+      let err = serde_json::from_slice::<ApiError>(&bytes)
+        .unwrap_or_else(|_| {
+          ApiError::internal(format!(
+            "控制面返回 HTTP {}：{}",
+            status.as_u16(),
+            String::from_utf8_lossy(&bytes)
+              .chars()
+              .take(300)
+              .collect::<String>()
+          ))
+        });
+      return Err(err.into());
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|e| {
+      ApiError::internal(format!("响应不是合法 UTF-8 文本：{e}"))
+        .into()
+    })
+  }
+
   pub async fn get_timeout<T: DeserializeOwned>(
     &self,
     path: &str,

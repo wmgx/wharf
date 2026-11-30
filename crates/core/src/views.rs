@@ -192,6 +192,15 @@ pub async fn cached_live(state: &AppState, world: &World) -> LiveMap {
   }
 }
 
+/// 仅读内存里的服务器现状缓存，绝不触发 agent RPC（用于 Prometheus 等只读抓取端点）。
+pub(crate) fn peek_live() -> LiveMap {
+  LIVE_CACHE
+    .lock()
+    .ok()
+    .and_then(|c| c.as_ref().map(|(_, live)| live.clone()))
+    .unwrap_or_default()
+}
+
 /// `stopped`：配置要求停止，这时容器停着才算和配置一致。
 pub(crate) fn live_of(
   live: &LiveMap,
