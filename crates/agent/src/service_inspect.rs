@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use wharf_api_types::{
   ApiError,
   agent::{
-    ContainerEnvLive, ContainerInspectCard, HealthLogEntry,
+    ContainerEnvLive, ContainerInspectCard, InspectHealthLog,
     InspectMount, InspectNetwork, LiveEnvEntry, ServiceEnvLiveResult,
     ServiceInspectResult,
   },
@@ -256,7 +256,7 @@ pub(crate) fn parse_inspect_json(
         let start = logs.len().saturating_sub(3);
         logs[start..]
           .iter()
-          .map(|entry| HealthLogEntry {
+          .map(|entry| InspectHealthLog {
             start: clean_ts(s_val(entry, "Start")),
             exit_code: entry
               .get("ExitCode")

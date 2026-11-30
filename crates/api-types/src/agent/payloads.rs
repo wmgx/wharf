@@ -206,7 +206,7 @@ pub struct InspectMount {
 #[derive(
   Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
-pub struct HealthLogEntry {
+pub struct InspectHealthLog {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub start: Option<String>,
   pub exit_code: i32,
@@ -237,7 +237,7 @@ pub struct ContainerInspectCard {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub health: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
-  pub health_log: Vec<HealthLogEntry>,
+  pub health_log: Vec<InspectHealthLog>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub restart_policy: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
