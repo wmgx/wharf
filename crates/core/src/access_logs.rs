@@ -21,7 +21,6 @@ use crate::{
   log_search::{anchor_time, parse_rfc3339_utc},
   snapshot,
   state::AppState,
-  world::World,
 };
 
 #[derive(Deserialize)]
@@ -32,6 +31,8 @@ pub struct AccessLogsQuery {
   method: Option<String>,
   since: Option<String>,
   tail: Option<u32>,
+  #[serde(default)]
+  sanitize: bool,
 }
 
 fn status_code(code: &str) -> Option<u16> {
@@ -79,7 +80,7 @@ pub async fn gateway(
 ) -> ApiResult<AccessLogsResult> {
   auth.require(Perm::Read)?;
   let snap = snapshot::load(&state.db).await?;
-  Ok(Json(fetch(&state, &snap.world, &name, query).await?))
+  Ok(Json(fetch(&state, &snap, &name, query).await?))
 }
 
 pub async fn route(
@@ -89,6 +90,7 @@ pub async fn route(
   Query(mut query): Query<AccessLogsQuery>,
 ) -> ApiResult<AccessLogsResult> {
   auth.require(Perm::Read)?;
+  let sanitize = query.sanitize;
   let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
   let snap = snapshot::load(&state.db).await?;
   let route = snap.world.routes.get(&host).ok_or_else(|| {
@@ -100,24 +102,35 @@ pub async fn route(
       ApiError::invalid(format!("域名 {host} 没有入口"))
     })?;
   query.host = Some(host);
-  let mut result = fetch(&state, &snap.world, name, query).await?;
+  let mut result = fetch(&state, &snap, name, query).await?;
   if let Some(backup) = &route.spec.backup_gateway {
-    result.warnings.push(if name == backup {
+    let note = if name == backup {
       format!("本次查询活跃的备用网关 {name}")
     } else {
-      format!("本次只查询主网关 {name}。备用网关可用 wharf gateway logs {backup} --access 单独查询")
-    });
+      format!(
+        "本次只查询主网关 {name}。备用网关可用 wharf gateway logs {backup} --access 单独查询"
+      )
+    };
+    let note = if sanitize {
+      let ctx =
+        crate::log_redact::SanitizeContext::from_snapshot(&snap);
+      crate::log_redact::sanitize_text(&note, &ctx)
+    } else {
+      note
+    };
+    result.warnings.push(note);
   }
   Ok(Json(result))
 }
 
 async fn fetch(
   state: &AppState,
-  world: &World,
+  snap: &snapshot::Snapshot,
   name: &str,
   query: AccessLogsQuery,
 ) -> Result<AccessLogsResult, ApiError> {
-  let gateway = world
+  let gateway = snap
+    .world
     .gateways
     .get(name)
     .ok_or_else(|| gateway_not_found(name))?;
@@ -167,12 +180,29 @@ async fn fetch(
       "网关还没开访问日志或还没有请求；刚升级的话先 wharf plan && wharf apply 让网关热重载".into(),
     );
   }
-  for entry in &mut result.entries {
-    entry.path = crate::log_redact::redact_text(&entry.path);
-    entry.query = crate::log_redact::redact_text(&entry.query);
-  }
-  for warning in &mut result.warnings {
-    *warning = crate::log_redact::redact_text(warning);
+  if query.sanitize {
+    let ctx = crate::log_redact::SanitizeContext::from_snapshot(snap);
+    for entry in &mut result.entries {
+      entry.host =
+        crate::log_redact::sanitize_text(&entry.host, &ctx);
+      entry.client_ip =
+        crate::log_redact::sanitize_text(&entry.client_ip, &ctx);
+      entry.path =
+        crate::log_redact::sanitize_text(&entry.path, &ctx);
+      entry.query =
+        crate::log_redact::sanitize_text(&entry.query, &ctx);
+    }
+    for warning in &mut result.warnings {
+      *warning = crate::log_redact::sanitize_text(warning, &ctx);
+    }
+  } else {
+    for entry in &mut result.entries {
+      entry.path = crate::log_redact::redact_text(&entry.path);
+      entry.query = crate::log_redact::redact_text(&entry.query);
+    }
+    for warning in &mut result.warnings {
+      *warning = crate::log_redact::redact_text(warning);
+    }
   }
   Ok(result)
 }

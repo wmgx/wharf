@@ -9,9 +9,13 @@
 //! 配置存在数据目录的 `egress.json`，agent 重启后自动恢复。
 
 use std::{
+  collections::{BTreeMap, VecDeque},
   net::{IpAddr, SocketAddr},
   path::{Path, PathBuf},
-  sync::{Arc, Mutex},
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
   time::Duration,
 };
 
@@ -25,7 +29,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
-  agent::{EgressConfig, EgressRoute},
+  agent::{
+    EgressConfig, EgressHostSummary, EgressLogEntry, EgressLogResult,
+    EgressRoute,
+  },
   egress::{LOCAL_PORT, SERVE_PORT, via_exit},
 };
 
@@ -44,6 +51,199 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_CONNS: usize = 128;
+const LOG_CAP: usize = 200;
+const HOST_CAP: usize = 500;
+
+#[derive(Default)]
+struct EgressLogStore {
+  entries: VecDeque<EgressLogEntry>,
+  hosts: BTreeMap<String, EgressHostSummary>,
+  total_recorded: u64,
+}
+
+impl EgressLogStore {
+  fn record(&mut self, entry: EgressLogEntry) {
+    self.total_recorded = self.total_recorded.saturating_add(1);
+    let host = target_host(&entry.target);
+    if !host.is_empty() {
+      if !self.hosts.contains_key(&host)
+        && self.hosts.len() >= HOST_CAP
+        && let Some(oldest) = self
+          .hosts
+          .iter()
+          .min_by_key(|(_, v)| v.last_at_ms)
+          .map(|(k, _)| k.clone())
+      {
+        self.hosts.remove(&oldest);
+      }
+      let summary =
+        self.hosts.entry(host.clone()).or_insert_with(|| {
+          EgressHostSummary {
+            host,
+            ..Default::default()
+          }
+        });
+      summary.requests = summary.requests.saturating_add(1);
+      if !entry.ok {
+        summary.failed = summary.failed.saturating_add(1);
+      }
+      match entry.path.as_str() {
+        "direct" => summary.direct = summary.direct.saturating_add(1),
+        "exit" => {
+          summary.via_exit = summary.via_exit.saturating_add(1);
+        }
+        "fallback" => {
+          summary.fallback = summary.fallback.saturating_add(1);
+        }
+        "blocked" => {
+          summary.blocked = summary.blocked.saturating_add(1);
+        }
+        _ => {}
+      }
+      summary.bytes_tx =
+        summary.bytes_tx.saturating_add(entry.bytes_tx);
+      summary.bytes_rx =
+        summary.bytes_rx.saturating_add(entry.bytes_rx);
+      summary.last_at_ms = summary.last_at_ms.max(entry.at_ms);
+    }
+    self.entries.push_back(entry);
+    while self.entries.len() > LOG_CAP {
+      self.entries.pop_front();
+    }
+  }
+
+  fn query(
+    &self,
+    limit: u32,
+    filter: Option<&str>,
+    top: bool,
+  ) -> EgressLogResult {
+    let limit = if limit == 0 {
+      50
+    } else {
+      (limit as usize).min(LOG_CAP)
+    };
+    let filter_norm = filter
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_ascii_lowercase);
+    if top {
+      let mut top_hosts: Vec<EgressHostSummary> = self
+        .hosts
+        .values()
+        .filter(|h| match filter_norm.as_deref() {
+          Some("failed") => h.failed > 0,
+          Some("direct") => h.direct > 0,
+          Some("via" | "exit") => h.via_exit > 0 || h.fallback > 0,
+          Some("blocked") => h.blocked > 0,
+          _ => true,
+        })
+        .cloned()
+        .collect();
+      top_hosts.sort_by(|a, b| {
+        b.requests
+          .cmp(&a.requests)
+          .then_with(|| {
+            b.bytes_tx
+              .saturating_add(b.bytes_rx)
+              .cmp(&a.bytes_tx.saturating_add(a.bytes_rx))
+          })
+          .then_with(|| a.host.cmp(&b.host))
+      });
+      top_hosts.truncate(limit);
+      return EgressLogResult {
+        server: String::new(),
+        capacity: LOG_CAP as u32,
+        total_recorded: self.total_recorded,
+        entries: Vec::new(),
+        top_hosts,
+      };
+    }
+    let entries = self
+      .entries
+      .iter()
+      .rev()
+      .filter(|e| match filter_norm.as_deref() {
+        Some("failed") => !e.ok,
+        Some("direct") => e.path == "direct",
+        Some("via" | "exit") => {
+          matches!(e.path.as_str(), "exit" | "fallback")
+        }
+        Some("blocked") => e.path == "blocked",
+        _ => true,
+      })
+      .take(limit)
+      .cloned()
+      .collect();
+    EgressLogResult {
+      server: String::new(),
+      capacity: LOG_CAP as u32,
+      total_recorded: self.total_recorded,
+      entries,
+      top_hosts: Vec::new(),
+    }
+  }
+}
+
+fn target_host(target: &str) -> String {
+  let trimmed = target.trim();
+  if let Some(rest) = trimmed.strip_prefix('[')
+    && let Some((host, _)) = rest.split_once(']')
+  {
+    return host.to_ascii_lowercase();
+  }
+  match trimmed.rsplit_once(':') {
+    Some((host, port))
+      if !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit()) =>
+    {
+      host.to_ascii_lowercase()
+    }
+    _ => trimmed.to_ascii_lowercase(),
+  }
+}
+
+fn parse_status_code(status: &str) -> Option<u16> {
+  status.split_whitespace().next()?.parse::<u16>().ok()
+}
+
+static LOG_STORE: Mutex<Option<EgressLogStore>> = Mutex::new(None);
+
+fn record_egress(entry: EgressLogEntry) {
+  if let Ok(mut guard) = LOG_STORE.lock() {
+    guard
+      .get_or_insert_with(EgressLogStore::default)
+      .record(entry);
+  }
+}
+
+pub fn query_log(
+  limit: u32,
+  filter: Option<&str>,
+  top: bool,
+) -> EgressLogResult {
+  LOG_STORE
+    .lock()
+    .map(|guard| {
+      guard.as_ref().map_or_else(
+        || EgressLogResult {
+          server: String::new(),
+          capacity: LOG_CAP as u32,
+          total_recorded: 0,
+          entries: Vec::new(),
+          top_hosts: Vec::new(),
+        },
+        |store| store.query(limit, filter, top),
+      )
+    })
+    .unwrap_or_else(|_| EgressLogResult {
+      server: String::new(),
+      capacity: LOG_CAP as u32,
+      total_recorded: 0,
+      entries: Vec::new(),
+      top_hosts: Vec::new(),
+    })
+}
 
 #[derive(Clone, Copy)]
 enum Policy {
@@ -253,6 +453,11 @@ async fn handle(
   core: Option<&Target>,
   policy: Policy,
 ) -> std::io::Result<()> {
+  let started = Instant::now();
+  let mode_name = match mode {
+    Mode::Serve { .. } => "serve",
+    Mode::Route(_) => "route",
+  };
   let head =
     tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client))
       .await
@@ -260,30 +465,80 @@ async fn handle(
   let Some(req) = parse(&head.text) else {
     return reply(&mut client, "400 Bad Request").await;
   };
+  let target = req.target.authority();
+  let make_entry = |path: &str,
+                    ok: bool,
+                    status: Option<u16>,
+                    error: Option<String>,
+                    bytes_tx: u64,
+                    bytes_rx: u64| {
+    EgressLogEntry {
+      at_ms: chrono::Utc::now().timestamp_millis(),
+      target: target.clone(),
+      mode: mode_name.to_string(),
+      path: path.to_string(),
+      ok,
+      status,
+      error,
+      duration_ms: started.elapsed().as_millis() as u64,
+      bytes_tx,
+      bytes_rx,
+    }
+  };
   if let Mode::Serve { expected } = mode
     && !same(req.auth.unwrap_or_default(), expected)
   {
+    record_egress(make_entry(
+      "auth_failed",
+      false,
+      Some(407),
+      Some("代理认证失败".into()),
+      0,
+      0,
+    ));
     return client.write_all(
       b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"wharf\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     ).await;
   }
   if req.target.blocked(core, policy) {
+    record_egress(make_entry(
+      "blocked",
+      false,
+      Some(403),
+      Some("目标地址被禁止".into()),
+      0,
+      0,
+    ));
     return reply(&mut client, "403 Forbidden").await;
   }
+  let mut route_path = "direct";
   let tunneled = match mode {
     Mode::Route(r)
       if via_exit(&req.target.host, r.all, &r.domains) =>
     {
-      match through_exit(r, &req.target.authority()).await {
-        Ok(Ok(t)) => Some(t),
+      match through_exit(r, &target).await {
+        Ok(Ok(t)) => {
+          route_path = "exit";
+          Some(t)
+        }
         // 出口连上了但它连不上目标：照实告诉客户端。
-        Ok(Err(status)) => return reply(&mut client, &status).await,
+        Ok(Err(status)) => {
+          record_egress(make_entry(
+            "exit",
+            false,
+            parse_status_code(&status),
+            Some(status.clone()),
+            0,
+            0,
+          ));
+          return reply(&mut client, &status).await;
+        }
         Err(e) => {
           tracing::debug!(
-            "出口 {} 连不上（{e}），{} 改用直连",
-            r.exit,
-            req.target.authority()
+            "出口 {} 连不上（{e}），{target} 改用直连",
+            r.exit
           );
+          route_path = "fallback";
           None
         }
       }
@@ -295,7 +550,17 @@ async fn handle(
     None => {
       let addrs = match req.target.resolve(core, policy).await {
         Ok(addrs) => addrs,
-        Err(status) => return reply(&mut client, status).await,
+        Err(status) => {
+          record_egress(make_entry(
+            route_path,
+            false,
+            parse_status_code(status),
+            Some(status.into()),
+            0,
+            0,
+          ));
+          return reply(&mut client, status).await;
+        }
       };
       match tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -304,7 +569,17 @@ async fn handle(
       .await
       {
         Ok(Ok(s)) => (s, Vec::new()),
-        _ => return reply(&mut client, "502 Bad Gateway").await,
+        _ => {
+          record_egress(make_entry(
+            route_path,
+            false,
+            Some(502),
+            Some("连接目标失败".into()),
+            0,
+            0,
+          ));
+          return reply(&mut client, "502 Bad Gateway").await;
+        }
       }
     }
   };
@@ -321,16 +596,30 @@ async fn handle(
       (request, early)
     }
   };
-  forward(
+  let tx = AtomicU64::new(0);
+  let rx = AtomicU64::new(0);
+  let res = forward_counted(
     &mut client,
     &mut upstream,
     &to_upstream,
     &to_client,
     IDLE_TIMEOUT,
+    Some(&tx),
+    Some(&rx),
   )
-  .await
+  .await;
+  record_egress(make_entry(
+    route_path,
+    res.is_ok(),
+    res.is_ok().then_some(200),
+    res.as_ref().err().map(|e| e.to_string()),
+    tx.load(Ordering::Relaxed),
+    rx.load(Ordering::Relaxed),
+  ));
+  res
 }
 
+#[cfg(test)]
 async fn forward(
   client: impl AsyncRead + AsyncWrite + Unpin,
   upstream: impl AsyncRead + AsyncWrite + Unpin,
@@ -338,13 +627,44 @@ async fn forward(
   to_client: &[u8],
   idle_timeout: Duration,
 ) -> std::io::Result<()> {
+  forward_counted(
+    client,
+    upstream,
+    to_upstream,
+    to_client,
+    idle_timeout,
+    None,
+    None,
+  )
+  .await
+}
+
+async fn forward_counted(
+  client: impl AsyncRead + AsyncWrite + Unpin,
+  upstream: impl AsyncRead + AsyncWrite + Unpin,
+  to_upstream: &[u8],
+  to_client: &[u8],
+  idle_timeout: Duration,
+  tx: Option<&AtomicU64>,
+  rx: Option<&AtomicU64>,
+) -> std::io::Result<()> {
   let (client_read, client_write) = tokio::io::split(client);
   let (upstream_read, upstream_write) = tokio::io::split(upstream);
   let activity = Mutex::new(Instant::now());
   let transfer = async {
     tokio::try_join!(
-      copy(to_upstream.chain(client_read), upstream_write, &activity),
-      copy(to_client.chain(upstream_read), client_write, &activity),
+      copy(
+        to_upstream.chain(client_read),
+        upstream_write,
+        &activity,
+        tx
+      ),
+      copy(
+        to_client.chain(upstream_read),
+        client_write,
+        &activity,
+        rx
+      ),
     )?;
     Ok(())
   };
@@ -371,6 +691,7 @@ async fn copy(
   mut read: impl AsyncRead + Unpin,
   mut write: impl AsyncWrite + Unpin,
   activity: &Mutex<Instant>,
+  counter: Option<&AtomicU64>,
 ) -> std::io::Result<()> {
   let mut buf = [0; 8192];
   loop {
@@ -385,6 +706,9 @@ async fn copy(
       let n = write.write(remaining).await?;
       if n == 0 {
         return Err(std::io::ErrorKind::WriteZero.into());
+      }
+      if let Some(c) = counter {
+        c.fetch_add(n as u64, Ordering::Relaxed);
       }
       remaining = &remaining[n..];
       *activity.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -909,5 +1233,69 @@ mod tests {
     );
     assert!(local_peer("172.17.0.2:1".parse().unwrap()));
     assert!(!local_peer("100.64.0.2:1".parse().unwrap()));
+  }
+
+  #[test]
+  fn egress_ring_buffer_caps_at_200_and_summarizes_hosts() {
+    let mut store = EgressLogStore::default();
+    for i in 0..240u64 {
+      let (target, path, ok, status) = match i % 4 {
+        0 => ("api.github.com:443", "exit", true, Some(200)),
+        1 => ("registry-1.docker.io:443", "direct", true, Some(200)),
+        2 => ("api.github.com:443", "fallback", true, Some(200)),
+        _ => ("bad.example.com:443", "exit", false, Some(502)),
+      };
+      store.record(EgressLogEntry {
+        at_ms: 1_700_000_000_000 + i as i64,
+        target: target.into(),
+        mode: "route".into(),
+        path: path.into(),
+        ok,
+        status,
+        error: (!ok).then(|| "502 Bad Gateway".into()),
+        duration_ms: 15,
+        bytes_tx: 100,
+        bytes_rx: 300,
+      });
+    }
+    let all = store.query(500, None, false);
+    assert_eq!(all.capacity, 200);
+    assert_eq!(all.total_recorded, 240);
+    assert_eq!(all.entries.len(), 200);
+    assert_eq!(all.entries[0].at_ms, 1_700_000_000_239);
+    assert_eq!(all.entries[199].at_ms, 1_700_000_000_040);
+
+    let failed = store.query(200, Some("failed"), false);
+    assert_eq!(failed.entries.len(), 50);
+    assert!(failed.entries.iter().all(|e| !e.ok));
+
+    let direct = store.query(200, Some("direct"), false);
+    assert_eq!(direct.entries.len(), 50);
+    assert!(direct.entries.iter().all(|e| e.path == "direct"));
+
+    let via = store.query(200, Some("via"), false);
+    assert_eq!(via.entries.len(), 150);
+    assert!(
+      via
+        .entries
+        .iter()
+        .all(|e| matches!(e.path.as_str(), "exit" | "fallback"))
+    );
+
+    let top = store.query(10, None, true);
+    assert!(top.entries.is_empty());
+    assert_eq!(top.top_hosts.len(), 3);
+    assert_eq!(top.top_hosts[0].host, "api.github.com");
+    assert_eq!(top.top_hosts[0].requests, 120);
+    assert_eq!(top.top_hosts[0].via_exit, 60);
+    assert_eq!(top.top_hosts[0].fallback, 60);
+    assert_eq!(top.top_hosts[0].bytes_tx, 12_000);
+    assert_eq!(top.top_hosts[0].bytes_rx, 36_000);
+    let bad = top
+      .top_hosts
+      .iter()
+      .find(|h| h.host == "bad.example.com")
+      .unwrap();
+    assert_eq!(bad.failed, 60);
   }
 }

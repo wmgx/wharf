@@ -160,13 +160,16 @@ pub(crate) fn check_plan(
   Ok(())
 }
 
-fn metadata_only(
+pub(crate) fn metadata_only(
   old: &wharf_api_types::spec::ServiceSpec,
   new: &wharf_api_types::spec::ServiceSpec,
 ) -> bool {
   let mut expected = old.clone();
   expected.crash_guard = new.crash_guard;
   expected.tags.clone_from(&new.tags);
+  expected.display_name.clone_from(&new.display_name);
+  expected.group.clone_from(&new.group);
+  expected.hidden = new.hidden;
   &expected == new
 }
 

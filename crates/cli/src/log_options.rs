@@ -52,6 +52,9 @@ pub struct LogOptions {
   /// 逗号分隔的 JSON 日志选列，例 time,method,path,status。
   #[arg(long, conflicts_with_all = ["errors", "after_context", "before_context", "context"])]
   pub(crate) cols: Option<String>,
+  /// 隐私脱敏输出（打码令牌、Cookie、个人根域名与真实 IP，便于提 issue）。
+  #[arg(long)]
+  pub(crate) sanitize: bool,
 }
 
 impl LogOptions {
@@ -81,6 +84,9 @@ impl LogOptions {
       if let Some(value) = value {
         write!(path, "&{key}={}", seg(value)).unwrap();
       }
+    }
+    if self.sanitize {
+      path.push_str("&sanitize=true");
     }
   }
 }

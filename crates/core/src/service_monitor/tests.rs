@@ -463,3 +463,135 @@ fn port_target_changes_with_server_connection_and_check() {
   assert!(before != target("s1", 2, 8080));
   assert!(before != target("s1", 1, 9090));
 }
+
+#[tokio::test]
+async fn display_metadata_edit_is_config_only_and_keeps_deploy_hash()
+{
+  let state = state();
+  let spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": { "image": "nginx:latest" },
+    "ports": [{ "name": "web", "container": 80, "host": 8080 }],
+    "monitor": { "path": "/health", "headers": { "X-Probe": "1" } }
+  }))
+  .unwrap();
+  let mut world = World::default();
+  world.servers.insert(
+    "s1".into(),
+    crate::world::ServerRow {
+      settings: Default::default(),
+      version: 1,
+    },
+  );
+  world.services.insert(
+    "app".into(),
+    ServiceRow {
+      frozen_defaults: Default::default(),
+      host_groups: Default::default(),
+      instance_id: "svc_display".into(),
+      spec: spec.clone(),
+      host_ports: BTreeMap::from([("web".into(), 8080)]),
+      import: None,
+      pins: BTreeMap::from([(
+        "nginx:latest".into(),
+        format!("sha256:{}", "a".repeat(64)),
+      )]),
+      commit: None,
+      version: 1,
+    },
+  );
+  let writes = world.writes_from(&World::default());
+  state
+    .db
+    .call(move |c| {
+      for write in &writes {
+        crate::db::apply_write(c, write)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let before = crate::snapshot::load(&state.db).await.unwrap();
+  let updated = ServiceSpec {
+    display_name: Some("  主站点  ".into()),
+    group: Some("  门户 ".into()),
+    hidden: true,
+    ..spec.clone()
+  };
+  // 离线状态（未连接 agent）也能命中配置快路，步骤数为 0。
+  let planned = crate::planner::make_plan(
+    &state,
+    PlanRequest {
+      changes: vec![Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "app".into(),
+        spec: updated,
+        adopt: None,
+      }],
+      ..PlanRequest::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(planned.plan.items.len(), 1);
+  assert_eq!(planned.plan.items[0].layer, Layer::Config);
+  assert!(planned.steps.is_empty());
+  let writes = planned.writes;
+  assert_eq!(writes.len(), 1);
+  state
+    .db
+    .call(move |c| crate::db::apply_write(c, &writes[0]))
+    .await
+    .unwrap();
+
+  let after = crate::snapshot::load(&state.db).await.unwrap();
+  let hash = |snap: &crate::snapshot::Snapshot| {
+    crate::snapshot::service_hash(
+      &snap.world,
+      &snap.net(&snap.world),
+      "app",
+      &snap.render_values(&snap.world, "app"),
+      None,
+    )
+    .unwrap()
+  };
+  assert_eq!(hash(&before), hash(&after));
+  let before_row = &before.world.services["app"];
+  let after_row = &after.world.services["app"];
+  assert_eq!(after_row.spec.display_name.as_deref(), Some("主站点"));
+  assert_eq!(after_row.spec.group.as_deref(), Some("门户"));
+  assert!(after_row.spec.hidden);
+  // config_only 在写库前（同 version）比较 current 与 desired。
+  let desired_row = ServiceRow {
+    version: before_row.version,
+    ..after_row.clone()
+  };
+  assert!(config_only(before_row, &desired_row));
+  assert!(!config_only(
+    before_row,
+    &ServiceRow {
+      spec: ServiceSpec {
+        stopped: true,
+        ..desired_row.spec.clone()
+      },
+      ..desired_row.clone()
+    },
+  ));
+  assert!(crate::crash_guard::metadata_only(
+    &before_row.spec,
+    &after_row.spec
+  ));
+  let mut warnings = Vec::new();
+  let merged = crate::rollback::merge_settings(
+    spec.clone(),
+    &after_row.spec,
+    &mut warnings,
+  );
+  assert_eq!(merged.display_name.as_deref(), Some("主站点"));
+  assert_eq!(merged.group.as_deref(), Some("门户"));
+  assert!(merged.hidden);
+}

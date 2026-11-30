@@ -940,7 +940,10 @@ pub(crate) async fn make_plan_inner(
       .services
       .get(name)
       .zip(desired.services.get(name))
-      .is_none_or(|(old, new)| old.spec != new.spec)
+      .is_none_or(|(old, new)| {
+        old.spec != new.spec
+          && !crate::service_monitor::config_only(old, new)
+      })
       && desired.services.contains_key(name)
     {
       return Err(ApiError::new(
@@ -1012,9 +1015,11 @@ pub(crate) async fn make_plan_inner(
         ),
       );
     }
-    if old.is_none_or(|old| old.spec != row.spec)
-      && (has_external(&row.spec)
-        || old.is_some_and(|old| has_external(&old.spec)))
+    if old.is_none_or(|old| {
+      old.spec != row.spec
+        && !crate::service_monitor::config_only(old, row)
+    }) && (has_external(&row.spec)
+      || old.is_some_and(|old| has_external(&old.spec)))
     {
       state.hub.host_bind_conn_id(&row.spec.server)?;
     }
@@ -1051,7 +1056,12 @@ pub(crate) async fn make_plan_inner(
   for (name, row) in &desired.services {
     let before = current.services.get(name).map(|old| &old.spec);
     if before != Some(&row.spec) {
-      crate::monitor::require_agent(state, &row.spec)?;
+      if before.is_none_or(|old| {
+        old.server != row.spec.server
+          || old.monitor != row.spec.monitor
+      }) {
+        crate::monitor::require_agent(state, &row.spec)?;
+      }
       let server = &row.spec.server;
       if row.spec.restart_schedule.is_some()
         && before.is_none_or(|old| {
@@ -1097,10 +1107,10 @@ pub(crate) async fn make_plan_inner(
   for (name, row) in &mut desired.services {
     if row.spec.host_groups().next().is_none()
       || (!row.host_groups.is_empty()
-        && current
-          .services
-          .get(name)
-          .is_some_and(|old| old.spec == row.spec))
+        && current.services.get(name).is_some_and(|old| {
+          old.spec == row.spec
+            || crate::service_monitor::config_only(old, row)
+        }))
     {
       continue;
     }

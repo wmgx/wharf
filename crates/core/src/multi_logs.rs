@@ -216,6 +216,9 @@ pub(super) async fn fetch(
     }
   });
 
+  let sanitize_ctx = q.sanitize.then(|| {
+    crate::log_redact::SanitizeContext::from_snapshot(&snap)
+  });
   let mut services = Vec::new();
   let mut logs = Vec::new();
   let mut errors = Vec::new();
@@ -233,12 +236,21 @@ pub(super) async fn fetch(
           ));
         }
         services.push(json!({ "service": service, "server": server, "lines": lines, "truncated": truncated }));
-        logs.push((service, crate::log_redact::redact_text(&raw)));
+        let cleaned = match &sanitize_ctx {
+          Some(ctx) => crate::log_redact::sanitize_text(&raw, ctx),
+          None => crate::log_redact::redact_text(&raw),
+        };
+        logs.push((service, cleaned));
       }
       Err(e) => errors.push(Failure {
         service,
         server,
-        message: crate::log_redact::redact_text(&e.message),
+        message: match &sanitize_ctx {
+          Some(ctx) => {
+            crate::log_redact::sanitize_text(&e.message, ctx)
+          }
+          None => crate::log_redact::redact_text(&e.message),
+        },
       }),
     }
   }

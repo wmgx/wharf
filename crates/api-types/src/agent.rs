@@ -255,6 +255,9 @@ pub enum AgentMsg {
     /// 支持原地 `compose up -d --pull never` 自愈恢复容器（[AgentOp::ProjectRecover]）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     project_recover_v1: bool,
+    /// 支持无侵入排障操作（出口代理日志、容器运行态检查、生效环境变量脱敏与临时排障容器）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    troubleshoot_v1: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -853,6 +856,29 @@ pub enum AgentOp {
     #[serde(default)]
     limit: u32,
   },
+  /// 查询出口分流代理内存环形日志（最近 200 条）与按目标域名汇总，结果是 [EgressLogResult]。
+  EgressLog {
+    #[serde(default)]
+    limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<String>,
+    #[serde(default)]
+    top: bool,
+  },
+  /// 采集服务容器脱敏运行态诊断卡（绝不返回环境变量明文），结果是 [ServiceInspectResult]。
+  ServiceInspect {
+    project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
+  },
+  /// 采集服务容器当前生效环境变量的脱敏视图（敏感值仅返 SHA-256 前 8 位指纹），结果是 [ServiceEnvLiveResult]。
+  ServiceEnvLive {
+    project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
+  },
+  /// 启动共享目标容器网络命名空间的只读临时排障容器，结果是 [ServiceDebugResult]。
+  ServiceDebug(ServiceDebugJob),
 }
 
 #[derive(

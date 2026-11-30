@@ -485,6 +485,9 @@ fn materialize_service(
     wait_for: BTreeMap::new(),
     wait_for_timeout_secs: None,
     restart_schedule: None,
+    display_name: None,
+    group: None,
+    hidden: false,
   })
 }
 

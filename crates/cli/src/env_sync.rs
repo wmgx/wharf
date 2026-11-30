@@ -41,6 +41,13 @@ pub struct ServiceEnvArgs {
 pub enum ServiceEnvCmd {
   /// 查看服务变量名称和密钥引用。
   List { name: String },
+  /// 无侵入查看容器实际生效环境变量（敏感项仅返 SHA-256 前 8 位指纹）。
+  Live {
+    name: String,
+    /// Compose 子容器名；不填则显示全部容器。
+    #[arg(long)]
+    container: Option<String>,
+  },
   /// 预览 .env 与当前变量的差异，加 --apply 安全同步。
   Sync(EnvSyncArgs),
 }
@@ -260,6 +267,9 @@ pub async fn run(
     (None, Some(ServiceEnvCmd::Sync(args))) => {
       return sync(c, args, j).await;
     }
+    (None, Some(ServiceEnvCmd::Live { name, container })) => {
+      return live(c, &name, container.as_deref(), j).await;
+    }
     (None, Some(ServiceEnvCmd::List { name })) => Some(name),
     (name, None) => name,
     _ => {
@@ -300,6 +310,51 @@ pub async fn run(
       for (service, env) in services {
         println!("[{service}]");
         show(env);
+      }
+    }
+  });
+  Ok(())
+}
+
+async fn live(
+  c: &Client,
+  name: &str,
+  container: Option<&str>,
+  j: bool,
+) -> CliResult<()> {
+  let mut path = format!("/api/services/{}/env/live", seg(name));
+  if let Some(container) = container {
+    path.push_str(&format!("?container={}", seg(container)));
+  }
+  let res: wharf_api_types::agent::ServiceEnvLiveResult =
+    c.get(&path).await?;
+  out(j, &res, |r| {
+    if r.containers.is_empty() {
+      println!("服务 {} 当前没有容器", r.service);
+      return;
+    }
+    for cont in &r.containers {
+      println!(
+        "[{}] {} ({}) - {} 项",
+        cont.service,
+        cont.name,
+        cont.state,
+        cont.entries.len()
+      );
+      for e in &cont.entries {
+        if e.sensitive {
+          println!(
+            "  {}=<已脱敏>  [sha256:{}]",
+            e.key, e.fingerprint
+          );
+        } else {
+          println!(
+            "  {}={}  [sha256:{}]",
+            e.key,
+            e.value.as_deref().unwrap_or_default(),
+            e.fingerprint
+          );
+        }
       }
     }
   });

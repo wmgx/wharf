@@ -482,6 +482,12 @@ pub struct ServiceSpec {
   pub wait_for_timeout_secs: Option<u32>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub restart_schedule: Option<RestartSchedule>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub display_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub hidden: bool,
 }
 
 #[derive(

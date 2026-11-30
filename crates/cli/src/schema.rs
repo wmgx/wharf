@@ -308,6 +308,19 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       "service_session",
       schema_for!(wharf_api_types::agent::ServiceSession),
     ),
+    (
+      "egress_log",
+      schema_for!(wharf_api_types::agent::EgressLogResult),
+    ),
+    (
+      "service_inspect",
+      schema_for!(wharf_api_types::agent::ServiceInspectResult),
+    ),
+    (
+      "service_env_live",
+      schema_for!(wharf_api_types::agent::ServiceEnvLiveResult),
+    ),
+    ("service_debug", schema_for!(view::ServiceDebugResponse)),
     ("registry", schema_for!(view::RegistryCredView)),
     (
       "route_top",

@@ -908,6 +908,39 @@ impl Ops {
         )
         .await?,
       ),
+      AgentOp::EgressLog { limit, filter, top } => to_value(
+        crate::egress::query_log(limit, filter.as_deref(), top),
+      ),
+      AgentOp::ServiceInspect { project, container } => {
+        check_project(&project)?;
+        to_value(
+          crate::service_inspect::collect_inspect(
+            &self.docker,
+            &project,
+            container.as_deref(),
+            ctx,
+          )
+          .await?,
+        )
+      }
+      AgentOp::ServiceEnvLive { project, container } => {
+        check_project(&project)?;
+        to_value(
+          crate::service_inspect::collect_env_live(
+            &self.docker,
+            &project,
+            container.as_deref(),
+            ctx,
+          )
+          .await?,
+        )
+      }
+      AgentOp::ServiceDebug(job) => {
+        check_project(&job.project)?;
+        to_value(
+          crate::service_debug::run(&self.docker, job, ctx).await?,
+        )
+      }
       // 要接收输入，由连接那边直接处理。
       AgentOp::Terminal(_)
       | AgentOp::HostTerminal { .. }

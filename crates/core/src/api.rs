@@ -578,6 +578,18 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::service_exec::exec),
     )
     .route(
+      "/api/services/{name}/debug",
+      post(crate::service_debug::debug),
+    )
+    .route(
+      "/api/services/{name}/inspect",
+      get(crate::service_inspect::inspect),
+    )
+    .route(
+      "/api/services/{name}/env/live",
+      get(crate::service_inspect::env_live),
+    )
+    .route(
       "/api/services/{name}/render",
       get(crate::service_render::get),
     )
@@ -860,6 +872,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/egress",
       get(crate::egress::get).put(crate::egress::put),
     )
+    .route("/api/egress/log", get(crate::egress::log))
     .route("/api/tasks", get(crate::tasks::list))
     .route(
       "/api/tasks/{name}",
@@ -1552,6 +1565,7 @@ async fn remove_server(
 struct ServiceListQuery {
   server: Option<String>,
   tag: Option<String>,
+  group: Option<String>,
   status: Option<String>,
   no_backup: bool,
   has_update: bool,
@@ -1580,6 +1594,12 @@ fn matches_service(q: &ServiceListQuery, v: &ServiceView) -> bool {
       .tag
       .as_deref()
       .is_none_or(|tag| v.spec.tags.contains(tag.trim()))
+    && q
+      .group
+      .as_deref()
+      .map(str::trim)
+      .filter(|g| !g.is_empty())
+      .is_none_or(|group| v.spec.group.as_deref() == Some(group))
     && (!q.no_backup || v.spec.backup.is_none())
     && (!q.has_update || v.has_update)
     && q.status.as_deref().is_none_or(|status| {
@@ -1805,6 +1825,8 @@ pub(super) struct LogsQuery {
   pub(super) previous: Option<u32>,
   #[serde(default)]
   pub(super) previous_list: bool,
+  #[serde(default)]
+  pub(super) sanitize: bool,
   #[serde(skip)]
   pub(super) filters: crate::log_search::Filters,
 }
@@ -1947,11 +1969,15 @@ async fn fetch_logs(
       &cancel,
     )
     .await?;
-  Ok(filter_logs(
-    server,
-    search,
-    &crate::log_redact::redact_text(&logs),
-  ))
+  let cleaned = if q.sanitize {
+    let snap = snapshot::load_inner(&s.db).await?;
+    let ctx =
+      crate::log_redact::SanitizeContext::from_snapshot(&snap);
+    crate::log_redact::sanitize_text(&logs, &ctx)
+  } else {
+    crate::log_redact::redact_text(&logs)
+  };
+  Ok(filter_logs(server, search, &cleaned))
 }
 
 fn filter_logs(
@@ -2227,8 +2253,16 @@ async fn file_logs(
         e
       }
     })?;
-  let text =
-    crate::log_redact::redact_text_with(&result.content, &values);
+  let text = if q.sanitize {
+    let ctx = crate::log_redact::SanitizeContext::from_snapshot(snap);
+    crate::log_redact::sanitize_text_with(
+      &result.content,
+      &values,
+      &ctx,
+    )
+  } else {
+    crate::log_redact::redact_text_with(&result.content, &values)
+  };
   let (logs, has_time) = if window {
     file_log_window(
       &text,
@@ -2363,7 +2397,14 @@ async fn previous_logs(
     .hub
     .call_bound((server, conn), op, timeout, None, &cancel)
     .await?;
-  let logs = crate::log_redact::redact_text_with(&out.logs, values);
+  let logs = if q.sanitize {
+    let snap = snapshot::load_inner(&s.db).await?;
+    let ctx =
+      crate::log_redact::SanitizeContext::from_snapshot(&snap);
+    crate::log_redact::sanitize_text_with(&out.logs, values, &ctx)
+  } else {
+    crate::log_redact::redact_text_with(&out.logs, values)
+  };
   let mut v = filter_logs(server, search, &logs);
   v["previous"] = json!({ "index": out.index, "at": out.at, "reason": out.reason, "available": out.available });
   Ok(v)

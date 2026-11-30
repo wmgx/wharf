@@ -619,6 +619,7 @@ impl World {
             }
           }
           normalize_runtime_options(&mut spec)?;
+          normalize_display_metadata(&mut spec)?;
           if let Source::Compose {
             content: Some(content),
             ..
@@ -3180,6 +3181,62 @@ fn validate_tags(tags: &BTreeSet<String>) -> Result<(), ApiError> {
   Ok(())
 }
 
+fn normalize_display_metadata(
+  spec: &mut ServiceSpec,
+) -> Result<(), ApiError> {
+  spec.display_name = match spec.display_name.take() {
+    Some(raw) => {
+      let s = raw.trim();
+      if s.is_empty() {
+        None
+      } else {
+        Some(s.to_string())
+      }
+    }
+    None => None,
+  };
+  spec.group = match spec.group.take() {
+    Some(raw) => {
+      let s = raw.trim();
+      if s.is_empty() {
+        None
+      } else {
+        Some(s.to_string())
+      }
+    }
+    None => None,
+  };
+  validate_display_metadata(spec)
+}
+
+fn validate_display_metadata(
+  spec: &ServiceSpec,
+) -> Result<(), ApiError> {
+  if let Some(name) = &spec.display_name {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+      || trimmed.chars().count() > 64
+      || name.chars().any(char::is_control)
+    {
+      return Err(ApiError::invalid(
+        "服务展示名称需为 1 到 64 个非控制字符",
+      ));
+    }
+  }
+  if let Some(group) = &spec.group {
+    let trimmed = group.trim();
+    if trimmed.is_empty()
+      || trimmed.chars().count() > 40
+      || group.chars().any(char::is_control)
+    {
+      return Err(ApiError::invalid(
+        "服务分组需为 1 到 40 个非控制字符",
+      ));
+    }
+  }
+  Ok(())
+}
+
 fn validate_service(
   world: &World,
   name: &str,
@@ -3195,6 +3252,7 @@ fn validate_service(
     ));
   }
   validate_tags(&spec.tags)?;
+  validate_display_metadata(spec)?;
   crate::updates::validate_ignore(spec)?;
   crate::compose_env::validate(spec)?;
   if let Some(user) = &spec.user {
@@ -4326,6 +4384,9 @@ mod tests {
       wait_for: Default::default(),
       wait_for_timeout_secs: None,
       restart_schedule: None,
+      display_name: None,
+      group: None,
+      hidden: false,
       server: server.into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

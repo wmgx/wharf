@@ -199,7 +199,7 @@ fn select(
   )
 }
 
-fn merge_settings(
+pub(crate) fn merge_settings(
   mut spec: ServiceSpec,
   current: &ServiceSpec,
   warnings: &mut Vec<String>,
@@ -209,6 +209,9 @@ fn merge_settings(
   spec.stopped = current.stopped;
   spec.crash_guard = current.crash_guard;
   spec.tags.clone_from(&current.tags);
+  spec.display_name.clone_from(&current.display_name);
+  spec.group.clone_from(&current.group);
+  spec.hidden = current.hidden;
   spec.start_timeout_secs = current.start_timeout_secs;
   spec.lan = current.lan;
   spec.extra_hosts.clone_from(&current.extra_hosts);

@@ -141,6 +141,8 @@ pub struct FollowQuery {
   file: Option<String>,
   #[serde(default = "default_tail")]
   tail: u32,
+  #[serde(default)]
+  sanitize: bool,
 }
 
 fn default_tail() -> u32 {
@@ -178,6 +180,9 @@ pub async fn service(
     Ok(permit) => permit,
     Err(msg) => return Ok(too_many_streams(msg)),
   };
+  let sanitize = q.sanitize.then(|| {
+    Arc::new(crate::log_redact::SanitizeContext::from_snapshot(&snap))
+  });
   Ok(follow(
     s,
     server.to_string(),
@@ -187,6 +192,7 @@ pub async fn service(
     conn,
     wants_sse(&headers),
     permit,
+    sanitize,
   ))
 }
 
@@ -208,6 +214,9 @@ pub async fn gateway(
     Ok(permit) => permit,
     Err(msg) => return Ok(too_many_streams(msg)),
   };
+  let sanitize = q.sanitize.then(|| {
+    Arc::new(crate::log_redact::SanitizeContext::from_snapshot(&snap))
+  });
   Ok(follow(
     s.clone(),
     row.spec.server.clone(),
@@ -217,6 +226,7 @@ pub async fn gateway(
     None,
     wants_sse(&headers),
     permit,
+    sanitize,
   ))
 }
 
@@ -279,13 +289,19 @@ fn follow(
   conn: Option<u64>,
   sse: bool,
   permit: StreamPermit,
+  sanitize: Option<Arc<crate::log_redact::SanitizeContext>>,
 ) -> Response {
   let (tx, rx) = mpsc::channel::<String>(BACKLOG);
   let cancel = CancellationToken::new();
   let guard = cancel.clone().drop_guard();
   let line_tx = tx.clone();
+  let line_sanitize = sanitize.clone();
   let progress: ProgressFn = Arc::new(move |line| {
-    let _ = line_tx.try_send(crate::log_redact::redact_text(&line));
+    let cleaned = match &line_sanitize {
+      Some(ctx) => crate::log_redact::sanitize_text(&line, ctx),
+      None => crate::log_redact::redact_text(&line),
+    };
+    let _ = line_tx.try_send(cleaned);
   });
   tokio::spawn(async move {
     let result = state
@@ -309,12 +325,13 @@ fn follow(
     if let Err(e) = result
       && !cancel.is_cancelled()
     {
-      let _ = tx
-        .send(format!(
-          "[wharf] 日志流中断：{}",
-          crate::log_redact::redact_text(&e.message)
-        ))
-        .await;
+      let msg = match &sanitize {
+        Some(ctx) => {
+          crate::log_redact::sanitize_text(&e.message, ctx)
+        }
+        None => crate::log_redact::redact_text(&e.message),
+      };
+      let _ = tx.send(format!("[wharf] 日志流中断：{msg}")).await;
     }
   });
   let content_type = if sse {
