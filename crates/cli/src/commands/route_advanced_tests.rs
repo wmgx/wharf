@@ -17,11 +17,19 @@ fn sample_route() -> RouteSpec {
   }
 }
 
-#[test]
-fn parse_and_edit_advanced_route_commands() {
-  // 1. route upstream 增量编辑与清零
-  let mut spec = sample_route();
-  let cli = Cli::try_parse_from([
+#[inline(never)]
+fn parse_cli(argv: &[&str]) -> Command {
+  Cli::try_parse_from(argv).unwrap().command
+}
+
+#[inline(never)]
+fn parse_grouped(app: &clap::Command, argv: &[&str]) -> Command {
+  command_paths::parse(app, argv).unwrap().0.command
+}
+
+#[inline(never)]
+fn check_upstream_edits(spec: &mut RouteSpec) {
+  let Command::Route(RouteCmd::Upstream(up_args)) = parse_cli(&[
     "wharf",
     "route",
     "upstream",
@@ -43,13 +51,10 @@ fn parse_and_edit_advanced_route_commands() {
     "60",
     "--max-in-flight",
     "32",
-  ])
-  .unwrap();
-  let Command::Route(RouteCmd::Upstream(up_args)) = cli.command
-  else {
+  ]) else {
     panic!("不是 route upstream");
   };
-  apply_upstream_edits(&mut spec, &up_args).unwrap();
+  apply_upstream_edits(spec, &up_args).unwrap();
   assert_eq!(spec.upstream_protocol, Some(UpstreamProtocol::Grpcs));
   assert!(spec.upstream_tls_insecure);
   assert_eq!(
@@ -65,7 +70,7 @@ fn parse_and_edit_advanced_route_commands() {
   assert_eq!(spec.max_in_flight, Some(32));
 
   // 移除单个 backup + 关闭重试
-  let cli = Cli::try_parse_from([
+  let Command::Route(RouteCmd::Upstream(up_args2)) = parse_cli(&[
     "wharf",
     "route",
     "upstream",
@@ -75,22 +80,21 @@ fn parse_and_edit_advanced_route_commands() {
     "--retry-secs",
     "0",
     "--unset-max-in-flight",
-  ])
-  .unwrap();
-  let Command::Route(RouteCmd::Upstream(up_args2)) = cli.command
-  else {
+  ]) else {
     panic!("不是 route upstream");
   };
-  apply_upstream_edits(&mut spec, &up_args2).unwrap();
+  apply_upstream_edits(spec, &up_args2).unwrap();
   assert_eq!(spec.upstream_backups, vec!["10.0.0.3:8080"]);
   assert_eq!(
     spec.upstream_retry.as_ref().unwrap().duration_secs,
     Some(0)
   );
   assert_eq!(spec.max_in_flight, None);
+}
 
-  // 2. route traffic 预设、上限、压缩、缓存、5xx 脱敏与 410 下线
-  let cli = Cli::try_parse_from([
+#[inline(never)]
+fn check_traffic_cors_well_known(spec: &mut RouteSpec) {
+  let Command::Route(RouteCmd::Traffic(tr_args)) = parse_cli(&[
     "wharf",
     "route",
     "traffic",
@@ -102,20 +106,17 @@ fn parse_and_edit_advanced_route_commands() {
     "--compress",
     "--cache-static",
     "--mask-5xx",
-  ])
-  .unwrap();
-  let Command::Route(RouteCmd::Traffic(tr_args)) = cli.command else {
+  ]) else {
     panic!("不是 route traffic");
   };
-  apply_traffic_edits(&mut spec, &tr_args).unwrap();
+  apply_traffic_edits(spec, &tr_args).unwrap();
   assert_eq!(spec.profile, Some(RouteProfile::LargeUpload));
   assert_eq!(spec.max_body_mb, Some(4096));
   assert!(spec.compress);
   assert!(spec.cache_static);
   assert!(spec.mask_5xx);
 
-  // 3. route cors 增量编辑与 clear
-  let cli = Cli::try_parse_from([
+  let Command::Route(RouteCmd::Cors(cors_args)) = parse_cli(&[
     "wharf",
     "route",
     "cors",
@@ -125,38 +126,138 @@ fn parse_and_edit_advanced_route_commands() {
     "--credentials",
     "--max-age",
     "900",
-  ])
-  .unwrap();
-  let Command::Route(RouteCmd::Cors(cors_args)) = cli.command else {
+  ]) else {
     panic!("不是 route cors");
   };
-  apply_cors_edits(&mut spec, &cors_args).unwrap();
+  apply_cors_edits(spec, &cors_args).unwrap();
   let cors = spec.cors.as_ref().unwrap();
   assert_eq!(cors.origins, vec!["https://app.example.test"]);
   assert!(cors.credentials);
   assert_eq!(cors.max_age, Some(900));
 
-  // 4. route well-known set & rm
-  let cli = Cli::try_parse_from([
+  let Command::Route(RouteCmd::WellKnown(wk_args)) = parse_cli(&[
     "wharf",
     "route",
     "well-known",
     "api.example.test",
     "--set",
     "/.well-known/atproto-did=did:plc:abc",
-  ])
-  .unwrap();
-  let Command::Route(RouteCmd::WellKnown(wk_args)) = cli.command
-  else {
+  ]) else {
     panic!("不是 route well-known");
   };
-  apply_well_known_edits(&mut spec, &wk_args).unwrap();
+  apply_well_known_edits(spec, &wk_args).unwrap();
   assert_eq!(
     spec.well_known.get("atproto-did").map(String::as_str),
     Some("did:plc:abc")
   );
+}
 
-  // 5. @server:<机> 白名单解析
+#[inline(never)]
+fn check_ban_allow_me_and_forward() {
+  assert_eq!(parse_ttl_secs("4h").unwrap(), 14400);
+  assert_eq!(parse_ttl_secs("30m").unwrap(), 1800);
+  assert!(parse_ttl_secs("0m").is_err());
+  assert!(parse_ttl_secs("10w").is_err());
+
+  let app = command_paths::app();
+  assert!(matches!(
+    parse_grouped(
+      &app,
+      &[
+        "wharf",
+        "route",
+        "ban",
+        "add",
+        "203.0.113.7",
+        "--route",
+        "api.example.test",
+        "--ttl",
+        "2h",
+      ],
+    ),
+    Command::Route(RouteCmd::Ban(RouteBanCmd::Add { .. }))
+  ));
+
+  for argv in [
+    &[
+      "wharf",
+      "allow-me",
+      "--route",
+      "api.example.test",
+      "--ttl",
+      "4h",
+    ][..],
+    &[
+      "wharf",
+      "route",
+      "allow-me",
+      "--forward",
+      "edge:5432",
+      "--ttl",
+      "2h",
+    ][..],
+  ] {
+    assert!(matches!(
+      parse_grouped(&app, argv),
+      Command::AllowMe { cmd: None, .. }
+    ));
+  }
+
+  assert!(matches!(
+    parse_grouped(&app, &["wharf", "route", "allow-me", "list"]),
+    Command::AllowMe {
+      cmd: Some(AllowMeCmd::List),
+      ..
+    }
+  ));
+
+  assert!(matches!(
+    parse_grouped(
+      &app,
+      &["wharf", "service", "rm", "app", "--routes", "offline"],
+    ),
+    Command::Service(ServiceCmd::Rm {
+      routes: Some(_),
+      ..
+    })
+  ));
+
+  assert!(matches!(
+    parse_grouped(
+      &app,
+      &[
+        "wharf",
+        "gateway",
+        "forward",
+        "edge",
+        "--listen",
+        "5432",
+        "--service",
+        "pg",
+        "--port",
+        "db",
+        "--allow-ip",
+        "@server:home",
+      ],
+    ),
+    Command::Gateway(GatewayCmd::Forward {
+      listen: Some(5432),
+      service: Some(ref svc),
+      port: Some(ref port),
+      ref allow_ip,
+      ..
+    }) if svc == "pg"
+      && port == "db"
+      && allow_ip == &vec!["@server:home".to_string()]
+  ));
+}
+
+#[test]
+fn parse_and_edit_advanced_route_commands() {
+  let mut spec = sample_route();
+  check_upstream_edits(&mut spec);
+  check_traffic_cors_well_known(&mut spec);
+
   assert_eq!(
     parse_allow_ip_arg("@server:home").unwrap(),
     "@server:home"
@@ -167,7 +268,6 @@ fn parse_and_edit_advanced_route_commands() {
   );
   assert!(parse_allow_ip_arg("@server:bad name").is_err());
 
-  // 6. service rm --routes 三种模式解析
   assert_eq!(
     parse_remove_service_routes("delete", None, None).unwrap(),
     RemoveServiceRoutes::Delete
@@ -192,101 +292,5 @@ fn parse_and_edit_advanced_route_commands() {
     parse_remove_service_routes("offline", Some(301), None).is_err()
   );
 
-  // 7. route ban、allow-me（含 `route allow-me` 别名）、service rm --routes 与 gateway forward --allow-ip 解析
-  assert_eq!(parse_ttl_secs("4h").unwrap(), 14400);
-  assert_eq!(parse_ttl_secs("30m").unwrap(), 1800);
-  assert!(parse_ttl_secs("0m").is_err());
-  assert!(parse_ttl_secs("10w").is_err());
-
-  let app = command_paths::app();
-  let (cli, _) = command_paths::parse(
-    &app,
-    &[
-      "wharf",
-      "route",
-      "ban",
-      "add",
-      "203.0.113.7",
-      "--route",
-      "api.example.test",
-      "--ttl",
-      "2h",
-    ],
-  )
-  .unwrap();
-  assert!(matches!(
-    cli.command,
-    Command::Route(RouteCmd::Ban(RouteBanCmd::Add { .. }))
-  ));
-
-  for argv in [
-    vec![
-      "wharf",
-      "allow-me",
-      "--route",
-      "api.example.test",
-      "--ttl",
-      "4h",
-    ],
-    vec![
-      "wharf",
-      "route",
-      "allow-me",
-      "--forward",
-      "edge:5432",
-      "--ttl",
-      "2h",
-    ],
-  ] {
-    let (cli, _) = command_paths::parse(&app, &argv).unwrap();
-    assert!(matches!(
-      cli.command,
-      Command::AllowMe { cmd: None, .. }
-    ));
-  }
-
-  let (cli, _) = command_paths::parse(
-    &app,
-    &["wharf", "route", "allow-me", "list"],
-  )
-  .unwrap();
-  assert!(matches!(
-    cli.command,
-    Command::AllowMe {
-      cmd: Some(AllowMeCmd::List),
-      ..
-    }
-  ));
-
-  let (cli, _) = command_paths::parse(
-    &app,
-    &["wharf", "service", "rm", "app", "--routes", "offline"],
-  )
-  .unwrap();
-  assert!(matches!(
-    cli.command,
-    Command::Service(ServiceCmd::Rm {
-      routes: Some(_),
-      ..
-    })
-  ));
-
-  let (cli, _) = command_paths::parse(
-    &app,
-    &[
-      "wharf",
-      "gateway",
-      "forward",
-      "edge",
-      "--add",
-      "5432=pg:5432",
-      "--allow-ip",
-      "@server:home",
-    ],
-  )
-  .unwrap();
-  assert!(matches!(
-    cli.command,
-    Command::Gateway(GatewayCmd::Forward { allow_ip, .. }) if allow_ip == vec!["@server:home"]
-  ));
+  check_ban_allow_me_and_forward();
 }

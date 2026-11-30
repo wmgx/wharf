@@ -6342,16 +6342,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       route_rules::run_error_page(c, args, j).await
     }
     RouteCmd::Upstream(args) => {
-      route_advanced::run_upstream(c, args, j).await
+      route_advanced::run_upstream(c, *args, j).await
     }
     RouteCmd::Traffic(args) => {
-      route_advanced::run_traffic(c, args, j).await
+      route_advanced::run_traffic(c, *args, j).await
     }
     RouteCmd::Cors(args) => {
-      route_advanced::run_cors(c, args, j).await
+      route_advanced::run_cors(c, *args, j).await
     }
     RouteCmd::WellKnown(args) => {
-      route_advanced::run_well_known(c, args, j).await
+      route_advanced::run_well_known(c, *args, j).await
     }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {

@@ -2283,13 +2283,13 @@ pub enum RouteCmd {
   /// 按域名自定义 502/503/504 和 404 错误页；不给参数时查看当前配置。
   ErrorPage(commands::route_rules::RouteErrorPageArgs),
   /// 上游传输协议、自签 HTTPS、外部主备上游、重试防重放、超时与最大并发保护；不给参数时查看当前配置。
-  Upstream(commands::route_advanced::RouteUpstreamArgs),
+  Upstream(Box<commands::route_advanced::RouteUpstreamArgs>),
   /// 流量体验开关：场景预设（流式/长连接/大文件）、请求体上限、压缩、静态缓存、5xx 脱敏与 410 已下线页；不给参数时查看当前配置。
-  Traffic(commands::route_advanced::RouteTrafficArgs),
+  Traffic(Box<commands::route_advanced::RouteTrafficArgs>),
   /// 路由级 CORS 跨域策略；不给参数时查看当前配置。
-  Cors(commands::route_advanced::RouteCorsArgs),
+  Cors(Box<commands::route_advanced::RouteCorsArgs>),
   /// 路由级 `/.well-known/` 静态验证文件；不给参数时查看当前配置。
-  WellKnown(commands::route_advanced::RouteWellKnownArgs),
+  WellKnown(Box<commands::route_advanced::RouteWellKnownArgs>),
   /// 手动封禁/解封来源 IP 或 CIDR（立即热重载在线 Caddy 网关）。
   #[command(subcommand)]
   Ban(commands::ip_acl::RouteBanCmd),
