@@ -20,6 +20,7 @@ use super::{CADDY_ADMIN, Ops, recovery_error};
 
 const MANAGED_GATEWAY_FILES: [&str; 2] = ["link.crt", "link.key"];
 const CERTS_SUBDIR: &str = "certs";
+const SNIPPETS_SUBDIR: &str = "extra.d/wharf-managed";
 
 fn is_managed_cert_file(name: &str) -> bool {
   let Some(file) = name.strip_prefix("certs/") else {
@@ -42,12 +43,96 @@ fn is_managed_cert_file(name: &str) -> bool {
     })
 }
 
+fn is_managed_snippet(name: &str) -> bool {
+  name
+    .strip_prefix("extra.d/wharf-managed/")
+    .and_then(|name| name.strip_suffix(".caddy"))
+    .is_some_and(|stem| {
+      wharf_api_types::validate_name("片段", stem).is_ok()
+    })
+}
+
+fn managed_snippets(
+  conf: &Path,
+  extra: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, ApiError> {
+  let dir = conf.join(SNIPPETS_SUBDIR);
+  if !dir.exists()
+    && !extra.keys().any(|name| is_managed_snippet(name))
+  {
+    return Ok(BTreeSet::new());
+  }
+  for path in [conf.join("extra.d"), dir.clone()] {
+    match fs::symlink_metadata(&path) {
+      Ok(meta) if meta.file_type().is_symlink() => {
+        return Err(ApiError::invalid("托管片段目录不能是符号链接"));
+      }
+      Ok(_) => {}
+      Err(e) if e.kind() == ErrorKind::NotFound => {}
+      Err(e) => return Err(io_err(&path)(e)),
+    }
+  }
+  let mut names: BTreeSet<String> = extra
+    .keys()
+    .filter(|name| is_managed_snippet(name))
+    .cloned()
+    .collect();
+  let owner = dir.join(".wharf-owner");
+  if owner.symlink_metadata().is_err() {
+    if names.is_empty() {
+      return Ok(names);
+    }
+    fs::create_dir_all(conf.join("extra.d")).map_err(io_err(&dir))?;
+    match fs::create_dir(&dir) {
+      Ok(()) => {
+        if let Err(error) = write_private(&owner, "") {
+          let _ = fs::remove_dir(&dir);
+          return Err(error);
+        }
+      }
+      Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+        return Err(ApiError::invalid(
+          "托管片段目录已存在但未归 Wharf 所有",
+        ));
+      }
+      Err(e) => return Err(io_err(&dir)(e)),
+    }
+  }
+  if !owner.symlink_metadata().map_err(io_err(&owner))?.is_file() {
+    return Err(ApiError::invalid(
+      "托管片段所有权标记必须是普通文件",
+    ));
+  }
+  match fs::read_dir(&dir) {
+    Ok(entries) => {
+      for entry in entries {
+        let entry = entry.map_err(io_err(&dir))?;
+        if let Some(file_name) = entry.file_name().to_str() {
+          let name = format!("{SNIPPETS_SUBDIR}/{file_name}");
+          if is_managed_snippet(&name) {
+            if !entry.file_type().map_err(io_err(&dir))?.is_file() {
+              return Err(ApiError::invalid(
+                "托管 Caddy 片段必须是普通文件",
+              ));
+            }
+            names.insert(name);
+          }
+        }
+      }
+    }
+    Err(e) if e.kind() == ErrorKind::NotFound => {}
+    Err(e) => return Err(io_err(&dir)(e)),
+  }
+  Ok(names)
+}
+
 fn validate_names(
   extra: &BTreeMap<String, String>,
 ) -> Result<(), ApiError> {
   for name in extra.keys() {
     if !MANAGED_GATEWAY_FILES.contains(&name.as_str())
       && !is_managed_cert_file(name)
+      && !is_managed_snippet(name)
     {
       return Err(ApiError::invalid(format!(
         "不支持的网关附属文件：{name}"
@@ -117,6 +202,7 @@ impl GatewayFiles {
       .iter()
       .map(|s| (*s).to_string())
       .chain(cert_names)
+      .chain(managed_snippets(conf, extra)?)
       .collect();
     for name in std::iter::once("Caddyfile".to_string())
       .chain(managed.iter().cloned())
@@ -134,7 +220,7 @@ impl GatewayFiles {
       } else {
         None
       };
-      if name != "Caddyfile" {
+      if name != "Caddyfile" && !is_managed_snippet(&name) {
         files.cert_changed |=
           old.as_deref() != extra.get(&name).map(String::as_str);
       }
@@ -416,6 +502,40 @@ impl Ops {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn managed_snippet_staging_preserves_manual_files_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path();
+    let manual = conf.join("extra.d/site.caddy");
+    let rel = "extra.d/wharf-managed/demo.caddy";
+    let managed = conf.join(rel);
+    write_private(&manual, "manual").unwrap();
+    let initial = GatewayFiles::stage(
+      conf,
+      "caddy",
+      &BTreeMap::from([(rel.into(), "old".into())]),
+    )
+    .unwrap();
+    initial.activate().unwrap();
+    initial.commit("old-hash").unwrap();
+    {
+      let _staged = GatewayFiles::stage(
+        conf,
+        "caddy",
+        &BTreeMap::from([(rel.into(), "new".into())]),
+      )
+      .unwrap();
+      assert_eq!(fs::read_to_string(&managed).unwrap(), "new");
+    }
+    assert_eq!(fs::read_to_string(&managed).unwrap(), "old");
+    let staged =
+      GatewayFiles::stage(conf, "caddy", &BTreeMap::new()).unwrap();
+    staged.activate().unwrap();
+    staged.commit("hash").unwrap();
+    assert!(!managed.exists());
+    assert_eq!(fs::read_to_string(manual).unwrap(), "manual");
+  }
 
   #[test]
   fn gateway_validation_cannot_reuse_omitted_certificate_files() {

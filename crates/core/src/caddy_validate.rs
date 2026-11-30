@@ -23,6 +23,8 @@ pub(crate) fn route_caddy_changed(
 ) -> bool {
   normalized_caddy(before.and_then(|r| r.caddy.as_deref()))
     != normalized_caddy(after.and_then(|r| r.caddy.as_deref()))
+    || before.map_or(&[][..], |r| r.snippets.as_slice())
+      != after.map_or(&[][..], |r| r.snippets.as_slice())
     || before.is_some_and(|r| r.core_mesh_only)
       != after.is_some_and(|r| r.core_mesh_only)
     || before.and_then(|r| r.tls_cert.as_deref())
@@ -55,22 +57,36 @@ pub(crate) fn require_route_caddy(
 ) -> Result<(), ApiError> {
   if !admin
     && plan.items.iter().any(|item| {
-      item.layer == Layer::Config
+      if item.layer != Layer::Config {
+        return false;
+      }
+      let before = item.before.as_ref();
+      let after = item.after.as_ref();
+      let changed = |key: &str| {
+        before.and_then(|v| v.get(key))
+          != after.and_then(|v| v.get(key))
+      };
+      if item.address.starts_with("gateway/") {
+        return ["snippets", "extra_d", "scanner"]
+          .into_iter()
+          .any(changed)
+          || (before.and_then(|v| v.get("extra_d")).is_some()
+            && changed("server"));
+      }
+      item.action != Action::Delete
         && item.address.starts_with("route/")
-        && item.action != Action::Delete
-        && (caddy_field(item.before.as_ref())
-          != caddy_field(item.after.as_ref())
-          || core_mesh_field(item.before.as_ref())
-            != core_mesh_field(item.after.as_ref())
-          || tls_secret_field(item.before.as_ref(), "tls_cert")
-            != tls_secret_field(item.after.as_ref(), "tls_cert")
-          || tls_secret_field(item.before.as_ref(), "tls_key")
-            != tls_secret_field(item.after.as_ref(), "tls_key"))
+        && (changed("snippets")
+          || caddy_field(before) != caddy_field(after)
+          || core_mesh_field(before) != core_mesh_field(after)
+          || tls_secret_field(before, "tls_cert")
+            != tls_secret_field(after, "tls_cert")
+          || tls_secret_field(before, "tls_key")
+            != tls_secret_field(after, "tls_key"))
     })
   {
     return Err(ApiError::new(
       ErrorCode::Forbidden,
-      "修改路由的自定义 Caddy 配置、控制面组网限制或自带证书需要 admin 权限",
+      "修改自定义 Caddy 配置、控制面组网限制或自带证书需要 admin 权限",
     ));
   }
   Ok(())
@@ -182,6 +198,72 @@ pub(crate) fn check_custom_caddy_boundaries(
 pub(crate) fn check_custom_caddy(text: &str) -> Result<(), String> {
   check_custom_caddy_boundaries(text).map_err(str::to_owned)?;
   check_caddy_lines(text, true)
+}
+
+pub(crate) fn validate_gateway_snippets(
+  name: &str,
+  spec: &GatewaySpec,
+) -> Result<(), ApiError> {
+  if spec.snippets.is_empty()
+    && spec.extra_d.is_empty()
+    && spec.scanner.is_none()
+  {
+    return Ok(());
+  }
+  let bad =
+    |msg: &str| ApiError::invalid(format!("网关 {name}：{msg}"));
+  if spec.kind != wharf_api_types::spec::GatewayKind::Caddy {
+    return Err(bad("Caddy 片段和扫描规则仅支持 Caddy 网关"));
+  }
+  if spec.snippets.len() > 32 || spec.extra_d.len() > 32 {
+    return Err(bad("命名片段和托管文件各最多 32 个"));
+  }
+  for (key, text) in spec.snippets.iter().chain(&spec.extra_d) {
+    wharf_api_types::validate_name("片段", key)?;
+    if text.trim().is_empty() || has_route_caddy_placeholder(text) {
+      return Err(bad(
+        "片段不能为空，也不能包含环境、文件或系统占位符",
+      ));
+    }
+    // 独立片段必须能够在没有宿主机依赖的情况下搬家。
+    if text
+      .split_whitespace()
+      .any(|token| token.trim_matches(['"', '`']) == "import")
+    {
+      return Err(bad("托管片段不支持嵌套 import"));
+    }
+  }
+  for (key, text) in &spec.snippets {
+    check_custom_caddy(text)
+      .map_err(|err| bad(&format!("片段 {key}：{err}")))?;
+  }
+  for (key, text) in &spec.extra_d {
+    check_custom_caddy_boundaries(text)
+      .map_err(|err| bad(&format!("托管文件 {key}：{err}")))?;
+    check_caddyfile(text)
+      .map_err(|err| bad(&format!("托管文件 {key}：{err}")))?;
+    if text.trim_start().starts_with('{') {
+      return Err(bad("托管文件不支持全局选项块"));
+    }
+  }
+  if let Some(scanner) = &spec.scanner {
+    if scanner.paths.len() > 64 || scanner.user_agents.len() > 64 {
+      return Err(bad("扫描路径和 UA 各最多 64 条"));
+    }
+    for path in &scanner.paths {
+      validate_route_path(path).map_err(bad)?;
+    }
+    if scanner.user_agents.iter().any(|ua| {
+      ua.is_empty()
+        || ua.len() > 128
+        || ua.chars().any(|c| {
+          c.is_control() || matches!(c, '{' | '}' | '"' | '`' | '\\')
+        })
+    }) {
+      return Err(bad("扫描 UA 需要 1～128 字节的普通文本"));
+    }
+  }
+  Ok(())
 }
 
 pub(crate) fn check_caddyfile(text: &str) -> Result<(), String> {

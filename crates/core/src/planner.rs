@@ -5181,6 +5181,9 @@ fn gateway_items_with_remote(
         b.warnings.push(format!("服务器 {server} 离线，无法确认网关 {name} 的 agent 能下发隧道证书"));
       }
       if gw.spec.kind == GatewayKind::Caddy {
+        crate::apply::gateway::require_snippet_agent(
+          hub, &gw.spec, false,
+        )?;
         crate::caddy_validate::check_caddyfile(&r.config).map_err(
           |e| {
             ApiError::invalid(format!(

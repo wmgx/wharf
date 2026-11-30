@@ -1302,6 +1302,34 @@ pub struct GatewaySpec {
   pub tls_cert: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tls_key: Option<String>,
+  /// 网关上的可复用 Caddy 片段，路由以名称引用。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub snippets: BTreeMap<String, String>,
+  /// 由 Wharf 管理的额外 Caddy 文件。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub extra_d: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub scanner: Option<GatewayScannerSpec>,
+}
+
+/// 网关扫描拦截补充规则。仅作用于已开启 block_scanners 的路由。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct GatewayScannerSpec {
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub user_agents: Vec<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub stats: bool,
 }
 
 /// cloudflared 到 Cloudflare 边缘的连接协议。
@@ -1576,6 +1604,9 @@ pub struct RouteSpec {
   /// 意图文件中的外置 Caddy 片段路径。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub caddy_file: Option<String>,
+  /// 要导入的网关命名片段。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub snippets: Vec<String>,
   /// 网关到服务的走法。不填为自动：同机、能直连内网地址就直连，否则走反向隧道。
   #[serde(default, skip_serializing_if = "LinkMode::is_auto")]
   pub link: LinkMode,
@@ -1714,7 +1745,8 @@ pub struct RouteSpec {
 impl RouteSpec {
   /// 是否启用了 Caddy 专属路由规则（不含同时支持隧道的 `disabled` / `offline`）。
   pub fn has_caddy_route_rules(&self) -> bool {
-    self.redirect_status.is_some()
+    !self.snippets.is_empty()
+      || self.redirect_status.is_some()
       || self.default_path.is_some()
       || !self.path_redirects.is_empty()
       || !self.deny_paths.is_empty()

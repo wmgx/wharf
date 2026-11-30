@@ -263,6 +263,8 @@ pub enum AgentMsg {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gateway_certs: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gateway_snippets: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gateway_runtime: bool,
     /// 能从本机按分流配置读取 Alpine SecDB。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

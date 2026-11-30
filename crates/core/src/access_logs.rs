@@ -33,6 +33,8 @@ pub struct AccessLogsQuery {
   tail: Option<u32>,
   #[serde(default)]
   sanitize: bool,
+  #[serde(default)]
+  scanners: bool,
 }
 
 fn status_code(code: &str) -> Option<u16> {
@@ -91,6 +93,7 @@ pub async fn route(
 ) -> ApiResult<AccessLogsResult> {
   auth.require(Perm::Read)?;
   let sanitize = query.sanitize;
+  query.scanners = false;
   let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
   let snap = snapshot::load(&state.db).await?;
   let route = snap.world.routes.get(&host).ok_or_else(|| {
@@ -139,6 +142,15 @@ async fn fetch(
       "{name} 是 Cloudflare 隧道，本地没有访问日志，到 Cloudflare 控制台看"
     )));
   }
+  if query.scanners
+    && state.hub.gateway_snippets(&gateway.spec.server) == Some(false)
+  {
+    return Err(
+      ApiError::invalid("网关 agent 不支持扫描统计").suggest(
+        format!("wharf server upgrade {}", gateway.spec.server),
+      ),
+    );
+  }
   let status =
     query.status.as_deref().map(parse_status).transpose()?;
   let since = query
@@ -164,6 +176,7 @@ async fn fetch(
     method: query.method,
     since,
     tail: query.tail.unwrap_or(200).min(MAX_TAIL),
+    scanners: query.scanners,
   };
   let mut result: AccessLogsResult = state
     .hub
@@ -191,6 +204,11 @@ async fn fetch(
         crate::log_redact::sanitize_text(&entry.path, &ctx);
       entry.query =
         crate::log_redact::sanitize_text(&entry.query, &ctx);
+    }
+    if let Some(stats) = &mut result.scanner_stats {
+      for ip in &mut stats.top_ips {
+        ip.ip = crate::log_redact::sanitize_text(&ip.ip, &ctx);
+      }
     }
     for warning in &mut result.warnings {
       *warning = crate::log_redact::sanitize_text(warning, &ctx);

@@ -19,6 +19,7 @@ export interface AccessLogsResult {
   missing: boolean;
   scanned_files: number;
   scanned_lines: number;
+  scanner_stats?: ScannerStats | null;
   skipped: number;
   truncated: boolean;
   warnings?: string[];
@@ -1755,6 +1756,15 @@ export interface GatewayRuntime {
   plugins?: string[] | null;
 }
 
+/**
+ * 网关扫描拦截补充规则。仅作用于已开启 block_scanners 的路由。
+ */
+export interface GatewayScannerSpec {
+  paths?: string[];
+  stats?: boolean;
+  user_agents?: string[];
+}
+
 export interface GatewaySpec {
   /**
    * cloudflare_tunnel：在哪个厂商账号下建隧道（`wharf account list`）。
@@ -1775,6 +1785,10 @@ export interface GatewaySpec {
    * 内容里可以写 `{err.status_code}`，显示时换成状态码。
    */
   error_page?: string | null;
+  /**
+   * 由 Wharf 管理的额外 Caddy 文件。
+   */
+  extra_d?: Record<string, string>;
   /**
    * caddy：重载时等待正在处理的请求（秒），默认 10。
    */
@@ -1806,10 +1820,15 @@ export interface GatewaySpec {
    * caddy：读取请求头的超时（秒），默认 10。
    */
   read_header_timeout?: number | null;
+  scanner?: GatewayScannerSpec | null;
   /**
    * 网关跑在哪台服务器上。
    */
   server: string;
+  /**
+   * 网关上的可复用 Caddy 片段，路由以名称引用。
+   */
+  snippets?: Record<string, string>;
   /**
    * caddy：证书方式，默认 `auto`（公网签证书）。
    */
@@ -3468,6 +3487,10 @@ export interface RouteSpec {
    */
   share_pin_hash?: string | null;
   /**
+   * 要导入的网关命名片段。
+   */
+  snippets?: string[];
+  /**
    * 门禁。
    */
   sso?: SsoSpec | null;
@@ -3569,6 +3592,16 @@ export interface RunStep {
   started_at?: string | null;
   status: StepStatus;
   title: string;
+}
+
+export interface ScannerIp {
+  count: number;
+  ip: string;
+}
+
+export interface ScannerStats {
+  blocked: number;
+  top_ips: ScannerIp[];
 }
 
 export type ScriptRuntime = "python" | "node" | "shell";

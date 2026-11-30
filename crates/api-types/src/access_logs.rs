@@ -13,6 +13,8 @@ pub struct AccessLogsRequest {
   pub method: Option<String>,
   pub since: Option<DateTime<Utc>>,
   pub tail: u32,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub scanners: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -29,6 +31,18 @@ pub struct AccessLogEntry {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScannerStats {
+  pub blocked: usize,
+  pub top_ips: Vec<ScannerIp>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScannerIp {
+  pub ip: String,
+  pub count: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AccessLogsResult {
   pub entries: Vec<AccessLogEntry>,
   pub scanned_lines: usize,
@@ -39,4 +53,6 @@ pub struct AccessLogsResult {
   pub missing: bool,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub warnings: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub scanner_stats: Option<ScannerStats>,
 }

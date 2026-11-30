@@ -41,6 +41,7 @@ mod external;
 mod files;
 mod fleet;
 mod gate;
+mod gateway_snippets;
 mod gh;
 mod knowledge;
 mod lint_cmd;
@@ -2224,6 +2225,10 @@ pub enum GatewayCmd {
   Logs(access_logs::GatewayArgs),
   /// 在某台服务器上新建网关。修改已有网关时只改给出的参数。
   Add(Box<GatewayAddArgs>),
+  /// 查看或修改 Caddy 片段。--extra 操作托管的额外文件。
+  Snippet(gateway_snippets::SnippetArgs),
+  /// 设置追加的扫描拦截规则。仅对已开启扫描拦截的路由生效。
+  Scanners(gateway_snippets::ScannerArgs),
   /// 错误页：网关连不上服务时（502、503、504）显示的页面。
   /// 例：`wharf gateway error-page edge --file 502.html --apply`；`--default` 换回内置页。
   ErrorPage {
@@ -2634,6 +2639,12 @@ pub enum RouteCmd {
     /// 配置文件；`-` 从标准输入读。给出后替换整段。
     #[arg(long, conflicts_with = "off")]
     file: Option<String>,
+    /// 用给出的名称替换网关片段引用，可传多次。
+    #[arg(long, conflicts_with = "off")]
+    snippet: Vec<String>,
+    /// 清空网关片段引用。
+    #[arg(long, conflicts_with = "snippet")]
+    clear_snippets: bool,
     /// 去掉自定义配置。
     #[arg(long)]
     off: bool,

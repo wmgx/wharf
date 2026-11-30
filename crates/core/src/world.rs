@@ -1752,6 +1752,10 @@ impl World {
         &gateway.spec,
         current.gateways.get(name).map(|old| &old.spec),
       )?;
+      crate::caddy_validate::validate_gateway_snippets(
+        name,
+        &gateway.spec,
+      )?;
       crate::entry_protection::validate_gateway(name, &gateway.spec)?;
       if !self.servers.contains_key(&gateway.spec.server) {
         return Err(server_not_found(&gateway.spec.server));
@@ -2121,6 +2125,30 @@ impl World {
           ))
           .with_hint("用 wharf plan -f 提交，CLI 会自动读取外置文件"),
         );
+      }
+      if !route.spec.snippets.is_empty() {
+        if route.spec.redirect.is_some()
+          || route.spec.snippets.len() > 32
+        {
+          return Err(ApiError::invalid(format!(
+            "路由 {host}：跳转不能引用片段，每条路由最多引用 32 个片段"
+          )));
+        }
+        let gateways = self.route_gateways(&route.spec);
+        for snippet in &route.spec.snippets {
+          wharf_api_types::validate_name("片段", snippet)?;
+          if gateways.is_empty()
+            || gateways.iter().any(|name| {
+              self.gateways.get(*name).is_none_or(|g| {
+                !g.spec.snippets.contains_key(snippet)
+              })
+            })
+          {
+            return Err(ApiError::invalid(format!(
+              "路由 {host}：主备网关都需要片段 {snippet}"
+            )));
+          }
+        }
       }
       if let Some(custom) = &route.spec.caddy {
         let bad = |m: &str| {
@@ -3949,6 +3977,63 @@ mod tests {
   use super::*;
 
   #[test]
+  fn gateway_snippets_render_with_imports_and_scanner_markers() {
+    let mut world = sample();
+    let spec = serde_json::from_value(serde_json::json!({
+      "kind":"caddy", "server":"node1", "default":true,
+      "snippets":{"headers":"header X-Demo demo"},
+      "extra_d":{"site":"extra.example.test {\nrespond 200\n}"},
+      "scanner":{"paths":["/private/*"], "user_agents":["test.agent"], "stats":true}
+    })).unwrap();
+    world.gateways.insert(
+      "edge".into(),
+      crate::world::GatewayRow { spec, version: 1 },
+    );
+    let spec = serde_json::from_value(serde_json::json!({
+      "hostname":"app.example.test", "upstream":"127.0.0.1:8123",
+      "block_scanners":true, "snippets":["headers"]
+    }))
+    .unwrap();
+    world.routes.insert(
+      "app.example.test".into(),
+      crate::world::RouteRow {
+        spec,
+        id: "r1".into(),
+        version: 1,
+      },
+    );
+    world.validate().unwrap();
+    let rendered = crate::snapshot::gateway_render(
+      &world,
+      &crate::render::Net::default(),
+      "edge",
+    )
+    .unwrap();
+    assert!(rendered.config.contains("(wharf_user_headers) {"));
+    assert!(rendered.config.contains("import wharf_user_headers"));
+    assert!(rendered.config.contains(
+      "import /etc/caddy/extra.d/wharf-managed/site.caddy"
+    ));
+    assert!(rendered.config.contains("/private/*\n"));
+    assert!(rendered.config.contains("(?i)test\\.agent"));
+    assert!(rendered.config.contains(
+      "log_append @wharf_scanner_path wharf_scanner_path 1"
+    ));
+    assert_eq!(rendered.extra_files.len(), 1);
+    crate::caddy_validate::check_caddyfile(&rendered.config).unwrap();
+    world
+      .gateways
+      .get_mut("edge")
+      .unwrap()
+      .spec
+      .snippets
+      .clear();
+    assert!(
+      world.validate().unwrap_err().message.contains("headers")
+    );
+  }
+
+  #[test]
   fn init_only_data_can_be_backed_up_with_external_binds() {
     let mut world = sample();
     world
@@ -5338,6 +5423,9 @@ services:
         acme_ca: None,
         tls_cert: None,
         tls_key: None,
+        snippets: Default::default(),
+        extra_d: Default::default(),
+        scanner: None,
         tunnel_protocol: Default::default(),
         tunnel_origin: None,
       },
@@ -5398,6 +5486,9 @@ services:
       acme_ca: None,
       tls_cert: None,
       tls_key: None,
+      snippets: Default::default(),
+      extra_d: Default::default(),
+      scanner: None,
       tunnel_protocol: Default::default(),
       tunnel_origin: None,
     };
