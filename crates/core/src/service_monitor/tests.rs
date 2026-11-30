@@ -560,13 +560,29 @@ async fn display_metadata_edit_is_config_only_and_keeps_deploy_hash()
     .unwrap()
   };
   assert_eq!(hash(&before), hash(&after));
+  let before_row = &before.world.services["app"];
   let after_row = &after.world.services["app"];
   assert_eq!(after_row.spec.display_name.as_deref(), Some("主站点"));
   assert_eq!(after_row.spec.group.as_deref(), Some("门户"));
   assert!(after_row.spec.hidden);
-  assert!(config_only(&before.world.services["app"], after_row));
+  // config_only 在写库前（同 version）比较 current 与 desired。
+  let desired_row = ServiceRow {
+    version: before_row.version,
+    ..after_row.clone()
+  };
+  assert!(config_only(before_row, &desired_row));
+  assert!(!config_only(
+    before_row,
+    &ServiceRow {
+      spec: ServiceSpec {
+        stopped: true,
+        ..desired_row.spec.clone()
+      },
+      ..desired_row.clone()
+    },
+  ));
   assert!(crate::crash_guard::metadata_only(
-    &before.world.services["app"].spec,
+    &before_row.spec,
     &after_row.spec
   ));
   let mut warnings = Vec::new();
