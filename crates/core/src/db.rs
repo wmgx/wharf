@@ -410,6 +410,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::uptime::MIGRATION,
   crate::public_services::MIGRATION,
   P24_4_MIGRATION,
+  crate::public_services::USAGE_MIGRATION,
 ];
 
 const EDGE_ROUTES_MIGRATION: &str = r#"

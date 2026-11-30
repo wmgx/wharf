@@ -261,7 +261,9 @@ pub(super) async fn start_mock_s3()
           };
           let items: String = objs
             .iter()
-            .map(|k| format!("<Contents><Key>{k}</Key></Contents>"))
+            .map(|k| {
+              format!("<Contents><Key>{k}</Key><Size>512</Size></Contents>")
+            })
             .collect();
           (
             StatusCode::OK,

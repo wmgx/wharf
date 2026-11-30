@@ -4,6 +4,7 @@
 //! 并生成环境变量注入计划），以及解绑回收。
 
 mod args;
+mod build;
 
 use serde_json::Value;
 use wharf_api_types::{
@@ -11,13 +12,14 @@ use wharf_api_types::{
   public_service::{
     BindPublicServiceRequest, BindPublicServiceResult,
     PublicServiceBindingView, PublicServiceConfig,
-    PublicServiceSource, PublicServiceSummary, PublicServiceView,
+    PublicServiceSource, PublicServiceSummary,
+    PublicServiceUsageReport, PublicServiceView,
     UnbindPublicServiceRequest,
   },
 };
 
 pub use args::PubSvcCmd;
-use args::{build_add_request, merge_edit_request};
+use build::{build_add_request, merge_edit_request};
 
 use crate::{
   client::{CliResult, Client, seg},
@@ -123,6 +125,43 @@ fn print_view(v: &PublicServiceView) {
         println!("Admin 端点：{ep}");
       }
     }
+    PublicServiceConfig::Postgres(cfg) => {
+      println!(
+        "Postgres：admin_user={}  admin_db={}  prefix={}",
+        cfg.admin_user, cfg.admin_db, cfg.db_prefix
+      );
+      if let Some(c) = &cfg.container {
+        println!("子容器：{c}");
+      }
+      if let Some(m) = &cfg.ssl_mode {
+        println!("SSL 模式：{m}");
+      }
+    }
+    PublicServiceConfig::Redis(cfg) => {
+      println!(
+        "Redis：default_db={}  tls={}  acl={}",
+        cfg.default_db, cfg.tls, cfg.acl_rules
+      );
+      if let Some(c) = &cfg.container {
+        println!("子容器：{c}");
+      }
+    }
+    PublicServiceConfig::Llm(cfg) => {
+      println!(
+        "LLM：mode={}  admin_token_secret={}",
+        cfg.admin_mode.as_str(),
+        cfg.admin_token_secret
+      );
+      if let Some(ep) = &cfg.endpoint {
+        println!("端点：{ep}");
+      }
+      if let Some(b) = cfg.default_max_budget {
+        println!("默认预算上限：${b:.2}");
+      }
+      if !cfg.default_models.is_empty() {
+        println!("默认允许模型：{}", cfg.default_models.join(", "));
+      }
+    }
   }
   if v.bindings.is_empty() {
     println!("绑定应用：无");
@@ -168,6 +207,69 @@ fn print_bind_result(res: &BindPublicServiceResult) {
   print_bind_summary(res);
   if let Some(plan) = &res.plan {
     print::plan(plan);
+  }
+}
+
+fn format_bytes(bytes: u64) -> String {
+  const KIB: f64 = 1024.0;
+  const MIB: f64 = KIB * 1024.0;
+  const GIB: f64 = MIB * 1024.0;
+  let b = bytes as f64;
+  if b >= GIB {
+    format!("{:.2} GiB", b / GIB)
+  } else if b >= MIB {
+    format!("{:.2} MiB", b / MIB)
+  } else if b >= KIB {
+    format!("{:.1} KiB", b / KIB)
+  } else {
+    format!("{bytes} B")
+  }
+}
+
+fn print_usage(report: &PublicServiceUsageReport) {
+  if report.items.is_empty() {
+    println!("当前没有可统计的公共服务绑定");
+    return;
+  }
+  for it in &report.items {
+    let mut cols = Vec::new();
+    if let Some(r) = &it.resource {
+      cols.push(format!("resource={r}"));
+    }
+    if let Some(b) = it.bytes {
+      cols.push(format!("size={}", format_bytes(b)));
+    }
+    if let Some(n) = it.objects {
+      cols.push(format!("items={n}"));
+    }
+    if let Some(c) = it.connections {
+      cols.push(format!("conn={c}"));
+    }
+    if let Some(r) = it.requests {
+      cols.push(format!("req={r}"));
+    }
+    if let Some(s) = it.spend_usd {
+      cols.push(format!("spend=${s:.4}"));
+    }
+    if let Some(b) = it.budget_usd {
+      cols.push(format!("budget=${b:.2}"));
+    }
+    if it.cached {
+      cols.push("[缓存]".into());
+    }
+    if let Some(n) = &it.note {
+      cols.push(format!("({n})"));
+    }
+    if let Some(e) = &it.error {
+      cols.push(format!("[错误: {e}]"));
+    }
+    println!(
+      "{} -> {}  [{}]  {}",
+      it.provider,
+      it.service,
+      it.kind.as_str(),
+      cols.join("  ")
+    );
   }
 }
 
@@ -254,6 +356,31 @@ pub async fn run(
       });
       Ok(())
     }
+    PubSvcCmd::Usage {
+      provider,
+      service,
+      cached,
+    } => {
+      let mut qs = Vec::new();
+      if let Some(s) = service {
+        qs.push(format!("service={}", seg(&s)));
+      }
+      if cached {
+        qs.push("cached=true".into());
+      }
+      let base = match provider {
+        Some(p) => format!("/api/public-services/{}/usage", seg(&p)),
+        None => "/api/public-services/usage".into(),
+      };
+      let path = if qs.is_empty() {
+        base
+      } else {
+        format!("{base}?{}", qs.join("&"))
+      };
+      let report: PublicServiceUsageReport = c.get(&path).await?;
+      out(j, &report, print_usage);
+      Ok(())
+    }
     PubSvcCmd::Bind(args) => {
       let args = *args;
       let req = BindPublicServiceRequest {
@@ -265,6 +392,13 @@ pub async fn run(
         bucket: args.bucket,
         access_key_secret: args.access_key_secret,
         secret_key_secret: args.secret_key_secret,
+        database: args.database,
+        db_user: args.db_user,
+        key_prefix: args.key_prefix,
+        redis_db: args.redis_db,
+        max_budget: args.max_budget,
+        models: args.models,
+        model: args.model,
         overwrite_env: args.overwrite_env,
         dry_run: args.dry_run,
         note: args.apply.note.clone(),
@@ -442,5 +576,105 @@ mod tests {
         ..
       }) if name == "blog"
     ));
+  }
+
+  #[test]
+  fn pubsvc_p29_5_cli_parses_postgres_redis_llm_and_usage() {
+    let pg = parse_cli(&[
+      "wharf",
+      "pubsvc",
+      "add",
+      "pg",
+      "--kind",
+      "postgres",
+      "--service",
+      "pg-main",
+      "--admin-user",
+      "postgres",
+      "--db-prefix",
+      "app_",
+      "--ssl-mode",
+      "require",
+    ]);
+    let Command::PubSvc(PubSvcCmd::Add(pg_args)) = pg.command else {
+      panic!("expected pubsvc add postgres");
+    };
+    let pg_req = build_add_request(&pg_args).unwrap();
+    assert!(matches!(
+      pg_req.config,
+      PublicServiceConfig::Postgres(ref c)
+        if c.db_prefix == "app_" && c.ssl_mode.as_deref() == Some("require")
+    ));
+
+    let llm = parse_cli(&[
+      "wharf",
+      "pubsvc",
+      "add",
+      "ai",
+      "--kind",
+      "llm",
+      "--external",
+      "--endpoint",
+      "https://llm.example.test",
+      "--llm-mode",
+      "one_api",
+      "--admin-token-secret",
+      "ONEAPI_TOK",
+      "--default-max-budget",
+      "10",
+      "--default-model",
+      "gpt-4o-mini",
+    ]);
+    let Command::PubSvc(PubSvcCmd::Add(llm_args)) = llm.command
+    else {
+      panic!("expected pubsvc add llm");
+    };
+    let llm_req = build_add_request(&llm_args).unwrap();
+    assert!(matches!(
+      llm_req.config,
+      PublicServiceConfig::Llm(ref c)
+        if c.default_max_budget == Some(10.0)
+          && c.default_models == vec!["gpt-4o-mini".to_string()]
+    ));
+
+    let usage = parse_cli(&[
+      "wharf",
+      "pubsvc",
+      "usage",
+      "pg",
+      "--service",
+      "blog",
+      "--cached",
+    ]);
+    assert!(matches!(
+      usage.command,
+      Command::PubSvc(PubSvcCmd::Usage {
+        provider: Some(p),
+        service: Some(s),
+        cached: true,
+      }) if p == "pg" && s == "blog"
+    ));
+
+    let bad_llm = parse_cli(&[
+      "wharf",
+      "pubsvc",
+      "add",
+      "ai",
+      "--kind",
+      "llm",
+      "--external",
+      "--endpoint",
+      "https://llm.example.test",
+      "--admin-token-secret",
+      "ONEAPI_TOK",
+      "--container",
+      "pg",
+    ]);
+    let Command::PubSvc(PubSvcCmd::Add(bad_llm_args)) =
+      bad_llm.command
+    else {
+      panic!("expected pubsvc add llm");
+    };
+    assert!(build_add_request(&bad_llm_args).is_err());
   }
 }

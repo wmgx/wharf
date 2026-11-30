@@ -4,13 +4,22 @@
 //! `ServiceSpec` hash；所有写路由由全局 `core_move` 写闸门保护，GET 路由严格纯只读。
 
 mod bindings;
+mod exec;
+pub mod llm;
+pub mod postgres;
+pub mod redis;
 pub mod s3;
 mod s3_sigv4;
 pub mod smtp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_p29_5;
+#[cfg(test)]
 mod tests_s3;
+#[cfg(test)]
+mod tests_usage;
+mod usage;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -38,6 +47,7 @@ use wharf_api_types::{
 pub(crate) use bindings::BriefQuery;
 pub(crate) use bindings::revoke_binding_step;
 pub use bindings::{bind, list_bindings, unbind};
+pub use usage::{USAGE_MIGRATION, get_provider_usage, get_usage};
 
 use crate::{
   api::{ApiResult, check_secret_name, service_not_found},
@@ -124,6 +134,21 @@ impl PublicServiceBindingRow {
       PublicServiceKind::S3 => self
         .config
         .get("bucket")
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      PublicServiceKind::Postgres => self
+        .config
+        .get("database")
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      PublicServiceKind::Redis => self
+        .config
+        .get("key_prefix")
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      PublicServiceKind::Llm => self
+        .config
+        .get("key_alias")
         .and_then(Value::as_str)
         .map(str::to_string),
     }
@@ -377,7 +402,7 @@ pub async fn list(
     Some(raw) => {
       Some(PublicServiceKind::parse(raw).ok_or_else(|| {
         ApiError::invalid(format!(
-          "不支持的公共服务类型 {raw}（支持 smtp、s3）"
+          "不支持的公共服务类型 {raw}（支持 smtp、s3、postgres、redis、llm）"
         ))
       })?)
     }

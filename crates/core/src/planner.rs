@@ -1998,6 +1998,68 @@ fn pubsvc_revoke_meta(
         )
       }
     }
+    wharf_api_types::public_service::PublicServiceKind::Postgres => {
+      let db = resource.as_deref().unwrap_or("(未记录)");
+      if purge_entity {
+        (
+          format!(
+            "吊销公共服务 {} 为 {} 分配的 Postgres 角色与受控密钥，并永久删除数据库 {db}",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 的 Postgres 数据库 {db} 将被永久删除（DROP DATABASE），不可恢复",
+            binding.provider
+          )),
+        )
+      } else {
+        (
+          format!(
+            "吊销公共服务 {} 为 {} 分配的 Postgres 角色与受控密钥（数据库 {db} 默认保留）",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 的 Postgres 数据库 {db} 默认保留；如需连库一起删除，请加 --purge-public-data 并确认",
+            binding.provider
+          )),
+        )
+      }
+    }
+    wharf_api_types::public_service::PublicServiceKind::Redis => {
+      let prefix = resource.as_deref().unwrap_or("(未记录)");
+      if purge_entity {
+        (
+          format!(
+            "删除公共服务 {} 为 {} 分配的 Redis ACL 用户与受控密钥，并清空前缀 {prefix}* 键数据",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 下匹配前缀 {prefix}* 的 Redis 键将被清空（UNLINK），不可恢复",
+            binding.provider
+          )),
+        )
+      } else {
+        (
+          format!(
+            "删除公共服务 {} 为 {} 分配的 Redis ACL 用户与受控密钥（前缀 {prefix}* 数据默认保留）",
+            binding.provider, binding.service
+          ),
+          Some(format!(
+            "公共服务 {} 前缀 {prefix}* 的 Redis 数据默认保留；如需一并清空，请加 --purge-public-data 并确认",
+            binding.provider
+          )),
+        )
+      }
+    }
+    wharf_api_types::public_service::PublicServiceKind::Llm => {
+      let alias = resource.as_deref().unwrap_or("(未记录)");
+      (
+        format!(
+          "吊销公共服务 {} 为 {} 签发的 LLM 虚拟 key（{alias}）与受控密钥",
+          binding.provider, binding.service
+        ),
+        None,
+      )
+    }
   };
   let title = if purge_entity {
     format!(

@@ -18,7 +18,7 @@ use wharf_api_types::{
   plan::{Plan, PlanRequest},
   public_service::{
     BindPublicServiceRequest, BindPublicServiceResult,
-    PublicServiceBindingView, PublicServiceConfig, S3AdminMode,
+    PublicServiceBindingView, PublicServiceConfig,
     UnbindPublicServiceRequest,
   },
   spec::Change,
@@ -28,7 +28,11 @@ use wharf_api_types::{
 
 use super::{
   PublicServiceBindingRow, PublicServiceRow, SECRET_PREFIX,
-  load_bindings, require_unscoped, s3, smtp,
+  exec::{
+    ProvisionCtx, RevokeCtx, RollbackRemote,
+    rollback_remote_provision,
+  },
+  llm, load_bindings, postgres, redis, require_unscoped, s3, smtp,
 };
 use crate::{
   api::{ApiResult, service_not_found},
@@ -112,14 +116,19 @@ fn check_env_collisions(
 fn preview_secret_names(
   env_vars: &BTreeMap<String, String>,
 ) -> Vec<String> {
-  env_vars
-    .values()
-    .filter_map(|v| {
-      v.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
-    })
-    .filter(|s| s.starts_with(SECRET_PREFIX))
-    .map(str::to_string)
-    .collect()
+  let mut out = Vec::new();
+  for val in env_vars.values() {
+    for inner in wharf_api_types::references::placeholders(val) {
+      if let Ok(Some(ph)) =
+        wharf_api_types::references::parse_placeholder(inner, false)
+        && ph.name.starts_with(SECRET_PREFIX)
+        && !out.iter().any(|s| s == ph.name)
+      {
+        out.push(ph.name.to_string());
+      }
+    }
+  }
+  out
 }
 
 struct PreparedProvision {
@@ -128,19 +137,52 @@ struct PreparedProvision {
   secrets_to_store: Vec<(String, String)>,
   secret_names: Vec<String>,
   warnings: Vec<String>,
-  rollback_garage_key: Option<String>,
+  rollback: RollbackRemote,
+}
+
+fn finish_prepared<T: serde::Serialize>(
+  data: &T,
+  env_vars: BTreeMap<String, String>,
+  secrets_to_store: Vec<(String, String)>,
+  warnings: Vec<String>,
+  rollback: RollbackRemote,
+  dry_run: bool,
+) -> Result<PreparedProvision, ApiError> {
+  let secret_names = if dry_run {
+    preview_secret_names(&env_vars)
+  } else {
+    secrets_to_store.iter().map(|(k, _)| k.clone()).collect()
+  };
+  let config_val = serde_json::to_value(data)
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+  Ok(PreparedProvision {
+    config_val,
+    env_vars,
+    secrets_to_store,
+    secret_names,
+    warnings,
+    rollback,
+  })
 }
 
 async fn run_adapter_prepare(
+  state: &AppState,
   provider_name: &str,
   provider: &PublicServiceRow,
   req: &BindPublicServiceRequest,
   snap: &Snapshot,
   dry_run: bool,
 ) -> Result<PreparedProvision, ApiError> {
+  let cancel = CancellationToken::new();
+  let ctx = ProvisionCtx {
+    state,
+    snap,
+    dry_run,
+    cancel: &cancel,
+  };
   match &provider.config {
     PublicServiceConfig::Smtp(cfg) => {
-      let prep = smtp::prepare_bind(
+      let p = smtp::prepare_bind(
         provider_name,
         &provider.source,
         cfg,
@@ -148,29 +190,18 @@ async fn run_adapter_prepare(
         snap,
         dry_run,
       )?;
-      let secret_names = if dry_run {
-        preview_secret_names(&prep.data.env_vars)
-      } else {
-        prep
-          .secrets_to_store
-          .iter()
-          .map(|(k, _)| k.clone())
-          .collect()
-      };
-      let env_vars = prep.data.env_vars.clone();
-      let config_val = serde_json::to_value(&prep.data)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-      Ok(PreparedProvision {
-        config_val,
-        env_vars,
-        secrets_to_store: prep.secrets_to_store,
-        secret_names,
-        warnings: prep.warnings,
-        rollback_garage_key: None,
-      })
+      let env = p.data.env_vars.clone();
+      finish_prepared(
+        &p.data,
+        env,
+        p.secrets_to_store,
+        p.warnings,
+        RollbackRemote::None,
+        dry_run,
+      )
     }
     PublicServiceConfig::S3(cfg) => {
-      let prep = s3::prepare_bind(
+      let p = s3::prepare_bind(
         provider_name,
         &provider.source,
         cfg,
@@ -179,27 +210,74 @@ async fn run_adapter_prepare(
         dry_run,
       )
       .await?;
-      let secret_names = if dry_run {
-        preview_secret_names(&prep.data.env_vars)
-      } else {
-        prep
-          .secrets_to_store
-          .iter()
-          .map(|(k, _)| k.clone())
-          .collect()
-      };
-      let env_vars = prep.data.env_vars.clone();
-      let rollback_garage_key = prep.data.garage_key_id.clone();
-      let config_val = serde_json::to_value(&prep.data)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-      Ok(PreparedProvision {
-        config_val,
-        env_vars,
-        secrets_to_store: prep.secrets_to_store,
-        secret_names,
-        warnings: prep.warnings,
-        rollback_garage_key,
-      })
+      let env = p.data.env_vars.clone();
+      let rb = p
+        .data
+        .garage_key_id
+        .clone()
+        .map_or(RollbackRemote::None, RollbackRemote::GarageKey);
+      finish_prepared(
+        &p.data,
+        env,
+        p.secrets_to_store,
+        p.warnings,
+        rb,
+        dry_run,
+      )
+    }
+    PublicServiceConfig::Postgres(cfg) => {
+      let p =
+        postgres::prepare_bind(&ctx, provider, cfg, req).await?;
+      let env = p.data.env_vars.clone();
+      let rb =
+        p.created_role.map_or(RollbackRemote::None, |username| {
+          RollbackRemote::PostgresRole {
+            database: p.data.database.clone(),
+            username,
+          }
+        });
+      finish_prepared(
+        &p.data,
+        env,
+        p.secrets_to_store,
+        p.warnings,
+        rb,
+        dry_run,
+      )
+    }
+    PublicServiceConfig::Redis(cfg) => {
+      let p = redis::prepare_bind(&ctx, provider, cfg, req).await?;
+      let env = p.data.env_vars.clone();
+      let rb =
+        p.created_acl_user.map_or(RollbackRemote::None, |acl_user| {
+          RollbackRemote::RedisUser {
+            acl_user,
+            key_prefix: p.data.key_prefix.clone(),
+          }
+        });
+      finish_prepared(
+        &p.data,
+        env,
+        p.secrets_to_store,
+        p.warnings,
+        rb,
+        dry_run,
+      )
+    }
+    PublicServiceConfig::Llm(cfg) => {
+      let p = llm::prepare_bind(&ctx, provider, cfg, req).await?;
+      let env = p.data.env_vars.clone();
+      let rb = p
+        .created_key_id
+        .map_or(RollbackRemote::None, RollbackRemote::LlmKey);
+      finish_prepared(
+        &p.data,
+        env,
+        p.secrets_to_store,
+        p.warnings,
+        rb,
+        dry_run,
+      )
     }
   }
 }
@@ -266,10 +344,16 @@ pub async fn bind(
     );
   }
 
-  // 先做纯预览校验环境变量冲突，避免先建远端桶后因本地冲突失败。
-  let preview =
-    run_adapter_prepare(&provider_name, &provider, &req, &snap, true)
-      .await?;
+  // 先做纯预览校验环境变量冲突，避免先建远端账号/桶后因本地冲突失败。
+  let preview = run_adapter_prepare(
+    &s,
+    &provider_name,
+    &provider,
+    &req,
+    &snap,
+    true,
+  )
+  .await?;
   check_env_collisions(
     &req.service,
     &svc_row.spec.env,
@@ -280,8 +364,15 @@ pub async fn bind(
   let prep = if req.dry_run {
     preview
   } else {
-    run_adapter_prepare(&provider_name, &provider, &req, &snap, false)
-      .await?
+    run_adapter_prepare(
+      &s,
+      &provider_name,
+      &provider,
+      &req,
+      &snap,
+      false,
+    )
+    .await?
   };
 
   let now = now_ms();
@@ -346,12 +437,8 @@ pub async fn bind(
     })
     .await;
   if let Err(err) = store_res {
-    rollback_remote_garage(
-      &provider,
-      prep.rollback_garage_key.as_deref(),
-      &snap,
-    )
-    .await;
+    rollback_remote_provision(&s, &provider, &prep.rollback, &snap)
+      .await;
     return Err(err.into());
   }
   crate::log_redact::refresh(&s.db).await;
@@ -386,15 +473,13 @@ pub async fn bind(
       let _ = delete_binding_and_secrets(
         &s,
         &binding_id,
+        &provider_name,
+        &req.service,
         &prep.secret_names,
       )
       .await;
-      rollback_remote_garage(
-        &provider,
-        prep.rollback_garage_key.as_deref(),
-        &snap,
-      )
-      .await;
+      rollback_remote_provision(&s, &provider, &prep.rollback, &snap)
+        .await;
       return Err(err.into());
     }
   };
@@ -404,15 +489,16 @@ pub async fn bind(
     }
   }
   if let Err(err) = planner::save(&s, &planned).await {
-    let _ =
-      delete_binding_and_secrets(&s, &binding_id, &prep.secret_names)
-        .await;
-    rollback_remote_garage(
-      &provider,
-      prep.rollback_garage_key.as_deref(),
-      &snap,
+    let _ = delete_binding_and_secrets(
+      &s,
+      &binding_id,
+      &provider_name,
+      &req.service,
+      &prep.secret_names,
     )
     .await;
+    rollback_remote_provision(&s, &provider, &prep.rollback, &snap)
+      .await;
     return Err(err.into());
   }
 
@@ -432,45 +518,16 @@ pub async fn bind(
   }))
 }
 
-async fn rollback_remote_garage(
-  provider: &PublicServiceRow,
-  key_id: Option<&str>,
-  snap: &Snapshot,
-) {
-  let Some(key_id) = key_id else { return };
-  let PublicServiceConfig::S3(cfg) = &provider.config else {
-    return;
-  };
-  if cfg.admin_mode != S3AdminMode::Garage {
-    return;
-  }
-  let (Some(admin_ep), Some(tok_name)) = (
-    cfg.admin_endpoint.as_deref(),
-    cfg.admin_token_secret.as_deref(),
-  ) else {
-    return;
-  };
-  let Some(token) = snap.secrets.get(tok_name) else {
-    return;
-  };
-  if let Ok(client) = reqwest::Client::builder()
-    .timeout(std::time::Duration::from_secs(10))
-    .build()
-  {
-    let cancel = CancellationToken::new();
-    let _ = s3::revoke_garage_key(
-      &client, admin_ep, token, key_id, &cancel,
-    )
-    .await;
-  }
-}
-
 async fn delete_binding_and_secrets(
   s: &AppState,
   binding_id: &str,
+  provider: &str,
+  service: &str,
   secret_names: &[String],
 ) -> Result<(), ApiError> {
   let bid = binding_id.to_string();
+  let prov = provider.to_string();
+  let svc = service.to_string();
   let secrets = secret_names.to_vec();
   s.db
     .call(move |c| {
@@ -478,6 +535,11 @@ async fn delete_binding_and_secrets(
       tx.execute(
         "DELETE FROM public_service_bindings WHERE id = ?1",
         [bid],
+      )
+      .map_err(sql_err)?;
+      tx.execute(
+        "DELETE FROM public_service_usage_cache WHERE provider = ?1 AND service = ?2",
+        params![prov, svc],
       )
       .map_err(sql_err)?;
       for sec in secrets {
@@ -595,6 +657,12 @@ pub(crate) async fn revoke_binding_step(
   };
   if let Some(provider) = snap.public_services.get(&binding.provider)
   {
+    let rctx = RevokeCtx {
+      state,
+      snap,
+      purge_data,
+      cancel,
+    };
     match &provider.config {
       PublicServiceConfig::Smtp(_) => {
         progress(format!(
@@ -628,9 +696,59 @@ pub(crate) async fn revoke_binding_step(
         )
         .await?;
       }
+      PublicServiceConfig::Postgres(cfg) => {
+        let data: postgres::PostgresBindingData =
+          serde_json::from_value(binding.config.clone())
+            .unwrap_or_default();
+        if purge_data {
+          progress(format!(
+            "删除 Postgres 数据库 {} 与角色 {}",
+            data.database, data.username
+          ));
+        } else {
+          progress(format!(
+            "吊销 Postgres 角色 {}（保留数据库 {}）",
+            data.username, data.database
+          ));
+        }
+        postgres::revoke_remote(&rctx, provider, cfg, &data).await?;
+      }
+      PublicServiceConfig::Redis(cfg) => {
+        let data: redis::RedisBindingData =
+          serde_json::from_value(binding.config.clone())
+            .unwrap_or_default();
+        if purge_data {
+          progress(format!(
+            "清空 Redis 前缀 {}* 键数据并删除 ACL 用户 {}",
+            data.key_prefix, data.acl_user
+          ));
+        } else {
+          progress(format!(
+            "删除 Redis ACL 用户 {}（保留前缀 {}* 数据）",
+            data.acl_user, data.key_prefix
+          ));
+        }
+        redis::revoke_remote(&rctx, provider, cfg, &data).await?;
+      }
+      PublicServiceConfig::Llm(cfg) => {
+        let data: llm::LlmBindingData =
+          serde_json::from_value(binding.config.clone())
+            .unwrap_or_default();
+        progress(format!(
+          "吊销 LLM 公共服务 {} 为 {} 签发的虚拟 key（{}）",
+          binding.provider, binding.service, data.key_alias
+        ));
+        llm::revoke_remote(&rctx, provider, cfg, &data).await?;
+      }
     }
   }
-  delete_binding_and_secrets(state, &binding.id, &binding.secrets)
-    .await?;
+  delete_binding_and_secrets(
+    state,
+    &binding.id,
+    &binding.provider,
+    &binding.service,
+    &binding.secrets,
+  )
+  .await?;
   Ok(())
 }

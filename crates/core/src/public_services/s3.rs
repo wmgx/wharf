@@ -16,7 +16,8 @@ use wharf_api_types::{
 };
 
 use super::s3_sigv4::{
-  SigV4Target, empty_and_delete_bucket, ensure_bucket,
+  BucketUsage, SigV4Target, bucket_usage, empty_and_delete_bucket,
+  ensure_bucket,
 };
 use crate::{snapshot::Snapshot, world::ServiceRow};
 
@@ -656,4 +657,50 @@ pub async fn revoke_remote(
     }
   }
   Ok(())
+}
+
+/// 统计 S3 绑定对应存储桶的对象数量与占用字节数。
+pub(super) async fn collect_usage(
+  source: &PublicServiceSource,
+  cfg: &S3ProviderConfig,
+  binding: &S3BindingData,
+  binding_secrets: &[String],
+  snap: &Snapshot,
+  cancel: &CancellationToken,
+) -> Result<BucketUsage, ApiError> {
+  let (_, http_endpoint) = resolve_endpoints(source, cfg, snap)?;
+  let (ak, sk) = binding_secrets
+    .first()
+    .zip(binding_secrets.get(1))
+    .and_then(|(ak_name, sk_name)| {
+      Some((
+        snap.secrets.get(ak_name)?.as_str(),
+        snap.secrets.get(sk_name)?.as_str(),
+      ))
+    })
+    .or_else(|| {
+      Some((
+        snap
+          .secrets
+          .get(cfg.access_key_secret.as_deref()?)?
+          .as_str(),
+        snap
+          .secrets
+          .get(cfg.secret_key_secret.as_deref()?)?
+          .as_str(),
+      ))
+    })
+    .ok_or_else(|| {
+      ApiError::invalid(
+        "缺少用于读取 S3 桶占用的 Access Key / Secret Key",
+      )
+    })?;
+  let client = s3_client()?;
+  let target = SigV4Target {
+    endpoint: &http_endpoint,
+    region: &cfg.region,
+    access_key: ak,
+    secret_key: sk,
+  };
+  bucket_usage(&client, target, &binding.bucket, cancel).await
 }

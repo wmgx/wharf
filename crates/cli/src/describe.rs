@@ -556,6 +556,7 @@ fn effect(
       | "backup extract"
       | "recipe export"
       | "pubsvc bindings"
+      | "pubsvc usage"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -741,6 +742,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "pubsvc list" => "public_service_summary",
     "pubsvc show" | "pubsvc add" | "pubsvc edit" => "public_service",
     "pubsvc bindings" => "public_service_binding",
+    "pubsvc usage" => "public_service_usage",
     "pubsvc bind" => "public_service_bind_result",
     "pubsvc unbind" => "plan",
     _ => return None,
@@ -1230,6 +1232,12 @@ mod tests {
     assert_eq!(
       find("wharf pubsvc bindings")["returns"],
       "public_service_binding"
+    );
+    assert_eq!(find("wharf pubsvc usage")["effect"], "read");
+    assert_eq!(find("wharf pubsvc usage")["perms"], json!(["read"]));
+    assert_eq!(
+      find("wharf pubsvc usage")["returns"],
+      "public_service_usage"
     );
     assert_eq!(find("wharf pubsvc bind")["effect"], "plan");
     assert_eq!(

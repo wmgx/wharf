@@ -3,6 +3,7 @@
 //! 公共服务本体（SMTP 中继、MinIO/RustFS/Garage/R2 等）仍按普通 Wharf 服务或外部地址运行，
 //! Wharf 只负责登记提供方、为消费应用开账号/桶、写入受限密钥并经标准 Plan 注入环境变量。
 
+mod extended;
 mod validate;
 
 use std::collections::BTreeMap;
@@ -13,6 +14,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::Plan;
 
+pub use extended::{
+  LlmAdminMode, LlmProviderConfig, PostgresProviderConfig,
+  PublicServiceUsageItem, PublicServiceUsageReport,
+  RedisProviderConfig, derive_pg_ident, validate_budget,
+  validate_pg_ident, validate_redis_acl_rules,
+  validate_redis_key_prefix, validate_redis_user,
+};
 pub use validate::{
   PUBSVC_SECRET_PREFIX, pubsvc_secret_name, validate_bucket_name,
   validate_env_prefix,
@@ -34,7 +42,7 @@ fn default_s3_bucket_prefix() -> String {
   "wharf-".into()
 }
 
-/// 公共服务类型（29-4 首批支持 SMTP 与对象存储 S3，预留 29-5 数据库/大模型扩展）。
+/// 公共服务类型（支持 SMTP、S3、Postgres、Redis 与统一大模型出口 LLM）。
 #[derive(
   Debug,
   Clone,
@@ -51,6 +59,9 @@ fn default_s3_bucket_prefix() -> String {
 pub enum PublicServiceKind {
   Smtp,
   S3,
+  Postgres,
+  Redis,
+  Llm,
 }
 
 impl PublicServiceKind {
@@ -58,6 +69,9 @@ impl PublicServiceKind {
     match self {
       Self::Smtp => "smtp",
       Self::S3 => "s3",
+      Self::Postgres => "postgres",
+      Self::Redis => "redis",
+      Self::Llm => "llm",
     }
   }
 
@@ -65,12 +79,15 @@ impl PublicServiceKind {
     match raw.trim().to_ascii_lowercase().as_str() {
       "smtp" => Some(Self::Smtp),
       "s3" => Some(Self::S3),
+      "postgres" | "pg" => Some(Self::Postgres),
+      "redis" => Some(Self::Redis),
+      "llm" => Some(Self::Llm),
       _ => None,
     }
   }
 
   pub fn has_data_entity(self) -> bool {
-    matches!(self, Self::S3)
+    matches!(self, Self::S3 | Self::Postgres | Self::Redis)
   }
 }
 
@@ -243,12 +260,15 @@ impl Default for S3ProviderConfig {
 
 /// 公共服务类型专属配置。
 #[derive(
-  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PublicServiceConfig {
   Smtp(SmtpProviderConfig),
   S3(S3ProviderConfig),
+  Postgres(PostgresProviderConfig),
+  Redis(RedisProviderConfig),
+  Llm(LlmProviderConfig),
 }
 
 impl PublicServiceConfig {
@@ -256,21 +276,33 @@ impl PublicServiceConfig {
     match self {
       Self::Smtp(_) => PublicServiceKind::Smtp,
       Self::S3(_) => PublicServiceKind::S3,
+      Self::Postgres(_) => PublicServiceKind::Postgres,
+      Self::Redis(_) => PublicServiceKind::Redis,
+      Self::Llm(_) => PublicServiceKind::Llm,
     }
   }
 
   /// 返回该提供方引用的全部 Wharf 普通密钥名（去重保序）。
   pub fn secret_refs(&self) -> Vec<&str> {
-    let candidates: &[Option<&str>] = match self {
-      Self::Smtp(c) => &[c.password_secret.as_deref()],
-      Self::S3(c) => &[
+    let candidates: [Option<&str>; 3] = match self {
+      Self::Smtp(c) => [c.password_secret.as_deref(), None, None],
+      Self::S3(c) => [
         c.access_key_secret.as_deref(),
         c.secret_key_secret.as_deref(),
         c.admin_token_secret.as_deref(),
       ],
+      Self::Postgres(c) => {
+        [c.admin_password_secret.as_deref(), None, None]
+      }
+      Self::Redis(c) => {
+        [c.admin_password_secret.as_deref(), None, None]
+      }
+      Self::Llm(c) => {
+        [Some(c.admin_token_secret.as_str()), None, None]
+      }
     };
     let mut out = Vec::new();
-    for name in candidates.iter().flatten().copied() {
+    for name in candidates.into_iter().flatten() {
       if !name.is_empty() && !out.contains(&name) {
         out.push(name);
       }
@@ -281,7 +313,7 @@ impl PublicServiceConfig {
 
 /// 登记或更新公共服务提供方的请求体。
 #[derive(
-  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct SavePublicServiceRequest {
   pub name: String,
@@ -337,7 +369,7 @@ pub struct PublicServiceBindingView {
 
 /// 公共服务详情响应。
 #[derive(
-  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct PublicServiceView {
   pub name: String,
@@ -356,18 +388,11 @@ pub struct PublicServiceView {
 
 /// 将消费服务绑定到公共服务的请求体。
 #[derive(
-  Debug,
-  Clone,
-  Default,
-  PartialEq,
-  Eq,
-  Serialize,
-  Deserialize,
-  JsonSchema,
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct BindPublicServiceRequest {
   pub service: String,
-  /// 自定义注入环境变量前缀（SMTP 默认 `SMTP_`，S3 默认 `S3_`）。
+  /// 自定义注入环境变量前缀（SMTP 默认 `SMTP_`，S3 默认 `S3_`，Redis 默认 `REDIS_`，LLM 默认 `OPENAI_`，Postgres 默认无前缀）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub env_prefix: Option<String>,
   /// SMTP 发件人覆盖（默认 `<service>@<from_domain>` 或 `default_from`）。
@@ -388,6 +413,27 @@ pub struct BindPublicServiceRequest {
   /// S3 `sigv4` 模式下可选指定该应用独立 Secret Key 密钥名。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub secret_key_secret: Option<String>,
+  /// Postgres 库名覆盖（默认 `<db_prefix><service>`，转下划线）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub database: Option<String>,
+  /// Postgres 角色名覆盖（默认与库名一致）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub db_user: Option<String>,
+  /// Redis 键前缀覆盖（默认 `<service>:`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub key_prefix: Option<String>,
+  /// Redis 逻辑库编号覆盖（`0..=15`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub redis_db: Option<u8>,
+  /// LLM 虚拟 key 预算上限覆盖（美元）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_budget: Option<f64>,
+  /// LLM 虚拟 key 允许的模型白名单覆盖。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub models: Vec<String>,
+  /// LLM 注入到 `{prefix}MODEL` 的默认模型名（可选）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub model: Option<String>,
   /// 消费服务已有同名环境变量时允许覆盖。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub overwrite_env: bool,
