@@ -6,6 +6,7 @@
 //!   别人的记录要确认接管；
 //! - Pages 的域名走常规 DNS（CNAME 到 `<项目>.pages.dev`），再在项目上绑定。
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wharf_api_types::{
   ApiError,
@@ -13,10 +14,10 @@ use wharf_api_types::{
   plan::{Action, Impact, Layer},
   spec::{EdgeAppSpec, EdgeKind},
 };
-use wharf_providers::{Owner, RemoteRecord};
+use wharf_providers::{EdgeEnvVar, Owner, RemoteRecord};
 
 use crate::{
-  db::EdgeDomainRow,
+  db::{EdgeDomainRow, EdgeRouteRow},
   edge::{account, provider_kind},
   planner::{Builder, DnsSpec, RemoteRef, Step},
   snapshot::{self, Snapshot},
@@ -32,7 +33,57 @@ pub async fn edge_items(
   desired: &World,
 ) -> Result<(), ApiError> {
   deploy_items(state, b, snap, current, desired).await?;
-  domain_items(b, snap, desired).await
+  env_items(b, snap, desired)?;
+  domain_items(b, snap, desired).await?;
+  route_items(b, snap, desired);
+  Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EdgeEnvState {
+  pub hash: String,
+  #[serde(default)]
+  pub keys: Vec<String>,
+}
+
+pub fn env_key(app: &str) -> String {
+  format!("edge.env.{app}")
+}
+
+pub fn parse_env_state(raw: &str) -> EdgeEnvState {
+  serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub fn env_fingerprint(
+  name: &str,
+  spec: &EdgeAppSpec,
+  vars: &[EdgeEnvVar],
+) -> String {
+  let entries: Vec<_> = vars
+    .iter()
+    .map(|v| json!([v.name, v.value, v.secret]))
+    .collect();
+  crate::render::hash(
+    &json!({
+      "account": spec.account,
+      "kind": spec.kind,
+      "project": spec.project_name(name),
+      "env": entries,
+    })
+    .to_string(),
+  )
+}
+
+pub fn encode_env_state(
+  name: &str,
+  spec: &EdgeAppSpec,
+  vars: &[EdgeEnvVar],
+) -> String {
+  serde_json::to_string(&EdgeEnvState {
+    hash: env_fingerprint(name, spec, vars),
+    keys: vars.iter().map(|v| v.name.clone()).collect(),
+  })
+  .unwrap_or_default()
 }
 
 /// 发布开始时写入，成功后换成配置指纹；停在这个值说明上次发布没做完。
@@ -131,10 +182,145 @@ async fn deploy_items(
       Step::EdgeDeploy {
         app: name.clone(),
         commit,
+        branch: None,
+        upload_only: false,
+        source: None,
+        message: None,
       },
     );
   }
   Ok(())
+}
+
+fn env_items(
+  b: &mut Builder,
+  snap: &Snapshot,
+  desired: &World,
+) -> Result<(), ApiError> {
+  for (name, app) in &desired.edge_apps {
+    let previous =
+      snap.edge_env.get(name).map(|s| parse_env_state(s));
+    if app.spec.env.is_empty() && previous.is_none() {
+      continue;
+    }
+    let vars = crate::edge::resolve_env(&app.spec, &snap.secrets)?;
+    let hash = env_fingerprint(name, &app.spec, &vars);
+    if !app.spec.env.is_empty()
+      && previous.as_ref().is_some_and(|p| p.hash == hash)
+    {
+      continue;
+    }
+    let keys: Vec<&str> =
+      vars.iter().map(|v| v.name.as_str()).collect();
+    let secrets: Vec<&str> = vars
+      .iter()
+      .filter(|v| v.secret)
+      .map(|v| v.name.as_str())
+      .collect();
+    let id = b.item(
+      format!("{KIND_EDGE}/{name}"),
+      Layer::Edge,
+      if previous.is_some() {
+        Action::Update
+      } else {
+        Action::Create
+      },
+      None,
+      Some(json!({
+        "env_keys": keys,
+        "secret_keys": secrets,
+      })),
+      vec![],
+      format!(
+        "同步边缘应用环境变量（{} 项，其中加密密钥 {} 项）",
+        vars.len(),
+        secrets.len()
+      ),
+    );
+    b.step(
+      vec![id],
+      format!("同步 {name} 的环境变量"),
+      Step::EdgeSyncEnv { app: name.clone() },
+    );
+  }
+  Ok(())
+}
+
+fn wanted_routes(desired: &World) -> Vec<EdgeRouteRow> {
+  desired
+    .edge_apps
+    .iter()
+    .flat_map(|(name, app)| {
+      app.spec.routes.iter().map(move |pattern| EdgeRouteRow {
+        pattern: pattern.clone(),
+        app: name.clone(),
+        account: app.spec.account.clone(),
+        project: app.spec.project_name(name).to_string(),
+        remote_id: String::new(),
+      })
+    })
+    .collect()
+}
+
+fn route_items(b: &mut Builder, snap: &Snapshot, desired: &World) {
+  let wanted = wanted_routes(desired);
+  for row in &snap.edge_routes {
+    let same = |w: &EdgeRouteRow| {
+      w.pattern == row.pattern
+        && w.account == row.account
+        && w.project == row.project
+    };
+    if wanted.iter().any(same) {
+      continue;
+    }
+    let id = b.item(
+      format!("{KIND_EDGE}/{}", row.app),
+      Layer::Edge,
+      Action::Delete,
+      Some(json!({ "route": row.pattern, "project": row.project })),
+      None,
+      vec![Impact::Downtime],
+      format!(
+        "从 {} 解绑 Worker 子路径路由 {}",
+        row.project, row.pattern
+      ),
+    );
+    b.step(
+      vec![id],
+      format!("解绑路由 {}", row.pattern),
+      Step::EdgeDetachRoute { route: row.clone() },
+    );
+  }
+  for want in &wanted {
+    let exists = snap.edge_routes.iter().any(|r| {
+      r.pattern == want.pattern
+        && r.account == want.account
+        && r.project == want.project
+    });
+    if exists {
+      continue;
+    }
+    let id = b.item(
+      format!("{KIND_EDGE}/{}", want.app),
+      Layer::Edge,
+      Action::Create,
+      None,
+      Some(json!({ "route": want.pattern, "project": want.project })),
+      vec![Impact::Public],
+      format!(
+        "绑定 Worker 子路径路由 {} 到 {}",
+        want.pattern, want.project
+      ),
+    );
+    b.step(
+      vec![id],
+      format!("绑定路由 {} 到 {}", want.pattern, want.app),
+      Step::EdgeAttachRoute {
+        pattern: want.pattern.clone(),
+        app: want.app.clone(),
+      },
+    );
+  }
 }
 
 async fn plan_build(
@@ -166,6 +352,15 @@ async fn plan_build(
       return Err(crate::build::old_git_agent(&server));
     }
     b.warnings.push(crate::build::old_agent_warning(&server));
+  }
+  if src.build_image.is_some()
+    && state.hub.is_online(&server)
+    && !state.hub.supports_edge_v2(&server)
+  {
+    state.hub.require_edge_v2(
+      &server,
+      "自定义边缘构建镜像（build_image）",
+    )?;
   }
   let Some(git) = git else { return Ok(None) };
   let fetch = crate::build::code_fetch(
@@ -663,4 +858,181 @@ fn edge_deploy_marks_unmanaged_overwrite_and_public() {
     );
     assert_eq!((action, impacts), (expected, expected_impacts));
   }
+}
+
+#[cfg(test)]
+#[test]
+fn edge_env_sync_tracks_secret_rotation_and_zero_drift() {
+  use std::collections::BTreeMap;
+
+  // 1. 存量空 env 应用零漂移
+  let mut empty_world = World::default();
+  empty_world.edge_apps.insert(
+    "api".into(),
+    crate::world::EdgeRow {
+      spec: serde_json::from_value(json!({
+        "account": "cf", "kind": "worker",
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let snap = Snapshot::default();
+  let mut b = Builder::default();
+  env_items(&mut b, &snap, &empty_world).unwrap();
+  assert!(b.steps.is_empty());
+
+  // 2. 配置明文与 [[SECRET]] 后生成 EdgeSyncEnv 且计划不泄露明文密钥值
+  let spec: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "worker",
+    "env": {"MODE": "prod", "API_KEY": "[[MY_KEY]]"},
+  }))
+  .unwrap();
+  let mut desired = World::default();
+  desired.edge_apps.insert(
+    "api".into(),
+    crate::world::EdgeRow {
+      spec: spec.clone(),
+      version: 1,
+    },
+  );
+  let secrets_v1 =
+    BTreeMap::from([("MY_KEY".into(), "super-secret-v1".into())]);
+  let snap_v1 = Snapshot {
+    secrets: secrets_v1.clone(),
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  env_items(&mut b, &snap_v1, &desired).unwrap();
+  assert_eq!(b.steps.len(), 1);
+  assert!(matches!(
+    &b.steps[0].step,
+    Step::EdgeSyncEnv { app } if app == "api"
+  ));
+  let plan_json = serde_json::to_string(&b.items).unwrap();
+  assert!(!plan_json.contains("super-secret-v1"));
+
+  // 3. 记录同步状态后再次 plan 零漂移
+  let vars_v1 = crate::edge::resolve_env(&spec, &secrets_v1).unwrap();
+  let encoded = encode_env_state("api", &spec, &vars_v1);
+  let snap_synced = Snapshot {
+    secrets: secrets_v1,
+    edge_env: BTreeMap::from([("api".into(), encoded.clone())]),
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  env_items(&mut b, &snap_synced, &desired).unwrap();
+  assert!(b.steps.is_empty());
+
+  // 4. 轮换密钥后自动检测差异并重新计划 EdgeSyncEnv
+  let snap_rotated = Snapshot {
+    secrets: BTreeMap::from([(
+      "MY_KEY".into(),
+      "super-secret-v2".into(),
+    )]),
+    edge_env: BTreeMap::from([("api".into(), encoded)]),
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  env_items(&mut b, &snap_rotated, &desired).unwrap();
+  assert_eq!(b.steps.len(), 1);
+  assert!(matches!(
+    &b.steps[0].step,
+    Step::EdgeSyncEnv { app } if app == "api"
+  ));
+}
+
+#[cfg(test)]
+#[test]
+fn edge_routes_plan_attach_and_detach() {
+  // Pages 配置 routes 被拒绝
+  let mut pages_world = World::default();
+  let pages_spec: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "pages",
+    "routes": ["example.test/api/*"],
+  }))
+  .unwrap();
+  assert!(
+    crate::edge::validate_app(&pages_world, "site", &pages_spec)
+      .is_err()
+  );
+
+  // Worker 正常通过，并生成 attach / detach 步骤
+  let worker_spec: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "worker",
+    "routes": ["example.test/api/*"],
+  }))
+  .unwrap();
+  pages_world.edge_apps.insert(
+    "api".into(),
+    crate::world::EdgeRow {
+      spec: worker_spec,
+      version: 1,
+    },
+  );
+  crate::edge::validate_app(
+    &pages_world,
+    "api",
+    &pages_world.edge_apps["api"].spec,
+  )
+  .unwrap();
+
+  let snap = Snapshot {
+    edge_routes: vec![EdgeRouteRow {
+      pattern: "example.test/old/*".into(),
+      app: "api".into(),
+      account: "cf".into(),
+      project: "api".into(),
+      remote_id: "r1".into(),
+    }],
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  route_items(&mut b, &snap, &pages_world);
+  assert_eq!(b.steps.len(), 2);
+  assert!(matches!(
+    &b.steps[0].step,
+    Step::EdgeDetachRoute { route } if route.pattern == "example.test/old/*"
+  ));
+  assert!(matches!(
+    &b.steps[1].step,
+    Step::EdgeAttachRoute { pattern, app }
+      if pattern == "example.test/api/*" && app == "api"
+  ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn old_agent_blocks_edge_v2_build_image() {
+  let state = crate::rules::tests::test_state();
+  state.hub.mock_agent("s1", false, |_| Ok(json!({})));
+  let mut snap = Snapshot::default();
+  snap.world.servers.insert(
+    "s1".into(),
+    crate::world::ServerRow {
+      settings: Default::default(),
+      version: 1,
+    },
+  );
+  let spec: EdgeAppSpec = serde_json::from_value(json!({
+    "account": "cf",
+    "kind": "pages",
+    "builder": "s1",
+    "source": {"upload": "a".repeat(64), "build_image": "oven/bun:1-slim"},
+  }))
+  .unwrap();
+  let mut b = Builder::default();
+  let err = plan_build(&state, &mut b, &snap, "site", &spec)
+    .await
+    .unwrap_err();
+  assert!(err.message.contains("agent 版本旧"), "{err:?}");
+
+  state.hub.enable_mock_edge_v2("s1");
+  let mut b = Builder::default();
+  plan_build(&state, &mut b, &snap, "site", &spec)
+    .await
+    .unwrap();
 }

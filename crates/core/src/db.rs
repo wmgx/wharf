@@ -406,7 +406,19 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   RESOURCE_SNAPSHOTS_MIGRATION,
   crate::recipes::MIGRATION,
   crate::ip_acl::MIGRATION,
+  EDGE_ROUTES_MIGRATION,
 ];
+
+const EDGE_ROUTES_MIGRATION: &str = r#"
+CREATE TABLE edge_routes (
+  pattern TEXT PRIMARY KEY,
+  app TEXT NOT NULL,
+  account TEXT NOT NULL,
+  project TEXT NOT NULL,
+  remote_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+"#;
 
 const RESOURCE_SNAPSHOTS_MIGRATION: &str = r#"
 CREATE TABLE resource_snapshots (
@@ -981,6 +993,14 @@ pub fn apply_write(
           )
           .map_err(sql_err)?;
         crate::deploy_hook::clear_debounce(name);
+      }
+      if kind == crate::world::KIND_EDGE {
+        set_setting(conn, &crate::edge_plan::env_key(name), None)?;
+        set_setting(
+          conn,
+          &crate::edge_plan::deployed_key(name),
+          None,
+        )?;
       }
       if kind == crate::world::KIND_GATEWAY {
         delete_scoped_secrets(conn, crate::link::GATEWAY_SECRET_PREFIXES, name)?;
@@ -2055,6 +2075,71 @@ pub fn delete_edge_domain(
   c.execute(
     "DELETE FROM edge_domains WHERE hostname = ?1",
     params![hostname],
+  )
+  .map_err(sql_err)?;
+  Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeRouteRow {
+  pub pattern: String,
+  pub app: String,
+  pub account: String,
+  pub project: String,
+  #[serde(default)]
+  pub remote_id: String,
+}
+
+pub fn edge_routes(
+  c: &Connection,
+) -> Result<Vec<EdgeRouteRow>, ApiError> {
+  let mut stmt = c
+    .prepare(
+      "SELECT pattern, app, account, project, remote_id FROM edge_routes ORDER BY pattern",
+    )
+    .map_err(sql_err)?;
+  let rows = stmt
+    .query_map([], |r| {
+      Ok(EdgeRouteRow {
+        pattern: r.get(0)?,
+        app: r.get(1)?,
+        account: r.get(2)?,
+        project: r.get(3)?,
+        remote_id: r.get(4)?,
+      })
+    })
+    .map_err(sql_err)?;
+  rows.collect::<Result<_, _>>().map_err(sql_err)
+}
+
+pub fn put_edge_route(
+  c: &Connection,
+  row: &EdgeRouteRow,
+) -> Result<(), ApiError> {
+  c.execute(
+    "INSERT INTO edge_routes (pattern, app, account, project, remote_id, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT (pattern) DO UPDATE SET app = ?2, account = ?3, project = ?4, remote_id = ?5",
+    params![
+      row.pattern,
+      row.app,
+      row.account,
+      row.project,
+      row.remote_id,
+      now_ms(),
+    ],
+  )
+  .map_err(sql_err)?;
+  Ok(())
+}
+
+pub fn delete_edge_route(
+  c: &Connection,
+  pattern: &str,
+) -> Result<(), ApiError> {
+  c.execute(
+    "DELETE FROM edge_routes WHERE pattern = ?1",
+    params![pattern],
   )
   .map_err(sql_err)?;
   Ok(())

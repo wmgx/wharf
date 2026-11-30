@@ -977,6 +977,15 @@ pub struct EdgeVersionView {
   pub active: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub url: Option<String>,
+  /// Pages 部署环境：`production` 或 `preview`。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub env: Option<String>,
+  /// Pages 对应的分支名。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub branch: Option<String>,
+  /// Worker 当前灰度流量比例（0–100）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub percentage: Option<f64>,
 }
 
 /// `wharf edge pull`：Worker 当前线上的脚本。
@@ -1039,6 +1048,8 @@ pub struct RotateSecretResponse {
   pub needs_plan: bool,
   pub affected_services: Vec<String>,
   pub affected_gateways: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub affected_edge_apps: Vec<String>,
   pub other_refs: Vec<String>,
   pub suggest: Vec<String>,
 }
@@ -2802,6 +2813,8 @@ pub struct SecretImportResponse {
   pub needs_plan: bool,
   pub affected_services: Vec<String>,
   pub affected_gateways: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub affected_edge_apps: Vec<String>,
   pub suggest: Vec<String>,
 }
 

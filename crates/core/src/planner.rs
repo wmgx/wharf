@@ -279,6 +279,18 @@ pub enum Step {
     app: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    upload_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<wharf_api_types::spec::EdgeSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+  },
+  /// 同步边缘应用的环境变量与密钥。
+  EdgeSyncEnv {
+    app: String,
   },
   /// 把自定义域名绑定到边缘应用。`takeover`：覆盖已有的 DNS 记录（Workers）。
   EdgeAttach {
@@ -289,6 +301,15 @@ pub enum Step {
   /// 按记录解绑自定义域名。
   EdgeDetach {
     domain: db::EdgeDomainRow,
+  },
+  /// 绑定 Worker 子路径路由（Route Pattern）。
+  EdgeAttachRoute {
+    pattern: String,
+    app: String,
+  },
+  /// 解绑 Worker 子路径路由。
+  EdgeDetachRoute {
+    route: db::EdgeRouteRow,
   },
   /// 升级服务器上的 agent。单独发起，不来自计划。
   AgentUpgrade {
@@ -357,6 +378,19 @@ pub enum Step {
     app: String,
     version: String,
   },
+  /// Worker 按比例灰度分流。单独发起，不来自计划。
+  EdgeSplit {
+    app: String,
+    versions: Vec<EdgeSplitEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+  },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeSplitEntry {
+  pub version_id: String,
+  pub percentage: u8,
 }
 
 impl Step {
@@ -367,7 +401,8 @@ impl Step {
     match self {
       Self::DnsDelete { .. }
       | Self::DnsRecordDelete { .. }
-      | Self::EdgeDetach { .. } => 0,
+      | Self::EdgeDetach { .. }
+      | Self::EdgeDetachRoute { .. } => 0,
       // 先换好拉镜像的路，后面起服务时就用上。
       Self::DockerProxy { .. } => 1,
       Self::Baseline { .. } => 1,
@@ -395,14 +430,15 @@ impl Step {
       Self::GatewaySync {
         after_dns: true, ..
       } => 7,
-      Self::GatewaySync { .. } => 4,
+      Self::GatewaySync { .. } | Self::EdgeSyncEnv { .. } => 4,
       Self::LinkUp {
         after_dns: true, ..
       } => 7,
       Self::LinkUp { .. } => 5,
       Self::DnsUpsert { .. }
       | Self::DnsRecordUpsert { .. }
-      | Self::EdgeAttach { .. } => 6,
+      | Self::EdgeAttach { .. }
+      | Self::EdgeAttachRoute { .. } => 6,
       Self::GatewayDown { .. }
       | Self::LinkDown { .. }
       | Self::TunnelDelete { .. } => 7,
@@ -420,7 +456,8 @@ impl Step {
       | Self::ResumeProtected { .. }
       | Self::CleanupData { .. }
       | Self::CleanupArchive { .. }
-      | Self::EdgeRollback { .. } => 9,
+      | Self::EdgeRollback { .. }
+      | Self::EdgeSplit { .. } => 9,
     }
   }
 }

@@ -246,6 +246,9 @@ pub enum AgentMsg {
     /// 支持独立助手分步 create/start、健康检查与可靠回滚升级。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     safe_upgrade: bool,
+    /// 支持边缘应用自定义构建镜像、现代包管理器（pnpm/bun/yarn）与 Worker 仅上传版本。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edge_v2: bool,
   },
   KeyReady {
     core_public_key: String,

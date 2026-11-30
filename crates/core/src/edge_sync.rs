@@ -310,6 +310,17 @@ pub async fn after_change(state: &AppState, name: &str) {
   }
 }
 
+/// 预览分支或 Worker 仅上传版本后：仅刷新缓存，不改动线上期望版本。
+pub async fn after_preview(state: &AppState, name: &str) {
+  let result = match snapshot::load(&state.db).await {
+    Ok(snap) => sync_app(state, &snap, name, false).await,
+    Err(e) => Err(e),
+  };
+  if let Err(e) = result {
+    tracing::warn!("刷新边缘应用 {name} 缓存失败：{e}");
+  }
+}
+
 /// 正在后台同步的应用，同一个不重复发起。
 #[derive(Default)]
 pub struct Syncing(Mutex<HashSet<String>>);
@@ -385,6 +396,9 @@ mod tests {
           message: None,
           active: active.contains(id),
           url: None,
+          env: None,
+          branch: None,
+          percentage: None,
         })
         .collect(),
     }

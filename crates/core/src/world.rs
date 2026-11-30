@@ -940,6 +940,13 @@ impl World {
             .collect::<Result<_, _>>()?;
           spec.domains.sort();
           spec.domains.dedup();
+          spec.routes = spec
+            .routes
+            .iter()
+            .map(|r| crate::edge::normalize_route_pattern(r))
+            .collect::<Result<_, _>>()?;
+          spec.routes.sort();
+          spec.routes.dedup();
           self
             .edge_apps
             .insert(name.clone(), EdgeRow { spec, version });
