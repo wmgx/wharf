@@ -220,18 +220,27 @@ done
 if [[ $scenario == upgrade-rollback ]]; then
   begin=$SECONDS
   wait_for 30 core_on s1
+  reported() {
+    wharf server show "${1:?}" --json 2>/dev/null |
+      jq -e '(.report.build // "") != ""' >/dev/null
+  }
+  wait_for 60 reported s1 || fail "s1 agent 未完成首次构建号上报"
   old_id=$(inner "$s1" inspect -f '{{.Id}}' wharf-core)
   old_image=$(inner "$s1" inspect -f '{{.Image}}' wharf-core)
   # 构造一个 create 成功但 start 必败的新控制面镜像推到原 tag，验证自动回滚并写操作记录/告警。
   printf 'FROM %s\nENTRYPOINT ["/nonexistent-wharf-core-binary"]\n' "$source_image" |
     inner "$s1" build -q -t "$source_image" - >/dev/null
   inner "$s1" push -q "$source_image" >/dev/null
-  http -f --max-time 60 -X POST -H "Authorization: Bearer $WHARF_TOKEN" \
+  code=$(http --max-time 60 -o "$fixture/upgrade.json" -w '%{http_code}' \
+    -X POST -H "Authorization: Bearer $WHARF_TOKEN" \
     -H 'Content-Type: application/json' -d '{"skip_snapshot":true}' \
-    "$source_url/api/upgrade" | jq -e '.started == true' >/dev/null ||
-    fail "控制面升级未启动接班容器"
+    "$source_url/api/upgrade")
+  if [[ $code != 200 ]] || ! jq -e '.started == true' "$fixture/upgrade.json" >/dev/null; then
+    cat "$fixture/upgrade.json" >&2 || true
+    fail "控制面升级未启动接班容器（HTTP $code）"
+  fi
   helper_exited() {
-    [[ $(inner "$s1" inspect -f '{{.State.Running}}' wharf-agent-upgrade 2>/dev/null || true) == false ]]
+    [[ $(inner "$s1" inspect -f '{{.State.Status}}' wharf-agent-upgrade 2>/dev/null || true) == exited ]]
   }
   wait_for 120 helper_exited || fail "接班容器未在超时内完成回滚退出"
   [[ $(inner "$s1" inspect -f '{{.State.ExitCode}}' wharf-agent-upgrade) != 0 ]] ||
@@ -256,9 +265,11 @@ if [[ $scenario == upgrade-rollback ]]; then
       jq -e 'any(.[]; .method == "upgrade_rollback" and (.detail // "" | contains("已自动回滚")))' >/dev/null
   }
   wait_for 45 rollback_audited || fail "控制面重启后未将升级回滚写入操作记录"
-  http -f -H "Authorization: Bearer $WHARF_TOKEN" "$source_url/api/alerts" |
-    jq -e 'any(.history[]?; .source == "core_upgrade_rollback")' >/dev/null ||
-    fail "控制面重启后未将升级回滚写入告警历史"
+  rollback_alerted() {
+    http -f -H "Authorization: Bearer $WHARF_TOKEN" "$source_url/api/alerts" 2>/dev/null |
+      jq -e 'any(.history[]?; .source == "core_upgrade_rollback")' >/dev/null
+  }
+  wait_for 15 rollback_alerted || fail "控制面重启后未将升级回滚写入告警历史"
   passed "E9 / upgrade-rollback" "$begin"
   exit 0
 fi
