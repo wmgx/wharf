@@ -512,39 +512,55 @@ async fn handle(
     return reply(&mut client, "403 Forbidden").await;
   }
   let mut route_path = "direct";
-  let tunneled = match mode {
-    Mode::Route(r)
-      if via_exit(&req.target.host, r.all, &r.domains) =>
+  let mut tunneled = None;
+  if let Mode::Route(route) = mode {
+    let mut matched = false;
+    let mut last_status = None;
+    for exit in
+      std::iter::once(route.as_ref()).chain(route.alternates.iter())
     {
-      match through_exit(r, &target).await {
-        Ok(Ok(t)) => {
+      if !via_exit(&req.target.host, exit.all, &exit.domains) {
+        continue;
+      }
+      matched = true;
+      match through_exit(exit, &req.target, core, policy).await {
+        Ok(Ok(stream)) => {
           route_path = "exit";
-          Some(t)
+          tunneled = Some(stream);
+          break;
         }
-        // 出口连上了但它连不上目标：照实告诉客户端。
-        Ok(Err(status)) => {
+        Ok(Err(status)) if status == "403 Forbidden" => {
           record_egress(make_entry(
             "exit",
             false,
-            parse_status_code(&status),
+            Some(403),
             Some(status.clone()),
             0,
             0,
           ));
           return reply(&mut client, &status).await;
         }
-        Err(e) => {
-          tracing::debug!(
-            "出口 {} 连不上（{e}），{target} 改用直连",
-            r.exit
-          );
-          route_path = "fallback";
-          None
-        }
+        Ok(Err(status)) => last_status = Some(status),
+        Err(_) => {}
       }
     }
-    Mode::Route(_) | Mode::Serve { .. } => None,
-  };
+    if matched && tunneled.is_none() {
+      if route.strict || last_status.is_some() {
+        let status =
+          last_status.as_deref().unwrap_or("502 Bad Gateway");
+        record_egress(make_entry(
+          "exit",
+          false,
+          parse_status_code(status),
+          Some(status.into()),
+          0,
+          0,
+        ));
+        return reply(&mut client, status).await;
+      }
+      route_path = "fallback";
+    }
+  }
   let (mut upstream, early) = match tunneled {
     Some(t) => t,
     None => {
@@ -721,8 +737,33 @@ async fn copy(
 /// 内层错误是出口返回的失败状态。
 async fn through_exit(
   r: &EgressRoute,
-  target: &str,
+  target: &Target,
+  core: Option<&Target>,
+  policy: Policy,
 ) -> std::io::Result<Result<(TcpStream, Vec<u8>), String>> {
+  if let Some(upstream) =
+    wharf_api_types::egress::upstream_url(&r.exit)
+  {
+    let addrs = match target.resolve(core, policy).await {
+      Ok(addrs) => addrs,
+      Err(status) => return Ok(Err(status.into())),
+    };
+    let mut last = std::io::Error::other("外部出口不可用");
+    for addr in addrs {
+      match tokio::time::timeout(
+        EXIT_TIMEOUT,
+        external(&upstream, addr),
+      )
+      .await
+      {
+        Ok(Ok(stream)) => return Ok(Ok(stream)),
+        Ok(Err(error)) => last = error,
+        Err(_) => break,
+      }
+    }
+    return Err(last);
+  }
+  let target = target.authority();
   let mut exit =
     tokio::time::timeout(EXIT_TIMEOUT, TcpStream::connect(&r.exit))
       .await
@@ -752,6 +793,79 @@ async fn through_exit(
         .map_or("502 Bad Gateway".into(), |(_, s)| s.to_string()),
     ),
   })
+}
+
+async fn external(
+  upstream: &reqwest::Url,
+  target: SocketAddr,
+) -> std::io::Result<(TcpStream, Vec<u8>)> {
+  let invalid = || std::io::Error::other("外部代理握手失败");
+  let host = upstream
+    .host_str()
+    .ok_or_else(invalid)?
+    .trim_matches(['[', ']']);
+  let port = upstream.port_or_known_default().ok_or_else(invalid)?;
+  let addrs = tokio::net::lookup_host((host, port))
+    .await?
+    .collect::<Vec<_>>();
+  if addrs.is_empty()
+    || addrs.iter().any(|a| {
+      wharf_api_types::net_probe::blocked_host_target(a.ip())
+    })
+  {
+    return Err(invalid());
+  }
+  let mut stream = TcpStream::connect(addrs.as_slice()).await?;
+  if upstream.scheme() == "http" {
+    stream
+      .write_all(
+        format!(
+          "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+        )
+        .as_bytes(),
+      )
+      .await?;
+    let head = read_head(&mut stream).await?;
+    if head
+      .text
+      .lines()
+      .next()
+      .and_then(|line| line.split_whitespace().nth(1))
+      != Some("200")
+    {
+      return Err(invalid());
+    }
+    return Ok((stream, head.rest));
+  }
+  stream.write_all(&[5, 1, 0]).await?;
+  let mut method = [0; 2];
+  stream.read_exact(&mut method).await?;
+  if method != [5, 0] {
+    return Err(invalid());
+  }
+  let mut request = vec![5, 1, 0];
+  match target.ip() {
+    std::net::IpAddr::V4(ip) => {
+      request.push(1);
+      request.extend(ip.octets());
+    }
+    std::net::IpAddr::V6(ip) => {
+      request.push(4);
+      request.extend(ip.octets());
+    }
+  }
+  request.extend(target.port().to_be_bytes());
+  stream.write_all(&request).await?;
+  let mut reply = [0; 4];
+  stream.read_exact(&mut reply).await?;
+  let addr_len = match reply {
+    [5, 0, 0, 1] => 4,
+    [5, 0, 0, 4] => 16,
+    [5, 0, 0, 3] => stream.read_u8().await? as usize,
+    _ => return Err(invalid()),
+  };
+  stream.read_exact(&mut vec![0; addr_len + 2]).await?;
+  Ok((stream, vec![]))
 }
 
 async fn reply(
@@ -914,6 +1028,8 @@ mod tests {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let exit = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mode = Mode::Route(Arc::new(EgressRoute {
+      alternates: vec![],
+      strict: false,
       exit: exit.local_addr().unwrap().to_string(),
       token: String::new(),
       all: true,
@@ -1063,6 +1179,8 @@ mod tests {
       "CONNECT {target} HTTP/1.1\r\nProxy-Authorization: {auth}\r\n\r\n"
     );
     let route = EgressRoute {
+      alternates: vec![],
+      strict: false,
       exit: target.to_string(),
       token: fixture.clone(),
       all: true,
@@ -1116,6 +1234,8 @@ mod tests {
       read_head(&mut client).await.unwrap()
     };
     let route = Mode::Route(Arc::new(EgressRoute {
+      alternates: vec![],
+      strict: false,
       exit: exit_addr.to_string(),
       token: fixture,
       all: true,
@@ -1181,9 +1301,104 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn strict_egress_tries_alternate_and_never_dials_direct() {
+    let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = direct.local_addr().unwrap();
+    let authority = format!("[::ffff:127.0.0.1]:{}", target.port());
+    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable_addr = unavailable.local_addr().unwrap();
+    drop(unavailable);
+    let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alternate_addr = alternate.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+      let (mut stream, _) = alternate.accept().await.unwrap();
+      let head = read_head(&mut stream).await.unwrap().text;
+      assert!(
+        head.starts_with(&format!("CONNECT {target} HTTP/1.1"))
+      );
+      stream
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\nbackup")
+        .await
+        .unwrap();
+    });
+    let check = |alternates| {
+      let authority = authority.clone();
+      async move {
+        let ingress = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client =
+          TcpStream::connect(ingress.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (conn, _) = ingress.accept().await.unwrap();
+        let route = EgressRoute {
+          exit: unavailable_addr.to_string(),
+          token: String::new(),
+          all: true,
+          domains: vec![],
+          alternates,
+          strict: true,
+        };
+        let forward = tokio::spawn(async move {
+          handle(
+            conn,
+            &Mode::Route(Arc::new(route)),
+            None,
+            Policy::AllowLoopbackForTest,
+          )
+          .await
+          .unwrap();
+        });
+        client
+          .write_all(
+            format!("CONNECT {authority} HTTP/1.1\r\n\r\n")
+              .as_bytes(),
+          )
+          .await
+          .unwrap();
+        client.shutdown().await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+          Duration::from_secs(2),
+          client.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        forward.await.unwrap();
+        response
+      }
+    };
+    let response = check(vec![EgressRoute {
+      exit: format!("http://{alternate_addr}"),
+      token: String::new(),
+      all: true,
+      domains: vec![],
+      alternates: vec![],
+      strict: false,
+    }])
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("backup"));
+    server.await.unwrap();
+    assert!(check(vec![]).await.starts_with("HTTP/1.1 502"));
+    assert!(
+      tokio::time::timeout(
+        Duration::from_millis(30),
+        direct.accept()
+      )
+      .await
+      .is_err()
+    );
+  }
+
+  #[tokio::test]
   async fn routes_through_exit() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = upstream.local_addr().unwrap().to_string();
+    let target = Target::parse(
+      &upstream.local_addr().unwrap().to_string(),
+      None,
+    )
+    .unwrap();
     tokio::spawn(async move {
       while let Ok((mut c, _)) = upstream.accept().await {
         let _ = c.write_all(b"hi").await;
@@ -1203,28 +1418,44 @@ mod tests {
       }
     });
     let route = |token: &str, exit: &str| EgressRoute {
+      alternates: vec![],
+      strict: false,
       exit: exit.into(),
       token: token.into(),
       all: true,
       domains: vec![],
     };
-    let (mut s, _) =
-      through_exit(&route("t0ken", &exit_addr), &target)
-        .await
-        .unwrap()
-        .unwrap();
+    let (mut s, _) = through_exit(
+      &route("t0ken", &exit_addr),
+      &target,
+      None,
+      Policy::AllowLoopbackForTest,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     assert_eq!(out, "hi");
-    let denied = through_exit(&route("bad", &exit_addr), &target)
-      .await
-      .unwrap();
+    let denied = through_exit(
+      &route("bad", &exit_addr),
+      &target,
+      None,
+      Policy::AllowLoopbackForTest,
+    )
+    .await
+    .unwrap();
     assert!(denied.unwrap_err().starts_with("407"));
     // 出口不在：外层错误，调用方改直连。
     assert!(
-      through_exit(&route("t0ken", "127.0.0.1:1"), &target)
-        .await
-        .is_err()
+      through_exit(
+        &route("t0ken", "127.0.0.1:1"),
+        &target,
+        None,
+        Policy::AllowLoopbackForTest
+      )
+      .await
+      .is_err()
     );
     assert_eq!(Target::parse("[::1]:443", None).unwrap().host, "::1");
     assert_eq!(

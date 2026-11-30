@@ -161,7 +161,7 @@ fn scan(
       dir,
       size,
       mtime_ms: st.st_mtime.saturating_mul(1000),
-      mode: st.st_mode & 0o777,
+      mode: (u64::from(st.st_mode) & 0o777) as u32,
       sha256,
     });
     if dir {

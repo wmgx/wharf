@@ -561,12 +561,28 @@ async fn dispatch_command(
     }
     Command::Connect {
       service,
+      server,
+      target,
       port,
       component,
       local,
       ttl,
       relay,
     } => {
+      if let (Some(server), Some(target)) = (server, target) {
+        return crate::proxy::run(
+          c,
+          &server,
+          Some(&target),
+          local,
+          ttl,
+          j,
+        )
+        .await;
+      }
+      let service = service.ok_or_else(|| {
+        ApiError::invalid("请指定服务或 --server 与 --target")
+      })?;
       crate::connect::run(
         c,
         crate::connect::Args {
@@ -580,6 +596,9 @@ async fn dispatch_command(
         j,
       )
       .await
+    }
+    Command::Proxy { via, local, ttl } => {
+      crate::proxy::run(c, &via, None, local, ttl, j).await
     }
     Command::Share { cmd, create } => {
       crate::share::run(c, cmd, *create, j).await
@@ -758,6 +777,9 @@ async fn dispatch_command(
         Some(EgressCmd::Api { server, .. }) => {
           let server = server.unwrap_or_default();
           c.put("/api/egress", &json!({ "via": server })).await?
+        }
+        Some(EgressCmd::Check { server, url }) => {
+          return crate::probe::egress_check(c, server, url, j).await;
         }
         Some(EgressCmd::Presets) => {
           let v = json!(wharf_api_types::egress::PRESETS
@@ -2209,6 +2231,11 @@ async fn server(
       pull_proxy,
       egress,
       via,
+      strict,
+      egress_group,
+      rm_egress_group,
+      tailscale_route,
+      clear_tailscale_routes,
       github_mirror,
       host_terminal,
       host_exec,
@@ -2256,6 +2283,11 @@ async fn server(
         || pull_proxy.is_some()
         || egress.is_some()
         || via.is_some()
+        || strict.is_some()
+        || !egress_group.is_empty()
+        || !rm_egress_group.is_empty()
+        || !tailscale_route.is_empty()
+        || clear_tailscale_routes
         || github_mirror.is_some()
         || host_terminal.is_some()
         || host_exec.is_some()
@@ -2304,6 +2336,7 @@ async fn server(
       }
       if unset_via {
         settings.via = None;
+        settings.egress_strict = false;
       }
       if unset_github_mirror {
         settings.github_mirror = None;
@@ -2441,6 +2474,36 @@ async fn server(
       if let Some(v) = via {
         let v = v.trim();
         settings.via = (!v.is_empty()).then(|| v.to_string());
+        if settings.via.is_none() {
+          settings.egress_strict = false;
+        }
+      }
+      if let Some(strict) = strict {
+        settings.egress_strict = strict;
+      }
+      if !egress_group.is_empty() || !rm_egress_group.is_empty() {
+        let e = settings.egress.get_or_insert_with(Default::default);
+        for group in rm_egress_group {
+          e.groups.remove(&group);
+        }
+        for group in egress_group {
+          let (name, domains) =
+            group.split_once('=').ok_or_else(|| {
+              ApiError::invalid("出口分组格式为 名称=域名,域名")
+            })?;
+          e.groups.insert(
+            name.trim().into(),
+            domains
+              .split(',')
+              .map(str::trim)
+              .map(str::to_owned)
+              .collect(),
+          );
+        }
+        e.validate().map_err(ApiError::invalid)?;
+      }
+      if clear_tailscale_routes || !tailscale_route.is_empty() {
+        settings.tailscale_routes = Some(tailscale_route);
       }
       if let Some(m) = github_mirror {
         let m = m.trim().trim_end_matches('/');

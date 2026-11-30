@@ -194,6 +194,21 @@ pub fn dns_target(host: &str) -> bool {
       ))
 }
 
+/// 宿主机转发和网络探测均不可访问的特殊地址。
+pub fn blocked_host_target(ip: IpAddr) -> bool {
+  match ip.to_canonical() {
+    IpAddr::V4(ip) => matches!(
+      ip.octets(),
+      [0, ..] | [169, 254, ..] | [100, 100, 100, 200]
+    ),
+    IpAddr::V6(ip) => {
+      ip.is_unspecified()
+        || ip.is_unicast_link_local()
+        || ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
+    }
+  }
+}
+
 pub fn is_public(ip: IpAddr) -> bool {
   match ip.to_canonical() {
     IpAddr::V4(ip) => !matches!(

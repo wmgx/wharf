@@ -72,6 +72,12 @@ pub struct EgressSpec {
   /// 自定义域名：`example.com` 只匹配它自己，`*.example.com` 匹配所有子域名（不含自己）。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub domains: Vec<String>,
+  /// 自定义命名分组及其匹配的域名。
+  #[serde(
+    default,
+    skip_serializing_if = "std::collections::BTreeMap::is_empty"
+  )]
+  pub groups: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// 预置分组：(名字, 说明, 域名)。
@@ -116,6 +122,15 @@ pub const PRESETS: &[(&str, &str, &[&str])] = &[
       "dl.google.com",
     ],
   ),
+  (
+    "ai",
+    "AI API",
+    &[
+      "api.openai.com",
+      "api.anthropic.com",
+      "generativelanguage.googleapis.com",
+    ],
+  ),
   ("npm", "npm", &["registry.npmjs.org", "*.npmjs.org"]),
   ("pypi", "PyPI", &["pypi.org", "files.pythonhosted.org"]),
 ];
@@ -127,7 +142,13 @@ impl EgressSpec {
       .iter()
       .filter(|(n, _, _)| self.presets.iter().any(|p| p == n))
       .flat_map(|(_, _, d)| d.iter().map(|s| s.to_string()))
-      .chain(self.domains.iter().map(|d| d.trim().to_lowercase()))
+      .chain(
+        self
+          .domains
+          .iter()
+          .chain(self.groups.values().flatten())
+          .map(|d| d.trim().to_lowercase()),
+      )
       .filter(|d| !d.is_empty())
       .collect();
     out.sort();
@@ -149,7 +170,18 @@ impl EgressSpec {
         names.join("、")
       ));
     }
-    for d in &self.domains {
+    for (name, domains) in &self.groups {
+      if domains.is_empty()
+        || crate::validate_name("egress group", name).is_err()
+        || PRESETS.iter().any(|(preset, _, _)| preset == name)
+      {
+        return Err(format!(
+          "出口分组 {name} 无效、为空或与预置分组重名"
+        ));
+      }
+    }
+    for d in self.domains.iter().chain(self.groups.values().flatten())
+    {
       let bare = d.trim().trim_start_matches("*.");
       let ok = bare.contains('.')
         && bare.bytes().all(|c| {
@@ -166,6 +198,19 @@ impl EgressSpec {
 }
 
 /// 这台主机要不要经出口：内网和本机地址永远直连。
+pub fn upstream_url(value: &str) -> Option<reqwest::Url> {
+  let url = reqwest::Url::parse(value).ok()?;
+  (matches!(url.scheme(), "http" | "socks5")
+    && url.host().is_some()
+    && url.port_or_known_default().is_some_and(|p| p != 0)
+    && url.username().is_empty()
+    && url.password().is_none()
+    && matches!(url.path(), "" | "/")
+    && url.query().is_none()
+    && url.fragment().is_none())
+  .then_some(url)
+}
+
 pub fn via_exit(host: &str, all: bool, domains: &[String]) -> bool {
   let host = host.trim_end_matches('.').to_lowercase();
   if is_local(&host) {
@@ -194,7 +239,11 @@ fn is_local(host: &str) -> bool {
         || ip.is_link_local()
         || (o[0] == 100 && (64..128).contains(&o[1]))
     }
-    Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+    Ok(std::net::IpAddr::V6(ip)) => {
+      let o = ip.octets();
+      ip.is_loopback()
+        || o[..6] == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]
+    }
     Err(_) => false,
   }
 }
@@ -202,6 +251,31 @@ fn is_local(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn ai_and_custom_group_match_without_changing_legacy_config() {
+    let spec = EgressSpec {
+      presets: vec!["ai".into()],
+      groups: [("internal".into(), vec!["*.example.test".into()])]
+        .into(),
+      ..Default::default()
+    };
+    assert!(spec.validate().is_ok());
+    for host in ["api.openai.com", "edge.example.test"] {
+      assert!(via_exit(host, false, &spec.domains()));
+    }
+    let legacy: EgressSpec = serde_json::from_value(
+      serde_json::json!({"all":false,"presets":["ai"]}),
+    )
+    .unwrap();
+    assert!(legacy.groups.is_empty());
+    assert!(
+      serde_json::to_value(legacy)
+        .unwrap()
+        .get("groups")
+        .is_none()
+    );
+  }
 
   #[test]
   fn routes_by_rules() {
@@ -213,6 +287,7 @@ mod tests {
         "cloudflare".into(),
       ],
       domains: vec!["*.example.com".into()],
+      groups: Default::default(),
     };
     let d = spec.domains();
     assert!(via_exit("github.com", false, &d));
@@ -226,6 +301,7 @@ mod tests {
     assert!(!via_exit("registry.npmmirror.com", false, &d));
     assert!(via_exit("registry.npmmirror.com", true, &d));
     assert!(!via_exit("100.64.0.3", true, &d));
+    assert!(!via_exit("[fd7a:115c:a1e0::7]", true, &d));
     assert!(!via_exit("192.168.1.2", true, &d));
     assert!(!via_exit("db", true, &d));
     assert!(spec.validate().is_ok());

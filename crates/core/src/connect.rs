@@ -13,11 +13,13 @@ use std::{
 };
 
 use axum::{
+  Extension,
   body::Bytes,
   extract::{
     Path, Query, State, WebSocketUpgrade,
     ws::{Message, WebSocket},
   },
+  http::Method,
   response::Response,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -25,7 +27,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   agent::{AgentOp, ForwardJob, TerminalInput},
   spec::ServiceSpec,
   view::Perm,
@@ -146,6 +148,101 @@ pub async fn open(
   )
 }
 
+#[derive(Deserialize)]
+pub struct HostConnectQuery {
+  target: String,
+}
+
+pub async fn open_host(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Extension(audit): Extension<crate::audit::AuditSlot>,
+  Path(server): Path<String>,
+  Query(q): Query<HostConnectQuery>,
+  ws: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+  use wharf_api_types::net_probe::{blocked_host_target, tcp_target};
+
+  auth.require(Perm::Exec)?;
+  auth.require(Perm::Host)?;
+  if auth.services.is_some() {
+    return Err(
+      ApiError::new(
+        ErrorCode::Forbidden,
+        "限定服务的令牌不能转发宿主机地址",
+      )
+      .into(),
+    );
+  }
+  let snap = snapshot::load(&s.db).await?;
+  let row = snap
+    .world
+    .servers
+    .get(&server)
+    .ok_or_else(|| crate::world::server_not_found(&server))?;
+  let core = crate::join::core_server_of(&snap);
+  if core.as_deref().is_none_or(|core| core == server) {
+    auth.require(Perm::Admin)?;
+  }
+  crate::host_access::require_with(
+    &auth,
+    crate::host_access::HostTarget::HostExec { server: &server },
+    Some(&row.settings),
+    core.as_deref(),
+  )?;
+  if !row.settings.host_exec {
+    return Err(
+      ApiError::new(ErrorCode::Forbidden, "目标机未开启 host_exec")
+        .into(),
+    );
+  }
+  let (host, port) = tcp_target(&q.target)
+    .filter(|(host, _)| host.len() <= 253)
+    .ok_or_else(|| {
+      ApiError::invalid(
+        "目标必须是 IP:端口、[IPv6]:端口或主机名:端口",
+      )
+    })?;
+  if host.parse().is_ok_and(blocked_host_target) {
+    return Err(
+      ApiError::new(
+        ErrorCode::Forbidden,
+        "禁止转发云元数据或链路本地地址",
+      )
+      .into(),
+    );
+  }
+  let _write = s
+    .core_move
+    .background_write("记录宿主机转发审计")
+    .ok_or_else(|| {
+      ApiError::new(
+        ErrorCode::Busy,
+        "控制面冻结，暂时不能建立宿主机转发",
+      )
+    })?;
+  audit
+    .record_before_files(
+      &s,
+      &auth.name,
+      Method::GET,
+      format!("/api/servers/{server}/connect"),
+      format!("转发到 {}", q.target),
+    )
+    .await?;
+  let job = ForwardJob {
+    project: None,
+    service: None,
+    port,
+    window: Some(FLOW_WINDOW),
+    target: Some(host.into()),
+  };
+  Ok(
+    ws.max_message_size(MAX_WS_MESSAGE)
+      .on_upgrade(move |socket| session(s, server, job, socket)),
+  )
+}
+
 /// 声明过的端口在未指定组件时优先走宿主机端口（agent 在宿主机网络里）；
 /// 显式指定 `--component` 或其余数字端口直接连容器网络。
 fn target(
@@ -173,6 +270,7 @@ fn target(
         .filter(|&h| h > 0)
     {
       return Ok(ForwardJob {
+        target: None,
         project: None,
         service: None,
         port: host,
@@ -181,6 +279,7 @@ fn target(
     }
     if let Some(container) = p.container.filter(|&c| c > 0) {
       return Ok(ForwardJob {
+        target: None,
         project: Some(name.to_string()),
         service: component,
         port: container,
@@ -202,6 +301,7 @@ fn target(
       return Err(ApiError::invalid("端口号必须在 1 到 65535 之间"));
     }
     return Ok(ForwardJob {
+      target: None,
       project: Some(name.to_string()),
       service: component,
       port: n,
@@ -227,6 +327,7 @@ async fn session(
   job: ForwardJob,
   mut socket: WebSocket,
 ) {
+  let host_target = job.target.is_some();
   let id = state.hub.new_id();
   let cancel = CancellationToken::new();
   let overflow = Arc::new(AtomicBool::new(false));
@@ -281,6 +382,9 @@ async fn session(
         };
         if chunk.is_empty() {
           ready = true;
+          if host_target && !send(&mut socket, Message::Text("ready".into())).await {
+            break None;
+          }
           while let Some(data) = pending_in.pop_front() {
             if !state.hub.input(&server, id, TerminalInput {
               data: Some(STANDARD.encode(&data)),

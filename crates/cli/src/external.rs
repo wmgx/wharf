@@ -14,6 +14,8 @@ use crate::{
 
 #[derive(Subcommand)]
 pub enum NetworkCmd {
+  /// 让源机向指定的组网对端打洞。
+  Punch { from: String, to: String },
   /// 读取组网策略文件。
   Acl {
     /// 跳过十分钟缓存。
@@ -47,7 +49,25 @@ pub async fn acl(
   cmd: NetworkCmd,
   j: bool,
 ) -> CliResult<()> {
-  let NetworkCmd::Acl { refresh } = cmd;
+  let refresh = match cmd {
+    NetworkCmd::Punch { from, to } => {
+      let path = format!(
+        "/api/network/probe?from={}&to={}",
+        seg(&from),
+        seg(&to)
+      );
+      let view: wharf_api_types::view::NetworkView = c
+        .post_timeout(
+          &path,
+          &json!({}),
+          std::time::Duration::from_secs(120),
+        )
+        .await?;
+      out(j, &view, crate::print::network);
+      return Ok(());
+    }
+    NetworkCmd::Acl { refresh } => refresh,
+  };
   let result: AclView = c
     .get(&format!("/api/network/acl?refresh={refresh}"))
     .await?;

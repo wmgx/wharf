@@ -522,6 +522,12 @@ fn effect(
   if matches!(command, "task run" | "task cancel") {
     return ("direct", &["apply", "exec"]);
   }
+  if matches!(command, "network punch" | "egress check") {
+    return ("direct", &["plan"]);
+  }
+  if command == "proxy" {
+    return ("direct", &["exec", "host"]);
+  }
   if matches!(command, "connect" | "service exec" | "service debug") {
     return ("direct", &["exec"]);
   }

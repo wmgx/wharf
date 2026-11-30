@@ -3066,8 +3066,9 @@ async fn run_step_with_dns(
       )?;
     }
     Step::TailscaleUp { server } => {
-      let compose =
-        crate::tailscale::deploy_compose(state, server).await?;
+      let (compose, hash) =
+        crate::tailscale::deploy_compose(state, &snap, server)
+          .await?;
       let result: ProjectUpResult = state
         .hub
         .call(
@@ -3077,7 +3078,7 @@ async fn run_step_with_dns(
             local_images: Default::default(),
             project: crate::tailscale::PROJECT.to_string(),
             compose,
-            hash: crate::tailscale::hash(server),
+            hash,
             pull: snapshot::pull_policy(&world.servers[server]),
             pull_missing_only: false,
             retire: None,

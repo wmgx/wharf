@@ -27,18 +27,17 @@ pub(crate) fn validate(
   net: &Net,
   server: &str,
 ) -> Result<(), ApiError> {
-  let exit = world
-    .servers
-    .get(server)
-    .and_then(|row| crate::egress::via(&row.settings))
-    .filter(|exit| {
-      world
-        .servers
-        .get(*exit)
-        .is_some_and(|row| row.settings.egress.is_some())
+  let has_exit = world.servers.get(server).is_some_and(|row| {
+    crate::egress::via_candidates(&row.settings).any(|exit| {
+      wharf_api_types::egress::upstream_url(exit).is_some()
+        || (world
+          .servers
+          .get(exit)
+          .is_some_and(|row| row.settings.egress.is_some())
+          && net.private.contains_key(exit))
     })
-    .ok_or_else(|| no_exit(server))?;
-  if !net.private.contains_key(exit) {
+  });
+  if !has_exit {
     return Err(no_exit(server));
   }
   Ok(())

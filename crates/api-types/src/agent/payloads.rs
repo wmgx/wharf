@@ -1568,6 +1568,10 @@ pub struct EgressServe {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EgressRoute {
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub alternates: Vec<EgressRoute>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub strict: bool,
   /// 出口的 `内网地址:端口`。
   pub exit: String,
   pub token: String,

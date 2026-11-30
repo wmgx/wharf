@@ -765,6 +765,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       axum::routing::delete(crate::terminal::kill_session),
     )
     .route("/api/services/{name}/connect", get(crate::connect::open))
+    .route(
+      "/api/servers/{name}/connect",
+      get(crate::connect::open_host),
+    )
     .route("/api/gateways", get(list_gateways))
     .route("/api/gateways/{name}", get(show_gateway))
     .route("/api/gateways/{name}/config", get(gateway_config))
@@ -3218,6 +3222,9 @@ async fn write_secret(
         .into(),
     );
   }
+  if name.starts_with(crate::tailscale::HEADSCALE_PREFIX) {
+    crate::tailscale::parse_headscale(&req.value)?;
+  }
   let value = if crate::render::is_auth_secret(&name) {
     crate::login::hash_basic_auth(req.value).await?
   } else {
@@ -3324,6 +3331,12 @@ async fn generate_secret(
   Path(name): Path<String>,
 ) -> ApiResult<SecretView> {
   auth.require(Perm::Admin)?;
+  if name.starts_with(crate::tailscale::HEADSCALE_PREFIX) {
+    return Err(
+      ApiError::invalid("Headscale 须同时提供登录地址和预授权密钥")
+        .into(),
+    );
+  }
   check_secret_name(&name)?;
   refuse_managed(&name)?;
   crate::secret_policy::reject_system_secret(&name, "随机生成")?;

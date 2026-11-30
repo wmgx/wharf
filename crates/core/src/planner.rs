@@ -1672,7 +1672,7 @@ pub(crate) async fn make_plan_inner(
     &status,
     &state.hub,
   )?;
-  tailscale_items(&mut b, &snap, &desired, &status);
+  tailscale_items(&mut b, &snap, &desired, &status)?;
   choose_live_limits(
     state,
     (&snap, &current, &desired),
@@ -4293,30 +4293,30 @@ fn egress_items(
     if after == before && !snap.pending.egresses.contains(server) {
       continue;
     }
-    let show = |e: &Option<(
-      Option<wharf_api_types::egress::EgressSpec>,
-      Option<String>,
-      Option<wharf_api_types::egress::EgressSpec>,
-    )>| {
-      e.as_ref().map(|(own, via, rules)| {
-        json!({ "egress": own, "via": via, "via_rules": rules })
-      })
+    let show = |e: &Option<crate::egress::Effective>| {
+      e.as_ref().map(|view| json!(view))
     };
     let mut what = Vec::new();
-    if let Some((own, via, _)) = &after {
-      if let Some(o) = own {
-        what.push(if o.all {
-          "给其他机器当外网代理（所有网站）".to_string()
-        } else {
-          format!(
-            "给其他机器当外网代理（{} 个域名）",
-            o.domains().len()
-          )
-        });
-      }
-      if let Some(v) = via {
+    if let Some(after) = &after {
+      if let Some(own) = &after.egress {
         what.push(format!(
-          "访问外网借 {v}（只转发规则里的网站，{v} 不通时直连）"
+          "给其他机器当外网代理（{}）",
+          if own.all {
+            "所有网站".to_string()
+          } else {
+            format!("{} 个域名", own.domains().len())
+          }
+        ));
+      }
+      if !after.via.is_empty() {
+        let fallback = if after.strict {
+          "全部不可用时拒绝请求"
+        } else {
+          "全部不可用时直连"
+        };
+        what.push(format!(
+          "访问外网按顺序借 {}（{fallback}）",
+          after.via.join("、")
         ));
       }
     }
@@ -4493,7 +4493,7 @@ fn tailscale_items(
   snap: &Snapshot,
   desired: &World,
   status: &StatusMap,
-) {
+) -> Result<(), ApiError> {
   use crate::tailscale::{self as ts, PROJECT};
   for server in desired.servers.keys() {
     // 查不到现状的服务器已经单独提醒过。
@@ -4526,7 +4526,7 @@ fn tailscale_items(
       }
       continue;
     }
-    let hash = ts::hash(server);
+    let hash = ts::planned_hash(snap, desired, server)?;
     let decision = match existing {
       None => Some((
         Action::Create,
@@ -4568,6 +4568,7 @@ fn tailscale_items(
       },
     );
   }
+  Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

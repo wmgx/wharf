@@ -306,17 +306,7 @@ fn resolve_at_egress(egress: bool, ip: Option<IpAddr>) -> bool {
 }
 
 fn blocked(ip: IpAddr) -> bool {
-  match ip.to_canonical() {
-    IpAddr::V4(ip) => matches!(
-      ip.octets(),
-      [0, ..] | [169, 254, ..] | [100, 100, 100, 200]
-    ),
-    IpAddr::V6(ip) => {
-      ip.is_unspecified()
-        || ip.is_unicast_link_local()
-        || ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
-    }
-  }
+  wharf_api_types::net_probe::blocked_host_target(ip)
 }
 
 fn resolv_conf(text: &str) -> (Vec<String>, Vec<String>) {

@@ -144,6 +144,8 @@ struct Conn {
   safe_rollback: bool,
   exec_guard_v1: bool,
   alpine_secdb_v1: bool,
+  forward_target_v1: bool,
+  egress_v2: bool,
   /// 协议版本不一致：连接放行，但只接受升级相关的请求，好让它升上来。
   upgrade_only: bool,
 }
@@ -2049,6 +2051,29 @@ impl Hub {
         .with_hint("请先运行 wharf upgrade"),
       );
     }
+    if matches!(&op, AgentOp::Egress(cfg) if cfg.route.as_ref().is_some_and(|route|
+      route.strict || !route.alternates.is_empty() || route.exit.contains("://")))
+      && (conn.upgrade_only || !conn.egress_v2)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "agent 不支持多出口、严格模式或外部上游",
+        )
+        .suggest(format!("wharf server upgrade {server}")),
+      );
+    }
+    if matches!(&op, AgentOp::Forward(job) if job.target.is_some())
+      && (conn.upgrade_only || !conn.forward_target_v1)
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "agent 不支持宿主机地址转发",
+        )
+        .suggest(format!("wharf server upgrade {server}")),
+      );
+    }
     if matches!(&op, AgentOp::Forward(_)) && !conn.forward {
       return Err(
         ApiError::new(
@@ -2397,6 +2422,8 @@ async fn handle_socket(
     key_rotation,
     exec_guard_v1,
     alpine_secdb_v1,
+    forward_target_v1,
+    egress_v2,
   } = hello
   else {
     anyhow::bail!("agent 没有先发 hello");
@@ -2609,6 +2636,8 @@ async fn handle_socket(
     safe_rollback,
     exec_guard_v1,
     alpine_secdb_v1,
+    forward_target_v1,
+    egress_v2,
     upgrade_only,
   };
   let write = state.core_move.background_write("登记 agent 公钥");
@@ -3001,20 +3030,21 @@ async fn report_worker(
           continue;
         }
       };
-      let mut report = match crate::report_guard::record_report(
-        &state.db,
-        &server,
-        &conn.public_key,
-        report,
-      )
-      .await
-      {
-        Ok(report) => report,
-        Err(e) => {
-          tracing::warn!("校验服务器 {server} 上报失败：{e}");
-          continue;
-        }
-      };
+      let (mut report, previous_public_ip) =
+        match crate::report_guard::record_report(
+          &state.db,
+          &server,
+          &conn.public_key,
+          report,
+        )
+        .await
+        {
+          Ok(report) => report,
+          Err(e) => {
+            tracing::warn!("校验服务器 {server} 上报失败：{e}");
+            continue;
+          }
+        };
       if !conn.upgrade_only {
         let cur_private =
           report.private_addr.as_ref().map(|p| p.ip.clone());
@@ -3025,6 +3055,17 @@ async fn report_worker(
         }
         first_live = false;
         last_private_ip = cur_private;
+        if let Some(ip) =
+          report.public_ip.as_deref().and_then(|ip| ip.parse().ok())
+          && let Some(old) = previous_public_ip
+        {
+          crate::public_ip_follow::changed(
+            state.clone(),
+            server.clone(),
+            old,
+            ip,
+          );
+        }
       }
       let agent_ms = report.time_ms;
       crate::ip_acl::observe_server_public_ip(
