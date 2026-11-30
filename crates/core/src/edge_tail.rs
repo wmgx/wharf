@@ -580,6 +580,7 @@ mod tests {
   }
 
   #[tokio::test]
+  #[allow(clippy::result_large_err)]
   async fn tail_streams_binary_and_text_frames_and_enforces_limits() {
     // 1. 并发限流校验（单应用与全局）
     let limiter = Arc::new(EdgeTailLimiter::new(3, 2));
@@ -606,9 +607,25 @@ mod tests {
       Some("trace-v1")
     );
     let server = tokio::spawn(async move {
+      use tokio_tungstenite::tungstenite::handshake::server::{
+        Request as WsRequest, Response as WsResponse,
+      };
       let (tcp, _) = listener.accept().await.unwrap();
-      let mut ws =
-        tokio_tungstenite::accept_async(tcp).await.unwrap();
+      let mut ws = tokio_tungstenite::accept_hdr_async(
+        tcp,
+        |req: &WsRequest, mut resp: WsResponse| {
+          if let Some(proto) =
+            req.headers().get("sec-websocket-protocol")
+          {
+            resp
+              .headers_mut()
+              .insert("sec-websocket-protocol", proto.clone());
+          }
+          Ok(resp)
+        },
+      )
+      .await
+      .unwrap();
       let binary_event = json!({
         "eventTimestamp": 1_700_000_000_000_i64,
         "outcome": "ok",
