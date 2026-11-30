@@ -243,6 +243,9 @@ pub enum AgentMsg {
     /// 支持按已接管列表查询宿主机程序（放行 /lib/systemd 等）与批量采集。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host_units_v2: bool,
+    /// 支持独立助手分步 create/start、健康检查与可靠回滚升级。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    safe_upgrade: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -1243,6 +1246,12 @@ pub struct UpgradeJob {
   /// 使用已经拉取的镜像，标签变化时拒绝执行。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expected_image: Option<String>,
+  /// 控制面健康检查地址（例如 `http://127.0.0.1:7700/healthz`）；旧 agent 不支持时省略。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub health_url: Option<String>,
+  /// 换容器与就绪等待的总超时秒数；不填由助手采用默认值。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub total_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

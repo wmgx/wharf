@@ -17,7 +17,7 @@ use wharf_api_types::{
 
 use crate::{docker::Docker, exec::Ctx};
 
-const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const PACK_TIMEOUT: Duration = Duration::from_secs(600);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const PACK_CHUNK: usize = 64 * 1024;

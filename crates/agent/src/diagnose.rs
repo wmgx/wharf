@@ -291,7 +291,7 @@ async fn listeners(
     .arg(format!("container:{}", c.id))
     .args(["--entrypoint", "/usr/bin/timeout", "--", &image, "-s", "KILL", "4s", "sh", "-c",
       "cat /proc/net/tcp && if [ -r /proc/net/tcp6 ]; then cat /proc/net/tcp6; fi"])
-    .timeout(Duration::from_secs(7));
+    .timeout(Duration::from_secs(30));
   match crate::helper::run_and_cleanup(docker, &name, cmd, ctx).await
   {
     Ok(out) if out.success => Some(parse_tcp(&out.stdout)),

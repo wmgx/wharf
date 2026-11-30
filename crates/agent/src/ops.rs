@@ -705,7 +705,7 @@ impl Ops {
         .map_err(|e| ApiError::internal(e.to_string()))?
       }
       AgentOp::UpgradeLog => {
-        to_value(crate::upgrade::helper_log(ctx).await)
+        to_value(crate::upgrade::helper_log(&self.docker, ctx).await)
       }
       AgentOp::Exposure => {
         to_value(crate::exposure::collect(&self.docker, ctx).await?)

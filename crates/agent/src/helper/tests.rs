@@ -287,8 +287,12 @@ async fn run_and_cleanup_force_removes_created_helper_on_failure_and_timeout()
     r#"
 echo "$*" >> log
 case "$1" in
-  run)
-    # 模拟创建容器后启动失败（exit 125，--rm 不生效）或卡住超时
+  create)
+    echo "cid-1"
+    exit 0
+    ;;
+  start)
+    # 模拟创建容器后启动失败（exit 125，容器停在 Created）或卡住超时
     if [ -f hang ]; then sleep 10; fi
     exit 125
     ;;
@@ -307,11 +311,12 @@ esac
       .unwrap();
   assert!(!out.success);
   let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
-  assert!(log.contains(&format!("--name {helper_name}")));
+  assert!(log.contains(&format!("create --name {helper_name}")));
   assert!(log.contains("--label wharf.helper=1"));
+  assert!(log.contains(&format!("start -a {helper_name}")));
   assert!(log.contains(&format!("rm -f {helper_name}")));
 
-  // 超时场景同样强制删除辅助容器。
+  // start 超时场景同样强制删除辅助容器。
   std::fs::write(dir.path().join("hang"), "").unwrap();
   let timeout_name = name("exposure");
   let cmd = run_cmd(&docker, &timeout_name)
@@ -323,7 +328,104 @@ esac
       .unwrap_err();
   assert_eq!(err.code, wharf_api_types::ErrorCode::Timeout);
   let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+  assert!(log.contains(&format!("create --name {timeout_name}")));
+  assert!(log.contains(&format!("start -a {timeout_name}")));
   assert!(log.contains(&format!("rm -f {timeout_name}")));
+}
+
+#[tokio::test]
+async fn run_and_cleanup_creates_starts_waits_and_always_removes_on_success()
+ {
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+case "$1" in
+  create)
+    echo "cid-ok"
+    exit 0
+    ;;
+  start)
+    cat > stdin.txt
+    printf 'hello-helper\n'
+    exit 0
+    ;;
+  rm) exit 0 ;;
+esac
+"#,
+  );
+  let helper_name = name("core-restore");
+  let cmd = run_cmd(&docker, &helper_name)
+    .args(["-i", "--entrypoint", "sh", "agent:fixture", "-c", "cat"])
+    .input(b"secret-pass".to_vec())
+    .timeout(Duration::from_secs(2));
+  let out =
+    run_and_cleanup(&docker, &helper_name, cmd, &Ctx::detached())
+      .await
+      .unwrap();
+  assert!(out.success);
+  assert_eq!(out.stdout, "hello-helper\n");
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap(),
+    "secret-pass"
+  );
+  let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+  let lines: Vec<&str> = log.lines().collect();
+  assert_eq!(lines.len(), 3);
+  assert!(
+    lines[0].starts_with(&format!("create --name {helper_name}"))
+  );
+  assert_eq!(lines[1], format!("start -a -i {helper_name}"));
+  assert_eq!(lines[2], format!("rm -f {helper_name}"));
+}
+
+#[tokio::test]
+async fn run_and_cleanup_retries_remove_when_created_container_appears_late()
+ {
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+echo "$*" >> log
+case "$1" in
+  create)
+    # 模拟 CLI 超时被杀，而 dockerd 稍后才把容器提交进容器表
+    sleep 10
+    ;;
+  rm)
+    if [ ! -f rm-seen ]; then
+      touch rm-seen
+      echo "Error response from daemon: No such container: $3" >&2
+      exit 1
+    fi
+    touch removed-late
+    exit 0
+    ;;
+esac
+"#,
+  );
+  let helper_name = name("late-create");
+  let cmd = run_cmd(&docker, &helper_name)
+    .args(["--entrypoint", "sh", "agent:fixture", "-c", "true"])
+    .timeout(Duration::from_millis(200));
+  let err = run_and_cleanup_with_timeouts(
+    &docker,
+    &helper_name,
+    cmd,
+    Duration::from_millis(200),
+    &[Duration::from_millis(80), Duration::from_millis(150)],
+    &Ctx::detached(),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.code, wharf_api_types::ErrorCode::Timeout);
+  for _ in 0..30 {
+    if dir.path().join("removed-late").exists() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+  }
+  assert!(
+    dir.path().join("removed-late").exists(),
+    "延迟提交的 Created 容器必须被补删"
+  );
 }
 
 #[tokio::test]

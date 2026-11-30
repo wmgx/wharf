@@ -352,13 +352,16 @@ async fn verify_image_dirs(
       Ok(())
     }
     .await;
+    if outcome.is_err() {
+      crate::helper::force_remove(docker, &name).await;
+      outcome?;
+    }
     let cleanup = docker
       .cmd()
       .args(["rm", "-f", &name])
       .timeout(QUICK)
       .run(&Ctx::detached())
       .await;
-    outcome?;
     if !cleanup.is_ok_and(|out| out.success) {
       return Err(ApiError::new(
         ErrorCode::AgentFailed,

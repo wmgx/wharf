@@ -391,7 +391,7 @@ case "$1:$2:$6" in
     grep -q OLD projects/wharf-gw-gw/conf/Caddyfile && test -f retagged && touch recovered;;
   image:inspect:*) echo 'new-image|[]';;
   tag:old-image:*) grep -q OLD projects/wharf-gw-gw/conf/Caddyfile && touch retagged;;
-  pull:*|run:*|logs:*) ;;
+  pull:*|run:*|create:*|start:*|rm:*|logs:*) ;;
   *) exit 2;;
 esac
 "#,

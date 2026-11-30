@@ -198,7 +198,7 @@ mod tests {
     let host_path = temp.path().canonicalize().unwrap();
     let host = host_path.to_str().unwrap();
     fs::write(&fake, format!(
-      "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = 'type=bind,src={host},dst=/probe,readonly' ]; then\n    printf '%s' '{host_value}'\n    exit 0\n  fi\ndone\nexit 125\n"
+      "#!/bin/sh\ncase \"$1\" in\n  create)\n    for arg do\n      if [ \"$arg\" = 'type=bind,src={host},dst=/probe,readonly' ]; then\n        : > '{host}/mount-ok'\n        exit 0\n      fi\n    done\n    exit 125\n    ;;\n  start)\n    if [ -f '{host}/mount-ok' ]; then\n      printf '%s' '{host_value}'\n      exit 0\n    fi\n    exit 125\n    ;;\n  rm) exit 0 ;;\nesac\nexit 125\n"
     )).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))
       .unwrap();
@@ -233,7 +233,8 @@ mod tests {
       r#"
 echo "$*" >> log
 case "$1" in
-  run) exit 125 ;;
+  create) exit 0 ;;
+  start) exit 125 ;;
   rm) exit 0 ;;
 esac
 "#,

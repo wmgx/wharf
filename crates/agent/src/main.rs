@@ -142,7 +142,7 @@ enum Command {
     #[arg(long, default_value = "0.0.0.0:8080")]
     listen: String,
   },
-  /// 升级用：在接班容器里换掉旧 agent 容器（由 agent 自己启动）。
+  /// 升级用：在接班容器里换掉旧 agent 或控制面容器（由 agent 启动）。
   #[command(hide = true)]
   Replace {
     container: String,
@@ -151,6 +151,12 @@ enum Command {
     /// 新容器日志里出现这段文字才算起来了。
     #[arg(long, default_value = upgrade::CONNECTED)]
     ready: String,
+    /// 控制面健康检查地址（例如 http://127.0.0.1:7700/healthz）。
+    #[arg(long)]
+    health_url: Option<String>,
+    /// 换容器与就绪检查的总超时秒数。
+    #[arg(long, default_value_t = upgrade::REPLACE_TOTAL_SECS)]
+    total_timeout_secs: u64,
   },
 }
 
@@ -201,9 +207,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
       image,
       old_image,
       ready,
+      health_url,
+      total_timeout_secs,
     } => {
+      let docker = docker::Docker {
+        bin: cli.docker,
+        data_dir: cli.data_dir,
+      };
       return upgrade::replace(
-        &container, &image, &old_image, &ready,
+        &docker,
+        &container,
+        &image,
+        &old_image,
+        &ready,
+        health_url,
+        total_timeout_secs,
       )
       .await;
     }

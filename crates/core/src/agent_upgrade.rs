@@ -12,9 +12,12 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, BUILD, ErrorCode, VERSION,
-  agent::{AgentOp, UpgradeJob, UpgradePreparation, UpgradeResult},
+  agent::{
+    AgentOp, PullPolicy, UpgradeJob, UpgradePreparation,
+    UpgradeResult,
+  },
   plan::ApplyResponse,
-  view::Perm,
+  view::{AuditEntry, Perm},
 };
 
 use crate::{
@@ -24,15 +27,21 @@ use crate::{
 
 /// 拉镜像要的时间。
 const PULL_TIMEOUT: Duration = Duration::from_secs(600);
-/// 接班容器最多等 60 秒新 agent 连上，失败再恢复旧的，这里多留一些。
-const RECONNECT_WAIT: Duration = Duration::from_secs(150);
+/// 接班容器总超时 180 秒，失败再回滚旧容器，这里多留充足余量。
+const RECONNECT_WAIT: Duration = Duration::from_secs(240);
 /// agent 连上后立刻上报，留够这么长时间再看构建号。
 const FIRST_REPORT_WAIT: Duration = Duration::from_secs(15);
 
 /// 拉控制面镜像的时间（家里出口慢，给足），要短于 CLI 这个请求的超时（见 CLI 的 CORE_UPGRADE_REQUEST）。
 const CORE_PULL_TIMEOUT: Duration = Duration::from_secs(540);
+/// 接班容器切换与健康/就绪检查总超时（3 分钟）。
+const UPGRADE_REPLACE_TOTAL_SECS: u64 = 180;
 /// 控制面开始服务时打的日志，见 main.rs。
 const CORE_READY: &str = " 监听 ";
+/// 升级控制面前登记的待确认记录，重启后核对是否回滚到旧容器。
+const CORE_PENDING_KEY: &str = "upgrade.core_pending";
+/// 重启后最多等多久让同机 agent 连回以附带接班容器日志。
+const ROLLBACK_LOG_WAIT: Duration = Duration::from_secs(25);
 
 /// 本地构建的控制面没有构建号，不判断落后。
 pub fn outdated(agent_build: Option<&str>) -> bool {
@@ -148,6 +157,230 @@ pub async fn upgrade_each(
 const AGENTS_AFTER_KEY: &str = "upgrade.agents_after";
 /// 新控制面启动后等 agent 重新连上的时间。
 const AGENTS_AFTER_DELAY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingCoreUpgrade {
+  from_build: String,
+  target_image: String,
+  actor: String,
+  server: String,
+  container_id: String,
+  started_at: i64,
+}
+
+fn current_container_id() -> Option<String> {
+  std::fs::read_to_string("/proc/self/mountinfo")
+    .ok()
+    .and_then(|m| wharf_api_types::agent::container_id(&m))
+}
+
+fn core_health_url(state: &AppState) -> String {
+  let addr = state.core_move.listen().unwrap_or_else(|| {
+    std::net::SocketAddr::from(([127, 0, 0, 1], state.listen_port))
+  });
+  let ip = match addr.ip() {
+    std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+      std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    }
+    std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+      std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    }
+    other => other,
+  };
+  format!(
+    "http://{}/healthz",
+    std::net::SocketAddr::new(ip, addr.port())
+  )
+}
+
+fn build_core_upgrade_job(
+  state: &AppState,
+  server: &str,
+  pull: PullPolicy,
+  container_id: String,
+) -> UpgradeJob {
+  let safe_upgrade = state.hub.supports_safe_upgrade(server);
+  UpgradeJob {
+    tag: None,
+    pull,
+    container: Some(container_id),
+    ready: Some(CORE_READY.into()),
+    expected_image: None,
+    health_url: safe_upgrade.then(|| core_health_url(state)),
+    total_timeout_secs: safe_upgrade
+      .then_some(UPGRADE_REPLACE_TOTAL_SECS),
+  }
+}
+
+async fn save_pending_core_upgrade(
+  state: &AppState,
+  pending: &PendingCoreUpgrade,
+) -> Result<(), ApiError> {
+  let raw =
+    serde_json::to_string(pending).map_err(crate::db::json_err)?;
+  state
+    .db
+    .call(move |c| {
+      crate::db::set_setting(c, CORE_PENDING_KEY, Some(&raw))
+    })
+    .await
+}
+
+async fn clear_pending_core_upgrade(
+  state: &AppState,
+) -> Result<(), ApiError> {
+  state
+    .db
+    .call(|c| crate::db::set_setting(c, CORE_PENDING_KEY, None))
+    .await
+}
+
+fn format_rollback_detail(
+  pending: &PendingCoreUpgrade,
+  helper_log: &str,
+) -> String {
+  let target = if pending.target_image.is_empty() {
+    "新版本"
+  } else {
+    pending.target_image.as_str()
+  };
+  let mut detail = format!(
+    "控制面升级到 {target} 失败，已自动回滚到旧版本（构建 {}）",
+    pending.from_build
+  );
+  let excerpt: Vec<&str> = helper_log
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .rev()
+    .take(5)
+    .collect::<Vec<_>>()
+    .into_iter()
+    .rev()
+    .collect();
+  if !excerpt.is_empty() {
+    detail.push_str("。助手日志：");
+    detail.push_str(&excerpt.join(" | "));
+  }
+  detail
+}
+
+/// 控制面启动时调用：检查上一次控制面升级是否失败回滚，若是则写入操作记录与告警。
+pub fn spawn_upgrade_recovery(state: Arc<AppState>) {
+  tokio::spawn(async move {
+    check_pending_core_upgrade(
+      &state,
+      current_container_id(),
+      ROLLBACK_LOG_WAIT,
+    )
+    .await;
+  });
+}
+
+async fn check_pending_core_upgrade(
+  state: &AppState,
+  self_container_id: Option<String>,
+  agent_wait: Duration,
+) {
+  let raw = match state
+    .db
+    .call(|c| crate::db::setting(c, CORE_PENDING_KEY))
+    .await
+  {
+    Ok(Some(v)) => v,
+    Ok(None) => return,
+    Err(e) => {
+      tracing::warn!("读取控制面升级状态失败：{e}");
+      return;
+    }
+  };
+  let Ok(pending) = serde_json::from_str::<PendingCoreUpgrade>(&raw)
+  else {
+    if state.is_safe_mode() {
+      return;
+    }
+    if let Some(_write) =
+      state.core_move.background_write("清理无效控制面升级状态")
+    {
+      let _ = clear_pending_core_upgrade(state).await;
+    }
+    return;
+  };
+  let rolled_back = match self_container_id.as_deref() {
+    Some(cur) => cur == pending.container_id,
+    None => BUILD != "dev" && BUILD == pending.from_build,
+  };
+  let log = if rolled_back {
+    let deadline = tokio::time::Instant::now() + agent_wait;
+    while !state.hub.is_online(&pending.server)
+      && tokio::time::Instant::now() < deadline
+    {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if state.hub.is_online(&pending.server) {
+      let cancel = CancellationToken::new();
+      raw_helper_log(state, &pending.server, &cancel).await
+    } else {
+      String::new()
+    }
+  } else {
+    String::new()
+  };
+
+  if state.is_safe_mode() {
+    return;
+  }
+  let Some(_write) =
+    state.core_move.background_write("记录控制面升级回滚")
+  else {
+    return;
+  };
+  let cleared = state
+    .db
+    .call(|c| {
+      let existing = crate::db::setting(c, CORE_PENDING_KEY)?;
+      if existing.is_some() {
+        crate::db::set_setting(c, CORE_PENDING_KEY, None)?;
+      }
+      Ok(existing)
+    })
+    .await;
+  if !matches!(cleared, Ok(Some(_))) || !rolled_back {
+    return;
+  }
+  let detail = format_rollback_detail(&pending, &log);
+  let now = crate::db::now_ms();
+  let duration_ms =
+    now.saturating_sub(pending.started_at).max(0) as u64;
+  let _ = crate::audit::insert(
+    state,
+    AuditEntry {
+      id: 0,
+      at: now,
+      kind: "api".into(),
+      actor: pending.actor.clone(),
+      method: "upgrade_rollback".into(),
+      path: "/api/upgrade".into(),
+      status: Some(500),
+      duration_ms: Some(duration_ms),
+      detail: Some(detail.clone()),
+      source: None,
+    },
+  )
+  .await;
+  crate::rules::notice(
+    state,
+    "core_upgrade_rollback",
+    Some(&pending.server),
+    None,
+    false,
+    crate::notify::Event {
+      title: "控制面升级失败，已自动回滚到旧版本".into(),
+      body: detail,
+    },
+  )
+  .await;
+}
 
 /// 控制面启动时调用。
 pub fn spawn_agents_after(state: Arc<AppState>) {
@@ -322,22 +555,23 @@ pub async fn upgrade_core(
     .servers
     .get(&core.server)
     .ok_or_else(|| ApiError::not_found("控制面所在服务器已删除"))?;
+  let actor = crate::apply::format_actor(&auth);
   let skip = req
     .skip_snapshot
     .then(|| crate::db_snapshot::api_actor(&auth, peer, &headers));
-  let job = UpgradeJob {
-    tag: None,
-    pull: snapshot::pull_policy(row),
-    container: Some(id),
-    ready: Some(CORE_READY.into()),
-    expected_image: None,
-  };
+  let job = build_core_upgrade_job(
+    &s,
+    &core.server,
+    snapshot::pull_policy(row),
+    id.clone(),
+  );
   let deadline = tokio::time::Instant::now() + CORE_PULL_TIMEOUT;
+  let prepared_image = std::sync::Mutex::new(String::new());
   let r = upgrade_with_snapshot(
     &s,
     skip.as_ref(),
     async || {
-      core
+      let prep: UpgradePreparation = core
         .call(
           &s,
           AgentOp::UpgradePrepare(job.clone()),
@@ -345,10 +579,27 @@ pub async fn upgrade_core(
           None,
           &cancel,
         )
-        .await
+        .await?;
+      if let Ok(mut slot) = prepared_image.lock() {
+        *slot = prep.image.clone();
+      }
+      Ok(prep)
     },
     async |image_id| {
-      core
+      let target_image = match prepared_image.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => String::new(),
+      };
+      let pending = PendingCoreUpgrade {
+        from_build: BUILD.to_string(),
+        target_image,
+        actor: actor.clone(),
+        server: core.server.clone(),
+        container_id: id.clone(),
+        started_at: crate::db::now_ms(),
+      };
+      save_pending_core_upgrade(&s, &pending).await?;
+      let result: Result<UpgradeResult, ApiError> = core
         .call(
           &s,
           AgentOp::Upgrade(UpgradeJob {
@@ -360,7 +611,14 @@ pub async fn upgrade_core(
           None,
           &cancel,
         )
-        .await
+        .await;
+      match &result {
+        Ok(res) if res.started => {}
+        _ => {
+          let _ = clear_pending_core_upgrade(&s).await;
+        }
+      }
+      result
     },
   )
   .await?;
@@ -424,6 +682,7 @@ pub async fn upgrade(
     );
   }
   let tag = build_tag();
+  let safe_upgrade = state.hub.supports_safe_upgrade(server);
   let before = state.hub.conn_id(server);
   let result: UpgradeResult = state
     .hub
@@ -435,6 +694,9 @@ pub async fn upgrade(
         container: None,
         ready: None,
         expected_image: None,
+        health_url: None,
+        total_timeout_secs: safe_upgrade
+          .then_some(UPGRADE_REPLACE_TOTAL_SECS),
       }),
       PULL_TIMEOUT,
       Some(progress.clone()),
@@ -547,3 +809,6 @@ async fn helper_log(
     format!("。接班容器的日志：\n{log}")
   }
 }
+
+#[cfg(test)]
+mod tests;

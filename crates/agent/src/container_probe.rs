@@ -188,7 +188,7 @@ async fn run_helper(
   let name = crate::helper::name("probe");
   let encoded = encode_job(job)
     .map_err(|_| ApiError::internal("无法编码探测任务"))?;
-  let timeout = Duration::from_secs(u64::from(job.timeout_secs) + 10);
+  let timeout = Duration::from_secs(u64::from(job.timeout_secs) + 45);
   let cmd = crate::helper::run_cmd(docker, &name)
     .args([
       "--pull=never",

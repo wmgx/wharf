@@ -168,21 +168,23 @@ async fn image_ids(
     Ok(resolve_user(&user, &passwd, &group))
   }
   .await;
+  if result.is_err() {
+    crate::helper::force_remove(docker, &name).await;
+    return result;
+  }
   let cleanup = docker
     .cmd()
     .args(["rm", "-f", &name])
     .timeout(TIMEOUT)
     .run(&Ctx::detached())
     .await;
-  match result {
-    Ok(_) if !cleanup.is_ok_and(|out| out.success) => {
-      Err(ApiError::new(
-        ErrorCode::AgentFailed,
-        "无法删除镜像用户检查容器",
-      ))
-    }
-    result => result,
+  if !cleanup.is_ok_and(|out| out.success) {
+    return Err(ApiError::new(
+      ErrorCode::AgentFailed,
+      "无法删除镜像用户检查容器",
+    ));
   }
+  result
 }
 
 async fn copy_identity_file(

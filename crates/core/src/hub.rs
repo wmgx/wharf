@@ -101,6 +101,7 @@ struct Conn {
   service_sessions: bool,
   obs_v1: bool,
   host_units_v2: bool,
+  safe_upgrade: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -876,6 +877,12 @@ impl Hub {
     lock(&self.conns)
       .get(server)
       .is_some_and(|c| !c.upgrade_only && c.files_upload_v2)
+  }
+
+  pub fn supports_safe_upgrade(&self, server: &str) -> bool {
+    lock(&self.conns)
+      .get(server)
+      .is_some_and(|c| !c.upgrade_only && c.safe_upgrade)
   }
 
   pub fn supports_backup_isolation(&self, server: &str) -> bool {
@@ -2089,6 +2096,7 @@ async fn handle_socket(
     service_sessions,
     obs_v1,
     host_units_v2,
+    safe_upgrade,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2295,6 +2303,7 @@ async fn handle_socket(
     service_sessions,
     obs_v1,
     host_units_v2,
+    safe_upgrade,
     shared_volumes,
     safe_gateway,
     gateway_probe,

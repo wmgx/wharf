@@ -374,6 +374,7 @@ async fn main() -> anyhow::Result<()> {
   }
   core_move::spawn_expiry(state.clone());
   jobs::spawn(state.clone());
+  agent_upgrade::spawn_upgrade_recovery(state.clone());
   agent_upgrade::spawn_agents_after(state.clone());
   heal::spawn(state.clone());
   doctor::spawn(state.clone());

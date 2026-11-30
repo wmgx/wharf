@@ -63,6 +63,7 @@ fn old_hello_has_no_host_shell_capability() {
     service_sessions,
     obs_v1,
     host_units_v2,
+    safe_upgrade,
     gateway_probe,
     frpc_reload,
     ..
@@ -108,6 +109,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!service_sessions);
   assert!(!obs_v1);
   assert!(!host_units_v2);
+  assert!(!safe_upgrade);
   assert!(!gateway_probe && !frpc_reload);
 }
 
@@ -204,6 +206,7 @@ fn old_core_ignores_new_hello_capability() {
     service_sessions: false,
     obs_v1: false,
     host_units_v2: false,
+    safe_upgrade: false,
     key_rotation: true,
   };
   let json = serde_json::to_string(&hello).unwrap();
@@ -325,6 +328,9 @@ impl Hub {
     lock(&self.conns).get_mut(server).unwrap().host_units_v2 = true;
   }
 
+  pub(crate) fn enable_mock_safe_upgrade(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().safe_upgrade = true;
+  }
   pub(crate) fn enable_mock_exec_v2(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().exec_v2 = true;
   }
@@ -552,6 +558,7 @@ impl Hub {
         service_sessions: false,
         obs_v1: false,
         host_units_v2: false,
+        safe_upgrade: false,
         upgrade_only: false,
       },
     );
@@ -743,6 +750,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     service_sessions: false,
     obs_v1: false,
     host_units_v2: false,
+    safe_upgrade: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -844,6 +852,7 @@ fn probe_connection(
     service_sessions: false,
     obs_v1: false,
     host_units_v2: false,
+    safe_upgrade: false,
     upgrade_only: false,
   };
   (conn, rx)

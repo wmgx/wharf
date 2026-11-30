@@ -376,6 +376,7 @@ async fn handshake(
     registry_v1: true,
     obs_v1: true,
     host_units_v2: true,
+    safe_upgrade: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

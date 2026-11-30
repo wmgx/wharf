@@ -147,8 +147,12 @@ case "$1" in
     esac
     ;;
   create)
-    for ref do :; done
-    printf '%s' "$ref" > container-image
+    case " $* " in
+      *" --name wharf-core "*)
+        for ref do :; done
+        printf '%s' "$ref" > container-image
+        ;;
+    esac
     echo "$CONTAINER_ID_FIXTURE"
     ;;
   start|rm|run) ;;
@@ -235,6 +239,8 @@ esac
       container: Some(staged.container_id.clone()),
       ready: None,
       expected_image: None,
+      health_url: None,
+      total_timeout_secs: None,
     };
     let result =
       crate::upgrade::prepare(&docker, &job, &ctx).await.unwrap();
@@ -274,7 +280,7 @@ async fn target_preflight_checks_readonly_host_disk_and_rejects_volume()
     agent_data_bind(&volume, Path::new("/var/lib/wharf")).is_err()
   );
   let (tmp, docker) = crate::docker::fake_docker(
-    r#"printf '%s\n' "$@" > args; echo '1 4096'"#,
+    r#"printf '%s\n' "$@" >> args; echo '1 4096'"#,
   );
   assert_eq!(
     check_restore_dir(&docker, "agent:fixture", &Ctx::detached())

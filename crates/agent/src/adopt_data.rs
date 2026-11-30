@@ -424,7 +424,7 @@ async fn run_source(
     .timeout(Duration::from_secs(if stage.is_some() {
       4 * 3600 - 30
     } else {
-      25
+      60
     }))
     .stream(stage.is_some());
   let out =
