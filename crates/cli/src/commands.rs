@@ -6798,7 +6798,9 @@ fn print_sso_step(label: &str, step: &SsoStepResult) {
   }
 }
 
-fn beijing_time(at: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn beijing_time(
+  at: chrono::DateTime<chrono::Utc>,
+) -> String {
   at.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
     .format("%m-%d %H:%M")
     .to_string()

@@ -17,10 +17,8 @@ use wharf_api_types::{
 };
 
 use crate::{
-  CliError, CliResult,
-  client::{Client, seg},
-  commands::print_sso_test,
-  print::{beijing_time, out},
+  client::{CliError, CliResult, Client, seg},
+  commands::{beijing_time, out, print_sso_test},
   share::parse_duration_range,
 };
 

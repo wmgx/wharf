@@ -80,7 +80,7 @@ pub(crate) async fn periodic_check(
   let due = due_check_routes(&snap, now);
   let stale_alert = crate::rules::firing_subjects("sso_login_failed")
     .into_iter()
-    .any(|h| !active.contains(&h));
+    .any(|(h, _)| !active.contains(&h));
   if due.is_empty() && !stale_alert {
     return Ok(());
   }
