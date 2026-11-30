@@ -2080,7 +2080,9 @@ pub fn delete_edge_domain(
   Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+  Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct EdgeRouteRow {
   pub pattern: String,
   pub app: String,

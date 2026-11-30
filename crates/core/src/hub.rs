@@ -2779,9 +2779,10 @@ fn shared_volumes_required(server: &str) -> ApiError {
 
 fn old_edge_v2_agent(server: &str, what: &str) -> ApiError {
   let upgrade = format!("wharf server upgrade {server}");
-  ApiError::conflict(format!(
-    "服务器 {server} 的 agent 版本旧，不支持{what}"
-  ))
+  ApiError::new(
+    ErrorCode::Conflict,
+    format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
+  )
   .with_hint(format!("先升级这台机器的 agent：{upgrade}"))
   .suggest(upgrade)
 }

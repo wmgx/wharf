@@ -488,7 +488,7 @@ pub(crate) struct Builder {
   migration_mounts:
     BTreeMap<String, Vec<wharf_api_types::agent::ContainerMount>>,
   pub(crate) items: Vec<PlanItem>,
-  steps: Vec<StepPlan>,
+  pub(crate) steps: Vec<StepPlan>,
   route_effects: crate::token_scope::RouteEffects,
   pub(crate) warnings: Vec<String>,
   /// 这次计划查到的镜像 ID：服务 → 镜像 → `sha256:…`。
