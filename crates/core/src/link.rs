@@ -44,7 +44,11 @@ pub const FRP_PATH: &str = "/~!frp";
 pub const LINK_HOST: &str = "link.wharf.internal";
 /// frps 只把隧道端口绑在 127.0.0.1，从这个范围里取。
 const TUNNEL_PORTS: std::ops::RangeInclusive<u16> = 30000..=39999;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 关键传输（迁移、备份）前的连通性确认重试次数：中继慢链路伴随丢包时避免单次探测误判。
+const REQUIRE_REACH_ATTEMPTS: usize = 3;
+const REQUIRE_REACH_RETRY_DELAY: Duration =
+  Duration::from_millis(300);
 
 /// 服务所在机器上连到 `gateway_server` 的 frpc。
 pub fn client_project(gateway_server: &str) -> String {
@@ -750,6 +754,30 @@ pub async fn require_reach(
   what: &str,
   mode: ProbeMode,
 ) -> Result<(), ApiError> {
+  require_reach_with(
+    state,
+    net,
+    from,
+    to,
+    what,
+    mode,
+    REQUIRE_REACH_ATTEMPTS,
+    REQUIRE_REACH_RETRY_DELAY,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn require_reach_with(
+  state: &AppState,
+  net: &Net,
+  from: &str,
+  to: &str,
+  what: &str,
+  mode: ProbeMode,
+  attempts: usize,
+  retry_delay: Duration,
+) -> Result<(), ApiError> {
   if !net.private.contains_key(to) {
     return Err(
       ApiError::invalid(format!(
@@ -773,19 +801,37 @@ pub async fn require_reach(
   let mut fresh = net.clone();
   let pair = (from.to_string(), to.to_string());
   fresh.reach.remove(&pair);
-  let reach =
-    probe_pairs(state, &fresh, pairs, ProbeMode::Plan).await;
-  if !reach.contains_key(&pair) {
-    return Err(
-      ApiError::invalid(format!(
-        "探测 {from} 到 {to} 的内网连通性失败，不能{what}"
-      ))
-      .with_hint(
-        "检查两台机器的组网和 agent 状态；wharf network 查看连通性",
-      ),
-    );
+  let attempts = attempts.max(1);
+  let mut saw_unreachable = false;
+  for attempt in 0..attempts {
+    let reach =
+      probe_pairs(state, &fresh, pairs.clone(), ProbeMode::Plan)
+        .await;
+    match reach.get(&pair) {
+      Some(&true) => {
+        mode
+          .record(async || {
+            let (from, to) = pair;
+            let _ = state
+              .db
+              .call(move |c| {
+                db::set_reach(c, &[(from, to, true)], db::now_ms())
+              })
+              .await;
+          })
+          .await;
+        return Ok(());
+      }
+      Some(&false) => {
+        saw_unreachable = true;
+      }
+      None => {}
+    }
+    if attempt + 1 < attempts {
+      tokio::time::sleep(retry_delay).await;
+    }
   }
-  if reach.get(&pair) == Some(&false) {
+  if saw_unreachable {
     return Err(
       ApiError::invalid(format!(
         "{from} 连不上 {to} 的内网地址，不能{what}"
@@ -795,18 +841,14 @@ pub async fn require_reach(
       ),
     );
   }
-  mode
-    .record(async || {
-      let (from, to) = pair;
-      let _ = state
-        .db
-        .call(move |c| {
-          db::set_reach(c, &[(from, to, true)], db::now_ms())
-        })
-        .await;
-    })
-    .await;
-  Ok(())
+  Err(
+    ApiError::invalid(format!(
+      "探测 {from} 到 {to} 的内网连通性失败，不能{what}"
+    ))
+    .with_hint(
+      "检查两台机器的组网和 agent 状态；wharf network 查看连通性",
+    ),
+  )
 }
 
 /// 探测 `pairs` 里每个方向，跳过没有内网地址的目标，返回合并后的结果。
@@ -1202,5 +1244,53 @@ services:
       GatewayKind::CloudflareTunnel;
     assert!(tunnels(&w, &net(Some(false))).is_err());
     assert!(tunnels(&w, &net(Some(true))).unwrap().is_empty());
+  }
+
+  #[tokio::test]
+  async fn require_reach_retries_transient_false_on_lossy_link() {
+    use std::sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    };
+
+    let state = crate::rules::tests::test_state();
+    let n = net(None);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    state.hub.mock_agent("edge1", false, move |op| {
+      assert!(
+        matches!(&op, AgentOp::Probe { targets } if targets[0].server == "home1")
+      );
+      let attempt = seen.fetch_add(1, Ordering::Relaxed);
+      Ok(json!([attempt >= 1]))
+    });
+    require_reach_with(
+      &state,
+      &n,
+      "edge1",
+      "home1",
+      "迁移备份仓库",
+      ProbeMode::Plan,
+      REQUIRE_REACH_ATTEMPTS,
+      Duration::from_millis(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    state.hub.mock_agent("edge1", false, |_| Ok(json!([false])));
+    let err = require_reach_with(
+      &state,
+      &n,
+      "edge1",
+      "home1",
+      "迁移备份仓库",
+      ProbeMode::Plan,
+      REQUIRE_REACH_ATTEMPTS,
+      Duration::from_millis(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("edge1 连不上 home1 的内网地址"));
   }
 }

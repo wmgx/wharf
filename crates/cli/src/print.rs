@@ -295,6 +295,9 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         layer(item.layer),
         item.reason,
       );
+      if let Some(hint) = &item.hint {
+        println!("      提示：{hint}");
+      }
       for c in &item.changes {
         change(c);
       }

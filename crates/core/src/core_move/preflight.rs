@@ -221,7 +221,32 @@ pub(super) async fn make_plan(
       "内存至少为 64 MiB，内存与 swap 总上限不能低于内存上限",
     ));
   }
-  crate::core_export::preflight(&s.data_dir)?;
+  let referenced_uploads = crate::uploads::referenced_uploads(&snap);
+  let mut carried_uploads_bytes: u64 = 0;
+  let mut unreferenced_uploads_bytes: u64 = 0;
+  if let Ok(entries) = std::fs::read_dir(s.data_dir.join("uploads")) {
+    for entry in entries.flatten() {
+      let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        continue;
+      };
+      if !meta.is_file() {
+        continue;
+      }
+      let referenced = entry
+        .file_name()
+        .to_str()
+        .and_then(|name| name.strip_suffix(".tar.gz"))
+        .is_some_and(|sha| referenced_uploads.contains(sha));
+      if referenced {
+        carried_uploads_bytes =
+          carried_uploads_bytes.saturating_add(meta.len());
+      } else {
+        unreferenced_uploads_bytes =
+          unreferenced_uploads_bytes.saturating_add(meta.len());
+      }
+    }
+  }
+  crate::core_export::preflight(&s.data_dir, carried_uploads_bytes)?;
   if transfer == "direct" {
     crate::link::require_reach(
       s,
@@ -273,6 +298,7 @@ pub(super) async fn make_plan(
   let needed_disk_bytes = base
     .saturating_add(wal)
     .saturating_mul(3)
+    .saturating_add(carried_uploads_bytes.saturating_mul(2))
     .saturating_add(64 * MIB);
   let preflight: CoreMovePreflight = s
     .hub
@@ -333,22 +359,18 @@ pub(super) async fn make_plan(
     );
   }
   if req.bwlimit.is_some_and(|limit| {
-    base.saturating_add(wal) / (u64::from(limit) * 1024) > 600
+    base
+      .saturating_add(wal)
+      .saturating_add(carried_uploads_bytes)
+      / (u64::from(limit) * 1024)
+      > 600
   }) {
     warnings.push("按当前限速估算，传输可能超过 10 分钟".into());
   }
-  if let Ok(entries) = std::fs::read_dir(s.data_dir.join("uploads")) {
-    let size: u64 = entries
-      .flatten()
-      .filter_map(|entry| entry.metadata().ok())
-      .filter(|m| m.is_file())
-      .map(|m| m.len())
-      .fold(0, u64::saturating_add);
-    if size > 0 {
-      warnings.push(format!(
-        "uploads/ 有 {size} 字节构建缓存，按需重新部署"
-      ));
-    }
+  if unreferenced_uploads_bytes > 0 {
+    warnings.push(format!(
+      "uploads/ 有 {unreferenced_uploads_bytes} 字节未被引用的构建缓存未随搬迁携带，按需重新部署"
+    ));
   }
   Ok((
     CoreMovePlan {

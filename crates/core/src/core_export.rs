@@ -39,8 +39,16 @@ pub(crate) const REQUIRED: [&str; 3] =
 pub(crate) const OPTIONAL: [&str; 2] =
   ["core.key.prev", "admin.token"];
 const MANIFEST: &str = "manifest.json";
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 static EXPORTS: tokio::sync::Semaphore =
   tokio::sync::Semaphore::const_new(2);
+
+pub(crate) fn is_upload_entry(name: &str) -> bool {
+  name
+    .strip_prefix("uploads/")
+    .and_then(|rest| rest.strip_suffix(".tar.gz"))
+    .is_some_and(|sha| crate::uploads::check_sha(sha).is_ok())
+}
 
 fn conflict(message: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, message)
@@ -330,6 +338,7 @@ impl<R: Read> Read for Cancellable<R> {
 fn encrypt(
   database: &Path,
   keys: &[Vec<u8>],
+  uploads: &[PathBuf],
   output: &Path,
   manifest: &Manifest,
   password: &str,
@@ -368,13 +377,29 @@ fn encrypt(
       Cancellable(file, cancel.clone()),
     )
     .map_err(io_error)?;
-  for (entry, contents) in manifest.files[1..].iter().zip(keys) {
+  let key_end = 1 + keys.len();
+  for (entry, contents) in manifest.files[1..key_end].iter().zip(keys)
+  {
     let mut item = tar::Header::new_gnu();
     item.set_mode(0o600);
     item.set_size(entry.size);
     item.set_cksum();
     archive
       .append_data(&mut item, &entry.name, contents.as_slice())
+      .map_err(io_error)?;
+  }
+  for (entry, path) in manifest.files[key_end..].iter().zip(uploads) {
+    let mut item = tar::Header::new_gnu();
+    item.set_mode(0o600);
+    item.set_size(entry.size);
+    item.set_cksum();
+    let file = open_regular(path).map_err(io_error)?;
+    archive
+      .append_data(
+        &mut item,
+        &entry.name,
+        Cancellable(file, cancel.clone()),
+      )
       .map_err(io_error)?;
   }
   let mut frames = archive
@@ -405,25 +430,36 @@ pub(crate) fn decrypt_to_staging(
   let mut archive =
     tar::Archive::new(GzDecoder::new(BufReader::new(frames)));
   let mut files = std::collections::BTreeSet::new();
+  let mut uploads_dir_created = false;
   let mut total: u64 = 0;
   for item in archive.entries().map_err(decode_error)?.raw(true) {
     let mut item = item.map_err(decode_error)?;
     let path = item.path().map_err(decode_error)?;
     let name = path.to_str().unwrap_or_default().to_owned();
+    let allowed = REQUIRED.contains(&name.as_str())
+      || OPTIONAL.contains(&name.as_str())
+      || is_upload_entry(&name)
+      || name == MANIFEST;
     if !item.header().entry_type().is_file()
-      || !REQUIRED.contains(&name.as_str())
-        && !OPTIONAL.contains(&name.as_str())
-        && name != MANIFEST
+      || !allowed
       || !files.insert(name.clone())
     {
       return Err(ApiError::invalid("灾备包包含无效或重复文件"));
     }
     let size = item.size();
     total = total.saturating_add(size);
-    if total > LIMIT || name == MANIFEST && size > 65536 {
+    if total > LIMIT || name == MANIFEST && size > MAX_MANIFEST_BYTES
+    {
       return Err(ApiError::invalid("灾备包解压大小超出范围"));
     }
-    let mut dest = private_file(&staging.join(name))?;
+    if is_upload_entry(&name) && !uploads_dir_created {
+      fs::DirBuilder::new()
+        .mode(0o700)
+        .create(staging.join("uploads"))
+        .map_err(io_error)?;
+      uploads_dir_created = true;
+    }
+    let mut dest = private_file(&staging.join(&name))?;
     if io::copy(&mut item, &mut dest).map_err(decode_error)? != size {
       return Err(ApiError::invalid("灾备包文件不完整"));
     }
@@ -459,6 +495,14 @@ pub(crate) fn decrypt_to_staging(
     {
       return Err(ApiError::invalid("灾备包文件校验失败"));
     }
+    if let Some(expected_sha) = artifact
+      .name
+      .strip_prefix("uploads/")
+      .and_then(|rest| rest.strip_suffix(".tar.gz"))
+      && artifact.sha256 != expected_sha
+    {
+      return Err(ApiError::invalid("灾备包代码包校验和不匹配"));
+    }
   }
   if !files.is_empty() {
     return Err(ApiError::invalid("灾备包包含未登记的文件"));
@@ -474,10 +518,13 @@ async fn build(
   let _maintenance = state
     .locks
     .acquire(LockSpec::CoreMaintenance, "导出控制面备份")?;
-  build_locked(state, password, cancel).await
+  build_locked(state, password, false, cancel).await
 }
 
-fn check_export_space(data_dir: &Path) -> Result<(), ApiError> {
+fn check_export_space(
+  data_dir: &Path,
+  extra_bytes: u64,
+) -> Result<(), ApiError> {
   let needed = ["wharf.db", "wharf.db-wal"]
     .iter()
     .try_fold(0_u64, |sum, name| {
@@ -488,6 +535,7 @@ fn check_export_space(data_dir: &Path) -> Result<(), ApiError> {
       }
     })?
     .saturating_mul(2)
+    .saturating_add(extra_bytes)
     .saturating_add(64 * 1024 * 1024);
   if db_snapshot::free_bytes(data_dir)? < needed {
     return Err(conflict("磁盘空间不足，无法导出控制面备份"));
@@ -528,8 +576,11 @@ fn export_keys(
   Ok(keys)
 }
 
-pub(crate) fn preflight(data_dir: &Path) -> Result<(), ApiError> {
-  check_export_space(data_dir)?;
+pub(crate) fn preflight(
+  data_dir: &Path,
+  extra_bytes: u64,
+) -> Result<(), ApiError> {
+  check_export_space(data_dir, extra_bytes)?;
   export_keys(data_dir, &mut Vec::new())?;
   Ok(())
 }
@@ -537,11 +588,22 @@ pub(crate) fn preflight(data_dir: &Path) -> Result<(), ApiError> {
 pub(crate) async fn build_locked(
   state: Arc<AppState>,
   password: String,
+  include_uploads: bool,
   cancel: CancellationToken,
 ) -> Result<(TempDir, PathBuf, u64, String), ApiError> {
   let _key = state.key.operation.lock().await;
   let data_dir = &state.data_dir;
-  check_export_space(data_dir)?;
+  let snap = crate::snapshot::load(&state.db).await?;
+  let upload_files = if include_uploads {
+    crate::uploads::existing_referenced_uploads(data_dir, &snap)
+  } else {
+    Vec::new()
+  };
+  let uploads_bytes: u64 = upload_files
+    .iter()
+    .map(|(_, _, len)| *len)
+    .fold(0, u64::saturating_add);
+  check_export_space(data_dir, uploads_bytes)?;
   let stage = TempDir::new(data_dir, ".wharf-export-stage-")?;
   let output = TempDir::new(data_dir, ".wharf-export-out-")?;
   let path = output.0.join("backup.enc");
@@ -571,13 +633,22 @@ pub(crate) async fn build_locked(
       Ok((db_snapshot::schema_version(c)?, stage))
     })
     .await?;
-  let snap = crate::snapshot::load(&state.db).await?;
   let core_server = crate::core_node::server_of(&snap);
   let dir = data_dir.clone();
   let exported = path.clone();
   let (size, sha256) = tokio::task::spawn_blocking(move || {
     let mut files = vec![Artifact::read(&stage.0, "wharf.db")?];
     let keys = export_keys(&dir, &mut files)?;
+    let mut uploads = Vec::with_capacity(upload_files.len());
+    for (sha, path, _) in upload_files {
+      let name = format!("uploads/{sha}.tar.gz");
+      let artifact = Artifact::read(&dir, &name)?;
+      if artifact.sha256 != sha {
+        return Err(conflict("控制面代码包校验和不匹配"));
+      }
+      files.push(artifact);
+      uploads.push(path);
+    }
     let manifest = Manifest {
       format: FORMAT.into(),
       created_at: chrono::Utc::now(),
@@ -592,6 +663,7 @@ pub(crate) async fn build_locked(
     encrypt(
       &stage.0.join("wharf.db"),
       &keys,
+      &uploads,
       &exported,
       &manifest,
       &password,

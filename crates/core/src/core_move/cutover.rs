@@ -26,7 +26,7 @@ pub(crate) struct RetiredCore {
 
 #[derive(Deserialize)]
 pub struct SessionRequest {
-  confirm: String,
+  pub(super) confirm: String,
 }
 
 #[derive(Serialize)]
@@ -34,6 +34,7 @@ pub struct Session {
   status: CoreMoveStatus,
   plan: CoreMovePlan,
   takeover: bool,
+  pub(super) normal_recreated: bool,
   source_url: Option<String>,
   cutover_timeout_secs: Option<u64>,
   fence_token: OneTimeSecret,
@@ -103,6 +104,7 @@ pub async fn session(
     status: p.status,
     plan: p.plan,
     takeover: s.core_move.takeover || !s.core_move.frozen(),
+    normal_recreated: p.normal_recreated,
     source_url: p.source_url,
     cutover_timeout_secs: p.cutover_timeout_secs,
     fence_token,
@@ -936,9 +938,9 @@ pub(super) async fn commit_inner(
 #[derive(Deserialize)]
 pub struct FinishRequest {
   #[serde(flatten)]
-  fence: FenceRequest,
+  pub(super) fence: FenceRequest,
   #[serde(default)]
-  complete: bool,
+  pub(super) complete: bool,
 }
 
 pub async fn finish(
@@ -963,43 +965,64 @@ pub async fn finish(
       ApiError::new(ErrorCode::Conflict, "须先提交控制面搬迁").into(),
     );
   }
-  let listen = p
-    .plan
-    .listen
-    .parse()
-    .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
-  let id = p
-    .staged_container
-    .clone()
-    .ok_or_else(|| ApiError::internal("缺少目标控制面容器 ID"))?;
-  let cancel = CancellationToken::new();
-  let _cancel = cancel.clone().drop_guard();
-  control(
-    &s,
-    &p,
-    &p.status.to,
-    CoreMoveAction::RecreateNormal {
-      container_id: id,
-      listen,
-    },
-    Duration::from_secs(120),
-    &cancel,
-  )
-  .await?;
-  for name in
-    [&p.status.to, &p.status.from].into_iter().filter(|name| {
-      !(p.force_fenced && name.as_str() == p.status.from)
-    })
-  {
-    control(
+  if !p.normal_recreated {
+    let listen = p
+      .plan
+      .listen
+      .parse()
+      .map_err(|_| ApiError::invalid("新控制面监听地址无效"))?;
+    let id = p
+      .staged_container
+      .clone()
+      .ok_or_else(|| ApiError::internal("缺少目标控制面容器 ID"))?;
+    let cancel = CancellationToken::new();
+    let _cancel = cancel.clone().drop_guard();
+    if let Err(err) = control(
       &s,
       &p,
-      name,
-      CoreMoveAction::CleanupStage,
-      RPC_TIMEOUT,
+      &p.status.to,
+      CoreMoveAction::RecreateNormal {
+        container_id: id,
+        listen,
+      },
+      Duration::from_secs(120),
       &cancel,
     )
-    .await?;
+    .await
+      && (s.core_move.takeover || err.code != ErrorCode::InvalidInput)
+    {
+      return Err(err.into());
+    }
+    for name in
+      [&p.status.to, &p.status.from].into_iter().filter(|name| {
+        !(p.force_fenced && name.as_str() == p.status.from)
+      })
+    {
+      control(
+        &s,
+        &p,
+        name,
+        CoreMoveAction::CleanupStage,
+        RPC_TIMEOUT,
+        &cancel,
+      )
+      .await?;
+    }
+    p.normal_recreated = true;
+    if !req.complete {
+      let saved = p.clone();
+      s.db
+        .call(move |c| {
+          let tx = c.transaction().map_err(db::sql_err)?;
+          crate::pending::put_core_move(
+            &tx,
+            &saved.status.move_id,
+            &saved,
+          )?;
+          tx.commit().map_err(db::sql_err)
+        })
+        .await?;
+    }
   }
   if req.complete {
     p.status.phase = "done".into();

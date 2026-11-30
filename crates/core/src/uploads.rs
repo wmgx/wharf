@@ -548,11 +548,9 @@ fn extract_upload_sha(spec_json: &str) -> Option<String> {
   Some(sha)
 }
 
-fn collect_kept_uploads(
+/// 当前服务和边缘应用正在引用的上传代码包 sha256（不含历史部署缓存）。
+pub fn referenced_uploads(
   snap: &snapshot::Snapshot,
-  deployments: &[(String, String, String, i64)],
-  since_ms: i64,
-  keep_per_service: usize,
 ) -> BTreeSet<String> {
   let mut keep = BTreeSet::new();
   for svc in snap.world.services.values() {
@@ -571,6 +569,32 @@ fn collect_kept_uploads(
       keep.insert(sha.clone());
     }
   }
+  keep
+}
+
+/// 返回磁盘上实际存在且为普通文件的当前引用代码包 `(sha256, 路径, 字节数)`。
+pub fn existing_referenced_uploads(
+  data_dir: &FsPath,
+  snap: &snapshot::Snapshot,
+) -> Vec<(String, PathBuf, u64)> {
+  let uploads_dir = data_dir.join("uploads");
+  referenced_uploads(snap)
+    .into_iter()
+    .filter_map(|sha| {
+      let path = uploads_dir.join(format!("{sha}.tar.gz"));
+      let meta = std::fs::symlink_metadata(&path).ok()?;
+      meta.is_file().then_some((sha, path, meta.len()))
+    })
+    .collect()
+}
+
+fn collect_kept_uploads(
+  snap: &snapshot::Snapshot,
+  deployments: &[(String, String, String, i64)],
+  since_ms: i64,
+  keep_per_service: usize,
+) -> BTreeSet<String> {
+  let mut keep = referenced_uploads(snap);
   let mut per_service: HashMap<(&str, &str), BTreeSet<String>> =
     HashMap::new();
   for (service, instance_id, spec_json, created_at) in deployments {
