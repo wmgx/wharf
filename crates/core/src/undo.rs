@@ -66,10 +66,11 @@ fn version_in_world(world: &World, kind: &str, name: &str) -> u64 {
   }
 }
 
-fn write_target(write: &Write) -> (&str, &str, bool) {
+fn write_target(write: &Write) -> Option<(&str, &str, bool)> {
   match write {
-    Write::Upsert { kind, name, .. } => (kind, name, false),
-    Write::Delete { kind, name } => (kind, name, true),
+    Write::Upsert { kind, name, .. } => Some((kind, name, false)),
+    Write::Delete { kind, name } => Some((kind, name, true)),
+    Write::UpsertSecret { .. } => None,
   }
 }
 
@@ -135,7 +136,10 @@ pub(crate) fn build_record(
   // 排序优先级：先删路由，再恢复/修改底座与服务，最后恢复路由/删新建底座，保证引用有效。
   let mut ordered: Vec<(u8, Change, String)> = Vec::new();
   for write in writes {
-    let (kind, name, is_delete) = write_target(write);
+    let Some((kind, name, is_delete)) = write_target(write) else {
+      non_reversible.push("包含密钥写入，无法自动恢复旧密钥".into());
+      continue;
+    };
     match kind {
       KIND_SERVER => {
         if is_delete {
@@ -175,6 +179,8 @@ pub(crate) fn build_record(
             Change::RemoveService {
               name: name.to_string(),
               purge_data: false,
+              routes: None,
+              purge_public_data: false,
             },
             format!("移除新建服务 {name}（保留数据）"),
           ));
@@ -216,6 +222,7 @@ pub(crate) fn build_record(
             30,
             Change::UpsertRoute {
               spec: row.spec.clone(),
+              basic_auth: None,
             },
             label,
           ));
@@ -321,11 +328,12 @@ pub(crate) fn finalize_after_versions(
   after: &World,
 ) {
   for write in writes {
-    let (kind, name, _) = write_target(write);
-    record.after_versions.insert(
-      format!("{kind}/{name}"),
-      version_in_world(after, kind, name),
-    );
+    if let Some((kind, name, _)) = write_target(write) {
+      record.after_versions.insert(
+        format!("{kind}/{name}"),
+        version_in_world(after, kind, name),
+      );
+    }
   }
 }
 
@@ -528,6 +536,21 @@ mod tests {
 
   use super::*;
   use crate::security_receipt::tests::auth;
+
+  #[test]
+  fn undo_marks_secret_writes_as_non_reversible() {
+    let writes = [Write::UpsertSecret {
+      name: "fixture".into(),
+      value: "fixture-value".into(),
+    }];
+    let world = World::default();
+    let mut record =
+      build_record(&world, &writes, &[], "r", "p", None, 0);
+    finalize_after_versions(&mut record, &writes, &world);
+    assert_eq!(record.non_reversible_reasons.len(), 1);
+    assert!(record.inverse_changes.is_empty());
+    assert!(record.after_versions.is_empty());
+  }
 
   #[tokio::test]
   async fn undo_captures_inverse_detects_staleness_and_blocks_non_reversible()

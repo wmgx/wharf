@@ -293,12 +293,12 @@ impl OpLocks {
 
   pub(crate) fn active(&self) -> Vec<String> {
     self
-      .0
+      .state
       .lock()
       .unwrap_or_else(|p| p.into_inner())
       .held
       .values()
-      .map(|(_, title, _)| title.clone())
+      .map(|held| held.title.clone())
       .collect()
   }
 

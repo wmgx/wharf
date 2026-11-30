@@ -1999,7 +1999,7 @@ async fn execute(
   let event_services: Vec<String> = steps
     .iter()
     .flat_map(|s| run_scope::step_services(&s.step))
-    .chain(scope_services.into_iter().flatten().cloned())
+    .chain(scope_services.into_iter().flatten())
     .collect::<BTreeSet<_>>()
     .into_iter()
     .collect();

@@ -288,6 +288,7 @@ fn collect_watch_servers(
       | Write::Delete { kind, name } => {
         (kind.as_str(), name.as_str())
       }
+      Write::UpsertSecret { .. } => continue,
     };
     match kind {
       KIND_SERVER => {
