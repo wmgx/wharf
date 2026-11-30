@@ -154,6 +154,8 @@ fn manual_dns_validation_rejects_tunnel_backup_ttl_and_internal_auto()
       spec: serde_json::from_value(json!({
         "kind": "caddy",
         "server": "s1",
+        "http_port": 8080,
+        "https_port": 8443,
         "tls": "internal"
       }))
       .unwrap(),

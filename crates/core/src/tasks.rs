@@ -3760,7 +3760,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   assert_eq!(compat.server, "s2");
 
   // 3. remove --data 先删远端再删库：远端被占用或失败时保留数据库记录，可重试成功
-  state.hub.mock_agent("s2", false, |op| match op {
+  state.hub.mock_safe_delete_agent("s2", |op| match op {
     AgentOp::RemoveData { service } => {
       assert_eq!(service, format!("{TASK_DATA_PREFIX}job"));
       Ok(serde_json::json!({
@@ -3779,9 +3779,14 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap_err();
   assert_eq!(err.0.code, ErrorCode::Conflict);
+  assert!(
+    err.0.message.contains("busy-container"),
+    "{}",
+    err.0.message
+  );
   assert!(load_one(&state, "job").await.is_ok());
 
-  state.hub.mock_agent("s2", false, |op| match op {
+  state.hub.mock_safe_delete_agent("s2", |op| match op {
     AgentOp::RemoveData { .. } => Ok(serde_json::json!({
       "removed": true,
       "blocked_by": []

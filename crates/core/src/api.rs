@@ -4931,6 +4931,7 @@ mod tests {
   #[tokio::test]
   async fn remove_server_blocks_backup_edge_egress_core_backup_tasks_and_cleans_tables()
    {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     let state = crate::rules::tests::test_state();
     let admin =
       || crate::host_access::tests::auth([Perm::Admin], true);
@@ -5099,6 +5100,7 @@ mod tests {
 
   #[tokio::test]
   async fn remove_account_blocks_edge_apps_domains_and_routes() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     let state = crate::rules::tests::test_state();
     let admin =
       || crate::host_access::tests::auth([Perm::Admin], true);
@@ -5195,6 +5197,7 @@ mod tests {
 
   #[tokio::test]
   async fn remove_secret_blocks_referenced_secrets_atomically() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     let state = crate::rules::tests::test_state();
     let admin =
       || crate::host_access::tests::auth([Perm::Admin], true);

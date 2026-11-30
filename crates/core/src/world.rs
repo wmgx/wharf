@@ -5411,7 +5411,11 @@ services:
       },
       Change::UpsertGateway {
         name: "same".into(),
-        spec: gw("node1", false),
+        spec: GatewaySpec {
+          http_port: Some(8080),
+          https_port: Some(8443),
+          ..gw("node1", false)
+        },
       },
       Change::UpsertGateway {
         name: "spare".into(),

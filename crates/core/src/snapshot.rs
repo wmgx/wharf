@@ -2604,6 +2604,7 @@ mod tests {
   #[tokio::test]
   async fn pull_policy_errors_on_missing_secret_and_load_is_read_only_and_trial_injects_heartbeat()
    {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     // 1. 缺密钥时 pull_policy 返回 Err，不再把字面 [[MISSING]] 发给 Agent
     let srv = ServerRow {
       settings: serde_json::from_value(serde_json::json!({
