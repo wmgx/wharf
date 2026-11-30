@@ -30,18 +30,27 @@ const TIMEOUT_SECS: u64 = 60;
 const START: &str = r#"
 command -v apt-get >/dev/null 2>&1 || { echo "这台机器不是 apt 系统"; exit 3; }
 command -v systemd-run >/dev/null 2>&1 || { echo "这台机器没有 systemd-run"; exit 3; }
-if systemctl is-active --quiet wharf-apt; then echo "已经在装了"; exit 0; fi
+act=$(systemctl show -p ActiveState --value wharf-apt 2>/dev/null)
+sub=$(systemctl show -p SubState --value wharf-apt 2>/dev/null)
+case "$act:$sub" in
+  activating:*|reloading:*|deactivating:*|active:running|active:start|active:start-pre|active:start-post)
+    echo "已经在装了"
+    exit 0
+    ;;
+esac
 systemctl stop wharf-apt >/dev/null 2>&1
 systemctl reset-failed wharf-apt >/dev/null 2>&1
-systemd-run --unit=wharf-apt --remain-after-exit --description="Wharf apt upgrade" \
+systemd-run --no-block --unit=wharf-apt --remain-after-exit --property=Type=oneshot --description="Wharf apt upgrade" \
   --setenv=DEBIAN_FRONTEND=noninteractive \
   sh -c 'exec >/var/log/wharf-apt.log 2>&1; date; apt-get update && apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; code=$?; date; exit $code'
 "#;
 
 const STATUS: &str = r#"
-state=$(systemctl show -p ActiveState --value wharf-apt 2>/dev/null)
-result=$(systemctl show -p Result --value wharf-apt 2>/dev/null)
-echo "$state $result"
+act=$(systemctl show -p ActiveState --value wharf-apt 2>/dev/null)
+sub=$(systemctl show -p SubState --value wharf-apt 2>/dev/null)
+res=$(systemctl show -p Result --value wharf-apt 2>/dev/null)
+code=$(systemctl show -p ExecMainStatus --value wharf-apt 2>/dev/null)
+echo "$act $sub $res $code"
 tail -n 40 /var/log/wharf-apt.log 2>/dev/null
 "#;
 
@@ -49,6 +58,7 @@ async fn run(
   s: &AppState,
   server: &str,
   command: &str,
+  cancel: &CancellationToken,
 ) -> Result<(i32, String), ApiError> {
   let outcome: HostExecOutcome = s
     .hub
@@ -63,7 +73,7 @@ async fn run(
       }),
       Duration::from_secs(TIMEOUT_SECS + 30),
       None,
-      &CancellationToken::new(),
+      cancel,
     )
     .await?;
   match outcome {
@@ -95,7 +105,9 @@ pub async fn status(
     crate::host_access::HostTarget::HostApt { server: &name },
   )
   .await?;
-  let (_, out) = run(&s, &name, STATUS).await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let (_, out) = run(&s, &name, STATUS, &cancel).await?;
   let (head, log) = out.split_once('\n').unwrap_or((&out, ""));
   Ok(Json(AptStatus {
     state: parse_state(head),
@@ -105,12 +117,34 @@ pub async fn status(
 
 fn parse_state(head: &str) -> &'static str {
   let mut it = head.split_whitespace();
-  match (it.next(), it.next()) {
-    (Some("activating" | "deactivating"), _) => "running",
-    (Some("active"), Some("success")) => "done",
-    (Some("active"), _) => "running",
-    (Some("failed"), _) => "failed",
-    (Some("inactive"), Some(r)) if r != "success" => "failed",
+  let act = it.next();
+  let sub = it.next();
+  let res = it.next();
+  let code = it.next();
+  match (act, sub, res, code) {
+    (Some("activating" | "reloading" | "deactivating"), _, _, _) => {
+      "running"
+    }
+    (
+      Some("active"),
+      Some("running" | "start" | "start-pre" | "start-post"),
+      _,
+      _,
+    ) => "running",
+    (Some("active"), Some("exited"), res, code) => {
+      let ok_res = matches!(res, None | Some("success"));
+      let ok_code = matches!(code, None | Some("0"));
+      if ok_res && ok_code { "done" } else { "failed" }
+    }
+    (Some("active"), Some("success"), None, None) => "done",
+    (Some("active"), _, _, _) => "running",
+    (Some("failed"), _, _, _) => "failed",
+    (Some("inactive"), _, Some(r), _) if r != "success" => "failed",
+    (Some("inactive"), Some(r), None, None)
+      if r != "success" && r != "dead" =>
+    {
+      "failed"
+    }
     _ => "none",
   }
 }
@@ -130,7 +164,7 @@ pub async fn upgrade(
   .await?;
   let audit =
     start(&s.db, &auth.name, &name, "apt.upgrade", None).await?;
-  let result = run(&s, &name, START).await;
+  let result = run(&s, &name, START, &CancellationToken::new()).await;
   let end = match &result {
     Ok((code, out)) => End {
       exit_code: Some(*code),
@@ -150,13 +184,72 @@ pub async fn upgrade(
 
 #[cfg(test)]
 mod tests {
-  use super::parse_state;
+  use super::{START, parse_state};
 
   #[test]
-  fn reads_unit_state() {
-    assert_eq!(parse_state("active success"), "done");
-    assert_eq!(parse_state("activating success"), "running");
-    assert_eq!(parse_state("failed exit-code"), "failed");
+  fn reads_unit_state_and_start_allows_rerun_after_done() {
+    // Type=simple 运行中与 Type=oneshot 运行中都必须判为 running，不能误判 done。
+    assert_eq!(parse_state("active running success 0"), "running");
+    assert_eq!(parse_state("activating start success 0"), "running");
+    assert_eq!(parse_state("active exited success 0"), "done");
+    assert_eq!(parse_state("active exited exit-code 100"), "failed");
+    assert_eq!(parse_state("active exited success 1"), "failed");
+    assert_eq!(parse_state("failed failed exit-code 100"), "failed");
+    assert_eq!(parse_state("inactive dead success 0"), "none");
+    assert_eq!(parse_state("inactive dead exit-code 1"), "failed");
     assert_eq!(parse_state(" "), "none");
+
+    // 首次成功后（ActiveState=active, SubState=exited）再次触发应重新 stop + systemd-run --no-block --property=Type=oneshot。
+    let fake_done = r#"
+command() { return 0; }
+stopped=false
+started=false
+systemctl() {
+  case "$*" in
+    'show -p ActiveState --value wharf-apt') echo active ;;
+    'show -p SubState --value wharf-apt') echo exited ;;
+    'stop wharf-apt') stopped=true ;;
+    'reset-failed wharf-apt') ;;
+  esac
+}
+systemd-run() {
+  case "$*" in
+    *--no-block*--property=Type=oneshot*) started=true ;;
+    *) exit 9 ;;
+  esac
+}
+"#;
+    let out = std::process::Command::new("bash")
+      .args([
+        "-c",
+        &format!(
+          "{fake_done}\n{START}\n[ \"$stopped:$started\" = true:true ]"
+        ),
+      ])
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // 真正运行中（ActiveState=activating, SubState=start）时应提示已在装且不重启单元。
+    let fake_running = r#"
+command() { return 0; }
+systemctl() {
+  case "$*" in
+    'show -p ActiveState --value wharf-apt') echo activating ;;
+    'show -p SubState --value wharf-apt') echo start ;;
+    *) exit 8 ;;
+  esac
+}
+systemd-run() { exit 9; }
+"#;
+    let out = std::process::Command::new("bash")
+      .args(["-c", &format!("{fake_running}\n{START}")])
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+      String::from_utf8_lossy(&out.stdout).trim(),
+      "已经在装了"
+    );
   }
 }

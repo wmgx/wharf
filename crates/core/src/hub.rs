@@ -100,6 +100,7 @@ struct Conn {
   host_ops_v1: bool,
   service_sessions: bool,
   obs_v1: bool,
+  host_units_v2: bool,
   shared_volumes: bool,
   safe_gateway: bool,
   gateway_probe: bool,
@@ -658,6 +659,12 @@ impl Hub {
     lock(&self.conns)
       .get(server)
       .is_some_and(|c| !c.upgrade_only && c.backup_move)
+  }
+
+  pub fn supports_host_units_v2(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      !c.closed.is_cancelled() && !c.upgrade_only && c.host_units_v2
+    })
   }
 
   pub fn supports_backup_v2(&self, server: &str) -> bool {
@@ -1469,6 +1476,11 @@ impl Hub {
         )),
       );
     }
+    if matches!(&op, AgentOp::HostUnitsWith { .. })
+      && (conn.upgrade_only || !conn.host_units_v2)
+    {
+      op = AgentOp::HostUnits;
+    }
     if matches!(&op, AgentOp::CrashGuard(_))
       && (conn.upgrade_only || !conn.crash_guard)
     {
@@ -2076,6 +2088,7 @@ async fn handle_socket(
     host_ops_v1,
     service_sessions,
     obs_v1,
+    host_units_v2,
     shared_volumes,
     safe_gateway,
     gateway_probe,
@@ -2281,6 +2294,7 @@ async fn handle_socket(
     host_ops_v1,
     service_sessions,
     obs_v1,
+    host_units_v2,
     shared_volumes,
     safe_gateway,
     gateway_probe,

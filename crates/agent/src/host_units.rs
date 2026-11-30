@@ -24,23 +24,30 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 const SCRIPT: &str = r#"
 H="chroot /host"
-for u in $($H systemctl list-units --type=service --all --plain --no-legend | awk '{print $1}'); do
-  echo "@unit $u"
-  $H systemctl show "$u" -p Description,ExecStart,WorkingDirectory,EnvironmentFiles,FragmentPath,User,ActiveState,SubState,ActiveEnterTimestamp,MemoryCurrent
-done
+show_file=/tmp/wharf-units.show
+ss_file=/tmp/wharf-units.ss
+units=$($H systemctl list-units --type=service --all --plain --no-legend 2>/dev/null | awk 'NF {print $1}')
+if [ -n "$units" ]; then
+  printf '%s\n' "$units" | xargs -r -d '\n' -n 200 sh -c 'chroot /host systemctl show -p Id,Description,ExecStart,WorkingDirectory,EnvironmentFiles,FragmentPath,User,Type,RemainAfterExit,ActiveState,SubState,ActiveEnterTimestamp,MemoryCurrent -- "$@"; printf "\n"' _ > "$show_file" 2>/dev/null
+  echo "@units-bulk"
+  cat "$show_file"
+  echo ""
+fi
 echo "@ss"
-$H ss -ltnpH
-for p in $($H ss -ltnpH | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+$H ss -ltnpH > "$ss_file" 2>/dev/null
+cat "$ss_file"
+for p in $(grep -o 'pid=[0-9]*' "$ss_file" 2>/dev/null | cut -d= -f2 | sort -u); do
   echo "@cg $p $(head -1 /proc/$p/cgroup 2>/dev/null)"
 done
-for f in $(for u in $($H systemctl list-units --type=service --plain --no-legend | awk '{print $1}'); do
-    $H systemctl show "$u" -p ExecStart --value | grep -oE '(--config|-config|-c|--conf)[ =][^ ;]+' | sed -E 's/^[^ =]+[ =]//'
-  done | sort -u); do
-  case "$f" in /*) [ -f "/host$f" ] && [ "$(wc -c < "/host$f")" -lt 200000 ] && { echo "@file $f"; cat "/host$f"; echo; } ;; esac
-done
+if [ -s "$show_file" ]; then
+  for f in $(awk 'BEGIN{RS="";FS="\n"} /ActiveState=(active|activating)/ {for(i=1;i<=NF;i++) if($i ~ /^ExecStart=/) print $i}' "$show_file" | grep -oE '(--config|-config|-c|--conf)[ =][^ ;]+' | sed -E 's/^[^ =]+[ =]//' | sort -u); do
+    case "$f" in /*) [ -f "/host$f" ] && [ "$(wc -c < "/host$f")" -lt 200000 ] && { echo "@file $f"; cat "/host$f"; echo; } ;; esac
+  done
+fi
 for f in /host/etc/caddy/Caddyfile /host/etc/caddy/*.caddy /host/etc/nginx/sites-enabled/* /host/etc/nginx/conf.d/*.conf /host/etc/cloudflared/*.yml /host/etc/cloudflared/*.yaml; do
   [ -f "$f" ] && { echo "@file ${f#/host}"; cat "$f"; echo; }
 done
+rm -f "$show_file" "$ss_file"
 echo "@end"
 "#;
 
@@ -48,8 +55,16 @@ pub async fn list(
   docker: &Docker,
   ctx: &Ctx,
 ) -> Result<Vec<HostUnit>, ApiError> {
+  list_with(docker, &BTreeSet::new(), ctx).await
+}
+
+pub async fn list_with(
+  docker: &Docker,
+  watched: &BTreeSet<String>,
+  ctx: &Ctx,
+) -> Result<Vec<HostUnit>, ApiError> {
   let out = run(docker, SCRIPT, ctx).await?;
-  Ok(parse(&out))
+  Ok(parse_with(&out, watched))
 }
 
 pub async fn logs(
@@ -302,7 +317,25 @@ const SYSTEM: [&str; 12] = [
   "wharf-agent",
 ];
 
+fn is_watched(unit: &str, watched: &BTreeSet<String>) -> bool {
+  if watched.is_empty() {
+    return false;
+  }
+  let bare = unit.trim_end_matches(".service");
+  watched.contains(unit)
+    || watched.contains(bare)
+    || watched.contains(&format!("{bare}.service"))
+}
+
+#[cfg(test)]
 fn parse(out: &str) -> Vec<HostUnit> {
+  parse_with(out, &BTreeSet::new())
+}
+
+fn parse_with(
+  out: &str,
+  watched: &BTreeSet<String>,
+) -> Vec<HostUnit> {
   let mut units: BTreeMap<String, BTreeMap<String, String>> =
     BTreeMap::new();
   let mut listens: Vec<(String, Vec<u32>)> = Vec::new();
@@ -310,14 +343,32 @@ fn parse(out: &str) -> Vec<HostUnit> {
   let mut files: Vec<(String, String)> = Vec::new();
   let mut section = "";
   let mut cur_unit = String::new();
+  let mut bulk_props: BTreeMap<String, String> = BTreeMap::new();
+  let flush_bulk =
+    |props: &mut BTreeMap<String, String>,
+     units: &mut BTreeMap<String, BTreeMap<String, String>>| {
+      if let Some(id) =
+        props.get("Id").filter(|s| !s.is_empty()).cloned()
+      {
+        units.insert(id, std::mem::take(props));
+      } else {
+        props.clear();
+      }
+    };
   for line in out.lines() {
-    if let Some(u) = line.strip_prefix("@unit ") {
+    if line == "@units-bulk" {
+      flush_bulk(&mut bulk_props, &mut units);
+      section = "units-bulk";
+    } else if let Some(u) = line.strip_prefix("@unit ") {
+      flush_bulk(&mut bulk_props, &mut units);
       section = "unit";
       cur_unit = u.trim().to_string();
       units.entry(cur_unit.clone()).or_default();
     } else if line == "@ss" {
+      flush_bulk(&mut bulk_props, &mut units);
       section = "ss";
     } else if let Some(rest) = line.strip_prefix("@cg ") {
+      flush_bulk(&mut bulk_props, &mut units);
       if let Some((pid, cg)) = rest.split_once(' ')
         && let Ok(pid) = pid.parse()
         && let Some(unit) = cg_unit(cg)
@@ -325,12 +376,21 @@ fn parse(out: &str) -> Vec<HostUnit> {
         cgroup.insert(pid, unit);
       }
     } else if let Some(path) = line.strip_prefix("@file ") {
+      flush_bulk(&mut bulk_props, &mut units);
       section = "file";
       files.push((path.trim().to_string(), String::new()));
     } else if line == "@end" {
+      flush_bulk(&mut bulk_props, &mut units);
       section = "";
     } else {
       match section {
+        "units-bulk" => {
+          if line.trim().is_empty() {
+            flush_bulk(&mut bulk_props, &mut units);
+          } else if let Some((k, v)) = line.split_once('=') {
+            bulk_props.insert(k.to_string(), v.to_string());
+          }
+        }
         "unit" => {
           if let Some((k, v)) = line.split_once('=') {
             units
@@ -365,6 +425,7 @@ fn parse(out: &str) -> Vec<HostUnit> {
       }
     }
   }
+  flush_bulk(&mut bulk_props, &mut units);
 
   // unit → 监听地址
   let mut unit_listens: BTreeMap<String, BTreeSet<String>> =
@@ -412,8 +473,9 @@ fn parse(out: &str) -> Vec<HostUnit> {
       let file = p.get("FragmentPath").cloned().unwrap_or_default();
       let active =
         p.get("ActiveState").map(String::as_str).unwrap_or("");
-      // 只看在跑的和失败的（停掉的一次性 unit 太多）。
-      if !interesting(&unit, &file)
+      // 默认只看自有或网关服务，但已显式 watch 的 /lib/systemd 服务同样纳入只读监控；
+      // 仅保留在跑、启动中、RemainAfterExit(active) 或失败态。
+      if (!interesting(&unit, &file) && !is_watched(&unit, watched))
         || !matches!(active, "active" | "failed" | "activating")
       {
         return None;
@@ -492,8 +554,10 @@ fn parse(out: &str) -> Vec<HostUnit> {
         env_files,
         state: if active == "failed" {
           "failed".into()
-        } else {
+        } else if !sub.is_empty() {
           sub
+        } else {
+          active.into()
         },
         since: p
           .get("ActiveEnterTimestamp")
@@ -750,5 +814,56 @@ SubState=dead
         .unwrap();
     assert_eq!(id, "demo.service");
     assert_eq!(before, "dead");
+  }
+
+  #[test]
+  fn bulk_parse_includes_watched_lib_unit_and_remain_after_exit() {
+    assert!(!SCRIPT.contains("for u in"));
+    let out = "\
+@units-bulk
+Id=redis-server.service
+Description=Redis
+FragmentPath=/lib/systemd/system/redis-server.service
+Type=notify
+RemainAfterExit=no
+ActiveState=active
+SubState=running
+
+Id=netfilter-persistent.service
+Description=Firewall rules
+FragmentPath=/usr/lib/systemd/system/netfilter-persistent.service
+Type=oneshot
+RemainAfterExit=yes
+ActiveState=active
+SubState=exited
+
+@ss
+@end
+";
+    // 未接管时仍过滤 /lib/systemd 与 /usr/lib/systemd 系统服务。
+    assert!(parse(out).is_empty());
+
+    // 显式接管后可正常监控 /lib/systemd 与 RemainAfterExit=yes 服务。
+    let watched: BTreeSet<String> =
+      ["redis-server.service".into(), "netfilter-persistent".into()]
+        .into();
+    let rows = parse_with(out, &watched);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+      rows
+        .iter()
+        .find(|u| u.unit == "redis-server.service")
+        .unwrap()
+        .state,
+      "running"
+    );
+    assert_eq!(
+      rows
+        .iter()
+        .find(|u| u.unit == "netfilter-persistent.service")
+        .unwrap()
+        .state,
+      "exited"
+    );
   }
 }

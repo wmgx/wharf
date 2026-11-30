@@ -66,31 +66,46 @@ pub(crate) async fn watched_subjects(
   Ok(subjects)
 }
 
+fn unit_matches(a: &str, b: &str) -> bool {
+  a == b
+    || a.trim_end_matches(".service")
+      == b.trim_end_matches(".service")
+}
+
+fn is_unit_healthy(state: &str) -> bool {
+  // systemd 仅对 RemainAfterExit=yes 且退出码为 0 的 active 单元报告 SubState=exited。
+  matches!(state, "running" | "exited")
+}
+
 async fn fetch(
   state: &AppState,
   server: &str,
+  watch: &BTreeSet<String>,
+  cancel: &CancellationToken,
 ) -> Result<Vec<HostUnit>, ApiError> {
-  state
-    .hub
-    .call(
-      server,
-      AgentOp::HostUnits,
-      TIMEOUT,
-      None,
-      &CancellationToken::new(),
-    )
-    .await
+  let op = if !watch.is_empty()
+    && state.hub.supports_host_units_v2(server)
+  {
+    AgentOp::HostUnitsWith {
+      watched: watch.iter().cloned().collect(),
+    }
+  } else {
+    AgentOp::HostUnits
+  };
+  state.hub.call(server, op, TIMEOUT, None, cancel).await
 }
 
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(Duration::from_secs(150)).await;
     loop {
-      if let Some(_write) =
-        state.core_move.background_write("采集宿主机服务")
+      if !state.core_move.frozen()
         && let Ok(snap) = snapshot::load(&state.db).await
       {
-        if let Ok(keep) = watched_subjects(&state, &snap.world).await
+        if let Some(_write) =
+          state.core_move.background_write("清理宿主机服务告警")
+          && let Ok(keep) =
+            watched_subjects(&state, &snap.world).await
         {
           crate::rules::retain_subjects(
             &state,
@@ -99,8 +114,12 @@ pub fn spawn(state: Arc<AppState>) {
           )
           .await;
         }
+        // 先在不持写锁状态下做 90s RPC 探测，仅在写规则状态时短持 background_write。
         for server in snap.world.servers.keys() {
-          check(&state, server).await;
+          if state.core_move.frozen() {
+            break;
+          }
+          check(&state, server, false).await;
         }
       }
       tokio::time::sleep(EVERY).await;
@@ -108,21 +127,32 @@ pub fn spawn(state: Arc<AppState>) {
   });
 }
 
-async fn check(state: &AppState, server: &str) {
+async fn check(state: &AppState, server: &str, write_admitted: bool) {
   let watch = watched(state, server).await;
   if watch.is_empty() || !state.hub.is_online(server) {
     return;
   }
-  let Ok(units) = fetch(state, server).await else {
+  let Ok(units) =
+    fetch(state, server, &watch, &CancellationToken::new()).await
+  else {
     return;
   };
   let current = watched(state, server).await;
+  let _write = if write_admitted {
+    None
+  } else {
+    match state.core_move.background_write("记录宿主机服务状态")
+    {
+      Some(guard) => Some(guard),
+      None => return,
+    }
+  };
   for unit in watch.intersection(&current) {
     let st = units
       .iter()
-      .find(|u| &u.unit == unit)
+      .find(|u| unit_matches(&u.unit, unit))
       .map_or("没有在运行".to_string(), |u| u.state.clone());
-    let ok = st == "running";
+    let ok = is_unit_healthy(&st);
     crate::rules::observe(
       state,
       "hostunit.running",
@@ -184,7 +214,7 @@ impl HostUnitView {
     );
     let protected = is_protected_host_unit(&unit.unit);
     Self {
-      watched: watch.contains(&unit.unit),
+      watched: watch.iter().any(|w| unit_matches(&unit.unit, w)),
       protected,
       unit,
     }
@@ -222,14 +252,16 @@ pub async fn list(
     return Err(server_not_found(&server).into());
   }
   let watch = watched(&s, &server).await;
-  let units = fetch(&s, &server).await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let units = fetch(&s, &server, &watch, &cancel).await?;
   let mut out: Vec<HostUnitView> = units
     .into_iter()
     .map(|unit| HostUnitView::new(unit, &watch, &snap.log_values))
     .collect();
   // 接管了但现在没列出来的（停了、被删了），也要能看到。
   for w in &watch {
-    if !out.iter().any(|v| &v.unit.unit == w) {
+    if !out.iter().any(|v| unit_matches(&v.unit.unit, w)) {
       out.push(HostUnitView {
         unit: HostUnit {
           unit: w.clone(),
@@ -266,11 +298,32 @@ pub async fn set_watch(
   if !snap.world.servers.contains_key(&server) {
     return Err(server_not_found(&server).into());
   }
+  if unit.is_empty()
+    || unit.starts_with('-')
+    || unit.contains("..")
+    || !unit
+      .bytes()
+      .all(|c| c.is_ascii_alphanumeric() || b"@._-:".contains(&c))
+  {
+    return Err(
+      ApiError::invalid(format!("unit 名不合法：{unit}")).into(),
+    );
+  }
   let mut watch = watched(&s, &server).await;
+  let mut removed = Vec::new();
   if body.watch {
-    watch.insert(unit.clone());
+    if !watch.iter().any(|w| unit_matches(w, &unit)) {
+      watch.insert(unit.clone());
+    }
   } else {
-    watch.remove(&unit);
+    removed = watch
+      .iter()
+      .filter(|w| unit_matches(w, &unit))
+      .cloned()
+      .collect();
+    for w in &removed {
+      watch.remove(w);
+    }
   }
   let value = serde_json::to_string(&watch).unwrap_or_default();
   let k = key(&server);
@@ -285,14 +338,19 @@ pub async fn set_watch(
     })
     .await?;
   if !body.watch {
-    crate::rules::lifecycle::clear(
-      &s,
-      "host_unit_down",
-      &format!("{server}:{unit}"),
-    )
-    .await;
+    let mut clear_names: BTreeSet<String> =
+      removed.into_iter().collect();
+    clear_names.insert(unit.clone());
+    for name in clear_names {
+      crate::rules::lifecycle::clear(
+        &s,
+        "host_unit_down",
+        &format!("{server}:{name}"),
+      )
+      .await;
+    }
   }
-  check(&s, &server).await;
+  check(&s, &server, true).await;
   Ok(Json(serde_json::json!({ "watched": watch })))
 }
 
@@ -323,8 +381,14 @@ pub async fn logs(
   if !snap.world.servers.contains_key(&server) {
     return Err(server_not_found(&server).into());
   }
-  if !watched(&s, &server).await.contains(&unit)
-    && !fetch(&s, &server).await?.iter().any(|u| u.unit == unit)
+  let watch = watched(&s, &server).await;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  if !watch.iter().any(|w| unit_matches(w, &unit))
+    && !fetch(&s, &server, &watch, &cancel)
+      .await?
+      .iter()
+      .any(|u| unit_matches(&u.unit, &unit))
   {
     let message = format!(
       "unit {unit} 不在宿主机程序列表或已接管名单中，不能读取其日志"
@@ -347,7 +411,7 @@ pub async fn logs(
       },
       TIMEOUT,
       None,
-      &CancellationToken::new(),
+      &cancel,
     )
     .await?;
   Ok(Json(crate::log_redact::redact_text(&text)))
@@ -418,11 +482,8 @@ pub async fn action(
   shell::finish(&s.db, audit, end).await;
   let mut res = result?;
   res.server = server.clone();
-  if let Some(_write) =
-    s.core_move.background_write("刷新宿主机服务状态")
-  {
-    check(&s, &server).await;
-  }
+  // action 本身已是写路由，check 内部先完成 RPC 再更新规则状态，不跨 RPC 占 background_write。
+  check(&s, &server, true).await;
   Ok(Json(res))
 }
 
@@ -551,5 +612,68 @@ mod action_tests {
       .await
       .unwrap();
     assert_eq!(count, 1);
+  }
+
+  #[tokio::test]
+  async fn host_unit_check_treats_remain_after_exit_as_healthy_and_uses_v2_when_supported()
+   {
+    let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+    crate::rules::tests::reset_memory();
+    assert!(is_unit_healthy("running"));
+    assert!(is_unit_healthy("exited"));
+    assert!(!is_unit_healthy("failed"));
+    assert!(!is_unit_healthy("没有在运行"));
+
+    let state = crate::rules::tests::test_state();
+    state
+      .db
+      .call(|c| {
+        db::set_setting(
+          c,
+          "host_units.s1",
+          Some(r#"["netfilter-persistent.service"]"#),
+        )
+      })
+      .await
+      .unwrap();
+    let saw_v2 =
+      std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_v1 =
+      std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let v2 = saw_v2.clone();
+    let v1 = saw_v1.clone();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      AgentOp::HostUnits => {
+        v1.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(serde_json::json!([{
+          "unit": "netfilter-persistent.service",
+          "state": "exited"
+        }]))
+      }
+      AgentOp::HostUnitsWith { watched } => {
+        v2.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(watched, vec!["netfilter-persistent.service"]);
+        Ok(serde_json::json!([{
+          "unit": "netfilter-persistent.service",
+          "state": "exited"
+        }]))
+      }
+      other => panic!("unexpected op: {other:?}"),
+    });
+
+    // 旧 agent 回退 HostUnits，且 RemainAfterExit 的 exited 状态不应触发 host_unit_down。
+    check(&state, "s1", true).await;
+    assert!(saw_v1.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!saw_v2.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+      !crate::rules::firing_subjects("host_unit_down")
+        .iter()
+        .any(|(s, _)| s == "s1:netfilter-persistent.service")
+    );
+
+    // 启用 host_units_v2 后应改走 HostUnitsWith 传递已接管名单。
+    state.hub.enable_mock_host_units_v2("s1");
+    check(&state, "s1", true).await;
+    assert!(saw_v2.load(std::sync::atomic::Ordering::SeqCst));
   }
 }

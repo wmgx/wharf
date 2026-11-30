@@ -716,6 +716,14 @@ impl Ops {
       AgentOp::HostUnits => {
         to_value(crate::host_units::list(&self.docker, ctx).await?)
       }
+      AgentOp::HostUnitsWith { watched } => to_value(
+        crate::host_units::list_with(
+          &self.docker,
+          &watched.into_iter().collect(),
+          ctx,
+        )
+        .await?,
+      ),
       AgentOp::HostUnitLogs { unit, lines } => to_value(
         crate::host_units::logs(&self.docker, &unit, lines, ctx)
           .await?,

@@ -33,7 +33,7 @@ const FEATURE_LABEL: &str = "com.wharf.host-shell=1";
 const SERVER_LABEL: &str = "com.wharf.host-shell.server";
 const GENERATION_LABEL: &str = "com.wharf.host-shell.generation";
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
-const CLEANUP_STEP_TIMEOUT: Duration = Duration::from_secs(3);
+const CLEANUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const COMMAND_LIMIT: usize = 64 * 1024;
 const TAIL_LIMIT: usize = 512;
@@ -221,33 +221,53 @@ impl HostShell {
       }
     });
 
+    let (pty_tx, mut pty_rx) = mpsc::channel::<Vec<u8>>(64);
+    // 独立阻塞线程写 PTY，避免 Ctrl+S 或终端暂停读取导致异步循环卡死、无法响应取消并泄漏特权容器。
+    let writer_task = tokio::task::spawn_blocking(move || {
+      while let Some(data) = pty_rx.blocking_recv() {
+        if writer.write_all(&data).is_err() {
+          break;
+        }
+      }
+    });
+
     let result = loop {
       tokio::select! {
         status = child.wait() => break status.map_err(io).map(exit_code),
         Some(msg) = input.recv() => {
-          if let Some(data) = msg.data.and_then(|d| STANDARD.decode(d).ok())
-            && let Err(e) = writer.write_all(&data)
-          {
-            break Err(io(e));
-          }
           if let Some(size) = msg.size {
             resize(&master, size);
+          }
+          if let Some(data) = msg.data.and_then(|d| STANDARD.decode(d).ok())
+            && !data.is_empty()
+          {
+            // 有界背压不丢粘贴字节，同时监听取消与子进程退出，避免 PTY 阻塞卡死。
+            tokio::select! {
+              sent = pty_tx.send(data) => {
+                if sent.is_err() {
+                  break Err(ApiError::new(ErrorCode::AgentFailed, "宿主机终端输入通道已关闭"));
+                }
+              }
+              status = child.wait() => break status.map_err(io).map(exit_code),
+              _ = ctx.cancel.cancelled() => break Err(ApiError::new(ErrorCode::Cancelled, "终端已关闭")),
+            }
           }
         }
         _ = ctx.cancel.cancelled() => break Err(ApiError::new(ErrorCode::Cancelled, "终端已关闭")),
       }
     };
-    let first_cleanup = self.remove(&name).await;
-    let _ = child.start_kill();
-    let _ =
-      tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let second_cleanup = self.remove(&name).await;
-    drop(writer);
+    drop(pty_tx);
+    let cleanup = self.cleanup_after(&name, &mut child).await;
     drop(master);
+    let _ =
+      tokio::time::timeout(Duration::from_secs(1), writer_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;
-    first_cleanup.and(second_cleanup)?;
+    if let Err(err) = cleanup {
+      tracing::warn!(
+        "宿主机终端容器 {name} 清理未完成，已转后台重试：{}",
+        err.message
+      );
+    }
     result.map(Value::from)
   }
 
@@ -426,18 +446,15 @@ impl HostShell {
       _ = &mut deadline => Err(ApiError::new(ErrorCode::Timeout, format!("宿主机命令超过 {} 秒未完成，已终止", job.timeout_secs))),
       _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "宿主机命令已取消")),
     };
-    let first_cleanup = self.remove(&name).await;
-    let _ = child.start_kill();
-    let _ =
-      tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let second_cleanup = self.remove(&name).await;
+    let cleanup = self.cleanup_after(&name, &mut child).await;
     let out = finish_capture(&mut stdout).await;
     let err = finish_capture(&mut stderr).await;
     let output_bytes = out.total.saturating_add(err.total);
-    if let Err(e) = first_cleanup.and(second_cleanup) {
-      return Err((e, output_bytes));
+    if let Err(e) = cleanup {
+      tracing::warn!(
+        "宿主机命令容器 {name} 清理未完成，已转后台重试：{}",
+        e.message
+      );
     }
     if let Err(e) = end {
       return Err((e, output_bytes));
@@ -505,19 +522,48 @@ impl HostShell {
         "宿主机命令已取消",
       )),
     };
-    let first_cleanup = self.remove(&name).await;
+    let cleanup = self.cleanup_after(&name, &mut child).await;
+    let out = finish_capture(&mut stdout).await;
+    let err = finish_capture(&mut stderr).await;
+    if let Err(e) = cleanup {
+      tracing::warn!(
+        "宿主机命令容器 {name} 清理未完成，已转后台重试：{}",
+        e.message
+      );
+    }
+    let code = end?;
+    let (stdout, stderr, _) = complete_output(out, err, None);
+    Ok((code, stdout, stderr))
+  }
+
+  /// 清理临时特权容器：两次删除之间杀掉本地 docker CLI 进程，仍失败时转后台异步兜底，不覆盖已完成的命令结果。
+  async fn cleanup_after(
+    &self,
+    name: &str,
+    child: &mut tokio::process::Child,
+  ) -> Result<(), ApiError> {
+    let _ = self.remove(name).await;
+    // 连同整个进程组一并杀掉，防止孙进程继续持有 PTY slave 导致阻塞读写线程无法退出。
+    if let Some(pid) = child.id() {
+      unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+      }
+    }
     let _ = child.start_kill();
     let _ =
       tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let second_cleanup = self.remove(&name).await;
-    let out = finish_capture(&mut stdout).await;
-    let err = finish_capture(&mut stderr).await;
-    first_cleanup.and(second_cleanup)?;
-    let code = end?;
-    let (stdout, stderr, _) = complete_output(out, err, None);
-    Ok((code, stdout, stderr))
+    let second = self.remove(name).await;
+    if second.is_err() {
+      let docker = self.docker.clone();
+      let name = name.to_string();
+      tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        crate::helper::force_remove(&docker, &name).await;
+      });
+    }
+    second
   }
 
   async fn remove(&self, name: &str) -> Result<(), ApiError> {
@@ -698,13 +744,21 @@ pub(crate) fn finish_stderr(
   mut captured: Captured,
   marker: &[u8],
 ) -> Result<(Captured, i32), ApiError> {
-  let start = captured
+  let Some(start) = captured
     .tail
     .windows(marker.len())
     .rposition(|w| w == marker)
-    .ok_or_else(|| {
-      ApiError::new(ErrorCode::AgentFailed, "命令没有返回退出状态")
-    })?;
+  else {
+    let detail = raw_stderr_summary(&captured);
+    return Err(ApiError::new(
+      ErrorCode::AgentFailed,
+      if detail.is_empty() {
+        "命令没有返回退出状态".into()
+      } else {
+        format!("命令没有返回退出状态：{detail}")
+      },
+    ));
+  };
   let digits = start + marker.len();
   let end = digits
     + captured.tail[digits..]
@@ -713,20 +767,42 @@ pub(crate) fn finish_stderr(
       .ok_or_else(|| {
         ApiError::internal("宿主机命令退出状态不完整")
       })?;
-  if end + 1 != captured.tail.len() {
-    return Err(ApiError::internal("宿主机命令退出状态不在输出末尾"));
-  }
   let code = std::str::from_utf8(&captured.tail[digits..end])
     .ok()
     .and_then(|s| s.parse().ok())
     .ok_or_else(|| ApiError::internal("宿主机命令退出状态不合法"))?;
-  let marker_len = marker.len() + end - digits + 1;
-  captured.tail.truncate(start);
+  let marker_end = end + 1;
+  let marker_len = marker_end - start;
+  let tail_offset =
+    captured.total.saturating_sub(captured.tail.len() as u64);
+  let abs_start = tail_offset.saturating_add(start as u64);
+  let abs_end = tail_offset.saturating_add(marker_end as u64);
+  if abs_start < captured.kept.len() as u64 {
+    let keep_start = abs_start as usize;
+    let keep_end = (abs_end as usize).min(captured.kept.len());
+    captured.kept.drain(keep_start..keep_end);
+  }
+  captured.tail.drain(start..marker_end);
   captured.total = captured.total.saturating_sub(marker_len as u64);
-  captured
-    .kept
-    .truncate(captured.kept.len().min(captured.total as usize));
   Ok((captured, code))
+}
+
+fn raw_stderr_summary(captured: &Captured) -> String {
+  let raw = if !captured.kept.is_empty() {
+    &captured.kept
+  } else {
+    &captured.tail
+  };
+  let text = String::from_utf8_lossy(raw);
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return String::new();
+  }
+  let mut out: String = trimmed.chars().take(500).collect();
+  if trimmed.chars().count() > 500 {
+    out.push('…');
+  }
+  out
 }
 
 pub(crate) struct StreamOutput {
@@ -787,7 +863,7 @@ pub(crate) fn complete_output(
 
 fn output_text(captured: Captured) -> (String, bool) {
   let mut text = String::from_utf8_lossy(&captured.kept).into_owned();
-  let mut truncated = captured.total > OUTPUT_LIMIT as u64;
+  let mut truncated = captured.total > captured.kept.len() as u64;
   if text.len() > OUTPUT_LIMIT {
     let mut end = OUTPUT_LIMIT;
     while !text.is_char_boundary(end) {
@@ -893,6 +969,130 @@ mod tests {
       })
       .is_err()
     );
+  }
+
+  #[test]
+  fn finish_stderr_strips_non_trailing_marker_and_preserves_error_detail()
+   {
+    let marker = b"\n__WHARF_EXIT_mid__=";
+    let mut captured = Captured::default();
+    captured.push(b"before\n");
+    captured.push(marker);
+    captured.push(b"42\n");
+    captured.push(b"late-child-stderr\n");
+    let (cleaned, code) = finish_stderr(captured, marker).unwrap();
+    assert_eq!(code, 42);
+    assert_eq!(cleaned.tail, b"before\nlate-child-stderr\n");
+    let (text, truncated) = output_text(cleaned);
+    assert_eq!(text, "before\nlate-child-stderr\n");
+    assert!(!truncated);
+
+    // 没走到 wrapper（例如 nsenter 目录不存在）时必须带回真实 stderr 报错。
+    let mut failed = Captured::default();
+    failed.push(
+      b"nsenter: cannot open /nonexistent: No such file or directory\n",
+    );
+    let err = finish_stderr(failed, marker).err().unwrap();
+    assert!(
+      err.message.contains("nsenter: cannot open /nonexistent"),
+      "unexpected error: {}",
+      err.message
+    );
+  }
+
+  #[tokio::test]
+  async fn terminal_cancel_does_not_block_when_pty_writer_stalls() {
+    let (_dir, docker) = crate::docker::fake_docker(
+      r#"if [ "$1" = "rm" ]; then exit 0; fi; sleep 30"#,
+    );
+    let shell = HostShell {
+      docker,
+      server: "s1".into(),
+      generation: "g1".into(),
+      prepared: Mutex::new(Ok(Prepared {
+        image: "fixture:1".into(),
+      })),
+      next: AtomicU64::new(1),
+    };
+    let ctx = Ctx::detached();
+    let cancel = ctx.cancel.clone();
+    let (tx, rx) = mpsc::channel(128);
+    // 连续灌入远超内核 PTY 缓冲的输入，若主循环同步 write_all 会在此永久卡死无法响应取消。
+    let big = STANDARD.encode(vec![b'a'; 16 * 1024]);
+    let feeder = tokio::spawn(async move {
+      for _ in 0..80 {
+        if tx
+          .send(TerminalInput {
+            data: Some(big.clone()),
+            size: None,
+            credit: None,
+          })
+          .await
+          .is_err()
+        {
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      cancel.cancel();
+      drop(tx);
+    });
+    let err = tokio::time::timeout(
+      Duration::from_secs(5),
+      shell.terminal(
+        TerminalSize { cols: 80, rows: 24 },
+        Some("test".into()),
+        &ctx,
+        rx,
+      ),
+    )
+    .await
+    .expect("PTY 写满时取消不应卡死")
+    .unwrap_err();
+    feeder.await.unwrap();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+  }
+
+  #[tokio::test]
+  async fn cleanup_timeout_does_not_override_completed_exec_result() {
+    let (_dir, docker) = crate::docker::fake_docker(
+      r#"
+if [ "$1" = "rm" ]; then
+  echo "daemon busy" >&2
+  exit 1
+fi
+marker=""
+for arg in "$@"; do
+  case "$arg" in __WHARF_EXIT_*) marker="$arg" ;; esac
+done
+printf 'hello\n'
+printf '\n%s0\n' "$marker" >&2
+exit 0
+"#,
+    );
+    let shell = HostShell {
+      docker,
+      server: "s1".into(),
+      generation: "g1".into(),
+      prepared: Mutex::new(Ok(Prepared {
+        image: "fixture:1".into(),
+      })),
+      next: AtomicU64::new(1),
+    };
+    let job = HostExecJob {
+      workload_no_proxy: None,
+      stream: false,
+      command: "printf hello".into(),
+      timeout_secs: 10,
+      cwd: "/".into(),
+    };
+    let res = shell
+      .exec_inner(&job, &Ctx::detached())
+      .await
+      .map_err(|(e, _)| e)
+      .unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "hello\n");
   }
 }
 

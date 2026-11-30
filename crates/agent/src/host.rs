@@ -2,12 +2,17 @@
 //! 系统版本、待装更新、日志占用要看宿主机的文件，借 agent 自己的镜像
 //! 只读挂载宿主机根目录跑一个小脚本。
 
-use std::time::Duration;
+use std::{
+  collections::HashMap,
+  path::PathBuf,
+  sync::{Arc, LazyLock, Mutex},
+  time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   agent::{DockerUsage, HostInfo, PackageUpdate, SshLogin},
 };
 
@@ -15,13 +20,25 @@ use crate::{docker::Docker, exec::Ctx};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const QUICK: Duration = Duration::from_secs(20);
+const INFO_CACHE_TTL: Duration = Duration::from_secs(15);
+
+type InfoCacheKey = (String, PathBuf);
+
+struct InfoCacheEntry {
+  gate: Arc<tokio::sync::Mutex<()>>,
+  cached: Mutex<Option<(Instant, HostInfo)>>,
+}
+
+static INFO_CACHE: LazyLock<
+  Mutex<HashMap<InfoCacheKey, Arc<InfoCacheEntry>>>,
+> = LazyLock::new(Default::default);
 
 /// 输出 `key value` 行；apt 模拟升级成功时先输出 `apt`，再原样输出 `Inst` 行。
 const SCRIPT: &str = r#"
 grep '^PRETTY_NAME=' /host/etc/os-release 2>/dev/null | sed 's/^PRETTY_NAME=//; s/"//g; s/^/os /'
 echo "container_logs $(find "/host$ROOT/containers" -name '*-json.log*' -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')"
-echo "journal $(du -sb /host/var/log/journal 2>/dev/null | cut -f1)"
-echo "var_log $(du -sb /host/var/log 2>/dev/null | cut -f1)"
+echo "journal $(du -sx --block-size=1 /host/var/log/journal 2>/dev/null | cut -f1)"
+echo "var_log $(du -sx --block-size=1 /host/var/log 2>/dev/null | cut -f1)"
 [ -e /host/var/run/reboot-required ] && echo reboot
 chroot /host timeout 20 journalctl _COMM=sshd _COMM=sshd-session --since "30 days ago" --no-pager -o short-iso 2>/dev/null | grep ' Accepted ' | tail -n 20 | sed 's/^/ssh /'
 if [ -x /host/usr/bin/apt-get ] && out=$(chroot /host apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null); then
@@ -32,6 +49,72 @@ fi
 
 pub async fn info(
   docker: &Docker,
+  ctx: &Ctx,
+) -> Result<HostInfo, ApiError> {
+  info_with(docker, None, ctx).await
+}
+
+async fn info_with(
+  docker: &Docker,
+  image_override: Option<&str>,
+  ctx: &Ctx,
+) -> Result<HostInfo, ApiError> {
+  let entry = {
+    let mut map =
+      INFO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 32 {
+      map.retain(|_, v| {
+        Arc::strong_count(v) > 1
+          || v
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < INFO_CACHE_TTL)
+      });
+    }
+    let key = (docker.bin.clone(), docker.data_dir.clone());
+    map
+      .entry(key)
+      .or_insert_with(|| {
+        Arc::new(InfoCacheEntry {
+          gate: Arc::new(tokio::sync::Mutex::new(())),
+          cached: Mutex::new(None),
+        })
+      })
+      .clone()
+  };
+  let fresh = || {
+    entry
+      .cached
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .as_ref()
+      .filter(|(at, _)| at.elapsed() < INFO_CACHE_TTL)
+      .map(|(_, info)| info.clone())
+  };
+  if let Some(hit) = fresh() {
+    return Ok(hit);
+  }
+  // 并发刷新合流防抖：等待前一个探测期间仍响应当前请求取消。
+  let _guard = tokio::select! {
+    () = ctx.cancel.cancelled() => {
+      return Err(ApiError::new(ErrorCode::Cancelled, "读取宿主机信息已取消"));
+    }
+    guard = entry.gate.lock() => guard,
+  };
+  if let Some(hit) = fresh() {
+    return Ok(hit);
+  }
+  let info = collect_info(docker, image_override, ctx).await?;
+  *entry.cached.lock().unwrap_or_else(|e| e.into_inner()) =
+    Some((Instant::now(), info.clone()));
+  Ok(info)
+}
+
+async fn collect_info(
+  docker: &Docker,
+  image_override: Option<&str>,
   ctx: &Ctx,
 ) -> Result<HostInfo, ApiError> {
   let mut info = HostInfo {
@@ -67,7 +150,10 @@ pub async fn info(
     .filter(|o| o.success)
     .map(|o| o.stdout.trim().to_string())
     .unwrap_or_else(|| "/var/lib/docker".into());
-  let image = crate::adopt::self_image(docker, ctx).await?;
+  let image = match image_override {
+    Some(img) => img.to_string(),
+    None => crate::adopt::self_image(docker, ctx).await?,
+  };
   let helper = crate::helper::name("host-info");
   let cmd = crate::helper::run_cmd(docker, &helper)
     .args([
@@ -332,13 +418,13 @@ pub async fn disk_usage(
   let mut script = String::from(
     r#"cd /host
 set --
-echo "data .wharf-migrate $(du -sb /host/srv/.wharf-migrate 2>/dev/null | cut -f1)"
+echo "data .wharf-migrate $(du -sx --block-size=1 /host/srv/.wharf-migrate 2>/dev/null | cut -f1)"
 for dir in /host/srv/.wharf-restore /host/srv/*/.wharf-restore-before-*; do
   [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "${dir%/*}" ] && set -- "$@" "$dir"
 done
 bytes=0
 if [ "$#" -gt 0 ]; then
-  bytes=$(du -sb -- "$@" 2>/dev/null | awk '{sum+=$1} END {print sum+0}')
+  bytes=$(du -sx --block-size=1 -- "$@" 2>/dev/null | awk '{sum+=$1} END {print sum+0}')
 fi
 echo "data .wharf-restore $bytes"
 "#,
@@ -346,7 +432,7 @@ echo "data .wharf-restore $bytes"
   let mut rw_lines = String::new();
   for svc in services.iter().filter(|s| safe(s)) {
     script.push_str(&format!(
-      "echo \"data {svc} $(du -sb /host/srv/{svc} 2>/dev/null | cut -f1)\"\n"
+      "echo \"data {svc} $(du -sx --block-size=1 /host/srv/{svc} 2>/dev/null | cut -f1)\"\n"
     ));
     let ids = docker
       .cmd()
@@ -393,7 +479,7 @@ echo "data .wharf-restore $bytes"
         .check("docker inspect")?;
       for v in vols.stdout.split_whitespace().filter(|v| safe(v)) {
         script.push_str(&format!(
-          "echo \"vol {svc} {v} $(du -sb \"/host$ROOT/volumes/{v}/_data\" 2>/dev/null | cut -f1)\"\n"
+          "echo \"vol {svc} {v} $(du -sx --block-size=1 \"/host$ROOT/volumes/{v}/_data\" 2>/dev/null | cut -f1)\"\n"
         ));
       }
     }
@@ -492,7 +578,6 @@ mod disk_tests {
       0
     );
   }
-
   #[test]
   fn parse_size_rw_and_disk_usage_includes_writable() {
     assert_eq!(
@@ -504,5 +589,49 @@ mod disk_tests {
     let app = v.iter().find(|d| d.service == "app").unwrap();
     assert_eq!(app.data, 10);
     assert_eq!(app.writable, 536_871_936);
+  }
+
+  #[tokio::test]
+  async fn host_scripts_use_du_sx_and_info_deduplicates_burst_calls()
+  {
+    assert!(!SCRIPT.contains("du -sb"));
+    assert!(SCRIPT.contains("du -sx --block-size=1"));
+
+    let (dir, docker) = crate::docker::fake_docker(
+      r#"
+case "$1" in
+  system) echo '' ;;
+  info) echo '/var/lib/docker' ;;
+  run)
+    echo run >> runs
+    sleep 0.1
+    echo 'os Debian 12'
+    echo 'journal 1024'
+    echo 'var_log 2048'
+    ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    let ctx = Ctx::detached();
+    let (a, b) = tokio::join!(
+      info_with(&docker, Some("fixture:1"), &ctx),
+      info_with(&docker, Some("fixture:1"), &ctx),
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.os.as_deref(), Some("Debian 12"));
+    assert_eq!(b.os.as_deref(), Some("Debian 12"));
+    let c =
+      info_with(&docker, Some("fixture:1"), &ctx).await.unwrap();
+    assert_eq!(c.journal, Some(1024));
+    assert_eq!(c.var_log, Some(2048));
+    let runs =
+      std::fs::read_to_string(dir.path().join("runs")).unwrap();
+    assert_eq!(
+      runs.lines().count(),
+      1,
+      "15 秒内并发与连续调用 host::info 只应启动一次辅助容器"
+    );
   }
 }
