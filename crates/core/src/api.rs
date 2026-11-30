@@ -278,7 +278,18 @@ pub fn router(state: Arc<AppState>) -> Router {
       ),
     )
     .route("/api/status", get(status))
+    .route("/api/summary", get(crate::summary::get))
     .route("/api/brief", get(crate::brief::show))
+    .route("/api/device-auth/start", post(crate::device_auth::start))
+    .route("/api/device-auth/poll", post(crate::device_auth::poll))
+    .route(
+      "/device-auth",
+      get(crate::device_auth::page_get)
+        .post(crate::device_auth::page_post),
+    )
+    .route("/device-auth/login", post(crate::device_auth::page_login))
+    .route("/api/sso/keys", get(crate::sso_keys::status))
+    .route("/api/sso/rotate-keys", post(crate::sso_keys::rotate))
     .route(
       "/api/note",
       get(crate::notes::global_get).put(crate::notes::global_put),
@@ -968,6 +979,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/tokens/{name}",
       put(crate::tokens::set).delete(crate::tokens::remove),
     )
+    .route("/api/tokens/{name}/rotate", post(crate::tokens::rotate))
     .route(
       "/api/tokens/{name}/explain",
       get(crate::token_explain::get)
@@ -3320,6 +3332,7 @@ fn revoke_credentials(
   tx.commit().map_err(sql_err)?;
   crate::gate::clear_tickets();
   crate::oidc::clear_codes();
+  crate::device_auth::clear_pending();
   Ok(
     json!({ "sessions": sessions, "api_tokens": api_tokens, "gate_keys": gate_keys, "join_tokens": join_tokens }),
   )

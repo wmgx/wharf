@@ -7,6 +7,7 @@ pub(super) fn render_gate(
   out: &mut String,
   gate: &Gate,
   gate_public: Option<&str>,
+  gate_prev_public: Option<&str>,
   revocation_key: Option<&str>,
 ) {
   if gate.site_endpoints {
@@ -23,6 +24,9 @@ pub(super) fn render_gate(
     gate.core,
     gate.login
   ));
+  if let Some(prev) = gate_prev_public {
+    out.push_str(&format!("\t\tprev_public_key {prev}\n"));
+  }
   if let Some(key) = revocation_key {
     out.push_str(&format!("\t\trevocation_key {key}\n"));
   }

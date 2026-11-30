@@ -100,6 +100,7 @@ pub struct Net {
   pub core_listener: Option<(u16, bool)>,
   pub acme_dns_url: Option<String>,
   pub gate_public: Option<String>,
+  pub gate_prev_public: Option<String>,
   pub gate_login: Option<String>,
   pub heartbeat_url: Option<String>,
   /// 实际使用的内网地址：服务器设置的覆盖值，否则是 agent 检测到的组网地址。
@@ -2421,6 +2422,7 @@ pub struct CaddyFill<'a> {
   pub acme_dns_url: Option<&'a str>,
   pub acme_dns: Option<AcmeDnsFill<'a>>,
   pub gate_revocation_key: Option<&'a str>,
+  pub gate_prev_public: Option<&'a str>,
 }
 
 fn dns_tls(
@@ -2791,6 +2793,7 @@ pub fn caddyfile_with_layer4(
         &mut out,
         gate,
         gate_public,
+        fill.gate_prev_public,
         fill.gate_revocation_key,
       );
     }

@@ -44,7 +44,7 @@ pub(crate) async fn get(
   auth.require(Perm::Admin)?;
   let row = s.db.call(move |c| {
     c.query_row(
-      "SELECT name, scope, expires_at, allowed_from, services FROM api_tokens WHERE name = ?1",
+      "SELECT name, scope, expires_at, allowed_from, services, max_uses, used_count, prev_expires_at FROM api_tokens WHERE name = ?1",
       [&name],
       TokenRow::read,
     )
@@ -215,12 +215,13 @@ fn fixed_items(
   explanation: &Explanation<'_>,
   service: Option<&str>,
 ) -> Vec<TokenExplainItem> {
-  use Perm::{Admin, Apply, Exec, Host, Plan, Read};
+  use Perm::{Admin, Apply, Exec, Host, Plan, Read, Summary};
 
   let scoped = explanation.row.services.is_some();
 
   let service_segment = service.map(urlencoding::encode);
   [
+    ("查看精简摘要", Method::GET, "/api/summary", Summary, None),
     (
       "查看状态",
       Method::GET,
@@ -372,6 +373,9 @@ mod tests {
       expires_at: None,
       allowed_from: Some("10.0.0.0/8".into()),
       services: Some("blog".into()),
+      max_uses: None,
+      used_count: 0,
+      prev_expires_at: None,
     }
   }
 
@@ -460,7 +464,7 @@ mod tests {
       };
       let result =
         explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-      assert_eq!(result.items.len(), 21);
+      assert_eq!(result.items.len(), 22);
       let item = |op: &str| {
         result.items.iter().find(|item| item.op == op).unwrap()
       };
@@ -541,7 +545,7 @@ mod tests {
     row.expires_at = Some(0);
     let result =
       explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-    assert_eq!(result.items.len(), 21);
+    assert_eq!(result.items.len(), 22);
     for item in result.items {
       assert_eq!(item.verdict, ExplainVerdict::Deny);
       assert_eq!(

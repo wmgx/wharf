@@ -24,11 +24,12 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 
 ## 登录和状态
 
-让用户先在页面“设置 → 访问令牌 → 接入 CLI / AI”核对控制面和令牌权限。运行安装登录命令会立即写入本机。用 `wharf ops whoami --json` 核对 `cli_build` 和 `core_build`，再按需执行 `wharf ops self-update`。该命令会立即更新本机 CLI 和已安装的 Skill。
+支持 `wharf login --url <控制面地址> --browser`（支持 `--perms`/`--expires`/`--from`/`--services`/`--max-uses`，终端核对授权码和控制面公钥指纹后由浏览器批准并加密回传），或在页面“设置 → 访问令牌 → 接入 CLI / AI”复制登录命令。用 `wharf ops whoami --json` 核对 `cli_build` 和 `core_build`，再按需执行 `wharf ops self-update`。该命令会立即更新本机 CLI 和已安装的 Skill。
 
 ```bash
 wharf brief --json
 wharf status --brief --json
+wharf status --summary --json
 wharf note --json
 wharf ops whoami --json
 ```
@@ -97,9 +98,9 @@ wharf ops core logs --since 1h --errors --json
 - 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令。加 `--usable` 可按当前令牌筛选。旧版 CLI 用 `wharf <命令> --help` 查参数。
 - 用 `wharf schema service deploy` 查命令说明，用 `wharf schema service_view --paths --json` 查返回字段。类型与命令同名时，查命令用 `wharf schema --command plan`。
 - 服务文件、环境变量、监控、纳管和高级部署查 `wharf commands service`，可缩到 `service files`、`service env`；边缘应用（含 `edge env`/`edge route`/`edge cron`/`edge split`/`edge logs`/`edge quota`、`--branch`/`--upload-only`/`--build-image`）查 `wharf commands edge`；任务和产物查 `wharf commands ops task`。
-- 证书、Caddy、防护（`route guard`）、请求响应头（`route headers`）、按域名错误页（`route error-page`）、上游/流量/CORS/well-known（`route upstream`/`traffic`/`cors`/`well-known`）、来源 IP 封禁（`route ban`）、临时敲门放行（`allow-me`）、临时停用（`route disable`/`enable`）、删服务域名处理（`service rm --routes`）、临时分享（含密码/限次/续期/一键清理）和门禁（含按域名会话时长 `--session-max-age`、敏感后台二次认证 `--step-up`、OIDC 公开客户端/自定义 claims、代登录定期巡检 `--check-every`）查 `wharf commands route`；组网、连接、门禁密钥/临时通行证（`network gate key` / `network gate pass`）、OIDC 运维（`network sso oidc` / `logs` / `rotate` / `revoke`）和代登录运维（`network sso test --file`/`--all`、`network sso refresh`）查 `wharf commands network`，如 `wharf schema network sso oidc`；纯 DNS 记录、解析导入和换根域名查 `wharf commands network dns`。
+- 证书、Caddy、防护（`route guard`）、请求响应头（`route headers`）、按域名错误页（`route error-page`）、上游/流量/CORS/well-known（`route upstream`/`traffic`/`cors`/`well-known`）、来源 IP 封禁（`route ban`）、临时敲门放行（`allow-me`）、临时停用（`route disable`/`enable`）、删服务域名处理（`service rm --routes`）、临时分享（含密码/限次/续期/一键清理）和门禁（含按域名会话时长 `--session-max-age`、敏感后台二次认证 `--step-up`、OIDC 公开客户端/自定义 claims、代登录定期巡检 `--check-every`）查 `wharf commands route`；组网、连接、门禁密钥/临时通行证（`network gate key` / `network gate pass`）、门禁/OIDC 签名私钥轮换（`network sso rotate-keys`）、OIDC 运维（`network sso oidc` / `logs` / `rotate` / `revoke`）和代登录运维（`network sso test --file`/`--all`、`network sso refresh`）查 `wharf commands network`，如 `wharf schema network sso oidc`；纯 DNS 记录、解析导入和换根域名查 `wharf commands network dns`。
 - 备份、迁移和清理查 `wharf commands data`。用 `wharf schema data backup restore` 查恢复参数，用 `wharf data backup list app --json` 和 `wharf data backup diff app --snapshot <快照ID> --json` 核对快照和影响。恢复命令在确认参数满足后会立即停服务并恢复数据。恢复或删除数据前先向用户取得确认。导入、导出和意图校验查 `wharf commands plan`（`export` 含脱敏后的定时任务，但 `plan -f` 不修改任务）。
-- 通知、告警、Webhook、令牌、私有镜像仓库凭据（`ops registry`）和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops alert`、`ops webhook`、`ops token`、`ops core`（控制面健康与存储状态查 `ops core status`）。
+- 通知、告警、Webhook、令牌（支持 `--perms summary` 极低权限摘要、`--max-uses` 限次自动销毁、`ops token rotate --grace 24h` 双值平滑轮换）、私有镜像仓库凭据（`ops registry`）和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops alert`、`ops webhook`、`ops token`、`ops core`（控制面健康与存储状态查 `ops core status`）。
 - 资源曲线、日程表（`inspect schedule`）、审计、引用、拓扑和容量疏散查 `wharf commands inspect`（如 `wharf inspect capacity --evacuate s1 --json`）。新建服务选机用 `wharf server recommend --json`。
 - 宿主机程序启停、精细化清理、单镜像点删与全机监听端口表查 `wharf commands server`（如 `server ports`、`server image ls/rm`、`server prune --dry-run`、`server host-unit`；关键系统服务受保护禁止启停）。
 - 全局配置用 `wharf config list` 或 `wharf config get <键>` 核对；`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置；专用模板查 `wharf commands config defaults`。

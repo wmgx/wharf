@@ -35,8 +35,10 @@ pub fn new_token() -> String {
 
 /// 数据库里的权限：旧档位名（`apply_safe` 等）或逗号分隔的权限点。
 pub fn encode_perms(perms: &[Perm]) -> String {
-  let set: BTreeSet<Perm> =
-    perms.iter().copied().chain([Perm::Read]).collect();
+  let mut set: BTreeSet<Perm> = perms.iter().copied().collect();
+  if set.is_empty() || set.iter().any(|p| *p != Perm::Summary) {
+    set.insert(Perm::Read);
+  }
   set.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(",")
 }
 
@@ -132,7 +134,15 @@ pub(crate) fn require_perm(
   perms: &BTreeSet<Perm>,
   perm: Perm,
 ) -> Result<(), ApiError> {
-  if perms.contains(&perm) {
+  let granted = match perm {
+    Perm::Summary => {
+      perms.contains(&Perm::Summary)
+        || perms.contains(&Perm::Read)
+        || perms.contains(&Perm::Admin)
+    }
+    other => perms.contains(&other),
+  };
+  if granted {
     return Ok(());
   }
   let have: Vec<&str> = perms.iter().map(|p| p.as_str()).collect();
@@ -274,9 +284,11 @@ async fn authenticate(
     ));
   }
   let hash = hash_token(token);
+  let lookup_hash = hash.clone();
+  let now = now_ms();
   let found = state
     .db
-    .call(move |c| db::token_scope(c, &hash, track_activity))
+    .call(move |c| db::find_token_row(c, &lookup_hash, now))
     .await
     .map_err(AppError::from)?;
   let row = found.ok_or_else(|| {
@@ -297,9 +309,35 @@ async fn authenticate(
     parts.uri.path(),
   )
   .inspect_err(|e| rejected(&row.name, &e.message))?;
+  let perms = decode_perms(&row.perms).ok_or_else(unauthorized)?;
+  if row.max_uses.is_some() && !skip_activity {
+    if !track_activity {
+      return Err(AppError::from(crate::core_move::busy()));
+    }
+    let name = row.name.clone();
+    let consume_hash = hash.clone();
+    let consumed = state
+      .db
+      .call(move |c| {
+        db::consume_token_use(c, &name, &consume_hash, now)
+      })
+      .await
+      .map_err(AppError::from)?;
+    if !consumed {
+      rejected(&row.name, "访问令牌次数已用完");
+      return Err(unauthorized());
+    }
+  } else if track_activity {
+    let name = row.name.clone();
+    state
+      .db
+      .call(move |c| db::touch_token_used(c, &name, now))
+      .await
+      .map_err(AppError::from)?;
+  }
   Ok(Auth {
     name: row.name,
-    perms: decode_perms(&row.perms).ok_or_else(unauthorized)?,
+    perms,
     human: false,
     expires_at: row.expires_at.map(db::to_time),
     allowed_from: scope_values(
@@ -329,6 +367,12 @@ pub(crate) fn check_token(
   path: &str,
 ) -> Result<(), ApiError> {
   let name = &row.name;
+  if row.max_uses.is_some_and(|max| row.used_count >= max) {
+    return Err(ApiError::new(
+      ErrorCode::Unauthorized,
+      format!("访问令牌 {name} 的使用次数已用完"),
+    ));
+  }
   if let Some(time) =
     row.expires_at.map(db::to_time).filter(|time| *time <= now)
   {

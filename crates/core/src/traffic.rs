@@ -392,6 +392,30 @@ pub async fn traffic(
   }))
 }
 
+/// 所有配置了月流量额度的服务器中最高的已用百分比（不含任何服务器名，供 `/api/summary` 使用）。
+pub(crate) async fn max_quota_pct(
+  db: &Db,
+  world: &crate::world::World,
+) -> Option<f64> {
+  let mut max_pct: Option<f64> = None;
+  for (name, row) in &world.servers {
+    let Some(quota) =
+      row.settings.traffic_quota_gb.filter(|&g| g > 0)
+    else {
+      continue;
+    };
+    let reset = row.settings.traffic_reset_day.unwrap_or(1) as u32;
+    let Ok((_, rx, tx)) = period_usage(db, reset, name).await else {
+      continue;
+    };
+    let used_gb = (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
+    let pct =
+      ((used_gb / quota as f64 * 100.0) * 10.0).round() / 10.0;
+    max_pct = Some(max_pct.map_or(pct, |cur| cur.max(pct)));
+  }
+  max_pct
+}
+
 /// 这台服务器本期收发的字节数 `(since, rx, tx)`。
 async fn period_usage(
   db: &Db,

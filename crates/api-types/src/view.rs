@@ -1350,6 +1350,8 @@ pub enum TokenScope {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Perm {
+  /// 极低权限聚合摘要：仅能查看集群纯计数概况（`/api/summary`），不含主机名、服务名、域名或配置详情。
+  Summary,
   /// 查看一切（不含密钥明文）。
   Read,
   /// 生成计划、探测网络、预览导入。
@@ -1367,7 +1369,8 @@ pub enum Perm {
 }
 
 impl Perm {
-  pub const ALL: [Perm; 7] = [
+  pub const ALL: [Perm; 8] = [
+    Perm::Summary,
     Perm::Read,
     Perm::Plan,
     Perm::Apply,
@@ -1379,6 +1382,7 @@ impl Perm {
 
   pub fn as_str(self) -> &'static str {
     match self {
+      Perm::Summary => "summary",
       Perm::Read => "read",
       Perm::Plan => "plan",
       Perm::Apply => "apply",
@@ -1406,6 +1410,10 @@ impl Perm {
   }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+  *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TokenView {
   pub name: String,
@@ -1419,6 +1427,15 @@ pub struct TokenView {
   pub created_at: DateTime<Utc>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub last_used_at: Option<DateTime<Utc>>,
+  /// 令牌最大使用次数；未设置时无限次，达到上限后自动销毁。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+  /// 已使用次数（配合 max_uses 使用）。
+  #[serde(default, skip_serializing_if = "is_zero_u32")]
+  pub used_count: u32,
+  /// 平滑轮换旧值的截止时间；无旧值或已过期时省略。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prev_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1431,6 +1448,8 @@ pub struct CreatedToken {
   pub allowed_from: Vec<String>,
   #[serde(default)]
   pub services: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
   /// 只返回这一次。
   pub token: String,
 }
@@ -1444,6 +1463,213 @@ pub struct TokenSettings {
   pub allowed_from: Vec<String>,
   #[serde(default)]
   pub services: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+}
+
+/// `POST /api/tokens/{name}/rotate`：轮换访问令牌（可选保留旧值过渡窗口）。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct TokenRotateRequest {
+  /// 旧令牌保留过渡窗口（秒）；0 或省略表示立即作废旧值，最大 30 天。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub grace_secs: Option<u64>,
+  /// 新的到期时间；不传时沿用旧令牌的到期时间。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<DateTime<Utc>>,
+  /// 设为 true 时清除到期时间（永不过期）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub clear_expiry: bool,
+}
+
+/// 轮换访问令牌的响应。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RotatedToken {
+  pub name: String,
+  pub perms: Vec<Perm>,
+  #[serde(default)]
+  pub expires_at: Option<DateTime<Utc>>,
+  #[serde(default)]
+  pub allowed_from: Vec<String>,
+  #[serde(default)]
+  pub services: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+  /// 旧令牌继续有效的截止时间；立即轮换时省略。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prev_expires_at: Option<DateTime<Utc>>,
+  /// 新令牌明文，只返回这一次。
+  pub token: String,
+}
+
+/// `GET /api/summary`：极低权限纯聚合摘要（不含主机名、服务名、域名或配置详情）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SummaryView {
+  pub servers_total: usize,
+  pub servers_online: usize,
+  pub servers_offline: usize,
+  pub services_total: usize,
+  pub services_running: usize,
+  pub services_stopped: usize,
+  pub services_unhealthy: usize,
+  pub routes_total: usize,
+  pub routes_disabled: usize,
+  pub alerts_firing: usize,
+  pub alerts_urgent: usize,
+  pub issues_total: usize,
+  /// 所有设了月流量额度的服务器中最高的已用百分比（保留 1 位小数）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub traffic_quota_max_pct: Option<f64>,
+  pub safe_mode: bool,
+  pub updated_at: DateTime<Utc>,
+}
+
+/// 门禁或 OIDC 签名私钥槽位状态。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoKeySlotView {
+  /// 当前签名公钥指纹（gate）或 kid（oidc）。
+  pub current_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rotated_at: Option<DateTime<Utc>>,
+  /// 过渡期内的上一代签名公钥指纹或 kid；无旧槽或已过期时省略。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub previous_expires_at: Option<DateTime<Utc>>,
+  pub in_grace: bool,
+}
+
+/// `GET /api/sso/keys`：门禁与 OIDC 签名私钥状态。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoKeysStatusView {
+  pub gate: SsoKeySlotView,
+  pub oidc: SsoKeySlotView,
+  /// 仍需执行 plan/apply 同步门禁公钥的网关名。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub gateways_need_sync: Vec<String>,
+}
+
+/// 签名私钥轮换目标。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SsoKeyTarget {
+  Gate,
+  Oidc,
+  All,
+}
+
+/// `POST /api/sso/rotate-keys`：轮换或收口门禁/OIDC 签名私钥。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoRotateKeysRequest {
+  pub target: SsoKeyTarget,
+  /// 过渡宽限期（秒）；默认 86400（24 小时），范围 60 秒 ～ 30 天。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub grace_secs: Option<u64>,
+  /// 应急模式：立刻清除旧槽并吊销全部既有门禁会话与 OIDC 授权码/刷新种子。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub immediate: bool,
+  /// 收口模式：不生成新密钥，立即清除过渡旧槽。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub finalize: bool,
+}
+
+/// `POST /api/sso/rotate-keys` 的结果。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoRotateKeysResult {
+  pub status: SsoKeysStatusView,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub rotated: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub finalized: Vec<String>,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub revoked: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub next: Option<String>,
+}
+
+/// `POST /api/device-auth/start`：CLI 发起浏览器一键授权登录。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceAuthStartRequest {
+  /// CLI 临时 X25519 公钥（64 位 hex）。
+  pub cli_public_key: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub perms: Vec<Perm>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<DateTime<Utc>>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub allowed_from: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub services: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_uses: Option<u32>,
+  /// 发起登录的本机主机名（仅在浏览器确认页展示）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub hostname: Option<String>,
+}
+
+/// `POST /api/device-auth/start` 响应。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceAuthStartResponse {
+  pub device_code: String,
+  pub user_code: String,
+  pub verification_url: String,
+  pub verification_url_complete: String,
+  pub expires_in: u64,
+  pub interval: u64,
+  /// 控制面公钥短指纹，用于和浏览器确认页核对防中间人。
+  pub core_key_fingerprint: String,
+}
+
+/// `POST /api/device-auth/poll` 请求。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceAuthPollRequest {
+  pub device_code: String,
+}
+
+/// 设备授权当前状态。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAuthStatus {
+  Pending,
+  Approved,
+  Denied,
+  Expired,
+}
+
+/// `POST /api/device-auth/poll` 响应。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceAuthPollResponse {
+  pub status: DeviceAuthStatus,
+  /// 批准后返回的 Core 临时 X25519 公钥（64 位 hex）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub server_public_key: Option<String>,
+  /// 批准后经 X25519+ChaCha20-Poly1305 加密的凭据载荷（base64url）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sealed_payload: Option<String>,
+  /// 控制面公钥短指纹（与启动阶段一致）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub core_key_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

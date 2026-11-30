@@ -411,7 +411,16 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::public_services::MIGRATION,
   P24_4_MIGRATION,
   crate::public_services::USAGE_MIGRATION,
+  P24_5_MIGRATION,
 ];
+
+const P24_5_MIGRATION: &str = r#"
+ALTER TABLE api_tokens ADD COLUMN prev_hash TEXT;
+ALTER TABLE api_tokens ADD COLUMN prev_expires_at INTEGER;
+ALTER TABLE api_tokens ADD COLUMN max_uses INTEGER;
+ALTER TABLE api_tokens ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX api_tokens_prev_hash ON api_tokens (prev_hash) WHERE prev_hash IS NOT NULL;
+"#;
 
 const EDGE_ROUTES_MIGRATION: &str = r#"
 CREATE TABLE edge_routes (
@@ -1970,6 +1979,9 @@ pub struct TokenRow {
   pub expires_at: Option<i64>,
   pub allowed_from: Option<String>,
   pub services: Option<String>,
+  pub max_uses: Option<u32>,
+  pub used_count: u32,
+  pub prev_expires_at: Option<i64>,
 }
 
 impl TokenRow {
@@ -1980,34 +1992,88 @@ impl TokenRow {
       expires_at: r.get(2)?,
       allowed_from: r.get(3)?,
       services: r.get(4)?,
+      max_uses: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32),
+      used_count: r.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0)
+        as u32,
+      prev_expires_at: r.get(7)?,
     })
   }
 }
 
-pub fn token_scope(
+pub fn find_token_row(
   conn: &Connection,
   hash: &str,
-  track_activity: bool,
+  now: i64,
 ) -> Result<Option<TokenRow>, ApiError> {
-  let found = conn
+  conn
     .query_row(
-      "SELECT name, scope, expires_at, allowed_from, services FROM api_tokens WHERE hash = ?1",
-      params![hash],
+      "SELECT name, scope, expires_at, allowed_from, services, max_uses, used_count, prev_expires_at \
+       FROM api_tokens WHERE hash = ?1 OR (prev_hash = ?1 AND prev_expires_at > ?2)",
+      params![hash, now],
       TokenRow::read,
     )
     .optional()
+    .map_err(sql_err)
+}
+
+pub fn touch_token_used(
+  conn: &Connection,
+  name: &str,
+  now: i64,
+) -> Result<(), ApiError> {
+  conn
+    .execute(
+      // 每个请求都要过这里；一分钟内用过就不再写，磁盘忙时不拖慢请求。
+      "UPDATE api_tokens SET last_used_at = ?1 WHERE name = ?2 \
+       AND (last_used_at IS NULL OR last_used_at < ?1 - 60000)",
+      params![now, name],
+    )
     .map_err(sql_err)?;
-  if track_activity && let Some(row) = &found {
-    conn
-      .execute(
-        // 每个请求都要过这里；一分钟内用过就不再写，磁盘忙时不拖慢请求。
-        "UPDATE api_tokens SET last_used_at = ?1 WHERE name = ?2 \
-         AND (last_used_at IS NULL OR last_used_at < ?1 - 60000)",
-        params![now_ms(), row.name],
-      )
-      .map_err(sql_err)?;
+  Ok(())
+}
+
+/// 原子扣减限次令牌的可用次数；用完最后一次后立即删除令牌行。
+pub fn consume_token_use(
+  conn: &mut Connection,
+  name: &str,
+  hash: &str,
+  now: i64,
+) -> Result<bool, ApiError> {
+  let tx = conn.transaction().map_err(sql_err)?;
+  let updated = tx
+    .execute(
+      "UPDATE api_tokens SET used_count = used_count + 1, last_used_at = ?2 \
+       WHERE name = ?1 \
+         AND (hash = ?3 OR (prev_hash = ?3 AND prev_expires_at > ?2)) \
+         AND max_uses IS NOT NULL \
+         AND used_count < max_uses",
+      params![name, now, hash],
+    )
+    .map_err(sql_err)?;
+  if updated == 0 {
+    return Ok(false);
   }
-  Ok(found)
+  tx.execute(
+    "DELETE FROM api_tokens WHERE name = ?1 AND max_uses IS NOT NULL AND used_count >= max_uses",
+    params![name],
+  )
+  .map_err(sql_err)?;
+  tx.commit().map_err(sql_err)?;
+  Ok(true)
+}
+
+/// 清理已过过渡宽限期的旧令牌哈希。
+pub fn cleanup_expired_token_prevs(
+  conn: &Connection,
+  now: i64,
+) -> Result<usize, ApiError> {
+  conn
+    .execute(
+      "UPDATE api_tokens SET prev_hash = NULL, prev_expires_at = NULL \
+       WHERE prev_expires_at IS NOT NULL AND prev_expires_at <= ?1",
+      params![now],
+    )
+    .map_err(sql_err)
 }
 
 pub fn token_count(conn: &Connection) -> Result<i64, ApiError> {

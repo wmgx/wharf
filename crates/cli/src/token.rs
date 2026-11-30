@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use wharf_api_types::{
   ApiError,
   view::{
-    CreatedToken, ExplainVerdict, Perm, TokenExplain, TokenSettings,
-    TokenView,
+    CreatedToken, ExplainVerdict, Perm, RotatedToken, TokenExplain,
+    TokenRotateRequest, TokenSettings, TokenView,
   },
 };
 
@@ -34,7 +34,7 @@ pub(crate) fn parse_non_empty_csv(
           format!("填入逗号分隔的值；要清除限制请显式传 {flag} {kw}")
         }
         None if flag == "--perms" => {
-          "可选权限点：read、plan、apply、confirm、exec、host、admin"
+          "可选权限点：summary、read、plan、apply、confirm、exec、host、admin"
             .into()
         }
         None => {
@@ -97,6 +97,26 @@ pub(crate) fn expiry_label(left: TimeDelta) -> String {
   } else {
     format!("剩 {} 分钟", left.num_minutes().max(1))
   }
+}
+
+pub(crate) fn parse_grace_secs(raw: &str) -> Result<u64, ApiError> {
+  let value = raw.trim();
+  let secs = match value.as_bytes().last() {
+    Some(b'm' | b'h' | b's') => {
+      crate::wait::parse_timeout(value).ok().map(|d| d.as_secs())
+    }
+    Some(b'd') => value
+      .strip_suffix('d')
+      .and_then(|n| n.parse::<u64>().ok())
+      .and_then(|d| d.checked_mul(86_400)),
+    _ => None,
+  }
+  .filter(|&s| s > 0)
+  .ok_or_else(|| {
+    ApiError::invalid(format!("过渡窗口 {value} 格式不对"))
+      .with_hint("例如 30m、1h、24h、7d")
+  })?;
+  Ok(secs)
 }
 
 pub async fn run(
@@ -172,6 +192,16 @@ pub async fn run(
           if let Some(expires) = token.expires_at {
             limits.push(expiry_label(expires - Utc::now()));
           }
+          if let Some(max) = token.max_uses {
+            limits
+              .push(format!("已用 {}/{max} 次", token.used_count));
+          }
+          if let Some(prev) = token.prev_expires_at {
+            limits.push(format!(
+              "旧值过渡 {}",
+              expiry_label(prev - Utc::now())
+            ));
+          }
           if !token.allowed_from.is_empty() {
             limits.push(format!(
               "来源 {}",
@@ -202,13 +232,22 @@ pub async fn run(
       expires,
       from,
       services,
+      max_uses,
     } => {
+      if max_uses == Some(0) {
+        return Err(
+          ApiError::invalid("--max-uses 必须大于 0").into(),
+        );
+      }
       let mut body = json!({
         "name": name,
         "expires_at": expires.as_deref().map(|v| expiry(v, false)).transpose()?.flatten(),
         "allowed_from": from.as_deref().map(|v| parse_non_empty_csv("--from", v, None)).transpose()?.unwrap_or_default(),
         "services": services.as_deref().map(|v| parse_non_empty_csv("--services", v, None)).transpose()?.unwrap_or_default(),
       });
+      if let Some(max) = max_uses {
+        body["max_uses"] = json!(max);
+      }
       if let Some(perms) = perms {
         body["perms"] =
           json!(parse_non_empty_csv("--perms", &perms, None)?);
@@ -220,8 +259,12 @@ pub async fn run(
       out(j, &created, |v| {
         let perms =
           v.perms.iter().map(|p| p.as_str()).collect::<Vec<_>>();
+        let extra = v
+          .max_uses
+          .map(|m| format!("，最多使用 {m} 次后自动销毁"))
+          .unwrap_or_default();
         println!(
-          "已创建 token {}（{}），只显示这一次：\n{}",
+          "已创建 token {}（{}{extra}），只显示这一次：\n{}",
           v.name,
           perms.join(","),
           v.token
@@ -234,10 +277,12 @@ pub async fn run(
       expires,
       from,
       services,
+      max_uses,
       dry_run,
       unset_expires,
       unset_from,
       unset_services,
+      unset_max_uses,
     } => {
       let expires =
         expires.or_else(|| unset_expires.then(|| "never".into()));
@@ -270,6 +315,8 @@ pub async fn run(
         && expires.is_none()
         && from.is_none()
         && services.is_none()
+        && max_uses.is_none()
+        && !unset_max_uses
       {
         if dry_run {
           return Err(
@@ -284,6 +331,7 @@ pub async fn run(
         expires_at: token.expires_at,
         allowed_from: token.allowed_from,
         services: token.services,
+        max_uses: token.max_uses,
       };
       let mut after = before.clone();
       if let Some(perms) = perms {
@@ -292,7 +340,7 @@ pub async fn run(
           .map(|p| {
             Perm::parse(&p).ok_or_else(|| {
               ApiError::invalid(format!("未知权限 {p}")).with_hint(
-                "权限点：read、plan、apply、confirm、exec、host、admin",
+                "权限点：summary、read、plan、apply、confirm、exec、host、admin",
               )
             })
           })
@@ -307,6 +355,11 @@ pub async fn run(
       if let Some(services) = services {
         after.services = services;
       }
+      if unset_max_uses {
+        after.max_uses = None;
+      } else if let Some(max) = max_uses {
+        after.max_uses = Some(max);
+      }
       after.normalize()?;
       if dry_run {
         return crate::preview::show(
@@ -320,6 +373,48 @@ pub async fn run(
         .put(&format!("/api/tokens/{}", seg(&name)), &after)
         .await?;
       out(j, &value, |_| println!("已修改访问令牌 {name}"));
+    }
+    TokenCmd::Rotate {
+      name,
+      grace,
+      expires,
+    } => {
+      let grace_secs =
+        grace.as_deref().map(parse_grace_secs).transpose()?;
+      let (expires_at, clear_expiry) = match expires.as_deref() {
+        Some(raw) if raw.trim() == "never" => (None, true),
+        Some(raw) => (expiry(raw, false)?, false),
+        None => (None, false),
+      };
+      let rotated: RotatedToken = c
+        .post(
+          &format!("/api/tokens/{}/rotate", seg(&name)),
+          &TokenRotateRequest {
+            grace_secs,
+            expires_at,
+            clear_expiry,
+          },
+        )
+        .await?;
+      out(j, &rotated, |v| {
+        let perms =
+          v.perms.iter().map(|p| p.as_str()).collect::<Vec<_>>();
+        println!(
+          "已轮换 token {}（{}），新令牌只显示这一次：\n{}",
+          v.name,
+          perms.join(","),
+          v.token
+        );
+        if let Some(prev) = v.prev_expires_at {
+          println!(
+            "旧令牌在 {} 内继续有效（截至 {}）",
+            expiry_label(prev - Utc::now()),
+            crate::commands::beijing_time(prev)
+          );
+        } else {
+          println!("旧令牌已立即失效");
+        }
+      });
     }
     TokenCmd::Rm { name } => {
       let value: Value =

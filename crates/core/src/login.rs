@@ -324,14 +324,12 @@ pub async fn show(
   }))
 }
 
-/// 新建会话，返回带 Set-Cookie 的响应。
-async fn start_session(
+pub(crate) async fn create_session_cookie(
   state: &AppState,
   peer: IpAddr,
   headers: &HeaderMap,
-  username: String,
   source: String,
-) -> Result<Response, AppError> {
+) -> Result<String, ApiError> {
   let id = new_token();
   let hash = hash_token(&id);
   let now = now_ms();
@@ -348,11 +346,119 @@ async fn start_session(
       .map_err(sql_err)
     })
     .await?;
-  let cookie = format!(
+  Ok(format!(
     "{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
     SESSION_TTL.as_secs(),
     secure_attr(peer, headers),
-  );
+  ))
+}
+
+/// 供控制面原生表单登录（如 `/device-auth/login`）复用账号密码 + TOTP 校验并签发会话 Cookie。
+pub(crate) async fn verify_browser_login(
+  s: &Arc<AppState>,
+  peer: IpAddr,
+  headers: &HeaderMap,
+  username: &str,
+  password: String,
+  code: Option<String>,
+) -> Result<String, ApiError> {
+  let key = client_key(peer, headers);
+  if let Some(minutes) = lockout::locked(LockScope::AdminLogin, &key)
+  {
+    return Err(ApiError::new(
+      ErrorCode::Unauthorized,
+      format!("输错次数太多，{minutes} 分钟后再试"),
+    ));
+  }
+  let username = username.trim().to_lowercase();
+  let account =
+    admin(&s.db).await?.filter(|(name, _)| name == &username);
+  let actor = if account.is_some() {
+    username.as_str()
+  } else {
+    "未知用户"
+  };
+  let ok = match account {
+    Some((_, hash)) => verify_password_async(password, hash).await?,
+    None => false,
+  };
+  if !ok {
+    lockout::record_and_notify(s, LockScope::AdminLogin, &key, None)
+      .await;
+    crate::audit::login_event(
+      s,
+      "login_failed",
+      actor,
+      source(peer, headers),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    return Err(ApiError::new(
+      ErrorCode::Unauthorized,
+      "账号或密码不对",
+    ));
+  }
+  if crate::totp::view(&s.db).await?.enabled {
+    let Some(code) = code.filter(|v| !v.trim().is_empty()) else {
+      return Err(ApiError::new(
+        ErrorCode::Unauthorized,
+        "已开启两步验证，请填写验证码",
+      ));
+    };
+    let result =
+      s.db.call(move |c| crate::totp::verify(c, &code)).await?;
+    match result {
+      Some(recovery) => {
+        if recovery {
+          crate::totp::used(s, &username, source(peer, headers))
+            .await;
+        }
+      }
+      None => {
+        lockout::record_and_notify(
+          s,
+          LockScope::AdminLogin,
+          &key,
+          None,
+        )
+        .await;
+        crate::audit::login_event(
+          s,
+          "login_failed",
+          &username,
+          source(peer, headers),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return Err(ApiError::new(
+          ErrorCode::Unauthorized,
+          "验证码不对",
+        ));
+      }
+    }
+  }
+  lockout::clear(LockScope::AdminLogin, &key);
+  crate::sessions::notify_new(s, &key, headers).await;
+  crate::audit::login_event(
+    s,
+    "login",
+    &username,
+    source(peer, headers),
+  )
+  .await;
+  create_session_cookie(s, peer, headers, source(peer, headers)).await
+}
+
+/// 新建会话，返回带 Set-Cookie 的响应。
+async fn start_session(
+  state: &AppState,
+  peer: IpAddr,
+  headers: &HeaderMap,
+  username: String,
+  source: String,
+) -> Result<Response, AppError> {
+  let cookie =
+    create_session_cookie(state, peer, headers, source).await?;
   Ok(
     (
       AppendHeaders([(header::SET_COOKIE, cookie)]),

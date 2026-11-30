@@ -28,6 +28,7 @@ mod data_sync;
 mod defaults;
 mod deploy;
 mod describe;
+mod device_login;
 mod dns;
 mod dotenv;
 mod edge;
@@ -182,6 +183,25 @@ pub enum SsoCmd {
   /// 管理应用账号和关联域名。
   #[command(subcommand)]
   Account(AppAccountCmd),
+  /// 查看或零中断双槽轮换门禁/OIDC 签名私钥（不传 --target 时只读查看状态）。
+  RotateKeys {
+    /// 轮换或收口目标：gate、oidc 或 all；不传时查看当前槽位状态。
+    #[arg(long, value_parser = ["gate", "oidc", "all"])]
+    target: Option<String>,
+    /// 过渡宽限期（默认 24h，例如 1h、24h、7d；仅轮换模式有效）。
+    #[arg(
+      long,
+      requires = "target",
+      conflicts_with_all = ["immediate", "finalize"]
+    )]
+    grace: Option<String>,
+    /// 泄露应急模式：立刻清除旧槽并吊销全部既有门禁会话与 OIDC 授权码/刷新种子。
+    #[arg(long, requires = "target", conflicts_with = "finalize")]
+    immediate: bool,
+    /// 收口模式：不生成新私钥，立即清除过渡期旧槽。
+    #[arg(long, requires = "target", conflicts_with = "immediate")]
+    finalize: bool,
+  },
 }
 
 #[derive(Subcommand)]
@@ -229,24 +249,59 @@ pub enum Command {
   /// 纯 DNS 记录纳管、解析发现导入与换根域名。
   #[command(subcommand)]
   Dns(dns::DnsCmd),
-  /// 保存控制面地址和 token（token 从标准输入读取，不回显）。
+  /// 保存控制面地址和 token（支持 --browser 浏览器一键授权，或标准输入 / 文件 / 命令提供 token）。
   Login {
     #[arg(long)]
     url: String,
-    /// 控制面公钥（页面“设置 → CLI 与 AI 接入”里的登录命令带着）。之后只认这个公钥，防中间人。
-    #[arg(long, env = "WHARF_CORE_KEY")]
-    core_key: String,
+    /// 控制面公钥（页面“设置 → CLI 与 AI 接入”里的登录命令带着）。之后只认这个公钥，防中间人；--browser 模式可省略，登录时按指纹核对。
+    #[arg(
+      long,
+      env = "WHARF_CORE_KEY",
+      required_unless_present = "browser"
+    )]
+    core_key: Option<String>,
     /// 从文件读取 token。
-    #[arg(long, conflicts_with = "token_cmd")]
+    #[arg(long, conflicts_with_all = ["token_cmd", "browser"])]
     token_file: Option<String>,
     /// 执行命令，从标准输出首行读取 token。
-    #[arg(long, conflicts_with = "token_file")]
+    #[arg(long, conflicts_with_all = ["token_file", "browser"])]
     token_cmd: Option<String>,
-  },
-  /// 总览：服务器、服务、网关、路由的状态。
-  Status {
+    /// 浏览器一键授权登录（终端显示验证码与公钥指纹，在浏览器批准后加密回传令牌）。
     #[arg(long)]
+    browser: bool,
+    /// --browser 模式下创建的令牌名（不传时自动生成 cli-...）。
+    #[arg(long, requires = "browser")]
+    name: Option<String>,
+    /// --browser 模式下申请的权限点，逗号分隔（默认 read,plan,apply）。
+    #[arg(long, requires = "browser", conflicts_with = "scope")]
+    perms: Option<String>,
+    /// --browser 模式下使用的旧档位预设：read、plan、apply_safe、apply_all。
+    #[arg(
+      long,
+      requires = "browser",
+      value_parser = ["read", "plan", "apply_safe", "apply_all"]
+    )]
+    scope: Option<String>,
+    /// --browser 模式下令牌有效期（默认 90d；支持 30m、12h、7d、2026-12-31 或 never）。
+    #[arg(long, requires = "browser")]
+    expires: Option<String>,
+    /// --browser 模式下允许的来源地址或网段，逗号分隔。
+    #[arg(long, requires = "browser")]
+    from: Option<String>,
+    /// --browser 模式下允许操作的服务，逗号分隔。
+    #[arg(long, requires = "browser")]
+    services: Option<String>,
+    /// --browser 模式下令牌最大使用次数（用完后自动销毁）。
+    #[arg(long, requires = "browser")]
+    max_uses: Option<u32>,
+  },
+  /// 总览：服务器、服务、网关、路由的状态。加 --summary 返回极低权限纯聚合计数（可用 summary 令牌）。
+  Status {
+    #[arg(long, conflicts_with = "summary")]
     brief: bool,
+    /// 只获取纯计数摘要（GET /api/summary，不含主机名/服务名/域名，适合极低权限监控）。
+    #[arg(long, conflicts_with = "brief")]
+    summary: bool,
   },
   /// 开局摘要：一次返回控制面状态、服务器、需关注服务、待处理事项、最近执行和全局备忘。
   Brief(brief::BriefArgs),
@@ -2818,10 +2873,10 @@ pub enum TokenCmd {
     #[arg(long, requires = "method")]
     path: Option<String>,
   },
-  /// 新建 token（只显示这一次）。给 AI 常用 `--perms plan,apply,exec`。
+  /// 新建 token（只显示这一次）。给 AI 常用 `--perms plan,apply,exec`；监控小组件可用 `--perms summary`。
   Create {
     name: String,
-    /// 权限点，逗号分隔：read、plan、apply、confirm、exec、host、admin（read 总是带上）。
+    /// 权限点，逗号分隔：summary、read、plan、apply、confirm、exec、host、admin（非 summary 权限自动带上 read）。
     #[arg(
       long,
       conflicts_with = "scope",
@@ -2840,6 +2895,9 @@ pub enum TokenCmd {
     /// 允许操作的服务，逗号分隔。
     #[arg(long)]
     services: Option<String>,
+    /// 最大使用次数（用完最后一次后自动销毁）。
+    #[arg(long)]
+    max_uses: Option<u32>,
   },
   /// 修改访问令牌的权限和限制。
   Set {
@@ -2856,6 +2914,9 @@ pub enum TokenCmd {
     /// 允许操作的服务，逗号分隔，或用 all 清除。
     #[arg(long)]
     services: Option<String>,
+    /// 最大使用次数（必须大于当前已使用次数）。
+    #[arg(long)]
+    max_uses: Option<u32>,
     /// 只预览会改什么，不执行。
     #[arg(long)]
     dry_run: bool,
@@ -2865,6 +2926,18 @@ pub enum TokenCmd {
     unset_from: bool,
     #[arg(long, conflicts_with = "services")]
     unset_services: bool,
+    #[arg(long, conflicts_with = "max_uses")]
+    unset_max_uses: bool,
+  },
+  /// 轮换访问令牌（保留权限与限制，重置已用次数；加 --grace 24h 开启双值平滑过渡）。
+  Rotate {
+    name: String,
+    /// 旧令牌继续有效的过渡窗口，例如 1h、24h、7d；不传时旧值立即失效。
+    #[arg(long)]
+    grace: Option<String>,
+    /// 新的有效期（30m、12h、7d、2026-12-31 或 never）；不传时沿用旧有效期。
+    #[arg(long)]
+    expires: Option<String>,
   },
   Rm {
     name: String,

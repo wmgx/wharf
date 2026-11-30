@@ -760,3 +760,63 @@ func TestShareModePinAndCount(t *testing.T) {
 		t.Fatalf("count 模式耗尽应返回 410，收到 %d body=%q", wSecond.Code, wSecond.Body.String())
 	}
 }
+
+func TestVerifyPrevPublicKeyAndCaddyfile(t *testing.T) {
+	seedOld := make([]byte, 32)
+	seedNew := make([]byte, 32)
+	seedOther := make([]byte, 32)
+	seedOld[0] = 1
+	seedNew[0] = 2
+	seedOther[0] = 3
+	oldKey := ed25519.NewKeyFromSeed(seedOld)
+	newKey := ed25519.NewKeyFromSeed(seedNew)
+	otherKey := ed25519.NewKeyFromSeed(seedOther)
+	oldPub := base64.StdEncoding.EncodeToString(oldKey.Public().(ed25519.PublicKey))
+	newPub := base64.StdEncoding.EncodeToString(newKey.Public().(ed25519.PublicKey))
+
+	cfg := fmt.Sprintf(`wharf_sso {
+		public_key %s
+		prev_public_key %s
+		core https://core.example.test
+		login https://core.example.test
+	}`, newPub, oldPub)
+	var dual SSO
+	if err := dual.UnmarshalCaddyfile(caddyfile.NewTestDispenser(cfg)); err != nil {
+		t.Fatalf("解析双公钥 Caddyfile 失败: %v", err)
+	}
+	if err := dual.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("初始化双公钥插件失败: %v", err)
+	}
+	const now = 1700000050
+	oldTok := tokenAt(oldKey, "EdDSA", "wharf", "app.example.test", 1700000000, now+600)
+	newTok := tokenAt(newKey, "EdDSA", "wharf", "app.example.test", 1700000010, now+600)
+	otherTok := tokenAt(otherKey, "EdDSA", "wharf", "app.example.test", 1700000010, now+600)
+
+	if user, ok := dual.verifyAccess(newTok, "app.example.test", now); !ok || user != "admin" {
+		t.Fatal("新公钥签发的凭据应通过")
+	}
+	if user, ok := dual.verifyAccess(oldTok, "app.example.test", now); !ok || user != "admin" {
+		t.Fatal("宽限期内旧公钥签发的凭据应通过")
+	}
+	if _, ok := dual.verifyAccess(otherTok, "app.example.test", now); ok {
+		t.Fatal("未知公钥签发的凭据不应通过")
+	}
+
+	// 吊销时间线同样约束旧公钥凭据。
+	dual.revocations = &revocationPoll{cutoffs: map[string]int64{"admin": 1700000005}}
+	if _, ok := dual.verifyAccess(oldTok, "app.example.test", now); ok {
+		t.Fatal("早于吊销时间线的旧公钥凭据不应通过")
+	}
+	if _, ok := dual.verifyAccess(newTok, "app.example.test", now); !ok {
+		t.Fatal("晚于吊销时间线的新公钥凭据应通过")
+	}
+
+	// 移除 prev_public_key 后，旧公钥凭据必须被拒。
+	single := &SSO{PublicKey: newPub, Core: "https://core.example.test", Login: "https://core.example.test"}
+	if err := single.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := single.verifyAccess(oldTok, "app.example.test", now); ok {
+		t.Fatal("收口后旧公钥凭据不应通过")
+	}
+}

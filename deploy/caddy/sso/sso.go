@@ -48,6 +48,7 @@ type SSO struct {
 	Takeover           *Takeover      `json:"takeover,omitempty"`
 	AppLogin           bool           `json:"app_login,omitempty"`
 	PublicKey          string         `json:"public_key"`
+	PrevPublicKey      string         `json:"prev_public_key,omitempty"`
 	Core               string         `json:"core"`
 	Login              string         `json:"login"`
 	Skip               []string       `json:"skip,omitempty"`
@@ -59,6 +60,7 @@ type SSO struct {
 	revocations        *revocationPoll
 	trusted            []netip.Prefix
 	key                ed25519.PublicKey
+	prevKey            ed25519.PublicKey
 	client             *http.Client
 	mu                 sync.Mutex
 	cache              map[[32]byte]*refreshResult
@@ -81,6 +83,10 @@ func (s *SSO) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			switch d.Val() {
 			case "public_key":
 				if !d.Args(&s.PublicKey) {
+					return d.ArgErr()
+				}
+			case "prev_public_key":
+				if !d.Args(&s.PrevPublicKey) {
 					return d.ArgErr()
 				}
 			case "core":
@@ -162,6 +168,13 @@ func (s *SSO) Provision(ctx caddy.Context) error {
 		s.trusted = append(s.trusted, prefix)
 	}
 	s.key = key
+	if s.PrevPublicKey != "" {
+		prev, err := base64.StdEncoding.DecodeString(s.PrevPublicKey)
+		if err != nil || len(prev) != ed25519.PublicKeySize {
+			return fmt.Errorf("旧门禁公钥无效")
+		}
+		s.prevKey = prev
+	}
 	s.client = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	s.cache = make(map[[32]byte]*refreshResult)
 	return s.provisionRevocations()

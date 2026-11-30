@@ -128,6 +128,9 @@ func (p *revocationPoll) cutoff(user string) int64 {
 
 func (s *SSO) verifyAccess(token, host string, now int64) (string, bool) {
 	user, issued, ok := verify(s.key, token, host, now)
+	if !ok && len(s.prevKey) > 0 {
+		user, issued, ok = verify(s.prevKey, token, host, now)
+	}
 	return user, ok && issued > s.revocations.cutoff(user)
 }
 

@@ -20,7 +20,7 @@ use serde_json::json;
 use std::{
   collections::{BTreeMap, BTreeSet},
   net::IpAddr,
-  sync::{Arc, LazyLock, Mutex, OnceLock},
+  sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
 };
 use wharf_api_types::{
   ApiError, validate_name,
@@ -85,9 +85,16 @@ CREATE TABLE share_uses (
 );
 "#;
 
-// 同步渲染只读的启动参数和公钥，不保存私钥。
-static RENDER: OnceLock<(String, u16, Option<String>, bool)> =
-  OnceLock::new();
+// 不可变启动参数与可热轮换的门禁公钥缓存（仅存公钥，不保存私钥）。
+struct GateKeyCache {
+  public: String,
+  prev_public: Option<String>,
+  prev_expires_at: Option<i64>,
+  rotated_at: Option<i64>,
+}
+static BOOT: OnceLock<(u16, Option<String>, bool)> = OnceLock::new();
+static KEYS: LazyLock<RwLock<Option<GateKeyCache>>> =
+  LazyLock::new(|| RwLock::new(None));
 static TICKETS: LazyLock<Mutex<BTreeMap<String, Ticket>>> =
   LazyLock::new(|| Mutex::new(BTreeMap::new()));
 struct Ticket {
@@ -97,6 +104,10 @@ struct Ticket {
 }
 
 const RT_SEED: &str = "gate.rt_key";
+pub(crate) const PREV_KEY_SETTING: &str = "gate.key.prev";
+pub(crate) const PREV_EXPIRES_SETTING: &str =
+  "gate.key.prev_expires_at";
+pub(crate) const ROTATED_AT_SETTING: &str = "gate.key.rotated_at";
 
 #[cfg(test)]
 pub(crate) fn fixture_ticket(insert: bool) -> bool {
@@ -149,6 +160,76 @@ pub(crate) async fn key(db: &Db) -> Result<SigningKey, ApiError> {
   db.call(|c| Ok(SigningKey::from_bytes(&seed(c, "gate.key")?)))
     .await
 }
+pub(crate) fn prev_key_from_conn(
+  c: &rusqlite::Connection,
+  now: i64,
+) -> Result<Option<(SigningKey, i64)>, ApiError> {
+  let Some(exp) = db::setting(c, PREV_EXPIRES_SETTING)?
+    .and_then(|s| s.parse::<i64>().ok())
+    .filter(|exp| *exp > now)
+  else {
+    return Ok(None);
+  };
+  let Some(raw) = db::setting(c, PREV_KEY_SETTING)? else {
+    return Ok(None);
+  };
+  let bytes: [u8; 32] = hex::decode(raw)
+    .ok()
+    .and_then(|b| b.try_into().ok())
+    .ok_or_else(|| ApiError::internal("旧门禁密钥格式不对"))?;
+  Ok(Some((SigningKey::from_bytes(&bytes), exp)))
+}
+pub(crate) async fn verify_keys(
+  db: &Db,
+) -> Result<Vec<SigningKey>, ApiError> {
+  let now = now_ms();
+  db.call(move |c| {
+    let mut keys =
+      vec![SigningKey::from_bytes(&seed(c, "gate.key")?)];
+    if let Some((prev, _)) = prev_key_from_conn(c, now)? {
+      keys.push(prev);
+    }
+    Ok(keys)
+  })
+  .await
+}
+pub(crate) fn sync_key_cache_from_conn(
+  c: &rusqlite::Connection,
+  now: i64,
+) -> Result<(), ApiError> {
+  let current = SigningKey::from_bytes(&seed(c, "gate.key")?);
+  let prev = prev_key_from_conn(c, now)?;
+  let rotated_at = db::setting(c, ROTATED_AT_SETTING)?
+    .and_then(|s| s.parse::<i64>().ok());
+  let cache = GateKeyCache {
+    public: public_b64(&current),
+    prev_public: prev.as_ref().map(|(k, _)| public_b64(k)),
+    prev_expires_at: prev.map(|(_, exp)| exp),
+    rotated_at,
+  };
+  *KEYS.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
+  Ok(())
+}
+pub(crate) struct GateKeySlot {
+  pub public: String,
+  pub prev_public: Option<String>,
+  pub prev_expires_at: Option<i64>,
+  pub rotated_at: Option<i64>,
+}
+pub(crate) fn cached_key_slot(now: i64) -> Option<GateKeySlot> {
+  let guard = KEYS.read().unwrap_or_else(|e| e.into_inner());
+  let cache = guard.as_ref()?;
+  let active_prev = cache
+    .prev_expires_at
+    .filter(|exp| *exp > now)
+    .and_then(|exp| Some((cache.prev_public.clone()?, exp)));
+  Some(GateKeySlot {
+    public: cache.public.clone(),
+    prev_public: active_prev.as_ref().map(|(p, _)| p.clone()),
+    prev_expires_at: active_prev.map(|(_, exp)| exp),
+    rotated_at: cache.rotated_at,
+  })
+}
 pub(crate) async fn probe_cookie(
   db: &Db,
   host: &str,
@@ -171,19 +252,18 @@ pub async fn init(
   s: &AppState,
   loopback_only: bool,
 ) -> Result<(), ApiError> {
-  let public = public_b64(&key(&s.db).await?);
-  RENDER
-    .set((public, s.listen_port, s.public_url.clone(), loopback_only))
+  let now = now_ms();
+  s.db.call(move |c| sync_key_cache_from_conn(c, now)).await?;
+  BOOT
+    .set((s.listen_port, s.public_url.clone(), loopback_only))
     .map_err(|_| ApiError::internal("门禁重复初始化"))
 }
 pub(crate) fn core_listener() -> Option<(u16, bool)> {
-  RENDER
-    .get()
-    .map(|(_, port, _, loopback)| (*port, *loopback))
+  BOOT.get().map(|(port, _, loopback)| (*port, *loopback))
 }
 
 pub(crate) fn public_url() -> Option<&'static str> {
-  RENDER.get()?.2.as_deref()
+  BOOT.get()?.1.as_deref()
 }
 
 pub fn render_context(
@@ -193,7 +273,14 @@ pub fn render_context(
   if !world.routes.values().any(|r| r.spec.uses_gate()) {
     return (None, None);
   }
-  let Some((public, port, fallback, _)) = RENDER.get() else {
+  let Some((port, fallback, _)) = BOOT.get() else {
+    return (None, None);
+  };
+  let public = {
+    let guard = KEYS.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|k| k.public.clone())
+  };
+  let Some(public) = public else {
     return (None, None);
   };
   let login = crate::join::default_url_with(
@@ -202,7 +289,22 @@ pub fn render_context(
     *port,
     fallback.as_deref(),
   );
-  (Some(public.clone()), login)
+  (Some(public), login)
+}
+pub(crate) fn render_prev_public(
+  world: &crate::world::World,
+) -> Option<String> {
+  if !world.routes.values().any(|r| r.spec.uses_gate()) {
+    return None;
+  }
+  let now = now_ms();
+  let guard = KEYS.read().unwrap_or_else(|e| e.into_inner());
+  let cache = guard.as_ref()?;
+  if cache.prev_expires_at.is_some_and(|exp| exp > now) {
+    cache.prev_public.clone()
+  } else {
+    None
+  }
 }
 pub fn is_core_host(
   world: &crate::world::World,
@@ -212,14 +314,14 @@ pub fn is_core_host(
   let port = net
     .core_listener
     .map(|(port, _)| port)
-    .or_else(|| RENDER.get().map(|(_, port, _, _)| *port));
+    .or_else(|| BOOT.get().map(|(port, _, _)| *port));
   port.is_some_and(|port| {
     world.routes.get(host).is_some_and(|route| {
       crate::join::is_core_route(world, net, &route.spec, port)
     })
   })
 }
-fn public_b64(key: &SigningKey) -> String {
+pub(crate) fn public_b64(key: &SigningKey) -> String {
   STANDARD.encode(key.verifying_key().to_bytes())
 }
 pub(crate) async fn session(
@@ -802,9 +904,9 @@ pub async fn site_login(
       q.rd.as_deref().or(login.entry.as_deref()).unwrap_or("/"),
     )
   };
-  let signing = key(&s.db).await?;
+  let signing_keys = verify_keys(&s.db).await?;
   let authenticated =
-    revocations::access_user(&s.db, &signing, &headers, &host)
+    revocations::access_user(&s.db, &signing_keys, &headers, &host)
       .await?
       .is_some_and(|user| !user.starts_with('_'))
       || rt_user(&s.db, &headers, &host).await?.is_some();
