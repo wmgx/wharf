@@ -125,6 +125,7 @@ mod project_files;
 mod prune;
 mod quality;
 mod rdap;
+mod recipes;
 mod redact;
 mod refs;
 mod registry_creds;

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
 use wharf_api_types::{
-  ApiError, backup, knowledge, plan, spec, view,
+  ApiError, backup, knowledge, plan, recipe, spec, view,
 };
 
 use crate::{client::CliResult, commands::out, print};
@@ -30,6 +30,9 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("kb_decision", schema_for!(knowledge::DecisionView)),
     ("kb_handoff", schema_for!(knowledge::HandoffView)),
     ("kb_error_hint", schema_for!(knowledge::ErrorHintView)),
+    ("recipe", schema_for!(recipe::RecipeView)),
+    ("recipe_summary", schema_for!(recipe::RecipeSummary)),
+    ("recipe_export", schema_for!(recipe::RecipeExportView)),
     ("file_entry", schema_for!(wharf_api_types::agent::FileEntry)),
     (
       "file_tail",
@@ -388,6 +391,7 @@ fn command_output_schema(
         | "wharf kb handoff list"
         | "wharf kb hint list"
         | "wharf server recommend"
+        | "wharf recipe list"
     )
   ) {
     return schema;

@@ -256,21 +256,23 @@ pub async fn search(
     );
   }
   let snap = snapshot::load_inner(&s.db).await?;
-  let (tasks, global_note, kb_rows) = s
+  let (tasks, global_note, kb_rows, recipes) = s
     .db
     .call(|c| {
       Ok((
         crate::tasks::load_rows(c)?,
         crate::notes::load_global_note(c)?.0,
         crate::knowledge::load_search_rows(c)?,
+        crate::recipes::load_search_rows(c)?,
       ))
     })
     .await?;
-  Ok(Json(search_snapshot_with_kb(
+  Ok(Json(search_snapshot_with_all(
     &snap,
     &tasks,
     global_note.as_deref(),
     &kb_rows,
+    &recipes,
     auth.services.as_ref(),
     &q,
   )))
@@ -837,11 +839,32 @@ fn search_snapshot_with_global(
   search_snapshot_with_kb(snap, tasks, global_note, &[], scope, q)
 }
 
+#[cfg(test)]
 fn search_snapshot_with_kb(
   snap: &Snapshot,
   tasks: &Tasks,
   global_note: Option<&str>,
   kb_rows: &[crate::knowledge::KbSearchRow],
+  scope: Option<&BTreeSet<String>>,
+  q: &SearchQuery,
+) -> SearchResponse {
+  search_snapshot_with_all(
+    snap,
+    tasks,
+    global_note,
+    kb_rows,
+    &[],
+    scope,
+    q,
+  )
+}
+
+fn search_snapshot_with_all(
+  snap: &Snapshot,
+  tasks: &Tasks,
+  global_note: Option<&str>,
+  kb_rows: &[crate::knowledge::KbSearchRow],
+  recipes: &[crate::recipes::RecipeSearchRow],
   scope: Option<&BTreeSet<String>>,
   q: &SearchQuery,
 ) -> SearchResponse {
@@ -998,6 +1021,29 @@ fn search_snapshot_with_kb(
     }
     if let Some(note) = global_note {
       add("note", "global", "note", note);
+    }
+    for recipe in recipes {
+      add("recipe", &recipe.name, "name", &recipe.name);
+      if !recipe.title.is_empty() {
+        add("recipe", &recipe.name, "title", &recipe.title);
+      }
+      if !recipe.description.is_empty() {
+        add(
+          "recipe",
+          &recipe.name,
+          "description",
+          &recipe.description,
+        );
+      }
+      for tag in &recipe.tags {
+        add("recipe", &recipe.name, "tags", tag);
+      }
+      if let Some(image) = &recipe.image {
+        add("recipe", &recipe.name, "image", image);
+      }
+      if !recipe.note.is_empty() {
+        add("recipe", &recipe.name, "note", &recipe.note);
+      }
     }
   }
   for row in kb_rows {

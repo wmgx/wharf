@@ -308,6 +308,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .put(crate::error_hints::update)
         .delete(crate::error_hints::delete),
     )
+    .route(
+      "/api/recipes",
+      get(crate::recipes::list).post(crate::recipes::create),
+    )
+    .route(
+      "/api/recipes/from-service",
+      post(crate::recipes::from_service),
+    )
+    .route(
+      "/api/recipes/{name}",
+      get(crate::recipes::show)
+        .put(crate::recipes::update)
+        .delete(crate::recipes::delete),
+    )
+    .route("/api/recipes/{name}/deploy", post(crate::recipes::deploy))
     .route("/api/home/favicon", get(crate::favicon::get))
     .route("/api/version", get(crate::agent_upgrade::version))
     .route("/api/version/check", post(crate::agent_upgrade::check))
