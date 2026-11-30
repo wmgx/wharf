@@ -270,20 +270,59 @@ async fn pipe_direct(
     .map_err(|e| e.to_string())
 }
 
+type RelaySocket = tokio_tungstenite::WebSocketStream<
+  tokio_tungstenite::MaybeTlsStream<TcpStream>,
+>;
+
 async fn pipe_relay(
   sock: TcpStream,
   req: tokio_tungstenite::tungstenite::handshake::client::Request,
 ) -> Result<(), String> {
-  let (mut ws, _) = tokio::time::timeout(
+  pipe_socket(sock, open_relay(req).await?).await
+}
+
+async fn open_relay(
+  req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<RelaySocket, String> {
+  let (ws, _) = tokio::time::timeout(
     Duration::from_secs(15),
     tokio_tungstenite::connect_async(req),
   )
   .await
   .map_err(|_| "连接控制面超时".to_string())?
   .map_err(ws_err)?;
+  Ok(ws)
+}
+
+pub(crate) async fn open_host_relay(
+  client: &Client,
+  server: &str,
+  target: &str,
+) -> Result<RelaySocket, String> {
+  let req = client
+    .ws_request(&format!(
+      "/api/servers/{}/connect?target={}",
+      seg(server),
+      seg(target)
+    ))
+    .map_err(|e| format!("{e:?}"))?;
+  let mut ws = open_relay(req).await?;
+  match tokio::time::timeout(Duration::from_secs(25), ws.next()).await
+  {
+    Ok(Some(Ok(Message::Text(text)))) if text == "ready" => Ok(ws),
+    Ok(Some(Ok(Message::Text(text)))) => Err(text.to_string()),
+    _ => Err("目标转发未就绪".into()),
+  }
+}
+
+pub(crate) async fn pipe_socket(
+  sock: TcpStream,
+  mut ws: RelaySocket,
+) -> Result<(), String> {
   let (mut rd, mut wr) = sock.into_split();
   let (wr_tx, mut wr_rx) = mpsc::channel::<Vec<u8>>(32);
-  let writer = tokio::spawn(async move {
+  let mut writer = tokio::task::JoinSet::new();
+  writer.spawn(async move {
     while let Some(chunk) = wr_rx.recv().await {
       wr.write_all(&chunk).await.map_err(|e| e.to_string())?;
     }
@@ -408,17 +447,16 @@ async fn pipe_relay(
   drop(ws);
   drop(wr_tx);
   if result.is_err() {
-    writer.abort();
+    writer.abort_all();
     return result;
   }
-  let abort = writer.abort_handle();
-  match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, writer).await {
-    Ok(Ok(res)) => res,
-    Ok(Err(e)) => Err(e.to_string()),
-    Err(_) => {
-      abort.abort();
-      Err("写入本地连接超时".to_string())
-    }
+  match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, writer.join_next())
+    .await
+  {
+    Ok(Some(Ok(res))) => res,
+    Ok(Some(Err(e))) => Err(e.to_string()),
+    Ok(None) => Ok(()),
+    Err(_) => Err("写入本地连接超时".to_string()),
   }
 }
 

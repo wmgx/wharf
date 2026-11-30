@@ -29,7 +29,18 @@ pub fn local_url() -> String {
 
 /// 这台经哪台出口出去（空字符串当没设）。
 pub fn via(s: &ServerSettings) -> Option<&str> {
-  s.via.as_deref().map(str::trim).filter(|v| !v.is_empty())
+  via_candidates(s).next()
+}
+
+pub(crate) fn via_candidates(
+  s: &ServerSettings,
+) -> impl Iterator<Item = &str> {
+  s.via
+    .as_deref()
+    .into_iter()
+    .flat_map(|v| v.split(','))
+    .map(str::trim)
+    .filter(|v| !v.is_empty())
 }
 
 /// 经 `exit` 出去要用的东西：出口的 `内网地址:端口`、口令、规则。
@@ -57,7 +68,9 @@ pub fn route(
         ))
     })?;
   Ok(EgressRoute {
-    exit: format!("{ip}:{SERVE_PORT}"),
+    alternates: vec![],
+    strict: false,
+    exit: crate::render::host_port(&ip, SERVE_PORT),
     token,
     all: spec.all,
     domains: spec.domains(),
@@ -94,9 +107,10 @@ pub fn validate(
     spec.validate().map_err(ApiError::invalid)?;
   }
   if s.egress.is_none()
-    && let Some((user, _)) = servers
-      .iter()
-      .find(|(n, r)| *n != name && via(&r.settings) == Some(name))
+    && let Some((user, _)) = servers.iter().find(|(n, r)| {
+      *n != name
+        && via_candidates(&r.settings).any(|exit| exit == name)
+    })
   {
     return Err(
       ApiError::invalid(format!(
@@ -107,7 +121,24 @@ pub fn validate(
       )),
     );
   }
-  if let Some(v) = via(s) {
+  if s.egress_strict && via(s).is_none() {
+    return Err(ApiError::invalid("严格出口模式需要设置 --via"));
+  }
+  let mut exits = std::collections::BTreeSet::new();
+  for v in via_candidates(s) {
+    if !exits.insert(v) || exits.len() > 8 {
+      return Err(ApiError::invalid(
+        "出口列表最多允许 8 个不同的地址",
+      ));
+    }
+    if v.contains("://") {
+      if wharf_api_types::egress::upstream_url(v).is_none() {
+        return Err(ApiError::invalid(
+          "外部出口须为不含凭据的 HTTP 或 SOCKS5 地址",
+        ));
+      }
+      continue;
+    }
     if v == name {
       return Err(ApiError::invalid("不能借自己访问外网"));
     }
@@ -145,27 +176,64 @@ pub fn config_for(
     }),
     None => None,
   };
-  let route = match via(&row.settings) {
-    Some(exit) => Some(route(exit, snap)?),
-    None => None,
+  let mut routes = via_candidates(&row.settings).map(|exit| {
+    if wharf_api_types::egress::upstream_url(exit).is_some() {
+      let rules = row.settings.egress.as_ref();
+      return Ok(EgressRoute {
+        exit: exit.into(),
+        token: String::new(),
+        all: rules.is_none_or(|rules| rules.all),
+        domains: rules.map_or_else(Vec::new, EgressSpec::domains),
+        alternates: vec![],
+        strict: false,
+      });
+    }
+    route(exit, snap)
+  });
+  let route = if let Some(mut first) = routes.next().transpose()? {
+    first.alternates = routes.collect::<Result<Vec<_>, _>>()?;
+    first.strict = row.settings.egress_strict;
+    Some(first)
+  } else {
+    None
   };
   Ok(EgressConfig { serve, route })
 }
 
 /// 计划用：这台出口相关的有效设置（自己的规则、经哪台、那台的规则）。
+#[derive(PartialEq, serde::Serialize)]
+pub(crate) struct Effective {
+  pub egress: Option<EgressSpec>,
+  pub via: Vec<String>,
+  pub via_rules: Vec<Option<EgressSpec>>,
+  pub strict: bool,
+}
+
 pub fn effective(
   server: &str,
   world: &crate::world::World,
-) -> Option<(Option<EgressSpec>, Option<String>, Option<EgressSpec>)>
-{
-  let s = &world.servers.get(server)?.settings;
-  let v = via(s).map(str::to_string);
-  let exit_spec = v
-    .as_ref()
-    .and_then(|x| world.servers.get(x))
-    .and_then(|r| r.settings.egress.clone());
-  let e = (s.egress.clone(), v, exit_spec);
-  (e != (None, None, None)).then_some(e)
+) -> Option<Effective> {
+  let settings = &world.servers.get(server)?.settings;
+  let via: Vec<_> =
+    via_candidates(settings).map(str::to_owned).collect();
+  if settings.egress.is_none() && via.is_empty() {
+    return None;
+  }
+  let via_rules = via
+    .iter()
+    .map(|exit| {
+      world
+        .servers
+        .get(exit)
+        .and_then(|row| row.settings.egress.clone())
+    })
+    .collect();
+  Some(Effective {
+    egress: settings.egress.clone(),
+    via,
+    via_rules,
+    strict: settings.egress_strict,
+  })
 }
 
 /// 没有就生成口令，返回它。
@@ -193,10 +261,8 @@ pub(crate) fn api_route(
 ) -> Option<(&str, wharf_providers::http::Route)> {
   let exit = snap.api_via.as_deref()?.trim();
   let route = route(exit, snap).ok()?;
-  let (ip, _) = route.exit.rsplit_once(':')?;
-  let address = crate::render::host_port(ip, SERVE_PORT);
   let route = wharf_providers::http::Route::with_proxy_url(
-    &format!("http://{address}"),
+    &format!("http://{}", route.exit),
     Some(("wharf", &route.token)),
     route.all,
     route.domains,

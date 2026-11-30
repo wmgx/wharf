@@ -37,12 +37,21 @@ pub async fn run(
   if job.port == 0 {
     return Err(ApiError::invalid("转发端口不能为 0"));
   }
-  let addr = target(docker, job, ctx).await?;
+  let addr = if let Some(host) = job.target.as_deref() {
+    resolve_host_target(host, job.port, ctx).await?
+  } else {
+    vec![
+      target(docker, job, ctx)
+        .await?
+        .parse()
+        .map_err(|_| ApiError::internal("转发地址无效"))?,
+    ]
+  };
   let stream = tokio::select! {
-    r = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)) => match r {
+    r = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr.as_slice())) => match r {
       Ok(Ok(s)) => s,
-      Ok(Err(e)) => return Err(ApiError::new(ErrorCode::AgentFailed, format!("连不上 {addr}：{e}"))),
-      Err(_) => return Err(ApiError::new(ErrorCode::Timeout, format!("连接 {addr} 超时"))),
+      Ok(Err(e)) => return Err(ApiError::new(ErrorCode::AgentFailed, format!("连不上转发目标：{e}"))),
+      Err(_) => return Err(ApiError::new(ErrorCode::Timeout, "连接转发目标超时")),
     },
     _ = ctx.cancel.cancelled() => return Err(cancelled()),
   };
@@ -120,6 +129,40 @@ async fn send(
         ApiError::new(ErrorCode::Timeout, "转发写入控制面超时")
       }
     })
+}
+
+async fn resolve_host_target(
+  host: &str,
+  port: u16,
+  ctx: &Ctx,
+) -> Result<Vec<std::net::SocketAddr>, ApiError> {
+  use wharf_api_types::net_probe::{blocked_host_target, dns_target};
+  if host.len() > 253
+    || !dns_target(host)
+    || matches!(
+      host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+      "metadata"
+        | "metadata.google.internal"
+        | "metadata.azure.internal"
+    )
+  {
+    return Err(ApiError::invalid("目标地址无效或被禁止"));
+  }
+  let addrs = tokio::select! {
+    result = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port))) => {
+      result.ok().and_then(Result::ok).ok_or_else(|| ApiError::new(ErrorCode::AgentFailed, "解析转发目标失败"))?.collect::<Vec<_>>()
+    }
+    _ = ctx.cancel.cancelled() => return Err(cancelled()),
+  };
+  if addrs.is_empty()
+    || addrs.iter().any(|a| blocked_host_target(a.ip()))
+  {
+    return Err(ApiError::new(
+      ErrorCode::Forbidden,
+      "转发目标包含云元数据或链路本地地址",
+    ));
+  }
+  Ok(addrs)
 }
 
 async fn target(
@@ -231,6 +274,28 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn host_forward_blocks_metadata_even_when_mapped_to_ipv6() {
+    let ctx = Ctx::detached();
+    for host in [
+      "169.254.169.254",
+      "100.100.100.200",
+      "::ffff:169.254.169.254",
+      "fd00:ec2::254",
+    ] {
+      assert_eq!(
+        resolve_host_target(host, 80, &ctx).await.unwrap_err().code,
+        ErrorCode::Forbidden
+      );
+    }
+    let expected =
+      "127.0.0.1:5432".parse::<std::net::SocketAddr>().unwrap();
+    assert_eq!(
+      resolve_host_target("127.0.0.1", 5432, &ctx).await.unwrap(),
+      [expected]
+    );
+  }
+
+  #[tokio::test]
   async fn cancelled_forward_exits_while_outbound_full() {
     let (_out, _ctrl, _logs, mux) = crate::outbound::Outbound::new();
     let out = mux.register(1, 1);
@@ -258,6 +323,7 @@ mod tests {
     let err = run(
       &docker,
       &ForwardJob {
+        target: None,
         project: None,
         service: None,
         port: 0,
@@ -292,6 +358,7 @@ mod tests {
         run(
           &docker,
           &ForwardJob {
+            target: None,
             project: None,
             service: None,
             port,

@@ -52,6 +52,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod proxy;
 mod public_service;
 mod recipe;
 mod registry;
@@ -456,7 +457,17 @@ pub enum Command {
   /// 按服务名在本机开一个端口连到服务（数据库客户端等用）。
   /// 能直连组网或局域网地址就直连，否则经控制面中转。
   Connect {
-    service: String,
+    #[arg(
+      required_unless_present = "target",
+      conflicts_with = "target"
+    )]
+    service: Option<String>,
+    /// 经指定机器连接宿主机或内网 TCP 地址。
+    #[arg(long, requires = "target")]
+    server: Option<String>,
+    /// TCP 地址（IP:端口、[IPv6]:端口或主机名:端口）。
+    #[arg(long, requires = "server", conflicts_with_all = ["port", "component"])]
+    target: Option<String>,
     /// 端口名、容器端口或宿主机端口；服务只有一个端口时可以不填。
     #[arg(long)]
     port: Option<String>,
@@ -472,6 +483,15 @@ pub enum Command {
     /// 不探测直连，直接经控制面中转。
     #[arg(long)]
     relay: bool,
+  },
+  /// 经指定机器在本机启动临时 SOCKS5/HTTP 代理。
+  Proxy {
+    #[arg(long)]
+    via: String,
+    #[arg(long)]
+    local: Option<u16>,
+    #[arg(long, default_value = "2h", value_parser = connect::parse_ttl)]
+    ttl: std::time::Duration,
   },
   /// 临时分享：无参数列出全部临时分享；传服务名与 `--ttl` 创建随机子域名分享，支持 `list` / `renew` / `prune`。
   /// 例：`wharf share blog --ttl 2h --pin auto --apply`、`wharf share renew <host> --ttl 4h --apply`、`wharf share prune --apply`。
@@ -1240,6 +1260,21 @@ pub enum ServerCmd {
     /// 传空字符串清除。
     #[arg(long)]
     via: Option<String>,
+    /// 匹配出口规则的请求在所有出口失败时返回错误。
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    strict: Option<bool>,
+    /// 增加或替换命名分组，如 internal=example.com,*.example.com。
+    #[arg(long)]
+    egress_group: Vec<String>,
+    /// 删除命名分组。
+    #[arg(long)]
+    rm_egress_group: Vec<String>,
+    /// 自建 Tailscale 容器发布的子网 CIDR，可重复。
+    #[arg(long, conflicts_with = "clear_tailscale_routes")]
+    tailscale_route: Vec<String>,
+    /// 清除自建 Tailscale 容器发布的子网。
+    #[arg(long)]
+    clear_tailscale_routes: bool,
     /// 代替 `https://github.com/` 拉代码的地址，例如 `https://gh.example.com/[[MIRROR_TOKEN]]`；
     /// 可以引用密钥；传空字符串清除。
     #[arg(long)]
@@ -3317,6 +3352,8 @@ pub enum NotifyKeyCmd {
 
 #[derive(Subcommand)]
 pub enum EgressCmd {
+  /// 从目标机器经过分流出口检查一个 HTTP(S) URL。
+  Check { server: String, url: String },
   /// 设置控制面调厂商 API 经哪台出口（按那台的规则分流）；空字符串直连。
   Api {
     server: Option<String>,

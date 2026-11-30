@@ -65,6 +65,9 @@ pub struct ServerSettings {
   /// dockerd 拉镜像、构建、拉代码都经它，按出口的规则分流，出口连不上时直连。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub via: Option<String>,
+  /// 出口不可用时拒绝匹配分流规则的请求。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub egress_strict: bool,
   /// 拉镜像时 dockerd 用的 HTTP 代理，例如 `http://<海外机器内网地址>:<端口>`。设了 `via` 时不用它。
   /// 写进宿主机的 /etc/docker/daemon.json；镜像源和内网地址直连，其余仓库（ghcr 等）走代理。
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,9 @@ pub struct ServerSettings {
   /// 由 Wharf 装 Tailscale 容器并加入；`public` 不用内网地址，网关到这台一律走反向隧道。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub network_mode: Option<NetworkMode>,
+  /// 由 Wharf 管理的 Tailscale 容器发布的子网 CIDR。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tailscale_routes: Option<Vec<String>>,
   /// 允许从页面打开宿主机 root 终端。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub host_terminal: bool,

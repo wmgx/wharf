@@ -384,6 +384,8 @@ async fn handshake(
     exec_guard_v1: true,
     gateway_certs: true,
     alpine_secdb_v1: true,
+    forward_target_v1: true,
+    egress_v2: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

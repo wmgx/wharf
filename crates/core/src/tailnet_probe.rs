@@ -259,6 +259,55 @@ async fn status(s: &AppState, server: &str) -> Option<Status> {
   }
 }
 
+pub(crate) async fn punch(
+  s: &AppState,
+  from: &str,
+  ip: std::net::IpAddr,
+) -> Result<bool, wharf_api_types::ApiError> {
+  use wharf_api_types::ApiError;
+
+  if !s.hub.supports_host_shell(from) {
+    return Err(ApiError::invalid(
+      "源机 agent 不支持 Tailscale 探测",
+    ));
+  }
+  let command = format!(
+    "if command -v tailscale >/dev/null 2>&1; then timeout 7 tailscale ping --c 3 --timeout 2s {ip}; else docker exec wharf-tailscale-tailscale-1 timeout 7 tailscale ping --c 3 --timeout 2s {ip}; fi"
+  );
+  let result: HostExecOutcome = s
+    .hub
+    .call(
+      from,
+      AgentOp::HostExec(HostExecJob {
+        workload_no_proxy: None,
+        stream: false,
+        command,
+        timeout_secs: 9,
+        cwd: "/".into(),
+      }),
+      Duration::from_secs(15),
+      None,
+      &CancellationToken::new(),
+    )
+    .await?;
+  match result {
+    HostExecOutcome::Finished(r) if r.exit_code == 0 => {
+      let Some(status) = status(s, from).await else {
+        return Ok(false);
+      };
+      Ok(status.peer.values().any(|peer| {
+        peer.ips.as_ref().is_some_and(|ips| {
+          ips.iter().any(|value| {
+            value.parse::<std::net::IpAddr>().ok() == Some(ip)
+          })
+        }) && connection(peer, Utc::now()) == Connection::Direct
+      }))
+    }
+    HostExecOutcome::Finished(_) => Ok(false),
+    HostExecOutcome::Failed(failure) => Err(failure.error),
+  }
+}
+
 pub async fn refresh(
   s: &AppState,
 ) -> Result<(), wharf_api_types::ApiError> {
@@ -310,7 +359,27 @@ pub async fn refresh(
           })
           .map_or(Connection::Idle, |peer| connection(peer, now))
       };
-      let (value, detail) = match (get(from, to), get(to, from)) {
+      let conn = (get(from, to), get(to, from));
+      let retry = match conn {
+        (Connection::Direct, _) | (_, Connection::Direct) => None,
+        (Connection::Derp(_), _) => Some((from, to)),
+        (_, Connection::Derp(_)) => Some((to, from)),
+        _ => None,
+      };
+      let recovered = if let Some((source, target)) = retry
+        && let Ok(ip) = addresses[*target].parse()
+      {
+        punch(s, source, ip).await.unwrap_or(false)
+      } else {
+        false
+      };
+      let (value, detail) = match conn {
+        (Connection::Direct, _) | (_, Connection::Direct) => {
+          (0.0, format!("{from} 和 {to} 已恢复直连"))
+        }
+        _ if recovered => {
+          (0.0, format!("{from} 和 {to} 打洞后已恢复直连"))
+        }
         (Connection::Derp(relay), _)
         | (_, Connection::Derp(relay)) => {
           current.push(TailnetRelay {
@@ -324,9 +393,6 @@ pub async fn refresh(
               "{from} 和 {to} 经 {relay} 中继。直连失败通常是 UDP 被拦，检查两边防火墙和 NAT"
             ),
           )
-        }
-        (Connection::Direct, _) | (_, Connection::Direct) => {
-          (0.0, format!("{from} 和 {to} 已恢复直连"))
         }
         _ => (0.5, String::new()),
       };

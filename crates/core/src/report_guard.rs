@@ -455,7 +455,8 @@ pub async fn record_report(
   server: &str,
   public_key: &str,
   report: AgentReport,
-) -> Result<AgentReport, wharf_api_types::ApiError> {
+) -> Result<(AgentReport, Option<IpAddr>), wharf_api_types::ApiError>
+{
   let server = server.to_string();
   let public_key = public_key.to_string();
   db.call(move |c| {
@@ -507,7 +508,7 @@ pub async fn record_report(
     let encoded = serde_json::to_string(&stored).map_err(crate::db::json_err)?;
     c.execute("UPDATE agents SET last_seen = ?1, report = ?2 WHERE server = ?3",
       rusqlite::params![crate::db::now_ms(), encoded, server]).map_err(crate::db::sql_err)?;
-    Ok(report)
+    Ok((report, previous.and_then(|r| ip(r.public_ip.as_deref()?))))
   })
   .await
 }

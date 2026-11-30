@@ -1694,6 +1694,9 @@ impl World {
     crate::oidc::validate_names(self)?;
     crate::secret_policy::validate_world(self)?;
     for (name, server) in &self.servers {
+      if let Some(routes) = &server.settings.tailscale_routes {
+        crate::tailscale::validate_routes(routes)?;
+      }
       crate::link::validate_private_addr(
         name,
         server.settings.private_addr.as_ref(),

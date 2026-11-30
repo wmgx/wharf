@@ -196,7 +196,9 @@ pub(crate) fn collect_plan_missing(
   let account_exists =
     |name: &str| snap.app_account_names.contains(name);
   for (name, row) in &desired.servers {
-    if let Some(via) = &row.settings.via {
+    for via in crate::egress::via_candidates(&row.settings)
+      .filter(|exit| !exit.contains("://"))
+    {
       add(
         "server",
         via,

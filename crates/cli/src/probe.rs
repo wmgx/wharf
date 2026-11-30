@@ -58,6 +58,28 @@ pub async fn server(
   .await
 }
 
+pub(crate) async fn egress_check(
+  c: &Client,
+  server: String,
+  target: String,
+  json: bool,
+) -> CliResult<()> {
+  self::server(
+    c,
+    ServerProbeArgs {
+      server,
+      egress: true,
+      probe: ProbeArgs {
+        target,
+        kind: Some("http".into()),
+        timeout: None,
+      },
+    },
+    json,
+  )
+  .await
+}
+
 pub async fn service(
   c: &Client,
   args: ServiceProbeArgs,

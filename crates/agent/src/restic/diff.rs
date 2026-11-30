@@ -80,7 +80,7 @@ fn live_index(
           } else {
             0
           },
-          mode: st.st_mode & 0o777,
+          mode: (u64::from(st.st_mode) & 0o777) as u32,
           modified: DateTime::from_timestamp(st.st_mtime, 0),
           link_target: None,
         },

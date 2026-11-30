@@ -1441,6 +1441,10 @@ export interface EgressSpec {
    */
   domains?: string[];
   /**
+   * 自定义命名分组及其匹配的域名。
+   */
+  groups?: Record<string, string[]>;
+  /**
    * 预置分组，见 [PRESETS]。
    */
   presets?: string[];
@@ -3630,6 +3634,10 @@ export interface ServerSettings {
    */
   egress?: EgressSpec | null;
   /**
+   * 出口不可用时拒绝匹配分流规则的请求。
+   */
+  egress_strict?: boolean;
+  /**
    * 拉代码、查 commit 时用的 HTTP 代理，例如 `http://<海外机器内网地址>:<端口>`。
    * 设了 `via` 时不用它。
    */
@@ -3693,6 +3701,10 @@ export interface ServerSettings {
    * 服务器续费日（`YYYY-MM-DD`，北京时间）。只用来提醒，不影响任何部署。
    */
   renew_at?: string | null;
+  /**
+   * 由 Wharf 管理的 Tailscale 容器发布的子网 CIDR。
+   */
+  tailscale_routes?: string[] | null;
   task_limits?: Limits | null;
   /**
    * 每月流量额度（GB），用于显示本期用了多少，用到 80% 时提醒（阈值在告警规则里改）。

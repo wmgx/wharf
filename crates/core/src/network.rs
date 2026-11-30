@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::{
+  Json,
+  extract::{Query, State},
+};
 use chrono::TimeZone;
 use wharf_api_types::{
   spec::NetworkMode,
@@ -28,12 +31,42 @@ pub async fn show(
   Ok(Json(view(&s, &snap).await?))
 }
 
+#[derive(serde::Deserialize)]
+pub struct PunchQuery {
+  from: Option<String>,
+  to: Option<String>,
+}
+
 /// `POST /api/network/probe`：每台在线机器探测其余每台机器的内网地址。会让 agent 去连别的机器，需要 plan 权限。
 pub async fn probe(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Query(q): Query<PunchQuery>,
 ) -> ApiResult<NetworkView> {
+  use wharf_api_types::ApiError;
   auth.require(Perm::Plan)?;
+  if q.from.is_some() || q.to.is_some() {
+    let (Some(from), Some(to)) = (q.from.as_deref(), q.to.as_deref())
+    else {
+      return Err(
+        ApiError::invalid("打洞必须同时指定源机和目标机").into(),
+      );
+    };
+    let snap = snapshot::load(&s.db).await?;
+    let addresses = crate::tailnet_probe::addresses(&snap);
+    let target = addresses
+      .get(to)
+      .and_then(|ip| ip.parse().ok())
+      .filter(|_| from != to && addresses.contains_key(from))
+      .ok_or_else(|| {
+        ApiError::invalid("打洞需要两台不同的 Tailscale 机器")
+      })?;
+    if !crate::tailnet_probe::punch(&s, from, target).await? {
+      return Err(
+        ApiError::invalid("Tailscale 打洞后尚未恢复直连").into(),
+      );
+    }
+  }
   let snap = probe_all(&s).await?;
   Ok(Json(view(&s, &snap).await?))
 }
@@ -123,10 +156,10 @@ async fn view(
 }
 
 #[tokio::test]
-async fn network_probe_refreshes_relays() {
+async fn network_probe_punches_derp_before_reporting_relay() {
   use serde_json::json;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use wharf_api_types::{ApiError, agent::AgentOp};
+  use wharf_api_types::agent::AgentOp;
 
   let state = crate::rules::tests::test_state();
   state.db.call(|c| {
@@ -140,12 +173,31 @@ async fn network_probe_refreshes_relays() {
     Ok(())
   }).await.unwrap();
   let requests = Arc::new(AtomicUsize::new(0));
+  let punches = Arc::new(AtomicUsize::new(0));
   for name in ["s1", "s2"] {
     let requests = requests.clone();
+    let punches = punches.clone();
     state.hub.mock_agent(name, false, move |op| match op {
-      AgentOp::HostExec(_) => {
+      AgentOp::HostExec(job) => {
         requests.fetch_add(1, Ordering::Relaxed);
-        Err(ApiError::invalid("测试状态"))
+        let stdout = if job.command.contains("tailscale ping") {
+          punches.fetch_add(1, Ordering::Relaxed);
+          String::new()
+        } else if name == "s1" {
+          let addr = if punches.load(Ordering::Relaxed) == 0 {
+            ""
+          } else {
+            "203.0.113.5:41641"
+          };
+          json!({"Peer": {"test": {
+            "TailscaleIPs": ["100.64.0.3"], "CurAddr": addr,
+            "Active": true, "LastWrite": chrono::Utc::now(), "Relay": "test"
+          }}}).to_string()
+        } else {
+          "{}".into()
+        };
+        Ok(json!({"status": "finished", "exit_code": 0, "stdout": stdout,
+          "stderr": "", "truncated": false, "duration_ms": 0, "output_bytes": 0}))
       }
       AgentOp::Probe { targets } => {
         Ok(json!(vec![true; targets.len()]))
@@ -154,6 +206,8 @@ async fn network_probe_refreshes_relays() {
     });
     state.hub.enable_mock_host_shell(name);
   }
-  probe_all(&state).await.unwrap();
-  assert_eq!(requests.load(Ordering::Relaxed), 2);
+  let snap = probe_all(&state).await.unwrap();
+  assert_eq!(requests.load(Ordering::Relaxed), 4);
+  assert_eq!(punches.load(Ordering::Relaxed), 1);
+  assert!(crate::tailnet_probe::relays(&snap).is_empty());
 }

@@ -265,6 +265,10 @@ pub enum AgentMsg {
     /// 能从本机按分流配置读取 Alpine SecDB。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     alpine_secdb_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forward_target_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    egress_v2: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -1201,6 +1205,9 @@ pub struct TerminalJob {
 /// 否则连该 compose 项目里在运行的容器的 `容器地址:port`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForwardJob {
+  /// 仅用于经权限校验的宿主机转发。域名由 agent 解析并检查每个结果。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub project: Option<String>,
   /// compose 里的服务名，不填时用第一个在运行的容器。

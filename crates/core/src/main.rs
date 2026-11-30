@@ -131,6 +131,7 @@ mod probe;
 mod project_files;
 mod prometheus;
 mod prune;
+mod public_ip_follow;
 mod public_services;
 mod quality;
 mod rdap;

@@ -799,7 +799,9 @@ fn collect_refs(
       }
     }
     for (server, row) in &world.servers {
-      if kind == "server" && row.settings.via.as_deref() == Some(name)
+      if kind == "server"
+        && crate::egress::via_candidates(&row.settings)
+          .any(|exit| exit == name)
       {
         add("server", server, "via", "via");
       }

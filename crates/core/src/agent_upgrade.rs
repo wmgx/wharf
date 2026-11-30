@@ -947,14 +947,9 @@ pub(crate) fn core_check_proxies(
         route.all,
         &route.domains,
       )
-      && let Some((ip, _)) = route.exit.rsplit_once(':')
     {
-      let address = crate::render::host_port(
-        ip,
-        wharf_api_types::egress::SERVE_PORT,
-      );
       push(wharf_providers::http::ProxyEndpoint {
-        url: format!("http://{address}"),
+        url: format!("http://{}", route.exit),
         basic_auth: Some(("wharf".into(), route.token)),
       });
     }

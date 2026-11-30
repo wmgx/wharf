@@ -66,6 +66,9 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
       ("公共服务", true, true)
     }
     crate::egress::TOKEN_SECRET => ("外网代理", true, true),
+    n if n.starts_with(crate::tailscale::HEADSCALE_PREFIX) => {
+      ("Headscale 组网", false, true)
+    }
     crate::tailscale::OAUTH_SECRET => ("Tailscale 组网", false, true),
     crate::notify::FEISHU_WEBHOOK
     | crate::notify::FEISHU_SECRET
@@ -113,6 +116,11 @@ pub fn redact_values(all: &BTreeMap<String, String>) -> Vec<String> {
       continue;
     }
     values.insert(value.clone());
+    if name.starts_with(crate::tailscale::HEADSCALE_PREFIX)
+      && let Ok(config) = crate::tailscale::parse_headscale(value)
+    {
+      values.insert(config.auth_key);
+    }
     values.extend(pem_body(value).map(str::to_string));
   }
   let mut values: Vec<_> = values.into_iter().collect();
