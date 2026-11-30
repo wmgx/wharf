@@ -768,6 +768,11 @@ async fn core_check_proxies_collects_via_git_proxy_and_pull_proxy() {
           meta: json!({}),
         },
       )?;
+      c.execute(
+        "INSERT INTO agents (server, public_key) VALUES ('core-node', 'pub-fixture')",
+        [],
+      )
+      .map_err(crate::db::sql_err)?;
       crate::db::set_setting(
         c,
         crate::core_node::SERVER_KEY,
