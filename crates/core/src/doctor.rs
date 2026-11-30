@@ -163,11 +163,14 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
-      if let Some(_write) = state.core_move.background_write("巡检")
-      {
+      if !state.core_move.frozen() {
         match run(&state, &DoctorScope::All, false, None).await {
           Ok(report) => {
-            crate::probe::observe(&state, &report).await;
+            if let Some(_write) =
+              state.core_move.background_write("巡检")
+            {
+              crate::probe::observe(&state, &report).await;
+            }
             remember(report);
             crate::core_status::record_loop("doctor", true, None);
           }
@@ -959,10 +962,11 @@ impl RouteChecks<'_> {
     let mut checks = vec![dns, https];
     append_cert(&mut checks, host, cert_expires);
     if let Some(row) = self.snap.world.edge_apps.get(app)
-      && let Some(detail) = crate::edge_sync::drift(
+      && let Some(detail) = crate::edge_sync::combined_drift(
         &crate::edge_sync::target(app, &row.spec),
         self.snap.edge_cache.get(app),
         self.snap.edge_expected.get(app),
+        &row.spec.domains,
       )
     {
       checks.push(check("edge", app, CheckStatus::Warn, detail));

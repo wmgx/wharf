@@ -39,7 +39,8 @@ const DEVICE_SCOPE: &str =
 const CF_PERMISSIONS: &str = "在 Cloudflare 后台检查 Token 有效期和 Zone → Zone → Read、Zone → DNS → Edit，更新 Wharf 的厂商账号凭据。";
 const CF_API: &str = "https://api.cloudflare.com/client/v4";
 const ACL_TTL: Duration = Duration::from_secs(600);
-type CachedAcl = ([u8; 32], Instant, AclView);
+const ACL_ERROR_TTL: Duration = Duration::from_secs(30);
+type CachedAcl = ([u8; 32], Instant, Duration, AclView);
 static ACL: tokio::sync::Mutex<Option<CachedAcl>> =
   tokio::sync::Mutex::const_new(None);
 static KEYS: RwLock<BTreeMap<String, (String, TailnetKey)>> =
@@ -181,33 +182,60 @@ fn parse_policy(raw: &str) -> serde_json::Result<Value> {
   serde_json::from_slice(&clean)
 }
 
-async fn read_acl(token: &str) -> AclView {
-  let (raw, modified_at) = match tailscale::policy(token).await {
+fn access_token_acl_view(error: ReadError) -> (AclView, Duration) {
+  if error.denied() {
+    (acl_status(&error.message(), Some(OAUTH_SETUP)), ACL_TTL)
+  } else {
+    (acl_status(&error.message(), None), ACL_ERROR_TTL)
+  }
+}
+
+fn policy_acl_result(
+  result: Result<(String, Option<String>), ReadError>,
+) -> (AclView, Duration) {
+  let (raw, modified_at) = match result {
     Ok(data) => data,
-    Err(e) => return policy_error(e),
+    Err(e) => {
+      let ttl = if e.missing_scope() || e.denied() {
+        ACL_TTL
+      } else {
+        ACL_ERROR_TTL
+      };
+      return (policy_error(e), ttl);
+    }
   };
   let Some(policy) = parse_policy(&raw).ok().filter(Value::is_object)
   else {
-    return AclView {
-      raw: Some(raw),
-      modified_at,
-      ..acl_status("策略文件无法解析", None)
-    };
+    return (
+      AclView {
+        raw: Some(raw),
+        modified_at,
+        ..acl_status("策略文件无法解析", None)
+      },
+      ACL_TTL,
+    );
   };
   let entries =
     |key: &str| policy[key].as_array().map_or(0, Vec::len);
   let groups = |key: &str| {
     serde_json::from_value(policy[key].clone()).unwrap_or_default()
   };
-  AclView {
-    raw: Some(raw),
-    groups: groups("groups"),
-    tag_owners: groups("tagOwners"),
-    acls: entries("acls"),
-    grants: entries("grants"),
-    modified_at,
-    ..acl_status("正常", None)
-  }
+  (
+    AclView {
+      raw: Some(raw),
+      groups: groups("groups"),
+      tag_owners: groups("tagOwners"),
+      acls: entries("acls"),
+      grants: entries("grants"),
+      modified_at,
+      ..acl_status("正常", None)
+    },
+    ACL_TTL,
+  )
+}
+
+async fn read_acl(token: &str) -> (AclView, Duration) {
+  policy_acl_result(tailscale::policy(token).await)
 }
 
 #[derive(Deserialize)]
@@ -229,20 +257,22 @@ pub async fn acl(
       Some(OAUTH_SETUP),
     )));
   };
-  let hash = Sha256::digest(secret.as_bytes()).into();
-  let mut cache = ACL.lock().await;
-  if !q.refresh
-    && let Some((prev, at, value)) = cache.as_ref()
-    && *prev == hash
-    && at.elapsed() < ACL_TTL
-  {
-    return Ok(Json(value.clone()));
+  let hash: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+  if !q.refresh {
+    let cache = ACL.lock().await;
+    if let Some((prev, at, ttl, value)) = cache.as_ref()
+      && *prev == hash
+      && at.elapsed() < *ttl
+    {
+      return Ok(Json(value.clone()));
+    }
   }
-  let value = match tailscale::access_token(secret).await {
+  let (value, ttl) = match tailscale::access_token(secret).await {
     Ok(token) => read_acl(&token).await,
-    Err(e) => acl_status(&e.message(), Some(OAUTH_SETUP)),
+    Err(e) => access_token_acl_view(e),
   };
-  *cache = Some((hash, Instant::now(), value.clone()));
+  *ACL.lock().await =
+    Some((hash, Instant::now(), ttl, value.clone()));
   Ok(Json(value))
 }
 
@@ -342,16 +372,29 @@ pub(crate) async fn forget_oauth(s: &AppState) {
 }
 
 pub async fn refresh_keys(s: &AppState) -> Result<(), ApiError> {
+  if s.core_move.frozen() {
+    return Ok(());
+  }
   let snap = snapshot::load(&s.db).await?;
-  if let Some(secret) = credential(&snap)
-    && let Ok(token) = tailscale::access_token(secret).await
-    && let Ok(devices) = tailscale::devices(&token).await
-  {
-    let latest = snapshot::load(&s.db).await?;
-    if credential(&latest) == Some(secret) {
-      record_keys(s, &latest, &devices).await;
+  if let Some(secret) = credential(&snap) {
+    if let Ok(token) = tailscale::access_token(secret).await
+      && let Ok(devices) = tailscale::devices(&token).await
+    {
+      let Some(_write) =
+        s.core_move.background_write("刷新供应商密钥")
+      else {
+        return Ok(());
+      };
+      let latest = snapshot::load(&s.db).await?;
+      if credential(&latest) == Some(secret) {
+        record_keys(s, &latest, &devices).await;
+      }
     }
-  } else if credential(&snap).is_none() {
+  } else {
+    let Some(_write) = s.core_move.background_write("刷新供应商密钥")
+    else {
+      return Ok(());
+    };
     forget_oauth(s).await;
   }
   Ok(())
@@ -372,15 +415,16 @@ fn item(
   }
 }
 
-async fn cf_get(
+async fn cf_get_base(
   http: &Http,
+  base: &str,
   token: &str,
   path: &str,
   query: &[(&str, &str)],
 ) -> Result<Value, CheckStatus> {
   let response = http
     .send(|c| {
-      c.get(format!("{CF_API}{path}"))
+      c.get(format!("{base}{path}"))
         .bearer_auth(token)
         .query(query)
     })
@@ -418,7 +462,93 @@ pub(crate) async fn forget_cloudflare(s: &AppState, name: &str) {
   .await;
 }
 
-async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
+fn known_cloudflare_account_ids(
+  snap: &Snapshot,
+  account_name: &str,
+) -> std::collections::BTreeSet<String> {
+  let mut ids = std::collections::BTreeSet::new();
+  for t in snap.tunnels.values() {
+    if t.account == account_name && valid_id(&t.scope) {
+      ids.insert(t.scope.clone());
+    }
+  }
+  for p in &snap.pending.tunnel_deletes {
+    if p.account == account_name && valid_id(&p.scope) {
+      ids.insert(p.scope.clone());
+    }
+  }
+  for (app, row) in &snap.world.edge_apps {
+    if row.spec.account == account_name
+      && let Some(id) = snap
+        .edge_cache
+        .get(app)
+        .and_then(|c| c.account_id.as_deref())
+      && valid_id(id)
+    {
+      ids.insert(id.to_string());
+    }
+  }
+  ids
+}
+
+async fn discover_account_ids(
+  http: &Http,
+  base: &str,
+  token: &str,
+  ids: &mut std::collections::BTreeSet<String>,
+  auth_observed: &mut bool,
+) {
+  if ids.is_empty()
+    && let Ok(zones) =
+      cf_get_base(http, base, token, "/zones", &[("per_page", "5")])
+        .await
+  {
+    *auth_observed = true;
+    if let Some(list) = zones.as_array() {
+      ids.extend(
+        list
+          .iter()
+          .filter_map(|z| z["account"]["id"].as_str())
+          .filter(|id| valid_id(id))
+          .map(str::to_string),
+      );
+    }
+  }
+  if ids.is_empty()
+    && let Ok(accounts) = cf_get_base(
+      http,
+      base,
+      token,
+      "/accounts",
+      &[("per_page", "5")],
+    )
+    .await
+  {
+    *auth_observed = true;
+    if let Some(list) = accounts.as_array() {
+      ids.extend(
+        list
+          .iter()
+          .filter_map(|a| a["id"].as_str())
+          .filter(|id| valid_id(id))
+          .map(str::to_string),
+      );
+    }
+  }
+}
+
+async fn cloudflare(
+  snap: &Snapshot,
+  account: &AccountRow,
+) -> Vec<DoctorCheck> {
+  cloudflare_with_base(snap, account, CF_API).await
+}
+
+async fn cloudflare_with_base(
+  snap: &Snapshot,
+  account: &AccountRow,
+  base: &str,
+) -> Vec<DoctorCheck> {
   let name = &cloudflare_subject(&account.name);
   let Ok(http) = Http::new(Duration::from_secs(10)) else {
     return vec![item(
@@ -430,9 +560,14 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
   };
   let mut zones = vec![];
   for zone in &account.zones {
-    let result =
-      cf_get(&http, &account.token, "/zones", &[("name", zone)])
-        .await;
+    let result = cf_get_base(
+      &http,
+      base,
+      &account.token,
+      "/zones",
+      &[("name", zone)],
+    )
+    .await;
     zones.push((
       zone,
       result.and_then(|v| {
@@ -445,44 +580,56 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
       }),
     ));
   }
-  let mut token =
-    cf_get(&http, &account.token, "/user/tokens/verify", &[]).await;
-  if token == Err(CheckStatus::Bad) {
-    let mut ids: std::collections::BTreeSet<_> = zones
+  let mut ids = known_cloudflare_account_ids(snap, &account.name);
+  ids.extend(
+    zones
       .iter()
       .filter_map(|(_, z)| {
         z.as_ref().ok()?.get("account")?["id"].as_str()
       })
       .filter(|id| valid_id(id))
-      .map(str::to_string)
-      .collect();
-    if ids.is_empty()
-      && let Ok(accounts) =
-        cf_get(&http, &account.token, "/accounts", &[]).await
-      && let Some(accounts) = accounts.as_array()
-    {
-      ids.extend(
-        accounts
-          .iter()
-          .filter_map(|a| a["id"].as_str())
-          .filter(|id| valid_id(id))
-          .map(str::to_string),
-      );
-    }
-    for id in ids {
-      token = cf_get(
-        &http,
-        &account.token,
-        &format!("/accounts/{id}/tokens/verify"),
-        &[],
-      )
-      .await;
-      if token.is_ok() {
-        break;
+      .map(str::to_string),
+  );
+  let mut auth_observed = zones.iter().any(|(_, z)| z.is_ok());
+  let mut verified_account_id: Option<String> = None;
+  let mut token = cf_get_base(
+    &http,
+    base,
+    &account.token,
+    "/user/tokens/verify",
+    &[],
+  )
+  .await;
+  if token == Err(CheckStatus::Bad) {
+    discover_account_ids(
+      &http,
+      base,
+      &account.token,
+      &mut ids,
+      &mut auth_observed,
+    )
+    .await;
+    if !ids.is_empty() {
+      for id in &ids {
+        token = cf_get_base(
+          &http,
+          base,
+          &account.token,
+          &format!("/accounts/{id}/tokens/verify"),
+          &[],
+        )
+        .await;
+        if token.is_ok() {
+          verified_account_id = Some(id.clone());
+          break;
+        }
       }
+    } else if auth_observed {
+      // 至少一个只读接口已认证通过，只是缺账户 ID 无法调用 Account Token 校验接口；降级 Warn 防误报 Urgent。
+      token = Err(CheckStatus::Warn);
     }
   }
-  let token_status = match token {
+  let token_status = match &token {
     Ok(v)
       if v["status"] == "active"
         && v["expires_on"]
@@ -493,7 +640,7 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
       CheckStatus::Ok
     }
     Ok(_) => CheckStatus::Bad,
-    Err(status) => status,
+    Err(status) => *status,
   };
   let mut out = vec![item(
     "令牌",
@@ -504,6 +651,9 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
       CheckStatus::Bad => {
         format!("Cloudflare 令牌校验失败或已过期。{CF_PERMISSIONS}")
       }
+      _ if auth_observed && ids.is_empty() => {
+        "Cloudflare 账号令牌缺少账户 ID，未能自动校验令牌状态".into()
+      }
       _ => "Cloudflare 令牌状态查不到".into(),
     },
   )];
@@ -511,8 +661,9 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
     let status = match data {
       Ok(data) => match data["id"].as_str().filter(|id| valid_id(id))
       {
-        Some(id) => match cf_get(
+        Some(id) => match cf_get_base(
           &http,
+          base,
           &account.token,
           &format!("/zones/{id}/dns_records"),
           &[("per_page", "1")],
@@ -537,6 +688,113 @@ async fn cloudflare(account: &AccountRow) -> Vec<DoctorCheck> {
       _ => format!("{zone} 的 DNS 权限查不到"),
     };
     out.push(item("DNS", name, status, detail));
+  }
+  let uses_tunnel =
+    snap.world.gateways.values().any(|g| {
+      g.spec.kind
+        == wharf_api_types::spec::GatewayKind::CloudflareTunnel
+        && g.spec.account.as_deref() == Some(account.name.as_str())
+    }) || snap.tunnels.values().any(|t| t.account == account.name);
+  let uses_worker = snap.world.edge_apps.values().any(|e| {
+    e.spec.account == account.name
+      && e.spec.kind == wharf_api_types::spec::EdgeKind::Worker
+  });
+  let uses_pages = snap.world.edge_apps.values().any(|e| {
+    e.spec.account == account.name
+      && e.spec.kind == wharf_api_types::spec::EdgeKind::Pages
+  });
+  if (uses_tunnel || uses_worker || uses_pages) && ids.is_empty() {
+    discover_account_ids(
+      &http,
+      base,
+      &account.token,
+      &mut ids,
+      &mut auth_observed,
+    )
+    .await;
+  }
+  let account_id =
+    verified_account_id.or_else(|| ids.iter().next().cloned());
+  if uses_tunnel {
+    let (status, detail) = match account_id.as_deref() {
+      Some(id) => match cf_get_base(
+        &http,
+        base,
+        &account.token,
+        &format!("/accounts/{id}/cfd_tunnel"),
+        &[("is_deleted", "false"), ("per_page", "1")],
+      )
+      .await
+      {
+        Ok(v) if v.is_array() => {
+          (CheckStatus::Ok, "能读 Cloudflare Tunnel，编辑权限未确认")
+        }
+        Err(CheckStatus::Bad) => (
+          CheckStatus::Bad,
+          "缺少 Cloudflare Tunnel 权限。在 Cloudflare 后台添加 Account → Cloudflare Tunnel → Edit",
+        ),
+        _ => (CheckStatus::Warn, "Cloudflare Tunnel 权限查不到"),
+      },
+      None => (
+        CheckStatus::Warn,
+        "无法确定 Cloudflare 账户 ID，未能检查隧道权限",
+      ),
+    };
+    out.push(item("隧道", name, status, detail));
+  }
+  if uses_worker {
+    let (status, detail) = match account_id.as_deref() {
+      Some(id) => match cf_get_base(
+        &http,
+        base,
+        &account.token,
+        &format!("/accounts/{id}/workers/scripts"),
+        &[("per_page", "1")],
+      )
+      .await
+      {
+        Ok(v) if v.is_array() => {
+          (CheckStatus::Ok, "能读 Workers 脚本，编辑权限未确认")
+        }
+        Err(CheckStatus::Bad) => (
+          CheckStatus::Bad,
+          "缺少 Workers 权限。在 Cloudflare 后台添加 Account → Workers Scripts → Edit",
+        ),
+        _ => (CheckStatus::Warn, "Workers 权限查不到"),
+      },
+      None => (
+        CheckStatus::Warn,
+        "无法确定 Cloudflare 账户 ID，未能检查 Workers 权限",
+      ),
+    };
+    out.push(item("Workers", name, status, detail));
+  }
+  if uses_pages {
+    let (status, detail) = match account_id.as_deref() {
+      Some(id) => match cf_get_base(
+        &http,
+        base,
+        &account.token,
+        &format!("/accounts/{id}/pages/projects"),
+        &[("per_page", "1")],
+      )
+      .await
+      {
+        Ok(v) if v.is_array() => {
+          (CheckStatus::Ok, "能读 Cloudflare Pages，编辑权限未确认")
+        }
+        Err(CheckStatus::Bad) => (
+          CheckStatus::Bad,
+          "缺少 Cloudflare Pages 权限。在 Cloudflare 后台添加 Account → Cloudflare Pages → Edit",
+        ),
+        _ => (CheckStatus::Warn, "Cloudflare Pages 权限查不到"),
+      },
+      None => (
+        CheckStatus::Warn,
+        "无法确定 Cloudflare 账户 ID，未能检查 Pages 权限",
+      ),
+    };
+    out.push(item("Pages", name, status, detail));
   }
   if let Some(hint) =
     crate::external_status::incident_hint("Cloudflare")
@@ -567,6 +825,11 @@ async fn oauth(secret: Option<&str>) -> Vec<DoctorCheck> {
   let token = match tailscale::access_token(secret).await {
     Ok(token) => token,
     Err(e) => {
+      let detail = if e.denied() {
+        format!("{}。{OAUTH_SETUP}", e.message())
+      } else {
+        e.message()
+      };
       return vec![item(
         "令牌",
         name,
@@ -575,7 +838,7 @@ async fn oauth(secret: Option<&str>) -> Vec<DoctorCheck> {
         } else {
           CheckStatus::Warn
         },
-        format!("{}。{OAUTH_SETUP}", e.message()),
+        detail,
       )];
     }
   };
@@ -599,14 +862,21 @@ pub async fn checks(
       .accounts
       .iter()
       .filter(|a| a.kind == "cloudflare")
-      .map(cloudflare),
+      .map(|account| cloudflare(&snap, account)),
   );
   let (cf, ts) = tokio::join!(cf, oauth(credential(&snap)));
   Ok(cf.into_iter().flatten().chain(ts).collect())
 }
 
 pub async fn refresh(s: &AppState) -> Result<(), ApiError> {
+  if s.core_move.frozen() {
+    return Ok(());
+  }
   let checks = checks(s).await?;
+  let Some(_write) = s.core_move.background_write("检查供应商")
+  else {
+    return Ok(());
+  };
   record(s, &checks).await;
   Ok(())
 }
@@ -737,5 +1007,125 @@ mod tests {
       devices_check("Tailscale OAuth", Err(ReadError::Unavailable));
     assert_eq!(devices_down.status, CheckStatus::Warn);
     assert_eq!(devices_down.detail, "Tailscale API 查不到");
+  }
+
+  #[test]
+  fn tailscale_acl_transient_error_uses_short_ttl_without_setup_hint()
+  {
+    let (transient_view, transient_ttl) =
+      access_token_acl_view(ReadError::Unavailable);
+    assert_eq!(transient_ttl, ACL_ERROR_TTL);
+    assert!(transient_view.hint.is_none());
+
+    let (denied_view, denied_ttl) = access_token_acl_view(
+      ReadError::Http(reqwest::StatusCode::UNAUTHORIZED),
+    );
+    assert_eq!(denied_ttl, ACL_TTL);
+    assert_eq!(denied_view.hint.as_deref(), Some(OAUTH_SETUP));
+
+    let (_, policy_500_ttl) = policy_acl_result(Err(
+      ReadError::Http(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+    ));
+    assert_eq!(policy_500_ttl, ACL_ERROR_TTL);
+
+    let (_, policy_scope_ttl) = policy_acl_result(Err(
+      ReadError::Http(reqwest::StatusCode::FORBIDDEN),
+    ));
+    assert_eq!(policy_scope_ttl, ACL_TTL);
+  }
+
+  #[tokio::test]
+  async fn cloudflare_account_token_derives_id_from_tunnels_and_checks_permissions()
+   {
+    use tokio::{
+      io::{AsyncReadExt, AsyncWriteExt},
+      net::TcpListener,
+    };
+    let acc_id = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let acc = acc_id.to_string();
+    let server = tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        let acc = acc.clone();
+        tokio::spawn(async move {
+          let mut buf = [0u8; 4096];
+          let n = stream.read(&mut buf).await.unwrap_or(0);
+          let head = String::from_utf8_lossy(&buf[..n]);
+          let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+          let path_only = path.split('?').next().unwrap_or(path);
+          let (status, body) = match path_only {
+            "/user/tokens/verify" => {
+              (401, r#"{"success":false,"errors":[]}"#.to_string())
+            }
+            p if p == format!("/accounts/{acc}/tokens/verify") => (
+              200,
+              r#"{"success":true,"result":{"status":"active"}}"#
+                .to_string(),
+            ),
+            p if p == format!("/accounts/{acc}/cfd_tunnel") => {
+              (200, r#"{"success":true,"result":[]}"#.to_string())
+            }
+            p if p == format!("/accounts/{acc}/workers/scripts") => {
+              (403, r#"{"success":false,"errors":[]}"#.to_string())
+            }
+            _ => {
+              (404, r#"{"success":false,"errors":[]}"#.to_string())
+            }
+          };
+          let reply = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = stream.write_all(reply.as_bytes()).await;
+        });
+      }
+    });
+
+    let mut snap = Snapshot::default();
+    snap.tunnels.insert(
+      "gw".into(),
+      crate::db::TunnelRow {
+        account: "cf-acct".into(),
+        scope: acc_id.into(),
+        tunnel_id: "tun1".into(),
+        config_hash: "h".into(),
+      },
+    );
+    snap.world.edge_apps.insert(
+      "api".into(),
+      crate::world::EdgeRow {
+        spec: serde_json::from_value(serde_json::json!({
+          "account": "cf-acct",
+          "kind": "worker",
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let account = AccountRow {
+      name: "cf-acct".into(),
+      kind: "cloudflare".into(),
+      token: "acct-token".into(),
+      zones: vec![],
+      warnings: vec![],
+      updated_at: 0,
+    };
+    let checks = cloudflare_with_base(&snap, &account, &base).await;
+    server.abort();
+
+    let token_check =
+      checks.iter().find(|c| c.layer == "令牌").unwrap();
+    assert_eq!(token_check.status, CheckStatus::Ok, "{checks:?}");
+    let tunnel_check =
+      checks.iter().find(|c| c.layer == "隧道").unwrap();
+    assert_eq!(tunnel_check.status, CheckStatus::Ok, "{checks:?}");
+    let worker_check =
+      checks.iter().find(|c| c.layer == "Workers").unwrap();
+    assert_eq!(worker_check.status, CheckStatus::Bad, "{checks:?}");
   }
 }

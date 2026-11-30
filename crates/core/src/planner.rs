@@ -1516,13 +1516,16 @@ pub(crate) async fn make_plan_inner(
   }
   docker_proxy_items(&mut b, &snap, &current, &desired);
   baseline_items(&mut b, &snap, &current, &desired);
-  gateway_items(
+  let remote_tunnels =
+    fetch_remote_tunnels(&snap, &desired, &mut b).await;
+  gateway_items_with_remote(
     &mut b,
     &snap,
     (&current, &before_net),
     (&desired, &net),
     &status,
     &state.hub,
+    &remote_tunnels,
   )?;
   // 带改动的计划只看受影响的域名；只检查漂移（没有改动）时看全部。
   let scope = (req.fleet.is_none()
@@ -4322,6 +4325,96 @@ fn tailscale_items(
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteTunnelState {
+  /// 远端当前入口规则 `(hostname, service)`。
+  Rules(Vec<(String, String)>),
+  /// 远端隧道已不存在（HTTP 404）。
+  Missing,
+}
+
+fn tunnel_rules_match(
+  remote: &[(String, String)],
+  want: &[(String, String)],
+) -> bool {
+  remote.len() == want.len()
+    && remote.iter().zip(want.iter()).all(|((rh, rs), (wh, ws))| {
+      rh.eq_ignore_ascii_case(wh) && rs == ws
+    })
+}
+
+async fn fetch_remote_tunnels(
+  snap: &Snapshot,
+  desired: &World,
+  b: &mut Builder,
+) -> BTreeMap<String, RemoteTunnelState> {
+  let targets: Vec<(
+    String,
+    crate::db::AccountRow,
+    wharf_providers::TunnelRef,
+  )> = desired
+    .gateways
+    .iter()
+    .filter_map(|(name, gw)| {
+      let row = crate::tunnel::ready(snap, name, &gw.spec)?;
+      let account = snap
+        .accounts
+        .iter()
+        .find(|a| a.name == row.account)?
+        .clone();
+      Some((
+        name.clone(),
+        account,
+        wharf_providers::TunnelRef {
+          scope: row.scope.clone(),
+          id: row.tunnel_id.clone(),
+        },
+      ))
+    })
+    .collect();
+  if targets.is_empty() {
+    return BTreeMap::new();
+  }
+  let results =
+    futures_util::future::join_all(targets.into_iter().map(
+      |(name, account, tunnel)| async move {
+        let provider = match snapshot::tunnel_provider(&account) {
+          Ok(p) => p,
+          Err(e) => return (name, Err(e.message)),
+        };
+        match tokio::time::timeout(
+          Duration::from_secs(15),
+          provider.get_rules(&tunnel),
+        )
+        .await
+        {
+          Ok(Ok(Some(rules))) => {
+            (name, Ok(RemoteTunnelState::Rules(rules)))
+          }
+          Ok(Ok(None)) => (name, Ok(RemoteTunnelState::Missing)),
+          Ok(Err(e)) => (name, Err(e.message)),
+          Err(_) => (name, Err("读取超时".into())),
+        }
+      },
+    ))
+    .await;
+  let mut out = BTreeMap::new();
+  for (name, res) in results {
+    match res {
+      Ok(state) => {
+        out.insert(name, state);
+      }
+      Err(reason) => {
+        b.warnings.push(format!(
+          "无法读取网关 {name} 的远端隧道入口配置，跳过远端漂移检查（{reason}）"
+        ));
+      }
+    }
+  }
+  out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn gateway_items(
   b: &mut Builder,
   snap: &Snapshot,
@@ -4329,6 +4422,26 @@ fn gateway_items(
   (desired, net): (&World, &Net),
   status: &StatusMap,
   hub: &crate::hub::Hub,
+) -> Result<(), ApiError> {
+  gateway_items_with_remote(
+    b,
+    snap,
+    (current, before_net),
+    (desired, net),
+    status,
+    hub,
+    &BTreeMap::new(),
+  )
+}
+
+fn gateway_items_with_remote(
+  b: &mut Builder,
+  snap: &Snapshot,
+  (current, before_net): (&World, &Net),
+  (desired, net): (&World, &Net),
+  status: &StatusMap,
+  hub: &crate::hub::Hub,
+  remote_tunnels: &BTreeMap<String, RemoteTunnelState>,
 ) -> Result<(), ApiError> {
   for name in desired.gateways.keys() {
     let gw = &desired.gateways[name];
@@ -4393,12 +4506,33 @@ fn gateway_items(
     let tunnel_not_ready = gw.spec.kind
       == GatewayKind::CloudflareTunnel
       && crate::tunnel::ready(snap, name, &gw.spec).is_none();
+    let remote_tunnel = (gw.spec.kind
+      == GatewayKind::CloudflareTunnel)
+      .then(|| remote_tunnels.get(name))
+      .flatten();
+    if matches!(remote_tunnel, Some(RemoteTunnelState::Missing)) {
+      b.warnings.push(format!(
+        "网关 {name} 在 Cloudflare 上找不到对应隧道，重建后若隧道 ID 变化请再次执行 wharf plan 更新 DNS"
+      ));
+    }
     let decision = match status.get(server).and_then(|s| s.as_ref()) {
       _ if tunnel_not_ready => Some((
         Action::Update,
         vec![Impact::Restart],
         "在当前厂商账号下创建隧道并部署连接器".into(),
       )),
+      _ if matches!(
+        remote_tunnel,
+        Some(RemoteTunnelState::Missing)
+      ) =>
+      {
+        Some((
+          Action::Update,
+          vec![Impact::Restart],
+          "漂移：Cloudflare 上找不到这条隧道，重新创建并部署连接器"
+            .into(),
+        ))
+      }
       // 查不到现状时，只有配置变了才计划（服务器离线已经单独提醒过）。
       None => {
         let migrating = snap
@@ -4495,6 +4629,22 @@ fn gateway_items(
                 "路由变化，更新隧道入口规则".into()
               }
             },
+          ))
+        }
+        Some(_)
+          if matches!(
+            remote_tunnel,
+            Some(RemoteTunnelState::Rules(remote))
+              if !tunnel_rules_match(remote, &r.tunnel_rules())
+          ) =>
+        {
+          Some((
+            Action::Update,
+            vec![],
+            format!(
+              "漂移：Cloudflare 远端隧道入口规则与本地配置不一致（应为 {} 条规则）",
+              r.tunnel_rules().len()
+            ),
           ))
         }
         Some(_) => None,
@@ -9616,6 +9766,122 @@ mod tests {
         !w_new.iter().any(|msg| msg.contains("预检与自动回滚"))
       );
     }
+  }
+
+  #[test]
+  fn tunnel_rules_parse_and_detect_remote_drift_or_missing() {
+    let mut w = world();
+    let mut gw = gateway_fixture("cloudflare_tunnel", "s1");
+    gw.spec.account = Some("cf".into());
+    w.gateways.insert("tun".into(), gw);
+    let mut route = route_fixture();
+    route.spec.gateway = Some("tun".into());
+    w.routes.insert("app.example.test".into(), route);
+
+    let net = Snapshot::default().net(&w);
+    let rendered = snapshot::gateway_render(&w, &net, "tun").unwrap();
+    let snap = Snapshot {
+      world: w.clone(),
+      tunnels: BTreeMap::from([(
+        "tun".into(),
+        crate::db::TunnelRow {
+          account: "cf".into(),
+          scope: "acc1".into(),
+          tunnel_id: "t1".into(),
+          config_hash: rendered.config_hash.clone(),
+        },
+      )]),
+      ..Default::default()
+    };
+    let running: ProjectState = serde_json::from_value(json!({
+      "project": "wharf-gw-tun",
+      "hash": rendered.compose_hash,
+      "config_hash": rendered.config_hash,
+      "containers": [{"service":"cloudflared","name":"tun-1","state":"running"}]
+    }))
+    .unwrap();
+    let status = StatusMap::from([(
+      "s1".into(),
+      Some(BTreeMap::from([(running.project.clone(), running)])),
+    )]);
+    let hub = crate::hub::Hub::default();
+
+    // 1. 远端规则与本地一致（忽略大小写）→ 零漂移。
+    let upper_rules: Vec<(String, String)> = rendered
+      .tunnel_rules()
+      .into_iter()
+      .map(|(h, s)| (h.to_ascii_uppercase(), s))
+      .collect();
+    let matching = BTreeMap::from([(
+      "tun".into(),
+      RemoteTunnelState::Rules(upper_rules),
+    )]);
+    let mut b = Builder::default();
+    gateway_items_with_remote(
+      &mut b,
+      &snap,
+      (&w, &net),
+      (&w, &net),
+      &status,
+      &hub,
+      &matching,
+    )
+    .unwrap();
+    assert!(b.steps.is_empty(), "{:?}", b.steps);
+
+    // 2. 远端未查到（空 map，如瞬态失败降级）→ 零误漂移。
+    let mut b = Builder::default();
+    gateway_items_with_remote(
+      &mut b,
+      &snap,
+      (&w, &net),
+      (&w, &net),
+      &status,
+      &hub,
+      &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(b.steps.is_empty());
+
+    // 3. 远端规则被手工改过 → 检出漂移并计划更新。
+    let drifted = BTreeMap::from([(
+      "tun".into(),
+      RemoteTunnelState::Rules(vec![(
+        "app.example.test".into(),
+        "http://127.0.0.1:9999".into(),
+      )]),
+    )]);
+    let mut b = Builder::default();
+    gateway_items_with_remote(
+      &mut b,
+      &snap,
+      (&w, &net),
+      (&w, &net),
+      &status,
+      &hub,
+      &drifted,
+    )
+    .unwrap();
+    assert_eq!(b.steps.len(), 1);
+    assert!(b.items[0].reason.contains("漂移"));
+
+    // 4. 远端返回 404（隧道被删）→ 检出缺失并触发重建与 DNS 提醒。
+    let missing =
+      BTreeMap::from([("tun".into(), RemoteTunnelState::Missing)]);
+    let mut b = Builder::default();
+    gateway_items_with_remote(
+      &mut b,
+      &snap,
+      (&w, &net),
+      (&w, &net),
+      &status,
+      &hub,
+      &missing,
+    )
+    .unwrap();
+    assert_eq!(b.steps.len(), 1);
+    assert!(b.items[0].reason.contains("找不到这条隧道"));
+    assert!(b.warnings.iter().any(|w| w.contains("DNS")));
   }
 }
 

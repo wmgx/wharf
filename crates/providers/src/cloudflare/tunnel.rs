@@ -36,6 +36,46 @@ pub fn ingress_config(rules: &[(String, String)]) -> Value {
   json!({ "ingress": ingress })
 }
 
+/// 从 Cloudflare 隧道配置解析入口规则（剔除默认 `http_status:404` 兜底；
+/// 若存在带 `path` 或非默认兜底规则，保留在结果里以便发现远端手工修改）。
+pub fn parse_ingress_rules(config: &Value) -> Vec<(String, String)> {
+  let Some(ingress) = config["ingress"].as_array() else {
+    return Vec::new();
+  };
+  let mut rules = Vec::new();
+  for item in ingress {
+    let service = item["service"].as_str().unwrap_or_default();
+    let hostname = item["hostname"]
+      .as_str()
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    let path = item["path"]
+      .as_str()
+      .map(str::trim)
+      .filter(|s| !s.is_empty());
+    match (hostname, path) {
+      (Some(host), Some(p)) => {
+        rules.push((
+          format!("{}{p}", host.to_ascii_lowercase()),
+          service.to_string(),
+        ));
+      }
+      (Some(host), None) => {
+        rules.push((host.to_ascii_lowercase(), service.to_string()));
+      }
+      (None, Some(p)) => {
+        rules.push((format!("*{p}"), service.to_string()));
+      }
+      (None, None) => {
+        if service != "http_status:404" && !service.is_empty() {
+          rules.push(("*".to_string(), service.to_string()));
+        }
+      }
+    }
+  }
+  rules
+}
+
 impl TunnelProvider for CloudflareTunnel {
   fn find<'a>(
     &'a self,
@@ -79,6 +119,22 @@ impl TunnelProvider for CloudflareTunnel {
           &ingress_config(rules),
         )
         .await
+    })
+  }
+
+  fn get_rules<'a>(
+    &'a self,
+    tunnel: &'a TunnelRef,
+  ) -> BoxFut<'a, Option<Vec<(String, String)>>> {
+    Box::pin(async move {
+      let Some(config) = self
+        .client
+        .get_tunnel_config(&tunnel.scope, &tunnel.id)
+        .await?
+      else {
+        return Ok(None);
+      };
+      Ok(Some(parse_ingress_rules(&config)))
     })
   }
 

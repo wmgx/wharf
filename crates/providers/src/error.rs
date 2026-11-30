@@ -56,6 +56,14 @@ impl ProviderError {
       .with_detail(cause)
   }
 
+  /// 是否为厂商返回的 404（对象不存在）。
+  pub fn is_not_found(&self) -> bool {
+    self
+      .detail
+      .as_deref()
+      .is_some_and(|d| d.starts_with("HTTP 404 "))
+  }
+
   /// Log the original cause on the server.
   pub fn log(&self, context: &str) {
     tracing::error!(

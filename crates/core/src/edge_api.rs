@@ -76,18 +76,16 @@ async fn synced(
     return Err(edge_not_found(name));
   }
   if sync || !snap.edge_cache.contains_key(name) {
-    if let Some(write) =
-      s.core_move.background_write("同步边缘应用详情")
-    {
-      let s = s.clone();
-      let name = name.to_owned();
-      return tokio::spawn(async move {
-        let _write = write;
-        edge_sync::sync_app(&s, &snap, &name, false).await?;
-        snapshot::load(&s.db).await
-      })
-      .await
-      .map_err(|_| ApiError::internal("边缘应用同步任务异常结束"))?;
+    if !s.core_move.frozen() {
+      edge_sync::sync_app_background(
+        s,
+        &snap,
+        name,
+        false,
+        "同步边缘应用详情",
+      )
+      .await?;
+      return snapshot::load(&s.db).await;
     }
     return Ok(snap);
   }
@@ -121,18 +119,16 @@ pub async fn discover(
   let snap = snapshot::load(&s.db).await?;
   edge::account(&snap, &account)?;
   let cached = snap.edge_accounts.get(&account);
-  if (q.sync || cached.is_none())
-    && let Some(write) = s.core_move.background_write("同步边缘账号")
-  {
-    return tokio::spawn(async move {
-      let _write = write;
-      let mut list =
-        edge_sync::sync_account(&s, &snap, &account).await?;
-      edge_sync::mark_managed(&snap, &mut list);
-      Ok(Json(list))
-    })
-    .await
-    .map_err(|_| ApiError::internal("边缘账号同步任务异常结束"))?;
+  if (q.sync || cached.is_none()) && !s.core_move.frozen() {
+    let mut list = edge_sync::sync_account_background(
+      &s,
+      &snap,
+      &account,
+      "同步边缘账号",
+    )
+    .await?;
+    edge_sync::mark_managed(&snap, &mut list);
+    return Ok(Json(list));
   }
   let mut list = cached.cloned().unwrap_or_default();
   edge_sync::mark_managed(&snap, &mut list);
@@ -146,6 +142,10 @@ pub async fn accept(
   Path(name): Path<String>,
 ) -> ApiResult<EdgeAppView> {
   auth.require(Perm::Apply)?;
+  let _lock = s.locks.acquire(
+    crate::locks::LockSpec::apply([]),
+    &format!("同步边缘应用 {name} 期望版本"),
+  )?;
   let snap = snapshot::load(&s.db).await?;
   if !snap.world.edge_apps.contains_key(&name) {
     return Err(edge_not_found(&name).into());
@@ -431,4 +431,32 @@ pub async fn redeploy(
     )
     .await?,
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use wharf_api_types::ErrorCode;
+
+  #[tokio::test]
+  async fn edge_accept_respects_apply_lock() {
+    let state = crate::rules::tests::test_state();
+    let _held = state
+      .locks
+      .acquire(crate::locks::LockSpec::apply([]), "正在发布边缘应用")
+      .unwrap();
+    let auth = Auth {
+      name: "admin".into(),
+      perms: [Perm::Apply].into_iter().collect(),
+      expires_at: None,
+      allowed_from: vec![],
+      services: None,
+      human: true,
+    };
+    let err = accept(State(state), auth, Path("demo".into()))
+      .await
+      .unwrap_err()
+      .0;
+    assert_eq!(err.code, ErrorCode::Busy);
+  }
 }

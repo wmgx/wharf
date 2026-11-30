@@ -456,6 +456,40 @@ fn wanted(desired: &World) -> Vec<EdgeDomainRow> {
     .collect()
 }
 
+fn same_domain_target(a: &EdgeDomainRow, b: &EdgeDomainRow) -> bool {
+  a.hostname.eq_ignore_ascii_case(&b.hostname)
+    && a.account == b.account
+    && a.kind == b.kind
+    && a.project == b.project
+}
+
+fn remote_domain_missing(
+  snap: &Snapshot,
+  desired: &World,
+  want: &EdgeDomainRow,
+) -> bool {
+  let Some(app) = desired.edge_apps.get(&want.app) else {
+    return false;
+  };
+  let target = crate::edge_sync::target(&want.app, &app.spec);
+  let Some(cache) = snap
+    .edge_cache
+    .get(&want.app)
+    .filter(|c| c.target == target)
+  else {
+    return false;
+  };
+  if cache.live.error.is_some() || !cache.live.exists {
+    return false;
+  }
+  let Some(remote) = cache.domains.as_ref() else {
+    return false;
+  };
+  !remote
+    .iter()
+    .any(|d| d.eq_ignore_ascii_case(&want.hostname))
+}
+
 async fn domain_items(
   b: &mut Builder,
   snap: &Snapshot,
@@ -463,13 +497,7 @@ async fn domain_items(
 ) -> Result<(), ApiError> {
   let wanted = wanted(desired);
   for row in &snap.edge_domains {
-    let same = |w: &EdgeDomainRow| {
-      w.hostname == row.hostname
-        && w.account == row.account
-        && w.kind == row.kind
-        && w.project == row.project
-    };
-    if wanted.iter().any(same) {
+    if wanted.iter().any(|w| same_domain_target(w, row)) {
       continue;
     }
     let id = b.item(
@@ -491,11 +519,17 @@ async fn domain_items(
   }
 
   for want in &wanted {
-    if snap.edge_domains.contains(want) {
+    let recorded = snap
+      .edge_domains
+      .iter()
+      .any(|r| same_domain_target(r, want));
+    let drifted =
+      recorded && remote_domain_missing(snap, desired, want);
+    if recorded && !drifted {
       continue;
     }
     let takeover = if want.kind == EdgeKind::Worker.as_str() {
-      worker_dns(b, snap, &want.hostname).await?
+      worker_dns(b, snap, &want.account, &want.hostname).await?
     } else {
       false
     };
@@ -515,6 +549,11 @@ async fn domain_items(
           "{} 已有不是 Wharf 创建的 DNS 记录，绑定到 Worker 会覆盖它",
           want.hostname
         )
+      } else if drifted {
+        format!(
+          "漂移：Cloudflare 上未绑定该自定义域名，重新绑定到 {}",
+          want.project
+        )
       } else {
         format!("绑定公网自定义域名到 {}", want.project)
       },
@@ -533,10 +572,11 @@ async fn domain_items(
 }
 
 /// Worker 绑定域名前的 DNS 处理：删掉 Wharf 以前为这个域名写的记录，
-/// 返回是否有别人的记录要接管。
+/// 按目标边缘应用所属账号检查远端是否已有非 Wharf 创建的 DNS 记录。
 async fn worker_dns(
   b: &mut Builder,
   snap: &Snapshot,
+  account_name: &str,
   host: &str,
 ) -> Result<bool, ApiError> {
   let route_id = &crate::world::edge_owner(host);
@@ -570,9 +610,7 @@ async fn worker_dns(
       },
     );
   }
-  let Some((account, _)) = snap.account_for(host) else {
-    return Ok(false);
-  };
+  let account = account(snap, account_name)?;
   let provider = snapshot::dns_provider(account)?;
   let records = snapshot::with_timeout(
     &format!("读取 {host} 的 DNS 记录"),
@@ -1035,4 +1073,101 @@ async fn old_agent_blocks_edge_v2_build_image() {
   plan_build(&state, &mut b, &snap, "site", &spec)
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn edge_plan_unifies_domain_key_detects_remote_drift_and_uses_want_account()
+ {
+  use std::collections::BTreeMap;
+  use wharf_api_types::view::EdgeLive;
+
+  // 1. 同一 (hostname, account, kind, project) 仅 app 名不同：统一键判定零重复绑定/解绑。
+  let mut desired = World::default();
+  desired.edge_apps.insert(
+    "site-new".into(),
+    crate::world::EdgeRow {
+      spec: serde_json::from_value(json!({
+        "account": "cf",
+        "kind": "pages",
+        "project": "docs",
+        "domains": ["docs.example.test"],
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let base_snap = Snapshot {
+    edge_domains: vec![EdgeDomainRow {
+      hostname: "docs.example.test".into(),
+      app: "site-old".into(),
+      account: "cf".into(),
+      kind: "pages".into(),
+      project: "docs".into(),
+    }],
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  domain_items(&mut b, &base_snap, &desired).await.unwrap();
+  assert!(b.steps.is_empty(), "{:?}", b.steps);
+
+  // 2. 缓存显示远端已解绑该域名时，规划漂移重绑。
+  let mut drifted_snap = base_snap;
+  drifted_snap.edge_cache = BTreeMap::from([(
+    "site-new".into(),
+    crate::edge_sync::AppCache {
+      target: "cf/pages/docs".into(),
+      live: EdgeLive {
+        exists: true,
+        url: None,
+        deployed_at: None,
+        deployed_by: None,
+        error: None,
+        checked_at: chrono::Utc::now(),
+      },
+      versions: vec![],
+      domains: Some(vec![]),
+      account_id: None,
+    },
+  )]);
+  let mut b = Builder::default();
+  domain_items(&mut b, &drifted_snap, &desired).await.unwrap();
+  assert_eq!(b.steps.len(), 1);
+  assert!(b.items[0].reason.contains("漂移"));
+  assert!(matches!(
+    &b.steps[0].step,
+    Step::EdgeAttach { hostname, app, .. }
+      if hostname == "docs.example.test" && app == "site-new"
+  ));
+
+  // 3. worker_dns 严格按 want.account 查账号，不跨账号误用他账号且不静默跳过。
+  let mut worker_world = World::default();
+  worker_world.edge_apps.insert(
+    "api".into(),
+    crate::world::EdgeRow {
+      spec: serde_json::from_value(json!({
+        "account": "cf-missing",
+        "kind": "worker",
+        "domains": ["api.example.test"],
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let snap_other = Snapshot {
+    accounts: vec![crate::db::AccountRow {
+      name: "cf-other".into(),
+      kind: "cloudflare".into(),
+      token: "tok".into(),
+      zones: vec!["example.test".into()],
+      warnings: vec![],
+      updated_at: 0,
+    }],
+    ..Default::default()
+  };
+  let mut b = Builder::default();
+  let err = domain_items(&mut b, &snap_other, &worker_world)
+    .await
+    .unwrap_err();
+  assert!(err.message.contains("cf-missing"), "{err:?}");
 }

@@ -2443,7 +2443,8 @@ async fn run_step_with_dns(
       }
     }
     Step::EdgeSyncEnv { app } => {
-      crate::edge::sync_env(state, &snap, app, &progress).await?;
+      crate::edge::sync_env(state, &snap, app, &progress, cancel)
+        .await?;
     }
     Step::EdgeAttach {
       hostname,
@@ -2451,22 +2452,26 @@ async fn run_step_with_dns(
       takeover,
     } => {
       crate::edge::attach_domain(
-        state, &snap, hostname, app, *takeover,
+        state, &snap, hostname, app, *takeover, cancel,
       )
       .await?;
     }
     Step::EdgeDetach { domain } => {
-      crate::edge::detach_domain(state, &snap, domain).await?;
+      crate::edge::detach_domain(state, &snap, domain, cancel)
+        .await?;
     }
     Step::EdgeAttachRoute { pattern, app } => {
-      crate::edge::attach_route(state, &snap, pattern, app).await?;
+      crate::edge::attach_route(state, &snap, pattern, app, cancel)
+        .await?;
     }
     Step::EdgeDetachRoute { route } => {
-      crate::edge::detach_route(state, &snap, route).await?;
+      crate::edge::detach_route(state, &snap, route, cancel).await?;
     }
     Step::EdgeRollback { app, version } => {
-      crate::edge::rollback(state, &snap, app, version, &progress)
-        .await?;
+      crate::edge::rollback(
+        state, &snap, app, version, &progress, cancel,
+      )
+      .await?;
     }
     Step::EdgeSplit {
       app,
@@ -2487,6 +2492,7 @@ async fn run_step_with_dns(
         &targets,
         message.as_deref(),
         &progress,
+        cancel,
       )
       .await?;
     }

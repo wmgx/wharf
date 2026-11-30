@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use wharf_api_types::{
   ApiError,
@@ -34,6 +35,12 @@ pub struct AppCache {
   pub live: EdgeLive,
   #[serde(default)]
   pub versions: Vec<EdgeVersionView>,
+  /// 远端实际绑定的自定义域名（`None` 表示旧缓存或本次未能读取）。
+  #[serde(default)]
+  pub domains: Option<Vec<String>>,
+  /// 缓存的 Cloudflare 账户 ID，供厂商凭据检查推导 Account Token 的账户范围。
+  #[serde(default)]
+  pub account_id: Option<String>,
 }
 
 impl AppCache {
@@ -82,26 +89,93 @@ pub fn drift(
   }
   let expected = expected.filter(|e| e.target == target)?;
   let active = cache.active();
-  (!active.is_empty() && active != expected.versions).then(|| {
-    format!(
-      "线上版本 {}，Wharf 记录的是 {}",
-      short(&active),
+  if active == expected.versions {
+    return None;
+  }
+  if active.is_empty() {
+    return Some(format!(
+      "线上当前没有生效版本，Wharf 记录的是 {}",
       short(&expected.versions)
-    )
+    ));
+  }
+  if expected.versions.is_empty() {
+    return Some(format!(
+      "线上版本 {}，Wharf 尚未记录有效版本",
+      short(&active)
+    ));
+  }
+  Some(format!(
+    "线上版本 {}，Wharf 记录的是 {}",
+    short(&active),
+    short(&expected.versions)
+  ))
+}
+
+/// 远端自定义域名与本地期望不一致时的说明（未拉到远端域名列表时不误报）。
+pub fn domain_drift(
+  target: &str,
+  cache: Option<&AppCache>,
+  wanted_domains: &[String],
+) -> Option<String> {
+  if wanted_domains.is_empty() {
+    return None;
+  }
+  let cache = cache.filter(|c| c.target == target)?;
+  if cache.live.error.is_some() || !cache.live.exists {
+    return None;
+  }
+  let remote = cache.domains.as_ref()?;
+  let missing: Vec<&str> = wanted_domains
+    .iter()
+    .filter(|want| {
+      !remote.iter().any(|r| r.eq_ignore_ascii_case(want))
+    })
+    .map(String::as_str)
+    .collect();
+  (!missing.is_empty()).then(|| {
+    format!("Cloudflare 远端缺少自定义域名：{}", missing.join("、"))
   })
+}
+
+pub fn combined_drift(
+  target: &str,
+  cache: Option<&AppCache>,
+  expected: Option<&EdgeExpected>,
+  wanted_domains: &[String],
+) -> Option<String> {
+  match (
+    drift(target, cache, expected),
+    domain_drift(target, cache, wanted_domains),
+  ) {
+    (Some(a), Some(b)) => Some(format!("{a}；{b}")),
+    (Some(a), None) => Some(a),
+    (None, Some(b)) => Some(b),
+    (None, None) => None,
+  }
 }
 
 // SYNC
 
-async fn read(
-  snap: &Snapshot,
-  name: &str,
-  spec: &EdgeAppSpec,
+fn merge_on_failure(
+  target: String,
+  previous: Option<&AppCache>,
+  message: String,
+  now: chrono::DateTime<Utc>,
 ) -> AppCache {
-  let target = target(name, spec);
-  let now = Utc::now();
-  let failed = |message: String| AppCache {
-    target: target.clone(),
+  if let Some(prev) = previous.filter(|c| c.target == target) {
+    let mut live = prev.live.clone();
+    live.error = Some(message);
+    live.checked_at = now;
+    return AppCache {
+      target,
+      live,
+      versions: prev.versions.clone(),
+      domains: prev.domains.clone(),
+      account_id: prev.account_id.clone(),
+    };
+  }
+  AppCache {
+    target,
     live: EdgeLive {
       exists: false,
       url: None,
@@ -111,12 +185,27 @@ async fn read(
       checked_at: now,
     },
     versions: vec![],
-  };
+    domains: None,
+    account_id: None,
+  }
+}
+
+async fn read(
+  snap: &Snapshot,
+  name: &str,
+  spec: &EdgeAppSpec,
+  previous: Option<&AppCache>,
+) -> AppCache {
+  let target = target(name, spec);
+  let prev = previous.filter(|c| c.target == target);
+  let now = Utc::now();
   let provider = match edge::account(snap, &spec.account)
     .and_then(snapshot::edge_provider)
   {
     Ok(p) => p,
-    Err(e) => return failed(e.to_string()),
+    Err(e) => {
+      return merge_on_failure(target, prev, e.to_string(), now);
+    }
   };
   let project = match with_timeout(
     &format!("读取 {name} 的状态"),
@@ -125,8 +214,15 @@ async fn read(
   .await
   {
     Ok(p) => p,
-    Err(e) => return failed(e.to_string()),
+    Err(e) => {
+      return merge_on_failure(target, prev, e.to_string(), now);
+    }
   };
+  let account_id = provider
+    .account_id()
+    .await
+    .ok()
+    .or_else(|| prev.and_then(|c| c.account_id.clone()));
   let Some(p) = project else {
     return AppCache {
       target,
@@ -139,11 +235,36 @@ async fn read(
         checked_at: now,
       },
       versions: vec![],
+      domains: Some(vec![]),
+      account_id,
     };
   };
   let (versions, error) = match edge::versions(snap, name).await {
     Ok(v) => (v, None),
-    Err(e) => (vec![], Some(format!("读取版本失败：{e}"))),
+    Err(e) => (
+      prev.map(|c| c.versions.clone()).unwrap_or_default(),
+      Some(format!("读取版本失败：{e}")),
+    ),
+  };
+  let domains = match with_timeout(
+    &format!("读取 {name} 的自定义域名"),
+    provider
+      .domains(provider_kind(spec.kind), spec.project_name(name)),
+  )
+  .await
+  {
+    Ok(mut list) => {
+      for d in &mut list {
+        *d = d.to_ascii_lowercase();
+      }
+      list.sort();
+      list.dedup();
+      Some(list)
+    }
+    Err(e) => {
+      tracing::warn!("读取边缘应用 {name} 的自定义域名失败：{e}");
+      prev.and_then(|c| c.domains.clone())
+    }
   };
   AppCache {
     target,
@@ -156,7 +277,114 @@ async fn read(
       checked_at: now,
     },
     versions,
+    domains,
+    account_id,
   }
+}
+
+fn write_app_cache(
+  c: &rusqlite::Connection,
+  app: &str,
+  cache: &AppCache,
+  data: &str,
+  adopt: bool,
+  write_expected: bool,
+) -> Result<bool, ApiError> {
+  let current_spec: Option<String> = c
+    .query_row(
+      "SELECT spec FROM resources WHERE kind = ?1 AND name = ?2",
+      rusqlite::params![crate::world::KIND_EDGE, app],
+      |r| r.get(0),
+    )
+    .optional()
+    .map_err(db::sql_err)?;
+  let Some(spec_json) = current_spec else {
+    return Ok(false);
+  };
+  let Ok(current) = serde_json::from_str::<EdgeAppSpec>(&spec_json)
+  else {
+    return Ok(false);
+  };
+  if target(app, &current) != cache.target {
+    return Ok(false);
+  }
+  db::put_edge_cache(c, &format!("app:{app}"), data)?;
+  let fresh = cache.live.exists && cache.live.error.is_none();
+  let active = cache.active();
+  if write_expected
+    && fresh
+    && !active.is_empty()
+    && (adopt
+      || !c
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM edge_expected WHERE app = ?1 AND target = ?2)",
+          rusqlite::params![app, cache.target],
+          |r| r.get::<_, bool>(0),
+        )
+        .map_err(db::sql_err)?)
+  {
+    let row = EdgeExpected {
+      target: cache.target.clone(),
+      versions: active,
+    };
+    db::put_edge_expected(c, app, &row)?;
+  }
+  Ok(true)
+}
+
+fn write_account_cache(
+  c: &rusqlite::Connection,
+  account: &str,
+  data: &str,
+) -> Result<bool, ApiError> {
+  let exists: bool = c
+    .query_row(
+      "SELECT EXISTS(SELECT 1 FROM accounts WHERE name = ?1)",
+      rusqlite::params![account],
+      |r| r.get(0),
+    )
+    .map_err(db::sql_err)?;
+  if !exists {
+    return Ok(false);
+  }
+  db::put_edge_cache(c, &format!("account:{account}"), data)?;
+  Ok(true)
+}
+
+async fn sync_app_inner(
+  state: &AppState,
+  snap: &Snapshot,
+  name: &str,
+  adopt: bool,
+  background_label: Option<&str>,
+) -> Result<(), ApiError> {
+  let spec = &snap
+    .world
+    .edge_apps
+    .get(name)
+    .ok_or_else(|| edge::edge_not_found(name))?
+    .spec;
+  let cache = read(snap, name, spec, snap.edge_cache.get(name)).await;
+  let data = serde_json::to_string(&cache).map_err(db::json_err)?;
+  let write = match background_label {
+    Some(label) => {
+      let Some(write) = state.core_move.background_write(label)
+      else {
+        return Ok(());
+      };
+      Some(write)
+    }
+    None => None,
+  };
+  let app = name.to_string();
+  state
+    .db
+    .call(move |c| {
+      let _write = write;
+      write_app_cache(c, &app, &cache, &data, adopt, true)?;
+      Ok(())
+    })
+    .await
 }
 
 /// 同步一个边缘应用。`adopt`：把现在的线上版本记为 Wharf 期望的版本
@@ -167,41 +395,26 @@ pub async fn sync_app(
   name: &str,
   adopt: bool,
 ) -> Result<(), ApiError> {
-  let spec = &snap
-    .world
-    .edge_apps
-    .get(name)
-    .ok_or_else(|| edge::edge_not_found(name))?
-    .spec;
-  let cache = read(snap, name, spec).await;
-  let data = serde_json::to_string(&cache).map_err(db::json_err)?;
-  let fresh = cache.live.exists && cache.live.error.is_none();
-  let record = fresh && !cache.active().is_empty();
-  let app = name.to_string();
-  let row = EdgeExpected {
-    target: cache.target.clone(),
-    versions: cache.active(),
-  };
-  state
-    .db
-    .call(move |c| {
-      db::put_edge_cache(c, &format!("app:{app}"), &data)?;
-      if record && (adopt || !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM edge_expected WHERE app = ?1 AND target = ?2)",
-        rusqlite::params![app, row.target], |r| r.get::<_, bool>(0),
-      ).map_err(db::sql_err)?) {
-        db::put_edge_expected(c, &app, &row)?;
-      }
-      Ok(())
-    })
-    .await
+  sync_app_inner(state, snap, name, adopt, None).await
 }
 
-/// 同步账号里的 Workers / Pages 项目列表。
-pub async fn sync_account(
+/// 后台/GET 路径同步边缘应用：仅在最终写库阶段短持 M4 `background_write`。
+pub async fn sync_app_background(
+  state: &AppState,
+  snap: &Snapshot,
+  name: &str,
+  adopt: bool,
+  label: &str,
+) -> Result<(), ApiError> {
+  sync_app_inner(state, snap, name, adopt, Some(label)).await
+}
+
+/// 后台/GET 路径同步账号项目列表：仅在最终写库阶段短持 M4 `background_write`。
+pub async fn sync_account_background(
   state: &AppState,
   snap: &Snapshot,
   account: &str,
+  label: &str,
 ) -> Result<Vec<EdgeProjectView>, ApiError> {
   let provider =
     snapshot::edge_provider(edge::account(snap, account)?)?;
@@ -224,10 +437,17 @@ pub async fn sync_account(
     .collect();
   let data =
     serde_json::to_string(&projects).map_err(db::json_err)?;
-  let key = format!("account:{account}");
+  let Some(write) = state.core_move.background_write(label) else {
+    return Ok(projects);
+  };
+  let account_name = account.to_string();
   state
     .db
-    .call(move |c| db::put_edge_cache(c, &key, &data))
+    .call(move |c| {
+      let _write = write;
+      write_account_cache(c, &account_name, &data)?;
+      Ok(())
+    })
     .await?;
   Ok(projects)
 }
@@ -250,16 +470,35 @@ pub fn mark_managed(snap: &Snapshot, list: &mut [EdgeProjectView]) {
 
 /// 定时任务：所有边缘应用和所有 Cloudflare 账号。
 pub async fn sync_all(state: &AppState) -> Result<(), ApiError> {
+  if state.core_move.frozen() {
+    return Ok(());
+  }
   let snap = snapshot::load(&state.db).await?;
   for name in snap.world.edge_apps.keys() {
-    if let Err(e) = sync_app(state, &snap, name, false).await {
+    if state.core_move.frozen() {
+      return Ok(());
+    }
+    if let Err(e) =
+      sync_app_background(state, &snap, name, false, "同步边缘应用")
+        .await
+    {
       tracing::warn!("同步边缘应用 {name} 失败：{e}");
     }
   }
   for account in
     snap.accounts.iter().filter(|a| a.kind == "cloudflare")
   {
-    if let Err(e) = sync_account(state, &snap, &account.name).await {
+    if state.core_move.frozen() {
+      return Ok(());
+    }
+    if let Err(e) = sync_account_background(
+      state,
+      &snap,
+      &account.name,
+      "同步边缘应用",
+    )
+    .await
+    {
       tracing::warn!(
         "同步账号 {} 的 Workers / Pages 失败：{e}",
         account.name
@@ -281,12 +520,17 @@ pub async fn refresh_after_rollback(
     .get(name)
     .ok_or_else(|| edge::edge_not_found(name))?
     .spec;
-  let cache = read(&snap, name, spec).await;
+  let cache =
+    read(&snap, name, spec, snap.edge_cache.get(name)).await;
   let data = serde_json::to_string(&cache).map_err(db::json_err)?;
-  let key = format!("app:{name}");
+  let app = name.to_string();
+  let cache_for_db = cache.clone();
   state
     .db
-    .call(move |c| db::put_edge_cache(c, &key, &data))
+    .call(move |c| {
+      write_app_cache(c, &app, &cache_for_db, &data, false, false)?;
+      Ok(())
+    })
     .await?;
   if let Some(error) = cache.live.error {
     return Err(ApiError::internal(error));
@@ -335,14 +579,9 @@ pub fn sync_if_stale(
     .edge_checked
     .get(&format!("app:{name}"))
     .is_none_or(|t| now_ms() - t > STALE.as_millis() as i64);
-  if !stale {
+  if !stale || state.core_move.frozen() {
     return;
   }
-  let Some(write) =
-    state.core_move.background_write("刷新边缘应用缓存")
-  else {
-    return;
-  };
   {
     let mut running = state
       .edge_syncing
@@ -356,9 +595,15 @@ pub fn sync_if_stale(
   let state = state.clone();
   let name = name.to_string();
   tokio::spawn(async move {
-    let _write = write;
     if let Ok(snap) = snapshot::load(&state.db).await
-      && let Err(e) = sync_app(&state, &snap, &name, false).await
+      && let Err(e) = sync_app_background(
+        &state,
+        &snap,
+        &name,
+        false,
+        "刷新边缘应用缓存",
+      )
+      .await
     {
       tracing::warn!("同步边缘应用 {name} 失败：{e}");
     }
@@ -401,6 +646,8 @@ mod tests {
           percentage: None,
         })
         .collect(),
+      domains: None,
+      account_id: None,
     }
   }
 
@@ -429,5 +676,83 @@ mod tests {
       ),
       None
     );
+  }
+
+  #[tokio::test]
+  async fn edge_sync_preserves_cache_on_error_detects_empty_active_and_skips_deleted_app()
+   {
+    // 1. 瞬态读失败保留上次版本、域名与账户 ID 缓存，仅更新 error。
+    let mut prev = cache(&["aaaaaaaa1"]);
+    prev.live.url = Some("https://w.demo.workers.dev".into());
+    prev.domains = Some(vec!["app.example.test".into()]);
+    prev.account_id = Some("0123456789abcdef0123456789abcdef".into());
+    let merged = merge_on_failure(
+      prev.target.clone(),
+      Some(&prev),
+      "请求超时".into(),
+      Utc::now(),
+    );
+    assert!(merged.live.exists);
+    assert_eq!(merged.live.error.as_deref(), Some("请求超时"));
+    assert_eq!(merged.versions.len(), 2);
+    assert_eq!(merged.domains, Some(vec!["app.example.test".into()]));
+    assert_eq!(merged.account_id, prev.account_id);
+
+    // 2. 线上无生效版本或期望为空均报漂移；远端缺失自定义域名也报漂移。
+    let expected = EdgeExpected {
+      target: "cf/worker/w".into(),
+      versions: "aaaaaaaa1".into(),
+    };
+    let empty_active = cache(&[]);
+    assert!(
+      drift("cf/worker/w", Some(&empty_active), Some(&expected))
+        .unwrap()
+        .contains("没有生效版本")
+    );
+    let empty_expected = EdgeExpected {
+      target: "cf/worker/w".into(),
+      versions: String::new(),
+    };
+    assert!(
+      drift(
+        "cf/worker/w",
+        Some(&cache(&["aaaaaaaa1"])),
+        Some(&empty_expected)
+      )
+      .unwrap()
+      .contains("尚未记录有效版本")
+    );
+    assert!(
+      domain_drift(
+        "cf/worker/w",
+        Some(&prev),
+        &["missing.example.test".into()]
+      )
+      .unwrap()
+      .contains("missing.example.test")
+    );
+    assert_eq!(
+      domain_drift(
+        "cf/worker/w",
+        Some(&prev),
+        &["APP.EXAMPLE.TEST".into()]
+      ),
+      None
+    );
+
+    // 3. 应用已被删除时写库直接跳过，不写回幽灵行。
+    let state = crate::rules::tests::test_state();
+    let data = serde_json::to_string(&prev).unwrap();
+    let wrote = state
+      .db
+      .call(move |c| {
+        write_app_cache(c, "w", &prev, &data, true, true)
+      })
+      .await
+      .unwrap();
+    assert!(!wrote);
+    let snap = snapshot::load(&state.db).await.unwrap();
+    assert!(!snap.edge_cache.contains_key("w"));
+    assert!(!snap.edge_expected.contains_key("w"));
   }
 }

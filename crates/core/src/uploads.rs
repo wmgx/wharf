@@ -47,8 +47,16 @@ pub const MAX_UPLOAD: usize = 512 * 1024 * 1024;
 const TOKEN_TTL: Duration = Duration::from_secs(30 * 60);
 /// 没被引用的包保留多久。
 const KEEP_UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
+/// 崩溃残留的 `.part` 临时文件保留多久后清理。
+const PART_MAX_AGE: Duration = Duration::from_secs(3600);
 /// 每个服务实例额外保留最近几个不同的上传代码包版本（即使超过 30 天，保证回滚与拉回代码）。
 const KEEP_VERSIONS_PER_SERVICE: usize = 5;
+/// `read_file` 单个目标文件大小上限（10 MiB）。
+const READ_FILE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// `read_file` 累计解压字节上限（128 MiB），防止 gzip 炸弹打满 CPU/内存。
+const READ_FILE_MAX_EXPANDED: u64 = 128 * 1024 * 1024;
+/// `read_file` 最多扫描的归档条目数。
+const READ_FILE_MAX_ENTRIES: usize = 50_000;
 
 /// 签发出去还没用掉的下载口令：口令 → (sha256, 过期时间)。
 #[derive(Default)]
@@ -109,30 +117,75 @@ pub fn exists(state: &AppState, sha256: &str) -> bool {
   file(state, sha256).is_file()
 }
 
-/// 从代码包里读一个文本文件（单文件 Worker），最大 10 MiB。
-pub fn read_file(
-  state: &AppState,
+struct LimitedReader<R> {
+  inner: R,
+  remaining: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+  fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    if self.remaining == 0 {
+      let mut probe = [0u8; 1];
+      if self.inner.read(&mut probe)? > 0 {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::InvalidData,
+          "DECOMPRESSED_LIMIT_EXCEEDED",
+        ));
+      }
+      return Ok(0);
+    }
+    let cap = buf.len().min(self.remaining as usize);
+    let n = self.inner.read(&mut buf[..cap])?;
+    self.remaining -= n as u64;
+    Ok(n)
+  }
+}
+
+fn read_file_io_error(
+  archive: &FsPath,
+  err: std::io::Error,
+) -> ApiError {
+  if err.kind() == std::io::ErrorKind::InvalidData
+    && err.to_string().contains("DECOMPRESSED_LIMIT_EXCEEDED")
+  {
+    return ApiError::invalid("代码包解压体积超过上限");
+  }
+  io_error(archive, err)
+}
+
+fn read_file_from_archive(
+  archive: &FsPath,
   sha256: &str,
-  path: &str,
+  want: &str,
+  max_expanded: u64,
+  max_entries: usize,
 ) -> Result<String, ApiError> {
   use std::io::Read;
-  const MAX: u64 = 10 * 1024 * 1024;
-  let archive = file(state, sha256);
-  let f = std::fs::File::open(&archive).map_err(|_| {
+  let f = std::fs::File::open(archive).map_err(|_| {
     ApiError::invalid(format!(
       "代码包 {} 不在控制面上",
       &sha256[..12]
     ))
     .with_hint("重新执行 wharf edge deploy 上传")
   })?;
-  let want = path.trim_start_matches("./");
-  let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(f));
-  let entries = tar.entries().map_err(|e| io_error(&archive, e))?;
-  for entry in entries {
-    let entry = entry.map_err(|e| io_error(&archive, e))?;
+  let reader = LimitedReader {
+    inner: flate2::read::GzDecoder::new(f),
+    remaining: max_expanded,
+  };
+  let mut tar = tar::Archive::new(reader);
+  let entries =
+    tar.entries().map_err(|e| read_file_io_error(archive, e))?;
+  for (seen, entry) in entries.enumerate() {
+    if seen >= max_entries {
+      return Err(ApiError::invalid("代码包内文件数超过上限"));
+    }
+    let entry = entry.map_err(|e| read_file_io_error(archive, e))?;
     let name = entry
       .path()
-      .map_err(|e| io_error(&archive, e))?
+      .map_err(|e| read_file_io_error(archive, e))?
       .to_string_lossy()
       .trim_start_matches("./")
       .to_string();
@@ -142,16 +195,47 @@ pub fn read_file(
     if !entry.header().entry_type().is_file() {
       return Err(ApiError::invalid(format!("{want} 不是普通文件")));
     }
-    if entry.size() > MAX {
+    if entry.size() > READ_FILE_MAX_BYTES {
       return Err(ApiError::invalid(format!("{want} 超过 10 MiB")));
     }
-    let mut text = String::new();
-    entry.take(MAX).read_to_string(&mut text).map_err(|_| {
+    let mut bytes = Vec::new();
+    entry
+      .take(READ_FILE_MAX_BYTES + 1)
+      .read_to_end(&mut bytes)
+      .map_err(|e| read_file_io_error(archive, e))?;
+    if bytes.len() as u64 > READ_FILE_MAX_BYTES {
+      return Err(ApiError::invalid(format!("{want} 超过 10 MiB")));
+    }
+    return String::from_utf8(bytes).map_err(|_| {
       ApiError::invalid(format!("{want} 不是 UTF-8 文本"))
-    })?;
-    return Ok(text);
+    });
   }
   Err(ApiError::invalid(format!("代码包里没有 {want}")))
+}
+
+/// 从代码包里读一个文本文件（单文件 Worker），在阻塞线程池解压并限制累计解压体积。
+pub async fn read_file(
+  state: &AppState,
+  sha256: &str,
+  path: &str,
+) -> Result<String, ApiError> {
+  check_sha(sha256)?;
+  let archive = file(state, sha256);
+  let sha = sha256.to_string();
+  let want = path.trim_start_matches("./").to_string();
+  tokio::task::spawn_blocking(move || {
+    read_file_from_archive(
+      &archive,
+      &sha,
+      &want,
+      READ_FILE_MAX_EXPANDED,
+      READ_FILE_MAX_ENTRIES,
+    )
+  })
+  .await
+  .map_err(|e| {
+    ApiError::internal(format!("读取代码包任务异常结束：{e}"))
+  })?
 }
 
 /// `GET /api/uploads/{sha256}`：CLI 上传前先问，已有就不用再传。
@@ -512,9 +596,32 @@ pub async fn cleanup(state: &AppState) -> Result<(), ApiError> {
   cleanup_with_age(state, KEEP_UNUSED).await
 }
 
+fn entry_older_than(
+  entry: &std::fs::DirEntry,
+  max_age: Duration,
+) -> bool {
+  if max_age.is_zero() {
+    return true;
+  }
+  entry
+    .metadata()
+    .and_then(|m| m.modified())
+    .ok()
+    .and_then(|t| SystemTime::now().duration_since(t).ok())
+    .is_some_and(|age| age > max_age)
+}
+
 async fn cleanup_with_age(
   state: &AppState,
   max_age: Duration,
+) -> Result<(), ApiError> {
+  cleanup_with_ages(state, max_age, max_age.min(PART_MAX_AGE)).await
+}
+
+async fn cleanup_with_ages(
+  state: &AppState,
+  max_age: Duration,
+  part_max_age: Duration,
 ) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let since = crate::db::now_ms() - KEEP_UNUSED.as_millis() as i64;
@@ -546,20 +653,17 @@ async fn cleanup_with_age(
   };
   for entry in entries.filter_map(Result::ok) {
     let name = entry.file_name().to_string_lossy().to_string();
+    if name.ends_with(".part") {
+      if entry_older_than(&entry, part_max_age) {
+        tracing::info!("删除遗留的未完成上传文件 {name}");
+        let _ = std::fs::remove_file(entry.path());
+      }
+      continue;
+    }
     let Some(sha) = name.strip_suffix(".tar.gz") else {
       continue;
     };
-    let old = if max_age.is_zero() {
-      true
-    } else {
-      entry
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age > max_age)
-    };
-    if old && !keep.contains(sha) {
+    if entry_older_than(&entry, max_age) && !keep.contains(sha) {
       tracing::info!("删除不再使用的代码包 {sha}");
       let _ = std::fs::remove_file(entry.path());
     }
@@ -878,5 +982,94 @@ mod security_tests {
       wharf_api_types::ErrorCode::InvalidInput
     );
     assert!(git_err.hint.unwrap().contains("git clone"));
+  }
+
+  #[tokio::test]
+  async fn uploads_cleanup_removes_stale_parts_and_read_file_caps_expansion()
+   {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = crate::rules::tests::test_state();
+    Arc::get_mut(&mut state).unwrap().data_dir =
+      temp.path().to_path_buf();
+    std::fs::create_dir_all(dir(&state)).unwrap();
+
+    // 1. 新鲜 .part 保留，超期 .part 清理。
+    let part = dir(&state).join(".deadbeef.1234.part");
+    std::fs::write(&part, b"partial").unwrap();
+    cleanup_with_ages(
+      &state,
+      Duration::from_secs(3600),
+      Duration::from_secs(3600),
+    )
+    .await
+    .unwrap();
+    assert!(part.exists());
+    cleanup_with_ages(
+      &state,
+      Duration::from_secs(3600),
+      Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(!part.exists());
+
+    // 2. 非法 sha256 不 panic，返回 InvalidInput。
+    let err =
+      read_file(&state, "short", "index.js").await.unwrap_err();
+    assert_eq!(err.code, wharf_api_types::ErrorCode::InvalidInput);
+
+    // 3. 累计解压字节上限与条目上限生效。
+    let make_tar = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+      let gz = flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+      );
+      let mut builder = tar::Builder::new(gz);
+      for (name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *data).unwrap();
+      }
+      builder.into_inner().unwrap().finish().unwrap()
+    };
+    let big = vec![b'0'; 64 * 1024];
+    let archive_bytes = make_tar(&[
+      ("filler.bin", &big),
+      ("index.js", b"export default {}"),
+    ]);
+    let sha = hex::encode(Sha256::digest(&archive_bytes));
+    let archive_path = file(&state, &sha);
+    std::fs::write(&archive_path, &archive_bytes).unwrap();
+
+    assert_eq!(
+      read_file(&state, &sha, "index.js").await.unwrap(),
+      "export default {}"
+    );
+    let cap_err = read_file_from_archive(
+      &archive_path,
+      &sha,
+      "index.js",
+      4096,
+      100,
+    )
+    .unwrap_err();
+    assert!(
+      cap_err.message.contains("解压体积超过上限"),
+      "{cap_err:?}"
+    );
+
+    let entry_err = read_file_from_archive(
+      &archive_path,
+      &sha,
+      "index.js",
+      1024 * 1024,
+      1,
+    )
+    .unwrap_err();
+    assert!(
+      entry_err.message.contains("文件数超过上限"),
+      "{entry_err:?}"
+    );
   }
 }

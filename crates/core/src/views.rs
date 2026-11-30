@@ -1027,10 +1027,11 @@ pub fn edge_view(snap: &Snapshot, name: &str) -> Option<EdgeAppView> {
     spec: row.spec.clone(),
     version: row.version,
     live: cache.map(|c| c.live.clone()),
-    drift: crate::edge_sync::drift(
+    drift: crate::edge_sync::combined_drift(
       &target,
       cache,
       snap.edge_expected.get(name),
+      &row.spec.domains,
     ),
   })
 }

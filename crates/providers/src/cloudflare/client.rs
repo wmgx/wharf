@@ -28,9 +28,8 @@ pub struct Zone {
   pub name: String,
 }
 
-/// `errors[].message` of a Cloudflare error body, shortened.
-fn cf_errors(body: &str) -> Option<String> {
-  let data: Value = serde_json::from_str(body).ok()?;
+/// `errors[].message` of a Cloudflare JSON body, shortened.
+fn cf_errors_value(data: &Value) -> Option<String> {
   let messages: Vec<String> = data["errors"]
     .as_array()?
     .iter()
@@ -47,6 +46,108 @@ fn cf_errors(body: &str) -> Option<String> {
   }
   let joined = messages.join("；");
   Some(joined.chars().take(400).collect())
+}
+
+/// `errors[].message` of a Cloudflare error body, shortened.
+fn cf_errors(body: &str) -> Option<String> {
+  let data: Value = serde_json::from_str(body).ok()?;
+  cf_errors_value(&data)
+}
+
+fn escape_multipart_param(value: &str) -> String {
+  let mut out = String::with_capacity(value.len());
+  for ch in value.chars() {
+    match ch {
+      '\r' | '\n' | '\0' => {}
+      '\\' => out.push_str("\\\\"),
+      '"' => out.push_str("\\\""),
+      _ => out.push(ch),
+    }
+  }
+  out
+}
+
+fn sanitize_header_value(value: &str) -> String {
+  value
+    .chars()
+    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+    .collect()
+}
+
+fn build_multipart_body(
+  parts: &[(&str, &str, &str, &[u8])],
+) -> (String, Vec<u8>) {
+  // 边界取所有分片元信息与内容的哈希，不会和内容本身冲突。
+  let boundary = {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for (name, filename, content_type, data) in parts {
+      h.update(name.as_bytes());
+      h.update([0]);
+      h.update(filename.as_bytes());
+      h.update([0]);
+      h.update(content_type.as_bytes());
+      h.update([0]);
+      h.update(data);
+    }
+    format!("wharf-{}", &hex::encode(h.finalize())[..32])
+  };
+  let cap: usize = parts
+    .iter()
+    .map(|(n, f, ct, d)| n.len() + f.len() + ct.len() + d.len() + 128)
+    .sum::<usize>()
+    + boundary.len()
+    + 16;
+  let mut body = Vec::with_capacity(cap);
+  for (name, filename, content_type, data) in parts {
+    let name = escape_multipart_param(name);
+    let filename = escape_multipart_param(filename);
+    let content_type = sanitize_header_value(content_type);
+    body.extend_from_slice(
+      format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+      )
+      .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\r\n");
+  }
+  body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+  (boundary, body)
+}
+
+fn retry_delay(
+  attempt: u32,
+  headers: Option<&reqwest::header::HeaderMap>,
+) -> Duration {
+  let secs = headers
+    .and_then(|h| h.get("retry-after"))
+    .and_then(|v| v.to_str().ok())
+    .and_then(|v| v.parse::<u64>().ok())
+    .unwrap_or(1 << attempt)
+    .min(10);
+  Duration::from_secs(secs)
+}
+
+fn page_done(
+  data: &Value,
+  page: u64,
+  items_len: usize,
+  default_per_page: usize,
+) -> bool {
+  if items_len == 0 {
+    return true;
+  }
+  if let Some(total_pages) =
+    data["result_info"]["total_pages"].as_u64()
+  {
+    return page >= total_pages;
+  }
+  let per_page = data["result_info"]["per_page"]
+    .as_u64()
+    .filter(|&n| n > 0)
+    .map_or(default_per_page, |n| n as usize);
+  items_len < per_page
 }
 
 fn malformed(detail: &str) -> ProviderError {
@@ -97,6 +198,22 @@ impl CloudflareClient {
     format!("https://api.cloudflare.com/client/v4{path}")
   }
 
+  fn rejected_success_false(
+    &self,
+    method: &Method,
+    path: &str,
+    data: &Value,
+  ) -> ProviderError {
+    let reason = cf_errors_value(data)
+      .map(|r| format!("（Cloudflare：{}）", redact(&r, &self.token)))
+      .unwrap_or_default();
+    ProviderError::new(
+      code::PROVIDER_REJECTED,
+      format!("Cloudflare 拒绝了这个操作{reason}"),
+    )
+    .with_detail(format!("success=false on {method} {path}"))
+  }
+
   async fn request(
     &self,
     method: Method,
@@ -105,7 +222,7 @@ impl CloudflareClient {
   ) -> Result<Value> {
     let mut attempt = 0u32;
     loop {
-      let response = self
+      let response = match self
         .client
         .send(|c| {
           let req = c
@@ -117,22 +234,25 @@ impl CloudflareClient {
           }
         })
         .await
-        .map_err(|e| self.send_error(e))?;
+      {
+        Ok(resp) => resp,
+        Err(_) if method == Method::GET && attempt < 2 => {
+          let delay = retry_delay(attempt, None);
+          attempt += 1;
+          tokio::time::sleep(delay).await;
+          continue;
+        }
+        Err(e) => return Err(self.send_error(e)),
+      };
       let status = response.status();
       if method == Method::GET
         && attempt < 2
         && (status == StatusCode::TOO_MANY_REQUESTS
           || status.is_server_error())
       {
-        let delay = response
-          .headers()
-          .get("retry-after")
-          .and_then(|v| v.to_str().ok())
-          .and_then(|v| v.parse::<u64>().ok())
-          .unwrap_or(1 << attempt)
-          .min(10);
+        let delay = retry_delay(attempt, Some(response.headers()));
         attempt += 1;
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        tokio::time::sleep(delay).await;
         continue;
       }
       if !status.is_success() {
@@ -140,10 +260,18 @@ impl CloudflareClient {
           self.http_error(status, &method, path, response).await,
         );
       }
-      let text = response
-        .text()
-        .await
-        .map_err(|e| malformed(&e.without_url().to_string()))?;
+      let text = match response.text().await {
+        Ok(text) => text,
+        Err(_) if method == Method::GET && attempt < 2 => {
+          let delay = retry_delay(attempt, None);
+          attempt += 1;
+          tokio::time::sleep(delay).await;
+          continue;
+        }
+        Err(e) => {
+          return Err(malformed(&e.without_url().to_string()));
+        }
+      };
       // 有的删除接口（例如 Workers 自定义域名）成功时返回空内容。
       if text.trim().is_empty() && method == Method::DELETE {
         return Ok(Value::Null);
@@ -152,11 +280,7 @@ impl CloudflareClient {
         .map_err(|e| malformed(&e.to_string()))?;
       if data["success"] != true {
         return Err(
-          ProviderError::new(
-            code::PROVIDER_REJECTED,
-            "Cloudflare 拒绝了这个操作",
-          )
-          .with_detail(format!("success=false on {method} {path}")),
+          self.rejected_success_false(&method, path, &data),
         );
       }
       return Ok(data);
@@ -226,21 +350,49 @@ impl CloudflareClient {
 
   /// GET a non-JSON body (eg. a Worker script).
   pub async fn get_text(&self, path: &str) -> Result<String> {
-    let response = self
-      .client
-      .send(|c| c.get(self.endpoint(path)).bearer_auth(&self.token))
-      .await
-      .map_err(|e| self.send_error(e))?;
-    let status = response.status();
-    if !status.is_success() {
-      return Err(
-        self.http_error(status, &Method::GET, path, response).await,
-      );
+    let mut attempt = 0u32;
+    loop {
+      let response = match self
+        .client
+        .send(|c| c.get(self.endpoint(path)).bearer_auth(&self.token))
+        .await
+      {
+        Ok(resp) => resp,
+        Err(_) if attempt < 2 => {
+          let delay = retry_delay(attempt, None);
+          attempt += 1;
+          tokio::time::sleep(delay).await;
+          continue;
+        }
+        Err(e) => return Err(self.send_error(e)),
+      };
+      let status = response.status();
+      if attempt < 2
+        && (status == StatusCode::TOO_MANY_REQUESTS
+          || status.is_server_error())
+      {
+        let delay = retry_delay(attempt, Some(response.headers()));
+        attempt += 1;
+        tokio::time::sleep(delay).await;
+        continue;
+      }
+      if !status.is_success() {
+        return Err(
+          self.http_error(status, &Method::GET, path, response).await,
+        );
+      }
+      match response.text().await {
+        Ok(text) => return Ok(text),
+        Err(_) if attempt < 2 => {
+          let delay = retry_delay(attempt, None);
+          attempt += 1;
+          tokio::time::sleep(delay).await;
+        }
+        Err(e) => {
+          return Err(malformed(&e.without_url().to_string()));
+        }
+      }
     }
-    response
-      .text()
-      .await
-      .map_err(|e| malformed(&e.without_url().to_string()))
   }
 
   /// `multipart/form-data` upload. Parts: (name, filename, content type, body).
@@ -250,36 +402,19 @@ impl CloudflareClient {
     path: &str,
     parts: &[(&str, &str, &str, &[u8])],
   ) -> Result<Value> {
-    // 边界取内容的哈希，不会和内容本身冲突。
-    let boundary = {
-      use sha2::Digest;
-      let mut h = sha2::Sha256::new();
-      parts.iter().for_each(|p| h.update(p.3));
-      format!("wharf-{}", &hex::encode(h.finalize())[..32])
-    };
-    let mut body = Vec::new();
-    for (name, filename, content_type, data) in parts {
-      body.extend_from_slice(
-        format!(
-          "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
-        )
-        .as_bytes(),
-      );
-      body.extend_from_slice(data);
-      body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let (boundary, body) = build_multipart_body(parts);
+    let url = self.endpoint(path);
+    let req_method = method.clone();
+    let content_type =
+      format!("multipart/form-data; boundary={boundary}");
     let response = self
       .client
-      .send(|c| {
-        c.request(method.clone(), self.endpoint(path))
+      .send(move |c| {
+        c.request(req_method, url)
           .bearer_auth(&self.token)
-          .header(
-            "content-type",
-            format!("multipart/form-data; boundary={boundary}"),
-          )
+          .header("content-type", content_type)
           .timeout(Duration::from_secs(120))
-          .body(body.clone())
+          .body(body)
       })
       .await
       .map_err(|e| self.send_error(e))?;
@@ -294,13 +429,7 @@ impl CloudflareClient {
       .await
       .map_err(|e| malformed(&e.without_url().to_string()))?;
     if data["success"] != true {
-      return Err(
-        ProviderError::new(
-          code::PROVIDER_REJECTED,
-          "Cloudflare 拒绝了这个操作",
-        )
-        .with_detail(format!("success=false on {method} {path}")),
-      );
+      return Err(self.rejected_success_false(&method, path, &data));
     }
     Ok(data)
   }
@@ -317,15 +446,13 @@ impl CloudflareClient {
 
   /// True if the error is a provider 404 (`GET` of a missing object).
   pub fn is_not_found(error: &ProviderError) -> bool {
-    error
-      .detail
-      .as_deref()
-      .is_some_and(|d| d.starts_with("HTTP 404 "))
+    error.is_not_found()
   }
 
   /// All zones the token can access.
   pub async fn list_zones(&self) -> Result<Vec<Zone>> {
     let mut zones = Vec::new();
+    let mut prev_page: Option<Vec<Value>> = None;
     for page in 1..=200 {
       let data = self
         .request(
@@ -337,6 +464,11 @@ impl CloudflareClient {
       let items = data["result"]
         .as_array()
         .ok_or_else(|| malformed("zones result is not an array"))?;
+      if data["result_info"]["total_pages"].as_u64().is_none()
+        && prev_page.as_deref() == Some(items.as_slice())
+      {
+        return Ok(zones);
+      }
       for item in items {
         if let (Some(id), Some(name)) =
           (item["id"].as_str(), item["name"].as_str())
@@ -347,13 +479,10 @@ impl CloudflareClient {
           });
         }
       }
-      if items.len() < 50
-        || data["result_info"]["total_pages"]
-          .as_u64()
-          .is_some_and(|n| page >= n)
-      {
+      if page_done(&data, page, items.len(), 50) {
         return Ok(zones);
       }
+      prev_page = Some(items.clone());
     }
     Err(
       ProviderError::new(
@@ -372,6 +501,7 @@ impl CloudflareClient {
   ) -> Result<Vec<Value>> {
     let zone = segment(zone)?;
     let mut records = Vec::new();
+    let mut prev_page: Option<Vec<Value>> = None;
     for page in 1..=1000 {
       let data = self
         .request(
@@ -386,6 +516,11 @@ impl CloudflareClient {
       let items = data["result"]
         .as_array()
         .ok_or_else(|| malformed("dns result is not an array"))?;
+      if data["result_info"]["total_pages"].as_u64().is_none()
+        && prev_page.as_deref() == Some(items.as_slice())
+      {
+        return Ok(records);
+      }
       // Enforce exact host matching locally even if provider filtering changes.
       records.extend(
         items
@@ -399,13 +534,10 @@ impl CloudflareClient {
           })
           .cloned(),
       );
-      if items.len() < 100
-        || data["result_info"]["total_pages"]
-          .as_u64()
-          .is_some_and(|n| page >= n)
-      {
+      if page_done(&data, page, items.len(), 100) {
         return Ok(records);
       }
+      prev_page = Some(items.clone());
     }
     Err(
       ProviderError::new(
@@ -423,6 +555,7 @@ impl CloudflareClient {
   ) -> Result<Vec<Value>> {
     let zone = segment(zone)?;
     let mut records = Vec::new();
+    let mut prev_page: Option<Vec<Value>> = None;
     for page in 1..=200 {
       let data = self
         .request(
@@ -436,14 +569,16 @@ impl CloudflareClient {
       let items = data["result"]
         .as_array()
         .ok_or_else(|| malformed("dns result is not an array"))?;
-      records.extend(items.iter().cloned());
-      if items.len() < 100
-        || data["result_info"]["total_pages"]
-          .as_u64()
-          .is_some_and(|n| page >= n)
+      if data["result_info"]["total_pages"].as_u64().is_none()
+        && prev_page.as_deref() == Some(items.as_slice())
       {
         return Ok(records);
       }
+      records.extend(items.iter().cloned());
+      if page_done(&data, page, items.len(), 100) {
+        return Ok(records);
+      }
+      prev_page = Some(items.clone());
     }
     Err(
       ProviderError::new(
@@ -512,13 +647,47 @@ impl CloudflareClient {
     Ok(())
   }
 
-  async fn list_pages(
+  pub async fn list_pages(
     &self,
     path: &str,
     what: &str,
   ) -> Result<Vec<Value>> {
+    self.list_pages_inner(path, None, what).await
+  }
+
+  /// 分页读取 `result.<field>` 数组（例如 Workers versions 的 `result.items`）。
+  pub async fn list_pages_field(
+    &self,
+    path: &str,
+    field: &str,
+    what: &str,
+  ) -> Result<Vec<Value>> {
+    self.list_pages_inner(path, Some(field), what).await
+  }
+
+  /// 分页读取 `result.<field>` 数组；对象不存在（404）返回 `Ok(None)`。
+  pub async fn list_pages_field_opt(
+    &self,
+    path: &str,
+    field: &str,
+    what: &str,
+  ) -> Result<Option<Vec<Value>>> {
+    match self.list_pages_inner(path, Some(field), what).await {
+      Ok(list) => Ok(Some(list)),
+      Err(e) if Self::is_not_found(&e) => Ok(None),
+      Err(e) => Err(e),
+    }
+  }
+
+  async fn list_pages_inner(
+    &self,
+    path: &str,
+    field: Option<&str>,
+    what: &str,
+  ) -> Result<Vec<Value>> {
     let sep = if path.contains('?') { '&' } else { '?' };
     let mut all = Vec::new();
+    let mut prev_page: Option<Vec<Value>> = None;
     for page in 1..=200 {
       let data = self
         .request(
@@ -527,17 +696,23 @@ impl CloudflareClient {
           None,
         )
         .await?;
-      let items = data["result"].as_array().ok_or_else(|| {
+      let items = match field {
+        Some(f) => data["result"][f].as_array(),
+        None => data["result"].as_array(),
+      }
+      .ok_or_else(|| {
         malformed(&format!("{what} result is not an array"))
       })?;
-      all.extend(items.iter().cloned());
-      if items.len() < 50
-        || data["result_info"]["total_pages"]
-          .as_u64()
-          .is_some_and(|n| page >= n)
+      if data["result_info"]["total_pages"].as_u64().is_none()
+        && prev_page.as_deref() == Some(items.as_slice())
       {
         return Ok(all);
       }
+      all.extend(items.iter().cloned());
+      if page_done(&data, page, items.len(), 50) {
+        return Ok(all);
+      }
+      prev_page = Some(items.clone());
     }
     Err(
       ProviderError::new(
@@ -613,6 +788,23 @@ impl CloudflareClient {
         "tunnels",
       )
       .await
+  }
+
+  pub async fn get_tunnel_config(
+    &self,
+    account: &str,
+    tunnel: &str,
+  ) -> Result<Option<Value>> {
+    let path = format!(
+      "/accounts/{}/cfd_tunnel/{}/configurations",
+      segment(account)?,
+      segment(tunnel)?
+    );
+    match self.request(Method::GET, &path, None).await {
+      Ok(data) => Ok(Some(data["result"]["config"].clone())),
+      Err(e) if Self::is_not_found(&e) => Ok(None),
+      Err(e) => Err(e),
+    }
   }
 
   pub async fn put_tunnel_config(
