@@ -182,11 +182,8 @@ pub(crate) fn reconcile_ports(
       gateway_ports.push((name.clone(), String::new(), 0));
       continue;
     }
-    for (proto, port) in [
-      ("tcp", g.spec.http_port.unwrap_or(80)),
-      ("tcp", g.spec.https_port.unwrap_or(443)),
-      ("udp", g.spec.https_port.unwrap_or(443)),
-    ] {
+    for (port, udp) in crate::world::gateway_ports(&g.spec) {
+      let proto = if udp { "udp" } else { "tcp" };
       gateway_ports.push((name.clone(), proto.into(), port));
       expected
         .entry((proto.into(), port))

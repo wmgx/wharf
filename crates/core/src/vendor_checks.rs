@@ -971,18 +971,22 @@ mod tests {
       reqwest::StatusCode::FORBIDDEN,
       reqwest::StatusCode::NOT_FOUND,
     ] {
-      let acl = policy_error(ReadError::Http(code));
+      let acl = policy_error(ReadError::Http(code, None));
       assert_eq!(acl.status, "OAuth 客户端缺少读取策略文件的权限");
       assert_eq!(acl.hint.as_deref(), Some(POLICY_SCOPE));
 
-      let policy =
-        policy_check("Tailscale OAuth", Err(ReadError::Http(code)));
+      let policy = policy_check(
+        "Tailscale OAuth",
+        Err(ReadError::Http(code, None)),
+      );
       assert_eq!(policy.status, CheckStatus::Skip);
       assert!(policy.detail.contains("缺少读取策略文件的权限"));
       assert!(policy.detail.contains(POLICY_SCOPE));
 
-      let devices =
-        devices_check("Tailscale OAuth", Err(ReadError::Http(code)));
+      let devices = devices_check(
+        "Tailscale OAuth",
+        Err(ReadError::Http(code, None)),
+      );
       assert_eq!(devices.status, CheckStatus::Bad);
       assert!(devices.detail.contains("缺少读取设备的权限"));
       assert!(devices.detail.contains(DEVICE_SCOPE));
@@ -990,6 +994,7 @@ mod tests {
 
     let acl_500 = policy_error(ReadError::Http(
       reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+      None,
     ));
     assert_eq!(acl_500.status, "Tailscale API 返回 HTTP 500");
     assert!(acl_500.hint.is_none());
@@ -998,6 +1003,7 @@ mod tests {
       "Tailscale OAuth",
       Err(ReadError::Http(
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        None,
       )),
     );
     assert_eq!(policy_500.status, CheckStatus::Warn);
@@ -1018,18 +1024,20 @@ mod tests {
     assert!(transient_view.hint.is_none());
 
     let (denied_view, denied_ttl) = access_token_acl_view(
-      ReadError::Http(reqwest::StatusCode::UNAUTHORIZED),
+      ReadError::Http(reqwest::StatusCode::UNAUTHORIZED, None),
     );
     assert_eq!(denied_ttl, ACL_TTL);
     assert_eq!(denied_view.hint.as_deref(), Some(OAUTH_SETUP));
 
-    let (_, policy_500_ttl) = policy_acl_result(Err(
-      ReadError::Http(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
-    ));
+    let (_, policy_500_ttl) =
+      policy_acl_result(Err(ReadError::Http(
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+      )));
     assert_eq!(policy_500_ttl, ACL_ERROR_TTL);
 
     let (_, policy_scope_ttl) = policy_acl_result(Err(
-      ReadError::Http(reqwest::StatusCode::FORBIDDEN),
+      ReadError::Http(reqwest::StatusCode::FORBIDDEN, None),
     ));
     assert_eq!(policy_scope_ttl, ACL_TTL);
   }

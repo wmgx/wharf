@@ -74,8 +74,13 @@ pub async fn remove(
         ])
         .timeout(QUICK)
         .run(ctx)
-        .await?
-        .check("docker inspect")?;
+        .await?;
+      if !r.success {
+        if is_missing_container(&r.stderr) {
+          continue;
+        }
+        r.check("docker inspect")?;
+      }
       for v in named_volumes(&r.stdout) {
         if !vols.contains(&v) {
           vols.push(v);
@@ -84,13 +89,18 @@ pub async fn remove(
     }
   }
   for i in &targets {
-    docker
-      .cmd()
-      .args(["rm", "-f", &i.id])
-      .timeout(QUICK)
-      .run(ctx)
-      .await?
-      .check("docker rm")?;
+    let mut args = vec!["rm", "-f"];
+    if volumes {
+      args.push("-v");
+    }
+    args.push(&i.id);
+    let r = docker.cmd().args(args).timeout(QUICK).run(ctx).await?;
+    if !r.success {
+      if is_missing_container(&r.stderr) {
+        continue;
+      }
+      r.check("docker rm")?;
+    }
     out.containers.push(i.name.clone());
   }
   for v in vols {
@@ -100,13 +110,23 @@ pub async fn remove(
       .timeout(QUICK)
       .run(ctx)
       .await?;
-    if r.success {
+    if r.success || is_missing_volume(&r.stderr) {
       out.volumes.push(v);
     } else {
       out.kept_volumes.push(v);
     }
   }
   Ok(out)
+}
+
+fn is_missing_container(stderr: &str) -> bool {
+  let lower = stderr.to_ascii_lowercase();
+  lower.contains("no such container")
+    || lower.contains("no such object")
+}
+
+fn is_missing_volume(stderr: &str) -> bool {
+  stderr.to_ascii_lowercase().contains("no such volume")
 }
 
 fn labels(container: &Json) -> BTreeMap<&str, &str> {
@@ -1107,5 +1127,64 @@ esac
     assert!(
       log.ends_with(" up --no-start --remove-orphans --pull never\n")
     );
+  }
+
+  #[tokio::test]
+  async fn remove_passes_v_and_continues_after_missing_container() {
+    let (dir, docker) = fake_docker(
+      r#"
+echo "$*" >> log
+case "$1:$2:$3:$4" in
+  inspect:*:*)
+    for last in "$@"; do :; done
+    case "$last" in
+      gone)
+        if [ -f seen_gone ]; then
+          echo 'Error response from daemon: No such container: gone' >&2
+          exit 1
+        fi
+        touch seen_gone
+        printf '{"Id":"id-gone","Name":"/gone","Config":{"Image":"nginx","Labels":null},"HostConfig":{"RestartPolicy":{"Name":"no"}},"Mounts":[],"State":{"Status":"exited","Running":false}}\n'
+        ;;
+      alive)
+        printf '{"Id":"id-alive","Name":"/alive","Config":{"Image":"nginx","Labels":null},"HostConfig":{"RestartPolicy":{"Name":"no"}},"Mounts":[],"State":{"Status":"running","Running":true}}\n'
+        ;;
+      id-gone)
+        echo 'Error response from daemon: No such container: id-gone' >&2
+        exit 1
+        ;;
+      id-alive)
+        printf 'named_vol,\n'
+        ;;
+    esac
+    ;;
+  rm:-f:-v:id-gone)
+    echo 'Error response from daemon: No such container: id-gone' >&2
+    exit 1
+    ;;
+  rm:-f:-v:id-alive)
+    exit 0
+    ;;
+  volume:rm:named_vol:*)
+    echo 'Error response from daemon: No such volume: named_vol' >&2
+    exit 1
+    ;;
+esac
+"#,
+    );
+    let removed = remove(
+      &docker,
+      &["gone".into(), "alive".into()],
+      true,
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed.containers, vec!["alive"]);
+    assert_eq!(removed.volumes, vec!["named_vol"]);
+    assert!(removed.kept_volumes.is_empty());
+    let log =
+      std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.contains("rm -f -v id-alive"));
   }
 }

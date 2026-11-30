@@ -2112,6 +2112,18 @@ pub struct TaskSpec {
   pub notify_on_change: bool,
 }
 
+/// `PUT /api/tasks/{name}` 的响应：扁平展开 `TaskSpec`（空警告时与旧响应字节一致），
+/// 并附带需要提醒用户的提示（如脚本任务更换服务器时不自动迁移持久数据）。
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct TaskPutResult {
+  #[serde(flatten)]
+  pub spec: TaskSpec,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub warnings: Vec<String>,
+}
+
 fn default_task_timeout() -> u64 {
   600
 }

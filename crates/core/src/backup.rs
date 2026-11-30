@@ -313,7 +313,13 @@ pub(crate) fn job(
       .world
       .servers
       .get(server)
-      .map(snapshot::pull_policy)
+      .and_then(|row| match snap.pull_policy(row) {
+        Ok(policy) => Some(policy),
+        Err(e) => {
+          tracing::warn!("解析服务器 {server} 镜像源配置失败：{e}");
+          None
+        }
+      })
       .unwrap_or(wharf_api_types::agent::PullPolicy {
         mirrors: Default::default(),
         mirrors_only: false,
@@ -500,7 +506,7 @@ pub(crate) async fn deploy_server(
         project: project.to_string(),
         compose,
         hash,
-        pull: snapshot::pull_policy(&snap.world.servers[&w.target]),
+        pull: snap.pull_policy(&snap.world.servers[&w.target])?,
         pull_missing_only: false,
         retire: None,
         rollback: false,

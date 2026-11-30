@@ -600,4 +600,54 @@ mod tests {
     );
     assert!(decode_perms("read,nope").is_none());
   }
+
+  #[tokio::test]
+  async fn rejected_token_does_not_update_last_used_at() {
+    let state = crate::rules::tests::test_state();
+    let expired_hash = hash_token("expired-token");
+    let blocked_hash = hash_token("blocked-ip-token");
+    state
+      .db
+      .call(move |c| {
+        c.execute(
+          "INSERT INTO api_tokens (name, hash, scope, created_at, expires_at)
+           VALUES ('exp', ?1, 'read', 1, 1)",
+          rusqlite::params![expired_hash],
+        )
+        .map_err(crate::db::sql_err)?;
+        c.execute(
+          "INSERT INTO api_tokens (name, hash, scope, created_at, allowed_from)
+           VALUES ('iponly', ?1, 'read', 1, '10.0.0.0/8')",
+          rusqlite::params![blocked_hash],
+        )
+        .map_err(crate::db::sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    for tok in ["expired-token", "blocked-ip-token"] {
+      let (mut parts, ()) = axum::http::Request::get("/api/status")
+        .header("authorization", format!("Bearer {tok}"))
+        .extension(ConnectInfo(
+          "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(())
+        .unwrap()
+        .into_parts();
+      assert!(authenticate(&mut parts, &state).await.is_err());
+    }
+    let touched: i64 = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT COUNT(*) FROM api_tokens WHERE last_used_at IS NOT NULL",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(crate::db::sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(touched, 0);
+  }
 }

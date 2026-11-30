@@ -379,7 +379,7 @@ async fn main() -> anyhow::Result<()> {
   tasks::load_hooks(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;
-  snapshot::load(&state.db)
+  snapshot::sync_runtime(&state.db)
     .await
     .map_err(|e| anyhow::anyhow!(e.message))?;
   cloudflare_ips::spawn(state.clone());

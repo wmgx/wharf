@@ -62,13 +62,18 @@ pub async fn auth_key(
     .map_err(fail)?;
   let status = resp.status();
   if !status.is_success() {
-    return Err(ProviderError::new(
-      code::PROVIDER_REJECTED,
-      format!(
+    let detail = read_error_message(resp).await;
+    let message = match detail {
+      Some(msg) => format!(
+        "Tailscale 拒绝创建加入密钥（HTTP {}）：{msg}",
+        status.as_u16()
+      ),
+      None => format!(
         "Tailscale 拒绝创建加入密钥（HTTP {}）",
         status.as_u16()
       ),
-    ));
+    };
+    return Err(ProviderError::new(code::PROVIDER_REJECTED, message));
   }
   let body: Value = resp.json().await.map_err(fail)?;
   body["key"].as_str().map(str::to_string).ok_or_else(|| {
@@ -79,44 +84,77 @@ pub async fn auth_key(
   })
 }
 
-#[derive(Debug, Clone, Copy)]
+fn parse_error_message(raw: &str) -> Option<String> {
+  let parsed = serde_json::from_str::<Value>(raw).ok()?;
+  let msg = parsed["message"]
+    .as_str()
+    .or_else(|| parsed["error_description"].as_str())
+    .or_else(|| parsed["error"].as_str())?;
+  let compact: String = msg
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .chars()
+    .take(200)
+    .collect();
+  (!compact.is_empty()).then_some(compact)
+}
+
+async fn read_error_message(
+  resp: reqwest::Response,
+) -> Option<String> {
+  let bytes =
+    crate::http::limited_body(resp, 16 * 1024).await.ok()?;
+  let text = String::from_utf8(bytes).ok()?;
+  parse_error_message(&text)
+}
+
+#[derive(Debug, Clone)]
 pub enum ReadError {
   InvalidCredential,
-  Http(reqwest::StatusCode),
+  Http(reqwest::StatusCode, Option<String>),
   Unavailable,
 }
 
 impl ReadError {
-  pub fn denied(self) -> bool {
+  pub fn denied(&self) -> bool {
     matches!(
       self,
       Self::InvalidCredential
         | Self::Http(
           reqwest::StatusCode::BAD_REQUEST
             | reqwest::StatusCode::UNAUTHORIZED
-            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::FORBIDDEN,
+          _,
         )
     )
   }
 
   /// Tailscale OAuth 对缺 scope 的只读接口可能返回 404，和 401/403 一样按缺权限处理。
-  pub fn missing_scope(self) -> bool {
+  pub fn missing_scope(&self) -> bool {
     matches!(
       self,
       Self::Http(
         reqwest::StatusCode::UNAUTHORIZED
           | reqwest::StatusCode::FORBIDDEN
-          | reqwest::StatusCode::NOT_FOUND
+          | reqwest::StatusCode::NOT_FOUND,
+        _,
       )
     )
   }
 
-  pub fn message(self) -> String {
+  pub fn message(&self) -> String {
     match self {
       Self::InvalidCredential => {
         "Tailscale 凭据格式应为 client_id:client_secret".into()
       }
-      Self::Http(status) => {
+      Self::Http(status, Some(detail)) => {
+        format!(
+          "Tailscale API 返回 HTTP {}：{detail}",
+          status.as_u16()
+        )
+      }
+      Self::Http(status, None) => {
         format!("Tailscale API 返回 HTTP {}", status.as_u16())
       }
       Self::Unavailable => "Tailscale API 查不到".into(),
@@ -129,13 +167,14 @@ fn read_client() -> Result<crate::http::Http, ReadError> {
     .map_err(|_| ReadError::Unavailable)
 }
 
-fn checked(
+async fn checked(
   resp: reqwest::Response,
 ) -> Result<reqwest::Response, ReadError> {
-  if resp.status().is_success() {
+  let status = resp.status();
+  if status.is_success() {
     Ok(resp)
   } else {
-    Err(ReadError::Http(resp.status()))
+    Err(ReadError::Http(status, read_error_message(resp).await))
   }
 }
 
@@ -159,9 +198,10 @@ pub async fn access_token(
     })
     .await
     .map_err(|_| ReadError::Unavailable)?;
-  let body = crate::http::limited_body(checked(resp)?, 64 * 1024)
-    .await
-    .map_err(|_| ReadError::Unavailable)?;
+  let body =
+    crate::http::limited_body(checked(resp).await?, 64 * 1024)
+      .await
+      .map_err(|_| ReadError::Unavailable)?;
   let body: Value = serde_json::from_slice(&body)
     .map_err(|_| ReadError::Unavailable)?;
   body["access_token"]
@@ -178,7 +218,7 @@ pub async fn devices(token: &str) -> Result<Value, ReadError> {
     .await
     .map_err(|_| ReadError::Unavailable)?;
   let body =
-    crate::http::limited_body(checked(resp)?, 4 * 1024 * 1024)
+    crate::http::limited_body(checked(resp).await?, 4 * 1024 * 1024)
       .await
       .map_err(|_| ReadError::Unavailable)?;
   let data: Value = serde_json::from_slice(&body)
@@ -200,7 +240,7 @@ pub async fn policy(
     })
     .await
     .map_err(|_| ReadError::Unavailable)?;
-  let resp = checked(resp)?;
+  let resp = checked(resp).await?;
   let modified = resp
     .headers()
     .get("last-modified")
@@ -208,4 +248,30 @@ pub async fn policy(
     .map(str::to_string);
   let raw = resp.text().await.map_err(|_| ReadError::Unavailable)?;
   Ok((raw, modified))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn error_message_parsed_and_included_in_read_error() {
+    assert_eq!(
+      parse_error_message(
+        r#"{"message":"requested tag tag:wharf is not owned"}"#
+      )
+      .as_deref(),
+      Some("requested tag tag:wharf is not owned")
+    );
+    let err = ReadError::Http(
+      reqwest::StatusCode::FORBIDDEN,
+      Some("tagOwners missing".into()),
+    );
+    assert!(err.denied());
+    assert!(err.missing_scope());
+    assert_eq!(
+      err.message(),
+      "Tailscale API 返回 HTTP 403：tagOwners missing"
+    );
+  }
 }

@@ -4,17 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wharf_api_types::{
-  ApiError,
+  ApiError, ErrorCode,
   agent::{AgentOp, ResolveCommit, ResolveImages, ResolvedImage},
   spec::Source,
   view::Applied,
 };
 
-use crate::{
-  snapshot::{self, Snapshot},
-  state::AppState,
-  world::World,
-};
+use crate::{snapshot::Snapshot, state::AppState, world::World};
 
 const RESOLVE_TIMEOUT: std::time::Duration =
   std::time::Duration::from_secs(60);
@@ -149,6 +145,25 @@ fn refreshing(
 ) -> bool {
   refresh.contains(name)
     || refresh.contains(&refresh_key(name, Some(image)))
+}
+
+/// 服务 `name`（或其任意单个镜像）是否在本次显式刷新集合中。
+pub(crate) fn is_refreshing_service(
+  refresh: &BTreeSet<String>,
+  name: &str,
+) -> bool {
+  refresh.contains(name)
+    || refresh
+      .iter()
+      .any(|k| k.split_once('\n').is_some_and(|(n, _)| n == name))
+}
+
+fn skip_stopped(
+  name: &str,
+  row: &crate::world::ServiceRow,
+  refresh: &BTreeSet<String>,
+) -> bool {
+  row.spec.stopped && !is_refreshing_service(refresh, name)
 }
 
 /// 上次部署时这个镜像的 (digest, 镜像 ID)。
@@ -339,7 +354,7 @@ pub(crate) async fn select_explicit_images(
         (server, conn),
         AgentOp::ResolveImages(ResolveImages {
           images: resolve.clone(),
-          pull: snapshot::committed_pull_policy(&snap.world, server),
+          pull: snap.committed_pull_policy(server)?,
           tags: false,
         }),
         RESOLVE_TIMEOUT,
@@ -393,6 +408,9 @@ pub async fn resolve(
     BTreeMap::new();
   for (name, row) in desired.services.iter_mut() {
     if targets.is_some_and(|targets| !targets.contains(name)) {
+      continue;
+    }
+    if skip_stopped(name, row, refresh) {
       continue;
     }
     // 导入时按本机已有的镜像启动，不查仓库里的最新版本；部署后记下实际的版本。
@@ -484,34 +502,36 @@ pub async fn resolve(
     }
   }
   // 各台机器同时查，一台慢不拖累别的。
-  let calls =
-    todo.into_iter().map(|((server, platform_only), items)| {
-      let pull =
-        snapshot::committed_pull_policy(&snap.world, &server);
-      async move {
-        let images = items
-          .iter()
-          .map(|item| item.reference.clone())
-          .collect::<BTreeSet<_>>()
-          .into_iter()
-          .collect();
-        let resolved: Result<Vec<ResolvedImage>, ApiError> = state
-          .hub
-          .call(
-            &server,
-            AgentOp::ResolveImages(ResolveImages {
-              images,
-              pull,
-              tags: false,
-            }),
-            RESOLVE_TIMEOUT,
-            None,
-            &Default::default(),
-          )
-          .await;
-        (server, platform_only, items, resolved)
-      }
-    });
+  let mut jobs = Vec::with_capacity(todo.len());
+  for ((server, platform_only), items) in todo {
+    let pull = snap.committed_pull_policy(&server)?;
+    jobs.push((server, platform_only, items, pull));
+  }
+  let calls = jobs.into_iter().map(
+    |(server, platform_only, items, pull)| async move {
+      let images = items
+        .iter()
+        .map(|item| item.reference.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+      let resolved: Result<Vec<ResolvedImage>, ApiError> = state
+        .hub
+        .call(
+          &server,
+          AgentOp::ResolveImages(ResolveImages {
+            images,
+            pull,
+            tags: false,
+          }),
+          RESOLVE_TIMEOUT,
+          None,
+          &Default::default(),
+        )
+        .await;
+      (server, platform_only, items, resolved)
+    },
+  );
   for (server, platform_only, items, resolved) in
     futures_util::future::join_all(calls).await
   {
@@ -619,6 +639,9 @@ pub async fn resolve_commits(
     if targets.is_some_and(|targets| !targets.contains(name)) {
       continue;
     }
+    if skip_stopped(name, row, refresh) {
+      continue;
+    }
     let Some(git) = crate::world::git_ref(&row.spec) else {
       continue;
     };
@@ -642,6 +665,7 @@ pub async fn resolve_commits(
     }
     todo.push(name.clone());
   }
+  let mut jobs = Vec::with_capacity(todo.len());
   for name in todo {
     let row = &desired.services[&name];
     let Source::Build(build) = &row.spec.source else {
@@ -666,27 +690,83 @@ pub async fn resolve_commits(
       build.git.as_ref(),
       None,
     )?;
-    let commit = crate::build::plan_commit(
-      state,
-      &server,
+    let pull = snap.committed_pull_policy(&server)?;
+    jobs.push((
+      name.clone(),
+      server,
       ResolveCommit {
-        service: name.clone(),
+        service: name,
         fetch,
-        pull: snapshot::committed_pull_policy(&snap.world, &server),
+        pull,
       },
-    )
-    .await
-    .map_err(|e| {
-      ApiError::new(
-        e.code,
-        format!("查不到服务 {name} 的代码版本：{}", e.message),
-      )
-      .with_hint(
-        "确认仓库地址、分支和 token；仓库暂时连不上时稍后重新 plan",
-      )
-    })?;
-    if let Some(row) = desired.services.get_mut(&name) {
-      row.commit = Some(commit);
+    ));
+  }
+  if !jobs.is_empty() {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let calls = jobs.into_iter().map(|(name, server, job)| {
+      let sem = sem.clone();
+      let cancel = cancel.clone();
+      async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+          return (
+            name,
+            Err(ApiError::new(
+              ErrorCode::Cancelled,
+              "查询代码版本已取消",
+            )),
+          );
+        };
+        if cancel.is_cancelled() {
+          return (
+            name,
+            Err(ApiError::new(
+              ErrorCode::Cancelled,
+              "查询代码版本已取消",
+            )),
+          );
+        }
+        let res =
+          crate::build::plan_commit(state, &server, job, &cancel)
+            .await
+            .map_err(|e| {
+              ApiError::new(
+                e.code,
+                format!("查不到服务 {name} 的代码版本：{}", e.message),
+              )
+              .with_hint(
+                "确认仓库地址、分支和 token；仓库暂时连不上时稍后重新 plan",
+              )
+            });
+        if res.is_err() {
+          cancel.cancel();
+        }
+        (name, res)
+      }
+    });
+    let results = futures_util::future::join_all(calls).await;
+    let mut first_err: Option<ApiError> = None;
+    let mut resolved = Vec::with_capacity(results.len());
+    for (name, res) in results {
+      match res {
+        Ok(commit) => resolved.push((name, commit)),
+        Err(e) => {
+          if first_err
+            .as_ref()
+            .is_none_or(|prev| prev.code == ErrorCode::Cancelled)
+          {
+            first_err = Some(e);
+          }
+        }
+      }
+    }
+    if let Some(err) = first_err {
+      return Err(err);
+    }
+    for (name, commit) in resolved {
+      if let Some(row) = desired.services.get_mut(&name) {
+        row.commit = Some(commit);
+      }
     }
   }
   Ok(())
@@ -1058,7 +1138,7 @@ mod tests {
 #[tokio::test]
 async fn pending_import_retry_does_not_resolve_registry_images() {
   let state = crate::rules::tests::test_state();
-  let mut snap = snapshot::load(&state.db).await.unwrap();
+  let mut snap = crate::snapshot::load(&state.db).await.unwrap();
   snap.applied.insert(
     "app".into(),
     serde_json::from_value(

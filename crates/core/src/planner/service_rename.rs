@@ -702,7 +702,7 @@ pub(crate) async fn execute(
           project: job.target.clone(),
           compose,
           hash: hash.clone(),
-          pull: snapshot::pull_policy(&desired.servers[server.0]),
+          pull: snap.pull_policy(&desired.servers[server.0])?,
           pull_missing_only: false,
           retire: None,
           rollback: false,

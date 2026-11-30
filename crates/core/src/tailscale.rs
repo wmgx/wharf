@@ -176,11 +176,12 @@ pub fn wanted(
   deployed || !detected
 }
 
-/// 部署用的 compose：现开一个加入密钥填进去。
+/// 部署用的 compose：首次入网现开一次性加入密钥；已有容器重建时沿用宿主机状态目录不新开 OAuth 密钥。
 pub async fn deploy_compose(
   state: &AppState,
   snap: &Snapshot,
   server: &str,
+  reuse_state: bool,
 ) -> Result<(String, String), ApiError> {
   let custom = headscale(snap, server)?;
   let template = template(
@@ -192,6 +193,9 @@ pub async fn deploy_compose(
     custom.as_ref(),
   );
   let hash = render::hash(&template);
+  if reuse_state {
+    return Ok((template.replace(KEY, ""), hash));
+  }
   if let Some(custom) = custom {
     return Ok((template.replace(KEY, &custom.auth_key), hash));
   }
@@ -242,5 +246,27 @@ mod tests {
       )
       .is_err()
     );
+  }
+
+  #[tokio::test]
+  async fn rebuild_reuses_state_without_oauth_and_keeps_hash_stable()
+  {
+    let state = crate::rules::tests::test_state();
+    let mut snap = Snapshot::default();
+    snap.world.servers.insert(
+      "s1".into(),
+      crate::world::ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    // 未设置 TAILSCALE_OAUTH 时，首次入网报错，已有容器重建成功且不写占位符。
+    assert!(deploy_compose(&state, &snap, "s1", false).await.is_err());
+    let (rendered, hash) =
+      deploy_compose(&state, &snap, "s1", true).await.unwrap();
+    assert!(rendered.contains("TS_AUTHKEY: \"\""));
+    assert!(rendered.contains("TS_AUTH_ONCE: \"true\""));
+    assert!(!rendered.contains(KEY));
+    assert_eq!(hash, planned_hash(&snap, &snap.world, "s1").unwrap());
   }
 }

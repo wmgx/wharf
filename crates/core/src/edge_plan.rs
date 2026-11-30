@@ -433,8 +433,9 @@ async fn plan_build(
     ResolveCommit {
       service: name.into(),
       fetch,
-      pull: snapshot::committed_pull_policy(&snap.world, &server),
+      pull: snap.committed_pull_policy(&server)?,
     },
+    &tokio_util::sync::CancellationToken::new(),
   )
   .await
   .map_err(|e| {

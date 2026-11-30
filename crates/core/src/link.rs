@@ -742,6 +742,23 @@ pub async fn probe(
       }
     }
   }
+  for row in world.services.values() {
+    if row.spec.stopped {
+      continue;
+    }
+    for target in crate::refs::uses(&row.spec) {
+      let Some(dest) = world.services.get(&target) else {
+        continue;
+      };
+      let to = &dest.spec.server;
+      if to != &row.spec.server && net.private.contains_key(to) {
+        pairs
+          .entry(row.spec.server.clone())
+          .or_default()
+          .insert(to.clone());
+      }
+    }
+  }
   probe_pairs(state, net, pairs, ProbeMode::Plan).await
 }
 
@@ -1292,5 +1309,91 @@ services:
     .await
     .unwrap_err();
     assert!(err.message.contains("edge1 连不上 home1 的内网地址"));
+  }
+
+  #[tokio::test]
+  async fn probe_includes_cross_server_service_refs() {
+    let state = crate::rules::tests::test_state();
+    let mut world = World::default();
+    for s in ["s1", "s2"] {
+      world.servers.insert(
+        s.into(),
+        crate::world::ServerRow {
+          settings: Default::default(),
+          version: 1,
+        },
+      );
+    }
+    world.services.insert(
+      "db".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        spec: serde_json::from_value(json!({
+          "server": "s2",
+          "source": {"image": "postgres:16"},
+          "ports": [{"name": "pg", "container": 5432}]
+        }))
+        .unwrap(),
+        pins: BTreeMap::new(),
+        commit: None,
+        host_ports: BTreeMap::from([("pg".into(), 20001)]),
+        instance_id: "svc_db".into(),
+        import: None,
+        version: 1,
+      },
+    );
+    world.services.insert(
+      "api".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        spec: serde_json::from_value(json!({
+          "server": "s1",
+          "source": {"image": "api:1"},
+          "files": [{"path": "/etc/app.toml", "content": "db = \"[[@db]]\""}]
+        }))
+        .unwrap(),
+        pins: BTreeMap::new(),
+        commit: None,
+        host_ports: BTreeMap::new(),
+        instance_id: "svc_api".into(),
+        import: None,
+        version: 1,
+      },
+    );
+    let mut net = Net::default();
+    net.private.insert(
+      "s1".into(),
+      wharf_api_types::spec::PrivateAddr {
+        ip: "100.64.0.1".parse().unwrap(),
+        network: wharf_api_types::spec::PrivateNetwork::Tailscale,
+      },
+    );
+    net.private.insert(
+      "s2".into(),
+      wharf_api_types::spec::PrivateAddr {
+        ip: "100.64.0.2".parse().unwrap(),
+        network: wharf_api_types::spec::PrivateNetwork::Tailscale,
+      },
+    );
+    let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+      String,
+    >::new(
+    )));
+    let seen = probed.clone();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      AgentOp::Probe { targets } => {
+        seen
+          .lock()
+          .unwrap()
+          .extend(targets.into_iter().map(|t| t.server));
+        Ok(json!([true]))
+      }
+      other => panic!("意外操作：{other:?}"),
+    });
+    let reach = probe(&state, &net, &world).await;
+    assert_eq!(reach.get(&("s1".into(), "s2".into())), Some(&true));
+    assert_eq!(probed.lock().unwrap().len(), 1);
   }
 }

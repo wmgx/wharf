@@ -660,7 +660,7 @@ pub async fn freeze(
       AgentOp::CoreMovePrepare(CoreMovePrepareJob {
         image: plan.image.clone(),
         digest: None,
-        pull: crate::snapshot::pull_policy(row),
+        pull: snap.pull_policy(row)?,
       }),
       Duration::from_secs(pull_timeout),
       None,

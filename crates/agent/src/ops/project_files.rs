@@ -581,6 +581,7 @@ async fn reload(
       crate::settle::WatchOptions {
         max_watch: crate::settle::max_watch(up.start_timeout_secs),
         readiness: Some(readiness),
+        before_restarts: None,
       },
       ctx,
     )

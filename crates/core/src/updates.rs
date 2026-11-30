@@ -602,28 +602,32 @@ async fn images(
   let mut found = ImageFindings::new();
   let mut tags = Tags::new();
   let jobs = by_server.into_iter().filter_map(|(server, items)| {
-    let pull =
-      snapshot::pull_policy(snap.world.servers.get(&server)?);
+    let pull = snap.pull_policy(snap.world.servers.get(&server)?);
     Some(async move {
-      let result: Result<Vec<ResolvedImage>, ApiError> = state
-        .hub
-        .call(
-          &server,
-          AgentOp::ResolveImages(ResolveImages {
-            images: items
-              .iter()
-              .map(|i| i.1.clone())
-              .collect::<BTreeSet<_>>()
-              .into_iter()
-              .collect(),
-            pull,
-            tags: true,
-          }),
-          RESOLVE_TIMEOUT,
-          None,
-          &Default::default(),
-        )
-        .await;
+      let result: Result<Vec<ResolvedImage>, ApiError> = match pull {
+        Ok(pull) => {
+          state
+            .hub
+            .call(
+              &server,
+              AgentOp::ResolveImages(ResolveImages {
+                images: items
+                  .iter()
+                  .map(|i| i.1.clone())
+                  .collect::<BTreeSet<_>>()
+                  .into_iter()
+                  .collect(),
+                pull,
+                tags: true,
+              }),
+              RESOLVE_TIMEOUT,
+              None,
+              &Default::default(),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+      };
       (items, result)
     })
   });
@@ -718,6 +722,13 @@ async fn commits(
         continue;
       }
     };
+    let pull = match snap.pull_policy(server_row) {
+      Ok(pull) => pull,
+      Err(e) => {
+        out.insert(name.clone(), Err(e.message));
+        continue;
+      }
+    };
     let key = (
       server.to_string(),
       git.repo.clone(),
@@ -730,7 +741,7 @@ async fn commits(
         ResolveCommit {
           service: name.clone(),
           fetch,
-          pull: snapshot::pull_policy(server_row),
+          pull,
         },
         Vec::new(),
       )

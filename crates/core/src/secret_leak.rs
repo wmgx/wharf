@@ -92,7 +92,9 @@ pub async fn check(
     .core_server
     .as_ref()
     .and_then(|name| snap.world.servers.get(name))
-    .and_then(|server| snapshot::pull_policy(server).git_proxy);
+    .and_then(|server| {
+      snap.pull_policy(server).ok().and_then(|p| p.git_proxy)
+    });
   let values =
     s.db.call_credentials(|c, key| db::secrets(c, key)).await?;
   let patterns = Patterns::new(values);

@@ -1,6 +1,6 @@
 use super::{
   ApiError, Args, CliResult, Client, ScriptRuntime, TaskKind,
-  TaskSpec, TaskView, kind, out, seg,
+  TaskPutResult, TaskSpec, TaskView, kind, out, seg,
 };
 use std::{collections::BTreeMap, io::Read};
 
@@ -451,8 +451,13 @@ async fn save(
       &serde_json::json!(after),
     );
   }
-  let spec: TaskSpec = c.put(path, after).await?;
-  out(j, &spec, |_| println!("已保存定时任务 {name}"));
+  let r: TaskPutResult = c.put(path, after).await?;
+  out(j, &r, |_| {
+    println!("已保存定时任务 {name}");
+    for w in &r.warnings {
+      eprintln!("提示：{w}");
+    }
+  });
   Ok(())
 }
 

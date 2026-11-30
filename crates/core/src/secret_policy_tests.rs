@@ -216,7 +216,7 @@ fn plan_uses_committed_pull_policy() {
     .registry_mirrors
     .insert("docker.io".into(), vec!["127.0.0.1:1/[[X]]".into()]);
   settings.github_mirror = Some("https://127.0.0.1:1/[[X]]".into());
-  let pull = snapshot::committed_pull_policy(&current, "s1");
+  let pull = snapshot::committed_pull_policy(&current, "s1").unwrap();
   assert_eq!(pull.mirrors["docker.io"], ["registry.example.test"]);
   assert_eq!(
     pull.github_mirror.as_deref(),
@@ -226,7 +226,8 @@ fn plan_uses_committed_pull_policy() {
     pull.mirrors,
     desired.servers["s1"].settings.registry_mirrors
   );
-  let new_server = snapshot::committed_pull_policy(&current, "new");
+  let new_server =
+    snapshot::committed_pull_policy(&current, "new").unwrap();
   assert!(new_server.mirrors.is_empty());
   assert!(new_server.github_mirror.is_none());
 }

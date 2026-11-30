@@ -221,6 +221,9 @@ pub enum Step {
   /// 起 Wharf 管理的 Tailscale 容器并加入网络（design 2.10）。删除用 LinkDown。
   TailscaleUp {
     server: String,
+    /// 重建已有 Tailscale 容器时复用卷内登录态，不重新调 OAuth 申请一次性 key。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reuse_state: bool,
   },
   /// 按服务器设置 `pull_proxy` 改 dockerd 的代理，有变化时重启 dockerd。
   DockerProxy {
@@ -794,6 +797,23 @@ pub async fn make_plan(
   .await
 }
 
+/// 仅针对单个服务生成计划（供自动更新使用），不受无关服务/网关/DNS 漂移影响。
+pub(crate) async fn make_plan_for_service(
+  state: &AppState,
+  req: PlanRequest,
+  service: &str,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snapshot::load(&state.db).await?,
+    true,
+    true,
+    Some(BTreeSet::from([service.to_string()])),
+  )
+  .await
+}
+
 pub(crate) async fn pending_plan(
   state: &AppState,
 ) -> Result<Planned, ApiError> {
@@ -878,10 +898,29 @@ async fn select_planned_service_images(
 
 pub(crate) async fn make_plan_inner(
   state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  check_migrated_images: bool,
+  admin: bool,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    check_migrated_images,
+    admin,
+    None,
+  )
+  .await
+}
+
+async fn make_plan_scoped(
+  state: &AppState,
   mut req: PlanRequest,
   mut snap: Snapshot,
   check_migrated_images: bool,
   admin: bool,
+  service_targets: Option<BTreeSet<String>>,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
     return make_service_action_plan(state, req, snap, None, admin)
@@ -1089,6 +1128,11 @@ pub(crate) async fn make_plan_inner(
   )?;
   crate::missing_refs::check_plan(&desired, &snap)?;
   desired.validate_against(&current)?;
+  crate::egress::validate_api_via(
+    &current,
+    &desired,
+    snap.api_via.as_deref(),
+  )?;
   crate::link::validate_new_admin_port_bindings(&current, &desired)?;
   for (name, row) in &desired.services {
     let before = current.services.get(name).map(|old| &old.spec);
@@ -1255,13 +1299,39 @@ pub(crate) async fn make_plan_inner(
     timing.push(format!("{stage} {}ms", lap.elapsed().as_millis()));
     lap = std::time::Instant::now();
   };
+  let scoped = req.fleet.is_none()
+    && (!req.changes.is_empty() || req.partial.is_some());
+  let resolve_targets: Option<BTreeSet<String>> =
+    if let Some(targets) = &service_targets {
+      Some(targets.clone())
+    } else if scoped {
+      Some(
+        desired
+          .services
+          .iter()
+          .filter(|(name, row)| {
+            current
+              .services
+              .get(*name)
+              .is_none_or(|old| old.spec != row.spec)
+              || explicit_pins.contains(*name)
+              || crate::pins::is_refreshing_service(&refresh, name)
+              || moved_from(&snap, &current, name, &row.spec.server)
+                .is_some()
+          })
+          .map(|(name, _)| name.clone())
+          .collect(),
+      )
+    } else {
+      None
+    };
   let resolved = crate::pins::resolve(
     state,
     &snap,
     &mut desired,
     &refresh,
     check_migrated_images,
-    None,
+    resolve_targets.as_ref(),
   )
   .await?;
   warnings.extend(resolved.warnings);
@@ -1337,7 +1407,7 @@ pub(crate) async fn make_plan_inner(
     &mut desired,
     &refresh,
     &mut warnings,
-    None,
+    resolve_targets.as_ref(),
   )
   .await?;
   mark("定版本");
@@ -1398,6 +1468,7 @@ pub(crate) async fn make_plan_inner(
     });
   }
   let mut b = Builder {
+    service_targets: service_targets.clone(),
     image_ids: resolved.image_ids,
     explicit_pins,
     warnings,
@@ -1637,7 +1708,9 @@ pub(crate) async fn make_plan_inner(
   service_items(
     &mut b, &snap, &current, &desired, &net, &status, &writes,
   )?;
-  pubsvc_revoke_items(&mut b, &snap, &current, &desired);
+  if b.service_targets.is_none() {
+    pubsvc_revoke_items(&mut b, &snap, &current, &desired);
+  }
   check_missing_uploads(state, &desired, &status, &mut b).await;
   b.warnings.extend(adoption_warnings);
   for job in adoption.into_values() {
@@ -1665,16 +1738,18 @@ pub(crate) async fn make_plan_inner(
       .into_iter()
       .map(crate::apply::safe_rollback_warning),
   );
-  leftover_items(&mut b, &snap, &current, &desired, &status);
-  link_items(
-    &mut b,
-    &snap,
-    &desired,
-    (&before_net, &net),
-    &status,
-    &state.hub,
-  )?;
-  tailscale_items(&mut b, &snap, &desired, &status)?;
+  if b.service_targets.is_none() {
+    leftover_items(&mut b, &snap, &current, &desired, &status);
+    link_items(
+      &mut b,
+      &snap,
+      &desired,
+      (&before_net, &net),
+      &status,
+      &state.hub,
+    )?;
+    tailscale_items(&mut b, &snap, &desired, &status)?;
+  }
   choose_live_limits(
     state,
     (&snap, &current, &desired),
@@ -1686,98 +1761,107 @@ pub(crate) async fn make_plan_inner(
   select_planned_service_images(state, &snap, &desired, &mut b)
     .await?;
 
-  egress_items(&mut b, &snap, &current, &desired);
-  for row in
-    desired.services.values().filter(|row| row.spec.use_egress)
-  {
+  if b.service_targets.is_none() {
+    egress_items(&mut b, &snap, &current, &desired);
+  }
+  for (name, row) in desired.services.iter().filter(|(name, row)| {
+    row.spec.use_egress
+      && b
+        .service_targets
+        .as_ref()
+        .is_none_or(|targets| targets.contains(*name))
+  }) {
+    let _ = name;
     crate::workload_egress::validate(
       &desired,
       &net,
       &row.spec.server,
     )?;
   }
-  docker_proxy_items(&mut b, &snap, &current, &desired);
-  baseline_items(&mut b, &snap, &current, &desired);
-  let remote_tunnels =
-    fetch_remote_tunnels(&snap, &desired, &mut b).await;
-  gateway_items_with_remote(
-    &mut b,
-    &snap,
-    (&current, &before_net),
-    (&desired, &net),
-    &status,
-    &state.hub,
-    &remote_tunnels,
-  )?;
-  // 带改动的计划只看受影响的域名；只检查漂移（没有改动）时看全部。
-  let scope = (req.fleet.is_none()
-    && (!req.changes.is_empty() || req.partial.is_some()))
-  .then(|| {
-    let mut affected =
-      affected_hosts(&snap, &current, &before_net, &desired, &net);
-    let cleanup_gateways: BTreeSet<_> = snap
-      .pending
-      .tunnel_deletes
-      .iter()
-      .map(|p| p.gateway.as_str())
-      .chain(
-        snap
-          .pending
-          .gateway_downs
-          .iter()
-          .map(|p| p.gateway.as_str()),
-      )
-      .collect();
-    affected.extend(
-      desired
-        .routes
+  if b.service_targets.is_none() {
+    docker_proxy_items(&mut b, &snap, &current, &desired);
+    baseline_items(&mut b, &snap, &current, &desired);
+    let remote_tunnels =
+      fetch_remote_tunnels(&snap, &desired, &mut b).await;
+    gateway_items_with_remote(
+      &mut b,
+      &snap,
+      (&current, &before_net),
+      (&desired, &net),
+      &status,
+      &state.hub,
+      &remote_tunnels,
+    )?;
+    // 带改动的计划只看受影响的域名；只检查漂移（没有改动）时看全部。
+    let scope = (req.fleet.is_none()
+      && (!req.changes.is_empty() || req.partial.is_some()))
+    .then(|| {
+      let mut affected =
+        affected_hosts(&snap, &current, &before_net, &desired, &net);
+      let cleanup_gateways: BTreeSet<_> = snap
+        .pending
+        .tunnel_deletes
         .iter()
-        .filter(|(host, r)| {
-          desired
-            .live_gateway(host, &r.spec)
-            .is_some_and(|g| cleanup_gateways.contains(g))
-        })
-        .map(|(host, _)| host.clone()),
-    );
-    affected.extend(snap.pending.dns_cutovers.iter().cloned());
-    affected
-  });
-  dns_items(
-    &mut b,
-    &snap,
-    &desired,
-    &net,
-    Some((&current, &before_net)),
-    scope.as_ref(),
-    true,
-    None,
-  )
-  .await?;
-  let dns_scope = (req.fleet.is_none()
-    && (!req.changes.is_empty() || req.partial.is_some()))
-  .then(|| {
-    crate::dns_records::affected_ids(
-      &current,
-      &before_net,
+        .map(|p| p.gateway.as_str())
+        .chain(
+          snap
+            .pending
+            .gateway_downs
+            .iter()
+            .map(|p| p.gateway.as_str()),
+        )
+        .collect();
+      affected.extend(
+        desired
+          .routes
+          .iter()
+          .filter(|(host, r)| {
+            desired
+              .live_gateway(host, &r.spec)
+              .is_some_and(|g| cleanup_gateways.contains(g))
+          })
+          .map(|(host, _)| host.clone()),
+      );
+      affected.extend(snap.pending.dns_cutovers.iter().cloned());
+      affected
+    });
+    dns_items(
+      &mut b,
+      &snap,
       &desired,
       &net,
+      Some((&current, &before_net)),
+      scope.as_ref(),
+      true,
+      None,
     )
-  });
-  crate::dns_records::plan_items(
-    &mut b,
-    &snap,
-    &desired,
-    &net,
-    dns_scope.as_ref(),
-    true,
-  )
-  .await?;
-  mark("DNS");
-  crate::edge_plan::edge_items(
-    state, &mut b, &snap, &current, &desired,
-  )
-  .await?;
-  mark("边缘应用");
+    .await?;
+    let dns_scope = (req.fleet.is_none()
+      && (!req.changes.is_empty() || req.partial.is_some()))
+    .then(|| {
+      crate::dns_records::affected_ids(
+        &current,
+        &before_net,
+        &desired,
+        &net,
+      )
+    });
+    crate::dns_records::plan_items(
+      &mut b,
+      &snap,
+      &desired,
+      &net,
+      dns_scope.as_ref(),
+      true,
+    )
+    .await?;
+    mark("DNS");
+    crate::edge_plan::edge_items(
+      state, &mut b, &snap, &current, &desired,
+    )
+    .await?;
+    mark("边缘应用");
+  }
   crate::token_scope::record_dns_routes(
     &mut b.route_effects,
     &b.steps,
@@ -2540,85 +2624,118 @@ async fn gather_status(
 ) -> StatusMap {
   let mut projects: BTreeMap<String, BTreeSet<String>> =
     BTreeMap::new();
-  for (world, net) in [(current, before_net), (desired, net)] {
-    for (name, s) in &world.services {
-      projects
-        .entry(s.spec.server.clone())
-        .or_default()
-        .insert(name.clone());
-    }
-    for (name, g) in &world.gateways {
-      projects
-        .entry(g.spec.server.clone())
-        .or_default()
-        .insert(gateway_project(name));
-    }
-    for p in crate::link::projects(world, net).unwrap_or_default() {
-      projects.entry(p.server).or_default().insert(p.project);
-    }
-    for (name, server) in leftovers(&snap.deployed, current, desired)
-    {
-      projects
-        .entry(server.to_string())
-        .or_default()
-        .insert(name.to_string());
-    }
-    for (name, row) in &world.servers {
-      if row.settings.network_mode == Some(NetworkMode::Tailscale) {
-        projects
-          .entry(name.clone())
-          .or_default()
-          .insert(crate::tailscale::PROJECT.to_string());
+  if let Some(targets) = &b.service_targets {
+    for world in [current, desired] {
+      for name in targets {
+        if let Some(s) = world.services.get(name) {
+          projects
+            .entry(s.spec.server.clone())
+            .or_default()
+            .insert(name.clone());
+        }
       }
     }
-  }
-  for name in current.services.keys() {
-    if let Some(server) = snap.deployed.get(name) {
-      projects
-        .entry(server.clone())
-        .or_default()
-        .insert(name.clone());
+    for name in targets {
+      if let Some(server) = snap.deployed.get(name) {
+        projects
+          .entry(server.clone())
+          .or_default()
+          .insert(name.clone());
+      }
+      if let Some(migration) = snap.pending.migrations.get(name) {
+        for server in [&migration.payload.from, &migration.payload.to]
+        {
+          projects
+            .entry(server.clone())
+            .or_default()
+            .insert(name.clone());
+        }
+      }
     }
-  }
-  for (name, migration) in &snap.pending.migrations {
-    for server in [&migration.payload.from, &migration.payload.to] {
-      projects
-        .entry(server.clone())
-        .or_default()
-        .insert(name.clone());
+  } else {
+    for (world, net) in [(current, before_net), (desired, net)] {
+      for (name, s) in &world.services {
+        projects
+          .entry(s.spec.server.clone())
+          .or_default()
+          .insert(name.clone());
+      }
+      for (name, g) in &world.gateways {
+        projects
+          .entry(g.spec.server.clone())
+          .or_default()
+          .insert(gateway_project(name));
+      }
+      for p in crate::link::projects(world, net).unwrap_or_default() {
+        projects.entry(p.server).or_default().insert(p.project);
+      }
+      for (name, server) in
+        leftovers(&snap.deployed, current, desired)
+      {
+        projects
+          .entry(server.to_string())
+          .or_default()
+          .insert(name.to_string());
+      }
+      for (name, row) in &world.servers {
+        if row.settings.network_mode == Some(NetworkMode::Tailscale) {
+          projects
+            .entry(name.clone())
+            .or_default()
+            .insert(crate::tailscale::PROJECT.to_string());
+        }
+      }
     }
-  }
-  for pending in &snap.pending.service_deletes {
-    projects
-      .entry(pending.server.clone())
-      .or_default()
-      .insert(pending.service.clone());
-  }
-  for p in &snap.pending.gateway_downs {
-    if state.hub.is_online(&p.server) {
-      projects
-        .entry(p.server.clone())
-        .or_default()
-        .insert(gateway_project(&p.gateway));
+    for name in current.services.keys() {
+      if let Some(server) = snap.deployed.get(name) {
+        projects
+          .entry(server.clone())
+          .or_default()
+          .insert(name.clone());
+      }
     }
-  }
-  let gateway_servers: BTreeSet<_> = current
-    .gateways
-    .values()
-    .chain(desired.gateways.values())
-    .filter(|g| g.spec.kind == GatewayKind::Caddy)
-    .map(|g| &g.spec.server)
-    .collect();
-  for server in current.servers.keys().chain(desired.servers.keys()) {
-    if state.hub.is_online(server) || projects.contains_key(server) {
-      let candidates = projects.entry(server.clone()).or_default();
-      candidates.insert(crate::link::SERVER_PROJECT.into());
-      candidates.extend(
-        gateway_servers
-          .iter()
-          .filter(|s| **s != server)
-          .map(|s| crate::link::client_project(s)),
-      );
+    for (name, migration) in &snap.pending.migrations {
+      for server in [&migration.payload.from, &migration.payload.to] {
+        projects
+          .entry(server.clone())
+          .or_default()
+          .insert(name.clone());
+      }
+    }
+    for pending in &snap.pending.service_deletes {
+      projects
+        .entry(pending.server.clone())
+        .or_default()
+        .insert(pending.service.clone());
+    }
+    for p in &snap.pending.gateway_downs {
+      if state.hub.is_online(&p.server) {
+        projects
+          .entry(p.server.clone())
+          .or_default()
+          .insert(gateway_project(&p.gateway));
+      }
+    }
+    let gateway_servers: BTreeSet<_> = current
+      .gateways
+      .values()
+      .chain(desired.gateways.values())
+      .filter(|g| g.spec.kind == GatewayKind::Caddy)
+      .map(|g| &g.spec.server)
+      .collect();
+    for server in current.servers.keys().chain(desired.servers.keys())
+    {
+      if state.hub.is_online(server) || projects.contains_key(server)
+      {
+        let candidates = projects.entry(server.clone()).or_default();
+        candidates.insert(crate::link::SERVER_PROJECT.into());
+        candidates.extend(
+          gateway_servers
+            .iter()
+            .filter(|s| **s != server)
+            .map(|s| crate::link::client_project(s)),
+        );
+      }
     }
   }
   let futures =
@@ -3370,6 +3487,13 @@ fn service_items(
     }
   }
   for (name, svc) in &current.services {
+    if b
+      .service_targets
+      .as_ref()
+      .is_some_and(|targets| !targets.contains(name))
+    {
+      continue;
+    }
     let migration = snap.pending.migrations.get(name);
     let desired_service = desired.services.get(name);
     let cleanup = migration.and_then(|m| {
@@ -4567,6 +4691,7 @@ fn tailscale_items(
       format!("在 {server} 上部署 Tailscale"),
       Step::TailscaleUp {
         server: server.clone(),
+        reuse_state: existing.is_some(),
       },
     );
   }
@@ -5440,22 +5565,31 @@ fn retiring_ports(
   snap: &Snapshot,
   current: &World,
   desired: &World,
-) -> BTreeMap<String, BTreeMap<u16, String>> {
-  let mut reserved = BTreeMap::<String, BTreeMap<u16, String>>::new();
+) -> BTreeMap<String, BTreeMap<(u16, bool), String>> {
+  let mut reserved =
+    BTreeMap::<String, BTreeMap<(u16, bool), String>>::new();
   for (name, old) in &current.services {
     let server =
       running_on(snap, current, name).unwrap_or(&old.spec.server);
     for (port, host) in &old.host_ports {
+      let udp = old
+        .spec
+        .ports
+        .iter()
+        .find(|p| p.name == *port)
+        .is_some_and(|p| p.udp);
       if desired.services.get(name).is_none_or(|new| {
         new.spec.server != server
           || !new.spec.ports.iter().any(|p| {
-            p.name == *port && p.host.unwrap_or(*host) == *host
+            p.name == *port
+              && p.udp == udp
+              && p.host.unwrap_or(*host) == *host
           })
       }) {
         reserved
           .entry(server.to_string())
           .or_default()
-          .insert(*host, name.clone());
+          .insert((*host, udp), name.clone());
       }
     }
   }
@@ -10573,6 +10707,248 @@ mod tests {
     assert!(app2_item.hint.is_none());
     assert!(!app2_item.reason.contains("需要重新上传代码包"));
     assert!(!reused.plan.warnings.iter().any(|w| w.contains("app2")));
+  }
+
+  #[tokio::test]
+  async fn scoped_plan_skips_stopped_and_unrelated_services_and_resolves_commits_concurrently()
+   {
+    let state = crate::rules::tests::test_state();
+    let d1 = format!("sha256:{}", "a".repeat(64));
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+
+    let base = World::from_rows(vec![
+      db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        version: 1,
+        spec: json!({}),
+        meta: json!({}),
+      },
+      db::ResourceRow {
+        kind: "server".into(),
+        name: "s2".into(),
+        version: 1,
+        spec: json!({}),
+        meta: json!({}),
+      },
+      db::ResourceRow {
+        kind: "server".into(),
+        name: "s_off".into(),
+        version: 1,
+        spec: json!({}),
+        meta: json!({}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "stopped-img".into(),
+        version: 1,
+        spec: json!({"server": "s_off", "source": {"image": "nginx:1"}, "stopped": true}),
+        meta: json!({"instance_id": "svc_stopped_img"}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "stopped-git".into(),
+        version: 1,
+        spec: json!({
+          "server": "s_off",
+          "stopped": true,
+          "source": {"build": {"git": {"repo": "https://example.test/stopped", "ref": "main"}}}
+        }),
+        meta: json!({"instance_id": "svc_stopped_git"}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "unrelated-off".into(),
+        version: 1,
+        spec: json!({"server": "s_off", "source": {"image": "redis:7"}}),
+        meta: json!({"instance_id": "svc_unrelated"}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "app".into(),
+        version: 1,
+        spec: json!({"server": "s1", "source": {"image": "nginx:1"}}),
+        meta: json!({"pins": {"nginx:1": d1}, "instance_id": "svc_app"}),
+      },
+    ])
+    .unwrap();
+
+    // 1. 停止的服务在全局 pins::resolve / resolve_commits 中跳过，不触达离线服务器 s_off
+    let mut stopped_only = base.clone();
+    stopped_only.services.remove("unrelated-off");
+    let snap_stopped = Snapshot {
+      world: stopped_only.clone(),
+      ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    crate::pins::resolve(
+      &state,
+      &snap_stopped,
+      &mut stopped_only,
+      &BTreeSet::new(),
+      false,
+      None,
+    )
+    .await
+    .unwrap();
+    crate::pins::resolve_commits(
+      &state,
+      &snap_stopped,
+      &mut stopped_only,
+      &BTreeSet::new(),
+      &mut warnings,
+      None,
+    )
+    .await
+    .unwrap();
+    assert!(stopped_only.services["stopped-img"].pins.is_empty());
+    assert!(stopped_only.services["stopped-git"].commit.is_none());
+
+    // 2. 局部 plan 修改 app 时，不会对无关离线服务 unrelated-off 解析镜像而阻塞
+    let d1_mock = d1.clone();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      wharf_api_types::agent::AgentOp::ResolveImages(req) => {
+        Ok(json!(
+          req
+            .images
+            .iter()
+            .map(|img| json!({"image": img, "digest": d1_mock}))
+            .collect::<Vec<_>>()
+        ))
+      }
+      wharf_api_types::agent::AgentOp::ProjectStatus { .. } => {
+        Ok(json!([]))
+      }
+      other => panic!("意外请求：{other:?}"),
+    });
+    let mut new_spec = base.services["app"].spec.clone();
+    new_spec.env.insert("K".into(), "V".into());
+    let planned = make_plan_inner(
+      &state,
+      PlanRequest {
+        changes: vec![wharf_api_types::spec::Change::UpsertService {
+          no_defaults: false,
+          pins: None,
+          commit: None,
+          migrate: None,
+          name: "app".into(),
+          spec: new_spec,
+          adopt: None,
+        }],
+        ..Default::default()
+      },
+      Snapshot {
+        world: base.clone(),
+        ..Default::default()
+      },
+      false,
+      true,
+    )
+    .await
+    .unwrap();
+    assert!(
+      planned
+        .plan
+        .items
+        .iter()
+        .any(|i| i.address == "service/app")
+    );
+
+    // 3. 并发解析多个 git 构建服务的 commit，并在任一失败时返回真实错误
+    let mut git_world = World::from_rows(vec![
+      db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        version: 1,
+        spec: json!({}),
+        meta: json!({}),
+      },
+      db::ResourceRow {
+        kind: "server".into(),
+        name: "s2".into(),
+        version: 1,
+        spec: json!({}),
+        meta: json!({}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "git-a".into(),
+        version: 1,
+        spec: json!({
+          "server": "s1",
+          "source": {"build": {"git": {"repo": "https://example.test/a", "ref": "main"}}}
+        }),
+        meta: json!({"instance_id": "svc_git_a"}),
+      },
+      db::ResourceRow {
+        kind: "service".into(),
+        name: "git-b".into(),
+        version: 1,
+        spec: json!({
+          "server": "s2",
+          "source": {"build": {"git": {"repo": "https://example.test/b", "ref": "main"}}}
+        }),
+        meta: json!({"instance_id": "svc_git_b"}),
+      },
+    ])
+    .unwrap();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      wharf_api_types::agent::AgentOp::ResolveCommit(_) => {
+        Ok(json!(sha1))
+      }
+      other => panic!("意外请求：{other:?}"),
+    });
+    state.hub.enable_mock_build_v2("s1");
+    state.hub.mock_agent("s2", false, move |op| match op {
+      wharf_api_types::agent::AgentOp::ResolveCommit(_) => {
+        Ok(json!(sha2))
+      }
+      other => panic!("意外请求：{other:?}"),
+    });
+    state.hub.enable_mock_build_v2("s2");
+    let snap_git = Snapshot {
+      world: git_world.clone(),
+      ..Default::default()
+    };
+    crate::pins::resolve_commits(
+      &state,
+      &snap_git,
+      &mut git_world,
+      &BTreeSet::new(),
+      &mut warnings,
+      None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      git_world.services["git-a"].commit.as_deref(),
+      Some(sha1)
+    );
+    assert_eq!(
+      git_world.services["git-b"].commit.as_deref(),
+      Some(sha2)
+    );
+
+    // 失败场景：s2 返回真实错误，整体返回该错误而非 Cancelled
+    git_world.services.get_mut("git-a").unwrap().commit = None;
+    git_world.services.get_mut("git-b").unwrap().commit = None;
+    state.hub.mock_agent("s2", false, |_| {
+      Err(ApiError::invalid("分支不存在"))
+    });
+    state.hub.enable_mock_build_v2("s2");
+    let err = crate::pins::resolve_commits(
+      &state,
+      &snap_git,
+      &mut git_world,
+      &BTreeSet::new(),
+      &mut warnings,
+      None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(err.message.contains("git-b"));
   }
 }
 

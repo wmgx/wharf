@@ -512,7 +512,7 @@ pub async fn rollback(
   let mut job = build_core_upgrade_job(
     &s,
     &core.server,
-    snapshot::pull_policy(row),
+    snap.pull_policy(row)?,
     container_id,
     req.to_tag.clone(),
   );

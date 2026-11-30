@@ -92,6 +92,7 @@ pub(crate) async fn plan_commit(
   state: &AppState,
   server: &str,
   job: ResolveCommit,
+  cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, ApiError> {
   if let Some(conn) = state.hub.build_v2_conn_id(server) {
     return state
@@ -101,7 +102,7 @@ pub(crate) async fn plan_commit(
         AgentOp::ResolveCommit(job),
         crate::pins::COMMIT_TIMEOUT,
         None,
-        &Default::default(),
+        cancel,
       )
       .await;
   }
@@ -170,8 +171,20 @@ pub(crate) async fn plan_commit(
     ("NO_PROXY", no_proxy.as_str()),
     ("no_proxy", no_proxy.as_str()),
   ]);
-  let bytes =
-    tokio::time::timeout(crate::pins::COMMIT_TIMEOUT, async {
+  if cancel.is_cancelled() {
+    return Err(ApiError::new(
+      ErrorCode::Cancelled,
+      "查询 Git 代码版本已取消",
+    ));
+  }
+  let bytes = tokio::select! {
+    _ = cancel.cancelled() => {
+      return Err(ApiError::new(
+        ErrorCode::Cancelled,
+        "查询 Git 代码版本已取消",
+      ));
+    }
+    res = tokio::time::timeout(crate::pins::COMMIT_TIMEOUT, async {
       let proxy =
         reachable_git_proxy(job.pull.git_proxy.as_deref()).await;
       crate::secret_leak::git_with_env(
@@ -181,17 +194,17 @@ pub(crate) async fn plan_commit(
         &env,
       )
       .await
-    })
-    .await
-    .map_err(|_| {
-      ApiError::new(ErrorCode::Timeout, "查询 Git 代码版本超时")
-    })?
-    .map_err(|e| {
-      ApiError::new(
-        ErrorCode::AgentFailed,
-        format!("控制面查询 Git 代码版本：{e}"),
-      )
-    })?;
+    }) => res
+      .map_err(|_| {
+        ApiError::new(ErrorCode::Timeout, "查询 Git 代码版本超时")
+      })?
+      .map_err(|e| {
+        ApiError::new(
+          ErrorCode::AgentFailed,
+          format!("控制面查询 Git 代码版本：{e}"),
+        )
+      })?,
+  };
   wharf_api_types::build::pick_commit(
     &String::from_utf8_lossy(&bytes),
     reference,
@@ -440,7 +453,7 @@ pub async fn ensure_image(
     force,
     no_cache,
     push_to: build.push_to.clone(),
-    pull: snapshot::pull_policy(server_row),
+    pull: snap.pull_policy(server_row)?,
   }));
   let call = if let Some(conn) = bound_conn {
     state
@@ -869,9 +882,20 @@ mod tests {
       pull: snapshot::committed_pull_policy(
         &Default::default(),
         "s1",
-      ),
+      )
+      .unwrap(),
     };
-    assert_eq!(plan_commit(&state, "s1", job).await.unwrap(), sha);
+    assert_eq!(
+      plan_commit(
+        &state,
+        "s1",
+        job,
+        &tokio_util::sync::CancellationToken::new(),
+      )
+      .await
+      .unwrap(),
+      sha
+    );
   }
 
   #[tokio::test]

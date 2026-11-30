@@ -962,7 +962,7 @@ async fn execute(
       artifacts_max_bytes: None,
       artifacts_keep: None,
       timeout_secs: script.timeout_secs,
-      pull: snapshot::pull_policy(server_row),
+      pull: snap.pull_policy(server_row)?,
     };
     let result = run_script(state, server, job, &cancel)
       .await
