@@ -272,7 +272,7 @@ pub(crate) async fn reload_caddy_gateway(
           project: gateway_project(gateway),
           compose: rendered.compose,
           hash: rendered.compose_hash,
-          pull: snapshot::pull_policy(&world.servers[server]),
+          pull: snapshot::pull_policy(&world.servers[server])?,
           pull_missing_only: false,
           retire: None,
           rollback: false,

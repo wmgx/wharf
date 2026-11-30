@@ -244,7 +244,7 @@ fn step_servers(step: &Step, world: &World) -> Vec<String> {
     | Step::GatewayDown { server, .. }
     | Step::LinkUp { server, .. }
     | Step::LinkDown { server, .. }
-    | Step::TailscaleUp { server }
+    | Step::TailscaleUp { server, .. }
     | Step::DockerProxy { server }
     | Step::Baseline { server }
     | Step::Egress { server }

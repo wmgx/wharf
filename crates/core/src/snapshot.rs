@@ -41,6 +41,11 @@ pub struct Snapshot {
   pub app_account_names: std::collections::BTreeSet<String>,
   pub owned: Vec<OwnedRecord>,
   pub secrets: BTreeMap<String, String>,
+  /// 已解析的私有镜像仓库凭据（与本次快照同事务读取）。
+  pub registry_creds:
+    BTreeMap<String, wharf_api_types::agent::RegistryCred>,
+  /// 持久化的自动更新失败记录（`settings` 中 `autoupdate.failed.<service>`）。
+  pub auto_update_failed: BTreeMap<String, String>,
   pub secret_restrictions: crate::secret_restrictions::Restrictions,
   pub account_links: crate::app_accounts::AccountLinks,
   pub service_values: BTreeMap<String, String>,
@@ -174,9 +179,8 @@ static REGISTRY_CREDS: std::sync::RwLock<
 fn with_secrets(
   text: &str,
   secrets: &BTreeMap<String, String>,
-) -> String {
+) -> Result<String, ApiError> {
   crate::render::substitute(text, Some(secrets))
-    .unwrap_or_else(|_| text.to_string())
 }
 
 pub(crate) async fn refresh_registry_creds(
@@ -192,15 +196,19 @@ pub(crate) async fn refresh_registry_creds(
   Ok(())
 }
 
+/// 纯只读加载快照，不修改进程全局缓存。
 pub async fn load(db: &Db) -> Result<Snapshot, ApiError> {
+  load_inner(db).await
+}
+
+/// 在启动或配置变更写路径后同步进程全局运行态缓存（密钥、仓库凭据、日志脱敏、API 出口与代理信任）。
+pub async fn sync_runtime(db: &Db) -> Result<Snapshot, ApiError> {
   let snap = load_inner(db).await?;
   *SECRETS.write().unwrap_or_else(|e| e.into_inner()) =
     crate::secret_policy::non_system_secrets(&snap.secrets);
-  let secrets = snap.secrets.clone();
-  let creds = db
-    .call(move |c| crate::registry_creds::resolved_map(c, &secrets))
-    .await?;
-  *REGISTRY_CREDS.write().unwrap_or_else(|e| e.into_inner()) = creds;
+  *REGISTRY_CREDS.write().unwrap_or_else(|e| e.into_inner()) =
+    snap.registry_creds.clone();
+  crate::log_redact::set_values(Arc::clone(&snap.log_values));
   crate::egress::apply_api_route(&snap);
   crate::source_trust::refresh_core_proxies(
     &snap.world,
@@ -225,6 +233,8 @@ pub(crate) async fn load_inner(
       .map(|(server, _)| server);
     let secrets =
       crate::oidc::with_client_secrets(&world, &db::secrets(c, key)?);
+    let registry_creds =
+      crate::registry_creds::resolved_map(c, &secrets)?;
     let service_values = db::service_values(
       c,
       key,
@@ -232,8 +242,9 @@ pub(crate) async fn load_inner(
       Some(&render::service_account_refs(&world)),
     )?;
     let accounts = db::accounts(c, key)?;
-    let log_values =
-      crate::log_redact::update(c, key, &world, &secrets, &accounts)?;
+    let log_values = crate::log_redact::collect_values(
+      c, key, &world, &secrets, &accounts,
+    )?;
     let redact =
       |text: &str| wharf_api_types::mask_values(text, &log_values);
     let sso_login = db::settings_with_prefix(c, "sso.login.")?
@@ -274,6 +285,11 @@ pub(crate) async fn load_inner(
         log_values,
         owned: db::owned_records(c)?,
         secrets,
+        registry_creds,
+        auto_update_failed: db::settings_with_prefix(
+          c,
+          "autoupdate.failed.",
+        )?,
         secret_restrictions: crate::secret_restrictions::load(c)?,
         service_values,
         account_links: crate::app_accounts::account_links(c)?,
@@ -447,12 +463,37 @@ impl Snapshot {
       })
       .max_by_key(|(_, z)| z.len())
   }
+  /// 使用本次快照自身的密钥与仓库凭据渲染拉镜像策略，避免依赖全局缓存。
+  pub fn pull_policy(
+    &self,
+    server: &ServerRow,
+  ) -> Result<PullPolicy, ApiError> {
+    let secrets =
+      crate::secret_policy::non_system_secrets(&self.secrets);
+    let mut policy = pull_policy_with_secrets(server, &secrets)?;
+    policy.creds = self.registry_creds.clone();
+    Ok(policy)
+  }
+
+  pub fn committed_pull_policy(
+    &self,
+    server: &str,
+  ) -> Result<PullPolicy, ApiError> {
+    match self.world.servers.get(server) {
+      Some(row) => self.pull_policy(row),
+      None => self.pull_policy(&ServerRow {
+        settings: Default::default(),
+        version: 0,
+      }),
+    }
+  }
 }
 
+#[cfg(test)]
 pub fn committed_pull_policy(
   current: &World,
   server: &str,
-) -> PullPolicy {
+) -> Result<PullPolicy, ApiError> {
   current.servers.get(server).map_or_else(
     || {
       pull_policy(&ServerRow {
@@ -464,32 +505,38 @@ pub fn committed_pull_policy(
   )
 }
 
-pub fn pull_policy(server: &ServerRow) -> PullPolicy {
+pub fn pull_policy(
+  server: &ServerRow,
+) -> Result<PullPolicy, ApiError> {
   let secrets = SECRETS.read().unwrap_or_else(|e| e.into_inner());
-  let mut policy = pull_policy_with_secrets(server, &secrets);
+  let mut policy = pull_policy_with_secrets(server, &secrets)?;
   policy.creds = REGISTRY_CREDS
     .read()
     .unwrap_or_else(|e| e.into_inner())
     .clone();
-  policy
+  Ok(policy)
 }
 
 fn pull_policy_with_secrets(
   server: &ServerRow,
   secrets: &BTreeMap<String, String>,
-) -> PullPolicy {
-  PullPolicy {
-    mirrors: server
-      .settings
-      .registry_mirrors
-      .iter()
-      .map(|(k, v)| {
-        (
-          k.clone(),
-          v.iter().map(|m| with_secrets(m, secrets)).collect(),
-        )
-      })
-      .collect(),
+) -> Result<PullPolicy, ApiError> {
+  let mut mirrors = BTreeMap::new();
+  for (k, v) in &server.settings.registry_mirrors {
+    let mut resolved = Vec::with_capacity(v.len());
+    for m in v {
+      resolved.push(with_secrets(m, secrets)?);
+    }
+    mirrors.insert(k.clone(), resolved);
+  }
+  let github_mirror = server
+    .settings
+    .github_mirror
+    .as_deref()
+    .map(|m| with_secrets(m, secrets))
+    .transpose()?;
+  Ok(PullPolicy {
+    mirrors,
     mirrors_only: server.settings.mirrors_only,
     attempt_timeout_secs: PULL_ATTEMPT_SECS,
     // 经出口时拉代码、构建都指向本机的分流代理。
@@ -497,15 +544,11 @@ fn pull_policy_with_secrets(
       Some(_) => Some(crate::egress::local_url()),
       None => server.settings.git_proxy.clone(),
     },
-    github_mirror: server
-      .settings
-      .github_mirror
-      .as_deref()
-      .map(|m| with_secrets(m, secrets)),
+    github_mirror,
     registry_proxy: crate::docker_proxy::wanted(&server.settings)
       .map(|(proxy, _)| proxy),
     creds: BTreeMap::new(),
-  }
+  })
 }
 
 /// 服务实际要部署的内容（已替换密钥）和它的指纹。
@@ -721,6 +764,12 @@ pub fn service_trial(
   )?;
   let (trial, mounts) =
     render::trial_compose(name, &spec, Some(secrets))?;
+  let trial = crate::service_monitor::heartbeat::compose(
+    &trial,
+    &row.spec,
+    net.heartbeat_url.as_deref(),
+    true,
+  )?;
   let trial = crate::refs::resolve(&trial, name, world, net)?;
   let trial = substitutions.finish_compose(trial)?;
   with_files(world, net, name, &trial, mounts, Some(secrets), false)
@@ -1922,7 +1971,7 @@ mod tests {
     };
     let secrets =
       BTreeMap::from([("K".into(), "p@s#1\n\"\\".into())]);
-    let pull = pull_policy_with_secrets(&server, &secrets);
+    let pull = pull_policy_with_secrets(&server, &secrets).unwrap();
     assert_eq!(
       pull.mirrors["docker.io"],
       [
@@ -2550,5 +2599,92 @@ mod tests {
       Some(&render::hash("https://old.example.net/agent/acme-dns"))
     ));
     assert_eq!(before.compose_hash, after.compose_hash);
+  }
+
+  #[tokio::test]
+  async fn pull_policy_errors_on_missing_secret_and_load_is_read_only_and_trial_injects_heartbeat()
+   {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    // 1. 缺密钥时 pull_policy 返回 Err，不再把字面 [[MISSING]] 发给 Agent
+    let srv = ServerRow {
+      settings: serde_json::from_value(serde_json::json!({
+        "registry_mirrors": {"docker.io": ["mirror.example.test/[[MISSING_TOK]]"]}
+      }))
+      .unwrap(),
+      version: 1,
+    };
+    let err =
+      pull_policy_with_secrets(&srv, &BTreeMap::new()).unwrap_err();
+    assert!(err.message.contains("MISSING_TOK"), "{}", err.message);
+    let ok = pull_policy_with_secrets(
+      &srv,
+      &BTreeMap::from([("MISSING_TOK".into(), "secret123".into())]),
+    )
+    .unwrap();
+    assert_eq!(
+      ok.mirrors["docker.io"],
+      ["mirror.example.test/secret123"]
+    );
+
+    // 2. snapshot::load 不覆盖全局 SECRETS，sync_runtime 才同步
+    let db = Db::memory();
+    db.call_credentials(|c, key| {
+      key.put_secret(c, "SNAP_RO_TEST_SECRET", "val-1", 1, false)
+    })
+    .await
+    .unwrap();
+    let _snap = load(&db).await.unwrap();
+    assert!(
+      !SECRETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key("SNAP_RO_TEST_SECRET")
+    );
+    let snap = sync_runtime(&db).await.unwrap();
+    assert_eq!(
+      snap.secrets.get("SNAP_RO_TEST_SECRET").map(String::as_str),
+      Some("val-1")
+    );
+
+    // 3. service_trial 注入 WHARF_HEARTBEAT_URL
+    let mut world = World::default();
+    world.servers.insert(
+      "s1".into(),
+      ServerRow {
+        settings: Default::default(),
+        version: 1,
+      },
+    );
+    world.services.insert(
+      "app".into(),
+      crate::world::ServiceRow {
+        frozen_defaults: Default::default(),
+        host_groups: Default::default(),
+        spec: serde_json::from_value(serde_json::json!({
+          "server": "s1",
+          "source": {"image": "nginx:1"},
+          "ports": [{"name": "http", "container": 80}],
+          "heartbeat": {"every_mins": 5, "token": "hb-tok-1"}
+        }))
+        .unwrap(),
+        pins: BTreeMap::new(),
+        commit: None,
+        host_ports: BTreeMap::from([("http".into(), 20001)]),
+        instance_id: "svc_app".into(),
+        import: None,
+        version: 1,
+      },
+    );
+    let net = Net {
+      heartbeat_url: Some("https://core.example.test".into()),
+      ..Default::default()
+    };
+    let trial =
+      service_trial(&world, &net, "app", &BTreeMap::new()).unwrap();
+    assert!(
+      trial.contains("WHARF_HEARTBEAT_URL")
+        && trial.contains("https://core.example.test/ping/hb-tok-1"),
+      "{trial}"
+    );
   }
 }

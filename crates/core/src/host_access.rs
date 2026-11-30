@@ -172,7 +172,7 @@ pub fn assess(target: HostTarget<'_>) -> HostAccess {
       Step::Baseline { server }
       | Step::DockerProxy { server }
       | Step::Egress { server }
-      | Step::TailscaleUp { server }
+      | Step::TailscaleUp { server, .. }
       | Step::LinkDown { server, .. } => (
         Some((server.as_str(), HostSystem)),
         step_reason(step).map(String::from).into_iter().collect(),

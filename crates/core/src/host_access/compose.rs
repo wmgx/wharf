@@ -1,10 +1,7 @@
 use std::net::IpAddr;
 
 use serde_yaml_ng::Value;
-use wharf_api_types::{
-  ApiError,
-  spec::{GatewayKind, ServiceSpec},
-};
+use wharf_api_types::{ApiError, spec::ServiceSpec};
 
 use crate::world::{World, is_reserved_host_port};
 
@@ -358,14 +355,12 @@ pub fn validate_service_ports(
         "{label}是 Wharf 保留端口，不能使用"
       )));
     }
-    if !p.udp
-      && world.gateways.values().any(|g| {
-        g.spec.kind == GatewayKind::Caddy
-          && g.spec.server == spec.server
-          && (host == g.spec.http_port.unwrap_or(80)
-            || host == g.spec.https_port.unwrap_or(443))
-      })
-    {
+    if world.gateways.values().any(|g| {
+      g.spec.server == spec.server
+        && crate::world::gateway_ports(&g.spec)
+          .into_iter()
+          .any(|(port, udp)| port == host && udp == p.udp)
+    }) {
       return Err(ApiError::invalid(format!(
         "{label}与同机网关端口冲突"
       )));

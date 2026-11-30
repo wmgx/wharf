@@ -22,7 +22,7 @@ pub(super) fn parallel_server(
     | Step::DockerProxy { server }
     | Step::Baseline { server }
     | Step::Egress { server }
-    | Step::TailscaleUp { server }
+    | Step::TailscaleUp { server, .. }
     | Step::ServiceLimitsUpdate { server, .. }
     | Step::ServiceDown { server, .. }
     | Step::GatewayDown { server, .. }

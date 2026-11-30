@@ -627,7 +627,7 @@ pub async fn deploy(
           build_image: src.build_image.clone(),
           upload_only: opts.upload_only,
           message: opts.message,
-          pull: snapshot::pull_policy(server_row),
+          pull: snap.pull_policy(server_row)?,
         })),
         DEPLOY_TIMEOUT,
         Some(progress.clone()),

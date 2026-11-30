@@ -1052,13 +1052,41 @@ pub fn apply_write_with_key(
         delete_scoped_secrets(conn, &[crate::backup::HTTP_PREFIX, crate::backup::HTTP_HASH_PREFIX], name)?;
         conn
           .execute(
-            "DELETE FROM settings WHERE key = ?1",
-            params![format!("pack.origin.{name}")],
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+            params![
+              format!("pack.origin.{name}"),
+              format!("autoupdate.failed.{name}"),
+              format!("autoupdate.pending.{name}"),
+            ],
           )
           .map_err(sql_err)?;
         conn
           .execute(
             "DELETE FROM deploy_hooks WHERE service = ?1",
+            params![name],
+          )
+          .map_err(sql_err)?;
+        conn
+          .execute(
+            "DELETE FROM service_notes WHERE service = ?1",
+            params![name],
+          )
+          .map_err(sql_err)?;
+        conn
+          .execute(
+            "DELETE FROM service_ops WHERE service = ?1",
+            params![name],
+          )
+          .map_err(sql_err)?;
+        conn
+          .execute(
+            "DELETE FROM imports WHERE service = ?1",
+            params![name],
+          )
+          .map_err(sql_err)?;
+        conn
+          .execute(
+            "DELETE FROM cleanups WHERE service = ?1",
             params![name],
           )
           .map_err(sql_err)?;
@@ -1203,12 +1231,22 @@ pub fn service_instances(
 pub fn versions(
   conn: &Connection,
 ) -> Result<std::collections::BTreeMap<String, u64>, ApiError> {
-  Ok(
-    all_resources(conn)?
-      .into_iter()
-      .map(|r| (format!("{}/{}", r.kind, r.name), r.version))
-      .collect(),
-  )
+  let mut stmt = conn
+    .prepare("SELECT kind, name, version FROM resources")
+    .map_err(sql_err)?;
+  let rows = stmt
+    .query_map([], |r| {
+      Ok((
+        format!(
+          "{}/{}",
+          r.get::<_, String>(0)?,
+          r.get::<_, String>(1)?
+        ),
+        r.get::<_, i64>(2)? as u64,
+      ))
+    })
+    .map_err(sql_err)?;
+  rows.collect::<Result<_, _>>().map_err(sql_err)
 }
 
 // AGENTS
@@ -1255,7 +1293,27 @@ pub fn agent(
   conn: &Connection,
   server: &str,
 ) -> Result<Option<AgentRow>, ApiError> {
-  Ok(agents(conn)?.into_iter().find(|a| a.server == server))
+  let row = conn
+    .query_row(
+      "SELECT server, public_key, report, last_seen FROM agents WHERE server = ?1",
+      params![server],
+      |r| {
+        Ok((
+          r.get::<_, String>(0)?,
+          r.get::<_, Option<String>>(1)?,
+          r.get::<_, Option<String>>(2)?,
+          r.get::<_, Option<i64>>(3)?,
+        ))
+      },
+    )
+    .optional()
+    .map_err(sql_err)?;
+  Ok(row.map(|(server, public_key, report, last_seen)| AgentRow {
+    server,
+    public_key,
+    report: report.and_then(|r| serde_json::from_str(&r).ok()),
+    last_seen,
+  }))
 }
 
 // SECRETS
@@ -3354,6 +3412,76 @@ mod tests {
       );
       verify_snapshot_decryptable(c, &key_path)?;
       assert!(verify_snapshot_decryptable(c, &wrong_key).is_err());
+      Ok(())
+    })
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn delete_service_cleans_auxiliary_tables_and_point_queries_match()
+   {
+    let db = Db::memory();
+    db.call(|c| {
+      apply_write(
+        c,
+        &Write::Upsert {
+          kind: "service".into(),
+          name: "app".into(),
+          spec: json!({}),
+          meta: json!({}),
+        },
+      )?;
+      c.execute(
+        "INSERT INTO service_notes (service, note, updated_at) VALUES ('app', 'n', 1)",
+        [],
+      )
+      .map_err(sql_err)?;
+      c.execute(
+        "INSERT INTO service_ops (service, action, run_id, status, at) VALUES ('app', 'deploy', 'r1', 'succeeded', 1)",
+        [],
+      )
+      .map_err(sql_err)?;
+      c.execute(
+        "INSERT INTO imports (service, server) VALUES ('app', 's1')",
+        [],
+      )
+      .map_err(sql_err)?;
+      c.execute(
+        "INSERT INTO cleanups (service, server, due_at) VALUES ('app', 's1', 1)",
+        [],
+      )
+      .map_err(sql_err)?;
+      set_setting(c, "autoupdate.failed.app", Some("sha256:abc"))?;
+      c.execute(
+        "INSERT INTO agents (server, public_key, last_seen) VALUES ('s1', 'pk1', 10), ('s2', 'pk2', 20)",
+        [],
+      )
+      .map_err(sql_err)?;
+      let vers = versions(c)?;
+      assert_eq!(vers.get("service/app"), Some(&1));
+      let a1 = agent(c, "s1")?.unwrap();
+      assert_eq!(a1.public_key.as_deref(), Some("pk1"));
+      assert!(agent(c, "missing")?.is_none());
+
+      apply_write(
+        c,
+        &Write::Delete {
+          kind: "service".into(),
+          name: "app".into(),
+        },
+      )?;
+      for table in ["service_notes", "service_ops", "imports", "cleanups"] {
+        let count: i64 = c
+          .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE service = 'app'"),
+            [],
+            |r| r.get(0),
+          )
+          .map_err(sql_err)?;
+        assert_eq!(count, 0, "{table} 应已清理");
+      }
+      assert!(setting(c, "autoupdate.failed.app")?.is_none());
       Ok(())
     })
     .await

@@ -158,6 +158,35 @@ pub fn validate(
   Ok(())
 }
 
+/// 计划校验：控制面仍在通过 `api_via` 借用某台机器的出口时，禁止关闭该机出口。
+pub fn validate_api_via(
+  current: &crate::world::World,
+  desired: &crate::world::World,
+  api_via: Option<&str>,
+) -> Result<(), ApiError> {
+  let Some(exit) = api_via.map(str::trim).filter(|v| !v.is_empty())
+  else {
+    return Ok(());
+  };
+  if current
+    .servers
+    .get(exit)
+    .is_some_and(|s| s.settings.egress.is_some())
+    && desired
+      .servers
+      .get(exit)
+      .is_none_or(|s| s.settings.egress.is_none())
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "控制面还在借 {exit} 访问外部 API，不能关"
+      ))
+      .with_hint("先执行 wharf egress --off 关闭控制面出口"),
+    );
+  }
+  Ok(())
+}
+
 /// 下发给这台 agent 的出口配置（计划比较时也用，口令除外）。
 pub fn config_for(
   server: &str,
@@ -340,7 +369,7 @@ pub async fn put(
     })
     .await?;
   // 重新加载一次，让新设置马上生效。
-  crate::snapshot::load(&s.db).await?;
+  crate::snapshot::sync_runtime(&s.db).await?;
   Ok(axum::Json(ApiVia {
     via,
     presets: presets(),
@@ -452,4 +481,35 @@ pub async fn apply(
     )
     .await?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::world::{ServerRow, World};
+  use serde_json::json;
+
+  #[test]
+  fn disable_egress_blocked_when_used_by_api_via() {
+    let mut current = World::default();
+    current.servers.insert(
+      "vultr".into(),
+      ServerRow {
+        settings: serde_json::from_value(json!({
+          "egress": {"presets": ["cloudflare"]}
+        }))
+        .unwrap(),
+        version: 1,
+      },
+    );
+    let mut desired = current.clone();
+    desired.servers.get_mut("vultr").unwrap().settings.egress = None;
+
+    let err = validate_api_via(&current, &desired, Some("vultr"))
+      .unwrap_err();
+    assert!(err.message.contains("vultr"), "{}", err.message);
+    assert!(err.hint.unwrap().contains("wharf egress --off"));
+    validate_api_via(&current, &desired, None).unwrap();
+    validate_api_via(&current, &current, Some("vultr")).unwrap();
+  }
 }

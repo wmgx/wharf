@@ -30,7 +30,7 @@ use wharf_api_types::{
   validate_name,
   view::{
     Issue, IssueLevel, IssueSubject, Perm, ScriptRuntime, TaskKind,
-    TaskRunView, TaskSpec, TaskStatus, TaskView,
+    TaskPutResult, TaskRunView, TaskSpec, TaskStatus, TaskView,
   },
 };
 
@@ -167,12 +167,30 @@ impl Drop for RunGuard {
   }
 }
 
+const MAX_RETRY_WINDOW_MINS: i64 = 15;
+
+/// `tick` 成功后推进 `checked`；失败时保留上次检查点（最多回看 15 分钟），
+/// 避免数据库瞬断导致当分钟到点的定时任务被静默吞掉。
+fn next_checked(
+  checked: DateTime<Utc>,
+  now: DateTime<Utc>,
+  ok: bool,
+) -> DateTime<Utc> {
+  if ok {
+    now
+  } else {
+    checked
+      .max(now - chrono::Duration::minutes(MAX_RETRY_WINDOW_MINS))
+  }
+}
+
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     let mut checked = minute_floor(Utc::now());
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
       let now = minute_floor(Utc::now());
+      let mut advance = true;
       if let Some(_write) =
         state.core_move.background_write("定时任务")
         && !state.is_safe_mode()
@@ -188,10 +206,11 @@ pub fn spawn(state: Arc<AppState>) {
               false,
               Some(e.message),
             );
+            advance = false;
           }
         }
       }
-      checked = now;
+      checked = next_checked(checked, now, advance);
       tokio::time::sleep(TICK).await;
     }
   });
@@ -1447,7 +1466,7 @@ async fn run_on_agent(
     }),
     artifacts_keep: conn.map(|_| spec.artifacts_keep.unwrap_or(5)),
     timeout_secs: spec.timeout_secs,
-    pull: snapshot::pull_policy(server),
+    pull: snap.pull_policy(server)?,
   };
   // 拉镜像的时间另算。
   let wait = Duration::from_secs(spec.timeout_secs + 15 * 60);
@@ -2104,7 +2123,7 @@ pub async fn put(
   Query(query): Query<PutTaskQuery>,
   headers: axum::http::HeaderMap,
   Json(mut spec): Json<TaskSpec>,
-) -> ApiResult<TaskSpec> {
+) -> ApiResult<TaskPutResult> {
   let snap = snapshot::load(&s.db).await?;
   if let TaskKind::Exec { service, .. } = &spec.how
     && let Some(server) =
@@ -2140,7 +2159,7 @@ pub async fn put(
   }
   validate(&name, &spec, &snap)?;
   let old_cli = crate::api::cli_api(&headers) == Some(2);
-  let spec = s.db.call(move |c| {
+  let result = s.db.call(move |c| {
     let mut spec = spec;
     crate::secret_policy::validate_task_restrictions(
       &name, &spec.how, &crate::secret_restrictions::load(c)?,
@@ -2154,6 +2173,17 @@ pub async fn put(
       || (old.notify_on_change && !spec.notify_on_change))
     {
       return Err(crate::api::old_cli_runtime_options());
+    }
+    let mut warnings = Vec::new();
+    if let Some(old) = old
+      && matches!(old.how, TaskKind::Script { .. })
+      && matches!(spec.how, TaskKind::Script { .. })
+      && old.server != spec.server
+    {
+      warnings.push(format!(
+        "任务已从 {} 改到 {}，旧服务器上的持久化数据 /srv/{TASK_DATA_PREFIX}{name} 不会自动迁移",
+        old.server, spec.server
+      ));
     }
     if query.rotate_token {
       rotate_task_token(&mut spec.how)?;
@@ -2186,10 +2216,10 @@ pub async fn put(
     }
     tx.commit().map_err(sql_err)?;
     index_hooks(&load_rows(c)?);
-    Ok(spec)
+    Ok(TaskPutResult { spec, warnings })
   }).await?;
   crate::log_redact::refresh(&s.db).await;
-  Ok(Json(spec))
+  Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -2239,6 +2269,24 @@ pub async fn remove(
   let _guard = RunGuard::acquire(&name).ok_or_else(|| {
     ApiError::new(ErrorCode::Busy, "任务仍在运行，结束后再删除")
   })?;
+  // 先在持锁期间完成远端持久化目录删除，失败时保留数据库记录以便用户重试。
+  if q.data && matches!(spec.how, TaskKind::Script { .. }) {
+    let result: wharf_api_types::agent::RemoveDataResult = s
+      .hub
+      .call(
+        &spec.server,
+        AgentOp::RemoveData {
+          service: format!("{TASK_DATA_PREFIX}{name}"),
+        },
+        Duration::from_secs(30),
+        None,
+        &CancellationToken::new(),
+      )
+      .await?;
+    if !result.removed {
+      return Err(ApiError::new(ErrorCode::Conflict, format!("未能删除任务数据 /srv/{TASK_DATA_PREFIX}{name}：仍有容器挂载（{}）", result.blocked_by.join("、"))).into());
+    }
+  }
   let task_name = name.clone();
   let mut servers: std::collections::BTreeSet<String> = s.db.call(move |c| {
     let tx = c.transaction().map_err(sql_err)?;
@@ -2259,23 +2307,6 @@ pub async fn remove(
   servers.insert(spec.server.clone());
   artifacts::prune(&s, &task_name, &servers).await;
   crate::log_redact::refresh(&s.db).await;
-  if q.data && matches!(spec.how, TaskKind::Script { .. }) {
-    let result: wharf_api_types::agent::RemoveDataResult = s
-      .hub
-      .call(
-        &spec.server,
-        AgentOp::RemoveData {
-          service: format!("{TASK_DATA_PREFIX}{task_name}"),
-        },
-        Duration::from_secs(30),
-        None,
-        &CancellationToken::new(),
-      )
-      .await?;
-    if !result.removed {
-      return Err(ApiError::new(ErrorCode::Conflict, format!("未能删除任务数据 /srv/{TASK_DATA_PREFIX}{task_name}：仍有容器挂载（{}）", result.blocked_by.join("、"))).into());
-    }
-  }
   Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -3631,4 +3662,144 @@ async fn task_notify_on_change_baselines_first_run_and_alerts_on_diff()
     .await
     .unwrap();
   assert_eq!(after, 1);
+}
+
+#[tokio::test]
+async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_server_change()
+ {
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  crate::rules::tests::reset_memory();
+
+  // 1. tick 失败时不推进 checked，并限制最多回看 15 分钟
+  let t0: DateTime<Utc> = "2026-11-30T10:00:00Z".parse().unwrap();
+  let t1: DateTime<Utc> = "2026-11-30T10:01:00Z".parse().unwrap();
+  let t30: DateTime<Utc> = "2026-11-30T10:30:00Z".parse().unwrap();
+  assert_eq!(next_checked(t0, t1, true), t1);
+  assert_eq!(next_checked(t0, t1, false), t0);
+  assert_eq!(
+    next_checked(t0, t30, false),
+    t30 - chrono::Duration::minutes(MAX_RETRY_WINDOW_MINS)
+  );
+
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      use crate::db::{Write, apply_write};
+      for srv in ["s1", "s2"] {
+        apply_write(
+          c,
+          &Write::Upsert {
+            kind: "server".into(),
+            name: srv.into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let admin = || Auth {
+    name: "admin".into(),
+    perms: Perm::ALL.into_iter().collect(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: true,
+  };
+  let script_spec = |server: &str| -> TaskSpec {
+    serde_json::from_value(serde_json::json!({
+      "server": server,
+      "schedule": "0 * * * *",
+      "kind": "script",
+      "runtime": "shell",
+      "code": "echo hi"
+    }))
+    .unwrap()
+  };
+
+  // 2. 新建脚本任务无告警；更换服务器后返回持久化数据不自动迁移告警，且兼容旧 TaskSpec 反序列化
+  let Json(created) = put(
+    State(state.clone()),
+    admin(),
+    Path("job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s1")),
+  )
+  .await
+  .unwrap();
+  assert!(created.warnings.is_empty());
+
+  let Json(moved) = put(
+    State(state.clone()),
+    admin(),
+    Path("job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s2")),
+  )
+  .await
+  .unwrap();
+  assert_eq!(moved.warnings.len(), 1);
+  assert!(moved.warnings[0].contains("s1"));
+  assert!(moved.warnings[0].contains("s2"));
+  assert!(
+    moved.warnings[0]
+      .contains(&format!("/srv/{TASK_DATA_PREFIX}job"))
+  );
+  let compat: TaskSpec =
+    serde_json::from_value(serde_json::to_value(&moved).unwrap())
+      .unwrap();
+  assert_eq!(compat.server, "s2");
+
+  // 3. remove --data 先删远端再删库：远端被占用或失败时保留数据库记录，可重试成功
+  state.hub.mock_safe_delete_agent("s2", |op| match op {
+    AgentOp::RemoveData { service } => {
+      assert_eq!(service, format!("{TASK_DATA_PREFIX}job"));
+      Ok(serde_json::json!({
+        "removed": false,
+        "blocked_by": ["busy-container"]
+      }))
+    }
+    _ => panic!("意外的 agent 请求"),
+  });
+  let err = remove(
+    State(state.clone()),
+    admin(),
+    Path("job".into()),
+    Query(RemoveQuery { data: true }),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.0.code, ErrorCode::Conflict);
+  assert!(
+    err.0.message.contains("busy-container"),
+    "{}",
+    err.0.message
+  );
+  assert!(load_one(&state, "job").await.is_ok());
+
+  state.hub.mock_safe_delete_agent("s2", |op| match op {
+    AgentOp::RemoveData { .. } => Ok(serde_json::json!({
+      "removed": true,
+      "blocked_by": []
+    })),
+    _ => panic!("意外的 agent 请求"),
+  });
+  let _ = remove(
+    State(state.clone()),
+    admin(),
+    Path("job".into()),
+    Query(RemoveQuery { data: true }),
+  )
+  .await
+  .unwrap();
+  assert!(load_one(&state, "job").await.is_err());
 }

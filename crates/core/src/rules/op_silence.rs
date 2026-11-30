@@ -130,7 +130,9 @@ pub(crate) fn steps_scope(steps: &[StepPlan]) -> BTreeSet<Target> {
         continue;
       }
       Step::DockerProxy { server } => Target::Docker(server.clone()),
-      Step::TailscaleUp { server } => Target::Tailnet(server.clone()),
+      Step::TailscaleUp { server, .. } => {
+        Target::Tailnet(server.clone())
+      }
       Step::GatewaySync { gateway, .. }
       | Step::GatewayDown { gateway, .. } => {
         Target::Gateway(gateway.clone())

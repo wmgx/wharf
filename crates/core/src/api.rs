@@ -1483,6 +1483,11 @@ async fn add_server(
   }))
 }
 
+static JOIN_LIMIT: std::sync::LazyLock<
+  std::sync::Mutex<crate::notify_keys::RequestLimit>,
+> = std::sync::LazyLock::new(Default::default);
+const JOIN_PER_MINUTE: usize = 10;
+
 async fn agent_join(
   State(s): State<Arc<AppState>>,
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
@@ -1490,6 +1495,17 @@ async fn agent_join(
   headers: HeaderMap,
   Json(req): Json<JoinRequest>,
 ) -> ApiResult<JoinResponse> {
+  let client = crate::login::client_key(peer.ip(), &headers);
+  if !JOIN_LIMIT
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .record(&client, JOIN_PER_MINUTE)
+  {
+    return Err(
+      ApiError::new(ErrorCode::Busy, "加入请求过于频繁，请稍后再试")
+        .into(),
+    );
+  }
   if sealed.is_none()
     && !crate::source_trust::is_direct_local(peer.ip(), &headers)
   {
@@ -1571,41 +1587,101 @@ async fn remove_server(
   let _guard = s
     .locks
     .acquire(crate::locks::LockSpec::Global, "删除服务器")?;
-  let snap = snapshot::load(&s.db).await?;
-  if !snap.world.servers.contains_key(&name) {
-    return Err(server_not_found(&name).into());
-  }
-  let used: Vec<String> = snap
-    .world
-    .services
-    .iter()
-    .filter(|(_, r)| r.spec.server == name)
-    .map(|(n, _)| format!("服务 {n}"))
-    .chain(
-      snap
-        .world
-        .gateways
-        .iter()
-        .filter(|(_, r)| r.spec.server == name)
-        .map(|(n, _)| format!("网关 {n}")),
-    )
-    .collect();
-  if !used.is_empty() {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        format!("服务器 {name} 上还有：{}", used.join("、")),
-      )
-      .with_hint("先删除或迁走它们")
-      .into(),
-    );
-  }
   let state = s.clone();
   let db_name = name.clone();
   s.db
     .call(move |c| {
       let name = db_name;
       let tx = c.transaction().map_err(sql_err)?;
+      let world =
+        crate::world::World::from_rows(db::all_resources(&tx)?)?;
+      if !world.servers.contains_key(&name) {
+        return Err(server_not_found(&name));
+      }
+      let mut used: Vec<String> = world
+        .services
+        .iter()
+        .filter(|(_, r)| r.spec.server == name)
+        .map(|(n, _)| format!("服务 {n}"))
+        .chain(
+          world
+            .gateways
+            .iter()
+            .filter(|(_, r)| r.spec.server == name)
+            .map(|(n, _)| format!("网关 {n}")),
+        )
+        .chain(
+          world
+            .services
+            .iter()
+            .filter(|(_, r)| {
+              r.spec.backup.as_ref().is_some_and(|b| b.to == name)
+            })
+            .map(|(n, _)| format!("服务 {n} 的备份目标")),
+        )
+        .chain(
+          world
+            .edge_apps
+            .iter()
+            .filter(|(_, r)| {
+              r.spec.builder.as_deref() == Some(name.as_str())
+            })
+            .map(|(n, _)| format!("边缘应用 {n} 的构建机")),
+        )
+        .chain(
+          world
+            .servers
+            .iter()
+            .filter(|(other, r)| {
+              other.as_str() != name.as_str()
+                && crate::egress::via(&r.settings)
+                  == Some(name.as_str())
+            })
+            .map(|(other, _)| format!("服务器 {other} 的外网出口")),
+        )
+        .chain(
+          world
+            .dns_records
+            .iter()
+            .filter(|(_, r)| {
+              r.spec.server_ref() == Some(name.as_str())
+            })
+            .map(|(host, _)| format!("DNS 记录 {host}")),
+        )
+        .chain(
+          crate::ip_acl::gateways_referencing_server(&world, &name)
+            .into_iter()
+            .map(|gw| format!("入口 {gw} 的来源白名单")),
+        )
+        .collect();
+      if db::setting(&tx, crate::egress::API_VIA)?.as_deref()
+        == Some(name.as_str())
+      {
+        used.push("控制面外网出口".into());
+      }
+      if crate::core_backup::target(&tx)?.as_deref()
+        == Some(name.as_str())
+      {
+        used.push("控制面备份目标".into());
+      }
+      for (task_name, spec, _) in crate::tasks::load_rows(&tx)? {
+        if !matches!(
+          spec.how,
+          wharf_api_types::view::TaskKind::Exec { .. }
+        ) && spec.server == name
+        {
+          used.push(format!("定时任务 {task_name}"));
+        }
+      }
+      if !used.is_empty() {
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            format!("服务器 {name} 仍被引用：{}", used.join("、")),
+          )
+          .with_hint("先删除、迁移或解除这些引用后再删除服务器"),
+        );
+      }
       tx.execute(
         "DELETE FROM resources WHERE kind = ?1 AND name = ?2",
         params![KIND_SERVER, name],
@@ -1613,6 +1689,16 @@ async fn remove_server(
       .map_err(sql_err)?;
       tx.execute(
         "DELETE FROM agents WHERE server = ?1",
+        params![name],
+      )
+      .map_err(sql_err)?;
+      tx.execute(
+        "DELETE FROM cleanups WHERE server = ?1",
+        params![name],
+      )
+      .map_err(sql_err)?;
+      tx.execute(
+        "DELETE FROM reach WHERE from_server = ?1 OR to_server = ?1",
         params![name],
       )
       .map_err(sql_err)?;
@@ -1631,6 +1717,7 @@ async fn remove_server(
     },
   )
   .await;
+  let _ = snapshot::sync_runtime(&s.db).await;
   Ok(Json(json!({ "removed": true })))
 }
 
@@ -3013,6 +3100,28 @@ async fn remove_account(
       .filter(|r| r.account == name)
       .map(|r| format!("DNS 记录 {}", r.hostname)),
   );
+  users.extend(
+    snap
+      .world
+      .edge_apps
+      .iter()
+      .filter(|(_, a)| a.spec.account == name)
+      .map(|(app, _)| format!("边缘应用 {app}")),
+  );
+  users.extend(
+    snap
+      .edge_domains
+      .iter()
+      .filter(|d| d.account == name)
+      .map(|d| format!("边缘域名 {}", d.hostname)),
+  );
+  users.extend(
+    snap
+      .edge_routes
+      .iter()
+      .filter(|r| r.account == name)
+      .map(|r| format!("边缘路由 {}", r.pattern)),
+  );
   if !users.is_empty() {
     users.sort();
     users.dedup();
@@ -3021,7 +3130,7 @@ async fn remove_account(
         "账号 {name} 还在使用：{}",
         users.join("、")
       ))
-      .with_hint("先移除相关网关和域名并执行 wharf plan --apply 清理，再删除账号")
+      .with_hint("先移除相关网关、边缘应用和域名并执行 wharf plan --apply 清理，再删除账号")
       .into(),
     );
   }
@@ -3029,17 +3138,26 @@ async fn remove_account(
   let removed = s
     .db
     .call(move |c| {
-      c.execute(
-        "DELETE FROM accounts WHERE name = ?1",
-        params![db_name],
+      let tx = c.transaction().map_err(sql_err)?;
+      let removed = tx
+        .execute(
+          "DELETE FROM accounts WHERE name = ?1",
+          params![db_name],
+        )
+        .map_err(sql_err)?;
+      tx.execute(
+        "DELETE FROM edge_cache WHERE key = ?1",
+        params![format!("account:{db_name}")],
       )
-      .map_err(sql_err)
+      .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      Ok(removed)
     })
     .await?;
   if removed > 0 {
     crate::vendor_checks::forget_cloudflare(&s, &name).await;
   }
-  crate::log_redact::refresh(&s.db).await;
+  let _ = snapshot::sync_runtime(&s.db).await;
   Ok(Json(json!({ "removed": removed > 0 })))
 }
 
@@ -3245,8 +3363,7 @@ async fn write_secret(
       key.rotate_secret(c, &n, &value, now, until, create)
     })
     .await?;
-  crate::log_redact::refresh(&s.db).await;
-  let _ = snapshot::refresh_registry_creds(&s.db).await;
+  let _ = snapshot::sync_runtime(&s.db).await;
   secret_rotation_response(s, name).await
 }
 
@@ -3264,8 +3381,7 @@ async fn rollback_secret(
       key.rollback_secret(c, &n, now_ms())
     })
     .await;
-  crate::log_redact::refresh(&s.db).await;
-  let _ = snapshot::refresh_registry_creds(&s.db).await;
+  let _ = snapshot::sync_runtime(&s.db).await;
   result?;
   Ok(Json(secret_rotation_response(&s, name).await?))
 }
@@ -3386,18 +3502,60 @@ async fn remove_secret(
   let removed = s
     .db
     .call(move |c| {
-      c.execute(
-        "DELETE FROM secrets WHERE name = ?1",
-        params![db_name],
-      )
-      .map_err(sql_err)
+      let tx = c.transaction().map_err(sql_err)?;
+      let world =
+        crate::world::World::from_rows(db::all_resources(&tx)?)?;
+      let tasks = crate::tasks::load_rows(&tx)?;
+      let mut used: Vec<String> = secret_users(&world, &db_name)
+        .into_iter()
+        .map(|svc| format!("服务 {svc}"))
+        .collect();
+      used.extend(crate::secret_policy::other_secret_refs(
+        &world,
+        tasks.iter().map(|(n, spec, _)| (n.as_str(), &spec.how)),
+        &db_name,
+      ));
+      for svc in crate::deploy_hook::secret_refs(&tx, &db_name)? {
+        used.push(format!("deploy_hook:{svc}"));
+      }
+      for host in crate::registry_creds::secret_refs(&tx, &db_name)? {
+        used.push(format!("registry:{host}"));
+      }
+      let pubsvc =
+        crate::public_services::secret_refs(&tx, &db_name)?;
+      for p in pubsvc.providers {
+        used.push(format!("pubsvc:{p}"));
+      }
+      for (p, svc) in pubsvc.bindings {
+        used.push(format!("pubsvc:{p}/{svc}"));
+      }
+      if !used.is_empty() {
+        used.sort();
+        used.dedup();
+        return Err(
+          ApiError::new(
+            ErrorCode::Conflict,
+            format!("密钥 {db_name} 仍被使用：{}", used.join("、")),
+          )
+          .with_hint(
+            "先从相关服务、任务或配置中移除该密钥引用后再删除",
+          ),
+        );
+      }
+      let removed = tx
+        .execute(
+          "DELETE FROM secrets WHERE name = ?1",
+          params![db_name],
+        )
+        .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      Ok(removed)
     })
     .await?;
   if removed > 0 && name == "TAILSCALE_OAUTH" {
     crate::vendor_checks::forget_oauth(&s).await;
   }
-  crate::log_redact::refresh(&s.db).await;
-  let _ = snapshot::refresh_registry_creds(&s.db).await;
+  let _ = snapshot::sync_runtime(&s.db).await;
   Ok(Json(json!({ "removed": removed > 0 })))
 }
 
@@ -4768,6 +4926,378 @@ mod tests {
         [], |r| r.get::<_, bool>(0)).map_err(sql_err)).await.unwrap();
       assert_eq!(consumed, allowed);
     }
+  }
+
+  #[tokio::test]
+  async fn remove_server_blocks_backup_edge_egress_core_backup_tasks_and_cleans_tables()
+   {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let state = crate::rules::tests::test_state();
+    let admin =
+      || crate::host_access::tests::auth([Perm::Admin], true);
+    state
+      .db
+      .call(|c| {
+        for srv in ["s1", "s2"] {
+          db::apply_write(
+            c,
+            &db::Write::Upsert {
+              kind: "server".into(),
+              name: srv.into(),
+              spec: json!({}),
+              meta: json!({}),
+            },
+          )?;
+        }
+        // backup.to 引用 s2
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "service".into(),
+            name: "app".into(),
+            spec: json!({
+              "server": "s1",
+              "source": {"image": "nginx:1"},
+              "backup": {"to": "s2"}
+            }),
+            meta: json!({}),
+          },
+        )?;
+        // edge.builder 引用 s2
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: crate::world::KIND_EDGE.into(),
+            name: "site".into(),
+            spec: json!({
+              "kind": "pages",
+              "account": "cf",
+              "source": {"upload": "deadbeef"},
+              "builder": "s2"
+            }),
+            meta: json!({}),
+          },
+        )?;
+        // settings.via / api_via / core_backup.to / tasks 引用 s2
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: json!({"via": "s2"}),
+            meta: json!({}),
+          },
+        )?;
+        db::set_setting(c, crate::egress::API_VIA, Some("s2"))?;
+        db::set_setting(c, crate::core_backup::TO, Some("s2"))?;
+        c.execute(
+          "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('t1', ?1, 1, 1)",
+          params![json!({
+            "server": "s2",
+            "schedule": "0 * * * *",
+            "kind": "host",
+            "command": "true"
+          }).to_string()],
+        )
+        .map_err(sql_err)?;
+        c.execute(
+          "INSERT INTO cleanups (service, server, due_at) VALUES ('old', 's2', 1)",
+          [],
+        )
+        .map_err(sql_err)?;
+        c.execute(
+          "INSERT INTO reach (from_server, to_server, ok, checked_at) VALUES ('s1', 's2', 1, 1)",
+          [],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let err =
+      remove_server(State(state.clone()), admin(), Path("s2".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0.code, ErrorCode::Conflict);
+    for needle in [
+      "服务 app 的备份目标",
+      "边缘应用 site 的构建机",
+      "服务器 s1 的外网出口",
+      "控制面外网出口",
+      "控制面备份目标",
+      "定时任务 t1",
+    ] {
+      assert!(
+        err.0.message.contains(needle),
+        "缺少引用 {needle}: {}",
+        err.0.message
+      );
+    }
+
+    // 解除所有引用后允许删除，并清理 cleanups / reach
+    state
+      .db
+      .call(|c| {
+        db::apply_write(
+          c,
+          &db::Write::Delete {
+            kind: "service".into(),
+            name: "app".into(),
+          },
+        )?;
+        db::apply_write(
+          c,
+          &db::Write::Delete {
+            kind: crate::world::KIND_EDGE.into(),
+            name: "site".into(),
+          },
+        )?;
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: "s1".into(),
+            spec: json!({}),
+            meta: json!({}),
+          },
+        )?;
+        db::set_setting(c, crate::egress::API_VIA, None)?;
+        db::set_setting(c, crate::core_backup::TO, None)?;
+        c.execute("DELETE FROM tasks WHERE name = 't1'", [])
+          .map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let _ =
+      remove_server(State(state.clone()), admin(), Path("s2".into()))
+        .await
+        .unwrap();
+    let (cleanups_left, reach_left): (i64, i64) = state
+      .db
+      .call(|c| {
+        Ok((
+          c.query_row(
+            "SELECT COUNT(*) FROM cleanups WHERE server = 's2'",
+            [],
+            |r| r.get(0),
+          )
+          .map_err(sql_err)?,
+          c.query_row(
+            "SELECT COUNT(*) FROM reach WHERE from_server = 's2' OR to_server = 's2'",
+            [],
+            |r| r.get(0),
+          )
+          .map_err(sql_err)?,
+        ))
+      })
+      .await
+      .unwrap();
+    assert_eq!((cleanups_left, reach_left), (0, 0));
+  }
+
+  #[tokio::test]
+  async fn remove_account_blocks_edge_apps_domains_and_routes() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let state = crate::rules::tests::test_state();
+    let admin =
+      || crate::host_access::tests::auth([Perm::Admin], true);
+    state
+      .db
+      .call(|c| {
+        c.execute(
+          "INSERT INTO accounts (name, kind, token, zones, warnings, updated_at) VALUES ('cf', 'cloudflare', 'tok', '[]', '[]', 1)",
+          [],
+        )
+        .map_err(sql_err)?;
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: crate::world::KIND_EDGE.into(),
+            name: "blog".into(),
+            spec: json!({
+              "kind": "pages",
+              "account": "cf",
+              "source": {"upload": "deadbeef"}
+            }),
+            meta: json!({}),
+          },
+        )?;
+        c.execute(
+          "INSERT INTO edge_domains (hostname, app, account, kind, project, created_at) VALUES ('blog.example.test', 'blog', 'cf', 'pages', 'blog', 1)",
+          [],
+        )
+        .map_err(sql_err)?;
+        c.execute(
+          "INSERT INTO edge_routes (pattern, app, account, project, remote_id, created_at) VALUES ('blog.example.test/*', 'blog', 'cf', 'blog', 'r1', 1)",
+          [],
+        )
+        .map_err(sql_err)?;
+        db::put_edge_cache(c, "account:cf", "{}")?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let err = remove_account(
+      State(state.clone()),
+      admin(),
+      Path("cf".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0.code, ErrorCode::InvalidInput);
+    for needle in [
+      "边缘应用 blog",
+      "边缘域名 blog.example.test",
+      "边缘路由 blog.example.test/*",
+    ] {
+      assert!(err.0.message.contains(needle), "{}", err.0.message);
+    }
+
+    state
+      .db
+      .call(|c| {
+        db::apply_write(
+          c,
+          &db::Write::Delete {
+            kind: crate::world::KIND_EDGE.into(),
+            name: "blog".into(),
+          },
+        )?;
+        c.execute("DELETE FROM edge_domains", []).map_err(sql_err)?;
+        c.execute("DELETE FROM edge_routes", []).map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+    let _ = remove_account(
+      State(state.clone()),
+      admin(),
+      Path("cf".into()),
+    )
+    .await
+    .unwrap();
+    let cache_left: i64 = state
+      .db
+      .call(|c| {
+        c.query_row(
+          "SELECT COUNT(*) FROM edge_cache WHERE key = 'account:cf'",
+          [],
+          |r| r.get(0),
+        )
+        .map_err(sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(cache_left, 0);
+  }
+
+  #[tokio::test]
+  async fn remove_secret_blocks_referenced_secrets_atomically() {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+    let state = crate::rules::tests::test_state();
+    let admin =
+      || crate::host_access::tests::auth([Perm::Admin], true);
+    state
+      .db
+      .call_credentials(|c, key| {
+        key.put_secret(c, "APP_SECRET", "fixture-val", 1, false)?;
+        key.put_secret(c, "TASK_SECRET", "fixture-val", 1, false)?;
+        key.put_secret(c, "FREE_SECRET", "fixture-val", 1, false)?;
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "service".into(),
+            name: "app".into(),
+            spec: json!({
+              "server": "s1",
+              "source": {"image": "nginx:1"},
+              "env": {"K": "[[APP_SECRET]]"}
+            }),
+            meta: json!({}),
+          },
+        )?;
+        c.execute(
+          "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('t1', ?1, 1, 1)",
+          params![json!({
+            "server": "s1",
+            "schedule": "0 * * * *",
+            "kind": "host",
+            "command": "echo [[TASK_SECRET]]"
+          }).to_string()],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let err_app = remove_secret(
+      State(state.clone()),
+      admin(),
+      Path("APP_SECRET".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_app.0.code, ErrorCode::Conflict);
+    assert!(err_app.0.message.contains("服务 app"));
+
+    let err_task = remove_secret(
+      State(state.clone()),
+      admin(),
+      Path("TASK_SECRET".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_task.0.code, ErrorCode::Conflict);
+    assert!(err_task.0.message.contains("task:t1"));
+
+    let Json(ok) = remove_secret(
+      State(state),
+      admin(),
+      Path("FREE_SECRET".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["removed"], true);
+  }
+
+  #[tokio::test]
+  async fn agent_join_rate_limits_per_ip() {
+    let state = crate::rules::tests::test_state();
+    let key = state.core_keys().public_key();
+    let peer: SocketAddr = "198.51.100.77:4000".parse().unwrap();
+    for _ in 0..JOIN_PER_MINUTE {
+      let err = agent_join(
+        State(state.clone()),
+        Some(Extension(crate::cli_tunnel::Sealed)),
+        ConnectInfo(peer),
+        HeaderMap::new(),
+        Json(JoinRequest {
+          join_token: "invalid-token".into(),
+          public_key: key.clone(),
+        }),
+      )
+      .await
+      .unwrap_err();
+      assert_eq!(err.0.code, ErrorCode::Unauthorized);
+    }
+    let limited = agent_join(
+      State(state),
+      Some(Extension(crate::cli_tunnel::Sealed)),
+      ConnectInfo(peer),
+      HeaderMap::new(),
+      Json(JoinRequest {
+        join_token: "invalid-token".into(),
+        public_key: key,
+      }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(limited.0.code, ErrorCode::Busy);
   }
 }
 

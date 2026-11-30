@@ -268,7 +268,7 @@ pub(super) async fn prepare(
     .servers
     .get(server)
     .ok_or_else(|| crate::world::server_not_found(server))?;
-  let policy = snapshot::pull_policy(row);
+  let policy = snap.pull_policy(row)?;
   let proxy = policy
     .git_proxy
     .filter(|p| !p.trim().is_empty())

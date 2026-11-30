@@ -1738,6 +1738,8 @@ impl World {
       )));
     }
     let mut forwards = BTreeSet::new();
+    let mut caddy_ports: BTreeMap<(&str, bool, u16), &str> =
+      BTreeMap::new();
     for (name, gateway) in &self.gateways {
       validate_gateway(
         name,
@@ -1905,14 +1907,26 @@ impl World {
           )));
         }
       }
-      let http = gateway.spec.http_port.unwrap_or(80);
-      let https = gateway.spec.https_port.unwrap_or(443);
-      if http == https {
-        return Err(ApiError::invalid(format!(
-          "网关 {name} 的 http_port 和 https_port 不能相同"
-        )));
+      if gateway.spec.tls != GatewayTls::Off {
+        let http = gateway.spec.http_port.unwrap_or(80);
+        let https = gateway.spec.https_port.unwrap_or(443);
+        if http == https {
+          return Err(ApiError::invalid(format!(
+            "网关 {name} 的 http_port 和 https_port 不能相同"
+          )));
+        }
       }
       let server = &gateway.spec.server;
+      for (port, udp) in gateway_ports(&gateway.spec) {
+        if let Some(other) = caddy_ports
+          .insert((server.as_str(), udp, port), name.as_str())
+        {
+          let proto = if udp { "UDP" } else { "TCP" };
+          return Err(ApiError::invalid(format!(
+            "服务器 {server} 上入口 {name} 和 {other} 的 {proto} 端口 {port} 冲突"
+          )));
+        }
+      }
       for f in &gateway.spec.layer4 {
         let listen = f.listen;
         match (&f.service, &f.upstream) {
@@ -1945,12 +1959,11 @@ impl World {
           }
         }
         if is_reserved_host_port(listen)
-          || matches!(listen, 80 | 443)
           || self.gateways.values().any(|g| {
-            g.spec.kind == GatewayKind::Caddy
-              && g.spec.server == *server
-              && (listen == g.spec.http_port.unwrap_or(80)
-                || listen == g.spec.https_port.unwrap_or(443))
+            g.spec.server == *server
+              && gateway_ports(&g.spec)
+                .into_iter()
+                .any(|(port, udp)| port == listen && udp == f.udp)
           })
         {
           return Err(ApiError::invalid(format!(
@@ -1992,7 +2005,15 @@ impl World {
         }
         for (svc, service) in &self.services {
           if service.spec.server == *server
-            && service.host_ports.values().any(|p| *p == listen)
+            && service.host_ports.iter().any(|(pname, &p)| {
+              p == listen
+                && service
+                  .spec
+                  .ports
+                  .iter()
+                  .find(|spec_p| spec_p.name == *pname)
+                  .is_some_and(|spec_p| spec_p.udp == f.udp)
+            })
           {
             return Err(ApiError::invalid(format!(
               "服务器 {server} 上的端口 {listen} 已经给了服务 {svc}"
@@ -2455,36 +2476,47 @@ impl World {
 
   pub fn allocate_ports_with(
     &mut self,
-    reserved: &BTreeMap<String, BTreeMap<u16, String>>,
+    reserved: &BTreeMap<String, BTreeMap<(u16, bool), String>>,
   ) -> Result<(), ApiError> {
-    let mut used: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
-    let mut take = |server: &str, port: u16| {
-      used.entry(server.to_string()).or_default().insert(port)
+    let mut gateway_used: BTreeMap<String, BTreeSet<(u16, bool)>> =
+      BTreeMap::new();
+    for gateway in self.gateways.values() {
+      if gateway.spec.kind == GatewayKind::Caddy {
+        let entry = gateway_used
+          .entry(gateway.spec.server.clone())
+          .or_default();
+        for binding in gateway_ports(&gateway.spec) {
+          entry.insert(binding);
+        }
+        for f in &gateway.spec.layer4 {
+          entry.insert((f.listen, f.udp));
+        }
+      }
+    }
+    let mut used: BTreeMap<String, BTreeSet<(u16, bool)>> =
+      BTreeMap::new();
+    let mut take = |server: &str, port: u16, udp: bool| {
+      used
+        .entry(server.to_string())
+        .or_default()
+        .insert((port, udp))
     };
-    // 第一轮：固定端口（填了 host 的）和已有分配。
+    // 第一轮：固定端口（填了 host 的）和已有分配，按 (port, udp) 区分 TCP/UDP。
     let names: Vec<String> = self.services.keys().cloned().collect();
-    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut pending: Vec<(String, String, bool)> = Vec::new();
     for name in &names {
       let service = &self.services[name];
       let server = service.spec.server.clone();
       let mut assigned = BTreeMap::new();
-      let mut compose_bindings = BTreeSet::new();
       for port in &service.spec.ports {
         let fixed = port.host;
         let chosen = fixed
           .or_else(|| service.host_ports.get(&port.name).copied());
         match chosen {
           Some(p) => {
-            let shared = fixed.is_some()
-              && matches!(
-                service.spec.source,
-                Source::Compose { .. }
-              )
-              && compose_bindings.contains(&(p, !port.udp))
-              && !compose_bindings.contains(&(p, port.udp));
             if let Some(owner) = reserved
               .get(&server)
-              .and_then(|r| r.get(&p))
+              .and_then(|r| r.get(&(p, port.udp)))
               .filter(|owner| *owner != name)
             {
               if fixed.is_some() {
@@ -2492,53 +2524,65 @@ impl World {
                   "服务器 {server} 上宿主机端口 {p} 仍被本轮稍后下线的服务 {owner} 占用"
                 )).with_hint("先下线或迁走旧服务，或为新服务换一个端口"));
               }
-              pending.push((name.clone(), port.name.clone()));
-            } else if !shared && !take(&server, p) {
+              pending.push((
+                name.clone(),
+                port.name.clone(),
+                port.udp,
+              ));
+            } else if fixed.is_none()
+              && (is_reserved_host_port(p)
+                || gateway_used
+                  .get(&server)
+                  .is_some_and(|g| g.contains(&(p, port.udp))))
+            {
+              pending.push((
+                name.clone(),
+                port.name.clone(),
+                port.udp,
+              ));
+            } else if !take(&server, p, port.udp) {
               if fixed.is_some() {
                 return Err(ApiError::invalid(format!(
                   "服务器 {server} 上宿主机端口 {p} 被多个服务使用（服务 {name}）"
                 )));
               }
-              pending.push((name.clone(), port.name.clone()));
+              pending.push((
+                name.clone(),
+                port.name.clone(),
+                port.udp,
+              ));
             } else {
               assigned.insert(port.name.clone(), p);
-              if fixed.is_some() {
-                compose_bindings.insert((p, port.udp));
-              }
             }
           }
-          None => pending.push((name.clone(), port.name.clone())),
+          None => {
+            pending.push((name.clone(), port.name.clone(), port.udp))
+          }
         }
       }
       self.services.get_mut(name).unwrap().host_ports = assigned;
     }
-    for gateway in self.gateways.values() {
-      if gateway.spec.kind == GatewayKind::Caddy {
-        for f in &gateway.spec.layer4 {
-          used
-            .entry(gateway.spec.server.clone())
-            .or_default()
-            .insert(f.listen);
-        }
-      }
-    }
-    for (name, port_name) in pending {
+    for (name, port_name, udp) in pending {
       let server = self.services[&name].spec.server.clone();
       let set = used.entry(server.clone()).or_default();
       let port = HOST_PORTS
         .clone()
         .find(|p| {
-          !set.contains(p)
+          !is_reserved_host_port(*p)
+            && !set.contains(&(*p, udp))
+            && !gateway_used
+              .get(&server)
+              .is_some_and(|g| g.contains(&(*p, udp)))
             && !reserved
               .get(&server)
-              .is_some_and(|r| r.contains_key(p))
+              .is_some_and(|r| r.contains_key(&(*p, udp)))
         })
         .ok_or_else(|| {
           ApiError::internal(format!(
             "服务器 {server} 上没有空闲端口了"
           ))
         })?;
-      set.insert(port);
+      set.insert((port, udp));
       self
         .services
         .get_mut(&name)
@@ -3009,6 +3053,21 @@ fn normalize_route_rules(
     }
   }
   Ok(())
+}
+
+/// 单个 Caddy 网关实际绑定的宿主机端口 `(port, is_udp)`。
+/// `GatewayTls::Off` 只监听 HTTP（TCP），不占用 HTTPS（TCP/UDP）端口。
+pub(crate) fn gateway_ports(spec: &GatewaySpec) -> Vec<(u16, bool)> {
+  if spec.kind != GatewayKind::Caddy {
+    return Vec::new();
+  }
+  let mut out = vec![(spec.http_port.unwrap_or(80), false)];
+  if spec.tls != GatewayTls::Off {
+    let https = spec.https_port.unwrap_or(443);
+    out.push((https, false));
+    out.push((https, true));
+  }
+  out
 }
 
 pub(crate) fn is_reserved_host_port(port: u16) -> bool {
@@ -5352,7 +5411,11 @@ services:
       },
       Change::UpsertGateway {
         name: "same".into(),
-        spec: gw("node1", false),
+        spec: GatewaySpec {
+          http_port: Some(8080),
+          https_port: Some(8443),
+          ..gw("node1", false)
+        },
       },
       Change::UpsertGateway {
         name: "spare".into(),
@@ -5799,5 +5862,93 @@ services:
     assert!(r.offline);
     assert_eq!(r.offline_page.as_deref(), Some("<h1>下线</h1>"));
     assert!(r.service.is_empty());
+  }
+
+  #[test]
+  fn gateway_and_service_port_conflicts_respect_tls_off_and_protocol()
+  {
+    let mut w = sample();
+    let srv = w.servers.remove("node1").unwrap();
+    w.servers.insert("s1".into(), srv);
+    // 1. 同机双 Caddy 网关冲突拦截
+    let gw1: GatewaySpec = serde_json::from_value(
+      json!({"kind":"caddy","server":"s1","http_port":80,"https_port":443}),
+    )
+    .unwrap();
+    let gw2: GatewaySpec = serde_json::from_value(
+      json!({"kind":"caddy","server":"s1","http_port":8080,"https_port":443}),
+    )
+    .unwrap();
+    w.apply_changes(&[
+      Change::UpsertGateway {
+        name: "gw1".into(),
+        spec: gw1,
+      },
+      Change::UpsertGateway {
+        name: "gw2".into(),
+        spec: gw2,
+      },
+    ])
+    .unwrap();
+    assert!(w.validate().unwrap_err().message.contains("冲突"));
+
+    // 2. GatewayTls::Off 不虚占 443：同机另一网关或服务可以绑定 443
+    w.gateways.get_mut("gw1").unwrap().spec.tls = GatewayTls::Off;
+    w.validate().unwrap();
+    w.gateways.remove("gw2");
+    let mut svc_443 = image_service("s1");
+    svc_443.ports[0].host = Some(443);
+    w.apply_changes(&[Change::UpsertService {
+      no_defaults: false,
+      pins: None,
+      commit: None,
+      migrate: None,
+      name: "tls-app".into(),
+      spec: svc_443,
+      adopt: None,
+    }])
+    .unwrap();
+    w.allocate_ports().unwrap();
+    w.validate().unwrap();
+
+    // 3. allocate_ports 避开同机 Caddy 网关 http_port (20000)，且 TCP/UDP 同号共存不误斥
+    w.services.clear();
+    w.gateways.get_mut("gw1").unwrap().spec.http_port = Some(20000);
+    let tcp_svc: ServiceSpec = serde_json::from_value(json!({
+      "server": "s1",
+      "source": {"image": "coredns:1"},
+      "ports": [
+        {"name": "dns-tcp", "container": 53, "host": 5353},
+        {"name": "dns-udp", "container": 53, "host": 5353, "udp": true}
+      ]
+    }))
+    .unwrap();
+    let auto_svc = image_service("s1");
+    w.apply_changes(&[
+      Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "dns".into(),
+        spec: tcp_svc,
+        adopt: None,
+      },
+      Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "auto-app".into(),
+        spec: auto_svc,
+        adopt: None,
+      },
+    ])
+    .unwrap();
+    w.allocate_ports().unwrap();
+    w.validate().unwrap();
+    assert_eq!(w.services["dns"].host_ports["dns-tcp"], 5353);
+    assert_eq!(w.services["dns"].host_ports["dns-udp"], 5353);
+    assert_eq!(w.services["auto-app"].host_ports["http"], 20001);
   }
 }

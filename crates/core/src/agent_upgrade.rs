@@ -1187,7 +1187,7 @@ pub async fn upgrade_core(
   let job = build_core_upgrade_job(
     &s,
     &core.server,
-    snapshot::pull_policy(row),
+    snap.pull_policy(row)?,
     id.clone(),
     target_tag,
   );
@@ -1390,7 +1390,7 @@ pub(crate) async fn upgrade_with_timeouts(
   let tag = build_tag();
   let safe_upgrade = state.hub.supports_safe_upgrade(server);
   let split_pull = state.hub.supports_upgrade_pull_v2(server);
-  let pull = snapshot::pull_policy(row);
+  let pull = snap.pull_policy(row)?;
   let before = state.hub.conn_id(server);
   let result: UpgradeResult = if split_pull {
     // 第一步：单独拉取新镜像，按层进度判活（连续无进展才超时，且失败不影响已在跑的 agent）。

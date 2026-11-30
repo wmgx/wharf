@@ -1498,6 +1498,7 @@ async fn tailnet_and_gateway_operations_silence_only_matching_samples()
   let steps = [
     crate::planner::Step::TailscaleUp {
       server: "s1".into(),
+      reuse_state: false,
     },
     crate::planner::Step::GatewaySync {
       after_dns: false,

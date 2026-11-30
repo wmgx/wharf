@@ -993,7 +993,7 @@ pub(crate) async fn start_with_actor(
         Ok(alert_changes.clear_after_commit())
       })
       .await.map_err(scope_freshness_error)?;
-    crate::log_redact::refresh(&state.db).await;
+    let _ = snapshot::sync_runtime(&state.db).await;
     if removed_firing {
       crate::rules::schedule_unsuppress(&state, now_ms()).await;
     }
@@ -1778,7 +1778,8 @@ async fn execute_step_body(
     match &step.step {
       Step::ServiceUp { service, .. }
       | Step::Rebuild { service, .. } => {
-        crate::heal::clear(&state, service).await
+        crate::heal::clear(&state, service).await;
+        crate::auto_update::clear_failed(&state, service).await;
       }
       Step::ServiceRestart { service, .. }
         if !step
@@ -1795,7 +1796,7 @@ async fn execute_step_body(
       } => {
         crate::heal::clear_infra(&state, server, project).await;
       }
-      Step::TailscaleUp { server } => {
+      Step::TailscaleUp { server, .. } => {
         crate::heal::clear_infra(
           &state,
           server,
@@ -2870,7 +2871,7 @@ async fn run_step_with_dns(
               project: gateway_project(gateway),
               compose: r.compose,
               hash: r.compose_hash,
-              pull: snapshot::pull_policy(&world.servers[server]),
+              pull: snap.pull_policy(&world.servers[server])?,
               pull_missing_only: false,
               retire: None,
               rollback: false,
@@ -3016,7 +3017,7 @@ async fn run_step_with_dns(
         project: project.clone(),
         compose: p.compose,
         hash: p.hash,
-        pull: snapshot::pull_policy(&world.servers[server]),
+        pull: snap.pull_policy(&world.servers[server])?,
         pull_missing_only: false,
         retire: None,
         rollback: true,
@@ -3065,10 +3066,17 @@ async fn run_step_with_dns(
         &[],
       )?;
     }
-    Step::TailscaleUp { server } => {
-      let (compose, hash) =
-        crate::tailscale::deploy_compose(state, &snap, server)
-          .await?;
+    Step::TailscaleUp {
+      server,
+      reuse_state,
+    } => {
+      let (compose, hash) = crate::tailscale::deploy_compose(
+        state,
+        &snap,
+        server,
+        *reuse_state,
+      )
+      .await?;
       let result: ProjectUpResult = state
         .hub
         .call(
@@ -3079,7 +3087,7 @@ async fn run_step_with_dns(
             project: crate::tailscale::PROJECT.to_string(),
             compose,
             hash,
-            pull: snapshot::pull_policy(&world.servers[server]),
+            pull: snap.pull_policy(&world.servers[server])?,
             pull_missing_only: false,
             retire: None,
             rollback: false,
@@ -4343,7 +4351,7 @@ async fn service_up(
     project: service.to_string(),
     compose,
     hash: hash.clone(),
-    pull: snapshot::pull_policy(&world.servers[server]),
+    pull: snap.pull_policy(&world.servers[server])?,
     pull_missing_only,
     retire,
     rollback,

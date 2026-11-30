@@ -300,7 +300,7 @@ async fn save(
     })
     .await?;
   if config.0 == crate::egress::API_VIA {
-    crate::snapshot::load(&s.db).await?;
+    crate::snapshot::sync_runtime(&s.db).await?;
   }
   Ok(Json(result))
 }

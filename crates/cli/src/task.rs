@@ -8,8 +8,8 @@ use clap::{Args, Subcommand};
 use wharf_api_types::{
   ApiError,
   view::{
-    ScriptRuntime, TaskKind, TaskRunView, TaskSpec, TaskStatus,
-    TaskView,
+    ScriptRuntime, TaskKind, TaskPutResult, TaskRunView, TaskSpec,
+    TaskStatus, TaskView,
   },
 };
 
@@ -571,15 +571,20 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
   if a.rotate_token {
     path.push_str("?rotate_token=true");
   }
-  let mut r: TaskSpec = c.put(&path, &spec).await?;
-  match &mut r.how {
+  let mut r: TaskPutResult = c.put(&path, &spec).await?;
+  match &mut r.spec.how {
     TaskKind::Ping { token, .. }
     | TaskKind::Script {
       hook: Some(token), ..
     } => token.clear(),
     _ => {}
   }
-  out(j, &r, |_| println!("已保存定时任务 {}", a.name));
+  out(j, &r, |_| {
+    println!("已保存定时任务 {}", a.name);
+    for w in &r.warnings {
+      eprintln!("提示：{w}");
+    }
+  });
   Ok(())
 }
 

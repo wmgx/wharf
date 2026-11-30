@@ -359,6 +359,7 @@ mod tests {
   #[tokio::test]
   async fn sso_refresh_marks_host_and_gate_refresh_clears_wharf_sso_cookie()
    {
+    let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     let state = crate::rules::tests::test_state();
     let pw = crate::login::hash_password("AdminPass123!").unwrap();
     let raw_cookie = "sso-refresh-sess";
@@ -412,6 +413,7 @@ mod tests {
       })
       .await
       .unwrap();
+    snapshot::sync_runtime(&state.db).await.unwrap();
 
     // 先生成旧 rt（iat 设为 100 秒前）
     let rt_secret = state

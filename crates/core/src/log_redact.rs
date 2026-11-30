@@ -215,7 +215,7 @@ fn collect(
   out
 }
 
-pub fn update(
+pub fn collect_values(
   conn: &rusqlite::Connection,
   key: &db::CredentialsKey,
   world: &World,
@@ -230,16 +230,29 @@ pub fn update(
       });
   let tasks = crate::tasks::load_rows(conn)?;
   let previous = db::previous_secrets(conn, key, db::now_ms())?;
-  let values = Arc::new(collect(
+  Ok(Arc::new(collect(
     secrets,
     &previous,
     passwords,
     accounts,
     world,
     tasks.into_iter().map(|(_, spec, _)| spec),
-  ));
-  *VALUES.write().unwrap_or_else(|e| e.into_inner()) =
-    Some(Arc::clone(&values));
+  )))
+}
+
+pub fn set_values(values: Arc<Vec<String>>) {
+  *VALUES.write().unwrap_or_else(|e| e.into_inner()) = Some(values);
+}
+
+pub fn update(
+  conn: &rusqlite::Connection,
+  key: &db::CredentialsKey,
+  world: &World,
+  secrets: &BTreeMap<String, String>,
+  accounts: &[db::AccountRow],
+) -> Result<Arc<Vec<String>>, ApiError> {
+  let values = collect_values(conn, key, world, secrets, accounts)?;
+  set_values(Arc::clone(&values));
   Ok(values)
 }
 

@@ -1293,6 +1293,12 @@ impl Ops {
       ctx,
     )
     .await;
+    let before_restarts = if up.no_start {
+      None
+    } else {
+      crate::settle::snapshot_restarts(&self.docker, &up.project, ctx)
+        .await
+    };
     let state = async {
       self.docker.write_compose(&up.project, &up.compose)?;
       self.docker.write_project_env(
@@ -1367,6 +1373,7 @@ impl Ops {
               up.start_timeout_secs,
             ),
             readiness: up.readiness.as_ref(),
+            before_restarts,
           },
           ctx,
         )
@@ -1790,6 +1797,7 @@ impl Ops {
         crate::settle::WatchOptions {
           max_watch: crate::settle::max_watch(up.start_timeout_secs),
           readiness: None,
+          before_restarts: Some(std::collections::HashMap::new()),
         },
         ctx,
       )

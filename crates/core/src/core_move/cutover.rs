@@ -967,6 +967,7 @@ pub(super) async fn commit_inner(
   if let Err(e) = s.db.migrate_credentials().await {
     tracing::warn!("换机提交后迁移静态凭据失败：{}", e.message);
   }
+  let _ = crate::snapshot::sync_runtime(&s.db).await;
   Ok(Json(p.status))
 }
 
@@ -1132,6 +1133,7 @@ async fn cancel_rollback_fence(
   if let Err(e) = s.db.migrate_credentials().await {
     tracing::warn!("解冻后迁移静态凭据失败：{}", e.message);
   }
+  let _ = crate::snapshot::sync_runtime(&s.db).await;
   Ok(())
 }
 

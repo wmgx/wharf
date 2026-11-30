@@ -542,7 +542,7 @@ pub async fn sync(
         project: gateway_project(gateway),
         compose,
         hash: r.compose_hash.clone(),
-        pull: snapshot::pull_policy(&world.servers[server]),
+        pull: snap.pull_policy(&world.servers[server])?,
         pull_missing_only: false,
         retire: None,
         rollback: true,

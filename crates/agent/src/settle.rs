@@ -19,6 +19,19 @@ const POLL: Duration = Duration::from_secs(2);
 pub struct WatchOptions<'a> {
   pub max_watch: Duration,
   pub readiness: Option<&'a SettleProbe>,
+  /// `compose up` 前采集到的 `容器名 -> (container_id, restart_count)` 快照；
+  /// `Some` 表示完整基线（新建/重建容器按 0 算），`None` 时退化到首次成功采样。
+  pub before_restarts: Option<HashMap<String, (String, u64)>>,
+}
+
+/// 在 `compose up` 前采集当前项目容器的 `(id, RestartCount)` 快照。
+pub async fn snapshot_restarts(
+  docker: &Docker,
+  project: &str,
+  ctx: &Ctx,
+) -> Option<HashMap<String, (String, u64)>> {
+  let state = docker.one_status(project, ctx).await.ok()?;
+  restart_counts(docker, &state, ctx).await
 }
 
 pub fn max_watch(seconds: Option<u32>) -> Duration {
@@ -56,7 +69,8 @@ pub async fn watch(
         ));
       }
     }
-    let mut restarts_before = None;
+    let complete_baseline = opts.before_restarts.is_some();
+    let mut restarts_before = opts.before_restarts;
     loop {
       let sampled_at = Instant::now();
       let final_check = sampled_at >= deadline;
@@ -95,7 +109,7 @@ pub async fn watch(
           if e.code == ErrorCode::Cancelled
             && watch_ctx.cancel.is_cancelled() =>
         {
-          HashMap::new()
+          None
         }
         Err(e) => return Err(e),
       };
@@ -107,23 +121,23 @@ pub async fn watch(
         continue;
       }
       let state = last_state.as_ref().unwrap();
-      let baseline =
-        restarts_before.get_or_insert_with(|| restarts.clone());
-      restarted = state
-        .containers
-        .iter()
-        .filter(|c| !c.foreign)
-        .filter(|c| {
-          restarts.get(&c.name).copied().unwrap_or(0)
-            > baseline.get(&c.name).copied().unwrap_or(0)
-        })
-        .map(|c| c.name.clone())
-        .collect();
-      if !restarted.is_empty() {
-        return Err(failed(
-          project,
-          format!("{} 退出后被重启", restarted.join("、")),
-        ));
+      if let Some(restarts) = restarts {
+        if let Some(baseline) = &restarts_before {
+          restarted = detect_restarted(
+            state,
+            baseline,
+            &restarts,
+            complete_baseline,
+          );
+          if !restarted.is_empty() {
+            return Err(failed(
+              project,
+              format!("{} 退出后被重启", restarted.join("、")),
+            ));
+          }
+        } else {
+          restarts_before = Some(restarts);
+        }
       }
       let starting = starting(state);
       if let Some(probe) =
@@ -411,34 +425,81 @@ fn failed(project: &str, why: String) -> ApiError {
   .suggest(format!("wharf service logs {project}"))
 }
 
-/// 容器名 → 重启次数。查不到时返回空，不影响判断其他条件。
+fn detect_restarted(
+  state: &ProjectState,
+  baseline: &HashMap<String, (String, u64)>,
+  current: &HashMap<String, (String, u64)>,
+  complete_baseline: bool,
+) -> Vec<String> {
+  state
+    .containers
+    .iter()
+    .filter(|c| !c.foreign)
+    .filter(|c| {
+      let Some((cur_id, cur_count)) = current.get(&c.name) else {
+        return false;
+      };
+      let Some(base_count) = (match baseline.get(&c.name) {
+        Some((old_id, old_count)) if old_id == cur_id => {
+          Some(*old_count)
+        }
+        Some(_) => Some(0),
+        None if complete_baseline => Some(0),
+        None => None,
+      }) else {
+        return false;
+      };
+      *cur_count > base_count
+    })
+    .map(|c| c.name.clone())
+    .collect()
+}
+
+/// 容器名 → `(容器 ID, 重启次数)`。查询失败时返回 `None`，避免将空映射误当 0 次基线。
 async fn restart_counts(
   docker: &Docker,
   state: &ProjectState,
   ctx: &Ctx,
-) -> HashMap<String, u64> {
+) -> Option<HashMap<String, (String, u64)>> {
   if state.containers.is_empty() {
-    return HashMap::new();
+    return Some(HashMap::new());
   }
   let out = docker
     .cmd()
-    .args(["inspect", "--format", "{{.Name}} {{.RestartCount}}"])
+    .args([
+      "inspect",
+      "--format",
+      "{{.Name}} {{.Id}} {{.RestartCount}}",
+    ])
     .args(state.containers.iter().map(|c| c.name.clone()))
     .timeout(Duration::from_secs(15))
     .run(ctx)
-    .await;
-  let Ok(out) = out else { return HashMap::new() };
-  out
-    .stdout
-    .lines()
-    .filter_map(|l| {
-      let (name, n) = l.trim().rsplit_once(' ')?;
-      Some((
-        name.trim_start_matches('/').to_string(),
-        n.parse().ok()?,
-      ))
-    })
-    .collect()
+    .await
+    .ok()?;
+  if !out.success {
+    return None;
+  }
+  let mut map = HashMap::new();
+  for line in out.stdout.lines() {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let parsed = match parts.as_slice() {
+      [name, id, count] => count.parse::<u64>().ok().map(|n| {
+        (
+          name.trim_start_matches('/').to_string(),
+          (*id).to_string(),
+          n,
+        )
+      }),
+      [name, count] => count.parse::<u64>().ok().map(|n| {
+        (name.trim_start_matches('/').to_string(), String::new(), n)
+      }),
+      _ => None,
+    };
+    if let Some((name, id, count)) = parsed {
+      map.insert(name, (id, count));
+    }
+  }
+  Some(map)
 }
 
 #[cfg(test)]
@@ -482,7 +543,7 @@ case "$1" in
     state=running
     [ ! -f crashed ] || state=exited
     printf '{"Names":"app-web-1","Labels":"com.docker.compose.project=app,com.docker.compose.service=web","State":"%s"}\n' "$state";;
-  inspect) sleep 0.2; echo /app-web-1 0;;
+  inspect) sleep 0.2; echo /app-web-1 cid1 0;;
 esac
 "#,
       );
@@ -501,7 +562,8 @@ esac
           "app",
           WatchOptions {
             max_watch: cap,
-            readiness: None
+            readiness: None,
+            before_restarts: None,
           },
           &ctx
         ),
@@ -643,5 +705,77 @@ esac
       problem(&state(container("running", Some("unhealthy"))))
         .is_some()
     );
+  }
+
+  #[tokio::test]
+  async fn failed_inspect_does_not_false_rollback_and_pre_tick_crash_is_caught()
+   {
+    // 1. 无 up 前快照且首轮 inspect 失败时，不能把空表当 0 基线导致已有重启次数的容器误回滚
+    let (_dir, docker) = crate::docker::fake_docker(
+      r#"
+case "$1" in
+  ps)
+    printf '{"Names":"app-web-1","Labels":"com.docker.compose.project=app,com.docker.compose.service=web","State":"running"}\n'
+    ;;
+  inspect)
+    if [ ! -f seen ]; then
+      touch seen
+      echo "transient daemon error" >&2
+      exit 1
+    fi
+    echo "/app-web-1 cid-old 3"
+    ;;
+esac
+"#,
+    );
+    let ok = watch(
+      &docker,
+      "app",
+      WatchOptions {
+        max_watch: Duration::from_secs(3),
+        readiness: None,
+        before_restarts: None,
+      },
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap();
+    assert!(ok.all_running());
+
+    // 2. 有 up 前完整快照：重建后的容器（ID 变化）在首次 tick 前已重启 1 次必须被立即捕获；
+    //    未重建容器（ID 相同且重启次数未增）不会误判
+    let (_dir2, docker2) = crate::docker::fake_docker(
+      r#"
+case "$1" in
+  ps)
+    printf '{"Names":"app-web-1","Labels":"com.docker.compose.project=app,com.docker.compose.service=web","State":"running"}\n'
+    printf '{"Names":"app-db-1","Labels":"com.docker.compose.project=app,com.docker.compose.service=db","State":"running"}\n'
+    ;;
+  inspect)
+    echo "/app-web-1 cid-new 1"
+    echo "/app-db-1 cid-db 4"
+    ;;
+esac
+"#,
+    );
+    let before = HashMap::from([
+      ("app-web-1".to_string(), ("cid-old".to_string(), 2)),
+      ("app-db-1".to_string(), ("cid-db".to_string(), 4)),
+    ]);
+    let err = watch(
+      &docker2,
+      "app",
+      WatchOptions {
+        max_watch: Duration::from_secs(3),
+        readiness: None,
+        before_restarts: Some(before),
+      },
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AgentFailed);
+    assert!(err.message.contains("app-web-1"));
+    assert!(!err.message.contains("app-db-1"));
   }
 }
