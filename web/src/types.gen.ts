@@ -370,6 +370,8 @@ export interface AuditEntry {
   status: number | null;
 }
 
+export type AutoUpdatePolicy = "digest" | "patch" | "minor";
+
 export interface BackupMoveStatus {
   from: string;
   phase: string;
@@ -3496,9 +3498,21 @@ export interface ServiceReport {
 
 export interface ServiceSpec {
   /**
-   * 自动更新：每天检查一次，有新版本就自动更新。只支持没有数据卷的服务（compose 来源看 compose 里有没有挂载）。
+   * 自动更新：每天检查一次，有新版本就自动更新。默认只支持无数据卷服务，有数据卷需显式开启 `auto_update_allow_stateful`。
    */
   auto_update?: boolean;
+  /**
+   * 允许有数据卷的服务开启自动更新（更新失败不自动回滚）。
+   */
+  auto_update_allow_stateful?: boolean;
+  /**
+   * 有数据卷服务自动更新前先执行一次备份，备份失败则中止更新。
+   */
+  auto_update_backup?: boolean;
+  /**
+   * 自动更新策略：默认 `digest`（只跟当前标签）；`patch` / `minor` 按 SemVer 自动换标签，大版本只提醒不自动升。
+   */
+  auto_update_policy?: AutoUpdatePolicy | null;
   /**
    * 每天自动备份 `/srv/<服务>/` 到另一台服务器（restic）。
    */

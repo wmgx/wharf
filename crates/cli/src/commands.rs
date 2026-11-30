@@ -3322,21 +3322,35 @@ async fn service(
       name,
       on,
       off,
+      policy,
+      allow_stateful,
+      disallow_stateful,
+      backup_before_update,
+      no_backup_before_update,
       apply,
     } => {
       let mut spec = c
         .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
         .await?
         .spec;
-      if !on && !off {
+      let opts = crate::service_checks::AutoUpdateEdit {
+        on,
+        off,
+        policy,
+        allow_stateful,
+        disallow_stateful,
+        backup_before_update,
+        no_backup_before_update,
+      };
+      if !opts.has_edits() {
         apply.check_read_only()?;
         return crate::service_checks::show_auto_update(
-          &name,
-          spec.auto_update,
-          j,
+          &name, &spec, j,
         );
       }
-      spec.auto_update = on;
+      crate::service_checks::apply_auto_update_opts(
+        &mut spec, &opts,
+      )?;
       changes(
         c,
         vec![Change::UpsertService {
@@ -4042,6 +4056,9 @@ async fn service(
             heartbeat: None,
             limits: None,
             auto_update: false,
+            auto_update_policy: None,
+            auto_update_allow_stateful: false,
+            auto_update_backup: false,
             update_ignore: vec![],
             container: None,
             files: vec![],

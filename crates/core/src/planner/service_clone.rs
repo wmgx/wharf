@@ -186,6 +186,7 @@ pub(crate) async fn plan(
   spec.backup = None;
   spec.crash_guard = false;
   spec.auto_update = false;
+  spec.auto_update_backup = false;
   spec.heartbeat = None;
   spec.monitor = None;
   spec.log_alerts.clear();

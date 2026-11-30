@@ -236,6 +236,13 @@ pub(crate) fn matches_failed_version(
       && check.latest.as_deref() == Some(failed);
   }
   failed.lines().all(|entry| {
+    if let Some(rest) = entry.strip_prefix("retag:") {
+      return rest.split_once('=').is_some_and(|(image, tag)| {
+        crate::pins::with_tag(image, tag)
+          .ok()
+          .is_some_and(|target| check.images.contains_key(&target))
+      });
+    }
     entry.split_once('=').is_some_and(|(name, digest)| {
       check
         .images
@@ -264,9 +271,9 @@ pub fn spawn(state: Arc<AppState>) {
           versions(&state).await;
         }
         pending(&state).await;
-        crate::auto_update::tick(&state).await;
         n = n.wrapping_add(1);
       }
+      crate::auto_update::tick(&state).await;
       tokio::time::sleep(PENDING_EVERY).await;
     }
   });
@@ -654,7 +661,7 @@ async fn images(
 }
 
 /// 镜像现在写的标签，没写就是 `latest`。
-fn current_tag(image: &str) -> &str {
+pub(crate) fn current_tag(image: &str) -> &str {
   let slash = image.rfind('/').map_or(0, |i| i + 1);
   image[slash..].split_once(':').map_or("latest", |(_, t)| t)
 }
