@@ -2995,7 +2995,7 @@ impl Layers {
 }
 
 fn attach_pull_resume_hint(
-  err: ApiError,
+  mut err: ApiError,
   layers: Option<(usize, usize)>,
 ) -> ApiError {
   let Some((pulled, total)) = layers.filter(|&(_, total)| total > 0)
@@ -3003,13 +3003,18 @@ fn attach_pull_resume_hint(
     return err;
   };
   let resume = format!("镜像已拉取 {pulled}/{total} 层，重试会续传");
-  match err.hint.as_deref() {
-    Some(existing) if existing.contains("重试会续传") => err,
-    Some(existing) if !existing.is_empty() => {
-      err.with_hint(format!("{resume}；{existing}"))
+  match err.hint.take() {
+    Some(existing) if existing.contains("重试会续传") => {
+      err.hint = Some(existing);
     }
-    _ => err.with_hint(resume),
+    Some(existing) if !existing.is_empty() => {
+      err.hint = Some(format!("{resume}；{existing}"));
+    }
+    _ => {
+      err.hint = Some(resume);
+    }
   }
+  err
 }
 
 fn layer_progress_tracked(

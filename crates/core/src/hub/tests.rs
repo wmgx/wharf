@@ -1905,7 +1905,7 @@ fn test_upgrade_prepare_op() -> AgentOp {
 #[tokio::test(start_paused = true)]
 async fn progress_timeout_allows_slow_11m_pull_with_advancing_layers()
 {
-  let hub = Hub::new();
+  let hub = Hub::default();
   let (mut req_rx, _cancel_rx) = hub.mock_agent_channel("home");
   let start = tokio::time::Instant::now();
   let agent = tokio::spawn(async move {
@@ -1953,7 +1953,7 @@ async fn progress_timeout_allows_slow_11m_pull_with_advancing_layers()
 
 #[tokio::test(start_paused = true)]
 async fn progress_timeout_aborts_after_3m_without_layer_progress() {
-  let hub = Hub::new();
+  let hub = Hub::default();
   let (mut req_rx, mut cancel_rx) = hub.mock_agent_channel("home");
   let start = tokio::time::Instant::now();
   let agent = tokio::spawn(async move {
@@ -2005,7 +2005,7 @@ async fn progress_timeout_aborts_after_3m_without_layer_progress() {
 
 #[tokio::test(start_paused = true)]
 async fn progress_timeout_enforces_30m_total_cap() {
-  let hub = Hub::new();
+  let hub = Hub::default();
   let (mut req_rx, mut cancel_rx) = hub.mock_agent_channel("home");
   let start = tokio::time::Instant::now();
   let agent = tokio::spawn(async move {
