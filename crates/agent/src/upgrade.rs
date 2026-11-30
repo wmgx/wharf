@@ -124,6 +124,34 @@ pub(crate) fn repository(image: &str) -> &str {
   }
 }
 
+/// 镜像引用里的标签（去掉 `@sha256:...` 之后、最后一个不含 `/` 的 `:` 后面）。
+pub(crate) fn image_tag(image: &str) -> Option<&str> {
+  let without_digest = image.split('@').next().unwrap_or(image);
+  match without_digest.rsplit_once(':') {
+    Some((_, tag)) if !tag.contains('/') && !tag.is_empty() => {
+      Some(tag)
+    }
+    _ => None,
+  }
+}
+
+/// 是否是不可变的固定镜像引用（`sha-*` 构建标签或 `@sha256:...` 摘要）。
+pub(crate) fn is_pinned_image(image: &str) -> bool {
+  image.contains('@')
+    || image_tag(image).is_some_and(|tag| {
+      tag.strip_prefix("sha-").is_some_and(|s| !s.is_empty())
+    })
+}
+
+/// 升级后容器写入的镜像名：可变标签沿用原名，固定引用归一到 `<repo>:latest`。
+pub(crate) fn upgrade_target_image(current: &str) -> String {
+  if is_pinned_image(current) {
+    format!("{}:latest", repository(current))
+  } else {
+    current.to_string()
+  }
+}
+
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
   path.iter().try_fold(v, |v, k| v.get(k))?.as_str()
 }
@@ -217,6 +245,9 @@ async fn resolve_image(
   }
   let pulled = match &job.tag {
     Some(tag) => format!("{}:{tag}", repository(current)),
+    None if job.container.is_some() && is_pinned_image(current) => {
+      format!("{}:latest", repository(current))
+    }
     None => current.to_string(),
   };
   if job.expected_image.is_none() {
@@ -305,6 +336,7 @@ pub(crate) async fn start_with_agent(
     return Ok(UpgradeResult {
       image: pulled,
       started: false,
+      check_error: None,
     });
   }
   // 先检查上一次升级的接班容器是否还在跑：避免 Busy 或 inspect 失败时提前改写 current 镜像标签；
@@ -345,12 +377,26 @@ pub(crate) async fn start_with_agent(
       .run(ctx)
       .await;
   }
-  // 新镜像打上旧容器用的名字，新容器的配置和旧的完全一样。
-  let retagged = pulled != current && !current.contains('@');
+  // 新镜像打上容器升级后的目标名：可变标签沿用旧名，固定引用（sha-* / @digest）归一到 :latest。
+  let target_image = upgrade_target_image(current);
+  let retagged =
+    pulled != target_image && !target_image.contains('@');
+  let prev_target_id = if retagged {
+    if target_image == current {
+      Some(old_id.to_string())
+    } else {
+      inspect(docker, &target_image, ctx)
+        .await
+        .ok()
+        .and_then(|v| str_at(&v, &["Id"]).map(str::to_string))
+    }
+  } else {
+    None
+  };
   if retagged {
     docker
       .cmd()
-      .args(["tag", &pulled, current])
+      .args(["tag", pulled.as_str(), target_image.as_str()])
       .timeout(QUICK)
       .run(ctx)
       .await?
@@ -387,7 +433,7 @@ pub(crate) async fn start_with_agent(
     create = create
       .args(["-v", &sock])
       .args(["--entrypoint", "wharf-agent", &helper_image])
-      .args(["replace", &id, current, old_id])
+      .args(["replace", id.as_str(), target_image.as_str(), old_id])
       .args(["--ready", job.ready.as_deref().unwrap_or(CONNECTED)]);
     if let Some(url) = &health_url {
       create = create.args(["--health-url", url]);
@@ -429,10 +475,10 @@ pub(crate) async fn start_with_agent(
   }
   .await;
   if let Err(err) = launch {
-    if retagged {
+    if retagged && let Some(prev_id) = prev_target_id.as_deref() {
       let _ = docker
         .cmd()
-        .args(["tag", old_id, current])
+        .args(["tag", prev_id, target_image.as_str()])
         .timeout(QUICK)
         .run(&Ctx::detached())
         .await;
@@ -442,6 +488,7 @@ pub(crate) async fn start_with_agent(
   Ok(UpgradeResult {
     image: pulled,
     started: true,
+    check_error: None,
   })
 }
 
@@ -1312,7 +1359,7 @@ async fn rollback(
   if !old_image.is_empty()
     && !image.is_empty()
     && old_image != image
-    && !image.contains('@')
+    && !is_pinned_image(image)
   {
     let _ = docker_ok(
       docker,

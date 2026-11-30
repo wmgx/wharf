@@ -193,7 +193,7 @@ pub async fn prepare(
   job: CoreMovePrepareJob,
   ctx: &Ctx,
 ) -> Result<CoreMovePrepareResult, ApiError> {
-  let (image, digest) = image_reference(&job.image, job.digest)?;
+  let (pulled, digest) = image_reference(&job.image, job.digest)?;
   let platform = docker
     .cmd()
     .args(["info", "--format", "{{.OSType}}/{{.Architecture}}"])
@@ -209,7 +209,7 @@ pub async fn prepare(
   if let Some(digest) = digest {
     docker
       .pull_pinned_for_platform(
-        &image,
+        &pulled,
         &digest,
         Some(platform),
         &job.pull,
@@ -219,7 +219,7 @@ pub async fn prepare(
   } else {
     docker
       .pull_for_platform(
-        &image,
+        &pulled,
         Some(platform),
         &job.pull,
         ctx,
@@ -227,7 +227,7 @@ pub async fn prepare(
       )
       .await?;
   }
-  let image_id = inspect_image(docker, &image, ctx).await?;
+  let image_id = inspect_image(docker, &pulled, ctx).await?;
   let actual = docker
     .cmd()
     .args([
@@ -244,6 +244,20 @@ pub async fn prepare(
   if actual.stdout.trim() != platform {
     return Err(conflict("控制面镜像与目标 Docker 平台不匹配"));
   }
+  let image = if crate::upgrade::is_pinned_image(&pulled) {
+    let upgradeable =
+      format!("{}:latest", crate::upgrade::repository(&pulled));
+    docker
+      .cmd()
+      .args(["tag", image_id.as_str(), upgradeable.as_str()])
+      .timeout(QUICK)
+      .run(ctx)
+      .await?
+      .check("标记控制面镜像")?;
+    upgradeable
+  } else {
+    pulled
+  };
   Ok(CoreMovePrepareResult { image, image_id })
 }
 

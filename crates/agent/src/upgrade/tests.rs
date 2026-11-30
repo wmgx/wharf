@@ -1348,3 +1348,148 @@ fn replace_keep_old_and_restore_snapshot_args() {
     ]
   );
 }
+
+#[tokio::test]
+async fn pinned_sha_core_upgrade_switches_to_latest_without_mutating_sha_tag()
+ {
+  let (dir, docker) = crate::docker::fake_docker(
+    r#"
+printf '%s\n' "$*" >> calls.log
+case "$1" in
+  inspect)
+    if [ "$2" = "-f" ] && [ "$4" = "wharf-agent-upgrade" ]; then
+      printf 'false\n'
+    elif [ "$2" = "target-sha" ]; then
+      printf '[{"Id":"target-sha","Name":"/wharf-core","Image":"sha256:old","Config":{"Image":"ghcr.io/wmgx/wharf-core:sha-0442ec5"},"HostConfig":{"Binds":[]}}]\n'
+    elif [ "$2" = "target-digest" ]; then
+      printf '[{"Id":"target-digest","Name":"/wharf-core","Image":"sha256:old","Config":{"Image":"ghcr.io/wmgx/wharf-core@sha256:1111111111111111111111111111111111111111111111111111111111111111"},"HostConfig":{"Binds":[]}}]\n'
+    elif [ "$2" = "agent-c" ]; then
+      printf '[{"Id":"agent-c","Image":"sha256:agent","HostConfig":{"Binds":[]}}]\n'
+    elif [ "$2" = "ghcr.io/wmgx/wharf-core:sha-4d08beb" ]; then
+      printf '[{"Id":"sha256:new-sha"}]\n'
+    elif [ "$2" = "ghcr.io/wmgx/wharf-core:latest" ]; then
+      printf '[{"Id":"sha256:new-latest"}]\n'
+    else
+      exit 1
+    fi
+    ;;
+  pull|tag|rm|create|start) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+  );
+
+  // 1. 当前是 sha-0442ec5 且指定目标 sha-4d08beb：拉 sha-4d08beb，把新镜像打成 :latest，绝不覆盖 sha-0442ec5。
+  let mut job_newer = UpgradeJob {
+    tag: Some("sha-4d08beb".into()),
+    pull: test_policy(),
+    container: Some("target-sha".into()),
+    ready: Some(" 监听 ".into()),
+    expected_image: None,
+    health_url: None,
+    total_timeout_secs: None,
+    pull_stall_timeout_secs: None,
+    pull_max_timeout_secs: None,
+    keep_old_image: false,
+    rollback_image: None,
+    restore_snapshot: None,
+  };
+  let prep = prepare(&docker, &job_newer, &Ctx::detached())
+    .await
+    .unwrap();
+  assert_eq!(prep.image, "ghcr.io/wmgx/wharf-core:sha-4d08beb");
+  assert_eq!(prep.image_id.as_deref(), Some("sha256:new-sha"));
+  job_newer.expected_image = prep.image_id;
+  let started =
+    start_with_agent(&docker, &job_newer, &Ctx::detached(), || {
+      Ok("agent-c".into())
+    })
+    .await
+    .unwrap();
+  assert!(started.started);
+  let calls =
+    std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+  assert!(
+    calls.contains(
+      "tag ghcr.io/wmgx/wharf-core:sha-4d08beb ghcr.io/wmgx/wharf-core:latest"
+    ),
+    "应把新构建打上 :latest 以便后续正常升级：\n{calls}"
+  );
+  assert!(
+    !calls.contains("tag ghcr.io/wmgx/wharf-core:sha-4d08beb ghcr.io/wmgx/wharf-core:sha-0442ec5"),
+    "不得篡改旧的不可变 sha-* 标签：\n{calls}"
+  );
+  assert!(
+    calls.contains(
+      "replace target-sha ghcr.io/wmgx/wharf-core:latest sha256:old"
+    ),
+    "接班容器应把控制面切到 :latest：\n{calls}"
+  );
+
+  // 2. 当前是 sha-0442ec5 但 tag 为 None（兜底场景）：不重拉 sha-0442ec5，而是拉 :latest 且无需 docker tag。
+  let _ = std::fs::remove_file(dir.path().join("calls.log"));
+  let mut job_fallback = UpgradeJob {
+    tag: None,
+    ..job_newer.clone()
+  };
+  job_fallback.expected_image = None;
+  let prep = prepare(&docker, &job_fallback, &Ctx::detached())
+    .await
+    .unwrap();
+  assert_eq!(prep.image, "ghcr.io/wmgx/wharf-core:latest");
+  assert_eq!(prep.image_id.as_deref(), Some("sha256:new-latest"));
+  job_fallback.expected_image = prep.image_id;
+  let started = start_with_agent(
+    &docker,
+    &job_fallback,
+    &Ctx::detached(),
+    || Ok("agent-c".into()),
+  )
+  .await
+  .unwrap();
+  assert!(started.started);
+  let calls =
+    std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+  assert!(
+    !calls.contains("pull ghcr.io/wmgx/wharf-core:sha-0442ec5"),
+    "不得再原地重拉 sha-0442ec5：\n{calls}"
+  );
+  assert!(
+    !calls.contains("\ntag "),
+    "已拉取 :latest 时无需额外 docker tag：\n{calls}"
+  );
+  assert!(
+    calls.contains(
+      "replace target-sha ghcr.io/wmgx/wharf-core:latest sha256:old"
+    ),
+    "应把控制面切到 :latest：\n{calls}"
+  );
+
+  // 3. 当前是 @sha256:... 摘要引用：升级后同样切到 :latest，不再用旧摘要重建。
+  let _ = std::fs::remove_file(dir.path().join("calls.log"));
+  let mut job_digest = UpgradeJob {
+    tag: Some("sha-4d08beb".into()),
+    container: Some("target-digest".into()),
+    expected_image: None,
+    ..job_newer
+  };
+  let prep = prepare(&docker, &job_digest, &Ctx::detached())
+    .await
+    .unwrap();
+  job_digest.expected_image = prep.image_id;
+  let started =
+    start_with_agent(&docker, &job_digest, &Ctx::detached(), || {
+      Ok("agent-c".into())
+    })
+    .await
+    .unwrap();
+  assert!(started.started);
+  let calls =
+    std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+  assert!(
+    calls.contains(
+      "replace target-digest ghcr.io/wmgx/wharf-core:latest sha256:old"
+    ),
+    "@digest 控制面升级后应切到 :latest：\n{calls}"
+  );
+}

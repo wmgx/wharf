@@ -273,6 +273,7 @@ async fn upgrade_snapshot_gates_dispatch() {
       Ok(UpgradeResult {
         started: true,
         image: "test".into(),
+        check_error: None,
       })
     },
   )

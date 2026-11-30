@@ -405,7 +405,7 @@ async fn main() -> anyhow::Result<()> {
   notify::spawn_retry(state.clone());
   events::spawn(state.clone());
   external_checks::spawn(state.clone());
-  agent_upgrade::spawn_check();
+  agent_upgrade::spawn_check(state.clone());
   monitor::spawn(state.clone());
   service_monitor::spawn(state.clone());
   service_monitor::unmanaged::spawn(state.clone());

@@ -514,8 +514,8 @@ pub async fn rollback(
     &core.server,
     snapshot::pull_policy(row),
     container_id,
+    req.to_tag.clone(),
   );
-  job.tag = req.to_tag.clone();
   job.rollback_image = Some(target_image);
   job.restore_snapshot = restore_snapshot.clone();
   audit.set_detail(format!(
