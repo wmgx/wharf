@@ -842,6 +842,7 @@ pub async fn status(
   issues.extend(crate::sso_login::issues(&snap));
   issues.extend(crate::alerts::issues(&snap.world));
   issues.extend(crate::heal::issues());
+  issues.extend(crate::agent_upgrade::issues(state, &snap).await);
   issues.extend(crate::rules::custom_issues(&snap.world));
   issues.extend(crate::external_checks::issues(&servers, &snap));
   issues.extend(crate::monitor::issues(&snap.world));

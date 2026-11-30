@@ -212,7 +212,10 @@ impl Ops {
         )
       }
 
-      AgentOp::Report => to_value(self.reporter.report(true).await),
+      AgentOp::Report => tokio::select! {
+        report = self.reporter.report(true) => to_value(report),
+        _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      },
       AgentOp::ListImages => {
         to_value(crate::images::list(&self.docker, ctx).await?)
       }
@@ -430,6 +433,18 @@ impl Ops {
             .await?,
         )
       }
+      AgentOp::ProjectRecover { project } => {
+        check_project(&project)?;
+        let lock = self.lock_for(&project);
+        let _guard = tokio::select! {
+          guard = lock.lock() => guard,
+          _ = ctx.cancel.cancelled() => {
+            return Err(ApiError::new(ErrorCode::Cancelled, "已取消"));
+          }
+        };
+        crate::live_limits::require_clear(&self.docker, &project)?;
+        to_value(self.docker.recover(&project, ctx).await?)
+      }
       AgentOp::ProjectStop { project } => {
         self.stop_start(&project, false, ctx).await
       }
@@ -620,12 +635,14 @@ impl Ops {
         crate::build::run(&self.docker, &self.core_url(), &job, ctx)
           .await
       }
-      AgentOp::Probe { targets } => {
-        to_value(crate::probe::check(targets).await)
-      }
-      AgentOp::Quality { targets, count } => {
-        to_value(crate::probe::quality(targets, count).await)
-      }
+      AgentOp::Probe { targets } => tokio::select! {
+        result = crate::probe::check(targets) => to_value(result),
+        _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      },
+      AgentOp::Quality { targets, count } => tokio::select! {
+        result = crate::probe::quality(targets, count) => to_value(result),
+        _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      },
       AgentOp::NetProbe(mut job) => {
         if let Some(scope) = job.container.take() {
           check_project(&scope.project)?;
@@ -647,9 +664,10 @@ impl Ops {
           _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
         }
       }
-      AgentOp::HttpCheck(job) => {
-        to_value(crate::probe::http(job).await)
-      }
+      AgentOp::HttpCheck(job) => tokio::select! {
+        result = crate::probe::http(job) => to_value(result),
+        _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      },
       AgentOp::PortChecks { checks } => {
         to_value(crate::port_checks::run(checks, ctx).await)
       }
@@ -2333,5 +2351,66 @@ esac
     assert!(has_previous("a", "b", &old, &now));
     now.insert("web:1".into(), "new-web".into());
     assert!(has_previous("a", "a", &old, &now));
+  }
+
+  #[tokio::test]
+  async fn probe_and_http_check_honor_cancel_token() {
+    let (dir, docker) = crate::docker::fake_docker("exit 0");
+    let ops = Ops::new(
+      docker.clone(),
+      Reporter::new(docker.clone(), None),
+      String::new(),
+      HostShell::prepare(docker, "s1".into()).await,
+      dir.path().into(),
+    );
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // 接收连接但永远不回包，模拟慢目标。
+    let _hold = tokio::spawn(async move {
+      let mut kept = Vec::new();
+      while let Ok((stream, _)) = listener.accept().await {
+        kept.push(stream);
+      }
+    });
+    let target = wharf_api_types::agent::ProbeTarget {
+      server: "s2".into(),
+      addr: addr.to_string(),
+      plain: false,
+    };
+    let ops_to_cancel = [
+      AgentOp::Probe {
+        targets: vec![target.clone()],
+      },
+      AgentOp::Quality {
+        targets: vec![target],
+        count: 10,
+      },
+      AgentOp::HttpCheck(wharf_api_types::agent::HttpCheck {
+        url: format!("http://{addr}/slow"),
+        headers: Default::default(),
+        keyword: None,
+        timeout_secs: 30,
+      }),
+    ];
+    for op in ops_to_cancel {
+      let cancel = tokio_util::sync::CancellationToken::new();
+      let ctx = Ctx {
+        cancel: cancel.clone(),
+        progress: None,
+      };
+      let trigger = cancel.clone();
+      tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+      });
+      let started = std::time::Instant::now();
+      let err = ops.handle(op, &ctx).await.unwrap_err();
+      assert_eq!(err.code, ErrorCode::Cancelled);
+      assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "取消后应立即退出而非等待超时"
+      );
+    }
   }
 }

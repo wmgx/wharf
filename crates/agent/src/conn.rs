@@ -378,6 +378,7 @@ async fn handshake(
     host_units_v2: true,
     safe_upgrade: true,
     edge_v2: true,
+    project_recover_v1: true,
   };
   tokio::time::timeout(
     SOCKET_WRITE_TIMEOUT,

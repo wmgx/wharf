@@ -153,27 +153,46 @@ pub fn load_or_create_key(
 }
 
 fn write_private(path: &Path, content: &str) -> anyhow::Result<()> {
-  use std::{io::Write, os::unix::fs::OpenOptionsExt};
-  if let Some(dir) = path.parent() {
+  use std::{
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+  };
+  if let Some(dir) = path.parent()
+    && !dir.as_os_str().is_empty()
+  {
     std::fs::create_dir_all(dir)?;
   }
-  let temp = path.with_file_name(format!(
-    "{}.write-tmp",
-    path
-      .file_name()
-      .and_then(|name| name.to_str())
-      .context("文件名无效")?
-  ));
+  let name = path
+    .file_name()
+    .and_then(|name| name.to_str())
+    .context("文件名无效")?;
+  let mut rand = [0u8; 16];
+  getrandom::fill(&mut rand)
+    .map_err(|_| anyhow::anyhow!("生成临时文件名失败"))?;
+  let temp =
+    path.with_file_name(format!(".{name}.{}.tmp", hex::encode(rand)));
   let mut file = std::fs::OpenOptions::new()
     .write(true)
-    .create(true)
-    .truncate(true)
+    .create_new(true)
     .mode(0o600)
     .open(&temp)
     .with_context(|| format!("写入 {}", path.display()))?;
-  file.write_all(content.as_bytes())?;
-  file.sync_all()?;
-  std::fs::rename(temp, path)?;
+  let result = (|| -> std::io::Result<()> {
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+  })();
+  if let Err(err) = result {
+    let _ = std::fs::remove_file(&temp);
+    return Err(err)
+      .with_context(|| format!("写入 {}", path.display()));
+  }
+  if let Err(err) = std::fs::rename(&temp, path) {
+    let _ = std::fs::remove_file(&temp);
+    return Err(err)
+      .with_context(|| format!("替换 {}", path.display()));
+  }
   Ok(())
 }
 
@@ -451,5 +470,33 @@ mod tests {
     let a = load_or_create_key(dir.path()).unwrap();
     let b = load_or_create_key(dir.path()).unwrap();
     assert_eq!(a.to_bytes(), b.to_bytes());
+  }
+
+  #[test]
+  fn write_private_enforces_0600_and_cleans_temp_on_atomic_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("agent.key");
+    // 预先放置宽权限旧文件及旧固定名残留，写入后目标须严格 0600 且不依赖固定临时名。
+    std::fs::write(&target, "old").unwrap();
+    std::fs::set_permissions(
+      &target,
+      std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    write_private(&target, "secret-v2").unwrap();
+    assert_eq!(
+      std::fs::read_to_string(&target).unwrap(),
+      "secret-v2"
+    );
+    let mode =
+      std::fs::metadata(&target).unwrap().permissions().mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+      .unwrap()
+      .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+      .collect();
+    assert_eq!(entries, vec!["agent.key"]);
   }
 }

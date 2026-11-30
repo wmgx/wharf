@@ -352,6 +352,13 @@ pub enum Step {
     scheduled:
       Option<crate::tasks::restart_schedule::RestartIdentity>,
   },
+  /// 自动自愈原地拉起容器（`compose up -d --pull never`，不改配置、不拉镜像）。单独发起，不来自计划。
+  ProjectRecover {
+    server: String,
+    project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
+  },
   /// 控制面自身备份。`user_key`：开启时输入的登录密码，加成仓库的恢复口令。
   CoreBackup {
     #[serde(flatten)]
@@ -452,6 +459,7 @@ impl Step {
       | Self::Prune { .. }
       | Self::CoreBackup { .. }
       | Self::ServiceRestart { .. }
+      | Self::ProjectRecover { .. }
       | Self::CrashStop { .. }
       | Self::ResumeProtected { .. }
       | Self::CleanupData { .. }

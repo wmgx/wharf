@@ -550,6 +550,7 @@ impl Clients {
     let builder = || {
       reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(wharf_providers::http::CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)
         .tls_info(true)
@@ -996,7 +997,9 @@ impl RouteChecks<'_> {
       self.clients.egress.as_ref().filter(|_| options.use_egress)
     {
       match request(client).send().await {
-        Err(e) if e.is_connect() => {
+        Err(e)
+          if wharf_providers::http::is_proxy_connect_error(&e) =>
+        {
           request(&self.clients.direct).send().await
         }
         result => {
@@ -1035,12 +1038,27 @@ impl RouteChecks<'_> {
       .get::<reqwest::tls::TlsInfo>()
       .and_then(|t| t.peer_certificate())
       .and_then(crate::cert::not_after);
-    let (code, gate_rejected, body) = inspect(
+    let (code, gate_rejected, body) = match inspect(
       response,
       options.gate,
       options.monitor.is_some_and(|m| m.keyword.is_some()),
     )
-    .await;
+    .await
+    {
+      Ok(parsed) => parsed,
+      Err(e) => {
+        return (
+          check(
+            layer,
+            subject,
+            CheckStatus::Bad,
+            error_chain(&e.without_url()),
+          ),
+          expires,
+          false,
+        );
+      }
+    };
     let (status, mut detail, bad_gateway) =
       http_status(code, &options, gate_rejected, &body);
     if options.internal {

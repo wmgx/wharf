@@ -379,7 +379,11 @@ impl DohClients {
       self.egress.as_ref().filter(|_| resolver.overseas)
     {
       match request(client).send().await {
-        Err(e) if e.is_connect() => request(direct).send().await,
+        Err(e)
+          if wharf_providers::http::is_proxy_connect_error(&e) =>
+        {
+          request(direct).send().await
+        }
         result => result,
       }
     } else {

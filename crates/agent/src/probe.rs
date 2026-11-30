@@ -161,7 +161,7 @@ pub(crate) async fn http_response(
   read_body: bool,
 ) -> Result<(StatusCode, bool, Vec<u8>), reqwest::Error> {
   let response = client.get(url).headers(headers).send().await?;
-  Ok(inspect(response, gated, read_body).await)
+  inspect(response, gated, read_body).await
 }
 
 /// 自定义监控：从本机发一次 GET，只读前 64KB 找关键字，不跟随跳转。
@@ -426,4 +426,36 @@ async fn http_probe_forwards_host_and_custom_header() {
   assert!(lines.iter().any(|l| {
     l.eq_ignore_ascii_case("authorization: Bearer fixture-value")
   }));
+}
+
+#[tokio::test]
+async fn http_check_propagates_body_read_error() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let url =
+    format!("http://{}/truncated", listener.local_addr().unwrap());
+  let peer = tokio::spawn(async move {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut buf = [0u8; 1024];
+    let _ =
+      tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+    // 声明 100 字节响应体但只发 7 字节即直接断连。
+    let _ = stream
+      .write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial",
+      )
+      .await;
+  });
+  let result = http(wharf_api_types::agent::HttpCheck {
+    url,
+    headers: Default::default(),
+    keyword: Some("partial".into()),
+    timeout_secs: 2,
+  })
+  .await;
+  peer.await.unwrap();
+  assert!(
+    result.error.is_some(),
+    "读响应体提前断连必须报错而不是伪装成 HTTP 200：{result:?}"
+  );
+  assert_eq!(result.status, None);
 }

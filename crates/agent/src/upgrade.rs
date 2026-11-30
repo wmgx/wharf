@@ -140,12 +140,29 @@ fn strs_at(v: &Value, path: &[&str]) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// 宿主机上 docker socket 的路径：沿用旧容器的挂载。
+/// 宿主机上 docker socket 的路径：沿用旧容器的 `Binds` 或 `Mounts` 挂载。
 fn sock_bind(container: &Value) -> String {
-  strs_at(container, &["HostConfig", "Binds"])
+  if let Some(bind) = strs_at(container, &["HostConfig", "Binds"])
     .into_iter()
     .find(|b| b.split(':').nth(1) == Some(SOCK))
-    .unwrap_or_else(|| format!("{SOCK}:{SOCK}"))
+  {
+    return bind;
+  }
+  if let Some(mount) = container
+    .pointer("/HostConfig/Mounts")
+    .and_then(Value::as_array)
+    .into_iter()
+    .flatten()
+    .find(|m| {
+      m["Type"].as_str() == Some("bind")
+        && m["Target"].as_str() == Some(SOCK)
+    })
+    && let Some(src) =
+      mount["Source"].as_str().filter(|s| !s.is_empty())
+  {
+    return format!("{src}:{SOCK}");
+  }
+  format!("{SOCK}:{SOCK}")
 }
 
 async fn target(
@@ -243,18 +260,8 @@ pub(crate) async fn start_with_agent(
       started: false,
     });
   }
-  // 新镜像打上旧容器用的名字，新容器的配置和旧的完全一样。
-  if pulled != current {
-    docker
-      .cmd()
-      .args(["tag", &pulled, current])
-      .timeout(QUICK)
-      .run(ctx)
-      .await?
-      .check("docker tag")?;
-  }
-  // 上一次升级的接班容器还在跑：不能删，删了会把换到一半的容器丢下（旧的已停、新的没起）。
-  // 只有确认容器不存在或已停止时才继续；inspect 超时或报错绝不盲删。
+  // 先检查上一次升级的接班容器是否还在跑：避免 Busy 或 inspect 失败时提前改写 current 镜像标签；
+  // 只有确认容器不存在或已停止时才继续，inspect 超时或报错绝不盲删。
   match docker
     .cmd()
     .args(["inspect", "-f", "{{.State.Running}}", HELPER])
@@ -282,66 +289,93 @@ pub(crate) async fn start_with_agent(
     }
     Err(e) => return Err(e),
   }
-  // 接班程序在 agent 镜像里：换自己时用新镜像，换别的容器（控制面）时用当前 agent 的镜像。
-  // docker socket 的挂载也照 agent 自己的。
-  let (helper_image, sock) = match &job.container {
-    None => (new_id.clone(), sock_bind(&me)),
-    Some(_) => {
-      let own = inspect(docker, &agent_container()?, ctx).await?;
-      let image = str_at(&own, &["Image"]).unwrap_or_default();
-      (image.to_string(), sock_bind(&own))
+  // 新镜像打上旧容器用的名字，新容器的配置和旧的完全一样。
+  let retagged = pulled != current && !current.contains('@');
+  if retagged {
+    docker
+      .cmd()
+      .args(["tag", &pulled, current])
+      .timeout(QUICK)
+      .run(ctx)
+      .await?
+      .check("docker tag")?;
+  }
+  let launch: Result<(), ApiError> = async {
+    // 接班程序在 agent 镜像里：换自己时用新镜像，换别的容器（控制面）时用当前 agent 的镜像。
+    // docker socket 的挂载也照 agent 自己的。
+    let (helper_image, sock) = match &job.container {
+      None => (new_id.clone(), sock_bind(&me)),
+      Some(_) => {
+        let own = inspect(docker, &agent_container()?, ctx).await?;
+        let image = str_at(&own, &["Image"]).unwrap_or_default();
+        (image.to_string(), sock_bind(&own))
+      }
+    };
+    let target_name = container_name(&me);
+    let health_url = job.health_url.clone().or_else(|| {
+      (job.container.is_some()
+        && (target_name == "wharf-core"
+          || job.ready.as_deref() == Some(" 监听 ")))
+      .then(|| resolve_core_health_url(&me))
+    });
+    ctx.say(format!("启动接班容器，换成 {pulled}"));
+    // 接班容器也分步 create -> start，任一步失败或超时都强制删掉，避免停在 Created。
+    let mut create = docker
+      .cmd()
+      // 不加 --rm：失败时留着日志给控制面看；成功时接班容器自己删掉。
+      .args(["create", "--label", "wharf.temp=1", "--name", HELPER]);
+    if health_url.is_some() {
+      // 探测新控制面健康检查端口需要宿主机网络可达，且助手仍与新旧控制面容器完全独立。
+      create = create.args(["--network", "host"]);
     }
-  };
-  let target_name = container_name(&me);
-  let health_url = job.health_url.clone().or_else(|| {
-    (job.container.is_some()
-      && (target_name == "wharf-core"
-        || job.ready.as_deref() == Some(" 监听 ")))
-    .then(|| resolve_core_health_url(&me))
-  });
-  ctx.say(format!("启动接班容器，换成 {pulled}"));
-  // 接班容器也分步 create -> start，任一步失败或超时都强制删掉，避免停在 Created。
-  let mut create = docker
-    .cmd()
-    // 不加 --rm：失败时留着日志给控制面看；成功时接班容器自己删掉。
-    .args(["create", "--label", "wharf.temp=1", "--name", HELPER]);
-  if health_url.is_some() {
-    // 探测新控制面健康检查端口需要宿主机网络可达，且助手仍与新旧控制面容器完全独立。
-    create = create.args(["--network", "host"]);
+    create = create
+      .args(["-v", &sock])
+      .args(["--entrypoint", "wharf-agent", &helper_image])
+      .args(["replace", &id, current, old_id])
+      .args(["--ready", job.ready.as_deref().unwrap_or(CONNECTED)]);
+    if let Some(url) = &health_url {
+      create = create.args(["--health-url", url]);
+    }
+    if let Some(secs) = job.total_timeout_secs {
+      create =
+        create.args(["--total-timeout-secs", &secs.to_string()]);
+    }
+    let created = create.timeout(OP_TIMEOUT).run(ctx).await;
+    let create_ok = match created {
+      Ok(out) => out.check("创建接班容器").map(|_| ()),
+      Err(e) => Err(e),
+    };
+    if let Err(e) = create_ok {
+      crate::helper::force_remove(docker, HELPER).await;
+      return Err(e);
+    }
+    let started = docker
+      .cmd()
+      .args(["start", HELPER])
+      .timeout(OP_TIMEOUT)
+      .run(ctx)
+      .await;
+    let start_ok = match started {
+      Ok(out) => out.check("启动接班容器").map(|_| ()),
+      Err(e) => Err(e),
+    };
+    if let Err(e) = start_ok {
+      crate::helper::force_remove(docker, HELPER).await;
+      return Err(e);
+    }
+    Ok(())
   }
-  create = create
-    .args(["-v", &sock])
-    .args(["--entrypoint", "wharf-agent", &helper_image])
-    .args(["replace", &id, current, old_id])
-    .args(["--ready", job.ready.as_deref().unwrap_or(CONNECTED)]);
-  if let Some(url) = &health_url {
-    create = create.args(["--health-url", url]);
-  }
-  if let Some(secs) = job.total_timeout_secs {
-    create = create.args(["--total-timeout-secs", &secs.to_string()]);
-  }
-  let created = create.timeout(OP_TIMEOUT).run(ctx).await;
-  let create_ok = match created {
-    Ok(out) => out.check("创建接班容器").map(|_| ()),
-    Err(e) => Err(e),
-  };
-  if let Err(e) = create_ok {
-    crate::helper::force_remove(docker, HELPER).await;
-    return Err(e);
-  }
-  let started = docker
-    .cmd()
-    .args(["start", HELPER])
-    .timeout(OP_TIMEOUT)
-    .run(ctx)
-    .await;
-  let start_ok = match started {
-    Ok(out) => out.check("启动接班容器").map(|_| ()),
-    Err(e) => Err(e),
-  };
-  if let Err(e) = start_ok {
-    crate::helper::force_remove(docker, HELPER).await;
-    return Err(e);
+  .await;
+  if let Err(err) = launch {
+    if retagged {
+      let _ = docker
+        .cmd()
+        .args(["tag", old_id, current])
+        .timeout(QUICK)
+        .run(&Ctx::detached())
+        .await;
+    }
+    return Err(err);
   }
   Ok(UpgradeResult {
     image: pulled,
@@ -472,10 +506,60 @@ pub(crate) fn resolve_core_health_url(old: &Value) -> String {
   format!("http://{addr}/healthz")
 }
 
+fn format_cpus(nano_cpus: u64) -> String {
+  let whole = nano_cpus / 1_000_000_000;
+  let frac = nano_cpus % 1_000_000_000;
+  if frac == 0 {
+    whole.to_string()
+  } else {
+    let frac = format!("{frac:09}");
+    format!("{whole}.{}", frac.trim_end_matches('0'))
+  }
+}
+
+async fn image_env(
+  docker: &Docker,
+  image: &str,
+  ctx: &Ctx,
+) -> Vec<String> {
+  if image.is_empty() {
+    return Vec::new();
+  }
+  docker
+    .cmd()
+    .args([
+      "image",
+      "inspect",
+      "--format",
+      "{{json .Config.Env}}",
+      image,
+    ])
+    .timeout(QUICK)
+    .run(ctx)
+    .await
+    .ok()
+    .filter(|o| o.success)
+    .and_then(|o| {
+      serde_json::from_str::<Option<Vec<String>>>(o.stdout.trim())
+        .ok()
+        .flatten()
+    })
+    .unwrap_or_default()
+}
+
 /// 按旧容器的配置拼 `docker create` 参数（不含镜像）。
 fn create_args(
   old: &Value,
   name: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+  create_args_with(old, name, &[])
+}
+
+/// 按旧容器配置拼 `docker create` 参数，跳过与旧镜像默认 `Env` 完全相同的项以免覆盖新镜像默认值。
+fn create_args_with(
+  old: &Value,
+  name: &str,
+  old_image_env: &[String],
 ) -> (Vec<String>, Vec<(String, String)>) {
   let mut env = Vec::new();
   let mut args = vec!["create".into(), "--name".into(), name.into()];
@@ -497,7 +581,41 @@ fn create_args(
       flag(arg, bytes.to_string());
     }
   }
+  if let Some(nano) = old
+    .pointer("/HostConfig/NanoCpus")
+    .and_then(Value::as_u64)
+    .filter(|&n| n > 0)
+  {
+    flag("--cpus", format_cpus(nano));
+  } else {
+    if let Some(period) = old
+      .pointer("/HostConfig/CpuPeriod")
+      .and_then(Value::as_u64)
+      .filter(|&n| n > 0)
+    {
+      flag("--cpu-period", period.to_string());
+    }
+    if let Some(quota) = old
+      .pointer("/HostConfig/CpuQuota")
+      .and_then(Value::as_i64)
+      .filter(|&n| n > 0)
+    {
+      flag("--cpu-quota", quota.to_string());
+    }
+  }
+  if let Some(shares) = old
+    .pointer("/HostConfig/CpuShares")
+    .and_then(Value::as_u64)
+    .filter(|&n| n > 0)
+  {
+    flag("--cpu-shares", shares.to_string());
+  }
+  let image_defaults: std::collections::HashSet<&str> =
+    old_image_env.iter().map(String::as_str).collect();
   for e in strs_at(old, &["Config", "Env"]) {
+    if image_defaults.contains(e.as_str()) {
+      continue;
+    }
     if let Some((key, value)) = e.split_once('=') {
       flag("-e", key.to_string());
       env.push((key.to_string(), value.to_string()));
@@ -505,11 +623,108 @@ fn create_args(
       flag("-e", e);
     }
   }
+  if let Some(labels) =
+    old.pointer("/Config/Labels").and_then(Value::as_object)
+  {
+    for (k, v) in labels {
+      if let Some(v) = v.as_str() {
+        flag("--label", format!("{k}={v}"));
+      }
+    }
+  }
+  let mut bound_targets = std::collections::BTreeSet::new();
   for b in strs_at(old, &["HostConfig", "Binds"]) {
+    if let Some(dest) = b.split(':').nth(1) {
+      bound_targets.insert(dest.to_string());
+    }
     flag("-v", b);
+  }
+  if let Some(mounts) =
+    old.pointer("/HostConfig/Mounts").and_then(Value::as_array)
+  {
+    for m in mounts {
+      let Some(kind) = m["Type"].as_str() else {
+        continue;
+      };
+      if !matches!(kind, "bind" | "volume" | "tmpfs") {
+        continue;
+      }
+      let Some(target) =
+        m["Target"].as_str().filter(|s| !s.is_empty())
+      else {
+        continue;
+      };
+      if bound_targets.contains(target) {
+        continue;
+      }
+      bound_targets.insert(target.to_string());
+      let mut parts = vec![format!("type={kind}")];
+      if kind != "tmpfs"
+        && let Some(src) =
+          m["Source"].as_str().filter(|s| !s.is_empty())
+      {
+        parts.push(format!("source={src}"));
+      }
+      parts.push(format!("target={target}"));
+      if m["ReadOnly"].as_bool() == Some(true) {
+        parts.push("readonly".into());
+      }
+      if kind == "bind"
+        && let Some(prop) = m
+          .pointer("/BindOptions/Propagation")
+          .and_then(Value::as_str)
+          .filter(|s| !s.is_empty())
+      {
+        parts.push(format!("bind-propagation={prop}"));
+      }
+      if kind == "tmpfs" {
+        if let Some(size) = m
+          .pointer("/TmpfsOptions/SizeBytes")
+          .and_then(Value::as_u64)
+          .filter(|&n| n > 0)
+        {
+          parts.push(format!("tmpfs-size={size}"));
+        }
+        if let Some(mode) = m
+          .pointer("/TmpfsOptions/Mode")
+          .and_then(Value::as_u64)
+          .filter(|&n| n > 0)
+        {
+          parts.push(format!("tmpfs-mode={mode:o}"));
+        }
+      }
+      flag("--mount", parts.join(","));
+    }
   }
   for h in strs_at(old, &["HostConfig", "ExtraHosts"]) {
     flag("--add-host", h);
+  }
+  for d in strs_at(old, &["HostConfig", "Dns"]) {
+    flag("--dns", d);
+  }
+  for s in strs_at(old, &["HostConfig", "SecurityOpt"]) {
+    flag("--security-opt", s);
+  }
+  if let Some(ulimits) =
+    old.pointer("/HostConfig/Ulimits").and_then(Value::as_array)
+  {
+    for u in ulimits {
+      let Some(uname) = u["Name"].as_str().filter(|s| !s.is_empty())
+      else {
+        continue;
+      };
+      let (Some(soft), Some(hard)) =
+        (u["Soft"].as_i64(), u["Hard"].as_i64())
+      else {
+        continue;
+      };
+      let spec = if soft == hard {
+        format!("{uname}={soft}")
+      } else {
+        format!("{uname}={soft}:{hard}")
+      };
+      flag("--ulimit", spec);
+    }
   }
   for c in strs_at(old, &["HostConfig", "CapAdd"]) {
     flag("--cap-add", c);
@@ -522,7 +737,19 @@ fn create_args(
     && !r.is_empty()
     && r != "no"
   {
-    flag("--restart", r.to_string());
+    let spec = if r == "on-failure" {
+      match old
+        .pointer("/HostConfig/RestartPolicy/MaximumRetryCount")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+      {
+        Some(max) => format!("on-failure:{max}"),
+        None => r.to_string(),
+      }
+    } else {
+      r.to_string()
+    };
+    flag("--restart", spec);
   }
   if let Some(p) = str_at(old, &["HostConfig", "PidMode"])
     && !p.is_empty()
@@ -558,6 +785,8 @@ fn create_args(
         let host = b["HostPort"].as_str().unwrap_or_default();
         let spec = if ip.is_empty() {
           format!("{host}:{port}")
+        } else if ip.contains(':') && !ip.starts_with('[') {
+          format!("[{ip}]:{host}:{port}")
         } else {
           format!("{ip}:{host}:{port}")
         };
@@ -913,6 +1142,8 @@ struct RollbackTarget<'a> {
   name: &'a str,
   backup: &'a str,
   old_id: &'a str,
+  image: &'a str,
+  old_image: &'a str,
 }
 
 async fn rollback(
@@ -926,8 +1157,23 @@ async fn rollback(
     name,
     backup,
     old_id: old_container_id,
+    image,
+    old_image,
   } = *target;
   let diag_timeout = cfg.op_timeout.min(QUICK);
+  if !old_image.is_empty()
+    && !image.is_empty()
+    && old_image != image
+    && !image.contains('@')
+  {
+    let _ = docker_ok(
+      docker,
+      ctx,
+      &["tag", old_image, image],
+      diag_timeout,
+    )
+    .await;
+  }
   tracing::warn!("新容器没有起来（{reason}），恢复旧容器");
   if let Some(state) =
     inspect_state(docker, ctx, name, diag_timeout).await
@@ -1064,15 +1310,14 @@ pub(crate) async fn replace_with(
       .then(|| resolve_core_health_url(&old))
   });
   let backup = format!("{name}-old");
-  let (mut args, env) = create_args(&old, &name);
-  let system_label =
-    str_at(&old, &["Config", "Labels", "wharf.system"])
-      .filter(|s| !s.is_empty())
-      .unwrap_or("1");
-  args.extend([
-    "--label".into(),
-    format!("wharf.system={system_label}"),
-  ]);
+  let old_env = image_env(docker, old_image, &ctx).await;
+  let (mut args, env) = create_args_with(&old, &name, &old_env);
+  if str_at(&old, &["Config", "Labels", "wharf.system"])
+    .filter(|s| !s.is_empty())
+    .is_none()
+  {
+    args.extend(["--label".into(), "wharf.system=1".into()]);
+  }
   let cmd: Vec<String> = strs_at(&old, &["Config", "Cmd"]);
 
   let deadline = tokio::time::Instant::now() + cfg.total_timeout;
@@ -1093,6 +1338,8 @@ pub(crate) async fn replace_with(
     name: &name,
     backup: &backup,
     old_id: &old_container_id,
+    image,
+    old_image,
   };
   let stop_timeout = remaining(deadline)
     .min(cfg.op_timeout)
@@ -1265,6 +1512,13 @@ async fn recreate_core_normal(
       .map(Value::String)
       .collect(),
   );
+  if let Some(labels) = without_takeover
+    .pointer_mut("/Config/Labels")
+    .and_then(Value::as_object_mut)
+  {
+    labels.remove("wharf.system");
+    labels.remove("wharf.core-move");
+  }
   let (args, env) = create_args(&without_takeover, "wharf-core");
   if !docker_ok(docker, &ctx, &["rename", id, &backup], QUICK).await {
     return Err(error());

@@ -193,17 +193,14 @@ pub(crate) fn api_route(
   let route = route(exit, snap).ok()?;
   let (ip, _) = route.exit.rsplit_once(':')?;
   let address = crate::render::host_port(ip, SERVE_PORT);
-  let proxy = reqwest::Proxy::all(format!("http://{address}"))
-    .ok()?
-    .basic_auth("wharf", &route.token);
-  Some((
-    exit,
-    wharf_providers::http::Route {
-      proxy,
-      all: route.all,
-      domains: route.domains,
-    },
-  ))
+  let route = wharf_providers::http::Route::with_proxy_url(
+    &format!("http://{address}"),
+    Some(("wharf", &route.token)),
+    route.all,
+    route.domains,
+  )
+  .ok()?;
+  Some((exit, route))
 }
 
 pub(crate) fn api_proxy(

@@ -239,3 +239,74 @@ async fn core_upgrade_recovery_skips_write_when_core_move_is_frozen()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn agents_after_persists_before_upgrade_retries_and_reports_missed()
+ {
+  let _lock = crate::rules::tests::TEST_LOCK.lock().await;
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      for name in ["s1", "s2"] {
+        crate::db::apply_write(
+          c,
+          &crate::db::Write::Upsert {
+            kind: "server".into(),
+            name: name.into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+      }
+      // 兼容旧版纯字符串标记。
+      crate::db::set_setting(c, AGENTS_AFTER_KEY, Some("old1111"))
+    })
+    .await
+    .unwrap();
+
+  // 模拟 s1 在线但版本落后、s2 暂未重连；同时占用全局锁模拟 Busy。
+  state
+    .hub
+    .mock_agent("s1", false, |_| Ok(serde_json::Value::Null));
+  let global = state
+    .locks
+    .acquire(crate::locks::LockSpec::Global, "占锁测试")
+    .unwrap();
+
+  // 第 1 轮（非最终轮）：遇 Busy 与离线机不得删掉 AGENTS_AFTER_KEY。
+  assert!(
+    !agents_after_step(&state, "new2222", false).await.unwrap()
+  );
+  let still_set = state
+    .db
+    .call(|c| crate::db::setting(c, AGENTS_AFTER_KEY))
+    .await
+    .unwrap();
+  assert!(still_set.is_some());
+
+  // 最终轮耗尽后仍有落后/离线服务器（维持 Busy 防后台异步任务污染全局 LIVE_CACHE）：
+  // 清理 AGENTS_AFTER_KEY 并持久化漏升告警。
+  assert!(agents_after_step(&state, "new2222", true).await.unwrap());
+  drop(global);
+  let cleared = state
+    .db
+    .call(|c| crate::db::setting(c, AGENTS_AFTER_KEY))
+    .await
+    .unwrap();
+  assert!(cleared.is_none());
+
+  let snap = snapshot::load(&state.db).await.unwrap();
+  let list = issues_for(&state, &snap, "new2222").await;
+  assert_eq!(list.len(), 2);
+  assert!(list.iter().all(|i| i.code == "agent_upgrade_missed"));
+
+  // s1 升级成功后从漏升名单自动清除，只剩 s2。
+  clear_missed_server(&state, "s1").await;
+  let list = issues_for(&state, &snap, "new2222").await;
+  assert_eq!(list.len(), 1);
+  assert_eq!(
+    list[0].subject.as_ref().map(|s| s.name.as_str()),
+    Some("s2")
+  );
+}

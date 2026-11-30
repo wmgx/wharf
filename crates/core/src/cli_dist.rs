@@ -50,6 +50,8 @@ const RELEASES: &str =
 pub fn releases() -> String {
   std::env::var("WHARF_CLI_RELEASES")
     .unwrap_or_else(|_| RELEASES.to_string())
+    .trim_end_matches('/')
+    .to_string()
 }
 
 /// `GET /skill.md`：给 AI 的 Skill，随控制面版本发布，不需要登录。
@@ -114,6 +116,7 @@ set -eu
 # 整个脚本包在函数里：shell 先解析完再执行，管道传入时不会读到一半出错。
 main() {
 CORE_URL="${1:-}"
+while [ "${CORE_URL%/}" != "$CORE_URL" ]; do CORE_URL="${CORE_URL%/}"; done
 BUILD="{build}"
 DEST="${WHARF_BIN_DIR:-$HOME/.local/bin}"
 
@@ -260,4 +263,28 @@ async fn install_script_refuses_remote_plaintext() {
         && text.contains("mktemp \"$DEST/")
     );
   }
+}
+
+#[test]
+fn install_script_strips_trailing_slash() {
+  assert!(
+    SCRIPT.contains(
+      r#"while [ "${CORE_URL%/}" != "$CORE_URL" ]; do CORE_URL="${CORE_URL%/}"; done"#
+    )
+  );
+  // 实际用 POSIX sh 验证去尾斜杠结果不会产生 //skill.md。
+  let out = std::process::Command::new("sh")
+    .arg("-c")
+    .arg(
+      r#"CORE_URL="$1"; while [ "${CORE_URL%/}" != "$CORE_URL" ]; do CORE_URL="${CORE_URL%/}"; done; printf '%s/skill.md' "$CORE_URL""#,
+    )
+    .arg("--")
+    .arg("https://core.example.test///")
+    .output()
+    .unwrap();
+  assert!(out.status.success());
+  assert_eq!(
+    String::from_utf8_lossy(&out.stdout),
+    "https://core.example.test/skill.md"
+  );
 }

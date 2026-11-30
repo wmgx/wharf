@@ -1648,6 +1648,22 @@ async fn execute(
         {
           crate::heal::clear(&state, service).await;
         }
+        Step::GatewaySync { gateway, .. } => {
+          crate::heal::clear_gateway(&state, gateway).await;
+        }
+        Step::LinkUp {
+          server, project, ..
+        } => {
+          crate::heal::clear_infra(&state, server, project).await;
+        }
+        Step::TailscaleUp { server } => {
+          crate::heal::clear_infra(
+            &state,
+            server,
+            crate::tailscale::PROJECT,
+          )
+          .await;
+        }
         _ => {}
       }
     }
@@ -1830,6 +1846,10 @@ fn service_op(step: &Step) -> Option<(&str, &'static str)> {
     Step::ServiceStop { service, .. } => Some((service, "停止")),
     Step::ServiceStart { service, .. } => Some((service, "启动")),
     Step::ServiceRestart { service, .. } => Some((service, "重启")),
+    Step::ProjectRecover {
+      service: Some(service),
+      ..
+    } => Some((service, "自愈")),
     Step::VolumeSync { service, .. } => Some((service, "迁移数据")),
     Step::AdoptData { job, .. } => Some((&job.service, "收编数据")),
     Step::Restore { service, .. } => Some((service, "恢复")),
@@ -2266,6 +2286,35 @@ async fn run_step_with_dns(
         && snap.pending.migrations.get(service).is_some_and(|m| {
           m.phase != crate::pending::MigratePhase::UpDone
             && m.payload.from == server
+            && m.payload.source_stopped
+        })
+      {
+        crate::migrate::reset_after_restart(state, service).await?;
+      }
+    }
+    Step::ProjectRecover {
+      server,
+      project,
+      service,
+    } => {
+      if let Some(service) = service {
+        crate::wait_for::run(state, world, service, server, cancel)
+          .await?;
+        crate::pending::source_changed(state, service).await?;
+      }
+      project_recover(
+        state,
+        server,
+        project,
+        service.as_deref(),
+        &progress,
+        cancel,
+      )
+      .await?;
+      if let Some(service) = service
+        && snap.pending.migrations.get(service).is_some_and(|m| {
+          m.phase != crate::pending::MigratePhase::UpDone
+            && m.payload.from == *server
             && m.payload.source_stopped
         })
       {
@@ -3193,6 +3242,66 @@ async fn service_restart(
     &format!("wharf service logs {service}"),
     &[],
   )
+}
+
+async fn project_recover(
+  state: &AppState,
+  server: &str,
+  project: &str,
+  service: Option<&str>,
+  progress: &ProgressFn,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  if !state.hub.supports_project_recover(server) {
+    if let Some(svc) = service {
+      return service_restart(
+        state, server, svc, None, false, progress, cancel,
+      )
+      .await;
+    }
+    if state.hub.supports_safe_gateway(server) {
+      let result: ProjectUpResult = state
+        .hub
+        .call(
+          server,
+          AgentOp::ProjectRestart {
+            project: project.into(),
+            container: None,
+          },
+          Duration::from_secs(240),
+          Some(progress.clone()),
+          cancel,
+        )
+        .await?;
+      return ensure_running(&result, project, "", &[]);
+    }
+    project_stop_start(
+      state, server, project, false, progress, cancel,
+    )
+    .await?;
+    let resume = CancellationToken::new();
+    project_stop_start(
+      state, server, project, true, progress, &resume,
+    )
+    .await?;
+    return Ok(());
+  }
+  let result: ProjectUpResult = state
+    .hub
+    .call(
+      server,
+      AgentOp::ProjectRecover {
+        project: project.into(),
+      },
+      Duration::from_secs(300),
+      Some(progress.clone()),
+      cancel,
+    )
+    .await?;
+  let logs_hint = service
+    .map(|s| format!("wharf service logs {s}"))
+    .unwrap_or_default();
+  ensure_running(&result, service.unwrap_or(project), &logs_hint, &[])
 }
 
 fn ensure_running(
