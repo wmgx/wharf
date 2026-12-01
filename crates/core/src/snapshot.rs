@@ -1572,29 +1572,14 @@ fn gateway_render_inner(
                 f.listen
               ))
             })?;
-          let host = world.services[svc]
-            .host_ports
-            .get(port)
-            .ok_or_else(|| {
-              ApiError::internal(format!(
-                "服务 {svc} 的端口 {port} 没有分配"
-              ))
-            })?;
-          if world.services[svc].spec.server != gateway.spec.server
-            && crate::link::service_port_bind(
-              &world.services[svc],
-              port,
-            ) == crate::link::PortBind::LoopbackV4Only
-          {
-            return Err(ApiError::invalid(
-              "四层转发不支持反向隧道，请把该端口绑定到内网地址",
-            ));
-          }
-          match crate::link::choose(world, net, &gateway.spec, svc, port, wharf_api_types::spec::LinkMode::Auto)? {
-            crate::link::Choice::Local => format!("127.0.0.1:{host}"),
-            crate::link::Choice::Direct(ip) => format!("{ip}:{host}"),
-            crate::link::Choice::Tunnel => return Err(ApiError::invalid(format!("入口 {name} 的四层转发 {}：入口所在机器连不到 {svc} 所在机器的内网地址，四层转发不支持反向隧道", f.listen)).with_hint(format!("让两台机器在同一个组网里，或者在 {svc} 所在的机器上建入口"))),
-          }
+          render::upstream(
+            world,
+            net,
+            &gateway.spec,
+            svc,
+            port,
+            wharf_api_types::spec::LinkMode::Auto,
+          )?
         } else {
           return Err(ApiError::invalid(format!(
             "入口 {name} 的四层转发 {}：服务和上游二选一",
