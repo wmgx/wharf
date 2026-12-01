@@ -818,3 +818,59 @@ async fn core_check_proxies_collects_via_git_proxy_and_pull_proxy() {
     ]
   );
 }
+
+#[tokio::test(start_paused = true)]
+async fn agent_upgrade_waits_for_slow_reconnect_past_old_240s_limit()
+{
+  assert!(
+    RECONNECT_WAIT >= Duration::from_secs(600),
+    "控制面等待新 agent 连回超时不应小于 agent 侧 600 秒上限，实际 {:?}",
+    RECONNECT_WAIT
+  );
+
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "home").await;
+  let (mut req_rx, _cancel_rx) = state.hub.mock_agent_channel("home");
+  state.hub.enable_mock_safe_upgrade("home");
+  state.hub.enable_mock_upgrade_pull_v2("home");
+
+  let start = tokio::time::Instant::now();
+  let reconnect_state = state.clone();
+  let agent = tokio::spawn(async move {
+    let prep_req = req_rx.recv().await.unwrap();
+    assert!(matches!(prep_req.op, AgentOp::UpgradePrepare(_)));
+    prep_req.reply(Ok(json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-new",
+      "image_id": "sha256:new"
+    })));
+
+    let swap_req = req_rx.recv().await.unwrap();
+    assert!(matches!(swap_req.op, AgentOp::Upgrade(_)));
+    swap_req.reply(Ok(json!({
+      "image": "ghcr.io/wmgx/wharf-agent:sha-new",
+      "started": true
+    })));
+
+    // 模拟慢网络：新 agent 300 秒后才连回控制面（超过旧的 240 秒上限，但在新上限内）。
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let _new_conn = reconnect_state.hub.mock_agent_channel("home");
+  });
+
+  let cancel = CancellationToken::new();
+  let progress: ProgressFn = Arc::new(|_| {});
+  upgrade_with_timeouts(
+    &state,
+    "home",
+    progress,
+    &cancel,
+    AgentUpgradeTimeouts::default(),
+  )
+  .await
+  .expect("新 agent 在 300 秒后连回不应超时");
+  agent.await.unwrap();
+  assert!(
+    start.elapsed() >= Duration::from_secs(300),
+    "应持续等到 300 秒后新 agent 上线，实际 {:?}",
+    start.elapsed()
+  );
+}

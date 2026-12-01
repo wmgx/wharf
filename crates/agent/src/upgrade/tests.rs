@@ -18,6 +18,7 @@ fn test_policy() -> PullPolicy {
 fn fast_cfg(health_url: Option<String>) -> ReplaceConfig {
   ReplaceConfig {
     total_timeout: Duration::from_secs(3),
+    max_ready_timeout: Duration::from_secs(3),
     op_timeout: Duration::from_secs(2),
     settle_delay: Duration::ZERO,
     poll_interval: Duration::from_millis(50),
@@ -115,7 +116,9 @@ case "$1" in
           ;;
         '{{{{.State.Status}}}}|{{{{.State.ExitCode}}}}|{{{{.RestartCount}}}}|{{{{.State.Error}}}}')
           st=$(cat "c_${{key}}_status")
-          printf '%s|0|0|\n' "$st"
+          code=0
+          [ -f "c_${{key}}_exit" ] && code=$(cat "c_${{key}}_exit")
+          printf '%s|%s|0|\n' "$st" "$code"
           ;;
         *)
           st=$(cat "c_${{key}}_status")
@@ -142,7 +145,7 @@ case "$1" in
       exit 1
     fi
     if key=$(resolve_target "$target"); then
-      rm -f "c_${{key}}_id" "c_${{key}}_status" "c_${{key}}_logs"
+      rm -f "c_${{key}}_id" "c_${{key}}_status" "c_${{key}}_logs" "c_${{key}}_exit"
       exit 0
     fi
     echo "Error response from daemon: No such container: $target" >&2
@@ -200,6 +203,12 @@ case "$1" in
           printf '%s\n' "{connected}" > "c_${{key}}_logs"
           exit 0
           ;;
+        exit_after_start)
+          printf 'exited' > "c_${{key}}_status"
+          printf '1' > "c_${{key}}_exit"
+          printf 'WARN 连接控制面失败：TLS reset\n' > "c_${{key}}_logs"
+          exit 0
+          ;;
       esac
     fi
     printf 'running' > "c_${{key}}_status"
@@ -209,6 +218,17 @@ case "$1" in
     while [ "$1" = "--tail" ]; do shift 2; done
     target="$1"
     if key=$(resolve_target "$target"); then
+      if [ "$MODE" = "slow_connect" ] && [ "$(cat "c_${{key}}_id")" = "new-container-id" ]; then
+        n=0
+        [ -f logs_calls ] && n=$(cat logs_calls)
+        n=$((n + 1))
+        printf '%s' "$n" > logs_calls
+        if [ "$n" -lt 12 ]; then
+          printf 'WARN 连接控制面失败：TLS handshake reset (%s)\n' "$n" >> "c_${{key}}_logs"
+        else
+          printf 'INFO %s\n' "{connected}" >> "c_${{key}}_logs"
+        fi
+      fi
       cat "c_${{key}}_logs"
       exit 0
     fi
@@ -1492,4 +1512,173 @@ esac
     ),
     "@digest 控制面升级后应切到 :latest：\n{calls}"
   );
+}
+
+#[test]
+fn slow_connect_renews_ready_wait_past_180s_and_caps_at_600s() {
+  let cfg = ReplaceConfig::production(None, REPLACE_TOTAL_SECS);
+  assert_eq!(cfg.total_timeout, Duration::from_secs(180));
+  assert_eq!(cfg.max_ready_timeout, Duration::from_secs(600));
+  let running = ContainerState {
+    status: "running".into(),
+    exit_code: 0,
+    restart_count: 0,
+    error: String::new(),
+  };
+
+  // 1) 慢连接：新容器持续运行、每 30 秒打印一次重连日志，第 200 秒才出现就绪日志 -> 不回滚。
+  let mut wait = ReadyWait::new(cfg.total_timeout, &cfg);
+  let mut elapsed = Duration::ZERO;
+  let ready_at = loop {
+    assert!(!wait.log_budget(elapsed).is_zero());
+    let mut logs = String::new();
+    for step in 1..=(elapsed.as_secs() / 30) {
+      logs.push_str(&format!(
+        "WARN 连接控制面失败：TLS handshake reset #{step}\n"
+      ));
+    }
+    if elapsed >= Duration::from_secs(200) {
+      logs.push_str(&format!("INFO {CONNECTED}\n"));
+    }
+    let pair = (logs, String::new());
+    match wait.step(
+      CONNECTED,
+      elapsed,
+      cfg.poll_interval,
+      Some(&pair),
+      Some(&running),
+    ) {
+      ReadyOutcome::Ready => break elapsed,
+      ReadyOutcome::KeepWaiting(step) => elapsed += step,
+      ReadyOutcome::Failed(err) => {
+        panic!("200 秒才就绪但持续重连的新容器不应超时回滚：{err}");
+      }
+    }
+  };
+  assert_eq!(ready_at, Duration::from_secs(200));
+
+  // 2) 持续重连但超过 600 秒总上限仍未就绪 -> 触发超时回滚。
+  let mut wait = ReadyWait::new(cfg.total_timeout, &cfg);
+  let mut elapsed = Duration::ZERO;
+  let err = loop {
+    if wait.log_budget(elapsed).is_zero() {
+      break wait.timeout_err();
+    }
+    let mut logs = String::new();
+    for step in 1..=(elapsed.as_secs() / 30) {
+      logs.push_str(&format!(
+        "WARN 连接控制面失败：TLS handshake reset #{step}\n"
+      ));
+    }
+    let pair = (logs, String::new());
+    match wait.step(
+      CONNECTED,
+      elapsed,
+      cfg.poll_interval,
+      Some(&pair),
+      Some(&running),
+    ) {
+      ReadyOutcome::Ready => panic!("无就绪日志不应判定就绪"),
+      ReadyOutcome::KeepWaiting(step) => elapsed += step,
+      ReadyOutcome::Failed(err) => break err,
+    }
+  };
+  assert!(
+    err.contains("600 秒"),
+    "超过总上限应报 600 秒超时，实际：{err}"
+  );
+  assert_eq!(elapsed, Duration::from_secs(600));
+}
+
+#[tokio::test]
+async fn agent_replace_slow_connect_keeps_new_container_without_rollback()
+ {
+  let (dir, docker) = replace_docker(
+    "wharf-agent",
+    "old-agent-id",
+    "agent",
+    "slow_connect",
+  );
+  let mut cfg = fast_cfg(None);
+  cfg.total_timeout = Duration::from_secs(2);
+  cfg.max_ready_timeout = Duration::from_secs(20);
+  cfg.op_timeout = Duration::from_secs(5);
+  cfg.poll_interval = Duration::from_millis(200);
+
+  let started = std::time::Instant::now();
+  replace_with(
+    &docker,
+    "old-agent-id",
+    "ghcr.io/wmgx/wharf-agent:latest",
+    "sha256:old",
+    CONNECTED,
+    cfg,
+  )
+  .await
+  .expect("持续有重连日志进展的慢连接不应回滚");
+  assert!(
+    started.elapsed() >= Duration::from_secs(2),
+    "应跨过初始无进展窗口后再就绪，实际 {:?}",
+    started.elapsed()
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-agent_id"))
+      .unwrap(),
+    "new-container-id"
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-agent_status"))
+      .unwrap(),
+    "running"
+  );
+  assert!(!dir.path().join("c_wharf-agent-old_id").exists());
+}
+
+#[tokio::test]
+async fn agent_replace_rolls_back_immediately_when_new_container_exits()
+ {
+  let (dir, docker) = replace_docker(
+    "wharf-agent",
+    "old-agent-id",
+    "agent",
+    "exit_after_start",
+  );
+  let mut cfg = ReplaceConfig::production(None, REPLACE_TOTAL_SECS);
+  cfg.settle_delay = Duration::ZERO;
+  cfg.poll_interval = Duration::from_millis(50);
+  cfg.rollback_retry = Duration::from_millis(50);
+
+  let started = std::time::Instant::now();
+  let err = replace_with(
+    &docker,
+    "old-agent-id",
+    "ghcr.io/wmgx/wharf-agent:latest",
+    "sha256:old",
+    CONNECTED,
+    cfg,
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    started.elapsed() < Duration::from_secs(5),
+    "容器已退出应立即回滚而不是等超时，实际 {:?}",
+    started.elapsed()
+  );
+  let msg = err.to_string();
+  assert!(
+    msg.contains("新容器已退出（exit 1）")
+      && msg.contains("恢复旧容器"),
+    "退出回滚错误应包含退出码和恢复旧容器提示，实际：{msg}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-agent_id"))
+      .unwrap(),
+    "old-agent-id"
+  );
+  assert_eq!(
+    std::fs::read_to_string(dir.path().join("c_wharf-agent_status"))
+      .unwrap(),
+    "running"
+  );
+  assert!(!dir.path().join("c_wharf-agent-old_id").exists());
 }

@@ -37,8 +37,8 @@ pub(crate) const PULL_MAX_TIMEOUT: Duration =
   Duration::from_secs(30 * 60);
 /// 镜像已拉好后的换容器阶段较短超时（3 分钟）。
 pub(crate) const SWAP_TIMEOUT: Duration = Duration::from_secs(180);
-/// 接班容器总超时 180 秒，失败再回滚旧容器，这里多留充足余量。
-const RECONNECT_WAIT: Duration = Duration::from_secs(240);
+/// 接班容器有进展时就绪等待最长续期到 600 秒，失败再回滚旧容器，这里多留充足余量。
+pub(crate) const RECONNECT_WAIT: Duration = Duration::from_secs(660);
 /// agent 连上后立刻上报，留够这么长时间再看构建号。
 const FIRST_REPORT_WAIT: Duration = Duration::from_secs(15);
 
