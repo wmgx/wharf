@@ -347,19 +347,7 @@ pub fn tunnels(
     let row = &world.services[&service];
     let ports = ports.iter().collect::<BTreeSet<_>>();
     let taken = used.entry(gateway_server.clone()).or_default();
-    taken.extend(
-      world
-        .gateways
-        .values()
-        .filter(|g| g.spec.server == gateway_server)
-        .flat_map(|g| {
-          g.spec.layer4.iter().map(|f| f.listen).chain(
-            crate::world::gateway_ports(&g.spec)
-              .into_iter()
-              .map(|(port, _)| port),
-          )
-        }),
-    );
+    reserve_gateway_ports(world, &gateway_server, taken);
     for port in ports {
       let Some(&local_port) = row.host_ports.get(port) else {
         return Err(ApiError::invalid(format!(
@@ -389,7 +377,103 @@ pub fn tunnels(
       });
     }
   }
+  // 四层回源最后分配，保留既有 HTTP 和 frpc UDP 的端口。
+  let mut layer4 = BTreeSet::new();
+  for gateway in world
+    .gateways
+    .values()
+    .map(|row| &row.spec)
+    .filter(|spec| spec.kind == GatewayKind::Caddy)
+  {
+    for forward in &gateway.layer4 {
+      let Some(service) = forward.service.as_deref() else {
+        continue;
+      };
+      if forward.upstream.is_some() {
+        continue;
+      }
+      let port = world
+        .service_port(service, forward.port.as_deref())
+        .ok_or_else(|| {
+          ApiError::invalid(format!(
+            "四层转发 {} 找不到服务 {service} 的端口",
+            forward.listen
+          ))
+        })?;
+      if choose(world, net, gateway, service, port, LinkMode::Auto)?
+        == Choice::Tunnel
+      {
+        layer4.insert((
+          gateway.server.as_str(),
+          service,
+          port,
+          forward.udp,
+        ));
+      }
+    }
+  }
+  let allocated: BTreeSet<_> = out
+    .iter()
+    .map(|t| {
+      (
+        t.gateway_server.as_str(),
+        t.service.as_str(),
+        t.port.as_str(),
+        t.udp,
+      )
+    })
+    .collect();
+  layer4.retain(|target| !allocated.contains(target));
+  for (gateway_server, service, port, udp) in layer4 {
+    let row = &world.services[service];
+    let local_port = *row.host_ports.get(port).ok_or_else(|| {
+      ApiError::internal(format!(
+        "服务 {service} 的端口 {port} 没有分配"
+      ))
+    })?;
+    let taken = used.entry(gateway_server.into()).or_default();
+    reserve_gateway_ports(world, gateway_server, taken);
+    let key = if udp {
+      format!("udp/{service}/{port}")
+    } else {
+      format!("{service}/{port}")
+    };
+    let remote_port = pick_port(&key, taken).ok_or_else(|| {
+      ApiError::invalid(format!(
+        "服务器 {gateway_server} 上的隧道端口用完了"
+      ))
+    })?;
+    out.push(Tunnel {
+      service_server: row.spec.server.clone(),
+      gateway_server: gateway_server.into(),
+      service: service.into(),
+      port: port.into(),
+      local_port,
+      remote_port,
+      udp,
+    });
+  }
   Ok(out)
+}
+
+fn reserve_gateway_ports(
+  world: &World,
+  server: &str,
+  taken: &mut BTreeSet<u16>,
+) {
+  taken.extend(
+    world
+      .gateways
+      .values()
+      .filter(|g| g.spec.server == server)
+      .flat_map(|g| {
+        g.spec.layer4.iter().map(|f| f.listen).chain(
+          crate::world::gateway_ports(&g.spec)
+            .into_iter()
+            .map(|(port, _)| port),
+        )
+      }),
+  );
 }
 
 fn pick_port(key: &str, taken: &mut BTreeSet<u16>) -> Option<u16> {
@@ -477,8 +561,7 @@ pub fn tunnel_upstream(
   tunnels(world, net)?
     .into_iter()
     .find(|t| {
-      !t.udp
-        && t.gateway_server == gateway_server
+      t.gateway_server == gateway_server
         && t.service == service
         && t.port == port
     })
@@ -1110,6 +1193,93 @@ mod tests {
       net.reach.insert(("edge1".into(), "home1".into()), ok);
     }
     net
+  }
+
+  #[test]
+  fn layer4_uses_frp_only_when_direct_is_unavailable() {
+    let mut w = world();
+    w.routes.get_mut("app.example.com").unwrap().spec.port =
+      Some("http".into());
+    w.services.get_mut("app").unwrap().spec.ports.push(
+      serde_json::from_value(
+        json!({"name":"dns","container":53,"udp":true}),
+      )
+      .unwrap(),
+    );
+    w.allocate_ports().unwrap();
+    let mut offline = net(Some(false));
+    let existing = tunnels(&w, &offline).unwrap();
+    w.gateways.get_mut("edge").unwrap().spec.layer4 =
+      serde_json::from_value(json!([
+        {"listen":9443,"service":"app","port":"http"},
+        {"listen":5353,"udp":true,"service":"app","port":"dns"},
+        {"listen":9444,"upstream":"198.51.100.10:443"}
+      ]))
+      .unwrap();
+    w.validate().unwrap();
+
+    let assigned = tunnels(&w, &offline).unwrap();
+    assert_eq!(assigned[0], existing[0]);
+    assert_eq!(assigned.len(), 2);
+    assert!(assigned[1].udp);
+    assert_eq!(assigned[1].port, "dns");
+    let rendered =
+      crate::snapshot::gateway_render(&w, &offline, "edge").unwrap();
+    assert!(rendered.needs_link_cert);
+    assert!(rendered.config.contains(&format!(
+      "proxy 127.0.0.1:{}",
+      assigned[0].remote_port
+    )));
+    assert!(rendered.config.contains(&format!(
+      "proxy udp/127.0.0.1:{}",
+      assigned[1].remote_port
+    )));
+    assert!(rendered.config.contains("proxy 198.51.100.10:443"));
+    let projects = projects(&w, &offline).unwrap();
+    let client = projects
+      .iter()
+      .find(|project| project.server == "home1")
+      .unwrap();
+    assert!(client.compose.contains(r#"type = "udp""#));
+    assert!(client.compose.contains(r#"transport.protocol = "wss""#));
+    assert!(client.compose.contains(r#"localIP = "127.0.0.1""#));
+    let server = projects
+      .iter()
+      .find(|project| project.project == SERVER_PROJECT)
+      .unwrap();
+    assert!(
+      server.compose.contains(r#"proxyBindAddr = "127.0.0.1""#)
+    );
+
+    w.routes.clear();
+    assert_eq!(tunnels(&w, &offline).unwrap().len(), 2);
+    let (compose, _) = crate::snapshot::service_resolved(
+      &w,
+      &offline,
+      "app",
+      &Default::default(),
+    )
+    .unwrap();
+    assert!(compose.contains("127.0.0.1:"));
+    assert!(!compose.contains("0.0.0.0:"));
+    offline.private.clear();
+    assert_eq!(tunnels(&w, &offline).unwrap().len(), 2);
+    let online = net(Some(true));
+    assert!(tunnels(&w, &online).unwrap().is_empty());
+    let rendered =
+      crate::snapshot::gateway_render(&w, &online, "edge").unwrap();
+    assert!(!rendered.needs_link_cert);
+    assert!(rendered.config.contains("proxy 100.64.0.2:"));
+    assert!(rendered.config.contains("proxy udp/100.64.0.2:"));
+
+    w.gateways.get_mut("edge").unwrap().spec.tls = GatewayTls::Off;
+    assert!(
+      tunnels(&w, &offline)
+        .unwrap_err()
+        .message
+        .contains("加密反向隧道")
+    );
+    assert!(tunnels(&w, &online).unwrap().is_empty());
   }
 
   #[test]

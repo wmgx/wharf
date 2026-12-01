@@ -8147,6 +8147,69 @@ mod tests {
   }
 
   #[test]
+  fn layer4_frp_uses_link_steps_and_keeps_public_confirmation() {
+    let current = world();
+    let mut desired = current.clone();
+    desired
+      .servers
+      .insert("s2".into(), current.servers["s1"].clone());
+    let spec = serde_json::from_value(json!({
+      "kind":"caddy", "server":"s2",
+      "layer4":[{"listen":9443,"service":"app","port":"http"}]
+    }))
+    .unwrap();
+    desired
+      .apply_changes(&[
+        wharf_api_types::spec::Change::UpsertGateway {
+          name: "edge".into(),
+          spec,
+        },
+      ])
+      .unwrap();
+    desired.allocate_ports().unwrap();
+    desired.validate().unwrap();
+    let writes = desired.writes_from(&current);
+    let snap = Snapshot {
+      world: current.clone(),
+      ..Default::default()
+    };
+    let mut net = Net::default();
+    net.public_ip.insert("s2".into(), "203.0.113.10".into());
+    let status = StatusMap::from([
+      ("s1".into(), Some(BTreeMap::new())),
+      ("s2".into(), Some(BTreeMap::new())),
+    ]);
+    let mut b = Builder::default();
+    config_items(&mut b, &current, &desired, &writes);
+    link_items(
+      &mut b,
+      &snap,
+      &desired,
+      (&net, &net),
+      &status,
+      &crate::hub::Hub::default(),
+    )
+    .unwrap();
+    crate::host_access::mark_plan(
+      &current,
+      &desired,
+      &mut b.items,
+      &b.steps,
+    );
+    assert!(b.items.iter().any(|item| item.address
+      == "gateway/edge"
+      && item.needs_confirm()));
+    assert!(b.steps.iter().any(|step| matches!(
+      &step.step, Step::LinkUp { server, project, .. }
+        if server == "s2" && project == crate::link::SERVER_PROJECT
+    )));
+    assert!(b.steps.iter().any(|step| matches!(
+      &step.step, Step::LinkUp { server, project, hot_reload: false, .. }
+        if server == "s1" && project == "wharf-link-s2"
+    )));
+  }
+
+  #[test]
   fn changed_layer4_upstream_is_synced_before_dns() {
     let host = "a.example.com";
     let mut current = world();
