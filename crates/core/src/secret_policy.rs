@@ -424,7 +424,7 @@ fn restricted_error(
   ))
 }
 
-fn edge_git_token(
+pub(crate) fn edge_git_token(
   spec: &wharf_api_types::spec::EdgeAppSpec,
 ) -> Option<&str> {
   spec.source.as_ref()?.git.as_ref()?.token_secret.as_deref()

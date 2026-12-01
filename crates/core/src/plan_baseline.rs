@@ -122,6 +122,19 @@ impl BaselineScope {
     ));
   }
 
+  fn link(&mut self, server: &str, project: &str) -> Option<()> {
+    self.add("server", server);
+    let gateway_server = if project == crate::link::SERVER_PROJECT {
+      server
+    } else {
+      project
+        .strip_prefix("wharf-link-")
+        .filter(|s| !s.is_empty())?
+    };
+    self.tunnel_gateway_servers.insert(gateway_server.into());
+    Some(())
+  }
+
   fn seed_item(
     &mut self,
     snap: &Snapshot,
@@ -135,7 +148,10 @@ impl BaselineScope {
           self.domain(name);
         }
       }
-      "link" => self.add("server", name.split_once('/')?.0),
+      "link" => {
+        let (server, project) = name.split_once('/')?;
+        self.link(server, project)?;
+      }
       "egress" | "baseline" | "docker" => self.add("server", name),
       "network" if name == "tailnet-acl" => {
         self
@@ -250,21 +266,12 @@ impl BaselineScope {
         server, project, ..
       }
       | Step::LinkDown { server, project } => {
-        self.add("server", server);
         if matches!(step, Step::LinkDown { .. })
           && project == crate::tailscale::PROJECT
         {
           self.tailscale(server);
         } else {
-          let gateway_server =
-            if project == crate::link::SERVER_PROJECT {
-              server
-            } else {
-              project
-                .strip_prefix("wharf-link-")
-                .filter(|s| !s.is_empty())?
-            };
-          self.tunnel_gateway_servers.insert(gateway_server.into());
+          self.link(server, project)?;
         }
       }
       Step::TailscaleUp { server, .. } => self.tailscale(server),
@@ -677,6 +684,7 @@ impl BaselineScope {
           }
           self.inputs.secrets.extend(
             crate::secret_policy::edge_env_secret_refs(&row.spec)
+              .chain(crate::secret_policy::edge_git_token(&row.spec))
               .map(str::to_owned),
           );
         }
@@ -786,4 +794,29 @@ pub(crate) fn build(
       .map(str::to_owned),
   );
   Some(scope)
+}
+
+#[cfg(test)]
+#[test]
+fn edge_git_token_is_in_scope() {
+  let mut snap = Snapshot::default();
+  snap.world.edge_apps.insert(
+    "site".into(),
+    crate::world::EdgeRow {
+      spec: serde_json::from_value(serde_json::json!({
+        "account": "edge", "kind": "pages",
+        "source": {"git": {
+          "repo": "https://example.test/site", "ref": "main",
+          "token_secret": "EDGE_GIT_TOKEN"
+        }}
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let mut scope = BaselineScope::default();
+  scope
+    .expand_resource(&snap, &snap.world, "edge", "site")
+    .unwrap();
+  assert!(scope.inputs.secrets.contains("EDGE_GIT_TOKEN"));
 }
