@@ -2370,7 +2370,7 @@ fn running_on<'a>(
 }
 
 /// 服务要换服务器时，返回它现在所在的服务器。
-fn moved_from<'a>(
+pub(crate) fn moved_from<'a>(
   snap: &'a Snapshot,
   current: &'a World,
   name: &str,

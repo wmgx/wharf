@@ -2052,6 +2052,28 @@ pub fn inputs(
   ))
 }
 
+#[allow(dead_code)]
+pub(crate) fn inputs_scoped(
+  conn: &Connection,
+  key: &CredentialsKey,
+  world: &crate::world::World,
+  net: &crate::render::Net,
+  account_refs: Option<&BTreeSet<String>>,
+  scope: &crate::plan_baseline::InputsScope,
+) -> Result<String, ApiError> {
+  let mut secrets =
+    crate::oidc::with_client_secrets(world, &secrets(conn, key)?);
+  secrets.retain(|name, _| scope.secrets.contains(name));
+  let values = service_values(conn, key, secrets, account_refs)?;
+  Ok(crate::plan_baseline::filter_inputs(
+    &reach(conn)?,
+    &values,
+    net.addresses(),
+    scope,
+    account_refs,
+  ))
+}
+
 // REACH
 
 pub type Reach = std::collections::BTreeMap<(String, String), bool>;
