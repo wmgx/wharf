@@ -2052,7 +2052,6 @@ pub fn inputs(
   ))
 }
 
-#[allow(dead_code)]
 pub(crate) fn inputs_scoped(
   conn: &Connection,
   key: &CredentialsKey,

@@ -126,7 +126,6 @@ mod oom;
 mod pending;
 mod ping;
 mod pins;
-#[allow(dead_code)]
 mod plan_baseline;
 mod planner;
 mod probe;

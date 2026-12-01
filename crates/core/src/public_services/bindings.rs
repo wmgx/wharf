@@ -620,7 +620,8 @@ pub async fn unbind(
     ..Default::default()
   };
   let mut planned =
-    planner::make_plan_inner(&s, plan_req, snap, false, true).await?;
+    // 吊销步骤在规划后追加，保留其可能读到的所有资源。
+    planner::make_plan_full(&s, plan_req, snap, false, true).await?;
   planner::append_pubsvc_revoke(
     &mut planned,
     &binding,

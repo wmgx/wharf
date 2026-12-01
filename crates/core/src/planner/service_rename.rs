@@ -109,7 +109,10 @@ pub(crate) async fn plan(
   )
   .await?;
 
-  let mut b = Builder::default();
+  let mut b = Builder {
+    full_baseline: true,
+    ..Default::default()
+  };
   let mut services = vec![source.clone()];
   for (kind, name, before, after) in
     changed_config(&snap.world, &desired, &source, &target)

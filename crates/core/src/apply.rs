@@ -31,6 +31,8 @@ use wharf_api_types::{
 };
 use wharf_providers::{Owner, RemoteRecord};
 
+use crate::plan_baseline::{self, BaselineScope};
+
 use crate::{
   db::{self, OwnedRecord, Write, json_err, now_ms, sql_err},
   hub::ProgressFn,
@@ -208,6 +210,8 @@ struct StoredPlanBody {
   plan: Plan,
   #[serde(default)]
   base_instances: Option<std::collections::BTreeMap<String, String>>,
+  #[serde(default)]
+  baseline_scope: Option<BaselineScope>,
   // 旧计划没有引用清单，沿用生成时取所有账号的指纹。
   #[serde(default)]
   account_refs: Option<BTreeSet<String>>,
@@ -837,6 +841,7 @@ pub(crate) async fn start_with_actor(
     let checked_plan = plan.clone();
     let refs = stored.body.account_refs.clone();
     let base_instances = stored.body.base_instances.clone();
+    let baseline_scope = stored.body.baseline_scope.clone();
     let checked_state = state.clone();
     let checked_steps = stored.steps.clone();
     state
@@ -848,6 +853,7 @@ pub(crate) async fn start_with_actor(
           &checked_plan,
           refs.as_ref(),
           base_instances.as_ref(),
+          baseline_scope.as_ref(),
         )?;
         check_service_action_agents(&checked_state, c, &checked_steps)
       })
@@ -908,6 +914,7 @@ pub(crate) async fn start_with_actor(
   {
     let account_refs = stored.body.account_refs;
     let base_instances = stored.body.base_instances;
+    let baseline_scope = stored.body.baseline_scope;
     let dns_gateways = stored.body.dns_gateways;
     if dns_gateways.is_none()
       && stored
@@ -950,6 +957,7 @@ pub(crate) async fn start_with_actor(
           &policy_plan,
           account_refs.as_ref(),
           base_instances.as_ref(),
+          baseline_scope.as_ref(),
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
         let before_world =
@@ -1142,27 +1150,51 @@ pub(crate) fn require_fresh(
   plan: &Plan,
   account_refs: Option<&BTreeSet<String>>,
   base_instances: Option<&std::collections::BTreeMap<String, String>>,
+  baseline_scope: Option<&BaselineScope>,
 ) -> Result<(), ApiError> {
-  if let Some(i) = &plan.inputs
-    && *i != db::inputs(c, key, account_refs)?
-  {
-    return Err(ApiError::new(ErrorCode::PlanStale,
-      "plan 之后机器之间的连通性、密钥或机器地址变了，直连还是走隧道、渲染出的配置可能和计划不一样")
-      .suggest("wharf plan"));
+  let base = &plan.base_versions;
+  let scoped = baseline_scope
+    .map(|scope| {
+      let (world, net) = plan_baseline::load_world_and_net(c)?;
+      let watched =
+        plan_baseline::expand_watched(scope, &world, &net);
+      Ok::<_, ApiError>((scope, world, net, watched))
+    })
+    .transpose()?;
+  if let Some(i) = &plan.inputs {
+    let now = match &scoped {
+      Some((scope, world, net, _)) => db::inputs_scoped(
+        c,
+        key,
+        world,
+        net,
+        account_refs,
+        &scope.inputs,
+      )?,
+      None => db::inputs(c, key, account_refs)?,
+    };
+    if i != &now {
+      return Err(ApiError::new(ErrorCode::PlanStale,
+        "plan 之后机器之间的连通性、密钥或机器地址变了，直连还是走隧道、渲染出的配置可能和计划不一样")
+        .suggest("wharf plan"));
+    }
   }
   if let Some(expected) = base_instances {
     check_base_instances(c, expected)?;
   }
-  let base = &plan.base_versions;
-  let now_versions = db::versions(c)?;
-  let stale = base
-    .keys()
-    .chain(now_versions.keys())
-    .filter(|k| base.get(*k) != now_versions.get(*k))
-    .cloned()
-    .collect::<BTreeSet<_>>()
+  let (now_versions, watched) = match scoped {
+    Some((_, world, _, watched)) => (world.versions(), watched),
+    None => {
+      let versions = db::versions(c)?;
+      let watched =
+        base.keys().chain(versions.keys()).cloned().collect();
+      (versions, watched)
+    }
+  };
+  let stale: Vec<_> = watched
     .into_iter()
-    .collect::<Vec<_>>();
+    .filter(|k| base.get(k) != now_versions.get(k))
+    .collect();
   if !stale.is_empty() {
     if plan.service_action.is_some() {
       return Err(

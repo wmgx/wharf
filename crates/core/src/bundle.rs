@@ -442,6 +442,7 @@ pub(crate) async fn import(
         &planned.plan,
         Some(&planned.account_refs),
         Some(&planned.base_instances),
+        planned.baseline_scope.as_ref(),
       )?;
       crate::planner::save_in(c, &planned)
     },

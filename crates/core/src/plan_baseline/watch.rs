@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusqlite::Connection;
+use wharf_api_types::ApiError;
+
 use crate::{
   db::{self, Reach},
   render::{Addresses, Net},
@@ -162,4 +165,22 @@ fn dns_watch_matches_one_label_wildcards_in_either_direction() {
   assert!(hosts_overlap("*.example.test", "A.example.test"));
   assert!(hosts_overlap("a.example.test", "*.example.test"));
   assert!(!hosts_overlap("*.example.test", "a.b.example.test"));
+}
+
+pub(crate) fn load_world_and_net(
+  c: &Connection,
+) -> Result<(World, Net), ApiError> {
+  let world = World::from_rows(db::all_resources(c)?)?;
+  let agents = db::agents(c)?;
+  let mut net = Net::derive(&world.servers, &agents);
+  net.core_server = crate::core_node::load_persisted(c)?
+    .filter(|(server, key)| {
+      world.servers.contains_key(server)
+        && agents.iter().any(|a| {
+          &a.server == server && a.public_key.as_ref() == Some(key)
+        })
+    })
+    .map(|(server, _)| server);
+  net.core_listener = crate::gate::core_listener();
+  Ok((world, net))
 }

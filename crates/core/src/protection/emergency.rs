@@ -85,12 +85,14 @@ pub(super) async fn plan(
 ) -> Result<Planned, ApiError> {
   let changes = public_changes(state, &snap)?;
   if changes.is_empty() {
+    let mut builder = Builder::default();
+    builder.full_baseline = true;
     return Ok(planner::finish_plan(
       &snap,
       &snap.world,
-      Builder::default(),
+      builder,
       vec![],
-      BTreeSet::new(),
+      crate::render::service_account_refs(&snap.world),
       note.as_deref(),
     ));
   }
@@ -114,7 +116,7 @@ pub(super) async fn plan(
         .map(str::to_owned)
     })
     .collect();
-  let mut plan = planner::make_plan_inner(
+  let mut plan = planner::make_plan_full(
     state,
     PlanRequest {
       changes,

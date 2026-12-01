@@ -2,7 +2,9 @@
 
 mod watch;
 
-pub(crate) use watch::{expand_watched, filter_inputs};
+pub(crate) use watch::{
+  expand_watched, filter_inputs, load_world_and_net,
+};
 
 use std::collections::BTreeSet;
 
