@@ -939,6 +939,24 @@ async fn rename_switch_releases_new_name_and_keeps_old_name_until_archive()
     expected_hash: hash.clone(),
     has_data: true,
   };
+  let mut builder = Builder::default();
+  builder.step(
+    vec![],
+    "改名",
+    Step::RenameService {
+      job: Box::new(job.clone()),
+    },
+  );
+  let planned = finish_plan(
+    &snap,
+    &desired,
+    builder,
+    vec![],
+    BTreeSet::new(),
+    None,
+  );
+  assert!(planned.baseline_scope.is_none());
+  assert_eq!(planned.plan.base_versions, snap.world.versions());
   let writes = desired.writes_from(&snap.world);
   state
     .db

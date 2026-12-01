@@ -728,11 +728,11 @@ pub(crate) fn build(
   loop {
     let before = scope.clone();
     for (world, net) in &worlds {
-      // 同机其他入口首次启用隧道，也会改动选中的 frps 入口。
+      // 实时探测可改变隧道走法，现有快照不一定能看到这次分配。
       for name in &before.gateway_routes {
         if let Some(g) = world.gateways.get(name)
           && crate::link::link_gateway(world, &g.spec.server)
-            .is_some_and(|(link, _)| link == name)
+            .is_some()
         {
           scope.tunnel_gateway_servers.insert(g.spec.server.clone());
         }

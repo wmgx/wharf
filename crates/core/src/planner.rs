@@ -6488,6 +6488,18 @@ mod tests {
     let old = crate::apply::load_plan(&state, "p_old").await.unwrap();
     assert_eq!(old.items[0].address, "service/image-app");
     assert_eq!(old.items[0].impacts, [Impact::Restart]);
+    state
+      .db
+      .call_credentials(move |c, key| {
+        let err =
+          crate::apply::require_fresh(c, key, &old, None, None, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PlanStale);
+        assert!(err.message.contains("service/raw-app"));
+        Ok(())
+      })
+      .await
+      .unwrap();
   }
 
   #[tokio::test]

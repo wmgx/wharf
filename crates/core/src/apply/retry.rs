@@ -933,7 +933,11 @@ async fn retry_baseline_tracks_run_writes_without_accepting_external_drift()
         None,
         None,
       )?;
-      insert_task_run(c, &run, None, Some(&meta))?;
+      let legacy = serde_json::to_value(&meta).map_err(json_err)?;
+      assert!(legacy.get("baseline_scope").is_none());
+      let legacy: RetryMeta = serde_json::from_value(legacy).map_err(json_err)?;
+      assert!(legacy.baseline_scope.is_none());
+      insert_task_run(c, &run, None, Some(&legacy))?;
       record_changes(c, key, &run.run_id, |tx| {
         db::finish_import(tx, "notes", "s2", &Default::default(), &[])
       })?;
@@ -964,6 +968,16 @@ async fn retry_baseline_tracks_run_writes_without_accepting_external_drift()
         load(c)?.require_fresh(c, key, true).unwrap_err().code,
         ErrorCode::PlanStale
       );
+      let scope = BaselineScope {
+        resources: ["service/notes".into()].into(),
+        ..Default::default()
+      };
+      let scoped = RetryMeta::capture(c, key, (vec![], 0), None, vec![], None, Some(scope))?;
+      db::ensure_secret(c, key, "UNRELATED_SECRET", now_ms())?;
+      assert!(scoped.is_fresh(c, key)?);
+      c.execute("UPDATE resources SET version=version+1 WHERE kind='service' AND name='notes'", [])
+        .map_err(sql_err)?;
+      assert!(!scoped.is_fresh(c, key)?);
       Ok(())
     })
     .await

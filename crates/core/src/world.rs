@@ -5426,6 +5426,15 @@ services:
     w.allocate_ports().unwrap();
     assert_eq!(w.services["a"].host_ports["http"], 20000);
     assert_eq!(w.services["b"].host_ports["http"], 20001);
+    let mut duplicate = w.clone();
+    duplicate
+      .services
+      .get_mut("b")
+      .unwrap()
+      .host_ports
+      .insert("http".into(), 20000);
+    assert!(duplicate.validate_against(&w).is_err());
+    assert!(duplicate.validate_against(&duplicate).is_ok());
     // 删除 a 之后 b 的端口不变。
     w.apply_changes(&[Change::RemoveService {
       name: "a".into(),
