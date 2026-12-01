@@ -17,9 +17,45 @@ pub(super) struct RetryMeta {
   post_instances: BTreeMap<String, String>,
   inputs: String,
   account_refs: Option<BTreeSet<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  baseline_scope: Option<BaselineScope>,
   confirmed: Vec<String>,
   #[serde(default)]
   verify_before_dns: Option<bool>,
+}
+
+type RetrySnapshot =
+  (BTreeMap<String, u64>, BTreeMap<String, String>, String);
+
+fn capture_snapshot(
+  c: &rusqlite::Connection,
+  key: &db::CredentialsKey,
+  account_refs: Option<&BTreeSet<String>>,
+  baseline_scope: Option<&BaselineScope>,
+) -> Result<RetrySnapshot, ApiError> {
+  if let Some(scope) = baseline_scope {
+    let (world, net) = plan_baseline::load_world_and_net(c)?;
+    let watched = plan_baseline::expand_watched(scope, &world, &net);
+    let mut versions = world.versions();
+    let mut instances = world.service_instances();
+    versions.retain(|k, _| watched.contains(k));
+    instances.retain(|k, _| watched.contains(k));
+    let inputs = db::inputs_scoped(
+      c,
+      key,
+      &world,
+      &net,
+      account_refs,
+      &scope.inputs,
+    )?;
+    Ok((versions, instances, inputs))
+  } else {
+    Ok((
+      db::versions(c)?,
+      db::service_instances(c)?,
+      db::inputs(c, key, account_refs)?,
+    ))
+  }
 }
 
 impl RetryMeta {
@@ -30,14 +66,22 @@ impl RetryMeta {
     account_refs: Option<BTreeSet<String>>,
     confirmed: Vec<String>,
     verify_before_dns: Option<bool>,
+    baseline_scope: Option<BaselineScope>,
   ) -> Result<Self, ApiError> {
+    let (post_versions, post_instances, inputs) = capture_snapshot(
+      c,
+      key,
+      account_refs.as_ref(),
+      baseline_scope.as_ref(),
+    )?;
     Ok(Self {
       steps,
       offset,
-      post_versions: db::versions(c)?,
-      post_instances: db::service_instances(c)?,
-      inputs: db::inputs(c, key, account_refs.as_ref())?,
+      post_versions,
+      post_instances,
+      inputs,
       account_refs,
+      baseline_scope,
       confirmed,
       verify_before_dns,
     })
@@ -93,11 +137,24 @@ impl RetryMeta {
     c: &rusqlite::Connection,
     key: &db::CredentialsKey,
   ) -> Result<bool, ApiError> {
+    if self.baseline_scope.is_none() {
+      return Ok(
+        self.post_versions == db::versions(c)?
+          && self.post_instances == db::service_instances(c)?
+          && self.inputs
+            == db::inputs(c, key, self.account_refs.as_ref())?,
+      );
+    }
+    let (versions, instances, inputs) = capture_snapshot(
+      c,
+      key,
+      self.account_refs.as_ref(),
+      self.baseline_scope.as_ref(),
+    )?;
     Ok(
-      self.post_versions == db::versions(c)?
-        && self.post_instances == db::service_instances(c)?
-        && self.inputs
-          == db::inputs(c, key, self.account_refs.as_ref())?,
+      self.post_versions == versions
+        && self.post_instances == instances
+        && self.inputs == inputs,
     )
   }
 }
@@ -130,9 +187,13 @@ pub(crate) fn record_changes<T>(
     .unwrap_or(false);
   let result = write(&tx)?;
   if let Some(mut meta) = before.filter(|_| fresh) {
-    meta.post_versions = db::versions(&tx)?;
-    meta.post_instances = db::service_instances(&tx)?;
-    meta.inputs = db::inputs(&tx, key, meta.account_refs.as_ref())?;
+    (meta.post_versions, meta.post_instances, meta.inputs) =
+      capture_snapshot(
+        &tx,
+        key,
+        meta.account_refs.as_ref(),
+        meta.baseline_scope.as_ref(),
+      )?;
     tx.execute(
       "UPDATE runs SET retry_meta = ?2 WHERE id = ?1",
       params![
@@ -569,6 +630,7 @@ fn select_retry_steps_only_failed_and_skipped() {
     post_instances: BTreeMap::new(),
     inputs: String::new(),
     account_refs: None,
+    baseline_scope: None,
     confirmed: vec![],
     verify_before_dns: None,
   };
@@ -665,8 +727,15 @@ async fn run_retry_reruns_only_failed_and_skipped_and_rejects_stale()
     state
       .db
       .call_credentials(move |c, key| {
-        let meta =
-          RetryMeta::capture(c, key, (plans, 0), None, vec![], None)?;
+        let meta = RetryMeta::capture(
+          c,
+          key,
+          (plans, 0),
+          None,
+          vec![],
+          None,
+          None,
+        )?;
         insert_task_run(
           c,
           &stored,
@@ -792,8 +861,15 @@ async fn retry_requires_confirm_only_for_remaining_risky_steps() {
   state
     .db
     .call_credentials(move |c, key| {
-      let meta =
-        RetryMeta::capture(c, key, (steps, 0), None, approved, None)?;
+      let meta = RetryMeta::capture(
+        c,
+        key,
+        (steps, 0),
+        None,
+        approved,
+        None,
+        None,
+      )?;
       insert_task_run(c, &recorded, None, Some(&meta))
     })
     .await
@@ -848,8 +924,15 @@ async fn retry_baseline_tracks_run_writes_without_accepting_external_drift()
             .map_err(sql_err)?;
           serde_json::from_str(&meta).map_err(json_err)
         };
-      let meta =
-        RetryMeta::capture(c, key, (vec![], 0), None, vec![], None)?;
+      let meta = RetryMeta::capture(
+        c,
+        key,
+        (vec![], 0),
+        None,
+        vec![],
+        None,
+        None,
+      )?;
       insert_task_run(c, &run, None, Some(&meta))?;
       record_changes(c, key, &run.run_id, |tx| {
         db::finish_import(tx, "notes", "s2", &Default::default(), &[])

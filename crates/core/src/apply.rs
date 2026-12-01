@@ -1018,7 +1018,7 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns)?;
+        let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
         let meta = serde_json::to_string(&meta).map_err(json_err)?;
         tx.execute(
           "INSERT INTO runs (id, plan_id, status, body, started_at, actor, retry_meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1562,6 +1562,7 @@ pub(crate) async fn spawn_task(
             (steps, 0),
             None,
             vec![],
+            None,
             None,
           )
         })
