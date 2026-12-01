@@ -1306,6 +1306,13 @@ pub(crate) fn apply_writes_with_key(
     &crate::secret_restrictions::load(tx)?,
   )?;
   desired.validate_against(&current)?;
+  crate::variables::validate_removals(&current, &desired)?;
+  crate::egress::validate_api_via(
+    &current,
+    &desired,
+    db::setting(tx, crate::egress::API_VIA)?.as_deref(),
+  )?;
+  crate::link::validate_new_admin_port_bindings(&current, &desired)?;
   crate::edge::validate_owners(&current, &desired)?;
   crate::secret_policy::validate_accounts(
     &desired,
