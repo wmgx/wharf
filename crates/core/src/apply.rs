@@ -31,6 +31,8 @@ use wharf_api_types::{
 };
 use wharf_providers::{Owner, RemoteRecord};
 
+use crate::plan_baseline::{self, BaselineScope};
+
 use crate::{
   db::{self, OwnedRecord, Write, json_err, now_ms, sql_err},
   hub::ProgressFn,
@@ -208,6 +210,8 @@ struct StoredPlanBody {
   plan: Plan,
   #[serde(default)]
   base_instances: Option<std::collections::BTreeMap<String, String>>,
+  #[serde(default)]
+  baseline_scope: Option<BaselineScope>,
   // 旧计划没有引用清单，沿用生成时取所有账号的指纹。
   #[serde(default)]
   account_refs: Option<BTreeSet<String>>,
@@ -837,6 +841,7 @@ pub(crate) async fn start_with_actor(
     let checked_plan = plan.clone();
     let refs = stored.body.account_refs.clone();
     let base_instances = stored.body.base_instances.clone();
+    let baseline_scope = stored.body.baseline_scope.clone();
     let checked_state = state.clone();
     let checked_steps = stored.steps.clone();
     state
@@ -848,6 +853,7 @@ pub(crate) async fn start_with_actor(
           &checked_plan,
           refs.as_ref(),
           base_instances.as_ref(),
+          baseline_scope.as_ref(),
         )?;
         check_service_action_agents(&checked_state, c, &checked_steps)
       })
@@ -908,6 +914,7 @@ pub(crate) async fn start_with_actor(
   {
     let account_refs = stored.body.account_refs;
     let base_instances = stored.body.base_instances;
+    let baseline_scope = stored.body.baseline_scope;
     let dns_gateways = stored.body.dns_gateways;
     if dns_gateways.is_none()
       && stored
@@ -950,6 +957,7 @@ pub(crate) async fn start_with_actor(
           &policy_plan,
           account_refs.as_ref(),
           base_instances.as_ref(),
+          baseline_scope.as_ref(),
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
         let before_world =
@@ -1010,7 +1018,7 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns)?;
+        let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
         let meta = serde_json::to_string(&meta).map_err(json_err)?;
         tx.execute(
           "INSERT INTO runs (id, plan_id, status, body, started_at, actor, retry_meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1142,27 +1150,51 @@ pub(crate) fn require_fresh(
   plan: &Plan,
   account_refs: Option<&BTreeSet<String>>,
   base_instances: Option<&std::collections::BTreeMap<String, String>>,
+  baseline_scope: Option<&BaselineScope>,
 ) -> Result<(), ApiError> {
-  if let Some(i) = &plan.inputs
-    && *i != db::inputs(c, key, account_refs)?
-  {
-    return Err(ApiError::new(ErrorCode::PlanStale,
-      "plan 之后机器之间的连通性、密钥或机器地址变了，直连还是走隧道、渲染出的配置可能和计划不一样")
-      .suggest("wharf plan"));
+  let base = &plan.base_versions;
+  let scoped = baseline_scope
+    .map(|scope| {
+      let (world, net) = plan_baseline::load_world_and_net(c)?;
+      let watched =
+        plan_baseline::expand_watched(scope, &world, &net);
+      Ok::<_, ApiError>((scope, world, net, watched))
+    })
+    .transpose()?;
+  if let Some(i) = &plan.inputs {
+    let now = match &scoped {
+      Some((scope, world, net, _)) => db::inputs_scoped(
+        c,
+        key,
+        world,
+        net,
+        account_refs,
+        &scope.inputs,
+      )?,
+      None => db::inputs(c, key, account_refs)?,
+    };
+    if i != &now {
+      return Err(ApiError::new(ErrorCode::PlanStale,
+        "plan 之后机器之间的连通性、密钥或机器地址变了，直连还是走隧道、渲染出的配置可能和计划不一样")
+        .suggest("wharf plan"));
+    }
   }
   if let Some(expected) = base_instances {
     check_base_instances(c, expected)?;
   }
-  let base = &plan.base_versions;
-  let now_versions = db::versions(c)?;
-  let stale = base
-    .keys()
-    .chain(now_versions.keys())
-    .filter(|k| base.get(*k) != now_versions.get(*k))
-    .cloned()
-    .collect::<BTreeSet<_>>()
+  let (now_versions, watched) = match scoped {
+    Some((_, world, _, watched)) => (world.versions(), watched),
+    None => {
+      let versions = db::versions(c)?;
+      let watched =
+        base.keys().chain(versions.keys()).cloned().collect();
+      (versions, watched)
+    }
+  };
+  let stale: Vec<_> = watched
     .into_iter()
-    .collect::<Vec<_>>();
+    .filter(|k| base.get(k) != now_versions.get(k))
+    .collect();
   if !stale.is_empty() {
     if plan.service_action.is_some() {
       return Err(
@@ -1306,6 +1338,13 @@ pub(crate) fn apply_writes_with_key(
     &crate::secret_restrictions::load(tx)?,
   )?;
   desired.validate_against(&current)?;
+  crate::variables::validate_removals(&current, &desired)?;
+  crate::egress::validate_api_via(
+    &current,
+    &desired,
+    db::setting(tx, crate::egress::API_VIA)?.as_deref(),
+  )?;
+  crate::link::validate_new_admin_port_bindings(&current, &desired)?;
   crate::edge::validate_owners(&current, &desired)?;
   crate::secret_policy::validate_accounts(
     &desired,
@@ -1523,6 +1562,7 @@ pub(crate) async fn spawn_task(
             (steps, 0),
             None,
             vec![],
+            None,
             None,
           )
         })
@@ -5340,6 +5380,335 @@ mod tests {
         .version,
       1
     );
+  }
+
+  fn baseline_fixture(
+    kind: &str,
+    name: &str,
+    spec: serde_json::Value,
+    meta: serde_json::Value,
+  ) -> Write {
+    Write::Upsert {
+      kind: kind.into(),
+      name: name.into(),
+      spec,
+      meta,
+    }
+  }
+
+  async fn apply_baseline_fixture(
+    state: &Arc<AppState>,
+    plan: &crate::planner::Planned,
+  ) -> Result<ApplyResponse, ApiError> {
+    start(
+      state.clone(),
+      ApplyRequest {
+        plan_id: plan.plan.plan_id.clone(),
+        confirm: plan.plan.needs_confirm.clone(),
+        verify_before_dns: None,
+        skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
+      },
+      &BTreeSet::from([Perm::Admin, Perm::Confirm]),
+      None,
+    )
+    .await
+  }
+
+  #[tokio::test]
+  async fn scoped_plan_applies_after_unrelated_changes() {
+    use serde_json::json;
+
+    let state = crate::rules::tests::test_state();
+    let app = json!({"server":"s1", "source":{"image":"fixture:1"},
+      "ports":[{"name":"http", "container":8080, "host":20000}]});
+    let seeded_app = app.clone();
+    state
+      .db
+      .call(move |c| {
+        for write in [
+          baseline_fixture("server", "s1", json!({}), json!({})),
+          baseline_fixture(
+            "server",
+            "s2",
+            json!({"public_ip":"203.0.113.2"}),
+            json!({}),
+          ),
+          baseline_fixture(
+            "service",
+            "app",
+            seeded_app,
+            json!({"host_ports":{"http":20000}}),
+          ),
+          baseline_fixture(
+            "service",
+            "other",
+            json!({"server":"s2", "source":{"image":"other:1"}}),
+            json!({}),
+          ),
+        ] {
+          db::apply_write(c, &write)?;
+        }
+        Ok(())
+      })
+      .await
+      .unwrap();
+    state.hub.mock_agent("s1", false, |op| match op {
+      AgentOp::ProjectStatus { .. } => Ok(json!([])),
+      AgentOp::ResolveImages(_) => Ok(json!([{"image":"fixture:1","digest":format!("sha256:{}", "a".repeat(64))}])),
+      AgentOp::ProjectUp(up) => Ok(json!({"containers":[{"service":up.project,"name":"app-1","state":"running"}],"images":[],"warnings":[],"retired":[]})),
+      _ => panic!("额外的 agent 操作"),
+    });
+
+    let mut new_app = app;
+    new_app["env"] = json!({"SETTING":"new"});
+    let request = serde_json::from_value(json!({"changes":[
+      {"op":"upsert_service", "name":"app", "spec":new_app}
+    ]}))
+    .unwrap();
+    let plan =
+      crate::planner::make_plan(&state, request).await.unwrap();
+    assert!(plan.baseline_scope.is_some());
+    for key in ["service/app", "server/s1"] {
+      assert!(plan.plan.base_versions.contains_key(key));
+    }
+    for key in ["service/other", "server/s2"] {
+      assert!(!plan.plan.base_versions.contains_key(key));
+      assert!(!plan.base_instances.contains_key(key));
+    }
+
+    crate::planner::save(&state, &plan).await.unwrap();
+    state
+      .db
+      .call_credentials(|c, key| {
+        let before =
+          db::service_instances(c)?["service/other"].clone();
+        db::apply_write(
+          c,
+          &Write::Delete {
+            kind: "service".into(),
+            name: "other".into(),
+          },
+        )?;
+        db::apply_write(
+          c,
+          &baseline_fixture(
+            "service",
+            "other",
+            json!({"server":"s2", "source":{"image":"other:2"}}),
+            json!({}),
+          ),
+        )?;
+        let after =
+          db::service_instances(c)?["service/other"].clone();
+        assert_ne!(before, after);
+        key.put_secret(
+          c,
+          "UNRELATED_SECRET",
+          "fixture-value",
+          db::now_ms(),
+          true,
+        )?;
+        db::set_reach(
+          c,
+          &[("s2".into(), "s1".into(), false)],
+          db::now_ms(),
+        )?;
+        db::apply_write(
+          c,
+          &baseline_fixture(
+            "server",
+            "s2",
+            json!({"public_ip":"203.0.113.3"}),
+            json!({}),
+          ),
+        )?;
+        Ok(())
+      })
+      .await
+      .unwrap();
+
+    let response =
+      apply_baseline_fixture(&state, &plan).await.unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(8), async {
+      loop {
+        let run = load_run(&state, &response.run_id).await.unwrap();
+        if run.status != RunStatus::Running {
+          break run;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.steps);
+    let snap = snapshot::load_inner(&state.db).await.unwrap();
+    assert_eq!(snap.world.services["app"].spec.env["SETTING"], "new");
+    assert_eq!(
+      serde_json::to_value(&snap.world.services["other"].spec.source)
+        .unwrap()["image"],
+      "other:2",
+    );
+  }
+
+  #[tokio::test]
+  async fn scoped_plan_rejects_dependency_and_phantom_conflicts() {
+    use serde_json::json;
+
+    let db = |image: &str| {
+      baseline_fixture(
+        "service",
+        "db",
+        json!({"server":"s2", "source":{"image":image},
+        "ports":[{"name":"db","container":5432,"host":20001}]}),
+        json!({"host_ports":{"db":20001}}),
+      )
+    };
+    let route = |host: &str| json!({"hostname":host, "gateway":"gw1", "dns":"manual", "upstream":"127.0.0.1:8080"});
+    for (label, seed, change, concurrent, conflict) in [
+      (
+        "显式依赖",
+        vec![
+          baseline_fixture(
+            "server",
+            "s2",
+            json!({"private_addr":{"ip":"100.64.0.2","network":"tailscale"}}),
+            json!({}),
+          ),
+          db("db:1"),
+        ],
+        json!({"op":"upsert_service","name":"app","spec":{"server":"s1","source":{"image":"fixture:1"},"env":{"DB":"[[@db]]"}}}),
+        db("db:2"),
+        "service/db",
+      ),
+      (
+        "同网关路由",
+        vec![
+          baseline_fixture(
+            "gateway",
+            "gw1",
+            json!({"kind":"caddy","server":"s1","tls":"off"}),
+            json!({}),
+          ),
+          baseline_fixture(
+            "route",
+            "a.example.test",
+            route("a.example.test"),
+            json!({}),
+          ),
+        ],
+        json!({"op":"upsert_route","spec":{"hostname":"a.example.test","gateway":"gw1","dns":"manual","upstream":"127.0.0.1:8081"}}),
+        baseline_fixture(
+          "route",
+          "b.example.test",
+          route("b.example.test"),
+          json!({}),
+        ),
+        "route/b.example.test",
+      ),
+      (
+        "同机端口",
+        vec![],
+        json!({"op":"upsert_service","name":"new-a","spec":{"server":"s1","source":{"image":"fixture:1"},"ports":[{"name":"http","container":8080}]}}),
+        baseline_fixture(
+          "service",
+          "new-b",
+          json!({"server":"s1","source":{"image":"fixture:1"},"ports":[{"name":"http","container":8080,"host":20000}]}),
+          json!({"host_ports":{"http":20000}}),
+        ),
+        "service/new-b",
+      ),
+    ] {
+      let state = crate::rules::tests::test_state();
+      state.hub.mock_agent("s1", false, |op| match op {
+        AgentOp::ProjectStatus { .. } => Ok(json!([])),
+        AgentOp::Probe { targets } => Ok(json!(vec![true; targets.len()])),
+        AgentOp::ResolveImages(_) => Ok(json!([{"image":"fixture:1","digest":format!("sha256:{}", "a".repeat(64))}])),
+        op => panic!("额外的 agent 操作 {op:?}"),
+      });
+      state.db.call(move |c| {
+        db::apply_write(c, &baseline_fixture("server", "s1",
+          json!({"private_addr":{"ip":"100.64.0.1","network":"tailscale"}}), json!({})))?;
+        for write in seed {
+          db::apply_write(c, &write)?;
+        }
+        Ok(())
+      }).await.unwrap();
+      let request =
+        serde_json::from_value(json!({"changes":[change]})).unwrap();
+      let plan = crate::planner::make_plan(&state, request)
+        .await
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+      assert!(plan.baseline_scope.is_some(), "{label}");
+      assert_eq!(plan.writes.len(), 1, "{label}");
+      assert!(
+        plan
+          .plan
+          .items
+          .iter()
+          .all(|item| item.address != "service/db")
+      );
+      assert_eq!(
+        plan.plan.base_versions.contains_key(conflict),
+        label == "显式依赖"
+      );
+      if label == "同机端口" {
+        let [Write::Upsert { meta, .. }] = &plan.writes[..] else {
+          panic!("应生成新增服务写入");
+        };
+        assert_eq!(meta["host_ports"]["http"], 20000);
+      }
+      crate::planner::save(&state, &plan).await.unwrap();
+      let before = state
+        .db
+        .call(move |c| {
+          db::apply_write(c, &concurrent)?;
+          db::versions(c)
+        })
+        .await
+        .unwrap();
+      let error =
+        apply_baseline_fixture(&state, &plan).await.unwrap_err();
+      assert_eq!(
+        error.code,
+        ErrorCode::PlanStale,
+        "{label}: {error:?}"
+      );
+      assert!(error.message.contains(conflict), "{label}: {error:?}");
+      let after = state.db.call(|c| db::versions(c)).await.unwrap();
+      assert_eq!(before, after, "{label} 应有零笔资源落库");
+    }
+
+    let state = crate::rules::tests::test_state();
+    for request in [
+      json!({"fleet":{}}),
+      json!({"changes":[{"op":"remove_var","name":"FIXTURE"}]}),
+    ] {
+      state
+        .db
+        .call(|c| {
+          db::apply_write(
+            c,
+            &baseline_fixture(
+              "var",
+              "FIXTURE",
+              json!({"value":"old"}),
+              json!({}),
+            ),
+          )
+        })
+        .await
+        .unwrap();
+      let plan = crate::planner::make_plan(
+        &state,
+        serde_json::from_value(request).unwrap(),
+      )
+      .await
+      .unwrap();
+      assert!(plan.baseline_scope.is_none());
+      assert!(plan.plan.base_versions.contains_key("var/FIXTURE"));
+    }
   }
 
   #[tokio::test]

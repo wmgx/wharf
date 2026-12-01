@@ -40,10 +40,10 @@ async fn emergency_closes_business_preserves_core_and_existing_private_routes()
     use crate::db::{Write, apply_write};
     for (kind, name, spec) in [
       ("server", "s1", json!({})),
-      ("gateway", "gw", json!({"kind":"caddy","server":"s1","default":true})),
-      ("route", "core.example.test", json!({"hostname":"core.example.test","upstream":"127.0.0.1:7700","gateway":"gw","auth":true})),
-      ("route", "business.example.test", json!({"hostname":"business.example.test","upstream":"127.0.0.1:8800","gateway":"gw"})),
-      ("route", "private.example.test", json!({"hostname":"private.example.test","upstream":"127.0.0.1:8800","gateway":"gw","internal":true})),
+      ("gateway", "gw", json!({"kind":"caddy","server":"s1","default":true,"tls":"off"})),
+      ("route", "core.example.test", json!({"hostname":"core.example.test","dns":"manual","upstream":"127.0.0.1:7700","gateway":"gw","auth":true})),
+      ("route", "business.example.test", json!({"hostname":"business.example.test","dns":"manual","upstream":"127.0.0.1:8800","gateway":"gw"})),
+      ("route", "private.example.test", json!({"hostname":"private.example.test","dns":"manual","upstream":"127.0.0.1:8800","gateway":"gw","internal":true})),
     ] {
       apply_write(c, &Write::Upsert {
         kind: kind.into(), name: name.into(), spec, meta: json!({}),
@@ -51,13 +51,40 @@ async fn emergency_closes_business_preserves_core_and_existing_private_routes()
     }
     Ok(())
   }).await.unwrap();
-  let snap = snapshot::load(&state.db).await.unwrap();
+  let mut snap = snapshot::load(&state.db).await.unwrap();
   let changes = emergency::public_changes(&state, &snap).unwrap();
   let [Change::UpsertRoute { spec, .. }] = changes.as_slice() else {
     panic!("只应变更公网业务路由")
   };
   assert_eq!(spec.hostname, "business.example.test");
   assert_eq!(spec.internal_paths, ["/*"]);
+  let business = &mut snap
+    .world
+    .routes
+    .get_mut("business.example.test")
+    .unwrap()
+    .spec;
+  business.upstream = None;
+  business.redirect = Some("https://core.example.test".into());
+  snap.secrets.insert(
+    crate::render::route_auth_secret("core.example.test"),
+    crate::render::BasicAuth::hash_input("fixture:fixture-password")
+      .unwrap(),
+  );
+  let planned = emergency::plan(&state, snap, None).await.unwrap();
+  assert!(planned.baseline_scope.is_none());
+  assert!(!planned.writes.is_empty());
+  let mut snap = snapshot::load(&state.db).await.unwrap();
+  snap
+    .world
+    .routes
+    .get_mut("business.example.test")
+    .unwrap()
+    .spec
+    .internal = true;
+  let empty = emergency::plan(&state, snap, None).await.unwrap();
+  assert!(empty.baseline_scope.is_none());
+  assert!(empty.writes.is_empty());
 }
 
 #[test]
@@ -243,6 +270,7 @@ async fn protected_plan_requires_admin_and_armed_apply_on_server() {
     BTreeSet::new(),
     None,
   );
+  assert!(planned.baseline_scope.is_none());
   planner::save(&state, &planned).await.unwrap();
   let request = ApplyRequest {
     plan_id: planned.plan.plan_id,

@@ -1752,6 +1752,42 @@ impl World {
         current.services.get(name).map(|row| &row.spec),
       )?;
     }
+    let mut service_ports = BTreeMap::<_, Vec<&str>>::new();
+    for (name, service) in &self.services {
+      let server = service.spec.server.as_str();
+      for (port_name, &port) in &service.host_ports {
+        let udp = service
+          .spec
+          .ports
+          .iter()
+          .any(|p| p.name == *port_name && p.udp);
+        let owners =
+          service_ports.entry((server, port, udp)).or_default();
+        let occupied_before = |owner: &str| {
+          current.services.get(owner).is_some_and(|old| {
+            old.spec.server == server
+              && old.host_ports.iter().any(|(key, &bound)| {
+                bound == port
+                  && old
+                    .spec
+                    .ports
+                    .iter()
+                    .any(|p| p.name == *key && p.udp)
+                    == udp
+              })
+          })
+        };
+        for &other in owners.iter().filter(|&&other| other != name) {
+          if !(occupied_before(other) && occupied_before(name)) {
+            let proto = if udp { "UDP" } else { "TCP" };
+            return Err(ApiError::invalid(format!(
+              "服务器 {server} 上宿主机 {proto} 端口 {port} 被服务 {other} 和 {name} 同时占用"
+            )));
+          }
+        }
+        owners.push(name);
+      }
+    }
     crate::shared_volumes::validate_world(self)?;
     crate::named_networks::validate_world(self)?;
     for (name, app) in &self.edge_apps {
@@ -5390,6 +5426,15 @@ services:
     w.allocate_ports().unwrap();
     assert_eq!(w.services["a"].host_ports["http"], 20000);
     assert_eq!(w.services["b"].host_ports["http"], 20001);
+    let mut duplicate = w.clone();
+    duplicate
+      .services
+      .get_mut("b")
+      .unwrap()
+      .host_ports
+      .insert("http".into(), 20000);
+    assert!(duplicate.validate_against(&w).is_err());
+    assert!(duplicate.validate_against(&duplicate).is_ok());
     // 删除 a 之后 b 的端口不变。
     w.apply_changes(&[Change::RemoveService {
       name: "a".into(),

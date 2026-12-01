@@ -511,6 +511,8 @@ pub struct StepPlan {
 pub struct Planned {
   pub plan: Plan,
   pub base_instances: BTreeMap<String, String>,
+  pub(crate) baseline_scope:
+    Option<crate::plan_baseline::BaselineScope>,
   pub account_refs: BTreeSet<String>,
   pub host_requirements: Vec<crate::host_access::HostRequirement>,
   pub route_effects: crate::token_scope::RouteEffects,
@@ -520,6 +522,7 @@ pub struct Planned {
 
 #[derive(Default)]
 pub(crate) struct Builder {
+  pub(crate) full_baseline: bool,
   service_targets: Option<BTreeSet<String>>,
   migration_limits: BTreeMap<String, (Option<u32>, bool)>,
   migration_mounts:
@@ -813,6 +816,7 @@ pub(crate) async fn make_plan_for_service(
     true,
     true,
     Some(BTreeSet::from([service.to_string()])),
+    false,
   )
   .await
 }
@@ -913,6 +917,26 @@ pub(crate) async fn make_plan_inner(
     check_migrated_images,
     admin,
     None,
+    false,
+  )
+  .await
+}
+
+pub(crate) async fn make_plan_full(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  check_migrated_images: bool,
+  admin: bool,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    check_migrated_images,
+    admin,
+    None,
+    true,
   )
   .await
 }
@@ -924,11 +948,13 @@ async fn make_plan_scoped(
   check_migrated_images: bool,
   admin: bool,
   service_targets: Option<BTreeSet<String>>,
+  full_baseline: bool,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
     return make_service_action_plan(state, req, snap, None, admin)
       .await;
   }
+  let full_baseline = full_baseline || req.fleet.is_some();
   let current = snap.world.clone();
   let mut desired = current.clone();
   let given = usize::from(!req.changes.is_empty())
@@ -990,7 +1016,10 @@ async fn make_plan_scoped(
     })
   {
     let writes = desired.writes_from(&current);
-    let mut builder = Builder::default();
+    let mut builder = Builder {
+      full_baseline,
+      ..Default::default()
+    };
     config_items(&mut builder, &current, &desired, &writes);
     return Ok(finish_plan(
       &snap,
@@ -1248,6 +1277,7 @@ async fn make_plan_scoped(
       })
     {
       let mut b = Builder {
+        full_baseline,
         warnings,
         ..Builder::default()
       };
@@ -1471,6 +1501,7 @@ async fn make_plan_scoped(
     });
   }
   let mut b = Builder {
+    full_baseline,
     service_targets: service_targets.clone(),
     image_ids: resolved.image_ids,
     explicit_pins,
@@ -1542,6 +1573,8 @@ async fn make_plan_scoped(
     }
   }
   let mut before_net = snap.net(&current);
+  let pre_secrets =
+    (!extra_secrets.is_empty()).then(|| snap.secrets.clone());
   for (name, value) in extra_secrets {
     snap.secrets.insert(name, value);
   }
@@ -1700,7 +1733,7 @@ async fn make_plan_scoped(
   let account_refs = crate::render::service_account_refs(&desired);
   if account_refs != crate::render::service_account_refs(&current) {
     let refs = account_refs.clone();
-    let secrets = snap.secrets.clone();
+    let secrets = pre_secrets.unwrap_or_else(|| snap.secrets.clone());
     snap.service_values = state
       .db
       .call_credentials(move |c, key| {
@@ -2073,19 +2106,67 @@ pub(crate) fn finish_plan(
       notes.len(),
     ));
   }
+  use crate::plan_baseline::{self, BaselineMode};
+  let mode = if b.full_baseline {
+    BaselineMode::Full
+  } else {
+    BaselineMode::Scoped
+  };
+  let baseline_scope = plan_baseline::build(
+    mode,
+    snap,
+    desired,
+    &writes,
+    &b.items,
+    &b.steps,
+    b.service_targets.as_ref(),
+  );
+  let mut base_versions = snap.world.versions();
+  let mut base_instances = snap.world.service_instances();
+  let addresses = snap.net(&snap.world).addresses();
+  let (inputs, account_refs) = if let Some(scope) = &baseline_scope {
+    base_versions.retain(|k, _| scope.resources.contains(k));
+    base_instances.retain(|k, _| scope.resources.contains(k));
+    let account_refs = desired
+      .services
+      .iter()
+      .filter(|(name, _)| {
+        scope.resources.contains(&format!("service/{name}"))
+      })
+      .flat_map(|(_, row)| {
+        crate::secret_policy::service_account_refs(&row.spec)
+      })
+      .map(|(name, _)| name.to_owned())
+      .collect();
+    (
+      plan_baseline::filter_inputs(
+        &snap.reach,
+        &snap.service_values,
+        addresses,
+        &scope.inputs,
+        Some(&account_refs),
+      ),
+      account_refs,
+    )
+  } else {
+    (
+      db::inputs_fingerprint(
+        &snap.reach,
+        &snap.service_values,
+        &addresses,
+      ),
+      account_refs,
+    )
+  };
   let now = Utc::now();
   let plan = Plan {
     plan_id,
     status: PlanStatus::Pending,
     created_at: now,
     expires_at: now + chrono::Duration::minutes(PLAN_TTL_MINUTES),
-    base_versions: snap.world.versions(),
+    base_versions,
     service_action: None,
-    inputs: Some(crate::db::inputs_fingerprint(
-      &snap.reach,
-      &snap.service_values,
-      &snap.net(&snap.world).addresses(),
-    )),
+    inputs: Some(inputs),
     items: b.items,
     warnings: b.warnings,
     needs_host,
@@ -2099,7 +2180,8 @@ pub(crate) fn finish_plan(
   };
   Planned {
     plan,
-    base_instances: snap.world.service_instances(),
+    base_instances,
+    baseline_scope,
     account_refs,
     host_requirements,
     route_effects: b.route_effects,
@@ -2370,7 +2452,7 @@ fn running_on<'a>(
 }
 
 /// 服务要换服务器时，返回它现在所在的服务器。
-fn moved_from<'a>(
+pub(crate) fn moved_from<'a>(
   snap: &'a Snapshot,
   current: &'a World,
   name: &str,
@@ -6140,6 +6222,9 @@ pub(crate) fn save_in(
   let mut body =
     serde_json::to_value(&planned.plan).map_err(db::json_err)?;
   body["base_instances"] = json!(&planned.base_instances);
+  if let Some(scope) = &planned.baseline_scope {
+    body["baseline_scope"] = json!(scope);
+  }
   let dns_gateways: BTreeMap<_, _> = planned
     .steps
     .iter()
@@ -6403,6 +6488,18 @@ mod tests {
     let old = crate::apply::load_plan(&state, "p_old").await.unwrap();
     assert_eq!(old.items[0].address, "service/image-app");
     assert_eq!(old.items[0].impacts, [Impact::Restart]);
+    state
+      .db
+      .call_credentials(move |c, key| {
+        let err =
+          crate::apply::require_fresh(c, key, &old, None, None, None)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PlanStale);
+        assert!(err.message.contains("service/raw-app"));
+        Ok(())
+      })
+      .await
+      .unwrap();
   }
 
   #[tokio::test]

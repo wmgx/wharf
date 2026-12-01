@@ -170,7 +170,7 @@ pub fn non_system_secrets(
     .collect()
 }
 
-fn placeholders_checked(
+pub(crate) fn placeholders_checked(
   text: &str,
   allow_account: bool,
   allow_file: bool,
@@ -213,7 +213,7 @@ pub fn service_account_refs(
     .filter_map(|name| Some((name, render::account_ref(name)?)))
 }
 
-fn git_token(spec: &ServiceSpec) -> Option<&str> {
+pub(crate) fn git_token(spec: &ServiceSpec) -> Option<&str> {
   match &spec.source {
     Source::Build(BuildSource { git: Some(git), .. }) => {
       git.token_secret.as_deref()
@@ -222,7 +222,9 @@ fn git_token(spec: &ServiceSpec) -> Option<&str> {
   }
 }
 
-fn build_secrets(spec: &ServiceSpec) -> impl Iterator<Item = &str> {
+pub(crate) fn build_secrets(
+  spec: &ServiceSpec,
+) -> impl Iterator<Item = &str> {
   match &spec.source {
     Source::Build(build) => Some(build.build_secrets.values()),
     _ => None,
@@ -422,7 +424,7 @@ fn restricted_error(
   ))
 }
 
-fn edge_git_token(
+pub(crate) fn edge_git_token(
   spec: &wharf_api_types::spec::EdgeAppSpec,
 ) -> Option<&str> {
   spec.source.as_ref()?.git.as_ref()?.token_secret.as_deref()
@@ -472,7 +474,10 @@ fn route_login(route: &RouteSpec) -> Option<&LoginSpec> {
   route.sso.as_ref()?.login.as_ref()
 }
 
-fn oidc_names(world: &World, service: &str) -> BTreeSet<String> {
+pub(crate) fn oidc_names(
+  world: &World,
+  service: &str,
+) -> BTreeSet<String> {
   world
     .routes
     .iter()

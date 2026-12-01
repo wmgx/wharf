@@ -126,6 +126,7 @@ mod oom;
 mod pending;
 mod ping;
 mod pins;
+mod plan_baseline;
 mod planner;
 mod probe;
 mod project_files;
