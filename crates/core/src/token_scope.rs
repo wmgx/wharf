@@ -626,14 +626,19 @@ pub fn require_plan_request(
   }
 }
 
-pub(crate) fn redact_plan_baseline(auth: &Auth, plan: &mut Plan) {
-  if plan.service_action.is_some()
-    && let Some(services) = &auth.services
-  {
+pub(crate) fn redact_plan_baseline(
+  auth: &Auth,
+  plan: &mut Plan,
+  visible_routes: &BTreeSet<String>,
+) {
+  if let Some(services) = &auth.services {
     plan.base_versions.retain(|address, _| {
       address
         .strip_prefix("service/")
         .is_some_and(|name| services.contains(name))
+        || address
+          .strip_prefix("route/")
+          .is_some_and(|host| visible_routes.contains(host))
     });
   }
 }

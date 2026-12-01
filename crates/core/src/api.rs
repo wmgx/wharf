@@ -3958,7 +3958,11 @@ async fn make_plan(
     auth.services.as_ref(),
     &visible_routes,
   );
-  crate::token_scope::redact_plan_baseline(&auth, &mut plan);
+  crate::token_scope::redact_plan_baseline(
+    &auth,
+    &mut plan,
+    &visible_routes,
+  );
   if query.brief() {
     planner::compact_plan(&mut plan);
   }

@@ -117,8 +117,8 @@ pub async fn load_plan_for(
       Some(allowed),
       &routes,
     );
+    token_scope::redact_plan_baseline(auth, &mut plan, &routes);
   }
-  token_scope::redact_plan_baseline(auth, &mut plan);
   Ok(plan)
 }
 
@@ -464,18 +464,25 @@ mod tests {
 
 #[tokio::test]
 async fn plan_list_show_and_confirm_details() {
-  use crate::rules::tests::test_state;
+  use crate::{db, rules::tests::test_state};
   use serde_json::json;
 
   let state = test_state();
   let now = chrono::Utc::now();
   let mut plan = serde_json::from_value::<Plan>(json!({
     "plan_id":"p_fixture", "status":"pending", "created_at":now, "expires_at": now + chrono::Duration::minutes(5),
-    "base_versions":{}, "items":[{"id":1,"address":"service/app","layer":"config",
+    "base_versions":{"service/app":1,"service/other":1,"server/s1":1,"gateway/gw":1,
+      "route/app.example.test":1,"route/private.example.test":1}, "items":[{"id":1,"address":"service/app","layer":"config",
       "action":"delete","reason":"清理数据","impacts":["remove"]}],
     "needs_confirm":["service/app"],
   })).unwrap();
   state.db.call(move |c| {
+    db::apply_write(c, &db::Write::Upsert {
+      kind: "route".into(),
+      name: "app.example.test".into(),
+      spec: json!({"hostname":"app.example.test","service":"app"}),
+      meta: json!({}),
+    })?;
     for (id, service, expires_at) in [
       ("p_fixture", "app", now + chrono::Duration::minutes(5)),
       ("p_other", "other", now + chrono::Duration::minutes(5)),
@@ -504,6 +511,14 @@ async fn plan_list_show_and_confirm_details() {
   let mut plan =
     load_plan_for(&state, &auth, "p_fixture").await.unwrap();
   assert_eq!(plan.plan_id, "p_fixture");
+  assert_eq!(
+    plan.base_versions,
+    [
+      ("service/app".into(), 1),
+      ("route/app.example.test".into(), 1)
+    ]
+    .into()
+  );
   assert!(load_plan_for(&state, &auth, "p_other").await.is_err());
   plan.items[0].host_access.push("宿主机数据".into());
   let details = wharf_api_types::plan::confirm_details(
