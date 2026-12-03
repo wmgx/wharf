@@ -6,6 +6,21 @@ use super::{
 };
 
 const CA_FILE: &str = "/etc/frp/ca.pem";
+// 避免网关重启或网络黑洞时 frpc 长时间卡在旧连接或默认 2 小时 TCP keepalive 上。
+const DIAL_SERVER_TIMEOUT_SECS: u16 = 10;
+const DIAL_SERVER_KEEPALIVE_SECS: u16 = 30;
+const DEFAULT_HEARTBEAT: (u16, u16) = (15, 45);
+const FAST_HEARTBEAT: (u16, u16) = (10, 30);
+
+fn heartbeat_params(
+  options: Option<&wharf_api_types::spec::FrpcSpec>,
+) -> (u16, u16) {
+  if options.is_some_and(|opts| opts.fast_heartbeat) {
+    FAST_HEARTBEAT
+  } else {
+    DEFAULT_HEARTBEAT
+  }
+}
 
 fn compose(
   project: &str,
@@ -87,17 +102,15 @@ fn frpc_config(
   admin: Option<(u16, &str)>,
   options: Option<&wharf_api_types::spec::FrpcSpec>,
 ) -> String {
+  let (hb_interval, hb_timeout) = heartbeat_params(options);
   let mut config = format!(
-    "serverAddr = \"{server_addr}\"\nserverPort = {server_port}\nloginFailExit = false\nauth.method = \"token\"\nauth.token = \"{token}\"\ntransport.protocol = \"wss\"\ntransport.tls.enable = true\ntransport.tls.serverName = \"{}\"\ntransport.tls.trustedCaFile = \"{CA_FILE}\"\n",
+    "serverAddr = \"{server_addr}\"\nserverPort = {server_port}\nloginFailExit = false\nauth.method = \"token\"\nauth.token = \"{token}\"\ntransport.protocol = \"wss\"\ntransport.dialServerTimeout = {DIAL_SERVER_TIMEOUT_SECS}\ntransport.dialServerKeepalive = {DIAL_SERVER_KEEPALIVE_SECS}\ntransport.heartbeatInterval = {hb_interval}\ntransport.heartbeatTimeout = {hb_timeout}\ntransport.tls.enable = true\ntransport.tls.serverName = \"{}\"\ntransport.tls.trustedCaFile = \"{CA_FILE}\"\n",
     crate::link::LINK_HOST
   );
   if let Some((port, password)) = admin {
     config.push_str(&format!(
       "webServer.addr = \"127.0.0.1\"\nwebServer.port = {port}\nwebServer.user = \"wharf\"\nwebServer.password = \"{password}\"\n"
     ));
-  }
-  if options.is_some_and(|opts| opts.fast_heartbeat) {
-    config.push_str("transport.heartbeatInterval = 10\ntransport.heartbeatTimeout = 30\n");
   }
   for (name, local, remote, udp) in proxies {
     let protocol = if *udp { "udp" } else { "tcp" };
@@ -157,13 +170,9 @@ pub fn frpc_render(
     Some((admin_port, &password[..32])),
     options,
   );
-  let heartbeat = if options.is_some_and(|opts| opts.fast_heartbeat) {
-    "\0heartbeat=10/30"
-  } else {
-    ""
-  };
+  let (hb_interval, hb_timeout) = heartbeat_params(options);
   let base_hash = hash(&format!(
-    "{server_addr}\0{server_port}\0{admin_port}\0{token}\0{ca}{heartbeat}"
+    "{server_addr}\0{server_port}\0{admin_port}\0{token}\0{ca}\0dial={DIAL_SERVER_TIMEOUT_SECS}/{DIAL_SERVER_KEEPALIVE_SECS}\0heartbeat={hb_interval}/{hb_timeout}"
   ));
   let compose = to_yaml(&ComposeFile {
     name: project.into(),
@@ -246,6 +255,24 @@ mod tests {
     );
     assert!(
       enhanced.config.contains("transport.useCompression = true")
+    );
+    assert!(
+      plain.config.contains("transport.dialServerTimeout = 10")
+    );
+    assert!(
+      plain.config.contains("transport.dialServerKeepalive = 30")
+    );
+    assert!(
+      plain.config.contains("transport.heartbeatInterval = 15")
+    );
+    assert!(plain.config.contains("transport.heartbeatTimeout = 45"));
+    assert!(
+      enhanced.config.contains("transport.dialServerTimeout = 10")
+    );
+    assert!(
+      enhanced
+        .config
+        .contains("transport.dialServerKeepalive = 30")
     );
     assert!(
       enhanced.config.contains("transport.heartbeatInterval = 10")
