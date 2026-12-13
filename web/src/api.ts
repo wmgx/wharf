@@ -43,6 +43,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
+  init?: { signal?: AbortSignal },
 ): Promise<T> {
   let resp: Response;
   try {
@@ -55,8 +56,10 @@ async function request<T>(
           : body instanceof Blob
             ? body
             : JSON.stringify(body),
+      signal: init?.signal,
     });
-  } catch {
+  } catch (err) {
+    if (init?.signal?.aborted) throw err;
     throw new ApiError(
       { code: "Network", message: "连不上控制面，检查网络或控制面是否在运行" },
       0,
@@ -77,7 +80,7 @@ async function request<T>(
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
+  get: <T>(path: string, init?: { signal?: AbortSignal }) => request<T>("GET", path, undefined, init),
   post: <T>(path: string, body: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   /** 请求体是文件原样内容。 */

@@ -9,7 +9,6 @@ import { ServiceNewDialogHost } from "./components/ServiceNewDialog";
 import { Toaster } from "./components/ui/sonner";
 import { announceUpgrade } from "./components/upgrade";
 import { TooltipProvider } from "./components/ui/tooltip";
-import { Activity } from "./pages/activity";
 import { DataPage } from "./pages/Data";
 import { Domains } from "./pages/domains";
 import { EdgeDetail } from "./pages/EdgeDetail";
@@ -19,6 +18,7 @@ import { InboxPage } from "./pages/inbox";
 import { Login } from "./pages/Login";
 import { NetworkPage } from "./pages/network";
 import { NewServiceRoutePage } from "./pages/NewService";
+import { ObservePage } from "./pages/observe";
 import { PublicServiceDetailPage } from "./pages/PublicServiceDetail";
 import { Servers } from "./pages/server";
 import { ServiceDetail } from "./pages/service";
@@ -104,8 +104,8 @@ function ShellRoutes({ username, onLogout }: { username: string; onLogout: () =>
           <Route path="/tasks/:name" element={<TaskDetail />} />
           <Route path="/inbox" element={<InboxPage />} />
           <Route path="/alerts" element={<Navigate to="/observe?tab=alerts" replace />} />
-          <Route path="/observe" element={<ObserveCompat />} />
-          <Route path="/activity" element={<Activity />} />
+          <Route path="/observe" element={<ObservePage />} />
+          <Route path="/activity" element={<Navigate to="/observe" replace />} />
           <Route path="/notes" element={<Navigate to="/settings?tab=security" replace />} />
           <Route path="/security" element={<Settings />} />
           <Route path="/account" element={<Navigate to="/settings?tab=security" replace />} />
@@ -124,13 +124,6 @@ function ShellRoutes({ username, onLogout }: { username: string; onLogout: () =>
 }
 
 
-
-function ObserveCompat() {
-  const { search } = useLocation();
-  const tab = new URLSearchParams(search).get("tab");
-  if (tab === "alerts") return <Navigate to="/inbox?tab=rules" replace />;
-  return <Activity />;
-}
 
 function DomainRouteRedirect() {
   const { pathname } = useLocation();

@@ -356,30 +356,10 @@ export type VersionCheck = Gen.VersionCheck;
 
 export type UpdatesView = Gen.UpdatesView;
 
-export type CheckStatus = "ok" | "warn" | "bad" | "skip";
-
-export interface DoctorCheck {
-  layer: string;
-  subject: string;
-  status: CheckStatus;
-  detail: string;
-  at: string;
-}
-
-export interface RouteDiagnosis {
-  hostname: string;
-  url: string;
-  checks: DoctorCheck[];
-  /** HTTPS 证书到期时间，连不上或不是 HTTPS 时没有。 */
-  cert_expires?: string;
-  domain_expires?: string;
-}
-
-export interface DoctorReport {
-  checked_at: string;
-  servers: DoctorCheck[];
-  routes: RouteDiagnosis[];
-}
+export type CheckStatus = Gen.CheckStatus;
+export type DoctorCheck = Gen.DoctorCheck;
+export type RouteDiagnosis = Gen.RouteDiagnosis;
+export type DoctorReport = Gen.DoctorReport;
 
 export interface AccountView {
   name: string;
@@ -558,15 +538,6 @@ export interface VarView {
   value: string;
 }
 
-export interface UndoStatusView {
-  available: boolean;
-  reason?: string | null;
-  plan_id?: string | null;
-  run_id?: string | null;
-  summary?: string | null;
-  changes?: Change[];
-}
-
 export interface PublicServiceBindingView {
   id: string;
   provider: string;
@@ -647,6 +618,94 @@ export interface ServiceComposeExport {
 
 export type ServiceRenderView = Gen.ServiceRenderView;
 export type HeartbeatReportView = Gen.HeartbeatReportView;
+export type AlertHistoryView = Gen.AlertHistoryView;
+export type TaskArtifact = Gen.TaskArtifact;
+export type ShellLog = Gen.ShellLog;
+export type ReportView = Gen.ReportView;
+export type NotifyChannelView = Gen.NotifyChannelView;
+export type ImagesView = Gen.ImagesView;
+export type ImageRow = Gen.ImageRow;
+export type CoreMoveStatus = Gen.CoreMoveStatus;
+export type DbSnapshotInfo = Gen.DbSnapshotInfo;
+
+export interface PruneImagePreview {
+  id?: string;
+  tags?: string[];
+  size: number;
+}
+
+export interface PrunePreview {
+  server: string;
+  scope: "unused" | "all";
+  keep_days?: number | null;
+  images: PruneImagePreview[];
+  image_bytes: number;
+  build_cache_count: number;
+  build_cache_bytes: number;
+  restore_count: number;
+  restore_bytes: number;
+  total_bytes: number;
+  warnings: string[];
+}
+
+export interface TaskArtifactsView {
+  task: string;
+  run_id?: number | null;
+  started_at?: string | null;
+  status?: TaskStatus | null;
+  total_bytes: number;
+  artifacts: TaskArtifact[];
+  hint?: string | null;
+}
+
+export type CertHealth = "ok" | "expiring" | "expired" | "error" | "unknown";
+
+export type CertSource = "acme" | "custom" | "internal" | "cloudflare_edge" | "link" | "link_ca";
+
+export interface CertBoardItem {
+  id: string;
+  name: string;
+  source: CertSource;
+  gateway?: string | null;
+  server?: string | null;
+  covered_hosts?: string[];
+  challenge?: string | null;
+  ca?: string | null;
+  issuer?: string | null;
+  expires_at?: string | null;
+  days_left?: number | null;
+  status: CertHealth;
+  detail?: string | null;
+  secret_name?: string | null;
+}
+
+export interface CertBoardSummary {
+  total: number;
+  ok: number;
+  expiring: number;
+  expired: number;
+  error: number;
+  unknown: number;
+}
+
+export interface CertBoardView {
+  checked_at: string;
+  summary: CertBoardSummary;
+  items: CertBoardItem[];
+}
+
+export interface UndoStatusView {
+  available: boolean;
+  run_id?: string | null;
+  plan_id?: string | null;
+  actor?: string | null;
+  at_ms?: number | null;
+  reversible: boolean;
+  already_undone: boolean;
+  summary?: string[];
+  non_reversible_reasons?: string[];
+  stale_resources?: string[];
+}
 
 export interface FileEntry {
   name: string;
@@ -694,15 +753,7 @@ export interface IpLeaseView {
   note?: string | null;
 }
 
-export interface CertOverviewRow {
-  hostname: string;
-  gateway: string;
-  status: string;
-  expires_at?: string | null;
-  days_left?: number | null;
-  error?: string | null;
-  [k: string]: unknown;
-}
+/** 证书看板改用 CertBoardView / CertBoardItem */
 
 export interface ConfigEntry {
   key: string;
@@ -756,20 +807,6 @@ export interface Run {
   started_at?: string;
   finished_at?: string;
   steps: RunStep[];
-}
-
-/** 宿主机终端和命令执行的审计记录。 */
-export interface ShellLog {
-  id: number;
-  at: string;
-  actor: string;
-  server: string;
-  kind: string;
-  command?: string;
-  exit_code?: number;
-  duration_ms?: number;
-  output_bytes?: number;
-  error?: string;
 }
 
 export interface ImageInfo {
@@ -1028,6 +1065,7 @@ export interface TaskRunView {
   ended_at?: string;
   exit_code?: number;
   output: string;
+  artifacts?: TaskArtifact[];
 }
 
 export interface TaskView {

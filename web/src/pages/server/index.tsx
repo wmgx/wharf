@@ -1,112 +1,204 @@
-import { ArrowUpCircleIcon, PlusIcon } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
-import { Link, Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
-import { useIssues, issueCount } from "@/components/issues";
+import { PlusIcon } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { AddServer } from "@/components/add-server";
-import { Dot, Empty, ago, serverTone } from "@/components/common";
-import { Tip } from "@/components/kit";
+import { AppSelect } from "@/components/AppSelect";
+import { Empty } from "@/components/common";
+import { issueCount, useIssues } from "@/components/issues";
+import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import { ServerDetail } from "./detail";
 import { ResourceTop } from "./top";
 
-/** 旧地址 `/servers?tab=x` 指向的页面，现在是独立页面。 */
-const OLD_TABS: Record<string, string> = { entries: "/domains?tab=entries", network: "/network", topology: "/network", data: "/data" };
+const OLD_TABS: Record<string, string> = {
+  entries: "/domains?tab=entries",
+  network: "/network",
+  topology: "/network",
+  data: "/data",
+};
 
-/** 服务器：左边一列机器，贴着侧边栏；右边是选中那台的详情。 */
 export function Servers() {
-  const { name } = useParams();
+  const { name } = useParams<{ name: string }>();
   const { search } = useLocation();
   const { status } = useStatus();
+  const { guardedNavigate } = useShell();
+  const issues = useIssues();
   const [searchParams, setSearchParams] = useSearchParams();
   const [adding, setAdding] = useState(searchParams.get("add") === "1");
-  useEffect(() => { if (searchParams.get("add") === "1") setAdding(true); }, [searchParams]);
+
+  useEffect(() => {
+    if (searchParams.get("add") === "1") setAdding(true);
+  }, [searchParams]);
+
   const params = new URLSearchParams(search);
   const top = !name && params.get("view") === "top";
-  // 只有不带机器名的 `/servers?tab=x` 才是旧地址；`/servers/home?tab=network` 是服务器自己的标签。
   const old = name ? undefined : OLD_TABS[params.get("tab") ?? ""];
 
   if (old) {
     params.delete("tab");
-    if (old === "/domains?tab=entries" && params.has("open")) {
-      params.set("entry", params.get("open")!);
-      params.delete("open");
-    }
     const q = params.toString();
-    return <Navigate to={q ? `${old}${old.includes("?") ? "&" : "?"}${q}` : old} replace />;
+    return (
+      <Navigate
+        to={q ? `${old}${old.includes("?") ? "&" : "?"}${q}` : old}
+        replace
+      />
+    );
   }
-  // 没选机器：默认打开第一台。
+
   if (!name && !top && status?.servers.length) {
-    return <Navigate to={`/servers/${encodeURIComponent(status.servers[0].name)}${searchParams.get("add") === "1" ? "?add=1" : ""}`} replace />;
+    return (
+      <Navigate
+        to={`/servers/${encodeURIComponent(status.servers[0].name)}${searchParams.get("add") === "1" ? "?add=1" : ""}`}
+        replace
+      />
+    );
   }
 
+  const servers = status?.servers ?? [];
+
   return (
-    <div className="flex min-w-0 flex-1 flex-col md:flex-row">
-      <Side name={name} top={top} onAdd={() => setAdding(true)} />
-      <div className="min-w-0 flex-1 px-4 py-5 md:px-8 md:py-8">
-        <div className="mx-auto max-w-5xl">
-          {top ? (
-            <ResourceTop servers={status?.servers ?? []} />
-          ) : name ? (
-            <ServerDetail key={name} />
-          ) : !status ? (
-            <Skeleton className="h-64 rounded-xl" />
-          ) : (
-            <Empty action={<Button onClick={() => setAdding(true)}>加服务器</Button>}>还没有服务器</Empty>
-          )}
-        </div>
+    <div className="flex flex-col xl:flex-row gap-5 items-start">
+      <div className="xl:hidden w-full flex items-center gap-2">
+        <AppSelect
+          ariaLabel="切换服务器"
+          className="h-9 flex-1 font-mono"
+          value={top ? "__top__" : (name ?? servers[0]?.name ?? "")}
+          options={[
+            ...servers.map((s) => ({
+              value: s.name,
+              label: s.name,
+              hint: s.online ? "在线" : "离线",
+            })),
+            { value: "__top__", label: "资源排行" },
+          ]}
+          onValueChange={(v) =>
+            guardedNavigate(
+              v === "__top__"
+                ? "/servers?view=top"
+                : `/servers/${encodeURIComponent(v)}`,
+            )
+          }
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setAdding(true)}
+        >
+          <PlusIcon className="size-3.5" />
+          接入
+        </Button>
       </div>
-      <AddServer open={adding} onClose={() => { setAdding(false); const next = new URLSearchParams(searchParams); next.delete("add"); setSearchParams(next); }} />
+
+      <aside className="hidden xl:flex flex-col w-60 shrink-0 sticky top-0 self-start -mt-5 -mb-14 -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
+        <div className="overflow-y-auto min-h-0 flex-1 divide-y">
+          {!status
+            ? [0, 1, 2].map((i) => (
+                <div key={i} className="p-3">
+                  <Skeleton className="h-10 rounded-lg" />
+                </div>
+              ))
+            : servers.map((s) => {
+                const active = !top && s.name === name;
+                const svcCount = status.services.filter(
+                  (v) => v.spec.server === s.name,
+                ).length;
+                const ic = issueCount(
+                  issues.filter(
+                    (i) => i.subject?.kind === "server" && i.subject.name === s.name,
+                  ),
+                );
+                return (
+                  <button
+                    key={s.name}
+                    type="button"
+                    onClick={() =>
+                      guardedNavigate(`/servers/${encodeURIComponent(s.name)}`)
+                    }
+                    className={cn(
+                      "w-full px-3.5 py-3 text-left transition-colors cursor-pointer",
+                      active ? "bg-accent" : "hover:bg-accent/50",
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <StatusDot
+                        tone={!s.online ? "bad" : ic > 0 ? "warn" : "ok"}
+                      />
+                      <span className="font-mono text-body font-medium truncate">
+                        {s.name}
+                      </span>
+                      {s.agent_outdated && (
+                        <span
+                          className="size-1.5 rounded-full bg-warning"
+                          title="Agent 有新版本"
+                        />
+                      )}
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-meta text-muted-foreground">
+                      <span>
+                        {!s.joined
+                          ? "待加入"
+                          : s.online
+                            ? `${svcCount} 个服务`
+                            : "离线"}
+                      </span>
+                      {ic > 0 && <span className="text-warning">{ic} 异常</span>}
+                    </div>
+                  </button>
+                );
+              })}
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t px-2 h-11 shrink-0">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground"
+            onClick={() => setAdding(true)}
+          >
+            <PlusIcon className="size-3.5" />
+            接入服务器
+          </Button>
+          <Button
+            type="button"
+            variant={top ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() => guardedNavigate("/servers?view=top")}
+          >
+            排行
+          </Button>
+        </div>
+      </aside>
+
+      <div className="min-w-0 flex-1 w-full">
+        {top ? (
+          <ResourceTop servers={servers} />
+        ) : name ? (
+          <ServerDetail key={name} />
+        ) : !status ? (
+          <Skeleton className="h-64 rounded-xl" />
+        ) : (
+          <Empty
+            action={<Button onClick={() => setAdding(true)}>接入服务器</Button>}
+          >
+            还没有接入服务器
+          </Empty>
+        )}
+      </div>
+
+      <AddServer
+        open={adding}
+        onClose={() => {
+          setAdding(false);
+          const next = new URLSearchParams(searchParams);
+          next.delete("add");
+          setSearchParams(next);
+        }}
+      />
     </div>
-  );
-}
-
-const item = "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors hover:bg-accent";
-
-function Side({ name, top, onAdd }: { name?: string; top: boolean; onAdd: () => void }) {
-  const { status } = useStatus();
-  const issues = useIssues();
-  const today = Date.parse(`${new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" })}T00:00:00+08:00`);
-
-  return (
-    <nav className="sticky top-14 z-[5] flex gap-1 overflow-x-auto border-b bg-background p-2 md:flex md:flex-col md:gap-0.5 md:overflow-x-visible md:sticky md:top-14 md:h-[calc(100svh-3.5rem)] md:w-56 md:flex-none md:overflow-y-auto md:border-r md:border-b-0">
-      {!status
-        ? [0, 1, 2].map((i) => <Skeleton key={i} className="h-12 rounded-lg" />)
-        : status.servers.map((s) => {
-            const count = status.services.filter((v) => v.spec.server === s.name).length;
-            const days = s.settings.renew_at ? Math.round((Date.parse(`${s.settings.renew_at}T00:00:00+08:00`) - today) / 86400000) : undefined;
-            return (
-              <Entry key={s.name} to={`/servers/${encodeURIComponent(s.name)}`} on={s.name === name}>
-                <Dot tone={serverTone(s)} />
-                {issueCount(issues.filter((i) => i.subject?.kind === "server" && i.subject.name === s.name)) > 0 && <span className="text-xs text-warning">{issueCount(issues.filter((i) => i.subject?.kind === "server" && i.subject.name === s.name))}</span>}
-                <span className="grid min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5 font-medium">
-                    {s.name}
-                    {s.agent_outdated && <Tip text="agent 可以升级"><span><ArrowUpCircleIcon className="size-3.5 text-warning" /></span></Tip>}
-                  </span>
-                  <span className="truncate text-xs text-muted-foreground">
-                    {!s.joined ? "等待加入" : s.online ? `${count} 个服务` : `离线${s.last_seen ? ` · ${ago(s.last_seen)}` : ""}`}
-                    {days != null && <span className={days < 14 ? "text-warning" : undefined}> · {days < 0 ? "续费日已过" : `续费 ${days} 天后`}</span>}
-                  </span>
-                </span>
-              </Entry>
-            );
-          })}
-      <Entry to="/servers?view=top" on={top}>资源排行</Entry>
-      <Button variant="outline" size="sm" className="shrink-0 justify-start md:mt-auto md:shrink" onClick={onAdd}>
-        <PlusIcon />
-        <span className="hidden md:inline">加服务器</span>
-      </Button>
-    </nav>
-  );
-}
-
-function Entry({ to, on, children }: { to: string; on: boolean; children: ReactNode }) {
-  return (
-    <Link to={to} aria-current={on ? "page" : undefined} className={cn(item, "shrink-0 md:shrink", on && "bg-accent font-medium")}>
-      {children}
-    </Link>
   );
 }
