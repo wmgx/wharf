@@ -1,0 +1,453 @@
+import { useState } from "react";
+import { PlusIcon, Trash2Icon } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
+import { ago, CopyButton, ErrorNote } from "@/components/common";
+import { DataTable } from "@/components/DataTable";
+import { EmptyState } from "@/components/EmptyState";
+import { Field, Picker, Segmented, toName } from "@/components/fields";
+import { ConfirmDialog, Panel } from "@/components/kit";
+import { StatusBadge } from "@/components/StatusBits";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { AppAccounts } from "@/pages/settings/app-accounts";
+import { Oidc } from "@/pages/settings/oidc";
+import { useStatus } from "@/status";
+import type { GateKeyView, GatePassCreated, GatePassView, RouteView } from "@/types";
+
+type GateSub = "accounts" | "keys" | "passes" | "oidc";
+
+function GateKeysPanel() {
+  const { data, error, refresh } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
+  const routes = usePoll<RouteView[]>("/api/routes", 30000).data ?? [];
+  const [editing, setEditing] = useState<GateKeyView | "new" | null>(null);
+  const [name, setName] = useState("");
+  const [hosts, setHosts] = useState<string[]>([]);
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<unknown>(null);
+
+  const edit = (key: GateKeyView | "new") => {
+    setEditing(key);
+    setName(key === "new" ? "" : key.name);
+    setHosts(key === "new" ? [] : key.hosts);
+    setFailure(null);
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setFailure(null);
+    try {
+      const res = await api.put<{ key?: string }>(
+        `/api/gate/keys/${encodeURIComponent(name)}`,
+        { hosts },
+      );
+      setFresh(res.key ?? null);
+      setEditing(null);
+      refresh();
+    } catch (e) {
+      setFailure(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!removing) return;
+    setBusy(true);
+    setFailure(null);
+    try {
+      await api.del(`/api/gate/keys/${encodeURIComponent(removing)}`);
+      setRemoving(null);
+      refresh();
+    } catch (e) {
+      setFailure(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-sm font-medium">门禁密钥（非浏览器自动访问门禁域名）</div>
+        <Button type="button" size="sm" onClick={() => edit("new")}>
+          <PlusIcon className="size-3.5" />
+          新建密钥
+        </Button>
+      </div>
+
+      <ErrorNote error={error || failure} />
+
+      {fresh && (
+        <Panel className="space-y-2 border-primary/40 bg-primary/5 p-4 text-xs">
+          <div className="font-medium">新密钥仅显示这一次：</div>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all">{fresh}</code>
+            <CopyButton text={fresh} />
+          </div>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setFresh(null)}>
+            已保存，收起
+          </Button>
+        </Panel>
+      )}
+
+      <DataTable
+        fill
+        rows={data ?? []}
+        rowKey={(k) => k.name}
+        empty={<EmptyState title="暂无门禁密钥" />}
+        cols={[
+          { key: "name", header: "名称", cell: (k) => <span className="font-mono font-medium">{k.name}</span> },
+          {
+            key: "hosts",
+            header: "允许域名",
+            cell: (k) => (
+              <span className="font-mono text-meta break-all">
+                {k.hosts.join("、")}
+                {k.hosts.length > 1 ? `（还用于 ${k.hosts.length - 1} 个域名）` : ""}
+              </span>
+            ),
+          },
+          {
+            key: "used",
+            header: "最近使用",
+            cell: (k) => (
+              <span className="text-meta text-muted-foreground">
+                {k.last_used_at == null ? "没用过" : ago(new Date(k.last_used_at).toISOString())}
+              </span>
+            ),
+          },
+          {
+            key: "op",
+            header: "",
+            right: true,
+            bare: true,
+            cell: (k) => (
+              <div className="inline-flex gap-1">
+                <Button type="button" variant="ghost" size="xs" onClick={() => edit(k)}>
+                  改域名
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`删除 ${k.name}`}
+                  onClick={() => setRemoving(k.name)}
+                >
+                  <Trash2Icon className="size-3.5 text-muted-foreground" />
+                </Button>
+              </div>
+            ),
+          },
+        ]}
+      />
+
+      <Dialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
+        <DialogContent aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>{editing === "new" ? "新建门禁密钥" : "修改允许域名"}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <Field label="名称" htmlFor="gk-name">
+              <Input
+                id="gk-name"
+                value={name}
+                disabled={editing !== "new"}
+                onChange={(e) => setName(toName(e.target.value))}
+                className="font-mono"
+              />
+            </Field>
+            <Field label="允许访问的门禁域名">
+              <div className="grid gap-1.5">
+                {hosts.map((h) => (
+                  <div key={h} className="flex items-center gap-2 text-xs">
+                    <span className="min-w-0 flex-1 break-all font-mono">{h}</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setHosts(hosts.filter((x) => x !== h))}
+                    >
+                      移除
+                    </Button>
+                  </div>
+                ))}
+              </div>
+              <Picker
+                value=""
+                placeholder="添加门禁域名"
+                options={routes
+                  .filter((r) => r.spec.sso && !r.spec.sso.public && !hosts.includes(r.spec.hostname))
+                  .map((r) => ({ value: r.spec.hostname, label: r.spec.hostname }))}
+                onChange={(h) => setHosts([...hosts, h])}
+              />
+            </Field>
+            <ErrorNote error={failure} />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setEditing(null)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                busy ||
+                !name ||
+                !hosts.length ||
+                (editing === "new" && data?.some((k) => k.name === name))
+              }
+              onClick={save}
+            >
+              {busy ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(removing)}
+        title={`删除门禁密钥 ${removing}？`}
+        busy={busy}
+        onCancel={() => setRemoving(null)}
+        onConfirm={remove}
+      />
+    </div>
+  );
+}
+
+function GatePassesPanel() {
+  const { status } = useStatus();
+  const { data, error, refresh } = usePoll<GatePassView[]>("/api/gate/passes", 15000);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [host, setHost] = useState("");
+  const [ttlMins, setTtlMins] = useState("60");
+  const [maxUses, setMaxUses] = useState("1");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [createdUrl, setCreatedUrl] = useState<string | null>(null);
+
+  const gateHosts = (status?.routes ?? [])
+    .filter((r) => r.spec.sso && !r.spec.sso.public)
+    .map((r) => r.spec.hostname);
+
+  const create = async () => {
+    const pickedHost = host || gateHosts[0] || "";
+    if (!pickedHost) {
+      toast.error("没有可用的门禁域名");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.post<GatePassCreated>("/api/gate/passes", {
+        host: pickedHost,
+        ttl_secs: Math.max(60, (Number(ttlMins) || 60) * 60),
+        max_uses: Math.max(1, Number(maxUses) || 1),
+        note: note.trim(),
+      });
+      setCreatedUrl(res.url);
+      setCreateOpen(false);
+      setNote("");
+      refresh();
+    } catch (e) {
+      toast.error("生成失败", { description: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async (id: string) => {
+    try {
+      await api.del(`/api/gate/passes/${encodeURIComponent(id)}`);
+      toast.success("已作废通行链接");
+      refresh();
+    } catch (e) {
+      toast.error("操作失败", { description: (e as Error).message });
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-sm font-medium">临时通行链接</div>
+        <Button type="button" size="sm" disabled={!gateHosts.length} onClick={() => setCreateOpen(true)}>
+          <PlusIcon className="size-3.5" />
+          生成通行链接
+        </Button>
+      </div>
+
+      <ErrorNote error={error} />
+
+      {createdUrl && (
+        <Panel className="space-y-2 border-primary/40 bg-primary/5 p-4 text-xs">
+          <div className="font-medium">一次性通行链接（仅展示这一次）：</div>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all">{createdUrl}</code>
+            <CopyButton text={createdUrl} />
+          </div>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setCreatedUrl(null)}>
+            关闭提示
+          </Button>
+        </Panel>
+      )}
+
+      <DataTable
+        fill
+        rows={data ?? []}
+        rowKey={(p) => p.id}
+        empty={<EmptyState title="暂无临时通行链接" />}
+        cols={[
+          { key: "host", header: "域名", cell: (p) => <span className="font-mono">{p.host}</span> },
+          { key: "note", header: "备注", cell: (p) => p.note || "-" },
+          {
+            key: "uses",
+            header: "次数",
+            cell: (p) => (
+              <span className="font-mono tabular-nums">
+                {p.used_count} / {p.max_uses}
+              </span>
+            ),
+          },
+          {
+            key: "status",
+            header: "状态",
+            bare: true,
+            cell: (p) => {
+              const bad = p.expired || p.exhausted;
+              return (
+                <StatusBadge
+                  tone={bad ? "idle" : "ok"}
+                  text={p.expired ? "已过期" : p.exhausted ? "已用尽" : "有效"}
+                />
+              );
+            },
+          },
+          {
+            key: "expires",
+            header: "到期",
+            cell: (p) => (
+              <span className="text-meta tabular-nums text-muted-foreground">
+                {new Date(p.expires_at).toLocaleString("zh-CN")}
+              </span>
+            ),
+          },
+          {
+            key: "op",
+            header: "",
+            right: true,
+            bare: true,
+            cell: (p) => (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={`作废 ${p.id}`}
+                onClick={() => revoke(p.id)}
+              >
+                <Trash2Icon className="size-3.5 text-muted-foreground" />
+              </Button>
+            ),
+          },
+        ]}
+      />
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>生成临时通行链接</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <Field label="目标域名">
+              <Picker
+                value={host || gateHosts[0] || ""}
+                options={gateHosts.map((h) => ({ value: h, label: h }))}
+                onChange={setHost}
+              />
+            </Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="有效分钟" htmlFor="gp-ttl">
+                <Input
+                  id="gp-ttl"
+                  type="number"
+                  value={ttlMins}
+                  onChange={(e) => setTtlMins(e.target.value)}
+                />
+              </Field>
+              <Field label="最多使用次数" htmlFor="gp-uses">
+                <Input
+                  id="gp-uses"
+                  type="number"
+                  value={maxUses}
+                  onChange={(e) => setMaxUses(e.target.value)}
+                />
+              </Field>
+            </div>
+            <Field label="备注" htmlFor="gp-note">
+              <Input
+                id="gp-note"
+                value={note}
+                placeholder="临时访客"
+                onChange={(e) => setNote(e.target.value)}
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" disabled={busy} onClick={create}>
+              {busy ? "生成中…" : "生成"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+export function DomainGatePanel() {
+  const [sp, setSp] = useSearchParams();
+  const raw = sp.get("sub");
+  const sub: GateSub =
+    raw === "keys" || raw === "passes" || raw === "oidc" ? raw : "accounts";
+
+  const setSub = (next: GateSub) => {
+    const p = new URLSearchParams(sp);
+    p.set("tab", "gate");
+    p.set("sub", next);
+    setSp(p, { replace: true });
+  };
+
+  return (
+    <div className="space-y-4">
+      <Segmented
+        value={sub}
+        onChange={setSub}
+        options={[
+          ["accounts", "应用账号"],
+          ["keys", "门禁密钥"],
+          ["passes", "通行链接"],
+          ["oidc", "OIDC"],
+        ]}
+      />
+      {sub === "accounts" && (
+        <AppAccounts
+          selected={sp.get("account")}
+          hostname={sp.get("hostname")}
+        />
+      )}
+      {sub === "keys" && <GateKeysPanel />}
+      {sub === "passes" && <GatePassesPanel />}
+      {sub === "oidc" && <Oidc />}
+    </div>
+  );
+}

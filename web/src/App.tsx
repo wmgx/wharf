@@ -7,10 +7,13 @@ import { AppShell } from "./components/AppShell";
 import { Boundary } from "./components/Boundary";
 import { ServiceNewDialogHost } from "./components/ServiceNewDialog";
 import { Toaster } from "./components/ui/sonner";
-import { announceUpgrade } from "./components/upgrade";
 import { TooltipProvider } from "./components/ui/tooltip";
+import { announceUpgrade } from "./components/upgrade";
+import { AccountSecurityPage } from "./pages/AccountSecurityPage";
 import { DataPage } from "./pages/Data";
 import { Domains } from "./pages/domains";
+import { DomainDetailPage } from "./pages/domains/detail";
+import { GatewayDetailPage } from "./pages/domains/entry-detail";
 import { EdgeDetail } from "./pages/EdgeDetail";
 import { Home } from "./pages/Home";
 import { HostTerminal } from "./pages/HostTerminal";
@@ -18,12 +21,14 @@ import { InboxPage } from "./pages/inbox";
 import { Login } from "./pages/Login";
 import { NetworkPage } from "./pages/network";
 import { NewServiceRoutePage } from "./pages/NewService";
+import { NotesPage } from "./pages/NotesPage";
 import { ObservePage } from "./pages/observe";
 import { PublicServiceDetailPage } from "./pages/PublicServiceDetail";
+import { SecurityPage } from "./pages/SecurityPage";
 import { Servers } from "./pages/server";
 import { ServiceDetail } from "./pages/service";
 import { ServicesPage } from "./pages/services";
-import { Settings } from "./pages/settings";
+import { SystemPage } from "./pages/SystemPage";
 import { TasksPage } from "./pages/tasks";
 import { TaskDetail } from "./pages/tasks/detail";
 import { StatusContext } from "./status";
@@ -41,7 +46,9 @@ export function App() {
 
   useEffect(() => {
     load();
-    setUnauthorizedHandler(() => setSession((s) => (s?.username ? { ...s, username: undefined } : s)));
+    setUnauthorizedHandler(() =>
+      setSession((s) => (s?.username ? { ...s, username: undefined } : s)),
+    );
   }, []);
 
   const logout = async () => {
@@ -67,23 +74,32 @@ export function App() {
 
 function Shell({ username, onLogout }: { username: string; onLogout: () => void }) {
   const { data: status, refresh } = usePoll<Status>("/api/status", 5000);
+  const { pathname } = useLocation();
   useEffect(announceUpgrade, []);
 
   return (
     <StatusContext.Provider value={{ status, refresh }}>
       <ShellProvider>
         <ActionsProvider>
-          <ShellRoutes username={username} onLogout={onLogout} />
+          <ShellRoutes username={username} pathname={pathname} onLogout={onLogout} />
         </ActionsProvider>
       </ShellProvider>
     </StatusContext.Provider>
   );
 }
 
-function ShellRoutes({ username, onLogout }: { username: string; onLogout: () => void }) {
+function ShellRoutes({
+  username,
+  pathname,
+  onLogout,
+}: {
+  username: string;
+  pathname: string;
+  onLogout: () => void;
+}) {
   return (
     <AppShell username={username} onLogout={onLogout}>
-      <Boundary>
+      <Boundary key={pathname}>
         <Routes>
           <Route path="/" element={<HomeRoute />} />
           <Route path="/services" element={<ServicesRoute />} />
@@ -97,21 +113,21 @@ function ShellRoutes({ username, onLogout }: { username: string; onLogout: () =>
           <Route path="/servers" element={<Servers />} />
           <Route path="/entries" element={<OldEntries />} />
           <Route path="/gateways" element={<OldEntries />} />
+          <Route path="/gateways/:name" element={<GatewayDetailPage />} />
           <Route path="/domains" element={<Domains />} />
-          <Route path="/domains/:host" element={<DomainRouteRedirect />} />
-          <Route path="/gateways/:name" element={<GatewayRouteRedirect />} />
+          <Route path="/domains/:host" element={<DomainDetailPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/tasks/:name" element={<TaskDetail />} />
           <Route path="/inbox" element={<InboxPage />} />
           <Route path="/alerts" element={<Navigate to="/observe?tab=alerts" replace />} />
           <Route path="/observe" element={<ObservePage />} />
           <Route path="/activity" element={<Navigate to="/observe" replace />} />
-          <Route path="/notes" element={<Navigate to="/settings?tab=security" replace />} />
-          <Route path="/security" element={<Settings />} />
-          <Route path="/account" element={<Navigate to="/settings?tab=security" replace />} />
-          <Route path="/system" element={<Navigate to="/settings?tab=core" replace />} />
-          <Route path="/settings" element={<Settings />} />
-          <Route path="/accounts" element={<Moved to="/settings" />} />
+          <Route path="/notes" element={<NotesPage />} />
+          <Route path="/security" element={<SecurityPage />} />
+          <Route path="/account" element={<AccountSecurityPage />} />
+          <Route path="/system" element={<SystemPage />} />
+          <Route path="/settings" element={<SettingsCompatRedirect />} />
+          <Route path="/accounts" element={<Navigate to="/security?tab=external-creds" replace />} />
           <Route path="/data" element={<DataPage />} />
           <Route path="/network" element={<NetworkPage />} />
           <Route path="/topology" element={<Navigate to="/network?tab=map" replace />} />
@@ -123,29 +139,39 @@ function ShellRoutes({ username, onLogout }: { username: string; onLogout: () =>
   );
 }
 
-
-
-function DomainRouteRedirect() {
-  const { pathname } = useLocation();
-  const host = pathname.slice("/domains/".length);
-  return <Navigate to={`/domains?open=${host}`} replace />;
-}
-
-function GatewayRouteRedirect() {
-  const { pathname } = useLocation();
-  const name = pathname.slice("/gateways/".length);
-  return <Navigate to={`/domains?tab=entries&entry=${name}`} replace />;
+function SettingsCompatRedirect() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const tab = params.get("tab");
+  if (tab === "core" || tab === "backup") return <Navigate to={`/system?tab=${tab}`} replace />;
+  if (tab === "security") return <Navigate to="/account" replace />;
+  if (tab === "app-accounts") {
+    params.set("tab", "gate");
+    params.set("sub", "accounts");
+    return <Navigate to={`/domains?${params.toString()}`} replace />;
+  }
+  if (tab === "secrets" || tab === "tokens") return <Navigate to={`/security?tab=${tab}`} replace />;
+  if (tab === "accounts") return <Navigate to="/security?tab=external-creds" replace />;
+  return <Navigate to="/security" replace />;
 }
 
 function HomeRoute() {
   const { search } = useLocation();
   const params = new URLSearchParams(search);
-  return ["new", "import", "edge"].some((key) => params.get(key) === "1") ? <Navigate to={`/services${search}`} replace /> : <Home />;
+  return ["new", "import", "edge"].some((key) => params.get(key) === "1") ? (
+    <Navigate to={`/services${search}`} replace />
+  ) : (
+    <Home />
+  );
 }
 
 function ServicesRoute() {
   const { search } = useLocation();
-  return new URLSearchParams(search).get("tab") === "data" ? <Moved to="/data" /> : <ServicesPage />;
+  return new URLSearchParams(search).get("tab") === "data" ? (
+    <Moved to="/data" />
+  ) : (
+    <ServicesPage />
+  );
 }
 
 function Moved({ to }: { to: string }) {

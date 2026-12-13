@@ -435,11 +435,85 @@ export interface Plan {
 export type StepStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
 export type GatePassView = Gen.GatePassView;
+export type GatePassCreated = Gen.GatePassCreated;
+export type AppAccountView = Gen.AppAccountView;
+export type OidcView = Gen.OidcView;
+export type OidcSecretView = Gen.OidcSecretView;
+export type ManagedDnsType = Gen.ManagedDnsType;
+export type ManagedDnsSpec = Gen.ManagedDnsSpec;
 export type IpBanView = Gen.IpBanView;
+export type AllowLeaseView = Gen.AllowLeaseView;
+export type IpBanRequest = Gen.IpBanRequest;
+export type AllowMeRequest = Gen.AllowMeRequest;
+export type IpBanScopeKind = Gen.IpBanScopeKind;
 export type PlanSummary = Gen.PlanSummary;
 export type ProtectionPlan = Gen.ProtectionPlan;
 export type DataCleanupPolicy = Gen.DataCleanupPolicy;
 export type DataCleanupView = Gen.DataCleanupView;
+
+export interface DnsRecordView {
+  id: string;
+  spec: ManagedDnsSpec;
+  resolved_content?: string | null;
+  resolve_error?: string | null;
+  account?: string | null;
+  zone?: string | null;
+  version: number;
+}
+
+export interface DnsDiscoverItem {
+  account: string;
+  zone: string;
+  remote_id: string;
+  hostname: string;
+  type: ManagedDnsType;
+  content: string;
+  ttl: number;
+  proxied?: boolean;
+  priority?: number | null;
+  weight?: number | null;
+  port?: number | null;
+  matched_server?: string | null;
+  matched_gateway?: string | null;
+  conflict_with?: string | null;
+  suggested_mode: "route" | "dns";
+}
+
+export interface DnsDiscoverResponse {
+  items: DnsDiscoverItem[];
+  warnings?: string[];
+}
+
+export interface OriginCertRequest {
+  hostnames: string[];
+  account?: string | null;
+  ca_key_secret?: string | null;
+  validity_days?: number | null;
+  cert_secret?: string | null;
+  key_secret?: string | null;
+  bind?: boolean;
+}
+
+export interface OriginCertResponse {
+  gateway: string;
+  account: string;
+  certificate_id: string;
+  hostnames: string[];
+  validity_days: number;
+  expires_at?: string | null;
+  cert_secret: string;
+  key_secret: string;
+  plan_id?: string | null;
+  plan?: Plan | null;
+}
+
+export interface RotateLinkResponse {
+  gateway: string;
+  rotated_token?: boolean;
+  rotated_cert?: boolean;
+  cert_expires_at?: string | null;
+  cert_fingerprint?: string | null;
+}
 
 export interface ArmedApplyView {
   run_id: string;
@@ -626,7 +700,75 @@ export type NotifyChannelView = Gen.NotifyChannelView;
 export type ImagesView = Gen.ImagesView;
 export type ImageRow = Gen.ImageRow;
 export type CoreMoveStatus = Gen.CoreMoveStatus;
+export type CoreMovePlan = Gen.CoreMovePlan;
+export type CoreSnapshotsView = Gen.CoreSnapshotsView;
 export type DbSnapshotInfo = Gen.DbSnapshotInfo;
+
+export interface ConfigItemView {
+  key: string;
+  value: unknown;
+  default_value: unknown;
+  value_type: string;
+  customized: boolean;
+  readonly: boolean;
+  description: string;
+}
+
+export interface UpgradeServerCheck {
+  server: string;
+  online: boolean;
+  joined: boolean;
+  is_core: boolean;
+  agent_build?: string | null;
+  needs_upgrade: boolean;
+  disk_free_bytes?: number | null;
+  docker_disk_free_bytes?: number | null;
+  status: string;
+  warnings?: string[];
+  blockers?: string[];
+}
+
+export interface UpgradePreflightView {
+  ready: boolean;
+  current_version: string;
+  current_build: string;
+  latest_build?: string | null;
+  core_server?: string | null;
+  core_verified: boolean;
+  safe_mode: boolean;
+  core_move_frozen: boolean;
+  blockers?: string[];
+  warnings?: string[];
+  servers: UpgradeServerCheck[];
+  latest_upgrade_snapshot?: string | null;
+}
+
+export interface CoreRollbackPreview {
+  current_version: string;
+  current_build: string;
+  core_server?: string | null;
+  can_rollback: boolean;
+  target_image?: string | null;
+  target_build?: string | null;
+  snapshot_id?: string | null;
+  blockers?: string[];
+  warnings?: string[];
+}
+
+export interface EventWebhookView {
+  name: string;
+  url: string;
+  target_host: string;
+  signed: boolean;
+  kinds: string[];
+  enabled: boolean;
+  last_cursor: number;
+  last_sent_at?: string | null;
+  last_error?: string | null;
+  pending_deliveries: number;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface PruneImagePreview {
   id?: string;
@@ -790,6 +932,7 @@ export type ApiErrorBody = {
   message: string;
   hint?: string;
   suggest?: string[];
+  details?: Record<string, unknown> | null;
 }
 
 export interface RunStep {

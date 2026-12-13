@@ -1,0 +1,490 @@
+import { useState } from "react";
+import { PlusIcon, ShieldBanIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
+import { ErrorNote } from "@/components/common";
+import { DataTable } from "@/components/DataTable";
+import { EmptyState } from "@/components/EmptyState";
+import { Field, Picker, Segmented } from "@/components/fields";
+import { ConfirmDialog } from "@/components/kit";
+import { StatusBadge } from "@/components/StatusBits";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { useStatus } from "@/status";
+import type { AllowLeaseView, IpBanScopeKind, IpBanView } from "@/types";
+
+type Sub = "bans" | "leases";
+
+export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
+  const { status } = useStatus();
+  const [sub, setSub] = useState<Sub>(initialSub === "leases" ? "leases" : "bans");
+
+  const { data: bans, error: bansError, refresh: refreshBans } = usePoll<IpBanView[]>(
+    "/api/ip-acl/bans",
+    15000,
+  );
+  const { data: leases, error: leasesError, refresh: refreshLeases } = usePoll<AllowLeaseView[]>(
+    "/api/ip-acl/leases",
+    15000,
+  );
+
+  // 新建封禁
+  const [banOpen, setBanOpen] = useState(false);
+  const [cidr, setCidr] = useState("");
+  const [scopeKind, setScopeKind] = useState<IpBanScopeKind>("global");
+  const [scopeTarget, setScopeTarget] = useState("");
+  const [banHours, setBanHours] = useState("24");
+  const [permanentBan, setPermanentBan] = useState(false);
+  const [banReason, setBanReason] = useState("");
+  const [banForce, setBanForce] = useState(false);
+  const [banBusy, setBanBusy] = useState(false);
+
+  // 新建临时放行
+  const [leaseOpen, setLeaseOpen] = useState(false);
+  const [leaseKind, setLeaseKind] = useState<"route" | "forward">("route");
+  const [leaseRoute, setLeaseRoute] = useState("");
+  const [leaseForward, setLeaseForward] = useState("");
+  const [leaseIp, setLeaseIp] = useState("");
+  const [leaseMins, setLeaseMins] = useState("60");
+  const [leaseNote, setLeaseNote] = useState("");
+  const [leaseBusy, setLeaseBusy] = useState(false);
+
+  // 永久删除确认（不做 3 分钟自动回滚）
+  const [removing, setRemoving] = useState<{ kind: Sub; id: string; label: string } | null>(null);
+  const [removeBusy, setRemoveBusy] = useState(false);
+
+  const routes = (status?.routes ?? []).map((r) => r.spec.hostname);
+  const gateways = (status?.gateways ?? []).filter((g) => g.spec.kind === "caddy").map((g) => g.name);
+
+  const createBan = async () => {
+    if (!cidr.trim() || !banReason.trim()) {
+      toast.error("IP/CIDR 与封禁原因不能为空");
+      return;
+    }
+    setBanBusy(true);
+    try {
+      await api.post("/api/ip-acl/bans", {
+        cidr: cidr.trim(),
+        scope_kind: scopeKind,
+        scope_target: scopeKind === "global" ? "" : scopeTarget,
+        ttl_secs: permanentBan ? null : Math.max(60, (Number(banHours) || 24) * 3600),
+        reason: banReason.trim(),
+        force: banForce,
+      });
+      toast.success("已添加来源 IP 封禁");
+      setBanOpen(false);
+      setCidr("");
+      setBanReason("");
+      refreshBans();
+    } catch (e) {
+      toast.error("添加失败", { description: (e as Error).message });
+    } finally {
+      setBanBusy(false);
+    }
+  };
+
+  const createLease = async () => {
+    if (!leaseNote.trim()) {
+      toast.error("请填写放行说明");
+      return;
+    }
+    const targetRoute = leaseKind === "route" ? leaseRoute || routes[0] || "" : "";
+    const targetForward = leaseKind === "forward" ? leaseForward.trim() : "";
+    if (leaseKind === "route" && !targetRoute) {
+      toast.error("请选择域名路由");
+      return;
+    }
+    if (leaseKind === "forward" && !targetForward) {
+      toast.error("请填写四层转发目标，格式 网关:端口");
+      return;
+    }
+    setLeaseBusy(true);
+    try {
+      await api.post("/api/ip-acl/allow-me", {
+        route: leaseKind === "route" ? targetRoute : null,
+        forward: leaseKind === "forward" ? targetForward : null,
+        ip: leaseIp.trim() || null,
+        ttl_secs: Math.max(60, (Number(leaseMins) || 60) * 60),
+        note: leaseNote.trim(),
+      });
+      toast.success("已创建临时敲门放行");
+      setLeaseOpen(false);
+      setLeaseIp("");
+      setLeaseNote("");
+      refreshLeases();
+    } catch (e) {
+      toast.error("创建失败", { description: (e as Error).message });
+    } finally {
+      setLeaseBusy(false);
+    }
+  };
+
+  const confirmRemove = async () => {
+    if (!removing) return;
+    setRemoveBusy(true);
+    try {
+      if (removing.kind === "bans") {
+        await api.del(`/api/ip-acl/bans/${encodeURIComponent(removing.id)}`);
+        toast.success("已解除封禁");
+        refreshBans();
+      } else {
+        await api.del(`/api/ip-acl/leases/${encodeURIComponent(removing.id)}`);
+        toast.success("已撤销放行租约");
+        refreshLeases();
+      }
+      setRemoving(null);
+    } catch (e) {
+      toast.error("删除失败", { description: (e as Error).message });
+    } finally {
+      setRemoveBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Segmented
+          value={sub}
+          onChange={setSub}
+          options={[
+            ["bans", `IP 封禁（${bans?.length ?? 0}）`],
+            ["leases", `临时放行（${leases?.length ?? 0}）`],
+          ]}
+        />
+        <div className="flex gap-2">
+          {sub === "bans" ? (
+            <Button type="button" size="sm" onClick={() => setBanOpen(true)}>
+              <PlusIcon className="size-3.5" />
+              封禁来源 IP
+            </Button>
+          ) : (
+            <Button type="button" size="sm" onClick={() => setLeaseOpen(true)}>
+              <PlusIcon className="size-3.5" />
+              临时放行（Allow Me）
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {sub === "bans" && (
+        <>
+          <ErrorNote error={bansError} />
+          <DataTable
+            fill
+            rows={bans ?? []}
+            rowKey={(b) => b.id}
+            empty={<EmptyState title="暂无来源 IP 封禁规则" />}
+            cols={[
+              {
+                key: "cidr",
+                header: "IP / 网段",
+                cell: (b) => <span className="font-mono font-medium">{b.cidr}</span>,
+              },
+              {
+                key: "scope",
+                header: "范围",
+                cell: (b) => (
+                  <span className="font-mono text-meta">
+                    {b.scope_kind === "global"
+                      ? "全局"
+                      : `${b.scope_kind}:${b.scope_target ?? ""}`}
+                  </span>
+                ),
+              },
+              { key: "reason", header: "原因", cell: (b) => b.reason || "-" },
+              {
+                key: "status",
+                header: "状态",
+                bare: true,
+                cell: (b) => (
+                  <StatusBadge
+                    tone={b.expired ? "idle" : "error"}
+                    text={b.expired ? "已过期" : b.expires_at ? "限时封禁" : "永久封禁"}
+                  />
+                ),
+              },
+              {
+                key: "expires",
+                header: "到期时间",
+                cell: (b) => (
+                  <span className="text-meta text-muted-foreground tabular-nums">
+                    {b.expires_at ? new Date(b.expires_at).toLocaleString("zh-CN") : "永不"}
+                  </span>
+                ),
+              },
+              {
+                key: "op",
+                header: "",
+                right: true,
+                bare: true,
+                cell: (b) => (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={`解除封禁 ${b.cidr}`}
+                    onClick={() =>
+                      setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` })
+                    }
+                  >
+                    <Trash2Icon className="size-3.5 text-muted-foreground" />
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        </>
+      )}
+
+      {sub === "leases" && (
+        <>
+          <ErrorNote error={leasesError} />
+          <DataTable
+            fill
+            rows={leases ?? []}
+            rowKey={(l) => l.id}
+            empty={<EmptyState title="暂无临时敲门放行记录" />}
+            cols={[
+              {
+                key: "cidr",
+                header: "来源 IP / CIDR",
+                cell: (l) => <span className="font-mono font-medium">{l.cidr}</span>,
+              },
+              {
+                key: "target",
+                header: "目标",
+                cell: (l) => (
+                  <span className="font-mono text-meta">
+                    {l.target_kind}:{l.target_key}
+                  </span>
+                ),
+              },
+              { key: "note", header: "说明", cell: (l) => l.note || "-" },
+              {
+                key: "status",
+                header: "状态",
+                bare: true,
+                cell: (l) => (
+                  <StatusBadge tone={l.expired ? "idle" : "ok"} text={l.expired ? "已过期" : "放行中"} />
+                ),
+              },
+              {
+                key: "expires",
+                header: "到期时间",
+                cell: (l) => (
+                  <span className="text-meta text-muted-foreground tabular-nums">
+                    {new Date(l.expires_at).toLocaleString("zh-CN")}
+                  </span>
+                ),
+              },
+              {
+                key: "op",
+                header: "",
+                right: true,
+                bare: true,
+                cell: (l) => (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={`撤销放行 ${l.cidr}`}
+                    onClick={() =>
+                      setRemoving({ kind: "leases", id: l.id, label: `放行 ${l.cidr}` })
+                    }
+                  >
+                    <Trash2Icon className="size-3.5 text-muted-foreground" />
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        </>
+      )}
+
+      <Dialog open={banOpen} onOpenChange={setBanOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldBanIcon className="size-4" />
+              封禁来源 IP / 网段
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <Field label="IP 或 CIDR" htmlFor="ban-cidr">
+              <Input
+                id="ban-cidr"
+                value={cidr}
+                onChange={(e) => setCidr(e.target.value)}
+                placeholder="203.0.113.50 或 203.0.113.0/24"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="作用范围">
+              <Picker
+                value={scopeKind}
+                options={[
+                  { value: "global", label: "全部入口" },
+                  { value: "gateway", label: "指定网关" },
+                  { value: "route", label: "指定域名" },
+                ]}
+                onChange={(v) => {
+                  setScopeKind(v as IpBanScopeKind);
+                  setScopeTarget("");
+                }}
+              />
+            </Field>
+            {scopeKind === "gateway" && (
+              <Field label="目标网关">
+                <Picker
+                  value={scopeTarget}
+                  options={gateways.map((g) => ({ value: g, label: g }))}
+                  onChange={setScopeTarget}
+                />
+              </Field>
+            )}
+            {scopeKind === "route" && (
+              <Field label="目标域名">
+                <Picker
+                  value={scopeTarget}
+                  options={routes.map((h) => ({ value: h, label: h }))}
+                  onChange={setScopeTarget}
+                />
+              </Field>
+            )}
+            <label className="flex items-center gap-2 text-xs">
+              <Checkbox
+                checked={permanentBan}
+                onCheckedChange={(v) => setPermanentBan(v === true)}
+              />
+              永久封禁（不自动过期）
+            </label>
+            {!permanentBan && (
+              <Field label="封禁时长（小时）" htmlFor="ban-hours">
+                <Input
+                  id="ban-hours"
+                  type="number"
+                  value={banHours}
+                  onChange={(e) => setBanHours(e.target.value)}
+                />
+              </Field>
+            )}
+            <Field label="封禁原因" htmlFor="ban-reason">
+              <Input
+                id="ban-reason"
+                value={banReason}
+                onChange={(e) => setBanReason(e.target.value)}
+                placeholder="异常扫描"
+              />
+            </Field>
+            <label className="flex items-center gap-2 text-xs">
+              <Checkbox checked={banForce} onCheckedChange={(v) => setBanForce(v === true)} />
+              允许包含当前登录来源 IP（谨慎）
+            </label>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setBanOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" disabled={banBusy} onClick={createBan}>
+              {banBusy ? "提交中…" : "确认封禁"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={leaseOpen} onOpenChange={setLeaseOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldCheckIcon className="size-4" />
+              临时放行（Allow Me）
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <Field label="目标类型">
+              <Segmented
+                value={leaseKind}
+                onChange={setLeaseKind}
+                options={[
+                  ["route", "域名路由"],
+                  ["forward", "四层转发"],
+                ]}
+              />
+            </Field>
+            {leaseKind === "route" ? (
+              <Field label="目标域名">
+                <Picker
+                  value={leaseRoute || routes[0] || ""}
+                  options={routes.map((h) => ({ value: h, label: h }))}
+                  onChange={setLeaseRoute}
+                />
+              </Field>
+            ) : (
+              <Field label="四层目标（网关:端口）" htmlFor="lease-fwd">
+                <Input
+                  id="lease-fwd"
+                  value={leaseForward}
+                  onChange={(e) => setLeaseForward(e.target.value)}
+                  placeholder="gw-main:5432"
+                  className="font-mono"
+                />
+              </Field>
+            )}
+            <Field label="来源 IP/CIDR（留空则自动识别当前请求 IP）" htmlFor="lease-ip">
+              <Input
+                id="lease-ip"
+                value={leaseIp}
+                onChange={(e) => setLeaseIp(e.target.value)}
+                placeholder="自动识别"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="放行时长（分钟）" htmlFor="lease-mins">
+              <Input
+                id="lease-mins"
+                type="number"
+                value={leaseMins}
+                onChange={(e) => setLeaseMins(e.target.value)}
+              />
+            </Field>
+            <Field label="说明" htmlFor="lease-note">
+              <Input
+                id="lease-note"
+                value={leaseNote}
+                onChange={(e) => setLeaseNote(e.target.value)}
+                placeholder="临时维护放行"
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setLeaseOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" disabled={leaseBusy} onClick={createLease}>
+              {leaseBusy ? "提交中…" : "确认放行"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(removing)}
+        title={`永久移除${removing?.label ?? ""}？`}
+        confirmText="确认删除"
+        busy={removeBusy}
+        onCancel={() => setRemoving(null)}
+        onConfirm={confirmRemove}
+      >
+        删除后立即生效且无法自动撤销。
+      </ConfirmDialog>
+    </div>
+  );
+}

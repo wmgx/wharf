@@ -1,0 +1,573 @@
+import { LockIcon, LockOpenIcon } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
+import { ago, ErrorNote, SectionTitle } from "@/components/common";
+import { Field } from "@/components/fields";
+import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
+import { PageHeader } from "@/components/PageHeader";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import * as vault from "@/lib/vault";
+import type { CoreKeyView, SessionRow, TotpView } from "@/types.gen";
+
+type Mode = "begin" | "recovery" | "disable";
+type Pending = { secret: string; uri: string; qr_svg: string };
+
+function VaultPanel() {
+  const [unlocked, setUnlocked] = useState(vault.isUnlocked());
+  const [ask, setAsk] = useState(false);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const supported = vault.supported();
+
+  const unlockNow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await vault.unlock(password);
+      setUnlocked(vault.isUnlocked());
+      setPassword("");
+      setAsk(false);
+      toast.success("加密备注保险箱已解锁（5 分钟后自动锁定）");
+    } catch (err) {
+      toast.error("解锁失败", { description: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <SectionTitle>加密备注保险箱</SectionTitle>
+      <Panel className="flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
+        <div className="flex items-center gap-2">
+          {unlocked ? (
+            <LockOpenIcon className="size-4 text-success" />
+          ) : (
+            <LockIcon className="size-4 text-muted-foreground" />
+          )}
+          <span>
+            {!supported
+              ? "当前浏览器环境不支持 WebCrypto（仅 HTTPS/localhost 可用）"
+              : unlocked
+                ? "当前会话已解锁，可查看服务与全局备忘中的私密加密内容"
+                : "当前已锁定，查看私密备注需重新验证登录密码"}
+          </span>
+        </div>
+        {supported &&
+          (unlocked ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                vault.lock();
+                setUnlocked(false);
+                toast.info("保险箱已锁定");
+              }}
+            >
+              立即锁定
+            </Button>
+          ) : (
+            <Button variant="outline" size="sm" onClick={() => setAsk(true)}>
+              验证密码解锁
+            </Button>
+          ))}
+      </Panel>
+
+      <Dialog open={ask} onOpenChange={setAsk}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>解锁加密备注保险箱</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={unlockNow} className="space-y-3">
+            <Field label="登录密码" htmlFor="vault-pw">
+              <Input
+                id="vault-pw"
+                type="password"
+                autoFocus
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </Field>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setAsk(false)}>
+                取消
+              </Button>
+              <Button type="submit" disabled={busy || !password}>
+                {busy ? "验证中…" : "解锁"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function browser(agent?: string | null): string {
+  if (!agent) return "未知";
+  const name = /Edg\//.test(agent)
+    ? "Edge"
+    : /Firefox\//.test(agent)
+      ? "Firefox"
+      : /Chrome\//.test(agent)
+        ? "Chrome"
+        : /Safari\//.test(agent)
+          ? "Safari"
+          : "";
+  const os = /Android/.test(agent)
+    ? "Android"
+    : /iPhone|iPad/.test(agent)
+      ? "iOS"
+      : /Windows/.test(agent)
+        ? "Windows"
+        : /Macintosh/.test(agent)
+          ? "macOS"
+          : /Linux/.test(agent)
+            ? "Linux"
+            : "";
+  return name ? [name, os].filter(Boolean).join(" · ") : agent.slice(0, 40);
+}
+
+function TotpDialog({
+  mode,
+  enabled,
+  onClose,
+  onChanged,
+}: {
+  mode: Mode;
+  enabled: boolean;
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const needsCode = mode !== "begin" || enabled;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      if (mode === "begin" && !pending) {
+        setPending(await api.post<Pending>("/api/totp/begin", { password, code }));
+        setPassword("");
+        setCode("");
+      } else {
+        const path = {
+          begin: "/api/totp/enable",
+          recovery: "/api/totp/recovery",
+          disable: "/api/totp/disable",
+        }[mode];
+        const result = await api.post<{ recovery_codes: string[] }>(path, { password, code });
+        setPassword("");
+        setCode("");
+        setPending(null);
+        onChanged();
+        if (mode === "disable") onClose();
+        else setCodes(result.recovery_codes);
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([codes!.join("\n") + "\n"], { type: "text/plain" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "wharf-recovery-codes.txt";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !codes) onClose();
+      }}
+    >
+      <DialogContent
+        showCloseButton={!codes}
+        className="max-h-[90svh] overflow-y-auto"
+        onEscapeKeyDown={(e) => {
+          if (codes) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (codes) e.preventDefault();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>
+            {codes
+              ? "恢复码"
+              : mode === "begin"
+                ? enabled
+                  ? "更换认证器"
+                  : "开启两步验证"
+                : mode === "disable"
+                  ? "关闭两步验证"
+                  : "重新生成恢复码"}
+          </DialogTitle>
+        </DialogHeader>
+        <form className="grid min-w-0 gap-4" onSubmit={submit}>
+          {codes ? (
+            <>
+              <div className="grid grid-cols-2 gap-2 font-mono text-sm" data-recovery-codes>
+                {codes.map((c) => (
+                  <span key={c}>{c}</span>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" onClick={() => copy(codes.join("\n"))}>
+                  复制
+                </Button>
+                <Button type="button" variant="outline" onClick={download}>
+                  下载
+                </Button>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox checked={saved} onCheckedChange={(v) => setSaved(v === true)} />
+                我已经保存好了
+              </label>
+            </>
+          ) : pending ? (
+            <>
+              <div
+                className="mx-auto w-56 max-w-full bg-white p-3 [&_svg]:h-auto [&_svg]:w-full"
+                dangerouslySetInnerHTML={{ __html: pending.qr_svg }}
+              />
+              <div className="flex min-w-0 items-center gap-2">
+                <code className="min-w-0 break-all text-xs">{pending.secret}</code>
+                <Button type="button" variant="ghost" size="sm" onClick={() => copy(pending.secret)}>
+                  复制
+                </Button>
+              </div>
+              <Field label="验证码" htmlFor="totp-code">
+                <Input
+                  id="totp-code"
+                  autoFocus
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field label="登录密码" htmlFor="totp-password">
+                <Input
+                  id="totp-password"
+                  autoFocus
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </Field>
+              {needsCode && (
+                <Field
+                  label={
+                    mode === "begin"
+                      ? "当前验证码或恢复码"
+                      : mode === "disable"
+                        ? "验证码或恢复码"
+                        : "验证码"
+                  }
+                  htmlFor="totp-code"
+                >
+                  <Input
+                    id="totp-code"
+                    autoComplete="one-time-code"
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                  />
+                </Field>
+              )}
+            </>
+          )}
+          <ErrorNote error={error} />
+          <DialogFooter>
+            {codes ? (
+              <Button type="button" disabled={!saved} onClick={onClose}>
+                完成
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                disabled={busy || (pending ? !code.trim() : !password || (needsCode && !code.trim()))}
+              >
+                {busy ? "请稍候…" : pending ? "确认" : mode === "begin" ? "下一步" : "确认"}
+              </Button>
+            )}
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function AccountSecurityPage() {
+  const { data: totp, error: totpError, refresh: refTotp } = usePoll<TotpView>("/api/totp", 30000);
+  const { data: sessions, error: sesError, refresh: refSes } = usePoll<SessionRow[]>(
+    "/api/sessions",
+    30000,
+  );
+  const { data: coreKey, error: keyError, refresh: refKey } = usePoll<CoreKeyView>(
+    "/api/core/key",
+    30000,
+  );
+
+  const [mode, setMode] = useState<Mode | null>(null);
+  const [revokeOthersOpen, setRevokeOthersOpen] = useState(false);
+  const [sesBusy, setSesBusy] = useState(false);
+  const [sesFailure, setSesFailure] = useState<unknown>(null);
+
+  const [keyAction, setKeyAction] = useState<"rotate" | "commit" | "rollback" | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [keyFailure, setKeyFailure] = useState<unknown>(null);
+
+  const [revokeAllOpen, setRevokeAllOpen] = useState(false);
+  const [revokeAllBusy, setRevokeAllBusy] = useState(false);
+  const [revokeAllErr, setRevokeAllErr] = useState<unknown>(null);
+
+  const revokeSession = async (id?: string) => {
+    setSesBusy(true);
+    setSesFailure(null);
+    try {
+      if (id) await api.del(`/api/sessions/${id}`);
+      else await api.post("/api/sessions/revoke-others", {});
+      setRevokeOthersOpen(false);
+      refSes();
+    } catch (err) {
+      setSesFailure(err);
+    } finally {
+      setSesBusy(false);
+    }
+  };
+
+  const keyLabels = { rotate: "轮换控制面公钥", commit: "结束过渡期", rollback: "回退旧公钥" };
+  const keyPaths = {
+    rotate: "/api/core/key/rotate",
+    commit: "/api/core/key/commit",
+    rollback: "/api/core/key/rollback",
+  };
+  const submitKeyAction = async () => {
+    if (!keyAction) return;
+    setKeyBusy(true);
+    setKeyFailure(null);
+    try {
+      await api.post(keyPaths[keyAction], {});
+    } catch (e) {
+      setKeyFailure(e);
+    } finally {
+      setKeyAction(null);
+      setKeyBusy(false);
+      refKey();
+    }
+  };
+
+  const revokeAll = async () => {
+    setRevokeAllBusy(true);
+    setRevokeAllErr(null);
+    try {
+      await api.post("/api/credentials/revoke-all", { confirm: "revoke-all" });
+      window.location.replace("/login");
+    } catch (e) {
+      setRevokeAllErr(e);
+      setRevokeAllBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader title="账号与安全" />
+
+      <div id="two-factor" className="space-y-2">
+        <SectionTitle>两步验证（TOTP）</SectionTitle>
+        <ErrorNote error={totpError} />
+        {totp && (
+          <Panel className="flex flex-wrap items-center gap-3 p-4">
+            <span className="flex-1 text-sm">
+              {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
+            </span>
+            <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
+              {totp.enabled ? "更换认证器" : "开启两步验证"}
+            </Button>
+            {totp.enabled && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
+                  重新生成恢复码
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
+                  关闭
+                </Button>
+              </>
+            )}
+          </Panel>
+        )}
+      </div>
+
+      <VaultPanel />
+
+      <div className="space-y-2">
+        <SectionTitle
+          action={
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={sesBusy || !sessions?.some((s) => !s.current)}
+              onClick={() => setRevokeOthersOpen(true)}
+            >
+              退出其他全部
+            </Button>
+          }
+        >
+          登录设备与浏览器会话
+        </SectionTitle>
+        <ErrorNote error={sesError || sesFailure} />
+        {sessions && (
+          <Rows>
+            {sessions.map((s) => (
+              <Row key={s.id}>
+                <div className="min-w-0 flex-1 break-words">
+                  <div>
+                    {browser(s.agent)}
+                    {s.current && (
+                      <span className="ml-2 text-xs text-muted-foreground">当前设备</span>
+                    )}
+                  </div>
+                  <div className="text-xs text-muted-foreground break-all">
+                    {s.addr || "未知"} · 最近使用{" "}
+                    {s.last_seen_at == null ? "未知" : ago(new Date(s.last_seen_at).toISOString())}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    登录于 {new Date(s.created_at).toLocaleString()}
+                  </div>
+                </div>
+                {!s.current && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={sesBusy}
+                    onClick={() => revokeSession(s.id)}
+                  >
+                    退出
+                  </Button>
+                )}
+              </Row>
+            ))}
+          </Rows>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <SectionTitle>控制面公钥（CLI 登录与节点握手指纹）</SectionTitle>
+        <ErrorNote error={keyError || keyFailure} />
+        {coreKey && (
+          <Panel className="flex flex-wrap items-center gap-3 p-4">
+            <code className="flex-1 text-sm break-all" title={coreKey.public_key}>
+              {coreKey.fingerprint}
+            </code>
+            {coreKey.previous_expires_at ? (
+              <>
+                <span className="text-sm">
+                  过渡期至 {new Date(coreKey.previous_expires_at).toLocaleString("zh-CN")}
+                </span>
+                <Button variant="outline" size="sm" onClick={() => setKeyAction("commit")}>
+                  {keyLabels.commit}
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setKeyAction("rollback")}>
+                  {keyLabels.rollback}
+                </Button>
+              </>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setKeyAction("rotate")}>
+                {keyLabels.rotate}
+              </Button>
+            )}
+          </Panel>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <SectionTitle>紧急处置</SectionTitle>
+        <Panel className="space-y-2 border-destructive/30 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-sm text-muted-foreground">
+              所有网页会话、API 访问令牌和门禁凭证都将立即失效
+            </span>
+            <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
+              作废全部登录凭证
+            </Button>
+          </div>
+          <ErrorNote error={revokeAllErr} />
+        </Panel>
+      </div>
+
+      {mode && totp && (
+        <TotpDialog
+          mode={mode}
+          enabled={totp.enabled}
+          onClose={() => {
+            setMode(null);
+            refTotp();
+          }}
+          onChanged={refTotp}
+        />
+      )}
+
+      <ConfirmDialog
+        open={revokeOthersOpen}
+        title="退出其他全部设备？"
+        confirmText="退出"
+        busy={sesBusy}
+        onCancel={() => setRevokeOthersOpen(false)}
+        onConfirm={() => revokeSession()}
+      />
+
+      <ConfirmDialog
+        open={keyAction !== null}
+        title={keyAction ? `${keyLabels[keyAction]}？` : ""}
+        confirmText={keyAction ? keyLabels[keyAction] : ""}
+        busy={keyBusy}
+        onCancel={() => setKeyAction(null)}
+        onConfirm={submitKeyAction}
+      />
+
+      <ConfirmDialog
+        open={revokeAllOpen}
+        title="作废全部登录凭证？"
+        confirmText="作废全部"
+        typed="作废全部"
+        busy={revokeAllBusy}
+        onCancel={() => setRevokeAllOpen(false)}
+        onConfirm={revokeAll}
+      >
+        所有网页会话、API 令牌和门禁凭证都将失效。
+      </ConfirmDialog>
+    </div>
+  );
+}

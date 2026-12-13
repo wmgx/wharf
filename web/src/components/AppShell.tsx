@@ -58,7 +58,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useListScroll } from "@/lib/listState";
 import { cn } from "@/lib/utils";
-import { runTitle } from "@/pages/activity/runs";
+import { runTitle } from "@/pages/observe/runs";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type { ArmedApplyView, BriefView, Run, TaskView } from "@/types";
