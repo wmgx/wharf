@@ -1,0 +1,902 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
+import { useActions } from "@/components/actions";
+import { AppSelect } from "@/components/AppSelect";
+import { BuildEditor } from "@/components/build-editor";
+import { CodePackageField, type CodePackage } from "@/components/code-package";
+import { CodeEditor } from "@/components/code-editor";
+import { ComposeField, MirrorHint, composePorts, parseCompose } from "@/components/compose";
+import { EntryField, useEntry } from "@/components/entry";
+import {
+  DomainChips,
+  Field,
+  PortsEditor,
+  Segmented,
+  formatEnv,
+  nameFromImage,
+  parseEnv,
+  portsFor,
+  portsValid,
+  serverOptions,
+  toName,
+} from "@/components/fields";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
+import { cleanHow, howOf, howReady, type BuildHow } from "@/lib/build-how";
+import { useShell, type ServicePreset } from "@/store/shell-store";
+import { useStatus } from "@/status";
+import type {
+  AccountView,
+  Change,
+  ImportPreview,
+  PortSpec,
+  RecipeView,
+  ServiceDraft,
+  ServiceSpec,
+  Unmanaged,
+  VolumeSpec,
+} from "@/types";
+
+type Kind = "image" | "git" | "compose" | "docker-run" | "package" | "import";
+
+const SOURCES: [Kind, string][] = [
+  ["image", "镜像"],
+  ["git", "Git 仓库"],
+  ["compose", "Compose"],
+  ["docker-run", "docker run"],
+  ["package", "代码包"],
+  ["import", "已有容器"],
+];
+
+function nameFromRepo(repo: string): string {
+  const last = repo.trim().replace(/\/+$/, "").split("/").pop() ?? "";
+  return toName(last.replace(/\.git$/, ""));
+}
+
+const targetOfUnmanaged = (u: Unmanaged) => u.project ?? u.container ?? "";
+
+/** 全局「部署 / 复制 / 纳管」弹窗，提交预览时保留弹窗与草稿，仅在 Plan 执行完成后关闭 */
+export function ServiceNewDialogHost() {
+  const { newService, setNewService } = useShell();
+  if (!newService) return null;
+  return (
+    <ServiceNewDialog
+      key={JSON.stringify(newService)}
+      preset={newService}
+      onClose={() => setNewService(null)}
+    />
+  );
+}
+
+export function ServiceNewDialog({
+  preset,
+  onClose,
+}: {
+  preset: ServicePreset;
+  onClose: () => void;
+}) {
+  const { status } = useStatus();
+  const actions = useActions();
+  const { data: accounts } = usePoll<AccountView[]>("/api/accounts", 60000);
+  const { data: recipes } = usePoll<RecipeView[]>("/api/recipes", 120000);
+
+  const servers = status?.servers ?? [];
+  const copy = useMemo(
+    () => (preset.copy ? status?.services.find((s) => s.name === preset.copy) : undefined),
+    [preset.copy, status?.services],
+  );
+  const copySrc = copy?.spec.source;
+
+  const initialKind: Kind = preset.import
+    ? "import"
+    : copySrc && "compose" in copySrc
+      ? "compose"
+      : copySrc && "build" in copySrc
+        ? copySrc.build.git
+          ? "git"
+          : "package"
+        : "image";
+
+  const [kind, setKind] = useState<Kind>(initialKind);
+  const [recipeId, setRecipeId] = useState("custom");
+  const [image, setImage] = useState(
+    copySrc && "image" in copySrc ? copySrc.image : "",
+  );
+  const [repo, setRepo] = useState(
+    copySrc && "build" in copySrc && copySrc.build.git ? copySrc.build.git.repo : "",
+  );
+  const [gitRef, setGitRef] = useState(
+    copySrc && "build" in copySrc && copySrc.build.git ? copySrc.build.git.ref : "main",
+  );
+  const [path, setPath] = useState(
+    copySrc && "build" in copySrc ? (copySrc.build.path ?? "") : "",
+  );
+  const [how, setHow] = useState<BuildHow>(() =>
+    copySrc && "build" in copySrc ? howOf(copySrc.build) : {},
+  );
+  const [pkg, setPkg] = useState<CodePackage | null>(() =>
+    copySrc && "build" in copySrc && copySrc.build.upload
+      ? {
+          sha256: copySrc.build.upload,
+          files: 0,
+          size: 0,
+          label: `复制自 ${copy?.name ?? ""} (${copySrc.build.upload.slice(0, 10)})`,
+          stem: `${copy?.name ?? "app"}-copy`,
+        }
+      : null,
+  );
+  const [compose, setCompose] = useState(
+    copySrc && "compose" in copySrc ? (copySrc.compose.content ?? "") : "",
+  );
+  const [dockerRunCmd, setDockerRunCmd] = useState("");
+  const [parsingRun, setParsingRun] = useState(false);
+
+  const defaultServer =
+    preset.server ||
+    copy?.spec.server ||
+    serverOptions(servers)[0]?.value ||
+    "";
+  const [server, setServer] = useState(defaultServer);
+  const chosenServer = server || serverOptions(servers)[0]?.value || "";
+
+  const [name, setName] = useState(
+    preset.import || (copy ? `${copy.name}-copy` : ""),
+  );
+  const [nameTouched, setNameTouched] = useState(Boolean(preset.import || copy));
+  const [displayName, setDisplayName] = useState("");
+  const [group, setGroup] = useState(copy?.spec.group ?? "");
+  const [ports, setPorts] = useState<PortSpec[]>(() =>
+    copy ? [...(copy.spec.ports ?? [])] : [{ name: "http", container: 80 }],
+  );
+  const [portsTouched, setPortsTouched] = useState(Boolean(copy));
+  const [lan, setLan] = useState<boolean | undefined>(
+    copy?.spec.lan ?? undefined,
+  );
+  const [container, setContainer] = useState(copy?.spec.container ?? "");
+  const [envText, setEnvText] = useState("");
+  const [volumes, setVolumes] = useState<VolumeSpec[]>([]);
+  const [limits, setLimits] = useState<ServiceSpec["limits"]>(
+    copy?.spec.limits ?? null,
+  );
+  const [hostname, setHostname] = useState("");
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [unmanagedList, setUnmanagedList] = useState<Unmanaged[]>([]);
+  const [unmanagedTarget, setUnmanagedTarget] = useState(preset.import ?? "");
+
+  useEffect(() => {
+    if (kind !== "import" || !chosenServer) return;
+    let cancelled = false;
+    api
+      .get<Unmanaged[]>(`/api/servers/${encodeURIComponent(chosenServer)}/unmanaged`)
+      .then((list) => {
+        if (cancelled) return;
+        const active = list.filter((u) => !u.ignored);
+        setUnmanagedList(active);
+        if (
+          unmanagedTarget &&
+          !active.some((u) => targetOfUnmanaged(u) === unmanagedTarget)
+        ) {
+          const hit = active.find((u) => u.name === preset.import);
+          setUnmanagedTarget(hit ? targetOfUnmanaged(hit) : "");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setUnmanagedList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [kind, chosenServer, preset.import]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const composeInfo = useMemo(() => parseCompose(compose), [compose]);
+  const onCompose = (text: string) => {
+    setCompose(text);
+    if (!portsTouched) setPorts(composePorts(parseCompose(text)));
+  };
+
+  const svcName = nameTouched
+    ? name
+    : kind === "image"
+      ? nameFromImage(image)
+      : kind === "git"
+        ? nameFromRepo(repo)
+        : kind === "package"
+          ? toName(pkg?.stem ?? "")
+          : name;
+
+  const entry = useEntry(chosenServer);
+
+  const suggestions = useMemo(() => {
+    const suffixes = new Set<string>();
+    status?.routes.forEach((r) => {
+      const i = r.spec.hostname.indexOf(".");
+      if (i > 0) suffixes.add(r.spec.hostname.slice(i + 1));
+    });
+    accounts?.forEach((a) => a.zones.forEach((z) => suffixes.add(z)));
+    return svcName ? [...suffixes].map((s) => `${svcName}.${s}`) : [];
+  }, [status, accounts, svcName]);
+
+  const snapshotValue = JSON.stringify({
+    kind,
+    image,
+    repo,
+    gitRef,
+    path,
+    how,
+    pkgSha: pkg?.sha256,
+    compose,
+    dockerRunCmd,
+    server,
+    name,
+    displayName,
+    group,
+    ports,
+    lan,
+    envText,
+    hostname,
+    unmanagedTarget,
+  });
+  const initialRef = useRef(snapshotValue);
+  const dirty = snapshotValue !== initialRef.current;
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = true;
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
+
+  const requestClose = () => {
+    if (dirty) setDiscardOpen(true);
+    else onClose();
+  };
+
+  const handleRecipeChange = (val: string) => {
+    setRecipeId(val);
+    if (val === "builtin:nginx") {
+      setImage("nginx:alpine");
+      setPorts([{ name: "http", container: 80 }]);
+      setPortsTouched(true);
+      return;
+    }
+    if (val === "builtin:redis") {
+      setImage("redis:7-alpine");
+      setPorts([{ name: "redis", container: 6379 }]);
+      setPortsTouched(true);
+      return;
+    }
+    const found = recipes?.find((r) => r.name === val);
+    if (found?.spec) {
+      if ("image" in found.spec.source) setImage(found.spec.source.image);
+      if (found.spec.ports?.length) {
+        setPorts(found.spec.ports);
+        setPortsTouched(true);
+      }
+      if (found.spec.env) setEnvText(formatEnv(found.spec.env));
+      if (!nameTouched) setName(toName(found.name));
+    }
+  };
+
+  const parseDockerRun = async () => {
+    const cmd = dockerRunCmd.trim();
+    if (!cmd || parsingRun) return;
+    setParsingRun(true);
+    try {
+      const draft = await api.post<ServiceDraft>("/api/convert/docker-run", {
+        command: cmd,
+        name: nameTouched ? name : undefined,
+      });
+      setName(draft.name);
+      setNameTouched(true);
+      setPorts(draft.ports ?? []);
+      setPortsTouched(true);
+      if ("image" in draft.source) {
+        setKind("image");
+        setImage(draft.source.image);
+        setEnvText(formatEnv(draft.env));
+        setVolumes(draft.volumes ?? []);
+        setLimits(draft.limits ?? null);
+      } else if ("compose" in draft.source) {
+        setKind("compose");
+        setCompose(draft.source.compose.content ?? "");
+        setContainer("");
+        setEnvText(formatEnv(draft.env));
+        setVolumes([]);
+        setLimits(null);
+      }
+      if (draft.warnings?.length) {
+        toast.info(draft.warnings[0]);
+      } else {
+        toast.success("已识别 docker run 参数");
+      }
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setParsingRun(false);
+    }
+  };
+
+  const multiCompose = kind === "compose" && composeInfo.services.length > 1;
+  const selectedContainer =
+    multiCompose && composeInfo.services.includes(container)
+      ? container
+      : undefined;
+  const sourceValue =
+    kind === "image"
+      ? image.trim()
+      : kind === "git"
+        ? repo.trim()
+        : kind === "package"
+          ? (pkg?.sha256 ?? "")
+          : compose.trim();
+
+  const repoOk =
+    kind === "git"
+      ? /^https:\/\/[^\s@]+$/.test(repo.trim()) &&
+        !!gitRef.trim() &&
+        howReady(how)
+      : kind === "package"
+        ? howReady(how)
+        : true;
+  const portsOk = portsValid(ports, kind === "compose");
+  const pickedUnmanaged = unmanagedList.find(
+    (u) => targetOfUnmanaged(u) === unmanagedTarget,
+  );
+  const ready =
+    kind === "import"
+      ? Boolean(pickedUnmanaged && chosenServer && !submitting)
+      : (!multiCompose || !envText.trim() || !!selectedContainer) &&
+        Boolean(svcName && sourceValue && repoOk && chosenServer && portsOk) &&
+        (!hostname.trim() || entry.ready) &&
+        !submitting;
+
+  const submitPreview = async () => {
+    if (!ready) return;
+    if (kind === "import" && pickedUnmanaged) {
+      setSubmitting(true);
+      try {
+        const cleanName = toName(name || pickedUnmanaged.name);
+        const preview = await api.post<ImportPreview>("/api/import", {
+          server: chosenServer,
+          project: pickedUnmanaged.project,
+          container: pickedUnmanaged.container,
+          name: cleanName,
+        });
+        actions.plan({
+          title: `纳管 ${preview.name}`,
+          changes: [
+            {
+              op: "upsert_service",
+              name: preview.name,
+              spec: preview.spec,
+              adopt: preview.adopt,
+            },
+          ],
+          then: `/services/${encodeURIComponent(preview.name)}`,
+          onApplied: () => onClose(),
+        });
+      } catch (e) {
+        toast.error((e as Error).message);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (status?.services.some((s) => s.name === svcName)) {
+      toast.error(`服务 ${svcName} 已存在，请换一个名称`);
+      return;
+    }
+
+    const spec: ServiceSpec = {
+      server: chosenServer,
+      display_name: displayName.trim() || undefined,
+      group: group.trim() || undefined,
+      source:
+        kind === "image"
+          ? { image: sourceValue }
+          : kind === "git"
+            ? {
+                build: {
+                  git: {
+                    repo: sourceValue.replace(/\/+$/, ""),
+                    ref: gitRef.trim(),
+                  },
+                  path: path.trim() || undefined,
+                  ...cleanHow(how),
+                },
+              }
+            : kind === "package"
+              ? { build: { upload: sourceValue, ...cleanHow(how) } }
+              : { compose: { content: sourceValue } },
+      ports: ports.length ? portsFor(ports, kind === "compose") : undefined,
+      lan: kind === "compose" ? undefined : lan,
+      env: envText.trim() ? parseEnv(envText) : undefined,
+      container: selectedContainer,
+      volumes: kind === "image" && volumes.length ? volumes : undefined,
+      limits: kind === "image" ? limits : copy?.spec.limits,
+      container_limits: copy?.spec.container_limits,
+    };
+    const changes: Change[] = [
+      { op: "upsert_service", name: svcName, spec },
+    ];
+    if (hostname.trim()) {
+      const { gateway, changes: gatewayChanges } = entry.resolve();
+      changes.push(...gatewayChanges, {
+        op: "upsert_route",
+        spec: {
+          hostname: hostname.trim().toLowerCase(),
+          service: svcName,
+          gateway,
+        },
+      });
+    }
+    actions.plan({
+      title: copy ? `复制并部署 ${svcName}` : `部署 ${svcName}`,
+      changes,
+      then: `/services/${encodeURIComponent(svcName)}`,
+      onApplied: () => onClose(),
+    });
+  };
+
+  const recipeOptions = [
+    { value: "custom", label: "自定义镜像" },
+    { value: "builtin:nginx", label: "Nginx · 静态示例" },
+    { value: "builtin:redis", label: "Redis · 内存缓存" },
+    ...(recipes ?? []).map((r) => ({
+      value: r.name,
+      label: r.name,
+      hint: r.description ?? undefined,
+    })),
+  ];
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && requestClose()}>
+      <DialogContent
+        aria-describedby={undefined}
+        className="flex max-h-[min(86dvh,45rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
+        onInteractOutside={(event) => {
+          if (document.querySelector('[data-slot="sheet-content"]')) {
+            event.preventDefault();
+          }
+        }}
+        onEscapeKeyDown={(event) => {
+          if (document.querySelector('[data-slot="sheet-content"]')) {
+            event.preventDefault();
+          }
+        }}
+      >
+        <DialogHeader className="shrink-0 border-b px-5 py-3 pr-12 text-left">
+          <DialogTitle>
+            {kind === "import"
+              ? "纳管已有容器"
+              : copy
+                ? `复制服务 · ${copy.name}`
+                : "部署服务"}
+          </DialogTitle>
+        </DialogHeader>
+
+        <DialogBody className="space-y-4 overflow-y-auto px-5 py-4 text-body">
+          {copy && kind !== "import" && (
+            <p className="text-meta text-muted-foreground">
+              未复制域名、独立环境变量与数据目录；不会改动原服务{" "}
+              <span className="font-mono">{copy.name}</span>
+            </p>
+          )}
+
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold">部署来源</h2>
+              <div className="hidden md:block">
+                <Segmented<Kind>
+                  value={kind}
+                  options={SOURCES}
+                  onChange={(k) => {
+                    setKind(k);
+                    const untouched =
+                      ports.length === 1 &&
+                      ports[0].name === "http" &&
+                      !ports[0].udp &&
+                      !ports[0].host &&
+                      [80, 8080].includes(ports[0].container ?? 0);
+                    if (untouched && k !== "compose") {
+                      setPorts([{ name: "http", container: k === "image" ? 80 : 8080 }]);
+                    }
+                    if (untouched && k === "compose") setPorts([]);
+                  }}
+                />
+              </div>
+              <AppSelect
+                ariaLabel="部署来源"
+                className="w-full md:hidden"
+                value={kind}
+                options={SOURCES.map(([value, label]) => ({ value, label }))}
+                onValueChange={(v) => setKind(v as Kind)}
+              />
+            </div>
+
+            {kind === "image" && (
+              <div className="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
+                {!copy && (
+                  <Field label="快速配方">
+                    <AppSelect
+                      ariaLabel="快速配方"
+                      value={recipeId}
+                      options={recipeOptions}
+                      onValueChange={handleRecipeChange}
+                    />
+                  </Field>
+                )}
+                <Field label="镜像地址" htmlFor="new-svc-image">
+                  <Input
+                    id="new-svc-image"
+                    className="font-mono"
+                    placeholder="例如 nginx:alpine 或 ghcr.io/owner/app:1.0"
+                    value={image}
+                    onChange={(e) => {
+                      setRecipeId("custom");
+                      setImage(e.target.value);
+                    }}
+                  />
+                </Field>
+              </div>
+            )}
+
+            {kind === "git" && (
+              <>
+                <Field label="Git 仓库" htmlFor="new-svc-repo">
+                  <Input
+                    id="new-svc-repo"
+                    className="font-mono"
+                    placeholder="https://github.com/owner/app"
+                    value={repo}
+                    onChange={(e) => setRepo(e.target.value)}
+                  />
+                </Field>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="分支 / 标签" htmlFor="new-svc-ref">
+                    <Input
+                      id="new-svc-ref"
+                      className="font-mono"
+                      value={gitRef}
+                      onChange={(e) => setGitRef(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="构建子目录" htmlFor="new-svc-path">
+                    <Input
+                      id="new-svc-path"
+                      className="font-mono"
+                      placeholder="仓库根目录"
+                      value={path}
+                      onChange={(e) => setPath(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <BuildEditor value={how} onChange={setHow} />
+              </>
+            )}
+
+            {kind === "package" && (
+              <>
+                <Field label="代码包">
+                  <CodePackageField value={pkg} onChange={setPkg} />
+                </Field>
+                <BuildEditor value={how} onChange={setHow} />
+              </>
+            )}
+
+            {kind === "compose" && (
+              <Field label="compose.yaml" htmlFor="new-svc-compose">
+                <ComposeField
+                  id="new-svc-compose"
+                  placeholder={
+                    "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - 127.0.0.1:8080:80"
+                  }
+                  value={compose}
+                  onChange={onCompose}
+                  info={composeInfo}
+                />
+              </Field>
+            )}
+
+            {kind === "docker-run" && (
+              <div className="space-y-2">
+                <Field label="粘贴 docker run 命令" htmlFor="new-svc-dockerrun">
+                  <Textarea
+                    id="new-svc-dockerrun"
+                    className="min-h-24 font-mono text-xs"
+                    placeholder="docker run -d --name app -p 8080:80 nginx:alpine"
+                    value={dockerRunCmd}
+                    onChange={(e) => setDockerRunCmd(e.target.value)}
+                  />
+                </Field>
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!dockerRunCmd.trim() || parsingRun}
+                    onClick={parseDockerRun}
+                  >
+                    {parsingRun ? "解析中…" : "解析命令"}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {kind === "import" && (
+              <Field label="服务器上的未纳管容器">
+                <AppSelect
+                  ariaLabel="已有容器"
+                  placeholder={
+                    unmanagedList.length
+                      ? "选择要纳管的容器或项目"
+                      : "当前机器没有未纳管的容器"
+                  }
+                  value={unmanagedTarget}
+                  options={unmanagedList.map((u) => ({
+                    value: targetOfUnmanaged(u),
+                    label: targetOfUnmanaged(u),
+                    hint: u.containers.map((c) => c.image).join(", "),
+                  }))}
+                  onValueChange={(val) => {
+                    setUnmanagedTarget(val);
+                    const hit = unmanagedList.find(
+                      (u) => targetOfUnmanaged(u) === val,
+                    );
+                    if (hit && !nameTouched) setName(hit.name);
+                  }}
+                />
+              </Field>
+            )}
+          </section>
+
+          <Separator />
+
+          <section className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="目标服务器" htmlFor="new-svc-server">
+                <AppSelect
+                  ariaLabel="目标服务器"
+                  searchable
+                  value={chosenServer}
+                  onValueChange={setServer}
+                  options={servers.map((s) => ({
+                    value: s.name,
+                    label: s.name,
+                    disabled: !s.online,
+                    hint: s.online ? "在线" : "离线",
+                  }))}
+                />
+              </Field>
+              <Field label="服务标识" htmlFor="new-svc-name">
+                <Input
+                  id="new-svc-name"
+                  className="font-mono"
+                  value={svcName}
+                  placeholder={
+                    kind === "git"
+                      ? "自动取仓库名"
+                      : kind === "package"
+                        ? "自动取文件名"
+                        : "自动取镜像名"
+                  }
+                  onChange={(e) => {
+                    setNameTouched(true);
+                    setName(toName(e.target.value));
+                  }}
+                />
+              </Field>
+            </div>
+
+            {kind !== "import" && kind !== "docker-run" && (
+              <>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="展示名称（可选）" htmlFor="new-svc-display">
+                    <Input
+                      id="new-svc-display"
+                      value={displayName}
+                      placeholder={svcName || "可选"}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="服务组（可选）" htmlFor="new-svc-group">
+                    <Input
+                      id="new-svc-group"
+                      value={group}
+                      placeholder="例如 core / media"
+                      onChange={(e) => setGroup(e.target.value)}
+                    />
+                  </Field>
+                </div>
+
+                {(kind === "image" || kind === "compose") && (
+                  <MirrorHint
+                    server={servers.find((s) => s.name === chosenServer)}
+                    images={kind === "image" ? [image] : composeInfo.images}
+                  />
+                )}
+
+                <Field
+                  label={
+                    <>
+                      端口（可留空不开放端口）
+                      {kind === "compose" &&
+                        !portsTouched &&
+                        composeInfo.ports.length > 0 && (
+                          <span className="ml-1.5 font-normal text-muted-foreground">
+                            已从 compose 识别
+                          </span>
+                        )}
+                    </>
+                  }
+                >
+                  <PortsEditor
+                    ports={ports}
+                    compose={kind === "compose"}
+                    onChange={(p) => {
+                      setPortsTouched(true);
+                      setPorts(p);
+                    }}
+                  />
+                </Field>
+
+                {kind !== "compose" && (
+                  <Field label="局域网绑定" htmlFor="new-svc-lan">
+                    <select
+                      id="new-svc-lan"
+                      className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                      value={lan === undefined ? "" : String(lan)}
+                      onChange={(e) =>
+                        setLan(
+                          e.target.value ? e.target.value === "true" : undefined,
+                        )
+                      }
+                    >
+                      <option value="">继承服务器</option>
+                      <option value="true">启用</option>
+                      <option value="false">关闭</option>
+                    </select>
+                  </Field>
+                )}
+
+                {multiCompose && (
+                  <Field label="目标容器" htmlFor="new-svc-container">
+                    <select
+                      id="new-svc-container"
+                      className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                      value={selectedContainer ?? ""}
+                      onChange={(e) => setContainer(e.target.value)}
+                    >
+                      <option value="">请选择</option>
+                      {composeInfo.services.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+
+                {kind === "image" && volumes.length > 0 && (
+                  <Field label="数据卷">
+                    <div className="grid gap-1 text-meta">
+                      {volumes.map((v) => (
+                        <div key={v.name} className="flex items-center gap-2">
+                          <span className="font-mono">
+                            /srv/{svcName || "<服务>"}/{v.name} → {v.target}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            className="ml-auto"
+                            onClick={() =>
+                              setVolumes(
+                                volumes.filter((x) => x.name !== v.name),
+                              )
+                            }
+                          >
+                            移除
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </Field>
+                )}
+
+                <Field label="环境变量" htmlFor="new-svc-env">
+                  <CodeEditor
+                    id="new-svc-env"
+                    lang="env"
+                    secrets
+                    className="min-h-20"
+                    placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
+                    value={envText}
+                    onChange={setEnvText}
+                  />
+                </Field>
+
+                <Field label="域名（可选）" htmlFor="new-svc-hostname">
+                  <Input
+                    id="new-svc-hostname"
+                    className="font-mono"
+                    placeholder="例如 app.example.com，留空仅内网访问"
+                    value={hostname}
+                    onChange={(e) => setHostname(e.target.value)}
+                  />
+                  {!hostname && suggestions.length > 0 && (
+                    <DomainChips
+                      suggestions={suggestions}
+                      onPick={setHostname}
+                    />
+                  )}
+                </Field>
+                {hostname.trim() && <EntryField entry={entry} />}
+              </>
+            )}
+          </section>
+        </DialogBody>
+
+        <DialogFooter className="shrink-0 flex-row justify-end border-t px-5 py-2.5">
+          <Button type="button" variant="ghost" onClick={requestClose}>
+            取消
+          </Button>
+          {kind === "docker-run" ? (
+            <Button
+              type="button"
+              disabled={!dockerRunCmd.trim() || parsingRun}
+              onClick={parseDockerRun}
+            >
+              {parsingRun ? "解析中…" : "解析命令"}
+            </Button>
+          ) : (
+            <Button type="button" disabled={!ready} onClick={submitPreview}>
+              {submitting
+                ? "准备中…"
+                : kind === "import"
+                  ? "预览纳管"
+                  : "预览部署"}
+            </Button>
+          )}
+        </DialogFooter>
+
+        <Dialog open={discardOpen} onOpenChange={setDiscardOpen}>
+          <DialogContent aria-describedby={undefined}>
+            <DialogHeader>
+              <DialogTitle>放弃未保存的改动？</DialogTitle>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setDiscardOpen(false)}
+              >
+                继续编辑
+              </Button>
+              <Button type="button" variant="destructive" onClick={onClose}>
+                放弃改动
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </DialogContent>
+    </Dialog>
+  );
+}

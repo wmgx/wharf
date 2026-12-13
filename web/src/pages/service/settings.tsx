@@ -1,260 +1,998 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
-import { usePoll } from "@/api";
+import { DownloadIcon, RefreshCwIcon } from "lucide-react";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
+import {
+  AnchorSettingsLayout,
+  FORM_SECTION,
+  type AnchorSection,
+} from "@/components/AnchorSettingsLayout";
 import { BuildEditor } from "@/components/build-editor";
-import { cleanHow, howOf, howReady, type BuildHow } from "@/lib/build-how";
+import { CodeBlock } from "@/components/CodeHighlight";
 import { CodeEditor } from "@/components/code-editor";
-import { CodeBlock, SectionTitle } from "@/components/common";
 import { ComposeField, MirrorHint, composePorts, parseCompose } from "@/components/compose";
 import { Field, PortsEditor, formatEnv, parseEnv, portsFor } from "@/components/fields";
-import { Panel, Row, Rows, SaveBar, useDraft } from "@/components/kit";
+import { Panel, Row, Rows } from "@/components/kit";
 import { bytes } from "@/components/metrics";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { editableServiceSpec } from "@/lib/draft";
+import { cleanHow, howOf, type BuildHow } from "@/lib/build-how";
 import { useStatus } from "@/status";
-import type { Limits, PortSpec, ServiceSpec, ServiceView, UsageRow } from "@/types";
+import type {
+  Limits,
+  PortSpec,
+  ServiceComposeExport,
+  ServiceRenderView,
+  ServiceSpec,
+  ServiceView,
+  UsageRow,
+} from "@/types";
 import { ConfigFiles, filePathOk } from "./config-files";
+import { Repack } from "./repack";
 import { importText } from "./status-text";
 
-export function Settings({ svc, active }: { svc: ServiceView; active: boolean }) {
-  const editable = useMemo(() => editableServiceSpec(svc.spec), [svc.spec]);
-  const { draft, set, reset, dirty, mergeInto } = useDraft(editable);
-  const [key, setKey] = useState(0);
-  const location = useLocation();
-  const actions = useActions();
-  useEffect(() => {
-    if (active && location.hash) {
-      document.getElementById(location.hash.slice(1))?.scrollIntoView();
-      if (location.hash === "#backup") document.getElementById("service-backup")?.focus();
-    }
-  }, [active, location.hash]);
-  const changed = ([['来源', 'source'], ['端口', 'ports'], ['局域网绑定', 'lan'], ['目标容器', 'container'], ['环境变量', 'env'], ['配置文件', 'files'], ['资源上限', 'limits'], ['组件资源上限', 'container_limits'], ['自动更新', 'auto_update']] as [string, keyof ServiceSpec][]).filter(([, field]) => dirty([field])).map(([label]) => label);
-  return <SettingsFields key={key} svc={svc} active={active} draft={draft} set={set} dirty={dirty} changed={changed} onReset={() => { reset(); setKey((n) => n + 1); }} onSubmit={() => {
-    const spec = mergeInto(svc.spec);
-    if ("build" in spec.source && "build" in svc.spec.source) {
-      spec.source = { build: { ...spec.source.build, upload: svc.spec.source.build.upload } };
-    }
-    actions.plan({ title: `修改 ${svc.name}`, changes: [{ op: "upsert_service", name: svc.name, spec }] });
-  }} />;
+export function ServiceSettingsTab({
+  svc,
+  active,
+  draft,
+  setDraft,
+  dirty,
+  resetKey,
+}: {
+  svc: ServiceView;
+  active: boolean;
+  draft: ServiceSpec;
+  setDraft: (p: Partial<ServiceSpec>) => void;
+  dirty: (keys: (keyof ServiceSpec)[]) => boolean;
+  resetKey: number;
+}) {
+  return (
+    <SettingsFields
+      key={resetKey}
+      svc={svc}
+      active={active}
+      draft={draft}
+      set={setDraft}
+      dirty={dirty}
+    />
+  );
 }
 
-function SettingsFields({ svc, active, draft, set, dirty, changed, onReset, onSubmit }: { svc: ServiceView; active: boolean; draft: ServiceSpec; set: (p: Partial<ServiceSpec>) => void; dirty: (keys: (keyof ServiceSpec)[]) => boolean; changed: string[]; onReset: () => void; onSubmit: () => void }) {
+function SettingsFields({
+  svc,
+  active,
+  draft,
+  set,
+  dirty,
+}: {
+  svc: ServiceView;
+  active: boolean;
+  draft: ServiceSpec;
+  set: (p: Partial<ServiceSpec>) => void;
+  dirty: (keys: (keyof ServiceSpec)[]) => boolean;
+}) {
   const actions = useActions();
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const initialSection =
+    params.get("section") ||
+    (location.hash ? location.hash.slice(1) : undefined);
+
   const source = draft.source;
   const isImage = "image" in source;
   const isCompose = "compose" in source;
   const build = "build" in source ? source.build : null;
-  const [env, setEnv] = useState(formatEnv(draft.env));
-  const [ports, setPorts] = useState<PortSpec[]>(() => isCompose && !draft.ports?.length ? composePorts(parseCompose(source.compose.content ?? "")) : (draft.ports ?? []));
-  const [how, setHow] = useState<BuildHow>(howOf(build));
-  const envDirty = dirty(["env"]);
-  const portsDirty = dirty(["ports"]);
-  const sourceDirty = dirty(["source"]);
-  const compose = isCompose ? source.compose.content ?? "" : "";
+  const compose = isCompose ? (source.compose.content ?? "") : "";
   const composeInfo = useMemo(() => parseCompose(compose), [compose]);
+
+  const [env, setEnv] = useState(formatEnv(draft.env));
+  const [ports, setPorts] = useState<PortSpec[]>(() =>
+    isCompose && !draft.ports?.length
+      ? composePorts(parseCompose(compose))
+      : (draft.ports ?? []),
+  );
+  const [how, setHow] = useState<BuildHow>(howOf(build));
+  const [repackOpen, setRepackOpen] = useState(false);
+
   const saved = svc.spec;
   const savedEnv = formatEnv(saved.env);
   const savedPorts = JSON.stringify(saved.ports ?? []);
-  const savedHow = JSON.stringify(howOf("build" in saved.source ? saved.source.build : null));
-  useEffect(() => { if (!envDirty) setEnv(savedEnv); }, [savedEnv]);
+  const savedHow = JSON.stringify(
+    howOf("build" in saved.source ? saved.source.build : null),
+  );
+
   useEffect(() => {
-    if (!portsDirty) {
+    if (!dirty(["env"])) setEnv(savedEnv);
+  }, [dirty, savedEnv]);
+
+  useEffect(() => {
+    if (!dirty(["ports"])) {
       const declared: PortSpec[] = JSON.parse(savedPorts);
-      setPorts(isCompose && !declared.length ? composePorts(composeInfo) : declared);
+      setPorts(
+        isCompose && !declared.length ? composePorts(composeInfo) : declared,
+      );
     }
-  }, [portsDirty, savedPorts, isCompose, composeInfo]);
-  useEffect(() => { if (!sourceDirty) setHow(JSON.parse(savedHow)); }, [savedHow]);
+  }, [dirty, savedPorts, isCompose, composeInfo]);
+
+  useEffect(() => {
+    if (!dirty(["source"])) setHow(JSON.parse(savedHow));
+  }, [dirty, savedHow]);
+
   const [selectedComponent, setSelectedComponent] = useState("");
-  const initialComponent = draft.container && composeInfo.services.includes(draft.container) ? draft.container : (composeInfo.services[0] ?? "");
-  const component = composeInfo.services.includes(selectedComponent) ? selectedComponent : initialComponent;
-  const legacyTarget = draft.container ?? (composeInfo.services.length === 1 ? component : "");
-  const declared = isCompose ? (draft.container_limits?.[component] ?? (component === legacyTarget ? draft.limits : undefined)) : draft.limits;
-  const base = {
+  const initialComponent =
+    draft.container && composeInfo.services.includes(draft.container)
+      ? draft.container
+      : (composeInfo.services[0] ?? "");
+  const component = composeInfo.services.includes(selectedComponent)
+    ? selectedComponent
+    : initialComponent;
+  const legacyTarget =
+    draft.container ?? (composeInfo.services.length === 1 ? component : "");
+  const declared = isCompose
+    ? (draft.container_limits?.[component] ??
+      (component === legacyTarget ? draft.limits : undefined))
+    : draft.limits;
+
+  const baseLimits = {
     memory: declared?.memory_mb?.toString() ?? "",
     cpu: declared?.cpu_milli ? String(declared.cpu_milli / 1000) : "",
     pids: declared?.pids?.toString() ?? "",
   };
-  const [limitText, setLimitText] = useState<{ target: string; memory: string; cpu: string; pids: string } | null>(null);
-  const target = isCompose ? component : "";
-  const inputs = limitText?.target === target ? limitText : base;
-  const { data } = usePoll<{ series: Record<string, [number, number][]> }>(isCompose ? null : `/api/metrics?subject=${encodeURIComponent(svc.name)}&range=7d`, 60000);
-  const { data: componentUsage } = usePoll<UsageRow[]>(isCompose && active ? `/api/metrics/top?service=${encodeURIComponent(svc.name)}&containers=true` : null, 60000);
-  const usage = componentUsage?.[0]?.components?.find((entry) => entry.name === component);
-  const points = data?.series["svc.mem"] ?? [];
-  const peak = points.reduce((max, [, value]) => Math.max(max, value), 0);
-  const parsed = (value: string) => value.trim() ? Number(value) : undefined;
-  const memoryNum = parsed(inputs.memory);
-  const cpuNum = parsed(inputs.cpu);
-  const pidsNum = parsed(inputs.pids);
-  const limitsValid = (memoryNum === undefined || (Number.isInteger(memoryNum) && memoryNum >= 32 && memoryNum <= 4294967295))
-    && (cpuNum === undefined || (Number.isFinite(cpuNum) && cpuNum >= 0.01 && cpuNum * 1000 <= 4294967295))
-    && (pidsNum === undefined || (Number.isInteger(pidsNum) && pidsNum >= 1 && pidsNum <= 4294967295));
-  const needsContainer = isCompose && composeInfo.services.length > 1 && !draft.container && (Object.keys(draft.env ?? {}).length > 0 || !!draft.limits || !!draft.files?.length || Boolean(svc.spec.heartbeat));
-  const files = draft.files ?? [];
-  const filesValid = files.every((f) => filePathOk(f.path)) && new Set(files.map((f) => f.path)).size === files.length;
-  const disabled = needsContainer ? "compose 里有多个容器，先选环境变量、配置文件和资源上限加在哪个容器上" : !filesValid ? "配置文件的路径不正确或重复" : !limitsValid ? "资源上限不正确" : build && !howReady(how) ? "来源的 Dockerfile 不能为空" : undefined;
-  const updateLimits = (field: "memory" | "cpu" | "pids", value: string) => {
-    const next = { ...inputs, target, [field]: value };
+  const [limitText, setLimitText] = useState<{
+    target: string;
+    memory: string;
+    cpu: string;
+    pids: string;
+  } | null>(null);
+  const targetComp = isCompose ? component : "";
+  const inputs = limitText?.target === targetComp ? limitText : baseLimits;
+
+  const { data: metrics7d } = usePoll<{
+    series: Record<string, [number, number][]>;
+  }>(
+    isCompose
+      ? null
+      : `/api/metrics?subject=${encodeURIComponent(svc.name)}&range=7d`,
+    60000,
+  );
+  const { data: componentUsage } = usePoll<UsageRow[]>(
+    isCompose && active
+      ? `/api/metrics/top?service=${encodeURIComponent(svc.name)}&containers=true`
+      : null,
+    60000,
+  );
+  const usage = componentUsage?.[0]?.components?.find(
+    (entry) => entry.name === component,
+  );
+  const peakMemBytes = (metrics7d?.series["svc.mem"] ?? []).reduce(
+    (m, [, v]) => Math.max(m, v),
+    0,
+  );
+  const peakCpuPct = (metrics7d?.series["svc.cpu"] ?? []).reduce(
+    (m, [, v]) => Math.max(m, v),
+    0,
+  );
+
+  const [renderView, setRenderView] = useState<ServiceRenderView | null>(null);
+  const [renderLoading, setRenderLoading] = useState(false);
+
+  const loadRender = async () => {
+    setRenderLoading(true);
+    try {
+      const res = await api.get<ServiceRenderView>(
+        `/api/services/${encodeURIComponent(svc.name)}/render`,
+      );
+      setRenderView(res);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setRenderLoading(false);
+    }
+  };
+
+  const exportCompose = async () => {
+    try {
+      const res = await api.get<ServiceComposeExport>(
+        `/api/services/${encodeURIComponent(svc.name)}/export-compose`,
+      );
+      const blob = new Blob([res.compose], { type: "text/yaml" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${svc.name}-compose.yaml`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  };
+
+  const parsedNum = (v: string) => (v.trim() ? Number(v) : undefined);
+  const updateLimits = (
+    field: "memory" | "cpu" | "pids",
+    value: string,
+  ) => {
+    const next = { ...inputs, target: targetComp, [field]: value };
     setLimitText(next);
-    const memory_mb = parsed(next.memory);
-    const cpu = parsed(next.cpu);
-    const pids = parsed(next.pids);
-    const limits: Limits | undefined = memory_mb === undefined && cpu === undefined && pids === undefined
-      ? undefined : { memory_mb, cpu_milli: cpu === undefined ? undefined : Math.round(cpu * 1000), pids };
+    const memory_mb = parsedNum(next.memory);
+    const cpu = parsedNum(next.cpu);
+    const pids = parsedNum(next.pids);
+    const limits: Limits | undefined =
+      memory_mb === undefined && cpu === undefined && pids === undefined
+        ? undefined
+        : {
+            memory_mb,
+            cpu_milli: cpu === undefined ? undefined : Math.round(cpu * 1000),
+            pids,
+          };
     if (!isCompose) {
       set({ limits });
     } else if (component) {
       const container_limits = { ...draft.container_limits };
       if (limits) container_limits[component] = limits;
       else delete container_limits[component];
-      set({ container_limits: Object.keys(container_limits).length ? container_limits : undefined,
-        ...(component === legacyTarget ? { limits: undefined } : {}) });
+      set({
+        container_limits: Object.keys(container_limits).length
+          ? container_limits
+          : undefined,
+        ...(component === legacyTarget ? { limits: undefined } : {}),
+      });
     }
   };
-  return <div className="max-w-5xl">
-    <SectionTitle>来源</SectionTitle>
-    <Panel className="grid gap-3 p-4">
-      {isImage ? <Field label="镜像" htmlFor="service-image">
-        <Input id="service-image" value={source.image} onChange={(e) => set({ source: { image: e.target.value } })} />
-      </Field> : isCompose ? <Field label="compose.yaml" htmlFor="service-compose">
-        <ComposeField id="service-compose" value={compose} onChange={(value) => set({ source: { compose: { ...source.compose, content: value } } })} info={composeInfo} />
-      </Field> : build?.git ? <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-3">
-        <Field label="仓库" htmlFor="service-repo">
-          <Input id="service-repo" value={build.git.repo} onChange={(e) => set({ source: { build: { ...build, git: { ...build.git!, repo: e.target.value } } } })} />
-        </Field>
-        <Field label="分支 / 标签" htmlFor="service-ref">
-          <Input id="service-ref" value={build.git.ref} onChange={(e) => set({ source: { build: { ...build, git: { ...build.git!, ref: e.target.value } } } })} />
-        </Field>
-      </div> : build && <div className="flex items-center gap-2 text-sm">代码包 {"build" in svc.spec.source && svc.spec.source.build.upload?.slice(0, 12)}<Button variant="outline" size="sm" onClick={() => { const next = new URLSearchParams(params); next.set("repack", "1"); setParams(next); }}>更新代码包</Button>
-      </div>}
-      {(isImage || isCompose) && <MirrorHint server={status?.servers.find((s) => s.name === svc.spec.server)} images={isImage ? [source.image] : composeInfo.images} />}
-      {isCompose && composeInfo.images.filter((i) => !i.includes("@") && !i.includes("$")).length > 1 && <div className="grid gap-1">
-        <span className="text-xs text-muted-foreground">单独检查某个镜像的新版本，其他镜像保持现在的版本、容器不重建</span>
-        {composeInfo.images.filter((i) => !i.includes("@") && !i.includes("$")).map((image) => <div key={image} className="flex items-center justify-between gap-2">
-          <span className="min-w-0 break-all font-mono text-xs">{image}</span>
-          <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `检查 ${svc.name} 的 ${image} 的更新`, changes: [{ op: "refresh_images", name: svc.name, image }] })}>检查更新</Button>
-        </div>)}
-      </div>}
-      {build && <BuildEditor value={how} onChange={(value) => { setHow(value); set({ source: { build: { git: build.git, path: build.path, ...cleanHow(value) } } }); }} />}
-      {svc.import && <div className="text-xs text-muted-foreground">
-        {importText(svc.import)}
-      </div>}
-    </Panel>
-    <SectionTitle>端口</SectionTitle>
-    <Panel className="p-4">
-      {!isCompose && <Field label="局域网绑定" htmlFor="service-lan">
-        <select id="service-lan" className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64" value={draft.lan == null ? "" : String(draft.lan)} onChange={(e) => set({ lan: e.target.value ? e.target.value === "true" : undefined })}>
-          <option value="">继承服务器</option>
-          <option value="true">启用</option>
-          <option value="false">关闭</option>
-        </select>
-      </Field>}
-      <PortsEditor ports={ports} compose={isCompose} onChange={(value) => { setPorts(value); set({ ports: portsFor(value, isCompose) }); }} />
-    </Panel>
-    {isCompose && composeInfo.services.length > 1 && <>
-      <SectionTitle>设置作用的容器</SectionTitle>
-      <Panel className="grid gap-2 p-4">
-        <select id="service-container" className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64" value={draft.container ?? ""} onChange={(e) => set({ container: e.target.value || undefined })}>
-          <option value="">选择容器</option>
-          {composeInfo.services.map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        <span className="text-xs text-muted-foreground">下面的环境变量和配置文件加在这个容器上，compose 文件本身不改。</span>
-      </Panel>
-    </>}
-    {<>
-      <SectionTitle>环境变量</SectionTitle>
-      <Panel className="p-4">
-        <Field label={isCompose ? "环境变量（部署时加到 compose 里，和 compose 里已有的不能重名）" : "环境变量"} htmlFor="service-env">
-          <CodeEditor id="service-env" lang="env" secrets className="min-h-32" placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"} value={env} onChange={(value) => { setEnv(value); set({ env: parseEnv(value) }); }} />
-        </Field>
-      </Panel>
-    </>}
-    <div id="files">
-      <SectionTitle>配置文件</SectionTitle>
-    </div>
-    <ConfigFiles files={files} onChange={(next) => set({ files: next.length ? next : undefined })} />
-    <div id="monitor" className="mt-8">
-      <SectionTitle>健康检查</SectionTitle>
-    </div>
-    <Button variant="outline" onClick={() => setParams({ tab: "metrics" })}>到监控页设置健康检查</Button>
-    <SectionTitle>资源上限</SectionTitle>
-    <Panel className="grid gap-3 p-4 sm:grid-cols-2">
-      {isCompose && <Field label="容器" htmlFor="limits-component">
-        <select id="limits-component" className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-          value={component} disabled={!limitsValid} onChange={(e) => { setSelectedComponent(e.target.value); setLimitText(null); }}>
-          {composeInfo.services.map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-      </Field>}
-      <Field label="内存（MB）" htmlFor="service-memory">
-        <Input id="service-memory" type="number" min={32} step={1} value={inputs.memory} disabled={isCompose && !component} onChange={(e) => updateLimits("memory", e.target.value)} />
-        {isCompose ? <span className="text-xs text-muted-foreground">生效 {usage?.memory_limit == null ? "—" : bytes(usage.memory_limit)} · 近 7 天最高 {usage?.memory_peak == null ? "—" : bytes(usage.memory_peak)}</span>
-          : points.length > 0 && <span className="text-xs text-muted-foreground">近 7 天最高 {bytes(peak)}</span>}
-      </Field>
-      <Field label="CPU（核）" htmlFor="service-cpu">
-        <Input id="service-cpu" type="number" min={0.01} step={0.01} value={inputs.cpu} disabled={isCompose && !component} onChange={(e) => updateLimits("cpu", e.target.value)} />
-        {isCompose && <span className="text-xs text-muted-foreground">生效 {usage?.cpu_limit_milli == null ? "—" : usage.cpu_limit_milli / 1000} · 近 7 天最高 {usage?.cpu_peak == null ? "—" : `${usage.cpu_peak.toFixed(1)}%`}</span>}
-      </Field>
-      <Field label="PID" htmlFor="service-pids">
-        <Input id="service-pids" type="number" min={1} step={1} value={inputs.pids} disabled={isCompose && !component} onChange={(e) => updateLimits("pids", e.target.value)} />
-        {isCompose && <span className="text-xs text-muted-foreground">生效 {usage?.pids_limit ?? "—"}</span>}
-      </Field>
-    </Panel>
-    {((isImage && !source.image.includes("@")) || !!build?.git || (isCompose && composeInfo.images.some((i) => !i.includes("@") && !i.includes("$")) && composeInfo.volumes.length === 0)) && !draft.volumes?.length && <>
-      <SectionTitle>自动更新</SectionTitle>
-      <Panel className="grid gap-3 p-4">
-        <label className="flex items-center gap-2 text-sm">
-          <Checkbox checked={!!draft.auto_update} onCheckedChange={(checked) => set({ auto_update: checked ? true : undefined })} />有新版本时自动更新
-        </label>
-        <span className="text-xs text-muted-foreground">每天凌晨 3 点到 6 点检查一次。新版本起不来时线上不受影响，会发通知。</span>
-      </Panel>
-    </>}
-    <div id="backup" className="mt-8">
-      <SectionTitle>备份</SectionTitle>
-    </div>
-    <Button variant="outline" onClick={() => setParams({ tab: "data" })}>到数据页设置备份</Button>
-    <SectionTitle>危险操作</SectionTitle>
-    <Panel className="border-destructive/30">
-      <Rows>
-        <Row>
-          <div className="flex-1">
-            <div>
-              {svc.spec.stopped ? "启动服务" : "停止服务"}
+
+  const fillSuggestedLimits = () => {
+    const memPeakMb = Math.ceil(
+      ((isCompose ? usage?.memory_peak : peakMemBytes) ?? 0) / 1024 / 1024,
+    );
+    const suggestedMem = Math.max(128, Math.ceil((memPeakMb * 1.3) / 64) * 64);
+    const cpuPeak = (isCompose ? usage?.cpu_peak : peakCpuPct) ?? 0;
+    const suggestedCpu = Math.max(
+      0.25,
+      Number(((cpuPeak / 100) * 1.5).toFixed(2)),
+    );
+    const next = {
+      target: targetComp,
+      memory: String(suggestedMem),
+      cpu: String(suggestedCpu),
+      pids: inputs.pids,
+    };
+    setLimitText(next);
+    const pids = parsedNum(next.pids);
+    const limits: Limits = {
+      memory_mb: suggestedMem,
+      cpu_milli: Math.round(suggestedCpu * 1000),
+      pids,
+    };
+    if (!isCompose) {
+      set({ limits });
+    } else if (component) {
+      const container_limits = {
+        ...draft.container_limits,
+        [component]: limits,
+      };
+      set({
+        container_limits,
+        ...(component === legacyTarget ? { limits: undefined } : {}),
+      });
+    }
+  };
+
+  const files = draft.files ?? [];
+
+  const sections: AnchorSection[] = [
+    {
+      id: "svc-sec-basic",
+      label: "基础信息",
+      dirty: dirty(["display_name", "group", "hidden"]),
+    },
+    { id: "svc-sec-source", label: "部署来源", dirty: dirty(["source"]) },
+    {
+      id: "svc-sec-net",
+      label: "端口与网络",
+      dirty: dirty(["ports", "lan", "use_egress"]),
+    },
+    {
+      id: "svc-sec-env",
+      label: "环境变量",
+      dirty: dirty(["container", "env", "self_refs"]),
+    },
+    { id: "svc-sec-files", label: "配置文件", dirty: dirty(["files"]) },
+    {
+      id: "svc-sec-limits",
+      label: "资源上限与启动",
+      dirty: dirty([
+        "limits",
+        "container_limits",
+        "init_cmd",
+        "start_timeout_secs",
+        "stop_grace_secs",
+        "crash_guard",
+      ]),
+    },
+    {
+      id: "svc-sec-auto",
+      label: "更新与重启计划",
+      dirty: dirty([
+        "auto_update",
+        "auto_update_allow_stateful",
+        "auto_update_backup",
+        "restart_schedule",
+      ]),
+    },
+    { id: "svc-sec-render", label: "渲染预览" },
+    { id: "svc-sec-danger", label: "危险操作" },
+  ];
+
+  const restartCron = draft.restart_schedule?.cron ?? "";
+  const canAutoUpdate =
+    ((isImage && !source.image.includes("@")) ||
+      Boolean(build?.git) ||
+      (isCompose &&
+        composeInfo.images.some(
+          (i) => !i.includes("@") && !i.includes("$"),
+        ))) &&
+    true;
+
+  return (
+    <AnchorSettingsLayout
+      sections={sections}
+      initialActive={initialSection}
+    >
+      {repackOpen && (
+        <Repack svc={svc} onClose={() => setRepackOpen(false)} />
+      )}
+
+      <section id="svc-sec-basic" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">基础信息</h2>
+        <Panel className="grid gap-3 p-4 sm:grid-cols-2">
+          <Field label="展示名称" htmlFor="svc-display-name">
+            <Input
+              id="svc-display-name"
+              placeholder={svc.name}
+              value={draft.display_name ?? ""}
+              onChange={(e) =>
+                set({ display_name: e.target.value || undefined })
+              }
+            />
+          </Field>
+          <Field label="服务组" htmlFor="svc-group">
+            <Input
+              id="svc-group"
+              placeholder="例如 apps"
+              value={draft.group ?? ""}
+              onChange={(e) => set({ group: e.target.value || undefined })}
+            />
+          </Field>
+          <label className="sm:col-span-2 flex items-center gap-2 text-body cursor-pointer">
+            <Checkbox
+              checked={Boolean(draft.hidden)}
+              onCheckedChange={(v) => set({ hidden: v ? true : undefined })}
+            />
+            在首页默认隐藏
+          </label>
+        </Panel>
+      </section>
+
+      <section id="svc-sec-source" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">部署来源</h2>
+        <Panel className="grid gap-3 p-4">
+          {isImage ? (
+            <Field label="镜像" htmlFor="service-image">
+              <Input
+                id="service-image"
+                className="font-mono"
+                value={source.image}
+                onChange={(e) => set({ source: { image: e.target.value } })}
+              />
+            </Field>
+          ) : isCompose ? (
+            <Field label="compose.yaml" htmlFor="service-compose">
+              <ComposeField
+                id="service-compose"
+                value={compose}
+                onChange={(value) =>
+                  set({
+                    source: { compose: { ...source.compose, content: value } },
+                  })
+                }
+                info={composeInfo}
+              />
+            </Field>
+          ) : build?.git ? (
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]">
+              <Field label="Git 仓库" htmlFor="service-repo">
+                <Input
+                  id="service-repo"
+                  className="font-mono"
+                  value={build.git.repo}
+                  onChange={(e) =>
+                    set({
+                      source: {
+                        build: {
+                          ...build,
+                          git: { ...build.git!, repo: e.target.value },
+                        },
+                      },
+                    })
+                  }
+                />
+              </Field>
+              <Field label="分支 / 标签" htmlFor="service-ref">
+                <Input
+                  id="service-ref"
+                  className="font-mono"
+                  value={build.git.ref}
+                  onChange={(e) =>
+                    set({
+                      source: {
+                        build: {
+                          ...build,
+                          git: { ...build.git!, ref: e.target.value },
+                        },
+                      },
+                    })
+                  }
+                />
+              </Field>
             </div>
-            <div className="text-xs text-muted-foreground">
-              {svc.spec.stopped ? "按现在的配置启动。" : "容器保留，不再运行。"}
+          ) : (
+            build && (
+              <div className="flex flex-wrap items-center gap-2 text-body">
+                <span>
+                  代码包{" "}
+                  <code className="font-mono text-xs">
+                    {"build" in svc.spec.source &&
+                      svc.spec.source.build.upload?.slice(0, 12)}
+                  </code>
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setRepackOpen(true)}
+                >
+                  更新代码包
+                </Button>
+              </div>
+            )
+          )}
+
+          {(isImage || isCompose) && (
+            <MirrorHint
+              server={status?.servers.find((s) => s.name === svc.spec.server)}
+              images={isImage ? [source.image] : composeInfo.images}
+            />
+          )}
+
+          {isCompose &&
+            composeInfo.images.filter(
+              (i) => !i.includes("@") && !i.includes("$"),
+            ).length > 1 && (
+              <div className="grid gap-1.5 border-t pt-2">
+                <span className="text-meta text-muted-foreground">
+                  单独检查某一个镜像的新版本，保持其他镜像不动
+                </span>
+                {composeInfo.images
+                  .filter((i) => !i.includes("@") && !i.includes("$"))
+                  .map((image) => (
+                    <div
+                      key={image}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <span className="min-w-0 break-all font-mono text-xs">
+                        {image}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() =>
+                          actions.plan({
+                            title: `检查 ${svc.name} 的 ${image} 更新`,
+                            changes: [
+                              {
+                                op: "refresh_images",
+                                name: svc.name,
+                                image,
+                              },
+                            ],
+                          })
+                        }
+                      >
+                        检查更新
+                      </Button>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+          {build && (
+            <BuildEditor
+              value={how}
+              onChange={(value) => {
+                setHow(value);
+                set({
+                  source: {
+                    build: {
+                      git: build.git,
+                      path: build.path,
+                      ...cleanHow(value),
+                    },
+                  },
+                });
+              }}
+            />
+          )}
+
+          {svc.import && (
+            <div className="text-meta text-muted-foreground">
+              {importText(svc.import)}
             </div>
+          )}
+        </Panel>
+      </section>
+
+      <section id="svc-sec-net" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">端口与网络</h2>
+        <Panel className="grid gap-3 p-4">
+          {!isCompose && (
+            <Field label="局域网绑定" htmlFor="service-lan">
+              <select
+                id="service-lan"
+                className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                value={draft.lan == null ? "" : String(draft.lan)}
+                onChange={(e) =>
+                  set({
+                    lan: e.target.value ? e.target.value === "true" : undefined,
+                  })
+                }
+              >
+                <option value="">继承服务器</option>
+                <option value="true">启用</option>
+                <option value="false">关闭</option>
+              </select>
+            </Field>
+          )}
+          <PortsEditor
+            ports={ports}
+            compose={isCompose}
+            onChange={(value) => {
+              setPorts(value);
+              set({ ports: portsFor(value, isCompose) });
+            }}
+          />
+          <label className="flex items-center gap-2 text-body cursor-pointer">
+            <Checkbox
+              checked={Boolean(draft.use_egress)}
+              onCheckedChange={(v) =>
+                set({ use_egress: v ? true : undefined })
+              }
+            />
+            经服务所在机器配置的默认外网出口代理访问外网
+          </label>
+        </Panel>
+      </section>
+
+      <section id="svc-sec-env" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">环境变量</h2>
+        <Panel className="grid gap-3 p-4">
+          {isCompose && composeInfo.services.length > 1 && (
+            <Field label="作用的容器" htmlFor="service-container">
+              <select
+                id="service-container"
+                className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                value={draft.container ?? ""}
+                onChange={(e) =>
+                  set({ container: e.target.value || undefined })
+                }
+              >
+                <option value="">选择容器</option>
+                {composeInfo.services.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
+          <Field
+            label={
+              isCompose
+                ? "环境变量（部署时注入到目标容器，勿与 compose 已有键重复）"
+                : "环境变量"
+            }
+            htmlFor="service-env"
+          >
+            <CodeEditor
+              id="service-env"
+              lang="env"
+              secrets
+              className="min-h-32"
+              placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
+              value={env}
+              onChange={(value) => {
+                setEnv(value);
+                set({ env: parseEnv(value) });
+              }}
+            />
+          </Field>
+          <label className="flex items-center gap-2 text-body cursor-pointer">
+            <Checkbox
+              checked={Boolean(draft.self_refs)}
+              onCheckedChange={(v) =>
+                set({ self_refs: v ? true : undefined })
+              }
+            />
+            允许配置中引用自身端口地址
+          </label>
+        </Panel>
+      </section>
+
+      <section id="svc-sec-files" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">配置文件</h2>
+        <ConfigFiles
+          files={files}
+          onChange={(next) =>
+            set({ files: next.length ? next : undefined })
+          }
+        />
+        {!files.every((f) => filePathOk(f.path)) && (
+          <p className="mt-1 text-meta text-destructive">
+            配置文件路径必须为容器内绝对路径且不能重复
+          </p>
+        )}
+      </section>
+
+      <section id="svc-sec-limits" className={FORM_SECTION}>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-title font-semibold">资源上限与启动行为</h2>
+          {((isCompose && usage?.memory_peak) || peakMemBytes > 0) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={fillSuggestedLimits}
+            >
+              按近 7 天峰值填充推荐上限
+            </Button>
+          )}
+        </div>
+        <Panel className="grid gap-3 p-4 sm:grid-cols-2">
+          {isCompose && (
+            <div className="sm:col-span-2">
+              <Field label="目标容器" htmlFor="limits-component">
+                <select
+                  id="limits-component"
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                  value={component}
+                  onChange={(e) => {
+                    setSelectedComponent(e.target.value);
+                    setLimitText(null);
+                  }}
+                >
+                  {composeInfo.services.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+          )}
+          <Field label="内存（MB）" htmlFor="service-memory">
+            <Input
+              id="service-memory"
+              type="number"
+              min={32}
+              step={1}
+              value={inputs.memory}
+              disabled={isCompose && !component}
+              onChange={(e) => updateLimits("memory", e.target.value)}
+            />
+            {isCompose ? (
+              <span className="text-meta text-muted-foreground">
+                近 7 天最高{" "}
+                {usage?.memory_peak == null ? "—" : bytes(usage.memory_peak)}
+              </span>
+            ) : (
+              peakMemBytes > 0 && (
+                <span className="text-meta text-muted-foreground">
+                  近 7 天最高 {bytes(peakMemBytes)}
+                </span>
+              )
+            )}
+          </Field>
+          <Field label="CPU（核）" htmlFor="service-cpu">
+            <Input
+              id="service-cpu"
+              type="number"
+              min={0.01}
+              step={0.01}
+              value={inputs.cpu}
+              disabled={isCompose && !component}
+              onChange={(e) => updateLimits("cpu", e.target.value)}
+            />
+          </Field>
+          <Field label="PID 上限" htmlFor="service-pids">
+            <Input
+              id="service-pids"
+              type="number"
+              min={1}
+              step={1}
+              value={inputs.pids}
+              disabled={isCompose && !component}
+              onChange={(e) => updateLimits("pids", e.target.value)}
+            />
+          </Field>
+          <Field label="启动等待超时（秒）" htmlFor="service-start-timeout">
+            <Input
+              id="service-start-timeout"
+              type="number"
+              min={5}
+              placeholder="默认 120"
+              value={draft.start_timeout_secs?.toString() ?? ""}
+              onChange={(e) =>
+                set({
+                  start_timeout_secs: e.target.value
+                    ? Number(e.target.value)
+                    : undefined,
+                })
+              }
+            />
+          </Field>
+          <Field label="优雅停机等待（秒）" htmlFor="service-stop-grace">
+            <Input
+              id="service-stop-grace"
+              type="number"
+              min={1}
+              max={600}
+              placeholder="默认使用 Docker 默认值"
+              value={draft.stop_grace_secs?.toString() ?? ""}
+              onChange={(e) =>
+                set({
+                  stop_grace_secs: e.target.value
+                    ? Number(e.target.value)
+                    : undefined,
+                })
+              }
+            />
+          </Field>
+          <div className="sm:col-span-2">
+            <Field label="部署前初始化命令（init_cmd）" htmlFor="service-init-cmd">
+              <Input
+                id="service-init-cmd"
+                className="font-mono"
+                placeholder="例如 alembic upgrade head"
+                value={draft.init_cmd ?? ""}
+                onChange={(e) =>
+                  set({ init_cmd: e.target.value || undefined })
+                }
+              />
+            </Field>
           </div>
-          <Button variant="outline" onClick={() => actions.setStopped(svc, !svc.spec.stopped)}>
-            {svc.spec.stopped ? "启动" : "停止"}
-          </Button>
-        </Row>
-        <Row>
-          <div className="flex-1">
-            <div>迁移到其他服务器</div>
-            <div className="text-xs text-muted-foreground">域名不变；有数据时会短暂停服。</div>
+          <label className="sm:col-span-2 flex items-center gap-2 text-body cursor-pointer">
+            <Checkbox
+              checked={Boolean(draft.crash_guard)}
+              onCheckedChange={(v) =>
+                set({ crash_guard: v ? true : undefined })
+              }
+            />
+            启用崩溃保护（容器连续崩溃重启时自动停机保护现场）
+          </label>
+        </Panel>
+      </section>
+
+      <section id="svc-sec-auto" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">自动更新与定时重启</h2>
+        <Panel className="grid gap-3 p-4">
+          {canAutoUpdate && (
+            <>
+              <label className="flex items-center gap-2 text-body cursor-pointer">
+                <Checkbox
+                  checked={Boolean(draft.auto_update)}
+                  onCheckedChange={(checked) =>
+                    set({ auto_update: checked ? true : undefined })
+                  }
+                />
+                有新版本时每日凌晨自动更新
+              </label>
+              {draft.auto_update && (
+                <div className="ml-6 grid gap-2">
+                  <label className="flex items-center gap-2 text-meta cursor-pointer">
+                    <Checkbox
+                      checked={Boolean(draft.auto_update_allow_stateful)}
+                      onCheckedChange={(v) =>
+                        set({
+                          auto_update_allow_stateful: v ? true : undefined,
+                        })
+                      }
+                    />
+                    允许带数据卷的服务自动更新（不自动回滚）
+                  </label>
+                  <label className="flex items-center gap-2 text-meta cursor-pointer">
+                    <Checkbox
+                      checked={Boolean(draft.auto_update_backup)}
+                      onCheckedChange={(v) =>
+                        set({ auto_update_backup: v ? true : undefined })
+                      }
+                    />
+                    更新前先自动备份，备份失败则中止更新
+                  </label>
+                </div>
+              )}
+            </>
+          )}
+          <div className="border-t pt-3 grid gap-2 sm:grid-cols-2">
+            <Field label="定时重启 Cron（留空不定时重启）" htmlFor="svc-restart-cron">
+              <Input
+                id="svc-restart-cron"
+                className="font-mono"
+                placeholder="例如 0 4 * * *"
+                value={restartCron}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  set({
+                    restart_schedule: val.trim()
+                      ? {
+                          cron: val,
+                          skip_if_stopped:
+                            draft.restart_schedule?.skip_if_stopped ?? true,
+                        }
+                      : undefined,
+                  });
+                }}
+              />
+            </Field>
+            {restartCron.trim() && (
+              <div className="flex items-end pb-1.5">
+                <label className="flex items-center gap-2 text-meta cursor-pointer">
+                  <Checkbox
+                    checked={draft.restart_schedule?.skip_if_stopped ?? true}
+                    onCheckedChange={(v) =>
+                      set({
+                        restart_schedule: {
+                          cron: restartCron,
+                          skip_if_stopped: v === true,
+                        },
+                      })
+                    }
+                  />
+                  服务已停止时跳过本次重启
+                </label>
+              </div>
+            )}
           </div>
-          <Button variant="outline" onClick={() => actions.move(svc)}>迁移</Button>
-        </Row>
-        <Row>
-          <div className="flex-1">
-            <div>删除服务</div>
-            <div className="text-xs text-muted-foreground">连同它的域名一起移除，数据默认保留。</div>
+          <div className="flex flex-wrap gap-3 border-t pt-3 text-meta">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setParams({ tab: "metrics" })}
+            >
+              到监控页配置健康检查
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setParams({ tab: "data", sub: "backup" })}
+            >
+              到数据页配置自动备份
+            </Button>
           </div>
-          <Button variant="destructive" onClick={() => actions.remove(svc.name)}>删除</Button>
-        </Row>
-      </Rows>
-    </Panel>
-    <details className="mt-8 text-sm">
-      <summary className="cursor-pointer text-muted-foreground">原始配置（JSON）</summary>
-      <CodeBlock className="mt-2">
-        {JSON.stringify(svc.spec, null, 2)}
-      </CodeBlock>
-    </details>
-    <SaveBar changed={changed} disabled={disabled} onReset={onReset} onSubmit={onSubmit} />
-  </div>;
+        </Panel>
+      </section>
+
+      <section id="svc-sec-render" className={FORM_SECTION}>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-title font-semibold">渲染预览与导出</h2>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={renderLoading}
+              onClick={() => void loadRender()}
+            >
+              <RefreshCwIcon className="size-3.5" />
+              {renderView ? "刷新渲染" : "查看后端实际渲染"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void exportCompose()}
+            >
+              <DownloadIcon className="size-3.5" />
+              导出 Compose
+            </Button>
+          </div>
+        </div>
+        {renderView ? (
+          <CodeBlock
+            title={`后端实际渲染 (${renderView.server}) · 密钥已脱敏`}
+            lang="yaml"
+            code={renderView.compose}
+            maxHeightClass="max-h-72"
+          />
+        ) : (
+          <Panel className="p-4 text-meta text-muted-foreground">
+            点击上方按钮从控制面获取当前已保存配置的实际 Compose 渲染结果（仅包含已保存规格）。
+          </Panel>
+        )}
+      </section>
+
+      <section id="svc-sec-danger" className={FORM_SECTION}>
+        <h2 className="text-title font-semibold mb-2">危险操作</h2>
+        <Panel className="border-destructive/30">
+          <Rows>
+            <Row>
+              <div className="flex-1">
+                <div>{svc.spec.stopped ? "启动服务" : "停止服务"}</div>
+                <div className="text-meta text-muted-foreground">
+                  {svc.spec.stopped
+                    ? "按当前已保存配置重新拉起容器。"
+                    : "保留容器但停止运行，域名将暂时不可访问。"}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() =>
+                  actions.setStopped(svc, !svc.spec.stopped)
+                }
+              >
+                {svc.spec.stopped ? "启动" : "停止"}
+              </Button>
+            </Row>
+            <Row>
+              <div className="flex-1">
+                <div>迁移到其他服务器</div>
+                <div className="text-meta text-muted-foreground">
+                  同步数据并在新服务器启动，域名入口自动切流。
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => actions.move(svc)}
+              >
+                迁移
+              </Button>
+            </Row>
+            <Row>
+              <div className="flex-1">
+                <div>删除服务</div>
+                <div className="text-meta text-muted-foreground">
+                  停止容器并移除绑定域名（数据目录默认保留；不可逆操作不提供自动回滚）。
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={() => actions.remove(svc.name)}
+              >
+                删除
+              </Button>
+            </Row>
+          </Rows>
+        </Panel>
+        <details className="mt-4 text-meta">
+          <summary className="cursor-pointer text-muted-foreground">
+            查看原始配置 JSON
+          </summary>
+          <div className="mt-2">
+            <CodeBlock
+              lang="json"
+              code={JSON.stringify(svc.spec, null, 2)}
+              maxHeightClass="max-h-72"
+            />
+          </div>
+        </details>
+      </section>
+    </AnchorSettingsLayout>
+  );
 }

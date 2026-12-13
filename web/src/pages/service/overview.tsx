@@ -1,159 +1,579 @@
-import { toast } from "sonner";
-import { ShareDialog } from "@/components/share-dialog";
-import { ContainerRisk } from "@/components/container-risk";
-import { ArrowRightIcon, ArrowUpRightIcon, LockIcon } from "lucide-react";
-import { useEffect, useState } from "react";
-import { ObjectIssues } from "@/components/issues";
+import { useState } from "react";
 import { Link } from "react-router-dom";
+import { RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
+import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { CopyButton, Dot, ErrorNote, OpenLink, SectionTitle, ago } from "@/components/common";
-import { diagnosisOf, routeTone, serviceTruth } from "@/components/health";
-import { Facts, Panel, Row, Rows } from "@/components/kit";
-import { Probe } from "@/components/probe";
+import { useActions } from "@/components/actions";
+import { AppSelect } from "@/components/AppSelect";
+import { Empty, ServerTag, ago } from "@/components/common";
+import { DataTable } from "@/components/DataTable";
+import { Panel, Row, Rows } from "@/components/kit";
+import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import { useStatus } from "@/status";
-import type { ExposureView } from "@/types.gen";
-import type { RouteView, ServiceView, Timeline } from "@/types";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { ServiceUsage } from "@/components/usage";
 import { ResourceNote } from "./note";
-import { dataSummary } from "./status-text";
+import { statusLayers } from "./status-text";
+import { useStatus } from "@/status";
+import type {
+  PublicServiceBindingView,
+  RouteView,
+  ServiceView,
+  Timeline,
+} from "@/types";
 
-const kinds: Record<string, string> = { deploy: "部署", backup: "备份", task: "任务", heal: "自动重启", alert: "告警", op: "操作" };
+export function ServiceOverviewTab({
+  svc,
+  routes,
+  shares,
+  onTab,
+  onJumpSettings,
+}: {
+  svc: ServiceView;
+  routes: RouteView[];
+  shares: RouteView[];
+  onTab: (tab: string) => void;
+  onJumpSettings: (secId: string) => void;
+}) {
+  const { status } = useStatus();
+  const actions = useActions();
+  const [probing, setProbing] = useState(false);
+  const [container, setContainer] = useState("");
+  const [bindPubOpen, setBindPubOpen] = useState(false);
+  const [bindProvider, setBindProvider] = useState("");
 
-export function Overview({ svc, routes, onTab, onBackup, onOpen }: { svc: ServiceView; routes: RouteView[]; onTab: (t: string) => void; onBackup: () => void; onOpen: (hostname: string) => void }) {
-  const { status, refresh: refreshStatus } = useStatus();
-  const [sharing, setSharing] = useState(false);
-  const exposure = usePoll<ExposureView>(`/api/servers/${encodeURIComponent(svc.spec.server)}/exposure`, 30000);
-  const machine = status?.servers.find((s) => s.name === svc.spec.server);
-  const noPublic = !!machine && !machine.public_ip;
-  const ports = exposure.data?.ports.filter((p) => p.owner === "service" && p.name === svc.name) ?? [];
-  const [timeline, setTimeline] = useState<Timeline | null>(null);
-  useEffect(() => { api.get<Timeline>(`/api/services/${encodeURIComponent(svc.name)}/timeline?limit=3`).then(setTimeline).catch(() => setTimeline(null)); }, [svc.name]);
-  const { tone, text, detail } = serviceTruth(svc, status);
-  const routeProblem = routes.find((r) => routeTone(diagnosisOf(status, r.spec.hostname)).tone === "bad");
-  const shortDetail = routeProblem ? routeTone(diagnosisOf(status, routeProblem.spec.hostname)).text : svc.status?.summary;
-  const via = status?.servers.find((s) => s.name === svc.spec.server)?.settings.via as string | undefined;
-  const hints: { text: string; action: string; go: () => void }[] = [];
-  if (!routes.length) hints.push({ text: "还没有域名，现在只能从内网访问。", action: "加域名", go: () => onTab("domains") });
-  if (svc.data?.some((m) => m.kind === "managed") && !svc.spec.backup) hints.push({ text: "有数据，但还没开备份。", action: "开备份", go: onBackup });
-  return <>
-    <ShareDialog service={svc.name} open={sharing} onClose={() => setSharing(false)} />
-    <Panel className="p-4">
-      <div className="flex items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-base font-medium">
-            <Dot tone={tone} className="size-2.5" />
-            {text}<ContainerRisk risks={svc.risks} />
+  const { data: timeline } = usePoll<Timeline>(
+    `/api/services/${encodeURIComponent(svc.name)}/timeline?limit=8`,
+    15000,
+  );
+  const { data: pubBindings, refresh: refreshPub } = usePoll<
+    PublicServiceBindingView[]
+  >(
+    `/api/public-services/bindings?service=${encodeURIComponent(svc.name)}`,
+    30000,
+  );
+  const { data: pubServices } = usePoll<{ name: string; kind: string }[]>(
+    bindPubOpen ? "/api/public-services" : null,
+    60000,
+  );
+
+  const primaryRoute = routes[0];
+  const st = svc.status;
+  const containers = svc.containers ?? [];
+  const inspected = containers.find((c) => c.name === container);
+
+  const runProbe = async () => {
+    setProbing(true);
+    try {
+      await api.post(`/api/services/${encodeURIComponent(svc.name)}/probe`, {});
+      toast.success("探测请求已触发");
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const bindPublic = async () => {
+    if (!bindProvider) return;
+    try {
+      const res = await api.post<{ plan?: { changes?: unknown[] } }>(
+        `/api/public-services/${encodeURIComponent(bindProvider)}/bind`,
+        { service: svc.name, dry_run: true },
+      );
+      setBindPubOpen(false);
+      if (res.plan) {
+        const real = await api.post<{
+          plan?: { title?: string; changes: never[] };
+        }>(`/api/public-services/${encodeURIComponent(bindProvider)}/bind`, {
+          service: svc.name,
+          dry_run: false,
+        });
+        if (real.plan?.changes) {
+          actions.plan({
+            title: `将 ${svc.name} 绑定到 ${bindProvider}`,
+            changes: real.plan.changes,
+            onApplied: refreshPub,
+          });
+        } else {
+          refreshPub();
+          toast.success(`已绑定 ${bindProvider}`);
+        }
+      }
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  };
+
+  const layers = [
+    {
+      label: "运行状态",
+      tone:
+        st?.actual === "running"
+          ? ("ok" as const)
+          : st?.actual === "stopped"
+            ? ("idle" as const)
+            : ("bad" as const),
+      note: st ? `${st.actual} (${st.health})` : "未知",
+    },
+    {
+      label: "域名接入",
+      tone: primaryRoute ? ("ok" as const) : ("idle" as const),
+      note: primaryRoute ? primaryRoute.spec.hostname : "未绑定域名",
+    },
+    {
+      label: "入口探测",
+      tone: !primaryRoute?.probe
+        ? ("idle" as const)
+        : primaryRoute.probe.ok
+          ? ("ok" as const)
+          : ("warn" as const),
+      note: primaryRoute?.probe
+        ? primaryRoute.probe.ok
+          ? `${primaryRoute.probe.ms}ms`
+          : primaryRoute.probe.detail || "探测失败"
+        : "—",
+    },
+    {
+      label: "数据与备份",
+      tone: svc.spec.backup?.to ? ("ok" as const) : ("idle" as const),
+      note: svc.spec.backup?.to
+        ? `备份到 ${svc.spec.backup.to}`
+        : `${svc.data?.length ?? 0} 处挂载`,
+    },
+  ];
+
+  const portsEntries = Object.entries(svc.addresses ?? {});
+  const lanEntries = Object.entries(svc.lan_addresses ?? {});
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+      <div className="lg:col-span-2 space-y-4">
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-body font-semibold">健康与状态分层</CardTitle>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={probing}
+              onClick={runProbe}
+            >
+              <RefreshCwIcon className={probing ? "size-3 animate-spin" : "size-3"} />
+              立即探测
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="grid gap-2 sm:grid-cols-2 md:grid-cols-4">
+              {layers.map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-lg border px-3 py-2 flex items-center gap-2 min-w-0"
+                >
+                  <StatusDot tone={item.tone} />
+                  <div className="min-w-0">
+                    <div className="text-meta text-muted-foreground">
+                      {item.label}
+                    </div>
+                    <div className="text-body font-medium truncate">
+                      {item.note}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            {st && (
+              <div className="rounded-lg bg-muted/40 p-2.5 text-meta text-muted-foreground grid gap-1 sm:grid-cols-2">
+                {statusLayers(st).map((line, i) => (
+                  <div key={i} className="truncate">
+                    {line}
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-body font-semibold">
+              访问地址与端口 ({portsEntries.length})
+            </CardTitle>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => onTab("domains")}
+            >
+              管理域名与分享 ({routes.length + shares.length})
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-2 text-body">
+            {portsEntries.length === 0 ? (
+              <p className="text-meta text-muted-foreground">
+                未暴露端口（后台/任务型或纯内部容器）
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {portsEntries.map(([portName, addr]) => (
+                  <div
+                    key={portName}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-meta"
+                  >
+                    <span className="font-medium">{portName}</span>
+                    <span className="font-mono text-muted-foreground">
+                      {addr}
+                      {svc.host_ports?.[portName]
+                        ? ` (宿主机 :${svc.host_ports[portName]})`
+                        : ""}
+                    </span>
+                  </div>
+                ))}
+                {lanEntries.map(([portName, addrs]) => (
+                  <div
+                    key={`lan-${portName}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-meta"
+                  >
+                    <span>局域网 · {portName}</span>
+                    <span className="font-mono text-muted-foreground">
+                      {addrs.join(" , ")}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-body font-semibold">
+              容器实例 ({containers.length})
+            </CardTitle>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => onJumpSettings("svc-sec-limits")}
+            >
+              去调整资源上限 →
+            </Button>
+          </CardHeader>
+          <CardContent className="p-0">
+            {containers.length === 0 ? (
+              <div className="p-4">
+                <Empty>当前没有发现容器实例</Empty>
+              </div>
+            ) : (
+              <DataTable
+                rows={containers}
+                rowKey={(c) => c.name}
+                onRowClick={(c) => setContainer(c.name)}
+                cols={[
+                  {
+                    key: "service",
+                    header: "组件 / 容器",
+                    cell: (c) => (
+                      <div>
+                        <div className="font-medium">{c.service}</div>
+                        <div className="text-meta font-mono text-muted-foreground">
+                          {c.name}
+                        </div>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: "state",
+                    header: "状态",
+                    cell: (c) => (
+                      <StatusBadge
+                        tone={
+                          c.state === "running"
+                            ? c.health === "unhealthy"
+                              ? "bad"
+                              : "ok"
+                            : "idle"
+                        }
+                        text={c.status || c.state}
+                      />
+                    ),
+                  },
+                  {
+                    key: "image",
+                    header: "镜像",
+                    cell: (c) => (
+                      <span className="font-mono text-meta text-muted-foreground break-all">
+                        {c.image}
+                      </span>
+                    ),
+                  },
+                ]}
+              />
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-body font-semibold">
+              依赖与公共服务
+            </CardTitle>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => setBindPubOpen(true)}
+            >
+              绑定公共服务
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3 text-body">
+            <div className="flex flex-wrap gap-2 text-meta">
+              <span className="text-muted-foreground">启动依赖：</span>
+              {(svc.uses ?? []).length ? (
+                (svc.uses ?? []).map((u) => (
+                  <Link
+                    key={u}
+                    to={`/services/${encodeURIComponent(u)}`}
+                    className="rounded border px-1.5 py-0.5 font-mono text-primary hover:bg-muted"
+                  >
+                    {u}
+                  </Link>
+                ))
+              ) : (
+                <span className="text-muted-foreground">无</span>
+              )}
+              {(svc.used_by ?? []).length > 0 && (
+                <>
+                  <span className="ml-2 text-muted-foreground">被依赖于：</span>
+                  {(svc.used_by ?? []).map((u) => (
+                    <Link
+                      key={u}
+                      to={`/services/${encodeURIComponent(u)}`}
+                      className="rounded border px-1.5 py-0.5 font-mono text-primary hover:bg-muted"
+                    >
+                      {u}
+                    </Link>
+                  ))}
+                </>
+              )}
+            </div>
+
+            {pubBindings && pubBindings.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-meta text-muted-foreground">已绑定的公共服务</div>
+                <Panel>
+                  <Rows limit={10}>
+                    {pubBindings.map((b) => (
+                      <Row key={b.id}>
+                        <Link
+                          to={`/public-services/${encodeURIComponent(b.provider)}`}
+                          className="font-medium text-primary hover:underline"
+                        >
+                          {b.provider}
+                        </Link>
+                        <Tag>{b.kind}</Tag>
+                        {b.resource && (
+                          <span className="font-mono text-meta text-muted-foreground">
+                            {b.resource}
+                          </span>
+                        )}
+                      </Row>
+                    ))}
+                  </Rows>
+                </Panel>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {svc.spec.server && (
+          <div className="[&>div]:mt-0">
+            <ServiceUsage server={svc.spec.server} />
           </div>
-          <div className="text-sm text-muted-foreground" title={detail}>
-            {shortDetail || (routes.length ? `${routes.length} 个域名都能打开` : "只在内网访问")}
-          </div>
-        </div>
-        {(tone === "bad" || tone === "warn") && <Button variant="outline" size="sm" onClick={() => routeProblem ? onOpen(routeProblem.spec.hostname) : onTab("logs")}>
-          {routeProblem ? "看域名" : "看日志"}
-        </Button>}
+        )}
       </div>
-    </Panel>
-    <ObjectIssues kind="service" name={svc.name} />
-    {hints.map((h) => <div key={h.action} className="mt-3 flex items-center gap-3 rounded-xl border border-dashed px-4 py-2.5 text-sm">
-      <span className="flex-1 text-muted-foreground">
-        {h.text}
-      </span>
-      <Button size="xs" variant="outline" onClick={h.go}>
-        {h.action}<ArrowRightIcon />
-      </Button>
-    </div>)}
-    <div className="mt-8 grid gap-3 md:grid-cols-[1.4fr_1fr]">
-      <div>
-        <SectionTitle action={<Button variant="outline" size="sm" onClick={() => setSharing(true)}>临时分享</Button>}>访问</SectionTitle>
-        <Panel className="p-4">
-          <Facts items={[
-            ["域名", routes.length ? <div className="grid min-w-0 gap-1">
-              {routes.slice(0, 3).map((r) => <div key={r.id} className="flex min-w-0 items-center gap-0.5">
-                <a className="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline" href={r.url} target="_blank" rel="noreferrer">
-                  {r.spec.auth && <LockIcon className="size-3.5 shrink-0 text-muted-foreground" />}<span className="truncate">
-                    {r.url}
+
+      <div className="space-y-4">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-body font-semibold">服务备忘</CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <ResourceNote
+              path={`/api/services/${encodeURIComponent(svc.name)}/note`}
+              value={svc.note}
+            />
+          </CardContent>
+        </Card>
+
+        {svc.risks && svc.risks.length > 0 && (
+          <Card className="border-warning/40 bg-warning/5">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-body font-semibold flex items-center gap-1.5 text-warning">
+                <ShieldCheckIcon className="size-4" />
+                安全与配置提醒
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-1 text-meta">
+              {svc.risks.map((r, i) => (
+                <div key={i}>• {r}</div>
+              ))}
+            </CardContent>
+          </Card>
+        )}
+
+        <Card>
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-body font-semibold">近期动态</CardTitle>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => onTab("history")}
+            >
+              全部历史 →
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-2 text-meta">
+            {!timeline?.items?.length ? (
+              <p className="text-muted-foreground">暂无近期事件</p>
+            ) : (
+              timeline.items.slice(0, 6).map((item, i) => (
+                <div
+                  key={`${item.at}-${i}`}
+                  className="flex items-start justify-between gap-2 border-b pb-2 last:border-0 last:pb-0"
+                >
+                  <div className="min-w-0">
+                    <div className="text-body font-medium truncate">
+                      {item.title}
+                    </div>
+                    {item.detail && (
+                      <div className="text-muted-foreground truncate">
+                        {item.detail}
+                      </div>
+                    )}
+                  </div>
+                  <span className="shrink-0 text-muted-foreground">
+                    {ago(new Date(item.at).toISOString())}
                   </span>
-                  <ArrowUpRightIcon className="size-3.5 shrink-0" />
-                </a>
-                <CopyButton text={r.url} />
-                <Probe probe={r.probe} />
-              </div>)}
-              {routes.length > 3 && <Button variant="outline" size="xs" onClick={() => onTab("domains")}>还有 {routes.length - 3} 个</Button>}
-            </div> : "还没有域名"],
-            ["内网地址", <div className="font-mono text-xs">
-              {Object.entries(svc.addresses).map(([p, a]) => <div key={p} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                <span className="text-muted-foreground">
-                  {p}
-                </span>
-                <OpenLink value={a} />
-                {(svc.lan_addresses?.[p] ?? []).map((l) => <span key={l} className="inline-flex items-center gap-1">
-                  <span className="font-sans text-xs text-muted-foreground">局域网</span>
-                  <OpenLink value={l} />
-                </span>)}
-              </div>)}{Object.keys(svc.addresses).length === 0 && "-"}
-            </div>],
-            ["依赖", !!(svc.uses?.length || svc.used_by?.length) && <div>
-              {[["引用", svc.uses], ["被引用", svc.used_by]].map(([label, names]) => Array.isArray(names) && names.length > 0 && <div key={label as string} className="flex flex-wrap gap-x-2">
-                <span className="text-xs text-muted-foreground">
-                  {label}
-                </span>
-                {names.map((n) => <Link key={n} to={`/services/${encodeURIComponent(n)}`} className="hover:underline">
-                  {n}
-                </Link>)}
-              </div>)}
-            </div>],
-            ["访问外网", via ? <>经 <Link to={`/servers/${encodeURIComponent(svc.spec.server)}?tab=settings`} className="hover:underline">
-              {via}
-            </Link>
-            </> : "直接访问"],
-            ["数据", <button type="button" className="text-left hover:underline" onClick={() => onTab("data")}>
-              {dataSummary(svc)}
-            </button>],
-          ]} />
-        </Panel>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+
+        {status?.servers.find((s) => s.name === svc.spec.server) && (
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-body font-semibold">所在服务器</CardTitle>
+            </CardHeader>
+            <CardContent className="flex items-center justify-between text-meta">
+              <ServerTag name={svc.spec.server} />
+              <Button asChild type="button" variant="outline" size="xs">
+                <Link to={`/servers/${encodeURIComponent(svc.spec.server)}`}>
+                  查看机器 →
+                </Link>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
       </div>
-      <div>
-        <SectionTitle>容器</SectionTitle>
-        <Panel className="grid max-h-72 gap-2.5 overflow-auto p-4 text-sm">
-          {svc.containers?.map((c) => <div key={c.name} className="flex items-center gap-3">
-            <span className="w-24 truncate text-muted-foreground" title={c.name}>
-              {c.name}
-            </span>
-            <Dot tone={c.state === "running" ? "ok" : "bad"} />
-            <span>
-              {c.status || c.state}
-            </span>
-          </div>)}{!svc.containers?.length && <span className="text-muted-foreground">
-            {svc.status?.error ?? "没有容器"}
-          </span>}
-        </Panel>
-      </div>
+
+      <Dialog
+        open={Boolean(inspected)}
+        onOpenChange={(o) => !o && setContainer("")}
+      >
+        {inspected && (
+          <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>容器详情 · {inspected.name}</DialogTitle>
+            </DialogHeader>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body [&>dt]:text-muted-foreground">
+              <dt>组件</dt>
+              <dd className="font-mono">{inspected.service}</dd>
+              <dt>状态</dt>
+              <dd>{inspected.status || inspected.state}</dd>
+              <dt>健康检查</dt>
+              <dd>{inspected.health || "未配置"}</dd>
+              <dt>镜像</dt>
+              <dd className="font-mono break-all text-xs">{inspected.image}</dd>
+              <dt>挂载</dt>
+              <dd className="font-mono text-xs">
+                {svc.data?.length
+                  ? svc.data.map((m, i) => (
+                      <div key={i}>
+                        {m.source || "匿名卷"} → {m.target}
+                      </div>
+                    ))
+                  : "无"}
+              </dd>
+            </dl>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setContainer("");
+                  onJumpSettings("svc-sec-env");
+                }}
+              >
+                环境变量
+              </Button>
+              <Button
+                type="button"
+                onClick={() => {
+                  setContainer("");
+                  onTab("logs");
+                }}
+              >
+                查看日志
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+
+      <Dialog open={bindPubOpen} onOpenChange={setBindPubOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>将 {svc.name} 绑定公共服务</DialogTitle>
+          </DialogHeader>
+          <AppSelect
+            ariaLabel="选择公共服务"
+            placeholder="请选择公共服务提供方"
+            value={bindProvider}
+            onValueChange={setBindProvider}
+            options={(pubServices ?? []).map((p) => ({
+              value: p.name,
+              label: `${p.name} (${p.kind})`,
+            }))}
+          />
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setBindPubOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={!bindProvider}
+              onClick={bindPublic}
+            >
+              预览绑定改动
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
-    <ErrorNote error={exposure.error} />
-    {!!ports.length && <>
-      <SectionTitle>{noPublic ? "监听端口" : "对公网开放的端口"}</SectionTitle>
-      <Rows>{ports.map((p) => <Row key={`${p.proto}/${p.port}/${p.addr}`} className={!noPublic && !p.acked && !p.expected ? "bg-warning/10" : undefined}>
-        <span className="flex-1 font-mono text-xs">{p.proto}/{p.port}</span><span>{noPublic ? "无公网地址" : p.acked ? "已确认" : p.expected ? "预期" : "未确认"}</span>
-        {!noPublic && !p.acked && !p.expected && <Button variant="outline" size="xs" onClick={async () => { try { await api.post(`/api/servers/${encodeURIComponent(svc.spec.server)}/exposure/ack`, { port: `${p.proto}/${p.port}`, acked: true }); exposure.refresh(); refreshStatus(); } catch (e) { toast.error("确认失败", { description: (e as Error).message }); } }}>我知道</Button>}
-      </Row>)}</Rows>
-    </>}
-    <SectionTitle>备注</SectionTitle>
-    <ResourceNote path={`/api/services/${encodeURIComponent(svc.name)}/note`} value={svc.note} />
-    {!!timeline?.items.length && <>
-      <SectionTitle action={<Button variant="ghost" size="xs" onClick={() => onTab("history")}>全部</Button>}>最近</SectionTitle>
-      <Rows>
-        {timeline.items.map((item, i) => <Row key={`${item.at}-${i}`}>
-          <span>
-            {kinds[item.kind]}
-          </span>
-          <span className="min-w-0 flex-1">
-            {item.title}
-          </span>
-          <span className="text-muted-foreground">
-            {ago(new Date(item.at).toISOString())}
-          </span>
-        </Row>)}
-      </Rows>
-    </>}
-  </>;
+  );
 }

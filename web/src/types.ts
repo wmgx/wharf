@@ -285,6 +285,7 @@ export interface EdgeAppSpec {
   project?: string;
   source?: EdgeSource;
   builder?: string;
+  env?: Record<string, string>;
   /** 绑定的自定义域名，不经过网关。 */
   domains?: string[];
 }
@@ -317,13 +318,16 @@ export interface EdgeProjectView {
 }
 
 export interface EdgeVersionView {
-  last_deployed_at?: string;
+  last_deployed_at?: string | null;
   id: string;
   created_at: string;
-  source?: string;
-  message?: string;
+  source?: string | null;
+  message?: string | null;
   active: boolean;
-  url?: string;
+  url?: string | null;
+  branch?: string | null;
+  env?: string | null;
+  percentage?: number | null;
 }
 
 export type IssueLevel = Gen.IssueLevel;
@@ -563,16 +567,109 @@ export interface UndoStatusView {
   changes?: Change[];
 }
 
+export interface PublicServiceBindingView {
+  id: string;
+  provider: string;
+  service: string;
+  kind: string;
+  resource?: string | null;
+  credential_mode: string;
+  secrets?: string[];
+  env_keys?: string[];
+  env_vars?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface PublicServiceView {
   name: string;
   kind: string;
   source: Record<string, unknown>;
   config: Record<string, unknown>;
   note: string;
-  bindings: { service: string; env_prefix?: string | null; [k: string]: unknown }[];
+  bindings: PublicServiceBindingView[];
+  dry_run?: boolean;
   created_at: string;
   updated_at: string;
 }
+
+export interface PublicServiceUsageItem {
+  provider: string;
+  service: string;
+  kind: string;
+  resource?: string | null;
+  collected_at: string;
+  cached?: boolean;
+  bytes?: number | null;
+  objects?: number | null;
+  connections?: number | null;
+  requests?: number | null;
+  spend_usd?: number | null;
+  budget_usd?: number | null;
+  note?: string | null;
+  error?: string | null;
+}
+
+export interface PublicServiceUsageReport {
+  items: PublicServiceUsageItem[];
+  collected_at: string;
+  cache_updated?: boolean;
+}
+
+export interface DeployHookView {
+  service: string;
+  configured: boolean;
+  enabled: boolean;
+  url_preview?: string | null;
+  url?: string | null;
+  secret?: string | null;
+  branch?: string | null;
+  created_at?: string | null;
+  last_triggered_at?: string | null;
+  last_commit?: string | null;
+  last_run_id?: string | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  hint?: string | null;
+}
+
+export interface RepairView {
+  service: string;
+  phase?: string | null;
+  expires_ms?: number | null;
+  execution?: { stdout?: string; stderr?: string; exit_code: number } | null;
+}
+
+export interface ServiceComposeExport {
+  service: string;
+  compose: string;
+}
+
+export type ServiceRenderView = Gen.ServiceRenderView;
+export type HeartbeatReportView = Gen.HeartbeatReportView;
+
+export interface FileEntry {
+  name: string;
+  dir: boolean;
+  link?: boolean;
+  size: number;
+  modified: number;
+}
+
+export interface FilesListView {
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface FileTailResult {
+  path: string;
+  size: number;
+  lines: number;
+  content: string;
+  truncated?: boolean;
+}
+
+
 
 export interface RecipeView {
   name: string;

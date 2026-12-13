@@ -13,11 +13,10 @@ import { useShell } from "@/store/shell-store";
 import type { PublicServiceView, RecipeView } from "@/types";
 import { UnmanagedList, useUnmanaged } from "../containers";
 import { EdgeList } from "../edge";
-import { NewService } from "../NewService";
 import { ServiceInventoryPanel } from "./table";
 
 export function ServicesPage() {
-  const { status, refresh } = useStatus();
+  const { status } = useStatus();
   const { guardedNavigate, setNewService, hasActiveDraft } = useShell();
   const unmanaged = useUnmanaged();
   const [params, setParams] = useSearchParams();
@@ -27,7 +26,6 @@ export function ServicesPage() {
   const { data: recipes } = usePoll<RecipeView[]>(view === "recipes" ? "/api/recipes" : null, 60000);
 
   const unmanagedCount = unmanaged.items.reduce((n, item) => n + item.containers.length, 0) + (status?.edge_unmanaged?.length ?? 0);
-  const isLegacyModalOpen = params.get("new") === "1";
 
   const deployBtn = (
     <Button
@@ -138,16 +136,6 @@ export function ServicesPage() {
           )}
         </div>
       )}
-
-      <NewService
-        open={isLegacyModalOpen}
-        onClose={() => {
-          const next = new URLSearchParams(params);
-          next.delete("new");
-          setParams(next);
-          refresh();
-        }}
-      />
     </div>
   );
 }

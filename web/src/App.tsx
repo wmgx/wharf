@@ -5,6 +5,7 @@ import { api, clearPollCache, setUnauthorizedHandler, usePoll, type Session } fr
 import { ActionsProvider } from "./components/actions";
 import { AppShell } from "./components/AppShell";
 import { Boundary } from "./components/Boundary";
+import { ServiceNewDialogHost } from "./components/ServiceNewDialog";
 import { Toaster } from "./components/ui/sonner";
 import { announceUpgrade } from "./components/upgrade";
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -17,7 +18,8 @@ import { HostTerminal } from "./pages/HostTerminal";
 import { InboxPage } from "./pages/inbox";
 import { Login } from "./pages/Login";
 import { NetworkPage } from "./pages/network";
-import { NewService } from "./pages/NewService";
+import { NewServiceRoutePage } from "./pages/NewService";
+import { PublicServiceDetailPage } from "./pages/PublicServiceDetail";
 import { Servers } from "./pages/server";
 import { ServiceDetail } from "./pages/service";
 import { ServicesPage } from "./pages/services";
@@ -25,7 +27,7 @@ import { Settings } from "./pages/settings";
 import { TasksPage } from "./pages/tasks";
 import { TaskDetail } from "./pages/tasks/detail";
 import { StatusContext } from "./status";
-import { ShellProvider, useShell } from "./store/shell-store";
+import { ShellProvider } from "./store/shell-store";
 import { ThemeProvider } from "./theme";
 import type { Status } from "./types";
 
@@ -79,20 +81,16 @@ function Shell({ username, onLogout }: { username: string; onLogout: () => void 
 }
 
 function ShellRoutes({ username, onLogout }: { username: string; onLogout: () => void }) {
-  const { pathname } = useLocation();
-  const { newService, setNewService } = useShell();
-  const { refresh } = useStatus();
-
   return (
     <AppShell username={username} onLogout={onLogout}>
       <Boundary>
         <Routes>
           <Route path="/" element={<HomeRoute />} />
           <Route path="/services" element={<ServicesRoute />} />
-          <Route path="/services/new" element={<ServicesPage />} />
+          <Route path="/services/new" element={<NewServiceRoutePage />} />
           <Route path="/services/:name" element={<ServiceDetail />} />
           <Route path="/edge/:name" element={<EdgeDetail />} />
-          <Route path="/public-services/:name" element={<Navigate to="/services?view=public" replace />} />
+          <Route path="/public-services/:name" element={<PublicServiceDetailPage />} />
           <Route path="/servers/:name/terminal" element={<HostTerminal />} />
           <Route path="/servers/capacity" element={<Navigate to="/servers?view=top" replace />} />
           <Route path="/servers/:name" element={<Servers />} />
@@ -120,29 +118,12 @@ function ShellRoutes({ username, onLogout }: { username: string; onLogout: () =>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Boundary>
-      {newService && (
-        <NewService
-          open
-          onClose={() => {
-            setNewService(null);
-            refresh();
-          }}
-        />
-      )}
-      {pathname === "/services/new" && (
-        <NewService
-          open
-          onClose={() => {
-            window.history.replaceState(null, "", "/services");
-            refresh();
-          }}
-        />
-      )}
+      <ServiceNewDialogHost />
     </AppShell>
   );
 }
 
-import { useStatus } from "./status";
+
 
 function ObserveCompat() {
   const { search } = useLocation();
