@@ -215,7 +215,7 @@ export function PlanFlow({
   const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
-    if (!plan || applying || (!noteDirty && applyLocked)) return;
+    if (!plan || applying || applyLocked) return;
     setApplying(true);
     setError(null);
     setReplanNotice(null);
@@ -298,7 +298,9 @@ export function PlanFlow({
   const nextSteps = stage === "done" ? nextStepsForPlan(plan) : [];
 
   return (
-    <div className="grid gap-4">
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4">
+        <div className="grid gap-4">
       <Steps stage={stage} />
       {stage === "planning" && !error && (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -375,8 +377,12 @@ export function PlanFlow({
         </>
       )}
 
+      {run && <RunView run={run} />}
+        </div>
+      </div>
+
       {(stage === "review" || (stage === "planning" && !!error)) && (
-        <div className="flex flex-wrap justify-end gap-2 pt-2 border-t">
+        <div className="shrink-0 flex flex-wrap justify-end gap-2 border-t bg-background px-4 py-3">
           {onBack && (
             <Button variant="outline" disabled={applying} onClick={onBack}>
               <ArrowLeftIcon />
@@ -384,7 +390,7 @@ export function PlanFlow({
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button disabled={applying || (!noteDirty && (!allConfirmed || applyLocked))} onClick={apply}>
+            <Button disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
               {applying
                 ? "提交中…"
                 : noteDirty
@@ -402,9 +408,8 @@ export function PlanFlow({
         </div>
       )}
 
-      {run && <RunView run={run} />}
       {(stage === "running" || stage === "done") && (
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-3">
           {stage === "running" && activeRunId && runPollError != null && (
             <Button
               variant="outline"
@@ -651,8 +656,8 @@ function RunView({ run }: { run: Run }) {
               {s.title}
             </div>
             {!!s.log?.length && (
-              <pre className="mt-2 ml-6.5 max-h-44 overflow-auto rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
-                {s.log.slice(-40).join("\n")}
+              <pre className="mt-2 ml-6.5 max-h-56 overflow-auto rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
+                {s.log.join("\n")}
               </pre>
             )}
             {s.error && (

@@ -1,9 +1,13 @@
 import {
+  ArrowUpCircleIcon,
   ArrowUpRightIcon,
   CopyIcon,
   DownloadIcon,
+  HammerIcon,
   MoreHorizontalIcon,
+  PackageIcon,
   PencilIcon,
+  PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   ShieldAlertIcon,
@@ -23,7 +27,6 @@ import { useActions } from "@/components/actions";
 import { AddRoute } from "@/components/add-route";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { useDraft } from "@/components/kit";
-import { OpBar, serviceOps } from "@/components/ops";
 import { isShare } from "@/components/share-list";
 import { StatusBadge, Tag } from "@/components/StatusBits";
 import { StickyHead } from "@/components/StickyHead";
@@ -234,6 +237,11 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
 
   const isGitBuild =
     "build" in svc.spec.source && Boolean(svc.spec.source.build.git);
+  const isBuild = "build" in svc.spec.source;
+  const upd = status?.updates?.services[svc.name];
+  const canCheckUpdate =
+    !upd?.newer &&
+    ("image" in svc.spec.source || "compose" in svc.spec.source || isGitBuild);
   const isProtected = st?.recovery === "protected";
   const isolated = Boolean(
     (svc as unknown as { isolated?: boolean }).isolated,
@@ -395,20 +403,57 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     打开
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => actions.restart(svc.name)}
-                >
-                  <RefreshCwIcon className="size-3.5" />
-                  重启
-                </Button>
-                <OpBar
-                  label={`${svc.name} 的操作`}
-                  ops={serviceOps}
-                  target={svc}
-                />
+                {upd?.newer && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() =>
+                      actions.plan({
+                        title: `更新 ${svc.name}`,
+                        changes: [{ op: "refresh_images", name: svc.name }],
+                      })
+                    }
+                  >
+                    <ArrowUpCircleIcon className="size-3.5" />
+                    更新
+                  </Button>
+                )}
+                {!upd?.newer && Boolean(upd?.tags?.length) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      const t = upd!.tags![0];
+                      actions.plan({
+                        title: `${svc.name} 升级到 ${t.tag}`,
+                        changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
+                      });
+                    }}
+                  >
+                    <ArrowUpCircleIcon className="size-3.5" />
+                    升级到 {upd!.tags![0].tag}
+                  </Button>
+                )}
+                {svc.spec.stopped ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => actions.setStopped(svc, false)}
+                  >
+                    <PlayIcon className="size-3.5" />
+                    启动
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => actions.restart(svc.name)}
+                  >
+                    <RefreshCwIcon className="size-3.5" />
+                    重启
+                  </Button>
+                )}
                 <DropdownMenu modal={false}>
                   <DropdownMenuTrigger asChild>
                     <Button
@@ -421,6 +466,35 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-52 text-body">
+                    {canCheckUpdate && (
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          actions.plan({
+                            title: `检查 ${svc.name} 的更新`,
+                            changes: [{ op: "refresh_images", name: svc.name }],
+                          })
+                        }
+                      >
+                        <RefreshCwIcon className="size-3.5 mr-1.5" />
+                        检查更新
+                      </DropdownMenuItem>
+                    )}
+                    {isBuild && !isGitBuild && (
+                      <DropdownMenuItem
+                        onSelect={() => setTab("settings", "svc-sec-source")}
+                      >
+                        <PackageIcon className="size-3.5 mr-1.5" />
+                        更新代码包
+                      </DropdownMenuItem>
+                    )}
+                    {isBuild && (
+                      <DropdownMenuItem
+                        onSelect={() => actions.rebuild(svc.name)}
+                      >
+                        <HammerIcon className="size-3.5 mr-1.5" />
+                        重新构建
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onSelect={() => void exportCompose()}>
                       <DownloadIcon className="size-3.5 mr-1.5" />
                       导出 Compose

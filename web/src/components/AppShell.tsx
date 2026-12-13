@@ -116,6 +116,7 @@ export function AppShell({
     ...services.flatMap((s) =>
       [
         ["日志", "tab=logs"],
+        ["环境变量", "tab=settings&section=svc-sec-env"],
         ["备份", "tab=data"],
         ["终端", "tab=terminal"],
         ["设置", "tab=settings"],
@@ -400,7 +401,7 @@ export function AppShell({
                     <ArrowLeftRight className="size-3.5 mr-1.5" />
                     四层端口转发
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => guardedNavigate("/network?tab=access")}>
+                  <DropdownMenuItem onSelect={() => guardedNavigate("/network?tab=access&sub=leases&new=lease")}>
                     <Unlock className="size-3.5 mr-1.5" />
                     临时放行 IP
                   </DropdownMenuItem>
@@ -507,13 +508,20 @@ export function AppShell({
             </CommandGroup>
           )}
           <CommandGroup heading="服务">
-            {services.map((s) => (
-              <CommandItem key={s.name} value={`服务 ${s.name} ${s.spec.server}`} onSelect={() => jump(`/services/${encodeURIComponent(s.name)}`)}>
-                <Box className="size-3.5 mr-2" />
-                <span className="font-mono">{s.name}</span>
-                <span className="ml-2 text-xs text-muted-foreground">{s.spec.server}</span>
-              </CommandItem>
-            ))}
+            {services.map((s) => {
+              const img = "image" in s.spec.source ? s.spec.source.image : "";
+              return (
+                <CommandItem
+                  key={s.name}
+                  value={`服务 ${s.name} ${s.spec.display_name ?? ""} ${s.spec.group ?? ""} ${img} ${s.spec.server}`}
+                  onSelect={() => jump(`/services/${encodeURIComponent(s.name)}`)}
+                >
+                  <Box className="size-3.5 mr-2" />
+                  <span className="font-mono">{s.name}</span>
+                  <span className="ml-2 text-xs text-muted-foreground">{s.spec.server}</span>
+                </CommandItem>
+              );
+            })}
           </CommandGroup>
           <CommandGroup heading="域名">
             {routes.map((r) => (

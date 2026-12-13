@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { AppSelect } from "@/components/AppSelect";
 import { Button } from "@/components/ui/button";
@@ -22,15 +22,12 @@ export function PagedList<T>({
   const start = (page - 1) * size;
   const items = rows.slice(start, start + size);
   const go = (next: number) => {
-    if (root.current && root.current.getBoundingClientRect().top < (root.current.closest("main")?.getBoundingClientRect().top ?? 0)) {
+    const scrollBox = root.current?.closest("#wharf-main-scroll") ?? root.current?.closest("main");
+    if (root.current && root.current.getBoundingClientRect().top < (scrollBox?.getBoundingClientRect().top ?? 0)) {
       root.current.scrollIntoView({ block: "start" });
     }
     setCursor({ filter, page: next });
   };
-
-  useLayoutEffect(() => {
-    if (page !== cursor.page || filter !== cursor.filter) setCursor({ page, filter });
-  }, [filter, page, cursor]);
 
   const first = Math.max(1, Math.min(page - 2, pages - 4));
   return (

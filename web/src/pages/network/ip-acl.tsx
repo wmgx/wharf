@@ -1,5 +1,8 @@
+import { useEffect } from "react";
+import { PlusIcon } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
-import { PlusIcon, ShieldBanIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import { ShieldBanIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { ErrorNote } from "@/components/common";
@@ -25,7 +28,8 @@ type Sub = "bans" | "leases";
 
 export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
   const { status } = useStatus();
-  const [sub, setSub] = useState<Sub>(initialSub === "leases" ? "leases" : "bans");
+  const [params, setParams] = useSearchParams();
+  const [sub, setSub] = useState<Sub>(initialSub === "leases" || params.get("sub") === "leases" ? "leases" : "bans");
 
   const { data: bans, error: bansError, refresh: refreshBans } = usePoll<IpBanView[]>(
     "/api/ip-acl/bans",
@@ -60,6 +64,25 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
   // 永久删除确认（不做 3 分钟自动回滚）
   const [removing, setRemoving] = useState<{ kind: Sub; id: string; label: string } | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
+
+  useEffect(() => {
+    const subParam = params.get("sub");
+    if (subParam === "leases" || subParam === "bans") setSub(subParam);
+    const reqNew = params.get("new");
+    if (reqNew === "lease") {
+      setSub("leases");
+      setLeaseOpen(true);
+      const next = new URLSearchParams(params);
+      next.delete("new");
+      setParams(next, { replace: true });
+    } else if (reqNew === "ban") {
+      setSub("bans");
+      setBanOpen(true);
+      const next = new URLSearchParams(params);
+      next.delete("new");
+      setParams(next, { replace: true });
+    }
+  }, [params, setParams]);
 
   const routes = (status?.routes ?? []).map((r) => r.spec.hostname);
   const gateways = (status?.gateways ?? []).filter((g) => g.spec.kind === "caddy").map((g) => g.name);

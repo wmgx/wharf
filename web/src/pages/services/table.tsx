@@ -3,7 +3,6 @@ import { useSearchParams } from "react-router-dom";
 import {
   ChevronDown,
   Cloud,
-  Copy,
   Lock,
   MoreHorizontal,
   RefreshCw,
@@ -38,7 +37,7 @@ import { cn } from "@/lib/utils";
 import { splitNote } from "@/lib/vault";
 import { useShell } from "@/store/shell-store";
 import type { Change, DataView, EdgeAppView, ServiceData, ServiceView, Status } from "@/types";
-import { edgeTone } from "../edge";
+import { edgeTone } from "@/lib/edge";
 
 export type UnifiedRow =
   | { kind: "container"; name: string; displayName: string; group: string; where: string; domains: string[]; address?: string; tone: Tone; text: string; svc: ServiceView }
@@ -81,7 +80,7 @@ export function rowsOf(status: Status): UnifiedRow[] {
 
 export function ServiceInventoryPanel({ status }: { status: Status }) {
   const [searchParams] = useSearchParams();
-  const { guardedNavigate, setNewService } = useShell();
+  const { guardedNavigate } = useShell();
   const actions = useActions();
   const { data: dataView } = usePoll<DataView>("/api/data", 60000);
 
@@ -104,6 +103,29 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
     });
     return counts;
   }, [status.services]);
+
+  const issueCount = useMemo(
+    () => allRows.filter((r) => r.tone === "bad" || r.tone === "warn").length,
+    [allRows],
+  );
+  const updateCount = useMemo(
+    () =>
+      allRows.filter(
+        (r) =>
+          r.kind === "container" &&
+          Boolean(status.updates?.services[r.name]?.newer || status.updates?.services[r.name]?.tags?.length),
+      ).length,
+    [allRows, status.updates],
+  );
+  const noBackupCount = useMemo(
+    () =>
+      allRows.filter((r) => {
+        if (r.kind !== "container") return false;
+        const bk = backupOf(r.name, r.where);
+        return Boolean(bk && bk.status !== "ok" && bk.status !== "none");
+      }).length,
+    [allRows, dataView],
+  );
 
   const onlyIssue = statusPick.includes("issue");
   const onlyNoBackup = statusPick.includes("nobackup");
@@ -267,9 +289,9 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
           value={statusPick}
           onChange={setStatusPick}
           options={[
-            { value: "issue", label: "有问题" },
-            { value: "update", label: "有新版本" },
-            { value: "nobackup", label: "有数据没备份" },
+            { value: "issue", label: "有问题", count: issueCount },
+            { value: "update", label: "有新版本", count: updateCount },
+            { value: "nobackup", label: "有数据没备份", count: noBackupCount },
           ]}
         />
 
@@ -305,7 +327,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
       </div>
 
       <div className="hidden md:block rounded-xl border bg-card table-scroll">
-        <table className="w-full table-fixed min-w-[760px] text-body text-left">
+        <table className="w-full table-fixed min-w-[720px] text-body text-left">
           <thead className="text-body text-muted-foreground">
             <tr className="border-b">
               <th className="w-10 pl-4 pr-0 py-2.5 font-normal">
@@ -317,10 +339,10 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                 />
               </th>
               <th className="px-3 py-2.5 font-normal">服务</th>
-              <th className="w-56 px-3 py-2.5 font-normal">状态</th>
-              <th className="w-32 px-3 py-2.5 font-normal">所在</th>
-              <th className="w-56 px-3 py-2.5 font-normal">域名</th>
-              <th className="w-24 px-3 py-2.5 font-normal">备份</th>
+              <th className="w-44 px-3 py-2.5 font-normal">状态</th>
+              <th className="w-28 px-3 py-2.5 font-normal">所在</th>
+              <th className="w-48 px-3 py-2.5 font-normal">域名</th>
+              <th className="w-20 px-3 py-2.5 font-normal">备份</th>
               <th className="w-12 pr-4 py-2.5" aria-label="操作" />
             </tr>
           </thead>
@@ -479,8 +501,8 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                         {hasUpdate && <Tag tone="info">{upd?.newer ? "新版本" : `可升 ${upd?.tags?.[0]?.tag}`}</Tag>}
                       </div>
                     </td>
-                    <td className="px-3 py-3">
-                      <ServerTag name={row.where} />
+                    <td className="px-3 py-3" onClick={(ev) => ev.stopPropagation()}>
+                      <ServerTag name={row.where} onClick={() => guardedNavigate(`/servers/${encodeURIComponent(row.where)}`)} />
                     </td>
                     <td className="px-3 py-3 font-mono text-meta" onClick={(ev) => ev.stopPropagation()}>
                       {row.domains.length ? (
@@ -502,21 +524,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                       <BackupDot data={backupOf(s.name, s.spec.server)} />
                     </td>
                     <td className="pr-4 py-3 text-right" onClick={(ev) => ev.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1">
-                        <Tip text="复制服务">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={`复制 ${s.name}`}
-                            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground"
-                            onClick={() => setNewService({ copy: s.name })}
-                          >
-                            <Copy className="size-3.5" />
-                          </Button>
-                        </Tip>
-                        <OpMenu ops={serviceOps} target={s} label={`${s.name} 的操作`} size="icon-sm" />
-                      </div>
+                      <OpMenu ops={serviceOps} target={s} label={`${s.name} 的操作`} size="icon-sm" />
                     </td>
                   </tr>
                 );
@@ -573,7 +581,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
             已选 {selected.size} 个
             {hiddenCount > 0 && ` · ${hiddenCount} 项不在当前列表`}
           </span>
-          {hiddenCount > 0 && (
+          {(hiddenCount > 0 || onlySelected) && (
             <Button type="button" variant="outline" size="xs" onClick={() => setOnlySelected((v) => !v)}>
               {onlySelected ? "恢复筛选" : "仅看已选"}
             </Button>

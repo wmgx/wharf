@@ -94,7 +94,7 @@ export function Servers() {
         </Button>
       </div>
 
-      <aside className="hidden xl:flex flex-col w-60 shrink-0 sticky top-0 self-start -mt-5 -mb-14 -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
+      <aside className="hidden xl:flex flex-col w-60 shrink-0 sticky top-0 self-start -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
         <div className="overflow-y-auto min-h-0 flex-1 divide-y">
           {!status
             ? [0, 1, 2].map((i) => (
@@ -174,7 +174,7 @@ export function Servers() {
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1 w-full">
+      <div className="min-w-0 flex-1 w-full py-5">
         {top ? (
           <ResourceTop servers={servers} />
         ) : name ? (

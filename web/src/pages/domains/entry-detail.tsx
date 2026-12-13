@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { KeyRoundIcon, RefreshCwIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -218,6 +218,14 @@ export function GatewayDetail({
 
   const [wildcardOpen, setWildcardOpen] = useState(false);
   const [forwardOpen, setForwardOpen] = useState(false);
+
+  useEffect(() => {
+    if (g.spec.kind !== "caddy" || sp.get("forward") !== "new") return;
+    setForwardOpen(true);
+    const p = new URLSearchParams(sp);
+    p.delete("forward");
+    setSp(p, { replace: true });
+  }, [g.spec.kind, sp, setSp]);
   const [originOpen, setOriginOpen] = useState(false);
   const [rotateOpen, setRotateOpen] = useState(false);
   const [rotToken, setRotToken] = useState(true);

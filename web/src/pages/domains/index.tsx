@@ -31,10 +31,22 @@ export function Domains() {
     if (rawTab === "access") {
       const sub = params.get("sub");
       guardedNavigate(`/network?tab=access${sub ? `&sub=${encodeURIComponent(sub)}` : ""}`);
+      return;
     }
-  }, [rawTab, params, guardedNavigate]);
+    if (params.get("forward") === "new" && status) {
+      const caddyGw = status.gateways.find((g) => g.spec.kind === "caddy" && g.spec.default) ?? status.gateways.find((g) => g.spec.kind === "caddy");
+      if (caddyGw) {
+        guardedNavigate(`/gateways/${encodeURIComponent(caddyGw.name)}?forward=new`);
+      } else {
+        const next = new URLSearchParams(params);
+        next.delete("forward");
+        next.set("tab", "entries");
+        setParams(next, { replace: true });
+      }
+    }
+  }, [rawTab, params, status, guardedNavigate, setParams]);
 
-  const normalized = rawTab === "gateways" ? "entries" : rawTab;
+  const normalized = rawTab === "gateways" || rawTab === "l4" ? "entries" : rawTab;
   const tab: DomListTab =
     normalized && (TABS as readonly string[]).includes(normalized)
       ? (normalized as DomListTab)

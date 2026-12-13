@@ -99,6 +99,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   const [armed, setArmed] = useState<ArmedApplyView | null>(null);
   const seq = useRef(0);
   const finishedIdsRef = useRef<Set<string>>(new Set());
+  const succeededKeysRef = useRef<Set<number>>(new Set());
   const [running, setRunning] = useState<{ runId: string; title: string; onApplied?: () => void } | null>(null);
 
   const refreshArmed = useCallback(() => {
@@ -114,27 +115,36 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   }, [status, armed, refreshArmed]);
 
   const finished = useCallback(
-    (run: Run, title: string, then?: string, onApplied?: () => void) => {
+    (key: number, run: Run, title: string, onApplied?: () => void) => {
       if (finishedIdsRef.current.has(run.run_id)) return;
       finishedIdsRef.current.add(run.run_id);
+      if (finishedIdsRef.current.size > 100) {
+        const first = finishedIdsRef.current.values().next().value;
+        if (first) finishedIdsRef.current.delete(first);
+      }
       setRunning(null);
       refresh();
       refreshArmed();
       if (run.status === "succeeded") {
+        succeededKeysRef.current.add(key);
         onApplied?.();
-        if (then) setTimeout(() => nav(then), 400);
       } else if (run.status === "failed") {
         const step = run.steps.find((s) => s.status === "failed");
         toast.error(step?.error?.message ?? `${title}失败`);
       }
     },
-    [nav, refresh, refreshArmed]
+    [refresh, refreshArmed]
   );
 
   const close = () => {
+    const current = open;
     setOpen(null);
     refresh();
     refreshArmed();
+    // 仅在显式要求跳转（例如删除/取消纳管当前对象）且本次执行已成功，关闭抽屉后再跳转，避免执行完成瞬间打断结果面板。
+    if (current?.then && succeededKeysRef.current.has(current.key)) {
+      nav(current.then);
+    }
   };
 
   useEffect(() => {
@@ -145,7 +155,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       if (stop) return;
       try {
         const run = await api.run(runId);
-        if (run.status !== "running") return finished(run, title, undefined, onApplied);
+        if (run.status !== "running") return finished(-1, run, title, onApplied);
       } catch {
         // 网络抖动，下次再试。
       }
@@ -249,11 +259,11 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       <Ctx.Provider value={actions}>
         {children}
         <Sheet open={!!open} onOpenChange={(o) => !o && close()}>
-          <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
-            <SheetHeader className="border-b">
+          <SheetContent className="flex w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-xl" aria-describedby={undefined}>
+            <SheetHeader className="shrink-0 border-b px-4 py-3">
               <SheetTitle>{open?.title}</SheetTitle>
             </SheetHeader>
-            <div className="flex-1 overflow-auto p-4">
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
               {open && (
                 <PlanFlow
                   key={open.key}
@@ -263,7 +273,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                   runId={open.runId}
                   allowArmed={open.allowArmed}
                   onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied })}
-                  onFinished={open.readOnly ? undefined : (run) => finished(run, open.title, open.then, open.onApplied)}
+                  onFinished={open.readOnly ? undefined : (run) => finished(open.key, run, open.title, open.onApplied)}
                   onClose={close}
                   onBack={
                     open.back

@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { SearchIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { api } from "@/api";
 import { Empty, ErrorNote } from "@/components/common";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Timeline } from "@/types";
 
@@ -21,6 +23,7 @@ export function ServiceTimeline({ name }: { name: string }) {
   const [view, setView] = useState<Timeline>({ items: [], next_before: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [query, setQuery] = useState("");
   const version = useRef(0);
   const path = `/api/services/${encodeURIComponent(name)}/timeline?limit=50`;
 
@@ -55,10 +58,31 @@ export function ServiceTimeline({ name }: { name: string }) {
     }
   };
 
+  const filtered = useMemo(() => {
+    const kw = query.trim().toLowerCase();
+    if (!kw) return view.items;
+    return view.items.filter((item) => {
+      const kindText = KINDS[item.kind] ?? item.kind;
+      return `${kindText} ${item.title} ${item.actor ?? ""}`.toLowerCase().includes(kw);
+    });
+  }, [view.items, query]);
+
   return (
     <div className="grid gap-3">
       <ErrorNote error={error} />
-      {view.items.length ? (
+      {view.items.length > 0 && (
+        <div className="relative w-full sm:w-72">
+          <SearchIcon className="size-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="筛选服务事件"
+            placeholder="搜索事件标题、类型或操作人"
+            className="h-8 pl-8 text-body"
+          />
+        </div>
+      )}
+      {filtered.length ? (
         <Table>
           <TableHeader>
             <TableRow>
@@ -70,7 +94,7 @@ export function ServiceTimeline({ name }: { name: string }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {view.items.map((item, index) => (
+            {filtered.map((item, index) => (
               <TableRow key={`${item.at}-${item.kind}-${index}`}>
                 <TableCell className="whitespace-nowrap">{new Date(item.at).toLocaleString()}</TableCell>
                 <TableCell>{KINDS[item.kind]}</TableCell>
@@ -87,7 +111,7 @@ export function ServiceTimeline({ name }: { name: string }) {
             ))}
           </TableBody>
         </Table>
-      ) : !loading && !error ? <Empty>没有</Empty> : null}
+      ) : !loading && !error ? <Empty>{query.trim() ? "没有匹配的服务事件" : "没有"}</Empty> : null}
       {view.next_before !== null && <Button variant="outline" className="w-fit" disabled={loading} onClick={earlier}>更早</Button>}
     </div>
   );

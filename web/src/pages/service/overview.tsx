@@ -121,7 +121,7 @@ export function ServiceOverviewTab({
           : st?.actual === "stopped"
             ? ("idle" as const)
             : ("bad" as const),
-      note: st ? `${st.actual} (${st.health})` : "未知",
+      note: st ? st.summary || (st.actual === "running" ? "运行中" : st.actual === "stopped" ? "已停止" : st.actual) : "未知",
     },
     {
       label: "域名接入",

@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
-export type ServicePreset = { copy?: string; server?: string; import?: string };
+export type ServicePreset = { copy?: string; server?: string; import?: string; recipe?: string };
 
 export interface ActiveDraft {
   scopeKey: string;

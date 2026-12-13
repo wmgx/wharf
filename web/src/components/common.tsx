@@ -17,7 +17,7 @@ export function serviceTone(svc?: Pick<ServiceView, "status">): { tone: Tone; te
   const s = svc?.status;
   if (!s) return { tone: "idle", text: "未知" };
   const seen = (s.actual === "offline" || s.actual === "unknown") && s.observed_at ? ` · ${ago(s.observed_at)}看到` : "";
-  return { tone: s.tone, text: s.summary + seen };
+  return { tone: s.tone ?? "idle", text: (s.summary ?? s.actual ?? "未知") + seen };
 }
 
 export function liveTone(live?: LiveState | null): { tone: Tone; text: string } {
@@ -95,11 +95,30 @@ export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNod
 }
 
 /** 服务器名：等宽小标签。 */
-export function ServerTag({ name }: { name: string }) {
-  return (
-    <Badge variant="outline" className="font-mono text-xs font-normal text-muted-foreground">
+export function ServerTag({ name, onClick }: { name: string; onClick?: () => void }) {
+  const badge = (
+    <Badge
+      variant="outline"
+      className={cn(
+        "font-mono text-xs font-normal text-muted-foreground",
+        onClick && "cursor-pointer hover:border-foreground/40 hover:text-foreground",
+      )}
+    >
       {name}
     </Badge>
+  );
+  if (!onClick) return badge;
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className="inline-flex text-left cursor-pointer"
+    >
+      {badge}
+    </button>
   );
 }
 

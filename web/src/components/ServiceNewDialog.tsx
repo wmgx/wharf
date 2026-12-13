@@ -15,6 +15,7 @@ import {
   Segmented,
   formatEnv,
   nameFromImage,
+  nameFromRepo,
   portsValid,
   serverOptions,
   toName,
@@ -39,6 +40,12 @@ import {
   canPreviewCopiedCompose,
   inspectComposeCopyRisks,
 } from "@/lib/copyService";
+import {
+  normalizeRecipeId,
+  resolveRecipePatch,
+  type RecipePresetPatch,
+  type ServicePresetField,
+} from "@/lib/servicePreset";
 import { useShell, type ServicePreset } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type {
@@ -62,11 +69,6 @@ const SOURCES: [Kind, string][] = [
   ["package", "代码包"],
   ["import", "已有容器"],
 ];
-
-function nameFromRepo(repo: string): string {
-  const last = repo.trim().replace(/\/+$/, "").split("/").pop() ?? "";
-  return toName(last.replace(/\.git$/, ""));
-}
 
 const targetOfUnmanaged = (u: Unmanaged) => u.project ?? u.container ?? "";
 
@@ -112,8 +114,14 @@ export function ServiceNewDialog({
           : "package"
         : "image";
 
+  const initialRecipeId = normalizeRecipeId(preset.recipe);
   const [kind, setKind] = useState<Kind>(initialKind);
-  const [recipeId, setRecipeId] = useState("custom");
+  const [recipeId, setRecipeId] = useState(initialRecipeId);
+  const editedFieldsRef = useRef<Set<ServicePresetField>>(new Set());
+  const appliedPresetRecipeRef = useRef<string | null>(null);
+  const markEdited = (field: ServicePresetField) => {
+    editedFieldsRef.current.add(field);
+  };
   const [image, setImage] = useState(
     copySrc && "image" in copySrc ? copySrc.image : "",
   );
@@ -256,6 +264,9 @@ export function ServiceNewDialog({
     group,
     ports,
     lan,
+    container,
+    volumes,
+    limits,
     envText,
     hostname,
     unmanagedTarget,
@@ -278,30 +289,63 @@ export function ServiceNewDialog({
     else onClose();
   };
 
+  const applyRecipePatch = (patch: RecipePresetPatch) => {
+    setKind(patch.kind);
+    if (patch.image !== undefined) setImage(patch.image);
+    if (patch.compose !== undefined) setCompose(patch.compose);
+    if (patch.ports !== undefined) {
+      setPorts(patch.ports);
+      setPortsTouched(true);
+    }
+    if (patch.envText !== undefined) setEnvText(patch.envText);
+    if (patch.name !== undefined && !nameTouched) setName(patch.name);
+    if (patch.displayName !== undefined) setDisplayName(patch.displayName);
+    if (patch.group !== undefined) setGroup(patch.group);
+    if (patch.volumes !== undefined) setVolumes(patch.volumes);
+    if (patch.limits !== undefined) setLimits(patch.limits);
+  };
+
+  useEffect(() => {
+    if (!preset.recipe || copy || preset.import) return;
+    const targetId = normalizeRecipeId(preset.recipe);
+    if (targetId === "custom" || appliedPresetRecipeRef.current === targetId) return;
+    const res = resolveRecipePatch(targetId, recipes, editedFieldsRef.current);
+    if (res.status === "loading") return;
+    appliedPresetRecipeRef.current = targetId;
+    if (res.status === "ready") {
+      applyRecipePatch(res.patch);
+      return;
+    }
+    if (res.status === "missing") {
+      setRecipeId("custom");
+      toast.error(`未找到配方 ${preset.recipe}，已切回自定义配置`);
+    }
+  }, [preset.recipe, preset.import, copy, recipes]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleRecipeChange = (val: string) => {
     setRecipeId(val);
-    if (val === "builtin:nginx") {
-      setImage("nginx:alpine");
-      setPorts([{ name: "http", container: 80 }]);
-      setPortsTouched(true);
-      return;
+    appliedPresetRecipeRef.current = val;
+    if (val === "custom") return;
+    const res = resolveRecipePatch(val, recipes, new Set());
+    if (res.status === "ready") {
+      applyRecipePatch(res.patch);
     }
-    if (val === "builtin:redis") {
-      setImage("redis:7-alpine");
-      setPorts([{ name: "redis", container: 6379 }]);
-      setPortsTouched(true);
-      return;
+  };
+
+  const handleKindChange = (k: Kind) => {
+    markEdited("kind");
+    setKind(k);
+    const untouched =
+      !editedFieldsRef.current.has("ports") &&
+      ports.length === 1 &&
+      ports[0].name === "http" &&
+      !ports[0].udp &&
+      !ports[0].host &&
+      [80, 8080].includes(ports[0].container ?? 0);
+    if (untouched && k !== "compose") {
+      setPorts([{ name: "http", container: k === "image" ? 80 : 8080 }]);
     }
-    const found = recipes?.find((r) => r.name === val);
-    if (found?.spec) {
-      if ("image" in found.spec.source) setImage(found.spec.source.image);
-      if (found.spec.ports?.length) {
-        setPorts(found.spec.ports);
-        setPortsTouched(true);
-      }
-      if (found.spec.env) setEnvText(formatEnv(found.spec.env));
-      if (!nameTouched) setName(toName(found.name));
-    }
+    if (untouched && k === "compose") setPorts([]);
   };
 
   const parseDockerRun = async () => {
@@ -369,9 +413,12 @@ export function ServiceNewDialog({
   const composeCopyRisks = useMemo(
     () =>
       isComposeCopy
-        ? inspectComposeCopyRisks(compose, sourceComposeText)
-        : { items: [], hardCollisions: [], fingerprint: "" },
-    [isComposeCopy, compose, sourceComposeText],
+        ? inspectComposeCopyRisks(compose, sourceComposeText, {
+            targetServer: chosenServer,
+            sourceServer: copy?.spec.server,
+          })
+        : { items: [], hardCollisions: [], parseErrors: [], sameServer: true, fingerprint: "" },
+    [isComposeCopy, compose, sourceComposeText, chosenServer, copy?.spec.server],
   );
   const composeCopyGate = useMemo(
     () =>
@@ -416,7 +463,6 @@ export function ServiceNewDialog({
               adopt: preview.adopt,
             },
           ],
-          then: `/services/${encodeURIComponent(preview.name)}`,
           back: () => {},
           onApplied: () => onClose(),
         });
@@ -458,7 +504,6 @@ export function ServiceNewDialog({
     actions.plan({
       title: copy ? `复制并部署 ${svcName}` : `部署 ${svcName}`,
       changes,
-      then: `/services/${encodeURIComponent(svcName)}`,
       back: () => {},
       onApplied: () => onClose(),
     });
@@ -526,9 +571,13 @@ export function ServiceNewDialog({
                       );
                     })}
                   </ul>
-                  {!composeCopyGate.allowed && composeCopyGate.reason === "hard_collision" ? (
+                  {!composeCopyGate.allowed && composeCopyGate.reason === "invalid_yaml" ? (
                     <p className="text-destructive font-medium">
-                      请先在下方 Compose 编辑区修改或移除与原服务冲突的固定端口、绑定目录或容器名，处理后再预览。
+                      Compose YAML 存在语法错误或超出别名限制，请修正后再预览部署。
+                    </p>
+                  ) : !composeCopyGate.allowed && composeCopyGate.reason === "hard_collision" ? (
+                    <p className="text-destructive font-medium">
+                      请先在下方 Compose 编辑区修改与同服原服务冲突的固定端口、绑定目录、共享外部卷或容器名，或切换其他目标服务器后再预览。
                     </p>
                   ) : (
                     <label className="flex items-center gap-2 cursor-pointer text-foreground">
@@ -540,7 +589,7 @@ export function ServiceNewDialog({
                           )
                         }
                       />
-                      <span>我已复核上述 Compose 中的环境变量、端口或挂载配置</span>
+                      <span>我已复核上述 Compose 中的环境变量、端口、挂载或动态配置</span>
                     </label>
                   )}
                 </div>
@@ -555,19 +604,7 @@ export function ServiceNewDialog({
                 <Segmented<Kind>
                   value={kind}
                   options={SOURCES}
-                  onChange={(k) => {
-                    setKind(k);
-                    const untouched =
-                      ports.length === 1 &&
-                      ports[0].name === "http" &&
-                      !ports[0].udp &&
-                      !ports[0].host &&
-                      [80, 8080].includes(ports[0].container ?? 0);
-                    if (untouched && k !== "compose") {
-                      setPorts([{ name: "http", container: k === "image" ? 80 : 8080 }]);
-                    }
-                    if (untouched && k === "compose") setPorts([]);
-                  }}
+                  onChange={handleKindChange}
                 />
               </div>
               <AppSelect
@@ -575,16 +612,16 @@ export function ServiceNewDialog({
                 className="w-full md:hidden"
                 value={kind}
                 options={SOURCES.map(([value, label]) => ({ value, label }))}
-                onValueChange={(v) => setKind(v as Kind)}
+                onValueChange={(v) => handleKindChange(v as Kind)}
               />
             </div>
 
             {kind === "image" && (
               <div className="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
                 {!copy && (
-                  <Field label="快速配方">
+                  <Field label="应用配方">
                     <AppSelect
-                      ariaLabel="快速配方"
+                      ariaLabel="应用配方"
                       value={recipeId}
                       options={recipeOptions}
                       onValueChange={handleRecipeChange}
@@ -598,6 +635,7 @@ export function ServiceNewDialog({
                     placeholder="例如 nginx:alpine 或 ghcr.io/owner/app:1.0"
                     value={image}
                     onChange={(e) => {
+                      markEdited("image");
                       setRecipeId("custom");
                       setImage(e.target.value);
                     }}
@@ -650,17 +688,33 @@ export function ServiceNewDialog({
             )}
 
             {kind === "compose" && (
-              <Field label="compose.yaml" htmlFor="new-svc-compose">
-                <ComposeField
-                  id="new-svc-compose"
-                  placeholder={
-                    "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - 127.0.0.1:8080:80"
-                  }
-                  value={compose}
-                  onChange={onCompose}
-                  info={composeInfo}
-                />
-              </Field>
+              <div className="space-y-2">
+                {!copy && (recipes?.length ?? 0) > 0 && (
+                  <Field label="应用配方">
+                    <AppSelect
+                      ariaLabel="应用配方"
+                      className="sm:w-64"
+                      value={recipeId}
+                      options={recipeOptions}
+                      onValueChange={handleRecipeChange}
+                    />
+                  </Field>
+                )}
+                <Field label="compose.yaml" htmlFor="new-svc-compose">
+                  <ComposeField
+                    id="new-svc-compose"
+                    placeholder={
+                      "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - 127.0.0.1:8080:80"
+                    }
+                    value={compose}
+                    onChange={(text) => {
+                      markEdited("compose");
+                      onCompose(text);
+                    }}
+                    info={composeInfo}
+                  />
+                </Field>
+              </div>
             )}
 
             {kind === "docker-run" && (
@@ -746,6 +800,7 @@ export function ServiceNewDialog({
                         : "自动取镜像名"
                   }
                   onChange={(e) => {
+                    markEdited("name");
                     setNameTouched(true);
                     setName(toName(e.target.value));
                   }}
@@ -761,7 +816,10 @@ export function ServiceNewDialog({
                       id="new-svc-display"
                       value={displayName}
                       placeholder={svcName || "可选"}
-                      onChange={(e) => setDisplayName(e.target.value)}
+                      onChange={(e) => {
+                        markEdited("displayName");
+                        setDisplayName(e.target.value);
+                      }}
                     />
                   </Field>
                   <Field label="服务组（可选）" htmlFor="new-svc-group">
@@ -769,7 +827,10 @@ export function ServiceNewDialog({
                       id="new-svc-group"
                       value={group}
                       placeholder="例如 core / media"
-                      onChange={(e) => setGroup(e.target.value)}
+                      onChange={(e) => {
+                        markEdited("group");
+                        setGroup(e.target.value);
+                      }}
                     />
                   </Field>
                 </div>
@@ -799,6 +860,7 @@ export function ServiceNewDialog({
                     ports={ports}
                     compose={kind === "compose"}
                     onChange={(p) => {
+                      markEdited("ports");
                       setPortsTouched(true);
                       setPorts(p);
                     }}
@@ -807,38 +869,37 @@ export function ServiceNewDialog({
 
                 {kind !== "compose" && (
                   <Field label="局域网绑定" htmlFor="new-svc-lan">
-                    <select
+                    <AppSelect
                       id="new-svc-lan"
-                      className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
-                      value={lan === undefined ? "" : String(lan)}
-                      onChange={(e) =>
-                        setLan(
-                          e.target.value ? e.target.value === "true" : undefined,
-                        )
+                      ariaLabel="局域网绑定"
+                      className="w-full sm:w-64"
+                      value={lan === undefined ? "__inherit__" : String(lan)}
+                      onValueChange={(v) =>
+                        setLan(v === "__inherit__" ? undefined : v === "true")
                       }
-                    >
-                      <option value="">继承服务器</option>
-                      <option value="true">启用</option>
-                      <option value="false">关闭</option>
-                    </select>
+                      options={[
+                        { value: "__inherit__", label: "继承服务器" },
+                        { value: "true", label: "启用" },
+                        { value: "false", label: "关闭" },
+                      ]}
+                    />
                   </Field>
                 )}
 
                 {multiCompose && (
                   <Field label="目标容器" htmlFor="new-svc-container">
-                    <select
+                    <AppSelect
                       id="new-svc-container"
-                      className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                      ariaLabel="目标容器"
+                      className="w-full sm:w-64"
+                      placeholder="请选择"
                       value={selectedContainer ?? ""}
-                      onChange={(e) => setContainer(e.target.value)}
-                    >
-                      <option value="">请选择</option>
-                      {composeInfo.services.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
+                      onValueChange={setContainer}
+                      options={composeInfo.services.map((c) => ({
+                        value: c,
+                        label: c,
+                      }))}
+                    />
                   </Field>
                 )}
 
@@ -855,11 +916,12 @@ export function ServiceNewDialog({
                             variant="ghost"
                             size="xs"
                             className="ml-auto"
-                            onClick={() =>
+                            onClick={() => {
+                              markEdited("volumes");
                               setVolumes(
                                 volumes.filter((x) => x.name !== v.name),
-                              )
-                            }
+                              );
+                            }}
                           >
                             移除
                           </Button>
@@ -877,7 +939,10 @@ export function ServiceNewDialog({
                     className="min-h-20"
                     placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
                     value={envText}
-                    onChange={setEnvText}
+                    onChange={(val) => {
+                      markEdited("envText");
+                      setEnvText(val);
+                    }}
                   />
                 </Field>
 
@@ -905,9 +970,11 @@ export function ServiceNewDialog({
         <DialogFooter className="shrink-0 flex-row items-center justify-end gap-2 border-t px-5 py-2.5">
           {!composeCopyGate.allowed && (
             <span className="mr-auto text-xs text-warning">
-              {composeCopyGate.reason === "hard_collision"
-                ? "请先修改冲突的 Compose 端口/挂载/容器名"
-                : "请先在上方勾选确认 Compose 配置"}
+              {composeCopyGate.reason === "invalid_yaml"
+                ? "Compose YAML 语法有误，请修正后再预览"
+                : composeCopyGate.reason === "hard_collision"
+                  ? "请先修改冲突的 Compose 端口/挂载/容器名"
+                  : "请先在上方勾选确认 Compose 配置"}
             </span>
           )}
           <Button type="button" variant="ghost" onClick={requestClose}>

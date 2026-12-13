@@ -118,7 +118,8 @@ export function NotesPage() {
     });
 
   useEffect(() => {
-    const reqNew = sp.get("new") as KbKind | null;
+    const rawNew = sp.get("new");
+    const reqNew = (rawNew === "note" ? "decision" : rawNew) as KbKind | null;
     if (reqNew && ["handoff", "decision", "incident", "hint"].includes(reqNew)) {
       openNew(reqNew);
       const next = new URLSearchParams(sp);

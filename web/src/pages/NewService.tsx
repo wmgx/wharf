@@ -12,6 +12,7 @@ export function NewServiceRoutePage() {
     copy: params.get("copy") || undefined,
     server: params.get("server") || undefined,
     import: params.get("import") || undefined,
+    recipe: params.get("recipe") || undefined,
   };
 
   useEffect(() => {
@@ -21,7 +22,7 @@ export function NewServiceRoutePage() {
   return (
     <>
       <ServicesPage />
-      <ServiceNewDialog preset={preset} onClose={() => navigate("/services")} />
+      <ServiceNewDialog preset={preset} onClose={() => navigate("/services", { replace: true })} />
     </>
   );
 }

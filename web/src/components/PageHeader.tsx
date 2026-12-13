@@ -92,6 +92,7 @@ export function MultiFilter<T extends string>({
             <label key={o.value} className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent cursor-pointer">
               <Checkbox checked={on} onCheckedChange={(v) => onChange(v ? [...value, o.value] : value.filter((x) => x !== o.value))} />
               <span className="flex-1">{o.label}</span>
+              {o.count != null && <span className="text-meta tabular-nums text-muted-foreground">{o.count}</span>}
             </label>
           );
         })}

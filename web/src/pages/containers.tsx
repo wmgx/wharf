@@ -1,8 +1,8 @@
 import { ConfirmDialog, Row, Rows, Tip } from "@/components/kit";
-import { BoxIcon, DownloadIcon, LayersIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { BoxIcon, CloudIcon, DownloadIcon, LayersIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { Checkbox } from "@/components/ui/checkbox";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "@/api";
 import { useActions } from "@/components/actions";
@@ -12,9 +12,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useStatus } from "@/status";
 import type { ImportPreview, Unmanaged } from "@/types";
+import { EdgeListDialog } from "./edge";
 
 /** 各台在线服务器上没纳管的容器，30 秒刷新一次。 */
 export function useUnmanaged(): { items: Unmanaged[]; reload: () => void } {
@@ -63,7 +65,15 @@ export function UnmanagedList({ items, reload }: { items: Unmanaged[]; reload: (
   // 从"新建 → 导入已有容器"进来（?import=1）：列出所有服务器上的。
   const all = params.get("import") === "1";
   const server = all ? "*" : picked;
-  const close = () => (all ? setParams({}) : setServer(null));
+  const close = () => {
+    if (all) {
+      const next = new URLSearchParams(params);
+      next.delete("import");
+      setParams(next, { replace: true });
+    } else {
+      setServer(null);
+    }
+  };
   if (byServer.size === 0) return null;
   const list = server === "*" ? items : server ? (byServer.get(server) ?? []) : [];
   return (
@@ -94,6 +104,238 @@ export function UnmanagedList({ items, reload }: { items: Unmanaged[]; reload: (
           }}
         />
       )}
+    </>
+  );
+}
+
+/** 服务页顶部「没纳管的」右对齐 Popover（保留真实未纳管容器操作、Cloudflare 导入与扫描）。 */
+export function UnmanagedPopover({
+  items,
+  reload,
+}: {
+  items: Unmanaged[];
+  reload: () => Promise<void> | void;
+}) {
+  const { status, refresh } = useStatus();
+  const [params, setParams] = useSearchParams();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [showIgnored, setShowIgnored] = useState(false);
+  const [importing, setImporting] = useState<Unmanaged | null>(null);
+  const [removing, setRemoving] = useState<Unmanaged | null>(null);
+  const [edgeOpen, setEdgeOpen] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const activeItems = items.filter((u) => !u.ignored);
+  const ignoredItems = items.filter((u) => !!u.ignored);
+  const visibleItems = showIgnored ? ignoredItems : activeItems;
+  const edgeUnmanaged = status?.edge_unmanaged ?? [];
+  const totalCount = activeItems.length + edgeUnmanaged.length;
+
+  useEffect(() => {
+    if (params.get("import") === "1") setOpen(true);
+    if (params.get("edge") === "1") setEdgeOpen(true);
+  }, [params]);
+
+  const clearParam = (key: "import" | "edge") => {
+    if (!params.has(key)) return;
+    const next = new URLSearchParams(params);
+    next.delete(key);
+    setParams(next, { replace: true });
+  };
+
+  const toggleIgnore = async (item: Unmanaged) => {
+    const k = `${item.server}:${target(item)}`;
+    setBusyKey(k);
+    try {
+      await api.post(`/api/servers/${encodeURIComponent(item.server)}/unmanaged/ignore`, {
+        project: item.project,
+        container: item.container,
+        undo: !!item.ignored,
+      });
+      await reload();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const rescan = async () => {
+    setScanning(true);
+    try {
+      await Promise.all([Promise.resolve(reload()), Promise.resolve(refresh())]);
+      toast.success("已刷新未纳管资源");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  return (
+    <>
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (!next) clearParam("import");
+        }}
+      >
+        <PopoverTrigger asChild>
+          <Button ref={triggerRef} type="button" variant="outline" className="gap-1.5">
+            <span>没纳管的</span>
+            {totalCount > 0 && (
+              <Badge variant="secondary" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
+                {totalCount}
+              </Badge>
+            )}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="end"
+          className="w-[min(26rem,calc(100vw-2rem))] p-0"
+          onCloseAutoFocus={(e) => {
+            if (triggerRef.current) {
+              e.preventDefault();
+              triggerRef.current.focus();
+            }
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5 text-body">
+            <span className="font-medium">
+              {showIgnored ? `已忽略（${ignoredItems.length}）` : `未纳管容器（${activeItems.length}）`}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => setShowIgnored((v) => !v)}
+            >
+              {showIgnored ? "返回列表" : `查看已忽略${ignoredItems.length ? ` (${ignoredItems.length})` : ""}`}
+            </Button>
+          </div>
+
+          <div className="max-h-[min(50dvh,20rem)] divide-y overflow-y-auto text-body">
+            {visibleItems.length === 0 ? (
+              <div className="px-3.5 py-5 text-center text-meta text-muted-foreground">
+                {showIgnored ? "没有已忽略的容器" : "当前没有未纳管的容器"}
+              </div>
+            ) : (
+              visibleItems.map((u) => {
+                const k = `${u.server}:${u.project ? "project" : "container"}:${target(u)}`;
+                const itemKey = `${u.server}:${target(u)}`;
+                const imgs = [...new Set(u.containers.map((c) => c.image))].join(", ");
+                const ports = u.containers.flatMap((c) => c.ports ?? []).join(" ");
+                return (
+                  <div key={k} className="flex items-center gap-2 px-3.5 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-medium truncate">{target(u)}</span>
+                        {u.project && <Badge variant="outline" className="shrink-0 text-[10px]">compose · {u.containers.length}</Badge>}
+                      </div>
+                      <div className="text-meta text-muted-foreground truncate">
+                        在 {u.server} · {imgs}{ports ? ` · ${ports}` : ""}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={busyKey === itemKey}
+                      onClick={() => void toggleIgnore(u)}
+                    >
+                      {u.ignored ? "恢复" : "忽略"}
+                    </Button>
+                    {!u.ignored ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          setOpen(false);
+                          setImporting(u);
+                        }}
+                      >
+                        纳管
+                      </Button>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="xs"
+                        onClick={() => {
+                          setOpen(false);
+                          setRemoving(u);
+                        }}
+                      >
+                        删除
+                      </Button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="divide-y border-t bg-muted/20 text-body">
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <CloudIcon className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0">
+                  <div className="truncate">Cloudflare Workers / Pages</div>
+                  <div className="text-meta text-muted-foreground">
+                    {edgeUnmanaged.length > 0 ? `${edgeUnmanaged.length} 个项目未纳管` : "暂无待导入项目"}
+                  </div>
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setOpen(false);
+                  setEdgeOpen(true);
+                }}
+              >
+                {edgeUnmanaged.length > 0 ? "查看并导入" : "查看"}
+              </Button>
+            </div>
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+              <span className="text-muted-foreground">重新扫描服务器</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={scanning}
+                onClick={() => void rescan()}
+              >
+                <RefreshCwIcon className={scanning ? "size-3.5 animate-spin" : "size-3.5"} />
+                {scanning ? "扫描中…" : "扫描"}
+              </Button>
+            </div>
+          </div>
+        </PopoverContent>
+      </Popover>
+
+      {importing && <ImportDialog item={importing} onClose={() => setImporting(null)} />}
+      {removing && (
+        <RemoveDialog
+          item={removing}
+          onClose={() => setRemoving(null)}
+          onDone={() => {
+            setRemoving(null);
+            reload();
+          }}
+        />
+      )}
+      <EdgeListDialog
+        open={edgeOpen}
+        onOpenChange={(next) => {
+          setEdgeOpen(next);
+          if (!next) clearParam("edge");
+        }}
+      />
     </>
   );
 }

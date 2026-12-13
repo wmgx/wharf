@@ -1,9 +1,16 @@
-import { parseCompose } from "@/components/compose";
-import { parseEnv, portsFor } from "@/components/fields";
 import { cleanHow, type BuildHow } from "@/lib/build-how";
+import { digestText, parseCompose, type ComposePortDetail } from "@/lib/compose";
+import { parseEnv, portsFor } from "@/lib/serviceFields";
 import type { Change, PortSpec, ServiceSpec, ServiceView, VolumeSpec } from "@/types";
 
-export type ComposeRiskKind = "fixed_port" | "bind_or_volume" | "inline_env" | "container_name";
+export type ComposeRiskKind =
+  | "parse_error"
+  | "unverified"
+  | "fixed_port"
+  | "bind_or_volume"
+  | "named_volume"
+  | "inline_env"
+  | "container_name";
 
 export interface ComposeCopyRiskItem {
   id: string;
@@ -16,12 +23,14 @@ export interface ComposeCopyRiskItem {
 export interface ComposeCopyRiskReport {
   items: ComposeCopyRiskItem[];
   hardCollisions: ComposeCopyRiskItem[];
+  parseErrors: string[];
+  sameServer: boolean;
   fingerprint: string;
 }
 
 export type ComposeCopyGate =
   | { allowed: true }
-  | { allowed: false; reason: "hard_collision" | "needs_ack" };
+  | { allowed: false; reason: "invalid_yaml" | "hard_collision" | "needs_ack" };
 
 /** 复制非 Compose 服务时强制剥离固定宿主机端口，避免端口冲突。 */
 export function sanitizeCopiedPorts(ports?: PortSpec[] | null): PortSpec[] {
@@ -150,198 +159,73 @@ export function buildDeployServiceChanges(input: BuildDeployServiceChangesInput)
   return changes;
 }
 
-const indentOf = (line: string) => line.length - line.trimStart().length;
-const unquote = (s: string) => s.trim().replace(/^["']|["']$/g, "");
-
-interface ExtraComposeDetails {
-  envEntries: { service: string; raw: string }[];
-  envFiles: { service: string; path: string }[];
-  containerNames: { service: string; name: string }[];
-  publishedPorts: { service: string; host: string; protocol: string }[];
-  volumes: { service: string; source: string; target: string }[];
-}
-
-function scanComposeDetails(text: string): ExtraComposeDetails {
-  const out: ExtraComposeDetails = {
-    envEntries: [],
-    envFiles: [],
-    containerNames: [],
-    publishedPorts: [],
-    volumes: [],
-  };
-
-  let inServices = false;
-  let svcIndent = -1;
-  let service = "";
-  let section: "environment" | "env_file" | "ports" | "volumes" | null = null;
-  let sectionIndent = -1;
-  let pendingPublished: string | undefined;
-  let pendingProtocol = "tcp";
-  let pendingVolSource: string | undefined;
-  let pendingVolTarget: string | undefined;
-
-  const flushPending = () => {
-    if (section === "ports" && pendingPublished) {
-      out.publishedPorts.push({
-        service,
-        host: pendingPublished,
-        protocol: pendingProtocol,
-      });
-    }
-    if (section === "volumes" && pendingVolSource) {
-      out.volumes.push({
-        service,
-        source: pendingVolSource,
-        target: pendingVolTarget ?? "",
-      });
-    }
-    pendingPublished = undefined;
-    pendingProtocol = "tcp";
-    pendingVolSource = undefined;
-    pendingVolTarget = undefined;
-  };
-
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.replace(/\s+#.*$/, "");
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const indent = indentOf(line);
-
-    if (indent === 0) {
-      flushPending();
-      inServices = trimmed === "services:";
-      svcIndent = -1;
-      service = "";
-      section = null;
-      sectionIndent = -1;
-      continue;
-    }
-    if (!inServices) continue;
-
-    if (svcIndent < 0) svcIndent = indent;
-    if (indent === svcIndent) {
-      flushPending();
-      service = unquote(trimmed.replace(/:$/, ""));
-      section = null;
-      sectionIndent = -1;
-      continue;
-    }
-
-    if (section && indent <= sectionIndent) {
-      flushPending();
-      section = null;
-    }
-
-    if (!section) {
-      const m = /^([a-z_]+):\s*(.*)$/.exec(trimmed);
-      if (!m) continue;
-      const [, key, rest] = m;
-      if (key === "container_name" && rest) {
-        out.containerNames.push({ service, name: unquote(rest) });
-      } else if (key === "env_file" && rest && !rest.startsWith("[")) {
-        out.envFiles.push({ service, path: unquote(rest) });
-      } else if (key === "environment" || key === "env_file" || key === "ports" || key === "volumes") {
-        section = key;
-        sectionIndent = indent;
-        if (rest && rest !== "[]" && rest !== "{}") {
-          // 行内 JSON/数组写法，如 environment: ["API_KEY=demo"] 或 ports: ["20000:80"]
-          const inner = rest.replace(/^\[|\]$/g, "").split(",").map(unquote).filter(Boolean);
-          for (const item of inner) {
-            if (key === "environment") out.envEntries.push({ service, raw: item });
-            if (key === "env_file") out.envFiles.push({ service, path: item });
-          }
-        }
-      }
-      continue;
-    }
-
-    if (section === "environment") {
-      if (trimmed === "[]" || trimmed === "{}") continue;
-      if (trimmed.startsWith("- ")) {
-        out.envEntries.push({ service, raw: unquote(trimmed.slice(2)) });
-      } else {
-        out.envEntries.push({ service, raw: trimmed });
-      }
-      continue;
-    }
-
-    if (section === "env_file") {
-      if (trimmed === "[]" || trimmed === "{}") continue;
-      const val = unquote(trimmed.startsWith("- ") ? trimmed.slice(2) : trimmed);
-      if (val) out.envFiles.push({ service, path: val });
-      continue;
-    }
-
-    const item = trimmed.startsWith("- ") ? trimmed.slice(2).trim() : null;
-    if (item !== null) flushPending();
-    const kv = /^([a-z_]+):\s*(.*)$/.exec(item ?? trimmed);
-
-    if (section === "ports") {
-      if (kv) {
-        if (kv[1] === "published" && kv[2]) pendingPublished = unquote(kv[2]);
-        if (kv[1] === "protocol" && kv[2]) pendingProtocol = unquote(kv[2]).toLowerCase();
-      } else if (item) {
-        const cleaned = unquote(item);
-        const [addrProto] = cleaned.split("/");
-        const proto = cleaned.toLowerCase().includes("/udp") ? "udp" : "tcp";
-        const parts = addrProto.split(":");
-        if (parts.length >= 2) {
-          const host = parts[parts.length - 2];
-          if (host) out.publishedPorts.push({ service, host, protocol: proto });
-        }
-      }
-      continue;
-    }
-
-    if (section === "volumes") {
-      if (kv) {
-        if (kv[1] === "source" && kv[2]) pendingVolSource = unquote(kv[2]);
-        if (kv[1] === "target" && kv[2]) pendingVolTarget = unquote(kv[2]);
-      } else if (item) {
-        const parts = unquote(item).split(":");
-        if (parts.length >= 2) {
-          out.volumes.push({ service, source: parts[0], target: parts[1] });
-        }
-      }
-    }
+function portLabel(p: ComposePortDetail): string {
+  const proto = p.udp ? "udp" : "tcp";
+  const hostText = p.hostEnd && p.hostEnd !== p.host ? `${p.host}-${p.hostEnd}` : `${p.host}`;
+  if (p.container != null) {
+    const containerText =
+      p.containerEnd && p.containerEnd !== p.container ? `${p.container}-${p.containerEnd}` : `${p.container}`;
+    return `固定宿主端口 ${hostText} → ${containerText}/${proto}（${p.service}）`;
   }
-  flushPending();
-  return out;
+  return `固定宿主端口 ${hostText}/${proto}（${p.service}）`;
 }
 
-function collectRiskItems(composeText: string): ComposeCopyRiskItem[] {
-  if (!composeText.trim()) return [];
-  const parsed = parseCompose(composeText);
-  const extra = scanComposeDetails(composeText);
+function portsOverlap(a: ComposePortDetail, b: ComposePortDetail): boolean {
+  if (a.host == null || b.host == null) return false;
+  if (Boolean(a.udp) !== Boolean(b.udp)) return false;
+  const aEnd = a.hostEnd ?? a.host;
+  const bEnd = b.hostEnd ?? b.host;
+  return a.host <= bEnd && b.host <= aEnd;
+}
+
+function collectRiskItems(parsed: ReturnType<typeof parseCompose>): {
+  items: ComposeCopyRiskItem[];
+  staticPorts: Map<string, ComposePortDetail>;
+} {
   const items: ComposeCopyRiskItem[] = [];
   const seen = new Set<string>();
+  const staticPorts = new Map<string, ComposePortDetail>();
   const push = (item: ComposeCopyRiskItem) => {
     if (seen.has(item.id)) return;
     seen.add(item.id);
     items.push(item);
   };
 
-  for (const p of parsed.ports) {
-    const proto = p.udp ? "udp" : "tcp";
+  for (const err of parsed.errors) {
     push({
-      id: `fixed_port:${p.service}:${p.host}/${proto}`,
-      kind: "fixed_port",
-      service: p.service,
-      label: `固定宿主端口 ${p.host} → ${p.container}/${proto}（${p.service}）`,
-      collisionKey: `fixed_port:${p.host}/${proto}`,
-    });
-  }
-  for (const p of extra.publishedPorts) {
-    push({
-      id: `fixed_port:${p.service}:${p.host}/${p.protocol}`,
-      kind: "fixed_port",
-      service: p.service,
-      label: `固定宿主端口 ${p.host}/${p.protocol}（${p.service}）`,
-      collisionKey: `fixed_port:${p.host}/${p.protocol}`,
+      id: `parse_error:${digestText(err)}`,
+      kind: "parse_error",
+      service: "compose",
+      label: `YAML 解析失败，无法核实风险：${err}`,
     });
   }
 
-  for (const c of extra.containerNames) {
+  for (const uv of parsed.unverified) {
+    push({
+      id: `unverified:${uv.id}`,
+      kind: "unverified",
+      service: uv.service,
+      label: `无法静态核实：${uv.reason}`,
+    });
+  }
+
+  for (const p of parsed.portDetails) {
+    if (p.dynamic || p.unparsed || p.host == null) continue;
+    const proto = p.udp ? "udp" : "tcp";
+    const hostSpan = p.hostEnd && p.hostEnd !== p.host ? `${p.host}-${p.hostEnd}` : `${p.host}`;
+    const id = `fixed_port:${p.service}:${hostSpan}/${proto}`;
+    staticPorts.set(id, p);
+    push({
+      id,
+      kind: "fixed_port",
+      service: p.service,
+      label: portLabel(p),
+      collisionKey: `fixed_port:${hostSpan}/${proto}`,
+    });
+  }
+
+  for (const c of parsed.containerNames) {
+    if (c.dynamic) continue;
     push({
       id: `container_name:${c.service}:${c.name}`,
       kind: "container_name",
@@ -351,28 +235,46 @@ function collectRiskItems(composeText: string): ComposeCopyRiskItem[] {
     });
   }
 
-  for (const v of [...parsed.volumes, ...extra.volumes]) {
-    const isBind = v.source.startsWith("/") || v.source.startsWith(".") || v.source.startsWith("~");
-    const kindLabel = isBind ? "宿主机绑定目录" : "命名卷挂载";
+  for (const v of parsed.volumes) {
+    if (v.kind === "tmpfs" || v.kind === "anonymous" || v.dynamic || v.unparsed) continue;
+    if (v.kind === "bind") {
+      push({
+        id: `bind:${v.service}:${v.source}->${v.target}`,
+        kind: "bind_or_volume",
+        service: v.service,
+        label: `宿主机绑定目录 ${v.source} → ${v.target || "(容器内)"}（${v.service}）`,
+        collisionKey: `bind:${v.source}`,
+      });
+    } else if (v.kind === "external_named") {
+      const extKey = v.externalName ?? v.source;
+      push({
+        id: `ext_vol:${v.service}:${extKey}->${v.target}`,
+        kind: "bind_or_volume",
+        service: v.service,
+        label: `共享外部卷 ${extKey} → ${v.target || "(容器内)"}（${v.service}）`,
+        collisionKey: `ext_vol:${extKey}`,
+      });
+    } else if (v.kind === "named") {
+      push({
+        id: `named_vol:${v.service}:${v.source}->${v.target}`,
+        kind: "named_volume",
+        service: v.service,
+        label: `项目命名卷 ${v.source} → ${v.target || "(容器内)"}（${v.service}，随新服务项目自动隔离）`,
+      });
+    }
+  }
+
+  for (const env of parsed.envEntries) {
     push({
-      id: `volume:${v.service}:${v.source}->${v.target}`,
-      kind: "bind_or_volume",
-      service: v.service,
-      label: `${kindLabel} ${v.source} → ${v.target || "(容器内)"}（${v.service}）`,
-      collisionKey: `volume:${v.source}`,
+      id: `inline_env:${env.service}:${env.key}`,
+      kind: "inline_env",
+      service: env.service,
+      label: `内联环境变量 ${env.key}（${env.service}）`,
     });
   }
 
-  for (const env of extra.envEntries) {
-    const key = env.raw.split(/[=:]/, 1)[0]?.trim() || env.raw;
-    push({
-      id: `inline_env:${env.service}:${key}`,
-      kind: "inline_env",
-      service: env.service,
-      label: `内联环境变量 ${key}（${env.service}）`,
-    });
-  }
-  for (const ef of extra.envFiles) {
+  for (const ef of parsed.envFiles) {
+    if (ef.dynamic) continue;
     push({
       id: `env_file:${ef.service}:${ef.path}`,
       kind: "inline_env",
@@ -381,38 +283,76 @@ function collectRiskItems(composeText: string): ComposeCopyRiskItem[] {
     });
   }
 
-  return items;
+  return { items, staticPorts };
 }
 
-/** 扫描复制的 Compose 文本，识别固定端口、绑定挂载/数据卷、内联环境变量和固定容器名。 */
+export interface InspectComposeCopyOptions {
+  targetServer?: string;
+  sourceServer?: string;
+}
+
+/**
+ * 扫描复制的 Compose 文本，识别固定端口、绑定目录/共享外部卷/隔离命名卷、
+ * 内联环境变量与固定容器名；区分同服与跨服，并将 YAML 解析失败或动态值标记为未核实。
+ */
 export function inspectComposeCopyRisks(
   composeText: string,
   sourceComposeText?: string,
+  opts?: InspectComposeCopyOptions,
 ): ComposeCopyRiskReport {
-  const items = collectRiskItems(composeText);
-  const sourceCollisionKeys = new Set(
-    sourceComposeText
-      ? collectRiskItems(sourceComposeText)
-          .map((i) => i.collisionKey)
-          .filter((k): k is string => Boolean(k))
-      : [],
+  const parsed = parseCompose(composeText);
+  const { items, staticPorts } = collectRiskItems(parsed);
+  const sameServer = !opts?.targetServer || !opts?.sourceServer || opts.targetServer === opts.sourceServer;
+
+  let hardCollisions: ComposeCopyRiskItem[] = [];
+  if (sameServer && sourceComposeText) {
+    const srcParsed = parseCompose(sourceComposeText);
+    const { items: srcItems, staticPorts: srcPorts } = collectRiskItems(srcParsed);
+    const srcKeys = new Set(srcItems.map((i) => i.collisionKey).filter((k): k is string => Boolean(k)));
+    const srcPortList = [...srcPorts.values()];
+
+    hardCollisions = items.filter((item) => {
+      if (item.kind === "fixed_port") {
+        const curPort = staticPorts.get(item.id);
+        return Boolean(curPort && srcPortList.some((sp) => portsOverlap(curPort, sp)));
+      }
+      return Boolean(item.collisionKey && srcKeys.has(item.collisionKey));
+    });
+  }
+
+  const hardIds = new Set(hardCollisions.map((h) => h.id));
+  const fingerprint = digestText(
+    JSON.stringify({
+      sameServer,
+      target: opts?.targetServer ?? "",
+      digest: parsed.contentDigest,
+      ids: items.map((i) => `${i.id}:${hardIds.has(i.id) ? "hard" : "warn"}`).sort(),
+    }),
   );
-  const hardCollisions = sourceComposeText
-    ? items.filter((i) => i.collisionKey && sourceCollisionKeys.has(i.collisionKey))
-    : [];
-  const fingerprint = items.map((i) => i.id).sort().join("|");
-  return { items, hardCollisions, fingerprint };
+
+  return {
+    items,
+    hardCollisions,
+    parseErrors: parsed.errors,
+    sameServer,
+    fingerprint,
+  };
 }
 
 /**
  * 复制 Compose 服务预览门禁：
- * - 存在与原服务完全一致的硬冲突（相同宿主机端口/挂载源/容器名）时，禁止预览；
- * - 其余待复核项（内联环境变量或修改后仍含端口/卷）需用户显式勾选已复核。
+ * - YAML 解析出错或别名超限时直接禁止预览；
+ * - 同服存在端口/绑定目录/外部共享卷/固定容器名冲突时禁止预览；
+ * - 含任意未核实项或待复核风险（包括项目命名卷、环境变量、跨服端口等）需显式勾选确认；
+ * - 任何内容（含环境变量值）或目标服务器变更均自动改变 fingerprint 并失效旧确认。
  */
 export function canPreviewCopiedCompose(
   risks: ComposeCopyRiskReport,
   acknowledgedFingerprint: string | null,
 ): ComposeCopyGate {
+  if (risks.parseErrors.length > 0) {
+    return { allowed: false, reason: "invalid_yaml" };
+  }
   if (risks.hardCollisions.length > 0) {
     return { allowed: false, reason: "hard_collision" };
   }

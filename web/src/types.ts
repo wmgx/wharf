@@ -632,11 +632,17 @@ export interface PublicServiceView {
   source: Record<string, unknown>;
   config: Record<string, unknown>;
   note: string;
+  binding_count?: number;
   bindings: PublicServiceBindingView[];
   dry_run?: boolean;
   created_at: string;
   updated_at: string;
 }
+
+export type PublicServiceSummaryView = Omit<PublicServiceView, "bindings"> & {
+  binding_count?: number;
+  bindings?: PublicServiceBindingView[];
+};
 
 export interface PublicServiceUsageItem {
   provider: string;
