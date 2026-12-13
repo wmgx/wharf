@@ -389,6 +389,7 @@ export function ServiceNewDialog({
             },
           ],
           then: `/services/${encodeURIComponent(preview.name)}`,
+          back: () => {},
           onApplied: () => onClose(),
         });
       } catch (e) {
@@ -451,6 +452,7 @@ export function ServiceNewDialog({
       title: copy ? `复制并部署 ${svcName}` : `部署 ${svcName}`,
       changes,
       then: `/services/${encodeURIComponent(svcName)}`,
+      back: () => {},
       onApplied: () => onClose(),
     });
   };
