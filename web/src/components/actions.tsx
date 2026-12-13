@@ -80,6 +80,7 @@ type Open = {
   serviceAction?: ServiceAction;
   allowArmed?: boolean;
   runId?: string;
+  readOnly?: boolean;
   then?: string;
   back?: string | (() => void);
   onApplied?: () => void;
@@ -97,6 +98,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   const [pruning, setPruning] = useState<string | null>(null);
   const [armed, setArmed] = useState<ArmedApplyView | null>(null);
   const seq = useRef(0);
+  const finishedIdsRef = useRef<Set<string>>(new Set());
   const [running, setRunning] = useState<{ runId: string; title: string; onApplied?: () => void } | null>(null);
 
   const refreshArmed = useCallback(() => {
@@ -113,6 +115,8 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
 
   const finished = useCallback(
     (run: Run, title: string, then?: string, onApplied?: () => void) => {
+      if (finishedIdsRef.current.has(run.run_id)) return;
+      finishedIdsRef.current.add(run.run_id);
       setRunning(null);
       refresh();
       refreshArmed();
@@ -208,7 +212,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       setOpen({ key: ++seq.current, title, runId });
       setRunning({ runId, title });
     },
-    view: (runId, title) => setOpen({ key: ++seq.current, title, runId }),
+    view: (runId, title) => setOpen({ key: ++seq.current, title, runId, readOnly: true }),
   };
 
   const confirmPrune = async (server: string) => {
@@ -259,7 +263,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                   runId={open.runId}
                   allowArmed={open.allowArmed}
                   onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied })}
-                  onFinished={(run) => finished(run, open.title, open.then, open.onApplied)}
+                  onFinished={open.readOnly ? undefined : (run) => finished(run, open.title, open.then, open.onApplied)}
                   onClose={close}
                   onBack={
                     open.back

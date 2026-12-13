@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCwIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -10,6 +10,12 @@ import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import {
+  buildServicesQueryParam,
+  getVisibleMultiLogs,
+  resolveSelectedServices,
+  selectionKeyOf,
+} from "@/lib/observeLogsState";
 import { cn, FILL_LOG } from "@/lib/utils";
 import { useStatus } from "@/status";
 
@@ -29,9 +35,17 @@ export function ObserveLogsPanel() {
   const [selected, setSelected] = useState<string[]>([]);
   const [excludeWord, setExcludeWord] = useState("");
   const [tail, setTail] = useState(200);
-  const [multiData, setMultiData] = useState<MultiLogsResponse | null>(null);
+  const [multiResult, setMultiResult] = useState<{
+    key: string;
+    data: MultiLogsResponse;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const initializedRef = useRef(false);
+  const currentKey = selectionKeyOf(selected, tail);
+  const activeKeyRef = useRef(currentKey);
+  activeKeyRef.current = currentKey;
+  const activeMultiData = getVisibleMultiLogs(multiResult, currentKey);
 
   const requestedNames = useMemo(
     () =>
@@ -52,27 +66,25 @@ export function ObserveLogsPanel() {
 
   useEffect(() => {
     if (!status) return;
-    if (querySvcs != null) {
-      const valid = requestedNames.filter((n) => services.some((s) => s.name === n)).slice(0, 10);
-      setSelected(valid);
-      return;
-    }
     setSelected((prev) => {
-      const kept = prev.filter((n) => services.some((s) => s.name === n));
-      if (kept.length > 0) return kept;
-      return services.slice(0, 2).map((s) => s.name);
+      const next = resolveSelectedServices({
+        querySvcs,
+        allServiceNames: services.map((s) => s.name),
+        prevSelected: prev,
+        initialized: initializedRef.current,
+      });
+      initializedRef.current = next.initialized;
+      return next.selected;
     });
-  }, [status, querySvcs, requestedNames, services]);
+  }, [status, querySvcs, services]);
 
   const syncSelected = (next: string[]) => {
+    initializedRef.current = true;
     setSelected(next);
+    setError(null);
     const p = new URLSearchParams(sp);
     p.set("tab", "logs");
-    if (next.length > 0) {
-      p.set("services", next.join(","));
-    } else {
-      p.delete("services");
-    }
+    p.set("services", buildServicesQueryParam(next));
     setSp(p, { replace: true });
   };
 
@@ -90,8 +102,9 @@ export function ObserveLogsPanel() {
 
   const fetchMulti = useCallback(
     async (signal?: AbortSignal) => {
+      const reqKey = selectionKeyOf(selected, tail);
       if (selected.length < 2) {
-        setMultiData(null);
+        setMultiResult(null);
         setError(null);
         return;
       }
@@ -103,12 +116,15 @@ export function ObserveLogsPanel() {
           `/api/logs/services?services=${list}&tail=${tail}`,
           { signal },
         );
-        if (!signal?.aborted) {
-          setMultiData(res);
+        if (!signal?.aborted && activeKeyRef.current === reqKey) {
+          setMultiResult({ key: reqKey, data: res });
         }
       } catch (e) {
         if (!signal?.aborted && (e as { name?: string })?.name !== "AbortError") {
-          setError(e);
+          if (activeKeyRef.current === reqKey) {
+            setMultiResult((prev) => (prev?.key === reqKey ? null : prev));
+            setError(e);
+          }
         }
       } finally {
         if (!signal?.aborted) setLoading(false);
@@ -119,10 +135,11 @@ export function ObserveLogsPanel() {
 
   useEffect(() => {
     if (selected.length < 2) {
-      setMultiData(null);
+      setMultiResult(null);
       setError(null);
       return;
     }
+    setError(null);
     const ctrl = new AbortController();
     fetchMulti(ctrl.signal);
     const timer = window.setInterval(() => fetchMulti(ctrl.signal), 15000);
@@ -133,16 +150,16 @@ export function ObserveLogsPanel() {
   }, [selected, fetchMulti]);
 
   const filteredMultiText = useMemo(() => {
-    const raw = multiData?.logs ?? "";
+    const raw = activeMultiData?.logs ?? "";
     const ex = excludeWord.trim().toLowerCase();
-    if (!raw) return loading ? "# 正在拉取聚合日志…" : "# 暂无日志输出";
+    if (!raw) return loading ? "# 正在拉取聚合日志…" : error ? "# 聚合日志拉取失败" : "# 暂无日志输出";
     if (!ex) return raw;
     const kept = raw
       .split("\n")
       .filter((line) => !line.toLowerCase().includes(ex))
       .join("\n");
     return kept || "# 过滤后无匹配日志行";
-  }, [multiData?.logs, excludeWord, loading]);
+  }, [activeMultiData?.logs, excludeWord, loading, error]);
 
   return (
     <div className="space-y-3">
@@ -256,9 +273,9 @@ export function ObserveLogsPanel() {
 
       <ErrorNote error={error} />
 
-      {!!multiData?.warnings?.length && (
+      {!!activeMultiData?.warnings?.length && (
         <div role="status" className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
-          {multiData.warnings.join("；")}
+          {activeMultiData.warnings.join("；")}
         </div>
       )}
 

@@ -1,12 +1,21 @@
 import { useActions } from "@/components/actions";
 import { ArrowLeftIcon, CheckIcon, CircleIcon, LoaderIcon, MinusIcon, ShieldAlertIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, ApiError } from "@/api";
+import { api } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  computePlanProtection,
+  createReplanResetState,
+  executeApplyFlow,
+  isNoteDirty,
+  nextPollDelayMs,
+  recheckSubmittedPlan,
+  type PlanReqBody,
+} from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
 import type { Change, Plan, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus } from "@/types";
 import type { FieldChange } from "@/types.gen";
@@ -102,8 +111,13 @@ export function PlanFlow({
   const [stage, setStage] = useState<Stage>(runId ? "running" : "planning");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [run, setRun] = useState<Run | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(runId ?? null);
   const [error, setError] = useState<unknown>(null);
-  const [unknownResult, setUnknownResult] = useState(false);
+  const [runPollError, setRunPollError] = useState<unknown>(null);
+  const [uncertainPlanId, setUncertainPlanId] = useState<string | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const [replanNotice, setReplanNotice] = useState<string | null>(null);
+  const [pollNonce, setPollNonce] = useState(0);
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set());
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteText, setNoteText] = useState("");
@@ -111,101 +125,173 @@ export function PlanFlow({
   const isProtected = Boolean(protection);
   const [armedOpt, setArmedOpt] = useState(isProtected);
   const started = useRef(false);
+  const finishedNotifiedRef = useRef<Set<string>>(new Set());
+  const onStartedRef = useRef(onStarted);
+  onStartedRef.current = onStarted;
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
+
+  const buildPlanBody = useCallback(
+    (note?: string): PlanReqBody => {
+      const base: PlanReqBody = protection
+        ? { protection }
+        : serviceAction
+          ? { service_action: serviceAction }
+          : { changes: changes ?? [] };
+      return note ? { ...base, note } : base;
+    },
+    [changes, protection, serviceAction],
+  );
+
+  const applyRunSnapshot = useCallback((next: Run) => {
+    setRun(next);
+    setActiveRunId(next.run_id);
+    setRunPollError(null);
+    if (next.status !== "running") {
+      setStage("done");
+      if (!finishedNotifiedRef.current.has(next.run_id)) {
+        finishedNotifiedRef.current.add(next.run_id);
+        onFinishedRef.current?.(next);
+      }
+    } else {
+      setStage("running");
+    }
+  }, []);
 
   useEffect(() => {
     if (started.current) return;
     started.current = true;
     if (runId) {
-      api.run(runId).then(setRun).catch(setError);
+      setActiveRunId(runId);
+      api
+        .run(runId)
+        .then(applyRunSnapshot)
+        .catch((e) => setRunPollError(e));
       return;
     }
-    const body = protection
-      ? { protection }
-      : serviceAction
-        ? { service_action: serviceAction }
-        : { changes: changes ?? [] };
     api
-      .planReq(body)
+      .planReq(buildPlanBody())
       .then((p) => {
         setPlan(p);
+        setNoteText(p.note ?? "");
         setStage("review");
       })
       .catch(setError);
-  }, [changes, protection, serviceAction, runId]);
+  }, [runId, buildPlanBody, applyRunSnapshot]);
 
   useEffect(() => {
-    if (!run) return;
-    if (run.status !== "running") {
-      setStage("done");
-      return;
-    }
-    const t = setTimeout(async () => {
-      try {
-        const next = await api.run(run.run_id);
-        setRun(next);
-        if (next.status !== "running") onFinished?.(next);
-      } catch (e) {
-        setError(e);
-      }
-    }, 800);
-    return () => clearTimeout(t);
-  }, [run, onFinished]);
+    if (stage !== "running" || !activeRunId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
 
-  const needs = plan?.needs_confirm ?? [];
-  const hasIrreversible = (plan?.items ?? []).some((it) =>
-    (it.impacts ?? []).some((k) => k === "remove" || k === "data_loss" || k === "overwrite")
-  );
-  const canArm = isProtected || (allowArmed && !hasIrreversible);
-  const useArmed = isProtected || (canArm && armedOpt);
+    const tick = async () => {
+      try {
+        const next = await api.run(activeRunId);
+        if (cancelled) return;
+        failures = 0;
+        applyRunSnapshot(next);
+        if (next.status === "running") {
+          timer = setTimeout(tick, nextPollDelayMs(0));
+        }
+      } catch (e) {
+        if (cancelled) return;
+        failures += 1;
+        setRunPollError(e);
+        timer = setTimeout(tick, nextPollDelayMs(failures));
+      }
+    };
+
+    timer = setTimeout(tick, nextPollDelayMs(0));
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeRunId, stage, pollNonce, applyRunSnapshot]);
+
+  const noteDirty = isNoteDirty(plan, noteText);
+  const { needs, canArm, useArmed } = computePlanProtection(plan, isProtected, allowArmed, armedOpt);
   const allConfirmed = needs.every((a) => confirmed.has(a));
+  const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
-    if (!plan || applying) return;
+    if (!plan || applying || (!noteDirty && applyLocked)) return;
     setApplying(true);
     setError(null);
-    setUnknownResult(false);
+    setReplanNotice(null);
     try {
-      let targetPlan = plan;
-      const trimmedNote = noteText.trim();
-      if (trimmedNote && trimmedNote !== (plan.note ?? "")) {
-        const body = protection
-          ? { protection, note: trimmedNote }
-          : serviceAction
-            ? { service_action: serviceAction, note: trimmedNote }
-            : { changes: changes ?? [], note: trimmedNote };
-        targetPlan = await api.planReq(body);
-        setPlan(targetPlan);
-      }
-      const { run_id } = await api.applyReq({
-        plan_id: targetPlan.plan_id,
-        confirm: targetPlan.needs_confirm ?? [],
-        ...(useArmed ? { confirm_within_secs: 180 } : {}),
+      const outcome = await executeApplyFlow({
+        plan,
+        noteText,
+        confirmed,
+        isProtected,
+        allowArmed,
+        armedOpt,
+        buildPlanBody,
+        deps: {
+          planReq: api.planReq,
+          applyReq: api.applyReq,
+          getRun: api.run,
+          listRecentRuns: (limit = 20) => api.get<Run[]>(`/api/runs?limit=${limit}`),
+        },
+        onStarted: (id) => onStartedRef.current?.(id),
       });
-      onStarted?.(run_id);
-      setStage("running");
-      setRun(await api.run(run_id));
-    } catch (e) {
-      const isTimeoutOrNet = e instanceof ApiError && (e.status === 0 || e.status === 504 || e.status === 502);
-      if (isTimeoutOrNet) {
-        // 超时或网络断开：先回查最近运行，禁止盲目重复提交
-        try {
-          const recent = await api.get<Run[]>("/api/runs?limit=5");
-          const matched = recent.find((r) => r.plan_id === plan.plan_id);
-          if (matched) {
-            onStarted?.(matched.run_id);
-            setStage(matched.status === "running" ? "running" : "done");
-            setRun(matched);
-            if (matched.status !== "running") onFinished?.(matched);
-            return;
-          }
-          setUnknownResult(true);
-        } catch {
-          setUnknownResult(true);
+
+      switch (outcome.kind) {
+        case "replanned": {
+          const reset = createReplanResetState(outcome.plan, isProtected);
+          setPlan(reset.plan);
+          setNoteText(reset.plan.note ?? "");
+          setConfirmed(reset.confirmed);
+          setArmedOpt(reset.armedOpt);
+          setStage(reset.stage);
+          setUncertainPlanId(null);
+          setReplanNotice(reset.replanNotice);
+          return;
         }
+        case "replan_failed":
+        case "apply_failed":
+          setError(outcome.error);
+          return;
+        case "recovered":
+        case "run_loaded":
+          setUncertainPlanId(null);
+          applyRunSnapshot(outcome.run);
+          return;
+        case "uncertain":
+          setUncertainPlanId(outcome.planId);
+          setError(outcome.error);
+          return;
+        case "run_read_failed":
+          setUncertainPlanId(null);
+          setActiveRunId(outcome.runId);
+          setStage("running");
+          setRunPollError(outcome.error);
+          return;
       }
-      setError(e);
     } finally {
       setApplying(false);
+    }
+  };
+
+  const recheckUnknown = async () => {
+    if (!uncertainPlanId || rechecking) return;
+    setRechecking(true);
+    setError(null);
+    try {
+      const outcome = await recheckSubmittedPlan(
+        uncertainPlanId,
+        (limit = 20) => api.get<Run[]>(`/api/runs?limit=${limit}`),
+      );
+      if (outcome.kind === "found") {
+        setUncertainPlanId(null);
+        onStartedRef.current?.(outcome.run.run_id);
+        applyRunSnapshot(outcome.run);
+      } else if (outcome.kind === "error") {
+        setError(outcome.error);
+      }
+    } finally {
+      setRechecking(false);
     }
   };
 
@@ -220,14 +306,22 @@ export function PlanFlow({
           正在对比配置和现实…
         </p>
       )}
-      <ErrorNote error={error} />
-      {unknownResult && (
+      <ErrorNote error={error ?? runPollError} />
+      {replanNotice && stage === "review" && (
+        <Notice kind="warn">{replanNotice}</Notice>
+      )}
+      {applyLocked && (
         <Notice kind="warn">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>提交响应超时，执行结果未知。请先在操作记录中确认状态，勿重复提交。</span>
-            <Button size="xs" variant="outline" onClick={() => { onClose?.(); nav("/observe?tab=runs"); }}>
-              查看操作记录
-            </Button>
+            <span>提交响应超时，执行结果未知（计划 {uncertainPlanId}）。已禁用重复提交，请先回查状态。</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="xs" variant="outline" disabled={rechecking} onClick={recheckUnknown}>
+                {rechecking ? "回查中…" : "重新回查状态"}
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => { onClose?.(); nav("/observe?tab=runs"); }}>
+                查看操作记录
+              </Button>
+            </div>
           </div>
         </Notice>
       )}
@@ -290,8 +384,16 @@ export function PlanFlow({
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button disabled={!allConfirmed || applying} onClick={apply}>
-              {applying ? "提交中…" : useArmed ? "带保险执行" : needs.length ? "确认并执行" : "确认执行"}
+            <Button disabled={applying || (!noteDirty && (!allConfirmed || applyLocked))} onClick={apply}>
+              {applying
+                ? "提交中…"
+                : noteDirty
+                  ? "更新备注并重新预览"
+                  : useArmed
+                    ? "带保险执行"
+                    : needs.length
+                      ? "确认并执行"
+                      : "确认执行"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length === 0 && onClose && (
@@ -301,8 +403,20 @@ export function PlanFlow({
       )}
 
       {run && <RunView run={run} />}
-      {(run?.status === "running" || stage === "done") && (
+      {(stage === "running" || stage === "done") && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t">
+          {stage === "running" && activeRunId && runPollError != null && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRunPollError(null);
+                setPollNonce((n) => n + 1);
+              }}
+            >
+              重试读取
+            </Button>
+          )}
           {run?.status === "running" && (
             <Button variant="outline" size="sm" className="text-destructive" onClick={() => api.cancelRun(run.run_id).catch(setError)}>
               取消执行

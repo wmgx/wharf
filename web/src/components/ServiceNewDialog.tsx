@@ -15,13 +15,12 @@ import {
   Segmented,
   formatEnv,
   nameFromImage,
-  parseEnv,
-  portsFor,
   portsValid,
   serverOptions,
   toName,
 } from "@/components/fields";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogBody,
@@ -33,12 +32,17 @@ import {
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
-import { cleanHow, howOf, howReady, type BuildHow } from "@/lib/build-how";
+import { howOf, howReady, type BuildHow } from "@/lib/build-how";
+import {
+  buildCopiedFormDefaults,
+  buildDeployServiceChanges,
+  canPreviewCopiedCompose,
+  inspectComposeCopyRisks,
+} from "@/lib/copyService";
 import { useShell, type ServicePreset } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type {
   AccountView,
-  Change,
   ImportPreview,
   PortSpec,
   RecipeView,
@@ -136,9 +140,14 @@ export function ServiceNewDialog({
         }
       : null,
   );
-  const [compose, setCompose] = useState(
-    copySrc && "compose" in copySrc ? (copySrc.compose.content ?? "") : "",
+  const copiedDefaults = useMemo(
+    () => (copy ? buildCopiedFormDefaults(copy) : null),
+    [copy],
   );
+  const sourceComposeText = copiedDefaults?.sourceComposeText ?? "";
+  const copyIsCompose = copiedDefaults?.copyIsCompose ?? false;
+  const [compose, setCompose] = useState(sourceComposeText);
+  const [composeAckFingerprint, setComposeAckFingerprint] = useState<string | null>(null);
   const [dockerRunCmd, setDockerRunCmd] = useState("");
   const [parsingRun, setParsingRun] = useState(false);
 
@@ -151,23 +160,25 @@ export function ServiceNewDialog({
   const chosenServer = server || serverOptions(servers)[0]?.value || "";
 
   const [name, setName] = useState(
-    preset.import || (copy ? `${copy.name}-copy` : ""),
+    preset.import || (copiedDefaults ? copiedDefaults.name : ""),
   );
   const [nameTouched, setNameTouched] = useState(Boolean(preset.import || copy));
   const [displayName, setDisplayName] = useState("");
-  const [group, setGroup] = useState(copy?.spec.group ?? "");
+  const [group, setGroup] = useState(copiedDefaults?.group ?? "");
   const [ports, setPorts] = useState<PortSpec[]>(() =>
-    copy ? [...(copy.spec.ports ?? [])] : [{ name: "http", container: 80 }],
+    copiedDefaults
+      ? copiedDefaults.ports
+      : [{ name: "http", container: 80 }],
   );
   const [portsTouched, setPortsTouched] = useState(Boolean(copy));
   const [lan, setLan] = useState<boolean | undefined>(
-    copy?.spec.lan ?? undefined,
+    copiedDefaults ? copiedDefaults.lan : undefined,
   );
-  const [container, setContainer] = useState(copy?.spec.container ?? "");
-  const [envText, setEnvText] = useState("");
-  const [volumes, setVolumes] = useState<VolumeSpec[]>([]);
+  const [container, setContainer] = useState(copiedDefaults?.container ?? "");
+  const [envText, setEnvText] = useState(copiedDefaults?.envText ?? "");
+  const [volumes, setVolumes] = useState<VolumeSpec[]>(() => copiedDefaults?.volumes ?? []);
   const [limits, setLimits] = useState<ServiceSpec["limits"]>(
-    copy?.spec.limits ?? null,
+    copiedDefaults?.limits ?? null,
   );
   const [hostname, setHostname] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -354,6 +365,22 @@ export function ServiceNewDialog({
       : kind === "package"
         ? howReady(how)
         : true;
+  const isComposeCopy = Boolean(copy && copyIsCompose && kind === "compose");
+  const composeCopyRisks = useMemo(
+    () =>
+      isComposeCopy
+        ? inspectComposeCopyRisks(compose, sourceComposeText)
+        : { items: [], hardCollisions: [], fingerprint: "" },
+    [isComposeCopy, compose, sourceComposeText],
+  );
+  const composeCopyGate = useMemo(
+    () =>
+      isComposeCopy
+        ? canPreviewCopiedCompose(composeCopyRisks, composeAckFingerprint)
+        : ({ allowed: true } as const),
+    [isComposeCopy, composeCopyRisks, composeAckFingerprint],
+  );
+
   const portsOk = portsValid(ports, kind === "compose");
   const pickedUnmanaged = unmanagedList.find(
     (u) => targetOfUnmanaged(u) === unmanagedTarget,
@@ -363,6 +390,7 @@ export function ServiceNewDialog({
       ? Boolean(pickedUnmanaged && chosenServer && !submitting)
       : (!multiCompose || !envText.trim() || !!selectedContainer) &&
         Boolean(svcName && sourceValue && repoOk && chosenServer && portsOk) &&
+        composeCopyGate.allowed &&
         (!hostname.trim() || entry.ready) &&
         !submitting;
 
@@ -405,49 +433,28 @@ export function ServiceNewDialog({
       return;
     }
 
-    const spec: ServiceSpec = {
-      server: chosenServer,
-      display_name: displayName.trim() || undefined,
-      group: group.trim() || undefined,
-      source:
-        kind === "image"
-          ? { image: sourceValue }
-          : kind === "git"
-            ? {
-                build: {
-                  git: {
-                    repo: sourceValue.replace(/\/+$/, ""),
-                    ref: gitRef.trim(),
-                  },
-                  path: path.trim() || undefined,
-                  ...cleanHow(how),
-                },
-              }
-            : kind === "package"
-              ? { build: { upload: sourceValue, ...cleanHow(how) } }
-              : { compose: { content: sourceValue } },
-      ports: ports.length ? portsFor(ports, kind === "compose") : undefined,
-      lan: kind === "compose" ? undefined : lan,
-      env: envText.trim() ? parseEnv(envText) : undefined,
-      container: selectedContainer,
-      volumes: kind === "image" && volumes.length ? volumes : undefined,
-      limits: kind === "image" ? limits : copy?.spec.limits,
-      container_limits: copy?.spec.container_limits,
-    };
-    const changes: Change[] = [
-      { op: "upsert_service", name: svcName, spec },
-    ];
-    if (hostname.trim()) {
-      const { gateway, changes: gatewayChanges } = entry.resolve();
-      changes.push(...gatewayChanges, {
-        op: "upsert_route",
-        spec: {
-          hostname: hostname.trim().toLowerCase(),
-          service: svcName,
-          gateway,
-        },
-      });
-    }
+    if (kind === "import" || kind === "docker-run") return;
+    const changes = buildDeployServiceChanges({
+      kind,
+      chosenServer,
+      svcName,
+      displayName,
+      group,
+      sourceValue,
+      gitRef,
+      path,
+      how,
+      ports,
+      lan,
+      envText,
+      selectedContainer,
+      volumes,
+      limits,
+      copiedLimits: copy?.spec.limits,
+      copiedContainerLimits: copy?.spec.container_limits,
+      hostname,
+      resolveEntry: () => entry.resolve(),
+    });
     actions.plan({
       title: copy ? `复制并部署 ${svcName}` : `部署 ${svcName}`,
       changes,
@@ -496,10 +503,49 @@ export function ServiceNewDialog({
 
         <DialogBody className="space-y-4 overflow-y-auto px-5 py-4 text-body">
           {copy && kind !== "import" && (
-            <p className="text-meta text-muted-foreground">
-              未复制域名、独立环境变量与数据目录；不会改动原服务{" "}
-              <span className="font-mono">{copy.name}</span>
-            </p>
+            <div className="space-y-2">
+              <p className="text-meta text-muted-foreground">
+                {isComposeCopy
+                  ? "未复制独立域名与独立环境变量；不会改动原服务 "
+                  : "已清空域名、独立环境变量、数据目录、固定宿主端口及额外局域网暴露；不会改动原服务 "}
+                <span className="font-mono">{copy.name}</span>
+              </p>
+              {isComposeCopy && composeCopyRisks.items.length > 0 && (
+                <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-xs space-y-2">
+                  <div className="font-medium text-foreground">
+                    原 Compose 含以下需要复核的配置（共 {composeCopyRisks.items.length} 项）
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-muted-foreground">
+                    {composeCopyRisks.items.map((item) => {
+                      const hard = composeCopyRisks.hardCollisions.some((h) => h.id === item.id);
+                      return (
+                        <li key={item.id} className={hard ? "text-destructive font-medium" : undefined}>
+                          {item.label}
+                          {hard ? "（与原服务冲突）" : ""}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {!composeCopyGate.allowed && composeCopyGate.reason === "hard_collision" ? (
+                    <p className="text-destructive font-medium">
+                      请先在下方 Compose 编辑区修改或移除与原服务冲突的固定端口、绑定目录或容器名，处理后再预览。
+                    </p>
+                  ) : (
+                    <label className="flex items-center gap-2 cursor-pointer text-foreground">
+                      <Checkbox
+                        checked={composeAckFingerprint === composeCopyRisks.fingerprint}
+                        onCheckedChange={(v) =>
+                          setComposeAckFingerprint(
+                            v === true ? composeCopyRisks.fingerprint : null,
+                          )
+                        }
+                      />
+                      <span>我已复核上述 Compose 中的环境变量、端口或挂载配置</span>
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           <section className="space-y-3">
@@ -856,7 +902,14 @@ export function ServiceNewDialog({
           </section>
         </DialogBody>
 
-        <DialogFooter className="shrink-0 flex-row justify-end border-t px-5 py-2.5">
+        <DialogFooter className="shrink-0 flex-row items-center justify-end gap-2 border-t px-5 py-2.5">
+          {!composeCopyGate.allowed && (
+            <span className="mr-auto text-xs text-warning">
+              {composeCopyGate.reason === "hard_collision"
+                ? "请先修改冲突的 Compose 端口/挂载/容器名"
+                : "请先在上方勾选确认 Compose 配置"}
+            </span>
+          )}
           <Button type="button" variant="ghost" onClick={requestClose}>
             取消
           </Button>
