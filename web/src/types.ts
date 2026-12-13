@@ -401,6 +401,8 @@ export interface BookmarkView {
 }
 
 export type Change =
+  | { op: "upsert_var"; name: string; value: string }
+  | { op: "remove_var"; name: string }
   | { op: "upsert_bookmark"; id?: string; spec: BookmarkSpec }
   | { op: "remove_bookmark"; id: string }
   | { op: "update_server"; name: string; settings: Record<string, unknown> }
@@ -414,10 +416,12 @@ export type Change =
   | { op: "remove_route"; hostname: string }
   | { op: "upsert_edge_app"; name: string; spec: EdgeAppSpec }
   | { op: "import_edge_app"; name: string; spec: EdgeAppSpec }
-  | { op: "remove_edge_app"; name: string };
+  | { op: "remove_edge_app"; name: string }
+  | { op: "upsert_dns_record"; [k: string]: unknown }
+  | { op: "remove_dns_record"; [k: string]: unknown };
 
 export type Impact =
-  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public";
+  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege";
 
 export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service"> {
   id: number;
@@ -436,6 +440,8 @@ export interface Plan {
   plan_id: string;
   expires_at: string;
   items: PlanItem[];
+  note?: string | null;
+  notes?: Gen.PlanNote[];
   warnings?: string[];
   needs_host?: string[];
   needs_confirm?: string[];
@@ -444,7 +450,194 @@ export interface Plan {
 
 export type StepStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
-export interface ApiErrorBody {
+export type GatePassView = Gen.GatePassView;
+export type IpBanView = Gen.IpBanView;
+export type PlanSummary = Gen.PlanSummary;
+export type ProtectionPlan = Gen.ProtectionPlan;
+export type DataCleanupPolicy = Gen.DataCleanupPolicy;
+export type DataCleanupView = Gen.DataCleanupView;
+
+export interface ArmedApplyView {
+  run_id: string;
+  plan_id: string;
+  status: "running" | "pending_confirm" | "confirmed" | "rolling_back" | "rolled_back" | "rollback_failed";
+  actor?: string | null;
+  confirm_within_secs: number;
+  armed_at_ms: number;
+  confirm_started_at_ms?: number | null;
+  deadline_at_ms?: number | null;
+  remaining_secs?: number | null;
+  confirmed_at_ms?: number | null;
+  rollback_trigger?: string | null;
+  rollback_run_id?: string | null;
+  rollback_error?: string | null;
+  watch_servers?: string[];
+  disconnected_servers?: string[];
+  hooks_count?: number;
+}
+
+export type ServiceAction =
+  | { action: "restart"; tag: string }
+  | { action: "stop"; tag: string }
+  | { action: "update"; tag: string }
+  | { action: "resume_protected"; service: string }
+  | { action: "rename"; source: string; target: string }
+  | { action: "clone"; source: string; target: string; server?: string };
+
+export interface HandoffView {
+  id: string;
+  target?: string | null;
+  summary: string;
+  done: string;
+  remaining: string;
+  caveats: string;
+  status: "open" | "done";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at?: string | null;
+}
+
+export interface DecisionView {
+  id: string;
+  target?: string | null;
+  title: string;
+  reason: string;
+  alternatives: string;
+  status: "active" | "archived";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface IncidentView {
+  id: string;
+  target?: string | null;
+  title: string;
+  symptom: string;
+  root_cause: string;
+  fix: string;
+  run_id?: string | null;
+  status: "open" | "resolved" | "archived";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface ErrorHintView {
+  id: string;
+  code: string;
+  keyword: string;
+  target?: string | null;
+  hint: string;
+  suggest?: string | null;
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BriefView {
+  observed_at: string;
+  core: { version: string; safe_mode: boolean; frozen: boolean; scoped: boolean };
+  counts: { servers_total: number; servers_online: number; services_total: number; services_running: number; services_stopped: number; services_attention: number };
+  global_note?: string | null;
+  has_sealed_global_note?: boolean;
+  handoffs?: HandoffView[];
+  decisions?: DecisionView[];
+  incidents?: IncidentView[];
+}
+
+export interface VarView {
+  name: string;
+  value: string;
+}
+
+export interface UndoStatusView {
+  available: boolean;
+  reason?: string | null;
+  plan_id?: string | null;
+  run_id?: string | null;
+  summary?: string | null;
+  changes?: Change[];
+}
+
+export interface PublicServiceView {
+  name: string;
+  kind: string;
+  source: Record<string, unknown>;
+  config: Record<string, unknown>;
+  note: string;
+  bindings: { service: string; env_prefix?: string | null; [k: string]: unknown }[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecipeView {
+  name: string;
+  description?: string | null;
+  spec: ServiceSpec;
+  [k: string]: unknown;
+}
+
+export interface RegistryView {
+  host: string;
+  username?: string | null;
+  has_password?: boolean;
+  updated_at?: string;
+}
+
+export interface IpLeaseView {
+  id: string;
+  ip: string;
+  target: string;
+  expires_at?: number | null;
+  created_at?: string;
+  note?: string | null;
+}
+
+export interface CertOverviewRow {
+  hostname: string;
+  gateway: string;
+  status: string;
+  expires_at?: string | null;
+  days_left?: number | null;
+  error?: string | null;
+  [k: string]: unknown;
+}
+
+export interface ConfigEntry {
+  key: string;
+  value: unknown;
+  default?: unknown;
+  description?: string;
+}
+
+export interface DbSnapshotView {
+  id: string;
+  created_at: string;
+  size_bytes: number;
+  note?: string | null;
+}
+
+export interface CoreMoveStatusView {
+  active: boolean;
+  stage?: string;
+  target?: string | null;
+  frozen?: boolean;
+  error?: string | null;
+  [k: string]: unknown;
+}
+
+export interface CoreMovePlanView {
+  target: string;
+  checks: { name: string; ok: boolean; detail: string }[];
+  ready: boolean;
+  [k: string]: unknown;
+}
+
+export type ApiErrorBody = {
   code: string;
   message: string;
   hint?: string;

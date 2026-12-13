@@ -1,0 +1,96 @@
+/*
+ * Wharf 配色 token
+ * ------------------------------------------------------------
+ * 单一配色（海蓝），浅色 / 深色两套值，<html class="dark?"> 切换；组件只用语义 token，不写具体色值。
+ *
+ * 语义分组
+ *   表面    background 页面底 / card 卡片 / popover 浮层 / sidebar 侧栏
+ *   文字    foreground 正文 / muted-foreground 次要文字
+ *   填充    muted 表头和弱底色 / secondary 标签底 / accent 悬停和选中底
+ *   线      border 分隔线和描边 / input 输入框描边 / ring 焦点环
+ *   品牌    primary 主按钮、选中页签、链接 / primary-foreground 主按钮上的字
+ *   状态    success 正常 / warning 提醒 / destructive 故障和删除（只按明暗调亮度）
+ *   图表    chart-1 第一条线（CPU）/ chart-2 第二条线（内存），保证和 primary、warning 都能区分
+ *   终端    terminal / terminal-foreground：终端画布，两种模式都是深色
+ */
+
+/* ========== 海蓝：中性灰 + 蓝 ========== */
+:root {
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.17 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.17 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.17 0 0);
+  --primary: oklch(0.546 0.215 262.9);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.965 0 0);
+  --secondary-foreground: oklch(0.24 0 0);
+  --muted: oklch(0.967 0 0);
+  --muted-foreground: oklch(0.52 0 0);
+  --accent: oklch(0.94 0 0);
+  --accent-foreground: oklch(0.2 0 0);
+  --border: oklch(0.915 0 0);
+  --input: oklch(0.89 0 0);
+  --ring: oklch(0.546 0.215 262.9);
+  --sidebar: oklch(0.97 0 0);
+  --sidebar-foreground: oklch(0.17 0 0);
+  --sidebar-primary: oklch(0.546 0.215 262.9);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.925 0 0);
+  --sidebar-accent-foreground: oklch(0.2 0 0);
+  --sidebar-border: oklch(0.915 0 0);
+  --sidebar-ring: oklch(0.546 0.215 262.9);
+  --chart-1: oklch(0.546 0.215 262.9);
+  --chart-2: oklch(0.7 0.16 58);
+}
+
+:root.dark {
+  --background: oklch(0.17 0.004 265);
+  --foreground: oklch(0.95 0 0);
+  --card: oklch(0.205 0.005 265);
+  --card-foreground: oklch(0.95 0 0);
+  --popover: oklch(0.235 0.006 265);
+  --popover-foreground: oklch(0.95 0 0);
+  --primary: oklch(0.66 0.17 259);
+  --primary-foreground: oklch(0.16 0.02 260);
+  --secondary: oklch(0.27 0.006 265);
+  --secondary-foreground: oklch(0.92 0 0);
+  --muted: oklch(0.235 0.005 265);
+  --muted-foreground: oklch(0.69 0.008 265);
+  --accent: oklch(0.275 0.007 265);
+  --accent-foreground: oklch(0.96 0 0);
+  --border: oklch(1 0 0 / 8%);
+  --input: oklch(1 0 0 / 13%);
+  --ring: oklch(0.66 0.17 259);
+  --sidebar: oklch(0.15 0.004 265);
+  --sidebar-foreground: oklch(0.93 0 0);
+  --sidebar-primary: oklch(0.66 0.17 259);
+  --sidebar-primary-foreground: oklch(0.16 0.02 260);
+  --sidebar-accent: oklch(0.235 0.006 265);
+  --sidebar-accent-foreground: oklch(0.96 0 0);
+  --sidebar-border: oklch(1 0 0 / 7%);
+  --sidebar-ring: oklch(0.66 0.17 259);
+  --chart-1: oklch(0.68 0.16 259);
+  --chart-2: oklch(0.78 0.14 70);
+}
+
+/* ========== 圆角、状态色、终端 ========== */
+:root {
+  --radius: 0.625rem;
+  --destructive: oklch(0.577 0.215 27.3);
+  --success: oklch(0.6 0.15 150);
+  --warning: oklch(0.68 0.16 60);
+  --terminal: oklch(0.17 0.004 265);
+  --terminal-foreground: oklch(0.92 0 0);
+  color-scheme: light;
+}
+
+:root.dark {
+  --destructive: oklch(0.68 0.18 22);
+  --success: oklch(0.72 0.16 150);
+  --warning: oklch(0.78 0.15 70);
+  --terminal: oklch(0.13 0.004 265);
+  --terminal-foreground: oklch(0.92 0 0);
+  color-scheme: dark;
+}

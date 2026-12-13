@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type Session } from "@/api";
-import { Logo } from "@/components/app-sidebar";
+import { Logo } from "@/components/AppSidebar";
 import { ErrorNote } from "@/components/common";
 import { Field } from "@/components/fields";
 import { Button } from "@/components/ui/button";
@@ -15,9 +15,9 @@ import * as vault from "@/lib/vault";
  */
 export function Login({ session, onDone }: { session: Session; onDone: (s: Session) => void }) {
   return (
-    <div className="grid min-h-svh place-items-center bg-[radial-gradient(800px_400px_at_50%_0%,color-mix(in_oklch,var(--primary)_10%,transparent),transparent_70%)] p-4">
-      <div className="grid w-full max-w-sm gap-6">
-        <div className="flex items-center gap-2.5 self-center text-lg font-semibold">
+    <div className="min-h-svh grid place-items-center bg-background p-4">
+      <div className="w-full max-w-sm space-y-6">
+        <div className="flex items-center justify-center gap-2.5 text-lg font-semibold">
           <Logo />
           Wharf
         </div>

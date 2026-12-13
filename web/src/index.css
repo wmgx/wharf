@@ -1,70 +1,25 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "./palettes.css";
 
 @custom-variant dark (&:is(.dark *));
 
-/* 明亮简洁：neutral 色板 + 蓝色主色。深色模式在 <html class="dark"> 上切换。 */
-:root {
-  --radius: 0.625rem;
-  --background: oklch(0.985 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.546 0.245 262.881);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.935 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --success: oklch(0.627 0.17 149.214);
-  --warning: oklch(0.666 0.159 58.318);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.546 0.245 262.881);
-  --sidebar: oklch(0.97 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.922 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.546 0.245 262.881);
-}
-
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.185 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.623 0.214 259.815);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.76 0 0);
-  --accent: oklch(0.3 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --success: oklch(0.723 0.192 149.579);
-  --warning: oklch(0.769 0.165 70.08);
-  --border: oklch(0.6 0 0);
-  --input: oklch(0.6 0 0);
-  --ring: oklch(0.623 0.214 259.815);
-  --sidebar: oklch(0.175 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.985 0 0);
-  --sidebar-primary-foreground: oklch(0.205 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.623 0.214 259.815);
+/*
+ * 字号 4 档：
+ *   text-page  24px 页面标题
+ *   text-title 15px 卡片里的标题
+ *   text-body  14px 正文、表格、按钮
+ *   text-meta  12px 次要信息、表头、标签
+ */
+@theme {
+  --text-page: 1.5rem;
+  --text-page--line-height: 2rem;
+  --text-title: 0.9375rem;
+  --text-title--line-height: 1.375rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.375rem;
+  --text-meta: 0.75rem;
+  --text-meta--line-height: 1.125rem;
 }
 
 @theme inline {
@@ -102,6 +57,10 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-terminal: var(--terminal);
+  --color-terminal-foreground: var(--terminal-foreground);
 }
 
 @layer base {
@@ -111,6 +70,73 @@
   body {
     @apply bg-background text-foreground antialiased;
   }
+}
+
+@layer components {
+  #wharf-view-root div:has(.settings-file-page) {
+    height: 100%;
+    min-height: 0;
+  }
+
+  #wharf-view-root div:has(> .settings-file-page) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  #wharf-view-root div:has(> .settings-file-page) > :not(.settings-file-page) {
+    flex-shrink: 0;
+  }
+
+  .settings-file-page textarea {
+    overscroll-behavior: contain;
+  }
+
+  .table-scroll {
+    font-variant-numeric: tabular-nums;
+    overflow: auto;
+  }
+
+  @media (min-width: 768px) {
+    .table-scroll {
+      max-height: max(15rem, var(--table-space, 65dvh));
+    }
+  }
+
+  /* 分页表只随整页滚动，表头贴在详情页签下方。 */
+  .paged-list .table-scroll {
+    max-height: none;
+    overflow: visible;
+    overflow-wrap: anywhere;
+  }
+
+  .paged-list .table-scroll > table > thead {
+    top: var(--sticky-head-h, 0px);
+  }
+
+  .table-scroll.table-compact {
+    max-height: min(28rem, 65dvh);
+  }
+
+  .table-scroll > table > thead {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background-color: var(--card);
+  }
+}
+
+@media (max-height: 640px) {
+  #wharf-view-root div:has(> .settings-file-page) > .sticky {
+    position: static;
+  }
+}
+
+#wharf-view-root > div:has(.settings-file-page) > aside {
+  height: calc(100% + 2.25rem);
+}
+
+.divide-y.rounded-lg.border:has(> [data-empty-state]:only-child) {
+  border: 0;
 }
 
 /* 拓扑图（@xyflow/react）跟随主题。 */
@@ -131,4 +157,13 @@
   border: none;
   padding: 0;
   box-shadow: none;
+}
+
+/* 横向标签栏等允许触摸/滚轮滚动但隐藏滚动条轨道 */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
