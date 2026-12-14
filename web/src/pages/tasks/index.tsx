@@ -191,7 +191,7 @@ export function TasksPage() {
             ...(active === "schedule" ? [] : [["off", "停用"] as [StatusFilter, string]]),
           ]}
         />
-        <div className="relative w-full sm:w-64">
+        <div className="relative w-full sm:w-72">
           <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
           <Input
             value={q}

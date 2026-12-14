@@ -8,7 +8,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 
 export function Panel({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn("overflow-hidden rounded-xl border bg-card shadow-xs", className)}>{children}</div>;
+  return <div className={cn("overflow-hidden rounded-xl border bg-card shadow-2xs", className)}>{children}</div>;
 }
 
 export function Rows({ children, limit }: { children: ReactNode; limit?: number }) {
@@ -32,7 +32,7 @@ export function Row({ to, onClick, className, children }: { to?: string; onClick
   };
   return (
     <div
-      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-sm", (to || onClick) && "cursor-pointer hover:bg-accent/50", className)}
+      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-sm", (to || onClick) && "cursor-pointer transition-colors hover:bg-accent/50", className)}
       {...(to ? clickable({ to }) : button || {})}
     >
       {children}
@@ -46,7 +46,7 @@ export function Facts({ items, className }: { items: [ReactNode, ReactNode | nul
       {items.filter(([, v]) => v !== null && v !== undefined && v !== false && v !== "").map(([k, v], i) => (
         <Fragment key={i}>
           <dt className="text-muted-foreground">{k}</dt>
-          <dd>{v}</dd>
+          <dd className="min-w-0">{v}</dd>
         </Fragment>
       ))}
     </dl>

@@ -62,7 +62,7 @@ export function Servers() {
 
   return (
     <div className="flex min-w-0 flex-col xl:flex-row gap-5 items-start">
-      <div className="xl:hidden w-full flex items-center gap-2 pt-3">
+      <div className="xl:hidden w-full flex items-center gap-2">
         <AppSelect
           ariaLabel="切换服务器"
           className="h-9 min-w-0 flex-1 font-mono"
@@ -94,7 +94,7 @@ export function Servers() {
         </Button>
       </div>
 
-      <aside className="hidden xl:flex flex-col w-60 shrink-0 sticky top-0 self-start -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
+      <aside className="hidden xl:flex flex-col w-64 shrink-0 sticky top-0 self-start -my-5 -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
         <div className="overflow-y-auto min-h-0 flex-1 divide-y">
           {!status
             ? [0, 1, 2].map((i) => (

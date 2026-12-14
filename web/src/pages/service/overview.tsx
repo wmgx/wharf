@@ -136,8 +136,8 @@ export function ServiceOverviewTab({
           <div className="px-4 flex flex-wrap items-center gap-2 text-body">
             <StatusBadge tone={runtime.tone} text={runtime.text} />
             {primaryRoute ? (
-              <Link className="flex min-w-0 items-center gap-2 hover:underline" to={"/domains/" + encodeURIComponent(primaryRoute.spec.hostname)}>
-                <span className="truncate font-mono text-meta">{primaryRoute.spec.hostname}</span>
+              <Link className="group flex min-w-0 items-center gap-2" to={"/domains/" + encodeURIComponent(primaryRoute.spec.hostname)}>
+                <span className="truncate font-mono text-meta group-hover:underline">{primaryRoute.spec.hostname}</span>
                 <StatusBadge tone={routeStatus.tone} text={routeStatus.text} />
               </Link>
             ) : <span className="text-muted-foreground">未绑定域名</span>}

@@ -114,16 +114,28 @@ export function AnchorSettingsLayout({
     computeActive();
     scroller.addEventListener("scroll", computeActive, { passive: true });
     window.addEventListener("resize", computeActive);
+    const ro = new ResizeObserver(computeActive);
+    ro.observe(scroller);
     return () => {
       scroller.removeEventListener("scroll", computeActive);
       window.removeEventListener("resize", computeActive);
+      ro.disconnect();
     };
   }, [sections]);
 
   const jumpTo = (id: string) => {
+    const scroller = document.getElementById("wharf-main-scroll");
+    const scrollable = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 32);
+    const el = document.getElementById(id);
+    if (!scrollable && el) {
+      el.classList.add("ring-2", "ring-primary/40", "rounded-xl", "transition-shadow");
+      window.setTimeout(() => {
+        el.classList.remove("ring-2", "ring-primary/40", "rounded-xl", "transition-shadow");
+      }, 900);
+      return;
+    }
     setActiveId(id);
     lockUntilRef.current = Date.now() + 450;
-    const el = document.getElementById(id);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
@@ -174,8 +186,8 @@ export function AnchorSettingsLayout({
           )}
         >
           <div className="mb-1.5 flex items-center justify-between gap-2 px-2">
-            <div className="text-meta font-semibold uppercase tracking-wider text-muted-foreground">
-              目录
+            <div className="text-[11px] font-medium text-muted-foreground">
+              设置目录
             </div>
             {action}
           </div>
@@ -188,15 +200,15 @@ export function AnchorSettingsLayout({
                   type="button"
                   onClick={() => jumpTo(sec.id)}
                   className={cn(
-                    "w-full text-left px-2.5 py-1.5 rounded-md text-body flex items-center justify-between gap-2 transition-colors cursor-pointer",
+                    "w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer",
                     active
-                      ? "bg-primary/10 text-primary font-medium"
-                      : "text-muted-foreground hover:text-foreground hover:bg-muted/60",
+                      ? "bg-accent text-foreground font-medium"
+                      : "text-muted-foreground hover:text-foreground hover:bg-accent/70",
                   )}
                 >
                   <span className="truncate">{sec.label}</span>
                   {sec.dirty && (
-                    <span className="size-1.5 rounded-full bg-warning shrink-0" />
+                    <span className="size-1.5 rounded-full bg-primary shrink-0" />
                   )}
                 </button>
               );

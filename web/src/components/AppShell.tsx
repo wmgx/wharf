@@ -128,13 +128,14 @@ export function AppShell({
     ...routes.map((r) => [r.spec.hostname, "证书", `/domains/${encodeURIComponent(r.spec.hostname)}`]),
   ].filter(([name, label]) => words.some((w) => w && label.includes(w)) && words.every((w) => name.includes(w) || label.includes(w)));
 
-  const hasAlert = issues.some((i) => i.level === "fault" || i.level === "warn");
+  const alertCount = issues.filter((i) => i.level === "fault" || i.level === "warn").length;
+  const hasAlert = alertCount > 0;
 
   const navGroups: { title?: string; items: NavItem[] }[] = [
     {
       items: [
         { id: "home", label: "首页", path: "/", icon: Home, matchPrefix: ["/"] },
-        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert },
+        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert, alertCount },
       ],
     },
     {
@@ -232,7 +233,6 @@ export function AppShell({
   const running = recentRuns.filter((r) => r.status === "running");
   const finished = recentRuns.filter((r) => r.status !== "running").slice(0, 4);
   const pendingArmed = armed && (armed.status === "pending_confirm" || armed.status === "running");
-  const isFullWidthServer = location.pathname.startsWith("/servers") && !location.pathname.endsWith("/terminal");
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -443,7 +443,7 @@ export function AppShell({
             <div
               id="wharf-view-root"
               className={cn(
-                isFullWidthServer ? "min-h-full" : "max-w-[1380px] mx-auto pt-5 pb-14 has-[.fill-log]:pb-4",
+                "max-w-[1380px] mx-auto pt-5 pb-14 has-[.fill-log]:pb-4",
                 "has-[>.task-code-page]:h-full has-[>.task-code-page]:pb-4 has-[.settings-file-page]:h-full has-[.settings-file-page]:pb-4"
               )}
             >

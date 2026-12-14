@@ -25,7 +25,7 @@ export function Field({ label, htmlFor, help, children }: { label?: ReactNode; h
 /** 两三个选项的分段选择。 */
 export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
   return (
-    <div className="inline-flex w-fit gap-0.5 rounded-lg border bg-muted p-0.5">
+    <div className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-muted p-0.5 text-body">
       {options.map(([v, label]) => (
         <button
           key={v}
@@ -33,8 +33,8 @@ export function Segmented<T extends string>({ value, options, onChange }: { valu
           aria-pressed={value === v}
           onClick={() => onChange(v)}
           className={cn(
-            "h-7 shrink-0 whitespace-nowrap rounded-md border border-transparent px-3 text-sm text-muted-foreground transition-colors hover:text-foreground",
-            value === v && "border-border bg-card font-medium text-foreground shadow-sm dark:border-input dark:bg-input/60",
+            "shrink-0 whitespace-nowrap rounded-md px-3 py-1 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+            value === v ? "bg-card font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground",
           )}
         >
           {label}
