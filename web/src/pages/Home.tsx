@@ -4,7 +4,7 @@ import { usePoll } from "@/api";
 import { AddRoute } from "@/components/add-route";
 import { CardsSkeleton, Dot, Mark, type Tone } from "@/components/common";
 import { diagnosisOf, routeTone, serviceTruth } from "@/components/health";
-import { useIssues, subjectPath } from "@/components/issues";
+import { issueDestination, useIssues } from "@/components/issues";
 import { Panel, Tip } from "@/components/kit";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -192,7 +192,7 @@ export function Home() {
                       onClick={() => guardedNavigate(it.detailPath)}
                       aria-label={`管理 ${it.displayName}`}
                       title="管理"
-                      className="grid place-items-center size-8 md:size-6 rounded text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
+                      className="grid place-items-center size-8 md:size-6 rounded text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-60 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
                     >
                       <SlidersHorizontal className="size-3.5" />
                     </button>
@@ -237,7 +237,7 @@ export function Home() {
                     <button
                       type="button"
                       onClick={() => guardedNavigate(entry.managePath)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-60 md:group-hover:opacity-100 transition-opacity cursor-pointer"
                     >
                       <SlidersHorizontal className="size-3" />
                       <span>管理</span>
@@ -316,23 +316,23 @@ export function Home() {
     <div className="space-y-5">
       {issues.length > 0 && (
         <div className="rounded-xl border bg-card divide-y overflow-hidden">
-          {issues.slice(0, 3).map((iss, i) => (
-            <button
-              key={`${iss.code}-${i}`}
-              type="button"
-              onClick={() => guardedNavigate(iss.subject ? subjectPath(iss.subject) : "/inbox")}
-              className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
-            >
-              <div className="flex items-start gap-2.5 min-w-0">
-                <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-foreground truncate">{iss.title}</div>
-                  {iss.hint && <div className="text-[11px] text-muted-foreground truncate mt-0.5">{iss.hint}</div>}
+          {issues.slice(0, 3).map((iss, i) => {
+            const { path, label } = issueDestination(iss);
+            return (
+              <button
+                key={`${iss.code}-${i}`}
+                type="button"
+                onClick={() => guardedNavigate(path)}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
+                  <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
                 </div>
-              </div>
-              <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">查看</span>
-            </button>
-          ))}
+                <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
+              </button>
+            );
+          })}
           <button
             type="button"
             className="flex w-full justify-between items-center px-3.5 py-2 text-meta text-muted-foreground hover:bg-accent cursor-pointer"

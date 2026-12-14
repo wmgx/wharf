@@ -19,11 +19,13 @@ export function PagedList<T>({
   const [cursor, setCursor] = useState({ filter, page: 1 });
   const pages = Math.max(1, Math.ceil(rows.length / size));
   const page = cursor.filter === filter ? Math.min(cursor.page, pages) : 1;
+  if (filter !== cursor.filter || page !== cursor.page) setCursor({ filter, page });
   const start = (page - 1) * size;
   const items = rows.slice(start, start + size);
   const go = (next: number) => {
     const scrollBox = root.current?.closest("#wharf-main-scroll") ?? root.current?.closest("main");
-    if (root.current && root.current.getBoundingClientRect().top < (scrollBox?.getBoundingClientRect().top ?? 0)) {
+    const top = (scrollBox?.getBoundingClientRect().top ?? 0) + (root.current ? parseFloat(getComputedStyle(root.current).scrollMarginTop) : 0);
+    if (root.current && root.current.getBoundingClientRect().top < top) {
       root.current.scrollIntoView({ block: "start" });
     }
     setCursor({ filter, page: next });

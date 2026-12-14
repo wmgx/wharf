@@ -84,7 +84,7 @@ export function DataTable<T>({
                     {cols.map((c) => (
                       <td
                         key={c.key}
-                        className={cn("px-4 py-3 in-[.paged-list]:py-2.5 align-middle", c.right && "text-right whitespace-nowrap", c.className, c.show)}
+                        className={cn("px-4 py-3 in-[.paged-list]:py-1.5 align-middle", c.right && "text-right whitespace-nowrap", c.className, c.show)}
                       >
                         {c.cell(r)}
                       </td>
@@ -112,8 +112,8 @@ export function DataTable<T>({
                   </div>
                   {fields.map((c) => (
                     <div key={c.key} className="flex items-center justify-between gap-3 text-muted-foreground">
-                      <span>{c.header}</span>
-                      <span className="text-foreground text-right min-w-0">{c.cell(r)}</span>
+                      <span className="shrink-0 max-w-[45%]">{c.header}</span>
+                      <span className="text-foreground text-right min-w-0 wrap-anywhere">{c.cell(r)}</span>
                     </div>
                   ))}
                 </div>

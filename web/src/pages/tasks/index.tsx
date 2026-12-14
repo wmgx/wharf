@@ -13,13 +13,13 @@ import { StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useListState } from "@/lib/listState";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { TaskView } from "@/types";
-import { TaskForm } from "./form";
+import { NewTaskDialog } from "./form";
 import { KIND, STATUS, cronText, targetServer, where } from "./model";
 import { useSearchParams } from "react-router-dom";
 
@@ -48,6 +48,9 @@ export function TasksPage() {
   const { guardedNavigate } = useShell();
   const { data, error, refresh } = usePoll<TaskView[]>("/api/tasks", 10000);
   const [params, setParams] = useSearchParams();
+  const view = params.get("view");
+  const active = view === "schedule" || view === "runtimes" ? view : "list";
+  const [creating, setCreating] = useState(false);
   const [q, setQ] = useListState("q", "");
   const [srv, setSrv] = useListState("srv", "all");
   const [st, setSt] = useListState<StatusFilter>("st", "all");
@@ -81,15 +84,12 @@ export function TasksPage() {
   const hiddenCount = picked.filter((name) => !rows.some((t) => t.name === name)).length;
   const runnable = pickedTasks.filter((t) => t.spec.kind !== "ping" && t.last?.status !== "running");
 
-  const openNew = () => {
-    const next = new URLSearchParams(params);
-    next.set("new", "1");
-    setParams(next);
-  };
   const closeNew = () => {
+    setCreating(false);
+    if (params.get("new") !== "1") return;
     const next = new URLSearchParams(params);
     next.delete("new");
-    setParams(next);
+    setParams(next, { replace: true });
   };
 
   const runBatch = async () => {
@@ -163,12 +163,23 @@ export function TasksPage() {
         title="定时任务"
         count={data?.length}
         actions={
-          <Button type="button" size="sm" onClick={openNew}>
+          <Button type="button" size="sm" onClick={() => setCreating(true)}>
             <PlusIcon className="size-4" />
             新建任务
           </Button>
         }
-      />
+      >
+        <Tabs value={active} onValueChange={(v) => {
+          if (v === "schedule" && st === "off") setSt("all");
+          setParams(v === "list" ? {} : { view: v });
+        }}>
+          <TabsList>
+            <TabsTrigger value="list">任务</TabsTrigger>
+            <TabsTrigger value="schedule">日程</TabsTrigger>
+            <TabsTrigger value="runtimes">运行环境</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </PageHeader>
 
       <div className="flex flex-wrap items-center gap-2">
         <Segmented
@@ -177,7 +188,7 @@ export function TasksPage() {
           options={[
             ["all", "全部"],
             ["failed", "失败"],
-            ["off", "停用"],
+            ...(active === "schedule" ? [] : [["off", "停用"] as [StatusFilter, string]]),
           ]}
         />
         <div className="relative w-full sm:w-64">
@@ -185,6 +196,7 @@ export function TasksPage() {
           <Input
             value={q}
             onChange={(e) => setQ(e.target.value)}
+            aria-label="搜索任务、服务或服务器"
             placeholder="搜索任务、服务或服务器"
             className="h-8 pl-8 text-body"
           />
@@ -196,7 +208,7 @@ export function TasksPage() {
           className="w-36 font-mono"
           options={serverChoices}
         />
-        {picked.length > 0 && (
+        {active === "list" && picked.length > 0 && (
           <span className="ml-auto flex flex-wrap items-center gap-1.5 text-body">
             <span className="text-muted-foreground tabular-nums">
               已选 {picked.length}
@@ -241,16 +253,9 @@ export function TasksPage() {
       {!data ? (
         <Skeleton className="h-44 rounded-xl" />
       ) : data.length === 0 ? (
-        <EmptyState
-          title="还没有定时任务"
-          description="支持在服务容器内执行命令、一次性容器、宿主机命令、脚本或外部报到监控。"
-          action={
-            <Button type="button" size="sm" onClick={openNew}>
-              <PlusIcon className="size-4" />
-              新建任务
-            </Button>
-          }
-        />
+        <EmptyState title="还没有定时任务" />
+      ) : active !== "list" ? (
+        <TaskOverview view={active} rows={rows} tasks={data} />
       ) : (
         <DataTable
           fill
@@ -325,14 +330,12 @@ export function TasksPage() {
                       })
                     : null;
                 return (
-                  <div className="whitespace-nowrap">
+                  <div className="whitespace-nowrap" title={t.spec.schedule}>
                     <div>
                       {t.spec.kind === "ping" ? "预期 " : ""}
                       {friendly ?? t.spec.schedule}
                     </div>
                     <div className="text-meta text-muted-foreground">
-                      {friendly ? <span className="font-mono">{t.spec.schedule}</span> : null}
-                      {friendly && nextText ? " · " : ""}
                       {nextText ? `下次 ${nextText}` : !t.spec.enabled ? "已停用" : null}
                     </div>
                   </div>
@@ -395,27 +398,75 @@ export function TasksPage() {
         />
       )}
 
-      <Sheet open={params.get("new") === "1"} onOpenChange={(open) => !open && closeNew()}>
-        <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
-          <SheetHeader className="border-b">
-            <SheetTitle>新建任务</SheetTitle>
-          </SheetHeader>
-          <div className="overflow-y-auto p-6">
-            <TaskForm
-              key={params.get("server") ?? ""}
-              task={null}
-              server={params.get("server") ?? undefined}
-              taken={(data ?? []).map((t) => t.name)}
-              onSaved={(n) => {
-                closeNew();
-                refresh();
-                guardedNavigate(`/tasks/${encodeURIComponent(n)}`);
-              }}
-              onCancel={closeNew}
-            />
-          </div>
-        </SheetContent>
-      </Sheet>
+      {(creating || params.get("new") === "1") && (
+        <NewTaskDialog
+          server={params.get("server") ?? undefined}
+          onClose={closeNew}
+          onCreated={(name) => guardedNavigate("/tasks/" + encodeURIComponent(name))}
+        />
+      )}
     </div>
+  );
+}
+
+// 使用控制面的下次触发时间，不在浏览器里另算一套调度规则。
+function TaskOverview({ view, rows, tasks }: { view: "schedule" | "runtimes"; rows: TaskView[]; tasks: TaskView[] }) {
+  const { guardedNavigate } = useShell();
+  const openTask = (t: TaskView) => guardedNavigate("/tasks/" + encodeURIComponent(t.name));
+  const name = { key: "name", header: "任务", cell: (t: TaskView) => <span className="font-medium wrap-anywhere">{t.name}</span> };
+  const target = { key: "target", header: "执行位置", cell: where };
+
+  if (view === "runtimes") {
+    return (
+      <DataTable
+        rows={rows.filter((t) => t.spec.kind === "script" || t.spec.kind === "container")}
+        rowKey={(t) => t.name}
+        onRowClick={openTask}
+        empty="暂无匹配的脚本或一次性容器"
+        cols={[
+          name, target,
+          { key: "type", header: "运行环境", cell: kindText },
+          {
+            key: "image", header: "镜像", className: "font-mono text-meta wrap-anywhere",
+            cell: ({ spec }) => (spec.kind === "script" || spec.kind === "container") && (spec.image || "默认镜像"),
+          },
+          { key: "timeout", header: "超时", right: true, cell: (t) => t.spec.timeout_secs + " 秒" },
+        ]}
+      />
+    );
+  }
+
+  const slot = (task: TaskView) => task.spec.enabled && task.next_at && !task.migrating && task.spec.kind !== "ping"
+    ? targetServer(task) + ":" + Math.floor(Date.parse(task.next_at) / 60000)
+    : null;
+  const counts = new Map<string, number>();
+  for (const t of tasks) {
+    const key = slot(t);
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const upcoming = rows
+    .filter((t): t is TaskView & { next_at: string } => t.spec.enabled && Boolean(t.next_at) && !t.migrating)
+    .sort((a, b) => Date.parse(a.next_at) - Date.parse(b.next_at));
+  return (
+    <DataTable
+      rows={upcoming}
+      rowKey={(t) => t.name}
+      onRowClick={openTask}
+      empty="暂无已安排的下次触发"
+      cols={[
+        name,
+        { key: "time", header: "下次触发（北京时间）", cell: (t) => new Date(t.next_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) },
+        target,
+        { key: "schedule", header: "周期", cell: (t) => cronText(t.spec.schedule) ?? t.spec.schedule },
+        {
+          key: "concurrent", header: "同机同分钟",
+          cell: (t) => {
+            const count = counts.get(slot(t) ?? "") ?? 0;
+            if (t.spec.kind === "ping") return "外部报到";
+            return count > 1 ? <Tag tone="info">{count} 个任务</Tag> : "—";
+          },
+        },
+      ]}
+    />
   );
 }

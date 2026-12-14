@@ -40,7 +40,7 @@ export function NetworkPage() {
             setParams(next);
           }}
         >
-          <TabsList>
+          <TabsList className="max-sm:justify-between max-sm:gap-0 max-sm:[&>button]:px-1.5 max-sm:[&>button]:text-xs">
             <TabsTrigger value="machines">机器与组网</TabsTrigger>
             <TabsTrigger value="paths">跨机路径</TabsTrigger>
             <TabsTrigger value="egress">出口</TabsTrigger>

@@ -101,6 +101,10 @@ export function ServicesPage() {
     () => (pubServices ?? []).filter((p) => pubTypeFilter === "all" || p.kind === pubTypeFilter),
     [pubServices, pubTypeFilter],
   );
+  const providers = new Set(filteredPub.map((p) => p.name));
+  const visibleBindings = pubTypeFilter === "all"
+    ? pubBindings
+    : pubBindings?.filter((b) => providers.has(b.provider));
 
   return (
     <div className="space-y-4">
@@ -118,7 +122,7 @@ export function ServicesPage() {
           {!status ? (
             <CardsSkeleton />
           ) : !hasContent ? (
-            <Empty action={deployBtn}>还没有服务</Empty>
+            <Empty>还没有服务</Empty>
           ) : (
             <ServiceInventoryPanel status={status} />
           )}
@@ -127,31 +131,32 @@ export function ServicesPage() {
 
       {view === "public" && (
         <div className="space-y-4 text-body">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {["all", "postgres", "redis", "s3", "smtp", "llm"].map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setPubTypeFilter(k)}
-                className={cn(
-                  "px-2.5 py-1 rounded-md border uppercase cursor-pointer text-meta",
-                  pubTypeFilter === k
-                    ? "bg-accent border-primary/40 font-medium text-foreground"
-                    : "bg-card text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {k === "all" ? "全部类型" : k}
-              </button>
-            ))}
-          </div>
+          {!!pubServices?.length && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {["all", "postgres", "redis", "s3", "smtp", "llm"].map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={pubTypeFilter === k}
+                  onClick={() => setPubTypeFilter(k)}
+                  className={cn(
+                    "px-2.5 py-1 rounded-md border uppercase cursor-pointer text-meta",
+                    pubTypeFilter === k
+                      ? "bg-accent border-primary/40 font-medium text-foreground"
+                      : "bg-card text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {k === "all" ? "全部类型" : k}
+                </button>
+              ))}
+            </div>
+          )}
 
           {!pubServices ? (
             <CardsSkeleton count={2} />
           ) : filteredPub.length === 0 ? (
             <EmptyState
               title={pubServices.length === 0 ? "暂无公共服务" : "没有符合该类型的公共服务"}
-              description={pubServices.length === 0 ? "可把共享的 Postgres、Redis、S3、SMTP 或 LLM 出口登记为公共服务供其他应用按需绑定。" : undefined}
-              action={pubServices.length === 0 ? registerPubBtn : undefined}
             />
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -181,7 +186,7 @@ export function ServicesPage() {
             </div>
           )}
 
-          {pubBindings && pubBindings.length > 0 && (
+          {visibleBindings && visibleBindings.length > 0 && (
             <div className="rounded-xl border bg-card overflow-hidden">
               <div className="px-4 py-3 border-b font-semibold">已接入的服务绑定明细</div>
               <div className="table-scroll table-compact">
@@ -196,7 +201,7 @@ export function ServicesPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y font-mono text-meta">
-                    {pubBindings.map((b) => (
+                    {visibleBindings.map((b) => (
                       <tr key={b.id}>
                         <td className="px-4 py-2 font-semibold">
                           <button

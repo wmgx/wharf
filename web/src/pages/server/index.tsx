@@ -61,11 +61,11 @@ export function Servers() {
   const servers = status?.servers ?? [];
 
   return (
-    <div className="flex flex-col xl:flex-row gap-5 items-start">
-      <div className="xl:hidden w-full flex items-center gap-2">
+    <div className="flex min-w-0 flex-col xl:flex-row gap-5 items-start">
+      <div className="xl:hidden w-full flex items-center gap-2 pt-3">
         <AppSelect
           ariaLabel="切换服务器"
-          className="h-9 flex-1 font-mono"
+          className="h-9 min-w-0 flex-1 font-mono"
           value={top ? "__top__" : (name ?? servers[0]?.name ?? "")}
           options={[
             ...servers.map((s) => ({
@@ -174,7 +174,7 @@ export function Servers() {
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1 w-full py-5">
+      <div className="min-w-0 flex-1 w-full pb-5 xl:pt-5">
         {top ? (
           <ResourceTop servers={servers} />
         ) : name ? (

@@ -4,8 +4,8 @@ import { Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { Dot, Empty, ErrorNote, ServerTag, StatusBadge, ago, type Tone } from "@/components/common";
-import { Segmented } from "@/components/fields";
+import { Dot, Empty, ErrorNote, ServerTag, StatusBadge, ago, useClickable } from "@/components/common";
+import { Picker, Segmented } from "@/components/fields";
 import { Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
@@ -24,22 +24,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useStatus } from "@/status";
 import type { DataCleanupView, DataStatus, DataView } from "@/types";
-import { useShell } from "@/store/shell-store";
+import { backupIssue, backupState } from "@/components/health";
+import { useListState } from "@/lib/listState";
+import { CoreBackupLink } from "./core-backup";
 
-const TEXT: Record<DataStatus, string> = {
-  ok: "正常",
-  stale: "过期",
-  off: "没开",
-  uncovered: "不在范围",
-  none: "没有数据",
-};
-const TONE: Record<DataStatus, Tone> = {
-  ok: "ok",
-  stale: "bad",
-  off: "warn",
-  uncovered: "warn",
-  none: "idle",
-};
 const ORDER: DataStatus[] = ["stale", "off", "uncovered", "ok", "none"];
 
 function fmtBytes(bytes?: number | null): string {
@@ -53,30 +41,32 @@ export function Data() {
   const { data, error, refresh } = usePoll<DataView>("/api/data", 15000);
   const actions = useActions();
   const { status } = useStatus();
-  const { guardedNavigate } = useShell();
+  const clickable = useClickable();
+  const [search, setSearch] = useListState("search", "");
+  const query = search.trim().toLowerCase();
   const [params, setParams] = useSearchParams();
   const show = params.get("show") ?? "all";
   const server = params.get("server") ?? "";
   const services = data?.services ?? [];
-  const stale = services.filter((s) => s.status === "stale").length;
-  const problems = services.filter((s) => s.status === "off" || s.status === "uncovered").length;
+  const problems = services.filter(backupIssue);
+  const failed = problems.filter((s) => backupState(s).tone === "bad").length;
   const withData = services.filter((s) => s.status !== "none").length;
-  const tone = stale ? "bad" : problems ? "warn" : withData ? "ok" : "idle";
-  const text = stale
-    ? `${stale} 个服务的备份过期了`
-    : problems
-      ? `${problems} 个服务有数据但没备份`
-      : withData
-        ? `有数据的 ${withData} 个服务都在备份`
-        : "没有服务有数据";
+  const tone = failed ? "bad" : problems.length ? "warn" : withData ? "ok" : "idle";
+  const text = problems.length
+    ? [
+        failed && `${failed} 个备份异常`,
+        problems.length > failed && `${problems.length - failed} 个服务未完整备份`,
+      ].filter(Boolean).join(" · ")
+    : withData ? `有数据的 ${withData} 个服务都在备份` : "没有服务有数据";
   const latest = services.map((s) => s.last_ok).filter((v): v is string => !!v).sort().at(-1);
   const servers = (status?.servers ?? []).map((s) => s.name);
   const rows = services
     .filter(
       (s) =>
         (!server || s.server === server) &&
+        `${s.name} ${s.server} ${s.target ?? ""}`.toLowerCase().includes(query) &&
         (show === "problems"
-          ? ["stale", "off", "uncovered"].includes(s.status)
+          ? backupIssue(s)
           : show === "none"
             ? s.status === "none"
             : true),
@@ -108,123 +98,119 @@ export function Data() {
         <Skeleton className="h-48 rounded-xl" />
       ) : (
         <>
-          <Panel className="p-4">
-            <div className="flex items-center gap-2 text-base font-medium">
+          <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2 text-body font-medium">
               <Dot tone={tone} />
               <span>{text}</span>
+              {latest && <span className="text-meta font-normal text-muted-foreground">最近成功 {ago(latest)}</span>}
             </div>
-            {latest && (
-              <div className="mt-1 text-sm text-muted-foreground">最近一次备份 {ago(latest)}</div>
-            )}
+            <CoreBackupLink compact />
           </Panel>
-          <div className="my-4 flex flex-wrap gap-2">
+          <div className="my-3 flex flex-wrap items-center gap-2">
             <div className="max-w-full overflow-x-auto">
               <Segmented
                 value={show}
-                options={[
-                  ["all", "全部"],
-                  ...(stale || problems ? [["problems", "有问题的"] as [string, string]] : []),
-                  ["none", "没有数据的"],
-                ]}
+                options={[["all", "全部"], ["problems", `有问题 ${problems.length}`], ["none", "无数据"]]}
                 onChange={(v) => set("show", v, "all")}
               />
             </div>
             {servers.length > 1 && (
-              <div className="max-w-full overflow-x-auto">
-                <Segmented
+              <div className="w-36 max-w-full">
+                <Picker
                   value={server}
-                  options={[["", "全部"], ...servers.map((s): [string, string] => [s, s])]}
+                  options={[{ value: "", label: "全部服务器" }, ...servers.map((name) => ({ value: name, label: name }))]}
                   onChange={(v) => set("server", v, "")}
                 />
               </div>
             )}
+            <Input
+              aria-label="搜索服务、服务器或备份目标"
+              className="min-w-44 flex-1 sm:ml-auto sm:max-w-64"
+              placeholder="服务、服务器或备份目标"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
           {!rows.length ? (
             <Empty>{services.length ? "没有符合条件的服务" : "还没有服务"}</Empty>
           ) : (
-            <Panel>
-              <Table className="max-md:table-fixed">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>服务</TableHead>
-                    <TableHead className="hidden md:table-cell">所在</TableHead>
-                    <TableHead className="hidden md:table-cell">数据</TableHead>
-                    <TableHead className="max-md:w-28">备份</TableHead>
-                    <TableHead className="hidden md:table-cell">备份到</TableHead>
-                    <TableHead className="hidden md:table-cell">上次</TableHead>
-                    <TableHead className="max-md:w-24" />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((s) => {
-                    const outside = s.mounts.filter(
-                      (m) => m.kind === "external_dir" || m.kind === "named_volume",
-                    ).length;
-                    const summary = !s.mounts.length
-                      ? "没有数据卷"
-                      : outside
-                        ? `${s.mounts.length} 处挂载，${outside} 处不在备份范围`
-                        : `${s.mounts.length} 处挂载`;
-                    return (
-                      <TableRow
-                        key={s.name}
-                        className="cursor-pointer"
-                        onClick={() =>
-                          guardedNavigate(`/services/${encodeURIComponent(s.name)}?tab=data`)
-                        }
-                      >
-                        <TableCell className="font-medium max-md:break-all max-md:whitespace-normal font-mono">
-                          {s.name}
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell">
-                          <ServerTag name={s.server} />
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell text-xs text-muted-foreground">
-                          {summary}
-                          {s.mounts.flatMap((m) =>
-                            m.resolved ? [
-                              <div key={m.source + m.target} className="font-mono">
-                                {m.source} → {m.resolved}
-                              </div>,
-                            ] : [],
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          <StatusBadge tone={TONE[s.status]}>{TEXT[s.status]}</StatusBadge>
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell font-mono text-xs">
-                          {s.target ?? "-"}
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell">
-                          {s.repo_empty ? "目标仓库无快照" : s.last_ok ? ago(s.last_ok) : "-"}
-                        </TableCell>
-                        <TableCell onClick={(e) => e.stopPropagation()}>
-                          {s.status === "off" ? (
-                            <Button variant="ghost" size="xs" asChild>
-                              <Link to={`/services/${encodeURIComponent(s.name)}?tab=settings#backup`}>
-                                去开启
-                              </Link>
+            <Table className="max-md:table-fixed" containerClassName="table-scroll rounded-xl border bg-card shadow-xs">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>服务</TableHead>
+                  <TableHead className="hidden md:table-cell">所在</TableHead>
+                  <TableHead className="hidden md:table-cell">数据</TableHead>
+                  <TableHead className="max-md:w-28">备份</TableHead>
+                  <TableHead className="hidden md:table-cell">备份到</TableHead>
+                  <TableHead className="hidden md:table-cell">最近成功</TableHead>
+                  <TableHead className="max-md:w-24" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((s) => {
+                  const backup = backupState(s);
+                  const path = `/services/${encodeURIComponent(s.name)}?tab=data&sub=backup`;
+                  const outside = s.mounts.filter(
+                    (m) => m.kind === "external_dir" || m.kind === "named_volume",
+                  ).length;
+                  const summary = !s.mounts.length
+                    ? "没有数据卷"
+                    : outside
+                      ? `${s.mounts.length} 处挂载，${outside} 处不在备份范围`
+                      : `${s.mounts.length} 处挂载`;
+                  return (
+                    <TableRow
+                      key={s.name}
+                      className="cursor-pointer"
+                      data-list-key={s.name}
+                      {...clickable({ to: path })}
+                    >
+                      <TableCell className="font-medium whitespace-normal wrap-anywhere font-mono">
+                        {s.name}
+                      </TableCell>
+                      <TableCell className="hidden md:table-cell">
+                        <ServerTag name={s.server} />
+                      </TableCell>
+                      <TableCell className="hidden md:table-cell text-xs text-muted-foreground whitespace-normal wrap-anywhere">
+                        {summary}
+                        {s.mounts.flatMap((m) =>
+                          m.resolved ? [
+                            <div key={m.source + m.target} className="font-mono">
+                              {m.source} → {m.resolved}
+                            </div>,
+                          ] : [],
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <StatusBadge tone={backup.tone}>{backup.label}</StatusBadge>
+                      </TableCell>
+                      <TableCell className="hidden md:table-cell font-mono text-xs">
+                        {s.target ?? "-"}
+                      </TableCell>
+                      <TableCell className="hidden md:table-cell">
+                        {s.last_ok ? ago(s.last_ok) : "—"}
+                      </TableCell>
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        {s.status === "off" ? (
+                          <Button variant="ghost" size="xs" asChild>
+                            <Link to={path}>
+                              去开启
+                            </Link>
+                          </Button>
+                        ) : (
+                          (s.status === "ok" || s.status === "stale") && (
+                            <Button variant="ghost" size="xs" onClick={() => run(s.name)}>
+                              立即备份
                             </Button>
-                          ) : (
-                            (s.status === "ok" || s.status === "stale") && (
-                              <Button variant="ghost" size="xs" onClick={() => run(s.name)}>
-                                立即备份
-                              </Button>
-                            )
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </Panel>
+                          )
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
           )}
-          <p className="mt-4 text-sm text-muted-foreground">
-            <Link className="hover:underline" to="/system?tab=backup">
-              控制面备份在 系统设置 → 控制面备份
-            </Link>
-          </p>
         </>
       )}
     </>
@@ -323,7 +309,7 @@ function DataCleanupPanel() {
               </div>
               {data.prune_reclaimable_bytes != null && (
                 <div className="text-xs text-muted-foreground">
-                  在线机器通用 Docker 镜像/缓存可回收约 {fmtBytes(data.prune_reclaimable_bytes)}（请在服务器磁盘页执行 prune）
+                  在线机器通用 Docker 镜像/缓存可回收约 {fmtBytes(data.prune_reclaimable_bytes)}
                 </div>
               )}
               {!!data.warnings?.length && (

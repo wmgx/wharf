@@ -68,7 +68,7 @@ export const taskOps: Op<TaskView>[] = [
 export const serverOps: Op<ServerView>[] = [
   { id: "upgrade-agent", label: "升级 agent", icon: ArrowUpCircleIcon, group: "main", show: (s) => !!s.agent_outdated, run: (s, c) => c.actions.upgradeAgent(s.name) },
   { id: "terminal", label: "打开终端", icon: TerminalIcon, group: "more", show: (s) => !!s.settings.host_terminal && s.online, run: (s, c) => c.nav(`/servers/${encodeURIComponent(s.name)}?tab=terminal`) },
-  { id: "prune", label: "清理没在用的镜像", icon: Trash2Icon, group: "more", show: (s) => s.online, run: (s, c) => c.actions.prune(s.name) },
+  { id: "prune", label: "预览磁盘清理", icon: Trash2Icon, group: "more", show: (s) => s.online, run: (s, c) => c.actions.prune(s.name) },
 ];
 
 export function OpMenu<T>({ ops, target, label, size = "icon" }: { ops: Op<T>[]; target: T; label: string; size?: "icon" | "icon-sm" }) {

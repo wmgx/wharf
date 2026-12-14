@@ -59,6 +59,18 @@ export function ObservePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runParam]);
 
+  const recordsNav = (
+    <Segmented
+      value={tab as "runs" | "audit" | "plans"}
+      options={[
+        ["runs", "运行记录"],
+        ["audit", "操作审计"],
+        ["plans", "计划历史"],
+      ]}
+      onChange={(v) => setSp({ tab: v })}
+    />
+  );
+
   return (
     <div className="space-y-4">
       <PageHeader title="观测与记录">
@@ -72,19 +84,9 @@ export function ObservePage() {
         </Tabs>
       </PageHeader>
 
-      {section === "runs" && (
-        <Segmented
-          value={tab as "runs" | "audit" | "plans"}
-          options={[
-            ["runs", "运行记录"],
-            ["audit", "操作审计"],
-            ["plans", "计划历史"],
-          ]}
-          onChange={(v) => setSp({ tab: v })}
-        />
-      )}
+      {section === "runs" && tab !== "runs" && recordsNav}
 
-      {tab === "runs" && <ObserveRunsPanel />}
+      {tab === "runs" && <ObserveRunsPanel navigation={recordsNav} />}
       {tab === "audit" && <ObserveAuditPanel />}
       {tab === "plans" && <ObservePlansPanel />}
       {tab === "logs" && <ObserveLogsPanel />}

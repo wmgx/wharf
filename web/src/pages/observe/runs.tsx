@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { RotateCcwIcon, SearchIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -7,7 +7,7 @@ import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Segmented } from "@/components/fields";
-import { Panel } from "@/components/kit";
+import { Tip } from "@/components/kit";
 import { PagedList } from "@/components/PagedList";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -35,7 +35,7 @@ function durationText(from?: string, to?: string): string {
 
 type RunFilter = "all" | Run["status"];
 
-export function ObserveRunsPanel() {
+export function ObserveRunsPanel({ navigation }: { navigation: ReactNode }) {
   const actions = useActions();
   const { data, error, refresh } = usePoll<Run[]>("/api/runs?limit=100", 5000);
   const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);
@@ -108,39 +108,44 @@ export function ObserveRunsPanel() {
 
   return (
     <div className="space-y-3">
-      {undo?.available && !undo.already_undone && (
-        <Panel className="flex flex-wrap items-center justify-between gap-3 p-3.5 text-sm">
-          <div className="min-w-0 space-y-0.5">
-            <div className="font-medium">
-              最近可撤回执行：<span className="font-mono text-xs">{undo.run_id}</span>
-              {undo.actor ? `（操作人 ${undo.actor}）` : ""}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {navigation}
+        {undo?.available && !undo.already_undone && (
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 md:w-auto md:flex-1 md:max-w-lg text-meta text-muted-foreground">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="shrink-0">最近可撤回</span>
+                <Tip text={[undo.run_id, undo.actor, ...(undo.summary ?? [])].filter(Boolean).join(" · ")}>
+                  <button className="truncate text-left text-foreground hover:underline" disabled={!undo.run_id} onClick={() => undo.run_id && actions.view(undo.run_id, "最近可撤回执行")}>
+                    {undo.summary?.join("、") || undo.run_id}
+                    {undo.actor && <span className="ml-2 text-muted-foreground">{undo.actor}</span>}
+                  </button>
+                </Tip>
+              </div>
+              {!!undo.stale_resources?.length && (
+                <div className="text-xs text-warning">
+                  以下资源之后发生过变化：{undo.stale_resources.join("、")}
+                </div>
+              )}
+              {!undo.reversible && !!undo.non_reversible_reasons?.length && (
+                <div className="text-xs text-warning">
+                  部分操作不可自动逆转：{undo.non_reversible_reasons.join("；")}
+                </div>
+              )}
             </div>
-            {!!undo.summary?.length && (
-              <div className="text-xs text-muted-foreground">{undo.summary.join("；")}</div>
-            )}
-            {!!undo.stale_resources?.length && (
-              <div className="text-xs text-warning">
-                以下资源之后发生过变化：{undo.stale_resources.join("、")}
-              </div>
-            )}
-            {!undo.reversible && !!undo.non_reversible_reasons?.length && (
-              <div className="text-xs text-warning">
-                部分操作不可自动逆转：{undo.non_reversible_reasons.join("；")}
-              </div>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={undoBusy}
+              onClick={() => startUndo(!undo.reversible)}
+            >
+              <RotateCcwIcon className="size-3.5" />
+              {undo.reversible ? "预览撤回计划" : "预览部分撤回"}
+            </Button>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={undoBusy}
-            onClick={() => startUndo(!undo.reversible)}
-          >
-            <RotateCcwIcon className="size-3.5" />
-            {undo.reversible ? "预览撤回计划" : "预览部分撤回"}
-          </Button>
-        </Panel>
-      )}
+        )}
+      </div>
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-72">
@@ -148,6 +153,7 @@ export function ObserveRunsPanel() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="搜索运行记录"
             placeholder="搜标题、步骤或执行编号…"
             className="h-8 pl-8 text-body"
           />
@@ -179,17 +185,18 @@ export function ObserveRunsPanel() {
               {
                 key: "title",
                 header: "记录",
+                className: "md:w-full md:max-w-0",
                 cell: (r) => {
                   const title = runTitle(r);
                   const failed = r.steps.find((s) => s.status === "failed");
                   return (
                     <div data-run-row={r.run_id} className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-baseline gap-x-2">
-                        <span className="font-medium break-words">{title}</span>
-                        <span className="font-mono text-meta text-muted-foreground">{r.run_id}</span>
+                      <div className="flex items-baseline gap-2">
+                        <span className="truncate font-medium" title={title}>{title}</span>
+                        <span className="hidden xl:inline-block max-w-40 truncate shrink-0 font-mono text-meta text-muted-foreground" title={r.run_id}>{r.run_id}</span>
                       </div>
                       {failed?.error?.message && (
-                        <div className="text-meta text-destructive break-words">{failed.error.message}</div>
+                        <div className="truncate text-meta text-destructive" title={failed.error.message}>{failed.error.message}</div>
                       )}
                     </div>
                   );
@@ -198,6 +205,7 @@ export function ObserveRunsPanel() {
               {
                 key: "steps",
                 header: "步骤",
+                className: "whitespace-nowrap",
                 show: "hidden md:table-cell",
                 cell: (r) => (
                   <span className="font-mono text-meta text-muted-foreground tabular-nums">
@@ -208,6 +216,7 @@ export function ObserveRunsPanel() {
               {
                 key: "status",
                 header: "状态",
+                className: "whitespace-nowrap",
                 bare: true,
                 cell: (r) => {
                   const tone =
@@ -232,6 +241,7 @@ export function ObserveRunsPanel() {
               {
                 key: "time",
                 header: "时间",
+                className: "whitespace-nowrap",
                 cell: (r) => (
                   <span className="text-muted-foreground whitespace-nowrap">
                     {r.started_at ? ago(r.started_at) : "-"}

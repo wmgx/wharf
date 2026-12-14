@@ -12,6 +12,7 @@ import { Segmented } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot } from "./common";
+import { FILL_LOG } from "@/lib/utils";
 
 const MAX_LINES = 5000;
 const ERROR_RE = /\b(error|fatal|panic|exception|failed|traceback)\b/i;
@@ -93,66 +94,74 @@ export function LogStream({ path }: { path: string }) {
   return (
     <div className="overflow-hidden rounded-lg border bg-card">
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs text-muted-foreground">
-        <Dot tone={live ? "ok" : "idle"} />
-        <span>{live ? "实时" : "连接中…"}</span>
-        <div className="relative min-w-40 flex-1">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
-          <Input
-            className="h-7 pl-7 text-xs"
-            value={query}
-            placeholder="过滤关键字"
-            onChange={(e) => setQuery(e.target.value)}
-          />
+        <div className="flex min-w-0 flex-1 basis-72 items-center gap-2">
+          <Dot tone={live ? "ok" : "idle"} />
+          <span>{live ? "实时" : "连接中…"}</span>
+          <div className="relative min-w-20 flex-1">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
+            <Input
+              className="h-7 pl-7 text-xs"
+              value={query}
+              aria-label="过滤关键字"
+              placeholder="过滤关键字"
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <Button
+            variant={errorsOnly ? "secondary" : "ghost"}
+            size="xs"
+            aria-pressed={errorsOnly}
+            onClick={() => setErrorsOnly((v) => !v)}
+          >
+            只看错误
+          </Button>
         </div>
-        <Button
-          variant={errorsOnly ? "secondary" : "ghost"}
-          size="xs"
-          onClick={() => setErrorsOnly((v) => !v)}
-        >
-          只看错误
-        </Button>
-        <Segmented
-          value={tail}
-          options={[
-            ["200", "200 行"],
-            ["1000", "1000"],
-            ["5000", "5000"],
-          ]}
-          onChange={setTail}
-        />
-        <span className="tabular-nums">
-          {filtering
-            ? `${shown.length} / ${lines.length} 行`
-            : `${lines.length} 行`}
-        </span>
-        <Tip text={paused ? "继续滚动" : "暂停滚动"}><Button
-          variant="ghost"
-          size="xs"
-          onClick={() => setPaused((p) => !p)}
-          aria-label={paused ? "继续滚动" : "暂停滚动"}
-        >
-          {paused ? <PlayIcon /> : <PauseIcon />}
-        </Button></Tip>
-        <Tip text="下载当前显示的日志"><Button
-          variant="ghost"
-          size="xs"
-          onClick={download}
-          disabled={!shown.length}
-          aria-label="下载当前显示的日志"
-        >
-          <DownloadIcon />
-        </Button></Tip>
-        <Tip text="清屏"><Button
-          variant="ghost"
-          size="xs"
-          onClick={() => setLines([])}
-          aria-label="清屏"
-        >
-          <EraserIcon />
-        </Button></Tip>
+        <div className="flex max-w-full flex-wrap items-center gap-1 max-sm:w-full max-sm:justify-between max-sm:[&>div>button]:px-2">
+          <Segmented
+            value={tail}
+            options={[
+              ["200", "200 行"],
+              ["1000", "1000"],
+              ["5000", "5000"],
+            ]}
+            onChange={setTail}
+          />
+          <span className="tabular-nums">
+            {filtering
+              ? `${shown.length} / ${lines.length} 行`
+              : `${lines.length} 行`}
+          </span>
+          <div className="flex items-center gap-1">
+            <Tip text={paused ? "继续滚动" : "暂停滚动"}><Button
+              variant="ghost"
+              size="xs"
+              onClick={() => setPaused((p) => !p)}
+              aria-label={paused ? "继续滚动" : "暂停滚动"}
+            >
+              {paused ? <PlayIcon /> : <PauseIcon />}
+            </Button></Tip>
+            <Tip text="下载当前显示的日志"><Button
+              variant="ghost"
+              size="xs"
+              onClick={download}
+              disabled={!shown.length}
+              aria-label="下载当前显示的日志"
+            >
+              <DownloadIcon />
+            </Button></Tip>
+            <Tip text="清屏"><Button
+              variant="ghost"
+              size="xs"
+              onClick={() => setLines([])}
+              aria-label="清屏"
+            >
+              <EraserIcon />
+            </Button></Tip>
+          </div>
+        </div>
       </div>
       <div
-        className="h-[60vh] min-h-72 overflow-auto bg-muted/30 px-3.5 py-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap"
+        className={FILL_LOG + " overflow-auto bg-muted/30 px-3.5 py-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap"}
         ref={box}
         onScroll={onScroll}
       >

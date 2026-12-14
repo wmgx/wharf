@@ -322,7 +322,7 @@ function SettingsFields({
         "restart_schedule",
       ]),
     },
-    { id: "svc-sec-render", label: "渲染预览" },
+    { id: "svc-sec-render", label: "渲染预览与导出" },
     { id: "svc-sec-danger", label: "危险操作" },
   ];
 
@@ -389,18 +389,28 @@ function SettingsFields({
               />
             </Field>
           ) : isCompose ? (
-            <Field label="compose.yaml" htmlFor="service-compose">
-              <ComposeField
-                id="service-compose"
-                value={compose}
-                onChange={(value) =>
-                  set({
-                    source: { compose: { ...source.compose, content: value } },
-                  })
-                }
-                info={composeInfo}
-              />
-            </Field>
+            <details className="min-w-0 text-body" open={initialSection === "svc-sec-source" || undefined}>
+              <summary className="cursor-pointer">
+                <span className="font-mono">compose.yaml</span>
+                <span className="ml-2 text-meta text-muted-foreground">
+                  {composeInfo.services.length} 个服务 · {composeInfo.volumes.length} 处挂载
+                </span>
+                {composeInfo.errors.length > 0 && <span className="ml-2 text-meta text-destructive">语法有误</span>}
+              </summary>
+              <label className="sr-only" htmlFor="service-compose">compose.yaml</label>
+              <div className="mt-3 grid gap-2">
+                <ComposeField
+                  id="service-compose"
+                  value={compose}
+                  onChange={(value) =>
+                    set({
+                      source: { compose: { ...source.compose, content: value } },
+                    })
+                  }
+                  info={composeInfo}
+                />
+              </div>
+            </details>
           ) : build?.git ? (
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]">
               <Field label="Git 仓库" htmlFor="service-repo">
@@ -471,10 +481,8 @@ function SettingsFields({
             composeInfo.images.filter(
               (i) => !i.includes("@") && !i.includes("$"),
             ).length > 1 && (
-              <div className="grid gap-1.5 border-t pt-2">
-                <span className="text-meta text-muted-foreground">
-                  单独检查某一个镜像的新版本，保持其他镜像不动
-                </span>
+              <details className="space-y-1.5 border-t pt-2 text-body">
+                <summary className="cursor-pointer">逐个检查镜像更新</summary>
                 {composeInfo.images
                   .filter((i) => !i.includes("@") && !i.includes("$"))
                   .map((image) => (
@@ -506,7 +514,7 @@ function SettingsFields({
                       </Button>
                     </div>
                   ))}
-              </div>
+              </details>
             )}
 
           {build && (

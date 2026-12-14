@@ -21,13 +21,16 @@ export function useListScroll() {
     if (!main || !view) return;
     // 用内容起点计算可用空间，滚动列表本身不会改变高度。
     const measure = () => {
-      const bottom = main.getBoundingClientRect().bottom - main.scrollTop - 16;
-      for (const box of view.querySelectorAll<HTMLElement>(".table-scroll:not(.table-compact)")) {
+      const bottom = main.getBoundingClientRect().top + main.clientHeight - main.scrollTop
+        - parseFloat(getComputedStyle(view).paddingBottom);
+      for (const box of view.querySelectorAll<HTMLElement>(".table-scroll:not(.table-compact), .fill-log")) {
         if (box.closest(".paged-list")) continue;
-        const bar = box.parentElement?.querySelector<HTMLElement>(":scope > [data-batch-bar]");
-        const reserved = bar ? bar.offsetHeight + 16 : 0;
-        const space = bottom - box.getBoundingClientRect().top - reserved;
-        box.style.setProperty("--table-space", `${Math.floor(space)}px`);
+        if (!box.offsetWidth || !box.parentElement) continue;
+        // 把同一容器里的批量操作条、日志行数和边框留出来。
+        const rect = box.getBoundingClientRect();
+        const reserved = box.parentElement.getBoundingClientRect().bottom - rect.bottom;
+        const space = bottom - rect.top - reserved;
+        box.style.setProperty("--available-height", `${Math.floor(space)}px`);
       }
     };
     measure();
@@ -40,7 +43,7 @@ export function useListScroll() {
   useLayoutEffect(() => {
     const main = document.getElementById("wharf-main-scroll");
     if (!main) return;
-    const list = ["/services", "/domains", "/tasks", "/inbox"].includes(pathname);
+    const list = ["/services", "/domains", "/tasks", "/inbox", "/data"].includes(pathname);
     const key = pathname + search + ":scroll";
     const saved = state.get(key) as number[] | undefined;
     const elements = [main, ...main.querySelectorAll<HTMLElement>(".overflow-y-auto, .table-scroll")];

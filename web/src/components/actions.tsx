@@ -20,8 +20,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, ProtectionPlan, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
-import { Picker, serverOptions } from "./fields";
+import type { ArmedApplyView, Change, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
+import { Picker, Segmented, serverOptions } from "./fields";
+import { bytes } from "./metrics";
 import { PlanFlow } from "./PlanFlow";
 import { upgradeWharf } from "./upgrade";
 
@@ -225,16 +226,6 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
     view: (runId, title) => setOpen({ key: ++seq.current, title, runId, readOnly: true }),
   };
 
-  const confirmPrune = async (server: string) => {
-    setPruning(null);
-    try {
-      const { run_id } = await api.post<{ run_id: string }>(`/api/servers/${encodeURIComponent(server)}/prune`, {});
-      actions.watch(run_id, `清理 ${server} 未使用镜像`);
-    } catch (e) {
-      toast.error(`清理 ${server} 失败：${(e as Error).message}`);
-    }
-  };
-
   const confirmMove = (svc: ServiceView, to: string) => {
     setMoving(null);
     actions.plan({
@@ -312,15 +303,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
             同时删除数据
           </label>
         </ConfirmDialog>
-        <ConfirmDialog
-          open={!!pruning}
-          title={`清理 ${pruning} 上未使用镜像？`}
-          confirmText="清理"
-          onCancel={() => setPruning(null)}
-          onConfirm={() => pruning && confirmPrune(pruning)}
-        >
-          只清理未被引用的镜像层和构建缓存，此操作不可恢复。
-        </ConfirmDialog>
+        {pruning && <PruneDialog key={pruning} server={pruning} onClose={() => setPruning(null)} />}
         <RemoveDialog name={removing} onCancel={() => setRemoving(null)} onConfirm={confirmRemove} />
         <MoveDialog svc={moving} onCancel={() => setMoving(null)} onConfirm={confirmMove} />
         <ConfirmDialog
@@ -338,6 +321,85 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
         </ConfirmDialog>
       </Ctx.Provider>
     </ArmedCtx.Provider>
+  );
+}
+
+function PruneDialog({ server, onClose }: { server: string; onClose: () => void }) {
+  const { watch } = useActions();
+  const [scope, setScope] = useState<PrunePreview["scope"]>("all");
+  const [preview, setPreview] = useState<PrunePreview>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  // 每次打开或切换范围都重新计算，不复用上次的可回收量。
+  useEffect(() => {
+    let cancelled = false;
+    setPreview(undefined);
+    setError("");
+    api.get<PrunePreview>(`/api/servers/${encodeURIComponent(server)}/prune/preview?only=${scope}`).then((result) => {
+      if (cancelled) return;
+      if (result.server === server && result.scope === scope) setPreview(result);
+      else setError("预览范围不匹配");
+    }).catch((e) => {
+      if (!cancelled) setError((e as Error).message);
+    });
+    return () => { cancelled = true; };
+  }, [server, scope]);
+
+  const ready = preview?.scope === scope && (preview.images.length > 0 || preview.build_cache_count > 0 || preview.build_cache_bytes > 0);
+  const submit = async () => {
+    if (busy || !ready) return;
+    setBusy(true);
+    try {
+      const { run_id } = await api.post<{ run_id: string }>(
+        `/api/servers/${encodeURIComponent(server)}/prune`, { only: scope },
+      );
+      onClose();
+      watch(run_id, `清理 ${server} 磁盘空间`);
+    } catch (e) {
+      setBusy(false);
+      toast.error("执行清理失败", { description: (e as Error).message });
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
+      <DialogContent showCloseButton={!busy}>
+        <DialogHeader>
+          <DialogTitle>磁盘清理预览 · {server}</DialogTitle>
+          <DialogDescription>仅清理所选范围内的未使用资源，删除后不可恢复。</DialogDescription>
+        </DialogHeader>
+        <fieldset disabled={busy} className="min-w-0 overflow-x-auto">
+          <Segmented value={scope} onChange={setScope} options={[["all", "镜像和缓存"], ["images", "仅镜像"], ["build-cache", "仅构建缓存"]]} />
+        </fieldset>
+        {error ? <p className="text-sm text-destructive">{error}</p> : preview?.scope !== scope ? (
+          <p className="text-sm text-muted-foreground">计算可释放空间…</p>
+        ) : (
+          <div className="grid min-w-0 gap-3 text-body">
+            {scope !== "build-cache" && (
+              <details>
+                <summary className="cursor-pointer">未使用镜像 · {preview.images.length} 个 · {bytes(preview.image_bytes)}</summary>
+                <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto font-mono text-xs text-muted-foreground">
+                  {preview.images.map((img) => (
+                    <li key={img.id} className="flex justify-between gap-3">
+                      <span className="wrap-anywhere">{img.tags?.join("、") || img.id}</span>
+                      <span>{bytes(img.size)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {scope !== "images" && <div>构建缓存 · {preview.build_cache_count} 项 · {bytes(preview.build_cache_bytes)}</div>}
+            {preview.warnings?.map((warning) => <p key={warning} className="text-warning wrap-anywhere">{warning}</p>)}
+            <div className="border-t pt-3 font-medium">预计释放 {bytes(preview.total_bytes)}</div>
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+          <Button variant="destructive" disabled={busy || !ready} onClick={submit}>{busy ? "执行中…" : "确认清理"}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

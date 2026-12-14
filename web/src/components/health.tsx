@@ -1,5 +1,5 @@
 import { Tip } from "@/components/kit";
-import type { CheckStatus, RouteDiagnosis, ServiceView, Status } from "@/types";
+import type { CheckStatus, RouteDiagnosis, ServiceData, ServiceView, Status } from "@/types";
 import { Dot, serviceTone, type Tone } from "./common";
 
 export const LAYER: Record<string, string> = {
@@ -40,7 +40,7 @@ export function serviceTruth(svc: ServiceView, status: Status | null | undefined
   const hosts = status?.routes.filter((r) => r.spec.service === svc.name).map((r) => r.spec.hostname) ?? [];
   for (const h of hosts) {
     const t = routeTone(diagnosisOf(status, h));
-    if (t.tone === "bad") return { tone: "bad", text: hosts.length > 1 ? `${h} 打不开` : "打不开", detail: t.detail ?? undefined };
+    if (t.tone === "bad") return { tone: "bad", text: hosts.length > 1 ? `打不开 · ${h}` : "打不开", detail: t.detail ?? undefined };
   }
   return base;
 }
@@ -57,4 +57,20 @@ export function Lamps({ d }: { d?: RouteDiagnosis }) {
       ))}
     </span>
   );
+}
+
+export function backupState(data?: ServiceData): { tone: Tone; label: string } {
+  if (!data) return { tone: "idle", label: "未知" };
+  if (data.status === "none") return { tone: "idle", label: "无数据" };
+  if (data.status === "off") return { tone: "warn", label: "未开启" };
+  if (data.last_failed) return { tone: "bad", label: "备份失败" };
+  if (data.repo_empty) return { tone: "bad", label: "无快照" };
+  if (data.status === "stale") return { tone: "bad", label: data.last_ok ? "已过期" : "未成功" };
+  if (data.status === "uncovered") return { tone: "warn", label: "未全覆盖" };
+  return { tone: "ok", label: "正常" };
+}
+
+export function backupIssue(data?: ServiceData) {
+  const { tone } = backupState(data);
+  return tone === "warn" || tone === "bad";
 }

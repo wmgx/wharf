@@ -3,14 +3,13 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ago, Empty, Notice } from "@/components/common";
+import { ago, Empty } from "@/components/common";
 import { Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
-  DialogFooter,
+  DialogBody,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -23,7 +22,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import type { PrunePreview } from "@/types";
+import { ImageTop } from "./top";
 
 type Row = {
   name: string;
@@ -69,7 +68,7 @@ function Growth({ v }: { v?: number }) {
   );
 }
 
-/** 磁盘占用的测量、清理预览与执行（不提供 3 分钟自动回滚，因为镜像/缓存删除不可逆） */
+/** 各服务磁盘用量与镜像明细，清理统一走预览。 */
 export function ServerDisk({
   server,
   online,
@@ -82,9 +81,7 @@ export function ServerDisk({
   const actions = useActions();
 
   const [busyMeasure, setBusyMeasure] = useState(false);
-  const [busyPreview, setBusyPreview] = useState(false);
-  const [busyPrune, setBusyPrune] = useState(false);
-  const [preview, setPreview] = useState<PrunePreview | null>(null);
+  const [showImages, setShowImages] = useState(false);
 
   const measure = async () => {
     setBusyMeasure(true);
@@ -98,38 +95,6 @@ export function ServerDisk({
     }
   };
 
-  const openPrunePreview = async () => {
-    setBusyPreview(true);
-    try {
-      const res = await api.get<PrunePreview>(
-        `/api/servers/${encodeURIComponent(server)}/prune/preview`,
-      );
-      setPreview(res);
-    } catch (e) {
-      toast.error("预览清理失败", { description: (e as Error).message });
-    } finally {
-      setBusyPreview(false);
-    }
-  };
-
-  const executePrune = async () => {
-    setBusyPrune(true);
-    try {
-      const res = await api.post<{ run_id?: string }>(
-        `/api/servers/${encodeURIComponent(server)}/prune`,
-        {},
-      );
-      setPreview(null);
-      if (res.run_id) actions.watch(res.run_id, `清理 ${server} 磁盘空间`);
-      else toast.success("清理任务已提交");
-      refresh();
-    } catch (e) {
-      toast.error("执行清理失败", { description: (e as Error).message });
-    } finally {
-      setBusyPrune(false);
-    }
-  };
-
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -140,15 +105,12 @@ export function ServerDisk({
             : "尚未测量"}
         </span>
         <div className="ml-auto flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={busyPreview || !online}
-            onClick={() => void openPrunePreview()}
-          >
+          <Button variant="outline" size="sm" disabled={!online} onClick={() => setShowImages(true)}>
+            镜像明细
+          </Button>
+          <Button variant="outline" size="sm" disabled={!online} onClick={() => actions.prune(server)}>
             <Trash2Icon className="size-3.5" />
-            {busyPreview ? "计算可释放空间…" : "预览磁盘清理"}
+            预览磁盘清理
           </Button>
           <Button
             type="button"
@@ -217,62 +179,15 @@ export function ServerDisk({
         </Panel>
       )}
 
-      <Dialog
-        open={Boolean(preview)}
-        onOpenChange={(o) => !o && setPreview(null)}
-      >
-        {preview && (
-          <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>磁盘清理预览 · {server}</DialogTitle>
-              <DialogDescription>
-                预计总计可释放 {fmtSize(preview.total_bytes)}（仅清理未使用资源，删除后不可恢复）
-              </DialogDescription>
-            </DialogHeader>
-            <div className="space-y-2 text-body">
-              <div className="flex justify-between border-b pb-1.5">
-                <span>未使用镜像 ({preview.images.length} 个)</span>
-                <span className="font-mono">{fmtSize(preview.image_bytes)}</span>
-              </div>
-              <div className="flex justify-between border-b pb-1.5">
-                <span>构建缓存 ({preview.build_cache_count} 项)</span>
-                <span className="font-mono">
-                  {fmtSize(preview.build_cache_bytes)}
-                </span>
-              </div>
-              {preview.restore_count > 0 && (
-                <div className="flex justify-between border-b pb-1.5">
-                  <span>旧恢复留底 ({preview.restore_count} 份)</span>
-                  <span className="font-mono">
-                    {fmtSize(preview.restore_bytes)}
-                  </span>
-                </div>
-              )}
-              {preview.warnings.map((w: string, i: number) => (
-                <Notice key={i} kind="warn">
-                  {w}
-                </Notice>
-              ))}
-            </div>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setPreview(null)}
-              >
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={busyPrune}
-                onClick={() => void executePrune()}
-              >
-                {busyPrune ? "执行中…" : "确认清理"}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        )}
+      <Dialog open={showImages} onOpenChange={setShowImages}>
+        <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+          <DialogHeader className="border-b px-5 py-4 pr-12 text-left">
+            <DialogTitle>镜像明细 · {server}</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="sm:p-5">
+            {showImages && <ImageTop server={server} />}
+          </DialogBody>
+        </DialogContent>
       </Dialog>
     </div>
   );

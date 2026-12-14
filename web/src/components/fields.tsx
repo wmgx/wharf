@@ -30,6 +30,7 @@ export function Segmented<T extends string>({ value, options, onChange }: { valu
         <button
           key={v}
           type="button"
+          aria-pressed={value === v}
           onClick={() => onChange(v)}
           className={cn(
             "h-7 shrink-0 whitespace-nowrap rounded-md border border-transparent px-3 text-sm text-muted-foreground transition-colors hover:text-foreground",
@@ -50,20 +51,34 @@ export function PortsEditor({ ports, onChange, compose = false }: { ports: PortS
   return (
     <div className="grid gap-2">
       {ports.map((p, i) => (
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2" key={i}>
-          <Input className="min-w-28 flex-1" placeholder="名称，例如 http" value={p.name} onChange={(e) => set(i, { name: toName(e.target.value) })} />
-          {compose ? (
-            <Input type="number" className="min-w-28 flex-1" placeholder="宿主机端口" value={p.host ?? p.container ?? ""} onChange={(e) => set(i, { host: num(e.target.value), container: undefined })} />
-          ) : (
-            <>
-              <Input type="number" className="min-w-24 flex-1" placeholder="容器端口" value={p.container ?? ""} onChange={(e) => set(i, { container: num(e.target.value) })} />
-              <Input type="number" className="min-w-28 flex-1" placeholder="宿主机(自动)" value={p.host ?? ""} onChange={(e) => set(i, { host: num(e.target.value) })} />
-            </>
+        <div className="flex flex-wrap items-end gap-2 text-meta text-muted-foreground" key={i}>
+          <label className="grid min-w-28 flex-1 gap-1">
+            名称
+            <Input className="text-foreground" placeholder="例如 http" value={p.name} onChange={(e) => set(i, { name: toName(e.target.value) })} />
+          </label>
+          {!compose && (
+            <label className="grid min-w-24 flex-1 gap-1">
+              容器端口
+              <Input type="number" className="text-foreground" value={p.container ?? ""} onChange={(e) => set(i, { container: num(e.target.value) })} />
+            </label>
           )}
-          <select aria-label="端口协议" className="h-9 shrink-0 rounded-md border bg-background px-2 text-sm" value={p.udp ? "udp" : "tcp"} onChange={(e) => set(i, { udp: e.target.value === "udp" || undefined })}>
-            <option value="tcp">TCP</option>
-            <option value="udp">UDP</option>
-          </select>
+          <label className="grid min-w-28 flex-1 gap-1">
+            宿主机端口
+            <Input
+              type="number"
+              className="text-foreground"
+              placeholder={compose ? undefined : "自动"}
+              value={p.host ?? (compose ? p.container : undefined) ?? ""}
+              onChange={(e) => set(i, { host: num(e.target.value), ...(compose && { container: undefined }) })}
+            />
+          </label>
+          <label className="grid gap-1">
+            协议
+            <select aria-label="端口协议" className="h-9 shrink-0 rounded-md border bg-background px-2 text-sm text-foreground" value={p.udp ? "udp" : "tcp"} onChange={(e) => set(i, { udp: e.target.value === "udp" || undefined })}>
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+            </select>
+          </label>
           <Button type="button" variant="ghost" size="icon" aria-label="移除端口" onClick={() => onChange(ports.filter((_, j) => j !== i))}>
             <XIcon />
           </Button>

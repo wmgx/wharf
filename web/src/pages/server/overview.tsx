@@ -1,14 +1,13 @@
 import type { ReactNode } from "react";
-import { PlusIcon, RefreshCwIcon } from "lucide-react";
+import { RefreshCwIcon } from "lucide-react";
 import { Link } from "react-router-dom";
-import { Dot, Empty, Notice, SectionTitle, serviceTone } from "@/components/common";
+import { Dot, Empty, Notice, SectionTitle, ago, serviceTone } from "@/components/common";
 import { Facts, Panel } from "@/components/kit";
 import { ObjectIssues } from "@/components/issues";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useShell } from "@/store/shell-store";
 import type { HostInfo, ServerView, Status } from "@/types";
 import { ResourceNote } from "../service/note";
 import { parseUpstream, size, type Traffic } from "./format";
@@ -28,7 +27,6 @@ export function Overview({
   loading: boolean;
   onRefresh?: () => void;
 }) {
-  const { setNewService } = useShell();
   const name = server.name;
   const r = server.report;
   const disk = r?.disk;
@@ -36,9 +34,9 @@ export function Overview({
   const quota = r?.docker_quota;
   const quotaText =
     quota?.remaining != null && quota.limit != null && quota.window_secs != null
-      ? `${quota.remaining} / ${quota.limit}（${quota.window_secs / 3600} 小时窗口，查于 ${quota.checked_at}）`
+      ? `${quota.remaining} / ${quota.limit}（${quota.window_secs / 3600} 小时）`
       : quota?.error
-        ? `查不到（${quota.error}，查于 ${quota.checked_at}）`
+        ? `查不到（${quota.error}）`
         : "查不到";
   const mirror = Boolean(server.settings.registry_mirrors?.["docker.io"]?.length);
   const agent = server.agent;
@@ -75,9 +73,9 @@ export function Overview({
     },
     {
       label: "延迟",
-      tone: !server.online
+      tone: !server.online || server.rtt_ms == null
         ? "idle"
-        : (server.rtt_ms ?? 0) > 250
+        : server.rtt_ms > 250
           ? "warn"
           : "ok",
       note: server.rtt_ms != null ? `${server.rtt_ms} ms` : "—",
@@ -115,238 +113,233 @@ export function Overview({
   ];
 
   return (
-    <div className="space-y-4 [&>div]:@container">
+    <div className="space-y-4 @container">
       <ObjectIssues kind="server" name={server.name} />
       {info?.reboot_required && (
         <Notice kind="warn">装了需要重启才生效的系统更新</Notice>
       )}
 
-      <Card>
-        <div className="flex items-center justify-between gap-2 px-5 pt-4">
-          <h2 className="text-body font-semibold">健康摘要</h2>
-          {onRefresh && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              disabled={loading || !server.online}
-              onClick={onRefresh}
-            >
-              <RefreshCwIcon
-                className={loading ? "size-3 animate-spin" : "size-3"}
-              />
-              刷新状态
-            </Button>
-          )}
-        </div>
-        <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-5 py-4">
-          {healthItems.map((x) => (
-            <div key={x.label} className="min-w-0">
-              <div className="flex items-center gap-2">
-                <StatusDot tone={x.tone} />
-                <span className="text-body font-medium">{x.label}</span>
-              </div>
-              <div className="mt-0.5 text-meta text-muted-foreground truncate">
-                {x.note}
-              </div>
+      <div className="grid items-start gap-4 @[45rem]:grid-cols-[minmax(0,1fr)_18rem]">
+        <div className="min-w-0 space-y-4 @container">
+          <Card className="gap-3 py-4">
+            <div className="flex items-center justify-between gap-2 px-4">
+              <h2 className="text-body font-semibold">健康摘要</h2>
+              {onRefresh && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={loading || !server.online}
+                  onClick={onRefresh}
+                >
+                  <RefreshCwIcon
+                    className={loading ? "size-3 animate-spin" : "size-3"}
+                  />
+                  刷新状态
+                </Button>
+              )}
             </div>
-          ))}
-        </div>
-      </Card>
+            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-4">
+              {healthItems.map((x) => (
+                <div key={x.label} className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <StatusDot tone={x.tone} />
+                    <span className="text-body font-medium">{x.label}</span>
+                  </div>
+                  <div className="mt-0.5 text-meta text-muted-foreground truncate">
+                    {x.note}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Card>
 
-      <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3">
-        <Stat
-          label="CPU"
-          value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
-          sub={info ? `${info.cpus} 核` : undefined}
-          used={info ? info.load[0] / info.cpus : undefined}
-          loading={!info && loading}
-        />
-        <Stat
-          label="内存"
-          value={info ? `可用 ${size(info.mem_available)}` : undefined}
-          sub={info ? `共 ${size(info.mem_total)}` : undefined}
-          used={info ? 1 - info.mem_available / info.mem_total : undefined}
-          loading={!info && loading}
-        />
-        <Stat
-          label="磁盘"
-          value={disk ? `剩 ${size(disk.free)}` : undefined}
-          sub={
-            disk && (
-              <>
-                共 {size(disk.total)}
-                {r?.docker_disk && r.docker_disk.total !== disk.total && (
-                  <span className="block">
-                    Docker 盘剩 {size(r.docker_disk.free)}
-                  </span>
-                )}
-              </>
-            )
-          }
-          used={disk ? 1 - disk.free / disk.total : undefined}
-        />
-        <Stat
-          label="流量"
-          value={traffic ? `本期 ${size(usedTraffic)}` : undefined}
-          sub={
-            traffic
-              ? traffic.quota
-                ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((usedTraffic / traffic.quota) * 100)}%`
-                : `${traffic.since.slice(5)} 起`
-              : undefined
-          }
-          used={traffic?.quota ? usedTraffic / traffic.quota : undefined}
-        />
-      </div>
-
-      {agent && (
-        <Panel className="p-4 flex flex-wrap items-center justify-between gap-2 text-body">
-          <div>
-            <span className="font-medium">Agent 进程资源</span>
-            <span className="ml-2 text-meta text-muted-foreground">
-              内存 {agent.mem != null ? size(agent.mem) : "-"} · CPU{" "}
-              {agent.cpu != null ? `${agent.cpu.toFixed(1)}%` : "-"}
-            </span>
+          <div className="grid grid-cols-2 @[48rem]:grid-cols-4 gap-3">
+            <Stat
+              label="CPU"
+              value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
+              sub={info ? `${info.cpus} 核` : undefined}
+              used={info ? info.load[0] / info.cpus : undefined}
+              loading={!info && loading}
+            />
+            <Stat
+              label="内存"
+              value={info ? `可用 ${size(info.mem_available)}` : undefined}
+              sub={info ? `共 ${size(info.mem_total)}` : undefined}
+              used={info ? 1 - info.mem_available / info.mem_total : undefined}
+              loading={!info && loading}
+            />
+            <Stat
+              label="磁盘"
+              value={disk ? `剩 ${size(disk.free)}` : undefined}
+              sub={
+                disk && (
+                  <>
+                    共 {size(disk.total)}
+                    {r?.docker_disk && r.docker_disk.total !== disk.total && (
+                      <span className="block">
+                        Docker 盘剩 {size(r.docker_disk.free)}
+                      </span>
+                    )}
+                  </>
+                )
+              }
+              used={disk ? 1 - disk.free / disk.total : undefined}
+            />
+            <Stat
+              label="流量"
+              value={traffic ? `本期 ${size(usedTraffic)}` : undefined}
+              sub={
+                traffic
+                  ? traffic.quota
+                    ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((usedTraffic / traffic.quota) * 100)}%`
+                    : `${traffic.since.slice(5)} 起`
+                  : undefined
+              }
+              used={traffic?.quota ? usedTraffic / traffic.quota : undefined}
+            />
           </div>
-          <span className="text-meta text-muted-foreground">
-            上限 {agent.memory_limit != null ? limit(agent.memory_limit) : "-"}
-            {agent.memory_pct != null ? ` · 已用 ${agent.memory_pct.toFixed(1)}%` : ""}
-          </span>
-        </Panel>
-      )}
-      {agent?.limit_error && (
-        <Notice kind="warn">agent 内存上限设置失败：{agent.limit_error}</Notice>
-      )}
 
-      <div>
-        <SectionTitle>备注</SectionTitle>
-        <ResourceNote
-          path={`/api/servers/${encodeURIComponent(name)}/note`}
-          value={server.note}
-        />
-      </div>
-
-      <div>
-        <SectionTitle>基本信息</SectionTitle>
-        <Panel className="p-4">
-          <Facts
-            items={[
-              [
-                "公网 IP",
-                server.public_ip !== (egress?.ipv4 ?? r?.public_ip) &&
-                  server.public_ip && (
-                    <span className="font-mono text-xs">{server.public_ip}</span>
-                  ),
-              ],
-              [
-                "出口 IPv4",
-                <span className="font-mono text-xs">
-                  {egress?.ipv4 ?? r?.public_ip ?? "-"}
-                </span>,
-              ],
-              [
-                "出口 IPv6",
-                <span className="font-mono text-xs">
-                  {egress?.ipv6 ?? (egress ? "无" : "-")}
-                </span>,
-              ],
-              [
-                "运营商",
-                [egress?.asn, egress?.operator].filter(Boolean).join(" ") || "-",
-              ],
-              [
-                "地区",
-                [egress?.country, egress?.city].filter(Boolean).join(" ") || "-",
-              ],
-              [
-                "Docker Hub 剩余额度",
-                `${quotaText}${mirror ? " · 已设镜像源" : ""}`,
-              ],
-              [
-                "内网地址",
-                server.private_addr?.ip && (
-                  <span className="font-mono text-xs">
-                    {server.private_addr.ip}
-                  </span>
-                ),
-              ],
-              [
-                "系统",
-                info
-                  ? `${info.os ?? r?.os ?? "-"} · 内核 ${info.kernel}`
-                  : r?.os,
-              ],
-              [
-                "Docker",
-                r?.docker_version &&
-                  `${r.docker_version}${r.compose_version ? ` · compose ${r.compose_version}` : ""}`,
-              ],
-              ["Agent", r && `${r.version}${r.build ? ` · ${r.build}` : ""}`],
-            ]}
-          />
-        </Panel>
-      </div>
-
-      <div>
-        <SectionTitle
-          count={services.length + gateways.length + direct.length}
-          action={
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!server.online}
-              onClick={() => setNewService({ server: server.name })}
-            >
-              <PlusIcon className="size-3.5" />
-              在这台机器上部署
-            </Button>
-          }
-        >
-          在这台机器上
-        </SectionTitle>
-        {services.length + gateways.length + direct.length === 0 ? (
-          <Empty>还没有服务</Empty>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {services.map((s) => (
-              <Link
-                key={s.name}
-                to={`/services/${encodeURIComponent(s.name)}`}
-                className="flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-sm hover:bg-accent"
-              >
-                <Dot tone={serviceTone(s).tone} />
-                {s.name}
-              </Link>
-            ))}
-            {gateways.map((g) => (
-              <Link
-                key={g.name}
-                to={`/domains?tab=entries&entry=${encodeURIComponent(g.name)}`}
-                className="rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
-              >
-                入口 {g.name}
-              </Link>
-            ))}
-            {direct.map(({ route, port }) => (
-              <a
-                key={route.id}
-                href={route.url}
-                target="_blank"
-                rel="noreferrer"
-                title={`直接指向 ${route.spec.upstream}`}
-                className="flex items-center gap-1.5 rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
-              >
-                <span className="font-mono">{route.spec.hostname}</span>
-                <span className="text-xs text-muted-foreground">
-                  → :{port}
-                  {route.core || port === "7700" ? " · Wharf 控制面" : ""}
+          {agent && (
+            <Panel className="p-4 flex flex-wrap items-center justify-between gap-2 text-body">
+              <div>
+                <span className="font-medium">Agent 进程资源</span>
+                <span className="ml-2 text-meta text-muted-foreground">
+                  内存 {agent.mem != null ? size(agent.mem) : "-"} · CPU{" "}
+                  {agent.cpu != null ? `${agent.cpu.toFixed(1)}%` : "-"}
                 </span>
-              </a>
-            ))}
+              </div>
+              <span className="text-meta text-muted-foreground">
+                上限 {agent.memory_limit != null ? limit(agent.memory_limit) : "-"}
+                {agent.memory_pct != null ? ` · 已用 ${agent.memory_pct.toFixed(1)}%` : ""}
+              </span>
+            </Panel>
+          )}
+          {agent?.limit_error && (
+            <Notice kind="warn">agent 内存上限设置失败：{agent.limit_error}</Notice>
+          )}
+
+          <div>
+            <SectionTitle count={services.length + gateways.length + direct.length}>
+              在这台机器上
+            </SectionTitle>
+            {services.length + gateways.length + direct.length === 0 ? (
+              <Empty>还没有服务</Empty>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {services.map((s) => (
+                  <Link
+                    key={s.name}
+                    to={`/services/${encodeURIComponent(s.name)}`}
+                    className="flex min-w-0 items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-sm wrap-anywhere hover:bg-accent"
+                  >
+                    <Dot tone={serviceTone(s).tone} />
+                    {s.name}
+                  </Link>
+                ))}
+                {gateways.map((g) => (
+                  <Link
+                    key={g.name}
+                    to={`/domains?tab=entries&entry=${encodeURIComponent(g.name)}`}
+                    className="min-w-0 wrap-anywhere rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
+                  >
+                    入口 {g.name}
+                  </Link>
+                ))}
+                {direct.map(({ route, port }) => (
+                  <a
+                    key={route.id}
+                    href={route.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={`直接指向 ${route.spec.upstream}`}
+                    className="flex min-w-0 wrap-anywhere items-center gap-1.5 rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
+                  >
+                    <span className="font-mono">{route.spec.hostname}</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      → :{port}
+                      {route.core || port === "7700" ? " · Wharf 控制面" : ""}
+                    </span>
+                  </a>
+                ))}
+              </div>
+            )}
           </div>
-        )}
+        </div>
+
+        <aside className="min-w-0 space-y-4">
+          <Panel className="p-4 wrap-anywhere">
+            <h2 className="mb-3 text-body font-semibold">基本信息</h2>
+            <Facts
+              className="grid-cols-[5rem_minmax(0,1fr)] gap-x-3 text-body [&>dd]:text-right"
+              items={[
+                [
+                  "公网 IP",
+                  server.public_ip !== (egress?.ipv4 ?? r?.public_ip) &&
+                    server.public_ip && (
+                      <span className="font-mono text-xs">{server.public_ip}</span>
+                    ),
+                ],
+                [
+                  "出口 IPv4",
+                  <span className="font-mono text-xs">
+                    {egress?.ipv4 ?? r?.public_ip ?? "-"}
+                  </span>,
+                ],
+                [
+                  "出口 IPv6",
+                  <span className="font-mono text-xs">
+                    {egress?.ipv6 ?? (egress ? "无" : "-")}
+                  </span>,
+                ],
+                [
+                  "运营商",
+                  [egress?.asn, egress?.operator].filter(Boolean).join(" ") || "-",
+                ],
+                [
+                  "地区",
+                  [egress?.country, egress?.city].filter(Boolean).join(" ") || "-",
+                ],
+                [
+                  "Docker Hub",
+                  <div>
+                    剩余额度 {quotaText}
+                    <div className="text-meta text-muted-foreground" title={quota?.checked_at}>
+                      {[quota?.checked_at && `查询于 ${ago(quota.checked_at)}`, mirror && "已设镜像源"].filter(Boolean).join(" · ")}
+                    </div>
+                  </div>,
+                ],
+                [
+                  "内网地址",
+                  server.private_addr?.ip && (
+                    <span className="font-mono text-xs">
+                      {server.private_addr.ip}
+                    </span>
+                  ),
+                ],
+                [
+                  "系统",
+                  info
+                    ? `${info.os ?? r?.os ?? "-"} · 内核 ${info.kernel}`
+                    : r?.os,
+                ],
+                [
+                  "Docker",
+                  r?.docker_version &&
+                    `${r.docker_version}${r.compose_version ? ` · compose ${r.compose_version}` : ""}`,
+                ],
+                ["Agent", r && `${r.version}${r.build ? ` · ${r.build}` : ""}`],
+              ]}
+            />
+          </Panel>
+          <Panel className="p-4 wrap-anywhere">
+            <h2 className="text-body font-semibold">备注</h2>
+            <ResourceNote
+              path={`/api/servers/${encodeURIComponent(name)}/note`}
+              value={server.note}
+            />
+          </Panel>
+        </aside>
       </div>
     </div>
   );

@@ -356,14 +356,13 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
       >
         <StickyHead>
           <div className="space-y-3">
-            <BackLink
-              label="服务"
-              onClick={() => guardedNavigate("/services")}
-            />
+            <div className="sm:hidden">
+              <BackLink label="服务" onClick={() => guardedNavigate("/services")} />
+            </div>
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-page font-semibold tracking-tight">
+                  <h1 className="text-page font-semibold tracking-tight wrap-anywhere">
                     {svc.spec.display_name || svc.name}
                   </h1>
                   <StatusBadge
@@ -381,8 +380,9 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   {svc.spec.group && <Tag>{svc.spec.group}</Tag>}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-meta text-muted-foreground">
-                  <span className="font-mono">{svc.name}</span>
-                  <span>·</span>
+                  {svc.spec.display_name && svc.spec.display_name !== svc.name && (
+                    <><span className="font-mono wrap-anywhere">{svc.name}</span><span>·</span></>
+                  )}
                   <span className="font-mono truncate max-w-80" title={sourceLabel}>
                     {sourceLabel}
                   </span>

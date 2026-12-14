@@ -58,6 +58,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useListScroll } from "@/lib/listState";
 import { cn } from "@/lib/utils";
+import { NewTaskDialog } from "@/pages/tasks/form";
 import { runTitle } from "@/pages/observe/runs";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
@@ -88,6 +89,7 @@ export function AppShell({
   useListScroll();
 
   const [query, setQuery] = useState("");
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [resumingSafe, setResumingSafe] = useState(false);
   const issues = useIssues();
@@ -162,6 +164,7 @@ export function AppShell({
     },
   ];
 
+  const breadcrumbs = buildBreadcrumbs(location.pathname, location.search);
   const isNavActive = (it: NavItem) => {
     if (it.path === "/") return location.pathname === "/";
     if (it.id === "security" && location.pathname === "/settings") {
@@ -260,11 +263,11 @@ export function AppShell({
                 <Menu className="size-4" />
               </Button>
               <span className="sm:hidden text-body font-medium truncate max-w-24">
-                {navGroups.flatMap((g) => g.items).find(isNavActive)?.label || "Wharf"}
+                {navGroups.flatMap((g) => g.items).find(isNavActive)?.label || breadcrumbs[0]?.label || "Wharf"}
               </span>
 
               <nav aria-label="页面路径" className="hidden sm:flex items-center gap-1.5 text-body min-w-0">
-                {buildBreadcrumbs(location.pathname, location.search).map((seg, i) => (
+                {breadcrumbs.map((seg, i) => (
                   <span key={seg.label + i} className="inline-flex items-center gap-1.5 min-w-0">
                     {i > 0 && <span className="text-muted-foreground/50">/</span>}
                     {seg.to ? (
@@ -372,7 +375,7 @@ export function AppShell({
 
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>
-                  <Button type="button" size="xs" variant={hasActiveDraft ? "outline" : "secondary"} className="gap-1">
+                  <Button type="button" size="xs" aria-label="新建" variant={hasActiveDraft ? "outline" : "secondary"} className="gap-1">
                     <Plus className="size-3.5" />
                     <span className="hidden sm:inline">新建</span>
                   </Button>
@@ -387,7 +390,7 @@ export function AppShell({
                     <Globe className="size-3.5 mr-1.5" />
                     添加域名
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => guardedNavigate("/tasks?new=1")}>
+                  <DropdownMenuItem onSelect={() => setNewTaskOpen(true)}>
                     <Clock className="size-3.5 mr-1.5" />
                     新建定时任务
                   </DropdownMenuItem>
@@ -440,7 +443,7 @@ export function AppShell({
             <div
               id="wharf-view-root"
               className={cn(
-                isFullWidthServer ? "flex flex-1 min-h-full" : "max-w-[1380px] mx-auto pt-5 pb-14",
+                isFullWidthServer ? "min-h-full" : "max-w-[1380px] mx-auto pt-5 pb-14 has-[.table-scroll]:pb-4 has-[.fill-log]:pb-4",
                 "has-[>.task-code-page]:h-full has-[>.task-code-page]:pb-4 has-[.settings-file-page]:h-full has-[.settings-file-page]:pb-4"
               )}
             >
@@ -491,6 +494,8 @@ export function AppShell({
           )}
         </div>
       </div>
+
+      {newTaskOpen && <NewTaskDialog onClose={() => setNewTaskOpen(false)} />}
 
       {/* ⌘K 全局搜索 */}
       <CommandDialog title="全局搜索" description="搜索对象和常用页面" open={cmdOpen} onOpenChange={setCmdOpen}>
