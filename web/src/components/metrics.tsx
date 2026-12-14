@@ -196,8 +196,8 @@ export function Chart({
   };
 
   return (
-    <Card className="gap-2 py-4">
-      <CardContent className="px-4">
+    <Card className="gap-0">
+      <CardContent className="px-4 py-3.5">
         <div className="mb-2 flex items-baseline justify-between gap-2 text-sm">
           <span className="font-medium">
             {title}

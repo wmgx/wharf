@@ -300,7 +300,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
               <TabsTrigger key={t.id} value={t.id}>
                 <span>{t.label}</span>
                 {t.id === "settings" && changedGroups.length > 0 && (
-                  <span className="ml-1.5 size-1.5 rounded-full bg-warning" />
+                  <span className="ml-1.5 size-1.5 rounded-full bg-primary" />
                 )}
               </TabsTrigger>
             ))}

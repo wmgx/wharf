@@ -145,7 +145,7 @@ export function SystemInfo({
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-64">
+              <div className="relative w-full sm:w-72">
                 <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   aria-label="筛选软件包"

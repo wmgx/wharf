@@ -273,7 +273,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
         ) : (
           <Picker value={gateway} options={options} onChange={select} />
         )}
-        <div className="relative w-52">
+        <div className="relative w-full sm:w-72">
           <SearchIcon className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             className="h-8 pl-9 text-body"

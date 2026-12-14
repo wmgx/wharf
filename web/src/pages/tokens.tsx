@@ -1,16 +1,16 @@
-import { ConfirmDialog } from "@/components/kit";
-import { Panel } from "@/components/kit";
-import { CopyIcon, PencilIcon, PlusIcon, TerminalIcon, Trash2Icon } from "lucide-react";
+import { ConfirmDialog, Facts, Panel } from "@/components/kit";
+import { CopyIcon, PlusIcon, SearchIcon, TerminalIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError, type Session, usePoll } from "@/api";
-import { ago, CodeBlock, Empty, ErrorNote, Notice, SectionTitle } from "@/components/common";
+import { ago, CodeBlock, Empty, ErrorNote, Notice } from "@/components/common";
 import { Field, Segmented, toName } from "@/components/fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { CreatedToken, Perm, ServiceView, TokenSettings, TokenView } from "@/types";
 
@@ -66,6 +66,8 @@ export function Tokens() {
   const safeScriptOrigin = origin.startsWith("https://") || ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<TokenView | null>(null);
+  const [selected, setSelected] = useState<TokenView | null>(null);
+  const [search, setSearch] = useState("");
   // 刚建的 token 留在页面上，复制完登录命令还能回来复制它；刷新页面就没了。
   const [fresh, setFresh] = useState<CreatedToken | null>(null);
   const [guide, setGuide] = useState(false);
@@ -82,18 +84,35 @@ export function Tokens() {
     }
   };
 
+  const kw = search.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (t) => !kw || `${t.name} ${t.perms.join(" ")}`.toLowerCase().includes(kw),
+  );
+
   return (
-    <>
-      <SectionTitle count={data?.length} action={<div className="flex flex-wrap justify-end gap-2">
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative w-full sm:w-72">
+          <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            aria-label="搜索访问令牌"
+            placeholder="搜索令牌名称或权限"
+            className="h-8 pl-8 text-body"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => setGuide(true)}>
             <TerminalIcon />
             接入 CLI / AI
           </Button>
-          <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
+          <Button size="sm" onClick={() => setCreating(true)}>
             <PlusIcon />
             新建访问令牌
           </Button>
-        </div>}>访问令牌</SectionTitle>
+        </div>
+      </div>
       <Dialog open={guide} onOpenChange={setGuide}>
         <DialogContent className="sm:max-w-2xl" aria-describedby={undefined}>
           <DialogHeader>
@@ -133,8 +152,8 @@ export function Tokens() {
         </DialogContent>
       </Dialog>
       <ErrorNote error={error} />
-      {data && data.length === 0 ? (
-        <Empty>还没有访问令牌</Empty>
+      {data && rows.length === 0 ? (
+        <Empty>{kw ? "没有匹配的访问令牌" : "还没有访问令牌"}</Empty>
       ) : (
         data && (
           <Panel>
@@ -146,12 +165,11 @@ export function Tokens() {
                   <TableHead>限制</TableHead>
                   <TableHead className="hidden md:table-cell">最近使用</TableHead>
                   <TableHead className="hidden md:table-cell">创建</TableHead>
-                  <TableHead className="w-10 max-md:w-16" />
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {data.map((t) => (
-                  <TableRow key={t.name}>
+                {rows.map((t) => (
+                  <TableRow key={t.name} className="cursor-pointer" onClick={() => setSelected(t)}>
                     <TableCell className="font-medium max-md:break-all max-md:whitespace-normal">{t.name}</TableCell>
                     <TableCell className="max-md:px-1">
                       <span className="flex flex-wrap gap-1">
@@ -165,14 +183,6 @@ export function Tokens() {
                     <TableCell className="max-md:px-1"><Limits token={t} /></TableCell>
                     <TableCell className="hidden text-muted-foreground md:table-cell">{t.last_used_at ? ago(t.last_used_at) : "没用过"}</TableCell>
                     <TableCell className="hidden text-muted-foreground md:table-cell">{ago(t.created_at)}</TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <Button variant="ghost" size="xs" aria-label={`编辑 ${t.name}`} onClick={() => setEditing(t)}>
-                        <PencilIcon />
-                      </Button>
-                      <Button variant="ghost" size="xs" aria-label={`删除 ${t.name}`} onClick={() => setRemoving(t.name)}>
-                        <Trash2Icon />
-                      </Button>
-                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -180,6 +190,61 @@ export function Tokens() {
           </Panel>
         )
       )}
+      <Sheet open={Boolean(selected)} onOpenChange={(o) => !o && setSelected(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selected && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selected.name}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    [
+                      "权限",
+                      <span className="flex flex-wrap gap-1">
+                        {selected.perms.map((p) => (
+                          <Badge key={p} variant={p === "admin" || p === "host" || p === "confirm" ? "default" : "secondary"} className="font-normal">
+                            {PERM_LABEL[p] ?? p}
+                          </Badge>
+                        ))}
+                      </span>,
+                    ],
+                    ["限制", <Limits token={selected} />],
+                    ["最近使用", selected.last_used_at ? ago(selected.last_used_at) : "没用过"],
+                    ["创建时间", ago(selected.created_at)],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const n = selected.name;
+                    setSelected(null);
+                    setRemoving(n);
+                  }}
+                >
+                  吊销令牌
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const t = selected;
+                    setSelected(null);
+                    setEditing(t);
+                  }}
+                >
+                  编辑权限
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
       {(creating || editing) && (
         <TokenDialog
           token={editing}
@@ -196,7 +261,7 @@ export function Tokens() {
         />
       )}
       <ConfirmDialog open={!!removing} title={`删除令牌 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>用它的 CLI 和 AI 会立刻不能访问。</ConfirmDialog>
-    </>
+    </div>
   );
 }
 

@@ -220,8 +220,8 @@ export function PageHeader({ title, description, actions, back, count }: { title
 
 export function SectionTitle({ children, count, action }: { children: ReactNode; count?: number; action?: ReactNode }) {
   return (
-    <div className="mt-8 mb-3 flex items-center justify-between gap-2 first:mt-0">
-      <h2 className="flex items-baseline gap-2 text-sm font-medium text-muted-foreground">
+    <div className="mb-2.5 flex min-h-8 items-center justify-between gap-2">
+      <h2 className="flex items-baseline gap-1.5 text-body font-medium text-muted-foreground">
         {children}
         {count != null && <span className="font-normal text-muted-foreground/70">{count}</span>}
       </h2>

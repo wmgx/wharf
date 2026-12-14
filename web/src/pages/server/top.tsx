@@ -90,7 +90,7 @@ export function ImageTop({ server }: { server?: string }) {
     {!server && <SectionTitle count={images.length}>镜像</SectionTitle>}
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <Input
-        className="min-w-40 flex-1 sm:max-w-64"
+        className="min-w-40 flex-1 sm:max-w-72"
         aria-label="搜索镜像或容器"
         placeholder="搜索镜像或容器"
         value={search}

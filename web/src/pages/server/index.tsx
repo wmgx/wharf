@@ -133,7 +133,7 @@ export function Servers() {
                       </span>
                       {s.agent_outdated && (
                         <span
-                          className="size-1.5 rounded-full bg-warning"
+                          className="size-1.5 rounded-full bg-primary"
                           title="Agent 有新版本"
                         />
                       )}

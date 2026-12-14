@@ -125,7 +125,7 @@ export function Data() {
             )}
             <Input
               aria-label="搜索服务、服务器或备份目标"
-              className="min-w-44 flex-1 sm:ml-auto sm:max-w-64"
+              className="min-w-44 flex-1 sm:ml-auto sm:max-w-72"
               placeholder="服务、服务器或备份目标"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
