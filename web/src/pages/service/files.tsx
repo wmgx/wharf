@@ -1,175 +1,465 @@
-import { Panel, Tip } from "@/components/kit";
-import { ChevronRightIcon, DownloadIcon, EyeIcon, FileIcon, FolderIcon, LinkIcon, UploadIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import {
+  FileTextIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  RefreshCwIcon,
+  UploadIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, usePoll } from "@/api";
-import { CodeBlock, Empty, ErrorNote, ago } from "@/components/common";
+import { api } from "@/api";
+import { EmptyState } from "@/components/EmptyState";
+import { FilePreviewDialog, type PreviewFile } from "@/components/FilePreviewDialog";
 import { bytes } from "@/components/metrics";
+import { ConfirmDialog, Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { FileEntry } from "@/types";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
+import type { FileEntry, FilesListView, FileTailResult } from "@/types";
 
-/** 超过这个大小不在页面上预览，只能下载。 */
-const PREVIEW_MAX = 1 << 20;
+const MAX_UPLOAD = 100 << 20;
 
-const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
+const joinPath = (dir: string, name: string) =>
+  dir ? `${dir}/${name}` : name;
 
-/** 服务数据目录 `/srv/<服务>/` 的文件：浏览、预览、下载、上传。 */
+const isTextLike = (name: string) =>
+  /\.(txt|log|conf|cfg|ini|toml|ya?ml|json|hujson|env|sh|bash|py|js|ts|tsx|jsx|css|html|xml|md|sql|csv)$/i.test(
+    name,
+  ) || !name.includes(".");
+
+function filesEndpoint(service: string, action?: string, query?: string) {
+  const base = `/api/services/${encodeURIComponent(service)}/files`;
+  const path = action ? [base, action].join("/") : base;
+  return query ? `${path}?${query}` : path;
+}
+
 export function Files({ name }: { name: string }) {
   const [dir, setDir] = useState("");
-  const base = `/api/services/${encodeURIComponent(name)}/files`;
-  const { data, error, refresh } = usePoll<FileEntry[]>(`${base}?path=${encodeURIComponent(dir)}`, 30000);
-  const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
-  const [pending, setPending] = useState<File | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  const parts = dir ? dir.split("/") : [];
-  const download = (path: string) => `${base}/download?path=${encodeURIComponent(path)}`;
+  const [data, setData] = useState<FilesListView | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
 
-  const open = async (f: FileEntry) => {
-    const path = join(dir, f.name);
+  const [preview, setPreview] = useState<PreviewFile | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewErr, setPreviewErr] = useState("");
+  const triggerRef = useRef<HTMLElement | null>(null);
+
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [mkdirName, setMkdirName] = useState("");
+  const [mvTarget, setMvTarget] = useState<{ from: string; to: string } | null>(
+    null,
+  );
+  const [delPath, setDelPath] = useState<string | null>(null);
+  const uploadInput = useRef<HTMLInputElement>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
     try {
-      const resp = await fetch(download(path));
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      if (buf.includes(0)) {
-        toast.info(`${f.name} 不是文本，只能下载`);
-        return;
-      }
-      setPreview({ path, text: new TextDecoder().decode(buf) });
+      const q = dir ? `path=${encodeURIComponent(dir)}` : "";
+      const res = await api.get<FilesListView>(filesEndpoint(name, undefined, q));
+      setData(res);
     } catch (e) {
-      toast.error(`读不了 ${f.name}`, { description: (e as Error).message });
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
     }
+  }, [name, dir]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const loadFullText = async (filePath: string) => {
+    const res = await fetch(
+      filesEndpoint(name, "download", `path=${encodeURIComponent(filePath)}`),
+      { credentials: "same-origin" },
+    );
+    if (!res.ok) throw new Error(`读取失败：HTTP ${res.status}`);
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > 2 << 20) {
+      throw new Error("文件超过 2 MiB，请直接下载查看或切换到「末尾」模式");
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+  };
+
+  const loadTailText = async (filePath: string, lines: number) => {
+    const res = await api.get<FileTailResult>(
+      filesEndpoint(
+        name,
+        "tail",
+        `path=${encodeURIComponent(filePath)}&lines=${lines}`,
+      ),
+    );
+    return res.content;
+  };
+
+  const openFile = async (entry: FileEntry, triggerEl: HTMLElement) => {
+    triggerRef.current = triggerEl;
+    const rel = joinPath(dir, entry.name);
+    if (entry.dir) {
+      setDir(rel);
+      return;
+    }
+    const baseFile: PreviewFile = {
+      path: rel,
+      name: entry.name,
+      kind: isTextLike(entry.name) ? "text" : "binary",
+      sizeLabel: bytes(entry.size),
+      updatedAt: entry.modified
+        ? new Date(entry.modified).toLocaleString("zh-CN")
+        : undefined,
+    };
+    setPreview(baseFile);
+    setPreviewErr("");
+    if (baseFile.kind !== "text") return;
+    setPreviewLoading(true);
+    try {
+      const content =
+        entry.size > 512 * 1024
+          ? await loadTailText(rel, 200)
+          : await loadFullText(rel);
+      setPreview({ ...baseFile, content });
+    } catch (e) {
+      setPreviewErr((e as Error).message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleTailSwitch = async (mode: "full" | "tail", lines: number) => {
+    if (!preview) return;
+    setPreviewLoading(true);
+    setPreviewErr("");
+    try {
+      const content =
+        mode === "tail"
+          ? await loadTailText(preview.path, lines)
+          : await loadFullText(preview.path);
+      setPreview((prev) => (prev ? { ...prev, content } : prev));
+    } catch (e) {
+      setPreviewErr((e as Error).message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const downloadFile = (filePath: string) => {
+    window.open(
+      filesEndpoint(name, "download", `path=${encodeURIComponent(filePath)}`),
+      "_blank",
+    );
   };
 
   const upload = async (file: File) => {
-    setPending(null);
-    setUploading(true);
+    if (file.size > MAX_UPLOAD) {
+      toast.error("文件超过 100 MiB，请走备份恢复或宿主机操作");
+      return;
+    }
+    setBusy(true);
     try {
-      await api.upload(`${base}?path=${encodeURIComponent(join(dir, file.name))}`, file);
+      await api.upload(
+        filesEndpoint(
+          name,
+          undefined,
+          `path=${encodeURIComponent(joinPath(dir, file.name))}`,
+        ),
+        file,
+      );
       toast.success(`已上传 ${file.name}`);
-      refresh();
+      await load();
     } catch (e) {
-      toast.error(`上传 ${file.name} 失败`, { description: (e as Error).message });
+      toast.error((e as Error).message);
     } finally {
-      setUploading(false);
+      setBusy(false);
     }
   };
 
-  const pick = (file?: File) => {
-    if (!file) return;
-    if (data?.some((f) => f.name === file.name)) setPending(file);
-    else upload(file);
+  const createDir = async () => {
+    const clean = mkdirName.trim();
+    if (!clean) return;
+    setBusy(true);
+    try {
+      await api.post(filesEndpoint(name, "mkdir"), {
+        path: joinPath(dir, clean),
+      });
+      setMkdirOpen(false);
+      setMkdirName("");
+      await load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
+  const renameOrMove = async () => {
+    if (!mvTarget || !mvTarget.to.trim()) return;
+    setBusy(true);
+    try {
+      await api.post(filesEndpoint(name, "mv"), {
+        from: mvTarget.from,
+        to: mvTarget.to.trim(),
+      });
+      setMvTarget(null);
+      setPreview(null);
+      toast.success("已移动");
+      await load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeFile = async () => {
+    if (!delPath) return;
+    setBusy(true);
+    try {
+      await api.del(
+        filesEndpoint(
+          name,
+          undefined,
+          `path=${encodeURIComponent(delPath)}&recursive=true`,
+        ),
+      );
+      setDelPath(null);
+      setPreview(null);
+      toast.success("已删除");
+      await load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const parts = dir ? dir.split("/").filter(Boolean) : [];
+  const entries = (data?.entries ?? []).slice().sort((a, b) => {
+    if (a.dir !== b.dir) return a.dir ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
   return (
-    <>
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <nav className="flex min-w-0 flex-wrap items-center gap-0.5 font-mono text-xs">
-          <button type="button" className="rounded px-1 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground" onClick={() => setDir("")}>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1 text-body font-mono">
+          <button
+            type="button"
+            className="rounded px-1.5 py-0.5 hover:bg-muted text-primary cursor-pointer"
+            onClick={() => setDir("")}
+          >
             /srv/{name}
           </button>
-          {parts.map((p, i) => (
-            <span key={i} className="flex items-center gap-0.5">
-              <ChevronRightIcon className="size-3 text-muted-foreground" />
-              <button type="button" className="rounded px-1 py-0.5 hover:bg-accent" onClick={() => setDir(parts.slice(0, i + 1).join("/"))}>
-                {p}
-              </button>
-            </span>
-          ))}
-        </nav>
-        <Button variant="outline" size="sm" disabled={uploading} onClick={() => input.current?.click()}>
-          <UploadIcon />
-          {uploading ? "上传中…" : "上传"}
-        </Button>
-        <input
-          ref={input}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            pick(e.target.files?.[0]);
-            e.target.value = "";
-          }}
-        />
+          {parts.map((p, idx) => {
+            const subPath = parts.slice(0, idx + 1).join("/");
+            return (
+              <span key={subPath} className="flex items-center gap-1">
+                <span className="text-muted-foreground">/</span>
+                <button
+                  type="button"
+                  className="rounded px-1.5 py-0.5 hover:bg-muted text-primary cursor-pointer"
+                  onClick={() => setDir(subPath)}
+                >
+                  {p}
+                </button>
+              </span>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loading || busy}
+            onClick={load}
+          >
+            <RefreshCwIcon className="size-3.5" />
+            刷新
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => setMkdirOpen(true)}
+          >
+            <FolderPlusIcon className="size-3.5" />
+            新建目录
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => uploadInput.current?.click()}
+          >
+            <UploadIcon className="size-3.5" />
+            上传文件
+          </Button>
+          <input
+            ref={uploadInput}
+            type="file"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void upload(f);
+            }}
+          />
+        </div>
       </div>
-      <ErrorNote error={error} />
-      {data && data.length === 0 ? (
-        <Empty>空目录</Empty>
-      ) : (
-        data && (
-          <Panel>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>名称</TableHead>
-                  <TableHead className="text-right">大小</TableHead>
-                  <TableHead>修改</TableHead>
-                  <TableHead className="w-0" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {data.map((f) => (
-                  <TableRow key={f.name}>
-                    <TableCell className="font-mono text-xs">
-                      {f.dir ? (
-                        <button type="button" className="flex items-center gap-2 hover:underline" onClick={() => setDir(join(dir, f.name))}>
-                          <FolderIcon className="size-4 text-primary" />
-                          {f.name}
-                        </button>
-                      ) : (
-                        <span className="flex items-center gap-2">
-                          {f.link ? <LinkIcon className="size-4 text-muted-foreground" /> : <FileIcon className="size-4 text-muted-foreground" />}
-                          {f.name}
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell className="text-right font-mono text-xs text-muted-foreground">{f.dir ? "" : bytes(f.size)}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{ago(new Date(f.modified).toISOString())}</TableCell>
-                    <TableCell>
-                      {!f.dir && !f.link && (
-                        <div className="flex">
-                          <Tip text="预览"><Button variant="ghost" size="xs" aria-label="预览" disabled={f.size > PREVIEW_MAX} onClick={() => open(f)}>
-                            <EyeIcon />
-                          </Button></Tip>
-                          <Tip text="下载"><Button variant="ghost" size="xs" aria-label="下载" asChild>
-                            <a href={download(join(dir, f.name))} download={f.name}>
-                              <DownloadIcon />
-                            </a>
-                          </Button></Tip>
-                        </div>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Panel>
-        )
+
+      {error && (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-body text-destructive">
+          {error}
+        </div>
       )}
-      <Dialog open={!!preview} onOpenChange={(o) => !o && setPreview(null)}>
-        <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
+
+      {loading && !data ? (
+        <Skeleton className="h-44 rounded-xl" />
+      ) : entries.length === 0 ? (
+        <EmptyState title="当前目录为空" />
+      ) : (
+        <Panel>
+          <div className="divide-y">
+            {entries.map((entry) => {
+              const rel = joinPath(dir, entry.name);
+              return (
+                <button
+                  key={rel}
+                  type="button"
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-muted/40 transition-colors cursor-pointer"
+                  onClick={(e) => void openFile(entry, e.currentTarget)}
+                >
+                  {entry.dir ? (
+                    <FolderIcon className="size-4 shrink-0 text-primary" />
+                  ) : (
+                    <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate font-mono text-body">
+                    {entry.name}
+                    {entry.link ? " →" : ""}
+                  </span>
+                  <span className="text-meta font-mono text-muted-foreground tabular-nums">
+                    {entry.dir ? "目录" : bytes(entry.size)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
+
+      <FilePreviewDialog
+        file={preview}
+        loading={previewLoading}
+        error={previewErr}
+        trigger={triggerRef.current}
+        onClose={() => setPreview(null)}
+        onTailChange={
+          preview?.kind === "text" ? handleTailSwitch : undefined
+        }
+        onDownload={
+          preview && preview.kind !== "dir"
+            ? () => downloadFile(preview.path)
+            : undefined
+        }
+        onMove={
+          preview
+            ? () => setMvTarget({ from: preview.path, to: preview.path })
+            : undefined
+        }
+        onDelete={preview ? () => setDelPath(preview.path) : undefined}
+      />
+
+      <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle className="font-mono text-sm">{preview?.path}</DialogTitle>
+            <DialogTitle>新建目录</DialogTitle>
           </DialogHeader>
-          <CodeBlock className="max-h-[60vh] overflow-auto whitespace-pre">{preview?.text}</CodeBlock>
-        </DialogContent>
-      </Dialog>
-      <Dialog open={!!pending} onOpenChange={(o) => !o && setPending(null)}>
-        <DialogContent aria-describedby={undefined}>
-          <DialogHeader>
-            <DialogTitle>覆盖 {pending?.name}？</DialogTitle>
-          </DialogHeader>
+          <Input
+            placeholder="目录名称"
+            className="font-mono"
+            value={mkdirName}
+            onChange={(e) => setMkdirName(e.target.value)}
+          />
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setPending(null)}>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setMkdirOpen(false)}
+            >
               取消
             </Button>
-            <Button variant="destructive" onClick={() => pending && upload(pending)}>
-              覆盖
+            <Button
+              type="button"
+              disabled={!mkdirName.trim() || busy}
+              onClick={createDir}
+            >
+              创建
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </>
+
+      <Dialog
+        open={Boolean(mvTarget)}
+        onOpenChange={(o) => !o && setMvTarget(null)}
+      >
+        {mvTarget && (
+          <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>移动 / 重命名</DialogTitle>
+            </DialogHeader>
+            <Input
+              className="font-mono"
+              value={mvTarget.to}
+              onChange={(e) =>
+                setMvTarget((prev) =>
+                  prev ? { ...prev, to: e.target.value } : prev,
+                )
+              }
+            />
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setMvTarget(null)}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                disabled={!mvTarget.to.trim() || busy}
+                onClick={renameOrMove}
+              >
+                确认移动
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+
+      <ConfirmDialog
+        open={Boolean(delPath)}
+        title={`删除 ${delPath}？`}
+        confirmText="删除"
+        onCancel={() => setDelPath(null)}
+        onConfirm={removeFile}
+      >
+        删除服务目录内的文件或目录后无法撤销。
+      </ConfirmDialog>
+    </div>
   );
 }

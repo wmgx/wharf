@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiErrorBody, Change, Plan, Run } from "./types";
+import type { ApiErrorBody, ArmedApplyView, Change, Plan, ProtectionPlan, Run, ServiceAction } from "./types";
 
 // 以前页面用 API token 登录，存在 localStorage 里；现在改成账号密码 + HttpOnly cookie，清掉旧的。
 try {
@@ -43,6 +43,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
+  init?: { signal?: AbortSignal },
 ): Promise<T> {
   let resp: Response;
   try {
@@ -55,8 +56,10 @@ async function request<T>(
           : body instanceof Blob
             ? body
             : JSON.stringify(body),
+      signal: init?.signal,
     });
-  } catch {
+  } catch (err) {
+    if (init?.signal?.aborted) throw err;
     throw new ApiError(
       { code: "Network", message: "连不上控制面，检查网络或控制面是否在运行" },
       0,
@@ -77,18 +80,42 @@ async function request<T>(
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
+  get: <T>(path: string, init?: { signal?: AbortSignal }) => request<T>("GET", path, undefined, init),
   post: <T>(path: string, body: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   /** 请求体是文件原样内容。 */
   upload: <T>(path: string, file: Blob) => request<T>("PUT", path, file),
   del: <T>(path: string) => request<T>("DELETE", path),
-  plan: (changes: Change[]) => request<Plan>("POST", "/api/plan", { changes }),
+  plan: (changes: Change[], note?: string) =>
+    request<Plan>("POST", "/api/plan", note ? { changes, note } : { changes }),
+  planReq: (body: {
+    changes?: Change[];
+    protection?: ProtectionPlan["protection"];
+    note?: string;
+    fleet?: unknown;
+    partial?: unknown;
+    service_action?: ServiceAction;
+  }) => request<Plan>("POST", "/api/plan", body),
   apply: (plan_id: string, confirm: string[]) =>
     request<{ run_id: string }>("POST", "/api/apply", { plan_id, confirm }),
+  applyReq: (body: {
+    plan_id: string;
+    confirm?: string[];
+    confirm_within_secs?: number;
+    wait_lock_secs?: number;
+  }) => request<{ run_id: string }>("POST", "/api/apply", body),
   run: (id: string) => request<Run>("GET", `/api/runs/${id}`),
+  runLogs: (id: string, all = true) =>
+    request<unknown>("GET", `/api/runs/${id}/logs?all=${all}`),
+  retryRun: (id: string) =>
+    request<{ run_id: string }>("POST", `/api/runs/${id}/retry`, {}),
   cancelRun: (id: string) =>
     request<unknown>("POST", `/api/runs/${id}/cancel`, {}),
+  armed: () => request<ArmedApplyView | null>("GET", "/api/apply/armed"),
+  confirmArmed: (run_id?: string) =>
+    request<unknown>("POST", "/api/apply/confirm", run_id ? { run_id } : {}),
+  rollbackArmed: (run_id?: string, reason?: string) =>
+    request<unknown>("POST", "/api/apply/rollback", { run_id, reason }),
 };
 
 /**

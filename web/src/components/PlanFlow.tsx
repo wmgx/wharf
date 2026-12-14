@@ -1,12 +1,23 @@
 import { useActions } from "@/components/actions";
-import { ArrowLeftIcon, CheckIcon, CircleIcon, LoaderIcon, MinusIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowLeftIcon, CheckIcon, CircleIcon, LoaderIcon, MinusIcon, ShieldAlertIcon, XIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { api } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  computePlanProtection,
+  createReplanResetState,
+  executeApplyFlow,
+  isNoteDirty,
+  nextPollDelayMs,
+  recheckSubmittedPlan,
+  type PlanReqBody,
+} from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
-import type { Change, Plan, PlanItem, Run, StepStatus } from "@/types";
+import type { Change, Plan, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -39,85 +50,257 @@ const IMPACT: Record<string, { text: string; cls: string }> = {
 
 type Stage = "planning" | "review" | "running" | "done";
 
+function nextStepsForPlan(plan: Plan | null): { label: string; to: string }[] {
+  if (!plan?.items.length) return [];
+  const out: { label: string; to: string }[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, to: string) => {
+    if (!seen.has(to)) {
+      seen.add(to);
+      out.push({ label, to });
+    }
+  };
+  for (const it of plan.items) {
+    if (it.action === "delete") continue;
+    const [kind, ...rest] = it.address.split("/");
+    const name = rest.join("/");
+    if (!name) continue;
+    if (kind === "service") {
+      add("查看服务状态", `/services/${encodeURIComponent(name)}`);
+      add("看日志", `/services/${encodeURIComponent(name)}?tab=logs`);
+    } else if (kind === "server") {
+      add("查看服务器", `/servers/${encodeURIComponent(name)}`);
+    } else if (kind === "route") {
+      add("查看域名", `/domains/${encodeURIComponent(name)}`);
+    } else if (kind === "gateway") {
+      add("查看网关", `/gateways/${encodeURIComponent(name)}`);
+    } else if (kind === "edge") {
+      add("查看边缘应用", `/edge/${encodeURIComponent(name)}`);
+    }
+  }
+  return out.slice(0, 3);
+}
+
 /**
- * 页面上所有修改都走这里：提交修改 → 看计划 → 确认 → 看执行日志。
- * 和 CLI 是同一套 plan / apply。给了 `runId` 就直接接上一次已经开始的执行。
+ * 页面上所有计划变更都走这里：生成计划 → 核对影响/备注/高危项 → 执行 → 看步骤与日志。
  */
 export function PlanFlow({
   changes,
+  protection,
+  serviceAction,
   runId,
+  allowArmed = false,
   onStarted,
   onFinished,
   onBack,
+  onClose,
 }: {
   changes?: Change[];
+  protection?: ProtectionPlan["protection"];
+  serviceAction?: ServiceAction;
   runId?: string;
+  /** 仅明确支持超时自动回滚的可逆操作或保护计划才允许带保险执行 */
+  allowArmed?: boolean;
   onStarted?: (runId: string) => void;
   onFinished?: (run: Run) => void;
-  /** 有值时，执行前显示"返回修改"。 */
   onBack?: () => void;
+  onClose?: () => void;
 }) {
   const actions = useActions();
+  const nav = useNavigate();
   const [stage, setStage] = useState<Stage>(runId ? "running" : "planning");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [run, setRun] = useState<Run | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(runId ?? null);
   const [error, setError] = useState<unknown>(null);
+  const [runPollError, setRunPollError] = useState<unknown>(null);
+  const [uncertainPlanId, setUncertainPlanId] = useState<string | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const [replanNotice, setReplanNotice] = useState<string | null>(null);
+  const [pollNonce, setPollNonce] = useState(0);
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set());
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteText, setNoteText] = useState("");
+  const [applying, setApplying] = useState(false);
+  const isProtected = Boolean(protection);
+  const [armedOpt, setArmedOpt] = useState(isProtected);
   const started = useRef(false);
+  const finishedNotifiedRef = useRef<Set<string>>(new Set());
+  const onStartedRef = useRef(onStarted);
+  onStartedRef.current = onStarted;
+  const onFinishedRef = useRef(onFinished);
+  onFinishedRef.current = onFinished;
+
+  const buildPlanBody = useCallback(
+    (note?: string): PlanReqBody => {
+      const base: PlanReqBody = protection
+        ? { protection }
+        : serviceAction
+          ? { service_action: serviceAction }
+          : { changes: changes ?? [] };
+      return note ? { ...base, note } : base;
+    },
+    [changes, protection, serviceAction],
+  );
+
+  const applyRunSnapshot = useCallback((next: Run) => {
+    setRun(next);
+    setActiveRunId(next.run_id);
+    setRunPollError(null);
+    if (next.status !== "running") {
+      setStage("done");
+      if (!finishedNotifiedRef.current.has(next.run_id)) {
+        finishedNotifiedRef.current.add(next.run_id);
+        onFinishedRef.current?.(next);
+      }
+    } else {
+      setStage("running");
+    }
+  }, []);
 
   useEffect(() => {
     if (started.current) return;
     started.current = true;
     if (runId) {
-      api.run(runId).then(setRun).catch(setError);
+      setActiveRunId(runId);
+      api
+        .run(runId)
+        .then(applyRunSnapshot)
+        .catch((e) => setRunPollError(e));
       return;
     }
     api
-      .plan(changes ?? [])
+      .planReq(buildPlanBody())
       .then((p) => {
         setPlan(p);
+        setNoteText(p.note ?? "");
         setStage("review");
       })
       .catch(setError);
-  }, [changes, runId]);
+  }, [runId, buildPlanBody, applyRunSnapshot]);
 
-  // 执行中每 800ms 取一次进度。
   useEffect(() => {
-    if (!run) return;
-    if (run.status !== "running") {
-      setStage("done");
-      return;
-    }
-    const t = setTimeout(async () => {
-      try {
-        const next = await api.run(run.run_id);
-        setRun(next);
-        if (next.status !== "running") onFinished?.(next);
-      } catch (e) {
-        setError(e);
-      }
-    }, 800);
-    return () => clearTimeout(t);
-  }, [run, onFinished]);
+    if (stage !== "running" || !activeRunId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
 
-  const needs = plan?.needs_confirm ?? [];
+    const tick = async () => {
+      try {
+        const next = await api.run(activeRunId);
+        if (cancelled) return;
+        failures = 0;
+        applyRunSnapshot(next);
+        if (next.status === "running") {
+          timer = setTimeout(tick, nextPollDelayMs(0));
+        }
+      } catch (e) {
+        if (cancelled) return;
+        failures += 1;
+        setRunPollError(e);
+        timer = setTimeout(tick, nextPollDelayMs(failures));
+      }
+    };
+
+    timer = setTimeout(tick, nextPollDelayMs(0));
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [activeRunId, stage, pollNonce, applyRunSnapshot]);
+
+  const noteDirty = isNoteDirty(plan, noteText);
+  const { needs, canArm, useArmed } = computePlanProtection(plan, isProtected, allowArmed, armedOpt);
   const allConfirmed = needs.every((a) => confirmed.has(a));
+  const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
-    if (!plan) return;
+    if (!plan || applying || applyLocked) return;
+    setApplying(true);
     setError(null);
+    setReplanNotice(null);
     try {
-      const { run_id } = await api.apply(plan.plan_id, needs);
-      onStarted?.(run_id);
-      setStage("running");
-      setRun(await api.run(run_id));
-    } catch (e) {
-      setError(e);
+      const outcome = await executeApplyFlow({
+        plan,
+        noteText,
+        confirmed,
+        isProtected,
+        allowArmed,
+        armedOpt,
+        buildPlanBody,
+        deps: {
+          planReq: api.planReq,
+          applyReq: api.applyReq,
+          getRun: api.run,
+          listRecentRuns: (limit = 20) => api.get<Run[]>(`/api/runs?limit=${limit}`),
+        },
+        onStarted: (id) => onStartedRef.current?.(id),
+      });
+
+      switch (outcome.kind) {
+        case "replanned": {
+          const reset = createReplanResetState(outcome.plan, isProtected);
+          setPlan(reset.plan);
+          setNoteText(reset.plan.note ?? "");
+          setConfirmed(reset.confirmed);
+          setArmedOpt(reset.armedOpt);
+          setStage(reset.stage);
+          setUncertainPlanId(null);
+          setReplanNotice(reset.replanNotice);
+          return;
+        }
+        case "replan_failed":
+        case "apply_failed":
+          setError(outcome.error);
+          return;
+        case "recovered":
+        case "run_loaded":
+          setUncertainPlanId(null);
+          applyRunSnapshot(outcome.run);
+          return;
+        case "uncertain":
+          setUncertainPlanId(outcome.planId);
+          setError(outcome.error);
+          return;
+        case "run_read_failed":
+          setUncertainPlanId(null);
+          setActiveRunId(outcome.runId);
+          setStage("running");
+          setRunPollError(outcome.error);
+          return;
+      }
+    } finally {
+      setApplying(false);
     }
   };
 
+  const recheckUnknown = async () => {
+    if (!uncertainPlanId || rechecking) return;
+    setRechecking(true);
+    setError(null);
+    try {
+      const outcome = await recheckSubmittedPlan(
+        uncertainPlanId,
+        (limit = 20) => api.get<Run[]>(`/api/runs?limit=${limit}`),
+      );
+      if (outcome.kind === "found") {
+        setUncertainPlanId(null);
+        onStartedRef.current?.(outcome.run.run_id);
+        applyRunSnapshot(outcome.run);
+      } else if (outcome.kind === "error") {
+        setError(outcome.error);
+      }
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  const nextSteps = stage === "done" ? nextStepsForPlan(plan) : [];
+
   return (
-    <div className="grid gap-5">
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4">
+        <div className="grid gap-4">
       <Steps stage={stage} />
       {stage === "planning" && !error && (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -125,36 +308,142 @@ export function PlanFlow({
           正在对比配置和现实…
         </p>
       )}
-      <ErrorNote error={error} />
+      <ErrorNote error={error ?? runPollError} />
+      {replanNotice && stage === "review" && (
+        <Notice kind="warn">{replanNotice}</Notice>
+      )}
+      {applyLocked && (
+        <Notice kind="warn">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>提交响应超时，执行结果未知（计划 {uncertainPlanId}）。已禁用重复提交，请先回查状态。</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="xs" variant="outline" disabled={rechecking} onClick={recheckUnknown}>
+                {rechecking ? "回查中…" : "重新回查状态"}
+              </Button>
+              <Button size="xs" variant="outline" onClick={() => { onClose?.(); nav("/observe?tab=runs"); }}>
+                查看操作记录
+              </Button>
+            </div>
+          </div>
+        </Notice>
+      )}
       {busyRun(error) && (
         <Button variant="outline" size="sm" className="w-fit" onClick={() => actions.view(busyRun(error)!, "正在进行的执行")}>
           查看 {busyRun(error)} 在做什么
         </Button>
       )}
 
-      {plan && stage === "review" && <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} />}
+      {plan && stage === "review" && (
+        <>
+          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} />
+          {plan.items.length > 0 && (
+            <div className="space-y-3 pt-1">
+              {noteOpen || noteText ? (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-muted-foreground">变更备注（选填，写入审计日志）</label>
+                  <Textarea
+                    rows={2}
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder="记录本次修改原因"
+                    className="text-xs resize-y"
+                  />
+                </div>
+              ) : (
+                <button type="button" onClick={() => setNoteOpen(true)} className="text-xs text-primary hover:underline cursor-pointer">
+                  + 添加备注（写入审计日志）
+                </button>
+              )}
+
+              {canArm && (
+                <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-medium text-foreground">
+                    <ShieldAlertIcon className="size-4 text-warning shrink-0" />
+                    <span>{isProtected ? "防失联保护（强制开启）" : "带保险执行（可选）"}</span>
+                  </div>
+                  <p className="text-muted-foreground">
+                    执行后 3 分钟内若未「确认保留」或发生断连，系统将自动回滚本次改动。
+                  </p>
+                  {!isProtected && (
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <Checkbox checked={armedOpt} onCheckedChange={(v) => setArmedOpt(v === true)} />
+                      <span>开启 3 分钟防失联自动回滚</span>
+                    </label>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      {run && <RunView run={run} />}
+        </div>
+      </div>
+
       {(stage === "review" || (stage === "planning" && !!error)) && (
-        <div className="flex justify-end gap-2">
+        <div className="shrink-0 flex flex-wrap justify-end gap-2 border-t bg-background px-4 py-3">
           {onBack && (
-            <Button variant="outline" onClick={onBack}>
+            <Button variant="outline" disabled={applying} onClick={onBack}>
               <ArrowLeftIcon />
               返回修改
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button disabled={!allConfirmed} onClick={apply}>
-              {needs.length ? "确认并执行" : "执行"}
+            <Button disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
+              {applying
+                ? "提交中…"
+                : noteDirty
+                  ? "更新备注并重新预览"
+                  : useArmed
+                    ? "带保险执行"
+                    : needs.length
+                      ? "确认并执行"
+                      : "确认执行"}
             </Button>
+          )}
+          {plan && stage === "review" && plan.items.length === 0 && onClose && (
+            <Button variant="outline" onClick={onClose}>关闭</Button>
           )}
         </div>
       )}
 
-      {run && <RunView run={run} />}
-      {run?.status === "running" && (
-        <div>
-          <Button variant="outline" size="sm" className="text-destructive" onClick={() => api.cancelRun(run.run_id).catch(setError)}>
-            取消执行
-          </Button>
+      {(stage === "running" || stage === "done") && (
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-3">
+          {stage === "running" && activeRunId && runPollError != null && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRunPollError(null);
+                setPollNonce((n) => n + 1);
+              }}
+            >
+              重试读取
+            </Button>
+          )}
+          {run?.status === "running" && (
+            <Button variant="outline" size="sm" className="text-destructive" onClick={() => api.cancelRun(run.run_id).catch(setError)}>
+              取消执行
+            </Button>
+          )}
+          {stage === "done" && (
+            <div className="flex flex-wrap items-center gap-2">
+              {nextSteps.map((s) => (
+                <Button key={s.to} size="sm" variant="outline" onClick={() => { onClose?.(); nav(s.to); }}>
+                  {s.label}
+                </Button>
+              ))}
+              <Button size="sm" variant="outline" onClick={() => { onClose?.(); nav("/observe?tab=runs"); }}>
+                操作记录
+              </Button>
+            </div>
+          )}
+          {onClose && (
+            <Button size="sm" className="ml-auto" onClick={onClose}>
+              {run?.status === "running" ? "放到后台继续" : "完成"}
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -172,7 +461,7 @@ function Steps({ stage }: { stage: Stage }) {
             className={cn(
               "grid size-5 place-items-center rounded-full border text-xs",
               i < at && "border-success bg-success text-white",
-              i === at && "border-primary text-primary",
+              i === at && "border-primary text-primary"
             )}
           >
             {i < at ? <CheckIcon className="size-3" /> : i + 1}
@@ -194,6 +483,7 @@ const DEPENDENT_STATUS = {
 
 function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: Set<string>; setConfirmed: (s: Set<string>) => void }) {
   const needs = plan.needs_confirm ?? [];
+  const notes = plan.notes ?? [];
   const toggle = (a: string) => {
     const next = new Set(confirmed);
     if (next.has(a)) next.delete(a);
@@ -202,6 +492,20 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
   };
   return (
     <div className="grid gap-3">
+      {notes.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-muted-foreground">相关备注</div>
+          <div className="rounded-lg border divide-y bg-card text-xs">
+            {notes.map((n) => (
+              <div key={n.address} className="px-3 py-2 space-y-0.5">
+                <div className="font-mono text-[11px] text-muted-foreground">{n.address}</div>
+                <div className="text-foreground whitespace-pre-wrap break-words">{n.note}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {plan.items.length === 0 ? (
         <Notice kind="ok">没有变化</Notice>
       ) : (
@@ -223,7 +527,7 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
                     <Badge key={k} variant="outline" className={cn("border-transparent", IMPACT[k].cls)}>
                       {IMPACT[k].text}
                     </Badge>
-                  ) : null,
+                  ) : null
                 )}
               </div>
             </div>
@@ -243,9 +547,7 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
                     <Checkbox checked={confirmed.has(a)} onCheckedChange={() => toggle(a)} />
                     <span className="font-mono text-xs">{a}</span>
                     <span className="text-xs text-muted-foreground">
-                      {[...new Set(items.flatMap((i) => (i.impacts ?? []).map((k) => IMPACT[k]?.text)))]
-                        .filter(Boolean)
-                        .join("、")}
+                      {[...new Set(items.flatMap((i) => (i.impacts ?? []).map((k) => IMPACT[k]?.text)))].filter(Boolean).join("、")}
                     </span>
                   </label>
                   {affected && (
@@ -269,7 +571,6 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
   );
 }
 
-/** 修改了哪些字段，默认折叠。 */
 function Changes({ changes }: { changes: FieldChange[] }) {
   return (
     <details className="mt-1 text-xs">
@@ -305,7 +606,6 @@ function show(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v);
 }
 
-/** 和这次计划相关的提醒直接显示，其余的（plan 总是全量对比）折叠起来。 */
 function Warnings({ plan }: { plan: Plan }) {
   const warnings = plan.warnings ?? [];
   const names = plan.items.map((i) => i.address.split("/").slice(1).join("/")).filter(Boolean);
@@ -314,18 +614,14 @@ function Warnings({ plan }: { plan: Plan }) {
   return (
     <>
       {related.map((w) => (
-        <Notice kind="warn" key={w}>
-          {w}
-        </Notice>
+        <Notice kind="warn" key={w}>{w}</Notice>
       ))}
       {others.length > 0 && (
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer select-none">其他提醒（{others.length}）</summary>
           <div className="mt-2 grid gap-2">
             {others.map((w) => (
-              <Notice kind="warn" key={w}>
-                {w}
-              </Notice>
+              <Notice kind="warn" key={w}>{w}</Notice>
             ))}
           </div>
         </details>
@@ -360,8 +656,8 @@ function RunView({ run }: { run: Run }) {
               {s.title}
             </div>
             {!!s.log?.length && (
-              <pre className="mt-2 ml-6.5 max-h-44 overflow-auto rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
-                {s.log.slice(-40).join("\n")}
+              <pre className="mt-2 ml-6.5 max-h-56 overflow-auto rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted-foreground">
+                {s.log.join("\n")}
               </pre>
             )}
             {s.error && (
@@ -372,14 +668,13 @@ function RunView({ run }: { run: Run }) {
           </div>
         ))}
       </div>
-      {run.status === "succeeded" && <Notice kind="ok">执行成功。</Notice>}
+      {run.status === "succeeded" && <Notice kind="ok">执行成功</Notice>}
       {run.status === "failed" && <Notice kind="bad">执行失败</Notice>}
-      {run.status === "cancelled" && <Notice>已取消。</Notice>}
+      {run.status === "cancelled" && <Notice>已取消</Notice>}
     </div>
   );
 }
 
-/** "已有执行"的报错里带着执行编号：r_xxx 正在执行（…）。 */
 function busyRun(error: unknown): string | undefined {
   const m = error instanceof Error ? /^(r_[0-9a-z]+) 正在执行/.exec(error.message) : null;
   return m?.[1];

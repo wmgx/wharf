@@ -6,8 +6,27 @@ import { Tabs as TabsPrimitive } from "radix-ui"
 function Tabs({
   className,
   orientation = "horizontal",
+  inlineTools = false,
+  value,
   ...props
-}: React.ComponentProps<typeof TabsPrimitive.Root>) {
+}: React.ComponentProps<typeof TabsPrimitive.Root> & { inlineTools?: boolean }) {
+  const root = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    if (orientation !== "horizontal") return
+    const list = root.current?.querySelector<HTMLElement>('[data-slot="tabs-list"]')
+    const active = list?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    if (!list || !active) return
+    const reveal = () => {
+      const bounds = list.getBoundingClientRect()
+      const item = active.getBoundingClientRect()
+      if (item.left < bounds.left) list.scrollLeft += item.left - bounds.left
+      else if (item.right > bounds.right) list.scrollLeft += item.right - bounds.right
+    }
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [orientation, value])
   return (
     <TabsPrimitive.Root
       data-slot="tabs"
@@ -15,20 +34,27 @@ function Tabs({
       orientation={orientation}
       className={cn(
         "group/tabs flex gap-2 data-[orientation=horizontal]:flex-col",
+        inlineTools && "sm:items-end sm:border-b sm:data-[orientation=horizontal]:flex-row sm:[&>[data-slot=tabs-list]]:min-w-0 sm:[&>[data-slot=tabs-list]]:border-b-0 sm:[&>[data-slot=tab-tools]]:shrink-0 sm:[&>[data-slot=tab-tools]]:pb-1",
         className
       )}
       {...props}
+      ref={root}
+      value={value}
     />
   )
 }
 
+/**
+ * 全站一级页签统一为下划线样式：整行底边线，选中项蓝色下划线。
+ * 二级切换用分段按钮。
+ */
 const tabsListVariants = cva(
-  "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden group/tabs-list inline-flex max-w-full overflow-x-auto w-fit items-center justify-start rounded-lg p-[3px] text-muted-foreground group-data-[orientation=horizontal]/tabs:h-9 group-data-[orientation=vertical]/tabs:h-fit group-data-[orientation=vertical]/tabs:flex-col data-[variant=line]:rounded-none",
+  "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden group/tabs-list flex w-full items-center gap-1 overflow-x-auto border-b text-muted-foreground",
   {
     variants: {
       variant: {
-        default: "bg-muted",
-        line: "gap-1 bg-transparent",
+        default: "",
+        line: "",
       },
     },
     defaultVariants: {
@@ -61,10 +87,8 @@ function TabsTrigger({
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
       className={cn(
-        "relative inline-flex h-[calc(100%-1px)] flex-1 items-center justify-center gap-1.5 rounded-md border border-transparent px-2 py-1 text-sm font-medium whitespace-nowrap text-muted-foreground transition-all group-data-[orientation=vertical]/tabs:w-full group-data-[orientation=vertical]/tabs:justify-start hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 group-data-[variant=default]/tabs-list:data-[state=active]:shadow-sm group-data-[variant=line]/tabs-list:data-[state=active]:shadow-none dark:text-muted-foreground dark:hover:text-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
-        "group-data-[variant=line]/tabs-list:bg-transparent group-data-[variant=line]/tabs-list:data-[state=active]:bg-transparent dark:group-data-[variant=line]/tabs-list:data-[state=active]:border-transparent dark:group-data-[variant=line]/tabs-list:data-[state=active]:bg-transparent",
-        "data-[state=active]:border-border data-[state=active]:bg-card data-[state=active]:text-foreground dark:data-[state=active]:border-input dark:data-[state=active]:bg-input/60 dark:data-[state=active]:text-foreground",
-        "after:absolute after:bg-foreground after:opacity-0 after:transition-opacity group-data-[orientation=horizontal]/tabs:after:inset-x-0 group-data-[orientation=horizontal]/tabs:after:bottom-[-5px] group-data-[orientation=horizontal]/tabs:after:h-0.5 group-data-[orientation=vertical]/tabs:after:inset-y-0 group-data-[orientation=vertical]/tabs:after:-right-1 group-data-[orientation=vertical]/tabs:after:w-0.5 group-data-[variant=line]/tabs-list:data-[state=active]:after:opacity-100",
+        "-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-3.5 py-2.5 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors cursor-pointer hover:text-foreground disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "data-[state=active]:border-primary data-[state=active]:text-foreground",
         className
       )}
       {...props}

@@ -1,306 +1,564 @@
-import { ConfirmDialog, Facts, Row, Rows, Tip } from "@/components/kit";
-import { Panel } from "@/components/kit";
-import { ArrowLeftIcon, ArrowUpRightIcon, PlusIcon, RefreshCwIcon, RotateCwIcon, Trash2Icon, Undo2Icon, XIcon } from "lucide-react";
-import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
+import {
+  ExternalLinkIcon,
+  MoreHorizontalIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { CodeBlock, Empty, ErrorNote, Notice, PageHeader, SectionTitle, StatusBadge, ago } from "@/components/common";
-import { DomainChips, Field } from "@/components/fields";
-import { Badge } from "@/components/ui/badge";
+import { Empty, Notice, ago } from "@/components/common";
+import { BackLink, EmptyState } from "@/components/EmptyState";
+import { Field } from "@/components/fields";
+import { Panel, Row, Rows } from "@/components/kit";
+import { LogStream } from "@/components/LogStream";
+import { StatusBadge, Tag } from "@/components/StatusBits";
+import { StickyHead } from "@/components/StickyHead";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { openExternal } from "@/lib/utils";
+import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { EdgeAppView, EdgeVersionView } from "@/types";
-import { edgeTask, edgeTone, projectOf } from "./edge";
 
-/** Cloudflare 应用详情：访问地址、域名、Cloudflare 那边的版本（可以切换回旧版本）。 */
 export function EdgeDetail() {
-  const { name = "" } = useParams();
-  const actions = useActions();
-  const [removing, setRemoving] = useState(false);
-  const path = `/api/edge/${encodeURIComponent(name)}`;
-  // 读控制面里存的同步结果；旧了控制面会在后台再同步。
-  const { data: app, error, refresh } = usePoll<EdgeAppView>(path, 10000);
-  const [addingRoute, setAddingRoute] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  // 同步、以线上为准之后让版本列表重新读。
-  const [tick, setTick] = useState(0);
-  const domains = app?.spec.domains ?? [];
-  const setDomains = (title: string, list: string[]) =>
-    app && actions.plan({ title, changes: [{ op: "upsert_edge_app", name, spec: { ...app.spec, domains: list } }] });
-
-  const back = (
-    <Link className="mb-3 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground" to="/services">
-      <ArrowLeftIcon className="size-3.5" />
-      服务
-    </Link>
+  const { name = "" } = useParams<{ name: string }>();
+  const { status } = useStatus();
+  const { guardedNavigate } = useShell();
+  const { data: synced, error, refresh } = usePoll<EdgeAppView>(
+    `/api/edge/${encodeURIComponent(name)}?sync=1`,
+    30000,
   );
-  if (!app) {
+
+  const edge = synced ?? status?.edge_apps?.find((e) => e.name === name);
+
+  if (!status && !edge && !error) {
     return (
-      <>
-        {back}
-        <ErrorNote error={error} />
-        {!error && <Skeleton className="h-44 rounded-xl" />}
-      </>
+      <div className="space-y-4">
+        <Skeleton className="h-24 rounded-xl" />
+        <Skeleton className="h-64 rounded-xl" />
+      </div>
     );
   }
 
-  const { tone, text } = edgeTone(app.live, app.drift);
-  const redeploy = async () => {
-    const run = await edgeTask(`${path}/redeploy`, {}, `重新发布 ${name}`);
-    if (run) actions.watch(run, `重新发布 ${name}`);
-  };
-  const sync = async () => {
-    setSyncing(true);
-    try {
-      await api.get(`${path}?sync=1`);
-      refresh();
-      setTick((t) => t + 1);
-    } catch(e) {
-      toast.error(`同步 ${name} 失败`, { description: (e as Error).message });
-    } finally {
-      setSyncing(false);
-    }
-  };
-  const accept = async () => {
-    try {
-      await api.post(`${path}/accept`, {});
-      toast.success("已以线上版本为准");
-      refresh();
-      setTick((t) => t + 1);
-    } catch(e) {
-      toast.error("操作失败", { description: (e as Error).message });
-    }
-  };
-  const remove = () =>
-    actions.plan({
-      title: `不再纳管 ${name}`,
-      then: "/services",
-      changes: [{ op: "remove_edge_app", name }],
-    });
-
-  return (
-    <>
-      <ConfirmDialog open={removing} title={`不再纳管 ${name}？`} onCancel={() => setRemoving(false)} onConfirm={() => { setRemoving(false); remove(); }}>Cloudflare 上的应用不受影响，只是 Wharf 不再管理它。</ConfirmDialog>
-      <PageHeader
-        back={{ to: "/services", label: "服务" }}
-        title={
-          <>
-            {app.name}
-            <StatusBadge tone={tone}>
-              {text}
-            </StatusBadge>
-          </>
-        }
-        description={`${app.spec.kind === "worker" ? "Workers" : "Pages"} · ${app.spec.account}`}
-        actions={
-          <>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="outline" disabled={syncing} onClick={sync}>
-                  <RotateCwIcon className={syncing ? "animate-spin" : undefined} />
-                  同步
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {app.live ? `上次同步 ${ago(app.live.checked_at)}` : "未同步"}
-              </TooltipContent>
-            </Tooltip>
-            {app.spec.source && (
-              <Button variant="outline" onClick={redeploy}>
-                <RefreshCwIcon />
-                重新发布
-              </Button>
-            )}
-          </>
+  if (!edge) {
+    return (
+      <EmptyState
+        title={`未找到边缘应用 ${name}`}
+        description="该边缘应用不存在或已取消纳管。"
+        action={
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => guardedNavigate("/services")}
+          >
+            返回服务列表
+          </Button>
         }
       />
+    );
+  }
 
-      {app.drift && (
-        <Notice kind="warn" className="mb-3">
-          {app.drift}
-          {app.live?.exists && (
-            <button type="button" className="ml-1 font-medium underline underline-offset-2" onClick={accept}>
-              以线上为准
-            </button>
-          )}
-        </Notice>
-      )}
-      {app.live?.error && (
-        <Notice kind="warn" className="mb-3">
-          同步失败：{app.live.error}
-        </Notice>
-      )}
-
-      <Panel className="p-4">
-        <Facts items={[
-          ["地址", app.live?.url && <ExternalLink url={app.live.url} />],
-          ["Cloudflare", <span className="font-mono text-xs">
-            {app.spec.account} / {projectOf(app)}
-          </span>],
-          ["同步于", app.live ? ago(app.live.checked_at) : "-"],
-          ["最近发布", app.live?.deployed_at ? `${ago(app.live.deployed_at)}${app.live.deployed_by ? `（${app.live.deployed_by}）` : ""}` : "-"],
-          ["执行 wrangler", app.spec.builder],
-        ]} />
-      </Panel>
-      <SectionTitle action={<Button variant="outline" size="xs" onClick={() => setAddingRoute(true)}>
-        <PlusIcon />加域名</Button>}>域名</SectionTitle>
-      {domains.length ? <Rows>
-        {domains.map((domain) => <Row key={domain} to={`/domains?q=${encodeURIComponent(domain)}`}>
-          <span className="min-w-0 flex-1 truncate font-mono text-xs">
-            {domain}
-          </span>
-          <Tip text="移除">
-            <Button variant="ghost" size="icon-xs" aria-label={`移除 ${domain}`} onClick={() => setDomains(`移除 ${domain}`, domains.filter((x) => x !== domain))}>
-              <XIcon />
-            </Button>
-          </Tip>
-        </Row>)}
-      </Rows> : <Empty>还没有域名</Empty>}
-
-      <Versions key={tick} name={name} onChanged={refresh} />
-
-      <SectionTitle>配置</SectionTitle>
-      <CodeBlock>
-        {JSON.stringify(app.spec, null, 2)}
-      </CodeBlock>
-
-      <SectionTitle>危险操作</SectionTitle>
-      <Panel className="flex flex-wrap items-center gap-3 border-destructive/30 p-4">
-        <div className="grid flex-1 gap-0.5 text-sm">
-          <span className="font-medium">不再纳管</span>
-          <span className="text-xs text-muted-foreground">Cloudflare 上的应用不受影响。</span>
-        </div>
-        <Button variant="destructive" size="sm" onClick={() => setRemoving(true)}>
-          <Trash2Icon />不再纳管</Button>
-      </Panel>
-
-      <AddEdgeRoute app={name} open={addingRoute} onClose={() => setAddingRoute(false)} onAdd={(h) => setDomains("加域名", [...domains, h])} />
-    </>
-  );
+  return <EdgeDetailBody key={edge.name} app={edge} onRefresh={refresh} />;
 }
 
-function ExternalLink({ url }: { url: string }) {
-  return (
-    <a className="inline-flex min-w-0 items-center gap-1 font-mono text-xs text-primary hover:underline" href={url} target="_blank" rel="noreferrer">
-      <span className="truncate">
-        {url}
-      </span>
-      <ArrowUpRightIcon className="size-3.5 shrink-0" />
-    </a>
-  );
-}
-
-function Versions({ name, onChanged }: { name: string; onChanged: () => void }) {
-  const path = `/api/edge/${encodeURIComponent(name)}`;
-  const { data, error } = usePoll<EdgeVersionView[]>(`${path}/versions`, 10000);
+function EdgeDetailBody({
+  app,
+  onRefresh,
+}: {
+  app: EdgeAppView;
+  onRefresh: () => void;
+}) {
+  const [params, setParams] = useSearchParams();
   const actions = useActions();
-  const rollback = async (v: EdgeVersionView) => {
-    const title = `${name} 切换到 ${v.id.slice(0, 8)}`;
-    const run = await edgeTask(`${path}/rollback`, { version: v.id }, title);
-    if (run) {
-      actions.watch(run, title);
-      onChanged();
+  const { guardedNavigate } = useShell();
+  const tab =
+    params.get("tab") === "config" || params.get("tab") === "logs"
+      ? params.get("tab")!
+      : "overview";
+
+  const { data: versions, refresh: refreshVersions } = usePoll<
+    EdgeVersionView[]
+  >(`/api/edge/${encodeURIComponent(app.name)}/versions`, 30000);
+
+  const [addDomainOpen, setAddDomainOpen] = useState(false);
+  const [newHostname, setNewHostname] = useState("");
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [weights, setWeights] = useState<Record<string, string>>({});
+  const [splitMsg, setSplitMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    document.title = `${app.name} · 边缘应用 · Wharf`;
+  }, [app.name]);
+
+  const live = app.live;
+  const openUrl =
+    live?.url ??
+    (app.spec.domains?.[0] ? `https://${app.spec.domains[0]}` : "");
+
+  const redeploy = async () => {
+    setBusy(true);
+    try {
+      const res = await api.post<{ run_id?: string }>(
+        `/api/edge/${encodeURIComponent(app.name)}/redeploy`,
+        {},
+      );
+      if (res.run_id) actions.watch(res.run_id, `重新部署 ${app.name}`);
+      onRefresh();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
+
+  const acceptRemote = async () => {
+    setBusy(true);
+    try {
+      await api.post(`/api/edge/${encodeURIComponent(app.name)}/accept`, {});
+      toast.success("已接受远端状态");
+      onRefresh();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rollbackVersion = async (versionId?: string) => {
+    setBusy(true);
+    try {
+      const res = await api.post<{ run_id?: string }>(
+        `/api/edge/${encodeURIComponent(app.name)}/rollback`,
+        { version: versionId },
+      );
+      if (res.run_id) actions.watch(res.run_id, `回滚 ${app.name}`);
+      refreshVersions();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitSplit = async () => {
+    const entries = Object.entries(weights)
+      .map(([version, pct]) => ({
+        version,
+        percentage: Math.trunc(Number(pct) || 0),
+      }))
+      .filter((x) => x.percentage > 0);
+    setBusy(true);
+    try {
+      const res = await api.post<{ run_id?: string }>(
+        `/api/edge/${encodeURIComponent(app.name)}/split`,
+        { versions: entries, message: splitMsg.trim() || undefined },
+      );
+      setSplitOpen(false);
+      if (res.run_id) actions.watch(res.run_id, `灰度分流 ${app.name}`);
+      refreshVersions();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addDomain = () => {
+    const host = newHostname.trim().toLowerCase();
+    if (!host) return;
+    setAddDomainOpen(false);
+    setNewHostname("");
+    actions.plan({
+      title: `给 ${app.name} 加域名`,
+      changes: [
+        {
+          op: "upsert_edge_app",
+          name: app.name,
+          spec: {
+            ...app.spec,
+            domains: [...(app.spec.domains ?? []), host],
+          },
+        },
+      ],
+    });
+  };
+
+  const tone = app.drift
+    ? ("warn" as const)
+    : live?.error
+      ? ("bad" as const)
+      : live?.exists
+        ? ("ok" as const)
+        : ("idle" as const);
+
   return (
-    <>
-      <SectionTitle count={data?.length}>版本</SectionTitle>
-      <ErrorNote error={error} />
-      {!data ? (
-        !error && <Skeleton className="h-32 rounded-xl" />
-      ) : data.length === 0 ? (
-        <Empty>没有版本</Empty>
-      ) : (
-        <Panel>
-          <Table>
-            <TableHeader className="bg-muted/50">
-              <TableRow>
-                <TableHead className="pl-4">版本</TableHead>
-                <TableHead>时间</TableHead>
-                <TableHead>来源</TableHead>
-                <TableHead>说明</TableHead>
-                <TableHead className="w-28" />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {data.slice(0, 20).map((v) => (
-                <TableRow key={v.id}>
-                  <TableCell className="pl-4 font-mono text-xs">
-                    {v.url ? (
-                      <a className="text-primary hover:underline" href={v.url} target="_blank" rel="noreferrer">
-                        {v.id.slice(0, 8)}
-                      </a>
-                    ) : (
-                      v.id.slice(0, 8)
+    <Tabs
+      value={tab}
+      onValueChange={(v) => setParams({ tab: v }, { replace: true })}
+      className="gap-4"
+    >
+      <StickyHead>
+        <div className="space-y-3">
+          <BackLink
+            label="服务"
+            onClick={() => guardedNavigate("/services")}
+          />
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-page font-semibold tracking-tight font-mono">
+                  {app.name}
+                </h1>
+                <Tag>
+                  {app.spec.kind === "worker"
+                    ? "Cloudflare Worker"
+                    : "Cloudflare Pages"}
+                </Tag>
+                <StatusBadge
+                  tone={tone}
+                  text={
+                    app.drift
+                      ? "存在远端差异"
+                      : live?.error
+                        ? "读取异常"
+                        : live?.exists
+                          ? "在线"
+                          : "未同步"
+                  }
+                />
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 text-meta text-muted-foreground font-mono">
+                <span>账号 {app.spec.account}</span>
+                {live?.deployed_at && <span>最近发布 {ago(live.deployed_at)}</span>}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onRefresh}
+              >
+                <RefreshCwIcon className="size-3.5" />
+                同步状态
+              </Button>
+              {openUrl && (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => openExternal(openUrl)}
+                >
+                  <ExternalLinkIcon className="size-3.5" />
+                  打开访问
+                </Button>
+              )}
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label="更多操作"
+                  >
+                    <MoreHorizontalIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    disabled={!app.spec.source || busy}
+                    onSelect={() => void redeploy()}
+                  >
+                    重新部署
+                  </DropdownMenuItem>
+                  {app.spec.kind === "worker" && (
+                    <DropdownMenuItem
+                      disabled={!versions?.length}
+                      onSelect={() => {
+                        const map: Record<string, string> = {};
+                        (versions ?? []).slice(0, 5).forEach((v) => {
+                          if (v.percentage != null) {
+                            map[v.id] = String(v.percentage);
+                          }
+                        });
+                        setWeights(map);
+                        setSplitOpen(true);
+                      }}
+                    >
+                      灰度流量分配
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    disabled={!app.drift || busy}
+                    onSelect={() => void acceptRemote()}
+                  >
+                    接受远端改动
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    className="text-destructive focus:text-destructive"
+                    onSelect={() =>
+                      actions.plan({
+                        title: `取消纳管 ${app.name}`,
+                        changes: [{ op: "remove_edge_app", name: app.name }],
+                        then: "/services",
+                      })
+                    }
+                  >
+                    <Trash2Icon className="size-3.5 mr-1.5" />
+                    取消纳管
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+
+          <TabsList>
+            <TabsTrigger value="overview">概览与版本</TabsTrigger>
+            <TabsTrigger value="config">域名与配置</TabsTrigger>
+            <TabsTrigger value="logs">实时日志</TabsTrigger>
+          </TabsList>
+        </div>
+      </StickyHead>
+
+      <TabsContent value="overview" className="space-y-4">
+        {app.drift && (
+          <Notice kind="warn">
+            与厂商线上版本存在差异：{app.drift}
+          </Notice>
+        )}
+        {live?.error && <Notice kind="bad">远端状态读取失败：{live.error}</Notice>}
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-body font-semibold">发布版本</CardTitle>
+          </CardHeader>
+          <CardContent className="p-0">
+            {!versions ? (
+              <div className="p-4">
+                <Skeleton className="h-32 rounded-lg" />
+              </div>
+            ) : versions.length === 0 ? (
+              <div className="p-4">
+                <Empty>暂无版本记录</Empty>
+              </div>
+            ) : (
+              <Rows limit={30}>
+                {versions.map((v) => (
+                  <Row key={v.id} className="flex-wrap">
+                    <span className="font-mono text-xs">{v.id.slice(0, 10)}</span>
+                    {v.active && <StatusBadge tone="ok" text="线上生效" />}
+                    {v.percentage != null && v.percentage > 0 && (
+                      <Tag>流量 {v.percentage}%</Tag>
                     )}
-                    {v.active && (
-                      <Badge variant="secondary" className="ml-2">
-                        线上
-                      </Badge>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {v.created_at ? ago(v.created_at) : "-"}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {v.source ?? "-"}
-                  </TableCell>
-                  <TableCell className="max-w-64 truncate text-muted-foreground">
-                    {v.message ?? ""}
-                  </TableCell>
-                  <TableCell className="pr-4 text-right">
+                    {v.branch && <Tag>{v.branch}</Tag>}
+                    <span className="text-meta text-muted-foreground">
+                      {ago(v.last_deployed_at ?? v.created_at)}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-meta text-muted-foreground">
+                      {v.message || v.source || ""}
+                    </span>
                     {!v.active && (
-                      <Button variant="ghost" size="xs" onClick={() => rollback(v)}>
-                        <Undo2Icon />
-                        切换到这个
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => void rollbackVersion(v.id)}
+                      >
+                        <RotateCcwIcon className="size-3" />
+                        切换到此版本
                       </Button>
                     )}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Panel>
-      )}
-    </>
-  );
-}
+                  </Row>
+                ))}
+              </Rows>
+            )}
+          </CardContent>
+        </Card>
+      </TabsContent>
 
-function AddEdgeRoute({ app, open, onClose, onAdd }: { app: string; open: boolean; onClose: () => void; onAdd: (hostname: string) => void }) {
-  const { status } = useStatus();
-  const [hostname, setHostname] = useState("");
-  const suffixes = [...new Set(status?.routes.map((r) => r.spec.hostname.split(".").slice(1).join(".")).filter(Boolean))];
-  const submit = () => {
-    onClose();
-    setHostname("");
-    onAdd(hostname.trim().toLowerCase());
-  };
-  return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent aria-describedby={undefined}>
-        <DialogHeader>
-          <DialogTitle>给 {app} 加域名</DialogTitle>
-        </DialogHeader>
-        <Field label="域名" htmlFor="edge-hostname">
-          <Input id="edge-hostname" autoFocus value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="app.example.com" />
-          {!hostname && <DomainChips suggestions={suffixes.map((s) => `${app}.${s}`)} onPick={setHostname} />}
-        </Field>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            取消
+      <TabsContent value="config" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-title font-semibold">自定义域名</h2>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setAddDomainOpen(true)}
+          >
+            绑定域名
           </Button>
-          <Button disabled={!hostname.trim()} onClick={submit}>
-            预览改动
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </div>
+        <Panel>
+          {(app.spec.domains ?? []).length === 0 ? (
+            <div className="p-4">
+              <Empty>未绑定自定义域名</Empty>
+            </div>
+          ) : (
+            <Rows limit={30}>
+              {(app.spec.domains ?? []).map((host) => (
+                <Row key={host}>
+                  <span className="font-mono text-body flex-1">{host}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      actions.plan({
+                        title: `移除域名 ${host}`,
+                        changes: [
+                          {
+                            op: "upsert_edge_app",
+                            name: app.name,
+                            spec: {
+                              ...app.spec,
+                              domains: (app.spec.domains ?? []).filter(
+                                (d) => d !== host,
+                              ),
+                            },
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    解绑
+                  </Button>
+                </Row>
+              ))}
+            </Rows>
+          )}
+        </Panel>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-body font-semibold">环境变量键</CardTitle>
+          </CardHeader>
+          <CardContent className="text-meta font-mono space-y-1">
+            {Object.entries(app.spec.env ?? {}).length === 0 ? (
+              <span className="text-muted-foreground">未配置环境变量</span>
+            ) : (
+              Object.entries(app.spec.env ?? {}).map(([k, v]) => (
+                <div key={k} className="flex justify-between gap-3 border-b py-1 last:border-0">
+                  <span>{k}</span>
+                  <span className="text-muted-foreground truncate">{v}</span>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+      </TabsContent>
+
+      <TabsContent value="logs">
+        {app.spec.kind === "worker" ? (
+          <LogStream
+            path={`/api/edge/${encodeURIComponent(app.name)}/logs/stream`}
+          />
+        ) : (
+          <EmptyState title="Cloudflare Pages 暂不提供实时日志流" />
+        )}
+      </TabsContent>
+
+      <Dialog open={addDomainOpen} onOpenChange={setAddDomainOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>给 {app.name} 绑定域名</DialogTitle>
+          </DialogHeader>
+          <Field label="域名" htmlFor="edge-add-host">
+            <Input
+              id="edge-add-host"
+              className="font-mono"
+              placeholder="app.example.com"
+              value={newHostname}
+              onChange={(e) => setNewHostname(e.target.value)}
+            />
+          </Field>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setAddDomainOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={!newHostname.trim()}
+              onClick={addDomain}
+            >
+              预览改动
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={splitOpen} onOpenChange={setSplitOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>灰度流量分流 · {app.name}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2 text-body">
+            {(versions ?? []).slice(0, 6).map((v) => (
+              <div key={v.id} className="flex items-center gap-3">
+                <span className="font-mono text-xs w-28 truncate">{v.id}</span>
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  className="w-24 font-mono"
+                  placeholder="0"
+                  value={weights[v.id] ?? ""}
+                  onChange={(e) =>
+                    setWeights((prev) => ({
+                      ...prev,
+                      [v.id]: e.target.value,
+                    }))
+                  }
+                />
+                <span className="text-meta text-muted-foreground">%</span>
+              </div>
+            ))}
+            <Field label="说明（可选）">
+              <Input
+                value={splitMsg}
+                onChange={(e) => setSplitMsg(e.target.value)}
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setSplitOpen(false)}
+            >
+              取消
+            </Button>
+            <Button type="button" disabled={busy} onClick={submitSplit}>
+              应用分流
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Tabs>
   );
 }

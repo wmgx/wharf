@@ -8,7 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { EdgeProjectView } from "@/types";
-import { KIND_NAME } from "./edge";
+import { KIND_NAME } from "@/lib/edge";
 
 /** 勾选导入账号里的 Workers / Pages。 */
 export function EdgeImport({ account, onClose }: { account: string; onClose: () => void }) {
@@ -21,7 +21,6 @@ export function EdgeImport({ account, onClose }: { account: string; onClose: () 
     onClose();
     actions.plan({
       title: `导入 ${picked.length} 个Cloudflare 应用`,
-      then: "/services",
       changes: fresh
         .filter((p) => picked.includes(p.project))
         .map((p) => ({ op: "import_edge_app", name: p.project, spec: { account, kind: p.kind } })),

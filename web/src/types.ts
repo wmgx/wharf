@@ -285,6 +285,7 @@ export interface EdgeAppSpec {
   project?: string;
   source?: EdgeSource;
   builder?: string;
+  env?: Record<string, string>;
   /** 绑定的自定义域名，不经过网关。 */
   domains?: string[];
 }
@@ -317,13 +318,16 @@ export interface EdgeProjectView {
 }
 
 export interface EdgeVersionView {
-  last_deployed_at?: string;
+  last_deployed_at?: string | null;
   id: string;
   created_at: string;
-  source?: string;
-  message?: string;
+  source?: string | null;
+  message?: string | null;
   active: boolean;
-  url?: string;
+  url?: string | null;
+  branch?: string | null;
+  env?: string | null;
+  percentage?: number | null;
 }
 
 export type IssueLevel = Gen.IssueLevel;
@@ -352,30 +356,10 @@ export type VersionCheck = Gen.VersionCheck;
 
 export type UpdatesView = Gen.UpdatesView;
 
-export type CheckStatus = "ok" | "warn" | "bad" | "skip";
-
-export interface DoctorCheck {
-  layer: string;
-  subject: string;
-  status: CheckStatus;
-  detail: string;
-  at: string;
-}
-
-export interface RouteDiagnosis {
-  hostname: string;
-  url: string;
-  checks: DoctorCheck[];
-  /** HTTPS 证书到期时间，连不上或不是 HTTPS 时没有。 */
-  cert_expires?: string;
-  domain_expires?: string;
-}
-
-export interface DoctorReport {
-  checked_at: string;
-  servers: DoctorCheck[];
-  routes: RouteDiagnosis[];
-}
+export type CheckStatus = Gen.CheckStatus;
+export type DoctorCheck = Gen.DoctorCheck;
+export type RouteDiagnosis = Gen.RouteDiagnosis;
+export type DoctorReport = Gen.DoctorReport;
 
 export interface AccountView {
   name: string;
@@ -401,6 +385,8 @@ export interface BookmarkView {
 }
 
 export type Change =
+  | { op: "upsert_var"; name: string; value: string }
+  | { op: "remove_var"; name: string }
   | { op: "upsert_bookmark"; id?: string; spec: BookmarkSpec }
   | { op: "remove_bookmark"; id: string }
   | { op: "update_server"; name: string; settings: Record<string, unknown> }
@@ -414,10 +400,12 @@ export type Change =
   | { op: "remove_route"; hostname: string }
   | { op: "upsert_edge_app"; name: string; spec: EdgeAppSpec }
   | { op: "import_edge_app"; name: string; spec: EdgeAppSpec }
-  | { op: "remove_edge_app"; name: string };
+  | { op: "remove_edge_app"; name: string }
+  | { op: "upsert_dns_record"; [k: string]: unknown }
+  | { op: "remove_dns_record"; [k: string]: unknown };
 
 export type Impact =
-  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public";
+  "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege";
 
 export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service"> {
   id: number;
@@ -436,6 +424,8 @@ export interface Plan {
   plan_id: string;
   expires_at: string;
   items: PlanItem[];
+  note?: string | null;
+  notes?: Gen.PlanNote[];
   warnings?: string[];
   needs_host?: string[];
   needs_confirm?: string[];
@@ -444,11 +434,511 @@ export interface Plan {
 
 export type StepStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
-export interface ApiErrorBody {
+export type GatePassView = Gen.GatePassView;
+export type GatePassCreated = Gen.GatePassCreated;
+export type AppAccountView = Gen.AppAccountView;
+export type OidcView = Gen.OidcView;
+export type OidcSecretView = Gen.OidcSecretView;
+export type ManagedDnsType = Gen.ManagedDnsType;
+export type ManagedDnsSpec = Gen.ManagedDnsSpec;
+export type IpBanView = Gen.IpBanView;
+export type AllowLeaseView = Gen.AllowLeaseView;
+export type IpBanRequest = Gen.IpBanRequest;
+export type AllowMeRequest = Gen.AllowMeRequest;
+export type IpBanScopeKind = Gen.IpBanScopeKind;
+export type PlanSummary = Gen.PlanSummary;
+export type ProtectionPlan = Gen.ProtectionPlan;
+export type DataCleanupPolicy = Gen.DataCleanupPolicy;
+export type DataCleanupView = Gen.DataCleanupView;
+
+export interface DnsRecordView {
+  id: string;
+  spec: ManagedDnsSpec;
+  resolved_content?: string | null;
+  resolve_error?: string | null;
+  account?: string | null;
+  zone?: string | null;
+  version: number;
+}
+
+export interface DnsDiscoverItem {
+  account: string;
+  zone: string;
+  remote_id: string;
+  hostname: string;
+  type: ManagedDnsType;
+  content: string;
+  ttl: number;
+  proxied?: boolean;
+  priority?: number | null;
+  weight?: number | null;
+  port?: number | null;
+  matched_server?: string | null;
+  matched_gateway?: string | null;
+  conflict_with?: string | null;
+  suggested_mode: "route" | "dns";
+}
+
+export interface DnsDiscoverResponse {
+  items: DnsDiscoverItem[];
+  warnings?: string[];
+}
+
+export interface OriginCertRequest {
+  hostnames: string[];
+  account?: string | null;
+  ca_key_secret?: string | null;
+  validity_days?: number | null;
+  cert_secret?: string | null;
+  key_secret?: string | null;
+  bind?: boolean;
+}
+
+export interface OriginCertResponse {
+  gateway: string;
+  account: string;
+  certificate_id: string;
+  hostnames: string[];
+  validity_days: number;
+  expires_at?: string | null;
+  cert_secret: string;
+  key_secret: string;
+  plan_id?: string | null;
+  plan?: Plan | null;
+}
+
+export interface RotateLinkResponse {
+  gateway: string;
+  rotated_token?: boolean;
+  rotated_cert?: boolean;
+  cert_expires_at?: string | null;
+  cert_fingerprint?: string | null;
+}
+
+export interface ArmedApplyView {
+  run_id: string;
+  plan_id: string;
+  status: "running" | "pending_confirm" | "confirmed" | "rolling_back" | "rolled_back" | "rollback_failed";
+  actor?: string | null;
+  confirm_within_secs: number;
+  armed_at_ms: number;
+  confirm_started_at_ms?: number | null;
+  deadline_at_ms?: number | null;
+  remaining_secs?: number | null;
+  confirmed_at_ms?: number | null;
+  rollback_trigger?: string | null;
+  rollback_run_id?: string | null;
+  rollback_error?: string | null;
+  watch_servers?: string[];
+  disconnected_servers?: string[];
+  hooks_count?: number;
+}
+
+export type ServiceAction =
+  | { action: "restart"; tag: string }
+  | { action: "stop"; tag: string }
+  | { action: "update"; tag: string }
+  | { action: "resume_protected"; service: string }
+  | { action: "rename"; source: string; target: string }
+  | { action: "clone"; source: string; target: string; server?: string };
+
+export interface HandoffView {
+  id: string;
+  target?: string | null;
+  summary: string;
+  done: string;
+  remaining: string;
+  caveats: string;
+  status: "open" | "done";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at?: string | null;
+}
+
+export interface DecisionView {
+  id: string;
+  target?: string | null;
+  title: string;
+  reason: string;
+  alternatives: string;
+  status: "active" | "archived";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface IncidentView {
+  id: string;
+  target?: string | null;
+  title: string;
+  symptom: string;
+  root_cause: string;
+  fix: string;
+  run_id?: string | null;
+  status: "open" | "resolved" | "archived";
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface ErrorHintView {
+  id: string;
+  code: string;
+  keyword: string;
+  target?: string | null;
+  hint: string;
+  suggest?: string | null;
+  actor?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BriefView {
+  observed_at: string;
+  core: { version: string; safe_mode: boolean; frozen: boolean; scoped: boolean };
+  counts: { servers_total: number; servers_online: number; services_total: number; services_running: number; services_stopped: number; services_attention: number };
+  global_note?: string | null;
+  has_sealed_global_note?: boolean;
+  handoffs?: HandoffView[];
+  decisions?: DecisionView[];
+  incidents?: IncidentView[];
+}
+
+export interface VarView {
+  name: string;
+  value: string;
+}
+
+export interface PublicServiceBindingView {
+  id: string;
+  provider: string;
+  service: string;
+  kind: string;
+  resource?: string | null;
+  credential_mode: string;
+  secrets?: string[];
+  env_keys?: string[];
+  env_vars?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicServiceView {
+  name: string;
+  kind: string;
+  source: Record<string, unknown>;
+  config: Record<string, unknown>;
+  note: string;
+  binding_count?: number;
+  bindings: PublicServiceBindingView[];
+  dry_run?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type PublicServiceSummaryView = Omit<PublicServiceView, "bindings"> & {
+  binding_count?: number;
+  bindings?: PublicServiceBindingView[];
+};
+
+export interface PublicServiceUsageItem {
+  provider: string;
+  service: string;
+  kind: string;
+  resource?: string | null;
+  collected_at: string;
+  cached?: boolean;
+  bytes?: number | null;
+  objects?: number | null;
+  connections?: number | null;
+  requests?: number | null;
+  spend_usd?: number | null;
+  budget_usd?: number | null;
+  note?: string | null;
+  error?: string | null;
+}
+
+export interface PublicServiceUsageReport {
+  items: PublicServiceUsageItem[];
+  collected_at: string;
+  cache_updated?: boolean;
+}
+
+export interface DeployHookView {
+  service: string;
+  configured: boolean;
+  enabled: boolean;
+  url_preview?: string | null;
+  url?: string | null;
+  secret?: string | null;
+  branch?: string | null;
+  created_at?: string | null;
+  last_triggered_at?: string | null;
+  last_commit?: string | null;
+  last_run_id?: string | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  hint?: string | null;
+}
+
+export interface RepairView {
+  service: string;
+  phase?: string | null;
+  expires_ms?: number | null;
+  execution?: { stdout?: string; stderr?: string; exit_code: number } | null;
+}
+
+export interface ServiceComposeExport {
+  service: string;
+  compose: string;
+}
+
+export type ServiceRenderView = Gen.ServiceRenderView;
+export type HeartbeatReportView = Gen.HeartbeatReportView;
+export type AlertHistoryView = Gen.AlertHistoryView;
+export type TaskArtifact = Gen.TaskArtifact;
+export type ShellLog = Gen.ShellLog;
+export type ReportView = Gen.ReportView;
+export type NotifyChannelView = Gen.NotifyChannelView;
+export type ImagesView = Gen.ImagesView;
+export type ImageRow = Gen.ImageRow;
+export type CoreMoveStatus = Gen.CoreMoveStatus;
+export type CoreMovePlan = Gen.CoreMovePlan;
+export type CoreSnapshotsView = Gen.CoreSnapshotsView;
+export type DbSnapshotInfo = Gen.DbSnapshotInfo;
+
+export interface ConfigItemView {
+  key: string;
+  value: unknown;
+  default_value: unknown;
+  value_type: string;
+  customized: boolean;
+  readonly: boolean;
+  description: string;
+}
+
+export interface UpgradeServerCheck {
+  server: string;
+  online: boolean;
+  joined: boolean;
+  is_core: boolean;
+  agent_build?: string | null;
+  needs_upgrade: boolean;
+  disk_free_bytes?: number | null;
+  docker_disk_free_bytes?: number | null;
+  status: string;
+  warnings?: string[];
+  blockers?: string[];
+}
+
+export interface UpgradePreflightView {
+  ready: boolean;
+  current_version: string;
+  current_build: string;
+  latest_build?: string | null;
+  core_server?: string | null;
+  core_verified: boolean;
+  safe_mode: boolean;
+  core_move_frozen: boolean;
+  blockers?: string[];
+  warnings?: string[];
+  servers: UpgradeServerCheck[];
+  latest_upgrade_snapshot?: string | null;
+}
+
+export interface CoreRollbackPreview {
+  current_version: string;
+  current_build: string;
+  core_server?: string | null;
+  can_rollback: boolean;
+  target_image?: string | null;
+  target_build?: string | null;
+  snapshot_id?: string | null;
+  blockers?: string[];
+  warnings?: string[];
+}
+
+export interface EventWebhookView {
+  name: string;
+  url: string;
+  target_host: string;
+  signed: boolean;
+  kinds: string[];
+  enabled: boolean;
+  last_cursor: number;
+  last_sent_at?: string | null;
+  last_error?: string | null;
+  pending_deliveries: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PruneImagePreview {
+  id?: string;
+  tags?: string[];
+  size: number;
+}
+
+export interface PrunePreview {
+  server: string;
+  scope: "unused" | "all";
+  keep_days?: number | null;
+  images: PruneImagePreview[];
+  image_bytes: number;
+  build_cache_count: number;
+  build_cache_bytes: number;
+  restore_count: number;
+  restore_bytes: number;
+  total_bytes: number;
+  warnings: string[];
+}
+
+export interface TaskArtifactsView {
+  task: string;
+  run_id?: number | null;
+  started_at?: string | null;
+  status?: TaskStatus | null;
+  total_bytes: number;
+  artifacts: TaskArtifact[];
+  hint?: string | null;
+}
+
+export type CertHealth = "ok" | "expiring" | "expired" | "error" | "unknown";
+
+export type CertSource = "acme" | "custom" | "internal" | "cloudflare_edge" | "link" | "link_ca";
+
+export interface CertBoardItem {
+  id: string;
+  name: string;
+  source: CertSource;
+  gateway?: string | null;
+  server?: string | null;
+  covered_hosts?: string[];
+  challenge?: string | null;
+  ca?: string | null;
+  issuer?: string | null;
+  expires_at?: string | null;
+  days_left?: number | null;
+  status: CertHealth;
+  detail?: string | null;
+  secret_name?: string | null;
+}
+
+export interface CertBoardSummary {
+  total: number;
+  ok: number;
+  expiring: number;
+  expired: number;
+  error: number;
+  unknown: number;
+}
+
+export interface CertBoardView {
+  checked_at: string;
+  summary: CertBoardSummary;
+  items: CertBoardItem[];
+}
+
+export interface UndoStatusView {
+  available: boolean;
+  run_id?: string | null;
+  plan_id?: string | null;
+  actor?: string | null;
+  at_ms?: number | null;
+  reversible: boolean;
+  already_undone: boolean;
+  summary?: string[];
+  non_reversible_reasons?: string[];
+  stale_resources?: string[];
+}
+
+export interface FileEntry {
+  name: string;
+  dir: boolean;
+  link?: boolean;
+  size: number;
+  modified: number;
+}
+
+export interface FilesListView {
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface FileTailResult {
+  path: string;
+  size: number;
+  lines: number;
+  content: string;
+  truncated?: boolean;
+}
+
+
+
+export interface RecipeView {
+  name: string;
+  description?: string | null;
+  spec: ServiceSpec;
+  [k: string]: unknown;
+}
+
+export interface RegistryView {
+  host: string;
+  username?: string | null;
+  has_password?: boolean;
+  updated_at?: string;
+}
+
+export interface IpLeaseView {
+  id: string;
+  ip: string;
+  target: string;
+  expires_at?: number | null;
+  created_at?: string;
+  note?: string | null;
+}
+
+/** 证书看板改用 CertBoardView / CertBoardItem */
+
+export interface ConfigEntry {
+  key: string;
+  value: unknown;
+  default?: unknown;
+  description?: string;
+}
+
+export interface DbSnapshotView {
+  id: string;
+  created_at: string;
+  size_bytes: number;
+  note?: string | null;
+}
+
+export interface CoreMoveStatusView {
+  active: boolean;
+  stage?: string;
+  target?: string | null;
+  frozen?: boolean;
+  error?: string | null;
+  [k: string]: unknown;
+}
+
+export interface CoreMovePlanView {
+  target: string;
+  checks: { name: string; ok: boolean; detail: string }[];
+  ready: boolean;
+  [k: string]: unknown;
+}
+
+export type ApiErrorBody = {
   code: string;
   message: string;
   hint?: string;
   suggest?: string[];
+  details?: Record<string, unknown> | null;
 }
 
 export interface RunStep {
@@ -466,20 +956,6 @@ export interface Run {
   started_at?: string;
   finished_at?: string;
   steps: RunStep[];
-}
-
-/** 宿主机终端和命令执行的审计记录。 */
-export interface ShellLog {
-  id: number;
-  at: string;
-  actor: string;
-  server: string;
-  kind: string;
-  command?: string;
-  exit_code?: number;
-  duration_ms?: number;
-  output_bytes?: number;
-  error?: string;
 }
 
 export interface ImageInfo {
@@ -738,6 +1214,7 @@ export interface TaskRunView {
   ended_at?: string;
   exit_code?: number;
   output: string;
+  artifacts?: TaskArtifact[];
 }
 
 export interface TaskView {

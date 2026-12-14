@@ -1,7 +1,7 @@
 import { ConfirmDialog, Tip } from "@/components/kit";
 import { Panel } from "@/components/kit";
 import { EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { ago, Empty, ErrorNote, SectionTitle } from "@/components/common";
@@ -10,17 +10,26 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Textarea } from "@/components/ui/textarea";
 import type { SecretView } from "@/types";
 
 /** 密钥汇总：只写不读。Wharf 自己生成的只显示，不能改删。 */
 export function Secrets() {
+  const [params, setParams] = useSearchParams();
   const { data, error, refresh } = usePoll<SecretView[]>("/api/secrets", 30000);
   const [editing, setEditing] = useState<{ name: string; fresh: boolean } | null>(null);
   const [removing, setRemoving] = useState<SecretView | null>(null);
   const [previous, setPrevious] = useState<{ secret: SecretView; rollback: boolean } | null>(null);
   const apps = (data ?? []).filter((x) => !x.system && !x.managed);
+
+  useEffect(() => {
+    if (params.get("new") !== "secret") return;
+    setEditing({ name: "", fresh: true });
+    const next = new URLSearchParams(params);
+    next.delete("new");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
 
   const remove = async (s: SecretView) => {
     setRemoving(null);

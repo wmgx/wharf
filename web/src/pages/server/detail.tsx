@@ -1,32 +1,59 @@
-import { ArrowLeftIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api } from "@/api";
+import { PlusIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { Empty, ErrorNote, PageHeader, StatusBadge, ago, serverTone } from "@/components/common";
+import { CodeBlock, Empty, ErrorNote, StatusBadge, ago, serverTone } from "@/components/common";
+import { BackLink, EmptyState } from "@/components/EmptyState";
 import { HostSessions } from "@/components/host-sessions";
+import { useDraft } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
 import { OpBar, serverOps } from "@/components/ops";
-import { useTab } from "@/components/page-tabs";
+import { StickyHead } from "@/components/StickyHead";
 import { ServiceUsage } from "@/components/usage";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { HostInfo } from "@/types";
-import { type Traffic, uptime } from "./format";
+import type { HostInfo, ServerView } from "@/types";
+import { ServerDisk } from "./disk";
 import { ServerExposure } from "./exposure";
+import { type Traffic, uptime } from "./format";
 import { ServerHostUnits } from "./host-units";
 import { ServerLinks } from "./links";
 import { Overview } from "./overview";
-import { NetworkSettings, SettingsForm } from "./settings";
-import { ServerDisk } from "./disk";
-import { SystemDisk, SystemInfo, SshLogins } from "./system";
+import { NetworkSettings, SettingsForm, type ServerSettingsDraft } from "./settings";
+import { SshLogins, SystemDisk, SystemInfo } from "./system";
+
+type ServerTab =
+  | "overview"
+  | "metrics"
+  | "network"
+  | "updates"
+  | "disk"
+  | "host"
+  | "exposure"
+  | "tools"
+  | "settings";
+
+const TABS: { id: ServerTab; label: string }[] = [
+  { id: "overview", label: "概览" },
+  { id: "metrics", label: "监控" },
+  { id: "network", label: "网络" },
+  { id: "updates", label: "更新与基线" },
+  { id: "disk", label: "磁盘" },
+  { id: "host", label: "宿主机程序" },
+  { id: "exposure", label: "暴露面" },
+  { id: "tools", label: "终端与日志" },
+  { id: "settings", label: "设置" },
+];
 
 function useHostInfo(name: string, online: boolean) {
   const [data, setData] = useState<HostInfo | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -36,16 +63,18 @@ function useHostInfo(name: string, online: boolean) {
           `/api/servers/${encodeURIComponent(name)}/host`,
         ),
       );
-    } catch(e) {
+    } catch (e) {
       setError(e);
     } finally {
       setLoading(false);
     }
   }, [name]);
+
   useEffect(() => {
     setData(null);
-    if (online) load();
+    if (online) void load();
   }, [load, online]);
+
   return { data, error, loading, load };
 }
 
@@ -61,84 +90,336 @@ function useTraffic(name: string) {
   return data;
 }
 
-const TABS = ["overview", "metrics", "network", "updates", "disk", "host", "exposure", "terminal", "settings"] as const;
-
 export function ServerDetail() {
-  const { name = "" } = useParams();
+  const { name = "" } = useParams<{ name: string }>();
+  const { status } = useStatus();
+  const { guardedNavigate } = useShell();
+
+  if (!status) {
+    return <Skeleton className="h-44 rounded-xl" />;
+  }
+
+  const server = status.servers.find((s) => s.name === name);
+  if (!server) {
+    return (
+      <EmptyState
+        title={`未找到服务器 ${name}`}
+        hint="该服务器不存在或已被移除。"
+        action={
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => guardedNavigate("/servers")}
+          >
+            返回服务器列表
+          </Button>
+        }
+      />
+    );
+  }
+
+  return <ServerDetailBody key={server.name} server={server} />;
+}
+
+function ServerDetailBody({ server }: { server: ServerView }) {
   const { status } = useStatus();
   const actions = useActions();
   const nav = useNavigate();
-  const [tab, setTab] = useTab(TABS, "overview");
+  const { guardedNavigate, setNewService, setActiveDraft } = useShell();
   const [params, setParams] = useSearchParams();
-  useEffect(() => { if (params.get("tab") === "system") { const next = new URLSearchParams(params); next.set("tab", "updates"); setParams(next, { replace: true }); } }, [params, setParams]);
-  const server = status?.servers.find((s) => s.name === name);
-  const host = useHostInfo(name, !!server?.online);
-  const traffic = useTraffic(name);
-  const back = <Link className="mb-3 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground md:hidden" to="/servers">
-    <ArrowLeftIcon className="size-3.5" />服务器</Link>;
-  if (!server || !status) return <>
-    {back}{status ? <Empty>没有服务器 {name}
-    </Empty> : <Skeleton className="h-44 rounded-xl" />}
-  </>;
-  const report = server.report;
+
+  const rawTab = params.get("tab");
+  const normalizedTab =
+    rawTab === "system"
+      ? "updates"
+      : rawTab === "terminal"
+        ? "tools"
+        : rawTab;
+  const tab: ServerTab =
+    normalizedTab && TABS.some((t) => t.id === normalizedTab)
+      ? (normalizedTab as ServerTab)
+      : "overview";
+
+  const setTab = useCallback(
+    (nextTab: ServerTab) => {
+      const next = new URLSearchParams();
+      if (nextTab !== "overview") next.set("tab", nextTab);
+      setParams(next, { replace: true });
+    },
+    [setParams],
+  );
+
+  const host = useHostInfo(server.name, server.online);
+  const traffic = useTraffic(server.name);
+  const { data: agentLogs } = usePoll<{ lines?: string[]; log?: string }>(
+    tab === "tools"
+      ? `/api/servers/${encodeURIComponent(server.name)}/agent-logs`
+      : null,
+    15000,
+  );
+
+  const [resetKey, setResetKey] = useState(0);
+  const { draft, set, reset, dirty, mergeInto } = useDraft(
+    server.settings as ServerSettingsDraft,
+  );
+
+  const changedGroups = useMemo(
+    () =>
+      (
+        [
+          ["网络", ["public_ip", "lan_addrs"]],
+          ["访问外网", ["via", "egress", "git_proxy", "pull_proxy", "github_mirror"]],
+          ["部署与镜像源", ["registry_mirrors", "mirrors_only", "build_env"]],
+          ["流量与续费", ["traffic_quota_gb", "traffic_reset_day", "renew_at"]],
+          ["Agent 内存", ["agent_memory"]],
+          ["控制权限", ["host_terminal", "host_exec", "host_docker", "host_system"]],
+        ] as [string, (keyof ServerSettingsDraft)[]][]
+      )
+        .filter(([, keys]) => dirty(keys))
+        .map(([label]) => label),
+    [dirty],
+  );
+
+  useEffect(() => {
+    if (changedGroups.length === 0) {
+      setActiveDraft(null);
+      return;
+    }
+    setActiveDraft({
+      scopeKey: `server:${server.name}`,
+      objectLabel: `服务器 ${server.name}`,
+      count: changedGroups.length,
+      sections: changedGroups,
+      showGoEdit: tab !== "settings",
+      onGoEdit: () => setTab("settings"),
+      onDiscard: () => {
+        reset();
+        setResetKey((v) => v + 1);
+      },
+      onPreview: () => {
+        actions.plan({
+          title: `修改服务器 ${server.name} 设置`,
+          changes: [
+            {
+              op: "update_server",
+              name: server.name,
+              settings: mergeInto(server.settings as ServerSettingsDraft),
+            },
+          ],
+          onApplied: () => {
+            reset();
+            setResetKey((v) => v + 1);
+            setActiveDraft(null);
+          },
+        });
+      },
+      matchesNextPath: (p) =>
+        p.split("?")[0] === `/servers/${encodeURIComponent(server.name)}`,
+    });
+  }, [
+    changedGroups,
+    server.name,
+    server.settings,
+    tab,
+    setActiveDraft,
+    setTab,
+    reset,
+    mergeInto,
+    actions,
+  ]);
+
+  useEffect(() => () => setActiveDraft(null), [setActiveDraft]);
+
+  useEffect(() => {
+    document.title = `${server.name} · 服务器 · Wharf`;
+  }, [server.name]);
+
+  if (!status) return null;
+
   const info = host.data;
-  const services = status.services.filter((s) => s.spec.server === name);
-  const gateways = status.gateways.filter((g) => g.spec.server === name);
-  const description = server.online ? [info?.os ?? report?.os, report?.arch, info && `已运行 ${uptime(info.uptime_secs)}`].filter(Boolean).join(" · ") : server.last_seen ? `最后在线 ${ago(server.last_seen)}` : undefined;
-  const settingsAt = (part: string) => nav({ search: "?tab=settings", hash: `#${part}` });
-  return <>
-    {back}
-    <PageHeader title={<>
-      {name}<StatusBadge tone={serverTone(server)}>
-        {!server.joined ? "等待加入" : server.online ? "在线" : "离线"}
-      </StatusBadge>
-    </>} description={description} actions={<OpBar ops={serverOps} target={server} label={`${server.name} 的操作`} />} />
-    <Tabs value={tab} onValueChange={(v) => setTab(v as typeof TABS[number])}>
-      <TabsList className="max-w-full justify-start overflow-x-auto">
-        <TabsTrigger value="overview">概览</TabsTrigger>
-        <TabsTrigger value="metrics">监控</TabsTrigger>
-        <TabsTrigger value="network">网络</TabsTrigger>
-        <TabsTrigger value="updates">更新</TabsTrigger>
-        <TabsTrigger value="disk">磁盘</TabsTrigger>
-        <TabsTrigger value="host">宿主机程序</TabsTrigger>
-        <TabsTrigger value="exposure">暴露面</TabsTrigger>
-        <TabsTrigger value="terminal">终端</TabsTrigger>
-        <TabsTrigger value="settings">设置</TabsTrigger>
-      </TabsList>
-      <TabsContent value="overview" className="mt-4">
-        <Overview server={server} status={status} info={info} traffic={traffic} loading={host.loading} />
+  const report = server.report;
+  const services = status.services.filter((s) => s.spec.server === server.name);
+  const gateways = status.gateways.filter((g) => g.spec.server === server.name);
+  const description = server.online
+    ? [
+        info?.os ?? report?.os,
+        report?.arch,
+        info && `已运行 ${uptime(info.uptime_secs)}`,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : server.last_seen
+      ? `最后在线 ${ago(server.last_seen)}`
+      : undefined;
+
+  return (
+    <Tabs
+      value={tab}
+      onValueChange={(v) => setTab(v as ServerTab)}
+      className="gap-4"
+    >
+      <StickyHead>
+        <div className="space-y-3">
+          <div className="md:hidden">
+            <BackLink
+              label="服务器"
+              onClick={() => guardedNavigate("/servers")}
+            />
+          </div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-page font-semibold tracking-tight font-mono">
+                  {server.name}
+                </h1>
+                <StatusBadge tone={serverTone(server)}>
+                  {!server.joined ? "等待加入" : server.online ? "在线" : "离线"}
+                </StatusBadge>
+              </div>
+              {description && (
+                <p className="mt-1 text-meta text-muted-foreground">
+                  {description}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!server.online}
+                onClick={() => setNewService({ server: server.name })}
+              >
+                <PlusIcon className="size-3.5" />
+                部署服务
+              </Button>
+              <OpBar
+                ops={serverOps}
+                target={server}
+                label={`${server.name} 的操作`}
+              />
+            </div>
+          </div>
+
+          <TabsList>
+            {TABS.map((t) => (
+              <TabsTrigger key={t.id} value={t.id}>
+                <span>{t.label}</span>
+                {t.id === "settings" && changedGroups.length > 0 && (
+                  <span className="ml-1.5 size-1.5 rounded-full bg-warning" />
+                )}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </div>
+      </StickyHead>
+
+      <TabsContent value="overview">
+        <Overview
+          server={server}
+          status={status}
+          info={info}
+          traffic={traffic}
+          loading={host.loading}
+          onRefresh={() => void host.load()}
+        />
       </TabsContent>
-      <TabsContent value="metrics" className="mt-4">
-        <MetricsPanel subject={name} kind="host" title="" />
-        <ServiceUsage server={name} />
+
+      <TabsContent value="metrics" className="space-y-4">
+        <MetricsPanel subject={server.name} kind="host" title="主机资源" />
+        <ServiceUsage server={server.name} />
       </TabsContent>
-      <TabsContent value="network" className="mt-4">
-        <ServerLinks server={name} />
+
+      <TabsContent value="network" className="space-y-4">
+        <ServerLinks server={server.name} />
         <NetworkSettings server={server} />
       </TabsContent>
-      <TabsContent value="updates" className="mt-4">
-        {!server.online ? <Empty>服务器离线，读不到系统信息</Empty> : !info ? <>
-          <ErrorNote error={host.error} />
-          <Skeleton className="h-40 rounded-xl" />
-        </> : <SystemInfo info={info} server={server} onRefresh={host.load} loading={host.loading} />}
+
+      <TabsContent value="updates">
+        {!server.online ? (
+          <Empty>服务器离线，读不到更新信息</Empty>
+        ) : !info ? (
+          <>
+            <ErrorNote error={host.error} />
+            {!host.error && <Skeleton className="h-40 rounded-xl" />}
+          </>
+        ) : (
+          <SystemInfo
+            info={info}
+            server={server}
+            onRefresh={() => void host.load()}
+            loading={host.loading}
+          />
+        )}
       </TabsContent>
-      <TabsContent value="disk" className="mt-4">
-        {!server.online ? <Empty>服务器离线，读不到磁盘信息</Empty> : !info ? <>
-          <ErrorNote error={host.error} />
-          {!host.error && <Skeleton className="h-40 rounded-xl" />}
-        </> : <SystemDisk info={info} server={server} />}
-        <div className="mt-3"><ServerDisk server={name} online={server.online} /></div>
+
+      <TabsContent value="disk" className="space-y-4">
+        <ServerDisk server={server.name} online={server.online} />
+        {server.online && info && <SystemDisk info={info} server={server} />}
       </TabsContent>
-      <TabsContent value="host" className="mt-4">
-        {tab === "host" && <ServerHostUnits server={name} online={server.online} />}
+
+      <TabsContent value="host">
+        <ServerHostUnits server={server.name} online={server.online} />
       </TabsContent>
-      <TabsContent value="exposure" className="mt-4">{tab === "exposure" && <><ServerExposure server={name} />{info && <SshLogins info={info} />}</>}</TabsContent>
-      <TabsContent value="terminal" className="mt-4">
-        {!server.settings.host_terminal ? <Empty action={<Button onClick={() => settingsAt("access")}>去开启</Button>}>宿主机终端没有开启</Empty> : !server.online ? <Empty>服务器离线</Empty> : !server.host_shell ? <Empty action={<Button onClick={() => actions.upgradeAgent(name)}>升级 agent</Button>}>agent 版本太旧</Empty> : <HostSessions server={name} />}
+
+      <TabsContent value="exposure">
+        <ServerExposure server={server.name} />
+        {info && <SshLogins info={info} />}
       </TabsContent>
-      <TabsContent value="settings" forceMount className="mt-4 data-[state=inactive]:hidden">
-        <SettingsForm server={server} canRemove={services.length + gateways.length === 0} active={tab === "settings"} />
+
+      <TabsContent value="tools" className="space-y-6">
+        {!server.settings.host_terminal ? (
+          <Empty
+            action={
+              <Button
+                onClick={() =>
+                  nav(`/servers/${encodeURIComponent(server.name)}?tab=settings#access`)
+                }
+              >
+                去开启宿主机终端
+              </Button>
+            }
+          >
+            宿主机终端未开启
+          </Empty>
+        ) : !server.online ? (
+          <Empty>服务器离线</Empty>
+        ) : !server.host_shell ? (
+          <Empty
+            action={
+              <Button onClick={() => actions.upgradeAgent(server.name)}>
+                升级 Agent
+              </Button>
+            }
+          >
+            当前 Agent 版本不支持宿主机终端
+          </Empty>
+        ) : (
+          <HostSessions server={server.name} />
+        )}
+
+        <div className="space-y-2">
+          <div className="text-body font-medium">Agent 运行日志</div>
+          {agentLogs ? (
+            <CodeBlock className="max-h-72 overflow-auto">
+              {agentLogs.log || agentLogs.lines?.join("\n") || "（暂无日志）"}
+            </CodeBlock>
+          ) : (
+            <Skeleton className="h-32 rounded-xl" />
+          )}
+        </div>
+      </TabsContent>
+
+      <TabsContent value="settings">
+        <SettingsForm
+          server={server}
+          canRemove={services.length + gateways.length === 0}
+          draft={draft}
+          set={set}
+          dirty={dirty}
+          resetKey={resetKey}
+        />
       </TabsContent>
     </Tabs>
-  </>;
+  );
 }

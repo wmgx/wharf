@@ -1,58 +1,257 @@
-import { Loader2Icon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ExternalLinkIcon, Loader2Icon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { OidcClient } from "@/components/oidc-client";
-import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { AddAlias } from "@/components/add-alias";
-import { AddRedirect } from "@/components/add-redirect";
 import { AccessProtection } from "@/components/access-protection";
 import { useActions } from "@/components/actions";
-import { CodeBlock, Dot, ErrorNote, SectionTitle, StatusBadge, ago } from "@/components/common";
+import { AddAlias } from "@/components/add-alias";
+import { AddRedirect } from "@/components/add-redirect";
+import { FORM_SECTION, AnchorSettingsLayout } from "@/components/AnchorSettingsLayout";
+import { CodeBlock, ErrorNote, SectionTitle, StatusBadge, ago } from "@/components/common";
+import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field, Picker } from "@/components/fields";
 import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
 import { ConfirmDialog, Facts, Panel, Row, Rows } from "@/components/kit";
+import { LogTextBox } from "@/components/LogTextBox";
+import { OidcClient } from "@/components/oidc-client";
+import { OpBar, routeOps } from "@/components/ops";
+import { PageHeader } from "@/components/PageHeader";
+import { StatusDot } from "@/components/StatusBits";
+import { StickyHead } from "@/components/StickyHead";
+import { sameTarget, targetText, type Target } from "@/components/target-fields";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { sameTarget, targetText, type Target } from "@/components/target-fields";
-import type { AppAccountView, SsoTestResult } from "@/types.gen";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn, FILL_LOG } from "@/lib/utils";
+import { useShell } from "@/store/shell-store";
+import { useStatus } from "@/status";
+import type { GateKeyView, GatePassView, RouteSpec, RouteView, Status } from "@/types";
+import type { AccessLogsResult, AppAccountView, SsoTestResult } from "@/types.gen";
 import { CertProgress } from "./cert-status";
 import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog } from "./route-dialogs";
-import type { GateKeyView, RouteSpec, RouteView, Status } from "@/types";
 
 type PathRoute = NonNullable<RouteSpec["paths"]>[number];
+type DomTab = "overview" | "logs" | "access" | "settings";
+const TABS: DomTab[] = ["overview", "logs", "access", "settings"];
 
-function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; status: Status; onClose: () => void; onDirty: (dirty: boolean) => void }) {
+function DomainHealthChain({ route, status }: { route: RouteView; status: Status }) {
+  const { guardedNavigate } = useShell();
+  const diagnosis = diagnosisOf(status, route.spec.hostname);
+  const checks = diagnosis?.checks ?? [];
+  const firstFail = checks.find((c) => c.status === "bad") ?? checks.find((c) => c.status === "warn");
+  const [selectedLayer, setSelectedLayer] = useState<string | null>(
+    () => firstFail?.layer ?? null,
+  );
+  const [userPicked, setUserPicked] = useState(false);
+
+  const activeLayer = userPicked
+    ? selectedLayer
+    : (selectedLayer ?? firstFail?.layer ?? null);
+  const curCheck = checks.find((c) => c.layer === activeLayer) ?? null;
+
+  const { tone, text } = routeTone(diagnosis);
+  const dotTone = (s: string): "ok" | "warn" | "error" | "idle" =>
+    s === "ok" ? "ok" : s === "warn" ? "warn" : s === "bad" ? "error" : "idle";
+
+  return (
+    <Card className="gap-0">
+      <div className="flex flex-wrap items-start justify-between gap-3 px-5 pt-4">
+        <div>
+          <h2 className="text-sm font-semibold">健康检查链路</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {firstFail
+              ? `停在「${LAYER[firstFail.layer] ?? firstFail.layer}」：${firstFail.detail}`
+              : diagnosis
+                ? "各层检查正常"
+                : "控制面尚未生成链路诊断，几分钟内更新"}
+          </p>
+        </div>
+        <StatusBadge tone={tone}>{text}</StatusBadge>
+      </div>
+
+      {checks.length > 0 && (
+        <ol className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-5">
+          {checks.map((c, i) => {
+            const isPicked = activeLayer === c.layer;
+            return (
+              <li key={`${c.layer}-${i}`}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserPicked(true);
+                    setSelectedLayer(isPicked ? null : c.layer);
+                  }}
+                  className={cn(
+                    "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition hover:bg-accent/50 sm:block",
+                    isPicked && "bg-accent",
+                  )}
+                >
+                  <div className="flex shrink-0 items-center gap-2">
+                    <StatusDot tone={dotTone(c.status)} className="size-2.5" />
+                    {i < checks.length - 1 && <span className="hidden h-px flex-1 bg-border sm:block" />}
+                  </div>
+                  <div className={cn("text-xs sm:mt-2", c === firstFail && "font-medium")}>
+                    {LAYER[c.layer] ?? c.layer}
+                  </div>
+                  <div className="ml-auto truncate text-meta text-muted-foreground sm:ml-0">
+                    {c.subject}
+                  </div>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+
+      {curCheck && (
+        <div className="mx-5 mb-4 space-y-2 rounded-lg border bg-background/40 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">
+              {LAYER[curCheck.layer] ?? curCheck.layer} · <span className="font-mono">{curCheck.subject}</span>
+            </span>
+            <span className="text-meta text-muted-foreground">{ago(curCheck.at)}</span>
+          </div>
+          <div className="text-muted-foreground break-words">{curCheck.detail}</div>
+          <div className="flex flex-wrap gap-2 pt-1">
+            {curCheck.layer === "gateway" && route.gateway && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => guardedNavigate(`/gateways/${encodeURIComponent(route.gateway!)}`)}
+              >
+                查看入口 {route.gateway}
+              </Button>
+            )}
+            {(curCheck.layer === "container" || curCheck.layer === "link") && route.spec.service && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => guardedNavigate(`/services/${encodeURIComponent(route.spec.service!)}`)}
+              >
+                查看服务 {route.spec.service}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function DomainDetailContent({
+  route,
+  status,
+  fullPage,
+  onClose,
+  onDirty,
+}: {
+  route: RouteView;
+  status: Status;
+  fullPage?: boolean;
+  onClose: () => void;
+  onDirty?: (dirty: boolean) => void;
+}) {
   const actions = useActions();
+  const { guardedNavigate, setActiveDraft } = useShell();
+  const [sp, setSp] = useSearchParams();
+  const rawTab = sp.get("tab") as DomTab | null;
+  const tab: DomTab = rawTab && TABS.includes(rawTab) ? rawTab : "overview";
+  const setTab = useCallback(
+    (next: DomTab) => {
+      const p = new URLSearchParams(sp);
+      if (next === "overview") p.delete("tab");
+      else p.set("tab", next);
+      setSp(p, { replace: true });
+    },
+    [sp, setSp],
+  );
+
   const [testOpen, setTestOpen] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<SsoTestResult>();
   const [testError, setTestError] = useState<unknown>(null);
+  const [refreshingSso, setRefreshingSso] = useState(false);
+
   const testLogin = async () => {
-    setTestOpen(true); setTesting(true); setTestResult(undefined); setTestError(null);
-    try { setTestResult(await api.post<SsoTestResult>(`/api/routes/${encodeURIComponent(route.spec.hostname)}/sso/test`, {})); }
-    catch (e) { setTestError(e); }
-    finally { setTesting(false); }
+    setTestOpen(true);
+    setTesting(true);
+    setTestResult(undefined);
+    setTestError(null);
+    try {
+      setTestResult(
+        await api.post<SsoTestResult>(
+          `/api/routes/${encodeURIComponent(route.spec.hostname)}/sso/test`,
+          {},
+        ),
+      );
+    } catch (e) {
+      setTestError(e);
+    } finally {
+      setTesting(false);
+    }
   };
-  const keys = usePoll<GateKeyView[]>("/api/gate/keys", 30000).data;
-  const sso = route.spec.sso;
-  const login = sso?.mode === "login" ? sso.login : undefined;
-  const { data: accounts, error: accountError } = usePoll<AppAccountView[]>(sso?.mode === "login" ? "/api/sso/accounts" : null, null);
-  const account = accounts?.find((a) => a.domains.some((d) => d.hostname === route.spec.hostname && d.is_default));
-  const takeover = login?.takeover;
-  const keyCount = keys?.filter((k) => k.hosts.includes(route.spec.hostname)).length ?? 0;
+
+  const refreshSsoSession = async () => {
+    setRefreshingSso(true);
+    try {
+      await api.post(`/api/routes/${encodeURIComponent(route.spec.hostname)}/sso/refresh`, {});
+      toast.success("已触发代登录会话刷新");
+    } catch (e) {
+      toast.error("刷新失败", { description: (e as Error).message });
+    } finally {
+      setRefreshingSso(false);
+    }
+  };
+
+  const keys = usePoll<GateKeyView[]>("/api/gate/keys", 30000).data ?? [];
+  const passes = usePoll<GatePassView[]>(
+    tab === "access" ? "/api/gate/passes" : null,
+    30000,
+  ).data ?? [];
+  const { data: accounts, error: accountError } = usePoll<AppAccountView[]>(
+    route.spec.sso?.mode === "login" ? "/api/sso/accounts" : null,
+    null,
+  );
+  const account = accounts?.find((a) =>
+    a.domains.some((d) => d.hostname === route.spec.hostname && d.is_default),
+  );
+  const otherDomainCount = account
+    ? account.domains.filter((d) => d.hostname !== route.spec.hostname).length
+    : 0;
+
+  const matchingKeys = keys.filter((k) => k.hosts.includes(route.spec.hostname));
+  const matchingPasses = passes.filter((p) => p.host === route.spec.hostname && !p.expired);
+
+  const gwBase = route.gateway
+    ? `/api/gateways/${encodeURIComponent(route.gateway)}`
+    : null;
+  const gwAccessPath =
+    tab === "logs" && gwBase
+      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=200`
+      : null;
+  const {
+    data: accessLogs,
+    error: accessLogsError,
+    refresh: refreshLogs,
+  } = usePoll<AccessLogsResult>(gwAccessPath, 15000);
+
   const [gateOpen, setGateOpen] = useState(false);
-  const [alias, setAlias] = useState(false);
-  const [redirect, setRedirect] = useState(false);
-  const [link, setLink] = useState(route.spec.link);
-  const [rate, setRate] = useState<number | null>(route.spec.rate_limit ?? null);
-  const [block, setBlock] = useState(!!route.spec.block_scanners);
-  const [backup, setBackup] = useState(route.spec.backup_gateway ?? "");
+  const [aliasOpen, setAliasOpen] = useState(false);
+  const [redirectOpen, setRedirectOpen] = useState(false);
+
   const isRedirect = route.spec.redirect != null;
-  const savedTarget: Target = route.spec.upstream ? { kind: "upstream", upstream: route.spec.upstream } : { kind: "service", service: route.spec.service ?? "", port: route.spec.port };
+  const savedTarget: Target = route.spec.upstream
+    ? { kind: "upstream", upstream: route.spec.upstream }
+    : { kind: "service", service: route.spec.service ?? "", port: route.spec.port };
   const [target, setTarget] = useState<Target>(savedTarget);
   const [redirectUrl, setRedirectUrl] = useState(route.spec.redirect ?? "");
   const [forwards, setForwards] = useState<PathRoute[]>(route.spec.paths ?? []);
@@ -60,14 +259,19 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
   const [internal, setInternal] = useState(!!route.spec.internal);
   const [coreMeshOnly, setCoreMeshOnly] = useState(!!route.spec.core_mesh_only);
   const [cfOriginOnly, setCfOriginOnly] = useState(!!route.spec.cf_origin_only);
+  const [link, setLink] = useState(route.spec.link);
+  const [backup, setBackup] = useState(route.spec.backup_gateway ?? "");
+  const [rate, setRate] = useState<number | null>(route.spec.rate_limit ?? null);
+  const [block, setBlock] = useState(!!route.spec.block_scanners);
   const [caddy, setCaddy] = useState(route.spec.caddy ?? "");
   const [dialog, setDialog] = useState<"target" | "path" | "caddy" | null>(null);
-  const saved = status.gateways.find((g) => g.name === route.gateway);
-  const gateway = status.gateways.find((g) => g.name === gw);
-  const tunnel = gateway?.spec.kind === "cloudflare_tunnel";
-  const choices = status.gateways.filter((g) => g.spec.server !== gateway?.spec.server);
+
+  const savedGw = status.gateways.find((g) => g.name === route.gateway);
+  const selectedGw = status.gateways.find((g) => g.name === gw);
+  const tunnel = selectedGw?.spec.kind === "cloudflare_tunnel";
+  const choices = status.gateways.filter((g) => g.spec.server !== selectedGw?.spec.server);
   const backupNow = choices.some((g) => g.name === backup) ? backup : "";
-  // 隧道入口不支持的设置，按改动后的状态算。
+
   const blockers = [
     (route.spec.sso || route.spec.auth) && "访问保护",
     rate !== null && "限速",
@@ -79,13 +283,10 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
     caddy.trim() && "Caddy 配置",
     isRedirect && "跳转",
   ].filter(Boolean) as string[];
-  const diagnosis = diagnosisOf(status, route.spec.hostname);
-  const { tone, text } = routeTone(diagnosis);
-  const cert = diagnosis?.cert_expires;
-  const days = cert ? Math.floor((new Date(cert).getTime() - Date.now()) / 86400000) : 0;
+
   const diff: [string, boolean][] = [
     ["指向", isRedirect ? redirectUrl !== route.spec.redirect : !sameTarget(target, savedTarget)],
-    ["路径", JSON.stringify(forwards) !== JSON.stringify(route.spec.paths ?? [])],
+    ["按路径转发", JSON.stringify(forwards) !== JSON.stringify(route.spec.paths ?? [])],
     ["入口", gw !== (route.gateway ?? "")],
     ["只在内网访问", internal !== !!route.spec.internal],
     ["控制面页面只在组网内打开", coreMeshOnly !== !!route.spec.core_mesh_only],
@@ -98,221 +299,837 @@ function DomainDetail({ route, status, onClose, onDirty }: { route: RouteView; s
   ];
   const changedList = diff.filter(([, v]) => v).map(([k]) => k);
   const changed = changedList.length > 0;
-  useEffect(() => { onDirty(changed); }, [changed, onDirty]);
-  const nextSpec = (): RouteSpec => ({
-    ...route.spec,
-    ...(isRedirect ? { redirect: redirectUrl } : target.kind === "service" ? { service: target.service, port: target.port, upstream: undefined } : { service: "", port: undefined, upstream: target.upstream.trim() }),
-    paths: forwards.length ? forwards : undefined,
-    gateway: gw === (route.gateway ?? "") ? route.spec.gateway : gw,
-    internal: internal || undefined,
-    core_mesh_only: coreMeshOnly || undefined,
-    cf_origin_only: cfOriginOnly || undefined,
-    link,
-    backup_gateway: backupNow || undefined,
-    rate_limit: rate ?? undefined,
-    block_scanners: block || undefined,
-    caddy: caddy.trim() ? caddy : undefined,
-  });
-  const pathText = (f: PathRoute) => f.service ? (f.port ? `${f.service}:${f.port}` : f.service) : f.upstream;
-  return <>
-    <SheetHeader className="border-b">
-      <SheetTitle className="font-mono">
-        {route.spec.hostname}
-      </SheetTitle>
-    </SheetHeader>
-    <div className="flex-1 overflow-auto p-4">
-      <SectionTitle>检查</SectionTitle>
-      <StatusBadge tone={tone}>
-        {text}
-      </StatusBadge>
-      {diagnosis ? <div className="mt-3">
-        <Rows>
-          {diagnosis.checks.map((c, i) => <Row key={`${c.layer}-${i}`}>
-            <Dot tone={c.status === "skip" ? "idle" : c.status} />
-            <span>
-              {LAYER[c.layer] ?? c.layer}
-            </span>
-            <span className="font-mono text-xs text-muted-foreground">
-              {c.subject}
-            </span>
-            <span className="min-w-0 flex-1">
-              {c.detail}
-            </span>
-          </Row>)}
-        </Rows>
-      </div> : <p className="mt-3 text-sm text-muted-foreground">还没检查过，控制面启动后几分钟内会有结果</p>}
-      {route.probe && <p className="mt-3 text-xs text-muted-foreground">
-        {ago(new Date(route.probe.at).toISOString())}探测：{route.probe.detail}{!route.probe.ok && route.probe.fails > 1 ? `，连续 ${route.probe.fails} 次` : ""}
-      </p>}
-      <SectionTitle>指向</SectionTitle>
+
+  const discardDraft = useCallback(() => {
+    setTarget(savedTarget);
+    setRedirectUrl(route.spec.redirect ?? "");
+    setForwards(route.spec.paths ?? []);
+    setGw(route.gateway ?? "");
+    setInternal(!!route.spec.internal);
+    setCoreMeshOnly(!!route.spec.core_mesh_only);
+    setCfOriginOnly(!!route.spec.cf_origin_only);
+    setLink(route.spec.link);
+    setBackup(route.spec.backup_gateway ?? "");
+    setRate(route.spec.rate_limit ?? null);
+    setBlock(!!route.spec.block_scanners);
+    setCaddy(route.spec.caddy ?? "");
+  }, [route, savedTarget]);
+
+  const nextSpec = useCallback(
+    (): RouteSpec => ({
+      ...route.spec,
+      ...(isRedirect
+        ? { redirect: redirectUrl }
+        : target.kind === "service"
+          ? { service: target.service, port: target.port, upstream: undefined }
+          : { service: "", port: undefined, upstream: target.upstream.trim() }),
+      paths: forwards.length ? forwards : undefined,
+      gateway: gw === (route.gateway ?? "") ? route.spec.gateway : gw,
+      internal: internal || undefined,
+      core_mesh_only: coreMeshOnly || undefined,
+      cf_origin_only: cfOriginOnly || undefined,
+      link,
+      backup_gateway: backupNow || undefined,
+      rate_limit: rate ?? undefined,
+      block_scanners: block || undefined,
+      caddy: caddy.trim() ? caddy : undefined,
+    }),
+    [
+      route,
+      isRedirect,
+      redirectUrl,
+      target,
+      forwards,
+      gw,
+      internal,
+      coreMeshOnly,
+      cfOriginOnly,
+      link,
+      backupNow,
+      rate,
+      block,
+      caddy,
+    ],
+  );
+
+  const previewChanges = useCallback(() => {
+    if (rate !== null && (!Number.isInteger(rate) || rate < 10 || rate > 100000)) {
+      toast.error("限速次数须为 10 到 100000 的整数");
+      return;
+    }
+    onClose();
+    actions.plan({
+      title: `修改 ${route.spec.hostname}`,
+      changes: [{ op: "upsert_route", spec: nextSpec() }],
+    });
+  }, [rate, onClose, actions, route.spec.hostname, nextSpec]);
+
+  useEffect(() => {
+    onDirty?.(changed);
+  }, [changed, onDirty]);
+
+  useEffect(() => {
+    if (!fullPage) return;
+    if (!changed) {
+      setActiveDraft(null);
+      return;
+    }
+    setActiveDraft({
+      scopeKey: `domain:${route.spec.hostname}`,
+      objectLabel: `域名 ${route.spec.hostname}`,
+      count: changedList.length,
+      sections: changedList,
+      onDiscard: discardDraft,
+      onPreview: previewChanges,
+      showGoEdit: tab !== "settings",
+      onGoEdit: () => setTab("settings"),
+      matchesNextPath: (nextPath) =>
+        nextPath.startsWith(`/domains/${encodeURIComponent(route.spec.hostname)}`),
+    });
+    return () => setActiveDraft(null);
+  }, [
+    fullPage,
+    changed,
+    changedList,
+    route.spec.hostname,
+    tab,
+    setTab,
+    setActiveDraft,
+    discardDraft,
+    previewChanges,
+  ]);
+
+  const diagnosis = diagnosisOf(status, route.spec.hostname);
+  const { tone, text } = routeTone(diagnosis);
+  const cert = diagnosis?.cert_expires;
+  const days = cert ? Math.floor((new Date(cert).getTime() - Date.now()) / 86400000) : 0;
+  const pathText = (f: PathRoute) =>
+    f.service ? (f.port ? `${f.service}:${f.port}` : f.service) : f.upstream;
+
+  const accessLogsText = useMemo(() => {
+    if (!accessLogs) return "# 加载访问日志中…";
+    if (accessLogs.missing) return "# 网关暂未收集到该域名的访问日志";
+    if (!accessLogs.entries.length) return "# 最近暂无匹配的访问记录";
+    return accessLogs.entries
+      .map((e) => `${e.ts}  ${e.status}  ${e.method} ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}  ${e.duration_ms}ms`)
+      .join("\n");
+  }, [accessLogs]);
+
+  const overviewBody = (
+    <div className="space-y-4">
+      <DomainHealthChain route={route} status={status} />
+
       <Panel className="p-4">
-        <Facts items={[
-          [isRedirect ? "跳转到" : "指向", isRedirect ? <span className="break-all font-mono text-xs">{redirectUrl}</span>
-            : target.kind === "service" ? <span>
-              <Link className="hover:underline" to={`/services/${encodeURIComponent(target.service)}`}>{target.service}</Link>
-              {target.port && <span className="font-mono text-xs text-muted-foreground">:{target.port}</span>}
-            </span> : <span className="break-all font-mono text-xs">{targetText(target)}</span>],
-          ["地址", !isRedirect && sameTarget(target, savedTarget) && <span className="break-all font-mono text-xs">
-            {route.upstream ?? "-"}
-          </span>],
-        ]} />
+        <Facts
+          items={[
+            [
+              isRedirect ? "跳转到" : "指向",
+              isRedirect ? (
+                <span className="break-all font-mono text-xs">{redirectUrl}</span>
+              ) : target.kind === "service" ? (
+                <span>
+                  <Link
+                    className="hover:underline"
+                    to={`/services/${encodeURIComponent(target.service)}`}
+                  >
+                    {target.service}
+                  </Link>
+                  {target.port && (
+                    <span className="font-mono text-xs text-muted-foreground">:{target.port}</span>
+                  )}
+                </span>
+              ) : (
+                <span className="break-all font-mono text-xs">{targetText(target)}</span>
+              ),
+            ],
+            [
+              "上游地址",
+              !isRedirect && sameTarget(target, savedTarget) && (
+                <span className="break-all font-mono text-xs">{route.upstream ?? "-"}</span>
+              ),
+            ],
+            [
+              "入口",
+              route.gateway ? (
+                <Link
+                  className="font-mono hover:underline"
+                  to={`/gateways/${encodeURIComponent(route.gateway)}`}
+                >
+                  {route.gateway}
+                </Link>
+              ) : (
+                "-"
+              ),
+            ],
+            ["走法", hopOf(route, status).text],
+            [
+              "访问保护",
+              route.spec.sso?.mode === "oidc"
+                ? "OIDC 登录"
+                : route.spec.sso?.public
+                  ? "公开 · 代登录"
+                  : route.spec.sso
+                    ? "门禁（Wharf 登录）"
+                    : route.spec.auth
+                      ? "账号密码"
+                      : "不保护",
+            ],
+            [
+              "证书",
+              cert ? (
+                <span className={days < 14 ? "text-warning" : ""}>
+                  {new Date(cert).toLocaleDateString("zh-CN")}（剩 {days} 天）
+                </span>
+              ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
+                "申请中或未检测到"
+              ) : (
+                "-"
+              ),
+            ],
+          ]}
+        />
         <div className="mt-4 flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => setDialog("target")}>{isRedirect ? "修改跳转" : "修改指向"}</Button>
-          {!isRedirect && <Button variant="outline" onClick={() => setAlias(true)}>加别名</Button>}
-          <Button variant="outline" onClick={() => setRedirect(true)}>跳转到这里</Button>
+          <Button variant="outline" size="sm" onClick={() => setDialog("target")}>
+            {isRedirect ? "修改跳转" : "修改指向"}
+          </Button>
+          {!isRedirect && (
+            <Button variant="outline" size="sm" onClick={() => setAliasOpen(true)}>
+              加别名
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => setRedirectOpen(true)}>
+            跳转到这里
+          </Button>
         </div>
       </Panel>
-      {!isRedirect && <>
-        <SectionTitle count={forwards.length || undefined} action={!tunnel && <Button variant="outline" size="xs" onClick={() => setDialog("path")}>加路径</Button>}>按路径转发</SectionTitle>
-        {tunnel ? <p className="text-sm text-muted-foreground">隧道入口不支持按路径转发</p>
-          : forwards.length ? <Rows>
-            {[...forwards].sort((a, b) => a.path.localeCompare(b.path)).map((f) => <Row key={f.path}>
-              <span className="shrink-0 font-mono text-xs">{f.path}</span>
-              <span className="text-muted-foreground">→</span>
-              <span className="min-w-0 flex-1 break-all font-mono text-xs">{pathText(f)}</span>
-              <Button variant="outline" size="xs" onClick={() => setForwards(forwards.filter((v) => v.path !== f.path))}>移除</Button>
-            </Row>)}
-          </Rows> : <p className="text-sm text-muted-foreground">所有路径都转给{target.kind === "service" ? "这个服务" : "这个地址"}</p>}
-      </>}
-      <SectionTitle>入口</SectionTitle>
-      <Panel className="grid gap-4 p-4">
-        <Field label="入口" htmlFor="route-gateway">
-          <Picker id="route-gateway" value={gw} onChange={setGw} options={status.gateways.map((g) => {
-            const off = g.spec.kind === "cloudflare_tunnel" && g.name !== route.gateway && blockers.length > 0;
-            return { value: g.name, label: g.name, disabled: off, hint: off ? `不支持：${blockers.join("、")}` : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}` };
-          })} />
-        </Field>
-        <Facts items={[["走法", hopOf(route, status).text]]} />
-        {!isRedirect && <label className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}>
-          <Checkbox checked={internal} disabled={tunnel} onCheckedChange={(v) => setInternal(v === true)} />只在内网访问
-          {tunnel && <span className="text-xs text-muted-foreground">隧道入口不支持</span>}
-        </label>}
-        {(route.core || coreMeshOnly) && <label className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}>
-          <Checkbox checked={coreMeshOnly} disabled={tunnel && !coreMeshOnly} onCheckedChange={(v) => setCoreMeshOnly(v === true)} />控制面页面只在组网内打开
-        </label>}
-        <label className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}>
-          <Checkbox checked={cfOriginOnly} disabled={tunnel && !cfOriginOnly} onCheckedChange={(v) => setCfOriginOnly(v === true)} />仅允许 Cloudflare 回源
-        </label>
-        {target.kind === "service" && !isRedirect && !tunnel && <label className="flex items-center gap-2 text-sm">
-          <Checkbox checked={link === "tunnel"} onCheckedChange={(v) => setLink(v === true ? "tunnel" : undefined)} />总是走反向隧道</label>}
-        {(choices.length > 0 || route.spec.backup_gateway) && <Field label="备用入口" htmlFor="backup-gateway" help="入口所在的机器离线 5 分钟后，DNS 自动切到备用入口，恢复 5 分钟后切回。">
-          <Picker id="backup-gateway" value={backupNow} onChange={setBackup} options={[{ value: "", label: "无" }, ...choices.map((g) => {
-            const off = g.spec.kind === "cloudflare_tunnel" && g.name !== route.spec.backup_gateway && blockers.length > 0;
-            return { value: g.name, label: `${g.name}（${g.spec.server}）`, disabled: off, hint: off ? `不支持：${blockers.join("、")}` : undefined };
-          })]} />
-        </Field>}
-      </Panel>
-      <SectionTitle>访问保护</SectionTitle>
+
+      {!cert && savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" && (
+        <CertProgress hostname={route.spec.hostname} />
+      )}
+
+      {route.probe && (
+        <Panel className="p-4 text-xs text-muted-foreground">
+          {ago(new Date(route.probe.at).toISOString())} 拨测：{route.probe.detail}
+          {!route.probe.ok && route.probe.fails > 1 ? `，连续 ${route.probe.fails} 次` : ""}
+        </Panel>
+      )}
+    </div>
+  );
+
+  const logsBody = (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          {route.gateway
+            ? `来自网关 ${route.gateway} 的访问日志（host=${route.spec.hostname}）`
+            : "当前路由未绑定网关"}
+        </span>
+        {route.gateway && (
+          <Button type="button" variant="outline" size="xs" onClick={refreshLogs}>
+            <RefreshCwIcon className="size-3" />
+            刷新
+          </Button>
+        )}
+      </div>
+      <ErrorNote error={accessLogsError} />
+      <LogTextBox
+        title="访问日志"
+        text={accessLogsText}
+        filename={`${route.spec.hostname}-access.log`}
+        heightClass={FILL_LOG}
+      />
+    </div>
+  );
+
+  const accessBody = (
+    <div className="space-y-4">
       <Panel className="flex flex-col gap-3 p-4 text-sm">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="flex-1">{route.spec.sso?.mode === "oidc" ? (route.spec.sso.public ? "公开 · OIDC 登录" : "门禁 · OIDC 登录") : route.spec.sso?.public ? "公开 · 代登录入口" : route.spec.sso ? "门禁 · 用 Wharf 登录" : route.spec.auth ? "账号密码" : "不保护"}</span>
-          {saved?.spec.kind === "cloudflare_tunnel" ? <span className="text-muted-foreground">隧道入口暂不支持访问保护</span> : <Button variant="outline" size="sm" onClick={() => setGateOpen(true)}>设置访问保护</Button>}
+          <ShieldCheckIcon className="size-4 text-muted-foreground shrink-0" />
+          <span className="flex-1">
+            {route.spec.sso?.mode === "oidc"
+              ? route.spec.sso.public
+                ? "公开 · OIDC 登录"
+                : "门禁 · OIDC 登录"
+              : route.spec.sso?.public
+                ? "公开 · 代登录入口"
+                : route.spec.sso
+                  ? "门禁 · 用 Wharf 登录"
+                  : route.spec.auth
+                    ? "账号密码"
+                    : "不保护"}
+          </span>
+          {savedGw?.spec.kind === "cloudflare_tunnel" ? (
+            <span className="text-muted-foreground">隧道入口暂不支持访问保护</span>
+          ) : (
+            <Button variant="outline" size="sm" onClick={() => setGateOpen(true)}>
+              设置访问保护
+            </Button>
+          )}
         </div>
-        {route.spec.sso && !route.spec.sso.public && <Link className="text-primary hover:underline" to="/settings?tab=security#gate-keys">访问凭证（{keyCount}）</Link>}
-        {login && <div className="grid gap-1 text-sm">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="flex-1">{login.script ? `代登录 · 脚本（${login.script.runtime}）` : `代登录 · ${login.steps.length} 步`}</span>
-            <Button size="sm" variant="outline" disabled={testing} onClick={testLogin}>测试</Button>
-            <a className="text-xs underline" href={`https://${route.spec.hostname}/_wharf/login`} target="_blank" rel="noreferrer">{sso?.public ? "进入后台" : "重新登录"}</a>
+
+        {route.spec.sso?.mode === "login" && (
+          <div className="grid gap-1.5 border-t pt-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="flex-1">
+                {route.spec.sso.login?.script
+                  ? `代登录 · 脚本（${route.spec.sso.login.script.runtime}）`
+                  : `代登录 · ${route.spec.sso.login?.steps.length ?? 0} 步`}
+              </span>
+              <Button size="sm" variant="outline" disabled={testing} onClick={testLogin}>
+                测试代登录
+              </Button>
+              <Button size="sm" variant="outline" disabled={refreshingSso} onClick={refreshSsoSession}>
+                {refreshingSso ? "刷新中…" : "刷新会话"}
+              </Button>
+              <a
+                className="text-xs underline"
+                href={`https://${route.spec.hostname}/_wharf/login`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {route.spec.sso.public ? "进入后台" : "重新登录"}
+              </a>
+            </div>
+            {route.spec.sso.login?.use_account && (
+              <>
+                <ErrorNote error={accountError} />
+                {account ? (
+                  <p className="break-all text-xs">
+                    使用账号{" "}
+                    <Link
+                      className="text-primary hover:underline font-mono"
+                      to={`/domains?tab=gate&sub=accounts&account=${encodeURIComponent(account.name)}`}
+                    >
+                      {account.name}
+                    </Link>
+                    （{account.username}
+                    {otherDomainCount > 0 ? ` · 还用于 ${otherDomainCount} 个域名` : ""}）
+                  </p>
+                ) : (
+                  accounts &&
+                  !accountError && (
+                    <p className="text-xs text-destructive">
+                      没有默认账号，代登录会失败{" "}
+                      <Link
+                        className="text-primary hover:underline"
+                        to={`/domains?tab=gate&sub=accounts&hostname=${encodeURIComponent(route.spec.hostname)}`}
+                      >
+                        去关联
+                      </Link>
+                    </p>
+                  )
+                )}
+              </>
+            )}
+            {route.sso_login && (
+              <span className="break-all text-xs text-muted-foreground">
+                {route.sso_login.ok
+                  ? `上次登录 ${ago(new Date(route.sso_login.at).toISOString())}，成功`
+                  : `上次登录失败：${route.sso_login.error ?? "登录失败"}`}
+              </span>
+            )}
           </div>
-          {login.use_account && <>
-            <ErrorNote error={accountError} />
-            {account ? <p className="break-all">使用账号 <Link className="text-primary hover:underline" to={`/settings?tab=app-accounts&account=${encodeURIComponent(account.name)}`}>{account.name}</Link>（{account.username}）</p>
-              : accounts && !accountError && <p className="text-destructive">没有默认账号，代登录会失败 <Link className="text-primary hover:underline" to={`/settings?tab=app-accounts&hostname=${encodeURIComponent(route.spec.hostname)}`}>去关联</Link></p>}
-          </>}
-          {takeover && <p className="break-all">接管登录页 {takeover.paths.join("、")}{!!takeover.skip_query?.length && `（带 ${takeover.skip_query.join("、")} 参数时不接管）`}</p>}
-          {route.sso_login && <span className="break-all text-xs text-muted-foreground">{route.sso_login.ok ? `上次登录 ${ago(new Date(route.sso_login.at).toISOString())}，成功` : `上次登录失败：${route.sso_login.error ?? "登录失败"}`}</span>}
-        </div>}
-        {route.spec.sso?.mode === "oidc" && <OidcClient hostname={route.spec.hostname} />}
-        {route.spec.sso?.mode === "header" && <span className="break-all text-xs text-muted-foreground">传用户名（{route.spec.sso.header ?? "Remote-User"}）</span>}
-        {route.spec.sso?.trust_internal && <span className="text-xs text-muted-foreground">组网内免登录</span>}
-        {route.spec.sso && keyCount > 0 && <span className="text-xs text-muted-foreground">{keyCount} 个访问凭证</span>}
-        {!!route.spec.sso?.skip_paths?.length && <span className="break-all font-mono text-xs text-muted-foreground">{route.spec.sso.skip_paths.join("、")}</span>}
+        )}
+
+        {route.spec.sso?.mode === "oidc" && (
+          <div className="border-t pt-3">
+            <OidcClient hostname={route.spec.hostname} />
+          </div>
+        )}
+
+        {route.spec.sso?.mode === "header" && (
+          <span className="break-all text-xs text-muted-foreground">
+            向应用传递用户名请求头（{route.spec.sso.header ?? "Remote-User"}）
+          </span>
+        )}
+        {route.spec.sso?.trust_internal && (
+          <span className="text-xs text-muted-foreground">组网内访问免登录</span>
+        )}
+        {!!route.spec.sso?.skip_paths?.length && (
+          <span className="break-all font-mono text-xs text-muted-foreground">
+            豁免路径：{route.spec.sso.skip_paths.join("、")}
+          </span>
+        )}
       </Panel>
-      <SectionTitle>防护</SectionTitle>
-      <Panel className="grid gap-3 p-4 text-sm">
-        {!isRedirect && (tunnel ? <span className="text-muted-foreground">隧道入口不支持限速和拦截扫描</span> : <>
-          <label className="flex flex-wrap items-center gap-2">
-            <Checkbox checked={rate !== null} onCheckedChange={(v) => setRate(v === true ? 600 : null)} />限速
-            {rate !== null && <><Input aria-label="限速次数" className="w-24" type="number" min={10} max={100000} value={rate} onChange={(e) => setRate(Number(e.target.value))} /><span>次/分钟/IP</span></>}
-          </label>
-          <label className="flex items-center gap-2">
-            <Checkbox checked={block} onCheckedChange={(v) => setBlock(v === true)} />拦截常见扫描
-          </label>
-        </>)}
-      </Panel>
-      {!isRedirect && <>
-        <SectionTitle action={!tunnel && <Button variant="outline" size="xs" onClick={() => setDialog("caddy")}>{caddy.trim() ? "编辑" : "添加"}</Button>}>Caddy 配置</SectionTitle>
-        {tunnel ? <p className="text-sm text-muted-foreground">隧道入口不支持 Caddy 配置</p>
-          : caddy.trim() ? <CodeBlock>{caddy}</CodeBlock> : <p className="text-sm text-muted-foreground">没有自定义配置</p>}
-      </>}
-      {cert && <>
-        <SectionTitle>证书</SectionTitle>
-        <Panel className="p-4">
-          <Facts items={[["到期", <span className={days < 14 ? "text-warning" : ""}>
-            {new Date(cert).toLocaleDateString("zh-CN")}（剩 {days} 天）</span>]]} />
+
+      {route.spec.sso && !route.spec.sso.public && (
+        <Panel className="space-y-2 p-4 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-sm">门禁密钥与临时通行链接</span>
+            <Link className="text-primary hover:underline" to="/domains?tab=gate&sub=keys">
+              前往门禁管理 →
+            </Link>
+          </div>
+          <div className="text-muted-foreground">
+            绑定此域名的门禁密钥：{matchingKeys.length ? matchingKeys.map((k) => k.name).join("、") : "无"}
+            {" · "}
+            有效通行链接：{matchingPasses.length} 条
+          </div>
         </Panel>
-      </>}
-      {!cert && saved?.spec.kind === "caddy" && (saved.spec.tls ?? "auto") === "auto" && <CertProgress hostname={route.spec.hostname} />}
+      )}
     </div>
-    <SheetFooter className="flex-row justify-between border-t">
-      <Button variant="outline" className="text-destructive" onClick={() => actions.removeRoute(route.spec.hostname)}>移除域名</Button>
-      <div className="grid min-w-0 gap-2">{changed && <span className="text-xs text-muted-foreground">改了：{changedList.join("、")}</span>}
-      <Button disabled={!changed || (rate !== null && (!Number.isInteger(rate) || rate < 10 || rate > 100000))} onClick={() => { onClose(); actions.plan({ title: `修改 ${route.spec.hostname}`, changes: [{ op: "upsert_route", spec: nextSpec() }] }); }}>预览改动</Button></div>
-    </SheetFooter>
-    {gateOpen && <AccessProtection route={route} onClose={() => setGateOpen(false)} />}
-    {dialog === "target" && (isRedirect
-      ? <EditRedirectDialog hostname={route.spec.hostname} url={redirectUrl} onSave={setRedirectUrl} onClose={() => setDialog(null)} />
-      : <EditTargetDialog hostname={route.spec.hostname} target={target} onSave={setTarget} onClose={() => setDialog(null)} />)}
-    {dialog === "path" && <AddPathDialog taken={forwards.map((f) => f.path)} onAdd={(path, t) => setForwards([...forwards, t.kind === "service" ? { path, service: t.service, port: t.port } : { path, upstream: t.upstream.trim() }])} onClose={() => setDialog(null)} />}
-    {dialog === "caddy" && <CaddyDialog hostname={route.spec.hostname} value={caddy} onSave={setCaddy} onClose={() => setDialog(null)} />}
-    <Dialog open={testOpen} onOpenChange={setTestOpen}>
-      <DialogContent aria-describedby={undefined} className="max-h-[85vh] overflow-auto">
-        <DialogHeader><DialogTitle>代登录测试</DialogTitle></DialogHeader>
-        {testing && <p className="flex items-center gap-2 text-sm" role="status"><Loader2Icon className="size-4 animate-spin" />正在登录…（脚本方式通常 1–3 秒）</p>}
-        <ErrorNote error={testError} />
-        {testResult && <>
-          <p>{testResult.ok ? "成功" : "失败"}</p>
-          <Rows>{[...testResult.steps, ...(testResult.check ? [testResult.check] : [])].map((step, i) => {
-            const script = step.method === "SCRIPT";
-            const extracted = Object.entries(step.extracted).map(([name, n]) => `${name}（${n} 个字符）`).join("、");
-            return <Row key={i} className="flex-wrap break-all">
-              <span>{script ? "脚本" : `${step.method} ${step.path}`}</span>
-              <span>{script ? (step.error ? "失败" : "成功") : step.status ?? "未响应"}</span>
-              <span>{step.ms}ms</span>
-              {extracted && <span>取到：{extracted}</span>}
-              {step.error && <span className="text-destructive">{step.error}</span>}
-            </Row>;
-          })}</Rows>
-          {testResult.would_write.length > 0 && <div className="grid gap-1">
-            <p className="text-sm">会写入浏览器：</p>
-            <ul className="grid gap-1 text-xs text-muted-foreground">
-              {testResult.would_write.map((text, i) => <li className="break-all" key={i}>{text}</li>)}
-            </ul>
-          </div>}
-          {testResult.script_log && <details className="text-sm">
-            <summary className="cursor-pointer">脚本输出</summary>
-            <pre className="max-h-60 overflow-auto text-xs">{testResult.script_log}</pre>
-          </details>}
-        </>}
-        <DialogFooter><Button variant="outline" onClick={() => setTestOpen(false)}>关闭</Button></DialogFooter>
-      </DialogContent>
-    </Dialog>
-    <AddAlias route={route} open={alias} onClose={() => setAlias(false)} />
-    <AddRedirect open={redirect} onClose={() => setRedirect(false)} target={route.url} gateway={route.gateway} />
-  </>;
+  );
+
+  const settingsBody = (
+    <AnchorSettingsLayout
+      sections={[
+        ...(isRedirect ? [] : [{ id: "paths", label: "按路径转发" }]),
+        { id: "gateway", label: "入口与网络" },
+        { id: "protect", label: "防护与限速" },
+        ...(isRedirect ? [] : [{ id: "caddy", label: "Caddy 配置" }]),
+        { id: "danger", label: "删除" },
+      ]}
+    >
+      {!isRedirect && (
+        <section id="paths" className={FORM_SECTION}>
+          <SectionTitle
+            count={forwards.length || undefined}
+            action={
+              !tunnel && (
+                <Button variant="outline" size="xs" onClick={() => setDialog("path")}>
+                  加路径
+                </Button>
+              )
+            }
+          >
+            按路径转发
+          </SectionTitle>
+          {tunnel ? (
+            <p className="text-sm text-muted-foreground">隧道入口不支持按路径转发</p>
+          ) : forwards.length ? (
+            <Rows>
+              {[...forwards]
+                .sort((a, b) => a.path.localeCompare(b.path))
+                .map((f) => (
+                  <Row key={f.path}>
+                    <span className="shrink-0 font-mono text-xs">{f.path}</span>
+                    <span className="text-muted-foreground">→</span>
+                    <span className="min-w-0 flex-1 break-all font-mono text-xs">{pathText(f)}</span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setForwards(forwards.filter((v) => v.path !== f.path))}
+                    >
+                      移除
+                    </Button>
+                  </Row>
+                ))}
+            </Rows>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              所有路径都转给{target.kind === "service" ? "这个服务" : "这个地址"}
+            </p>
+          )}
+        </section>
+      )}
+
+      <section id="gateway" className={FORM_SECTION}>
+        <SectionTitle>入口与网络</SectionTitle>
+        <Panel className="grid gap-4 p-4">
+          <Field label="入口" htmlFor="route-gateway">
+            <Picker
+              id="route-gateway"
+              value={gw}
+              onChange={setGw}
+              options={status.gateways.map((g) => {
+                const off =
+                  g.spec.kind === "cloudflare_tunnel" &&
+                  g.name !== route.gateway &&
+                  blockers.length > 0;
+                return {
+                  value: g.name,
+                  label: g.name,
+                  disabled: off,
+                  hint: off
+                    ? `不支持：${blockers.join("、")}`
+                    : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}`,
+                };
+              })}
+            />
+          </Field>
+          {!isRedirect && (
+            <label
+              className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
+            >
+              <Checkbox
+                checked={internal}
+                disabled={tunnel}
+                onCheckedChange={(v) => setInternal(v === true)}
+              />
+              只在内网访问
+            </label>
+          )}
+          {(route.core || coreMeshOnly) && (
+            <label
+              className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
+            >
+              <Checkbox
+                checked={coreMeshOnly}
+                disabled={tunnel && !coreMeshOnly}
+                onCheckedChange={(v) => setCoreMeshOnly(v === true)}
+              />
+              控制面页面只在组网内打开
+            </label>
+          )}
+          <label
+            className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
+          >
+            <Checkbox
+              checked={cfOriginOnly}
+              disabled={tunnel && !cfOriginOnly}
+              onCheckedChange={(v) => setCfOriginOnly(v === true)}
+            />
+            仅允许 Cloudflare 回源
+          </label>
+          {target.kind === "service" && !isRedirect && !tunnel && (
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={link === "tunnel"}
+                onCheckedChange={(v) => setLink(v === true ? "tunnel" : undefined)}
+              />
+              总是走反向隧道
+            </label>
+          )}
+          {(choices.length > 0 || route.spec.backup_gateway) && (
+            <Field
+              label="备用入口"
+              htmlFor="backup-gateway"
+              help="主入口离线 5 分钟后自动切换到备用入口。"
+            >
+              <Picker
+                id="backup-gateway"
+                value={backupNow}
+                onChange={setBackup}
+                options={[
+                  { value: "", label: "无" },
+                  ...choices.map((g) => {
+                    const off =
+                      g.spec.kind === "cloudflare_tunnel" &&
+                      g.name !== route.spec.backup_gateway &&
+                      blockers.length > 0;
+                    return {
+                      value: g.name,
+                      label: `${g.name}（${g.spec.server}）`,
+                      disabled: off,
+                      hint: off ? `不支持：${blockers.join("、")}` : undefined,
+                    };
+                  }),
+                ]}
+              />
+            </Field>
+          )}
+        </Panel>
+      </section>
+
+      <section id="protect" className={FORM_SECTION}>
+        <SectionTitle>防护与限速</SectionTitle>
+        <Panel className="grid gap-3 p-4 text-sm">
+          {!isRedirect &&
+            (tunnel ? (
+              <span className="text-muted-foreground">隧道入口不支持限速和拦截扫描</span>
+            ) : (
+              <>
+                <label className="flex flex-wrap items-center gap-2">
+                  <Checkbox
+                    checked={rate !== null}
+                    onCheckedChange={(v) => setRate(v === true ? 600 : null)}
+                  />
+                  限速
+                  {rate !== null && (
+                    <>
+                      <Input
+                        aria-label="限速次数"
+                        className="w-24"
+                        type="number"
+                        min={10}
+                        max={100000}
+                        value={rate}
+                        onChange={(e) => setRate(Number(e.target.value))}
+                      />
+                      <span>次/分钟/IP</span>
+                    </>
+                  )}
+                </label>
+                <label className="flex items-center gap-2">
+                  <Checkbox
+                    checked={block}
+                    onCheckedChange={(v) => setBlock(v === true)}
+                  />
+                  拦截常见扫描
+                </label>
+              </>
+            ))}
+        </Panel>
+      </section>
+
+      {!isRedirect && (
+        <section id="caddy" className={FORM_SECTION}>
+          <SectionTitle
+            action={
+              !tunnel && (
+                <Button variant="outline" size="xs" onClick={() => setDialog("caddy")}>
+                  {caddy.trim() ? "编辑" : "添加"}
+                </Button>
+              )
+            }
+          >
+            Caddy 配置
+          </SectionTitle>
+          {tunnel ? (
+            <p className="text-sm text-muted-foreground">隧道入口不支持 Caddy 配置</p>
+          ) : caddy.trim() ? (
+            <CodeBlock>{caddy}</CodeBlock>
+          ) : (
+            <p className="text-sm text-muted-foreground">没有自定义配置</p>
+          )}
+        </section>
+      )}
+
+      <section id="danger" className={FORM_SECTION}>
+        <SectionTitle>删除</SectionTitle>
+        <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4">
+          <span className="text-sm">移除此域名路由</span>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => actions.removeRoute(route.spec.hostname)}
+          >
+            移除域名
+          </Button>
+        </Panel>
+      </section>
+    </AnchorSettingsLayout>
+  );
+
+  return (
+    <div className={fullPage ? "space-y-5" : "flex flex-1 flex-col overflow-hidden"}>
+      {fullPage ? (
+        <StickyHead>
+          <BackLink label="域名列表" onClick={() => guardedNavigate("/domains")} />
+          <PageHeader
+            title={
+              <span className="inline-flex items-center gap-2 font-mono break-all">
+                <span>{route.spec.hostname}</span>
+                <StatusBadge tone={tone}>{text}</StatusBadge>
+              </span>
+            }
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                {route.url && (
+                  <Button asChild variant="outline" size="sm">
+                    <a href={route.url} target="_blank" rel="noreferrer">
+                      <ExternalLinkIcon className="size-3.5" />
+                      访问站点
+                    </a>
+                  </Button>
+                )}
+                <OpBar ops={routeOps} target={route} label={`${route.spec.hostname} 的操作`} />
+              </div>
+            }
+          />
+          <Tabs value={tab} onValueChange={(v) => setTab(v as DomTab)}>
+            <TabsList>
+              <TabsTrigger value="overview">概览</TabsTrigger>
+              <TabsTrigger value="logs">访问日志</TabsTrigger>
+              <TabsTrigger value="access">访问保护</TabsTrigger>
+              <TabsTrigger value="settings">设置</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        </StickyHead>
+      ) : (
+        <div className="border-b px-4 py-3 font-mono font-semibold">{route.spec.hostname}</div>
+      )}
+
+      <div className={fullPage ? "" : "flex-1 overflow-auto p-4"}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as DomTab)}>
+          <TabsContent value="overview" className="mt-0">
+            {overviewBody}
+          </TabsContent>
+          <TabsContent value="logs" className="mt-0">
+            {logsBody}
+          </TabsContent>
+          <TabsContent value="access" className="mt-0">
+            {accessBody}
+          </TabsContent>
+          <TabsContent value="settings" className="mt-0">
+            {settingsBody}
+          </TabsContent>
+        </Tabs>
+      </div>
+
+      {gateOpen && <AccessProtection route={route} onClose={() => setGateOpen(false)} />}
+      {dialog === "target" &&
+        (isRedirect ? (
+          <EditRedirectDialog
+            hostname={route.spec.hostname}
+            url={redirectUrl}
+            onSave={setRedirectUrl}
+            onClose={() => setDialog(null)}
+          />
+        ) : (
+          <EditTargetDialog
+            hostname={route.spec.hostname}
+            target={target}
+            onSave={setTarget}
+            onClose={() => setDialog(null)}
+          />
+        ))}
+      {dialog === "path" && (
+        <AddPathDialog
+          taken={forwards.map((f) => f.path)}
+          onAdd={(path, t) =>
+            setForwards([
+              ...forwards,
+              t.kind === "service"
+                ? { path, service: t.service, port: t.port }
+                : { path, upstream: t.upstream.trim() },
+            ])
+          }
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === "caddy" && (
+        <CaddyDialog
+          hostname={route.spec.hostname}
+          value={caddy}
+          onSave={setCaddy}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      <Dialog open={testOpen} onOpenChange={setTestOpen}>
+        <DialogContent aria-describedby={undefined} className="max-h-[85vh] overflow-auto">
+          <DialogHeader>
+            <DialogTitle>代登录测试</DialogTitle>
+          </DialogHeader>
+          {testing && (
+            <p className="flex items-center gap-2 text-sm" role="status">
+              <Loader2Icon className="size-4 animate-spin" />
+              正在登录…
+            </p>
+          )}
+          <ErrorNote error={testError} />
+          {testResult && (
+            <div className="space-y-3 text-xs">
+              <div className="font-medium">{testResult.ok ? "测试通过" : "测试失败"}</div>
+              <Rows>
+                {[...testResult.steps, ...(testResult.check ? [testResult.check] : [])].map(
+                  (step, i) => (
+                    <Row key={i} className="flex-wrap break-all">
+                      <span>{step.method === "SCRIPT" ? "脚本" : `${step.method} ${step.path}`}</span>
+                      <span>{step.method === "SCRIPT" ? (step.error ? "失败" : "成功") : step.status ?? "未响应"}</span>
+                      <span>{step.ms}ms</span>
+                      {step.error && <span className="text-destructive">{step.error}</span>}
+                    </Row>
+                  ),
+                )}
+              </Rows>
+              {testResult.script_log && (
+                <CodeBlock className="max-h-60">{testResult.script_log}</CodeBlock>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setTestOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <AddAlias route={route} open={aliasOpen} onClose={() => setAliasOpen(false)} />
+      <AddRedirect
+        open={redirectOpen}
+        onClose={() => setRedirectOpen(false)}
+        target={route.url}
+        gateway={route.gateway}
+      />
+    </div>
+  );
 }
 
-export function DomainSheet({ route, status, onClose }: { route?: RouteView; status: Status; onClose: () => void }) {
+export function DomainDetailPage() {
+  const { host = "" } = useParams();
+  const { status } = useStatus();
+  const { guardedNavigate } = useShell();
+  const domHost = decodeURIComponent(host);
+
+  if (!status) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-24 rounded-xl" />
+        <Skeleton className="h-64 rounded-xl" />
+      </div>
+    );
+  }
+
+  const route = status.routes.find((r) => r.spec.hostname === domHost);
+  if (!route) {
+    return (
+      <EmptyState
+        title={`没有域名 ${domHost}`}
+        description="路由可能已删除或尚未添加。"
+        action={<BackLink label="返回域名列表" onClick={() => guardedNavigate("/domains")} />}
+      />
+    );
+  }
+
+  return (
+    <DomainDetailContent
+      key={route.id}
+      route={route}
+      status={status}
+      fullPage
+      onClose={() => {}}
+    />
+  );
+}
+
+export function DomainSheet({
+  route,
+  status,
+  onClose,
+}: {
+  route?: RouteView;
+  status: Status;
+  onClose: () => void;
+}) {
   const [dirty, setDirty] = useState(false);
   const [discard, setDiscard] = useState(false);
-  const close = () => { if (dirty) setDiscard(true); else onClose(); };
-  return <>
-    <Sheet open={!!route} onOpenChange={(open) => !open && close()}>
-      <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
-        {route && <DomainDetail key={route.id} route={route} status={status} onClose={() => { setDirty(false); onClose(); }} onDirty={setDirty} />}
-      </SheetContent>
-    </Sheet>
-    <ConfirmDialog open={discard} title="放弃改动？" confirmText="放弃" onCancel={() => setDiscard(false)} onConfirm={() => { setDiscard(false); setDirty(false); onClose(); }}>未预览的改动不会保存。</ConfirmDialog>
-  </>;
+  const close = () => {
+    if (dirty) setDiscard(true);
+    else onClose();
+  };
+  return (
+    <>
+      <Sheet open={Boolean(route)} onOpenChange={(open) => !open && close()}>
+        <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
+          {route && (
+            <DomainDetailContent
+              key={route.id}
+              route={route}
+              status={status}
+              onClose={() => {
+                setDirty(false);
+                onClose();
+              }}
+              onDirty={setDirty}
+            />
+          )}
+        </SheetContent>
+      </Sheet>
+      <ConfirmDialog
+        open={discard}
+        title="放弃改动？"
+        confirmText="放弃"
+        onCancel={() => setDiscard(false)}
+        onConfirm={() => {
+          setDiscard(false);
+          setDirty(false);
+          onClose();
+        }}
+      >
+        未预览的改动不会保存。
+      </ConfirmDialog>
+    </>
+  );
 }
