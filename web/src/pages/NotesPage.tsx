@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
-import { ErrorNote, SectionTitle, ago } from "@/components/common";
+import { ErrorNote, ago } from "@/components/common";
 import { EmptyState } from "@/components/EmptyState";
 import { Field, Segmented } from "@/components/fields";
 import { ConfirmDialog, Panel } from "@/components/kit";
@@ -61,9 +61,10 @@ export function NotesPage() {
   );
 
   const [kindFilter, setKindFilter] = useState<"all" | KbKind>("all");
-  const [statusFilter, setStatusFilter] = useState<FilterStatus>("active");
+  const [statusFilter, setStatusFilter] = useState<FilterStatus>(sp.has("id") ? "all" : "active");
   const [query, setQuery] = useState("");
   const highlightId = sp.get("id");
+  const openHandoffs = handoffs?.filter((h) => h.status === "open").length ?? 0;
 
   const [modal, setModal] = useState<{
     kind: KbKind;
@@ -130,8 +131,10 @@ export function NotesPage() {
 
   useEffect(() => {
     if (!highlightId) return;
-    document.getElementById(`kb-${highlightId}`)?.scrollIntoView({ block: "center" });
-  }, [highlightId, handoffs, decisions, incidents, hints]);
+    setKindFilter("all");
+    setStatusFilter("all");
+    setQuery("");
+  }, [highlightId]);
 
   const targetChoices = useMemo(() => {
     const out: { value: string; label: string }[] = [{ value: "", label: "集群全局" }];
@@ -151,7 +154,7 @@ export function NotesPage() {
       target?: string | null;
       archived: boolean;
       updated_at: string;
-      actor?: string | null;
+      details: [string, string | null | undefined][];
       raw: HandoffView | DecisionView | IncidentView | ErrorHintView;
     }[] = [];
 
@@ -163,7 +166,7 @@ export function NotesPage() {
         target: h.target,
         archived: h.status === "done",
         updated_at: h.updated_at,
-        actor: h.actor,
+        details: [["待继续", h.remaining], ["已完成", h.done], ["注意", h.caveats]],
         raw: h,
       });
     }
@@ -175,7 +178,7 @@ export function NotesPage() {
         target: d.target,
         archived: d.status === "archived",
         updated_at: d.updated_at,
-        actor: d.actor,
+        details: [["原因", d.reason], ["备选", d.alternatives]],
         raw: d,
       });
     }
@@ -187,7 +190,7 @@ export function NotesPage() {
         target: inc.target,
         archived: inc.status === "archived",
         updated_at: inc.updated_at,
-        actor: inc.actor,
+        details: [["现象", inc.symptom], ["根因", inc.root_cause], ["处置", inc.fix]],
         raw: inc,
       });
     }
@@ -199,7 +202,7 @@ export function NotesPage() {
         target: ht.target,
         archived: false,
         updated_at: ht.updated_at,
-        actor: ht.actor,
+        details: [["排障", ht.hint], ["建议", ht.suggest]],
         raw: ht,
       });
     }
@@ -210,10 +213,15 @@ export function NotesPage() {
         if (statusFilter === "active" && item.archived) return false;
         if (statusFilter === "archived" && !item.archived) return false;
         if (!q) return true;
-        return JSON.stringify(item).toLowerCase().includes(q);
+        return [item.title, item.target, item.raw.actor, ...item.details.map(([, value]) => value)]
+          .some((v) => v?.toLowerCase().includes(q));
       })
-      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-  }, [handoffs, decisions, incidents, hints, kindFilter, statusFilter, query]);
+      .sort((a, b) =>
+        Number(b.id === highlightId) - Number(a.id === highlightId)
+        || Number(b.kind === "handoff" && !b.archived) - Number(a.kind === "handoff" && !a.archived)
+        || Date.parse(b.updated_at) - Date.parse(a.updated_at)
+      );
+  }, [handoffs, decisions, incidents, hints, kindFilter, statusFilter, query, highlightId]);
 
   const submitModal = async () => {
     if (!modal) return;
@@ -401,41 +409,47 @@ export function NotesPage() {
     <div className="space-y-5">
       <PageHeader
         title="备忘与知识库"
-        meta={
-          brief
-            ? `${brief.counts.servers_online}/${brief.counts.servers_total} 机在线 · ${brief.counts.services_running}/${brief.counts.services_total} 服务运行 · 未完交接 ${(handoffs ?? []).filter((h) => h.status === "open").length} 条`
-            : undefined
-        }
         actions={
-          <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "handoff" : kindFilter)}>
-            <PlusIcon className="size-4" />
-            新建记录
-          </Button>
+          <>
+            {openHandoffs > 0 && (
+              <Button variant="outline" size="sm" onClick={() => {
+                setKindFilter("handoff");
+                setStatusFilter("active");
+                setQuery("");
+              }}>未完成交接 {openHandoffs}</Button>
+            )}
+            <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "handoff" : kindFilter)}>
+              <PlusIcon className="size-4" />
+              新建记录
+            </Button>
+          </>
         }
       />
 
-      <Panel className="space-y-2 p-4">
-        <div className="flex items-center justify-between gap-2">
-          <SectionTitle>集群全局备忘（支持浏览器加密私密段落）</SectionTitle>
+      <details className="rounded-xl border bg-card px-4 py-3 text-body shadow-xs">
+        <summary className="cursor-pointer font-medium">
+          全局备忘
           {globalNote?.updated_at && (
-            <span className="text-xs text-muted-foreground">更新于 {ago(globalNote.updated_at)}</span>
+            <span className="ml-3 text-xs font-normal text-muted-foreground">更新于 {ago(globalNote.updated_at)}</span>
           )}
-        </div>
+        </summary>
         <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
-      </Panel>
+      </details>
 
       <div className="flex flex-wrap items-center gap-2">
-        <Segmented
-          value={kindFilter}
-          onChange={setKindFilter}
-          options={[
-            ["all", "全部"],
-            ["handoff", "交接"],
-            ["decision", "决策"],
-            ["incident", "事故"],
-            ["hint", "排障提示"],
-          ]}
-        />
+        <div className="max-w-full overflow-x-auto">
+          <Segmented
+            value={kindFilter}
+            onChange={setKindFilter}
+            options={[
+              ["all", "全部"],
+              ["handoff", "交接"],
+              ["decision", "决策"],
+              ["incident", "事故"],
+              ["hint", "排障提示"],
+            ]}
+          />
+        </div>
         <Segmented
           value={statusFilter}
           onChange={setStatusFilter}
@@ -450,6 +464,7 @@ export function NotesPage() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            aria-label="搜索标题、目标或正文"
             placeholder="搜索标题、目标或正文…"
             className="h-8 pl-8 text-body"
           />
@@ -472,27 +487,28 @@ export function NotesPage() {
           {rows.map((item) => {
             const highlighted = highlightId === item.id;
             return (
-              <div key={`${item.kind}-${item.id}`} id={`kb-${item.id}`}>
-                <Panel
-                  className={`space-y-2 p-4 text-sm ${highlighted ? "ring-2 ring-primary" : ""}`}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <div key={`${item.kind}-${item.id}`} id={`kb-${item.id}`} className="min-w-0">
+                <Panel className={`flex flex-wrap items-start gap-2 px-4 py-3 text-sm ${highlighted ? "ring-2 ring-primary" : ""}`}>
+                  <details className="group min-w-0 flex-1 max-sm:basis-full" open={highlighted || undefined}>
+                    <summary className="cursor-pointer">
                       <StatusBadge
-                        tone={item.archived ? "idle" : "ok"}
-                        text={KIND_LABELS[item.kind]}
+                        tone={item.kind === "handoff" && !item.archived ? "warn" : "idle"}
+                        text={item.archived ? `已归档 · ${KIND_LABELS[item.kind]}` : KIND_LABELS[item.kind]}
                       />
-                      <span className="font-medium break-words">{item.title}</span>
-                    {item.target && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                        {item.target}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <span className="text-xs text-muted-foreground mr-2">
-                      {ago(item.updated_at)}
-                    </span>
+                      {item.target && <span className="ml-2 font-mono text-xs text-muted-foreground wrap-anywhere">{item.target}</span>}
+                      <span className="mt-1 line-clamp-2 font-medium wrap-anywhere group-open:line-clamp-none">{item.title}</span>
+                    </summary>
+                    <dl className="mt-3 grid gap-2 text-body">
+                      {item.details.map(([name, value]) => value && (
+                        <div key={name} className="grid grid-cols-[4em_1fr] gap-2">
+                          <dt className="text-muted-foreground">{name}</dt>
+                          <dd className={`whitespace-pre-wrap wrap-anywhere ${name === "注意" ? "text-warning" : ""}`}>{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </details>
+                  <div className="ml-auto flex items-center gap-1">
+                    <span className="mr-2 text-xs text-muted-foreground">{ago(item.updated_at)}</span>
                     <Button type="button" variant="ghost" size="xs" onClick={() => editItem(item)}>
                       编辑
                     </Button>
@@ -501,6 +517,7 @@ export function NotesPage() {
                         type="button"
                         variant="ghost"
                         size="icon-xs"
+                        aria-label={item.archived ? "重新打开" : "归档"}
                         title={item.archived ? "重新打开" : "归档"}
                         onClick={() => toggleArchive(item)}
                       >
@@ -523,46 +540,6 @@ export function NotesPage() {
                       <Trash2Icon className="size-3.5 text-muted-foreground" />
                     </Button>
                   </div>
-                </div>
-
-                {item.kind === "handoff" && (() => {
-                  const h = item.raw as HandoffView;
-                  return (
-                    <div className="grid gap-1 text-xs text-muted-foreground">
-                      {h.done && <div>已完成：{h.done}</div>}
-                      {h.remaining && <div>待继续：{h.remaining}</div>}
-                      {h.caveats && <div className="text-warning">注意：{h.caveats}</div>}
-                    </div>
-                  );
-                })()}
-                {item.kind === "decision" && (() => {
-                  const d = item.raw as DecisionView;
-                  return (
-                    <div className="grid gap-1 text-xs text-muted-foreground">
-                      <div>原因：{d.reason}</div>
-                      {d.alternatives && <div>备选：{d.alternatives}</div>}
-                    </div>
-                  );
-                })()}
-                {item.kind === "incident" && (() => {
-                  const inc = item.raw as IncidentView;
-                  return (
-                    <div className="grid gap-1 text-xs text-muted-foreground">
-                      {inc.symptom && <div>现象：{inc.symptom}</div>}
-                      {inc.root_cause && <div>根因：{inc.root_cause}</div>}
-                      {inc.fix && <div>处置：{inc.fix}</div>}
-                    </div>
-                  );
-                })()}
-                {item.kind === "hint" && (() => {
-                  const ht = item.raw as ErrorHintView;
-                  return (
-                    <div className="grid gap-1 text-xs text-muted-foreground">
-                      <div>提示：{ht.hint}</div>
-                      {ht.suggest && <div className="font-mono">建议：{ht.suggest}</div>}
-                    </div>
-                  );
-                })()}
                 </Panel>
               </div>
             );

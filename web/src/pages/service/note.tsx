@@ -14,7 +14,7 @@ const box = "w-full rounded-md border bg-card px-3 py-1.5 text-sm outline-none f
  * 公开部分直接显示；私密部分在浏览器里用口令加密，服务器只存密文。
  * 直接保存，不走计划、不影响部署。
  */
-export function ResourceNote({ path, value }: { path: string; value?: string }) {
+export function ResourceNote({ path, value, compact }: { path: string; value?: string; compact?: boolean }) {
   // 保存后先显示本地值，等轮询拿到新数据。
   const [saved, setSaved] = useState<string | undefined>(undefined);
   const note = saved ?? value ?? "";
@@ -25,9 +25,9 @@ export function ResourceNote({ path, value }: { path: string; value?: string }) 
 
   if (!note) {
     return (
-      <button type="button" onClick={() => setEditing(true)} className="mt-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground/70 hover:text-foreground dark:text-muted-foreground dark:hover:text-foreground">
-        <PlusIcon className="size-3" />
-        备注
+      <button type="button" onClick={() => setEditing(true)} title="添加备注" className={cn("inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground", compact ? "size-6 justify-center rounded-md hover:bg-muted" : "mt-1.5")}>
+        {compact ? <PencilIcon className="size-3" /> : <PlusIcon className="size-3" />}
+        <span className={compact ? "sr-only" : undefined}>添加备注</span>
       </button>
     );
   }
@@ -36,7 +36,7 @@ export function ResourceNote({ path, value }: { path: string; value?: string }) 
     <div className="group/note mt-2 grid max-w-2xl gap-1.5 border-l-2 border-border py-0.5 pl-3 hover:border-primary/60">
       {plain && <div className="text-sm break-words whitespace-pre-wrap text-foreground/80 select-text">{plain}</div>}
       {sealed && <Sealed sealed={sealed} />}
-      <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground opacity-0 group-hover/note:opacity-100 hover:text-foreground focus-visible:opacity-100">
+      <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground md:opacity-0 group-hover/note:opacity-100 hover:text-foreground focus-visible:opacity-100">
         <PencilIcon className="size-3" />
         编辑备注
       </button>
@@ -169,7 +169,7 @@ function Editor({ path, plain, sealed, onDone }: { path: string; plain: string; 
   const needSecretInput = secret !== null && unlocked;
 
   return (
-    <div className="mt-2 grid w-[min(40rem,80vw)] gap-2">
+    <div className="mt-2 grid w-[min(40rem,80vw)] max-w-full grid-cols-1 gap-2">
       <textarea
         autoFocus
         rows={Math.min(8, Math.max(2, text.split("\n").length))}
@@ -186,7 +186,7 @@ function Editor({ path, plain, sealed, onDone }: { path: string; plain: string; 
         </button>
       ) : (
       <div className="grid gap-1.5">
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
           <LockIcon className="size-3 text-violet-600 dark:text-violet-400" />
           私密内容
           <span className="text-muted-foreground/70">用登录密码保护，在浏览器里加密，服务器只存密文</span>
@@ -222,7 +222,7 @@ function Editor({ path, plain, sealed, onDone }: { path: string; plain: string; 
         )}
       </div>
       )}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={busy} onClick={save}>
           保存
         </Button>

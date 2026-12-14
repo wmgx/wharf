@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { SearchIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { api } from "@/api";
 import { Empty, ErrorNote } from "@/components/common";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { DataTable } from "@/components/DataTable";
+import { PagedList } from "@/components/PagedList";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { Timeline } from "@/types";
 
 const KINDS: Record<string, string> = {
@@ -19,11 +19,10 @@ const KINDS: Record<string, string> = {
   op: "操作",
 };
 
-export function ServiceTimeline({ name }: { name: string }) {
+export function ServiceTimeline({ name, query }: { name: string; query: string }) {
   const [view, setView] = useState<Timeline>({ items: [], next_before: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  const [query, setQuery] = useState("");
   const version = useRef(0);
   const path = `/api/services/${encodeURIComponent(name)}/timeline?limit=50`;
 
@@ -68,51 +67,53 @@ export function ServiceTimeline({ name }: { name: string }) {
   }, [view.items, query]);
 
   return (
-    <div className="grid gap-3">
-      <ErrorNote error={error} />
-      {view.items.length > 0 && (
-        <div className="relative w-full sm:w-72">
-          <SearchIcon className="size-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="筛选服务事件"
-            placeholder="搜索事件标题、类型或操作人"
-            className="h-8 pl-8 text-body"
-          />
-        </div>
+    <>
+      {view.next_before != null && (
+        <Button className="sm:ml-auto" variant="outline" size="sm" disabled={loading} onClick={earlier}>
+          {loading ? "加载中…" : "加载更早的事件"}
+        </Button>
       )}
-      {filtered.length ? (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>时间</TableHead>
-              <TableHead>类型</TableHead>
-              <TableHead>标题</TableHead>
-              <TableHead>结果</TableHead>
-              <TableHead>发起人</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {filtered.map((item, index) => (
-              <TableRow key={`${item.at}-${item.kind}-${index}`}>
-                <TableCell className="whitespace-nowrap">{new Date(item.at).toLocaleString()}</TableCell>
-                <TableCell>{KINDS[item.kind]}</TableCell>
-                <TableCell>
-                  {item.kind === "deploy" || item.kind === "backup" ? (
-                    <Link className="hover:underline" to={`?tab=${item.kind === "deploy" ? "history" : "data"}`}>{item.title}</Link>
-                  ) : item.title}
-                </TableCell>
-                <TableCell className={item.ok === true ? "text-success" : item.ok === false ? "text-destructive" : ""}>
-                  {item.ok === true ? "成功" : item.ok === false ? "失败" : ""}
-                </TableCell>
-                <TableCell>{item.actor}</TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      ) : !loading && !error ? <Empty>{query.trim() ? "没有匹配的服务事件" : "没有"}</Empty> : null}
-      {view.next_before !== null && <Button variant="outline" className="w-fit" disabled={loading} onClick={earlier}>更早</Button>}
-    </div>
+      <div className="w-full min-w-0 space-y-3">
+        <ErrorNote error={error} />
+        {filtered.length ? (
+          <PagedList rows={filtered} filter={query}>
+            {(items) => (
+              <DataTable
+                rows={items}
+                rowKey={(item) => `${item.at}-${item.kind}-${items.indexOf(item)}`}
+                cols={[
+                  {
+                    key: "time",
+                    header: "时间",
+                    className: "whitespace-nowrap text-muted-foreground tabular-nums",
+                    cell: (item) => new Date(item.at).toLocaleString("zh-CN"),
+                  },
+                  { key: "kind", header: "类型", cell: (item) => KINDS[item.kind] ?? item.kind },
+                  {
+                    key: "title",
+                    header: "事件",
+                    cell: (item) => item.kind === "deploy" || item.kind === "backup" ? (
+                      <Link className="hover:underline" to={item.kind === "deploy" ? "?tab=history&view=versions" : "?tab=data&sub=backup"}>
+                        {item.title}
+                      </Link>
+                    ) : item.title,
+                  },
+                  {
+                    key: "result",
+                    header: "结果",
+                    cell: (item) => item.ok == null ? "—" : (
+                      <span className={item.ok ? "text-success" : "text-destructive"}>{item.ok ? "成功" : "失败"}</span>
+                    ),
+                  },
+                  { key: "actor", header: "发起人", cell: (item) => item.actor || "—" },
+                ]}
+              />
+            )}
+          </PagedList>
+        ) : loading ? (
+          <Skeleton className="h-40 rounded-xl" />
+        ) : !error && <Empty>{query.trim() ? "没有匹配的服务事件" : "暂无服务事件"}</Empty>}
+      </div>
+    </>
   );
 }

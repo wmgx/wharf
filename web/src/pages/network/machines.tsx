@@ -1,6 +1,6 @@
 import { ChevronRightIcon, RadarIcon } from "lucide-react";
 import { Fragment, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { Dot, MODES, SectionTitle, StatusBadge, ago, useClickable } from "@/components/common";
@@ -138,7 +138,6 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
       [p.b, p.a, p.ba] as const,
     ])
     .filter(([, , state]) => state.tone === "bad")
-    .slice(0, 2)
     .map(([a, b, state]) => `${a} → ${b} ${state.text}`);
   const tone = bad.length
     ? "bad"
@@ -151,7 +150,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
     net.servers.length <= 1
       ? "只有一台机器"
       : bad.length
-        ? `${bad.length} 条链路有问题：${descriptions.join("、")}`
+        ? `${bad.length} 条链路有问题`
         : warning.length
           ? `${warning.length} 条链路有丢包`
           : idle.length
@@ -174,11 +173,19 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
   return (
     <div className="space-y-4">
       <Panel className="flex flex-wrap items-center gap-3 p-4">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-full sm:basis-0">
           <div className="flex items-center gap-2 text-base font-medium">
             <Dot tone={tone} />
             <span>{text}</span>
           </div>
+          {descriptions.length > 0 && (
+            <details className="mt-1 text-sm">
+              <summary className="cursor-pointer text-muted-foreground">异常方向 {descriptions.length} 个</summary>
+              <ul className="mt-1 max-h-32 overflow-y-auto wrap-anywhere">
+                {descriptions.map((item) => <li key={item}>{item}</li>)}
+              </ul>
+            </details>
+          )}
           <div className="mt-1 text-sm text-muted-foreground">
             {latest ? `上次检查 ${ago(latest)}` : "还没检查过"}
           </div>
@@ -196,14 +203,14 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
       {/* 移动端 390px 卡片 */}
       <div className="grid gap-2.5 md:hidden">
         {net.servers.map((s) => (
-          <Panel
+          <Link
             key={s.name}
-            className="cursor-pointer space-y-2 p-3 text-xs"
-            {...clickable({ to: `/servers/${encodeURIComponent(s.name)}?tab=network` })}
+            to={`/servers/${encodeURIComponent(s.name)}?tab=network`}
+            className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs shadow-xs hover:bg-accent/40"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-sm font-medium">{s.name}</span>
-              <span className="inline-flex items-center gap-1.5">
+              <span className="font-mono text-sm font-medium wrap-anywhere">{s.name}</span>
+              <span className="inline-flex shrink-0 items-center gap-1.5">
                 <Dot tone={s.online ? "ok" : "idle"} />
                 {s.online ? "在线" : "离线"}
               </span>
@@ -213,7 +220,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
               <div className="font-mono break-all">内网：{s.private_ip ?? "-"}</div>
               <div className="col-span-2 font-mono break-all">公网：{s.public_ip ?? "-"}</div>
             </div>
-          </Panel>
+          </Link>
         ))}
       </div>
 
@@ -288,6 +295,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                         <td key={to.name} className="px-2 py-2 text-center">
                           <button
                             type="button"
+                            aria-label={`${from.name} 到 ${to.name} · ${state.text}`}
                             onClick={() => {
                               const next = new URLSearchParams(params);
                               next.set("link", `${from.name}~${to.name}`);

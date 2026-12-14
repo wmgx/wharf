@@ -15,7 +15,7 @@ import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { FilePreviewDialog, type PreviewFile } from "@/components/FilePreviewDialog";
 import { FileTree } from "@/components/FileTree";
-import { ConfirmDialog, Panel, Tip } from "@/components/kit";
+import { ConfirmDialog, Tip } from "@/components/kit";
 import { bytes } from "@/components/metrics";
 import { PagedList } from "@/components/PagedList";
 import { Badge } from "@/components/ui/badge";
@@ -360,83 +360,81 @@ export function Backups({ svc }: { svc: ServiceView }) {
           ) : (
             <PagedList rows={snapshots} filter={`${name}:${query}`}>
               {(items) => (
-                <Panel>
-                  <DataTable
-                    rows={items}
-                    rowKey={(s) => s.id}
-                    onRowClick={(s) => void openSnapshot(s)}
-                    cols={[
-                      {
-                        key: "id",
-                        header: "快照",
-                        cell: (s) => (
-                          <div className="font-mono text-xs">
-                            <span>{s.short_id}</span>
-                            {s.keep && (
-                              <Badge variant="secondary" className="ml-2">
-                                已锁定
-                              </Badge>
-                            )}
-                            {s.note && (
-                              <div className="text-muted-foreground break-all">
-                                {s.note}
-                              </div>
-                            )}
-                          </div>
-                        ),
-                      },
-                      {
-                        key: "time",
-                        header: "时间",
-                        cell: (s) => (
-                          <Tip text={new Date(s.time).toLocaleString("zh-CN")}>
-                            <span>{ago(s.time)}</span>
-                          </Tip>
-                        ),
-                      },
-                      {
-                        key: "host",
-                        header: "来源服务器",
-                        cell: (s) => <ServerTag name={s.hostname} />,
-                      },
-                      {
-                        key: "op",
-                        header: "",
-                        right: true,
-                        cell: (s) => (
-                          <div
-                            className="flex items-center justify-end gap-1.5"
-                            onClick={(e) => e.stopPropagation()}
+                <DataTable
+                  rows={items}
+                  rowKey={(s) => s.id}
+                  onRowClick={(s) => void openSnapshot(s)}
+                  cols={[
+                    {
+                      key: "id",
+                      header: "快照",
+                      cell: (s) => (
+                        <div className="font-mono text-xs">
+                          <span>{s.short_id}</span>
+                          {s.keep && (
+                            <Badge variant="secondary" className="ml-2">
+                              已锁定
+                            </Badge>
+                          )}
+                          {s.note && (
+                            <div className="text-muted-foreground break-all">
+                              {s.note}
+                            </div>
+                          )}
+                        </div>
+                      ),
+                    },
+                    {
+                      key: "time",
+                      header: "时间",
+                      cell: (s) => (
+                        <Tip text={new Date(s.time).toLocaleString("zh-CN")}>
+                          <span>{ago(s.time)}</span>
+                        </Tip>
+                      ),
+                    },
+                    {
+                      key: "host",
+                      header: "来源服务器",
+                      cell: (s) => <ServerTag name={s.hostname} />,
+                    },
+                    {
+                      key: "op",
+                      header: "",
+                      right: true,
+                      cell: (s) => (
+                        <div
+                          className="flex items-center justify-end gap-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={busy}
+                            onClick={() => void toggleKeep(s)}
                           >
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={busy}
-                              onClick={() => void toggleKeep(s)}
-                            >
-                              {s.keep ? (
-                                <UnlockIcon className="size-3" />
-                              ) : (
-                                <LockIcon className="size-3" />
-                              )}
-                              {s.keep ? "解锁" : "锁定"}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() => setRestoring(s)}
-                            >
-                              <ArchiveRestoreIcon className="size-3" />
-                              恢复到此快照
-                            </Button>
-                          </div>
-                        ),
-                      },
-                    ]}
-                  />
-                </Panel>
+                            {s.keep ? (
+                              <UnlockIcon className="size-3" />
+                            ) : (
+                              <LockIcon className="size-3" />
+                            )}
+                            {s.keep ? "解锁" : "锁定"}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setRestoring(s)}
+                          >
+                            <ArchiveRestoreIcon className="size-3" />
+                            恢复到此快照
+                          </Button>
+                        </div>
+                      ),
+                    },
+                  ]}
+                />
               )}
             </PagedList>
           )}

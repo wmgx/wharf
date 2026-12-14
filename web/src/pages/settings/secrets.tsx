@@ -1,5 +1,5 @@
-import { ConfirmDialog, Tip } from "@/components/kit";
-import { Panel } from "@/components/kit";
+import { ConfirmDialog, Panel, Tip } from "@/components/kit";
+import { FilterChip } from "@/components/PageHeader";
 import { EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -21,7 +21,14 @@ export function Secrets() {
   const [editing, setEditing] = useState<{ name: string; fresh: boolean } | null>(null);
   const [removing, setRemoving] = useState<SecretView | null>(null);
   const [previous, setPrevious] = useState<{ secret: SecretView; rollback: boolean } | null>(null);
+  const [search, setSearch] = useState("");
+  const [unused, setUnused] = useState(false);
+  const query = search.trim().toLowerCase();
   const apps = (data ?? []).filter((x) => !x.system && !x.managed);
+  const rows = apps.filter((x) => {
+    const refs = [...(x.used_by ?? []), ...(x.other_refs ?? [])];
+    return (!unused || !refs.length) && [x.name, ...refs].some((v) => v.toLowerCase().includes(query));
+  });
 
   useEffect(() => {
     if (params.get("new") !== "secret") return;
@@ -62,34 +69,40 @@ export function Secrets() {
 
   return (
     <>
-      <SectionTitle count={apps.length} action={ <Button variant="ghost" size="sm" onClick={() => setEditing({ name: "", fresh: true })}>
+      <SectionTitle count={rows.length} action={<Button variant="outline" size="sm" onClick={() => setEditing({ name: "", fresh: true })}>
           <PlusIcon />
           添加
         </Button> }>应用密钥</SectionTitle>
-      <p className="mb-3 text-sm text-muted-foreground">
-        服务的环境变量和 compose 里写 <code className="font-mono">[[名称]]</code> 引用，部署时替换。值只能写入、不能读出。
-      </p>
+      {apps.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <Input
+            aria-label="搜索密钥名称或引用对象"
+            placeholder="搜索密钥名称或引用对象"
+            className="min-w-40 max-w-72 flex-1"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <FilterChip active={unused} onClick={() => setUnused(!unused)}>仅未引用</FilterChip>
+        </div>
+      )}
       <ErrorNote error={error} />
       {data &&
-        (apps.length === 0 ? (
-          <Empty>还没有应用密钥</Empty>
+        (rows.length === 0 ? (
+          <Empty>{apps.length ? "没有匹配的密钥" : "还没有应用密钥"}</Empty>
         ) : (
           <Panel className="divide-y">
-            {apps.map((x) => (
+            {rows.map((x) => (
               <div key={x.name} className="group flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
-                <span className="min-w-48 font-mono text-xs">{x.name}</span>
-                <span className="flex flex-1 flex-wrap gap-1.5 text-sm">
-                  {x.used_by?.length ? (
-                    x.used_by.map((u) => (
-                      <Link key={u} to={`/services/${encodeURIComponent(u)}`} className="rounded-md bg-muted px-1.5 py-0.5 text-xs hover:bg-accent">
-                        {u}
-                      </Link>
-                    ))
-                  ) : (
-                    <span className="text-xs text-muted-foreground">没有服务在用</span>
-                  )}
+                <span className="w-full font-mono text-xs wrap-anywhere sm:w-48">{x.name}</span>
+                <span className="flex min-w-24 flex-1 flex-wrap gap-1.5 text-sm wrap-anywhere">
+                  {x.used_by?.map((u) => (
+                    <Link key={u} to={`/services/${encodeURIComponent(u)}`} className="rounded-md bg-muted px-1.5 py-0.5 text-xs hover:bg-accent">
+                      {u}
+                    </Link>
+                  ))}
+                  {x.other_refs?.map((ref) => <span className="text-xs text-muted-foreground" key={ref}>{ref}</span>)}
+                  {!x.used_by?.length && !x.other_refs?.length && <span className="text-xs text-muted-foreground">未引用</span>}
                 </span>
-                {x.other_refs?.map((ref) => <span className="text-xs text-muted-foreground" key={ref}>{ref}</span>)}
                 {x.fingerprint && <span className="font-mono text-xs text-muted-foreground">{x.fingerprint}</span>}
                 {x.has_previous && x.prev_expires_at && (
                   <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs">
@@ -99,7 +112,7 @@ export function Secrets() {
                   </span>
                 )}
                 {x.allowed_services && (
-                  <span className="text-xs text-muted-foreground">仅限 {x.allowed_services.join("、")}</span>
+                  <span className="text-xs text-muted-foreground wrap-anywhere">仅限 {x.allowed_services.join("、")}</span>
                 )}
                 <span className="text-xs text-muted-foreground">{ago(x.updated_at)}</span>
                 <DropdownMenu>

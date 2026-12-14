@@ -1,10 +1,11 @@
 import { Panel } from "@/components/kit";
-import { ArchiveIcon, DownloadIcon, PlayIcon } from "lucide-react";
+import { Link } from "react-router-dom";
+import { ArchiveIcon, ChevronRightIcon, DownloadIcon, PlayIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ago, CodeBlock, ErrorNote, Notice, SectionTitle, StatusBadge } from "@/components/common";
+import { ago, CodeBlock, ErrorNote, Notice, SectionTitle, StatusBadge, type Tone } from "@/components/common";
 import { Field, Picker, serverOptions } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -12,12 +13,56 @@ import { Input } from "@/components/ui/input";
 import { useStatus } from "@/status";
 import type { CoreBackupView } from "@/types";
 
+function currentBackup(data: CoreBackupView): { label: string; tone: Tone } {
+  if (!data.to) return { label: "未开启", tone: "idle" };
+  if (data.repo_empty) return { label: "无快照", tone: "bad" };
+  const last = data.records.find((r) => r.target === data.to);
+  if (!last) return { label: "暂无记录", tone: "idle" };
+  return { label: `${last.ok ? "成功" : "失败"} · ${ago(last.created_at)}`, tone: last.ok ? "ok" : "bad" };
+}
+
+function RecentBackups({ data }: { data: CoreBackupView }) {
+  const success = data.records.find((r) => r.ok);
+  const failure = data.records.find((r) => !r.ok);
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-meta text-muted-foreground">
+      {[success, failure].map((r) => r && (
+        <span className="wrap-anywhere" key={r.id}>
+          最近{r.ok ? "成功" : "失败"} {new Date(r.created_at).toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" })}
+          {" · "}{r.server} → {r.target}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export function CoreBackupLink({ compact = false }: { compact?: boolean }) {
+  const { data, error } = usePoll<CoreBackupView>("/api/core-backup", 30000);
+  const state = data && !error ? currentBackup(data) : null;
+  return (
+    <Link to="/system?tab=backup" className="group flex min-w-0 items-center gap-2 text-body">
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium group-hover:underline">控制面备份</span>
+          {!compact && data?.to && <span className="font-mono text-meta wrap-anywhere">{data.to}</span>}
+          <StatusBadge tone={state?.tone ?? "idle"}>{state?.label ?? (error ? "无法读取" : "读取中…")}</StatusBadge>
+        </div>
+        {!compact && data && !error && <RecentBackups data={data} />}
+      </div>
+      <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground" />
+    </Link>
+  );
+}
+
 /** 控制面自身备份（design 2.11）：登录密码是恢复口令。 */
-export function CoreBackup() {
-  const { data, error, refresh } = usePoll<CoreBackupView>("/api/core-backup", 30000);
+export function CoreBackup({ data, error, refresh }: {
+  data: CoreBackupView | null;
+  error: unknown;
+  refresh: () => void;
+}) {
   const actions = useActions();
   const [asking, setAsking] = useState<"enable" | "key" | null>(null);
-  const last = data?.records[0];
+  const state = data && currentBackup(data);
 
   const runNow = async () => {
     try {
@@ -40,14 +85,9 @@ export function CoreBackup() {
             </span>
             <div className="min-w-0">
               <div className="font-semibold">{data.to ? `每天备份到 ${data.to}` : "没有开启"}</div>
-              {last && (
-                <div className="text-xs text-muted-foreground">
-                  上次 {ago(last.created_at)} · {last.ok ? "成功" : last.error}
-                </div>
-              )}
             </div>
-            {last && <StatusBadge tone={last.ok ? "ok" : "bad"}>{last.ok ? "正常" : "失败"}</StatusBadge>}
-            <div className="ml-auto flex gap-1">
+            {state && <StatusBadge tone={state.tone}>{state.label}</StatusBadge>}
+            <div className="ml-auto flex flex-wrap gap-1">
               {data.to && (
                 <Button variant="ghost" size="sm" onClick={runNow}>
                   <PlayIcon />
@@ -65,6 +105,24 @@ export function CoreBackup() {
               </Button>
             </div>
           </div>
+          <RecentBackups data={data} />
+          {data.records.length > 0 && (
+            <details className="text-sm">
+              <summary className="cursor-pointer text-muted-foreground">最近 {data.records.length} 条备份记录</summary>
+              <ul className="mt-2 divide-y">
+                {data.records.map((record) => (
+                  <li className="flex flex-wrap items-center gap-2 py-2" key={record.id}>
+                    <StatusBadge tone={record.ok ? "ok" : "bad"}>{record.ok ? "成功" : "失败"}</StatusBadge>
+                    <span className="text-meta tabular-nums">{new Date(record.created_at).toLocaleString("zh-CN")}</span>
+                    <span className="font-mono text-meta wrap-anywhere">{record.server} → {record.target}</span>
+                    {record.run_id && (
+                      <Button variant="ghost" size="xs" className="ml-auto" onClick={() => actions.view(record.run_id, "控制面备份")}>运行详情</Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           {data.to && <p className="text-sm text-muted-foreground">保留 {data.retention?.daily ?? 7} 日 / {data.retention?.weekly ?? 4} 周 / {data.retention?.monthly ?? 6} 月</p>}
           {data.to && !data.user_key_current && <Notice kind="warn">登录密码恢复口令未同步，请点设置重新输入</Notice>}
           {data.restore_command && (

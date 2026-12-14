@@ -4,13 +4,12 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { useActions } from "@/components/actions";
-import { CopyButton, SectionTitle } from "@/components/common";
 import { Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useStatus } from "@/status";
-import type { AlertAckView, AlertTarget, Issue, IssueSubject } from "@/types";
+import type { AlertAckView, AlertTarget, Issue } from "@/types";
 
 const clock = (ms: number) => new Date(ms).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
@@ -92,17 +91,36 @@ export function issueCount(issues: Issue[]): number {
   return issues.filter((i) => i.level !== "info").length;
 }
 
-export function subjectPath(s: IssueSubject): string {
-  const name = encodeURIComponent(s.name);
-  switch (s.kind) {
-    case "server": return `/servers/${name}`;
-    case "service": return `/services/${name}`;
-    case "gateway": return `/domains?tab=entries&entry=${name}`;
-    case "edge": return `/edge/${name}`;
-    case "task": return `/tasks/${name}?tab=runs`;
-    case "domain": return `/domains?q=${name}`;
-    case "route": return `/domains?open=${name}`;
-    default: return "/domains";
+export function issueDestination({ code, subject }: Issue) {
+  if (code === "vendor_token_invalid") return { path: "/security?tab=external-creds", label: "查看厂商账号" };
+  if (code === "recovery_low") return { path: "/account", label: "查看登录安全" };
+  if (["tailnet_relay", "tailnet_key_expiring", "external_incident", "link_loss"].includes(code)) {
+    return { path: "/network", label: "查看网络" };
+  }
+  const name = encodeURIComponent(subject?.name ?? "");
+  switch (subject?.kind) {
+    case "server": {
+      const path = `/servers/${name}`;
+      if (code === "disk_low" || code === "disk_forecast") return { path: path + "?tab=disk", label: "查看磁盘" };
+      if (code === "baseline_drift") return { path: path + "?tab=updates", label: "查看基线" };
+      if (code === "exposed_port") return { path: path + "?tab=exposure", label: "查看端口" };
+      if (code === "host_unit_down") return { path: path + "?tab=host", label: "查看程序" };
+      if (code === "mem_forecast") return { path: path + "?tab=metrics", label: "查看监控" };
+      return { path, label: "查看服务器" };
+    }
+    case "service":
+      if (["monitor_down", "log_keyword", "port_down", "heartbeat_late", "mem_forecast"].includes(code)) {
+        return { path: `/services/${name}?tab=metrics`, label: "查看监控" };
+      }
+      return { path: `/services/${name}`, label: "查看服务" };
+    case "gateway": return { path: `/gateways/${name}`, label: "查看入口" };
+    case "edge": return { path: `/edge/${name}`, label: "查看应用" };
+    case "task": return { path: `/tasks/${name}?tab=runs`, label: "查看运行记录" };
+    case "domain": return { path: `/domains?q=${name}`, label: "查看域名" };
+    case "route": return { path: `/domains?open=${name}`, label: "查看域名" };
+    default: return code === "domain_expiring"
+      ? { path: "/domains", label: "查看域名" }
+      : { path: "/inbox", label: "查看待处理" };
   }
 }
 
@@ -113,6 +131,7 @@ export function IssueRow({ issue }: { issue: Issue }) {
   const Icon = issue.level === "fault" ? CircleAlertIcon : issue.level === "warn" ? TriangleAlertIcon : InfoIcon;
   const color = issue.level === "fault" ? "text-destructive" : issue.level === "warn" ? "text-warning" : "text-muted-foreground";
   const subject = issue.subject;
+  const { path, label } = issueDestination(issue);
   const tag = subject ? status?.updates?.services[subject.name]?.tags?.[0] : undefined;
   return (
     <Row className="items-start">
@@ -120,9 +139,7 @@ export function IssueRow({ issue }: { issue: Issue }) {
       <span className="min-w-0 flex-1 break-all">
         {issue.title}
         {issue.ack && <span className="mt-0.5 block text-xs text-muted-foreground">{ackSummary(issue.ack)}</span>}
-        {issue.code === "dns_not_effective" && issue.hint && <code className="mt-1.5 block font-mono text-xs text-foreground/70">{issue.hint}</code>}
       </span>
-      {issue.code === "dns_not_effective" && issue.hint && <CopyButton text={issue.hint} />}
       {issue.alert && <AckButton target={issue.alert} ack={issue.ack} />}
       {issue.code === "update_available" && subject ? (
         <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `更新 ${subject.name}`, changes: [{ op: "refresh_images", name: subject.name }] })}>更新</Button>
@@ -132,13 +149,9 @@ export function IssueRow({ issue }: { issue: Issue }) {
         <Button variant="outline" size="xs" onClick={() => actions.upgradeAgent(subject.name)}>升级 agent</Button>
       ) : issue.code === "pending_changes" ? (
         <Button variant="outline" size="xs" onClick={() => actions.plan({ title: "执行未完成的改动", changes: [] })}>预览改动</Button>
-      ) : issue.code === "vendor_token_invalid" ? (
-        <Button variant="outline" size="xs" onClick={() => nav("/settings")}>查看</Button>
-      ) : ["tailnet_relay", "tailnet_key_expiring", "external_incident"].includes(issue.code) ? (
-        <Button variant="outline" size="xs" onClick={() => nav("/network")}>查看</Button>
-      ) : subject ? (
-        <Button variant="outline" size="xs" onClick={() => nav(issue.code === "baseline_drift" ? `/servers/${encodeURIComponent(subject.name)}?tab=updates` : issue.code === "exposed_port" ? `/servers/${encodeURIComponent(subject.name)}?tab=exposure` : issue.code === "host_unit_down" ? `/servers/${encodeURIComponent(subject.name)}?tab=host` : issue.code === "disk_low" || issue.code === "disk_forecast" ? `/servers/${encodeURIComponent(subject.name)}?tab=disk` : (["monitor_down", "log_keyword", "port_down", "heartbeat_late"].includes(issue.code) || (issue.code === "mem_forecast" && subject.kind === "service")) ? `/services/${encodeURIComponent(subject.name)}?tab=metrics` : issue.code === "recovery_low" ? "/settings?tab=security" : subjectPath(subject))}>{issue.code === "exposed_port" ? "去确认" : issue.code === "baseline_drift" ? "看基线" : issue.code === "host_unit_down" ? "看日志" : "查看"}</Button>
-      ) : <Button variant="outline" size="xs" onClick={() => nav(issue.code === "recovery_low" ? "/settings?tab=security" : issue.code === "domain_expiring" ? "/domains" : "/inbox")}>查看</Button>}
+      ) : (
+        <Button variant="outline" size="xs" onClick={() => nav(path)}>{label}</Button>
+      )}
     </Row>
   );
 }
@@ -146,5 +159,26 @@ export function IssueRow({ issue }: { issue: Issue }) {
 export function ObjectIssues({ kind, name }: { kind: string; name: string }) {
   const issues = useIssues().filter((i) => i.subject?.kind === kind && i.subject.name === name);
   if (!issues.length) return null;
-  return <><SectionTitle count={issues.length}>待处理</SectionTitle><Rows>{issues.map((issue, i) => <IssueRow key={`${issue.code}-${i}`} issue={issue} />)}</Rows></>;
+  const faults = issues.filter((issue) => issue.level === "fault");
+  const rest = issues.filter((issue) => issue.level !== "fault");
+  return (
+    <div className="space-y-2">
+      {faults.length > 0 && (
+        <Rows>{faults.map((issue) => <IssueRow key={`${issue.code}:${issue.title}`} issue={issue} />)}</Rows>
+      )}
+      {rest.length > 0 && (
+        <details className="rounded-xl border bg-card text-body">
+          <summary className="cursor-pointer px-4 py-3">
+            待处理 {rest.length} 条
+            <span className="ml-3 text-meta text-muted-foreground wrap-anywhere">
+              {rest[0].title}{rest.length > 1 && " 等"}
+            </span>
+          </summary>
+          <div className="divide-y border-t">
+            {rest.map((issue) => <IssueRow key={`${issue.code}:${issue.title}`} issue={issue} />)}
+          </div>
+        </details>
+      )}
+    </div>
+  );
 }

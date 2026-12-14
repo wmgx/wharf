@@ -11,7 +11,10 @@ export function AccessControl({ children }: { children: ReactNode }) {
     {acl && (acl.raw != null
       ? <>
         {acl.status !== "正常" && <Notice kind="warn">{acl.status}</Notice>}
-        <CodeBlock>{acl.raw}</CodeBlock>
+        <details className="rounded-xl border bg-card p-4 text-body">
+          <summary className="cursor-pointer">访问控制配置{acl.status === "正常" && " · 正常"}</summary>
+          <div className="mt-3"><CodeBlock>{acl.raw}</CodeBlock></div>
+        </details>
       </>
       : <Notice kind="warn">{acl.status}{acl.hint && <div>{acl.hint}</div>}</Notice>)}
     {children}

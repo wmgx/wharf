@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCwIcon } from "lucide-react";
+import { ChevronDown, RefreshCwIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
@@ -33,6 +33,7 @@ export function ObserveLogsPanel() {
   const querySvcs = sp.get("services");
 
   const [selected, setSelected] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState(false);
   const [excludeWord, setExcludeWord] = useState("");
   const [tail, setTail] = useState(200);
   const [multiResult, setMultiResult] = useState<{
@@ -163,22 +164,75 @@ export function ObserveLogsPanel() {
 
   return (
     <div className="space-y-3">
-      <Card>
-        <CardContent className="space-y-3 p-3.5 text-xs">
+      <Card className="py-0">
+        <CardContent className="flex flex-col gap-2 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 basis-56 flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                aria-expanded={expanded}
+                aria-controls="log-services"
+                onClick={() => setExpanded(!expanded)}
+              >
+                选择服务{selected.length ? " · " + selected.length : ""}
+                <ChevronDown className={cn("size-3.5", expanded && "rotate-180")} />
+              </Button>
+              {!expanded && selected.length > 0 && (
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={selected.join("、")}>
+                  {selected.join("、")}
+                </span>
+              )}
               {missing.length > 0 && (
-                <span role="status" className="font-medium text-warning">
+                <span role="status" className="font-medium text-warning wrap-anywhere">
                   未找到服务 {missing.join("、")}
                 </span>
               )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 empty:hidden max-sm:w-full">
+              {selected.length >= 2 && (
+                <>
+                  <Input
+                    value={excludeWord}
+                    onChange={(e) => setExcludeWord(e.target.value)}
+                    aria-label="排除关键词"
+                    placeholder="排除词，如 healthz"
+                    className="h-7 w-36 min-w-20 flex-1 font-mono text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={loading}
+                    onClick={() => setTail((t) => (t === 200 ? 500 : 200))}
+                  >
+                    拉取 {tail} 行
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={loading}
+                    onClick={() => fetchMulti()}
+                  >
+                    <RefreshCwIcon className={cn("size-3", loading && "animate-spin")} />
+                    刷新
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div id="log-services" hidden={!expanded} className="space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
                 onClick={() => syncSelected(services.slice(0, 10).map((s) => s.name))}
               >
-                全选（最多 10 个）
+                {services.length > 10 ? "前 10 个" : "全选"}
               </Button>
               <Button
                 type="button"
@@ -205,68 +259,37 @@ export function ObserveLogsPanel() {
                 清空
               </Button>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {selected.length >= 2 && (
-                <>
-                  <Input
-                    value={excludeWord}
-                    onChange={(e) => setExcludeWord(e.target.value)}
-                    placeholder="排除词，如 healthz"
-                    className="h-7 w-40 font-mono text-xs"
-                  />
-                  <Button
+            <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+              {services.map((s) => {
+                const on = selected.includes(s.name);
+                const rawTone = s.status?.tone;
+                const tone =
+                  rawTone === "ok"
+                    ? "ok"
+                    : rawTone === "bad"
+                      ? "error"
+                      : rawTone === "warn"
+                        ? "warn"
+                        : "idle";
+                return (
+                  <button
+                    key={s.name}
                     type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={loading}
-                    onClick={() => setTail((t) => (t === 200 ? 500 : 200))}
+                    aria-pressed={on}
+                    onClick={() => toggleSvc(s.name)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] transition cursor-pointer",
+                      on
+                        ? "border-primary bg-accent font-medium text-foreground"
+                        : "bg-card text-muted-foreground hover:text-foreground",
+                    )}
                   >
-                    拉取 {tail} 行
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={loading}
-                    onClick={() => fetchMulti()}
-                  >
-                    <RefreshCwIcon className={cn("size-3", loading && "animate-spin")} />
-                    刷新
-                  </Button>
-                </>
-              )}
+                    <StatusDot tone={tone} />
+                    <span className="wrap-anywhere">{s.name}</span>
+                  </button>
+                );
+              })}
             </div>
-          </div>
-
-          <div className="flex flex-wrap gap-1.5">
-            {services.map((s) => {
-              const on = selected.includes(s.name);
-              const rawTone = s.status?.tone;
-              const tone =
-                rawTone === "ok"
-                  ? "ok"
-                  : rawTone === "bad"
-                    ? "error"
-                    : rawTone === "warn"
-                      ? "warn"
-                      : "idle";
-              return (
-                <button
-                  key={s.name}
-                  type="button"
-                  onClick={() => toggleSvc(s.name)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] transition cursor-pointer",
-                    on
-                      ? "border-primary bg-accent font-medium text-foreground"
-                      : "bg-card text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <StatusDot tone={tone} />
-                  <span>{s.name}</span>
-                </button>
-              );
-            })}
           </div>
         </CardContent>
       </Card>

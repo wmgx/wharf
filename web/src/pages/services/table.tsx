@@ -16,7 +16,7 @@ import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { Dot, OpenLink, ServerTag, ago, type Tone } from "@/components/common";
 import { ContainerRisk } from "@/components/container-risk";
-import { serviceTruth } from "@/components/health";
+import { backupIssue, backupState, serviceTruth } from "@/components/health";
 import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
 import { OpMenu, serviceOps } from "@/components/ops";
@@ -122,7 +122,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
       allRows.filter((r) => {
         if (r.kind !== "container") return false;
         const bk = backupOf(r.name, r.where);
-        return Boolean(bk && bk.status !== "ok" && bk.status !== "none");
+        return backupIssue(bk);
       }).length,
     [allRows, dataView],
   );
@@ -146,7 +146,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
         if (onlyUpdate && !(status.updates?.services[r.name]?.newer || status.updates?.services[r.name]?.tags?.length)) return false;
         if (onlyNoBackup) {
           const bk = backupOf(r.name, r.where);
-          if (!bk || bk.status === "ok" || bk.status === "none") return false;
+          if (!backupIssue(bk)) return false;
         }
         return true;
       } else {
@@ -253,7 +253,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
   const toggleExpand = (g: string) => setCollapsedGroups((c) => ({ ...c, [g]: isExpanded(g) ? true : false }));
 
   return (
-    <div className="space-y-4">
+    <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         {status.servers.length > 5 ? (
           <AppSelect
@@ -291,7 +291,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
           options={[
             { value: "issue", label: "有问题", count: issueCount },
             { value: "update", label: "有新版本", count: updateCount },
-            { value: "nobackup", label: "有数据没备份", count: noBackupCount },
+            { value: "nobackup", label: "备份异常或未开启", count: noBackupCount },
           ]}
         />
 
@@ -327,7 +327,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
       </div>
 
       <div className="hidden md:block rounded-xl border bg-card table-scroll">
-        <table className="w-full table-fixed min-w-[720px] text-body text-left">
+        <table className="w-full table-fixed min-w-[704px] text-body text-left">
           <thead className="text-body text-muted-foreground">
             <tr className="border-b">
               <th className="w-10 pl-4 pr-0 py-2.5 font-normal">
@@ -339,10 +339,10 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                 />
               </th>
               <th className="px-3 py-2.5 font-normal">服务</th>
-              <th className="w-44 px-3 py-2.5 font-normal">状态</th>
-              <th className="w-28 px-3 py-2.5 font-normal">所在</th>
-              <th className="w-48 px-3 py-2.5 font-normal">域名</th>
-              <th className="w-20 px-3 py-2.5 font-normal">备份</th>
+              <th className="w-36 px-3 py-2.5 font-normal xl:w-44">状态</th>
+              <th className="w-24 px-3 py-2.5 font-normal xl:w-28">所在</th>
+              <th className="w-40 px-3 py-2.5 font-normal xl:w-60">域名</th>
+              <th className="w-28 px-3 py-2.5 font-normal xl:w-32">备份</th>
               <th className="w-12 pr-4 py-2.5" aria-label="操作" />
             </tr>
           </thead>
@@ -484,21 +484,25 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                         <span className="font-medium truncate">{row.displayName}</span>
                         <ContainerRisk risks={s.risks} />
                       </div>
-                      <div className="flex items-center gap-1 text-meta text-muted-foreground min-w-0">
-                        <span className="shrink-0 font-mono">{s.name}</span>
-                        {note && (
-                          <>
-                            <span className="shrink-0">·</span>
-                            {note.sealed && !note.plain && <Lock className="size-3 shrink-0" />}
-                            <span className="truncate">{(note.plain || "私密备注").split("\n")[0]}</span>
-                          </>
-                        )}
-                      </div>
+                      {(row.displayName !== s.name || note) && (
+                        <div className="flex items-center gap-1 text-meta text-muted-foreground min-w-0">
+                          {row.displayName !== s.name && <span className="truncate font-mono">{s.name}</span>}
+                          {row.displayName !== s.name && note && <span>·</span>}
+                          {note?.sealed && !note.plain && <Lock className="size-3 shrink-0" />}
+                          {note && <span className="truncate">{(note.plain || "私密备注").split("\n")[0]}</span>}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <StatusBadge tone={row.tone} text={row.text} />
-                        {hasUpdate && <Tag tone="info">{upd?.newer ? "新版本" : `可升 ${upd?.tags?.[0]?.tag}`}</Tag>}
+                        {hasUpdate && (
+                          <Tag tone="info">
+                            <span className="truncate" title={upd?.tags?.[0]?.tag}>
+                              {upd?.newer ? "新版本" : `可升 ${upd?.tags?.[0]?.tag}`}
+                            </span>
+                          </Tag>
+                        )}
                       </div>
                     </td>
                     <td className="px-3 py-3" onClick={(ev) => ev.stopPropagation()}>
@@ -521,7 +525,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                       )}
                     </td>
                     <td className="px-3 py-3">
-                      <BackupDot data={backupOf(s.name, s.spec.server)} />
+                      <BackupStatus data={backupOf(s.name, s.spec.server)} />
                     </td>
                     <td className="pr-4 py-3 text-right" onClick={(ev) => ev.stopPropagation()}>
                       <OpMenu ops={serviceOps} target={s} label={`${s.name} 的操作`} size="icon-sm" />
@@ -555,7 +559,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex flex-wrap items-baseline gap-x-2">
                     <span className="font-medium truncate">{r.displayName}</span>
-                    {r.name !== r.displayName && <span className="font-mono text-meta text-muted-foreground">{r.name}</span>}
+                    {r.name !== r.displayName && <span className="font-mono text-meta text-muted-foreground wrap-anywhere">{r.name}</span>}
                   </div>
                   {r.kind === "container" && (
                     <div onClick={(e) => e.stopPropagation()}>
@@ -566,7 +570,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StatusBadge tone={r.tone} text={r.text} />
                   <ServerTag name={r.where} />
-                  {r.kind === "container" && <BackupDot data={backupOf(r.name, r.where)} />}
+                  {r.kind === "container" && <BackupStatus data={backupOf(r.name, r.where)} />}
                 </div>
               </div>
             );
@@ -576,7 +580,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
 
       {/* 批量操作条 */}
       {selected.size > 0 && (
-        <div data-batch-bar className="sticky bottom-4 z-20 mx-auto w-fit rounded-xl border bg-popover shadow-lg pl-4 pr-2 py-2 flex flex-wrap items-center gap-2 text-body">
+        <div className="sticky bottom-4 z-20 mx-auto w-fit rounded-xl border bg-popover shadow-lg pl-4 pr-2 py-2 flex flex-wrap items-center gap-2 text-body">
           <span className="font-medium tabular-nums">
             已选 {selected.size} 个
             {hiddenCount > 0 && ` · ${hiddenCount} 项不在当前列表`}
@@ -619,14 +623,16 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
   );
 }
 
-function BackupDot({ data }: { data?: ServiceData }) {
-  if (!data || data.status === "none") return <span className="text-muted-foreground">—</span>;
-  const tone: Tone = data.status === "ok" ? "ok" : data.status === "stale" ? "bad" : "warn";
-  const text = data.status === "ok" ? `备份正常 · ${data.last_ok ? ago(data.last_ok) : "-"}` : data.status === "stale" ? "备份过期" : data.status === "off" ? "有数据但没开备份" : "有数据不在备份范围";
+function BackupStatus({ data }: { data?: ServiceData }) {
+  const { tone, label } = backupState(data);
+  if (tone === "idle") return <span className="text-muted-foreground">—</span>;
+  const time = data?.last_failed ?? data?.last_ok;
+  const detail = time ? `${label} · ${new Date(time).toLocaleString("zh-CN")}` : label;
   return (
-    <Tip text={text}>
-      <span className="inline-flex items-center gap-1.5">
+    <Tip text={detail}>
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-meta" aria-label={detail}>
         <Dot tone={tone} />
+        {tone === "ok" && data?.last_ok ? ago(data.last_ok) : label}
       </span>
     </Tip>
   );

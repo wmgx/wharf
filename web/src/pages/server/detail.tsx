@@ -4,7 +4,7 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock, Empty, ErrorNote, StatusBadge, ago, serverTone } from "@/components/common";
-import { BackLink, EmptyState } from "@/components/EmptyState";
+import { EmptyState } from "@/components/EmptyState";
 import { HostSessions } from "@/components/host-sessions";
 import { useDraft } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
@@ -125,7 +125,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const { status } = useStatus();
   const actions = useActions();
   const nav = useNavigate();
-  const { guardedNavigate, setNewService, setActiveDraft } = useShell();
+  const { setNewService, setActiveDraft } = useShell();
   const [params, setParams] = useSearchParams();
 
   const rawTab = params.get("tab");
@@ -260,16 +260,10 @@ function ServerDetailBody({ server }: { server: ServerView }) {
     >
       <StickyHead>
         <div className="space-y-3">
-          <div className="md:hidden">
-            <BackLink
-              label="服务器"
-              onClick={() => guardedNavigate("/servers")}
-            />
-          </div>
           <div className="flex flex-wrap items-end justify-between gap-3">
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-page font-semibold tracking-tight font-mono">
+                <h1 className="text-page font-semibold tracking-tight font-mono wrap-anywhere">
                   {server.name}
                 </h1>
                 <StatusBadge tone={serverTone(server)}>

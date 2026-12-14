@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { EmptyState } from "@/components/EmptyState";
-import { subjectPath, useIssues } from "@/components/issues";
+import { issueDestination, useIssues } from "@/components/issues";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -22,7 +22,7 @@ interface InboxItem {
   severity: "error" | "warn" | "update";
   title: string;
   targetObj: string;
-  summary: string;
+  summary?: string;
   time: string;
   acked: boolean;
   targetPath: string;
@@ -66,6 +66,7 @@ export function InboxPage() {
   const [selected, setSelected] = useState<string>();
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [ackTargets, setAckTargets] = useState<InboxItem[]>([]);
 
   const items: InboxItem[] = useMemo(() => {
     const out: InboxItem[] = [];
@@ -88,18 +89,17 @@ export function InboxPage() {
       });
     }
 
-    issues.forEach((iss, idx) => {
+    issues.forEach((iss) => {
       if (iss.alert && seenAlert.has(`${iss.alert.rule}/${iss.alert.subject}`)) return;
       const isUpdate = iss.code === "update_available" || iss.code === "tag_available" || iss.code === "agent_outdated";
       out.push({
-        id: `issue:${iss.code}:${iss.subject?.name ?? idx}`,
+        id: `issue:${iss.code}:${iss.subject?.kind}:${iss.subject?.name}:${iss.title}`,
         severity: iss.level === "fault" ? "error" : isUpdate ? "update" : "warn",
         title: iss.title,
         targetObj: iss.subject?.name ?? "系统",
-        summary: iss.hint ?? iss.code,
         time: iss.ack ? new Date(iss.ack.at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "实时",
         acked: Boolean(iss.ack),
-        targetPath: iss.subject ? subjectPath(iss.subject) : "/inbox",
+        targetPath: issueDestination(iss).path,
         alert: iss.alert ?? undefined,
         issue: iss,
       });
@@ -117,12 +117,14 @@ export function InboxPage() {
         : filter === "all"
           ? activeItems
           : activeItems.filter((i) => i.severity === filter);
-    return kw ? list.filter((i) => `${i.title} ${i.targetObj} ${i.summary}`.toLowerCase().includes(kw)) : list;
+    return kw ? list.filter((i) => `${i.title} ${i.targetObj} ${i.summary ?? ""}`.toLowerCase().includes(kw)) : list;
   }, [items, activeItems, filter, search]);
 
-  const issue = items.find((item) => item.id === selected);
+  const selectedItem = items.find((item) => item.id === selected);
   const ackableVisible = filtered.filter((i) => i.alert && !i.acked);
-  const updates = issues.filter((i) => i.code === "update_available" && i.subject);
+  const updates = [...new Set(filtered.flatMap(({ issue, acked }) =>
+    !acked && issue?.code === "update_available" && issue.subject?.kind === "service" ? [issue.subject.name] : []
+  ))];
 
   const toggleAck = async (targetItem: InboxItem) => {
     if (!targetItem.alert || busy) return;
@@ -153,28 +155,29 @@ export function InboxPage() {
   };
 
   const ackAllVisible = async () => {
-    if (!ackableVisible.length || busy) return;
+    if (!ackTargets.length || busy) return;
     setBusy(true);
-    const targets = ackableVisible.map((i) => i.alert!);
-    try {
-      await Promise.all(targets.map((t) => api.post("/api/alerts/ack", { rule: t.rule, subject: t.subject })));
-      refreshAlerts();
-      refresh();
-      toast.success(`已确认 ${targets.length} 条`, {
+    // 只处理打开弹窗时列出的告警，轮询新增的告警留给下一次确认。
+    const targets = ackTargets.flatMap((item) => item.alert ? [item.alert] : []);
+    const results = await Promise.allSettled(targets.map((t) => api.post("/api/alerts/ack", t)));
+    const done = targets.filter((_, i) => results[i].status === "fulfilled");
+    setAckTargets([]);
+    setBusy(false);
+    refreshAlerts();
+    refresh();
+    if (done.length < targets.length) toast.error(`${targets.length - done.length} 条告警确认失败`);
+    if (done.length) {
+      toast.success(`已确认 ${done.length} 条告警`, {
         action: {
           label: "撤销",
-          onClick: () => {
-            Promise.all(targets.map((t) => api.post("/api/alerts/unack", { rule: t.rule, subject: t.subject }))).then(() => {
-              refreshAlerts();
-              refresh();
-            }).catch(() => {});
+          onClick: async () => {
+            const undo = await Promise.allSettled(done.map((t) => api.post("/api/alerts/unack", t)));
+            if (undo.some((r) => r.status === "rejected")) toast.error("部分告警未能撤销");
+            refreshAlerts();
+            refresh();
           },
         },
       });
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -226,7 +229,7 @@ export function InboxPage() {
             <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
             检查更新
           </Button>
-          {updates.length > 1 && filter !== "acked" && (
+          {updates.length > 0 && (
             <Button
               type="button"
               variant="outline"
@@ -234,17 +237,17 @@ export function InboxPage() {
               onClick={() =>
                 actions.plan({
                   title: `更新 ${updates.length} 个服务`,
-                  changes: updates.map((u) => ({ op: "refresh_images", name: u.subject!.name })),
+                  changes: updates.map((name) => ({ op: "refresh_images", name })),
                 })
               }
             >
-              全部更新 {updates.length} 项
+              预览更新 {updates.length} 个服务
             </Button>
           )}
           {filter !== "acked" && ackableVisible.length > 0 && (
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={ackAllVisible}>
+            <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={() => setAckTargets(ackableVisible)}>
               <CheckCheck className="size-3.5" />
-              确认当前 {ackableVisible.length} 条
+              确认 {ackableVisible.length} 条告警
             </Button>
           )}
         </div>
@@ -269,7 +272,7 @@ export function InboxPage() {
                 data-list-key={item.id}
                 onClick={() => setSelected(item.id)}
                 className={cn(
-                  "min-w-56 flex-1 text-left px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs transition-colors hover:bg-accent/30 cursor-pointer",
+                  "min-w-0 flex-1 text-left px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs transition-colors hover:bg-accent/30 cursor-pointer",
                   item.acked && "opacity-65"
                 )}
               >
@@ -279,16 +282,18 @@ export function InboxPage() {
                       tone={item.severity === "error" ? "bad" : item.severity === "warn" ? "warn" : "idle"}
                       text={item.severity === "error" ? "紧急" : item.severity === "warn" ? "提醒" : "可更新"}
                     />
-                    <span className="font-semibold text-sm text-foreground">{item.title}</span>
-                    <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-secondary text-muted-foreground">{item.targetObj}</span>
+                    <span className="font-semibold text-sm text-foreground wrap-anywhere">{item.title}</span>
+                    {!item.title.includes(item.targetObj) && (
+                      <span className="font-mono text-[11px] wrap-anywhere px-1.5 py-0.5 rounded bg-secondary text-muted-foreground">{item.targetObj}</span>
+                    )}
                   </div>
                   <div className="text-muted-foreground truncate">
-                    {item.summary} · {item.time}
+                    {item.summary && `${item.summary} · `}{item.time}
                   </div>
                 </div>
               </button>
-              <Button type="button" variant="outline" size="sm" className="gap-1 shrink-0" onClick={() => guardedNavigate(item.targetPath)}>
-                处理
+              <Button type="button" variant="outline" size="sm" className="gap-1 shrink-0" onClick={() => item.targetPath === "/inbox" ? setSelected(item.id) : guardedNavigate(item.targetPath)}>
+                {item.targetPath === "/inbox" ? "详情" : "处理"}
                 <ArrowRight className="size-3.5" />
               </Button>
             </div>
@@ -296,34 +301,64 @@ export function InboxPage() {
         </div>
       )}
 
-      <Dialog open={Boolean(issue)} onOpenChange={(o) => !o && setSelected(undefined)}>
+      <Dialog open={ackTargets.length > 0} onOpenChange={(o) => !o && !busy && setAckTargets([])}>
         <DialogContent className="sm:max-w-md">
-          {issue && (
+          <DialogHeader>
+            <DialogTitle>确认 {ackTargets.length} 条告警</DialogTitle>
+            <DialogDescription>仅确认以下告警</DialogDescription>
+          </DialogHeader>
+          <ul className="max-h-[50dvh] divide-y overflow-y-auto text-body">
+            {ackTargets.map((item) => (
+              <li key={item.id} className="py-2 wrap-anywhere">
+                <span className="mr-2 font-mono text-muted-foreground">{item.targetObj}</span>
+                {item.title}
+              </li>
+            ))}
+          </ul>
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => setAckTargets([])}>取消</Button>
+            <Button disabled={busy} onClick={ackAllVisible}>{busy ? "确认中…" : "确认告警"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(selectedItem)} onOpenChange={(o) => !o && setSelected(undefined)}>
+        <DialogContent className="sm:max-w-md">
+          {selectedItem && (
             <>
               <DialogHeader>
-                <DialogTitle>{issue.title}</DialogTitle>
+                <DialogTitle>{selectedItem.title}</DialogTitle>
                 <DialogDescription>
-                  {issue.targetObj} · {issue.time}
+                  {selectedItem.targetObj} · {selectedItem.time}
                 </DialogDescription>
               </DialogHeader>
-              <p className="text-body text-foreground break-words">{issue.summary}</p>
+              {selectedItem.summary && <p className="text-body wrap-anywhere">{selectedItem.summary}</p>}
+              {selectedItem.issue && (
+                <details className="text-meta text-muted-foreground">
+                  <summary className="cursor-pointer">技术详情</summary>
+                  <code className="block pt-2 wrap-anywhere">{selectedItem.issue.code}</code>
+                </details>
+              )}
               <DialogFooter className="gap-2">
-                {issue.alert && (
-                  <Button type="button" variant="outline" disabled={busy} onClick={() => toggleAck(issue)}>
+                {selectedItem.alert && (
+                  <Button type="button" variant="outline" disabled={busy} onClick={() => toggleAck(selectedItem)}>
                     <Check className="size-3.5" />
-                    {issue.acked ? "取消确认" : "确认告警"}
+                    {selectedItem.acked ? "取消确认" : "确认告警"}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  onClick={() => {
-                    const to = issue.targetPath;
+                {selectedItem.issue?.code === "pending_changes" ? (
+                  <Button onClick={() => {
                     setSelected(undefined);
-                    guardedNavigate(to);
-                  }}
-                >
-                  前往处理
-                </Button>
+                    actions.plan({ title: "执行未完成的改动", changes: [] });
+                  }}>预览改动</Button>
+                ) : selectedItem.targetPath !== "/inbox" && (
+                  <Button onClick={() => {
+                    setSelected(undefined);
+                    guardedNavigate(selectedItem.targetPath);
+                  }}>
+                    {selectedItem.issue ? issueDestination(selectedItem.issue).label : "前往处理"}
+                  </Button>
+                )}
               </DialogFooter>
             </>
           )}

@@ -44,7 +44,7 @@ interface Line {
 }
 
 /** 服务器（`host`）或服务（`svc`）的资源曲线，加上事件点（部署、备份耗时）。 */
-export function MetricsPanel({ subject, kind, title = "资源" }: { subject: string; kind: "host" | "svc"; title?: string }) {
+export function MetricsPanel({ subject, kind, title = "资源", summary = false }: { subject: string; kind: "host" | "svc"; title?: string; summary?: boolean }) {
   const [range, setRange] = useState<Range>("24h");
   const { data, error } = usePoll<MetricsView>(`/api/metrics?subject=${encodeURIComponent(subject)}&range=${range}`, 60000);
   const s = data?.series ?? {};
@@ -57,21 +57,31 @@ export function MetricsPanel({ subject, kind, title = "资源" }: { subject: str
   const deploys = s["deploy.secs"] ?? [];
   const backups = s["backup.secs"] ?? [];
 
+  const resources = (
+    <>
+      <Chart title="CPU" span={span} gap={gap} max={kind === "host" ? 100 : undefined} format={pct} lines={[{ label: "CPU", points: get("cpu"), color: "var(--primary)" }]} />
+      <Chart
+        title="内存"
+        note={memTotal ? `共 ${bytes(memTotal)}` : undefined}
+        span={span}
+        gap={gap}
+        max={memTotal}
+        format={bytes}
+        lines={[{ label: "已用", points: get("mem"), color: "var(--primary)" }]}
+      />
+    </>
+  );
+  if (summary) {
+    if (error) return <ErrorNote error={error} />;
+    return <div className="grid gap-3 sm:grid-cols-2">{resources}</div>;
+  }
+
   return (
     <>
       {title ? <SectionTitle action={<Segmented value={range} options={RANGES} onChange={setRange} />}>{title}</SectionTitle> : <div className="mb-3 flex justify-end"><Segmented value={range} options={RANGES} onChange={setRange} /></div>}
       <ErrorNote error={error} />
       <div className="grid gap-3 md:grid-cols-2">
-        <Chart title="CPU" span={span} gap={gap} max={kind === "host" ? 100 : undefined} format={pct} lines={[{ label: "CPU", points: get("cpu"), color: "var(--primary)" }]} />
-        <Chart
-          title="内存"
-          note={memTotal ? `共 ${bytes(memTotal)}` : undefined}
-          span={span}
-          gap={gap}
-          max={memTotal}
-          format={bytes}
-          lines={[{ label: "已用", points: get("mem"), color: "var(--primary)" }]}
-        />
+        {resources}
         <Chart
           title="网络"
           span={span}

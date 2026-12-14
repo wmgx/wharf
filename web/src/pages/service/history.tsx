@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { HistoryIcon } from "lucide-react";
+import { HistoryIcon, SearchIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock } from "@/components/CodeHighlight";
@@ -9,7 +9,8 @@ import { DataTable } from "@/components/DataTable";
 import { PagedList } from "@/components/PagedList";
 import { ServerTag, ago } from "@/components/common";
 import { Segmented } from "@/components/fields";
-import { Panel, Tip } from "@/components/kit";
+import { Tip } from "@/components/kit";
+import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,12 +28,13 @@ import { ServiceTimeline } from "./timeline";
 
 export function HistoryTab({ name }: { name: string }) {
   const [params, setParams] = useSearchParams();
+  const [query, setQuery] = useState("");
   const show = params.get("view") === "versions" || params.get("show") === "versions"
     ? "versions"
     : "events";
 
   return (
-    <div className="space-y-3">
+    <div className="flex flex-wrap items-center gap-3">
       <Segmented
         value={show}
         options={[
@@ -47,12 +49,24 @@ export function HistoryTab({ name }: { name: string }) {
           setParams(next, { replace: true });
         }}
       />
-      <div className={show === "versions" ? "" : "hidden"}>
-        <DeploymentsHistory name={name} />
+      {show === "events" && (
+        <div className="relative w-full sm:w-72">
+          <SearchIcon className="size-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="筛选已加载的服务事件"
+            placeholder="搜索已加载的事件、类型或操作人"
+            className="h-8 pl-8 text-body"
+          />
+        </div>
+      )}
+      <div className={show === "events" ? "contents" : "hidden"}>
+        <ServiceTimeline key={name} name={name} query={query} />
       </div>
-      <div className={show === "events" ? "" : "hidden"}>
-        <ServiceTimeline name={name} />
-      </div>
+      {show === "versions" && (
+        <div className="w-full min-w-0"><DeploymentsHistory name={name} /></div>
+      )}
     </div>
   );
 }
@@ -85,91 +99,92 @@ function DeploymentsHistory({ name }: { name: string }) {
     <>
       <PagedList rows={data} filter={name}>
         {(items) => (
-          <Panel>
-            <DataTable
-              rows={items}
-              rowKey={(d) => String(d.id)}
-              onRowClick={(d) => setInspecting(d)}
-              cols={[
-                {
-                  key: "id",
-                  header: "版本",
-                  cell: (d) => <span className="font-mono">#{d.id}</span>,
-                },
-                {
-                  key: "created_at",
-                  header: "部署时间",
-                  cell: (d) => (
-                    <Tip text={new Date(d.created_at).toLocaleString("zh-CN")}>
-                      <span>{ago(d.created_at)}</span>
-                    </Tip>
-                  ),
-                },
-                {
-                  key: "server",
-                  header: "服务器",
-                  cell: (d) => <ServerTag name={d.server} />,
-                },
-                {
-                  key: "images",
-                  header: "镜像与提交",
-                  cell: (d) => (
-                    <div
-                      className="max-w-md truncate font-mono text-meta text-muted-foreground"
-                      title={[
-                        d.commit,
-                        ...d.images.map((im) => im.digest ?? im.image),
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                    >
-                      {d.commit && (
-                        <span className="mr-2 text-foreground">
-                          {d.commit.slice(0, 12)}
-                        </span>
-                      )}
-                      {d.images.map((im) => im.digest ?? im.image).join(" ")}
-                    </div>
-                  ),
-                },
-                {
-                  key: "op",
-                  header: "",
-                  right: true,
-                  cell: (d) => (
-                    <div
-                      className="flex items-center justify-end gap-1.5"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {d.started === false ? (
-                        <Badge variant="secondary">未启动</Badge>
-                      ) : d.id === current?.id ? (
-                        <Badge variant="secondary">当前版本</Badge>
-                      ) : current && versionKey(d) === versionKey(current) ? (
-                        <span className="text-meta text-muted-foreground">
-                          与当前一致
-                        </span>
-                      ) : (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          disabled={!d.spec}
-                          title={
-                            d.spec ? "" : "该历史记录未保存当时的完整配置"
-                          }
-                          onClick={() => setConfirmRollback(d)}
-                        >
-                          <HistoryIcon className="size-3" />
-                          回到此版本
-                        </Button>
-                      )}
-                    </div>
-                  ),
-                },
-              ]}
-            />
-          </Panel>
+          <DataTable
+            rows={items}
+            rowKey={(d) => String(d.id)}
+            onRowClick={(d) => setInspecting(d)}
+            cols={[
+              {
+                key: "id",
+                header: "版本",
+                cell: (d) => <span className="font-mono">#{d.id}</span>,
+              },
+              {
+                key: "created_at",
+                header: "部署时间",
+                cell: (d) => (
+                  <Tip text={new Date(d.created_at).toLocaleString("zh-CN")}>
+                    <span>{ago(d.created_at)}</span>
+                  </Tip>
+                ),
+              },
+              {
+                key: "server",
+                header: "服务器",
+                cell: (d) => <ServerTag name={d.server} />,
+              },
+              {
+                key: "images",
+                header: "镜像与提交",
+                width: "w-1/3",
+                className: "max-w-0",
+                cell: (d) => (
+                  <div
+                    className="truncate font-mono text-meta text-muted-foreground"
+                    title={[
+                      d.commit,
+                      ...d.images.map((im) => im.digest ?? im.image),
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                  >
+                    {d.commit && (
+                      <span className="mr-2 text-foreground">
+                        {d.commit.slice(0, 12)}
+                      </span>
+                    )}
+                    {d.images.map((im) => im.digest ?? im.image).join(" ")}
+                  </div>
+                ),
+              },
+              {
+                key: "op",
+                header: "",
+                bare: true,
+                right: true,
+                cell: (d) => (
+                  <div
+                    className="flex items-center justify-end gap-1.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {d.started === false ? (
+                      <Badge variant="secondary">未启动</Badge>
+                    ) : d.id === current?.id ? (
+                      <Badge variant="secondary">当前版本</Badge>
+                    ) : current && versionKey(d) === versionKey(current) ? (
+                      <span className="text-meta text-muted-foreground">
+                        与当前一致
+                      </span>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={!d.spec}
+                        title={
+                          d.spec ? "" : "该历史记录未保存当时的完整配置"
+                        }
+                        onClick={() => setConfirmRollback(d)}
+                      >
+                        <HistoryIcon className="size-3" />
+                        回到此版本
+                      </Button>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
         )}
       </PagedList>
 

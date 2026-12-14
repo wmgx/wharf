@@ -36,7 +36,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { CoreBackup } from "@/pages/core-backup";
+import { CoreBackup, CoreBackupLink } from "@/pages/core-backup";
 import { useStatus } from "@/status";
 import type {
   ConfigItemView,
@@ -133,6 +133,7 @@ function UpgradePanel() {
             ["运行模式", preflight?.safe_mode ? "安全模式" : "正常"],
           ]}
         />
+        <div className="mt-3 border-t pt-3"><CoreBackupLink /></div>
         {!!preflight?.blockers?.length && (
           <div className="mt-3 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
             升级阻塞项：{preflight.blockers.join("；")}
@@ -233,7 +234,7 @@ function UpgradePanel() {
 }
 
 function BackupPanel() {
-  const { data: backup, refresh } = usePoll<CoreBackupView>("/api/core-backup", 30000);
+  const { data: backup, error, refresh } = usePoll<CoreBackupView>("/api/core-backup", 30000);
   const [daily, setDaily] = useState("7");
   const [weekly, setWeekly] = useState("4");
   const [monthly, setMonthly] = useState("6");
@@ -280,7 +281,7 @@ function BackupPanel() {
 
   return (
     <div className="space-y-6">
-      <CoreBackup />
+      <CoreBackup data={backup} error={error} refresh={refresh} />
 
       {backup?.to && (
         <Panel className="space-y-4 p-4">

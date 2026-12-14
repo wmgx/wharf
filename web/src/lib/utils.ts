@@ -33,8 +33,7 @@ export function humanCron(expr: string): string {
 }
 
 /** 日志/终端这类"整页主角"：高度随窗口走，吃满页头以下的可视区。 */
-export const FILL_LOG = "h-[calc(100vh-22rem)] min-h-56";
-export const FILL_LOG_WITH_TOOLBAR = "h-[calc(100vh-25rem)] min-h-56";
+export const FILL_LOG = "fill-log";
 
 /** 5 段 cron 的下一次触发时间；最多往后找 32 天，找不到返回 null。 */
 export function nextCron(expr: string, from = new Date()): Date | null {

@@ -100,11 +100,11 @@ export function ServerTag({ name, onClick }: { name: string; onClick?: () => voi
     <Badge
       variant="outline"
       className={cn(
-        "font-mono text-xs font-normal text-muted-foreground",
+        "max-w-full font-mono text-xs font-normal text-muted-foreground",
         onClick && "cursor-pointer hover:border-foreground/40 hover:text-foreground",
       )}
     >
-      {name}
+      <span className="truncate" title={name}>{name}</span>
     </Badge>
   );
   if (!onClick) return badge;
@@ -115,7 +115,7 @@ export function ServerTag({ name, onClick }: { name: string; onClick?: () => voi
         e.stopPropagation();
         onClick();
       }}
-      className="inline-flex text-left cursor-pointer"
+      className="inline-flex max-w-full text-left cursor-pointer"
     >
       {badge}
     </button>
@@ -296,7 +296,7 @@ export function CopyButton({ text, className }: { text: string; className?: stri
 export function OpenLink({ value, label, className }: { value: string; label?: ReactNode; className?: string }) {
   const href = /^https?:\/\//.test(value) ? value : /^[\d.]+:\d+$|^\[.*\]:\d+$|^localhost:/.test(value) ? `http://${value}` : `https://${value}`;
   return (
-    <span className={cn("group/open inline-flex min-w-0 items-center gap-0.5", className)}>
+    <span className={cn("group/open inline-flex min-w-0 max-w-full items-center gap-0.5", className)}>
       <a
         href={href}
         target="_blank"
@@ -304,7 +304,7 @@ export function OpenLink({ value, label, className }: { value: string; label?: R
         onClick={(e) => e.stopPropagation()}
         className="inline-flex min-w-0 items-center gap-1 truncate hover:text-primary hover:underline underline-offset-2"
       >
-        <span className="truncate">{label ?? value}</span>
+        <span className="truncate" title={value}>{label ?? value}</span>
         <ArrowUpRightIcon className="size-3.5 shrink-0 opacity-60" />
       </a>
       <CopyButton text={value.replace(/^https?:\/\//, "")} className="opacity-60 group-hover/open:opacity-100" />

@@ -32,7 +32,7 @@ export function StatusBadge({ tone, text }: { tone: UiTone; text: string }) {
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-meta font-medium shrink-0 whitespace-nowrap",
+        "inline-flex max-w-full items-center gap-1.5 px-2 py-0.5 rounded-md text-meta font-medium shrink-0 whitespace-nowrap",
         k === "ok"
           ? "bg-success/10 text-foreground"
           : k === "warn"
@@ -43,7 +43,7 @@ export function StatusBadge({ tone, text }: { tone: UiTone; text: string }) {
       )}
     >
       <StatusDot tone={k} className="size-1.5" />
-      <span>{text}</span>
+      <span className="truncate" title={text}>{text}</span>
     </span>
   );
 }
@@ -53,7 +53,7 @@ export function Tag({ children, tone = "neutral" }: { children: React.ReactNode;
   return (
     <span
       className={cn(
-        "inline-flex items-center px-1.5 rounded text-meta leading-5 whitespace-nowrap",
+        "inline-flex max-w-full items-center px-1.5 rounded text-meta leading-5 whitespace-nowrap",
         tone === "info" ? "bg-primary/10 text-primary" : tone === "danger" ? "bg-destructive/12 text-destructive" : "bg-secondary text-muted-foreground"
       )}
     >

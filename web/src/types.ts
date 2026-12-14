@@ -784,7 +784,7 @@ export interface PruneImagePreview {
 
 export interface PrunePreview {
   server: string;
-  scope: "unused" | "all";
+  scope: "images" | "build-cache" | "all";
   keep_days?: number | null;
   images: PruneImagePreview[];
   image_bytes: number;
@@ -793,7 +793,7 @@ export interface PrunePreview {
   restore_count: number;
   restore_bytes: number;
   total_bytes: number;
-  warnings: string[];
+  warnings?: string[];
 }
 
 export interface TaskArtifactsView {
@@ -1058,6 +1058,7 @@ export type CreatedToken = Gen.CreatedToken;
 export type TokenSettings = Gen.TokenSettings;
 
 export interface CoreBackupView {
+  repo_empty?: boolean;
   retention?: Gen.BackupRetention | null;
   to?: string;
   user_key_current: boolean;

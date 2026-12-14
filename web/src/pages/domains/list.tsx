@@ -118,8 +118,8 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
       <OpMenu ops={routeOps} target={route} label={`${hostname} 的操作`} size="icon-sm" />
     );
     const note = route && (
-      <div className="font-sans" onClick={(e) => e.stopPropagation()}>
-        <ResourceNote path={`/api/routes/${encodeURIComponent(hostname)}/note`} value={route.note} />
+      <div className={route.note ? "font-sans" : "inline-block font-sans ml-1"} onClick={(e) => e.stopPropagation()}>
+        <ResourceNote compact path={`/api/routes/${encodeURIComponent(hostname)}/note`} value={route.note} />
       </div>
     );
     const target = app ? (
@@ -146,6 +146,48 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
     );
     const backup = route?.on_backup && <Badge variant="destructive">正走备用</Badge>;
 
+    const protection = route ? (
+      <Button
+        variant="outline"
+        size="xs"
+        onClick={(e) => {
+          e.stopPropagation();
+          setParams({ protection: hostname });
+        }}
+      >
+        {route.spec.sso?.mode === "oidc"
+          ? "OIDC"
+          : route.spec.sso?.public
+            ? "公开"
+            : route.spec.sso
+              ? "门禁"
+              : route.spec.auth
+                ? "账号密码"
+                : "不保护"}
+      </Button>
+    ) : (
+      "-"
+    );
+    const expiry = app ? (
+      "-"
+    ) : days != null ? (
+      <Tip
+        text={new Date(d!.domain_expires!).toLocaleDateString("zh-CN", {
+          timeZone: "Asia/Shanghai",
+        })}
+      >
+        <span
+          className={
+            days < 3 ? "text-destructive" : days < 14 ? "text-warning" : "text-muted-foreground"
+          }
+        >
+          {days < 0 ? "已到期" : `剩 ${days} 天`}
+        </span>
+      </Tip>
+    ) : (
+      <span className="text-muted-foreground">未知</span>
+    );
+
     if (mobile) {
       return (
         <div key={key} className="min-w-0 cursor-pointer" {...link}>
@@ -167,6 +209,13 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
               <span className="shrink-0 text-xs text-muted-foreground">指向</span>
               <div className="min-w-0 wrap-anywhere">{target}</div>
             </div>
+            {route && (
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                {protection}
+                <span>证书到期 {d?.cert_expires ? <CertDays d={d} /> : "未知"}</span>
+                <span>域名到期 {expiry}</span>
+              </div>
+            )}
             {note}
           </Panel>
         </div>
@@ -176,7 +225,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
     return (
       <TableRow key={key} className="cursor-pointer" {...link}>
         <TableCell className="font-mono text-xs">
-          <OpenLink value={hostname} />
+          <OpenLink value={hostname} className="max-w-44 xl:max-w-64 2xl:max-w-80" />
           {backup}
           {note}
         </TableCell>
@@ -199,50 +248,11 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
           )}
         </TableCell>
         <TableCell>
-          {route ? (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={(e) => {
-                e.stopPropagation();
-                setParams({ protection: hostname });
-              }}
-            >
-              {route.spec.sso?.mode === "oidc"
-                ? "OIDC"
-                : route.spec.sso?.public
-                  ? "公开"
-                  : route.spec.sso
-                    ? "门禁"
-                    : route.spec.auth
-                      ? "账号密码"
-                      : "不保护"}
-            </Button>
-          ) : (
-            "-"
-          )}
+          {protection}
         </TableCell>
         <TableCell>{d?.cert_expires ? <CertDays d={d} /> : "-"}</TableCell>
         <TableCell onClick={(e) => e.stopPropagation()}>
-          {app ? (
-            "-"
-          ) : days != null ? (
-            <Tip
-              text={new Date(d!.domain_expires!).toLocaleDateString("zh-CN", {
-                timeZone: "Asia/Shanghai",
-              })}
-            >
-              <span
-                className={
-                  days < 3 ? "text-destructive" : days < 14 ? "text-warning" : "text-muted-foreground"
-                }
-              >
-                {days < 0 ? "已到期" : `剩 ${days} 天`}
-              </span>
-            </Tip>
-          ) : (
-            <span className="text-muted-foreground">未知</span>
-          )}
+          {expiry}
         </TableCell>
         <TableCell onClick={(e) => e.stopPropagation()}>{operations}</TableCell>
       </TableRow>
@@ -267,6 +277,7 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
           <SearchIcon className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             className="h-8 pl-9 text-body"
+            aria-label="搜索域名或目标"
             placeholder="搜索域名或目标…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -287,23 +298,21 @@ export function DomainList({ status, add }: { status: Status; add: React.ReactNo
       ) : mobile ? (
         <div className="grid gap-2">{list}</div>
       ) : (
-        <Panel>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>域名</TableHead>
-                <TableHead>检查</TableHead>
-                <TableHead>指向</TableHead>
-                <TableHead>入口</TableHead>
-                <TableHead>保护</TableHead>
-                <TableHead>证书</TableHead>
-                <TableHead>到期</TableHead>
-                <TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>{list}</TableBody>
-          </Table>
-        </Panel>
+        <Table containerClassName="table-scroll rounded-xl border bg-card">
+          <TableHeader>
+            <TableRow>
+              <TableHead>域名</TableHead>
+              <TableHead>检查</TableHead>
+              <TableHead>指向</TableHead>
+              <TableHead>入口</TableHead>
+              <TableHead>保护</TableHead>
+              <TableHead>证书到期</TableHead>
+              <TableHead>域名到期</TableHead>
+              <TableHead aria-label="操作" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>{list}</TableBody>
+        </Table>
       )}
     </>
   );

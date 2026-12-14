@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { bytes } from "@/components/metrics";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { BuildEditor } from "@/components/build-editor";
@@ -59,6 +60,14 @@ import type {
   VolumeSpec,
 } from "@/types";
 
+type ServerCapacity = {
+  server: string;
+  mem_total_bytes: number;
+  mem_current_bytes: number;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
+};
+
 type Kind = "image" | "git" | "compose" | "docker-run" | "package" | "import";
 
 const SOURCES: [Kind, string][] = [
@@ -98,6 +107,20 @@ export function ServiceNewDialog({
   const { data: recipes } = usePoll<RecipeView[]>("/api/recipes", 120000);
 
   const servers = status?.servers ?? [];
+  const { data: capacity } = usePoll<{ servers: ServerCapacity[] }>("/api/capacity?days=1", null);
+  const targets = servers.map((s) => {
+    const sample = capacity?.servers.find((row) => row.server === s.name);
+    const memory = sample?.mem_total_bytes && sample.mem_current_bytes > 0
+      ? Math.max(0, sample.mem_total_bytes - sample.mem_current_bytes) : undefined;
+    const disk = s.report?.disk?.free ?? (sample?.disk_total_bytes ? sample.disk_free_bytes : undefined);
+    const free = (value?: number) => value == null ? "未知" : bytes(value);
+    return {
+      value: s.name,
+      label: s.name,
+      disabled: !s.online,
+      hint: s.online ? "可用内存 " + free(memory) + " · 磁盘 " + free(disk) : "离线",
+    };
+  });
   const copy = useMemo(
     () => (preset.copy ? status?.services.find((s) => s.name === preset.copy) : undefined),
     [preset.copy, status?.services],
@@ -534,6 +557,43 @@ export function ServiceNewDialog({
     })),
   ];
 
+  const placement = (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <Field label="目标服务器" htmlFor="new-svc-server">
+        <AppSelect
+          id="new-svc-server"
+          ariaLabel="目标服务器"
+          searchable
+          value={chosenServer}
+          onValueChange={(v) => {
+            setServer(v);
+            setComposeAckServer(null);
+          }}
+          options={targets}
+        />
+      </Field>
+      <Field label="服务标识" htmlFor="new-svc-name">
+        <Input
+          id="new-svc-name"
+          className="font-mono"
+          value={svcName}
+          placeholder={
+            kind === "git"
+              ? "自动取仓库名"
+              : kind === "package"
+                ? "自动取文件名"
+                : "自动取镜像名"
+          }
+          onChange={(e) => {
+            markEdited("name");
+            setNameTouched(true);
+            setName(toName(e.target.value));
+          }}
+        />
+      </Field>
+    </div>
+  );
+
   return (
     <Dialog open onOpenChange={(open) => !open && requestClose()}>
       <DialogContent
@@ -561,20 +621,21 @@ export function ServiceNewDialog({
         </DialogHeader>
 
         <DialogBody className="space-y-4 overflow-y-auto px-5 py-4 text-body">
+          {copy && placement}
           {copy && kind !== "import" && (
             <div className="space-y-2">
               <p className="text-meta text-muted-foreground">
                 {isComposeCopy
-                  ? "未复制独立域名与独立环境变量；不会改动原服务 "
-                  : "已清空域名、独立环境变量、数据目录、固定宿主端口及额外局域网暴露；不会改动原服务 "}
+                  ? "未复制独立域名和独立环境变量。原服务不变，来源为 "
+                  : "已清空域名、独立环境变量、数据目录、固定宿主端口及额外局域网暴露。原服务不变，来源为 "}
                 <span className="font-mono">{copy.name}</span>
               </p>
               {isComposeCopy && composeCopyRisks.items.length > 0 && (
                 <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-xs space-y-2">
                   <div className="font-medium text-foreground">
-                    原 Compose 含以下需要复核的配置（共 {composeCopyRisks.items.length} 项）
+                    需复核 {composeCopyRisks.items.length} 项 · 同机冲突 {composeCopyRisks.hardCollisions.length} 项
                   </div>
-                  <ul className="list-disc pl-4 space-y-0.5 text-muted-foreground">
+                  <ul className="max-h-36 overflow-y-auto list-disc pl-4 space-y-0.5 wrap-anywhere text-muted-foreground">
                     {composeCopyRisks.items.map((item) => {
                       const hard = composeCopyRisks.hardCollisions.some((h) => h.id === item.id);
                       return (
@@ -591,7 +652,15 @@ export function ServiceNewDialog({
                     </p>
                   ) : !composeCopyGate.allowed && composeCopyGate.reason === "hard_collision" ? (
                     <p className="text-destructive font-medium">
-                      请先在下方 Compose 编辑区修改与同服原服务冲突的固定端口、绑定目录、共享外部卷或容器名，或切换其他目标服务器后再预览。
+                      当前配置与原服务冲突，无法预览。
+                      <Button
+                        type="button"
+                        variant="link"
+                        size="xs"
+                        onClick={() => document.getElementById("new-svc-compose")?.focus()}
+                      >
+                        编辑 Compose
+                      </Button>
                     </p>
                   ) : (
                     <label className="flex items-center gap-2 cursor-pointer text-foreground">
@@ -784,44 +853,7 @@ export function ServiceNewDialog({
           <Separator />
 
           <section className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="目标服务器" htmlFor="new-svc-server">
-                <AppSelect
-                  ariaLabel="目标服务器"
-                  searchable
-                  value={chosenServer}
-                  onValueChange={(v) => {
-                    setServer(v);
-                    setComposeAckServer(null);
-                  }}
-                  options={servers.map((s) => ({
-                    value: s.name,
-                    label: s.name,
-                    disabled: !s.online,
-                    hint: s.online ? "在线" : "离线",
-                  }))}
-                />
-              </Field>
-              <Field label="服务标识" htmlFor="new-svc-name">
-                <Input
-                  id="new-svc-name"
-                  className="font-mono"
-                  value={svcName}
-                  placeholder={
-                    kind === "git"
-                      ? "自动取仓库名"
-                      : kind === "package"
-                        ? "自动取文件名"
-                        : "自动取镜像名"
-                  }
-                  onChange={(e) => {
-                    markEdited("name");
-                    setNameTouched(true);
-                    setName(toName(e.target.value));
-                  }}
-                />
-              </Field>
-            </div>
+            {!copy && placement}
 
             {kind !== "import" && kind !== "docker-run" && (
               <>
@@ -860,7 +892,7 @@ export function ServiceNewDialog({
                 <Field
                   label={
                     <>
-                      端口（可留空不开放端口）
+                      端口（可选）
                       {kind === "compose" &&
                         !portsTouched &&
                         composeInfo.ports.length > 0 && (
@@ -883,22 +915,27 @@ export function ServiceNewDialog({
                 </Field>
 
                 {kind !== "compose" && (
-                  <Field label="局域网绑定" htmlFor="new-svc-lan">
-                    <AppSelect
-                      id="new-svc-lan"
-                      ariaLabel="局域网绑定"
-                      className="w-full sm:w-64"
-                      value={lan === undefined ? "__inherit__" : String(lan)}
-                      onValueChange={(v) =>
-                        setLan(v === "__inherit__" ? undefined : v === "true")
-                      }
-                      options={[
-                        { value: "__inherit__", label: "继承服务器" },
-                        { value: "true", label: "启用" },
-                        { value: "false", label: "关闭" },
-                      ]}
-                    />
-                  </Field>
+                  <details open={lan !== undefined} className="space-y-2 text-body">
+                    <summary className="cursor-pointer text-muted-foreground">
+                      局域网绑定 · {lan == null ? "继承服务器" : lan ? "启用" : "关闭"}
+                    </summary>
+                    <Field label="局域网绑定" htmlFor="new-svc-lan">
+                      <AppSelect
+                        id="new-svc-lan"
+                        ariaLabel="局域网绑定"
+                        className="w-full sm:w-64"
+                        value={lan === undefined ? "__inherit__" : String(lan)}
+                        onValueChange={(v) =>
+                          setLan(v === "__inherit__" ? undefined : v === "true")
+                        }
+                        options={[
+                          { value: "__inherit__", label: "继承服务器" },
+                          { value: "true", label: "启用" },
+                          { value: "false", label: "关闭" },
+                        ]}
+                      />
+                    </Field>
+                  </details>
                 )}
 
                 {multiCompose && (

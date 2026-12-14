@@ -91,6 +91,10 @@
     overscroll-behavior: contain;
   }
 
+  .fill-log {
+    height: max(12rem, var(--available-height, 60dvh));
+  }
+
   .table-scroll {
     font-variant-numeric: tabular-nums;
     overflow: auto;
@@ -98,7 +102,7 @@
 
   @media (min-width: 768px) {
     .table-scroll {
-      max-height: max(15rem, var(--table-space, 65dvh));
+      max-height: max(15rem, var(--available-height, 65dvh));
     }
   }
 
