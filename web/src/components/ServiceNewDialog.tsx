@@ -450,6 +450,7 @@ export function ServiceNewDialog({
       ? Boolean(pickedUnmanaged && chosenServer && !submitting)
       : (!multiCompose || !envText.trim() || !!selectedContainer) &&
         Boolean(svcName && sourceValue && repoOk && chosenServer && portsOk) &&
+        (kind !== "compose" || composeInfo.errors.length === 0) &&
         composeCopyGate.allowed &&
         (!hostname.trim() || entry.ready) &&
         !submitting;

@@ -554,7 +554,6 @@ export function parseCompose(text: string): ComposeInfo {
   try {
     doc = parseDocument(text, {
       merge: true,
-      uniqueKeys: false,
       prettyErrors: false,
       lineCounter,
     });

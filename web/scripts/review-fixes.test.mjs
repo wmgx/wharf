@@ -373,6 +373,9 @@ test("镜像复制净化宿主机端口/LAN/数据/环境变量，Compose 复制
   assert.ok(!JSON.stringify(brokenParsed).includes("fakeMarker"));
   assert.ok(!JSON.stringify(brokenRisks).includes("fakeMarker"));
 
+  const duplicate = composeMod.parseCompose('services:\n  web:\n    ports: ["21234:80"]\n    ports: []');
+  assert.match(duplicate.errors[0], /重复键名/);
+
   // 7) 别名展开超限保护
   let aliasBomb = "x-a: &a [1,2,3,4,5,6,7,8,9,10]\nservices:\n  app:\n    ports:\n";
   for (let i = 0; i < 60; i++) aliasBomb += `      - *a\n`;

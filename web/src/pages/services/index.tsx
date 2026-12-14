@@ -231,14 +231,16 @@ export function ServicesPage() {
         </div>
       )}
 
-      <NewPublicServiceDialog
-        open={pubNewOpen}
-        onOpenChange={setPubNewOpen}
-        onCreated={() => {
-          void refreshPub();
-          void refreshBindings();
-        }}
-      />
+      {pubNewOpen && (
+        <NewPublicServiceDialog
+          open
+          onOpenChange={setPubNewOpen}
+          onCreated={() => {
+            void refreshPub();
+            void refreshBindings();
+          }}
+        />
+      )}
     </div>
   );
 }
