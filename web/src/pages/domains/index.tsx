@@ -138,7 +138,7 @@ export function Domains() {
           <ShareList
             routes={shares}
             showService
-            empty="还没有分享。在服务的 域名 里新建"
+            empty="暂无临时域名"
             onProtect={(r) => setParams({ tab: "shares", protection: r.spec.hostname })}
           />
         </TabsContent>

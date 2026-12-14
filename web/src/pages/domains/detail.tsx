@@ -34,6 +34,7 @@ import { useStatus } from "@/status";
 import type { GateKeyView, GatePassView, RouteSpec, RouteView, Status } from "@/types";
 import type { AccessLogsResult, AppAccountView, SsoTestResult } from "@/types.gen";
 import { CertProgress } from "./cert-status";
+import { ResourceNote } from "../service/note";
 import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog } from "./route-dialogs";
 
 type PathRoute = NonNullable<RouteSpec["paths"]>[number];
@@ -414,103 +415,118 @@ function DomainDetailContent({
   }, [accessLogs]);
 
   const overviewBody = (
-    <div className="space-y-4">
-      <DomainHealthChain route={route} status={status} />
+    <div className={fullPage ? "grid grid-cols-1 lg:grid-cols-3 gap-4 items-start" : "space-y-4"}>
+      <div className={fullPage ? "lg:col-span-2 min-w-0 space-y-4" : "space-y-4"}>
+        <DomainHealthChain route={route} status={status} />
 
-      <Panel className="p-4">
-        <Facts
-          items={[
-            [
-              isRedirect ? "跳转到" : "指向",
-              isRedirect ? (
-                <span className="break-all font-mono text-xs">{redirectUrl}</span>
-              ) : target.kind === "service" ? (
-                <span>
+        {!cert && savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" && (
+          <CertProgress hostname={route.spec.hostname} />
+        )}
+
+        {route.probe && (
+          <Panel className="p-4 text-xs text-muted-foreground">
+            {ago(new Date(route.probe.at).toISOString())} 拨测：{route.probe.detail}
+            {!route.probe.ok && route.probe.fails > 1 ? `，连续 ${route.probe.fails} 次` : ""}
+          </Panel>
+        )}
+      </div>
+
+      <div className="min-w-0 space-y-4">
+        <Panel className="p-4">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-title font-semibold">基本信息</h2>
+          </div>
+          <Facts
+            items={[
+              [
+                isRedirect ? "跳转到" : "指向",
+                isRedirect ? (
+                  <span className="break-all font-mono text-xs">{redirectUrl}</span>
+                ) : target.kind === "service" ? (
+                  <span>
+                    <Link
+                      className="hover:underline"
+                      to={`/services/${encodeURIComponent(target.service)}`}
+                    >
+                      {target.service}
+                    </Link>
+                    {target.port && (
+                      <span className="font-mono text-xs text-muted-foreground">:{target.port}</span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="break-all font-mono text-xs">{targetText(target)}</span>
+                ),
+              ],
+              [
+                "上游地址",
+                !isRedirect && sameTarget(target, savedTarget) && (
+                  <span className="break-all font-mono text-xs">{route.upstream ?? "-"}</span>
+                ),
+              ],
+              [
+                "入口",
+                route.gateway ? (
                   <Link
-                    className="hover:underline"
-                    to={`/services/${encodeURIComponent(target.service)}`}
+                    className="font-mono hover:underline"
+                    to={`/gateways/${encodeURIComponent(route.gateway)}`}
                   >
-                    {target.service}
+                    {route.gateway}
                   </Link>
-                  {target.port && (
-                    <span className="font-mono text-xs text-muted-foreground">:{target.port}</span>
-                  )}
-                </span>
-              ) : (
-                <span className="break-all font-mono text-xs">{targetText(target)}</span>
-              ),
-            ],
-            [
-              "上游地址",
-              !isRedirect && sameTarget(target, savedTarget) && (
-                <span className="break-all font-mono text-xs">{route.upstream ?? "-"}</span>
-              ),
-            ],
-            [
-              "入口",
-              route.gateway ? (
-                <Link
-                  className="font-mono hover:underline"
-                  to={`/gateways/${encodeURIComponent(route.gateway)}`}
-                >
-                  {route.gateway}
-                </Link>
-              ) : (
-                "-"
-              ),
-            ],
-            ["走法", hopOf(route, status).text],
-            [
-              "访问保护",
-              route.spec.sso?.mode === "oidc"
-                ? "OIDC 登录"
-                : route.spec.sso?.public
-                  ? "公开 · 代登录"
-                  : route.spec.sso
-                    ? "门禁（Wharf 登录）"
-                    : route.spec.auth
-                      ? "账号密码"
-                      : "不保护",
-            ],
-            [
-              "证书",
-              cert ? (
-                <span className={days < 14 ? "text-warning" : ""}>
-                  {new Date(cert).toLocaleDateString("zh-CN")}（剩 {days} 天）
-                </span>
-              ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
-                "申请中或未检测到"
-              ) : (
-                "-"
-              ),
-            ],
-          ]}
-        />
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => setDialog("target")}>
-            {isRedirect ? "修改跳转" : "修改指向"}
-          </Button>
-          {!isRedirect && (
-            <Button variant="outline" size="sm" onClick={() => setAliasOpen(true)}>
-              加别名
+                ) : (
+                  "-"
+                ),
+              ],
+              ["走法", hopOf(route, status).text],
+              [
+                "访问保护",
+                route.spec.sso?.mode === "oidc"
+                  ? "OIDC 登录"
+                  : route.spec.sso?.public
+                    ? "公开 · 代登录"
+                    : route.spec.sso
+                      ? "门禁（Wharf 登录）"
+                      : route.spec.auth
+                        ? "账号密码"
+                        : "不保护",
+              ],
+              [
+                "证书",
+                cert ? (
+                  <span className={days < 14 ? "text-warning" : ""}>
+                    {new Date(cert).toLocaleDateString("zh-CN")}（剩 {days} 天）
+                  </span>
+                ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
+                  "申请中或未检测到"
+                ) : (
+                  "-"
+                ),
+              ],
+            ]}
+          />
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => setDialog("target")}>
+              {isRedirect ? "修改跳转" : "修改指向"}
             </Button>
-          )}
-          <Button variant="outline" size="sm" onClick={() => setRedirectOpen(true)}>
-            跳转到这里
-          </Button>
-        </div>
-      </Panel>
-
-      {!cert && savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" && (
-        <CertProgress hostname={route.spec.hostname} />
-      )}
-
-      {route.probe && (
-        <Panel className="p-4 text-xs text-muted-foreground">
-          {ago(new Date(route.probe.at).toISOString())} 拨测：{route.probe.detail}
-          {!route.probe.ok && route.probe.fails > 1 ? `，连续 ${route.probe.fails} 次` : ""}
+            {!isRedirect && (
+              <Button variant="outline" size="sm" onClick={() => setAliasOpen(true)}>
+                加别名
+              </Button>
+            )}
+            <Button variant="outline" size="sm" onClick={() => setRedirectOpen(true)}>
+              跳转到这里
+            </Button>
+          </div>
         </Panel>
-      )}
+
+        <Panel className="p-4 space-y-2">
+          <h2 className="text-title font-semibold">备忘</h2>
+          <ResourceNote
+            path={`/api/routes/${encodeURIComponent(route.spec.hostname)}/note`}
+            value={route.note}
+          />
+        </Panel>
+      </div>
     </div>
   );
 

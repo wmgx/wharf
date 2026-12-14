@@ -35,90 +35,87 @@ export function Overview({ task, onRuns }: { task: TaskView; onRuns: () => void 
   const friendly = cronText(s.schedule);
 
   return (
-    <div className="space-y-4">
-      {s.kind === "ping" && task.ping_url && (
-        <Panel className="grid gap-2 p-4">
-          <p className="text-sm">脚本跑完后请求这个地址，没按时请求就会通知。</p>
-          {[task.ping_url, `${task.ping_url}/fail`].map((url) => (
-            <div key={url} className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 flex-1 break-all font-mono text-xs">{url}</span>
-              <CopyButton text={url} />
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+      <div className="lg:col-span-2 min-w-0 space-y-4">
+        {s.kind === "ping" && task.ping_url && (
+          <Panel className="grid gap-2 p-4">
+            <h2 className="text-title font-semibold">报到地址</h2>
+            {[task.ping_url, `${task.ping_url}/fail`].map((url) => (
+              <div key={url} className="flex min-w-0 items-center gap-2">
+                <span className="min-w-0 flex-1 break-all font-mono text-xs">{url}</span>
+                <CopyButton text={url} />
+              </div>
+            ))}
+            <div className="flex min-w-0 items-start gap-2">
+              <CodeBlock className="min-w-0 flex-1 break-all">
+                {`curl -fsS -m 10 ${task.ping_url}`}
+              </CodeBlock>
+              <CopyButton text={`curl -fsS -m 10 ${task.ping_url}`} />
             </div>
-          ))}
-          <div className="flex min-w-0 items-start gap-2">
-            <CodeBlock className="min-w-0 flex-1 break-all">
-              {`curl -fsS -m 10 ${task.ping_url}`}
-            </CodeBlock>
-            <CopyButton text={`curl -fsS -m 10 ${task.ping_url}`} />
+          </Panel>
+        )}
+        {s.kind === "script" && task.hook_url && (
+          <Panel className="grid gap-2 p-4">
+            <h2 className="text-title font-semibold">触发地址</h2>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 flex-1 break-all font-mono text-xs">{task.hook_url}</span>
+              <CopyButton text={task.hook_url} />
+            </div>
+            {!task.hook_url.startsWith("https://") && (
+              <span className="text-xs text-muted-foreground">控制面还没有公网域名，外部调不到</span>
+            )}
+          </Panel>
+        )}
+        {((s.kind === "script" && (s.code || s.deps)) || (s.kind !== "ping" && s.kind !== "script" && s.command)) && (
+          <Panel className="p-4 space-y-3">
+            <h2 className="text-title font-semibold">{s.kind === "script" ? "脚本内容" : "执行命令"}</h2>
+            {s.kind === "script" && s.deps && (
+              <div className="space-y-1">
+                <div className="text-meta text-muted-foreground">依赖</div>
+                <CodeBlock className="whitespace-pre-wrap break-all">{s.deps}</CodeBlock>
+              </div>
+            )}
+            {s.kind === "script" ? (
+              <CodeBlock className="max-h-80 whitespace-pre-wrap break-all">{s.code}</CodeBlock>
+            ) : (
+              s.command && (
+                <CodeBlock className="max-h-40 whitespace-pre-wrap break-all">{s.command}</CodeBlock>
+              )
+            )}
+          </Panel>
+        )}
+        {!!data?.length && (
+          <div>
+            <SectionTitle
+              action={
+                <Button variant="ghost" size="xs" onClick={onRuns}>
+                  全部
+                </Button>
+              }
+            >
+              最近 5 次
+            </SectionTitle>
+            <Rows>
+              {data.slice(0, 5).map((r) => (
+                <Row key={r.id} onClick={onRuns}>
+                  <StatusBadge tone={STATUS[r.status][0]}>{STATUS[r.status][1]}</StatusBadge>
+                  <span>{new Date(r.started_at).toLocaleString("zh-CN")}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {r.ended_at
+                      ? `${Math.round((new Date(r.ended_at).getTime() - new Date(r.started_at).getTime()) / 1000)} 秒`
+                      : "-"}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    {triggers[r.trigger] ?? r.trigger}
+                  </span>
+                </Row>
+              ))}
+            </Rows>
           </div>
-        </Panel>
-      )}
-      {s.kind === "script" && task.hook_url && (
-        <Panel className="grid gap-2 p-4">
-          <span className="text-sm font-medium">触发地址</span>
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="min-w-0 flex-1 break-all font-mono text-xs">{task.hook_url}</span>
-            <CopyButton text={task.hook_url} />
-          </div>
-          {!task.hook_url.startsWith("https://") && (
-            <span className="text-xs text-muted-foreground">控制面还没有公网域名，外部调不到</span>
-          )}
-        </Panel>
-      )}
-      <Panel className="p-4">
-        <Facts
-          items={[
-            ["形式", KIND[s.kind]],
-            ["在哪", where(task)],
-            [
-              "时间",
-              !s.schedule ? (
-                "不定时"
-              ) : (
-                <>
-                  {friendly && <span>{friendly} </span>}
-                  <span className="font-mono text-xs text-muted-foreground">{s.schedule}</span>{" "}
-                  <span className="text-xs text-muted-foreground">北京时间</span>
-                </>
-              ),
-            ],
-            [
-              "下次",
-              !s.enabled ? "-" : task.next_at ? new Date(task.next_at).toLocaleString("zh-CN") : "-",
-            ],
-            ["超时", s.kind === "ping" ? `宽限 ${s.grace_mins} 分钟` : `${s.timeout_secs} 秒`],
-            ["失败时通知", s.notify ? "是" : "否"],
-            [
-              "服务",
-              s.kind === "exec" && (
-                <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">
-                  {s.service}
-                </Link>
-              ),
-            ],
-            [
-              "运行环境",
-              s.kind === "script" && ({ python: "Python", node: "Node", shell: "Shell" }[s.runtime]),
-            ],
-            ["镜像", (s.kind === "container" || s.kind === "script") && s.image],
-            ["持久目录", s.kind === "script" && (task.data_bytes == null ? "未知" : `${task.data_bytes} 字节`)],
-            ["依赖", s.kind === "script" && s.deps && <CodeBlock className="whitespace-pre-wrap break-all">{s.deps}</CodeBlock>],
-            ["代码", s.kind === "script" && <CodeBlock className="max-h-80 whitespace-pre-wrap break-all">{s.code}</CodeBlock>],
-            [
-              "命令",
-              s.kind !== "ping" &&
-                s.kind !== "script" &&
-                s.command && (
-                  <CodeBlock className="max-h-40 whitespace-pre-wrap break-all">{s.command}</CodeBlock>
-                ),
-            ],
-          ]}
-        />
-      </Panel>
-      {s.kind === "script" && recent.length > 0 && (
-        <div>
-          <SectionTitle>最近 {recent.length} 次运行</SectionTitle>
-          <Panel className="p-4">
+        )}
+        {s.kind === "script" && recent.length > 0 && (
+          <Panel className="p-4 space-y-3">
+            <h2 className="text-title font-semibold">最近 {recent.length} 次统计</h2>
             <Facts
               items={[
                 ["运行次数", String(recent.length)],
@@ -137,37 +134,52 @@ export function Overview({ task, onRuns }: { task: TaskView; onRuns: () => void 
               ]}
             />
           </Panel>
-        </div>
-      )}
-      {!!data?.length && (
-        <div>
-          <SectionTitle
-            action={
-              <Button variant="ghost" size="xs" onClick={onRuns}>
-                全部
-              </Button>
-            }
-          >
-            最近 5 次
-          </SectionTitle>
-          <Rows>
-            {data.slice(0, 5).map((r) => (
-              <Row key={r.id} onClick={onRuns}>
-                <StatusBadge tone={STATUS[r.status][0]}>{STATUS[r.status][1]}</StatusBadge>
-                <span>{new Date(r.started_at).toLocaleString("zh-CN")}</span>
-                <span className="text-xs text-muted-foreground">
-                  {r.ended_at
-                    ? `${Math.round((new Date(r.ended_at).getTime() - new Date(r.started_at).getTime()) / 1000)} 秒`
-                    : "-"}
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  {triggers[r.trigger] ?? r.trigger}
-                </span>
-              </Row>
-            ))}
-          </Rows>
-        </div>
-      )}
+        )}
+      </div>
+
+      <div className="min-w-0 space-y-4">
+        <Panel className="p-4 space-y-3">
+          <h2 className="text-title font-semibold">基本信息</h2>
+          <Facts
+            items={[
+              ["形式", KIND[s.kind]],
+              ["在哪", where(task)],
+              [
+                "时间",
+                !s.schedule ? (
+                  "不定时"
+                ) : (
+                  <>
+                    {friendly && <span>{friendly} </span>}
+                    <span className="font-mono text-xs text-muted-foreground">{s.schedule}</span>{" "}
+                    <span className="text-xs text-muted-foreground">北京时间</span>
+                  </>
+                ),
+              ],
+              [
+                "下次",
+                !s.enabled ? "-" : task.next_at ? new Date(task.next_at).toLocaleString("zh-CN") : "-",
+              ],
+              ["超时", s.kind === "ping" ? `宽限 ${s.grace_mins} 分钟` : `${s.timeout_secs} 秒`],
+              ["失败时通知", s.notify ? "是" : "否"],
+              [
+                "服务",
+                s.kind === "exec" && (
+                  <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">
+                    {s.service}
+                  </Link>
+                ),
+              ],
+              [
+                "运行环境",
+                s.kind === "script" && ({ python: "Python", node: "Node", shell: "Shell" }[s.runtime]),
+              ],
+              ["镜像", (s.kind === "container" || s.kind === "script") && s.image],
+              ["持久目录", s.kind === "script" && (task.data_bytes == null ? "未知" : `${task.data_bytes} 字节`)],
+            ]}
+          />
+        </Panel>
+      </div>
     </div>
   );
 }

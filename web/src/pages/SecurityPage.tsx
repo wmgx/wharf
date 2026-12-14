@@ -104,7 +104,7 @@ function VarsPanel() {
         fill
         rows={filtered}
         rowKey={(v) => v.name}
-        empty={<EmptyState title="暂无公开变量" description="服务配置可通过 {{变量名}} 引用明文变量" />}
+        empty={<EmptyState title="暂无公开变量" />}
         cols={[
           { key: "name", header: "变量名", cell: (v) => <span className="font-mono font-medium">{v.name}</span> },
           {

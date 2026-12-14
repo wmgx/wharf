@@ -163,10 +163,12 @@ export function TasksPage() {
         title="定时任务"
         count={data?.length}
         actions={
-          <Button type="button" size="sm" onClick={() => setCreating(true)}>
-            <PlusIcon className="size-4" />
-            新建任务
-          </Button>
+          active !== "runtimes" ? (
+            <Button type="button" size="sm" onClick={() => setCreating(true)}>
+              <PlusIcon className="size-4" />
+              新建任务
+            </Button>
+          ) : undefined
         }
       >
         <Tabs value={active} onValueChange={(v) => {
@@ -181,72 +183,74 @@ export function TasksPage() {
         </Tabs>
       </PageHeader>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <Segmented
-          value={st}
-          onChange={setSt}
-          options={[
-            ["all", "全部"],
-            ["failed", "失败"],
-            ...(active === "schedule" ? [] : [["off", "停用"] as [StatusFilter, string]]),
-          ]}
-        />
-        <div className="relative w-full sm:w-72">
-          <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <Input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            aria-label="搜索任务、服务或服务器"
-            placeholder="搜索任务、服务或服务器"
-            className="h-8 pl-8 text-body"
+      {active !== "runtimes" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented
+            value={st}
+            onChange={setSt}
+            options={[
+              ["all", "全部"],
+              ["failed", "失败"],
+              ...(active === "schedule" ? [] : [["off", "停用"] as [StatusFilter, string]]),
+            ]}
           />
-        </div>
-        <AppSelect
-          ariaLabel="筛选服务器"
-          value={srv}
-          onValueChange={setSrv}
-          className="w-36 font-mono"
-          options={serverChoices}
-        />
-        {active === "list" && picked.length > 0 && (
-          <span className="ml-auto flex flex-wrap items-center gap-1.5 text-body">
-            <span className="text-muted-foreground tabular-nums">
-              已选 {picked.length}
-              {hiddenCount > 0 ? ` · 筛选外 ${hiddenCount} 条` : ""}
+          <div className="relative w-full sm:w-72">
+            <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              aria-label="搜索任务、服务或服务器"
+              placeholder="搜索任务、服务或服务器"
+              className="h-8 pl-8 text-body"
+            />
+          </div>
+          <AppSelect
+            ariaLabel="筛选服务器"
+            value={srv}
+            onValueChange={setSrv}
+            className="w-36 font-mono"
+            options={serverChoices}
+          />
+          {active === "list" && picked.length > 0 && (
+            <span className="ml-auto flex flex-wrap items-center gap-1.5 text-body">
+              <span className="text-muted-foreground tabular-nums">
+                已选 {picked.length}
+                {hiddenCount > 0 ? ` · 筛选外 ${hiddenCount} 条` : ""}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!runnable.length || busyBatch}
+                onClick={runBatch}
+              >
+                运行
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busyBatch}
+                onClick={() => toggleBatch(false)}
+              >
+                停用
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busyBatch}
+                onClick={() => toggleBatch(true)}
+              >
+                启用
+              </Button>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setPicked([])}>
+                取消
+              </Button>
             </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!runnable.length || busyBatch}
-              onClick={runBatch}
-            >
-              运行
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busyBatch}
-              onClick={() => toggleBatch(false)}
-            >
-              停用
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busyBatch}
-              onClick={() => toggleBatch(true)}
-            >
-              启用
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setPicked([])}>
-              取消
-            </Button>
-          </span>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <ErrorNote error={error} />
 

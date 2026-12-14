@@ -282,189 +282,198 @@ export function GatewayDetail({
   );
 
   const overviewBody = (
-    <div className="space-y-4">
-      <Facts
-        items={[
-          ["服务器", <ServerTag name={g.spec.server} />],
-          [
-            "默认入口",
-            g.spec.default ? (
-              "是"
-            ) : (
-              <Button
-                variant="outline"
-                size="xs"
-                onClick={() => {
-                  const old = status?.gateways.find((x) => x.spec.default && x.name !== g.name);
-                  actions.plan({
-                    title: `把 ${g.name} 设为默认入口`,
-                    changes: [
-                      ...(old
-                        ? [
-                            {
-                              op: "upsert_gateway" as const,
-                              name: old.name,
-                              spec: { ...old.spec, default: undefined },
-                            },
-                          ]
-                        : []),
-                      {
-                        op: "upsert_gateway" as const,
-                        name: g.name,
-                        spec: { ...g.spec, default: true },
-                      },
-                    ],
-                  });
-                }}
-              >
-                设为默认
-              </Button>
-            ),
-          ],
-          [
-            "类型",
-            g.spec.kind === "cloudflare_tunnel"
-              ? `Cloudflare 隧道（wharf-${g.name}）`
-              : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`,
-          ],
-          ["厂商账号", g.spec.kind === "cloudflare_tunnel" && g.spec.account],
-          [
-            "端口",
-            g.spec.kind === "caddy" && (
-              <span className="font-mono text-xs">
-                HTTP {g.spec.http_port ?? 80} · HTTPS {g.spec.https_port ?? 443}
-              </span>
-            ),
-          ],
-          ["错误页", g.spec.kind === "caddy" && <GatewayErrorPage g={g} />],
-          ["可信代理", g.spec.kind === "caddy" && <GatewayTrustedProxies g={g} />],
-          [
-            "泛域名证书",
-            g.spec.kind === "caddy" && g.spec.tls !== "off" && (
-              <div className="flex flex-wrap items-center gap-2">
-                {wildcard.length
-                  ? wildcard.map((z) => (
-                      <span key={z} className="inline-flex min-w-0 max-w-full items-center gap-1">
-                        <span className="break-all font-mono text-xs">*.{z}</span>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() =>
-                            saveWildcard(
-                              wildcard.filter((v) => v !== z),
-                              `关闭 *.${z} 的泛域名证书`,
-                            )
-                          }
-                        >
-                          关闭
-                        </Button>
-                      </span>
-                    ))
-                  : "没开"}
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={!hasZones}
-                  onClick={() => setWildcardOpen(true)}
-                >
-                  开启
-                </Button>
-              </div>
-            ),
-          ],
-        ]}
-      />
-
-      {g.spec.kind === "caddy" && (
-        <Panel className="flex flex-wrap items-center gap-2 p-3 text-xs">
-          <Button type="button" variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
-            <RefreshCwIcon className="size-3.5" />
-            轮换跨机链路凭据
-          </Button>
-          {(g.spec.tls ?? "auto") === "auto" && (
-            <Button type="button" variant="outline" size="sm" onClick={() => setOriginOpen(true)}>
-              <ShieldCheckIcon className="size-3.5" />
-              签发 Cloudflare 源站证书
-            </Button>
-          )}
-        </Panel>
-      )}
-
-      <SectionTitle>挂载域名（{g.routes.length}）</SectionTitle>
-      {g.routes.length ? (
-        <Rows>
-          {g.routes.map((hostname) => (
-            <Row key={hostname} onClick={() => onDomain(hostname)}>
-              <span className="min-w-0 flex-1 truncate font-mono text-xs">{hostname}</span>
-              <CertDays d={diagnosisOf(status, hostname)} />
-            </Row>
-          ))}
-        </Rows>
-      ) : (
-        <Empty>没有域名</Empty>
-      )}
-
-      {g.spec.kind === "caddy" && (
-        <>
-          <SectionTitle action={addForward}>四层转发（{forwards.length}）</SectionTitle>
-          {forwards.length ? (
+    <div className={fullPage ? "grid grid-cols-1 lg:grid-cols-3 gap-4 items-start" : "space-y-4"}>
+      <div className={fullPage ? "lg:col-span-2 min-w-0 space-y-4" : "space-y-4"}>
+        <div>
+          <SectionTitle>挂载域名（{g.routes.length}）</SectionTitle>
+          {g.routes.length ? (
             <Rows>
-              {forwards.map((f) => (
-                <Row key={`${!!f.udp}:${f.listen}`}>
-                  <span className="shrink-0 font-mono text-xs">
-                    :{f.listen}
-                    {f.udp ? "/udp" : ""}
-                  </span>
-                  <span className="text-muted-foreground">→</span>
-                  <span className="min-w-0 flex-1 break-all font-mono text-xs">
-                    {f.service ? `${f.service}${f.port ? `:${f.port}` : ""}` : f.upstream}
-                    {f.tls_host ? ` (SNI: ${f.tls_host})` : ""}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() =>
-                      saveForwards(
-                        forwards.filter(
-                          (v) => v.listen !== f.listen || !!v.udp !== !!f.udp,
-                        ),
-                        `移除 ${g.name} 的四层转发 :${f.listen}`,
-                      )
-                    }
-                  >
-                    移除
-                  </Button>
+              {g.routes.map((hostname) => (
+                <Row key={hostname} onClick={() => onDomain(hostname)}>
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{hostname}</span>
+                  <CertDays d={diagnosisOf(status, hostname)} />
                 </Row>
               ))}
             </Rows>
           ) : (
-            <Empty action={addForward}>还没有四层转发</Empty>
+            <Empty>没有域名</Empty>
           )}
-        </>
-      )}
+        </div>
 
-      {fullPage && (
-        <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4 text-sm">
-          <span className="text-muted-foreground">
-            {g.routes.length ? "先移除此入口挂载的所有域名，再删除入口" : "删除此入口（网关）"}
-          </span>
-          <Button
-            variant="outline"
-            className="text-destructive"
-            disabled={g.routes.length > 0}
-            onClick={() => {
-              onDone();
-              actions.plan({
-                title: `删除入口 ${g.name}`,
-                changes: [{ op: "remove_gateway", name: g.name }],
-              });
-            }}
-          >
-            <Trash2Icon className="size-4" />
-            删除入口
-          </Button>
+        {g.spec.kind === "caddy" && (
+          <div>
+            <SectionTitle action={addForward}>四层转发（{forwards.length}）</SectionTitle>
+            {forwards.length ? (
+              <Rows>
+                {forwards.map((f) => (
+                  <Row key={`${!!f.udp}:${f.listen}`}>
+                    <span className="shrink-0 font-mono text-xs">
+                      :{f.listen}
+                      {f.udp ? "/udp" : ""}
+                    </span>
+                    <span className="text-muted-foreground">→</span>
+                    <span className="min-w-0 flex-1 break-all font-mono text-xs">
+                      {f.service ? `${f.service}${f.port ? `:${f.port}` : ""}` : f.upstream}
+                      {f.tls_host ? ` (SNI: ${f.tls_host})` : ""}
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        saveForwards(
+                          forwards.filter(
+                            (v) => v.listen !== f.listen || !!v.udp !== !!f.udp,
+                          ),
+                          `移除 ${g.name} 的四层转发 :${f.listen}`,
+                        )
+                      }
+                    >
+                      移除
+                    </Button>
+                  </Row>
+                ))}
+              </Rows>
+            ) : (
+              <Empty action={addForward}>还没有四层转发</Empty>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="min-w-0 space-y-4">
+        <Panel className="p-4 space-y-3">
+          <h2 className="text-title font-semibold">基本信息</h2>
+          <Facts
+            items={[
+              ["服务器", <ServerTag name={g.spec.server} />],
+              [
+                "默认入口",
+                g.spec.default ? (
+                  "是"
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      const old = status?.gateways.find((x) => x.spec.default && x.name !== g.name);
+                      actions.plan({
+                        title: `把 ${g.name} 设为默认入口`,
+                        changes: [
+                          ...(old
+                            ? [
+                                {
+                                  op: "upsert_gateway" as const,
+                                  name: old.name,
+                                  spec: { ...old.spec, default: undefined },
+                                },
+                              ]
+                            : []),
+                          {
+                            op: "upsert_gateway" as const,
+                            name: g.name,
+                            spec: { ...g.spec, default: true },
+                          },
+                        ],
+                      });
+                    }}
+                  >
+                    设为默认
+                  </Button>
+                ),
+              ],
+              [
+                "类型",
+                g.spec.kind === "cloudflare_tunnel"
+                  ? `Cloudflare 隧道（wharf-${g.name}）`
+                  : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`,
+              ],
+              ["厂商账号", g.spec.kind === "cloudflare_tunnel" && g.spec.account],
+              [
+                "端口",
+                g.spec.kind === "caddy" && (
+                  <span className="font-mono text-xs">
+                    HTTP {g.spec.http_port ?? 80} · HTTPS {g.spec.https_port ?? 443}
+                  </span>
+                ),
+              ],
+              ["错误页", g.spec.kind === "caddy" && <GatewayErrorPage g={g} />],
+              ["可信代理", g.spec.kind === "caddy" && <GatewayTrustedProxies g={g} />],
+              [
+                "泛域名证书",
+                g.spec.kind === "caddy" && g.spec.tls !== "off" && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {wildcard.length
+                      ? wildcard.map((z) => (
+                          <span key={z} className="inline-flex min-w-0 max-w-full items-center gap-1">
+                            <span className="break-all font-mono text-xs">*.{z}</span>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() =>
+                                saveWildcard(
+                                  wildcard.filter((v) => v !== z),
+                                  `关闭 *.${z} 的泛域名证书`,
+                                )
+                              }
+                            >
+                              关闭
+                            </Button>
+                          </span>
+                        ))
+                      : "没开"}
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={!hasZones}
+                      onClick={() => setWildcardOpen(true)}
+                    >
+                      开启
+                    </Button>
+                  </div>
+                ),
+              ],
+            ]}
+          />
         </Panel>
-      )}
+
+        {g.spec.kind === "caddy" && (
+          <Panel className="flex flex-wrap items-center gap-2 p-3 text-xs">
+            <Button type="button" variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
+              <RefreshCwIcon className="size-3.5" />
+              轮换跨机链路凭据
+            </Button>
+            {(g.spec.tls ?? "auto") === "auto" && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setOriginOpen(true)}>
+                <ShieldCheckIcon className="size-3.5" />
+                签发 Cloudflare 源站证书
+              </Button>
+            )}
+          </Panel>
+        )}
+
+        {fullPage && (
+          <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4 text-sm">
+            <span className="text-muted-foreground">
+              {g.routes.length ? "先移除此入口挂载的所有域名，再删除入口" : "删除此入口（网关）"}
+            </span>
+            <Button
+              variant="outline"
+              className="text-destructive"
+              disabled={g.routes.length > 0}
+              onClick={() => {
+                onDone();
+                actions.plan({
+                  title: `删除入口 ${g.name}`,
+                  changes: [{ op: "remove_gateway", name: g.name }],
+                });
+              }}
+            >
+              <Trash2Icon className="size-4" />
+              删除入口
+            </Button>
+          </Panel>
+        )}
+      </div>
     </div>
   );
 

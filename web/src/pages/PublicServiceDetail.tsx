@@ -251,7 +251,6 @@ function PublicServiceDetailBody({
         {pub.bindings.length === 0 ? (
           <EmptyState
             title="尚无消费服务绑定"
-            description="绑定后会自动为目标服务分配隔离账号或资源，并注入脱敏引用环境变量。"
             action={
               <Button type="button" size="sm" onClick={() => setBindOpen(true)}>
                 立即绑定服务

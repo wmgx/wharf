@@ -402,32 +402,34 @@ export function AccountSecurityPage() {
 
   return (
     <div className="space-y-4">
-      <div id="two-factor" className="space-y-2">
-        <ErrorNote error={totpError} />
-        {totp && (
-          <Panel className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm sm:gap-3">
-            <h2 className="font-medium sm:w-36">两步验证（TOTP）</h2>
-            <span className="flex-1 whitespace-nowrap text-muted-foreground">
-              {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
-            </span>
-            <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
-              {totp.enabled ? "更换认证器" : "开启两步验证"}
-            </Button>
-            {totp.enabled && (
-              <>
-                <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
-                  重新生成恢复码
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
-                  关闭
-                </Button>
-              </>
-            )}
-          </Panel>
-        )}
-      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+        <div id="two-factor" className="space-y-2">
+          <ErrorNote error={totpError} />
+          {totp && (
+            <Panel className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm sm:gap-3">
+              <h2 className="font-medium sm:w-36">两步验证（TOTP）</h2>
+              <span className="flex-1 whitespace-nowrap text-muted-foreground">
+                {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
+              </span>
+              <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
+                {totp.enabled ? "更换认证器" : "开启两步验证"}
+              </Button>
+              {totp.enabled && (
+                <>
+                  <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
+                    重新生成恢复码
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
+                    关闭
+                  </Button>
+                </>
+              )}
+            </Panel>
+          )}
+        </div>
 
-      <VaultPanel />
+        <VaultPanel />
+      </div>
 
       <div className="space-y-2">
         <SectionTitle

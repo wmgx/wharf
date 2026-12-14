@@ -35,7 +35,7 @@ function durationText(from?: string, to?: string): string {
 
 type RunFilter = "all" | Run["status"];
 
-export function ObserveRunsPanel({ navigation }: { navigation: ReactNode }) {
+export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
   const actions = useActions();
   const { data, error, refresh } = usePoll<Run[]>("/api/runs?limit=100", 5000);
   const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);

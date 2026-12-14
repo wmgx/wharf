@@ -418,7 +418,10 @@ export function NotesPage() {
                 setQuery("");
               }}>未完成交接 {openHandoffs}</Button>
             )}
-            <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "handoff" : kindFilter)}>
+            <Button type="button" variant="outline" size="sm" onClick={() => openNew("handoff")}>
+              记交接
+            </Button>
+            <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "decision" : kindFilter)}>
               <PlusIcon className="size-4" />
               新建记录
             </Button>
@@ -426,15 +429,16 @@ export function NotesPage() {
         }
       />
 
-      <details className="rounded-xl border bg-card px-4 py-3 text-body shadow-xs">
-        <summary className="cursor-pointer font-medium">
-          全局备忘
-          {globalNote?.updated_at && (
-            <span className="ml-3 text-xs font-normal text-muted-foreground">更新于 {ago(globalNote.updated_at)}</span>
-          )}
-        </summary>
+      <Panel className="p-4 space-y-2 text-body">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-title font-semibold">AI 开局会读到的</span>
+          <div className="flex items-center gap-2 text-meta text-muted-foreground">
+            {openHandoffs > 0 && <span>未关闭交接 {openHandoffs} 条</span>}
+            {globalNote?.updated_at && <span>全局备忘更新于 {ago(globalNote.updated_at)}</span>}
+          </div>
+        </div>
         <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
-      </details>
+      </Panel>
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="max-w-full overflow-x-auto">
@@ -483,7 +487,7 @@ export function NotesPage() {
           }
         />
       ) : (
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
           {rows.map((item) => {
             const highlighted = highlightId === item.id;
             return (

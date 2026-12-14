@@ -84,9 +84,9 @@ export function ObservePage() {
         </Tabs>
       </PageHeader>
 
-      {section === "runs" && tab !== "runs" && recordsNav}
+      {section === "runs" && recordsNav}
 
-      {tab === "runs" && <ObserveRunsPanel navigation={recordsNav} />}
+      {tab === "runs" && <ObserveRunsPanel />}
       {tab === "audit" && <ObserveAuditPanel />}
       {tab === "plans" && <ObservePlansPanel />}
       {tab === "logs" && <ObserveLogsPanel />}

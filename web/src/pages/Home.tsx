@@ -192,9 +192,10 @@ export function Home() {
                       onClick={() => guardedNavigate(it.detailPath)}
                       aria-label={`管理 ${it.displayName}`}
                       title="管理"
-                      className="grid place-items-center size-8 md:size-6 rounded text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-60 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
                     >
-                      <SlidersHorizontal className="size-3.5" />
+                      <SlidersHorizontal className="size-3" />
+                      <span>管理</span>
                     </button>
                     <Tip text={it.text}>
                       <span className="pb-0.5">
@@ -221,6 +222,9 @@ export function Home() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{entry.groupName}</span>
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-px text-[11px] tabular-nums text-muted-foreground">
+                          {entry.members.length} 台
+                        </span>
                         <ChevronDown className={cn("size-3.5 text-muted-foreground transition-transform shrink-0", isOpen && "rotate-180 text-foreground")} />
                       </div>
                       <div
@@ -237,7 +241,7 @@ export function Home() {
                     <button
                       type="button"
                       onClick={() => guardedNavigate(entry.managePath)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-60 md:group-hover:opacity-100 transition-opacity cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity cursor-pointer"
                     >
                       <SlidersHorizontal className="size-3" />
                       <span>管理</span>
@@ -251,7 +255,7 @@ export function Home() {
                 {isOpen && (
                   <div className="absolute left-0 top-full mt-1.5 z-40 w-80 max-w-[90vw] rounded-xl border bg-popover text-popover-foreground shadow-xl overflow-hidden">
                     <div className="px-3 py-2 border-b bg-muted/40 flex items-center justify-between text-xs">
-                      <span className="font-medium">{entry.groupName}</span>
+                      <span className="font-medium">{entry.groupName}（{entry.members.length} 台）</span>
                       <button type="button" onClick={() => setOpenGroup(null)} aria-label="关闭分组" className="text-muted-foreground hover:text-foreground cursor-pointer">
                         <X className="size-3.5" />
                       </button>
@@ -374,7 +378,7 @@ export function Home() {
           className="w-full rounded-xl border bg-card px-3.5 py-2.5 flex items-center justify-between gap-3 text-left text-xs hover:bg-accent/50 cursor-pointer"
         >
           <span className="min-w-0 truncate">
-            <span className="font-medium">未关闭交接</span>
+            <span className="font-medium">未关闭交接 {handoffs.length} 条</span>
             <span className="text-muted-foreground"> · {handoffs[0].summary}</span>
           </span>
           <span className="text-muted-foreground shrink-0">去看看</span>
