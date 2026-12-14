@@ -12,23 +12,25 @@ import type { SecretView } from "@/types";
 export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy";
 
 const C = {
-  comment: "text-muted-foreground italic",
-  key: "text-foreground font-medium",
+  comment: "text-muted-foreground/80 italic",
+  key: "text-sky-600 dark:text-sky-400 font-medium",
   strong: "text-sky-700 dark:text-sky-400 font-semibold",
-  string: "text-emerald-700 dark:text-emerald-400",
-  number: "text-amber-700 dark:text-amber-400",
-  variable: "text-amber-700 dark:text-amber-400",
-  secret: "text-amber-700 dark:text-amber-400",
-  keyword: "text-fuchsia-700 dark:text-fuchsia-400",
+  string: "text-emerald-600 dark:text-emerald-400",
+  number: "text-amber-600 dark:text-amber-400 font-medium",
+  variable: "text-violet-600 dark:text-violet-400",
+  secret: "text-warning font-semibold bg-warning/10 rounded px-0.5",
+  keyword: "text-violet-600 dark:text-violet-400 font-medium",
   command: "text-sky-700 dark:text-sky-400 font-medium",
   bad: "underline decoration-destructive decoration-wavy underline-offset-4",
 } as const;
 
 type Rule = [RegExp, keyof typeof C | ((m: RegExpExecArray) => ReactNode[])];
 
-const SECRET: Rule = [/\[\[[A-Za-z0-9_-]+\]\]/y, "secret"];
+const SECRET: Rule = [/\[\[[@\w.:-]+\]\]/y, "secret"];
 const VAR: Rule = [/\$\{[^}\s]*\}|\$[A-Za-z_][A-Za-z0-9_]*/y, "variable"];
 const STRING: Rule = [/"(?:\\.|[^"\\])*"|'[^']*'/y, "string"];
+const BOOL: Rule = [/\b(?:true|false|null)\b/y, "keyword"];
+const URL_VAL: Rule = [/https?:\/\/[^\s#]+/y, "string"];
 
 const SHELL_KW = /^(?:if|then|else|elif|fi|for|in|do|done|while|case|esac|exec|export|set|cd|source|function|return)$/;
 
@@ -36,7 +38,7 @@ const SHELL_KW = /^(?:if|then|else|elif|fi|for|in|do|done|while|case|esac|exec|e
 const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
   yaml: {
     lineStart: [[/(-\s+)?([\w.-]+)(:)(?=\s|$)/y, (m) => [m[1] ?? "", span(["ports", "volumes", "image", "services"].includes(m[2]) ? "strong" : "key", m[2]), ":"]]],
-    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, [/\b\d+(?:\.\d+)?(?::\d+)*(?:\/(?:tcp|udp))?\b/y, "number"]],
+    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, URL_VAL, BOOL, [/\b\d+(?:\.\d+)?(?::\d+)*(?:\/(?:tcp|udp))?\b/y, "number"]],
   },
   dockerfile: {
     lineStart: [[/[A-Za-z]+(?=\s)/y, (m) => [span(/^(FROM|RUN|CMD|COPY|ADD|WORKDIR|ENV|ARG|EXPOSE|ENTRYPOINT|USER|VOLUME|LABEL|HEALTHCHECK|SHELL|ONBUILD|STOPSIGNAL)$/i.test(m[0]) ? "keyword" : "bad", m[0])]]],
@@ -65,7 +67,7 @@ const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
       [/(export\s+)?([A-Za-z_][A-Za-z0-9_.]*)(=)/y, (m) => [m[1] ? span("keyword", m[1]) : "", span("key", m[2]), m[3]]],
       [/[^=\n]+(?:=|$)/y, "bad"],
     ],
-    inline: [SECRET, VAR],
+    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, URL_VAL, BOOL, [/\b\d+(?:\.\d+)?\b/y, "number"]],
   },
 };
 

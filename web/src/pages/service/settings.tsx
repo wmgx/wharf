@@ -9,6 +9,7 @@ import {
   FORM_SECTION,
   type AnchorSection,
 } from "@/components/AnchorSettingsLayout";
+import { AppSelect } from "@/components/AppSelect";
 import { BuildEditor } from "@/components/build-editor";
 import { CodeBlock } from "@/components/CodeHighlight";
 import { CodeEditor } from "@/components/code-editor";
@@ -548,20 +549,21 @@ function SettingsFields({
         <Panel className="grid gap-3 p-4">
           {!isCompose && (
             <Field label="局域网绑定" htmlFor="service-lan">
-              <select
-                id="service-lan"
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
-                value={draft.lan == null ? "" : String(draft.lan)}
-                onChange={(e) =>
+              <AppSelect
+                ariaLabel="局域网绑定"
+                className="h-9 w-full sm:w-64"
+                value={draft.lan == null ? "inherit" : String(draft.lan)}
+                onValueChange={(v) =>
                   set({
-                    lan: e.target.value ? e.target.value === "true" : undefined,
+                    lan: v === "inherit" ? undefined : v === "true",
                   })
                 }
-              >
-                <option value="">继承服务器</option>
-                <option value="true">启用</option>
-                <option value="false">关闭</option>
-              </select>
+                options={[
+                  { value: "inherit", label: "继承服务器" },
+                  { value: "true", label: "启用" },
+                  { value: "false", label: "关闭" },
+                ]}
+              />
             </Field>
           )}
           <PortsEditor
@@ -589,28 +591,25 @@ function SettingsFields({
         <Panel className="grid gap-3 p-4">
           {isCompose && composeInfo.services.length > 1 && (
             <Field label="作用的容器" htmlFor="service-container">
-              <select
-                id="service-container"
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
-                value={draft.container ?? ""}
-                onChange={(e) =>
-                  set({ container: e.target.value || undefined })
+              <AppSelect
+                ariaLabel="作用的容器"
+                className="h-9 w-full sm:w-64"
+                value={draft.container ?? "__none__"}
+                onValueChange={(v) =>
+                  set({ container: v === "__none__" ? undefined : v })
                 }
-              >
-                <option value="">选择容器</option>
-                {composeInfo.services.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "__none__", label: "选择容器" },
+                  ...composeInfo.services.map((c) => ({ value: c, label: c })),
+                ]}
+              />
             </Field>
           )}
           <Field
             label={
               isCompose
-                ? "环境变量（部署时注入到目标容器，勿与 compose 已有键重复）"
-                : "环境变量"
+                ? "注入到目标容器的环境变量（勿与 compose 已有键重复）"
+                : undefined
             }
             htmlFor="service-env"
           >
@@ -641,17 +640,19 @@ function SettingsFields({
 
       <section id="svc-sec-files" className={FORM_SECTION}>
         <h2 className="text-title font-semibold mb-2">配置文件</h2>
-        <ConfigFiles
-          files={files}
-          onChange={(next) =>
-            set({ files: next.length ? next : undefined })
-          }
-        />
-        {!files.every((f) => filePathOk(f.path)) && (
-          <p className="mt-1 text-meta text-destructive">
-            配置文件路径必须为容器内绝对路径且不能重复
-          </p>
-        )}
+        <Panel className="p-4 space-y-2">
+          <ConfigFiles
+            files={files}
+            onChange={(next) =>
+              set({ files: next.length ? next : undefined })
+            }
+          />
+          {!files.every((f) => filePathOk(f.path)) && (
+            <p className="text-meta text-destructive">
+              配置文件路径必须为容器内绝对路径且不能重复
+            </p>
+          )}
+        </Panel>
       </section>
 
       <section id="svc-sec-limits" className={FORM_SECTION}>
@@ -672,21 +673,16 @@ function SettingsFields({
           {isCompose && (
             <div className="sm:col-span-2">
               <Field label="目标容器" htmlFor="limits-component">
-                <select
-                  id="limits-component"
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm sm:w-64"
+                <AppSelect
+                  ariaLabel="目标容器"
+                  className="h-9 w-full sm:w-64"
                   value={component}
-                  onChange={(e) => {
-                    setSelectedComponent(e.target.value);
+                  onValueChange={(v) => {
+                    setSelectedComponent(v);
                     setLimitText(null);
                   }}
-                >
-                  {composeInfo.services.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
+                  options={composeInfo.services.map((c) => ({ value: c, label: c }))}
+                />
               </Field>
             </div>
           )}

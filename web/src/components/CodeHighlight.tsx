@@ -54,7 +54,7 @@ function highlightInlineValues(text: string): React.ReactNode {
     } else if (/^(true|false|null)$/.test(token)) {
       cls = "text-violet-600 dark:text-violet-400 font-medium";
     } else {
-      cls = "text-info font-medium";
+      cls = "text-amber-600 dark:text-amber-400 font-medium";
     }
     nodes.push(
       <span key={k++} className={cls}>

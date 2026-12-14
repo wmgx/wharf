@@ -1,5 +1,6 @@
 import { CheckIcon, ChevronsUpDownIcon, PlusIcon, XIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { AppSelect } from "@/components/AppSelect";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Input } from "@/components/ui/input";
@@ -74,10 +75,16 @@ export function PortsEditor({ ports, onChange, compose = false }: { ports: PortS
           </label>
           <label className="grid gap-1">
             协议
-            <select aria-label="端口协议" className="h-9 shrink-0 rounded-md border bg-background px-2 text-sm text-foreground" value={p.udp ? "udp" : "tcp"} onChange={(e) => set(i, { udp: e.target.value === "udp" || undefined })}>
-              <option value="tcp">TCP</option>
-              <option value="udp">UDP</option>
-            </select>
+            <AppSelect
+              ariaLabel="端口协议"
+              className="h-9 w-24 shrink-0"
+              value={p.udp ? "udp" : "tcp"}
+              onValueChange={(v) => set(i, { udp: v === "udp" || undefined })}
+              options={[
+                { value: "tcp", label: "TCP" },
+                { value: "udp", label: "UDP" },
+              ]}
+            />
           </label>
           <Button type="button" variant="ghost" size="icon" aria-label="移除端口" onClick={() => onChange(ports.filter((_, j) => j !== i))}>
             <XIcon />

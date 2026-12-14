@@ -1,9 +1,11 @@
 import {
+  ArrowRightLeftIcon,
   ArrowUpCircleIcon,
   ArrowUpRightIcon,
   CopyIcon,
   DownloadIcon,
   HammerIcon,
+  HistoryIcon,
   MoreHorizontalIcon,
   PackageIcon,
   PencilIcon,
@@ -506,6 +508,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       复制服务
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setTab("history")}>
+                      <HistoryIcon className="size-3.5 mr-1.5" />
                       服务事件与版本
                     </DropdownMenuItem>
                     {isGitBuild && (
@@ -542,6 +545,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       调整镜像与参数
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => actions.move(svc)}>
+                      <ArrowRightLeftIcon className="size-3.5 mr-1.5" />
                       迁移到其他服务器
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
@@ -585,7 +589,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                 <TabsTrigger key={t.id} value={t.id}>
                   <span>{t.label}</span>
                   {t.id === "settings" && changedFields.length > 0 && (
-                    <span className="ml-1.5 size-1.5 rounded-full bg-warning" />
+                    <span className="ml-1.5 size-1.5 rounded-full bg-primary" />
                   )}
                 </TabsTrigger>
               ))}

@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import {
+  CheckIcon,
   ExternalLinkIcon,
   MoreHorizontalIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -292,6 +294,7 @@ function EdgeDetailBody({
                     disabled={!app.spec.source || busy}
                     onSelect={() => void redeploy()}
                   >
+                    <RefreshCwIcon className="size-3.5 mr-1.5" />
                     重新部署
                   </DropdownMenuItem>
                   {app.spec.kind === "worker" && (
@@ -308,6 +311,7 @@ function EdgeDetailBody({
                         setSplitOpen(true);
                       }}
                     >
+                      <SlidersHorizontalIcon className="size-3.5 mr-1.5" />
                       灰度流量分配
                     </DropdownMenuItem>
                   )}
@@ -315,6 +319,7 @@ function EdgeDetailBody({
                     disabled={!app.drift || busy}
                     onSelect={() => void acceptRemote()}
                   >
+                    <CheckIcon className="size-3.5 mr-1.5" />
                     接受远端改动
                   </DropdownMenuItem>
                   <DropdownMenuItem
