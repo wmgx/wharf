@@ -92,7 +92,7 @@ function SettingsFields({
   const [env, setEnv] = useState(formatEnv(draft.env));
   const [ports, setPorts] = useState<PortSpec[]>(() =>
     isCompose && !draft.ports?.length
-      ? composePorts(parseCompose(compose))
+      ? composePorts(composeInfo)
       : (draft.ports ?? []),
   );
   const [how, setHow] = useState<BuildHow>(howOf(build));

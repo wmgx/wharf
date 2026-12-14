@@ -79,16 +79,20 @@ export function NewPublicServiceDialog({
   const [llmTokenSecret, setLlmTokenSecret] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState("");
 
-  const secretOptions = useMemo(
-    () => [
-      { value: "__none__", label: "不指定密钥" },
-      ...(secrets ?? [])
+  const availableSecrets = useMemo(
+    () =>
+      (secrets ?? [])
         .filter((s) => !s.name.startsWith("PUBSVC_"))
         .map((s) => ({ value: s.name, label: s.name })),
-    ],
     [secrets],
   );
+  const secretOptions = useMemo(
+    () => [{ value: "__none__", label: "不指定密钥" }, ...availableSecrets],
+    [availableSecrets],
+  );
+  const requiredSecretOptions = availableSecrets;
 
   const pickedService = services.find((s) => s.name === (service || services[0]?.name));
   const portOptions = useMemo(
@@ -106,14 +110,19 @@ export function NewPublicServiceDialog({
   const effectiveSourceMode: SourceMode = serviceOnlyKind ? "service" : sourceMode;
 
   const submit = async () => {
+    setFormError("");
     const clean = toName(name);
     if (!clean) {
-      toast.error("请填写有效的公共服务名称（小写字母、数字和短横线）");
+      const msg = "请填写有效的公共服务名称（小写字母、数字和短横线）";
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     const targetService = service || services[0]?.name || "";
     if (effectiveSourceMode === "service" && !targetService) {
-      toast.error("请选择一个已有 Wharf 服务作为提供方");
+      const msg = "请选择一个已有 Wharf 服务作为提供方";
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
 
@@ -134,7 +143,15 @@ export function NewPublicServiceDialog({
       };
     } else if (kind === "s3") {
       if (effectiveSourceMode === "external" && !s3Endpoint.trim()) {
-        toast.error("外部 S3 提供方需填写 Endpoint 地址");
+        const msg = "外部 S3 提供方需填写 Endpoint 地址";
+        setFormError(msg);
+        toast.error(msg);
+        return;
+      }
+      if (!s3AkSecret || s3AkSecret === "__none__" || !s3SkSecret || s3SkSecret === "__none__") {
+        const msg = "S3（SigV4 模式）必须指定 Access Key 密钥与 Secret Key 密钥名称";
+        setFormError(msg);
+        toast.error(msg);
         return;
       }
       config = {
@@ -142,12 +159,14 @@ export function NewPublicServiceDialog({
         ...(s3Endpoint.trim() ? { endpoint: s3Endpoint.trim() } : {}),
         region: s3Region.trim() || "us-east-1",
         bucket_prefix: s3Prefix.trim() || "wharf-",
-        ...(s3AkSecret && s3AkSecret !== "__none__" ? { access_key_secret: s3AkSecret } : {}),
-        ...(s3SkSecret && s3SkSecret !== "__none__" ? { secret_key_secret: s3SkSecret } : {}),
+        access_key_secret: s3AkSecret,
+        secret_key_secret: s3SkSecret,
       };
     } else if (kind === "smtp") {
       if (effectiveSourceMode === "external" && !smtpHost.trim()) {
-        toast.error("外部 SMTP 提供方需填写 Host");
+        const msg = "外部 SMTP 提供方需填写 Host";
+        setFormError(msg);
+        toast.error(msg);
         return;
       }
       const parsedPort = smtpPort.trim() ? Number(smtpPort.trim()) : undefined;
@@ -161,11 +180,15 @@ export function NewPublicServiceDialog({
       };
     } else {
       if (!llmTokenSecret || llmTokenSecret === "__none__") {
-        toast.error("LLM 提供方需选择管理员 Token 密钥名");
+        const msg = "LLM 提供方需选择管理员 Token 密钥名";
+        setFormError(msg);
+        toast.error(msg);
         return;
       }
       if (effectiveSourceMode === "external" && !llmEndpoint.trim()) {
-        toast.error("外部 LLM 提供方需填写 Endpoint 地址");
+        const msg = "外部 LLM 提供方需填写 Endpoint 地址";
+        setFormError(msg);
+        toast.error(msg);
         return;
       }
       config = {
@@ -211,7 +234,14 @@ export function NewPublicServiceDialog({
           <div className="space-y-2">
             <span className="text-sm font-medium">服务类型</span>
             <div className="overflow-x-auto no-scrollbar">
-              <Segmented<PubKind> value={kind} options={KIND_OPTIONS} onChange={setKind} />
+              <Segmented<PubKind>
+                value={kind}
+                options={KIND_OPTIONS}
+                onChange={(next) => {
+                  setKind(next);
+                  setFormError("");
+                }}
+              />
             </div>
           </div>
 
@@ -302,22 +332,39 @@ export function NewPublicServiceDialog({
           )}
 
           {kind === "s3" && (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={effectiveSourceMode === "external" ? "Endpoint 地址" : "Endpoint 覆盖（可选）"}>
-                <Input className="font-mono" placeholder="https://s3.example.com" value={s3Endpoint} onChange={(e) => setS3Endpoint(e.target.value)} />
-              </Field>
-              <Field label="Region">
-                <Input className="font-mono" value={s3Region} onChange={(e) => setS3Region(e.target.value)} />
-              </Field>
-              <Field label="桶名前缀">
-                <Input className="font-mono" value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} />
-              </Field>
-              <Field label="Access Key 密钥">
-                <AppSelect ariaLabel="Access Key 密钥" value={s3AkSecret || "__none__"} onValueChange={setS3AkSecret} options={secretOptions} />
-              </Field>
-              <Field label="Secret Key 密钥">
-                <AppSelect ariaLabel="Secret Key 密钥" value={s3SkSecret || "__none__"} onValueChange={setS3SkSecret} options={secretOptions} />
-              </Field>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label={effectiveSourceMode === "external" ? "Endpoint 地址（必填）" : "Endpoint 覆盖（可选）"}>
+                  <Input className="font-mono" placeholder="https://s3.example.com" value={s3Endpoint} onChange={(e) => { setS3Endpoint(e.target.value); setFormError(""); }} />
+                </Field>
+                <Field label="Region">
+                  <Input className="font-mono" value={s3Region} onChange={(e) => setS3Region(e.target.value)} />
+                </Field>
+                <Field label="桶名前缀">
+                  <Input className="font-mono" value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} />
+                </Field>
+                <Field label="Access Key 密钥（必填）">
+                  <AppSelect
+                    ariaLabel="Access Key 密钥"
+                    placeholder={requiredSecretOptions.length ? "选择密钥名" : "请先在「密钥与凭据」新增密钥"}
+                    value={s3AkSecret}
+                    onValueChange={(v) => { setS3AkSecret(v); setFormError(""); }}
+                    options={requiredSecretOptions}
+                  />
+                </Field>
+                <Field label="Secret Key 密钥（必填）">
+                  <AppSelect
+                    ariaLabel="Secret Key 密钥"
+                    placeholder={requiredSecretOptions.length ? "选择密钥名" : "请先在「密钥与凭据」新增密钥"}
+                    value={s3SkSecret}
+                    onValueChange={(v) => { setS3SkSecret(v); setFormError(""); }}
+                    options={requiredSecretOptions}
+                  />
+                </Field>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                S3（SigV4）须引用已保存的 Access Key / Secret Key 密钥名称，不接收或传输明文凭据。
+              </p>
             </div>
           )}
 
@@ -354,8 +401,14 @@ export function NewPublicServiceDialog({
                   ]}
                 />
               </Field>
-              <Field label="管理员 Token 密钥">
-                <AppSelect ariaLabel="管理员 Token 密钥" value={llmTokenSecret || "__none__"} onValueChange={setLlmTokenSecret} options={secretOptions} />
+              <Field label="管理员 Token 密钥（必填）">
+                <AppSelect
+                  ariaLabel="管理员 Token 密钥"
+                  placeholder={requiredSecretOptions.length ? "选择密钥名" : "请先在「密钥与凭据」新增密钥"}
+                  value={llmTokenSecret}
+                  onValueChange={(v) => { setLlmTokenSecret(v); setFormError(""); }}
+                  options={requiredSecretOptions}
+                />
               </Field>
               <Field label={effectiveSourceMode === "external" ? "Endpoint 地址" : "Endpoint 覆盖（可选）"}>
                 <Input className="font-mono" placeholder="https://llm.example.com" value={llmEndpoint} onChange={(e) => setLlmEndpoint(e.target.value)} />
@@ -373,6 +426,11 @@ export function NewPublicServiceDialog({
             />
           </Field>
         </DialogBody>
+        {formError && (
+          <div role="alert" className="mx-5 mb-2 shrink-0 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+            {formError}
+          </div>
+        )}
         <DialogFooter className="shrink-0 flex-row justify-end gap-2 border-t px-5 py-2.5">
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             取消

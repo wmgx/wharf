@@ -1,5 +1,10 @@
 import { cleanHow, type BuildHow } from "@/lib/build-how";
-import { digestText, parseCompose, type ComposePortDetail } from "@/lib/compose";
+import {
+  normalizeBindPath,
+  parseCompose,
+  type ComposeInfo,
+  type ComposePortDetail,
+} from "@/lib/compose";
 import { parseEnv, portsFor } from "@/lib/serviceFields";
 import type { Change, PortSpec, ServiceSpec, ServiceView, VolumeSpec } from "@/types";
 
@@ -25,7 +30,6 @@ export interface ComposeCopyRiskReport {
   hardCollisions: ComposeCopyRiskItem[];
   parseErrors: string[];
   sameServer: boolean;
-  fingerprint: string;
 }
 
 export type ComposeCopyGate =
@@ -178,7 +182,7 @@ function portsOverlap(a: ComposePortDetail, b: ComposePortDetail): boolean {
   return a.host <= bEnd && b.host <= aEnd;
 }
 
-function collectRiskItems(parsed: ReturnType<typeof parseCompose>): {
+function collectRiskItems(parsed: ComposeInfo): {
   items: ComposeCopyRiskItem[];
   staticPorts: Map<string, ComposePortDetail>;
 } {
@@ -191,14 +195,14 @@ function collectRiskItems(parsed: ReturnType<typeof parseCompose>): {
     items.push(item);
   };
 
-  for (const err of parsed.errors) {
+  parsed.errors.forEach((err, idx) => {
     push({
-      id: `parse_error:${digestText(err)}`,
+      id: `parse_error:${idx}`,
       kind: "parse_error",
       service: "compose",
       label: `YAML 解析失败，无法核实风险：${err}`,
     });
-  }
+  });
 
   for (const uv of parsed.unverified) {
     push({
@@ -238,12 +242,16 @@ function collectRiskItems(parsed: ReturnType<typeof parseCompose>): {
   for (const v of parsed.volumes) {
     if (v.kind === "tmpfs" || v.kind === "anonymous" || v.dynamic || v.unparsed) continue;
     if (v.kind === "bind") {
+      const normalizedSource = normalizeBindPath(v.source) || v.source;
+      const prefix = v.volumeName
+        ? `命名卷 ${v.volumeName} 绑定宿主机目录 ${v.source}`
+        : `宿主机绑定目录 ${v.source}`;
       push({
-        id: `bind:${v.service}:${v.source}->${v.target}`,
+        id: `bind:${v.service}:${v.volumeName ?? ""}:${normalizedSource}->${v.target}`,
         kind: "bind_or_volume",
         service: v.service,
-        label: `宿主机绑定目录 ${v.source} → ${v.target || "(容器内)"}（${v.service}）`,
-        collisionKey: `bind:${v.source}`,
+        label: `${prefix} → ${v.target || "(容器内)"}（${v.service}）`,
+        collisionKey: `bind:${normalizedSource}`,
       });
     } else if (v.kind === "external_named") {
       const extKey = v.externalName ?? v.source;
@@ -291,22 +299,27 @@ export interface InspectComposeCopyOptions {
   sourceServer?: string;
 }
 
+function asComposeInfo(input: ComposeInfo | string): ComposeInfo {
+  return typeof input === "string" ? parseCompose(input) : input;
+}
+
 /**
- * 扫描复制的 Compose 文本，识别固定端口、绑定目录/共享外部卷/隔离命名卷、
+ * 扫描复制的 Compose（优先复用已解析的 ComposeInfo，避免重复解析），
+ * 识别固定端口、绑定目录（含命名卷 bind driver_opts）/共享外部卷/隔离命名卷、
  * 内联环境变量与固定容器名；区分同服与跨服，并将 YAML 解析失败或动态值标记为未核实。
  */
 export function inspectComposeCopyRisks(
-  composeText: string,
-  sourceComposeText?: string,
+  composeInput: ComposeInfo | string,
+  sourceComposeInput?: ComposeInfo | string | null,
   opts?: InspectComposeCopyOptions,
 ): ComposeCopyRiskReport {
-  const parsed = parseCompose(composeText);
+  const parsed = asComposeInfo(composeInput);
   const { items, staticPorts } = collectRiskItems(parsed);
   const sameServer = !opts?.targetServer || !opts?.sourceServer || opts.targetServer === opts.sourceServer;
 
   let hardCollisions: ComposeCopyRiskItem[] = [];
-  if (sameServer && sourceComposeText) {
-    const srcParsed = parseCompose(sourceComposeText);
+  if (sameServer && sourceComposeInput) {
+    const srcParsed = asComposeInfo(sourceComposeInput);
     const { items: srcItems, staticPorts: srcPorts } = collectRiskItems(srcParsed);
     const srcKeys = new Set(srcItems.map((i) => i.collisionKey).filter((k): k is string => Boolean(k)));
     const srcPortList = [...srcPorts.values()];
@@ -320,35 +333,23 @@ export function inspectComposeCopyRisks(
     });
   }
 
-  const hardIds = new Set(hardCollisions.map((h) => h.id));
-  const fingerprint = digestText(
-    JSON.stringify({
-      sameServer,
-      target: opts?.targetServer ?? "",
-      digest: parsed.contentDigest,
-      ids: items.map((i) => `${i.id}:${hardIds.has(i.id) ? "hard" : "warn"}`).sort(),
-    }),
-  );
-
   return {
     items,
     hardCollisions,
     parseErrors: parsed.errors,
     sameServer,
-    fingerprint,
   };
 }
 
 /**
  * 复制 Compose 服务预览门禁：
- * - YAML 解析出错或别名超限时直接禁止预览；
+ * - YAML 解析出错、合并键失败或别名超限时直接禁止预览；
  * - 同服存在端口/绑定目录/外部共享卷/固定容器名冲突时禁止预览；
- * - 含任意未核实项或待复核风险（包括项目命名卷、环境变量、跨服端口等）需显式勾选确认；
- * - 任何内容（含环境变量值）或目标服务器变更均自动改变 fingerprint 并失效旧确认。
+ * - 含任意未核实项或待复核风险（包括项目命名卷、环境变量、跨服端口等）需显式勾选确认。
  */
 export function canPreviewCopiedCompose(
   risks: ComposeCopyRiskReport,
-  acknowledgedFingerprint: string | null,
+  acknowledged: boolean,
 ): ComposeCopyGate {
   if (risks.parseErrors.length > 0) {
     return { allowed: false, reason: "invalid_yaml" };
@@ -356,7 +357,7 @@ export function canPreviewCopiedCompose(
   if (risks.hardCollisions.length > 0) {
     return { allowed: false, reason: "hard_collision" };
   }
-  if (risks.items.length > 0 && acknowledgedFingerprint !== risks.fingerprint) {
+  if (risks.items.length > 0 && !acknowledged) {
     return { allowed: false, reason: "needs_ack" };
   }
   return { allowed: true };

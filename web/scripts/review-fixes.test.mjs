@@ -190,7 +190,7 @@ test("镜像复制净化宿主机端口/LAN/数据/环境变量，Compose 复制
   assert.equal(defaults.envText, "");
   assert.deepEqual(defaults.volumes, []);
 
-  // 2) 行内数组 + 长写法 + IPv6 + 命名卷 vs external 卷
+  // 2) 行内数组 + IPv6 + 命名卷 vs external 卷（同时验证复用已解析 ComposeInfo 结果）
   const srcCompose = [
     "services:",
     "  web:",
@@ -205,9 +205,9 @@ test("镜像复制净化宿主机端口/LAN/数据/环境变量，Compose 复制
     "  shared_vol:",
     "    external: true",
   ].join("\n");
+  const parsedSrc = composeMod.parseCompose(srcCompose);
 
-  // 同服：ports 21234 / [::1]:21235、bind /demo/data、external shared_vol、container_name 硬阻断；proj_data 不硬阻断
-  const sameServerRisks = copyService.inspectComposeCopyRisks(srcCompose, srcCompose, {
+  const sameServerRisks = copyService.inspectComposeCopyRisks(parsedSrc, parsedSrc, {
     targetServer: "s1",
     sourceServer: "s1",
   });
@@ -215,42 +215,137 @@ test("镜像复制净化宿主机端口/LAN/数据/环境变量，Compose 复制
   assert.equal(sameServerRisks.hardCollisions.length, 5);
   assert.ok(sameServerRisks.items.some((i) => i.kind === "named_volume" && i.label.includes("proj_data")));
   assert.ok(!sameServerRisks.hardCollisions.some((i) => i.kind === "named_volume"));
-  assert.deepEqual(copyService.canPreviewCopiedCompose(sameServerRisks, sameServerRisks.fingerprint), {
+  assert.deepEqual(copyService.canPreviewCopiedCompose(sameServerRisks, true), {
     allowed: false,
     reason: "hard_collision",
   });
+  const serialized = JSON.stringify(sameServerRisks);
+  assert.ok(!serialized.includes("super-secret-v1"));
 
-  // 跨服（s1 -> s2）：同端口/目录不硬阻断，但必须勾选复核；切回 s1 确认立即失效
-  const crossServerRisks = copyService.inspectComposeCopyRisks(srcCompose, srcCompose, {
+  // 跨服（s1 -> s2）：同端口/目录不硬阻断，但必须勾选复核
+  const crossServerRisks = copyService.inspectComposeCopyRisks(parsedSrc, parsedSrc, {
     targetServer: "s2",
     sourceServer: "s1",
   });
   assert.equal(crossServerRisks.hardCollisions.length, 0);
-  assert.deepEqual(copyService.canPreviewCopiedCompose(crossServerRisks, null), {
+  assert.deepEqual(copyService.canPreviewCopiedCompose(crossServerRisks, false), {
     allowed: false,
     reason: "needs_ack",
   });
-  assert.deepEqual(copyService.canPreviewCopiedCompose(crossServerRisks, crossServerRisks.fingerprint), {
+  assert.deepEqual(copyService.canPreviewCopiedCompose(crossServerRisks, true), {
     allowed: true,
   });
-  assert.notEqual(sameServerRisks.fingerprint, crossServerRisks.fingerprint);
 
-  // 同名环境变量改值（super-secret-v1 -> super-secret-v2）立即重置确认，且指纹与展示文本绝不泄露原值
-  const editedSecretYaml = srcCompose.replace("super-secret-v1", "super-secret-v2");
-  const editedSecretRisks = copyService.inspectComposeCopyRisks(editedSecretYaml, srcCompose, {
-    targetServer: "s2",
+  // 3) YAML 合并键（<<: *defaults）继承端口与挂载，覆盖与移除冲突后放行，非法合并阻断
+  const mergeSrc = [
+    "x-base: &defaults",
+    '  ports: ["21234:80"]',
+    '  volumes: ["/demo/data:/data"]',
+    "services:",
+    "  web:",
+    "    <<: *defaults",
+    "    image: demo",
+  ].join("\n");
+  const mergeParsed = composeMod.parseCompose(mergeSrc);
+  assert.deepEqual(composeMod.composePorts(mergeParsed).map((p) => p.host), [21234]);
+  const mergeSame = copyService.inspectComposeCopyRisks(mergeParsed, mergeParsed, {
+    targetServer: "s1",
     sourceServer: "s1",
   });
-  assert.notEqual(editedSecretRisks.fingerprint, crossServerRisks.fingerprint);
-  assert.deepEqual(copyService.canPreviewCopiedCompose(editedSecretRisks, crossServerRisks.fingerprint), {
+  assert.equal(mergeSame.hardCollisions.length, 2);
+  assert.deepEqual(copyService.canPreviewCopiedCompose(mergeSame, true), {
     allowed: false,
-    reason: "needs_ack",
+    reason: "hard_collision",
   });
-  const serialized = JSON.stringify(editedSecretRisks);
-  assert.ok(!serialized.includes("super-secret-v1"));
-  assert.ok(!serialized.includes("super-secret-v2"));
+  const mergeOverride = [
+    "x-base: &defaults",
+    '  ports: ["21234:80"]',
+    '  volumes: ["/demo/data:/data"]',
+    "services:",
+    "  web:",
+    "    <<: *defaults",
+    '    ports: ["29999:80"]',
+    '    volumes: ["/demo/data-copy:/data"]',
+    "    image: demo",
+  ].join("\n");
+  const mergeOverrideRisks = copyService.inspectComposeCopyRisks(mergeOverride, mergeParsed, {
+    targetServer: "s1",
+    sourceServer: "s1",
+  });
+  assert.equal(mergeOverrideRisks.hardCollisions.length, 0);
+  assert.deepEqual(copyService.canPreviewCopiedCompose(mergeOverrideRisks, true), { allowed: true });
+  assert.deepEqual(
+    copyService.canPreviewCopiedCompose(
+      copyService.inspectComposeCopyRisks('services:\n  web:\n    <<: "bad"\n    image: demo'),
+      true,
+    ),
+    { allowed: false, reason: "invalid_yaml" },
+  );
+  assert.deepEqual(
+    copyService.canPreviewCopiedCompose(
+      copyService.inspectComposeCopyRisks("services:\n  web:\n    <<: *missing\n    image: demo"),
+      true,
+    ),
+    { allowed: false, reason: "invalid_yaml" },
+  );
 
-  // 长写法对象与端口段重叠检测
+  // 4) 命名卷 driver_opts bind（含改卷名仍指向同目录）阻断，非 local/未知/动态参数标为未核实且不回显 driver_opts
+  const namedBindSrc = [
+    "services:",
+    "  web:",
+    "    image: demo",
+    '    volumes: ["db:/data"]',
+    "volumes:",
+    "  db:",
+    "    driver: local",
+    "    driver_opts:",
+    "      type: none",
+    "      o: bind",
+    "      device: /demo/data",
+  ].join("\n");
+  const namedBindRisks = copyService.inspectComposeCopyRisks(namedBindSrc, namedBindSrc, {
+    targetServer: "s1",
+    sourceServer: "s1",
+  });
+  assert.equal(namedBindRisks.hardCollisions.length, 1);
+  assert.ok(!namedBindRisks.items.some((i) => i.kind === "named_volume"));
+  assert.deepEqual(copyService.canPreviewCopiedCompose(namedBindRisks, true), {
+    allowed: false,
+    reason: "hard_collision",
+  });
+  const renamedSameDevice = namedBindSrc
+    .replace('volumes: ["db:/data"]', 'volumes: ["db_copy:/data"]')
+    .replace("  db:\n", "  db_copy:\n")
+    .replace("/demo/data", "/demo/data///");
+  const renamedRisks = copyService.inspectComposeCopyRisks(renamedSameDevice, namedBindSrc, {
+    targetServer: "s1",
+    sourceServer: "s1",
+  });
+  assert.equal(renamedRisks.hardCollisions.length, 1);
+
+  const customOptsCompose = [
+    "services:",
+    "  web:",
+    "    image: demo",
+    '    volumes: ["nfs_vol:/data"]',
+    "volumes:",
+    "  nfs_vol:",
+    "    driver: local",
+    "    driver_opts:",
+    "      type: nfs",
+    "      o: addr=secret-nfs-addr,rw",
+    "      device: :/secret-export",
+  ].join("\n");
+  const customOptsRisks = copyService.inspectComposeCopyRisks(customOptsCompose, namedBindSrc, {
+    targetServer: "s1",
+    sourceServer: "s1",
+  });
+  assert.ok(customOptsRisks.items.some((i) => i.kind === "unverified"));
+  assert.ok(!customOptsRisks.items.some((i) => i.kind === "named_volume"));
+  assert.ok(!JSON.stringify(customOptsRisks).includes("secret-nfs-addr"));
+  assert.ok(!JSON.stringify(customOptsRisks).includes("secret-export"));
+
+  // 5) 长写法端口段重叠检测
   const rangeSrc = "services:\n  app:\n    ports:\n      - 8080-8082:80-82";
   const rangeCopy = "services:\n  app:\n    ports:\n      - { target: 80, published: 8081 }";
   const rangeRisks = copyService.inspectComposeCopyRisks(rangeCopy, rangeSrc, {
@@ -259,21 +354,26 @@ test("镜像复制净化宿主机端口/LAN/数据/环境变量，Compose 复制
   });
   assert.equal(rangeRisks.hardCollisions.length, 1);
 
-  // 动态变量标为 unverified 不可当安全放行；YAML 语法错报 invalid_yaml
-  const dynamicRisks = copyService.inspectComposeCopyRisks("services:\n  app:\n    ports:\n      - \"${HOST_PORT}:80\"");
+  // 6) 动态变量标为 unverified；语法错与标记不得泄露输入内容
+  const dynamicRisks = copyService.inspectComposeCopyRisks('services:\n  app:\n    ports:\n      - "${HOST_PORT}:80"');
   assert.ok(dynamicRisks.items.some((i) => i.kind === "unverified"));
-  assert.deepEqual(copyService.canPreviewCopiedCompose(dynamicRisks, null), {
+  assert.deepEqual(copyService.canPreviewCopiedCompose(dynamicRisks, false), {
     allowed: false,
     reason: "needs_ack",
   });
 
-  const brokenRisks = copyService.inspectComposeCopyRisks("services:\n  app:\n    ports: [unclosed");
-  assert.deepEqual(copyService.canPreviewCopiedCompose(brokenRisks, brokenRisks.fingerprint), {
+  const brokenYaml = "services:\n  web:\n    image: demo\n    environment:\n      FLAG: [fakeMarker";
+  const brokenParsed = composeMod.parseCompose(brokenYaml);
+  const brokenRisks = copyService.inspectComposeCopyRisks(brokenParsed);
+  assert.deepEqual(copyService.canPreviewCopiedCompose(brokenRisks, true), {
     allowed: false,
     reason: "invalid_yaml",
   });
+  assert.match(brokenRisks.parseErrors[0] ?? "", /第 5 行/);
+  assert.ok(!JSON.stringify(brokenParsed).includes("fakeMarker"));
+  assert.ok(!JSON.stringify(brokenRisks).includes("fakeMarker"));
 
-  // 别名展开超限保护
+  // 7) 别名展开超限保护
   let aliasBomb = "x-a: &a [1,2,3,4,5,6,7,8,9,10]\nservices:\n  app:\n    ports:\n";
   for (let i = 0; i < 60; i++) aliasBomb += `      - *a\n`;
   assert.ok(composeMod.parseCompose(aliasBomb).errors.length > 0);

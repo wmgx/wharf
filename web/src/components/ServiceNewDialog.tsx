@@ -6,7 +6,7 @@ import { AppSelect } from "@/components/AppSelect";
 import { BuildEditor } from "@/components/build-editor";
 import { CodePackageField, type CodePackage } from "@/components/code-package";
 import { CodeEditor } from "@/components/code-editor";
-import { ComposeField, MirrorHint, composePorts, parseCompose } from "@/components/compose";
+import { ComposeField, MirrorHint, composePorts, parseCompose, type ComposeInfo } from "@/components/compose";
 import { EntryField, useEntry } from "@/components/entry";
 import {
   DomainChips,
@@ -154,8 +154,17 @@ export function ServiceNewDialog({
   );
   const sourceComposeText = copiedDefaults?.sourceComposeText ?? "";
   const copyIsCompose = copiedDefaults?.copyIsCompose ?? false;
-  const [compose, setCompose] = useState(sourceComposeText);
-  const [composeAckFingerprint, setComposeAckFingerprint] = useState<string | null>(null);
+  const sourceComposeInfo = useMemo(
+    () => (copyIsCompose && sourceComposeText ? parseCompose(sourceComposeText) : null),
+    [copyIsCompose, sourceComposeText],
+  );
+  const [composeState, setComposeState] = useState<{ text: string; info: ComposeInfo }>(() => ({
+    text: sourceComposeText,
+    info: parseCompose(sourceComposeText),
+  }));
+  const compose = composeState.text;
+  const composeInfo = composeState.info;
+  const [composeAckServer, setComposeAckServer] = useState<string | null>(null);
   const [dockerRunCmd, setDockerRunCmd] = useState("");
   const [parsingRun, setParsingRun] = useState(false);
 
@@ -220,11 +229,13 @@ export function ServiceNewDialog({
     };
   }, [kind, chosenServer, preset.import]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const composeInfo = useMemo(() => parseCompose(compose), [compose]);
-  const onCompose = (text: string) => {
-    setCompose(text);
-    if (!portsTouched) setPorts(composePorts(parseCompose(text)));
+  const updateCompose = (text: string, syncPorts = false) => {
+    const info = parseCompose(text);
+    setComposeState({ text, info });
+    setComposeAckServer(null);
+    if (syncPorts && !portsTouched) setPorts(composePorts(info));
   };
+  const onCompose = (text: string) => updateCompose(text, true);
 
   const svcName = nameTouched
     ? name
@@ -292,7 +303,7 @@ export function ServiceNewDialog({
   const applyRecipePatch = (patch: RecipePresetPatch) => {
     setKind(patch.kind);
     if (patch.image !== undefined) setImage(patch.image);
-    if (patch.compose !== undefined) setCompose(patch.compose);
+    if (patch.compose !== undefined) updateCompose(patch.compose, false);
     if (patch.ports !== undefined) {
       setPorts(patch.ports);
       setPortsTouched(true);
@@ -335,6 +346,7 @@ export function ServiceNewDialog({
   const handleKindChange = (k: Kind) => {
     markEdited("kind");
     setKind(k);
+    setComposeAckServer(null);
     const untouched =
       !editedFieldsRef.current.has("ports") &&
       ports.length === 1 &&
@@ -369,7 +381,7 @@ export function ServiceNewDialog({
         setLimits(draft.limits ?? null);
       } else if ("compose" in draft.source) {
         setKind("compose");
-        setCompose(draft.source.compose.content ?? "");
+        updateCompose(draft.source.compose.content ?? "", false);
         setContainer("");
         setEnvText(formatEnv(draft.env));
         setVolumes([]);
@@ -410,22 +422,23 @@ export function ServiceNewDialog({
         ? howReady(how)
         : true;
   const isComposeCopy = Boolean(copy && copyIsCompose && kind === "compose");
+  const composeAcked = composeAckServer !== null && composeAckServer === chosenServer;
   const composeCopyRisks = useMemo(
     () =>
       isComposeCopy
-        ? inspectComposeCopyRisks(compose, sourceComposeText, {
+        ? inspectComposeCopyRisks(composeInfo, sourceComposeInfo, {
             targetServer: chosenServer,
             sourceServer: copy?.spec.server,
           })
-        : { items: [], hardCollisions: [], parseErrors: [], sameServer: true, fingerprint: "" },
-    [isComposeCopy, compose, sourceComposeText, chosenServer, copy?.spec.server],
+        : { items: [], hardCollisions: [], parseErrors: [], sameServer: true },
+    [isComposeCopy, composeInfo, sourceComposeInfo, chosenServer, copy?.spec.server],
   );
   const composeCopyGate = useMemo(
     () =>
       isComposeCopy
-        ? canPreviewCopiedCompose(composeCopyRisks, composeAckFingerprint)
+        ? canPreviewCopiedCompose(composeCopyRisks, composeAcked)
         : ({ allowed: true } as const),
-    [isComposeCopy, composeCopyRisks, composeAckFingerprint],
+    [isComposeCopy, composeCopyRisks, composeAcked],
   );
 
   const portsOk = portsValid(ports, kind === "compose");
@@ -582,11 +595,9 @@ export function ServiceNewDialog({
                   ) : (
                     <label className="flex items-center gap-2 cursor-pointer text-foreground">
                       <Checkbox
-                        checked={composeAckFingerprint === composeCopyRisks.fingerprint}
+                        checked={composeAcked}
                         onCheckedChange={(v) =>
-                          setComposeAckFingerprint(
-                            v === true ? composeCopyRisks.fingerprint : null,
-                          )
+                          setComposeAckServer(v === true ? chosenServer : null)
                         }
                       />
                       <span>我已复核上述 Compose 中的环境变量、端口、挂载或动态配置</span>
@@ -778,7 +789,10 @@ export function ServiceNewDialog({
                   ariaLabel="目标服务器"
                   searchable
                   value={chosenServer}
-                  onValueChange={setServer}
+                  onValueChange={(v) => {
+                    setServer(v);
+                    setComposeAckServer(null);
+                  }}
                   options={servers.map((s) => ({
                     value: s.name,
                     label: s.name,

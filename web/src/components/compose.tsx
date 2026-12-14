@@ -46,7 +46,12 @@ export function ComposeField({ info, ...editor }: { id?: string; value: string; 
           <div>识别到的挂载：</div>
           {info.volumes.map((v, i) => (
             <div key={i} className="font-mono">
-              {v.service}：{v.source || "(匿名卷)"} → {v.target || "(容器内)"}
+              {v.service}：
+              {v.volumeName && v.kind === "bind"
+                ? `${v.volumeName} (${v.source})`
+                : v.source || "(匿名卷)"}
+              {" → "}
+              {v.target || "(容器内)"}
             </div>
           ))}
         </div>
