@@ -4,7 +4,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { CodeBlock, Empty, SectionTitle, ServerTag, StatusBadge, liveTone } from "@/components/common";
+import { CodeBlock, Empty, SectionTitle, ServerTag } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field } from "@/components/fields";
 import { ForwardDialog } from "@/components/forward-dialog";
@@ -12,7 +12,6 @@ import { CertDays, diagnosisOf } from "@/components/health";
 import { Facts, Panel, Row, Rows } from "@/components/kit";
 import { LogStream } from "@/components/LogStream";
 import { PageHeader } from "@/components/PageHeader";
-import { StickyHead } from "@/components/StickyHead";
 import { WildcardDialog } from "@/components/wildcard-dialog";
 import { AppSelect } from "@/components/AppSelect";
 import { Button } from "@/components/ui/button";
@@ -204,7 +203,6 @@ export function GatewayDetail({
 }) {
   const actions = useActions();
   const { status, refresh } = useStatus();
-  const { guardedNavigate } = useShell();
   const [sp, setSp] = useSearchParams();
   const rawTab = sp.get("tab") as GwTab | null;
   const tab: GwTab = rawTab === "config" || rawTab === "logs" ? rawTab : "overview";
@@ -244,7 +242,6 @@ export function GatewayDetail({
   const forwards = g.spec.layer4 ?? [];
   const wildcard = g.spec.wildcard ?? [];
   const hasZones = (accounts ?? []).some((a) => a.zones.length > 0);
-  const { tone, text } = liveTone(g.live);
 
   const saveForwards = (next: NonNullable<GatewayView["spec"]["layer4"]>, title: string) => {
     actions.plan({
@@ -474,17 +471,7 @@ export function GatewayDetail({
   return (
     <div className={fullPage ? "space-y-5" : "flex flex-1 flex-col overflow-hidden"}>
       {fullPage ? (
-        <StickyHead>
-          <BackLink label="入口列表" onClick={() => guardedNavigate("/domains?tab=entries")} />
-          <PageHeader
-            title={
-              <span className="inline-flex items-center gap-2 font-mono">
-                <span>{g.name}</span>
-                <StatusBadge tone={tone}>{text}</StatusBadge>
-              </span>
-            }
-            meta={`${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy 入口"} · 服务器 ${g.spec.server}`}
-          />
+        <PageHeader title={g.name}>
           <Tabs value={tab} onValueChange={(v) => setTab(v as GwTab)}>
             <TabsList>
               <TabsTrigger value="overview">概览与四层</TabsTrigger>
@@ -492,7 +479,7 @@ export function GatewayDetail({
               <TabsTrigger value="logs">日志</TabsTrigger>
             </TabsList>
           </Tabs>
-        </StickyHead>
+        </PageHeader>
       ) : (
         <SheetHeader className="border-b">
           <SheetTitle>{g.name}</SheetTitle>

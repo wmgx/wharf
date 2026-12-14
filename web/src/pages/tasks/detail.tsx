@@ -2,19 +2,18 @@ import { useEffect } from "react";
 import { useParams } from "react-router-dom";
 import { ApiError, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ErrorNote, StatusBadge } from "@/components/common";
+import { ErrorNote } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
+import { Panel } from "@/components/kit";
 import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { useShell } from "@/store/shell-store";
-import { StickyHead } from "@/components/StickyHead";
 import { PageHeader } from "@/components/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { TaskView } from "@/types";
 import { TaskForm } from "./form";
-import { KIND, STATUS, cronText, where } from "./model";
 import { Overview } from "./overview";
 import { Runs } from "./runs";
 
@@ -54,27 +53,13 @@ export function TaskDetail() {
   }
 
   const task = data;
-  const last = task.last;
-  const badge = !task.spec.enabled
-    ? (["idle", "已停用"] as const)
-    : last
-      ? STATUS[last.status]
-      : (["idle", "没运行过"] as const);
 
   return (
     <div className="space-y-5">
-      <StickyHead>
-        <BackLink label="定时任务" onClick={() => guardedNavigate("/tasks")} />
-        <PageHeader
-          title={
-            <span className="inline-flex items-center gap-2 font-mono">
-              <span>{task.name}</span>
-              <StatusBadge tone={badge[0]}>{badge[1]}</StatusBadge>
-            </span>
-          }
-          meta={`${KIND[task.spec.kind]} · ${where(task)} · ${cronText(task.spec.schedule) ?? task.spec.schedule}`}
-          actions={<OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />}
-        />
+      <PageHeader
+        title={task.name}
+        actions={<OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />}
+      >
         <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
           <TabsList>
             <TabsTrigger value="overview">概览</TabsTrigger>
@@ -82,7 +67,7 @@ export function TaskDetail() {
             <TabsTrigger value="settings">设置</TabsTrigger>
           </TabsList>
         </Tabs>
-      </StickyHead>
+      </PageHeader>
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
         <TabsContent value="overview" className="mt-0">
@@ -92,17 +77,21 @@ export function TaskDetail() {
           <Runs task={task} />
         </TabsContent>
         <TabsContent value="settings" className="mt-0">
-          <TaskForm
-            key={`${task.name}-${task.updated_at}`}
-            task={task}
-            taken={[task.name]}
-            onSaved={() => refresh()}
-          />
-          <div className="mt-8 flex max-w-2xl items-center gap-3 rounded-xl border border-destructive/30 p-4">
-            <span className="flex-1 text-sm">删除任务</span>
-            <Button variant="destructive" size="sm" onClick={() => actions.removeTask(name)}>
-              删除
-            </Button>
+          <div className="mx-auto w-full max-w-3xl space-y-6">
+            <Panel className="p-5 sm:p-6">
+              <TaskForm
+                key={`${task.name}-${task.updated_at}`}
+                task={task}
+                taken={[task.name]}
+                onSaved={() => refresh()}
+              />
+            </Panel>
+            <div className="flex items-center gap-3 rounded-xl border border-destructive/30 bg-card p-4">
+              <span className="flex-1 text-sm">删除任务</span>
+              <Button variant="destructive" size="sm" onClick={() => actions.removeTask(name)}>
+                删除
+              </Button>
+            </div>
           </div>
         </TabsContent>
       </Tabs>

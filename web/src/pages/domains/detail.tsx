@@ -19,7 +19,6 @@ import { OidcClient } from "@/components/oidc-client";
 import { OpBar, routeOps } from "@/components/ops";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusDot } from "@/components/StatusBits";
-import { StickyHead } from "@/components/StickyHead";
 import { sameTarget, targetText, type Target } from "@/components/target-fields";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -161,7 +160,7 @@ function DomainDetailContent({
   onDirty?: (dirty: boolean) => void;
 }) {
   const actions = useActions();
-  const { guardedNavigate, setActiveDraft } = useShell();
+  const { setActiveDraft } = useShell();
   const [sp, setSp] = useSearchParams();
   const rawTab = sp.get("tab") as DomTab | null;
   const tab: DomTab = rawTab && TABS.includes(rawTab) ? rawTab : "overview";
@@ -400,7 +399,6 @@ function DomainDetailContent({
   ]);
 
   const diagnosis = diagnosisOf(status, route.spec.hostname);
-  const { tone, text } = routeTone(diagnosis);
   const cert = diagnosis?.cert_expires;
   const days = cert ? Math.floor((new Date(cert).getTime() - Date.now()) / 86400000) : 0;
   const pathText = (f: PathRoute) =>
@@ -905,29 +903,22 @@ function DomainDetailContent({
   return (
     <div className={fullPage ? "space-y-5" : "flex flex-1 flex-col overflow-hidden"}>
       {fullPage ? (
-        <StickyHead>
-          <BackLink label="域名列表" onClick={() => guardedNavigate("/domains")} />
-          <PageHeader
-            title={
-              <span className="inline-flex items-center gap-2 font-mono break-all">
-                <span>{route.spec.hostname}</span>
-                <StatusBadge tone={tone}>{text}</StatusBadge>
-              </span>
-            }
-            actions={
-              <div className="flex flex-wrap items-center gap-2">
-                {route.url && (
-                  <Button asChild variant="outline" size="sm">
-                    <a href={route.url} target="_blank" rel="noreferrer">
-                      <ExternalLinkIcon className="size-3.5" />
-                      访问站点
-                    </a>
-                  </Button>
-                )}
-                <OpBar ops={routeOps} target={route} label={`${route.spec.hostname} 的操作`} />
-              </div>
-            }
-          />
+        <PageHeader
+          title={route.spec.hostname}
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {route.url && (
+                <Button asChild variant="outline" size="sm">
+                  <a href={route.url} target="_blank" rel="noreferrer">
+                    <ExternalLinkIcon className="size-3.5" />
+                    访问站点
+                  </a>
+                </Button>
+              )}
+              <OpBar ops={routeOps} target={route} label={`${route.spec.hostname} 的操作`} />
+            </div>
+          }
+        >
           <Tabs value={tab} onValueChange={(v) => setTab(v as DomTab)}>
             <TabsList>
               <TabsTrigger value="overview">概览</TabsTrigger>
@@ -936,7 +927,7 @@ function DomainDetailContent({
               <TabsTrigger value="settings">设置</TabsTrigger>
             </TabsList>
           </Tabs>
-        </StickyHead>
+        </PageHeader>
       ) : (
         <div className="border-b px-4 py-3 font-mono font-semibold">{route.spec.hostname}</div>
       )}

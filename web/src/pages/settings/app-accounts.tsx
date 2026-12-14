@@ -1,9 +1,9 @@
-import { CopyIcon, EllipsisIcon, EyeIcon, EyeOffIcon, LinkIcon, PencilIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
+import { CopyIcon, EllipsisIcon, EyeIcon, EyeOffIcon, LinkIcon, PencilIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, ApiError, usePoll } from "@/api";
-import { ago, CopyButton, Empty, ErrorNote, SectionTitle } from "@/components/common";
+import { ago, CopyButton, Empty, ErrorNote } from "@/components/common";
 import { Field, Picker } from "@/components/fields";
 import { ConfirmDialog, Panel, Tip } from "@/components/kit";
 import { Button } from "@/components/ui/button";
@@ -24,7 +24,17 @@ const domainTag = "rounded-md bg-muted px-1.5 py-0.5 text-xs";
 type PasswordAction = { account: AppAccountView; copyOnly: boolean };
 type Revealed = { account: AppAccountView; password: string };
 
-export function AppAccounts({ selected, hostname }: { selected: string | null; hostname: string | null }) {
+export function AppAccounts({
+  selected,
+  hostname,
+  search = "",
+  addSignal = 0,
+}: {
+  selected: string | null;
+  hostname: string | null;
+  search?: string;
+  addSignal?: number;
+}) {
   const { status } = useStatus();
   const { data, error, refresh } = usePoll<AppAccountView[]>(endpoint, null);
   const [, setParams] = useSearchParams();
@@ -40,6 +50,9 @@ export function AppAccounts({ selected, hostname }: { selected: string | null; h
   useEffect(() => {
     if (selectedExists) document.getElementById(`app-account-${selected}`)?.scrollIntoView({ block: "nearest" });
   }, [selected, selectedExists]);
+  useEffect(() => {
+    if (addSignal > 0) setEditing({});
+  }, [addSignal]);
 
   const clearHostname = () => setParams((params) => {
     const next = new URLSearchParams(params);
@@ -98,17 +111,17 @@ export function AppAccounts({ selected, hostname }: { selected: string | null; h
   const linked = data?.find((a) => a.name === associating);
   const deleting = data?.find((a) => a.name === removing);
   const hostnames = status?.routes.filter((r) => r.spec.expires_at == null).map((r) => r.spec.hostname).sort() ?? [];
+  const kw = search.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (a) => !kw || `${a.name} ${a.username} ${a.note ?? ""} ${a.domains.map((d) => d.hostname).join(" ")}`.toLowerCase().includes(kw),
+  );
 
   return <>
-    <SectionTitle count={data?.length} action={<Button variant="ghost" size="sm" onClick={() => setEditing({})}><PlusIcon />添加</Button>}>应用账号</SectionTitle>
-    <p className="mb-3 text-sm text-muted-foreground">
-      登录应用用的账号和密码。代登录使用域名的默认账号；服务配置里写 <code className="font-mono">[[account.名称.password]]</code> 引用。和「密钥」不同，密码可以查看，查看前需要验证 Wharf 登录密码。
-    </p>
     {hostname && <ChooseDefault key={hostname} hostname={hostname} accounts={data ?? []} onSelect={(name) => setDefault(name, hostname)} onAdd={() => setEditing({ hostname })} onClose={clearHostname} />}
     <ErrorNote error={error || failure} />
-    {data?.length === 0 && <Empty>还没有应用账号。添加后关联到域名，代登录会使用域名的默认账号。</Empty>}
-    {!!data?.length && <Panel className="divide-y">
-      {data.map((account) => <div key={account.name} id={`app-account-${account.name}`} className={`grid gap-1 px-4 py-2.5 ${selected === account.name ? "bg-muted/50" : ""}`}>
+    {data && rows.length === 0 && <Empty>{kw ? "没有匹配的应用账号" : "暂无应用账号"}</Empty>}
+    {rows.length > 0 && <Panel className="divide-y">
+      {rows.map((account) => <div key={account.name} id={`app-account-${account.name}`} className={`grid gap-1 px-4 py-2.5 ${selected === account.name ? "bg-muted/50" : ""}`}>
         <div className="flex items-start gap-3">
           <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-4 gap-y-1">
             <span className="min-w-32 break-all font-mono text-xs">{account.name}</span>

@@ -30,7 +30,6 @@ export function Entries() {
 
   return (
     <>
-      <div className="mb-4 flex justify-end">{gateways.length > 0 && add}</div>
       {!status ? (
         <CardsSkeleton count={2} />
       ) : !gateways.length ? (

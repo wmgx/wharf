@@ -11,9 +11,9 @@ export const SETTINGS_FILE_FRAME = cn(
   SETTINGS_FRAME,
   "settings-file-page flex min-h-40 flex-1 flex-col",
 );
-export const FORM_SECTION = cn(SETTINGS_SCROLL, "max-w-[680px]");
+export const FORM_SECTION = cn(SETTINGS_SCROLL, "max-w-[760px]");
 export const SERVER_FORM_SECTION =
-  "max-w-[680px] scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
+  "max-w-[760px] scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
 export const WIDE_SECTION = cn(SETTINGS_SCROLL, "max-w-[980px]");
 
 export interface AnchorSection {
@@ -161,7 +161,7 @@ export function AnchorSettingsLayout({
   );
 
   return (
-    <div className="space-y-3">
+    <div className="mx-auto w-full max-w-[1040px] space-y-3">
       {mobileDirectoryTarget
         ? createPortal(mobileBar, mobileDirectoryTarget)
         : mobileBar}

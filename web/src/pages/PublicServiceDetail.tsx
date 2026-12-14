@@ -198,10 +198,12 @@ function PublicServiceDetailBody({
     >
       <StickyHead>
         <div className="space-y-3">
-          <BackLink
-            label="公共服务"
-            onClick={() => guardedNavigate("/services?view=public")}
-          />
+          <div className="sm:hidden">
+            <BackLink
+              label="公共服务"
+              onClick={() => guardedNavigate("/services?view=public")}
+            />
+          </div>
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">

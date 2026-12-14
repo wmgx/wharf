@@ -220,10 +220,12 @@ function EdgeDetailBody({
     >
       <StickyHead>
         <div className="space-y-3">
-          <BackLink
-            label="服务"
-            onClick={() => guardedNavigate("/services")}
-          />
+          <div className="sm:hidden">
+            <BackLink
+              label="服务"
+              onClick={() => guardedNavigate("/services")}
+            />
+          </div>
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">

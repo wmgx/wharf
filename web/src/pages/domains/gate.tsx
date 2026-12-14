@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { PlusIcon, Trash2Icon } from "lucide-react";
+import { useEffect, useState } from "react";
+import { PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -25,7 +25,7 @@ import type { GateKeyView, GatePassCreated, GatePassView, RouteView } from "@/ty
 
 type GateSub = "accounts" | "keys" | "passes" | "oidc";
 
-function GateKeysPanel() {
+function GateKeysPanel({ search, addSignal }: { search: string; addSignal: number }) {
   const { data, error, refresh } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
   const routes = usePoll<RouteView[]>("/api/routes", 30000).data ?? [];
   const [editing, setEditing] = useState<GateKeyView | "new" | null>(null);
@@ -42,6 +42,15 @@ function GateKeysPanel() {
     setHosts(key === "new" ? [] : key.hosts);
     setFailure(null);
   };
+
+  useEffect(() => {
+    if (addSignal > 0) edit("new");
+  }, [addSignal]);
+
+  const kw = search.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (k) => !kw || `${k.name} ${k.hosts.join(" ")}`.toLowerCase().includes(kw),
+  );
 
   const save = async () => {
     setBusy(true);
@@ -78,14 +87,6 @@ function GateKeysPanel() {
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-sm font-medium">门禁密钥（非浏览器自动访问门禁域名）</div>
-        <Button type="button" size="sm" onClick={() => edit("new")}>
-          <PlusIcon className="size-3.5" />
-          新建密钥
-        </Button>
-      </div>
-
       <ErrorNote error={error || failure} />
 
       {fresh && (
@@ -103,9 +104,9 @@ function GateKeysPanel() {
 
       <DataTable
         fill
-        rows={data ?? []}
+        rows={rows}
         rowKey={(k) => k.name}
-        empty={<EmptyState title="暂无门禁密钥" />}
+        empty={<EmptyState title={kw ? "没有匹配的门禁密钥" : "暂无门禁密钥"} />}
         cols={[
           { key: "name", header: "名称", cell: (k) => <span className="font-mono font-medium">{k.name}</span> },
           {
@@ -225,7 +226,7 @@ function GateKeysPanel() {
   );
 }
 
-function GatePassesPanel() {
+function GatePassesPanel({ search, addSignal }: { search: string; addSignal: number }) {
   const { status } = useStatus();
   const { data, error, refresh } = usePoll<GatePassView[]>("/api/gate/passes", 15000);
   const [createOpen, setCreateOpen] = useState(false);
@@ -239,6 +240,15 @@ function GatePassesPanel() {
   const gateHosts = (status?.routes ?? [])
     .filter((r) => r.spec.sso && !r.spec.sso.public)
     .map((r) => r.spec.hostname);
+
+  useEffect(() => {
+    if (addSignal > 0 && gateHosts.length > 0) setCreateOpen(true);
+  }, [addSignal, gateHosts.length]);
+
+  const kw = search.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (p) => !kw || `${p.host} ${p.note ?? ""}`.toLowerCase().includes(kw),
+  );
 
   const create = async () => {
     const pickedHost = host || gateHosts[0] || "";
@@ -277,14 +287,6 @@ function GatePassesPanel() {
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-sm font-medium">临时通行链接</div>
-        <Button type="button" size="sm" disabled={!gateHosts.length} onClick={() => setCreateOpen(true)}>
-          <PlusIcon className="size-3.5" />
-          生成通行链接
-        </Button>
-      </div>
-
       <ErrorNote error={error} />
 
       {createdUrl && (
@@ -302,9 +304,9 @@ function GatePassesPanel() {
 
       <DataTable
         fill
-        rows={data ?? []}
+        rows={rows}
         rowKey={(p) => p.id}
-        empty={<EmptyState title="暂无临时通行链接" />}
+        empty={<EmptyState title={kw ? "没有匹配的通行链接" : "暂无临时通行链接"} />}
         cols={[
           { key: "host", header: "域名", cell: (p) => <span className="font-mono">{p.host}</span> },
           { key: "note", header: "备注", cell: (p) => p.note || "-" },
@@ -415,10 +417,17 @@ function GatePassesPanel() {
 }
 
 export function DomainGatePanel() {
+  const { status } = useStatus();
   const [sp, setSp] = useSearchParams();
+  const [search, setSearch] = useState("");
+  const [addTick, setAddTick] = useState({ accounts: 0, keys: 0, passes: 0 });
   const raw = sp.get("sub");
   const sub: GateSub =
     raw === "keys" || raw === "passes" || raw === "oidc" ? raw : "accounts";
+
+  const hasGateHosts = (status?.routes ?? []).some(
+    (r) => r.spec.sso && !r.spec.sso.public,
+  );
 
   const setSub = (next: GateSub) => {
     const p = new URLSearchParams(sp);
@@ -428,25 +437,75 @@ export function DomainGatePanel() {
   };
 
   return (
-    <div className="space-y-4">
-      <Segmented
-        value={sub}
-        onChange={setSub}
-        options={[
-          ["accounts", "应用账号"],
-          ["keys", "门禁密钥"],
-          ["passes", "通行链接"],
-          ["oidc", "OIDC"],
-        ]}
-      />
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          value={sub}
+          onChange={setSub}
+          options={[
+            ["accounts", "应用账号"],
+            ["keys", "门禁密钥"],
+            ["passes", "通行链接"],
+            ["oidc", "OIDC"],
+          ]}
+        />
+        {sub !== "oidc" && (
+          <div className="relative w-full sm:w-72">
+            <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label="搜索"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索名称、域名或备注"
+              className="h-8 pl-8 text-body"
+            />
+          </div>
+        )}
+        <div className="ml-auto flex items-center gap-1.5">
+          {sub === "accounts" && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setAddTick((t) => ({ ...t, accounts: t.accounts + 1 }))}
+            >
+              <PlusIcon className="size-3.5" />
+              添加账号
+            </Button>
+          )}
+          {sub === "keys" && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setAddTick((t) => ({ ...t, keys: t.keys + 1 }))}
+            >
+              <PlusIcon className="size-3.5" />
+              新建密钥
+            </Button>
+          )}
+          {sub === "passes" && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={!hasGateHosts}
+              onClick={() => setAddTick((t) => ({ ...t, passes: t.passes + 1 }))}
+            >
+              <PlusIcon className="size-3.5" />
+              生成通行链接
+            </Button>
+          )}
+        </div>
+      </div>
+
       {sub === "accounts" && (
         <AppAccounts
           selected={sp.get("account")}
           hostname={sp.get("hostname")}
+          search={search}
+          addSignal={addTick.accounts}
         />
       )}
-      {sub === "keys" && <GateKeysPanel />}
-      {sub === "passes" && <GatePassesPanel />}
+      {sub === "keys" && <GateKeysPanel search={search} addSignal={addTick.keys} />}
+      {sub === "passes" && <GatePassesPanel search={search} addSignal={addTick.passes} />}
       {sub === "oidc" && <Oidc />}
     </div>
   );

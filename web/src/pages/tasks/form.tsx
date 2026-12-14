@@ -102,7 +102,7 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
     catch(e) { setError(e); } finally { setSaving(false); }
   };
   const presets: [string, string][] = [["每小时", "0 * * * *"], ["每天 3 点", "0 3 * * *"], ["每周一 3 点", "0 3 * * 1"], ["每月 1 号", "0 3 1 * *"]];
-  return <div className={task ? "max-w-2xl" : "flex min-h-0 flex-col"}>
+  return <div className={task ? "w-full" : "flex min-h-0 flex-col"}>
     <div className={task ? undefined : "min-h-0 overflow-y-auto p-4 sm:p-5"}>
       <div className="grid min-w-0 grid-cols-1 gap-4">
         <Field label="任务类型">
@@ -123,9 +123,11 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
               ))}
             </div>
           )}
-          <span className="text-xs text-muted-foreground">
-            {DESCRIPTIONS[kind]}
-          </span>
+          {!task && (
+            <span className="text-xs text-muted-foreground">
+              {DESCRIPTIONS[kind]}
+            </span>
+          )}
         </Field>
         <Field label="名称" htmlFor="task-name" help={clash ? "名称已被占用" : undefined}>
           <Input id="task-name" disabled={!!task} value={name} onChange={(e) => setName(toName(e.target.value))} className="font-mono" />

@@ -4,7 +4,7 @@ import { EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ago, Empty, ErrorNote, SectionTitle } from "@/components/common";
+import { ago, Empty, ErrorNote } from "@/components/common";
 import { Field } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -68,23 +68,28 @@ export function Secrets() {
   };
 
   return (
-    <>
-      <SectionTitle count={rows.length} action={<Button variant="outline" size="sm" onClick={() => setEditing({ name: "", fresh: true })}>
-          <PlusIcon />
-          添加
-        </Button> }>应用密钥</SectionTitle>
-      {apps.length > 0 && (
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Input
-            aria-label="搜索密钥名称或引用对象"
-            placeholder="搜索密钥名称或引用对象"
-            className="min-w-40 max-w-72 flex-1"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          aria-label="搜索密钥名称或引用对象"
+          placeholder="搜索密钥名称或引用对象"
+          className="h-8 w-full sm:w-72 text-body"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        {apps.length > 0 && (
           <FilterChip active={unused} onClick={() => setUnused(!unused)}>仅未引用</FilterChip>
-        </div>
-      )}
+        )}
+        <Button
+          type="button"
+          size="sm"
+          className="ml-auto"
+          onClick={() => setEditing({ name: "", fresh: true })}
+        >
+          <PlusIcon />
+          添加密钥
+        </Button>
+      </div>
       <ErrorNote error={error} />
       {data &&
         (rows.length === 0 ? (
@@ -147,7 +152,7 @@ export function Secrets() {
       )}
       <ConfirmDialog open={!!previous} title={previous?.rollback ? "回退到旧值？" : "清除旧值？"} confirmText={previous?.rollback ? "回退" : "清除"} onCancel={() => setPrevious(null)} onConfirm={changePrevious} />
       <ConfirmDialog open={!!removing} title={`删除密钥 ${removing?.name}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>{removing?.used_by?.length ? `还在用：${removing.used_by.join("、")}` : null}</ConfirmDialog>
-    </>
+    </div>
   );
 }
 

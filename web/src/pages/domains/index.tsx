@@ -104,6 +104,11 @@ export function Domains() {
               </Button>
               {action}
             </div>
+          ) : tab === "entries" ? (
+            <Button size="sm" onClick={() => setParams({ tab: "entries", new: "1" })}>
+              <PlusIcon />
+              新建入口
+            </Button>
           ) : undefined
         }
       >
