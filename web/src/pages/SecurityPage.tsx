@@ -7,7 +7,7 @@ import { useActions } from "@/components/actions";
 import { CopyButton, ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
-import { Field } from "@/components/fields";
+import { Field, Segmented } from "@/components/fields";
 import { ConfirmDialog } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
@@ -21,9 +21,6 @@ import { Secrets } from "@/pages/settings/secrets";
 import { ShareDomains } from "@/pages/settings/share-domains";
 import { Tokens } from "@/pages/settings/tokens";
 import type { VarView } from "@/types";
-
-type SecTab = "secrets" | "vars" | "tokens" | "external-creds" | "registries";
-const TABS: SecTab[] = ["secrets", "vars", "tokens", "external-creds", "registries"];
 
 interface RegistryCredRow {
   host: string;
@@ -348,48 +345,65 @@ function RegistriesPanel() {
 
 export function SecurityPage() {
   const [sp, setSp] = useSearchParams();
-  const raw = sp.get("tab") as SecTab | string | null;
-  const normalized = raw === "accounts" ? "external-creds" : raw;
-  const tab: SecTab =
-    normalized && (TABS as readonly string[]).includes(normalized)
-      ? (normalized as SecTab)
-      : "secrets";
+  const raw = sp.get("tab") ?? "secrets";
+  const tab: "secrets" | "tokens" | "external-creds" =
+    raw === "tokens"
+      ? "tokens"
+      : raw === "external-creds" || raw === "accounts" || raw === "registries"
+        ? "external-creds"
+        : "secrets";
+  const secretSub = raw === "vars" || sp.get("sub") === "vars" ? "vars" : "secrets";
+  const extSub = raw === "registries" || sp.get("sub") === "registries" ? "registries" : "accounts";
 
-  const setTab = (next: SecTab) => {
+  const setTab = (next: "secrets" | "tokens" | "external-creds") => {
     setSp(next === "secrets" ? {} : { tab: next }, { replace: true });
   };
 
   return (
     <div className="space-y-4">
       <PageHeader title="凭据与密钥">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as SecTab)}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "secrets" | "tokens" | "external-creds")}>
           <TabsList>
-            <TabsTrigger value="secrets">密钥</TabsTrigger>
-            <TabsTrigger value="vars">公开变量</TabsTrigger>
+            <TabsTrigger value="secrets">密钥与变量</TabsTrigger>
             <TabsTrigger value="tokens">访问令牌</TabsTrigger>
-            <TabsTrigger value="external-creds">厂商账号</TabsTrigger>
-            <TabsTrigger value="registries">镜像仓库</TabsTrigger>
+            <TabsTrigger value="external-creds">外部凭据</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
 
       <Tabs value={tab}>
-        <TabsContent value="secrets" className="mt-0">
-          <Secrets />
-        </TabsContent>
-        <TabsContent value="vars" className="mt-0">
-          <VarsPanel />
+        <TabsContent value="secrets" className="mt-0 space-y-3">
+          <Segmented
+            value={secretSub}
+            onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
+            options={[
+              ["secrets", "加密密钥库"],
+              ["vars", "公开变量"],
+            ]}
+          />
+          {secretSub === "secrets" ? <Secrets /> : <VarsPanel />}
         </TabsContent>
         <TabsContent value="tokens" className="mt-0">
           <Tokens />
         </TabsContent>
-        <TabsContent value="external-creds" className="mt-0 space-y-6">
-          <Accounts />
-          <ExternalServices />
-          <ShareDomains />
-        </TabsContent>
-        <TabsContent value="registries" className="mt-0">
-          <RegistriesPanel />
+        <TabsContent value="external-creds" className="mt-0 space-y-3">
+          <Segmented
+            value={extSub}
+            onChange={(v) => setSp({ tab: "external-creds", sub: v }, { replace: true })}
+            options={[
+              ["accounts", "厂商账号"],
+              ["registries", "镜像仓库"],
+            ]}
+          />
+          {extSub === "accounts" ? (
+            <div className="space-y-6">
+              <Accounts />
+              <ExternalServices />
+              <ShareDomains />
+            </div>
+          ) : (
+            <RegistriesPanel />
+          )}
         </TabsContent>
       </Tabs>
     </div>

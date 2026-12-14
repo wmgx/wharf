@@ -5,6 +5,7 @@ import { AccessProtection } from "@/components/access-protection";
 import { AddRedirect } from "@/components/add-redirect";
 import { AddRoute } from "@/components/add-route";
 import { CardsSkeleton } from "@/components/common";
+import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { isShare, ShareList } from "@/components/share-list";
@@ -18,8 +19,8 @@ import { Entries } from "./entries";
 import { DomainGatePanel } from "./gate";
 import { DomainList } from "./list";
 
-const TABS = ["domains", "shares", "entries", "dns", "gate"] as const;
-type DomListTab = (typeof TABS)[number];
+type DomListTab = "domains" | "entries" | "gate";
+type DomSub = "domains" | "shares" | "dns";
 
 export function Domains() {
   const { status } = useStatus();
@@ -46,15 +47,24 @@ export function Domains() {
     }
   }, [rawTab, params, status, guardedNavigate, setParams]);
 
-  const normalized = rawTab === "gateways" || rawTab === "l4" ? "entries" : rawTab;
   const tab: DomListTab =
-    normalized && (TABS as readonly string[]).includes(normalized)
-      ? (normalized as DomListTab)
-      : "domains";
+    rawTab === "entries" || rawTab === "gateways" || rawTab === "l4"
+      ? "entries"
+      : rawTab === "gate"
+        ? "gate"
+        : "domains";
+  const rawSub = rawTab === "shares" || rawTab === "dns" ? rawTab : params.get("sub");
+  const sub: DomSub = rawSub === "shares" || rawSub === "dns" ? rawSub : "domains";
 
   const setTab = (nextTab: DomListTab) => {
     const p = new URLSearchParams();
     if (nextTab !== "domains") p.set("tab", nextTab);
+    setParams(p, { replace: true });
+  };
+
+  const setSub = (nextSub: DomSub) => {
+    const p = new URLSearchParams();
+    if (nextSub !== "domains") p.set("sub", nextSub);
     setParams(p, { replace: true });
   };
 
@@ -115,38 +125,36 @@ export function Domains() {
         <Tabs value={tab} onValueChange={(v) => setTab(v as DomListTab)}>
           <TabsList>
             <TabsTrigger value="domains">域名</TabsTrigger>
-            <TabsTrigger value="shares" className="gap-1">
-              临时域名
-              {shares.length > 0 && (
-                <span className="rounded-full bg-muted px-1.5 text-xs leading-4 tabular-nums text-muted-foreground">
-                  {shares.length}
-                </span>
-              )}
-            </TabsTrigger>
-            <TabsTrigger value="entries">入口</TabsTrigger>
-            <TabsTrigger value="dns">DNS 记录</TabsTrigger>
-            <TabsTrigger value="gate">门禁与授权</TabsTrigger>
+            <TabsTrigger value="entries">网关</TabsTrigger>
+            <TabsTrigger value="gate">门禁与身份</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as DomListTab)}>
-        <TabsContent value="domains" className="mt-0">
-          {status ? <DomainList status={status} add={action} /> : <CardsSkeleton />}
-        </TabsContent>
-        <TabsContent value="shares" className="mt-0">
-          <ShareList
-            routes={shares}
-            showService
-            empty="暂无临时域名"
-            onProtect={(r) => setParams({ tab: "shares", protection: r.spec.hostname })}
+        <TabsContent value="domains" className="mt-0 space-y-3">
+          <Segmented
+            value={sub}
+            onChange={setSub}
+            options={[
+              ["domains", "域名"],
+              ["shares", shares.length > 0 ? `临时域名（${shares.length}）` : "临时域名"],
+              ["dns", "DNS 记录"],
+            ]}
           />
+          {sub === "domains" && (status ? <DomainList status={status} add={action} /> : <CardsSkeleton />)}
+          {sub === "shares" && (
+            <ShareList
+              routes={shares}
+              showService
+              empty="暂无临时域名"
+              onProtect={(r) => setParams({ sub: "shares", protection: r.spec.hostname })}
+            />
+          )}
+          {sub === "dns" && <DomainDnsPanel />}
         </TabsContent>
         <TabsContent value="entries" className="mt-0">
           <Entries />
-        </TabsContent>
-        <TabsContent value="dns" className="mt-0">
-          <DomainDnsPanel />
         </TabsContent>
         <TabsContent value="gate" className="mt-0">
           <DomainGatePanel />

@@ -18,7 +18,7 @@ import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, SectionTitle, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
-import { Field } from "@/components/fields";
+import { Field, Segmented } from "@/components/fields";
 import { ConfirmDialog, Facts, Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
@@ -48,9 +48,6 @@ import type {
   EventWebhookView,
   UpgradePreflightView,
 } from "@/types";
-
-type SysTab = "upgrade" | "backup" | "snapshots" | "move" | "config" | "integration";
-const TABS: SysTab[] = ["upgrade", "backup", "snapshots", "move", "config", "integration"];
 
 function fmtBytes(bytes?: number | null): string {
   if (bytes == null) return "-";
@@ -995,44 +992,45 @@ function IntegrationPanel() {
 
 export function SystemPage() {
   const [sp, setSp] = useSearchParams();
-  const raw = sp.get("tab") as SysTab | string | null;
-  const normalized = raw === "core" ? "upgrade" : raw;
-  const tab: SysTab =
-    normalized && (TABS as readonly string[]).includes(normalized)
-      ? (normalized as SysTab)
-      : "upgrade";
+  const raw = sp.get("tab") ?? "upgrade";
+  const tab: "upgrade" | "config" | "integration" =
+    raw === "config" ? "config" : raw === "integration" ? "integration" : "upgrade";
+  const rawSub = raw === "backup" || raw === "snapshots" || raw === "move" ? raw : sp.get("sub");
+  const sub: "upgrade" | "backup" | "snapshots" | "move" =
+    rawSub === "backup" || rawSub === "snapshots" || rawSub === "move" ? rawSub : "upgrade";
 
-  const setTab = (next: SysTab) => {
+  const setTab = (next: "upgrade" | "config" | "integration") => {
     setSp(next === "upgrade" ? {} : { tab: next }, { replace: true });
   };
 
   return (
     <div className="space-y-4">
       <PageHeader title="系统设置">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as SysTab)}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "upgrade" | "config" | "integration")}>
           <TabsList>
-            <TabsTrigger value="upgrade">版本与升级</TabsTrigger>
-            <TabsTrigger value="backup">控制面备份</TabsTrigger>
-            <TabsTrigger value="snapshots">数据库快照</TabsTrigger>
-            <TabsTrigger value="move">控制面搬迁</TabsTrigger>
-            <TabsTrigger value="config">系统配置</TabsTrigger>
-            <TabsTrigger value="integration">导出与集成</TabsTrigger>
+            <TabsTrigger value="upgrade">控制面与升级</TabsTrigger>
+            <TabsTrigger value="config">系统设置</TabsTrigger>
+            <TabsTrigger value="integration">同步与应急</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
 
       <Tabs value={tab}>
-        <TabsContent value="upgrade" className="mt-0">
-          <UpgradePanel />
-        </TabsContent>
-        <TabsContent value="backup" className="mt-0">
-          <BackupPanel />
-        </TabsContent>
-        <TabsContent value="snapshots" className="mt-0">
-          <SnapshotsPanel />
-        </TabsContent>
-        <TabsContent value="move" className="mt-0">
-          <CoreMovePanel />
+        <TabsContent value="upgrade" className="mt-0 space-y-4">
+          <Segmented
+            value={sub}
+            onChange={(v) => setSp(v === "upgrade" ? {} : { tab: "upgrade", sub: v }, { replace: true })}
+            options={[
+              ["upgrade", "版本与升级"],
+              ["backup", "控制面备份"],
+              ["snapshots", "数据库快照"],
+              ["move", "控制面搬迁"],
+            ]}
+          />
+          {sub === "upgrade" && <UpgradePanel />}
+          {sub === "backup" && <BackupPanel />}
+          {sub === "snapshots" && <SnapshotsPanel />}
+          {sub === "move" && <CoreMovePanel />}
         </TabsContent>
         <TabsContent value="config" className="mt-0">
           <ConfigPanel />

@@ -461,8 +461,8 @@ export function DataPage() {
           }
         >
           <TabsList>
-            <TabsTrigger value="backups">服务备份与数据卷</TabsTrigger>
-            <TabsTrigger value="cleanup">残留清理与策略</TabsTrigger>
+            <TabsTrigger value="backups">备份</TabsTrigger>
+            <TabsTrigger value="cleanup">留底与清理</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
