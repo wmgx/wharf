@@ -406,24 +406,28 @@ export function AccountSecurityPage() {
         <div id="two-factor" className="space-y-2">
           <ErrorNote error={totpError} />
           {totp && (
-            <Panel className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm sm:gap-3">
-              <h2 className="font-medium sm:w-36">两步验证（TOTP）</h2>
-              <span className="flex-1 whitespace-nowrap text-muted-foreground">
-                {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
-              </span>
-              <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
-                {totp.enabled ? "更换认证器" : "开启两步验证"}
-              </Button>
-              {totp.enabled && (
-                <>
-                  <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
-                    重新生成恢复码
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
-                    关闭
-                  </Button>
-                </>
-              )}
+            <Panel className="p-4 space-y-3 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-title font-semibold">两步验证（TOTP）</h2>
+                <span className="text-meta text-muted-foreground">
+                  {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
+                  {totp.enabled ? "更换认证器" : "开启两步验证"}
+                </Button>
+                {totp.enabled && (
+                  <>
+                    <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
+                      重新生成恢复码
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
+                      关闭
+                    </Button>
+                  </>
+                )}
+              </div>
             </Panel>
           )}
         </div>

@@ -301,14 +301,14 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                               next.set("link", `${from.name}~${to.name}`);
                               setParams(next);
                             }}
-                            className={`rounded px-1.5 py-0.5 font-mono hover:bg-accent cursor-pointer ${
+                            className={`inline-block rounded-md px-2 py-0.5 font-mono transition hover:opacity-80 cursor-pointer ${
                               state.tone === "bad"
-                                ? "text-destructive"
+                                ? "bg-destructive/10 text-destructive"
                                 : state.tone === "warn"
-                                  ? "text-warning"
+                                  ? "bg-warning/20 text-warning"
                                   : state.tone === "ok"
-                                    ? "text-foreground"
-                                    : "text-muted-foreground"
+                                    ? "bg-success/15 text-success"
+                                    : "bg-secondary text-muted-foreground"
                             }`}
                           >
                             {state.text}

@@ -210,7 +210,6 @@ export function Home() {
             const isOpen = openGroup === entry.groupName;
             return (
               <div key={`grp:${entry.groupName}`} className="relative">
-                <div aria-hidden="true" className="pointer-events-none absolute inset-x-3 -top-1 h-2 rounded-t-xl border border-b-0 bg-muted/60" />
                 <div className={cn("relative group flex items-stretch rounded-xl border transition-colors shadow-2xs", isOpen ? "border-primary bg-accent" : "bg-card hover:bg-accent/60")}>
                   <button
                     type="button"
@@ -218,7 +217,12 @@ export function Home() {
                     onClick={() => setOpenGroup(isOpen ? null : entry.groupName)}
                     className="flex items-center gap-3 min-w-0 flex-1 p-3 pr-2 text-left cursor-pointer"
                   >
-                    <Mark name={entry.groupName} />
+                    <div className="relative shrink-0">
+                      <Mark name={entry.groupName} />
+                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[10px] font-semibold tabular-nums text-primary-foreground ring-2 ring-card">
+                        {entry.members.length}
+                      </span>
+                    </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{entry.groupName}</span>
@@ -319,31 +323,36 @@ export function Home() {
   return (
     <div className="space-y-5">
       {issues.length > 0 && (
-        <div className="rounded-xl border bg-card divide-y overflow-hidden">
-          {issues.slice(0, 3).map((iss, i) => {
-            const { path, label } = issueDestination(iss);
-            return (
-              <button
-                key={`${iss.code}-${i}`}
-                type="button"
-                onClick={() => guardedNavigate(path)}
-                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
-                  <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
-                </div>
-                <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
-              </button>
-            );
-          })}
-          <button
+        <div>
+          <div className="rounded-xl border bg-card divide-y overflow-hidden">
+            {issues.slice(0, 3).map((iss, i) => {
+              const { path, label } = issueDestination(iss);
+              return (
+                <button
+                  key={`${iss.code}-${i}`}
+                  type="button"
+                  onClick={() => guardedNavigate(path)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
+                    <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
+                  </div>
+                  <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <Button
             type="button"
-            className="flex w-full justify-between items-center px-3.5 py-2 text-meta text-muted-foreground hover:bg-accent cursor-pointer"
+            variant="outline"
+            size="xs"
+            className="mt-2"
             onClick={() => guardedNavigate("/inbox")}
           >
-            查看待处理 <ArrowRight className="size-3.5" />
-          </button>
+            查看待处理
+            <ArrowRight className="size-3.5" />
+          </Button>
         </div>
       )}
 
@@ -358,8 +367,8 @@ export function Home() {
               setOpenGroup(null);
             }}
             onKeyDown={(e) => e.key === "Enter" && handleSearchEnter()}
-            placeholder="搜索服务或书签"
-            aria-label="搜索服务或书签"
+            placeholder="找服务或网址"
+            aria-label="找服务或网址"
             className="pl-9 h-9 text-sm bg-card"
           />
         </div>

@@ -378,7 +378,7 @@ export function SecurityPage() {
             onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
             options={[
               ["secrets", "加密密钥库"],
-              ["vars", "公开变量"],
+              ["vars", "全局变量"],
             ]}
           />
           {secretSub === "secrets" ? <Secrets /> : <VarsPanel />}

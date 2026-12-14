@@ -438,6 +438,25 @@ export function NotesPage() {
           </div>
         </div>
         <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
+        {(brief?.handoffs?.length ?? 0) > 0 && (
+          <div className="border-t pt-2 space-y-1">
+            {(brief?.handoffs ?? []).slice(0, 5).map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => {
+                  setKindFilter("handoff");
+                  setStatusFilter("active");
+                  setQuery("");
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-accent transition-colors cursor-pointer"
+              >
+                <span className="truncate font-medium text-foreground">{h.summary}</span>
+                <span className="shrink-0 text-meta text-muted-foreground">{ago(h.updated_at)}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </Panel>
 
       <div className="flex flex-wrap items-center gap-2">

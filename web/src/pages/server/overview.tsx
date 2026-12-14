@@ -1,12 +1,12 @@
 import type { ReactNode } from "react";
 import { RefreshCwIcon } from "lucide-react";
 import { Link } from "react-router-dom";
-import { Dot, Empty, Notice, SectionTitle, ago, serviceTone } from "@/components/common";
+import { Dot, Notice, ago, serviceTone } from "@/components/common";
 import { Facts, Panel } from "@/components/kit";
 import { ObjectIssues } from "@/components/issues";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { HostInfo, ServerView, Status } from "@/types";
 import { ResourceNote } from "../service/note";
@@ -40,7 +40,6 @@ export function Overview({
         : "查不到";
   const mirror = Boolean(server.settings.registry_mirrors?.["docker.io"]?.length);
   const agent = server.agent;
-  const limit = (v: number) => (v === 0 ? "不限" : size(v));
   const offset = server.clock_offset_ms;
   const services = status.services.filter((s) => s.spec.server === name);
   const gateways = status.gateways.filter((g) => g.spec.server === name);
@@ -121,25 +120,26 @@ export function Overview({
 
       <div className="grid items-start gap-4 @[45rem]:grid-cols-[minmax(0,1fr)_18rem]">
         <div className="min-w-0 space-y-4 @container">
-          <Card className="gap-3 py-4">
-            <div className="flex items-center justify-between gap-2 px-4">
-              <h2 className="text-body font-semibold">健康摘要</h2>
+          <Card className="gap-0">
+            <div className="flex items-center justify-between gap-2 px-5 pt-4 pb-3">
+              <h2 className="text-title font-semibold">健康</h2>
               {onRefresh && (
                 <Button
                   type="button"
                   variant="ghost"
-                  size="xs"
+                  size="sm"
+                  className="text-muted-foreground -mr-2"
                   disabled={loading || !server.online}
                   onClick={onRefresh}
                 >
                   <RefreshCwIcon
-                    className={loading ? "size-3 animate-spin" : "size-3"}
+                    className={loading ? "size-3.5 animate-spin" : "size-3.5"}
                   />
                   刷新状态
                 </Button>
               )}
             </div>
-            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-4">
+            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-5 pb-4">
               {healthItems.map((x) => (
                 <div key={x.label} className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -154,96 +154,111 @@ export function Overview({
             </div>
           </Card>
 
-          <div className="grid grid-cols-2 @[48rem]:grid-cols-4 gap-3">
-            <Stat
-              label="CPU"
-              value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
-              sub={info ? `${info.cpus} 核` : undefined}
-              used={info ? info.load[0] / info.cpus : undefined}
-              loading={!info && loading}
-            />
-            <Stat
-              label="内存"
-              value={info ? `可用 ${size(info.mem_available)}` : undefined}
-              sub={info ? `共 ${size(info.mem_total)}` : undefined}
-              used={info ? 1 - info.mem_available / info.mem_total : undefined}
-              loading={!info && loading}
-            />
-            <Stat
-              label="磁盘"
-              value={disk ? `剩 ${size(disk.free)}` : undefined}
-              sub={
-                disk && (
-                  <>
-                    共 {size(disk.total)}
-                    {r?.docker_disk && r.docker_disk.total !== disk.total && (
-                      <span className="block">
-                        Docker 盘剩 {size(r.docker_disk.free)}
-                      </span>
-                    )}
-                  </>
-                )
-              }
-              used={disk ? 1 - disk.free / disk.total : undefined}
-            />
-            <Stat
-              label="流量"
-              value={traffic ? `本期 ${size(usedTraffic)}` : undefined}
-              sub={
-                traffic
-                  ? traffic.quota
-                    ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((usedTraffic / traffic.quota) * 100)}%`
-                    : `${traffic.since.slice(5)} 起`
-                  : undefined
-              }
-              used={traffic?.quota ? usedTraffic / traffic.quota : undefined}
-            />
-          </div>
-
-          {agent && (
-            <Panel className="p-4 flex flex-wrap items-center justify-between gap-2 text-body">
+          <Card className="gap-0">
+            <div className="flex items-center justify-between gap-2 px-5 pt-4 pb-3">
               <div>
-                <span className="font-medium">Agent 进程资源</span>
-                <span className="ml-2 text-meta text-muted-foreground">
-                  内存 {agent.mem != null ? size(agent.mem) : "-"} · CPU{" "}
-                  {agent.cpu != null ? `${agent.cpu.toFixed(1)}%` : "-"}
-                </span>
+                <h2 className="text-title font-semibold">资源</h2>
+                {(info || disk) && (
+                  <p className="text-meta text-muted-foreground mt-0.5">
+                    {[
+                      info && `${info.cpus} 核`,
+                      info && `内存 ${size(info.mem_total)}`,
+                      disk && `磁盘 ${size(disk.total)}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                )}
               </div>
-              <span className="text-meta text-muted-foreground">
-                上限 {agent.memory_limit != null ? limit(agent.memory_limit) : "-"}
-                {agent.memory_pct != null ? ` · 已用 ${agent.memory_pct.toFixed(1)}%` : ""}
-              </span>
-            </Panel>
-          )}
+            </div>
+            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-4 px-5 pb-5">
+              <Stat
+                label="CPU"
+                value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
+                sub={info ? `${info.cpus} 核` : undefined}
+                used={info ? info.load[0] / info.cpus : undefined}
+                loading={!info && loading}
+              />
+              <Stat
+                label="内存"
+                value={info ? `可用 ${size(info.mem_available)}` : undefined}
+                sub={info ? `共 ${size(info.mem_total)}` : undefined}
+                used={info ? 1 - info.mem_available / info.mem_total : undefined}
+                loading={!info && loading}
+              />
+              <Stat
+                label="磁盘"
+                value={disk ? `剩 ${size(disk.free)}` : undefined}
+                sub={
+                  disk && (
+                    <>
+                      共 {size(disk.total)}
+                      {r?.docker_disk && r.docker_disk.total !== disk.total && (
+                        <span className="block">
+                          Docker 盘剩 {size(r.docker_disk.free)}
+                        </span>
+                      )}
+                    </>
+                  )
+                }
+                used={disk ? 1 - disk.free / disk.total : undefined}
+              />
+              <Stat
+                label="流量"
+                value={traffic ? `本期 ${size(usedTraffic)}` : undefined}
+                sub={
+                  traffic
+                    ? traffic.quota
+                      ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((usedTraffic / traffic.quota) * 100)}%`
+                      : `${traffic.since.slice(5)} 起`
+                    : undefined
+                }
+                used={traffic?.quota ? usedTraffic / traffic.quota : undefined}
+              />
+            </div>
+          </Card>
+
           {agent?.limit_error && (
             <Notice kind="warn">agent 内存上限设置失败：{agent.limit_error}</Notice>
           )}
 
-          <div>
-            <SectionTitle count={services.length + gateways.length + direct.length}>
-              在这台机器上
-            </SectionTitle>
+          <Card className="gap-0">
+            <div className="flex items-center justify-between gap-2 px-5 pt-4 pb-2">
+              <h2 className="text-title font-semibold">
+                服务（{services.length + gateways.length + direct.length}）
+              </h2>
+            </div>
             {services.length + gateways.length + direct.length === 0 ? (
-              <Empty>还没有服务</Empty>
+              <div className="px-5 pb-4 text-body text-muted-foreground">还没有服务</div>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {services.map((s) => (
-                  <Link
-                    key={s.name}
-                    to={`/services/${encodeURIComponent(s.name)}`}
-                    className="flex min-w-0 items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-sm wrap-anywhere hover:bg-accent"
-                  >
-                    <Dot tone={serviceTone(s).tone} />
-                    {s.name}
-                  </Link>
-                ))}
+              <div className="divide-y px-5 pb-2">
+                {services.map((s) => {
+                  const st = serviceTone(s);
+                  return (
+                    <Link
+                      key={s.name}
+                      to={`/services/${encodeURIComponent(s.name)}`}
+                      className="flex items-center justify-between gap-3 py-2.5 text-body hover:text-primary transition-colors"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Dot tone={st.tone} />
+                        <span className="truncate font-mono font-medium">{s.name}</span>
+                        {s.spec.display_name && s.spec.display_name !== s.name && (
+                          <span className="truncate text-meta text-muted-foreground">{s.spec.display_name}</span>
+                        )}
+                      </span>
+                      <span className="shrink-0 text-meta text-muted-foreground">{st.text}</span>
+                    </Link>
+                  );
+                })}
                 {gateways.map((g) => (
                   <Link
                     key={g.name}
-                    to={`/domains?tab=entries&entry=${encodeURIComponent(g.name)}`}
-                    className="min-w-0 wrap-anywhere rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
+                    to={`/gateways/${encodeURIComponent(g.name)}`}
+                    className="flex items-center justify-between gap-3 py-2.5 text-body hover:text-primary transition-colors"
                   >
-                    入口 {g.name}
+                    <span className="font-mono">网关 {g.name}</span>
+                    <span className="text-meta text-muted-foreground">入口</span>
                   </Link>
                 ))}
                 {direct.map(({ route, port }) => (
@@ -253,18 +268,18 @@ export function Overview({
                     target="_blank"
                     rel="noreferrer"
                     title={`直接指向 ${route.spec.upstream}`}
-                    className="flex min-w-0 wrap-anywhere items-center gap-1.5 rounded-lg border border-dashed bg-card px-3 py-1.5 text-sm hover:bg-accent"
+                    className="flex items-center justify-between gap-3 py-2.5 text-body hover:text-primary transition-colors"
                   >
-                    <span className="font-mono">{route.spec.hostname}</span>
-                    <span className="shrink-0 text-xs text-muted-foreground">
+                    <span className="truncate font-mono">{route.spec.hostname}</span>
+                    <span className="shrink-0 text-meta text-muted-foreground">
                       → :{port}
-                      {route.core || port === "7700" ? " · Wharf 控制面" : ""}
+                      {route.core || port === "7700" ? " · 控制面" : ""}
                     </span>
                   </a>
                 ))}
               </div>
             )}
-          </div>
+          </Card>
         </div>
 
         <aside className="min-w-0 space-y-4">
@@ -359,28 +374,26 @@ function Stat({
   loading?: boolean;
 }) {
   return (
-    <Card className="py-4">
-      <CardContent className="px-4">
-        <div className="text-xs text-muted-foreground">{label}</div>
-        {loading ? (
-          <Skeleton className="mt-2 h-5 w-24" />
-        ) : (
-          <div className="mt-1 truncate font-medium">{value ?? "-"}</div>
-        )}
-        {sub && (
-          <div className="mt-0.5 truncate text-xs text-muted-foreground">
-            {sub}
-          </div>
-        )}
-        {used != null && (
-          <div className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
-            <div
-              className={`h-full rounded-full ${used > 0.9 ? "bg-destructive" : used > 0.75 ? "bg-warning" : "bg-primary/60"}`}
-              style={{ width: `${Math.min(100, used * 100)}%` }}
-            />
-          </div>
-        )}
-      </CardContent>
-    </Card>
+    <div className="min-w-0">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      {loading ? (
+        <Skeleton className="mt-2 h-5 w-24" />
+      ) : (
+        <div className="mt-1 truncate font-medium tabular-nums">{value ?? "-"}</div>
+      )}
+      {sub && (
+        <div className="mt-0.5 truncate text-xs text-muted-foreground">
+          {sub}
+        </div>
+      )}
+      {used != null && (
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
+          <div
+            className={`h-full rounded-full ${used > 0.9 ? "bg-destructive" : used > 0.75 ? "bg-warning" : "bg-primary/60"}`}
+            style={{ width: `${Math.min(100, used * 100)}%` }}
+          />
+        </div>
+      )}
+    </div>
   );
 }
