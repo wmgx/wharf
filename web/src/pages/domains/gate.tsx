@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { PlusIcon, SearchIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -7,7 +7,7 @@ import { ago, CopyButton, ErrorNote } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Field, Picker, Segmented, toName } from "@/components/fields";
-import { ConfirmDialog, Panel } from "@/components/kit";
+import { ConfirmDialog, Facts, Panel } from "@/components/kit";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { AppAccounts } from "@/pages/settings/app-accounts";
 import { Oidc } from "@/pages/settings/oidc";
 import { useStatus } from "@/status";
@@ -33,6 +34,7 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
   const [hosts, setHosts] = useState<string[]>([]);
   const [fresh, setFresh] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<GateKeyView | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<unknown>(null);
 
@@ -106,6 +108,7 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
         fill
         rows={rows}
         rowKey={(k) => k.name}
+        onRowClick={(k) => setSelectedKey(k)}
         empty={<EmptyState title={kw ? "没有匹配的门禁密钥" : "暂无门禁密钥"} />}
         cols={[
           { key: "name", header: "名称", cell: (k) => <span className="font-mono font-medium">{k.name}</span> },
@@ -128,30 +131,53 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
               </span>
             ),
           },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (k) => (
-              <div className="inline-flex gap-1">
-                <Button type="button" variant="ghost" size="xs" onClick={() => edit(k)}>
-                  改域名
+        ]}
+      />
+
+      <Sheet open={Boolean(selectedKey)} onOpenChange={(o) => !o && setSelectedKey(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selectedKey && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selectedKey.name}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    ["允许域名", <span className="font-mono text-xs break-all">{selectedKey.hosts.join("、")}</span>],
+                    ["最近使用", selectedKey.last_used_at == null ? "没用过" : ago(new Date(selectedKey.last_used_at).toISOString())],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const n = selectedKey.name;
+                    setSelectedKey(null);
+                    setRemoving(n);
+                  }}
+                >
+                  删除密钥
                 </Button>
                 <Button
                   type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除 ${k.name}`}
-                  onClick={() => setRemoving(k.name)}
+                  size="sm"
+                  onClick={() => {
+                    const k = selectedKey;
+                    setSelectedKey(null);
+                    edit(k);
+                  }}
                 >
-                  <Trash2Icon className="size-3.5 text-muted-foreground" />
+                  修改允许域名
                 </Button>
-              </div>
-            ),
-          },
-        ]}
-      />
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
         <DialogContent aria-describedby={undefined}>
@@ -236,6 +262,7 @@ function GatePassesPanel({ search, addSignal }: { search: string; addSignal: num
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
+  const [selectedPass, setSelectedPass] = useState<GatePassView | null>(null);
 
   const gateHosts = (status?.routes ?? [])
     .filter((r) => r.spec.sso && !r.spec.sso.public)
@@ -306,6 +333,7 @@ function GatePassesPanel({ search, addSignal }: { search: string; addSignal: num
         fill
         rows={rows}
         rowKey={(p) => p.id}
+        onRowClick={(p) => setSelectedPass(p)}
         empty={<EmptyState title={kw ? "没有匹配的通行链接" : "暂无临时通行链接"} />}
         cols={[
           { key: "host", header: "域名", cell: (p) => <span className="font-mono">{p.host}</span> },
@@ -342,25 +370,47 @@ function GatePassesPanel({ search, addSignal }: { search: string; addSignal: num
               </span>
             ),
           },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (p) => (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={`作废 ${p.id}`}
-                onClick={() => revoke(p.id)}
-              >
-                <Trash2Icon className="size-3.5 text-muted-foreground" />
-              </Button>
-            ),
-          },
         ]}
       />
+
+      <Sheet open={Boolean(selectedPass)} onOpenChange={(o) => !o && setSelectedPass(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selectedPass && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selectedPass.host}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    ["备注", selectedPass.note || "—"],
+                    ["次数", `${selectedPass.used_count} / ${selectedPass.max_uses}`],
+                    ["状态", <StatusBadge tone={selectedPass.expired || selectedPass.exhausted ? "idle" : "ok"} text={selectedPass.expired ? "已过期" : selectedPass.exhausted ? "已用尽" : "有效"} />],
+                    ["到期", new Date(selectedPass.expires_at).toLocaleString("zh-CN")],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const id = selectedPass.id;
+                    setSelectedPass(null);
+                    void revoke(id);
+                  }}
+                >
+                  作废链接
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={() => setSelectedPass(null)}>
+                  关闭
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="sm:max-w-md">

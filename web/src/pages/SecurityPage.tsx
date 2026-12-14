@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { PlusIcon, SearchIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -12,14 +12,8 @@ import { ConfirmDialog } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Accounts } from "@/pages/settings/accounts";
 import { ExternalServices } from "@/pages/settings/external-status";
@@ -104,6 +98,7 @@ function VarsPanel() {
         fill
         rows={filtered}
         rowKey={(v) => v.name}
+        onRowClick={(v) => setEditing({ name: v.name, value: v.value, fresh: false })}
         empty={<EmptyState title="暂无公开变量" />}
         cols={[
           { key: "name", header: "变量名", cell: (v) => <span className="font-mono font-medium">{v.name}</span> },
@@ -111,50 +106,22 @@ function VarsPanel() {
             key: "value",
             header: "值",
             cell: (v) => (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                 <code className="max-w-md truncate text-xs">{v.value}</code>
                 <CopyButton text={v.value} />
-              </div>
-            ),
-          },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (v) => (
-              <div className="inline-flex gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`编辑 ${v.name}`}
-                  onClick={() => setEditing({ name: v.name, value: v.value, fresh: false })}
-                >
-                  <PencilIcon className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除 ${v.name}`}
-                  onClick={() => remove(v.name)}
-                >
-                  <Trash2Icon className="size-3.5 text-muted-foreground" />
-                </Button>
               </div>
             ),
           },
         ]}
       />
 
-      <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{editing?.fresh ? "添加公开变量" : `编辑变量 ${editing?.name}`}</DialogTitle>
-          </DialogHeader>
+      <Sheet open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          <SheetHeader className="border-b px-5 py-4">
+            <SheetTitle className="pr-6">{editing?.fresh ? "添加公开变量" : editing?.name}</SheetTitle>
+          </SheetHeader>
           {editing && (
-            <div className="space-y-3 text-sm">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 text-sm">
               <Field label="变量名（大写字母/数字/下划线）" htmlFor="var-name">
                 <Input
                   id="var-name"
@@ -174,16 +141,34 @@ function VarsPanel() {
               </Field>
             </div>
           )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button type="button" onClick={save}>
-              预览改动
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+            <div>
+              {editing && !editing.fresh && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const n = editing.name;
+                    setEditing(null);
+                    remove(n);
+                  }}
+                >
+                  删除
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
+                取消
+              </Button>
+              <Button type="button" size="sm" onClick={save}>
+                预览改动
+              </Button>
+            </div>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }
@@ -256,6 +241,14 @@ function RegistriesPanel() {
         fill
         rows={data ?? []}
         rowKey={(r) => r.host}
+        onRowClick={(r) =>
+          setEditing({
+            host: r.host,
+            username: r.username,
+            secret: r.secret,
+            fresh: false,
+          })
+        }
         empty={<EmptyState title="暂无私有镜像仓库凭据" />}
         cols={[
           { key: "host", header: "仓库域名", cell: (r) => <span className="font-mono font-medium">{r.host}</span> },
@@ -275,51 +268,16 @@ function RegistriesPanel() {
             header: "更新时间",
             cell: (r) => <span className="text-meta text-muted-foreground">{ago(r.updated_at)}</span>,
           },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (r) => (
-              <div className="inline-flex gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`编辑 ${r.host}`}
-                  onClick={() =>
-                    setEditing({
-                      host: r.host,
-                      username: r.username,
-                      secret: r.secret,
-                      fresh: false,
-                    })
-                  }
-                >
-                  <PencilIcon className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除 ${r.host}`}
-                  onClick={() => setRemoving(r.host)}
-                >
-                  <Trash2Icon className="size-3.5 text-muted-foreground" />
-                </Button>
-              </div>
-            ),
-          },
         ]}
       />
 
-      <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{editing?.fresh ? "添加镜像仓库凭据" : `编辑 ${editing?.host}`}</DialogTitle>
-          </DialogHeader>
+      <Sheet open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          <SheetHeader className="border-b px-5 py-4">
+            <SheetTitle className="pr-6">{editing?.fresh ? "添加镜像仓库凭据" : editing?.host}</SheetTitle>
+          </SheetHeader>
           {editing && (
-            <div className="space-y-3 text-sm">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 text-sm">
               <Field label="仓库主机名" htmlFor="reg-host">
                 <Input
                   id="reg-host"
@@ -349,16 +307,34 @@ function RegistriesPanel() {
               </Field>
             </div>
           )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button type="button" disabled={busy} onClick={save}>
-              {busy ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+            <div>
+              {editing && !editing.fresh && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const h = editing.host;
+                    setEditing(null);
+                    setRemoving(h);
+                  }}
+                >
+                  删除
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
+                取消
+              </Button>
+              <Button type="button" size="sm" disabled={busy} onClick={save}>
+                {busy ? "保存中…" : "保存"}
+              </Button>
+            </div>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       <ConfirmDialog
         open={Boolean(removing)}
