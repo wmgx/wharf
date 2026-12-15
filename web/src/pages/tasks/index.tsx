@@ -176,7 +176,7 @@ export function TasksPage() {
           setParams(v === "list" ? {} : { view: v });
         }}>
           <TabsList>
-            <TabsTrigger value="list">任务</TabsTrigger>
+            <TabsTrigger value="list">列表</TabsTrigger>
             <TabsTrigger value="schedule">日程</TabsTrigger>
             <TabsTrigger value="runtimes">运行环境</TabsTrigger>
           </TabsList>
@@ -310,7 +310,7 @@ export function TasksPage() {
             },
             {
               key: "kind",
-              header: "形式",
+              header: "类型",
               show: "hidden lg:table-cell",
               cell: (t) => <span className="text-muted-foreground whitespace-nowrap">{kindText(t)}</span>,
             },
@@ -321,7 +321,7 @@ export function TasksPage() {
             },
             {
               key: "when",
-              header: "时间",
+              header: "什么时候",
               cell: (t) => {
                 const friendly = cronText(t.spec.schedule);
                 const nextText =

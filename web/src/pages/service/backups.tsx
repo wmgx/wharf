@@ -24,7 +24,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -36,6 +35,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useStatus } from "@/status";
 import type { BackupsView, ServiceView, Snapshot } from "@/types";
@@ -398,41 +405,6 @@ export function Backups({ svc }: { svc: ServiceView }) {
                       header: "来源服务器",
                       cell: (s) => <ServerTag name={s.hostname} />,
                     },
-                    {
-                      key: "op",
-                      header: "",
-                      right: true,
-                      cell: (s) => (
-                        <div
-                          className="flex items-center justify-end gap-1.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            disabled={busy}
-                            onClick={() => void toggleKeep(s)}
-                          >
-                            {s.keep ? (
-                              <UnlockIcon className="size-3" />
-                            ) : (
-                              <LockIcon className="size-3" />
-                            )}
-                            {s.keep ? "解锁" : "锁定"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setRestoring(s)}
-                          >
-                            <ArchiveRestoreIcon className="size-3" />
-                            恢复到此快照
-                          </Button>
-                        </div>
-                      ),
-                    },
                   ]}
                 />
               )}
@@ -441,63 +413,93 @@ export function Backups({ svc }: { svc: ServiceView }) {
         </div>
       )}
 
-      <Dialog
+      <Sheet
         open={Boolean(browsing)}
         onOpenChange={(o) => !o && setBrowsing(null)}
       >
-        {browsing && (
-          <DialogContent
-            aria-describedby={undefined}
-            className="sm:max-w-xl"
-          >
-            <DialogHeader className="text-left">
-              <DialogTitle>快照内容 · {browsing.short_id}</DialogTitle>
-              <DialogDescription>
-                {new Date(browsing.time).toLocaleString("zh-CN")}
-                {browsing.keep ? " · 已锁定" : ""}
-              </DialogDescription>
-            </DialogHeader>
-            {lsLoading ? (
-              <Skeleton className="h-48 rounded-lg" />
-            ) : lsEntries.length === 0 ? (
-              <EmptyState title="快照目录为空" />
-            ) : (
-              <div className="space-y-2">
-                <Input
-                  placeholder="搜索快照内文件"
-                  className="h-8"
-                  value={lsFilter}
-                  onChange={(e) => setLsFilter(e.target.value)}
-                />
-                <div className="max-h-[50dvh] overflow-y-auto rounded-lg border bg-card p-2">
-                  {filteredEntries.length ? (
-                    <FileTree
-                      key={lsFilter}
-                      entries={filteredEntries}
-                      selected={snapPreview?.path}
-                      expand={Boolean(lsFilter)}
-                      onSelect={(entry, trigger) =>
-                        void previewSnapEntry(entry, trigger)
-                      }
+        <SheetContent className="w-full sm:max-w-lg flex flex-col gap-0 p-0">
+          {browsing && (
+            <>
+              <SheetHeader className="border-b px-5 py-4 text-left">
+                <SheetTitle className="pr-6 font-mono">快照 · {browsing.short_id}</SheetTitle>
+                <SheetDescription>
+                  {new Date(browsing.time).toLocaleString("zh-CN")}
+                  {browsing.keep ? " · 已锁定" : ""}
+                </SheetDescription>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+                {lsLoading ? (
+                  <Skeleton className="h-48 rounded-lg" />
+                ) : lsEntries.length === 0 ? (
+                  <EmptyState title="快照目录为空" />
+                ) : (
+                  <div className="space-y-2">
+                    <Input
+                      placeholder="搜索快照内文件"
+                      className="h-8"
+                      value={lsFilter}
+                      onChange={(e) => setLsFilter(e.target.value)}
                     />
-                  ) : (
-                    <EmptyState title="没有匹配文件" />
-                  )}
-                </div>
+                    <div className="rounded-lg border bg-card p-2">
+                      {filteredEntries.length ? (
+                        <FileTree
+                          key={lsFilter}
+                          entries={filteredEntries}
+                          selected={snapPreview?.path}
+                          expand={Boolean(lsFilter)}
+                          onSelect={(entry, trigger) =>
+                            void previewSnapEntry(entry, trigger)
+                          }
+                        />
+                      ) : (
+                        <EmptyState title="没有匹配文件" />
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setBrowsing(null)}
-              >
-                关闭
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        )}
-      </Dialog>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void toggleKeep(browsing)}
+                >
+                  {browsing.keep ? (
+                    <UnlockIcon className="size-3.5" />
+                  ) : (
+                    <LockIcon className="size-3.5" />
+                  )}
+                  {browsing.keep ? "解锁" : "锁定"}
+                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setBrowsing(null)}
+                  >
+                    关闭
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      const s = browsing;
+                      setBrowsing(null);
+                      setRestoring(s);
+                    }}
+                  >
+                    <ArchiveRestoreIcon className="size-3.5" />
+                    恢复到此快照
+                  </Button>
+                </div>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <FilePreviewDialog
         file={snapPreview}

@@ -255,7 +255,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        {status.servers.length > 5 ? (
+        {status.servers.length > 6 ? (
           <AppSelect
             ariaLabel="筛选服务器"
             searchable
@@ -291,7 +291,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
           options={[
             { value: "issue", label: "有问题", count: issueCount },
             { value: "update", label: "有新版本", count: updateCount },
-            { value: "nobackup", label: "备份异常或未开启", count: noBackupCount },
+            { value: "nobackup", label: "有数据没备份", count: noBackupCount },
           ]}
         />
 
@@ -377,7 +377,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                         <div className="flex items-center gap-2 min-w-0">
                           <ChevronDown className={cn("size-4 text-muted-foreground transition-transform shrink-0", !expanded && "-rotate-90")} />
                           <span className="font-medium truncate">{blk.name}</span>
-                          <Tag>服务组</Tag>
+                          <Tag>服务组 · {blk.members.length} 台</Tag>
                         </div>
                       </td>
                       <td className="px-3 py-3">

@@ -204,7 +204,7 @@ export function InboxPage() {
             ["error", "紧急"],
             ["warn", "提醒"],
             ["update", "可更新"],
-            ["acked", "已确认"],
+            ["acked", "已确认已知"],
           ] as const
         ).map(([k, lbl]) => (
           <button
