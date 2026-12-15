@@ -1,13 +1,14 @@
 import { DownloadIcon, LoaderCircleIcon, SquareIcon } from "lucide-react";
-import { Fragment, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { CodeBlock, Empty, ErrorNote, StatusBadge } from "@/components/common";
-import { Panel } from "@/components/kit";
+import { Empty, ErrorNote, StatusBadge } from "@/components/common";
+import { LogTextBox } from "@/components/LogTextBox";
 import { taskOps, useOpCtx } from "@/components/ops";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Card } from "@/components/ui/card";
+import { cn, FILL_LOG } from "@/lib/utils";
 import type { TaskArtifactsView, TaskRunView, TaskView } from "@/types";
 import { STATUS } from "./model";
 
@@ -29,7 +30,7 @@ export function Runs({ task }: { task: TaskView }) {
     `/api/tasks/${encodeURIComponent(task.name)}/artifacts`,
     15000,
   );
-  const [open, setOpen] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [cancelling, setCancelling] = useState<number | null>(null);
 
   useEffect(() => {
@@ -54,6 +55,16 @@ export function Runs({ task }: { task: TaskView }) {
     }
   };
 
+  const runs = data ?? [];
+  const active = runs.find((r) => r.id === selectedId) ?? runs[0] ?? null;
+  const activeFiles = active
+    ? active.artifacts?.length
+      ? active.artifacts
+      : artifactsView?.run_id === active.id
+        ? artifactsView.artifacts
+        : []
+    : [];
+
   return (
     <div className="space-y-4">
       <ErrorNote error={error} />
@@ -70,100 +81,106 @@ export function Runs({ task }: { task: TaskView }) {
           {task.spec.kind === "ping" ? "还没有收到过报到" : "还没有运行过"}
         </Empty>
       ) : (
-        !!data?.length && (
-          <Panel>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>开始</TableHead>
-                  <TableHead>耗时</TableHead>
-                  <TableHead>内存</TableHead>
-                  <TableHead>结果</TableHead>
-                  <TableHead>退出码</TableHead>
-                  <TableHead>触发</TableHead>
-                  <TableHead className="w-24 text-right" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {data.map((r) => {
-                  const files = r.artifacts?.length
-                    ? r.artifacts
-                    : artifactsView?.run_id === r.id
-                      ? artifactsView.artifacts
-                      : [];
-                  return (
-                    <Fragment key={r.id}>
-                      <TableRow className="cursor-pointer" onClick={() => setOpen(open === r.id ? null : r.id)}>
-                        <TableCell className="tabular-nums">
-                          {new Date(r.started_at).toLocaleString("zh-CN")}
-                        </TableCell>
-                        <TableCell className="tabular-nums">
-                          {r.ended_at
-                            ? `${Math.round((new Date(r.ended_at).getTime() - new Date(r.started_at).getTime()) / 1000)} 秒`
-                            : "-"}
-                        </TableCell>
-                        <TableCell className="tabular-nums">
-                          {r.mem_peak == null ? "—" : `${(r.mem_peak / 1024 / 1024).toFixed(1)} MB`}
-                        </TableCell>
-                        <TableCell>
-                          <StatusBadge tone={STATUS[r.status][0]}>
-                            {r.status === "running" && <LoaderCircleIcon className="size-3 animate-spin" />}
-                            {STATUS[r.status][1]}
-                          </StatusBadge>
-                        </TableCell>
-                        <TableCell className="font-mono">{r.exit_code ?? "-"}</TableCell>
-                        <TableCell>{TRIGGERS[r.trigger] ?? r.trigger}</TableCell>
-                        <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
-                          {r.status === "running" && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={cancelling === r.id}
-                              onClick={() => cancelRun(r.id)}
-                            >
-                              <SquareIcon className="size-3" />
-                              取消
-                            </Button>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                      {open === r.id && (
-                        <TableRow>
-                          <TableCell colSpan={7} className="space-y-3 bg-muted/20 p-4">
-                            <CodeBlock className="max-h-80 whitespace-pre-wrap break-all">
-                              {r.output || "（没有输出）"}
-                            </CodeBlock>
-                            {files.length > 0 && (
-                              <div className="space-y-1.5">
-                                <div className="text-xs font-medium text-muted-foreground">运行产物</div>
-                                <div className="flex flex-wrap gap-2">
-                                  {files.map((a) => (
-                                    <a
-                                      key={a.path}
-                                      href={`/api/tasks/${encodeURIComponent(task.name)}/runs/${r.id}/artifacts/download?path=${encodeURIComponent(a.path)}`}
-                                      download
-                                      className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1 font-mono text-xs hover:bg-accent"
-                                    >
-                                      <DownloadIcon className="size-3" />
-                                      <span>{a.path}</span>
-                                      <span className="text-muted-foreground">
-                                        ({Math.max(1, Math.round(a.size / 1024))} KB)
-                                      </span>
-                                    </a>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-                          </TableCell>
-                        </TableRow>
-                      )}
-                    </Fragment>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Panel>
+        !!runs.length && active && (
+          <div className="grid grid-cols-1 lg:grid-cols-[18rem_minmax(0,1fr)] gap-4 items-start">
+            <div className="rounded-xl border bg-card divide-y overflow-y-auto max-h-[68vh]">
+              {runs.map((r) => {
+                const isSelected = r.id === active.id;
+                const dur = r.ended_at
+                  ? `${Math.round((new Date(r.ended_at).getTime() - new Date(r.started_at).getTime()) / 1000)} 秒`
+                  : "运行中";
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => setSelectedId(r.id)}
+                    className={cn(
+                      "w-full text-left px-3.5 py-2.5 transition-colors cursor-pointer space-y-1",
+                      isSelected ? "bg-accent" : "hover:bg-accent/50",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <StatusBadge tone={STATUS[r.status][0]}>
+                        {r.status === "running" && <LoaderCircleIcon className="size-3 animate-spin" />}
+                        {STATUS[r.status][1]}
+                      </StatusBadge>
+                      <span className="text-meta text-muted-foreground tabular-nums">{dur}</span>
+                    </div>
+                    <div className="text-xs font-mono text-foreground tabular-nums">
+                      {new Date(r.started_at).toLocaleString("zh-CN")}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-meta text-muted-foreground">
+                      <span>{TRIGGERS[r.trigger] ?? r.trigger}</span>
+                      <span className="font-mono">
+                        {r.exit_code != null ? `exit ${r.exit_code}` : ""}
+                        {r.mem_peak != null ? ` · ${(r.mem_peak / 1024 / 1024).toFixed(0)} MB` : ""}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="min-w-0 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-meta text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                  <StatusBadge tone={STATUS[active.status][0]}>{STATUS[active.status][1]}</StatusBadge>
+                  <span>开始：{new Date(active.started_at).toLocaleString("zh-CN")}</span>
+                  <span>
+                    耗时：
+                    {active.ended_at
+                      ? `${Math.round((new Date(active.ended_at).getTime() - new Date(active.started_at).getTime()) / 1000)} 秒`
+                      : "—"}
+                  </span>
+                  {active.exit_code != null && <span className="font-mono">退出码 {active.exit_code}</span>}
+                  {active.mem_peak != null && (
+                    <span>内存峰值 {(active.mem_peak / 1024 / 1024).toFixed(1)} MB</span>
+                  )}
+                </div>
+                {active.status === "running" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={cancelling === active.id}
+                    onClick={() => cancelRun(active.id)}
+                  >
+                    <SquareIcon className="size-3" />
+                    取消运行
+                  </Button>
+                )}
+              </div>
+
+              <LogTextBox
+                title={`运行 #${active.id} 日志`}
+                text={active.output || "（没有输出）"}
+                filename={`${task.name}-run-${active.id}.log`}
+                heightClass={FILL_LOG}
+              />
+
+              {activeFiles.length > 0 && (
+                <Card className="gap-0 p-4 space-y-2.5">
+                  <div className="text-body font-medium">运行产物（{activeFiles.length}）</div>
+                  <div className="flex flex-wrap gap-2">
+                    {activeFiles.map((a) => (
+                      <a
+                        key={a.path}
+                        href={`/api/tasks/${encodeURIComponent(task.name)}/runs/${active.id}/artifacts/download?path=${encodeURIComponent(a.path)}`}
+                        download
+                        className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1 font-mono text-xs hover:bg-accent transition-colors"
+                      >
+                        <DownloadIcon className="size-3" />
+                        <span>{a.path}</span>
+                        <span className="text-muted-foreground">
+                          ({Math.max(1, Math.round(a.size / 1024))} KB)
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                </Card>
+              )}
+            </div>
+          </div>
         )
       )}
     </div>

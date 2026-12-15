@@ -5,6 +5,7 @@ import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock, Empty, ErrorNote, StatusBadge, ago, serverTone } from "@/components/common";
 import { EmptyState } from "@/components/EmptyState";
+import { Segmented } from "@/components/fields";
 import { HostSessions } from "@/components/host-sessions";
 import { useDraft } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
@@ -29,24 +30,18 @@ import { SshLogins, SystemDisk, SystemInfo } from "./system";
 
 type ServerTab =
   | "overview"
-  | "metrics"
-  | "network"
-  | "updates"
   | "disk"
-  | "host"
-  | "exposure"
-  | "tools"
+  | "terminal"
+  | "procs"
+  | "system"
   | "settings";
 
 const TABS: { id: ServerTab; label: string }[] = [
   { id: "overview", label: "概览" },
-  { id: "metrics", label: "监控" },
-  { id: "network", label: "网络" },
-  { id: "updates", label: "更新与基线" },
-  { id: "disk", label: "磁盘" },
-  { id: "host", label: "宿主机程序" },
-  { id: "exposure", label: "暴露面" },
-  { id: "tools", label: "终端与日志" },
+  { id: "disk", label: "磁盘与镜像" },
+  { id: "terminal", label: "终端" },
+  { id: "procs", label: "程序" },
+  { id: "system", label: "系统" },
   { id: "settings", label: "设置" },
 ];
 
@@ -130,21 +125,36 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const [params, setParams] = useSearchParams();
 
   const rawTab = params.get("tab");
-  const normalizedTab =
-    rawTab === "system"
-      ? "updates"
-      : rawTab === "terminal"
-        ? "tools"
-        : rawTab;
-  const tab: ServerTab =
-    normalizedTab && TABS.some((t) => t.id === normalizedTab)
-      ? (normalizedTab as ServerTab)
-      : "overview";
+  const normalizedTab: ServerTab =
+    rawTab === "disk"
+      ? "disk"
+      : rawTab === "terminal" || rawTab === "tools"
+        ? "terminal"
+        : rawTab === "procs" || rawTab === "host" || rawTab === "exposure"
+          ? "procs"
+          : rawTab === "system" || rawTab === "updates"
+            ? "system"
+            : rawTab === "settings"
+              ? "settings"
+              : "overview";
+  const tab: ServerTab = normalizedTab;
+
+  const rawSub = params.get("sub");
+  const overviewSub: "overview" | "metrics" | "network" =
+    rawTab === "metrics" || rawSub === "metrics"
+      ? "metrics"
+      : rawTab === "network" || rawSub === "network"
+        ? "network"
+        : "overview";
+  const procsSub: "units" | "exposure" =
+    rawTab === "exposure" || rawSub === "exposure" ? "exposure" : "units";
+  const termSub: "shell" | "logs" = rawSub === "logs" ? "logs" : "shell";
 
   const setTab = useCallback(
-    (nextTab: ServerTab) => {
+    (nextTab: ServerTab, sub?: string) => {
       const next = new URLSearchParams();
       if (nextTab !== "overview") next.set("tab", nextTab);
+      if (sub) next.set("sub", sub);
       setParams(next, { replace: true });
     },
     [setParams],
@@ -153,7 +163,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const host = useHostInfo(server.name, server.online);
   const traffic = useTraffic(server.name);
   const { data: agentLogs } = usePoll<{ lines?: string[]; log?: string }>(
-    tab === "tools"
+    tab === "terminal" && termSub === "logs"
       ? `/api/servers/${encodeURIComponent(server.name)}/agent-logs`
       : null,
     15000,
@@ -319,29 +329,114 @@ function ServerDetailBody({ server }: { server: ServerView }) {
         </div>
       </StickyHead>
 
-      <TabsContent value="overview">
-        <Overview
-          server={server}
-          status={status}
-          info={info}
-          traffic={traffic}
-          loading={host.loading}
-          onRefresh={() => void host.load()}
-          onSettings={() => setTab("settings")}
+      <TabsContent value="overview" className="space-y-4">
+        <Segmented
+          value={overviewSub}
+          onChange={(v) => setTab("overview", v === "overview" ? undefined : v)}
+          options={[
+            ["overview", "概览"],
+            ["metrics", "监控"],
+            ["network", "网络"],
+          ]}
         />
+        {overviewSub === "overview" && (
+          <Overview
+            server={server}
+            status={status}
+            info={info}
+            traffic={traffic}
+            loading={host.loading}
+            onRefresh={() => void host.load()}
+            onSettings={() => setTab("settings")}
+          />
+        )}
+        {overviewSub === "metrics" && (
+          <div className="space-y-4">
+            <MetricsPanel subject={server.name} kind="host" title="主机资源" />
+            <ServiceUsage server={server.name} />
+          </div>
+        )}
+        {overviewSub === "network" && (
+          <div className="space-y-4">
+            <ServerLinks server={server.name} />
+            <NetworkSettings server={server} />
+          </div>
+        )}
       </TabsContent>
 
-      <TabsContent value="metrics" className="space-y-4">
-        <MetricsPanel subject={server.name} kind="host" title="主机资源" />
-        <ServiceUsage server={server.name} />
+      <TabsContent value="disk" className="space-y-4">
+        <ServerDisk server={server.name} online={server.online} />
+        {server.online && info && <SystemDisk info={info} server={server} />}
       </TabsContent>
 
-      <TabsContent value="network" className="space-y-4">
-        <ServerLinks server={server.name} />
-        <NetworkSettings server={server} />
+      <TabsContent value="terminal" className="space-y-4">
+        <Segmented
+          value={termSub}
+          onChange={(v) => setTab("terminal", v === "shell" ? undefined : v)}
+          options={[
+            ["shell", "宿主机终端"],
+            ["logs", "Agent 日志"],
+          ]}
+        />
+        {termSub === "shell" ? (
+          !server.settings.host_terminal ? (
+            <Empty
+              action={
+                <Button
+                  onClick={() =>
+                    nav(`/servers/${encodeURIComponent(server.name)}?tab=settings#access`)
+                  }
+                >
+                  去开启宿主机终端
+                </Button>
+              }
+            >
+              宿主机终端未开启
+            </Empty>
+          ) : !server.online ? (
+            <Empty>服务器离线</Empty>
+          ) : !server.host_shell ? (
+            <Empty
+              action={
+                <Button onClick={() => actions.upgradeAgent(server.name)}>
+                  升级 Agent
+                </Button>
+              }
+            >
+              当前 Agent 版本不支持宿主机终端
+            </Empty>
+          ) : (
+            <HostSessions server={server.name} />
+          )
+        ) : agentLogs ? (
+          <CodeBlock className="max-h-[65vh] overflow-auto">
+            {agentLogs.log || agentLogs.lines?.join("\n") || "（暂无日志）"}
+          </CodeBlock>
+        ) : (
+          <Skeleton className="h-40 rounded-xl" />
+        )}
       </TabsContent>
 
-      <TabsContent value="updates">
+      <TabsContent value="procs" className="space-y-4">
+        <Segmented
+          value={procsSub}
+          onChange={(v) => setTab("procs", v === "units" ? undefined : v)}
+          options={[
+            ["units", "宿主机程序"],
+            ["exposure", "监听端口与安全"],
+          ]}
+        />
+        {procsSub === "units" ? (
+          <ServerHostUnits server={server.name} online={server.online} />
+        ) : (
+          <div className="space-y-4">
+            <ServerExposure server={server.name} />
+            {info && <SshLogins info={info} />}
+          </div>
+        )}
+      </TabsContent>
+
+      <TabsContent value="system">
         {!server.online ? (
           <Empty>服务器离线，读不到更新信息</Empty>
         ) : !info ? (
@@ -357,63 +452,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
             loading={host.loading}
           />
         )}
-      </TabsContent>
-
-      <TabsContent value="disk" className="space-y-4">
-        <ServerDisk server={server.name} online={server.online} />
-        {server.online && info && <SystemDisk info={info} server={server} />}
-      </TabsContent>
-
-      <TabsContent value="host">
-        <ServerHostUnits server={server.name} online={server.online} />
-      </TabsContent>
-
-      <TabsContent value="exposure">
-        <ServerExposure server={server.name} />
-        {info && <SshLogins info={info} />}
-      </TabsContent>
-
-      <TabsContent value="tools" className="space-y-6">
-        {!server.settings.host_terminal ? (
-          <Empty
-            action={
-              <Button
-                onClick={() =>
-                  nav(`/servers/${encodeURIComponent(server.name)}?tab=settings#access`)
-                }
-              >
-                去开启宿主机终端
-              </Button>
-            }
-          >
-            宿主机终端未开启
-          </Empty>
-        ) : !server.online ? (
-          <Empty>服务器离线</Empty>
-        ) : !server.host_shell ? (
-          <Empty
-            action={
-              <Button onClick={() => actions.upgradeAgent(server.name)}>
-                升级 Agent
-              </Button>
-            }
-          >
-            当前 Agent 版本不支持宿主机终端
-          </Empty>
-        ) : (
-          <HostSessions server={server.name} />
-        )}
-
-        <div className="space-y-2">
-          <div className="text-body font-medium">Agent 运行日志</div>
-          {agentLogs ? (
-            <CodeBlock className="max-h-72 overflow-auto">
-              {agentLogs.log || agentLogs.lines?.join("\n") || "（暂无日志）"}
-            </CodeBlock>
-          ) : (
-            <Skeleton className="h-32 rounded-xl" />
-          )}
-        </div>
       </TabsContent>
 
       <TabsContent value="settings">
