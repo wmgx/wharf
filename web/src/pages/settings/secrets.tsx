@@ -1,6 +1,6 @@
 import { ConfirmDialog, Panel, Tip } from "@/components/kit";
 import { FilterChip } from "@/components/PageHeader";
-import { EllipsisIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { EllipsisIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -70,13 +70,16 @@ export function Secrets() {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <Input
-          aria-label="搜索密钥名称或引用对象"
-          placeholder="搜索密钥名称或引用对象"
-          className="h-8 w-full sm:w-72 text-body"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
+        <div className="relative w-full sm:w-72">
+          <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            aria-label="搜索密钥名称或引用对象"
+            placeholder="搜索密钥名称或引用对象"
+            className="h-8 pl-8 text-body"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
         {apps.length > 0 && (
           <FilterChip active={unused} onClick={() => setUnused(!unused)}>仅未引用</FilterChip>
         )}

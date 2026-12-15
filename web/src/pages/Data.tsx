@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { Trash2Icon } from "lucide-react";
+import { SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { Dot, Empty, ErrorNote, ServerTag, StatusBadge, ago, useClickable } from "@/components/common";
+import { Empty, ErrorNote, ServerTag, StatusBadge, ago, useClickable } from "@/components/common";
 import { Picker, Segmented } from "@/components/fields";
 import { Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
@@ -49,16 +49,6 @@ export function Data() {
   const server = params.get("server") ?? "";
   const services = data?.services ?? [];
   const problems = services.filter(backupIssue);
-  const failed = problems.filter((s) => backupState(s).tone === "bad").length;
-  const withData = services.filter((s) => s.status !== "none").length;
-  const tone = failed ? "bad" : problems.length ? "warn" : withData ? "ok" : "idle";
-  const text = problems.length
-    ? [
-        failed && `${failed} 个备份异常`,
-        problems.length > failed && `${problems.length - failed} 个服务未完整备份`,
-      ].filter(Boolean).join(" · ")
-    : withData ? `有数据的 ${withData} 个服务都在备份` : "没有服务有数据";
-  const latest = services.map((s) => s.last_ok).filter((v): v is string => !!v).sort().at(-1);
   const servers = (status?.servers ?? []).map((s) => s.name);
   const rows = services
     .filter(
@@ -98,20 +88,22 @@ export function Data() {
         <Skeleton className="h-48 rounded-xl" />
       ) : (
         <>
-          <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2 text-body font-medium">
-              <Dot tone={tone} />
-              <span>{text}</span>
-              {latest && <span className="text-meta font-normal text-muted-foreground">最近成功 {ago(latest)}</span>}
-            </div>
-            <CoreBackupLink compact />
-          </Panel>
-          <div className="my-3 flex flex-wrap items-center gap-2">
+          <div className="mb-3 flex flex-wrap items-center gap-2">
             <div className="max-w-full overflow-x-auto">
               <Segmented
                 value={show}
                 options={[["all", "全部"], ["problems", `有问题 ${problems.length}`], ["none", "无数据"]]}
                 onChange={(v) => set("show", v, "all")}
+              />
+            </div>
+            <div className="relative w-full sm:w-72">
+              <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                aria-label="搜索服务、服务器或备份目标"
+                className="h-8 pl-8 text-body"
+                placeholder="服务、服务器或备份目标"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
               />
             </div>
             {servers.length > 1 && (
@@ -123,13 +115,9 @@ export function Data() {
                 />
               </div>
             )}
-            <Input
-              aria-label="搜索服务、服务器或备份目标"
-              className="min-w-44 flex-1 sm:ml-auto sm:max-w-72"
-              placeholder="服务、服务器或备份目标"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
+            <div className="ml-auto flex items-center gap-2">
+              <CoreBackupLink compact />
+            </div>
           </div>
           {!rows.length ? (
             <Empty>{services.length ? "没有符合条件的服务" : "还没有服务"}</Empty>

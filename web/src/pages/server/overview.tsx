@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { RefreshCwIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Dot, Notice, ago, serviceTone } from "@/components/common";
-import { Facts, Panel } from "@/components/kit";
+import { Facts } from "@/components/kit";
 import { ObjectIssues } from "@/components/issues";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -283,10 +283,13 @@ export function Overview({
         </div>
 
         <aside className="min-w-0 space-y-4">
-          <Panel className="p-4 wrap-anywhere">
-            <h2 className="mb-3 text-body font-semibold">基本信息</h2>
-            <Facts
-              className="grid-cols-[5rem_minmax(0,1fr)] gap-x-3 text-body [&>dd]:text-right"
+          <Card className="gap-0 wrap-anywhere">
+            <div className="px-5 pt-4 pb-2">
+              <h2 className="text-title font-semibold">基本信息</h2>
+            </div>
+            <div className="px-5 pb-4">
+              <Facts
+                className="grid-cols-[5rem_minmax(0,1fr)] gap-x-3 text-body [&>dd]:text-right"
               items={[
                 [
                   "公网 IP",
@@ -346,14 +349,19 @@ export function Overview({
                 ["Agent", r && `${r.version}${r.build ? ` · ${r.build}` : ""}`],
               ]}
             />
-          </Panel>
-          <Panel className="p-4 wrap-anywhere">
-            <h2 className="text-body font-semibold">备注</h2>
-            <ResourceNote
-              path={`/api/servers/${encodeURIComponent(name)}/note`}
-              value={server.note}
-            />
-          </Panel>
+            </div>
+          </Card>
+          <Card className="gap-0 wrap-anywhere">
+            <div className="px-5 pt-4 pb-2">
+              <h2 className="text-title font-semibold">备忘</h2>
+            </div>
+            <div className="px-5 pb-4">
+              <ResourceNote
+                path={`/api/servers/${encodeURIComponent(name)}/note`}
+                value={server.note}
+              />
+            </div>
+          </Card>
         </aside>
       </div>
     </div>

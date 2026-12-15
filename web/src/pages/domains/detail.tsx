@@ -939,7 +939,7 @@ function DomainDetailContent({
             <TabsList>
               <TabsTrigger value="overview">概览</TabsTrigger>
               <TabsTrigger value="logs">访问日志</TabsTrigger>
-              <TabsTrigger value="access">访问保护</TabsTrigger>
+              <TabsTrigger value="access">放行与保护</TabsTrigger>
               <TabsTrigger value="settings">设置</TabsTrigger>
             </TabsList>
           </Tabs>

@@ -112,6 +112,10 @@ export function Servers() {
                     (i) => i.subject?.kind === "server" && i.subject.name === s.name,
                   ),
                 );
+                const diskPct = s.report?.disk && s.report.disk.total > 0
+                  ? Math.round((1 - s.report.disk.free / s.report.disk.total) * 100)
+                  : null;
+                const region = s.report?.egress_info?.city || s.report?.egress_info?.country;
                 return (
                   <button
                     key={s.name}
@@ -133,20 +137,24 @@ export function Servers() {
                       </span>
                       {s.agent_outdated && (
                         <span
-                          className="size-1.5 rounded-full bg-primary"
+                          className="size-1.5 rounded-full bg-primary shrink-0"
                           title="Agent 有新版本"
                         />
                       )}
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-meta text-muted-foreground">
-                      <span>
-                        {!s.joined
-                          ? "待加入"
-                          : s.online
-                            ? `${svcCount} 个服务`
-                            : "离线"}
+                      <span className="ml-auto text-meta tabular-nums text-muted-foreground shrink-0">
+                        {!s.joined ? "待加入" : s.online ? `${svcCount} 服务` : "离线"}
                       </span>
-                      {ic > 0 && <span className="text-warning">{ic} 异常</span>}
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 text-meta text-muted-foreground tabular-nums">
+                      <span className="truncate">{region || s.report?.os || "—"}</span>
+                      <span className="shrink-0 flex items-center gap-1.5">
+                        {diskPct != null && (
+                          <span className={diskPct >= 85 ? "text-warning font-medium" : undefined}>
+                            盘 {diskPct}%
+                          </span>
+                        )}
+                        {ic > 0 && <span className="text-warning">{ic} 异常</span>}
+                      </span>
                     </div>
                   </button>
                 );

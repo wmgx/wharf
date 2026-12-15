@@ -6,7 +6,6 @@ import {
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
-  Trash2Icon,
   UnlockIcon,
   WebhookIcon,
 } from "lucide-react";
@@ -34,6 +33,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { CoreBackup, CoreBackupLink } from "@/pages/core-backup";
@@ -339,6 +339,7 @@ function SnapshotsPanel() {
   const [reason, setReason] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
+  const [selectedSnap, setSelectedSnap] = useState<NonNullable<typeof data>["snapshots"][number] | null>(null);
 
   const createSnap = async () => {
     setCreating(true);
@@ -387,6 +388,7 @@ function SnapshotsPanel() {
         fill
         rows={data?.snapshots ?? []}
         rowKey={(s) => s.id}
+        onRowClick={(s) => setSelectedSnap(s)}
         empty={<EmptyState title="暂无数据库快照" />}
         cols={[
           { key: "id", header: "快照 ID", cell: (s) => <span className="font-mono font-medium">{s.id}</span> },
@@ -403,25 +405,47 @@ function SnapshotsPanel() {
             header: "创建时间",
             cell: (s) => <span className="text-meta text-muted-foreground">{ago(s.created_at)}</span>,
           },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (s) => (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={`删除快照 ${s.id}`}
-                onClick={() => setRemoving(s.id)}
-              >
-                <Trash2Icon className="size-3.5 text-muted-foreground" />
-              </Button>
-            ),
-          },
         ]}
       />
+
+      <Sheet open={Boolean(selectedSnap)} onOpenChange={(o) => !o && setSelectedSnap(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selectedSnap && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selectedSnap.id}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    ["说明", selectedSnap.reason || "—"],
+                    ["触发", selectedSnap.trigger],
+                    ["大小", fmtBytes(selectedSnap.size_bytes)],
+                    ["创建时间", ago(selectedSnap.created_at)],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const id = selectedSnap.id;
+                    setSelectedSnap(null);
+                    setRemoving(id);
+                  }}
+                >
+                  删除快照
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={() => setSelectedSnap(null)}>
+                  关闭
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       {data?.restore_hint && (
         <Panel className="p-3 text-xs text-muted-foreground">{data.restore_hint}</Panel>
@@ -770,6 +794,7 @@ function IntegrationPanel() {
     fresh: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [selectedHook, setSelectedHook] = useState<NonNullable<typeof hooks>[number] | null>(null);
 
   const downloadWorld = async () => {
     try {
@@ -875,6 +900,7 @@ function IntegrationPanel() {
           fill
           rows={hooks ?? []}
           rowKey={(h) => h.name}
+          onRowClick={(h) => setSelectedHook(h)}
           empty={<EmptyState title="暂无事件 Webhook" />}
           cols={[
             {
@@ -899,30 +925,60 @@ function IntegrationPanel() {
                 />
               ),
             },
-            {
-              key: "op",
-              header: "",
-              right: true,
-              bare: true,
-              cell: (h) => (
-                <div className="inline-flex gap-1">
-                  <Button type="button" variant="ghost" size="xs" onClick={() => testHook(h.name)}>
-                    测试
+          ]}
+        />
+
+        <Sheet open={Boolean(selectedHook)} onOpenChange={(o) => !o && setSelectedHook(null)}>
+          <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+            {selectedHook && (
+              <>
+                <SheetHeader className="border-b px-5 py-4">
+                  <SheetTitle className="font-mono pr-6">{selectedHook.name}</SheetTitle>
+                </SheetHeader>
+                <div className="flex-1 overflow-y-auto px-5 py-4">
+                  <Facts
+                    items={[
+                      ["目标 URL", <span className="font-mono text-xs break-all">{selectedHook.url}</span>],
+                      [
+                        "状态",
+                        <StatusBadge
+                          tone={!selectedHook.enabled ? "idle" : selectedHook.last_error ? "error" : "ok"}
+                          text={!selectedHook.enabled ? "停用" : selectedHook.last_error ? "失败" : "启用"}
+                        />,
+                      ],
+                      ["最近错误", selectedHook.last_error],
+                    ]}
+                  />
+                </div>
+                <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => {
+                      const n = selectedHook.name;
+                      setSelectedHook(null);
+                      void removeHook(n);
+                    }}
+                  >
+                    删除订阅
                   </Button>
                   <Button
                     type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={`删除 ${h.name}`}
-                    onClick={() => removeHook(h.name)}
+                    size="sm"
+                    onClick={() => {
+                      const n = selectedHook.name;
+                      setSelectedHook(null);
+                      void testHook(n);
+                    }}
                   >
-                    <Trash2Icon className="size-3.5 text-muted-foreground" />
+                    发送测试
                   </Button>
-                </div>
-              ),
-            },
-          ]}
-        />
+                </SheetFooter>
+              </>
+            )}
+          </SheetContent>
+        </Sheet>
       </div>
 
       <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
