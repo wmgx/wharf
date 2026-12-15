@@ -69,9 +69,9 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
         empty="最近 14 天没有推送"
       />
       <Sheet open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
-        <SheetContent className="w-full sm:max-w-md overflow-y-auto">
+        <SheetContent className="w-full sm:max-w-md overflow-y-auto overflow-x-hidden p-5">
           {selected && (
-            <div className="flex flex-col gap-5 p-1">
+            <div className="flex flex-col gap-5">
               <SheetHeader className="p-0">
                 <div className="flex items-center gap-2">
                   <StatusBadge tone={selected.ok ? "ok" : "bad"}>{selected.ok ? "恢复" : "告警"}</StatusBadge>

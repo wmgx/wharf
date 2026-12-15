@@ -127,9 +127,9 @@ export function Accounts() {
         />
       )}
       <Sheet open={!!active} onOpenChange={(o) => !o && setSelectedName(null)}>
-        <SheetContent className="w-full sm:max-w-md overflow-y-auto">
+        <SheetContent className="w-full sm:max-w-md overflow-y-auto overflow-x-hidden p-5">
           {active && (
-            <div className="flex flex-col gap-5 p-1">
+            <div className="flex flex-col gap-5">
               <SheetHeader className="p-0">
                 <SheetTitle>{active.name}</SheetTitle>
               </SheetHeader>

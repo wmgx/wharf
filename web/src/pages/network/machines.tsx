@@ -303,6 +303,8 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                         );
                       }
                       const state = linkState(from.name, to.name, net);
+                      const msMatch = state.tone === "ok" ? state.text.match(/^(\d+)\s*ms$/) : null;
+                      const highLatency = msMatch ? Number(msMatch[1]) >= 100 : false;
                       return (
                         <td key={to.name} className="px-2 py-2 text-center">
                           <button
@@ -316,7 +318,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                             className={`inline-block rounded-md px-2 py-0.5 font-mono transition hover:opacity-80 cursor-pointer ${
                               state.tone === "bad"
                                 ? "bg-destructive/10 text-destructive"
-                                : state.tone === "warn"
+                                : state.tone === "warn" || highLatency
                                   ? "bg-warning/20 text-warning"
                                   : state.tone === "ok"
                                     ? "bg-success/15 text-success"

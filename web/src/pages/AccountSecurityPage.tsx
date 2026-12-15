@@ -42,41 +42,46 @@ function VaultPanel() {
   };
 
   return (
-    <div className="space-y-2">
-      <Panel className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-        <h2 className="font-medium sm:w-36">加密备注保险箱</h2>
-        <div className="flex flex-1 items-center gap-2 text-muted-foreground">
-          {unlocked ? (
-            <LockOpenIcon className="size-4 text-success" />
-          ) : (
-            <LockIcon className="size-4 text-muted-foreground" />
-          )}
-          <span>
-            {!supported
-              ? "浏览器不支持加密"
-              : unlocked
-                ? "已解锁"
-                : "已锁定"}
-          </span>
+    <div className="h-full">
+      <Panel className="h-full flex flex-col justify-between gap-3 p-4 text-sm">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-title font-semibold">加密备注保险箱</h2>
+          <div className="flex items-center gap-1.5 text-meta text-muted-foreground">
+            {unlocked ? (
+              <LockOpenIcon className="size-3.5 text-success" />
+            ) : (
+              <LockIcon className="size-3.5 text-muted-foreground" />
+            )}
+            <span>
+              {!supported
+                ? "浏览器不支持加密"
+                : unlocked
+                  ? "已解锁"
+                  : "已锁定"}
+            </span>
+          </div>
         </div>
-        {supported &&
-          (unlocked ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                vault.lock();
-                setUnlocked(false);
-                toast.info("保险箱已锁定");
-              }}
-            >
-              立即锁定
-            </Button>
-          ) : (
-            <Button variant="outline" size="sm" onClick={() => setAsk(true)}>
-              验证密码解锁
-            </Button>
-          ))}
+        {supported && (
+          <div className="flex flex-wrap items-center gap-2">
+            {unlocked ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  vault.lock();
+                  setUnlocked(false);
+                  toast.info("保险箱已锁定");
+                }}
+              >
+                立即锁定
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setAsk(true)}>
+                验证密码解锁
+              </Button>
+            )}
+          </div>
+        )}
       </Panel>
 
       <Dialog open={ask} onOpenChange={setAsk}>
@@ -404,11 +409,11 @@ export function AccountSecurityPage() {
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-        <div id="two-factor" className="space-y-2">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+        <div id="two-factor" className="h-full space-y-2">
           <ErrorNote error={totpError} />
           {totp && (
-            <Panel className="p-4 space-y-3 text-sm">
+            <Panel className="h-full flex flex-col justify-between gap-3 p-4 text-sm">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-title font-semibold">两步验证（TOTP）</h2>
                 <span className="text-meta text-muted-foreground">
@@ -512,7 +517,6 @@ export function AccountSecurityPage() {
               ] as Col<SessionRow>[]
             }
             empty="暂无活跃会话"
-            fill={false}
           />
         )}
       </div>

@@ -49,8 +49,10 @@ export function FilterChip({
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        "h-8 px-2.5 rounded-md text-body whitespace-nowrap cursor-pointer transition-colors tabular-nums",
-        active ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+        "h-8 px-2.5 rounded-md border text-body whitespace-nowrap cursor-pointer transition-colors tabular-nums",
+        active
+          ? "border-primary/40 bg-primary/10 text-primary font-medium"
+          : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
       )}
     >
       {children}
