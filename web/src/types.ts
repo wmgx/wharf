@@ -1436,3 +1436,113 @@ export interface RouteTopView {
   by: string;
   rows: RouteTrafficRow[];
 }
+
+export interface ServerPortRow {
+  proto: string;
+  port: number;
+  addr: string;
+  family?: string | null;
+  scope: "public" | "private" | "loopback" | string;
+  wildcard: boolean;
+  listening: boolean;
+  owner_kind: string;
+  owner_name: string;
+  expected_owner?: string | null;
+  status: "ok" | "not_listening" | "conflict" | "unexpected_public" | "unmanaged" | string;
+  process?: string | null;
+  unit?: string | null;
+  container?: string | null;
+  project?: string | null;
+}
+
+export interface ServerPortsView {
+  server: string;
+  collected_at_ms: number;
+  summary: {
+    total: number;
+    listening: number;
+    ok: number;
+    not_listening: number;
+    conflict: number;
+    unexpected_public: number;
+    unmanaged: number;
+  };
+  ports: ServerPortRow[];
+}
+
+export interface PlacementRecommendation {
+  server: string;
+  region?: string | null;
+  online: boolean;
+  eligible: boolean;
+  score: number;
+  mem_headroom_bytes: number;
+  disk_headroom_bytes: number;
+  projected_mem_pct?: number | null;
+  projected_disk_pct?: number | null;
+  reason: string;
+}
+
+export interface EgressLogEntry {
+  at_ms: number;
+  target: string;
+  mode: string;
+  path: string;
+  ok: boolean;
+  status?: number | null;
+  error?: string | null;
+  duration_ms: number;
+  bytes_tx: number;
+  bytes_rx: number;
+}
+
+export interface EgressLogResult {
+  server: string;
+  capacity: number;
+  total_recorded: number;
+  entries: EgressLogEntry[];
+}
+
+export interface SecretLeakReport {
+  scanned: string[];
+  failed: { repo: string; reference: string; message: string }[];
+  hits: { repo: string; file: string; commit: string; secret: string }[];
+}
+
+export interface CoreStatusView {
+  version: string;
+  pid: number;
+  started_at: string;
+  uptime_secs: number;
+  safe_mode: boolean;
+  core_move_frozen: boolean;
+  process?: { rss_bytes?: number; cpu_pct?: number };
+  storage?: { db_bytes?: number; wal_bytes?: number; uploads_bytes?: number };
+  connections?: { online_agents?: number; total_agents?: number; in_flight_writes?: number };
+  loops?: {
+    name: string;
+    last_run_at?: string | null;
+    last_ok_at?: string | null;
+    last_error?: string | null;
+    run_count: number;
+    error_count: number;
+  }[];
+}
+
+export interface NetProbeReport {
+  server: string;
+  kind: string;
+  target: string;
+  ok: boolean;
+  reachable: boolean;
+  hint?: string | null;
+  elapsed_ms: number;
+  error?: { kind?: string; detail?: string } | null;
+}
+
+export interface AlertDigestPreview {
+  count: number;
+  title?: string | null;
+  body?: string | null;
+  last_sent_date?: string | null;
+}

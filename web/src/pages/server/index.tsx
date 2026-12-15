@@ -1,16 +1,22 @@
-import { PlusIcon } from "lucide-react";
+import { CompassIcon, PlusIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
+import { api } from "@/api";
 import { AddServer } from "@/components/add-server";
 import { AppSelect } from "@/components/AppSelect";
-import { Empty } from "@/components/common";
+import { Empty, ErrorNote } from "@/components/common";
+import { Field } from "@/components/fields";
+import { bytes } from "@/components/metrics";
 import { issueCount, useIssues } from "@/components/issues";
-import { StatusDot } from "@/components/StatusBits";
+import { StatusBadge, StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
+import type { PlacementRecommendation } from "@/types";
 import { ServerDetail } from "./detail";
 import { ResourceTop } from "./top";
 
@@ -29,6 +35,27 @@ export function Servers() {
   const issues = useIssues();
   const [searchParams, setSearchParams] = useSearchParams();
   const [adding, setAdding] = useState(searchParams.get("add") === "1");
+  const [recOpen, setRecOpen] = useState(false);
+  const [recMem, setRecMem] = useState("512");
+  const [recDisk, setRecDisk] = useState("2048");
+  const [recBusy, setRecBusy] = useState(false);
+  const [recErr, setRecErr] = useState<unknown>(null);
+  const [recs, setRecs] = useState<PlacementRecommendation[]>([]);
+
+  const loadRecommend = async () => {
+    setRecBusy(true);
+    setRecErr(null);
+    try {
+      const p = new URLSearchParams();
+      if (recMem.trim()) p.set("memory_mb", recMem.trim());
+      if (recDisk.trim()) p.set("disk_mb", recDisk.trim());
+      setRecs(await api.get<PlacementRecommendation[]>(`/api/servers/recommend?${p.toString()}`));
+    } catch (e) {
+      setRecErr(e);
+    } finally {
+      setRecBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (searchParams.get("add") === "1") setAdding(true);
@@ -160,21 +187,35 @@ export function Servers() {
                 );
               })}
         </div>
-        <div className="flex items-center justify-between gap-2 border-t px-2 h-11 shrink-0">
+        <div className="flex items-center justify-between gap-1 border-t px-2 h-11 shrink-0">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="text-muted-foreground"
+            className="text-muted-foreground px-2"
             onClick={() => setAdding(true)}
           >
             <PlusIcon className="size-3.5" />
-            接入服务器
+            接入
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground px-2"
+            onClick={() => {
+              setRecOpen(true);
+              void loadRecommend();
+            }}
+          >
+            <CompassIcon className="size-3.5" />
+            选机
           </Button>
           <Button
             type="button"
             variant={top ? "secondary" : "ghost"}
             size="sm"
+            className="px-2"
             onClick={() => guardedNavigate("/servers?view=top")}
           >
             排行
@@ -207,6 +248,50 @@ export function Servers() {
           setSearchParams(next);
         }}
       />
+
+      <Dialog open={recOpen} onOpenChange={setRecOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>推荐部署服务器</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-body">
+            <div className="flex flex-wrap items-end gap-2">
+              <Field label="预计内存 (MB)">
+                <Input inputMode="numeric" className="w-32 font-mono" value={recMem} onChange={(e) => setRecMem(e.target.value.replace(/\D/g, ""))} />
+              </Field>
+              <Field label="预计磁盘 (MB)">
+                <Input inputMode="numeric" className="w-32 font-mono" value={recDisk} onChange={(e) => setRecDisk(e.target.value.replace(/\D/g, ""))} />
+              </Field>
+              <Button type="button" size="sm" disabled={recBusy} onClick={() => void loadRecommend()}>
+                {recBusy ? "计算中…" : "重新评估"}
+              </Button>
+            </div>
+            <ErrorNote error={recErr} />
+            <div className="max-h-72 overflow-y-auto divide-y rounded-lg border">
+              {recs.map((r) => (
+                <div key={r.server} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-medium">{r.server}</span>
+                      <StatusBadge tone={!r.online ? "error" : r.eligible ? "ok" : "warn"} text={r.eligible ? `推荐分 ${r.score.toFixed(0)}` : "余量不足"} />
+                    </div>
+                    <div className="text-muted-foreground mt-0.5">{r.reason}</div>
+                  </div>
+                  <div className="text-right font-mono text-muted-foreground shrink-0 tabular-nums">
+                    <div>余内 {bytes(r.mem_headroom_bytes)}</div>
+                    <div>余盘 {bytes(r.disk_headroom_bytes)}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setRecOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

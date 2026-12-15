@@ -18,7 +18,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { HostInfo, ServerView } from "@/types";
+import type { HostInfo, NetProbeReport, ServerView } from "@/types";
+import { Input } from "@/components/ui/input";
+import { Panel } from "@/components/kit";
+import { SectionTitle } from "@/components/common";
 import { ServerDisk } from "./disk";
 import { ServerExposure } from "./exposure";
 import { type Traffic, uptime } from "./format";
@@ -115,6 +118,70 @@ export function ServerDetail() {
   }
 
   return <ServerDetailBody key={server.name} server={server} />;
+}
+
+function ServerProbeCard({ server, online }: { server: string; online: boolean }) {
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<NetProbeReport | null>(null);
+  const [err, setErr] = useState<unknown>(null);
+
+  const run = async () => {
+    const t = target.trim();
+    if (!t) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      setRes(
+        await api.post<NetProbeReport>(
+          `/api/servers/${encodeURIComponent(server)}/probe`,
+          { target: t },
+        ),
+      );
+    } catch (e) {
+      setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <SectionTitle>从该节点发起网络探测</SectionTitle>
+      <Panel className="space-y-3 p-4">
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run();
+          }}
+        >
+          <Input
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            placeholder="https://example.com 或 host:port"
+            className="min-w-56 flex-1 font-mono text-xs"
+          />
+          <Button type="submit" size="sm" variant="outline" disabled={!online || busy || !target.trim()}>
+            {busy ? "探测中…" : "发起探测"}
+          </Button>
+        </form>
+        <ErrorNote error={err} />
+        {res && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <StatusBadge tone={res.ok ? "ok" : "bad"}>
+              {res.ok ? "可达" : "失败"}
+            </StatusBadge>
+            <span className="font-mono">{res.target}</span>
+            <span className="text-muted-foreground tabular-nums">{res.elapsed_ms} ms</span>
+            {(res.hint || res.error?.detail) && (
+              <span className="text-muted-foreground">{res.hint ?? res.error?.detail}</span>
+            )}
+          </div>
+        )}
+      </Panel>
+    </div>
+  );
 }
 
 function ServerDetailBody({ server }: { server: ServerView }) {
@@ -359,6 +426,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
         {overviewSub === "network" && (
           <div className="space-y-4">
             <ServerLinks server={server.name} />
+            <ServerProbeCard server={server.name} online={server.online} />
             <NetworkSettings server={server} />
           </div>
         )}

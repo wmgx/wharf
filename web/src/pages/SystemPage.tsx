@@ -20,6 +20,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { Field, Segmented } from "@/components/fields";
 import { ConfirmDialog, Facts, Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
+import { LogTextBox } from "@/components/LogTextBox";
 import { StatusBadge } from "@/components/StatusBits";
 import { checkUpdate, type VersionView } from "@/components/upgrade";
 import { Badge } from "@/components/ui/badge";
@@ -45,6 +46,7 @@ import type {
   CoreMoveStatus,
   CoreRollbackPreview,
   CoreSnapshotsView,
+  CoreStatusView,
   EventWebhookView,
   UpgradePreflightView,
 } from "@/types";
@@ -65,6 +67,22 @@ function UpgradePanel() {
     refresh: refreshPreflight,
   } = usePoll<UpgradePreflightView>("/api/upgrade/preflight", 30000);
   const { data: rollback } = usePoll<CoreRollbackPreview>("/api/upgrade/rollback", 60000);
+  const { data: coreStatus } = usePoll<CoreStatusView>("/api/core/status", 15000);
+  const [coreLogsOpen, setCoreLogsOpen] = useState(false);
+  const [coreLogs, setCoreLogs] = useState("");
+  const [coreLogsErr, setCoreLogsErr] = useState<unknown>(null);
+
+  const openCoreLogs = async () => {
+    setCoreLogsOpen(true);
+    setCoreLogsErr(null);
+    setCoreLogs("");
+    try {
+      const res = await api.get<{ logs?: string }>("/api/core/logs?tail=200");
+      setCoreLogs(res.logs ?? "");
+    } catch (e) {
+      setCoreLogsErr(e);
+    }
+  };
 
   // 已最新节点默认不勾选，只默认勾选需要升级的节点
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
@@ -226,6 +244,53 @@ function UpgradePanel() {
           </div>
         </Panel>
       )}
+
+      {coreStatus && (
+        <Panel className="space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-medium">控制面运行状态</div>
+            <Button type="button" variant="outline" size="xs" onClick={() => void openCoreLogs()}>
+              控制面日志
+            </Button>
+          </div>
+          <Facts
+            items={[
+              ["版本 / PID", <span className="font-mono">{coreStatus.version} (pid {coreStatus.pid})</span>],
+              ["运行时间", `${Math.floor(coreStatus.uptime_secs / 3600)}h ${Math.floor((coreStatus.uptime_secs % 3600) / 60)}m`],
+              ["在线节点", `${coreStatus.connections?.online_agents ?? 0} / ${coreStatus.connections?.total_agents ?? 0}`],
+              ["数据库体积", fmtBytes((coreStatus.storage?.db_bytes ?? 0) + (coreStatus.storage?.wal_bytes ?? 0))],
+            ]}
+          />
+          {Boolean(coreStatus.loops?.length) && (
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {coreStatus.loops!.map((l) => (
+                <StatusBadge
+                  key={l.name}
+                  tone={l.last_error ? "warn" : "ok"}
+                  text={`${l.name} (${l.run_count})`}
+                />
+              ))}
+            </div>
+          )}
+        </Panel>
+      )}
+
+      <Dialog open={coreLogsOpen} onOpenChange={setCoreLogsOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>控制面日志</DialogTitle>
+          </DialogHeader>
+          <ErrorNote error={coreLogsErr} />
+          {!coreLogsErr && (
+            <LogTextBox text={coreLogs} filename="wharf-core.log" heightClass="h-80" />
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setCoreLogsOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -795,6 +860,60 @@ function IntegrationPanel() {
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [selectedHook, setSelectedHook] = useState<NonNullable<typeof hooks>[number] | null>(null);
+  const [bundleOpen, setBundleOpen] = useState<"export" | "import" | null>(null);
+  const [bundlePass, setBundlePass] = useState("");
+  const [bundleText, setBundleText] = useState("");
+  const [bundleBusy, setBundleBusy] = useState(false);
+
+  const exportBundle = async () => {
+    if (bundlePass.length < 12) {
+      toast.error("加密口令至少 12 个字符");
+      return;
+    }
+    setBundleBusy(true);
+    try {
+      const res = await api.post<{ bundle: unknown; summary: { services: string[]; secret_names: string[] } }>(
+        "/api/export/bundle",
+        { passphrase: bundlePass, services: [] },
+      );
+      const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `wharf-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(`已导出配置包（${res.summary.services.length} 服务，${res.summary.secret_names.length} 密钥）`);
+      setBundleOpen(null);
+      setBundlePass("");
+    } catch (e) {
+      toast.error("导出配置包失败", { description: (e as Error).message });
+    } finally {
+      setBundleBusy(false);
+    }
+  };
+
+  const importBundle = async () => {
+    if (!bundleText.trim() || !bundlePass) return;
+    setBundleBusy(true);
+    try {
+      const parsed = JSON.parse(bundleText);
+      const res = await api.post<{ secrets?: { created?: string[]; updated?: string[]; skipped?: string[] }; plan?: { plan_id?: string } }>(
+        "/api/import/bundle",
+        { bundle: parsed, passphrase: bundlePass, mode: "only_missing" },
+      );
+      toast.success(
+        `已导入（密钥新增 ${res.secrets?.created?.length ?? 0}，计划 ${res.plan?.plan_id ?? "-"}）`,
+      );
+      setBundleOpen(null);
+      setBundlePass("");
+      setBundleText("");
+    } catch (e) {
+      toast.error("导入配置包失败", { description: (e as Error).message });
+    } finally {
+      setBundleBusy(false);
+    }
+  };
 
   const downloadWorld = async () => {
     try {
@@ -863,15 +982,23 @@ function IntegrationPanel() {
     <div className="space-y-6">
       <Panel className="flex flex-wrap items-center justify-between gap-3 p-4">
         <div>
-          <div className="text-sm font-medium">集群配置导出</div>
+          <div className="text-sm font-medium">集群配置导出与迁移包</div>
           <div className="text-xs text-muted-foreground">
-            导出当前全部声明式资源配置（已脱敏，不含密钥明文）
+            {hooks ? `已接入 ${hooks.length} 条 Webhook` : "导出配置与加密便携包"}
           </div>
         </div>
-        <Button type="button" variant="outline" size="sm" onClick={downloadWorld}>
-          <DownloadIcon className="size-3.5" />
-          导出 JSON
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => { setBundlePass(""); setBundleOpen("export"); }}>
+            导出加密包
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setBundlePass(""); setBundleText(""); setBundleOpen("import"); }}>
+            导入加密包
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={downloadWorld}>
+            <DownloadIcon className="size-3.5" />
+            导出 JSON
+          </Button>
+        </div>
       </Panel>
 
       <div className="space-y-3">
@@ -980,6 +1107,44 @@ function IntegrationPanel() {
           </SheetContent>
         </Sheet>
       </div>
+
+      <Dialog open={Boolean(bundleOpen)} onOpenChange={(o) => !o && setBundleOpen(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{bundleOpen === "export" ? "导出加密配置包" : "导入加密配置包"}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            {bundleOpen === "import" && (
+              <Field label="加密包 JSON">
+                <Textarea
+                  rows={6}
+                  value={bundleText}
+                  onChange={(e) => setBundleText(e.target.value)}
+                  placeholder="粘贴 wharf-bundle JSON 内容"
+                  className="font-mono text-xs"
+                />
+              </Field>
+            )}
+            <Field label={bundleOpen === "export" ? "设置加密口令（至少 12 位）" : "解密口令"}>
+              <Input
+                type="password"
+                value={bundlePass}
+                onChange={(e) => setBundlePass(e.target.value)}
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setBundleOpen(null)}>取消</Button>
+            <Button
+              type="button"
+              disabled={bundleBusy || !bundlePass}
+              onClick={() => void (bundleOpen === "export" ? exportBundle() : importBundle())}
+            >
+              {bundleBusy ? "处理中…" : bundleOpen === "export" ? "导出下载" : "开始导入"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
         <DialogContent className="sm:max-w-md">

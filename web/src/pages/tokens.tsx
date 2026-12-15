@@ -1,10 +1,11 @@
 import { ConfirmDialog, Facts, Panel } from "@/components/kit";
-import { CopyIcon, PlusIcon, SearchIcon, TerminalIcon } from "lucide-react";
+import { CopyIcon, PlusIcon, RotateCwIcon, SearchIcon, ShieldQuestionIcon, TerminalIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError, type Session, usePoll } from "@/api";
 import { ago, CodeBlock, Empty, ErrorNote, Notice } from "@/components/common";
 import { Field, Segmented, toName } from "@/components/fields";
+import { StatusBadge } from "@/components/StatusBits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -13,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { CreatedToken, Perm, ServiceView, TokenSettings, TokenView } from "@/types";
+import type { RotatedToken, TokenExplain } from "@/types.gen";
 
 const PERMS: [Perm, string, string][] = [
   ["read", "查看", "看所有状态、日志、配置（不含密钥明文）"],
@@ -72,6 +74,61 @@ export function Tokens() {
   const [fresh, setFresh] = useState<CreatedToken | null>(null);
   const [guide, setGuide] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
+  const [rotating, setRotating] = useState<TokenView | null>(null);
+  const [rotateGrace, setRotateGrace] = useState("86400");
+  const [rotateBusy, setRotateBusy] = useState(false);
+  const [explainTarget, setExplainTarget] = useState<TokenView | null>(null);
+  const [explainSvc, setExplainSvc] = useState("");
+  const [explainFrom, setExplainFrom] = useState("");
+  const [explainBusy, setExplainBusy] = useState(false);
+  const [explainRes, setExplainRes] = useState<TokenExplain | null>(null);
+
+  const runRotate = async () => {
+    if (!rotating) return;
+    setRotateBusy(true);
+    try {
+      const res = await api.post<RotatedToken>(
+        `/api/tokens/${encodeURIComponent(rotating.name)}/rotate`,
+        { grace_secs: Number(rotateGrace) || 0 },
+      );
+      setFresh({
+        name: res.name,
+        token: res.token,
+        perms: res.perms,
+        expires_at: res.expires_at ?? null,
+        allowed_from: res.allowed_from,
+        services: res.services,
+      });
+      setRotating(null);
+      refresh();
+      toast.success(`已轮换 ${res.name}`);
+    } catch (e) {
+      toast.error("轮换失败", { description: (e as Error).message });
+    } finally {
+      setRotateBusy(false);
+    }
+  };
+
+  const runExplain = async (t: TokenView) => {
+    setExplainTarget(t);
+    setExplainBusy(true);
+    setExplainRes(null);
+    try {
+      const p = new URLSearchParams();
+      if (explainSvc.trim()) p.set("service", explainSvc.trim());
+      if (explainFrom.trim()) p.set("from", explainFrom.trim());
+      const q = p.toString();
+      setExplainRes(
+        await api.get<TokenExplain>(
+          `/api/tokens/${encodeURIComponent(t.name)}/explain${q ? `?${q}` : ""}`,
+        ),
+      );
+    } catch (e) {
+      toast.error("推演失败", { description: (e as Error).message });
+    } finally {
+      setExplainBusy(false);
+    }
+  };
 
   const remove = async (name: string) => {
     setRemoving(null);
@@ -152,6 +209,17 @@ export function Tokens() {
         </DialogContent>
       </Dialog>
       <ErrorNote error={error} />
+      {fresh && (
+        <Panel className="space-y-2 border-primary/40 bg-primary/5 p-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">访问令牌 {fresh.name}（仅显示这一次）</span>
+            <Button type="button" variant="ghost" size="xs" onClick={() => setFresh(null)}>
+              收起
+            </Button>
+          </div>
+          <Command>{fresh.token}</Command>
+        </Panel>
+      )}
       {data && rows.length === 0 ? (
         <Empty>{kw ? "没有匹配的访问令牌" : "还没有访问令牌"}</Empty>
       ) : (
@@ -216,7 +284,7 @@ export function Tokens() {
                   ]}
                 />
               </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+              <SheetFooter className="border-t px-5 py-3 flex-row flex-wrap items-center justify-between gap-2">
                 <Button
                   type="button"
                   variant="destructive"
@@ -229,17 +297,45 @@ export function Tokens() {
                 >
                   吊销令牌
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => {
-                    const t = selected;
-                    setSelected(null);
-                    setEditing(t);
-                  }}
-                >
-                  编辑权限
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const t = selected;
+                      setSelected(null);
+                      void runExplain(t);
+                    }}
+                  >
+                    <ShieldQuestionIcon className="size-3.5" />
+                    推演
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const t = selected;
+                      setSelected(null);
+                      setRotating(t);
+                    }}
+                  >
+                    <RotateCwIcon className="size-3.5" />
+                    轮换
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      const t = selected;
+                      setSelected(null);
+                      setEditing(t);
+                    }}
+                  >
+                    编辑
+                  </Button>
+                </div>
               </SheetFooter>
             </>
           )}
@@ -261,6 +357,78 @@ export function Tokens() {
         />
       )}
       <ConfirmDialog open={!!removing} title={`删除令牌 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>用它的 CLI 和 AI 会立刻不能访问。</ConfirmDialog>
+
+      <Dialog open={Boolean(rotating)} onOpenChange={(o) => !o && setRotating(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>轮换令牌 {rotating?.name}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <Field label="旧令牌宽限保留">
+              <Segmented
+                value={rotateGrace}
+                onChange={setRotateGrace}
+                options={[
+                  ["0", "立即作废"],
+                  ["3600", "1 小时"],
+                  ["86400", "24 小时"],
+                ]}
+              />
+            </Field>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setRotating(null)}>取消</Button>
+            <Button type="button" disabled={rotateBusy} onClick={() => void runRotate()}>
+              {rotateBusy ? "轮换中…" : "生成新令牌"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(explainTarget)} onOpenChange={(o) => !o && setExplainTarget(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>权限推演 · {explainTarget?.name}</DialogTitle>
+          </DialogHeader>
+          {explainTarget && (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="目标服务（可选）">
+                  <Input className="w-40 font-mono" value={explainSvc} onChange={(e) => setExplainSvc(e.target.value)} />
+                </Field>
+                <Field label="模拟来源 IP（可选）">
+                  <Input className="w-40 font-mono" value={explainFrom} onChange={(e) => setExplainFrom(e.target.value)} />
+                </Field>
+                <Button type="button" size="sm" variant="outline" disabled={explainBusy} onClick={() => void runExplain(explainTarget)}>
+                  {explainBusy ? "推演中…" : "重新推演"}
+                </Button>
+              </div>
+              {explainRes && (
+                <div className="max-h-72 overflow-y-auto divide-y rounded-lg border">
+                  {explainRes.items.map((item, i) => (
+                    <div key={`${item.method}-${item.path}-${i}`} className="flex items-center justify-between gap-3 px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="font-mono">
+                          <span className="font-medium mr-1.5">{item.method}</span>
+                          {item.path}
+                        </div>
+                        {item.reason && <div className="text-muted-foreground">{item.reason}</div>}
+                      </div>
+                      <StatusBadge
+                        tone={item.verdict === "allow" ? "ok" : item.verdict === "deny" ? "error" : "warn"}
+                        text={item.verdict === "allow" ? "放行" : item.verdict === "deny" ? "拒绝" : "受限"}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setExplainTarget(null)}>关闭</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

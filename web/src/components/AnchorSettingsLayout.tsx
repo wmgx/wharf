@@ -4,7 +4,7 @@ import { AppSelect } from "@/components/AppSelect";
 import { cn } from "@/lib/utils";
 
 const SETTINGS_SCROLL =
-  "scroll-mt-[calc(var(--sticky-head-h,0px)+4rem)] md:scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
+  "scroll-mt-[calc(var(--sticky-head-h,0px)+4.5rem)] md:scroll-mt-[calc(var(--sticky-head-h,0px)+1.5rem)]";
 export const SETTINGS_FRAME =
   "mx-auto w-full max-w-[1220px] space-y-4 px-1 md:px-3 lg:px-5";
 export const SETTINGS_FILE_FRAME = cn(
@@ -13,7 +13,7 @@ export const SETTINGS_FILE_FRAME = cn(
 );
 export const FORM_SECTION = cn(SETTINGS_SCROLL, "max-w-[760px]");
 export const SERVER_FORM_SECTION =
-  "max-w-[760px] scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
+  "max-w-[760px] scroll-mt-[calc(var(--sticky-head-h,0px)+1.5rem)]";
 export const WIDE_SECTION = cn(SETTINGS_SCROLL, "max-w-[980px]");
 
 export interface AnchorSection {
@@ -173,7 +173,7 @@ export function AnchorSettingsLayout({
   );
 
   return (
-    <div className="mx-auto w-full max-w-[1040px] space-y-3">
+    <div className="mx-auto w-full max-w-[1040px] space-y-3 pt-2">
       {mobileDirectoryTarget
         ? createPortal(mobileBar, mobileDirectoryTarget)
         : mobileBar}

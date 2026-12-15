@@ -22,7 +22,7 @@ export function StickyHead({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <div ref={ref} className="sticky top-0 z-20 -mt-3 pt-3 bg-background space-y-4">
+    <div ref={ref} className="sticky top-0 z-20 -mt-3 pt-3 pb-1 bg-background space-y-4">
       {children}
     </div>
   );

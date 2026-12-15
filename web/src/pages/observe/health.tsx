@@ -22,10 +22,11 @@ import type {
   DoctorReport,
   ImagesView,
   ReportView,
+  UptimeView,
   UsageRow,
 } from "@/types";
 
-export type HealthSub = "health" | "resources" | "certificates" | "report";
+export type HealthSub = "health" | "resources" | "certificates" | "uptime" | "report";
 
 function dotTone(status: CheckStatus): "ok" | "warn" | "error" | "idle" {
   if (status === "ok") return "ok";
@@ -137,6 +138,11 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
 
   // 4. 运维报告
   const { status } = useStatus();
+  const [uptimeRange, setUptimeRange] = useState<"7d" | "30d" | "90d">("30d");
+  const { data: uptime, error: uptimeError } = usePoll<UptimeView>(
+    tab === "uptime" ? `/api/uptime?range=${uptimeRange}` : null,
+    60000,
+  );
   const [reportDays, setReportDays] = useState<"1" | "7" | "14">("7");
   const [reportServer, setReportServer] = useState("");
   const [reportService, setReportService] = useState("");
@@ -168,6 +174,7 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
           ["health", "健康体检"],
           ["resources", "资源排行"],
           ["certificates", "证书"],
+          ["uptime", "可用率"],
           ["report", "运维报告"],
         ]}
       />
@@ -489,6 +496,83 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
               />
             </>
           )}
+        </div>
+      )}
+
+      {tab === "uptime" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Segmented
+              value={uptimeRange}
+              onChange={setUptimeRange}
+              options={[
+                ["7d", "近 7 天"],
+                ["30d", "近 30 天"],
+                ["90d", "近 90 天"],
+              ]}
+            />
+            {uptime?.tracking_since != null && (
+              <span className="text-meta text-muted-foreground">
+                账本起点 {new Date(uptime.tracking_since).toLocaleDateString("zh-CN")}
+              </span>
+            )}
+          </div>
+          <ErrorNote error={uptimeError} />
+          <DataTable
+            fill
+            rows={uptime?.rows ?? []}
+            rowKey={(r) => `${r.kind}:${r.target}`}
+            empty="暂无可用率记录"
+            cols={[
+              {
+                key: "target",
+                header: "对象",
+                cell: (r) => (
+                  <span className="font-mono font-medium">
+                    {r.target}{" "}
+                    <span className="text-meta text-muted-foreground">({r.kind})</span>
+                  </span>
+                ),
+              },
+              {
+                key: "pct",
+                header: "可用率",
+                right: true,
+                cell: (r) => (
+                  <span className="font-mono tabular-nums font-medium">
+                    {r.uptime_pct.toFixed(2)}%
+                  </span>
+                ),
+              },
+              {
+                key: "incidents",
+                header: "故障次数",
+                right: true,
+                cell: (r) => <span className="font-mono tabular-nums">{r.incidents}</span>,
+              },
+              {
+                key: "down",
+                header: "累计中断",
+                right: true,
+                cell: (r) => (
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {r.downtime_secs < 60 ? `${r.downtime_secs} 秒` : `${Math.round(r.downtime_secs / 60)} 分`}
+                  </span>
+                ),
+              },
+              {
+                key: "status",
+                header: "当前",
+                bare: true,
+                cell: (r) => (
+                  <StatusBadge
+                    tone={r.ongoing ? "error" : "ok"}
+                    text={r.ongoing ? "故障中" : "正常"}
+                  />
+                ),
+              },
+            ]}
+          />
         </div>
       )}
 

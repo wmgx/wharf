@@ -22,6 +22,7 @@ type ObsTab =
   | "health"
   | "resources"
   | "certificates"
+  | "uptime"
   | "report";
 
 const ALL_TABS: ObsTab[] = [
@@ -33,6 +34,7 @@ const ALL_TABS: ObsTab[] = [
   "health",
   "resources",
   "certificates",
+  "uptime",
   "report",
 ];
 
@@ -45,7 +47,7 @@ export function ObservePage() {
   const section: "runs" | "logs" | "alerts" | "health" =
     tab === "audit" || tab === "plans"
       ? "runs"
-      : tab === "resources" || tab === "certificates" || tab === "report"
+      : tab === "resources" || tab === "certificates" || tab === "uptime" || tab === "report"
         ? "health"
         : tab;
 
@@ -92,7 +94,7 @@ export function ObservePage() {
       {tab === "logs" && <ObserveLogsPanel />}
       {tab === "alerts" && <ObserveAlertsPanel />}
       {section === "health" && (
-        <ObserveHealthPanel tab={tab as "health" | "resources" | "certificates" | "report"} />
+        <ObserveHealthPanel tab={tab as "health" | "resources" | "certificates" | "uptime" | "report"} />
       )}
     </div>
   );

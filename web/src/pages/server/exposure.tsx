@@ -4,19 +4,35 @@ import { useStatus } from "@/status";
 import { api } from "@/api";
 import { Empty, ErrorNote, SectionTitle, StatusBadge, ago } from "@/components/common";
 import { riskText } from "@/components/container-risk";
+import { DataTable } from "@/components/DataTable";
 import { Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
+import type { ServerPortsView } from "@/types";
 import type { ExposureView } from "@/types.gen";
 
 const owners: Record<string, string> = { gateway: "入口", wharf: "Wharf", service: "服务", container: "容器", host: "宿主机程序", unknown: "未知" };
 export function ServerExposure({ server }: { server: string }) {
   const name = encodeURIComponent(server);
   const [data, setData] = useState<ExposureView | null>(null);
+  const [portsView, setPortsView] = useState<ServerPortsView | null>(null);
+  const [portsBusy, setPortsBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const { status, refresh: refreshStatus } = useStatus();
   const machine = status?.servers.find((s) => s.name === server);
   const noPublic = !!machine && !machine.public_ip;
+
+  const loadPorts = useCallback(async () => {
+    setPortsBusy(true);
+    try {
+      setPortsView(await api.get<ServerPortsView>(`/api/servers/${name}/ports`));
+    } catch {
+      setPortsView(null);
+    } finally {
+      setPortsBusy(false);
+    }
+  }, [name]);
+
   const load = useCallback(async (action?: "refresh" | "ack", body?: unknown) => {
     setBusy(true); setError(null);
     try {
@@ -26,7 +42,7 @@ export function ServerExposure({ server }: { server: string }) {
       if (action) refreshStatus();
     } catch (e) { setError(e); } finally { setBusy(false); }
   }, [name, refreshStatus]);
-  useEffect(() => { setData(null); load(); }, [load]);
+  useEffect(() => { setData(null); setPortsView(null); void load(); void loadPorts(); }, [load, loadPorts]);
   return <>
     <ErrorNote error={error} />
     {noPublic && <p className="mb-3 text-sm text-muted-foreground">这台没有公网地址，以下端口从公网连不到</p>}
@@ -53,5 +69,57 @@ export function ServerExposure({ server }: { server: string }) {
         </Row>)}</Rows>}
       </>}
     </>}
+    <div className="mt-6 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <SectionTitle>实时监听端口全景</SectionTitle>
+        <Button type="button" variant="outline" size="xs" disabled={portsBusy} onClick={() => void loadPorts()}>
+          {portsBusy ? "采集…" : "刷新端口"}
+        </Button>
+      </div>
+      {portsView ? (
+        <DataTable
+          fill={false}
+          rows={portsView.ports}
+          rowKey={(r) => `${r.proto}-${r.port}-${r.addr}-${r.owner_name}`}
+          empty="未采集到监听端口"
+          cols={[
+            {
+              key: "port",
+              header: "端口",
+              cell: (r) => <span className="font-mono">{r.proto}/{r.port}</span>,
+            },
+            {
+              key: "addr",
+              header: "监听地址",
+              cell: (r) => <span className="font-mono text-meta">{r.addr}</span>,
+            },
+            {
+              key: "owner",
+              header: "归属",
+              cell: (r) => (
+                <span className="text-meta">
+                  {r.owner_kind} · <span className="font-mono">{r.owner_name}</span>
+                  {r.process ? ` (${r.process})` : ""}
+                </span>
+              ),
+            },
+            {
+              key: "status",
+              header: "状态",
+              right: true,
+              cell: (r) => (
+                <StatusBadge
+                  tone={r.status === "ok" ? "ok" : r.status === "conflict" || r.status === "unexpected_public" ? "warn" : "idle"}
+                >
+                  {r.status}
+                </StatusBadge>
+              ),
+            },
+          ]}
+        />
+      ) : (
+        <Empty>{portsBusy ? "正在采集端口…" : "暂无端口快照"}</Empty>
+      )}
+    </div>
   </>;
 }

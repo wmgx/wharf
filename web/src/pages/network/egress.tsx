@@ -7,7 +7,8 @@ import { Field, Picker } from "@/components/fields";
 import { Panel, Tip } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { EgressPreset, EgressSpec, Status } from "@/types";
+import { bytes } from "@/components/metrics";
+import type { EgressLogResult, EgressPreset, EgressSpec, Status } from "@/types";
 
 export function egressText(egress: EgressSpec | undefined, presets: EgressPreset[]): string {
   if (!egress) return "-";
@@ -27,6 +28,12 @@ export function Egress({ status }: { status: Status }) {
   useEffect(() => { setValue(current); }, [current]);
   const exits = status.servers.filter((s) => s.settings.egress).map((s) => s.name);
   const save = async () => { setSaving(true); try { await api.put("/api/egress", { via: value || null }); toast.success("已保存"); refresh(); } catch(e) { toast.error("保存失败", { description: (e as Error).message }); } finally { setSaving(false); } };
+  const [logServer, setLogServer] = useState(status.servers[0]?.name ?? "");
+  const [logFilter, setLogFilter] = useState<"all" | "failed" | "direct" | "via" | "blocked">("all");
+  const { data: logData, refresh: refreshLogs } = usePoll<EgressLogResult>(
+    logServer ? `/api/egress/log?server=${encodeURIComponent(logServer)}&filter=${logFilter}` : null,
+    15000,
+  );
   return <>
     <SectionTitle>各台机器</SectionTitle>
     <Panel>
@@ -79,6 +86,76 @@ export function Egress({ status }: { status: Status }) {
           <Button disabled={!data || saving || value === current} onClick={save}>保存</Button>
         </div>
       </Field>
+    </Panel>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <SectionTitle>出网代理日志</SectionTitle>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="w-36">
+          <Picker
+            value={logServer}
+            options={status.servers.map((s) => ({ value: s.name, label: s.name }))}
+            onChange={setLogServer}
+          />
+        </div>
+        <div className="w-32">
+          <Picker
+            value={logFilter}
+            options={[
+              { value: "all", label: "全部" },
+              { value: "failed", label: "失败" },
+              { value: "direct", label: "直连" },
+              { value: "via", label: "中转" },
+              { value: "blocked", label: "拦截" },
+            ]}
+            onChange={(v) => setLogFilter(v as typeof logFilter)}
+          />
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={refreshLogs}>
+          刷新
+        </Button>
+      </div>
+    </div>
+    <Panel>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>时间</TableHead>
+            <TableHead>目标</TableHead>
+            <TableHead>走法</TableHead>
+            <TableHead>结果</TableHead>
+            <TableHead className="text-right">耗时 / 流量</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {!(logData?.entries.length) ? (
+            <TableRow>
+              <TableCell colSpan={5} className="py-6 text-center text-muted-foreground">
+                暂无出网日志
+              </TableCell>
+            </TableRow>
+          ) : (
+            logData.entries.slice(0, 50).map((e, i) => (
+              <TableRow key={`${e.at_ms}-${i}`}>
+                <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
+                  {new Date(e.at_ms).toLocaleTimeString("zh-CN", { hour12: false })}
+                </TableCell>
+                <TableCell className="font-mono text-xs break-all">{e.target}</TableCell>
+                <TableCell className="text-xs">{e.mode} · {e.path}</TableCell>
+                <TableCell className="text-xs">
+                  {e.ok ? (
+                    <span className="text-success">{e.status ?? "OK"}</span>
+                  ) : (
+                    <span className="text-destructive">{e.error || e.status || "失败"}</span>
+                  )}
+                </TableCell>
+                <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
+                  {e.duration_ms}ms · {bytes(e.bytes_tx + e.bytes_rx)}
+                </TableCell>
+              </TableRow>
+            ))
+          )}
+        </TableBody>
+      </Table>
     </Panel>
   </>;
 }
