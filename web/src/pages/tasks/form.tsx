@@ -55,10 +55,12 @@ export interface TaskFormHandle {
 
 export function NewTaskDialog({
   server,
+  service,
   onClose,
   onCreated,
 }: {
   server?: string;
+  service?: string;
   onClose: () => void;
   onCreated?: (name: string) => void;
 }) {
@@ -83,6 +85,7 @@ export function NewTaskDialog({
           <TaskForm
             task={null}
             server={server}
+            service={service}
             taken={data.map((t) => t.name)}
             onSaved={(name) => {
               onClose();
@@ -102,6 +105,7 @@ export const TaskForm = forwardRef<
   {
     task: TaskView | null;
     server?: string;
+    service?: string;
     active?: boolean;
     taken: string[];
     onSaved: (name: string) => void;
@@ -110,7 +114,7 @@ export const TaskForm = forwardRef<
     onDelete?: () => void;
   }
 >(function TaskForm(
-  { task, server: fixed, active = true, taken, onSaved, onCancel, onDirtyChange, onDelete },
+  { task, server: fixed, service: presetService, active = true, taken, onSaved, onCancel, onDirtyChange, onDelete },
   ref,
 ) {
   const { status } = useStatus();
@@ -123,7 +127,7 @@ export const TaskForm = forwardRef<
   const [name, setName] = useState(task?.name ?? "");
   const [kind, setKind] = useState<Kind>(s?.kind ?? "exec");
   const [schedule, setSchedule] = useState(s?.schedule ?? "0 4 * * *");
-  const [service, setService] = useState(s?.kind === "exec" ? s.service : "");
+  const [service, setService] = useState(s?.kind === "exec" ? s.service : (presetService ?? ""));
   const [container, setContainer] = useState(
     s?.kind === "exec" ? s.container ?? "" : "",
   );
@@ -585,12 +589,12 @@ export const TaskForm = forwardRef<
       )}
       {kind !== "ping" && kind !== "script" && (
         <Field label="命令" htmlFor="task-command">
-          <Textarea
+          <CodeEditor
             id="task-command"
-            spellCheck={false}
+            lang="shell"
             value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            className="min-h-20 font-mono text-body"
+            onChange={setCommand}
+            heightClass="h-28"
           />
         </Field>
       )}

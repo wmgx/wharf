@@ -6,7 +6,7 @@ import { api, usePoll } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, ago } from "@/components/common";
 import { EmptyState } from "@/components/EmptyState";
-import { Field, Segmented } from "@/components/fields";
+import { Field } from "@/components/fields";
 import { ConfirmDialog, Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
@@ -41,6 +41,13 @@ const KIND_LABELS: Record<KbKind, string> = {
   hint: "排障提示",
 };
 
+const KIND_HINTS: Record<KbKind, string> = {
+  handoff: "换设备或交给下一位继续跟进时留的进度、卡点与注意项。",
+  decision: "为什么这样配置或选型，免得日后忘了当时原因。",
+  incident: "线上故障现象、排查出的根因与最终解决方式。",
+  hint: "某类报错出现时的快速排查提示与常用修复命令。",
+};
+
 const KB_BASE: Record<KbKind, string> = {
   handoff: "/api/kb/handoffs",
   decision: "/api/kb/decisions",
@@ -63,6 +70,7 @@ export function NotesPage() {
 
   const [kindFilter, setKindFilter] = useState<"all" | KbKind>("all");
   const [statusFilter, setStatusFilter] = useState<FilterStatus>(sp.has("id") ? "all" : "active");
+  const [targetFilter, setTargetFilter] = useState("all");
   const [query, setQuery] = useState("");
   const highlightId = sp.get("id");
   const openHandoffs = handoffs?.filter((h) => h.status === "open").length ?? 0;
@@ -213,6 +221,8 @@ export function NotesPage() {
         if (kindFilter !== "all" && item.kind !== kindFilter) return false;
         if (statusFilter === "active" && item.archived) return false;
         if (statusFilter === "archived" && !item.archived) return false;
+        if (targetFilter === "__global__" && item.target) return false;
+        if (targetFilter !== "all" && targetFilter !== "__global__" && item.target !== targetFilter) return false;
         if (!q) return true;
         return [item.title, item.target, item.raw.actor, ...item.details.map(([, value]) => value)]
           .some((v) => v?.toLowerCase().includes(q));
@@ -222,7 +232,7 @@ export function NotesPage() {
         || Number(b.kind === "handoff" && !b.archived) - Number(a.kind === "handoff" && !a.archived)
         || Date.parse(b.updated_at) - Date.parse(a.updated_at)
       );
-  }, [handoffs, decisions, incidents, hints, kindFilter, statusFilter, query, highlightId]);
+  }, [handoffs, decisions, incidents, hints, kindFilter, statusFilter, targetFilter, query, highlightId]);
 
   const submitModal = async () => {
     if (!modal) return;
@@ -432,7 +442,7 @@ export function NotesPage() {
       />
 
       <Panel className="px-4 py-3 space-y-2 text-body">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium">
             <BotIcon className="size-3.5 text-primary" />
             <span>
@@ -440,12 +450,11 @@ export function NotesPage() {
               {brief?.handoffs?.length ? `（${brief.handoffs.length} 条）` : ""}
             </span>
           </span>
-          <div className="flex items-center gap-2 text-meta text-muted-foreground">
+          <div className="flex items-center gap-3 text-meta text-muted-foreground">
             {openHandoffs > 0 && <span>未关闭交接 {openHandoffs} 条</span>}
-            {globalNote?.updated_at && <span>全局备忘更新于 {ago(globalNote.updated_at)}</span>}
+            {globalNote?.updated_at && <span>全局备忘 {ago(globalNote.updated_at)}</span>}
           </div>
         </div>
-        <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
         {(brief?.handoffs?.length ?? 0) > 0 && (
           <div className="divide-y border-t pt-1">
             {(brief?.handoffs ?? []).slice(0, 5).map((h) => (
@@ -453,18 +462,45 @@ export function NotesPage() {
                 key={h.id}
                 type="button"
                 onClick={() => {
-                  setKindFilter("handoff");
-                  setStatusFilter("active");
-                  setQuery("");
+                  const full = handoffs?.find((x) => x.id === h.id);
+                  if (full) {
+                    setModal({
+                      kind: "handoff",
+                      id: full.id,
+                      target: full.target ?? "",
+                      summary: full.summary,
+                      done: full.done,
+                      remaining: full.remaining,
+                      caveats: full.caveats,
+                      title: "",
+                      reason: "",
+                      alternatives: "",
+                      symptom: "",
+                      root_cause: "",
+                      fix: "",
+                      code: "",
+                      keyword: "",
+                      hint: "",
+                      suggest: "",
+                    });
+                  } else {
+                    setKindFilter("handoff");
+                    setStatusFilter("active");
+                    setQuery("");
+                  }
                 }}
-                className="flex w-full items-center justify-between gap-2 py-1.5 text-left text-meta hover:text-foreground transition-colors cursor-pointer"
+                className="flex w-full items-center gap-2 py-1.5 text-left text-meta hover:text-foreground transition-colors cursor-pointer"
               >
-                <span className="truncate font-medium text-foreground">{h.summary}</span>
+                <StatusBadge tone="warn" text="交接" />
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground">{h.summary}</span>
                 <span className="shrink-0 text-muted-foreground">{ago(h.updated_at)}</span>
               </button>
             ))}
           </div>
         )}
+        <div className="border-t pt-2">
+          <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
+        </div>
       </Panel>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -489,6 +525,19 @@ export function NotesPage() {
             { value: "decision", label: "决策" },
             { value: "incident", label: "事故" },
             { value: "hint", label: "排障提示" },
+          ]}
+        />
+        <AppSelect
+          ariaLabel="按关联对象筛选"
+          value={targetFilter}
+          onValueChange={setTargetFilter}
+          className="w-36"
+          options={[
+            { value: "all", label: "全部对象" },
+            ...targetChoices.map((c) => ({
+              value: c.value || "__global__",
+              label: c.label,
+            })),
           ]}
         />
         <AppSelect
@@ -518,7 +567,7 @@ export function NotesPage() {
           />
         </Panel>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-stretch">
+        <div className="columns-1 md:columns-2 gap-3 [&>*]:mb-3 [&>*]:break-inside-avoid">
           {rows.map((item) => {
             const highlighted = highlightId === item.id;
             const visibleDetails = item.details.filter(([, value]) => Boolean(value));
@@ -526,7 +575,7 @@ export function NotesPage() {
               <Card
                 key={`${item.kind}-${item.id}`}
                 id={`kb-${item.id}`}
-                className={`gap-0 p-4 flex flex-col justify-between transition-colors ${highlighted ? "ring-2 ring-primary" : ""}`}
+                className={`gap-0 p-4 transition-colors ${highlighted ? "ring-2 ring-primary" : ""}`}
               >
                 <div className="min-w-0 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -578,7 +627,7 @@ export function NotesPage() {
                       {visibleDetails.map(([name, value]) => (
                         <div key={name} className="grid grid-cols-[3.5em_1fr] gap-2">
                           <dt className="text-muted-foreground shrink-0">{name}</dt>
-                          <dd className={`whitespace-pre-wrap wrap-anywhere line-clamp-3 ${name === "注意" ? "text-warning" : "text-muted-foreground"}`}>{value}</dd>
+                          <dd className={`whitespace-pre-wrap wrap-anywhere ${name === "注意" ? "text-warning" : "text-muted-foreground"}`}>{value}</dd>
                         </div>
                       ))}
                     </dl>
@@ -597,65 +646,120 @@ export function NotesPage() {
       <Dialog open={Boolean(modal)} onOpenChange={(v) => !v && setModal(null)}>
         <DialogContent className="max-h-[85svh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>{modal?.id ? `编辑${KIND_LABELS[modal.kind]}` : "新建知识库记录"}</DialogTitle>
+            <DialogTitle>
+              {modal ? `${modal.id ? "编辑" : "新建"}${KIND_LABELS[modal.kind]}` : "知识库记录"}
+            </DialogTitle>
           </DialogHeader>
           {modal && (
-            <div className="space-y-3 text-sm">
+            <div className="space-y-3 text-xs">
               {!modal.id && (
-                <Field label="记录类型">
-                  <Segmented
-                    value={modal.kind}
-                    onChange={(k) => setModal({ ...modal, kind: k })}
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(["handoff", "decision", "incident", "hint"] as KbKind[]).map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setModal({ ...modal, kind: k })}
+                        className={`rounded-lg border px-2 py-2 text-center text-xs transition-colors cursor-pointer ${
+                          modal.kind === k
+                            ? "border-primary/50 bg-primary/5 font-medium text-foreground"
+                            : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                        }`}
+                      >
+                        {KIND_LABELS[k]}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">{KIND_HINTS[modal.kind]}</p>
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Field label="对象范围">
+                  <AppSelect
+                    ariaLabel="对象范围"
+                    className="w-full"
+                    value={
+                      !modal.target
+                        ? "global"
+                        : modal.target.startsWith("service/")
+                          ? "service"
+                          : modal.target.startsWith("server/")
+                            ? "server"
+                            : modal.target.startsWith("route/")
+                              ? "route"
+                              : "gateway"
+                    }
+                    onValueChange={(scope) => {
+                      if (scope === "global") {
+                        setModal({ ...modal, target: "" });
+                        return;
+                      }
+                      const first = targetChoices.find((c) => c.value.startsWith(`${scope}/`));
+                      setModal({ ...modal, target: first?.value ?? "" });
+                    }}
                     options={[
-                      ["handoff", "交接"],
-                      ["decision", "决策"],
-                      ["incident", "事故"],
-                      ["hint", "排障提示"],
+                      { value: "global", label: "集群全局" },
+                      ...(status?.services?.length ? [{ value: "service", label: "服务" }] : []),
+                      ...(status?.servers?.length ? [{ value: "server", label: "服务器" }] : []),
+                      ...(status?.routes?.length ? [{ value: "route", label: "域名" }] : []),
+                      ...(status?.gateways?.length ? [{ value: "gateway", label: "入口" }] : []),
                     ]}
                   />
                 </Field>
-              )}
-              <Field label="关联对象">
-                <AppSelect
-                  value={modal.target || "__global__"}
-                  onValueChange={(v) =>
-                    setModal({ ...modal, target: v === "__global__" ? "" : v })
-                  }
-                  options={targetChoices.map((c) => ({
-                    value: c.value || "__global__",
-                    label: c.label,
-                  }))}
-                />
-              </Field>
+                <Field label="具体对象">
+                  <AppSelect
+                    ariaLabel="关联对象"
+                    className="w-full"
+                    disabled={!modal.target}
+                    value={modal.target || "__global__"}
+                    onValueChange={(v) =>
+                      setModal({ ...modal, target: v === "__global__" ? "" : v })
+                    }
+                    options={
+                      !modal.target
+                        ? [{ value: "__global__", label: "不绑定具体对象" }]
+                        : targetChoices
+                            .filter((c) => c.value.startsWith(`${modal.target.split("/")[0]}/`))
+                            .map((c) => ({ value: c.value, label: c.label }))
+                    }
+                  />
+                </Field>
+              </div>
               {modal.kind === "handoff" && (
                 <>
                   <Field label="交接摘要" htmlFor="kb-h-sum">
                     <Input
                       id="kb-h-sum"
+                      className="h-8 text-xs"
                       value={modal.summary}
                       onChange={(e) => setModal({ ...modal, summary: e.target.value })}
                     />
                   </Field>
-                  <Field label="已完成事项" htmlFor="kb-h-done">
-                    <Textarea
-                      id="kb-h-done"
-                      rows={2}
-                      value={modal.done}
-                      onChange={(e) => setModal({ ...modal, done: e.target.value })}
-                    />
-                  </Field>
-                  <Field label="待完成事项" htmlFor="kb-h-rem">
-                    <Textarea
-                      id="kb-h-rem"
-                      rows={2}
-                      value={modal.remaining}
-                      onChange={(e) => setModal({ ...modal, remaining: e.target.value })}
-                    />
-                  </Field>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Field label="已完成事项" htmlFor="kb-h-done">
+                      <Textarea
+                        id="kb-h-done"
+                        rows={2}
+                        className="text-xs"
+                        value={modal.done}
+                        onChange={(e) => setModal({ ...modal, done: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="待完成事项" htmlFor="kb-h-rem">
+                      <Textarea
+                        id="kb-h-rem"
+                        rows={2}
+                        className="text-xs"
+                        value={modal.remaining}
+                        onChange={(e) => setModal({ ...modal, remaining: e.target.value })}
+                      />
+                    </Field>
+                  </div>
                   <Field label="注意事项" htmlFor="kb-h-cav">
                     <Textarea
                       id="kb-h-cav"
                       rows={2}
+                      className="text-xs"
                       value={modal.caveats}
                       onChange={(e) => setModal({ ...modal, caveats: e.target.value })}
                     />
@@ -667,6 +771,7 @@ export function NotesPage() {
                   <Field label="标题" htmlFor="kb-d-title">
                     <Input
                       id="kb-d-title"
+                      className="h-8 text-xs"
                       value={modal.title}
                       onChange={(e) => setModal({ ...modal, title: e.target.value })}
                     />
@@ -675,6 +780,7 @@ export function NotesPage() {
                     <Textarea
                       id="kb-d-reason"
                       rows={3}
+                      className="text-xs"
                       value={modal.reason}
                       onChange={(e) => setModal({ ...modal, reason: e.target.value })}
                     />
@@ -683,6 +789,7 @@ export function NotesPage() {
                     <Textarea
                       id="kb-d-alt"
                       rows={2}
+                      className="text-xs"
                       value={modal.alternatives}
                       onChange={(e) => setModal({ ...modal, alternatives: e.target.value })}
                     />
@@ -694,30 +801,36 @@ export function NotesPage() {
                   <Field label="事故标题" htmlFor="kb-i-title">
                     <Input
                       id="kb-i-title"
+                      className="h-8 text-xs"
                       value={modal.title}
                       onChange={(e) => setModal({ ...modal, title: e.target.value })}
                     />
                   </Field>
-                  <Field label="现象" htmlFor="kb-i-sym">
-                    <Textarea
-                      id="kb-i-sym"
-                      rows={2}
-                      value={modal.symptom}
-                      onChange={(e) => setModal({ ...modal, symptom: e.target.value })}
-                    />
-                  </Field>
-                  <Field label="根因" htmlFor="kb-i-root">
-                    <Textarea
-                      id="kb-i-root"
-                      rows={2}
-                      value={modal.root_cause}
-                      onChange={(e) => setModal({ ...modal, root_cause: e.target.value })}
-                    />
-                  </Field>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Field label="现象" htmlFor="kb-i-sym">
+                      <Textarea
+                        id="kb-i-sym"
+                        rows={2}
+                        className="text-xs"
+                        value={modal.symptom}
+                        onChange={(e) => setModal({ ...modal, symptom: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="根因" htmlFor="kb-i-root">
+                      <Textarea
+                        id="kb-i-root"
+                        rows={2}
+                        className="text-xs"
+                        value={modal.root_cause}
+                        onChange={(e) => setModal({ ...modal, root_cause: e.target.value })}
+                      />
+                    </Field>
+                  </div>
                   <Field label="修复措施" htmlFor="kb-i-fix">
                     <Textarea
                       id="kb-i-fix"
                       rows={2}
+                      className="text-xs"
                       value={modal.fix}
                       onChange={(e) => setModal({ ...modal, fix: e.target.value })}
                     />
@@ -726,25 +839,29 @@ export function NotesPage() {
               )}
               {modal.kind === "hint" && (
                 <>
-                  <Field label="错误码 (ErrorCode)" htmlFor="kb-e-code">
-                    <Input
-                      id="kb-e-code"
-                      value={modal.code}
-                      onChange={(e) => setModal({ ...modal, code: e.target.value })}
-                      className="font-mono"
-                    />
-                  </Field>
-                  <Field label="匹配关键字" htmlFor="kb-e-kw">
-                    <Input
-                      id="kb-e-kw"
-                      value={modal.keyword}
-                      onChange={(e) => setModal({ ...modal, keyword: e.target.value })}
-                    />
-                  </Field>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Field label="错误码 (ErrorCode)" htmlFor="kb-e-code">
+                      <Input
+                        id="kb-e-code"
+                        value={modal.code}
+                        onChange={(e) => setModal({ ...modal, code: e.target.value })}
+                        className="h-8 font-mono text-xs"
+                      />
+                    </Field>
+                    <Field label="匹配关键字" htmlFor="kb-e-kw">
+                      <Input
+                        id="kb-e-kw"
+                        className="h-8 text-xs"
+                        value={modal.keyword}
+                        onChange={(e) => setModal({ ...modal, keyword: e.target.value })}
+                      />
+                    </Field>
+                  </div>
                   <Field label="排障提示" htmlFor="kb-e-hint">
                     <Textarea
                       id="kb-e-hint"
                       rows={2}
+                      className="text-xs"
                       value={modal.hint}
                       onChange={(e) => setModal({ ...modal, hint: e.target.value })}
                     />
@@ -754,7 +871,7 @@ export function NotesPage() {
                       id="kb-e-sug"
                       value={modal.suggest}
                       onChange={(e) => setModal({ ...modal, suggest: e.target.value })}
-                      className="font-mono"
+                      className="h-8 font-mono text-xs"
                     />
                   </Field>
                 </>
@@ -762,10 +879,10 @@ export function NotesPage() {
             </div>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setModal(null)}>
+            <Button type="button" size="sm" variant="outline" onClick={() => setModal(null)}>
               取消
             </Button>
-            <Button type="button" disabled={saving} onClick={submitModal}>
+            <Button type="button" size="sm" disabled={saving} onClick={submitModal}>
               {saving ? "保存中…" : "保存"}
             </Button>
           </DialogFooter>

@@ -44,7 +44,7 @@ export function ServerLinks({ server }: { server: string }) {
       <PairTable items={links} server={server} />
     </>}
     <SectionTitle count={routes.length}>从这台进来的域名</SectionTitle>
-    {routes.length ? <Rows>
+    {routes.length ? <Rows className="max-h-72 overflow-y-auto">
       {routes.map((r) => <Row key={r.id} to={`/domains?open=${encodeURIComponent(r.spec.hostname)}`}>
         <span className="font-mono text-xs">
           {r.spec.hostname}
@@ -56,7 +56,7 @@ export function ServerLinks({ server }: { server: string }) {
     </Rows> : <p className="text-sm text-muted-foreground">这台没有入口</p>}
     {ports.length > 0 && <>
       <SectionTitle count={ports.length}>服务占用的端口</SectionTitle>
-      <Rows>
+      <Rows className="max-h-72 overflow-y-auto">
         {ports.map((p) => <Row key={`${p.service}.${p.name}`}>
           <span className="font-mono text-xs">
             {p.port}

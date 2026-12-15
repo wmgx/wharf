@@ -112,6 +112,9 @@ export default defineConfig({
     // 弹窗和下拉菜单共享同一份浮层栈，Esc 只关闭最上层。
     dedupe: ["@radix-ui/react-dismissable-layer"],
   },
+  optimizeDeps: {
+    include: ["@xyflow/react"],
+  },
   // 控制面校验 Origin 和 Host 同源，代理改写 Host 时 Origin 也要跟着改。
   server: { proxy: { "/api": { target, changeOrigin: true, headers: { origin: new URL(target).origin } } } },
   // 首屏 gzip 后约 200 KB（React 19 + Radix），对内网管理面板可以接受。

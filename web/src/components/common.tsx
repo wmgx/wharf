@@ -251,9 +251,29 @@ export function Empty({ children, action }: { children: ReactNode; action?: Reac
   );
 }
 
-export function CodeBlock({ children, className }: { children: ReactNode; className?: string }) {
+export function CodeBlock({
+  children,
+  className,
+  lang,
+  wrap,
+  maxHeightClass,
+}: {
+  children: ReactNode;
+  className?: string;
+  lang?: import("@/components/CodeHighlight").CodeLang;
+  wrap?: boolean;
+  maxHeightClass?: string;
+}) {
   if (typeof children === "string") {
-    return <HighlightCodeBlock code={children} className={className} />;
+    return (
+      <HighlightCodeBlock
+        code={children}
+        lang={lang}
+        wrap={wrap}
+        maxHeightClass={maxHeightClass}
+        className={className}
+      />
+    );
   }
   return (
     <pre className={cn("max-h-[460px] overflow-auto rounded-lg border bg-background p-2.5 font-mono text-meta leading-[1.6]", className)}>

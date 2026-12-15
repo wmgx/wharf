@@ -16,9 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Accounts } from "@/pages/settings/accounts";
-import { ExternalServices } from "@/pages/settings/external-status";
 import { Secrets } from "@/pages/settings/secrets";
-import { ShareDomains } from "@/pages/settings/share-domains";
 import { Tokens } from "@/pages/settings/tokens";
 import type { SecretView, VarView } from "@/types";
 
@@ -33,8 +31,10 @@ interface RegistryCredRow {
 
 function VarsPanel({
   poll,
+  toolbarPrefix,
 }: {
   poll?: { data: VarView[] | null; error: unknown; refresh: () => void };
+  toolbarPrefix?: React.ReactNode;
 } = {}) {
   const actions = useActions();
   const own = usePoll<VarView[]>(poll ? null : "/api/vars", 30000);
@@ -74,8 +74,9 @@ function VarsPanel({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="relative w-full sm:w-72">
+      <div className="flex flex-wrap items-center gap-2">
+        {toolbarPrefix}
+        <div className="relative w-full sm:w-64">
           <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
           <Input
             value={query}
@@ -87,6 +88,7 @@ function VarsPanel({
         <Button
           type="button"
           size="sm"
+          className="ml-auto"
           onClick={() => setEditing({ name: "", value: "", fresh: true })}
         >
           <PlusIcon className="size-3.5" />
@@ -175,7 +177,7 @@ function VarsPanel({
   );
 }
 
-function RegistriesPanel() {
+function RegistriesPanel({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
   const { data, error, refresh } = usePoll<RegistryCredRow[]>("/api/registries", 30000);
   const [editing, setEditing] = useState<{
     host: string;
@@ -223,13 +225,15 @@ function RegistriesPanel() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {toolbarPrefix}
         <span className="text-xs text-muted-foreground">
           私有镜像仓库拉取凭据（密码引用「应用密钥」里的密钥名）
         </span>
         <Button
           type="button"
           size="sm"
+          className="ml-auto"
           onClick={() => setEditing({ host: "", username: "", secret: "", fresh: true })}
         >
           <PlusIcon className="size-3.5" />
@@ -385,37 +389,45 @@ export function SecurityPage() {
 
       <Tabs value={tab}>
         <TabsContent value="secrets" className="mt-0 space-y-3">
-          <Segmented
-            value={secretSub}
-            onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
-            options={[
-              ["secrets", secCount != null ? `加密密钥库（${secCount}）` : "加密密钥库"],
-              ["vars", varCount != null ? `全局变量（${varCount}）` : "全局变量"],
-            ]}
-          />
-          {secretSub === "secrets" ? <Secrets poll={secretsPoll} /> : <VarsPanel poll={varsPoll} />}
+          {(() => {
+            const subSwitch = (
+              <Segmented
+                value={secretSub}
+                onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
+                options={[
+                  ["secrets", secCount != null ? `加密密钥库（${secCount}）` : "加密密钥库"],
+                  ["vars", varCount != null ? `全局变量（${varCount}）` : "全局变量"],
+                ]}
+              />
+            );
+            return secretSub === "secrets" ? (
+              <Secrets poll={secretsPoll} toolbarPrefix={subSwitch} />
+            ) : (
+              <VarsPanel poll={varsPoll} toolbarPrefix={subSwitch} />
+            );
+          })()}
         </TabsContent>
         <TabsContent value="tokens" className="mt-0">
           <Tokens />
         </TabsContent>
         <TabsContent value="external-creds" className="mt-0 space-y-3">
-          <Segmented
-            value={extSub}
-            onChange={(v) => setSp({ tab: "external-creds", sub: v }, { replace: true })}
-            options={[
-              ["accounts", "厂商账号"],
-              ["registries", "镜像仓库"],
-            ]}
-          />
-          {extSub === "accounts" ? (
-            <div className="space-y-6">
-              <Accounts />
-              <ExternalServices />
-              <ShareDomains />
-            </div>
-          ) : (
-            <RegistriesPanel />
-          )}
+          {(() => {
+            const extSwitch = (
+              <Segmented
+                value={extSub}
+                onChange={(v) => setSp({ tab: "external-creds", sub: v }, { replace: true })}
+                options={[
+                  ["accounts", "厂商账号"],
+                  ["registries", "镜像仓库"],
+                ]}
+              />
+            );
+            return extSub === "accounts" ? (
+              <Accounts toolbarPrefix={extSwitch} />
+            ) : (
+              <RegistriesPanel toolbarPrefix={extSwitch} />
+            );
+          })()}
         </TabsContent>
       </Tabs>
     </div>

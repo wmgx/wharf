@@ -31,8 +31,10 @@ import type { SecretLeakReport, SecretView } from "@/types";
 /** 密钥汇总：只写不读。Wharf 自己生成的只显示，不能改删。 */
 export function Secrets({
   poll,
+  toolbarPrefix,
 }: {
   poll?: { data: SecretView[] | null; error: unknown; refresh: () => void };
+  toolbarPrefix?: React.ReactNode;
 } = {}) {
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
@@ -242,7 +244,8 @@ export function Secrets({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative w-full sm:w-72">
+        {toolbarPrefix}
+        <div className="relative w-full sm:w-64">
           <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             aria-label="搜索密钥名称或引用对象"
@@ -296,6 +299,7 @@ export function Secrets({
       <ErrorNote error={error} />
       {data && (
         <DataTable
+          fill
           rows={rows}
           rowKey={(x) => x.name}
           cols={cols}

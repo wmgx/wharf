@@ -458,12 +458,12 @@ export function AppShell({
           {activeDraft && (activeDraft.count > 0 || activeDraft.extra) && (
             <div
               id="wharf-global-draft-bar"
-              className="shrink-0 border-t bg-card shadow-[0_-4px_16px_rgba(0,0,0,0.06)] px-3 sm:px-6 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] z-20"
+              className="shrink-0 border-t-2 border-t-primary/30 bg-card shadow-[0_-6px_20px_rgba(0,0,0,0.08)] px-3 sm:px-6 py-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom,0px))] z-20"
             >
-              <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-3 text-sm">
                 {activeDraft.count > 0 && (
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="size-2 rounded-full bg-primary shrink-0" />
+                  <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                    <span className="size-2.5 rounded-full bg-primary shrink-0" />
                     <span className="font-medium text-foreground truncate">
                       {activeDraft.objectLabel} 有 <span className="tabular-nums font-semibold">{activeDraft.count}</span> 项待执行改动
                       {activeDraft.sections.length ? `（${activeDraft.sections.join("、")}）` : ""}
@@ -473,7 +473,7 @@ export function AppShell({
                         type="button"
                         id="wharf-gd-go-edit"
                         onClick={activeDraft.onGoEdit}
-                        className="text-primary hover:underline cursor-pointer shrink-0"
+                        className="text-primary hover:underline cursor-pointer shrink-0 font-medium"
                       >
                         回到编辑
                       </button>
@@ -484,10 +484,10 @@ export function AppShell({
                   {activeDraft.extra}
                   {activeDraft.count > 0 && (
                     <>
-                      <Button type="button" id="wharf-gd-discard" variant="outline" size="xs" onClick={() => activeDraft.onDiscard(false)}>
+                      <Button type="button" id="wharf-gd-discard" variant="outline" size="sm" onClick={() => activeDraft.onDiscard(false)}>
                         放弃草稿
                       </Button>
-                      <Button type="button" id="wharf-gd-preview" size="xs" onClick={activeDraft.onPreview}>
+                      <Button type="button" id="wharf-gd-preview" size="sm" onClick={activeDraft.onPreview}>
                         预览后执行
                       </Button>
                     </>

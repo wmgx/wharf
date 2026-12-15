@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { EyeIcon, RotateCcwIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock } from "@/components/CodeHighlight";
 import { ago } from "@/components/common";
+import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,10 +24,29 @@ import type { DeploymentView } from "@/types";
 import { ServiceTimeline } from "./timeline";
 
 export function HistoryTab({ name }: { name: string }) {
+  const [params, setParams] = useSearchParams();
+  const sub = params.get("sub") === "deployments" ? "deployments" : "timeline";
+  const setSub = (next: "timeline" | "deployments") => {
+    const p = new URLSearchParams(params);
+    if (next === "timeline") p.delete("sub");
+    else p.set("sub", next);
+    setParams(p, { replace: true });
+  };
   return (
     <div className="space-y-4">
-      <ServiceTimeline key={name} name={name} />
-      <DeploymentsHistory name={name} />
+      <Segmented
+        value={sub}
+        onChange={setSub}
+        options={[
+          ["timeline", "事件时间线"],
+          ["deployments", "部署版本"],
+        ]}
+      />
+      {sub === "timeline" ? (
+        <ServiceTimeline key={name} name={name} />
+      ) : (
+        <DeploymentsHistory name={name} />
+      )}
     </div>
   );
 }

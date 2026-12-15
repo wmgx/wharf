@@ -95,28 +95,32 @@
     height: max(12rem, var(--available-height, 60dvh));
   }
 
-  /* 主列表表格随整页（#wharf-main-scroll）滚动，表头吸在页头下方；只有紧凑小表保留内部滚动。 */
+  /* 内嵌/多区块表格默认限高表内滚动；主列表单表页通过 .table-fill 撑满视口表内滚动。 */
   .table-scroll {
     font-variant-numeric: tabular-nums;
-    overflow: clip;
+    overflow: auto;
+    max-height: min(28rem, 65dvh);
     overflow-wrap: anywhere;
   }
 
   .table-scroll > table > thead {
     position: sticky;
-    top: var(--sticky-head-h, 0px);
+    top: 0;
     z-index: 10;
     background-color: var(--card);
     box-shadow: inset 0 -1px 0 var(--border);
   }
 
   .table-scroll.table-compact {
-    max-height: min(28rem, 65dvh);
+    max-height: 18rem;
     overflow: auto;
   }
 
-  .table-scroll.table-compact > table > thead {
-    top: 0;
+  .table-scroll.table-fill {
+    height: calc(100vh - 17rem);
+    min-height: 15rem;
+    max-height: none;
+    overflow: auto;
   }
 }
 

@@ -137,6 +137,8 @@ function SettingsFields({
   const composeInfo = useMemo(() => parseCompose(compose), [compose]);
 
   const [viewMode, setViewMode] = useState<"form" | "json">("form");
+  const [codeTab, setCodeTab] = useState<string>("json");
+  const [jsonEdit, setJsonEdit] = useState<{ text: string; err: string | null } | null>(null);
   const [genOpen, setGenOpen] = useState(false);
 
   const [envMode, setEnvMode] = useState<"kv" | "text">("kv");
@@ -153,7 +155,7 @@ function SettingsFields({
   const [advOpen, setAdvOpen] = useState(
     () =>
       initialSection === "svc-sec-adv" ||
-      dirty(["init_cmd", "start_timeout_secs", "stop_grace_secs"]),
+      dirty(["init_cmd", "start_timeout_secs", "stop_grace_secs", "self_refs"]),
   );
 
   const saved = svc.spec;
@@ -393,10 +395,13 @@ function SettingsFields({
             </Button>
             <Segmented
               value={viewMode}
-              onChange={setViewMode}
+              onChange={(next) => {
+                setViewMode(next);
+                setJsonEdit(null);
+              }}
               options={[
                 ["form", "表单"],
-                ["json", "JSON"],
+                ["json", "配置源码"],
               ]}
             />
           </>,
@@ -406,11 +411,9 @@ function SettingsFields({
 
   const genDialog = (
     <Dialog open={genOpen} onOpenChange={setGenOpen}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent className="sm:max-w-4xl">
         <DialogHeader>
-          <DialogTitle>
-            {renderView ? `生成的 compose (${renderView.server})` : "生成的 compose"}
-          </DialogTitle>
+          <DialogTitle>{svc.name} · compose.yaml</DialogTitle>
         </DialogHeader>
         {renderLoading && !renderView ? (
           <div className="py-8 text-center text-body text-muted-foreground">
@@ -470,27 +473,111 @@ function SettingsFields({
 
   if (viewMode === "json") {
     const rawJson = JSON.stringify(draft, null, 2);
+    const jsonVal = jsonEdit?.text ?? rawJson;
+    const activeTab =
+      codeTab === "json" ||
+      (codeTab === "compose" && isCompose) ||
+      (codeTab.startsWith("file:") && Number(codeTab.slice(5)) < files.length)
+        ? codeTab
+        : "json";
+
+    const handleJsonChange = (text: string) => {
+      try {
+        const parsed = JSON.parse(text) as Partial<ServiceSpec>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setJsonEdit({ text, err: "根节点必须是 JSON 对象" });
+          return;
+        }
+        if (parsed.server !== draft.server) {
+          setJsonEdit({ text, err: "不允许直接修改 server 字段，请保持为 " + draft.server });
+          return;
+        }
+        if (!parsed.source || typeof parsed.source !== "object") {
+          setJsonEdit({ text, err: "缺少有效的 source 配置" });
+          return;
+        }
+        setJsonEdit({ text, err: null });
+        set(parsed);
+      } catch (e) {
+        setJsonEdit({ text, err: (e as Error).message });
+      }
+    };
+
     return (
-      <div className="space-y-4">
+      <div className="space-y-4 min-w-0">
         {genDialog}
         {topTools}
-        <Panel>
-          <div className="flex items-center justify-between border-b px-4 py-2.5 text-body">
-            <span className="font-mono text-meta text-muted-foreground">
-              {svc.name}.json
-            </span>
-            <div className="flex items-center gap-1.5">
+        <Panel className="min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-body">
+            <div className="flex flex-wrap items-center gap-1 min-w-0">
+              <button
+                type="button"
+                onClick={() => setCodeTab("json")}
+                className={cn(
+                  "rounded-md px-2.5 py-1 font-mono text-meta cursor-pointer transition-colors",
+                  activeTab === "json" ? "bg-accent text-foreground font-medium" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {svc.name}.json
+              </button>
+              {isCompose && (
+                <button
+                  type="button"
+                  onClick={() => setCodeTab("compose")}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-mono text-meta cursor-pointer transition-colors",
+                    activeTab === "compose" ? "bg-accent text-foreground font-medium" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  compose.yaml
+                </button>
+              )}
+              {files.map((f, idx) => (
+                <button
+                  key={`${f.path}-${idx}`}
+                  type="button"
+                  onClick={() => setCodeTab(`file:${idx}`)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-mono text-meta cursor-pointer transition-colors max-w-44 truncate",
+                    activeTab === `file:${idx}` ? "bg-accent text-foreground font-medium" : "text-muted-foreground hover:text-foreground",
+                  )}
+                  title={f.path}
+                >
+                  {f.path.split("/").pop() || f.path}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {activeTab === "json" && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground"
+                  onClick={() => {
+                    setJsonEdit(null);
+                  }}
+                >
+                  格式化 / 对齐草稿
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 className="text-muted-foreground"
                 onClick={() => {
-                  navigator.clipboard?.writeText(rawJson);
+                  const txt =
+                    activeTab === "json"
+                      ? jsonVal
+                      : activeTab === "compose"
+                        ? compose
+                        : (files[Number(activeTab.slice(5))]?.content ?? "");
+                  navigator.clipboard?.writeText(txt);
                   toast.success("已复制");
                 }}
               >
-                复制 JSON
+                复制当前
               </Button>
               <Button
                 type="button"
@@ -504,8 +591,51 @@ function SettingsFields({
               </Button>
             </div>
           </div>
-          <div className="p-3">
-            <CodeBlock lang="json" code={rawJson} maxHeightClass="max-h-[70vh]" />
+          <div className="p-3 space-y-2 min-w-0">
+            {activeTab === "json" && (
+              <>
+                <CodeEditor
+                  lang="json"
+                  secrets
+                  heightClass="h-[calc(100vh-22rem)] min-h-80"
+                  value={jsonVal}
+                  onChange={handleJsonChange}
+                />
+                {jsonEdit?.err && (
+                  <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-1.5 text-xs text-destructive">
+                    JSON 校验失败（暂未写入草稿）：{jsonEdit.err}
+                  </div>
+                )}
+              </>
+            )}
+            {activeTab === "compose" && isCompose && (
+              <ComposeField
+                heightClass="h-[calc(100vh-22rem)] min-h-80"
+                value={compose}
+                onChange={(content) => {
+                  setJsonEdit(null);
+                  set({ source: { compose: { content } } });
+                }}
+                info={composeInfo}
+              />
+            )}
+            {activeTab.startsWith("file:") && (() => {
+              const idx = Number(activeTab.slice(5));
+              const f = files[idx];
+              if (!f) return null;
+              return (
+                <CodeEditor
+                  lang={f.path.endsWith(".yaml") || f.path.endsWith(".yml") ? "yaml" : f.path.endsWith(".json") ? "json" : f.path.endsWith(".sh") ? "shell" : "env"}
+                  secrets
+                  heightClass="h-[calc(100vh-22rem)] min-h-80"
+                  value={f.content}
+                  onChange={(content) => {
+                    setJsonEdit(null);
+                    set({ files: files.map((x, j) => (j === idx ? { ...x, content } : x)) });
+                  }}
+                />
+              );
+            })()}
           </div>
         </Panel>
       </div>
@@ -516,7 +646,7 @@ function SettingsFields({
     { id: "svc-sec-source", label: isImage ? "镜像" : isCompose ? "compose.yaml" : "代码", dirty: dirty(["source"]) },
     { id: "svc-sec-basic", label: "基础信息", dirty: dirty(["display_name", "group", "hidden"]) },
     { id: "svc-sec-net", label: "端口与网络", dirty: dirty(["ports", "lan", "use_egress"]) },
-    { id: "svc-sec-env", label: "环境变量", dirty: dirty(["container", "env", "self_refs"]) },
+    { id: "svc-sec-env", label: "环境变量", dirty: dirty(["container", "env"]) },
     { id: "svc-sec-files", label: "配置文件", dirty: dirty(["files"]) },
     {
       id: "svc-sec-limits",
@@ -538,7 +668,7 @@ function SettingsFields({
     {
       id: "svc-sec-adv",
       label: "高级",
-      dirty: dirty(["init_cmd", "start_timeout_secs", "stop_grace_secs"]),
+      dirty: dirty(["init_cmd", "start_timeout_secs", "stop_grace_secs", "self_refs"]),
     },
     { id: "svc-sec-danger", label: "危险操作" },
   ];
@@ -903,8 +1033,8 @@ function SettingsFields({
                       })
                     }
                     options={[
-                      ["inherit", "全部"],
-                      ["true", "指定"],
+                      ["inherit", "跟服务器"],
+                      ["true", "必绑"],
                       ["false", "不绑"],
                     ]}
                   />
@@ -997,13 +1127,6 @@ function SettingsFields({
                 </div>
               )}
             </div>
-            <Line label="允许配置中引用自身端口地址">
-              <Switch
-                checked={Boolean(draft.self_refs)}
-                onCheckedChange={(v) => set({ self_refs: v ? true : undefined })}
-                aria-label="允许配置中引用自身端口地址"
-              />
-            </Line>
           </Panel>
         </section>
 
@@ -1287,6 +1410,13 @@ function SettingsFields({
                         : undefined,
                     })
                   }
+                />
+              </Line>
+              <Line label="允许引用自身运行信息">
+                <Switch
+                  checked={Boolean(draft.self_refs)}
+                  onCheckedChange={(v) => set({ self_refs: v ? true : undefined })}
+                  aria-label="允许引用自身运行信息"
                 />
               </Line>
             </Panel>

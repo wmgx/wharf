@@ -11,10 +11,10 @@ export function Panel({ className, children }: { className?: string; children: R
   return <div className={cn("overflow-hidden rounded-xl border bg-card", className)}>{children}</div>;
 }
 
-export function Rows({ children, limit }: { children: ReactNode; limit?: number }) {
+export function Rows({ children, limit, className }: { children: ReactNode; limit?: number; className?: string }) {
   const [all, setAll] = useState(false);
   const rows = Children.toArray(children);
-  return <Panel><div className="divide-y">{limit && !all ? rows.slice(0, limit) : children}</div>{limit && rows.length > limit && <Button variant="ghost" size="sm" className="m-2" onClick={() => setAll(!all)}>{all ? "收起" : `查看全部（${rows.length}）`}</Button>}</Panel>;
+  return <Panel><div className={cn("divide-y", className)}>{limit && !all ? rows.slice(0, limit) : children}</div>{limit && rows.length > limit && <Button variant="ghost" size="sm" className="m-2" onClick={() => setAll(!all)}>{all ? "收起" : `查看全部（${rows.length}）`}</Button>}</Panel>;
 }
 
 export function Row({ to, onClick, className, children }: { to?: string; onClick?: () => void; className?: string; children: ReactNode }) {

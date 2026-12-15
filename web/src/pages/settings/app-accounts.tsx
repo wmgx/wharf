@@ -31,14 +31,16 @@ export function AppAccounts({
   hostname,
   search = "",
   addSignal = 0,
+  onAddConsumed,
 }: {
   selected: string | null;
   hostname: string | null;
   search?: string;
   addSignal?: number;
+  onAddConsumed?: () => void;
 }) {
   const { status } = useStatus();
-  const { data, error, refresh } = usePoll<AppAccountView[]>(endpoint, null);
+  const { data, loading, error, refresh } = usePoll<AppAccountView[]>(endpoint, null);
   const [, setParams] = useSearchParams();
   const [editing, setEditing] = useState<{ account?: AppAccountView; hostname?: string } | null>(null);
   const [selectedAccount, setSelectedAccount] = useState<AppAccountView | null>(null);
@@ -54,8 +56,11 @@ export function AppAccounts({
     if (selectedExists) document.getElementById(`app-account-${selected}`)?.scrollIntoView({ block: "nearest" });
   }, [selected, selectedExists]);
   useEffect(() => {
-    if (addSignal > 0) setEditing({});
-  }, [addSignal]);
+    if (addSignal > 0) {
+      setEditing({});
+      onAddConsumed?.();
+    }
+  }, [addSignal, onAddConsumed]);
 
   const clearHostname = () => setParams((params) => {
     const next = new URLSearchParams(params);
@@ -124,6 +129,7 @@ export function AppAccounts({
     <ErrorNote error={error || failure} />
     <DataTable
       fill
+      loading={loading}
       rows={rows}
       rowKey={(a) => a.name}
       onRowClick={(a) => setSelectedAccount(a)}

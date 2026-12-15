@@ -58,8 +58,12 @@ export function Servers() {
   };
 
   useEffect(() => {
-    if (searchParams.get("add") === "1") setAdding(true);
-  }, [searchParams]);
+    if (searchParams.get("add") !== "1") return;
+    setAdding(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("add");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const params = new URLSearchParams(search);
   const top = !name && params.get("view") === "top";
@@ -243,9 +247,11 @@ export function Servers() {
         open={adding}
         onClose={() => {
           setAdding(false);
-          const next = new URLSearchParams(searchParams);
-          next.delete("add");
-          setSearchParams(next);
+          if (searchParams.has("add")) {
+            const next = new URLSearchParams(searchParams);
+            next.delete("add");
+            setSearchParams(next, { replace: true });
+          }
         }}
       />
 

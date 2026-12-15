@@ -15,7 +15,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
 
-export function Accounts() {
+export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
   const { data, error, refresh } = usePoll<AccountView[]>(
     "/api/accounts",
     30000,
@@ -111,7 +111,8 @@ export function Accounts() {
         <CardsSkeleton count={1} />
       ) : (
         <DataTable
-          title={`厂商账号（${data.length}）`}
+          fill
+          title={toolbarPrefix ?? `厂商账号（${data.length}）`}
           actions={
             <Button size="sm" onClick={() => setAdding(true)}>
               <PlusIcon />
@@ -123,7 +124,6 @@ export function Accounts() {
           cols={cols}
           onRowClick={(a) => setSelectedName(a.name)}
           empty="还没有厂商账号"
-          fill={false}
         />
       )}
       <Sheet open={!!active} onOpenChange={(o) => !o && setSelectedName(null)}>

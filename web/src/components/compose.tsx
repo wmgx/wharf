@@ -32,10 +32,10 @@ export function MirrorHint({ server, images }: { server?: ServerView; images: st
 }
 
 /** 新建和编辑共用：高亮编辑框 + YAML 语法报错 + 识别到的挂载。 */
-export function ComposeField({ info, ...editor }: { id?: string; value: string; onChange: (v: string) => void; placeholder?: string; info: ComposeInfo }) {
+export function ComposeField({ info, heightClass = "h-[26rem]", ...editor }: { id?: string; value: string; onChange: (v: string) => void; placeholder?: string; heightClass?: string; info: ComposeInfo }) {
   return (
     <>
-      <CodeEditor lang="yaml" secrets className="min-h-48" {...editor} />
+      <CodeEditor lang="yaml" secrets heightClass={heightClass} {...editor} />
       {info.errors.length > 0 && (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs text-destructive">
           Compose YAML 语法有误：{info.errors[0]}

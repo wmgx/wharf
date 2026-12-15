@@ -69,53 +69,56 @@ export function HostSessions({ server }: { server: string }) {
     }
   };
 
-  return (
-    <div className="grid gap-2">
-      <div className="flex flex-wrap items-center gap-1">
-        {names.map((name) => {
-          const attached = data?.find((s) => s.name === name)?.attached ?? 0;
-          return (
-            <div
-              key={name}
-              className={cn(
-                "group flex items-center rounded-md border text-sm transition-colors",
-                name === active ? "bg-card font-medium shadow-xs" : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
+  const sessionTabs = (
+    <div className="flex flex-wrap items-center gap-1 min-w-0">
+      {names.map((name) => {
+        const attached = data?.find((s) => s.name === name)?.attached ?? 0;
+        return (
+          <div
+            key={name}
+            className={cn(
+              "group flex items-center rounded-md border text-xs transition-colors",
+              name === active ? "bg-background font-medium text-foreground shadow-xs" : "border-transparent text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <button type="button" className="py-0.5 pr-1 pl-2 cursor-pointer" title="双击改名" onClick={() => setCurrent(name)} onDoubleClick={() => rename(name)}>
+              {label(name)}
+              {name !== active && attached > 0 && <span className="ml-1 text-muted-foreground">· 使用中</span>}
+            </button>
+            <Tip text="改名"><button
+              type="button"
+              aria-label={`给${label(name)}改名`}
+              className="grid size-4 place-items-center rounded text-muted-foreground opacity-0 group-hover:opacity-60 hover:bg-accent hover:opacity-100 pointer-coarse:opacity-60 cursor-pointer"
+              onClick={() => rename(name)}
             >
-              <button type="button" className="py-1 pr-1 pl-2.5" title="双击改名" onClick={() => setCurrent(name)} onDoubleClick={() => rename(name)}>
-                {label(name)}
-                {name !== active && attached > 0 && <span className="ml-1 text-xs text-muted-foreground">· 使用中</span>}
-              </button>
-              <Tip text="改名"><button
-                type="button"
-                aria-label={`给${label(name)}改名`}
-                className="grid size-5 place-items-center rounded text-muted-foreground opacity-0 group-hover:opacity-60 hover:bg-accent hover:opacity-100 pointer-coarse:opacity-60"
-                onClick={() => rename(name)}
-              >
-                <PencilIcon className="size-3" />
-              </button></Tip>
-              <Tip text="结束这个会话"><button
-                type="button"
-                aria-label={`结束${label(name)}`}
-                className="mr-1 grid size-5 place-items-center rounded text-muted-foreground opacity-60 hover:bg-accent hover:opacity-100"
-                onClick={() => setClosing(name)}
-              >
-                <XIcon className="size-3.5" />
-              </button></Tip>
-            </div>
-          );
-        })}
-        <button
-          type="button"
-          className="flex items-center gap-1 rounded-md px-2 py-1 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
-          onClick={create}
-        >
-          <PlusIcon className="size-4" />
-          新建会话
-        </button>
-      </div>
+              <PencilIcon className="size-3" />
+            </button></Tip>
+            <Tip text="结束这个会话"><button
+              type="button"
+              aria-label={`结束${label(name)}`}
+              className="mr-0.5 grid size-4 place-items-center rounded text-muted-foreground opacity-60 hover:bg-accent hover:opacity-100 cursor-pointer"
+              onClick={() => setClosing(name)}
+            >
+              <XIcon className="size-3" />
+            </button></Tip>
+          </div>
+        );
+      })}
+      <button
+        type="button"
+        className="flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+        onClick={create}
+      >
+        <PlusIcon className="size-3.5" />
+        新建会话
+      </button>
+    </div>
+  );
+
+  return (
+    <div>
       <ConfirmDialog open={closing !== null} title={`结束「${label(closing ?? DEFAULT)}」？`} onCancel={() => setClosing(null)} onConfirm={() => closing && close(closing)}>里面还在运行的程序会一起结束。</ConfirmDialog>
-      <Terminal key={active} name={server} target="host" session={active} title={`${server} · ${label(active)}`} onConnected={refresh} />
+      <Terminal key={active} name={server} target="host" session={active} headerExtra={sessionTabs} onConnected={refresh} />
     </div>
   );
 }

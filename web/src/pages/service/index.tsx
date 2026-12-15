@@ -154,6 +154,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           ["目标容器", "container"],
           ["环境变量", "env"],
           ["自引用", "self_refs"],
+          ["健康检查", "monitor"],
           ["配置文件", "files"],
           ["资源上限", "limits"],
           ["组件资源上限", "container_limits"],
@@ -648,7 +649,12 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         </TabsContent>
 
         <TabsContent value="metrics">
-          <ServiceMetricsTab svc={svc} onJumpSettings={(secId) => setTab("settings", secId)} />
+          <ServiceMetricsTab
+            svc={svc}
+            monitorDraft={draft.monitor}
+            onChangeMonitor={(monitor) => set({ monitor })}
+            onJumpSettings={(secId) => setTab("settings", secId)}
+          />
         </TabsContent>
 
         <TabsContent value="history">

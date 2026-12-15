@@ -187,6 +187,31 @@ export default function Terminal({
   useEffect(() => {
     const el = root.current;
     if (!el) return;
+    if (fullScreen) {
+      el.style.height = "";
+      return;
+    }
+    const updateHeight = () => {
+      const top = el.getBoundingClientRect().top;
+      const draftBar = document.getElementById("wharf-global-draft-bar")?.offsetHeight ?? 0;
+      const h = Math.max(240, Math.floor(window.innerHeight - top - draftBar - 20));
+      el.style.height = `${h}px`;
+      scheduleFit();
+    };
+    updateHeight();
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(document.body);
+    window.addEventListener("resize", updateHeight);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", updateHeight);
+      el.style.height = "";
+    };
+  }, [fullScreen, scheduleFit]);
+
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
     if (!fullScreen) {
       scheduleFit();
       return;
@@ -257,7 +282,10 @@ export default function Terminal({
   return (
     <div
       ref={root}
-      className={cn("overflow-hidden bg-card", fullScreen ? "fixed z-50 flex flex-col" : "rounded-xl border")}
+      className={cn(
+        "overflow-hidden bg-card flex flex-col",
+        fullScreen ? "fixed z-50" : "fill-log rounded-xl border",
+      )}
     >
       <div className="flex min-h-10 flex-wrap items-center gap-2 border-b px-2 py-1.5 text-xs text-muted-foreground">
         {onBack && (
@@ -297,7 +325,7 @@ export default function Terminal({
           )}
         </div>
       </div>
-      <div ref={box} className={cn("overscroll-contain bg-[#171717] p-2", fullScreen ? "min-h-0 flex-1" : "h-[calc(100svh-16rem)] min-h-80")} />
+      <div ref={box} className="overscroll-contain bg-[#171717] p-2 min-h-0 flex-1" />
       <div className="flex shrink-0 gap-1 overflow-x-auto border-t bg-muted/40 p-1.5 text-foreground pointer-fine:hidden">
         <TerminalKey label="Esc" onPress={() => sendKey("\x1b")} />
         <TerminalKey label="Tab" onPress={() => sendKey("\t")} />

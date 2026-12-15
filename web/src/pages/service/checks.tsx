@@ -16,17 +16,25 @@ export function ServiceChecks({
   kind,
   inDialog = false,
   onClose,
+  initialMonitor,
+  onSaveMonitor,
 }: {
   svc: ServiceView;
   kind: "monitor" | "backup";
   inDialog?: boolean;
   onClose?: () => void;
+  initialMonitor?: ServiceSpec["monitor"];
+  onSaveMonitor?: (monitor: ServiceSpec["monitor"]) => void;
 }) {
-  const { draft, set, reset, dirty } = useDraft(svc.spec);
+  const { draft, set, reset, dirty } = useDraft(
+    inDialog && initialMonitor !== undefined ? { ...svc.spec, monitor: initialMonitor } : svc.spec,
+  );
   const actions = useActions();
   const { status } = useStatus();
   const [expect, setExpect] = useState(draft.monitor?.expect?.toString() ?? "");
-  useEffect(() => { setExpect(svc.spec.monitor?.expect?.toString() ?? ""); }, [svc.spec.monitor?.expect]);
+  useEffect(() => {
+    setExpect((inDialog ? initialMonitor : svc.spec.monitor)?.expect?.toString() ?? "");
+  }, [inDialog, initialMonitor, svc.spec.monitor]);
   const monitor = draft.monitor;
   const ports = (draft.ports ?? []).filter((p) => !p.udp);
   const servers = serverOptions((status?.servers ?? []).filter((s) => s.joined && s.name !== svc.spec.server));
@@ -37,6 +45,11 @@ export function ServiceChecks({
   if (kind === "backup" && !hasData) return null;
 
   const submitMonitor = () => {
+    if (onSaveMonitor) {
+      onSaveMonitor(draft.monitor);
+      onClose?.();
+      return;
+    }
     onClose?.();
     actions.plan({ title: `修改 ${svc.name}`, changes: [{ op: "upsert_service", name: svc.name, spec: { ...svc.spec, monitor: draft.monitor } }] });
   };
@@ -113,7 +126,7 @@ export function ServiceChecks({
             disabled={!dirty(["monitor"]) || !valid}
             onClick={submitMonitor}
           >
-            预览改动
+            {onSaveMonitor ? "保存" : "预览改动"}
           </Button>
         </DialogFooter>
       </div>

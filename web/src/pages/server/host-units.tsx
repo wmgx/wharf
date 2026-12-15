@@ -9,7 +9,8 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { CodeBlock, Empty, ErrorNote, StatusBadge } from "@/components/common";
-import { Panel } from "@/components/kit";
+import { DataTable } from "@/components/DataTable";
+import { EmptyState } from "@/components/EmptyState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +25,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 
 type HostUnit = {
@@ -59,6 +61,7 @@ export function ServerHostUnits({
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState<string | null>(null);
+  const [selectedUnit, setSelectedUnit] = useState<string | null>(null);
   const [logs, setLogs] = useState<{ unit: string; text: string | null } | null>(
     null,
   );
@@ -125,145 +128,241 @@ export function ServerHostUnits({
 
   if (!online) return <Empty>服务器离线，读不到宿主机程序</Empty>;
 
+  const active = selectedUnit ? data?.find((u) => u.unit === selectedUnit) ?? null : null;
+
   return (
     <>
-      <div className="mb-3 flex items-center justify-end gap-2">
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={loading}
-          onClick={() => void load()}
-        >
-          <RefreshCwIcon className={loading ? "animate-spin" : undefined} />
-          重新读取
-        </Button>
-      </div>
       <ErrorNote error={error} />
-      {!data ? (
-        loading && <Skeleton className="h-40 rounded-xl" />
-      ) : data.length === 0 ? (
-        <Empty>没有发现自建 systemd 单元</Empty>
-      ) : (
-        <div className="grid gap-3">
-          {data.map((u) => (
-            <Panel key={u.unit} className="p-4">
+      <DataTable
+        fill
+        loading={loading && !data}
+        title={`宿主机单元（${data?.length ?? 0}）`}
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <RefreshCwIcon className={loading ? "animate-spin" : undefined} />
+            重新读取
+          </Button>
+        }
+        rows={data ?? []}
+        rowKey={(u) => u.unit}
+        onRowClick={(u) => setSelectedUnit(u.unit)}
+        empty={<EmptyState title="没有发现自建 systemd 单元" />}
+        cols={[
+          {
+            key: "unit",
+            header: "服务单元",
+            cell: (u) => (
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono font-medium">
+                    {u.unit.replace(/\.service$/, "")}
+                  </span>
+                  {u.gateway && <Badge variant="outline">入口</Badge>}
+                  {u.watched && <Badge variant="secondary">已接管</Badge>}
+                </div>
+                {u.description && (
+                  <div className="text-meta text-muted-foreground truncate max-w-80">
+                    {u.description}
+                  </div>
+                )}
+              </div>
+            ),
+          },
+          {
+            key: "state",
+            header: "状态",
+            cell: (u) => (
+              <StatusBadge
+                tone={
+                  u.state === "running"
+                    ? "ok"
+                    : u.state === "failed"
+                      ? "bad"
+                      : "warn"
+                }
+              >
+                {u.state === "running" ? "运行中" : u.state}
+              </StatusBadge>
+            ),
+          },
+          {
+            key: "memory",
+            header: "内存",
+            className: "font-mono text-meta tabular-nums",
+            cell: (u) => mb(u.memory) ?? "-",
+          },
+          {
+            key: "since",
+            header: "启动时间",
+            show: "hidden lg:table-cell",
+            className: "text-meta text-muted-foreground whitespace-nowrap",
+            cell: (u) => u.since ?? "-",
+          },
+          {
+            key: "network",
+            header: "监听与域名",
+            show: "hidden md:table-cell",
+            cell: (u) => (
+              <div className="space-y-0.5 font-mono text-meta max-w-72">
+                {Boolean(u.listens?.length) && (
+                  <div className="text-muted-foreground truncate">
+                    {u.listens!.join(" · ")}
+                  </div>
+                )}
+                {Boolean(u.domains?.length) && (
+                  <div className="flex flex-wrap gap-x-2" onClick={(e) => e.stopPropagation()}>
+                    {u.domains!.map((d) => (
+                      <a
+                        key={d}
+                        href={`https://${d}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-primary hover:underline"
+                      >
+                        {d}
+                      </a>
+                    ))}
+                  </div>
+                )}
+                {!u.listens?.length && !u.domains?.length && (
+                  <span className="text-muted-foreground">-</span>
+                )}
+              </div>
+            ),
+          },
+          {
+            key: "actions",
+            header: "操作",
+            right: true,
+            bare: true,
+            cell: (u) => (
+              <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void openLogs(u.unit)}
+                >
+                  <FileTextIcon className="size-3.5" />
+                  日志
+                </Button>
+                <Button
+                  variant={u.watched ? "ghost" : "outline"}
+                  size="xs"
+                  onClick={() => void watch(u)}
+                >
+                  {u.watched ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                  {u.watched ? "取消接管" : "接管"}
+                </Button>
+                <DropdownMenu modal={false}>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      disabled={acting?.startsWith(`${u.unit}:`)}
+                      aria-label={`${u.unit} 控制操作`}
+                    >
+                      <MoreHorizontalIcon className="size-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem onSelect={() => void unitAction(u.unit, "restart")}>
+                      重启单元
+                    </DropdownMenuItem>
+                    {u.state === "running" ? (
+                      <DropdownMenuItem onSelect={() => void unitAction(u.unit, "stop")}>
+                        停止单元
+                      </DropdownMenuItem>
+                    ) : (
+                      <DropdownMenuItem onSelect={() => void unitAction(u.unit, "start")}>
+                        启动单元
+                      </DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            ),
+          },
+        ]}
+      />
+
+      <Sheet open={Boolean(active)} onOpenChange={(o) => !o && setSelectedUnit(null)}>
+        <SheetContent className="w-full sm:max-w-lg overflow-y-auto p-5">
+          {active && (
+            <div className="space-y-4">
+              <SheetHeader className="p-0">
+                <SheetTitle className="font-mono">
+                  {active.unit.replace(/\.service$/, "")}
+                </SheetTitle>
+              </SheetHeader>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-sm font-semibold">
-                  {u.unit.replace(/\.service$/, "")}
-                </span>
                 <StatusBadge
                   tone={
-                    u.state === "running"
+                    active.state === "running"
                       ? "ok"
-                      : u.state === "failed"
+                      : active.state === "failed"
                         ? "bad"
                         : "warn"
                   }
                 >
-                  {u.state === "running" ? "运行中" : u.state}
+                  {active.state === "running" ? "运行中" : active.state}
                 </StatusBadge>
-                {u.gateway && <Badge variant="outline">入口</Badge>}
-                {u.watched && <Badge variant="secondary">已接管</Badge>}
-                <span className="truncate text-xs text-muted-foreground">
-                  {u.description}
-                </span>
-                <span className="ml-auto flex items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => void openLogs(u.unit)}
-                  >
-                    <FileTextIcon />
-                    日志
-                  </Button>
-                  <Button
-                    variant={u.watched ? "ghost" : "outline"}
-                    size="xs"
-                    onClick={() => void watch(u)}
-                  >
-                    {u.watched ? <EyeOffIcon /> : <EyeIcon />}
-                    {u.watched ? "取消接管" : "接管"}
-                  </Button>
-                  <DropdownMenu modal={false}>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        disabled={acting?.startsWith(`${u.unit}:`)}
-                        aria-label={`${u.unit} 控制操作`}
-                      >
-                        <MoreHorizontalIcon className="size-3.5" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onSelect={() => void unitAction(u.unit, "restart")}
-                      >
-                        重启单元
-                      </DropdownMenuItem>
-                      {u.state === "running" ? (
-                        <DropdownMenuItem
-                          onSelect={() => void unitAction(u.unit, "stop")}
-                        >
-                          停止单元
-                        </DropdownMenuItem>
-                      ) : (
-                        <DropdownMenuItem
-                          onSelect={() => void unitAction(u.unit, "start")}
-                        >
-                          启动单元
-                        </DropdownMenuItem>
-                      )}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </span>
+                {active.gateway && <Badge variant="outline">入口</Badge>}
+                {active.watched && <Badge variant="secondary">已接管</Badge>}
               </div>
-              <dl className="mt-3 grid grid-cols-[72px_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-                {u.command && <Item k="启动命令" v={u.command} mono />}
-                {u.working_dir && <Item k="工作目录" v={u.working_dir} mono />}
-                {(u.user || u.memory) && (
-                  <Item
-                    k="运行"
-                    v={[
-                      u.user && `用户 ${u.user}`,
-                      mb(u.memory) && `内存 ${mb(u.memory)}`,
-                      u.since && `自 ${u.since}`,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  />
+              <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+                {active.description && <Item k="描述" v={active.description} />}
+                {active.command && <Item k="启动命令" v={active.command} mono />}
+                {active.working_dir && <Item k="工作目录" v={active.working_dir} mono />}
+                {active.user && <Item k="用户" v={active.user} mono />}
+                {mb(active.memory) && <Item k="内存" v={mb(active.memory)!} mono />}
+                {active.since && <Item k="启动自" v={active.since} />}
+                {Boolean(active.listens?.length) && (
+                  <Item k="监听" v={active.listens!.join("  ")} mono />
                 )}
-                {Boolean(u.listens?.length) && (
-                  <Item k="监听" v={u.listens!.join("  ")} mono />
+                {active.unit_file && <Item k="unit 文件" v={active.unit_file} mono />}
+                {Boolean(active.configs?.length) && (
+                  <Item k="配置" v={active.configs!.join("  ")} mono />
                 )}
-                {Boolean(u.domains?.length) && (
-                  <>
-                    <dt className="text-muted-foreground">域名</dt>
-                    <dd className="flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
-                      {u.domains!.map((d) => (
-                        <a
-                          key={d}
-                          href={`https://${d}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-primary hover:underline"
-                        >
-                          {d}
-                        </a>
-                      ))}
-                    </dd>
-                  </>
-                )}
-                {u.unit_file && <Item k="unit 文件" v={u.unit_file} mono />}
-                {Boolean(u.configs?.length) && (
-                  <Item k="配置" v={u.configs!.join("  ")} mono />
+                {Boolean(active.env_files?.length) && (
+                  <Item k="环境文件" v={active.env_files!.join("  ")} mono />
                 )}
               </dl>
-            </Panel>
-          ))}
-        </div>
-      )}
+              <div className="flex flex-wrap gap-2 pt-2 border-t">
+                <Button size="sm" variant="outline" onClick={() => void openLogs(active.unit)}>
+                  查看日志
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => void watch(active)}>
+                  {active.watched ? "取消接管" : "接管"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={acting?.startsWith(`${active.unit}:`)}
+                  onClick={() => void unitAction(active.unit, "restart")}
+                >
+                  重启
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={acting?.startsWith(`${active.unit}:`)}
+                  onClick={() =>
+                    void unitAction(active.unit, active.state === "running" ? "stop" : "start")
+                  }
+                >
+                  {active.state === "running" ? "停止" : "启动"}
+                </Button>
+              </div>
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={Boolean(logs)} onOpenChange={(o) => !o && setLogs(null)}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-4xl">

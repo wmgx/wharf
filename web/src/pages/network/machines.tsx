@@ -3,9 +3,10 @@ import { Fragment, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
-import { Dot, MODES, SectionTitle, StatusBadge, ago, useClickable } from "@/components/common";
+import { Dot, MODES, StatusBadge, ago, useClickable } from "@/components/common";
 import { Panel, Tip } from "@/components/kit";
 import { TailscaleDialog } from "@/components/tailscale-setup";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -23,8 +24,8 @@ export function PairTable({ items, server, net }: { items: Pair[]; server?: stri
   const clickable = useClickable();
 
   return (
-    <Panel className="overflow-x-auto">
-      <Table>
+    <Panel className="overflow-hidden">
+      <Table containerClassName="table-scroll">
         <TableHeader>
           <TableRow>
             <TableHead>{server ? "服务器" : "链路"}</TableHead>
@@ -133,6 +134,9 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
   const bad = all.filter((p) => p.tone === "bad");
   const warning = all.filter((p) => p.tone === "warn");
   const idle = all.filter((p) => p.tone === "idle");
+  const hasTailnet = net.servers.some((s) => s.tailnet_ip || s.mode === "tailscale");
+  const directRatio =
+    all.length > 0 ? Math.round(((all.length - (net.tailnet_relays?.length ?? 0)) / all.length) * 100) : 100;
   const descriptions = bad
     .flatMap((p) => [
       [p.a, p.b, p.ab] as const,
@@ -180,8 +184,13 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
               <Dot tone={tone} />
               <span>{text}</span>
             </span>
+            {hasTailnet && (
+              <Badge variant="secondary" className="text-[11px]">
+                Tailscale · 直连 {directRatio}%
+              </Badge>
+            )}
             <span className="text-meta text-muted-foreground">
-              · {latest ? `上次检查 ${ago(latest)}` : "还没检查过"}
+              {latest ? `上次检查 ${ago(latest)}` : "还没检查过"}
             </span>
           </div>
           {descriptions.length > 0 && (
@@ -207,17 +216,17 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
       <Card className="gap-0">
         <CardHeader className="px-5 pt-4 pb-3">
           <CardTitle className="text-body font-medium flex items-center gap-2">
-            <span>机器节点</span>
+            <span>组网节点连通状态</span>
             <span className="text-meta font-normal text-muted-foreground tabular-nums">{net.servers.length}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="px-5 pb-4 md:p-0">
           {/* 移动端 390px 卡片 */}
-          <div className="grid gap-2.5 md:hidden">
+          <div className="grid gap-2.5 md:hidden max-h-96 overflow-y-auto">
             {net.servers.map((s) => (
               <Link
                 key={s.name}
-                to={`/servers/${encodeURIComponent(s.name)}?tab=network`}
+                to={`/servers/${encodeURIComponent(s.name)}?sub=network`}
                 className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs hover:bg-accent/40"
               >
                 <div className="flex items-center justify-between gap-2">
@@ -229,7 +238,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-muted-foreground">
                   <div>接入：{MODES[s.mode]}</div>
-                  <div className="font-mono break-all">内网：{s.private_ip ?? "-"}</div>
+                  <div className="font-mono break-all">内网：{s.tailnet_ip ?? s.private_ip ?? "-"}</div>
                   <div className="col-span-2 font-mono break-all">公网：{s.public_ip ?? "-"}</div>
                 </div>
               </Link>
@@ -237,39 +246,45 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
           </div>
 
           {/* 桌面端表格 */}
-          <div className="hidden overflow-x-auto border-t md:block">
-            <Table>
+          <div className="hidden border-t md:block">
+            <Table containerClassName="table-scroll">
               <TableHeader>
                 <TableRow>
                   <TableHead>服务器</TableHead>
                   <TableHead>状态</TableHead>
-                  <TableHead>接入方式</TableHead>
-                  <TableHead>内网地址</TableHead>
+                  <TableHead>接入模式</TableHead>
+                  <TableHead>组网 / 内网 IP</TableHead>
                   <TableHead>公网 IP</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {net.servers.map((s) => (
-                  <TableRow
-                    key={s.name}
-                    className="cursor-pointer"
-                    {...clickable({ to: `/servers/${encodeURIComponent(s.name)}?tab=network` })}
-                  >
-                    <TableCell className="font-mono font-medium">{s.name}</TableCell>
-                    <TableCell>
-                      <span className="inline-flex items-center gap-2">
-                        <Dot tone={s.online ? "ok" : "idle"} />
-                        {s.online ? "在线" : "离线"}
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      {MODES[s.mode]}{" "}
-                      {!s.configured && <span className="text-xs text-muted-foreground">自动</span>}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">{s.private_ip ?? "-"}</TableCell>
-                    <TableCell className="font-mono text-xs">{s.public_ip ?? "-"}</TableCell>
-                  </TableRow>
-                ))}
+                {net.servers.map((s) => {
+                  const relayed = net.tailnet_relays?.some((r) => r.from === s.name || r.to === s.name);
+                  return (
+                    <TableRow
+                      key={s.name}
+                      className="cursor-pointer"
+                      {...clickable({ to: `/servers/${encodeURIComponent(s.name)}?sub=network` })}
+                    >
+                      <TableCell className="font-mono font-medium">{s.name}</TableCell>
+                      <TableCell>
+                        <span className="inline-flex items-center gap-2">
+                          <Dot tone={s.online ? "ok" : "idle"} />
+                          {s.online ? "在线" : "离线"}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{MODES[s.mode]}</span>
+                          {!s.configured && <span className="text-xs text-muted-foreground">自动</span>}
+                          {relayed && <Badge variant="outline" className="text-[10px]">DERP 中继</Badge>}
+                        </span>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{s.tailnet_ip ?? s.private_ip ?? "-"}</TableCell>
+                      <TableCell className="font-mono text-xs">{s.public_ip ?? "-"}</TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
@@ -280,7 +295,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
       {net.servers.length > 1 && (
         <Card className="gap-0">
           <CardHeader className="px-5 pt-4 pb-3">
-            <CardTitle className="text-body font-medium">互通延迟矩阵</CardTitle>
+            <CardTitle className="text-body font-medium">节点间延迟</CardTitle>
           </CardHeader>
           <CardContent className="px-5 pb-4 overflow-x-auto">
             <table className="w-full min-w-[480px] text-xs">
@@ -310,7 +325,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                       const msMatch = state.tone === "ok" ? state.text.match(/^(\d+)\s*ms$/) : null;
                       const highLatency = msMatch ? Number(msMatch[1]) >= 100 : false;
                       return (
-                        <td key={to.name} className="px-2 py-2 text-center">
+                        <td key={to.name} className="px-1.5 py-1.5 text-center">
                           <button
                             type="button"
                             aria-label={`${from.name} 到 ${to.name} · ${state.text}`}
@@ -319,7 +334,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                               next.set("link", `${from.name}~${to.name}`);
                               setParams(next);
                             }}
-                            className={`inline-block rounded-md px-2 py-0.5 font-mono transition hover:opacity-80 cursor-pointer ${
+                            className={`w-full rounded-md px-2 py-1 font-mono transition hover:opacity-80 cursor-pointer ${
                               state.tone === "bad"
                                 ? "bg-destructive/10 text-destructive"
                                 : state.tone === "warn" || highLatency
@@ -342,14 +357,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
         </Card>
       )}
 
-      <AccessControl>
-        {all.length > 0 && (
-          <>
-            <SectionTitle count={all.length}>链路详情</SectionTitle>
-            <PairTable items={all} net={net} />
-          </>
-        )}
-      </AccessControl>
+      <AccessControl />
 
       <TailscaleDialog open={setup} onClose={() => setSetup(false)} />
     </div>

@@ -14,6 +14,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
+import { ExternalServices } from "@/pages/settings/external-status";
 import type {
   CertBoardItem,
   CertBoardView,
@@ -262,6 +263,10 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
               </Card>
             </>
           )}
+
+          <div className="space-y-2 pt-2">
+            <ExternalServices />
+          </div>
         </div>
       )}
 

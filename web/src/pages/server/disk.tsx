@@ -7,13 +7,6 @@ import { ago, Empty } from "@/components/common";
 import { Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogBody,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   Table,
   TableBody,
   TableCell,
@@ -81,7 +74,6 @@ export function ServerDisk({
   const actions = useActions();
 
   const [busyMeasure, setBusyMeasure] = useState(false);
-  const [showImages, setShowImages] = useState(false);
 
   const measure = async () => {
     setBusyMeasure(true);
@@ -105,9 +97,6 @@ export function ServerDisk({
             : "尚未测量"}
         </span>
         <div className="ml-auto flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" disabled={!online} onClick={() => setShowImages(true)}>
-            镜像明细
-          </Button>
           <Button variant="outline" size="sm" disabled={!online} onClick={() => actions.prune(server)}>
             <Trash2Icon className="size-3.5" />
             预览磁盘清理
@@ -179,16 +168,10 @@ export function ServerDisk({
         </Panel>
       )}
 
-      <Dialog open={showImages} onOpenChange={setShowImages}>
-        <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
-          <DialogHeader className="border-b px-5 py-4 pr-12 text-left">
-            <DialogTitle>镜像明细 · {server}</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="sm:p-5">
-            {showImages && <ImageTop server={server} />}
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+      <div className="space-y-2 pt-2">
+        <div className="text-body font-medium">镜像列表与清理</div>
+        <ImageTop server={server} />
+      </div>
     </div>
   );
 }

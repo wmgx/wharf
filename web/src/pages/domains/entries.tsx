@@ -101,6 +101,7 @@ export function Entries() {
         <Empty action={add}>还没有入口</Empty>
       ) : (
         <DataTable
+          fill
           rows={gateways}
           rowKey={(g) => g.name}
           cols={cols}

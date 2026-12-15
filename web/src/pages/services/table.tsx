@@ -326,7 +326,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
         )}
       </div>
 
-      <div className="hidden md:block rounded-xl border bg-card table-scroll">
+      <div className="hidden md:block rounded-xl border bg-card table-scroll table-fill">
         <table className="w-full table-fixed min-w-[704px] text-body text-left">
           <thead className="text-body text-muted-foreground">
             <tr className="border-b">

@@ -1,4 +1,4 @@
-import { PlusIcon } from "lucide-react";
+import { FileTextIcon, PlusIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, usePoll } from "@/api";
@@ -9,26 +9,24 @@ import { Segmented } from "@/components/fields";
 import { HostSessions } from "@/components/host-sessions";
 import { useDraft } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
-import { OpBar, serverOps } from "@/components/ops";
+import { OpBar, serverOps, type Op } from "@/components/ops";
 import { StickyHead } from "@/components/StickyHead";
 import { Tag } from "@/components/StatusBits";
 import { ServiceUsage } from "@/components/usage";
 import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { HostInfo, NetProbeReport, ServerView } from "@/types";
-import { Input } from "@/components/ui/input";
-import { Panel } from "@/components/kit";
-import { SectionTitle } from "@/components/common";
+import type { HostInfo, ServerView } from "@/types";
 import { ServerDisk } from "./disk";
 import { ServerExposure } from "./exposure";
 import { type Traffic, uptime } from "./format";
 import { ServerHostUnits } from "./host-units";
 import { ServerLinks } from "./links";
 import { Overview } from "./overview";
-import { NetworkSettings, SettingsForm, type ServerSettingsDraft } from "./settings";
+import { SettingsForm, type ServerSettingsDraft } from "./settings";
 import { SshLogins, SystemDisk, SystemInfo } from "./system";
 
 type ServerTab =
@@ -120,70 +118,6 @@ export function ServerDetail() {
   return <ServerDetailBody key={server.name} server={server} />;
 }
 
-function ServerProbeCard({ server, online }: { server: string; online: boolean }) {
-  const [target, setTarget] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [res, setRes] = useState<NetProbeReport | null>(null);
-  const [err, setErr] = useState<unknown>(null);
-
-  const run = async () => {
-    const t = target.trim();
-    if (!t) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      setRes(
-        await api.post<NetProbeReport>(
-          `/api/servers/${encodeURIComponent(server)}/probe`,
-          { target: t },
-        ),
-      );
-    } catch (e) {
-      setErr(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-      <SectionTitle>从该节点发起网络探测</SectionTitle>
-      <Panel className="space-y-3 p-4">
-        <form
-          className="flex flex-wrap items-center gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void run();
-          }}
-        >
-          <Input
-            value={target}
-            onChange={(e) => setTarget(e.target.value)}
-            placeholder="https://example.com 或 host:port"
-            className="min-w-56 flex-1 font-mono text-xs"
-          />
-          <Button type="submit" size="sm" variant="outline" disabled={!online || busy || !target.trim()}>
-            {busy ? "探测中…" : "发起探测"}
-          </Button>
-        </form>
-        <ErrorNote error={err} />
-        {res && (
-          <div className="flex flex-wrap items-center gap-2 text-body">
-            <StatusBadge tone={res.ok ? "ok" : "bad"}>
-              {res.ok ? "可达" : "失败"}
-            </StatusBadge>
-            <span className="font-mono">{res.target}</span>
-            <span className="text-muted-foreground tabular-nums">{res.elapsed_ms} ms</span>
-            {(res.hint || res.error?.detail) && (
-              <span className="text-muted-foreground">{res.hint ?? res.error?.detail}</span>
-            )}
-          </div>
-        )}
-      </Panel>
-    </div>
-  );
-}
-
 function ServerDetailBody({ server }: { server: ServerView }) {
   const { status } = useStatus();
   const actions = useActions();
@@ -215,7 +149,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
         : "overview";
   const procsSub: "units" | "exposure" =
     rawTab === "exposure" || rawSub === "exposure" ? "exposure" : "units";
-  const termSub: "shell" | "logs" = rawSub === "logs" ? "logs" : "shell";
+  const [logsOpen, setLogsOpen] = useState(() => rawSub === "logs");
 
   const setTab = useCallback(
     (nextTab: ServerTab, sub?: string) => {
@@ -230,10 +164,24 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const host = useHostInfo(server.name, server.online);
   const traffic = useTraffic(server.name);
   const { data: agentLogs } = usePoll<{ lines?: string[]; log?: string }>(
-    tab === "terminal" && termSub === "logs"
+    logsOpen
       ? `/api/servers/${encodeURIComponent(server.name)}/agent-logs`
       : null,
     15000,
+  );
+  const pageOps = useMemo<Op<ServerView>[]>(
+    () => [
+      ...serverOps,
+      {
+        id: "agent-logs",
+        label: "查看 Agent 日志",
+        icon: FileTextIcon,
+        group: "more",
+        show: (s) => s.online,
+        run: () => setLogsOpen(true),
+      },
+    ],
+    [],
   );
 
   const [resetKey, setResetKey] = useState(0);
@@ -245,7 +193,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
     () =>
       (
         [
-          ["网络", ["public_ip", "lan_addrs"]],
+          ["网络与接入", ["network_mode", "public_ip", "lan_addrs"]],
           ["访问外网", ["via", "egress", "git_proxy", "pull_proxy", "github_mirror"]],
           ["部署与镜像源", ["registry_mirrors", "mirrors_only", "build_env"]],
           ["流量与续费", ["traffic_quota_gb", "traffic_reset_day", "renew_at"]],
@@ -375,7 +323,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
                 部署服务
               </Button>
               <OpBar
-                ops={serverOps}
+                ops={pageOps}
                 target={server}
                 label={`${server.name} 的操作`}
               />
@@ -400,16 +348,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
                     ["overview", "概览"],
                     ["metrics", "监控"],
                     ["network", "网络"],
-                  ]}
-                />
-              )}
-              {tab === "terminal" && (
-                <Segmented
-                  value={termSub}
-                  onChange={(v) => setTab("terminal", v === "shell" ? undefined : v)}
-                  options={[
-                    ["shell", "宿主机终端"],
-                    ["logs", "Agent 日志"],
                   ]}
                 />
               )}
@@ -447,11 +385,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
           </div>
         )}
         {overviewSub === "network" && (
-          <div className="space-y-4">
-            <ServerLinks server={server.name} />
-            <ServerProbeCard server={server.name} online={server.online} />
-            <NetworkSettings server={server} />
-          </div>
+          <ServerLinks server={server.name} />
         )}
       </TabsContent>
 
@@ -461,44 +395,51 @@ function ServerDetailBody({ server }: { server: ServerView }) {
       </TabsContent>
 
       <TabsContent value="terminal" className="space-y-4">
-        {termSub === "shell" ? (
-          !server.settings.host_terminal ? (
-            <Empty
-              action={
-                <Button
-                  onClick={() =>
-                    nav(`/servers/${encodeURIComponent(server.name)}?tab=settings#access`)
-                  }
-                >
-                  去开启宿主机终端
-                </Button>
-              }
-            >
-              宿主机终端未开启
-            </Empty>
-          ) : !server.online ? (
-            <Empty>服务器离线</Empty>
-          ) : !server.host_shell ? (
-            <Empty
-              action={
-                <Button onClick={() => actions.upgradeAgent(server.name)}>
-                  升级 Agent
-                </Button>
-              }
-            >
-              当前 Agent 版本不支持宿主机终端
-            </Empty>
-          ) : (
-            <HostSessions server={server.name} />
-          )
-        ) : agentLogs ? (
-          <CodeBlock className="max-h-[65vh] overflow-auto">
-            {agentLogs.log || agentLogs.lines?.join("\n") || "（暂无日志）"}
-          </CodeBlock>
+        {!server.settings.host_terminal ? (
+          <Empty
+            action={
+              <Button
+                onClick={() =>
+                  nav(`/servers/${encodeURIComponent(server.name)}?tab=settings#access`)
+                }
+              >
+                去开启宿主机终端
+              </Button>
+            }
+          >
+            宿主机终端未开启
+          </Empty>
+        ) : !server.online ? (
+          <Empty>服务器离线</Empty>
+        ) : !server.host_shell ? (
+          <Empty
+            action={
+              <Button onClick={() => actions.upgradeAgent(server.name)}>
+                升级 Agent
+              </Button>
+            }
+          >
+            当前 Agent 版本不支持宿主机终端
+          </Empty>
         ) : (
-          <Skeleton className="h-40 rounded-xl" />
+          <HostSessions server={server.name} />
         )}
       </TabsContent>
+
+      <Sheet open={logsOpen} onOpenChange={setLogsOpen}>
+        <SheetContent className="w-full sm:max-w-2xl overflow-y-auto p-5">
+          <SheetHeader className="p-0 pb-3">
+            <SheetTitle>Agent 日志 · {server.name}</SheetTitle>
+          </SheetHeader>
+          {agentLogs ? (
+            <CodeBlock wrap maxHeightClass="max-h-[calc(100vh-8rem)]">
+              {agentLogs.log || agentLogs.lines?.join("\n") || "（暂无日志）"}
+            </CodeBlock>
+          ) : (
+            <Skeleton className="h-40 rounded-xl" />
+          )}
+        </SheetContent>
+      </Sheet>
 
       <TabsContent value="procs" className="space-y-4">
         {procsSub === "units" ? (

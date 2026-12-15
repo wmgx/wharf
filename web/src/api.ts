@@ -168,11 +168,15 @@ export function followLogs(
 
 /** 每个接口最近一次的结果：再次打开页面时先显示它，后台再刷新。 */
 const pollCache = new Map<string, unknown>();
+const pollInflight = new Map<string, Promise<unknown>>();
 
 /** 退出登录时清掉，别把上一次的数据留给下一个会话。 */
-export const clearPollCache = () => pollCache.clear();
+export const clearPollCache = () => {
+  pollCache.clear();
+  pollInflight.clear();
+};
 
-/** 定时拉取一个接口。返回数据、错误和手动刷新。 */
+/** 定时拉取一个接口。返回数据、加载态、错误和手动刷新。 */
 export function usePoll<T>(path: string | null, intervalMs: number | null = 5000) {
   const [data, setData] = useState<T | null>(() => (path ? ((pollCache.get(path) as T) ?? null) : null));
   const [error, setError] = useState<ApiError | null>(null);
@@ -183,19 +187,27 @@ export function usePoll<T>(path: string | null, intervalMs: number | null = 5000
     const p = pathRef.current;
     if (!p) return;
     try {
-      const v = await api.get<T>(p);
+      let req = pollInflight.get(p) as Promise<T> | undefined;
+      if (!req) {
+        req = api.get<T>(p).finally(() => {
+          if (pollInflight.get(p) === req) pollInflight.delete(p);
+        });
+        pollInflight.set(p, req);
+      }
+      const v = await req;
       pollCache.set(p, v);
       if (pathRef.current === p) {
         setData(v);
         setError(null);
       }
     } catch (e) {
-      setError(e as ApiError);
+      if (pathRef.current === p) setError(e as ApiError);
     }
   }, []);
 
   useEffect(() => {
     setData(path ? ((pollCache.get(path) as T) ?? null) : null);
+    setError(null);
     refresh();
     if (!path) return;
     const t = intervalMs === null ? undefined : setInterval(refresh, intervalMs);
@@ -207,5 +219,6 @@ export function usePoll<T>(path: string | null, intervalMs: number | null = 5000
     };
   }, [path, intervalMs, refresh]);
 
-  return { data, error, refresh };
+  const loading = Boolean(path) && data === null && error === null;
+  return { data, loading, error, refresh };
 }

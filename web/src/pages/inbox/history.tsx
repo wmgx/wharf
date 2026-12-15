@@ -62,6 +62,7 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
   return (
     <div className="space-y-3">
       <DataTable
+        fill
         rows={items}
         rowKey={(h) => `${h.at}-${h.source}-${h.title}`}
         cols={cols}

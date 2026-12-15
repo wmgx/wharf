@@ -12,7 +12,7 @@ import {
 } from "@/components/AnchorSettingsLayout";
 import { AppSelect } from "@/components/AppSelect";
 import { CodeBlock } from "@/components/CodeHighlight";
-import { MODES, SectionTitle } from "@/components/common";
+import { ErrorNote, MODES, SectionTitle, StatusBadge } from "@/components/common";
 import {
   Field,
   KvRows,
@@ -20,7 +20,7 @@ import {
   Segmented,
   monoInput,
 } from "@/components/fields";
-import { ConfirmDialog, Panel, SaveBar, useDraft } from "@/components/kit";
+import { ConfirmDialog, Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -35,7 +35,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import type { NetworkMode, NetworkView, ServerView } from "@/types";
+import type { NetProbeReport, NetworkMode, NetworkView, ServerView } from "@/types";
 import { EgressFields } from "./egress";
 import { isPrivate } from "./format";
 
@@ -227,6 +227,10 @@ function SettingsFields({
     }
   };
 
+  const { data: network } = usePoll<NetworkView>("/api/network", 30000);
+  const detected = network?.servers.find((s) => s.name === server.name);
+  const currentMode = detected && !detected.configured ? detected.mode : undefined;
+
   const [toolsEl, setToolsEl] = useState<HTMLElement | null>(null);
   useEffect(() => {
     if (active) setToolsEl(document.getElementById("detail-tab-tools"));
@@ -279,7 +283,7 @@ function SettingsFields({
   }
 
   const sections: AnchorSection[] = [
-    { id: "network", label: "网络", dirty: dirty(["public_ip", "lan_addrs"]) },
+    { id: "network", label: "网络", dirty: dirty(["network_mode", "public_ip", "lan_addrs"]) },
     {
       id: "egress",
       label: "访问外网",
@@ -334,17 +338,21 @@ function SettingsFields({
         <section id="network" className={SERVER_FORM_SECTION}>
           <SectionTitle>网络与地址</SectionTitle>
           <Panel className="divide-y text-body">
-            <Line label="跨机接入方式">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  nav(`/servers/${encodeURIComponent(server.name)}?tab=network`)
-                }
-              >
-                修改接入方式
-              </Button>
+            <Line
+              label={
+                currentMode ? `跨机接入方式（自动检测为 ${MODES[currentMode]}）` : "跨机接入方式"
+              }
+            >
+              <Segmented
+                value={draft.network_mode ?? "auto"}
+                options={[
+                  ["auto", "自动"],
+                  ["tailscale", "Tailscale"],
+                  ["lan", "内网直连"],
+                  ["public", "仅公网"],
+                ]}
+                onChange={(v) => set({ network_mode: v === "auto" ? undefined : v })}
+              />
             </Line>
             <Line label="公网 IP">
               <Input
@@ -401,6 +409,9 @@ function SettingsFields({
               </div>
             </div>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="egress" className={SERVER_FORM_SECTION}>
@@ -455,6 +466,9 @@ function SettingsFields({
               />
             </Line>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="deploy" className={SERVER_FORM_SECTION}>
@@ -583,6 +597,9 @@ function SettingsFields({
               />
             </div>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="traffic" className={SERVER_FORM_SECTION}>
@@ -630,6 +647,9 @@ function SettingsFields({
               />
             </Line>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="agent" className={SERVER_FORM_SECTION}>
@@ -687,6 +707,9 @@ function SettingsFields({
               </Button>
             </Line>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="access" className={SERVER_FORM_SECTION}>
@@ -721,6 +744,9 @@ function SettingsFields({
               />
             </Line>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <section id="danger" className={SERVER_FORM_SECTION}>
@@ -745,6 +771,9 @@ function SettingsFields({
               </span>
             </Line>
           </Panel>
+          <div className="pt-3">
+            <ServerProbeCard server={server.name} online={server.online} />
+          </div>
         </section>
 
         <ConfirmDialog
@@ -877,54 +906,66 @@ function SettingsFields({
   );
 }
 
-export function NetworkSettings({ server }: { server: ServerView }) {
-  const { draft, set, reset, dirty } = useDraft(
-    server.settings as ServerSettingsDraft,
-  );
-  const actions = useActions();
-  const { data: network } = usePoll<NetworkView>("/api/network", 30000);
-  const detected = network?.servers.find((s) => s.name === server.name);
-  const currentMode =
-    detected && !detected.configured ? detected.mode : undefined;
+function ServerProbeCard({ server, online }: { server: string; online: boolean }) {
+  const [target, setTarget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<NetProbeReport | null>(null);
+  const [err, setErr] = useState<unknown>(null);
+
+  const run = async () => {
+    const t = target.trim();
+    if (!t) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      setRes(
+        await api.post<NetProbeReport>(
+          `/api/servers/${encodeURIComponent(server)}/probe`,
+          { target: t },
+        ),
+      );
+    } catch (e) {
+      setErr(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <div className="mt-4">
-      <Panel className="divide-y text-body">
-        <Line
-          label={
-            currentMode ? `接入方式（自动检测为 ${MODES[currentMode]}）` : "接入方式"
-          }
+    <div className="space-y-2">
+      <SectionTitle>从该节点发起网络探测</SectionTitle>
+      <Panel className="space-y-3 p-4">
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run();
+          }}
         >
-          <Segmented
-            value={draft.network_mode ?? "auto"}
-            options={[
-              ["auto", "自动"],
-              ["tailscale", "Tailscale"],
-              ["lan", "内网直连"],
-              ["public", "仅公网"],
-            ]}
-            onChange={(v) => set({ network_mode: v === "auto" ? undefined : v })}
+          <Input
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            placeholder="https://example.com 或 host:port"
+            className="min-w-56 flex-1 font-mono text-xs"
           />
-        </Line>
+          <Button type="submit" size="sm" variant="outline" disabled={!online || busy || !target.trim()}>
+            {busy ? "探测中…" : "发起探测"}
+          </Button>
+        </form>
+        <ErrorNote error={err} />
+        {res && (
+          <div className="flex flex-wrap items-center gap-2 text-body">
+            <StatusBadge tone={res.ok ? "ok" : "bad"}>
+              {res.ok ? "可达" : "失败"}
+            </StatusBadge>
+            <span className="font-mono">{res.target}</span>
+            <span className="text-muted-foreground tabular-nums">{res.elapsed_ms} ms</span>
+            {(res.hint || res.error?.detail) && (
+              <span className="text-muted-foreground">{res.hint ?? res.error?.detail}</span>
+            )}
+          </div>
+        )}
       </Panel>
-      <SaveBar
-        changed={dirty(["network_mode"]) ? ["接入方式"] : []}
-        onReset={reset}
-        onSubmit={() =>
-          actions.plan({
-            title: `设置 ${server.name} 接入方式`,
-            changes: [
-              {
-                op: "update_server",
-                name: server.name,
-                settings: {
-                  ...server.settings,
-                  network_mode: draft.network_mode,
-                },
-              },
-            ],
-          })
-        }
-      />
     </div>
   );
 }

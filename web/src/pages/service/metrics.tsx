@@ -10,33 +10,51 @@ import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useShell } from "@/store/shell-store";
-import type { HeartbeatReportView, ServiceView, TaskView } from "@/types";
+import type { HeartbeatReportView, ServiceSpec, ServiceView, TaskView } from "@/types";
+import { NewTaskDialog } from "@/pages/tasks/form";
 import { ServiceChecks } from "./checks";
 import { LimitsSuggestDialog } from "./limits-suggest";
 
 export function ServiceMetricsTab({
   svc,
+  monitorDraft,
+  onChangeMonitor,
   onJumpSettings,
 }: {
   svc: ServiceView;
+  monitorDraft?: ServiceSpec["monitor"];
+  onChangeMonitor?: (monitor: ServiceSpec["monitor"]) => void;
   onJumpSettings?: (secId: string) => void;
 }) {
   const { guardedNavigate } = useShell();
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState(false);
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
   const hb = svc.spec.heartbeat;
   const { data: reports } = usePoll<HeartbeatReportView[]>(
     hb ? `/api/services/${encodeURIComponent(svc.name)}/heartbeat/reports?limit=15` : null,
     30000,
   );
-  const { data: allTasks } = usePoll<TaskView[]>("/api/tasks", 60000);
+  const { data: allTasks, refresh: refreshTasks } = usePoll<TaskView[]>("/api/tasks", 60000);
   const svcTasks = (allTasks ?? []).filter(
     (t) => "service" in t.spec && t.spec.service === svc.name,
   );
   const logAlerts = svc.spec.log_alerts ?? [];
-  const portChecks = Object.entries(svc.spec.port_checks ?? {});
+  const checkOverrides = svc.spec.port_checks ?? {};
+  const portChecks = [
+    ...new Set([
+      ...(svc.spec.ports ?? [])
+        .filter((p) => {
+          const ov = checkOverrides[p.name];
+          if (ov?.kind === "off") return false;
+          return !p.udp || Boolean(ov);
+        })
+        .map((p) => p.name),
+      ...Object.keys(svc.port_checks ?? {}),
+    ]),
+  ];
 
-  const monitor = svc.spec.monitor;
+  const monitor = onChangeMonitor ? monitorDraft : svc.spec.monitor;
   const monState = svc.monitor;
 
   return (
@@ -127,7 +145,7 @@ export function ServiceMetricsTab({
               {portChecks.length === 0 ? (
                 <span className="text-muted-foreground">未设置</span>
               ) : (
-                portChecks.map(([port]) => {
+                portChecks.map((port) => {
                   const ok = svc.port_checks?.[port];
                   return (
                     <StatusBadge
@@ -152,7 +170,7 @@ export function ServiceMetricsTab({
               variant="ghost"
               size="sm"
               className="text-muted-foreground"
-              onClick={() => guardedNavigate("/tasks?new=1")}
+              onClick={() => setNewTaskOpen(true)}
             >
               <PlusIcon className="size-3.5" />
               新建
@@ -261,9 +279,25 @@ export function ServiceMetricsTab({
           <DialogHeader>
             <DialogTitle>修改健康检查</DialogTitle>
           </DialogHeader>
-          <ServiceChecks svc={svc} kind="monitor" inDialog onClose={() => setMonitorOpen(false)} />
+          <ServiceChecks
+            svc={svc}
+            kind="monitor"
+            inDialog
+            initialMonitor={monitorDraft}
+            onSaveMonitor={onChangeMonitor}
+            onClose={() => setMonitorOpen(false)}
+          />
         </DialogContent>
       </Dialog>
+
+      {newTaskOpen && (
+        <NewTaskDialog
+          server={svc.spec.server}
+          service={svc.name}
+          onClose={() => setNewTaskOpen(false)}
+          onCreated={() => refreshTasks()}
+        />
+      )}
 
       <LimitsSuggestDialog
         svc={svc}

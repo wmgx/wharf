@@ -9,7 +9,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils";
 import type { SecretView } from "@/types";
 
-export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy";
+export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy" | "json";
 
 const C = {
   comment: "text-muted-foreground/80 italic",
@@ -68,6 +68,15 @@ const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
       [/[^=\n]+(?:=|$)/y, "bad"],
     ],
     inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, URL_VAL, BOOL, [/\b\d+(?:\.\d+)?\b/y, "number"]],
+  },
+  json: {
+    inline: [
+      [/"(?:\\.|[^"\\])*"(?=\s*:)/y, "key"],
+      STRING,
+      SECRET,
+      BOOL,
+      [/-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, "number"],
+    ],
   },
 };
 
@@ -163,6 +172,7 @@ export function CodeEditor({
   placeholder,
   secrets = false,
   className,
+  heightClass,
 }: {
   id?: string;
   lang: Lang;
@@ -171,6 +181,7 @@ export function CodeEditor({
   placeholder?: string;
   secrets?: boolean;
   className?: string;
+  heightClass?: string;
 }) {
   const pre = useRef<HTMLPreElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
@@ -208,61 +219,79 @@ export function CodeEditor({
     if (p !== prefix) setPick(0);
   };
 
-  const shared = cn("col-start-1 row-start-1 m-0 min-h-24 w-full whitespace-pre-wrap break-words rounded-md border px-3 py-2 font-mono text-xs leading-5", className);
+  const shared = cn(
+    heightClass ? "absolute inset-0 h-full w-full" : "col-start-1 row-start-1 min-h-24 w-full",
+    "m-0 whitespace-pre-wrap break-words rounded-md border px-3 py-2 font-mono text-xs leading-5",
+    className,
+  );
   return (
-    <div className="grid gap-1.5">
-      <div className="relative grid">
-        <pre ref={pre} aria-hidden className={cn(shared, "pointer-events-none overflow-hidden border-transparent bg-card dark:bg-input/30")}>
-          {highlight(value, lang)}
-          {"\n"}
-        </pre>
-        <textarea
-          ref={area}
-          id={id}
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          value={value}
-          placeholder={placeholder}
-          onChange={(e) => {
-            onChange(e.target.value);
-            track(e.target);
-          }}
-          onSelect={(e) => track(e.currentTarget)}
-          onBlur={() => setTimeout(() => setPrefix(null), 120)}
-          onKeyDown={(e) => {
-            if (options.length) {
-              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    <div className="grid gap-1.5 min-w-0">
+      <div className="relative min-w-0">
+        <div className={cn("relative", heightClass ? cn("overflow-hidden rounded-md", heightClass) : "grid")}>
+          <pre
+            ref={pre}
+            aria-hidden
+            className={cn(
+              shared,
+              "pointer-events-none border-transparent bg-card dark:bg-input/30",
+              heightClass ? "overflow-y-auto overflow-x-hidden [&::-webkit-scrollbar]:hidden [scrollbar-width:none]" : "overflow-hidden",
+            )}
+          >
+            {highlight(value, lang)}
+            {"\n"}
+          </pre>
+          <textarea
+            ref={area}
+            id={id}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            value={value}
+            placeholder={placeholder}
+            onChange={(e) => {
+              onChange(e.target.value);
+              track(e.target);
+            }}
+            onSelect={(e) => track(e.currentTarget)}
+            onBlur={() => setTimeout(() => setPrefix(null), 120)}
+            onKeyDown={(e) => {
+              if (options.length) {
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setPick((p) => (p + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  complete(options[Math.min(pick, options.length - 1)].name);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setPrefix(null);
+                  return;
+                }
+              }
+              // YAML、脚本里 Tab 缩进两格，不跳出输入框。
+              if (e.key === "Tab" && !e.shiftKey && lang !== "env") {
                 e.preventDefault();
-                setPick((p) => (p + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
-                return;
+                const el = e.currentTarget;
+                replaceAt(el.selectionStart, el.selectionEnd, "  ");
               }
-              if (e.key === "Enter" || e.key === "Tab") {
-                e.preventDefault();
-                complete(options[Math.min(pick, options.length - 1)].name);
-                return;
+            }}
+            onScroll={(e) => {
+              if (pre.current) {
+                pre.current.scrollTop = e.currentTarget.scrollTop;
+                pre.current.scrollLeft = e.currentTarget.scrollLeft;
               }
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setPrefix(null);
-                return;
-              }
-            }
-            // YAML、脚本里 Tab 缩进两格，不跳出输入框。
-            if (e.key === "Tab" && !e.shiftKey && lang !== "env") {
-              e.preventDefault();
-              const el = e.currentTarget;
-              replaceAt(el.selectionStart, el.selectionEnd, "  ");
-            }
-          }}
-          onScroll={(e) => {
-            if (pre.current) pre.current.scrollTop = e.currentTarget.scrollTop;
-          }}
-          className={cn(
-            shared,
-            "resize-y border-input bg-transparent text-transparent caret-foreground outline-none selection:bg-primary/25 placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
-          )}
-        />
+            }}
+            className={cn(
+              shared,
+              heightClass ? "resize-none overflow-auto" : "resize-y",
+              "border-input bg-transparent text-transparent caret-foreground outline-none selection:bg-primary/25 placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
+            )}
+          />
+        </div>
         {options.length > 0 && (
           <div className="absolute inset-x-2 top-full z-20 mt-1 grid overflow-hidden rounded-md border bg-popover p-1 text-xs shadow-md">
             {options.map((s, i) => (

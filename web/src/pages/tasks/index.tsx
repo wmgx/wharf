@@ -527,6 +527,7 @@ function TaskOverview({
   if (view === "runtimes") {
     return (
       <DataTable
+        fill
         rows={rows.filter((t) => t.spec.kind === "script" || t.spec.kind === "container")}
         rowKey={(t) => t.name}
         onRowClick={openTask}

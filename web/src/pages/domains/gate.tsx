@@ -27,8 +27,16 @@ import type { AppAccountView, SsoKeysStatusView, SsoRotateKeysResult, SsoTestAll
 
 type GateSub = "accounts" | "keys" | "passes" | "oidc";
 
-function GateKeysPanel({ search, addSignal }: { search: string; addSignal: number }) {
-  const { data, error, refresh } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
+function GateKeysPanel({
+  search,
+  addSignal,
+  onAddConsumed,
+}: {
+  search: string;
+  addSignal: number;
+  onAddConsumed?: () => void;
+}) {
+  const { data, loading, error, refresh } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
   const routes = usePoll<RouteView[]>("/api/routes", 30000).data ?? [];
   const [editing, setEditing] = useState<GateKeyView | "new" | null>(null);
   const [name, setName] = useState("");
@@ -47,8 +55,11 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
   };
 
   useEffect(() => {
-    if (addSignal > 0) edit("new");
-  }, [addSignal]);
+    if (addSignal > 0) {
+      edit("new");
+      onAddConsumed?.();
+    }
+  }, [addSignal, onAddConsumed]);
 
   const kw = search.trim().toLowerCase();
   const rows = (data ?? []).filter(
@@ -107,6 +118,7 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
 
       <DataTable
         fill
+        loading={loading}
         rows={rows}
         rowKey={(k) => k.name}
         onRowClick={(k) => setSelectedKey(k)}
@@ -253,9 +265,17 @@ function GateKeysPanel({ search, addSignal }: { search: string; addSignal: numbe
   );
 }
 
-function GatePassesPanel({ search, addSignal }: { search: string; addSignal: number }) {
+function GatePassesPanel({
+  search,
+  addSignal,
+  onAddConsumed,
+}: {
+  search: string;
+  addSignal: number;
+  onAddConsumed?: () => void;
+}) {
   const { status } = useStatus();
-  const { data, error, refresh } = usePoll<GatePassView[]>("/api/gate/passes", 15000);
+  const { data, loading, error, refresh } = usePoll<GatePassView[]>("/api/gate/passes", 15000);
   const [createOpen, setCreateOpen] = useState(false);
   const [host, setHost] = useState("");
   const [ttlMins, setTtlMins] = useState("60");
@@ -270,8 +290,11 @@ function GatePassesPanel({ search, addSignal }: { search: string; addSignal: num
     .map((r) => r.spec.hostname);
 
   useEffect(() => {
-    if (addSignal > 0 && gateHosts.length > 0) setCreateOpen(true);
-  }, [addSignal, gateHosts.length]);
+    if (addSignal > 0) {
+      if (gateHosts.length > 0) setCreateOpen(true);
+      onAddConsumed?.();
+    }
+  }, [addSignal, gateHosts.length, onAddConsumed]);
 
   const kw = search.trim().toLowerCase();
   const rows = (data ?? []).filter(
@@ -332,6 +355,7 @@ function GatePassesPanel({ search, addSignal }: { search: string; addSignal: num
 
       <DataTable
         fill
+        loading={loading}
         rows={rows}
         rowKey={(p) => p.id}
         onRowClick={(p) => setSelectedPass(p)}
@@ -534,6 +558,11 @@ export function DomainGatePanel() {
     const p = new URLSearchParams(sp);
     p.set("tab", "gate");
     p.set("sub", next);
+    if (next !== "accounts") {
+      p.delete("account");
+      p.delete("hostname");
+    }
+    p.delete("new");
     setSp(p, { replace: true });
   };
 
@@ -631,10 +660,23 @@ export function DomainGatePanel() {
           hostname={sp.get("hostname")}
           search={search}
           addSignal={addTick.accounts}
+          onAddConsumed={() => setAddTick((t) => ({ ...t, accounts: 0 }))}
         />
       )}
-      {sub === "keys" && <GateKeysPanel search={search} addSignal={addTick.keys} />}
-      {sub === "passes" && <GatePassesPanel search={search} addSignal={addTick.passes} />}
+      {sub === "keys" && (
+        <GateKeysPanel
+          search={search}
+          addSignal={addTick.keys}
+          onAddConsumed={() => setAddTick((t) => ({ ...t, keys: 0 }))}
+        />
+      )}
+      {sub === "passes" && (
+        <GatePassesPanel
+          search={search}
+          addSignal={addTick.passes}
+          onAddConsumed={() => setAddTick((t) => ({ ...t, passes: 0 }))}
+        />
+      )}
       {sub === "oidc" && <Oidc />}
 
       <Dialog open={testAllOpen} onOpenChange={setTestAllOpen}>

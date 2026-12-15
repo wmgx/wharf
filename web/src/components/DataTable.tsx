@@ -1,5 +1,6 @@
 import React from "react";
 import { EmptyState } from "@/components/EmptyState";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
 export interface Col<T> {
@@ -22,6 +23,8 @@ interface DataTableProps<T> {
   empty?: React.ReactNode;
   onRowClick?: (row: T) => void;
   fill?: boolean;
+  loading?: boolean;
+  maxHeightClass?: string;
 }
 
 /** 统一的"标题条 + 真表格"：桌面粘性表头，窄屏（<768px）卡片，整行可键盘访问 */
@@ -33,7 +36,9 @@ export function DataTable<T>({
   cols,
   empty = "暂无数据",
   onRowClick,
-  fill = true,
+  fill = false,
+  loading = false,
+  maxHeightClass = "max-h-72",
 }: DataTableProps<T>) {
   const rowActions = (row: T) =>
     onRowClick && {
@@ -47,6 +52,7 @@ export function DataTable<T>({
       },
     };
   const rowFocus = "cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
+  const skeletonCount = fill ? 6 : 4;
   return (
     <section className="space-y-2">
       {(title || actions) && (
@@ -57,7 +63,22 @@ export function DataTable<T>({
       )}
 
       <div className="rounded-xl border bg-card overflow-clip text-body">
-        {rows.length === 0 ? (
+        {loading && rows.length === 0 ? (
+          <div className={cn("p-4 space-y-2.5", fill && "h-[calc(100vh-17rem)] min-h-60")}>
+            <div className="flex items-center gap-4 border-b pb-2.5">
+              {cols.slice(0, 5).map((c) => (
+                <Skeleton key={c.key} className="h-3.5 w-20" />
+              ))}
+            </div>
+            {Array.from({ length: skeletonCount }, (_, i) => (
+              <div key={i} className="flex items-center gap-4 py-1.5">
+                {cols.slice(0, 5).map((c, j) => (
+                  <Skeleton key={c.key} className={cn("h-4", j === 0 ? "w-32" : "flex-1")} />
+                ))}
+              </div>
+            ))}
+          </div>
+        ) : rows.length === 0 ? (
           <div
             className={cn(
               "px-4 py-10 text-center text-muted-foreground",
@@ -68,7 +89,12 @@ export function DataTable<T>({
           </div>
         ) : (
           <>
-            <div className={cn("hidden md:block table-scroll", !fill && "table-compact")}>
+            <div
+              className={cn(
+                "hidden md:block table-scroll",
+                fill ? "table-fill" : cn("table-compact", maxHeightClass),
+              )}
+            >
               <table className="w-full text-left">
                 <thead className="border-b text-meta text-muted-foreground">
                   <tr>
@@ -103,7 +129,7 @@ export function DataTable<T>({
               </table>
             </div>
 
-            <div className={cn("md:hidden divide-y", !fill && "max-h-72 overflow-y-auto")}>
+            <div className={cn("md:hidden divide-y overflow-y-auto", fill ? "max-h-[65dvh]" : maxHeightClass)}>
               {rows.map((r) => {
                 const [first, ...rest] = cols;
                 const fields = rest.filter((c) => !c.bare);

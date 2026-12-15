@@ -44,9 +44,6 @@ import {
   inspectComposeCopyRisks,
 } from "@/lib/copyService";
 import {
-  normalizeRecipeId,
-  resolveRecipePatch,
-  type RecipePresetPatch,
   type ServicePresetField,
 } from "@/lib/servicePreset";
 import { useShell, type ServicePreset } from "@/store/shell-store";
@@ -55,7 +52,6 @@ import type {
   AccountView,
   ImportPreview,
   PortSpec,
-  RecipeView,
   ServiceDraft,
   ServiceSpec,
   Unmanaged,
@@ -106,7 +102,6 @@ export function ServiceNewDialog({
   const { status } = useStatus();
   const actions = useActions();
   const { data: accounts } = usePoll<AccountView[]>("/api/accounts", 60000);
-  const { data: recipes } = usePoll<RecipeView[]>("/api/recipes", 120000);
 
   const servers = status?.servers ?? [];
   const { data: capacity } = usePoll<{ servers: ServerCapacity[] }>("/api/capacity?days=1", null);
@@ -139,11 +134,8 @@ export function ServiceNewDialog({
           : "package"
         : "image";
 
-  const initialRecipeId = normalizeRecipeId(preset.recipe);
   const [kind, setKind] = useState<Kind>(initialKind);
-  const [recipeId, setRecipeId] = useState(initialRecipeId);
   const editedFieldsRef = useRef<Set<ServicePresetField>>(new Set());
-  const appliedPresetRecipeRef = useRef<string | null>(null);
   const markEdited = (field: ServicePresetField) => {
     editedFieldsRef.current.add(field);
   };
@@ -232,11 +224,13 @@ export function ServiceNewDialog({
   const [submitting, setSubmitting] = useState(false);
 
   const [unmanagedList, setUnmanagedList] = useState<Unmanaged[]>([]);
+  const [unmanagedLoading, setUnmanagedLoading] = useState(false);
   const [unmanagedTarget, setUnmanagedTarget] = useState(preset.import ?? "");
 
   useEffect(() => {
     if (kind !== "import" || !chosenServer) return;
     let cancelled = false;
+    setUnmanagedLoading(true);
     api
       .get<Unmanaged[]>(`/api/servers/${encodeURIComponent(chosenServer)}/unmanaged`)
       .then((list) => {
@@ -253,6 +247,9 @@ export function ServiceNewDialog({
       })
       .catch(() => {
         if (!cancelled) setUnmanagedList([]);
+      })
+      .finally(() => {
+        if (!cancelled) setUnmanagedLoading(false);
       });
     return () => {
       cancelled = true;
@@ -344,49 +341,6 @@ export function ServiceNewDialog({
   const requestClose = () => {
     if (dirty) setDiscardOpen(true);
     else onClose();
-  };
-
-  const applyRecipePatch = (patch: RecipePresetPatch) => {
-    setKind(patch.kind);
-    if (patch.image !== undefined) setImage(patch.image);
-    if (patch.compose !== undefined) updateCompose(patch.compose, false);
-    if (patch.ports !== undefined) {
-      setPorts(patch.ports);
-      setPortsTouched(true);
-    }
-    if (patch.envText !== undefined) syncEnvFromText(patch.envText);
-    if (patch.name !== undefined && !nameTouched) setName(patch.name);
-    if (patch.displayName !== undefined) setDisplayName(patch.displayName);
-    if (patch.group !== undefined) setGroup(patch.group);
-    if (patch.volumes !== undefined) setVolumes(patch.volumes);
-    if (patch.limits !== undefined) setLimits(patch.limits);
-  };
-
-  useEffect(() => {
-    if (!preset.recipe || copy || preset.import) return;
-    const targetId = normalizeRecipeId(preset.recipe);
-    if (targetId === "custom" || appliedPresetRecipeRef.current === targetId) return;
-    const res = resolveRecipePatch(targetId, recipes, editedFieldsRef.current);
-    if (res.status === "loading") return;
-    appliedPresetRecipeRef.current = targetId;
-    if (res.status === "ready") {
-      applyRecipePatch(res.patch);
-      return;
-    }
-    if (res.status === "missing") {
-      setRecipeId("custom");
-      toast.error(`未找到配方 ${preset.recipe}，已切回自定义配置`);
-    }
-  }, [preset.recipe, preset.import, copy, recipes]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const handleRecipeChange = (val: string) => {
-    setRecipeId(val);
-    appliedPresetRecipeRef.current = val;
-    if (val === "custom") return;
-    const res = resolveRecipePatch(val, recipes, new Set());
-    if (res.status === "ready") {
-      applyRecipePatch(res.patch);
-    }
   };
 
   const handleKindChange = (k: Kind) => {
@@ -569,52 +523,49 @@ export function ServiceNewDialog({
     });
   };
 
-  const recipeOptions = [
-    { value: "custom", label: "自定义镜像" },
-    { value: "builtin:nginx", label: "Nginx · 静态示例" },
-    { value: "builtin:redis", label: "Redis · 内存缓存" },
-    ...(recipes ?? []).map((r) => ({
-      value: r.name,
-      label: r.name,
-      hint: r.description ?? undefined,
-    })),
-  ];
+  const serverField = (
+    <Field label="目标服务器" htmlFor="new-svc-server">
+      <AppSelect
+        id="new-svc-server"
+        ariaLabel="目标服务器"
+        searchable
+        className="w-full"
+        value={chosenServer}
+        onValueChange={(v) => {
+          setServer(v);
+          setComposeAckServer(null);
+        }}
+        options={targets}
+      />
+    </Field>
+  );
+
+  const nameField = (
+    <Field label="服务标识（英文）" htmlFor="new-svc-name">
+      <Input
+        id="new-svc-name"
+        className="h-8 font-mono text-body"
+        value={svcName}
+        placeholder={
+          kind === "git"
+            ? "自动取仓库名"
+            : kind === "package"
+              ? "自动取文件名"
+              : "例如：my-notes"
+        }
+        onChange={(e) => {
+          markEdited("name");
+          setNameTouched(true);
+          setName(toName(e.target.value));
+        }}
+      />
+    </Field>
+  );
 
   const placement = (
     <div className="grid gap-3 sm:grid-cols-2">
-      <Field label="服务标识（英文）" htmlFor="new-svc-name">
-        <Input
-          id="new-svc-name"
-          className="h-8 font-mono text-body"
-          value={svcName}
-          placeholder={
-            kind === "git"
-              ? "自动取仓库名"
-              : kind === "package"
-                ? "自动取文件名"
-                : "例如：my-notes"
-          }
-          onChange={(e) => {
-            markEdited("name");
-            setNameTouched(true);
-            setName(toName(e.target.value));
-          }}
-        />
-      </Field>
-      <Field label="目标服务器" htmlFor="new-svc-server">
-        <AppSelect
-          id="new-svc-server"
-          ariaLabel="目标服务器"
-          searchable
-          className="w-full"
-          value={chosenServer}
-          onValueChange={(v) => {
-            setServer(v);
-            setComposeAckServer(null);
-          }}
-          options={targets}
-        />
-      </Field>
+      {nameField}
+      {serverField}
     </div>
   );
 
@@ -725,32 +676,18 @@ export function ServiceNewDialog({
             </div>
 
             {kind === "image" && (
-              <div className="grid gap-3 sm:grid-cols-[12rem_minmax(0,1fr)]">
-                {!copy && (
-                  <Field label="应用配方">
-                    <AppSelect
-                      ariaLabel="应用配方"
-                      className="w-full"
-                      value={recipeId}
-                      options={recipeOptions}
-                      onValueChange={handleRecipeChange}
-                    />
-                  </Field>
-                )}
-                <Field label="容器镜像" htmlFor="new-svc-image">
-                  <Input
-                    id="new-svc-image"
-                    className="h-8 font-mono text-body"
-                    placeholder="nginx:alpine 或 ghcr.io/owner/app:1.0"
-                    value={image}
-                    onChange={(e) => {
-                      markEdited("image");
-                      setRecipeId("custom");
-                      setImage(e.target.value);
-                    }}
-                  />
-                </Field>
-              </div>
+              <Field label="容器镜像" htmlFor="new-svc-image">
+                <Input
+                  id="new-svc-image"
+                  className="h-8 font-mono text-body"
+                  placeholder="nginx:alpine 或 ghcr.io/owner/app:1.0"
+                  value={image}
+                  onChange={(e) => {
+                    markEdited("image");
+                    setImage(e.target.value);
+                  }}
+                />
+              </Field>
             )}
 
             {kind === "git" && (
@@ -797,33 +734,20 @@ export function ServiceNewDialog({
             )}
 
             {kind === "compose" && (
-              <div className="space-y-2">
-                {!copy && (recipes?.length ?? 0) > 0 && (
-                  <Field label="应用配方">
-                    <AppSelect
-                      ariaLabel="应用配方"
-                      className="sm:w-64"
-                      value={recipeId}
-                      options={recipeOptions}
-                      onValueChange={handleRecipeChange}
-                    />
-                  </Field>
-                )}
-                <Field label="compose.yaml" htmlFor="new-svc-compose">
-                  <ComposeField
-                    id="new-svc-compose"
-                    placeholder={
-                      "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - 127.0.0.1:8080:80"
-                    }
-                    value={compose}
-                    onChange={(text) => {
-                      markEdited("compose");
-                      onCompose(text);
-                    }}
-                    info={composeInfo}
-                  />
-                </Field>
-              </div>
+              <Field label="compose.yaml" htmlFor="new-svc-compose">
+                <ComposeField
+                  id="new-svc-compose"
+                  placeholder={
+                    "services:\n  app:\n    image: nginx:alpine\n    ports:\n      - 127.0.0.1:8080:80"
+                  }
+                  value={compose}
+                  onChange={(text) => {
+                    markEdited("compose");
+                    onCompose(text);
+                  }}
+                  info={composeInfo}
+                />
+              </Field>
             )}
 
             {kind === "docker-run" && (
@@ -852,34 +776,44 @@ export function ServiceNewDialog({
             )}
 
             {kind === "import" && (
-              <Field label="服务器上的未纳管容器">
-                <AppSelect
-                  ariaLabel="已有容器"
-                  placeholder={
-                    unmanagedList.length
-                      ? "选择要纳管的容器或项目"
-                      : "当前机器没有未纳管的容器"
-                  }
-                  value={unmanagedTarget}
-                  options={unmanagedList.map((u) => ({
-                    value: targetOfUnmanaged(u),
-                    label: targetOfUnmanaged(u),
-                    hint: u.containers.map((c) => c.image).join(", "),
-                  }))}
-                  onValueChange={(val) => {
-                    setUnmanagedTarget(val);
-                    const hit = unmanagedList.find(
-                      (u) => targetOfUnmanaged(u) === val,
-                    );
-                    if (hit && !nameTouched) setName(hit.name);
-                  }}
-                />
-              </Field>
+              <div className="space-y-3">
+                {!copy && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {serverField}
+                    {nameField}
+                  </div>
+                )}
+                <Field label="服务器上的未纳管容器">
+                  <AppSelect
+                    ariaLabel="已有容器"
+                    placeholder={
+                      unmanagedLoading
+                        ? "正在读取容器列表…"
+                        : unmanagedList.length
+                          ? "选择要纳管的容器或项目"
+                          : "当前机器没有未纳管的容器"
+                    }
+                    value={unmanagedTarget}
+                    options={unmanagedList.map((u) => ({
+                      value: targetOfUnmanaged(u),
+                      label: targetOfUnmanaged(u),
+                      hint: u.containers.map((c) => c.image).join(", "),
+                    }))}
+                    onValueChange={(val) => {
+                      setUnmanagedTarget(val);
+                      const hit = unmanagedList.find(
+                        (u) => targetOfUnmanaged(u) === val,
+                      );
+                      if (hit && !nameTouched) setName(hit.name);
+                    }}
+                  />
+                </Field>
+              </div>
             )}
           </section>
 
           <section className="space-y-3">
-            {!copy && placement}
+            {!copy && kind !== "import" && placement}
 
             {kind !== "import" && kind !== "docker-run" && (
               <>

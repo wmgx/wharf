@@ -10,7 +10,7 @@ export function ExternalServices() {
     <SectionTitle>外部服务</SectionTitle>
     <ErrorNote error={error} />
     {data && <Panel>
-      <Table>
+      <Table containerClassName="table-scroll">
         <TableHeader>
           <TableRow>
             <TableHead>名称</TableHead>

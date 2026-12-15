@@ -335,7 +335,7 @@ export function SystemDisk({
     <div className="space-y-2">
       <div className="text-body font-medium">Docker 与系统日志占用汇总</div>
       <Panel>
-        <Table>
+        <Table containerClassName="table-scroll">
           <TableHeader>
             <TableRow>
               <TableHead>类型</TableHead>
@@ -379,7 +379,7 @@ export function SshLogins({ info }: { info: HostInfo }) {
     <div className="mt-6 space-y-2">
       <SectionTitle>最近 SSH 登录</SectionTitle>
       <Panel>
-        <Table>
+        <Table containerClassName="table-scroll">
           <TableHeader>
             <TableRow>
               <TableHead>时间</TableHead>

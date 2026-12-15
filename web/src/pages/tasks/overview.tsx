@@ -73,14 +73,22 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
             {s.kind === "script" && s.deps && (
               <div className="space-y-1">
                 <div className="text-meta text-muted-foreground">依赖</div>
-                <CodeBlock className="whitespace-pre-wrap break-all">{s.deps}</CodeBlock>
+                <CodeBlock wrap>{s.deps}</CodeBlock>
               </div>
             )}
             {s.kind === "script" ? (
-              <CodeBlock className="max-h-80 whitespace-pre-wrap break-all">{s.code}</CodeBlock>
+              <CodeBlock
+                lang={s.runtime === "python" ? "python" : s.runtime === "shell" ? "bash" : "plain"}
+                wrap
+                maxHeightClass="max-h-80"
+              >
+                {s.code}
+              </CodeBlock>
             ) : (
               s.command && (
-                <CodeBlock className="max-h-40 whitespace-pre-wrap break-all">{s.command}</CodeBlock>
+                <CodeBlock lang="bash" wrap maxHeightClass="max-h-40">
+                  {s.command}
+                </CodeBlock>
               )
             )}
           </Panel>
