@@ -349,23 +349,24 @@ export function TasksPage() {
             {
               key: "last",
               header: "上次",
+              className: "whitespace-nowrap",
               cell: (t) =>
                 !t.last ? (
-                  <span className="text-muted-foreground">没运行过</span>
+                  <span className="text-muted-foreground whitespace-nowrap">没运行过</span>
                 ) : (
                   <button
                     type="button"
-                    className="text-left hover:underline"
+                    className="text-left hover:underline whitespace-nowrap"
                     onClick={(e) => {
                       e.stopPropagation();
                       guardedNavigate(`/tasks/${encodeURIComponent(t.name)}?tab=runs`);
                     }}
                   >
-                    <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                       <StatusDot tone={lastTone(t.last.status)} />
                       {STATUS[t.last.status][1]}
                     </span>
-                    <span className="block text-meta text-muted-foreground tabular-nums">
+                    <span className="block text-meta text-muted-foreground tabular-nums whitespace-nowrap">
                       {ago(t.last.started_at)}
                     </span>
                   </button>

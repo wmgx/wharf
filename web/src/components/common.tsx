@@ -87,7 +87,7 @@ const BADGE: Record<Tone, string> = {
 
 export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <Badge variant="outline" className={cn("gap-1.5 border-transparent font-medium", BADGE[tone])}>
+    <Badge variant="outline" className={cn("gap-1.5 border-transparent font-medium whitespace-nowrap shrink-0", BADGE[tone])}>
       <Dot tone={tone} className="size-1.5" />
       {children}
     </Badge>
