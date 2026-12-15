@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PlusIcon, SearchIcon } from "lucide-react";
+import { FlaskConicalIcon, KeyRoundIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -23,6 +23,7 @@ import { AppAccounts } from "@/pages/settings/app-accounts";
 import { Oidc } from "@/pages/settings/oidc";
 import { useStatus } from "@/status";
 import type { GateKeyView, GatePassCreated, GatePassView, RouteView } from "@/types";
+import type { SsoKeysStatusView, SsoRotateKeysResult, SsoTestAllResult } from "@/types.gen";
 
 type GateSub = "accounts" | "keys" | "passes" | "oidc";
 
@@ -471,6 +472,56 @@ export function DomainGatePanel() {
   const [sp, setSp] = useSearchParams();
   const [search, setSearch] = useState("");
   const [addTick, setAddTick] = useState({ accounts: 0, keys: 0, passes: 0 });
+  const [testAllOpen, setTestAllOpen] = useState(false);
+  const [testAllBusy, setTestAllBusy] = useState(false);
+  const [testAllRes, setTestAllRes] = useState<SsoTestAllResult | null>(null);
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [keysStatus, setKeysStatus] = useState<SsoKeysStatusView | null>(null);
+  const [keysBusy, setKeysBusy] = useState(false);
+  const [keysErr, setKeysErr] = useState<unknown>(null);
+
+  const runTestAll = async () => {
+    setTestAllOpen(true);
+    setTestAllBusy(true);
+    setTestAllRes(null);
+    try {
+      const res = await api.post<SsoTestAllResult>("/api/sso/test-all", {});
+      setTestAllRes(res);
+    } catch (e) {
+      toast.error("批量测试失败", { description: (e as Error).message });
+      setTestAllOpen(false);
+    } finally {
+      setTestAllBusy(false);
+    }
+  };
+
+  const loadSsoKeys = async () => {
+    setKeysOpen(true);
+    setKeysBusy(true);
+    setKeysErr(null);
+    try {
+      const res = await api.get<SsoKeysStatusView>("/api/sso/keys");
+      setKeysStatus(res);
+    } catch (e) {
+      setKeysErr(e);
+    } finally {
+      setKeysBusy(false);
+    }
+  };
+
+  const rotateSsoKeys = async (body: { target: "both" | "gate" | "oidc"; finalize?: boolean }) => {
+    setKeysBusy(true);
+    setKeysErr(null);
+    try {
+      const res = await api.post<SsoRotateKeysResult>("/api/sso/rotate-keys", body);
+      setKeysStatus(res.status);
+      toast.success(body.finalize ? "已结束签名密钥过渡期" : "已轮换签名密钥");
+    } catch (e) {
+      setKeysErr(e);
+    } finally {
+      setKeysBusy(false);
+    }
+  };
   const raw = sp.get("sub");
   const sub: GateSub =
     raw === "keys" || raw === "passes" || raw === "oidc" ? raw : "accounts";
@@ -513,23 +564,47 @@ export function DomainGatePanel() {
         )}
         <div className="ml-auto flex items-center gap-1.5">
           {sub === "accounts" && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => setAddTick((t) => ({ ...t, accounts: t.accounts + 1 }))}
-            >
-              <PlusIcon className="size-3.5" />
-              添加账号
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={testAllBusy}
+                onClick={() => void runTestAll()}
+              >
+                <FlaskConicalIcon className="size-3.5" />
+                批量测试代登录
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setAddTick((t) => ({ ...t, accounts: t.accounts + 1 }))}
+              >
+                <PlusIcon className="size-3.5" />
+                添加账号
+              </Button>
+            </>
           )}
           {sub === "keys" && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => setAddTick((t) => ({ ...t, keys: t.keys + 1 }))}
-            >
-              <PlusIcon className="size-3.5" />
-              新建密钥
+            <>
+              <Button type="button" variant="outline" size="sm" onClick={() => void loadSsoKeys()}>
+                <KeyRoundIcon className="size-3.5" />
+                签名密钥轮换
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setAddTick((t) => ({ ...t, keys: t.keys + 1 }))}
+              >
+                <PlusIcon className="size-3.5" />
+                新建密钥
+              </Button>
+            </>
+          )}
+          {sub === "oidc" && (
+            <Button type="button" variant="outline" size="sm" onClick={() => void loadSsoKeys()}>
+              <KeyRoundIcon className="size-3.5" />
+              签名密钥轮换
             </Button>
           )}
           {sub === "passes" && (
@@ -557,6 +632,117 @@ export function DomainGatePanel() {
       {sub === "keys" && <GateKeysPanel search={search} addSignal={addTick.keys} />}
       {sub === "passes" && <GatePassesPanel search={search} addSignal={addTick.passes} />}
       {sub === "oidc" && <Oidc />}
+
+      <Dialog open={testAllOpen} onOpenChange={setTestAllOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>批量测试代登录</DialogTitle>
+          </DialogHeader>
+          {testAllBusy ? (
+            <div className="py-4 text-sm text-muted-foreground">正在测试所有启用代登录的域名…</div>
+          ) : testAllRes ? (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap gap-2">
+                <StatusBadge tone="ok" text={`通过 ${testAllRes.ok}`} />
+                {testAllRes.failed > 0 && <StatusBadge tone="bad" text={`失败 ${testAllRes.failed}`} />}
+                {testAllRes.skipped > 0 && <StatusBadge tone="idle" text={`跳过 ${testAllRes.skipped}`} />}
+              </div>
+              <div className="max-h-72 overflow-y-auto divide-y rounded-lg border">
+                {testAllRes.results.map((r) => (
+                  <div key={r.hostname} className="flex items-center justify-between gap-3 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium truncate">{r.hostname}</div>
+                      {(r.error || r.skip_reason) && (
+                        <div className="text-muted-foreground break-words">
+                          {r.error ?? r.skip_reason}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <StatusBadge
+                        tone={r.skipped ? "idle" : r.ok ? "ok" : "error"}
+                        text={r.skipped ? "跳过" : r.ok ? "通过" : "失败"}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setTestAllOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={keysOpen} onOpenChange={setKeysOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>门禁与 OIDC 签名密钥</DialogTitle>
+          </DialogHeader>
+          <ErrorNote error={keysErr} />
+          {keysBusy && !keysStatus ? (
+            <div className="py-4 text-sm text-muted-foreground">读取中…</div>
+          ) : keysStatus ? (
+            <div className="space-y-3 text-xs">
+              {(
+                [
+                  ["门禁 Ed25519", keysStatus.gate],
+                  ["OIDC RS256", keysStatus.oidc],
+                ] as const
+              ).map(([title, slot]) => (
+                <Panel key={title} className="p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-sm">{title}</span>
+                    <StatusBadge
+                      tone={slot.in_grace ? "warn" : "ok"}
+                      text={slot.in_grace ? "双槽过渡中" : "单密钥"}
+                    />
+                  </div>
+                  <div className="font-mono text-muted-foreground">当前：{slot.current_id}</div>
+                  {slot.previous_id && (
+                    <div className="font-mono text-muted-foreground">
+                      旧槽：{slot.previous_id}
+                      {slot.previous_expires_at ? `（到期 ${ago(slot.previous_expires_at)}）` : ""}
+                    </div>
+                  )}
+                </Panel>
+              ))}
+              {Boolean(keysStatus.gateways_need_sync?.length) && (
+                <div className="text-warning">
+                  需同步公钥的网关：{keysStatus.gateways_need_sync!.join("、")}
+                </div>
+              )}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setKeysOpen(false)}>
+              关闭
+            </Button>
+            {(keysStatus?.gate.in_grace || keysStatus?.oidc.in_grace) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={keysBusy}
+                onClick={() => void rotateSsoKeys({ target: "both", finalize: true })}
+              >
+                收口旧密钥
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              disabled={keysBusy}
+              onClick={() => void rotateSsoKeys({ target: "both" })}
+            >
+              轮换全部签名密钥
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -15,6 +15,7 @@ import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
 import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
 import { LogTextBox } from "@/components/LogTextBox";
+import { bytes } from "@/components/metrics";
 import { OidcClient } from "@/components/oidc-client";
 import { OpBar, routeOps } from "@/components/ops";
 import { StickyHead } from "@/components/StickyHead";
@@ -31,8 +32,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn, FILL_LOG } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { GateKeyView, GatePassView, RouteSpec, RouteView, Status } from "@/types";
-import type { AccessLogsResult, AppAccountView, SsoTestResult } from "@/types.gen";
+import type { GateKeyView, GatePassView, RouteSpec, RouteTopView, RouteView, Status } from "@/types";
+import type { AccessLogsResult, AppAccountView, DnsCheck, RouteFailoverView, SsoTestResult } from "@/types.gen";
 import { CertProgress } from "./cert-status";
 import { ResourceNote } from "../service/note";
 import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog } from "./route-dialogs";
@@ -43,6 +44,7 @@ const TABS: DomTab[] = ["overview", "logs", "access", "settings"];
 
 function DomainHealthChain({ route, status }: { route: RouteView; status: Status }) {
   const { guardedNavigate } = useShell();
+  const { refresh } = useStatus();
   const diagnosis = diagnosisOf(status, route.spec.hostname);
   const checks = diagnosis?.checks ?? [];
   const firstFail = checks.find((c) => c.status === "bad") ?? checks.find((c) => c.status === "warn");
@@ -50,6 +52,12 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
     () => firstFail?.layer ?? null,
   );
   const [userPicked, setUserPicked] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [dnsOpen, setDnsOpen] = useState(false);
+  const [dnsBusy, setDnsBusy] = useState(false);
+  const [dnsCheck, setDnsCheck] = useState<DnsCheck | null>(null);
+  const [dnsError, setDnsError] = useState<unknown>(null);
 
   const activeLayer = userPicked
     ? selectedLayer
@@ -58,6 +66,73 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
 
   const dotTone = (s: string): "ok" | "warn" | "error" | "idle" =>
     s === "ok" ? "ok" : s === "warn" ? "warn" : s === "bad" ? "error" : "idle";
+
+  const runRecheck = async () => {
+    setRechecking(true);
+    try {
+      const report = await api.get<{ checks?: { status: string }[] }>(
+        `/api/doctor?host=${encodeURIComponent(route.spec.hostname)}`,
+      );
+      refresh();
+      const bad = (report.checks ?? []).filter((c) => c.status === "bad").length;
+      toast.success(bad > 0 ? `检查完成：发现 ${bad} 项异常` : "链路检查完成");
+    } catch (e) {
+      toast.error("检查失败", { description: (e as Error).message });
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  const runDnsCheck = async () => {
+    setDnsOpen(true);
+    setDnsBusy(true);
+    setDnsError(null);
+    try {
+      const res = await api.get<DnsCheck>(
+        `/api/routes/${encodeURIComponent(route.spec.hostname)}/dns-check`,
+      );
+      setDnsCheck(res);
+    } catch (e) {
+      setDnsError(e);
+    } finally {
+      setDnsBusy(false);
+    }
+  };
+
+  const switchGateway = async () => {
+    if (!route.spec.backup_gateway) return;
+    setSwitching(true);
+    try {
+      const res = await api.post<RouteFailoverView>(
+        `/api/routes/${encodeURIComponent(route.spec.hostname)}/failover`,
+        {
+          target: route.on_backup ? "primary" : "backup",
+          force: false,
+          verify_before_dns: true,
+        },
+      );
+      refresh();
+      toast.success(
+        res.changed
+          ? route.on_backup
+            ? `已切回主入口 ${route.gateway}`
+            : `已切到备用入口 ${res.backup_gateway}`
+          : "当前已处于目标入口",
+      );
+    } catch (e) {
+      toast.error("切换入口失败", { description: (e as Error).message });
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const fallbackSteps = [
+    { layer: "dns", label: "DNS", subject: route.gateway ?? "—" },
+    { layer: "cert", label: "证书", subject: "—" },
+    { layer: "gateway", label: "入口", subject: route.gateway ?? "—" },
+    { layer: "link", label: "到服务", subject: route.spec.service ?? "—" },
+    { layer: "container", label: "容器", subject: "—" },
+  ];
 
   return (
     <Card className="gap-0">
@@ -69,12 +144,39 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
               ? `停在「${LAYER[firstFail.layer] ?? firstFail.layer}」：${firstFail.detail}`
               : diagnosis
                 ? "每一层都通"
-                : "控制面尚未生成链路诊断，几分钟内更新"}
+                : "等待生成链路诊断"}
           </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {route.spec.backup_gateway && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={switching}
+              onClick={() => void switchGateway()}
+            >
+              {route.on_backup ? `切回 ${route.gateway}` : `切到 ${route.spec.backup_gateway}`}
+            </Button>
+          )}
+          <Button type="button" variant="outline" size="sm" onClick={() => void runDnsCheck()}>
+            DNS 检查
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground"
+            disabled={rechecking}
+            onClick={() => void runRecheck()}
+          >
+            <RefreshCwIcon className={cn("size-3.5", rechecking && "animate-spin")} />
+            重新检查
+          </Button>
         </div>
       </div>
 
-      {checks.length > 0 && (
+      {checks.length > 0 ? (
         <ol className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-5">
           {checks.map((c, i) => {
             const isPicked = activeLayer === c.layer;
@@ -106,7 +208,74 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
             );
           })}
         </ol>
+      ) : (
+        <ol className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-5">
+          {fallbackSteps.map((s, i) => (
+            <li key={s.layer} className="flex items-center gap-2.5 px-2 py-1.5 sm:block">
+              <div className="flex shrink-0 items-center gap-2">
+                <StatusDot tone="idle" className="size-2.5" />
+                {i < fallbackSteps.length - 1 && <span className="hidden h-px flex-1 bg-border sm:block" />}
+              </div>
+              <div className="text-xs sm:mt-2">{s.label}</div>
+              <div className="ml-auto truncate text-meta text-muted-foreground sm:ml-0">
+                {s.subject}
+              </div>
+            </li>
+          ))}
+        </ol>
       )}
+
+      <Dialog open={dnsOpen} onOpenChange={setDnsOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>DNS 解析检查 · {route.spec.hostname}</DialogTitle>
+          </DialogHeader>
+          {dnsBusy ? (
+            <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
+              <Loader2Icon className="size-4 animate-spin" />
+              正在向公共 DNS 解析器查询…
+            </div>
+          ) : dnsError ? (
+            <ErrorNote error={dnsError} />
+          ) : dnsCheck ? (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  期望记录：<span className="font-mono">{dnsCheck.expected || "—"}</span>
+                </span>
+                <StatusBadge tone={dnsCheck.effective ? "ok" : "warn"}>
+                  {dnsCheck.effective ? "解析生效" : "未生效或不一致"}
+                </StatusBadge>
+              </div>
+              <div className="divide-y rounded-lg border">
+                {dnsCheck.resolvers.map((r) => (
+                  <div key={r.resolver} className="flex items-center justify-between gap-3 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium">{r.resolver}</div>
+                      <div className="font-mono text-muted-foreground truncate">
+                        {[...(r.a ?? []), ...(r.aaaa ?? [])].join("、") || "无记录"}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-muted-foreground">{r.elapsed_ms}ms</span>
+                      <StatusBadge
+                        tone={r.verdict === "matches" ? "ok" : r.verdict === "mismatch" ? "bad" : "idle"}
+                      >
+                        {r.verdict === "matches" ? "匹配" : r.verdict === "mismatch" ? "不匹配" : "不可用"}
+                      </StatusBadge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setDnsOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {curCheck && (
         <div className="mx-5 mb-4 space-y-2 rounded-lg border bg-background/40 px-4 py-3 text-xs">
@@ -249,6 +418,11 @@ function DomainDetailContent({
     error: accessLogsError,
     refresh: refreshLogs,
   } = usePoll<AccessLogsResult>(gwAccessPath, 15000);
+  const { data: routeTop } = usePoll<RouteTopView>(
+    tab === "overview" ? "/api/metrics/routes?range=today" : null,
+    60000,
+  );
+  const trafficRow = routeTop?.rows.find((r) => r.host === route.spec.hostname);
 
   const [gateOpen, setGateOpen] = useState(false);
   const [aliasOpen, setAliasOpen] = useState(false);
@@ -439,6 +613,28 @@ function DomainDetailContent({
         {!cert && savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" && (
           <CertProgress hostname={route.spec.hostname} />
         )}
+
+        <Card className="gap-0">
+          <div className="px-5 pt-4">
+            <h2 className="text-title font-semibold">流量</h2>
+            <p className="text-body text-muted-foreground mt-0.5">今日</p>
+          </div>
+          <div className="px-5 pt-3 pb-5 grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {(
+              [
+                ["请求", trafficRow ? trafficRow.reqs.toLocaleString("zh-CN") : "0"],
+                ["P95 延迟", trafficRow?.p95_ms != null ? `${Math.round(trafficRow.p95_ms)} ms` : "—"],
+                ["出错", trafficRow ? `${trafficRow.err_pct.toFixed(2)}%` : "0%"],
+                ["流量", trafficRow ? bytes(trafficRow.bytes_total) : "0 B"],
+              ] as const
+            ).map(([k, v]) => (
+              <div key={k} className="rounded-lg border bg-background/40 p-3">
+                <div className="text-meta text-muted-foreground">{k}</div>
+                <div className="mt-0.5 text-[1.125rem] font-semibold tabular-nums">{v}</div>
+              </div>
+            ))}
+          </div>
+        </Card>
 
         {route.gateway && (
           <Card className="gap-0">

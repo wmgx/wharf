@@ -1410,3 +1410,29 @@ export interface BackupDiffView {
   truncated: boolean;
   note?: string | null;
 }
+
+export interface RouteTrafficRow {
+  host: string;
+  target: string;
+  target_kind: string;
+  servers?: string[];
+  reqs: number;
+  c2xx: number;
+  c4xx: number;
+  c5xx: number;
+  c429: number;
+  c401_403: number;
+  bytes_in: number;
+  bytes_out: number;
+  bytes_total: number;
+  err_pct: number;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
+  qps?: number | null;
+}
+
+export interface RouteTopView {
+  range: string;
+  by: string;
+  rows: RouteTrafficRow[];
+}

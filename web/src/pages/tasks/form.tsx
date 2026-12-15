@@ -81,6 +81,13 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
   const [timeout, setTimeout_] = useState(String(s?.timeout_secs ?? 600));
   const [enabled, setEnabled] = useState(s?.enabled ?? true);
   const [notify, setNotify] = useState(s?.notify ?? true);
+  const [useEgress, setUseEgress] = useState(Boolean(s?.use_egress));
+  const [notifyOnChange, setNotifyOnChange] = useState(Boolean(s?.notify_on_change));
+  const [warnIfEmpty, setWarnIfEmpty] = useState(Boolean(s?.warn_if_empty));
+  const [expectOutput, setExpectOutput] = useState(s?.expect_output ?? "");
+  const [expectRegex, setExpectRegex] = useState(Boolean(s?.expect_regex));
+  const [artifactsMaxMb, setArtifactsMaxMb] = useState(s?.artifacts_max_mb != null ? String(s.artifacts_max_mb) : "");
+  const [artifactsKeep, setArtifactsKeep] = useState(s?.artifacts_keep != null ? String(s.artifacts_keep) : "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const services = status?.services ?? [];
@@ -97,13 +104,13 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
       catch_up_mins: s?.catch_up_mins,
       limits: s?.limits,
       inherit_server_limits: s?.inherit_server_limits,
-      use_egress: s?.use_egress,
-      notify_on_change: s?.notify_on_change,
-      warn_if_empty: s?.warn_if_empty,
-      expect_output: s?.expect_output,
-      expect_regex: s?.expect_regex,
-      artifacts_max_mb: s?.artifacts_max_mb,
-      artifacts_keep: s?.artifacts_keep,
+      use_egress: useEgress || undefined,
+      notify_on_change: notifyOnChange || undefined,
+      warn_if_empty: warnIfEmpty || undefined,
+      expect_output: expectOutput.trim() || undefined,
+      expect_regex: expectRegex || undefined,
+      artifacts_max_mb: artifactsMaxMb.trim() ? Number(artifactsMaxMb) : undefined,
+      artifacts_keep: artifactsKeep.trim() ? Number(artifactsKeep) : undefined,
     };
     if (kind === "script") return { ...base, kind, runtime, code, deps: runtime === "shell" ? undefined : deps, image: scriptImage.trim() || undefined, env: parseEnv(env), hook: hook ? (s?.kind === "script" ? s.hook ?? "" : "") : undefined };
     if (kind === "exec") return { ...base, server: services.find((v) => v.name === service)?.spec.server ?? server, kind, service, container: container.trim() || undefined, command };
@@ -221,6 +228,47 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
         <label className="flex items-center gap-2">
           <Checkbox checked={notify} onCheckedChange={(v) => setNotify(!!v)} />失败时通知</label>
       </div>
+      <details
+        className="mt-4 rounded-lg border px-3.5 py-2.5 text-sm"
+        open={Boolean(useEgress || notifyOnChange || warnIfEmpty || expectOutput || artifactsMaxMb || artifactsKeep) || undefined}
+      >
+        <summary className="cursor-pointer font-medium">高级选项</summary>
+        <div className="mt-3 grid gap-3">
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-2">
+              <Checkbox checked={notifyOnChange} onCheckedChange={(v) => setNotifyOnChange(!!v)} />
+              仅输出变化时通知
+            </label>
+            <label className="flex items-center gap-2">
+              <Checkbox checked={warnIfEmpty} onCheckedChange={(v) => setWarnIfEmpty(!!v)} />
+              输出为空时告警
+            </label>
+            {kind !== "ping" && kind !== "host" && (
+              <label className="flex items-center gap-2">
+                <Checkbox checked={useEgress} onCheckedChange={(v) => setUseEgress(!!v)} />
+                走服务器出口出网
+              </label>
+            )}
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="期望输出" htmlFor="task-expect">
+              <Input id="task-expect" value={expectOutput} onChange={(e) => setExpectOutput(e.target.value)} className="font-mono text-xs" placeholder="留空不校验" />
+            </Field>
+            <div className="flex items-end pb-2">
+              <label className="flex items-center gap-2">
+                <Checkbox checked={expectRegex} onCheckedChange={(v) => setExpectRegex(!!v)} />
+                期望输出按正则匹配
+              </label>
+            </div>
+            <Field label="产物大小上限 (MB)" htmlFor="task-art-mb">
+              <Input id="task-art-mb" inputMode="numeric" value={artifactsMaxMb} onChange={(e) => setArtifactsMaxMb(e.target.value.replace(/\D/g, ""))} />
+            </Field>
+            <Field label="保留产物份数" htmlFor="task-art-keep">
+              <Input id="task-art-keep" inputMode="numeric" value={artifactsKeep} onChange={(e) => setArtifactsKeep(e.target.value.replace(/\D/g, ""))} />
+            </Field>
+          </div>
+        </div>
+      </details>
     </div>
     <div className={task ? "mt-6" : "shrink-0 border-t px-5 py-3"}>
       <ErrorNote error={error} />

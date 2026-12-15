@@ -94,16 +94,18 @@ export function TaskDetail() {
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
-          </div>
         </div>
         <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
-          <TabsList>
-            <TabsTrigger value="overview">概览</TabsTrigger>
-            <TabsTrigger value="runs">运行记录</TabsTrigger>
-            <TabsTrigger value="settings">设置</TabsTrigger>
-          </TabsList>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <TabsList>
+              <TabsTrigger value="overview">概览</TabsTrigger>
+              <TabsTrigger value="runs">运行记录</TabsTrigger>
+              <TabsTrigger value="settings">设置</TabsTrigger>
+            </TabsList>
+            <div className="flex items-center gap-2 shrink-0">
+              <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
+            </div>
+          </div>
         </Tabs>
       </StickyHead>
 
