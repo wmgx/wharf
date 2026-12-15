@@ -1,105 +1,151 @@
+import { PlusIcon } from "lucide-react";
 import { usePoll } from "@/api";
-import { EmptyState } from "@/components/EmptyState";
+import { SectionTitle } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
+import { EmptyState } from "@/components/EmptyState";
+import { Panel, Row, Rows } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
-import { Panel } from "@/components/kit";
-import { StatusBadge, Tag } from "@/components/StatusBits";
+import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
+import { Button } from "@/components/ui/button";
+import { useShell } from "@/store/shell-store";
+import type { HeartbeatReportView, ServiceView, TaskView } from "@/types";
 import { ServiceChecks } from "./checks";
-import type { HeartbeatReportView, ServiceView } from "@/types";
 
 export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
+  const { guardedNavigate } = useShell();
   const hb = svc.spec.heartbeat;
   const { data: reports } = usePoll<HeartbeatReportView[]>(
     hb ? `/api/services/${encodeURIComponent(svc.name)}/heartbeat/reports?limit=15` : null,
     30000,
+  );
+  const { data: allTasks } = usePoll<TaskView[]>("/api/tasks", 60000);
+  const svcTasks = (allTasks ?? []).filter(
+    (t) => "service" in t.spec && t.spec.service === svc.name,
   );
   const logAlerts = svc.spec.log_alerts ?? [];
   const portChecks = Object.entries(svc.spec.port_checks ?? {});
 
   return (
     <div className="space-y-6">
-      <MetricsPanel subject={svc.name} kind="svc" title="资源与请求趋势" />
+      <MetricsPanel subject={svc.name} kind="svc" title="资源 · 最近 24 小时" />
 
-      <section className="space-y-2">
-        <h2 className="text-title font-semibold">HTTP 健康检查</h2>
-        <ServiceChecks svc={svc} kind="monitor" />
-      </section>
-
-      <section className="space-y-2">
-        <h2 className="text-title font-semibold">日志关键字告警与端口检查</h2>
-        <div className="grid gap-3 md:grid-cols-2">
-          <Panel className="p-4 space-y-2">
-            <div className="text-body font-medium">日志关键字告警</div>
-            {logAlerts.length === 0 ? (
-              <p className="text-meta text-muted-foreground">未配置日志关键字规则</p>
-            ) : (
-              <div className="space-y-1.5">
-                {logAlerts.map((rule, idx) => {
+      <div>
+        <SectionTitle>健康检查</SectionTitle>
+        <Rows>
+          <Row className="block py-3">
+            <ServiceChecks svc={svc} kind="monitor" />
+          </Row>
+          <Row>
+            <span className="w-20 shrink-0 text-muted-foreground">日志关键字</span>
+            <div className="flex flex-1 flex-wrap items-center gap-1.5 min-w-0">
+              {logAlerts.length === 0 ? (
+                <span className="text-muted-foreground">未设置</span>
+              ) : (
+                logAlerts.map((rule, idx) => {
                   const status = svc.log_alerts?.[idx];
                   return (
-                    <div
+                    <span
                       key={`${rule.pattern}-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-meta"
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-meta"
                     >
                       <span className="font-mono break-all">{rule.pattern}</span>
-                      <div className="flex items-center gap-1.5">
-                        <Tag>{rule.window_mins} 分 / ≥{rule.min_count} 次</Tag>
-                        {status?.firing ? (
-                          <StatusBadge tone="bad" text="触发中" />
-                        ) : (
-                          <StatusBadge tone="ok" text="正常" />
-                        )}
-                      </div>
-                    </div>
+                      <Tag>{rule.window_mins} 分 / ≥{rule.min_count} 次</Tag>
+                      <StatusBadge
+                        tone={status?.firing ? "bad" : "ok"}
+                        text={status?.firing ? "触发中" : "正常"}
+                      />
+                    </span>
                   );
-                })}
-              </div>
-            )}
-          </Panel>
-
-          <Panel className="p-4 space-y-2">
-            <div className="text-body font-medium">TCP/UDP 端口检查</div>
-            {portChecks.length === 0 ? (
-              <p className="text-meta text-muted-foreground">未配置额外端口检查</p>
-            ) : (
-              <div className="space-y-1.5">
-                {portChecks.map(([port]) => {
+                })
+              )}
+            </div>
+          </Row>
+          <Row>
+            <span className="w-20 shrink-0 text-muted-foreground">端口</span>
+            <div className="flex flex-1 flex-wrap items-center gap-1.5 min-w-0">
+              {portChecks.length === 0 ? (
+                <span className="text-muted-foreground">未设置</span>
+              ) : (
+                portChecks.map(([port]) => {
                   const ok = svc.port_checks?.[port];
                   return (
-                    <div
+                    <StatusBadge
                       key={port}
-                      className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-meta"
-                    >
-                      <span className="font-mono">{port}</span>
-                      {ok === true ? (
-                        <StatusBadge tone="ok" text="连通" />
-                      ) : ok === false ? (
-                        <StatusBadge tone="bad" text="不通" />
-                      ) : (
-                        <StatusBadge tone="idle" text="待检测" />
-                      )}
-                    </div>
+                      tone={ok === true ? "ok" : ok === false ? "bad" : "idle"}
+                      text={`${port} · ${ok === true ? "正常" : ok === false ? "连不上" : "待检测"}`}
+                    />
                   );
-                })}
-              </div>
-            )}
-          </Panel>
-        </div>
-      </section>
+                })
+              )}
+            </div>
+          </Row>
+        </Rows>
+      </div>
+
+      <div>
+        <SectionTitle
+          count={svcTasks.length || undefined}
+          action={
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => guardedNavigate("/tasks?new=1")}
+            >
+              <PlusIcon className="size-3.5" />
+              新建
+            </Button>
+          }
+        >
+          定时任务
+        </SectionTitle>
+        <Rows>
+          {svcTasks.length === 0 ? (
+            <Row>
+              <span className="text-muted-foreground">无</span>
+            </Row>
+          ) : (
+            svcTasks.map((t) => (
+              <Row
+                key={t.name}
+                onClick={() => guardedNavigate(`/tasks/${encodeURIComponent(t.name)}`)}
+              >
+                <StatusDot
+                  tone={
+                    t.spec.enabled === false
+                      ? "idle"
+                      : t.last?.status === "failed"
+                        ? "bad"
+                        : t.last?.status === "succeeded"
+                          ? "ok"
+                          : "idle"
+                  }
+                />
+                <span className="flex-1 min-w-0 truncate font-mono">{t.name}</span>
+                <span className="text-meta text-muted-foreground whitespace-nowrap font-mono">
+                  {t.spec.enabled === false ? "已停用" : t.spec.schedule || "只手动"}
+                </span>
+              </Row>
+            ))
+          )}
+        </Rows>
+      </div>
 
       {hb && (
-        <section className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-title font-semibold">服务心跳</h2>
-            <span className="text-meta text-muted-foreground">
-              每 {hb.every_mins} 分钟一次 · 宽限 {hb.grace_mins} 分钟
-            </span>
-          </div>
+        <div className="space-y-2">
+          <SectionTitle
+            action={
+              <span className="text-meta text-muted-foreground">
+                每 {hb.every_mins} 分钟一次 · 宽限 {hb.grace_mins} 分钟
+              </span>
+            }
+          >
+            服务心跳
+          </SectionTitle>
           {svc.heartbeat && (
             <Panel className="p-3 text-meta flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono break-all">
-                URL：{svc.heartbeat.url}
-              </span>
+              <span className="font-mono break-all">URL：{svc.heartbeat.url}</span>
               <StatusBadge
                 tone={
                   svc.heartbeat.status === "ok"
@@ -116,6 +162,7 @@ export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
             <DataTable
               rows={reports}
               rowKey={(r) => String(r.at)}
+              fill={false}
               cols={[
                 {
                   key: "at",
@@ -146,7 +193,7 @@ export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
           ) : (
             <EmptyState title="暂无心跳报到记录" />
           )}
-        </section>
+        </div>
       )}
     </div>
   );
