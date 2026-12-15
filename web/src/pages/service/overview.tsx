@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
-import { ServerTag, serviceTone } from "@/components/common";
+import { serviceTone } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { Tip } from "@/components/kit";
 import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
@@ -125,20 +125,11 @@ export function ServiceOverviewTab({
           <div className="flex items-start justify-between gap-3 px-5 pt-4">
             <div className="min-w-0">
               <h2 className="text-title font-semibold">健康</h2>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-body">
-                <StatusBadge tone={runtime.tone} text={runtime.text} />
-                {primaryRoute ? (
-                  <Link className="group flex min-w-0 items-center gap-2" to={"/domains/" + encodeURIComponent(primaryRoute.spec.hostname)}>
-                    <span className="truncate font-mono text-meta group-hover:underline">{primaryRoute.spec.hostname}</span>
-                    <StatusBadge tone={routeStatus.tone} text={routeStatus.text} />
-                  </Link>
-                ) : <span className="text-muted-foreground">未绑定域名</span>}
-                {primaryRoute?.probe && (
-                  <span className={primaryRoute.probe.ok ? "text-meta text-muted-foreground" : "text-meta text-destructive wrap-anywhere"}>
-                    {primaryRoute.probe.ok ? "探测 " + primaryRoute.probe.ms + " ms" : primaryRoute.probe.detail || "探测失败"}
-                  </span>
-                )}
-              </div>
+              <p className={`text-body mt-0.5 ${routeStatus.tone === "bad" || routeStatus.tone === "warn" ? "text-foreground" : "text-muted-foreground"}`}>
+                {primaryRoute
+                  ? routeStatus.detail || (routeStatus.tone === "ok" ? "从域名到容器每一层都通" : routeStatus.text)
+                  : `${runtime.text} · 未绑定域名`}
+              </p>
             </div>
             <Button type="button" variant="ghost" size="sm" className="text-muted-foreground shrink-0" disabled={probing} onClick={runProbe}>
               <RefreshCwIcon className={probing ? "size-3.5 animate-spin" : "size-3.5"} />
@@ -155,9 +146,11 @@ export function ServiceOverviewTab({
                         <StatusDot tone={check.status === "skip" ? "idle" : check.status} className="size-2.5" />
                         {i < diagnosis.checks.length - 1 && <span className="hidden sm:block h-px flex-1 bg-border" />}
                       </span>
-                      {LAYER[check.layer] ?? check.layer}
+                      <span className="font-medium sm:font-normal">{LAYER[check.layer] ?? check.layer}</span>
                       <span className="ml-auto block truncate text-meta text-muted-foreground">
-                        {{ ok: "正常", warn: "提醒", bad: "异常", skip: "未检查" }[check.status]}
+                        {check.status === "ok"
+                          ? (check.subject || "正常")
+                          : ({ warn: "提醒", bad: "异常", skip: "未检查" }[check.status])}
                       </span>
                     </Link>
                   </Tip>
@@ -165,19 +158,19 @@ export function ServiceOverviewTab({
               ))}
             </ol>
           )}
-          {(routeStatus.detail || st) && (
-            <div className="mt-4 border-t px-5 py-3 text-meta text-muted-foreground space-y-1.5">
-              {routeStatus.detail && <div className="wrap-anywhere text-foreground">{routeStatus.detail}</div>}
-              {st && (
-                <details>
-                  <summary className="cursor-pointer hover:text-foreground">运行详情</summary>
-                  <div className="mt-2 grid gap-1 sm:grid-cols-2 wrap-anywhere">
-                    {statusLayers(st).map((line, i) => <div key={i}>{line}</div>)}
-                  </div>
-                </details>
-              )}
-            </div>
-          )}
+          <div className="mt-4 border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+            {primaryRoute && (
+              <span>
+                探测 <span className="font-mono">{primaryRoute.spec.hostname}</span>
+                {primaryRoute.probe
+                  ? primaryRoute.probe.ok
+                    ? ` · ${primaryRoute.probe.ms} ms`
+                    : ` · ${primaryRoute.probe.detail || "失败"}`
+                  : ""}
+              </span>
+            )}
+            {st && <span>{statusLayers(st).slice(0, 2).join(" · ")}</span>}
+          </div>
         </Card>
 
         <Card className="gap-0">
@@ -186,14 +179,9 @@ export function ServiceOverviewTab({
               <h2 className="text-title font-semibold">资源</h2>
               <p className="text-body text-muted-foreground mt-0.5">最近 24 小时</p>
             </div>
-            <div className="flex items-center gap-1">
-              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => onJumpSettings("svc-sec-limits")}>
-                调整上限
-              </Button>
-              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => onTab("metrics")}>
-                查看监控
-              </Button>
-            </div>
+            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground -mr-2" onClick={() => onJumpSettings("svc-sec-limits")}>
+              按峰值调整上限
+            </Button>
           </div>
           <div className="px-5 pt-3 pb-5">
             <MetricsPanel subject={svc.name} kind="svc" summary />
@@ -267,13 +255,15 @@ export function ServiceOverviewTab({
                 {routes.length ? (
                   <span className="flex flex-col items-end">
                     {routes.slice(0, 3).map((route) => (
-                      <Link
+                      <a
                         key={route.spec.hostname}
-                        className="truncate max-w-48 font-mono text-meta text-primary hover:underline"
-                        to={"/domains/" + encodeURIComponent(route.spec.hostname)}
+                        className="truncate max-w-48 text-body text-primary hover:underline"
+                        href={route.url}
+                        target="_blank"
+                        rel="noreferrer"
                       >
                         {route.spec.hostname}
-                      </Link>
+                      </a>
                     ))}
                   </span>
                 ) : (
@@ -286,10 +276,18 @@ export function ServiceOverviewTab({
                 <dt>内网地址</dt>
                 <dd className="space-y-0.5 font-mono text-meta">
                   {portsEntries.map(([portName, addr]) => (
-                    <div key={portName}>
+                    <button
+                      key={portName}
+                      type="button"
+                      title="点击复制"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(addr).then(() => toast.success(`已复制 ${addr}`));
+                      }}
+                      className="block ml-auto text-right hover:text-foreground transition-colors cursor-pointer"
+                    >
                       {addr}
                       {svc.host_ports?.[portName] ? ` (:${svc.host_ports[portName]})` : ""}
-                    </div>
+                    </button>
                   ))}
                   {lanEntries.map(([portName, addrs]) => (
                     <div key={`lan-${portName}`} className="text-muted-foreground">
@@ -326,13 +324,6 @@ export function ServiceOverviewTab({
                 </dd>
               </div>
             )}
-            <div>
-              <dt>服务器</dt>
-              <dd className="flex flex-wrap items-center justify-end gap-2">
-                <Link to={`/servers/${encodeURIComponent(svc.spec.server)}`}><ServerTag name={svc.spec.server} /></Link>
-                <Link className="text-meta text-muted-foreground hover:underline" to={`/servers/${encodeURIComponent(svc.spec.server)}?tab=metrics`}>同机用量</Link>
-              </dd>
-            </div>
             <div>
               <dt>备份</dt>
               <dd>

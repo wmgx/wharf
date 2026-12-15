@@ -1,9 +1,8 @@
 import {
   ArrowRightLeftIcon,
-  ArrowUpCircleIcon,
-  ArrowUpRightIcon,
   CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   HammerIcon,
   HistoryIcon,
   MoreHorizontalIcon,
@@ -357,13 +356,13 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         className="gap-4"
       >
         <StickyHead>
-          <div className="space-y-3">
+          <div className="space-y-4">
             <div className="sm:hidden">
               <BackLink label="服务" onClick={() => guardedNavigate("/services")} />
             </div>
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="text-page font-semibold tracking-tight wrap-anywhere">
                     {svc.spec.display_name || svc.name}
                   </h1>
@@ -379,20 +378,37 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                             : st?.actual ?? "未知"
                     }
                   />
-                  {svc.spec.group && <Tag>{svc.spec.group}</Tag>}
+                  {(upd?.newer || Boolean(upd?.tags?.length)) && <Tag tone="info">新版本</Tag>}
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-meta text-muted-foreground">
+                <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
                   {svc.spec.display_name && svc.spec.display_name !== svc.name && (
-                    <><span className="font-mono wrap-anywhere">{svc.name}</span><span>·</span></>
+                    <>
+                      <span className="font-mono text-meta wrap-anywhere">{svc.name}</span>
+                      <span aria-hidden>·</span>
+                    </>
                   )}
-                  <span className="font-mono truncate max-w-80" title={sourceLabel}>
+                  <Tag>
+                    {"compose" in svc.spec.source
+                      ? `Compose${(svc.containers?.length ?? 0) > 1 ? ` · ${svc.containers!.length} 个容器` : ""}`
+                      : "build" in svc.spec.source || "git" in svc.spec.source
+                        ? "代码构建"
+                        : "单镜像"}
+                  </Tag>
+                  <span className="font-mono text-meta truncate max-w-80" title={sourceLabel}>
                     {sourceLabel}
                   </span>
-                  <span>·</span>
+                  <span aria-hidden>·</span>
+                  <span>在</span>
                   <ServerTag
                     name={svc.spec.server}
                     onClick={() => guardedNavigate(`/servers/${encodeURIComponent(svc.spec.server)}`)}
                   />
+                  {svc.spec.group && (
+                    <>
+                      <span aria-hidden>·</span>
+                      <span>服务组 {svc.spec.group}</span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -402,9 +418,10 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     type="button"
                     size="sm"
                     variant="outline"
+                    className="gap-1.5"
                     onClick={() => openExternal(primaryRoute.url)}
                   >
-                    <ArrowUpRightIcon className="size-3.5" />
+                    <ExternalLinkIcon className="size-3.5" />
                     打开
                   </Button>
                 )}
@@ -412,6 +429,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   <Button
                     type="button"
                     size="sm"
+                    className="gap-1.5"
                     onClick={() =>
                       actions.plan({
                         title: `更新 ${svc.name}`,
@@ -419,7 +437,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       })
                     }
                   >
-                    <ArrowUpCircleIcon className="size-3.5" />
+                    <UploadIcon className="size-3.5" />
                     更新
                   </Button>
                 )}
@@ -427,6 +445,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   <Button
                     type="button"
                     size="sm"
+                    className="gap-1.5"
                     onClick={() => {
                       const t = upd!.tags![0];
                       actions.plan({
@@ -435,7 +454,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       });
                     }}
                   >
-                    <ArrowUpCircleIcon className="size-3.5" />
+                    <UploadIcon className="size-3.5" />
                     升级到 {upd!.tags![0].tag}
                   </Button>
                 )}

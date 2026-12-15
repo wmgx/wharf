@@ -103,13 +103,12 @@ export function ServiceDomainsTab({
       </div>
 
       {view === "domains" ? (
-        <div className="space-y-6">
-          <section className="space-y-2">
-            <h2 className="text-title font-semibold">绑定域名</h2>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-x-4 gap-y-6 items-start">
+          <section className="lg:col-span-2 min-w-0 space-y-2">
+            <h2 className="text-body font-medium text-muted-foreground">域名（{routes.length}）</h2>
             {routes.length === 0 ? (
               <EmptyState
                 title="还没有绑定域名"
-                description="目前只能通过服务器内网或端口访问，点击右上角可添加域名。"
                 action={
                   <Button type="button" size="sm" onClick={onAddRoute}>
                     加域名
@@ -179,9 +178,11 @@ export function ServiceDomainsTab({
             )}
           </section>
 
-          {forwards.length > 0 && (
-            <section className="space-y-2">
-              <h2 className="text-title font-semibold">四层转发 ({forwards.length})</h2>
+          <section className="min-w-0 space-y-2">
+            <h2 className="text-body font-medium text-muted-foreground">四层转发（{forwards.length}）</h2>
+            {forwards.length === 0 ? (
+              <Panel className="p-4 text-body text-muted-foreground">暂无四层转发</Panel>
+            ) : (
               <Panel>
                 <Rows limit={20}>
                   {forwards.map(({ g, f }) => (
@@ -220,8 +221,8 @@ export function ServiceDomainsTab({
                   ))}
                 </Rows>
               </Panel>
-            </section>
-          )}
+            )}
+          </section>
         </div>
       ) : (
         <ShareList

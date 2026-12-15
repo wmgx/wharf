@@ -43,6 +43,52 @@ interface Line {
   color: string;
 }
 
+function SparkTile({
+  label,
+  value,
+  sub,
+  points,
+  color,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  points: Point[];
+  color: string;
+}) {
+  const path = useMemo(() => {
+    if (points.length < 2) return "";
+    const ys = points.map((p) => p[1]);
+    const min = Math.min(...ys);
+    const max = Math.max(...ys, min + 1e-6);
+    const span = max - min || 1;
+    return points
+      .map((p, i) => {
+        const x = (i / (points.length - 1)) * 100;
+        const y = 28 - ((p[1] - min) / span) * 24;
+        return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+  }, [points]);
+
+  return (
+    <div className="rounded-lg border bg-background/40 p-3 flex flex-col justify-between gap-1.5 min-w-0">
+      <div className="text-meta text-muted-foreground">{label}</div>
+      <div className="text-[1.125rem] font-semibold tabular-nums truncate">{value}</div>
+      <div className="h-8 w-full">
+        {path ? (
+          <svg viewBox="0 0 100 32" preserveAspectRatio="none" className="h-full w-full overflow-visible">
+            <path d={path} fill="none" stroke={color} strokeWidth={1.6} vectorEffect="non-scaling-stroke" />
+          </svg>
+        ) : (
+          <div className="h-full flex items-center text-meta text-muted-foreground/60">—</div>
+        )}
+      </div>
+      {sub && <div className="text-meta text-muted-foreground tabular-nums truncate">{sub}</div>}
+    </div>
+  );
+}
+
 /** 服务器（`host`）或服务（`svc`）的资源曲线，加上事件点（部署、备份耗时）。 */
 export function MetricsPanel({ subject, kind, title = "资源", summary = false }: { subject: string; kind: "host" | "svc"; title?: string; summary?: boolean }) {
   const [range, setRange] = useState<Range>("24h");
@@ -50,12 +96,61 @@ export function MetricsPanel({ subject, kind, title = "资源", summary = false 
   const s = data?.series ?? {};
   const get = (name: string) => s[`${kind}.${name}`] ?? [];
   const last = (name: string) => get(name).at(-1)?.[1];
+  const peak = (pts: Point[]) => (pts.length ? Math.max(...pts.map((p) => p[1])) : undefined);
   const span: [number, number] = data ? [data.from, data.to] : [0, 1];
   const gap = (data?.step_ms ?? 60000) * 2.5;
   const memTotal = last("mem_total");
   const diskTotal = last("disk_total");
   const deploys = s["deploy.secs"] ?? [];
   const backups = s["backup.secs"] ?? [];
+
+  if (summary) {
+    if (error) return <ErrorNote error={error} />;
+    const cpuPts = get("cpu");
+    const memPts = get("mem");
+    const netRxPts = get("net_rx");
+    const p95Pts = s["req.p95"] ?? [];
+    const diskPts = get("disk");
+    const cpuVal = last("cpu");
+    const memVal = last("mem");
+    const netVal = last("net_rx");
+    const p95Val = p95Pts.at(-1)?.[1];
+    const diskVal = last("disk");
+    const cpuPeak = peak(cpuPts);
+    const memPeak = peak(memPts);
+    return (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <SparkTile
+          label="CPU"
+          value={cpuVal != null ? pct(cpuVal) : "—"}
+          sub={cpuPeak != null ? `峰值 ${pct(cpuPeak)}` : "近 24 小时"}
+          points={cpuPts}
+          color="var(--chart-1, var(--primary))"
+        />
+        <SparkTile
+          label="内存"
+          value={memVal != null ? bytes(memVal) : "—"}
+          sub={memTotal ? `上限 ${bytes(memTotal)}` : memPeak != null ? `峰值 ${bytes(memPeak)}` : "近 24 小时"}
+          points={memPts}
+          color="var(--chart-2, var(--primary))"
+        />
+        <SparkTile
+          label={kind === "host" ? "磁盘" : "网络"}
+          value={kind === "host" ? (diskVal != null ? bytes(diskVal) : "—") : (netVal != null ? rate(netVal) : "—")}
+          sub={kind === "host" ? (diskTotal ? `共 ${bytes(diskTotal)}` : "近 24 小时") : "入站速率"}
+          points={kind === "host" ? diskPts : netRxPts}
+          color="var(--chart-3, var(--success))"
+        />
+        <SparkTile
+          label="响应"
+          value={p95Val != null ? ms(p95Val) : "—"}
+          sub={p95Pts.length ? "P95 延迟" : "暂无请求数据"}
+          points={p95Pts}
+          color="var(--chart-2, var(--warning))"
+        />
+      </div>
+    );
+  }
 
   const resources = (
     <>
@@ -71,10 +166,6 @@ export function MetricsPanel({ subject, kind, title = "资源", summary = false 
       />
     </>
   );
-  if (summary) {
-    if (error) return <ErrorNote error={error} />;
-    return <div className="grid gap-3 sm:grid-cols-2">{resources}</div>;
-  }
 
   return (
     <>
