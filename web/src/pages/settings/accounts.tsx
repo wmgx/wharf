@@ -3,13 +3,15 @@ import { useSearchParams } from "react-router-dom";
 import { CloudIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ago, CardsSkeleton, Empty, ErrorNote, Notice, SectionTitle } from "@/components/common";
+import { ago, CardsSkeleton, ErrorNote, Notice } from "@/components/common";
+import { DataTable, type Col } from "@/components/DataTable";
 import { Field, toName } from "@/components/fields";
-import { ConfirmDialog, Panel } from "@/components/kit";
+import { ConfirmDialog, Facts } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
 
@@ -21,9 +23,12 @@ export function Accounts() {
   const [params, setParams] = useSearchParams();
   const [addingNow, setAdding] = useState(false);
   const adding = addingNow || params.get("add") === "account";
+  const [selectedName, setSelectedName] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
+
+  const active = selectedName ? (data ?? []).find((a) => a.name === selectedName) ?? null : null;
 
   const rediscover = async (name: string) => {
     setBusy(name);
@@ -46,96 +51,142 @@ export function Accounts() {
     try {
       await api.del(`/api/accounts/${encodeURIComponent(name)}`);
       toast.success(`已删除账号 ${name}`);
+      if (selectedName === name) setSelectedName(null);
       refresh();
     } catch (e) {
       toast.error(`删除 ${name} 失败`, { description: (e as Error).message });
     }
   };
 
-  return <>
-      <SectionTitle count={data?.length} action={ <Button variant="ghost" size="sm" onClick={() => setAdding(true)}>
-          <PlusIcon />
-          加账号
-        </Button> }>厂商账号</SectionTitle>
+  const cols: Col<AccountView>[] = [
+    {
+      key: "name",
+      header: "账号",
+      cell: (a) => (
+        <div className="flex items-center gap-2.5">
+          <span className="grid size-7 shrink-0 place-items-center rounded-md border bg-muted text-muted-foreground">
+            <KeyRoundIcon className="size-3.5" />
+          </span>
+          <div className="min-w-0">
+            <div className="font-medium">{a.name}</div>
+            <div className="font-mono text-xs text-muted-foreground">{a.kind}</div>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "token",
+      header: "凭证",
+      show: "hidden sm:table-cell",
+      cell: (a) => <span className="font-mono text-xs text-muted-foreground">{a.token}</span>,
+    },
+    {
+      key: "zones",
+      header: "域名",
+      cell: (a) =>
+        a.zones.length ? (
+          <div className="flex flex-wrap gap-1">
+            {a.zones.map((z) => (
+              <Badge key={z} variant="secondary" className="font-mono font-normal">
+                {z}
+              </Badge>
+            ))}
+          </div>
+        ) : (
+          <span className="text-xs text-muted-foreground">无</span>
+        ),
+    },
+    {
+      key: "updated",
+      header: "更新时间",
+      right: true,
+      cell: (a) => <span className="text-xs text-muted-foreground">{ago(a.updated_at)}</span>,
+    },
+  ];
+
+  return (
+    <div className="space-y-3">
       <ErrorNote error={error} />
       {!data ? (
         <CardsSkeleton count={1} />
-      ) : data.length === 0 ? (
-        <Empty>还没有厂商账号</Empty>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))] gap-3">
-          {data.map((a) => (
-            <Panel key={a.name} className="flex flex-col gap-3 p-4">
-              <div className="flex items-center gap-3">
-                <span className="grid size-9 place-items-center rounded-lg border bg-muted text-muted-foreground">
-                  <KeyRoundIcon className="size-4" />
-                </span>
-                <div className="min-w-0">
-                  <div className="font-semibold">{a.name}</div>
-                  <div className="font-mono text-xs text-muted-foreground">
-                    {a.kind} · {a.token}
-                  </div>
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {a.zones.length ? (
-                  a.zones.map((z) => (
-                    <Badge key={z} variant="secondary" className="font-mono">
-                      {z}
-                    </Badge>
-                  ))
-                ) : (
-                  <span className="text-sm text-muted-foreground">
-                    没有发现域名
-                  </span>
-                )}
-              </div>
-              {a.warnings?.map((w) => (
-                <Notice key={w} kind="warn">
-                  {w}
-                </Notice>
+        <DataTable
+          title={`厂商账号（${data.length}）`}
+          actions={
+            <Button size="sm" onClick={() => setAdding(true)}>
+              <PlusIcon />
+              添加账号
+            </Button>
+          }
+          rows={data}
+          rowKey={(a) => a.name}
+          cols={cols}
+          onRowClick={(a) => setSelectedName(a.name)}
+          empty="还没有厂商账号"
+          fill={false}
+        />
+      )}
+      <Sheet open={!!active} onOpenChange={(o) => !o && setSelectedName(null)}>
+        <SheetContent className="w-full sm:max-w-md overflow-y-auto">
+          {active && (
+            <div className="flex flex-col gap-5 p-1">
+              <SheetHeader className="p-0">
+                <SheetTitle>{active.name}</SheetTitle>
+              </SheetHeader>
+              <Facts
+                items={[
+                  ["类型", <span className="font-mono text-xs">{active.kind}</span>],
+                  ["凭证", <span className="font-mono text-xs">{active.token}</span>],
+                  [
+                    "发现域名",
+                    active.zones.length ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {active.zones.map((z) => (
+                          <Badge key={z} variant="secondary" className="font-mono font-normal">
+                            {z}
+                          </Badge>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">没有发现域名</span>
+                    ),
+                  ],
+                  ["更新时间", ago(active.updated_at)],
+                ]}
+              />
+              {active.warnings?.map((w) => (
+                <Notice key={w} kind="warn">{w}</Notice>
               ))}
-              <div className="mt-auto flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                <span className="whitespace-nowrap">
-                  更新于 {ago(a.updated_at)}
-                </span>
-                {a.kind === "cloudflare" && (
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="ml-auto"
-                    onClick={() => setImporting(a.name)}
-                  >
+              <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                {active.kind === "cloudflare" && (
+                  <Button size="sm" variant="outline" onClick={() => setImporting(active.name)}>
                     <CloudIcon />
                     Workers / Pages
                   </Button>
                 )}
                 <Button
-                  variant="ghost"
-                  size="xs"
-                  className={a.kind === "cloudflare" ? undefined : "ml-auto"}
-                  disabled={busy === a.name}
-                  onClick={() => rediscover(a.name)}
+                  size="sm"
+                  variant="outline"
+                  disabled={busy === active.name}
+                  onClick={() => rediscover(active.name)}
                 >
-                  <RefreshCwIcon
-                    className={busy === a.name ? "animate-spin" : undefined}
-                  />
+                  <RefreshCwIcon className={busy === active.name ? "animate-spin" : undefined} />
                   重新发现
                 </Button>
                 <Button
+                  size="sm"
                   variant="ghost"
-                  size="xs"
-                  className="text-destructive"
-                  onClick={() => setRemoving(a.name)}
+                  className="ml-auto text-destructive hover:text-destructive"
+                  onClick={() => setRemoving(active.name)}
                 >
                   <Trash2Icon />
                   删除
                 </Button>
               </div>
-            </Panel>
-          ))}
-        </div>
-      )}
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
       {importing && (
         <EdgeImport account={importing} onClose={() => setImporting(null)} />
       )}
@@ -154,7 +205,8 @@ export function Accounts() {
         />
       )}
       <ConfirmDialog open={!!removing} title={`删除账号 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>只删除 Wharf 保存的 token。</ConfirmDialog>
-  </>;
+    </div>
+  );
 }
 
 /** 只在打开时挂载，关掉就丢弃输入的 token。 */
