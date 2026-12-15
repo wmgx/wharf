@@ -214,7 +214,7 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
               <Link
                 key={s.name}
                 to={`/servers/${encodeURIComponent(s.name)}?tab=network`}
-                className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs shadow-xs hover:bg-accent/40"
+                className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs hover:bg-accent/40"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-sm font-medium wrap-anywhere">{s.name}</span>

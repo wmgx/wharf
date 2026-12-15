@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { HistoryIcon, SearchIcon } from "lucide-react";
 import { api } from "@/api";
-import { Empty, ErrorNote } from "@/components/common";
-import { Button } from "@/components/ui/button";
-import { DataTable } from "@/components/DataTable";
+import { ErrorNote } from "@/components/common";
 import { PagedList } from "@/components/PagedList";
+import { Tag } from "@/components/StatusBits";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { Timeline } from "@/types";
 
@@ -19,7 +22,8 @@ const KINDS: Record<string, string> = {
   op: "操作",
 };
 
-export function ServiceTimeline({ name, query }: { name: string; query: string }) {
+export function ServiceTimeline({ name }: { name: string }) {
+  const [query, setQuery] = useState("");
   const [view, setView] = useState<Timeline>({ items: [], next_before: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -31,14 +35,20 @@ export function ServiceTimeline({ name, query }: { name: string; query: string }
     setView({ items: [], next_before: null });
     setLoading(true);
     setError(null);
-    api.get<Timeline>(path).then((data) => {
-      if (version.current === current) setView(data);
-    }).catch((e) => {
-      if (version.current === current) setError(e);
-    }).finally(() => {
-      if (version.current === current) setLoading(false);
-    });
-    return () => { version.current += 1; };
+    api
+      .get<Timeline>(path)
+      .then((data) => {
+        if (version.current === current) setView(data);
+      })
+      .catch((e) => {
+        if (version.current === current) setError(e);
+      })
+      .finally(() => {
+        if (version.current === current) setLoading(false);
+      });
+    return () => {
+      version.current += 1;
+    };
   }, [path]);
 
   const earlier = async () => {
@@ -48,7 +58,10 @@ export function ServiceTimeline({ name, query }: { name: string; query: string }
     try {
       const data = await api.get<Timeline>(`${path}&before=${view.next_before}`);
       if (version.current === current) {
-        setView((previous) => ({ items: [...previous.items, ...data.items], next_before: data.next_before }));
+        setView((previous) => ({
+          items: [...previous.items, ...data.items],
+          next_before: data.next_before,
+        }));
       }
     } catch (e) {
       if (version.current === current) setError(e);
@@ -67,53 +80,73 @@ export function ServiceTimeline({ name, query }: { name: string; query: string }
   }, [view.items, query]);
 
   return (
-    <>
-      {view.next_before != null && (
-        <Button className="sm:ml-auto" variant="outline" size="sm" disabled={loading} onClick={earlier}>
-          {loading ? "加载中…" : "加载更早的事件"}
-        </Button>
-      )}
-      <div className="w-full min-w-0 space-y-3">
+    <Card className="gap-0">
+      <CardHeader className="px-5 pt-4 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+        <CardTitle className="text-title flex items-center gap-1.5">
+          <HistoryIcon className="size-4 text-muted-foreground" />
+          <span>服务事件时间线</span>
+        </CardTitle>
+        {view.next_before != null && (
+          <Button type="button" variant="ghost" size="xs" disabled={loading} onClick={earlier}>
+            {loading ? "加载中…" : "加载更早"}
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent className="px-5 pb-4 space-y-3">
+        <div className="relative w-full sm:w-72">
+          <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="搜索服务事件"
+            placeholder="搜索服务事件"
+            className="h-8 pl-8 text-body"
+          />
+        </div>
         <ErrorNote error={error} />
         {filtered.length ? (
           <PagedList rows={filtered} filter={query}>
             {(items) => (
-              <DataTable
-                rows={items}
-                rowKey={(item) => `${item.at}-${item.kind}-${items.indexOf(item)}`}
-                cols={[
-                  {
-                    key: "time",
-                    header: "时间",
-                    className: "whitespace-nowrap text-muted-foreground tabular-nums",
-                    cell: (item) => new Date(item.at).toLocaleString("zh-CN"),
-                  },
-                  { key: "kind", header: "类型", cell: (item) => KINDS[item.kind] ?? item.kind },
-                  {
-                    key: "title",
-                    header: "事件",
-                    cell: (item) => item.kind === "deploy" || item.kind === "backup" ? (
-                      <Link className="hover:underline" to={item.kind === "deploy" ? "?tab=history&view=versions" : "?tab=data&sub=backup"}>
-                        {item.title}
-                      </Link>
-                    ) : item.title,
-                  },
-                  {
-                    key: "result",
-                    header: "结果",
-                    cell: (item) => item.ok == null ? "—" : (
-                      <span className={item.ok ? "text-success" : "text-destructive"}>{item.ok ? "成功" : "失败"}</span>
-                    ),
-                  },
-                  { key: "actor", header: "发起人", cell: (item) => item.actor || "—" },
-                ]}
-              />
+              <div className="divide-y rounded-lg border text-body">
+                {items.map((item, idx) => (
+                  <div
+                    key={`${item.at}-${item.kind}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <Tag>{KINDS[item.kind] ?? item.kind}</Tag>
+                      {item.kind === "backup" ? (
+                        <Link className="hover:underline" to="?tab=data&sub=backup">
+                          {item.title}
+                        </Link>
+                      ) : (
+                        <span className="wrap-anywhere">{item.title}</span>
+                      )}
+                      {item.ok != null && (
+                        <span className={item.ok ? "text-meta text-success" : "text-meta text-destructive"}>
+                          {item.ok ? "成功" : "失败"}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-meta text-muted-foreground tabular-nums shrink-0">
+                      {new Date(item.at).toLocaleString("zh-CN")}
+                      {item.actor ? ` · ${item.actor}` : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
           </PagedList>
         ) : loading ? (
-          <Skeleton className="h-40 rounded-xl" />
-        ) : !error && <Empty>{query.trim() ? "没有匹配的服务事件" : "暂无服务事件"}</Empty>}
-      </div>
-    </>
+          <Skeleton className="h-32 rounded-lg" />
+        ) : (
+          !error && (
+            <div className="rounded-lg border px-4 py-3 text-body text-muted-foreground">
+              {query.trim() ? "没有匹配的服务事件" : "暂无服务事件"}
+            </div>
+          )
+        )}
+      </CardContent>
+    </Card>
   );
 }

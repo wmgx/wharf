@@ -114,7 +114,7 @@ export function ImageTop({ server }: { server?: string }) {
     {!rows.length ? (
       !error && !data?.errors[server ?? ""] && <Empty>{!data ? "查询中…" : images.length ? "没有匹配的镜像" : "没有镜像数据"}</Empty>
     ) : (
-      <Table containerClassName="table-scroll table-compact rounded-xl border bg-card">
+      <Table containerClassName="table-scroll rounded-xl border bg-card">
         <TableHeader><TableRow>
           <TableHead>镜像</TableHead>
           {!server && <TableHead>机器</TableHead>}

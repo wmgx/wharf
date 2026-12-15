@@ -194,7 +194,7 @@ function SettingsFields({
   return (
     <AnchorSettingsLayout sections={sections} initialActive={initialSection}>
       <section id="network" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">网络</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">网络</h2>
         <Panel className="grid gap-4 p-4">
           <div>
             <Button
@@ -254,7 +254,7 @@ function SettingsFields({
       </section>
 
       <section id="egress" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">访问外网</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">访问外网</h2>
         <Panel className="grid gap-4 p-4">
           <EgressFields
             server={server.name}
@@ -329,7 +329,7 @@ function SettingsFields({
       </section>
 
       <section id="deploy" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">部署与镜像源</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">部署与镜像源</h2>
         <Panel className="grid gap-4 p-4">
           <Field
             label="镜像加速源"
@@ -374,7 +374,7 @@ function SettingsFields({
       </section>
 
       <section id="traffic" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">流量与续费</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">流量与续费</h2>
         <Panel className="grid gap-4 p-4 sm:grid-cols-3">
           <Field label="每月流量额度（GB）" htmlFor="srv-quota">
             <Input
@@ -418,7 +418,7 @@ function SettingsFields({
       </section>
 
       <section id="agent" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">Agent 与安全操作</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">Agent 与安全操作</h2>
         <Panel className="grid gap-4 p-4">
           <Field
             label="Agent 内存上限"
@@ -479,7 +479,7 @@ function SettingsFields({
       </section>
 
       <section id="access" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">宿主机控制权限</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">宿主机控制权限</h2>
         <Panel className="grid gap-3 p-4">
           <label className="flex items-start gap-2 text-sm cursor-pointer">
             <Checkbox
@@ -533,7 +533,7 @@ function SettingsFields({
       </section>
 
       <section id="danger" className={SERVER_FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">危险操作</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">危险操作</h2>
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-destructive/30 p-4">
           <div className="grid flex-1 gap-0.5 text-sm">
             <span className="font-medium">从 Wharf 移除服务器</span>

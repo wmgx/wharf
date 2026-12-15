@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { EyeIcon, HistoryIcon, RotateCcwIcon, SearchIcon } from "lucide-react";
+import { EyeIcon, HistoryIcon, RotateCcwIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock } from "@/components/CodeHighlight";
@@ -17,30 +17,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { DeploymentView } from "@/types";
 import { ServiceTimeline } from "./timeline";
 
 export function HistoryTab({ name }: { name: string }) {
-  const [query, setQuery] = useState("");
-
   return (
     <div className="space-y-4">
-      <div className="space-y-3">
-        <div className="relative w-full sm:w-72">
-          <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="筛选已加载的服务事件"
-            placeholder="搜索已加载的事件、类型或操作人"
-            className="h-8 pl-8 text-body"
-          />
-        </div>
-        <ServiceTimeline key={name} name={name} query={query} />
-      </div>
-
+      <ServiceTimeline key={name} name={name} />
       <DeploymentsHistory name={name} />
     </div>
   );

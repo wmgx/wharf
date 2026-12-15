@@ -131,7 +131,7 @@ export function ServerDisk({
         <Empty>还没有各服务磁盘测量记录</Empty>
       ) : (
         <Panel className="overflow-x-auto">
-          <Table className="table-compact">
+          <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>服务</TableHead>
