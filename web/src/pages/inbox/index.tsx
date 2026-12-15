@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
@@ -337,30 +337,30 @@ export function InboxPage() {
                   </details>
                 )}
               </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
-                <div>
-                  {selectedItem.alert && (
-                    <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => toggleAck(selectedItem)}>
-                      <Check className="size-3.5" />
-                      {selectedItem.acked ? "取消确认" : "确认告警"}
-                    </Button>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  {selectedItem.issue?.code === "pending_changes" ? (
-                    <Button size="sm" onClick={() => {
-                      setSelected(undefined);
-                      actions.plan({ title: "执行未完成的改动", changes: [] });
-                    }}>预览改动</Button>
-                  ) : selectedItem.targetPath !== "/inbox" && (
-                    <Button size="sm" onClick={() => {
-                      setSelected(undefined);
-                      guardedNavigate(selectedItem.targetPath);
-                    }}>
-                      {selectedItem.issue ? issueDestination(selectedItem.issue).label : "前往处理"}
-                    </Button>
-                  )}
-                </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-end gap-2">
+                {selectedItem.alert && (
+                  <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => toggleAck(selectedItem)}>
+                    <Check className="size-3.5" />
+                    {selectedItem.acked ? "取消确认" : "确认告警"}
+                  </Button>
+                )}
+                {selectedItem.issue?.code === "pending_changes" ? (
+                  <Button size="sm" onClick={() => {
+                    setSelected(undefined);
+                    actions.plan({ title: "执行未完成的改动", changes: [] });
+                  }}>
+                    预览改动
+                    <ArrowRight className="size-3.5" />
+                  </Button>
+                ) : selectedItem.targetPath !== "/inbox" && (
+                  <Button size="sm" onClick={() => {
+                    setSelected(undefined);
+                    guardedNavigate(selectedItem.targetPath);
+                  }}>
+                    {selectedItem.issue ? issueDestination(selectedItem.issue).label : "前往处理"}
+                    <ArrowRight className="size-3.5" />
+                  </Button>
+                )}
               </SheetFooter>
             </>
           )}

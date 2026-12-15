@@ -127,10 +127,7 @@ export function ServerHostUnits({
 
   return (
     <>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <p className="flex-1 text-sm text-muted-foreground">
-          宿主机上自建的 systemd 单元；「接管」后异常停止会告警，启用「宿主机系统配置」权限后可直接启停。
-        </p>
+      <div className="mb-3 flex items-center justify-end gap-2">
         <Button
           variant="ghost"
           size="sm"

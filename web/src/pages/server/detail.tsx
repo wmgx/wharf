@@ -10,6 +10,7 @@ import { useDraft } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
 import { OpBar, serverOps } from "@/components/ops";
 import { StickyHead } from "@/components/StickyHead";
+import { Tag } from "@/components/StatusBits";
 import { ServiceUsage } from "@/components/usage";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -270,11 +271,21 @@ function ServerDetailBody({ server }: { server: ServerView }) {
                   {!server.joined ? "等待加入" : server.online ? "在线" : "离线"}
                 </StatusBadge>
               </div>
-              {description && (
-                <p className="mt-1 text-meta text-muted-foreground">
-                  {description}
-                </p>
-              )}
+              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+                {description && <span>{description}</span>}
+                {server.private_addr?.ip && (
+                  <>
+                    {description && <span aria-hidden>·</span>}
+                    <span className="font-mono text-meta">{server.private_addr.ip}</span>
+                  </>
+                )}
+                {report?.version && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <Tag>Agent {report.version}</Tag>
+                  </>
+                )}
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -316,6 +327,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
           traffic={traffic}
           loading={host.loading}
           onRefresh={() => void host.load()}
+          onSettings={() => setTab("settings")}
         />
       </TabsContent>
 

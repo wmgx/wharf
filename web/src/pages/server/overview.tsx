@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import { RefreshCwIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Dot, Notice, ago, serviceTone } from "@/components/common";
-import { Facts } from "@/components/kit";
 import { ObjectIssues } from "@/components/issues";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -19,6 +18,7 @@ export function Overview({
   traffic,
   loading,
   onRefresh,
+  onSettings,
 }: {
   server: ServerView;
   status: Status;
@@ -26,6 +26,7 @@ export function Overview({
   traffic: Traffic | null;
   loading: boolean;
   onRefresh?: () => void;
+  onSettings?: () => void;
 }) {
   const name = server.name;
   const r = server.report;
@@ -118,8 +119,8 @@ export function Overview({
         <Notice kind="warn">装了需要重启才生效的系统更新</Notice>
       )}
 
-      <div className="grid items-start gap-4 @[45rem]:grid-cols-[minmax(0,1fr)_18rem]">
-        <div className="min-w-0 space-y-4 @container">
+      <div className="grid grid-cols-1 lg:grid-cols-3 items-start gap-4">
+        <div className="lg:col-span-2 min-w-0 space-y-4 @container">
           <Card className="gap-0">
             <div className="flex items-center justify-between gap-2 px-5 pt-4 pb-3">
               <h2 className="text-title font-semibold">健康</h2>
@@ -135,7 +136,7 @@ export function Overview({
                   <RefreshCwIcon
                     className={loading ? "size-3.5 animate-spin" : "size-3.5"}
                   />
-                  刷新状态
+                  刷新
                 </Button>
               )}
             </div>
@@ -284,72 +285,61 @@ export function Overview({
 
         <aside className="min-w-0 space-y-4">
           <Card className="gap-0 wrap-anywhere">
-            <div className="px-5 pt-4 pb-2">
+            <div className="flex items-center justify-between px-5 pt-4 pb-2">
               <h2 className="text-title font-semibold">基本信息</h2>
+              {onSettings && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground -mr-2"
+                  onClick={onSettings}
+                >
+                  修改
+                </Button>
+              )}
             </div>
-            <div className="px-5 pb-4">
-              <Facts
-                className="grid-cols-[5rem_minmax(0,1fr)] gap-x-3 text-body [&>dd]:text-right"
-              items={[
+            <dl className="px-5 pb-4 text-body divide-y">
+              {(
                 [
-                  "公网 IP",
-                  server.public_ip !== (egress?.ipv4 ?? r?.public_ip) &&
-                    server.public_ip && (
-                      <span className="font-mono text-xs">{server.public_ip}</span>
-                    ),
-                ],
-                [
-                  "出口 IPv4",
-                  <span className="font-mono text-xs">
-                    {egress?.ipv4 ?? r?.public_ip ?? "-"}
-                  </span>,
-                ],
-                [
-                  "出口 IPv6",
-                  <span className="font-mono text-xs">
-                    {egress?.ipv6 ?? (egress ? "无" : "-")}
-                  </span>,
-                ],
-                [
-                  "运营商",
-                  [egress?.asn, egress?.operator].filter(Boolean).join(" ") || "-",
-                ],
-                [
-                  "地区",
-                  [egress?.country, egress?.city].filter(Boolean).join(" ") || "-",
-                ],
-                [
-                  "Docker Hub",
-                  <div>
-                    剩余额度 {quotaText}
-                    <div className="text-meta text-muted-foreground" title={quota?.checked_at}>
-                      {[quota?.checked_at && `查询于 ${ago(quota.checked_at)}`, mirror && "已设镜像源"].filter(Boolean).join(" · ")}
-                    </div>
-                  </div>,
-                ],
-                [
-                  "内网地址",
-                  server.private_addr?.ip && (
-                    <span className="font-mono text-xs">
-                      {server.private_addr.ip}
-                    </span>
-                  ),
-                ],
-                [
-                  "系统",
-                  info
-                    ? `${info.os ?? r?.os ?? "-"} · 内核 ${info.kernel}`
-                    : r?.os,
-                ],
-                [
-                  "Docker",
-                  r?.docker_version &&
-                    `${r.docker_version}${r.compose_version ? ` · compose ${r.compose_version}` : ""}`,
-                ],
-                ["Agent", r && `${r.version}${r.build ? ` · ${r.build}` : ""}`],
-              ]}
-            />
-            </div>
+                  ...(server.public_ip && server.public_ip !== (egress?.ipv4 ?? r?.public_ip)
+                    ? ([["公网 IP", <span className="font-mono text-meta">{server.public_ip}</span>]] as [string, ReactNode][])
+                    : []),
+                  ["出口 IPv4", <span className="font-mono text-meta">{egress?.ipv4 ?? r?.public_ip ?? "—"}</span>],
+                  ["出口 IPv6", <span className="font-mono text-meta">{egress?.ipv6 ?? (egress ? "无" : "—")}</span>],
+                  ["运营商", [egress?.asn, egress?.operator].filter(Boolean).join(" ") || "—"],
+                  ["地区", [egress?.country, egress?.city].filter(Boolean).join(" ") || "—"],
+                  [
+                    "Docker Hub",
+                    <div>
+                      <div>剩余额度 {quotaText}</div>
+                      {(quota?.checked_at || mirror) && (
+                        <div className="text-meta text-muted-foreground" title={quota?.checked_at}>
+                          {[quota?.checked_at && `查询于 ${ago(quota.checked_at)}`, mirror && "已设镜像源"].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                    </div>,
+                  ],
+                  ...(server.private_addr?.ip
+                    ? ([["内网地址", <span className="font-mono text-meta">{server.private_addr.ip}</span>]] as [string, ReactNode][])
+                    : []),
+                  ...(info || r?.os
+                    ? ([["系统", info ? `${info.os ?? r?.os ?? "—"} · 内核 ${info.kernel}` : r?.os]] as [string, ReactNode][])
+                    : []),
+                  ...(r?.docker_version
+                    ? ([["Docker", `${r.docker_version}${r.compose_version ? ` · compose ${r.compose_version}` : ""}`]] as [string, ReactNode][])
+                    : []),
+                  ...(r
+                    ? ([["Agent", `${r.version}${r.build ? ` · ${r.build}` : ""}`]] as [string, ReactNode][])
+                    : []),
+                ] as [string, ReactNode][]
+              ).map(([k, v]) => (
+                <div key={k} className="flex items-start justify-between gap-4 py-2">
+                  <dt className="text-muted-foreground shrink-0">{k}</dt>
+                  <dd className="text-right min-w-0">{v}</dd>
+                </div>
+              ))}
+            </dl>
           </Card>
           <Card className="gap-0 wrap-anywhere">
             <div className="px-5 pt-4 pb-2">

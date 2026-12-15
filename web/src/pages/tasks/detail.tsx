@@ -9,10 +9,12 @@ import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { useShell } from "@/store/shell-store";
 import { StickyHead } from "@/components/StickyHead";
+import { Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { TaskView } from "@/types";
+import { KIND, STATUS } from "./model";
 import { TaskForm } from "./form";
 import { Overview } from "./overview";
 import { Runs } from "./runs";
@@ -53,6 +55,7 @@ export function TaskDetail() {
   }
 
   const task = data;
+  const runStatus = task.last ? STATUS[task.last.status] : null;
 
   return (
     <div className="space-y-4">
@@ -61,15 +64,25 @@ export function TaskDetail() {
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-page font-semibold tracking-tight font-mono">{task.name}</h1>
-              <StatusBadge tone={task.spec.enabled !== false ? "ok" : "idle"}>
-                {task.spec.enabled !== false ? "已启用" : "已停用"}
-              </StatusBadge>
+              {task.spec.enabled === false ? (
+                <StatusBadge tone="idle">已停用</StatusBadge>
+              ) : runStatus ? (
+                <StatusBadge tone={runStatus[0]}>{runStatus[1]}</StatusBadge>
+              ) : (
+                <StatusBadge tone="ok">已启用</StatusBadge>
+              )}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
-              {task.spec.schedule && <span className="font-mono text-meta">{task.spec.schedule}</span>}
+              <Tag>{KIND[task.spec.kind]}</Tag>
+              {task.spec.schedule && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span className="font-mono text-meta">{task.spec.schedule}</span>
+                </>
+              )}
               {task.target_server && (
                 <>
-                  {task.spec.schedule && <span aria-hidden>·</span>}
+                  <span aria-hidden>·</span>
                   <span>在 {task.target_server}</span>
                 </>
               )}
@@ -96,7 +109,7 @@ export function TaskDetail() {
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
         <TabsContent value="overview" className="mt-0">
-          <Overview task={task} onRuns={() => setTab("runs")} />
+          <Overview task={task} onRuns={() => setTab("runs")} onSettings={() => setTab("settings")} />
         </TabsContent>
         <TabsContent value="runs" className="mt-0">
           <Runs task={task} />

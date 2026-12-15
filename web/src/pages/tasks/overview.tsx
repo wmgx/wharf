@@ -3,10 +3,11 @@ import { usePoll } from "@/api";
 import { CodeBlock, CopyButton, SectionTitle, StatusBadge } from "@/components/common";
 import { Facts, Panel, Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import type { TaskRunView, TaskView } from "@/types";
 import { KIND, STATUS, cronText, where } from "./model";
 
-export function Overview({ task, onRuns }: { task: TaskView; onRuns: () => void }) {
+export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns: () => void; onSettings?: () => void }) {
   const { data } = usePoll<TaskRunView[]>(
     `/api/tasks/${encodeURIComponent(task.name)}/runs?limit=50`,
     10000,
@@ -138,47 +139,65 @@ export function Overview({ task, onRuns }: { task: TaskView; onRuns: () => void 
       </div>
 
       <div className="min-w-0 space-y-4">
-        <Panel className="p-4 space-y-3">
-          <h2 className="text-title font-semibold">基本信息</h2>
-          <Facts
-            items={[
-              ["形式", KIND[s.kind]],
-              ["在哪", where(task)],
+        <Card className="gap-0">
+          <div className="flex items-center justify-between px-5 pt-4 pb-2">
+            <h2 className="text-title font-semibold">基本信息</h2>
+            {onSettings && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground -mr-2"
+                onClick={onSettings}
+              >
+                修改
+              </Button>
+            )}
+          </div>
+          <dl className="px-5 pb-4 text-body divide-y">
+            {(
               [
-                "时间",
-                !s.schedule ? (
-                  "不定时"
-                ) : (
-                  <>
-                    {friendly && <span>{friendly} </span>}
-                    <span className="font-mono text-xs text-muted-foreground">{s.schedule}</span>{" "}
-                    <span className="text-xs text-muted-foreground">北京时间</span>
-                  </>
-                ),
-              ],
-              [
-                "下次",
-                !s.enabled ? "-" : task.next_at ? new Date(task.next_at).toLocaleString("zh-CN") : "-",
-              ],
-              ["超时", s.kind === "ping" ? `宽限 ${s.grace_mins} 分钟` : `${s.timeout_secs} 秒`],
-              ["失败时通知", s.notify ? "是" : "否"],
-              [
-                "服务",
-                s.kind === "exec" && (
-                  <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">
-                    {s.service}
-                  </Link>
-                ),
-              ],
-              [
-                "运行环境",
-                s.kind === "script" && ({ python: "Python", node: "Node", shell: "Shell" }[s.runtime]),
-              ],
-              ["镜像", (s.kind === "container" || s.kind === "script") && s.image],
-              ["持久目录", s.kind === "script" && (task.data_bytes == null ? "未知" : `${task.data_bytes} 字节`)],
-            ]}
-          />
-        </Panel>
+                ["形式", KIND[s.kind]],
+                ["在哪", where(task)],
+                [
+                  "时间",
+                  !s.schedule ? (
+                    "不定时"
+                  ) : (
+                    <span>
+                      {friendly && <span>{friendly} </span>}
+                      <span className="font-mono text-meta text-muted-foreground">{s.schedule}</span>{" "}
+                      <span className="text-meta text-muted-foreground">北京时间</span>
+                    </span>
+                  ),
+                ],
+                [
+                  "下次",
+                  !s.enabled ? "—" : task.next_at ? new Date(task.next_at).toLocaleString("zh-CN") : "—",
+                ],
+                ["超时", s.kind === "ping" ? `宽限 ${s.grace_mins} 分钟` : `${s.timeout_secs} 秒`],
+                ["失败时通知", s.notify ? "是" : "否"],
+                ...(s.kind === "exec"
+                  ? ([["服务", <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">{s.service}</Link>]] as const)
+                  : []),
+                ...(s.kind === "script"
+                  ? ([["运行环境", { python: "Python", node: "Node", shell: "Shell" }[s.runtime]]] as const)
+                  : []),
+                ...((s.kind === "container" || s.kind === "script") && s.image
+                  ? ([["镜像", <span className="font-mono text-meta break-all">{s.image}</span>]] as const)
+                  : []),
+                ...(s.kind === "script"
+                  ? ([["持久目录", task.data_bytes == null ? "未知" : `${task.data_bytes} 字节`]] as const)
+                  : []),
+              ] as [string, React.ReactNode][]
+            ).map(([k, v]) => (
+              <div key={k} className="flex items-start justify-between gap-4 py-2">
+                <dt className="text-muted-foreground shrink-0">{k}</dt>
+                <dd className="text-right min-w-0">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
       </div>
     </div>
   );

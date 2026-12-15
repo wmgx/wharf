@@ -2,10 +2,11 @@ import { LockIcon, LockOpenIcon, SmartphoneIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ago, ErrorNote } from "@/components/common";
+import { ago, ErrorNote, StatusBadge } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
 import { Field } from "@/components/fields";
 import { ConfirmDialog } from "@/components/kit";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -53,13 +54,9 @@ function VaultPanel() {
             )}
             加密备注保险箱
           </h2>
-          <span className="text-meta text-muted-foreground">
-            {!supported
-              ? "浏览器不支持加密"
-              : unlocked
-                ? "已解锁"
-                : "已锁定"}
-          </span>
+          <StatusBadge tone={!supported ? "idle" : unlocked ? "ok" : "idle"}>
+            {!supported ? "不支持" : unlocked ? "已解锁" : "已锁定"}
+          </StatusBadge>
         </div>
         {supported && (
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -419,9 +416,9 @@ export function AccountSecurityPage() {
                   <SmartphoneIcon className="size-4 text-muted-foreground" />
                   两步验证（TOTP）
                 </h2>
-                <span className="text-meta text-muted-foreground">
-                  {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
-                </span>
+                <StatusBadge tone={totp.enabled ? "ok" : "idle"}>
+                  {totp.enabled ? `已开启 · 剩 ${totp.recovery_left}` : "未开启"}
+                </StatusBadge>
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
@@ -468,15 +465,20 @@ export function AccountSecurityPage() {
                   key: "device",
                   header: "设备",
                   cell: (s) => (
-                    <div className="min-w-0 wrap-anywhere">
-                      <div className="font-medium">
-                        {browser(s.agent)}
-                        {s.current && (
-                          <span className="ml-2 text-xs font-normal text-muted-foreground">当前设备</span>
-                        )}
-                      </div>
-                      <div className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0 wrap-anywhere">
+                      <span className="font-medium">{browser(s.agent)}</span>
+                      {s.current && (
+                        <Badge variant="secondary" className="font-normal">当前设备</Badge>
+                      )}
                     </div>
+                  ),
+                },
+                {
+                  key: "ip",
+                  header: "来源 IP",
+                  show: "hidden sm:table-cell",
+                  cell: (s) => (
+                    <span className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</span>
                   ),
                 },
                 {

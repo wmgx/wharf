@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, ArrowRightIcon, Bookmark, CheckIcon, ChevronDown, ExternalLink, PlusIcon, Search, SlidersHorizontal, X } from "lucide-react";
+import { ArrowRight, ArrowRightIcon, Bookmark, CheckIcon, ChevronDown, ExternalLink, Layers, PlusIcon, Search, SlidersHorizontal, X } from "lucide-react";
 import { usePoll } from "@/api";
 import { AddRoute } from "@/components/add-route";
 import { CardsSkeleton, Dot, Mark, type Tone } from "@/components/common";
@@ -186,7 +186,7 @@ export function Home() {
                     </div>
                   </button>
 
-                  <div className="flex flex-col items-center justify-between py-2.5 pr-2 shrink-0">
+                  <div className="flex flex-col items-end justify-between py-2.5 pr-2.5 pl-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => guardedNavigate(it.detailPath)}
@@ -198,7 +198,7 @@ export function Home() {
                       <span>管理</span>
                     </button>
                     <Tip text={it.text}>
-                      <span className="pb-0.5">
+                      <span className="pr-1 pb-0.5">
                         <StatusDot tone={it.tone} />
                       </span>
                     </Tip>
@@ -210,7 +210,8 @@ export function Home() {
             const isOpen = openGroup === entry.groupName;
             return (
               <div key={`grp:${entry.groupName}`} className="relative">
-                <div className={cn("relative group flex items-stretch rounded-xl border transition-colors shadow-2xs", isOpen ? "border-primary bg-accent" : "bg-card hover:bg-accent/60")}>
+                <div className="pointer-events-none absolute inset-x-3 -top-1 h-2 rounded-t-xl border border-b-0 bg-muted/60" />
+                <div className={cn("relative group flex items-stretch rounded-xl border transition-colors", isOpen ? "border-primary bg-accent" : "bg-card hover:bg-accent/60")}>
                   <button
                     type="button"
                     data-home-group={entry.groupName}
@@ -219,14 +220,15 @@ export function Home() {
                   >
                     <div className="relative shrink-0">
                       <Mark name={entry.groupName} />
-                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[10px] font-semibold tabular-nums text-primary-foreground ring-2 ring-card">
+                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[10px] font-semibold tabular-nums text-primary-foreground">
                         {entry.members.length}
                       </span>
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{entry.groupName}</span>
-                        <span className="shrink-0 rounded bg-muted px-1.5 py-px text-[11px] tabular-nums text-muted-foreground">
+                        <span className="inline-flex items-center gap-0.5 shrink-0 rounded bg-secondary px-1.5 py-px text-[10px] tabular-nums text-muted-foreground">
+                          <Layers className="size-2.5" />
                           {entry.members.length} 台
                         </span>
                         <ChevronDown className={cn("size-3.5 text-muted-foreground transition-transform shrink-0", isOpen && "rotate-180 text-foreground")} />
