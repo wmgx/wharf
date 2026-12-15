@@ -44,7 +44,7 @@ function filesEndpoint(service: string, action?: string, query?: string) {
 
 export function Files({ name }: { name: string }) {
   const [dir, setDir] = useState("");
-  const [data, setData] = useState<FilesListView | null>(null);
+  const [data, setData] = useState<FileEntry[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -117,8 +117,8 @@ export function Files({ name }: { name: string }) {
     setError("");
     try {
       const q = dir ? `path=${encodeURIComponent(dir)}` : "";
-      const res = await api.get<FilesListView>(filesEndpoint(name, undefined, q));
-      setData(res);
+      const res = await api.get<FileEntry[] | FilesListView>(filesEndpoint(name, undefined, q));
+      setData(Array.isArray(res) ? res : Array.isArray(res?.entries) ? res.entries : []);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -295,7 +295,7 @@ export function Files({ name }: { name: string }) {
   };
 
   const parts = dir ? dir.split("/").filter(Boolean) : [];
-  const entries = (data?.entries ?? []).slice().sort((a, b) => {
+  const entries = (data ?? []).slice().sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
