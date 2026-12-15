@@ -74,7 +74,7 @@ export function ObservePage() {
   );
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="观测与记录">
         <Tabs value={section} onValueChange={(v) => setSp({ tab: v })}>
           <TabsList>

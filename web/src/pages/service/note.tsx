@@ -14,14 +14,60 @@ const box = "w-full rounded-md border bg-card px-3 py-1.5 text-sm outline-none f
  * 公开部分直接显示；私密部分在浏览器里用口令加密，服务器只存密文。
  * 直接保存，不走计划、不影响部署。
  */
-export function ResourceNote({ path, value, compact }: { path: string; value?: string; compact?: boolean }) {
+export function ResourceNote({
+  path,
+  value,
+  compact,
+  title,
+}: {
+  path: string;
+  value?: string;
+  compact?: boolean;
+  title?: string;
+}) {
   // 保存后先显示本地值，等轮询拿到新数据。
   const [saved, setSaved] = useState<string | undefined>(undefined);
   const note = saved ?? value ?? "";
   const { plain, sealed } = vault.splitNote(note);
   const [editing, setEditing] = useState(false);
 
-  if (editing) return <Editor path={path} plain={plain} sealed={sealed} onDone={(n) => (n !== null && setSaved(n), setEditing(false))} />;
+  const wrap = (body: React.ReactNode) =>
+    title ? (
+      <>
+        <div className="flex items-center justify-between px-5 pt-4 pb-2">
+          <h2 className="text-title font-semibold">{title}</h2>
+          {!editing && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground -mr-2"
+              onClick={() => setEditing(true)}
+            >
+              {note ? <PencilIcon className="size-3.5" /> : <PlusIcon className="size-3.5" />}
+              {note ? "编辑" : "记一条"}
+            </Button>
+          )}
+        </div>
+        <div className="px-5 pb-4">{body}</div>
+      </>
+    ) : (
+      body
+    );
+
+  if (editing) {
+    return wrap(
+      <Editor
+        path={path}
+        plain={plain}
+        sealed={sealed}
+        onDone={(n) => {
+          if (n !== null) setSaved(n);
+          setEditing(false);
+        }}
+      />,
+    );
+  }
 
   if (!note) {
     if (compact) {
@@ -31,6 +77,9 @@ export function ResourceNote({ path, value, compact }: { path: string; value?: s
           <span className="sr-only">添加备注</span>
         </button>
       );
+    }
+    if (title) {
+      return wrap(<div className="text-muted-foreground py-1 text-body">还没有备忘</div>);
     }
     return (
       <div className="flex items-center justify-between gap-2 py-1 text-body">
@@ -47,15 +96,17 @@ export function ResourceNote({ path, value, compact }: { path: string; value?: s
     );
   }
 
-  return (
+  return wrap(
     <div className="group/note space-y-2 text-body">
       {plain && <div className="whitespace-pre-wrap wrap-anywhere text-foreground select-text">{plain}</div>}
       {sealed && <Sealed sealed={sealed} />}
-      <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-meta text-muted-foreground hover:text-foreground cursor-pointer">
-        <PencilIcon className="size-3" />
-        编辑
-      </button>
-    </div>
+      {!title && (
+        <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-meta text-muted-foreground hover:text-foreground cursor-pointer">
+          <PencilIcon className="size-3" />
+          编辑
+        </button>
+      )}
+    </div>,
   );
 }
 

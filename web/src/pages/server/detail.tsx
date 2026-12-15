@@ -168,7 +168,7 @@ function ServerProbeCard({ server, online }: { server: string; online: boolean }
         </form>
         <ErrorNote error={err} />
         {res && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-body">
             <StatusBadge tone={res.ok ? "ok" : "bad"}>
               {res.ok ? "可达" : "失败"}
             </StatusBadge>
@@ -337,7 +337,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
       className="gap-4"
     >
       <StickyHead>
-        <div className="space-y-3">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
@@ -393,7 +392,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
               </TabsTrigger>
             ))}
           </TabsList>
-        </div>
       </StickyHead>
 
       <TabsContent value="overview" className="space-y-4">

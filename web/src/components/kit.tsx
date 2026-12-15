@@ -32,7 +32,7 @@ export function Row({ to, onClick, className, children }: { to?: string; onClick
   };
   return (
     <div
-      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-sm", (to || onClick) && "cursor-pointer transition-colors hover:bg-accent/50", className)}
+      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-body", (to || onClick) && "cursor-pointer transition-colors hover:bg-accent/50", className)}
       {...(to ? clickable({ to }) : button || {})}
     >
       {children}
@@ -42,7 +42,7 @@ export function Row({ to, onClick, className, children }: { to?: string; onClick
 
 export function Facts({ items, className }: { items: [ReactNode, ReactNode | null | undefined | false][]; className?: string }) {
   return (
-    <dl className={cn("grid grid-cols-[96px_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-sm", className)}>
+    <dl className={cn("grid grid-cols-[88px_minmax(0,1fr)] gap-x-4 gap-y-3 text-body", className)}>
       {items.filter(([, v]) => v !== null && v !== undefined && v !== false && v !== "").map(([k, v], i) => (
         <Fragment key={i}>
           <dt className="text-muted-foreground">{k}</dt>
@@ -110,8 +110,8 @@ export function SaveBar({ changed, onReset, onSubmit, submitText = "预览改动
   if (!changed.length) return null;
   return (
     <div className="sticky bottom-4 z-10 mt-6 flex flex-wrap items-center gap-3 rounded-xl border bg-card px-4 py-3 shadow-md">
-      <span className="mr-auto text-sm">改了：{changed.join("、")}</span>
-      {disabled && <span className="text-sm text-muted-foreground">{disabled}</span>}
+      <span className="mr-auto text-body">改了：{changed.join("、")}</span>
+      {disabled && <span className="text-body text-muted-foreground">{disabled}</span>}
       <Button variant="ghost" onClick={onReset}>放弃</Button>
       <Button disabled={!!disabled} onClick={onSubmit}>{submitText}</Button>
     </div>

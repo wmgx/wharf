@@ -140,7 +140,7 @@ export function ServicesPage() {
                   aria-pressed={pubTypeFilter === k}
                   onClick={() => setPubTypeFilter(k)}
                   className={cn(
-                    "px-2.5 py-1 rounded-md border uppercase cursor-pointer text-meta",
+                    "px-2.5 py-1 rounded-md border uppercase cursor-pointer text-body",
                     pubTypeFilter === k
                       ? "bg-accent border-primary/40 font-medium text-foreground"
                       : "bg-card text-muted-foreground hover:text-foreground",
@@ -167,7 +167,7 @@ export function ServicesPage() {
                     key={p.name}
                     type="button"
                     onClick={() => guardedNavigate(`/public-services/${encodeURIComponent(p.name)}`)}
-                    className="rounded-xl border bg-card p-4 text-left hover:border-foreground/40 transition-colors space-y-2 cursor-pointer"
+                    className="rounded-xl border bg-card p-4 text-left hover:border-foreground/40 transition-colors space-y-2.5 cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-semibold text-title truncate">{p.name}</span>

@@ -197,7 +197,6 @@ function PublicServiceDetailBody({
       className="gap-4"
     >
       <StickyHead>
-        <div className="space-y-3">
           <div className="sm:hidden">
             <BackLink
               label="公共服务"
@@ -245,7 +244,6 @@ function PublicServiceDetailBody({
             <TabsTrigger value="usage">资源用量</TabsTrigger>
             <TabsTrigger value="config">提供方参数</TabsTrigger>
           </TabsList>
-        </div>
       </StickyHead>
 
       <TabsContent value="bindings" className="space-y-3">

@@ -442,7 +442,7 @@ export function DataPage() {
   const totalBytes = cleanup?.total_bytes ?? 0;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="数据与备份">
         <Tabs
           value={tab}

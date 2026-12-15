@@ -13,13 +13,15 @@ import { AppSelect } from "@/components/AppSelect";
 import { BuildEditor } from "@/components/build-editor";
 import { CodeBlock } from "@/components/CodeHighlight";
 import { CodeEditor } from "@/components/code-editor";
+import { SectionTitle } from "@/components/common";
 import { ComposeField, MirrorHint, composePorts, parseCompose } from "@/components/compose";
-import { Field, PortsEditor, formatEnv, parseEnv, portsFor } from "@/components/fields";
+import { Field, Line, PortsEditor, formatEnv, parseEnv, portsFor } from "@/components/fields";
 import { Panel, Row, Rows } from "@/components/kit";
 import { bytes } from "@/components/metrics";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { cleanHow, howOf, type BuildHow } from "@/lib/build-how";
 import { useStatus } from "@/status";
 import type {
@@ -348,39 +350,41 @@ function SettingsFields({
       )}
 
       <section id="svc-sec-basic" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">基础信息</h2>
-        <Panel className="grid gap-3 p-4 sm:grid-cols-2">
-          <Field label="展示名称" htmlFor="svc-display-name">
-            <Input
-              id="svc-display-name"
-              placeholder={svc.name}
-              value={draft.display_name ?? ""}
-              onChange={(e) =>
-                set({ display_name: e.target.value || undefined })
-              }
-            />
-          </Field>
-          <Field label="服务组" htmlFor="svc-group">
-            <Input
-              id="svc-group"
-              placeholder="例如 apps"
-              value={draft.group ?? ""}
-              onChange={(e) => set({ group: e.target.value || undefined })}
-            />
-          </Field>
-          <label className="sm:col-span-2 flex items-center gap-2 text-body cursor-pointer">
-            <Checkbox
+        <SectionTitle>基础信息</SectionTitle>
+        <Panel className="divide-y">
+          <div className="grid gap-3 p-5 sm:grid-cols-2">
+            <Field label="展示名称" htmlFor="svc-display-name">
+              <Input
+                id="svc-display-name"
+                placeholder={svc.name}
+                value={draft.display_name ?? ""}
+                onChange={(e) =>
+                  set({ display_name: e.target.value || undefined })
+                }
+              />
+            </Field>
+            <Field label="服务组" htmlFor="svc-group">
+              <Input
+                id="svc-group"
+                placeholder="例如 apps"
+                value={draft.group ?? ""}
+                onChange={(e) => set({ group: e.target.value || undefined })}
+              />
+            </Field>
+          </div>
+          <Line label="在首页默认隐藏">
+            <Switch
               checked={Boolean(draft.hidden)}
               onCheckedChange={(v) => set({ hidden: v ? true : undefined })}
+              aria-label="在首页默认隐藏"
             />
-            在首页默认隐藏
-          </label>
+          </Line>
         </Panel>
       </section>
 
       <section id="svc-sec-source" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">部署来源</h2>
-        <Panel className="grid gap-3 p-4">
+        <SectionTitle>部署来源</SectionTitle>
+        <Panel className="grid gap-3 p-5">
           {isImage ? (
             <Field label="镜像" htmlFor="service-image">
               <Input
@@ -546,102 +550,105 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-net" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">端口与网络</h2>
-        <Panel className="grid gap-3 p-4">
-          {!isCompose && (
-            <Field label="局域网绑定" htmlFor="service-lan">
-              <AppSelect
-                ariaLabel="局域网绑定"
-                className="h-9 w-full sm:w-64"
-                value={draft.lan == null ? "inherit" : String(draft.lan)}
-                onValueChange={(v) =>
-                  set({
-                    lan: v === "inherit" ? undefined : v === "true",
-                  })
-                }
-                options={[
-                  { value: "inherit", label: "继承服务器" },
-                  { value: "true", label: "启用" },
-                  { value: "false", label: "关闭" },
-                ]}
-              />
-            </Field>
-          )}
-          <PortsEditor
-            ports={ports}
-            compose={isCompose}
-            onChange={(value) => {
-              setPorts(value);
-              set({ ports: portsFor(value, isCompose) });
-            }}
-          />
-          <label className="flex items-center gap-2 text-body cursor-pointer">
-            <Checkbox
-              checked={Boolean(draft.use_egress)}
-              onCheckedChange={(v) =>
-                set({ use_egress: v ? true : undefined })
-              }
+        <SectionTitle>端口与网络</SectionTitle>
+        <Panel className="divide-y">
+          <div className="grid gap-3 p-5">
+            {!isCompose && (
+              <Field label="局域网绑定" htmlFor="service-lan">
+                <AppSelect
+                  ariaLabel="局域网绑定"
+                  className="h-9 w-full sm:w-64"
+                  value={draft.lan == null ? "inherit" : String(draft.lan)}
+                  onValueChange={(v) =>
+                    set({
+                      lan: v === "inherit" ? undefined : v === "true",
+                    })
+                  }
+                  options={[
+                    { value: "inherit", label: "继承服务器" },
+                    { value: "true", label: "启用" },
+                    { value: "false", label: "关闭" },
+                  ]}
+                />
+              </Field>
+            )}
+            <PortsEditor
+              ports={ports}
+              compose={isCompose}
+              onChange={(value) => {
+                setPorts(value);
+                set({ ports: portsFor(value, isCompose) });
+              }}
             />
-            经服务所在机器配置的默认外网出口代理访问外网
-          </label>
+          </div>
+          <Line label="外网出口">
+            <div className="flex items-center gap-2">
+              <span className="text-meta text-muted-foreground">经服务器默认出口访问</span>
+              <Switch
+                checked={Boolean(draft.use_egress)}
+                onCheckedChange={(v) => set({ use_egress: v ? true : undefined })}
+                aria-label="外网出口"
+              />
+            </div>
+          </Line>
         </Panel>
       </section>
 
       <section id="svc-sec-env" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">环境变量</h2>
-        <Panel className="grid gap-3 p-4">
-          {isCompose && composeInfo.services.length > 1 && (
-            <Field label="作用的容器" htmlFor="service-container">
-              <AppSelect
-                ariaLabel="作用的容器"
-                className="h-9 w-full sm:w-64"
-                value={draft.container ?? "__none__"}
-                onValueChange={(v) =>
-                  set({ container: v === "__none__" ? undefined : v })
-                }
-                options={[
-                  { value: "__none__", label: "选择容器" },
-                  ...composeInfo.services.map((c) => ({ value: c, label: c })),
-                ]}
+        <SectionTitle>环境变量</SectionTitle>
+        <Panel className="divide-y">
+          <div className="grid gap-3 p-5">
+            {isCompose && composeInfo.services.length > 1 && (
+              <Field label="作用的容器" htmlFor="service-container">
+                <AppSelect
+                  ariaLabel="作用的容器"
+                  className="h-9 w-full sm:w-64"
+                  value={draft.container ?? "__none__"}
+                  onValueChange={(v) =>
+                    set({ container: v === "__none__" ? undefined : v })
+                  }
+                  options={[
+                    { value: "__none__", label: "选择容器" },
+                    ...composeInfo.services.map((c) => ({ value: c, label: c })),
+                  ]}
+                />
+              </Field>
+            )}
+            <Field
+              label={
+                isCompose
+                  ? "注入到目标容器的环境变量（勿与 compose 已有键重复）"
+                  : undefined
+              }
+              htmlFor="service-env"
+            >
+              <CodeEditor
+                id="service-env"
+                lang="env"
+                secrets
+                className="min-h-32"
+                placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
+                value={env}
+                onChange={(value) => {
+                  setEnv(value);
+                  set({ env: parseEnv(value) });
+                }}
               />
             </Field>
-          )}
-          <Field
-            label={
-              isCompose
-                ? "注入到目标容器的环境变量（勿与 compose 已有键重复）"
-                : undefined
-            }
-            htmlFor="service-env"
-          >
-            <CodeEditor
-              id="service-env"
-              lang="env"
-              secrets
-              className="min-h-32"
-              placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
-              value={env}
-              onChange={(value) => {
-                setEnv(value);
-                set({ env: parseEnv(value) });
-              }}
-            />
-          </Field>
-          <label className="flex items-center gap-2 text-body cursor-pointer">
-            <Checkbox
+          </div>
+          <Line label="允许配置中引用自身端口地址">
+            <Switch
               checked={Boolean(draft.self_refs)}
-              onCheckedChange={(v) =>
-                set({ self_refs: v ? true : undefined })
-              }
+              onCheckedChange={(v) => set({ self_refs: v ? true : undefined })}
+              aria-label="允许配置中引用自身端口地址"
             />
-            允许配置中引用自身端口地址
-          </label>
+          </Line>
         </Panel>
       </section>
 
       <section id="svc-sec-files" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">配置文件</h2>
-        <Panel className="p-4 space-y-2">
+        <SectionTitle>配置文件</SectionTitle>
+        <Panel className="p-5 space-y-2">
           <ConfigFiles
             files={files}
             onChange={(next) =>
@@ -657,20 +664,25 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-limits" className={FORM_SECTION}>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-body font-medium text-muted-foreground">资源上限与启动行为</h2>
-          {((isCompose && usage?.memory_peak) || peakMemBytes > 0) && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              onClick={fillSuggestedLimits}
-            >
-              按近 7 天峰值填充推荐上限
-            </Button>
-          )}
-        </div>
-        <Panel className="grid gap-3 p-4 sm:grid-cols-2">
+        <SectionTitle
+          action={
+            ((isCompose && usage?.memory_peak) || peakMemBytes > 0) ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={fillSuggestedLimits}
+              >
+                按近 7 天峰值填充推荐上限
+              </Button>
+            ) : undefined
+          }
+        >
+          资源上限与启动行为
+        </SectionTitle>
+        <Panel className="divide-y">
+          <div className="grid gap-3 p-5 sm:grid-cols-2">
           {isCompose && (
             <div className="sm:col-span-2">
               <Field label="目标容器" htmlFor="limits-component">
@@ -766,66 +778,65 @@ function SettingsFields({
             />
           </Field>
           <div className="sm:col-span-2">
-            <Field label="部署前初始化命令（init_cmd）" htmlFor="service-init-cmd">
-              <Input
-                id="service-init-cmd"
-                className="font-mono"
-                placeholder="例如 alembic upgrade head"
-                value={draft.init_cmd ?? ""}
-                onChange={(e) =>
-                  set({ init_cmd: e.target.value || undefined })
-                }
-              />
-            </Field>
+              <Field label="部署前初始化命令（init_cmd）" htmlFor="service-init-cmd">
+                <Input
+                  id="service-init-cmd"
+                  className="font-mono"
+                  placeholder="例如 alembic upgrade head"
+                  value={draft.init_cmd ?? ""}
+                  onChange={(e) =>
+                    set({ init_cmd: e.target.value || undefined })
+                  }
+                />
+              </Field>
+            </div>
           </div>
-          <label className="sm:col-span-2 flex items-center gap-2 text-body cursor-pointer">
-            <Checkbox
+          <Line label="崩溃保护（连续崩溃自动停机）">
+            <Switch
               checked={Boolean(draft.crash_guard)}
-              onCheckedChange={(v) =>
-                set({ crash_guard: v ? true : undefined })
-              }
+              onCheckedChange={(v) => set({ crash_guard: v ? true : undefined })}
+              aria-label="崩溃保护"
             />
-            启用崩溃保护（容器连续崩溃重启时自动停机保护现场）
-          </label>
+          </Line>
         </Panel>
       </section>
 
       <section id="svc-sec-auto" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">自动更新与定时重启</h2>
-        <Panel className="grid gap-3 p-4">
+        <SectionTitle>自动更新与定时重启</SectionTitle>
+        <Panel className="divide-y">
           {canAutoUpdate && (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <label className="flex items-center gap-2 text-body cursor-pointer">
-                  <Checkbox
+              <Line label="每日凌晨自动更新">
+                <div className="flex items-center gap-2">
+                  {draft.auto_update && (
+                    <AppSelect
+                      ariaLabel="自动更新策略"
+                      value={draft.auto_update_policy ?? "digest"}
+                      onValueChange={(v) =>
+                        set({
+                          auto_update_policy: v as ServiceSpec["auto_update_policy"],
+                        })
+                      }
+                      className="w-40"
+                      options={[
+                        { value: "digest", label: "只跟当前标签" },
+                        { value: "patch", label: "到补丁版本" },
+                        { value: "minor", label: "到小版本" },
+                      ]}
+                    />
+                  )}
+                  <Switch
                     checked={Boolean(draft.auto_update)}
                     onCheckedChange={(checked) =>
                       set({ auto_update: checked ? true : undefined })
                     }
+                    aria-label="每日凌晨自动更新"
                   />
-                  有新版本时每日凌晨自动更新
-                </label>
-                {draft.auto_update && (
-                  <AppSelect
-                    ariaLabel="自动更新策略"
-                    value={draft.auto_update_policy ?? "digest"}
-                    onValueChange={(v) =>
-                      set({
-                        auto_update_policy: v as ServiceSpec["auto_update_policy"],
-                      })
-                    }
-                    className="w-40"
-                    options={[
-                      { value: "digest", label: "只跟当前标签" },
-                      { value: "patch", label: "到补丁版本" },
-                      { value: "minor", label: "到小版本" },
-                    ]}
-                  />
-                )}
-              </div>
+                </div>
+              </Line>
               {draft.auto_update && (
-                <div className="ml-6 grid gap-2">
-                  <label className="flex items-center gap-2 text-meta cursor-pointer">
+                <div className="px-5 py-3 grid gap-2">
+                  <label className="flex items-center gap-2 text-body cursor-pointer">
                     <Checkbox
                       checked={Boolean(draft.auto_update_allow_stateful)}
                       onCheckedChange={(v) =>
@@ -836,7 +847,7 @@ function SettingsFields({
                     />
                     允许带数据卷的服务自动更新（不自动回滚）
                   </label>
-                  <label className="flex items-center gap-2 text-meta cursor-pointer">
+                  <label className="flex items-center gap-2 text-body cursor-pointer">
                     <Checkbox
                       checked={Boolean(draft.auto_update_backup)}
                       onCheckedChange={(v) =>
@@ -849,7 +860,7 @@ function SettingsFields({
               )}
             </>
           )}
-          <div className="border-t pt-3 grid gap-2 sm:grid-cols-2">
+          <div className="p-5 grid gap-2 sm:grid-cols-2">
             <Field label="定时重启 Cron（留空不定时重启）" htmlFor="svc-restart-cron">
               <Input
                 id="svc-restart-cron"
@@ -872,7 +883,7 @@ function SettingsFields({
             </Field>
             {restartCron.trim() && (
               <div className="flex items-end pb-1.5">
-                <label className="flex items-center gap-2 text-meta cursor-pointer">
+                <label className="flex items-center gap-2 text-body cursor-pointer">
                   <Checkbox
                     checked={draft.restart_schedule?.skip_if_stopped ?? true}
                     onCheckedChange={(v) =>
@@ -889,7 +900,7 @@ function SettingsFields({
               </div>
             )}
           </div>
-          <div className="flex flex-wrap gap-3 border-t pt-3 text-meta">
+          <div className="px-5 py-3 flex flex-wrap gap-2 text-body">
             <Button
               type="button"
               variant="outline"
@@ -911,30 +922,35 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-render" className={FORM_SECTION}>
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-body font-medium text-muted-foreground">渲染预览与导出</h2>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={renderLoading}
-              onClick={() => void loadRender()}
-            >
-              <RefreshCwIcon className="size-3.5" />
-              {renderView ? "刷新渲染" : "查看后端实际渲染"}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void exportCompose()}
-            >
-              <DownloadIcon className="size-3.5" />
-              导出 Compose
-            </Button>
-          </div>
-        </div>
+        <SectionTitle
+          action={
+            <div className="flex flex-wrap gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                disabled={renderLoading}
+                onClick={() => void loadRender()}
+              >
+                <RefreshCwIcon className="size-3.5" />
+                {renderView ? "刷新渲染" : "查看后端实际渲染"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={() => void exportCompose()}
+              >
+                <DownloadIcon className="size-3.5" />
+                导出 Compose
+              </Button>
+            </div>
+          }
+        >
+          渲染预览与导出
+        </SectionTitle>
         {renderView ? (
           <CodeBlock
             title={`后端实际渲染 (${renderView.server}) · 密钥已脱敏`}
@@ -943,14 +959,14 @@ function SettingsFields({
             maxHeightClass="max-h-72"
           />
         ) : (
-          <Panel className="p-4 text-meta text-muted-foreground">
-            点击上方按钮从控制面获取当前已保存配置的实际 Compose 渲染结果（仅包含已保存规格）。
+          <Panel className="p-5 text-body text-muted-foreground">
+            点击上方按钮查看当前已保存配置的实际 Compose 渲染结果。
           </Panel>
         )}
       </section>
 
       <section id="svc-sec-danger" className={FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">危险操作</h2>
+        <SectionTitle>危险操作</SectionTitle>
         <Panel className="border-destructive/30">
           <Rows>
             <Row>

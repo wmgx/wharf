@@ -77,7 +77,7 @@ export function Domains() {
   const available = Boolean(status?.services.length);
   const shares = (status?.routes ?? []).filter(isShare);
   const add = (
-    <Button size="sm" disabled={!available} onClick={() => setParams({ add: "1" })}>
+    <Button disabled={!available} onClick={() => setParams({ add: "1" })}>
       <PlusIcon />
       加域名
     </Button>
@@ -102,20 +102,20 @@ export function Domains() {
     : undefined;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader
         title="域名与入口"
         count={domainCount}
         actions={
           tab === "domains" ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => setParams({ redirect: "1" })}>
+              <Button variant="outline" onClick={() => setParams({ redirect: "1" })}>
                 加跳转
               </Button>
               {action}
             </div>
           ) : tab === "entries" ? (
-            <Button size="sm" onClick={() => setParams({ tab: "entries", new: "1" })}>
+            <Button onClick={() => setParams({ tab: "entries", new: "1" })}>
               <PlusIcon />
               新建入口
             </Button>

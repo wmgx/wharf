@@ -221,7 +221,6 @@ function EdgeDetailBody({
       className="gap-4"
     >
       <StickyHead>
-        <div className="space-y-4">
           <div className="sm:hidden">
             <BackLink
               label="服务"
@@ -353,7 +352,6 @@ function EdgeDetailBody({
             <TabsTrigger value="config">域名与配置</TabsTrigger>
             <TabsTrigger value="logs">实时日志</TabsTrigger>
           </TabsList>
-        </div>
       </StickyHead>
 
       <TabsContent value="overview" className="space-y-4">

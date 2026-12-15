@@ -413,16 +413,16 @@ export function NotesPage() {
         actions={
           <>
             {openHandoffs > 0 && (
-              <Button variant="outline" size="sm" onClick={() => {
+              <Button variant="outline" onClick={() => {
                 setKindFilter("handoff");
                 setStatusFilter("active");
                 setQuery("");
               }}>未完成交接 {openHandoffs}</Button>
             )}
-            <Button type="button" variant="outline" size="sm" onClick={() => openNew("handoff")}>
+            <Button type="button" variant="outline" onClick={() => openNew("handoff")}>
               记交接
             </Button>
-            <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "decision" : kindFilter)}>
+            <Button type="button" onClick={() => openNew(kindFilter === "all" ? "decision" : kindFilter)}>
               <PlusIcon className="size-4" />
               新建记录
             </Button>

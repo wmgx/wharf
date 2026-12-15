@@ -1227,7 +1227,7 @@ export function SystemPage() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="系统设置">
         <Tabs value={tab} onValueChange={(v) => setTab(v as "upgrade" | "config" | "integration")}>
           <TabsList>

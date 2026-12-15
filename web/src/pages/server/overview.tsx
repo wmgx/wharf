@@ -144,8 +144,8 @@ export function Overview({
               {healthItems.map((x) => (
                 <div key={x.label} className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <StatusDot tone={x.tone} />
-                    <span className="text-body font-medium">{x.label}</span>
+                    <StatusDot tone={x.tone} className="size-2.5" />
+                    <span className="text-body">{x.label}</span>
                   </div>
                   <div className="mt-0.5 text-meta text-muted-foreground truncate">
                     {x.note}
@@ -342,15 +342,11 @@ export function Overview({
             </dl>
           </Card>
           <Card className="gap-0 wrap-anywhere">
-            <div className="px-5 pt-4 pb-2">
-              <h2 className="text-title font-semibold">备忘</h2>
-            </div>
-            <div className="px-5 pb-4">
-              <ResourceNote
-                path={`/api/servers/${encodeURIComponent(name)}/note`}
-                value={server.note}
-              />
-            </div>
+            <ResourceNote
+              title="备忘"
+              path={`/api/servers/${encodeURIComponent(name)}/note`}
+              value={server.note}
+            />
           </Card>
         </aside>
       </div>

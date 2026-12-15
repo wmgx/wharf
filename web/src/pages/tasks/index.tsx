@@ -158,13 +158,13 @@ export function TasksPage() {
   const someVisiblePicked = rows.some((r) => picked.includes(r.name));
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader
         title="定时任务"
         count={data?.length}
         actions={
           active !== "runtimes" ? (
-            <Button type="button" size="sm" onClick={() => setCreating(true)}>
+            <Button type="button" onClick={() => setCreating(true)}>
               <PlusIcon className="size-4" />
               新建任务
             </Button>

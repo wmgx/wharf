@@ -23,6 +23,16 @@ export function Field({ label, htmlFor, help, children }: { label?: ReactNode; h
   );
 }
 
+/** 一行：左边名字，右边控件 */
+export function Line({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-3 min-h-14">
+      <span className="shrink-0 text-body">{label}</span>
+      {children}
+    </div>
+  );
+}
+
 /** 两三个选项的分段选择。 */
 export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
   return (

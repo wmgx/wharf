@@ -356,7 +356,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         className="gap-4"
       >
         <StickyHead>
-          <div className="space-y-4">
+          <div>
             <div className="sm:hidden">
               <BackLink label="服务" onClick={() => guardedNavigate("/services")} />
             </div>
@@ -607,8 +607,9 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                 </DropdownMenu>
               </div>
             </div>
+          </div>
 
-            <TabsList>
+          <TabsList>
               {TABS.map((t) => (
                 <TabsTrigger key={t.id} value={t.id}>
                   <span>{t.label}</span>
@@ -618,7 +619,6 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                 </TabsTrigger>
               ))}
             </TabsList>
-          </div>
         </StickyHead>
 
         <TabsContent value="overview">

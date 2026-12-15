@@ -160,8 +160,8 @@ export function ServiceOverviewTab({
                         <StatusDot tone={check.status === "skip" ? "idle" : check.status} className="size-2.5" />
                         {i < diagnosis.checks.length - 1 && <span className="hidden sm:block h-px flex-1 bg-border" />}
                       </span>
-                      <span className="font-medium sm:font-normal">{LAYER[check.layer] ?? check.layer}</span>
-                      <span className="ml-auto block truncate text-meta text-muted-foreground">
+                      <span className="text-body">{LAYER[check.layer] ?? check.layer}</span>
+                      <span className="ml-auto sm:ml-0 block truncate text-meta text-muted-foreground">
                         {check.status === "ok"
                           ? (check.subject || "正常")
                           : ({ warn: "提醒", bad: "异常", skip: "未检查" }[check.status])}
@@ -217,7 +217,7 @@ export function ServiceOverviewTab({
               <h2 className="text-title font-semibold">资源</h2>
               <p className="text-body text-muted-foreground mt-0.5">最近 24 小时</p>
             </div>
-            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground -mr-2" onClick={() => setLimitsOpen(true)}>
+            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setLimitsOpen(true)}>
               按峰值调整上限
             </Button>
           </div>
@@ -443,15 +443,11 @@ export function ServiceOverviewTab({
         </Card>
 
         <Card className="gap-0">
-          <div className="flex items-center justify-between px-5 pt-4 pb-2">
-            <h2 className="text-title font-semibold">备忘</h2>
-          </div>
-          <div className="px-5 pb-4">
-            <ResourceNote
-              path={`/api/services/${encodeURIComponent(svc.name)}/note`}
-              value={svc.note}
-            />
-          </div>
+          <ResourceNote
+            title="备忘"
+            path={`/api/services/${encodeURIComponent(svc.name)}/note`}
+            value={svc.note}
+          />
         </Card>
       </div>
 

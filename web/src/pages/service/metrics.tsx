@@ -41,23 +41,26 @@ export function ServiceMetricsTab({
 
   return (
     <div className="space-y-6">
-      <div>
-        <SectionTitle
-          action={
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-muted-foreground"
-              onClick={() => setLimitsOpen(true)}
-            >
-              按峰值调整上限
-            </Button>
-          }
-        >
-          资源 · 最近 24 小时
-        </SectionTitle>
-        <MetricsPanel subject={svc.name} kind="svc" />
+      <div className="space-y-4">
+        <div>
+          <SectionTitle
+            action={
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={() => setLimitsOpen(true)}
+              >
+                按峰值调整上限
+              </Button>
+            }
+          >
+            资源 · 最近 24 小时
+          </SectionTitle>
+          <MetricsPanel subject={svc.name} kind="svc" summary summarySize="lg" />
+        </div>
+        <MetricsPanel subject={svc.name} kind="svc" title="" />
       </div>
 
       <div>

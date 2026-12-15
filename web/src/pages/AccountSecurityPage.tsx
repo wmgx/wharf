@@ -44,9 +44,9 @@ function VaultPanel() {
 
   return (
     <div className="h-full">
-      <Card className="h-full gap-0 flex flex-col justify-between p-4 text-sm">
+      <Card className="h-full gap-0 flex flex-col justify-between p-5 text-body">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold flex items-center gap-1.5">
+          <h2 className="text-body font-semibold flex items-center gap-1.5">
             {unlocked ? (
               <LockOpenIcon className="size-4 text-success" />
             ) : (
@@ -410,9 +410,9 @@ export function AccountSecurityPage() {
         <div id="two-factor" className="h-full space-y-2">
           <ErrorNote error={totpError} />
           {totp && (
-            <Card className="h-full gap-0 flex flex-col justify-between p-4 text-sm">
+            <Card className="h-full gap-0 flex flex-col justify-between p-5 text-body">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                <h2 className="text-body font-semibold flex items-center gap-1.5">
                   <SmartphoneIcon className="size-4 text-muted-foreground" />
                   两步验证（TOTP）
                 </h2>

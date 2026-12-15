@@ -34,7 +34,7 @@ export function NetworkPage() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="网络">
         <Tabs
           value={tab}

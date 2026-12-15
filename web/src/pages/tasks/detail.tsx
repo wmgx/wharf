@@ -94,18 +94,16 @@ export function TaskDetail() {
               )}
             </div>
           </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
+          </div>
         </div>
         <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <TabsList>
-              <TabsTrigger value="overview">概览</TabsTrigger>
-              <TabsTrigger value="runs">运行记录</TabsTrigger>
-              <TabsTrigger value="settings">设置</TabsTrigger>
-            </TabsList>
-            <div className="flex items-center gap-2 shrink-0">
-              <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
-            </div>
-          </div>
+          <TabsList>
+            <TabsTrigger value="overview">概览</TabsTrigger>
+            <TabsTrigger value="runs">运行记录</TabsTrigger>
+            <TabsTrigger value="settings">设置</TabsTrigger>
+          </TabsList>
         </Tabs>
       </StickyHead>
 
@@ -127,7 +125,7 @@ export function TaskDetail() {
               />
             </Panel>
             <div className="flex items-center gap-3 rounded-xl border border-destructive/30 bg-card p-4">
-              <span className="flex-1 text-sm">删除任务</span>
+              <span className="flex-1 text-body">删除任务</span>
               <Button variant="destructive" size="sm" onClick={() => actions.removeTask(name)}>
                 删除
               </Button>

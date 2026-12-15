@@ -360,7 +360,7 @@ export function SecurityPage() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="凭据与密钥">
         <Tabs value={tab} onValueChange={(v) => setTab(v as "secrets" | "tokens" | "external-creds")}>
           <TabsList>

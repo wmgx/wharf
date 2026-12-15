@@ -228,7 +228,7 @@ export function Home() {
                   >
                     <div className="relative shrink-0">
                       <Mark name={entry.groupName} />
-                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[10px] font-semibold tabular-nums text-primary-foreground">
+                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[9px] font-bold tabular-nums text-primary-foreground shadow-xs">
                         {entry.members.length}
                       </span>
                     </div>
@@ -505,8 +505,8 @@ function Onboarding({ status, onAdd }: { status: Status; onAdd: () => void }) {
   return (
     <Panel className="p-4">
       <div className="mb-3 flex items-baseline justify-between gap-2">
-        <h2 className="font-medium">开始使用</h2>
-        <span className="text-xs text-muted-foreground">还剩 {left} 步</span>
+        <h2 className="text-title font-semibold">开始使用</h2>
+        <span className="text-meta text-muted-foreground">还剩 {left} 步</span>
       </div>
       <ol className="grid gap-1">
         {steps.map((s, i) => (

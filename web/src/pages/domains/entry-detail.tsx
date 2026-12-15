@@ -454,7 +454,7 @@ export function GatewayDetail({
         </Card>
 
         {g.spec.kind === "caddy" && (
-          <Panel className="flex flex-wrap items-center gap-2 p-3 text-xs">
+          <Panel className="flex flex-wrap items-center gap-2 p-3 text-body">
             <Button type="button" variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
               <RefreshCwIcon className="size-3.5" />
               轮换跨机链路凭据
@@ -469,7 +469,7 @@ export function GatewayDetail({
         )}
 
         {fullPage && (
-          <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4 text-sm">
+          <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4 text-body">
             <span className="text-muted-foreground">
               {g.routes.length ? "先移除此入口挂载的所有域名，再删除入口" : "删除此入口（网关）"}
             </span>

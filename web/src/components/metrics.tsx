@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { usePoll } from "@/api";
 import { ErrorNote, SectionTitle } from "@/components/common";
 import { Segmented } from "@/components/fields";
+import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 
 type Range = "1h" | "24h" | "7d" | "14d";
@@ -46,51 +47,76 @@ interface Line {
 function SparkTile({
   label,
   value,
+  unit,
   sub,
   points,
   color,
+  size = "sm",
+  warn,
+  max,
 }: {
   label: string;
   value: string;
+  unit?: string;
   sub?: string;
   points: Point[];
   color: string;
+  size?: "sm" | "lg";
+  warn?: boolean;
+  max?: number;
 }) {
-  const path = useMemo(() => {
+  const lg = size === "lg";
+  const line = useMemo(() => {
     if (points.length < 2) return "";
     const ys = points.map((p) => p[1]);
-    const min = Math.min(...ys);
-    const max = Math.max(...ys, min + 1e-6);
-    const span = max - min || 1;
+    const top = max ?? Math.max(...ys) * 1.15;
+    const lo = max != null ? 0 : Math.min(...ys) * 0.85;
+    const span = Math.max(1e-6, top - lo);
     return points
       .map((p, i) => {
-        const x = (i / (points.length - 1)) * 100;
-        const y = 28 - ((p[1] - min) / span) * 24;
-        return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+        const x = (i * 120) / (points.length - 1);
+        const y = 32 - ((p[1] - lo) / span) * 32;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
-  }, [points]);
+  }, [points, max]);
 
   return (
-    <div className="rounded-lg border bg-background/40 p-3 flex flex-col justify-between gap-1.5 min-w-0">
+    <div className={cn("rounded-lg border bg-background/40 min-w-0", lg ? "p-4" : "p-3")}>
       <div className="text-meta text-muted-foreground">{label}</div>
-      <div className="text-[1.125rem] font-semibold tabular-nums truncate">{value}</div>
-      <div className="h-8 w-full">
-        {path ? (
-          <svg viewBox="0 0 100 32" preserveAspectRatio="none" className="h-full w-full overflow-visible">
-            <path d={path} fill="none" stroke={color} strokeWidth={1.6} vectorEffect="non-scaling-stroke" />
+      <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+        <span className={cn("font-semibold", lg ? "text-[1.5rem]" : "text-[1.125rem]", warn && "text-warning")}>{value}</span>
+        {unit && <span className="text-meta text-muted-foreground truncate">{unit}</span>}
+      </div>
+      <div className={cn("mt-2", lg ? "h-14" : "h-8")}>
+        {line ? (
+          <svg viewBox="0 0 120 32" preserveAspectRatio="none" className={cn("w-full overflow-visible", lg ? "h-14" : "h-8")}>
+            <polygon points={`0,32 ${line} 120,32`} fill={color} opacity={0.12} />
+            <polyline points={line} fill="none" stroke={color} strokeWidth={1.5} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
           </svg>
         ) : (
           <div className="h-full flex items-center text-meta text-muted-foreground/60">—</div>
         )}
       </div>
-      {sub && <div className="text-meta text-muted-foreground tabular-nums truncate">{sub}</div>}
+      {sub && <div className="mt-1.5 text-meta text-muted-foreground tabular-nums truncate">{sub}</div>}
     </div>
   );
 }
 
 /** 服务器（`host`）或服务（`svc`）的资源曲线，加上事件点（部署、备份耗时）。 */
-export function MetricsPanel({ subject, kind, title = "资源", summary = false }: { subject: string; kind: "host" | "svc"; title?: string; summary?: boolean }) {
+export function MetricsPanel({
+  subject,
+  kind,
+  title = "资源",
+  summary = false,
+  summarySize = "sm",
+}: {
+  subject: string;
+  kind: "host" | "svc";
+  title?: string;
+  summary?: boolean;
+  summarySize?: "sm" | "lg";
+}) {
   const [range, setRange] = useState<Range>("24h");
   const { data, error } = usePoll<MetricsView>(`/api/metrics?subject=${encodeURIComponent(subject)}&range=${range}`, 60000);
   const s = data?.series ?? {};
@@ -118,35 +144,52 @@ export function MetricsPanel({ subject, kind, title = "资源", summary = false 
     const diskVal = last("disk");
     const cpuPeak = peak(cpuPts);
     const memPeak = peak(memPts);
+    const memPct = memVal != null && memTotal ? Math.round((memVal / memTotal) * 100) : null;
     return (
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className={cn("grid grid-cols-2 gap-3", summarySize === "lg" ? "lg:grid-cols-4" : "sm:grid-cols-4")}>
         <SparkTile
           label="CPU"
-          value={cpuVal != null ? pct(cpuVal) : "—"}
+          value={cpuVal != null ? cpuVal.toFixed(1) : "—"}
+          unit={cpuVal != null ? "%" : undefined}
           sub={cpuPeak != null ? `峰值 ${pct(cpuPeak)}` : "近 24 小时"}
           points={cpuPts}
-          color="var(--chart-1, var(--primary))"
+          max={100}
+          color="var(--chart-1)"
+          size={summarySize}
         />
         <SparkTile
           label="内存"
           value={memVal != null ? bytes(memVal) : "—"}
-          sub={memTotal ? `上限 ${bytes(memTotal)}` : memPeak != null ? `峰值 ${bytes(memPeak)}` : "近 24 小时"}
+          unit={memTotal ? `/ ${bytes(memTotal)}` : undefined}
+          sub={
+            memPct != null && memPeak != null
+              ? `${memPct}% · 峰值 ${bytes(memPeak)}`
+              : memPeak != null
+                ? `峰值 ${bytes(memPeak)}`
+                : "近 24 小时"
+          }
           points={memPts}
-          color="var(--chart-2, var(--primary))"
+          color="var(--chart-2)"
+          warn={memPct != null && memPct >= 80}
+          size={summarySize}
         />
         <SparkTile
           label={kind === "host" ? "磁盘" : "网络"}
-          value={kind === "host" ? (diskVal != null ? bytes(diskVal) : "—") : (netVal != null ? rate(netVal) : "—")}
+          value={kind === "host" ? (diskVal != null ? bytes(diskVal) : "—") : (netVal != null ? bytes(netVal) : "—")}
+          unit={kind === "host" ? (diskTotal ? `/ ${bytes(diskTotal)}` : undefined) : netVal != null ? "/s" : undefined}
           sub={kind === "host" ? (diskTotal ? `共 ${bytes(diskTotal)}` : "近 24 小时") : "入站速率"}
           points={kind === "host" ? diskPts : netRxPts}
-          color="var(--chart-3, var(--success))"
+          color="var(--chart-1)"
+          size={summarySize}
         />
         <SparkTile
           label="响应"
-          value={p95Val != null ? ms(p95Val) : "—"}
+          value={p95Val != null ? (p95Val < 1000 ? p95Val.toFixed(0) : (p95Val / 1000).toFixed(1)) : "—"}
+          unit={p95Val != null ? (p95Val < 1000 ? "ms" : "s") : undefined}
           sub={p95Pts.length ? "P95 延迟" : "暂无请求数据"}
           points={p95Pts}
-          color="var(--chart-2, var(--warning))"
+          color="var(--chart-2)"
+          size={summarySize}
         />
       </div>
     );

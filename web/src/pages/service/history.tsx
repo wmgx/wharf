@@ -79,7 +79,7 @@ function DeploymentsHistory({ name }: { name: string }) {
                   className="py-2.5 flex flex-wrap items-center justify-between gap-2"
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-body">
                       <span className="font-semibold text-foreground">#{d.id}</span>
                       {d.commit && <span className="text-foreground">{d.commit.slice(0, 12)}</span>}
                       {imageText && (

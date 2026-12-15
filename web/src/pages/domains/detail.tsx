@@ -42,6 +42,13 @@ type PathRoute = NonNullable<RouteSpec["paths"]>[number];
 type DomTab = "overview" | "logs" | "access" | "settings";
 const TABS: DomTab[] = ["overview", "logs", "access", "settings"];
 
+/** 安全格式化时间戳为相对时间，无效或缺失返回 null。 */
+function formatAgo(at: unknown): string | null {
+  if (typeof at !== "string" && typeof at !== "number") return null;
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? null : ago(d.toISOString());
+}
+
 function DomainHealthChain({ route, status }: { route: RouteView; status: Status }) {
   const { guardedNavigate } = useShell();
   const { refresh } = useStatus();
@@ -189,7 +196,7 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
                     setSelectedLayer(isPicked ? null : c.layer);
                   }}
                   className={cn(
-                    "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition hover:bg-accent/50 sm:block",
+                    "flex w-full cursor-pointer items-center gap-2.5 rounded-md px-1.5 py-1.5 text-left transition hover:bg-accent/50 sm:block",
                     isPicked && "bg-accent",
                   )}
                 >
@@ -197,7 +204,7 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
                     <StatusDot tone={dotTone(c.status)} className="size-2.5" />
                     {i < checks.length - 1 && <span className="hidden h-px flex-1 bg-border sm:block" />}
                   </div>
-                  <div className={cn("text-xs sm:mt-2", c === firstFail && "font-medium")}>
+                  <div className={cn("text-body sm:mt-2", c === firstFail && "font-medium")}>
                     {LAYER[c.layer] ?? c.layer}
                   </div>
                   <div className="ml-auto truncate text-meta text-muted-foreground sm:ml-0">
@@ -211,12 +218,12 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
       ) : (
         <ol className="grid grid-cols-1 gap-2 px-4 py-3 sm:grid-cols-5">
           {fallbackSteps.map((s, i) => (
-            <li key={s.layer} className="flex items-center gap-2.5 px-2 py-1.5 sm:block">
+            <li key={s.layer} className="flex items-center gap-2.5 px-1.5 py-1.5 sm:block">
               <div className="flex shrink-0 items-center gap-2">
                 <StatusDot tone="idle" className="size-2.5" />
                 {i < fallbackSteps.length - 1 && <span className="hidden h-px flex-1 bg-border sm:block" />}
               </div>
-              <div className="text-xs sm:mt-2">{s.label}</div>
+              <div className="text-body sm:mt-2">{s.label}</div>
               <div className="ml-auto truncate text-meta text-muted-foreground sm:ml-0">
                 {s.subject}
               </div>
@@ -310,14 +317,18 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
           </div>
         </div>
       )}
-      {route.probe && (
-        <div className="border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-          <span>
-            探测：{ago(new Date(route.probe.at).toISOString())} · {route.probe.detail}
-            {!route.probe.ok && route.probe.fails > 1 ? `（连续 ${route.probe.fails} 次）` : ""}
-          </span>
-        </div>
-      )}
+      {route.probe && (() => {
+        const probeAgo = formatAgo(route.probe.at);
+        const detail = route.probe.detail ?? (route.probe.ok ? "正常" : "异常");
+        return (
+          <div className="border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+            <span>
+              探测：{probeAgo ? `${probeAgo} · ` : ""}{detail}
+              {!route.probe.ok && route.probe.fails > 1 ? `（连续 ${route.probe.fails} 次）` : ""}
+            </span>
+          </div>
+        );
+      })()}
     </Card>
   );
 }
@@ -762,15 +773,11 @@ function DomainDetailContent({
         </Card>
 
         <Card className="gap-0">
-          <div className="px-5 pt-4 pb-2">
-            <h2 className="text-title font-semibold">备忘</h2>
-          </div>
-          <div className="px-5 pb-4">
-            <ResourceNote
-              path={`/api/routes/${encodeURIComponent(route.spec.hostname)}/note`}
-              value={route.note}
-            />
-          </div>
+          <ResourceNote
+            title="备忘"
+            path={`/api/routes/${encodeURIComponent(route.spec.hostname)}/note`}
+            value={route.note}
+          />
         </Card>
       </div>
     </div>
@@ -882,13 +889,16 @@ function DomainDetailContent({
                 )}
               </>
             )}
-            {route.sso_login && (
-              <span className="break-all text-xs text-muted-foreground">
-                {route.sso_login.ok
-                  ? `上次登录 ${ago(new Date(route.sso_login.at).toISOString())}，成功`
-                  : `上次登录失败：${route.sso_login.error ?? "登录失败"}`}
-              </span>
-            )}
+            {route.sso_login && (() => {
+              const ssoAgo = formatAgo(route.sso_login.at);
+              return (
+                <span className="break-all text-xs text-muted-foreground">
+                  {route.sso_login.ok
+                    ? `上次登录${ssoAgo ? ` ${ssoAgo}` : ""}，成功`
+                    : `上次登录失败：${route.sso_login.error ?? "登录失败"}`}
+                </span>
+              );
+            })()}
           </div>
         )}
 
@@ -986,7 +996,7 @@ function DomainDetailContent({
 
       <section id="gateway" className={FORM_SECTION}>
         <SectionTitle>入口与网络</SectionTitle>
-        <Panel className="grid gap-4 p-4">
+        <Panel className="grid gap-4 p-5">
           <Field label="入口" htmlFor="route-gateway">
             <Picker
               id="route-gateway"
@@ -1084,7 +1094,7 @@ function DomainDetailContent({
 
       <section id="protect" className={FORM_SECTION}>
         <SectionTitle>防护与限速</SectionTitle>
-        <Panel className="grid gap-3 p-4 text-sm">
+        <Panel className="grid gap-3 p-5 text-body">
           {!isRedirect &&
             (tunnel ? (
               <span className="text-muted-foreground">隧道入口不支持限速和拦截扫描</span>
@@ -1148,8 +1158,8 @@ function DomainDetailContent({
 
       <section id="danger" className={FORM_SECTION}>
         <SectionTitle>删除</SectionTitle>
-        <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-4">
-          <span className="text-sm">移除此域名路由</span>
+        <Panel className="flex items-center justify-between gap-3 border-destructive/30 p-5">
+          <span className="text-body">移除此域名路由</span>
           <Button
             variant="destructive"
             size="sm"

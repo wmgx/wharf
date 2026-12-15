@@ -3,8 +3,8 @@ import { ArrowLeftIcon, ArrowUpRightIcon, CheckIcon, CopyIcon } from "lucide-rea
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api, ApiError } from "@/api";
+import { CodeBlock as HighlightCodeBlock } from "@/components/CodeHighlight";
 import { Tip } from "@/components/kit";
-import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { LiveState, NetworkMode, ServerView, ServiceView, Source } from "@/types";
@@ -79,46 +79,58 @@ export function Dot({ tone, className }: { tone: Tone; className?: string }) {
 }
 
 const BADGE: Record<Tone, string> = {
-  ok: "bg-success/10 text-success",
-  warn: "bg-warning/10 text-warning",
-  bad: "bg-destructive/10 text-destructive",
-  idle: "bg-muted text-muted-foreground",
+  ok: "bg-success/10 text-foreground",
+  warn: "bg-warning/14 text-foreground",
+  bad: "bg-destructive/12 text-destructive",
+  idle: "bg-secondary text-muted-foreground",
 };
 
 export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <Badge variant="outline" className={cn("gap-1.5 border-transparent font-medium whitespace-nowrap shrink-0", BADGE[tone])}>
+    <span
+      className={cn(
+        "inline-flex max-w-full items-center gap-1.5 px-2 py-0.5 rounded-md text-meta font-medium shrink-0 whitespace-nowrap",
+        BADGE[tone],
+      )}
+    >
       <Dot tone={tone} className="size-1.5" />
-      {children}
-    </Badge>
+      <span className="truncate">{children}</span>
+    </span>
   );
 }
 
 /** 服务器名：等宽小标签。 */
 export function ServerTag({ name, onClick }: { name: string; onClick?: () => void }) {
-  const badge = (
-    <Badge
-      variant="outline"
+  return (
+    <span
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={
+        onClick
+          ? (e) => {
+              e.stopPropagation();
+              onClick();
+            }
+          : undefined
+      }
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                onClick();
+              }
+            }
+          : undefined
+      }
       className={cn(
-        "max-w-full font-mono text-xs font-normal text-muted-foreground",
-        onClick && "cursor-pointer hover:border-foreground/40 hover:text-foreground",
+        "inline-flex max-w-full items-center rounded-md border px-1.5 py-px font-mono text-meta text-muted-foreground",
+        onClick && "cursor-pointer hover:text-foreground hover:border-foreground/30",
       )}
     >
       <span className="truncate" title={name}>{name}</span>
-    </Badge>
-  );
-  if (!onClick) return badge;
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      className="inline-flex max-w-full text-left cursor-pointer"
-    >
-      {badge}
-    </button>
+    </span>
   );
 }
 
@@ -154,7 +166,7 @@ export function Mark({ name, url, className }: { name: string; url?: string; cla
   return (
     <span
       className={cn(
-        "grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg border bg-muted text-sm font-semibold text-muted-foreground",
+        "grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg border bg-secondary text-xs font-semibold text-foreground",
         className,
       )}
     >
@@ -240,8 +252,11 @@ export function Empty({ children, action }: { children: ReactNode; action?: Reac
 }
 
 export function CodeBlock({ children, className }: { children: ReactNode; className?: string }) {
+  if (typeof children === "string") {
+    return <HighlightCodeBlock code={children} className={className} />;
+  }
   return (
-    <pre className={cn("max-h-[460px] overflow-auto rounded-lg border bg-muted/40 p-4 font-mono text-xs leading-relaxed", className)}>
+    <pre className={cn("max-h-[460px] overflow-auto rounded-lg border bg-background p-2.5 font-mono text-meta leading-[1.6]", className)}>
       {children}
     </pre>
   );

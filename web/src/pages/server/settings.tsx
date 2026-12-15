@@ -9,11 +9,12 @@ import {
   type AnchorSection,
 } from "@/components/AnchorSettingsLayout";
 import { CodeEditor } from "@/components/code-editor";
-import { MODES } from "@/components/common";
-import { Field, Segmented, formatEnv, parseEnv } from "@/components/fields";
+import { MODES, SectionTitle } from "@/components/common";
+import { Field, Line, Segmented, formatEnv, parseEnv } from "@/components/fields";
 import { ConfirmDialog, Panel, SaveBar, useDraft } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -192,10 +193,10 @@ function SettingsFields({
   const initialSection = hash ? hash.slice(1) : undefined;
 
   return (
-    <AnchorSettingsLayout sections={sections} initialActive={initialSection}>
+    <AnchorSettingsLayout compact sections={sections} initialActive={initialSection}>
       <section id="network" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">网络</h2>
-        <Panel className="grid gap-4 p-4">
+        <SectionTitle>网络</SectionTitle>
+        <Panel className="grid gap-4 p-5">
           <div>
             <Button
               type="button"
@@ -254,8 +255,8 @@ function SettingsFields({
       </section>
 
       <section id="egress" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">访问外网</h2>
-        <Panel className="grid gap-4 p-4">
+        <SectionTitle>访问外网</SectionTitle>
+        <Panel className="grid gap-4 p-5">
           <EgressFields
             server={server.name}
             egress={draft.egress}
@@ -329,8 +330,8 @@ function SettingsFields({
       </section>
 
       <section id="deploy" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">部署与镜像源</h2>
-        <Panel className="grid gap-4 p-4">
+        <SectionTitle>部署与镜像源</SectionTitle>
+        <Panel className="grid gap-4 p-5">
           <Field
             label="镜像加速源"
             htmlFor="mirrors"
@@ -374,8 +375,8 @@ function SettingsFields({
       </section>
 
       <section id="traffic" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">流量与续费</h2>
-        <Panel className="grid gap-4 p-4 sm:grid-cols-3">
+        <SectionTitle>流量与续费</SectionTitle>
+        <Panel className="grid gap-4 p-5 sm:grid-cols-3">
           <Field label="每月流量额度（GB）" htmlFor="srv-quota">
             <Input
               id="srv-quota"
@@ -418,8 +419,8 @@ function SettingsFields({
       </section>
 
       <section id="agent" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">Agent 与安全操作</h2>
-        <Panel className="grid gap-4 p-4">
+        <SectionTitle>Agent 与安全操作</SectionTitle>
+        <Panel className="grid gap-4 p-5">
           <Field
             label="Agent 内存上限"
             htmlFor="agent-memory"
@@ -479,65 +480,81 @@ function SettingsFields({
       </section>
 
       <section id="access" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">宿主机控制权限</h2>
-        <Panel className="grid gap-3 p-4">
-          <label className="flex items-start gap-2 text-sm cursor-pointer">
-            <Checkbox
+        <SectionTitle>宿主机控制权限</SectionTitle>
+        <Panel className="divide-y">
+          <Line
+            label={
+              <span>
+                宿主机终端
+                <span className="block text-meta text-muted-foreground">
+                  允许从页面打开这台机器的交互式终端。
+                </span>
+              </span>
+            }
+          >
+            <Switch
               checked={draft.host_terminal}
               onCheckedChange={(v) => set({ host_terminal: v === true })}
+              aria-label="宿主机终端"
             />
-            <span>
-              宿主机终端
-              <span className="block text-xs text-muted-foreground">
-                允许从页面打开这台机器的交互式终端。
+          </Line>
+          <Line
+            label={
+              <span>
+                宿主机命令与维护
+                <span className="block text-meta text-muted-foreground">
+                  允许执行宿主机命令、打包目录、安装 apt 更新与运行宿主机任务。
+                </span>
               </span>
-            </span>
-          </label>
-          <label className="flex items-start gap-2 text-sm cursor-pointer">
-            <Checkbox
+            }
+          >
+            <Switch
               checked={draft.host_exec}
               onCheckedChange={(v) => set({ host_exec: v === true })}
+              aria-label="宿主机命令与维护"
             />
-            <span>
-              宿主机命令与维护
-              <span className="block text-xs text-muted-foreground">
-                允许执行宿主机命令、打包目录、安装 apt 更新与运行宿主机任务。
+          </Line>
+          <Line
+            label={
+              <span>
+                特权与未纳管容器
+                <span className="block text-meta text-muted-foreground">
+                  允许管理未纳管容器、修改网关镜像与本地四层转发。
+                </span>
               </span>
-            </span>
-          </label>
-          <label className="flex items-start gap-2 text-sm cursor-pointer">
-            <Checkbox
+            }
+          >
+            <Switch
               checked={Boolean(draft.host_docker)}
               onCheckedChange={(v) => set({ host_docker: v === true })}
+              aria-label="特权与未纳管容器"
             />
-            <span>
-              特权与未纳管容器
-              <span className="block text-xs text-muted-foreground">
-                允许管理未纳管容器、修改网关镜像与本地四层转发。
+          </Line>
+          <Line
+            label={
+              <span>
+                宿主机系统配置
+                <span className="block text-meta text-muted-foreground">
+                  允许修改服务器基线、代理、Tailscale 与 systemd 单元启停。
+                </span>
               </span>
-            </span>
-          </label>
-          <label className="flex items-start gap-2 text-sm cursor-pointer">
-            <Checkbox
+            }
+          >
+            <Switch
               checked={Boolean(draft.host_system)}
               onCheckedChange={(v) => set({ host_system: v === true })}
+              aria-label="宿主机系统配置"
             />
-            <span>
-              宿主机系统配置
-              <span className="block text-xs text-muted-foreground">
-                允许修改服务器基线、代理、Tailscale 与 systemd 单元启停。
-              </span>
-            </span>
-          </label>
+          </Line>
         </Panel>
       </section>
 
       <section id="danger" className={SERVER_FORM_SECTION}>
-        <h2 className="text-body font-medium text-muted-foreground mb-2.5">危险操作</h2>
-        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-destructive/30 p-4">
-          <div className="grid flex-1 gap-0.5 text-sm">
+        <SectionTitle>危险操作</SectionTitle>
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-destructive/30 p-5">
+          <div className="grid flex-1 gap-0.5 text-body">
             <span className="font-medium">从 Wharf 移除服务器</span>
-            <span className="text-xs text-muted-foreground">
+            <span className="text-meta text-muted-foreground">
               {canRemove
                 ? "只删除控制面登记记录，机器上的 agent 进程需自行停止。"
                 : "这台机器上还有服务或入口，请先迁移或删除。"}
