@@ -1,6 +1,5 @@
 import { CheckIcon, ChevronsUpDownIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { AppSelect } from "@/components/AppSelect";
 import { SecretVarInput } from "@/components/SecretVarInput";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -172,9 +171,9 @@ export function LimitsFields({
 }
 
 /** 一行：左边名字，右边控件 */
-export function Line({ label, children }: { label: ReactNode; children: ReactNode }) {
+export function Line({ label, children, className }: { label: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-3 min-h-14">
+    <div className={cn("flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-3 min-h-14", className)}>
       <span className="shrink-0 text-body">{label}</span>
       {children}
     </div>
@@ -208,49 +207,68 @@ const num = (v: string) => (v === "" ? undefined : Number(v));
 export function PortsEditor({ ports, onChange, compose = false }: { ports: PortSpec[]; onChange: (p: PortSpec[]) => void; compose?: boolean }) {
   const set = (i: number, patch: Partial<PortSpec>) => onChange(ports.map((p, j) => (j === i ? { ...p, ...patch } : p)));
   return (
-    <div className="grid gap-2">
-      {ports.map((p, i) => (
-        <div className="flex flex-wrap items-end gap-2 text-meta text-muted-foreground" key={i}>
-          <label className="grid min-w-28 flex-1 gap-1">
-            名称
-            <Input className="text-foreground" placeholder="例如 http" value={p.name} onChange={(e) => set(i, { name: toName(e.target.value) })} />
-          </label>
-          {!compose && (
-            <label className="grid min-w-24 flex-1 gap-1">
-              容器端口
-              <Input type="number" className="text-foreground" value={p.container ?? ""} onChange={(e) => set(i, { container: num(e.target.value) })} />
-            </label>
+    <div className="space-y-2">
+      {ports.length > 0 && (
+        <div
+          className={cn(
+            "hidden sm:grid gap-2 text-meta text-muted-foreground",
+            compose ? "grid-cols-[8rem_8rem_3rem_2rem]" : "grid-cols-[8rem_8rem_8rem_3rem_2rem]",
           )}
-          <label className="grid min-w-28 flex-1 gap-1">
-            宿主机端口
+        >
+          <span>名称</span>
+          {!compose && <span>容器端口</span>}
+          <span>宿主机端口</span>
+          <span>UDP</span>
+          <span />
+        </div>
+      )}
+      {ports.map((p, i) => (
+        <div
+          key={i}
+          className={cn(
+            "grid grid-cols-2 gap-2 items-center",
+            compose ? "sm:grid-cols-[8rem_8rem_3rem_2rem]" : "sm:grid-cols-[8rem_8rem_8rem_3rem_2rem]",
+          )}
+        >
+          <Input
+            className="h-8 font-mono text-body"
+            placeholder="例如 http"
+            value={p.name}
+            onChange={(e) => set(i, { name: toName(e.target.value) })}
+          />
+          {!compose && (
             <Input
               type="number"
-              className="text-foreground"
-              placeholder={compose ? undefined : "自动"}
-              value={p.host ?? (compose ? p.container : undefined) ?? ""}
-              onChange={(e) => set(i, { host: num(e.target.value), ...(compose && { container: undefined }) })}
+              className="h-8 font-mono text-body"
+              placeholder="80"
+              value={p.container ?? ""}
+              onChange={(e) => set(i, { container: num(e.target.value) })}
             />
-          </label>
-          <label className="grid gap-1">
-            协议
-            <AppSelect
-              ariaLabel="端口协议"
-              className="h-9 w-24 shrink-0"
-              value={p.udp ? "udp" : "tcp"}
-              onValueChange={(v) => set(i, { udp: v === "udp" || undefined })}
-              options={[
-                { value: "tcp", label: "TCP" },
-                { value: "udp", label: "UDP" },
-              ]}
+          )}
+          <Input
+            type="number"
+            className="h-8 font-mono text-body"
+            placeholder={compose ? "" : "自动"}
+            value={p.host ?? (compose ? p.container : undefined) ?? ""}
+            onChange={(e) => set(i, { host: num(e.target.value), ...(compose && { container: undefined }) })}
+          />
+          <label className="inline-flex items-center gap-1.5 text-meta text-muted-foreground cursor-pointer sm:justify-center">
+            <input
+              type="checkbox"
+              aria-label="UDP"
+              checked={Boolean(p.udp)}
+              onChange={(e) => set(i, { udp: e.target.checked || undefined })}
+              className="size-3.5 accent-primary rounded"
             />
+            <span className="sm:hidden">UDP</span>
           </label>
-          <Button type="button" variant="ghost" size="icon" aria-label="移除端口" onClick={() => onChange(ports.filter((_, j) => j !== i))}>
-            <XIcon />
+          <Button type="button" variant="ghost" size="icon-xs" aria-label="移除端口" onClick={() => onChange(ports.filter((_, j) => j !== i))}>
+            <XIcon className="size-3.5 text-muted-foreground" />
           </Button>
         </div>
       ))}
-      <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => onChange([...ports, { name: ports.length ? `p${ports.length + 1}` : "http" }])}>
-        <PlusIcon />
+      <Button type="button" variant="outline" size="sm" className="w-fit h-7 text-meta" onClick={() => onChange([...ports, { name: ports.length ? `p${ports.length + 1}` : "http" }])}>
+        <PlusIcon className="size-3.5" />
         端口
       </Button>
     </div>

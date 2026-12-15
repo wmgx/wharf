@@ -21,7 +21,6 @@ import {
 import { MetricsPanel } from "@/components/metrics";
 import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
-import { statusLayers } from "./status-text";
 import { LimitsSuggestDialog } from "./limits-suggest";
 import { useStatus } from "@/status";
 import type {
@@ -78,7 +77,6 @@ export function ServiceOverviewTab({
   const runtime = serviceTone(svc);
   const routeStatus = routeTone(diagnosis);
   const update = status?.updates?.services[svc.name];
-  const st = svc.status;
   const containers = svc.containers ?? [];
   const inspected = containers.find((c) => c.name === container);
 
@@ -195,20 +193,25 @@ export function ServiceOverviewTab({
               ))}
             </ol>
           )}
-          <div className="mt-4 border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-            {primaryRoute && (
-              <span>
-                探测 <span className="font-mono">{primaryRoute.spec.hostname}</span>
-                {primaryRoute.probe
-                  ? primaryRoute.probe.ok
-                    ? ` · ${primaryRoute.probe.ms} ms`
-                    : ` · ${primaryRoute.probe.detail || "失败"}`
-                  : ""}
-              </span>
-            )}
-            {uptimeRow && <span>7 天可用率 {uptimeRow.uptime_pct.toFixed(2)}%</span>}
-            {st && <span>{statusLayers(st).slice(0, 2).join(" · ")}</span>}
-          </div>
+          {(primaryRoute || uptimeRow) ? (
+            <div className="mt-4 border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+              {primaryRoute && (
+                <span>
+                  探测 <span className="font-mono">{primaryRoute.spec.hostname}</span>
+                  {primaryRoute.probe
+                    ? primaryRoute.probe.ok
+                      ? primaryRoute.probe.ms > 0
+                        ? ` · ${primaryRoute.probe.ms} ms`
+                        : ""
+                      : ` · ${primaryRoute.probe.detail || "失败"}`
+                    : ""}
+                </span>
+              )}
+              {uptimeRow && <span>7 天可用率 {uptimeRow.uptime_pct.toFixed(2)}%</span>}
+            </div>
+          ) : (
+            <div className="pb-4" />
+          )}
         </Card>
 
         <Card className="gap-0">

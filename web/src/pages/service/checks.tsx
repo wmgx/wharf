@@ -1,13 +1,27 @@
 import { useEffect, useState } from "react";
 import { useActions } from "@/components/actions";
-import { Field, Picker, serverOptions } from "@/components/fields";
+import { AppSelect } from "@/components/AppSelect";
+import { Field, Line, Picker, serverOptions } from "@/components/fields";
 import { Panel, SaveBar, useDraft } from "@/components/kit";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useStatus } from "@/status";
 import type { ServiceSpec, ServiceView } from "@/types";
 
-export function ServiceChecks({ svc, kind }: { svc: ServiceView; kind: "monitor" | "backup" }) {
+export function ServiceChecks({
+  svc,
+  kind,
+  inDialog = false,
+  onClose,
+}: {
+  svc: ServiceView;
+  kind: "monitor" | "backup";
+  inDialog?: boolean;
+  onClose?: () => void;
+}) {
   const { draft, set, reset, dirty } = useDraft(svc.spec);
   const actions = useActions();
   const { status } = useStatus();
@@ -17,10 +31,95 @@ export function ServiceChecks({ svc, kind }: { svc: ServiceView; kind: "monitor"
   const ports = (draft.ports ?? []).filter((p) => !p.udp);
   const servers = serverOptions((status?.servers ?? []).filter((s) => s.joined && s.name !== svc.spec.server));
   const hasData = !!svc.spec.volumes?.some((v) => !v.from_service) || "compose" in svc.spec.source;
-  const updateMonitor = (patch: Partial<NonNullable<ServiceSpec['monitor']>>) => { if (monitor) set({ monitor: { ...monitor, ...patch } }); };
+  const updateMonitor = (patch: Partial<NonNullable<ServiceSpec["monitor"]>>) => { if (monitor) set({ monitor: { ...monitor, ...patch } }); };
   const expectNum = Number(expect.trim() || 0);
   const valid = kind !== "monitor" || !monitor || (monitor.path.startsWith("/") && Number.isInteger(expectNum) && (expectNum === 0 || expectNum >= 100 && expectNum < 600));
   if (kind === "backup" && !hasData) return null;
+
+  const submitMonitor = () => {
+    onClose?.();
+    actions.plan({ title: `修改 ${svc.name}`, changes: [{ op: "upsert_service", name: svc.name, spec: { ...svc.spec, monitor: draft.monitor } }] });
+  };
+
+  if (inDialog && kind === "monitor") {
+    return (
+      <div className="space-y-4 text-body">
+        <Line label="启用每分钟 HTTP 检查" className="px-0 py-1">
+          <div className="flex items-center gap-2.5">
+            {!ports.length && <span className="text-meta text-muted-foreground">没有 TCP 端口</span>}
+            <Switch
+              checked={!!monitor}
+              disabled={!ports.length}
+              onCheckedChange={(checked) => set({ monitor: checked ? { path: "/" } : undefined })}
+              aria-label="启用每分钟 HTTP 检查"
+            />
+          </div>
+        </Line>
+        {monitor && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="路径" htmlFor="service-monitor-path">
+              <Input
+                id="service-monitor-path"
+                placeholder="/health"
+                className="font-mono"
+                value={monitor.path}
+                onChange={(e) => updateMonitor({ path: e.target.value })}
+              />
+            </Field>
+            <Field label="端口" htmlFor="service-monitor-port">
+              <AppSelect
+                id="service-monitor-port"
+                ariaLabel="端口"
+                className="w-full"
+                value={monitor.port ?? "__default__"}
+                options={[
+                  { value: "__default__", label: `默认（${ports[0]?.name ?? "-"}）` },
+                  ...ports.map((p) => ({ value: p.name, label: p.name })),
+                ]}
+                onValueChange={(v) => updateMonitor({ port: v === "__default__" ? undefined : v })}
+              />
+            </Field>
+            <Field label="期望状态码" htmlFor="service-monitor-expect">
+              <Input
+                id="service-monitor-expect"
+                inputMode="numeric"
+                placeholder="2xx / 3xx"
+                className="font-mono"
+                value={expect}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setExpect(v);
+                  updateMonitor({ expect: Number(v.trim() || 0) || undefined });
+                }}
+              />
+            </Field>
+            <Field label="应答包含关键字" htmlFor="service-monitor-keyword">
+              <Input
+                id="service-monitor-keyword"
+                placeholder="可选"
+                value={monitor.keyword ?? ""}
+                onChange={(e) => updateMonitor({ keyword: e.target.value || undefined })}
+              />
+            </Field>
+          </div>
+        )}
+        <DialogFooter className="pt-2">
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!dirty(["monitor"]) || !valid}
+            onClick={submitMonitor}
+          >
+            预览改动
+          </Button>
+        </DialogFooter>
+      </div>
+    );
+  }
+
   return <>
     {kind === "monitor" ? (<Panel className="grid gap-3 p-4">
       <label className="flex items-center gap-2 text-sm">

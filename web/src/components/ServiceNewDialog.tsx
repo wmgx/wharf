@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { PlusIcon, RocketIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { bytes } from "@/components/metrics";
@@ -7,20 +8,21 @@ import { AppSelect } from "@/components/AppSelect";
 import { BuildEditor } from "@/components/build-editor";
 import { CodePackageField, type CodePackage } from "@/components/code-package";
 import { CodeEditor } from "@/components/code-editor";
-import { ComposeField, MirrorHint, composePorts, parseCompose, type ComposeInfo } from "@/components/compose";
+import { ComposeField, composePorts, parseCompose, type ComposeInfo } from "@/components/compose";
 import { EntryField, useEntry } from "@/components/entry";
 import {
   DomainChips,
   Field,
   PortsEditor,
-  Segmented,
   formatEnv,
   nameFromImage,
   nameFromRepo,
+  parseEnv,
   portsValid,
   serverOptions,
   toName,
 } from "@/components/fields";
+import { SecretVarInput } from "@/components/SecretVarInput";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -32,8 +34,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 import { howOf, howReady, type BuildHow } from "@/lib/build-how";
 import {
   buildCopiedFormDefaults,
@@ -71,10 +73,10 @@ type ServerCapacity = {
 type Kind = "image" | "git" | "compose" | "docker-run" | "package" | "import";
 
 const SOURCES: [Kind, string][] = [
-  ["image", "镜像"],
-  ["git", "Git 仓库"],
-  ["compose", "Compose"],
-  ["docker-run", "docker run"],
+  ["image", "Docker 镜像"],
+  ["compose", "Compose YAML"],
+  ["docker-run", "docker run 解析"],
+  ["git", "Git 构建"],
   ["package", "代码包"],
   ["import", "已有容器"],
 ];
@@ -216,6 +218,11 @@ export function ServiceNewDialog({
   );
   const [container, setContainer] = useState(copiedDefaults?.container ?? "");
   const [envText, setEnvText] = useState(copiedDefaults?.envText ?? "");
+  const [envMode, setEnvMode] = useState<"kv" | "text">("kv");
+  const [envRows, setEnvRows] = useState<{ key: string; value: string }[]>(() => {
+    const parsed = Object.entries(parseEnv(copiedDefaults?.envText ?? "")).map(([key, value]) => ({ key, value }));
+    return parsed.length ? parsed : [{ key: "", value: "" }];
+  });
   const [volumes, setVolumes] = useState<VolumeSpec[]>(() => copiedDefaults?.volumes ?? []);
   const [limits, setLimits] = useState<ServiceSpec["limits"]>(
     copiedDefaults?.limits ?? null,
@@ -318,6 +325,22 @@ export function ServiceNewDialog({
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [dirty]);
 
+  const syncEnvFromText = (text: string) => {
+    setEnvText(text);
+    const parsed = Object.entries(parseEnv(text)).map(([key, value]) => ({ key, value }));
+    setEnvRows(parsed.length ? parsed : [{ key: "", value: "" }]);
+  };
+
+  const syncEnvFromRows = (rows: { key: string; value: string }[]) => {
+    setEnvRows(rows);
+    const obj: Record<string, string> = {};
+    for (const r of rows) {
+      const k = r.key.trim();
+      if (k) obj[k] = r.value;
+    }
+    setEnvText(formatEnv(obj));
+  };
+
   const requestClose = () => {
     if (dirty) setDiscardOpen(true);
     else onClose();
@@ -331,7 +354,7 @@ export function ServiceNewDialog({
       setPorts(patch.ports);
       setPortsTouched(true);
     }
-    if (patch.envText !== undefined) setEnvText(patch.envText);
+    if (patch.envText !== undefined) syncEnvFromText(patch.envText);
     if (patch.name !== undefined && !nameTouched) setName(patch.name);
     if (patch.displayName !== undefined) setDisplayName(patch.displayName);
     if (patch.group !== undefined) setGroup(patch.group);
@@ -399,14 +422,14 @@ export function ServiceNewDialog({
       if ("image" in draft.source) {
         setKind("image");
         setImage(draft.source.image);
-        setEnvText(formatEnv(draft.env));
+        syncEnvFromText(formatEnv(draft.env));
         setVolumes(draft.volumes ?? []);
         setLimits(draft.limits ?? null);
       } else if ("compose" in draft.source) {
         setKind("compose");
         updateCompose(draft.source.compose.content ?? "", false);
         setContainer("");
-        setEnvText(formatEnv(draft.env));
+        syncEnvFromText(formatEnv(draft.env));
         setVolumes([]);
         setLimits(null);
       }
@@ -559,36 +582,37 @@ export function ServiceNewDialog({
 
   const placement = (
     <div className="grid gap-3 sm:grid-cols-2">
-      <Field label="目标服务器" htmlFor="new-svc-server">
-        <AppSelect
-          id="new-svc-server"
-          ariaLabel="目标服务器"
-          searchable
-          value={chosenServer}
-          onValueChange={(v) => {
-            setServer(v);
-            setComposeAckServer(null);
-          }}
-          options={targets}
-        />
-      </Field>
-      <Field label="服务标识" htmlFor="new-svc-name">
+      <Field label="服务标识（英文）" htmlFor="new-svc-name">
         <Input
           id="new-svc-name"
-          className="font-mono"
+          className="h-8 font-mono text-body"
           value={svcName}
           placeholder={
             kind === "git"
               ? "自动取仓库名"
               : kind === "package"
                 ? "自动取文件名"
-                : "自动取镜像名"
+                : "例如：my-notes"
           }
           onChange={(e) => {
             markEdited("name");
             setNameTouched(true);
             setName(toName(e.target.value));
           }}
+        />
+      </Field>
+      <Field label="目标服务器" htmlFor="new-svc-server">
+        <AppSelect
+          id="new-svc-server"
+          ariaLabel="目标服务器"
+          searchable
+          className="w-full"
+          value={chosenServer}
+          onValueChange={(v) => {
+            setServer(v);
+            setComposeAckServer(null);
+          }}
+          options={targets}
         />
       </Field>
     </div>
@@ -598,7 +622,7 @@ export function ServiceNewDialog({
     <Dialog open onOpenChange={(open) => !open && requestClose()}>
       <DialogContent
         aria-describedby={undefined}
-        className="flex max-h-[min(86dvh,45rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
+        className="flex max-h-[min(86dvh,45rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
         onInteractOutside={(event) => {
           if (document.querySelector('[data-slot="sheet-content"]')) {
             event.preventDefault();
@@ -610,17 +634,20 @@ export function ServiceNewDialog({
           }
         }}
       >
-        <DialogHeader className="shrink-0 border-b px-5 py-3 pr-12 text-left">
-          <DialogTitle>
-            {kind === "import"
-              ? "纳管已有容器"
-              : copy
-                ? `复制服务 · ${copy.name}`
-                : "部署服务"}
+        <DialogHeader className="shrink-0 border-b px-5 py-3.5 pr-12 text-left">
+          <DialogTitle className="flex items-center gap-2 text-base">
+            <RocketIcon className="size-4 text-primary shrink-0" />
+            <span>
+              {kind === "import"
+                ? "纳管已有容器"
+                : copy
+                  ? `复制服务 · ${copy.name}`
+                  : "部署新服务"}
+            </span>
           </DialogTitle>
         </DialogHeader>
 
-        <DialogBody className="space-y-4 overflow-y-auto px-5 py-4 text-body">
+        <DialogBody className="space-y-3.5 overflow-y-auto px-5 py-4 text-body">
           {copy && placement}
           {copy && kind !== "import" && (
             <div className="space-y-2">
@@ -679,22 +706,22 @@ export function ServiceNewDialog({
           )}
 
           <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-semibold">部署来源</h2>
-              <div className="hidden md:block">
-                <Segmented<Kind>
-                  value={kind}
-                  options={SOURCES}
-                  onChange={handleKindChange}
-                />
-              </div>
-              <AppSelect
-                ariaLabel="部署来源"
-                className="w-full md:hidden"
-                value={kind}
-                options={SOURCES.map(([value, label]) => ({ value, label }))}
-                onValueChange={(v) => handleKindChange(v as Kind)}
-              />
+            <div className="flex flex-wrap gap-1.5">
+              {SOURCES.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => handleKindChange(id)}
+                  className={cn(
+                    "px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors",
+                    kind === id
+                      ? "border-primary bg-accent font-medium text-foreground"
+                      : "bg-background text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             {kind === "image" && (
@@ -703,17 +730,18 @@ export function ServiceNewDialog({
                   <Field label="应用配方">
                     <AppSelect
                       ariaLabel="应用配方"
+                      className="w-full"
                       value={recipeId}
                       options={recipeOptions}
                       onValueChange={handleRecipeChange}
                     />
                   </Field>
                 )}
-                <Field label="镜像地址" htmlFor="new-svc-image">
+                <Field label="容器镜像" htmlFor="new-svc-image">
                   <Input
                     id="new-svc-image"
-                    className="font-mono"
-                    placeholder="例如 nginx:alpine 或 ghcr.io/owner/app:1.0"
+                    className="h-8 font-mono text-body"
+                    placeholder="nginx:alpine 或 ghcr.io/owner/app:1.0"
                     value={image}
                     onChange={(e) => {
                       markEdited("image");
@@ -850,30 +878,30 @@ export function ServiceNewDialog({
             )}
           </section>
 
-          <Separator />
-
           <section className="space-y-3">
             {!copy && placement}
 
             {kind !== "import" && kind !== "docker-run" && (
               <>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <Field label="展示名称（可选）" htmlFor="new-svc-display">
+                  <Field label="展示名称" htmlFor="new-svc-display">
                     <Input
                       id="new-svc-display"
+                      className="h-8 text-body"
                       value={displayName}
-                      placeholder={svcName || "可选"}
+                      placeholder={svcName || "例如：个人笔记"}
                       onChange={(e) => {
                         markEdited("displayName");
                         setDisplayName(e.target.value);
                       }}
                     />
                   </Field>
-                  <Field label="服务组（可选）" htmlFor="new-svc-group">
+                  <Field label="所属服务组（可选）" htmlFor="new-svc-group">
                     <Input
                       id="new-svc-group"
+                      className="h-8 text-body"
                       value={group}
-                      placeholder="例如 core / media"
+                      placeholder="留空为独立服务"
                       onChange={(e) => {
                         markEdited("group");
                         setGroup(e.target.value);
@@ -881,13 +909,6 @@ export function ServiceNewDialog({
                     />
                   </Field>
                 </div>
-
-                {(kind === "image" || kind === "compose") && (
-                  <MirrorHint
-                    server={servers.find((s) => s.name === chosenServer)}
-                    images={kind === "image" ? [image] : composeInfo.images}
-                  />
-                )}
 
                 <Field
                   label={
@@ -983,25 +1004,95 @@ export function ServiceNewDialog({
                   </Field>
                 )}
 
-                <Field label="环境变量" htmlFor="new-svc-env">
-                  <CodeEditor
-                    id="new-svc-env"
-                    lang="env"
-                    secrets
-                    className="min-h-20"
-                    placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
-                    value={envText}
-                    onChange={(val) => {
-                      markEdited("envText");
-                      setEnvText(val);
-                    }}
-                  />
-                </Field>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="new-svc-env" className="text-body font-medium">
+                      环境变量
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setEnvMode((m) => (m === "kv" ? "text" : "kv"))}
+                      className="text-meta text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      {envMode === "kv" ? "粘贴 .env" : "逐行编辑"}
+                    </button>
+                  </div>
+                  {envMode === "kv" ? (
+                    <div className="space-y-1.5">
+                      {envRows.map((ev, idx) => (
+                        <div key={idx} className="flex items-center gap-1.5">
+                          <Input
+                            value={ev.key}
+                            onChange={(e) => {
+                              markEdited("envText");
+                              syncEnvFromRows(
+                                envRows.map((x, j) =>
+                                  j === idx ? { ...x, key: e.target.value } : x,
+                                ),
+                              );
+                            }}
+                            placeholder="变量名，如 API_KEY"
+                            className="h-8 w-44 shrink-0 font-mono text-xs"
+                          />
+                          <SecretVarInput
+                            value={ev.value}
+                            onChange={(val) => {
+                              markEdited("envText");
+                              syncEnvFromRows(
+                                envRows.map((x, j) =>
+                                  j === idx ? { ...x, value: val } : x,
+                                ),
+                              );
+                            }}
+                            placeholder="值，或输入 [[ 引用密钥"
+                            className="h-8 font-mono text-xs"
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label="删除环境变量"
+                            onClick={() => {
+                              markEdited("envText");
+                              const next = envRows.filter((_, j) => j !== idx);
+                              syncEnvFromRows(next.length ? next : [{ key: "", value: "" }]);
+                            }}
+                          >
+                            <XIcon className="size-3.5 text-muted-foreground" />
+                          </Button>
+                        </div>
+                      ))}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => setEnvRows((prev) => [...prev, { key: "", value: "" }])}
+                      >
+                        <PlusIcon className="size-3.5" />
+                        加一行
+                      </Button>
+                    </div>
+                  ) : (
+                    <CodeEditor
+                      id="new-svc-env"
+                      lang="env"
+                      secrets
+                      className="min-h-20"
+                      placeholder={"KEY=value\nTOKEN=[[MY_SECRET]]"}
+                      value={envText}
+                      onChange={(val) => {
+                        markEdited("envText");
+                        syncEnvFromText(val);
+                      }}
+                    />
+                  )}
+                </div>
 
                 <Field label="域名（可选）" htmlFor="new-svc-hostname">
                   <Input
                     id="new-svc-hostname"
-                    className="font-mono"
+                    className="h-8 font-mono text-body"
                     placeholder="例如 app.example.com，留空仅内网访问"
                     value={hostname}
                     onChange={(e) => setHostname(e.target.value)}
@@ -1029,24 +1120,25 @@ export function ServiceNewDialog({
                   : "请先在上方勾选确认 Compose 配置"}
             </span>
           )}
-          <Button type="button" variant="ghost" onClick={requestClose}>
+          <Button type="button" variant="outline" size="sm" onClick={requestClose}>
             取消
           </Button>
           {kind === "docker-run" ? (
             <Button
               type="button"
+              size="sm"
               disabled={!dockerRunCmd.trim() || parsingRun}
               onClick={parseDockerRun}
             >
               {parsingRun ? "解析中…" : "解析命令"}
             </Button>
           ) : (
-            <Button type="button" disabled={!ready} onClick={submitPreview}>
+            <Button type="button" size="sm" disabled={!ready} onClick={submitPreview}>
               {submitting
                 ? "准备中…"
                 : kind === "import"
                   ? "预览纳管"
-                  : "预览部署"}
+                  : "预览后部署"}
             </Button>
           )}
         </DialogFooter>

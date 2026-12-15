@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, ArrowUpCircle, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
@@ -230,11 +230,12 @@ export function InboxPage() {
             <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
             检查更新
           </Button>
-          {updates.length > 0 && (
+          {filter === "update" && updates.length > 0 && (
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className="gap-1.5"
               onClick={() =>
                 actions.plan({
                   title: `更新 ${updates.length} 个服务`,
@@ -242,13 +243,14 @@ export function InboxPage() {
                 })
               }
             >
-              预览更新 {updates.length} 个服务
+              <ArrowUpCircle className="size-3.5" />
+              批量更新 ({updates.length})
             </Button>
           )}
           {filter !== "acked" && ackableVisible.length > 0 && (
             <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={() => setAckTargets(ackableVisible)}>
               <CheckCheck className="size-3.5" />
-              确认 {ackableVisible.length} 条告警
+              全部标为已知
             </Button>
           )}
         </div>
@@ -263,7 +265,9 @@ export function InboxPage() {
       />
 
       {filtered.length === 0 ? (
-        <EmptyState title={filter === "acked" ? "暂无已确认记录" : "当前分类下没有待处理事项"} />
+        <div className="rounded-xl border bg-card py-6">
+          <EmptyState title={filter === "acked" ? "暂无已确认记录" : "当前分类下没有待处理事项"} />
+        </div>
       ) : (
         <div className="rounded-xl border bg-card divide-y overflow-hidden">
           {filtered.map((item) => (

@@ -261,7 +261,7 @@ export function ServiceMetricsTab({
           <DialogHeader>
             <DialogTitle>修改健康检查</DialogTitle>
           </DialogHeader>
-          <ServiceChecks svc={svc} kind="monitor" />
+          <ServiceChecks svc={svc} kind="monitor" inDialog onClose={() => setMonitorOpen(false)} />
         </DialogContent>
       </Dialog>
 

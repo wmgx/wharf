@@ -65,6 +65,10 @@ import { useShell } from "@/store/shell-store";
 import type { ArmedApplyView, BriefView, Run, TaskView } from "@/types";
 import type { VersionView } from "@/components/upgrade";
 
+const ReviewAnnotator = import.meta.env.DEV
+  ? React.lazy(() => import("@/components/ReviewAnnotator").then((m) => ({ default: m.ReviewAnnotator })))
+  : null;
+
 export function AppShell({
   username,
   onLogout,
@@ -591,6 +595,11 @@ export function AppShell({
       </CommandDialog>
 
       <LeaveGuardDialog />
+      {ReviewAnnotator && (
+        <React.Suspense fallback={null}>
+          <ReviewAnnotator />
+        </React.Suspense>
+      )}
     </TooltipProvider>
   );
 }
