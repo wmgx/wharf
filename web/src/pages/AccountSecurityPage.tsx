@@ -1,11 +1,11 @@
-import { LockIcon, LockOpenIcon } from "lucide-react";
+import { LockIcon, LockOpenIcon, SmartphoneIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { ago, ErrorNote } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
 import { Field } from "@/components/fields";
-import { ConfirmDialog, Panel } from "@/components/kit";
+import { ConfirmDialog } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -43,26 +43,26 @@ function VaultPanel() {
 
   return (
     <div className="h-full">
-      <Panel className="h-full flex flex-col justify-between gap-3 p-4 text-sm">
+      <Card className="h-full gap-0 flex flex-col justify-between p-4 text-sm">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-title font-semibold">加密备注保险箱</h2>
-          <div className="flex items-center gap-1.5 text-meta text-muted-foreground">
+          <h2 className="text-sm font-semibold flex items-center gap-1.5">
             {unlocked ? (
-              <LockOpenIcon className="size-3.5 text-success" />
+              <LockOpenIcon className="size-4 text-success" />
             ) : (
-              <LockIcon className="size-3.5 text-muted-foreground" />
+              <LockIcon className="size-4 text-muted-foreground" />
             )}
-            <span>
-              {!supported
-                ? "浏览器不支持加密"
-                : unlocked
-                  ? "已解锁"
-                  : "已锁定"}
-            </span>
-          </div>
+            加密备注保险箱
+          </h2>
+          <span className="text-meta text-muted-foreground">
+            {!supported
+              ? "浏览器不支持加密"
+              : unlocked
+                ? "已解锁"
+                : "已锁定"}
+          </span>
         </div>
         {supported && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             {unlocked ? (
               <Button
                 variant="outline"
@@ -82,7 +82,7 @@ function VaultPanel() {
             )}
           </div>
         )}
-      </Panel>
+      </Card>
 
       <Dialog open={ask} onOpenChange={setAsk}>
         <DialogContent className="sm:max-w-sm">
@@ -413,14 +413,17 @@ export function AccountSecurityPage() {
         <div id="two-factor" className="h-full space-y-2">
           <ErrorNote error={totpError} />
           {totp && (
-            <Panel className="h-full flex flex-col justify-between gap-3 p-4 text-sm">
+            <Card className="h-full gap-0 flex flex-col justify-between p-4 text-sm">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-title font-semibold">两步验证（TOTP）</h2>
+                <h2 className="text-sm font-semibold flex items-center gap-1.5">
+                  <SmartphoneIcon className="size-4 text-muted-foreground" />
+                  两步验证（TOTP）
+                </h2>
                 <span className="text-meta text-muted-foreground">
                   {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
                   {totp.enabled ? "更换认证器" : "开启两步验证"}
                 </Button>
@@ -435,7 +438,7 @@ export function AccountSecurityPage() {
                   </>
                 )}
               </div>
-            </Panel>
+            </Card>
           )}
         </div>
 

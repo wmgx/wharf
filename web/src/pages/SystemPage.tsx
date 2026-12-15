@@ -1048,6 +1048,8 @@ function IntegrationPanel() {
 
 export function SystemPage() {
   const [sp, setSp] = useSearchParams();
+  const { data: version } = usePoll<VersionView>("/api/version", 600000);
+  const updateCount = version?.newer ? 1 : 0;
   const raw = sp.get("tab") ?? "upgrade";
   const tab: "upgrade" | "config" | "integration" =
     raw === "config" ? "config" : raw === "integration" ? "integration" : "upgrade";
@@ -1064,7 +1066,14 @@ export function SystemPage() {
       <PageHeader title="系统设置">
         <Tabs value={tab} onValueChange={(v) => setTab(v as "upgrade" | "config" | "integration")}>
           <TabsList>
-            <TabsTrigger value="upgrade">控制面与升级</TabsTrigger>
+            <TabsTrigger value="upgrade">
+              控制面与升级
+              {updateCount > 0 && (
+                <Badge variant="secondary" className="ml-1.5 text-[10px] px-1.5 py-0 h-4">
+                  {updateCount}
+                </Badge>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="config">系统设置</TabsTrigger>
             <TabsTrigger value="integration">同步与应急</TabsTrigger>
           </TabsList>

@@ -182,7 +182,7 @@ export function Servers() {
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1 w-full pb-5 xl:pt-5">
+      <div className="min-w-0 flex-1 w-full pb-5">
         {top ? (
           <ResourceTop servers={servers} />
         ) : name ? (

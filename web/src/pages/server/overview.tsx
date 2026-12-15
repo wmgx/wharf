@@ -171,7 +171,7 @@ export function Overview({
                 )}
               </div>
             </div>
-            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-4 px-5 pb-5">
+            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-5 pb-5">
               <Stat
                 label="CPU"
                 value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
@@ -382,22 +382,24 @@ function Stat({
   loading?: boolean;
 }) {
   return (
-    <div className="min-w-0">
-      <div className="text-xs text-muted-foreground">{label}</div>
-      {loading ? (
-        <Skeleton className="mt-2 h-5 w-24" />
-      ) : (
-        <div className="mt-1 truncate font-medium tabular-nums">{value ?? "-"}</div>
-      )}
-      {sub && (
-        <div className="mt-0.5 truncate text-xs text-muted-foreground">
-          {sub}
-        </div>
-      )}
+    <div className="min-w-0 rounded-lg border bg-background/40 p-3 flex flex-col justify-between">
+      <div>
+        <div className="text-meta text-muted-foreground">{label}</div>
+        {loading ? (
+          <Skeleton className="mt-1.5 h-6 w-20" />
+        ) : (
+          <div className="mt-0.5 truncate text-[1.125rem] font-semibold tabular-nums">{value ?? "—"}</div>
+        )}
+        {sub && (
+          <div className="mt-0.5 truncate text-meta text-muted-foreground">
+            {sub}
+          </div>
+        )}
+      </div>
       {used != null && (
-        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-secondary">
           <div
-            className={`h-full rounded-full ${used > 0.9 ? "bg-destructive" : used > 0.75 ? "bg-warning" : "bg-primary/60"}`}
+            className={`h-full rounded-full ${used > 0.9 ? "bg-destructive" : used > 0.75 ? "bg-warning" : "bg-primary"}`}
             style={{ width: `${Math.min(100, used * 100)}%` }}
           />
         </div>

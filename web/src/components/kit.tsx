@@ -8,7 +8,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 
 export function Panel({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn("overflow-hidden rounded-xl border bg-card shadow-2xs", className)}>{children}</div>;
+  return <div className={cn("overflow-hidden rounded-xl border bg-card", className)}>{children}</div>;
 }
 
 export function Rows({ children, limit }: { children: ReactNode; limit?: number }) {
