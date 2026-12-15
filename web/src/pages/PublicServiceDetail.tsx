@@ -8,7 +8,7 @@ import { AppSelect } from "@/components/AppSelect";
 import { DataTable } from "@/components/DataTable";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field } from "@/components/fields";
-import { Panel, Row, Rows } from "@/components/kit";
+import { Row, Rows } from "@/components/kit";
 import { bytes } from "@/components/metrics";
 import { StatusBadge, Tag } from "@/components/StatusBits";
 import { StickyHead } from "@/components/StickyHead";
@@ -211,8 +211,9 @@ function PublicServiceDetailBody({
                   {pub.name}
                 </h1>
                 <Tag>{pub.kind}</Tag>
+                <StatusBadge tone="ok" text="可用" />
               </div>
-              <p className="mt-1 text-meta text-muted-foreground">
+              <p className="mt-1 text-body text-muted-foreground">
                 已绑定 {pub.bindings.length} 个消费服务
                 {pub.note ? ` · ${pub.note}` : ""}
               </p>
@@ -258,65 +259,63 @@ function PublicServiceDetailBody({
             }
           />
         ) : (
-          <Panel>
-            <DataTable
-              rows={pub.bindings}
-              rowKey={(b) => b.id}
-              cols={[
-                {
-                  key: "service",
-                  header: "消费服务",
-                  cell: (b) => (
-                    <Link
-                      to={`/services/${encodeURIComponent(b.service)}`}
-                      className="font-mono font-medium text-primary hover:underline"
-                    >
-                      {b.service}
-                    </Link>
-                  ),
-                },
-                {
-                  key: "resource",
-                  header: "分配资源",
-                  cell: (b) => (
-                    <span className="font-mono text-meta">
-                      {b.resource || "—"}
-                    </span>
-                  ),
-                },
-                {
-                  key: "mode",
-                  header: "凭据模式",
-                  cell: (b) => <Tag>{b.credential_mode}</Tag>,
-                },
-                {
-                  key: "envs",
-                  header: "注入环境变量",
-                  cell: (b) => (
-                    <span className="font-mono text-meta text-muted-foreground">
-                      {(b.env_keys ?? []).join(", ") || "—"}
-                    </span>
-                  ),
-                },
-                {
-                  key: "op",
-                  header: "",
-                  right: true,
-                  cell: (b) => (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      disabled={busy}
-                      onClick={() => void unbindService(b.service)}
-                    >
-                      解绑
-                    </Button>
-                  ),
-                },
-              ]}
-            />
-          </Panel>
+          <DataTable
+            rows={pub.bindings}
+            rowKey={(b) => b.id}
+            cols={[
+              {
+                key: "service",
+                header: "消费服务",
+                cell: (b) => (
+                  <Link
+                    to={`/services/${encodeURIComponent(b.service)}`}
+                    className="font-mono font-medium text-primary hover:underline"
+                  >
+                    {b.service}
+                  </Link>
+                ),
+              },
+              {
+                key: "resource",
+                header: "分配资源",
+                cell: (b) => (
+                  <span className="font-mono text-meta">
+                    {b.resource || "—"}
+                  </span>
+                ),
+              },
+              {
+                key: "mode",
+                header: "凭据模式",
+                cell: (b) => <Tag>{b.credential_mode}</Tag>,
+              },
+              {
+                key: "envs",
+                header: "注入环境变量",
+                cell: (b) => (
+                  <span className="font-mono text-meta text-muted-foreground">
+                    {(b.env_keys ?? []).join(", ") || "—"}
+                  </span>
+                ),
+              },
+              {
+                key: "op",
+                header: "",
+                right: true,
+                cell: (b) => (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={busy}
+                    onClick={() => void unbindService(b.service)}
+                  >
+                    解绑
+                  </Button>
+                ),
+              },
+            ]}
+          />
         )}
       </TabsContent>
 
@@ -339,59 +338,57 @@ function PublicServiceDetailBody({
         ) : usage.items.length === 0 ? (
           <EmptyState title="暂无用量采集数据" />
         ) : (
-          <Panel>
-            <DataTable
-              rows={usage.items}
-              rowKey={(item) => `${item.provider}:${item.service}`}
-              cols={[
-                {
-                  key: "service",
-                  header: "消费服务",
-                  cell: (item) => (
-                    <span className="font-mono font-medium">{item.service}</span>
+          <DataTable
+            rows={usage.items}
+            rowKey={(item) => `${item.provider}:${item.service}`}
+            cols={[
+              {
+                key: "service",
+                header: "消费服务",
+                cell: (item) => (
+                  <span className="font-mono font-medium">{item.service}</span>
+                ),
+              },
+              {
+                key: "resource",
+                header: "资源标识",
+                cell: (item) => (
+                  <span className="font-mono text-meta">
+                    {item.resource || "—"}
+                  </span>
+                ),
+              },
+              {
+                key: "metrics",
+                header: "统计数据",
+                cell: (item) =>
+                  item.error ? (
+                    <StatusBadge tone="bad" text={item.error} />
+                  ) : (
+                    <div className="flex flex-wrap gap-3 font-mono text-meta">
+                      {item.bytes != null && <span>{bytes(item.bytes)}</span>}
+                      {item.objects != null && (
+                        <span>{item.objects} 对象/键</span>
+                      )}
+                      {item.connections != null && (
+                        <span>{item.connections} 连接</span>
+                      )}
+                      {item.requests != null && (
+                        <span>{item.requests} 请求</span>
+                      )}
+                      {item.spend_usd != null && (
+                        <span>${item.spend_usd.toFixed(4)}</span>
+                      )}
+                      {item.note && (
+                        <span className="text-muted-foreground">
+                          {item.note}
+                        </span>
+                      )}
+                    </div>
                   ),
-                },
-                {
-                  key: "resource",
-                  header: "资源标识",
-                  cell: (item) => (
-                    <span className="font-mono text-meta">
-                      {item.resource || "—"}
-                    </span>
-                  ),
-                },
-                {
-                  key: "metrics",
-                  header: "统计数据",
-                  cell: (item) =>
-                    item.error ? (
-                      <StatusBadge tone="bad" text={item.error} />
-                    ) : (
-                      <div className="flex flex-wrap gap-3 font-mono text-meta">
-                        {item.bytes != null && <span>{bytes(item.bytes)}</span>}
-                        {item.objects != null && (
-                          <span>{item.objects} 对象/键</span>
-                        )}
-                        {item.connections != null && (
-                          <span>{item.connections} 连接</span>
-                        )}
-                        {item.requests != null && (
-                          <span>{item.requests} 请求</span>
-                        )}
-                        {item.spend_usd != null && (
-                          <span>${item.spend_usd.toFixed(4)}</span>
-                        )}
-                        {item.note && (
-                          <span className="text-muted-foreground">
-                            {item.note}
-                          </span>
-                        )}
-                      </div>
-                    ),
-                },
-              ]}
-            />
-          </Panel>
+              },
+            ]}
+          />
         )}
       </TabsContent>
 

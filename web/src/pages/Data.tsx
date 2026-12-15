@@ -122,7 +122,7 @@ export function Data() {
           {!rows.length ? (
             <Empty>{services.length ? "没有符合条件的服务" : "还没有服务"}</Empty>
           ) : (
-            <Table className="max-md:table-fixed" containerClassName="table-scroll rounded-xl border bg-card shadow-xs">
+            <Table className="max-md:table-fixed" containerClassName="table-scroll rounded-xl border bg-card">
               <TableHeader>
                 <TableRow>
                   <TableHead>服务</TableHead>
@@ -438,6 +438,8 @@ function DataCleanupPanel() {
 export function DataPage() {
   const [params, setParams] = useSearchParams();
   const tab = params.get("tab") === "cleanup" ? "cleanup" : "backups";
+  const { data: cleanup } = usePoll<DataCleanupView>("/api/data/cleanup", 60000);
+  const totalBytes = cleanup?.total_bytes ?? 0;
 
   return (
     <div className="space-y-4">
@@ -450,7 +452,14 @@ export function DataPage() {
         >
           <TabsList>
             <TabsTrigger value="backups">备份</TabsTrigger>
-            <TabsTrigger value="cleanup">留底与清理</TabsTrigger>
+            <TabsTrigger value="cleanup">
+              留底与清理
+              {totalBytes > 0 && (
+                <span className="ml-1.5 text-meta text-muted-foreground tabular-nums">
+                  {fmtBytes(totalBytes)}
+                </span>
+              )}
+            </TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>

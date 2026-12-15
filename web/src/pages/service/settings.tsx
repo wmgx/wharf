@@ -347,7 +347,7 @@ function SettingsFields({
       )}
 
       <section id="svc-sec-basic" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">基础信息</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">基础信息</h2>
         <Panel className="grid gap-3 p-4 sm:grid-cols-2">
           <Field label="展示名称" htmlFor="svc-display-name">
             <Input
@@ -378,7 +378,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-source" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">部署来源</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">部署来源</h2>
         <Panel className="grid gap-3 p-4">
           {isImage ? (
             <Field label="镜像" htmlFor="service-image">
@@ -545,7 +545,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-net" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">端口与网络</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">端口与网络</h2>
         <Panel className="grid gap-3 p-4">
           {!isCompose && (
             <Field label="局域网绑定" htmlFor="service-lan">
@@ -587,7 +587,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-env" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">环境变量</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">环境变量</h2>
         <Panel className="grid gap-3 p-4">
           {isCompose && composeInfo.services.length > 1 && (
             <Field label="作用的容器" htmlFor="service-container">
@@ -639,7 +639,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-files" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">配置文件</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">配置文件</h2>
         <Panel className="p-4 space-y-2">
           <ConfigFiles
             files={files}
@@ -657,7 +657,7 @@ function SettingsFields({
 
       <section id="svc-sec-limits" className={FORM_SECTION}>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-title font-semibold">资源上限与启动行为</h2>
+          <h2 className="text-body font-medium text-muted-foreground">资源上限与启动行为</h2>
           {((isCompose && usage?.memory_peak) || peakMemBytes > 0) && (
             <Button
               type="button"
@@ -790,7 +790,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-auto" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">自动更新与定时重启</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">自动更新与定时重启</h2>
         <Panel className="grid gap-3 p-4">
           {canAutoUpdate && (
             <>
@@ -892,7 +892,7 @@ function SettingsFields({
 
       <section id="svc-sec-render" className={FORM_SECTION}>
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-title font-semibold">渲染预览与导出</h2>
+          <h2 className="text-body font-medium text-muted-foreground">渲染预览与导出</h2>
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
@@ -930,7 +930,7 @@ function SettingsFields({
       </section>
 
       <section id="svc-sec-danger" className={FORM_SECTION}>
-        <h2 className="text-title font-semibold mb-2">危险操作</h2>
+        <h2 className="text-body font-medium text-muted-foreground mb-2.5">危险操作</h2>
         <Panel className="border-destructive/30">
           <Rows>
             <Row>

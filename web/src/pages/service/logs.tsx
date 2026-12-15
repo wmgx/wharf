@@ -38,15 +38,15 @@ export function ServiceLogsTab({ svc }: { svc: ServiceView }) {
               ]}
             />
           )}
-          <span className="text-meta text-muted-foreground">
-            {svc.spec.extra_logs?.length
-              ? `已附加额外日志文件 ${svc.spec.extra_logs.length} 项`
-              : "实时容器输出流"}
-          </span>
+          {Boolean(svc.spec.extra_logs?.length) && (
+            <span className="text-meta text-muted-foreground">
+              额外日志 {svc.spec.extra_logs!.length} 项
+            </span>
+          )}
         </div>
-        <Button asChild type="button" variant="outline" size="sm">
+        <Button asChild type="button" variant="outline" size="xs">
           <Link to={`/observe?tab=logs&services=${encodeURIComponent(svc.name)}`}>
-            多服务日志对比 →
+            多服务日志对比
           </Link>
         </Button>
       </div>

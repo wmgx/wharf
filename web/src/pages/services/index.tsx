@@ -107,7 +107,7 @@ export function ServicesPage() {
     : pubBindings?.filter((b) => providers.has(b.provider));
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="服务" actions={headerActions}>
         <Tabs value={view} onValueChange={switchView}>
           <TabsList>
@@ -189,7 +189,7 @@ export function ServicesPage() {
           {visibleBindings && visibleBindings.length > 0 && (
             <div className="rounded-xl border bg-card overflow-hidden">
               <div className="px-4 py-3 border-b font-semibold">已接入的服务绑定明细</div>
-              <div className="table-scroll table-compact">
+              <div className="table-scroll">
                 <table className="w-full min-w-[600px] text-body text-left">
                   <thead className="border-b text-muted-foreground">
                     <tr>

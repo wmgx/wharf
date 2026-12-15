@@ -221,7 +221,7 @@ function EdgeDetailBody({
       className="gap-4"
     >
       <StickyHead>
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="sm:hidden">
             <BackLink
               label="服务"
@@ -252,9 +252,16 @@ function EdgeDetailBody({
                   }
                 />
               </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 text-meta text-muted-foreground font-mono">
-                <span>账号 {app.spec.account}</span>
-                {live?.deployed_at && <span>最近发布 {ago(live.deployed_at)}</span>}
+              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+                <span>
+                  账号 <span className="font-mono text-meta">{app.spec.account}</span>
+                </span>
+                {live?.deployed_at && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span>最近发布 {ago(live.deployed_at)}</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -271,11 +278,12 @@ function EdgeDetailBody({
               {openUrl && (
                 <Button
                   type="button"
+                  variant="outline"
                   size="sm"
                   onClick={() => openExternal(openUrl)}
                 >
                   <ExternalLinkIcon className="size-3.5" />
-                  打开访问
+                  打开
                 </Button>
               )}
               <DropdownMenu modal={false}>
