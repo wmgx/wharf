@@ -284,20 +284,13 @@ export function CodeEditor({
       </div>
       {secrets && lang === "env" && <EnvTools secrets={all ?? []} onAdd={(k, ref) => onChange(setVar(value, k, ref))} refresh={refresh} />}
       {dup.length > 0 && <div className="text-xs text-amber-700 dark:text-amber-400">{dup.join("、")} 写了不止一次，以最后一行为准</div>}
-      {secrets && (
-        <div className="text-xs text-muted-foreground">
-          {missing.length ? (
-            <span className="text-destructive">还没有密钥 {missing.join("、")}，部署会失败。先到{" "}
-              <Link to="/settings?tab=secrets" target="_blank" className="underline underline-offset-2">
-                设置 → 密钥
-              </Link>{" "}
-              里添加。
-            </span>
-          ) : (
-            <>
-              输入 <code className="rounded bg-muted px-1">[[</code> 引用密钥，部署时替换成真实值，页面和历史里只留名字
-            </>
-          )}
+      {secrets && missing.length > 0 && (
+        <div className="text-xs text-destructive">
+          还没有密钥 {missing.join("、")}，部署会失败。先到{" "}
+          <Link to="/security" target="_blank" className="underline underline-offset-2">
+            凭据与密钥
+          </Link>{" "}
+          里添加。
         </div>
       )}
     </div>
@@ -407,7 +400,6 @@ function EnvTools({ secrets, onAdd, refresh }: { secrets: SecretView[]; onAdd: (
           </form>
         </PopoverContent>
       </Popover>
-      <span className="text-xs text-muted-foreground">也可以直接粘贴 .env 内容</span>
     </div>
   );
 }
