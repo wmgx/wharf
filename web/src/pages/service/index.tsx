@@ -394,9 +394,11 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                         ? "代码构建"
                         : "单镜像"}
                   </Tag>
-                  <span className="font-mono text-meta truncate max-w-80" title={sourceLabel}>
-                    {sourceLabel}
-                  </span>
+                  {!("compose" in svc.spec.source) && (
+                    <span className="font-mono text-meta truncate max-w-80" title={sourceLabel}>
+                      {sourceLabel}
+                    </span>
+                  )}
                   <span aria-hidden>·</span>
                   <span>在</span>
                   <ServerTag
@@ -646,7 +648,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         </TabsContent>
 
         <TabsContent value="metrics">
-          <ServiceMetricsTab svc={svc} />
+          <ServiceMetricsTab svc={svc} onJumpSettings={(secId) => setTab("settings", secId)} />
         </TabsContent>
 
         <TabsContent value="history">

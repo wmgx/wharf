@@ -22,11 +22,13 @@ import { MetricsPanel } from "@/components/metrics";
 import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
 import { statusLayers } from "./status-text";
+import { LimitsSuggestDialog } from "./limits-suggest";
 import { useStatus } from "@/status";
 import type {
   PublicServiceBindingView,
   RouteView,
   ServiceView,
+  UptimeView,
 } from "@/types";
 
 export function ServiceOverviewTab({
@@ -42,13 +44,21 @@ export function ServiceOverviewTab({
   onTab: (tab: string) => void;
   onJumpSettings: (secId: string) => void;
 }) {
-  const { status } = useStatus();
+  const { status, refresh } = useStatus();
   const actions = useActions();
   const [probing, setProbing] = useState(false);
   const [container, setContainer] = useState("");
   const [bindPubOpen, setBindPubOpen] = useState(false);
   const [bindProvider, setBindProvider] = useState("");
+  const [limitsOpen, setLimitsOpen] = useState(false);
   void shares;
+
+  const { data: uptime } = usePoll<UptimeView>(
+    `/api/uptime?kind=service&target=${encodeURIComponent(svc.name)}&range=7d`,
+    60000,
+  );
+  const uptimeRow = uptime?.rows?.[0];
+  const serverObj = status?.servers?.find((s) => s.name === svc.spec.server);
 
   const { data: pubBindings, refresh: refreshPub } = usePoll<
     PublicServiceBindingView[]
@@ -75,8 +85,12 @@ export function ServiceOverviewTab({
   const runProbe = async () => {
     setProbing(true);
     try {
-      await api.post(`/api/services/${encodeURIComponent(svc.name)}/probe`, {});
-      toast.success("探测请求已触发");
+      const report = await api.get<{ summary?: string; checks?: { status: string }[] }>(
+        `/api/doctor?service=${encodeURIComponent(svc.name)}`,
+      );
+      refresh();
+      const bad = (report.checks ?? []).filter((c) => c.status === "bad").length;
+      toast.success(bad > 0 ? `探测完成：发现 ${bad} 项异常` : "链路探测完成");
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -136,7 +150,7 @@ export function ServiceOverviewTab({
               重新检查
             </Button>
           </div>
-          {!!diagnosis?.checks.length && (
+          {diagnosis?.checks.length ? (
             <ol className="grid grid-cols-1 gap-x-2 gap-y-2.5 px-5 pt-4 sm:grid-cols-5">
               {diagnosis.checks.map((check, i) => (
                 <li key={check.layer + i} className="min-w-0">
@@ -157,6 +171,29 @@ export function ServiceOverviewTab({
                 </li>
               ))}
             </ol>
+          ) : (
+            <ol className="grid grid-cols-1 gap-x-2 gap-y-2.5 px-5 pt-4 sm:grid-cols-5">
+              {[
+                { layer: "域名解析", tone: "idle" as const, text: primaryRoute ? "待检查" : "未绑定域名" },
+                { layer: "HTTPS", tone: "idle" as const, text: "—" },
+                { layer: "入口", tone: (primaryRoute?.gateway ? "ok" : "idle") as "ok" | "idle", text: primaryRoute?.gateway || "—" },
+                {
+                  layer: "入口到服务",
+                  tone: (primaryRoute?.probe ? (primaryRoute.probe.ok ? "ok" : "bad") : "idle") as "ok" | "bad" | "idle",
+                  text: primaryRoute?.probe ? (primaryRoute.probe.ok ? `${primaryRoute.probe.ms} ms` : primaryRoute.probe.detail || "失败") : "—",
+                },
+                { layer: "容器", tone: runtime.tone, text: runtime.text },
+              ].map((step, i, arr) => (
+                <li key={step.layer} className="flex items-center gap-2.5 sm:block min-w-0">
+                  <div className="flex items-center gap-2 shrink-0 sm:mb-2">
+                    <StatusDot tone={step.tone} className="size-2.5" />
+                    {i < arr.length - 1 && <span className="hidden sm:block h-px flex-1 bg-border" />}
+                  </div>
+                  <div className="text-body">{step.layer}</div>
+                  <div className="ml-auto sm:ml-0 truncate text-meta text-muted-foreground">{step.text}</div>
+                </li>
+              ))}
+            </ol>
           )}
           <div className="mt-4 border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
             {primaryRoute && (
@@ -169,6 +206,7 @@ export function ServiceOverviewTab({
                   : ""}
               </span>
             )}
+            {uptimeRow && <span>7 天可用率 {uptimeRow.uptime_pct.toFixed(2)}%</span>}
             {st && <span>{statusLayers(st).slice(0, 2).join(" · ")}</span>}
           </div>
         </Card>
@@ -179,7 +217,7 @@ export function ServiceOverviewTab({
               <h2 className="text-title font-semibold">资源</h2>
               <p className="text-body text-muted-foreground mt-0.5">最近 24 小时</p>
             </div>
-            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground -mr-2" onClick={() => onJumpSettings("svc-sec-limits")}>
+            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground -mr-2" onClick={() => setLimitsOpen(true)}>
               按峰值调整上限
             </Button>
           </div>
@@ -325,6 +363,26 @@ export function ServiceOverviewTab({
               </div>
             )}
             <div>
+              <dt>端口</dt>
+              <dd className="tabular-nums font-mono text-meta">
+                {(svc.spec.ports ?? []).map((p) => `${p.host ?? p.container ?? p.name}${p.udp ? "/udp" : ""}`).join("、") || "无"}
+              </dd>
+            </div>
+            <div>
+              <dt>自动更新</dt>
+              <dd>{svc.spec.auto_update ? "开" : "关"}</dd>
+            </div>
+            <div>
+              <dt>出网</dt>
+              <dd>
+                {svc.spec.use_egress
+                  ? serverObj?.settings?.via
+                    ? `经 ${serverObj.settings.via}`
+                    : "经服务器出口"
+                  : "直连"}
+              </dd>
+            </div>
+            <div>
               <dt>备份</dt>
               <dd>
                 <Link className={svc.spec.backup?.to ? "hover:underline" : "text-warning hover:underline"} to="?tab=data&sub=backup">
@@ -367,8 +425,16 @@ export function ServiceOverviewTab({
                     <span className="font-medium">{b.provider}</span>
                     <Tag>{b.kind}</Tag>
                   </div>
-                  {b.resource && (
-                    <div className="text-meta font-mono text-muted-foreground truncate">{b.resource}</div>
+                  {(b.resource || Boolean(b.env_keys?.length)) && (
+                    <div className="text-meta text-muted-foreground truncate">
+                      {b.resource && <span className="font-mono">{b.resource}</span>}
+                      {b.resource && b.env_keys?.length ? " · " : ""}
+                      {b.env_keys?.length ? (
+                        <>
+                          注入 <span className="font-mono">{b.env_keys.slice(0, 3).join("、")}</span>
+                        </>
+                      ) : null}
+                    </div>
                   )}
                 </Link>
               ))
@@ -476,6 +542,12 @@ export function ServiceOverviewTab({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <LimitsSuggestDialog
+        svc={svc}
+        open={limitsOpen}
+        onClose={() => setLimitsOpen(false)}
+        onJumpSettings={onJumpSettings}
+      />
     </div>
   );
 }

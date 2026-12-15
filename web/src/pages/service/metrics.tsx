@@ -1,18 +1,29 @@
+import { useState } from "react";
 import { PlusIcon } from "lucide-react";
 import { usePoll } from "@/api";
-import { SectionTitle } from "@/components/common";
+import { SectionTitle, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Panel, Row, Rows } from "@/components/kit";
 import { MetricsPanel } from "@/components/metrics";
 import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useShell } from "@/store/shell-store";
 import type { HeartbeatReportView, ServiceView, TaskView } from "@/types";
 import { ServiceChecks } from "./checks";
+import { LimitsSuggestDialog } from "./limits-suggest";
 
-export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
+export function ServiceMetricsTab({
+  svc,
+  onJumpSettings,
+}: {
+  svc: ServiceView;
+  onJumpSettings?: (secId: string) => void;
+}) {
   const { guardedNavigate } = useShell();
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
   const hb = svc.spec.heartbeat;
   const { data: reports } = usePoll<HeartbeatReportView[]>(
     hb ? `/api/services/${encodeURIComponent(svc.name)}/heartbeat/reports?limit=15` : null,
@@ -25,15 +36,62 @@ export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
   const logAlerts = svc.spec.log_alerts ?? [];
   const portChecks = Object.entries(svc.spec.port_checks ?? {});
 
+  const monitor = svc.spec.monitor;
+  const monState = svc.monitor;
+
   return (
     <div className="space-y-6">
-      <MetricsPanel subject={svc.name} kind="svc" title="资源 · 最近 24 小时" />
+      <div>
+        <SectionTitle
+          action={
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => setLimitsOpen(true)}
+            >
+              按峰值调整上限
+            </Button>
+          }
+        >
+          资源 · 最近 24 小时
+        </SectionTitle>
+        <MetricsPanel subject={svc.name} kind="svc" />
+      </div>
 
       <div>
-        <SectionTitle>健康检查</SectionTitle>
+        <SectionTitle
+          action={
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => setMonitorOpen(true)}
+            >
+              修改
+            </Button>
+          }
+        >
+          健康检查
+        </SectionTitle>
         <Rows>
-          <Row className="block py-3">
-            <ServiceChecks svc={svc} kind="monitor" />
+          <Row>
+            <StatusDot tone={monitor ? (monState?.ok === false ? "bad" : monState?.ok ? "ok" : "idle") : "idle"} />
+            <span className="flex-1 min-w-0 truncate">
+              {!monitor
+                ? "未开启 HTTP 检查"
+                : monState
+                  ? `${monState.ok ? "正常" : "异常"} · ${monState.detail}${monState.at ? `（${ago(new Date(monState.at).toISOString())}）` : ""}`
+                  : "等待检查"}
+            </span>
+            {monitor && (
+              <span className="font-mono text-meta text-muted-foreground truncate max-w-80">
+                {monitor.port ? `${monitor.port}:` : ""}
+                {monitor.path}
+              </span>
+            )}
           </Row>
           <Row>
             <span className="w-20 shrink-0 text-muted-foreground">日志关键字</span>
@@ -195,6 +253,21 @@ export function ServiceMetricsTab({ svc }: { svc: ServiceView }) {
           )}
         </div>
       )}
+      <Dialog open={monitorOpen} onOpenChange={setMonitorOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>修改健康检查</DialogTitle>
+          </DialogHeader>
+          <ServiceChecks svc={svc} kind="monitor" />
+        </DialogContent>
+      </Dialog>
+
+      <LimitsSuggestDialog
+        svc={svc}
+        open={limitsOpen}
+        onClose={() => setLimitsOpen(false)}
+        onJumpSettings={onJumpSettings}
+      />
     </div>
   );
 }

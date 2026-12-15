@@ -51,6 +51,7 @@ export default function Terminal({
   onBack,
   session,
   onConnected,
+  headerExtra,
 }: {
   name: string;
   service?: string;
@@ -62,6 +63,7 @@ export default function Terminal({
   session?: string;
   /** 连上之后调用一次，例如刷新会话列表。 */
   onConnected?: () => void;
+  headerExtra?: React.ReactNode;
 }) {
   const [fullScreen, setFullScreen] = useState(startFull);
   const root = useRef<HTMLDivElement>(null);
@@ -255,7 +257,7 @@ export default function Terminal({
   return (
     <div
       ref={root}
-      className={cn("overflow-hidden bg-card", fullScreen ? "fixed z-50 flex flex-col" : "rounded-xl border shadow-xs")}
+      className={cn("overflow-hidden bg-card", fullScreen ? "fixed z-50 flex flex-col" : "rounded-xl border")}
     >
       <div className="flex min-h-10 flex-wrap items-center gap-2 border-b px-2 py-1.5 text-xs text-muted-foreground">
         {onBack && (
@@ -267,6 +269,7 @@ export default function Terminal({
         {title && <span className="font-medium text-foreground">{title}</span>}
         <Dot tone={state === "open" ? "ok" : state === "connecting" ? "warn" : "idle"} />
         {state === "open" ? "已连接" : state === "connecting" ? "连接中" : "已断开"}
+        {headerExtra}
         <div className="ml-auto flex items-center gap-1">
           <Button aria-label="减小字号" size="xs" variant="ghost" disabled={fontSize <= 10} onClick={() => changeFont(fontSize - 1)}>
             A−

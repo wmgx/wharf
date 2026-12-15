@@ -1,6 +1,7 @@
 import {
   ArchiveRestoreIcon,
   DatabaseBackupIcon,
+  GitCompareArrowsIcon,
   LockIcon,
   MoreHorizontalIcon,
   UnlockIcon,
@@ -45,7 +46,7 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useStatus } from "@/status";
-import type { BackupsView, ServiceView, Snapshot } from "@/types";
+import type { BackupDiffView, BackupsView, ServiceView, Snapshot } from "@/types";
 
 interface SnapshotFileEntry {
   path: string;
@@ -84,6 +85,30 @@ export function Backups({ svc }: { svc: ServiceView }) {
   const [moveOpen, setMoveOpen] = useState(false);
   const [moveTo, setMoveTo] = useState("");
   const [busy, setBusy] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffBase, setDiffBase] = useState("__live__");
+  const [diffTarget, setDiffTarget] = useState("");
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [diffRes, setDiffRes] = useState<BackupDiffView | null>(null);
+
+  const runDiff = async () => {
+    if (!diffTarget) return;
+    setDiffBusy(true);
+    setDiffRes(null);
+    try {
+      const q = `snapshot=${encodeURIComponent(diffTarget)}${
+        diffBase && diffBase !== "__live__"
+          ? `&base=${encodeURIComponent(diffBase)}`
+          : ""
+      }&limit=200`;
+      const res = await api.get<BackupDiffView>(backupsEndpoint(name, "diff", q));
+      setDiffRes(res);
+    } catch (e) {
+      toast.error("快照对比失败", { description: (e as Error).message });
+    } finally {
+      setDiffBusy(false);
+    }
+  };
 
   const target = svc.spec.backup?.to;
   const hasData =
@@ -248,6 +273,23 @@ export function Backups({ svc }: { svc: ServiceView }) {
         <CardHeader className="flex flex-row items-center justify-between gap-3 pb-2">
           <CardTitle className="text-body font-semibold">自动备份概况</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
+            {(data?.snapshots?.length ?? 0) > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const list = data?.snapshots ?? [];
+                  setDiffTarget(list[0]?.id ?? "");
+                  setDiffBase(list[1]?.id ?? "__live__");
+                  setDiffRes(null);
+                  setDiffOpen(true);
+                }}
+              >
+                <GitCompareArrowsIcon className="size-3.5" />
+                快照对比
+              </Button>
+            )}
             {target && (
               <Button
                 type="button"
@@ -536,6 +578,85 @@ export function Backups({ svc }: { svc: ServiceView }) {
         {restoring && new Date(restoring.time).toLocaleString("zh-CN")}{" "}
         的快照覆盖 /srv/{name}/，原数据目录将先移至 /srv/.wharf-restore/。
       </ConfirmDialog>
+
+      <Dialog open={diffOpen} onOpenChange={setDiffOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>备份快照对比</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <AppSelect
+                ariaLabel="基准版本"
+                className="w-48"
+                value={diffBase}
+                onValueChange={setDiffBase}
+                options={[
+                  { value: "__live__", label: "当前在线数据目录" },
+                  ...(data?.snapshots ?? []).map((s) => ({
+                    value: s.id,
+                    label: `${s.short_id} (${ago(s.time)})`,
+                  })),
+                ]}
+              />
+              <span className="text-meta text-muted-foreground">→</span>
+              <AppSelect
+                ariaLabel="目标快照"
+                className="w-48"
+                value={diffTarget}
+                onValueChange={setDiffTarget}
+                options={(data?.snapshots ?? []).map((s) => ({
+                  value: s.id,
+                  label: `${s.short_id} (${ago(s.time)})`,
+                }))}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={diffBusy || !diffTarget || diffBase === diffTarget}
+                onClick={() => void runDiff()}
+              >
+                {diffBusy ? "对比中…" : "开始对比"}
+              </Button>
+            </div>
+            {diffRes && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 text-meta tabular-nums">
+                  <Badge variant="secondary">新增 {diffRes.summary.added} (+{bytes(diffRes.summary.added_bytes)})</Badge>
+                  <Badge variant="secondary">修改 {diffRes.summary.modified}</Badge>
+                  <Badge variant="secondary">删除 {diffRes.summary.removed} (-{bytes(diffRes.summary.removed_bytes)})</Badge>
+                  <span className="text-muted-foreground">未变 {diffRes.summary.unchanged}</span>
+                  {diffRes.truncated && <span className="text-warning">列表已截断</span>}
+                </div>
+                {diffRes.entries.length === 0 ? (
+                  <EmptyState title="没有文件差异" />
+                ) : (
+                  <div className="max-h-72 overflow-y-auto divide-y rounded-lg border text-xs font-mono">
+                    {diffRes.entries.map((entry) => (
+                      <div key={`${entry.status}-${entry.path}`} className="flex items-center justify-between gap-3 px-3 py-1.5">
+                        <span className="truncate">
+                          <span className={entry.status === "added" ? "text-success mr-1.5" : entry.status === "removed" ? "text-destructive mr-1.5" : "text-warning mr-1.5"}>
+                            {entry.status === "added" ? "+" : entry.status === "removed" ? "-" : "~"}
+                          </span>
+                          {entry.path}
+                        </span>
+                        <span className="text-muted-foreground shrink-0 tabular-nums">
+                          {entry.before_size != null ? bytes(entry.before_size) : "—"} → {entry.after_size != null ? bytes(entry.after_size) : "—"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setDiffOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-md">

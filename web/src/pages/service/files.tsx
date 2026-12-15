@@ -3,7 +3,9 @@ import {
   FolderIcon,
   FolderPlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   UploadIcon,
+  XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -22,7 +24,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { FileEntry, FilesListView, FileTailResult } from "@/types";
+import type { FileEntry, FileGrepResult, FilesListView, FileTailResult } from "@/types";
 
 const MAX_UPLOAD = 100 << 20;
 
@@ -58,7 +60,57 @@ export function Files({ name }: { name: string }) {
     null,
   );
   const [delPath, setDelPath] = useState<string | null>(null);
+  const [grepInput, setGrepInput] = useState("");
+  const [grepRes, setGrepRes] = useState<FileGrepResult | null>(null);
+  const [grepBusy, setGrepBusy] = useState(false);
   const uploadInput = useRef<HTMLInputElement>(null);
+
+  const runGrep = async () => {
+    const q = grepInput.trim();
+    if (!q) {
+      setGrepRes(null);
+      return;
+    }
+    setGrepBusy(true);
+    try {
+      const res = await api.get<FileGrepResult>(
+        filesEndpoint(
+          name,
+          "grep",
+          `pattern=${encodeURIComponent(q)}&path=${encodeURIComponent(dir)}&limit=100`,
+        ),
+      );
+      setGrepRes(res);
+    } catch (e) {
+      toast.error("内容搜索失败", { description: (e as Error).message });
+    } finally {
+      setGrepBusy(false);
+    }
+  };
+
+  const openGrepPath = async (filePath: string, triggerEl: HTMLElement) => {
+    const clean = filePath.replace(/^\/+/, "");
+    const seg = clean.split("/").pop() || clean;
+    triggerRef.current = triggerEl;
+    const baseFile: PreviewFile = {
+      path: clean,
+      name: seg,
+      kind: isTextLike(seg) ? "text" : "binary",
+      sizeLabel: "",
+    };
+    setPreview(baseFile);
+    setPreviewErr("");
+    if (baseFile.kind !== "text") return;
+    setPreviewLoading(true);
+    try {
+      const content = await loadFullText(clean);
+      setPreview({ ...baseFile, content });
+    } catch (e) {
+      setPreviewErr((e as Error).message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -277,6 +329,41 @@ export function Files({ name }: { name: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <form
+            className="flex items-center gap-1"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runGrep();
+            }}
+          >
+            <div className="relative">
+              <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                aria-label="搜索文件内容"
+                placeholder="搜索文件内容"
+                className="h-8 w-44 pl-8 text-xs"
+                value={grepInput}
+                onChange={(e) => setGrepInput(e.target.value)}
+              />
+            </div>
+            <Button type="submit" variant="outline" size="sm" disabled={grepBusy}>
+              {grepBusy ? "搜索中…" : "搜索"}
+            </Button>
+            {grepRes && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="清除搜索"
+                onClick={() => {
+                  setGrepInput("");
+                  setGrepRes(null);
+                }}
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            )}
+          </form>
           <Button
             type="button"
             variant="outline"
@@ -326,7 +413,35 @@ export function Files({ name }: { name: string }) {
         </div>
       )}
 
-      {loading && !data ? (
+      {grepRes ? (
+        <Panel>
+          <div className="flex items-center justify-between border-b px-4 py-2 text-meta text-muted-foreground">
+            <span>
+              命中 {grepRes.matches.length} 处（已扫描 {grepRes.scanned_files} 个文件
+              {grepRes.truncated ? "，已截断" : ""}）
+            </span>
+          </div>
+          {grepRes.matches.length === 0 ? (
+            <EmptyState title="没有匹配内容" />
+          ) : (
+            <div className="divide-y">
+              {grepRes.matches.map((m, idx) => (
+                <button
+                  key={`${m.path}-${m.line}-${idx}`}
+                  type="button"
+                  className="flex w-full items-baseline gap-3 px-4 py-2 text-left hover:bg-muted/40 cursor-pointer text-xs"
+                  onClick={(e) => void openGrepPath(m.path, e.currentTarget)}
+                >
+                  <span className="font-mono text-primary shrink-0">
+                    {m.path}:{m.line}
+                  </span>
+                  <span className="font-mono text-muted-foreground truncate">{m.text}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </Panel>
+      ) : loading && !data ? (
         <Skeleton className="h-44 rounded-xl" />
       ) : entries.length === 0 ? (
         <EmptyState title="当前目录为空" />

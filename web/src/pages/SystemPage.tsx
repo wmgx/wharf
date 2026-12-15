@@ -820,7 +820,7 @@ function IntegrationPanel() {
     }
     setBusy(true);
     try {
-      await api.put(`/api/events/webhooks/${encodeURIComponent(name)}`, {
+      await api.post("/api/events/webhooks", {
         name,
         url: editing.url.trim(),
         kinds: editing.kinds

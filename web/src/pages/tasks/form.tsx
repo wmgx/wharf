@@ -87,7 +87,24 @@ export function TaskForm({ task, server: fixed, taken, onSaved, onCancel }: { ta
   const clash = !task && taken.includes(name);
   const validSchedule = (kind === "script" && !schedule.trim()) || schedule.trim().split(/\s+/).length === 5;
   const spec = (): TaskSpec => {
-    const base = { server, schedule: schedule.trim(), timeout_secs: Number(timeout) || 600, enabled, notify, skip_if_stopped: s?.skip_if_stopped, catch_up_mins: s?.catch_up_mins, limits: s?.limits, inherit_server_limits: s?.inherit_server_limits };
+    const base = {
+      server,
+      schedule: schedule.trim(),
+      timeout_secs: Number(timeout) || 600,
+      enabled,
+      notify,
+      skip_if_stopped: s?.skip_if_stopped,
+      catch_up_mins: s?.catch_up_mins,
+      limits: s?.limits,
+      inherit_server_limits: s?.inherit_server_limits,
+      use_egress: s?.use_egress,
+      notify_on_change: s?.notify_on_change,
+      warn_if_empty: s?.warn_if_empty,
+      expect_output: s?.expect_output,
+      expect_regex: s?.expect_regex,
+      artifacts_max_mb: s?.artifacts_max_mb,
+      artifacts_keep: s?.artifacts_keep,
+    };
     if (kind === "script") return { ...base, kind, runtime, code, deps: runtime === "shell" ? undefined : deps, image: scriptImage.trim() || undefined, env: parseEnv(env), hook: hook ? (s?.kind === "script" ? s.hook ?? "" : "") : undefined };
     if (kind === "exec") return { ...base, server: services.find((v) => v.name === service)?.spec.server ?? server, kind, service, container: container.trim() || undefined, command };
     if (kind === "host") return { ...base, kind, command };

@@ -19,7 +19,7 @@ export function DataTab({ svc }: { svc: ServiceView }) {
       <Segmented
         value={sub}
         options={[
-          ["files", "数据卷文件"],
+          ["files", svc.data?.length ? `数据卷文件 (${svc.data.length})` : "数据卷文件"],
           ["backup", "备份与快照"],
         ]}
         onChange={(nextSub) => {

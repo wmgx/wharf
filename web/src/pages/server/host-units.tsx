@@ -215,16 +215,6 @@ export function ServerHostUnits({
                           启动单元
                         </DropdownMenuItem>
                       )}
-                      <DropdownMenuItem
-                        onSelect={() => void unitAction(u.unit, "enable")}
-                      >
-                        启用开机自启
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onSelect={() => void unitAction(u.unit, "disable")}
-                      >
-                        禁用开机自启
-                      </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </span>

@@ -28,6 +28,7 @@ interface LaunchItem {
   text: string;
   detailPath: string;
   search: string;
+  hidden?: boolean;
 }
 
 type GroupEntry =
@@ -73,6 +74,7 @@ export function Home() {
         tone,
         text: detail ? `${text} · ${detail}` : text,
         detailPath: `/services/${encodeURIComponent(svc.name)}`,
+        hidden: svc.spec.hidden,
         search: [svc.name, svc.spec.display_name ?? "", svc.spec.group ?? "", svc.spec.server, ...routes.map((r) => r.spec.hostname), ...addresses]
           .join(" ")
           .toLowerCase(),
@@ -97,7 +99,14 @@ export function Home() {
     return [...svcs, ...edges].sort((a, b) => order[a.tone] - order[b.tone] || a.displayName.localeCompare(b.displayName));
   }, [status]);
 
-  const filteredItems = useMemo(() => (q ? items.filter((it) => it.search.includes(q)) : items), [items, q]);
+  const filteredItems = useMemo(
+    () =>
+      items.filter((it) => {
+        if (!q && it.hidden) return false;
+        return !q || it.search.includes(q);
+      }),
+    [items, q],
+  );
   const filteredBookmarks = useMemo(
     () => (q ? bookmarks.filter(({ spec }) => [spec.title, spec.url, spec.group ?? ""].some((v) => v.toLowerCase().includes(q))) : bookmarks),
     [bookmarks, q]
@@ -158,13 +167,12 @@ export function Home() {
               const it = entry.item;
               const isProblem = it.tone === "bad" || it.tone === "warn";
               const sub = isProblem ? it.text : (it.url || it.address || it.server).replace(/^https?:\/\//, "");
-              const href = it.url ?? (it.address ? `http://${it.address}` : undefined);
               return (
                 <div key={it.id} className="group flex items-stretch rounded-xl border bg-card hover:bg-accent/60 transition-colors">
                   <button
                     type="button"
                     onClick={() => {
-                      if (!isProblem && href) openExternal(href);
+                      if (!isProblem && it.url) openExternal(it.url);
                       else guardedNavigate(it.detailPath);
                     }}
                     className="flex items-center gap-3 min-w-0 flex-1 p-3 pr-2 text-left cursor-pointer"
@@ -173,7 +181,7 @@ export function Home() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{it.displayName}</span>
-                        {!isProblem && href && <ExternalLink className="size-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />}
+                        {!isProblem && it.url && <ExternalLink className="size-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />}
                       </div>
                       <div
                         className={cn(
@@ -353,7 +361,6 @@ export function Home() {
             onClick={() => guardedNavigate("/inbox")}
           >
             查看待处理
-            <ArrowRight className="size-3.5" />
           </Button>
         </div>
       )}

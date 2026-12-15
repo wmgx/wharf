@@ -12,9 +12,15 @@ import { diagnosisOf, routeTone } from "@/components/health";
 import { OpMenu, routeOps } from "@/components/ops";
 import { Section, SectionRow } from "@/components/Section";
 import { ShareDialog } from "@/components/share-dialog";
-import { ShareList } from "@/components/share-list";
+import { shareExpired } from "@/components/share-list";
 import { StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { openExternal } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
@@ -101,22 +107,108 @@ export function ServiceDomainsTab({
       />
 
       {view === "shares" ? (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-body font-medium text-muted-foreground">
-              临时分享（{shares.length}）
-            </span>
+        <Section
+          title="临时分享"
+          count={shares.length}
+          isEmpty={shares.length === 0}
+          emptyText="无"
+          action={
             <Button type="button" variant="outline" size="sm" onClick={() => setSharing(true)}>
               <PlusIcon className="size-3.5" />
               新建分享
             </Button>
-          </div>
-          <ShareList
-            routes={shares}
-            empty="无"
-            onProtect={setProtecting}
-          />
-        </div>
+          }
+        >
+          {[...shares]
+            .sort(
+              (a, b) =>
+                Number(shareExpired(a)) - Number(shareExpired(b)) ||
+                (b.spec.expires_at ?? 0) - (a.spec.expires_at ?? 0),
+            )
+            .map((sh) => {
+              const expired = shareExpired(sh);
+              const expText = expired
+                ? "已失效"
+                : `${new Date(sh.spec.expires_at!).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })} 到期`;
+              return (
+                <SectionRow
+                  key={sh.id}
+                  primary={
+                    <>
+                      <StatusDot tone={expired ? "idle" : "ok"} />
+                      <span className={`font-mono text-meta truncate ${expired ? "line-through text-muted-foreground" : ""}`}>
+                        {sh.spec.hostname}
+                      </span>
+                      <Tag>{accessShort(sh)}</Tag>
+                    </>
+                  }
+                  secondary={expText}
+                  aside={
+                    <>
+                      {sh.url && !expired && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="text-muted-foreground"
+                          aria-label={`打开 ${sh.spec.hostname}`}
+                          onClick={() => openExternal(sh.url!)}
+                        >
+                          <ExternalLinkIcon className="size-3.5" />
+                        </Button>
+                      )}
+                      {!expired && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setProtecting(sh)}
+                        >
+                          保护
+                        </Button>
+                      )}
+                      <DropdownMenu modal={false}>
+                        <DropdownMenuTrigger asChild>
+                          <Button type="button" variant="ghost" size="sm">
+                            续期
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          {[
+                            [3600000, "1 小时"],
+                            [7200000, "2 小时"],
+                            [86400000, "1 天"],
+                            [604800000, "7 天"],
+                          ].map(([ms, label]) => (
+                            <DropdownMenuItem
+                              key={ms}
+                              onSelect={() =>
+                                actions.plan({
+                                  title: `续期 ${sh.spec.hostname}`,
+                                  changes: [{ op: "upsert_route", spec: { ...sh.spec, expires_at: Date.now() + Number(ms) } }],
+                                })
+                              }
+                            >
+                              从现在起 {label}
+                            </DropdownMenuItem>
+                          ))}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive"
+                        onClick={() => actions.removeRoute(sh.spec.hostname)}
+                      >
+                        {expired ? "删除" : "撤销"}
+                      </Button>
+                    </>
+                  }
+                />
+              );
+            })}
+        </Section>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-x-4 gap-y-6 items-start">
           <div className="lg:col-span-2 min-w-0 space-y-4">
@@ -290,7 +382,7 @@ export function ServiceDomainsTab({
                       </span>
                     </span>
                   }
-                  secondary={`入口 ${g.name}`}
+                  secondary={`入口 ${g.name}${f.allow_ips?.length ? ` · 白名单 ${f.allow_ips.join(", ")}` : ""}`}
                   aside={
                     <>
                       <Button

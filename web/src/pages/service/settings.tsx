@@ -318,6 +318,7 @@ function SettingsFields({
       label: "更新与重启计划",
       dirty: dirty([
         "auto_update",
+        "auto_update_policy",
         "auto_update_allow_stateful",
         "auto_update_backup",
         "restart_schedule",
@@ -794,15 +795,34 @@ function SettingsFields({
         <Panel className="grid gap-3 p-4">
           {canAutoUpdate && (
             <>
-              <label className="flex items-center gap-2 text-body cursor-pointer">
-                <Checkbox
-                  checked={Boolean(draft.auto_update)}
-                  onCheckedChange={(checked) =>
-                    set({ auto_update: checked ? true : undefined })
-                  }
-                />
-                有新版本时每日凌晨自动更新
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="flex items-center gap-2 text-body cursor-pointer">
+                  <Checkbox
+                    checked={Boolean(draft.auto_update)}
+                    onCheckedChange={(checked) =>
+                      set({ auto_update: checked ? true : undefined })
+                    }
+                  />
+                  有新版本时每日凌晨自动更新
+                </label>
+                {draft.auto_update && (
+                  <AppSelect
+                    ariaLabel="自动更新策略"
+                    value={draft.auto_update_policy ?? "digest"}
+                    onValueChange={(v) =>
+                      set({
+                        auto_update_policy: v as ServiceSpec["auto_update_policy"],
+                      })
+                    }
+                    className="w-40"
+                    options={[
+                      { value: "digest", label: "只跟当前标签" },
+                      { value: "patch", label: "到补丁版本" },
+                      { value: "minor", label: "到小版本" },
+                    ]}
+                  />
+                )}
+              </div>
               {draft.auto_update && (
                 <div className="ml-6 grid gap-2">
                   <label className="flex items-center gap-2 text-meta cursor-pointer">

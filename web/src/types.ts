@@ -1199,6 +1199,13 @@ export type TaskSpec = TaskKind & {
   catch_up_mins?: number;
   limits?: Gen.TaskSpec["limits"];
   inherit_server_limits?: Gen.TaskSpec["inherit_server_limits"];
+  use_egress?: boolean;
+  notify_on_change?: boolean;
+  warn_if_empty?: boolean;
+  expect_output?: string | null;
+  expect_regex?: boolean;
+  artifacts_max_mb?: number | null;
+  artifacts_keep?: number | null;
 };
 
 export type TaskStatus =
@@ -1311,3 +1318,95 @@ export type TimelineItem = Gen.TimelineItem;
 export type Timeline = Gen.Timeline;
 export type GateKeyView = Gen.GateKeyView;
 export type GateKeyRequest = Gen.GateKeyRequest;
+
+export interface UptimeTargetRow {
+  kind: string;
+  target: string;
+  uptime_pct: number;
+  incidents: number;
+  downtime_secs: number;
+  longest_secs: number;
+  ongoing: boolean;
+}
+
+export interface UptimeView {
+  range: string;
+  window_start: number;
+  window_end: number;
+  tracking_since?: number | null;
+  rows: UptimeTargetRow[];
+}
+
+export interface LimitSuggestion {
+  container?: string | null;
+  name: string;
+  server: string;
+  current_memory_mb?: number | null;
+  current_cpu_milli?: number | null;
+  memory_mb?: number | null;
+  cpu_milli?: number | null;
+  oom_points: number;
+  memory_class: string;
+  skip?: string | null;
+  memory_reason?: string | null;
+  cpu_reason?: string | null;
+}
+
+export interface ServiceDebugResponse {
+  service: string;
+  server: string;
+  container: string;
+  image: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  duration_ms: number;
+}
+
+export interface FileGrepMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface FileGrepResult {
+  matches: FileGrepMatch[];
+  scanned_files: number;
+  skipped_binary?: number;
+  skipped_large?: number;
+  skipped_links?: number;
+  truncated?: boolean;
+}
+
+export interface BackupDiffSummary {
+  added: number;
+  removed: number;
+  modified: number;
+  unchanged: number;
+  added_bytes: number;
+  removed_bytes: number;
+  removed_excluded_bytes: number;
+  modified_before_bytes: number;
+  modified_after_bytes: number;
+}
+
+export interface BackupDiffEntry {
+  path: string;
+  status: string;
+  kind: string;
+  before_size?: number | null;
+  after_size?: number | null;
+  excluded: boolean;
+}
+
+export interface BackupDiffView {
+  service: string;
+  mode: string;
+  base: string;
+  target: string;
+  summary: BackupDiffSummary;
+  entries: BackupDiffEntry[];
+  truncated: boolean;
+  note?: string | null;
+}

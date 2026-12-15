@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
+import { DownloadIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { usePoll } from "@/api";
+import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
@@ -11,6 +12,7 @@ import { StatusBadge, StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type {
   CertBoardItem,
@@ -134,11 +136,18 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
   } = usePoll<CertBoardView>(certsPath, 60000);
 
   // 4. 运维报告
-  const [reportDays, setReportDays] = useState<"7" | "30">("7");
-  const { data: report, error: reportError } = usePoll<ReportView>(
-    tab === "report" ? `/api/report?days=${reportDays}` : null,
-    60000,
-  );
+  const { status } = useStatus();
+  const [reportDays, setReportDays] = useState<"1" | "7" | "14">("7");
+  const [reportServer, setReportServer] = useState("");
+  const [reportService, setReportService] = useState("");
+  const reportUrl = useMemo(() => {
+    if (tab !== "report") return null;
+    const p = new URLSearchParams({ days: reportDays });
+    if (reportServer) p.set("server", reportServer);
+    if (reportService) p.set("service", reportService);
+    return `/api/report?${p.toString()}`;
+  }, [tab, reportDays, reportServer, reportService]);
+  const { data: report, error: reportError } = usePoll<ReportView>(reportUrl, 60000);
 
   const sortedUsage = useMemo(() => {
     const list = [...(usage ?? [])];
@@ -485,16 +494,55 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
 
       {tab === "report" && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-medium">统计周期</div>
-            <Segmented
-              value={reportDays}
-              onChange={setReportDays}
-              options={[
-                ["7", "近 7 天"],
-                ["30", "近 30 天"],
-              ]}
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Segmented
+                value={reportDays}
+                onChange={setReportDays}
+                options={[
+                  ["1", "近 1 天"],
+                  ["7", "近 7 天"],
+                  ["14", "近 14 天"],
+                ]}
+              />
+              <AppSelect
+                value={reportServer || "__all__"}
+                onValueChange={(v) => setReportServer(v === "__all__" ? "" : v)}
+                className="w-36"
+                options={[
+                  { value: "__all__", label: "全部服务器" },
+                  ...(status?.servers ?? []).map((s) => ({ value: s.name, label: s.name })),
+                ]}
+              />
+              <AppSelect
+                value={reportService || "__all__"}
+                onValueChange={(v) => setReportService(v === "__all__" ? "" : v)}
+                className="w-40"
+                options={[
+                  { value: "__all__", label: "全部服务" },
+                  ...(status?.services ?? []).map((s) => ({ value: s.name, label: s.name })),
+                ]}
+              />
+            </div>
+            {report && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `wharf-report-${reportDays}d.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <DownloadIcon className="size-3.5" />
+                导出 JSON
+              </Button>
+            )}
           </div>
 
           <ErrorNote error={reportError} />
