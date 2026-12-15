@@ -392,7 +392,7 @@ function SettingsFields({
                   value={newLan}
                   onChange={(e) => setNewLan(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addLan(newLan)}
-                  placeholder="192.168.x.x 回车添加"
+                  placeholder="100.64.x.x 回车添加"
                   className={cn(
                     "h-7 w-44 font-mono text-meta",
                     newLan && !isPrivate(newLan) && "border-destructive",
