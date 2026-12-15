@@ -6,8 +6,13 @@ import {
   useMemo,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
+import { Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { AnchorSettingsLayout, FORM_SECTION } from "@/components/AnchorSettingsLayout";
+import { AppSelect } from "@/components/AppSelect";
+import { CodeBlock } from "@/components/CodeHighlight";
 import { ErrorNote, SectionTitle } from "@/components/common";
 import { CodeEditor } from "@/components/code-editor";
 import {
@@ -97,13 +102,15 @@ export const TaskForm = forwardRef<
   {
     task: TaskView | null;
     server?: string;
+    active?: boolean;
     taken: string[];
     onSaved: (name: string) => void;
     onCancel?: () => void;
     onDirtyChange?: (sections: string[]) => void;
+    onDelete?: () => void;
   }
 >(function TaskForm(
-  { task, server: fixed, taken, onSaved, onCancel, onDirtyChange },
+  { task, server: fixed, active = true, taken, onSaved, onCancel, onDirtyChange, onDelete },
   ref,
 ) {
   const { status } = useStatus();
@@ -397,10 +404,33 @@ export const TaskForm = forwardRef<
 
   const presets: [string, string][] = [
     ["每小时", "0 * * * *"],
-    ["每天 3 点", "0 3 * * *"],
-    ["每周一 3 点", "0 3 * * 1"],
-    ["每月 1 号", "0 3 1 * *"],
+    ["每天 03:00", "0 3 * * *"],
+    ["每周一 03:00", "0 3 * * 1"],
+    ["每月 1 号 03:00", "0 3 1 * *"],
   ];
+
+  const [viewMode, setViewMode] = useState<"form" | "json">("form");
+  const [toolsEl, setToolsEl] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (task && active) {
+      setToolsEl(document.getElementById("detail-tab-tools"));
+    }
+  }, [task, active]);
+
+  const topTools =
+    task && active && toolsEl
+      ? createPortal(
+          <Segmented
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              ["form", "表单"],
+              ["json", "JSON"],
+            ]}
+          />,
+          toolsEl,
+        )
+      : null;
 
   const mainFields = (
     <div className="grid min-w-0 grid-cols-1 gap-4">
@@ -656,144 +686,287 @@ export const TaskForm = forwardRef<
   );
 
   if (task) {
-    return (
-      <div className="space-y-8 text-body">
-        <section>
-          <SectionTitle>基本信息与命令</SectionTitle>
-          <Panel className="divide-y">
-            <div className="p-5">{mainFields}</div>
-            {kind === "script" && (
-              <Line label="可以用网址触发">
-                <Switch
-                  checked={hook}
-                  onCheckedChange={setHook}
-                  aria-label="可以用网址触发"
-                />
-              </Line>
-            )}
-          </Panel>
-        </section>
-
-        <section>
-          <SectionTitle>何时运行</SectionTitle>
-          <Panel className="divide-y">
-            <div className="p-5">{scheduleBlock}</div>
-            <Line label="启用">
-              <Switch
-                checked={enabled}
-                onCheckedChange={setEnabled}
-                aria-label="启用"
-              />
-            </Line>
-          </Panel>
-        </section>
-
-        <section>
-          <SectionTitle>失败与通知</SectionTitle>
-          <Panel className="divide-y">
-            <Line label="失败时通知">
-              <Switch
-                checked={notify}
-                onCheckedChange={setNotify}
-                aria-label="失败时通知"
-              />
-            </Line>
-            <Line label="仅输出变化时通知">
-              <Switch
-                checked={notifyOnChange}
-                onCheckedChange={setNotifyOnChange}
-                aria-label="仅输出变化时通知"
-              />
-            </Line>
-            <Line label="输出为空时告警">
-              <Switch
-                checked={warnIfEmpty}
-                onCheckedChange={setWarnIfEmpty}
-                aria-label="输出为空时告警"
-              />
-            </Line>
-            {kind !== "ping" && kind !== "host" && (
-              <Line label="走服务器出口出网">
-                <Switch
-                  checked={useEgress}
-                  onCheckedChange={setUseEgress}
-                  aria-label="走服务器出口出网"
-                />
-              </Line>
-            )}
-            <Line label="期望输出">
-              <Input
-                id="task-expect"
-                value={expectOutput}
-                onChange={(e) => setExpectOutput(e.target.value)}
-                className={cn(monoInput, "w-72 max-w-full")}
-                placeholder="留空不校验"
-              />
-            </Line>
-            {expectOutput.trim() && (
-              <Line label="期望输出按正则匹配">
-                <Switch
-                  checked={expectRegex}
-                  onCheckedChange={setExpectRegex}
-                  aria-label="期望输出按正则匹配"
-                />
-              </Line>
-            )}
-            <Line label="产物大小上限 (MB)">
-              <Input
-                id="task-art-mb"
-                inputMode="numeric"
-                className={cn(monoInput, "w-32 text-right")}
-                placeholder="默认"
-                value={artifactsMaxMb}
-                onChange={(e) =>
-                  setArtifactsMaxMb(e.target.value.replace(/\D/g, ""))
-                }
-              />
-            </Line>
-            <Line label="保留产物份数">
-              <Input
-                id="task-art-keep"
-                inputMode="numeric"
-                className={cn(monoInput, "w-32 text-right")}
-                placeholder="默认"
-                value={artifactsKeep}
-                onChange={(e) =>
-                  setArtifactsKeep(e.target.value.replace(/\D/g, ""))
-                }
-              />
-            </Line>
-          </Panel>
-        </section>
-
-        <div>
-          <ErrorNote error={error} />
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {kind === "script" && server !== s?.server && (
-              <span className="text-body text-muted-foreground">
-                数据不会跟着换服务器
+    if (viewMode === "json") {
+      const rawJson = JSON.stringify(spec(), null, 2);
+      return (
+        <>
+          {topTools}
+          <Panel>
+            <div className="flex items-center justify-between border-b px-4 py-2.5 text-body">
+              <span className="font-mono text-meta text-muted-foreground">
+                {task.name}.json
               </span>
-            )}
-            {isDirty && (
               <Button
                 type="button"
-                variant="outline"
-                disabled={saving}
-                onClick={discard}
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground"
+                onClick={() => {
+                  navigator.clipboard?.writeText(rawJson);
+                  toast.success("已复制");
+                }}
               >
-                放弃改动
+                复制 JSON
               </Button>
-            )}
-            <Button
-              type="button"
-              disabled={!ready || saving || !isDirty}
-              onClick={() => void save()}
-            >
-              {saving ? "保存中…" : "保存"}
-            </Button>
+            </div>
+            <div className="p-3">
+              <CodeBlock lang="json" code={rawJson} maxHeightClass="max-h-[70vh]" />
+            </div>
+          </Panel>
+        </>
+      );
+    }
+
+    const cronPresetValue = presets.some(([, c]) => c === schedule.trim())
+      ? schedule.trim()
+      : kind === "script" && !schedule.trim()
+        ? "__manual"
+        : "__custom";
+
+    return (
+      <>
+        {topTools}
+        <AnchorSettingsLayout
+          sections={[
+            {
+              id: "tsk-sec-basic",
+              label: "基本信息与命令",
+              dirty: dirtySections.includes("命令与配置"),
+            },
+            {
+              id: "tsk-sec-when",
+              label: "何时运行",
+              dirty:
+                dirtySections.includes("何时运行") ||
+                dirtySections.includes("运行开关"),
+            },
+            {
+              id: "tsk-sec-result",
+              label: "失败与通知",
+              dirty: dirtySections.includes("高级选项"),
+            },
+            ...(onDelete ? [{ id: "tsk-sec-danger", label: "危险操作" }] : []),
+          ]}
+        >
+          <section id="tsk-sec-basic" className={FORM_SECTION}>
+            <SectionTitle>基本信息与命令</SectionTitle>
+            <Panel className="divide-y text-body">
+              <div className="p-5">{mainFields}</div>
+              {kind === "script" && (
+                <Line label="可以用网址触发">
+                  <Switch
+                    checked={hook}
+                    onCheckedChange={setHook}
+                    aria-label="可以用网址触发"
+                  />
+                </Line>
+              )}
+            </Panel>
+          </section>
+
+          <section id="tsk-sec-when" className={FORM_SECTION}>
+            <SectionTitle>何时运行</SectionTitle>
+            <Panel className="divide-y text-body">
+              <div className="px-5 py-4 grid min-w-0 grid-cols-1 sm:grid-cols-[minmax(0,1fr)_12rem] gap-3">
+                <Field
+                  label={kind === "ping" ? "预期运行时间" : "排期"}
+                  htmlFor="task-schedule"
+                  note={
+                    <span className={validSchedule ? undefined : "text-destructive"}>
+                      {kind === "script" && !schedule.trim()
+                        ? "只手动运行"
+                        : validSchedule
+                          ? `${cronText(schedule) ? `${cronText(schedule)} · ` : ""}北京时间`
+                          : "要 5 段"}
+                    </span>
+                  }
+                >
+                  <Input
+                    id="task-schedule"
+                    value={schedule}
+                    onChange={(e) => setSchedule(e.target.value)}
+                    placeholder="0 3 * * *"
+                    className={cn(monoInput, !validSchedule && "border-destructive")}
+                  />
+                </Field>
+                <Field label="常用">
+                  <AppSelect
+                    ariaLabel="常用 Cron 排期"
+                    value={cronPresetValue}
+                    onValueChange={(v) => {
+                      if (v === "__custom") return;
+                      setSchedule(v === "__manual" ? "" : v);
+                    }}
+                    className="w-full"
+                    options={[
+                      { value: "__custom", label: "自定义 Cron" },
+                      ...presets.map(([label, value]) => ({ value, label })),
+                      ...(kind === "script"
+                        ? [{ value: "__manual", label: "只手动运行" }]
+                        : []),
+                    ]}
+                  />
+                </Field>
+              </div>
+              {kind === "ping" ? (
+                <Line label="宽限（分钟）">
+                  <Input
+                    id="task-grace"
+                    inputMode="numeric"
+                    className={cn(monoInput, "w-32 text-right")}
+                    value={grace}
+                    onChange={(e) => setGrace(e.target.value.replace(/\D/g, ""))}
+                  />
+                </Line>
+              ) : (
+                <Line label="超时（秒）">
+                  <Input
+                    id="task-timeout"
+                    inputMode="numeric"
+                    className={cn(monoInput, "w-32 text-right")}
+                    value={timeout}
+                    onChange={(e) => setTimeout_(e.target.value.replace(/\D/g, ""))}
+                  />
+                </Line>
+              )}
+              <Line label="启用">
+                <Switch
+                  checked={enabled}
+                  onCheckedChange={setEnabled}
+                  aria-label="启用"
+                />
+              </Line>
+            </Panel>
+          </section>
+
+          <section id="tsk-sec-result" className={FORM_SECTION}>
+            <SectionTitle>失败与通知</SectionTitle>
+            <Panel className="divide-y text-body">
+              <Line label="失败时通知">
+                <Switch
+                  checked={notify}
+                  onCheckedChange={setNotify}
+                  aria-label="失败时通知"
+                />
+              </Line>
+              <Line label="仅输出变化时通知">
+                <Switch
+                  checked={notifyOnChange}
+                  onCheckedChange={setNotifyOnChange}
+                  aria-label="仅输出变化时通知"
+                />
+              </Line>
+              <Line label="输出为空时告警">
+                <Switch
+                  checked={warnIfEmpty}
+                  onCheckedChange={setWarnIfEmpty}
+                  aria-label="输出为空时告警"
+                />
+              </Line>
+              {kind !== "ping" && kind !== "host" && (
+                <Line label="走服务器出口出网">
+                  <Switch
+                    checked={useEgress}
+                    onCheckedChange={setUseEgress}
+                    aria-label="走服务器出口出网"
+                  />
+                </Line>
+              )}
+              <Line label="期望输出">
+                <Input
+                  id="task-expect"
+                  value={expectOutput}
+                  onChange={(e) => setExpectOutput(e.target.value)}
+                  className={cn(monoInput, "w-72 max-w-full")}
+                  placeholder="留空不校验"
+                />
+              </Line>
+              {expectOutput.trim() && (
+                <Line label="期望输出按正则匹配">
+                  <Switch
+                    checked={expectRegex}
+                    onCheckedChange={setExpectRegex}
+                    aria-label="期望输出按正则匹配"
+                  />
+                </Line>
+              )}
+              <Line label="产物大小上限 (MB)">
+                <Input
+                  id="task-art-mb"
+                  inputMode="numeric"
+                  className={cn(monoInput, "w-32 text-right")}
+                  placeholder="默认"
+                  value={artifactsMaxMb}
+                  onChange={(e) =>
+                    setArtifactsMaxMb(e.target.value.replace(/\D/g, ""))
+                  }
+                />
+              </Line>
+              <Line label="保留产物份数">
+                <Input
+                  id="task-art-keep"
+                  inputMode="numeric"
+                  className={cn(monoInput, "w-32 text-right")}
+                  placeholder="默认"
+                  value={artifactsKeep}
+                  onChange={(e) =>
+                    setArtifactsKeep(e.target.value.replace(/\D/g, ""))
+                  }
+                />
+              </Line>
+            </Panel>
+          </section>
+
+          {onDelete && (
+            <section id="tsk-sec-danger" className={FORM_SECTION}>
+              <SectionTitle>危险操作</SectionTitle>
+              <Panel className="border-destructive/30 divide-y text-body">
+                <div className="flex items-center justify-between gap-3 px-5 py-3 min-h-14">
+                  <span>删除任务</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="text-destructive"
+                    onClick={onDelete}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                    删除
+                  </Button>
+                </div>
+              </Panel>
+            </section>
+          )}
+
+          <div>
+            <ErrorNote error={error} />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {kind === "script" && server !== s?.server && (
+                <span className="text-body text-muted-foreground">
+                  数据不会跟着换服务器
+                </span>
+              )}
+              {isDirty && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={discard}
+                >
+                  放弃改动
+                </Button>
+              )}
+              <Button
+                type="button"
+                disabled={!ready || saving || !isDirty}
+                onClick={() => void save()}
+              >
+                {saving ? "保存中…" : "保存"}
+              </Button>
+            </div>
           </div>
-        </div>
-      </div>
+        </AnchorSettingsLayout>
+      </>
     );
   }
 

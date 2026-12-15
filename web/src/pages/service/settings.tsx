@@ -22,7 +22,7 @@ import { BuildEditor } from "@/components/build-editor";
 import { CodeBlock } from "@/components/CodeHighlight";
 import { CodeEditor } from "@/components/code-editor";
 import { SectionTitle } from "@/components/common";
-import { ComposeField, MirrorHint, composePorts, parseCompose } from "@/components/compose";
+import { ComposeField, composePorts, parseCompose } from "@/components/compose";
 import {
   Field,
   KvRows,
@@ -687,13 +687,6 @@ function SettingsFields({
               )
             )}
 
-            {(isImage || isCompose) && (
-              <MirrorHint
-                server={server}
-                images={isImage ? [source.image] : composeInfo.images}
-              />
-            )}
-
             {isCompose &&
               composeInfo.images.filter((i) => !i.includes("@") && !i.includes("$"))
                 .length > 0 && (
@@ -910,8 +903,8 @@ function SettingsFields({
                       })
                     }
                     options={[
-                      ["inherit", "继承服务器"],
-                      ["true", "绑定"],
+                      ["inherit", "全部"],
+                      ["true", "指定"],
                       ["false", "不绑"],
                     ]}
                   />
@@ -929,16 +922,16 @@ function SettingsFields({
             )}
 
             <Line label="外网出口">
-              <div className="flex items-center gap-3">
-                <span className="text-meta text-muted-foreground">
-                  {draft.use_egress ? "经服务器默认出口访问" : "不走出口"}
-                </span>
-                <Switch
-                  checked={Boolean(draft.use_egress)}
-                  onCheckedChange={(v) => set({ use_egress: v ? true : undefined })}
-                  aria-label="外网出口"
-                />
-              </div>
+              <AppSelect
+                ariaLabel="外网出口"
+                value={draft.use_egress ? "default" : "off"}
+                onValueChange={(v) => set({ use_egress: v === "default" ? true : undefined })}
+                className="w-48"
+                options={[
+                  { value: "off", label: "不走出口" },
+                  { value: "default", label: "经服务器默认出口" },
+                ]}
+              />
             </Line>
           </Panel>
         </section>

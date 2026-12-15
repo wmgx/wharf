@@ -167,6 +167,27 @@ export function Domains() {
         </span>
       ),
     },
+    {
+      key: "op",
+      header: "",
+      right: true,
+      bare: true,
+      cell: (r) =>
+        r.forward.allow_ips?.length ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground"
+            onClick={(e) => {
+              e.stopPropagation();
+              guardedNavigate(`/gateways/${encodeURIComponent(r.gateway)}`);
+            }}
+          >
+            临时放行 IP
+          </Button>
+        ) : null,
+    },
   ];
 
   const subSelector = (
@@ -177,7 +198,7 @@ export function Domains() {
         ["all", "全部"],
         ["domains", "域名"],
         ["dns", "仅 DNS"],
-        ["shares", shares.length > 0 ? `临时分享 ${shares.length}` : "临时分享"],
+        ["shares", "临时分享"],
       ]}
     />
   );
@@ -189,17 +210,7 @@ export function Domains() {
         count={domainCount}
         actions={
           tab === "domains" ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" onClick={() => setParams({ redirect: "1" })}>
-                加跳转
-              </Button>
-              {action}
-            </div>
-          ) : tab === "entries" ? (
-            <Button onClick={() => setParams({ tab: "entries", new: "1" })}>
-              <PlusIcon className="size-4" />
-              新建入口
-            </Button>
+            action
           ) : tab === "l4" && caddyGw ? (
             <Button
               onClick={() =>
@@ -218,6 +229,20 @@ export function Domains() {
             <TabsTrigger value="entries">网关</TabsTrigger>
             <TabsTrigger value="l4">四层转发</TabsTrigger>
             <TabsTrigger value="gate">门禁与身份</TabsTrigger>
+            {tab === "entries" && (
+              <div className="ml-auto flex items-center pl-3 pb-1 shrink-0">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground"
+                  onClick={() => setParams({ tab: "entries", new: "1" })}
+                >
+                  <PlusIcon className="size-3.5" />
+                  新建入口
+                </Button>
+              </div>
+            )}
           </TabsList>
         </Tabs>
       </PageHeader>
@@ -280,7 +305,11 @@ export function Domains() {
       )}
       {protecting && <AccessProtection route={protecting} onClose={() => close("protection")} />}
       <AddRedirect open={params.get("redirect") === "1"} onClose={() => close("redirect")} />
-      <AddRoute open={params.get("add") === "1"} onClose={() => close("add")} />
+      <AddRoute
+        open={params.get("add") === "1"}
+        onClose={() => close("add")}
+        onRedirect={() => setParams({ redirect: "1" })}
+      />
     </div>
   );
 }

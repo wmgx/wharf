@@ -451,7 +451,7 @@ function SettingsFields({
                 onChange={(e) =>
                   set({ github_mirror: e.target.value || undefined })
                 }
-                className={cn(monoInput, "w-72 max-w-full")}
+                className={cn(monoInput, "w-80 sm:w-96 max-w-full")}
               />
             </Line>
           </Panel>

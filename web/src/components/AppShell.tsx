@@ -605,10 +605,8 @@ function buildBreadcrumbs(p: string, search: string): { label: string; to?: stri
   else if (p.startsWith("/edge/")) segments.push({ label: "服务", to: "/services" }, { label: `边缘 · ${decodeURIComponent(p.slice("/edge/".length))}` });
   else if (p.startsWith("/public-services/")) segments.push({ label: "公共服务", to: "/services?view=public" }, { label: decodeURIComponent(p.slice("/public-services/".length)) });
   else if (p === "/domains" || p === "/entries" || p === "/gateways") {
-    const tab = new URLSearchParams(search).get("tab");
     const open = new URLSearchParams(search).get("open");
     if (open) segments.push({ label: "域名与入口", to: "/domains" }, { label: open });
-    else if (tab === "gateways" || tab === "entries") segments.push({ label: "域名与入口", to: "/domains" }, { label: "网关" });
     else segments.push({ label: "域名与入口" });
   } else if (p.startsWith("/domains/")) segments.push({ label: "域名与入口", to: "/domains" }, { label: decodeURIComponent(p.slice("/domains/".length)) });
   else if (p.startsWith("/gateways/")) segments.push({ label: "域名与入口", to: "/domains?tab=gateways" }, { label: decodeURIComponent(p.slice("/gateways/".length)) });
@@ -622,7 +620,7 @@ function buildBreadcrumbs(p: string, search: string): { label: string; to?: stri
   else if (p.startsWith("/notes")) segments.push({ label: "备忘与知识库" });
   else if (p.startsWith("/observe") || p.startsWith("/activity") || p.startsWith("/alerts")) segments.push({ label: "观测与记录" });
   else if (p.startsWith("/security") || p.startsWith("/settings") || p.startsWith("/accounts")) segments.push({ label: "密钥与凭据" });
-  else if (p.startsWith("/account")) segments.push({ label: "登录与安全" });
+  else if (p.startsWith("/account")) segments.push({ label: "账号与登录安全" });
   else if (p.startsWith("/system")) segments.push({ label: "系统" });
   return segments;
 }

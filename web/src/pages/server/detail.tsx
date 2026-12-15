@@ -391,20 +391,43 @@ function ServerDetailBody({ server }: { server: ServerView }) {
                 )}
               </TabsTrigger>
             ))}
-            <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
+            <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0">
+              {tab === "overview" && (
+                <Segmented
+                  value={overviewSub}
+                  onChange={(v) => setTab("overview", v === "overview" ? undefined : v)}
+                  options={[
+                    ["overview", "概览"],
+                    ["metrics", "监控"],
+                    ["network", "网络"],
+                  ]}
+                />
+              )}
+              {tab === "terminal" && (
+                <Segmented
+                  value={termSub}
+                  onChange={(v) => setTab("terminal", v === "shell" ? undefined : v)}
+                  options={[
+                    ["shell", "宿主机终端"],
+                    ["logs", "Agent 日志"],
+                  ]}
+                />
+              )}
+              {tab === "procs" && (
+                <Segmented
+                  value={procsSub}
+                  onChange={(v) => setTab("procs", v === "units" ? undefined : v)}
+                  options={[
+                    ["units", "宿主机程序"],
+                    ["exposure", "监听端口与安全"],
+                  ]}
+                />
+              )}
+            </div>
           </TabsList>
       </StickyHead>
 
       <TabsContent value="overview" className="space-y-4">
-        <Segmented
-          value={overviewSub}
-          onChange={(v) => setTab("overview", v === "overview" ? undefined : v)}
-          options={[
-            ["overview", "概览"],
-            ["metrics", "监控"],
-            ["network", "网络"],
-          ]}
-        />
         {overviewSub === "overview" && (
           <Overview
             server={server}
@@ -414,6 +437,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
             loading={host.loading}
             onRefresh={() => void host.load()}
             onSettings={() => setTab("settings")}
+            onDeploy={server.online ? () => setNewService({ server: server.name }) : undefined}
           />
         )}
         {overviewSub === "metrics" && (
@@ -437,14 +461,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
       </TabsContent>
 
       <TabsContent value="terminal" className="space-y-4">
-        <Segmented
-          value={termSub}
-          onChange={(v) => setTab("terminal", v === "shell" ? undefined : v)}
-          options={[
-            ["shell", "宿主机终端"],
-            ["logs", "Agent 日志"],
-          ]}
-        />
         {termSub === "shell" ? (
           !server.settings.host_terminal ? (
             <Empty
@@ -485,14 +501,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
       </TabsContent>
 
       <TabsContent value="procs" className="space-y-4">
-        <Segmented
-          value={procsSub}
-          onChange={(v) => setTab("procs", v === "units" ? undefined : v)}
-          options={[
-            ["units", "宿主机程序"],
-            ["exposure", "监听端口与安全"],
-          ]}
-        />
         {procsSub === "units" ? (
           <ServerHostUnits server={server.name} online={server.online} />
         ) : (

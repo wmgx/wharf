@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { HistoryIcon, SearchIcon } from "lucide-react";
+import { SearchIcon } from "lucide-react";
 import { api } from "@/api";
 import { ErrorNote } from "@/components/common";
 import { PagedList } from "@/components/PagedList";
@@ -82,10 +82,7 @@ export function ServiceTimeline({ name }: { name: string }) {
   return (
     <Card className="gap-0">
       <CardHeader className="px-5 pt-4 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
-        <CardTitle className="text-title flex items-center gap-1.5">
-          <HistoryIcon className="size-4 text-muted-foreground" />
-          <span>服务事件时间线</span>
-        </CardTitle>
+        <CardTitle className="text-title">服务事件时间线</CardTitle>
         {view.next_before != null && (
           <Button type="button" variant="ghost" size="xs" disabled={loading} onClick={earlier}>
             {loading ? "加载中…" : "加载更早"}
@@ -141,7 +138,7 @@ export function ServiceTimeline({ name }: { name: string }) {
           <Skeleton className="h-32 rounded-lg" />
         ) : (
           !error && (
-            <div className="rounded-lg border px-4 py-3 text-body text-muted-foreground">
+            <div className="py-2 text-body text-muted-foreground">
               {query.trim() ? "没有匹配的服务事件" : "暂无服务事件"}
             </div>
           )

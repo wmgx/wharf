@@ -1,6 +1,5 @@
 import { ConfirmDialog, Facts } from "@/components/kit";
 import { DataTable, type Col } from "@/components/DataTable";
-import { FilterChip } from "@/components/PageHeader";
 import {
   PencilIcon,
   PlusIcon,
@@ -30,10 +29,15 @@ import { useStatus } from "@/status";
 import type { SecretLeakReport, SecretView } from "@/types";
 
 /** 密钥汇总：只写不读。Wharf 自己生成的只显示，不能改删。 */
-export function Secrets() {
+export function Secrets({
+  poll,
+}: {
+  poll?: { data: SecretView[] | null; error: unknown; refresh: () => void };
+} = {}) {
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
-  const { data, error, refresh } = usePoll<SecretView[]>("/api/secrets", 30000);
+  const own = usePoll<SecretView[]>(poll ? null : "/api/secrets", 30000);
+  const { data, error, refresh } = poll ?? own;
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ name: string; fresh: boolean } | null>(null);
   const [removing, setRemoving] = useState<SecretView | null>(null);
@@ -249,7 +253,10 @@ export function Secrets() {
           />
         </div>
         {apps.length > 0 && (
-          <FilterChip active={unused} onClick={() => setUnused(!unused)}>仅未引用</FilterChip>
+          <label className="inline-flex items-center gap-1.5 text-body text-muted-foreground cursor-pointer select-none whitespace-nowrap px-1">
+            <Checkbox checked={unused} onCheckedChange={(v) => setUnused(Boolean(v))} />
+            <span>仅未引用</span>
+          </label>
         )}
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button

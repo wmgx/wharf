@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PlayIcon, PlusIcon, SearchIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ErrorNote, Notice, ago } from "@/components/common";
+import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Segmented } from "@/components/fields";
@@ -151,6 +151,51 @@ export function TasksPage() {
     }
   };
 
+  const clash = useMemo(() => {
+    const items: { server: string; name: string; slot: number | null }[] = [
+      ...(data ?? [])
+        .filter((t) => t.spec.enabled && !t.migrating && t.spec.kind !== "ping")
+        .map((t) => ({
+          server: targetServer(t),
+          name: t.name,
+          slot: scheduleSlot(t.spec.schedule, t.next_at),
+        })),
+      ...(status?.services ?? [])
+        .filter((s) => Boolean(s.spec.restart_schedule?.cron))
+        .map((s) => ({
+          server: s.spec.server,
+          name: `重启 ${s.name}`,
+          slot: scheduleSlot(s.spec.restart_schedule?.cron),
+        })),
+    ];
+    const m = new Map<string, string[]>();
+    for (const item of items) {
+      if (item.slot === null) continue;
+      const h = Math.floor(item.slot);
+      const k = `${item.server}@${h}`;
+      m.set(k, [...(m.get(k) ?? []), item.name]);
+    }
+    const groups: { server: string; hour: number; names: string[] }[] = [];
+    const names = new Set<string>();
+    m.forEach((list, k) => {
+      if (list.length < 2) return;
+      list.forEach((n) => names.add(n));
+      const [server, h] = k.split("@");
+      groups.push({ server, hour: Number(h), names: list });
+    });
+    return { names, groups };
+  }, [data, status?.services]);
+
+  const runtimeFailed = useMemo(
+    () =>
+      (data ?? []).some(
+        (t) =>
+          (t.spec.kind === "script" || t.spec.kind === "container") &&
+          (t.last?.status === "failed" || t.last?.status === "timed_out"),
+      ),
+    [data],
+  );
+
   const serverChoices = [
     { value: "all", label: "全部服务器" },
     ...(status?.servers ?? []).map((s) => ({ value: s.name, label: s.name })),
@@ -179,13 +224,19 @@ export function TasksPage() {
         }}>
           <TabsList>
             <TabsTrigger value="list">列表</TabsTrigger>
-            <TabsTrigger value="schedule">日程</TabsTrigger>
-            <TabsTrigger value="runtimes">运行环境</TabsTrigger>
+            <TabsTrigger value="schedule">
+              <span>日程</span>
+              {clash.groups.length > 0 && <span className="ml-1.5 size-1.5 rounded-full bg-warning" />}
+            </TabsTrigger>
+            <TabsTrigger value="runtimes">
+              <span>运行环境</span>
+              {runtimeFailed && <span className="ml-1.5 size-1.5 rounded-full bg-destructive" />}
+            </TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
 
-      {active !== "runtimes" && (
+      {active === "list" && (
         <div className="flex flex-wrap items-center gap-2">
           <Segmented
             value={st}
@@ -193,7 +244,7 @@ export function TasksPage() {
             options={[
               ["all", "全部"],
               ["failed", "失败"],
-              ...(active === "schedule" ? [] : [["off", "停用"] as [StatusFilter, string]]),
+              ["off", "停用"],
             ]}
           />
           <div className="relative w-full sm:w-72">
@@ -314,6 +365,7 @@ export function TasksPage() {
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="font-mono font-medium truncate">{t.name}</span>
                   {!t.spec.enabled && <Tag>已停用</Tag>}
+                  {clash.names.has(t.name) && <Tag tone="danger">撞车</Tag>}
                   {t.migrating && <Tag tone="info">迁移中</Tag>}
                 </div>
               ),
@@ -550,9 +602,9 @@ function TaskOverview({
   return (
     <div className="space-y-3">
       {clashGroups.length > 0 && (
-        <Notice kind="warn">
+        <div className="rounded-xl border border-dashed px-4 py-2.5 text-body text-muted-foreground">
           同机撞车：{clashGroups.map((g) => `${g.server} ${String(g.hour).padStart(2, "0")}:00 同时跑 ${g.names.join("、")}`).join("；")}
-        </Notice>
+        </div>
       )}
       <Panel className="p-5 text-body overflow-x-auto">
         <div className="grid min-w-[42rem] grid-cols-[8rem_minmax(0,1fr)] gap-x-3">

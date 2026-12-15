@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { EyeIcon, HistoryIcon, RotateCcwIcon } from "lucide-react";
+import { EyeIcon, RotateCcwIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock } from "@/components/CodeHighlight";
-import { ServerTag, ago } from "@/components/common";
+import { ago } from "@/components/common";
 import { Tip } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -57,9 +57,8 @@ function DeploymentsHistory({ name }: { name: string }) {
     <>
       <Card className="gap-0">
         <CardHeader className="px-5 pt-4 pb-2">
-          <CardTitle className="text-title flex items-center gap-1.5">
-            <HistoryIcon className="size-4 text-muted-foreground" />
-            <span>部署记录与版本回滚（{data.length}）</span>
+          <CardTitle className="text-title">
+            部署记录与版本回滚（{data.length}）
           </CardTitle>
         </CardHeader>
         <CardContent className="px-5 pb-4 divide-y text-body">
@@ -103,7 +102,7 @@ function DeploymentsHistory({ name }: { name: string }) {
                         <span>{ago(d.created_at)}</span>
                       </Tip>
                       <span>·</span>
-                      <ServerTag name={d.server} />
+                      <span className="font-mono">{d.server}</span>
                       <span>·</span>
                       <span>
                         指纹 <code className="font-mono">{d.hash.slice(0, 10)}</code>

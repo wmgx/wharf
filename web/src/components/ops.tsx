@@ -71,7 +71,7 @@ export const serverOps: Op<ServerView>[] = [
   { id: "prune", label: "预览磁盘清理", icon: Trash2Icon, group: "more", show: (s) => s.online, run: (s, c) => c.actions.prune(s.name) },
 ];
 
-export function OpMenu<T>({ ops, target, label, size = "icon" }: { ops: Op<T>[]; target: T; label: string; size?: "icon" | "icon-sm" }) {
+export function OpMenu<T>({ ops, target, label, size = "icon", variant = "ghost" }: { ops: Op<T>[]; target: T; label: string; size?: "icon" | "icon-sm"; variant?: "ghost" | "outline" }) {
   const ctx = useOpCtx();
   const visible = ops.filter((op) => !op.show || op.show(target, ctx));
   const regular = visible.filter((op) => op.group !== "danger");
@@ -79,7 +79,7 @@ export function OpMenu<T>({ ops, target, label, size = "icon" }: { ops: Op<T>[];
   if (!visible.length) return null;
   return (
     <DropdownMenu modal={false}>
-      <Tip text={label}><DropdownMenuTrigger asChild><Button variant="outline" size={size} aria-label={label}><EllipsisIcon /></Button></DropdownMenuTrigger></Tip>
+      <Tip text={label}><DropdownMenuTrigger asChild><Button variant={variant} size={size} className={variant === "ghost" ? "text-muted-foreground" : undefined} aria-label={label}><EllipsisIcon /></Button></DropdownMenuTrigger></Tip>
       <DropdownMenuContent align="end">
         {regular.map((op) => <DropdownMenuItem key={op.id} onSelect={() => op.run(target, ctx)}><op.icon />{op.label}</DropdownMenuItem>)}
         {regular.length > 0 && danger.length > 0 && <DropdownMenuSeparator />}
@@ -94,8 +94,8 @@ export function OpBar<T>({ ops, target, label }: { ops: Op<T>[]; target: T; labe
   const main = ops.filter((op) => op.group === "main" && (!op.show || op.show(target, ctx)));
   return (
     <>
-      {main.map((op, i) => <Button key={op.id} variant={i === 0 && op.id !== "restart" ? "default" : "outline"} onClick={() => op.run(target, ctx)}><op.icon />{op.label}</Button>)}
-      <OpMenu ops={ops.filter((op) => op.group !== "main")} target={target} label={label} />
+      {main.map((op, i) => <Button key={op.id} variant={i === 0 && op.id !== "restart" && op.id !== "run" ? "default" : "outline"} onClick={() => op.run(target, ctx)}><op.icon />{op.label}</Button>)}
+      <OpMenu ops={ops.filter((op) => op.group !== "main")} target={target} label={label} variant="outline" />
     </>
   );
 }

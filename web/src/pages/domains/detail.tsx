@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLinkIcon, Loader2Icon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowRightIcon, ExternalLinkIcon, Loader2Icon, PlusIcon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -8,9 +9,11 @@ import { useActions } from "@/components/actions";
 import { AddAlias } from "@/components/add-alias";
 import { AddRedirect } from "@/components/add-redirect";
 import { FORM_SECTION, AnchorSettingsLayout } from "@/components/AnchorSettingsLayout";
+import { AppSelect } from "@/components/AppSelect";
+import { CodeBlock as JsonCodeBlock } from "@/components/CodeHighlight";
 import { CodeBlock, ErrorNote, SectionTitle, StatusBadge, ago } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
-import { Field, Line, Picker, monoInput } from "@/components/fields";
+import { Field, Line, Segmented, monoInput } from "@/components/fields";
 import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
 import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
@@ -767,24 +770,6 @@ function DomainDetailContent({
               </div>
             ))}
           </dl>
-          <div className="border-t px-5 py-2.5 flex flex-wrap items-center gap-3 text-meta text-muted-foreground">
-            {!isRedirect && (
-              <button
-                type="button"
-                className="hover:text-foreground transition-colors cursor-pointer"
-                onClick={() => setAliasOpen(true)}
-              >
-                + 加别名
-              </button>
-            )}
-            <button
-              type="button"
-              className="hover:text-foreground transition-colors cursor-pointer"
-              onClick={() => setRedirectOpen(true)}
-            >
-              + 跳转到这里
-            </button>
-          </div>
         </Card>
 
         <Card className="gap-0">
@@ -956,16 +941,71 @@ function DomainDetailContent({
     </div>
   );
 
-  const settingsBody = (
-    <AnchorSettingsLayout
-      sections={[
-        ...(isRedirect ? [] : [{ id: "paths", label: "按路径转发" }]),
-        { id: "gateway", label: "入口与网络" },
-        { id: "protect", label: "防护与限速" },
-        ...(isRedirect ? [] : [{ id: "caddy", label: "Caddy 配置" }]),
-        { id: "danger", label: "删除" },
-      ]}
-    >
+  const [settingsMode, setSettingsMode] = useState<"form" | "json">("form");
+  const [toolsEl, setToolsEl] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (fullPage && tab === "settings") {
+      setToolsEl(document.getElementById("detail-tab-tools"));
+    }
+  }, [fullPage, tab]);
+
+  const settingsTools =
+    fullPage && tab === "settings" && toolsEl
+      ? createPortal(
+          <Segmented
+            value={settingsMode}
+            onChange={setSettingsMode}
+            options={[
+              ["form", "表单"],
+              ["json", "JSON"],
+            ]}
+          />,
+          toolsEl,
+        )
+      : null;
+
+  const settingsBody = settingsMode === "json" ? (
+    <>
+      {settingsTools}
+      <Panel>
+        <div className="flex items-center justify-between border-b px-4 py-2.5 text-body">
+          <span className="font-mono text-meta text-muted-foreground">
+            {route.spec.hostname}.json
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground"
+            onClick={() => {
+              navigator.clipboard?.writeText(JSON.stringify(nextSpec(), null, 2));
+              toast.success("已复制");
+            }}
+          >
+            复制 JSON
+          </Button>
+        </div>
+        <div className="p-3">
+          <JsonCodeBlock
+            lang="json"
+            code={JSON.stringify(nextSpec(), null, 2)}
+            maxHeightClass="max-h-[70vh]"
+          />
+        </div>
+      </Panel>
+    </>
+  ) : (
+    <>
+      {settingsTools}
+      <AnchorSettingsLayout
+        sections={[
+          ...(isRedirect ? [] : [{ id: "paths", label: "按路径转发" }]),
+          { id: "gateway", label: "入口与网络" },
+          { id: "protect", label: "防护与限速" },
+          ...(isRedirect ? [] : [{ id: "caddy", label: "Caddy 配置" }]),
+          { id: "danger", label: "删除" },
+        ]}
+      >
       {!isRedirect && (
         <section id="paths" className={FORM_SECTION}>
           <SectionTitle
@@ -980,44 +1020,48 @@ function DomainDetailContent({
           >
             按路径转发
           </SectionTitle>
-          {tunnel ? (
-            <p className="text-sm text-muted-foreground">隧道入口不支持按路径转发</p>
-          ) : forwards.length ? (
-            <Rows>
-              {[...forwards]
-                .sort((a, b) => a.path.localeCompare(b.path))
-                .map((f) => (
-                  <Row key={f.path}>
-                    <span className="shrink-0 font-mono text-xs">{f.path}</span>
-                    <span className="text-muted-foreground">→</span>
-                    <span className="min-w-0 flex-1 break-all font-mono text-xs">{pathText(f)}</span>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      onClick={() => setForwards(forwards.filter((v) => v.path !== f.path))}
-                    >
-                      移除
-                    </Button>
-                  </Row>
-                ))}
-            </Rows>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              所有路径都转给{target.kind === "service" ? "这个服务" : "这个地址"}
-            </p>
-          )}
+          <Panel className="text-body">
+            {tunnel ? (
+              <div className="px-5 py-4 text-muted-foreground">隧道入口不支持按路径转发</div>
+            ) : forwards.length ? (
+              <div className="divide-y">
+                {[...forwards]
+                  .sort((a, b) => a.path.localeCompare(b.path))
+                  .map((f) => (
+                    <div key={f.path} className="flex items-center gap-3 px-5 py-3">
+                      <span className="shrink-0 font-mono text-meta">{f.path}</span>
+                      <span className="text-muted-foreground">→</span>
+                      <span className="min-w-0 flex-1 break-all font-mono text-meta">{pathText(f)}</span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="text-muted-foreground"
+                        onClick={() => setForwards(forwards.filter((v) => v.path !== f.path))}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <div className="px-5 py-4 text-muted-foreground">
+                所有路径都转给{target.kind === "service" ? "这个服务" : "这个地址"}
+              </div>
+            )}
+          </Panel>
         </section>
       )}
 
       <section id="gateway" className={FORM_SECTION}>
         <SectionTitle>入口与网络</SectionTitle>
         <Panel className="divide-y text-body">
-          <div className="p-5 grid gap-4">
+          <div className="px-5 py-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="入口" htmlFor="route-gateway">
-              <Picker
+              <AppSelect
                 id="route-gateway"
                 value={gw}
-                onChange={setGw}
+                onValueChange={setGw}
+                className="w-full"
                 options={status.gateways.map((g) => {
                   const off =
                     g.spec.kind === "cloudflare_tunnel" &&
@@ -1025,23 +1069,22 @@ function DomainDetailContent({
                     blockers.length > 0;
                   return {
                     value: g.name,
-                    label: g.name,
+                    label: `${g.name} · ${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}`,
                     disabled: off,
-                    hint: off
-                      ? `不支持：${blockers.join("、")}`
-                      : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}`,
+                    hint: off ? `不支持：${blockers.join("、")}` : undefined,
                   };
                 })}
               />
             </Field>
             {(choices.length > 0 || route.spec.backup_gateway) && (
               <Field label="备用入口" htmlFor="backup-gateway">
-                <Picker
+                <AppSelect
                   id="backup-gateway"
-                  value={backupNow}
-                  onChange={setBackup}
+                  value={backupNow || "__none__"}
+                  onValueChange={(v) => setBackup(v === "__none__" ? "" : v)}
+                  className="w-full"
                   options={[
-                    { value: "", label: "无" },
+                    { value: "__none__", label: "无" },
                     ...choices.map((g) => {
                       const off =
                         g.spec.kind === "cloudflare_tunnel" &&
@@ -1180,8 +1223,17 @@ function DomainDetailContent({
           </Button>
         </Panel>
       </section>
-    </AnchorSettingsLayout>
+      </AnchorSettingsLayout>
+    </>
   );
+
+  const pageOps = [
+    ...routeOps,
+    ...(!isRedirect
+      ? [{ id: "alias", label: "加别名", icon: PlusIcon, group: "more" as const, run: () => setAliasOpen(true) }]
+      : []),
+    { id: "redirect", label: "跳转到这里", icon: ArrowRightIcon, group: "more" as const, run: () => setRedirectOpen(true) },
+  ];
 
   return (
     <div className={fullPage ? "space-y-4" : "flex flex-1 flex-col overflow-hidden"}>
@@ -1237,7 +1289,7 @@ function DomainDetailContent({
                   </a>
                 </Button>
               )}
-              <OpBar ops={routeOps} target={route} label={`${route.spec.hostname} 的操作`} />
+              <OpBar ops={pageOps} target={route} label={`${route.spec.hostname} 的操作`} />
             </div>
           </div>
           <Tabs value={tab} onValueChange={(v) => setTab(v as DomTab)}>
@@ -1249,6 +1301,7 @@ function DomainDetailContent({
                 <span>设置</span>
                 {changed && <span className="ml-1.5 size-1.5 rounded-full bg-primary" />}
               </TabsTrigger>
+              <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
             </TabsList>
           </Tabs>
         </StickyHead>
@@ -1267,7 +1320,11 @@ function DomainDetailContent({
           <TabsContent value="access" className="mt-0">
             {accessBody}
           </TabsContent>
-          <TabsContent value="settings" className="mt-0">
+          <TabsContent
+            value="settings"
+            forceMount
+            className={tab === "settings" ? "mt-0" : "hidden"}
+          >
             {settingsBody}
           </TabsContent>
         </Tabs>

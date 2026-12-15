@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { RefreshCwIcon } from "lucide-react";
+import { PlusIcon, RefreshCwIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Dot, Notice, ago, serviceTone } from "@/components/common";
 import { ObjectIssues } from "@/components/issues";
@@ -19,6 +19,7 @@ export function Overview({
   loading,
   onRefresh,
   onSettings,
+  onDeploy,
 }: {
   server: ServerView;
   status: Status;
@@ -27,6 +28,7 @@ export function Overview({
   loading: boolean;
   onRefresh?: () => void;
   onSettings?: () => void;
+  onDeploy?: () => void;
 }) {
   const name = server.name;
   const r = server.report;
@@ -140,7 +142,7 @@ export function Overview({
                 </Button>
               )}
             </div>
-            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-5 pb-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 px-5 pb-4">
               {healthItems.map((x) => (
                 <div key={x.label} className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -172,7 +174,7 @@ export function Overview({
                 )}
               </div>
             </div>
-            <div className="grid grid-cols-2 @[42rem]:grid-cols-4 gap-3 px-5 pb-5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 px-5 pb-5">
               <Stat
                 label="CPU"
                 value={info ? `负载 ${info.load[0].toFixed(2)}` : undefined}
@@ -228,6 +230,18 @@ export function Overview({
               <h2 className="text-title font-semibold">
                 服务（{services.length + gateways.length + direct.length}）
               </h2>
+              {onDeploy && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-muted-foreground -mr-2"
+                  onClick={onDeploy}
+                >
+                  <PlusIcon className="size-3.5" />
+                  部署
+                </Button>
+              )}
             </div>
             {services.length + gateways.length + direct.length === 0 ? (
               <div className="px-5 pb-4 text-body text-muted-foreground">还没有服务</div>
@@ -335,7 +349,7 @@ export function Overview({
                 ] as [string, ReactNode][]
               ).map(([k, v]) => (
                 <div key={k} className="flex items-start justify-between gap-4 py-2">
-                  <dt className="text-muted-foreground shrink-0">{k}</dt>
+                  <dt className="text-muted-foreground shrink-0 whitespace-nowrap">{k}</dt>
                   <dd className="text-right min-w-0">{v}</dd>
                 </div>
               ))}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArchiveIcon, CheckCircle2Icon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { ArchiveIcon, BotIcon, CheckCircle2Icon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -419,20 +419,27 @@ export function NotesPage() {
                 setQuery("");
               }}>未完成交接 {openHandoffs}</Button>
             )}
-            <Button type="button" variant="outline" onClick={() => openNew("handoff")}>
+            <Button type="button" variant="outline" size="sm" onClick={() => openNew("handoff")}>
+              <PlusIcon className="size-3.5" />
               记交接
             </Button>
-            <Button type="button" onClick={() => openNew(kindFilter === "all" ? "decision" : kindFilter)}>
-              <PlusIcon className="size-4" />
+            <Button type="button" size="sm" onClick={() => openNew(kindFilter === "all" ? "decision" : kindFilter)}>
+              <PlusIcon className="size-3.5" />
               新建记录
             </Button>
           </>
         }
       />
 
-      <Panel className="p-4 space-y-2 text-body">
+      <Panel className="px-4 py-3 space-y-2 text-body">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-title font-semibold">AI 开局会读到的</span>
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <BotIcon className="size-3.5 text-primary" />
+            <span>
+              AI 开局会读到的
+              {brief?.handoffs?.length ? `（${brief.handoffs.length} 条）` : ""}
+            </span>
+          </span>
           <div className="flex items-center gap-2 text-meta text-muted-foreground">
             {openHandoffs > 0 && <span>未关闭交接 {openHandoffs} 条</span>}
             {globalNote?.updated_at && <span>全局备忘更新于 {ago(globalNote.updated_at)}</span>}
@@ -440,7 +447,7 @@ export function NotesPage() {
         </div>
         <ResourceNote path="/api/note" value={globalNote?.note ?? brief?.global_note ?? undefined} />
         {(brief?.handoffs?.length ?? 0) > 0 && (
-          <div className="border-t pt-2 space-y-1">
+          <div className="divide-y border-t pt-1">
             {(brief?.handoffs ?? []).slice(0, 5).map((h) => (
               <button
                 key={h.id}
@@ -450,10 +457,10 @@ export function NotesPage() {
                   setStatusFilter("active");
                   setQuery("");
                 }}
-                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-accent transition-colors cursor-pointer"
+                className="flex w-full items-center justify-between gap-2 py-1.5 text-left text-meta hover:text-foreground transition-colors cursor-pointer"
               >
                 <span className="truncate font-medium text-foreground">{h.summary}</span>
-                <span className="shrink-0 text-meta text-muted-foreground">{ago(h.updated_at)}</span>
+                <span className="shrink-0 text-muted-foreground">{ago(h.updated_at)}</span>
               </button>
             ))}
           </div>
@@ -461,28 +468,6 @@ export function NotesPage() {
       </Panel>
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="max-w-full overflow-x-auto">
-          <Segmented
-            value={kindFilter}
-            onChange={setKindFilter}
-            options={[
-              ["all", "全部"],
-              ["handoff", "交接"],
-              ["decision", "决策"],
-              ["incident", "事故"],
-              ["hint", "排障提示"],
-            ]}
-          />
-        </div>
-        <Segmented
-          value={statusFilter}
-          onChange={setStatusFilter}
-          options={[
-            ["active", "进行中"],
-            ["archived", "已归档"],
-            ["all", "全部状态"],
-          ]}
-        />
         <div className="relative w-full sm:w-72">
           <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
           <Input
@@ -493,19 +478,45 @@ export function NotesPage() {
             className="h-8 pl-8 text-body"
           />
         </div>
+        <AppSelect
+          ariaLabel="按类型筛选"
+          value={kindFilter}
+          onValueChange={(v) => setKindFilter(v as "all" | KbKind)}
+          className="w-28"
+          options={[
+            { value: "all", label: "全部类型" },
+            { value: "handoff", label: "交接" },
+            { value: "decision", label: "决策" },
+            { value: "incident", label: "事故" },
+            { value: "hint", label: "排障提示" },
+          ]}
+        />
+        <AppSelect
+          ariaLabel="按状态筛选"
+          value={statusFilter}
+          onValueChange={(v) => setStatusFilter(v as FilterStatus)}
+          className="w-28"
+          options={[
+            { value: "active", label: "进行中" },
+            { value: "archived", label: "已归档" },
+            { value: "all", label: "全部状态" },
+          ]}
+        />
       </div>
 
       <ErrorNote error={hintsError} />
 
       {rows.length === 0 ? (
-        <EmptyState
-          title="没有匹配的备忘记录"
-          action={
-            <Button type="button" variant="outline" size="sm" onClick={() => openNew("handoff")}>
-              新建一条
-            </Button>
-          }
-        />
+        <Panel className="py-10">
+          <EmptyState
+            title="没有匹配的备忘记录"
+            action={
+              <Button type="button" variant="outline" size="sm" onClick={() => openNew("handoff")}>
+                新建一条
+              </Button>
+            }
+          />
+        </Panel>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-stretch">
           {rows.map((item) => {

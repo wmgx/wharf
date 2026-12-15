@@ -255,7 +255,13 @@ function UpgradePanel() {
           </div>
           <Facts
             items={[
-              ["版本 / PID", <span className="font-mono">{coreStatus.version} (pid {coreStatus.pid})</span>],
+              [
+                "版本 / PID",
+                <span className="font-mono">
+                  {coreStatus.version}
+                  {coreStatus.pid != null ? ` (pid ${coreStatus.pid})` : ""}
+                </span>,
+              ],
               ["运行时间", `${Math.floor(coreStatus.uptime_secs / 3600)}h ${Math.floor((coreStatus.uptime_secs % 3600) / 60)}m`],
               ["在线节点", `${coreStatus.connections?.online_agents ?? 0} / ${coreStatus.connections?.total_agents ?? 0}`],
               ["数据库体积", fmtBytes((coreStatus.storage?.db_bytes ?? 0) + (coreStatus.storage?.wal_bytes ?? 0))],

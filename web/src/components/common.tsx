@@ -311,18 +311,18 @@ export function CopyButton({ text, className }: { text: string; className?: stri
 export function OpenLink({ value, label, className }: { value: string; label?: ReactNode; className?: string }) {
   const href = /^https?:\/\//.test(value) ? value : /^[\d.]+:\d+$|^\[.*\]:\d+$|^localhost:/.test(value) ? `http://${value}` : `https://${value}`;
   return (
-    <span className={cn("group/open inline-flex min-w-0 max-w-full items-center gap-0.5", className)}>
+    <span className={cn("group/open inline-flex min-w-0 max-w-full items-center gap-0.5 text-primary", className)}>
       <a
         href={href}
         target="_blank"
         rel="noreferrer"
         onClick={(e) => e.stopPropagation()}
-        className="inline-flex min-w-0 items-center gap-1 truncate hover:text-primary hover:underline underline-offset-2"
+        className="inline-flex min-w-0 items-center gap-1 truncate hover:underline underline-offset-2"
       >
         <span className="truncate" title={value}>{label ?? value}</span>
-        <ArrowUpRightIcon className="size-3.5 shrink-0 opacity-60" />
+        <ArrowUpRightIcon className="size-3 shrink-0 opacity-80" />
       </a>
-      <CopyButton text={value.replace(/^https?:\/\//, "")} className="opacity-60 group-hover/open:opacity-100" />
+      <CopyButton text={value.replace(/^https?:\/\//, "")} className="opacity-0 group-hover/open:opacity-100 focus-visible:opacity-100 transition-opacity" />
     </span>
   );
 }

@@ -2,15 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { ApiError, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ErrorNote, SectionTitle, StatusBadge } from "@/components/common";
+import { ErrorNote, StatusBadge } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
-import { Line } from "@/components/fields";
-import { Panel } from "@/components/kit";
 import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { StickyHead } from "@/components/StickyHead";
 import { Tag } from "@/components/StatusBits";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
@@ -137,6 +134,7 @@ export function TaskDetail() {
                 <span className="ml-1.5 size-1.5 rounded-full bg-primary" />
               )}
             </TabsTrigger>
+            <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
           </TabsList>
         </Tabs>
       </StickyHead>
@@ -157,33 +155,19 @@ export function TaskDetail() {
           forceMount
           className={tab === "settings" ? "mt-0" : "hidden"}
         >
-          <div className="space-y-8">
-            <TaskForm
-              ref={formRef}
-              key={`${task.name}-${task.updated_at}`}
-              task={task}
-              taken={[task.name]}
-              onDirtyChange={setDirtySections}
-              onSaved={() => {
-                setDirtySections([]);
-                refresh();
-              }}
-            />
-            <section>
-              <SectionTitle>危险操作</SectionTitle>
-              <Panel className="border-destructive/30 divide-y text-body">
-                <Line label="删除任务">
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => actions.removeTask(name)}
-                  >
-                    删除
-                  </Button>
-                </Line>
-              </Panel>
-            </section>
-          </div>
+          <TaskForm
+            ref={formRef}
+            key={`${task.name}-${task.updated_at}`}
+            task={task}
+            active={tab === "settings"}
+            taken={[task.name]}
+            onDirtyChange={setDirtySections}
+            onDelete={() => actions.removeTask(name)}
+            onSaved={() => {
+              setDirtySections([]);
+              refresh();
+            }}
+          />
         </TabsContent>
       </Tabs>
     </div>

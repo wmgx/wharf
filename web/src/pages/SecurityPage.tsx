@@ -20,7 +20,7 @@ import { ExternalServices } from "@/pages/settings/external-status";
 import { Secrets } from "@/pages/settings/secrets";
 import { ShareDomains } from "@/pages/settings/share-domains";
 import { Tokens } from "@/pages/settings/tokens";
-import type { VarView } from "@/types";
+import type { SecretView, VarView } from "@/types";
 
 interface RegistryCredRow {
   host: string;
@@ -31,9 +31,14 @@ interface RegistryCredRow {
   updated_at: string;
 }
 
-function VarsPanel() {
+function VarsPanel({
+  poll,
+}: {
+  poll?: { data: VarView[] | null; error: unknown; refresh: () => void };
+} = {}) {
   const actions = useActions();
-  const { data, error, refresh } = usePoll<VarView[]>("/api/vars", 30000);
+  const own = usePoll<VarView[]>(poll ? null : "/api/vars", 30000);
+  const { data, error, refresh } = poll ?? own;
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ name: string; value: string; fresh: boolean } | null>(
     null,
@@ -359,6 +364,13 @@ export function SecurityPage() {
     setSp(next === "secrets" ? {} : { tab: next }, { replace: true });
   };
 
+  const secretsPoll = usePoll<SecretView[]>(tab === "secrets" ? "/api/secrets" : null, 30000);
+  const varsPoll = usePoll<VarView[]>(tab === "secrets" ? "/api/vars" : null, 30000);
+  const secCount = secretsPoll.data
+    ? secretsPoll.data.filter((x) => !x.system && !x.managed).length
+    : null;
+  const varCount = varsPoll.data ? varsPoll.data.length : null;
+
   return (
     <div className="space-y-5">
       <PageHeader title="凭据与密钥">
@@ -377,11 +389,11 @@ export function SecurityPage() {
             value={secretSub}
             onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
             options={[
-              ["secrets", "加密密钥库"],
-              ["vars", "全局变量"],
+              ["secrets", secCount != null ? `加密密钥库（${secCount}）` : "加密密钥库"],
+              ["vars", varCount != null ? `全局变量（${varCount}）` : "全局变量"],
             ]}
           />
-          {secretSub === "secrets" ? <Secrets /> : <VarsPanel />}
+          {secretSub === "secrets" ? <Secrets poll={secretsPoll} /> : <VarsPanel poll={varsPoll} />}
         </TabsContent>
         <TabsContent value="tokens" className="mt-0">
           <Tokens />

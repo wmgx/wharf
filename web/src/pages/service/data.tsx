@@ -13,6 +13,9 @@ import type { ServiceView } from "@/types";
 export function DataTab({ svc }: { svc: ServiceView }) {
   const [params, setParams] = useSearchParams();
   const sub = params.get("sub") === "backup" ? "backup" : "files";
+  const hasData =
+    Boolean(svc.spec.volumes?.some((v) => !v.from_service)) ||
+    "compose" in svc.spec.source;
 
   return (
     <div className="space-y-4">
@@ -36,7 +39,9 @@ export function DataTab({ svc }: { svc: ServiceView }) {
           <section>
             <SectionTitle count={svc.data?.length}>挂载目录</SectionTitle>
             {!svc.data?.length ? (
-              <EmptyState title="该服务没有声明数据卷" />
+              <div className="rounded-xl border bg-card">
+                <EmptyState title="该服务没有声明数据卷" />
+              </div>
             ) : (
               <Rows>
                 {svc.data.map((m, i) => (
@@ -65,10 +70,12 @@ export function DataTab({ svc }: { svc: ServiceView }) {
         </div>
       ) : (
         <div className="space-y-5">
-          <section>
-            <SectionTitle>自动备份策略</SectionTitle>
-            <ServiceChecks svc={svc} kind="backup" />
-          </section>
+          {hasData && (
+            <section>
+              <SectionTitle>自动备份策略</SectionTitle>
+              <ServiceChecks svc={svc} kind="backup" />
+            </section>
+          )}
           <section>
             <SectionTitle>快照与恢复</SectionTitle>
             <Backups svc={svc} />

@@ -109,7 +109,6 @@ export function ServiceDomainsTab({
       {view === "shares" ? (
         <Section
           title="临时分享"
-          count={shares.length}
           isEmpty={shares.length === 0}
           emptyText="无"
           action={
@@ -214,7 +213,6 @@ export function ServiceDomainsTab({
           <div className="lg:col-span-2 min-w-0 space-y-4">
             <Section
               title="域名"
-              count={routes.length}
               isEmpty={routes.length === 0}
               emptyText="无"
               action={
@@ -313,7 +311,6 @@ export function ServiceDomainsTab({
           <div className="min-w-0 space-y-4">
             <Section
               title="应用账号与代登录"
-              count={svcAccounts.length}
               isEmpty={svcAccounts.length === 0}
               emptyText="无"
               action={
@@ -354,7 +351,6 @@ export function ServiceDomainsTab({
 
             <Section
               title="四层转发"
-              count={forwards.length}
               isEmpty={forwards.length === 0}
               emptyText="无"
               action={

@@ -73,12 +73,12 @@ type SvcTab =
 
 const TABS: { id: SvcTab; label: string }[] = [
   { id: "overview", label: "概览" },
-  { id: "domains", label: "域名与访问" },
+  { id: "domains", label: "域名" },
   { id: "logs", label: "日志" },
   { id: "metrics", label: "监控" },
-  { id: "terminal", label: "终端" },
-  { id: "data", label: "数据" },
   { id: "history", label: "历史" },
+  { id: "data", label: "数据" },
+  { id: "terminal", label: "终端" },
   { id: "settings", label: "设置" },
 ];
 

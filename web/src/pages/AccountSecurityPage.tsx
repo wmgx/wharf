@@ -446,6 +446,7 @@ export function AccountSecurityPage() {
         <ErrorNote error={sesError || sesFailure} />
         {sessions && (
           <DataTable
+            fill={false}
             title={`活跃登录会话（${sessions.length}）`}
             actions={
               <Button
@@ -563,17 +564,12 @@ export function AccountSecurityPage() {
 
       <Card className="gap-0 border-destructive/30">
         <CardHeader className="px-5 pt-4 pb-2">
-          <CardTitle className="text-body font-medium text-destructive">紧急处置</CardTitle>
+          <CardTitle className="text-body font-medium text-destructive">危险区</CardTitle>
         </CardHeader>
         <CardContent className="px-5 pb-4 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-body text-muted-foreground">
-              所有网页会话、API 访问令牌和门禁凭证将立即失效
-            </span>
-            <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
-              作废全部登录凭证
-            </Button>
-          </div>
+          <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
+            作废全部登录凭证
+          </Button>
           <ErrorNote error={revokeAllErr} />
         </CardContent>
       </Card>

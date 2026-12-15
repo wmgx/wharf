@@ -173,31 +173,35 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
 
   return (
     <div className="space-y-4">
-      <Panel className="flex flex-wrap items-center gap-3 p-4">
+      <Panel className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="min-w-0 flex-1 basis-full sm:basis-0">
-          <div className="flex items-center gap-2 text-base font-medium">
-            <Dot tone={tone} />
-            <span>{text}</span>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-body">
+            <span className="inline-flex items-center gap-2 font-medium text-foreground">
+              <Dot tone={tone} />
+              <span>{text}</span>
+            </span>
+            <span className="text-meta text-muted-foreground">
+              · {latest ? `上次检查 ${ago(latest)}` : "还没检查过"}
+            </span>
           </div>
           {descriptions.length > 0 && (
-            <details className="mt-1 text-sm">
+            <details className="mt-1 text-meta">
               <summary className="cursor-pointer text-muted-foreground">异常方向 {descriptions.length} 个</summary>
               <ul className="mt-1 max-h-32 overflow-y-auto wrap-anywhere">
                 {descriptions.map((item) => <li key={item}>{item}</li>)}
               </ul>
             </details>
           )}
-          <div className="mt-1 text-sm text-muted-foreground">
-            {latest ? `上次检查 ${ago(latest)}` : "还没检查过"}
-          </div>
         </div>
-        <Button variant="outline" size="sm" onClick={() => setSetup(true)}>
-          组网设置
-        </Button>
-        <Button variant="outline" size="sm" disabled={checking} onClick={check}>
-          <RadarIcon className="size-3.5" />
-          {checking ? "检查中…" : "重新检查"}
-        </Button>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button variant="outline" size="sm" onClick={() => setSetup(true)}>
+            组网设置
+          </Button>
+          <Button variant="outline" size="sm" disabled={checking} onClick={check}>
+            <RadarIcon className="size-3.5" />
+            {checking ? "检查中…" : "重新检查"}
+          </Button>
+        </div>
       </Panel>
 
       <Card className="gap-0">

@@ -1,6 +1,6 @@
 import { PlusIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
-import { CardsSkeleton, Empty, ServerTag, StatusBadge, liveTone } from "@/components/common";
+import { CardsSkeleton, Empty, StatusBadge, liveTone } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,7 +30,7 @@ export function Entries() {
   const cols: Col<GatewayView>[] = [
     {
       key: "name",
-      header: "入口",
+      header: "网关",
       cell: (g) => (
         <div className="flex items-center gap-1.5 font-mono">
           <span className="font-medium">{g.name}</span>
@@ -41,25 +41,22 @@ export function Entries() {
     {
       key: "kind",
       header: "类型",
-      show: "hidden md:table-cell",
-      cell: (g) =>
-        g.spec.kind === "cloudflare_tunnel"
-          ? "Cloudflare 隧道"
-          : `Caddy · ${tlsText[g.spec.tls ?? "auto"]}`,
+      cell: (g) => {
+        const { tone } = liveTone(g.live);
+        return (
+          <StatusBadge tone={tone}>
+            {g.spec.kind === "cloudflare_tunnel"
+              ? "Cloudflare 隧道"
+              : `Caddy · ${tlsText[g.spec.tls ?? "auto"]}`}
+          </StatusBadge>
+        );
+      },
     },
     {
       key: "server",
-      header: "所在",
+      header: "所在服务器",
       show: "hidden md:table-cell",
-      cell: (g) => <ServerTag name={g.spec.server} />,
-    },
-    {
-      key: "state",
-      header: "状态",
-      cell: (g) => {
-        const { tone, text } = liveTone(g.live);
-        return <StatusBadge tone={tone}>{text}</StatusBadge>;
-      },
+      cell: (g) => <span className="font-mono text-meta text-muted-foreground">{g.spec.server}</span>,
     },
     {
       key: "routes",

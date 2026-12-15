@@ -59,8 +59,6 @@ export function DomainList({
   const [problems, setProblems] = useState(false);
   const gateway = params.get("gateway") ?? "";
 
-  const shareCount = status.routes.filter(isShare).length;
-
   const rows = useMemo<DomainRow[]>(() => {
     const regularRoutes: DomainRow[] = status.routes
       .filter((r) => kind === "all" || !isShare(r))
@@ -144,7 +142,7 @@ export function DomainList({
               ["all", "全部"],
               ["domains", "域名"],
               ["dns", "仅 DNS"],
-              ["shares", shareCount > 0 ? `临时分享 ${shareCount}` : "临时分享"],
+              ["shares", "临时分享"],
             ]}
           />
         </div>
@@ -318,7 +316,7 @@ export function DomainList({
             ["all", "全部"],
             ["domains", "域名"],
             ["dns", "仅 DNS"],
-            ["shares", shareCount > 0 ? `临时分享 ${shareCount}` : "临时分享"],
+            ["shares", "临时分享"],
           ]}
         />
         <div className="relative w-full sm:w-72">

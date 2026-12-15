@@ -23,7 +23,7 @@ import { AppAccounts } from "@/pages/settings/app-accounts";
 import { Oidc } from "@/pages/settings/oidc";
 import { useStatus } from "@/status";
 import type { GateKeyView, GatePassCreated, GatePassView, RouteView } from "@/types";
-import type { SsoKeysStatusView, SsoRotateKeysResult, SsoTestAllResult } from "@/types.gen";
+import type { AppAccountView, SsoKeysStatusView, SsoRotateKeysResult, SsoTestAllResult } from "@/types.gen";
 
 type GateSub = "accounts" | "keys" | "passes" | "oidc";
 
@@ -537,6 +537,10 @@ export function DomainGatePanel() {
     setSp(p, { replace: true });
   };
 
+  const { data: accData } = usePoll<AppAccountView[]>("/api/sso/accounts", 30000);
+  const { data: keysData } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
+  const { data: passesData } = usePoll<GatePassView[]>("/api/gate/passes", 30000);
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -544,9 +548,9 @@ export function DomainGatePanel() {
           value={sub}
           onChange={setSub}
           options={[
-            ["accounts", "应用账号"],
-            ["keys", "门禁密钥"],
-            ["passes", "通行链接"],
+            ["accounts", accData ? `应用账号（${accData.length}）` : "应用账号"],
+            ["keys", keysData ? `门禁密钥（${keysData.length}）` : "门禁密钥"],
+            ["passes", passesData ? `通行链接（${passesData.length}）` : "通行链接"],
             ["oidc", "OIDC"],
           ]}
         />
