@@ -21,7 +21,7 @@ import {
   WrenchIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { useActions } from "@/components/actions";
@@ -120,7 +120,6 @@ export function ServiceDetail() {
 
 function ServiceDetailBody({ svc }: { svc: ServiceView }) {
   const [params, setParams] = useSearchParams();
-  const navigate = useNavigate();
   const { status } = useStatus();
   const actions = useActions();
   const { guardedNavigate, setNewService, setActiveDraft } = useShell();
@@ -618,6 +617,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   )}
                 </TabsTrigger>
               ))}
+              <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
             </TabsList>
         </StickyHead>
 
@@ -638,7 +638,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
             shares={shares}
             onAddRoute={() => setAddRouteOpen(true)}
             onOpenRoute={(hostname) =>
-              navigate(`/domains/${encodeURIComponent(hostname)}`)
+              guardedNavigate(`/domains/${encodeURIComponent(hostname)}`)
             }
           />
         </TabsContent>
@@ -663,7 +663,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           <TerminalTab svc={svc} />
         </TabsContent>
 
-        <TabsContent value="settings">
+        <TabsContent value="settings" forceMount className={tab === "settings" ? undefined : "hidden"}>
           <ServiceSettingsTab
             svc={svc}
             active={tab === "settings"}

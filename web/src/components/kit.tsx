@@ -1,5 +1,5 @@
 import { draftPatch } from "@/lib/draft";
-import { Children, Fragment, useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { Children, Fragment, useCallback, useEffect, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useClickable } from "@/components/common";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
@@ -126,12 +126,19 @@ export function useDraft<T extends object>(current: T) {
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
   }, [current]);
-  const patch = draftPatch(current, edits);
-  return {
-    draft: { ...current, ...patch },
-    set: (next: Partial<T>) => setEdits((prev) => draftPatch(current, { ...prev, ...next })),
-    reset: () => setEdits({}),
-    dirty: (keys: (keyof T)[]) => keys.some((key) => Object.hasOwn(patch, key)),
-    mergeInto: (base: T): T => ({ ...base, ...patch }),
-  };
+  const patch = useMemo(() => draftPatch(current, edits), [current, edits]);
+  const patchKey = JSON.stringify(patch);
+  const stablePatch = useMemo(() => patch, [patchKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const set = useCallback(
+    (next: Partial<T>) => setEdits((prev) => draftPatch(current, { ...prev, ...next })),
+    [current],
+  );
+  const reset = useCallback(() => setEdits({}), []);
+  const dirty = useCallback(
+    (keys: (keyof T)[]) => keys.some((key) => Object.hasOwn(stablePatch, key)),
+    [stablePatch],
+  );
+  const mergeInto = useCallback((base: T): T => ({ ...base, ...stablePatch }), [stablePatch]);
+  const draft = useMemo(() => ({ ...current, ...stablePatch }), [current, stablePatch]);
+  return { draft, set, reset, dirty, mergeInto };
 }

@@ -1,20 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppSelect } from "@/components/AppSelect";
 import { cn } from "@/lib/utils";
 
 const SETTINGS_SCROLL =
-  "scroll-mt-[calc(var(--sticky-head-h,0px)+4.5rem)] md:scroll-mt-[calc(var(--sticky-head-h,0px)+1.5rem)]";
-export const SETTINGS_FRAME =
-  "mx-auto w-full max-w-[1220px] space-y-4 px-1 md:px-3 lg:px-5";
+  "scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
+export const SETTINGS_FRAME = "w-full space-y-4";
 export const SETTINGS_FILE_FRAME = cn(
   SETTINGS_FRAME,
   "settings-file-page flex min-h-40 flex-1 flex-col",
 );
-export const FORM_SECTION = cn(SETTINGS_SCROLL, "max-w-[760px]");
+export const FORM_SECTION = SETTINGS_SCROLL;
 export const SERVER_FORM_SECTION =
-  "max-w-[760px] scroll-mt-[calc(var(--sticky-head-h,0px)+4.5rem)]";
-export const WIDE_SECTION = cn(SETTINGS_SCROLL, "max-w-[980px]");
+  "scroll-mt-[calc(var(--sticky-head-h,0px)+4rem)]";
+export const WIDE_SECTION = SETTINGS_SCROLL;
 
 export interface AnchorSection {
   id: string;
@@ -45,7 +43,6 @@ export function AnchorSettingsLayout({
   const [activeId, setActiveId] = useState("");
   const lockUntilRef = useRef(0);
   const barRef = useRef<HTMLDivElement>(null);
-  const mobileJump = useRef("");
   const right = directorySide === "right";
 
   useEffect(() => {
@@ -144,11 +141,14 @@ export function AnchorSettingsLayout({
     }
   };
 
-  const mobileBar = compact ? (
+  const mobileBar = (
     <div
       ref={barRef}
       data-anchor-bar="1"
-      className="sticky top-[var(--sticky-head-h,0px)] z-10 -mx-1 px-1 py-2 bg-background/95 backdrop-blur-sm flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b"
+      className={cn(
+        compact ? "" : "md:hidden",
+        "sticky top-[var(--sticky-head-h,0px)] z-10 -mx-1 px-1 py-2 bg-background/95 backdrop-blur-sm flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b",
+      )}
     >
       {sections.map((s) => {
         const on = activeId === s.id;
@@ -173,39 +173,10 @@ export function AnchorSettingsLayout({
       })}
       {action && <div className="ml-auto shrink-0 pl-2">{action}</div>}
     </div>
-  ) : (
-    <div
-      ref={barRef}
-      data-anchor-bar="1"
-      className={cn(
-        "flex items-center gap-2 pb-1 text-meta",
-        mobileDirectoryTarget
-          ? "justify-between"
-          : "md:hidden sticky top-[var(--sticky-head-h,0px)] z-10 -mx-1 bg-background/95 px-1 py-1.5 backdrop-blur-xs border-b",
-      )}
-    >
-      <div className={cn("min-w-0", mobileDirectoryTarget ? "w-44" : "flex-1")}>
-        <AppSelect
-          ariaLabel="目录"
-          placeholder="目录"
-          value={mobileJump.current ? activeId : ""}
-          options={sections.map((sec) => ({
-            value: sec.id,
-            label: sec.label,
-            hint: sec.dirty ? "已修改" : undefined,
-          }))}
-          onValueChange={(value) => {
-            mobileJump.current = value;
-            jumpTo(value);
-          }}
-        />
-      </div>
-      {action}
-    </div>
   );
 
   return (
-    <div className="mx-auto w-full max-w-[1040px] space-y-4">
+    <div className="space-y-4">
       {mobileDirectoryTarget
         ? createPortal(mobileBar, mobileDirectoryTarget)
         : mobileBar}

@@ -391,6 +391,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
                 )}
               </TabsTrigger>
             ))}
+            <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
           </TabsList>
       </StickyHead>
 
@@ -520,9 +521,10 @@ function ServerDetailBody({ server }: { server: ServerView }) {
         )}
       </TabsContent>
 
-      <TabsContent value="settings">
+      <TabsContent value="settings" forceMount className={tab === "settings" ? undefined : "hidden"}>
         <SettingsForm
           server={server}
+          active={tab === "settings"}
           canRemove={services.length + gateways.length === 0}
           draft={draft}
           set={set}

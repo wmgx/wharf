@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLinkIcon, Loader2Icon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -10,7 +10,7 @@ import { AddRedirect } from "@/components/add-redirect";
 import { FORM_SECTION, AnchorSettingsLayout } from "@/components/AnchorSettingsLayout";
 import { CodeBlock, ErrorNote, SectionTitle, StatusBadge, ago } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
-import { Field, Picker } from "@/components/fields";
+import { Field, Line, Picker, monoInput } from "@/components/fields";
 import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
 import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
@@ -23,11 +23,11 @@ import { StatusDot, Tag } from "@/components/StatusBits";
 import { sameTarget, targetText, type Target } from "@/components/target-fields";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn, FILL_LOG } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
@@ -353,12 +353,17 @@ function DomainDetailContent({
   const tab: DomTab = rawTab && TABS.includes(rawTab) ? rawTab : "overview";
   const setTab = useCallback(
     (next: DomTab) => {
-      const p = new URLSearchParams(sp);
-      if (next === "overview") p.delete("tab");
-      else p.set("tab", next);
-      setSp(p, { replace: true });
+      setSp(
+        (prev) => {
+          const p = new URLSearchParams(prev);
+          if (next === "overview") p.delete("tab");
+          else p.set("tab", next);
+          return p;
+        },
+        { replace: true },
+      );
     },
-    [sp, setSp],
+    [setSp],
   );
 
   const [testOpen, setTestOpen] = useState(false);
@@ -440,9 +445,13 @@ function DomainDetailContent({
   const [redirectOpen, setRedirectOpen] = useState(false);
 
   const isRedirect = route.spec.redirect != null;
-  const savedTarget: Target = route.spec.upstream
-    ? { kind: "upstream", upstream: route.spec.upstream }
-    : { kind: "service", service: route.spec.service ?? "", port: route.spec.port };
+  const savedTarget = useMemo<Target>(
+    () =>
+      route.spec.upstream
+        ? { kind: "upstream", upstream: route.spec.upstream }
+        : { kind: "service", service: route.spec.service ?? "", port: route.spec.port },
+    [route.spec.upstream, route.spec.service, route.spec.port],
+  );
   const [target, setTarget] = useState<Target>(savedTarget);
   const [redirectUrl, setRedirectUrl] = useState(route.spec.redirect ?? "");
   const [forwards, setForwards] = useState<PathRoute[]>(route.spec.paths ?? []);
@@ -555,6 +564,12 @@ function DomainDetailContent({
     });
   }, [rate, onClose, actions, route.spec.hostname, nextSpec]);
 
+  const changedKey = changedList.join("|");
+  const discardRef = useRef(discardDraft);
+  discardRef.current = discardDraft;
+  const previewRef = useRef(previewChanges);
+  previewRef.current = previewChanges;
+
   useEffect(() => {
     onDirty?.(changed);
   }, [changed, onDirty]);
@@ -565,30 +580,30 @@ function DomainDetailContent({
       setActiveDraft(null);
       return;
     }
+    const list = changedKey ? changedKey.split("|") : [];
     setActiveDraft({
       scopeKey: `domain:${route.spec.hostname}`,
       objectLabel: `域名 ${route.spec.hostname}`,
-      count: changedList.length,
-      sections: changedList,
-      onDiscard: discardDraft,
-      onPreview: previewChanges,
+      count: list.length,
+      sections: list,
+      onDiscard: () => discardRef.current(),
+      onPreview: () => previewRef.current(),
       showGoEdit: tab !== "settings",
       onGoEdit: () => setTab("settings"),
       matchesNextPath: (nextPath) =>
-        nextPath.startsWith(`/domains/${encodeURIComponent(route.spec.hostname)}`),
+        nextPath.split("?")[0] === `/domains/${encodeURIComponent(route.spec.hostname)}`,
     });
-    return () => setActiveDraft(null);
   }, [
     fullPage,
     changed,
-    changedList,
+    changedKey,
     route.spec.hostname,
     tab,
     setTab,
     setActiveDraft,
-    discardDraft,
-    previewChanges,
   ]);
+
+  useEffect(() => () => setActiveDraft(null), [setActiveDraft]);
 
   const diagnosis = diagnosisOf(status, route.spec.hostname);
   const { tone: diagTone, text: diagText } = routeTone(diagnosis);
@@ -996,138 +1011,134 @@ function DomainDetailContent({
 
       <section id="gateway" className={FORM_SECTION}>
         <SectionTitle>入口与网络</SectionTitle>
-        <Panel className="grid gap-4 p-5">
-          <Field label="入口" htmlFor="route-gateway">
-            <Picker
-              id="route-gateway"
-              value={gw}
-              onChange={setGw}
-              options={status.gateways.map((g) => {
-                const off =
-                  g.spec.kind === "cloudflare_tunnel" &&
-                  g.name !== route.gateway &&
-                  blockers.length > 0;
-                return {
-                  value: g.name,
-                  label: g.name,
-                  disabled: off,
-                  hint: off
-                    ? `不支持：${blockers.join("、")}`
-                    : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}`,
-                };
-              })}
-            />
-          </Field>
+        <Panel className="divide-y text-body">
+          <div className="p-5 grid gap-4">
+            <Field label="入口" htmlFor="route-gateway">
+              <Picker
+                id="route-gateway"
+                value={gw}
+                onChange={setGw}
+                options={status.gateways.map((g) => {
+                  const off =
+                    g.spec.kind === "cloudflare_tunnel" &&
+                    g.name !== route.gateway &&
+                    blockers.length > 0;
+                  return {
+                    value: g.name,
+                    label: g.name,
+                    disabled: off,
+                    hint: off
+                      ? `不支持：${blockers.join("、")}`
+                      : `${g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy"} · ${g.spec.server}${g.spec.default ? " · 默认" : ""}`,
+                  };
+                })}
+              />
+            </Field>
+            {(choices.length > 0 || route.spec.backup_gateway) && (
+              <Field label="备用入口" htmlFor="backup-gateway">
+                <Picker
+                  id="backup-gateway"
+                  value={backupNow}
+                  onChange={setBackup}
+                  options={[
+                    { value: "", label: "无" },
+                    ...choices.map((g) => {
+                      const off =
+                        g.spec.kind === "cloudflare_tunnel" &&
+                        g.name !== route.spec.backup_gateway &&
+                        blockers.length > 0;
+                      return {
+                        value: g.name,
+                        label: `${g.name}（${g.spec.server}）`,
+                        disabled: off,
+                        hint: off ? `不支持：${blockers.join("、")}` : undefined,
+                      };
+                    }),
+                  ]}
+                />
+              </Field>
+            )}
+          </div>
           {!isRedirect && (
-            <label
-              className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
-            >
-              <Checkbox
+            <Line label="只在内网访问">
+              <Switch
                 checked={internal}
                 disabled={tunnel}
                 onCheckedChange={(v) => setInternal(v === true)}
+                aria-label="只在内网访问"
               />
-              只在内网访问
-            </label>
+            </Line>
           )}
           {(route.core || coreMeshOnly) && (
-            <label
-              className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
-            >
-              <Checkbox
+            <Line label="控制面页面只在组网内打开">
+              <Switch
                 checked={coreMeshOnly}
                 disabled={tunnel && !coreMeshOnly}
                 onCheckedChange={(v) => setCoreMeshOnly(v === true)}
+                aria-label="控制面页面只在组网内打开"
               />
-              控制面页面只在组网内打开
-            </label>
+            </Line>
           )}
-          <label
-            className={`flex items-center gap-2 text-sm ${tunnel ? "text-muted-foreground" : ""}`}
-          >
-            <Checkbox
+          <Line label="仅允许 Cloudflare 回源">
+            <Switch
               checked={cfOriginOnly}
               disabled={tunnel && !cfOriginOnly}
               onCheckedChange={(v) => setCfOriginOnly(v === true)}
+              aria-label="仅允许 Cloudflare 回源"
             />
-            仅允许 Cloudflare 回源
-          </label>
+          </Line>
           {target.kind === "service" && !isRedirect && !tunnel && (
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox
+            <Line label="总是走反向隧道">
+              <Switch
                 checked={link === "tunnel"}
                 onCheckedChange={(v) => setLink(v === true ? "tunnel" : undefined)}
+                aria-label="总是走反向隧道"
               />
-              总是走反向隧道
-            </label>
-          )}
-          {(choices.length > 0 || route.spec.backup_gateway) && (
-            <Field
-              label="备用入口"
-              htmlFor="backup-gateway"
-              help="主入口离线 5 分钟后自动切换到备用入口。"
-            >
-              <Picker
-                id="backup-gateway"
-                value={backupNow}
-                onChange={setBackup}
-                options={[
-                  { value: "", label: "无" },
-                  ...choices.map((g) => {
-                    const off =
-                      g.spec.kind === "cloudflare_tunnel" &&
-                      g.name !== route.spec.backup_gateway &&
-                      blockers.length > 0;
-                    return {
-                      value: g.name,
-                      label: `${g.name}（${g.spec.server}）`,
-                      disabled: off,
-                      hint: off ? `不支持：${blockers.join("、")}` : undefined,
-                    };
-                  }),
-                ]}
-              />
-            </Field>
+            </Line>
           )}
         </Panel>
       </section>
 
       <section id="protect" className={FORM_SECTION}>
         <SectionTitle>防护与限速</SectionTitle>
-        <Panel className="grid gap-3 p-5 text-body">
+        <Panel className="divide-y text-body">
           {!isRedirect &&
             (tunnel ? (
-              <span className="text-muted-foreground">隧道入口不支持限速和拦截扫描</span>
+              <div className="px-5 py-4 text-muted-foreground">
+                隧道入口不支持限速和拦截扫描
+              </div>
             ) : (
               <>
-                <label className="flex flex-wrap items-center gap-2">
-                  <Checkbox
-                    checked={rate !== null}
-                    onCheckedChange={(v) => setRate(v === true ? 600 : null)}
-                  />
-                  限速
-                  {rate !== null && (
-                    <>
-                      <Input
-                        aria-label="限速次数"
-                        className="w-24"
-                        type="number"
-                        min={10}
-                        max={100000}
-                        value={rate}
-                        onChange={(e) => setRate(Number(e.target.value))}
-                      />
-                      <span>次/分钟/IP</span>
-                    </>
-                  )}
-                </label>
-                <label className="flex items-center gap-2">
-                  <Checkbox
+                <Line label="限速">
+                  <span className="flex items-center gap-3">
+                    {rate !== null && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <Input
+                          aria-label="限速次数"
+                          className={cn(monoInput, "w-24 text-right")}
+                          type="number"
+                          min={10}
+                          max={100000}
+                          value={rate}
+                          onChange={(e) => setRate(Number(e.target.value))}
+                        />
+                        <span className="text-meta text-muted-foreground">次/分/IP</span>
+                      </span>
+                    )}
+                    <Switch
+                      checked={rate !== null}
+                      onCheckedChange={(v) => setRate(v === true ? 600 : null)}
+                      aria-label="限速"
+                    />
+                  </span>
+                </Line>
+                <Line label="拦截常见扫描">
+                  <Switch
                     checked={block}
                     onCheckedChange={(v) => setBlock(v === true)}
+                    aria-label="拦截常见扫描"
                   />
-                  拦截常见扫描
-                </label>
+                </Line>
               </>
             ))}
         </Panel>
@@ -1234,7 +1245,10 @@ function DomainDetailContent({
               <TabsTrigger value="overview">概览</TabsTrigger>
               <TabsTrigger value="logs">访问日志</TabsTrigger>
               <TabsTrigger value="access">放行与保护</TabsTrigger>
-              <TabsTrigger value="settings">设置</TabsTrigger>
+              <TabsTrigger value="settings">
+                <span>设置</span>
+                {changed && <span className="ml-1.5 size-1.5 rounded-full bg-primary" />}
+              </TabsTrigger>
             </TabsList>
           </Tabs>
         </StickyHead>

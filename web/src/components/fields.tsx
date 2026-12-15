@@ -1,6 +1,7 @@
-import { CheckIcon, ChevronsUpDownIcon, PlusIcon, XIcon } from "lucide-react";
+import { CheckIcon, ChevronsUpDownIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { AppSelect } from "@/components/AppSelect";
+import { SecretVarInput } from "@/components/SecretVarInput";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Input } from "@/components/ui/input";
@@ -13,12 +14,159 @@ import { Dot, serverText, serverTone, type Tone } from "./common";
 
 export { formatEnv, nameFromImage, nameFromRepo, parseEnv, portsFor, portsValid, toName };
 
-export function Field({ label, htmlFor, help, children }: { label?: ReactNode; htmlFor?: string; help?: ReactNode; children: ReactNode }) {
+/** 单行表单输入通用样式 */
+export const monoInput = "h-8 font-mono text-body";
+
+export function Field({ label, htmlFor, help, note, className, children }: { label?: ReactNode; htmlFor?: string; help?: ReactNode; note?: ReactNode; className?: string; children: ReactNode }) {
   return (
-    <div className="grid content-start gap-2">
-      {label && <Label htmlFor={htmlFor}>{label}</Label>}
+    <div className={cn("grid content-start gap-1.5 min-w-0", className)}>
+      {(label || note) && (
+        <div className="flex items-baseline justify-between gap-2">
+          {label ? <Label htmlFor={htmlFor}>{label}</Label> : <span />}
+          {note && <span className="text-meta text-muted-foreground tabular-nums">{note}</span>}
+        </div>
+      )}
       {children}
       {help && <p className="text-xs text-muted-foreground">{help}</p>}
+    </div>
+  );
+}
+
+/** 键值对列表：一行一对，可选右上角操作 */
+export function KvRows({
+  rows,
+  onChange,
+  keyPlaceholder,
+  valuePlaceholder,
+  compact,
+  secretRefs,
+  title,
+  actions,
+  addLabel = "添加",
+  emptyText,
+}: {
+  rows: { key: string; value: string }[];
+  onChange: (rows: { key: string; value: string }[]) => void;
+  keyPlaceholder: string;
+  valuePlaceholder: string;
+  compact?: boolean;
+  secretRefs?: boolean;
+  title?: ReactNode;
+  actions?: ReactNode;
+  addLabel?: string;
+  emptyText?: string;
+}) {
+  const kw = compact ? "w-28" : "w-44 sm:w-56";
+  const edit = (i: number, patch: Partial<{ key: string; value: string }>) =>
+    onChange(rows.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  return (
+    <div className="space-y-2 text-body">
+      {(title || actions || addLabel) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium">{title}</span>
+          <span className="flex flex-wrap items-center gap-1.5">
+            {actions}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => onChange([...rows, { key: "", value: "" }])}
+            >
+              <PlusIcon className="size-3.5" />
+              {addLabel}
+            </Button>
+          </span>
+        </div>
+      )}
+      {rows.map((r, i) => (
+        <div key={i} className="flex items-center gap-2">
+          <Input
+            value={r.key}
+            placeholder={keyPlaceholder}
+            onChange={(e) => edit(i, { key: e.target.value })}
+            className={cn(monoInput, kw, "shrink-0")}
+          />
+          {secretRefs ? (
+            <SecretVarInput
+              value={r.value}
+              placeholder={valuePlaceholder}
+              onChange={(v) => edit(i, { value: v })}
+            />
+          ) : (
+            <Input
+              value={r.value}
+              placeholder={valuePlaceholder}
+              onChange={(e) => edit(i, { value: e.target.value })}
+              className={monoInput}
+            />
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="删除"
+            onClick={() => onChange(rows.filter((_, j) => j !== i))}
+          >
+            <Trash2Icon className="size-3.5 text-muted-foreground" />
+          </Button>
+        </div>
+      ))}
+      {rows.length === 0 && emptyText && (
+        <div className="text-meta text-muted-foreground">{emptyText}</div>
+      )}
+    </div>
+  );
+}
+
+/** 3 列资源上限输入（内存 / CPU / 进程数） */
+export function LimitsFields({
+  value,
+  onChange,
+  peakMem,
+  peakCpu,
+  disabled,
+}: {
+  value: { memory: string; cpu: string; pids: string };
+  onChange: (field: "memory" | "cpu" | "pids", val: string) => void;
+  peakMem?: string;
+  peakCpu?: string;
+  disabled?: boolean;
+}) {
+  const bad = (v: string, min: number, int: boolean) =>
+    v.trim() !== "" && (!Number.isFinite(Number(v)) || Number(v) < min || (int && !Number.isInteger(Number(v))));
+  return (
+    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <Field label="内存 MB" htmlFor="service-memory" note={peakMem ? `近 7 天最高 ${peakMem}` : undefined}>
+        <Input
+          id="service-memory"
+          value={value.memory}
+          disabled={disabled}
+          onChange={(e) => onChange("memory", e.target.value)}
+          placeholder="不限"
+          className={cn(monoInput, bad(value.memory, 32, true) && "border-destructive")}
+        />
+      </Field>
+      <Field label="CPU 核" htmlFor="service-cpu" note={peakCpu ? `近 7 天最高 ${peakCpu}` : undefined}>
+        <Input
+          id="service-cpu"
+          value={value.cpu}
+          disabled={disabled}
+          onChange={(e) => onChange("cpu", e.target.value)}
+          placeholder="不限"
+          className={cn(monoInput, bad(value.cpu, 0.01, false) && "border-destructive")}
+        />
+      </Field>
+      <Field label="进程数" htmlFor="service-pids">
+        <Input
+          id="service-pids"
+          value={value.pids}
+          disabled={disabled}
+          onChange={(e) => onChange("pids", e.target.value)}
+          placeholder="不限"
+          className={cn(monoInput, bad(value.pids, 1, true) && "border-destructive")}
+        />
+      </Field>
     </div>
   );
 }
