@@ -4,17 +4,19 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { CodeBlock, Empty, SectionTitle, ServerTag } from "@/components/common";
+import { CodeBlock, Empty, SectionTitle, ServerTag, StatusBadge } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field } from "@/components/fields";
 import { ForwardDialog } from "@/components/forward-dialog";
 import { CertDays, diagnosisOf } from "@/components/health";
-import { Facts, Panel, Row, Rows } from "@/components/kit";
+import { Panel, Row, Rows } from "@/components/kit";
 import { LogStream } from "@/components/LogStream";
-import { PageHeader } from "@/components/PageHeader";
+import { StickyHead } from "@/components/StickyHead";
+import { Tag } from "@/components/StatusBits";
 import { WildcardDialog } from "@/components/wildcard-dialog";
 import { AppSelect } from "@/components/AppSelect";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -341,100 +343,115 @@ export function GatewayDetail({
       </div>
 
       <div className="min-w-0 space-y-4">
-        <Panel className="p-4 space-y-3">
-          <h2 className="text-title font-semibold">基本信息</h2>
-          <Facts
-            items={[
-              ["服务器", <ServerTag name={g.spec.server} />],
+        <Card className="gap-0">
+          <div className="px-5 pt-4 pb-2">
+            <h2 className="text-title font-semibold">基本信息</h2>
+          </div>
+          <dl className="px-5 pb-4 text-body divide-y">
+            {(
               [
-                "默认入口",
-                g.spec.default ? (
-                  "是"
-                ) : (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => {
-                      const old = status?.gateways.find((x) => x.spec.default && x.name !== g.name);
-                      actions.plan({
-                        title: `把 ${g.name} 设为默认入口`,
-                        changes: [
-                          ...(old
-                            ? [
-                                {
-                                  op: "upsert_gateway" as const,
-                                  name: old.name,
-                                  spec: { ...old.spec, default: undefined },
-                                },
-                              ]
-                            : []),
-                          {
-                            op: "upsert_gateway" as const,
-                            name: g.name,
-                            spec: { ...g.spec, default: true },
-                          },
-                        ],
-                      });
-                    }}
-                  >
-                    设为默认
-                  </Button>
-                ),
-              ],
-              [
-                "类型",
-                g.spec.kind === "cloudflare_tunnel"
-                  ? `Cloudflare 隧道（wharf-${g.name}）`
-                  : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`,
-              ],
-              ["厂商账号", g.spec.kind === "cloudflare_tunnel" && g.spec.account],
-              [
-                "端口",
-                g.spec.kind === "caddy" && (
-                  <span className="font-mono text-xs">
-                    HTTP {g.spec.http_port ?? 80} · HTTPS {g.spec.https_port ?? 443}
-                  </span>
-                ),
-              ],
-              ["错误页", g.spec.kind === "caddy" && <GatewayErrorPage g={g} />],
-              ["可信代理", g.spec.kind === "caddy" && <GatewayTrustedProxies g={g} />],
-              [
-                "泛域名证书",
-                g.spec.kind === "caddy" && g.spec.tls !== "off" && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {wildcard.length
-                      ? wildcard.map((z) => (
-                          <span key={z} className="inline-flex min-w-0 max-w-full items-center gap-1">
-                            <span className="break-all font-mono text-xs">*.{z}</span>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              onClick={() =>
-                                saveWildcard(
-                                  wildcard.filter((v) => v !== z),
-                                  `关闭 *.${z} 的泛域名证书`,
-                                )
-                              }
-                            >
-                              关闭
-                            </Button>
-                          </span>
-                        ))
-                      : "没开"}
+                ["服务器", <ServerTag name={g.spec.server} />],
+                [
+                  "默认入口",
+                  g.spec.default ? (
+                    "是"
+                  ) : (
                     <Button
                       variant="outline"
                       size="xs"
-                      disabled={!hasZones}
-                      onClick={() => setWildcardOpen(true)}
+                      onClick={() => {
+                        const old = status?.gateways.find((x) => x.spec.default && x.name !== g.name);
+                        actions.plan({
+                          title: `把 ${g.name} 设为默认入口`,
+                          changes: [
+                            ...(old
+                              ? [
+                                  {
+                                    op: "upsert_gateway" as const,
+                                    name: old.name,
+                                    spec: { ...old.spec, default: undefined },
+                                  },
+                                ]
+                              : []),
+                            {
+                              op: "upsert_gateway" as const,
+                              name: g.name,
+                              spec: { ...g.spec, default: true },
+                            },
+                          ],
+                        });
+                      }}
                     >
-                      开启
+                      设为默认
                     </Button>
-                  </div>
-                ),
-              ],
-            ]}
-          />
-        </Panel>
+                  ),
+                ],
+                [
+                  "类型",
+                  g.spec.kind === "cloudflare_tunnel"
+                    ? `Cloudflare 隧道（wharf-${g.name}）`
+                    : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`,
+                ],
+                ...(g.spec.kind === "cloudflare_tunnel" && g.spec.account
+                  ? ([["厂商账号", g.spec.account]] as const)
+                  : []),
+                ...(g.spec.kind === "caddy"
+                  ? ([
+                      [
+                        "端口",
+                        <span className="font-mono text-meta">
+                          HTTP {g.spec.http_port ?? 80} · HTTPS {g.spec.https_port ?? 443}
+                        </span>,
+                      ],
+                      ["错误页", <GatewayErrorPage g={g} />],
+                      ["可信代理", <GatewayTrustedProxies g={g} />],
+                    ] as [string, React.ReactNode][])
+                  : []),
+                ...(g.spec.kind === "caddy" && g.spec.tls !== "off"
+                  ? ([
+                      [
+                        "泛域名证书",
+                        <div className="flex flex-wrap justify-end items-center gap-2">
+                          {wildcard.length
+                            ? wildcard.map((z) => (
+                                <span key={z} className="inline-flex min-w-0 max-w-full items-center gap-1">
+                                  <span className="break-all font-mono text-meta">*.{z}</span>
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    onClick={() =>
+                                      saveWildcard(
+                                        wildcard.filter((v) => v !== z),
+                                        `关闭 *.${z} 的泛域名证书`,
+                                      )
+                                    }
+                                  >
+                                    关闭
+                                  </Button>
+                                </span>
+                              ))
+                            : "没开"}
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={!hasZones}
+                            onClick={() => setWildcardOpen(true)}
+                          >
+                            开启
+                          </Button>
+                        </div>,
+                      ],
+                    ] as [string, React.ReactNode][])
+                  : []),
+              ] as [string, React.ReactNode][]
+            ).map(([k, v]) => (
+              <div key={k} className="flex items-start justify-between gap-4 py-2">
+                <dt className="text-muted-foreground shrink-0">{k}</dt>
+                <dd className="text-right min-w-0">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
 
         {g.spec.kind === "caddy" && (
           <Panel className="flex flex-wrap items-center gap-2 p-3 text-xs">
@@ -478,9 +495,28 @@ export function GatewayDetail({
   );
 
   return (
-    <div className={fullPage ? "space-y-5" : "flex flex-1 flex-col overflow-hidden"}>
+    <div className={fullPage ? "space-y-4" : "flex flex-1 flex-col overflow-hidden"}>
       {fullPage ? (
-        <PageHeader title={g.name}>
+        <StickyHead>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-page font-semibold tracking-tight font-mono">{g.name}</h1>
+                <StatusBadge tone={g.live?.state === "running" ? "ok" : g.live?.state === "stopped" ? "idle" : "warn"}>
+                  {g.live?.state === "running" ? "运行中" : g.live?.state === "stopped" ? "已停止" : (g.live?.state ?? "未知")}
+                </StatusBadge>
+                {g.spec.default && <Tag>默认入口</Tag>}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+                <span>{g.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`}</span>
+                <span aria-hidden>·</span>
+                <span>在</span>
+                <ServerTag name={g.spec.server} />
+                <span aria-hidden>·</span>
+                <span>{g.routes.length} 个域名</span>
+              </div>
+            </div>
+          </div>
           <Tabs value={tab} onValueChange={(v) => setTab(v as GwTab)}>
             <TabsList>
               <TabsTrigger value="overview">概览与四层</TabsTrigger>
@@ -488,7 +524,7 @@ export function GatewayDetail({
               <TabsTrigger value="logs">日志</TabsTrigger>
             </TabsList>
           </Tabs>
-        </PageHeader>
+        </StickyHead>
       ) : (
         <SheetHeader className="border-b">
           <SheetTitle>{g.name}</SheetTitle>

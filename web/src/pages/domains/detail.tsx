@@ -13,12 +13,12 @@ import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field, Picker } from "@/components/fields";
 import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
-import { ConfirmDialog, Facts, Panel, Row, Rows } from "@/components/kit";
+import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
 import { LogTextBox } from "@/components/LogTextBox";
 import { OidcClient } from "@/components/oidc-client";
 import { OpBar, routeOps } from "@/components/ops";
-import { PageHeader } from "@/components/PageHeader";
-import { StatusDot } from "@/components/StatusBits";
+import { StickyHead } from "@/components/StickyHead";
+import { StatusDot, Tag } from "@/components/StatusBits";
 import { sameTarget, targetText, type Target } from "@/components/target-fields";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -56,7 +56,6 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
     : (selectedLayer ?? firstFail?.layer ?? null);
   const curCheck = checks.find((c) => c.layer === activeLayer) ?? null;
 
-  const { tone, text } = routeTone(diagnosis);
   const dotTone = (s: string): "ok" | "warn" | "error" | "idle" =>
     s === "ok" ? "ok" : s === "warn" ? "warn" : s === "bad" ? "error" : "idle";
 
@@ -64,16 +63,15 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
     <Card className="gap-0">
       <div className="flex flex-wrap items-start justify-between gap-3 px-5 pt-4">
         <div>
-          <h2 className="text-sm font-semibold">健康检查链路</h2>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <h2 className="text-title font-semibold">健康</h2>
+          <p className={cn("mt-0.5 text-body", firstFail ? "text-foreground" : "text-muted-foreground")}>
             {firstFail
               ? `停在「${LAYER[firstFail.layer] ?? firstFail.layer}」：${firstFail.detail}`
               : diagnosis
-                ? "各层检查正常"
+                ? "每一层都通"
                 : "控制面尚未生成链路诊断，几分钟内更新"}
           </p>
         </div>
-        <StatusBadge tone={tone}>{text}</StatusBadge>
       </div>
 
       {checks.length > 0 && (
@@ -141,6 +139,14 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
               </Button>
             )}
           </div>
+        </div>
+      )}
+      {route.probe && (
+        <div className="border-t px-5 py-3 text-meta text-muted-foreground flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+          <span>
+            探测：{ago(new Date(route.probe.at).toISOString())} · {route.probe.detail}
+            {!route.probe.ok && route.probe.fails > 1 ? `（连续 ${route.probe.fails} 次）` : ""}
+          </span>
         </div>
       )}
     </Card>
@@ -235,8 +241,8 @@ function DomainDetailContent({
     ? `/api/gateways/${encodeURIComponent(route.gateway)}`
     : null;
   const gwAccessPath =
-    tab === "logs" && gwBase
-      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=200`
+    (tab === "logs" || tab === "overview") && gwBase
+      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=${tab === "logs" ? 200 : 8}`
       : null;
   const {
     data: accessLogs,
@@ -400,8 +406,19 @@ function DomainDetailContent({
   ]);
 
   const diagnosis = diagnosisOf(status, route.spec.hostname);
+  const { tone: diagTone, text: diagText } = routeTone(diagnosis);
   const cert = diagnosis?.cert_expires;
   const days = cert ? Math.floor((new Date(cert).getTime() - Date.now()) / 86400000) : 0;
+  const accessLabel =
+    route.spec.sso?.mode === "oidc"
+      ? "OIDC 登录"
+      : route.spec.sso?.public
+        ? "公开 · 代登录"
+        : route.spec.sso
+          ? "门禁（Wharf 登录）"
+          : route.spec.auth
+            ? "账号密码"
+            : "不保护";
   const pathText = (f: PathRoute) =>
     f.service ? (f.port ? `${f.service}:${f.port}` : f.service) : f.upstream;
 
@@ -423,109 +440,142 @@ function DomainDetailContent({
           <CertProgress hostname={route.spec.hostname} />
         )}
 
-        {route.probe && (
-          <Panel className="p-4 text-xs text-muted-foreground">
-            {ago(new Date(route.probe.at).toISOString())} 拨测：{route.probe.detail}
-            {!route.probe.ok && route.probe.fails > 1 ? `，连续 ${route.probe.fails} 次` : ""}
-          </Panel>
+        {route.gateway && (
+          <Card className="gap-0">
+            <div className="flex items-center justify-between px-5 pt-4 pb-2">
+              <h2 className="text-title font-semibold">最近访问</h2>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="text-muted-foreground -mr-2"
+                onClick={() => setTab("logs")}
+              >
+                全部
+              </Button>
+            </div>
+            <pre className="px-5 pb-4 font-mono text-meta leading-5 text-muted-foreground overflow-x-auto whitespace-pre">
+              {accessLogs?.entries?.length
+                ? accessLogs.entries
+                    .slice(0, 6)
+                    .map((e) => `${e.ts}  ${e.status}  ${e.duration_ms}ms  ${e.method}  ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}`)
+                    .join("\n")
+                : accessLogs
+                  ? "暂无最近访问记录"
+                  : "加载中…"}
+            </pre>
+          </Card>
         )}
       </div>
 
       <div className="min-w-0 space-y-4">
-        <Panel className="p-4">
-          <div className="mb-3 flex items-center justify-between gap-2">
+        <Card className="gap-0">
+          <div className="flex items-center justify-between px-5 pt-4 pb-2">
             <h2 className="text-title font-semibold">基本信息</h2>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground -mr-2"
+              onClick={() => setDialog("target")}
+            >
+              修改
+            </Button>
           </div>
-          <Facts
-            items={[
+          <dl className="px-5 pb-4 text-body divide-y">
+            {(
               [
-                isRedirect ? "跳转到" : "指向",
-                isRedirect ? (
-                  <span className="break-all font-mono text-xs">{redirectUrl}</span>
-                ) : target.kind === "service" ? (
-                  <span>
+                [
+                  isRedirect ? "跳转到" : "指向",
+                  isRedirect ? (
+                    <span className="break-all font-mono text-meta">{redirectUrl}</span>
+                  ) : target.kind === "service" ? (
                     <Link
-                      className="hover:underline"
+                      className="font-mono text-meta hover:underline"
                       to={`/services/${encodeURIComponent(target.service)}`}
                     >
                       {target.service}
+                      {target.port ? `:${target.port}` : ""}
                     </Link>
-                    {target.port && (
-                      <span className="font-mono text-xs text-muted-foreground">:{target.port}</span>
-                    )}
-                  </span>
-                ) : (
-                  <span className="break-all font-mono text-xs">{targetText(target)}</span>
-                ),
-              ],
-              [
-                "上游地址",
-                !isRedirect && sameTarget(target, savedTarget) && (
-                  <span className="break-all font-mono text-xs">{route.upstream ?? "-"}</span>
-                ),
-              ],
-              [
-                "入口",
-                route.gateway ? (
-                  <Link
-                    className="font-mono hover:underline"
-                    to={`/gateways/${encodeURIComponent(route.gateway)}`}
-                  >
-                    {route.gateway}
-                  </Link>
-                ) : (
-                  "-"
-                ),
-              ],
-              ["走法", hopOf(route, status).text],
-              [
-                "访问保护",
-                route.spec.sso?.mode === "oidc"
-                  ? "OIDC 登录"
-                  : route.spec.sso?.public
-                    ? "公开 · 代登录"
-                    : route.spec.sso
-                      ? "门禁（Wharf 登录）"
-                      : route.spec.auth
-                        ? "账号密码"
-                        : "不保护",
-              ],
-              [
-                "证书",
-                cert ? (
-                  <span className={days < 14 ? "text-warning" : ""}>
-                    {new Date(cert).toLocaleDateString("zh-CN")}（剩 {days} 天）
-                  </span>
-                ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
-                  "申请中或未检测到"
-                ) : (
-                  "-"
-                ),
-              ],
-            ]}
-          />
-          <div className="mt-4 flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => setDialog("target")}>
-              {isRedirect ? "修改跳转" : "修改指向"}
-            </Button>
+                  ) : (
+                    <span className="break-all font-mono text-meta">{targetText(target)}</span>
+                  ),
+                ],
+                ...(!isRedirect && sameTarget(target, savedTarget) && route.upstream
+                  ? ([["上游地址", <span className="break-all font-mono text-meta">{route.upstream}</span>]] as const)
+                  : []),
+                [
+                  "入口",
+                  route.gateway ? (
+                    <Link
+                      className="font-mono text-meta hover:underline"
+                      to={`/gateways/${encodeURIComponent(route.gateway)}`}
+                    >
+                      {route.gateway}
+                      {route.spec.backup_gateway ? ` / 备 ${route.spec.backup_gateway}` : ""}
+                    </Link>
+                  ) : (
+                    "-"
+                  ),
+                ],
+                [
+                  "网关类型",
+                  savedGw?.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy",
+                ],
+                ["走法", hopOf(route, status).text],
+                [
+                  "证书",
+                  cert ? (
+                    <span className={days < 14 ? "text-warning" : ""}>
+                      剩 {days} 天（{new Date(cert).toLocaleDateString("zh-CN")}）
+                    </span>
+                  ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
+                    "申请中或未检测到"
+                  ) : (
+                    "-"
+                  ),
+                ],
+                ["保护", accessLabel],
+                ...(route.spec.internal ? ([["范围", "只在内网"]] as const) : []),
+              ] as [string, React.ReactNode][]
+            ).map(([k, v]) => (
+              <div key={k} className="flex items-start justify-between gap-4 py-2">
+                <dt className="text-muted-foreground shrink-0">{k}</dt>
+                <dd className="text-right min-w-0">{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <div className="border-t px-5 py-2.5 flex flex-wrap items-center gap-3 text-meta text-muted-foreground">
             {!isRedirect && (
-              <Button variant="outline" size="sm" onClick={() => setAliasOpen(true)}>
-                加别名
-              </Button>
+              <button
+                type="button"
+                className="hover:text-foreground transition-colors cursor-pointer"
+                onClick={() => setAliasOpen(true)}
+              >
+                + 加别名
+              </button>
             )}
-            <Button variant="outline" size="sm" onClick={() => setRedirectOpen(true)}>
-              跳转到这里
-            </Button>
+            <button
+              type="button"
+              className="hover:text-foreground transition-colors cursor-pointer"
+              onClick={() => setRedirectOpen(true)}
+            >
+              + 跳转到这里
+            </button>
           </div>
-        </Panel>
+        </Card>
 
-        <Panel className="p-4 space-y-2">
-          <h2 className="text-title font-semibold">备忘</h2>
-          <ResourceNote
-            path={`/api/routes/${encodeURIComponent(route.spec.hostname)}/note`}
-            value={route.note}
-          />
-        </Panel>
+        <Card className="gap-0">
+          <div className="px-5 pt-4 pb-2">
+            <h2 className="text-title font-semibold">备忘</h2>
+          </div>
+          <div className="px-5 pb-4">
+            <ResourceNote
+              path={`/api/routes/${encodeURIComponent(route.spec.hostname)}/note`}
+              value={route.note}
+            />
+          </div>
+        </Card>
       </div>
     </div>
   );
@@ -917,24 +967,62 @@ function DomainDetailContent({
   );
 
   return (
-    <div className={fullPage ? "space-y-5" : "flex flex-1 flex-col overflow-hidden"}>
+    <div className={fullPage ? "space-y-4" : "flex flex-1 flex-col overflow-hidden"}>
       {fullPage ? (
-        <PageHeader
-          title={route.spec.hostname}
-          actions={
-            <div className="flex flex-wrap items-center gap-2">
+        <StickyHead>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-page font-semibold tracking-tight font-mono break-all">
+                  {route.spec.hostname}
+                </h1>
+                <StatusBadge tone={diagTone}>{diagText}</StatusBadge>
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+                <span>{isRedirect ? "跳转到" : "指向"}</span>
+                {isRedirect ? (
+                  <span className="font-mono text-meta">{redirectUrl}</span>
+                ) : target.kind === "service" ? (
+                  <Link
+                    to={`/services/${encodeURIComponent(target.service)}`}
+                    className="font-mono text-meta hover:text-foreground hover:underline"
+                  >
+                    {target.service}
+                  </Link>
+                ) : (
+                  <span className="font-mono text-meta">{targetText(target)}</span>
+                )}
+                {route.gateway && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span>入口</span>
+                    <Link
+                      to={`/gateways/${encodeURIComponent(route.gateway)}`}
+                      className="font-mono text-meta hover:text-foreground hover:underline"
+                    >
+                      {route.gateway}
+                    </Link>
+                    {route.spec.backup_gateway && (
+                      <span className="font-mono text-meta">/ {route.spec.backup_gateway}</span>
+                    )}
+                  </>
+                )}
+                <span aria-hidden>·</span>
+                <Tag>{accessLabel}</Tag>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
               {route.url && (
                 <Button asChild variant="outline" size="sm">
                   <a href={route.url} target="_blank" rel="noreferrer">
                     <ExternalLinkIcon className="size-3.5" />
-                    访问站点
+                    打开
                   </a>
                 </Button>
               )}
               <OpBar ops={routeOps} target={route} label={`${route.spec.hostname} 的操作`} />
             </div>
-          }
-        >
+          </div>
           <Tabs value={tab} onValueChange={(v) => setTab(v as DomTab)}>
             <TabsList>
               <TabsTrigger value="overview">概览</TabsTrigger>
@@ -943,7 +1031,7 @@ function DomainDetailContent({
               <TabsTrigger value="settings">设置</TabsTrigger>
             </TabsList>
           </Tabs>
-        </PageHeader>
+        </StickyHead>
       ) : (
         <div className="border-b px-4 py-3 font-mono font-semibold">{route.spec.hostname}</div>
       )}

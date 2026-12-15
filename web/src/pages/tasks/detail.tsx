@@ -2,13 +2,13 @@ import { useEffect } from "react";
 import { useParams } from "react-router-dom";
 import { ApiError, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ErrorNote } from "@/components/common";
+import { ErrorNote, StatusBadge } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Panel } from "@/components/kit";
 import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
 import { useShell } from "@/store/shell-store";
-import { PageHeader } from "@/components/PageHeader";
+import { StickyHead } from "@/components/StickyHead";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -55,11 +55,36 @@ export function TaskDetail() {
   const task = data;
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title={task.name}
-        actions={<OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />}
-      >
+    <div className="space-y-4">
+      <StickyHead>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-page font-semibold tracking-tight font-mono">{task.name}</h1>
+              <StatusBadge tone={task.spec.enabled !== false ? "ok" : "idle"}>
+                {task.spec.enabled !== false ? "已启用" : "已停用"}
+              </StatusBadge>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+              {task.spec.schedule && <span className="font-mono text-meta">{task.spec.schedule}</span>}
+              {task.target_server && (
+                <>
+                  {task.spec.schedule && <span aria-hidden>·</span>}
+                  <span>在 {task.target_server}</span>
+                </>
+              )}
+              {"service" in task.spec && task.spec.service && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>服务 {task.spec.service}</span>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <OpBar ops={taskOps} target={task} label={`${task.name} 的操作`} />
+          </div>
+        </div>
         <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
           <TabsList>
             <TabsTrigger value="overview">概览</TabsTrigger>
@@ -67,7 +92,7 @@ export function TaskDetail() {
             <TabsTrigger value="settings">设置</TabsTrigger>
           </TabsList>
         </Tabs>
-      </PageHeader>
+      </StickyHead>
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
         <TabsContent value="overview" className="mt-0">
