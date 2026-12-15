@@ -11,6 +11,7 @@ import { ConfirmDialog, Panel } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -506,65 +507,77 @@ export function NotesPage() {
           }
         />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-stretch">
           {rows.map((item) => {
             const highlighted = highlightId === item.id;
+            const visibleDetails = item.details.filter(([, value]) => Boolean(value));
             return (
-              <div key={`${item.kind}-${item.id}`} id={`kb-${item.id}`} className="min-w-0">
-                <Panel className={`flex flex-wrap items-start gap-2 px-4 py-3 text-sm ${highlighted ? "ring-2 ring-primary" : ""}`}>
-                  <details className="group min-w-0 flex-1 max-sm:basis-full" open={highlighted || undefined}>
-                    <summary className="cursor-pointer">
+              <Card
+                key={`${item.kind}-${item.id}`}
+                id={`kb-${item.id}`}
+                className={`gap-0 p-4 flex flex-col justify-between transition-colors ${highlighted ? "ring-2 ring-primary" : ""}`}
+              >
+                <div className="min-w-0 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <StatusBadge
                         tone={item.kind === "handoff" && !item.archived ? "warn" : "idle"}
                         text={item.archived ? `已归档 · ${KIND_LABELS[item.kind]}` : KIND_LABELS[item.kind]}
                       />
-                      {item.target && <span className="ml-2 font-mono text-xs text-muted-foreground wrap-anywhere">{item.target}</span>}
-                      <span className="mt-1 line-clamp-2 font-medium wrap-anywhere group-open:line-clamp-none">{item.title}</span>
-                    </summary>
-                    <dl className="mt-3 grid gap-2 text-body">
-                      {item.details.map(([name, value]) => value && (
-                        <div key={name} className="grid grid-cols-[4em_1fr] gap-2">
-                          <dt className="text-muted-foreground">{name}</dt>
-                          <dd className={`whitespace-pre-wrap wrap-anywhere ${name === "注意" ? "text-warning" : ""}`}>{value}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </details>
-                  <div className="ml-auto flex items-center gap-1">
-                    <span className="mr-2 text-xs text-muted-foreground">{ago(item.updated_at)}</span>
-                    <Button type="button" variant="ghost" size="xs" onClick={() => editItem(item)}>
-                      编辑
-                    </Button>
-                    {item.kind !== "hint" && (
+                      {item.target && (
+                        <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{item.target}</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0 -mt-0.5 -mr-1">
+                      <Button type="button" variant="ghost" size="xs" onClick={() => editItem(item)}>
+                        编辑
+                      </Button>
+                      {item.kind !== "hint" && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={item.archived ? "重新打开" : "归档"}
+                          title={item.archived ? "重新打开" : "归档"}
+                          onClick={() => toggleArchive(item)}
+                        >
+                          {item.kind === "handoff" ? (
+                            <CheckCircle2Icon className="size-3.5" />
+                          ) : (
+                            <ArchiveIcon className="size-3.5" />
+                          )}
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon-xs"
-                        aria-label={item.archived ? "重新打开" : "归档"}
-                        title={item.archived ? "重新打开" : "归档"}
-                        onClick={() => toggleArchive(item)}
+                        aria-label={`删除 ${item.title}`}
+                        onClick={() =>
+                          setDeleting({ kind: item.kind, id: item.id, label: item.title })
+                        }
                       >
-                        {item.kind === "handoff" ? (
-                          <CheckCircle2Icon className="size-3.5" />
-                        ) : (
-                          <ArchiveIcon className="size-3.5" />
-                        )}
+                        <Trash2Icon className="size-3.5 text-muted-foreground" />
                       </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={`删除 ${item.title}`}
-                      onClick={() =>
-                        setDeleting({ kind: item.kind, id: item.id, label: item.title })
-                      }
-                    >
-                      <Trash2Icon className="size-3.5 text-muted-foreground" />
-                    </Button>
+                    </div>
                   </div>
-                </Panel>
-              </div>
+                  <div className="font-medium text-sm text-foreground wrap-anywhere">{item.title}</div>
+                  {visibleDetails.length > 0 && (
+                    <dl className="grid gap-1.5 text-body">
+                      {visibleDetails.map(([name, value]) => (
+                        <div key={name} className="grid grid-cols-[3.5em_1fr] gap-2">
+                          <dt className="text-muted-foreground shrink-0">{name}</dt>
+                          <dd className={`whitespace-pre-wrap wrap-anywhere line-clamp-3 ${name === "注意" ? "text-warning" : "text-muted-foreground"}`}>{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                </div>
+                <div className="mt-3 pt-2.5 border-t flex items-center justify-between gap-2 text-meta text-muted-foreground">
+                  <span className="truncate">{item.raw.actor || (item.target ? item.target : "集群全局")}</span>
+                  <span className="shrink-0 tabular-nums">{ago(item.updated_at)}</span>
+                </div>
+              </Card>
             );
           })}
         </div>

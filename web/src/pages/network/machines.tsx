@@ -7,6 +7,7 @@ import { Dot, MODES, SectionTitle, StatusBadge, ago, useClickable } from "@/comp
 import { Panel, Tip } from "@/components/kit";
 import { TailscaleDialog } from "@/components/tailscale-setup";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { NetworkView } from "@/types";
 import { AccessControl } from "./access-control";
@@ -199,74 +200,85 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
         </Button>
       </Panel>
 
-      <SectionTitle count={net.servers.length}>机器节点</SectionTitle>
-      {/* 移动端 390px 卡片 */}
-      <div className="grid gap-2.5 md:hidden">
-        {net.servers.map((s) => (
-          <Link
-            key={s.name}
-            to={`/servers/${encodeURIComponent(s.name)}?tab=network`}
-            className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs shadow-xs hover:bg-accent/40"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-sm font-medium wrap-anywhere">{s.name}</span>
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                <Dot tone={s.online ? "ok" : "idle"} />
-                {s.online ? "在线" : "离线"}
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-2 text-muted-foreground">
-              <div>接入：{MODES[s.mode]}</div>
-              <div className="font-mono break-all">内网：{s.private_ip ?? "-"}</div>
-              <div className="col-span-2 font-mono break-all">公网：{s.public_ip ?? "-"}</div>
-            </div>
-          </Link>
-        ))}
-      </div>
-
-      {/* 桌面端表格 */}
-      <Panel className="hidden overflow-x-auto md:block">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>服务器</TableHead>
-              <TableHead>状态</TableHead>
-              <TableHead>接入方式</TableHead>
-              <TableHead>内网地址</TableHead>
-              <TableHead>公网 IP</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
+      <Card className="gap-0">
+        <CardHeader className="px-5 pt-4 pb-3">
+          <CardTitle className="text-body font-medium flex items-center gap-2">
+            <span>机器节点</span>
+            <span className="text-meta font-normal text-muted-foreground tabular-nums">{net.servers.length}</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="px-5 pb-4 md:p-0">
+          {/* 移动端 390px 卡片 */}
+          <div className="grid gap-2.5 md:hidden">
             {net.servers.map((s) => (
-              <TableRow
+              <Link
                 key={s.name}
-                className="cursor-pointer"
-                {...clickable({ to: `/servers/${encodeURIComponent(s.name)}?tab=network` })}
+                to={`/servers/${encodeURIComponent(s.name)}?tab=network`}
+                className="block min-w-0 space-y-2 rounded-xl border bg-card p-3 text-xs shadow-xs hover:bg-accent/40"
               >
-                <TableCell className="font-mono font-medium">{s.name}</TableCell>
-                <TableCell>
-                  <span className="inline-flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-sm font-medium wrap-anywhere">{s.name}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1.5">
                     <Dot tone={s.online ? "ok" : "idle"} />
                     {s.online ? "在线" : "离线"}
                   </span>
-                </TableCell>
-                <TableCell>
-                  {MODES[s.mode]}{" "}
-                  {!s.configured && <span className="text-xs text-muted-foreground">自动</span>}
-                </TableCell>
-                <TableCell className="font-mono text-xs">{s.private_ip ?? "-"}</TableCell>
-                <TableCell className="font-mono text-xs">{s.public_ip ?? "-"}</TableCell>
-              </TableRow>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-muted-foreground">
+                  <div>接入：{MODES[s.mode]}</div>
+                  <div className="font-mono break-all">内网：{s.private_ip ?? "-"}</div>
+                  <div className="col-span-2 font-mono break-all">公网：{s.public_ip ?? "-"}</div>
+                </div>
+              </Link>
             ))}
-          </TableBody>
-        </Table>
-      </Panel>
+          </div>
+
+          {/* 桌面端表格 */}
+          <div className="hidden overflow-x-auto border-t md:block">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>服务器</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>接入方式</TableHead>
+                  <TableHead>内网地址</TableHead>
+                  <TableHead>公网 IP</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {net.servers.map((s) => (
+                  <TableRow
+                    key={s.name}
+                    className="cursor-pointer"
+                    {...clickable({ to: `/servers/${encodeURIComponent(s.name)}?tab=network` })}
+                  >
+                    <TableCell className="font-mono font-medium">{s.name}</TableCell>
+                    <TableCell>
+                      <span className="inline-flex items-center gap-2">
+                        <Dot tone={s.online ? "ok" : "idle"} />
+                        {s.online ? "在线" : "离线"}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      {MODES[s.mode]}{" "}
+                      {!s.configured && <span className="text-xs text-muted-foreground">自动</span>}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{s.private_ip ?? "-"}</TableCell>
+                    <TableCell className="font-mono text-xs">{s.public_ip ?? "-"}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* 横向可滚动链路矩阵 */}
       {net.servers.length > 1 && (
-        <div className="space-y-2">
-          <SectionTitle>互通延迟矩阵</SectionTitle>
-          <Panel className="overflow-x-auto p-3">
+        <Card className="gap-0">
+          <CardHeader className="px-5 pt-4 pb-3">
+            <CardTitle className="text-body font-medium">互通延迟矩阵</CardTitle>
+          </CardHeader>
+          <CardContent className="px-5 pb-4 overflow-x-auto">
             <table className="w-full min-w-[480px] text-xs">
               <thead>
                 <tr className="border-b text-muted-foreground">
@@ -320,8 +332,8 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                 ))}
               </tbody>
             </table>
-          </Panel>
-        </div>
+          </CardContent>
+        </Card>
       )}
 
       <AccessControl>

@@ -2,10 +2,12 @@ import { LockIcon, LockOpenIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ago, ErrorNote, SectionTitle } from "@/components/common";
+import { ago, ErrorNote } from "@/components/common";
+import { DataTable, type Col } from "@/components/DataTable";
 import { Field } from "@/components/fields";
-import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
+import { ConfirmDialog, Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -436,101 +438,136 @@ export function AccountSecurityPage() {
       </div>
 
       <div className="space-y-2">
-        <SectionTitle
-          action={
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={sesBusy || !sessions?.some((s) => !s.current)}
-              onClick={() => setRevokeOthersOpen(true)}
-            >
-              退出其他全部
-            </Button>
-          }
-        >
-          登录设备与浏览器会话
-        </SectionTitle>
         <ErrorNote error={sesError || sesFailure} />
         {sessions && (
-          <Rows>
-            {sessions.map((s) => (
-              <Row key={s.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 py-2.5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_4rem]">
-                <div className="min-w-0 wrap-anywhere">
-                  <div>
-                    {browser(s.agent)}
-                    {s.current && (
-                      <span className="ml-2 text-xs text-muted-foreground">当前设备</span>
-                    )}
-                  </div>
-                  <div className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</div>
-                </div>
-                <div className="text-xs text-muted-foreground tabular-nums max-md:col-start-1">
-                  最近使用 {s.last_seen_at == null ? "未知" : ago(new Date(s.last_seen_at).toISOString())}
-                </div>
-                <div className="text-xs text-muted-foreground tabular-nums max-md:col-start-1">
-                  登录于 {new Date(s.created_at).toLocaleString("zh-CN")}
-                </div>
-                {!s.current && (
-                  <Button
-                    aria-label={`退出 ${browser(s.agent)} · ${s.addr || "未知"}`}
-                    className="justify-self-end max-md:col-start-2 max-md:row-start-1 max-md:row-span-3"
-                    variant="outline"
-                    size="sm"
-                    disabled={sesBusy}
-                    onClick={() => revokeSession(s.id)}
-                  >
-                    退出
-                  </Button>
-                )}
-              </Row>
-            ))}
-          </Rows>
+          <DataTable
+            title={`活跃登录会话（${sessions.length}）`}
+            actions={
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={sesBusy || !sessions.some((s) => !s.current)}
+                onClick={() => setRevokeOthersOpen(true)}
+              >
+                退出其他全部
+              </Button>
+            }
+            rows={sessions}
+            rowKey={(s) => s.id}
+            cols={
+              [
+                {
+                  key: "device",
+                  header: "设备",
+                  cell: (s) => (
+                    <div className="min-w-0 wrap-anywhere">
+                      <div className="font-medium">
+                        {browser(s.agent)}
+                        {s.current && (
+                          <span className="ml-2 text-xs font-normal text-muted-foreground">当前设备</span>
+                        )}
+                      </div>
+                      <div className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</div>
+                    </div>
+                  ),
+                },
+                {
+                  key: "last",
+                  header: "最近使用",
+                  show: "hidden sm:table-cell",
+                  cell: (s) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {s.last_seen_at == null ? "未知" : ago(new Date(s.last_seen_at).toISOString())}
+                    </span>
+                  ),
+                },
+                {
+                  key: "created",
+                  header: "登录时间",
+                  show: "hidden md:table-cell",
+                  cell: (s) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {new Date(s.created_at).toLocaleString("zh-CN")}
+                    </span>
+                  ),
+                },
+                {
+                  key: "action",
+                  header: "",
+                  right: true,
+                  bare: true,
+                  cell: (s) =>
+                    !s.current ? (
+                      <Button
+                        aria-label={`退出 ${browser(s.agent)} · ${s.addr || "未知"}`}
+                        variant="outline"
+                        size="xs"
+                        disabled={sesBusy}
+                        onClick={() => revokeSession(s.id)}
+                      >
+                        退出
+                      </Button>
+                    ) : null,
+                },
+              ] as Col<SessionRow>[]
+            }
+            empty="暂无活跃会话"
+            fill={false}
+          />
         )}
       </div>
 
       <div className="space-y-2">
         <ErrorNote error={keyError || keyFailure} />
         {coreKey && (
-          <Panel className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-            <h2 className="font-medium sm:w-36">控制面公钥指纹</h2>
-            <code className="min-w-32 flex-1 text-xs break-all" title={coreKey.public_key}>
-              {coreKey.fingerprint}
-            </code>
-            {coreKey.previous_expires_at ? (
-              <>
-                <span className="text-sm">
-                  过渡期至 {new Date(coreKey.previous_expires_at).toLocaleString("zh-CN")}
-                </span>
-                <Button variant="outline" size="sm" onClick={() => setKeyAction("commit")}>
-                  {keyLabels.commit}
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setKeyAction("rollback")}>
-                  {keyLabels.rollback}
-                </Button>
-              </>
-            ) : (
-              <Button variant="outline" size="sm" onClick={() => setKeyAction("rotate")}>
-                {keyLabels.rotate}
-              </Button>
-            )}
-          </Panel>
+          <Card className="gap-0">
+            <CardHeader className="px-5 pt-4 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-body font-medium">控制面公钥指纹</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                {coreKey.previous_expires_at ? (
+                  <>
+                    <span className="text-xs text-muted-foreground">
+                      过渡期至 {new Date(coreKey.previous_expires_at).toLocaleString("zh-CN")}
+                    </span>
+                    <Button variant="outline" size="xs" onClick={() => setKeyAction("commit")}>
+                      {keyLabels.commit}
+                    </Button>
+                    <Button variant="outline" size="xs" onClick={() => setKeyAction("rollback")}>
+                      {keyLabels.rollback}
+                    </Button>
+                  </>
+                ) : (
+                  <Button variant="outline" size="xs" onClick={() => setKeyAction("rotate")}>
+                    {keyLabels.rotate}
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="px-5 pb-4">
+              <code className="text-xs text-muted-foreground break-all" title={coreKey.public_key}>
+                {coreKey.fingerprint}
+              </code>
+            </CardContent>
+          </Card>
         )}
       </div>
 
-      <div className="space-y-2">
-        <SectionTitle>紧急处置</SectionTitle>
-        <Panel className="space-y-2 border-destructive/30 px-4 py-3">
+      <Card className="gap-0 border-destructive/30">
+        <CardHeader className="px-5 pt-4 pb-2">
+          <CardTitle className="text-body font-medium text-destructive">紧急处置</CardTitle>
+        </CardHeader>
+        <CardContent className="px-5 pb-4 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-sm text-muted-foreground">
-              所有网页会话、API 访问令牌和门禁凭证都将立即失效
+            <span className="text-body text-muted-foreground">
+              所有网页会话、API 访问令牌和门禁凭证将立即失效
             </span>
             <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
               作废全部登录凭证
             </Button>
           </div>
           <ErrorNote error={revokeAllErr} />
-        </Panel>
-      </div>
+        </CardContent>
+      </Card>
 
       {mode && totp && (
         <TotpDialog
