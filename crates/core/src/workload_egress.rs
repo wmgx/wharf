@@ -29,7 +29,10 @@ pub(crate) fn validate(
 ) -> Result<(), ApiError> {
   let has_exit = world.servers.get(server).is_some_and(|row| {
     crate::egress::via_candidates(&row.settings).any(|exit| {
-      wharf_api_types::egress::upstream_url(exit).is_some()
+      exit
+        .strip_prefix("proxy:")
+        .is_some_and(|p| world.egress_proxies.contains_key(p))
+        || wharf_api_types::egress::upstream_url(exit).is_some()
         || (world
           .servers
           .get(exit)

@@ -134,9 +134,16 @@ export function UnmanagedPopover({
   const totalCount = activeItems.length + edgeUnmanaged.length;
 
   useEffect(() => {
-    if (params.get("import") === "1") setOpen(true);
-    if (params.get("edge") === "1") setEdgeOpen(true);
-  }, [params]);
+    const hasImport = params.get("import") === "1";
+    const hasEdge = params.get("edge") === "1";
+    if (!hasImport && !hasEdge) return;
+    if (hasImport) setOpen(true);
+    if (hasEdge) setEdgeOpen(true);
+    const next = new URLSearchParams(params);
+    next.delete("import");
+    next.delete("edge");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
 
   const clearParam = (key: "import" | "edge") => {
     if (!params.has(key)) return;

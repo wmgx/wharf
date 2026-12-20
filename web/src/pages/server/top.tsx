@@ -90,7 +90,7 @@ export function ImageTop({ server }: { server?: string }) {
     {!server && <SectionTitle count={images.length}>镜像</SectionTitle>}
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <Input
-        className="min-w-40 flex-1 sm:max-w-64"
+        className="min-w-40 flex-1 sm:max-w-72"
         aria-label="搜索镜像或容器"
         placeholder="搜索镜像或容器"
         value={search}
@@ -114,7 +114,7 @@ export function ImageTop({ server }: { server?: string }) {
     {!rows.length ? (
       !error && !data?.errors[server ?? ""] && <Empty>{!data ? "查询中…" : images.length ? "没有匹配的镜像" : "没有镜像数据"}</Empty>
     ) : (
-      <Table containerClassName="table-scroll table-compact rounded-xl border bg-card">
+      <Table containerClassName="table-scroll rounded-xl border bg-card">
         <TableHeader><TableRow>
           <TableHead>镜像</TableHead>
           {!server && <TableHead>机器</TableHead>}

@@ -55,6 +55,7 @@ export interface ServerView extends Pick<Gen.ServerView, "key_fingerprint" | "ke
     host_docker?: boolean;
     host_system?: boolean;
     egress?: EgressSpec;
+    egress_strict?: boolean;
     via?: string;
     renew_at?: string;
     agent_memory?: string | null;
@@ -385,6 +386,8 @@ export interface BookmarkView {
 }
 
 export type Change =
+  | { op: "upsert_egress_proxy"; name: string; spec: EgressProxy }
+  | { op: "remove_egress_proxy"; name: string }
   | { op: "upsert_var"; name: string; value: string }
   | { op: "remove_var"; name: string }
   | { op: "upsert_bookmark"; id?: string; spec: BookmarkSpec }
@@ -1176,6 +1179,15 @@ export interface ServiceStatus {
 
 export type ScriptRuntime = "python" | "node" | "shell";
 
+export interface TaskRuntime {
+  name: string;
+  version: number;
+  built_in: boolean;
+  spec: { lang: ScriptRuntime; base: string; deps: string; apt: string[] };
+  users: string[];
+  builds: Record<string, { status: "ok" | "building" | "stale" | "error"; size?: number; at: number }>;
+}
+
 export type TaskKind =
   | { kind: "exec"; service: string; container?: string; command: string }
   | {
@@ -1185,7 +1197,7 @@ export type TaskKind =
       env?: Record<string, string>;
       mounts?: string[];
     }
-  | { kind: "script"; runtime: ScriptRuntime; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
+  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
   | { kind: "host"; command: string }
   | { kind: "ping"; token?: string; grace_mins: number };
 
@@ -1199,6 +1211,13 @@ export type TaskSpec = TaskKind & {
   catch_up_mins?: number;
   limits?: Gen.TaskSpec["limits"];
   inherit_server_limits?: Gen.TaskSpec["inherit_server_limits"];
+  use_egress?: boolean;
+  notify_on_change?: boolean;
+  warn_if_empty?: boolean;
+  expect_output?: string | null;
+  expect_regex?: boolean;
+  artifacts_max_mb?: number | null;
+  artifacts_keep?: number | null;
 };
 
 export type TaskStatus =
@@ -1233,8 +1252,11 @@ export interface TaskView {
 }
 
 /** 出口规则：全部走，或预置分组加自定义域名。 */
+export type EgressProxy = { address: string; auth_secret?: string; rules: EgressSpec };
+export type EgressView = { via?: string; serve_port?: number; presets: EgressPreset[]; proxies?: Record<string, EgressProxy> };
 export type EgressSpec = {
   all?: boolean;
+  groups?: Record<string, string[]>;
   presets?: string[];
   domains?: string[];
 };
@@ -1311,3 +1333,231 @@ export type TimelineItem = Gen.TimelineItem;
 export type Timeline = Gen.Timeline;
 export type GateKeyView = Gen.GateKeyView;
 export type GateKeyRequest = Gen.GateKeyRequest;
+
+export interface UptimeTargetRow {
+  kind: string;
+  target: string;
+  uptime_pct: number;
+  incidents: number;
+  downtime_secs: number;
+  longest_secs: number;
+  ongoing: boolean;
+}
+
+export interface UptimeView {
+  range: string;
+  window_start: number;
+  window_end: number;
+  tracking_since?: number | null;
+  rows: UptimeTargetRow[];
+}
+
+export interface LimitSuggestion {
+  container?: string | null;
+  name: string;
+  server: string;
+  current_memory_mb?: number | null;
+  current_cpu_milli?: number | null;
+  memory_mb?: number | null;
+  cpu_milli?: number | null;
+  oom_points: number;
+  memory_class: string;
+  skip?: string | null;
+  memory_reason?: string | null;
+  cpu_reason?: string | null;
+}
+
+export interface ServiceDebugResponse {
+  service: string;
+  server: string;
+  container: string;
+  image: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  duration_ms: number;
+}
+
+export interface FileGrepMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface FileGrepResult {
+  matches: FileGrepMatch[];
+  scanned_files: number;
+  skipped_binary?: number;
+  skipped_large?: number;
+  skipped_links?: number;
+  truncated?: boolean;
+}
+
+export interface BackupDiffSummary {
+  added: number;
+  removed: number;
+  modified: number;
+  unchanged: number;
+  added_bytes: number;
+  removed_bytes: number;
+  removed_excluded_bytes: number;
+  modified_before_bytes: number;
+  modified_after_bytes: number;
+}
+
+export interface BackupDiffEntry {
+  path: string;
+  status: string;
+  kind: string;
+  before_size?: number | null;
+  after_size?: number | null;
+  excluded: boolean;
+}
+
+export interface BackupDiffView {
+  service: string;
+  mode: string;
+  base: string;
+  target: string;
+  summary: BackupDiffSummary;
+  entries: BackupDiffEntry[];
+  truncated: boolean;
+  note?: string | null;
+}
+
+export interface RouteTrafficRow {
+  host: string;
+  target: string;
+  target_kind: string;
+  servers?: string[];
+  reqs: number;
+  c2xx: number;
+  c4xx: number;
+  c5xx: number;
+  c429: number;
+  c401_403: number;
+  bytes_in: number;
+  bytes_out: number;
+  bytes_total: number;
+  err_pct: number;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
+  qps?: number | null;
+}
+
+export interface RouteTopView {
+  range: string;
+  by: string;
+  rows: RouteTrafficRow[];
+}
+
+export interface ServerPortRow {
+  proto: string;
+  port: number;
+  addr: string;
+  family?: string | null;
+  scope: "public" | "private" | "loopback" | string;
+  wildcard: boolean;
+  listening: boolean;
+  owner_kind: string;
+  owner_name: string;
+  expected_owner?: string | null;
+  status: "ok" | "not_listening" | "conflict" | "unexpected_public" | "unmanaged" | string;
+  process?: string | null;
+  unit?: string | null;
+  container?: string | null;
+  project?: string | null;
+}
+
+export interface ServerPortsView {
+  server: string;
+  collected_at_ms: number;
+  summary: {
+    total: number;
+    listening: number;
+    ok: number;
+    not_listening: number;
+    conflict: number;
+    unexpected_public: number;
+    unmanaged: number;
+  };
+  ports: ServerPortRow[];
+}
+
+export interface PlacementRecommendation {
+  server: string;
+  region?: string | null;
+  online: boolean;
+  eligible: boolean;
+  score: number;
+  mem_headroom_bytes: number;
+  disk_headroom_bytes: number;
+  projected_mem_pct?: number | null;
+  projected_disk_pct?: number | null;
+  reason: string;
+}
+
+export interface EgressLogEntry {
+  at_ms: number;
+  target: string;
+  mode: string;
+  path: string;
+  ok: boolean;
+  status?: number | null;
+  error?: string | null;
+  duration_ms: number;
+  bytes_tx: number;
+  bytes_rx: number;
+}
+
+export interface EgressLogResult {
+  server: string;
+  capacity: number;
+  total_recorded: number;
+  entries: EgressLogEntry[];
+}
+
+export interface SecretLeakReport {
+  scanned: string[];
+  failed: { repo: string; reference: string; message: string }[];
+  hits: { repo: string; file: string; commit: string; secret: string }[];
+}
+
+export interface CoreStatusView {
+  version: string;
+  pid: number;
+  started_at: string;
+  uptime_secs: number;
+  safe_mode: boolean;
+  core_move_frozen: boolean;
+  process?: { rss_bytes?: number; cpu_pct?: number };
+  storage?: { db_bytes?: number; wal_bytes?: number; uploads_bytes?: number };
+  connections?: { online_agents?: number; total_agents?: number; in_flight_writes?: number };
+  loops?: {
+    name: string;
+    last_run_at?: string | null;
+    last_ok_at?: string | null;
+    last_error?: string | null;
+    run_count: number;
+    error_count: number;
+  }[];
+}
+
+export interface NetProbeReport {
+  server: string;
+  kind: string;
+  target: string;
+  ok: boolean;
+  reachable: boolean;
+  hint?: string | null;
+  elapsed_ms: number;
+  error?: { kind?: string; detail?: string } | null;
+}
+
+export interface AlertDigestPreview {
+  count: number;
+  title?: string | null;
+  body?: string | null;
+  last_sent_date?: string | null;
+}

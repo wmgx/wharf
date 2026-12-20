@@ -3,8 +3,8 @@ import { ArrowLeftIcon, ArrowUpRightIcon, CheckIcon, CopyIcon } from "lucide-rea
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api, ApiError } from "@/api";
+import { CodeBlock as HighlightCodeBlock } from "@/components/CodeHighlight";
 import { Tip } from "@/components/kit";
-import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { LiveState, NetworkMode, ServerView, ServiceView, Source } from "@/types";
@@ -79,46 +79,58 @@ export function Dot({ tone, className }: { tone: Tone; className?: string }) {
 }
 
 const BADGE: Record<Tone, string> = {
-  ok: "bg-success/10 text-success",
-  warn: "bg-warning/10 text-warning",
-  bad: "bg-destructive/10 text-destructive",
-  idle: "bg-muted text-muted-foreground",
+  ok: "bg-success/10 text-foreground",
+  warn: "bg-warning/14 text-foreground",
+  bad: "bg-destructive/12 text-destructive",
+  idle: "bg-secondary text-muted-foreground",
 };
 
 export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <Badge variant="outline" className={cn("gap-1.5 border-transparent font-medium", BADGE[tone])}>
+    <span
+      className={cn(
+        "inline-flex max-w-full items-center gap-1.5 px-2 py-0.5 rounded-md text-meta font-medium shrink-0 whitespace-nowrap",
+        BADGE[tone],
+      )}
+    >
       <Dot tone={tone} className="size-1.5" />
-      {children}
-    </Badge>
+      <span className="truncate">{children}</span>
+    </span>
   );
 }
 
 /** 服务器名：等宽小标签。 */
 export function ServerTag({ name, onClick }: { name: string; onClick?: () => void }) {
-  const badge = (
-    <Badge
-      variant="outline"
+  return (
+    <span
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onClick={
+        onClick
+          ? (e) => {
+              e.stopPropagation();
+              onClick();
+            }
+          : undefined
+      }
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                onClick();
+              }
+            }
+          : undefined
+      }
       className={cn(
-        "max-w-full font-mono text-xs font-normal text-muted-foreground",
-        onClick && "cursor-pointer hover:border-foreground/40 hover:text-foreground",
+        "inline-flex max-w-full items-center rounded-md border px-1.5 py-px font-mono text-meta text-muted-foreground",
+        onClick && "cursor-pointer hover:text-foreground hover:border-foreground/30",
       )}
     >
       <span className="truncate" title={name}>{name}</span>
-    </Badge>
-  );
-  if (!onClick) return badge;
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      className="inline-flex max-w-full text-left cursor-pointer"
-    >
-      {badge}
-    </button>
+    </span>
   );
 }
 
@@ -154,7 +166,7 @@ export function Mark({ name, url, className }: { name: string; url?: string; cla
   return (
     <span
       className={cn(
-        "grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg border bg-muted text-sm font-semibold text-muted-foreground",
+        "grid size-9 shrink-0 place-items-center overflow-hidden rounded-lg border bg-secondary text-xs font-semibold text-foreground",
         className,
       )}
     >
@@ -220,8 +232,8 @@ export function PageHeader({ title, description, actions, back, count }: { title
 
 export function SectionTitle({ children, count, action }: { children: ReactNode; count?: number; action?: ReactNode }) {
   return (
-    <div className="mt-8 mb-3 flex items-center justify-between gap-2 first:mt-0">
-      <h2 className="flex items-baseline gap-2 text-sm font-medium text-muted-foreground">
+    <div className="mb-2.5 flex min-h-8 items-center justify-between gap-2">
+      <h2 className="flex items-baseline gap-1.5 text-body font-medium text-muted-foreground">
         {children}
         {count != null && <span className="font-normal text-muted-foreground/70">{count}</span>}
       </h2>
@@ -239,9 +251,32 @@ export function Empty({ children, action }: { children: ReactNode; action?: Reac
   );
 }
 
-export function CodeBlock({ children, className }: { children: ReactNode; className?: string }) {
+export function CodeBlock({
+  children,
+  className,
+  lang,
+  wrap,
+  maxHeightClass,
+}: {
+  children: ReactNode;
+  className?: string;
+  lang?: import("@/components/CodeHighlight").CodeLang;
+  wrap?: boolean;
+  maxHeightClass?: string;
+}) {
+  if (typeof children === "string") {
+    return (
+      <HighlightCodeBlock
+        code={children}
+        lang={lang}
+        wrap={wrap}
+        maxHeightClass={maxHeightClass}
+        className={className}
+      />
+    );
+  }
   return (
-    <pre className={cn("max-h-[460px] overflow-auto rounded-lg border bg-muted/40 p-4 font-mono text-xs leading-relaxed", className)}>
+    <pre className={cn("max-h-[460px] overflow-auto rounded-lg border bg-background p-2.5 font-mono text-meta leading-[1.6]", className)}>
       {children}
     </pre>
   );
@@ -296,18 +331,18 @@ export function CopyButton({ text, className }: { text: string; className?: stri
 export function OpenLink({ value, label, className }: { value: string; label?: ReactNode; className?: string }) {
   const href = /^https?:\/\//.test(value) ? value : /^[\d.]+:\d+$|^\[.*\]:\d+$|^localhost:/.test(value) ? `http://${value}` : `https://${value}`;
   return (
-    <span className={cn("group/open inline-flex min-w-0 max-w-full items-center gap-0.5", className)}>
+    <span className={cn("group/open inline-flex min-w-0 max-w-full items-center gap-0.5 text-primary", className)}>
       <a
         href={href}
         target="_blank"
         rel="noreferrer"
         onClick={(e) => e.stopPropagation()}
-        className="inline-flex min-w-0 items-center gap-1 truncate hover:text-primary hover:underline underline-offset-2"
+        className="inline-flex min-w-0 items-center gap-1 truncate hover:underline underline-offset-2"
       >
         <span className="truncate" title={value}>{label ?? value}</span>
-        <ArrowUpRightIcon className="size-3.5 shrink-0 opacity-60" />
+        <ArrowUpRightIcon className="size-3 shrink-0 opacity-80" />
       </a>
-      <CopyButton text={value.replace(/^https?:\/\//, "")} className="opacity-60 group-hover/open:opacity-100" />
+      <CopyButton text={value.replace(/^https?:\/\//, "")} className="opacity-0 group-hover/open:opacity-100 focus-visible:opacity-100 transition-opacity" />
     </span>
   );
 }

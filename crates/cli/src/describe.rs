@@ -403,6 +403,18 @@ fn effect(
   cmd: &clap::Command,
 ) -> (&'static str, &'static [&'static str]) {
   match command {
+    "backup maintenance" => return ("read", &["read"]),
+    "backup check" => return ("direct", &["read", "plan"]),
+    "backup migrate" => return ("direct", &["admin"]),
+    "backup cleanup-legacy" => {
+      return ("direct", &["admin", "confirm"]);
+    }
+    "task runtime set" | "task runtime build" => {
+      return ("direct", &["apply", "exec"]);
+    }
+    "task runtime rm" => {
+      return ("direct", &["apply", "exec", "confirm"]);
+    }
     "cp" => return ("direct", &["exec", "host"]),
     "shell" => return ("read", &[]),
     "service shell" => return ("direct", &["exec"]),

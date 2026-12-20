@@ -2,14 +2,14 @@ import { useEffect } from "react";
 import { PlusIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { useState } from "react";
-import { ShieldBanIcon, ShieldCheckIcon, Trash2Icon } from "lucide-react";
+import { ShieldBanIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { ErrorNote } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Field, Picker, Segmented } from "@/components/fields";
-import { ConfirmDialog } from "@/components/kit";
+import { ConfirmDialog, Facts } from "@/components/kit";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useStatus } from "@/status";
 import type { AllowLeaseView, IpBanScopeKind, IpBanView } from "@/types";
 
@@ -63,6 +64,8 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
 
   // 永久删除确认（不做 3 分钟自动回滚）
   const [removing, setRemoving] = useState<{ kind: Sub; id: string; label: string } | null>(null);
+  const [selectedBan, setSelectedBan] = useState<IpBanView | null>(null);
+  const [selectedLease, setSelectedLease] = useState<AllowLeaseView | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
 
   useEffect(() => {
@@ -204,7 +207,8 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
             fill
             rows={bans ?? []}
             rowKey={(b) => b.id}
-            empty={<EmptyState title="暂无来源 IP 封禁规则" />}
+            onRowClick={(b) => setSelectedBan(b)}
+            empty={<EmptyState title="没有被封禁的 IP" />}
             cols={[
               {
                 key: "cidr",
@@ -243,25 +247,6 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
                   </span>
                 ),
               },
-              {
-                key: "op",
-                header: "",
-                right: true,
-                bare: true,
-                cell: (b) => (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={`解除封禁 ${b.cidr}`}
-                    onClick={() =>
-                      setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` })
-                    }
-                  >
-                    <Trash2Icon className="size-3.5 text-muted-foreground" />
-                  </Button>
-                ),
-              },
             ]}
           />
         </>
@@ -274,7 +259,8 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
             fill
             rows={leases ?? []}
             rowKey={(l) => l.id}
-            empty={<EmptyState title="暂无临时敲门放行记录" />}
+            onRowClick={(l) => setSelectedLease(l)}
+            empty={<EmptyState title="暂无临时放行记录" />}
             cols={[
               {
                 key: "cidr",
@@ -308,29 +294,88 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
                   </span>
                 ),
               },
-              {
-                key: "op",
-                header: "",
-                right: true,
-                bare: true,
-                cell: (l) => (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={`撤销放行 ${l.cidr}`}
-                    onClick={() =>
-                      setRemoving({ kind: "leases", id: l.id, label: `放行 ${l.cidr}` })
-                    }
-                  >
-                    <Trash2Icon className="size-3.5 text-muted-foreground" />
-                  </Button>
-                ),
-              },
             ]}
           />
         </>
       )}
+
+      <Sheet open={Boolean(selectedBan)} onOpenChange={(o) => !o && setSelectedBan(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selectedBan && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selectedBan.cidr}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    ["范围", selectedBan.scope_kind === "global" ? "全局" : `${selectedBan.scope_kind}:${selectedBan.scope_target ?? ""}`],
+                    ["状态", <StatusBadge tone={selectedBan.expired ? "idle" : "error"} text={selectedBan.expired ? "已过期" : selectedBan.expires_at ? "限时封禁" : "永久封禁"} />],
+                    ["原因", selectedBan.reason || "—"],
+                    ["到期时间", selectedBan.expires_at ? new Date(selectedBan.expires_at).toLocaleString("zh-CN") : "永不"],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const b = selectedBan;
+                    setSelectedBan(null);
+                    setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` });
+                  }}
+                >
+                  解除封禁
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={() => setSelectedBan(null)}>
+                  关闭
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={Boolean(selectedLease)} onOpenChange={(o) => !o && setSelectedLease(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          {selectedLease && (
+            <>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="font-mono pr-6">{selectedLease.cidr}</SheetTitle>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4">
+                <Facts
+                  items={[
+                    ["目标", `${selectedLease.target_kind}:${selectedLease.target_key}`],
+                    ["状态", <StatusBadge tone={selectedLease.expired ? "idle" : "ok"} text={selectedLease.expired ? "已过期" : "放行中"} />],
+                    ["说明", selectedLease.note || "—"],
+                    ["到期时间", new Date(selectedLease.expires_at).toLocaleString("zh-CN")],
+                  ]}
+                />
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const l = selectedLease;
+                    setSelectedLease(null);
+                    setRemoving({ kind: "leases", id: l.id, label: `放行 ${l.cidr}` });
+                  }}
+                >
+                  撤销放行
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={() => setSelectedLease(null)}>
+                  关闭
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <Dialog open={banOpen} onOpenChange={setBanOpen}>
         <DialogContent className="sm:max-w-md">

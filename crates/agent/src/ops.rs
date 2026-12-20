@@ -889,6 +889,9 @@ impl Ops {
         .map_err(|_| ApiError::internal("清理任务产物失败"))??;
         Ok(Value::Null)
       }
+      AgentOp::TaskRuntime(job) => to_value(
+        crate::task_runtime::run(&self.docker, &job, ctx).await?,
+      ),
       AgentOp::TaskRun(job) => to_value(
         crate::task::run(&self.docker, &job, ctx, &self.shutdown)
           .await?,

@@ -945,6 +945,7 @@ async fn execute(
       limits: None,
       name: config::hash(hostname)[..32].to_string(),
       how: TaskHow::Script {
+        local_image: false,
         image: script.image.clone().unwrap_or_else(|| {
           tasks::script_image(script.runtime).into()
         }),

@@ -50,7 +50,9 @@ export function FilterChip({
       onClick={onClick}
       className={cn(
         "h-8 px-2.5 rounded-md text-body whitespace-nowrap cursor-pointer transition-colors tabular-nums",
-        active ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+        active
+          ? "bg-primary/10 text-primary font-medium"
+          : "text-muted-foreground hover:bg-accent hover:text-foreground"
       )}
     >
       {children}

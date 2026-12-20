@@ -23,9 +23,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, HostExecJob, NODE_IMAGE, PYTHON_IMAGE, SHELL_IMAGE,
-    ServiceDisk, TASK_DATA_PREFIX, TaskHow, TaskInput, TaskRunJob,
-    TaskRunResult,
+    AgentOp, HostExecJob, ServiceDisk, TASK_DATA_PREFIX, TaskHow,
+    TaskInput, TaskRunJob, TaskRunResult,
   },
   validate_name,
   view::{
@@ -1340,8 +1339,20 @@ async fn run_on_agent(
     .as_ref()
     .map(|_| state.hub.task_limits_conn_id(&spec.server))
     .transpose()?;
-  let bound_conn = request.conn.or(proxy_conn).or(limit_conn);
-  if [request.conn, proxy_conn, limit_conn]
+  let runtime_conn = match &spec.how {
+    TaskKind::Script {
+      runtime_env: Some(_),
+      ..
+    } => Some(state.hub.task_runtime_conn_id(&spec.server)?),
+    // 旧 agent 沿用按任务拉基础镜像的路径。
+    TaskKind::Script { image: None, .. } => {
+      state.hub.task_runtime_conn_id(&spec.server).ok()
+    }
+    _ => None,
+  };
+  let bound_conn =
+    request.conn.or(proxy_conn).or(limit_conn).or(runtime_conn);
+  if [request.conn, proxy_conn, limit_conn, runtime_conn]
     .into_iter()
     .flatten()
     .any(|id| Some(id) != bound_conn)
@@ -1396,21 +1407,40 @@ async fn run_on_agent(
     },
     TaskKind::Script {
       runtime,
+      runtime_env,
       code,
       deps,
       image,
       env,
       ..
-    } => TaskHow::Script {
-      image: image
-        .clone()
-        .unwrap_or_else(|| script_image(*runtime).to_string()),
-      runtime: *runtime,
-      code: code.clone(),
-      deps: deps.clone(),
-      mirrors: server.settings.build_env.clone(),
-      env: env_with_overrides(env)?,
-    },
+    } => {
+      let env = env_with_overrides(env)?;
+      let image = if let Some(conn) = runtime_conn {
+        crate::task_runtimes::prepare(
+          state,
+          snap,
+          (&spec.server, conn),
+          runtime_env.as_deref().unwrap_or_else(|| runtime.key()),
+          Some(*runtime),
+          cancel,
+        )
+        .await?
+        .id
+      } else {
+        image
+          .clone()
+          .unwrap_or_else(|| script_image(*runtime).to_string())
+      };
+      TaskHow::Script {
+        image,
+        local_image: runtime_conn.is_some(),
+        runtime: *runtime,
+        code: code.clone(),
+        deps: deps.clone(),
+        mirrors: server.settings.build_env.clone(),
+        env,
+      }
+    }
     TaskKind::Container {
       image,
       command,
@@ -1494,11 +1524,7 @@ async fn run_on_agent(
 }
 
 pub(crate) fn script_image(runtime: ScriptRuntime) -> &'static str {
-  match runtime {
-    ScriptRuntime::Python => PYTHON_IMAGE,
-    ScriptRuntime::Node => NODE_IMAGE,
-    ScriptRuntime::Shell => SHELL_IMAGE,
-  }
+  runtime.image()
 }
 
 pub(crate) async fn insert_run(
@@ -2158,9 +2184,18 @@ pub async fn put(
     }
   }
   validate(&name, &spec, &snap)?;
+  let _runtime = crate::task_runtimes::reference(&spec.how)
+    .map(|env| {
+      s.locks.acquire(
+        crate::locks::LockSpec::TaskRuntime(env.into(), None),
+        "保存任务运行环境",
+      )
+    })
+    .transpose()?;
   let old_cli = crate::api::cli_api(&headers) == Some(2);
   let result = s.db.call(move |c| {
     let mut spec = spec;
+    crate::task_runtimes::validate_task(c,&spec.how)?;
     crate::secret_policy::validate_task_restrictions(
       &name, &spec.how, &crate::secret_restrictions::load(c)?,
     )?;
@@ -2170,7 +2205,8 @@ pub async fn put(
       || (old.inherit_server_limits && !spec.inherit_server_limits)
       || (old.expect_output.is_some() && spec.expect_output.is_none())
       || (old.warn_if_empty && !spec.warn_if_empty)
-      || (old.notify_on_change && !spec.notify_on_change))
+      || (old.notify_on_change && !spec.notify_on_change)
+      || (crate::task_runtimes::reference(&old.how).is_some() && crate::task_runtimes::reference(&spec.how).is_none()))
     {
       return Err(crate::api::old_cli_runtime_options());
     }

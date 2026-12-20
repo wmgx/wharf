@@ -35,7 +35,7 @@ function durationText(from?: string, to?: string): string {
 
 type RunFilter = "all" | Run["status"];
 
-export function ObserveRunsPanel({ navigation }: { navigation: ReactNode }) {
+export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
   const actions = useActions();
   const { data, error, refresh } = usePoll<Run[]>("/api/runs?limit=100", 5000);
   const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);
@@ -191,10 +191,8 @@ export function ObserveRunsPanel({ navigation }: { navigation: ReactNode }) {
                   const failed = r.steps.find((s) => s.status === "failed");
                   return (
                     <div data-run-row={r.run_id} className="min-w-0 space-y-0.5">
-                      <div className="flex items-baseline gap-2">
-                        <span className="truncate font-medium" title={title}>{title}</span>
-                        <span className="hidden xl:inline-block max-w-40 truncate shrink-0 font-mono text-meta text-muted-foreground" title={r.run_id}>{r.run_id}</span>
-                      </div>
+                      <div className="truncate font-medium" title={title}>{title}</div>
+                      <div className="truncate font-mono text-meta text-muted-foreground" title={r.run_id}>{r.run_id}</div>
                       {failed?.error?.message && (
                         <div className="truncate text-meta text-destructive" title={failed.error.message}>{failed.error.message}</div>
                       )}

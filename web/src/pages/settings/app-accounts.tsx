@@ -1,16 +1,18 @@
-import { CopyIcon, EllipsisIcon, EyeIcon, EyeOffIcon, LinkIcon, PencilIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
+import { CopyIcon, EyeIcon, EyeOffIcon, LinkIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, ApiError, usePoll } from "@/api";
-import { ago, CopyButton, Empty, ErrorNote, SectionTitle } from "@/components/common";
+import { ago, CopyButton, ErrorNote } from "@/components/common";
+import { DataTable } from "@/components/DataTable";
+import { EmptyState } from "@/components/EmptyState";
 import { Field, Picker } from "@/components/fields";
-import { ConfirmDialog, Panel, Tip } from "@/components/kit";
+import { ConfirmDialog, Facts, Panel } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { useStatus } from "@/status";
 import type { AppAccountView } from "@/types.gen";
@@ -24,11 +26,24 @@ const domainTag = "rounded-md bg-muted px-1.5 py-0.5 text-xs";
 type PasswordAction = { account: AppAccountView; copyOnly: boolean };
 type Revealed = { account: AppAccountView; password: string };
 
-export function AppAccounts({ selected, hostname }: { selected: string | null; hostname: string | null }) {
+export function AppAccounts({
+  selected,
+  hostname,
+  search = "",
+  addSignal = 0,
+  onAddConsumed,
+}: {
+  selected: string | null;
+  hostname: string | null;
+  search?: string;
+  addSignal?: number;
+  onAddConsumed?: () => void;
+}) {
   const { status } = useStatus();
-  const { data, error, refresh } = usePoll<AppAccountView[]>(endpoint, null);
+  const { data, loading, error, refresh } = usePoll<AppAccountView[]>(endpoint, null);
   const [, setParams] = useSearchParams();
   const [editing, setEditing] = useState<{ account?: AppAccountView; hostname?: string } | null>(null);
+  const [selectedAccount, setSelectedAccount] = useState<AppAccountView | null>(null);
   const [associating, setAssociating] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
@@ -40,6 +55,12 @@ export function AppAccounts({ selected, hostname }: { selected: string | null; h
   useEffect(() => {
     if (selectedExists) document.getElementById(`app-account-${selected}`)?.scrollIntoView({ block: "nearest" });
   }, [selected, selectedExists]);
+  useEffect(() => {
+    if (addSignal > 0) {
+      setEditing({});
+      onAddConsumed?.();
+    }
+  }, [addSignal, onAddConsumed]);
 
   const clearHostname = () => setParams((params) => {
     const next = new URLSearchParams(params);
@@ -98,52 +119,133 @@ export function AppAccounts({ selected, hostname }: { selected: string | null; h
   const linked = data?.find((a) => a.name === associating);
   const deleting = data?.find((a) => a.name === removing);
   const hostnames = status?.routes.filter((r) => r.spec.expires_at == null).map((r) => r.spec.hostname).sort() ?? [];
+  const kw = search.trim().toLowerCase();
+  const rows = (data ?? []).filter(
+    (a) => !kw || `${a.name} ${a.username} ${a.note ?? ""} ${a.domains.map((d) => d.hostname).join(" ")}`.toLowerCase().includes(kw),
+  );
 
   return <>
-    <SectionTitle count={data?.length} action={<Button variant="ghost" size="sm" onClick={() => setEditing({})}><PlusIcon />添加</Button>}>应用账号</SectionTitle>
-    <p className="mb-3 text-sm text-muted-foreground">
-      登录应用用的账号和密码。代登录使用域名的默认账号；服务配置里写 <code className="font-mono">[[account.名称.password]]</code> 引用。和「密钥」不同，密码可以查看，查看前需要验证 Wharf 登录密码。
-    </p>
     {hostname && <ChooseDefault key={hostname} hostname={hostname} accounts={data ?? []} onSelect={(name) => setDefault(name, hostname)} onAdd={() => setEditing({ hostname })} onClose={clearHostname} />}
     <ErrorNote error={error || failure} />
-    {data?.length === 0 && <Empty>还没有应用账号。添加后关联到域名，代登录会使用域名的默认账号。</Empty>}
-    {!!data?.length && <Panel className="divide-y">
-      {data.map((account) => <div key={account.name} id={`app-account-${account.name}`} className={`grid gap-1 px-4 py-2.5 ${selected === account.name ? "bg-muted/50" : ""}`}>
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="min-w-32 break-all font-mono text-xs">{account.name}</span>
-            <span className="inline-flex min-w-0 items-center gap-1">
-              <span className="shrink-0 text-xs text-muted-foreground">用户名</span>
-              <span className="break-all text-sm">{account.username}</span>
-              <CopyButton text={account.username} />
+    <DataTable
+      fill
+      loading={loading}
+      rows={rows}
+      rowKey={(a) => a.name}
+      onRowClick={(a) => setSelectedAccount(a)}
+      empty={<EmptyState title={kw ? "没有匹配的应用账号" : "暂无应用账号"} />}
+      cols={[
+        { key: "name", header: "账号", cell: (a) => <span className="font-mono font-medium">{a.name}</span> },
+        {
+          key: "username",
+          header: "用户名",
+          cell: (a) => (
+            <span className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+              <span>{a.username}</span>
+              <CopyButton text={a.username} />
             </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <span className="text-xs text-muted-foreground" title={new Date(account.updated_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}>{ago(account.updated_at)}</span>
-            <DropdownMenu modal={false}>
-              <Tip text="账号操作"><DropdownMenuTrigger asChild><Button aria-label={`${account.name} 的操作`} variant="ghost" size="icon-xs"><EllipsisIcon /></Button></DropdownMenuTrigger></Tip>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => setEditing({ account })}><PencilIcon />编辑</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setAssociating(account.name)}><LinkIcon />关联域名…</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => void requestPassword(account, false)}><EyeIcon />显示密码</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => void requestPassword(account, true)}><CopyIcon />复制密码</DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onSelect={() => { setRemoveError(null); setRemoving(account.name); }}><Trash2Icon />删除</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-        {account.note && <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs text-muted-foreground">{account.note}</p>}
-        <div className="flex flex-wrap gap-1.5">
-          {account.domains.length ? account.domains.map((domain) => {
-            const label = domain.hostname + (domain.is_default ? " · 默认" : "");
-            return domain.exists
-              ? <Link key={domain.hostname} className={`${domainTag} break-all hover:bg-accent`} to={`/domains?open=${encodeURIComponent(domain.hostname)}`}>{label}</Link>
-              : <span key={domain.hostname} className={`${domainTag} break-all text-muted-foreground line-through`} title="域名不存在">{label}</span>;
-          }) : <span className="text-xs text-muted-foreground">没有关联域名</span>}
-        </div>
-      </div>)}
-    </Panel>}
+          ),
+        },
+        {
+          key: "domains",
+          header: "关联域名",
+          cell: (a) => (
+            <div className="flex flex-wrap gap-1" onClick={(e) => e.stopPropagation()}>
+              {a.domains.length ? a.domains.map((domain) => {
+                const label = domain.hostname + (domain.is_default ? " · 默认" : "");
+                return domain.exists
+                  ? <Link key={domain.hostname} className={`${domainTag} break-all hover:bg-accent`} to={`/domains/${encodeURIComponent(domain.hostname)}`}>{label}</Link>
+                  : <span key={domain.hostname} className={`${domainTag} break-all text-muted-foreground line-through`} title="域名不存在">{label}</span>;
+              }) : <span className="text-meta text-muted-foreground">—</span>}
+            </div>
+          ),
+        },
+        { key: "note", header: "备注", cell: (a) => <span className="text-meta text-muted-foreground line-clamp-1">{a.note || "—"}</span> },
+        { key: "updated", header: "更新时间", cell: (a) => <span className="text-meta text-muted-foreground whitespace-nowrap">{ago(a.updated_at)}</span> },
+      ]}
+    />
+    <Sheet open={Boolean(selectedAccount)} onOpenChange={(o) => !o && setSelectedAccount(null)}>
+      <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+        {selectedAccount && (
+          <>
+            <SheetHeader className="border-b px-5 py-4">
+              <SheetTitle className="font-mono pr-6">{selectedAccount.name}</SheetTitle>
+            </SheetHeader>
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              <Facts
+                items={[
+                  ["用户名", <span className="inline-flex items-center gap-1">{selectedAccount.username}<CopyButton text={selectedAccount.username} /></span>],
+                  ["备注", selectedAccount.note || "—"],
+                  ["更新时间", ago(selectedAccount.updated_at)],
+                  [
+                    "关联域名",
+                    selectedAccount.domains.length ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedAccount.domains.map((domain) => {
+                          const label = domain.hostname + (domain.is_default ? " · 默认" : "");
+                          return domain.exists
+                            ? <Link key={domain.hostname} className={`${domainTag} break-all hover:bg-accent`} to={`/domains/${encodeURIComponent(domain.hostname)}`}>{label}</Link>
+                            : <span key={domain.hostname} className={`${domainTag} break-all text-muted-foreground line-through`}>{label}</span>;
+                        })}
+                      </div>
+                    ) : "无",
+                  ],
+                ]}
+              />
+              <div className="flex flex-wrap gap-2 pt-2 border-t">
+                <Button type="button" variant="outline" size="sm" onClick={() => void requestPassword(selectedAccount, false)}>
+                  <EyeIcon className="size-3.5" />
+                  显示密码
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={() => void requestPassword(selectedAccount, true)}>
+                  <CopyIcon className="size-3.5" />
+                  复制密码
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const n = selectedAccount.name;
+                    setSelectedAccount(null);
+                    setAssociating(n);
+                  }}
+                >
+                  <LinkIcon className="size-3.5" />
+                  关联域名
+                </Button>
+              </div>
+            </div>
+            <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => {
+                  const n = selectedAccount.name;
+                  setSelectedAccount(null);
+                  setRemoveError(null);
+                  setRemoving(n);
+                }}
+              >
+                删除
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const acc = selectedAccount;
+                  setSelectedAccount(null);
+                  setEditing({ account: acc });
+                }}
+              >
+                编辑
+              </Button>
+            </SheetFooter>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
     {editing && <AccountEditor account={editing.account} names={data?.map((a) => a.name) ?? []} onClose={() => setEditing(null)} onSaved={async (name) => {
       await refresh();
       if (editing.hostname) await setDefault(name, editing.hostname);

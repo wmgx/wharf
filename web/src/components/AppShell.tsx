@@ -65,6 +65,10 @@ import { useShell } from "@/store/shell-store";
 import type { ArmedApplyView, BriefView, Run, TaskView } from "@/types";
 import type { VersionView } from "@/components/upgrade";
 
+const ReviewAnnotator = import.meta.env.DEV
+  ? React.lazy(() => import("@/components/ReviewAnnotator").then((m) => ({ default: m.ReviewAnnotator })))
+  : null;
+
 export function AppShell({
   username,
   onLogout,
@@ -128,13 +132,14 @@ export function AppShell({
     ...routes.map((r) => [r.spec.hostname, "证书", `/domains/${encodeURIComponent(r.spec.hostname)}`]),
   ].filter(([name, label]) => words.some((w) => w && label.includes(w)) && words.every((w) => name.includes(w) || label.includes(w)));
 
-  const hasAlert = issues.some((i) => i.level === "fault" || i.level === "warn");
+  const alertCount = issues.filter((i) => i.level === "fault" || i.level === "warn").length;
+  const hasAlert = alertCount > 0;
 
   const navGroups: { title?: string; items: NavItem[] }[] = [
     {
       items: [
         { id: "home", label: "首页", path: "/", icon: Home, matchPrefix: ["/"] },
-        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert },
+        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert, alertCount },
       ],
     },
     {
@@ -232,7 +237,6 @@ export function AppShell({
   const running = recentRuns.filter((r) => r.status === "running");
   const finished = recentRuns.filter((r) => r.status !== "running").slice(0, 4);
   const pendingArmed = armed && (armed.status === "pending_confirm" || armed.status === "running");
-  const isFullWidthServer = location.pathname.startsWith("/servers") && !location.pathname.endsWith("/terminal");
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -443,7 +447,7 @@ export function AppShell({
             <div
               id="wharf-view-root"
               className={cn(
-                isFullWidthServer ? "min-h-full" : "max-w-[1380px] mx-auto pt-5 pb-14 has-[.table-scroll]:pb-4 has-[.fill-log]:pb-4",
+                "max-w-[1380px] mx-auto pt-5 pb-14 has-[.fill-log]:pb-4",
                 "has-[>.task-code-page]:h-full has-[>.task-code-page]:pb-4 has-[.settings-file-page]:h-full has-[.settings-file-page]:pb-4"
               )}
             >
@@ -454,12 +458,12 @@ export function AppShell({
           {activeDraft && (activeDraft.count > 0 || activeDraft.extra) && (
             <div
               id="wharf-global-draft-bar"
-              className="shrink-0 border-t bg-card shadow-[0_-4px_16px_rgba(0,0,0,0.06)] px-3 sm:px-6 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] z-20"
+              className="shrink-0 border-t-2 border-t-primary/30 bg-card shadow-[0_-6px_20px_rgba(0,0,0,0.08)] px-3 sm:px-6 py-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom,0px))] z-20"
             >
-              <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="max-w-[1380px] mx-auto flex flex-wrap items-center justify-between gap-3 text-sm">
                 {activeDraft.count > 0 && (
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="size-2 rounded-full bg-primary shrink-0" />
+                  <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                    <span className="size-2.5 rounded-full bg-primary shrink-0" />
                     <span className="font-medium text-foreground truncate">
                       {activeDraft.objectLabel} 有 <span className="tabular-nums font-semibold">{activeDraft.count}</span> 项待执行改动
                       {activeDraft.sections.length ? `（${activeDraft.sections.join("、")}）` : ""}
@@ -469,7 +473,7 @@ export function AppShell({
                         type="button"
                         id="wharf-gd-go-edit"
                         onClick={activeDraft.onGoEdit}
-                        className="text-primary hover:underline cursor-pointer shrink-0"
+                        className="text-primary hover:underline cursor-pointer shrink-0 font-medium"
                       >
                         回到编辑
                       </button>
@@ -480,10 +484,10 @@ export function AppShell({
                   {activeDraft.extra}
                   {activeDraft.count > 0 && (
                     <>
-                      <Button type="button" id="wharf-gd-discard" variant="outline" size="xs" onClick={() => activeDraft.onDiscard(false)}>
+                      <Button type="button" id="wharf-gd-discard" variant="outline" size="sm" onClick={() => activeDraft.onDiscard(false)}>
                         放弃草稿
                       </Button>
-                      <Button type="button" id="wharf-gd-preview" size="xs" onClick={activeDraft.onPreview}>
+                      <Button type="button" id="wharf-gd-preview" size="sm" onClick={activeDraft.onPreview}>
                         预览后执行
                       </Button>
                     </>
@@ -591,6 +595,11 @@ export function AppShell({
       </CommandDialog>
 
       <LeaveGuardDialog />
+      {ReviewAnnotator && (
+        <React.Suspense fallback={null}>
+          <ReviewAnnotator />
+        </React.Suspense>
+      )}
     </TooltipProvider>
   );
 }
@@ -605,10 +614,8 @@ function buildBreadcrumbs(p: string, search: string): { label: string; to?: stri
   else if (p.startsWith("/edge/")) segments.push({ label: "服务", to: "/services" }, { label: `边缘 · ${decodeURIComponent(p.slice("/edge/".length))}` });
   else if (p.startsWith("/public-services/")) segments.push({ label: "公共服务", to: "/services?view=public" }, { label: decodeURIComponent(p.slice("/public-services/".length)) });
   else if (p === "/domains" || p === "/entries" || p === "/gateways") {
-    const tab = new URLSearchParams(search).get("tab");
     const open = new URLSearchParams(search).get("open");
     if (open) segments.push({ label: "域名与入口", to: "/domains" }, { label: open });
-    else if (tab === "gateways" || tab === "entries") segments.push({ label: "域名与入口", to: "/domains" }, { label: "网关" });
     else segments.push({ label: "域名与入口" });
   } else if (p.startsWith("/domains/")) segments.push({ label: "域名与入口", to: "/domains" }, { label: decodeURIComponent(p.slice("/domains/".length)) });
   else if (p.startsWith("/gateways/")) segments.push({ label: "域名与入口", to: "/domains?tab=gateways" }, { label: decodeURIComponent(p.slice("/gateways/".length)) });
@@ -622,7 +629,7 @@ function buildBreadcrumbs(p: string, search: string): { label: string; to?: stri
   else if (p.startsWith("/notes")) segments.push({ label: "备忘与知识库" });
   else if (p.startsWith("/observe") || p.startsWith("/activity") || p.startsWith("/alerts")) segments.push({ label: "观测与记录" });
   else if (p.startsWith("/security") || p.startsWith("/settings") || p.startsWith("/accounts")) segments.push({ label: "密钥与凭据" });
-  else if (p.startsWith("/account")) segments.push({ label: "登录与安全" });
+  else if (p.startsWith("/account")) segments.push({ label: "账号与登录安全" });
   else if (p.startsWith("/system")) segments.push({ label: "系统" });
   return segments;
 }

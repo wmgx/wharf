@@ -1,11 +1,14 @@
-import { LockIcon, LockOpenIcon } from "lucide-react";
+import { LockIcon, LockOpenIcon, SmartphoneIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { ago, ErrorNote, SectionTitle } from "@/components/common";
+import { ago, ErrorNote, StatusBadge } from "@/components/common";
+import { DataTable, type Col } from "@/components/DataTable";
 import { Field } from "@/components/fields";
-import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
+import { ConfirmDialog } from "@/components/kit";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -40,42 +43,43 @@ function VaultPanel() {
   };
 
   return (
-    <div className="space-y-2">
-      <Panel className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-        <h2 className="font-medium sm:w-36">加密备注保险箱</h2>
-        <div className="flex flex-1 items-center gap-2 text-muted-foreground">
-          {unlocked ? (
-            <LockOpenIcon className="size-4 text-success" />
-          ) : (
-            <LockIcon className="size-4 text-muted-foreground" />
-          )}
-          <span>
-            {!supported
-              ? "浏览器不支持加密"
-              : unlocked
-                ? "已解锁"
-                : "已锁定"}
-          </span>
+    <div className="h-full">
+      <Card className="h-full gap-0 flex flex-col justify-between p-5 text-body">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-body font-semibold flex items-center gap-1.5">
+            {unlocked ? (
+              <LockOpenIcon className="size-4 text-success" />
+            ) : (
+              <LockIcon className="size-4 text-muted-foreground" />
+            )}
+            加密备注保险箱
+          </h2>
+          <StatusBadge tone={!supported ? "idle" : unlocked ? "ok" : "idle"}>
+            {!supported ? "不支持" : unlocked ? "已解锁" : "已锁定"}
+          </StatusBadge>
         </div>
-        {supported &&
-          (unlocked ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                vault.lock();
-                setUnlocked(false);
-                toast.info("保险箱已锁定");
-              }}
-            >
-              立即锁定
-            </Button>
-          ) : (
-            <Button variant="outline" size="sm" onClick={() => setAsk(true)}>
-              验证密码解锁
-            </Button>
-          ))}
-      </Panel>
+        {supported && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {unlocked ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  vault.lock();
+                  setUnlocked(false);
+                  toast.info("保险箱已锁定");
+                }}
+              >
+                立即锁定
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setAsk(true)}>
+                验证密码解锁
+              </Button>
+            )}
+          </div>
+        )}
+      </Card>
 
       <Dialog open={ask} onOpenChange={setAsk}>
         <DialogContent className="sm:max-w-sm">
@@ -402,129 +406,173 @@ export function AccountSecurityPage() {
 
   return (
     <div className="space-y-4">
-      <div id="two-factor" className="space-y-2">
-        <ErrorNote error={totpError} />
-        {totp && (
-          <Panel className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm sm:gap-3">
-            <h2 className="font-medium sm:w-36">两步验证（TOTP）</h2>
-            <span className="flex-1 whitespace-nowrap text-muted-foreground">
-              {totp.enabled ? `已开启 · 恢复码剩 ${totp.recovery_left} 个` : "尚未开启"}
-            </span>
-            <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
-              {totp.enabled ? "更换认证器" : "开启两步验证"}
-            </Button>
-            {totp.enabled && (
-              <>
-                <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
-                  重新生成恢复码
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+        <div id="two-factor" className="h-full space-y-2">
+          <ErrorNote error={totpError} />
+          {totp && (
+            <Card className="h-full gap-0 flex flex-col justify-between p-5 text-body">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-body font-semibold flex items-center gap-1.5">
+                  <SmartphoneIcon className="size-4 text-muted-foreground" />
+                  两步验证（TOTP）
+                </h2>
+                <StatusBadge tone={totp.enabled ? "ok" : "idle"}>
+                  {totp.enabled ? `已开启 · 剩 ${totp.recovery_left}` : "未开启"}
+                </StatusBadge>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setMode("begin")}>
+                  {totp.enabled ? "更换认证器" : "开启两步验证"}
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
-                  关闭
-                </Button>
-              </>
-            )}
-          </Panel>
-        )}
+                {totp.enabled && (
+                  <>
+                    <Button variant="outline" size="sm" onClick={() => setMode("recovery")}>
+                      重新生成恢复码
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => setMode("disable")}>
+                      关闭
+                    </Button>
+                  </>
+                )}
+              </div>
+            </Card>
+          )}
+        </div>
+
+        <VaultPanel />
       </div>
 
-      <VaultPanel />
-
       <div className="space-y-2">
-        <SectionTitle
-          action={
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={sesBusy || !sessions?.some((s) => !s.current)}
-              onClick={() => setRevokeOthersOpen(true)}
-            >
-              退出其他全部
-            </Button>
-          }
-        >
-          登录设备与浏览器会话
-        </SectionTitle>
         <ErrorNote error={sesError || sesFailure} />
         {sessions && (
-          <Rows>
-            {sessions.map((s) => (
-              <Row key={s.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 py-2.5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_4rem]">
-                <div className="min-w-0 wrap-anywhere">
-                  <div>
-                    {browser(s.agent)}
-                    {s.current && (
-                      <span className="ml-2 text-xs text-muted-foreground">当前设备</span>
-                    )}
-                  </div>
-                  <div className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</div>
-                </div>
-                <div className="text-xs text-muted-foreground tabular-nums max-md:col-start-1">
-                  最近使用 {s.last_seen_at == null ? "未知" : ago(new Date(s.last_seen_at).toISOString())}
-                </div>
-                <div className="text-xs text-muted-foreground tabular-nums max-md:col-start-1">
-                  登录于 {new Date(s.created_at).toLocaleString("zh-CN")}
-                </div>
-                {!s.current && (
-                  <Button
-                    aria-label={`退出 ${browser(s.agent)} · ${s.addr || "未知"}`}
-                    className="justify-self-end max-md:col-start-2 max-md:row-start-1 max-md:row-span-3"
-                    variant="outline"
-                    size="sm"
-                    disabled={sesBusy}
-                    onClick={() => revokeSession(s.id)}
-                  >
-                    退出
-                  </Button>
-                )}
-              </Row>
-            ))}
-          </Rows>
+          <DataTable
+            fill={false}
+            title={`活跃登录会话（${sessions.length}）`}
+            actions={
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={sesBusy || !sessions.some((s) => !s.current)}
+                onClick={() => setRevokeOthersOpen(true)}
+              >
+                退出其他全部
+              </Button>
+            }
+            rows={sessions}
+            rowKey={(s) => s.id}
+            cols={
+              [
+                {
+                  key: "device",
+                  header: "设备",
+                  cell: (s) => (
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0 wrap-anywhere">
+                      <span className="font-medium">{browser(s.agent)}</span>
+                      {s.current && (
+                        <Badge variant="secondary" className="font-normal">当前设备</Badge>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  key: "ip",
+                  header: "来源 IP",
+                  show: "hidden sm:table-cell",
+                  cell: (s) => (
+                    <span className="font-mono text-xs text-muted-foreground break-all">{s.addr || "未知"}</span>
+                  ),
+                },
+                {
+                  key: "last",
+                  header: "最近使用",
+                  show: "hidden sm:table-cell",
+                  cell: (s) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {s.last_seen_at == null ? "未知" : ago(new Date(s.last_seen_at).toISOString())}
+                    </span>
+                  ),
+                },
+                {
+                  key: "created",
+                  header: "登录时间",
+                  show: "hidden md:table-cell",
+                  cell: (s) => (
+                    <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                      {new Date(s.created_at).toLocaleString("zh-CN")}
+                    </span>
+                  ),
+                },
+                {
+                  key: "action",
+                  header: "",
+                  right: true,
+                  bare: true,
+                  cell: (s) =>
+                    !s.current ? (
+                      <Button
+                        aria-label={`退出 ${browser(s.agent)} · ${s.addr || "未知"}`}
+                        variant="outline"
+                        size="xs"
+                        disabled={sesBusy}
+                        onClick={() => revokeSession(s.id)}
+                      >
+                        退出
+                      </Button>
+                    ) : null,
+                },
+              ] as Col<SessionRow>[]
+            }
+            empty="暂无活跃会话"
+          />
         )}
       </div>
 
       <div className="space-y-2">
         <ErrorNote error={keyError || keyFailure} />
         {coreKey && (
-          <Panel className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm">
-            <h2 className="font-medium sm:w-36">控制面公钥指纹</h2>
-            <code className="min-w-32 flex-1 text-xs break-all" title={coreKey.public_key}>
-              {coreKey.fingerprint}
-            </code>
-            {coreKey.previous_expires_at ? (
-              <>
-                <span className="text-sm">
-                  过渡期至 {new Date(coreKey.previous_expires_at).toLocaleString("zh-CN")}
-                </span>
-                <Button variant="outline" size="sm" onClick={() => setKeyAction("commit")}>
-                  {keyLabels.commit}
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setKeyAction("rollback")}>
-                  {keyLabels.rollback}
-                </Button>
-              </>
-            ) : (
-              <Button variant="outline" size="sm" onClick={() => setKeyAction("rotate")}>
-                {keyLabels.rotate}
-              </Button>
-            )}
-          </Panel>
+          <Card className="gap-0">
+            <CardHeader className="px-5 pt-4 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-body font-medium">控制面公钥指纹</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                {coreKey.previous_expires_at ? (
+                  <>
+                    <span className="text-xs text-muted-foreground">
+                      过渡期至 {new Date(coreKey.previous_expires_at).toLocaleString("zh-CN")}
+                    </span>
+                    <Button variant="outline" size="xs" onClick={() => setKeyAction("commit")}>
+                      {keyLabels.commit}
+                    </Button>
+                    <Button variant="outline" size="xs" onClick={() => setKeyAction("rollback")}>
+                      {keyLabels.rollback}
+                    </Button>
+                  </>
+                ) : (
+                  <Button variant="outline" size="xs" onClick={() => setKeyAction("rotate")}>
+                    {keyLabels.rotate}
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="px-5 pb-4">
+              <code className="text-xs text-muted-foreground break-all" title={coreKey.public_key}>
+                {coreKey.fingerprint}
+              </code>
+            </CardContent>
+          </Card>
         )}
       </div>
 
-      <div className="space-y-2">
-        <SectionTitle>紧急处置</SectionTitle>
-        <Panel className="space-y-2 border-destructive/30 px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-sm text-muted-foreground">
-              所有网页会话、API 访问令牌和门禁凭证都将立即失效
-            </span>
-            <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
-              作废全部登录凭证
-            </Button>
-          </div>
+      <Card className="gap-0 border-destructive/30">
+        <CardHeader className="px-5 pt-4 pb-2">
+          <CardTitle className="text-body font-medium text-destructive">危险区</CardTitle>
+        </CardHeader>
+        <CardContent className="px-5 pb-4 space-y-2">
+          <Button variant="destructive" size="sm" onClick={() => setRevokeAllOpen(true)}>
+            作废全部登录凭证
+          </Button>
           <ErrorNote error={revokeAllErr} />
-        </Panel>
-      </div>
+        </CardContent>
+      </Card>
 
       {mode && totp && (
         <TotpDialog

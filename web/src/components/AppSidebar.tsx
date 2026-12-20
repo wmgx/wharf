@@ -16,6 +16,7 @@ export interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
   matchPrefix: string[];
   hasAlert?: boolean;
+  alertCount?: number;
   hasDot?: boolean;
 }
 
@@ -112,7 +113,11 @@ export function AppSidebar({
                     <Icon className="size-4 shrink-0" />
                     <span className="truncate">{it.label}</span>
                   </span>
-                  {it.hasAlert ? (
+                  {it.alertCount && it.alertCount > 0 ? (
+                    <span className="shrink-0 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums text-destructive" title="有异常待处理">
+                      {it.alertCount}
+                    </span>
+                  ) : it.hasAlert ? (
                     <span className="size-1.5 shrink-0 rounded-full bg-destructive" title="有异常待处理" />
                   ) : it.hasDot ? (
                     <span className="size-1.5 shrink-0 rounded-full bg-primary" title="有新版本可升级" />

@@ -1159,6 +1159,9 @@ async fn make_plan_scoped(
     &snap.secrets,
   )?;
   crate::missing_refs::check_plan(&desired, &snap)?;
+  for row in desired.egress_proxies.values() {
+    crate::egress::proxy_credentials(&row.spec, &snap)?;
+  }
   desired.validate_against(&current)?;
   crate::egress::validate_api_via(
     &current,
@@ -2539,6 +2542,9 @@ fn spec_json(world: &World, kind: &str, name: &str) -> Option<Value> {
     KIND_BOOKMARK => {
       world.bookmarks.get(name).map(|r| to_json(&r.spec))
     }
+    crate::world::KIND_EGRESS_PROXY => {
+      world.egress_proxies.get(name).map(|r| to_json(&r.spec))
+    }
     crate::world::KIND_VAR => {
       world.vars.get(name).map(|r| json!({"value": r.value}))
     }
@@ -2575,6 +2581,14 @@ fn config_items(
       _ => Action::Update,
     };
     let (risk, reason) = match (kind, action) {
+      (crate::world::KIND_EGRESS_PROXY, action) => {
+        let verb = match action {
+          Action::Create => "新增",
+          Action::Delete => "删除",
+          _ => "修改",
+        };
+        (vec![], format!("{verb}外部出口 {name}"))
+      }
       (KIND_BOOKMARK, action) => {
         let spec = if action == Action::Delete {
           &before

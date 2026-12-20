@@ -679,6 +679,13 @@ export interface CertStatus {
  */
 export type Change = {
   name: string;
+  op: "upsert_egress_proxy";
+  spec: EgressProxy;
+} | {
+  name: string;
+  op: "remove_egress_proxy";
+} | {
+  name: string;
   op: "upsert_var";
   value: string;
 } | {
@@ -1431,6 +1438,15 @@ export interface EgressInfo {
   ipv4: string | null;
   ipv6: string | null;
   operator: string | null;
+}
+
+/**
+ * 可被多台服务器复用的外部出口，认证信息只保存密钥名称。
+ */
+export interface EgressProxy {
+  address: string;
+  auth_secret?: string | null;
+  rules: EgressSpec;
 }
 
 /**
@@ -4613,6 +4629,10 @@ export type TaskKind = {
   image?: string | null;
   kind: "script";
   runtime: ScriptRuntime;
+  /**
+   * 引用独立环境，不填时沿用任务自己的镜像和依赖。
+   */
+  runtime_env?: string | null;
 } | {
   command: string;
   kind: "host";
@@ -4670,6 +4690,10 @@ export type TaskSpec = ({
   image?: string | null;
   kind: "script";
   runtime: ScriptRuntime;
+  /**
+   * 引用独立环境，不填时沿用任务自己的镜像和依赖。
+   */
+  runtime_env?: string | null;
 } | {
   command: string;
   kind: "host";

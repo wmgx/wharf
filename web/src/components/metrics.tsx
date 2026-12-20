@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { usePoll } from "@/api";
 import { ErrorNote, SectionTitle } from "@/components/common";
 import { Segmented } from "@/components/fields";
+import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
 
 type Range = "1h" | "24h" | "7d" | "14d";
@@ -43,19 +44,156 @@ interface Line {
   color: string;
 }
 
+function SparkTile({
+  label,
+  value,
+  unit,
+  sub,
+  points,
+  color,
+  size = "sm",
+  warn,
+  max,
+}: {
+  label: string;
+  value: string;
+  unit?: string;
+  sub?: string;
+  points: Point[];
+  color: string;
+  size?: "sm" | "lg";
+  warn?: boolean;
+  max?: number;
+}) {
+  const lg = size === "lg";
+  const line = useMemo(() => {
+    if (points.length < 2) return "";
+    const ys = points.map((p) => p[1]);
+    const top = max ?? Math.max(...ys) * 1.15;
+    const lo = max != null ? 0 : Math.min(...ys) * 0.85;
+    const span = Math.max(1e-6, top - lo);
+    return points
+      .map((p, i) => {
+        const x = (i * 120) / (points.length - 1);
+        const y = 32 - ((p[1] - lo) / span) * 32;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+  }, [points, max]);
+
+  return (
+    <div className={cn("rounded-lg border bg-background/40 min-w-0", lg ? "p-4" : "p-3")}>
+      <div className="text-meta text-muted-foreground">{label}</div>
+      <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+        <span className={cn("font-semibold", lg ? "text-[1.5rem]" : "text-[1.125rem]", warn && "text-warning")}>{value}</span>
+        {unit && <span className="text-meta text-muted-foreground truncate">{unit}</span>}
+      </div>
+      <div className={cn("mt-2", lg ? "h-14" : "h-8")}>
+        {line ? (
+          <svg viewBox="0 0 120 32" preserveAspectRatio="none" className={cn("w-full overflow-visible", lg ? "h-14" : "h-8")}>
+            <polygon points={`0,32 ${line} 120,32`} fill={color} opacity={0.12} />
+            <polyline points={line} fill="none" stroke={color} strokeWidth={1.5} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+          </svg>
+        ) : (
+          <div className="h-full flex items-center text-meta text-muted-foreground/60">—</div>
+        )}
+      </div>
+      {sub && <div className="mt-1.5 text-meta text-muted-foreground tabular-nums truncate">{sub}</div>}
+    </div>
+  );
+}
+
 /** 服务器（`host`）或服务（`svc`）的资源曲线，加上事件点（部署、备份耗时）。 */
-export function MetricsPanel({ subject, kind, title = "资源", summary = false }: { subject: string; kind: "host" | "svc"; title?: string; summary?: boolean }) {
+export function MetricsPanel({
+  subject,
+  kind,
+  title = "资源",
+  summary = false,
+  summarySize = "sm",
+}: {
+  subject: string;
+  kind: "host" | "svc";
+  title?: string;
+  summary?: boolean;
+  summarySize?: "sm" | "lg";
+}) {
   const [range, setRange] = useState<Range>("24h");
   const { data, error } = usePoll<MetricsView>(`/api/metrics?subject=${encodeURIComponent(subject)}&range=${range}`, 60000);
   const s = data?.series ?? {};
   const get = (name: string) => s[`${kind}.${name}`] ?? [];
   const last = (name: string) => get(name).at(-1)?.[1];
+  const peak = (pts: Point[]) => (pts.length ? Math.max(...pts.map((p) => p[1])) : undefined);
   const span: [number, number] = data ? [data.from, data.to] : [0, 1];
   const gap = (data?.step_ms ?? 60000) * 2.5;
   const memTotal = last("mem_total");
   const diskTotal = last("disk_total");
   const deploys = s["deploy.secs"] ?? [];
   const backups = s["backup.secs"] ?? [];
+
+  if (summary) {
+    if (error) return <ErrorNote error={error} />;
+    const cpuPts = get("cpu");
+    const memPts = get("mem");
+    const netRxPts = get("net_rx");
+    const p95Pts = s["req.p95"] ?? [];
+    const diskPts = get("disk");
+    const cpuVal = last("cpu");
+    const memVal = last("mem");
+    const netVal = last("net_rx");
+    const p95Val = p95Pts.at(-1)?.[1];
+    const diskVal = last("disk");
+    const cpuPeak = peak(cpuPts);
+    const memPeak = peak(memPts);
+    const memPct = memVal != null && memTotal ? Math.round((memVal / memTotal) * 100) : null;
+    return (
+      <div className={cn("grid grid-cols-2 gap-3", summarySize === "lg" ? "lg:grid-cols-4" : "sm:grid-cols-4")}>
+        <SparkTile
+          label="CPU"
+          value={cpuVal != null ? cpuVal.toFixed(1) : "—"}
+          unit={cpuVal != null ? "%" : undefined}
+          sub={cpuPeak != null ? `峰值 ${pct(cpuPeak)}` : "近 24 小时"}
+          points={cpuPts}
+          max={100}
+          color="var(--chart-1)"
+          size={summarySize}
+        />
+        <SparkTile
+          label="内存"
+          value={memVal != null ? bytes(memVal) : "—"}
+          unit={memTotal ? `/ ${bytes(memTotal)}` : undefined}
+          sub={
+            memPct != null && memPeak != null
+              ? `${memPct}% · 峰值 ${bytes(memPeak)}`
+              : memPeak != null
+                ? `峰值 ${bytes(memPeak)}`
+                : "近 24 小时"
+          }
+          points={memPts}
+          color="var(--chart-2)"
+          warn={memPct != null && memPct >= 80}
+          size={summarySize}
+        />
+        <SparkTile
+          label={kind === "host" ? "磁盘" : "网络"}
+          value={kind === "host" ? (diskVal != null ? bytes(diskVal) : "—") : (netVal != null ? bytes(netVal) : "—")}
+          unit={kind === "host" ? (diskTotal ? `/ ${bytes(diskTotal)}` : undefined) : netVal != null ? "/s" : undefined}
+          sub={kind === "host" ? (diskTotal ? `共 ${bytes(diskTotal)}` : "近 24 小时") : "入站速率"}
+          points={kind === "host" ? diskPts : netRxPts}
+          color="var(--chart-1)"
+          size={summarySize}
+        />
+        <SparkTile
+          label="响应"
+          value={p95Val != null ? (p95Val < 1000 ? p95Val.toFixed(0) : (p95Val / 1000).toFixed(1)) : "—"}
+          unit={p95Val != null ? (p95Val < 1000 ? "ms" : "s") : undefined}
+          sub={p95Pts.length ? "P95 延迟" : "暂无请求数据"}
+          points={p95Pts}
+          color="var(--chart-2)"
+          size={summarySize}
+        />
+      </div>
+    );
+  }
 
   const resources = (
     <>
@@ -71,10 +209,6 @@ export function MetricsPanel({ subject, kind, title = "资源", summary = false 
       />
     </>
   );
-  if (summary) {
-    if (error) return <ErrorNote error={error} />;
-    return <div className="grid gap-3 sm:grid-cols-2">{resources}</div>;
-  }
 
   return (
     <>
@@ -196,8 +330,8 @@ export function Chart({
   };
 
   return (
-    <Card className="gap-2 py-4">
-      <CardContent className="px-4">
+    <Card className="gap-0">
+      <CardContent className="px-4 py-3.5">
         <div className="mb-2 flex items-baseline justify-between gap-2 text-sm">
           <span className="font-medium">
             {title}

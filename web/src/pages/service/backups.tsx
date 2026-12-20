@@ -1,6 +1,7 @@
 import {
   ArchiveRestoreIcon,
   DatabaseBackupIcon,
+  GitCompareArrowsIcon,
   LockIcon,
   MoreHorizontalIcon,
   UnlockIcon,
@@ -24,7 +25,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -36,9 +36,17 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useStatus } from "@/status";
-import type { BackupsView, ServiceView, Snapshot } from "@/types";
+import type { BackupDiffView, BackupsView, ServiceView, Snapshot } from "@/types";
 
 interface SnapshotFileEntry {
   path: string;
@@ -77,6 +85,30 @@ export function Backups({ svc }: { svc: ServiceView }) {
   const [moveOpen, setMoveOpen] = useState(false);
   const [moveTo, setMoveTo] = useState("");
   const [busy, setBusy] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffBase, setDiffBase] = useState("__live__");
+  const [diffTarget, setDiffTarget] = useState("");
+  const [diffBusy, setDiffBusy] = useState(false);
+  const [diffRes, setDiffRes] = useState<BackupDiffView | null>(null);
+
+  const runDiff = async () => {
+    if (!diffTarget) return;
+    setDiffBusy(true);
+    setDiffRes(null);
+    try {
+      const q = `snapshot=${encodeURIComponent(diffTarget)}${
+        diffBase && diffBase !== "__live__"
+          ? `&base=${encodeURIComponent(diffBase)}`
+          : ""
+      }&limit=200`;
+      const res = await api.get<BackupDiffView>(backupsEndpoint(name, "diff", q));
+      setDiffRes(res);
+    } catch (e) {
+      toast.error("快照对比失败", { description: (e as Error).message });
+    } finally {
+      setDiffBusy(false);
+    }
+  };
 
   const target = svc.spec.backup?.to;
   const hasData =
@@ -193,7 +225,7 @@ export function Backups({ svc }: { svc: ServiceView }) {
   const unlockRepo = async () => {
     setBusy(true);
     try {
-      await api.post(`/api/services/${encodeURIComponent(name)}/backups/unlock`, {});
+      await api.post(`/api/services/${encodeURIComponent(name)}/backups/unlock`, { stale_only: true });
       toast.success("已清理备份仓库残留锁");
     } catch (e) {
       toast.error((e as Error).message);
@@ -241,6 +273,23 @@ export function Backups({ svc }: { svc: ServiceView }) {
         <CardHeader className="flex flex-row items-center justify-between gap-3 pb-2">
           <CardTitle className="text-body font-semibold">自动备份概况</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
+            {(data?.snapshots?.length ?? 0) > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const list = data?.snapshots ?? [];
+                  setDiffTarget(list[0]?.id ?? "");
+                  setDiffBase(list[1]?.id ?? "__live__");
+                  setDiffRes(null);
+                  setDiffOpen(true);
+                }}
+              >
+                <GitCompareArrowsIcon className="size-3.5" />
+                快照对比
+              </Button>
+            )}
             {target && (
               <Button
                 type="button"
@@ -398,41 +447,6 @@ export function Backups({ svc }: { svc: ServiceView }) {
                       header: "来源服务器",
                       cell: (s) => <ServerTag name={s.hostname} />,
                     },
-                    {
-                      key: "op",
-                      header: "",
-                      right: true,
-                      cell: (s) => (
-                        <div
-                          className="flex items-center justify-end gap-1.5"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            disabled={busy}
-                            onClick={() => void toggleKeep(s)}
-                          >
-                            {s.keep ? (
-                              <UnlockIcon className="size-3" />
-                            ) : (
-                              <LockIcon className="size-3" />
-                            )}
-                            {s.keep ? "解锁" : "锁定"}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setRestoring(s)}
-                          >
-                            <ArchiveRestoreIcon className="size-3" />
-                            恢复到此快照
-                          </Button>
-                        </div>
-                      ),
-                    },
                   ]}
                 />
               )}
@@ -441,63 +455,93 @@ export function Backups({ svc }: { svc: ServiceView }) {
         </div>
       )}
 
-      <Dialog
+      <Sheet
         open={Boolean(browsing)}
         onOpenChange={(o) => !o && setBrowsing(null)}
       >
-        {browsing && (
-          <DialogContent
-            aria-describedby={undefined}
-            className="sm:max-w-xl"
-          >
-            <DialogHeader className="text-left">
-              <DialogTitle>快照内容 · {browsing.short_id}</DialogTitle>
-              <DialogDescription>
-                {new Date(browsing.time).toLocaleString("zh-CN")}
-                {browsing.keep ? " · 已锁定" : ""}
-              </DialogDescription>
-            </DialogHeader>
-            {lsLoading ? (
-              <Skeleton className="h-48 rounded-lg" />
-            ) : lsEntries.length === 0 ? (
-              <EmptyState title="快照目录为空" />
-            ) : (
-              <div className="space-y-2">
-                <Input
-                  placeholder="搜索快照内文件"
-                  className="h-8"
-                  value={lsFilter}
-                  onChange={(e) => setLsFilter(e.target.value)}
-                />
-                <div className="max-h-[50dvh] overflow-y-auto rounded-lg border bg-card p-2">
-                  {filteredEntries.length ? (
-                    <FileTree
-                      key={lsFilter}
-                      entries={filteredEntries}
-                      selected={snapPreview?.path}
-                      expand={Boolean(lsFilter)}
-                      onSelect={(entry, trigger) =>
-                        void previewSnapEntry(entry, trigger)
-                      }
+        <SheetContent className="w-full sm:max-w-lg flex flex-col gap-0 p-0">
+          {browsing && (
+            <>
+              <SheetHeader className="border-b px-5 py-4 text-left">
+                <SheetTitle className="pr-6 font-mono">快照 · {browsing.short_id}</SheetTitle>
+                <SheetDescription>
+                  {new Date(browsing.time).toLocaleString("zh-CN")}
+                  {browsing.keep ? " · 已锁定" : ""}
+                </SheetDescription>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+                {lsLoading ? (
+                  <Skeleton className="h-48 rounded-lg" />
+                ) : lsEntries.length === 0 ? (
+                  <EmptyState title="快照目录为空" />
+                ) : (
+                  <div className="space-y-2">
+                    <Input
+                      placeholder="搜索快照内文件"
+                      className="h-8"
+                      value={lsFilter}
+                      onChange={(e) => setLsFilter(e.target.value)}
                     />
-                  ) : (
-                    <EmptyState title="没有匹配文件" />
-                  )}
-                </div>
+                    <div className="rounded-lg border bg-card p-2">
+                      {filteredEntries.length ? (
+                        <FileTree
+                          key={lsFilter}
+                          entries={filteredEntries}
+                          selected={snapPreview?.path}
+                          expand={Boolean(lsFilter)}
+                          onSelect={(entry, trigger) =>
+                            void previewSnapEntry(entry, trigger)
+                          }
+                        />
+                      ) : (
+                        <EmptyState title="没有匹配文件" />
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setBrowsing(null)}
-              >
-                关闭
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        )}
-      </Dialog>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void toggleKeep(browsing)}
+                >
+                  {browsing.keep ? (
+                    <UnlockIcon className="size-3.5" />
+                  ) : (
+                    <LockIcon className="size-3.5" />
+                  )}
+                  {browsing.keep ? "解锁" : "锁定"}
+                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setBrowsing(null)}
+                  >
+                    关闭
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      const s = browsing;
+                      setBrowsing(null);
+                      setRestoring(s);
+                    }}
+                  >
+                    <ArchiveRestoreIcon className="size-3.5" />
+                    恢复到此快照
+                  </Button>
+                </div>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <FilePreviewDialog
         file={snapPreview}
@@ -534,6 +578,85 @@ export function Backups({ svc }: { svc: ServiceView }) {
         {restoring && new Date(restoring.time).toLocaleString("zh-CN")}{" "}
         的快照覆盖 /srv/{name}/，原数据目录将先移至 /srv/.wharf-restore/。
       </ConfirmDialog>
+
+      <Dialog open={diffOpen} onOpenChange={setDiffOpen}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>备份快照对比</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <AppSelect
+                ariaLabel="基准版本"
+                className="w-48"
+                value={diffBase}
+                onValueChange={setDiffBase}
+                options={[
+                  { value: "__live__", label: "当前在线数据目录" },
+                  ...(data?.snapshots ?? []).map((s) => ({
+                    value: s.id,
+                    label: `${s.short_id} (${ago(s.time)})`,
+                  })),
+                ]}
+              />
+              <span className="text-meta text-muted-foreground">→</span>
+              <AppSelect
+                ariaLabel="目标快照"
+                className="w-48"
+                value={diffTarget}
+                onValueChange={setDiffTarget}
+                options={(data?.snapshots ?? []).map((s) => ({
+                  value: s.id,
+                  label: `${s.short_id} (${ago(s.time)})`,
+                }))}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={diffBusy || !diffTarget || diffBase === diffTarget}
+                onClick={() => void runDiff()}
+              >
+                {diffBusy ? "对比中…" : "开始对比"}
+              </Button>
+            </div>
+            {diffRes && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 text-meta tabular-nums">
+                  <Badge variant="secondary">新增 {diffRes.summary.added} (+{bytes(diffRes.summary.added_bytes)})</Badge>
+                  <Badge variant="secondary">修改 {diffRes.summary.modified}</Badge>
+                  <Badge variant="secondary">删除 {diffRes.summary.removed} (-{bytes(diffRes.summary.removed_bytes)})</Badge>
+                  <span className="text-muted-foreground">未变 {diffRes.summary.unchanged}</span>
+                  {diffRes.truncated && <span className="text-warning">列表已截断</span>}
+                </div>
+                {diffRes.entries.length === 0 ? (
+                  <EmptyState title="没有文件差异" />
+                ) : (
+                  <div className="max-h-72 overflow-y-auto divide-y rounded-lg border text-xs font-mono">
+                    {diffRes.entries.map((entry) => (
+                      <div key={`${entry.status}-${entry.path}`} className="flex items-center justify-between gap-3 px-3 py-1.5">
+                        <span className="truncate">
+                          <span className={entry.status === "added" ? "text-success mr-1.5" : entry.status === "removed" ? "text-destructive mr-1.5" : "text-warning mr-1.5"}>
+                            {entry.status === "added" ? "+" : entry.status === "removed" ? "-" : "~"}
+                          </span>
+                          {entry.path}
+                        </span>
+                        <span className="text-muted-foreground shrink-0 tabular-nums">
+                          {entry.before_size != null ? bytes(entry.before_size) : "—"} → {entry.after_size != null ? bytes(entry.after_size) : "—"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setDiffOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-md">

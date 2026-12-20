@@ -664,6 +664,8 @@ pub enum ResticAction {
   },
   /// 列出快照，结果是 `Vec<Snapshot>`。
   Snapshots,
+  /// 校验本机业务仓库索引并抽样读取数据包。没有仓库返回 false。
+  Check,
   /// 检查本机仓库目录是否有数据，无需知道目标仓库的口令。
   RepoNonempty,
   /// 恢复快照到 `/srv/<service>/`，原来的目录改名保留。结果是保留目录的路径。
@@ -1498,6 +1500,8 @@ pub struct TaskInput {
 pub enum TaskHow {
   Script {
     image: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_image: bool,
     runtime: crate::view::ScriptRuntime,
     code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

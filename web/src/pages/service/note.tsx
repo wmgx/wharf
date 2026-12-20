@@ -14,33 +14,99 @@ const box = "w-full rounded-md border bg-card px-3 py-1.5 text-sm outline-none f
  * 公开部分直接显示；私密部分在浏览器里用口令加密，服务器只存密文。
  * 直接保存，不走计划、不影响部署。
  */
-export function ResourceNote({ path, value, compact }: { path: string; value?: string; compact?: boolean }) {
+export function ResourceNote({
+  path,
+  value,
+  compact,
+  title,
+}: {
+  path: string;
+  value?: string;
+  compact?: boolean;
+  title?: string;
+}) {
   // 保存后先显示本地值，等轮询拿到新数据。
   const [saved, setSaved] = useState<string | undefined>(undefined);
   const note = saved ?? value ?? "";
   const { plain, sealed } = vault.splitNote(note);
   const [editing, setEditing] = useState(false);
 
-  if (editing) return <Editor path={path} plain={plain} sealed={sealed} onDone={(n) => (n !== null && setSaved(n), setEditing(false))} />;
+  const wrap = (body: React.ReactNode) =>
+    title ? (
+      <>
+        <div className="flex items-center justify-between px-5 pt-4 pb-2">
+          <h2 className="text-title font-semibold">{title}</h2>
+          {!editing && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground -mr-2"
+              onClick={() => setEditing(true)}
+            >
+              {note ? <PencilIcon className="size-3.5" /> : <PlusIcon className="size-3.5" />}
+              {note ? "编辑" : "记一条"}
+            </Button>
+          )}
+        </div>
+        <div className="px-5 pb-4">{body}</div>
+      </>
+    ) : (
+      body
+    );
 
-  if (!note) {
-    return (
-      <button type="button" onClick={() => setEditing(true)} title="添加备注" className={cn("inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground", compact ? "size-6 justify-center rounded-md hover:bg-muted" : "mt-1.5")}>
-        {compact ? <PencilIcon className="size-3" /> : <PlusIcon className="size-3" />}
-        <span className={compact ? "sr-only" : undefined}>添加备注</span>
-      </button>
+  if (editing) {
+    return wrap(
+      <Editor
+        path={path}
+        plain={plain}
+        sealed={sealed}
+        onDone={(n) => {
+          if (n !== null) setSaved(n);
+          setEditing(false);
+        }}
+      />,
     );
   }
 
-  return (
-    <div className="group/note mt-2 grid max-w-2xl gap-1.5 border-l-2 border-border py-0.5 pl-3 hover:border-primary/60">
-      {plain && <div className="text-sm break-words whitespace-pre-wrap text-foreground/80 select-text">{plain}</div>}
+  if (!note) {
+    if (compact) {
+      return (
+        <button type="button" onClick={() => setEditing(true)} title="添加备注" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground size-6 justify-center rounded-md hover:bg-muted">
+          <PencilIcon className="size-3" />
+          <span className="sr-only">添加备注</span>
+        </button>
+      );
+    }
+    if (title) {
+      return wrap(<div className="text-muted-foreground py-1 text-body">还没有备忘</div>);
+    }
+    return (
+      <div className="flex items-center justify-between gap-2 py-1 text-body">
+        <span className="text-muted-foreground">还没有备忘</span>
+        <button
+          type="button"
+          onClick={() => setEditing(true)}
+          className="inline-flex items-center gap-1 text-meta text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+        >
+          <PlusIcon className="size-3.5" />
+          记一条
+        </button>
+      </div>
+    );
+  }
+
+  return wrap(
+    <div className="group/note space-y-2 text-body">
+      {plain && <div className="whitespace-pre-wrap wrap-anywhere text-foreground select-text">{plain}</div>}
       {sealed && <Sealed sealed={sealed} />}
-      <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground md:opacity-0 group-hover/note:opacity-100 hover:text-foreground focus-visible:opacity-100">
-        <PencilIcon className="size-3" />
-        编辑备注
-      </button>
-    </div>
+      {!title && (
+        <button type="button" onClick={() => setEditing(true)} className="inline-flex w-fit items-center gap-1 text-meta text-muted-foreground hover:text-foreground cursor-pointer">
+          <PencilIcon className="size-3" />
+          编辑
+        </button>
+      )}
+    </div>,
   );
 }
 
@@ -71,11 +137,11 @@ function Sealed({ sealed }: { sealed: string }) {
   return (
     <div className="grid gap-1.5">
       <div className="flex items-start gap-2 text-sm">
-        <LockIcon className="mt-1 size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+        <LockIcon className="mt-1 size-3.5 shrink-0 text-primary" />
         {text === null ? (
           <span className="text-muted-foreground tracking-widest">••••••</span>
         ) : (
-          <span className="min-w-0 rounded bg-violet-500/10 px-1.5 break-words whitespace-pre-wrap select-text">{text}</span>
+          <span className="min-w-0 rounded bg-primary/10 px-1.5 break-words whitespace-pre-wrap select-text">{text}</span>
         )}
         <span className="ml-1 flex shrink-0 items-center">
           <Button size="xs" variant="ghost" onClick={() => (text === null ? reveal() : setText(null))}>
@@ -187,7 +253,7 @@ function Editor({ path, plain, sealed, onDone }: { path: string; plain: string; 
       ) : (
       <div className="grid gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-          <LockIcon className="size-3 text-violet-600 dark:text-violet-400" />
+          <LockIcon className="size-3 text-primary" />
           私密内容
           <span className="text-muted-foreground/70">用登录密码保护，在浏览器里加密，服务器只存密文</span>
           {unlocked && (
@@ -213,7 +279,7 @@ function Editor({ path, plain, sealed, onDone }: { path: string; plain: string; 
             onChange={(e) => setSecret(e.target.value)}
             onKeyDown={keys}
             spellCheck={false}
-            className={cn(box, "resize-none border-violet-500/30 bg-violet-500/5 font-mono text-xs")}
+            className={cn(box, "resize-none border-primary/30 bg-primary/5 font-mono text-xs")}
           />
         ) : unlocked ? (
           <div className="text-xs text-muted-foreground">解密中…</div>

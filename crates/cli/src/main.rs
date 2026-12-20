@@ -2848,6 +2848,10 @@ pub struct BackupLookup {
 
 #[derive(Subcommand)]
 pub enum BackupCmd {
+  /// 列出当前和历史业务备份仓库及可用的全局操作。
+  Maintenance,
+  /// 检查全部业务仓库的索引并抽查 1% 的数据包。
+  Check,
   /// 无损迁移历史备份仓库，支持断点续传，保留旧仓库。
   Move {
     #[arg(required_unless_present = "core", conflicts_with = "core")]

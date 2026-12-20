@@ -395,6 +395,13 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
+  if plan
+    .items
+    .iter()
+    .any(|item| item.address.starts_with("egress_proxy/"))
+  {
+    crate::auth::require_perm(perms, Perm::Admin)?;
+  }
   if plan.service_action.as_ref().is_some_and(|action| {
     action.action == wharf_api_types::plan::ServiceActionKind::Rename
   }) {

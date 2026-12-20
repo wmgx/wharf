@@ -1,9 +1,10 @@
 import {
-  ArrowUpCircleIcon,
-  ArrowUpRightIcon,
+  ArrowRightLeftIcon,
   CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   HammerIcon,
+  HistoryIcon,
   MoreHorizontalIcon,
   PackageIcon,
   PencilIcon,
@@ -20,7 +21,7 @@ import {
   WrenchIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { useActions } from "@/components/actions";
@@ -119,7 +120,6 @@ export function ServiceDetail() {
 
 function ServiceDetailBody({ svc }: { svc: ServiceView }) {
   const [params, setParams] = useSearchParams();
-  const navigate = useNavigate();
   const { status } = useStatus();
   const actions = useActions();
   const { guardedNavigate, setNewService, setActiveDraft } = useShell();
@@ -154,6 +154,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           ["目标容器", "container"],
           ["环境变量", "env"],
           ["自引用", "self_refs"],
+          ["健康检查", "monitor"],
           ["配置文件", "files"],
           ["资源上限", "limits"],
           ["组件资源上限", "container_limits"],
@@ -355,13 +356,13 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         className="gap-4"
       >
         <StickyHead>
-          <div className="space-y-3">
+          <div>
             <div className="sm:hidden">
               <BackLink label="服务" onClick={() => guardedNavigate("/services")} />
             </div>
             <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h1 className="text-page font-semibold tracking-tight wrap-anywhere">
                     {svc.spec.display_name || svc.name}
                   </h1>
@@ -377,17 +378,39 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                             : st?.actual ?? "未知"
                     }
                   />
-                  {svc.spec.group && <Tag>{svc.spec.group}</Tag>}
+                  {(upd?.newer || Boolean(upd?.tags?.length)) && <Tag tone="info">新版本</Tag>}
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-meta text-muted-foreground">
+                <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
                   {svc.spec.display_name && svc.spec.display_name !== svc.name && (
-                    <><span className="font-mono wrap-anywhere">{svc.name}</span><span>·</span></>
+                    <>
+                      <span className="font-mono text-meta wrap-anywhere">{svc.name}</span>
+                      <span aria-hidden>·</span>
+                    </>
                   )}
-                  <span className="font-mono truncate max-w-80" title={sourceLabel}>
-                    {sourceLabel}
-                  </span>
-                  <span>·</span>
-                  <ServerTag name={svc.spec.server} />
+                  <Tag>
+                    {"compose" in svc.spec.source
+                      ? `Compose${(svc.containers?.length ?? 0) > 1 ? ` · ${svc.containers!.length} 个容器` : ""}`
+                      : "build" in svc.spec.source || "git" in svc.spec.source
+                        ? "代码构建"
+                        : "单镜像"}
+                  </Tag>
+                  {!("compose" in svc.spec.source) && (
+                    <span className="font-mono text-meta truncate max-w-80" title={sourceLabel}>
+                      {sourceLabel}
+                    </span>
+                  )}
+                  <span aria-hidden>·</span>
+                  <span>在</span>
+                  <ServerTag
+                    name={svc.spec.server}
+                    onClick={() => guardedNavigate(`/servers/${encodeURIComponent(svc.spec.server)}`)}
+                  />
+                  {svc.spec.group && (
+                    <>
+                      <span aria-hidden>·</span>
+                      <span>服务组 {svc.spec.group}</span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -397,9 +420,10 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     type="button"
                     size="sm"
                     variant="outline"
+                    className="gap-1.5"
                     onClick={() => openExternal(primaryRoute.url)}
                   >
-                    <ArrowUpRightIcon className="size-3.5" />
+                    <ExternalLinkIcon className="size-3.5" />
                     打开
                   </Button>
                 )}
@@ -407,6 +431,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   <Button
                     type="button"
                     size="sm"
+                    className="gap-1.5"
                     onClick={() =>
                       actions.plan({
                         title: `更新 ${svc.name}`,
@@ -414,7 +439,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       })
                     }
                   >
-                    <ArrowUpCircleIcon className="size-3.5" />
+                    <UploadIcon className="size-3.5" />
                     更新
                   </Button>
                 )}
@@ -422,6 +447,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                   <Button
                     type="button"
                     size="sm"
+                    className="gap-1.5"
                     onClick={() => {
                       const t = upd!.tags![0];
                       actions.plan({
@@ -430,7 +456,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       });
                     }}
                   >
-                    <ArrowUpCircleIcon className="size-3.5" />
+                    <UploadIcon className="size-3.5" />
                     升级到 {upd!.tags![0].tag}
                   </Button>
                 )}
@@ -506,6 +532,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       复制服务
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => setTab("history")}>
+                      <HistoryIcon className="size-3.5 mr-1.5" />
                       服务事件与版本
                     </DropdownMenuItem>
                     {isGitBuild && (
@@ -542,6 +569,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                       调整镜像与参数
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => actions.move(svc)}>
+                      <ArrowRightLeftIcon className="size-3.5 mr-1.5" />
                       迁移到其他服务器
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
@@ -579,18 +607,19 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                 </DropdownMenu>
               </div>
             </div>
+          </div>
 
-            <TabsList>
+          <TabsList>
               {TABS.map((t) => (
                 <TabsTrigger key={t.id} value={t.id}>
                   <span>{t.label}</span>
                   {t.id === "settings" && changedFields.length > 0 && (
-                    <span className="ml-1.5 size-1.5 rounded-full bg-warning" />
+                    <span className="ml-1.5 size-1.5 rounded-full bg-primary" />
                   )}
                 </TabsTrigger>
               ))}
+              <div id="detail-tab-tools" className="ml-auto flex items-center gap-2 pl-3 pb-1 shrink-0" />
             </TabsList>
-          </div>
         </StickyHead>
 
         <TabsContent value="overview">
@@ -610,7 +639,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
             shares={shares}
             onAddRoute={() => setAddRouteOpen(true)}
             onOpenRoute={(hostname) =>
-              navigate(`/domains/${encodeURIComponent(hostname)}`)
+              guardedNavigate(`/domains/${encodeURIComponent(hostname)}`)
             }
           />
         </TabsContent>
@@ -620,7 +649,12 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
         </TabsContent>
 
         <TabsContent value="metrics">
-          <ServiceMetricsTab svc={svc} />
+          <ServiceMetricsTab
+            svc={svc}
+            monitorDraft={draft.monitor}
+            onChangeMonitor={(monitor) => set({ monitor })}
+            onJumpSettings={(secId) => setTab("settings", secId)}
+          />
         </TabsContent>
 
         <TabsContent value="history">
@@ -635,7 +669,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           <TerminalTab svc={svc} />
         </TabsContent>
 
-        <TabsContent value="settings">
+        <TabsContent value="settings" forceMount className={tab === "settings" ? undefined : "hidden"}>
           <ServiceSettingsTab
             svc={svc}
             active={tab === "settings"}

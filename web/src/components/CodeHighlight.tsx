@@ -54,7 +54,7 @@ function highlightInlineValues(text: string): React.ReactNode {
     } else if (/^(true|false|null)$/.test(token)) {
       cls = "text-violet-600 dark:text-violet-400 font-medium";
     } else {
-      cls = "text-info font-medium";
+      cls = "text-amber-600 dark:text-amber-400 font-medium";
     }
     nodes.push(
       <span key={k++} className={cls}>
@@ -135,6 +135,7 @@ export function CodeBlock({
   firstLine = 1,
   className,
   maxHeightClass = "max-h-[460px]",
+  wrap = false,
 }: {
   code: string;
   lang?: CodeLang;
@@ -143,6 +144,7 @@ export function CodeBlock({
   firstLine?: number;
   className?: string;
   maxHeightClass?: string;
+  wrap?: boolean;
 }) {
   const effectiveLang = lang || detectLang(filename);
   const lines = code.split("\n");
@@ -151,7 +153,7 @@ export function CodeBlock({
   return (
     <div
       className={cn(
-        "rounded-lg border bg-background overflow-hidden flex flex-col",
+        "rounded-lg border bg-background overflow-hidden flex flex-col min-w-0 w-full",
         className,
       )}
     >
@@ -173,17 +175,19 @@ export function CodeBlock({
           </Button>
         </div>
       )}
-      <div className={cn("overflow-auto font-mono text-meta leading-[1.6]", maxHeightClass)}>
-        <div className="p-2.5 min-w-max">
+      <div className={cn("overflow-auto min-w-0 w-full font-mono text-meta leading-[1.6]", maxHeightClass)}>
+        <div className={cn("p-2.5", wrap ? "w-full" : "w-fit min-w-full")}>
           {lines.map((line, i) => (
-            <div key={i} className="flex">
+            <div key={i} className="flex min-w-0">
               <span
                 className="select-none text-right pr-3 text-muted-foreground/50 shrink-0"
                 style={{ minWidth: `${lineNumDigits + 1.5}ch` }}
               >
                 {firstLine + i}
               </span>
-              <span className="whitespace-pre">{renderTokens(line, effectiveLang)}</span>
+              <span className={wrap ? "min-w-0 flex-1 whitespace-pre-wrap break-all" : "whitespace-pre"}>
+                {renderTokens(line, effectiveLang)}
+              </span>
             </div>
           ))}
         </div>

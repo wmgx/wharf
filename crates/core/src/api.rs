@@ -701,6 +701,11 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/services/{name}/files/mv",
       post(crate::files_api::mv),
     )
+    .route(
+      "/api/backups/maintenance",
+      get(crate::backup::maintenance),
+    )
+    .route("/api/backups/check", post(crate::backup::check_all))
     .route("/api/backups/migrate", post(crate::backup::migrate_all))
     .route(
       "/api/backups/cleanup-legacy",
@@ -924,6 +929,16 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::egress::get).put(crate::egress::put),
     )
     .route("/api/egress/log", get(crate::egress::log))
+    .route("/api/task-runtimes", get(crate::task_runtimes::list))
+    .route(
+      "/api/task-runtimes/{name}",
+      put(crate::task_runtimes::save)
+        .delete(crate::task_runtimes::remove),
+    )
+    .route(
+      "/api/task-runtimes/{name}/build/{server}",
+      post(crate::task_runtimes::rebuild),
+    )
     .route("/api/tasks", get(crate::tasks::list))
     .route(
       "/api/tasks/{name}",
@@ -1673,6 +1688,7 @@ async fn remove_server(
         params![name],
       )
       .map_err(sql_err)?;
+      crate::task_runtimes::update_server(&tx, &name, None)?;
       crate::core_node::clear_if_server(&tx, &name)?;
       db::set_setting(&tx, &format!("host_units.{name}"), None)?;
       tx.commit().map_err(sql_err)?;
@@ -3539,7 +3555,11 @@ async fn secret_rotation_response(
     });
   let needs_plan = !affected_services.is_empty()
     || !affected_gateways.is_empty()
-    || !affected_edge_apps.is_empty();
+    || !affected_edge_apps.is_empty()
+    || secret
+      .other_refs
+      .iter()
+      .any(|r| r.starts_with("egress_proxy:"));
   Ok(RotateSecretResponse {
     other_refs: secret.other_refs.clone(),
     secret,

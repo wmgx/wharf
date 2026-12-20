@@ -35,7 +35,7 @@ export function EmptyState({
   const sub = hint ?? description;
   return (
     <div data-empty-state className="flex flex-col items-center gap-1.5 px-4 py-6 text-center">
-      <div className="text-body text-muted-foreground">{title}</div>
+      <div className="text-sm font-medium text-foreground">{title}</div>
       {sub && <div className="max-w-sm text-xs text-muted-foreground">{sub}</div>}
       {action && <div className="pt-2">{action}</div>}
     </div>

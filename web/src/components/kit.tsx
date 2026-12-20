@@ -1,5 +1,5 @@
 import { draftPatch } from "@/lib/draft";
-import { Children, Fragment, useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { Children, Fragment, useCallback, useEffect, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { useClickable } from "@/components/common";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
@@ -8,13 +8,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 
 export function Panel({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn("overflow-hidden rounded-xl border bg-card shadow-xs", className)}>{children}</div>;
+  return <div className={cn("overflow-hidden rounded-xl border bg-card", className)}>{children}</div>;
 }
 
-export function Rows({ children, limit }: { children: ReactNode; limit?: number }) {
+export function Rows({ children, limit, className }: { children: ReactNode; limit?: number; className?: string }) {
   const [all, setAll] = useState(false);
   const rows = Children.toArray(children);
-  return <Panel><div className="divide-y">{limit && !all ? rows.slice(0, limit) : children}</div>{limit && rows.length > limit && <Button variant="ghost" size="sm" className="m-2" onClick={() => setAll(!all)}>{all ? "收起" : `查看全部（${rows.length}）`}</Button>}</Panel>;
+  return <Panel><div className={cn("divide-y", className)}>{limit && !all ? rows.slice(0, limit) : children}</div>{limit && rows.length > limit && <Button variant="ghost" size="sm" className="m-2" onClick={() => setAll(!all)}>{all ? "收起" : `查看全部（${rows.length}）`}</Button>}</Panel>;
 }
 
 export function Row({ to, onClick, className, children }: { to?: string; onClick?: () => void; className?: string; children: ReactNode }) {
@@ -32,7 +32,7 @@ export function Row({ to, onClick, className, children }: { to?: string; onClick
   };
   return (
     <div
-      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-sm", (to || onClick) && "cursor-pointer hover:bg-accent/50", className)}
+      className={cn("flex flex-wrap items-center gap-3 px-4 py-3 text-body", (to || onClick) && "cursor-pointer transition-colors hover:bg-accent/50", className)}
       {...(to ? clickable({ to }) : button || {})}
     >
       {children}
@@ -42,11 +42,11 @@ export function Row({ to, onClick, className, children }: { to?: string; onClick
 
 export function Facts({ items, className }: { items: [ReactNode, ReactNode | null | undefined | false][]; className?: string }) {
   return (
-    <dl className={cn("grid grid-cols-[96px_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-sm", className)}>
+    <dl className={cn("grid grid-cols-[88px_minmax(0,1fr)] gap-x-4 gap-y-3 text-body", className)}>
       {items.filter(([, v]) => v !== null && v !== undefined && v !== false && v !== "").map(([k, v], i) => (
         <Fragment key={i}>
           <dt className="text-muted-foreground">{k}</dt>
-          <dd>{v}</dd>
+          <dd className="min-w-0">{v}</dd>
         </Fragment>
       ))}
     </dl>
@@ -110,8 +110,8 @@ export function SaveBar({ changed, onReset, onSubmit, submitText = "预览改动
   if (!changed.length) return null;
   return (
     <div className="sticky bottom-4 z-10 mt-6 flex flex-wrap items-center gap-3 rounded-xl border bg-card px-4 py-3 shadow-md">
-      <span className="mr-auto text-sm">改了：{changed.join("、")}</span>
-      {disabled && <span className="text-sm text-muted-foreground">{disabled}</span>}
+      <span className="mr-auto text-body">改了：{changed.join("、")}</span>
+      {disabled && <span className="text-body text-muted-foreground">{disabled}</span>}
       <Button variant="ghost" onClick={onReset}>放弃</Button>
       <Button disabled={!!disabled} onClick={onSubmit}>{submitText}</Button>
     </div>
@@ -126,12 +126,19 @@ export function useDraft<T extends object>(current: T) {
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
   }, [current]);
-  const patch = draftPatch(current, edits);
-  return {
-    draft: { ...current, ...patch },
-    set: (next: Partial<T>) => setEdits((prev) => draftPatch(current, { ...prev, ...next })),
-    reset: () => setEdits({}),
-    dirty: (keys: (keyof T)[]) => keys.some((key) => Object.hasOwn(patch, key)),
-    mergeInto: (base: T): T => ({ ...base, ...patch }),
-  };
+  const patch = useMemo(() => draftPatch(current, edits), [current, edits]);
+  const patchKey = JSON.stringify(patch);
+  const stablePatch = useMemo(() => patch, [patchKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const set = useCallback(
+    (next: Partial<T>) => setEdits((prev) => draftPatch(current, { ...prev, ...next })),
+    [current],
+  );
+  const reset = useCallback(() => setEdits({}), []);
+  const dirty = useCallback(
+    (keys: (keyof T)[]) => keys.some((key) => Object.hasOwn(stablePatch, key)),
+    [stablePatch],
+  );
+  const mergeInto = useCallback((base: T): T => ({ ...base, ...stablePatch }), [stablePatch]);
+  const draft = useMemo(() => ({ ...current, ...stablePatch }), [current, stablePatch]);
+  return { draft, set, reset, dirty, mergeInto };
 }

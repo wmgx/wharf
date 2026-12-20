@@ -2181,6 +2181,9 @@ pub enum TaskKind {
   /// 在一次性容器里执行代码。
   Script {
     runtime: ScriptRuntime,
+    /// 引用独立环境，不填时沿用任务自己的镜像和依赖。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_env: Option<String>,
     code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     deps: String,

@@ -282,6 +282,11 @@ pub fn other_secret_refs<'a>(
       .any(|p| p.name == name)
   };
   let mut refs = Vec::new();
+  for (proxy, row) in &world.egress_proxies {
+    if row.spec.auth_secret.as_deref() == Some(name) {
+      refs.push(format!("egress_proxy:{proxy}"));
+    }
+  }
   for (server, row) in &world.servers {
     if mirror_templates(&row.settings).any(uses) {
       refs.push(format!("server:{server}"));
@@ -359,6 +364,17 @@ pub fn validate_restrictions(
   restrictions: &Restrictions,
 ) -> Result<(), ApiError> {
   for (name, allowed) in restrictions {
+    if let Some((proxy, _)) = world
+      .egress_proxies
+      .iter()
+      .find(|(_, r)| r.spec.auth_secret.as_deref() == Some(name))
+    {
+      return Err(restricted_error(
+        name,
+        allowed,
+        &format!("外部出口 {proxy}"),
+      ));
+    }
     if let Some((service, _)) =
       world.services.iter().find(|(service, row)| {
         !allowed.contains(*service)
@@ -891,6 +907,14 @@ pub(crate) fn fleet_secret_refs(
 ) -> (BTreeSet<String>, Vec<String>) {
   let mut refs = BTreeSet::new();
   let mut warnings = Vec::new();
+  refs.extend(
+    fleet
+      .egress_proxies
+      .values()
+      .filter_map(|p| p.auth_secret.as_ref())
+      .filter(|n| !is_system_secret(n) && known.contains_key(*n))
+      .cloned(),
+  );
   for (name, spec) in &fleet.services {
     refs.extend(
       service_render_refs(spec)

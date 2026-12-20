@@ -25,8 +25,8 @@ use crate::{
   snapshot,
   state::AppState,
   world::{
-    KIND_BOOKMARK, KIND_EDGE, KIND_GATEWAY, KIND_ROUTE, KIND_SERVER,
-    KIND_SERVICE, KIND_VAR, World, git_ref,
+    KIND_BOOKMARK, KIND_EDGE, KIND_EGRESS_PROXY, KIND_GATEWAY,
+    KIND_ROUTE, KIND_SERVER, KIND_SERVICE, KIND_VAR, World, git_ref,
   },
 };
 
@@ -60,6 +60,9 @@ fn version_in_world(world: &World, kind: &str, name: &str) -> u64 {
     KIND_EDGE => world.edge_apps.get(name).map_or(0, |r| r.version),
     KIND_BOOKMARK => {
       world.bookmarks.get(name).map_or(0, |r| r.version)
+    }
+    KIND_EGRESS_PROXY => {
+      world.egress_proxies.get(name).map_or(0, |r| r.version)
     }
     KIND_VAR => world.vars.get(name).map_or(0, |r| r.version),
     _ => 0,
@@ -274,6 +277,24 @@ pub(crate) fn build_record(
               id: name.to_string(),
             },
             format!("移除新建书签 {name}"),
+          ));
+        }
+      }
+      KIND_EGRESS_PROXY => {
+        if let Some(row) = before.egress_proxies.get(name) {
+          ordered.push((
+            10,
+            Change::UpsertEgressProxy {
+              name: name.into(),
+              spec: row.spec.clone(),
+            },
+            format!("恢复外部出口 {name}"),
+          ));
+        } else if !is_delete {
+          ordered.push((
+            45,
+            Change::RemoveEgressProxy { name: name.into() },
+            format!("移除新增外部出口 {name}"),
           ));
         }
       }

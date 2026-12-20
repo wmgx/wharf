@@ -1,18 +1,15 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { HistoryIcon, SearchIcon } from "lucide-react";
+import { EyeIcon, RotateCcwIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { CodeBlock } from "@/components/CodeHighlight";
-import { EmptyState } from "@/components/EmptyState";
-import { DataTable } from "@/components/DataTable";
-import { PagedList } from "@/components/PagedList";
-import { ServerTag, ago } from "@/components/common";
+import { ago } from "@/components/common";
 import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogBody,
@@ -28,44 +25,27 @@ import { ServiceTimeline } from "./timeline";
 
 export function HistoryTab({ name }: { name: string }) {
   const [params, setParams] = useSearchParams();
-  const [query, setQuery] = useState("");
-  const show = params.get("view") === "versions" || params.get("show") === "versions"
-    ? "versions"
-    : "events";
-
+  const sub = params.get("sub") === "deployments" ? "deployments" : "timeline";
+  const setSub = (next: "timeline" | "deployments") => {
+    const p = new URLSearchParams(params);
+    if (next === "timeline") p.delete("sub");
+    else p.set("sub", next);
+    setParams(p, { replace: true });
+  };
   return (
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="space-y-4">
       <Segmented
-        value={show}
+        value={sub}
+        onChange={setSub}
         options={[
-          ["events", "服务事件"],
-          ["versions", "部署版本"],
+          ["timeline", "事件时间线"],
+          ["deployments", "部署版本"],
         ]}
-        onChange={(v) => {
-          const next = new URLSearchParams(params);
-          next.delete("show");
-          if (v === "versions") next.set("view", "versions");
-          else next.delete("view");
-          setParams(next, { replace: true });
-        }}
       />
-      {show === "events" && (
-        <div className="relative w-full sm:w-72">
-          <SearchIcon className="size-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <Input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="筛选已加载的服务事件"
-            placeholder="搜索已加载的事件、类型或操作人"
-            className="h-8 pl-8 text-body"
-          />
-        </div>
-      )}
-      <div className={show === "events" ? "contents" : "hidden"}>
-        <ServiceTimeline key={name} name={name} query={query} />
-      </div>
-      {show === "versions" && (
-        <div className="w-full min-w-0"><DeploymentsHistory name={name} /></div>
+      {sub === "timeline" ? (
+        <ServiceTimeline key={name} name={name} />
+      ) : (
+        <DeploymentsHistory name={name} />
       )}
     </div>
   );
@@ -91,102 +71,96 @@ function DeploymentsHistory({ name }: { name: string }) {
   );
 
   if (!data) return <Skeleton className="h-40 rounded-xl" />;
-  if (data.length === 0) return <EmptyState title="暂无部署版本记录" />;
 
   const current = data.find((d) => d.started !== false);
 
   return (
     <>
-      <PagedList rows={data} filter={name}>
-        {(items) => (
-          <DataTable
-            rows={items}
-            rowKey={(d) => String(d.id)}
-            onRowClick={(d) => setInspecting(d)}
-            cols={[
-              {
-                key: "id",
-                header: "版本",
-                cell: (d) => <span className="font-mono">#{d.id}</span>,
-              },
-              {
-                key: "created_at",
-                header: "部署时间",
-                cell: (d) => (
-                  <Tip text={new Date(d.created_at).toLocaleString("zh-CN")}>
-                    <span>{ago(d.created_at)}</span>
-                  </Tip>
-                ),
-              },
-              {
-                key: "server",
-                header: "服务器",
-                cell: (d) => <ServerTag name={d.server} />,
-              },
-              {
-                key: "images",
-                header: "镜像与提交",
-                width: "w-1/3",
-                className: "max-w-0",
-                cell: (d) => (
-                  <div
-                    className="truncate font-mono text-meta text-muted-foreground"
-                    title={[
-                      d.commit,
-                      ...d.images.map((im) => im.digest ?? im.image),
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                  >
-                    {d.commit && (
-                      <span className="mr-2 text-foreground">
-                        {d.commit.slice(0, 12)}
+      <Card className="gap-0">
+        <CardHeader className="px-5 pt-4 pb-2">
+          <CardTitle className="text-title">
+            部署记录与版本回滚（{data.length}）
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="px-5 pb-4 divide-y text-body">
+          {data.length === 0 ? (
+            <div className="py-3 text-muted-foreground">暂无部署版本记录</div>
+          ) : (
+            data.map((d) => {
+              const isCurrent = d.started !== false && d.id === current?.id;
+              const sameAsCurrent =
+                !isCurrent &&
+                d.started !== false &&
+                Boolean(current && versionKey(d) === versionKey(current));
+              const imageText = d.images.map((im) => im.image || im.digest).join(" ");
+              return (
+                <div
+                  key={d.id}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-body">
+                      <span className="font-semibold text-foreground">#{d.id}</span>
+                      {d.commit && <span className="text-foreground">{d.commit.slice(0, 12)}</span>}
+                      {imageText && (
+                        <span className="truncate max-w-md text-muted-foreground" title={imageText}>
+                          {imageText}
+                        </span>
+                      )}
+                      {isCurrent && (
+                        <Badge variant="secondary" className="text-meta font-sans font-normal">
+                          当前线上
+                        </Badge>
+                      )}
+                      {d.started === false && (
+                        <Badge variant="secondary" className="text-meta font-sans font-normal">
+                          未启动
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-muted-foreground">
+                      <Tip text={new Date(d.created_at).toLocaleString("zh-CN")}>
+                        <span>{ago(d.created_at)}</span>
+                      </Tip>
+                      <span>·</span>
+                      <span className="font-mono">{d.server}</span>
+                      <span>·</span>
+                      <span>
+                        指纹 <code className="font-mono">{d.hash.slice(0, 10)}</code>
                       </span>
-                    )}
-                    {d.images.map((im) => im.digest ?? im.image).join(" ")}
+                      {sameAsCurrent && <span>· 与当前一致</span>}
+                    </div>
                   </div>
-                ),
-              },
-              {
-                key: "op",
-                header: "",
-                bare: true,
-                right: true,
-                cell: (d) => (
-                  <div
-                    className="flex items-center justify-end gap-1.5"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {d.started === false ? (
-                      <Badge variant="secondary">未启动</Badge>
-                    ) : d.id === current?.id ? (
-                      <Badge variant="secondary">当前版本</Badge>
-                    ) : current && versionKey(d) === versionKey(current) ? (
-                      <span className="text-meta text-muted-foreground">
-                        与当前一致
-                      </span>
-                    ) : (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setInspecting(d)}
+                    >
+                      <EyeIcon className="size-3" />
+                      版本快照
+                    </Button>
+                    {!isCurrent && !sameAsCurrent && d.started !== false && (
                       <Button
                         type="button"
                         variant="outline"
                         size="xs"
                         disabled={!d.spec}
-                        title={
-                          d.spec ? "" : "该历史记录未保存当时的完整配置"
-                        }
+                        title={d.spec ? "" : "该历史记录未保存当时的完整配置"}
                         onClick={() => setConfirmRollback(d)}
                       >
-                        <HistoryIcon className="size-3" />
-                        回到此版本
+                        <RotateCcwIcon className="size-3" />
+                        回滚到此版本
                       </Button>
                     )}
                   </div>
-                ),
-              },
-            ]}
-          />
-        )}
-      </PagedList>
+                </div>
+              );
+            })
+          )}
+        </CardContent>
+      </Card>
 
       <Dialog
         open={Boolean(inspecting)}

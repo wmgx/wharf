@@ -2,11 +2,12 @@ import { Facts, Panel, Tip } from "@/components/kit";
 import { Background, Controls, Handle, Position, ReactFlow, type Edge, type Node, type NodeChange, type NodeProps } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { ExternalLinkIcon, LayoutGridIcon, XIcon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { usePoll } from "@/api";
 import { diskText, Dot, MODES, liveTone, serverText, serviceTone, serverTone, type Tone } from "@/components/common";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useTheme } from "@/theme";
@@ -230,15 +231,29 @@ export function Topology() {
   const { theme } = useTheme();
   const [sel, setSel] = useState<string | null>(null);
   const [layout, setLayout] = useState<Record<string, XY>>(loadLayout);
+  const measuredRef = useRef<Map<string, Node["measured"]>>(new Map());
   const graph = useMemo(() => {
     if (!status) return null;
     const g = build(status, net);
-    return { ...g, nodes: g.nodes.map((n) => (layout[n.id] ? { ...n, position: layout[n.id] } : n)) };
+    return {
+      ...g,
+      nodes: g.nodes.map((n) => {
+        const measured = measuredRef.current.get(n.id);
+        return {
+          ...n,
+          ...(layout[n.id] ? { position: layout[n.id] } : {}),
+          ...(measured ? { measured } : {}),
+        };
+      }),
+    };
   }, [status, net, layout]);
   const onNodesChange = (changes: NodeChange[]) => {
-    const moved = changes.flatMap((c) => (c.type === "position" && c.position ? [[c.id, c.position] as const] : []));
-    if (!moved.length) return;
-    setLayout((cur) => ({ ...cur, ...Object.fromEntries(moved) }));
+    const moved: [string, XY][] = [];
+    for (const c of changes) {
+      if (c.type === "position" && c.position) moved.push([c.id, c.position]);
+      if (c.type === "dimensions" && c.dimensions) measuredRef.current.set(c.id, c.dimensions);
+    }
+    if (moved.length) setLayout((cur) => ({ ...cur, ...Object.fromEntries(moved) }));
   };
   const resetLayout = () => {
     setLayout({});
@@ -264,7 +279,13 @@ export function Topology() {
       </div>
       <Panel className="relative h-[calc(100svh-13rem)] min-h-[480px]">
         {Object.keys(layout).length > 0 && <Tip text="重置布局"><Button aria-label="重置布局" variant="outline" size="icon-sm" className="absolute top-3 right-3 z-10" onClick={resetLayout}><LayoutGridIcon /></Button></Tip>}
-        {shown && (
+        {!shown ? (
+          <Skeleton className="h-full w-full" />
+        ) : shown.nodes.length === 0 ? (
+          <div className="flex h-full items-center justify-center text-body text-muted-foreground">
+            暂无可展示的网络节点
+          </div>
+        ) : (
           <ReactFlow
             nodes={shown.nodes}
             edges={shown.edges}

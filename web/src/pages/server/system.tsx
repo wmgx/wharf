@@ -145,7 +145,7 @@ export function SystemInfo({
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-full sm:w-64">
+              <div className="relative w-full sm:w-72">
                 <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   aria-label="筛选软件包"
@@ -335,7 +335,7 @@ export function SystemDisk({
     <div className="space-y-2">
       <div className="text-body font-medium">Docker 与系统日志占用汇总</div>
       <Panel>
-        <Table className="table-compact">
+        <Table containerClassName="table-scroll">
           <TableHeader>
             <TableRow>
               <TableHead>类型</TableHead>
@@ -379,7 +379,7 @@ export function SshLogins({ info }: { info: HostInfo }) {
     <div className="mt-6 space-y-2">
       <SectionTitle>最近 SSH 登录</SectionTitle>
       <Panel>
-        <Table className="table-compact">
+        <Table containerClassName="table-scroll">
           <TableHeader>
             <TableRow>
               <TableHead>时间</TableHead>

@@ -1,9 +1,12 @@
 import {
+  DownloadIcon,
   FileTextIcon,
   FolderIcon,
   FolderPlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   UploadIcon,
+  XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -22,17 +25,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { FileEntry, FilesListView, FileTailResult } from "@/types";
+import type { FileEntry, FileGrepResult, FilesListView, FileTailResult } from "@/types";
+import { isTextLike, manifest, previewVolume, pullVolume, pushVolume, readVolume, type VolumePlan } from "./volume";
 
 const MAX_UPLOAD = 100 << 20;
 
 const joinPath = (dir: string, name: string) =>
   dir ? `${dir}/${name}` : name;
-
-const isTextLike = (name: string) =>
-  /\.(txt|log|conf|cfg|ini|toml|ya?ml|json|hujson|env|sh|bash|py|js|ts|tsx|jsx|css|html|xml|md|sql|csv)$/i.test(
-    name,
-  ) || !name.includes(".");
 
 function filesEndpoint(service: string, action?: string, query?: string) {
   const base = `/api/services/${encodeURIComponent(service)}/files`;
@@ -40,9 +39,9 @@ function filesEndpoint(service: string, action?: string, query?: string) {
   return query ? `${path}?${query}` : path;
 }
 
-export function Files({ name }: { name: string }) {
+export function Files({ name, onCount }: { name: string; onCount: (n?: number) => void }) {
   const [dir, setDir] = useState("");
-  const [data, setData] = useState<FilesListView | null>(null);
+  const [data, setData] = useState<FileEntry[] | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -58,25 +57,147 @@ export function Files({ name }: { name: string }) {
     null,
   );
   const [delPath, setDelPath] = useState<string | null>(null);
+  const [grepInput, setGrepInput] = useState("");
+  const [grepRes, setGrepRes] = useState<FileGrepResult | null>(null);
+  const [matchedPaths, setMatchedPaths] = useState<string[]>([]);
+  const [grepBusy, setGrepBusy] = useState(false);
+  const search = useRef<AbortController | null>(null);
   const uploadInput = useRef<HTMLInputElement>(null);
 
+  const [pushing, setPushing] = useState(false);
+  const [plan, setPlan] = useState<VolumePlan>([]);
+  const [transfer, setTransfer] = useState("");
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+
+  const volume = async (action: "拉取" | "校验" | "推送", file?: File) => {
+    if (controller.current) return;
+    const abort = new AbortController();
+    controller.current = abort;
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(150000)]);
+    setTransfer(action);
+    setBusy(true);
+    try {
+      if (action === "拉取") {
+        const { count, skipped } = await pullVolume(name, signal);
+        toast.success(`已拉取 ${count} 个文本文件${skipped ? `，跳过 ${skipped} 项` : ""}`);
+      } else if (action === "校验" && file) {
+        setPlan([]);
+        setPlan(await previewVolume(name, await readVolume(file), signal));
+      } else if (action === "推送") {
+        await pushVolume(name, plan, signal);
+        toast.success(`已推送 ${plan.length} 个文件`);
+        setPushing(false);
+      }
+    } catch (err) {
+      toast.error(abort.signal.aborted ? `已取消${action}` : signal.aborted ? `${action}超时` : (err as Error).message, {
+        description: action === "推送" ? "可能已写入部分文件，已刷新目录" : undefined,
+      });
+    } finally {
+      if (action === "推送") {
+        setPlan([]);
+        search.current?.abort();
+        setGrepInput("");
+        setGrepRes(null);
+        void load();
+      }
+      setBusy(false);
+      setTransfer("");
+      controller.current = null;
+    }
+  };
+
+  const runGrep = async () => {
+    const q = grepInput.trim();
+    if (!q) {
+      setGrepRes(null);
+      return;
+    }
+    search.current?.abort();
+    const abort = new AbortController();
+    search.current = abort;
+    setGrepBusy(true);
+    try {
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]);
+      const [res, listing] = await Promise.all([
+        api.get<FileGrepResult>(
+          filesEndpoint(name, "grep", `pattern=${encodeURIComponent(q)}&path=${encodeURIComponent(dir)}&limit=100`),
+          { signal },
+        ),
+        manifest(name, signal, dir).catch(() => null),
+      ]);
+      signal.throwIfAborted();
+      const matches = (listing?.entries ?? data ?? []).filter((e) => !e.dir)
+        .map((e) => joinPath(dir, "path" in e ? e.path : e.name))
+        .filter((path) => path.toLowerCase().includes(q.toLowerCase()));
+      setMatchedPaths(matches.slice(0, 100));
+      setGrepRes({ ...res, truncated: res.truncated || listing?.truncated || matches.length > 100 });
+    } catch (e) {
+      if (!abort.signal.aborted) toast.error("搜索失败", { description: (e as Error).message });
+    } finally {
+      if (search.current === abort) {
+        search.current = null;
+        setGrepBusy(false);
+      }
+    }
+  };
+
+  const openGrepPath = async (filePath: string, triggerEl: HTMLElement) => {
+    const clean = filePath.replace(/^\/+/, "");
+    const seg = clean.split("/").pop() || clean;
+    triggerRef.current = triggerEl;
+    const baseFile: PreviewFile = {
+      path: clean,
+      name: seg,
+      kind: isTextLike(seg) ? "text" : "binary",
+      sizeLabel: "",
+    };
+    setPreview(baseFile);
+    setPreviewErr("");
+    if (baseFile.kind !== "text") return;
+    setPreviewLoading(true);
+    try {
+      const content = await loadFullText(clean);
+      setPreview({ ...baseFile, content });
+    } catch (e) {
+      setPreviewErr((e as Error).message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const listing = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
+    listing.current?.abort();
+    const request = new AbortController();
+    listing.current = request;
     setLoading(true);
     setError("");
     try {
       const q = dir ? `path=${encodeURIComponent(dir)}` : "";
-      const res = await api.get<FilesListView>(filesEndpoint(name, undefined, q));
-      setData(res);
+      const res = await api.get<FileEntry[] | FilesListView>(filesEndpoint(name, undefined, q), { signal: request.signal });
+      if (!request.signal.aborted) setData(Array.isArray(res) ? res : res.entries);
     } catch (e) {
-      setError((e as Error).message);
+      if (!request.signal.aborted) setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (!request.signal.aborted) setLoading(false);
     }
   }, [name, dir]);
 
   useEffect(() => {
+    onCount(loading || error ? undefined : data?.length);
+  }, [onCount, loading, error, data]);
+
+  useEffect(() => {
     void load();
-  }, [load]);
+    setGrepRes(null);
+    setGrepInput("");
+    return () => {
+      search.current?.abort();
+      listing.current?.abort();
+      onCount();
+    };
+  }, [load, onCount]);
 
   const loadFullText = async (filePath: string) => {
     const res = await fetch(
@@ -243,7 +364,7 @@ export function Files({ name }: { name: string }) {
   };
 
   const parts = dir ? dir.split("/").filter(Boolean) : [];
-  const entries = (data?.entries ?? []).slice().sort((a, b) => {
+  const entries = (data ?? []).slice().sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
@@ -255,7 +376,7 @@ export function Files({ name }: { name: string }) {
           <button
             type="button"
             className="rounded px-1.5 py-0.5 hover:bg-muted text-primary cursor-pointer"
-            onClick={() => setDir("")}
+            onClick={() => { setDir(""); setGrepRes(null); }}
           >
             /srv/{name}
           </button>
@@ -274,19 +395,52 @@ export function Files({ name }: { name: string }) {
               </span>
             );
           })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={loading || busy}
-            onClick={load}
-          >
+          <Button type="button" variant="ghost" size="icon-sm" aria-label="刷新" title="刷新" disabled={loading || busy} onClick={load}>
             <RefreshCwIcon className="size-3.5" />
-            刷新
           </Button>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <form
+          className="flex max-w-full items-center gap-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runGrep();
+          }}
+        >
+          <div className="relative min-w-0">
+            <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              aria-label="搜索文件名或内容"
+              placeholder="搜索文件名或内容"
+              className="h-8 w-56 max-w-full pl-8 text-xs"
+              value={grepInput}
+              onChange={(e) => {
+                search.current?.abort();
+                setGrepInput(e.target.value);
+                setGrepRes(null);
+              }}
+            />
+          </div>
+          <Button type="submit" variant="outline" size="sm" disabled={grepBusy}>
+            {grepBusy ? "搜索中…" : "搜索"}
+          </Button>
+          {grepRes && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="清除搜索"
+              onClick={() => {
+                setGrepInput("");
+                setGrepRes(null);
+              }}
+            >
+              <XIcon className="size-3.5" />
+            </Button>
+          )}
+        </form>
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
             variant="outline"
@@ -307,6 +461,18 @@ export function Files({ name }: { name: string }) {
             <UploadIcon className="size-3.5" />
             上传文件
           </Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy || loading || (!dir && !data?.length)}
+            title={`/srv/${name} 下的文本文件 · JSON 最大 1 MiB`} onClick={() => void volume("拉取")}>
+            <DownloadIcon className="size-3.5" />
+            {transfer === "拉取" ? "拉取中…" : "拉取数据卷"}
+          </Button>
+          {transfer === "拉取" ? (
+            <Button type="button" variant="outline" size="sm" onClick={() => controller.current?.abort()}>取消拉取</Button>
+          ) : (
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { setPlan([]); setPushing(true); }}>
+              <UploadIcon className="size-3.5" />推送数据卷
+            </Button>
+          )}
           <input
             ref={uploadInput}
             type="file"
@@ -326,7 +492,39 @@ export function Files({ name }: { name: string }) {
         </div>
       )}
 
-      {loading && !data ? (
+      {grepRes ? (
+        <Panel>
+          <div className="flex items-center justify-between border-b px-4 py-2 text-meta text-muted-foreground">
+            <span>
+              文件名 {matchedPaths.length} 个 · 内容 {grepRes.matches.length} 处（已扫描 {grepRes.scanned_files} 个文件
+              {grepRes.truncated ? "，已截断" : ""}）
+            </span>
+          </div>
+          {!matchedPaths.length && !grepRes.matches.length ? (
+            <EmptyState title="没有匹配内容" />
+          ) : (
+            <div className="divide-y">
+              {matchedPaths.map((path) => (
+                <button type="button" key={path} className="block w-full break-all px-4 py-2 text-left font-mono text-xs text-primary hover:bg-muted/40"
+                  onClick={(e) => void openGrepPath(path, e.currentTarget)}>{path}</button>
+              ))}
+              {grepRes.matches.map((m, idx) => (
+                <button
+                  key={`${m.path}-${m.line}-${idx}`}
+                  type="button"
+                  className="flex w-full items-baseline gap-3 px-4 py-2 text-left hover:bg-muted/40 cursor-pointer text-xs"
+                  onClick={(e) => void openGrepPath(m.path, e.currentTarget)}
+                >
+                  <span className="font-mono text-primary shrink-0">
+                    {m.path}:{m.line}
+                  </span>
+                  <span className="font-mono text-muted-foreground truncate">{m.text}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </Panel>
+      ) : loading && !data ? (
         <Skeleton className="h-44 rounded-xl" />
       ) : entries.length === 0 ? (
         <EmptyState title="当前目录为空" />
@@ -351,7 +549,10 @@ export function Files({ name }: { name: string }) {
                     {entry.name}
                     {entry.link ? " →" : ""}
                   </span>
-                  <span className="text-meta font-mono text-muted-foreground tabular-nums">
+                  <span className="hidden sm:inline text-meta text-muted-foreground tabular-nums">
+                    {entry.modified ? new Date(entry.modified).toLocaleString("zh-CN") : ""}
+                  </span>
+                  <span className="text-right min-w-16 text-meta font-mono text-muted-foreground tabular-nums">
                     {entry.dir ? "目录" : bytes(entry.size)}
                   </span>
                 </button>
@@ -382,6 +583,41 @@ export function Files({ name }: { name: string }) {
         }
         onDelete={preview ? () => setDelPath(preview.path) : undefined}
       />
+
+      <Dialog open={pushing} onOpenChange={(open) => { if (!busy) setPushing(open); }}>
+        <DialogContent aria-describedby={undefined} showCloseButton={!busy}>
+          <DialogHeader><DialogTitle>推送数据卷</DialogTitle></DialogHeader>
+          <label className="grid gap-2 text-body">
+            数据卷 JSON · 最大 1 MiB
+            <Input type="file" accept=".json,application/json" disabled={busy}
+              onClick={(e) => { e.currentTarget.value = ""; setPlan([]); }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void volume("校验", file);
+                else setPlan([]);
+              }} />
+          </label>
+          <div className="break-all text-meta text-muted-foreground">
+            /srv/{name} · {plan.length ? `${plan.length} 个文件，覆盖 ${plan.filter((f) => f.prev).length} 个，其他文件保留` : "同路径文件将被替换，其他文件保留"}
+          </div>
+          {plan.length > 0 && (
+            <div className="max-h-56 divide-y overflow-auto rounded-lg border text-meta">
+              {plan.map((file) => (
+                <div key={file.path} className="flex items-baseline gap-3 px-3 py-1.5">
+                  <span className={file.prev ? "shrink-0 text-warning" : "shrink-0 text-success"}>{file.prev ? "覆盖" : "新增"}</span>
+                  <span className="break-all font-mono">/{file.path}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => busy ? controller.current?.abort() : setPushing(false)}>取消{transfer}</Button>
+            <Button disabled={busy || !plan.length} onClick={() => void volume("推送")}>
+              {transfer ? `${transfer}中…` : `确认推送（${plan.length} 个文件）`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-sm">

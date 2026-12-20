@@ -9,26 +9,28 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils";
 import type { SecretView } from "@/types";
 
-export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy";
+export type Lang = "yaml" | "shell" | "dockerfile" | "env" | "caddy" | "json";
 
 const C = {
-  comment: "text-muted-foreground italic",
-  key: "text-foreground font-medium",
+  comment: "text-muted-foreground/80 italic",
+  key: "text-sky-600 dark:text-sky-400 font-medium",
   strong: "text-sky-700 dark:text-sky-400 font-semibold",
-  string: "text-emerald-700 dark:text-emerald-400",
-  number: "text-amber-700 dark:text-amber-400",
-  variable: "text-amber-700 dark:text-amber-400",
-  secret: "text-amber-700 dark:text-amber-400",
-  keyword: "text-fuchsia-700 dark:text-fuchsia-400",
+  string: "text-emerald-600 dark:text-emerald-400",
+  number: "text-amber-600 dark:text-amber-400 font-medium",
+  variable: "text-violet-600 dark:text-violet-400",
+  secret: "text-warning font-semibold bg-warning/10 rounded px-0.5",
+  keyword: "text-violet-600 dark:text-violet-400 font-medium",
   command: "text-sky-700 dark:text-sky-400 font-medium",
   bad: "underline decoration-destructive decoration-wavy underline-offset-4",
 } as const;
 
 type Rule = [RegExp, keyof typeof C | ((m: RegExpExecArray) => ReactNode[])];
 
-const SECRET: Rule = [/\[\[[A-Za-z0-9_-]+\]\]/y, "secret"];
+const SECRET: Rule = [/\[\[[@\w.:-]+\]\]/y, "secret"];
 const VAR: Rule = [/\$\{[^}\s]*\}|\$[A-Za-z_][A-Za-z0-9_]*/y, "variable"];
 const STRING: Rule = [/"(?:\\.|[^"\\])*"|'[^']*'/y, "string"];
+const BOOL: Rule = [/\b(?:true|false|null)\b/y, "keyword"];
+const URL_VAL: Rule = [/https?:\/\/[^\s#]+/y, "string"];
 
 const SHELL_KW = /^(?:if|then|else|elif|fi|for|in|do|done|while|case|esac|exec|export|set|cd|source|function|return)$/;
 
@@ -36,7 +38,7 @@ const SHELL_KW = /^(?:if|then|else|elif|fi|for|in|do|done|while|case|esac|exec|e
 const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
   yaml: {
     lineStart: [[/(-\s+)?([\w.-]+)(:)(?=\s|$)/y, (m) => [m[1] ?? "", span(["ports", "volumes", "image", "services"].includes(m[2]) ? "strong" : "key", m[2]), ":"]]],
-    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, [/\b\d+(?:\.\d+)?(?::\d+)*(?:\/(?:tcp|udp))?\b/y, "number"]],
+    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, URL_VAL, BOOL, [/\b\d+(?:\.\d+)?(?::\d+)*(?:\/(?:tcp|udp))?\b/y, "number"]],
   },
   dockerfile: {
     lineStart: [[/[A-Za-z]+(?=\s)/y, (m) => [span(/^(FROM|RUN|CMD|COPY|ADD|WORKDIR|ENV|ARG|EXPOSE|ENTRYPOINT|USER|VOLUME|LABEL|HEALTHCHECK|SHELL|ONBUILD|STOPSIGNAL)$/i.test(m[0]) ? "keyword" : "bad", m[0])]]],
@@ -65,7 +67,16 @@ const RULES: Record<Lang, { lineStart?: Rule[]; inline: Rule[] }> = {
       [/(export\s+)?([A-Za-z_][A-Za-z0-9_.]*)(=)/y, (m) => [m[1] ? span("keyword", m[1]) : "", span("key", m[2]), m[3]]],
       [/[^=\n]+(?:=|$)/y, "bad"],
     ],
-    inline: [SECRET, VAR],
+    inline: [[/#.*/y, "comment"], SECRET, VAR, STRING, URL_VAL, BOOL, [/\b\d+(?:\.\d+)?\b/y, "number"]],
+  },
+  json: {
+    inline: [
+      [/"(?:\\.|[^"\\])*"(?=\s*:)/y, "key"],
+      STRING,
+      SECRET,
+      BOOL,
+      [/-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, "number"],
+    ],
   },
 };
 
@@ -161,6 +172,7 @@ export function CodeEditor({
   placeholder,
   secrets = false,
   className,
+  heightClass,
 }: {
   id?: string;
   lang: Lang;
@@ -169,6 +181,7 @@ export function CodeEditor({
   placeholder?: string;
   secrets?: boolean;
   className?: string;
+  heightClass?: string;
 }) {
   const pre = useRef<HTMLPreElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
@@ -206,61 +219,79 @@ export function CodeEditor({
     if (p !== prefix) setPick(0);
   };
 
-  const shared = cn("col-start-1 row-start-1 m-0 min-h-24 w-full whitespace-pre-wrap break-words rounded-md border px-3 py-2 font-mono text-xs leading-5", className);
+  const shared = cn(
+    heightClass ? "absolute inset-0 h-full w-full" : "col-start-1 row-start-1 min-h-24 w-full",
+    "m-0 whitespace-pre-wrap break-words rounded-md border px-3 py-2 font-mono text-xs leading-5",
+    className,
+  );
   return (
-    <div className="grid gap-1.5">
-      <div className="relative grid">
-        <pre ref={pre} aria-hidden className={cn(shared, "pointer-events-none overflow-hidden border-transparent bg-card dark:bg-input/30")}>
-          {highlight(value, lang)}
-          {"\n"}
-        </pre>
-        <textarea
-          ref={area}
-          id={id}
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          value={value}
-          placeholder={placeholder}
-          onChange={(e) => {
-            onChange(e.target.value);
-            track(e.target);
-          }}
-          onSelect={(e) => track(e.currentTarget)}
-          onBlur={() => setTimeout(() => setPrefix(null), 120)}
-          onKeyDown={(e) => {
-            if (options.length) {
-              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    <div className="grid gap-1.5 min-w-0">
+      <div className="relative min-w-0">
+        <div className={cn("relative", heightClass ? cn("overflow-hidden rounded-md", heightClass) : "grid")}>
+          <pre
+            ref={pre}
+            aria-hidden
+            className={cn(
+              shared,
+              "pointer-events-none border-transparent bg-card dark:bg-input/30",
+              heightClass ? "overflow-y-auto overflow-x-hidden [&::-webkit-scrollbar]:hidden [scrollbar-width:none]" : "overflow-hidden",
+            )}
+          >
+            {highlight(value, lang)}
+            {"\n"}
+          </pre>
+          <textarea
+            ref={area}
+            id={id}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            value={value}
+            placeholder={placeholder}
+            onChange={(e) => {
+              onChange(e.target.value);
+              track(e.target);
+            }}
+            onSelect={(e) => track(e.currentTarget)}
+            onBlur={() => setTimeout(() => setPrefix(null), 120)}
+            onKeyDown={(e) => {
+              if (options.length) {
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setPick((p) => (p + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  complete(options[Math.min(pick, options.length - 1)].name);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setPrefix(null);
+                  return;
+                }
+              }
+              // YAML、脚本里 Tab 缩进两格，不跳出输入框。
+              if (e.key === "Tab" && !e.shiftKey && lang !== "env") {
                 e.preventDefault();
-                setPick((p) => (p + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
-                return;
+                const el = e.currentTarget;
+                replaceAt(el.selectionStart, el.selectionEnd, "  ");
               }
-              if (e.key === "Enter" || e.key === "Tab") {
-                e.preventDefault();
-                complete(options[Math.min(pick, options.length - 1)].name);
-                return;
+            }}
+            onScroll={(e) => {
+              if (pre.current) {
+                pre.current.scrollTop = e.currentTarget.scrollTop;
+                pre.current.scrollLeft = e.currentTarget.scrollLeft;
               }
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setPrefix(null);
-                return;
-              }
-            }
-            // YAML、脚本里 Tab 缩进两格，不跳出输入框。
-            if (e.key === "Tab" && !e.shiftKey && lang !== "env") {
-              e.preventDefault();
-              const el = e.currentTarget;
-              replaceAt(el.selectionStart, el.selectionEnd, "  ");
-            }
-          }}
-          onScroll={(e) => {
-            if (pre.current) pre.current.scrollTop = e.currentTarget.scrollTop;
-          }}
-          className={cn(
-            shared,
-            "resize-y border-input bg-transparent text-transparent caret-foreground outline-none selection:bg-primary/25 placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
-          )}
-        />
+            }}
+            className={cn(
+              shared,
+              heightClass ? "resize-none overflow-auto" : "resize-y",
+              "border-input bg-transparent text-transparent caret-foreground outline-none selection:bg-primary/25 placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring/50",
+            )}
+          />
+        </div>
         {options.length > 0 && (
           <div className="absolute inset-x-2 top-full z-20 mt-1 grid overflow-hidden rounded-md border bg-popover p-1 text-xs shadow-md">
             {options.map((s, i) => (
@@ -282,20 +313,13 @@ export function CodeEditor({
       </div>
       {secrets && lang === "env" && <EnvTools secrets={all ?? []} onAdd={(k, ref) => onChange(setVar(value, k, ref))} refresh={refresh} />}
       {dup.length > 0 && <div className="text-xs text-amber-700 dark:text-amber-400">{dup.join("、")} 写了不止一次，以最后一行为准</div>}
-      {secrets && (
-        <div className="text-xs text-muted-foreground">
-          {missing.length ? (
-            <span className="text-destructive">还没有密钥 {missing.join("、")}，部署会失败。先到{" "}
-              <Link to="/settings?tab=secrets" target="_blank" className="underline underline-offset-2">
-                设置 → 密钥
-              </Link>{" "}
-              里添加。
-            </span>
-          ) : (
-            <>
-              输入 <code className="rounded bg-muted px-1">[[</code> 引用密钥，部署时替换成真实值，页面和历史里只留名字
-            </>
-          )}
+      {secrets && missing.length > 0 && (
+        <div className="text-xs text-destructive">
+          还没有密钥 {missing.join("、")}，部署会失败。先到{" "}
+          <Link to="/security" target="_blank" className="underline underline-offset-2">
+            凭据与密钥
+          </Link>{" "}
+          里添加。
         </div>
       )}
     </div>
@@ -405,7 +429,6 @@ function EnvTools({ secrets, onAdd, refresh }: { secrets: SecretView[]; onAdd: (
           </form>
         </PopoverContent>
       </Popover>
-      <span className="text-xs text-muted-foreground">也可以直接粘贴 .env 内容</span>
     </div>
   );
 }

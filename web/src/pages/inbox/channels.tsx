@@ -85,9 +85,8 @@ export function Notify() {
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <SectionTitle>通知渠道</SectionTitle>
+    <div className="space-y-4">
+      <div className="flex items-center justify-end gap-2">
         <Button
           type="button"
           variant="outline"

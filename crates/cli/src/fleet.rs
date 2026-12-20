@@ -323,6 +323,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
   let (mut errors, mut warnings) = (Vec::new(), Vec::new());
   let names = [
     ("服务器", fleet.servers.keys().collect::<Vec<_>>()),
+    ("外部出口", fleet.egress_proxies.keys().collect()),
     ("服务", fleet.services.keys().collect()),
     ("网关", fleet.gateways.keys().collect()),
     ("边缘应用", fleet.edge_apps.keys().collect()),
@@ -347,9 +348,30 @@ pub fn validate(path: &Path) -> serde_json::Value {
   }
   // 引用不到：完整状态里是错，局部文件里以控制面为准，只提醒。
   let mut missing = Vec::new();
+  for (name, proxy) in &fleet.egress_proxies {
+    if let Err(err) = proxy.validate() {
+      errors.push(format!("外部出口 {name}：{}", err.message));
+    }
+  }
   for (name, server) in &fleet.servers {
-    if let Some(via) = &server.via {
-      if via == name {
+    for via in server
+      .via
+      .iter()
+      .flat_map(|v| v.split(','))
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+    {
+      if let Some(proxy) = via.strip_prefix("proxy:") {
+        if !fleet.egress_proxies.contains_key(proxy) {
+          missing.push(format!(
+            "服务器 {name} 的外部出口 {proxy} 文件里没有"
+          ));
+        }
+      } else if via.contains("://") {
+        if wharf_api_types::egress::upstream_url(via).is_none() {
+          errors.push(format!("服务器 {name} 的外部出口地址无效"));
+        }
+      } else if via == name {
         errors.push(format!("服务器 {name} 不能经自身出站"));
       } else if !fleet.servers.contains_key(via) {
         missing

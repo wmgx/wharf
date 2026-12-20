@@ -177,7 +177,7 @@ export function ObserveLogsPanel() {
                 onClick={() => setExpanded(!expanded)}
               >
                 选择服务{selected.length ? " · " + selected.length : ""}
-                <ChevronDown className={cn("size-3.5", expanded && "rotate-180")} />
+                <ChevronDown className={cn("size-3.5 transition-transform", expanded && "rotate-180")} />
               </Button>
               {!expanded && selected.length > 0 && (
                 <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={selected.join("、")}>

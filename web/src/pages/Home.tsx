@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, ArrowRightIcon, Bookmark, CheckIcon, ChevronDown, ExternalLink, PlusIcon, Search, SlidersHorizontal, X } from "lucide-react";
+import { ArrowRight, ArrowRightIcon, Bookmark, CheckIcon, ChevronDown, ExternalLink, Layers, PlusIcon, Search, SlidersHorizontal, X } from "lucide-react";
 import { usePoll } from "@/api";
 import { AddRoute } from "@/components/add-route";
 import { CardsSkeleton, Dot, Mark, type Tone } from "@/components/common";
@@ -28,6 +28,7 @@ interface LaunchItem {
   text: string;
   detailPath: string;
   search: string;
+  hidden?: boolean;
 }
 
 type GroupEntry =
@@ -73,6 +74,7 @@ export function Home() {
         tone,
         text: detail ? `${text} · ${detail}` : text,
         detailPath: `/services/${encodeURIComponent(svc.name)}`,
+        hidden: svc.spec.hidden,
         search: [svc.name, svc.spec.display_name ?? "", svc.spec.group ?? "", svc.spec.server, ...routes.map((r) => r.spec.hostname), ...addresses]
           .join(" ")
           .toLowerCase(),
@@ -97,7 +99,14 @@ export function Home() {
     return [...svcs, ...edges].sort((a, b) => order[a.tone] - order[b.tone] || a.displayName.localeCompare(b.displayName));
   }, [status]);
 
-  const filteredItems = useMemo(() => (q ? items.filter((it) => it.search.includes(q)) : items), [items, q]);
+  const filteredItems = useMemo(
+    () =>
+      items.filter((it) => {
+        if (!q && it.hidden) return false;
+        return !q || it.search.includes(q);
+      }),
+    [items, q],
+  );
   const filteredBookmarks = useMemo(
     () => (q ? bookmarks.filter(({ spec }) => [spec.title, spec.url, spec.group ?? ""].some((v) => v.toLowerCase().includes(q))) : bookmarks),
     [bookmarks, q]
@@ -158,13 +167,12 @@ export function Home() {
               const it = entry.item;
               const isProblem = it.tone === "bad" || it.tone === "warn";
               const sub = isProblem ? it.text : (it.url || it.address || it.server).replace(/^https?:\/\//, "");
-              const href = it.url ?? (it.address ? `http://${it.address}` : undefined);
               return (
                 <div key={it.id} className="group flex items-stretch rounded-xl border bg-card hover:bg-accent/60 transition-colors">
                   <button
                     type="button"
                     onClick={() => {
-                      if (!isProblem && href) openExternal(href);
+                      if (!isProblem && it.url) openExternal(it.url);
                       else guardedNavigate(it.detailPath);
                     }}
                     className="flex items-center gap-3 min-w-0 flex-1 p-3 pr-2 text-left cursor-pointer"
@@ -173,7 +181,7 @@ export function Home() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{it.displayName}</span>
-                        {!isProblem && href && <ExternalLink className="size-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />}
+                        {!isProblem && it.url && <ExternalLink className="size-3 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />}
                       </div>
                       <div
                         className={cn(
@@ -186,18 +194,19 @@ export function Home() {
                     </div>
                   </button>
 
-                  <div className="flex flex-col items-center justify-between py-2.5 pr-2 shrink-0">
+                  <div className="flex flex-col items-end justify-between py-2.5 pr-2.5 pl-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => guardedNavigate(it.detailPath)}
                       aria-label={`管理 ${it.displayName}`}
                       title="管理"
-                      className="grid place-items-center size-8 md:size-6 rounded text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-60 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background cursor-pointer md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity"
                     >
-                      <SlidersHorizontal className="size-3.5" />
+                      <SlidersHorizontal className="size-3" />
+                      <span>管理</span>
                     </button>
                     <Tip text={it.text}>
-                      <span className="pb-0.5">
+                      <span className="pr-1 pb-0.5">
                         <StatusDot tone={it.tone} />
                       </span>
                     </Tip>
@@ -209,18 +218,27 @@ export function Home() {
             const isOpen = openGroup === entry.groupName;
             return (
               <div key={`grp:${entry.groupName}`} className="relative">
-                <div aria-hidden="true" className="pointer-events-none absolute inset-x-3 -top-1 h-2 rounded-t-xl border border-b-0 bg-muted/60" />
-                <div className={cn("relative group flex items-stretch rounded-xl border transition-colors shadow-2xs", isOpen ? "border-primary bg-accent" : "bg-card hover:bg-accent/60")}>
+                <div className="pointer-events-none absolute inset-x-3 -top-1 h-2 rounded-t-xl border border-b-0 bg-muted/60" />
+                <div className={cn("relative group flex items-stretch rounded-xl border transition-colors", isOpen ? "border-primary bg-accent" : "bg-card hover:bg-accent/60")}>
                   <button
                     type="button"
                     data-home-group={entry.groupName}
                     onClick={() => setOpenGroup(isOpen ? null : entry.groupName)}
                     className="flex items-center gap-3 min-w-0 flex-1 p-3 pr-2 text-left cursor-pointer"
                   >
-                    <Mark name={entry.groupName} />
+                    <div className="relative shrink-0">
+                      <Mark name={entry.groupName} />
+                      <span className="absolute -bottom-1 -right-1 grid size-4 place-items-center rounded-full bg-primary text-[9px] font-bold tabular-nums text-primary-foreground shadow-xs">
+                        {entry.members.length}
+                      </span>
+                    </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-sm font-medium text-foreground">{entry.groupName}</span>
+                        <span className="inline-flex items-center gap-0.5 shrink-0 rounded bg-secondary px-1.5 py-px text-[10px] tabular-nums text-muted-foreground">
+                          <Layers className="size-2.5" />
+                          {entry.members.length} 台
+                        </span>
                         <ChevronDown className={cn("size-3.5 text-muted-foreground transition-transform shrink-0", isOpen && "rotate-180 text-foreground")} />
                       </div>
                       <div
@@ -237,7 +255,7 @@ export function Home() {
                     <button
                       type="button"
                       onClick={() => guardedNavigate(entry.managePath)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-60 md:group-hover:opacity-100 transition-opacity cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-background opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity cursor-pointer"
                     >
                       <SlidersHorizontal className="size-3" />
                       <span>管理</span>
@@ -251,7 +269,7 @@ export function Home() {
                 {isOpen && (
                   <div className="absolute left-0 top-full mt-1.5 z-40 w-80 max-w-[90vw] rounded-xl border bg-popover text-popover-foreground shadow-xl overflow-hidden">
                     <div className="px-3 py-2 border-b bg-muted/40 flex items-center justify-between text-xs">
-                      <span className="font-medium">{entry.groupName}</span>
+                      <span className="font-medium">{entry.groupName}（{entry.members.length} 台）</span>
                       <button type="button" onClick={() => setOpenGroup(null)} aria-label="关闭分组" className="text-muted-foreground hover:text-foreground cursor-pointer">
                         <X className="size-3.5" />
                       </button>
@@ -315,31 +333,35 @@ export function Home() {
   return (
     <div className="space-y-5">
       {issues.length > 0 && (
-        <div className="rounded-xl border bg-card divide-y overflow-hidden">
-          {issues.slice(0, 3).map((iss, i) => {
-            const { path, label } = issueDestination(iss);
-            return (
-              <button
-                key={`${iss.code}-${i}`}
-                type="button"
-                onClick={() => guardedNavigate(path)}
-                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
-                  <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
-                </div>
-                <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
-              </button>
-            );
-          })}
-          <button
+        <div>
+          <div className="rounded-xl border bg-card divide-y overflow-hidden">
+            {issues.slice(0, 3).map((iss, i) => {
+              const { path, label } = issueDestination(iss);
+              return (
+                <button
+                  key={`${iss.code}-${i}`}
+                  type="button"
+                  onClick={() => guardedNavigate(path)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
+                    <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
+                  </div>
+                  <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <Button
             type="button"
-            className="flex w-full justify-between items-center px-3.5 py-2 text-meta text-muted-foreground hover:bg-accent cursor-pointer"
+            variant="outline"
+            size="xs"
+            className="mt-2"
             onClick={() => guardedNavigate("/inbox")}
           >
-            查看待处理 <ArrowRight className="size-3.5" />
-          </button>
+            查看待处理
+          </Button>
         </div>
       )}
 
@@ -354,8 +376,8 @@ export function Home() {
               setOpenGroup(null);
             }}
             onKeyDown={(e) => e.key === "Enter" && handleSearchEnter()}
-            placeholder="搜索服务或书签"
-            aria-label="搜索服务或书签"
+            placeholder="找服务或网址"
+            aria-label="找服务或网址"
             className="pl-9 h-9 text-sm bg-card"
           />
         </div>
@@ -374,7 +396,7 @@ export function Home() {
           className="w-full rounded-xl border bg-card px-3.5 py-2.5 flex items-center justify-between gap-3 text-left text-xs hover:bg-accent/50 cursor-pointer"
         >
           <span className="min-w-0 truncate">
-            <span className="font-medium">未关闭交接</span>
+            <span className="font-medium">未关闭交接 {handoffs.length} 条</span>
             <span className="text-muted-foreground"> · {handoffs[0].summary}</span>
           </span>
           <span className="text-muted-foreground shrink-0">去看看</span>
@@ -483,8 +505,8 @@ function Onboarding({ status, onAdd }: { status: Status; onAdd: () => void }) {
   return (
     <Panel className="p-4">
       <div className="mb-3 flex items-baseline justify-between gap-2">
-        <h2 className="font-medium">开始使用</h2>
-        <span className="text-xs text-muted-foreground">还剩 {left} 步</span>
+        <h2 className="text-title font-semibold">开始使用</h2>
+        <span className="text-meta text-muted-foreground">还剩 {left} 步</span>
       </div>
       <ol className="grid gap-1">
         {steps.map((s, i) => (

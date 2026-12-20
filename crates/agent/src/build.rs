@@ -418,7 +418,10 @@ fn build_docker_spec(
     } else {
       p.to_string()
     };
-    let direct = no_proxy(job);
+    let direct = no_proxy(
+      &job.pull,
+      job.build_env.values().chain(job.build_args.values()),
+    );
     for (k, v) in [
       ("HTTP_PROXY", &p),
       ("HTTPS_PROXY", &p),
@@ -635,7 +638,10 @@ pub(crate) async fn usable_proxy(
 }
 
 /// 构建时不走代理的地址：内网、镜像源、构建参数里写的镜像站。
-fn no_proxy(job: &BuildJob) -> String {
+pub(crate) fn no_proxy<'a>(
+  pull: &'a PullPolicy,
+  env: impl Iterator<Item = &'a String>,
+) -> String {
   let mut hosts: Vec<String> = [
     "localhost",
     "127.0.0.1",
@@ -648,13 +654,7 @@ fn no_proxy(job: &BuildJob) -> String {
   ]
   .map(String::from)
   .to_vec();
-  let urls = job
-    .pull
-    .mirrors
-    .values()
-    .flatten()
-    .chain(job.build_env.values())
-    .chain(job.build_args.values());
+  let urls = pull.mirrors.values().flatten().chain(env);
   for u in urls {
     if let Some(host) = extract_no_proxy_host(u)
       && !hosts.contains(&host)

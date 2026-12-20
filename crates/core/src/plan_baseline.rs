@@ -81,6 +81,7 @@ fn resource_kind(kind: &str) -> bool {
       | "edge"
       | "bookmark"
       | "var"
+      | "egress_proxy"
       | "dns"
   )
 }
@@ -468,6 +469,7 @@ impl BaselineScope {
           self.domain(host);
         }
       }
+      "egress_proxy" => self.all_servers = true,
       "server" | "bookmark" | "var" => {}
       _ => return None,
     }
@@ -647,7 +649,11 @@ impl BaselineScope {
         if let Some(row) = world.servers.get(name) {
           // 服务拉取镜像和构建也会经过这些出口。
           for exit in crate::egress::via_candidates(&row.settings) {
-            if wharf_api_types::egress::upstream_url(exit).is_none() {
+            if let Some(proxy) = exit.strip_prefix("proxy:") {
+              self.add("egress_proxy", proxy);
+            } else if wharf_api_types::egress::upstream_url(exit)
+              .is_none()
+            {
               self.add("server", exit);
             }
           }
@@ -687,6 +693,15 @@ impl BaselineScope {
               .chain(crate::secret_policy::edge_git_token(&row.spec))
               .map(str::to_owned),
           );
+        }
+      }
+      "egress_proxy" => {
+        if let Some(secret) = world
+          .egress_proxies
+          .get(name)
+          .and_then(|r| r.spec.auth_secret.as_ref())
+        {
+          self.inputs.secrets.insert(secret.clone());
         }
       }
       "var" | "bookmark" => {}

@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { useStatus } from "@/status";
 
 /** 加域名。给了 service 就固定给它加；不给时先选服务（域名页用）。 */
-export function AddRoute({ service: fixed, open, onClose }: { service?: string; open: boolean; onClose: () => void }) {
+export function AddRoute({ service: fixed, open, onClose, onRedirect }: { service?: string; open: boolean; onClose: () => void; onRedirect?: () => void }) {
   const { status } = useStatus();
   const actions = useActions();
   const [hostname, setHostname] = useState("");
@@ -88,13 +88,29 @@ export function AddRoute({ service: fixed, open, onClose }: { service?: string; 
 
           </details>
         </div>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            取消
-          </Button>
-          <Button disabled={!!targetError(current, services) || !hostname.trim() || !entry.ready || (auth && !authReady(user, password))} onClick={submit}>
-            预览改动
-          </Button>
+        <DialogFooter className={onRedirect ? "sm:justify-between" : undefined}>
+          {onRedirect && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground mr-auto"
+              onClick={() => {
+                onClose();
+                onRedirect();
+              }}
+            >
+              改为加跳转…
+            </Button>
+          )}
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={onClose}>
+              取消
+            </Button>
+            <Button disabled={!!targetError(current, services) || !hostname.trim() || !entry.ready || (auth && !authReady(user, password))} onClick={submit}>
+              预览改动
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

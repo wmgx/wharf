@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
+import { DownloadIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { usePoll } from "@/api";
+import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
@@ -11,7 +12,9 @@ import { StatusBadge, StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
+import { ExternalServices } from "@/pages/settings/external-status";
 import type {
   CertBoardItem,
   CertBoardView,
@@ -20,10 +23,11 @@ import type {
   DoctorReport,
   ImagesView,
   ReportView,
+  UptimeView,
   UsageRow,
 } from "@/types";
 
-export type HealthSub = "health" | "resources" | "certificates" | "report";
+export type HealthSub = "health" | "resources" | "certificates" | "uptime" | "report";
 
 function dotTone(status: CheckStatus): "ok" | "warn" | "error" | "idle" {
   if (status === "ok") return "ok";
@@ -134,11 +138,23 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
   } = usePoll<CertBoardView>(certsPath, 60000);
 
   // 4. 运维报告
-  const [reportDays, setReportDays] = useState<"7" | "30">("7");
-  const { data: report, error: reportError } = usePoll<ReportView>(
-    tab === "report" ? `/api/report?days=${reportDays}` : null,
+  const { status } = useStatus();
+  const [uptimeRange, setUptimeRange] = useState<"7d" | "30d" | "90d">("30d");
+  const { data: uptime, error: uptimeError } = usePoll<UptimeView>(
+    tab === "uptime" ? `/api/uptime?range=${uptimeRange}` : null,
     60000,
   );
+  const [reportDays, setReportDays] = useState<"1" | "7" | "14">("7");
+  const [reportServer, setReportServer] = useState("");
+  const [reportService, setReportService] = useState("");
+  const reportUrl = useMemo(() => {
+    if (tab !== "report") return null;
+    const p = new URLSearchParams({ days: reportDays });
+    if (reportServer) p.set("server", reportServer);
+    if (reportService) p.set("service", reportService);
+    return `/api/report?${p.toString()}`;
+  }, [tab, reportDays, reportServer, reportService]);
+  const { data: report, error: reportError } = usePoll<ReportView>(reportUrl, 60000);
 
   const sortedUsage = useMemo(() => {
     const list = [...(usage ?? [])];
@@ -159,6 +175,7 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
           ["health", "健康体检"],
           ["resources", "资源排行"],
           ["certificates", "证书"],
+          ["uptime", "可用率"],
           ["report", "运维报告"],
         ]}
       />
@@ -246,6 +263,10 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
               </Card>
             </>
           )}
+
+          <div className="space-y-2 pt-2">
+            <ExternalServices />
+          </div>
         </div>
       )}
 
@@ -483,18 +504,134 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
         </div>
       )}
 
-      {tab === "report" && (
+      {tab === "uptime" && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-medium">统计周期</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <Segmented
-              value={reportDays}
-              onChange={setReportDays}
+              value={uptimeRange}
+              onChange={setUptimeRange}
               options={[
-                ["7", "近 7 天"],
-                ["30", "近 30 天"],
+                ["7d", "近 7 天"],
+                ["30d", "近 30 天"],
+                ["90d", "近 90 天"],
               ]}
             />
+            {uptime?.tracking_since != null && (
+              <span className="text-meta text-muted-foreground">
+                账本起点 {new Date(uptime.tracking_since).toLocaleDateString("zh-CN")}
+              </span>
+            )}
+          </div>
+          <ErrorNote error={uptimeError} />
+          <DataTable
+            fill
+            rows={uptime?.rows ?? []}
+            rowKey={(r) => `${r.kind}:${r.target}`}
+            empty="暂无可用率记录"
+            cols={[
+              {
+                key: "target",
+                header: "对象",
+                cell: (r) => (
+                  <span className="font-mono font-medium">
+                    {r.target}{" "}
+                    <span className="text-meta text-muted-foreground">({r.kind})</span>
+                  </span>
+                ),
+              },
+              {
+                key: "pct",
+                header: "可用率",
+                right: true,
+                cell: (r) => (
+                  <span className="font-mono tabular-nums font-medium">
+                    {r.uptime_pct.toFixed(2)}%
+                  </span>
+                ),
+              },
+              {
+                key: "incidents",
+                header: "故障次数",
+                right: true,
+                cell: (r) => <span className="font-mono tabular-nums">{r.incidents}</span>,
+              },
+              {
+                key: "down",
+                header: "累计中断",
+                right: true,
+                cell: (r) => (
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {r.downtime_secs < 60 ? `${r.downtime_secs} 秒` : `${Math.round(r.downtime_secs / 60)} 分`}
+                  </span>
+                ),
+              },
+              {
+                key: "status",
+                header: "当前",
+                bare: true,
+                cell: (r) => (
+                  <StatusBadge
+                    tone={r.ongoing ? "error" : "ok"}
+                    text={r.ongoing ? "故障中" : "正常"}
+                  />
+                ),
+              },
+            ]}
+          />
+        </div>
+      )}
+
+      {tab === "report" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Segmented
+                value={reportDays}
+                onChange={setReportDays}
+                options={[
+                  ["1", "近 1 天"],
+                  ["7", "近 7 天"],
+                  ["14", "近 14 天"],
+                ]}
+              />
+              <AppSelect
+                value={reportServer || "__all__"}
+                onValueChange={(v) => setReportServer(v === "__all__" ? "" : v)}
+                className="w-36"
+                options={[
+                  { value: "__all__", label: "全部服务器" },
+                  ...(status?.servers ?? []).map((s) => ({ value: s.name, label: s.name })),
+                ]}
+              />
+              <AppSelect
+                value={reportService || "__all__"}
+                onValueChange={(v) => setReportService(v === "__all__" ? "" : v)}
+                className="w-40"
+                options={[
+                  { value: "__all__", label: "全部服务" },
+                  ...(status?.services ?? []).map((s) => ({ value: s.name, label: s.name })),
+                ]}
+              />
+            </div>
+            {report && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `wharf-report-${reportDays}d.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <DownloadIcon className="size-3.5" />
+                导出 JSON
+              </Button>
+            )}
           </div>
 
           <ErrorNote error={reportError} />

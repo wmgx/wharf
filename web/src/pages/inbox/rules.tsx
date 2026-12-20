@@ -84,7 +84,6 @@ export function Rules() {
   const levelText = (level: AlertLevel) => LEVELS.find(([val]) => val === level)?.[1] ?? "立即";
   return (
     <>
-      <SectionTitle>告警规则</SectionTitle>
       <Panel>
         <Table>
           <TableHeader>

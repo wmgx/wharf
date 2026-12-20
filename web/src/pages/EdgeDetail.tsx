@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import {
+  CheckIcon,
   ExternalLinkIcon,
   MoreHorizontalIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -219,11 +221,12 @@ function EdgeDetailBody({
       className="gap-4"
     >
       <StickyHead>
-        <div className="space-y-3">
-          <BackLink
-            label="服务"
-            onClick={() => guardedNavigate("/services")}
-          />
+          <div className="sm:hidden">
+            <BackLink
+              label="服务"
+              onClick={() => guardedNavigate("/services")}
+            />
+          </div>
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -248,9 +251,16 @@ function EdgeDetailBody({
                   }
                 />
               </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 text-meta text-muted-foreground font-mono">
-                <span>账号 {app.spec.account}</span>
-                {live?.deployed_at && <span>最近发布 {ago(live.deployed_at)}</span>}
+              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
+                <span>
+                  账号 <span className="font-mono text-meta">{app.spec.account}</span>
+                </span>
+                {live?.deployed_at && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span>最近发布 {ago(live.deployed_at)}</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -267,11 +277,12 @@ function EdgeDetailBody({
               {openUrl && (
                 <Button
                   type="button"
+                  variant="outline"
                   size="sm"
                   onClick={() => openExternal(openUrl)}
                 >
                   <ExternalLinkIcon className="size-3.5" />
-                  打开访问
+                  打开
                 </Button>
               )}
               <DropdownMenu modal={false}>
@@ -290,6 +301,7 @@ function EdgeDetailBody({
                     disabled={!app.spec.source || busy}
                     onSelect={() => void redeploy()}
                   >
+                    <RefreshCwIcon className="size-3.5 mr-1.5" />
                     重新部署
                   </DropdownMenuItem>
                   {app.spec.kind === "worker" && (
@@ -306,6 +318,7 @@ function EdgeDetailBody({
                         setSplitOpen(true);
                       }}
                     >
+                      <SlidersHorizontalIcon className="size-3.5 mr-1.5" />
                       灰度流量分配
                     </DropdownMenuItem>
                   )}
@@ -313,6 +326,7 @@ function EdgeDetailBody({
                     disabled={!app.drift || busy}
                     onSelect={() => void acceptRemote()}
                   >
+                    <CheckIcon className="size-3.5 mr-1.5" />
                     接受远端改动
                   </DropdownMenuItem>
                   <DropdownMenuItem
@@ -338,7 +352,6 @@ function EdgeDetailBody({
             <TabsTrigger value="config">域名与配置</TabsTrigger>
             <TabsTrigger value="logs">实时日志</TabsTrigger>
           </TabsList>
-        </div>
       </StickyHead>
 
       <TabsContent value="overview" className="space-y-4">

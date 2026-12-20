@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, ArrowUpCircle, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
@@ -9,6 +9,7 @@ import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useListState } from "@/lib/listState";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
@@ -203,7 +204,7 @@ export function InboxPage() {
             ["error", "紧急"],
             ["warn", "提醒"],
             ["update", "可更新"],
-            ["acked", "已确认"],
+            ["acked", "已确认已知"],
           ] as const
         ).map(([k, lbl]) => (
           <button
@@ -229,11 +230,12 @@ export function InboxPage() {
             <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
             检查更新
           </Button>
-          {updates.length > 0 && (
+          {filter === "update" && updates.length > 0 && (
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className="gap-1.5"
               onClick={() =>
                 actions.plan({
                   title: `更新 ${updates.length} 个服务`,
@@ -241,13 +243,14 @@ export function InboxPage() {
                 })
               }
             >
-              预览更新 {updates.length} 个服务
+              <ArrowUpCircle className="size-3.5" />
+              批量更新 ({updates.length})
             </Button>
           )}
           {filter !== "acked" && ackableVisible.length > 0 && (
             <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={() => setAckTargets(ackableVisible)}>
               <CheckCheck className="size-3.5" />
-              确认 {ackableVisible.length} 条告警
+              全部标为已知
             </Button>
           )}
         </div>
@@ -262,41 +265,38 @@ export function InboxPage() {
       />
 
       {filtered.length === 0 ? (
-        <EmptyState title={filter === "acked" ? "暂无已确认记录" : "当前分类下没有待处理事项"} />
+        <div className="rounded-xl border bg-card py-6">
+          <EmptyState title={filter === "acked" ? "暂无已确认记录" : "当前分类下没有待处理事项"} />
+        </div>
       ) : (
-        <div className="rounded-xl border bg-card divide-y">
+        <div className="rounded-xl border bg-card divide-y overflow-hidden">
           {filtered.map((item) => (
-            <div key={item.id} className="flex flex-wrap items-center pr-3">
-              <button
-                type="button"
-                data-list-key={item.id}
-                onClick={() => setSelected(item.id)}
-                className={cn(
-                  "min-w-0 flex-1 text-left px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs transition-colors hover:bg-accent/30 cursor-pointer",
-                  item.acked && "opacity-65"
-                )}
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <StatusBadge
-                      tone={item.severity === "error" ? "bad" : item.severity === "warn" ? "warn" : "idle"}
-                      text={item.severity === "error" ? "紧急" : item.severity === "warn" ? "提醒" : "可更新"}
-                    />
-                    <span className="font-semibold text-sm text-foreground wrap-anywhere">{item.title}</span>
-                    {!item.title.includes(item.targetObj) && (
-                      <span className="font-mono text-[11px] wrap-anywhere px-1.5 py-0.5 rounded bg-secondary text-muted-foreground">{item.targetObj}</span>
-                    )}
-                  </div>
-                  <div className="text-muted-foreground truncate">
-                    {item.summary && `${item.summary} · `}{item.time}
-                  </div>
+            <button
+              key={item.id}
+              type="button"
+              data-list-key={item.id}
+              onClick={() => setSelected(item.id)}
+              className={cn(
+                "w-full text-left px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs transition-colors hover:bg-accent/40 cursor-pointer",
+                item.acked && "opacity-65"
+              )}
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    tone={item.severity === "error" ? "bad" : item.severity === "warn" ? "warn" : "idle"}
+                    text={item.severity === "error" ? "紧急" : item.severity === "warn" ? "提醒" : "可更新"}
+                  />
+                  <span className="font-semibold text-sm text-foreground wrap-anywhere">{item.title}</span>
+                  {!item.title.includes(item.targetObj) && (
+                    <span className="font-mono text-[11px] wrap-anywhere px-1.5 py-0.5 rounded bg-secondary text-muted-foreground">{item.targetObj}</span>
+                  )}
                 </div>
-              </button>
-              <Button type="button" variant="outline" size="sm" className="gap-1 shrink-0" onClick={() => item.targetPath === "/inbox" ? setSelected(item.id) : guardedNavigate(item.targetPath)}>
-                {item.targetPath === "/inbox" ? "详情" : "处理"}
-                <ArrowRight className="size-3.5" />
-              </Button>
-            </div>
+                <div className="text-muted-foreground truncate">
+                  {item.summary && `${item.summary} · `}{item.time}
+                </div>
+              </div>
+            </button>
           ))}
         </div>
       )}
@@ -322,48 +322,54 @@ export function InboxPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(selectedItem)} onOpenChange={(o) => !o && setSelected(undefined)}>
-        <DialogContent className="sm:max-w-md">
+      <Sheet open={Boolean(selectedItem)} onOpenChange={(o) => !o && setSelected(undefined)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
           {selectedItem && (
             <>
-              <DialogHeader>
-                <DialogTitle>{selectedItem.title}</DialogTitle>
-                <DialogDescription>
+              <SheetHeader className="border-b px-5 py-4">
+                <SheetTitle className="pr-6 wrap-anywhere">{selectedItem.title}</SheetTitle>
+                <SheetDescription>
                   {selectedItem.targetObj} · {selectedItem.time}
-                </DialogDescription>
-              </DialogHeader>
-              {selectedItem.summary && <p className="text-body wrap-anywhere">{selectedItem.summary}</p>}
-              {selectedItem.issue && (
-                <details className="text-meta text-muted-foreground">
-                  <summary className="cursor-pointer">技术详情</summary>
-                  <code className="block pt-2 wrap-anywhere">{selectedItem.issue.code}</code>
-                </details>
-              )}
-              <DialogFooter className="gap-2">
+                </SheetDescription>
+              </SheetHeader>
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+                {selectedItem.summary && <p className="text-body wrap-anywhere">{selectedItem.summary}</p>}
+                {selectedItem.issue && (
+                  <details className="text-meta text-muted-foreground">
+                    <summary className="cursor-pointer">技术详情</summary>
+                    <code className="block pt-2 wrap-anywhere">{selectedItem.issue.code}</code>
+                  </details>
+                )}
+              </div>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-end gap-2">
                 {selectedItem.alert && (
-                  <Button type="button" variant="outline" disabled={busy} onClick={() => toggleAck(selectedItem)}>
+                  <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => toggleAck(selectedItem)}>
                     <Check className="size-3.5" />
                     {selectedItem.acked ? "取消确认" : "确认告警"}
                   </Button>
                 )}
                 {selectedItem.issue?.code === "pending_changes" ? (
-                  <Button onClick={() => {
+                  <Button size="sm" onClick={() => {
                     setSelected(undefined);
                     actions.plan({ title: "执行未完成的改动", changes: [] });
-                  }}>预览改动</Button>
+                  }}>
+                    预览改动
+                    <ArrowRight className="size-3.5" />
+                  </Button>
                 ) : selectedItem.targetPath !== "/inbox" && (
-                  <Button onClick={() => {
+                  <Button size="sm" onClick={() => {
                     setSelected(undefined);
                     guardedNavigate(selectedItem.targetPath);
                   }}>
                     {selectedItem.issue ? issueDestination(selectedItem.issue).label : "前往处理"}
+                    <ArrowRight className="size-3.5" />
                   </Button>
                 )}
-              </DialogFooter>
+              </SheetFooter>
             </>
           )}
-        </DialogContent>
-      </Dialog>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

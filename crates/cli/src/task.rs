@@ -20,10 +20,15 @@ use crate::{
 
 #[path = "task_set.rs"]
 mod edit;
+#[path = "task_runtime.rs"]
+mod runtime;
 
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum TaskCmd {
+  /// 管理可复用的脚本运行环境。
+  #[command(subcommand)]
+  Runtime(runtime::RuntimeCmd),
   /// 新建或修改（同名再执行一次就是整体替换）。命令写在 `--` 后面。
   ///
   /// 例：`wharf task add dump --exec blog --container db --schedule "0 4 * * *" -- mysqldump ...`
@@ -95,6 +100,9 @@ pub struct AddArgs {
   /// python、node 或 shell；默认按脚本扩展名判断。
   #[arg(long, requires = "script", value_parser = ["python", "node", "shell"])]
   runtime: Option<String>,
+  /// 引用自定义运行环境，语言和依赖由它决定。
+  #[arg(long, requires = "script", conflicts_with_all = ["runtime", "script_image", "deps"])]
+  runtime_env: Option<String>,
   /// 脚本使用的镜像。
   #[arg(long, requires = "script")]
   script_image: Option<String>,
@@ -186,6 +194,7 @@ pub async fn task(
   j: bool,
 ) -> CliResult<()> {
   match cmd {
+    TaskCmd::Runtime(cmd) => runtime::run(c, cmd, j).await,
     TaskCmd::Add(a) => add(c, a, j).await,
     TaskCmd::Ls => {
       let v: Vec<TaskView> = c.get("/api/tasks").await?;
@@ -316,8 +325,19 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
     } else if t.migrating {
       println!("迁移中");
     }
-    if let TaskKind::Script { runtime, code, .. } = &t.spec.how {
-      println!("运行环境：{}", runtime_name(*runtime));
+    if let TaskKind::Script {
+      runtime,
+      runtime_env,
+      code,
+      ..
+    } = &t.spec.how
+    {
+      println!(
+        "运行环境：{}",
+        runtime_env
+          .as_deref()
+          .unwrap_or_else(|| runtime_name(*runtime))
+      );
       if let Some(url) = &t.hook_url {
         println!("触发地址：{url}");
       }
@@ -370,23 +390,27 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
     })
   };
   let (how, server) = if let Some(file) = &a.script {
-    let runtime = match a.runtime.as_deref().or_else(|| {
-      match Path::new(file).extension().and_then(|s| s.to_str()) {
-        Some("py") => Some("python"),
-        Some("js" | "mjs") => Some("node"),
-        Some("sh") => Some("shell"),
-        _ => None,
-      }
-    }) {
-      Some("python") => ScriptRuntime::Python,
-      Some("node") => ScriptRuntime::Node,
-      Some("shell") => ScriptRuntime::Shell,
-      _ => {
-        return Err(
-          ApiError::invalid("无法判断运行环境")
-            .with_hint("加 --runtime python、node 或 shell")
-            .into(),
-        );
+    let runtime = if let Some(name) = &a.runtime_env {
+      runtime::language(c, name).await?
+    } else {
+      match a.runtime.as_deref().or_else(|| {
+        match Path::new(file).extension().and_then(|s| s.to_str()) {
+          Some("py") => Some("python"),
+          Some("js" | "mjs") => Some("node"),
+          Some("sh") => Some("shell"),
+          _ => None,
+        }
+      }) {
+        Some("python") => ScriptRuntime::Python,
+        Some("node") => ScriptRuntime::Node,
+        Some("shell") => ScriptRuntime::Shell,
+        _ => {
+          return Err(
+            ApiError::invalid("无法判断运行环境")
+              .with_hint("加 --runtime python、node 或 shell")
+              .into(),
+          );
+        }
       }
     };
     let code = if file == "-" {
@@ -434,6 +458,7 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
     (
       TaskKind::Script {
         runtime,
+        runtime_env: a.runtime_env,
         code,
         deps: a
           .deps

@@ -375,6 +375,23 @@ pub fn require_plan_request(
   if req.changes.iter().any(|change| {
     matches!(
       change,
+      Change::UpsertEgressProxy { .. }
+        | Change::RemoveEgressProxy { .. }
+    )
+  }) || req
+    .fleet
+    .iter()
+    .chain(req.partial.iter())
+    .any(|fleet| !fleet.egress_proxies.is_empty())
+  {
+    crate::auth::require_perm(
+      &auth.perms,
+      wharf_api_types::view::Perm::Admin,
+    )?;
+  }
+  if req.changes.iter().any(|change| {
+    matches!(
+      change,
       Change::UpsertVar { .. } | Change::RemoveVar { .. }
     )
   }) || req
@@ -516,6 +533,12 @@ pub fn require_plan_request(
       .map(|owner| format!("service/{owner}")),
   );
   if let Some(partial) = &req.partial {
+    blocked.extend(
+      partial
+        .egress_proxies
+        .keys()
+        .map(|n| format!("egress_proxy/{n}")),
+    );
     blocked
       .extend(partial.servers.keys().map(|n| format!("server/{n}")));
     blocked.extend(
@@ -584,6 +607,10 @@ pub fn require_plan_request(
         Some(format!("bookmark/{}", id.as_deref().unwrap_or("new")))
       }
       Change::RemoveBookmark { id } => Some(format!("bookmark/{id}")),
+      Change::UpsertEgressProxy { name, .. }
+      | Change::RemoveEgressProxy { name } => {
+        Some(format!("egress_proxy/{name}"))
+      }
       Change::UpsertVar { name, .. } | Change::RemoveVar { name } => {
         Some(format!("var/{name}"))
       }

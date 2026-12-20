@@ -12,7 +12,7 @@ use wharf_api_types::{
     AgentOp, EgressConfig, EgressLogResult, EgressRoute,
     EgressRuntimeState, EgressServe,
   },
-  egress::{EgressSpec, LOCAL_PORT, SERVE_PORT},
+  egress::{EgressProxy, EgressSpec, LOCAL_PORT, SERVE_PORT},
   spec::ServerSettings,
 };
 
@@ -44,11 +44,67 @@ pub(crate) fn via_candidates(
     .filter(|v| !v.is_empty())
 }
 
+pub(crate) fn proxy_credentials<'a>(
+  spec: &EgressProxy,
+  snap: &'a Snapshot,
+) -> Result<&'a str, ApiError> {
+  let Some(name) = &spec.auth_secret else {
+    return Ok("");
+  };
+  crate::api::check_secret_name(name)
+    .map_err(|_| ApiError::invalid("外部出口认证密钥名不合法"))?;
+  crate::secret_policy::reject_system_secret(name, "外部出口")?;
+  if snap.secret_restrictions.contains_key(name) {
+    return Err(ApiError::invalid("外部出口不能引用限定服务的密钥"));
+  }
+  let raw = snap
+    .secrets
+    .get(name)
+    .ok_or_else(|| ApiError::not_found("外部出口认证密钥不存在"))?;
+  validate_proxy_credentials(raw)?;
+  Ok(raw)
+}
+
+pub(crate) fn validate_proxy_credentials(
+  raw: &str,
+) -> Result<(), ApiError> {
+  if !raw.split_once(':').is_some_and(|(user, password)| {
+    (1..=255).contains(&user.len())
+      && (1..=255).contains(&password.len())
+      && !raw.chars().any(char::is_control)
+  }) {
+    return Err(ApiError::invalid(
+      "外部出口认证密钥格式应为 用户名:密码",
+    ));
+  }
+  Ok(())
+}
+
+fn proxy<'a>(
+  exit: &str,
+  world: &'a crate::world::World,
+) -> Option<&'a EgressProxy> {
+  world
+    .egress_proxies
+    .get(exit.strip_prefix("proxy:")?)
+    .map(|r| &r.spec)
+}
+
 /// 经 `exit` 出去要用的东西：出口的 `内网地址:端口`、口令、规则。
 pub fn route(
   exit: &str,
   snap: &Snapshot,
 ) -> Result<EgressRoute, ApiError> {
+  if let Some(p) = proxy(exit, &snap.world) {
+    return Ok(EgressRoute {
+      exit: p.address.clone(),
+      token: proxy_credentials(p, snap)?.into(),
+      all: p.rules.all,
+      domains: p.rules.domains(),
+      alternates: vec![],
+      strict: false,
+    });
+  }
   let row = snap
     .world
     .servers
@@ -132,6 +188,10 @@ pub fn validate(
         "出口列表最多允许 8 个不同的地址",
       ));
     }
+    if v.starts_with("proxy:") {
+      // 允许一次计划同时登记和引用出口，最终引用在 World 中校验。
+      continue;
+    }
     if v.contains("://") {
       if wharf_api_types::egress::upstream_url(v).is_none() {
         return Err(ApiError::invalid(
@@ -169,6 +229,13 @@ pub fn validate_api_via(
   else {
     return Ok(());
   };
+  if let Some(name) = exit.strip_prefix("proxy:")
+    && !desired.egress_proxies.contains_key(name)
+  {
+    return Err(ApiError::invalid(format!(
+      "控制面仍在使用外部出口 {name}"
+    )));
+  }
   if current
     .servers
     .get(exit)
@@ -238,6 +305,7 @@ pub(crate) struct Effective {
   pub via: Vec<String>,
   pub via_exits: Vec<String>,
   pub via_rules: Vec<Option<EgressSpec>>,
+  pub via_auth_secrets: Vec<Option<String>>,
   pub strict: bool,
 }
 
@@ -259,7 +327,10 @@ pub(crate) fn effective(
   let via_exits = via
     .iter()
     .map(|exit| {
-      if wharf_api_types::egress::upstream_url(exit).is_some() {
+      if let Some(p) = proxy(exit, world) {
+        p.address.clone()
+      } else if wharf_api_types::egress::upstream_url(exit).is_some()
+      {
         exit.clone()
       } else {
         net
@@ -270,9 +341,18 @@ pub(crate) fn effective(
       }
     })
     .collect();
+  let via_auth_secrets = via
+    .iter()
+    .map(|exit| {
+      proxy(exit, world).and_then(|p| p.auth_secret.clone())
+    })
+    .collect();
   let via_rules = via
     .iter()
     .map(|exit| {
+      if let Some(p) = proxy(exit, world) {
+        return Some(p.rules.clone());
+      }
       world
         .servers
         .get(exit)
@@ -285,6 +365,7 @@ pub(crate) fn effective(
     via,
     via_exits,
     via_rules,
+    via_auth_secrets,
     strict: settings.egress_strict,
   })
 }
@@ -312,7 +393,7 @@ pub(crate) fn runtime_matches(
       (
         rules.is_none_or(|r| r.all),
         rules.map_or_else(Vec::new, EgressSpec::domains),
-        false,
+        eff.strict,
       )
     } else {
       let rules = eff.via_rules.first().and_then(Option::as_ref);
@@ -347,14 +428,36 @@ async fn ensure_token(
     .await
 }
 
+pub(crate) fn proxy_endpoint(
+  route: &EgressRoute,
+) -> wharf_providers::http::ProxyEndpoint {
+  if wharf_api_types::egress::upstream_url(&route.exit).is_some() {
+    wharf_providers::http::ProxyEndpoint {
+      url: route.exit.clone(),
+      basic_auth: route.token.split_once(':').map(
+        |(user, password)| (user.to_string(), password.to_string()),
+      ),
+    }
+  } else {
+    wharf_providers::http::ProxyEndpoint {
+      url: format!("http://{}", route.exit),
+      basic_auth: Some(("wharf".into(), route.token.clone())),
+    }
+  }
+}
+
 pub(crate) fn api_route(
   snap: &Snapshot,
 ) -> Option<(&str, wharf_providers::http::Route)> {
   let exit = snap.api_via.as_deref()?.trim();
   let route = route(exit, snap).ok()?;
+  let endpoint = proxy_endpoint(&route);
   let route = wharf_providers::http::Route::with_proxy_url(
-    &format!("http://{}", route.exit),
-    Some(("wharf", &route.token)),
+    &endpoint.url,
+    endpoint
+      .basic_auth
+      .as_ref()
+      .map(|(user, password)| (user.as_str(), password.as_str())),
     route.all,
     route.domains,
   )
@@ -377,12 +480,31 @@ pub fn apply_api_route(snap: &Snapshot) {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ApiVia {
-  /// 提供出口的服务器名；空表示直连。
+  /// 托管服务器名或 proxy:名称，空表示直连。
   #[serde(default)]
   pub via: Option<String>,
   /// 预置分组（只读，给页面用）。
   #[serde(default, skip_deserializing)]
   pub presets: Vec<serde_json::Value>,
+  #[serde(default, skip_deserializing)]
+  pub proxies: std::collections::BTreeMap<String, EgressProxy>,
+  #[serde(default, skip_deserializing)]
+  pub serve_port: u16,
+}
+
+impl ApiVia {
+  fn view(via: Option<String>, world: crate::world::World) -> Self {
+    Self {
+      via,
+      presets: presets(),
+      proxies: world
+        .egress_proxies
+        .into_iter()
+        .map(|(name, row)| (name, row.spec))
+        .collect(),
+      serve_port: SERVE_PORT,
+    }
+  }
 }
 
 fn presets() -> Vec<serde_json::Value> {
@@ -400,11 +522,15 @@ pub async fn get(
   auth: crate::auth::Auth,
 ) -> crate::api::ApiResult<ApiVia> {
   auth.require(wharf_api_types::view::Perm::Read)?;
-  let via = s.db.call(|c| crate::db::setting(c, API_VIA)).await?;
-  Ok(axum::Json(ApiVia {
-    via,
-    presets: presets(),
-  }))
+  let view = s
+    .db
+    .call(|c| {
+      let world =
+        crate::world::World::from_rows(crate::db::all_resources(c)?)?;
+      Ok(ApiVia::view(crate::db::setting(c, API_VIA)?, world))
+    })
+    .await?;
+  Ok(axum::Json(view))
 }
 
 /// `PUT /api/egress`：设置控制面调厂商 API 经哪台出口，马上生效。
@@ -424,18 +550,28 @@ pub async fn put(
     let snap = crate::snapshot::load(&s.db).await?;
     route(v, &snap)?;
   }
-  let saved = via.clone();
+  let saved = via;
   s.db
     .call(move |c| {
+      if let Some(exit) = &saved {
+        let world = crate::world::World::from_rows(
+          crate::db::all_resources(c)?,
+        )?;
+        if proxy(exit, &world).is_none()
+          && world
+            .servers
+            .get(exit)
+            .is_none_or(|row| row.settings.egress.is_none())
+        {
+          return Err(ApiError::invalid("出口已关闭或删除"));
+        }
+      }
       crate::db::set_setting(c, API_VIA, saved.as_deref())
     })
     .await?;
   // 重新加载一次，让新设置马上生效。
-  crate::snapshot::sync_runtime(&s.db).await?;
-  Ok(axum::Json(ApiVia {
-    via,
-    presets: presets(),
-  }))
+  let snap = crate::snapshot::sync_runtime(&s.db).await?;
+  Ok(axum::Json(ApiVia::view(snap.api_via, snap.world)))
 }
 
 #[derive(serde::Deserialize)]
@@ -573,6 +709,39 @@ mod tests {
     assert!(err.hint.unwrap().contains("wharf egress --off"));
     validate_api_via(&current, &desired, None).unwrap();
     validate_api_via(&current, &current, Some("vultr")).unwrap();
+  }
+
+  #[tokio::test]
+  async fn external_egress_tracks_credential_rotation() {
+    use crate::db::{self, Write};
+    let s = crate::rules::tests::test_state();
+    s.db.call_credentials(|c, key| {
+      for (kind, name, spec) in [
+        ("server", "s1", json!({"via":"proxy:office", "egress_strict":true})),
+        ("egress_proxy", "office", json!({"address":"socks5://203.0.113.4:1080", "auth_secret":"EXIT", "rules":{"all":true}})),
+      ] {
+        db::apply_write(c, &Write::Upsert {kind:kind.into(), name:name.into(), spec, meta:json!({})})?;
+      }
+      let fresh = || format!("user:{}", crate::backup::random_hex());
+      key.put_secret(c, "EXIT", &fresh(), now_ms(), false)?;
+      assert!(key.rotate_secret(c, "EXIT", "", now_ms(), None, false).is_err());
+      key.rotate_secret(c, "EXIT", &fresh(), now_ms(), None, false)
+    }).await.unwrap();
+    let snap = crate::snapshot::load(&s.db).await.unwrap();
+    assert!(snap.pending.egresses.contains("s1"));
+    assert!(
+      crate::missing_refs::collect_plan_missing(&snap.world, &snap)
+        .is_empty()
+    );
+    let route = config_for("s1", &snap, "").unwrap().route.unwrap();
+    assert!(
+      route.all
+        && route.strict
+        && route.token == snap.secrets["EXIT"]
+    );
+    let mut next = snap.world.clone();
+    next.egress_proxies.clear();
+    assert!(next.validate_against(&snap.world).is_err());
   }
 
   #[test]

@@ -22,6 +22,7 @@ type ObsTab =
   | "health"
   | "resources"
   | "certificates"
+  | "uptime"
   | "report";
 
 const ALL_TABS: ObsTab[] = [
@@ -33,6 +34,7 @@ const ALL_TABS: ObsTab[] = [
   "health",
   "resources",
   "certificates",
+  "uptime",
   "report",
 ];
 
@@ -45,7 +47,7 @@ export function ObservePage() {
   const section: "runs" | "logs" | "alerts" | "health" =
     tab === "audit" || tab === "plans"
       ? "runs"
-      : tab === "resources" || tab === "certificates" || tab === "report"
+      : tab === "resources" || tab === "certificates" || tab === "uptime" || tab === "report"
         ? "health"
         : tab;
 
@@ -72,7 +74,7 @@ export function ObservePage() {
   );
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="观测与记录">
         <Tabs value={section} onValueChange={(v) => setSp({ tab: v })}>
           <TabsList>
@@ -84,15 +86,15 @@ export function ObservePage() {
         </Tabs>
       </PageHeader>
 
-      {section === "runs" && tab !== "runs" && recordsNav}
+      {section === "runs" && recordsNav}
 
-      {tab === "runs" && <ObserveRunsPanel navigation={recordsNav} />}
+      {tab === "runs" && <ObserveRunsPanel />}
       {tab === "audit" && <ObserveAuditPanel />}
       {tab === "plans" && <ObservePlansPanel />}
       {tab === "logs" && <ObserveLogsPanel />}
       {tab === "alerts" && <ObserveAlertsPanel />}
       {section === "health" && (
-        <ObserveHealthPanel tab={tab as "health" | "resources" | "certificates" | "report"} />
+        <ObserveHealthPanel tab={tab as "health" | "resources" | "certificates" | "uptime" | "report"} />
       )}
     </div>
   );

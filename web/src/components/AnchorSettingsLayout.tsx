@@ -1,20 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppSelect } from "@/components/AppSelect";
 import { cn } from "@/lib/utils";
 
 const SETTINGS_SCROLL =
-  "scroll-mt-[calc(var(--sticky-head-h,0px)+4rem)] md:scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
-export const SETTINGS_FRAME =
-  "mx-auto w-full max-w-[1220px] space-y-4 px-1 md:px-3 lg:px-5";
+  "scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
+export const SETTINGS_FRAME = "w-full space-y-4";
 export const SETTINGS_FILE_FRAME = cn(
   SETTINGS_FRAME,
   "settings-file-page flex min-h-40 flex-1 flex-col",
 );
-export const FORM_SECTION = cn(SETTINGS_SCROLL, "max-w-[680px]");
+export const FORM_SECTION = SETTINGS_SCROLL;
 export const SERVER_FORM_SECTION =
-  "max-w-[680px] scroll-mt-[calc(var(--sticky-head-h,0px)+1rem)]";
-export const WIDE_SECTION = cn(SETTINGS_SCROLL, "max-w-[980px]");
+  "scroll-mt-[calc(var(--sticky-head-h,0px)+4rem)]";
+export const WIDE_SECTION = SETTINGS_SCROLL;
 
 export interface AnchorSection {
   id: string;
@@ -25,16 +23,18 @@ export interface AnchorSection {
 interface AnchorSettingsLayoutProps {
   sections: AnchorSection[];
   initialActive?: string;
+  compact?: boolean;
   directorySide?: "left" | "right";
   mobileDirectoryTarget?: HTMLElement | null;
   action?: React.ReactNode;
   children: React.ReactNode;
 }
 
-/** 左侧粘性目录 + 移动端顶部下拉 + 真实 ScrollSpy 滚动同步高亮 */
+/** 左侧粘性目录 + 移动端顶部胶囊（compact 时始终顶部胶囊）+ 真实 ScrollSpy 滚动同步高亮 */
 export function AnchorSettingsLayout({
   sections,
   initialActive,
+  compact = false,
   directorySide = "left",
   mobileDirectoryTarget,
   action,
@@ -43,7 +43,6 @@ export function AnchorSettingsLayout({
   const [activeId, setActiveId] = useState("");
   const lockUntilRef = useRef(0);
   const barRef = useRef<HTMLDivElement>(null);
-  const mobileJump = useRef("");
   const right = directorySide === "right";
 
   useEffect(() => {
@@ -98,7 +97,8 @@ export function AnchorSettingsLayout({
           getComputedStyle(scroller).getPropertyValue("--sticky-head-h"),
         ) || 0;
       const barHeight = barRef.current?.offsetHeight || 0;
-      const triggerY = scrollerRect.top + headH + Math.max(40, barHeight + 24);
+      const triggerY =
+        scrollerRect.top + headH + Math.max(compact ? 96 : 40, barHeight + 24);
       let current = sections[0].id;
       for (const sec of sections) {
         const el = document.getElementById(sec.id);
@@ -114,16 +114,28 @@ export function AnchorSettingsLayout({
     computeActive();
     scroller.addEventListener("scroll", computeActive, { passive: true });
     window.addEventListener("resize", computeActive);
+    const ro = new ResizeObserver(computeActive);
+    ro.observe(scroller);
     return () => {
       scroller.removeEventListener("scroll", computeActive);
       window.removeEventListener("resize", computeActive);
+      ro.disconnect();
     };
-  }, [sections]);
+  }, [sections, compact]);
 
   const jumpTo = (id: string) => {
+    const scroller = document.getElementById("wharf-main-scroll");
+    const scrollable = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 32);
+    const el = document.getElementById(id);
+    if (!scrollable && el) {
+      el.classList.add("ring-2", "ring-primary/40", "rounded-xl", "transition-shadow");
+      window.setTimeout(() => {
+        el.classList.remove("ring-2", "ring-primary/40", "rounded-xl", "transition-shadow");
+      }, 900);
+      return;
+    }
     setActiveId(id);
     lockUntilRef.current = Date.now() + 450;
-    const el = document.getElementById(id);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
@@ -134,77 +146,84 @@ export function AnchorSettingsLayout({
       ref={barRef}
       data-anchor-bar="1"
       className={cn(
-        "flex items-center gap-2 pb-1 text-meta",
-        mobileDirectoryTarget
-          ? "justify-between"
-          : "md:hidden sticky top-[var(--sticky-head-h,0px)] z-10 -mx-1 bg-background/95 px-1 py-1.5 backdrop-blur-xs border-b",
+        compact ? "" : "md:hidden",
+        "sticky top-[var(--sticky-head-h,0px)] z-10 -mx-1 px-1 py-2 bg-background/95 backdrop-blur-sm flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b",
       )}
     >
-      <div className={cn("min-w-0", mobileDirectoryTarget ? "w-44" : "flex-1")}>
-        <AppSelect
-          ariaLabel="目录"
-          placeholder="目录"
-          value={mobileJump.current ? activeId : ""}
-          options={sections.map((sec) => ({
-            value: sec.id,
-            label: sec.label,
-            hint: sec.dirty ? "已修改" : undefined,
-          }))}
-          onValueChange={(value) => {
-            mobileJump.current = value;
-            jumpTo(value);
-          }}
-        />
-      </div>
-      {action}
+      {sections.map((s) => {
+        const on = activeId === s.id;
+        return (
+          <button
+            key={s.id}
+            type="button"
+            data-anchor-jump={s.id}
+            data-anchor-active={on ? "1" : "0"}
+            onClick={() => jumpTo(s.id)}
+            className={cn(
+              "px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer border transition-colors",
+              on
+                ? "bg-card text-foreground font-medium border-border shadow-xs"
+                : "bg-secondary text-muted-foreground border-transparent hover:text-foreground",
+            )}
+          >
+            <span>{s.label}</span>
+            {s.dirty && <span className="size-1.5 rounded-full bg-primary shrink-0" />}
+          </button>
+        );
+      })}
+      {action && <div className="ml-auto shrink-0 pl-2">{action}</div>}
     </div>
   );
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {mobileDirectoryTarget
         ? createPortal(mobileBar, mobileDirectoryTarget)
         : mobileBar}
 
-      <div className="flex flex-col md:flex-row gap-6 items-start">
+      <div className="flex items-start gap-6">
         <aside
           className={cn(
-            "hidden md:block shrink-0 w-44 sticky top-[calc(var(--sticky-head-h,0px)+1rem)]",
+            compact ? "hidden" : "hidden md:block",
+            "w-44 shrink-0 sticky top-[calc(var(--sticky-head-h,0px)+1rem)] space-y-1",
             right && "md:order-2",
           )}
         >
-          <div className="mb-1.5 flex items-center justify-between gap-2 px-2">
-            <div className="text-meta font-semibold uppercase tracking-wider text-muted-foreground">
-              目录
+          <div className="flex items-center justify-between gap-2 px-2.5 pb-1">
+            <div className="text-[11px] font-medium text-muted-foreground">
+              设置目录
             </div>
             {action}
           </div>
-          <nav className="space-y-0.5">
-            {sections.map((sec) => {
-              const active = activeId === sec.id;
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  onClick={() => jumpTo(sec.id)}
-                  className={cn(
-                    "w-full text-left px-2.5 py-1.5 rounded-md text-body flex items-center justify-between gap-2 transition-colors cursor-pointer",
-                    active
-                      ? "bg-primary/10 text-primary font-medium"
-                      : "text-muted-foreground hover:text-foreground hover:bg-muted/60",
-                  )}
-                >
-                  <span className="truncate">{sec.label}</span>
-                  {sec.dirty && (
-                    <span className="size-1.5 rounded-full bg-warning shrink-0" />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          {sections.map((sec) => {
+            const active = activeId === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                data-anchor-jump={sec.id}
+                data-anchor-active={active ? "1" : "0"}
+                onClick={() => jumpTo(sec.id)}
+                className={cn(
+                  "w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer",
+                  active
+                    ? "bg-accent text-foreground font-medium"
+                    : "text-muted-foreground hover:text-foreground hover:bg-accent/70",
+                )}
+              >
+                <span className="truncate">{sec.label}</span>
+                {sec.dirty && (
+                  <span
+                    className="size-1.5 rounded-full bg-primary shrink-0"
+                    title="本分组有未提交改动"
+                  />
+                )}
+              </button>
+            );
+          })}
         </aside>
 
-        <div className="flex-1 min-w-0 space-y-6 w-full">{children}</div>
+        <div className="flex-1 min-w-0 space-y-8 w-full">{children}</div>
       </div>
     </div>
   );

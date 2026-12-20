@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { PlusIcon, SearchIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -7,29 +7,18 @@ import { useActions } from "@/components/actions";
 import { CopyButton, ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
-import { Field } from "@/components/fields";
+import { Field, Segmented } from "@/components/fields";
 import { ConfirmDialog } from "@/components/kit";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Accounts } from "@/pages/settings/accounts";
-import { ExternalServices } from "@/pages/settings/external-status";
 import { Secrets } from "@/pages/settings/secrets";
-import { ShareDomains } from "@/pages/settings/share-domains";
 import { Tokens } from "@/pages/settings/tokens";
-import type { VarView } from "@/types";
-
-type SecTab = "secrets" | "vars" | "tokens" | "external-creds" | "registries";
-const TABS: SecTab[] = ["secrets", "vars", "tokens", "external-creds", "registries"];
+import type { SecretView, VarView } from "@/types";
 
 interface RegistryCredRow {
   host: string;
@@ -40,9 +29,16 @@ interface RegistryCredRow {
   updated_at: string;
 }
 
-function VarsPanel() {
+function VarsPanel({
+  poll,
+  toolbarPrefix,
+}: {
+  poll?: { data: VarView[] | null; error: unknown; refresh: () => void };
+  toolbarPrefix?: React.ReactNode;
+} = {}) {
   const actions = useActions();
-  const { data, error, refresh } = usePoll<VarView[]>("/api/vars", 30000);
+  const own = usePoll<VarView[]>(poll ? null : "/api/vars", 30000);
+  const { data, error, refresh } = poll ?? own;
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<{ name: string; value: string; fresh: boolean } | null>(
     null,
@@ -78,7 +74,8 @@ function VarsPanel() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {toolbarPrefix}
         <div className="relative w-full sm:w-64">
           <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
           <Input
@@ -91,6 +88,7 @@ function VarsPanel() {
         <Button
           type="button"
           size="sm"
+          className="ml-auto"
           onClick={() => setEditing({ name: "", value: "", fresh: true })}
         >
           <PlusIcon className="size-3.5" />
@@ -104,57 +102,30 @@ function VarsPanel() {
         fill
         rows={filtered}
         rowKey={(v) => v.name}
-        empty={<EmptyState title="暂无公开变量" description="服务配置可通过 {{变量名}} 引用明文变量" />}
+        onRowClick={(v) => setEditing({ name: v.name, value: v.value, fresh: false })}
+        empty={<EmptyState title="暂无公开变量" />}
         cols={[
           { key: "name", header: "变量名", cell: (v) => <span className="font-mono font-medium">{v.name}</span> },
           {
             key: "value",
             header: "值",
             cell: (v) => (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                 <code className="max-w-md truncate text-xs">{v.value}</code>
                 <CopyButton text={v.value} />
-              </div>
-            ),
-          },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (v) => (
-              <div className="inline-flex gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`编辑 ${v.name}`}
-                  onClick={() => setEditing({ name: v.name, value: v.value, fresh: false })}
-                >
-                  <PencilIcon className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除 ${v.name}`}
-                  onClick={() => remove(v.name)}
-                >
-                  <Trash2Icon className="size-3.5 text-muted-foreground" />
-                </Button>
               </div>
             ),
           },
         ]}
       />
 
-      <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{editing?.fresh ? "添加公开变量" : `编辑变量 ${editing?.name}`}</DialogTitle>
-          </DialogHeader>
+      <Sheet open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          <SheetHeader className="border-b px-5 py-4">
+            <SheetTitle className="pr-6">{editing?.fresh ? "添加公开变量" : editing?.name}</SheetTitle>
+          </SheetHeader>
           {editing && (
-            <div className="space-y-3 text-sm">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 text-sm">
               <Field label="变量名（大写字母/数字/下划线）" htmlFor="var-name">
                 <Input
                   id="var-name"
@@ -174,21 +145,39 @@ function VarsPanel() {
               </Field>
             </div>
           )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button type="button" onClick={save}>
-              预览改动
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+            <div>
+              {editing && !editing.fresh && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const n = editing.name;
+                    setEditing(null);
+                    remove(n);
+                  }}
+                >
+                  删除
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
+                取消
+              </Button>
+              <Button type="button" size="sm" onClick={save}>
+                预览改动
+              </Button>
+            </div>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }
 
-function RegistriesPanel() {
+function RegistriesPanel({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
   const { data, error, refresh } = usePoll<RegistryCredRow[]>("/api/registries", 30000);
   const [editing, setEditing] = useState<{
     host: string;
@@ -236,13 +225,15 @@ function RegistriesPanel() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {toolbarPrefix}
         <span className="text-xs text-muted-foreground">
           私有镜像仓库拉取凭据（密码引用「应用密钥」里的密钥名）
         </span>
         <Button
           type="button"
           size="sm"
+          className="ml-auto"
           onClick={() => setEditing({ host: "", username: "", secret: "", fresh: true })}
         >
           <PlusIcon className="size-3.5" />
@@ -256,6 +247,14 @@ function RegistriesPanel() {
         fill
         rows={data ?? []}
         rowKey={(r) => r.host}
+        onRowClick={(r) =>
+          setEditing({
+            host: r.host,
+            username: r.username,
+            secret: r.secret,
+            fresh: false,
+          })
+        }
         empty={<EmptyState title="暂无私有镜像仓库凭据" />}
         cols={[
           { key: "host", header: "仓库域名", cell: (r) => <span className="font-mono font-medium">{r.host}</span> },
@@ -275,51 +274,16 @@ function RegistriesPanel() {
             header: "更新时间",
             cell: (r) => <span className="text-meta text-muted-foreground">{ago(r.updated_at)}</span>,
           },
-          {
-            key: "op",
-            header: "",
-            right: true,
-            bare: true,
-            cell: (r) => (
-              <div className="inline-flex gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`编辑 ${r.host}`}
-                  onClick={() =>
-                    setEditing({
-                      host: r.host,
-                      username: r.username,
-                      secret: r.secret,
-                      fresh: false,
-                    })
-                  }
-                >
-                  <PencilIcon className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`删除 ${r.host}`}
-                  onClick={() => setRemoving(r.host)}
-                >
-                  <Trash2Icon className="size-3.5 text-muted-foreground" />
-                </Button>
-              </div>
-            ),
-          },
         ]}
       />
 
-      <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{editing?.fresh ? "添加镜像仓库凭据" : `编辑 ${editing?.host}`}</DialogTitle>
-          </DialogHeader>
+      <Sheet open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
+        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+          <SheetHeader className="border-b px-5 py-4">
+            <SheetTitle className="pr-6">{editing?.fresh ? "添加镜像仓库凭据" : editing?.host}</SheetTitle>
+          </SheetHeader>
           {editing && (
-            <div className="space-y-3 text-sm">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 text-sm">
               <Field label="仓库主机名" htmlFor="reg-host">
                 <Input
                   id="reg-host"
@@ -349,16 +313,34 @@ function RegistriesPanel() {
               </Field>
             </div>
           )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button type="button" disabled={busy} onClick={save}>
-              {busy ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+            <div>
+              {editing && !editing.fresh && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    const h = editing.host;
+                    setEditing(null);
+                    setRemoving(h);
+                  }}
+                >
+                  删除
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
+                取消
+              </Button>
+              <Button type="button" size="sm" disabled={busy} onClick={save}>
+                {busy ? "保存中…" : "保存"}
+              </Button>
+            </div>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       <ConfirmDialog
         open={Boolean(removing)}
@@ -372,48 +354,80 @@ function RegistriesPanel() {
 
 export function SecurityPage() {
   const [sp, setSp] = useSearchParams();
-  const raw = sp.get("tab") as SecTab | string | null;
-  const normalized = raw === "accounts" ? "external-creds" : raw;
-  const tab: SecTab =
-    normalized && (TABS as readonly string[]).includes(normalized)
-      ? (normalized as SecTab)
-      : "secrets";
+  const raw = sp.get("tab") ?? "secrets";
+  const tab: "secrets" | "tokens" | "external-creds" =
+    raw === "tokens"
+      ? "tokens"
+      : raw === "external-creds" || raw === "accounts" || raw === "registries"
+        ? "external-creds"
+        : "secrets";
+  const secretSub = raw === "vars" || sp.get("sub") === "vars" ? "vars" : "secrets";
+  const extSub = raw === "registries" || sp.get("sub") === "registries" ? "registries" : "accounts";
 
-  const setTab = (next: SecTab) => {
+  const setTab = (next: "secrets" | "tokens" | "external-creds") => {
     setSp(next === "secrets" ? {} : { tab: next }, { replace: true });
   };
 
+  const secretsPoll = usePoll<SecretView[]>(tab === "secrets" ? "/api/secrets" : null, 30000);
+  const varsPoll = usePoll<VarView[]>(tab === "secrets" ? "/api/vars" : null, 30000);
+  const secCount = secretsPoll.data
+    ? secretsPoll.data.filter((x) => !x.system && !x.managed).length
+    : null;
+  const varCount = varsPoll.data ? varsPoll.data.length : null;
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <PageHeader title="凭据与密钥">
-        <Tabs value={tab} onValueChange={(v) => setTab(v as SecTab)}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "secrets" | "tokens" | "external-creds")}>
           <TabsList>
-            <TabsTrigger value="secrets">密钥</TabsTrigger>
-            <TabsTrigger value="vars">公开变量</TabsTrigger>
+            <TabsTrigger value="secrets">密钥与变量</TabsTrigger>
             <TabsTrigger value="tokens">访问令牌</TabsTrigger>
-            <TabsTrigger value="external-creds">厂商账号</TabsTrigger>
-            <TabsTrigger value="registries">镜像仓库</TabsTrigger>
+            <TabsTrigger value="external-creds">外部凭据</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
 
       <Tabs value={tab}>
-        <TabsContent value="secrets" className="mt-0">
-          <Secrets />
-        </TabsContent>
-        <TabsContent value="vars" className="mt-0">
-          <VarsPanel />
+        <TabsContent value="secrets" className="mt-0 space-y-3">
+          {(() => {
+            const subSwitch = (
+              <Segmented
+                value={secretSub}
+                onChange={(v) => setSp(v === "secrets" ? {} : { tab: "secrets", sub: v }, { replace: true })}
+                options={[
+                  ["secrets", secCount != null ? `加密密钥库（${secCount}）` : "加密密钥库"],
+                  ["vars", varCount != null ? `全局变量（${varCount}）` : "全局变量"],
+                ]}
+              />
+            );
+            return secretSub === "secrets" ? (
+              <Secrets poll={secretsPoll} toolbarPrefix={subSwitch} />
+            ) : (
+              <VarsPanel poll={varsPoll} toolbarPrefix={subSwitch} />
+            );
+          })()}
         </TabsContent>
         <TabsContent value="tokens" className="mt-0">
           <Tokens />
         </TabsContent>
-        <TabsContent value="external-creds" className="mt-0 space-y-6">
-          <Accounts />
-          <ExternalServices />
-          <ShareDomains />
-        </TabsContent>
-        <TabsContent value="registries" className="mt-0">
-          <RegistriesPanel />
+        <TabsContent value="external-creds" className="mt-0 space-y-3">
+          {(() => {
+            const extSwitch = (
+              <Segmented
+                value={extSub}
+                onChange={(v) => setSp({ tab: "external-creds", sub: v }, { replace: true })}
+                options={[
+                  ["accounts", "厂商账号"],
+                  ["registries", "镜像仓库"],
+                ]}
+              />
+            );
+            return extSub === "accounts" ? (
+              <Accounts toolbarPrefix={extSwitch} />
+            ) : (
+              <RegistriesPanel toolbarPrefix={extSwitch} />
+            );
+          })()}
         </TabsContent>
       </Tabs>
     </div>

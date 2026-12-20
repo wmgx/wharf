@@ -80,6 +80,54 @@ pub struct EgressSpec {
   pub groups: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// 可被多台服务器复用的外部出口，认证信息只保存密钥名称。
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct EgressProxy {
+  pub address: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub auth_secret: Option<String>,
+  #[serde(default)]
+  pub rules: EgressSpec,
+}
+
+impl EgressProxy {
+  pub fn validate(&self) -> Result<(), crate::ApiError> {
+    upstream_url(&self.address)
+      .filter(|url| {
+        !self.address.contains([',', '@', '\\', '\r', '\n'])
+          && !self
+            .address
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+          && self.address.split_once("://").is_some_and(|(_, hp)| {
+            !hp.trim_end_matches('/').contains('/')
+              && !hp.starts_with('/')
+          })
+          && url.host_str().is_some_and(|h| {
+            let host = h.trim_matches(['[', ']']);
+            crate::net_probe::dns_target(host)
+              && !host
+                .parse()
+                .is_ok_and(crate::net_probe::blocked_host_target)
+          })
+      })
+      .ok_or_else(|| {
+        crate::ApiError::invalid(
+          "出口须为不含凭据的 HTTP 或 SOCKS5 地址",
+        )
+      })?;
+    self.rules.validate().map_err(crate::ApiError::invalid)?;
+    if !self.rules.all && self.rules.domains().is_empty() {
+      return Err(crate::ApiError::invalid(
+        "出口未选分流规则或自定义域名",
+      ));
+    }
+    Ok(())
+  }
+}
+
 /// 预置分组：(名字, 说明, 域名)。
 pub const PRESETS: &[(&str, &str, &[&str])] = &[
   (

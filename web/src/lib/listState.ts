@@ -23,10 +23,9 @@ export function useListScroll() {
     const measure = () => {
       const bottom = main.getBoundingClientRect().top + main.clientHeight - main.scrollTop
         - parseFloat(getComputedStyle(view).paddingBottom);
-      for (const box of view.querySelectorAll<HTMLElement>(".table-scroll:not(.table-compact), .fill-log")) {
-        if (box.closest(".paged-list")) continue;
+      for (const box of view.querySelectorAll<HTMLElement>(".fill-log")) {
         if (!box.offsetWidth || !box.parentElement) continue;
-        // 把同一容器里的批量操作条、日志行数和边框留出来。
+        // 把同一容器里的状态栏和边框留出来。
         const rect = box.getBoundingClientRect();
         const reserved = box.parentElement.getBoundingClientRect().bottom - rect.bottom;
         const space = bottom - rect.top - reserved;

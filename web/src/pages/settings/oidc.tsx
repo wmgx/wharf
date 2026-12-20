@@ -5,10 +5,11 @@ import { Field } from "@/components/fields";
 import { Panel, Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { OidcView } from "@/types.gen";
 
 export function Oidc() {
-  const { data, error, refresh } = usePoll<OidcView>("/api/oidc", 30000);
+  const { data, loading, error, refresh } = usePoll<OidcView>("/api/oidc", 30000);
   const [email, setEmail] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<unknown>(null);
@@ -21,6 +22,13 @@ export function Oidc() {
   return <>
     <div id="oidc"><SectionTitle count={data?.clients.length}>统一登录（OIDC）</SectionTitle></div>
     <ErrorNote error={error || failure} />
+    {loading && (
+      <Panel className="grid gap-3 p-4">
+        <Skeleton className="h-4 w-56" />
+        <Skeleton className="h-4 w-80" />
+        <Skeleton className="h-8 w-full max-w-md" />
+      </Panel>
+    )}
     {data && <Panel className="grid gap-3 p-4 text-sm">
       <div className="grid gap-1">
         <span className="text-muted-foreground">Issuer</span>
