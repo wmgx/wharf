@@ -60,7 +60,7 @@
     "c2d-highcpu-2": [2,4,1],
     "c2d-highcpu-32": [32,64,1],
     "c2d-highcpu-4": [4,8,1],
-    "c2d-highcpu-56": [56,128,1],
+    "c2d-highcpu-56": [56,112,1],
     "c2d-highcpu-8": [8,16,1],
     "c2d-highmem-112": [112,896,2],
     "c2d-highmem-16": [16,128,2],

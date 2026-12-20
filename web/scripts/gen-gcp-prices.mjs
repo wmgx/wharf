@@ -45,7 +45,8 @@ for (const page of pages) {
       const cpu = Number(cell(1));
       const memory = parseFloat(cell(2));
       if (!cpu || !memory || !cell(2).endsWith(" GiB")) throw new Error("未知规格 " + name);
-      machines.set(name, [cpu, memory]);
+      // 此机型定价页误标 128 GiB，按 Compute Engine 规格表的 112 GiB 展示。
+      machines.set(name, [cpu, name === "c2d-highcpu-56" ? 112 : memory]);
       rates[name] = price(3, "hour");
     }
     if (region && Object.keys(rates).length) regions.set(region, rates);
