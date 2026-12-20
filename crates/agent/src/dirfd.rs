@@ -204,6 +204,21 @@ impl DirFd {
     stat(self.0.as_raw_fd())
   }
 
+  pub(crate) fn disk(
+    &self,
+  ) -> io::Result<wharf_api_types::agent::Disk> {
+    let mut st = MaybeUninit::uninit();
+    let st = unsafe {
+      check(libc::fstatvfs(self.0.as_raw_fd(), st.as_mut_ptr()))?;
+      st.assume_init()
+    };
+    #[allow(clippy::unnecessary_cast)]
+    Ok(wharf_api_types::agent::Disk {
+      total: st.f_blocks as u64 * st.f_frsize as u64,
+      free: st.f_bavail as u64 * st.f_frsize as u64,
+    })
+  }
+
   pub(crate) fn open_file(
     &self,
     name: &CStr,

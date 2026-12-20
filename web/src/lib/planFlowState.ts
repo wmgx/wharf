@@ -1,8 +1,14 @@
 import { ApiError } from "@/api";
 import type { Change, Plan, ProtectionPlan, Run, ServiceAction } from "@/types";
 
+export interface ForceRemove {
+  kind: "server" | "service" | "gateway" | "route" | "dns";
+  name: string;
+}
+
 export interface PlanReqBody {
   changes?: Change[];
+  force_remove?: ForceRemove;
   protection?: ProtectionPlan["protection"];
   note?: string;
   fleet?: unknown;

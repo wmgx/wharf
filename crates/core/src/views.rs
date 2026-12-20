@@ -743,6 +743,30 @@ pub async fn status(
     .keys()
     .filter_map(|n| server_view(state, &snap, n))
     .collect();
+  if allowed.is_none() {
+    let pending = snap
+      .pending
+      .service_deletes
+      .iter()
+      .map(|p| &p.server)
+      .chain(snap.pending.gateway_downs.iter().map(|p| &p.server))
+      .filter(|name| !snap.world.servers.contains_key(*name))
+      .collect::<std::collections::BTreeSet<_>>();
+    for name in pending {
+      issues.push(Issue {
+        code: "pending_server_removal".into(),
+        level: IssueLevel::Info,
+        subject: Some(IssueSubject {
+          kind: "server".into(),
+          name: name.clone(),
+        }),
+        title: format!("已移除的服务器 {name} 仍有待清理记录"),
+        hint: Some(format!("wharf ops forget server {name}")),
+        ack: None,
+        alert: None,
+      });
+    }
+  }
   for s in &servers {
     if !s.joined {
       issues.push(Issue {

@@ -14,6 +14,7 @@ import {
   isNoteDirty,
   nextPollDelayMs,
   recheckSubmittedPlan,
+  type ForceRemove,
   type PlanReqBody,
 } from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
@@ -86,6 +87,8 @@ function nextStepsForPlan(plan: Plan | null): { label: string; to: string }[] {
  */
 export function PlanFlow({
   changes,
+  forceRemove,
+  onForceRemove,
   protection,
   serviceAction,
   runId,
@@ -96,6 +99,8 @@ export function PlanFlow({
   onClose,
 }: {
   changes?: Change[];
+  forceRemove?: ForceRemove;
+  onForceRemove?: () => void;
   protection?: ProtectionPlan["protection"];
   serviceAction?: ServiceAction;
   runId?: string;
@@ -133,6 +138,7 @@ export function PlanFlow({
 
   const buildPlanBody = useCallback(
     (note?: string): PlanReqBody => {
+      if (forceRemove) return { force_remove: forceRemove, note };
       const base: PlanReqBody = protection
         ? { protection }
         : serviceAction
@@ -140,7 +146,7 @@ export function PlanFlow({
           : { changes: changes ?? [] };
       return note ? { ...base, note } : base;
     },
-    [changes, protection, serviceAction],
+    [changes, forceRemove, protection, serviceAction],
   );
 
   const applyRunSnapshot = useCallback((next: Run) => {
@@ -296,6 +302,11 @@ export function PlanFlow({
   };
 
   const nextSteps = stage === "done" ? nextStepsForPlan(plan) : [];
+  const forcePreview = onForceRemove && !applyLocked && (
+    <Button variant="outline" className="text-destructive" disabled={applying} onClick={onForceRemove}>
+      预览强制移除
+    </Button>
+  );
 
   return (
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
@@ -335,7 +346,7 @@ export function PlanFlow({
 
       {plan && stage === "review" && (
         <>
-          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} />
+          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={!!forceRemove} />
           {plan.items.length > 0 && (
             <div className="space-y-3 pt-1">
               {noteOpen || noteText ? (
@@ -383,6 +394,7 @@ export function PlanFlow({
 
       {(stage === "review" || (stage === "planning" && !!error)) && (
         <div className="shrink-0 flex flex-wrap justify-end gap-2 border-t bg-background px-4 py-3">
+          {forcePreview}
           {onBack && (
             <Button variant="outline" disabled={applying} onClick={onBack}>
               <ArrowLeftIcon />
@@ -390,16 +402,18 @@ export function PlanFlow({
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
-            <Button disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
+            <Button variant={forceRemove ? "destructive" : "default"} disabled={applying || applyLocked || (!noteDirty && !allConfirmed)} onClick={apply}>
               {applying
                 ? "提交中…"
                 : noteDirty
                   ? "更新备注并重新预览"
-                  : useArmed
-                    ? "带保险执行"
-                    : needs.length
-                      ? "确认并执行"
-                      : "确认执行"}
+                  : forceRemove
+                    ? "确认强制移除"
+                    : useArmed
+                      ? "带保险执行"
+                      : needs.length
+                        ? "确认并执行"
+                        : "确认执行"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length === 0 && onClose && (
@@ -429,6 +443,7 @@ export function PlanFlow({
           )}
           {stage === "done" && (
             <div className="flex flex-wrap items-center gap-2">
+              {run?.status === "failed" && forcePreview}
               {nextSteps.map((s) => (
                 <Button key={s.to} size="sm" variant="outline" onClick={() => { onClose?.(); nav(s.to); }}>
                   {s.label}
@@ -481,7 +496,7 @@ const DEPENDENT_STATUS = {
   stopping: "本次停止",
 } as const;
 
-function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: Set<string>; setConfirmed: (s: Set<string>) => void }) {
+function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: Plan; confirmed: Set<string>; setConfirmed: (s: Set<string>) => void; showAllWarnings: boolean }) {
   const needs = plan.needs_confirm ?? [];
   const notes = plan.notes ?? [];
   const toggle = (a: string) => {
@@ -566,7 +581,7 @@ function PlanReview({ plan, confirmed, setConfirmed }: { plan: Plan; confirmed: 
           </div>
         </div>
       )}
-      <Warnings plan={plan} />
+      <Warnings plan={plan} showAll={showAllWarnings} />
     </div>
   );
 }
@@ -606,10 +621,10 @@ function show(v: unknown): string {
   return typeof v === "string" ? v : JSON.stringify(v);
 }
 
-function Warnings({ plan }: { plan: Plan }) {
+function Warnings({ plan, showAll }: { plan: Plan; showAll: boolean }) {
   const warnings = plan.warnings ?? [];
   const names = plan.items.map((i) => i.address.split("/").slice(1).join("/")).filter(Boolean);
-  const related = warnings.filter((w) => names.some((n) => w.includes(n)));
+  const related = showAll ? warnings : warnings.filter((w) => names.some((n) => w.includes(n)));
   const others = warnings.filter((w) => !related.includes(w));
   return (
     <>

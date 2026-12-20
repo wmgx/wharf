@@ -2285,7 +2285,9 @@ pub fn accounts(
 
 // OWNED DNS RECORDS
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(
+  Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct OwnedRecord {
   pub route_id: String,
   pub hostname: String,
@@ -2621,16 +2623,33 @@ pub fn delete_edge_route(
 pub fn deployed_servers(
   c: &Connection,
 ) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
+  Ok(
+    latest_deployments(c, false)?
+      .into_iter()
+      .map(|(name, (server, _))| (name, server))
+      .collect(),
+  )
+}
+
+pub(crate) fn latest_deployments(
+  c: &Connection,
+  after_removal: bool,
+) -> Result<std::collections::BTreeMap<String, (String, i64)>, ApiError>
+{
   let mut stmt = c
     .prepare(
       "SELECT d.service, d.server, MAX(d.id) FROM deployments d
-       LEFT JOIN resources r ON r.kind = 'service' AND r.name = d.service
-       WHERE r.name IS NULL OR d.instance_id = json_extract(r.meta, '$.instance_id')
+       LEFT JOIN resources r ON NOT ?1 AND r.kind = 'service' AND r.name = d.service
+       WHERE (r.name IS NULL AND d.id > COALESCE(
+         (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'forgotten_deployment.' || d.service), 0))
+         OR d.instance_id = json_extract(r.meta, '$.instance_id')
        GROUP BY d.service",
     )
     .map_err(sql_err)?;
   let rows = stmt
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    .query_map([after_removal], |r| {
+      Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+    })
     .map_err(sql_err)?;
   rows.collect::<Result<_, _>>().map_err(sql_err)
 }

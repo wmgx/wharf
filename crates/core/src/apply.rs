@@ -206,6 +206,8 @@ async fn emit_deploy_event(
 
 #[derive(serde::Deserialize)]
 struct StoredPlanBody {
+  #[serde(default)]
+  force_remove: Option<crate::force_remove::Removal>,
   #[serde(flatten)]
   plan: Plan,
   #[serde(default)]
@@ -366,6 +368,15 @@ pub(crate) async fn start_with_actor(
   let auth = caller.as_ref().map(|(auth, _)| *auth);
   let stored = stored_plan(&state, &req.plan_id).await?;
   let plan = &stored.body.plan;
+  let force_remove = stored.body.force_remove.is_some();
+  if force_remove {
+    crate::force_remove::require_admin(auth.ok_or_else(|| {
+      ApiError::new(ErrorCode::Forbidden, "强制移除需要管理员身份")
+    })?)?;
+    if req.confirm_within_secs.is_some() {
+      return Err(ApiError::invalid("强制移除不支持自动回滚"));
+    }
+  }
   if stored
     .steps
     .iter()
@@ -545,10 +556,14 @@ pub(crate) async fn start_with_actor(
   let guard = state
     .locks
     .acquire_or_wait(
-      LockSpec::Apply {
-        services,
-        block_backups,
-        bind_sources,
+      if force_remove {
+        LockSpec::Global
+      } else {
+        LockSpec::Apply {
+          services,
+          block_backups,
+          bind_sources,
+        }
       },
       "执行计划",
       Some(&actor_label),
@@ -886,11 +901,16 @@ pub(crate) async fn start_with_actor(
     .filter(|i| i.layer == wharf_api_types::plan::Layer::Config)
     .map(|i| i.id)
     .collect();
-  if !stored.writes.is_empty() {
+  if force_remove || !stored.writes.is_empty() {
     let now = Utc::now();
     steps.push(RunStep {
       items: config_items,
-      title: "写入配置".into(),
+      title: if force_remove {
+        "强制移除管理记录"
+      } else {
+        "写入配置"
+      }
+      .into(),
       status: StepStatus::Done,
       log: vec![],
       log_lines: 0,
@@ -919,6 +939,7 @@ pub(crate) async fn start_with_actor(
   silence_steps(&guard, &stored.steps, run.actor.as_deref());
   let confirm_within_secs = req.confirm_within_secs;
   {
+    let removal = stored.body.force_remove;
     let account_refs = stored.body.account_refs;
     let base_instances = stored.body.base_instances;
     let baseline_scope = stored.body.baseline_scope;
@@ -967,8 +988,12 @@ pub(crate) async fn start_with_actor(
           baseline_scope.as_ref(),
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
+        crate::force_remove::check_cleanup(&tx, &step_plans)?;
         let before_world =
           crate::world::World::from_rows(db::all_resources(&tx)?)?;
+        let _task_guards = removal.as_ref()
+          .map(|r| r.apply(&checked_state, &tx, &before_world, &writes))
+          .transpose()?;
         let mut undo_record = crate::undo::build_record(
           &before_world,
           &writes,
@@ -987,7 +1012,7 @@ pub(crate) async fn start_with_actor(
             check_dns_gateway(&after_world, &active, host, gateway)?;
           }
         }
-        if !writes.is_empty() {
+        if !force_remove && !writes.is_empty() {
           let undone_source = policy_plan
             .note
             .as_deref()
@@ -1025,8 +1050,10 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
-        let meta = serde_json::to_string(&meta).map_err(json_err)?;
+        let meta = if force_remove { None } else {
+          let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
+          Some(serde_json::to_string(&meta).map_err(json_err)?)
+        };
         tx.execute(
           "INSERT INTO runs (id, plan_id, status, body, started_at, actor, retry_meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
           params![run_id, plan_id, run_status, run_body, now_ms(), actor_name, meta],
@@ -1034,10 +1061,16 @@ pub(crate) async fn start_with_actor(
         .map_err(sql_err)?;
         alert_changes.clear_storage(&tx)?;
         tx.commit().map_err(sql_err)?;
+        if let Some(server) = removal.as_ref().and_then(|r| r.server()) {
+          checked_state.hub.disconnect(server);
+        }
         Ok(alert_changes.clear_after_commit())
       })
       .await.map_err(scope_freshness_error)?;
     let _ = snapshot::sync_runtime(&state.db).await;
+    if force_remove {
+      let _ = crate::tasks::load_hooks(&state.db).await;
+    }
     if removed_firing {
       crate::rules::schedule_unsuppress(&state, now_ms()).await;
     }
@@ -1070,7 +1103,7 @@ pub(crate) async fn start_with_actor(
       state.clone(),
       shared,
       stored.steps,
-      (first_pending, false, req.verify_before_dns, None),
+      (first_pending, force_remove, req.verify_before_dns, None),
       actor.clone(),
       cancel,
       guard,

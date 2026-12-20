@@ -245,6 +245,15 @@ export function GatewayDetail({
   const wildcard = g.spec.wildcard ?? [];
   const hasZones = (accounts ?? []).some((a) => a.zones.length > 0);
 
+  const removeGateway = () => {
+    onDone();
+    actions.plan({
+      title: `删除入口 ${g.name}`,
+      changes: [{ op: "remove_gateway", name: g.name }],
+      forceAlternative: { kind: "gateway", name: g.name },
+    });
+  };
+
   const saveForwards = (next: NonNullable<GatewayView["spec"]["layer4"]>, title: string) => {
     actions.plan({
       title,
@@ -477,13 +486,7 @@ export function GatewayDetail({
               variant="outline"
               className="text-destructive"
               disabled={g.routes.length > 0}
-              onClick={() => {
-                onDone();
-                actions.plan({
-                  title: `删除入口 ${g.name}`,
-                  changes: [{ op: "remove_gateway", name: g.name }],
-                });
-              }}
+              onClick={removeGateway}
             >
               <Trash2Icon className="size-4" />
               删除入口
@@ -571,13 +574,7 @@ export function GatewayDetail({
               variant="outline"
               className="text-destructive"
               disabled={g.routes.length > 0}
-              onClick={() => {
-                onDone();
-                actions.plan({
-                  title: `删除入口 ${g.name}`,
-                  changes: [{ op: "remove_gateway", name: g.name }],
-                });
-              }}
+              onClick={removeGateway}
             >
               <Trash2Icon />
               删除入口

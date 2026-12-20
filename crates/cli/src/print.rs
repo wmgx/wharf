@@ -279,7 +279,7 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         .iter()
         .map(|i| format!("[{}]", i.label()))
         .collect();
-      if item.needs_confirm() {
+      if p.needs_confirm.contains(&item.address) {
         risk.push_str("[需确认]");
       }
       if item.needs_host() {

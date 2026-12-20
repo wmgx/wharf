@@ -8,7 +8,7 @@ async fn fetch_resumes_and_checks_hash() {
   let move_id = "a".repeat(32);
   let payload = b"01234567";
   let sha256 = hex::encode(Sha256::digest(payload));
-  let dir = bundle_dir(&root, &move_id, &sha256).unwrap();
+  let dir = root.join("core-move").join(&move_id);
   let listener =
     tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let url = format!("http://{}", listener.local_addr().unwrap());
@@ -68,13 +68,10 @@ async fn fetch_resumes_and_checks_hash() {
   assert_eq!(result.resumed_from, 0);
   server.await.unwrap();
   assert_eq!(
-    fs::read(dir.fd_path().join("bundle.enc"))
-      .await
-      .unwrap()
-      .as_slice(),
+    fs::read(dir.join("bundle.enc")).await.unwrap().as_slice(),
     payload
   );
-  fs::write(dir.fd_path().join("bundle.enc.part"), b"76543210")
+  fs::write(dir.join("bundle.enc.part"), b"76543210")
     .await
     .unwrap();
   let bad = fetch(

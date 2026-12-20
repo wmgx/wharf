@@ -576,6 +576,7 @@ pub async fn retry_run(
         });
       }
       meta.require_fresh(c, key, !stored_run.plan_id.is_empty())?;
+      crate::force_remove::check_cleanup(c, &stored_steps)?;
       let next = RetryMeta {
         steps: stored_steps,
         offset: 0,

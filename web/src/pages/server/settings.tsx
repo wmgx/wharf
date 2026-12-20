@@ -770,6 +770,23 @@ function SettingsFields({
                 </Button>
               </span>
             </Line>
+            {!server.online && (
+              <Line label="离线服务器及关联资源">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive"
+                  onClick={() => actions.plan({
+                    title: `强制移除服务器 ${server.name}`,
+                    forceRemove: { kind: "server", name: server.name },
+                    then: "/servers",
+                  })}
+                >
+                  预览强制移除
+                </Button>
+              </Line>
+            )}
           </Panel>
           <div className="pt-3">
             <ServerProbeCard server={server.name} online={server.online} />

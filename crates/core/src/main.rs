@@ -82,6 +82,7 @@ mod external_status;
 mod failover;
 mod favicon;
 mod files_api;
+mod force_remove;
 mod gate;
 mod gateway_probe;
 mod heal;

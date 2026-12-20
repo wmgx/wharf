@@ -498,7 +498,7 @@ pub struct PlanSummary {
 
 pub fn confirm_details(plan: &Plan, missing: &[&String]) -> Value {
   let items: Vec<_> = plan.items.iter()
-    .filter(|item| missing.contains(&&item.address) && item.needs_confirm())
+    .filter(|item| missing.contains(&&item.address) && (item.needs_confirm() || item.layer == Layer::Config && item.action == Action::Delete))
     .map(|item| serde_json::json!({
       "id": item.id, "address": item.address, "layer": item.layer,
       "action": item.action, "impacts": item.impacts, "reason": item.reason,

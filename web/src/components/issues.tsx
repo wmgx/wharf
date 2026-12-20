@@ -92,6 +92,7 @@ export function issueCount(issues: Issue[]): number {
 }
 
 export function issueDestination({ code, subject }: Issue) {
+  if (code === "pending_server_removal") return { path: "/servers", label: "查看待清理项" };
   if (code === "vendor_token_invalid") return { path: "/security?tab=external-creds", label: "查看厂商账号" };
   if (code === "recovery_low") return { path: "/account", label: "查看登录安全" };
   if (["tailnet_relay", "tailnet_key_expiring", "external_incident", "link_loss"].includes(code)) {
@@ -149,6 +150,11 @@ export function IssueRow({ issue }: { issue: Issue }) {
         <Button variant="outline" size="xs" onClick={() => actions.upgradeAgent(subject.name)}>升级 agent</Button>
       ) : issue.code === "pending_changes" ? (
         <Button variant="outline" size="xs" onClick={() => actions.plan({ title: "执行未完成的改动", changes: [] })}>预览改动</Button>
+      ) : issue.code === "pending_server_removal" && subject ? (
+        <Button variant="outline" size="xs" className="text-destructive" onClick={() => actions.plan({
+          title: `强制移除服务器 ${subject.name} 的残留记录`,
+          forceRemove: { kind: "server", name: subject.name },
+        })}>预览强制移除</Button>
       ) : (
         <Button variant="outline" size="xs" onClick={() => nav(path)}>{label}</Button>
       )}

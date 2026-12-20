@@ -171,7 +171,7 @@ done <<'WHARF_APK_MANIFEST'
 @MANIFEST@WHARF_APK_MANIFEST
 [ "$#" -gt 0 ] || { echo WHARF_APK_END; exit 0; }
 changes=$(apk upgrade --simulate --no-progress "$no_preupgrade" "$@" </dev/null)
-approved=$(printf '%s\n' "$changes" | awk '/^\( *[0-9]+\/[0-9]+\)/ { sub(/^\( *[0-9]+\/[0-9]+\) +/, ""); print }' |
+check_packages() {
 while read -r action name installed arrow target extra; do
   case "$allowed" in
     *" $name "*) ;;
@@ -196,7 +196,9 @@ while read -r action name installed arrow target extra; do
     fi
   done
   printf '%s %s %s\n' "$name" "$installed" "$target"
-done)
+done
+}
+approved=$(printf '%s\n' "$changes" | awk '/^\( *[0-9]+\/[0-9]+\)/ { sub(/^\( *[0-9]+\/[0-9]+\) +/, ""); print }' | check_packages)
 [ -z "$approved" ] || printf '%s\n' "$approved"
 @AFTER@
 "#;

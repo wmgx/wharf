@@ -509,6 +509,7 @@ pub struct StepPlan {
 /// 存进数据库的完整计划。
 #[derive(Clone)]
 pub struct Planned {
+  pub(crate) force_remove: Option<crate::force_remove::Removal>,
   pub plan: Plan,
   pub base_instances: BTreeMap<String, String>,
   pub(crate) baseline_scope:
@@ -522,6 +523,7 @@ pub struct Planned {
 
 #[derive(Default)]
 pub(crate) struct Builder {
+  pub(crate) force_remove: Option<crate::force_remove::Removal>,
   pub(crate) full_baseline: bool,
   service_targets: Option<BTreeSet<String>>,
   migration_limits: BTreeMap<String, (Option<u32>, bool)>,
@@ -2060,10 +2062,19 @@ pub(crate) fn finish_plan(
     &mut b.items,
     &b.steps,
   );
+  // 强制移除的配置项只改控制面，宿主机权限仍按实际下发的远端步骤检查。
+  let local = if b.force_remove.is_some() {
+    b.items
+      .iter()
+      .take_while(|item| item.layer == Layer::Config)
+      .count()
+  } else {
+    0
+  };
   let (needs_host, host_requirements) = crate::host_access::mark_plan(
     &snap.world,
     desired,
-    &mut b.items,
+    &mut b.items[local..],
     &b.steps,
   );
   let plan_id = new_id("p");
@@ -2073,6 +2084,9 @@ pub(crate) fn finish_plan(
     .filter(|i| i.needs_confirm())
     .map(|i| i.address.clone())
     .collect();
+  if let Some(removal) = &b.force_remove {
+    needs_confirm.push(removal.address());
+  }
   needs_confirm.sort();
   needs_confirm.dedup();
   let suggest = if b.items.is_empty() {
@@ -2110,7 +2124,7 @@ pub(crate) fn finish_plan(
     ));
   }
   use crate::plan_baseline::{self, BaselineMode};
-  let mode = if b.full_baseline {
+  let mode = if b.full_baseline || b.force_remove.is_some() {
     BaselineMode::Full
   } else {
     BaselineMode::Scoped
@@ -2182,6 +2196,7 @@ pub(crate) fn finish_plan(
     notes,
   };
   Planned {
+    force_remove: b.force_remove,
     plan,
     base_instances,
     baseline_scope,
@@ -6236,6 +6251,9 @@ pub(crate) fn save_in(
   let id = &planned.plan.plan_id;
   let mut body =
     serde_json::to_value(&planned.plan).map_err(db::json_err)?;
+  if let Some(removal) = &planned.force_remove {
+    body["force_remove"] = json!(removal);
+  }
   body["base_instances"] = json!(&planned.base_instances);
   if let Some(scope) = &planned.baseline_scope {
     body["baseline_scope"] = json!(scope);

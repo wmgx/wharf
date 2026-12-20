@@ -127,7 +127,7 @@ fn validate_task_token(
   Ok(())
 }
 
-struct RunGuard {
+pub(crate) struct RunGuard {
   name: String,
   cancel: CancellationToken,
 }
@@ -2284,6 +2284,21 @@ fn require_confirm_task_data(
       .with_hint("请用户在页面上操作，或在页面“设置 → CLI 与 AI 接入”换一个有 confirm 权限的 token").into());
   }
   Ok(())
+}
+
+/// 强制移除只停止调度，保留运行记录和数据。
+pub(crate) fn forget(
+  c: &rusqlite::Connection,
+  name: &str,
+) -> Result<RunGuard, ApiError> {
+  let guard = RunGuard::acquire(name).ok_or_else(|| {
+    ApiError::new(ErrorCode::Busy, format!("任务 {name} 仍在运行"))
+  })?;
+  c.execute("DELETE FROM tasks WHERE name = ?1", [name])
+    .map_err(sql_err)?;
+  crate::db::set_setting(c, &task_notice_key(name), None)?;
+  crate::db::set_setting(c, &task_output_hash_key(name), None)?;
+  Ok(guard)
 }
 
 /// `DELETE /api/tasks/{name}`：连运行记录一起删。
