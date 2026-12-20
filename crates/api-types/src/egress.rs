@@ -159,6 +159,11 @@ pub const PRESETS: &[(&str, &str, &[&str])] = &[
     "Cloudflare API",
     &["api.cloudflare.com", "www.cloudflarestatus.com"],
   ),
+  (
+    "gcp",
+    "Google Cloud API",
+    &["oauth2.googleapis.com", "compute.googleapis.com"],
+  ),
   ("tailscale", "Tailscale", &["*.tailscale.com"]),
   (
     "go",

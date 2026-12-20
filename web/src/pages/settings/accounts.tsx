@@ -1,11 +1,11 @@
-import { useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { CloudIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { useRef, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { CloudIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { ago, CardsSkeleton, ErrorNote, Notice } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
-import { Field, toName } from "@/components/fields";
+import { Field, Segmented, toName } from "@/components/fields";
 import { ConfirmDialog, Facts } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,20 +15,35 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
 
+type AccountKind = "cloudflare" | "gcp";
+
+const cloudLink = (account: string) => `/servers?view=cloud&account=${encodeURIComponent(account)}`;
+
 export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
   const { data, error, refresh } = usePoll<AccountView[]>(
-    "/api/accounts",
+    "/api/accounts?all=true",
     30000,
   );
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
   const [addingNow, setAdding] = useState(false);
-  const adding = addingNow || params.get("add") === "account";
+  const addParam = params.get("add");
+  const adding = addingNow || addParam === "account" || addParam === "gcp";
+  const initialKind: AccountKind = addParam === "gcp" ? "gcp" : "cloudflare";
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
 
   const active = selectedName ? (data ?? []).find((a) => a.name === selectedName) ?? null : null;
+
+  const closeAdd = () => {
+    setAdding(false);
+    if (!addParam) return;
+    const next = new URLSearchParams(params);
+    next.delete("add");
+    setParams(next, { replace: true });
+  };
 
   const rediscover = async (name: string) => {
     setBusy(name);
@@ -37,7 +52,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
         `/api/accounts/${encodeURIComponent(name)}/discover`,
         {},
       );
-      toast.success(`${name}：发现 ${a.zones.length} 个域名`);
+      toast.success(
+        a.kind === "gcp"
+          ? `${name}：项目 ${a.project || "已更新"}`
+          : `${name}：发现 ${a.zones.length} 个域名`,
+      );
       refresh();
     } catch (e) {
       toast.error(`重新发现失败`, { description: (e as Error).message });
@@ -82,9 +101,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     },
     {
       key: "zones",
-      header: "域名",
+      header: "域名 / 项目",
       cell: (a) =>
-        a.zones.length ? (
+        a.kind === "gcp" ? (
+          <span className="font-mono text-xs text-muted-foreground">{a.project || "—"}</span>
+        ) : a.zones.length ? (
           <div className="flex flex-wrap gap-1">
             {a.zones.map((z) => (
               <Badge key={z} variant="secondary" className="font-mono font-normal">
@@ -136,21 +157,28 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               <Facts
                 items={[
                   ["类型", <span className="font-mono text-xs">{active.kind}</span>],
+                  ...(active.kind === "gcp"
+                    ? ([["项目", <span className="font-mono text-xs">{active.project || "—"}</span>]] as [string, React.ReactNode][])
+                    : []),
                   ["凭证", <span className="font-mono text-xs">{active.token}</span>],
-                  [
-                    "发现域名",
-                    active.zones.length ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {active.zones.map((z) => (
-                          <Badge key={z} variant="secondary" className="font-mono font-normal">
-                            {z}
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-muted-foreground">没有发现域名</span>
-                    ),
-                  ],
+                  ...(active.kind === "cloudflare"
+                    ? ([
+                        [
+                          "发现域名",
+                          active.zones.length ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {active.zones.map((z) => (
+                                <Badge key={z} variant="secondary" className="font-mono font-normal">
+                                  {z}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">没有发现域名</span>
+                          ),
+                        ],
+                      ] as [string, React.ReactNode][])
+                    : []),
                   ["更新时间", ago(active.updated_at)],
                 ]}
               />
@@ -158,6 +186,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                {active.kind === "gcp" && (
+                  <Button asChild size="sm">
+                    <Link to={cloudLink(active.name)}><CloudIcon />云服务器</Link>
+                  </Button>
+                )}
                 {active.kind === "cloudflare" && (
                   <Button size="sm" variant="outline" onClick={() => setImporting(active.name)}>
                     <CloudIcon />
@@ -192,37 +225,105 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       )}
       {adding && (
         <AddAccount
+          initialKind={initialKind}
           taken={(data ?? []).map((a) => a.name)}
-          onClose={() => {
-            setAdding(false);
-            setParams({});
-          }}
-          onAdded={() => {
-            setAdding(false);
-            setParams({});
+          onClose={closeAdd}
+          onAdded={(account) => {
+            if (addParam === "gcp" && account.kind === "gcp") {
+              navigate(cloudLink(account.name), { replace: true });
+              return;
+            }
+            closeAdd();
             refresh();
           }}
         />
       )}
-      <ConfirmDialog open={!!removing} title={`删除账号 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>只删除 Wharf 保存的 token。</ConfirmDialog>
+      <ConfirmDialog open={!!removing} title={`删除账号 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>只删除 Wharf 保存的凭证。</ConfirmDialog>
     </div>
   );
 }
 
-/** 只在打开时挂载，关掉就丢弃输入的 token。 */
+/** 只在打开时挂载，关掉即丢弃输入的凭据，不落盘不打印。 */
 function AddAccount({
+  initialKind = "cloudflare",
   taken,
   onClose,
   onAdded,
 }: {
+  initialKind?: AccountKind;
   taken: string[];
   onClose: () => void;
-  onAdded: () => void;
+  onAdded: (account: AccountView) => void;
 }) {
-  const [name, setName] = useState(() => (taken.includes("cf") ? "" : "cf"));
+  const [kind, setKind] = useState<AccountKind>(initialKind);
+  const [name, setName] = useState(() => {
+    const def = initialKind === "gcp" ? "gcp" : "cf";
+    return taken.includes(def) ? "" : def;
+  });
+  const [nameEdited, setNameEdited] = useState(false);
   const [token, setToken] = useState("");
+  const [gcpFileName, setGcpFileName] = useState("");
+  const [gcpMeta, setGcpMeta] = useState<{ project?: string; email?: string } | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const switchKind = (next: AccountKind) => {
+    if (saving || next === kind) return;
+    setKind(next);
+    setToken("");
+    setGcpFileName("");
+    setGcpMeta(null);
+    setFileError(null);
+    setError(null);
+    if (fileRef.current) fileRef.current.value = "";
+    if (!nameEdited) {
+      const def = next === "gcp" ? "gcp" : "cf";
+      setName(taken.includes(def) ? "" : def);
+    }
+  };
+
+  const onFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setToken("");
+    setError(null);
+    setFileError(null);
+    setGcpMeta(null);
+    if (!file) {
+      setToken("");
+      setGcpFileName("");
+      return;
+    }
+    setGcpFileName(file.name);
+    if (file.size > 32768) {
+      setFileError("密钥文件超过 32 KB");
+      return;
+    }
+    try {
+      const text = (await file.text()).trim();
+      if (fileRef.current?.files?.[0] !== file) return;
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setToken("");
+        setFileError("文件不是有效的服务账号 JSON 对象");
+        return;
+      }
+      const obj = parsed as Record<string, unknown>;
+      if (obj.type !== "service_account" || !obj.project_id || !obj.private_key || !obj.client_email) {
+        setFileError("不是 Google Cloud 服务账号密钥");
+        return;
+      }
+      setToken(text);
+      setGcpMeta({
+        project: typeof obj.project_id === "string" ? obj.project_id : undefined,
+        email: typeof obj.client_email === "string" ? obj.client_email : undefined,
+      });
+    } catch {
+      setToken("");
+      if (fileRef.current?.files?.[0] === file) setFileError("文件不是有效的 JSON");
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -230,16 +331,24 @@ function AddAccount({
     try {
       const a = await api.post<AccountView>("/api/accounts", {
         name,
-        kind: "cloudflare",
+        kind,
         token: token.trim(),
       });
       setToken("");
+      setGcpFileName("");
+      setGcpMeta(null);
+      if (fileRef.current) fileRef.current.value = "";
       toast.success(`已添加 ${a.name}`, {
-        description: a.zones.length
-          ? `发现域名：${a.zones.join("、")}`
-          : "没有发现域名，检查 token 权限",
+        description:
+          a.kind === "gcp"
+            ? a.project
+              ? `项目：${a.project}`
+              : undefined
+            : a.zones.length
+              ? `发现域名：${a.zones.join("、")}`
+              : "没有发现域名，检查 token 权限",
       });
-      onAdded();
+      onAdded(a);
     } catch (e) {
       setError(e);
     } finally {
@@ -247,41 +356,90 @@ function AddAccount({
     }
   };
 
+  const canSave = Boolean(name && token.trim() && !fileError && !saving);
+
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader>
-          <DialogTitle>添加 Cloudflare 账号</DialogTitle>
+          <DialogTitle>添加厂商账号</DialogTitle>
         </DialogHeader>
         <div className="grid gap-4">
+          <Field label="厂商类型">
+            <Segmented
+              value={kind}
+              onChange={switchKind}
+              options={[
+                ["cloudflare", "Cloudflare"],
+                ["gcp", "GCP"],
+              ]}
+            />
+          </Field>
           <Field label="名称" htmlFor="acc-name">
             <Input
               id="acc-name"
               value={name}
-              onChange={(e) => setName(toName(e.target.value))}
+              onChange={(e) => {
+                setNameEdited(true);
+                setName(toName(e.target.value));
+              }}
             />
           </Field>
-          <Field
-            label="API token"
-            htmlFor="acc-token"
-            help={
-              <>
-                权限：Zone.DNS 编辑、Zone 读取；可选 Cloudflare Tunnel、Workers
-                Scripts、Cloudflare Pages、Workers Routes 编辑
-              </>
-            }
-          >
-            <Input
-              id="acc-token"
-              type="password"
-              autoComplete="off"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              className="font-mono"
-            />
-          </Field>
+          {kind === "cloudflare" ? (
+            <Field
+              label="API token"
+              htmlFor="acc-token"
+              help={
+                <>
+                  权限：Zone.DNS 编辑、Zone 读取；可选 Cloudflare Tunnel、Workers
+                  Scripts、Cloudflare Pages、Workers Routes 编辑
+                </>
+              }
+            >
+              <Input
+                id="acc-token"
+                type="password"
+                autoComplete="off"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                className="font-mono"
+              />
+            </Field>
+          ) : (
+            <Field label="服务账号密钥文件 (.json)" htmlFor="acc-gcp-file">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={fileRef}
+                  id="acc-gcp-file"
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={onFileChange}
+                  className="hidden"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => fileRef.current?.click()}
+                >
+                  <UploadIcon className="size-3.5" />
+                  选择 JSON 文件
+                </Button>
+                <span className="font-mono text-xs text-muted-foreground truncate">
+                  {gcpFileName || "未选择文件"}
+                </span>
+              </div>
+              {gcpMeta && (gcpMeta.project || gcpMeta.email) && (
+                <div className="mt-1 space-y-0.5 rounded-md border bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+                  {gcpMeta.project && <div>项目 {gcpMeta.project}</div>}
+                  {gcpMeta.email && <div className="truncate">{gcpMeta.email}</div>}
+                </div>
+              )}
+              {fileError && <p className="text-xs text-destructive">{fileError}</p>}
+            </Field>
+          )}
           {name && taken.includes(name) && (
-            <Notice kind="warn">会替换同名账号的 token</Notice>
+            <Notice kind="warn">会替换同名账号的凭证</Notice>
           )}
           <ErrorNote error={error} />
         </div>
@@ -289,7 +447,7 @@ function AddAccount({
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
-          <Button disabled={!name || !token.trim() || saving} onClick={save}>
+          <Button disabled={!canSave} onClick={save}>
             {saving ? "验证中…" : "保存"}
           </Button>
         </DialogFooter>

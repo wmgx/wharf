@@ -35,6 +35,7 @@ mod cert_status;
 mod cli_dist;
 mod cli_tunnel;
 mod clock;
+mod cloud;
 mod cloudflare_ips;
 mod compose_env;
 mod config_api;

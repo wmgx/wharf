@@ -21,7 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { ForceRemove } from "@/lib/planFlowState";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
 import { Picker, Segmented, serverOptions } from "./fields";
 import { bytes } from "./metrics";
 import { PlanFlow } from "./PlanFlow";
@@ -34,6 +34,7 @@ interface FlowRequest {
   /** 普通删除时，仅提供另开强制移除计划的入口。 */
   forceAlternative?: ForceRemove;
   protection?: ProtectionPlan["protection"];
+  cloud?: CloudPlanAction;
   serviceAction?: ServiceAction;
   allowArmed?: boolean;
   /** 执行成功后跳转到这里。 */
@@ -41,7 +42,10 @@ interface FlowRequest {
   /** 执行前可以"返回修改"：若为字符串则跳转回去；若为函数则在原地回调（保留表单草稿）。 */
   back?: string | (() => void);
   onApplied?: () => void;
+  onSettled?: () => void;
 }
+
+type Completion = Pick<FlowRequest, "title" | "onApplied" | "onSettled">;
 
 export interface Actions {
   plan: (req: FlowRequest) => void;
@@ -98,7 +102,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   const seq = useRef(0);
   const finishedIdsRef = useRef<Set<string>>(new Set());
   const succeededKeysRef = useRef<Set<number>>(new Set());
-  const [running, setRunning] = useState<{ runId: string; title: string; onApplied?: () => void } | null>(null);
+  const [running, setRunning] = useState<(Completion & { runId: string }) | null>(null);
 
   const refreshArmed = useCallback(() => {
     if (!status) return;
@@ -113,7 +117,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   }, [status, armed, refreshArmed]);
 
   const finished = useCallback(
-    (key: number, run: Run, title: string, onApplied?: () => void) => {
+    (key: number, run: Run, { title, onApplied, onSettled }: Completion) => {
       if (finishedIdsRef.current.has(run.run_id)) return;
       finishedIdsRef.current.add(run.run_id);
       if (finishedIdsRef.current.size > 100) {
@@ -123,6 +127,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       setRunning(null);
       refresh();
       refreshArmed();
+      onSettled?.();
       if (run.status === "succeeded") {
         succeededKeysRef.current.add(key);
         onApplied?.();
@@ -147,13 +152,13 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (open || !running) return;
-    const { runId, title, onApplied } = running;
+    const { runId } = running;
     let stop = false;
     const tick = async () => {
       if (stop) return;
       try {
         const run = await api.run(runId);
-        if (run.status !== "running") return finished(-1, run, title, onApplied);
+        if (run.status !== "running") return finished(-1, run, running);
       } catch {
         // 网络抖动，下次再试。
       }
@@ -269,11 +274,12 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                     onApplied: open.onApplied,
                   }))}
                   protection={open.protection}
+                  cloud={open.cloud}
                   serviceAction={open.serviceAction}
                   runId={open.runId}
                   allowArmed={open.allowArmed}
-                  onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied })}
-                  onFinished={open.readOnly ? undefined : (run) => finished(open.key, run, open.title, open.onApplied)}
+                  onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied, onSettled: open.onSettled })}
+                  onFinished={open.readOnly ? undefined : (run) => finished(open.key, run, open)}
                   onClose={close}
                   onBack={
                     open.back

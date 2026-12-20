@@ -188,6 +188,7 @@ impl BaselineScope {
     step: &Step,
   ) -> Option<()> {
     match step {
+      Step::Cloud { .. } => return None,
       Step::Protected { operation } => match operation.as_ref() {
         ProtectedOperation::Host { server, command } => {
           self.add("server", server);

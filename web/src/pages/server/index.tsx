@@ -1,4 +1,4 @@
-import { CompassIcon, PlusIcon } from "lucide-react";
+import { CloudIcon, CompassIcon, PlusIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { api } from "@/api";
@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { PlacementRecommendation } from "@/types";
+import { CloudServers } from "./cloud";
 import { ServerDetail } from "./detail";
 import { ResourceTop } from "./top";
 
@@ -67,7 +68,10 @@ export function Servers() {
   }, [searchParams, setSearchParams]);
 
   const params = new URLSearchParams(search);
-  const top = !name && params.get("view") === "top";
+  const view = !name ? params.get("view") : null;
+  const top = view === "top";
+  const cloud = view === "cloud";
+  const focusServer = cloud ? params.get("server") || undefined : undefined;
   const old = name ? undefined : OLD_TABS[params.get("tab") ?? ""];
 
   if (old) {
@@ -81,7 +85,7 @@ export function Servers() {
     );
   }
 
-  if (!name && !top && status?.servers.length) {
+  if (!name && !top && !cloud && status?.servers.length) {
     return (
       <Navigate
         to={`/servers/${encodeURIComponent(status.servers[0].name)}${searchParams.get("add") === "1" ? "?add=1" : ""}`}
@@ -99,20 +103,23 @@ export function Servers() {
         <AppSelect
           ariaLabel="切换服务器"
           className="h-9 min-w-0 flex-1 font-mono"
-          value={top ? "__top__" : (name ?? servers[0]?.name ?? "")}
+          value={top ? "__top__" : cloud ? "__cloud__" : (name ?? servers[0]?.name ?? "")}
           options={[
             ...servers.map((s) => ({
               value: s.name,
               label: s.name,
               hint: s.online ? "在线" : "离线",
             })),
+            { value: "__cloud__", label: "云服务器" },
             { value: "__top__", label: "资源排行" },
           ]}
           onValueChange={(v) =>
             guardedNavigate(
               v === "__top__"
                 ? "/servers?view=top"
-                : `/servers/${encodeURIComponent(v)}`,
+                : v === "__cloud__"
+                  ? "/servers?view=cloud"
+                  : `/servers/${encodeURIComponent(v)}`,
             )
           }
         />
@@ -136,7 +143,7 @@ export function Servers() {
                 </div>
               ))
             : servers.map((s) => {
-                const active = !top && s.name === name;
+                const active = !top && !cloud && s.name === name;
                 const svcCount = status.services.filter(
                   (v) => v.spec.server === s.name,
                 ).length;
@@ -193,12 +200,12 @@ export function Servers() {
                 );
               })}
         </div>
-        <div className="flex items-center justify-between gap-1 border-t px-2 h-11 shrink-0">
+        <div className="flex items-center justify-between gap-0.5 border-t px-1.5 h-11 shrink-0">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="text-muted-foreground px-2"
+            className="text-muted-foreground px-1.5"
             onClick={() => setAdding(true)}
           >
             <PlusIcon className="size-3.5" />
@@ -206,9 +213,19 @@ export function Servers() {
           </Button>
           <Button
             type="button"
+            variant={cloud ? "secondary" : "ghost"}
+            size="sm"
+            className={cn("px-1.5", !cloud && "text-muted-foreground")}
+            onClick={() => guardedNavigate("/servers?view=cloud")}
+          >
+            <CloudIcon className="size-3.5" />
+            云
+          </Button>
+          <Button
+            type="button"
             variant="ghost"
             size="sm"
-            className="text-muted-foreground px-2"
+            className="text-muted-foreground px-1.5"
             onClick={() => {
               setRecOpen(true);
               void loadRecommend();
@@ -221,7 +238,7 @@ export function Servers() {
             type="button"
             variant={top ? "secondary" : "ghost"}
             size="sm"
-            className="px-2"
+            className="px-1.5"
             onClick={() => guardedNavigate("/servers?view=top")}
           >
             排行
@@ -237,13 +254,23 @@ export function Servers() {
         )}
         {top ? (
           <ResourceTop servers={servers} />
+        ) : cloud ? (
+          <CloudServers focusServer={focusServer} />
         ) : name ? (
           <ServerDetail key={name} />
         ) : !status ? (
           <Skeleton className="h-64 rounded-xl" />
         ) : (
           <Empty
-            action={<Button onClick={() => setAdding(true)}>接入服务器</Button>}
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button onClick={() => setAdding(true)}>接入服务器</Button>
+                <Button variant="outline" onClick={() => guardedNavigate("/servers?view=cloud")}>
+                  <CloudIcon className="size-3.5" />
+                  云服务器
+                </Button>
+              </div>
+            }
           >
             还没有接入服务器
           </Empty>

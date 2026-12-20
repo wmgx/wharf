@@ -26,7 +26,8 @@ pub(crate) fn changed(
   old: IpAddr,
   new: IpAddr,
 ) {
-  if old == new || !is_public(new) {
+  // 换绑在独占锁内负责预验、修改和恢复，忽略这段时间的中间地址。
+  if old == new || !is_public(new) || state.locks.global_held() {
     return;
   }
   tokio::spawn(async move {

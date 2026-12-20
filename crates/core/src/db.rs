@@ -1708,12 +1708,13 @@ impl CredentialsKey {
     row: &AccountRow,
   ) -> Result<(), ApiError> {
     let token = self.encrypt("accounts", &row.name, &row.token)?;
-    conn
+    let changed = conn
       .execute(
         "INSERT INTO accounts (name, kind, token, zones, warnings, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (name) DO UPDATE SET kind = excluded.kind, token = excluded.token,
-           zones = excluded.zones, warnings = excluded.warnings, updated_at = excluded.updated_at",
+         ON CONFLICT (name) DO UPDATE SET token = excluded.token,
+           zones = excluded.zones, warnings = excluded.warnings, updated_at = excluded.updated_at
+         WHERE accounts.kind = excluded.kind",
         params![
           row.name,
           row.kind,
@@ -1724,6 +1725,11 @@ impl CredentialsKey {
         ],
       )
       .map_err(sql_err)?;
+    if changed == 0 {
+      return Err(ApiError::invalid(
+        "同名账号已属于其他厂商，请换一个名字",
+      ));
+    }
     Ok(())
   }
 

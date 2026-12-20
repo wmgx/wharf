@@ -6,6 +6,8 @@ license.workspace = true
 description = "厂商 API 封装：Cloudflare（DNS 记录、隧道、Workers / Pages）和 Tailscale（加入密钥）"
 
 [dependencies]
+aws-lc-rs = "=1.18.2"
+base64.workspace = true
 hex.workspace = true
 reqwest = { workspace = true, features = ["socks"] }
 wharf-api-types.workspace = true

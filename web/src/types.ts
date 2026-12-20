@@ -1,7 +1,16 @@
 // 和 crates/api-types 对应的类型，只写页面用到的字段。
 
 import type * as Gen from "./types.gen";
-export type { AclView, ExternalStatus, Limits, UsageRow } from "./types.gen";
+export type {
+  AclView,
+  CloudAddress,
+  CloudInstance,
+  CloudInventory,
+  CloudOptions,
+  ExternalStatus,
+  Limits,
+  UsageRow,
+} from "./types.gen";
 
 export type PrivateNetwork = "tailscale" | "overlay" | "lan";
 
@@ -33,7 +42,7 @@ export interface PrivateAddr {
   network: PrivateNetwork;
 }
 
-export interface AgentReport extends Pick<Gen.AgentReport, "public_ip" | "egress_info" | "docker_quota"> {
+export interface AgentReport extends Pick<Gen.AgentReport, "gcp" | "public_ip" | "egress_info" | "docker_quota"> {
   version: string;
   hostname: string;
   os: string;
@@ -362,15 +371,24 @@ export type DoctorCheck = Gen.DoctorCheck;
 export type RouteDiagnosis = Gen.RouteDiagnosis;
 export type DoctorReport = Gen.DoctorReport;
 
-export interface AccountView {
-  name: string;
-  kind: string;
-  /** 打码后的 token，例如 `abcd…wxyz`。 */
-  token: string;
-  zones: string[];
-  warnings?: string[];
-  updated_at: string;
-}
+export type AccountView = Gen.AccountView;
+
+export type CloudPlanAction =
+  | {
+      action: "rotate_ip";
+      account: string;
+      zone: string;
+      instance: string;
+      address?: string;
+    }
+  | {
+      action: "create";
+      account: string;
+      zone: string;
+      name: string;
+      machine_type: string;
+      subnet: string;
+    };
 
 export interface BookmarkSpec {
   title: string;

@@ -833,6 +833,11 @@ pub fn router(state: Arc<AppState>) -> Router {
       axum::routing::delete(remove_account),
     )
     .route("/api/accounts/{name}/discover", post(rediscover_account))
+    .route("/api/accounts/{name}/cloud", get(crate::cloud::inventory))
+    .route(
+      "/api/accounts/{name}/cloud/options",
+      get(crate::cloud::options),
+    )
     .route(
       "/api/accounts/{name}/edge",
       get(crate::edge_api::discover),
@@ -1383,31 +1388,14 @@ struct AddServer {
 
 const JOIN_TTL_HOURS: i64 = 24;
 
-async fn add_server(
-  State(s): State<Arc<AppState>>,
-  auth: Auth,
-  headers: HeaderMap,
-  Json(req): Json<AddServer>,
-) -> ApiResult<JoinInfo> {
-  auth.require(Perm::Admin)?;
-  validate_name("服务器", &req.name)?;
-  let image = match req.agent_image.as_deref().map(str::trim) {
-    Some(i) if !i.is_empty() && i != s.agent_image => {
-      Some(crate::join::check_image(i)?)
-    }
-    _ => None,
-  };
-  let core_url =
-    match req.core_url.as_deref().filter(|u| !u.trim().is_empty()) {
-      Some(u) => Some(crate::join::check_core_url(u)?),
-      None => None,
-    };
-  let token = auth::new_token().replacen("wh_", "wj_", 1);
-  let hash = auth::hash_token(&token);
-  let expires = Utc::now() + chrono::Duration::hours(JOIN_TTL_HOURS);
-  let name = req.name.clone();
-  let rejoin = req.rejoin;
-  let expires_ms = expires.timestamp_millis();
+pub(crate) async fn register_join(
+  s: &AppState,
+  name: String,
+  hash: String,
+  expires_ms: i64,
+  rejoin: bool,
+  only_new: bool,
+) -> Result<(), ApiError> {
   s.db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
@@ -1438,6 +1426,9 @@ async fn add_server(
         .optional()
         .map_err(sql_err)?
         .is_some();
+      if only_new && (exists || joined.is_some()) {
+        return Err(ApiError::new(ErrorCode::AlreadyExists,"服务器名称已被使用，未覆盖原有加入凭据"));
+      }
       if !exists {
         db::apply_write(
           &tx,
@@ -1458,7 +1449,40 @@ async fn add_server(
       .map_err(sql_err)?;
       tx.commit().map_err(sql_err)
     })
-    .await?;
+    .await
+}
+
+async fn add_server(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  headers: HeaderMap,
+  Json(req): Json<AddServer>,
+) -> ApiResult<JoinInfo> {
+  auth.require(Perm::Admin)?;
+  validate_name("服务器", &req.name)?;
+  let image = match req.agent_image.as_deref().map(str::trim) {
+    Some(i) if !i.is_empty() && i != s.agent_image => {
+      Some(crate::join::check_image(i)?)
+    }
+    _ => None,
+  };
+  let core_url =
+    match req.core_url.as_deref().filter(|u| !u.trim().is_empty()) {
+      Some(u) => Some(crate::join::check_core_url(u)?),
+      None => None,
+    };
+  let token = auth::new_token().replacen("wh_", "wj_", 1);
+  let hash = auth::hash_token(&token);
+  let expires = Utc::now() + chrono::Duration::hours(JOIN_TTL_HOURS);
+  register_join(
+    &s,
+    req.name.clone(),
+    hash,
+    expires.timestamp_millis(),
+    req.rejoin,
+    false,
+  )
+  .await?;
 
   let core_url = match core_url {
     Some(u) => Some(u),
@@ -3097,24 +3121,45 @@ fn mask(token: &str) -> String {
 }
 
 fn account_view(a: &db::AccountRow) -> AccountView {
+  let gcp = a.kind == "gcp";
   AccountView {
     name: a.name.clone(),
     kind: a.kind.clone(),
-    token: mask(&a.token),
+    project: if gcp {
+      wharf_providers::gcp::project(&a.token)
+    } else {
+      None
+    },
+    token: if gcp { "****".into() } else { mask(&a.token) },
     zones: a.zones.clone(),
     warnings: a.warnings.clone(),
     updated_at: to_time(a.updated_at),
   }
 }
 
+#[derive(Deserialize)]
+struct AccountsQuery {
+  #[serde(default)]
+  all: bool,
+}
+
 async fn list_accounts(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Query(query): Query<AccountsQuery>,
 ) -> ApiResult<Vec<AccountView>> {
   auth.require(Perm::Read)?;
   let accounts =
     s.db.call_credentials(|c, key| db::accounts(c, key)).await?;
-  Ok(Json(accounts.iter().map(account_view).collect()))
+  // 旧版页面和 CLI 直接取首个账号建隧道。
+  let all = query.all && crate::cloud::require_admin(&auth).is_ok();
+  Ok(Json(
+    accounts
+      .iter()
+      .filter(|a| all || a.kind == "cloudflare")
+      .map(account_view)
+      .collect(),
+  ))
 }
 
 #[derive(Deserialize)]
@@ -3135,8 +3180,17 @@ async fn discover(
 ) -> Result<wharf_providers::Discovery, ApiError> {
   let factory = wharf_providers::factory(kind).ok_or_else(|| {
     ApiError::invalid(format!("不支持的厂商类型 {kind}"))
-      .with_hint("P1 只支持 cloudflare")
+      .with_hint("支持 cloudflare 和 gcp")
   })?;
+  if kind == "gcp" {
+    return crate::cloud::read((factory.discover)(token.to_owned()))
+      .await;
+  }
+  if token.starts_with('{') || token.contains("PRIVATE KEY") {
+    return Err(ApiError::invalid(
+      "Cloudflare 只接受 API token，请检查厂商类型",
+    ));
+  }
   snapshot::with_timeout(
     "发现 zone",
     (factory.discover)(token.to_string()),
@@ -3151,6 +3205,12 @@ async fn save_account(
   token: String,
 ) -> Result<AccountView, ApiError> {
   let found = discover(&kind, &token).await?;
+  let _lock = (kind == "gcp")
+    .then(|| {
+      s.locks
+        .acquire(crate::locks::LockSpec::apply([]), "更新云账号")
+    })
+    .transpose()?;
   let row = db::AccountRow {
     name,
     kind,
@@ -3174,6 +3234,14 @@ async fn add_account(
 ) -> ApiResult<AccountView> {
   auth.require(Perm::Admin)?;
   validate_name("账号", &req.name)?;
+  if req.kind == "gcp" {
+    crate::cloud::require_admin(&auth)?;
+    if req.token.len() > 32 * 1024 {
+      return Err(
+        ApiError::invalid("Google Cloud 密钥文件过大").into(),
+      );
+    }
+  }
   let token = req.token.trim().to_string();
   if token.is_empty() {
     return Err(ApiError::invalid("token 为空").into());
@@ -3193,6 +3261,9 @@ async fn rediscover_account(
     accounts.into_iter().find(|a| a.name == name).ok_or_else(
       || ApiError::not_found(format!("账号 {name} 不存在")),
     )?;
+  if account.kind == "gcp" {
+    crate::cloud::require_admin(&auth)?;
+  }
   Ok(Json(
     save_account(&s, account.name, account.kind, account.token)
       .await?,
@@ -3273,14 +3344,24 @@ async fn remove_account(
     );
   }
   let db_name = name.clone();
+  let cloud = !snap.accounts.iter().any(|a| a.name == name);
+  let _lock = if cloud {
+    crate::cloud::require_admin(&auth)?;
+    Some(
+      s.locks
+        .acquire(crate::locks::LockSpec::apply([]), "删除云账号")?,
+    )
+  } else {
+    None
+  };
   let removed = s
     .db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
       let removed = tx
         .execute(
-          "DELETE FROM accounts WHERE name = ?1",
-          params![db_name],
+          "DELETE FROM accounts WHERE name = ?1 AND kind = ?2",
+          params![db_name, if cloud { "gcp" } else { "cloudflare" }],
         )
         .map_err(sql_err)?;
       tx.execute(
@@ -3292,7 +3373,7 @@ async fn remove_account(
       Ok(removed)
     })
     .await?;
-  if removed > 0 {
+  if removed > 0 && !cloud {
     crate::vendor_checks::forget_cloudflare(&s, &name).await;
   }
   let _ = snapshot::sync_runtime(&s.db).await;
@@ -3809,6 +3890,7 @@ async fn auto_update_now(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PlanInput {
+  Cloud(wharf_api_types::cloud::CloudPlan),
   ForceRemove(crate::force_remove::Request),
   Protected(wharf_api_types::protection::ProtectionPlan),
   Standard(Box<PlanRequest>),
@@ -3824,6 +3906,23 @@ async fn make_plan(
 ) -> ApiResult<Plan> {
   auth.require(Perm::Plan)?;
   let req = match input {
+    PlanInput::Cloud(req) => {
+      crate::cloud::require_admin(&auth)?;
+      if query.preview_secrets.is_some() {
+        return Err(ApiError::invalid("云操作不支持密钥预览").into());
+      }
+      let mut planned = crate::cloud::plan(&s, req).await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 云服务器 {}",
+        planned.plan.plan_id,
+        planned.plan.needs_confirm.join("、")
+      ));
+      if query.brief() {
+        planner::compact_plan(&mut planned.plan);
+      }
+      return Ok(Json(planned.plan));
+    }
     PlanInput::ForceRemove(req) => {
       if query.preview_secrets.is_some() {
         return Err(

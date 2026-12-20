@@ -277,7 +277,11 @@ pub(crate) async fn load_inner(
         core_server,
         api_via: db::setting(c, crate::egress::API_VIA)?,
         heartbeat_url: db::setting(c, "core.heartbeat_url")?,
-        accounts,
+        // 部署快照只供域名、隧道和边缘应用使用。云主机操作按需单独取凭据。
+        accounts: accounts
+          .into_iter()
+          .filter(|a| a.kind != "gcp")
+          .collect(),
         app_account_defaults: crate::app_accounts::defaults(c)?,
         app_account_names: {
           let mut stmt = c

@@ -164,7 +164,21 @@ fn collect(
     }
   }
   out.extend(passwords);
-  out.extend(accounts.iter().map(|row| row.token.clone()));
+  for account in accounts {
+    out.push(account.token.clone());
+    if account.kind == "gcp"
+      && let Ok(data) =
+        serde_json::from_str::<serde_json::Value>(&account.token)
+      && let Some(key) = data["private_key"].as_str()
+    {
+      out.extend(
+        key
+          .lines()
+          .filter(|line| line.len() >= 32)
+          .map(str::to_owned),
+      );
+    }
+  }
   for service in world.services.values() {
     out.extend(service_values(&service.spec));
   }

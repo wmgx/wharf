@@ -1,5 +1,5 @@
 import { ApiError } from "@/api";
-import type { Change, Plan, ProtectionPlan, Run, ServiceAction } from "@/types";
+import type { Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction } from "@/types";
 
 export interface ForceRemove {
   kind: "server" | "service" | "gateway" | "route" | "dns";
@@ -10,6 +10,7 @@ export interface PlanReqBody {
   changes?: Change[];
   force_remove?: ForceRemove;
   protection?: ProtectionPlan["protection"];
+  cloud?: CloudPlanAction;
   note?: string;
   fleet?: unknown;
   partial?: unknown;

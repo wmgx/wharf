@@ -310,6 +310,9 @@ pub enum AgentMsg {
   Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct AgentReport {
+  /// 云端身份与公网地址无关，重装同名实例时 ID 会变。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gcp: Option<crate::cloud::GcpIdentity>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub backup_repos: Option<std::collections::BTreeMap<String, u32>>,
   pub version: String,

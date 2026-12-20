@@ -44,6 +44,10 @@ wharf service show app --json
 wharf server list -q
 ```
 
+全局管理员可用 `wharf ops account list --json` 查看厂商账号。Google Cloud 服务账号 JSON 由用户在页面上传。用 `wharf server cloud list <账号> --json` 核对项目和关联实例，`wharf server cloud options <账号> [--zone <可用区>] --json` 查询可选配置。
+
+购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
+
 `--fields` 隐含 JSON，列表逐项取字段。`-q` 让列表每行只输出主键，计划和执行只输出 ID，等待静默。`-q` 与 JSON、筛选字段、分页和游标互斥。
 
 ## 部署和回滚计划
