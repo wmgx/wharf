@@ -9,6 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { HostInfo, ServerView, Status } from "@/types";
 import { ResourceNote } from "../service/note";
+import { GoogleServer } from "./cloud";
 import { parseUpstream, size, type Traffic } from "./format";
 
 export function Overview({
@@ -120,6 +121,7 @@ export function Overview({
       {info?.reboot_required && (
         <Notice kind="warn">装了需要重启才生效的系统更新</Notice>
       )}
+      {r?.gcp && <GoogleServer server={server} identity={r.gcp} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 items-start gap-4">
         <div className="lg:col-span-2 min-w-0 space-y-4 @container">

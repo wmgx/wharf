@@ -1,12 +1,13 @@
 import { CheckIcon, CopyIcon, GlobeIcon, LoaderIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { useActions } from "@/components/actions";
 import { Dot, Notice } from "@/components/common";
 import { DomainChips, Field, Picker } from "@/components/fields";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { useStatus } from "@/status";
 import type { CoreAddress, CoreAddresses, JoinInfo } from "@/types";
@@ -54,8 +55,13 @@ function addressOption(a: CoreAddress) {
   return { value: a.url, label: a.url, hint, disabled: blocked(a) };
 }
 
-/** 加服务器：选控制面地址，生成一条命令到目标机器上执行，等 agent 连上。 */
-export function AddServer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AddServer({ initial, onClose, children }: {
+  initial: "join" | "cloud";
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const [method, setMethod] = useState<string>(initial);
+  const [cloudOpened, setCloudOpened] = useState(initial === "cloud");
   const { status } = useStatus();
   const [name, setName] = useState("");
   const [core, setCore] = useState<CoreAddresses | null>(null);
@@ -69,7 +75,7 @@ export function AddServer({ open, onClose }: { open: boolean; onClose: () => voi
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (method !== "join") return;
     api
       .get<CoreAddresses>("/api/core/addresses")
       .catch(() => null)
@@ -79,15 +85,8 @@ export function AddServer({ open, onClose }: { open: boolean; onClose: () => voi
         setAddrs(c);
         setUrl((u) => u || c.find((a) => !blocked(a))?.url || CUSTOM);
       });
-  }, [open]);
+  }, [method]);
 
-  const close = () => {
-    onClose();
-    setName("");
-    setInfo(null);
-    setCopied(false);
-    setOpening(false);
-  };
   const existing = status?.servers.find((s) => s.name === name);
   const server = info ? status?.servers.find((s) => s.name === info.server) : undefined;
   const connected = !!server?.joined && server.online;
@@ -112,85 +111,100 @@ export function AddServer({ open, onClose }: { open: boolean; onClose: () => voi
   };
 
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && close()}>
-      <DialogContent aria-describedby={undefined} className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{info ? `加入 ${info.server}` : "加服务器"}</DialogTitle>
-        </DialogHeader>
-        {!info ? (
-          <>
-            <Field label="名字" htmlFor="server-name">
-              <Input id="server-name" autoFocus placeholder="server-2" value={name} onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ""))} />
-            </Field>
-            <Field label="控制面地址" htmlFor="core-url">
-              <Picker
-                id="core-url"
-                value={url}
-                options={[...addrs.map(addressOption), { value: CUSTOM, label: "其他地址" }]}
-                onChange={setUrl}
-              />
-              {url === CUSTOM && (
-                <Input className="mt-2 font-mono text-xs" placeholder="https://wharf.example.com" value={custom} onChange={(e) => setCustom(e.target.value)} />
-              )}
-              {!opening && !addrs.some((a) => a.kind === "route") && (
-                <Button variant="outline" size="xs" className="mt-2 w-fit" onClick={() => setOpening(true)}>
-                  <GlobeIcon />
-                  开放到公网
-                </Button>
-              )}
-            </Field>
-            {opening && core && <OpenPublic core={core} onDone={close} />}
-            <Field label="agent 镜像" htmlFor="agent-image">
-              <Input id="agent-image" className="font-mono text-xs" placeholder={core?.agent_image ?? "默认"} value={image} onChange={(e) => setImage(e.target.value)} />
-            </Field>
-            {existing?.joined && <Notice kind="warn">{name} 已加入，原来的 agent 会失效</Notice>}
-            <DialogFooter>
-              <Button variant="ghost" onClick={close}>
-                取消
-              </Button>
-              <Button disabled={!name || !coreUrl || busy} onClick={submit}>
-                {existing?.joined ? "重新生成" : "生成命令"}
-              </Button>
-            </DialogFooter>
-          </>
-        ) : (
-          <>
-            <div className="relative">
-              <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 pr-11 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">{command}</pre>
-              <Button variant="ghost" size="icon-xs" className="absolute top-2 right-2" aria-label="复制" onClick={copy}>
-                {copied ? <CheckIcon /> : <CopyIcon />}
-              </Button>
-            </div>
-            <div className="flex items-center gap-2 text-sm">
-              {connected ? (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent aria-describedby={undefined} className="w-full gap-0 overflow-hidden sm:max-w-md">
+        <SheetHeader className="border-b px-5 py-4">
+          <SheetTitle>{info ? `加入 ${info.server}` : "添加服务器"}</SheetTitle>
+        </SheetHeader>
+        <Tabs value={method} onValueChange={(next) => {
+          setMethod(next);
+          if (next === "cloud") setCloudOpened(true);
+        }} className="flex-1 min-h-0 gap-0">
+          {!info && (
+            <TabsList className="px-2 shrink-0">
+              <TabsTrigger disabled={busy} value="cloud">新建云服务器</TabsTrigger>
+              <TabsTrigger value="join">接入已有机器</TabsTrigger>
+            </TabsList>
+          )}
+          <TabsContent value="cloud" forceMount className="min-h-0 flex flex-col data-[state=inactive]:hidden">
+            {cloudOpened && children}
+          </TabsContent>
+          <TabsContent value="join" className="min-h-0 flex flex-col">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+              {!info ? (
                 <>
-                  <Dot tone="ok" />
-                  已连接
-                  {server?.report && (
-                    <span className="text-muted-foreground">
-                      · {server.report.hostname} · {server.report.os}/{server.report.arch}
-                      {server.report.docker_version ? ` · Docker ${server.report.docker_version}` : ""}
-                    </span>
-                  )}
+                  <Field label="服务器名称" htmlFor="server-name">
+                    <Input id="server-name" autoFocus placeholder="server-2" value={name} onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ""))} />
+                  </Field>
+                  <Field label="控制面地址" htmlFor="core-url">
+                    <Picker
+                      id="core-url"
+                      value={url}
+                      options={[...addrs.map(addressOption), { value: CUSTOM, label: "其他地址" }]}
+                      onChange={setUrl}
+                    />
+                    {url === CUSTOM && (
+                      <Input className="mt-2 font-mono text-xs" placeholder="https://wharf.example.com" value={custom} onChange={(e) => setCustom(e.target.value)} />
+                    )}
+                    {!opening && !addrs.some((a) => a.kind === "route") && (
+                      <Button variant="outline" size="xs" className="mt-2 w-fit" onClick={() => setOpening(true)}>
+                        <GlobeIcon />
+                        开放到公网
+                      </Button>
+                    )}
+                  </Field>
+                  {opening && core && <OpenPublic core={core} onDone={onClose} />}
+                  <Field label="agent 镜像" htmlFor="agent-image">
+                    <Input id="agent-image" className="font-mono text-xs" placeholder={core?.agent_image ?? "默认"} value={image} onChange={(e) => setImage(e.target.value)} />
+                  </Field>
+                  {existing?.joined && <Notice kind="warn">{name} 已加入，原来的 agent 会失效</Notice>}
                 </>
               ) : (
                 <>
-                  <LoaderIcon className="size-3.5 animate-spin text-muted-foreground" />
-                  <span className="text-muted-foreground">
-                    等待连接 · 命令 {new Date(info.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })} 前有效
-                  </span>
+                  <div className="relative">
+                    <pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 pr-11 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">{command}</pre>
+                    <Button variant="ghost" size="icon-xs" className="absolute top-2 right-2" aria-label="复制" onClick={copy}>
+                      {copied ? <CheckIcon /> : <CopyIcon />}
+                    </Button>
+                  </div>
+                  <div className="flex items-center gap-2 text-sm">
+                    {connected ? (
+                      <>
+                        <Dot tone="ok" />
+                        已连接
+                        {server?.report && (
+                          <span className="text-muted-foreground">
+                            · {server.report.hostname} · {server.report.os}/{server.report.arch}
+                            {server.report.docker_version ? ` · Docker ${server.report.docker_version}` : ""}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <LoaderIcon className="size-3.5 animate-spin text-muted-foreground" />
+                        <span className="text-muted-foreground">
+                          等待连接 · 命令 {new Date(info.expires_at).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })} 前有效
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </>
               )}
             </div>
-            <DialogFooter>
-              <Button variant={connected ? "default" : "ghost"} onClick={close}>
-                {connected ? "完成" : "关闭"}
+            <SheetFooter className="flex-row justify-end border-t px-5">
+              <Button variant={connected ? "default" : "ghost"} onClick={onClose}>
+                {connected ? "完成" : info ? "关闭" : "取消"}
               </Button>
-            </DialogFooter>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
+              {!info && (
+                <Button disabled={!name || !coreUrl || busy} onClick={submit}>
+                  {existing?.joined ? "重新生成" : "生成命令"}
+                </Button>
+              )}
+            </SheetFooter>
+          </TabsContent>
+        </Tabs>
+      </SheetContent>
+    </Sheet>
   );
 }
 

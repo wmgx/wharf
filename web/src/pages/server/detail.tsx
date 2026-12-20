@@ -1,4 +1,4 @@
-import { CloudIcon, FileTextIcon, PlusIcon } from "lucide-react";
+import { FileTextIcon, PlusIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, usePoll } from "@/api";
@@ -122,7 +122,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const { status } = useStatus();
   const actions = useActions();
   const nav = useNavigate();
-  const { guardedNavigate, setNewService, setActiveDraft } = useShell();
+  const { setNewService, setActiveDraft } = useShell();
   const [params, setParams] = useSearchParams();
 
   const rawTab = params.get("tab");
@@ -312,15 +312,6 @@ function ServerDetailBody({ server }: { server: ServerView }) {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => guardedNavigate(`/servers?view=cloud&server=${encodeURIComponent(server.name)}`)}
-              >
-                <CloudIcon className="size-3.5" />
-                云服务器
-              </Button>
               <Button
                 type="button"
                 size="sm"

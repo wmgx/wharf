@@ -3,6 +3,7 @@ import { ArrowLeftIcon, CheckIcon, CircleIcon, EllipsisIcon, LoaderIcon, MinusIc
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, usePoll } from "@/api";
+import { CreatePrice, RotatePrice } from "@/components/CloudPrice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -376,6 +377,12 @@ export function PlanFlow({
 
       {plan && stage === "review" && (
         <>
+          {cloud?.action === "create" && plan.items.some((item) => item.layer === "cloud" && item.action === "create") && (
+            <CreatePrice zone={cloud.zone} machine={cloud.machine_type} />
+          )}
+          {cloud?.action === "rotate_ip" && plan.items.length > 0 && (
+            <RotatePrice zone={cloud.zone} reuse={!!cloud.address} />
+          )}
           <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={Boolean(forceRemove || cloud || preparedPlan || undoPlanId || changes?.length === 0)} />
           {(undoPlanId || preparedPlan) && plan.note && (
             <div className="text-xs text-muted-foreground">{plan.note}</div>
