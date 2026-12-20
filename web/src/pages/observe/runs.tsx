@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import { RotateCcwIcon, SearchIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -29,7 +29,7 @@ function durationText(from?: string, to?: string): string {
 
 type RunFilter = "all" | Run["status"];
 
-export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
+export function ObserveRunsPanel() {
   const actions = useActions();
   const { data, error, refresh } = usePoll<Run[]>("/api/runs?limit=100", 5000);
   const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);
@@ -70,43 +70,10 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
     }
   };
 
+  const hasFilters = filter !== "all" || query.trim() !== "";
+
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {navigation}
-        {undo?.available && !undo.already_undone && (
-          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 md:w-auto md:flex-1 md:max-w-lg text-meta text-muted-foreground">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span className="shrink-0">最近配置变更</span>
-                <Tip text={[undo.run_id, undo.actor, ...(undo.summary ?? [])].filter(Boolean).join(" · ")}>
-                  <button className="truncate text-left text-foreground hover:underline" disabled={!undo.run_id} onClick={() => undo.run_id && actions.view(undo.run_id, "最近可撤回执行")}>
-                    {undo.summary?.join("、") || undo.run_id}
-                    {undo.actor && <span className="ml-2 text-muted-foreground">{undo.actor}</span>}
-                  </button>
-                </Tip>
-              </div>
-              {undoReason && <div className="text-xs text-warning">{undoReason}</div>}
-            </div>
-            {undo.plan_id && !undoReason && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => actions.plan({
-                  title: "预览回滚计划",
-                  undoPlanId: undo.plan_id!,
-                  onSettled: () => { refreshUndo(); refresh(); },
-                })}
-              >
-                <RotateCcwIcon className="size-3.5" />
-                预览回滚
-              </Button>
-            )}
-          </div>
-        )}
-      </div>
-
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative w-full sm:w-72">
           <SearchIcon className="size-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -129,7 +96,59 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
             ["cancelled", "已取消"],
           ]}
         />
+        {hasFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setFilter("all");
+              setQuery("");
+            }}
+            className="h-8 px-2 text-body text-muted-foreground hover:text-foreground cursor-pointer"
+          >
+            清除筛选
+          </button>
+        )}
       </div>
+
+      {undo?.available && !undo.already_undone && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/40 px-4 py-2.5 text-body">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+              <span className="shrink-0 text-meta text-muted-foreground">最近配置变更</span>
+              <Tip text={[undo.run_id, undo.actor, ...(undo.summary ?? [])].filter(Boolean).join(" · ")}>
+                <button
+                  type="button"
+                  className="min-w-0 truncate text-left font-medium text-foreground hover:text-primary hover:underline underline-offset-2 disabled:pointer-events-none cursor-pointer"
+                  disabled={!undo.run_id}
+                  onClick={() => undo.run_id && actions.view(undo.run_id, "最近可撤回执行")}
+                >
+                  {undo.summary?.join("、") || undo.run_id}
+                </button>
+              </Tip>
+              {undo.actor && (
+                <span className="shrink-0 text-meta text-muted-foreground">{undo.actor}</span>
+              )}
+            </div>
+            {undoReason && <div className="mt-0.5 text-meta text-warning">{undoReason}</div>}
+          </div>
+          {undo.plan_id && !undoReason && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={() => actions.plan({
+                title: "预览回滚计划",
+                undoPlanId: undo.plan_id!,
+                onSettled: () => { refreshUndo(); refresh(); },
+              })}
+            >
+              <RotateCcwIcon className="size-3.5" />
+              预览回滚
+            </Button>
+          )}
+        </div>
+      )}
 
       <ErrorNote error={error} />
 

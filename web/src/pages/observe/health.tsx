@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { DownloadIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
-import { useSearchParams } from "react-router-dom";
 import { usePoll } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, ago } from "@/components/common";
@@ -107,7 +106,6 @@ const CERT_SOURCE_LABEL: Record<CertBoardItem["source"], string> = {
 
 export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
   const { guardedNavigate } = useShell();
-  const [, setSp] = useSearchParams();
 
   // 1. Doctor 健康体检
   const {
@@ -168,18 +166,6 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
 
   return (
     <div className="space-y-4">
-      <Segmented
-        value={tab}
-        onChange={(v) => setSp({ tab: v })}
-        options={[
-          ["health", "健康体检"],
-          ["resources", "资源排行"],
-          ["certificates", "证书"],
-          ["uptime", "可用率"],
-          ["report", "运维报告"],
-        ]}
-      />
-
       {tab === "health" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
