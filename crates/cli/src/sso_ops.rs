@@ -1,6 +1,6 @@
 //! 统一登录（SSO / OIDC / 代登录）运维命令与 `wharf route sso` 增强参数。
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -10,9 +10,10 @@ use wharf_api_types::{
     LoginSpec, OidcClaimScalar, OidcClaimValue, SsoMode, SsoSpec,
   },
   view::{
-    OidcLogEntry, OidcRevokeResult, OidcRotateRequest,
-    OidcRotateResult, OidcView, SsoRefreshResult, SsoTestAllResult,
-    SsoTestRequest, SsoTestResult,
+    OidcClientView, OidcLogEntry, OidcRevokeResult,
+    OidcRotateRequest, OidcRotateResult, OidcStandaloneClientRequest,
+    OidcView, SsoRefreshResult, SsoTestAllResult, SsoTestRequest,
+    SsoTestResult,
   },
 };
 
@@ -26,10 +27,61 @@ const MIN_SESSION_MAX_AGE_SECS: u64 = 60;
 const MAX_SESSION_MAX_AGE_SECS: u64 = 30 * 86_400;
 const MIN_STEP_UP_MAX_AGE_SECS: u64 = 60;
 const MAX_STEP_UP_MAX_AGE_SECS: u64 = 86_400;
+const MIN_ACCESS_TOKEN_TTL_SECS: u64 = 60;
+const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3600;
 const MAX_ROTATE_GRACE_SECS: u64 = 7 * 86_400;
 
 #[derive(Subcommand)]
 pub enum SsoOidcCmd {
+  /// 新增不绑定域名的独立 OIDC 客户端（默认公开客户端 PKCE，access_token 有效期 5 分钟）。
+  Add {
+    client_id: String,
+    /// 允许的回调地址（可重复，支持自定义协议、https 或本机回环 http）。
+    #[arg(long = "redirect", required = true)]
+    redirect: Vec<String>,
+    /// 可选备注名。
+    #[arg(long)]
+    name: Option<String>,
+    /// access_token 有效期（如 5m、10m、1h，范围 60 秒到 1 小时，默认 5m）。
+    #[arg(long)]
+    ttl: Option<String>,
+    /// 改为机密客户端（派生 client_secret，不强制 PKCE）。
+    #[arg(long)]
+    confidential: bool,
+    /// 自定义 claim（KEY=VALUE，可重复）。
+    #[arg(long = "claim", value_name = "KEY=VALUE")]
+    claim: Vec<String>,
+  },
+  /// 修改独立 OIDC 客户端配置。
+  Edit {
+    client_id: String,
+    /// 替换回调地址（可重复；不传则保持原回调）。
+    #[arg(long = "redirect")]
+    redirect: Vec<String>,
+    /// 设置备注名。
+    #[arg(long, conflicts_with = "clear_name")]
+    name: Option<String>,
+    /// 清除备注名。
+    #[arg(long)]
+    clear_name: bool,
+    /// access_token 有效期（如 5m、10m、1h，范围 60 秒到 1 小时）。
+    #[arg(long)]
+    ttl: Option<String>,
+    /// 改为公开客户端（PKCE，无密钥）。
+    #[arg(long, conflicts_with = "confidential")]
+    public_client: bool,
+    /// 改为机密客户端（有密钥）。
+    #[arg(long)]
+    confidential: bool,
+    /// 追加或覆盖自定义 claim（KEY=VALUE，可重复）。
+    #[arg(long = "claim", value_name = "KEY=VALUE")]
+    claim: Vec<String>,
+    /// 清空全部自定义 claims。
+    #[arg(long)]
+    clear_claims: bool,
+  },
+  /// 删除独立 OIDC 客户端并吊销其现有令牌。
+  Rm { client_id: String },
   /// 查看最近 20 条脱敏的 OIDC 失败调试日志（不含密钥、令牌和授权码）。
   Logs {
     /// 只查看该域名的 OIDC 失败日志。
@@ -81,6 +133,12 @@ pub struct RouteSsoExtraArgs {
   /// 清空该 OIDC 应用的全部自定义 claims。
   #[arg(long, conflicts_with_all = ["add_claim", "rm_claim"])]
   pub clear_claims: bool,
+  /// 按域名覆写 OIDC access_token 有效期（如 5m、15m、1h，范围 60 秒到 1 小时）。
+  #[arg(long, conflicts_with = "unset_access_token_ttl")]
+  pub access_token_ttl: Option<String>,
+  /// 清除 OIDC access_token 有效期覆写，恢复默认 1 小时。
+  #[arg(long)]
+  pub unset_access_token_ttl: bool,
   /// 代登录定期巡检间隔（整小时，如 6h、1d、7d，范围 1h 到 168h）。
   #[arg(long, conflicts_with = "unset_check_every")]
   pub check_every: Option<String>,
@@ -102,6 +160,8 @@ impl RouteSsoExtraArgs {
       || !self.add_claim.is_empty()
       || !self.rm_claim.is_empty()
       || self.clear_claims
+      || self.access_token_ttl.is_some()
+      || self.unset_access_token_ttl
       || self.check_every.is_some()
       || self.unset_check_every
   }
@@ -112,6 +172,8 @@ impl RouteSsoExtraArgs {
       || !self.add_claim.is_empty()
       || !self.rm_claim.is_empty()
       || self.clear_claims
+      || self.access_token_ttl.is_some()
+      || self.unset_access_token_ttl
   }
 
   pub fn has_login_edits(&self) -> bool {
@@ -178,6 +240,17 @@ pub fn parse_check_every_hours(raw: &str) -> Result<u16, ApiError> {
   Ok((secs / 3600) as u16)
 }
 
+fn parse_access_token_ttl(raw: &str) -> Result<u64, ApiError> {
+  parse_duration_range(
+    raw,
+    MIN_ACCESS_TOKEN_TTL_SECS,
+    MAX_ACCESS_TOKEN_TTL_SECS,
+    "access_token 有效期须在 1 分钟到 1 小时之间",
+  )
+  .map(|d| d.as_secs())
+  .map_err(ApiError::invalid)
+}
+
 pub fn apply_route_sso_extra(
   sso: &mut SsoSpec,
   extra: &RouteSsoExtraArgs,
@@ -234,6 +307,11 @@ pub fn apply_route_sso_extra(
     for raw in &extra.add_claim {
       let (k, v) = parse_claim_kv(raw)?;
       oidc.claims.insert(k, v);
+    }
+    if extra.unset_access_token_ttl {
+      oidc.access_token_ttl_secs = None;
+    } else if let Some(raw) = &extra.access_token_ttl {
+      oidc.access_token_ttl_secs = Some(parse_access_token_ttl(raw)?);
     }
   }
   if extra.has_login_edits() {
@@ -305,6 +383,15 @@ pub async fn run_oidc(
         for client in &v.clients {
           let secret_text = if client.public_client {
             "公开客户端（PKCE，无密钥）".to_string()
+          } else if client.secret_ref.is_empty() {
+            if client.secret_version > 0 {
+              format!(
+                "机密客户端（v{}，页面查看密钥）",
+                client.secret_version
+              )
+            } else {
+              "机密客户端（页面查看密钥）".to_string()
+            }
           } else if client.secret_version > 0 {
             format!(
               "密钥 {}（v{}）",
@@ -313,11 +400,25 @@ pub async fn run_oidc(
           } else {
             format!("密钥 {}", client.secret_ref)
           };
+          let ttl_text = client
+            .access_token_ttl_secs
+            .map(|s| format!("  令牌 {}", format_secs_short(s)))
+            .unwrap_or_default();
+          let kind_text =
+            if client.standalone { "  独立" } else { "" };
+          let name_text = client
+            .name
+            .as_deref()
+            .map(|n| format!("（{n}）"))
+            .unwrap_or_default();
           println!(
-            "{}  {}{}{}",
+            "{}{}  {}{}{}{}{}",
             client.client_id,
+            name_text,
             secret_text,
+            kind_text,
             if client.public { "  公开站点" } else { "" },
+            ttl_text,
             if client.active_refresh_tokens > 0 {
               format!(
                 "  离线令牌 {} 个",
@@ -345,6 +446,152 @@ pub async fn run_oidc(
             println!("    自定义 claims：{}", pairs.join("，"));
           }
         }
+      });
+      Ok(())
+    }
+    Some(SsoOidcCmd::Add {
+      client_id,
+      redirect,
+      name,
+      ttl,
+      confidential,
+      claim,
+    }) => {
+      let id = wharf_api_types::normalize_host(&client_id);
+      let ttl_secs =
+        ttl.as_deref().map(parse_access_token_ttl).transpose()?;
+      let mut claims = BTreeMap::new();
+      for raw in &claim {
+        let (k, v) = parse_claim_kv(raw)?;
+        claims.insert(k, v);
+      }
+      let req = OidcStandaloneClientRequest {
+        client_id: Some(id),
+        name,
+        redirect_uris: redirect,
+        public_client: Some(!confidential),
+        access_token_ttl_secs: ttl_secs,
+        claims,
+      };
+      let res: OidcClientView =
+        c.post("/api/oidc/clients", &req).await?;
+      out(j, &res, |item| {
+        let ttl_text = item
+          .access_token_ttl_secs
+          .map(format_secs_short)
+          .unwrap_or_else(|| "5 分钟".into());
+        println!(
+          "已创建独立 OIDC 客户端 {}（{}，access_token 有效期 {}）",
+          item.client_id,
+          if item.public_client {
+            "公开 PKCE"
+          } else {
+            "机密"
+          },
+          ttl_text
+        );
+        for uri in &item.redirect_uris {
+          println!("  回调 {uri}");
+        }
+      });
+      Ok(())
+    }
+    Some(SsoOidcCmd::Edit {
+      client_id,
+      redirect,
+      name,
+      clear_name,
+      ttl,
+      public_client,
+      confidential,
+      claim,
+      clear_claims,
+    }) => {
+      let id = wharf_api_types::normalize_host(&client_id);
+      let view: OidcView = c.get("/api/oidc").await?;
+      let Some(cur) =
+        view.clients.into_iter().find(|item| item.client_id == id)
+      else {
+        return Err(
+          ApiError::not_found(format!(
+            "独立 OIDC 客户端 {id} 不存在"
+          ))
+          .into(),
+        );
+      };
+      if !cur.standalone {
+        return Err(
+          ApiError::invalid(format!(
+            "{id} 是域名路由客户端，请用 wharf route sso {id} 修改"
+          ))
+          .into(),
+        );
+      }
+      let next_name =
+        if clear_name { None } else { name.or(cur.name) };
+      let next_redirects = if redirect.is_empty() {
+        cur.redirect_uris
+      } else {
+        redirect
+      };
+      let next_public = if public_client {
+        true
+      } else if confidential {
+        false
+      } else {
+        cur.public_client
+      };
+      let next_ttl = match ttl {
+        Some(raw) => Some(parse_access_token_ttl(&raw)?),
+        None => cur.access_token_ttl_secs,
+      };
+      let mut next_claims = if clear_claims {
+        BTreeMap::new()
+      } else {
+        cur.claims
+      };
+      for raw in &claim {
+        let (k, v) = parse_claim_kv(raw)?;
+        next_claims.insert(k, v);
+      }
+      let req = OidcStandaloneClientRequest {
+        client_id: None,
+        name: next_name,
+        redirect_uris: next_redirects,
+        public_client: Some(next_public),
+        access_token_ttl_secs: next_ttl,
+        claims: next_claims,
+      };
+      let res: OidcClientView = c
+        .put(&format!("/api/oidc/clients/{}", seg(&id)), &req)
+        .await?;
+      out(j, &res, |item| {
+        let ttl_text = item
+          .access_token_ttl_secs
+          .map(format_secs_short)
+          .unwrap_or_else(|| "5 分钟".into());
+        println!(
+          "已更新独立 OIDC 客户端 {}（{}，access_token 有效期 {}）",
+          item.client_id,
+          if item.public_client {
+            "公开 PKCE"
+          } else {
+            "机密"
+          },
+          ttl_text
+        );
+      });
+      Ok(())
+    }
+    Some(SsoOidcCmd::Rm { client_id }) => {
+      let id = wharf_api_types::normalize_host(&client_id);
+      let res: OidcRevokeResult =
+        c.delete(&format!("/api/oidc/clients/{}", seg(&id))).await?;
+      out(j, &res, |r| {
+        println!(
+          "已删除独立 OIDC 客户端 {}（吊销刷新令牌 {} 个，待换授权码 {} 个）",
+          r.client_id, r.revoked_tokens, r.revoked_codes
+        );
       });
       Ok(())
     }
@@ -632,6 +879,52 @@ mod tests {
         ..
       }) if hostname == "app.example.test"
     ));
+    let c_add = crate::Cli::try_parse_from([
+      "wharf",
+      "sso",
+      "oidc",
+      "add",
+      "notes-app",
+      "--redirect",
+      "notesapp://oauth/callback",
+      "--name",
+      "笔记",
+      "--ttl",
+      "5m",
+    ])
+    .unwrap();
+    assert!(matches!(
+      c_add.command,
+      crate::Command::Sso(crate::SsoCmd::Oidc {
+        action: Some(SsoOidcCmd::Add {
+          ref client_id,
+          ref redirect,
+          name: Some(ref n),
+          ttl: Some(ref t),
+          confidential: false,
+          ..
+        }),
+        ..
+      }) if client_id == "notes-app"
+        && redirect.as_slice() == ["notesapp://oauth/callback"]
+        && n == "笔记"
+        && t == "5m"
+    ));
+    let c_rm = crate::Cli::try_parse_from([
+      "wharf",
+      "sso",
+      "oidc",
+      "rm",
+      "notes-app",
+    ])
+    .unwrap();
+    assert!(matches!(
+      c_rm.command,
+      crate::Command::Sso(crate::SsoCmd::Oidc {
+        action: Some(SsoOidcCmd::Rm { ref client_id }),
+        ..
+      }) if client_id == "notes-app"
+    ));
     let c6 = crate::Cli::try_parse_from([
       "wharf",
       "sso",
@@ -686,6 +979,7 @@ mod tests {
       step_up: true,
       step_up_max_age: Some("15m".into()),
       public_client: true,
+      access_token_ttl: Some("5m".into()),
       add_claim: vec![
         "role=admin".into(),
         r#"groups=["ops","dev"]"#.into(),
@@ -699,6 +993,7 @@ mod tests {
     assert_eq!(oidc_sso.step_up_max_age_secs, Some(900));
     let oidc = oidc_sso.oidc.as_ref().unwrap();
     assert!(oidc.public_client);
+    assert_eq!(oidc.access_token_ttl_secs, Some(300));
     assert_eq!(
       oidc.claims["role"],
       OidcClaimValue::Scalar(OidcClaimScalar::Text("admin".into()))

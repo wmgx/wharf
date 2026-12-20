@@ -2947,6 +2947,15 @@ pub struct OidcClientView {
   /// 该应用当前有效的离线刷新令牌数量。
   #[serde(default)]
   pub active_refresh_tokens: usize,
+  /// 是否为不绑定域名的独立 OIDC 客户端。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub standalone: bool,
+  /// 独立客户端的可选备注名。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  /// 签发的 access_token 有效期（秒）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_token_ttl_secs: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct OidcSettingsRequest {
@@ -2993,6 +3002,31 @@ pub struct OidcRevokeResult {
   pub client_id: String,
   pub revoked_tokens: usize,
   pub revoked_codes: usize,
+}
+/// `POST /api/oidc/clients` 与 `PUT /api/oidc/clients/{id}` 请求体（独立 OIDC 客户端）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OidcStandaloneClientRequest {
+  /// 新建时必填的 client_id；更新时可省略，默认以路径参数为准。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_id: Option<String>,
+  /// 可选备注名。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  /// 允许的回调地址（1 到 10 个，支持自定义协议、https 或本机回环 http）。
+  pub redirect_uris: Vec<String>,
+  /// 是否为公开客户端（无 client_secret，强制 PKCE S256）；为空时默认 true。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub public_client: Option<bool>,
+  /// 签发的 access_token 有效期（秒，60 到 3600）；为空时默认 300 秒（5 分钟）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_token_ttl_secs: Option<u64>,
+  /// 按应用自定义的固定 claims。
+  #[serde(
+    default,
+    skip_serializing_if = "std::collections::BTreeMap::is_empty"
+  )]
+  pub claims:
+    std::collections::BTreeMap<String, crate::spec::OidcClaimValue>,
 }
 
 /// 门禁访问凭证；列表不包含明文或哈希。

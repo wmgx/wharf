@@ -37,6 +37,8 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::OidcRotateRequest>();
   let _ = generator.subschema_for::<view::OidcRotateResult>();
   let _ = generator.subschema_for::<view::OidcRevokeResult>();
+  let _ =
+    generator.subschema_for::<view::OidcStandaloneClientRequest>();
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();
