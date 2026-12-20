@@ -152,6 +152,7 @@ pub(crate) async fn check_entry(
             server: gateway.into(),
             addr,
             plain: true,
+            ..Default::default()
           }],
         },
         Duration::from_secs(6),

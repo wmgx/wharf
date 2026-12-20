@@ -69,17 +69,50 @@ pub struct NetworkView {
   pub tailnet_relays: Vec<crate::external::TailnetRelay>,
 }
 
+/// 链路质量探测路径。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPath {
+  /// 两台机器经内网/组网地址互通。
+  #[default]
+  Private,
+  /// 至少一端未接入组网，经公网地址测速（不影响直连/隧道决策）。
+  Public,
+}
+
+impl LinkPath {
+  pub fn is_private(&self) -> bool {
+    matches!(self, Self::Private)
+  }
+}
+
 /// 一个方向的链路质量。历史曲线：`GET /api/metrics?subject=<from>><to>&names=link.ms,link.loss`。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
   pub from: String,
   pub to: String,
-  /// TCP 建连平均耗时（毫秒），全部失败时为空。
+  /// 建连或回包平均耗时（毫秒），全部失败时为空。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub ms: Option<f64>,
   /// 丢包率，0 到 100。
   pub loss: f64,
   pub at: DateTime<Utc>,
+  /// 探测路径：默认内网，公网测速为 `public`。
+  #[serde(default, skip_serializing_if = "LinkPath::is_private")]
+  pub path: LinkPath,
+  /// 公网测速实际使用的方式（如 `"tcp:443"`、`"icmp"`）；内网为空。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub via: Option<String>,
 }
 
 /// 中转建议：`from` → `via` → `to` 比直连好。

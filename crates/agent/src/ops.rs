@@ -2437,6 +2437,7 @@ esac
       server: "s2".into(),
       addr: addr.to_string(),
       plain: false,
+      ..Default::default()
     };
     let ops_to_cancel = [
       AgentOp::Probe {

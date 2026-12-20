@@ -191,7 +191,7 @@ function build(status: Status, net: NetworkView | null): { nodes: Node[]; edges:
   });
 
   const known = new Set(status.servers.map((s) => s.name));
-  (net ? pairs(net) : []).filter((p) => p.tone !== "idle" && known.has(p.a) && known.has(p.b)).forEach((p, i) => {
+  (net ? pairs(net) : []).filter((p) => p.tone !== "idle" && p.ab.path !== "public" && p.ba.path !== "public" && known.has(p.a) && known.has(p.b)).forEach((p, i) => {
     const order = { bad: 0, warn: 1, idle: 2, ok: 3 };
     const worst = order[p.ab.tone] <= order[p.ba.tone] ? p.ab : p.ba;
     const metrics = net?.links?.filter((l) => (l.from === p.a && l.to === p.b) || (l.from === p.b && l.to === p.a)).map((l) => l.ms).filter((v): v is number => v != null) ?? [];

@@ -14,6 +14,8 @@ use tokio::{
 use wharf_api_types::{agent::ProbeTarget, gateway_http::inspect};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 公网探测选路单次超时：快速判断端口或 ICMP 是否可达，避免全不可达时拖慢整轮测速。
+const SELECT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 连通性探测单次超时与重试：DERP 中继高延迟加偶发丢包时，TCP 重传会超过 3 秒。
 const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE_ATTEMPTS: usize = 2;
@@ -124,28 +126,175 @@ pub async fn quality(
   count: u8,
 ) -> Vec<wharf_api_types::agent::LinkSample> {
   let count = count.clamp(1, 30);
-  futures_util::future::join_all(targets.iter().map(|t| async move {
-    let mut times = Vec::new();
-    for i in 0..count {
-      if i > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(200))
-          .await;
-      }
-      if let Some(ms) = timed(t).await {
-        times.push(ms);
-      }
-    }
-    // 握手包丢了 TCP 会在约 1 秒后重传，最后照样连上；超过这个时间的算一次丢包，
-    // 否则丢包全被算进延迟里，看不出来。延迟仍按全部成功的几次平均。
-    let ok = times.iter().filter(|ms| **ms < RETRANSMIT_MS).count();
-    wharf_api_types::agent::LinkSample {
-      sent: count,
-      ok: ok as u8,
-      avg_ms: (!times.is_empty())
-        .then(|| times.iter().sum::<f64>() / times.len() as f64),
-    }
-  }))
+  futures_util::future::join_all(
+    targets.iter().map(|t| quality_one(t, count)),
+  )
   .await
+}
+
+fn is_public_probe(target: &ProbeTarget) -> bool {
+  target.plain
+    || !target.fallbacks.is_empty()
+    || target.icmp_ip.is_some()
+}
+
+fn tcp_via(addr: &str) -> String {
+  addr
+    .parse::<std::net::SocketAddr>()
+    .map(|sa| format!("tcp:{}", sa.port()))
+    .unwrap_or_else(|_| "tcp".into())
+}
+
+enum PublicChannel {
+  Tcp { addr: String, via: String },
+  Icmp(IpAddr),
+}
+
+impl PublicChannel {
+  fn via(&self) -> String {
+    match self {
+      Self::Tcp { via, .. } => via.clone(),
+      Self::Icmp(_) => "icmp".into(),
+    }
+  }
+}
+
+async fn quality_one(
+  target: &ProbeTarget,
+  count: u8,
+) -> wharf_api_types::agent::LinkSample {
+  if is_public_probe(target) {
+    return quality_public(target, count).await;
+  }
+  let mut times = Vec::new();
+  for i in 0..count {
+    if i > 0 {
+      tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if let Some(ms) = timed(target).await {
+      times.push(ms);
+    }
+  }
+  build_sample(count, &times, None)
+}
+
+async fn quality_public(
+  target: &ProbeTarget,
+  count: u8,
+) -> wharf_api_types::agent::LinkSample {
+  let Some((channel, first_ms)) = select_public_channel(target).await
+  else {
+    return wharf_api_types::agent::LinkSample {
+      sent: count,
+      ok: 0,
+      avg_ms: None,
+      via: None,
+    };
+  };
+  let mut times = Vec::with_capacity(usize::from(count));
+  times.push(first_ms);
+  for i in 1..count {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let ms = match &channel {
+      PublicChannel::Tcp { addr, .. } => {
+        timed_tcp_plain(addr, CONNECT_TIMEOUT).await
+      }
+      PublicChannel::Icmp(ip) => {
+        crate::icmp::ping_once(*ip, u16::from(i) + 1, CONNECT_TIMEOUT)
+          .await
+      }
+    };
+    if let Some(ms) = ms {
+      times.push(ms);
+    }
+  }
+  build_sample(count, &times, Some(channel.via()))
+}
+
+async fn select_public_channel(
+  target: &ProbeTarget,
+) -> Option<(PublicChannel, f64)> {
+  let mut candidates: Vec<&str> = Vec::new();
+  if !target.addr.is_empty() {
+    candidates.push(target.addr.as_str());
+  }
+  for fb in &target.fallbacks {
+    if !fb.is_empty() && !candidates.contains(&fb.as_str()) {
+      candidates.push(fb.as_str());
+    }
+  }
+  candidates.truncate(4);
+
+  if let Some((&first, rest)) = candidates.split_first() {
+    if let Some(ms) = timed_tcp_plain(first, SELECT_TIMEOUT).await {
+      return Some((
+        PublicChannel::Tcp {
+          addr: first.to_string(),
+          via: tcp_via(first),
+        },
+        ms,
+      ));
+    }
+    if !rest.is_empty() {
+      let probes = futures_util::future::join_all(
+        rest
+          .iter()
+          .map(|addr| timed_tcp_plain(addr, SELECT_TIMEOUT)),
+      )
+      .await;
+      for (addr, ms) in rest.iter().zip(probes) {
+        if let Some(ms) = ms {
+          return Some((
+            PublicChannel::Tcp {
+              addr: (*addr).to_string(),
+              via: tcp_via(addr),
+            },
+            ms,
+          ));
+        }
+      }
+    }
+  }
+  if let Some(ip) = target
+    .icmp_ip
+    .as_deref()
+    .and_then(|s| s.parse::<IpAddr>().ok())
+    && let Some(ms) =
+      crate::icmp::ping_once(ip, 1, SELECT_TIMEOUT).await
+  {
+    return Some((PublicChannel::Icmp(ip), ms));
+  }
+  None
+}
+
+fn build_sample(
+  count: u8,
+  times: &[f64],
+  via: Option<String>,
+) -> wharf_api_types::agent::LinkSample {
+  // 握手包丢了 TCP 会在约 1 秒后重传，最后照样连上；超过这个时间的算一次丢包，
+  // 否则丢包全被算进延迟里，看不出来。延迟仍按全部成功的几次平均。
+  let ok = times.iter().filter(|ms| **ms < RETRANSMIT_MS).count();
+  wharf_api_types::agent::LinkSample {
+    sent: count,
+    ok: ok as u8,
+    avg_ms: (!times.is_empty())
+      .then(|| times.iter().sum::<f64>() / times.len() as f64),
+    via,
+  }
+}
+
+/// 一次纯 TCP 建连测速（不读 banner），成功时返回建连耗时（毫秒）。
+async fn timed_tcp_plain(
+  addr: &str,
+  timeout: Duration,
+) -> Option<f64> {
+  let start = std::time::Instant::now();
+  tokio::time::timeout(timeout, TcpStream::connect(addr))
+    .await
+    .ok()?
+    .ok()?;
+  Some(start.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// 一次探测，成功时返回 TCP 建连耗时（毫秒）。
@@ -154,6 +303,9 @@ async fn timed(target: &ProbeTarget) -> Option<f64> {
   let attempt = async {
     let stream = TcpStream::connect(&target.addr).await.ok()?;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
+    if target.plain {
+      return Some(ms);
+    }
     let mut line = String::new();
     BufReader::new(stream.take(256))
       .read_line(&mut line)
@@ -434,11 +586,13 @@ mod tests {
       server: server.into(),
       addr: addr.clone(),
       plain: false,
+      ..Default::default()
     };
     let unused = ProbeTarget {
       server: "s1".into(),
       addr: "127.0.0.1:1".into(),
       plain: false,
+      ..Default::default()
     };
     assert_eq!(
       check(vec![target("s1"), target("s2"), unused]).await,
@@ -463,6 +617,7 @@ async fn probe_bounds_unterminated_banner() {
     server: "s1".into(),
     addr: listener.local_addr().unwrap().to_string(),
     plain: false,
+    ..Default::default()
   };
   let writer = tokio::spawn(async move {
     let (mut socket, _) = listener.accept().await.unwrap();
@@ -564,6 +719,7 @@ async fn probe_tolerates_slow_link_and_transient_loss() {
     server: "s1".into(),
     addr: slow.local_addr().unwrap().to_string(),
     plain: false,
+    ..Default::default()
   };
   let slow_peer = tokio::spawn(async move {
     let (mut socket, _) = slow.accept().await.unwrap();
@@ -579,6 +735,7 @@ async fn probe_tolerates_slow_link_and_transient_loss() {
     server: "s1".into(),
     addr: flaky.local_addr().unwrap().to_string(),
     plain: false,
+    ..Default::default()
   };
   let flaky_peer = tokio::spawn(async move {
     let (dropped, _) = flaky.accept().await.unwrap();
@@ -588,4 +745,43 @@ async fn probe_tolerates_slow_link_and_transient_loss() {
   });
   assert!(one(&flaky_target).await);
   flaky_peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn quality_public_falls_back_to_open_tcp_and_handles_unreachable()
+ {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let open_addr = listener.local_addr().unwrap();
+  let accept = tokio::spawn(async move {
+    while let Ok((_stream, _)) = listener.accept().await {}
+  });
+  // 主端口拒绝连接，自动回退到备用开放端口，且不要求返回 banner。
+  let reachable = ProbeTarget {
+    server: "s2".into(),
+    addr: "127.0.0.1:1".into(),
+    plain: true,
+    fallbacks: vec![open_addr.to_string()],
+    icmp_ip: None,
+  };
+  // 全部端口不可达且未配置 ICMP：直接记全丢包、via 为空。
+  let unreachable = ProbeTarget {
+    server: "s3".into(),
+    addr: "127.0.0.1:1".into(),
+    plain: true,
+    fallbacks: vec![],
+    icmp_ip: None,
+  };
+  let samples = quality(vec![reachable, unreachable], 3).await;
+  accept.abort();
+  assert_eq!(samples[0].sent, 3);
+  assert_eq!(samples[0].ok, 3);
+  assert!(samples[0].avg_ms.is_some());
+  assert_eq!(
+    samples[0].via.as_deref(),
+    Some(format!("tcp:{}", open_addr.port()).as_str())
+  );
+  assert_eq!(samples[1].sent, 3);
+  assert_eq!(samples[1].ok, 0);
+  assert!(samples[1].avg_ms.is_none());
+  assert!(samples[1].via.is_none());
 }

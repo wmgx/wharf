@@ -67,11 +67,16 @@ pub async fn probe(
       );
     }
   }
-  let snap = probe_all(&s).await?;
+  let (snap, quality) =
+    tokio::join!(probe_all(&s), crate::quality::refresh(&s));
+  let snap = snap?;
+  if let Err(e) = quality {
+    tracing::warn!("刷新链路质量失败：{}", e.message);
+  }
   Ok(Json(view(&s, &snap).await?))
 }
 
-/// 每台在线机器探测其余每台机器的内网地址。后台定时跑，也可以在组网页手动触发。
+/// 每台接入内网/组网的在线机器探测其余内网机器的内网地址。后台定时跑，也可以在组网页手动触发。
 pub async fn probe_all(
   s: &AppState,
 ) -> Result<Snapshot, wharf_api_types::ApiError> {
@@ -80,11 +85,15 @@ pub async fn probe_all(
   let names: Vec<&String> = snap.world.servers.keys().collect();
   let pairs: Pairs = names
     .iter()
-    .filter(|from| s.hub.is_online(from))
+    .filter(|from| {
+      s.hub.is_online(from) && net.private.contains_key(from.as_str())
+    })
     .map(|from| {
       let to = names
         .iter()
-        .filter(|to| *to != from)
+        .filter(|to| {
+          *to != from && net.private.contains_key(to.as_str())
+        })
         .map(|to| to.to_string())
         .collect();
       (from.to_string(), to)
@@ -123,13 +132,17 @@ async fn view(
     })
     .collect();
   let known = snap.world.servers.clone();
+  let net = snap.net(&snap.world);
   let reach: Vec<_> = state
     .db
     .call(|c| db::reach_rows(c))
     .await?
     .into_iter()
     .filter(|(from, to, ..)| {
-      known.contains_key(from) && known.contains_key(to)
+      known.contains_key(from)
+        && known.contains_key(to)
+        && net.private.contains_key(from)
+        && net.private.contains_key(to)
     })
     .map(|(from, to, ok, at)| ReachView {
       from,
@@ -210,4 +223,53 @@ async fn network_probe_punches_derp_before_reporting_relay() {
   assert_eq!(requests.load(Ordering::Relaxed), 4);
   assert_eq!(punches.load(Ordering::Relaxed), 1);
   assert!(crate::tailnet_probe::relays(&snap).is_empty());
+}
+
+#[tokio::test]
+async fn probe_all_skips_public_servers_for_private_reach() {
+  use serde_json::json;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use wharf_api_types::agent::AgentOp;
+
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      db::apply_write(
+        c,
+        &db::Write::Upsert {
+          kind: "server".into(),
+          name: "s1".into(),
+          spec: json!({"private_addr":{"ip":"100.64.0.2","network":"tailscale"}}),
+          meta: json!({}),
+        },
+      )?;
+      db::apply_write(
+        c,
+        &db::Write::Upsert {
+          kind: "server".into(),
+          name: "s2".into(),
+          spec: json!({"network_mode":"public","public_ip":"203.0.113.9"}),
+          meta: json!({}),
+        },
+      )?;
+      // 模拟历史残留的 public -> private 失败记录。
+      db::set_reach(c, &[("s2".into(), "s1".into(), false)], db::now_ms())?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let public_probes = Arc::new(AtomicUsize::new(0));
+  state.hub.mock_agent("s1", false, |_| Ok(json!([])));
+  let cnt = public_probes.clone();
+  state.hub.mock_agent("s2", false, move |op| {
+    if matches!(op, AgentOp::Probe { .. }) {
+      cnt.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(json!([]))
+  });
+  let snap = probe_all(&state).await.unwrap();
+  assert_eq!(public_probes.load(Ordering::Relaxed), 0);
+  let net_view = view(&state, &snap).await.unwrap();
+  assert!(net_view.reach.is_empty());
 }

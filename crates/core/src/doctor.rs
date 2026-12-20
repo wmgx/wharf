@@ -1544,6 +1544,7 @@ async fn link(
           server: String::new(),
           addr,
           plain: true,
+          ..Default::default()
         }],
       },
       PROBE_TIMEOUT,
