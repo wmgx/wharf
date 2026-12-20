@@ -30,13 +30,21 @@ pub async fn inspect(
   Ok((code, gate_rejected, body))
 }
 
+/// Caddy 在新域名还没有证书时可能直接返回 TLS internal_error 告警。
+pub fn tls_handshake_failed(detail: &str) -> bool {
+  let text = detail.to_ascii_lowercase();
+  text.contains("received fatal alert: internalerror")
+    || ["tls", "handshake", "certificate", "ssl"]
+      .iter()
+      .any(|s| text.contains(s))
+}
+
 pub fn tls_failed(error: &reqwest::Error) -> bool {
   let mut cause = std::error::Error::source(error);
   while let Some(error) = cause {
-    let text = error.to_string().to_ascii_lowercase();
-    if ["tls", "handshake", "certificate", "ssl", "eof"]
-      .iter()
-      .any(|s| text.contains(s))
+    let text = error.to_string();
+    if tls_handshake_failed(&text)
+      || text.to_ascii_lowercase().contains("eof")
     {
       return true;
     }
