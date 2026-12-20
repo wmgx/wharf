@@ -49,6 +49,8 @@ pub fn web_schema() -> Value {
     generator.subschema_for::<crate::access_logs::AccessLogsResult>();
   let _ = generator.subschema_for::<agent::ResolvedImage>();
   let _ = generator.subschema_for::<view::ServerView>();
+  let _ = generator.subschema_for::<crate::cloud::CloudInventory>();
+  let _ = generator.subschema_for::<crate::cloud::CloudOptions>();
   let _ = generator.subschema_for::<crate::resources::UsageRow>();
   let _ = generator.subschema_for::<crate::resources::ImagesView>();
   let _ = generator.subschema_for::<spec::BuildSource>();

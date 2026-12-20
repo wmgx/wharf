@@ -216,6 +216,14 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("edge", schema_for!(view::EdgeAppView)),
     ("edge_quota", schema_for!(view::EdgeQuotaView)),
     ("account", schema_for!(view::AccountView)),
+    (
+      "cloud_inventory",
+      schema_for!(wharf_api_types::cloud::CloudInventory),
+    ),
+    (
+      "cloud_options",
+      schema_for!(wharf_api_types::cloud::CloudOptions),
+    ),
     ("secret", schema_for!(view::SecretView)),
     ("secret_import", schema_for!(view::SecretImportResponse)),
     ("service_env", schema_for!(crate::env_sync::EnvList)),

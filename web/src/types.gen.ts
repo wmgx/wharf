@@ -28,6 +28,7 @@ export interface AccessLogsResult {
 export interface AccountView {
   kind: string;
   name: string;
+  project?: string | null;
   /**
    * 脱敏后的 token，例如 `abcd…wxyz`。
    */
@@ -134,6 +135,10 @@ export interface AgentReport {
    * 本机出口代理运行态摘要（不含口令），旧版本 agent 没有。
    */
   egress_runtime?: EgressRuntimeState | null;
+  /**
+   * 云端身份与公网地址无关，重装同名实例时 ID 会变。
+   */
+  gcp?: GcpIdentity | null;
   host_subnets?: string[];
   hostname: string;
   /**
@@ -802,6 +807,39 @@ export interface CleanupSkippedServer {
   hint?: string | null;
   reason: string;
   server: string;
+}
+
+export interface CloudAddress {
+  ip: string;
+  name: string;
+  region: string;
+  status: string;
+  tier: string;
+}
+
+export interface CloudInstance {
+  blocked?: string | null;
+  id: string;
+  ip?: string | null;
+  machine_type: string;
+  name: string;
+  server?: string | null;
+  static_name?: string | null;
+  status: string;
+  tier?: string | null;
+  zone: string;
+}
+
+export interface CloudInventory {
+  addresses: CloudAddress[];
+  instances: CloudInstance[];
+  project: string;
+}
+
+export interface CloudOptions {
+  machine_types: string[];
+  subnets: string[];
+  zones: string[];
 }
 
 export interface ComponentMetrics {
@@ -1910,6 +1948,12 @@ export interface GatewayView {
   version: number;
 }
 
+export interface GcpIdentity {
+  id: string;
+  project: string;
+  zone: string;
+}
+
 export interface GitSource {
   /**
    * 分支、标签或 commit。
@@ -2219,7 +2263,7 @@ export interface LastOp {
   status: OpStatus;
 }
 
-export type Layer = "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
+export type Layer = "cloud" | "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
 
 /**
  * 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。

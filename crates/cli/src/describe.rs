@@ -482,6 +482,12 @@ fn effect(
   }
   match command {
     "core move" => return ("plan", &["admin", "host"]),
+    "server cloud list" | "server cloud options" => {
+      return ("read", &["admin"]);
+    }
+    "server cloud create" | "server cloud rotate-ip" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "protect ssh" | "protect firewall" | "protect isolate"
     | "protect unisolate" => {
       return ("plan", &["plan", "admin", "host"]);
@@ -722,6 +728,9 @@ fn returns(command: &str) -> Option<&'static str> {
     "run armed" | "run confirm" | "run rollback" => "armed_apply",
     "run queue" => "lock_queue",
     "server list" | "server show" => "server_view",
+    "server cloud list" => "cloud_inventory",
+    "server cloud options" => "cloud_options",
+    "server cloud create" | "server cloud rotate-ip" => "plan",
     "service list" | "service show" => "service_view",
     "gateway list" | "gateway show" => "gateway_view",
     "route list" => "route_view",

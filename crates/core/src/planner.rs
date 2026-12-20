@@ -97,6 +97,9 @@ impl DnsSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Step {
+  Cloud {
+    operation: Box<crate::cloud::Operation>,
+  },
   Protected {
     operation: Box<crate::protection::ProtectedOperation>,
   },
@@ -437,7 +440,9 @@ impl Step {
       | Self::EdgeDetach { .. }
       | Self::EdgeDetachRoute { .. } => 0,
       // 先换好拉镜像的路，后面起服务时就用上。
-      Self::DockerProxy { .. } | Self::Protected { .. } => 1,
+      Self::DockerProxy { .. }
+      | Self::Protected { .. }
+      | Self::Cloud { .. } => 1,
       Self::Baseline { .. } => 1,
       Self::Egress { .. } => 1,
       Self::EnsureDirs { after_sync, .. } => {

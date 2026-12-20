@@ -369,6 +369,23 @@ pub(crate) async fn start_with_actor(
   let stored = stored_plan(&state, &req.plan_id).await?;
   let plan = &stored.body.plan;
   let force_remove = stored.body.force_remove.is_some();
+  let cloud_op =
+    stored.steps.iter().find_map(|entry| match &entry.step {
+      Step::Cloud { operation } => Some(operation.as_ref()),
+      _ => None,
+    });
+  let cloud = cloud_op.is_some();
+  let rotating = cloud_op
+    .and_then(crate::cloud::Operation::rotating_server)
+    .is_some();
+  if cloud {
+    crate::cloud::require_admin(auth.ok_or_else(|| {
+      ApiError::new(ErrorCode::Forbidden, "云操作需要管理员身份")
+    })?)?;
+    if req.confirm_within_secs.is_some() {
+      return Err(ApiError::invalid("云资源不支持定时回滚"));
+    }
+  }
   if force_remove {
     crate::force_remove::require_admin(auth.ok_or_else(|| {
       ApiError::new(ErrorCode::Forbidden, "强制移除需要管理员身份")
@@ -556,7 +573,7 @@ pub(crate) async fn start_with_actor(
   let guard = state
     .locks
     .acquire_or_wait(
-      if force_remove {
+      if force_remove || rotating {
         LockSpec::Global
       } else {
         LockSpec::Apply {
@@ -1050,7 +1067,7 @@ pub(crate) async fn start_with_actor(
           params![plan_id],
         )
         .map_err(sql_err)?;
-        let meta = if force_remove { None } else {
+        let meta = if force_remove || cloud { None } else {
           let meta = retry::RetryMeta::capture(&tx, key, (step_plans, offset), account_refs, confirmed, verify_before_dns, baseline_scope)?;
           Some(serde_json::to_string(&meta).map_err(json_err)?)
         };
@@ -1852,6 +1869,16 @@ async fn execute_step_body(
       .await
     }
   };
+  if let Step::Cloud { operation } = &step.step
+    && let Some(server) = operation.rotating_server()
+    && let Ok(snap) = snapshot::load(&state.db).await
+  {
+    crate::ip_acl::observe_server_public_ip(
+      state.clone(),
+      server.into(),
+      snap.net(&snap.world).public_ip.get(server).cloned(),
+    );
+  }
   let result = if matches!(
     step.step,
     Step::CleanupData { .. } | Step::CleanupArchive { .. }
@@ -2338,6 +2365,12 @@ async fn run_step_with_dns(
     }
   }
   match step {
+    Step::Cloud { operation } => {
+      crate::cloud::execute(
+        state, &snap, operation, progress, cancel,
+      )
+      .await?;
+    }
     Step::Protected { operation } => {
       crate::protection::execute(
         state, &snap, run_id, operation, cancel,

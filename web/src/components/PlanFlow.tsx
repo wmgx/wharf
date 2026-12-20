@@ -18,7 +18,7 @@ import {
   type PlanReqBody,
 } from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
-import type { Change, Plan, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus } from "@/types";
+import type { Change, CloudPlanAction, Plan, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -31,6 +31,7 @@ const ACTION: Record<PlanItem["action"], { text: string; cls: string }> = {
 
 const LAYER: Record<string, string> = {
   config: "配置",
+  cloud: "云服务器",
   volume: "数据卷",
   container: "容器",
   gateway: "入口",
@@ -90,6 +91,7 @@ export function PlanFlow({
   forceRemove,
   onForceRemove,
   protection,
+  cloud,
   serviceAction,
   runId,
   allowArmed = false,
@@ -102,6 +104,7 @@ export function PlanFlow({
   forceRemove?: ForceRemove;
   onForceRemove?: () => void;
   protection?: ProtectionPlan["protection"];
+  cloud?: CloudPlanAction;
   serviceAction?: ServiceAction;
   runId?: string;
   /** 仅明确支持超时自动回滚的可逆操作或保护计划才允许带保险执行 */
@@ -139,14 +142,16 @@ export function PlanFlow({
   const buildPlanBody = useCallback(
     (note?: string): PlanReqBody => {
       if (forceRemove) return { force_remove: forceRemove, note };
-      const base: PlanReqBody = protection
-        ? { protection }
-        : serviceAction
-          ? { service_action: serviceAction }
-          : { changes: changes ?? [] };
+      const base: PlanReqBody = cloud
+        ? { cloud }
+        : protection
+          ? { protection }
+          : serviceAction
+            ? { service_action: serviceAction }
+            : { changes: changes ?? [] };
       return note ? { ...base, note } : base;
     },
-    [changes, forceRemove, protection, serviceAction],
+    [changes, cloud, forceRemove, protection, serviceAction],
   );
 
   const applyRunSnapshot = useCallback((next: Run) => {
@@ -346,7 +351,7 @@ export function PlanFlow({
 
       {plan && stage === "review" && (
         <>
-          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={!!forceRemove} />
+          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={Boolean(forceRemove || cloud)} />
           {plan.items.length > 0 && (
             <div className="space-y-3 pt-1">
               {noteOpen || noteText ? (

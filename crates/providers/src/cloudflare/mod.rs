@@ -71,6 +71,7 @@ async fn discover_with(
 fn build(creds: Credentials) -> Result<ProviderSet, ProviderError> {
   let client = Arc::new(CloudflareClient::new(&creds.token)?);
   Ok(ProviderSet {
+    compute: None,
     dns: Some(Box::new(CloudflareDns {
       client: client.clone(),
       zones: creds.zones.clone(),

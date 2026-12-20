@@ -281,6 +281,21 @@ impl OpLocks {
       .sample(targets, rule, subject, healthy, now)
   }
 
+  pub(crate) fn global_held(&self) -> bool {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .held
+      .values()
+      .any(|held| {
+        held
+          .specs
+          .iter()
+          .any(|spec| matches!(spec, LockSpec::Global))
+      })
+  }
+
   pub fn is_service_busy(&self, service: &str) -> bool {
     // 数据清理与持有该服务的操作互斥，复用同一冲突判定。
     let service = LockSpec::Cleanup(service.into());

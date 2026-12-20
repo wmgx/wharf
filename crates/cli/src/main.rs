@@ -424,7 +424,7 @@ pub enum Command {
   /// 控制面自己：日志。
   #[command(subcommand)]
   Core(CoreCmd),
-  /// 出口：控制面调厂商 API（Cloudflare、Tailscale）经哪台出口，以及预置分组。
+  /// 出口：控制面调厂商 API（Cloudflare、Google Cloud、Tailscale）经哪台出口，以及预置分组。
   /// 不带参数时显示现状。
   Egress {
     #[command(subcommand)]
@@ -601,7 +601,7 @@ pub enum Command {
   /// 门禁管理：访问凭证（`key`）与一次性/限次临时通行链接（`pass`）。
   #[command(subcommand)]
   Gate(gate::GateCmd),
-  /// 厂商账号（Cloudflare）。
+  /// 厂商账号（Cloudflare、Google Cloud）。
   #[command(subcommand)]
   Account(AccountCmd),
   /// 边缘应用（Cloudflare Workers / Pages）：导入、发布、版本和回滚。
@@ -1112,6 +1112,9 @@ impl ApplyFlags {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // 命令行参数，只解析一次
 pub enum ServerCmd {
+  /// 发现云服务器、申请实例或更换公网 IP。
+  #[command(subcommand)]
+  Cloud(CloudCmd),
   /// 在线轮换服务器的 agent 通信密钥。
   RotateKey {
     name: String,
@@ -2719,15 +2722,52 @@ pub enum RouteCmd {
 }
 
 #[derive(Subcommand)]
+pub enum CloudCmd {
+  /// 发现项目内的实例、已关联的服务器和静态地址。
+  List { account: String },
+  /// 列出可用区，指定可用区后列出机型和子网。
+  Options {
+    account: String,
+    #[arg(long)]
+    zone: Option<String>,
+  },
+  /// 预览创建收费实例，安装 Docker 并自动接入。
+  Create {
+    account: String,
+    name: String,
+    #[arg(long)]
+    zone: String,
+    #[arg(long)]
+    machine_type: String,
+    #[arg(long)]
+    subnet: String,
+    #[command(flatten)]
+    flags: ApplyFlags,
+  },
+  /// 预览更换静态公网 IPv4，保留旧地址。
+  RotateIp {
+    account: String,
+    instance: String,
+    #[arg(long)]
+    zone: String,
+    /// 空闲静态地址名称，留空则申请新地址。
+    #[arg(long)]
+    address: Option<String>,
+    #[command(flatten)]
+    flags: ApplyFlags,
+  },
+}
+
+#[derive(Subcommand)]
 pub enum AccountCmd {
   List,
-  /// 添加账号，token 从标准输入读取，然后自动发现 zone。
+  /// 从标准输入读取 Cloudflare token 或 Google Cloud 服务账号密钥文件，自动发现资源。
   Add {
     name: String,
-    #[arg(long, default_value = "cloudflare", value_parser = ["cloudflare"])]
+    #[arg(long, default_value = "cloudflare", value_parser = ["cloudflare", "gcp"])]
     kind: String,
   },
-  /// 重新发现 zone。
+  /// 重新发现域名或校验云资源读取权限。
   Discover {
     name: String,
   },

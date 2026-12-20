@@ -108,6 +108,10 @@ impl From<SigningKey> for CoreKeyRing {
 }
 
 impl CoreKeyRing {
+  pub(crate) fn current_public_key(&self) -> String {
+    self.raw().public_key()
+  }
+
   pub async fn load(
     db: &Db,
     dir: &Path,

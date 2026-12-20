@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::Mutex;
 use wharf_api_types::{
   agent::{AgentReport, BACKUP_ROOT, CORE_BACKUP_ROOT, Disk},
+  cloud::GcpIdentity,
   spec::{PrivateAddr, PrivateNetwork},
 };
 
@@ -32,11 +33,68 @@ const PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
 const PUBLIC_IP_RETRY_TTL: Duration = Duration::from_secs(5 * 60);
 const PUBLIC_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 仅在 GCE 上读固定的三个标识，既不跟随跳转，也不经过代理。
+async fn gcp_identity() -> Result<Option<GcpIdentity>, ()> {
+  if std::fs::read_to_string("/sys/class/dmi/id/product_name")
+    .unwrap_or_default()
+    .trim()
+    != "Google Compute Engine"
+  {
+    return Ok(None);
+  }
+  // 首次启动时元数据服务可能尚未就绪，临时错误不要缓存。
+  read_gcp_identity().await.map(Some).ok_or(())
+}
+
+async fn read_gcp_identity() -> Option<GcpIdentity> {
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(Duration::from_secs(2))
+    .build()
+    .ok()?;
+  let client = &client;
+  let read = |path: &'static str| async move {
+    let mut r = client
+      .get(format!(
+        "http://169.254.169.254/computeMetadata/v1/{path}"
+      ))
+      .header("Metadata-Flavor", "Google")
+      .send()
+      .await
+      .ok()?
+      .error_for_status()
+      .ok()?;
+    if r.headers().get("metadata-flavor")? != "Google" {
+      return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = r.chunk().await.ok()? {
+      if bytes.len() + chunk.len() > 256 {
+        return None;
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).ok()
+  };
+  let (project, zone, id) = tokio::join!(
+    read("project/project-id"),
+    read("instance/zone"),
+    read("instance/id")
+  );
+  Some(GcpIdentity {
+    project: project?,
+    zone: zone?.rsplit('/').next()?.to_owned(),
+    id: id?,
+  })
+}
+
 /// 探测时间和结果。
 type CachedIp = (Instant, Option<String>);
 
 #[derive(Clone)]
 pub struct Reporter {
+  gcp: Arc<tokio::sync::OnceCell<Option<GcpIdentity>>>,
   docker: Docker,
   /// 环境变量 `WHARF_PUBLIC_IP` 的覆盖值。
   public_ip: Option<String>,
@@ -49,6 +107,7 @@ pub struct Reporter {
 impl Reporter {
   pub fn new(docker: Docker, public_ip: Option<String>) -> Self {
     Self {
+      gcp: Default::default(),
       docker,
       public_ip,
       cache: Default::default(),
@@ -74,11 +133,13 @@ impl Reporter {
 
   pub async fn report(&self, refresh: bool) -> AgentReport {
     let (
+      gcp,
       (docker_version, compose_version),
       egress,
       quota,
       (host_subnets, docker_subnets),
     ) = tokio::join!(
+      self.gcp.get_or_try_init(gcp_identity),
       self.docker.versions(),
       async {
         let ipv4 = self.public_ip(refresh).await;
@@ -89,6 +150,7 @@ impl Reporter {
       async { self.subnets.lock().await.collect(&self.docker).await },
     );
     AgentReport {
+      gcp: gcp.ok().cloned().flatten(),
       backup_repos: scan_backup_repos(
         Path::new(BACKUP_ROOT),
         Path::new(CORE_BACKUP_ROOT),

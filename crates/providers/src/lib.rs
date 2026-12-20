@@ -1,6 +1,7 @@
 //! Provider abstraction. A provider kind (eg. `cloudflare`) is registered
 //! once in [REGISTRY]: [DnsProvider] for records, [TunnelProvider] for
 //! tunnel gateways, [EdgeProvider] for edge apps (Workers / Pages).
+//! [gcp::Compute] 管理云实例和公网 IPv4。
 //!
 //! Adding a vendor = one new module + one line in [REGISTRY].
 
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 
 mod cloudflare;
 pub mod error;
+pub mod gcp;
 pub mod http;
 pub mod tailscale;
 pub mod validate;
@@ -652,6 +654,7 @@ pub struct Discovery {
 
 #[derive(Default)]
 pub struct ProviderSet {
+  pub compute: Option<gcp::Compute>,
   pub dns: Option<Box<dyn DnsProvider>>,
   pub tunnel: Option<Box<dyn TunnelProvider>>,
   pub edge: Option<Box<dyn EdgeProvider>>,
@@ -665,7 +668,8 @@ pub struct ProviderFactory {
 }
 
 /// Add new vendors here.
-pub static REGISTRY: &[ProviderFactory] = &[cloudflare::FACTORY];
+pub static REGISTRY: &[ProviderFactory] =
+  &[cloudflare::FACTORY, gcp::FACTORY];
 
 pub fn factory(kind: &str) -> Option<&'static ProviderFactory> {
   REGISTRY.iter().find(|f| f.kind == kind)

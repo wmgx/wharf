@@ -2156,6 +2156,7 @@ async fn server(
       });
       Ok(())
     }
+    ServerCmd::Cloud(cmd) => cloud(c, cmd, j).await,
     ServerCmd::RotateKey { name } => {
       let view: wharf_api_types::view::AgentKeyRotation = c
         .post(
@@ -7686,7 +7687,92 @@ pub(super) fn parse_path_route(arg: &str) -> CliResult<PathRoute> {
 
 // ACCOUNTS / SECRETS / TOKENS
 
+async fn cloud(
+  c: &Client,
+  cmd: crate::CloudCmd,
+  j: bool,
+) -> CliResult<()> {
+  use crate::CloudCmd;
+  use wharf_api_types::cloud::{
+    CloudAction, CloudInventory, CloudOptions, CloudPlan,
+  };
+  let timeout = Duration::from_secs(120);
+  let (cloud, flags) = match cmd {
+    CloudCmd::List { account } => {
+      let v: CloudInventory = c
+        .get_timeout(
+          &format!("/api/accounts/{}/cloud", seg(&account)),
+          timeout,
+        )
+        .await?;
+      out(j, &v, pretty);
+      return Ok(());
+    }
+    CloudCmd::Options { account, zone } => {
+      let mut path =
+        format!("/api/accounts/{}/cloud/options", seg(&account));
+      if let Some(zone) = zone {
+        path.push_str(&format!("?zone={}", seg(&zone)));
+      }
+      let v: CloudOptions = c.get_timeout(&path, timeout).await?;
+      out(j, &v, pretty);
+      return Ok(());
+    }
+    CloudCmd::Create {
+      account,
+      name,
+      zone,
+      machine_type,
+      subnet,
+      flags,
+    } => (
+      CloudAction::Create {
+        account,
+        name,
+        zone,
+        machine_type,
+        subnet,
+      },
+      flags,
+    ),
+    CloudCmd::RotateIp {
+      account,
+      instance,
+      zone,
+      address,
+      flags,
+    } => (
+      CloudAction::RotateIp {
+        account,
+        instance,
+        zone,
+        address,
+      },
+      flags,
+    ),
+  };
+  let plan: Plan = c
+    .post_timeout(
+      crate::plan_cmd::brief_path("/api/plan", flags.brief).as_ref(),
+      &CloudPlan {
+        cloud,
+        note: flags.note.clone(),
+      },
+      timeout,
+    )
+    .await?;
+  apply_prepared_plan(c, plan, flags, j, None).await
+}
+
 fn print_account(a: &AccountView) {
+  if a.kind == "gcp" {
+    println!(
+      "{}（Google Cloud，项目 {}）",
+      a.name,
+      a.project.as_deref().unwrap_or("未知")
+    );
+    return;
+  }
   println!("{}（{}，token {}）", a.name, a.kind, a.token);
   println!(
     "  zone：{}",
@@ -7708,12 +7794,34 @@ async fn account(
 ) -> CliResult<()> {
   match cmd {
     AccountCmd::List => {
-      let v: Vec<AccountView> = c.get("/api/accounts").await?;
+      let v: Vec<AccountView> =
+        c.get("/api/accounts?all=true").await?;
       out(j, &v, |v| v.iter().for_each(print_account));
       Ok(())
     }
     AccountCmd::Add { name, kind } => {
-      let token = read_secret("Cloudflare API token：")?;
+      let token = if kind == "gcp" {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+          return Err(
+            ApiError::invalid(
+              "请将 Google Cloud 服务账号 JSON 文件重定向到标准输入",
+            )
+            .into(),
+          );
+        }
+        let mut raw = String::new();
+        std::io::stdin()
+          .take(32769)
+          .read_to_string(&mut raw)
+          .map_err(|_| ApiError::invalid("读取密钥文件失败"))?;
+        if raw.len() > 32768 {
+          return Err(ApiError::invalid("密钥文件过大").into());
+        }
+        raw
+      } else {
+        read_secret("Cloudflare API token：")?
+      };
       let v: AccountView = c
         .post(
           "/api/accounts",

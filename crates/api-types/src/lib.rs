@@ -13,6 +13,7 @@ pub mod agent;
 pub mod backup;
 pub mod build;
 pub mod bundle;
+pub mod cloud;
 pub mod compose;
 pub mod core_urls;
 pub mod data_sync;

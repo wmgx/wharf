@@ -135,6 +135,12 @@ pub(crate) fn sanitize_log_hits(
 }
 
 pub fn sanitize_report(r: &mut AgentReport) {
+  r.gcp = r.gcp.take().filter(|g| {
+    g.id.len() <= 20
+      && g.id.parse::<u64>().is_ok()
+      && wharf_providers::gcp::valid_name(&g.zone)
+      && wharf_providers::gcp::valid_name(&g.project)
+  });
   if let Some(repos) = &mut r.backup_repos {
     repos.retain(|name, _| {
       wharf_api_types::validate_name("备份仓库", name).is_ok()

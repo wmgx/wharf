@@ -383,7 +383,7 @@ pub async fn script(State(s): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-const SCRIPT: &str = r#"#!/bin/sh
+pub(crate) const SCRIPT: &str = r#"#!/bin/sh
 # Wharf agent 安装：curl -fsSL <控制面>/join.sh | sh -s -- <控制面> <加入凭据> [控制面公钥]
 set -eu
 main() {
@@ -448,8 +448,17 @@ if ! run 900 $DOCKER pull "$IMAGE"; then
 fi
 
 step "加入 $CORE_URL"
-run 60 $DOCKER run --rm --label wharf.temp=1 --network host -v "$DATA:$DATA" -e WHARF_JOIN_TOKEN="$TOKEN" "$IMAGE" join "$CORE_URL" ${CORE_KEY:+--core-key "$CORE_KEY"} \
-  || fail "加入失败，确认这台机器能访问 $CORE_URL"
+# 新购机器可能先于控制面完成启动，此时短暂等待登记。人工加入仍只执行一次。
+deadline=0
+join_env="WHARF_JOIN_TOKEN=$TOKEN"
+if [ "${WHARF_CLOUD_JOIN:-}" = 1 ]; then
+  deadline=$(($(date +%s) + 240))
+  join_env=WHARF_JOIN_TOKEN
+fi
+until WHARF_JOIN_TOKEN="$TOKEN" run 60 $DOCKER run --rm --label wharf.temp=1 --network host -v "$DATA:$DATA" -e "$join_env" "$IMAGE" join "$CORE_URL" ${CORE_KEY:+--core-key "$CORE_KEY"}; do
+  [ "$(date +%s)" -lt "$deadline" ] || fail "加入失败，确认这台机器能访问 $CORE_URL"
+  sleep 10
+done
 
 step "启动 agent"
 $DOCKER rm -f wharf-agent >/dev/null 2>&1 || true

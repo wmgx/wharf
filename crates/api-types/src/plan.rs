@@ -113,6 +113,7 @@ pub struct PlannedServiceAction {
 pub enum Layer {
   /// 控制面数据库里的配置。
   Config,
+  Cloud,
   Volume,
   Container,
   Gateway,
