@@ -192,6 +192,7 @@ export function DomainDnsPanel() {
     actions.plan({
       title: `删除 DNS 记录 ${hostname}`,
       changes: [{ op: "remove_dns_record", id }],
+      forceAlternative: { kind: "dns", name: id },
       onApplied: refresh,
     });
   };

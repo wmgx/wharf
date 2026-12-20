@@ -256,6 +256,15 @@ pub enum Command {
     #[command(subcommand)]
     cmd: protection::ProtectCmd,
   },
+  /// 强制移除 Wharf 管理记录，需要全局管理员权限。默认只预览，远端资源可能保留。
+  Forget {
+    #[arg(value_parser = ["server", "service", "gateway", "route", "dns"])]
+    kind: String,
+    /// 资源名称。route 填域名，dns 填独立 DNS 记录 ID。
+    name: String,
+    #[command(flatten)]
+    flags: ApplyFlags,
+  },
   /// 统一登录：应用账号、代登录测试、OIDC 信息和邮箱。
   #[command(subcommand)]
   Sso(SsoCmd),

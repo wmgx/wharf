@@ -7,7 +7,8 @@ import { AppSelect } from "@/components/AppSelect";
 import { Empty, ErrorNote } from "@/components/common";
 import { Field } from "@/components/fields";
 import { bytes } from "@/components/metrics";
-import { issueCount, useIssues } from "@/components/issues";
+import { issueCount, IssueRow, useIssues } from "@/components/issues";
+import { Rows } from "@/components/kit";
 import { StatusBadge, StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -90,6 +91,7 @@ export function Servers() {
   }
 
   const servers = status?.servers ?? [];
+  const pending = issues.filter((issue) => issue.code === "pending_server_removal");
 
   return (
     <div className="flex min-w-0 flex-col xl:flex-row gap-5 items-start">
@@ -228,6 +230,11 @@ export function Servers() {
       </aside>
 
       <div className="min-w-0 flex-1 w-full pb-5">
+        {pending.length > 0 && (
+          <div className="mb-4">
+            <Rows>{pending.map((issue) => <IssueRow key={issue.subject?.name} issue={issue} />)}</Rows>
+          </div>
+        )}
         {top ? (
           <ResourceTop servers={servers} />
         ) : name ? (

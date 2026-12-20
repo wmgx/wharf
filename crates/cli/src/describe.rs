@@ -116,7 +116,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     }
     if cmd.get_arguments().any(|a| a.get_long() == Some("apply")) {
       entry["apply_perms"] = match command.as_str() {
-        "data cleanup" => json!(["apply", "confirm"]),
+        "data cleanup" | "forget" => json!(["apply", "confirm"]),
         "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
         "server rm" => json!(["admin"]),
@@ -501,7 +501,9 @@ fn effect(
       return ("read", &["read"]);
     }
     "service clone" => return ("plan", &["plan"]),
-    "service rename" => return ("plan", &["plan", "admin"]),
+    "service rename" | "forget" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "service repair" => {
       return ("direct", &["admin", "apply", "confirm"]);
     }
@@ -713,7 +715,7 @@ fn returns(command: &str) -> Option<&'static str> {
     | "recipe import" => "recipe",
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
-    "plan" | "plan show" | "undo" => "plan",
+    "plan" | "plan show" | "undo" | "forget" => "plan",
     command if command.starts_with("protect ") => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -856,7 +858,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if matches!(
         path,
         ["var" | "dns" | "registry" | "pubsvc", ..]
-          | ["note"]
+          | ["note" | "forget"]
           | ["kb", "hint", ..]
           | ["core", "status"]
           | ["events", "webhook", ..]

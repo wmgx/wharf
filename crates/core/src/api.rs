@@ -1228,6 +1228,9 @@ async fn status(
 ) -> ApiResult<Status> {
   auth.require(Perm::Read)?;
   let mut status = views::status(&s, auth.services.as_ref()).await?;
+  if !auth.has(Perm::Admin) {
+    status.issues.retain(|i| i.code != "pending_server_removal");
+  }
   for view in &mut status.services {
     wharf_api_types::filter_note(
       &mut view.note,
@@ -1673,24 +1676,7 @@ async fn remove_server(
         params![KIND_SERVER, name],
       )
       .map_err(sql_err)?;
-      tx.execute(
-        "DELETE FROM agents WHERE server = ?1",
-        params![name],
-      )
-      .map_err(sql_err)?;
-      tx.execute(
-        "DELETE FROM cleanups WHERE server = ?1",
-        params![name],
-      )
-      .map_err(sql_err)?;
-      tx.execute(
-        "DELETE FROM reach WHERE from_server = ?1 OR to_server = ?1",
-        params![name],
-      )
-      .map_err(sql_err)?;
-      crate::task_runtimes::update_server(&tx, &name, None)?;
-      crate::core_node::clear_if_server(&tx, &name)?;
-      db::set_setting(&tx, &format!("host_units.{name}"), None)?;
+      clear_server(&tx, &name)?;
       tx.commit().map_err(sql_err)?;
       state.hub.disconnect(&name);
       Ok(())
@@ -1708,7 +1694,44 @@ async fn remove_server(
   Ok(Json(json!({ "removed": true })))
 }
 
+pub(crate) fn clear_server(
+  tx: &rusqlite::Connection,
+  name: &str,
+) -> Result<(), ApiError> {
+  tx.execute("DELETE FROM agents WHERE server = ?1", params![name])
+    .map_err(sql_err)?;
+  tx.execute("DELETE FROM cleanups WHERE server = ?1", params![name])
+    .map_err(sql_err)?;
+  tx.execute(
+    "DELETE FROM reach WHERE from_server = ?1 OR to_server = ?1",
+    params![name],
+  )
+  .map_err(sql_err)?;
+  crate::task_runtimes::update_server(tx, name, None)?;
+  crate::core_node::clear_if_server(tx, name)?;
+  db::set_setting(tx, &format!("host_units.{name}"), None)?;
+  Ok(())
+}
+
 pub(crate) fn server_references(
+  c: &rusqlite::Connection,
+  world: &crate::world::World,
+  name: &str,
+) -> Result<Vec<String>, ApiError> {
+  let mut used = server_config_references(c, world, name)?;
+  for (task_name, spec, _) in crate::tasks::load_rows(c)? {
+    if !matches!(
+      spec.how,
+      wharf_api_types::view::TaskKind::Exec { .. }
+    ) && spec.server == name
+    {
+      used.push(format!("定时任务 {task_name}"));
+    }
+  }
+  Ok(used)
+}
+
+pub(crate) fn server_config_references(
   c: &rusqlite::Connection,
   world: &crate::world::World,
   name: &str,
@@ -1771,15 +1794,6 @@ pub(crate) fn server_references(
   }
   if crate::core_backup::target(c)?.as_deref() == Some(name) {
     used.push("控制面备份目标".into());
-  }
-  for (task_name, spec, _) in crate::tasks::load_rows(c)? {
-    if !matches!(
-      spec.how,
-      wharf_api_types::view::TaskKind::Exec { .. }
-    ) && spec.server == name
-    {
-      used.push(format!("定时任务 {task_name}"));
-    }
   }
   Ok(used)
 }
@@ -3795,6 +3809,7 @@ async fn auto_update_now(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PlanInput {
+  ForceRemove(crate::force_remove::Request),
   Protected(wharf_api_types::protection::ProtectionPlan),
   Standard(Box<PlanRequest>),
 }
@@ -3809,6 +3824,25 @@ async fn make_plan(
 ) -> ApiResult<Plan> {
   auth.require(Perm::Plan)?;
   let req = match input {
+    PlanInput::ForceRemove(req) => {
+      if query.preview_secrets.is_some() {
+        return Err(
+          ApiError::invalid("强制移除不支持密钥预览").into(),
+        );
+      }
+      crate::force_remove::require_admin(&auth)?;
+      let mut planned = crate::force_remove::plan(&s, req).await?;
+      planner::save(&s, &planned).await?;
+      audit.set_detail(format!(
+        "plan={} 强制移除 {}",
+        planned.plan.plan_id,
+        planned.plan.needs_confirm.join("、")
+      ));
+      if query.brief() {
+        planner::compact_plan(&mut planned.plan);
+      }
+      return Ok(Json(planned.plan));
+    }
     PlanInput::Protected(req) => {
       if query.preview_secrets.is_some() {
         return Err(

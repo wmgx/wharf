@@ -19,6 +19,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import type { ForceRemove } from "@/lib/planFlowState";
 import { useStatus } from "@/status";
 import type { ArmedApplyView, Change, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
 import { Picker, Segmented, serverOptions } from "./fields";
@@ -29,6 +30,9 @@ import { upgradeWharf } from "./upgrade";
 interface FlowRequest {
   title: string;
   changes?: Change[];
+  forceRemove?: ForceRemove;
+  /** 普通删除时，仅提供另开强制移除计划的入口。 */
+  forceAlternative?: ForceRemove;
   protection?: ProtectionPlan["protection"];
   serviceAction?: ServiceAction;
   allowArmed?: boolean;
@@ -73,24 +77,17 @@ export function useArmed() {
   return useContext(ArmedCtx);
 }
 
-type Open = {
+type Open = FlowRequest & {
   key: number;
-  title: string;
-  changes?: Change[];
-  protection?: ProtectionPlan["protection"];
-  serviceAction?: ServiceAction;
-  allowArmed?: boolean;
   runId?: string;
   readOnly?: boolean;
-  then?: string;
-  back?: string | (() => void);
-  onApplied?: () => void;
 };
 
 export function ActionsProvider({ children }: { children: ReactNode }) {
   const { status, refresh } = useStatus();
   const nav = useNavigate();
   const [open, setOpen] = useState<Open | null>(null);
+  const alternative = open?.forceAlternative;
   const [removing, setRemoving] = useState<string | null>(null);
   const [removeTaskData, setRemoveTaskData] = useState(false);
   const [removingTask, setRemovingTask] = useState<string | null>(null);
@@ -212,7 +209,11 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       }
     },
     remove: (name) => setRemoving(name),
-    removeRoute: (hostname) => actions.plan({ title: `移除 ${hostname}`, changes: [{ op: "remove_route", hostname }] }),
+    removeRoute: (hostname) => actions.plan({
+      title: `移除 ${hostname}`,
+      changes: [{ op: "remove_route", hostname }],
+      forceAlternative: { kind: "route", name: hostname },
+    }),
     removeTask: (name) => {
       setRemoveTaskData(false);
       setRemovingTask(name);
@@ -241,6 +242,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
     actions.plan({
       title: purge ? `删除 ${name} 和它的数据` : `删除 ${name}`,
       then: "/services",
+      forceAlternative: { kind: "service", name },
       changes: [...routes.map((r) => ({ op: "remove_route", hostname: r.spec.hostname }) as Change), { op: "remove_service", name, purge_data: purge || undefined }],
     });
   };
@@ -259,6 +261,13 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                 <PlanFlow
                   key={open.key}
                   changes={open.changes}
+                  forceRemove={open.forceRemove}
+                  onForceRemove={alternative && (() => actions.plan({
+                    title: `强制移除 ${alternative.name}`,
+                    forceRemove: alternative,
+                    then: open.then,
+                    onApplied: open.onApplied,
+                  }))}
                   protection={open.protection}
                   serviceAction={open.serviceAction}
                   runId={open.runId}

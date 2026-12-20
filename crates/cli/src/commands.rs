@@ -304,6 +304,21 @@ async fn dispatch_command(
     Command::Protect { cmd } => {
       crate::protection::run(c, cmd, j).await
     }
+    Command::Forget { kind, name, flags } => {
+      let mut req =
+        json!({"force_remove": {"kind": kind, "name": name}});
+      if let Some(note) = &flags.note {
+        req["note"] = json!(note);
+      }
+      let plan = c
+        .post(
+          crate::plan_cmd::brief_path("/api/plan", flags.brief)
+            .as_ref(),
+          &req,
+        )
+        .await?;
+      apply_prepared_plan(c, plan, flags, j, None).await
+    }
     Command::Login { .. }
     | Command::Schema { .. }
     | Command::Validate { .. }

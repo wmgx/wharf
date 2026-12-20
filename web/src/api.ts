@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiErrorBody, ArmedApplyView, Change, Plan, ProtectionPlan, Run, ServiceAction } from "./types";
+import type { PlanReqBody } from "./lib/planFlowState";
+import type { ApiErrorBody, ArmedApplyView, Change, Plan, Run } from "./types";
 
 // 以前页面用 API token 登录，存在 localStorage 里；现在改成账号密码 + HttpOnly cookie，清掉旧的。
 try {
@@ -88,14 +89,7 @@ export const api = {
   del: <T>(path: string) => request<T>("DELETE", path),
   plan: (changes: Change[], note?: string) =>
     request<Plan>("POST", "/api/plan", note ? { changes, note } : { changes }),
-  planReq: (body: {
-    changes?: Change[];
-    protection?: ProtectionPlan["protection"];
-    note?: string;
-    fleet?: unknown;
-    partial?: unknown;
-    service_action?: ServiceAction;
-  }) => request<Plan>("POST", "/api/plan", body),
+  planReq: (body: PlanReqBody) => request<Plan>("POST", "/api/plan", body),
   apply: (plan_id: string, confirm: string[]) =>
     request<{ run_id: string }>("POST", "/api/apply", { plan_id, confirm }),
   applyReq: (body: {
