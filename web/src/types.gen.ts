@@ -139,6 +139,10 @@ export interface AgentReport {
    * 云端身份与公网地址无关，重装同名实例时 ID 会变。
    */
   gcp?: GcpIdentity | null;
+  /**
+   * 仅用于展示规格和公开参考价，不参与云实例身份匹配。
+   */
+  gcp_machine_type?: string | null;
   host_subnets?: string[];
   hostname: string;
   /**

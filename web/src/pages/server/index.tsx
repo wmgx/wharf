@@ -1,5 +1,5 @@
-import { CloudIcon, CompassIcon, PlusIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChartNoAxesColumnIcon, CompassIcon, PlusIcon } from "lucide-react";
+import { useState } from "react";
 import { Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import { api } from "@/api";
 import { AddServer } from "@/components/add-server";
@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { PlacementRecommendation } from "@/types";
-import { CloudServers } from "./cloud";
+import { CreateCloudServer, type CreateDraft } from "./cloud";
 import { ServerDetail } from "./detail";
 import { ResourceTop } from "./top";
 
@@ -36,7 +36,23 @@ export function Servers() {
   const { guardedNavigate } = useShell();
   const issues = useIssues();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [adding, setAdding] = useState(searchParams.get("add") === "1");
+  const [draft, setDraft] = useState<CreateDraft>();
+  const add = searchParams.get("add");
+  const openAdd = (restore?: CreateDraft) => {
+    setDraft(restore);
+    const next = new URLSearchParams(searchParams);
+    next.set("add", "cloud");
+    setSearchParams(next, { replace: true });
+  };
+  const closeAdd = () => {
+    setDraft(undefined);
+    const next = new URLSearchParams(searchParams);
+    next.delete("add");
+    next.delete("account");
+    next.delete("region");
+    next.delete("machine");
+    setSearchParams(next, { replace: true });
+  };
   const [recOpen, setRecOpen] = useState(false);
   const [recMem, setRecMem] = useState("512");
   const [recDisk, setRecDisk] = useState("2048");
@@ -59,19 +75,15 @@ export function Servers() {
     }
   };
 
-  useEffect(() => {
-    if (searchParams.get("add") !== "1") return;
-    setAdding(true);
-    const next = new URLSearchParams(searchParams);
-    next.delete("add");
-    setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
-
   const params = new URLSearchParams(search);
   const view = !name ? params.get("view") : null;
   const top = view === "top";
-  const cloud = view === "cloud";
-  const focusServer = cloud ? params.get("server") || undefined : undefined;
+  if (view === "cloud") {
+    const server = params.get("server");
+    const account = params.get("account");
+    const accounts = "/security?tab=external-creds" + (account ? `&account=${encodeURIComponent(account)}` : "");
+    return <Navigate to={server ? `/servers/${encodeURIComponent(server)}` : accounts} replace />;
+  }
   const old = name ? undefined : OLD_TABS[params.get("tab") ?? ""];
 
   if (old) {
@@ -85,10 +97,10 @@ export function Servers() {
     );
   }
 
-  if (!name && !top && !cloud && status?.servers.length) {
+  if (!name && !top && status?.servers.length) {
     return (
       <Navigate
-        to={`/servers/${encodeURIComponent(status.servers[0].name)}${searchParams.get("add") === "1" ? "?add=1" : ""}`}
+        to={`/servers/${encodeURIComponent(status.servers[0].name)}${add ? search : ""}`}
         replace
       />
     );
@@ -103,39 +115,41 @@ export function Servers() {
         <AppSelect
           ariaLabel="切换服务器"
           className="h-9 min-w-0 flex-1 font-mono"
-          value={top ? "__top__" : cloud ? "__cloud__" : (name ?? servers[0]?.name ?? "")}
+          value={top ? "__top__" : (name ?? servers[0]?.name ?? "")}
           options={[
             ...servers.map((s) => ({
               value: s.name,
               label: s.name,
               hint: s.online ? "在线" : "离线",
             })),
-            { value: "__cloud__", label: "云服务器" },
             { value: "__top__", label: "资源排行" },
           ]}
           onValueChange={(v) =>
             guardedNavigate(
               v === "__top__"
                 ? "/servers?view=top"
-                : v === "__cloud__"
-                  ? "/servers?view=cloud"
-                  : `/servers/${encodeURIComponent(v)}`,
+                : `/servers/${encodeURIComponent(v)}`,
             )
           }
         />
         <Button
           type="button"
-          variant="outline"
           size="sm"
-          onClick={() => setAdding(true)}
+          onClick={() => openAdd()}
         >
           <PlusIcon className="size-3.5" />
-          接入
+          添加
         </Button>
       </div>
 
       <aside className="hidden xl:flex flex-col w-64 shrink-0 sticky top-0 self-start -my-5 -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
-        <div className="overflow-y-auto min-h-0 flex-1 divide-y">
+        <div className="flex items-center justify-between px-3.5 pt-4 pb-2">
+          <h2 className="text-body font-semibold">服务器 <span className="font-normal text-muted-foreground">{status && servers.length}</span></h2>
+          <Button type="button" size="sm" onClick={() => openAdd()}>
+            <PlusIcon className="size-3.5" />添加
+          </Button>
+        </div>
+        <div className="overflow-y-auto min-h-0 flex-1 space-y-1 px-2 pb-2">
           {!status
             ? [0, 1, 2].map((i) => (
                 <div key={i} className="p-3">
@@ -143,7 +157,7 @@ export function Servers() {
                 </div>
               ))
             : servers.map((s) => {
-                const active = !top && !cloud && s.name === name;
+                const active = !top && s.name === name;
                 const svcCount = status.services.filter(
                   (v) => v.spec.server === s.name,
                 ).length;
@@ -164,15 +178,16 @@ export function Servers() {
                       guardedNavigate(`/servers/${encodeURIComponent(s.name)}`)
                     }
                     className={cn(
-                      "w-full px-3.5 py-3 text-left transition-colors cursor-pointer",
-                      active ? "bg-accent" : "hover:bg-accent/50",
+                      "w-full rounded-lg px-2.5 py-3 text-left transition-colors cursor-pointer",
+                      active ? "bg-primary/[0.07]" : "hover:bg-accent/50",
                     )}
+                    aria-current={active ? "page" : undefined}
                   >
                     <div className="flex items-center gap-2">
                       <StatusDot
                         tone={!s.online ? "bad" : ic > 0 ? "warn" : "ok"}
                       />
-                      <span className="font-mono text-body font-medium truncate">
+                      <span className={cn("font-mono text-body font-medium truncate", active && "text-primary")}>
                         {s.name}
                       </span>
                       {s.agent_outdated && (
@@ -186,7 +201,7 @@ export function Servers() {
                       </span>
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2 text-meta text-muted-foreground tabular-nums">
-                      <span className="truncate">{region || s.report?.os || "—"}</span>
+                      <span className="truncate">{[region || s.report?.os, s.report?.gcp && "Google Cloud"].filter(Boolean).join(" · ") || "—"}</span>
                       <span className="shrink-0 flex items-center gap-1.5">
                         {diskPct != null && (
                           <span className={diskPct >= 85 ? "text-warning font-medium" : undefined}>
@@ -200,32 +215,12 @@ export function Servers() {
                 );
               })}
         </div>
-        <div className="flex items-center justify-between gap-0.5 border-t px-1.5 h-11 shrink-0">
+        <div className="flex items-center gap-1 border-t p-2 shrink-0">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="text-muted-foreground px-1.5"
-            onClick={() => setAdding(true)}
-          >
-            <PlusIcon className="size-3.5" />
-            接入
-          </Button>
-          <Button
-            type="button"
-            variant={cloud ? "secondary" : "ghost"}
-            size="sm"
-            className={cn("px-1.5", !cloud && "text-muted-foreground")}
-            onClick={() => guardedNavigate("/servers?view=cloud")}
-          >
-            <CloudIcon className="size-3.5" />
-            云
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground px-1.5"
+            className="text-muted-foreground flex-1"
             onClick={() => {
               setRecOpen(true);
               void loadRecommend();
@@ -238,10 +233,10 @@ export function Servers() {
             type="button"
             variant={top ? "secondary" : "ghost"}
             size="sm"
-            className="px-1.5"
+            className="flex-1"
             onClick={() => guardedNavigate("/servers?view=top")}
           >
-            排行
+            <ChartNoAxesColumnIcon className="size-3.5" />资源排行
           </Button>
         </div>
       </aside>
@@ -254,40 +249,26 @@ export function Servers() {
         )}
         {top ? (
           <ResourceTop servers={servers} />
-        ) : cloud ? (
-          <CloudServers focusServer={focusServer} />
         ) : name ? (
           <ServerDetail key={name} />
         ) : !status ? (
           <Skeleton className="h-64 rounded-xl" />
         ) : (
-          <Empty
-            action={
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button onClick={() => setAdding(true)}>接入服务器</Button>
-                <Button variant="outline" onClick={() => guardedNavigate("/servers?view=cloud")}>
-                  <CloudIcon className="size-3.5" />
-                  云服务器
-                </Button>
-              </div>
-            }
-          >
-            还没有接入服务器
-          </Empty>
+          <Empty action={<Button onClick={() => openAdd()}>添加服务器</Button>}>还没有接入服务器</Empty>
         )}
       </div>
 
-      <AddServer
-        open={adding}
-        onClose={() => {
-          setAdding(false);
-          if (searchParams.has("add")) {
-            const next = new URLSearchParams(searchParams);
-            next.delete("add");
-            setSearchParams(next, { replace: true });
-          }
-        }}
-      />
+      {(add === "1" || add === "cloud") && (
+        <AddServer initial={add === "1" ? "join" : "cloud"} onClose={closeAdd}>
+          <CreateCloudServer
+            account={searchParams.get("account") ?? undefined}
+            current={servers.find((s) => s.name === name)?.report?.gcp}
+            draft={draft}
+            onBack={openAdd}
+            onClose={closeAdd}
+          />
+        </AddServer>
+      )}
 
       <Dialog open={recOpen} onOpenChange={setRecOpen}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-xl">

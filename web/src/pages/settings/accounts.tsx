@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { CloudIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { MachinePrice } from "@/components/CloudPrice";
 import { ago, CardsSkeleton, ErrorNote, Notice } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
 import { Field, Segmented, toName } from "@/components/fields";
@@ -12,14 +13,31 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
+import { AccountInventory } from "../server/cloud";
 
 type AccountKind = "cloudflare" | "gcp";
 
-const cloudLink = (account: string) => `/servers?view=cloud&account=${encodeURIComponent(account)}`;
+type PendingProject = {
+  kind: "gcp";
+  project: string;
+  servers: { name: string; zone: string; machine?: string | null }[];
+};
+
+function cloudLink(account?: string, quote?: URLSearchParams) {
+  const next = new URLSearchParams({ add: "cloud" });
+  if (account) next.set("account", account);
+  for (const key of ["region", "machine"]) {
+    const value = quote?.get(key);
+    if (value) next.set(key, value);
+  }
+  return `/servers?${next}`;
+}
 
 export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
+  const { status } = useStatus();
   const { data, error, refresh } = usePoll<AccountView[]>(
     "/api/accounts?all=true",
     30000,
@@ -30,16 +48,30 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const addParam = params.get("add");
   const adding = addingNow || addParam === "account" || addParam === "gcp";
   const initialKind: AccountKind = addParam === "gcp" ? "gcp" : "cloudflare";
-  const [selectedName, setSelectedName] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
 
-  const active = selectedName ? (data ?? []).find((a) => a.name === selectedName) ?? null : null;
+  const projects = new Map<string, PendingProject>();
+  for (const server of status?.servers ?? []) {
+    const identity = server.report?.gcp;
+    if (!identity || data?.some((a) => a.kind === "gcp" && a.project === identity.project)) continue;
+    const { project, zone } = identity;
+    const group: PendingProject = projects.get(project) ?? { kind: "gcp", project, servers: [] };
+    group.servers.push({ name: server.name, zone, machine: server.report?.gcp_machine_type });
+    projects.set(project, group);
+  }
+  const active = data?.find((a) => a.name === params.get("account"));
+  const pending = data && !active ? projects.get(params.get("project") ?? "") : undefined;
+  const select = (choice: Record<string, string> = {}) => setParams({ tab: "external-creds", ...choice }, { replace: true });
 
   const closeAdd = () => {
     setAdding(false);
     if (!addParam) return;
+    if (params.get("from") === "create") {
+      navigate(cloudLink(undefined, params), { replace: true });
+      return;
+    }
     const next = new URLSearchParams(params);
     next.delete("add");
     setParams(next, { replace: true });
@@ -70,25 +102,27 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     try {
       await api.del(`/api/accounts/${encodeURIComponent(name)}`);
       toast.success(`已删除账号 ${name}`);
-      if (selectedName === name) setSelectedName(null);
+      if (active?.name === name) select();
       refresh();
     } catch (e) {
       toast.error(`删除 ${name} 失败`, { description: (e as Error).message });
     }
   };
 
-  const cols: Col<AccountView>[] = [
+  const cols: Col<AccountView | PendingProject>[] = [
     {
       key: "name",
       header: "账号",
       cell: (a) => (
         <div className="flex items-center gap-2.5">
           <span className="grid size-7 shrink-0 place-items-center rounded-md border bg-muted text-muted-foreground">
-            <KeyRoundIcon className="size-3.5" />
+            {a.kind === "gcp" ? <CloudIcon className="size-4 text-primary" /> : <KeyRoundIcon className="size-3.5" />}
           </span>
           <div className="min-w-0">
-            <div className="font-medium">{a.name}</div>
-            <div className="font-mono text-xs text-muted-foreground">{a.kind}</div>
+            <div className="font-medium">{"servers" in a ? "Google Cloud" : a.name}</div>
+            <div className="text-xs text-muted-foreground">
+              {"servers" in a ? `待关联 · 已识别 ${a.servers.length} 台` : a.kind === "gcp" ? "Google Cloud" : "Cloudflare"}
+            </div>
           </div>
         </div>
       ),
@@ -97,13 +131,13 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       key: "token",
       header: "凭证",
       show: "hidden sm:table-cell",
-      cell: (a) => <span className="font-mono text-xs text-muted-foreground">{a.token}</span>,
+      cell: (a) => <span className="font-mono text-xs text-muted-foreground">{"servers" in a ? "未授权" : a.token}</span>,
     },
     {
       key: "zones",
       header: "域名 / 项目",
       cell: (a) =>
-        a.kind === "gcp" ? (
+        "servers" in a || a.kind === "gcp" ? (
           <span className="font-mono text-xs text-muted-foreground">{a.project || "—"}</span>
         ) : a.zones.length ? (
           <div className="flex flex-wrap gap-1">
@@ -121,7 +155,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       key: "updated",
       header: "更新时间",
       right: true,
-      cell: (a) => <span className="text-xs text-muted-foreground">{ago(a.updated_at)}</span>,
+      cell: (a) => "servers" in a ? <span className="text-primary">关联账号</span> : <span className="text-xs text-muted-foreground">{ago(a.updated_at)}</span>,
     },
   ];
 
@@ -140,15 +174,42 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               添加账号
             </Button>
           }
-          rows={data}
-          rowKey={(a) => a.name}
+          rows={[...data, ...projects.values()]}
+          rowKey={(a) => "servers" in a ? `project/${a.project}` : a.name}
           cols={cols}
-          onRowClick={(a) => setSelectedName(a.name)}
+          onRowClick={(a) => select("servers" in a ? { project: a.project } : { account: a.name })}
           empty="还没有厂商账号"
         />
       )}
-      <Sheet open={!!active} onOpenChange={(o) => !o && setSelectedName(null)}>
-        <SheetContent className="w-full sm:max-w-md overflow-y-auto overflow-x-hidden p-5">
+      <Sheet open={!!active || !!pending} onOpenChange={(o) => !o && select()}>
+        <SheetContent aria-describedby={undefined} className="w-full sm:max-w-md overflow-y-auto overflow-x-hidden p-5">
+          {pending && (
+            <>
+              <SheetHeader className="p-0">
+                <SheetTitle>Google Cloud</SheetTitle>
+                <div className="text-meta text-muted-foreground">{pending.project} · 未授权</div>
+              </SheetHeader>
+              <h3 className="mt-3 text-body font-medium">Agent 已识别的服务器 · {pending.servers.length} 台</h3>
+              <div className="divide-y rounded-xl border px-4">
+                {pending.servers.map(({ name, zone, machine }) => (
+                  <div key={name} className="space-y-1.5 py-3">
+                    <Link to={`/servers/${encodeURIComponent(name)}`} className="flex flex-wrap justify-between gap-1 text-body hover:text-primary">
+                      <span className="font-mono font-medium">{name}</span>
+                      <span className="text-meta text-muted-foreground">{zone}</span>
+                    </Link>
+                    {machine && (
+                      <div className="flex flex-wrap justify-between gap-1 text-meta text-muted-foreground">
+                        <span>{machine}</span><MachinePrice zone={zone} machine={machine} />
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <Button className="self-end" onClick={() => select({ project: pending.project, add: "gcp" })}>
+                关联 Google Cloud 账号
+              </Button>
+            </>
+          )}
           {active && (
             <div className="flex flex-col gap-5">
               <SheetHeader className="p-0">
@@ -156,7 +217,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               </SheetHeader>
               <Facts
                 items={[
-                  ["类型", <span className="font-mono text-xs">{active.kind}</span>],
+                  ["厂商", active.kind === "gcp" ? "Google Cloud" : "Cloudflare"],
                   ...(active.kind === "gcp"
                     ? ([["项目", <span className="font-mono text-xs">{active.project || "—"}</span>]] as [string, React.ReactNode][])
                     : []),
@@ -185,10 +246,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
+              {active.kind === "gcp" && <AccountInventory key={active.name} account={active.name} />}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
                 {active.kind === "gcp" && (
                   <Button asChild size="sm">
-                    <Link to={cloudLink(active.name)}><CloudIcon />云服务器</Link>
+                    <Link to={cloudLink(active.name)}><PlusIcon />新建云服务器</Link>
                   </Button>
                 )}
                 {active.kind === "cloudflare" && (
@@ -226,14 +288,17 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       {adding && (
         <AddAccount
           initialKind={initialKind}
+          project={pending?.project}
           taken={(data ?? []).map((a) => a.name)}
           onClose={closeAdd}
           onAdded={(account) => {
-            if (addParam === "gcp" && account.kind === "gcp") {
-              navigate(cloudLink(account.name), { replace: true });
+            if (params.get("from") === "create" && account.kind === "gcp") {
+              navigate(cloudLink(account.name, params), { replace: true });
               return;
             }
-            closeAdd();
+            setAdding(false);
+            if (account.kind === "gcp") select({ account: account.name });
+            else closeAdd();
             refresh();
           }}
         />
@@ -246,11 +311,13 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
 /** 只在打开时挂载，关掉即丢弃输入的凭据，不落盘不打印。 */
 function AddAccount({
   initialKind = "cloudflare",
+  project,
   taken,
   onClose,
   onAdded,
 }: {
   initialKind?: AccountKind;
+  project?: string;
   taken: string[];
   onClose: () => void;
   onAdded: (account: AccountView) => void;
@@ -314,6 +381,10 @@ function AddAccount({
         setFileError("不是 Google Cloud 服务账号密钥");
         return;
       }
+      if (project && obj.project_id !== project) {
+        setFileError(`密钥所属项目与 ${project} 不一致`);
+        return;
+      }
       setToken(text);
       setGcpMeta({
         project: typeof obj.project_id === "string" ? obj.project_id : undefined,
@@ -365,16 +436,13 @@ function AddAccount({
           <DialogTitle>添加厂商账号</DialogTitle>
         </DialogHeader>
         <div className="grid gap-4">
-          <Field label="厂商类型">
-            <Segmented
-              value={kind}
-              onChange={switchKind}
-              options={[
-                ["cloudflare", "Cloudflare"],
-                ["gcp", "GCP"],
-              ]}
-            />
-          </Field>
+          {project ? (
+            <div className="text-body">Google Cloud · {project}</div>
+          ) : (
+            <Field label="厂商类型">
+              <Segmented value={kind} onChange={switchKind} options={[["cloudflare", "Cloudflare"], ["gcp", "Google Cloud"]]} />
+            </Field>
+          )}
           <Field label="名称" htmlFor="acc-name">
             <Input
               id="acc-name"

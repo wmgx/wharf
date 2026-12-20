@@ -33,8 +33,13 @@ const PUBLIC_IP_TTL: Duration = Duration::from_secs(30 * 60);
 const PUBLIC_IP_RETRY_TTL: Duration = Duration::from_secs(5 * 60);
 const PUBLIC_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 仅在 GCE 上读固定的三个标识，既不跟随跳转，也不经过代理。
-async fn gcp_identity() -> Result<Option<GcpIdentity>, ()> {
+struct GcpInfo {
+  identity: GcpIdentity,
+  machine_type: Option<String>,
+}
+
+/// 仅在 GCE 上读身份和机型，既不跟随跳转，也不经过代理。
+async fn gcp_identity() -> Result<Option<GcpInfo>, ()> {
   if std::fs::read_to_string("/sys/class/dmi/id/product_name")
     .unwrap_or_default()
     .trim()
@@ -46,7 +51,7 @@ async fn gcp_identity() -> Result<Option<GcpIdentity>, ()> {
   read_gcp_identity().await.map(Some).ok_or(())
 }
 
-async fn read_gcp_identity() -> Option<GcpIdentity> {
+async fn read_gcp_identity() -> Option<GcpInfo> {
   let client = reqwest::Client::builder()
     .no_proxy()
     .redirect(reqwest::redirect::Policy::none())
@@ -77,15 +82,20 @@ async fn read_gcp_identity() -> Option<GcpIdentity> {
     }
     String::from_utf8(bytes).ok()
   };
-  let (project, zone, id) = tokio::join!(
+  let (project, zone, id, machine_type) = tokio::join!(
     read("project/project-id"),
     read("instance/zone"),
-    read("instance/id")
+    read("instance/id"),
+    read("instance/machine-type")
   );
-  Some(GcpIdentity {
-    project: project?,
-    zone: zone?.rsplit('/').next()?.to_owned(),
-    id: id?,
+  Some(GcpInfo {
+    identity: GcpIdentity {
+      project: project?,
+      zone: zone?.rsplit('/').next()?.to_owned(),
+      id: id?,
+    },
+    machine_type: machine_type
+      .and_then(|v| v.rsplit('/').next().map(str::to_owned)),
   })
 }
 
@@ -94,7 +104,7 @@ type CachedIp = (Instant, Option<String>);
 
 #[derive(Clone)]
 pub struct Reporter {
-  gcp: Arc<tokio::sync::OnceCell<Option<GcpIdentity>>>,
+  gcp: Arc<tokio::sync::OnceCell<Option<GcpInfo>>>,
   docker: Docker,
   /// 环境变量 `WHARF_PUBLIC_IP` 的覆盖值。
   public_ip: Option<String>,
@@ -149,8 +159,10 @@ impl Reporter {
       crate::external::quota(),
       async { self.subnets.lock().await.collect(&self.docker).await },
     );
+    let gcp = gcp.ok().and_then(Option::as_ref);
     AgentReport {
-      gcp: gcp.ok().cloned().flatten(),
+      gcp: gcp.map(|g| g.identity.clone()),
+      gcp_machine_type: gcp.and_then(|g| g.machine_type.clone()),
       backup_repos: scan_backup_repos(
         Path::new(BACKUP_ROOT),
         Path::new(CORE_BACKUP_ROOT),

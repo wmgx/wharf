@@ -141,6 +141,9 @@ pub fn sanitize_report(r: &mut AgentReport) {
       && wharf_providers::gcp::valid_name(&g.zone)
       && wharf_providers::gcp::valid_name(&g.project)
   });
+  r.gcp_machine_type = r.gcp_machine_type.take().filter(|name| {
+    r.gcp.is_some() && wharf_providers::gcp::valid_name(name)
+  });
   if let Some(repos) = &mut r.backup_repos {
     repos.retain(|name, _| {
       wharf_api_types::validate_name("备份仓库", name).is_ok()

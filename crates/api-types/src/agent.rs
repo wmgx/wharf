@@ -313,6 +313,9 @@ pub struct AgentReport {
   /// 云端身份与公网地址无关，重装同名实例时 ID 会变。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub gcp: Option<crate::cloud::GcpIdentity>,
+  /// 仅用于展示规格和公开参考价，不参与云实例身份匹配。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gcp_machine_type: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub backup_repos: Option<std::collections::BTreeMap<String, u32>>,
   pub version: String,
