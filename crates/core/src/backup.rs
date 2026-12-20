@@ -1407,7 +1407,9 @@ fn restic_call_timeout(action: &ResticAction) -> Duration {
     ResticAction::Ls { .. } | ResticAction::DiffLocal { .. } => {
       RESTIC_INDEX_TIMEOUT
     }
-    ResticAction::Prune | ResticAction::PruneV2 { .. } => {
+    ResticAction::Check
+    | ResticAction::Prune
+    | ResticAction::PruneV2 { .. } => {
       return RESTIC_TIMEOUT;
     }
     _ => return LIST_TIMEOUT,
@@ -1439,6 +1441,8 @@ async fn local_call<T: serde::de::DeserializeOwned>(
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MigrationStatus {
+  Verified,
+  Legacy,
   Migrated,
   AlreadyOk,
   NoRepo,
@@ -1542,6 +1546,149 @@ struct MigrationResult {
   error: Option<ApiError>,
 }
 
+/// 只读清单。沿用迁移和清理的范围，包括以前用过的备份机。
+pub async fn maintenance(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+) -> ApiResult<serde_json::Value> {
+  auth.require(Perm::Read)?;
+  let snap = snapshot::load(&s.db).await?;
+  let repos = repositories(&s, &snap).await?;
+  let legacy = [
+    LEGACY_KEY_SECRET,
+    LEGACY_HTTP_SECRET,
+    LEGACY_HTTP_HASH_SECRET,
+  ]
+  .iter()
+  .any(|name| snap.secrets.contains_key(*name));
+  Ok(Json(serde_json::json!({
+    "repositories": repos.into_iter().map(|(target, service)| serde_json::json!({
+      "target": target, "service": service
+    })).collect::<Vec<_>>(),
+    "legacy": legacy,
+    "can_check": auth.has(Perm::Plan),
+    "can_migrate": auth.has(Perm::Admin),
+    "can_cleanup": auth.has(Perm::Admin) && auth.has(Perm::Confirm),
+  })))
+}
+
+async fn require_empty_repo(
+  state: &AppState,
+  snap: &Snap,
+  repo: (&str, &str),
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
+  if local_call::<bool>(
+    state,
+    snap,
+    repo,
+    "",
+    ResticAction::RepoNonempty,
+    cancel,
+  )
+  .await?
+  {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      format!(
+        "服务器 {} 上的 {} 备份目录非空，但无法确认仓库口令",
+        repo.0, repo.1
+      ),
+    ));
+  }
+  Ok(())
+}
+
+pub async fn check_all(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+) -> ApiResult<MigrateReport> {
+  auth.require(Perm::Read)?;
+  auth.require(Perm::Plan)?;
+  let snap = snapshot::load(&s.db).await?;
+  let cancel = CancellationToken::new();
+  let _cancel = cancel.clone().drop_guard();
+  let mut results = Vec::new();
+  for (target, service) in repositories(&s, &snap).await? {
+    let outcome = async {
+      let guard = s.locks.acquire(
+        crate::locks::LockSpec::Backup(service.clone()),
+        "校验备份仓库",
+      )?;
+      guard.reserve_backup_target(target.clone())?;
+      let (key, legacy) = repository_secrets(&s, &service).await?;
+      let repo = (target.as_str(), service.as_str());
+      if let Some(key) = &key {
+        match local_call::<bool>(
+          &s,
+          &snap,
+          repo,
+          key,
+          ResticAction::Check,
+          &cancel,
+        )
+        .await
+        {
+          Ok(true) => return Ok(MigrationStatus::Verified),
+          Ok(false) => return Ok(MigrationStatus::NoRepo),
+          Err(e)
+            if e.code == ErrorCode::Forbidden && legacy.is_some() => {
+          }
+          Err(e) => return Err(e),
+        }
+      }
+      if let Some(legacy) = &legacy {
+        return Ok(
+          if local_call::<bool>(
+            &s,
+            &snap,
+            repo,
+            legacy,
+            ResticAction::Check,
+            &cancel,
+          )
+          .await?
+          {
+            MigrationStatus::Legacy
+          } else {
+            MigrationStatus::NoRepo
+          },
+        );
+      }
+      require_empty_repo(&s, &snap, repo, &cancel).await?;
+      Ok(MigrationStatus::NoRepo)
+    }
+    .await;
+    results
+      .push(MigrationResult::from_result(target, service, outcome));
+  }
+  Ok(Json(MigrateReport {
+    repositories: results,
+  }))
+}
+
+impl MigrationResult {
+  fn from_result(
+    target: String,
+    service: String,
+    outcome: Result<MigrationStatus, ApiError>,
+  ) -> Self {
+    let (status, error) = match outcome {
+      Ok(status) => (status, None),
+      Err(e) if e.code == ErrorCode::AgentOffline => {
+        (MigrationStatus::SkippedOffline, Some(e))
+      }
+      Err(e) => (MigrationStatus::Failed, Some(e)),
+    };
+    Self {
+      target,
+      service,
+      status,
+      error: error.map(crate::log_redact::redact_error),
+    }
+  }
+}
+
 pub async fn migrate_all(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -1568,19 +1715,8 @@ pub async fn migrate_all(
       .await
     }
     .await;
-    let (status, error) = match outcome {
-      Ok(status) => (status, None),
-      Err(e) if e.code == ErrorCode::AgentOffline => {
-        (MigrationStatus::SkippedOffline, Some(e))
-      }
-      Err(e) => (MigrationStatus::Failed, Some(e)),
-    };
-    results.push(MigrationResult {
-      target,
-      service,
-      status,
-      error: error.map(crate::log_redact::redact_error),
-    });
+    results
+      .push(MigrationResult::from_result(target, service, outcome));
   }
   Ok(Json(MigrateReport {
     repositories: results,
@@ -1651,6 +1787,8 @@ pub async fn cleanup_legacy(
       )
       .await?;
       if keys.is_empty() {
+        // 配置文件损坏也可能返回“找不到仓库”，不能据此删除旧口令。
+        require_empty_repo(&s, &snap, repo, &cancel).await?;
         continue;
       }
       let key = key.ok_or_else(|| {

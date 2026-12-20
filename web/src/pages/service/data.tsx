@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { SectionTitle } from "@/components/common";
 import { EmptyState } from "@/components/EmptyState";
@@ -12,6 +13,7 @@ import type { ServiceView } from "@/types";
 
 export function DataTab({ svc }: { svc: ServiceView }) {
   const [params, setParams] = useSearchParams();
+  const [entryCount, setEntryCount] = useState<number>();
   const sub = params.get("sub") === "backup" ? "backup" : "files";
   const hasData =
     Boolean(svc.spec.volumes?.some((v) => !v.from_service)) ||
@@ -22,7 +24,7 @@ export function DataTab({ svc }: { svc: ServiceView }) {
       <Segmented
         value={sub}
         options={[
-          ["files", svc.data?.length ? `数据卷文件 (${svc.data.length})` : "数据卷文件"],
+          ["files", entryCount == null ? "数据卷文件" : `数据卷文件 (${entryCount})`],
           ["backup", "备份与快照"],
         ]}
         onChange={(nextSub) => {
@@ -35,7 +37,7 @@ export function DataTab({ svc }: { svc: ServiceView }) {
 
       {sub === "files" ? (
         <div className="space-y-5">
-          <Files name={svc.name} />
+          <Files key={svc.name} name={svc.name} onCount={setEntryCount} />
           <section>
             <SectionTitle count={svc.data?.length}>挂载目录</SectionTitle>
             {!svc.data?.length ? (

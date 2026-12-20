@@ -2393,6 +2393,8 @@ pub struct Fleet {
   pub dns_records: BTreeMap<String, ManagedDnsSpec>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub vars: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub egress_proxies: BTreeMap<String, crate::egress::EgressProxy>,
   /// 定时任务与脚本快照（口令已脱敏；`plan`/`apply` 不变更任务，仍用 `wharf task` 管理）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub tasks: BTreeMap<String, crate::view::TaskSpec>,
@@ -2421,6 +2423,13 @@ pub struct MigrateOptions {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // 一次计划只有几个，装箱改动面太大
 pub enum Change {
+  UpsertEgressProxy {
+    name: String,
+    spec: crate::egress::EgressProxy,
+  },
+  RemoveEgressProxy {
+    name: String,
+  },
   UpsertVar {
     name: String,
     value: String,

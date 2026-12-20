@@ -148,6 +148,7 @@ pub enum LockSpec {
   BackupTarget(String),
   Cleanup(String),
   CleanupPath(PathBuf),
+  TaskRuntime(String, Option<String>),
 }
 
 impl LockSpec {
@@ -171,6 +172,9 @@ impl LockSpec {
       | (CoreMaintenance, CoreBackup) => true,
       (Backup(_), Backup(_)) => true,
       (BackupTarget(a), BackupTarget(b)) => a == b,
+      (TaskRuntime(a, left), TaskRuntime(b, right)) => {
+        a == b && (left.is_none() || right.is_none() || left == right)
+      }
       (Apply { bind_sources, .. }, CleanupPath(path))
       | (CleanupPath(path), Apply { bind_sources, .. }) => {
         bind_sources.iter().any(|source| {
@@ -289,6 +293,16 @@ impl OpLocks {
       .any(|held| {
         held.specs.iter().any(|spec| service.conflicts(spec))
       })
+  }
+
+  pub(crate) fn runtime_building(
+    &self,
+    name: &str,
+    server: &str,
+  ) -> bool {
+    self.state.lock().unwrap_or_else(|p|p.into_inner()).held.values().any(|held|
+      held.specs.iter().any(|spec|matches!(spec,LockSpec::TaskRuntime(n,Some(s)) if n==name && s==server))
+    )
   }
 
   pub(crate) fn active(&self) -> Vec<String> {

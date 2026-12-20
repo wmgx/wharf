@@ -37,6 +37,7 @@ pub mod service_checks;
 pub mod share_pin;
 pub mod spec;
 pub mod symlink;
+pub mod task_runtime;
 pub mod token;
 pub mod trusted_proxies;
 pub mod tunnel;

@@ -204,6 +204,8 @@ async fn legacy_repo_adds_service_key_before_cleanup() {
     let is_legacy = job.password.0 == known_old;
     let valid = is_legacy || new.as_ref() == Some(&job.password.0);
     match job.action {
+      ResticAction::Check if valid => Ok(json!(true)),
+      ResticAction::Check => Err(ApiError::new(ErrorCode::Forbidden, "备份仓库口令不匹配")),
       ResticAction::ListKeys if valid => Ok(json!([{"id":"abcd", "current":true}])),
       ResticAction::Snapshots if valid => Ok(json!([{
         "id": "abcd", "short_id": "abcd", "time": "2026-01-01T00:00:00Z", "hostname": "s1"
@@ -239,6 +241,16 @@ async fn legacy_repo_adds_service_key_before_cleanup() {
     1
   );
   assert_eq!(secret_count(&state).await, before + 3);
+  let check = || {
+    let mut caller = auth(false);
+    caller.perms = [Perm::Read, Perm::Plan].into_iter().collect();
+    check_all(State(state.clone()), caller)
+  };
+  let checked = check().await.map_err(|e| e.0).unwrap().0;
+  assert!(matches!(
+    checked.repositories[0].status,
+    MigrationStatus::Legacy
+  ));
   let report = migrate_all(State(state.clone()), auth(true))
     .await
     .map_err(|e| e.0)
@@ -247,6 +259,11 @@ async fn legacy_repo_adds_service_key_before_cleanup() {
   assert!(matches!(
     report.repositories[0].status,
     MigrationStatus::Migrated
+  ));
+  let checked = check().await.map_err(|e| e.0).unwrap().0;
+  assert!(matches!(
+    checked.repositories[0].status,
+    MigrationStatus::Verified
   ));
   let view = show().await.map_err(|e| e.0).unwrap().0;
   assert_eq!(view.records.len(), 1);

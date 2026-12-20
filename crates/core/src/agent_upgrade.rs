@@ -948,10 +948,7 @@ pub(crate) fn core_check_proxies(
         &route.domains,
       )
     {
-      push(wharf_providers::http::ProxyEndpoint {
-        url: format!("http://{}", route.exit),
-        basic_auth: Some(("wharf".into(), route.token)),
-      });
+      push(crate::egress::proxy_endpoint(&route));
     }
   }
   for raw in [&row.settings.git_proxy, &row.settings.pull_proxy] {

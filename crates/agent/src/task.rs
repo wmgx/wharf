@@ -192,12 +192,18 @@ pub async fn run(
   let output = match &job.how {
     TaskHow::Script {
       image,
+      local_image,
       runtime,
       code,
       deps,
       mirrors,
       env,
     } => {
+      if *local_image
+        && !wharf_api_types::task_runtime::valid_image_id(image)
+      {
+        return Err(ApiError::invalid("运行环境镜像 ID 无效"));
+      }
       let root = docker.data_dir.join("tasks");
       fs::create_dir_all(&root).map_err(io_err(&root))?;
       let work = work_dir(&root, &job.name)?;
@@ -244,7 +250,9 @@ pub async fn run(
       }
       write_env(&dir.join("env"), &vars)?;
       crate::build::remove_container(docker, &name).await;
-      docker.pull(image, &job.pull, ctx, &mut Vec::new()).await?;
+      if !local_image {
+        docker.pull(image, &job.pull, ctx, &mut Vec::new()).await?;
+      }
       let ids = if with_deps {
         docker.image_info(std::slice::from_ref(image), ctx).await
       } else {
@@ -283,6 +291,9 @@ pub async fn run(
           ])
           .args(["-v", &format!("{}:/deps", staged.path().display())])
           .args(["-v", &format!("{}:/wharf:ro", dir.display())]);
+        if *local_image {
+          cmd = cmd.arg("--pull=never");
+        }
         cmd = add_resource_limits(cmd, job);
         cmd = match runtime {
           ScriptRuntime::Python => {
@@ -362,6 +373,9 @@ pub async fn run(
         ])
         .args(["--env-file", &dir.join("env").to_string_lossy()])
         .args(["-v", &format!("{}:/data", data_dir.display())]);
+      if *local_image {
+        cmd = cmd.args(["--pull=never"]);
+      }
       if with_deps {
         cmd = cmd
           .args(["-v", &format!("{}:/deps:ro", deps_dir.display())]);
@@ -564,6 +578,7 @@ async fn run_sso(
 ) -> Result<TaskRunResult, ApiError> {
   let TaskHow::Script {
     image,
+    local_image: false,
     runtime,
     code,
     deps,

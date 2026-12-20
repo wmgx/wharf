@@ -189,7 +189,7 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
                   ? ([["服务", <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">{s.service}</Link>]] as const)
                   : []),
                 ...(s.kind === "script"
-                  ? ([["运行环境", { python: "Python", node: "Node", shell: "Shell" }[s.runtime]]] as const)
+                  ? ([["运行环境", <Link to="/tasks?view=runtimes" className="hover:underline">{s.runtime_env ?? { python: "Python", node: "Node", shell: "Shell" }[s.runtime]}</Link>]] as const)
                   : []),
                 ...((s.kind === "container" || s.kind === "script") && s.image
                   ? ([["镜像", <span className="font-mono text-meta break-all">{s.image}</span>]] as const)

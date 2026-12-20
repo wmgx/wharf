@@ -55,6 +55,9 @@ pub struct SetArgs {
   script: Option<String>,
   #[arg(long, value_parser = ["python", "node", "shell"])]
   runtime: Option<String>,
+  /// 切换到自定义运行环境，清除单任务镜像和依赖。
+  #[arg(long, conflicts_with_all = ["runtime", "script_image", "deps"])]
+  runtime_env: Option<String>,
   #[arg(long)]
   script_image: Option<String>,
   #[arg(long, conflicts_with = "script_image")]
@@ -100,7 +103,7 @@ pub struct SetArgs {
 impl SetArgs {
   fn edits(
     &self,
-  ) -> [(bool, &'static str, &'static [&'static str]); 30] {
+  ) -> [(bool, &'static str, &'static [&'static str]); 31] {
     [
       (self.schedule.is_some(), "--schedule", &[]),
       (self.use_egress || self.no_use_egress, "--use-egress", &[]),
@@ -151,6 +154,7 @@ impl SetArgs {
       ),
       (self.script.is_some(), "--script", &["脚本"]),
       (self.runtime.is_some(), "--runtime", &["脚本"]),
+      (self.runtime_env.is_some(), "--runtime-env", &["脚本"]),
       (self.script_image.is_some(), "--script-image", &["脚本"]),
       (self.clear_script_image, "--clear-script-image", &["脚本"]),
       (self.deps.is_some(), "--deps", &["脚本"]),
@@ -340,6 +344,7 @@ fn apply_task_set(
     }
     TaskKind::Script {
       runtime,
+      runtime_env,
       code,
       deps,
       image,
@@ -350,6 +355,7 @@ fn apply_task_set(
         *code = script_text(path)?;
       }
       if let Some(value) = &args.runtime {
+        *runtime_env = None;
         *runtime = match value.as_str() {
           "python" => ScriptRuntime::Python,
           "node" => ScriptRuntime::Node,
@@ -406,6 +412,20 @@ pub(super) async fn set(
   }
   let mut spec = task.spec.clone();
   apply_task_set(&mut spec, &args)?;
+  if let Some(name) = &args.runtime_env
+    && let TaskKind::Script {
+      runtime,
+      runtime_env,
+      deps,
+      image,
+      ..
+    } = &mut spec.how
+  {
+    *runtime = super::runtime::language(c, name).await?;
+    *runtime_env = Some(name.clone());
+    deps.clear();
+    *image = None;
+  }
   save(c, &path, &args.name, &task.spec, &spec, args.dry_run, j).await
 }
 

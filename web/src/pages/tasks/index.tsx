@@ -20,22 +20,17 @@ import { useListState } from "@/lib/listState";
 import { cn } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { Status, TaskView } from "@/types";
+import type { Status, TaskRuntime, TaskView } from "@/types";
+import { RuntimeDialog, RuntimesPanel, runtimeLabels } from "./runtimes";
 import { NewTaskDialog } from "./form";
 import { KIND, STATUS, cronText, targetServer, where } from "./model";
 import { useSearchParams } from "react-router-dom";
 
 type StatusFilter = "all" | "failed" | "off";
 
-const RUNTIME_LABELS: Record<string, string> = {
-  python: "Python",
-  node: "Node",
-  shell: "Shell",
-};
-
 function kindText(t: TaskView): string {
   if (t.spec.kind !== "script") return KIND[t.spec.kind];
-  return `脚本 · ${RUNTIME_LABELS[t.spec.runtime] ?? t.spec.runtime}`;
+  return `脚本 · ${t.spec.runtime_env ?? runtimeLabels[t.spec.runtime]}`;
 }
 
 function lastTone(status: NonNullable<TaskView["last"]>["status"]): "ok" | "warn" | "error" | "idle" {
@@ -186,15 +181,10 @@ export function TasksPage() {
     return { names, groups };
   }, [data, status?.services]);
 
-  const runtimeFailed = useMemo(
-    () =>
-      (data ?? []).some(
-        (t) =>
-          (t.spec.kind === "script" || t.spec.kind === "container") &&
-          (t.last?.status === "failed" || t.last?.status === "timed_out"),
-      ),
-    [data],
-  );
+  const runtimes = usePoll<TaskRuntime[]>("/api/task-runtimes", active === "runtimes" ? 5000 : 60000);
+  const runtimeUnsupported = runtimes.error?.status === 404;
+  const [editing, setEditing] = useState<TaskRuntime | "new" | null>(null);
+  const runtimeFailed = runtimes.data?.some((r) => Object.values(r.builds).some((b) => b.status === "error"));
 
   const serverChoices = [
     { value: "all", label: "全部服务器" },
@@ -208,14 +198,19 @@ export function TasksPage() {
     <div className="space-y-5">
       <PageHeader
         title="定时任务"
-        count={data?.length}
+        count={active === "runtimes" ? runtimes.data?.length : data?.length}
         actions={
           active !== "runtimes" ? (
             <Button type="button" onClick={() => setCreating(true)}>
               <PlusIcon className="size-4" />
               新建任务
             </Button>
-          ) : undefined
+          ) : (
+            <Button type="button" disabled={!runtimes.data || runtimeUnsupported} onClick={() => setEditing("new")}>
+              <PlusIcon className="size-4" />
+              新建运行环境
+            </Button>
+          )
         }
       >
         <Tabs value={active} onValueChange={(v) => {
@@ -305,15 +300,32 @@ export function TasksPage() {
         </div>
       )}
 
-      <ErrorNote error={error} />
+      {active === "runtimes" && runtimeUnsupported ? (
+        <EmptyState title="当前控制面不支持独立运行环境" />
+      ) : (
+        <ErrorNote error={active === "runtimes" ? runtimes.error : error} />
+      )}
 
-      {!data ? (
+      {active === "runtimes" ? (
+        <>
+          {!runtimeUnsupported && (runtimes.data || runtimes.loading) && (
+            <RuntimesPanel items={runtimes.data ?? []} loading={runtimes.loading} onEdit={setEditing} />
+          )}
+          {editing && (
+            <RuntimeDialog
+              current={editing === "new" ? null : editing}
+              items={runtimes.data ?? []}
+              refresh={runtimes.refresh}
+              onClose={() => setEditing(null)}
+            />
+          )}
+        </>
+      ) : !data ? (
         <Skeleton className="h-44 rounded-xl" />
       ) : data.length === 0 ? (
         <EmptyState title="还没有定时任务" />
       ) : active !== "list" ? (
         <TaskOverview
-          view={active}
           rows={rows}
           tasks={data}
           status={status}
@@ -503,7 +515,6 @@ function scheduleSlot(cron?: string, nextAt?: string | null): number | null {
 }
 
 function TaskOverview({
-  view,
   rows,
   tasks,
   status,
@@ -511,7 +522,6 @@ function TaskOverview({
   query,
   failedOnly,
 }: {
-  view: "schedule" | "runtimes";
   rows: TaskView[];
   tasks: TaskView[];
   status?: Status | null;
@@ -520,31 +530,6 @@ function TaskOverview({
   failedOnly: boolean;
 }) {
   const { guardedNavigate } = useShell();
-  const openTask = (t: TaskView) => guardedNavigate("/tasks/" + encodeURIComponent(t.name));
-  const name = { key: "name", header: "任务", cell: (t: TaskView) => <span className="font-medium wrap-anywhere">{t.name}</span> };
-  const target = { key: "target", header: "执行位置", cell: where };
-
-  if (view === "runtimes") {
-    return (
-      <DataTable
-        fill
-        rows={rows.filter((t) => t.spec.kind === "script" || t.spec.kind === "container")}
-        rowKey={(t) => t.name}
-        onRowClick={openTask}
-        empty="暂无匹配的脚本或一次性容器"
-        cols={[
-          name, target,
-          { key: "type", header: "运行环境", cell: kindText },
-          {
-            key: "image", header: "镜像", className: "font-mono text-meta wrap-anywhere",
-            cell: ({ spec }) => (spec.kind === "script" || spec.kind === "container") && (spec.image || "默认镜像"),
-          },
-          { key: "timeout", header: "超时", right: true, cell: (t) => t.spec.timeout_secs + " 秒" },
-        ]}
-      />
-    );
-  }
-
   const kw = query.trim().toLowerCase();
   const taskItems = rows
     .filter((t) => t.spec.enabled && !t.migrating)

@@ -152,8 +152,8 @@ export function ServiceChecks({
         </Field>
       </div>}
     </Panel>) : (<Panel className="p-4">
-      {!servers.length ? <span className="text-sm text-muted-foreground">需要另一台服务器存放备份</span> : <Field label="备份到" htmlFor="service-backup" help="每天自动备份到选中的服务器。">
-        <Picker id="service-backup" value={draft.backup?.to ?? ""} options={[{ value: "", label: "不备份" }, ...servers]} onChange={(v) => set({ backup: v ? { to: v } : undefined })} />
+      {!servers.length && !draft.backup ? <span className="text-sm text-muted-foreground">需要另一台服务器存放备份</span> : <Field label="备份到" htmlFor="service-backup" help="每天自动备份到选中的服务器。">
+        <Picker id="service-backup" placeholder={draft.backup?.to} value={draft.backup?.to ?? ""} options={[{ value: "", label: "不备份" }, ...servers]} onChange={(v) => set({ backup: v ? { ...draft.backup, to: v } : undefined })} />
       </Field>}
     </Panel>)}
     <SaveBar changed={dirty([kind]) ? [kind === "monitor" ? "健康检查" : "备份"] : []} disabled={valid ? undefined : "健康检查的路径或状态码不正确"} onReset={() => { reset(); setExpect(svc.spec.monitor?.expect?.toString() ?? ""); }} onSubmit={() => actions.plan({ title: `修改 ${svc.name}`, changes: [{ op: "upsert_service", name: svc.name, spec: { ...svc.spec, [kind]: draft[kind] } }] })} />

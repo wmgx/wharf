@@ -81,7 +81,7 @@ async function request<T>(
 
 export const api = {
   get: <T>(path: string, init?: { signal?: AbortSignal }) => request<T>("GET", path, undefined, init),
-  post: <T>(path: string, body: unknown) => request<T>("POST", path, body),
+  post: <T>(path: string, body: unknown, init?: { signal?: AbortSignal }) => request<T>("POST", path, body, init),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   /** 请求体是文件原样内容。 */
   upload: <T>(path: string, file: Blob) => request<T>("PUT", path, file),

@@ -204,6 +204,10 @@ pub enum AgentMsg {
     core_move_v1: bool,
     #[serde(default)]
     backup_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backup_check: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_runtime: bool,
     #[serde(default)]
     build_v2: bool,
     #[serde(default)]
@@ -223,6 +227,8 @@ pub enum AgentMsg {
     project_files_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     workload_egress_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    egress_proxy_auth: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     extra_logs_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -854,6 +860,8 @@ pub enum AgentOp {
   ServiceExec(ServiceExecJob),
   /// 定时任务：在服务容器里执行命令，或跑一次性容器。结果是 [TaskRunResult]。
   TaskRun(TaskRunJob),
+  /// 构建或清理独立任务环境。
+  TaskRuntime(crate::task_runtime::Job),
   TaskArtifactRead {
     task: String,
     run_id: i64,

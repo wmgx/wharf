@@ -234,6 +234,36 @@ fn put(
   Ok(())
 }
 
+/// 出口只保存密钥名，轮换后让借用它的机器在下次执行计划时重新配置。
+pub(crate) fn egress_secret_changed(
+  c: &Connection,
+  name: &str,
+  value: &str,
+) -> Result<(), ApiError> {
+  let used: bool = c.query_row(
+    "SELECT EXISTS(SELECT 1 FROM resources WHERE kind='egress_proxy' AND json_extract(spec,'$.auth_secret')=?1)",
+    [name], |r| r.get(0)
+  ).map_err(sql_err)?;
+  if !used {
+    return Ok(());
+  }
+  crate::egress::validate_proxy_credentials(value)?;
+  let world = World::from_rows(db::all_resources(c)?)?;
+  for (server, row) in &world.servers {
+    if crate::egress::via_candidates(&row.settings).any(|exit| {
+      exit
+        .strip_prefix("proxy:")
+        .and_then(|key| world.egress_proxies.get(key))
+        .is_some_and(|proxy| {
+          proxy.spec.auth_secret.as_deref() == Some(name)
+        })
+    }) {
+      put(c, ("egress", server), ("", ""), None, &())?;
+    }
+  }
+  Ok(())
+}
+
 pub(crate) fn put_core_move(
   c: &Connection,
   id: &str,

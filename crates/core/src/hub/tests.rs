@@ -41,6 +41,7 @@ fn old_hello_has_no_host_shell_capability() {
     safe_host_bind_v2,
     project_files_v2,
     workload_egress_v1,
+    egress_proxy_auth,
     data_cleanup,
     exec_v2,
     shared_volumes,
@@ -54,6 +55,8 @@ fn old_hello_has_no_host_shell_capability() {
     backup_move,
     core_move_v1,
     backup_v2,
+    backup_check,
+    task_runtime,
     build_v2,
     build_v3,
     registry_v1,
@@ -96,6 +99,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!safe_host_bind_v2);
   assert!(!project_files_v2);
   assert!(!workload_egress_v1);
+  assert!(!egress_proxy_auth);
   assert!(!data_cleanup);
   assert!(!exec_v2);
   assert!(!shared_volumes);
@@ -107,6 +111,8 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!backup_move);
   assert!(!core_move_v1);
   assert!(!backup_v2);
+  assert!(!backup_check);
+  assert!(!task_runtime);
   assert!(!build_v2);
   assert!(!build_v3);
   assert!(!registry_v1);
@@ -190,6 +196,7 @@ fn old_core_ignores_new_hello_capability() {
     safe_host_bind_v2: true,
     project_files_v2: true,
     workload_egress_v1: true,
+    egress_proxy_auth: true,
     service_runtime_opts: true,
     live_limits_update: true,
     task_resource_limits: true,
@@ -211,6 +218,8 @@ fn old_core_ignores_new_hello_capability() {
     core_move_m1: false,
     core_move_v1: false,
     backup_v2: false,
+    backup_check: false,
+    task_runtime: false,
     build_v2: true,
     build_v3: false,
     registry_v1: false,
@@ -416,6 +425,7 @@ impl Hub {
       safe_host_bind_v2: false,
       project_files_v2: false,
       workload_egress_v1: false,
+      egress_proxy_auth: false,
       service_runtime_opts: true,
       live_limits_update: true,
       task_resource_limits: true,
@@ -436,6 +446,8 @@ impl Hub {
       backup_move: false,
       core_move_v1: false,
       backup_v2: false,
+      backup_check: false,
+      task_runtime: false,
       build_v2: false,
       build_v3: false,
       registry_v1: false,
@@ -706,6 +718,7 @@ impl Hub {
         safe_host_bind_v2: false,
         project_files_v2: false,
         workload_egress_v1: false,
+        egress_proxy_auth: false,
         service_runtime_opts: true,
         live_limits_update: true,
         task_resource_limits: true,
@@ -726,6 +739,8 @@ impl Hub {
         backup_move: false,
         core_move_v1: false,
         backup_v2: false,
+        backup_check: backup_isolation,
+        task_runtime: false,
         build_v2: false,
         build_v3: false,
         registry_v1: false,
@@ -910,6 +925,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     safe_host_bind_v2: false,
     project_files_v2: false,
     workload_egress_v1: false,
+    egress_proxy_auth: false,
     service_runtime_opts: true,
     live_limits_update: true,
     task_resource_limits: true,
@@ -930,6 +946,8 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     backup_move: false,
     core_move_v1: false,
     backup_v2: false,
+    backup_check: false,
+    task_runtime: false,
     build_v2: false,
     build_v3: false,
     registry_v1: false,
@@ -1024,6 +1042,7 @@ fn probe_connection(
     safe_host_bind_v2: false,
     project_files_v2: false,
     workload_egress_v1: false,
+    egress_proxy_auth: false,
     service_runtime_opts: true,
     live_limits_update: true,
     task_resource_limits: true,
@@ -1044,6 +1063,8 @@ fn probe_connection(
     backup_move: false,
     core_move_v1: false,
     backup_v2: false,
+    backup_check: false,
+    task_runtime: false,
     build_v2: false,
     build_v3: false,
     registry_v1: false,

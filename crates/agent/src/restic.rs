@@ -281,7 +281,8 @@ pub async fn run(
 ) -> Result<Value, ApiError> {
   if matches!(
     &job.action,
-    ResticAction::Ls { .. }
+    ResticAction::Check
+      | ResticAction::Ls { .. }
       | ResticAction::ExtractPrepare { .. }
       | ResticAction::DiffSnapshots { .. }
       | ResticAction::DiffLocal { .. }
@@ -337,7 +338,9 @@ pub async fn run(
         Err(e) if e.code == ErrorCode::NotFound => {
           ctx.say("这台机器上还没有这个服务的备份");
           return match job.action {
-            ResticAction::RepoNonempty => to_value(false),
+            ResticAction::RepoNonempty | ResticAction::Check => {
+              to_value(false)
+            }
             ResticAction::Snapshots => {
               to_value(Vec::<Snapshot>::new())
             }
@@ -354,13 +357,20 @@ pub async fn run(
         }
         Err(e) => return Err(e),
       }
-      if matches!(job.action, ResticAction::RepoNonempty) {
+      if matches!(
+        job.action,
+        ResticAction::RepoNonempty | ResticAction::Check
+      ) {
         let entry = std::fs::read_dir(&dir)
           .map_err(io_err(&dir))?
           .next()
           .transpose()
           .map_err(io_err(&dir))?;
-        return to_value(entry.is_some());
+        if entry.is_none()
+          || matches!(job.action, ResticAction::RepoNonempty)
+        {
+          return to_value(entry.is_some());
+        }
       }
       (
         "/repo".to_string(),
@@ -501,6 +511,33 @@ pub async fn run(
         human(summary.added_bytes)
       ));
       to_value(summary)
+    }
+    ResticAction::Check => {
+      let out = j
+        .restic(
+          &["check", "--read-data-subset=1%"],
+          LONG_TIMEOUT,
+          false,
+          ctx,
+        )
+        .await?;
+      match out.code {
+        Some(WRONG_PASSWORD) => {
+          return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "备份仓库口令不匹配",
+          ));
+        }
+        Some(NO_REPO) => {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "备份目录非空，但未找到有效仓库",
+          ));
+        }
+        _ => {}
+      }
+      j.check(out, "restic check")?;
+      to_value(true)
     }
     ResticAction::Snapshots => {
       to_value(policy::snapshots(&j, ctx).await?)

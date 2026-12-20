@@ -107,6 +107,7 @@ struct Conn {
   safe_host_bind_v2: bool,
   project_files_v2: bool,
   workload_egress_v1: bool,
+  egress_proxy_auth: bool,
   service_runtime_opts: bool,
   live_limits_update: bool,
   task_resource_limits: bool,
@@ -138,6 +139,8 @@ struct Conn {
   backup_move: bool,
   core_move_v1: bool,
   backup_v2: bool,
+  backup_check: bool,
+  task_runtime: bool,
   build_v2: bool,
   build_v3: bool,
   registry_v1: bool,
@@ -167,8 +170,24 @@ fn strip_pull_creds(op: &mut AgentOp) {
       j.pull.creds.clear()
     }
     AgentOp::TaskRun(j) => j.pull.creds.clear(),
+    AgentOp::TaskRuntime(
+      wharf_api_types::task_runtime::Job::Prepare { pull, .. },
+    ) => pull.creds.clear(),
     _ => {}
   }
+}
+
+fn check_task_runtime(
+  server: &str,
+  conn: &Conn,
+) -> Result<(), ApiError> {
+  if conn.upgrade_only || !conn.task_runtime {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      format!("服务器 {server} 的 agent 不支持独立运行环境"),
+    ));
+  }
+  Ok(())
 }
 
 fn check_data_cleanup(
@@ -872,6 +891,19 @@ impl Hub {
     lock(&self.conns).get(server).is_some_and(|c| {
       !c.closed.is_cancelled() && !c.upgrade_only && c.backfill
     })
+  }
+
+  pub(crate) fn task_runtime_conn_id(
+    &self,
+    server: &str,
+  ) -> Result<u64, ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|c| !c.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    check_task_runtime(server, conn)?;
+    Ok(conn.conn_id)
   }
 
   pub(crate) fn task_limits_conn_id(
@@ -1793,6 +1825,7 @@ impl Hub {
       AgentOp::HostExec(_)
       | AgentOp::ServiceExec(_)
       | AgentOp::ServiceDebug(_)
+      | AgentOp::TaskRuntime(_)
       | AgentOp::TaskRun(_) => Some(Duration::from_secs(15)),
       AgentOp::LinkApply(_) => Some(Duration::from_secs(90)),
       AgentOp::ServiceStopForData { .. } => {
@@ -1819,6 +1852,18 @@ impl Hub {
     {
       return Err(shared_volumes_required(server));
     }
+    if let AgentOp::Egress(cfg) = &op
+      && let Some(route) = &cfg.route
+      && !conn.egress_proxy_auth
+      && std::iter::once(route)
+        .chain(route.alternates.iter())
+        .any(|r| !r.token.is_empty() && r.exit.contains("://"))
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        format!("服务器 {server} 的 agent 不支持外部出口认证"),
+      ));
+    }
     use wharf_api_types::agent::{ResticAction, ResticRepo};
     let needs_backup_move = match &op {
       AgentOp::SyncServe(job) => !job.kind.is_service_data(),
@@ -1837,6 +1882,20 @@ impl Hub {
       && (conn.upgrade_only || !conn.backup_v2)
     {
       return Err(crate::backup::old_backup_v2(server));
+    }
+    if let AgentOp::Restic(job) = &op
+      && matches!(job.action, ResticAction::Check)
+      && (conn.upgrade_only || !conn.backup_check)
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        format!("服务器 {server} 的 agent 不支持备份校验"),
+      ));
+    }
+    if matches!(&op, AgentOp::TaskRuntime(_))
+      || matches!(&op, AgentOp::TaskRun(j) if matches!(&j.how, wharf_api_types::agent::TaskHow::Script { local_image: true, .. }))
+    {
+      check_task_runtime(server, &conn)?;
     }
     let needs_safe_backup = match &op {
       AgentOp::ServiceStopForData { .. }
@@ -2419,6 +2478,7 @@ async fn handle_socket(
     safe_host_bind_v2,
     project_files_v2,
     workload_egress_v1,
+    egress_proxy_auth,
     service_runtime_opts,
     live_limits_update,
     task_resource_limits,
@@ -2451,6 +2511,8 @@ async fn handle_socket(
     core_move_m1: _,
     core_move_v1,
     backup_v2,
+    backup_check,
+    task_runtime,
     build_v2,
     build_v3,
     registry_v1,
@@ -2642,6 +2704,7 @@ async fn handle_socket(
     safe_host_bind_v2,
     project_files_v2,
     workload_egress_v1,
+    egress_proxy_auth,
     service_runtime_opts,
     live_limits_update,
     task_resource_limits,
@@ -2673,6 +2736,8 @@ async fn handle_socket(
     backup_move,
     core_move_v1,
     backup_v2,
+    backup_check,
+    task_runtime,
     build_v2,
     build_v3,
     registry_v1,

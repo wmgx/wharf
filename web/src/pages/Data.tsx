@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUpRightIcon, PlayIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { ArrowUpRightIcon, LockOpen, MoreHorizontal, PlayIcon, SearchIcon, Settings2, Trash2Icon } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ApiError, api, usePoll } from "@/api";
@@ -22,11 +22,85 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { editableServiceSpec } from "@/lib/draft";
+import { useStatus } from "@/status";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useListState } from "@/lib/listState";
 import { useShell } from "@/store/shell-store";
-import type { DataCleanupView, DataStatus, DataView } from "@/types";
+import type { DataCleanupView, DataStatus, DataView, ServiceView } from "@/types";
+import { BackupMaintenance } from "./BackupMaintenance";
+
+const defaultRetention = { daily: 7, weekly: 4, monthly: 6 };
+
+function BackupPolicy({ svc, close, refresh }: { svc: ServiceView; close: () => void; refresh: () => void }) {
+  const { status } = useStatus();
+  const actions = useActions();
+  const backup = svc.spec.backup;
+  const current = backup?.retention ?? defaultRetention;
+  const [to, setTo] = useState(backup?.to ?? "");
+  const [keep, setKeep] = useState({ daily: String(current.daily), weekly: String(current.weekly), monthly: String(current.monthly) });
+  const [exclude, setExclude] = useState((backup?.exclude ?? []).join("\n"));
+  const units = [["daily", "天", 365], ["weekly", "周", 104], ["monthly", "月", 60]] as const;
+  const retention = { daily: Number(keep.daily), weekly: Number(keep.weekly), monthly: Number(keep.monthly) };
+  const valid = units.every(([k, , max]) => /^\d+$/.test(keep[k]) && retention[k] <= max)
+    && units.some(([k]) => retention[k] > 0);
+  const rules = exclude.split("\n").map((r) => r.trim()).filter(Boolean);
+  const changedRetention = units.some(([k]) => retention[k] !== current[k]);
+  const changed = to !== backup?.to || changedRetention || rules.join("\n") !== (backup?.exclude ?? []).join("\n");
+  const save = () => {
+    const latest = status?.services.find((s) => s.name === svc.name);
+    if (!latest || latest.version !== svc.version) return toast.error("服务配置已变化，请重新打开");
+    const spec = editableServiceSpec(latest.spec);
+    close();
+    actions.plan({
+      title: `改 ${svc.name} 的备份`,
+      changes: [{ op: "upsert_service", name: svc.name, spec: { ...spec, backup: {
+        ...backup, to, retention: changedRetention ? retention : backup?.retention, exclude: rules,
+      } } }],
+      onApplied: refresh,
+    });
+  };
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
+      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
+        <DialogHeader><DialogTitle>{svc.name} 的备份</DialogTitle></DialogHeader>
+        <div className="grid gap-3 text-body">
+          <div className="grid gap-1.5">
+            每天备份到
+            <AppSelect value={to} placeholder={to || "请选择"} ariaLabel="每天备份到" className="w-full font-mono" onValueChange={setTo}
+              options={(status?.servers ?? []).filter((s) => s.joined && s.name !== svc.spec.server)
+                .map((s) => ({ value: s.name, label: s.name }))} />
+          </div>
+          <fieldset className="space-y-1.5">
+            <legend>保留</legend>
+            <div className="flex flex-wrap gap-3">
+              {units.map(([key, unit, max]) => (
+                <label key={key} className="flex items-center gap-1">
+                  <Input className="w-16 px-1 text-center font-mono" inputMode="numeric" aria-label={`保留${unit}数`}
+                    aria-invalid={keep[key] === "" || retention[key] > max}
+                    value={keep[key]} onChange={(e) => setKeep({ ...keep, [key]: e.target.value.replace(/\D/g, "") })} />
+                  {unit}
+                </label>
+              ))}
+            </div>
+            {!valid && <span className="text-meta text-destructive">上限为 365 天、104 周、60 月，不能全为 0</span>}
+          </fieldset>
+          <label className="grid gap-1.5">
+            不备份
+            <Textarea rows={2} placeholder="cache/" className="font-mono text-body" value={exclude} onChange={(e) => setExclude(e.target.value)} />
+          </label>
+        </div>
+        <DialogFooter>
+          <Button size="sm" variant="outline" onClick={close}>取消</Button>
+          <Button size="sm" disabled={!valid || !changed || !to} onClick={save}>预览后执行</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 const ORDER: DataStatus[] = ["stale", "off", "uncovered", "ok", "none"];
 
@@ -40,6 +114,22 @@ function fmtBytes(bytes?: number | null): string {
 export function Data() {
   const { data, loading, error, refresh } = usePoll<DataView>("/api/data", 15000);
   const actions = useActions();
+  const { status } = useStatus();
+  const specs = new Map(status?.services.map((svc) => [svc.name, svc]));
+  const [policy, setPolicy] = useState<ServiceView>();
+  const [unlocking, setUnlocking] = useState("");
+  const unlock = async (name: string, target: string) => {
+    setUnlocking(name);
+    try {
+      await api.post(`/api/services/${encodeURIComponent(name)}/backups/unlock`, { target, stale_only: true });
+      toast.success(`已清理 ${name} 的过期锁`);
+      refresh();
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setUnlocking("");
+    }
+  };
   const { guardedNavigate } = useShell();
   const [search, setSearch] = useListState("search", "");
   const query = search.trim().toLowerCase();
@@ -56,7 +146,7 @@ export function Data() {
     .filter(
       (s) =>
         (!target || s.target === target) &&
-        `${s.name} ${s.server} ${s.target ?? ""}`.toLowerCase().includes(query) &&
+        `${s.name} ${specs.get(s.name)?.spec.display_name ?? ""} ${s.server} ${s.target ?? ""}`.toLowerCase().includes(query) &&
         (show === "problems"
           ? backupIssue(s)
           : show === "ok"
@@ -133,6 +223,7 @@ export function Data() {
           <ArrowUpRightIcon className="size-3.5" />
           控制面备份
         </Button>
+        <BackupMaintenance refresh={refresh} />
       </div>
 
       <DataTable
@@ -147,6 +238,7 @@ export function Data() {
             key: "svc",
             header: "服务",
             cell: (s) => {
+              const displayName = specs.get(s.name)?.spec.display_name;
               const outside = s.mounts.filter(
                 (m) => m.kind === "external_dir" || m.kind === "named_volume",
               ).length;
@@ -158,7 +250,9 @@ export function Data() {
               return (
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-mono font-medium wrap-anywhere">{s.name}</div>
-                  <div className="text-meta text-muted-foreground">{summary}</div>
+                  <div className="text-meta text-muted-foreground wrap-anywhere">
+                    {displayName && displayName !== s.name ? `${displayName} · ` : ""}{summary}
+                  </div>
                 </div>
               );
             },
@@ -171,6 +265,17 @@ export function Data() {
                 {s.server} → {s.target ?? "-"}
               </span>
             ),
+          },
+          {
+            key: "keep",
+            header: "保留",
+            show: "hidden lg:table-cell",
+            cell: (s) => {
+              const b = specs.get(s.name)?.spec.backup;
+              if (!s.target || !b || b.to !== s.target) return "—";
+              const r = b.retention ?? defaultRetention;
+              return <span className="whitespace-nowrap text-muted-foreground tabular-nums">{r.daily} 天 · {r.weekly} 周 · {r.monthly} 月</span>;
+            },
           },
           {
             key: "last",
@@ -199,17 +304,31 @@ export function Data() {
               const path = `/services/${encodeURIComponent(s.name)}?tab=data&sub=backup`;
               return (
                 <span className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                  {s.status === "off" ? (
-                    <Button variant="ghost" size="xs" asChild>
-                      <Link to={path}>去开启</Link>
-                    </Button>
-                  ) : (
-                    (s.status === "ok" || s.status === "stale") && (
-                      <Button variant="ghost" size="xs" onClick={() => void run(s.name)}>
+                  {s.target ? (
+                    <>
+                      <Button variant="ghost" size="sm" onClick={() => void run(s.name)}>
                         <PlayIcon className="size-3.5" />
                         立即备份
                       </Button>
-                    )
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button variant="ghost" size="icon-xs" aria-label={`${s.name} 更多`}><MoreHorizontal /></Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem disabled={specs.get(s.name)?.spec.backup?.to !== s.target}
+                            onSelect={() => setPolicy(specs.get(s.name))}>
+                            <Settings2 />改备份
+                          </DropdownMenuItem>
+                          <DropdownMenuItem disabled={!!unlocking} onSelect={() => void unlock(s.name, s.target!)}>
+                            <LockOpen />清理残留锁
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </>
+                  ) : s.status === "off" && (
+                    <Button variant="ghost" size="xs" asChild>
+                      <Link to={path}>去开启</Link>
+                    </Button>
                   )}
                 </span>
               );
@@ -217,6 +336,7 @@ export function Data() {
           },
         ]}
       />
+      {policy && <BackupPolicy svc={policy} close={() => setPolicy(undefined)} refresh={refresh} />}
     </div>
   );
 }

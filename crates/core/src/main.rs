@@ -183,6 +183,7 @@ mod syntax_check;
 mod tailnet_ips;
 mod tailnet_probe;
 mod tailscale;
+mod task_runtimes;
 mod tasks;
 mod terminal;
 mod timeline;

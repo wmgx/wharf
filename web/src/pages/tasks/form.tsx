@@ -36,7 +36,8 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
-import type { ScriptRuntime, TaskSpec, TaskView } from "@/types";
+import { runtimeLabels } from "./runtimes";
+import type { ScriptRuntime, TaskRuntime, TaskSpec, TaskView } from "@/types";
 import { KIND, cronText } from "./model";
 
 type Kind = TaskSpec["kind"];
@@ -135,6 +136,11 @@ export const TaskForm = forwardRef<
   const [runtime, setRuntime] = useState<ScriptRuntime>(
     s?.kind === "script" ? s.runtime : "python",
   );
+  const [runtimeEnv, setRuntimeEnv] = useState(s?.kind === "script" ? s.runtime_env : undefined);
+  const runtimes = usePoll<TaskRuntime[]>(kind === "script" && active ? "/api/task-runtimes" : null, 30000);
+  const runtimeUnsupported = runtimes.error?.status === 404;
+  const custom = runtimeUnsupported ? [] : (runtimes.data ?? []).filter((r) => !r.built_in);
+  const selected = custom.find((r) => r.name === runtimeEnv);
   const [deps, setDeps] = useState(s?.kind === "script" ? s.deps ?? "" : "");
   const [code, setCode] = useState(s?.kind === "script" ? s.code : "");
   const [scriptImage, setScriptImage] = useState(
@@ -208,9 +214,10 @@ export const TaskForm = forwardRef<
         ...base,
         kind,
         runtime,
+        runtime_env: runtimeEnv,
         code,
-        deps: runtime === "shell" ? undefined : deps,
-        image: scriptImage.trim() || undefined,
+        deps: runtimeEnv || runtime === "shell" ? undefined : deps,
+        image: runtimeEnv ? undefined : scriptImage.trim() || undefined,
         env: parseEnv(env),
         hook: hook ? (s?.kind === "script" ? s.hook ?? "" : "") : undefined,
       };
@@ -253,6 +260,7 @@ export const TaskForm = forwardRef<
     artifactsKeep,
     kind,
     runtime,
+    runtimeEnv,
     code,
     deps,
     scriptImage,
@@ -336,6 +344,7 @@ export const TaskForm = forwardRef<
     setContainer(s?.kind === "exec" ? s.container ?? "" : "");
     setImage(s?.kind === "container" ? s.image : "");
     setRuntime(s?.kind === "script" ? s.runtime : "python");
+    setRuntimeEnv(s?.kind === "script" ? s.runtime_env : undefined);
     setDeps(s?.kind === "script" ? s.deps ?? "" : "");
     setCode(s?.kind === "script" ? s.code : "");
     setScriptImage(s?.kind === "script" ? s.image ?? "" : "");
@@ -528,16 +537,24 @@ export const TaskForm = forwardRef<
       )}
       {kind === "script" && (
         <>
-          <Field label="运行环境">
-            <Segmented
-              value={runtime}
+          <Field label="运行环境" note={runtimeUnsupported ? "当前控制面不支持独立运行环境" : selected?.spec.base}>
+            <AppSelect
+              ariaLabel="运行环境"
+              className="w-full"
+              value={runtimeEnv ?? runtime}
               options={[
-                ["python", "Python"],
-                ["node", "Node"],
-                ["shell", "Shell"],
+                ...Object.entries(runtimeLabels).map(([value, label]) => ({ value, label })),
+                ...custom.map((r) => ({ value: r.name, label: r.name + " · " + runtimeLabels[r.spec.lang], hint: r.spec.base })),
+                ...(runtimeEnv && !selected ? [{ value: runtimeEnv, label: runtimeEnv + (runtimes.loading ? "" : " · 不可用") }] : []),
               ]}
-              onChange={setRuntime}
+              onValueChange={(value) => {
+                const env = custom.find((r) => r.name === value);
+                if (!env && !Object.hasOwn(runtimeLabels, value)) return;
+                setRuntime(env?.spec.lang ?? value as ScriptRuntime);
+                setRuntimeEnv(env?.name);
+              }}
             />
+            {!runtimeUnsupported && <ErrorNote error={runtimes.error} />}
           </Field>
           <Field label="代码" htmlFor="task-code">
             {runtime === "shell" ? (
@@ -559,7 +576,7 @@ export const TaskForm = forwardRef<
               />
             )}
           </Field>
-          {runtime !== "shell" && (
+          {!runtimeEnv && runtime !== "shell" && (
             <Field label="依赖" htmlFor="task-deps">
               <Textarea
                 id="task-deps"
@@ -571,14 +588,16 @@ export const TaskForm = forwardRef<
               />
             </Field>
           )}
-          <Field label="镜像" htmlFor="task-script-image">
-            <Input
-              id="task-script-image"
-              value={scriptImage}
-              onChange={(e) => setScriptImage(e.target.value)}
-              className={monoInput}
-            />
-          </Field>
+          {!runtimeEnv && (
+            <Field label="镜像" htmlFor="task-script-image">
+              <Input
+                id="task-script-image"
+                value={scriptImage}
+                onChange={(e) => setScriptImage(e.target.value)}
+                className={monoInput}
+              />
+            </Field>
+          )}
           {!task && (
             <label className="flex items-center gap-2 text-sm">
               <Checkbox checked={hook} onCheckedChange={(v) => setHook(!!v)} />

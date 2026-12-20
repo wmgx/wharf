@@ -194,7 +194,7 @@ function ServerDetailBody({ server }: { server: ServerView }) {
       (
         [
           ["网络与接入", ["network_mode", "public_ip", "lan_addrs"]],
-          ["访问外网", ["via", "egress", "git_proxy", "pull_proxy", "github_mirror"]],
+          ["访问外网", ["via", "egress", "egress_strict", "git_proxy", "pull_proxy", "github_mirror"]],
           ["部署与镜像源", ["registry_mirrors", "mirrors_only", "build_env"]],
           ["流量与续费", ["traffic_quota_gb", "traffic_reset_day", "renew_at"]],
           ["Agent 内存", ["agent_memory"]],

@@ -1,18 +1,22 @@
 import { useEffect, useState } from "react";
-import { GlobeIcon, PencilIcon, RefreshCwIcon } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { RefreshCwIcon } from "lucide-react";
+import { useActions } from "@/components/actions";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
 import { Dot, StatusBadge } from "@/components/common";
-import { Tip } from "@/components/kit";
+import { ConfirmDialog, SaveBar, useDraft } from "@/components/kit";
 import { bytes } from "@/components/metrics";
-import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
+import { editableServiceSpec } from "@/lib/draft";
+import { cn } from "@/lib/utils";
+import { EgressProviders, providers } from "./egress-providers";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { EgressLogResult, EgressPreset, EgressSpec, NetProbeReport, Status } from "@/types";
+import type { Change, EgressLogResult, EgressPreset, EgressSpec, EgressView, NetProbeReport, Status } from "@/types";
 
 export function egressText(egress: EgressSpec | undefined, presets: EgressPreset[]): string {
   if (!egress) return "-";
@@ -24,28 +28,55 @@ export function egressText(egress: EgressSpec | undefined, presets: EgressPreset
 }
 
 export function Egress({ status }: { status: Status }) {
-  const nav = useNavigate();
-  const { data, refresh } = usePoll<{ via?: string; presets: EgressPreset[] }>("/api/egress", 30000);
-  const [value, setValue] = useState("");
-  const [saving, setSaving] = useState(false);
+  const actions = useActions();
+  const { data, refresh } = usePoll<EgressView>("/api/egress", 30000);
+  const nodes = providers(status, data);
   const current = data?.via ?? "";
+  const [value, setValue] = useState(current);
+  const [confirm, setConfirm] = useState(false);
+  const [saving, setSaving] = useState(false);
   useEffect(() => { setValue(current); }, [current]);
+  const options = (via: string, server?: string) => [
+    { value: "__direct__", label: "宿主机直连（未配出口）" },
+    ...nodes.filter((n) => n.id !== server).map((n) => ({ value: n.id, label: `经 ${n.name}${n.online === undefined ? "（外部代理）" : ""}` })),
+    ...(via && !nodes.some((n) => n.id === via) ? [{ value: via, label: `经 ${via}` }] : []),
+  ];
 
-  const exitServers = status.servers.filter((s) => s.settings.egress);
-  const exits = exitServers.map((s) => s.name);
-
-  const save = async () => {
+  const saveControl = async () => {
     setSaving(true);
     try {
       await api.put("/api/egress", { via: value || null });
-      toast.success("已保存");
-      refresh();
+      toast.success("控制面出口已保存");
+      setConfirm(false);
+      void refresh();
     } catch (e) {
       toast.error("保存失败", { description: (e as Error).message });
     } finally {
       setSaving(false);
     }
   };
+
+  const servers = useDraft<Record<string, { via: string; strict: boolean }>>(Object.fromEntries(
+    status.servers.map((s) => [s.name, { via: s.settings.via || "", strict: !!s.settings.egress_strict }]),
+  ));
+  const services = useDraft<Record<string, boolean>>(Object.fromEntries(
+    status.services.map((s) => [s.name, !!s.spec.use_egress]),
+  ));
+  const changes: Change[] = [];
+  for (const s of status.servers) {
+    if (!servers.dirty([s.name])) continue;
+    const { via, strict } = servers.draft[s.name];
+    changes.push({ op: "update_server", name: s.name, settings: { ...s.settings, via: via || undefined, egress_strict: !!via && strict } });
+  }
+  for (const s of status.services) {
+    const on = !!servers.draft[s.spec.server]?.via && services.draft[s.name];
+    if (!services.dirty([s.name]) && !servers.dirty([s.spec.server])) continue;
+    if (on !== !!s.spec.use_egress) changes.push({
+      op: "upsert_service", name: s.name,
+      spec: { ...editableServiceSpec(s.spec), use_egress: on || undefined },
+    });
+  }
+  const reset = () => { servers.reset(); services.reset(); };
 
   const [probeServer, setProbeServer] = useState(status.servers[0]?.name ?? "");
   const [probeUrl, setProbeUrl] = useState("");
@@ -77,146 +108,65 @@ export function Egress({ status }: { status: Status }) {
 
   return (
     <div className="space-y-4">
-      {/* 1. 出口节点 */}
+      <EgressProviders nodes={nodes} status={status} data={data} refresh={refresh} />
       <Card className="gap-0">
-        <CardHeader className="px-5 pt-4 pb-3 flex flex-row flex-wrap items-center justify-between gap-2">
-          <CardTitle className="text-body font-medium flex items-center gap-1.5">
-            <GlobeIcon className="size-4 text-muted-foreground" />
-            <span>出口节点（{exitServers.length}）</span>
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="px-5 pb-4">
-          {exitServers.length === 0 ? (
-            <div className="rounded-lg border border-dashed py-6 text-center text-body text-muted-foreground">
-              暂无开启出口的服务器，可在服务器「设置 → 访问外网」中开启。
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {exitServers.map((s) => {
-                const eg = s.settings.egress;
-                const users = status.servers.filter((x) => x.settings.via === s.name);
-                return (
-                  <div key={s.name} className="rounded-xl border p-3 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Dot tone={s.online ? "ok" : "bad"} />
-                        <span className="font-mono font-semibold truncate">{s.name}</span>
-                        <Badge variant="secondary" className="text-[10px]">托管机器</Badge>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => nav(`/servers/${encodeURIComponent(s.name)}?tab=settings#egress`)}
-                      >
-                        <PencilIcon className="size-3" />
-                        编辑
-                      </Button>
-                    </div>
-                    <div className="text-muted-foreground font-mono truncate">
-                      {s.private_addr?.ip ?? s.public_ip ?? "-"}
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {eg?.all ? (
-                        <Badge variant="outline" className="text-[10px]">全局流量</Badge>
-                      ) : (
-                        (eg?.presets ?? []).map((r) => (
-                          <Badge key={r} variant="outline" className="text-[10px] font-mono">
-                            {data?.presets.find((p) => p.name === r)?.label ?? r}
-                          </Badge>
-                        ))
-                      )}
-                      {(eg?.domains?.length ?? 0) > 0 && (
-                        <Badge variant="secondary" className="text-[10px]">
-                          +{eg!.domains!.length} 自定义域名
-                        </Badge>
-                      )}
-                      {users.length > 0 && (
-                        <Badge variant="secondary" className="text-[10px]">
-                          {users.length} 台借路
-                        </Badge>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 2. 服务器与服务借路 */}
-      <Card className="gap-0">
-        <CardHeader className="px-5 pt-4 pb-3 flex flex-row flex-wrap items-center justify-between gap-2">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 px-5 pt-4 pb-3">
           <CardTitle className="text-body font-medium">服务器与服务借路</CardTitle>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-muted-foreground">控制面外部 API：</span>
-            <AppSelect
-              ariaLabel="控制面外部 API 出口"
-              value={value || "__direct__"}
-              onValueChange={(v) => setValue(v === "__direct__" ? "" : v)}
-              className="w-48"
-              options={[
-                { value: "__direct__", label: "直接访问" },
-                ...exits.map((name) => ({ value: name, label: `经 ${name}` })),
-                ...(value && !exits.includes(value) ? [{ value, label: `经 ${value}` }] : []),
-              ]}
-            />
-            {value !== current && (
-              <Button size="sm" disabled={!data || saving} onClick={save}>
-                {saving ? "保存中…" : "保存"}
-              </Button>
-            )}
+            <span className="text-muted-foreground">控制面外部 API</span>
+            <AppSelect ariaLabel="控制面外部 API 出口" value={value || "__direct__"} className="w-52 max-w-full"
+              onValueChange={(v) => setValue(v === "__direct__" ? "" : v)} options={options(current)} />
+            {value !== current && <Button size="sm" disabled={saving} onClick={() => setConfirm(true)}>预览</Button>}
           </div>
         </CardHeader>
-        <CardContent className="p-0 border-t">
-          <Table containerClassName="table-scroll">
-            <TableHeader>
-              <TableRow>
-                <TableHead>服务器</TableHead>
-                <TableHead>访问外网</TableHead>
-                <TableHead>作为出口</TableHead>
-                <TableHead>谁在用</TableHead>
-                <TableHead className="w-px text-right" />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {status.servers.map((s) => {
-                const via = s.settings.via;
-                const missing = via && !exits.includes(via);
-                const users = status.servers.filter((x) => x.settings.via === s.name).map((x) => x.name);
-                return (
-                  <TableRow key={s.name}>
-                    <TableCell className="font-mono font-medium">{s.name}</TableCell>
-                    <TableCell>
-                      {missing ? (
-                        <Tip text={`${via} 没开出口，现在其实是直接访问`}>
-                          <span className="text-warning">经 {via}</span>
-                        </Tip>
-                      ) : via ? (
-                        `经 ${via}`
-                      ) : (
-                        "直接访问"
-                      )}
-                    </TableCell>
-                    <TableCell>{egressText(s.settings.egress, data?.presets ?? [])}</TableCell>
-                    <TableCell className="text-muted-foreground">{users.join("、") || "-"}</TableCell>
-                    <TableCell className="text-right">
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => nav(`/servers/${encodeURIComponent(s.name)}?tab=settings#egress`)}
-                      >
-                        修改
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+        <CardContent className="space-y-3 px-5 pb-4">
+          <div className="hidden grid-cols-[minmax(6rem,1fr)_13rem_5rem_3fr] gap-3 border-b pb-2 text-meta text-muted-foreground md:grid">
+            <span>服务器</span><span>宿主机借路出口</span><span>严格模式</span><span>容器按需走出口</span>
+          </div>
+          <div className="space-y-2 md:divide-y md:space-y-0">
+            {status.servers.map((s) => {
+              const st = servers.draft[s.name];
+              const local = status.services.filter((svc) => svc.spec.server === s.name);
+              return (
+                <div key={s.name} className="grid grid-cols-2 items-center gap-2 rounded-xl border p-3 text-xs md:grid-cols-[minmax(6rem,1fr)_13rem_5rem_3fr] md:gap-3 md:rounded-none md:border-x-0 md:border-t-0 md:px-0 md:last:border-0">
+                  <span className="flex min-w-0 items-center gap-1.5 font-mono font-medium">
+                    <Dot tone={s.online ? "ok" : "bad"} /><span className="truncate">{s.name}</span>
+                  </span>
+                  <div className="col-span-2 row-start-2 min-w-0 md:col-span-1 md:row-auto">
+                    <AppSelect ariaLabel={`${s.name} 借路出口`} className="w-full" value={st.via || "__direct__"}
+                      options={options(s.settings.via ?? "", s.name)}
+                      onValueChange={(v) => servers.set({ [s.name]: { ...st, via: v === "__direct__" ? "" : v } })} />
+                  </div>
+                  <label className="flex items-center justify-end gap-1.5 md:justify-start">
+                    <span className="md:hidden">严格模式</span>
+                    <Switch aria-label={`${s.name} 严格模式`} disabled={!st.via} checked={!!st.via && st.strict}
+                      onCheckedChange={(strict) => servers.set({ [s.name]: { ...st, strict } })} />
+                  </label>
+                  <div className="col-span-2 flex flex-wrap gap-1.5 md:col-span-1">
+                    {!local.length && <span className="text-muted-foreground">无业务容器</span>}
+                    {local.map((svc) => {
+                      const on = !!st.via && services.draft[svc.name];
+                      return (
+                        <label key={svc.name} className={cn("inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-meta",
+                          !st.via && "cursor-default opacity-50", on ? "border-primary bg-accent" : "text-muted-foreground")}>
+                          <Checkbox disabled={!st.via} checked={on} onCheckedChange={(v) => services.set({ [svc.name]: v === true })} />
+                          <span className="truncate">{svc.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <SaveBar changed={changes.map((c) => "name" in c ? String(c.name) : "")} onReset={reset}
+            submitText="预览后执行" onSubmit={() => actions.plan({ title: "出口代理与借路配置", changes, onApplied: reset })} />
         </CardContent>
       </Card>
+      <ConfirmDialog open={confirm} title="修改控制面外部 API 出口" danger={false} confirmText="确认执行" busy={saving}
+        onConfirm={saveControl} onCancel={() => setConfirm(false)}>
+        {current || "直连"} → {value || "直连"}
+      </ConfirmDialog>
 
       {/* 3. 出口路径探测与实时日志 */}
       <Card className="gap-0">

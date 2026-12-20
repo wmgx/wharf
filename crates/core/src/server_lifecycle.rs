@@ -114,6 +114,7 @@ fn retirement_preview(
 }
 
 fn mark_retired(c: &Connection, name: &str) -> Result<(), ApiError> {
+  crate::task_runtimes::update_server(c, name, None)?;
   db::set_setting(c, &format!("{RETIRED}{name}"), Some("1"))?;
   c.execute("DELETE FROM agents WHERE server=?1", [name])
     .map_err(sql_err)?;
@@ -265,6 +266,7 @@ fn rename_in_tx(
     db::set_setting(c, &format!("host_units.{to}"), Some(&value))?;
     db::set_setting(c, &key, None)?;
   }
+  crate::task_runtimes::update_server(c, from, Some(to))?;
   db::set_setting(c, &format!("{ALIAS}{from}"), Some(to))?;
   Ok(())
 }

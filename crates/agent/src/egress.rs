@@ -824,7 +824,7 @@ async fn through_exit(
     for addr in addrs {
       match tokio::time::timeout(
         EXIT_TIMEOUT,
-        external(&upstream, addr),
+        external(&upstream, addr, &r.token),
       )
       .await
       {
@@ -870,6 +870,7 @@ async fn through_exit(
 async fn external(
   upstream: &reqwest::Url,
   target: SocketAddr,
+  credentials: &str,
 ) -> std::io::Result<(TcpStream, Vec<u8>)> {
   let invalid = || std::io::Error::other("外部代理握手失败");
   let host = upstream
@@ -889,10 +890,17 @@ async fn external(
   }
   let mut stream = TcpStream::connect(addrs.as_slice()).await?;
   if upstream.scheme() == "http" {
+    let auth = if credentials.is_empty() {
+      String::new()
+    } else {
+      let encoded =
+        base64::engine::general_purpose::STANDARD.encode(credentials);
+      format!("Proxy-Authorization: Basic {encoded}\r\n")
+    };
     stream
       .write_all(
         format!(
-          "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+          "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n"
         )
         .as_bytes(),
       )
@@ -909,11 +917,26 @@ async fn external(
     }
     return Ok((stream, head.rest));
   }
-  stream.write_all(&[5, 1, 0]).await?;
+  let wanted = if credentials.is_empty() { 0 } else { 2 };
+  stream.write_all(&[5, 1, wanted]).await?;
   let mut method = [0; 2];
   stream.read_exact(&mut method).await?;
-  if method != [5, 0] {
+  if method != [5, wanted] {
     return Err(invalid());
+  }
+  if wanted == 2 {
+    let (user, password) =
+      credentials.split_once(':').ok_or_else(invalid)?;
+    let mut login =
+      vec![1, u8::try_from(user.len()).map_err(|_| invalid())?];
+    login.extend_from_slice(user.as_bytes());
+    login.push(u8::try_from(password.len()).map_err(|_| invalid())?);
+    login.extend_from_slice(password.as_bytes());
+    stream.write_all(&login).await?;
+    stream.read_exact(&mut method).await?;
+    if method != [1, 0] {
+      return Err(invalid());
+    }
   }
   let mut request = vec![5, 1, 0];
   match target.ip() {

@@ -73,6 +73,7 @@ pub const KIND_GATEWAY: &str = "gateway";
 pub const KIND_ROUTE: &str = "route";
 pub const KIND_EDGE: &str = "edge";
 pub const KIND_BOOKMARK: &str = "bookmark";
+pub const KIND_EGRESS_PROXY: &str = "egress_proxy";
 pub const KIND_VAR: &str = "var";
 pub const KIND_DNS: &str = "dns";
 
@@ -113,6 +114,12 @@ pub struct GatewayRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeRow {
   pub spec: EdgeAppSpec,
+  pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EgressProxyRow {
+  pub spec: wharf_api_types::egress::EgressProxy,
   pub version: u64,
 }
 
@@ -163,6 +170,7 @@ pub struct World {
   pub edge_apps: BTreeMap<String, EdgeRow>,
   pub bookmarks: BTreeMap<String, BookmarkRow>,
   pub vars: BTreeMap<String, VarRow>,
+  pub egress_proxies: BTreeMap<String, EgressProxyRow>,
   /// key 是 hostname。
   pub routes: BTreeMap<String, RouteRow>,
   /// key 是纯 DNS 记录 id。
@@ -282,6 +290,16 @@ impl World {
             },
           );
         }
+        KIND_EGRESS_PROXY => {
+          world.egress_proxies.insert(
+            row.name,
+            EgressProxyRow {
+              spec: serde_json::from_value(row.spec)
+                .map_err(json_err)?,
+              version,
+            },
+          );
+        }
         KIND_VAR => {
           world.vars.insert(
             row.name,
@@ -351,6 +369,9 @@ impl World {
     for (id, r) in &self.bookmarks {
       out.insert(format!("{KIND_BOOKMARK}/{id}"), r.version);
     }
+    for (name, row) in &self.egress_proxies {
+      out.insert(format!("{KIND_EGRESS_PROXY}/{name}"), row.version);
+    }
     for (name, row) in &self.vars {
       out.insert(format!("{KIND_VAR}/{name}"), row.version);
     }
@@ -388,6 +409,26 @@ impl World {
     }
     for change in changes {
       match change {
+        Change::UpsertEgressProxy { name, spec } => {
+          validate_name("外部出口", name)?;
+          spec.validate()?;
+          let version =
+            self.egress_proxies.get(name).map_or(0, |r| r.version);
+          self.egress_proxies.insert(
+            name.clone(),
+            EgressProxyRow {
+              spec: spec.clone(),
+              version,
+            },
+          );
+        }
+        Change::RemoveEgressProxy { name } => {
+          if self.egress_proxies.remove(name).is_none() {
+            return Err(ApiError::not_found(format!(
+              "外部出口 {name} 不存在"
+            )));
+          }
+        }
         Change::UpsertVar { name, value } => {
           crate::variables::validate(name, value)?;
           let version = self.vars.get(name).map_or(0, |r| r.version);
@@ -1086,6 +1127,12 @@ impl World {
   ) -> Result<(), ApiError> {
     route_hosts(fleet)?;
     let mut changes = Vec::new();
+    for (name, spec) in &fleet.egress_proxies {
+      changes.push(Change::UpsertEgressProxy {
+        name: name.clone(),
+        spec: spec.clone(),
+      });
+    }
     for (name, value) in &fleet.vars {
       changes.push(Change::UpsertVar {
         name: name.clone(),
@@ -1730,6 +1777,15 @@ impl World {
     crate::oidc::validate_names(self)?;
     crate::secret_policy::validate_world(self)?;
     for (name, server) in &self.servers {
+      for exit in crate::egress::via_candidates(&server.settings) {
+        if let Some(proxy) = exit.strip_prefix("proxy:")
+          && !self.egress_proxies.contains_key(proxy)
+        {
+          return Err(ApiError::invalid(format!(
+            "{name} 引用了不存在的外部出口 {proxy}"
+          )));
+        }
+      }
       if let Some(routes) = &server.settings.tailscale_routes {
         crate::tailscale::validate_routes(routes)?;
       }
@@ -2813,6 +2869,13 @@ impl World {
       &current.edge_apps,
       &self.edge_apps,
       KIND_EDGE,
+      |r| (to_json(&r.spec), json!({})),
+      &mut out,
+    );
+    diff_map(
+      &current.egress_proxies,
+      &self.egress_proxies,
+      KIND_EGRESS_PROXY,
       |r| (to_json(&r.spec), json!({})),
       &mut out,
     );

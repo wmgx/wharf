@@ -1791,6 +1791,7 @@ impl CredentialsKey {
       }
       None => return Err(secret_not_found(name)),
       Some(old) if old != value => {
+        crate::pending::egress_secret_changed(tx, name, value)?;
         let previous = keep_until
           .map(|_| self.encrypt("secrets:prev", name, &old))
           .transpose()?;
@@ -1827,6 +1828,7 @@ impl CredentialsKey {
     clear_secret_prev(&tx, name)?;
     if let Some(previous) = previous {
       let value = self.decrypt("secrets:prev", name, &previous)?;
+      crate::pending::egress_secret_changed(&tx, name, &value)?;
       self.put_secret(&tx, name, &value, now, true)?;
       return tx.commit().map_err(sql_err);
     }

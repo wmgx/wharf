@@ -1151,6 +1151,11 @@ pub fn export_with_tasks(
   tasks: &[(String, TaskSpec, i64)],
 ) -> Fleet {
   Fleet {
+    egress_proxies: world
+      .egress_proxies
+      .iter()
+      .map(|(n, r)| (n.clone(), r.spec.clone()))
+      .collect(),
     vars: world
       .vars
       .iter()
@@ -1418,6 +1423,7 @@ mod tests {
           server: "s1".into(),
           schedule: "0 4 * * *".into(),
           how: TaskKind::Script {
+            runtime_env: None,
             runtime: ScriptRuntime::Shell,
             code: "echo hi".into(),
             deps: String::new(),

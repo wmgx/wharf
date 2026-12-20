@@ -287,7 +287,7 @@ function SettingsFields({
     {
       id: "egress",
       label: "访问外网",
-      dirty: dirty(["via", "egress", "git_proxy", "pull_proxy", "github_mirror"]),
+      dirty: dirty(["via", "egress", "egress_strict", "git_proxy", "pull_proxy", "github_mirror"]),
     },
     {
       id: "deploy",
@@ -422,7 +422,7 @@ function SettingsFields({
               egress={draft.egress}
               onEgress={(egress) => set({ egress })}
               via={via}
-              onVia={(value) => set({ via: value || undefined })}
+              onVia={(value) => set({ via: value || undefined, egress_strict: value ? draft.egress_strict : undefined })}
             />
             <Line label="拉代码代理">
               {via ? (

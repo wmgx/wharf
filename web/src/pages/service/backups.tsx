@@ -225,7 +225,7 @@ export function Backups({ svc }: { svc: ServiceView }) {
   const unlockRepo = async () => {
     setBusy(true);
     try {
-      await api.post(`/api/services/${encodeURIComponent(name)}/backups/unlock`, {});
+      await api.post(`/api/services/${encodeURIComponent(name)}/backups/unlock`, { stale_only: true });
       toast.success("已清理备份仓库残留锁");
     } catch (e) {
       toast.error((e as Error).message);

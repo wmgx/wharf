@@ -70,6 +70,7 @@ pub(crate) fn task_texts(
 fn hit(kind: &str, target: &str, source: &str) -> MissingRef {
   let hint = match kind {
     "server" => format!("wharf server add {target}"),
+    "egress_proxy" => "先在出口代理里登记外部出口".into(),
     "gateway" => "wharf gateway list".into(),
     "account" => {
       format!("wharf sso account set {target} --user <用户名>")
@@ -101,6 +102,7 @@ pub(crate) fn error(
       "secret" => "密钥",
       "var" => "变量",
       "server" => "服务器",
+      "egress_proxy" => "外部出口",
       "gateway" => "网关",
       "account" => "应用账号",
       "port" => "端口",
@@ -199,12 +201,22 @@ pub(crate) fn collect_plan_missing(
     for via in crate::egress::via_candidates(&row.settings)
       .filter(|exit| !exit.contains("://"))
     {
-      add(
-        "server",
-        via,
-        &format!("server/{name} via"),
-        desired.servers.contains_key(via),
-      );
+      let source = format!("server/{name} via");
+      if let Some(proxy) = via.strip_prefix("proxy:") {
+        add(
+          "egress_proxy",
+          proxy,
+          &source,
+          desired.egress_proxies.contains_key(proxy),
+        );
+      } else {
+        add(
+          "server",
+          via,
+          &source,
+          desired.servers.contains_key(via),
+        );
+      }
     }
     for (field, text) in row
       .settings

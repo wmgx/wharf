@@ -8237,14 +8237,19 @@ async fn backup(
   };
   let repo_timeout = Duration::from_secs(30 * 60);
   match cmd {
-    BackupCmd::Migrate => {
-      let v: Value = c
-        .post_timeout(
-          "/api/backups/migrate",
-          &json!({}),
-          repo_timeout,
-        )
-        .await?;
+    BackupCmd::Maintenance => {
+      let v: Value = c.get("/api/backups/maintenance").await?;
+      out(j, &v, pretty);
+      Ok(())
+    }
+    BackupCmd::Check | BackupCmd::Migrate => {
+      let path = if matches!(cmd, BackupCmd::Check) {
+        "/api/backups/check"
+      } else {
+        "/api/backups/migrate"
+      };
+      let v: Value =
+        c.post_timeout(path, &json!({}), repo_timeout).await?;
       out(j, &v, |v| {
         if let Some(repos) = v["repositories"].as_array() {
           for r in repos {
@@ -8260,6 +8265,18 @@ async fn backup(
           }
         }
       });
+      if matches!(cmd, BackupCmd::Check)
+        && v["repositories"].as_array().is_some_and(|repos| {
+          repos.iter().any(|r| {
+            matches!(
+              r["status"].as_str(),
+              Some("failed" | "skipped_offline")
+            )
+          })
+        })
+      {
+        return Err(CliError::Exit(4));
+      }
       Ok(())
     }
     BackupCmd::CleanupLegacy {

@@ -55,6 +55,7 @@ export interface ServerView extends Pick<Gen.ServerView, "key_fingerprint" | "ke
     host_docker?: boolean;
     host_system?: boolean;
     egress?: EgressSpec;
+    egress_strict?: boolean;
     via?: string;
     renew_at?: string;
     agent_memory?: string | null;
@@ -385,6 +386,8 @@ export interface BookmarkView {
 }
 
 export type Change =
+  | { op: "upsert_egress_proxy"; name: string; spec: EgressProxy }
+  | { op: "remove_egress_proxy"; name: string }
   | { op: "upsert_var"; name: string; value: string }
   | { op: "remove_var"; name: string }
   | { op: "upsert_bookmark"; id?: string; spec: BookmarkSpec }
@@ -1176,6 +1179,15 @@ export interface ServiceStatus {
 
 export type ScriptRuntime = "python" | "node" | "shell";
 
+export interface TaskRuntime {
+  name: string;
+  version: number;
+  built_in: boolean;
+  spec: { lang: ScriptRuntime; base: string; deps: string; apt: string[] };
+  users: string[];
+  builds: Record<string, { status: "ok" | "building" | "stale" | "error"; size?: number; at: number }>;
+}
+
 export type TaskKind =
   | { kind: "exec"; service: string; container?: string; command: string }
   | {
@@ -1185,7 +1197,7 @@ export type TaskKind =
       env?: Record<string, string>;
       mounts?: string[];
     }
-  | { kind: "script"; runtime: ScriptRuntime; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
+  | { kind: "script"; runtime: ScriptRuntime; runtime_env?: string; code: string; deps?: string; image?: string; env?: Record<string, string>; hook?: string }
   | { kind: "host"; command: string }
   | { kind: "ping"; token?: string; grace_mins: number };
 
@@ -1240,8 +1252,11 @@ export interface TaskView {
 }
 
 /** 出口规则：全部走，或预置分组加自定义域名。 */
+export type EgressProxy = { address: string; auth_secret?: string; rules: EgressSpec };
+export type EgressView = { via?: string; serve_port?: number; presets: EgressPreset[]; proxies?: Record<string, EgressProxy> };
 export type EgressSpec = {
   all?: boolean;
+  groups?: Record<string, string[]>;
   presets?: string[];
   domains?: string[];
 };
