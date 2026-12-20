@@ -73,20 +73,42 @@ export function ObservePage() {
     />
   );
 
+  const healthNav = (
+    <Segmented
+      value={tab as "health" | "resources" | "certificates" | "uptime" | "report"}
+      options={[
+        ["health", "健康体检"],
+        ["resources", "资源排行"],
+        ["certificates", "证书"],
+        ["uptime", "可用率"],
+        ["report", "运维报告"],
+      ]}
+      onChange={(v) => setSp({ tab: v })}
+    />
+  );
+
   return (
     <div className="space-y-5">
       <PageHeader title="观测与记录">
-        <Tabs value={section} onValueChange={(v) => setSp({ tab: v })}>
+        <Tabs inlineTools value={section} onValueChange={(v) => setSp({ tab: v })}>
           <TabsList>
             <TabsTrigger value="runs">记录</TabsTrigger>
             <TabsTrigger value="logs">日志</TabsTrigger>
             <TabsTrigger value="alerts">告警</TabsTrigger>
             <TabsTrigger value="health">体检</TabsTrigger>
           </TabsList>
+          {section === "runs" && (
+            <div data-slot="tab-tools" className="flex items-center">
+              {recordsNav}
+            </div>
+          )}
+          {section === "health" && (
+            <div data-slot="tab-tools" className="flex items-center">
+              {healthNav}
+            </div>
+          )}
         </Tabs>
       </PageHeader>
-
-      {section === "runs" && recordsNav}
 
       {tab === "runs" && <ObserveRunsPanel />}
       {tab === "audit" && <ObserveAuditPanel />}
