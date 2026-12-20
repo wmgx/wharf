@@ -4018,7 +4018,7 @@ fn changed_components(
   })
 }
 
-/// 部署过、但配置里已经没有的服务：(服务, 最后部署在的服务器)。
+/// 部署过、但配置里已经没有的服务。已移除的服务器只保留部署历史。
 /// 删除服务时配置先提交，删容器那步失败了，靠它在下次 plan 时接着清理。
 fn leftovers<'a>(
   deployed: &'a BTreeMap<String, String>,
@@ -4027,8 +4027,9 @@ fn leftovers<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
   deployed
     .iter()
-    .filter(|(name, _)| {
-      !current.services.contains_key(*name)
+    .filter(|(name, server)| {
+      current.servers.contains_key(*server)
+        && !current.services.contains_key(*name)
         && !desired.services.contains_key(*name)
     })
     .map(|(n, s)| (n.as_str(), s.as_str()))
@@ -9365,6 +9366,7 @@ mod tests {
     let deployed = BTreeMap::from([
       ("half".to_string(), "s1".to_string()),
       ("done".to_string(), "s1".to_string()),
+      ("gone".to_string(), "s2".to_string()),
     ]);
     let state = |hash: Option<&str>| ProjectState {
       project: String::new(),
@@ -9382,7 +9384,10 @@ mod tests {
         ("done".to_string(), state(None)),
       ])),
     )]);
-    let world = World::default();
+    let world = world();
+    assert!(
+      !leftovers(&deployed, &world, &world).any(|(_, s)| s == "s2")
+    );
     let mut b = Builder::default();
     let snap = Snapshot {
       deployed,
