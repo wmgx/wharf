@@ -2192,6 +2192,9 @@ pub struct OidcClientSpec {
   /// 按应用自定义的固定 claims，写入 id_token 与 userinfo（不能覆盖标准保留字段）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub claims: BTreeMap<String, OidcClaimValue>,
+  /// 签发的 access_token 有效期（秒，范围 60 到 3600）；为空时默认 3600 秒。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_token_ttl_secs: Option<u64>,
 }
 impl SsoSpec {
   /// 网关是否挡住没登录的访问。

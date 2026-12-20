@@ -155,6 +155,13 @@ pub(crate) fn secret_state(client_id: &str) -> ClientSecretState {
     .unwrap_or_default()
 }
 
+pub(crate) fn drop_secret_state(client_id: &str) {
+  CLIENT_SECRETS
+    .write()
+    .unwrap_or_else(|e| e.into_inner())
+    .remove(client_id);
+}
+
 pub(crate) fn current_secret(key: &[u8], client_id: &str) -> String {
   let st = secret_state(client_id);
   derive_secret(key, client_id, st.version)
@@ -351,16 +358,19 @@ pub async fn rotate_secret(
     );
   }
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(spec) = super::client(&snap.world, &host) else {
+  let Some(resolved) =
+    super::resolve_client(&s.db, &snap.world, &host).await?
+  else {
     return Err(
       ApiError::not_found(format!("域名 {host} 没有用 oidc 方式"))
         .into(),
     );
   };
+  let spec = resolved.spec();
   if spec.public_client {
     return Err(
       ApiError::invalid(format!(
-        "域名 {host} 是公开客户端（PKCE），没有 client_secret 可轮换"
+        "客户端 {host} 是公开客户端（PKCE），没有 client_secret 可轮换"
       ))
       .into(),
     );
@@ -409,15 +419,27 @@ pub async fn rotate_secret(
     .unwrap_or_else(|e| e.into_inner())
     .insert(host.clone(), updated.clone());
   crate::log_redact::refresh(&s.db).await;
-  let secret_ref = format!("[[{}]]", super::secret_name(&host));
-  let next = if updated.prev_expires_at.is_some() {
-    format!(
-      "新密钥已写入 {secret_ref}，旧密钥将在宽限期内继续有效；请执行 wharf plan --apply 重部署引用该密钥的服务"
-    )
+  let (secret_ref, next) = if resolved.is_standalone() {
+    let tip = if updated.prev_expires_at.is_some() {
+      "新密钥已生效，旧密钥将在宽限期内继续有效；请到应用侧更新 client_secret"
+        .to_string()
+    } else {
+      "新密钥已生效，旧密钥已立即失效；请到应用侧更新 client_secret"
+        .to_string()
+    };
+    (String::new(), tip)
   } else {
-    format!(
-      "新密钥已写入 {secret_ref}，旧密钥已立即失效；请执行 wharf plan --apply 重部署引用该密钥的服务"
-    )
+    let secret_ref = format!("[[{}]]", super::secret_name(&host));
+    let tip = if updated.prev_expires_at.is_some() {
+      format!(
+        "新密钥已写入 {secret_ref}，旧密钥将在宽限期内继续有效；请执行 wharf plan --apply 重部署引用该密钥的服务"
+      )
+    } else {
+      format!(
+        "新密钥已写入 {secret_ref}，旧密钥已立即失效；请执行 wharf plan --apply 重部署引用该密钥的服务"
+      )
+    };
+    (secret_ref, tip)
   };
   Ok(Json(OidcRotateResult {
     client_id: host,
@@ -743,7 +765,10 @@ pub async fn revoke_client(
   auth.require(Perm::Admin)?;
   let host = wharf_api_types::normalize_host(&host);
   let snap = crate::snapshot::load(&s.db).await?;
-  if super::client(&snap.world, &host).is_none() {
+  if super::resolve_client(&s.db, &snap.world, &host)
+    .await?
+    .is_none()
+  {
     return Err(
       ApiError::not_found(format!("域名 {host} 没有用 oidc 方式"))
         .into(),

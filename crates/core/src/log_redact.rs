@@ -274,10 +274,14 @@ pub async fn refresh(db: &Db) {
   let result = db
     .call_credentials(|conn, key| {
       let world = World::from_rows(db::all_resources(conn)?)?;
-      let secrets = crate::oidc::with_client_secrets(
+      let mut secrets = crate::oidc::with_client_secrets(
         &world,
         &db::secrets(conn, key)?,
       );
+      crate::oidc::standalone::insert_confidential_secrets(
+        conn,
+        &mut secrets,
+      )?;
       update(conn, key, &world, &secrets, &db::accounts(conn, key)?)
     })
     .await;

@@ -169,7 +169,11 @@ impl StepUpTarget {
   }
 }
 
-fn valid_target(world: &World, rd: &str) -> Option<StepUpTarget> {
+async fn valid_target(
+  db: &Db,
+  world: &World,
+  rd: &str,
+) -> Option<StepUpTarget> {
   if rd.starts_with("/oidc/authorize?")
     && !rd.starts_with("//")
     && !rd.chars().any(|ch| ch.is_control() || ch == '\\')
@@ -180,7 +184,7 @@ fn valid_target(world: &World, rd: &str) -> Option<StepUpTarget> {
     let client_id = parsed.query_pairs().find_map(|(k, v)| {
       (k == "client_id").then(|| v.into_owned())
     })?;
-    if crate::oidc::has_client(world, &client_id) {
+    if crate::oidc::has_client(db, world, &client_id).await {
       return Some(StepUpTarget::OidcAuthorize {
         client_id,
         path: rd.to_string(),
@@ -288,7 +292,8 @@ pub async fn get(
     return Ok(login_redirect(&step_up_path(&q.rd)));
   }
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(target) = valid_target(&snap.world, &q.rd) else {
+  let Some(target) = valid_target(&s.db, &snap.world, &q.rd).await
+  else {
     return Ok(html_page(
       400,
       "地址不对",
@@ -319,7 +324,8 @@ pub async fn post(
     return Ok(login_redirect(&step_up_path(&form.rd)));
   };
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(target) = valid_target(&snap.world, &form.rd) else {
+  let Some(target) = valid_target(&s.db, &snap.world, &form.rd).await
+  else {
     return Ok(html_page(
       400,
       "地址不对",

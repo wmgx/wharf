@@ -664,6 +664,9 @@ fn effect(
         | "egress api"
         | "sso email"
         | "sso oidc"
+        | "sso oidc add"
+        | "sso oidc edit"
+        | "sso oidc rm"
         | "sso oidc rotate"
         | "sso oidc revoke"
         | "sso refresh"
@@ -822,6 +825,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "core key" => "core_key",
     "core status" => "core_status",
     "sso oidc" => "oidc",
+    "sso oidc add" | "sso oidc edit" => "oidc_client",
+    "sso oidc rm" => "oidc_revoke",
     "sso oidc logs" => "oidc_logs",
     "sso oidc rotate" => "oidc_rotate",
     "sso oidc revoke" => "oidc_revoke",
@@ -1421,6 +1426,9 @@ mod view_meta_tests {
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),
+      ("wharf network sso oidc add", "admin", "oidc_client"),
+      ("wharf network sso oidc edit", "admin", "oidc_client"),
+      ("wharf network sso oidc rm", "admin", "oidc_revoke"),
       ("wharf network sso oidc logs", "admin", "oidc_logs"),
       ("wharf network sso oidc rotate", "admin", "oidc_rotate"),
       ("wharf network sso oidc revoke", "admin", "oidc_revoke"),

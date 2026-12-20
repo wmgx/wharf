@@ -175,7 +175,7 @@ pub enum SsoCmd {
   /// Wharf 当 OIDC 身份提供方的信息、失败日志、密钥轮换和单应用撤销。
   #[command(
     args_conflicts_with_subcommands = true,
-    long_about = "不带子命令时查看 issuer、发现地址与各应用接入信息（给了域名只看该应用）。子命令：logs 查看最近 20 条脱敏失败日志；rotate 轮换单个应用密钥；revoke 撤销单个应用的离线刷新令牌。"
+    long_about = "不带子命令时查看 issuer、发现地址与各应用接入信息（给了域名或 client_id 只看该应用）。子命令：add/edit/rm 管理独立 OIDC 客户端；logs 查看最近 20 条脱敏失败日志；rotate 轮换单个应用密钥；revoke 撤销单个应用的离线刷新令牌。"
   )]
   Oidc {
     #[command(subcommand)]

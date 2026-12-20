@@ -7244,6 +7244,8 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             claims: old_oidc
               .map(|o| o.claims.clone())
               .unwrap_or_default(),
+            access_token_ttl_secs: old_oidc
+              .and_then(|o| o.access_token_ttl_secs),
           })
         } else if !redirect.is_empty() {
           return Err(

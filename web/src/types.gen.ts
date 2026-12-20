@@ -2732,6 +2732,10 @@ export type OidcClaimValue = OidcClaimScalar | OidcClaimScalar[];
  */
 export interface OidcClientSpec {
   /**
+   * 签发的 access_token 有效期（秒，范围 60 到 3600）；为空时默认 3600 秒。
+   */
+  access_token_ttl_secs?: number | null;
+  /**
    * 按应用自定义的固定 claims，写入 id_token 与 userinfo（不能覆盖标准保留字段）。
    */
   claims?: Record<string, OidcClaimValue>;
@@ -2748,6 +2752,10 @@ export interface OidcClientSpec {
 
 export interface OidcClientView {
   /**
+   * 签发的 access_token 有效期（秒）。
+   */
+  access_token_ttl_secs?: number | null;
+  /**
    * 该应用当前有效的离线刷新令牌数量。
    */
   active_refresh_tokens: number;
@@ -2756,6 +2764,10 @@ export interface OidcClientView {
    */
   claims?: Record<string, OidcClaimValue>;
   client_id: string;
+  /**
+   * 独立客户端的可选备注名。
+   */
+  name?: string | null;
   public: boolean;
   /**
    * 是否为公开客户端（无 client_secret，强制 PKCE S256）。
@@ -2778,6 +2790,10 @@ export interface OidcClientView {
    * client_secret 当前轮换代次（0 表示初始派生版本）。
    */
   secret_version: number;
+  /**
+   * 是否为不绑定域名的独立 OIDC 客户端。
+   */
+  standalone?: boolean;
 }
 
 /**
@@ -2829,6 +2845,36 @@ export interface OidcSecretView {
 
 export interface OidcSettingsRequest {
   email: string | null;
+}
+
+/**
+ * `POST /api/oidc/clients` 与 `PUT /api/oidc/clients/{id}` 请求体（独立 OIDC 客户端）。
+ */
+export interface OidcStandaloneClientRequest {
+  /**
+   * 签发的 access_token 有效期（秒，60 到 3600）；为空时默认 300 秒（5 分钟）。
+   */
+  access_token_ttl_secs?: number | null;
+  /**
+   * 按应用自定义的固定 claims。
+   */
+  claims?: Record<string, OidcClaimValue>;
+  /**
+   * 新建时必填的 client_id；更新时可省略，默认以路径参数为准。
+   */
+  client_id?: string | null;
+  /**
+   * 可选备注名。
+   */
+  name?: string | null;
+  /**
+   * 是否为公开客户端（无 client_secret，强制 PKCE S256）；为空时默认 true。
+   */
+  public_client?: boolean | null;
+  /**
+   * 允许的回调地址（1 到 10 个，支持自定义协议、https 或本机回环 http）。
+   */
+  redirect_uris: string[];
 }
 
 /**

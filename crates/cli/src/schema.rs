@@ -282,6 +282,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("core_status", schema_for!(view::CoreStatusView)),
     ("schedule", schema_for!(view::ScheduleView)),
     ("oidc", schema_for!(view::OidcView)),
+    ("oidc_client", schema_for!(view::OidcClientView)),
     ("oidc_logs", schema_for!(Vec<view::OidcLogEntry>)),
     ("oidc_rotate", schema_for!(view::OidcRotateResult)),
     ("oidc_revoke", schema_for!(view::OidcRevokeResult)),

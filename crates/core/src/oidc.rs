@@ -46,6 +46,7 @@ use wharf_api_types::{
 #[cfg(test)]
 pub(crate) mod extra_tests;
 pub(crate) mod ops;
+pub(crate) mod standalone;
 
 pub(crate) use ops::{mark_reauth, revoke_all_tokens};
 
@@ -185,11 +186,18 @@ fn is_oidc(sso: &SsoSpec) -> bool {
   sso.mode == SsoMode::Oidc
 }
 
-pub(crate) fn has_client(
+pub(crate) async fn has_client(
+  db: &Db,
   world: &crate::world::World,
   id: &str,
 ) -> bool {
-  client(world, id).is_some()
+  if client(world, id).is_some() {
+    return true;
+  }
+  let id_owned = id.to_string();
+  db.call(move |c| standalone::exists(c, &id_owned))
+    .await
+    .unwrap_or(false)
 }
 
 pub(crate) fn route_is_oidc(
@@ -418,6 +426,54 @@ pub(super) fn client<'a>(
     .and_then(|s| s.oidc.as_ref())
 }
 
+pub(crate) enum ResolvedClient {
+  Route(OidcClientSpec),
+  Standalone(standalone::StandaloneClient),
+}
+
+impl ResolvedClient {
+  pub(crate) fn spec(&self) -> &OidcClientSpec {
+    match self {
+      Self::Route(spec) => spec,
+      Self::Standalone(item) => &item.spec,
+    }
+  }
+
+  pub(crate) fn is_standalone(&self) -> bool {
+    matches!(self, Self::Standalone(_))
+  }
+
+  pub(crate) fn access_token_ttl(&self) -> i64 {
+    match self {
+      Self::Route(spec) => {
+        spec.access_token_ttl_secs.map_or(TOKEN_TTL, |s| s as i64)
+      }
+      Self::Standalone(item) => {
+        item.spec.access_token_ttl_secs.map_or(
+          standalone::DEFAULT_STANDALONE_TTL_SECS as i64,
+          |s| s as i64,
+        )
+      }
+    }
+  }
+}
+
+pub(crate) async fn resolve_client(
+  db: &Db,
+  world: &crate::world::World,
+  id: &str,
+) -> Result<Option<ResolvedClient>, ApiError> {
+  if let Some(spec) = client(world, id) {
+    return Ok(Some(ResolvedClient::Route(spec.clone())));
+  }
+  let id_owned = id.to_string();
+  Ok(
+    db.call(move |c| standalone::get(c, &id_owned))
+      .await?
+      .map(ResolvedClient::Standalone),
+  )
+}
+
 /// 把配置里的回调地址按网关端口展开成完整地址。
 pub fn redirect_uris_for_gateway(
   host: &str,
@@ -522,6 +578,7 @@ pub(crate) fn validate_with_ports(
     }
   }
   ops::validate_claims(host, &spec.claims)?;
+  standalone::validate_ttl(spec.access_token_ttl_secs)?;
   Ok(())
 }
 
@@ -685,7 +742,9 @@ pub async fn authorize(
 ) -> Result<Response, AppError> {
   let issuer = issuer(&s).await.ok_or_else(no_issuer)?;
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(spec) = client(&snap.world, &q.client_id) else {
+  let Some(resolved) =
+    resolve_client(&s.db, &snap.world, &q.client_id).await?
+  else {
     ops::record_failure(
       "authorize",
       Some(&q.client_id),
@@ -697,9 +756,22 @@ pub async fn authorize(
       "这个应用没有配置用 Wharf 登录",
     ));
   };
-  let allowed_redirects =
-    redirect_uris_for_route(&snap.world, &q.client_id, spec);
-  if !allowed_redirects.contains(&q.redirect_uri) {
+  let spec = resolved.spec();
+  let (redirect_ok, allowed_count) = match &resolved {
+    ResolvedClient::Route(_) => {
+      let allowed =
+        redirect_uris_for_route(&snap.world, &q.client_id, spec);
+      (allowed.contains(&q.redirect_uri), allowed.len())
+    }
+    ResolvedClient::Standalone(item) => (
+      standalone::redirect_matches(
+        &item.spec.redirect_uris,
+        &q.redirect_uri,
+      ),
+      item.spec.redirect_uris.len(),
+    ),
+  };
+  if !redirect_ok {
     ops::record_failure(
       "authorize",
       Some(&q.client_id),
@@ -707,7 +779,7 @@ pub async fn authorize(
       format!(
         "回调地址不匹配：收到 {}，当前配置了 {} 个回调地址",
         ops::sanitize_uri_for_log(&q.redirect_uri),
-        allowed_redirects.len()
+        allowed_count
       ),
     );
     return Ok(page(
@@ -1077,7 +1149,9 @@ pub async fn token(
       "应用的 client_id 或密钥不对",
     ));
   };
-  let Some(spec) = client(&snap.world, &client_id) else {
+  let Some(resolved) =
+    resolve_client(&s.db, &snap.world, &client_id).await?
+  else {
     ops::record_failure(
       "token",
       Some(&client_id),
@@ -1090,6 +1164,8 @@ pub async fn token(
       "应用的 client_id 或密钥不对",
     ));
   };
+  let spec = resolved.spec();
+  let access_ttl = resolved.access_token_ttl();
   let now_millis = now_ms();
   let now = now_millis / 1000;
   let auth_ok = if spec.public_client {
@@ -1291,14 +1367,14 @@ pub async fn token(
     id_claims.insert("nonce".into(), json!(nonce));
   }
   let access = sign(
-    &json!({"iss":issuer,"sub":who.sub,"aud":client_id,"client_id":client_id,"scope":scope,"iat":now,"exp":now+TOKEN_TTL,"jti":new_token()}),
+    &json!({"iss":issuer,"sub":who.sub,"aud":client_id,"client_id":client_id,"scope":scope,"iat":now,"exp":now+access_ttl,"jti":new_token()}),
     "at+jwt",
   )?;
   let id_token = sign(&Value::Object(id_claims), "JWT")?;
   let mut payload = json!({
     "access_token": access,
     "token_type": "Bearer",
-    "expires_in": TOKEN_TTL,
+    "expires_in": access_ttl,
     "id_token": id_token,
     "scope": scope,
   });
@@ -1362,12 +1438,15 @@ pub async fn userinfo(
     ));
   };
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(spec) = client(&snap.world, client_id) else {
+  let Some(resolved) =
+    resolve_client(&s.db, &snap.world, client_id).await?
+  else {
     return Ok(unauthorized(
       Some(client_id),
       "OIDC 应用已停用或不存在",
     ));
   };
+  let spec = resolved.spec();
   let cid = client_id.to_string();
   if s
     .db
@@ -1400,25 +1479,38 @@ pub async fn logout(
   Query(q): Query<LogoutQuery>,
 ) -> Result<Response, AppError> {
   let snap = crate::snapshot::load(&s.db).await?;
-  let target = q.post_logout_redirect_uri.as_deref().filter(|uri| {
-    !uri.chars().any(|c| c.is_control() || c == ' ')
-      && reqwest::Url::parse(uri).is_ok_and(|u| {
-        u.scheme() == "https"
-          && u.username().is_empty()
-          && u.password().is_none()
-          && u.fragment().is_none()
-          && u.host_str().is_some_and(|h| {
-            snap.world.routes.get(h).is_some_and(|r| {
-              r.spec.sso.as_ref().is_some_and(is_oidc)
-                && crate::gate::paths::route_https_port_matches(
-                  &snap.world,
-                  &r.spec,
-                  u.port(),
-                )
+  let mut target =
+    q.post_logout_redirect_uri.as_deref().filter(|uri| {
+      !uri.chars().any(|c| c.is_control() || c == ' ')
+        && reqwest::Url::parse(uri).is_ok_and(|u| {
+          u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+            && u.host_str().is_some_and(|h| {
+              snap.world.routes.get(h).is_some_and(|r| {
+                r.spec.sso.as_ref().is_some_and(is_oidc)
+                  && crate::gate::paths::route_https_port_matches(
+                    &snap.world,
+                    &r.spec,
+                    u.port(),
+                  )
+              })
             })
-          })
-      })
-  });
+        })
+    });
+  if target.is_none()
+    && let Some(raw_uri) = q.post_logout_redirect_uri.as_deref()
+  {
+    let uri_owned = raw_uri.to_string();
+    if s
+      .db
+      .call(move |c| standalone::post_logout_allowed(c, &uri_owned))
+      .await?
+    {
+      target = Some(raw_uri);
+    }
+  }
   Ok(match target {
     Some(uri) => {
       let pairs: Vec<(&str, &str)> = q
@@ -1442,11 +1534,13 @@ pub async fn show(
   let snap = crate::snapshot::load(&s.db).await?;
   let who = identity(&s.db).await?;
   let now = now_ms();
-  let counts = s
+  let (counts, standalone_clients) = s
     .db
-    .call(move |c| ops::active_refresh_counts(c, now))
+    .call(move |c| {
+      Ok((ops::active_refresh_counts(c, now)?, standalone::list(c)?))
+    })
     .await?;
-  let clients = snap
+  let mut clients: Vec<OidcClientView> = snap
     .world
     .routes
     .iter()
@@ -1476,9 +1570,19 @@ pub async fn show(
         secret_rotated_at: st.rotated_at,
         secret_prev_expires_at: prev_expires_at,
         active_refresh_tokens: counts.get(host).copied().unwrap_or(0),
+        standalone: false,
+        name: None,
+        access_token_ttl_secs: Some(
+          spec.access_token_ttl_secs.unwrap_or(TOKEN_TTL as u64),
+        ),
       })
     })
     .collect();
+  clients.extend(
+    standalone_clients
+      .iter()
+      .map(|item| standalone::build_view(item, &counts, now)),
+  );
   Ok(Json(OidcView {
     discovery: issuer
       .as_ref()
@@ -1528,13 +1632,17 @@ pub async fn secret(
 ) -> Result<Json<OidcSecretView>, AppError> {
   auth.require(Perm::Admin)?;
   crate::login::require_human(&auth)?;
+  let host = wharf_api_types::normalize_host(&host);
   let snap = crate::snapshot::load(&s.db).await?;
-  let Some(spec) = client(&snap.world, &host) else {
+  let Some(resolved) =
+    resolve_client(&s.db, &snap.world, &host).await?
+  else {
     return Err(
       ApiError::not_found(format!("域名 {host} 没有用 oidc 方式"))
         .into(),
     );
   };
+  let spec = resolved.spec();
   if spec.public_client {
     return Err(
       ApiError::invalid(format!(

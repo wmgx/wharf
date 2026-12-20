@@ -142,6 +142,12 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/oidc/settings",
       axum::routing::put(crate::oidc::settings),
     )
+    .route("/api/oidc/clients", post(crate::oidc::standalone::create))
+    .route(
+      "/api/oidc/clients/{host}",
+      axum::routing::put(crate::oidc::standalone::update)
+        .delete(crate::oidc::standalone::remove),
+    )
     .route(
       "/api/oidc/clients/{host}/secret",
       get(crate::oidc::secret),

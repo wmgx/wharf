@@ -968,3 +968,247 @@ async fn userinfo_rejects_revoked_and_removed_client_and_logout_checks()
     "https://port.example.test:8443/out?state=s1"
   );
 }
+
+#[test]
+fn standalone_client_validation_and_loopback_redirect() {
+  assert_eq!(
+    standalone::validate_client_id("Notes-App_1.0").unwrap(),
+    "notes-app_1.0"
+  );
+  for bad in
+    ["", "add", "revoke", "-bad", "bad.", "a..b", "a/b", "a b"]
+  {
+    assert!(
+      standalone::validate_client_id(bad).is_err(),
+      "应拒绝非法 client_id：{bad}"
+    );
+  }
+  assert!(standalone::validate_ttl(None).is_ok());
+  assert!(standalone::validate_ttl(Some(60)).is_ok());
+  assert!(standalone::validate_ttl(Some(300)).is_ok());
+  assert!(standalone::validate_ttl(Some(3600)).is_ok());
+  assert!(standalone::validate_ttl(Some(59)).is_err());
+  assert!(standalone::validate_ttl(Some(3601)).is_err());
+
+  for ok in [
+    "myapp://oauth/callback",
+    "https://app.example.test/cb",
+    "http://127.0.0.1/cb",
+    "http://127.0.0.1:8765/cb",
+    "http://localhost:3000/cb",
+  ] {
+    assert!(
+      standalone::validate_redirect_uri(ok),
+      "应放行回调地址：{ok}"
+    );
+  }
+  for bad in [
+    "http://app.example.test/cb",
+    "javascript:alert(1)",
+    "https://user:pass@app.example.test/cb",
+    "https://app.example.test/cb#frag",
+  ] {
+    assert!(
+      !standalone::validate_redirect_uri(bad),
+      "应拒绝回调地址：{bad}"
+    );
+  }
+  let allowed = vec![
+    "myapp://oauth/callback".to_string(),
+    "http://127.0.0.1/cb".to_string(),
+  ];
+  assert!(standalone::redirect_matches(
+    &allowed,
+    "myapp://oauth/callback"
+  ));
+  assert!(standalone::redirect_matches(
+    &allowed,
+    "http://127.0.0.1:54321/cb"
+  ));
+  assert!(!standalone::redirect_matches(
+    &allowed,
+    "http://127.0.0.1:54321/other"
+  ));
+}
+
+#[tokio::test]
+async fn standalone_client_pkce_short_ttl_refresh_and_remove() {
+  let _lock = OIDC_TEST_LOCK.lock().await;
+  ops::reset_test_state();
+  clear_codes();
+  let state = setup_oidc_state(&[(
+    "taken.example.test",
+    json!({"mode": "oidc", "oidc": {"redirect_uris": ["/cb"]}}),
+  )])
+  .await;
+
+  // 与现有路由重名应被拒绝
+  let dup = standalone::create(
+    State(state.clone()),
+    admin_auth(),
+    Json(wharf_api_types::view::OidcStandaloneClientRequest {
+      client_id: Some("taken.example.test".into()),
+      name: None,
+      redirect_uris: vec!["myapp://cb".into()],
+      public_client: Some(true),
+      access_token_ttl_secs: Some(300),
+      claims: BTreeMap::new(),
+    }),
+  )
+  .await;
+  assert!(dup.is_err());
+
+  // 创建独立公开客户端（默认 300 秒）
+  let Json(created) = standalone::create(
+    State(state.clone()),
+    admin_auth(),
+    Json(wharf_api_types::view::OidcStandaloneClientRequest {
+      client_id: Some("notes-app".into()),
+      name: Some("笔记".into()),
+      redirect_uris: vec![
+        "notesapp://oauth/callback".into(),
+        "http://127.0.0.1/cb".into(),
+      ],
+      public_client: Some(true),
+      access_token_ttl_secs: Some(300),
+      claims: BTreeMap::new(),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert!(created.standalone);
+  assert!(created.public_client);
+  assert_eq!(created.access_token_ttl_secs, Some(300));
+  assert_eq!(created.name.as_deref(), Some("笔记"));
+
+  let cookie = "standalone-sess-1";
+  insert_session(&state, cookie, now_ms(), None).await;
+  let mut headers = HeaderMap::new();
+  headers.insert(
+    header::COOKIE,
+    format!("wharf_session={cookie}").parse().unwrap(),
+  );
+
+  // PKCE S256 授权码流程
+  let verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+  let challenge =
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+  let mut q = auth_q(
+    "notes-app",
+    "notesapp://oauth/callback",
+    "openid offline_access",
+  );
+  q.code_challenge = Some(challenge);
+  q.code_challenge_method = Some("S256".into());
+  let uri: Uri = "/oidc/authorize?response_type=code&client_id=notes-app&redirect_uri=notesapp%3A%2F%2Foauth%2Fcallback&scope=openid%20offline_access".parse().unwrap();
+  let auth_res =
+    authorize(State(state.clone()), Query(q), headers, uri)
+      .await
+      .ok()
+      .unwrap();
+  assert_eq!(auth_res.status(), StatusCode::FOUND);
+  let loc = auth_res.headers()[header::LOCATION].to_str().unwrap();
+  let code = reqwest::Url::parse(loc)
+    .unwrap()
+    .query_pairs()
+    .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+    .unwrap();
+
+  let tok_res = token(
+    State(state.clone()),
+    HeaderMap::new(),
+    Form(TokenForm {
+      grant_type: "authorization_code".into(),
+      code: Some(code),
+      redirect_uri: Some("notesapp://oauth/callback".into()),
+      code_verifier: Some(verifier.into()),
+      client_id: Some("notes-app".into()),
+      client_secret: None,
+      refresh_token: None,
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(tok_res.status(), StatusCode::OK);
+  let body = response_json(tok_res).await;
+  assert_eq!(body["expires_in"].as_i64(), Some(300));
+  let at = decode_jwt_payload(body["access_token"].as_str().unwrap());
+  assert_eq!(at["aud"].as_str(), Some("notes-app"));
+  assert_eq!(
+    at["exp"].as_i64().unwrap() - at["iat"].as_i64().unwrap(),
+    300
+  );
+  let rt = body["refresh_token"].as_str().unwrap().to_string();
+
+  // 更新 TTL 为 180 秒，并用 refresh_token 换新
+  let Json(updated) = standalone::update(
+    State(state.clone()),
+    admin_auth(),
+    Path("notes-app".into()),
+    Json(wharf_api_types::view::OidcStandaloneClientRequest {
+      client_id: None,
+      name: Some("笔记 App".into()),
+      redirect_uris: vec!["notesapp://oauth/callback".into()],
+      public_client: Some(true),
+      access_token_ttl_secs: Some(180),
+      claims: BTreeMap::new(),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(updated.access_token_ttl_secs, Some(180));
+
+  let ref_res = token(
+    State(state.clone()),
+    HeaderMap::new(),
+    Form(TokenForm {
+      grant_type: "refresh_token".into(),
+      code: None,
+      redirect_uri: None,
+      code_verifier: None,
+      client_id: Some("notes-app".into()),
+      client_secret: None,
+      refresh_token: Some(rt),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(ref_res.status(), StatusCode::OK);
+  let ref_body = response_json(ref_res).await;
+  assert_eq!(ref_body["expires_in"].as_i64(), Some(180));
+  let rt2 = ref_body["refresh_token"].as_str().unwrap().to_string();
+
+  // 删除独立客户端后，旧 refresh_token 立即失效
+  let Json(removed) = standalone::remove(
+    State(state.clone()),
+    admin_auth(),
+    Path("notes-app".into()),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(removed.client_id, "notes-app");
+  assert_eq!(removed.revoked_tokens, 1);
+
+  let after_rm = token(
+    State(state),
+    HeaderMap::new(),
+    Form(TokenForm {
+      grant_type: "refresh_token".into(),
+      code: None,
+      redirect_uri: None,
+      code_verifier: None,
+      client_id: Some("notes-app".into()),
+      client_secret: None,
+      refresh_token: Some(rt2),
+    }),
+  )
+  .await
+  .ok()
+  .unwrap();
+  assert_eq!(after_rm.status(), StatusCode::UNAUTHORIZED);
+}

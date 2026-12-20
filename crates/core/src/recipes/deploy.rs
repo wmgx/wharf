@@ -560,6 +560,7 @@ pub(super) fn build_route(
             redirect_uris: hint.sso_oidc_redirect_paths.clone(),
             public_client: false,
             claims: Default::default(),
+            access_token_ttl_secs: None,
           }),
           session_max_age_secs: None,
           step_up: false,
