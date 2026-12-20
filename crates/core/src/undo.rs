@@ -487,6 +487,15 @@ pub async fn create_plan(
     ApiError::not_found("没有可撤销的最近一次操作")
       .with_hint("仅在执行过带配置变更的计划后才支持 wharf undo")
   })?;
+  if req.expected_plan_id.is_some_and(|id| id != record.plan_id) {
+    return Err(
+      ApiError::new(
+        ErrorCode::Conflict,
+        "已有更新的配置变更，无法回滚这次计划",
+      )
+      .into(),
+    );
+  }
   if record.already_undone && !req.force {
     return Err(
       ApiError::new(
@@ -634,6 +643,21 @@ mod tests {
     assert_eq!(view.run_id.as_deref(), Some(resp.run_id.as_str()));
     assert!(view.stale_resources.is_empty());
 
+    // 打开失败记录后又有别的计划写入，不能撤回错的计划。
+    let mismatch = create_plan(
+      State(state.clone()),
+      auth(true),
+      Extension(AuditSlot::default()),
+      Some(Json(UndoRequest {
+        expected_plan_id: Some("p_older".into()),
+        ..Default::default()
+      })),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(mismatch.0.code, ErrorCode::Conflict);
+
     // 后续直接改动 GREETING -> 应检测到漂移并默认 Conflict 拦截。
     state
       .db
@@ -674,7 +698,10 @@ mod tests {
       State(state.clone()),
       auth(true),
       Extension(AuditSlot::default()),
-      Some(Json(UndoRequest { force: true })),
+      Some(Json(UndoRequest {
+        force: true,
+        expected_plan_id: view.plan_id,
+      })),
     )
     .await
     .map_err(|e| e.0)

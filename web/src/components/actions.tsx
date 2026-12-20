@@ -21,7 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { ForceRemove } from "@/lib/planFlowState";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
 import { Picker, Segmented, serverOptions } from "./fields";
 import { bytes } from "./metrics";
 import { PlanFlow } from "./PlanFlow";
@@ -29,6 +29,8 @@ import { upgradeWharf } from "./upgrade";
 
 interface FlowRequest {
   title: string;
+  preparedPlan?: Plan;
+  undoPlanId?: string;
   changes?: Change[];
   forceRemove?: ForceRemove;
   /** 普通删除时，仅提供另开强制移除计划的入口。 */
@@ -131,7 +133,7 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       if (run.status === "succeeded") {
         succeededKeysRef.current.add(key);
         onApplied?.();
-      } else if (run.status === "failed") {
+      } else if (run.status === "failed" && (key === -1 || !run.plan_id)) {
         const step = run.steps.find((s) => s.status === "failed");
         toast.error(step?.error?.message ?? `${title}失败`);
       }
@@ -265,6 +267,8 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
               {open && (
                 <PlanFlow
                   key={open.key}
+                  preparedPlan={open.preparedPlan}
+                  undoPlanId={open.undoPlanId}
                   changes={open.changes}
                   forceRemove={open.forceRemove}
                   onForceRemove={alternative && (() => actions.plan({
@@ -279,7 +283,9 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
                   runId={open.runId}
                   allowArmed={open.allowArmed}
                   onStarted={(runId) => setRunning({ runId, title: open.title, onApplied: open.onApplied, onSettled: open.onSettled })}
-                  onFinished={open.readOnly ? undefined : (run) => finished(open.key, run, open)}
+                  onFinished={(run) => {
+                    if (!open.readOnly || run.run_id !== open.runId) finished(open.key, run, open);
+                  }}
                   onClose={close}
                   onBack={
                     open.back

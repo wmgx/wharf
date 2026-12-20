@@ -183,6 +183,9 @@ pub struct UndoStatusView {
 pub struct UndoRequest {
   #[serde(default)]
   pub force: bool,
+  /// 从执行记录发起时，限定要撤回的原计划。续跑沿用同一计划编号。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expected_plan_id: Option<String>,
 }
 
 #[derive(

@@ -58,10 +58,11 @@ mod parallel;
 #[path = "apply/run_scope.rs"]
 mod run_scope;
 
-use run_scope::{StoredRun, persist};
 pub use run_scope::{
-  list_plans, list_runs, load_plan_for, load_run, load_run_for,
+  PlanDetail, list_plans, list_runs, load_plan_for, load_run,
+  load_run_for,
 };
+use run_scope::{StoredRun, persist};
 
 struct ActiveRun {
   deploy_connections: HashMap<String, u64>,

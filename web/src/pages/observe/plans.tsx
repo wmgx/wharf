@@ -18,11 +18,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import type { Plan, PlanSummary } from "@/types";
+import type { PlanDetail, PlanSummary } from "@/types";
 
 const STATUS_META: Record<PlanSummary["status"], ["ok" | "warn" | "idle", string]> = {
   pending: ["warn", "待执行"],
-  applied: ["ok", "已执行"],
+  applied: ["idle", "已执行"],
   expired: ["idle", "已过期"],
 };
 
@@ -30,7 +30,7 @@ export function ObservePlansPanel() {
   const actions = useActions();
   const [pendingOnly, setPendingOnly] = useState(false);
   const [query, setQuery] = useState("");
-  const [detail, setDetail] = useState<Plan | null>(null);
+  const [detail, setDetail] = useState<PlanDetail | null>(null);
   const [loadingId, setLoadingId] = useState<string | null>(null);
 
   const path = pendingOnly ? "/api/plans?pending=true&limit=50" : "/api/plans?limit=50";
@@ -47,7 +47,7 @@ export function ObservePlansPanel() {
   const openDetail = async (p: PlanSummary) => {
     setLoadingId(p.plan_id);
     try {
-      const full = await api.get<Plan>(`/api/plans/${encodeURIComponent(p.plan_id)}`);
+      const full = await api.get<PlanDetail>(`/api/plans/${encodeURIComponent(p.plan_id)}`);
       setDetail(full);
     } catch (e) {
       toast.error("读取计划详情失败", { description: (e as Error).message });
@@ -180,26 +180,22 @@ export function ObservePlansPanel() {
             <Button type="button" variant="outline" size="sm" onClick={() => setDetail(null)}>
               关闭
             </Button>
-            {detail &&
-              data?.find((x) => x.plan_id === detail.plan_id)?.status === "pending" && (
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={async () => {
-                    const current = detail;
-                    setDetail(null);
-                    try {
-                      const res = await api.apply(current.plan_id, current.needs_confirm ?? []);
-                      actions.watch(res.run_id, `执行计划 ${current.plan_id}`);
-                      refresh();
-                    } catch (e) {
-                      toast.error("执行失败", { description: (e as Error).message });
-                    }
-                  }}
-                >
-                  执行此计划
-                </Button>
-              )}
+            {detail?.latest_run_id && (
+              <Button size="sm" onClick={() => {
+                setDetail(null);
+                actions.view(detail.latest_run_id!, `计划 ${detail.plan_id} 的最新执行`);
+              }}>
+                查看最新执行
+              </Button>
+            )}
+            {detail?.status === "pending" && (
+              <Button size="sm" onClick={() => {
+                setDetail(null);
+                actions.plan({ title: `执行计划 ${detail.plan_id}`, preparedPlan: detail, onSettled: refresh });
+              }}>
+                预览并执行
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

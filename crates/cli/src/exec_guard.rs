@@ -85,7 +85,13 @@ pub(crate) async fn undo(
     return Ok(());
   }
   let plan: Plan = c
-    .post("/api/undo", &UndoRequest { force: args.force })
+    .post(
+      "/api/undo",
+      &UndoRequest {
+        force: args.force,
+        ..Default::default()
+      },
+    )
     .await?;
   crate::commands::apply_prepared_plan(c, plan, args.apply, j, None)
     .await

@@ -453,6 +453,11 @@ export interface Plan {
   suggest?: string[];
 }
 
+export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {
+  latest_run_id?: string;
+  retry_blocked?: string;
+}
+
 export type StepStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
 export type GatePassView = Gen.GatePassView;
