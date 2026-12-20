@@ -1,24 +1,28 @@
-import { useActions } from "@/components/actions";
-import { ArrowLeftIcon, CheckIcon, CircleIcon, LoaderIcon, MinusIcon, ShieldAlertIcon, XIcon } from "lucide-react";
+import { useActions, useArmed } from "@/components/actions";
+import { ArrowLeftIcon, CheckIcon, CircleIcon, EllipsisIcon, LoaderIcon, MinusIcon, RotateCwIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api } from "@/api";
+import { api, usePoll } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
+import { useIsMobile } from "@/hooks/use-mobile";
 import {
   computePlanProtection,
   createReplanResetState,
   executeApplyFlow,
   isNoteDirty,
+  isTimeoutOrNetworkError,
   nextPollDelayMs,
   recheckSubmittedPlan,
+  undoBlocked,
   type ForceRemove,
   type PlanReqBody,
 } from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
-import type { Change, CloudPlanAction, Plan, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus } from "@/types";
+import type { Change, CloudPlanAction, Plan, PlanDetail, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -87,6 +91,8 @@ function nextStepsForPlan(plan: Plan | null): { label: string; to: string }[] {
  * 页面上所有计划变更都走这里：生成计划 → 核对影响/备注/高危项 → 执行 → 看步骤与日志。
  */
 export function PlanFlow({
+  preparedPlan,
+  undoPlanId,
   changes,
   forceRemove,
   onForceRemove,
@@ -100,6 +106,8 @@ export function PlanFlow({
   onBack,
   onClose,
 }: {
+  preparedPlan?: Plan;
+  undoPlanId?: string;
   changes?: Change[];
   forceRemove?: ForceRemove;
   onForceRemove?: () => void;
@@ -116,8 +124,9 @@ export function PlanFlow({
 }) {
   const actions = useActions();
   const nav = useNavigate();
-  const [stage, setStage] = useState<Stage>(runId ? "running" : "planning");
-  const [plan, setPlan] = useState<Plan | null>(null);
+  const mobile = useIsMobile();
+  const [stage, setStage] = useState<Stage>(runId ? "running" : preparedPlan ? "review" : "planning");
+  const [plan, setPlan] = useState<Plan | null>(preparedPlan ?? null);
   const [run, setRun] = useState<Run | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(runId ?? null);
   const [error, setError] = useState<unknown>(null);
@@ -128,7 +137,7 @@ export function PlanFlow({
   const [pollNonce, setPollNonce] = useState(0);
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set());
   const [noteOpen, setNoteOpen] = useState(false);
-  const [noteText, setNoteText] = useState("");
+  const [noteText, setNoteText] = useState(preparedPlan?.note ?? "");
   const [applying, setApplying] = useState(false);
   const isProtected = Boolean(protection);
   const [armedOpt, setArmedOpt] = useState(isProtected);
@@ -169,8 +178,29 @@ export function PlanFlow({
     }
   }, []);
 
+  const requestPlan = useCallback(async (note?: string) => {
+    setStage("planning");
+    setError(null);
+    setPlan(null);
+    setRun(null);
+    setActiveRunId(null);
+    setReplanNotice(null);
+    setConfirmed(new Set());
+    setArmedOpt(isProtected);
+    try {
+      const next = undoPlanId
+        ? await api.post<Plan>("/api/undo", { expected_plan_id: undoPlanId })
+        : await api.planReq(buildPlanBody(note));
+      setPlan(next);
+      setNoteText(next.note ?? "");
+      setStage("review");
+    } catch (e) {
+      setError(e);
+    }
+  }, [buildPlanBody, isProtected, undoPlanId]);
+
   useEffect(() => {
-    if (started.current) return;
+    if (started.current || preparedPlan) return;
     started.current = true;
     if (runId) {
       setActiveRunId(runId);
@@ -180,15 +210,8 @@ export function PlanFlow({
         .catch((e) => setRunPollError(e));
       return;
     }
-    api
-      .planReq(buildPlanBody())
-      .then((p) => {
-        setPlan(p);
-        setNoteText(p.note ?? "");
-        setStage("review");
-      })
-      .catch(setError);
-  }, [runId, buildPlanBody, applyRunSnapshot]);
+    void requestPlan();
+  }, [runId, preparedPlan, requestPlan, applyRunSnapshot]);
 
   useEffect(() => {
     if (stage !== "running" || !activeRunId) return;
@@ -306,7 +329,9 @@ export function PlanFlow({
     }
   };
 
-  const nextSteps = stage === "done" ? nextStepsForPlan(plan) : [];
+  const failed = run?.status === "failed" || run?.status === "cancelled";
+  const links = stage === "done" ? [...nextStepsForPlan(plan), { label: "操作记录", to: "/observe?tab=runs" }] : [];
+  const go = (to: string) => { onClose?.(); nav(to); };
   const forcePreview = onForceRemove && !applyLocked && (
     <Button variant="outline" className="text-destructive" disabled={applying} onClick={onForceRemove}>
       预览强制移除
@@ -317,7 +342,7 @@ export function PlanFlow({
     <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
       <div className="flex-1 min-h-0 overflow-y-auto p-4">
         <div className="grid gap-4">
-      <Steps stage={stage} />
+      <Steps stage={stage} failed={failed} />
       {stage === "planning" && !error && (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
           <LoaderIcon className="size-4 animate-spin" />
@@ -351,8 +376,11 @@ export function PlanFlow({
 
       {plan && stage === "review" && (
         <>
-          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={Boolean(forceRemove || cloud)} />
-          {plan.items.length > 0 && (
+          <PlanReview plan={plan} confirmed={confirmed} setConfirmed={setConfirmed} showAllWarnings={Boolean(forceRemove || cloud || preparedPlan || undoPlanId || changes?.length === 0)} />
+          {(undoPlanId || preparedPlan) && plan.note && (
+            <div className="text-xs text-muted-foreground">{plan.note}</div>
+          )}
+          {plan.items.length > 0 && !undoPlanId && !preparedPlan && (
             <div className="space-y-3 pt-1">
               {noteOpen || noteText ? (
                 <div className="space-y-1.5">
@@ -393,6 +421,12 @@ export function PlanFlow({
         </>
       )}
 
+      {stage === "running" && !run && !runPollError && (
+        <p className="flex items-center gap-2 text-sm text-muted-foreground">
+          <LoaderIcon className="size-4 animate-spin" />
+          正在读取执行记录…
+        </p>
+      )}
       {run && <RunView run={run} />}
         </div>
       </div>
@@ -403,7 +437,12 @@ export function PlanFlow({
           {onBack && (
             <Button variant="outline" disabled={applying} onClick={onBack}>
               <ArrowLeftIcon />
-              返回修改
+              {undoPlanId || changes?.length === 0 ? "返回执行记录" : "返回修改"}
+            </Button>
+          )}
+          {!!error && !applyLocked && !preparedPlan && (
+            <Button variant={plan ? "outline" : "default"} disabled={applying} onClick={() => requestPlan(noteText.trim() || undefined)}>
+              {plan ? "重新规划" : "重试生成计划"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length > 0 && (
@@ -412,13 +451,15 @@ export function PlanFlow({
                 ? "提交中…"
                 : noteDirty
                   ? "更新备注并重新预览"
-                  : forceRemove
-                    ? "确认强制移除"
-                    : useArmed
-                      ? "带保险执行"
-                      : needs.length
-                        ? "确认并执行"
-                        : "确认执行"}
+                  : undoPlanId
+                    ? "确认回滚"
+                    : forceRemove
+                      ? "确认强制移除"
+                      : useArmed
+                        ? "带保险执行"
+                        : needs.length
+                          ? "确认并执行"
+                          : "确认执行"}
             </Button>
           )}
           {plan && stage === "review" && plan.items.length === 0 && onClose && (
@@ -428,7 +469,22 @@ export function PlanFlow({
       )}
 
       {(stage === "running" || stage === "done") && (
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t bg-background px-4 py-3">
+        <div className="shrink-0 flex flex-wrap items-center gap-2 border-t bg-background px-4 py-3 max-sm:gap-1 max-sm:px-3">
+          {run?.plan_id && failed && (
+            <RecoveryActions
+              key={run.run_id}
+              runId={run.run_id}
+              planId={run.plan_id}
+              onReplan={cloud || protection || serviceAction ? () => requestPlan(noteText.trim() || undefined) : undefined}
+              onRetry={(id) => {
+                setError(null);
+                setRun(null);
+                setActiveRunId(id);
+                setStage("running");
+                onStartedRef.current?.(id);
+              }}
+            />
+          )}
           {stage === "running" && activeRunId && runPollError != null && (
             <Button
               variant="outline"
@@ -447,21 +503,29 @@ export function PlanFlow({
             </Button>
           )}
           {stage === "done" && (
-            <div className="flex flex-wrap items-center gap-2">
-              {run?.status === "failed" && forcePreview}
-              {nextSteps.map((s) => (
-                <Button key={s.to} size="sm" variant="outline" onClick={() => { onClose?.(); nav(s.to); }}>
+            <div className={cn("flex flex-wrap items-center gap-1", failed && "ml-auto")}>
+              {failed && (mobile || links.length > 2 || onForceRemove) ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="icon-sm" variant="ghost" aria-label="更多操作"><EllipsisIcon /></Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {links.map((s) => <DropdownMenuItem key={s.to} onSelect={() => go(s.to)}>{s.label}</DropdownMenuItem>)}
+                    {run?.status === "failed" && onForceRemove && (
+                      <DropdownMenuItem variant="destructive" onSelect={onForceRemove}>预览强制移除</DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : links.map((s) => (
+                <Button key={s.to} size="sm" variant={failed ? "ghost" : "outline"} className={failed ? "px-2 text-muted-foreground" : undefined} onClick={() => go(s.to)}>
                   {s.label}
                 </Button>
               ))}
-              <Button size="sm" variant="outline" onClick={() => { onClose?.(); nav("/observe?tab=runs"); }}>
-                操作记录
-              </Button>
             </div>
           )}
           {onClose && (
-            <Button size="sm" className="ml-auto" onClick={onClose}>
-              {run?.status === "running" ? "放到后台继续" : "完成"}
+            <Button size="sm" variant={failed ? "outline" : "default"} className={failed ? "max-sm:px-2" : "ml-auto"} onClick={onClose}>
+              {stage === "running" ? "放到后台继续" : run?.status === "succeeded" ? "完成" : "关闭"}
             </Button>
           )}
         </div>
@@ -470,7 +534,93 @@ export function PlanFlow({
   );
 }
 
-function Steps({ stage }: { stage: Stage }) {
+function RecoveryActions({ runId, planId, onRetry, onReplan }: {
+  runId: string;
+  planId: string;
+  onRetry: (id: string) => void;
+  onReplan?: () => void;
+}) {
+  const actions = useActions();
+  const { armed } = useArmed();
+  const plan = usePoll<PlanDetail>(`/api/plans/${encodeURIComponent(planId)}?brief=1`, null);
+  const undo = usePoll<UndoStatusView>("/api/undo", 15000);
+  const [busy, setBusy] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
+  const [error, setError] = useState("");
+
+  const retry = async () => {
+    if (busy || uncertain) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.retryRun(runId);
+      onRetry(result.run_id);
+    } catch (e) {
+      if (isTimeoutOrNetworkError(e)) setUncertain(true);
+      else setError((e as Error).message);
+      await plan.refresh();
+      setBusy(false);
+    }
+  };
+
+  const latest = !plan.error && plan.data?.latest_run_id;
+  if (latest && latest !== runId) {
+    return (
+      <Button size="sm" onClick={() => actions.view(latest, "最近一次执行")}>查看最新执行</Button>
+    );
+  }
+  if (uncertain || plan.error) {
+    return (
+      <>
+        <span className="w-full text-xs text-warning">{uncertain ? "重试结果未知" : plan.error?.message}</span>
+        <Button size="sm" variant="outline" onClick={async () => {
+          await plan.refresh();
+          setUncertain(false);
+        }}>重新回查状态</Button>
+      </>
+    );
+  }
+  if (!plan.data) return <span className="text-xs text-muted-foreground">正在检查执行记录…</span>;
+  if (armed?.plan_id === planId && ["running", "rolling_back"].includes(armed.status)) {
+    return <span className="w-full text-sm text-warning">防失联保护正在回滚</span>;
+  }
+
+  if (armed?.plan_id === planId && armed.status === "rolled_back") {
+    return <span className="w-full text-sm text-muted-foreground">防失联保护已回滚</span>;
+  }
+  if (undo.data?.plan_id === planId && undo.data.already_undone) {
+    return <span className="w-full text-sm text-muted-foreground">这次计划已撤回</span>;
+  }
+  const retryReason = plan.data.retry_blocked;
+  const undoReason = undo.error ? "无法读取回滚记录" : undo.data ? undoBlocked(planId, undo.data) : "正在检查回滚记录…";
+  const back = () => actions.view(runId, "执行记录");
+  const replan = onReplan ?? (!retryReason && !plan.data.service_action
+    ? () => actions.plan({ title: "重新规划全部未完成的改动", changes: [], back })
+    : undefined);
+  return (
+    <>
+      {error && <div role="alert" className="w-full text-sm text-destructive">{error}</div>}
+      {(retryReason || !replan || undoReason) && (
+        <div className="w-full text-xs text-muted-foreground">
+          {[retryReason, !replan && "缺少原操作参数，无法重新规划", undoReason].filter(Boolean).join("。")}
+        </div>
+      )}
+      {!retryReason && (
+        <Button size="sm" className="max-[360px]:[&_svg]:hidden" disabled={busy} aria-busy={busy} onClick={retry} aria-label="重试未完成步骤" title="重试未完成步骤">
+          {busy ? <LoaderIcon className="animate-spin" /> : <RotateCwIcon />}重试
+        </Button>
+      )}
+      {replan && <Button size="sm" variant="outline" className="max-sm:px-2" disabled={busy} onClick={replan}>重新规划</Button>}
+      {!undoReason && (
+        <Button size="sm" variant="outline" className="max-sm:px-2" disabled={busy} onClick={() => actions.plan({ title: "预览回滚计划", undoPlanId: planId, back })}>
+          预览回滚
+        </Button>
+      )}
+    </>
+  );
+}
+
+function Steps({ stage, failed }: { stage: Stage; failed: boolean }) {
   const order: Stage[] = ["planning", "review", "running"];
   const at = stage === "done" ? 3 : order.indexOf(stage);
   return (
@@ -480,11 +630,11 @@ function Steps({ stage }: { stage: Stage }) {
           <span
             className={cn(
               "grid size-5 place-items-center rounded-full border text-xs",
-              i < at && "border-success bg-success text-white",
+              failed && i === 2 ? "border-destructive bg-destructive text-white" : i < at && "border-success bg-success text-white",
               i === at && "border-primary text-primary"
             )}
           >
-            {i < at ? <CheckIcon className="size-3" /> : i + 1}
+            {failed && i === 2 ? <XIcon className="size-3" /> : i < at ? <CheckIcon className="size-3" /> : i + 1}
           </span>
           {label}
           {i < 2 && <span className="h-px flex-1 bg-border" />}

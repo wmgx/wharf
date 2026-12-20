@@ -1,5 +1,15 @@
 import { ApiError } from "@/api";
-import type { Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction } from "@/types";
+import type { Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, UndoStatusView } from "@/types";
+
+/** 续跑会换执行编号，配置和反向变更仍归属原计划。 */
+export function undoBlocked(planId: string, undo: UndoStatusView): string | null {
+  if (!undo.available || !planId) return "这次计划没有可用的回滚记录";
+  if (undo.plan_id !== planId) return "最近一次配置变更属于其他计划";
+  if (undo.already_undone) return "这次计划已撤回";
+  if (!undo.reversible) return undo.non_reversible_reasons?.join("；") || "这次计划没有可回滚的配置";
+  if (undo.stale_resources?.length) return `配置已有新改动，无法回滚（${undo.stale_resources.join("、")}）`;
+  return null;
+}
 
 export interface ForceRemove {
   kind: "server" | "service" | "gateway" | "route" | "dns";

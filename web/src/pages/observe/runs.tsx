@@ -11,15 +11,9 @@ import { Tip } from "@/components/kit";
 import { PagedList } from "@/components/PagedList";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import type { Plan, Run, UndoStatusView } from "@/types";
+import { undoBlocked } from "@/lib/planFlowState";
+import type { Run, UndoStatusView } from "@/types";
 
 export function runTitle(r: Run): string {
   const titles = r.steps.map((s) => s.title);
@@ -41,8 +35,7 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
   const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);
   const [filter, setFilter] = useState<RunFilter>("all");
   const [query, setQuery] = useState("");
-  const [undoPlan, setUndoPlan] = useState<Plan | null>(null);
-  const [undoBusy, setUndoBusy] = useState(false);
+  const undoReason = undo && undoBlocked(undo.plan_id ?? "", undo);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -56,35 +49,6 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
       });
   }, [data, filter, query]);
 
-  const startUndo = async (force = false) => {
-    setUndoBusy(true);
-    try {
-      const plan = await api.post<Plan>("/api/undo", force ? { force: true } : {});
-      setUndoPlan(plan);
-    } catch (e) {
-      toast.error("生成撤回计划失败", { description: (e as Error).message });
-    } finally {
-      setUndoBusy(false);
-    }
-  };
-
-  const applyUndoPlan = async () => {
-    if (!undoPlan) return;
-    setUndoBusy(true);
-    try {
-      const res = await api.apply(undoPlan.plan_id, undoPlan.needs_confirm ?? []);
-      const pid = undoPlan.plan_id;
-      setUndoPlan(null);
-      actions.watch(res.run_id, `撤回计划 ${pid}`);
-      refreshUndo();
-      refresh();
-    } catch (e) {
-      toast.error("执行撤回失败", { description: (e as Error).message });
-    } finally {
-      setUndoBusy(false);
-    }
-  };
-
   const cancelRun = async (r: Run) => {
     try {
       await api.post(`/api/runs/${encodeURIComponent(r.run_id)}/cancel`, {});
@@ -97,10 +61,10 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
 
   const retryRun = async (r: Run) => {
     try {
-      const res = await api.post<{ run_id: string }>(`/api/runs/${encodeURIComponent(r.run_id)}/retry`, {});
+      const res = await api.retryRun(r.run_id);
       toast.success("已发起重试");
       refresh();
-      if (res?.run_id) actions.view(res.run_id, `重试：${runTitle(r)}`);
+      actions.watch(res.run_id, `重试：${runTitle(r)}`);
     } catch (e) {
       toast.error("重试失败", { description: (e as Error).message });
     }
@@ -114,7 +78,7 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
           <div className="flex w-full min-w-0 flex-wrap items-center gap-2 md:w-auto md:flex-1 md:max-w-lg text-meta text-muted-foreground">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <span className="shrink-0">最近可撤回</span>
+                <span className="shrink-0">最近配置变更</span>
                 <Tip text={[undo.run_id, undo.actor, ...(undo.summary ?? [])].filter(Boolean).join(" · ")}>
                   <button className="truncate text-left text-foreground hover:underline" disabled={!undo.run_id} onClick={() => undo.run_id && actions.view(undo.run_id, "最近可撤回执行")}>
                     {undo.summary?.join("、") || undo.run_id}
@@ -122,27 +86,23 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
                   </button>
                 </Tip>
               </div>
-              {!!undo.stale_resources?.length && (
-                <div className="text-xs text-warning">
-                  以下资源之后发生过变化：{undo.stale_resources.join("、")}
-                </div>
-              )}
-              {!undo.reversible && !!undo.non_reversible_reasons?.length && (
-                <div className="text-xs text-warning">
-                  部分操作不可自动逆转：{undo.non_reversible_reasons.join("；")}
-                </div>
-              )}
+              {undoReason && <div className="text-xs text-warning">{undoReason}</div>}
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={undoBusy}
-              onClick={() => startUndo(!undo.reversible)}
-            >
-              <RotateCcwIcon className="size-3.5" />
-              {undo.reversible ? "预览撤回计划" : "预览部分撤回"}
-            </Button>
+            {undo.plan_id && !undoReason && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => actions.plan({
+                  title: "预览回滚计划",
+                  undoPlanId: undo.plan_id!,
+                  onSettled: () => { refreshUndo(); refresh(); },
+                })}
+              >
+                <RotateCcwIcon className="size-3.5" />
+                预览回滚
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -270,9 +230,9 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
                       </Button>
                     )}
                     {r.status === "failed" && (
-                      <Button type="button" variant="ghost" size="xs" onClick={() => retryRun(r)}>
+                      <Button type="button" variant="ghost" size="xs" onClick={() => r.plan_id ? actions.view(r.run_id, runTitle(r)) : retryRun(r)}>
                         <RotateCcwIcon className="size-3" />
-                        重试
+                        {r.plan_id ? "处理失败" : "重试"}
                       </Button>
                     )}
                   </div>
@@ -282,42 +242,6 @@ export function ObserveRunsPanel({ navigation }: { navigation?: ReactNode }) {
           />
         )}
       </PagedList>
-
-      <Dialog open={Boolean(undoPlan)} onOpenChange={(v) => !v && setUndoPlan(null)}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle className="font-mono text-base">预览撤回计划 {undoPlan?.plan_id}</DialogTitle>
-          </DialogHeader>
-          {undoPlan && (
-            <div className="max-h-[55vh] space-y-2.5 overflow-y-auto text-xs">
-              {!!undoPlan.warnings?.length && (
-                <div className="rounded-md border border-warning/40 bg-warning/10 p-2.5 text-warning">
-                  {undoPlan.warnings.join("；")}
-                </div>
-              )}
-              <div className="divide-y rounded-lg border">
-                {undoPlan.items.map((it) => (
-                  <div key={it.id} className="space-y-1 p-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-medium">{it.address}</span>
-                      <StatusBadge tone="warn" text={it.action} />
-                    </div>
-                    <div className="text-muted-foreground">{it.reason}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setUndoPlan(null)}>
-              取消
-            </Button>
-            <Button type="button" size="sm" disabled={undoBusy} onClick={applyUndoPlan}>
-              {undoBusy ? "执行中…" : "确认撤回"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

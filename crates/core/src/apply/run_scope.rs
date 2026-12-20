@@ -73,11 +73,21 @@ pub(super) fn step_services(step: &Step) -> Vec<String> {
   }
 }
 
+#[derive(Serialize)]
+pub struct PlanDetail {
+  #[serde(flatten)]
+  pub plan: Plan,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  latest_run_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  retry_blocked: Option<&'static str>,
+}
+
 pub async fn load_plan_for(
   state: &AppState,
   auth: &Auth,
   id: &str,
-) -> Result<Plan, ApiError> {
+) -> Result<PlanDetail, ApiError> {
   let stored = match stored_plan(state, id).await {
     Err(error)
       if error.code == ErrorCode::NotFound
@@ -119,7 +129,43 @@ pub async fn load_plan_for(
     );
     token_scope::redact_plan_baseline(auth, &mut plan, &routes);
   }
-  Ok(plan)
+  // 续跑沿用原计划，只从最新一条执行记录继续。
+  let mut detail = PlanDetail {
+    plan,
+    latest_run_id: None,
+    retry_blocked: None,
+  };
+  if detail.plan.status == super::PlanStatus::Applied {
+    let id = id.to_string();
+    let latest: Option<(String, bool)> = state.db.call(move |c| {
+      c.query_row(
+        "SELECT id, retry_meta IS NOT NULL FROM runs WHERE plan_id = ?1 ORDER BY rowid DESC LIMIT 1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      ).optional().map_err(sql_err)
+    }).await?;
+    if let Some((run, has_meta)) = latest {
+      detail.latest_run_id = Some(run);
+      detail.retry_blocked = if stored.body.force_remove.is_some() {
+        Some("强制移除后无法重试远端清理")
+      } else {
+        stored
+          .steps
+          .iter()
+          .find_map(|s| match s.step {
+            Step::Cloud { .. } => {
+              Some("云资源操作可能已生效，无法直接重试")
+            }
+            Step::Protected { .. } => {
+              Some("高危运维受防失联保护，无法直接重试")
+            }
+            _ => None,
+          })
+          .or((!has_meta).then_some("这次执行没有保存重试信息"))
+      };
+    }
+  }
+  Ok(detail)
 }
 
 pub async fn list_plans(
@@ -508,8 +554,10 @@ async fn plan_list_show_and_confirm_details() {
   };
   let plans = list_plans(&state, &auth, true, 1).await.unwrap();
   assert_eq!(plans[0].plan_id, "p_fixture");
-  let mut plan =
-    load_plan_for(&state, &auth, "p_fixture").await.unwrap();
+  let mut plan = load_plan_for(&state, &auth, "p_fixture")
+    .await
+    .unwrap()
+    .plan;
   assert_eq!(plan.plan_id, "p_fixture");
   assert_eq!(
     plan.base_versions,
@@ -538,5 +586,5 @@ async fn plan_list_show_and_confirm_details() {
   assert_eq!(expired.status, PlanStatus::Expired);
   let shown =
     load_plan_for(&state, &auth, "p_expired").await.unwrap();
-  assert_eq!(shown.status, expired.status);
+  assert_eq!(shown.plan.status, expired.status);
 }

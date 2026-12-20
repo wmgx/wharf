@@ -4193,11 +4193,11 @@ async fn show_plan(
   auth: Auth,
   Query(query): Query<BriefQuery>,
   Path(id): Path<String>,
-) -> ApiResult<Plan> {
+) -> ApiResult<apply::PlanDetail> {
   auth.require(Perm::Read)?;
   let mut plan = apply::load_plan_for(&s, &auth, &id).await?;
   if query.brief() {
-    planner::compact_plan(&mut plan);
+    planner::compact_plan(&mut plan.plan);
   }
   Ok(Json(plan))
 }
