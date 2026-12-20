@@ -262,6 +262,8 @@ mod tests {
             .windows(b"probe.example.test".len())
             .any(|bytes| bytes == b"probe.example.test")
         );
+        // Caddy 尚无证书时返回的 TLS fatal internal_error。
+        conn.write_all(&[21, 3, 3, 0, 2, 2, 80]).await.unwrap();
         conn.shutdown().await.unwrap();
       }
     };

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{AgentOp, HttpCheckResult, ProbeTarget},
-  gateway_http::inspect,
+  gateway_http::{inspect, tls_handshake_failed},
   spec::{
     GatewayKind, GatewaySpec, GatewayTls, MonitorSpec, Region,
     RouteSpec, SsoMode,
@@ -823,7 +823,7 @@ impl RouteChecks<'_> {
     });
     if auto_tls
       && https.status == CheckStatus::Bad
-      && tls_failed(&https.detail)
+      && tls_handshake_failed(&https.detail)
     {
       https.detail = format!(
         "证书还没签下来（申请中或申请失败），执行 wharf route cert {host} 看原因：{}",
@@ -1451,14 +1451,6 @@ async fn dns(
   } else {
     check("dns", host, CheckStatus::Ok, format!("解析到 {shown}"))
   }
-}
-
-/// TLS 握手失败：Caddy 还没有这个域名的证书时会直接断开握手。
-fn tls_failed(detail: &str) -> bool {
-  let d = detail.to_ascii_lowercase();
-  ["tls", "handshake", "certificate", "ssl"]
-    .iter()
-    .any(|k| d.contains(k))
 }
 
 /// reqwest 的错误信息在 source 链里（证书、连接拒绝等）。
