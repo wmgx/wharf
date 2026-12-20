@@ -101,6 +101,87 @@ pub(crate) fn has_public_reach(
       .is_some()
 }
 
+/// 从最近一次暴露面缓存里挑出可用于公网 TCP 测速的端口（排除 SSH、Wharf 内部端口和局域网广播端口）。
+pub(crate) fn public_tcp_ports(
+  snap: &Snapshot,
+  server: &str,
+) -> Vec<u16> {
+  let listens = LAST
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .get(server)
+    .map(|(_, report)| report.listens.clone())
+    .unwrap_or_default();
+  if listens.is_empty() {
+    return vec![];
+  }
+  let report = snap.agent(server).and_then(|a| a.report.as_ref());
+  let pub_ip = public_ip(snap, server);
+  let priv_ip = snap
+    .world
+    .servers
+    .get(server)
+    .and_then(|s| s.settings.private_addr.as_ref())
+    .or_else(|| report.and_then(|r| r.private_addr.as_ref()))
+    .map(|a| a.ip.as_str());
+  select_public_tcp_ports(&listens, pub_ip, priv_ip)
+}
+
+fn select_public_tcp_ports(
+  listens: &[Listen],
+  pub_ip: Option<&str>,
+  priv_ip: Option<&str>,
+) -> Vec<u16> {
+  const SKIP_PORTS: &[u16] = &[
+    22, 137, 138, 139, 445, 5353, 5355, 7700, 7701, 7710, 7711, 8118,
+    8119,
+  ];
+  let mut ports: Vec<u16> = listens
+    .iter()
+    .filter(|l| l.proto == "tcp" && l.port > 0)
+    .filter(|l| !SKIP_PORTS.contains(&l.port) && l.process != "sshd")
+    .filter(|l| {
+      let project = l.project.as_deref().unwrap_or("");
+      let wharf = l.process == "wharf-agent"
+        || l.process == "wharf-core"
+        || is_wharf_system_project(project)
+        || l
+          .container
+          .as_deref()
+          .is_some_and(is_wharf_system_container);
+      !wharf
+    })
+    .filter(|l| {
+      let wildcard =
+        matches!(l.addr.as_str(), "0.0.0.0" | "::" | "*");
+      if wildcard {
+        return true;
+      }
+      if priv_ip == Some(l.addr.as_str()) {
+        return false;
+      }
+      if pub_ip == Some(l.addr.as_str()) {
+        return true;
+      }
+      l.addr.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        crate::source_trust::is_global_unicast(ip.to_canonical())
+      })
+    })
+    .map(|l| l.port)
+    .collect();
+  let rank = |p: u16| match p {
+    443 => (0, p),
+    80 => (1, p),
+    8443 => (2, p),
+    8080 => (3, p),
+    _ => (4, p),
+  };
+  ports.sort_by_key(|&p| rank(p));
+  ports.dedup();
+  ports.truncate(3);
+  ports
+}
+
 fn classify(
   l: &Listen,
   report: &AgentReport,
@@ -1074,4 +1155,35 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   assert_eq!(p8080.name, "wharf-lab");
   assert!(!risks[0].own);
   assert_eq!(risks[0].service.as_deref(), Some("wharf-lab"));
+}
+
+#[test]
+fn select_public_tcp_ports_prefers_443_and_skips_sshd_and_private() {
+  let listen =
+    |proto: &str, addr: &str, port: u16, process: &str| Listen {
+      proto: proto.into(),
+      addr: addr.into(),
+      port,
+      process: process.into(),
+      ..Default::default()
+    };
+  let listens = vec![
+    listen("tcp", "0.0.0.0", 22, "sshd"),
+    listen("tcp", "0.0.0.0", 5355, "systemd-resolve"),
+    listen("tcp", "0.0.0.0", 7701, "wharf-agent"),
+    listen("tcp", "127.0.0.1", 8080, "app"),
+    listen("tcp", "100.64.0.2", 9000, "app"),
+    listen("udp", "0.0.0.0", 443, "xray"),
+    listen("tcp", "0.0.0.0", 8443, "app"),
+    listen("tcp", "0.0.0.0", 443, "xray"),
+    listen("tcp", "203.0.113.10", 80, "nginx"),
+  ];
+  assert_eq!(
+    select_public_tcp_ports(
+      &listens,
+      Some("203.0.113.10"),
+      Some("100.64.0.2")
+    ),
+    vec![443, 80, 8443]
+  );
 }

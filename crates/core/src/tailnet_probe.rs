@@ -99,6 +99,7 @@ pub async fn probe_extra(
               format!("{ip}:{PROBE_PORT}")
             },
             plain: false,
+            ..Default::default()
           })
           .collect();
         let result: Result<Vec<bool>, _> = s

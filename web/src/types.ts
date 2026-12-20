@@ -1072,7 +1072,15 @@ export interface NetworkView extends Pick<Gen.NetworkView, "tailnet_reach" | "ta
     checked_at: string;
     stale?: boolean;
   }[];
-  links?: { from: string; to: string; ms?: number; loss: number; at: string }[];
+  links?: {
+    from: string;
+    to: string;
+    ms?: number;
+    loss: number;
+    at: string;
+    path?: "private" | "public";
+    via?: string;
+  }[];
   relays?: { from: string; to: string; via: string; direct_loss: number; via_loss: number }[];
 }
 

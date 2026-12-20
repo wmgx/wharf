@@ -55,6 +55,8 @@ export function PairTable({ items, server, net }: { items: Pair[]; server?: stri
               next.set("link", `${p.a}~${p.b}`);
               const showPair = tailnet && tailnetNames.has(from) && tailnetNames.has(to);
               const derp = net?.tailnet_relays?.find((r) => r.from === p.a && r.to === p.b);
+              const forwardTip = `${from} → ${to}${forward.path === "public" ? ` · 公网${forward.via ? ` (${forward.via})` : ""}` : " · 内网"}`;
+              const backTip = `${to} → ${from}${back.path === "public" ? ` · 公网${back.via ? ` (${back.via})` : ""}` : " · 内网"}`;
               return (
                 <Fragment key={`${p.a}-${p.b}`}>
                   <TableRow className="cursor-pointer" {...clickable({ to: `?${next}` })}>
@@ -62,7 +64,7 @@ export function PairTable({ items, server, net }: { items: Pair[]; server?: stri
                       {server ? to : `${p.a} ⇄ ${p.b}`}
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
-                      <Tip text={`${from} 连 ${to}`}>
+                      <Tip text={forwardTip}>
                         <span
                           className={
                             forward.tone === "bad"
@@ -73,11 +75,14 @@ export function PairTable({ items, server, net }: { items: Pair[]; server?: stri
                           }
                         >
                           {forward.text}
+                          {forward.path === "public" && !forward.unmeasurable && forward.tone !== "idle" && (
+                            <span className="ml-1 text-[10px] text-muted-foreground">公网</span>
+                          )}
                         </span>
                       </Tip>
                     </TableCell>
                     <TableCell className="whitespace-nowrap">
-                      <Tip text={`${to} 连 ${from}`}>
+                      <Tip text={backTip}>
                         <span
                           className={
                             back.tone === "bad"
@@ -88,6 +93,9 @@ export function PairTable({ items, server, net }: { items: Pair[]; server?: stri
                           }
                         >
                           {back.text}
+                          {back.path === "public" && !back.unmeasurable && back.tone !== "idle" && (
+                            <span className="ml-1 text-[10px] text-muted-foreground">公网</span>
+                          )}
                         </span>
                       </Tip>
                     </TableCell>
@@ -133,10 +141,17 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
   const all = pairs(net);
   const bad = all.filter((p) => p.tone === "bad");
   const warning = all.filter((p) => p.tone === "warn");
-  const idle = all.filter((p) => p.tone === "idle");
+  const idle = all.filter((p) => p.tone === "idle" && !p.unmeasurable);
   const hasTailnet = net.servers.some((s) => s.tailnet_ip || s.mode === "tailscale");
+  const tailnetPairs = all.filter((p) => {
+    const a = net.servers.find((s) => s.name === p.a);
+    const b = net.servers.find((s) => s.name === p.b);
+    return Boolean(a?.tailnet_ip && b?.tailnet_ip);
+  });
   const directRatio =
-    all.length > 0 ? Math.round(((all.length - (net.tailnet_relays?.length ?? 0)) / all.length) * 100) : 100;
+    tailnetPairs.length > 0
+      ? Math.round(((tailnetPairs.length - (net.tailnet_relays?.length ?? 0)) / tailnetPairs.length) * 100)
+      : 100;
   const descriptions = bad
     .flatMap((p) => [
       [p.a, p.b, p.ab] as const,
@@ -161,7 +176,10 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
           : idle.length
             ? `还有 ${idle.length} 条链路没检查过`
             : `${net.servers.length} 台机器之间都能连通`;
-  const latest = net.reach.map((r) => r.checked_at).sort().at(-1);
+  const latest = [
+    ...net.reach.map((r) => r.checked_at),
+    ...(net.links ?? []).map((l) => l.at),
+  ].sort().at(-1);
 
   const check = async () => {
     setChecking(true);
@@ -324,28 +342,37 @@ export function Machines({ net, refresh }: { net: NetworkView; refresh: () => vo
                       const state = linkState(from.name, to.name, net);
                       const msMatch = state.tone === "ok" ? state.text.match(/^(\d+)\s*ms$/) : null;
                       const highLatency = msMatch ? Number(msMatch[1]) >= 100 : false;
+                      const isPublic = state.path === "public" && !state.unmeasurable && state.tone !== "idle";
+                      const tip = state.path === "public"
+                        ? `${from.name} → ${to.name} · 公网${state.via ? ` (${state.via})` : ""}`
+                        : `${from.name} → ${to.name} · 内网`;
                       return (
                         <td key={to.name} className="px-1.5 py-1.5 text-center">
-                          <button
-                            type="button"
-                            aria-label={`${from.name} 到 ${to.name} · ${state.text}`}
-                            onClick={() => {
-                              const next = new URLSearchParams(params);
-                              next.set("link", `${from.name}~${to.name}`);
-                              setParams(next);
-                            }}
-                            className={`w-full rounded-md px-2 py-1 font-mono transition hover:opacity-80 cursor-pointer ${
-                              state.tone === "bad"
-                                ? "bg-destructive/10 text-destructive"
-                                : state.tone === "warn" || highLatency
-                                  ? "bg-warning/20 text-warning"
-                                  : state.tone === "ok"
-                                    ? "bg-success/15 text-success"
-                                    : "bg-secondary text-muted-foreground"
-                            }`}
-                          >
-                            {state.text}
-                          </button>
+                          <Tip text={tip}>
+                            <button
+                              type="button"
+                              aria-label={`${from.name} 到 ${to.name} · ${state.text}`}
+                              onClick={() => {
+                                const next = new URLSearchParams(params);
+                                next.set("link", `${from.name}~${to.name}`);
+                                setParams(next);
+                              }}
+                              className={`w-full rounded-md px-2 py-1 font-mono transition hover:opacity-80 cursor-pointer ${
+                                state.tone === "bad"
+                                  ? "bg-destructive/10 text-destructive"
+                                  : state.tone === "warn" || highLatency
+                                    ? "bg-warning/20 text-warning"
+                                    : state.tone === "ok"
+                                      ? "bg-success/15 text-success"
+                                      : "bg-secondary text-muted-foreground"
+                              }`}
+                            >
+                              <span className="inline-flex items-center justify-center gap-1 whitespace-nowrap">
+                                <span>{state.text}</span>
+                                {isPublic && <span className="text-[10px] opacity-70">公网</span>}
+                              </span>
+                            </button>
+                          </Tip>
                         </td>
                       );
                     })}

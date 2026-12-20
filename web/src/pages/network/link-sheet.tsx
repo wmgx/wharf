@@ -37,10 +37,16 @@ export function LinkSheet({ a, b, net, status, onClose }: { a: string; b: string
             const state = linkState(from, to, net);
             const link = net.links?.find((l) => l.from === from && l.to === to);
             const reach = net.reach.find((r) => r.from === from && r.to === to);
+            const pathLabel = link?.path === "public"
+              ? `公网${link.via ? ` · ${link.via}` : ""}`
+              : state.path === "public"
+                ? "公网"
+                : "内网";
             return <Row key={from}>
               <span className="flex-1">
                 {from} → {to}
               </span>
+              <span className="text-xs text-muted-foreground">{pathLabel}</span>
               <StatusBadge tone={state.tone}>
                 {state.text}
               </StatusBadge>

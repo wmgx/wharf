@@ -1056,6 +1056,7 @@ pub async fn probe_pairs(
           server: t.clone(),
           addr: format!("{host}:{PROBE_PORT}"),
           plain: false,
+          ..Default::default()
         }
       })
       .collect();

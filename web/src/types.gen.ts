@@ -2313,6 +2313,11 @@ export interface Limits {
 export type LinkMode = "auto" | "tunnel";
 
 /**
+ * 链路质量探测路径。
+ */
+export type LinkPath = "private" | "public";
+
+/**
  * 一个方向的链路质量。历史曲线：`GET /api/metrics?subject=<from>><to>&names=link.ms,link.loss`。
  */
 export interface LinkView {
@@ -2323,10 +2328,18 @@ export interface LinkView {
    */
   loss: number;
   /**
-   * TCP 建连平均耗时（毫秒），全部失败时为空。
+   * 建连或回包平均耗时（毫秒），全部失败时为空。
    */
   ms?: number | null;
+  /**
+   * 探测路径：默认内网，公网测速为 `public`。
+   */
+  path?: LinkPath;
   to: string;
+  /**
+   * 公网测速实际使用的方式（如 `"tcp:443"`、`"icmp"`）；内网为空。
+   */
+  via?: string | null;
 }
 
 export interface LiveState {

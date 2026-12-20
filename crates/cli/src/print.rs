@@ -1104,35 +1104,60 @@ pub fn network(v: &NetworkView) {
       if s.online { "在线" } else { "离线" }
     );
   }
-  if v.reach.is_empty() {
+  let public_links: Vec<_> = v
+    .links
+    .iter()
+    .filter(|l| l.path == wharf_api_types::view::LinkPath::Public)
+    .collect();
+  if v.reach.is_empty() && public_links.is_empty() {
     println!("\n还没有探测过，wharf network --probe");
     crate::external::network(v);
     return;
   }
-  println!("\n谁能连谁的内网地址：");
-  for r in &v.reach {
-    let quality = v
-      .links
-      .iter()
-      .find(|l| l.from == r.from && l.to == r.to)
-      .map(|l| {
-        let ms = l
-          .ms
-          .map(|m| format!("{m:.0}ms"))
-          .unwrap_or_else(|| "-".into());
-        format!("  延迟 {ms:<6} 丢包 {:.0}%", l.loss)
-      })
-      .unwrap_or_default();
-    println!(
-      "  {} → {}  {}{}  ({})",
-      r.from,
-      r.to,
-      if r.ok { "通" } else { "不通" },
-      quality,
-      r.checked_at
-        .with_timezone(&chrono::Local)
-        .format("%m-%d %H:%M")
-    );
+  if !v.reach.is_empty() {
+    println!("\n谁能连谁的内网地址：");
+    for r in &v.reach {
+      let quality = v
+        .links
+        .iter()
+        .find(|l| l.from == r.from && l.to == r.to)
+        .map(|l| {
+          let ms = l
+            .ms
+            .map(|m| format!("{m:.0}ms"))
+            .unwrap_or_else(|| "-".into());
+          format!("  延迟 {ms:<6} 丢包 {:.0}%", l.loss)
+        })
+        .unwrap_or_default();
+      println!(
+        "  {} → {}  {}{}  ({})",
+        r.from,
+        r.to,
+        if r.ok { "通" } else { "不通" },
+        quality,
+        r.checked_at
+          .with_timezone(&chrono::Local)
+          .format("%m-%d %H:%M")
+      );
+    }
+  }
+  if !public_links.is_empty() {
+    println!("\n公网链路延迟：");
+    for l in public_links {
+      let ms = l
+        .ms
+        .map(|m| format!("{m:.0}ms"))
+        .unwrap_or_else(|| "-".into());
+      let via = l
+        .via
+        .as_deref()
+        .map(|v| format!("  ({v})"))
+        .unwrap_or_default();
+      println!(
+        "  {} → {}  延迟 {:<6} 丢包 {:.0}%{}",
+        l.from, l.to, ms, l.loss, via
+      );
+    }
   }
   for h in &v.relays {
     println!(

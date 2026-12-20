@@ -1467,17 +1467,24 @@ pub struct UpgradeResult {
   pub check_error: Option<String>,
 }
 
-/// 探测目标：连上 `addr` 后对方要回 `wharf <server>`。
+/// 探测目标：内网模式连上 `addr` 后对方要回 `wharf <server>`；
+/// 公网模式（`plain` 或带 `icmp_ip`）只测 TCP 建连，失败时试 `fallbacks` 或回退 `icmp_ip`。
 #[derive(
-  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct ProbeTarget {
   pub server: String,
-  /// `ip:端口`。
+  /// `ip:端口`；纯 ICMP 探测时可为空。
   pub addr: String,
-  /// 只看 TCP 能不能连上，不要求对方是 agent 的探测端口（诊断网关到上游用）。
+  /// 只看 TCP 能不能连上，不要求对方是 agent 的探测端口（诊断网关到上游、公网测速用）。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub plain: bool,
+  /// 公网测速的备选 TCP 地址（主地址连不上时继续尝试）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub fallbacks: Vec<String>,
+  /// TCP 地址均不可达（或无 TCP 地址）时回退的 ICMP Echo 目标 IP。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub icmp_ip: Option<String>,
 }
 
 /// 一个目标的链路质量采样。
@@ -1486,11 +1493,14 @@ pub struct ProbeTarget {
 )]
 pub struct LinkSample {
   pub sent: u8,
-  /// 连上并且对方回了正确名字的次数。
+  /// 连上（内网模式还需对方回了正确名字）的次数。
   pub ok: u8,
-  /// 成功那几次 TCP 建连的平均耗时（毫秒），一次都没成功时为空。
+  /// 成功那几次建连或回包的平均耗时（毫秒），一次都没成功时为空。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub avg_ms: Option<f64>,
+  /// 实际采用的探测方式（例如 `"tcp:443"`、`"icmp"`；内网默认省略）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub via: Option<String>,
 }
 
 /// agent 的探测端口：连上后回一行 `wharf <服务器名>`。
