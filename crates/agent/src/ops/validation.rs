@@ -60,7 +60,7 @@ mod tests {
   async fn srv_dir_ops_reject_symlink_service_root() {
     let ctx = crate::exec::Ctx::detached();
     let dir = tempfile::tempdir().unwrap();
-    let srv = dir.path().join("srv");
+    let srv = dir.path().canonicalize().unwrap().join("srv");
     let outside = dir.path().join("outside");
     std::fs::create_dir(&srv).unwrap();
     std::fs::create_dir(&outside).unwrap();

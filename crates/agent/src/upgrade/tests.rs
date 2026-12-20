@@ -484,19 +484,17 @@ async fn core_replace_rolls_back_when_new_container_start_hangs_and_times_out()
  {
   let (dir, docker) =
     replace_docker("wharf-core", "old-core-id", "core", "start_hang");
-  let mut cfg = fast_cfg(Some("http://127.0.0.1:1/healthz".into()));
-  cfg.op_timeout = Duration::from_millis(250);
-  cfg.total_timeout = Duration::from_secs(2);
   let err = replace_with(
     &docker,
     "old-core-id",
     "ghcr.io/wmgx/wharf-core:latest",
     "sha256:old",
     " 监听 ",
-    cfg,
+    fast_cfg(Some("http://127.0.0.1:1/healthz".into())),
   )
   .await
   .unwrap_err();
+  assert!(err.to_string().contains("启动新容器超时"), "{err}");
   assert!(err.to_string().contains("恢复旧容器"));
   assert_eq!(
     std::fs::read_to_string(dir.path().join("c_wharf-core_id"))
@@ -519,15 +517,13 @@ async fn core_replace_rolls_back_when_health_check_times_out() {
   .await;
   let (dir, docker) =
     replace_docker("wharf-core", "old-core-id", "core", "normal");
-  let mut cfg = fast_cfg(Some(url));
-  cfg.total_timeout = Duration::from_millis(450);
   let err = replace_with(
     &docker,
     "old-core-id",
     "ghcr.io/wmgx/wharf-core:latest",
     "sha256:old",
     " 监听 ",
-    cfg,
+    fast_cfg(Some(url)),
   )
   .await
   .unwrap_err();
@@ -556,19 +552,17 @@ async fn core_replace_retries_rollback_when_late_create_causes_rename_conflict()
     "core",
     "late_create_conflict",
   );
-  let mut cfg = fast_cfg(Some("http://127.0.0.1:1/healthz".into()));
-  cfg.op_timeout = Duration::from_millis(250);
-  cfg.total_timeout = Duration::from_secs(2);
   let err = replace_with(
     &docker,
     "old-core-id",
     "ghcr.io/wmgx/wharf-core:latest",
     "sha256:old",
     " 监听 ",
-    cfg,
+    fast_cfg(Some("http://127.0.0.1:1/healthz".into())),
   )
   .await
   .unwrap_err();
+  assert!(err.to_string().contains("创建新容器超时"), "{err}");
   assert!(err.to_string().contains("恢复旧容器"));
   assert!(dir.path().join("conflict-once").exists());
   assert_eq!(

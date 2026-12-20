@@ -684,12 +684,13 @@ mod tests {
   #[test]
   fn extra_log_reads_only_single_link_regular_files() {
     let root = tempfile::tempdir().unwrap();
-    let svc = root.path().join("app");
+    let base = root.path().canonicalize().unwrap();
+    let svc = base.join("app");
     fs::create_dir_all(svc.join("logs")).unwrap();
     let cancel = CancellationToken::new();
     let read = |path: &str| {
       handle(
-        root.path(),
+        &base,
         FilesOp::ExtraLog {
           service: "app".into(),
           path: format!("logs/{path}"),

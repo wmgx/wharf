@@ -221,7 +221,11 @@ pub(crate) fn fake_docker(
 ) -> (tempfile::TempDir, Docker) {
   use std::os::unix::fs::PermissionsExt;
 
-  let dir = tempfile::tempdir().unwrap();
+  // macOS 的临时目录通常经过 /var 软链，受管目录按路径逐层拒绝软链。
+  let dir = tempfile::tempdir_in(
+    std::env::temp_dir().canonicalize().unwrap(),
+  )
+  .unwrap();
   let bin = dir.path().join("docker");
   std::fs::write(
     &bin,

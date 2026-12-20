@@ -1,12 +1,16 @@
 use std::{
-  ffi::CString, io, net::SocketAddr, os::unix::ffi::OsStrExt,
-  path::Path, time::Duration,
+  ffi::{CStr, CString},
+  io,
+  net::SocketAddr,
+  os::unix::ffi::OsStrExt,
+  path::Path,
+  time::Duration,
 };
 
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha2::{Digest, Sha256};
 use tokio::{
-  fs::{self, OpenOptions},
+  fs,
   io::{AsyncReadExt, AsyncWriteExt},
   time::{Instant, sleep, timeout},
 };
@@ -339,17 +343,23 @@ fn bundle_dir(
     .map_err(io_error)
 }
 
+fn bundle_file(
+  dir: &DirFd,
+  name: &CStr,
+  flags: libc::c_int,
+) -> io::Result<fs::File> {
+  let fd =
+    dir.open_file(name, flags | crate::dirfd::NOFOLLOW, 0o600)?;
+  Ok(fs::File::from_std(fd.into()))
+}
+
 async fn matches_bundle(
-  path: &Path,
+  dir: &DirFd,
+  name: &CStr,
   size: u64,
   sha256: &str,
 ) -> Result<bool, ApiError> {
-  let mut file = match OpenOptions::new()
-    .read(true)
-    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-    .open(path)
-    .await
-  {
+  let mut file = match bundle_file(dir, name, libc::O_RDONLY) {
     Ok(file) => file,
     Err(error) if error.kind() == io::ErrorKind::NotFound => {
       return Ok(false);
@@ -401,32 +411,30 @@ async fn fetch_inner(
     return Err(ApiError::invalid("搬迁加密包大小必须大于零"));
   }
   let dir = bundle_dir(data_dir, &job.move_id, &job.sha256)?;
-  let ready = dir.fd_path().join("bundle.enc");
-  let part = dir.fd_path().join("bundle.enc.part");
+  let ready = c"bundle.enc";
+  let part = c"bundle.enc.part";
   let result = |resumed_from| CoreMoveFetchResult {
     bytes_written: job.size_bytes,
     resumed_from,
     sha256: job.sha256.clone(),
   };
-  if matches_bundle(&ready, job.size_bytes, &job.sha256).await? {
+  if matches_bundle(&dir, ready, job.size_bytes, &job.sha256).await? {
     return Ok(result(job.size_bytes));
   }
   if job.verify_only {
-    if let Err(error) = fs::remove_file(&ready).await
+    if let Err(error) = dir.unlink(ready)
       && error.kind() != io::ErrorKind::NotFound
     {
       return Err(io_error(error));
     }
     return Err(conflict("直连搬迁加密包 SHA-256 或大小不匹配"));
   }
-  let mut file = OpenOptions::new()
-    .create(true)
-    .append(true)
-    .mode(0o600)
-    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-    .open(&part)
-    .await
-    .map_err(io_error)?;
+  let mut file = bundle_file(
+    &dir,
+    part,
+    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+  )
+  .map_err(io_error)?;
   let metadata = file.metadata().await.map_err(io_error)?;
   if !metadata.is_file() {
     return Err(ApiError::invalid("搬迁暂存包必须是普通文件"));
@@ -524,11 +532,11 @@ async fn fetch_inner(
   }
   file.sync_all().await.map_err(io_error)?;
   drop(file);
-  if !matches_bundle(&part, job.size_bytes, &job.sha256).await? {
-    fs::remove_file(&part).await.map_err(io_error)?;
+  if !matches_bundle(&dir, part, job.size_bytes, &job.sha256).await? {
+    dir.unlink(part).map_err(io_error)?;
     return Err(conflict("搬迁加密包 SHA-256 不匹配"));
   }
-  fs::rename(part, ready).await.map_err(io_error)?;
+  dir.rename(part, ready).map_err(io_error)?;
   Ok(result(resumed_from))
 }
 
@@ -665,10 +673,9 @@ pub async fn stage(
     return Err(ApiError::invalid("搬迁容器环境变量不在允许名单中"));
   }
   let dir = bundle_dir(data_dir, &job.move_id, &job.sha256)?;
-  let bundle = dir.fd_path().join("bundle.enc");
   let verified = tokio::select! {
     _ = ctx.cancel.cancelled() => return Err(cancelled()),
-    result = timeout(TRANSFER_TIMEOUT, matches_bundle(&bundle, job.size_bytes, &job.sha256)) => {
+    result = timeout(TRANSFER_TIMEOUT, matches_bundle(&dir, c"bundle.enc", job.size_bytes, &job.sha256)) => {
       result.map_err(|_| ApiError::new(ErrorCode::Timeout, "校验搬迁包超时"))??
     }
   };
@@ -715,10 +722,15 @@ pub async fn stage(
       container_id: id.into(),
     });
   }
-  let marker = dir.fd_path().join("restored.sha256");
-  let already_restored = fs::read_to_string(&marker)
-    .await
-    .is_ok_and(|sha| sha == job.sha256);
+  let marker = c"restored.sha256";
+  let mut sha = String::new();
+  let already_restored =
+    if let Ok(file) = bundle_file(&dir, marker, libc::O_RDONLY) {
+      file.take(65).read_to_string(&mut sha).await.is_ok()
+        && sha == job.sha256
+    } else {
+      false
+    };
   if !already_restored {
     if check_restore_dir(docker, &job.image_id, ctx).await?.0
       && !job.archive_existing
@@ -758,15 +770,12 @@ pub async fn stage(
       }
       Err(e) => return Err(e),
     }
-    let mut file = OpenOptions::new()
-      .write(true)
-      .create(true)
-      .truncate(true)
-      .mode(0o600)
-      .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-      .open(marker)
-      .await
-      .map_err(io_error)?;
+    let mut file = bundle_file(
+      &dir,
+      marker,
+      libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+    )
+    .map_err(io_error)?;
     file
       .write_all(job.sha256.as_bytes())
       .await

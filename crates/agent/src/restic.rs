@@ -1348,39 +1348,50 @@ fn restore_nonce(nonce: &str) -> bool {
   nonce.len() == 8 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn restore_entry(
+fn remove_restore_entry(
   parent: &Path,
   fd: &DirFd,
   entry: &wharf_api_types::agent::FileEntry,
-  mountinfo: &str,
-) -> Result<PathBuf, ApiError> {
+  ctx: &Ctx,
+) -> Result<u64, ApiError> {
   let path = parent.join(&entry.name);
   let name = component(entry.name.as_ref()).map_err(io_err(&path))?;
-  let current = fd.lstat(&name).map_err(io_err(&path))?;
-  let parent_stat = fd.stat_self().map_err(io_err(parent))?;
-  if current.st_mode & libc::S_IFMT != libc::S_IFDIR
-    || current.st_dev != parent_stat.st_dev
-    || mountinfo
-      .lines()
-      .filter_map(|line| line.split_whitespace().nth(4))
-      .any(|mount| Path::new(mount).starts_with(&path))
+  // Linux 的 bind 挂载可能与父目录同设备，必须额外核对挂载表。
+  #[cfg(target_os = "linux")]
+  if std::fs::read_to_string("/proc/self/mountinfo")
+    .map_err(io_err(Path::new("/proc/self/mountinfo")))?
+    .lines()
+    .filter_map(|line| line.split_whitespace().nth(4))
+    .any(|mount| Path::new(mount).starts_with(&path))
   {
     return Err(ApiError::new(
       ErrorCode::Conflict,
       format!("{} 不是可安全清理的普通目录", path.display()),
     ));
   }
-  Ok(fd.fd_path().join(&entry.name))
+  let cancelled = || {
+    if ctx.cancel.is_cancelled() {
+      Err(std::io::ErrorKind::Interrupted.into())
+    } else {
+      Ok(())
+    }
+  };
+  let dev = fd.stat_self().map_err(io_err(&path))?.st_dev;
+  let child = fd.open_subdir(&name).map_err(io_err(&path))?;
+  let bytes =
+    restore_bytes(&child, dev, ctx).map_err(io_err(&path))?;
+  if ctx.cancel.is_cancelled() {
+    return Err(ApiError::new(ErrorCode::Cancelled, "已取消"));
+  }
+  fd.remove_tree(&name, &cancelled).map_err(io_err(&path))?;
+  Ok(bytes)
 }
 
 pub fn cleanup_stale_restore_work(srv: &Path) {
   let Ok(parents) = restore_parents(srv) else {
     return;
   };
-  let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
-  else {
-    return;
-  };
+  let ctx = Ctx::detached();
   for (parent, fd) in parents {
     let Ok(entries) = fd.read_entries(&parent) else {
       continue;
@@ -1406,15 +1417,11 @@ pub fn cleanup_stale_restore_work(srv: &Path) {
           .and_then(restore_dir_stamp)
           .is_some_and(|(name, _)| name == "work")
       };
-      if work {
-        let deleted = restore_entry(&parent, &fd, &entry, &mountinfo)
-          .and_then(|path| {
-            std::fs::remove_dir_all(path)
-              .map_err(io_err(&parent.join(&entry.name)))
-          });
-        if let Err(e) = deleted {
-          tracing::warn!("{}", e.message);
-        }
+      if work
+        && let Err(e) =
+          remove_restore_entry(&parent, &fd, &entry, &ctx)
+      {
+        tracing::warn!("{}", e.message);
       }
     }
   }
@@ -1431,8 +1438,6 @@ pub fn prune_restore_kept(
     removed: 0,
     bytes: 0,
   };
-  let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
-    .map_err(io_err(Path::new("/proc/self/mountinfo")))?;
   for (parent, fd) in restore_parents(srv)? {
     let central = parent
       .file_name()
@@ -1462,14 +1467,7 @@ pub fn prune_restore_kept(
         older_than_days == 0
           || stamp.and_utc().timestamp_millis() < cutoff
       }) {
-        let path = restore_entry(&parent, &fd, &entry, &mountinfo)?;
-        let display = parent.join(&entry.name);
-        let bytes =
-          restore_bytes(&path, ctx).map_err(io_err(&display))?;
-        if ctx.cancel.is_cancelled() {
-          return Err(ApiError::new(ErrorCode::Cancelled, "已取消"));
-        }
-        std::fs::remove_dir_all(path).map_err(io_err(&display))?;
+        let bytes = remove_restore_entry(&parent, &fd, &entry, ctx)?;
         result.removed += 1;
         result.bytes = result.bytes.saturating_add(bytes);
       }
@@ -1478,18 +1476,29 @@ pub fn prune_restore_kept(
   Ok(result)
 }
 
-fn restore_bytes(path: &Path, ctx: &Ctx) -> std::io::Result<u64> {
-  let meta = std::fs::symlink_metadata(path)?;
-  let mut bytes = meta.len();
-  if meta.is_dir() {
-    for entry in std::fs::read_dir(path)? {
-      if ctx.cancel.is_cancelled() {
-        return Err(std::io::ErrorKind::Interrupted.into());
-      }
-      bytes =
-        bytes.saturating_add(restore_bytes(&entry?.path(), ctx)?);
-    }
+fn restore_bytes(
+  dir: &DirFd,
+  dev: libc::dev_t,
+  ctx: &Ctx,
+) -> std::io::Result<u64> {
+  let meta = dir.stat_self()?;
+  if meta.st_dev != dev {
+    return Err(std::io::Error::other("恢复目录跨挂载点"));
   }
+  let mut bytes = meta.st_size.max(0) as u64;
+  dir.visit_names(|name| {
+    if ctx.cancel.is_cancelled() {
+      return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let st = dir.lstat(name)?;
+    let size = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+      restore_bytes(&dir.open_subdir(name)?, dev, ctx)?
+    } else {
+      st.st_size.max(0) as u64
+    };
+    bytes = bytes.saturating_add(size);
+    Ok(true)
+  })?;
   Ok(bytes)
 }
 

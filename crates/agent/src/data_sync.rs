@@ -16,7 +16,7 @@ use wharf_api_types::{
   ApiError, ErrorCode, agent::FileChunk, data_sync::*,
 };
 
-use crate::dirfd::{DirFd, NOFOLLOW, check};
+use crate::dirfd::{DirFd, NOFOLLOW};
 
 const SRV: &str = "/srv";
 static SNAPS: LazyLock<
@@ -222,16 +222,7 @@ pub(crate) fn mkdir(
     };
     fd = fd.open_subdir(&name).map_err(io)?;
     if created {
-      check(unsafe {
-        libc::chown(
-          crate::dirfd::component(fd.fd_path().as_os_str())
-            .map_err(io)?
-            .as_ptr(),
-          owner.st_uid,
-          owner.st_gid,
-        )
-      })
-      .map_err(io)?;
+      fd.fchown_self(owner.st_uid, owner.st_gid).map_err(io)?;
     }
   }
   Ok(())

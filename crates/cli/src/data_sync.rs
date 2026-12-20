@@ -835,7 +835,8 @@ fn delete_keeps_directories_with_excluded_files() {
   std::fs::create_dir(tmp.path().join("sub")).unwrap();
   std::fs::write(tmp.path().join("sub/app.log"), "log").unwrap();
   std::fs::write(tmp.path().join("sub/old.txt"), "old").unwrap();
-  let root = local_root(tmp.path(), false).unwrap();
+  let root =
+    local_root(&tmp.path().canonicalize().unwrap(), false).unwrap();
   let mut target = DataManifestResult::default();
   local_manifest(&root, "", &["*.log".into()], &mut target, &mut 0)
     .unwrap();

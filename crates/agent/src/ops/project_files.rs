@@ -661,7 +661,8 @@ pub(super) async fn refresh(
 #[test]
 fn first_file_keeps_application_content() {
   let tmp = tempfile::tempdir().unwrap();
-  let dir = DirFd::open_absolute(tmp.path()).unwrap();
+  let dir = DirFd::open_absolute(&tmp.path().canonicalize().unwrap())
+    .unwrap();
   let owner =
     (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
   let name = c"settings.json";
@@ -682,8 +683,9 @@ fn first_file_keeps_application_content() {
 #[test]
 fn only_changed_hot_files_contribute_reload_actions() {
   let dir = tempfile::tempdir().unwrap();
+  let root = dir.path().canonicalize().unwrap();
   let undo = |action: &str| Undo {
-    dir: DirFd::open_absolute(dir.path()).unwrap(),
+    dir: DirFd::open_absolute(&root).unwrap(),
     name: c"config".to_owned(),
     previous: None,
     init: false,

@@ -462,13 +462,13 @@ pub(crate) fn dir_space(
     }
     Err(err) => return Err(err),
   };
-  let path = root
-    .as_ref()
-    .map_or_else(|| srv.to_path_buf(), DirFd::fd_path);
-  let (disk, _) =
-    crate::report::disk_stat(&path).ok_or_else(|| {
-      ApiError::internal("无法读取 /srv 文件系统的可用空间")
-    })?;
+  let disk = match &root {
+    Some(dir) => dir.disk(),
+    None => DirFd::open_dir(srv).and_then(|dir| dir.disk()),
+  }
+  .map_err(|_| {
+    ApiError::internal("无法读取 /srv 文件系统的可用空间")
+  })?;
   let bytes = root
     .as_ref()
     .map(|root| tree_bytes(root, cancel))
