@@ -221,6 +221,7 @@ export interface GatewayView {
 
 export interface RouteSpec {
   sso?: Gen.SsoSpec;
+  oidc_bearer?: Gen.OidcBearerSpec | null;
   rate_limit?: number;
   block_scanners?: boolean;
   core_mesh_only?: boolean;

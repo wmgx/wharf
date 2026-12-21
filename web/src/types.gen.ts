@@ -2730,9 +2730,6 @@ export interface NotifyChannelView {
 }
 
 /**
- * OIDC 自定义 claim 的标量值。
- */
-/**
  * 网关级 API 令牌代换（OIDC Bearer）：校验 Wharf 签发的短效 access_token 并按客户端替换上游 API Key。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
  */
 export interface OidcBearerSpec {
@@ -2746,6 +2743,9 @@ export interface OidcBearerSpec {
   passthrough?: boolean;
 }
 
+/**
+ * OIDC 自定义 claim 的标量值。
+ */
 export type OidcClaimScalar = boolean | number | string;
 
 /**
