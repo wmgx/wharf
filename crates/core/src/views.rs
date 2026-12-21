@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -17,8 +17,8 @@ use wharf_api_types::{
   view::{
     BookmarkView, EdgeAppView, EdgeLive, EdgeProjectView,
     GatewayView, ImportRecord, Issue, IssueLevel, IssueSubject,
-    LiveState, RouteView, ServerView, ServiceView, Status, TaskSpec,
-    Tone,
+    LiveState, NewerTag, RouteView, ServerView, ServiceView, Status,
+    TaskSpec, Tone, VersionCheck,
   },
 };
 
@@ -998,7 +998,16 @@ pub async fn status(
   let updates = crate::updates::current(&snap);
   if let Some(updates) = &updates {
     for (name, check) in &updates.services {
-      if check.newer && services.iter().any(|s| &s.name == name) {
+      if !services.iter().any(|s| &s.name == name) {
+        continue;
+      }
+      let containers = snap
+        .world
+        .services
+        .get(name)
+        .map(|row| crate::pins::image_containers(&row.spec.source))
+        .unwrap_or_default();
+      if check.newer {
         issues.push(Issue {
           code: "update_available".into(),
           level: IssueLevel::Info,
@@ -1006,24 +1015,15 @@ pub async fn status(
             kind: "service".into(),
             name: name.clone(),
           }),
-          title: format!("{name} 有新版本"),
+          title: update_issue_title(name, check, &containers),
           hint: None,
           ack: None,
           alert: None,
         });
       }
-      if let Some(t) = check.tags.first()
-        && services.iter().any(|s| &s.name == name)
+      if let Some((title, hint)) =
+        tag_issue_content(name, check, &containers)
       {
-        let all = check
-          .tags
-          .iter()
-          .map(|t| {
-            let major = if t.major { "（大版本）" } else { "" };
-            format!("{}{major}", t.tag)
-          })
-          .collect::<Vec<_>>()
-          .join("、");
         issues.push(Issue {
           code: "tag_available".into(),
           level: IssueLevel::Info,
@@ -1031,11 +1031,8 @@ pub async fn status(
             kind: "service".into(),
             name: name.clone(),
           }),
-          title: format!("{name} 有更高版本的镜像：{all}"),
-          hint: Some(format!(
-            "换标签要改配置：wharf service retag {name} {} {}",
-            t.image, t.tag
-          )),
+          title,
+          hint: Some(hint),
           ack: None,
           alert: None,
         });
@@ -1305,9 +1302,160 @@ pub fn compact_status(status: &mut Status) {
   status.health = None;
 }
 
+fn update_issue_title(
+  name: &str,
+  check: &VersionCheck,
+  containers: &BTreeMap<String, Vec<String>>,
+) -> String {
+  let multi = containers.values().map(Vec::len).sum::<usize>() > 1;
+  if !multi || check.newer_images.is_empty() {
+    return format!("{name} 有新版本");
+  }
+  let mut targets = Vec::new();
+  for image in &check.newer_images {
+    if let Some(names) = containers.get(image) {
+      for container in names {
+        if !targets.contains(container) {
+          targets.push(container.clone());
+        }
+      }
+    } else if !targets.contains(image) {
+      targets.push(image.clone());
+    }
+  }
+  if targets.is_empty() {
+    format!("{name} 有新版本")
+  } else {
+    format!("{name} 有新版本（{}）", targets.join("、"))
+  }
+}
+
+fn tag_issue_content(
+  name: &str,
+  check: &VersionCheck,
+  containers: &BTreeMap<String, Vec<String>>,
+) -> Option<(String, String)> {
+  let ordered: Vec<&NewerTag> = check
+    .tags
+    .iter()
+    .filter(|t| !t.major)
+    .chain(check.tags.iter().filter(|t| t.major))
+    .collect();
+  let first = ordered.first().copied()?;
+  let distinct_images: BTreeSet<&str> =
+    ordered.iter().map(|t| t.image.as_str()).collect();
+  let multi = containers.values().map(Vec::len).sum::<usize>() > 1
+    || distinct_images.len() > 1;
+  let all = if multi {
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for t in &ordered {
+      let label = if t.major {
+        format!("{}（大版本）", t.tag)
+      } else {
+        t.tag.clone()
+      };
+      if let Some((_, list)) =
+        groups.iter_mut().find(|(img, _)| *img == t.image.as_str())
+      {
+        list.push(label);
+      } else {
+        groups.push((t.image.as_str(), vec![label]));
+      }
+    }
+    groups
+      .into_iter()
+      .map(|(image, tags)| {
+        let who = containers
+          .get(image)
+          .filter(|names| !names.is_empty())
+          .map(|names| names.join("/"))
+          .unwrap_or_else(|| image.to_string());
+        format!("{who} → {}", tags.join(" / "))
+      })
+      .collect::<Vec<_>>()
+      .join("、")
+  } else {
+    ordered
+      .iter()
+      .map(|t| {
+        let major = if t.major { "（大版本）" } else { "" };
+        format!("{}{major}", t.tag)
+      })
+      .collect::<Vec<_>>()
+      .join("、")
+  };
+  let title = format!("{name} 有更高版本的镜像：{all}");
+  let hint = format!(
+    "换标签要改配置：wharf service retag {name} {} {}",
+    first.image, first.tag
+  );
+  Some((title, hint))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn update_and_tag_issue_titles_name_affected_containers() {
+    let containers = BTreeMap::from([
+      ("demo/app:0.2.28".into(), vec!["app".into()]),
+      ("postgres:18-alpine".into(), vec!["postgres".into()]),
+      ("redis:8-alpine".into(), vec!["redis".into()]),
+    ]);
+    let check = VersionCheck {
+      at: Utc::now(),
+      newer: true,
+      latest: Some("sha256:1".into()),
+      error: None,
+      tags: vec![
+        NewerTag {
+          image: "postgres:18-alpine".into(),
+          tag: "19-alpine".into(),
+          major: true,
+        },
+        NewerTag {
+          image: "demo/app:0.2.28".into(),
+          tag: "0.2.31".into(),
+          major: false,
+        },
+      ],
+      images: BTreeMap::new(),
+      newer_images: vec!["redis:8-alpine".into()],
+    };
+    assert_eq!(
+      update_issue_title("demo", &check, &containers),
+      "demo 有新版本（redis）"
+    );
+    let (title, hint) =
+      tag_issue_content("demo", &check, &containers).unwrap();
+    assert_eq!(
+      title,
+      "demo 有更高版本的镜像：app → 0.2.31、postgres → 19-alpine（大版本）"
+    );
+    assert!(hint.contains("demo/app:0.2.28 0.2.31"));
+
+    // 单镜像服务不额外拼接容器名。
+    let single = VersionCheck {
+      tags: vec![NewerTag {
+        image: "demo/app:0.2.28".into(),
+        tag: "0.2.31".into(),
+        major: false,
+      }],
+      newer_images: vec!["demo/app:0.2.28".into()],
+      ..check
+    };
+    assert_eq!(
+      update_issue_title("single", &single, &BTreeMap::new()),
+      "single 有新版本"
+    );
+    assert_eq!(
+      tag_issue_content("single", &single, &BTreeMap::new())
+        .unwrap()
+        .0,
+      "single 有更高版本的镜像：0.2.31"
+    );
+  }
 
   #[test]
   fn problems_text_keeps_hint_and_omits_info() {
