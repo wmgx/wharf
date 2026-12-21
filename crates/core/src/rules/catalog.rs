@@ -35,6 +35,7 @@ pub(super) const NOTICES: &[(&str, &str, AlertLevel)] = &[
     "控制面升级失败已自动回滚",
     AlertLevel::Urgent,
   ),
+  ("auto_ban", "自动封禁来源 IP 与建议", AlertLevel::Digest),
 ];
 
 fn expiry_fire(c: &Ctx) -> Event {

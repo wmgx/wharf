@@ -641,6 +641,7 @@ pub(super) async fn evaluate_at(
             body: e.body.clone(),
             delivery: Delivery::None,
             suppressed: false,
+            meta: None,
           }),
           now,
         )
@@ -675,6 +676,7 @@ pub(super) async fn evaluate_at(
           o: &o,
           ok,
           event,
+          meta: None,
           prev_delivery: prev.map(|f| f.delivery),
           now,
           world: None,

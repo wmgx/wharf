@@ -178,6 +178,11 @@ fn check_ban_allow_me_and_forward() {
     Command::Route(RouteCmd::Ban(RouteBanCmd::Add { .. }))
   ));
 
+  assert!(matches!(
+    parse_grouped(&app, &["wharf", "route", "ban", "auto", "show"]),
+    Command::Route(RouteCmd::Ban(RouteBanCmd::Auto(_)))
+  ));
+
   for argv in [
     &[
       "wharf",

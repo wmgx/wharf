@@ -876,6 +876,7 @@ async fn notice_with_subject_respects_offline_and_custom_suppression()
         body: String::new(),
         delivery: Delivery::None,
         suppressed: false,
+        meta: None,
       }),
       now,
     )

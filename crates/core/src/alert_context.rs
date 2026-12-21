@@ -1,21 +1,37 @@
 //! 触发告警的页面入口、最近部署和日志。
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
+use chrono::{TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
-use wharf_api_types::agent::{
-  AgentOp, ContainerProcRow, ServiceTopResult,
+use wharf_api_types::{
+  agent::{AgentOp, ContainerProcRow, ServiceTopResult},
+  view::{AlertMeta, AlertOffenderIp, AutoBanScopePolicy},
 };
 
 use crate::{db, notify::Event, snapshot, state::AppState};
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn enrich(
   state: &AppState,
   rule: &str,
   subject: Option<&str>,
-  mut event: Event,
+  event: Event,
 ) -> Event {
+  enrich_with_meta(state, rule, subject, event, None, db::now_ms())
+    .await
+    .0
+}
+
+pub async fn enrich_with_meta(
+  state: &AppState,
+  rule: &str,
+  subject: Option<&str>,
+  mut event: Event,
+  mut meta: Option<AlertMeta>,
+  now: i64,
+) -> (Event, Option<AlertMeta>) {
   if matches!(
     rule,
     "container_restarting"
@@ -116,6 +132,14 @@ pub async fn enrich(
   {
     event.body.push_str(&section);
   }
+  if matches!(rule, "route_401_403_surge" | "route_429_surge")
+    && let Some(host) = subject
+  {
+    enrich_route_offenders(
+      state, rule, host, &mut event, &mut meta, now,
+    )
+    .await;
+  }
   if let Some(url) = crate::join::default_url(state).await {
     event.body.push_str(&format!(
       "\n查看：{}{}",
@@ -123,7 +147,138 @@ pub async fn enrich(
       page_path(rule, subject)
     ));
   }
-  event
+  (event, meta)
+}
+
+async fn enrich_route_offenders(
+  state: &AppState,
+  rule: &str,
+  host: &str,
+  event: &mut Event,
+  meta: &mut Option<AlertMeta>,
+  now: i64,
+) {
+  let Ok(snap) = snapshot::load(&state.db).await else {
+    return;
+  };
+  let status_ranges = if rule == "route_429_surge" {
+    vec![(429, 429)]
+  } else {
+    vec![(401, 401), (403, 403)]
+  };
+  let since = Utc::now() - TimeDelta::minutes(5);
+  let summaries = crate::access_logs::summarize_online_caddy_ips(
+    state,
+    &snap,
+    Some(status_ranges),
+    false,
+    since,
+    Duration::from_secs(6),
+  )
+  .await;
+  let gateway = snap
+    .world
+    .routes
+    .get(host)
+    .and_then(|r| snap.world.live_gateway(host, &r.spec))
+    .map(str::to_string);
+  let cfg = state
+    .db
+    .call(crate::auto_ban::load_config_from_conn)
+    .await
+    .unwrap_or_default();
+  let protection = crate::auto_ban::build_protection_context(
+    state, &snap, &cfg, now,
+  )
+  .await;
+  let caddy_routes =
+    crate::auto_ban::managed_caddy_routes(&snap.world);
+
+  let host_lower = host.to_ascii_lowercase();
+  let mut offenders = Vec::new();
+  for row in &summaries {
+    if !row.hosts.is_empty()
+      && !row
+        .hosts
+        .iter()
+        .any(|h| h.host.eq_ignore_ascii_case(&host_lower))
+    {
+      continue;
+    }
+    let Ok(ip) = row.ip.parse::<IpAddr>() else {
+      continue;
+    };
+    let hosts: Vec<String> =
+      row.hosts.iter().map(|h| h.host.clone()).collect();
+    let (suggested_scope, suggested_target) =
+      crate::auto_ban::decide_ban_scope(
+        AutoBanScopePolicy::Adaptive,
+        &hosts,
+        &caddy_routes,
+      );
+    offenders.push(AlertOffenderIp {
+      ip: ip.to_canonical().to_string(),
+      count: row.matched,
+      total: row.total,
+      hosts,
+      paths: row.sample_paths.iter().take(3).cloned().collect(),
+      suggested_scope,
+      suggested_target,
+      protected_reason: protection
+        .protected_reason(ip)
+        .map(str::to_string),
+    });
+    if offenders.len() >= 10 {
+      break;
+    }
+  }
+
+  let auto_actions =
+    if rule == "route_401_403_surge" && !summaries.is_empty() {
+      crate::auto_ban::evaluate_401_from_alert(
+        state, &snap, &summaries, now,
+      )
+      .await
+    } else {
+      Vec::new()
+    };
+
+  if !offenders.is_empty() {
+    event.body.push_str("\n来源 IP 排行（近 5 分钟）：");
+    for item in offenders.iter().take(5) {
+      let scope_desc = if item.hosts.len() > 1 {
+        format!("跨 {} 个域名", item.hosts.len())
+      } else {
+        format!("仅 {host}")
+      };
+      let total_part = if item.total > 0 {
+        format!("，总 {} 次", item.total)
+      } else {
+        String::new()
+      };
+      event.body.push_str(&format!(
+        "\n- {}：{} 次（{}{}）",
+        item.ip, item.count, scope_desc, total_part
+      ));
+    }
+  }
+  if !auto_actions.is_empty() {
+    event.body.push_str("\n自动处置：");
+    for act in &auto_actions {
+      event.body.push_str(&format!("\n- {}", act.summary));
+    }
+  }
+  if !offenders.is_empty()
+    || !auto_actions.is_empty()
+    || gateway.is_some()
+  {
+    let entry = meta.get_or_insert_with(AlertMeta::default);
+    entry.offenders = offenders;
+    entry.auto_actions.extend(auto_actions);
+    if entry.gateway.is_none() {
+      entry.gateway = gateway;
+    }
+  }
 }
 
 async fn capture_process_snapshot(
@@ -482,6 +637,8 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
       let server = subject.split_once(':').map_or(subject, |s| s.0);
       format!("/servers/{}?tab=host", urlencoding::encode(server))
     }
+    "auto_ban" => "/network?tab=access&sub=auto".into(),
+    "login_lockout" => "/inbox?tab=history".into(),
     _ if crate::rules::is_custom_rule(rule) => {
       format!("/services/{name}?tab=metrics")
     }

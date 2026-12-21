@@ -824,6 +824,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/ip-acl/allow-me", post(crate::ip_acl::allow_me))
     .route(
+      "/api/ip-acl/auto-ban",
+      get(crate::auto_ban::get_api).put(crate::auto_ban::put_api),
+    )
+    .route(
+      "/api/ip-acl/auto-ban/whitelist",
+      post(crate::auto_ban::add_whitelist_api),
+    )
+    .route("/api/ip-acl/auto-ban/run", post(crate::auto_ban::run_api))
+    .route(
       "/api/routes/{host}/access-logs",
       get(crate::access_logs::route),
     )

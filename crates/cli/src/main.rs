@@ -3352,6 +3352,7 @@ fn quiet_supported(
         | ["allow-me"]
         | ["allow-me", "list"]
         | ["route", "ban", "list"]
+        | ["route", "ban", "auto", "show"]
         | ["pubsvc", "list" | "bindings"]
         | [
           "server"

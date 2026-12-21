@@ -15,7 +15,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use wharf_api_types::view::{AlertAckView, AlertLevel, AlertTarget};
+use wharf_api_types::view::{
+  AlertAckView, AlertLevel, AlertMeta, AlertTarget,
+};
 
 use crate::{
   db::now_ms,
@@ -61,7 +63,8 @@ use api::view;
 use catalog::{NOTICES, RULES};
 use store::{
   AckEntry, Delivery, FiringEntry, SuppressionRule, record_at,
-  set_firing, set_firing_delivery, set_firing_suppressed,
+  record_at_with_meta, set_firing, set_firing_context,
+  set_firing_delivery, set_firing_suppressed,
 };
 
 pub use ack::{ack_api, unack_api};
@@ -633,6 +636,7 @@ pub(crate) async fn observe_at(
             body: e.body.clone(),
             delivery: Delivery::None,
             suppressed: false,
+            meta: None,
           }),
           now,
         )
@@ -669,6 +673,7 @@ pub(crate) async fn observe_at(
           o: &o,
           ok,
           event,
+          meta: None,
           prev_delivery: prev.map(|f| f.delivery),
           now,
           world: None,
@@ -697,10 +702,44 @@ pub async fn notice(
   ok: bool,
   event: Event,
 ) {
-  notice_at(state, now_ms(), id, subject, key, ok, event).await;
+  notice_at_with_meta(
+    state,
+    now_ms(),
+    id,
+    subject,
+    key,
+    ok,
+    event,
+    None,
+  )
+  .await;
 }
 
-async fn notice_at(
+/// 附带结构化现场（来源 IP / 自动处置结果）的事件通知。
+pub async fn notice_with_meta(
+  state: &AppState,
+  id: &'static str,
+  subject: Option<&str>,
+  key: Option<&str>,
+  ok: bool,
+  event: Event,
+  meta: Option<AlertMeta>,
+) {
+  notice_at_with_meta(
+    state,
+    now_ms(),
+    id,
+    subject,
+    key,
+    ok,
+    event,
+    meta,
+  )
+  .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn notice_at_with_meta(
   state: &AppState,
   now: i64,
   id: &'static str,
@@ -708,6 +747,7 @@ async fn notice_at(
   key: Option<&str>,
   ok: bool,
   event: Event,
+  meta: Option<AlertMeta>,
 ) {
   if let Some(k) = key
     && !notify::transition(state, k, ok).await
@@ -723,6 +763,7 @@ async fn notice_at(
       o: &o,
       ok,
       event,
+      meta,
       prev_delivery: None,
       now,
       world: None,
@@ -737,6 +778,7 @@ struct PushArgs<'a> {
   o: &'a Override,
   ok: bool,
   event: Event,
+  meta: Option<AlertMeta>,
   prev_delivery: Option<Delivery>,
   now: i64,
   world: Option<&'a World>,
@@ -753,17 +795,19 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     o,
     ok,
     event,
+    meta,
     prev_delivery,
     now,
     world,
   } = args;
   if !o.enabled() {
-    record_at(
+    record_at_with_meta(
       state,
       now,
       id,
       subject,
       &event,
+      meta.as_ref(),
       ok,
       Some("已关闭".into()),
     )
@@ -771,12 +815,13 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     return;
   }
   if o.muted(now) {
-    record_at(
+    record_at_with_meta(
       state,
       now,
       id,
       subject,
       &event,
+      meta.as_ref(),
       ok,
       Some("静默中".into()),
     )
@@ -786,12 +831,13 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
   if let Some(subj) = subject
     && ack::is_active(state, id, subj, now).await
   {
-    record_at(
+    record_at_with_meta(
       state,
       now,
       id,
       subject,
       &event,
+      meta.as_ref(),
       ok,
       Some("已确认".into()),
     )
@@ -815,12 +861,13 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
         )
         .await;
       }
-      record_at(
+      record_at_with_meta(
         state,
         now,
         id,
         subject,
         &event,
+        meta.as_ref(),
         ok,
         Some(format!("被抑制：{reason}")),
       )
@@ -838,17 +885,27 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
           Some(r) => format!("被抑制：{r}"),
           None => "触发未推送".into(),
         };
-        record_at(state, now, id, subject, &event, ok, Some(reason))
-          .await;
-        return;
-      }
-      Some(Delivery::Digest) => {
-        record_at(
+        record_at_with_meta(
           state,
           now,
           id,
           subject,
           &event,
+          meta.as_ref(),
+          ok,
+          Some(reason),
+        )
+        .await;
+        return;
+      }
+      Some(Delivery::Digest) => {
+        record_at_with_meta(
+          state,
+          now,
+          id,
+          subject,
+          &event,
+          meta.as_ref(),
           ok,
           Some("并入每日汇总".into()),
         )
@@ -857,6 +914,26 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       }
       Some(Delivery::Urgent) | None => {}
     }
+  }
+  let (event, meta) = if !ok {
+    crate::alert_context::enrich_with_meta(
+      state, id, subject, event, meta, now,
+    )
+    .await
+  } else {
+    (event, meta)
+  };
+  if tracked
+    && !ok
+    && let Some(subj) = subject
+  {
+    set_firing_context(
+      state,
+      (id.to_string(), subj.to_string()),
+      &event.body,
+      meta.as_ref(),
+    )
+    .await;
   }
   let level = o.level.unwrap_or_else(|| default_level(id));
   if level == AlertLevel::Digest {
@@ -881,23 +958,19 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       )
       .await;
     }
-    record_at(
+    record_at_with_meta(
       state,
       now,
       id,
       subject,
       &event,
+      meta.as_ref(),
       ok,
       Some("并入每日汇总".into()),
     )
     .await;
     return;
   }
-  let event = if !ok {
-    crate::alert_context::enrich(state, id, subject, event).await
-  } else {
-    event
-  };
   let (skipped, retries) =
     match notify::deliver_tracked(state, &event).await {
       Ok(report) if report.failed.is_empty() => (None, Vec::new()),
@@ -968,7 +1041,15 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     .await;
   }
   store::record_delivery(
-    state, now, id, subject, &event, ok, skipped, retries,
+    state,
+    now,
+    id,
+    subject,
+    &event,
+    meta.as_ref(),
+    ok,
+    skipped,
+    retries,
   )
   .await;
 }

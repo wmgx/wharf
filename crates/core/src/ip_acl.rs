@@ -22,10 +22,9 @@ use crate::{
 };
 
 mod api;
+pub(crate) use api::{BanWrite, upsert_ban_row};
 #[cfg(test)]
-pub(crate) use api::{
-  BanWrite, LeaseWrite, upsert_ban_row, upsert_lease_row,
-};
+pub(crate) use api::{LeaseWrite, upsert_lease_row};
 pub use api::{
   allow_me, create_ban, list_bans, list_leases, remove_ban,
   remove_lease,
@@ -280,7 +279,7 @@ fn scope_kind_str(kind: IpBanScopeKind) -> &'static str {
   }
 }
 
-fn parse_scope_kind(raw: &str) -> IpBanScopeKind {
+pub(crate) fn parse_scope_kind(raw: &str) -> IpBanScopeKind {
   match raw {
     "gateway" => IpBanScopeKind::Gateway,
     "route" => IpBanScopeKind::Route,
@@ -345,7 +344,9 @@ pub(crate) fn load_snapshot_from_conn(
   Ok(IpAclSnapshot { bans, leases })
 }
 
-fn refresh_cache_from_conn(c: &Connection) -> Result<(), ApiError> {
+pub(crate) fn refresh_cache_from_conn(
+  c: &Connection,
+) -> Result<(), ApiError> {
   let snap = load_snapshot_from_conn(c, now_ms())?;
   *CACHE.write().unwrap_or_else(|e| e.into_inner()) = snap;
   Ok(())
@@ -394,7 +395,7 @@ pub async fn init(db: &Db) {
   }
 }
 
-fn affected_gateways_for_ban(
+pub(crate) fn affected_gateways_for_ban(
   world: &World,
   kind: IpBanScopeKind,
   target: &str,
@@ -547,6 +548,17 @@ pub async fn sync_gateways(
     }
   }
   result
+}
+
+/// 读取心跳上报过的服务器公网 IP 缓存（用于自动封禁防误封与 `@server:` 展开）。
+pub(crate) fn observed_server_public_ips() -> BTreeMap<String, String>
+{
+  SERVER_PUBLIC_IPS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .iter()
+    .filter_map(|(k, v)| v.clone().map(|ip| (k.clone(), ip)))
+    .collect()
 }
 
 /// 心跳上报后检测服务器公网 IP 变动，若有 `@server:<机>` 引用则异步热重载受影响网关。
