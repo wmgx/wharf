@@ -89,14 +89,15 @@ CREATE INDEX auto_ban_events_at ON auto_ban_events (at DESC, id DESC);
 CREATE INDEX auto_ban_events_ip_at ON auto_ban_events (ip, at DESC);
 "#;
 
+type ThrottleMap = BTreeMap<(String, String, String), i64>;
+type LockoutMap = BTreeMap<IpAddr, Vec<(i64, Option<String>)>>;
+
 static SWEEP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
   LazyLock::new(|| tokio::sync::Mutex::new(()));
-static EVENT_THROTTLE: LazyLock<
-  Mutex<BTreeMap<(String, String, String), i64>>,
-> = LazyLock::new(Default::default);
-static LOCKOUT_HISTORY: LazyLock<
-  Mutex<BTreeMap<IpAddr, Vec<(i64, Option<String>)>>>,
-> = LazyLock::new(Default::default);
+static EVENT_THROTTLE: LazyLock<Mutex<ThrottleMap>> =
+  LazyLock::new(Default::default);
+static LOCKOUT_HISTORY: LazyLock<Mutex<LockoutMap>> =
+  LazyLock::new(Default::default);
 
 /// 防误封上下文：用于判断来源 IP 是否属于受保护地址。
 #[derive(Debug, Default, Clone)]
