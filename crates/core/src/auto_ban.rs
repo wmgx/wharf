@@ -715,17 +715,27 @@ async fn load_active_and_recent(
     .await
 }
 
-async fn apply_decisions(
+struct AppliedDecisions {
+  actions: Vec<AlertAutoAction>,
+  notice: Option<(Event, AlertMeta)>,
+  limit_notice: Option<Event>,
+}
+
+async fn apply_decisions_core(
   state: &AppState,
   snap: &snapshot::Snapshot,
   rule_id: &str,
   decisions: Vec<BanDecision>,
   now: i64,
   bypass_throttle: bool,
-  emit_notice: bool,
-) -> Vec<AlertAutoAction> {
+) -> AppliedDecisions {
+  let empty = AppliedDecisions {
+    actions: Vec::new(),
+    notice: None,
+    limit_notice: None,
+  };
   if decisions.is_empty() {
-    return Vec::new();
+    return empty;
   }
   let filtered: Vec<BanDecision> = decisions
     .into_iter()
@@ -740,7 +750,7 @@ async fn apply_decisions(
     })
     .collect();
   if filtered.is_empty() {
-    return Vec::new();
+    return empty;
   }
 
   let actor = format!("auto:{rule_id}");
@@ -815,7 +825,7 @@ async fn apply_decisions(
     Ok(v) => v,
     Err(e) => {
       tracing::warn!("写入自动封禁结果失败：{}", e.message);
-      return Vec::new();
+      return empty;
     }
   };
 
@@ -910,7 +920,7 @@ async fn apply_decisions(
     }
   }
 
-  if emit_notice && !actions.is_empty() {
+  let notice = if !actions.is_empty() {
     let banned_cnt =
       actions.iter().filter(|a| a.action == "ban").count();
     let title = if banned_cnt > 0 {
@@ -936,37 +946,68 @@ async fn apply_decisions(
       auto_actions: actions.clone(),
       gateway: None,
     };
+    Some((Event { title, body }, meta))
+  } else {
+    None
+  };
+
+  let limit_notice = limit_warning.map(|warn| Event {
+    title: format!("{}：自动封禁已达上限", rule_label(rule_id)),
+    body: format!(
+      "{warn}。可能遇到分布式扫描，建议检查访问日志或启用限流 / Cloudflare 代理。"
+    ),
+  });
+
+  AppliedDecisions {
+    actions,
+    notice,
+    limit_notice,
+  }
+}
+
+async fn apply_decisions(
+  state: &AppState,
+  snap: &snapshot::Snapshot,
+  rule_id: &str,
+  decisions: Vec<BanDecision>,
+  now: i64,
+  bypass_throttle: bool,
+  emit_notice: bool,
+) -> Vec<AlertAutoAction> {
+  let applied = apply_decisions_core(
+    state,
+    snap,
+    rule_id,
+    decisions,
+    now,
+    bypass_throttle,
+  )
+  .await;
+  if emit_notice && let Some((event, meta)) = applied.notice {
     crate::rules::notice_with_meta(
       state,
       "auto_ban",
       Some(rule_id),
       None,
       false,
-      Event { title, body },
+      event,
       Some(meta),
     )
     .await;
   }
-
-  if let Some(warn) = limit_warning {
+  if let Some(event) = applied.limit_notice {
     crate::rules::notice_with_meta(
       state,
       "auto_ban",
       Some(rule_id),
       None,
       false,
-      Event {
-        title: format!("{}：自动封禁已达上限", rule_label(rule_id)),
-        body: format!(
-          "{warn}。可能遇到分布式扫描，建议检查访问日志或启用限流 / Cloudflare 代理。"
-        ),
-      },
+      event,
       None,
     )
     .await;
   }
-
-  actions
+  applied.actions
 }
 
 /// 在 `route_401_403_surge` 告警触发时直接复用已抓取的访问日志摘要评估自动封禁。
@@ -1008,16 +1049,16 @@ pub(crate) async fn evaluate_401_from_alert(
     max_active_bans: cfg.max_active_bans as usize,
     now,
   });
-  apply_decisions(
+  apply_decisions_core(
     state,
     snap,
     RULE_HTTP_401_403,
     decisions,
     now,
     false,
-    false,
   )
   .await
+  .actions
 }
 
 /// 在 `login_lockout` 触发时累计单 IP 锁定次数并按策略升级为网关封禁。
@@ -1093,16 +1134,16 @@ pub(crate) async fn on_login_lockout(
     max_active_bans: cfg.max_active_bans as usize,
     now,
   });
-  apply_decisions(
+  apply_decisions_core(
     state,
     snap,
     RULE_LOGIN_LOCKOUT,
     decisions,
     now,
     false,
-    false,
   )
   .await
+  .actions
 }
 
 /// 执行一轮周期/手动扫描（覆盖 401/403 跨域名异常与扫描器高频命中）。
