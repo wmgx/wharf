@@ -9,6 +9,8 @@ export type {
   CloudOptions,
   ExternalStatus,
   Limits,
+  UpdateIgnoreScope,
+  UpdateIgnoreSpec,
   UsageRow,
 } from "./types.gen";
 

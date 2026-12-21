@@ -174,6 +174,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           ["自动更新", "auto_update"],
           ["有状态更新", "auto_update_allow_stateful"],
           ["更新前备份", "auto_update_backup"],
+          ["忽略更新", "update_ignore"],
           ["定时重启", "restart_schedule"],
         ] as [string, keyof ServiceSpec][]
       )

@@ -14,12 +14,23 @@ export interface ServiceUpdateLike {
   error?: string | null;
 }
 
+export interface UpdateIgnoreRule {
+  image: string;
+  scope: "all" | "major";
+}
+
+export interface ServiceImageEntry {
+  image: string;
+  containers: string[];
+}
+
 export interface ServiceLike {
   name: string;
   spec: {
     display_name?: string | null;
     server?: string | null;
     source: object;
+    update_ignore?: readonly UpdateIgnoreRule[] | null;
   };
   containers?: { service?: string; image?: string }[];
 }
@@ -420,4 +431,253 @@ export function serviceUpdateBadge(
 export function serviceOverviewUpdateText(items: readonly ServiceUpgradeItem[]): string {
   if (!items.length) return "已是最新";
   return items.map(formatUpgradeItemBrief).join(" · ");
+}
+
+/** 去掉镜像引用的 @digest 和 :tag，只保留仓库名（与后端 image_repo 一致）。 */
+export function imageRepo(image: string): string {
+  const noDigest = image.includes("@") ? image.slice(0, image.indexOf("@")) : image;
+  const slash = noDigest.lastIndexOf("/");
+  const colon = noDigest.indexOf(":", slash + 1);
+  return colon >= 0 ? noDigest.slice(0, colon) : noDigest;
+}
+
+/** 是否为可按标签检查并设置忽略规则的镜像引用。 */
+export function isCheckableImage(image?: string | null): boolean {
+  const s = image?.trim() ?? "";
+  if (!s || s.includes("@") || s.includes("$") || s.startsWith("sha256:")) return false;
+  return !/[\s\x00-\x1f\x7f]/.test(s);
+}
+
+/** 提取服务里可参与版本检查的唯一镜像列表（Compose 附带对应容器名）。 */
+export function serviceCheckableImages(
+  svc: ServiceLike,
+  composeImages?: readonly { service: string; image: string }[],
+): ServiceImageEntry[] {
+  const src = svc.spec.source as {
+    image?: string;
+    compose?: { content?: string | null };
+    build?: unknown;
+  };
+  if (src.build !== undefined) return [];
+  if (typeof src.image === "string") {
+    const img = src.image.trim();
+    return isCheckableImage(img) ? [{ image: img, containers: [] }] : [];
+  }
+  const declared = composeImages?.length
+    ? composeImages
+    : src.compose?.content
+      ? extractComposeServiceImages(src.compose.content)
+      : [];
+  const entries = declared.length
+    ? declared
+    : (svc.containers ?? []).flatMap((c) =>
+        c.image ? [{ service: c.service ?? "", image: c.image }] : [],
+      );
+  const map = new Map<string, string[]>();
+  for (const entry of entries) {
+    const img = entry.image.trim();
+    if (!isCheckableImage(img)) continue;
+    const list = map.get(img) ?? [];
+    const name = entry.service.trim();
+    if (name && !list.includes(name)) list.push(name);
+    map.set(img, list);
+  }
+  return Array.from(map.entries(), ([image, containers]) => ({ image, containers }));
+}
+
+function hasRepoCollision(image: string, allImages: readonly string[]): boolean {
+  const target = image.trim();
+  const repo = imageRepo(target);
+  const distinct = new Set<string>();
+  for (const raw of allImages) {
+    const s = raw.trim();
+    if (s && imageRepo(s) === repo) distinct.add(s);
+  }
+  return distinct.size > 1;
+}
+
+/** 为指定镜像计算忽略规则的匹配键：同服务内无重名仓库时用仓库名，有重名时保留完整标签。 */
+export function ignoreTargetForImage(image: string, allImages: readonly string[]): string {
+  const trimmed = image.trim();
+  if (!trimmed || trimmed === "*" || trimmed === SOURCE_IMAGE_KEY) return "*";
+  if (trimmed.includes("@") || !hasRepoCollision(trimmed, allImages)) {
+    return imageRepo(trimmed);
+  }
+  return trimmed;
+}
+
+/** 计算单个镜像最终生效的忽略档位（all 优先于 major，与后端 effective_ignore 一致）。 */
+export function effectiveIgnoreScope(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  image: string,
+): "all" | "major" | null {
+  if (!rules?.length) return null;
+  const repo = imageRepo(image);
+  let matched: "all" | "major" | null = null;
+  for (const r of rules) {
+    if (r.image === "*" || r.image === image || r.image === repo) {
+      if (r.scope === "all") return "all";
+      matched = "major";
+    }
+  }
+  return matched;
+}
+
+/** 读取某个容器镜像自身（不含 "*"）配置的忽略档位。 */
+export function directImageIgnoreScope(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  image: string,
+  allImages: readonly string[],
+): "all" | "major" | null {
+  if (!rules?.length) return null;
+  const target = ignoreTargetForImage(image, allImages);
+  const collision = hasRepoCollision(image, allImages);
+  let matched: "all" | "major" | null = null;
+  for (const r of rules) {
+    if (r.image === "*") continue;
+    const hit = collision ? r.image === image : r.image === image || r.image === target;
+    if (!hit) continue;
+    if (r.scope === "all") return "all";
+    matched = "major";
+  }
+  return matched;
+}
+
+/** 读取整服务级别的忽略档位（单镜像/单容器 Compose 兼容 CLI 写入的仓库名规则）。 */
+export function wholeServiceIgnoreScope(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  source?: object,
+  allImages?: readonly string[],
+): "all" | "major" | null {
+  if (!rules?.length) return null;
+  const src = source as { image?: string; build?: unknown } | undefined;
+  if (src && "build" in src && src.build !== undefined) {
+    return rules.some((r) => r.image === "*" && r.scope === "all") ? "all" : null;
+  }
+  const star = rules.find((r) => r.image === "*");
+  const singleImage =
+    typeof src?.image === "string" && src.image.trim()
+      ? src.image.trim()
+      : allImages?.length === 1
+        ? allImages[0]
+        : null;
+  if (singleImage) return effectiveIgnoreScope(rules, singleImage);
+  return star?.scope ?? null;
+}
+
+function isValidIgnoreKey(image: string): boolean {
+  if (image === "*") return true;
+  if (!image || image.includes("@")) return false;
+  return !/[\s\x00-\x1f\x7f]/.test(image);
+}
+
+/** 写入或清除指定键的忽略规则，返回按镜像名排序后的列表（空则返回 undefined）。 */
+export function setUpdateIgnoreRule(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  target: string,
+  scope: "all" | "major" | null,
+  alsoClear?: readonly string[],
+): UpdateIgnoreRule[] | undefined {
+  const remove = new Set<string>([target, ...(alsoClear ?? [])]);
+  const next = (rules ?? [])
+    .filter((r) => !remove.has(r.image))
+    .map((r) => ({ image: r.image, scope: r.scope }));
+  if (scope !== null && isValidIgnoreKey(target)) {
+    next.push({ image: target, scope });
+  }
+  next.sort((a, b) => (a.image < b.image ? -1 : a.image > b.image ? 1 : 0));
+  return next.length ? next : undefined;
+}
+
+/** 设置或清除整服务级别的忽略策略（构建来源只允许 "*" + "all"；单镜像同步清理旧镜像键）。 */
+export function setServiceWideIgnore(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  source: object,
+  scope: "all" | "major" | null,
+  allImages?: readonly string[],
+): UpdateIgnoreRule[] | undefined {
+  const src = source as { image?: string; build?: unknown };
+  if ("build" in src && src.build !== undefined) {
+    return setUpdateIgnoreRule(rules, "*", scope === "all" ? "all" : null);
+  }
+  const singleImage =
+    typeof src.image === "string" && src.image.trim()
+      ? src.image.trim()
+      : allImages?.length === 1
+        ? allImages[0]
+        : null;
+  const alsoClear = singleImage ? [singleImage, imageRepo(singleImage)] : undefined;
+  return setUpdateIgnoreRule(rules, "*", scope, alsoClear);
+}
+
+/** 设置或清除多容器服务里单个镜像的忽略策略。 */
+export function setContainerImageIgnore(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  image: string,
+  allImages: readonly string[],
+  scope: "all" | "major" | null,
+): UpdateIgnoreRule[] | undefined {
+  const target = ignoreTargetForImage(image, allImages);
+  const alsoClear = target === image ? undefined : [image];
+  return setUpdateIgnoreRule(rules, target, scope, alsoClear);
+}
+
+/** 列出未被整服务或当前容器行覆盖的其余忽略规则，便于在设置页展示和清理。 */
+export function extraUpdateIgnoreRules(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  source: object,
+  allImages: readonly string[],
+): UpdateIgnoreRule[] {
+  if (!rules?.length) return [];
+  const src = source as { image?: string; build?: unknown };
+  const managed = new Set<string>(["*"]);
+  if (!("build" in src && src.build !== undefined)) {
+    const singleImage =
+      typeof src.image === "string" && src.image.trim()
+        ? src.image.trim()
+        : allImages.length === 1
+          ? allImages[0]
+          : null;
+    if (singleImage) {
+      managed.add(singleImage);
+      managed.add(imageRepo(singleImage));
+    } else {
+      for (const img of allImages) {
+        const target = ignoreTargetForImage(img, allImages);
+        managed.add(img);
+        managed.add(target);
+      }
+    }
+  }
+  return rules
+    .filter((r) => !managed.has(r.image))
+    .map((r) => ({ image: r.image, scope: r.scope }));
+}
+
+/** 概览页展示用的简短忽略状态文案。 */
+export function updateIgnoreSummary(
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+  source?: object,
+  allImages?: readonly string[],
+): string | null {
+  if (!rules?.length) return null;
+  const whole = wholeServiceIgnoreScope(rules, source, allImages);
+  if (whole === "all") return "已忽略全部更新";
+  if (whole === "major" && rules.length === 1) return "已忽略大版本";
+  return `已忽略 ${rules.length} 项`;
+}
+
+/** 校验计划是否仅修改指定服务的配置层且无需高危/宿主机确认（快捷保存前防误操作）。 */
+export function isConfigOnlyServicePlan(
+  plan: {
+    items: readonly { layer: string; address: string }[];
+    needs_confirm?: readonly string[] | null;
+    needs_host?: readonly string[] | null;
+  },
+  serviceName: string,
+): boolean {
+  if (plan.needs_confirm?.length || plan.needs_host?.length) return false;
+  return plan.items.every(
+    (item) => item.layer === "config" && item.address === `service/${serviceName}`,
+  );
 }
