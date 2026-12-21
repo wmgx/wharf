@@ -293,7 +293,6 @@ pub(crate) fn evaluate_candidates(
   }
   let mut out = Vec::new();
   let mut planned = 0usize;
-  let mut hit_limit = false;
 
   for row in input.summaries {
     if row.matched < input.rule.min_hits as usize {
@@ -389,24 +388,21 @@ pub(crate) fn evaluate_candidates(
       }
       AutoBanMode::Auto => {
         if input.active_auto_bans + planned >= input.max_active_bans {
-          if !hit_limit {
-            hit_limit = true;
-            out.push(BanDecision {
-              kind: DecisionKind::SkippedLimit,
-              ip,
-              cidr,
-              scope_kind,
-              scope_target,
-              hosts,
-              hits: row.matched,
-              total: row.total,
-              ttl_secs: Some(ttl_secs),
-              reason: format!(
-                "生效自动封禁已达上限 {} 条，跳过新增",
-                input.max_active_bans
-              ),
-            });
-          }
+          out.push(BanDecision {
+            kind: DecisionKind::SkippedLimit,
+            ip,
+            cidr,
+            scope_kind,
+            scope_target,
+            hosts,
+            hits: row.matched,
+            total: row.total,
+            ttl_secs: Some(ttl_secs),
+            reason: format!(
+              "生效自动封禁已达上限 {} 条，跳过新增",
+              input.max_active_bans
+            ),
+          });
           break;
         }
         if planned >= MAX_PER_ROUND {
@@ -542,14 +538,14 @@ pub(crate) async fn build_protection_context(
 ) -> ProtectionContext {
   let mut server_pub_map = ip_acl::observed_server_public_ips();
   for (name, server) in &snap.world.servers {
-    if let Some(ip) = &server.spec.public_ip {
+    if let Some(ip) = &server.settings.public_ip {
       server_pub_map.insert(name.clone(), ip.clone());
     }
   }
   let server_public_ips: BTreeSet<IpAddr> = server_pub_map
     .values()
     .filter_map(|raw| raw.parse::<IpAddr>().ok())
-    .map(IpAddr::to_canonical)
+    .map(|ip| ip.to_canonical())
     .collect();
 
   let trusted_proxy_nets = crate::source_trust::chain_proxies();
@@ -577,7 +573,7 @@ pub(crate) async fn build_protection_context(
         .filter_map(|src| {
           src.split_whitespace().next()?.parse::<IpAddr>().ok()
         })
-        .map(IpAddr::to_canonical)
+        .map(|ip| ip.to_canonical())
         .collect();
       Ok(rows)
     })
@@ -619,7 +615,7 @@ pub(crate) async fn build_offender_ip(
   let ip = ip_raw.trim().parse::<IpAddr>().ok()?.to_canonical();
   let cfg = state
     .db
-    .call(load_config_from_conn)
+    .call(|c| load_config_from_conn(c))
     .await
     .unwrap_or_default();
   let protection =
@@ -712,7 +708,7 @@ async fn load_active_and_recent(
         .map_err(sql_err)?
         .filter_map(Result::ok)
         .filter_map(|s| s.parse::<IpAddr>().ok())
-        .map(IpAddr::to_canonical)
+        .map(|ip| ip.to_canonical())
         .collect();
       Ok((active.max(0) as usize, recent))
     })
@@ -984,7 +980,8 @@ pub(crate) async fn evaluate_401_from_alert(
     return Vec::new();
   }
   let _guard = SWEEP_LOCK.lock().await;
-  let Ok(cfg) = state.db.call(load_config_from_conn).await else {
+  let Ok(cfg) = state.db.call(|c| load_config_from_conn(c)).await
+  else {
     return Vec::new();
   };
   if cfg.http_401_403.mode == AutoBanMode::Off {
@@ -1032,7 +1029,8 @@ pub(crate) async fn on_login_lockout(
   now: i64,
 ) -> Vec<AlertAutoAction> {
   let ip = ip.to_canonical();
-  let Ok(cfg) = state.db.call(load_config_from_conn).await else {
+  let Ok(cfg) = state.db.call(|c| load_config_from_conn(c)).await
+  else {
     return Vec::new();
   };
   let window_ms =
@@ -1117,7 +1115,7 @@ pub(crate) async fn sweep_once(
     return Ok(());
   }
   let _guard = SWEEP_LOCK.lock().await;
-  let mut cfg = state.db.call(load_config_from_conn).await?;
+  let mut cfg = state.db.call(|c| load_config_from_conn(c)).await?;
   if force_suggest {
     if cfg.http_401_403.mode == AutoBanMode::Auto {
       cfg.http_401_403.mode = AutoBanMode::Suggest;

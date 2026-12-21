@@ -184,7 +184,7 @@ async fn enrich_route_offenders(
     .map(str::to_string);
   let cfg = state
     .db
-    .call(crate::auto_ban::load_config_from_conn)
+    .call(|c| crate::auto_ban::load_config_from_conn(c))
     .await
     .unwrap_or_default();
   let protection = crate::auto_ban::build_protection_context(

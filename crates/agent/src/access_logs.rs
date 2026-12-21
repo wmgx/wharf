@@ -241,7 +241,7 @@ fn scan(
             break 'files;
           }
           let in_window =
-            !job.since.is_some_and(|since| row.ts < since);
+            job.since.is_none_or(|since| row.ts >= since);
           let host_matches = job.host.as_ref().is_none_or(|wanted| {
             row.request.host.eq_ignore_ascii_case(wanted)
           });
