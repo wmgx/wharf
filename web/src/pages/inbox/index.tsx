@@ -6,15 +6,17 @@ import { useActions } from "@/components/actions";
 import { EmptyState } from "@/components/EmptyState";
 import { issueDestination, useIssues } from "@/components/issues";
 import { StatusBadge } from "@/components/StatusBits";
+import { UpgradeDialog } from "@/components/UpgradeDialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useListState } from "@/lib/listState";
+import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
-import type { AlertTarget, AlertsView, Issue } from "@/types";
+import type { AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
 
 type FilterKind = "all" | "error" | "warn" | "update" | "acked";
 
@@ -56,7 +58,7 @@ function alertPath(rule: string, subject: string, isCustom?: boolean): string {
 
 /** 待处理：纯收件箱（全部待处理 / 紧急 / 提醒 / 可更新 / 已确认） */
 export function InboxPage() {
-  const { refresh } = useStatus();
+  const { status, refresh } = useStatus();
   const { guardedNavigate } = useShell();
   const actions = useActions();
   const issues = useIssues();
@@ -68,6 +70,7 @@ export function InboxPage() {
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [ackTargets, setAckTargets] = useState<InboxItem[]>([]);
+  const [upgradeServices, setUpgradeServices] = useState<ServiceView[] | null>(null);
 
   const items: InboxItem[] = useMemo(() => {
     const out: InboxItem[] = [];
@@ -123,9 +126,24 @@ export function InboxPage() {
 
   const selectedItem = items.find((item) => item.id === selected);
   const ackableVisible = filtered.filter((i) => i.alert && !i.acked);
-  const updates = [...new Set(filtered.flatMap(({ issue, acked }) =>
-    !acked && issue?.code === "update_available" && issue.subject?.kind === "service" ? [issue.subject.name] : []
-  ))];
+  const updatableServiceNames = [
+    ...new Set(
+      filtered.flatMap(({ issue, acked }) =>
+        !acked &&
+        (issue?.code === "update_available" || issue?.code === "tag_available") &&
+        issue.subject?.kind === "service"
+          ? [issue.subject.name]
+          : [],
+      ),
+    ),
+  ];
+  const updatableServices = updatableServiceNames
+    .map((n) => status?.services.find((s) => s.name === n))
+    .filter((s): s is ServiceView => Boolean(s));
+  const batchUpgradeCount = buildBatchUpgradeItems(
+    updatableServices,
+    status?.updates?.services,
+  ).length;
 
   const toggleAck = async (targetItem: InboxItem) => {
     if (!targetItem.alert || busy) return;
@@ -230,21 +248,16 @@ export function InboxPage() {
             <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
             检查更新
           </Button>
-          {filter === "update" && updates.length > 0 && (
+          {(filter === "update" || (filter === "all" && updatableServices.length > 1)) && batchUpgradeCount > 0 && (
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="gap-1.5"
-              onClick={() =>
-                actions.plan({
-                  title: `更新 ${updates.length} 个服务`,
-                  changes: updates.map((name) => ({ op: "refresh_images", name })),
-                })
-              }
+              onClick={() => setUpgradeServices(updatableServices)}
             >
               <ArrowUpCircle className="size-3.5" />
-              批量更新 ({updates.length})
+              批量升级 ({updatableServices.length})
             </Button>
           )}
           {filter !== "acked" && ackableVisible.length > 0 && (
@@ -348,6 +361,28 @@ export function InboxPage() {
                     {selectedItem.acked ? "取消确认" : "确认告警"}
                   </Button>
                 )}
+                {selectedItem.issue &&
+                  (selectedItem.issue.code === "update_available" || selectedItem.issue.code === "tag_available") &&
+                  selectedItem.issue.subject?.kind === "service" && (() => {
+                    const targetSvc = status?.services.find(
+                      (s) => s.name === selectedItem.issue!.subject!.name,
+                    );
+                    if (!targetSvc) return null;
+                    return (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setSelected(undefined);
+                          setUpgradeServices([targetSvc]);
+                        }}
+                      >
+                        <ArrowUpCircle className="size-3.5" />
+                        升级
+                      </Button>
+                    );
+                  })()}
                 {selectedItem.issue?.code === "pending_changes" ? (
                   <Button size="sm" onClick={() => {
                     setSelected(undefined);
@@ -370,6 +405,13 @@ export function InboxPage() {
           )}
         </SheetContent>
       </Sheet>
+
+      <UpgradeDialog
+        open={Boolean(upgradeServices)}
+        onOpenChange={(o) => !o && setUpgradeServices(null)}
+        services={upgradeServices ?? []}
+        updates={status?.updates?.services}
+      />
     </div>
   );
 }

@@ -67,6 +67,8 @@ export interface ComposeInfo {
   /** compose 里的服务名，按出现顺序。 */
   services: string[];
   images: string[];
+  /** compose 里每个服务名与镜像的对应关系，按出现顺序。 */
+  serviceImages: { service: string; image: string }[];
   /** 表单预填和原有消费方使用的静态宿主端口列表（只含确定数字端口）。 */
   ports: ComposePort[];
   /** 供风险检测使用的完整端口列表（含端口段、仅容器端口、动态变量与不可解析条目）。 */
@@ -538,6 +540,7 @@ export function parseCompose(text: string): ComposeInfo {
   const info: ComposeInfo = {
     services: [],
     images: [],
+    serviceImages: [],
     ports: [],
     portDetails: [],
     volumes: [],
@@ -628,7 +631,10 @@ export function parseCompose(text: string): ComposeInfo {
     if (!isPlainObject(rawSvc)) continue;
 
     const image = scalarText(rawSvc.image);
-    if (image) info.images.push(image);
+    if (image) {
+      info.images.push(image);
+      info.serviceImages.push({ service, image });
+    }
 
     const containerName = scalarText(rawSvc.container_name);
     if (containerName) {

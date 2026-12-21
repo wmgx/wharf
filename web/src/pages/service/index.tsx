@@ -1,6 +1,5 @@
 import {
   ArrowRightLeftIcon,
-  ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -43,12 +42,17 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ServerTag } from "@/components/common";
+import { UpgradeDialog } from "@/components/UpgradeDialog";
 import { editableServiceSpec } from "@/lib/draft";
-import { orderUpgradeTags, upgradeTagLabel } from "@/lib/serviceUpdates";
+import {
+  buildServiceUpgradeItems,
+  buildUpgradeChanges,
+  serviceUpdateBadge,
+} from "@/lib/serviceUpdates";
 import { openExternal } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { ServiceComposeExport, ServiceSpec, ServiceView } from "@/types";
+import type { Change, ServiceComposeExport, ServiceSpec, ServiceView } from "@/types";
 import { DataTab } from "./data";
 import { ServiceDomainsTab } from "./domains";
 import { HistoryTab } from "./history";
@@ -137,6 +141,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
   const [quickEditOpen, setQuickEditOpen] = useState(false);
   const [deployHookOpen, setDeployHookOpen] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [resetKey, setResetKey] = useState(0);
 
   const editable = useMemo(() => editableServiceSpec(svc.spec), [svc.spec]);
@@ -380,7 +385,15 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                             : st?.actual ?? "未知"
                     }
                   />
-                  {(upd?.newer || Boolean(upd?.tags?.length)) && <Tag tone="info">新版本</Tag>}
+                  {(() => {
+                    const items = buildServiceUpgradeItems(svc, upd);
+                    const badge = serviceUpdateBadge(items);
+                    return badge ? (
+                      <Tag tone="info">
+                        <span title={badge.tooltip}>{badge.text}</span>
+                      </Tag>
+                    ) : null;
+                  })()}
                 </div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
                   {svc.spec.display_name && svc.spec.display_name !== svc.name && (
@@ -429,79 +442,51 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     打开
                   </Button>
                 )}
-                {upd?.newer && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="gap-1.5"
-                    onClick={() =>
-                      actions.plan({
-                        title: `更新 ${svc.name}`,
-                        changes: [{ op: "refresh_images", name: svc.name }],
-                      })
-                    }
-                  >
-                    <UploadIcon className="size-3.5" />
-                    更新
-                  </Button>
-                )}
                 {(() => {
-                  const upgradeTags = orderUpgradeTags(upd?.tags);
-                  if (!upgradeTags.length) return null;
-                  if (upgradeTags.length === 1) {
-                    const t = upgradeTags[0];
+                  const items = buildServiceUpgradeItems(svc, upd);
+                  if (!items.length) return null;
+                  if (items.length === 1 && items[0].options.length === 1) {
+                    const item = items[0];
+                    const opt = item.options[0];
+                    const label =
+                      opt.kind === "refresh"
+                        ? "更新"
+                        : `升级到 ${opt.tag}`;
                     return (
                       <Button
                         type="button"
                         size="sm"
-                        variant={upd?.newer ? "outline" : "default"}
                         className="gap-1.5"
-                        onClick={() =>
+                        onClick={() => {
+                          const changes = buildUpgradeChanges(
+                            [item],
+                            new Set([item.key]),
+                            { [item.key]: opt.value },
+                          ) as Change[];
                           actions.plan({
-                            title: `${svc.name} 升级到 ${t.tag}`,
-                            changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
-                          })
-                        }
+                            title:
+                              opt.kind === "refresh"
+                                ? `更新 ${svc.name}`
+                                : `${svc.name} 升级到 ${opt.tag}`,
+                            changes,
+                          });
+                        }}
                       >
                         <UploadIcon className="size-3.5" />
-                        升级到 {t.tag}
+                        {label}
                       </Button>
                     );
                   }
                   return (
-                    <DropdownMenu modal={false}>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={upd?.newer ? "outline" : "default"}
-                          className="gap-1.5"
-                        >
-                          <UploadIcon className="size-3.5" />
-                          升级版本
-                          <ChevronDownIcon className="size-3.5" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-72 text-body">
-                        {upgradeTags.map((t) => (
-                          <DropdownMenuItem
-                            key={`${t.image}:${t.tag}`}
-                            className="flex flex-col items-start gap-0.5 py-2"
-                            onSelect={() =>
-                              actions.plan({
-                                title: `${svc.name} 升级到 ${t.tag}`,
-                                changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
-                              })
-                            }
-                          >
-                            <span className="font-medium">升级到 {upgradeTagLabel(t)}</span>
-                            <span className="w-full truncate font-mono text-meta text-muted-foreground">
-                              {t.image}
-                            </span>
-                          </DropdownMenuItem>
-                        ))}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="gap-1.5"
+                      onClick={() => setUpgradeOpen(true)}
+                    >
+                      <UploadIcon className="size-3.5" />
+                      {items.length > 1 ? `升级（${items.length}）` : "升级"}
+                    </Button>
                   );
                 })()}
                 {svc.spec.stopped ? (
@@ -724,6 +709,12 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           />
         </TabsContent>
       </Tabs>
+      <UpgradeDialog
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        services={[svc]}
+        updates={status?.updates?.services}
+      />
     </div>
   );
 }

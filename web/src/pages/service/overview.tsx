@@ -22,6 +22,7 @@ import { MetricsPanel } from "@/components/metrics";
 import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
 import { LimitsSuggestDialog } from "./limits-suggest";
+import { buildServiceUpgradeItems, serviceOverviewUpdateText } from "@/lib/serviceUpdates";
 import { useStatus } from "@/status";
 import type {
   PublicServiceBindingView,
@@ -395,7 +396,13 @@ export function ServiceOverviewTab({
             </div>
             <div>
               <dt>版本检查</dt>
-              <dd>{!update ? "未检查" : update.error ? "检查失败" : update.newer || update.tags?.length ? "有新版本" : "已是最新"}</dd>
+              <dd className="text-right wrap-anywhere">
+                {!update
+                  ? "未检查"
+                  : update.error
+                    ? "检查失败"
+                    : serviceOverviewUpdateText(buildServiceUpgradeItems(svc, update))}
+              </dd>
             </div>
           </dl>
         </Card>

@@ -38,6 +38,7 @@ import {
 } from "@/components/fields";
 import { Panel } from "@/components/kit";
 import { bytes } from "@/components/metrics";
+import { Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -829,22 +830,44 @@ function SettingsFields({
               composeInfo.images.filter((i) => !i.includes("@") && !i.includes("$"))
                 .length > 0 && (
                 <div className="divide-y border-t -mx-5 -mb-5 mt-3">
-                  {composeInfo.images
-                    .filter((i) => !i.includes("@") && !i.includes("$"))
-                    .map((image) => {
-                      const imageTags = upgradeTagsForImage(
-                        status?.updates?.services[svc.name]?.tags,
-                        image,
-                      );
-                      return (
-                        <div
-                          key={image}
-                          className="flex items-center justify-between gap-3 px-5 py-2 text-body"
-                        >
-                          <span className="min-w-0 flex-1 font-mono text-meta text-muted-foreground truncate">
+                  {Array.from(
+                    new Set(
+                      composeInfo.images.filter(
+                        (i) => !i.includes("@") && !i.includes("$"),
+                      ),
+                    ),
+                  ).map((image) => {
+                    const svcUpdate = status?.updates?.services[svc.name];
+                    const imageTags = upgradeTagsForImage(svcUpdate?.tags, image);
+                    const hasDigest = Boolean(svcUpdate?.newer_images?.includes(image));
+                    const containers =
+                      composeInfo.services.length > 1
+                        ? Array.from(
+                            new Set(
+                              composeInfo.serviceImages
+                                .filter((entry) => entry.image === image)
+                                .map((entry) => entry.service),
+                            ),
+                          )
+                        : [];
+                    return (
+                      <div
+                        key={image}
+                        className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-5 py-2 text-body"
+                      >
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          {containers.length > 0 && (
+                            <Tag>{containers.join(" / ")}</Tag>
+                          )}
+                          <span
+                            className="min-w-0 flex-1 font-mono text-meta text-muted-foreground truncate"
+                            title={image}
+                          >
                             {image}
                           </span>
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          {hasDigest && <Tag tone="info">同标签更新</Tag>}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
                             {imageTags.length === 1 && (
                               <Button
                                 type="button"

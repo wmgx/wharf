@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { orderUpgradeTags, upgradeTagLabel } from "@/lib/serviceUpdates";
+import { orderUpgradeTags, serviceImageContainers, upgradeTagLabel } from "@/lib/serviceUpdates";
 import { useStatus } from "@/status";
 import type { AlertAckView, AlertTarget, Issue } from "@/types";
 
@@ -136,6 +136,8 @@ export function IssueRow({ issue }: { issue: Issue }) {
   const subject = issue.subject;
   const { path, label } = issueDestination(issue);
   const tags = subject ? orderUpgradeTags(status?.updates?.services[subject.name]?.tags) : [];
+  const svc = subject?.kind === "service" ? status?.services.find((s) => s.name === subject.name) : undefined;
+  const imgContainers = svc ? serviceImageContainers(svc) : null;
   return (
     <Row className="items-start">
       <Icon className={`mt-0.5 size-4 shrink-0 ${color}`} />
@@ -157,16 +159,21 @@ export function IssueRow({ issue }: { issue: Issue }) {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-72 text-body">
-            {tags.map((t) => (
-              <DropdownMenuItem
-                key={`${t.image}:${t.tag}`}
-                className="flex flex-col items-start gap-0.5 py-2"
-                onSelect={() => actions.plan({ title: `${subject.name} 升级到 ${t.tag}`, changes: [{ op: "retag_image", name: subject.name, image: t.image, tag: t.tag }] })}
-              >
-                <span className="font-medium">升级到 {upgradeTagLabel(t)}</span>
-                <span className="w-full truncate font-mono text-meta text-muted-foreground">{t.image}</span>
-              </DropdownMenuItem>
-            ))}
+            {tags.map((t) => {
+              const who = imgContainers?.multi ? imgContainers.map.get(t.image) : undefined;
+              return (
+                <DropdownMenuItem
+                  key={`${t.image}:${t.tag}`}
+                  className="flex flex-col items-start gap-0.5 py-2"
+                  onSelect={() => actions.plan({ title: `${subject.name} 升级到 ${t.tag}`, changes: [{ op: "retag_image", name: subject.name, image: t.image, tag: t.tag }] })}
+                >
+                  <span className="font-medium">
+                    {who?.length ? `${who.join("/")} · ` : ""}升级到 {upgradeTagLabel(t)}
+                  </span>
+                  <span className="w-full truncate font-mono text-meta text-muted-foreground">{t.image}</span>
+                </DropdownMenuItem>
+              );
+            })}
           </DropdownMenuContent>
         </DropdownMenu>
       ) : issue.code === "agent_outdated" && subject ? (
