@@ -655,10 +655,23 @@ impl Client {
     path: &str,
     timeout: Duration,
   ) -> CliResult<reqwest::Response> {
-    let req = self
+    self.download_response_with_range(path, timeout, None).await
+  }
+
+  pub(crate) async fn download_response_with_range(
+    &self,
+    path: &str,
+    timeout: Duration,
+    range_start: Option<u64>,
+  ) -> CliResult<reqwest::Response> {
+    let mut req = self
       .http
       .get(format!("{}{path}", self.endpoint))
       .timeout(timeout);
+    if let Some(offset) = range_start.filter(|&o| o > 0) {
+      req = req
+        .header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    }
     let req = match &self.token {
       Some(token) => req.bearer_auth(token),
       None => req,
@@ -683,18 +696,36 @@ impl Client {
     &self,
     path: &str,
     timeout: Duration,
+    on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+  ) -> CliResult<()> {
+    self
+      .download_with_progress(path, timeout, None, on_chunk)
+      .await
+  }
+
+  pub async fn download_with_progress(
+    &self,
+    path: &str,
+    timeout: Duration,
+    label: Option<&str>,
     mut on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
   ) -> CliResult<()> {
     let mut resp = self.download_response(path, timeout).await?;
     let expected = resp.content_length();
+    let progress = match label {
+      Some(label) => crate::progress::Progress::new(label, expected),
+      None => crate::progress::Progress::disabled(),
+    };
     let mut received = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
       ApiError::internal(format!("下载中断：{}", e.without_url()))
     })? {
       received += chunk.len() as u64;
+      progress.add(chunk.len() as u64);
       on_chunk(&chunk)
         .map_err(|e| ApiError::internal(format!("写入失败：{e}")))?;
     }
+    progress.finish();
     if expected.is_some_and(|n| received != n) {
       return Err(
         ApiError::internal(
@@ -771,6 +802,8 @@ impl Client {
         ApiError::invalid("导出文件格式或 SHA-256 无效").into(),
       );
     }
+    let progress =
+      crate::progress::Progress::new("导出控制面灾备包", Some(size));
     let mut received = 0;
     let mut digest = Sha256::new();
     while let Some(chunk) =
@@ -780,10 +813,12 @@ impl Client {
       if received > size {
         return Err(ApiError::internal("导出文件长度不符").into());
       }
+      progress.add(chunk.len() as u64);
       digest.update(&chunk);
       on_chunk(&chunk)
         .map_err(|e| ApiError::internal(format!("写入失败：{e}")))?;
     }
+    progress.finish();
     if received != size || hex::encode(digest.finalize()) != sha256 {
       return Err(
         ApiError::internal("导出文件长度或 SHA-256 校验失败").into(),
@@ -1064,16 +1099,50 @@ impl Client {
     path: &str,
     bytes: Vec<u8>,
   ) -> CliResult<T> {
-    self
-      .send(
-        self
-          .http
-          .put(format!("{}{path}", self.endpoint))
-          .header("content-type", "application/gzip")
-          .timeout(Duration::from_secs(30 * 60))
-          .body(bytes),
-      )
-      .await
+    self.put_bytes_with_progress(path, bytes, None).await
+  }
+
+  pub async fn put_bytes_with_progress<T: DeserializeOwned>(
+    &self,
+    path: &str,
+    bytes: Vec<u8>,
+    label: Option<&str>,
+  ) -> CliResult<T> {
+    let total = bytes.len() as u64;
+    let progress = match label {
+      Some(label) => {
+        crate::progress::Progress::new(label, Some(total))
+      }
+      None => crate::progress::Progress::disabled(),
+    };
+    let req = self
+      .http
+      .put(format!("{}{path}", self.endpoint))
+      .header("content-type", "application/gzip")
+      .header(reqwest::header::CONTENT_LENGTH, total)
+      .timeout(Duration::from_secs(30 * 60));
+    let req = if progress.is_enabled() {
+      const CHUNK: usize = 64 * 1024;
+      let progress_stream = progress.clone();
+      let stream = futures_util::stream::unfold(
+        (bytes, 0usize, progress_stream),
+        |(bytes, offset, progress)| async move {
+          if offset >= bytes.len() {
+            return None;
+          }
+          let end = (offset + CHUNK).min(bytes.len());
+          let chunk = bytes[offset..end].to_vec();
+          progress.add(chunk.len() as u64);
+          Some((Ok::<_, io::Error>(chunk), (bytes, end, progress)))
+        },
+      );
+      req.body(reqwest::Body::wrap_stream(stream))
+    } else {
+      req.body(bytes)
+    };
+    let res = self.send(req).await;
+    progress.finish();
+    res
   }
 
   pub async fn delete<T: DeserializeOwned>(

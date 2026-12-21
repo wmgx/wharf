@@ -329,8 +329,13 @@ pub async fn download(
   );
   if output.as_deref() == Some("-") {
     let mut stdout = std::io::stdout();
-    c.download(&url, DOWNLOAD_TIMEOUT, |b| stdout.write_all(b))
-      .await?;
+    c.download_with_progress(
+      &url,
+      DOWNLOAD_TIMEOUT,
+      Some("下载文件"),
+      |b| stdout.write_all(b),
+    )
+    .await?;
     return stdout.flush().map_err(|e| {
       ApiError::internal(format!("写入失败：{e}")).into()
     });
@@ -370,15 +375,20 @@ pub(crate) async fn download_to(
   let mut staged: Option<(File, PathBuf)> = None;
   let mut size = 0;
   let result = c
-    .download(url, DOWNLOAD_TIMEOUT, |chunk| {
-      if staged.is_none() {
-        staged = Some(create_download_temp(target)?);
-      }
-      let (file, _) = staged.as_mut().unwrap();
-      file.write_all(chunk)?;
-      size += chunk.len() as u64;
-      Ok(())
-    })
+    .download_with_progress(
+      url,
+      DOWNLOAD_TIMEOUT,
+      Some("下载文件"),
+      |chunk| {
+        if staged.is_none() {
+          staged = Some(create_download_temp(target)?);
+        }
+        let (file, _) = staged.as_mut().unwrap();
+        file.write_all(chunk)?;
+        size += chunk.len() as u64;
+        Ok(())
+      },
+    )
     .await;
   if let Err(e) = result {
     if let Some((file, tmp)) = staged {
@@ -465,13 +475,14 @@ pub async fn upload(
   let bytes = read_upload_file(local)?;
   let size = bytes.len() as u64;
   let v: Value = c
-    .put_bytes(
+    .put_bytes_with_progress(
       &format!(
         "/api/services/{}/files?path={}",
         seg(name),
         seg(path)
       ),
       bytes,
+      Some("上传文件"),
     )
     .await?;
   out(j, &v, |_| {

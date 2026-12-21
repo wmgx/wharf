@@ -634,7 +634,13 @@ async fn upload_packed(
     if verbose {
       eprintln!("上传到控制面");
     }
-    let _: Value = c.put_bytes(&path, packed.bytes).await?;
+    let _: Value = c
+      .put_bytes_with_progress(
+        &path,
+        packed.bytes,
+        Some("上传代码包"),
+      )
+      .await?;
   }
   Ok(packed.sha256)
 }
@@ -931,6 +937,8 @@ pub async fn pull_code(
         tmp.0.display()
       ))
     })?;
+  let progress =
+    crate::progress::Progress::new("下载代码包", expected_len);
   let mut hasher = Sha256::new();
   let mut received = 0u64;
   while let Some(chunk) = resp.chunk().await.map_err(|e| {
@@ -938,10 +946,12 @@ pub async fn pull_code(
   })? {
     hasher.update(&chunk);
     received += chunk.len() as u64;
+    progress.add(chunk.len() as u64);
     file
       .write_all(&chunk)
       .map_err(|e| ApiError::internal(format!("写入失败：{e}")))?;
   }
+  progress.finish();
   file
     .flush()
     .map_err(|e| ApiError::internal(format!("刷新写入失败：{e}")))?;

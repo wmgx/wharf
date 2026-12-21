@@ -17,12 +17,13 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+flate2 = "=1.1.10"
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 libc = "0.2"
 wharf-pack.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+reqwest = { workspace = true, features = ["stream", "socks", "system-proxy", "http2"] }
 rpassword = "7"
 schemars.workspace = true
 serde.workspace = true

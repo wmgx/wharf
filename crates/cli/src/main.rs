@@ -54,6 +54,7 @@ mod plan_cmd;
 mod preview;
 mod print;
 mod probe;
+mod progress;
 mod protection;
 mod proxy;
 mod public_service;
@@ -3407,6 +3408,7 @@ async fn main() {
   if cli.page_size.is_some() || cli.changed.is_some() {
     cli.json = true;
   }
+  print::set_json(cli.json);
   if let Some(reason) = &cli.reason {
     let _ = client::REASON.set(reason.clone());
   }

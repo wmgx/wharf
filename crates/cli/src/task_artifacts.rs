@@ -72,8 +72,13 @@ pub async fn run(
   );
   if target == Path::new("-") {
     let mut stdout = std::io::stdout();
-    c.download(&url, DOWNLOAD_TIMEOUT, |data| stdout.write_all(data))
-      .await?;
+    c.download_with_progress(
+      &url,
+      DOWNLOAD_TIMEOUT,
+      Some("下载产物"),
+      |data| stdout.write_all(data),
+    )
+    .await?;
     return stdout
       .flush()
       .map_err(|_| ApiError::internal("写入标准输出失败").into());

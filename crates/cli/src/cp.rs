@@ -100,9 +100,10 @@ pub(crate) async fn run(
   }
   let data = if let Some((server, path)) = from {
     let mut data = Vec::new();
-    c.download(
+    c.download_with_progress(
       &endpoint(server, path),
       Duration::from_secs(600),
+      Some("下载远程文件"),
       |chunk| {
         if data.len().saturating_add(chunk.len()) > LIMIT {
           return Err(std::io::Error::other(
@@ -121,7 +122,13 @@ pub(crate) async fn run(
   let size = data.len();
   let sha256 = hex::encode(Sha256::digest(&data));
   if let Some((server, path)) = to {
-    let _: Value = c.put_bytes(&endpoint(server, path), data).await?;
+    let _: Value = c
+      .put_bytes_with_progress(
+        &endpoint(server, path),
+        data,
+        Some("上传远程文件"),
+      )
+      .await?;
   } else {
     local_write(Path::new(target), &data)?;
   }

@@ -1,14 +1,20 @@
 //! CLI 自己：`whoami`、`self-update`、`commands --changes`。
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+  io::Read,
+  path::PathBuf,
+  time::{Duration, Instant},
+};
 
+use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wharf_api_types::{ApiError, ErrorCode};
 
 use crate::{
-  client::{CliResult, Client},
+  client::{CliError, CliResult, Client},
   commands::out,
+  progress::{Progress, human_bytes},
   view::cache_dir,
 };
 
@@ -16,8 +22,18 @@ const MINE: &str = env!("WHARF_CLI_BUILD");
 /// 控制面太旧、`/api/version` 里没有下载前缀时用。
 const DEFAULT_RELEASES: &str =
   "https://github.com/wmgx/wharf/releases/download";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECT_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const RELAY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const SKILL_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RESUME_ATTEMPTS: usize = 3;
+const MAX_RAW_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GZ_BYTES: u64 = 64 * 1024 * 1024;
+/// 有控制面中转兜底时，前 12 秒给直连慢启动留足观察期，之后持续低于 64 KiB/s 且剩余超过 90 秒就切中转。
+const SLOW_GRACE: Duration = Duration::from_secs(12);
+const MIN_DIRECT_BPS: u64 = 64 * 1024;
+const SLOW_ETA_SECS: u64 = 90;
 
 pub async fn whoami(c: &Client, j: bool) -> CliResult<()> {
   let me: Value = c.get("/api/whoami").await?;
@@ -115,36 +131,465 @@ fn executable(bytes: &[u8]) -> bool {
   MAGICS.iter().any(|m| bytes.starts_with(m))
 }
 
-async fn fetch_binary(url: &str) -> CliResult<Vec<u8>> {
-  let failed = |reason: String| -> crate::client::CliError {
-    ApiError::new(
-      ErrorCode::Internal,
-      format!("下载 {url} 失败：{reason}"),
+#[derive(Debug)]
+enum FetchError {
+  NotFound,
+  Slow(String),
+  Failed(String),
+  Tampered(ApiError),
+}
+
+impl FetchError {
+  fn summary(&self) -> &str {
+    match self {
+      Self::NotFound => "HTTP 404",
+      Self::Slow(reason) | Self::Failed(reason) => reason,
+      Self::Tampered(err) => &err.message,
+    }
+  }
+}
+
+fn redact_credentials(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(scheme_end) = rest.find("://") {
+    let after = scheme_end + 3;
+    out.push_str(&rest[..after]);
+    rest = &rest[after..];
+    let authority_end = rest
+      .find(|c: char| {
+        c.is_whitespace()
+          || matches!(c, '/' | '?' | '#' | ')' | ']' | '"' | '\'')
+      })
+      .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some((_, host)) = authority.rsplit_once('@') {
+      out.push_str("***@");
+      out.push_str(host);
+    } else {
+      out.push_str(authority);
+    }
+    rest = &rest[authority_end..];
+  }
+  out.push_str(rest);
+  out
+}
+
+fn reqwest_reason(e: &reqwest::Error) -> String {
+  use std::error::Error as _;
+  let mut parts = vec![e.without_url().to_string()];
+  let mut cur = e.source();
+  while let Some(src) = cur {
+    let text = src.to_string();
+    if !text.is_empty() && !parts.iter().any(|p| p == &text) {
+      parts.push(text);
+    }
+    cur = src.source();
+  }
+  redact_credentials(&parts.join("："))
+}
+
+/// 解析 `Content-Range: bytes <start>-<end>/<total|*>`，返回 `(start, total)`。
+fn parse_content_range(
+  raw: Option<&str>,
+) -> Option<(u64, Option<u64>)> {
+  let raw = raw?.trim().strip_prefix("bytes ")?;
+  let (range, total) = raw.split_once('/')?;
+  let (start, _) = range.split_once('-')?;
+  let start = start.trim().parse::<u64>().ok()?;
+  let total = if total.trim() == "*" {
+    None
+  } else {
+    Some(total.trim().parse::<u64>().ok()?)
+  };
+  Some((start, total))
+}
+
+fn should_abort_slow(
+  elapsed: Duration,
+  received: u64,
+  total: Option<u64>,
+) -> bool {
+  if elapsed < SLOW_GRACE {
+    return false;
+  }
+  let secs = elapsed.as_secs_f64();
+  if secs <= 0.0 {
+    return false;
+  }
+  let bps = (received as f64 / secs) as u64;
+  if bps >= MIN_DIRECT_BPS {
+    return false;
+  }
+  match total {
+    Some(t) if t > received => {
+      bps == 0 || (t - received) / bps > SLOW_ETA_SECS
+    }
+    Some(_) => false,
+    None => true,
+  }
+}
+
+fn decode_if_gzip(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+  if !bytes.starts_with(&[0x1f, 0x8b]) {
+    return Ok(bytes);
+  }
+  let mut dec = GzDecoder::new(bytes.as_slice());
+  let mut out = Vec::new();
+  let mut buf = [0u8; 64 * 1024];
+  loop {
+    let n = dec
+      .read(&mut buf)
+      .map_err(|e| format!("解压 gzip 失败：{e}"))?;
+    if n == 0 {
+      break;
+    }
+    if n as u64 > MAX_RAW_BYTES - out.len() as u64 {
+      return Err("解压后的文件超过大小上限".into());
+    }
+    out.extend_from_slice(&buf[..n]);
+  }
+  Ok(out)
+}
+
+fn verify_downloaded(
+  bytes: Vec<u8>,
+  expected: &str,
+) -> Result<Vec<u8>, FetchError> {
+  let raw = decode_if_gzip(bytes).map_err(FetchError::Failed)?;
+  if !executable(&raw) {
+    return Err(FetchError::Failed("下载到的不是可执行文件".into()));
+  }
+  match verify_sha256(&raw, expected) {
+    Ok(()) => Ok(raw),
+    Err(CliError::Api(err)) => Err(FetchError::Tampered(err)),
+    Err(CliError::Exit(_)) => {
+      Err(FetchError::Failed("校验和验证失败".into()))
+    }
+  }
+}
+
+async fn download_http_with_resume(
+  http: &reqwest::Client,
+  url: &str,
+  max_bytes: u64,
+  allow_slow_abort: bool,
+  progress: &Progress,
+) -> Result<Vec<u8>, FetchError> {
+  let mut buf: Vec<u8> = Vec::new();
+  let mut total: Option<u64> = None;
+  let mut last_err = String::new();
+  let started = Instant::now();
+
+  for attempt in 0..MAX_RESUME_ATTEMPTS {
+    let resuming = !buf.is_empty();
+    let mut req = http.get(url);
+    if resuming {
+      req = req.header(
+        reqwest::header::RANGE,
+        format!("bytes={}-", buf.len()),
+      );
+    }
+    let mut resp = match req.send().await {
+      Ok(r) => r,
+      Err(e) => {
+        last_err = reqwest_reason(&e);
+        if attempt + 1 < MAX_RESUME_ATTEMPTS {
+          tokio::time::sleep(Duration::from_secs(1)).await;
+          continue;
+        }
+        return Err(FetchError::Failed(last_err));
+      }
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+      return Err(FetchError::NotFound);
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT && resuming {
+      let range_header = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok());
+      match parse_content_range(range_header) {
+        Some((start, range_total)) if start == buf.len() as u64 => {
+          total = range_total.or_else(|| {
+            resp.content_length().map(|len| buf.len() as u64 + len)
+          });
+        }
+        _ => {
+          buf.clear();
+          progress.set(0);
+          last_err = "服务端返回的断点续传区间无效".into();
+          if attempt + 1 < MAX_RESUME_ATTEMPTS {
+            continue;
+          }
+          return Err(FetchError::Failed(last_err));
+        }
+      }
+    } else if status == reqwest::StatusCode::OK {
+      buf.clear();
+      progress.set(0);
+      total = resp.content_length();
+    } else {
+      last_err = format!("HTTP {}", status.as_u16());
+      if status.is_server_error() && attempt + 1 < MAX_RESUME_ATTEMPTS
+      {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        continue;
+      }
+      return Err(FetchError::Failed(last_err));
+    }
+    if total.is_some_and(|t| t > max_bytes) {
+      return Err(FetchError::Failed("下载文件超过大小上限".into()));
+    }
+    progress.set_total(total);
+
+    let mut interrupted = false;
+    loop {
+      match resp.chunk().await {
+        Ok(Some(chunk)) => {
+          if chunk.len() as u64 > max_bytes - buf.len() as u64 {
+            return Err(FetchError::Failed(
+              "下载文件超过大小上限".into(),
+            ));
+          }
+          buf.extend_from_slice(&chunk);
+          progress.add(chunk.len() as u64);
+          if allow_slow_abort
+            && should_abort_slow(
+              started.elapsed(),
+              buf.len() as u64,
+              total,
+            )
+          {
+            let bps = (buf.len() as f64
+              / started.elapsed().as_secs_f64().max(1.0))
+              as u64;
+            return Err(FetchError::Slow(format!(
+              "下载过慢（约 {}/s）",
+              human_bytes(bps)
+            )));
+          }
+        }
+        Ok(None) => break,
+        Err(e) => {
+          last_err = reqwest_reason(&e);
+          interrupted = true;
+          break;
+        }
+      }
+    }
+    if !interrupted
+      && total
+        .is_none_or(|expected_len| buf.len() as u64 == expected_len)
+    {
+      return Ok(buf);
+    }
+    if !interrupted {
+      last_err = "连接提前关闭，文件未下载完整".into();
+    }
+    if attempt + 1 < MAX_RESUME_ATTEMPTS {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+  }
+  Err(FetchError::Failed(last_err))
+}
+
+async fn fetch_direct_binary(
+  http: &reqwest::Client,
+  base_url: &str,
+  expected: &str,
+  allow_slow_abort: bool,
+  progress: &Progress,
+) -> Result<Vec<u8>, FetchError> {
+  let gz_url = format!("{base_url}.gz");
+  match download_http_with_resume(
+    http,
+    &gz_url,
+    MAX_GZ_BYTES,
+    allow_slow_abort,
+    progress,
+  )
+  .await
+  {
+    Ok(bytes) => return verify_downloaded(bytes, expected),
+    Err(FetchError::NotFound) => {}
+    Err(err) => return Err(err),
+  }
+  let bytes = download_http_with_resume(
+    http,
+    base_url,
+    MAX_RAW_BYTES,
+    allow_slow_abort,
+    progress,
+  )
+  .await?;
+  verify_downloaded(bytes, expected)
+}
+
+async fn download_relay_with_resume(
+  c: &Client,
+  platform: &str,
+  expected: &str,
+  progress: &Progress,
+) -> CliResult<Vec<u8>> {
+  let path = format!("/api/cli/bin/{platform}?gzip=1");
+  let mut buf: Vec<u8> = Vec::new();
+  let mut total: Option<u64> = None;
+  let mut last_err: Option<CliError> = None;
+
+  for attempt in 0..MAX_RESUME_ATTEMPTS {
+    let resuming = !buf.is_empty();
+    let mut resp = match c
+      .download_response_with_range(
+        &path,
+        DOWNLOAD_TIMEOUT,
+        resuming.then_some(buf.len() as u64),
+      )
+      .await
+    {
+      Ok(r) => r,
+      Err(err) => {
+        last_err = Some(err);
+        if attempt + 1 < MAX_RESUME_ATTEMPTS {
+          tokio::time::sleep(Duration::from_secs(1)).await;
+          continue;
+        }
+        return Err(last_err.unwrap());
+      }
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::PARTIAL_CONTENT && resuming {
+      let range_header = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok());
+      match parse_content_range(range_header) {
+        Some((start, range_total)) if start == buf.len() as u64 => {
+          total = range_total.or_else(|| {
+            resp.content_length().map(|len| buf.len() as u64 + len)
+          });
+        }
+        _ => {
+          buf.clear();
+          progress.set(0);
+          last_err = Some(
+            ApiError::internal("控制面返回的续传区间无效").into(),
+          );
+          if attempt + 1 < MAX_RESUME_ATTEMPTS {
+            continue;
+          }
+          return Err(last_err.unwrap());
+        }
+      }
+    } else {
+      buf.clear();
+      progress.set(0);
+      total = resp.content_length();
+    }
+    if total.is_some_and(|t| t > MAX_RAW_BYTES) {
+      return Err(ApiError::internal("中转文件超过大小上限").into());
+    }
+    progress.set_total(total);
+
+    let mut interrupted = false;
+    loop {
+      match tokio::time::timeout(RELAY_READ_TIMEOUT, resp.chunk())
+        .await
+      {
+        Ok(Ok(Some(chunk))) => {
+          if chunk.len() as u64 > MAX_RAW_BYTES - buf.len() as u64 {
+            return Err(
+              ApiError::internal("中转文件超过大小上限").into(),
+            );
+          }
+          buf.extend_from_slice(&chunk);
+          progress.add(chunk.len() as u64);
+        }
+        Ok(Ok(None)) => break,
+        Ok(Err(e)) => {
+          last_err = Some(
+            ApiError::internal(format!(
+              "控制面中转下载中断：{}",
+              reqwest_reason(&e)
+            ))
+            .into(),
+          );
+          interrupted = true;
+          break;
+        }
+        Err(_) => {
+          last_err = Some(
+            ApiError::new(
+              ErrorCode::Timeout,
+              "控制面中转读取数据超时",
+            )
+            .into(),
+          );
+          interrupted = true;
+          break;
+        }
+      }
+    }
+    if !interrupted
+      && total
+        .is_none_or(|expected_len| buf.len() as u64 == expected_len)
+    {
+      return match verify_downloaded(buf, expected) {
+        Ok(raw) => Ok(raw),
+        Err(FetchError::Tampered(err)) => Err(err.into()),
+        Err(err) => {
+          Err(ApiError::internal(err.summary().to_string()).into())
+        }
+      };
+    }
+    if !interrupted {
+      last_err = Some(
+        ApiError::internal("控制面中转连接提前断开，文件未下完")
+          .into(),
+      );
+    }
+    if attempt + 1 < MAX_RESUME_ATTEMPTS {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+  }
+  Err(last_err.unwrap_or_else(|| {
+    ApiError::internal("控制面中转下载失败").into()
+  }))
+}
+
+fn direct_client() -> CliResult<reqwest::Client> {
+  reqwest::Client::builder()
+    .connect_timeout(CONNECT_TIMEOUT)
+    .read_timeout(DIRECT_READ_TIMEOUT)
+    .timeout(DOWNLOAD_TIMEOUT)
+    .user_agent("wharf-cli")
+    .build()
+    .map_err(|e| {
+      ApiError::internal(format!("初始化下载客户端失败：{e}")).into()
+    })
+}
+
+fn direct_failure_error(url: &str, err: FetchError) -> CliError {
+  match err {
+    FetchError::Tampered(api_err) => api_err.into(),
+    FetchError::NotFound => ApiError::new(
+      ErrorCode::NotFound,
+      format!("下载 {url} 失败：HTTP 404"),
     )
     .with_hint("这个构建的 CLI 可能还在 CI 里打包，过几分钟再试")
-    .into()
-  };
-  let http = reqwest::Client::builder()
-    .connect_timeout(Duration::from_secs(15))
-    .timeout(DOWNLOAD_TIMEOUT)
-    .build()
-    .map_err(|e| failed(e.to_string()))?;
-  let resp = http
-    .get(url)
-    .send()
-    .await
-    .map_err(|e| failed(e.without_url().to_string()))?;
-  if !resp.status().is_success() {
-    return Err(failed(format!("HTTP {}", resp.status().as_u16())));
+    .into(),
+    FetchError::Slow(reason) | FetchError::Failed(reason) => {
+      ApiError::new(
+        ErrorCode::Internal,
+        format!("下载 {url} 失败：{reason}"),
+      )
+      .with_hint(
+        "检查本机网络或代理，也可设置 WHARF_CLI_RELEASES 指定镜像源后重试",
+      )
+      .into()
+    }
   }
-  let bytes = resp
-    .bytes()
-    .await
-    .map_err(|e| failed(e.without_url().to_string()))?;
-  if !executable(&bytes) {
-    return Err(failed("下载到的不是可执行文件".into()));
-  }
-  Ok(bytes.to_vec())
 }
 
 /// 写到同目录的临时文件再改名，换到一半出错也不会留下坏的 wharf。
@@ -264,18 +709,66 @@ pub async fn self_update_data(
       json!({"updated": false, "build": MINE, "skill": skill, "warnings": warnings}),
     );
   }
-  let releases = v["cli_releases"]
-    .as_str()
+  let env_releases = std::env::var("WHARF_CLI_RELEASES")
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+  let releases = env_releases
+    .as_deref()
+    .or_else(|| v["cli_releases"].as_str())
     .unwrap_or(DEFAULT_RELEASES)
     .trim_end_matches('/');
+  let relay_enabled = v["cli_relay"].as_bool().unwrap_or(false);
   let (os, arch) = platform()?;
   let expected = required_sha256(&v, &target, os, arch)?;
   let url = format!("{releases}/build-{target}/wharf-{os}-{arch}");
   if !j {
     println!("下载 wharf 构建 {target}（{os}-{arch}）");
   }
-  let bytes = fetch_binary(&url).await?;
-  verify_sha256(&bytes, expected)?;
+  let http = direct_client()?;
+  let progress = Progress::new(format!("下载 wharf {target}"), None);
+  let (bytes, source) = match fetch_direct_binary(
+    &http,
+    &url,
+    expected,
+    relay_enabled,
+    &progress,
+  )
+  .await
+  {
+    Ok(bytes) => (bytes, "direct"),
+    Err(direct_err) if relay_enabled => {
+      progress.clear();
+      if !j && !crate::print::is_quiet() {
+        eprintln!(
+          "直连下载失败（{}），改从控制面中转下载",
+          direct_err.summary()
+        );
+      }
+      progress.set_label(format!("控制面中转 wharf {target}"));
+      progress.set(0);
+      progress.set_total(None);
+      match download_relay_with_resume(
+        c,
+        &format!("{os}-{arch}"),
+        expected,
+        &progress,
+      )
+      .await
+      {
+        Ok(bytes) => (bytes, "relay"),
+        Err(relay_err) => {
+          progress.finish();
+          return Err(relay_err);
+        }
+      }
+    }
+    Err(direct_err) => {
+      progress.finish();
+      return Err(direct_failure_error(&url, direct_err));
+    }
+  };
+  progress.finish();
   save_snapshot(&crate::describe::commands(&[]));
   let exe = replace_exe(&bytes)?;
   let skill = update_skill(c).await;
@@ -285,6 +778,7 @@ pub async fn self_update_data(
     "updated": true,
     "from": MINE,
     "build": target,
+    "source": source,
     "path": exe.display().to_string(),
     "skill": skill,
     "changes": changes,
@@ -763,4 +1257,191 @@ fn changes_compat_between_legacy_expanded_and_factored_apply_args() {
   let next_diff = changes(&factored, &next);
   assert_eq!(next_diff["changed"], json!([]));
   assert_eq!(next_diff["apply_args_added"], json!(["--wait-lock"]));
+}
+
+#[test]
+fn download_helpers_guard_slow_speed_range_and_credentials() {
+  assert!(!should_abort_slow(
+    Duration::from_secs(5),
+    1024,
+    Some(10_000_000)
+  ));
+  assert!(should_abort_slow(
+    Duration::from_secs(15),
+    150 * 1024,
+    Some(10_000_000)
+  ));
+  assert!(!should_abort_slow(
+    Duration::from_secs(15),
+    1_500 * 1024,
+    Some(10_000_000)
+  ));
+  assert!(!should_abort_slow(
+    Duration::from_secs(15),
+    9_900_000,
+    Some(10_000_000)
+  ));
+  assert_eq!(
+    parse_content_range(Some("bytes 12-99/100")),
+    Some((12, Some(100)))
+  );
+  assert_eq!(
+    parse_content_range(Some("bytes 5-9/*")),
+    Some((5, None))
+  );
+  assert_eq!(parse_content_range(Some("invalid")), None);
+  assert_eq!(
+    redact_credentials(
+      "connect http://user:secret@127.0.0.1:8118 failed"
+    ),
+    "connect http://***@127.0.0.1:8118 failed"
+  );
+}
+
+#[tokio::test]
+async fn direct_resumes_gzip_falls_back_raw_and_relay_works() {
+  use std::io::Write;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let payload =
+    b"\xcf\xfa\xed\xfe-wharf-self-update-fixture-binary".to_vec();
+  let expected = hex::encode(Sha256::digest(&payload));
+  let mut enc = flate2::write::GzEncoder::new(
+    Vec::new(),
+    flate2::Compression::fast(),
+  );
+  enc.write_all(&payload).unwrap();
+  let gz = enc.finish().unwrap();
+
+  let listener =
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let gz_srv = gz.clone();
+  let raw_srv = payload.clone();
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      let mut req = Vec::new();
+      while !req.ends_with(b"\r\n\r\n") && req.len() < 8192 {
+        let Ok(b) = sock.read_u8().await else { break };
+        req.push(b);
+      }
+      let text = String::from_utf8_lossy(&req);
+      let path = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_ascii_whitespace().nth(1))
+        .unwrap_or_default();
+      let range_start = text.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("range")
+          .then(|| {
+            v.trim()
+              .strip_prefix("bytes=")?
+              .strip_suffix('-')?
+              .parse::<usize>()
+              .ok()
+          })
+          .flatten()
+      });
+      match path {
+        "/build-r1/wharf-macos-arm64.gz" => match range_start {
+          None => {
+            let cut = 12.min(gz_srv.len());
+            let head = format!(
+              "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+              gz_srv.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&gz_srv[..cut]).await;
+          }
+          Some(offset) if offset < gz_srv.len() => {
+            let body = &gz_srv[offset..];
+            let head = format!(
+              "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+              body.len(),
+              offset,
+              gz_srv.len() - 1,
+              gz_srv.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+          }
+          _ => {
+            let _ = sock
+              .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              .await;
+          }
+        },
+        "/build-r2/wharf-linux-amd64" => {
+          let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            raw_srv.len()
+          );
+          let _ = sock.write_all(head.as_bytes()).await;
+          let _ = sock.write_all(&raw_srv).await;
+        }
+        "/api/cli/bin/macos-arm64?gzip=1" => {
+          let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz_srv.len()
+          );
+          let _ = sock.write_all(head.as_bytes()).await;
+          let _ = sock.write_all(&gz_srv).await;
+        }
+        _ => {
+          let _ = sock
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        }
+      }
+    }
+  });
+
+  let http = reqwest::Client::builder()
+    .no_proxy()
+    .timeout(Duration::from_secs(10))
+    .build()
+    .unwrap();
+  let progress = Progress::disabled();
+
+  // 1. 优先拉 .gz，并在半途断连后按 Range 续传成功。
+  let resumed = fetch_direct_binary(
+    &http,
+    &format!("http://{addr}/build-r1/wharf-macos-arm64"),
+    &expected,
+    false,
+    &progress,
+  )
+  .await
+  .unwrap();
+  assert_eq!(resumed, payload);
+
+  // 2. .gz 返回 404 时回退拉裸二进制。
+  let raw = fetch_direct_binary(
+    &http,
+    &format!("http://{addr}/build-r2/wharf-linux-amd64"),
+    &expected,
+    false,
+    &progress,
+  )
+  .await
+  .unwrap();
+  assert_eq!(raw, payload);
+
+  // 3. 控制面中转下载解压并校验通过。
+  let client = Client::test_endpoint(format!("http://{addr}"));
+  let relayed = download_relay_with_resume(
+    &client,
+    "macos-arm64",
+    &expected,
+    &progress,
+  )
+  .await
+  .unwrap();
+  assert_eq!(relayed, payload);
+
+  server.abort();
 }

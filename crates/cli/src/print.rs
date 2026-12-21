@@ -14,6 +14,8 @@ use wharf_api_types::{
 
 static QUIET: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);
+static JSON_MODE: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_quiet(quiet: bool) {
   QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
@@ -21,6 +23,14 @@ pub fn set_quiet(quiet: bool) {
 
 pub fn is_quiet() -> bool {
   QUIET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_json(json: bool) {
+  JSON_MODE.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_json() -> bool {
+  JSON_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn quiet_unsupported() -> ApiError {
