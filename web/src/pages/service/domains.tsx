@@ -22,9 +22,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { openExternal } from "@/lib/utils";
+import { isPrimaryServiceRoute, isSelectablePrimaryRoute } from "@/lib/serviceDomains";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
-import type { RouteView } from "@/types";
+import type { RouteView, ServiceView } from "@/types";
 import type { AppAccountView } from "@/types.gen";
 
 function accessShort(r: RouteView): string {
@@ -37,18 +38,38 @@ function accessShort(r: RouteView): string {
 }
 
 export function ServiceDomainsTab({
-  service,
+  svc,
   routes,
   shares,
   onAddRoute,
   onOpenRoute,
 }: {
-  service: string;
+  svc: ServiceView;
   routes: RouteView[];
   shares: RouteView[];
   onAddRoute: () => void;
   onOpenRoute: (hostname: string) => void;
 }) {
+  const service = svc.name;
+  const selectablePrimaryCount = useMemo(
+    () => routes.filter(isSelectablePrimaryRoute).length,
+    [routes],
+  );
+  const setPrimaryDomain = (hostname?: string) => {
+    actions.plan({
+      title: hostname ? `将 ${hostname} 设为 ${svc.name} 的主域名` : `取消 ${svc.name} 的主域名`,
+      changes: [
+        {
+          op: "upsert_service",
+          name: svc.name,
+          spec: {
+            ...svc.spec,
+            primary_domain: hostname,
+          },
+        },
+      ],
+    });
+  };
   const [params, setParams] = useSearchParams();
   const { status } = useStatus();
   const actions = useActions();
@@ -237,6 +258,8 @@ export function ServiceDomainsTab({
                 const certDays = cert
                   ? Math.floor((new Date(cert).getTime() - Date.now()) / 86400000)
                   : null;
+                const isPrimary = isPrimaryServiceRoute(r, svc.spec.primary_domain);
+                const canPromote = selectablePrimaryCount > 1 && !isPrimary && isSelectablePrimaryRoute(r);
                 return (
                   <SectionRow
                     key={r.id}
@@ -245,6 +268,7 @@ export function ServiceDomainsTab({
                       <>
                         <StatusDot tone={dotTone} />
                         <span className="font-medium truncate">{r.spec.hostname}</span>
+                        {isPrimary && <Tag tone="info">主域名</Tag>}
                         <Tag>{accessShort(r)}</Tag>
                         {r.spec.internal && <Tag>内网</Tag>}
                       </>
@@ -278,6 +302,17 @@ export function ServiceDomainsTab({
                     }
                     aside={
                       <>
+                        {canPromote && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="text-muted-foreground"
+                            onClick={() => setPrimaryDomain(r.spec.hostname)}
+                          >
+                            设为主域名
+                          </Button>
+                        )}
                         {r.url && (
                           <Button
                             type="button"

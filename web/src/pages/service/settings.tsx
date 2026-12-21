@@ -57,6 +57,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cleanHow, howOf, type BuildHow } from "@/lib/build-how";
+import { isSelectablePrimaryRoute, serviceRegularRoutes } from "@/lib/serviceDomains";
 import { upgradeTagLabel, upgradeTagsForImage } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { cronText } from "@/pages/tasks/model";
@@ -653,7 +654,7 @@ function SettingsFields({
 
   const sections: AnchorSection[] = [
     { id: "svc-sec-source", label: isImage ? "镜像" : isCompose ? "compose.yaml" : "代码", dirty: dirty(["source"]) },
-    { id: "svc-sec-basic", label: "基础信息", dirty: dirty(["display_name", "group", "hidden"]) },
+    { id: "svc-sec-basic", label: "基础信息", dirty: dirty(["display_name", "group", "hidden", "primary_domain"]) },
     { id: "svc-sec-net", label: "端口与网络", dirty: dirty(["ports", "lan", "use_egress"]) },
     { id: "svc-sec-env", label: "环境变量", dirty: dirty(["container", "env"]) },
     { id: "svc-sec-files", label: "配置文件", dirty: dirty(["files"]) },
@@ -1013,6 +1014,27 @@ function SettingsFields({
                 aria-label="在首页默认隐藏"
               />
             </Line>
+            {(() => {
+              const domainChoices = serviceRegularRoutes(status, svc).filter(isSelectablePrimaryRoute);
+              if (domainChoices.length < 2 && !draft.primary_domain) return null;
+              return (
+                <Line label="主域名">
+                  <AppSelect
+                    ariaLabel="主域名"
+                    className="w-60"
+                    value={draft.primary_domain ?? "__none__"}
+                    onValueChange={(v) => set({ primary_domain: v === "__none__" ? undefined : v })}
+                    options={[
+                      { value: "__none__", label: "默认（首个域名）" },
+                      ...domainChoices.map((r) => ({
+                        value: r.spec.hostname,
+                        label: r.spec.hostname,
+                      })),
+                    ]}
+                  />
+                </Line>
+              );
+            })()}
           </Panel>
         </section>
 

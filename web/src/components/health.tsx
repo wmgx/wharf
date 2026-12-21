@@ -1,4 +1,5 @@
 import { Tip } from "@/components/kit";
+import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import type { CheckStatus, RouteDiagnosis, ServiceData, ServiceView, Status } from "@/types";
 import { Dot, serviceTone, type Tone } from "./common";
 
@@ -37,7 +38,7 @@ export function routeTone(d?: RouteDiagnosis): { tone: Tone; text: string; detai
 export function serviceTruth(svc: ServiceView, status: Status | null | undefined): { tone: Tone; text: string; detail?: string } {
   const base = serviceTone(svc);
   if (svc.spec.stopped) return base;
-  const hosts = status?.routes.filter((r) => r.spec.service === svc.name).map((r) => r.spec.hostname) ?? [];
+  const hosts = serviceRegularRoutes(status, svc).map((r) => r.spec.hostname);
   for (const h of hosts) {
     const t = routeTone(diagnosisOf(status, h));
     if (t.tone === "bad") return { tone: "bad", text: hosts.length > 1 ? `打不开 · ${h}` : "打不开", detail: t.detail ?? undefined };

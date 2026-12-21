@@ -14,6 +14,7 @@ import { isShare, shareExpired } from "@/components/share-list";
 import { Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { normalizeHost } from "@/lib/serviceDomains";
 import { useShell } from "@/store/shell-store";
 import type { RouteView, Status } from "@/types";
 
@@ -24,6 +25,7 @@ interface DomainRow {
   hostname: string;
   route?: RouteView;
   edge?: string;
+  primary?: boolean;
   share?: boolean;
   expired?: boolean;
   certDays?: number;
@@ -74,6 +76,7 @@ export function DomainList({
           key: `r:${route.spec.hostname}`,
           hostname: route.spec.hostname,
           route,
+          primary: Boolean(route.primary),
           share,
           expired: share && shareExpired(route),
           certDays,
@@ -86,6 +89,7 @@ export function DomainList({
         key: `e:${app.name}:${hostname}`,
         hostname,
         edge: app.name,
+        primary: Boolean(app.spec.primary_domain) && normalizeHost(app.spec.primary_domain) === normalizeHost(hostname),
       })),
     );
 
@@ -179,6 +183,7 @@ export function DomainList({
           >
             {r.hostname}
           </span>
+          {r.primary && <Tag tone="info">主域名</Tag>}
           {r.edge && <Tag>边缘</Tag>}
           {r.share && <Tag tone="info">临时分享</Tag>}
           {r.route?.on_backup && (

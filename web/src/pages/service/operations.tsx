@@ -18,6 +18,8 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { isSelectablePrimaryRoute, serviceRegularRoutes } from "@/lib/serviceDomains";
+import { useStatus } from "@/status";
 import type {
   DeployHookView,
   RepairView,
@@ -35,16 +37,20 @@ export function QuickRenameGroupDialog({
   onClose: () => void;
 }) {
   const actions = useActions();
+  const { status } = useStatus();
   const [displayName, setDisplayName] = useState(svc.spec.display_name ?? "");
   const [group, setGroup] = useState(svc.spec.group ?? "");
   const [hidden, setHidden] = useState(Boolean(svc.spec.hidden));
+  const [primaryDomain, setPrimaryDomain] = useState(svc.spec.primary_domain ?? "");
+  const domainChoices = serviceRegularRoutes(status, svc).filter(isSelectablePrimaryRoute);
 
   useEffect(() => {
     if (!open) return;
     setDisplayName(svc.spec.display_name ?? "");
     setGroup(svc.spec.group ?? "");
     setHidden(Boolean(svc.spec.hidden));
-  }, [open, svc.spec.display_name, svc.spec.group, svc.spec.hidden]);
+    setPrimaryDomain(svc.spec.primary_domain ?? "");
+  }, [open, svc.spec.display_name, svc.spec.group, svc.spec.hidden, svc.spec.primary_domain]);
 
   const submit = () => {
     onClose();
@@ -59,6 +65,7 @@ export function QuickRenameGroupDialog({
             display_name: displayName.trim() || undefined,
             group: group.trim() || undefined,
             hidden: hidden || undefined,
+            primary_domain: primaryDomain.trim() || undefined,
           },
         },
       ],
@@ -88,6 +95,23 @@ export function QuickRenameGroupDialog({
               onChange={(e) => setGroup(e.target.value)}
             />
           </Field>
+          {(domainChoices.length > 1 || Boolean(primaryDomain)) && (
+            <Field label="主域名" htmlFor="svc-quick-primary-domain">
+              <AppSelect
+                id="svc-quick-primary-domain"
+                ariaLabel="主域名"
+                value={primaryDomain || "__none__"}
+                onValueChange={(v) => setPrimaryDomain(v === "__none__" ? "" : v)}
+                options={[
+                  { value: "__none__", label: "默认（首个域名）" },
+                  ...domainChoices.map((r) => ({
+                    value: r.spec.hostname,
+                    label: r.spec.hostname,
+                  })),
+                ]}
+              />
+            </Field>
+          )}
           <label className="flex items-center gap-2 text-body cursor-pointer">
             <Checkbox
               checked={hidden}

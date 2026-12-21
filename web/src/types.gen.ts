@@ -1336,6 +1336,10 @@ export interface EdgeAppSpec {
   env?: Record<string, string>;
   kind: EdgeKind;
   /**
+   * 主域名：边缘应用绑定多个自定义域名时优先展示的域名。
+   */
+  primary_domain?: string | null;
+  /**
    * 厂商那边的脚本名 / 项目名。不填时等于边缘应用的名字。
    */
   project?: string | null;
@@ -3724,6 +3728,10 @@ export interface RouteView {
    */
   on_backup?: boolean;
   /**
+   * 是否为所属服务的主域名。
+   */
+  primary?: boolean;
+  /**
    * 最近一次域名体检的 HTTP(S) 结果和连续失败次数；还没检查过时为空。
    */
   probe?: ProbeView | null;
@@ -4240,6 +4248,10 @@ export interface ServiceSpec {
   networks?: Record<string, NetworkAttachment>;
   port_checks?: Record<string, PortCheckSpec>;
   ports?: PortSpec[];
+  /**
+   * 主域名：服务有多个域名时优先展示的域名。
+   */
+  primary_domain?: string | null;
   pull_policy?: ImagePullMode | null;
   restart_schedule?: RestartSchedule | null;
   self_refs?: boolean;

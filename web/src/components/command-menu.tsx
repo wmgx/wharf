@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
 import { usePoll } from "@/api";
+import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import { useStatus } from "@/status";
 import type { SecretView, TaskView } from "@/types";
 import { useTheme } from "@/theme";
@@ -112,22 +113,26 @@ export function CommandMenu({ onLogout }: { onLogout: () => void }) {
           </CommandGroup>
           <CommandSeparator />
           <CommandGroup heading="服务">
-            {services.map((s) => (
-              <CommandItem
-                key={s.name}
-                value={`服务 ${s.name} ${s.spec.server}`}
-                onSelect={() => run(() => nav(`/services/${s.name}`))}
-              >
-                <BoxIcon />
-                {s.name}
-                <span className="text-xs text-muted-foreground">
-                  {s.spec.server}
-                </span>
-                <CommandShortcut>
-                  <Dot tone={serviceTone(s).tone} />
-                </CommandShortcut>
-              </CommandItem>
-            ))}
+            {services.map((s) => {
+              const svcRoutes = serviceRegularRoutes(status, s);
+              const primaryHost = svcRoutes[0]?.spec.hostname;
+              return (
+                <CommandItem
+                  key={s.name}
+                  value={`服务 ${s.name} ${s.spec.display_name ?? ""} ${s.spec.server} ${svcRoutes.map((r) => r.spec.hostname).join(" ")}`}
+                  onSelect={() => run(() => nav(`/services/${s.name}`))}
+                >
+                  <BoxIcon />
+                  {s.name}
+                  <span className="truncate text-xs text-muted-foreground">
+                    {primaryHost ? `${s.spec.server} · ${primaryHost}` : s.spec.server}
+                  </span>
+                  <CommandShortcut>
+                    <Dot tone={serviceTone(s).tone} />
+                  </CommandShortcut>
+                </CommandItem>
+              );
+            })}
             {status?.servers.map((s) => (
               <CommandItem
                 key={`server-${s.name}`}
@@ -155,13 +160,15 @@ export function CommandMenu({ onLogout }: { onLogout: () => void }) {
             {(status?.routes ?? []).map((r) => (
               <CommandItem
                 key={`route-${r.spec.hostname}`}
-                value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""}`}
+                value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""} ${r.primary ? "主域名" : ""}`}
                 onSelect={() => run(() => nav(`/domains?open=${encodeURIComponent(r.spec.hostname)}`))}
               >
                 <GlobeIcon />
                 <span className="truncate">{r.spec.hostname}</span>
                 <span className="text-xs text-muted-foreground">
-                  {r.spec.service ? `域名 · ${r.spec.service}` : "域名"}
+                  {r.spec.service
+                    ? `${r.primary ? "主域名" : "域名"} · ${r.spec.service}`
+                    : "域名"}
                 </span>
               </CommandItem>
             ))}

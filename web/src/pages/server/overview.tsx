@@ -7,6 +7,7 @@ import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import type { HostInfo, ServerView, Status } from "@/types";
 import { ResourceNote } from "../service/note";
 import { GoogleServer } from "./cloud";
@@ -251,6 +252,7 @@ export function Overview({
               <div className="divide-y px-5 pb-2">
                 {services.map((s) => {
                   const st = serviceTone(s);
+                  const primaryHost = serviceRegularRoutes(status, s)[0]?.spec.hostname;
                   return (
                     <Link
                       key={s.name}
@@ -262,6 +264,9 @@ export function Overview({
                         <span className="truncate font-mono font-medium">{s.name}</span>
                         {s.spec.display_name && s.spec.display_name !== s.name && (
                           <span className="truncate text-meta text-muted-foreground">{s.spec.display_name}</span>
+                        )}
+                        {primaryHost && (
+                          <span className="truncate font-mono text-meta text-muted-foreground">{primaryHost}</span>
                         )}
                       </span>
                       <span className="shrink-0 text-meta text-muted-foreground">{st.text}</span>

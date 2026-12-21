@@ -263,6 +263,7 @@ export interface RouteView {
   url: string;
   probe?: ProbeView;
   on_backup?: boolean;
+  primary?: boolean;
 }
 
 /** 域名探测（控制面每 5 分钟一次）。 */
@@ -298,6 +299,8 @@ export interface EdgeAppSpec {
   env?: Record<string, string>;
   /** 绑定的自定义域名，不经过网关。 */
   domains?: string[];
+  /** 主域名：绑定多个自定义域名时优先展示。 */
+  primary_domain?: string | null;
 }
 
 export interface EdgeLive {

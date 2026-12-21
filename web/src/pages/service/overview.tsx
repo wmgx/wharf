@@ -23,6 +23,7 @@ import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
 import { LimitsSuggestDialog } from "./limits-suggest";
 import { buildServiceUpgradeItems, serviceOverviewUpdateText } from "@/lib/serviceUpdates";
+import { isPrimaryServiceRoute } from "@/lib/serviceDomains";
 import { useStatus } from "@/status";
 import type {
   PublicServiceBindingView,
@@ -295,18 +296,31 @@ export function ServiceOverviewTab({
               <dt>访问地址</dt>
               <dd>
                 {routes.length ? (
-                  <span className="flex flex-col items-end">
+                  <span className="flex flex-col items-end gap-0.5">
                     {routes.slice(0, 3).map((route) => (
-                      <a
-                        key={route.spec.hostname}
-                        className="truncate max-w-48 text-body text-primary hover:underline"
-                        href={route.url}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {route.spec.hostname}
-                      </a>
+                      <span key={route.spec.hostname} className="inline-flex max-w-full items-center justify-end gap-1.5">
+                        {routes.length > 1 && isPrimaryServiceRoute(route, svc.spec.primary_domain) && (
+                          <Tag tone="info">主</Tag>
+                        )}
+                        <a
+                          className="truncate max-w-48 text-body text-primary hover:underline"
+                          href={route.url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {route.spec.hostname}
+                        </a>
+                      </span>
                     ))}
+                    {routes.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={() => onTab("domains")}
+                        className="text-meta text-muted-foreground hover:text-foreground hover:underline cursor-pointer"
+                      >
+                        还有 {routes.length - 3} 个
+                      </button>
+                    )}
                   </span>
                 ) : (
                   <span className="text-muted-foreground">只在内网</span>

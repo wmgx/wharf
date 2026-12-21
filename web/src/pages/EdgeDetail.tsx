@@ -37,6 +37,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { normalizeHost, primaryEdgeUrl, sortEdgeDomains } from "@/lib/serviceDomains";
 import { openExternal } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
@@ -114,9 +115,23 @@ function EdgeDetailBody({
   }, [app.name]);
 
   const live = app.live;
-  const openUrl =
-    live?.url ??
-    (app.spec.domains?.[0] ? `https://${app.spec.domains[0]}` : "");
+  const sortedDomains = sortEdgeDomains(app.spec.domains, app.spec.primary_domain);
+  const openUrl = primaryEdgeUrl(app) ?? "";
+  const setEdgePrimary = (host?: string) => {
+    actions.plan({
+      title: host ? `将 ${host} 设为 ${app.name} 的主域名` : `取消 ${app.name} 的主域名`,
+      changes: [
+        {
+          op: "upsert_edge_app",
+          name: app.name,
+          spec: {
+            ...app.spec,
+            primary_domain: host,
+          },
+        },
+      ],
+    });
+  };
 
   const redeploy = async () => {
     setBusy(true);
@@ -424,41 +439,72 @@ function EdgeDetailBody({
           </Button>
         </div>
         <Panel>
-          {(app.spec.domains ?? []).length === 0 ? (
+          {sortedDomains.length === 0 ? (
             <div className="p-4">
               <Empty>未绑定自定义域名</Empty>
             </div>
           ) : (
             <Rows limit={30}>
-              {(app.spec.domains ?? []).map((host) => (
-                <Row key={host}>
-                  <span className="font-mono text-body flex-1">{host}</span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() =>
-                      actions.plan({
-                        title: `移除域名 ${host}`,
-                        changes: [
-                          {
-                            op: "upsert_edge_app",
-                            name: app.name,
-                            spec: {
-                              ...app.spec,
-                              domains: (app.spec.domains ?? []).filter(
-                                (d) => d !== host,
-                              ),
+              {sortedDomains.map((host) => {
+                const isPrimary =
+                  Boolean(app.spec.primary_domain) &&
+                  normalizeHost(app.spec.primary_domain) === normalizeHost(host);
+                return (
+                  <Row key={host}>
+                    <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                      <span className="truncate font-mono text-body">{host}</span>
+                      {isPrimary && <Tag tone="info">主域名</Tag>}
+                    </span>
+                    {sortedDomains.length > 1 && !isPrimary && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="text-muted-foreground"
+                        onClick={() => setEdgePrimary(host)}
+                      >
+                        设为主域名
+                      </Button>
+                    )}
+                    {isPrimary && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="text-muted-foreground"
+                        onClick={() => setEdgePrimary(undefined)}
+                      >
+                        取消主域名
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        actions.plan({
+                          title: `移除域名 ${host}`,
+                          changes: [
+                            {
+                              op: "upsert_edge_app",
+                              name: app.name,
+                              spec: {
+                                ...app.spec,
+                                domains: (app.spec.domains ?? []).filter(
+                                  (d) => d !== host,
+                                ),
+                                primary_domain: isPrimary ? undefined : app.spec.primary_domain,
+                              },
                             },
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    解绑
-                  </Button>
-                </Row>
-              ))}
+                          ],
+                        })
+                      }
+                    >
+                      解绑
+                    </Button>
+                  </Row>
+                );
+              })}
             </Rows>
           )}
         </Panel>
