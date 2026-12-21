@@ -188,7 +188,7 @@ pub async fn api_bin(
   headers: HeaderMap,
 ) -> Response {
   if let Err(err) = auth.require(Perm::Read) {
-    return AppError(err).into_response();
+    return err.into_response();
   }
   serve_bin(&s, &platform, query.want_gzip(), &headers, None).await
 }

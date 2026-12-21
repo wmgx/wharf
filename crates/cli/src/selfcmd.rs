@@ -175,9 +175,10 @@ fn redact_credentials(text: &str) -> String {
   out
 }
 
-fn reqwest_reason(e: &reqwest::Error) -> String {
+fn reqwest_reason(e: reqwest::Error) -> String {
   use std::error::Error as _;
-  let mut parts = vec![e.without_url().to_string()];
+  let e = e.without_url();
+  let mut parts = vec![e.to_string()];
   let mut cur = e.source();
   while let Some(src) = cur {
     let text = src.to_string();
@@ -277,7 +278,6 @@ async fn download_http_with_resume(
   progress: &Progress,
 ) -> Result<Vec<u8>, FetchError> {
   let mut buf: Vec<u8> = Vec::new();
-  let mut total: Option<u64> = None;
   let mut last_err = String::new();
   let started = Instant::now();
 
@@ -293,7 +293,7 @@ async fn download_http_with_resume(
     let mut resp = match req.send().await {
       Ok(r) => r,
       Err(e) => {
-        last_err = reqwest_reason(&e);
+        last_err = reqwest_reason(e);
         if attempt + 1 < MAX_RESUME_ATTEMPTS {
           tokio::time::sleep(Duration::from_secs(1)).await;
           continue;
@@ -305,16 +305,18 @@ async fn download_http_with_resume(
     if status == reqwest::StatusCode::NOT_FOUND {
       return Err(FetchError::NotFound);
     }
-    if status == reqwest::StatusCode::PARTIAL_CONTENT && resuming {
+    let total = if status == reqwest::StatusCode::PARTIAL_CONTENT
+      && resuming
+    {
       let range_header = resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok());
       match parse_content_range(range_header) {
         Some((start, range_total)) if start == buf.len() as u64 => {
-          total = range_total.or_else(|| {
+          range_total.or_else(|| {
             resp.content_length().map(|len| buf.len() as u64 + len)
-          });
+          })
         }
         _ => {
           buf.clear();
@@ -329,7 +331,7 @@ async fn download_http_with_resume(
     } else if status == reqwest::StatusCode::OK {
       buf.clear();
       progress.set(0);
-      total = resp.content_length();
+      resp.content_length()
     } else {
       last_err = format!("HTTP {}", status.as_u16());
       if status.is_server_error() && attempt + 1 < MAX_RESUME_ATTEMPTS
@@ -338,7 +340,7 @@ async fn download_http_with_resume(
         continue;
       }
       return Err(FetchError::Failed(last_err));
-    }
+    };
     if total.is_some_and(|t| t > max_bytes) {
       return Err(FetchError::Failed("下载文件超过大小上限".into()));
     }
@@ -373,7 +375,7 @@ async fn download_http_with_resume(
         }
         Ok(None) => break,
         Err(e) => {
-          last_err = reqwest_reason(&e);
+          last_err = reqwest_reason(e);
           interrupted = true;
           break;
         }
@@ -435,7 +437,6 @@ async fn download_relay_with_resume(
 ) -> CliResult<Vec<u8>> {
   let path = format!("/api/cli/bin/{platform}?gzip=1");
   let mut buf: Vec<u8> = Vec::new();
-  let mut total: Option<u64> = None;
   let mut last_err: Option<CliError> = None;
 
   for attempt in 0..MAX_RESUME_ATTEMPTS {
@@ -459,34 +460,35 @@ async fn download_relay_with_resume(
       }
     };
     let status = resp.status();
-    if status == reqwest::StatusCode::PARTIAL_CONTENT && resuming {
-      let range_header = resp
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok());
-      match parse_content_range(range_header) {
-        Some((start, range_total)) if start == buf.len() as u64 => {
-          total = range_total.or_else(|| {
-            resp.content_length().map(|len| buf.len() as u64 + len)
-          });
-        }
-        _ => {
-          buf.clear();
-          progress.set(0);
-          last_err = Some(
-            ApiError::internal("控制面返回的续传区间无效").into(),
-          );
-          if attempt + 1 < MAX_RESUME_ATTEMPTS {
-            continue;
+    let total =
+      if status == reqwest::StatusCode::PARTIAL_CONTENT && resuming {
+        let range_header = resp
+          .headers()
+          .get(reqwest::header::CONTENT_RANGE)
+          .and_then(|v| v.to_str().ok());
+        match parse_content_range(range_header) {
+          Some((start, range_total)) if start == buf.len() as u64 => {
+            range_total.or_else(|| {
+              resp.content_length().map(|len| buf.len() as u64 + len)
+            })
           }
-          return Err(last_err.unwrap());
+          _ => {
+            buf.clear();
+            progress.set(0);
+            last_err = Some(
+              ApiError::internal("控制面返回的续传区间无效").into(),
+            );
+            if attempt + 1 < MAX_RESUME_ATTEMPTS {
+              continue;
+            }
+            return Err(last_err.unwrap());
+          }
         }
-      }
-    } else {
-      buf.clear();
-      progress.set(0);
-      total = resp.content_length();
-    }
+      } else {
+        buf.clear();
+        progress.set(0);
+        resp.content_length()
+      };
     if total.is_some_and(|t| t > MAX_RAW_BYTES) {
       return Err(ApiError::internal("中转文件超过大小上限").into());
     }
@@ -511,7 +513,7 @@ async fn download_relay_with_resume(
           last_err = Some(
             ApiError::internal(format!(
               "控制面中转下载中断：{}",
-              reqwest_reason(&e)
+              reqwest_reason(e)
             ))
             .into(),
           );
