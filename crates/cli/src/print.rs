@@ -631,8 +631,9 @@ pub fn status(s: &Status) {
         continue;
       }
       println!(
-        "  {}  →  {}:{}  经 {}（上游 {}）",
+        "  {}{}  →  {}:{}  经 {}（上游 {}）",
         r.url,
+        if r.primary { "（主域名）" } else { "" },
         r.spec.service,
         r.spec.port.as_deref().unwrap_or("默认端口"),
         r.live_gateway

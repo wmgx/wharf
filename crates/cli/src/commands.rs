@@ -3500,6 +3500,9 @@ async fn service(
           if let Some(group) = &s.spec.group {
             extra.push_str(&format!("  [组:{group}]"));
           }
+          if let Some(primary) = &s.spec.primary_domain {
+            extra.push_str(&format!("  [主域名:{primary}]"));
+          }
           if s.spec.hidden {
             extra.push_str("  [隐藏]");
           }
@@ -3726,6 +3729,8 @@ async fn service(
       unset_group,
       hidden,
       no_hidden,
+      primary_domain,
+      unset_primary_domain,
       apply,
     } => {
       let base = format!("/api/services/{}", seg(&name));
@@ -3734,7 +3739,9 @@ async fn service(
         || group.is_some()
         || unset_group
         || hidden
-        || no_hidden)
+        || no_hidden
+        || primary_domain.is_some()
+        || unset_primary_domain)
       {
         apply.check_read_only()?;
         let view: ServiceView = c.get(&base).await?;
@@ -3743,6 +3750,7 @@ async fn service(
           "display_name": view.spec.display_name,
           "group": view.spec.group,
           "hidden": view.spec.hidden,
+          "primary_domain": view.spec.primary_domain,
         });
         out(j, &summary, |_| {
           println!("服务：{}", view.name);
@@ -3757,6 +3765,14 @@ async fn service(
           println!(
             "隐藏：{}",
             if view.spec.hidden { "是" } else { "否" }
+          );
+          println!(
+            "主域名：{}",
+            view
+              .spec
+              .primary_domain
+              .as_deref()
+              .unwrap_or("（未设置）")
           );
         });
         return Ok(());
@@ -3776,6 +3792,11 @@ async fn service(
         spec.hidden = true;
       } else if no_hidden {
         spec.hidden = false;
+      }
+      if unset_primary_domain {
+        spec.primary_domain = None;
+      } else if let Some(domain) = primary_domain {
+        spec.primary_domain = Some(domain);
       }
       changes(
         c,
@@ -4821,6 +4842,7 @@ async fn service(
             display_name: None,
             group: None,
             hidden: false,
+            primary_domain: None,
           }
         }
       };
@@ -6731,6 +6753,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
               } else {
                 ""
               }
+              + if r.primary { "（主域名）" } else { "" }
               + if r.spec.disabled {
                 "（已停用）"
               } else {
@@ -6813,6 +6836,8 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       tls_cert,
       tls_key,
       unset_tls_cert,
+      primary,
+      no_primary,
       apply,
     } => {
       let host = wharf_api_types::normalize_host(&hostname);
@@ -6821,44 +6846,83 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         .await?
         .into_iter()
         .find(|r| r.spec.hostname == host);
+      let has_route_edits = service.is_some()
+        || upstream.is_some()
+        || redirect.is_some()
+        || redirect_status.is_some()
+        || unset_redirect_status
+        || default_path.is_some()
+        || unset_default_path
+        || port.is_some()
+        || unset_port
+        || gateway.is_some()
+        || backup_gateway.is_some()
+        || unset_backup_gateway
+        || failover_minutes.is_some()
+        || no_failover_minutes
+        || dns_ttl.is_some()
+        || no_dns_ttl
+        || dns.is_some()
+        || auth
+        || no_auth
+        || tunnel_origin.is_some()
+        || unset_tunnel_origin
+        || !paths.is_empty()
+        || !add_path.is_empty()
+        || !rm_path.is_empty()
+        || no_paths
+        || !add_path_redirect.is_empty()
+        || !rm_path_redirect.is_empty()
+        || clear_path_redirects
+        || tunnel
+        || no_tunnel
+        || internal
+        || no_internal
+        || protection.has_edits()
+        || tls_cert.is_some()
+        || tls_key.is_some()
+        || unset_tls_cert;
       if let Some(old) = &mut old
-        && !(service.is_some()
-          || upstream.is_some()
-          || redirect.is_some()
-          || redirect_status.is_some()
-          || unset_redirect_status
-          || default_path.is_some()
-          || unset_default_path
-          || port.is_some()
-          || unset_port
-          || gateway.is_some()
-          || backup_gateway.is_some()
-          || unset_backup_gateway
-          || failover_minutes.is_some()
-          || no_failover_minutes
-          || dns_ttl.is_some()
-          || no_dns_ttl
-          || dns.is_some()
-          || auth
-          || no_auth
-          || tunnel_origin.is_some()
-          || unset_tunnel_origin
-          || !paths.is_empty()
-          || !add_path.is_empty()
-          || !rm_path.is_empty()
-          || no_paths
-          || !add_path_redirect.is_empty()
-          || !rm_path_redirect.is_empty()
-          || clear_path_redirects
-          || tunnel
-          || no_tunnel
-          || internal
-          || no_internal
-          || protection.has_edits()
-          || tls_cert.is_some()
-          || tls_key.is_some()
-          || unset_tls_cert)
+        && !has_route_edits
       {
+        if primary || no_primary {
+          if old.spec.service.is_empty() {
+            return Err(
+              ApiError::invalid("只有指向服务的路由才能设为主域名")
+                .into(),
+            );
+          }
+          let target_service = old.spec.service.clone();
+          let mut svc_spec = c
+            .get::<ServiceView>(&format!(
+              "/api/services/{}",
+              seg(&target_service)
+            ))
+            .await?
+            .spec;
+          if primary {
+            svc_spec.primary_domain = Some(host);
+          } else if svc_spec.primary_domain.as_deref()
+            == Some(host.as_str())
+          {
+            svc_spec.primary_domain = None;
+          }
+          return changes(
+            c,
+            vec![Change::UpsertService {
+              no_defaults: false,
+              name: target_service,
+              spec: svc_spec,
+              adopt: None,
+              pins: None,
+              commit: None,
+              migrate: None,
+            }],
+            apply,
+            j,
+          )
+          .await;
+        }
         apply.check_read_only()?;
         wharf_api_types::filter_note(
           &mut old.note,
@@ -6942,16 +7006,44 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         spec.tunnel_origin = tunnel_origin;
       }
       protection.set(&mut spec);
-      changes(
-        c,
-        vec![Change::UpsertRoute {
-          spec,
-          basic_auth: None,
-        }],
-        apply,
-        j,
-      )
-      .await
+      let target_service = spec.service.clone();
+      let target_host = spec.hostname.clone();
+      let mut plan_changes = vec![Change::UpsertRoute {
+        spec,
+        basic_auth: None,
+      }];
+      if primary || no_primary {
+        if target_service.is_empty() {
+          return Err(
+            ApiError::invalid("只有指向服务的路由才能设为主域名")
+              .into(),
+          );
+        }
+        let mut svc_spec = c
+          .get::<ServiceView>(&format!(
+            "/api/services/{}",
+            seg(&target_service)
+          ))
+          .await?
+          .spec;
+        if primary {
+          svc_spec.primary_domain = Some(target_host);
+        } else if svc_spec.primary_domain.as_deref()
+          == Some(target_host.as_str())
+        {
+          svc_spec.primary_domain = None;
+        }
+        plan_changes.push(Change::UpsertService {
+          no_defaults: false,
+          name: target_service,
+          spec: svc_spec,
+          adopt: None,
+          pins: None,
+          commit: None,
+          migrate: None,
+        });
+      }
+      changes(c, plan_changes, apply, j).await
     }
     RouteCmd::Sso {
       name,

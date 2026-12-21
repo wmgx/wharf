@@ -229,6 +229,16 @@ pub fn validate_app(
       )));
     }
   }
+  if let Some(primary) = &spec.primary_domain
+    && !spec.domains.iter().any(|d| d == primary)
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "边缘应用 {name} 的主域名 {primary} 不在已绑定的自定义域名列表中"
+      ))
+      .with_hint("请先绑定该自定义域名，或清空主域名设置"),
+    );
+  }
   if !spec.routes.is_empty() && spec.kind != EdgeKind::Worker {
     return Err(
       ApiError::invalid(format!(

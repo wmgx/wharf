@@ -491,6 +491,7 @@ fn materialize_service(
     display_name: None,
     group: None,
     hidden: false,
+    primary_domain: None,
   })
 }
 
