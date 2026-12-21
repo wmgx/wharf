@@ -678,9 +678,7 @@ pub async fn discovery(
   ))
 }
 
-pub async fn jwks() -> Result<Response, AppError> {
-  let ring = signer_ring()?;
-  let now = now_ms();
+fn jwks_value_from_ring(ring: &OidcKeyRing, now: i64) -> Value {
   let mut keys = vec![json!({
     "kty": "RSA",
     "use": "sig",
@@ -701,7 +699,29 @@ pub async fn jwks() -> Result<Response, AppError> {
       "e": prev.e,
     }));
   }
-  Ok(cors(Json(json!({"keys": keys})).into_response()))
+  json!({"keys": keys})
+}
+
+pub(crate) fn jwks_json() -> Result<String, ApiError> {
+  let ring = signer_ring()?;
+  let value = jwks_value_from_ring(&ring, now_ms());
+  serde_json::to_string(&value).map_err(|e| {
+    ApiError::internal(format!("序列化 OIDC 公钥失败：{e}"))
+  })
+}
+
+pub(crate) fn jwks_hash() -> Option<String> {
+  let ring =
+    SIGNER.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+  let value = jwks_value_from_ring(&ring, now_ms());
+  let text = serde_json::to_string(&value).ok()?;
+  Some(crate::render::hash(&text))
+}
+
+pub async fn jwks() -> Result<Response, AppError> {
+  let ring = signer_ring()?;
+  let value = jwks_value_from_ring(&ring, now_ms());
+  Ok(cors(Json(value).into_response()))
 }
 
 #[derive(Deserialize)]

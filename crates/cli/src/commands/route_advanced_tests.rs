@@ -150,6 +150,38 @@ fn check_traffic_cors_well_known(spec: &mut RouteSpec) {
     spec.well_known.get("atproto-did").map(String::as_str),
     Some("did:plc:abc")
   );
+
+  let Command::Route(RouteCmd::Bearer(bearer_args)) = parse_cli(&[
+    "wharf",
+    "route",
+    "bearer",
+    "api.example.test",
+    "--enable",
+    "--passthrough",
+    "--set",
+    "Notes-App=AI_NOTES_KEY",
+  ]) else {
+    panic!("不是 route bearer");
+  };
+  apply_bearer_edits(spec, &bearer_args).unwrap();
+  let bearer = spec.oidc_bearer.as_ref().unwrap();
+  assert!(bearer.passthrough);
+  assert_eq!(
+    bearer.clients.get("notes-app").map(String::as_str),
+    Some("AI_NOTES_KEY")
+  );
+
+  let Command::Route(RouteCmd::Bearer(bearer_off)) = parse_cli(&[
+    "wharf",
+    "route",
+    "bearer",
+    "api.example.test",
+    "--off",
+  ]) else {
+    panic!("不是 route bearer");
+  };
+  apply_bearer_edits(spec, &bearer_off).unwrap();
+  assert!(spec.oidc_bearer.is_none());
 }
 
 #[inline(never)]

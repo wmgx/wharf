@@ -2346,6 +2346,68 @@ impl World {
           }
         }
       }
+      if let Some(bearer) = &route.spec.oidc_bearer {
+        if route.spec.auth {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：API 令牌代换和登录保护只能开一个"
+          )));
+        }
+        if route.spec.sso.is_some() {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：API 令牌代换和门禁只能开一个"
+          )));
+        }
+        if route.spec.uses_share_gate() {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：API 令牌代换不能与临时分享密码或次数限制同时开启"
+          )));
+        }
+        if route.spec.redirect.is_some() {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：跳转的域名不能开启 API 令牌代换"
+          )));
+        }
+        if is_wildcard_hostname(host) {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：泛子域名不支持 API 令牌代换"
+          )));
+        }
+        if self.route_gateways(&route.spec).iter().any(|name| {
+          self.gateways[*name].spec.kind != GatewayKind::Caddy
+        }) {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：API 令牌代换只支持 caddy 网关"
+          )));
+        }
+        if bearer.clients.len() > 50 {
+          return Err(ApiError::invalid(format!(
+            "域名 {host}：API 令牌代换客户端最多 50 个"
+          )));
+        }
+        for (client_id, secret) in &bearer.clients {
+          if client_id.is_empty()
+            || client_id.len() > 128
+            || !client_id.as_bytes()[0].is_ascii_alphanumeric()
+            || client_id.ends_with('.')
+            || client_id.contains("..")
+            || !client_id.bytes().all(|b| {
+              b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'-' | b'_' | b'.')
+            })
+          {
+            return Err(ApiError::invalid(format!(
+              "域名 {host}：API 令牌代换的 client_id {client_id} 格式不对（仅支持小写字母、数字、-、_、.，以字母或数字开头）"
+            )));
+          }
+          crate::api::check_secret_name(secret)?;
+          crate::secret_policy::refuse_managed(secret)?;
+          crate::secret_policy::reject_system_secret(
+            secret,
+            &format!("域名 {host} 的 API 令牌代换"),
+          )?;
+        }
+      }
       if route.spec.caddy_file.is_some() {
         return Err(
           ApiError::invalid(format!(

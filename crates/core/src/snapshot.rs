@@ -434,6 +434,7 @@ impl Snapshot {
         &self.secrets,
       ),
       gateway_secrets: gateway_secret_hashes(world, &self.secrets),
+      oidc_jwks_hash: crate::oidc::jwks_hash(),
       reach: self.reach.clone(),
       cloudflare_ips: crate::cloudflare_ips::cached_cidrs(),
       ip_acl: crate::ip_acl::cached_snapshot(),
@@ -901,6 +902,12 @@ pub struct CustomCertRef {
   pub key_secret: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerFileRef {
+  pub host: String,
+  pub clients: BTreeMap<String, String>,
+}
+
 pub(crate) fn gateway_cert_stem() -> &'static str {
   "gw"
 }
@@ -939,6 +946,11 @@ fn gateway_secret_hashes(
   for row in world.routes.values() {
     record(row.spec.tls_cert.as_deref());
     record(row.spec.tls_key.as_deref());
+    if let Some(bearer) = &row.spec.oidc_bearer {
+      for secret in bearer.clients.values() {
+        record(Some(secret.as_str()));
+      }
+    }
   }
   out
 }
@@ -982,6 +994,7 @@ pub struct GatewayRender {
   pub needs_acme_dns: bool,
   pub needs_link_cert: bool,
   pub custom_certs: Vec<CustomCertRef>,
+  pub bearer_files: Vec<BearerFileRef>,
   pub secret_hash_tags: Vec<(String, String)>,
   pub extra_files: BTreeMap<String, String>,
 }
@@ -1150,6 +1163,7 @@ fn gateway_render_inner(
   let mut sites = Vec::new();
   let mut custom_certs_map: BTreeMap<String, (String, String)> =
     BTreeMap::new();
+  let mut bearer_files: Vec<BearerFileRef> = Vec::new();
   let caddy_tls_on = gateway.spec.kind == GatewayKind::Caddy
     && gateway.spec.tls != GatewayTls::Off;
   if caddy_tls_on
@@ -1445,6 +1459,48 @@ fn gateway_render_inner(
     } else {
       None
     };
+    let bearer = if gateway.spec.kind == GatewayKind::Caddy
+      && let Some(bearer_spec) = route.spec.oidc_bearer.as_ref()
+    {
+      let issuer = net
+        .gate_login
+        .as_ref()
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| u.starts_with("https://"))
+        .ok_or_else(|| {
+          ApiError::invalid(
+            "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换",
+          )
+          .with_hint("先给控制面加一个 HTTPS 域名")
+        })?;
+      let url = reqwest::Url::parse(issuer).map_err(|_| {
+        ApiError::invalid(
+          "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换",
+        )
+      })?;
+      if url.host_str() == Some(host.as_str())
+        || crate::gate::is_core_host(world, net, host)
+      {
+        return Err(ApiError::invalid(
+          "控制面自己的域名不能开启 API 令牌代换",
+        ));
+      }
+      let resource =
+        wharf_api_types::spec::route_url(host, Some(&gateway.spec));
+      bearer_files.push(BearerFileRef {
+        host: host.clone(),
+        clients: bearer_spec.clients.clone(),
+      });
+      Some(render::BearerGate {
+        issuer: issuer.to_string(),
+        resource,
+        jwks_file: "/etc/caddy/bearer/jwks.json".to_string(),
+        keys_file: format!("/etc/caddy/bearer/{host}.json"),
+        passthrough: bearer_spec.passthrough,
+      })
+    } else {
+      None
+    };
     let need_internal_ranges = route.spec.internal
       || !route.spec.internal_paths.is_empty()
       || route.spec.mask_5xx;
@@ -1462,6 +1518,7 @@ fn gateway_render_inner(
     sites.push(render::Site {
       protection,
       gate,
+      bearer,
       wildcard: false,
       internal: route.spec.internal,
       internal_ranges: if need_internal_ranges {
@@ -1714,6 +1771,22 @@ fn gateway_render_inner(
     secret_hash_tags
       .push((format!("cert:{}", cert.stem), format!("{c}:{k}")));
   }
+  if !bearer_files.is_empty() {
+    let jwks = net.oidc_jwks_hash.as_deref().unwrap_or("missing");
+    secret_hash_tags.push(("bearer:jwks".into(), jwks.into()));
+    for bf in &bearer_files {
+      for (client_id, secret_name) in &bf.clients {
+        let h = net
+          .gateway_secrets
+          .get(secret_name)
+          .map_or("missing", String::as_str);
+        secret_hash_tags.push((
+          format!("bearer:{}:{client_id}", bf.host),
+          h.into(),
+        ));
+      }
+    }
+  }
   if gateway.spec.kind == GatewayKind::Caddy
     && gateway.spec.tls == GatewayTls::Auto
     && let Some(ca) = &gateway.spec.acme_ca
@@ -1759,6 +1832,7 @@ fn gateway_render_inner(
     needs_acme_dns,
     needs_link_cert,
     custom_certs,
+    bearer_files,
     secret_hash_tags,
     extra_files: gateway
       .spec
@@ -2330,6 +2404,7 @@ mod tests {
       needs_acme_dns: false,
       needs_link_cert: false,
       custom_certs: Vec::new(),
+      bearer_files: Vec::new(),
       secret_hash_tags: Vec::new(),
       extra_files: BTreeMap::new(),
     }

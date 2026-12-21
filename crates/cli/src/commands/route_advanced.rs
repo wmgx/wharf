@@ -5,8 +5,8 @@ use serde_json::json;
 use wharf_api_types::{
   ApiError,
   spec::{
-    RemoveServiceRoutes, RouteCorsSpec, RouteProfile, RouteSpec,
-    UpstreamProtocol, UpstreamRetrySpec,
+    OidcBearerSpec, RemoveServiceRoutes, RouteCorsSpec, RouteProfile,
+    RouteSpec, UpstreamProtocol, UpstreamRetrySpec,
   },
   trusted_proxies::parse_cidr,
 };
@@ -680,6 +680,129 @@ fn apply_well_known_edits(
     })?;
     let content = read_text_or_stdin(path.trim())?;
     spec.well_known.insert(norm_wk_key(k), content);
+  }
+  Ok(())
+}
+
+#[derive(Args)]
+pub struct RouteBearerArgs {
+  name: String,
+  /// 开启网关级 API 令牌代换（OIDC Bearer）。
+  #[arg(long, conflicts_with = "off")]
+  enable: bool,
+  /// 关闭 API 令牌代换。
+  #[arg(long, alias = "disable")]
+  off: bool,
+  /// 允许非 JWT 凭证（如 `sk-...`）原样透传到上游。
+  #[arg(long, conflicts_with_all = ["no_passthrough", "off"])]
+  passthrough: bool,
+  /// 禁止非 JWT 凭证透传（仅接受 Wharf 签发的 OIDC JWT）。
+  #[arg(long, conflicts_with = "off")]
+  no_passthrough: bool,
+  /// 绑定或更新客户端上游密钥：`client_id=密钥名`（可多次使用）。
+  #[arg(
+    long,
+    value_name = "CLIENT_ID=SECRET",
+    conflicts_with = "off"
+  )]
+  set: Vec<String>,
+  /// 解绑指定客户端的映射（可多次使用）。
+  #[arg(long, value_name = "CLIENT_ID", conflicts_with_all = ["clear_clients", "off"])]
+  rm: Vec<String>,
+  /// 清空全部客户端映射。
+  #[arg(long, conflicts_with = "off")]
+  clear_clients: bool,
+  #[command(flatten)]
+  apply: ApplyFlags,
+}
+
+impl RouteBearerArgs {
+  fn has_edits(&self) -> bool {
+    self.enable
+      || self.off
+      || self.passthrough
+      || self.no_passthrough
+      || !self.set.is_empty()
+      || !self.rm.is_empty()
+      || self.clear_clients
+  }
+}
+
+pub(super) async fn run_bearer(
+  c: &Client,
+  args: RouteBearerArgs,
+  j: bool,
+) -> CliResult<()> {
+  let mut spec = find_route(c, &args.name).await?;
+  if !args.has_edits() {
+    args.apply.check_read_only()?;
+    out(
+      j,
+      &json!({ "route": spec.hostname, "oidc_bearer": spec.oidc_bearer }),
+      pretty,
+    );
+    return Ok(());
+  }
+  apply_bearer_edits(&mut spec, &args)?;
+  changes(
+    c,
+    vec![Change::UpsertRoute {
+      spec,
+      basic_auth: None,
+    }],
+    args.apply,
+    j,
+  )
+  .await
+}
+
+fn apply_bearer_edits(
+  spec: &mut RouteSpec,
+  args: &RouteBearerArgs,
+) -> CliResult<()> {
+  if args.off {
+    spec.oidc_bearer = None;
+    return Ok(());
+  }
+  let bearer =
+    spec.oidc_bearer.get_or_insert_with(OidcBearerSpec::default);
+  if args.passthrough {
+    bearer.passthrough = true;
+  } else if args.no_passthrough {
+    bearer.passthrough = false;
+  }
+  if args.clear_clients {
+    bearer.clients.clear();
+  }
+  for raw in &args.rm {
+    let key = raw.trim().to_ascii_lowercase();
+    if bearer.clients.remove(&key).is_none() {
+      return Err(
+        ApiError::not_found(format!(
+          "路由 {} 的 API 令牌代换里没有客户端 {key}",
+          spec.hostname
+        ))
+        .into(),
+      );
+    }
+  }
+  for raw in &args.set {
+    let (k, v) = raw.split_once('=').ok_or_else(|| {
+      ApiError::invalid(format!(
+        "--set {raw} 格式不对，写成 client_id=密钥名"
+      ))
+    })?;
+    let client_id = k.trim().to_ascii_lowercase();
+    let secret = v.trim().to_string();
+    if client_id.is_empty() || secret.is_empty() {
+      return Err(
+        ApiError::invalid(format!(
+          "--set {raw} 不能为空，写成 client_id=密钥名"
+        ))
+        .into(),
+      );
+    }
+    bearer.clients.insert(client_id, secret);
   }
   Ok(())
 }

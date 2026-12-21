@@ -48,6 +48,7 @@ pub(super) async fn caddyfile_for_apply(
   let gw_spec = &world.gateways[gateway].spec;
   require_snippet_agent(&state.hub, gw_spec, true)?;
   load_custom_certs(state, gw_spec, gateway, &mut rendered).await?;
+  load_bearer_files(state, gw_spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {
     let server = &gw_spec.server;
     crate::link_cert::require_gateway_agent(
@@ -168,6 +169,68 @@ async fn load_custom_certs(
   Ok(())
 }
 
+async fn load_bearer_files(
+  state: &AppState,
+  gw_spec: &GatewaySpec,
+  gateway: &str,
+  rendered: &mut GatewayRender,
+) -> Result<(), ApiError> {
+  if rendered.bearer_files.is_empty() {
+    return Ok(());
+  }
+  if !render::caddy_image_supports_bearer(gw_spec.image.as_deref()) {
+    return Err(ApiError::invalid(format!(
+      "入口 {gateway} 当前网关镜像不支持 API 令牌代换（需要 wharf-caddy:2.11.9-13 或更新版本）"
+    )));
+  }
+  crate::oidc::ensure_ring(&state.db).await?;
+  let jwks = crate::oidc::jwks_json()?;
+  let refs = rendered.bearer_files.clone();
+  let loaded: Vec<(String, String)> = state
+    .db
+    .call_credentials(move |c, key| {
+      let mut out = Vec::with_capacity(refs.len());
+      for item in refs {
+        let mut map = std::collections::BTreeMap::new();
+        for (client_id, secret_name) in item.clients {
+          let value =
+            key.secret(c, &secret_name)?.ok_or_else(|| {
+              ApiError::invalid(format!(
+                "路由 {} 的 API 令牌代换找不到密钥 {secret_name}",
+                item.host
+              ))
+            })?;
+          let trimmed = value.trim();
+          if trimmed.is_empty() {
+            return Err(ApiError::invalid(format!(
+              "路由 {} 的 API 令牌代换密钥 {secret_name} 不能为空",
+              item.host
+            )));
+          }
+          map.insert(client_id, trimmed.to_string());
+        }
+        let json = serde_json::to_string(&map).map_err(|e| {
+          ApiError::internal(format!(
+            "序列化路由 {} 的 API 令牌代换映射失败：{e}",
+            item.host
+          ))
+        })?;
+        out.push((item.host, json));
+      }
+      Ok(out)
+    })
+    .await?;
+  rendered
+    .extra_files
+    .insert("bearer/jwks.json".to_string(), jwks);
+  for (host, json) in loaded {
+    rendered
+      .extra_files
+      .insert(format!("bearer/{host}.json"), json);
+  }
+  Ok(())
+}
+
 async fn load_acme_eab(
   state: &AppState,
   gw_spec: &GatewaySpec,
@@ -212,6 +275,7 @@ pub(crate) async fn reload_caddy_gateway(
   require_snippet_agent(&state.hub, &gw.spec, true)?;
   let mut rendered = snapshot::gateway_render(world, net, gateway)?;
   load_custom_certs(state, &gw.spec, gateway, &mut rendered).await?;
+  load_bearer_files(state, &gw.spec, gateway, &mut rendered).await?;
   if rendered.needs_link_cert {
     let gw_name = gateway.to_string();
     let pair = state

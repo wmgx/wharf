@@ -37,6 +37,7 @@ function protectionLabel(route?: RouteView): string {
   if (route.spec.sso?.mode === "oidc") return "OIDC";
   if (route.spec.sso?.public) return "公开";
   if (route.spec.sso) return "门禁";
+  if (route.spec.oidc_bearer) return "OIDC Bearer";
   if (route.spec.auth) return "账号密码";
   return "不保护";
 }

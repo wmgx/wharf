@@ -55,6 +55,13 @@ pub(crate) fn caddy_image_supports_24_2(image: Option<&str>) -> bool {
   caddy_image_at_least(image, (2, 11, 9, 12))
 }
 
+/// 检查网关镜像是否包含 `wharf_bearer` API 令牌代换插件。
+pub(crate) fn caddy_image_supports_bearer(
+  image: Option<&str>,
+) -> bool {
+  caddy_image_at_least(image, (2, 11, 9, 13))
+}
+
 fn caddy_image_at_least(
   image: Option<&str>,
   min_version: (u32, u32, u32, u32),
@@ -134,6 +141,8 @@ pub struct Net {
   pub ip_acl: crate::ip_acl::IpAclSnapshot,
   /// 网关或路由引用的自带证书及 ACME EAB 密钥指纹（密钥名 -> sha256）。
   pub gateway_secrets: BTreeMap<String, String>,
+  /// 控制面 OIDC 公钥集（JWKS）指纹，用于触发网关热重载。
+  pub oidc_jwks_hash: Option<String>,
 }
 
 impl Net {
@@ -2300,10 +2309,21 @@ impl SitePath {
   }
 }
 
+/// 网关级 API 令牌代换（`wharf_bearer` 插件）渲染参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BearerGate {
+  pub issuer: String,
+  pub resource: String,
+  pub jwks_file: String,
+  pub keys_file: String,
+  pub passthrough: bool,
+}
+
 /// 一条 Caddy 站点：hostname → 上游。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Site {
   pub gate: Option<Gate>,
+  pub bearer: Option<BearerGate>,
   pub hostname: String,
   pub upstream: String,
   /// 登录保护的账号，没开是 `None`。
@@ -2681,6 +2701,14 @@ pub fn caddyfile_with_layer4(
     !s.disabled
       && !s.offline
       && s.redirect.is_none()
+      && s.bearer.is_some()
+  }) {
+    out.push_str("\torder wharf_bearer before basic_auth\n");
+  }
+  if sites.iter().any(|s| {
+    !s.disabled
+      && !s.offline
+      && s.redirect.is_none()
       && s.max_in_flight.is_some()
   }) {
     out.push_str("\torder wharf_inflight before reverse_proxy\n");
@@ -2932,6 +2960,19 @@ pub fn caddyfile_with_layer4(
         fill.gate_prev_public,
         fill.gate_revocation_key,
       );
+    }
+    if let Some(bearer) = &site.bearer {
+      out.push_str(&format!(
+        "\twharf_bearer {{\n\t\tissuer {}\n\t\tresource {}\n\t\tjwks_file {}\n\t\tkeys_file {}\n",
+        bearer.issuer,
+        bearer.resource,
+        bearer.jwks_file,
+        bearer.keys_file,
+      ));
+      if bearer.passthrough {
+        out.push_str("\t\tpassthrough on\n");
+      }
+      out.push_str("\t}\n");
     }
     if let Some(a) = &site.auth {
       out.push_str(&format!(
@@ -5112,9 +5153,44 @@ mod tests {
     site.gate = None;
     let out = caddyfile("edge", &gw, &[site], &[], false, None);
     assert!(!out.contains("wharf_sso"));
+    assert!(!out.contains("wharf_bearer"));
     assert!(!out.contains("/_wharf/"));
     assert!(out.contains(
       "reverse_proxy 127.0.0.1:8080 {\n\t\timport wharf_upstream\n\t}"
+    ));
+  }
+
+  #[test]
+  fn caddyfile_wharf_bearer_and_image_gate() {
+    assert!(!caddy_image_supports_bearer(None));
+    assert!(!caddy_image_supports_bearer(Some(
+      "ghcr.io/wmgx/wharf-caddy:2.11.9-12"
+    )));
+    assert!(caddy_image_supports_bearer(Some(
+      "ghcr.io/wmgx/wharf-caddy:2.11.9-13"
+    )));
+    assert!(caddy_image_supports_bearer(Some("custom/caddy:latest")));
+
+    let gw: GatewaySpec = serde_json::from_value(
+      serde_json::json!({"kind":"caddy","server":"s1"}),
+    )
+    .unwrap();
+    let site = Site {
+      hostname: "ai.example.test".into(),
+      upstream: "100.64.0.1:8080".into(),
+      bearer: Some(BearerGate {
+        issuer: "https://core.example.test".into(),
+        resource: "https://ai.example.test".into(),
+        jwks_file: "/etc/caddy/bearer/jwks.json".into(),
+        keys_file: "/etc/caddy/bearer/ai.example.test.json".into(),
+        passthrough: true,
+      }),
+      ..Default::default()
+    };
+    let out = caddyfile("edge", &gw, &[site], &[], false, None);
+    assert!(out.contains("\torder wharf_bearer before basic_auth\n"));
+    assert!(out.contains(
+      "\twharf_bearer {\n\t\tissuer https://core.example.test\n\t\tresource https://ai.example.test\n\t\tjwks_file /etc/caddy/bearer/jwks.json\n\t\tkeys_file /etc/caddy/bearer/ai.example.test.json\n\t\tpassthrough on\n\t}\n"
     ));
   }
 

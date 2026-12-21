@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useActions } from "@/components/actions";
 import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
 import { ErrorNote } from "@/components/common";
-import { Field, Picker } from "@/components/fields";
+import { Field, KvRows, Picker } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -19,7 +19,13 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
   const [gateMode, setGateMode] = useState<"gate" | "header" | "login" | "oidc">(route.spec.sso?.mode ?? "gate");
   const [redirects, setRedirects] = useState((route.spec.sso?.oidc?.redirect_uris ?? []).join("\n"));
   const [userHeader, setUserHeader] = useState(route.spec.sso?.header ?? "Remote-User");
-  const [protection, setProtection] = useState<"gate" | "basic" | "none">(route.spec.auth ? "basic" : "gate");
+  const [protection, setProtection] = useState<"gate" | "bearer" | "basic" | "none">(
+    route.spec.auth ? "basic" : route.spec.oidc_bearer ? "bearer" : "gate",
+  );
+  const [bearerPassthrough, setBearerPassthrough] = useState(!!route.spec.oidc_bearer?.passthrough);
+  const [bearerRows, setBearerRows] = useState<{ key: string; value: string }[]>(
+    Object.entries(route.spec.oidc_bearer?.clients ?? {}).map(([key, value]) => ({ key, value })),
+  );
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
   const [saving, setSaving] = useState(false);
@@ -29,13 +35,47 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
   const [isPublic, setIsPublic] = useState(!!route.spec.sso?.public);
   const publicLogin = (gateMode === "login" || gateMode === "oidc") && isPublic;
   const redirectList = redirects.split("\n").map((p) => p.trim()).filter(Boolean);
+  const bearerInvalid = bearerRows.some((r) => Boolean(r.key.trim()) !== Boolean(r.value.trim()));
+  const bearerClients = Object.fromEntries(
+    bearerRows
+      .map((r) => [r.key.trim().toLowerCase(), r.value.trim()] as const)
+      .filter(([k, v]) => k && v),
+  );
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent aria-describedby={undefined} className="max-h-[85svh] overflow-y-auto">
         <DialogHeader><DialogTitle>访问保护</DialogTitle></DialogHeader>
-        <Picker value={protection} onChange={(v) => setProtection(v as typeof protection)} options={[{ value: "gate", label: "门禁（用 Wharf 登录，推荐）" }, { value: "basic", label: "账号密码" }, { value: "none", label: "不保护" }]} />
+        <Picker
+          value={protection}
+          onChange={(v) => setProtection(v as typeof protection)}
+          options={[
+            { value: "gate", label: "门禁（用 Wharf 登录，推荐）" },
+            { value: "bearer", label: "API 令牌代换（OIDC Bearer）" },
+            { value: "basic", label: "账号密码" },
+            { value: "none", label: "不保护" },
+          ]}
+        />
         {gateway?.spec.kind === "cloudflare_tunnel" && <p className="text-sm text-muted-foreground">隧道入口暂不支持访问保护</p>}
         {protection === "basic" && <AuthFields user={user} password={password} onUser={setUser} onPassword={setPassword} />}
+        {protection === "bearer" && !route.spec.redirect && (
+          <div className="space-y-3">
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox checked={bearerPassthrough} onCheckedChange={(v) => setBearerPassthrough(v === true)} />
+              透传非 JWT 凭证（如 sk-...）
+            </label>
+            <KvRows
+              compact
+              title="客户端密钥映射"
+              rows={bearerRows}
+              onChange={setBearerRows}
+              keyPlaceholder="client_id"
+              valuePlaceholder="Wharf 密钥名"
+              addLabel="添加客户端"
+              emptyText="暂无客户端映射"
+            />
+          </div>
+        )}
+        {protection === "bearer" && route.spec.redirect && <p className="text-sm text-muted-foreground">跳转域名不支持 API 令牌代换</p>}
         {protection === "gate" && !route.spec.redirect && <>
         <Field label="通过门禁后" htmlFor="gate-mode" help={gateMode === "gate" ? "仅检查 Wharf 登录，不替你登录应用。应用如果还有登录页，需要另外登录。" : gateMode === "header" ? "将 Wharf 用户名传给应用；应用需要支持并信任这个请求头。" : gateMode === "oidc" ? "应用用 Wharf 账号登录；应用需要支持 OIDC。" : "按已配置的登录步骤替你登录应用。"}>
           <Picker id="gate-mode" value={gateMode} options={[{ value: "gate", label: "仅检查 Wharf 登录" }, { value: "header", label: "向应用传递用户名" }, { value: "oidc", label: "用 Wharf 账号登录（OIDC）" }, ...(route.spec.sso?.mode === "login" ? [{ value: "login", label: "自动登录应用" }] : [])]} onChange={(v) => setGateMode(v as typeof gateMode)} />
@@ -57,12 +97,23 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
         {route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && <label className="flex items-center gap-2 text-sm"><Checkbox checked={dropLogin} onCheckedChange={(v) => setDropLogin(v === true)} />登录步骤会被删掉</label>}
         <DialogFooter>
           <Button variant="ghost" onClick={() => onClose()}>取消</Button>
-          <Button disabled={saving || gateway?.spec.kind === "cloudflare_tunnel" || (protection === "gate" && !!route.spec.redirect) || (protection === "basic" && !authReady(user, password)) || (protection === "gate" && gateMode === "oidc" && !redirectList.length) || (route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && !dropLogin)} onClick={async () => {
+          <Button disabled={saving || gateway?.spec.kind === "cloudflare_tunnel" || (protection === "gate" && !!route.spec.redirect) || (protection === "bearer" && (!!route.spec.redirect || bearerInvalid)) || (protection === "basic" && !authReady(user, password)) || (protection === "gate" && gateMode === "oidc" && !redirectList.length) || (route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && !dropLogin)} onClick={async () => {
             setSaving(true); setSaveError(null);
             try {
               if (protection === "basic") await saveAuth(route.spec.hostname, user, password);
               setPassword(""); onClose();
-              actions.plan({ title: `修改 ${route.spec.hostname} 的访问保护`, changes: [{ op: "upsert_route", spec: { ...route.spec, auth: protection === "basic", sso: protection === "gate" ? { mode: gateMode, login: gateMode === "login" ? route.spec.sso?.login : undefined, header: gateMode === "header" ? userHeader : undefined, oidc: gateMode === "oidc" ? { redirect_uris: redirectList } : undefined, trust_internal: !publicLogin && trustInternal, skip_paths: publicLogin ? [] : skipPaths.split("\n").map((p) => p.trim()).filter(Boolean), public: publicLogin || undefined } : undefined } }] });
+              actions.plan({
+                title: `修改 ${route.spec.hostname} 的访问保护`,
+                changes: [{
+                  op: "upsert_route",
+                  spec: {
+                    ...route.spec,
+                    auth: protection === "basic",
+                    sso: protection === "gate" ? { mode: gateMode, login: gateMode === "login" ? route.spec.sso?.login : undefined, header: gateMode === "header" ? userHeader : undefined, oidc: gateMode === "oidc" ? { redirect_uris: redirectList } : undefined, trust_internal: !publicLogin && trustInternal, skip_paths: publicLogin ? [] : skipPaths.split("\n").map((p) => p.trim()).filter(Boolean), public: publicLogin || undefined } : undefined,
+                    oidc_bearer: protection === "bearer" ? { passthrough: bearerPassthrough, clients: bearerClients } : undefined,
+                  },
+                }],
+              });
             } catch (e) { setSaveError(e); } finally { setSaving(false); }
           }}>预览改动</Button>
         </DialogFooter>

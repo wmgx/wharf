@@ -20,6 +20,7 @@ use super::{CADDY_ADMIN, Ops, recovery_error};
 
 const MANAGED_GATEWAY_FILES: [&str; 2] = ["link.crt", "link.key"];
 const CERTS_SUBDIR: &str = "certs";
+const BEARER_SUBDIR: &str = "bearer";
 const SNIPPETS_SUBDIR: &str = "extra.d/wharf-managed";
 
 fn is_managed_cert_file(name: &str) -> bool {
@@ -34,6 +35,24 @@ fn is_managed_cert_file(name: &str) -> bool {
   };
   !stem.is_empty()
     && stem.len() <= 80
+    && !stem.starts_with('.')
+    && !stem.contains("..")
+    && stem.bytes().all(|b| {
+      b.is_ascii_lowercase()
+        || b.is_ascii_digit()
+        || matches!(b, b'.' | b'_' | b'-')
+    })
+}
+
+fn is_managed_bearer_file(name: &str) -> bool {
+  let Some(file) = name.strip_prefix("bearer/") else {
+    return false;
+  };
+  let Some(stem) = file.strip_suffix(".json") else {
+    return false;
+  };
+  !stem.is_empty()
+    && stem.len() <= 253
     && !stem.starts_with('.')
     && !stem.contains("..")
     && stem.bytes().all(|b| {
@@ -132,6 +151,7 @@ fn validate_names(
   for name in extra.keys() {
     if !MANAGED_GATEWAY_FILES.contains(&name.as_str())
       && !is_managed_cert_file(name)
+      && !is_managed_bearer_file(name)
       && !is_managed_snippet(name)
     {
       return Err(ApiError::invalid(format!(
@@ -198,10 +218,40 @@ impl GatewayFiles {
     if has_new_certs {
       fs::create_dir_all(&certs_dir).map_err(io_err(&certs_dir))?;
     }
+    let mut bearer_names: BTreeSet<String> = extra
+      .keys()
+      .filter(|name| is_managed_bearer_file(name))
+      .cloned()
+      .collect();
+    let bearer_dir = conf.join(BEARER_SUBDIR);
+    match fs::read_dir(&bearer_dir) {
+      Ok(entries) => {
+        for entry in entries {
+          let entry = entry.map_err(io_err(&bearer_dir))?;
+          let Some(file_name) =
+            entry.file_name().to_str().map(str::to_string)
+          else {
+            continue;
+          };
+          let rel = format!("{BEARER_SUBDIR}/{file_name}");
+          if is_managed_bearer_file(&rel) {
+            bearer_names.insert(rel);
+          }
+        }
+      }
+      Err(e) if e.kind() == ErrorKind::NotFound => {}
+      Err(e) => return Err(io_err(&bearer_dir)(e)),
+    }
+    let has_new_bearer =
+      extra.keys().any(|name| is_managed_bearer_file(name));
+    if has_new_bearer {
+      fs::create_dir_all(&bearer_dir).map_err(io_err(&bearer_dir))?;
+    }
     let managed: Vec<String> = MANAGED_GATEWAY_FILES
       .iter()
       .map(|s| (*s).to_string())
       .chain(cert_names)
+      .chain(bearer_names)
       .chain(managed_snippets(conf, extra)?)
       .collect();
     for name in std::iter::once("Caddyfile".to_string())
@@ -271,6 +321,7 @@ impl Drop for GatewayFiles {
       tracing::error!("清理网关待校验配置失败：{}", error.message);
     }
     let _ = fs::remove_dir(self.conf.join(CERTS_SUBDIR));
+    let _ = fs::remove_dir(self.conf.join(BEARER_SUBDIR));
   }
 }
 
@@ -720,6 +771,69 @@ mod tests {
     files.activate().unwrap();
     files.commit("h3").unwrap();
     assert!(!conf.join("certs").exists());
+  }
+
+  #[test]
+  fn gateway_bearer_dir_validates_writes_rolls_back_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for bad in [
+      "bearer/../evil.json",
+      "bearer/sub/a.json",
+      "bearer/.hidden.json",
+      "bearer/a..b.json",
+      "bearer/UPPER.json",
+      "bearer/jwks.txt",
+      "bearer/.json",
+    ] {
+      assert!(
+        validate_names(&BTreeMap::from([(
+          bad.into(),
+          String::new()
+        )]))
+        .is_err(),
+        "{bad}"
+      );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path();
+    let v1 = BTreeMap::from([
+      ("bearer/jwks.json".into(), r#"{"keys":[]}"#.into()),
+      (
+        "bearer/ai.example.test.json".into(),
+        r#"{"app":"k1"}"#.into(),
+      ),
+    ]);
+    assert!(validate_names(&v1).is_ok());
+
+    drop(GatewayFiles::stage(conf, "cfg1", &v1).unwrap());
+    assert_eq!(fs::read_dir(conf).unwrap().count(), 0);
+
+    let files = GatewayFiles::stage(conf, "cfg1", &v1).unwrap();
+    assert!(files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h1").unwrap();
+    for (k, v) in &v1 {
+      let path = conf.join(k);
+      assert_eq!(fs::read_to_string(&path).unwrap(), *v);
+      assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+      );
+    }
+
+    let files = GatewayFiles::stage(conf, "cfg1", &v1).unwrap();
+    assert!(!files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h1").unwrap();
+
+    let empty = BTreeMap::new();
+    let files = GatewayFiles::stage(conf, "cfg2", &empty).unwrap();
+    assert!(files.cert_changed);
+    files.activate().unwrap();
+    files.commit("h2").unwrap();
+    assert!(!conf.join("bearer").exists());
   }
 }
 

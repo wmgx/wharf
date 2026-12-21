@@ -2684,6 +2684,8 @@ pub enum RouteCmd {
   Cors(Box<commands::route_advanced::RouteCorsArgs>),
   /// 路由级 `/.well-known/` 静态验证文件；不给参数时查看当前配置。
   WellKnown(Box<commands::route_advanced::RouteWellKnownArgs>),
+  /// 网关级 API 令牌代换（OIDC Bearer）；不给参数时查看当前配置。
+  Bearer(Box<commands::route_advanced::RouteBearerArgs>),
   /// 手动封禁/解封来源 IP 或 CIDR（立即热重载在线 Caddy 网关）。
   #[command(subcommand)]
   Ban(commands::ip_acl::RouteBanCmd),
@@ -3617,6 +3619,7 @@ fn limits_autoupdate_serverset_watchunit_readonly() {
     &["route", "traffic", "a.test"],
     &["route", "cors", "a.test"],
     &["route", "well-known", "a.test"],
+    &["route", "bearer", "a.test"],
     &["allow-me"],
     &["token", "set", "example"],
     &["gate", "key", "set", "example"],

@@ -2734,6 +2734,20 @@ export interface NotifyChannelView {
 }
 
 /**
+ * 网关级 API 令牌代换（OIDC Bearer）：校验 Wharf 签发的短效 access_token 并按客户端替换上游 API Key。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
+ */
+export interface OidcBearerSpec {
+  /**
+   * 客户端映射：`client_id` → Wharf 密钥名（密钥里存发往上游的 API Key）。
+   */
+  clients?: Record<string, string>;
+  /**
+   * 允许已有非 JWT 凭证（如 `sk-...`）原样透传到上游，不影响老客户端。
+   */
+  passthrough?: boolean;
+}
+
+/**
  * OIDC 自定义 claim 的标量值。
  */
 export type OidcClaimScalar = boolean | number | string;
@@ -3617,6 +3631,10 @@ export interface RouteSpec {
    * 自定义 410 已下线页 HTML（仅配合 `offline` 使用）。只支持 caddy 网关。
    */
   offline_page?: string | null;
+  /**
+   * 网关级 API 令牌代换（OIDC Bearer），与 `sso`、`auth` 互斥。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
+   */
+  oidc_bearer?: OidcBearerSpec | null;
   /**
    * 子路径跳转规则。只支持 caddy 网关。
    */
