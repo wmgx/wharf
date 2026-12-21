@@ -41,7 +41,7 @@ export function Servers() {
   const openAdd = (restore?: CreateDraft) => {
     setDraft(restore);
     const next = new URLSearchParams(searchParams);
-    next.set("add", "cloud");
+    next.set("add", restore ? "cloud" : "1");
     setSearchParams(next, { replace: true });
   };
   const closeAdd = () => {
@@ -134,6 +134,7 @@ export function Servers() {
         />
         <Button
           type="button"
+          variant="outline"
           size="sm"
           onClick={() => openAdd()}
         >
@@ -145,8 +146,8 @@ export function Servers() {
       <aside className="hidden xl:flex flex-col w-64 shrink-0 sticky top-0 self-start -my-5 -ml-3 sm:-ml-6 h-[calc(100vh-3.5rem)] border-r bg-card overflow-hidden">
         <div className="flex items-center justify-between px-3.5 pt-4 pb-2">
           <h2 className="text-body font-semibold">服务器 <span className="font-normal text-muted-foreground">{status && servers.length}</span></h2>
-          <Button type="button" size="sm" onClick={() => openAdd()}>
-            <PlusIcon className="size-3.5" />添加
+          <Button type="button" variant="outline" size="xs" onClick={() => openAdd()}>
+            <PlusIcon />添加
           </Button>
         </div>
         <div className="overflow-y-auto min-h-0 flex-1 space-y-1 px-2 pb-2">
@@ -259,7 +260,7 @@ export function Servers() {
       </div>
 
       {(add === "1" || add === "cloud") && (
-        <AddServer initial={add === "1" ? "join" : "cloud"} onClose={closeAdd}>
+        <AddServer initial={add === "cloud" ? "cloud" : "join"} onClose={closeAdd}>
           <CreateCloudServer
             account={searchParams.get("account") ?? undefined}
             current={servers.find((s) => s.name === name)?.report?.gcp}
