@@ -45,7 +45,7 @@ jobs:
 
   build:
     if: github.event_name != 'pull_request'
-    needs: release-cli
+    needs: cli-checksums
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -157,7 +157,8 @@ jobs:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}
 
-  release-cli:
+  cli-checksums:
+    if: github.event_name != 'pull_request'
     needs: cli
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -167,19 +168,41 @@ jobs:
           path: dist
           pattern: wharf-*
           merge-multiple: true
-      - name: 生成并验证 CLI 校验和
+      - name: 生成校验和并打包 gzip
         working-directory: dist
         run: |
           sha256sum wharf-linux-amd64 wharf-linux-arm64 wharf-macos-amd64 wharf-macos-arm64 > SHA256SUMS
           sha256sum --check SHA256SUMS
+          gzip -9 -k -n wharf-linux-amd64 wharf-linux-arm64 wharf-macos-amd64 wharf-macos-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: cli-sha256sums
           path: dist/SHA256SUMS
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-dist
+          path: dist/*
+          if-no-files-found: error
+
+  # 等 Docker 镜像推送完成后再创建 build-<sha> Release，避免构建被取消时留下无镜像的幽灵版本。
+  release-cli:
+    if: github.event_name != 'pull_request'
+    needs: [cli-checksums, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-dist
+          path: dist
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="build-${GITHUB_SHA::7}"
-          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$tag" --notes "wharf CLI，构建 ${GITHUB_SHA::7}。用控制面的 /cli.sh 安装。" --prerelease
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$tag" --notes "wharf CLI，构建 ${GITHUB_SHA::7}。用控制面的 /cli.sh 安装。" --prerelease
+          fi

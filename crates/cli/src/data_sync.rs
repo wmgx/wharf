@@ -531,9 +531,20 @@ async fn sync(
     let (read, write) = tokio::io::duplex(CHUNK);
     let body = reqwest::Body::wrap_stream(ReaderStream::new(read));
     let path = format!("{endpoint}/push");
+    let progress = crate::progress::Progress::new(
+      "推送数据",
+      Some(plan.total_bytes),
+    );
     let upload = c.data_push(&path, &opts, body, timeout);
-    let produce = send_frames(root, changed, plan.deleted, write);
+    let produce = send_frames(
+      root,
+      changed,
+      plan.deleted,
+      write,
+      progress.clone(),
+    );
     let (response, produced) = tokio::join!(upload, produce);
+    progress.finish();
     let response = response?;
     produced.map_err(anyhow::Error::from)?;
     response
@@ -581,11 +592,21 @@ async fn sync(
     } else {
       stream.boxed()
     };
+    let progress = crate::progress::Progress::new(
+      "拉取数据",
+      Some(plan.total_bytes),
+    );
     let mut response = StreamReader::new(stream);
-    let mut result =
-      receive_frames(&root, &mut response, paths, limit)
-        .await
-        .map_err(anyhow::Error::from)?;
+    let mut result = receive_frames(
+      &root,
+      &mut response,
+      paths,
+      limit,
+      progress.clone(),
+    )
+    .await
+    .map_err(anyhow::Error::from)?;
+    progress.finish();
     plan.deleted.sort_unstable_by_key(|e| {
       std::cmp::Reverse(e.path.matches('/').count())
     });
@@ -632,6 +653,7 @@ async fn send_frames(
   entries: Vec<DataDiffEntry>,
   deletes: Vec<DataDiffEntry>,
   mut writer: tokio::io::DuplexStream,
+  progress: crate::progress::Progress,
 ) -> io::Result<()> {
   writer.write_all(MAGIC).await?;
   let mut bytes = vec![0; CHUNK];
@@ -663,6 +685,7 @@ async fn send_frames(
       file.read_exact(&mut bytes[..n]).await?;
       hash.update(&bytes[..n]);
       writer.write_all(&bytes[..n]).await?;
+      progress.add(n as u64);
       remain -= n as u64;
     }
     let after = file.metadata().await?;
@@ -744,6 +767,7 @@ async fn receive_frames(
   reader: &mut (impl AsyncRead + Unpin),
   paths: Vec<String>,
   limit: u64,
+  progress: crate::progress::Progress,
 ) -> io::Result<DataSyncSummary> {
   let invalid = || io::Error::other("拉取数据帧或校验不正确");
   let mut magic = [0; MAGIC.len()];
@@ -791,6 +815,7 @@ async fn receive_frames(
       reader.read_exact(&mut bytes[..n]).await?;
       hash.update(&bytes[..n]);
       temp.write_all(&bytes[..n]).await?;
+      progress.add(n as u64);
       remain -= n as u64;
     }
     let mut expected = [0; 32];

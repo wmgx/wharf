@@ -3132,6 +3132,9 @@ async fn upgrade_core(
     body.insert("tag".into(), json!(tag));
   }
   let body = Value::Object(body);
+  if !j && !crate::print::is_quiet() {
+    eprintln!("正在检查并拉取控制面镜像...");
+  }
   let (r, lost) = match c
     .post_timeout::<_, UpgradeResult>(
       "/api/upgrade",

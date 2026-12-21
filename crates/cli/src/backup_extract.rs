@@ -287,6 +287,8 @@ pub(crate) async fn run(
   {
     return Err(ApiError::internal("提取响应的 SHA-256 无效").into());
   }
+  let progress =
+    crate::progress::Progress::new("提取备份文件", Some(size));
   let mut hash = Sha256::new();
   let mut received = 0;
   let mut stdout = io::stdout();
@@ -299,6 +301,7 @@ pub(crate) async fn run(
     if received > size {
       return Err(ApiError::internal("提取文件大小超过预期").into());
     }
+    progress.add(bytes.len() as u64);
     hash.update(&bytes);
     if let Some(target) = &mut target {
       target.file.write_all(&bytes).map_err(file_error)?;
@@ -306,6 +309,7 @@ pub(crate) async fn run(
       stdout.write_all(&bytes).map_err(file_error)?;
     }
   }
+  progress.finish();
   let sha256 = hex::encode(hash.finalize());
   if received != size || sha256 != expected {
     return Err(
