@@ -433,7 +433,7 @@ function DomainDetailContent({
     : null;
   const gwAccessPath =
     (tab === "logs" || tab === "overview") && gwBase
-      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=${tab === "logs" ? 200 : 8}${tab === "logs" ? "&ip_summary=1" : ""}${tab === "logs" && logStatus ? `&status=${encodeURIComponent(logStatus)}` : ""}`
+      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=${tab === "logs" ? 200 : 8}${tab === "logs" ? "&ip_summary=true" : ""}${tab === "logs" && logStatus ? `&status=${encodeURIComponent(logStatus)}` : ""}`
       : null;
   const {
     data: accessLogs,
