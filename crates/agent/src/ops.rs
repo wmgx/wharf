@@ -1152,7 +1152,10 @@ impl Ops {
     up: &ProjectUp,
     ctx: &Ctx,
     warnings: &mut Vec<String>,
-  ) -> Result<Vec<String>, ApiError> {
+  ) -> Result<
+    (Vec<String>, BTreeMap<String, crate::docker::VerifiedPin>),
+    ApiError,
+  > {
     let images = self
       .docker
       .images_for_compose(
@@ -1166,6 +1169,7 @@ impl Ops {
         ctx,
       )
       .await?;
+    let mut verified_pins = BTreeMap::new();
     for image in &images {
       if up.expected_images.contains_key(image) {
         continue;
@@ -1188,17 +1192,27 @@ impl Ops {
       if !image.contains('@')
         && let Some(digest) = up.pins.get(image)
       {
-        if !self.docker.has_digest(image, digest, ctx).await {
-          self
-            .docker
-            .pull_pinned(image, digest, &up.pull, ctx)
-            .await?;
-        }
+        let mirror_id =
+          if self.docker.has_digest(image, digest, ctx).await {
+            None
+          } else {
+            self
+              .docker
+              .pull_pinned(image, digest, &up.pull, ctx)
+              .await?
+          };
+        verified_pins.insert(
+          image.clone(),
+          crate::docker::VerifiedPin {
+            digest: digest.clone(),
+            mirror_id,
+          },
+        );
         continue;
       }
       self.docker.pull(image, &up.pull, ctx, warnings).await?;
     }
-    Ok(images)
+    Ok((images, verified_pins))
   }
 
   async fn verify_local_images(
@@ -1230,12 +1244,16 @@ impl Ops {
     mode: wharf_api_types::spec::ImagePullMode,
     ctx: &Ctx,
     warnings: &mut Vec<String>,
-  ) -> Result<Vec<String>, ApiError> {
+  ) -> Result<
+    (Vec<String>, BTreeMap<String, crate::docker::VerifiedPin>),
+    ApiError,
+  > {
     use wharf_api_types::spec::ImagePullMode;
     let doc = wharf_api_types::compose::parse_compose(&up.compose)?;
     let images =
       wharf_api_types::compose::static_project_images(&doc)?;
     self.verify_local_images(up, ctx).await?;
+    let mut verified_pins = BTreeMap::new();
     for image in &images {
       if up.local_images.contains_key(image) {
         continue;
@@ -1254,18 +1272,34 @@ impl Ops {
       if mode == ImagePullMode::IfMissing
         && self.docker.has_digest(image, digest, ctx).await
       {
+        if !image.contains('@') {
+          verified_pins.insert(
+            image.clone(),
+            crate::docker::VerifiedPin {
+              digest: digest.clone(),
+              mirror_id: None,
+            },
+          );
+        }
         continue;
       }
       if image.contains('@') {
         self.docker.pull(image, &up.pull, ctx, warnings).await?;
       } else {
-        self
+        let mirror_id = self
           .docker
           .pull_pinned(image, digest, &up.pull, ctx)
           .await?;
+        verified_pins.insert(
+          image.clone(),
+          crate::docker::VerifiedPin {
+            digest: digest.clone(),
+            mirror_id,
+          },
+        );
       }
     }
-    Ok(images)
+    Ok((images, verified_pins))
   }
 
   async fn up_with_crash_logs(
@@ -1297,6 +1331,7 @@ impl Ops {
     &self,
     up: &ProjectUp,
     images: &[String],
+    verified_pins: &BTreeMap<String, crate::docker::VerifiedPin>,
     warnings: Vec<String>,
     previous_grace: u64,
     ctx: &Ctx,
@@ -1400,7 +1435,10 @@ impl Ops {
     .await?;
     Ok(ProjectUpResult {
       containers: state.containers,
-      images: self.docker.image_info(images, ctx).await,
+      images: self
+        .docker
+        .image_info_with_pins(images, verified_pins, ctx)
+        .await,
       warnings,
       retired: vec![],
     })
@@ -1504,7 +1542,7 @@ impl Ops {
       BTreeMap::new()
     };
     let prepared = async {
-      let images = match up.image_pull_mode {
+      let (images, verified_pins) = match up.image_pull_mode {
         Some(mode) => {
           self.pull_explicit(up, mode, ctx, &mut warnings).await?
         }
@@ -1521,11 +1559,11 @@ impl Ops {
         ctx,
       )
       .await?;
-      Ok::<_, ApiError>(images)
+      Ok::<_, ApiError>((images, verified_pins))
     }
     .await;
-    let images = match prepared {
-      Ok(images) => images,
+    let (images, verified_pins) = match prepared {
+      Ok(prepared) => prepared,
       Err(error) => {
         if let Err(back) = self
           .restore_images(
@@ -1618,7 +1656,14 @@ impl Ops {
       _ => vec![],
     };
     match self
-      .finish_up(up, &images, warnings, previous_grace, ctx)
+      .finish_up(
+        up,
+        &images,
+        &verified_pins,
+        warnings,
+        previous_grace,
+        ctx,
+      )
       .await
     {
       Ok(result) => {
@@ -2391,13 +2436,102 @@ esac
       "pins":{"app@sha256:fixed":"sha256:old"},
       "pull":{"mirrors":{},"mirrors_only":false,"attempt_timeout_secs":1}
     })).unwrap();
-    let images = ops
+    let (images, verified_pins) = ops
       .pull_all(&up, &Ctx::detached(), &mut vec![])
       .await
       .unwrap();
     assert_eq!(images, ["app@sha256:fixed"]);
+    assert!(verified_pins.is_empty());
     assert!(dir.path().join("pulled").is_file());
     assert!(!dir.path().join("unexpected").exists());
+  }
+
+  #[tokio::test]
+  async fn pull_all_reports_pinned_digest_with_multiple_repo_digests_and_mirror()
+   {
+    let old = format!("sha256:{}", "2".repeat(64));
+    let new = format!("sha256:{}", "7".repeat(64));
+    let mirror_new = format!("sha256:{}", "8".repeat(64));
+    let script = format!(
+      r#"
+case "$1:$2:$4" in
+  compose:*:*) printf 'redis:8-alpine\npostgres:18-alpine\n' ;;
+  'image:inspect:{{{{json .RepoDigests}}}}')
+    if [ "$5" = "redis:8-alpine" ]; then
+      printf '["redis@{old}","redis@{new}"]\n'
+    else
+      printf '["postgres@{old}"]\n'
+    fi
+    ;;
+  'image:inspect:{{{{.Id}}}}')
+    if [ "$5" = "postgres:18-alpine" ]; then
+      printf 'sha256:pg-id\n'
+    else
+      printf 'sha256:redis-id\n'
+    fi
+    ;;
+  'image:inspect:{{{{.Id}}}}|{{{{json .RepoDigests}}}}')
+    if [ "$5" = "redis:8-alpine" ]; then
+      printf 'sha256:redis-id|["redis@{old}","redis@{new}"]\n'
+    else
+      printf 'sha256:pg-id|["postgres@{old}"]\n'
+    fi
+    ;;
+  pull:*) exit 0 ;;
+  tag:*) exit 0 ;;
+  image:rm:*) exit 0 ;;
+  *) exit 2 ;;
+esac
+"#
+    );
+    let (dir, docker) = crate::docker::fake_docker(&script);
+    let ops = Ops::new(
+      docker.clone(),
+      Reporter::new(docker.clone(), None),
+      String::new(),
+      HostShell::prepare(docker.clone(), "s1".into()).await,
+      dir.path().into(),
+    );
+    let up: ProjectUp = serde_json::from_value(serde_json::json!({
+      "project":"app", "compose":"services: {}", "hash":"h",
+      "pins":{
+        "redis:8-alpine": new,
+        "postgres:18-alpine": mirror_new
+      },
+      "pull":{
+        "mirrors":{"docker.io":["mirror.example.test"]},
+        "mirrors_only":true,
+        "attempt_timeout_secs":1
+      }
+    }))
+    .unwrap();
+    let (images, verified_pins) = ops
+      .pull_all(&up, &Ctx::detached(), &mut vec![])
+      .await
+      .unwrap();
+    let infos = docker
+      .image_info_with_pins(&images, &verified_pins, &Ctx::detached())
+      .await;
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0].image, "redis:8-alpine");
+    assert_eq!(infos[0].digest, Some(format!("redis@{new}")));
+    assert_eq!(infos[1].image, "postgres:18-alpine");
+    assert_eq!(
+      infos[1].digest,
+      Some(format!("postgres@{mirror_new}"))
+    );
+    // 若本地镜像 ID 已变化，不能继续沿用旧的镜像源拉取摘要。
+    let mut mismatched = verified_pins.clone();
+    mismatched.get_mut("postgres:18-alpine").unwrap().mirror_id =
+      Some("sha256:other-id".into());
+    let infos = docker
+      .image_info_with_pins(
+        &["postgres:18-alpine".into()],
+        &mismatched,
+        &Ctx::detached(),
+      )
+      .await;
+    assert_eq!(infos[0].digest, Some(format!("postgres@{old}")));
   }
 
   #[test]
