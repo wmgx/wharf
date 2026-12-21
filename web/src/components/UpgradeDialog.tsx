@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { UploadIcon } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BellOffIcon, UploadIcon } from "lucide-react";
+import { toast } from "sonner";
+import { api } from "@/api";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { Tag } from "@/components/StatusBits";
@@ -13,12 +15,32 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   SOURCE_IMAGE_KEY,
   buildBatchUpgradeItems,
   buildUpgradeChanges,
+  directImageIgnoreScope,
+  isConfigOnlyServicePlan,
+  serviceCheckableImages,
+  setContainerImageIgnore,
+  setServiceWideIgnore,
+  wholeServiceIgnoreScope,
   type ServiceUpgradeItem,
 } from "@/lib/serviceUpdates";
-import type { Change, ServiceView, VersionCheck } from "@/types";
+import { useStatus } from "@/status";
+import type {
+  Change,
+  ServiceSpec,
+  ServiceView,
+  UpdateIgnoreScope,
+  VersionCheck,
+} from "@/types";
 
 export function UpgradeDialog({
   open,
@@ -36,14 +58,29 @@ export function UpgradeDialog({
   onApplied?: () => void;
 }) {
   const actions = useActions();
+  const { status, refresh } = useStatus();
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
+  const liveServices = useMemo(
+    () => services.map((s) => status?.services.find((cur) => cur.name === s.name) ?? s),
+    [services, status?.services],
+  );
+  const liveServiceMap = useMemo(
+    () => new Map(liveServices.map((s) => [s.name, s])),
+    [liveServices],
+  );
 
   const items = useMemo(
-    () => (open ? buildBatchUpgradeItems(services, updates) : []),
-    [open, services, updates],
+    () => (open ? buildBatchUpgradeItems(liveServices, updates) : []),
+    [open, liveServices, updates],
   );
 
   const groups = useMemo(() => {
-    const map = new Map<string, { service: string; displayName: string; server?: string; items: ServiceUpgradeItem[] }>();
+    const map = new Map<
+      string,
+      { service: string; displayName: string; server?: string; items: ServiceUpgradeItem[] }
+    >();
     for (const item of items) {
       let g = map.get(item.service);
       if (!g) {
@@ -62,13 +99,49 @@ export function UpgradeDialog({
 
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [selectedOpt, setSelectedOpt] = useState<Record<string, string>>({});
+  const [ignoringKey, setIgnoringKey] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const seenKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (!open) return;
-    setChecked(new Set(items.filter((i) => i.defaultChecked).map((i) => i.key)));
-    const next: Record<string, string> = {};
-    for (const i of items) next[i.key] = i.defaultOption;
-    setSelectedOpt(next);
+    if (!open) {
+      wasOpenRef.current = false;
+      seenKeysRef.current = new Set();
+      return;
+    }
+    const freshOpen = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    if (freshOpen) {
+      seenKeysRef.current = new Set(items.map((i) => i.key));
+      setChecked(new Set(items.filter((i) => i.defaultChecked).map((i) => i.key)));
+      const next: Record<string, string> = {};
+      for (const i of items) next[i.key] = i.defaultOption;
+      setSelectedOpt(next);
+      return;
+    }
+    const itemByKey = new Map(items.map((i) => [i.key, i]));
+    const prevSeen = seenKeysRef.current;
+    setChecked((prev) => {
+      const next = new Set<string>();
+      for (const it of items) {
+        if (prevSeen.has(it.key)) {
+          if (prev.has(it.key)) next.add(it.key);
+        } else if (it.defaultChecked) {
+          next.add(it.key);
+        }
+      }
+      return next;
+    });
+    setSelectedOpt((prev) => {
+      const next: Record<string, string> = {};
+      for (const it of items) {
+        const chosen = prev[it.key];
+        next[it.key] =
+          chosen && it.options.some((o) => o.value === chosen) ? chosen : it.defaultOption;
+      }
+      return next;
+    });
+    seenKeysRef.current = new Set(itemByKey.keys());
   }, [open, items]);
 
   const toggleItem = (key: string, next: boolean) => {
@@ -91,11 +164,102 @@ export function UpgradeDialog({
     });
   };
 
+  const persistSpec = async (
+    serviceName: string,
+    spec: ServiceSpec,
+    fallbackTitle: string,
+  ): Promise<boolean> => {
+    const changes: Change[] = [{ op: "upsert_service", name: serviceName, spec }];
+    const plan = await api.plan(changes);
+    if (plan.items.length) {
+      if (!isConfigOnlyServicePlan(plan, serviceName)) {
+        onOpenChange(false);
+        actions.plan({ title: fallbackTitle, changes });
+        return false;
+      }
+      await api.apply(plan.plan_id, []);
+    }
+    await refresh();
+    return true;
+  };
+
+  const ignoreTarget = async (opts: {
+    busyKey: string;
+    serviceName: string;
+    label: string;
+    scope: UpdateIgnoreScope;
+    image?: string;
+  }) => {
+    if (ignoringKey) return;
+    const latestSvc =
+      statusRef.current?.services.find((s) => s.name === opts.serviceName) ??
+      liveServiceMap.get(opts.serviceName);
+    if (!latestSvc) return;
+    const allImages = serviceCheckableImages(latestSvc).map((e) => e.image);
+    const prevScope = opts.image
+      ? directImageIgnoreScope(latestSvc.spec.update_ignore, opts.image, allImages)
+      : wholeServiceIgnoreScope(latestSvc.spec.update_ignore, latestSvc.spec.source, allImages);
+    const nextRules = opts.image
+      ? setContainerImageIgnore(latestSvc.spec.update_ignore, opts.image, allImages, opts.scope)
+      : setServiceWideIgnore(
+          latestSvc.spec.update_ignore,
+          latestSvc.spec.source,
+          opts.scope,
+          allImages,
+        );
+    const nextSpec: ServiceSpec = { ...latestSvc.spec, update_ignore: nextRules };
+    const scopeLabel = opts.scope === "all" ? "全部更新" : "大版本更新";
+    setIgnoringKey(opts.busyKey);
+    try {
+      const applied = await persistSpec(
+        opts.serviceName,
+        nextSpec,
+        `忽略 ${opts.label} ${scopeLabel}`,
+      );
+      if (!applied) return;
+      toast.success(`已忽略 ${opts.label} ${scopeLabel}`, {
+        action: {
+          label: "撤销",
+          onClick: () => {
+            const cur =
+              statusRef.current?.services.find((s) => s.name === opts.serviceName) ?? latestSvc;
+            const curImages = serviceCheckableImages(cur).map((e) => e.image);
+            const undoRules = opts.image
+              ? setContainerImageIgnore(cur.spec.update_ignore, opts.image, curImages, prevScope)
+              : setServiceWideIgnore(
+                  cur.spec.update_ignore,
+                  cur.spec.source,
+                  prevScope,
+                  curImages,
+                );
+            void persistSpec(
+              opts.serviceName,
+              { ...cur.spec, update_ignore: undoRules },
+              `撤销忽略 ${opts.label}`,
+            ).catch((e) => {
+              toast.error(`撤销忽略失败：${(e as Error).message}`);
+            });
+          },
+        },
+      });
+    } catch (e) {
+      toast.error(`设置忽略失败：${(e as Error).message}`);
+    } finally {
+      setIgnoringKey(null);
+    }
+  };
+
   const selectedCount = items.filter((i) => checked.has(i.key)).length;
   const selectedServices = new Set(
     items.filter((i) => checked.has(i.key)).map((i) => i.service),
   );
   const hasMajor = items.some((i) => i.majorOnly);
+  const singleGroup = groups.length === 1 ? groups[0] : null;
+  const singleGroupSvc = singleGroup ? liveServiceMap.get(singleGroup.service) : undefined;
+  const singleGroupIsBuild = Boolean(singleGroupSvc && "build" in singleGroupSvc.spec.source);
+  const singleGroupHasMajor = Boolean(
+    singleGroup?.items.some((i) => i.options.some((o) => o.major)),
+  );
 
   const submit = () => {
     const changes = buildUpgradeChanges(items, checked, selectedOpt) as Change[];
@@ -114,7 +278,11 @@ export function UpgradeDialog({
 
   const dialogTitle =
     title ??
-    (groups.length === 1 ? `升级 ${groups[0].displayName}` : `批量升级（${groups.length} 个服务）`);
+    (groups.length === 1
+      ? `升级 ${groups[0].displayName}`
+      : groups.length > 1
+        ? `批量升级（${groups.length} 个服务）`
+        : "升级服务");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -157,6 +325,50 @@ export function UpgradeDialog({
               >
                 清空
               </Button>
+              {singleGroup && (
+                <DropdownMenu modal={false}>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-muted-foreground"
+                      disabled={Boolean(ignoringKey)}
+                    >
+                      <BellOffIcon className="size-3" />
+                      忽略整服务
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {!singleGroupIsBuild && singleGroupHasMajor && (
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          void ignoreTarget({
+                            busyKey: `svc:${singleGroup.service}`,
+                            serviceName: singleGroup.service,
+                            label: singleGroup.displayName,
+                            scope: "major",
+                          })
+                        }
+                      >
+                        忽略此服务大版本
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem
+                      onSelect={() =>
+                        void ignoreTarget({
+                          busyKey: `svc:${singleGroup.service}`,
+                          serviceName: singleGroup.service,
+                          label: singleGroup.displayName,
+                          scope: "all",
+                        })
+                      }
+                    >
+                      {singleGroupIsBuild ? "忽略此服务更新" : "忽略此服务全部更新"}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
             </div>
           </div>
         )}
@@ -170,6 +382,9 @@ export function UpgradeDialog({
             groups.map((group) => {
               const allChecked = group.items.every((i) => checked.has(i.key));
               const someChecked = !allChecked && group.items.some((i) => checked.has(i.key));
+              const groupSvc = liveServiceMap.get(group.service);
+              const groupIsBuild = Boolean(groupSvc && "build" in groupSvc.spec.source);
+              const groupHasMajor = group.items.some((i) => i.options.some((o) => o.major));
               return (
                 <div key={group.service} className="divide-y">
                   {groups.length > 1 && (
@@ -187,11 +402,56 @@ export function UpgradeDialog({
                           </span>
                         )}
                       </label>
-                      {group.server && (
-                        <span className="font-mono text-meta text-muted-foreground shrink-0">
-                          {group.server}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        {group.server && (
+                          <span className="font-mono text-meta text-muted-foreground">
+                            {group.server}
+                          </span>
+                        )}
+                        <DropdownMenu modal={false}>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              className="text-muted-foreground"
+                              disabled={Boolean(ignoringKey)}
+                              aria-label={`忽略服务 ${group.displayName} 的更新`}
+                            >
+                              <BellOffIcon className="size-3" />
+                              忽略
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            {!groupIsBuild && groupHasMajor && (
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  void ignoreTarget({
+                                    busyKey: `svc:${group.service}`,
+                                    serviceName: group.service,
+                                    label: group.displayName,
+                                    scope: "major",
+                                  })
+                                }
+                              >
+                                忽略此服务大版本
+                              </DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                void ignoreTarget({
+                                  busyKey: `svc:${group.service}`,
+                                  serviceName: group.service,
+                                  label: group.displayName,
+                                  scope: "all",
+                                })
+                              }
+                            >
+                              {groupIsBuild ? "忽略此服务更新" : "忽略此服务全部更新"}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
                     </div>
                   )}
 
@@ -201,6 +461,11 @@ export function UpgradeDialog({
                     const curOpt =
                       item.options.find((o) => o.value === curValue) ?? item.options[0];
                     const hasContainers = item.containers.length > 0;
+                    const itemHasMajor = item.options.some((o) => o.major);
+                    const showRowIgnore = hasContainers || groups.length === 1;
+                    const itemLabel = hasContainers
+                      ? item.containers.join("/")
+                      : item.serviceDisplayName;
                     return (
                       <div
                         key={item.key}
@@ -233,7 +498,9 @@ export function UpgradeDialog({
                                   className="font-mono text-meta break-all"
                                   title={item.image}
                                 >
-                                  {item.image === SOURCE_IMAGE_KEY ? item.serviceDisplayName : item.image}
+                                  {item.image === SOURCE_IMAGE_KEY
+                                    ? item.serviceDisplayName
+                                    : item.image}
                                 </span>
                                 {curOpt?.major && <Tag tone="danger">大版本</Tag>}
                               </div>
@@ -241,10 +508,12 @@ export function UpgradeDialog({
                           </div>
                         </label>
 
-                        <div className="shrink-0 pl-6 sm:pl-0">
+                        <div className="flex items-center gap-1.5 shrink-0 pl-6 sm:pl-0">
                           {item.options.length === 1 ? (
                             <Tag tone={curOpt.major ? "danger" : "info"}>
-                              {curOpt.kind === "refresh" ? curOpt.label : `→ ${curOpt.label}`}
+                              {curOpt.kind === "refresh"
+                                ? curOpt.label
+                                : `→ ${curOpt.tag ?? curOpt.label}`}
                             </Tag>
                           ) : (
                             <AppSelect
@@ -260,6 +529,75 @@ export function UpgradeDialog({
                                 label: o.kind === "refresh" ? o.label : `→ ${o.label}`,
                               }))}
                             />
+                          )}
+
+                          {showRowIgnore && (
+                            <DropdownMenu modal={false}>
+                              <DropdownMenuTrigger asChild>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  className="text-muted-foreground"
+                                  disabled={Boolean(ignoringKey)}
+                                  aria-label={`忽略 ${itemLabel} 更新`}
+                                  title="忽略更新"
+                                >
+                                  <BellOffIcon className="size-3.5" />
+                                </Button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end">
+                                {!groupIsBuild && itemHasMajor && (
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      void ignoreTarget({
+                                        busyKey: item.key,
+                                        serviceName: item.service,
+                                        label: itemLabel,
+                                        scope: "major",
+                                        image: hasContainers ? item.image : undefined,
+                                      })
+                                    }
+                                  >
+                                    忽略大版本
+                                  </DropdownMenuItem>
+                                )}
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    void ignoreTarget({
+                                      busyKey: item.key,
+                                      serviceName: item.service,
+                                      label: itemLabel,
+                                      scope: "all",
+                                      image: hasContainers ? item.image : undefined,
+                                    })
+                                  }
+                                >
+                                  {hasContainers
+                                    ? "忽略此容器更新"
+                                    : groupIsBuild
+                                      ? "忽略此服务更新"
+                                      : "忽略此服务全部更新"}
+                                </DropdownMenuItem>
+                                {groups.length === 1 && items.length === 1 && hasContainers && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      onSelect={() =>
+                                        void ignoreTarget({
+                                          busyKey: `svc:${item.service}`,
+                                          serviceName: item.service,
+                                          label: group.displayName,
+                                          scope: "all",
+                                        })
+                                      }
+                                    >
+                                      忽略整个服务
+                                    </DropdownMenuItem>
+                                  </>
+                                )}
+                              </DropdownMenuContent>
+                            </DropdownMenu>
                           )}
                         </div>
                       </div>
@@ -277,7 +615,7 @@ export function UpgradeDialog({
           </Button>
           <Button
             type="button"
-            disabled={selectedCount === 0}
+            disabled={selectedCount === 0 || Boolean(ignoringKey)}
             className="gap-1.5"
             onClick={submit}
           >

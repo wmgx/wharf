@@ -58,7 +58,17 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cleanHow, howOf, type BuildHow } from "@/lib/build-how";
 import { isSelectablePrimaryRoute, serviceRegularRoutes } from "@/lib/serviceDomains";
-import { upgradeTagLabel, upgradeTagsForImage } from "@/lib/serviceUpdates";
+import {
+  directImageIgnoreScope,
+  extraUpdateIgnoreRules,
+  serviceCheckableImages,
+  setContainerImageIgnore,
+  setServiceWideIgnore,
+  setUpdateIgnoreRule,
+  upgradeTagLabel,
+  upgradeTagsForImage,
+  wholeServiceIgnoreScope,
+} from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { cronText } from "@/pages/tasks/model";
 import { useStatus } from "@/status";
@@ -69,6 +79,7 @@ import type {
   ServiceRenderView,
   ServiceSpec,
   ServiceView,
+  UpdateIgnoreScope,
   UsageRow,
 } from "@/types";
 import { ConfigFiles, filePathOk } from "./config-files";
@@ -383,6 +394,31 @@ function SettingsFields({
     Boolean(build?.git) ||
     (isCompose &&
       composeInfo.images.some((i) => !i.includes("@") && !i.includes("$")));
+  const ignoreRules = draft.update_ignore ?? [];
+  const ignoreImages = useMemo(
+    () =>
+      serviceCheckableImages(
+        { name: svc.name, spec: draft, containers: svc.containers },
+        isCompose ? composeInfo.serviceImages : undefined,
+      ),
+    [svc.name, draft, svc.containers, isCompose, composeInfo.serviceImages],
+  );
+  const allIgnoreImageNames = useMemo(
+    () => ignoreImages.map((e) => e.image),
+    [ignoreImages],
+  );
+  const wholeIgnoreScope = wholeServiceIgnoreScope(
+    ignoreRules,
+    draft.source,
+    allIgnoreImageNames,
+  );
+  const extraIgnoreRules = extraUpdateIgnoreRules(
+    ignoreRules,
+    draft.source,
+    allIgnoreImageNames,
+  );
+  const showUpdateIgnore =
+    isImage || isCompose || Boolean(build?.git) || ignoreRules.length > 0;
 
   const [toolsEl, setToolsEl] = useState<HTMLElement | null>(null);
   useEffect(() => {
@@ -671,6 +707,7 @@ function SettingsFields({
         "auto_update_policy",
         "auto_update_allow_stateful",
         "auto_update_backup",
+        "update_ignore",
         "crash_guard",
         "restart_schedule",
       ]),
@@ -1400,6 +1437,147 @@ function SettingsFields({
                       />
                     </Line>
                   </>
+                )}
+              </>
+            )}
+            {showUpdateIgnore && (
+              <>
+                <Line label="忽略更新">
+                  <AppSelect
+                    ariaLabel="忽略更新"
+                    value={wholeIgnoreScope ?? "none"}
+                    onValueChange={(v) =>
+                      set({
+                        update_ignore: setServiceWideIgnore(
+                          draft.update_ignore,
+                          draft.source,
+                          v === "none" ? null : (v as UpdateIgnoreScope),
+                          allIgnoreImageNames,
+                        ),
+                      })
+                    }
+                    className="w-40"
+                    options={
+                      build
+                        ? [
+                            { value: "none", label: "正常提醒" },
+                            { value: "all", label: "忽略全部更新" },
+                          ]
+                        : [
+                            { value: "none", label: "正常提醒" },
+                            { value: "major", label: "忽略大版本" },
+                            { value: "all", label: "忽略全部更新" },
+                          ]
+                    }
+                  />
+                </Line>
+                {isCompose &&
+                  ignoreImages.length > 1 &&
+                  wholeIgnoreScope !== "all" && (
+                    <div className="px-5 py-3 space-y-2.5">
+                      <div className="text-meta text-muted-foreground">按容器忽略</div>
+                      <div className="space-y-2">
+                        {ignoreImages.map((entry) => {
+                          const direct = directImageIgnoreScope(
+                            ignoreRules,
+                            entry.image,
+                            allIgnoreImageNames,
+                          );
+                          const value =
+                            wholeIgnoreScope === "major"
+                              ? direct === "all"
+                                ? "all"
+                                : "none"
+                              : (direct ?? "none");
+                          const label = entry.containers.join(" / ") || entry.image;
+                          return (
+                            <div
+                              key={entry.image}
+                              className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="font-medium truncate">{label}</div>
+                                {entry.containers.length > 0 && (
+                                  <div
+                                    className="font-mono text-meta text-muted-foreground truncate"
+                                    title={entry.image}
+                                  >
+                                    {entry.image}
+                                  </div>
+                                )}
+                              </div>
+                              <AppSelect
+                                ariaLabel={`忽略 ${label} 更新`}
+                                value={value}
+                                onValueChange={(v) =>
+                                  set({
+                                    update_ignore: setContainerImageIgnore(
+                                      draft.update_ignore,
+                                      entry.image,
+                                      allIgnoreImageNames,
+                                      v === "none" ? null : (v as UpdateIgnoreScope),
+                                    ),
+                                  })
+                                }
+                                className="w-44 shrink-0"
+                                options={
+                                  wholeIgnoreScope === "major"
+                                    ? [
+                                        { value: "none", label: "跟随整服务（忽略大版本）" },
+                                        { value: "all", label: "忽略全部更新" },
+                                      ]
+                                    : [
+                                        { value: "none", label: "正常提醒" },
+                                        { value: "major", label: "忽略大版本" },
+                                        { value: "all", label: "忽略全部更新" },
+                                      ]
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                {extraIgnoreRules.length > 0 && (
+                  <div className="px-5 py-3 space-y-2">
+                    <div className="text-meta text-muted-foreground">其他忽略规则</div>
+                    <div className="space-y-1.5">
+                      {extraIgnoreRules.map((rule) => (
+                        <div
+                          key={rule.image}
+                          className="flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="font-mono text-meta truncate"
+                              title={rule.image}
+                            >
+                              {rule.image}
+                            </span>
+                            <Tag>{rule.scope === "all" ? "全部" : "大版本"}</Tag>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            className="text-muted-foreground shrink-0"
+                            onClick={() =>
+                              set({
+                                update_ignore: setUpdateIgnoreRule(
+                                  draft.update_ignore,
+                                  rule.image,
+                                  null,
+                                ),
+                              })
+                            }
+                          >
+                            移除
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </>
             )}

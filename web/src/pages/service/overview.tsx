@@ -22,7 +22,13 @@ import { MetricsPanel } from "@/components/metrics";
 import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
 import { LimitsSuggestDialog } from "./limits-suggest";
-import { buildServiceUpgradeItems, serviceOverviewUpdateText } from "@/lib/serviceUpdates";
+import {
+  buildServiceUpgradeItems,
+  serviceCheckableImages,
+  serviceOverviewUpdateText,
+  updateIgnoreSummary,
+  wholeServiceIgnoreScope,
+} from "@/lib/serviceUpdates";
 import { isPrimaryServiceRoute } from "@/lib/serviceDomains";
 import { useStatus } from "@/status";
 import type {
@@ -411,11 +417,50 @@ export function ServiceOverviewTab({
             <div>
               <dt>版本检查</dt>
               <dd className="text-right wrap-anywhere">
-                {!update
-                  ? "未检查"
-                  : update.error
-                    ? "检查失败"
-                    : serviceOverviewUpdateText(buildServiceUpgradeItems(svc, update))}
+                {(() => {
+                  const allImgs = serviceCheckableImages(svc).map((e) => e.image);
+                  const wholeIgnore = wholeServiceIgnoreScope(
+                    svc.spec.update_ignore,
+                    svc.spec.source,
+                    allImgs,
+                  );
+                  const ignoreText = updateIgnoreSummary(
+                    svc.spec.update_ignore,
+                    svc.spec.source,
+                    allImgs,
+                  );
+                  if (wholeIgnore === "all") {
+                    return (
+                      <Link
+                        className="text-muted-foreground hover:underline"
+                        to="?tab=settings&section=svc-sec-auto"
+                      >
+                        已忽略全部更新
+                      </Link>
+                    );
+                  }
+                  const statusText = !update
+                    ? "未检查"
+                    : update.error
+                      ? "检查失败"
+                      : serviceOverviewUpdateText(buildServiceUpgradeItems(svc, update));
+                  return (
+                    <>
+                      {statusText}
+                      {ignoreText && (
+                        <>
+                          {" · "}
+                          <Link
+                            className="text-muted-foreground hover:underline"
+                            to="?tab=settings&section=svc-sec-auto"
+                          >
+                            {ignoreText}
+                          </Link>
+                        </>
+                      )}
+                    </>
+                  );
+                })()}
               </dd>
             </div>
           </dl>
