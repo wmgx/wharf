@@ -1,16 +1,28 @@
 import { useMemo, useState } from "react";
-import { DownloadIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, DownloadIcon, RefreshCwIcon } from "lucide-react";
 import { usePoll } from "@/api";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Segmented } from "@/components/fields";
-import { Facts, Panel } from "@/components/kit";
-import { StatusBadge, StatusDot } from "@/components/StatusBits";
+import { Facts, Panel, Tip } from "@/components/kit";
+import { StatusBadge, StatusDot, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  groupChecksBySubject,
+  groupServerChecks,
+  isIssueStatus,
+  layerLabel,
+  routeWorstStatus,
+  sortRoutesBySeverity,
+  summarizeDoctor,
+  type ServerDoctorCard,
+} from "@/lib/doctorView";
+import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import { ExternalServices } from "@/pages/settings/external-status";
@@ -22,6 +34,7 @@ import type {
   DoctorReport,
   ImagesView,
   ReportView,
+  RouteDiagnosis,
   UptimeView,
   UsageRow,
 } from "@/types";
@@ -42,47 +55,327 @@ function fmtBytes(bytes?: number | null): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function CheckGroup({
+function DoctorServersCard({
+  servers,
+  onNavigate,
+}: {
+  servers: ServerDoctorCard[];
+  onNavigate: (path: string) => void;
+}) {
+  if (servers.length === 0) return null;
+  const bad = servers.filter((s) => s.status === "bad").length;
+  const warn = servers.filter((s) => s.status === "warn").length;
+  const badgeText =
+    bad > 0
+      ? `${bad} 异常${warn > 0 ? ` · ${warn} 提醒` : ""}`
+      : warn > 0
+        ? `${warn} 提醒`
+        : "全部在线";
+  const badgeTone: "ok" | "warn" | "error" = bad > 0 ? "error" : warn > 0 ? "warn" : "ok";
+
+  return (
+    <Card className="gap-0 overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b px-5 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-title font-semibold">服务器</h2>
+          <span className="text-meta tabular-nums text-muted-foreground">{servers.length}</span>
+        </div>
+        <StatusBadge tone={badgeTone} text={badgeText} />
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,210px),1fr))] gap-2.5 p-4">
+        {servers.map((s) => (
+          <button
+            key={s.name}
+            type="button"
+            onClick={() => onNavigate(s.path)}
+            className={cn(
+              "group flex flex-col justify-between gap-1.5 rounded-lg border px-3.5 py-2.5 text-left transition-colors cursor-pointer",
+              s.status === "bad"
+                ? "border-destructive/30 bg-destructive/5 hover:bg-destructive/10"
+                : s.status === "warn"
+                  ? "border-warning/40 bg-warning/5 hover:bg-warning/10"
+                  : "bg-muted/20 hover:bg-accent/50",
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-2">
+                <StatusDot tone={dotTone(s.status)} />
+                <span className="truncate font-mono text-body font-medium">{s.name}</span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1 text-meta text-muted-foreground">
+                <span
+                  className={cn(
+                    s.status === "bad"
+                      ? "text-destructive"
+                      : s.status === "warn"
+                        ? "text-warning"
+                        : undefined,
+                  )}
+                >
+                  {s.agentDetail}
+                </span>
+                <ChevronRightIcon className="size-3.5 opacity-40 transition-opacity group-hover:opacity-80" />
+              </span>
+            </div>
+            {s.extras.length > 0 && (
+              <div className="space-y-1 pl-4">
+                {s.extras.map((extra, idx) => (
+                  <div key={`${extra.layer}-${idx}`} className="text-meta text-muted-foreground break-words">
+                    <span className="mr-1.5 inline-block align-middle">
+                      <Tag tone={extra.status === "bad" ? "danger" : "neutral"}>{layerLabel(extra.layer)}</Tag>
+                    </span>
+                    <span>{extra.detail}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </button>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function DoctorCheckCard({
   title,
   items,
-  onClick,
+  defaultLayer,
+  onNavigate,
 }: {
   title: string;
   items: DoctorCheck[];
-  onClick?: (item: DoctorCheck) => void;
+  defaultLayer?: string;
+  onNavigate: (path: string) => void;
 }) {
   if (items.length === 0) return null;
+  const groups = groupChecksBySubject(items);
+  const bad = items.filter((c) => c.status === "bad").length;
+  const warn = items.filter((c) => c.status === "warn").length;
+  const badgeText =
+    bad > 0
+      ? `${bad} 故障${warn > 0 ? ` · ${warn} 提醒` : ""}`
+      : warn > 0
+        ? `${warn} 提醒`
+        : "全部正常";
+  const badgeTone: "ok" | "warn" | "error" = bad > 0 ? "error" : warn > 0 ? "warn" : "ok";
+
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">
-          {title}（{items.length}）
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="divide-y text-xs">
-        {items.map((c, idx) => (
-          <div
-            key={`${c.layer}-${c.subject}-${idx}`}
-            className="flex flex-wrap items-center justify-between gap-2 py-2.5"
-          >
-            <div className="flex min-w-0 items-start gap-2">
-              <StatusDot tone={dotTone(c.status)} className="mt-1 shrink-0" />
-              <div className="min-w-0">
-                <div className="font-medium text-foreground break-words">
-                  {c.subject}{" "}
-                  <span className="font-mono text-meta text-muted-foreground">[{c.layer}]</span>
+    <Card className="gap-0 overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b px-5 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-title font-semibold">{title}</h2>
+          <span className="text-meta tabular-nums text-muted-foreground">{items.length}</span>
+        </div>
+        <StatusBadge tone={badgeTone} text={badgeText} />
+      </div>
+      <div className="divide-y">
+        {groups.map((g) => {
+          const single = g.items.length === 1;
+          const first = g.items[0];
+          const showSingleLayer = single && Boolean(first.layer) && first.layer !== defaultLayer;
+          const clickable = Boolean(g.path);
+          return (
+            <div
+              key={g.key}
+              role={clickable ? "button" : undefined}
+              tabIndex={clickable ? 0 : undefined}
+              onClick={
+                clickable
+                  ? (e) => {
+                      if (window.getSelection()?.toString() || (e.target as HTMLElement).closest("a,button")) return;
+                      if (g.path) onNavigate(g.path);
+                    }
+                  : undefined
+              }
+              onKeyDown={
+                clickable
+                  ? (e) => {
+                      if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget && g.path) {
+                        e.preventDefault();
+                        onNavigate(g.path);
+                      }
+                    }
+                  : undefined
+              }
+              className={cn(
+                "px-5 py-3 transition-colors",
+                clickable && "cursor-pointer hover:bg-accent/40",
+              )}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <StatusDot tone={dotTone(g.worst)} />
+                  <span className="font-mono text-body font-medium text-foreground break-all">{g.name}</span>
+                  {g.kindLabel && <Tag>{g.kindLabel}</Tag>}
+                  {showSingleLayer && <Tag>{layerLabel(first.layer)}</Tag>}
                 </div>
-                <div className="text-muted-foreground break-words">{c.detail}</div>
+                <div className="flex shrink-0 items-center gap-2 text-meta text-muted-foreground">
+                  {!single && <span className="tabular-nums">{g.items.length} 项</span>}
+                  {clickable && <ChevronRightIcon className="size-4 opacity-60" />}
+                </div>
               </div>
+              {single ? (
+                <p className="mt-1 pl-4 text-meta leading-relaxed text-muted-foreground break-words">
+                  {first.detail}
+                </p>
+              ) : (
+                <ul className="mt-1.5 space-y-1.5 pl-4">
+                  {g.items.map((item, idx) => (
+                    <li
+                      key={`${item.layer}-${idx}`}
+                      className="flex items-start gap-2 text-meta leading-relaxed text-muted-foreground"
+                    >
+                      <StatusDot tone={dotTone(item.status)} className="mt-1.5 size-1.5 shrink-0" />
+                      <div className="min-w-0 flex-1 break-words">
+                        {item.layer && item.layer !== defaultLayer && (
+                          <span className="mr-1.5 inline-block align-middle">
+                            <Tag>{layerLabel(item.layer)}</Tag>
+                          </span>
+                        )}
+                        <span>{item.detail}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-            {onClick && (
-              <Button type="button" variant="outline" size="xs" onClick={() => onClick(c)}>
-                查看
-              </Button>
-            )}
-          </div>
-        ))}
-      </CardContent>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+function DoctorRoutesCard({
+  routes,
+  onNavigate,
+}: {
+  routes: RouteDiagnosis[];
+  onNavigate: (path: string) => void;
+}) {
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  const sorted = useMemo(() => sortRoutesBySeverity(routes), [routes]);
+  const bad = sorted.filter((r) => routeWorstStatus(r) === "bad").length;
+  const warn = sorted.filter((r) => routeWorstStatus(r) === "warn").length;
+  const badgeText =
+    sorted.length === 0
+      ? "暂无"
+      : bad > 0
+        ? `${bad} 故障${warn > 0 ? ` · ${warn} 提醒` : ""}`
+        : warn > 0
+          ? `${warn} 提醒`
+          : "全部正常";
+  const badgeTone: "ok" | "warn" | "error" | "idle" =
+    sorted.length === 0 ? "idle" : bad > 0 ? "error" : warn > 0 ? "warn" : "ok";
+
+  return (
+    <Card className="gap-0 overflow-hidden">
+      <div className="flex items-center justify-between gap-2 border-b px-5 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-title font-semibold">域名访问链路</h2>
+          <span className="text-meta tabular-nums text-muted-foreground">{sorted.length}</span>
+        </div>
+        <StatusBadge tone={badgeTone} text={badgeText} />
+      </div>
+      {sorted.length === 0 ? (
+        <div className="px-5 py-4 text-body text-muted-foreground">暂无域名链路诊断记录</div>
+      ) : (
+        <div className="divide-y">
+          {sorted.map((route) => {
+            const worst = routeWorstStatus(route);
+            const expanded = toggled[route.hostname] ?? worst === "bad";
+            const issueCheck =
+              route.checks.find((c) => c.status === "bad") ?? route.checks.find((c) => c.status === "warn");
+            return (
+              <div key={route.hostname}>
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 py-3 transition-colors hover:bg-accent/35">
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => setToggled((prev) => ({ ...prev, [route.hostname]: !expanded }))}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
+                  >
+                    <ChevronDownIcon
+                      className={cn(
+                        "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                        !expanded && "-rotate-90",
+                      )}
+                    />
+                    <StatusDot tone={dotTone(worst)} />
+                    <span className="font-mono text-body font-medium break-all">{route.hostname}</span>
+                    {route.edge_app && <Tag>Edge · {route.edge_app}</Tag>}
+                    {!expanded && issueCheck && (
+                      <span className="hidden truncate text-meta text-muted-foreground lg:inline">
+                        · {layerLabel(issueCheck.layer)}：{issueCheck.detail}
+                      </span>
+                    )}
+                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {route.checks.map((chk, idx) => (
+                      <Tip
+                        key={`${chk.layer}-${idx}`}
+                        text={`${layerLabel(chk.layer)} · ${chk.subject}：${chk.detail}`}
+                      >
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-meta whitespace-nowrap",
+                            chk.status === "bad"
+                              ? "bg-destructive/12 text-destructive font-medium"
+                              : chk.status === "warn"
+                                ? "bg-warning/14 text-foreground"
+                                : "bg-secondary/70 text-muted-foreground",
+                          )}
+                        >
+                          <StatusDot tone={dotTone(chk.status)} className="size-1.5" />
+                          <span>{layerLabel(chk.layer)}</span>
+                        </span>
+                      </Tip>
+                    ))}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="ml-1 text-muted-foreground"
+                      onClick={() => onNavigate(`/domains/${encodeURIComponent(route.hostname)}`)}
+                    >
+                      查看
+                      <ChevronRightIcon />
+                    </Button>
+                  </div>
+                </div>
+                {expanded && (
+                  <div className="grid grid-cols-1 gap-2 px-5 pb-3.5 pt-0.5 sm:grid-cols-2 lg:grid-cols-5">
+                    {route.checks.map((chk, idx) => (
+                      <div
+                        key={`${chk.layer}-${idx}`}
+                        className={cn(
+                          "rounded-lg border px-3 py-2 text-meta",
+                          chk.status === "bad"
+                            ? "border-destructive/30 bg-destructive/5"
+                            : chk.status === "warn"
+                              ? "border-warning/40 bg-warning/5"
+                              : "bg-muted/20",
+                        )}
+                      >
+                        <div className="flex items-center gap-1.5 font-medium text-foreground">
+                          <StatusDot tone={dotTone(chk.status)} className="size-1.5" />
+                          <span>{layerLabel(chk.layer)}</span>
+                        </div>
+                        <div className="mt-1 truncate font-mono text-muted-foreground" title={chk.subject}>
+                          {chk.subject}
+                        </div>
+                        <div className="mt-0.5 leading-relaxed text-muted-foreground break-words">
+                          {chk.detail}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </Card>
   );
 }
@@ -108,11 +401,38 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
   const { guardedNavigate } = useShell();
 
   // 1. Doctor 健康体检
+  const [healthFilter, setHealthFilter] = useState<"all" | "issues">("all");
+  const [doctorRefreshing, setDoctorRefreshing] = useState(false);
   const {
     data: doctor,
+    loading: doctorLoading,
     error: doctorError,
     refresh: refreshDoctor,
   } = usePoll<DoctorReport>(tab === "health" ? "/api/doctor" : null, 60000);
+
+  const handleRefreshDoctor = async () => {
+    setDoctorRefreshing(true);
+    try {
+      await refreshDoctor();
+    } finally {
+      setDoctorRefreshing(false);
+    }
+  };
+
+  const doctorView = useMemo(() => {
+    if (!doctor) return null;
+    const summary = summarizeDoctor(doctor);
+    const serverCards = groupServerChecks(doctor.servers);
+    const issuesOnly = healthFilter === "issues";
+    return {
+      summary,
+      servers: issuesOnly ? serverCards.filter((s) => isIssueStatus(s.status)) : serverCards,
+      checks: issuesOnly ? (doctor.checks ?? []).filter((c) => isIssueStatus(c.status)) : (doctor.checks ?? []),
+      config: issuesOnly ? (doctor.config ?? []).filter((c) => isIssueStatus(c.status)) : (doctor.config ?? []),
+      vendors: issuesOnly ? (doctor.vendors ?? []).filter((c) => isIssueStatus(c.status)) : (doctor.vendors ?? []),
+      routes: issuesOnly ? doctor.routes.filter((r) => isIssueStatus(routeWorstStatus(r))) : doctor.routes,
+    };
+  }, [doctor, healthFilter]);
 
   // 2. 资源排行
   const [sortBy, setSortBy] = useState<"mem" | "cpu" | "pct">("mem");
@@ -169,84 +489,130 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
       {tab === "health" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-medium">
-              <ShieldAlertIcon className="size-4 text-muted-foreground" />
-              <span>
-                集群链路与配置诊断
-                {doctor?.checked_at ? `（检查于 ${ago(doctor.checked_at)}）` : ""}
-              </span>
+            <div className="flex flex-wrap items-center gap-3">
+              <Segmented
+                value={healthFilter}
+                onChange={setHealthFilter}
+                options={[
+                  ["all", "全部"],
+                  [
+                    "issues",
+                    doctorView && doctorView.summary.issues > 0
+                      ? `仅异常 (${doctorView.summary.issues})`
+                      : "仅异常",
+                  ],
+                ]}
+              />
+              {doctor?.checked_at && (
+                <span className="text-meta text-muted-foreground">检查于 {ago(doctor.checked_at)}</span>
+              )}
             </div>
-            <Button type="button" variant="outline" size="sm" onClick={refreshDoctor}>
-              <RefreshCwIcon className="size-3.5" />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={doctorRefreshing}
+              onClick={() => void handleRefreshDoctor()}
+            >
+              <RefreshCwIcon className={cn("size-3.5", doctorRefreshing && "animate-spin")} />
               重新体检
             </Button>
           </div>
 
           <ErrorNote error={doctorError} />
 
-          {doctor && (
-            <>
-              <CheckGroup title="服务器" items={doctor.servers} />
-              <CheckGroup title="基础检查" items={doctor.checks ?? []} />
-              <CheckGroup title="配置检查" items={doctor.config ?? []} />
-              <CheckGroup title="厂商凭证" items={doctor.vendors ?? []} />
+          {doctorLoading && !doctorView && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-[72px] rounded-xl" />
+                ))}
+              </div>
+              <Skeleton className="h-28 rounded-xl" />
+              <Skeleton className="h-44 rounded-xl" />
+            </div>
+          )}
 
-              <Card>
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-sm">域名访问链路（{doctor.routes.length}）</CardTitle>
-                </CardHeader>
-                <CardContent className="divide-y text-xs">
-                  {doctor.routes.length === 0 ? (
-                    <div className="py-4 text-muted-foreground">暂无域名链路诊断记录</div>
-                  ) : (
-                    doctor.routes.map((route) => {
-                      const worst: CheckStatus = route.checks.some((c) => c.status === "bad")
-                        ? "bad"
-                        : route.checks.some((c) => c.status === "warn")
-                          ? "warn"
-                          : "ok";
-                      return (
-                        <div key={route.hostname} className="space-y-1.5 py-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <StatusDot tone={dotTone(worst)} />
-                              <span className="font-mono font-medium break-all">{route.hostname}</span>
-                              {route.edge_app && (
-                                <span className="font-mono text-meta text-muted-foreground">
-                                  edge:{route.edge_app}
-                                </span>
-                              )}
-                            </div>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() =>
-                                guardedNavigate(`/domains/${encodeURIComponent(route.hostname)}`)
-                              }
-                            >
-                              查看域名
-                            </Button>
-                          </div>
-                          <div className="grid gap-1 pl-4">
-                            {route.checks.map((chk, idx) => (
-                              <div key={`${chk.layer}-${idx}`} className="flex items-start gap-2">
-                                <StatusDot tone={dotTone(chk.status)} className="mt-1 shrink-0" />
-                                <span className="font-mono text-meta text-muted-foreground shrink-0">
-                                  {chk.layer}
-                                </span>
-                                <span className="text-muted-foreground break-words">
-                                  {chk.subject}：{chk.detail}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })
+          {doctorView && (
+            <>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <Panel className="px-4 py-3">
+                  <div className="text-meta text-muted-foreground">故障</div>
+                  <div
+                    className={cn(
+                      "mt-1 font-mono text-lg font-semibold tabular-nums",
+                      doctorView.summary.bad > 0 ? "text-destructive" : "text-foreground",
+                    )}
+                  >
+                    {doctorView.summary.bad}
+                  </div>
+                </Panel>
+                <Panel className="px-4 py-3">
+                  <div className="text-meta text-muted-foreground">提醒</div>
+                  <div
+                    className={cn(
+                      "mt-1 font-mono text-lg font-semibold tabular-nums",
+                      doctorView.summary.warn > 0 ? "text-warning" : "text-foreground",
+                    )}
+                  >
+                    {doctorView.summary.warn}
+                  </div>
+                </Panel>
+                <Panel className="px-4 py-3">
+                  <div className="text-meta text-muted-foreground">服务器</div>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className="font-mono text-lg font-semibold tabular-nums">
+                      {doctorView.summary.serversOk}/{doctorView.summary.serversTotal}
+                    </span>
+                    <span className="text-meta text-muted-foreground">
+                      {doctorView.summary.serversTotal === 0
+                        ? "暂无"
+                        : doctorView.summary.serversOk === doctorView.summary.serversTotal
+                          ? "全部在线"
+                          : `${doctorView.summary.serversTotal - doctorView.summary.serversOk} 异常`}
+                    </span>
+                  </div>
+                </Panel>
+                <Panel className="px-4 py-3">
+                  <div className="text-meta text-muted-foreground">域名链路</div>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className="font-mono text-lg font-semibold tabular-nums">
+                      {doctorView.summary.routesOk}/{doctorView.summary.routesTotal}
+                    </span>
+                    <span className="text-meta text-muted-foreground">
+                      {doctorView.summary.routesTotal === 0
+                        ? "暂无"
+                        : doctorView.summary.routesBad > 0
+                          ? `${doctorView.summary.routesBad} 故障`
+                          : doctorView.summary.routesWarn > 0
+                            ? `${doctorView.summary.routesWarn} 提醒`
+                            : "全部正常"}
+                    </span>
+                  </div>
+                </Panel>
+              </div>
+
+              {healthFilter === "issues" && doctorView.summary.issues === 0 ? (
+                <Panel className="flex items-center gap-2.5 px-5 py-4 text-body">
+                  <StatusDot tone="ok" />
+                  <span>全部检查项正常</span>
+                </Panel>
+              ) : (
+                <>
+                  <DoctorServersCard servers={doctorView.servers} onNavigate={guardedNavigate} />
+                  <DoctorCheckCard title="基础检查" items={doctorView.checks} onNavigate={guardedNavigate} />
+                  <DoctorCheckCard
+                    title="配置检查"
+                    items={doctorView.config}
+                    defaultLayer="config"
+                    onNavigate={guardedNavigate}
+                  />
+                  <DoctorCheckCard title="厂商凭证" items={doctorView.vendors} onNavigate={guardedNavigate} />
+                  {(healthFilter === "all" || doctorView.routes.length > 0) && (
+                    <DoctorRoutesCard routes={doctorView.routes} onNavigate={guardedNavigate} />
                   )}
-                </CardContent>
-              </Card>
+                </>
+              )}
             </>
           )}
 

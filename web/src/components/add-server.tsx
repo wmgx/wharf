@@ -62,6 +62,10 @@ export function AddServer({ initial, onClose, children }: {
 }) {
   const [method, setMethod] = useState<string>(initial);
   const [cloudOpened, setCloudOpened] = useState(initial === "cloud");
+  useEffect(() => {
+    setMethod(initial);
+    if (initial === "cloud") setCloudOpened(true);
+  }, [initial]);
   const { status } = useStatus();
   const [name, setName] = useState("");
   const [core, setCore] = useState<CoreAddresses | null>(null);
@@ -122,13 +126,10 @@ export function AddServer({ initial, onClose, children }: {
         }} className="flex-1 min-h-0 gap-0">
           {!info && (
             <TabsList className="px-2 shrink-0">
-              <TabsTrigger disabled={busy} value="cloud">新建云服务器</TabsTrigger>
               <TabsTrigger value="join">接入已有机器</TabsTrigger>
+              <TabsTrigger disabled={busy} value="cloud">新建云服务器</TabsTrigger>
             </TabsList>
           )}
-          <TabsContent value="cloud" forceMount className="min-h-0 flex flex-col data-[state=inactive]:hidden">
-            {cloudOpened && children}
-          </TabsContent>
           <TabsContent value="join" className="min-h-0 flex flex-col">
             <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
               {!info ? (
@@ -201,6 +202,9 @@ export function AddServer({ initial, onClose, children }: {
                 </Button>
               )}
             </SheetFooter>
+          </TabsContent>
+          <TabsContent value="cloud" forceMount className="min-h-0 flex flex-col data-[state=inactive]:hidden">
+            {cloudOpened && children}
           </TabsContent>
         </Tabs>
       </SheetContent>
