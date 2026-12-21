@@ -1,9 +1,16 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, ArrowUpCircle, Bell, Check, CheckCheck, RefreshCw } from "lucide-react";
+import { ArrowRight, ArrowUpCircle, Bell, Check, CheckCheck, RefreshCw, ShieldBan } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
+import {
+  alertDestination,
+  AlertOffendersPanel,
+  AlertRemediationButtons,
+} from "@/components/AlertActions";
 import { EmptyState } from "@/components/EmptyState";
+import { Segmented } from "@/components/fields";
 import { issueDestination, useIssues } from "@/components/issues";
 import { StatusBadge } from "@/components/StatusBits";
 import { UpgradeDialog } from "@/components/UpgradeDialog";
@@ -16,9 +23,11 @@ import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
-import type { AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
+import type { AlertMeta, AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
+import { History } from "./history";
 
 type FilterKind = "all" | "error" | "warn" | "update" | "acked";
+type InboxViewTab = "open" | "history";
 
 interface InboxItem {
   id: string;
@@ -26,6 +35,8 @@ interface InboxItem {
   title: string;
   targetObj: string;
   summary?: string;
+  body?: string;
+  meta?: AlertMeta | null;
   time: string;
   acked: boolean;
   targetPath: string;
@@ -33,35 +44,14 @@ interface InboxItem {
   issue?: Issue;
 }
 
-function alertPath(rule: string, subject: string, isCustom?: boolean): string {
-  if (isCustom) return `/services/${encodeURIComponent(subject)}?tab=metrics`;
-  if (rule === "expiry_soon" || rule === "expiry_urgent") {
-    const [kind, ...parts] = subject.split(":");
-    const name = encodeURIComponent(parts.join(":"));
-    return kind === "domain" ? `/domains?q=${name}` : `/servers/${name}?tab=settings`;
-  }
-  const name = encodeURIComponent(subject);
-  if (["domain_down", "cert_expiring"].includes(rule)) return `/domains/${name}`;
-  if (["link_cert_expiring", "link_ca_expiring"].includes(rule)) return "/domains?tab=gateways";
-  if (["container_restarting", "http_5xx", "oom_killed"].includes(rule)) return `/services/${name}?tab=logs`;
-  if (["monitor_failed", "svc_mem_near_limit", "heartbeat_late"].includes(rule)) return `/services/${name}?tab=metrics`;
-  if (["log_keyword", "port_down"].includes(rule)) return `/services/${encodeURIComponent(subject.split(":")[0])}?tab=metrics`;
-  if (rule === "mem_forecast") {
-    if (subject.startsWith("服务 ")) return `/services/${encodeURIComponent(subject.slice(3))}?tab=metrics`;
-    if (subject.startsWith("服务器 ")) return `/servers/${encodeURIComponent(subject.slice(4))}`;
-  }
-  if (["link_loss", "tailnet_relay", "tailnet_key_expiring", "external_incident"].includes(rule)) return "/network";
-  if (rule === "vendor_token_invalid") return "/security?tab=external-creds";
-  if (rule === "host_unit_down") return `/servers/${encodeURIComponent(subject.split(":")[0])}?tab=host`;
-  return `/servers/${name}${rule === "disk_forecast" ? "?tab=disk" : ""}`;
-}
-
-/** 待处理：纯收件箱（全部待处理 / 紧急 / 提醒 / 可更新 / 已确认） */
+/** 待处理：当前待处理事项 + 最近 14 天告警记录 */
 export function InboxPage() {
   const { status, refresh } = useStatus();
   const { guardedNavigate } = useShell();
   const actions = useActions();
   const issues = useIssues();
+  const [sp, setSp] = useSearchParams();
+  const viewTab: InboxViewTab = sp.get("tab") === "history" ? "history" : "open";
   const { data: alerts, refresh: refreshAlerts } = usePoll<AlertsView>("/api/alerts", 30000);
 
   const [filter, setFilter] = useListState<FilterKind>("filter", "all");
@@ -86,9 +76,11 @@ export function InboxPage() {
         title: f.title,
         targetObj: f.subject,
         summary: alerts?.rules.find((r) => r.id === f.rule)?.name ?? f.rule,
+        body: f.body,
+        meta: f.meta,
         time: new Date(f.since).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }),
         acked: Boolean(f.ack),
-        targetPath: alertPath(f.rule, f.subject, isCustom),
+        targetPath: alertDestination(f.rule, f.subject, isCustom) ?? "/inbox",
         alert: { rule: f.rule, subject: f.subject },
       });
     }
@@ -213,61 +205,103 @@ export function InboxPage() {
     }
   };
 
+  const setViewTab = (next: InboxViewTab) => {
+    const p = new URLSearchParams(sp);
+    if (next === "history") p.set("tab", "history");
+    else p.delete("tab");
+    setSp(p, { replace: true });
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-        {(
-          [
-            ["all", "全部待处理"],
-            ["error", "紧急"],
-            ["warn", "提醒"],
-            ["update", "可更新"],
-            ["acked", "已确认已知"],
-          ] as const
-        ).map(([k, lbl]) => (
-          <button
-            key={k}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Segmented
+          value={viewTab}
+          onChange={setViewTab}
+          options={[
+            ["open", `待处理（${activeItems.length}）`],
+            ["history", "告警记录"],
+          ]}
+        />
+        <div className="flex flex-wrap gap-2">
+          <Button
             type="button"
-            aria-pressed={filter === k}
-            onClick={() => setFilter(k)}
-            className={cn(
-              "px-3 py-1.5 rounded-lg border transition-colors cursor-pointer tabular-nums",
-              filter === k ? "border-primary bg-accent text-foreground font-medium" : "bg-card text-muted-foreground hover:text-foreground hover:bg-accent/50"
-            )}
+            variant="outline"
+            size="sm"
+            className="gap-1.5"
+            onClick={() => guardedNavigate("/network?tab=access&sub=auto")}
           >
-            {lbl}
-          </button>
-        ))}
-
-        <div className="ml-auto flex flex-wrap gap-2">
-          <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => guardedNavigate("/observe?tab=alerts")}>
+            <ShieldBan className="size-3.5" />
+            自动封禁
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="gap-1.5"
+            onClick={() => guardedNavigate("/observe?tab=alerts")}
+          >
             <Bell className="size-3.5" />
             告警与通知设置
           </Button>
-          <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={checking} onClick={checkUpdates}>
-            <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
-            检查更新
-          </Button>
-          {(filter === "update" || (filter === "all" && updatableServices.length > 1)) && batchUpgradeCount > 0 && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="gap-1.5"
-              onClick={() => setUpgradeServices(updatableServices)}
-            >
-              <ArrowUpCircle className="size-3.5" />
-              批量升级 ({updatableServices.length})
-            </Button>
-          )}
-          {filter !== "acked" && ackableVisible.length > 0 && (
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={() => setAckTargets(ackableVisible)}>
-              <CheckCheck className="size-3.5" />
-              全部标为已知
-            </Button>
-          )}
         </div>
       </div>
+
+      {viewTab === "history" ? (
+        <History
+          onOpenRule={() => guardedNavigate("/observe?tab=alerts&sub=rules")}
+        />
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(
+              [
+                ["all", "全部待处理"],
+                ["error", "紧急"],
+                ["warn", "提醒"],
+                ["update", "可更新"],
+                ["acked", "已确认已知"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={filter === k}
+                onClick={() => setFilter(k)}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg border transition-colors cursor-pointer tabular-nums",
+                  filter === k ? "border-primary bg-accent text-foreground font-medium" : "bg-card text-muted-foreground hover:text-foreground hover:bg-accent/50"
+                )}
+              >
+                {lbl}
+              </button>
+            ))}
+
+            <div className="ml-auto flex flex-wrap gap-2">
+              <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={checking} onClick={checkUpdates}>
+                <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
+                检查更新
+              </Button>
+              {(filter === "update" || (filter === "all" && updatableServices.length > 1)) && batchUpgradeCount > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="gap-1.5"
+                  onClick={() => setUpgradeServices(updatableServices)}
+                >
+                  <ArrowUpCircle className="size-3.5" />
+                  批量升级 ({updatableServices.length})
+                </Button>
+              )}
+              {filter !== "acked" && ackableVisible.length > 0 && (
+                <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={busy} onClick={() => setAckTargets(ackableVisible)}>
+                  <CheckCheck className="size-3.5" />
+                  全部标为已知
+                </Button>
+              )}
+            </div>
+          </div>
 
       <Input
         aria-label="搜索待处理事项"
@@ -304,6 +338,17 @@ export function InboxPage() {
                   {!item.title.includes(item.targetObj) && (
                     <span className="font-mono text-[11px] wrap-anywhere px-1.5 py-0.5 rounded bg-secondary text-muted-foreground">{item.targetObj}</span>
                   )}
+                  {(item.meta?.offenders?.length ?? 0) > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[11px] text-destructive">
+                      <ShieldBan className="size-3" />
+                      {item.meta!.offenders!.length} 个来源 IP
+                    </span>
+                  )}
+                  {(item.meta?.auto_actions?.length ?? 0) > 0 && (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                      自动处置 {item.meta!.auto_actions!.length}
+                    </span>
+                  )}
                 </div>
                 <div className="text-muted-foreground truncate">
                   {item.summary && `${item.summary} · `}{item.time}
@@ -336,7 +381,7 @@ export function InboxPage() {
       </Dialog>
 
       <Sheet open={Boolean(selectedItem)} onOpenChange={(o) => !o && setSelected(undefined)}>
-        <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
+        <SheetContent className="w-full sm:max-w-lg flex flex-col gap-0 p-0">
           {selectedItem && (
             <>
               <SheetHeader className="border-b px-5 py-4">
@@ -347,6 +392,32 @@ export function InboxPage() {
               </SheetHeader>
               <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
                 {selectedItem.summary && <p className="text-body wrap-anywhere">{selectedItem.summary}</p>}
+                {selectedItem.body && (
+                  <pre className="max-h-56 overflow-y-auto rounded-lg border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap break-words">
+                    {selectedItem.body}
+                  </pre>
+                )}
+                {selectedItem.alert && (
+                  <AlertOffendersPanel
+                    meta={selectedItem.meta}
+                    rule={selectedItem.alert.rule}
+                    subject={selectedItem.alert.subject}
+                    open={Boolean(selectedItem)}
+                  />
+                )}
+                {selectedItem.alert && (
+                  <div className="space-y-1.5 border-t pt-3">
+                    <div className="text-xs font-medium text-muted-foreground">快捷处置</div>
+                    <AlertRemediationButtons
+                      rule={selectedItem.alert.rule}
+                      subject={selectedItem.alert.subject}
+                      onDone={() => {
+                        refreshAlerts();
+                        refresh();
+                      }}
+                    />
+                  </div>
+                )}
                 {selectedItem.issue && (
                   <details className="text-meta text-muted-foreground">
                     <summary className="cursor-pointer">技术详情</summary>
@@ -412,6 +483,8 @@ export function InboxPage() {
         services={upgradeServices ?? []}
         updates={status?.updates?.services}
       />
+        </>
+      )}
     </div>
   );
 }

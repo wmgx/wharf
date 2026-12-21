@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowRightIcon, ExternalLinkIcon, Loader2Icon, PlusIcon, RefreshCwIcon, ShieldCheckIcon } from "lucide-react";
+import { ArrowRightIcon, ExternalLinkIcon, Loader2Icon, PlusIcon, RefreshCwIcon, ShieldBanIcon, ShieldCheckIcon } from "lucide-react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { AccessProtection } from "@/components/access-protection";
 import { useActions } from "@/components/actions";
+import { QuickBanDialog, type QuickBanTarget } from "@/components/AlertActions";
 import { AddAlias } from "@/components/add-alias";
 import { AddRedirect } from "@/components/add-redirect";
 import { FORM_SECTION, AnchorSettingsLayout } from "@/components/AnchorSettingsLayout";
@@ -425,12 +426,14 @@ function DomainDetailContent({
   const matchingKeys = keys.filter((k) => k.hosts.includes(route.spec.hostname));
   const matchingPasses = passes.filter((p) => p.host === route.spec.hostname && !p.expired);
 
+  const [logStatus, setLogStatus] = useState<"" | "401,403" | "429" | "4xx" | "5xx">("");
+  const [quickBan, setQuickBan] = useState<QuickBanTarget | null>(null);
   const gwBase = route.gateway
     ? `/api/gateways/${encodeURIComponent(route.gateway)}`
     : null;
   const gwAccessPath =
     (tab === "logs" || tab === "overview") && gwBase
-      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=${tab === "logs" ? 200 : 8}`
+      ? `${[gwBase, "access-logs"].join("/")}?host=${encodeURIComponent(route.spec.hostname)}&tail=${tab === "logs" ? 200 : 8}${tab === "logs" ? "&ip_summary=1" : ""}${tab === "logs" && logStatus ? `&status=${encodeURIComponent(logStatus)}` : ""}`
       : null;
   const {
     data: accessLogs,
@@ -786,11 +789,26 @@ function DomainDetailContent({
   const logsBody = (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">
-          {route.gateway
-            ? `来自网关 ${route.gateway} 的访问日志（host=${route.spec.hostname}）`
-            : "当前路由未绑定网关"}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground">
+            {route.gateway
+              ? `来自网关 ${route.gateway} 的访问日志（host=${route.spec.hostname}）`
+              : "当前路由未绑定网关"}
+          </span>
+          {route.gateway && (
+            <Segmented
+              value={logStatus}
+              onChange={(v) => setLogStatus(v as "" | "401,403" | "429" | "4xx" | "5xx")}
+              options={[
+                ["", "全部"],
+                ["401,403", "401/403"],
+                ["429", "429"],
+                ["4xx", "4xx"],
+                ["5xx", "5xx"],
+              ]}
+            />
+          )}
+        </div>
         {route.gateway && (
           <Button type="button" variant="outline" size="xs" onClick={refreshLogs}>
             <RefreshCwIcon className="size-3" />
@@ -799,11 +817,53 @@ function DomainDetailContent({
         )}
       </div>
       <ErrorNote error={accessLogsError} />
+      {accessLogs?.top_ips && accessLogs.top_ips.length > 0 && (
+        <Panel className="p-3 space-y-2">
+          <div className="text-xs font-medium text-muted-foreground">
+            来源 IP 排行（{logStatus || "全部状态"}）
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {accessLogs.top_ips.slice(0, 8).map((item) => (
+              <div
+                key={item.ip}
+                className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
+              >
+                <span className="font-mono font-medium">{item.ip}</span>
+                <span className="tabular-nums text-muted-foreground">
+                  {item.total > 0 ? `${item.matched}/${item.total}` : item.matched} 次
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="destructive"
+                  onClick={() =>
+                    setQuickBan({
+                      ip: item.ip,
+                      scopeKind: "route",
+                      scopeTarget: route.spec.hostname,
+                      reason: `${route.spec.hostname} 访问异常（${logStatus || "高频"} ${item.matched} 次）`,
+                      hosts: [route.spec.hostname],
+                    })
+                  }
+                >
+                  <ShieldBanIcon className="size-3" />
+                  封禁
+                </Button>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
       <LogTextBox
         title="访问日志"
         text={accessLogsText}
         filename={`${route.spec.hostname}-access.log`}
         heightClass={FILL_LOG}
+      />
+      <QuickBanDialog
+        target={quickBan}
+        onClose={() => setQuickBan(null)}
+        onDone={refreshLogs}
       />
     </div>
   );

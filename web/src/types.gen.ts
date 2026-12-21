@@ -13,6 +13,31 @@ export interface AccessLogEntry {
   ts: string;
 }
 
+export interface AccessIpHostCount {
+  count: number;
+  host: string;
+}
+
+export interface AccessIpSummary {
+  /**
+   * 该 IP 命中的域名及次数（按次数降序）。
+   */
+  hosts?: AccessIpHostCount[];
+  ip: string;
+  /**
+   * 窗口内命中筛选条件的请求次数。
+   */
+  matched: number;
+  /**
+   * 代表性请求路径（不含 query，最多 5 条）。
+   */
+  sample_paths?: string[];
+  /**
+   * 窗口内该 IP 的总请求次数（未知时为 0）。
+   */
+  total: number;
+}
+
 export interface AccessLogsResult {
   entries: AccessLogEntry[];
   matched: number;
@@ -21,6 +46,7 @@ export interface AccessLogsResult {
   scanned_lines: number;
   scanner_stats?: ScannerStats | null;
   skipped: number;
+  top_ips?: AccessIpSummary[];
   truncated: boolean;
   warnings?: string[];
 }
@@ -186,8 +212,28 @@ export interface AlertAckView {
   note?: string | null;
 }
 
+/**
+ * 自动处置记录摘要（记在告警现场里，便于回看与一键解封）。
+ */
+export interface AlertAutoAction {
+  /**
+   * 动作类型：`ban`（已自动封禁）或 `suggest_ban`（观察模式建议）。
+   */
+  action: string;
+  ban_id?: string | null;
+  rule_id: string;
+  scope_kind: IpBanScopeKind;
+  scope_target?: string;
+  summary?: string;
+  target: string;
+  ttl_secs?: number | null;
+}
+
 export interface AlertHistoryView {
   at: number;
+  body?: string;
+  id: number;
+  meta?: AlertMeta | null;
   /**
    * true 是恢复。
    */
@@ -202,6 +248,151 @@ export interface AlertHistoryView {
   source: string;
   subject?: string | null;
   title: string;
+}
+
+/**
+ * 告警结构化现场（随正在触发告警和历史记录一起返回）。
+ */
+export interface AlertMeta {
+  auto_actions?: AlertAutoAction[];
+  gateway?: string | null;
+  offenders?: AlertOffenderIp[];
+}
+
+/**
+ * 告警触发时附带的来源 IP 现场摘要（用于一键封禁与排查）。
+ */
+export interface AlertOffenderIp {
+  /**
+   * 命中次数（如 5 分钟内 401/403 次数、扫描次数或登录失败次数）。
+   */
+  count: number;
+  /**
+   * 该 IP 命中的域名列表（用于判断单域名封禁还是全局封禁）。
+   */
+  hosts?: string[];
+  ip: string;
+  /**
+   * 代表性路径（最多 3 条，已脱敏）。
+   */
+  paths?: string[];
+  /**
+   * 受保护原因（非空时提示不可自动封禁，例如“内网/组网”“管理员近期登录”“白名单”）。
+   */
+  protected_reason?: string | null;
+  /**
+   * 建议封禁范围（1 个域名为 route，多域名或门禁/扫描为 global）。
+   */
+  suggested_scope: IpBanScopeKind;
+  suggested_target?: string;
+  /**
+   * 窗口内该 IP 的总请求数（未知时为 0）。
+   */
+  total: number;
+}
+
+/**
+ * 自动封禁整体配置。
+ */
+export interface AutoBanConfig {
+  /**
+   * 单 IP 高频 401/403 自动封禁。
+   */
+  http_401_403: AutoBanRuleConfig;
+  /**
+   * 登录/门禁防爆破（login_lockout）重复触发升级为网关封禁。
+   */
+  login_lockout: AutoBanRuleConfig;
+  /**
+   * 生效中的自动封禁条数上限（默认 200）。
+   */
+  max_active_bans: number;
+  /**
+   * 扫描器（block_scanners）高频命中自动封禁。
+   */
+  scanner: AutoBanRuleConfig;
+  /**
+   * 手动配置的“永不自动封禁”白名单（支持 IP、CIDR 或 `@server:<服务器>`）。
+   */
+  whitelist: string[];
+}
+
+/**
+ * 一条自动封禁处置或观察建议记录。
+ */
+export interface AutoBanEventView {
+  /**
+   * `ban` | `suggest` | `skipped_protected` | `skipped_limit`
+   */
+  action: string;
+  at: number;
+  ban_id?: string | null;
+  hits: number;
+  hosts?: string[];
+  id: number;
+  ip: string;
+  reason?: string;
+  rule_id: string;
+  scope_kind: IpBanScopeKind;
+  scope_target?: string;
+  total: number;
+  ttl_secs?: number | null;
+}
+
+/**
+ * 自动封禁规则的运行模式。
+ */
+export type AutoBanMode = "off" | "suggest" | "auto";
+
+/**
+ * 单条自动封禁规则的参数。
+ */
+export interface AutoBanRuleConfig {
+  /**
+   * 首次封禁时长（秒）。
+   */
+  ban_ttl_secs: number;
+  /**
+   * 单 IP 异常请求占比下限（0..=100；401/403 规则使用）。
+   */
+  min_error_pct: number;
+  /**
+   * 单 IP 在统计窗口内最少命中次数。
+   */
+  min_hits: number;
+  mode: AutoBanMode;
+  /**
+   * 24 小时内重复触发升级后的封禁时长（秒）。
+   */
+  repeat_ttl_secs: number;
+  scope: AutoBanScopePolicy;
+  /**
+   * 统计时间窗口（分钟）。
+   */
+  window_mins: number;
+}
+
+/**
+ * 自动封禁作用域策略。
+ */
+export type AutoBanScopePolicy = "adaptive" | "route" | "global";
+
+/**
+ * `GET /api/ip-acl/auto-ban` 返回视图。
+ */
+export interface AutoBanView {
+  active_auto_bans: number;
+  config: AutoBanConfig;
+  protected_sources: string[];
+  recent_events: AutoBanEventView[];
+}
+
+/**
+ * 加入自动封禁白名单请求（可选同时解除一条封禁）。
+ */
+export interface AutoBanWhitelistRequest {
+  entry: string;
+  unban_id?: string | null;
 }
 
 export type AlertLevel = "urgent" | "digest";
@@ -1674,6 +1865,8 @@ export interface FileSpec {
 
 export interface FiringView {
   ack?: AlertAckView | null;
+  body?: string;
+  meta?: AlertMeta | null;
   rule: string;
   /**
    * 开始触发的时间（毫秒）。
