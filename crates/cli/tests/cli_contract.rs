@@ -9,6 +9,11 @@ fn json_single_doc_exit_code_and_detect_only() {
     .unwrap();
   assert_eq!(invalid.status.code(), Some(1));
   assert!(invalid.stderr.is_empty());
+  assert!(
+    !String::from_utf8_lossy(&invalid.stdout)
+      .trim_end()
+      .contains('\n')
+  );
   let error: serde_json::Value =
     serde_json::from_slice(&invalid.stdout).unwrap();
   assert_eq!(error["code"], "InvalidInput");
@@ -31,6 +36,11 @@ fn json_single_doc_exit_code_and_detect_only() {
     .unwrap();
   assert!(detected.status.success());
   assert!(detected.stderr.is_empty());
+  assert!(
+    !String::from_utf8_lossy(&detected.stdout)
+      .trim_end()
+      .contains('\n')
+  );
   let detected: serde_json::Value =
     serde_json::from_slice(&detected.stdout).unwrap();
   assert_eq!(detected["language"], "python");
