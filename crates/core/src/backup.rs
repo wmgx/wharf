@@ -186,7 +186,7 @@ pub(crate) fn service_target(
     .ok_or_else(|| {
       ApiError::invalid(format!("服务 {service} 没有开启备份"))
         .suggest(format!(
-          "wharf backup enable {service} --to <server>"
+          "wharf data backup enable {service} --to <server>"
         ))
     })
 }
@@ -361,7 +361,7 @@ pub(crate) fn limit_job(
       job.bwlimit_kbps = Some(limit);
     } else {
       progress(format!(
-        "服务器 {server} 的 agent 版本旧，跳过备份或恢复限速；先 wharf upgrade"
+        "服务器 {server} 的 agent 版本旧，跳过备份或恢复限速；先 wharf ops upgrade"
       ));
     }
   }
@@ -403,7 +403,7 @@ pub(crate) fn old_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 版本旧，无法安全备份或恢复"),
   )
-  .with_hint("运行 wharf upgrade 升级 agent")
+  .with_hint("运行 wharf ops upgrade 升级 agent")
 }
 
 pub(crate) fn require_safe_backup(
@@ -714,8 +714,8 @@ async fn preflight(
 
 pub(crate) fn old_backup_v2(server: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, format!("服务器 {server} 的 agent 版本旧，不支持备份浏览、差异预览、留底、排除与自定义保留策略"))
-    .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-    .suggest("wharf upgrade")
+    .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+    .suggest("wharf ops upgrade")
 }
 
 fn prune_key(service: &str, target: &str) -> String {
@@ -1752,8 +1752,8 @@ pub async fn cleanup_legacy(
     return Err(ApiError::new(
       ErrorCode::ConfirmRequired,
       "清理旧全局备份口令后无法再回退用 WHARF_BACKUP_KEY 解密旧仓库，需要确认 backup/legacy",
-    ).with_hint("先确认 wharf backup core 和各服务的历史快照均已验证可读")
-      .suggest("wharf backup cleanup-legacy --confirm backup/legacy")
+    ).with_hint("先确认 wharf data backup core 和各服务的历史快照均已验证可读")
+      .suggest("wharf data backup cleanup-legacy --confirm backup/legacy")
       .into());
   }
   let _lock = s
@@ -1798,7 +1798,7 @@ pub async fn cleanup_legacy(
             "服务器 {target} 上的 {service} 仓库还没有服务专属口令"
           ),
         )
-        .with_hint("运行 wharf backup migrate")
+        .with_hint("运行 wharf data backup migrate")
       })?;
       let current = current_key(&keys)?;
       let old_keys: Vec<ResticKeyInfo> = match local_call(
@@ -2018,7 +2018,7 @@ pub async fn restore_now(
       )
       .with_hint("原来的数据会改名保留在 /srv/.wharf-restore/ 下")
       .suggest(format!(
-        "wharf backup restore {name} --snapshot {} --confirm {address}",
+        "wharf data backup restore {name} --snapshot {} --confirm {address}",
         req.snapshot
       ))
       .into(),

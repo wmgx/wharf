@@ -4080,7 +4080,7 @@ pub(crate) fn can_rollback_service(spec: &ServiceSpec) -> bool {
 
 pub(crate) fn safe_rollback_warning(server: &str) -> String {
   format!(
-    "服务器 {server} 的 agent 版本旧，部署或网关重建失败时无法自动回滚，建议先运行 wharf upgrade"
+    "服务器 {server} 的 agent 版本旧，部署或网关重建失败时无法自动回滚，建议先运行 wharf ops upgrade"
   )
 }
 
@@ -4457,7 +4457,7 @@ async fn service_up(
     && !state.hub.supports_runtime_v2(server)
   {
     progress(format!(
-      "提醒：服务器 {server} 的 agent 版本较旧，自定义启动上限和就绪探活暂未生效，请运行 wharf upgrade 升级"
+      "提醒：服务器 {server} 的 agent 版本较旧，自定义启动上限和就绪探活暂未生效，请运行 wharf ops upgrade 升级"
     ));
   }
   let project_files = crate::project_files::resolved(
@@ -5359,7 +5359,7 @@ mod tests {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(error.hint.unwrap().contains("wharf upgrade"));
+    assert!(error.hint.unwrap().contains("wharf ops upgrade"));
     assert_eq!(
       stored_plan(&state, &plan_id)
         .await
@@ -6908,7 +6908,7 @@ async fn purge_delete_rejects_old_agent_without_shared_volumes() {
   .await
   .unwrap_err();
   assert_eq!(e.code, ErrorCode::Conflict);
-  assert_eq!(e.suggest, ["wharf upgrade"]);
+  assert_eq!(e.suggest, ["wharf ops upgrade"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

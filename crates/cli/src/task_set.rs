@@ -243,7 +243,7 @@ fn apply_task_set(
         ApiError::invalid(format!(
           "当前任务是 {current}，不支持 {flag}"
         ))
-        .with_hint("更换任务形式请用 wharf task add"),
+        .with_hint("更换任务形式请用 wharf ops task add"),
       );
     }
   }
@@ -404,7 +404,7 @@ pub(super) async fn set(
     super::show(&task, false, j);
     if !j {
       println!(
-        "提示：不带参数为只读查看。修改示例：wharf task set {} --timeout 300",
+        "提示：不带参数为只读查看。修改示例：wharf ops task set {} --timeout 300",
         args.name
       );
     }

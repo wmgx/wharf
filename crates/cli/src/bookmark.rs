@@ -76,7 +76,7 @@ pub async fn bookmark(
             .find(|b| &b.id == id)
             .ok_or_else(|| {
               ApiError::not_found(format!("书签 {id} 不存在"))
-                .suggest("wharf bookmark list")
+                .suggest("wharf ops bookmark list")
             })?
             .spec,
         )

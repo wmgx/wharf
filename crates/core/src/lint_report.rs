@@ -135,7 +135,7 @@ fn check_all(
       _ => continue,
     }
     let subject = format!("task/{name}");
-    let remove = format!("wharf task rm {name}");
+    let remove = format!("wharf ops task rm {name}");
     if !matches!(&spec.how, TaskKind::Exec { .. })
       && !world.servers.contains_key(&spec.server)
     {
@@ -188,7 +188,7 @@ fn check_all(
           Error,
           subject.clone(),
           error.message,
-          format!("wharf task show {name}"),
+          format!("wharf ops task show {name}"),
         );
       }
     }
@@ -249,9 +249,9 @@ fn check_all(
           .map(|(_, host)| format!(" --host {host}"))
           .collect::<String>();
         let command = if hosts.is_empty() {
-          format!("wharf gate key rm {name}")
+          format!("wharf network gate key rm {name}")
         } else {
-          format!("wharf gate key add {name}{hosts}")
+          format!("wharf network gate key add {name}{hosts}")
         };
         add(
           "stale_gate_key_host",
@@ -269,7 +269,9 @@ fn check_all(
           Warning,
           format!("app_account/{account}"),
           format!("关联域名 {host} 不存在"),
-          format!("wharf sso account unlink {account} {host}"),
+          format!(
+            "wharf network sso account unlink {account} {host}"
+          ),
         );
       }
     }
@@ -288,7 +290,7 @@ fn check_all(
           Info,
           format!("app_account/{name}"),
           "账号没有域名或服务引用".into(),
-          format!("wharf sso account rm {name}"),
+          format!("wharf network sso account rm {name}"),
         );
       }
     }
@@ -298,10 +300,10 @@ fn check_all(
       for (name, service) in rows {
         if !world.services.contains_key(service) {
           let cmd = if custom {
-            format!("wharf alert custom rm {name}")
+            format!("wharf ops alert custom rm {name}")
           } else {
             format!(
-              "wharf alert set {name} --service {service} --reset"
+              "wharf ops alert set {name} --service {service} --reset"
             )
           };
           add(
@@ -341,7 +343,7 @@ fn check_all(
           Warning,
           format!("alert_suppression/{id}"),
           "抑制目标不存在".into(),
-          format!("wharf alert suppress rm {id}"),
+          format!("wharf ops alert suppress rm {id}"),
         );
       }
     }
@@ -413,7 +415,7 @@ fn check_all(
           Warning,
           format!("bookmark/{id}"),
           "集群内书签的域名没有路由".into(),
-          format!("wharf bookmark rm {id}"),
+          format!("wharf ops bookmark rm {id}"),
         );
       }
     }
@@ -457,7 +459,7 @@ fn check_all(
               "纯 DNS 记录 {} 所在域名没有匹配的厂商账号",
               row.spec.hostname
             ),
-            "wharf account list".into(),
+            "wharf ops account list".into(),
           );
         }
         if let Err(err) =
@@ -468,11 +470,9 @@ fn check_all(
             Warning,
             subject,
             err.message,
-            err
-              .suggest
-              .into_iter()
-              .next()
-              .unwrap_or_else(|| format!("wharf dns show {id}")),
+            err.suggest.into_iter().next().unwrap_or_else(|| {
+              format!("wharf network dns show {id}")
+            }),
           );
         }
       }
@@ -747,7 +747,7 @@ fn lint_gate_key_retains_gated_hosts_and_finds_sibling_bookmark() {
     .unwrap();
   assert_eq!(
     stale.suggest,
-    ["wharf gate key add mixed --host live.example.test"]
+    ["wharf network gate key add mixed --host live.example.test"]
   );
   assert!(
     report.findings.iter().any(

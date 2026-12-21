@@ -259,7 +259,7 @@ fn target(
     if p.udp {
       let port = &p.name;
       return Err(ApiError::invalid(format!(
-        "服务 {name} 的端口 {port} 是 UDP，wharf connect 只转发 TCP"
+        "服务 {name} 的端口 {port} 是 UDP，wharf network connect 只转发 TCP"
       )));
     }
     if component.is_none()

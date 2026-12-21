@@ -169,7 +169,7 @@ fn read_file_from_archive(
       "代码包 {} 不在控制面上",
       &sha256[..12]
     ))
-    .with_hint("重新执行 wharf edge deploy 上传")
+    .with_hint("重新执行 wharf network edge deploy 上传")
   })?;
   let reader = LimitedReader {
     inner: flate2::read::GzDecoder::new(f),

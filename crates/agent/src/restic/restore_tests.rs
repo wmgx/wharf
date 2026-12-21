@@ -256,7 +256,7 @@ fn locked_repo_error_maps_to_unlock_hint() {
   )
   .unwrap_err();
   assert_eq!(error.code, ErrorCode::Conflict);
-  assert_eq!(error.suggest, ["wharf backup unlock s1"]);
+  assert_eq!(error.suggest, ["wharf data backup unlock s1"]);
 }
 
 #[test]

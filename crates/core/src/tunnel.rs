@@ -209,7 +209,7 @@ fn account<'a>(
     .find(|a| a.name == name)
     .ok_or_else(|| {
       ApiError::invalid(format!("厂商账号 {name} 不存在"))
-        .suggest("wharf account list")
+        .suggest("wharf ops account list")
     })
 }
 

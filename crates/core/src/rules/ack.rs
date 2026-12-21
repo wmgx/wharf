@@ -162,8 +162,8 @@ pub(super) async fn ack_at(
       ApiError::invalid(format!(
         "告警 {rule} / {subject} 没有在触发"
       ))
-      .with_hint("先查看正在触发的告警：wharf alert firing")
-      .suggest("wharf alert firing"),
+      .with_hint("先查看正在触发的告警：wharf ops alert firing")
+      .suggest("wharf ops alert firing"),
     );
   }
   let note =

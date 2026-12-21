@@ -254,7 +254,7 @@ pub fn to_toml(
     "修改后执行 wharf plan -f <文件> 查看差异。"
   };
   Ok(format!(
-    "# Wharf 意图文件，由 wharf export 生成。\n# {how}\n\n{body}"
+    "# Wharf 意图文件，由 wharf plan export 生成。\n# {how}\n\n{body}"
   ))
 }
 
@@ -303,7 +303,7 @@ pub fn only_services(
   })
 }
 
-/// `wharf validate`：不连控制面能查出来的问题。文件里有服务器时按完整状态查引用，
+/// `wharf plan validate`：不连控制面能查出来的问题。文件里有服务器时按完整状态查引用，
 /// 没有时按局部文件查，引用不到的只提醒。
 pub fn validate(path: &Path) -> serde_json::Value {
   use serde_json::json;
@@ -526,7 +526,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
     {
       if !target.is_empty() && !fleet.services.contains_key(target) {
         if fleet.edge_apps.contains_key(target) {
-          errors.push(format!("路由不能指向边缘应用 {target}，请用 wharf edge domain 为边缘应用绑定域名"));
+          errors.push(format!("路由不能指向边缘应用 {target}，请用 wharf network edge domain 为边缘应用绑定域名"));
         } else {
           missing
             .push(format!("域名 {host} 的服务 {target} 文件里没有"));

@@ -302,7 +302,7 @@ pub async fn split(
         "{name} 是 Pages，不支持按比例灰度分流"
       ))
       .with_hint(
-        "Pages 请使用 wharf edge deploy <应用> --branch <分支> 发布预览分支",
+        "Pages 请使用 wharf network edge deploy <应用> --branch <分支> 发布预览分支",
       )
       .into(),
     );
@@ -374,7 +374,9 @@ pub async fn redeploy(
       ApiError::invalid(format!(
         "边缘应用 {name} 只纳管，没有代码来源"
       ))
-      .suggest(format!("wharf edge deploy {name} --script <文件>"))
+      .suggest(format!(
+        "wharf network edge deploy {name} --script <文件>"
+      ))
       .into(),
     );
   }
@@ -391,7 +393,7 @@ pub async fn redeploy(
         ApiError::invalid(format!(
           "{name} 是 Worker，不支持 --branch 预览分支"
         ))
-        .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf edge split 灰度")
+        .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf network edge split 灰度")
         .into(),
       );
     }

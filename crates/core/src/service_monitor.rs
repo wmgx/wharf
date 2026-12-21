@@ -508,7 +508,7 @@ pub(crate) async fn doctor_ports(
     return skip("agent 离线，测不了");
   };
   if !state.hub.supports_service_checks(server) {
-    return skip("agent 版本旧，升级后可测端口（wharf upgrade）");
+    return skip("agent 版本旧，升级后可测端口（wharf ops upgrade）");
   }
   let at = now_ms();
   let results = state

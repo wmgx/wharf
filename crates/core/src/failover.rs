@@ -764,7 +764,7 @@ async fn manual(
       ApiError::invalid(format!(
         "没有厂商账号管理 {host}，无法切换 DNS"
       ))
-      .suggest("wharf account list"),
+      .suggest("wharf ops account list"),
     );
   }
   let mut memory = state.db.call(|c| load_memory(c)).await?;
@@ -972,7 +972,7 @@ fn schedule_caddy_reload(
       .await;
     if let Err(e) = result {
       tracing::warn!(
-        "热重载备用入口 {name} 失败：{}。检查 agent 版本，必要时运行 wharf upgrade",
+        "热重载备用入口 {name} 失败：{}。检查 agent 版本，必要时运行 wharf ops upgrade",
         e.message
       );
     }

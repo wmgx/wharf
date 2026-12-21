@@ -116,7 +116,7 @@ fn render(
   let total = rows.len();
   if count < total {
     body.push_str(&format!(
-      "\n……其余 {} 条已省略，运行 wharf alert history 查看完整记录",
+      "\n……其余 {} 条已省略，运行 wharf ops alert history 查看完整记录",
       total - count
     ));
   }

@@ -31,7 +31,7 @@ pub enum TaskCmd {
   Runtime(runtime::RuntimeCmd),
   /// 新建或修改（同名再执行一次就是整体替换）。命令写在 `--` 后面。
   ///
-  /// 例：`wharf task add dump --exec blog --container db --schedule "0 4 * * *" -- mysqldump ...`
+  /// 例：`wharf ops task add dump --exec blog --container db --schedule "0 4 * * *" -- mysqldump ...`
   Add(AddArgs),
   #[command(alias = "list")]
   Ls,
@@ -128,7 +128,7 @@ pub struct AddArgs {
   #[arg(long, group = "how")]
   host: bool,
   /// 外部报到：Wharf 不执行，脚本跑完请求报到地址；`--schedule` 写预期运行时间，
-  /// 超过 `--grace` 分钟没报到就通知。保存后 `wharf task show` 看报到地址。
+  /// 超过 `--grace` 分钟没报到就通知。保存后 `wharf ops task show` 看报到地址。
   #[arg(long, group = "how")]
   ping: bool,
   /// 外部报到的宽限分钟数。
@@ -649,7 +649,7 @@ async fn run(
       } else {
         println!("开始运行 {name}（#{id}）");
         println!(
-          "查看：wharf task logs {name} --run {id}，取消：wharf task cancel {id}"
+          "查看：wharf ops task logs {name} --run {id}，取消：wharf ops task cancel {id}"
         );
       }
     });
@@ -682,7 +682,7 @@ async fn run(
   let done = tokio::select! {
     result = wait => result?,
     _ = tokio::signal::ctrl_c() => {
-      let hint = format!("任务 #{id} 仍在后台运行，可用 wharf task cancel {id} 取消");
+      let hint = format!("任务 #{id} 仍在后台运行，可用 wharf ops task cancel {id} 取消");
       if j {
         crate::print::error(&ApiError::new(wharf_api_types::ErrorCode::Cancelled, "已停止本地等待").with_hint(hint), true);
       } else {

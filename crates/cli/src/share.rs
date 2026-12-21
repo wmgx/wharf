@@ -23,7 +23,7 @@ use crate::{
 pub enum ShareCmd {
   /// 列出全部临时分享。
   List,
-  /// 延长已有临时分享的有效期（可选调整次数上限或到期保留）。例：`wharf share renew <host> --ttl 4h --apply`。
+  /// 延长已有临时分享的有效期（可选调整次数上限或到期保留）。例：`wharf route share renew <host> --ttl 4h --apply`。
   Renew {
     /// 临时分享域名。
     host: String,
@@ -223,7 +223,7 @@ pub async fn run(
         .find(|r| r.spec.hostname == host)
         .ok_or_else(|| {
           ApiError::not_found(format!("路由 {host} 不存在"))
-            .suggest("wharf share list")
+            .suggest("wharf route share list")
         })?;
       if route.spec.expires_at.is_none() {
         return Err(
@@ -289,7 +289,7 @@ pub async fn run(
     if create.has_create_flags() {
       return Err(
         ApiError::invalid("创建临时分享需要指定服务名")
-          .with_hint("例如 wharf share blog --ttl 2h --apply")
+          .with_hint("例如 wharf route share blog --ttl 2h --apply")
           .into(),
       );
     }
@@ -297,7 +297,7 @@ pub async fn run(
   };
   let ttl_raw = create.ttl.ok_or_else(|| {
     ApiError::invalid("创建临时分享需要指定 --ttl")
-      .with_hint("例如 wharf share blog --ttl 2h --apply")
+      .with_hint("例如 wharf route share blog --ttl 2h --apply")
   })?;
   let ttl = share_ttl(&ttl_raw).map_err(ApiError::invalid)?;
   if let Some(n) = create.max_uses

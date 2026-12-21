@@ -989,7 +989,7 @@ async fn backup_v2_blocks_old_agent_and_starts_retention_without_pruning()
   .await
   .unwrap_err();
   assert_eq!(err.code, ErrorCode::Conflict);
-  assert_eq!(err.suggest, ["wharf upgrade"]);
+  assert_eq!(err.suggest, ["wharf ops upgrade"]);
   let progress: ProgressFn = Arc::new(|_| {});
   assert!(matches!(
     prune_action(&state, "svc-a", "s2", "s2", None, &progress)

@@ -242,6 +242,7 @@ pub async fn self_update_data(
   c: &Client,
   j: bool,
 ) -> CliResult<Value> {
+  crate::client::suppress_build_warn();
   let v: Value = c.get("/api/version").await?;
   let target = v["build"].as_str().unwrap_or_default().to_string();
   if target.is_empty() || target == "dev" {
@@ -537,7 +538,7 @@ pub fn command_changes(j: bool) -> CliResult<()> {
     None => json!({
       "from": null,
       "to": MINE,
-      "note": "本机没有旧版本的命令记录：用 wharf self-update 升级时会自动记下",
+      "note": "本机没有旧版本的命令记录：用 wharf ops self-update 升级时会自动记下",
     }),
   };
   save_snapshot(&now);

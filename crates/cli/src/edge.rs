@@ -122,7 +122,7 @@ pub enum EdgeCmd {
     /// Pages：发布到指定预览分支（不动生产环境，直接执行）。
     #[arg(long, conflicts_with = "upload_only")]
     branch: Option<String>,
-    /// Worker：只上传新版本不切线上流量（配合 `wharf edge split` 灰度，直接执行）。
+    /// Worker：只上传新版本不切线上流量（配合 `wharf network edge split` 灰度，直接执行）。
     #[arg(long, conflicts_with = "branch")]
     upload_only: bool,
     /// Worker `--upload-only` 时的版本备注。
@@ -174,7 +174,7 @@ pub enum EdgeCmd {
     #[arg(long)]
     no_wait: bool,
   },
-  /// Worker 按比例灰度分流，例如 `wharf edge split api <旧版>=90 <新版>=10`；切回全量传 `<版本>=100`。
+  /// Worker 按比例灰度分流，例如 `wharf network edge split api <旧版>=90 <新版>=10`；切回全量传 `<版本>=100`。
   Split {
     name: String,
     /// `<版本ID或前缀>=<整数百分比>`，总和须为 100。
@@ -322,7 +322,7 @@ pub async fn edge(
         }
         if v.is_empty() {
           println!(
-            "还没有边缘应用，导入已有项目：wharf edge discover"
+            "还没有边缘应用，导入已有项目：wharf network edge discover"
           );
         }
       });
@@ -355,7 +355,9 @@ pub async fn edge(
             "账号 {account} 里没有 Workers / Pages 项目（token 没有 Workers / Pages 读权限时也是空的）"
           );
         } else {
-          println!("\n导入：wharf edge import <项目> --apply");
+          println!(
+            "\n导入：wharf network edge import <项目> --apply"
+          );
         }
       });
       Ok(())
@@ -377,7 +379,9 @@ pub async fn edge(
           ApiError::not_found(format!(
             "账号 {account} 里没有项目 {project}"
           ))
-          .suggest(format!("wharf edge discover --account {account}"))
+          .suggest(format!(
+            "wharf network edge discover --account {account}"
+          ))
         })?;
       let name = name.unwrap_or_else(|| project.clone());
       let spec = EdgeAppSpec {
@@ -406,7 +410,7 @@ pub async fn edge(
         let dir = dir.unwrap_or_else(|| PathBuf::from(&name));
         match pull(c, &name, &dir, false).await {
           Ok(file) => eprintln!(
-            "已下载 {}，修改后执行 wharf edge deploy {name} --apply",
+            "已下载 {}，修改后执行 wharf network edge deploy {name} --apply",
             file.display()
           ),
           Err(CliError::Api(e)) => {
@@ -454,7 +458,7 @@ pub async fn edge(
         if !env.is_empty() || !rm_env.is_empty() {
           return Err(
             ApiError::invalid(
-              "--branch / --upload-only 是一次性发布，请用 wharf edge env set/rm 修改环境变量",
+              "--branch / --upload-only 是一次性发布，请用 wharf network edge env set/rm 修改环境变量",
             )
             .into(),
           );
@@ -464,7 +468,7 @@ pub async fn edge(
             "边缘应用 {name} 尚未纳管，无法直接发布预览分支或上传版本"
           ))
           .with_hint(format!(
-            "请先执行 wharf edge deploy {name} --apply 创建或 wharf edge import 导入"
+            "请先执行 wharf network edge deploy {name} --apply 创建或 wharf network edge import 导入"
           ))
         })?;
         let app_kind = app.spec.kind;
@@ -473,7 +477,7 @@ pub async fn edge(
             ApiError::invalid(format!(
               "{name} 是 Worker，不支持 --branch 预览分支"
             ))
-            .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf edge split 灰度")
+            .with_hint("Worker 请使用 --upload-only 上传新版本并用 wharf network edge split 灰度")
             .into(),
           );
         }
@@ -1192,7 +1196,7 @@ async fn pick_account(
     [one] => Ok(one.name.clone()),
     [] => Err(
       ApiError::invalid("还没有 Cloudflare 账号")
-        .suggest("wharf account add <名字> --kind cloudflare")
+        .suggest("wharf ops account add <名字> --kind cloudflare")
         .into(),
     ),
     _ => Err(

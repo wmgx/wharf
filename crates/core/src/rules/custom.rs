@@ -134,7 +134,7 @@ pub(super) fn normalize_metric(
     "p95" | "req.p95" => Ok("req.p95"),
     other => Err(
       ApiError::invalid(format!("不支持的指标 {other}")).with_hint(
-        "可选：cpu（%）、mem（MB，与 wharf top 一致）、mem_pct（%）、err（%）、p95（ms）",
+        "可选：cpu（%）、mem（MB，与 wharf inspect top 一致）、mem_pct（%）、err（%）、p95（ms）",
       ),
     ),
   }
@@ -467,8 +467,8 @@ pub(super) async fn remove_rule(
   let Some(cr) = rule else {
     return Err(
       ApiError::not_found(format!("没有自定义规则 {name}"))
-        .with_hint("用 wharf alert list 查看自定义规则")
-        .suggest("wharf alert list"),
+        .with_hint("用 wharf ops alert list 查看自定义规则")
+        .suggest("wharf ops alert list"),
     );
   };
   let (n, service, created_at) =

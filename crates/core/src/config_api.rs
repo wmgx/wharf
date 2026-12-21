@@ -308,7 +308,7 @@ fn writable(config: &Item) -> Result<(), ApiError> {
       ApiError::invalid(
         "core_backup.to 不能直接通过 config set 修改",
       )
-      .with_hint("请使用 wharf backup core --to <服务器>"),
+      .with_hint("请使用 wharf data backup core --to <服务器>"),
     );
   }
   Ok(())

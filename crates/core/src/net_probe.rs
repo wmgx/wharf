@@ -89,7 +89,7 @@ pub(crate) fn unsupported(server: &str, container: bool) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 版本旧，不支持{scope}探测"),
   )
-  .with_hint("运行 wharf upgrade")
+  .with_hint("运行 wharf ops upgrade")
 }
 
 pub async fn probe(

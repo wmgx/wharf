@@ -225,7 +225,7 @@ pub async fn set(
             ErrorCode::NotFound,
             format!("访问令牌 {name} 不存在"),
           )
-          .with_hint("执行 wharf token list")
+          .with_hint("执行 wharf ops token list")
         })?;
       let clean = normalize(settings, current)?;
       let used = used_count.max(0) as u32;
@@ -237,7 +237,7 @@ pub async fn set(
             "max_uses（{max}）必须大于已使用次数（{used}）"
           ))
           .with_hint(format!(
-            "调高上限、清除上限，或执行 wharf token rotate {name} 重置计数"
+            "调高上限、清除上限，或执行 wharf ops token rotate {name} 重置计数"
           )),
         );
       }
@@ -321,7 +321,7 @@ pub async fn rotate(
             ErrorCode::NotFound,
             format!("访问令牌 {name_db} 不存在"),
           )
-          .with_hint("执行 wharf token list")
+          .with_hint("执行 wharf ops token list")
         })?;
       let next_expires_ms = if clear_expiry {
         None
@@ -421,7 +421,7 @@ async fn expiring_issues_at(
           }),
           title: format!("活跃访问令牌 {name} 将在 {left_text}过期"),
           hint: Some(format!(
-            "平滑轮换：wharf token rotate {name} --grace 24h"
+            "平滑轮换：wharf ops token rotate {name} --grace 24h"
           )),
           ack: None,
           alert: None,

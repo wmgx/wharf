@@ -453,7 +453,7 @@ impl World {
                 .get(id)
                 .ok_or_else(|| {
                   ApiError::not_found(format!("书签 {id} 不存在"))
-                    .suggest("wharf bookmark list")
+                    .suggest("wharf ops bookmark list")
                 })?
                 .version
             }
@@ -472,7 +472,7 @@ impl World {
           if self.bookmarks.remove(id).is_none() {
             return Err(
               ApiError::not_found(format!("书签 {id} 不存在"))
-                .suggest("wharf bookmark list"),
+                .suggest("wharf ops bookmark list"),
             );
           }
         }
@@ -1056,7 +1056,7 @@ impl World {
           if self.edge_apps.remove(name).is_none() {
             return Err(
               ApiError::not_found(format!("边缘应用 {name} 不存在"))
-                .suggest("wharf edge list"),
+                .suggest("wharf network edge list"),
             );
           }
         }
@@ -1082,7 +1082,7 @@ impl World {
           if self.dns_records.remove(&id).is_none() {
             return Err(
               ApiError::not_found(format!("DNS 记录 {id} 不存在"))
-                .suggest("wharf dns list"),
+                .suggest("wharf network dns list"),
             );
           }
         }
@@ -1935,7 +1935,7 @@ impl World {
             ApiError::invalid(format!(
               "网关 {name} 是 cloudflare_tunnel，要指定在哪个厂商账号下建隧道"
             ))
-            .suggest("wharf account list"),
+            .suggest("wharf ops account list"),
           );
         }
         if s.http_port.is_some()
@@ -2233,7 +2233,7 @@ impl World {
             route.spec.service
           ))
           .suggest(format!(
-            "wharf edge domain add {} {host}",
+            "wharf network edge domain add {} {host}",
             route.spec.service
           )),
         );
@@ -2510,7 +2510,7 @@ impl World {
         && (route.spec.sso.is_some() || route.spec.auth)
       {
         return Err(ApiError::invalid(format!(
-          "路由 {host}：临时分享的访问密码或次数限制不能与门禁或基础认证同时开启；带门禁域名请改用 wharf gate pass"
+          "路由 {host}：临时分享的访问密码或次数限制不能与门禁或基础认证同时开启；带门禁域名请改用 wharf network gate pass"
         )));
       }
       if route.spec.expires_at.is_some() {

@@ -1865,7 +1865,7 @@ pub const SNAPSHOT_RESTORE_HINT: &str = "离线恢复（用当前容器的镜像
   docker stop wharf-core
   docker run --rm -v /var/lib/wharf-core:/var/lib/wharf-core \"$IMAGE\" snapshot restore <id> --yes
   docker start wharf-core
-  启动后运行 wharf plan 检查漂移。整机灾备使用 wharf backup core";
+  启动后运行 wharf plan 检查漂移。整机灾备使用 wharf data backup core";
 
 #[derive(
   Debug, Clone, Default, Serialize, Deserialize, JsonSchema,

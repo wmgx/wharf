@@ -192,7 +192,7 @@ pub async fn run(c: &Client, cmd: CertCmd, j: bool) -> CliResult<()> {
         })
         .ok_or_else(|| {
           ApiError::not_found(format!("找不到证书 {target}"))
-            .suggest("wharf cert list")
+            .suggest("wharf network cert list")
         })?;
       let acme_status = if matches!(
         matched.source,
@@ -243,7 +243,7 @@ pub async fn run(c: &Client, cmd: CertCmd, j: bool) -> CliResult<()> {
         .await?;
       out(j, &resp, |v| {
         println!(
-          "已触发网关 {} 重新申请 {} 的证书；稍后用 wharf cert show {} 查看状态。",
+          "已触发网关 {} 重新申请 {} 的证书；稍后用 wharf network cert show {} 查看状态。",
           v["gateway"].as_str().unwrap_or("-"),
           host,
           host,

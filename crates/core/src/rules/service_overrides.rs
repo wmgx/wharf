@@ -178,7 +178,7 @@ pub(super) async fn set_override(
     }
     return Err(
       ApiError::not_found(format!("没有告警规则 {id}"))
-        .with_hint("用 wharf alert list 查看规则 id"),
+        .with_hint("用 wharf ops alert list 查看规则 id"),
     );
   };
   if !is_service_rule(id) {

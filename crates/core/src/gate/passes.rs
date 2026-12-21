@@ -131,7 +131,7 @@ pub(crate) fn route_allows_pass(
   };
   if sso.mode == SsoMode::Login {
     return Err(ApiError::invalid(format!(
-      "域名 {host} 开启了代登录，临时通行证无法收回应用内部登录态，不支持签发；如需临时展示请改用 wharf share"
+      "域名 {host} 开启了代登录，临时通行证无法收回应用内部登录态，不支持签发；如需临时展示请改用 wharf route share"
     )));
   }
   Ok(())

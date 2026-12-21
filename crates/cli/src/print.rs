@@ -1007,11 +1007,13 @@ pub fn core_backup(v: &serde_json::Value) {
     }
     if !v["user_key_current"].as_bool().unwrap_or(false) {
       println!(
-        "恢复口令尚未设置或登录密码已变更：wharf backup core --to {to} 重新输入一次"
+        "恢复口令尚未设置或登录密码已变更：wharf data backup core --to {to} 重新输入一次"
       );
     }
   } else {
-    println!("控制面备份没有开启：wharf backup core --to <server>");
+    println!(
+      "控制面备份没有开启：wharf data backup core --to <server>"
+    );
   }
   for r in v["records"].as_array().into_iter().flatten().take(5) {
     let at = r["created_at"].as_str().unwrap_or("-");

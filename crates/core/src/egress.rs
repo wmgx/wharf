@@ -249,7 +249,7 @@ pub fn validate_api_via(
       ApiError::invalid(format!(
         "控制面还在借 {exit} 访问外部 API，不能关"
       ))
-      .with_hint("先执行 wharf egress --off 关闭控制面出口"),
+      .with_hint("先执行 wharf network egress --off 关闭控制面出口"),
     );
   }
   Ok(())
@@ -661,7 +661,7 @@ pub async fn apply(
         ErrorCode::Conflict,
         format!("服务器 {server} 的 agent 版本太旧，不支持外网代理"),
       )
-      .with_hint("运行 wharf upgrade"),
+      .with_hint("运行 wharf ops upgrade"),
     );
   }
   let token = ensure_token(state, run_id).await?;
@@ -706,7 +706,7 @@ mod tests {
     let err = validate_api_via(&current, &desired, Some("vultr"))
       .unwrap_err();
     assert!(err.message.contains("vultr"), "{}", err.message);
-    assert!(err.hint.unwrap().contains("wharf egress --off"));
+    assert!(err.hint.unwrap().contains("wharf network egress --off"));
     validate_api_via(&current, &desired, None).unwrap();
     validate_api_via(&current, &current, Some("vultr")).unwrap();
   }

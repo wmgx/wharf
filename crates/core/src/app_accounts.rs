@@ -112,7 +112,7 @@ fn views(
 
 fn missing(name: &str) -> ApiError {
   ApiError::not_found(format!("应用账号 {name} 不存在"))
-    .with_hint("用 wharf sso account list 查看现有账号")
+    .with_hint("用 wharf network sso account list 查看现有账号")
 }
 
 fn account(
@@ -190,7 +190,7 @@ fn delete_account(
         hosts.join("、")
       ))
       .with_hint(format!(
-        "先对关联域名运行 wharf sso account unlink {name} <域名>"
+        "先对关联域名运行 wharf network sso account unlink {name} <域名>"
       )),
     );
   }
@@ -510,7 +510,7 @@ mod tests {
       ).unwrap();
       let error = delete_account(c, "x").unwrap_err();
       assert!(error.message.contains("app.example.com"));
-      assert!(error.hint.unwrap().contains("wharf sso account unlink"));
+      assert!(error.hint.unwrap().contains("wharf network sso account unlink"));
       assert!(account(c, "x").is_ok());
       Ok(())
     }).await.unwrap();

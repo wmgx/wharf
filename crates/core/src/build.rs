@@ -33,7 +33,7 @@ pub(crate) fn old_git_agent(server: &str) -> ApiError {
       "服务器 {server} 的 agent 版本旧，不支持自定义 Git 认证用户名"
     ),
   )
-  .suggest("wharf upgrade")
+  .suggest("wharf ops upgrade")
 }
 
 pub(crate) fn old_build_v3_agent(
@@ -45,7 +45,7 @@ pub(crate) fn old_build_v3_agent(
     format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
   )
   .with_hint(format!(
-    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf upgrade）"
+    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf ops upgrade）"
   ))
   .suggest(format!("wharf server upgrade {server}"))
 }
@@ -59,7 +59,7 @@ pub(crate) fn old_registry_v1_agent(
     format!("服务器 {server} 的 agent 版本旧，不支持{what}"),
   )
   .with_hint(format!(
-    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf upgrade）"
+    "先升级该机器的 agent：wharf server upgrade {server}（或 wharf ops upgrade）"
   ))
   .suggest(format!("wharf server upgrade {server}"))
 }
@@ -83,7 +83,7 @@ pub(crate) fn build_v3_feature(
 
 pub(crate) fn old_agent_warning(server: &str) -> String {
   format!(
-    "服务器 {server} 的 agent 版本旧，不包含子模块拉取、大锁文件、新模板与旧镜像回收修复，建议先运行 wharf upgrade"
+    "服务器 {server} 的 agent 版本旧，不包含子模块拉取、大锁文件、新模板与旧镜像回收修复，建议先运行 wharf ops upgrade"
   )
 }
 
@@ -305,7 +305,7 @@ pub fn code_fetch(
             &sha[..12]
           ))
           .with_hint(
-            "重新执行 wharf deploy / wharf edge deploy 上传代码",
+            "重新执行 wharf deploy / wharf network edge deploy 上传代码",
           ),
         );
       }

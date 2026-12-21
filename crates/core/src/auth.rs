@@ -379,7 +379,7 @@ pub(crate) fn check_token(
     return Err(ApiError::new(
       ErrorCode::Unauthorized,
       format!("访问令牌 {name} 已在 {} 过期", time.format("%Y-%m-%d %H:%M UTC")),
-    ).with_hint(format!("在页面\u{201c}设置 → CLI 与 AI 接入\u{201d}续期，或用有 admin 权限的令牌执行 wharf token set {name} --expires 30d")));
+    ).with_hint(format!("在页面\u{201c}设置 → CLI 与 AI 接入\u{201d}续期，或用有 admin 权限的令牌执行 wharf ops token set {name} --expires 30d")));
   }
   if let Some(raw) = &row.allowed_from {
     let allowed_from: Vec<_> = scope_values(raw).collect();

@@ -547,7 +547,7 @@ async fn load_one(
     .map(|(_, spec, _)| spec)
     .ok_or_else(|| {
       ApiError::not_found(format!("没有定时任务 {name}"))
-        .with_hint("wharf task ls")
+        .with_hint("wharf ops task ls")
     })
 }
 
@@ -1466,7 +1466,7 @@ async fn run_on_agent(
           spec.server
         ),
       )
-      .with_hint("运行 wharf upgrade"),
+      .with_hint("运行 wharf ops upgrade"),
     );
   }
   let conn = if matches!(
@@ -2564,7 +2564,7 @@ pub async fn run_detail(
       params![name, id, visible], run_view,
     ).optional().map_err(sql_err)?.ok_or_else(|| {
       ApiError::not_found(format!("定时任务 {name} 没有运行记录 #{id}"))
-        .with_hint(format!("只保留最近 50 条记录，查看列表：wharf task logs {name}"))
+        .with_hint(format!("只保留最近 50 条记录，查看列表：wharf ops task logs {name}"))
     })
   }).await?))
 }

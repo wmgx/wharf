@@ -39,6 +39,14 @@ impl From<anyhow::Error> for CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+static BUILD_WARNED: std::sync::atomic::AtomicBool =
+  std::sync::atomic::AtomicBool::new(false);
+
+/// 正在执行自更新时跳过“构建不一致”的重复提醒。
+pub fn suppress_build_warn() {
+  BUILD_WARNED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Config {
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,8 +479,6 @@ impl Client {
 
   /// 控制面和本机 CLI 的构建号不一致时提醒一次（写 stderr，不影响 `--json`）。
   fn check_build(&self, headers: &reqwest::header::HeaderMap) {
-    static WARNED: std::sync::atomic::AtomicBool =
-      std::sync::atomic::AtomicBool::new(false);
     let mine = env!("WHARF_CLI_BUILD");
     let Some(theirs) = headers
       .get(wharf_api_types::BUILD_HEADER)
@@ -483,12 +489,12 @@ impl Client {
     if mine == "dev"
       || theirs == "dev"
       || mine == theirs
-      || WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+      || BUILD_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
       return;
     }
     eprintln!(
-      "提醒：本机 wharf 是构建 {mine}，控制面是 {theirs}；版本不同时新字段可能显示不出来。\n  更新：wharf self-update"
+      "提醒：本机 wharf 是构建 {mine}，控制面是 {theirs}；版本不同时新字段可能显示不出来。\n  更新：wharf ops self-update"
     );
   }
 
@@ -582,7 +588,8 @@ impl Client {
   }
 
   fn update_hint(&self) -> String {
-    "本机 wharf 可能比控制面旧，更新后再试：wharf self-update".into()
+    "本机 wharf 可能比控制面旧，更新后再试：wharf ops self-update"
+      .into()
   }
 
   /// 读取分块响应（日志流），协商 SSE 保活并跳过注释保活帧；旧控制面返回纯文本时原样透传。
@@ -798,7 +805,7 @@ impl Client {
           ErrorCode::Conflict,
           "控制面版本旧，可能忽略新增的操作参数",
         )
-        .with_hint("升级控制面和 agent 后重试：wharf upgrade")
+        .with_hint("升级控制面和 agent 后重试：wharf ops upgrade")
         .into(),
       );
     }

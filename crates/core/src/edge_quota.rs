@@ -277,7 +277,8 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
         }),
         title,
         hint: Some(
-          "执行 wharf edge quota 查看今日各 Worker 请求分布".into(),
+          "执行 wharf network edge quota 查看今日各 Worker 请求分布"
+            .into(),
         ),
         ack,
         alert,

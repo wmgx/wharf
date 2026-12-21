@@ -94,8 +94,8 @@ pub fn plan_trigger_reason(
 
 fn conflict(message: impl Into<String>) -> ApiError {
   ApiError::new(ErrorCode::Conflict, message)
-    .with_hint("清理控制面磁盘或用 wharf core snapshot rm <id> 删除旧快照。整机灾备使用 wharf backup core")
-    .suggest("wharf core snapshot list")
+    .with_hint("清理控制面磁盘或用 wharf ops core snapshot rm <id> 删除旧快照。整机灾备使用 wharf data backup core")
+    .suggest("wharf ops core snapshot list")
 }
 
 fn io_error(error: io::Error) -> ApiError {

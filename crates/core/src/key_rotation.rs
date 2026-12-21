@@ -568,7 +568,7 @@ async fn preflight(
         legacy.join("、")
       ))
       .with_hint(
-        "先运行 wharf upgrade 升级全部 agent 后再轮换控制面公钥",
+        "先运行 wharf ops upgrade 升级全部 agent 后再轮换控制面公钥",
       ),
     );
   }
@@ -630,7 +630,7 @@ async fn rotate_core(
   if s.key.raw().previous.is_some() {
     return Err(
       conflict("当前已有控制面公钥过渡窗口")
-        .suggest("wharf core key"),
+        .suggest("wharf ops core key"),
     );
   }
   let agents = preflight(s, force).await?;
@@ -712,7 +712,7 @@ async fn finish(
   else {
     return Err(
       conflict("当前没有正在进行的控制面公钥过渡窗口")
-        .suggest("wharf core key"),
+        .suggest("wharf ops core key"),
     );
   };
   let current = if rollback {

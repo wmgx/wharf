@@ -270,7 +270,7 @@ pub(crate) async fn check_before_upgrade(
       )
       .with_hint("修复阻塞项后重试，或确认风险后加 --force 强制升级")
       .with_details(serde_json::to_value(&view).unwrap_or_default())
-      .suggest("wharf upgrade --dry-run"),
+      .suggest("wharf ops upgrade --dry-run"),
     );
   }
   Ok(())

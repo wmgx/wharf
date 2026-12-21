@@ -320,7 +320,7 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
           name: task.to_string(),
         }),
         Some(format!(
-          "检查任务日志和内存占用：wharf task runs {task}"
+          "检查任务日志和内存占用：wharf ops task runs {task}"
         )),
       )
     } else if let Some(gw) = subject.strip_prefix("gateway:") {

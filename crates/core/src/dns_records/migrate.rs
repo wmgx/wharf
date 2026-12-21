@@ -290,7 +290,7 @@ pub(super) fn build_migrate_zone_changes(
     for (account, linked_host) in &snap.account_links {
       if linked_host == host {
         warnings.push(format!(
-          "旧域名 {host} 关联了代登录账号 {account}，迁移后请执行 wharf sso account link {account} {new_host}"
+          "旧域名 {host} 关联了代登录账号 {account}，迁移后请执行 wharf network sso account link {account} {new_host}"
         ));
       }
     }
@@ -315,7 +315,7 @@ pub(super) fn build_migrate_zone_changes(
   }
   if needs_to_account && snap.account_for(&to).is_none() {
     warnings.push(format!(
-      "没有厂商账号管理新根域 {to}，新域名 DNS 需自行配置或先执行 wharf account add"
+      "没有厂商账号管理新根域 {to}，新域名 DNS 需自行配置或先执行 wharf ops account add"
     ));
   }
   for gw in used_gateways {
@@ -338,7 +338,7 @@ pub(super) fn build_migrate_zone_changes(
     .collect();
   if !edge_in_from.is_empty() {
     warnings.push(format!(
-      "边缘应用自定义域名不随本命令迁移（{}），请用 wharf edge domain 单独处理",
+      "边缘应用自定义域名不随本命令迁移（{}），请用 wharf network edge domain 单独处理",
       edge_in_from.join("、")
     ));
   }

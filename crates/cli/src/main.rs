@@ -136,7 +136,7 @@ pub struct Cli {
   /// 比较时保留延迟和观测时间等高频变化字段。
   #[arg(long, global = true, requires = "changed")]
   pub include_volatile: bool,
-  /// 这次操作的原因，记进操作记录（`wharf audit` 和页面上看得到）。
+  /// 这次操作的原因，记进操作记录（`wharf inspect audit` 和页面上看得到）。
   /// 例：`wharf service restart blog --reason "内存泄漏，先重启"`。
   #[arg(long, global = true)]
   pub reason: Option<String>,
@@ -512,7 +512,7 @@ pub enum Command {
     ttl: std::time::Duration,
   },
   /// 临时分享：无参数列出全部临时分享；传服务名与 `--ttl` 创建随机子域名分享，支持 `list` / `renew` / `prune`。
-  /// 例：`wharf share blog --ttl 2h --pin auto --apply`、`wharf share renew <host> --ttl 4h --apply`、`wharf share prune --apply`。
+  /// 例：`wharf route share blog --ttl 2h --pin auto --apply`、`wharf route share renew <host> --ttl 4h --apply`、`wharf route share prune --apply`。
   #[command(args_conflicts_with_subcommands = true)]
   Share {
     #[command(subcommand)]
@@ -521,7 +521,7 @@ pub enum Command {
     create: Box<share::ShareCreateArgs>,
   },
   /// 临时敲门放行：无参数列出全部临时放行；指定 `--route` 或 `--forward` 将当前公网 IP 临时加入白名单。
-  /// 例：`wharf allow-me --route admin.example.com --ttl 4h`、`wharf allow-me --forward edge:5432 --ttl 2h`。
+  /// 例：`wharf route allow-me --route admin.example.com --ttl 4h`、`wharf route allow-me --forward edge:5432 --ttl 2h`。
   #[command(args_conflicts_with_subcommands = true)]
   AllowMe {
     #[command(subcommand)]
@@ -628,7 +628,7 @@ pub enum Command {
   Task(task::TaskCmd),
   /// 生成计划。不带参数时只检查漂移；`-f` 时以意图文件为完整期望状态，
   /// 加 `--partial` 时只新建或修改文件里写到的对象，其余不动。
-  /// 例：`wharf export --service blog -o blog.toml` 改完后 `wharf plan -f blog.toml --partial`。
+  /// 例：`wharf plan export --service blog -o blog.toml` 改完后 `wharf plan -f blog.toml --partial`。
   Plan {
     #[command(subcommand)]
     cmd: Option<plan_cmd::PlanCmd>,
@@ -736,7 +736,7 @@ pub enum CoreCmd {
     #[arg(long, requires = "move_id")]
     confirm: Option<String>,
   },
-  /// 本机数据库热快照。整机异地灾备用 `wharf backup core`。
+  /// 本机数据库热快照。整机异地灾备用 `wharf data backup core`。
   #[command(subcommand)]
   Snapshot(CoreSnapshotCmd),
   /// 查看控制面的签名公钥与过渡期限。
@@ -759,7 +759,7 @@ pub enum CoreCmd {
   /// 回滚控制面镜像到上一版或指定标签，可选同步恢复升级前数据库热快照。
   Rollback(exec_guard::CoreRollbackArgs),
 
-  /// 控制面自己的日志。例：`wharf core logs --since 1h --errors`。
+  /// 控制面自己的日志。例：`wharf ops core logs --since 1h --errors`。
   Logs(LogArgs),
 }
 
@@ -1285,7 +1285,7 @@ pub enum ServerCmd {
     #[arg(long)]
     pull_proxy: Option<String>,
     /// 这台提供出口，以及经它出去的规则：`all`（除内网外全部），或逗号分隔的预置分组和域名，
-    /// 例如 `github,cloudflare,*.example.com`（分组见 `wharf egress presets`）；`off` 关闭。
+    /// 例如 `github,cloudflare,*.example.com`（分组见 `wharf network egress presets`）；`off` 关闭。
     #[arg(long)]
     egress: Option<String>,
     /// 经哪台的出口出去：本机起分流代理，拉镜像、构建、拉代码按那台的规则分流，出口连不上时直连；
@@ -3039,7 +3039,7 @@ pub enum BackupCmd {
     #[arg(long)]
     stale_only: bool,
   },
-  /// 控制面异地灾备（数据库和密钥）。本机快速回退用 `wharf core snapshot`。
+  /// 控制面异地灾备（数据库和密钥）。本机快速回退用 `wharf ops core snapshot`。
   /// 不带参数时查看状态和恢复命令。
   /// `--to` 开启或换备份服务器，会要求输入登录密码：它会成为恢复口令。
   Core {
@@ -3080,7 +3080,7 @@ pub enum BackupCmd {
     /// 紧急跳过数据库热快照，需要 Admin。
     #[arg(long)]
     skip_snapshot: bool,
-    /// 快照 id（见 `wharf backup list`），默认最新的。
+    /// 快照 id（见 `wharf data backup list`），默认最新的。
     #[arg(long, default_value = "latest")]
     snapshot: String,
     /// 必须写 `service/<名称>`：恢复会覆盖现有数据。

@@ -240,7 +240,7 @@ pub(crate) fn old_agent(server: &str) -> ApiError {
       "服务器 {server} 的 agent 版本旧，不支持自定义监控请求头"
     ),
   )
-  .with_hint("先升级 agent：wharf upgrade")
+  .with_hint("先升级 agent：wharf ops upgrade")
 }
 
 pub fn build_http_check(

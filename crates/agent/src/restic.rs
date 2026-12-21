@@ -229,7 +229,7 @@ impl Job<'_> {
     match result {
       Ok(out) if restic_locked(&out) => self.check(out, "restic"),
       Err(e) if e.code == ErrorCode::Timeout && e.message.contains("无进展") =>
-        Err(e.with_hint("检查源机与备份机连通性，残留仓库锁可用 wharf backup unlock 清理")),
+        Err(e.with_hint("检查源机与备份机连通性，残留仓库锁可用 wharf data backup unlock 清理")),
       other => other,
     }
   }
@@ -789,9 +789,9 @@ fn check_restic_output(
 ) -> Result<Output, ApiError> {
   if restic_locked(&out) {
     let command = if service == "wharf-core" {
-      "wharf backup core --unlock".to_string()
+      "wharf data backup core --unlock".to_string()
     } else {
-      format!("wharf backup unlock {service}")
+      format!("wharf data backup unlock {service}")
     };
     return Err(
       ApiError::new(

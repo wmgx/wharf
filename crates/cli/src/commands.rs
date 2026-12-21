@@ -6443,7 +6443,9 @@ async fn gateway(
                     ApiError::invalid(
                       "还没有厂商账号，隧道要建在账号下",
                     )
-                    .suggest("wharf account add cf --kind cloudflare")
+                    .suggest(
+                      "wharf ops account add cf --kind cloudflare",
+                    )
                     .into(),
                   );
                 }
@@ -6452,7 +6454,7 @@ async fn gateway(
                     ApiError::invalid(
                       "有多个厂商账号，请用 --account 指定",
                     )
-                    .suggest("wharf account list")
+                    .suggest("wharf ops account list")
                     .into(),
                   );
                 }
@@ -7120,7 +7122,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
               .map(|s| {
                 let mut base = if s.mode == wharf_api_types::spec::SsoMode::Oidc {
                   format!(
-                    "用 Wharf 账号登录（OIDC）{}{}，看接入信息：wharf sso oidc {}",
+                    "用 Wharf 账号登录（OIDC）{}{}，看接入信息：wharf network sso oidc {}",
                     if s.public { "，公开站点" } else { "，加门禁" },
                     if s.oidc.as_ref().is_some_and(|o| o.public_client) {
                       "，公开客户端（PKCE）"
@@ -7996,7 +7998,7 @@ async fn app_account(
       out(j, &accounts, |accounts| {
         if accounts.is_empty() {
           println!(
-            "还没有应用账号，用 wharf sso account set <名称> 添加"
+            "还没有应用账号，用 wharf network sso account set <名称> 添加"
           );
           return;
         }
@@ -8597,7 +8599,7 @@ async fn backup(
         (None, None) => return Err(
           ApiError::invalid("服务尚未开启备份")
             .with_hint(format!(
-              "开启请运行 wharf backup enable {service} --to <server>"
+              "开启请运行 wharf data backup enable {service} --to <server>"
             ))
             .into(),
         ),

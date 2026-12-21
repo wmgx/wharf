@@ -219,7 +219,7 @@ fn extract_node<'a>(
   if entry.kind != "file" {
     return Err(
       ApiError::invalid("只能提取单个普通文件，路径不能是软链或目录")
-        .with_hint("先用 wharf backup ls 确认快照路径"),
+        .with_hint("先用 wharf data backup ls 确认快照路径"),
     );
   }
   Ok(entry)

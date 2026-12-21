@@ -202,8 +202,8 @@ fn check_data_cleanup(
           "服务器 {server} 的 agent 版本旧，不支持数据与孤儿资源清理"
         ),
       )
-      .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-      .suggest("wharf upgrade"),
+      .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+      .suggest("wharf ops upgrade"),
     );
   }
   Ok(())
@@ -256,8 +256,8 @@ impl Conn {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 版本较旧，不支持{what}"),
         )
-        .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-        .suggest("wharf upgrade"),
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(())
@@ -338,8 +338,8 @@ fn safe_adopt_required(server: &str) -> ApiError {
       "服务器 {server} 的 agent 版本旧，无法安全导入或接管容器"
     ),
   )
-  .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-  .suggest("wharf upgrade")
+  .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+  .suggest("wharf ops upgrade")
 }
 
 pub fn old_workload_egress_agent(server: &str) -> ApiError {
@@ -347,7 +347,7 @@ pub fn old_workload_egress_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 不支持服务或任务分流代理"),
   )
-  .with_hint("运行 wharf upgrade，升级后重新生成计划")
+  .with_hint("运行 wharf ops upgrade，升级后重新生成计划")
 }
 
 fn old_project_files_agent(server: &str) -> ApiError {
@@ -355,7 +355,7 @@ fn old_project_files_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 不支持项目文件和目录属主"),
   )
-  .with_hint("运行 wharf upgrade，升级后重新生成计划")
+  .with_hint("运行 wharf ops upgrade，升级后重新生成计划")
 }
 
 fn old_host_bind_agent(server: &str) -> ApiError {
@@ -363,7 +363,7 @@ fn old_host_bind_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 不支持安全外部挂载"),
   )
-  .with_hint("运行 wharf upgrade，升级后重新生成计划")
+  .with_hint("运行 wharf ops upgrade，升级后重新生成计划")
 }
 
 fn old_compose_env_agent(server: &str) -> ApiError {
@@ -371,7 +371,7 @@ fn old_compose_env_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 不支持 Compose 项目变量"),
   )
-  .with_hint("运行 wharf upgrade，升级后重新生成计划")
+  .with_hint("运行 wharf ops upgrade，升级后重新生成计划")
 }
 
 fn old_network_agent(server: &str) -> ApiError {
@@ -379,7 +379,7 @@ fn old_network_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 不支持命名私网"),
   )
-  .with_hint("运行 wharf upgrade，升级后重新生成计划")
+  .with_hint("运行 wharf ops upgrade，升级后重新生成计划")
 }
 
 fn old_host_ops_agent(server: &str) -> ApiError {
@@ -538,7 +538,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 版本较旧，不支持该功能"),
         )
-        .with_hint("运行 wharf upgrade 升级 agent"),
+        .with_hint("运行 wharf ops upgrade 升级 agent"),
       );
     }
     Ok(conn.conn_id)
@@ -921,8 +921,8 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持任务资源上限"),
         )
-        .with_hint("运行 wharf upgrade 后重新运行任务")
-        .suggest("wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade 后重新运行任务")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -945,7 +945,7 @@ impl Hub {
             "服务器 {server} 的 agent 版本旧，不支持定时任务产物读取"
           ),
         )
-        .with_hint("先升级 agent：wharf upgrade"),
+        .with_hint("先升级 agent：wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -972,7 +972,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持定时温和重启"),
         )
-        .with_hint("运行 wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1307,7 +1307,7 @@ impl Hub {
               "服务器 {server} 的 agent 版本旧，不支持{feature}"
             ),
           )
-          .with_hint("先升级 agent：wharf upgrade"),
+          .with_hint("先升级 agent：wharf ops upgrade"),
         )
       }
     })
@@ -1328,7 +1328,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持宿主机命令"),
         )
-        .with_hint("先升级 agent：wharf upgrade"),
+        .with_hint("先升级 agent：wharf ops upgrade"),
       );
     }
     Ok((conn.conn_id, conn.exec_v2))
@@ -1454,8 +1454,8 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持原地更新资源上限"),
         )
-        .with_hint("运行 wharf upgrade 后重新 plan")
-        .suggest("wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade 后重新 plan")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1476,8 +1476,8 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持运行参数"),
         )
-        .with_hint("运行 wharf upgrade 后重新 plan")
-        .suggest("wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade 后重新 plan")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1500,8 +1500,8 @@ impl Hub {
             "服务器 {server} 的 agent 版本旧，无法安全删除项目"
           ),
         )
-        .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-        .suggest("wharf upgrade"),
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1523,8 +1523,8 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 版本旧，不支持{feature}"),
         )
-        .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-        .suggest("wharf upgrade"),
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1545,7 +1545,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 不支持文件日志"),
         )
-        .with_hint("运行 wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade"),
       );
     }
     Ok(conn.conn_id)
@@ -1818,7 +1818,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 版本旧"),
         )
-        .with_hint("先升级 agent：wharf upgrade"),
+        .with_hint("先升级 agent：wharf ops upgrade"),
       );
     }
     let cancel_grace = match &op {
@@ -2019,8 +2019,8 @@ impl Hub {
             "服务器 {server} 的 agent 版本旧，无法安全清理数据"
           ),
         )
-        .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-        .suggest("wharf upgrade"),
+        .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+        .suggest("wharf ops upgrade"),
       );
     }
     if matches!(
@@ -2056,7 +2056,7 @@ impl Hub {
           ErrorCode::Conflict,
           "网关所在机器的 agent 版本旧，不支持访问日志",
         )
-        .with_hint("运行 wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade"),
       );
     }
     if matches!(
@@ -2071,7 +2071,7 @@ impl Hub {
             "服务器 {server} 的 agent 版本旧，不支持备份密钥管理"
           ),
         )
-        .with_hint("运行 wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade"),
       );
     }
     if let AgentOp::ProjectUp(job) = &op
@@ -2087,7 +2087,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 版本旧，不支持隔离备份"),
         )
-        .with_hint("运行 wharf upgrade"),
+        .with_hint("运行 wharf ops upgrade"),
       );
     }
     if matches!(&op, AgentOp::AlpineSecDb { .. })
@@ -2130,7 +2130,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 协议版本和控制面不一致，只能升级"),
         )
-        .with_hint("运行 wharf upgrade 把 agent 升到和控制面一致"),
+        .with_hint("运行 wharf ops upgrade 把 agent 升到和控制面一致"),
       );
     }
     if matches!(
@@ -2143,7 +2143,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 还不支持宿主机终端"),
         )
-        .with_hint("请先运行 wharf upgrade"),
+        .with_hint("请先运行 wharf ops upgrade"),
       );
     }
     if matches!(&op, AgentOp::Egress(cfg) if cfg.route.as_ref().is_some_and(|route|
@@ -2175,7 +2175,7 @@ impl Hub {
           ErrorCode::Conflict,
           format!("服务器 {server} 的 agent 还不支持端口转发"),
         )
-        .with_hint("请先运行 wharf upgrade"),
+        .with_hint("请先运行 wharf ops upgrade"),
       );
     }
     if matches!(&op, AgentOp::DiagnoseContainer { .. })
@@ -2183,7 +2183,7 @@ impl Hub {
     {
       return Err(ApiError::new(
         ErrorCode::Conflict,
-        "agent 版本旧，升级后能看到原因（wharf upgrade）",
+        "agent 版本旧，升级后能看到原因（wharf ops upgrade）",
       ));
     }
     if matches!(
@@ -2199,7 +2199,7 @@ impl Hub {
             "服务器 {server} 的 agent 还不支持服务终端会话管理"
           ),
         )
-        .with_hint("请先运行 wharf upgrade"),
+        .with_hint("请先运行 wharf ops upgrade"),
       );
     }
     let (timeout, stall_wait, stall_secs, progress) = match timeout {
@@ -2538,7 +2538,7 @@ async fn handle_socket(
   let key_rotation = key_rotation && !upgrade_only;
   if upgrade_only {
     tracing::warn!(
-      "服务器 {server} 的 agent 协议版本 {protocol}，控制面要求 {PROTOCOL}：只接受升级请求，请运行 wharf upgrade"
+      "服务器 {server} 的 agent 协议版本 {protocol}，控制面要求 {PROTOCOL}：只接受升级请求，请运行 wharf ops upgrade"
     );
   }
   let (canonical_server, registered) = {
@@ -3245,8 +3245,8 @@ fn shared_volumes_required(server: &str) -> ApiError {
       "服务器 {server} 的 agent 版本较旧，缺少共享挂载占用检查"
     ),
   )
-  .with_hint("请先运行 wharf upgrade 升级 agent，再重试")
-  .suggest("wharf upgrade")
+  .with_hint("请先运行 wharf ops upgrade 升级 agent，再重试")
+  .suggest("wharf ops upgrade")
 }
 
 fn old_edge_v2_agent(server: &str, what: &str) -> ApiError {
@@ -3292,7 +3292,7 @@ fn data_ops_required(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 版本旧，不支持数据收编或推拉"),
   )
-  .with_hint("先升级 agent：wharf upgrade")
+  .with_hint("先升级 agent：wharf ops upgrade")
 }
 
 fn migrate_v2_required(server: &str) -> ApiError {
@@ -3300,11 +3300,11 @@ fn migrate_v2_required(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 版本旧，不支持迁移预检或限速"),
   )
-  .with_hint("先升级 agent：wharf upgrade")
+  .with_hint("先升级 agent：wharf ops upgrade")
 }
 
 pub(crate) fn safe_migrate_required(server: &str) -> ApiError {
   ApiError::new(ErrorCode::Conflict, format!("服务器 {server} 的 agent 版本旧，无法安全同步数据或更新停机服务"))
-    .with_hint("先运行 wharf upgrade 升级 agent 后重试")
-    .suggest("wharf upgrade")
+    .with_hint("先运行 wharf ops upgrade 升级 agent 后重试")
+    .suggest("wharf ops upgrade")
 }

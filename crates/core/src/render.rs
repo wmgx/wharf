@@ -536,7 +536,7 @@ fn substitute_values(
             ApiError::invalid(format!("应用账号 {account} 不存在"))
               .with_hint("先设置应用账号，密码从标准输入读取")
               .suggest(format!(
-                "wharf sso account set {account} --user <用户名>"
+                "wharf network sso account set {account} --user <用户名>"
               )),
           );
         }

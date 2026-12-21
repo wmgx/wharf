@@ -334,7 +334,7 @@ pub async fn rotate(
     ))
   } else if !rotated.is_empty() && !req.immediate {
     Some(
-      "旧签名私钥将在过渡期结束后自动失效，也可提前执行 wharf sso rotate-keys --target <目标> --finalize 收口"
+      "旧签名私钥将在过渡期结束后自动失效，也可提前执行 wharf network sso rotate-keys --target <目标> --finalize 收口"
         .into(),
     )
   } else {

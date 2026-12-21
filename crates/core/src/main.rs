@@ -367,7 +367,7 @@ async fn main() -> anyhow::Result<()> {
   core_status::mark_started();
   if state.is_safe_mode() {
     tracing::warn!(
-      "控制面处于安全接管模式，后台自动操作和告警外发已暂停。确认后执行 wharf core resume"
+      "控制面处于安全接管模式，后台自动操作和告警外发已暂停。确认后执行 wharf ops core resume"
     );
   }
   gate::init(&state, cli.listen.ip().is_loopback())

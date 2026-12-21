@@ -236,7 +236,7 @@ async fn ack_suppresses_until_one_hour_quiet_and_rejects_non_firing()
       .hint
       .as_deref()
       .unwrap_or("")
-      .contains("wharf alert firing")
+      .contains("wharf ops alert firing")
   );
 
   // 触发 -> 推送；然后确认。
