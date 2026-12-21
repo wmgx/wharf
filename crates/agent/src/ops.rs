@@ -2135,7 +2135,14 @@ esac
     })).unwrap();
     docker.write_compose("app", &up.compose).unwrap();
     let result = ops
-      .finish_up(&up, &[], vec![], 10, &Ctx::detached())
+      .finish_up(
+        &up,
+        &[],
+        &Default::default(),
+        vec![],
+        10,
+        &Ctx::detached(),
+      )
       .await
       .unwrap();
     assert_eq!(
@@ -2189,8 +2196,10 @@ esac
       })),
       ..Ctx::detached()
     };
-    let error =
-      ops.finish_up(&up, &[], vec![], 10, &ctx).await.unwrap_err();
+    let error = ops
+      .finish_up(&up, &[], &Default::default(), vec![], 10, &ctx)
+      .await
+      .unwrap_err();
     assert!(error.message.contains("unhealthy-dependency"));
     assert!(
       lines
@@ -2310,13 +2319,12 @@ esac
     })).unwrap();
     let ctx = Ctx::detached();
     let mode = wharf_api_types::spec::ImagePullMode::Never;
-    assert_eq!(
-      ops
-        .pull_explicit(&up, mode, &ctx, &mut Vec::new())
-        .await
-        .unwrap(),
-      ["fixture:1"]
-    );
+    let (images, verified_pins) = ops
+      .pull_explicit(&up, mode, &ctx, &mut Vec::new())
+      .await
+      .unwrap();
+    assert_eq!(images, ["fixture:1"]);
+    assert!(verified_pins.is_empty());
     up.local_images
       .insert("fixture:1".into(), "previous-id".into());
     assert_eq!(
