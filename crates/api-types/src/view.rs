@@ -2508,30 +2508,97 @@ pub struct NoticeView {
   pub default_level: Option<AlertLevel>,
 }
 
+/// 告警触发时附带的来源 IP 现场摘要（用于一键封禁与排查）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AlertOffenderIp {
+  pub ip: String,
+  /// 命中次数（如 5 分钟内 401/403 次数、扫描次数或登录失败次数）。
+  pub count: usize,
+  /// 窗口内该 IP 的总请求数（未知时为 0）。
+  #[serde(default)]
+  pub total: usize,
+  /// 该 IP 命中的域名列表（用于判断单域名封禁还是全局封禁）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub hosts: Vec<String>,
+  /// 代表性路径（最多 3 条，已脱敏）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// 建议封禁范围（1 个域名为 route，多域名或门禁/扫描为 global）。
+  #[serde(default = "default_ban_scope")]
+  pub suggested_scope: IpBanScopeKind,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub suggested_target: String,
+  /// 受保护原因（非空时提示不可自动封禁，例如“内网/组网”“管理员近期登录”“白名单”）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protected_reason: Option<String>,
+}
+
+/// 自动处置记录摘要（记在告警现场里，便于回看与一键解封）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AlertAutoAction {
+  /// 动作类型：`ban`（已自动封禁）或 `suggest_ban`（观察模式建议）。
+  pub action: String,
+  pub rule_id: String,
+  pub target: String,
+  #[serde(default = "default_ban_scope")]
+  pub scope_kind: IpBanScopeKind,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub scope_target: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ban_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub summary: String,
+}
+
+/// 告警结构化现场（随正在触发告警和历史记录一起返回）。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct AlertMeta {
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub offenders: Vec<AlertOffenderIp>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub auto_actions: Vec<AlertAutoAction>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gateway: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FiringView {
   pub rule: String,
   pub subject: String,
   pub title: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub body: String,
   /// 开始触发的时间（毫秒）。
   pub since: i64,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub ack: Option<AlertAckView>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub meta: Option<AlertMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AlertHistoryView {
+  #[serde(default)]
+  pub id: i64,
   pub at: i64,
   /// 规则或事件通知的 id。
   pub source: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub subject: Option<String>,
   pub title: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub body: String,
   /// true 是恢复。
   pub ok: bool,
   /// 没发出去的原因：关了、静默中、没有渠道、发送失败。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub skipped: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub meta: Option<AlertMeta>,
 }
 
 /// `PUT /api/alerts/{id}`：只改给了的字段。`reset` 恢复默认值。
@@ -4075,6 +4142,187 @@ pub struct IpBanRequest {
 
 fn default_ban_scope() -> IpBanScopeKind {
   IpBanScopeKind::Global
+}
+
+/// 自动封禁规则的运行模式。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Default,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoBanMode {
+  #[default]
+  Off,
+  /// 仅观察并记录建议，不下发封禁。
+  Suggest,
+  /// 自动下发限时封禁并热重载受影响网关。
+  Auto,
+}
+
+/// 自动封禁作用域策略。
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Default,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoBanScopePolicy {
+  /// 单域名命中封单域名，多域名命中全局封禁。
+  #[default]
+  Adaptive,
+  /// 尽量只封单域名，无法归属单域名时回退全局。
+  Route,
+  /// 始终全局封禁（全部 Caddy 入口）。
+  Global,
+}
+
+/// 单条自动封禁规则的参数。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AutoBanRuleConfig {
+  #[serde(default)]
+  pub mode: AutoBanMode,
+  /// 单 IP 在统计窗口内最少命中次数。
+  pub min_hits: u32,
+  /// 单 IP 异常请求占比下限（0..=100；401/403 规则使用）。
+  #[serde(default)]
+  pub min_error_pct: u8,
+  /// 统计时间窗口（分钟）。
+  pub window_mins: u32,
+  /// 首次封禁时长（秒）。
+  pub ban_ttl_secs: u64,
+  /// 24 小时内重复触发升级后的封禁时长（秒）。
+  pub repeat_ttl_secs: u64,
+  #[serde(default)]
+  pub scope: AutoBanScopePolicy,
+}
+
+fn default_auto_ban_max() -> u32 {
+  200
+}
+
+fn default_http_401_403_rule() -> AutoBanRuleConfig {
+  AutoBanRuleConfig {
+    mode: AutoBanMode::Off,
+    min_hits: 30,
+    min_error_pct: 80,
+    window_mins: 5,
+    ban_ttl_secs: 3600,
+    repeat_ttl_secs: 86_400,
+    scope: AutoBanScopePolicy::Adaptive,
+  }
+}
+
+fn default_scanner_rule() -> AutoBanRuleConfig {
+  AutoBanRuleConfig {
+    mode: AutoBanMode::Off,
+    min_hits: 20,
+    min_error_pct: 0,
+    window_mins: 5,
+    ban_ttl_secs: 86_400,
+    repeat_ttl_secs: 7 * 86_400,
+    scope: AutoBanScopePolicy::Adaptive,
+  }
+}
+
+fn default_login_lockout_rule() -> AutoBanRuleConfig {
+  AutoBanRuleConfig {
+    mode: AutoBanMode::Off,
+    min_hits: 2,
+    min_error_pct: 0,
+    window_mins: 60,
+    ban_ttl_secs: 86_400,
+    repeat_ttl_secs: 7 * 86_400,
+    scope: AutoBanScopePolicy::Adaptive,
+  }
+}
+
+/// 自动封禁整体配置。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AutoBanConfig {
+  #[serde(default = "default_http_401_403_rule")]
+  pub http_401_403: AutoBanRuleConfig,
+  #[serde(default = "default_scanner_rule")]
+  pub scanner: AutoBanRuleConfig,
+  #[serde(default = "default_login_lockout_rule")]
+  pub login_lockout: AutoBanRuleConfig,
+  /// 手动配置的“永不自动封禁”白名单（支持 IP、CIDR 或 `@server:<服务器>`）。
+  #[serde(default)]
+  pub whitelist: Vec<String>,
+  /// 生效中的自动封禁条数上限（默认 200）。
+  #[serde(default = "default_auto_ban_max")]
+  pub max_active_bans: u32,
+}
+
+impl Default for AutoBanConfig {
+  fn default() -> Self {
+    Self {
+      http_401_403: default_http_401_403_rule(),
+      scanner: default_scanner_rule(),
+      login_lockout: default_login_lockout_rule(),
+      whitelist: Vec::new(),
+      max_active_bans: default_auto_ban_max(),
+    }
+  }
+}
+
+/// 一条自动封禁处置或观察建议记录。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AutoBanEventView {
+  pub id: i64,
+  pub at: i64,
+  pub rule_id: String,
+  pub ip: String,
+  /// `ban` | `suggest` | `skipped_protected` | `skipped_limit`
+  pub action: String,
+  #[serde(default = "default_ban_scope")]
+  pub scope_kind: IpBanScopeKind,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub scope_target: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub hosts: Vec<String>,
+  pub hits: usize,
+  #[serde(default)]
+  pub total: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ban_id: Option<String>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub reason: String,
+}
+
+/// `GET /api/ip-acl/auto-ban` 返回视图。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AutoBanView {
+  pub config: AutoBanConfig,
+  pub active_auto_bans: usize,
+  #[serde(default)]
+  pub protected_sources: Vec<String>,
+  #[serde(default)]
+  pub recent_events: Vec<AutoBanEventView>,
+}
+
+/// 加入自动封禁白名单请求（可选同时解除一条封禁）。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct AutoBanWhitelistRequest {
+  pub entry: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub unban_id: Option<String>,
 }
 
 /// 临时敲门放行（`wharf allow-me`）目标类型。

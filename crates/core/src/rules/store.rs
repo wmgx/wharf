@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params_from_iter, types::Value as SqlValue};
 use wharf_api_types::{
   ApiError,
-  view::{AlertHistoryView, AlertSuppressionView},
+  view::{AlertHistoryView, AlertMeta, AlertSuppressionView},
 };
 
 use super::{CONFIG_KEY, with};
@@ -79,6 +79,7 @@ pub(super) struct FiringEntry {
   pub(super) body: String,
   pub(super) delivery: Delivery,
   pub(super) suppressed: bool,
+  pub(super) meta: Option<AlertMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,12 +124,16 @@ pub async fn ensure_loaded(state: &AppState) {
       let cfg = db::setting(c, CONFIG_KEY)?;
       let mut stmt = c
         .prepare(
-          "SELECT rule, subject, since, title, body, delivery, suppressed FROM alert_firing",
+          "SELECT rule, subject, since, title, body, delivery, suppressed, meta FROM alert_firing",
         )
         .map_err(db::sql_err)?;
       let firing = stmt
         .query_map([], |r| {
           let delivery: String = r.get(5)?;
+          let meta_raw: Option<String> = r.get(7)?;
+          let meta = meta_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AlertMeta>(s).ok());
           Ok((
             (r.get(0)?, r.get(1)?),
             FiringEntry {
@@ -137,6 +142,7 @@ pub async fn ensure_loaded(state: &AppState) {
               body: r.get(4)?,
               delivery: Delivery::parse(&delivery),
               suppressed: r.get::<_, i64>(6)? != 0,
+              meta,
             },
           ))
         })
@@ -326,9 +332,13 @@ pub(super) async fn set_firing(
           .map_err(db::sql_err),
         Some(f) => {
           let tx = c.transaction().map_err(db::sql_err)?;
+          let meta_json = f
+            .meta
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
           tx.execute(
-            "INSERT OR REPLACE INTO alert_firing (rule, subject, since, title, body, delivery, suppressed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO alert_firing (rule, subject, since, title, body, delivery, suppressed, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
               rule,
               subject,
@@ -337,6 +347,7 @@ pub(super) async fn set_firing(
               f.body,
               f.delivery.as_str(),
               i64::from(f.suppressed),
+              meta_json,
             ],
           )
           .map_err(db::sql_err)?;
@@ -449,6 +460,49 @@ pub(super) async fn set_firing_suppressed(
   }
 }
 
+/// 用补充现场后的正文和结构化元信息更新正在触发的告警。
+pub(super) async fn set_firing_context(
+  state: &AppState,
+  key: (String, String),
+  body: &str,
+  meta: Option<&AlertMeta>,
+) {
+  let body_owned = body.to_string();
+  let meta_owned = meta.cloned();
+  let updated = with(|m| {
+    if let Some(f) = m.firing.get_mut(&key) {
+      f.body.clone_from(&body_owned);
+      if meta_owned.is_some() {
+        f.meta.clone_from(&meta_owned);
+      }
+      true
+    } else {
+      false
+    }
+  });
+  if !updated {
+    return;
+  }
+  let (rule, subject) = key;
+  let meta_json = meta_owned
+    .as_ref()
+    .and_then(|m| serde_json::to_string(m).ok());
+  if let Err(e) = state
+    .db
+    .call(move |c| {
+      c.execute(
+        "UPDATE alert_firing SET body = ?3, meta = COALESCE(?4, meta) WHERE rule = ?1 AND subject = ?2",
+        rusqlite::params![rule, subject, body_owned, meta_json],
+      )
+      .map(|_| ())
+      .map_err(db::sql_err)
+    })
+    .await
+  {
+    tracing::warn!("更新告警现场失败：{}", e.message);
+  }
+}
+
 /// 记一条推送，顺手删掉 14 天前的。
 pub(super) async fn record_at(
   state: &AppState,
@@ -459,12 +513,30 @@ pub(super) async fn record_at(
   ok: bool,
   skipped: Option<String>,
 ) {
+  record_at_with_meta(
+    state, now, id, subject, event, None, ok, skipped,
+  )
+  .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn record_at_with_meta(
+  state: &AppState,
+  now: i64,
+  id: &str,
+  subject: Option<&str>,
+  event: &Event,
+  meta: Option<&AlertMeta>,
+  ok: bool,
+  skipped: Option<String>,
+) {
   record_delivery(
     state,
     now,
     id,
     subject,
     event,
+    meta,
     ok,
     skipped,
     Vec::new(),
@@ -479,6 +551,7 @@ pub(super) async fn record_delivery(
   id: &str,
   subject: Option<&str>,
   event: &Event,
+  meta: Option<&AlertMeta>,
   ok: bool,
   skipped: Option<String>,
   retries: Vec<(Option<String>, String)>,
@@ -486,11 +559,12 @@ pub(super) async fn record_delivery(
   let id = id.to_string();
   let event = crate::notify::redact_event(event);
   let subject = subject.map(str::to_string);
+  let meta_json = meta.and_then(|m| serde_json::to_string(m).ok());
   let result = state.db.call(move |c| {
     let tx = c.unchecked_transaction().map_err(db::sql_err)?;
     tx.execute(
-      "INSERT INTO alert_history (at, source, subject, title, ok, skipped) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-      rusqlite::params![now, id, subject, event.title, ok, skipped],
+      "INSERT INTO alert_history (at, source, subject, title, body, ok, skipped, meta) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+      rusqlite::params![now, id, subject, event.title, event.body, ok, skipped, meta_json],
     ).map_err(db::sql_err)?;
     let history_id = tx.last_insert_rowid();
     for (channel, error) in retries {
@@ -534,6 +608,7 @@ pub(super) async fn history(
 pub(super) struct HistoryFilter {
   pub subject: Option<String>,
   pub rule: Option<String>,
+  pub q: Option<String>,
   pub skipped: Option<bool>,
   pub ok: Option<bool>,
   pub since: Option<i64>,
@@ -575,6 +650,15 @@ pub(super) async fn query_history(
         clauses.push("source = ?");
         values.push(SqlValue::Text(rule));
       }
+      if let Some(q) = filter.q {
+        let like = format!("%{}%", escape_like(&q));
+        clauses.push(
+          "(title LIKE ? ESCAPE '\\' OR COALESCE(subject, '') LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR COALESCE(meta, '') LIKE ? ESCAPE '\\')",
+        );
+        for _ in 0..4 {
+          values.push(SqlValue::Text(like.clone()));
+        }
+      }
       if let Some(skipped) = filter.skipped {
         clauses.push(if skipped {
           "skipped IS NOT NULL"
@@ -595,7 +679,7 @@ pub(super) async fn query_history(
         values.push(SqlValue::Integer(until));
       }
       let mut sql = String::from(
-        "SELECT at, source, subject, title, ok, skipped FROM alert_history",
+        "SELECT id, at, source, subject, title, body, ok, skipped, meta FROM alert_history",
       );
       if !clauses.is_empty() {
         sql.push_str(" WHERE ");
@@ -606,13 +690,20 @@ pub(super) async fn query_history(
       let mut stmt = c.prepare(&sql).map_err(db::sql_err)?;
       stmt
         .query_map(params_from_iter(values), |r| {
+          let meta_raw: Option<String> = r.get(8)?;
+          let meta = meta_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<AlertMeta>(s).ok());
           Ok(AlertHistoryView {
-            at: r.get(0)?,
-            source: r.get(1)?,
-            subject: r.get(2)?,
-            title: r.get(3)?,
-            ok: r.get(4)?,
-            skipped: r.get(5)?,
+            id: r.get(0)?,
+            at: r.get(1)?,
+            source: r.get(2)?,
+            subject: r.get(3)?,
+            title: r.get(4)?,
+            body: r.get(5)?,
+            ok: r.get(6)?,
+            skipped: r.get(7)?,
+            meta,
           })
         })
         .and_then(Iterator::collect)

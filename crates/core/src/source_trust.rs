@@ -296,6 +296,14 @@ pub(crate) fn is_direct_proxy(peer: IpAddr) -> bool {
   is_direct_proxy_with(peer, &cache.direct_proxies)
 }
 
+pub(crate) fn chain_proxies() -> Vec<IpNet> {
+  CORE_PROXIES
+    .read()
+    .unwrap_or_else(|e| e.into_inner())
+    .chain_proxies
+    .clone()
+}
+
 fn has_forwarded_headers(headers: &HeaderMap) -> bool {
   [
     "x-forwarded-for",

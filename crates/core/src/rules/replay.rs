@@ -96,6 +96,7 @@ impl SuppressionSim {
           body: String::new(),
           delivery: Delivery::Urgent,
           suppressed: false,
+          meta: None,
         },
       );
     }

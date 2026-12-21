@@ -102,6 +102,9 @@ pub enum AlertCmd {
     /// 按规则或通知源 id 筛选（如 http_5xx、notify）。
     #[arg(long)]
     rule: Option<String>,
+    /// 关键词筛选（匹配标题、对象、正文或来源 IP）。
+    #[arg(long)]
+    q: Option<String>,
     /// 只看未发出/被抑制/失败的记录。
     #[arg(long, conflicts_with = "sent")]
     skipped: bool,
@@ -533,8 +536,28 @@ fn format_history_line(h: &AlertHistoryView) -> String {
     Some(reason) => format!("  （{reason}）"),
     None => String::new(),
   };
+  let extra = h
+    .meta
+    .as_ref()
+    .map(|m| {
+      let mut parts = Vec::new();
+      if !m.offenders.is_empty() {
+        let ips: Vec<&str> =
+          m.offenders.iter().take(3).map(|o| o.ip.as_str()).collect();
+        parts.push(format!("IP: {}", ips.join(", ")));
+      }
+      if !m.auto_actions.is_empty() {
+        parts.push(format!("自动处置 {} 项", m.auto_actions.len()));
+      }
+      if parts.is_empty() {
+        String::new()
+      } else {
+        format!("  [{}]", parts.join("；"))
+      }
+    })
+    .unwrap_or_default();
   format!(
-    "{}  {:<18} {state}{subj}  {}{skipped}",
+    "{}  {:<18} {state}{subj}  {}{extra}{skipped}",
     fmt_ms(h.at),
     h.source,
     h.title
@@ -877,6 +900,7 @@ pub async fn run(
     AlertCmd::History {
       subject,
       rule,
+      q,
       skipped,
       sent,
       firing_only,
@@ -891,6 +915,9 @@ pub async fn run(
       }
       if let Some(r) = rule {
         qs.push(format!("rule={}", seg(&r)));
+      }
+      if let Some(kw) = q {
+        qs.push(format!("q={}", seg(&kw)));
       }
       if skipped {
         qs.push("skipped=true".into());
@@ -983,12 +1010,15 @@ mod tests {
   #[test]
   fn alert_history_line_includes_subject_and_skipped_reason() {
     let line = format_history_line(&AlertHistoryView {
+      id: 1,
       at: 1_700_000_000_000,
       source: "http_5xx".into(),
       subject: Some("web".into()),
       title: "服务 web 的 5xx 变多".into(),
+      body: String::new(),
       ok: false,
       skipped: Some("被抑制：服务器离线".into()),
+      meta: None,
     });
     assert!(line.contains("[web]"));
     assert!(line.contains("触发"));

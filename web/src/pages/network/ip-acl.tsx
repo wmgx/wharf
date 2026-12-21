@@ -24,13 +24,20 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useStatus } from "@/status";
 import type { AllowLeaseView, IpBanScopeKind, IpBanView } from "@/types";
+import { AutoBanPanel } from "./auto-ban";
 
-type Sub = "bans" | "leases";
+type Sub = "bans" | "auto" | "leases";
 
 export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
-  const [sub, setSub] = useState<Sub>(initialSub === "leases" || params.get("sub") === "leases" ? "leases" : "bans");
+  const initSub: Sub =
+    initialSub === "leases" || params.get("sub") === "leases"
+      ? "leases"
+      : initialSub === "auto" || params.get("sub") === "auto"
+        ? "auto"
+        : "bans";
+  const [sub, setSub] = useState<Sub>(initSub);
 
   const { data: bans, error: bansError, refresh: refreshBans } = usePoll<IpBanView[]>(
     "/api/ip-acl/bans",
@@ -70,7 +77,9 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
 
   useEffect(() => {
     const subParam = params.get("sub");
-    if (subParam === "leases" || subParam === "bans") setSub(subParam);
+    if (subParam === "leases" || subParam === "bans" || subParam === "auto") {
+      setSub(subParam);
+    }
     const reqNew = params.get("new");
     if (reqNew === "lease") {
       setSub("leases");
@@ -174,14 +183,40 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
     }
   };
 
+  const changeSub = (nextSub: Sub) => {
+    setSub(nextSub);
+    const next = new URLSearchParams(params);
+    if (nextSub === "bans") next.delete("sub");
+    else next.set("sub", nextSub);
+    setParams(next, { replace: true });
+  };
+
+  const unbanAndWhitelist = async (ban: IpBanView) => {
+    setRemoveBusy(true);
+    try {
+      await api.post("/api/ip-acl/auto-ban/whitelist", {
+        entry: ban.cidr,
+        unban_id: ban.id,
+      });
+      toast.success(`已解除 ${ban.cidr} 并加入自动封禁白名单`);
+      setSelectedBan(null);
+      refreshBans();
+    } catch (e) {
+      toast.error("操作失败", { description: (e as Error).message });
+    } finally {
+      setRemoveBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Segmented
           value={sub}
-          onChange={setSub}
+          onChange={changeSub}
           options={[
             ["bans", `IP 封禁（${bans?.length ?? 0}）`],
+            ["auto", "自动封禁"],
             ["leases", `临时放行（${leases?.length ?? 0}）`],
           ]}
         />
@@ -191,12 +226,12 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
               <PlusIcon className="size-3.5" />
               封禁来源 IP
             </Button>
-          ) : (
+          ) : sub === "leases" ? (
             <Button type="button" size="sm" onClick={() => setLeaseOpen(true)}>
               <PlusIcon className="size-3.5" />
               临时放行（Allow Me）
             </Button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -213,7 +248,16 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
               {
                 key: "cidr",
                 header: "IP / 网段",
-                cell: (b) => <span className="font-mono font-medium">{b.cidr}</span>,
+                cell: (b) => (
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-medium">{b.cidr}</span>
+                    {b.actor?.startsWith("auto:") && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                        自动
+                      </span>
+                    )}
+                  </div>
+                ),
               },
               {
                 key: "scope",
@@ -250,6 +294,10 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
             ]}
           />
         </>
+      )}
+
+      {sub === "auto" && (
+        <AutoBanPanel bans={bans ?? []} onBansChanged={refreshBans} />
       )}
 
       {sub === "leases" && (
@@ -311,24 +359,37 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
                   items={[
                     ["范围", selectedBan.scope_kind === "global" ? "全局" : `${selectedBan.scope_kind}:${selectedBan.scope_target ?? ""}`],
                     ["状态", <StatusBadge tone={selectedBan.expired ? "idle" : "error"} text={selectedBan.expired ? "已过期" : selectedBan.expires_at ? "限时封禁" : "永久封禁"} />],
+                    ["来源", selectedBan.actor?.startsWith("auto:") ? `自动（${selectedBan.actor.slice(5)}）` : selectedBan.actor || "手动"],
                     ["原因", selectedBan.reason || "—"],
                     ["到期时间", selectedBan.expires_at ? new Date(selectedBan.expires_at).toLocaleString("zh-CN") : "永不"],
                   ]}
                 />
               </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => {
-                    const b = selectedBan;
-                    setSelectedBan(null);
-                    setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` });
-                  }}
-                >
-                  解除封禁
-                </Button>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={removeBusy}
+                    onClick={() => {
+                      const b = selectedBan;
+                      setSelectedBan(null);
+                      setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` });
+                    }}
+                  >
+                    解除封禁
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={removeBusy}
+                    onClick={() => void unbanAndWhitelist(selectedBan)}
+                  >
+                    解封并加白
+                  </Button>
+                </div>
                 <Button type="button" variant="outline" size="sm" onClick={() => setSelectedBan(null)}>
                   关闭
                 </Button>

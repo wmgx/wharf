@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   access_logs::{
-    AccessLogEntry, AccessLogsRequest, AccessLogsResult, MAX_TAIL,
-    ScannerIp, ScannerStats,
+    AccessIpHostCount, AccessIpSummary, AccessLogEntry,
+    AccessLogsRequest, AccessLogsResult, MAX_TAIL, ScannerIp,
+    ScannerStats,
   },
   validate_name,
 };
@@ -120,6 +121,14 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), ApiError> {
   Ok(())
 }
 
+#[derive(Default)]
+struct IpAcc {
+  matched: usize,
+  total: usize,
+  hosts: BTreeMap<String, usize>,
+  paths: Vec<String>,
+}
+
 fn scan(
   dir: &Path,
   job: &AccessLogsRequest,
@@ -131,6 +140,8 @@ fn scan(
     ..Default::default()
   };
   let mut ips = BTreeMap::<IpAddr, usize>::new();
+  let mut ip_summary = BTreeMap::<IpAddr, IpAcc>::new();
+  let mut matched_total = 0usize;
   check_cancel(cancel)?;
   match dir.canonicalize() {
     Ok(path) if path == dir => {}
@@ -187,7 +198,7 @@ fn scan(
     result.scanned_files += 1;
     result.missing = false;
     let mut offset = meta.len();
-    if tail == 0 && !job.scanners {
+    if tail == 0 && !job.scanners && !job.ip_summary {
       if offset > 0 {
         result.truncated = true;
         break;
@@ -229,6 +240,19 @@ fn scan(
           if cutoff.is_some_and(|cutoff| row.ts < cutoff) {
             break 'files;
           }
+          let in_window =
+            job.since.is_none_or(|since| row.ts >= since);
+          let host_matches = job.host.as_ref().is_none_or(|wanted| {
+            row.request.host.eq_ignore_ascii_case(wanted)
+          });
+          if job.ip_summary
+            && in_window
+            && host_matches
+            && let Ok(ip) = row.request.client_ip.parse::<IpAddr>()
+          {
+            ip_summary.entry(ip.to_canonical()).or_default().total +=
+              1;
+          }
           let blocked = job.scanners
             && row.status == 404
             && row.extra.iter().any(|(key, value)| {
@@ -238,19 +262,45 @@ fn scan(
           if (!job.scanners || blocked)
             && let Some(entry) = filter(row, job)
           {
+            matched_total += 1;
+            if job.ip_summary
+              && let Ok(ip) = entry.client_ip.parse::<IpAddr>()
+            {
+              let acc =
+                ip_summary.entry(ip.to_canonical()).or_default();
+              acc.matched += 1;
+              if !entry.host.is_empty() {
+                *acc
+                  .hosts
+                  .entry(entry.host.to_ascii_lowercase())
+                  .or_default() += 1;
+              }
+              if acc.paths.len() < 5 {
+                let sample = format!(
+                  "{} {}",
+                  entry.method,
+                  entry.path.chars().take(100).collect::<String>()
+                );
+                if !acc.paths.contains(&sample) {
+                  acc.paths.push(sample);
+                }
+              }
+            }
             if let Some(stats) = &mut result.scanner_stats {
               stats.blocked += 1;
-              if let Ok(ip) = entry.client_ip.parse() {
-                *ips.entry(ip).or_default() += 1;
+              if let Ok(ip) = entry.client_ip.parse::<IpAddr>() {
+                *ips.entry(ip.to_canonical()).or_default() += 1;
               }
-            } else {
+            } else if result.entries.len() < tail {
               result.entries.push(entry);
             }
           }
         } else {
           result.skipped += 1;
         }
-        if (!job.scanners && result.entries.len() == tail)
+        if (!job.scanners
+          && !job.ip_summary
+          && result.entries.len() == tail)
           || result.scanned_lines == MAX_LINES
         {
           break 'files;
@@ -263,7 +313,10 @@ fn scan(
   }
   result.truncated |= scanned_bytes == MAX_BYTES
     || result.scanned_lines == MAX_LINES
-    || (!job.scanners && tail > 0 && result.entries.len() == tail);
+    || (!job.scanners
+      && !job.ip_summary
+      && tail > 0
+      && result.entries.len() == tail);
   if let Some(stats) = &mut result.scanner_stats {
     let mut top_ips: Vec<_> = ips.into_iter().collect();
     top_ips
@@ -277,10 +330,42 @@ fn scan(
       })
       .collect();
   }
+  if job.ip_summary {
+    let mut ranked: Vec<_> = ip_summary
+      .into_iter()
+      .filter(|(_, acc)| acc.matched > 0)
+      .collect();
+    ranked
+      .sort_by_key(|(ip, acc)| (std::cmp::Reverse(acc.matched), *ip));
+    result.top_ips = ranked
+      .into_iter()
+      .take(30)
+      .map(|(ip, acc)| {
+        let mut hosts: Vec<_> = acc.hosts.into_iter().collect();
+        hosts
+          .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        AccessIpSummary {
+          ip: ip.to_string(),
+          matched: acc.matched,
+          total: acc.total,
+          hosts: hosts
+            .into_iter()
+            .take(20)
+            .map(|(host, count)| AccessIpHostCount { host, count })
+            .collect(),
+          sample_paths: acc.paths,
+        }
+      })
+      .collect();
+  }
   // 并发请求可能不按时间戳写入。
   result.entries.reverse();
   result.entries.sort_by_key(|entry| entry.ts);
-  result.matched = result.entries.len();
+  result.matched = if job.ip_summary {
+    matched_total
+  } else {
+    result.entries.len()
+  };
   Ok(result)
 }
 
@@ -361,6 +446,7 @@ mod tests {
       since: None,
       tail: 1,
       scanners: true,
+      ip_summary: false,
     };
     let result = scan(&dir, &job, &CancellationToken::new()).unwrap();
     assert!(!result.truncated);
@@ -403,6 +489,7 @@ mod tests {
       method: None,
       since: DateTime::from_timestamp(1795607660, 0),
       tail: 200,
+      ip_summary: false,
     };
     let cancel = CancellationToken::new();
     let result = scan(&dir, &job, &cancel).unwrap();
@@ -430,5 +517,54 @@ mod tests {
       redact_query(query),
       "page=2&my_token=***&x=***&ok=1&token=REDACTED"
     );
+  }
+
+  #[test]
+  fn ip_summary_aggregates_total_ratio_and_multi_host_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let row = |host, ip, status, uri| {
+      format!(
+        r#"{{"ts":1795607669.0,"request":{{"host":"{host}","method":"GET","uri":"{uri}","client_ip":"{ip}"}},"status":{status},"duration":0.01,"size":0}}"#
+      )
+    };
+    fs::write(
+      dir.join("access.log"),
+      format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        row("a.test", "203.0.113.10", 401, "/admin?token=abc"),
+        row("b.test", "203.0.113.10", 403, "/wp-login.php"),
+        row("a.test", "203.0.113.10", 200, "/"),
+        row("a.test", "203.0.113.20", 401, "/login"),
+        row("a.test", "203.0.113.20", 200, "/ok"),
+      ),
+    )
+    .unwrap();
+    let job = AccessLogsRequest {
+      gateway: "edge".into(),
+      host: None,
+      status: Some(vec![(401, 401), (403, 403)]),
+      path: None,
+      method: None,
+      since: DateTime::from_timestamp(1795607600, 0),
+      tail: 1,
+      scanners: false,
+      ip_summary: true,
+    };
+    let result = scan(&dir, &job, &CancellationToken::new()).unwrap();
+    assert!(!result.truncated);
+    assert_eq!(result.matched, 3);
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.top_ips.len(), 2);
+    assert_eq!(result.top_ips[0].ip, "203.0.113.10");
+    assert_eq!(result.top_ips[0].matched, 2);
+    assert_eq!(result.top_ips[0].total, 3);
+    assert_eq!(result.top_ips[0].hosts.len(), 2);
+    assert_eq!(result.top_ips[0].sample_paths.len(), 2);
+    assert!(!result.top_ips[0].sample_paths[0].contains("token="));
+    assert_eq!(result.top_ips[1].ip, "203.0.113.20");
+    assert_eq!(result.top_ips[1].matched, 1);
+    assert_eq!(result.top_ips[1].total, 2);
+    assert_eq!(result.top_ips[1].hosts.len(), 1);
   }
 }

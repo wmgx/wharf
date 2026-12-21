@@ -4,8 +4,10 @@ use clap::{Args, Subcommand};
 use wharf_api_types::{
   ApiError,
   view::{
-    AllowLeaseView, AllowMeRequest, AllowMeResult, IpAclSyncResult,
-    IpBanCreateResult, IpBanRequest, IpBanScopeKind, IpBanView,
+    AllowLeaseView, AllowMeRequest, AllowMeResult, AutoBanConfig,
+    AutoBanMode, AutoBanScopePolicy, AutoBanView,
+    AutoBanWhitelistRequest, IpAclSyncResult, IpBanCreateResult,
+    IpBanRequest, IpBanScopeKind, IpBanView,
   },
 };
 
@@ -65,6 +67,59 @@ pub enum RouteBanCmd {
   },
   /// 解除指定编号的封禁记录（自动热重载受影响在线网关）。
   Rm { id: String },
+  /// 查看或配置自动封禁策略与白名单。
+  #[command(subcommand)]
+  Auto(AutoBanCmd),
+}
+
+#[derive(Subcommand)]
+pub enum AutoBanCmd {
+  /// 查看当前自动封禁策略、受保护范围和最近记录。
+  Show,
+  /// 修改自动封禁策略参数（只改传入的选项）。
+  Set {
+    /// 目标规则：401（401/403 异常）、scanner（扫描器拦截）、lockout（登录/门禁防爆破）。
+    #[arg(long, value_parser = ["401", "scanner", "lockout"])]
+    rule: Option<String>,
+    /// 运行模式：off（关闭）、suggest（仅建议）、auto（自动封禁）。
+    #[arg(long, value_parser = ["off", "suggest", "auto"])]
+    mode: Option<String>,
+    /// 单 IP 窗口内最少命中次数。
+    #[arg(long)]
+    min_hits: Option<u32>,
+    /// 单 IP 异常请求占比下限（0..=100）。
+    #[arg(long)]
+    min_error_pct: Option<u8>,
+    /// 统计窗口（分钟）。
+    #[arg(long)]
+    window: Option<u32>,
+    /// 首次封禁时长（如 1h、24h）。
+    #[arg(long)]
+    ttl: Option<String>,
+    /// 24 小时内重复触发升级后的封禁时长（如 24h、7d）。
+    #[arg(long)]
+    repeat_ttl: Option<String>,
+    /// 作用域策略：adaptive（单域封单域、多域全局封）、route、global。
+    #[arg(long, value_parser = ["adaptive", "route", "global"])]
+    scope: Option<String>,
+    /// 生效自动封禁条数上限（1..=2000）。
+    #[arg(long)]
+    max_active: Option<u32>,
+  },
+  /// 将 IP/CIDR 或 `@server:<机>` 加入自动封禁白名单，可选顺手解除一条封禁。
+  WhitelistAdd {
+    entry: String,
+    #[arg(long)]
+    unban: Option<String>,
+  },
+  /// 从自动封禁白名单移除条目。
+  WhitelistRm { entry: String },
+  /// 立即执行一轮自动封禁评估。
+  Run {
+    /// 只记录观察建议，不下发封禁。
+    #[arg(long)]
+    dry_run: bool,
+  },
 }
 
 pub(super) async fn run_ban(
@@ -167,6 +222,182 @@ pub(super) async fn run_ban(
           eprintln!("注意：{w}");
         }
       });
+    }
+    RouteBanCmd::Auto(sub) => run_auto_ban(c, sub, j).await?,
+  }
+  Ok(())
+}
+
+fn mode_text(mode: AutoBanMode) -> &'static str {
+  match mode {
+    AutoBanMode::Off => "关闭",
+    AutoBanMode::Suggest => "仅建议",
+    AutoBanMode::Auto => "自动封禁",
+  }
+}
+
+fn scope_policy_text(scope: AutoBanScopePolicy) -> &'static str {
+  match scope {
+    AutoBanScopePolicy::Adaptive => "智能（单域/多域全局）",
+    AutoBanScopePolicy::Route => "仅单域名",
+    AutoBanScopePolicy::Global => "全局",
+  }
+}
+
+fn print_auto_ban(v: &AutoBanView) {
+  let rows = [
+    ("401/403 异常", &v.config.http_401_403),
+    ("扫描器拦截", &v.config.scanner),
+    ("登录/门禁防爆破", &v.config.login_lockout),
+  ];
+  for (name, r) in rows {
+    println!(
+      "{name}\t{}\t命中>={} / {}m\t占比>={}%\t作用域:{}\t首次 {}s / 重复 {}s",
+      mode_text(r.mode),
+      r.min_hits,
+      r.window_mins,
+      r.min_error_pct,
+      scope_policy_text(r.scope),
+      r.ban_ttl_secs,
+      r.repeat_ttl_secs,
+    );
+  }
+  println!(
+    "当前生效自动封禁：{}/{}",
+    v.active_auto_bans, v.config.max_active_bans
+  );
+  if !v.config.whitelist.is_empty() {
+    println!("手动白名单：{}", v.config.whitelist.join("、"));
+  }
+  if !v.recent_events.is_empty() {
+    println!("最近记录（最多显示 10 条）：");
+    for ev in v.recent_events.iter().take(10) {
+      let scope = match ev.scope_kind {
+        IpBanScopeKind::Global => "全局".to_string(),
+        IpBanScopeKind::Gateway => {
+          format!("gateway:{}", ev.scope_target)
+        }
+        IpBanScopeKind::Route => format!("route:{}", ev.scope_target),
+      };
+      println!(
+        "  {}\t{}\t{}\t{}\t{}",
+        ev.rule_id, ev.action, ev.ip, scope, ev.reason
+      );
+    }
+  }
+}
+
+async fn run_auto_ban(
+  c: &Client,
+  cmd: AutoBanCmd,
+  j: bool,
+) -> CliResult<()> {
+  match cmd {
+    AutoBanCmd::Show => {
+      let view: AutoBanView = c.get("/api/ip-acl/auto-ban").await?;
+      out(j, &view, print_auto_ban);
+    }
+    AutoBanCmd::Set {
+      rule,
+      mode,
+      min_hits,
+      min_error_pct,
+      window,
+      ttl,
+      repeat_ttl,
+      scope,
+      max_active,
+    } => {
+      let view: AutoBanView = c.get("/api/ip-acl/auto-ban").await?;
+      let mut cfg: AutoBanConfig = view.config;
+      if let Some(max) = max_active {
+        cfg.max_active_bans = max;
+      }
+      let rule_opts_set = mode.is_some()
+        || min_hits.is_some()
+        || min_error_pct.is_some()
+        || window.is_some()
+        || ttl.is_some()
+        || repeat_ttl.is_some()
+        || scope.is_some();
+      if rule_opts_set {
+        let Some(rule_name) = rule.as_deref() else {
+          return Err(
+            ApiError::invalid(
+              "修改规则参数时请指定 --rule（401、scanner 或 lockout）",
+            )
+            .into(),
+          );
+        };
+        let target = match rule_name {
+          "401" => &mut cfg.http_401_403,
+          "scanner" => &mut cfg.scanner,
+          "lockout" => &mut cfg.login_lockout,
+          _ => unreachable!(),
+        };
+        if let Some(m) = mode.as_deref() {
+          target.mode = match m {
+            "off" => AutoBanMode::Off,
+            "suggest" => AutoBanMode::Suggest,
+            "auto" => AutoBanMode::Auto,
+            _ => unreachable!(),
+          };
+        }
+        if let Some(n) = min_hits {
+          target.min_hits = n;
+        }
+        if let Some(p) = min_error_pct {
+          target.min_error_pct = p;
+        }
+        if let Some(w) = window {
+          target.window_mins = w;
+        }
+        if let Some(t) = ttl.as_deref() {
+          target.ban_ttl_secs = parse_ttl_secs(t)?;
+        }
+        if let Some(t) = repeat_ttl.as_deref() {
+          target.repeat_ttl_secs = parse_ttl_secs(t)?;
+        }
+        if let Some(s) = scope.as_deref() {
+          target.scope = match s {
+            "adaptive" => AutoBanScopePolicy::Adaptive,
+            "route" => AutoBanScopePolicy::Route,
+            "global" => AutoBanScopePolicy::Global,
+            _ => unreachable!(),
+          };
+        }
+      }
+      let updated: AutoBanView =
+        c.put("/api/ip-acl/auto-ban", &cfg).await?;
+      out(j, &updated, print_auto_ban);
+    }
+    AutoBanCmd::WhitelistAdd { entry, unban } => {
+      let req = AutoBanWhitelistRequest {
+        entry,
+        unban_id: unban,
+      };
+      let updated: AutoBanView =
+        c.post("/api/ip-acl/auto-ban/whitelist", &req).await?;
+      out(j, &updated, print_auto_ban);
+    }
+    AutoBanCmd::WhitelistRm { entry } => {
+      let view: AutoBanView = c.get("/api/ip-acl/auto-ban").await?;
+      let mut cfg = view.config;
+      let target = entry.trim();
+      cfg.whitelist.retain(|e| e != target);
+      let updated: AutoBanView =
+        c.put("/api/ip-acl/auto-ban", &cfg).await?;
+      out(j, &updated, print_auto_ban);
+    }
+    AutoBanCmd::Run { dry_run } => {
+      let path = if dry_run {
+        "/api/ip-acl/auto-ban/run?dry_run=true"
+      } else {
+        "/api/ip-acl/auto-ban/run"
+      };
+      let updated: AutoBanView =
+        c.post(path, &serde_json::json!({})).await?;
+      out(j, &updated, print_auto_ban);
     }
   }
   Ok(())

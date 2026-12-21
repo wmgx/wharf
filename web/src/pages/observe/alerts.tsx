@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FileTextIcon, FlaskConicalIcon } from "lucide-react";
+import { FileTextIcon, FlaskConicalIcon, ShieldBanIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
@@ -9,11 +9,13 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Notify } from "@/pages/inbox/channels";
 import { History } from "@/pages/inbox/history";
 import { Rules } from "@/pages/inbox/rules";
+import { useShell } from "@/store/shell-store";
 import type { AlertDigestPreview } from "@/types";
 
 type AlertSub = "rules" | "channels" | "history";
 
 export function ObserveAlertsPanel() {
+  const { guardedNavigate } = useShell();
   const [sp, setSp] = useSearchParams();
   const [testing, setTesting] = useState(false);
   const [digestOpen, setDigestOpen] = useState(false);
@@ -63,11 +65,20 @@ export function ObserveAlertsPanel() {
           options={[
             ["rules", "规则"],
             ["channels", "通知对象"],
-            ["history", "推送记录"],
+            ["history", "告警记录"],
           ]}
         />
         {sub === "rules" && (
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => guardedNavigate("/network?tab=access&sub=auto")}
+            >
+              <ShieldBanIcon className="size-3.5" />
+              自动封禁策略
+            </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => void openDigest()}>
               <FileTextIcon className="size-3.5" />
               预览每日汇总

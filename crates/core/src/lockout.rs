@@ -183,33 +183,33 @@ async fn notify(
     OriginZone::Internal => "组网/内网",
     OriginZone::Public => "公网",
   };
-  let target = target
-    .filter(|s| !s.is_empty())
+  let target_host = target.filter(|s| !s.is_empty());
+  let target_text = target_host
     .map(|s| format!("访问 {s} 时"))
     .unwrap_or_default();
-  let (title, body) = match (scope, kind) {
+  let (title, mut body) = match (scope, kind) {
     (LockScope::GateKey, _) => (
       "门禁访问凭证触发锁定".into(),
       format!(
-        "来源 {source} {target}连续凭证失败 {count} 次，已锁定 {minutes} 分钟"
+        "来源 {source} {target_text}连续凭证失败 {count} 次，已锁定 {minutes} 分钟"
       ),
     ),
     (LockScope::SharePin, _) => (
       "临时分享访问密码触发锁定".into(),
       format!(
-        "来源 {source} {target}连续输错访问密码 {count} 次，已锁定 {minutes} 分钟"
+        "来源 {source} {target_text}连续输错访问密码 {count} 次，已锁定 {minutes} 分钟"
       ),
     ),
     (LockScope::GatePass, _) => (
       "门禁临时通行证触发锁定".into(),
       format!(
-        "来源 {source} {target}连续通行证验证失败 {count} 次，已锁定 {minutes} 分钟"
+        "来源 {source} {target_text}连续通行证验证失败 {count} 次，已锁定 {minutes} 分钟"
       ),
     ),
     (LockScope::AdminLogin, LockKind::PerIp) => (
       format!("控制面登录触发锁定（{zone}）"),
       format!(
-        "来源 {source} {target}连续输错 {count} 次，已锁定 {minutes} 分钟"
+        "来源 {source} {target_text}连续输错 {count} 次，已锁定 {minutes} 分钟"
       ),
     ),
     (LockScope::AdminLogin, LockKind::ZoneTotal) => (
@@ -219,14 +219,59 @@ async fn notify(
       ),
     ),
   };
+  let mut meta = None;
+  if kind == LockKind::PerIp
+    && let Ok(ip) = source.parse::<std::net::IpAddr>()
+    && let Ok(snap) = crate::snapshot::load(&state.db).await
+  {
+    let hosts: Vec<String> = target_host
+      .map(|h| vec![h.to_ascii_lowercase()])
+      .unwrap_or_default();
+    let mut offenders = Vec::new();
+    if let Some(offender) = crate::auto_ban::build_offender_ip(
+      state,
+      &snap,
+      &source,
+      count as usize,
+      count as usize,
+      hosts,
+      Vec::new(),
+    )
+    .await
+    {
+      offenders.push(offender);
+    }
+    let auto_actions = crate::auto_ban::on_login_lockout(
+      state,
+      &snap,
+      ip,
+      target_host,
+      crate::db::now_ms(),
+    )
+    .await;
+    if !auto_actions.is_empty() {
+      body.push_str("\n自动处置：");
+      for act in &auto_actions {
+        body.push_str(&format!("\n- {}", act.summary));
+      }
+    }
+    if !offenders.is_empty() || !auto_actions.is_empty() {
+      meta = Some(wharf_api_types::view::AlertMeta {
+        offenders,
+        auto_actions,
+        gateway: None,
+      });
+    }
+  }
   tracing::warn!(%source, ?scope, %zone, ?kind, count, "触发来源锁定");
-  crate::rules::notice(
+  crate::rules::notice_with_meta(
     state,
     "login_lockout",
-    None,
+    target_host,
     None,
     false,
     Event { title, body },
+    meta,
   )
   .await;
 }

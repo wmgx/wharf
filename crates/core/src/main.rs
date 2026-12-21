@@ -19,6 +19,7 @@ mod apt;
 mod armed_apply;
 mod audit;
 mod auth;
+mod auto_ban;
 mod auto_update;
 mod backup;
 mod backup_move;
@@ -391,6 +392,7 @@ async fn main() -> anyhow::Result<()> {
   cloudflare_ips::spawn(state.clone());
   tailnet_ips::spawn(state.clone());
   ip_acl::spawn(state.clone());
+  auto_ban::spawn(state.clone());
   core_backup::cleanup_staged(&state.data_dir);
   core_export::cleanup_stale(&state.data_dir);
   if !frozen {

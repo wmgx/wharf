@@ -511,6 +511,7 @@ async fn flush(state: &AppState, now: i64, immediate: bool) {
         o: &o,
         ok: false,
         event,
+        meta: None,
         prev_delivery: None,
         now,
         world: world.as_ref(),

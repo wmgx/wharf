@@ -145,14 +145,35 @@ async fn save_sample(
 }
 
 async fn send(state: &AppState, server: &str, logins: Vec<SshLogin>) {
+  let snap = crate::snapshot::load(&state.db).await.ok();
   for login in logins {
-    crate::rules::notice(
+    let meta = if let Some(snap) = snap.as_ref() {
+      crate::auto_ban::build_offender_ip(
+        state,
+        snap,
+        &login.from,
+        1,
+        1,
+        Vec::new(),
+        Vec::new(),
+      )
+      .await
+      .map(|offender| wharf_api_types::view::AlertMeta {
+        offenders: vec![offender],
+        auto_actions: Vec::new(),
+        gateway: None,
+      })
+    } else {
+      None
+    };
+    crate::rules::notice_with_meta(
       state,
       "ssh_login",
       Some(server),
       None,
       false,
       event(server, login),
+      meta,
     )
     .await;
   }

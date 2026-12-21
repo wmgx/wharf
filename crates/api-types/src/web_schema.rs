@@ -30,6 +30,13 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::IpAclSyncResult>();
   let _ = generator.subschema_for::<view::IpBanCreateResult>();
   let _ = generator.subschema_for::<view::AllowMeResult>();
+  let _ = generator.subschema_for::<view::AutoBanMode>();
+  let _ = generator.subschema_for::<view::AutoBanScopePolicy>();
+  let _ = generator.subschema_for::<view::AutoBanRuleConfig>();
+  let _ = generator.subschema_for::<view::AutoBanConfig>();
+  let _ = generator.subschema_for::<view::AutoBanEventView>();
+  let _ = generator.subschema_for::<view::AutoBanView>();
+  let _ = generator.subschema_for::<view::AutoBanWhitelistRequest>();
   let _ = generator.subschema_for::<view::OidcView>();
   let _ = generator.subschema_for::<view::OidcSettingsRequest>();
   let _ = generator.subschema_for::<view::OidcSecretView>();

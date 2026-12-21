@@ -136,6 +136,7 @@ async fn build_view(
         rule: rule.clone(),
         subject: subject.clone(),
         title: f.title.clone(),
+        body: f.body.clone(),
         since: f.since,
         ack: m
           .acks
@@ -146,6 +147,7 @@ async fn build_view(
             at: a.at,
             note: a.note.clone(),
           }),
+        meta: f.meta.clone(),
       })
       .collect();
     let suppressions = m
@@ -210,6 +212,7 @@ pub struct AlertHistoryQuery {
   pub subject: Option<String>,
   #[serde(alias = "source")]
   pub rule: Option<String>,
+  pub q: Option<String>,
   pub skipped: Option<bool>,
   pub ok: Option<bool>,
   pub since: Option<String>,
@@ -276,6 +279,7 @@ pub async fn history_api(
       .rule
       .map(|v| v.trim().to_string())
       .filter(|v| !v.is_empty()),
+    q: q.q.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
     skipped: q.skipped,
     ok: q.ok,
     since,
