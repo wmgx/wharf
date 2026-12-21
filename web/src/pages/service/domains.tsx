@@ -32,6 +32,7 @@ function accessShort(r: RouteView): string {
   if (r.spec.sso?.public) return "公开 · 代登录";
   if (r.spec.sso?.mode === "login") return "门禁 + 代登录";
   if (r.spec.sso) return "门禁";
+  if (r.spec.oidc_bearer) return "OIDC Bearer";
   if (r.spec.auth) return "账号密码";
   return "不保护";
 }

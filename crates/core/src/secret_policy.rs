@@ -319,6 +319,11 @@ pub fn other_secret_refs<'a>(
     }) {
       refs.push(format!("sso:{host}"));
     }
+    if row.spec.oidc_bearer.as_ref().is_some_and(|bearer| {
+      bearer.clients.values().any(|secret| secret == name)
+    }) {
+      refs.push(format!("route_bearer:{host}"));
+    }
   }
   for (app, row) in &world.edge_apps {
     if edge_git_token(&row.spec) == Some(name)
@@ -395,6 +400,15 @@ pub fn validate_restrictions(
           name,
           allowed,
           &format!("域名 {host} 的代登录"),
+        ));
+      }
+      if route.spec.oidc_bearer.as_ref().is_some_and(|bearer| {
+        bearer.clients.values().any(|secret| secret == name)
+      }) {
+        return Err(restricted_error(
+          name,
+          allowed,
+          &format!("域名 {host} 的 API 令牌代换"),
         ));
       }
     }

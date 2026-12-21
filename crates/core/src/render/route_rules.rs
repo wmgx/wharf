@@ -101,7 +101,8 @@ pub(super) fn needs_respond_order(site: &Site) -> bool {
       || !site.allow_methods.is_empty()
       || !site.allow_referers.is_empty()
       || !site.well_known.is_empty()
-      || site.cors.is_some())
+      || site.cors.is_some()
+      || (site.bearer.is_some() && site.custom.is_some()))
 }
 
 pub(super) fn err404_snippet_name(hostname: &str) -> String {

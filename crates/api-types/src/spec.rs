@@ -1784,6 +1784,9 @@ pub struct RouteSpec {
   /// 路由级 CORS 跨域策略。只支持 caddy 网关。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cors: Option<RouteCorsSpec>,
+  /// 网关级 API 令牌代换（OIDC Bearer），与 `sso`、`auth` 互斥。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub oidc_bearer: Option<OidcBearerSpec>,
   /// 服务已下线：不绑定服务或上游，保留路由与 DNS，返回 410 已下线页。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub offline: bool,
@@ -1827,6 +1830,7 @@ impl RouteSpec {
       || self.mask_5xx
       || !self.well_known.is_empty()
       || self.cors.is_some()
+      || self.oidc_bearer.is_some()
       || self.offline_page.is_some()
       || self
         .paths
@@ -1939,6 +1943,26 @@ pub struct RouteCorsSpec {
   /// 预检响应缓存时间（秒，0～86400），默认 600。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub max_age: Option<u32>,
+}
+
+/// 网关级 API 令牌代换（OIDC Bearer）：校验 Wharf 签发的短效 access_token 并按客户端替换上游 API Key。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct OidcBearerSpec {
+  /// 客户端映射：`client_id` → Wharf 密钥名（密钥里存发往上游的 API Key）。
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub clients: BTreeMap<String, String>,
+  /// 允许已有非 JWT 凭证（如 `sk-...`）原样透传到上游，不影响老客户端。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub passthrough: bool,
 }
 
 /// 删除服务时，指向该服务的路由去向。

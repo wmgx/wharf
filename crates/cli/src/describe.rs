@@ -429,6 +429,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "route traffic"
       | "route cors"
       | "route well-known"
+      | "route bearer"
       | "route add"
       | "alert set"
       | "alert options"

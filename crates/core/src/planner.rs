@@ -1407,6 +1407,7 @@ async fn make_plan_scoped(
   {
     let mut legacy_share_gateways = BTreeSet::new();
     let mut legacy_inflight_gateways = BTreeSet::new();
+    let mut legacy_bearer_gateways = BTreeSet::new();
     for route in desired.routes.values() {
       if route.spec.uses_share_gate() {
         for gw_name in desired.route_gateways(&route.spec) {
@@ -1432,6 +1433,18 @@ async fn make_plan_scoped(
           }
         }
       }
+      if route.spec.oidc_bearer.is_some() {
+        for gw_name in desired.route_gateways(&route.spec) {
+          if let Some(gw) = desired.gateways.get(gw_name)
+            && gw.spec.kind == GatewayKind::Caddy
+            && !crate::render::caddy_image_supports_bearer(
+              gw.spec.image.as_deref(),
+            )
+          {
+            legacy_bearer_gateways.insert(gw_name.to_string());
+          }
+        }
+      }
     }
     for gw in legacy_share_gateways {
       warnings.push(format!(
@@ -1441,6 +1454,11 @@ async fn make_plan_scoped(
     for gw in legacy_inflight_gateways {
       warnings.push(format!(
         "入口 {gw} 当前网关镜像版本不支持并发上限保护 max_in_flight（需要 wharf-caddy:2.11.9-12 或更新版本）"
+      ));
+    }
+    for gw in legacy_bearer_gateways {
+      warnings.push(format!(
+        "入口 {gw} 当前网关镜像版本不支持 API 令牌代换 oidc_bearer（需要 wharf-caddy:2.11.9-13 或更新版本）"
       ));
     }
   }
@@ -5130,6 +5148,32 @@ fn gateway_items_with_remote(
               "自带证书 {} 的 SAN/CN 未覆盖域名 {}",
               cert_ref.cert_secret, site.hostname
             ));
+          }
+        }
+      }
+    }
+    if !r.bearer_files.is_empty() {
+      if !crate::render::caddy_image_supports_bearer(
+        gw.spec.image.as_deref(),
+      ) {
+        return Err(ApiError::invalid(format!(
+          "入口 {name} 当前网关镜像不支持 API 令牌代换（需要 wharf-caddy:2.11.9-13 或更新版本）"
+        )));
+      }
+      for bf in &r.bearer_files {
+        for (client_id, secret_name) in &bf.clients {
+          let val = snap.secrets.get(secret_name).ok_or_else(|| {
+            ApiError::invalid(format!(
+              "路由 {} 的 API 令牌代换客户端 {client_id} 引用的密钥 {secret_name} 不存在",
+              bf.host
+            ))
+            .suggest(format!("wharf secret set {secret_name}"))
+          })?;
+          if val.trim().is_empty() {
+            return Err(ApiError::invalid(format!(
+              "路由 {} 的 API 令牌代换客户端 {client_id} 引用的密钥 {secret_name} 不能为空",
+              bf.host
+            )));
           }
         }
       }

@@ -476,7 +476,7 @@ function DomainDetailContent({
   const backupNow = choices.some((g) => g.name === backup) ? backup : "";
 
   const blockers = [
-    (route.spec.sso || route.spec.auth) && "访问保护",
+    (route.spec.sso || route.spec.auth || route.spec.oidc_bearer) && "访问保护",
     rate !== null && "限速",
     block && "拦截常见扫描",
     internal && "只在内网访问",
@@ -619,9 +619,11 @@ function DomainDetailContent({
         ? "公开 · 代登录"
         : route.spec.sso
           ? "门禁（Wharf 登录）"
-          : route.spec.auth
-            ? "账号密码"
-            : "不保护";
+          : route.spec.oidc_bearer
+            ? "API 令牌代换"
+            : route.spec.auth
+              ? "账号密码"
+              : "不保护";
   const pathText = (f: PathRoute) =>
     f.service ? (f.port ? `${f.service}:${f.port}` : f.service) : f.upstream;
 
@@ -822,9 +824,11 @@ function DomainDetailContent({
                 ? "公开 · 代登录入口"
                 : route.spec.sso
                   ? "门禁 · 用 Wharf 登录"
-                  : route.spec.auth
-                    ? "账号密码"
-                    : "不保护"}
+                  : route.spec.oidc_bearer
+                    ? "API 令牌代换（OIDC Bearer）"
+                    : route.spec.auth
+                      ? "账号密码"
+                      : "不保护"}
           </span>
           {savedGw?.spec.kind === "cloudflare_tunnel" ? (
             <span className="text-muted-foreground">隧道入口暂不支持访问保护</span>
@@ -920,6 +924,22 @@ function DomainDetailContent({
           <span className="break-all font-mono text-xs text-muted-foreground">
             豁免路径：{route.spec.sso.skip_paths.join("、")}
           </span>
+        )}
+        {route.spec.oidc_bearer && (
+          <div className="space-y-1.5 border-t pt-3 text-xs text-muted-foreground">
+            <div>透传非 JWT 凭证：{route.spec.oidc_bearer.passthrough ? "已开启" : "已关闭"}</div>
+            {Object.keys(route.spec.oidc_bearer.clients ?? {}).length > 0 ? (
+              <div className="space-y-1 font-mono">
+                {Object.entries(route.spec.oidc_bearer.clients ?? {}).map(([cid, secret]) => (
+                  <div key={cid} className="break-all">
+                    {cid} → {secret}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div>已映射客户端：0</div>
+            )}
+          </div>
         )}
       </Panel>
 

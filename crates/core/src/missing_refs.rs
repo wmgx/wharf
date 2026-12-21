@@ -494,6 +494,16 @@ pub(crate) fn collect_plan_missing(
         );
       }
     }
+    if let Some(bearer) = &spec.oidc_bearer {
+      for (client_id, secret) in &bearer.clients {
+        add(
+          "secret",
+          secret,
+          &format!("{source} oidc_bearer.{client_id}"),
+          exists_secret(secret),
+        );
+      }
+    }
   }
   missing.sort();
   missing.dedup();

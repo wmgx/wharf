@@ -7324,6 +7324,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     RouteCmd::WellKnown(args) => {
       route_advanced::run_well_known(c, *args, j).await
     }
+    RouteCmd::Bearer(args) => {
+      route_advanced::run_bearer(c, *args, j).await
+    }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {
       route_rules::run_set_disabled(c, hostname, true, apply, j).await
