@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useSearchParams } from "react-router-dom";
 import {
+  ChevronDownIcon,
   ChevronRightIcon,
   DownloadIcon,
   FileCode2Icon,
@@ -46,9 +47,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cleanHow, howOf, type BuildHow } from "@/lib/build-how";
+import { upgradeTagLabel, upgradeTagsForImage } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { cronText } from "@/pages/tasks/model";
 import { useStatus } from "@/status";
@@ -823,36 +831,103 @@ function SettingsFields({
                 <div className="divide-y border-t -mx-5 -mb-5 mt-3">
                   {composeInfo.images
                     .filter((i) => !i.includes("@") && !i.includes("$"))
-                    .map((image) => (
-                      <div
-                        key={image}
-                        className="flex items-center justify-between gap-3 px-5 py-2 text-body"
-                      >
-                        <span className="min-w-0 flex-1 font-mono text-meta text-muted-foreground truncate">
-                          {image}
-                        </span>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="text-muted-foreground"
-                          onClick={() =>
-                            actions.plan({
-                              title: `检查 ${svc.name} 的 ${image} 更新`,
-                              changes: [
-                                {
-                                  op: "refresh_images",
-                                  name: svc.name,
-                                  image,
-                                },
-                              ],
-                            })
-                          }
+                    .map((image) => {
+                      const imageTags = upgradeTagsForImage(
+                        status?.updates?.services[svc.name]?.tags,
+                        image,
+                      );
+                      return (
+                        <div
+                          key={image}
+                          className="flex items-center justify-between gap-3 px-5 py-2 text-body"
                         >
-                          检查更新
-                        </Button>
-                      </div>
-                    ))}
+                          <span className="min-w-0 flex-1 font-mono text-meta text-muted-foreground truncate">
+                            {image}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {imageTags.length === 1 && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  actions.plan({
+                                    title: `${svc.name} 升级到 ${imageTags[0].tag}`,
+                                    changes: [
+                                      {
+                                        op: "retag_image",
+                                        name: svc.name,
+                                        image,
+                                        tag: imageTags[0].tag,
+                                      },
+                                    ],
+                                  })
+                                }
+                              >
+                                升级到 {imageTags[0].tag}
+                              </Button>
+                            )}
+                            {imageTags.length > 1 && (
+                              <DropdownMenu modal={false}>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="gap-1"
+                                  >
+                                    升级版本
+                                    <ChevronDownIcon className="size-3.5" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="w-52 text-body">
+                                  {imageTags.map((t) => (
+                                    <DropdownMenuItem
+                                      key={t.tag}
+                                      onSelect={() =>
+                                        actions.plan({
+                                          title: `${svc.name} 升级到 ${t.tag}`,
+                                          changes: [
+                                            {
+                                              op: "retag_image",
+                                              name: svc.name,
+                                              image,
+                                              tag: t.tag,
+                                            },
+                                          ],
+                                        })
+                                      }
+                                    >
+                                      升级到 {upgradeTagLabel(t)}
+                                    </DropdownMenuItem>
+                                  ))}
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            )}
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="text-muted-foreground"
+                              onClick={() =>
+                                actions.plan({
+                                  title: `检查 ${svc.name} 的 ${image} 更新`,
+                                  changes: [
+                                    {
+                                      op: "refresh_images",
+                                      name: svc.name,
+                                      image,
+                                    },
+                                  ],
+                                })
+                              }
+                            >
+                              检查更新
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
                 </div>
               )}
 

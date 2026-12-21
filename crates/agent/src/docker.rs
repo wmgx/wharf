@@ -761,6 +761,23 @@ impl Docker {
       .is_ok_and(|o| o.success)
   }
 
+  pub async fn image_id(
+    &self,
+    image: &str,
+    ctx: &Ctx,
+  ) -> Option<String> {
+    self
+      .cmd()
+      .args(["image", "inspect", "--format", "{{.Id}}", image])
+      .timeout(Duration::from_secs(15))
+      .run(ctx)
+      .await
+      .ok()
+      .filter(|o| o.success)
+      .map(|o| o.stdout.trim().to_string())
+      .filter(|id| !id.is_empty())
+  }
+
   pub async fn running_images(
     &self,
     project: &str,
@@ -932,13 +949,14 @@ impl Docker {
   }
 
   /// 按计划固定的 digest 拉取（按镜像源顺序），再打回 `image` 这个标签，compose 不用改。
+  /// 经镜像源拉取并清理镜像源引用后，返回该标签对应的本地镜像 ID，供部署结束回写 digest。
   pub async fn pull_pinned(
     &self,
     image: &str,
     digest: &str,
     policy: &PullPolicy,
     ctx: &Ctx,
-  ) -> Result<(), ApiError> {
+  ) -> Result<Option<String>, ApiError> {
     self
       .pull_pinned_for_platform(image, digest, None, policy, ctx)
       .await
@@ -951,7 +969,7 @@ impl Docker {
     platform: Option<&str>,
     policy: &PullPolicy,
     ctx: &Ctx,
-  ) -> Result<(), ApiError> {
+  ) -> Result<Option<String>, ApiError> {
     let timeout =
       Duration::from_secs(policy.attempt_timeout_secs.max(10));
     let (registry, path, suffix) = split_image(image);
@@ -990,16 +1008,20 @@ impl Docker {
               .and_then(|out| out.check("docker tag"))
               .map_err(|error| redact_pull_error(policy, error))?;
           }
-          if candidate != format!("{name}@{digest}") {
+          let mirror_id = if candidate != format!("{name}@{digest}") {
+            let id = self.image_id(image, ctx).await;
             let _ = self
               .cmd()
               .args(["image", "rm", &candidate])
               .timeout(Duration::from_secs(15))
               .run(ctx)
               .await;
-          }
+            id
+          } else {
+            None
+          };
           ctx.say(format!("已拉取 {image}（{digest}）"));
-          return Ok(());
+          return Ok(mirror_id);
         }
         Err(e) if e.code == ErrorCode::Cancelled => {
           return Err(redact_pull_error(policy, e));
@@ -2230,6 +2252,17 @@ impl Docker {
     images: &[String],
     ctx: &Ctx,
   ) -> Vec<ImageInfo> {
+    self
+      .image_info_with_pins(images, &BTreeMap::new(), ctx)
+      .await
+  }
+
+  pub(crate) async fn image_info_with_pins(
+    &self,
+    images: &[String],
+    pins: &BTreeMap<String, VerifiedPin>,
+    ctx: &Ctx,
+  ) -> Vec<ImageInfo> {
     let mut out = Vec::new();
     for image in images {
       let inspected = self
@@ -2253,7 +2286,26 @@ impl Docker {
           let (id, digests) =
             line.split_once('|').unwrap_or((&line, "[]"));
           let digests = parse_repo_digests(digests);
-          (id.to_string(), pick_digest_list(image, &digests))
+          let pin = pins.get(image);
+          let mut digest = pick_digest_list_prefer(
+            image,
+            &digests,
+            pin.map(|p| p.digest.as_str()),
+          );
+          if let Some(pin) = pin
+            && !id.is_empty()
+            && pin.mirror_id.as_deref() == Some(id)
+            && digest.as_deref().is_none_or(|d| {
+              !d.ends_with(&format!("@{}", pin.digest))
+            })
+          {
+            digest = wharf_api_types::agent::normalize_image_digest(
+              image,
+              &format!("_@{}", pin.digest),
+            )
+            .or(digest);
+          }
+          (id.to_string(), digest)
         }
         None => (String::new(), None),
       };
@@ -2941,9 +2993,24 @@ fn redact_pull_error(
   error
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedPin {
+  pub digest: String,
+  /// 经镜像源拉取并清理镜像源引用后，该标签对应的本地镜像 ID。
+  pub mirror_id: Option<String>,
+}
+
 fn pick_digest_list(
   image: &str,
   digests: &[String],
+) -> Option<String> {
+  pick_digest_list_prefer(image, digests, None)
+}
+
+fn pick_digest_list_prefer(
+  image: &str,
+  digests: &[String],
+  preferred: Option<&str>,
 ) -> Option<String> {
   let (registry, path, _) = split_image(image);
   let digests: Vec<&str> = digests
@@ -2951,14 +3018,24 @@ fn pick_digest_list(
     .map(String::as_str)
     .filter(|d| !d.is_empty())
     .collect();
-  digests
-    .iter()
-    .find(|d| {
-      let repo = d.split('@').next().unwrap_or_default();
-      let (r, p, _) = split_image(repo);
-      r == registry && p == path
-    })
-    .or(digests.first())
+  let same_repo = |d: &str| {
+    let repo = d.split('@').next().unwrap_or_default();
+    let (r, p, _) = split_image(repo);
+    r == registry && p == path
+  };
+  let preferred_hit = preferred.and_then(|want| {
+    let suffix = format!("@{want}");
+    digests
+      .iter()
+      .copied()
+      .find(|d| same_repo(*d) && d.ends_with(&suffix))
+      .or_else(|| {
+        digests.iter().copied().find(|d| d.ends_with(&suffix))
+      })
+  });
+  preferred_hit
+    .or_else(|| digests.iter().copied().find(|d| same_repo(*d)))
+    .or_else(|| digests.first().copied())
     .and_then(|d| {
       wharf_api_types::agent::normalize_image_digest(image, d)
     })
@@ -3703,6 +3780,28 @@ esac
         )
       ),
       Some(format!("traefik/whoami@sha256:{b}"))
+    );
+  }
+
+  #[test]
+  fn digest_prefers_pinned_among_multiple_repo_digests() {
+    let old = format!("sha256:{}", "2".repeat(64));
+    let new = format!("sha256:{}", "7".repeat(64));
+    let other = format!("sha256:{}", "9".repeat(64));
+    let digests =
+      vec![format!("redis@{old}"), format!("redis@{new}")];
+    assert_eq!(
+      pick_digest_list_prefer("redis:8-alpine", &digests, Some(&new)),
+      Some(format!("redis@{new}"))
+    );
+    // 目标 digest 不在本地 RepoDigests 里时不能伪造，回退到本地实际摘要。
+    assert_eq!(
+      pick_digest_list_prefer(
+        "redis:8-alpine",
+        &digests,
+        Some(&other)
+      ),
+      Some(format!("redis@{old}"))
     );
   }
 

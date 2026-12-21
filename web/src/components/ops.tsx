@@ -8,6 +8,7 @@ import { api } from "@/api";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Tip } from "@/components/kit";
 import { useActions, type Actions } from "@/components/actions";
+import { orderUpgradeTags } from "@/lib/serviceUpdates";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useStatus } from "@/status";
@@ -37,7 +38,23 @@ export function useOpCtx(): OpCtx {
 
 export const serviceOps: Op<ServiceView>[] = [
   { id: "update", label: "更新", icon: ArrowUpCircleIcon, keywords: "更新 升级 update", group: "main", show: (s, c) => !!c.status?.updates?.services[s.name]?.newer, run: (s, c) => c.actions.plan({ title: `更新 ${s.name}`, changes: [{ op: "refresh_images", name: s.name }] }) },
-  { id: "retag", label: "升级到更高版本", icon: ArrowUpCircleIcon, keywords: "升级 标签 版本 retag", group: "main", show: (s, c) => !!c.status?.updates?.services[s.name]?.tags?.length, run: (s, c) => { const t = c.status!.updates!.services[s.name].tags![0]; c.actions.plan({ title: `${s.name} 升级到 ${t.tag}`, changes: [{ op: "retag_image", name: s.name, image: t.image, tag: t.tag }] }); } },
+  {
+    id: "retag",
+    label: "升级到更高版本",
+    icon: ArrowUpCircleIcon,
+    keywords: "升级 标签 版本 retag",
+    group: "main",
+    show: (s, c) => !!c.status?.updates?.services[s.name]?.tags?.length,
+    run: (s, c) => {
+      const tags = orderUpgradeTags(c.status?.updates?.services[s.name]?.tags);
+      if (tags.length === 1) {
+        const t = tags[0];
+        c.actions.plan({ title: `${s.name} 升级到 ${t.tag}`, changes: [{ op: "retag_image", name: s.name, image: t.image, tag: t.tag }] });
+      } else {
+        c.nav(`/services/${encodeURIComponent(s.name)}?tab=settings&section=svc-sec-source`);
+      }
+    },
+  },
   { id: "start", label: "启动", icon: PlayIcon, keywords: "启动 start", group: "main", show: (s) => !!s.spec.stopped, run: (s, c) => c.actions.setStopped(s, false) },
   { id: "restart", label: "重启", icon: RotateCwIcon, keywords: "重启 restart", group: "main", show: (s) => !s.spec.stopped, run: (s, c) => c.actions.restart(s.name) },
   { id: "logs", label: "看日志", icon: ScrollTextIcon, keywords: "日志 logs", group: "more", run: (s, c) => c.nav(`/services/${encodeURIComponent(s.name)}?tab=logs`) },

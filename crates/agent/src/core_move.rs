@@ -211,7 +211,7 @@ pub async fn prepare(
     _ => return Err(conflict("目标 Docker 平台不支持控制面搬迁")),
   };
   if let Some(digest) = digest {
-    docker
+    let _ = docker
       .pull_pinned_for_platform(
         &pulled,
         &digest,
