@@ -1,19 +1,38 @@
 import { useNavigate } from "react-router-dom";
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import { usePoll } from "@/api";
-import { useActions } from "@/components/actions";
 import { ago, Empty, SectionTitle, StatusBadge } from "@/components/common";
 import { AckButton, ackSummary, IssueRow, useIssues } from "@/components/issues";
 import { Panel, Rows } from "@/components/kit";
+import { UpgradeDialog } from "@/components/UpgradeDialog";
 import { Button } from "@/components/ui/button";
-import type { AlertsView, IssueLevel } from "@/types";
+import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
+import { useStatus } from "@/status";
+import type { AlertsView, IssueLevel, ServiceView } from "@/types";
 
 export function Open() {
   const nav = useNavigate();
   const issues = useIssues();
-  const actions = useActions();
+  const { status } = useStatus();
   const { data: alerts, refresh } = usePoll<AlertsView>("/api/alerts", 30000);
-  const updates = issues.filter((i) => i.code === "update_available" && i.subject);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const updatableNames = [
+    ...new Set(
+      issues
+        .filter(
+          (i) =>
+            (i.code === "update_available" || i.code === "tag_available") &&
+            i.subject?.kind === "service",
+        )
+        .map((i) => i.subject!.name),
+    ),
+  ];
+  const updatableServices = updatableNames
+    .map((n) => status?.services.find((s) => s.name === n))
+    .filter((s): s is ServiceView => Boolean(s));
+  const canBatchUpgrade =
+    updatableServices.length > 1 &&
+    buildBatchUpgradeItems(updatableServices, status?.updates?.services).length > 0;
   const groups: [IssueLevel, string][] = [["fault", "故障"], ["warn", "要看一眼"], ["info", "可以做的"]];
   if (!issues.length && !alerts?.firing.length) return <Empty>现在没有要处理的</Empty>;
   return (
@@ -37,10 +56,16 @@ export function Open() {
         const items = issues.filter((i) => i.level === level);
         if (!items.length) return null;
         return <Fragment key={level}>
-          <SectionTitle count={items.length} action={level === "info" && updates.length > 1 ? <Button variant="outline" size="sm" onClick={() => actions.plan({ title: `更新 ${updates.length} 个服务`, changes: updates.map((i) => ({ op: "refresh_images", name: i.subject!.name })) })}>全部更新</Button> : undefined}>{label}</SectionTitle>
+          <SectionTitle count={items.length} action={level === "info" && canBatchUpgrade ? <Button variant="outline" size="sm" onClick={() => setUpgradeOpen(true)}>批量升级</Button> : undefined}>{label}</SectionTitle>
           <Rows limit={10}>{items.map((i, index) => <IssueRow key={`${i.code}-${i.subject?.name ?? ""}-${index}`} issue={i} />)}</Rows>
         </Fragment>;
       })}
+      <UpgradeDialog
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        services={updatableServices}
+        updates={status?.updates?.services}
+      />
     </>
   );
 }

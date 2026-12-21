@@ -32,6 +32,48 @@ struct ImageLookup {
 
 /// 服务里能固定版本、能检查更新的镜像（compose 里写的名字）：image 来源就是那个镜像；
 /// compose 来源是各组件的 `image`，跳过写了 digest、用了 `${变量}`、或者本地构建（有 `build`）的。
+/// Compose 里每个可固定镜像对应的容器名列表；非 Compose 或解析失败返回空。
+pub fn image_containers(
+  source: &Source,
+) -> BTreeMap<String, Vec<String>> {
+  let Source::Compose {
+    content: Some(content),
+    ..
+  } = source
+  else {
+    return BTreeMap::new();
+  };
+  let Ok(doc) = crate::render::parse_compose(content) else {
+    return BTreeMap::new();
+  };
+  let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+  for (k, svc) in doc["services"].as_mapping().into_iter().flatten() {
+    let Some(container) =
+      k.as_str().map(str::trim).filter(|s| !s.is_empty())
+    else {
+      continue;
+    };
+    if svc.get("build").is_some() {
+      continue;
+    }
+    let Some(image) =
+      svc["image"].as_str().map(str::trim).filter(|i| {
+        !i.is_empty()
+          && !i.contains('@')
+          && !i.contains('$')
+          && !i.starts_with("sha256:")
+      })
+    else {
+      continue;
+    };
+    let list = out.entry(image.to_string()).or_default();
+    if !list.iter().any(|c| c == container) {
+      list.push(container.to_string());
+    }
+  }
+  out
+}
+
 pub fn images(source: &Source) -> Vec<String> {
   let content = match source {
     Source::Image(image) => {
@@ -788,28 +830,44 @@ pub fn commit_change(
   }
 }
 
-/// 服务要换镜像版本：(哪个镜像, 上次部署的，看得懂的写法, 这次固定的)，只报第一个变了的。
+/// 服务要换镜像版本的全部条目：(哪个镜像, 上次部署的，看得懂的写法, 这次固定的)。
 /// 部署记录里没有 digest 时（经镜像源拉取的旧部署），用这次查到的镜像 ID 和部署时的比。
+pub fn changes(
+  applied: Option<&Applied>,
+  pins: &BTreeMap<String, String>,
+  configs: Option<&BTreeMap<String, String>>,
+  explicit: bool,
+) -> Vec<(String, String, String)> {
+  let Some(applied) = applied else {
+    return Vec::new();
+  };
+  pins
+    .iter()
+    .filter_map(|(image, new)| {
+      let (digest, id) = running(applied, image);
+      let config = configs.and_then(|c| c.get(image));
+      let old = match (digest, config) {
+        (Some(old), _) if old != *new => short(&old).to_string(),
+        (None, Some(config)) if id.as_ref() != Some(config) => {
+          "当前版本未知".into()
+        }
+        (None, None) if explicit => "当前版本未知".into(),
+        _ => return None,
+      };
+      Some((image.clone(), old, new.clone()))
+    })
+    .collect()
+}
+
+/// 服务要换镜像版本：(哪个镜像, 上次部署的，看得懂的写法, 这次固定的)，只报第一个变了的。
+#[cfg(test)]
 pub fn change(
   applied: Option<&Applied>,
   pins: &BTreeMap<String, String>,
   configs: Option<&BTreeMap<String, String>>,
   explicit: bool,
 ) -> Option<(String, String, String)> {
-  let applied = applied?;
-  pins.iter().find_map(|(image, new)| {
-    let (digest, id) = running(applied, image);
-    let config = configs.and_then(|c| c.get(image));
-    let old = match (digest, config) {
-      (Some(old), _) if old != *new => short(&old).to_string(),
-      (None, Some(config)) if id.as_ref() != Some(config) => {
-        "当前版本未知".into()
-      }
-      (None, None) if explicit => "当前版本未知".into(),
-      _ => return None,
-    };
-    Some((image.clone(), old, new.clone()))
-  })
+  changes(applied, pins, configs, explicit).into_iter().next()
 }
 
 /// 把镜像换成同一仓库的另一个标签：`halo/halo:2.20` + `2.21` → `halo/halo:2.21`。
@@ -1098,6 +1156,40 @@ mod tests {
     assert_eq!(
       change(Some(&compose), &pins, None, false),
       Some(("app:2".into(), "a1".into(), "sha256:a2".into()))
+    );
+    let mut both_pins = pins.clone();
+    both_pins.insert("db:8".into(), "sha256:db2".into());
+    assert_eq!(
+      changes(Some(&compose), &both_pins, None, false),
+      vec![
+        ("app:2".into(), "a1".into(), "sha256:a2".into()),
+        ("db:8".into(), "db".into(), "sha256:db2".into()),
+      ]
+    );
+  }
+
+  #[test]
+  fn image_containers_maps_compose_services_and_skips_build() {
+    let compose = Source::Compose {
+      content: Some(
+        "services:\n  app:\n    image: demo/app:1.0\n  worker:\n    image: demo/app:1.0\n  db:\n    image: postgres:18-alpine\n  local:\n    build: .\n    image: local:1\n"
+          .into(),
+      ),
+      file: None,
+    };
+    let map = image_containers(&compose);
+    assert_eq!(
+      map.get("demo/app:1.0"),
+      Some(&vec!["app".to_string(), "worker".to_string()])
+    );
+    assert_eq!(
+      map.get("postgres:18-alpine"),
+      Some(&vec!["db".to_string()])
+    );
+    assert!(!map.contains_key("local:1"));
+    assert!(
+      image_containers(&Source::Image("nginx:1.27".into()))
+        .is_empty()
     );
   }
 

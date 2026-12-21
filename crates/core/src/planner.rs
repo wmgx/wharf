@@ -3118,49 +3118,56 @@ fn service_items(
       .get(server)
       .and_then(|s| s.as_ref())
       .and_then(|p| p.get(name));
-    let upgrade = crate::pins::change(
+    let pin_changes = crate::pins::changes(
       snap.applied.get(name),
       &svc.pins,
       b.image_ids.get(name),
       b.explicit_pins.contains(name),
-    )
-    .map(|(image, old, new)| {
-      let what = match &svc.spec.source {
-        Source::Image(_) => String::new(),
-        _ => format!(" {image}"),
-      };
-      format!(
-        "更新镜像版本{what} {old} → {}",
-        crate::pins::short(&new)
-      )
-    })
-    .or_else(|| {
-      crate::pins::commit_change(
-        snap.applied.get(name),
-        svc.commit.as_deref(),
-      )
-      .map(|(old, new)| {
-        format!(
-          "更新代码 {old} → {}，重新构建",
-          crate::pins::short(&new)
-        )
-      })
-    })
-    .or_else(|| {
-      (b.explicit_pins.contains(name)
-        && crate::pins::images(&svc.spec.source)
-          .iter()
-          .any(|image| !svc.pins.contains_key(image)))
-      .then(|| {
-        if svc.spec.pull_policy
-          == Some(wharf_api_types::spec::ImagePullMode::Never)
-        {
-          "使用本机未固定的标签镜像".into()
-        } else {
-          "按标签重新拉取未固定的镜像".into()
+    );
+    let upgrade = (!pin_changes.is_empty())
+      .then(|| match &svc.spec.source {
+        Source::Image(_) => {
+          let (_, old, new) = &pin_changes[0];
+          format!("更新镜像版本 {old} → {}", crate::pins::short(new))
+        }
+        _ => {
+          let detail = pin_changes
+            .iter()
+            .map(|(image, old, new)| {
+              format!("{image} {old} → {}", crate::pins::short(new))
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+          format!("更新镜像版本 {detail}")
         }
       })
-    });
+      .or_else(|| {
+        crate::pins::commit_change(
+          snap.applied.get(name),
+          svc.commit.as_deref(),
+        )
+        .map(|(old, new)| {
+          format!(
+            "更新代码 {old} → {}，重新构建",
+            crate::pins::short(&new)
+          )
+        })
+      })
+      .or_else(|| {
+        (b.explicit_pins.contains(name)
+          && crate::pins::images(&svc.spec.source)
+            .iter()
+            .any(|image| !svc.pins.contains_key(image)))
+        .then(|| {
+          if svc.spec.pull_policy
+            == Some(wharf_api_types::spec::ImagePullMode::Never)
+          {
+            "使用本机未固定的标签镜像".into()
+          } else {
+            "按标签重新拉取未固定的镜像".into()
+          }
+        })
+      });
     let observed = if changed(writes, KIND_SERVICE, name) {
       None
     } else {

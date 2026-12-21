@@ -20,7 +20,12 @@ import { backupIssue, backupState, serviceTruth } from "@/components/health";
 import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
 import { OpMenu, serviceOps } from "@/components/ops";
-import { serviceTagBadgeText, serviceTagTooltip } from "@/lib/serviceUpdates";
+import { UpgradeDialog } from "@/components/UpgradeDialog";
+import {
+  buildBatchUpgradeItems,
+  buildServiceUpgradeItems,
+  serviceUpdateBadge,
+} from "@/lib/serviceUpdates";
 import { MultiFilter } from "@/components/PageHeader";
 import { StatusBadge, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -92,6 +97,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
   const [onlySelected, setOnlySelected] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useListState<Record<string, boolean>>("collapsedGroups", {});
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [upgradeTarget, setUpgradeTarget] = useState<{ title?: string; services: ServiceView[] } | null>(null);
 
   const allRows = useMemo(() => rowsOf(status), [status]);
   const backupOf = (name: string, server: string) => dataView?.services.find((s) => s.name === name && s.server === server);
@@ -200,6 +206,16 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
       return;
     }
     if (action === "update") {
+      const svcs = names
+        .map((n) => status.services.find((s) => s.name === n))
+        .filter((s): s is ServiceView => Boolean(s));
+      if (buildBatchUpgradeItems(svcs, status.updates?.services).length > 0) {
+        setUpgradeTarget({
+          title: `${labelPrefix}升级（${svcs.length} 个服务）`,
+          services: svcs,
+        });
+        return;
+      }
       const changes: Change[] = names.map((n) => ({ op: "refresh_images", name: n }));
       actions.plan({
         title: `${labelPrefix}更新 ${names.length} 个服务`,
@@ -459,7 +475,7 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                 const s = row.svc;
                 const checked = selected.has(s.name);
                 const upd = status.updates?.services[s.name];
-                const hasUpdate = Boolean(upd?.newer || upd?.tags?.length);
+                const updBadge = serviceUpdateBadge(buildServiceUpgradeItems(s, upd));
                 const note = s.note ? splitNote(s.note) : null;
                 return (
                   <tr
@@ -497,10 +513,10 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                     <td className="px-3 py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <StatusBadge tone={row.tone} text={row.text} />
-                        {hasUpdate && (
+                        {updBadge && (
                           <Tag tone="info">
-                            <span className="truncate" title={serviceTagTooltip(upd?.tags)}>
-                              {upd?.newer ? "新版本" : serviceTagBadgeText(upd?.tags)}
+                            <span className="truncate" title={updBadge.tooltip}>
+                              {updBadge.text}
                             </span>
                           </Tag>
                         )}
@@ -620,6 +636,14 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
           </div>
         </div>
       )}
+      <UpgradeDialog
+        open={Boolean(upgradeTarget)}
+        onOpenChange={(o) => !o && setUpgradeTarget(null)}
+        services={upgradeTarget?.services ?? []}
+        updates={status.updates?.services}
+        title={upgradeTarget?.title}
+        onApplied={() => setSelected(new Set())}
+      />
     </div>
   );
 }
