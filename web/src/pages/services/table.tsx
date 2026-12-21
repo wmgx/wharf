@@ -20,6 +20,7 @@ import { backupIssue, backupState, serviceTruth } from "@/components/health";
 import { Segmented } from "@/components/fields";
 import { Tip } from "@/components/kit";
 import { OpMenu, serviceOps } from "@/components/ops";
+import { serviceTagBadgeText, serviceTagTooltip } from "@/lib/serviceUpdates";
 import { MultiFilter } from "@/components/PageHeader";
 import { StatusBadge, Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
@@ -498,8 +499,8 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                         <StatusBadge tone={row.tone} text={row.text} />
                         {hasUpdate && (
                           <Tag tone="info">
-                            <span className="truncate" title={upd?.tags?.[0]?.tag}>
-                              {upd?.newer ? "新版本" : `可升 ${upd?.tags?.[0]?.tag}`}
+                            <span className="truncate" title={serviceTagTooltip(upd?.tags)}>
+                              {upd?.newer ? "新版本" : serviceTagBadgeText(upd?.tags)}
                             </span>
                           </Tag>
                         )}

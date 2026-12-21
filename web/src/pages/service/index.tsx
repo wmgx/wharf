@@ -1,5 +1,6 @@
 import {
   ArrowRightLeftIcon,
+  ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -43,6 +44,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ServerTag } from "@/components/common";
 import { editableServiceSpec } from "@/lib/draft";
+import { orderUpgradeTags, upgradeTagLabel } from "@/lib/serviceUpdates";
 import { openExternal } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
@@ -443,23 +445,65 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     更新
                   </Button>
                 )}
-                {!upd?.newer && Boolean(upd?.tags?.length) && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="gap-1.5"
-                    onClick={() => {
-                      const t = upd!.tags![0];
-                      actions.plan({
-                        title: `${svc.name} 升级到 ${t.tag}`,
-                        changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
-                      });
-                    }}
-                  >
-                    <UploadIcon className="size-3.5" />
-                    升级到 {upd!.tags![0].tag}
-                  </Button>
-                )}
+                {(() => {
+                  const upgradeTags = orderUpgradeTags(upd?.tags);
+                  if (!upgradeTags.length) return null;
+                  if (upgradeTags.length === 1) {
+                    const t = upgradeTags[0];
+                    return (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={upd?.newer ? "outline" : "default"}
+                        className="gap-1.5"
+                        onClick={() =>
+                          actions.plan({
+                            title: `${svc.name} 升级到 ${t.tag}`,
+                            changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
+                          })
+                        }
+                      >
+                        <UploadIcon className="size-3.5" />
+                        升级到 {t.tag}
+                      </Button>
+                    );
+                  }
+                  return (
+                    <DropdownMenu modal={false}>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={upd?.newer ? "outline" : "default"}
+                          className="gap-1.5"
+                        >
+                          <UploadIcon className="size-3.5" />
+                          升级版本
+                          <ChevronDownIcon className="size-3.5" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-72 text-body">
+                        {upgradeTags.map((t) => (
+                          <DropdownMenuItem
+                            key={`${t.image}:${t.tag}`}
+                            className="flex flex-col items-start gap-0.5 py-2"
+                            onSelect={() =>
+                              actions.plan({
+                                title: `${svc.name} 升级到 ${t.tag}`,
+                                changes: [{ op: "retag_image", name: svc.name, image: t.image, tag: t.tag }],
+                              })
+                            }
+                          >
+                            <span className="font-medium">升级到 {upgradeTagLabel(t)}</span>
+                            <span className="w-full truncate font-mono text-meta text-muted-foreground">
+                              {t.image}
+                            </span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  );
+                })()}
                 {svc.spec.stopped ? (
                   <Button
                     type="button"

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CircleAlertIcon, InfoIcon, TriangleAlertIcon } from "lucide-react";
+import { ChevronDownIcon, CircleAlertIcon, InfoIcon, TriangleAlertIcon } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
@@ -7,7 +7,9 @@ import { useActions } from "@/components/actions";
 import { Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { orderUpgradeTags, upgradeTagLabel } from "@/lib/serviceUpdates";
 import { useStatus } from "@/status";
 import type { AlertAckView, AlertTarget, Issue } from "@/types";
 
@@ -133,7 +135,7 @@ export function IssueRow({ issue }: { issue: Issue }) {
   const color = issue.level === "fault" ? "text-destructive" : issue.level === "warn" ? "text-warning" : "text-muted-foreground";
   const subject = issue.subject;
   const { path, label } = issueDestination(issue);
-  const tag = subject ? status?.updates?.services[subject.name]?.tags?.[0] : undefined;
+  const tags = subject ? orderUpgradeTags(status?.updates?.services[subject.name]?.tags) : [];
   return (
     <Row className="items-start">
       <Icon className={`mt-0.5 size-4 shrink-0 ${color}`} />
@@ -144,8 +146,29 @@ export function IssueRow({ issue }: { issue: Issue }) {
       {issue.alert && <AckButton target={issue.alert} ack={issue.ack} />}
       {issue.code === "update_available" && subject ? (
         <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `更新 ${subject.name}`, changes: [{ op: "refresh_images", name: subject.name }] })}>更新</Button>
-      ) : issue.code === "tag_available" && subject && tag ? (
-        <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `${subject.name} 升级到 ${tag.tag}`, changes: [{ op: "retag_image", name: subject.name, image: tag.image, tag: tag.tag }] })}>升级到 {tag.tag}</Button>
+      ) : issue.code === "tag_available" && subject && tags.length === 1 ? (
+        <Button variant="outline" size="xs" onClick={() => actions.plan({ title: `${subject.name} 升级到 ${tags[0].tag}`, changes: [{ op: "retag_image", name: subject.name, image: tags[0].image, tag: tags[0].tag }] })}>升级到 {tags[0].tag}</Button>
+      ) : issue.code === "tag_available" && subject && tags.length > 1 ? (
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="xs" className="gap-1">
+              升级版本
+              <ChevronDownIcon className="size-3" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-72 text-body">
+            {tags.map((t) => (
+              <DropdownMenuItem
+                key={`${t.image}:${t.tag}`}
+                className="flex flex-col items-start gap-0.5 py-2"
+                onSelect={() => actions.plan({ title: `${subject.name} 升级到 ${t.tag}`, changes: [{ op: "retag_image", name: subject.name, image: t.image, tag: t.tag }] })}
+              >
+                <span className="font-medium">升级到 {upgradeTagLabel(t)}</span>
+                <span className="w-full truncate font-mono text-meta text-muted-foreground">{t.image}</span>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : issue.code === "agent_outdated" && subject ? (
         <Button variant="outline" size="xs" onClick={() => actions.upgradeAgent(subject.name)}>升级 agent</Button>
       ) : issue.code === "pending_changes" ? (
