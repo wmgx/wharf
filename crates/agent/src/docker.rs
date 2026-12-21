@@ -3028,13 +3028,13 @@ fn pick_digest_list_prefer(
     digests
       .iter()
       .copied()
-      .find(|d| same_repo(*d) && d.ends_with(&suffix))
+      .find(|d| same_repo(d) && d.ends_with(&suffix))
       .or_else(|| {
         digests.iter().copied().find(|d| d.ends_with(&suffix))
       })
   });
   preferred_hit
-    .or_else(|| digests.iter().copied().find(|d| same_repo(*d)))
+    .or_else(|| digests.iter().copied().find(|d| same_repo(d)))
     .or_else(|| digests.first().copied())
     .and_then(|d| {
       wharf_api_types::agent::normalize_image_digest(image, d)
