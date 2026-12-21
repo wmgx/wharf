@@ -242,7 +242,7 @@ pub(crate) async fn require_recovery_ready(
               "请先同步控制面备份的恢复口令",
             )
             .with_hint(format!(
-              "运行 wharf backup core --to {target}"
+              "运行 wharf data backup core --to {target}"
             )),
           );
         }
@@ -320,8 +320,9 @@ pub async fn verify_password(
     .db
     .call(move |c| {
       let target = target(c)?.ok_or_else(|| {
-        ApiError::invalid("还没有开启控制面备份")
-          .with_hint("开启请运行 wharf backup core --to <server>")
+        ApiError::invalid("还没有开启控制面备份").with_hint(
+          "开启请运行 wharf data backup core --to <server>",
+        )
       })?;
       let current = user_key_current(c, Some(&target), Some(&hash))?;
       Ok((target, current))
@@ -390,7 +391,7 @@ pub async fn verify_password(
         has_core_path,
       });
       if !has_core_path {
-        view.hint = Some("最新快照不含控制面备份目录，建议运行 wharf backup core --run".into());
+        view.hint = Some("最新快照不含控制面备份目录，建议运行 wharf data backup core --run".into());
       }
     }
     Ok(_) => {
@@ -416,8 +417,9 @@ pub async fn verify_password(
             }
             .into(),
           );
-          view.hint =
-            Some("运行 wharf backup core --run 生成首份快照".into());
+          view.hint = Some(
+            "运行 wharf data backup core --run 生成首份快照".into(),
+          );
         }
         Err(error) => classify_verify_error(&mut view, &error),
       }
@@ -448,7 +450,7 @@ fn classify_verify_error(
     (
       "备份服务器认证通过，但当前登录密码无法解开仓库",
       format!(
-        "运行 wharf backup core --to {} 重新同步恢复口令",
+        "运行 wharf data backup core --to {} 重新同步恢复口令",
         view.target
       ),
     )
@@ -459,7 +461,7 @@ fn classify_verify_error(
     (
       "备份服务器 HTTP 认证（htpasswd）拒绝当前登录密码",
       format!(
-        "运行 wharf backup core --to {} 重新同步备份账号与恢复口令",
+        "运行 wharf data backup core --to {} 重新同步备份账号与恢复口令",
         view.target
       ),
     )
@@ -468,7 +470,7 @@ fn classify_verify_error(
   {
     (
       "备份仓库已锁定",
-      "运行 wharf backup core --unlock 清理残留锁后重试".into(),
+      "运行 wharf data backup core --unlock 清理残留锁后重试".into(),
     )
   } else {
     (
@@ -741,11 +743,11 @@ async fn backup_impl(
       .as_ref()
       .is_some_and(|old| Some(old.as_str()) != target)
   {
-    progress("换机不会搬迁历史快照，保留历史请用 wharf backup move --core --to <server>".into());
+    progress("换机不会搬迁历史快照，保留历史请用 wharf data backup move --core --to <server>".into());
   }
   let to = to.ok_or_else(|| ApiError::invalid("还没有开启控制面备份")
-    .with_hint("本机快速回退用 wharf core snapshot，整机异地灾备用 wharf backup core")
-    .suggest("wharf backup core --to <server>"))?;
+    .with_hint("本机快速回退用 wharf ops core snapshot，整机异地灾备用 wharf data backup core")
+    .suggest("wharf data backup core --to <server>"))?;
   let mut w = Where {
     server: String::new(),
     target: to,
@@ -904,7 +906,7 @@ pub async fn issues(db: &db::Db) -> Result<Vec<Issue>, ApiError> {
       ack: None,
       alert: None,
       title: "控制面备份的登录密码恢复口令已失效".into(),
-      hint: Some(format!("重新输入当前登录密码同步恢复口令：wharf backup core --to {target}")),
+      hint: Some(format!("重新输入当前登录密码同步恢复口令：wharf data backup core --to {target}")),
     }])
   }).await
 }

@@ -1386,7 +1386,7 @@ async fn old_agent_rejects_import_and_adoption_dispatch() {
       .await
       .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.suggest, ["wharf upgrade"]);
+    assert_eq!(error.suggest, ["wharf ops upgrade"]);
   }
 }
 
@@ -1413,7 +1413,7 @@ async fn init_cmd_blocked_on_old_agent() {
   assert_eq!(error.code, ErrorCode::Conflict);
   assert_eq!(
     error.hint.as_deref(),
-    Some("先运行 wharf upgrade 升级 agent 后重试")
+    Some("先运行 wharf ops upgrade 升级 agent 后重试")
   );
   assert!(rx.try_recv().is_err());
 }
@@ -1628,7 +1628,7 @@ async fn backup_move_blocks_old_agent_and_keeps_service_sync_compat()
       .await
       .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.suggest, ["wharf upgrade"]);
+    assert_eq!(error.suggest, ["wharf ops upgrade"]);
   }
 }
 

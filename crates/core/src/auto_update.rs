@@ -551,7 +551,7 @@ async fn process_service(
         && !reason_text.starts_with("更新前备份失败")
       {
         format!(
-          " 更新前已自动备份，可用 wharf backup list {name} 查看快照。"
+          " 更新前已自动备份，可用 wharf data backup list {name} 查看快照。"
         )
       } else {
         String::new()

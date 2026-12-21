@@ -1871,7 +1871,7 @@ pub fn provider_error(e: ProviderError) -> ApiError {
       "检查 token 是否完整复制、是否已过期或被删除；DNS 记录冲突时到 Cloudflare 面板确认",
     ),
     code::ZONE_NOT_FOUND => {
-      Some("执行 wharf account discover <account> 重新发现 zone")
+      Some("执行 wharf ops account discover <account> 重新发现 zone")
     }
     code::RATE_LIMITED
     | code::PROVIDER_UNAVAILABLE

@@ -175,7 +175,7 @@ pub fn validate_source(
           ApiError::invalid(format!(
             "{what}：单文件 Worker 要从本机上传"
           ))
-          .with_hint("git 仓库请用 wrangler 项目（带 wrangler.toml），或用 wharf edge deploy --script 上传本机文件"),
+          .with_hint("git 仓库请用 wrangler 项目（带 wrangler.toml），或用 wharf network edge deploy --script 上传本机文件"),
         );
       }
     }
@@ -359,7 +359,7 @@ pub fn account<'a>(
     .find(|a| a.name == name)
     .ok_or_else(|| {
       ApiError::invalid(format!("厂商账号 {name} 不存在"))
-        .suggest("wharf account list")
+        .suggest("wharf ops account list")
     })
 }
 
@@ -377,7 +377,7 @@ fn app<'a>(
 
 pub fn edge_not_found(name: &str) -> ApiError {
   ApiError::not_found(format!("边缘应用 {name} 不存在"))
-    .suggest("wharf edge list")
+    .suggest("wharf network edge list")
 }
 
 /// 执行 wrangler 的服务器：指定的，或在线的海外服务器，或任一在线服务器。
@@ -506,7 +506,9 @@ pub async fn deploy(
       ApiError::invalid(format!(
         "边缘应用 {name} 只纳管，没有代码来源"
       ))
-      .suggest(format!("wharf edge deploy {name} --script <文件>")),
+      .suggest(format!(
+        "wharf network edge deploy {name} --script <文件>"
+      )),
     );
   };
   if opts.source.is_some() {
@@ -551,7 +553,7 @@ pub async fn deploy(
       .await?;
       let short: String = version_id.chars().take(8).collect();
       progress(format!(
-        "已上传版本 {version_id}（未切换线上流量）；灰度分流：wharf edge split {name} <旧版>=90 {short}=10"
+        "已上传版本 {version_id}（未切换线上流量）；灰度分流：wharf network edge split {name} <旧版>=90 {short}=10"
       ));
     } else {
       progress(format!(
@@ -643,7 +645,7 @@ pub async fn deploy(
     if let Some(version_id) = result.version_id {
       let short: String = version_id.chars().take(8).collect();
       progress(format!(
-        "已上传版本 {version_id}（未切换线上流量）；灰度分流：wharf edge split {name} <旧版>=90 {short}=10"
+        "已上传版本 {version_id}（未切换线上流量）；灰度分流：wharf network edge split {name} <旧版>=90 {short}=10"
       ));
     }
     if let Some(url) = result.preview_url {
@@ -991,7 +993,7 @@ pub async fn split(
     return Err(ApiError::invalid(format!(
       "{name} 是 Pages，不支持按比例灰度分流"
     ))
-    .with_hint("Pages 请使用 wharf edge deploy <应用> --branch <分支> 发布预览分支"));
+    .with_hint("Pages 请使用 wharf network edge deploy <应用> --branch <分支> 发布预览分支"));
   }
   let provider =
     snapshot::edge_provider(account(snap, &spec.account)?)?;
@@ -1022,7 +1024,7 @@ pub fn rollback_target(
   versions: &[EdgeVersionView],
   to: Option<&str>,
 ) -> Result<String, ApiError> {
-  let list = format!("wharf edge versions {name}");
+  let list = format!("wharf network edge versions {name}");
   if let Some(raw) = to {
     let to = raw.trim();
     if to.is_empty() {
@@ -1114,7 +1116,7 @@ async fn complete_rollback(
   };
   let app = name.to_string();
   state.db.call(move |c| db::put_edge_expected(c, &app, &expected)).await.map_err(|e| {
-    let accept = format!("wharf edge accept {name}");
+    let accept = format!("wharf network edge accept {name}");
     ApiError::internal(format!("远端 {name} 已切换到版本 {short}，但写入本地期望版本失败：{}", e.message))
       .with_hint(format!("运行 {accept} 将线上版本同步为期望版本")).suggest(accept)
   })?;
@@ -1276,7 +1278,7 @@ mod tests {
         .await
         .unwrap_err();
     assert!(err.message.contains("远端 w 已切换"));
-    assert_eq!(err.suggest, ["wharf edge accept w"]);
+    assert_eq!(err.suggest, ["wharf network edge accept w"]);
   }
 
   #[test]

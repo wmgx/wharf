@@ -159,7 +159,9 @@ impl Move {
       {
         return Err(
           ApiError::new(ErrorCode::Conflict, "服务实例已变更")
-            .with_hint("先运行 wharf backup move --abort 清除旧进度"),
+            .with_hint(
+              "先运行 wharf data backup move --abort 清除旧进度",
+            ),
         );
       }
     }
@@ -294,7 +296,7 @@ impl Move {
           self.from
         ))
         .with_hint(
-          "可使用 wharf backup enable/core --to 修改备份目标",
+          "可使用 wharf data backup enable/core --to 修改备份目标",
         )
       } else {
         ApiError::not_found(format!(
@@ -385,7 +387,7 @@ pub(crate) fn old_agent(server: &str) -> ApiError {
     ErrorCode::Conflict,
     format!("服务器 {server} 的 agent 版本旧，不支持备份仓库迁移"),
   )
-  .suggest("wharf upgrade")
+  .suggest("wharf ops upgrade")
 }
 
 pub(crate) fn lock(
@@ -419,7 +421,7 @@ pub(crate) fn require_idle(
         ),
       )
       .with_hint(
-        "续传迁移，或运行 wharf backup move --abort 清除旧进度",
+        "续传迁移，或运行 wharf data backup move --abort 清除旧进度",
       ),
     );
   }
@@ -529,7 +531,7 @@ async fn start(
       )
       .with_hint(preview.hint.as_deref().unwrap_or_default())
       .suggest(format!(
-        "wharf backup move {command} --from {} --to {} --confirm {}",
+        "wharf data backup move {command} --from {} --to {} --confirm {}",
         movement.from,
         movement.to,
         movement.confirm()
@@ -688,7 +690,9 @@ pub(crate) async fn execute(
           dst.len(),
         ),
       )
-      .with_hint("重新运行同一条 wharf backup move 命令增量续传"),
+      .with_hint(
+        "重新运行同一条 wharf data backup move 命令增量续传",
+      ),
     );
   }
   p.status.phase = "verified".into();

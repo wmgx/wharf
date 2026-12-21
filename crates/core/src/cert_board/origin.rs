@@ -94,7 +94,7 @@ fn resolve_cloudflare_account<'a>(
       snap.accounts.iter().find(|a| a.name == name).ok_or_else(
         || {
           ApiError::not_found(format!("厂商账号 {name} 不存在"))
-            .suggest("wharf account list")
+            .suggest("wharf ops account list")
         },
       )?;
     if acc.kind != "cloudflare" {
@@ -121,13 +121,13 @@ fn resolve_cloudflare_account<'a>(
     [only] => Ok(*only),
     [] => Err(
       ApiError::invalid("还没有 Cloudflare 厂商账号，无法签发 Origin CA 证书")
-        .suggest("wharf account add cf --kind cloudflare"),
+        .suggest("wharf ops account add cf --kind cloudflare"),
     ),
     _ => Err(
       ApiError::invalid(
         "有多个 Cloudflare 厂商账号且未自动匹配到域名，请用 --account 指定",
       )
-      .suggest("wharf account list"),
+      .suggest("wharf ops account list"),
     ),
   }
 }

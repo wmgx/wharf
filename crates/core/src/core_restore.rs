@@ -380,7 +380,7 @@ pub(crate) fn restore(
   let files = validate_staging(&stage.0)?;
   install(data_dir, &stage.0, &files, yes)?;
   println!(
-    "已恢复控制面灾备包。请以 WHARF_SAFE_MODE=1 启动，核对状态后执行 wharf core resume。"
+    "已恢复控制面灾备包。请以 WHARF_SAFE_MODE=1 启动，核对状态后执行 wharf ops core resume。"
   );
   Ok(())
 }

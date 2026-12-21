@@ -71,7 +71,7 @@ pub(crate) fn plan_records_from_remote(
         ApiError::invalid(format!(
           "没有厂商账号管理 {host} 所在的域名"
         ))
-        .suggest("wharf account list"),
+        .suggest("wharf ops account list"),
       );
     };
     let resolved = resolve(id, &row.spec, net)?;
@@ -331,7 +331,7 @@ pub(crate) async fn plan_items(
         ApiError::invalid(format!(
           "没有厂商账号管理 {host} 所在的域名"
         ))
-        .suggest("wharf account list"),
+        .suggest("wharf ops account list"),
       );
     };
     let resolved = resolve(id, &row.spec, net)?;

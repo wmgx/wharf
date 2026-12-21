@@ -70,7 +70,7 @@ fn validate_connect_target<'a>(
   if let Some(p) = spec.find_port(port) {
     if p.udp {
       return Err(ApiError::invalid(format!(
-        "服务 {service} 的端口 {} 是 UDP，wharf connect 只转发 TCP",
+        "服务 {service} 的端口 {} 是 UDP，wharf network connect 只转发 TCP",
         p.name
       )));
     }

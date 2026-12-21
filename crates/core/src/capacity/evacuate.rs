@@ -71,7 +71,7 @@ pub(super) fn simulate_evacuation(
   let mut warnings = Vec::new();
   if is_core_server {
     warnings.push(format!(
-      "控制面正运行在 {evac_server} 上，整机下线前需先执行 wharf core move"
+      "控制面正运行在 {evac_server} 上，整机下线前需先执行 wharf ops core move"
     ));
   }
 

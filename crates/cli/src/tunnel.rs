@@ -351,7 +351,7 @@ async fn handshake(
       std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
       eprintln!(
-        "控制面公钥正在轮换过渡期，请用 wharf core key 查看新公钥并更新本机配置"
+        "控制面公钥正在轮换过渡期，请用 wharf ops core key 查看新公钥并更新本机配置"
       );
     }
   }

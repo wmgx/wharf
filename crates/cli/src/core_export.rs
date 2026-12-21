@@ -198,7 +198,7 @@ pub(crate) async fn download(
     println!("已导出 {}（{} B）", r.output, r.size_bytes);
     println!("{}", r.restore_command);
     println!(
-      "恢复后以 WHARF_SAFE_MODE=1 启动控制面，核对状态后运行 wharf core resume。"
+      "恢复后以 WHARF_SAFE_MODE=1 启动控制面，核对状态后运行 wharf ops core resume。"
     );
   });
   Ok(())

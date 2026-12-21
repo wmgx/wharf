@@ -1223,7 +1223,7 @@ async fn make_plan_scoped(
     && !fleet.tasks.is_empty()
   {
     warnings.push(format!(
-      "意图文件包含 {} 个定时任务（tasks）；plan/apply 不变更定时任务，请使用 wharf task 命令管理",
+      "意图文件包含 {} 个定时任务（tasks）；plan/apply 不变更定时任务，请使用 wharf ops task 命令管理",
       fleet.tasks.len()
     ));
   }
@@ -1476,7 +1476,7 @@ async fn make_plan_scoped(
         ApiError::invalid(format!(
           "网关 {name} 的厂商账号 {account} 不存在"
         ))
-        .suggest("wharf account list"),
+        .suggest("wharf ops account list"),
       );
     }
   }
@@ -2114,7 +2114,7 @@ pub(crate) fn finish_plan(
     ) && before.to != after.to
     {
       b.warnings.push(format!(
-        "{name} 改备份目标不会迁移历史仓库，保留历史请用 wharf backup move {name} --to {}", after.to,
+        "{name} 改备份目标不会迁移历史仓库，保留历史请用 wharf data backup move {name} --to {}", after.to,
       ));
     }
   }
@@ -4187,7 +4187,7 @@ async fn migration_mounts(
   let mut out = BTreeMap::new();
   for (from, projects) in by_server {
     if !state.hub.supports_safe_migrate(from) {
-      warnings.push(format!("源服务器 {from} 的 agent 版本较旧或离线，无法检查镜像自带的匿名卷，建议先 wharf upgrade"));
+      warnings.push(format!("源服务器 {from} 的 agent 版本较旧或离线，无法检查镜像自带的匿名卷，建议先 wharf ops upgrade"));
       continue;
     }
     let result = state.hub.call::<BTreeMap<String, Vec<wharf_api_types::agent::ContainerMount>>>(
@@ -4983,7 +4983,7 @@ fn gateway_items_with_remote(
           return Err(ApiError::invalid(format!(
                         "入口 {name} 的泛域名证书 *.{zone}：没有厂商账号管理 {zone}"
                     ))
-                    .suggest("wharf account list"));
+                    .suggest("wharf ops account list"));
         }
         b.warnings.push(format!("入口 {name} 开启 *.{zone} 的泛域名证书：这个入口上 {zone} 下一级的域名都改用这张证书，签出来之前（DNS 验证通常几十秒）这些域名的 HTTPS 打不开（验证记录由控制面写）"));
       }
@@ -6048,7 +6048,7 @@ async fn dns_items(
     let host = &host;
     let Some((account, _zone)) = snap.account_for(host) else {
       b.warnings.push(format!(
-        "没有厂商账号管理 {host} 所在的域名，DNS 需要自己配置（或执行 wharf account add）"
+        "没有厂商账号管理 {host} 所在的域名，DNS 需要自己配置（或执行 wharf ops account add）"
       ));
       continue;
     };
@@ -6903,7 +6903,7 @@ mod tests {
       panic!("旧 agent 应被拦下");
     };
     assert_eq!(error.code, wharf_api_types::ErrorCode::Conflict);
-    assert!(error.hint.unwrap().contains("wharf upgrade"));
+    assert!(error.hint.unwrap().contains("wharf ops upgrade"));
   }
 
   #[tokio::test]

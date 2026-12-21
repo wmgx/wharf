@@ -213,7 +213,7 @@ if [ "$SKILL_OK" = 1 ]; then
     printf '==> Skill 下载失败，跳过：%s/skill.md\n' "$CORE_URL"
   fi
 elif [ -n "$CORE_URL" ]; then
-  printf '==> 登录后用 wharf self-update 同步 Skill\n'
+  printf '==> 登录后用 wharf ops self-update 同步 Skill\n'
 fi
 
 LOGIN="$WHARF login --url ${CORE_URL:-<控制面地址>} --core-key {core_key}"

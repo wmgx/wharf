@@ -696,7 +696,7 @@ pub fn missing_account(hostname: &str) -> ApiError {
     "域名 {hostname} 没有默认应用账号，代登录会失败"
   ))
   .with_hint(format!(
-    "wharf sso account link <名称> {hostname} --default"
+    "wharf network sso account link <名称> {hostname} --default"
   ))
 }
 
@@ -899,7 +899,7 @@ async fn execute(
       ApiError::invalid(format!(
         "服务器 {server} 的 agent 版本太旧，升级后才能代登录"
       ))
-      .with_hint("先运行 wharf upgrade"),
+      .with_hint("先运行 wharf ops upgrade"),
     );
   }
   let net = snap.net(&snap.world);
@@ -1293,7 +1293,7 @@ pub fn issues(
         }),
         title: format!("{host} 代登录失败"),
         hint: Some(format!(
-          "{}；用 wharf sso test {host} 查看",
+          "{}；用 wharf network sso test {host} 查看",
           result.error.as_deref().unwrap_or("登录失败")
         )),
         ack: None,

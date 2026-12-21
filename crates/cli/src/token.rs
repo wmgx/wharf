@@ -309,7 +309,7 @@ pub async fn run(
         .find(|token| token.name == name)
         .ok_or_else(|| {
           ApiError::not_found(format!("访问令牌 {name} 不存在"))
-            .with_hint("执行 wharf token list")
+            .with_hint("执行 wharf ops token list")
         })?;
       if perms.is_none()
         && expires.is_none()

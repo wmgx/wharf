@@ -330,7 +330,7 @@ pub(crate) async fn start_with_agent(
   {
     return Err(
       ApiError::new(ErrorCode::Conflict, "升级镜像已变化")
-        .with_hint("重新运行 wharf upgrade"),
+        .with_hint("重新运行 wharf ops upgrade"),
     );
   }
   if new_id == old_id && job.restore_snapshot.is_none() {

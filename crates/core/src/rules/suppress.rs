@@ -596,7 +596,7 @@ pub(super) async fn add_rule(
         req.source_rule
       ))
       .with_hint(
-        "抑制来源必须是内置或自定义告警规则，用 wharf alert list 查看",
+        "抑制来源必须是内置或自定义告警规则，用 wharf ops alert list 查看",
       ),
     );
   }
@@ -606,7 +606,9 @@ pub(super) async fn add_rule(
   if !target_valid {
     return Err(
       ApiError::not_found(format!("没有告警 {}", req.target_rule))
-        .with_hint("用 wharf alert list 查看可用的规则和事件通知"),
+        .with_hint(
+          "用 wharf ops alert list 查看可用的规则和事件通知",
+        ),
     );
   }
   let source_subject = clean_subject(req.source_subject)?;
@@ -644,7 +646,7 @@ pub(super) async fn add_rule(
       ApiError::invalid(
         "这条抑制规则会和现有规则形成循环抑制，导致告警互相吞掉",
       )
-      .with_hint("用 wharf alert suppress list 查看现有规则"),
+      .with_hint("用 wharf ops alert suppress list 查看现有规则"),
     );
   }
   if count >= MAX_CUSTOM {
@@ -699,8 +701,8 @@ pub(super) async fn remove_rule(
   if removed == 0 {
     return Err(
       ApiError::not_found(format!("没有序号为 {id} 的抑制规则"))
-        .with_hint("用 wharf alert suppress list 查看序号")
-        .suggest("wharf alert suppress list"),
+        .with_hint("用 wharf ops alert suppress list 查看序号")
+        .suggest("wharf ops alert suppress list"),
     );
   }
   with(|m| m.suppressions.retain(|r| r.id != id));

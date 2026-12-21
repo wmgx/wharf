@@ -52,7 +52,7 @@ pub(crate) async fn get(
     .map_err(sql_err)?
     .ok_or_else(|| {
       ApiError::not_found(format!("没有访问令牌 {name}"))
-        .with_hint("wharf token list")
+        .with_hint("wharf ops token list")
     })
   }).await?;
   Ok(Json(explain(&row, Utc::now(), query)?))

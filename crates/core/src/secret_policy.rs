@@ -779,7 +779,7 @@ pub fn validate_accounts(
         world, service, account, links,
       ) {
         return Err(ApiError::invalid(format!("服务 {service} 不能引用应用账号 {account}"))
-          .with_hint(format!("只能引用已关联到该服务域名的应用账号；先用 wharf sso account link {account} <域名> 关联")));
+          .with_hint(format!("只能引用已关联到该服务域名的应用账号；先用 wharf network sso account link {account} <域名> 关联")));
       }
     }
   }

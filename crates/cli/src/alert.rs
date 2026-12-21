@@ -18,7 +18,7 @@ use crate::{
 
 #[derive(Subcommand)]
 pub enum AlertCmd {
-  /// 告警里附带服务最近的日志：`wharf alert options --include-logs on`。
+  /// 告警里附带服务最近的日志：`wharf ops alert options --include-logs on`。
   Options {
     #[arg(long, value_parser = ["on", "off"])]
     include_logs: Option<String>,
@@ -64,7 +64,7 @@ pub enum AlertCmd {
     /// 目标服务名。
     #[arg(long)]
     service: String,
-    /// 指标：cpu（%）、mem（MB，与 wharf top 一致）、mem_pct（%）、err（%）、p95（ms）。
+    /// 指标：cpu（%）、mem（MB，与 wharf inspect top 一致）、mem_pct（%）、err（%）、p95（ms）。
     #[arg(long, value_parser = ["cpu", "mem", "mem_pct", "err", "p95"])]
     metric: String,
     /// 比较符：> 或 <。
@@ -187,7 +187,7 @@ pub enum AlertCmd {
 
 #[derive(Subcommand)]
 pub enum SuppressCmd {
-  /// 新增自定义抑制：`wharf alert suppress add <A规则>[:<对象>] --ignore <B规则>[:<对象>]`。
+  /// 新增自定义抑制：`wharf ops alert suppress add <A规则>[:<对象>] --ignore <B规则>[:<对象>]`。
   Add {
     /// 触发中的上游告警，例如 `server_offline:s1` 或 `server_offline`。
     source: String,
@@ -263,7 +263,7 @@ fn preview(
     let Some(r) = now.rules.iter().find(|r| r.id == id) else {
       return Err(
         ApiError::not_found(format!("没有告警规则 {id}"))
-          .suggest("wharf alert list")
+          .suggest("wharf ops alert list")
           .into(),
       );
     };
@@ -321,7 +321,7 @@ fn preview(
   } else {
     return Err(
       ApiError::not_found(format!("没有告警规则或事件通知 {id}"))
-        .suggest("wharf alert list")
+        .suggest("wharf ops alert list")
         .into(),
     );
   };

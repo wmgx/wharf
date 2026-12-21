@@ -17,7 +17,7 @@ use crate::{doctor::check, state::AppState};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const UPGRADE: &str =
-  "agent 版本旧，升级后能看到原因（wharf upgrade）";
+  "agent 版本旧，升级后能看到原因（wharf ops upgrade）";
 
 pub struct Target {
   pub service: String,

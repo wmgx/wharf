@@ -167,7 +167,7 @@ pub(crate) fn route_totals_snapshot() -> BTreeMap<String, RouteTotal>
     .clone()
 }
 
-/// 读取内存滑窗内各域名的汇总流量，用于 `wharf top --routes` 的 5m/1h 视图。
+/// 读取内存滑窗内各域名的汇总流量，用于 `wharf inspect top --routes` 的 5m/1h 视图。
 pub(crate) fn route_window_snapshot(
   at: i64,
   window_ms: i64,

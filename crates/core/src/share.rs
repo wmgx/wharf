@@ -59,13 +59,13 @@ pub fn issues(world: &World, now_ms: i64) -> Vec<Issue> {
         (
           format!("临时分享 {host} 已失效（已设到期保留）"),
           format!(
-            "wharf share renew {host} --ttl 2h --apply 或 wharf share prune --apply"
+            "wharf route share renew {host} --ttl 2h --apply 或 wharf route share prune --apply"
           ),
         )
       } else {
         (
           format!("临时分享 {host} 已失效（等待自动清理）"),
-          "wharf share prune --apply".into(),
+          "wharf route share prune --apply".into(),
         )
       };
       Issue {

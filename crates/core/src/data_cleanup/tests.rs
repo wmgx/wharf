@@ -349,7 +349,7 @@ async fn old_agent_degrades_on_scan_and_blocks_on_delete() {
   .unwrap()
   .0;
   assert_eq!(err.code, ErrorCode::Conflict);
-  assert_eq!(err.suggest, ["wharf upgrade"]);
+  assert_eq!(err.suggest, ["wharf ops upgrade"]);
 }
 
 #[tokio::test]
@@ -513,7 +513,7 @@ async fn batch_preflight_preserves_old_agent_and_offline_errors() {
     panic!("旧 agent 不应收到清理请求")
   });
   for (server, code, suggestions) in [
-    ("old", ErrorCode::Conflict, &["wharf upgrade"][..]),
+    ("old", ErrorCode::Conflict, &["wharf ops upgrade"][..]),
     (
       "offline",
       ErrorCode::AgentOffline,

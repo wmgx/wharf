@@ -29,7 +29,7 @@ fn duplicate_add_rejected_and_set_read_only_guarded() {
   )
   .unwrap_err();
   assert_eq!(err.code, ErrorCode::Conflict);
-  assert!(err.hint.unwrap().contains("wharf dns set"));
+  assert!(err.hint.unwrap().contains("wharf network dns set"));
 
   let empty = SetEdits {
     value: None,

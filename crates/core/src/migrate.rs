@@ -306,7 +306,7 @@ pub async fn volume_sync(
     && !state.hub.supports_migrate_v2(from)
   {
     progress(format!(
-      "服务器 {from} 的 agent 版本旧，跳过迁移限速；先 wharf upgrade"
+      "服务器 {from} 的 agent 版本旧，跳过迁移限速；先 wharf ops upgrade"
     ));
     None
   } else {

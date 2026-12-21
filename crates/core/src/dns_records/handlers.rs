@@ -127,7 +127,7 @@ pub async fn get(
   let snap = snapshot::load(&s.db).await?;
   let row = snap.world.dns_records.get(&id).ok_or_else(|| {
     ApiError::not_found(format!("DNS 记录 {id} 不存在"))
-      .suggest("wharf dns list")
+      .suggest("wharf network dns list")
   })?;
   let net = snap.net(&snap.world);
   Ok(Json(record_view(&snap, &net, &id, row)))
@@ -305,7 +305,7 @@ pub async fn discover(
         .cloned()
         .ok_or_else(|| {
           ApiError::not_found(format!("厂商账号 {name} 不存在"))
-            .suggest("wharf account list")
+            .suggest("wharf ops account list")
         })?;
       vec![row]
     }
@@ -327,7 +327,7 @@ pub async fn discover(
     if let Some(zone) = &filter_zone {
       return Err(
         ApiError::not_found(format!("没有账号管理 zone '{zone}'"))
-          .suggest("wharf account list")
+          .suggest("wharf ops account list")
           .into(),
       );
     }

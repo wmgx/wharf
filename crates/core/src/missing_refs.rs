@@ -73,10 +73,12 @@ fn hit(kind: &str, target: &str, source: &str) -> MissingRef {
     "egress_proxy" => "先在出口代理里登记外部出口".into(),
     "gateway" => "wharf gateway list".into(),
     "account" => {
-      format!("wharf sso account set {target} --user <用户名>")
+      format!(
+        "wharf network sso account set {target} --user <用户名>"
+      )
     }
     "secret" => format!("wharf secret set {target} --generate"),
-    "var" => format!("wharf var set {target} <值>"),
+    "var" => format!("wharf config var set {target} <值>"),
     _ => "wharf service list".into(),
   };
   MissingRef {

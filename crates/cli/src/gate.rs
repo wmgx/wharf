@@ -278,7 +278,7 @@ async fn run_key(
         .find(|r| r.name == name)
         .ok_or_else(|| {
           ApiError::not_found(format!("门禁访问凭证 {name} 不存在"))
-            .suggest("wharf gate key list")
+            .suggest("wharf network gate key list")
         })?;
       let editing = !hosts.is_empty()
         || !add_host.is_empty()

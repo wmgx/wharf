@@ -42,7 +42,7 @@ pub(crate) fn validate(
 
 pub(crate) fn not_found(name: &str) -> ApiError {
   ApiError::not_found(format!("变量 {name} 不存在"))
-    .with_hint("先执行 wharf var set 设置变量")
+    .with_hint("先执行 wharf config var set 设置变量")
 }
 
 pub(crate) fn require_global(auth: &Auth) -> Result<(), ApiError> {

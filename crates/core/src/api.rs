@@ -4681,7 +4681,9 @@ mod tests {
       .await
       .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(error.hint.as_deref().unwrap().contains("wharf upgrade"));
+    assert!(
+      error.hint.as_deref().unwrap().contains("wharf ops upgrade")
+    );
   }
 
   #[tokio::test]

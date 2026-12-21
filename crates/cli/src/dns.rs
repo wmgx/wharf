@@ -185,7 +185,7 @@ fn check_add_id_free(
         format!("DNS 记录 {id} 已存在"),
       )
       .with_hint(format!(
-        "修改请用 wharf dns set {id}；同域名多条 {} 记录请传 --id <自定义ID>",
+        "修改请用 wharf network dns set {id}；同域名多条 {} 记录请传 --id <自定义ID>",
         ty.as_str()
       )),
     );
@@ -261,7 +261,7 @@ fn select_import_item(
       ApiError::not_found(format!(
         "在远端未找到可导入的未纳管记录 {host}"
       ))
-      .suggest("wharf dns discover"),
+      .suggest("wharf network dns discover"),
     ),
     [one] => Ok((*one).clone()),
     many => {
@@ -322,7 +322,7 @@ fn build_import_change(
           "导入为路由必须指定 --service 或 --upstream",
         )
         .suggest(format!(
-          "wharf dns import {} --to-route --service <服务>",
+          "wharf network dns import {} --to-route --service <服务>",
           item.hostname
         )),
       );

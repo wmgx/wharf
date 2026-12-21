@@ -176,7 +176,7 @@ pub(super) const RULES: &[Rule] = &[
           c.subject, c.value
         ),
         format!(
-          "{}。Cloudflare Workers 免费层每天 UTC 100,000 次请求，超限后可能返回 429；查看分布：wharf edge quota --account {}；付费账号可关闭此规则：wharf ops alert set edge_quota --off",
+          "{}。Cloudflare Workers 免费层每天 UTC 100,000 次请求，超限后可能返回 429；查看分布：wharf network edge quota --account {}；付费账号可关闭此规则：wharf ops alert set edge_quota --off",
           c.detail, c.subject
         ),
       )
@@ -494,7 +494,7 @@ pub(super) const RULES: &[Rule] = &[
       ev(
         format!("域名 {} 代登录失败", c.subject),
         format!(
-          "代登录检查失败：{}。排查：wharf sso test {}",
+          "代登录检查失败：{}。排查：wharf network sso test {}",
           c.detail, c.subject
         ),
       )
@@ -720,7 +720,7 @@ pub(super) const RULES: &[Rule] = &[
       ev(
         format!("域名 {} 的 5xx 变多", c.subject),
         format!(
-          "最近 5 分钟经网关的请求里 {:.1}% 返回 5xx。{}。查看排行：wharf top --routes",
+          "最近 5 分钟经网关的请求里 {:.1}% 返回 5xx。{}。查看排行：wharf inspect top --routes",
           c.value, c.detail
         ),
       )
@@ -753,7 +753,7 @@ pub(super) const RULES: &[Rule] = &[
           c.subject, c.value
         ),
         format!(
-          "{}。可能是爬虫突发或客户端重试风暴，查看：wharf top --routes --by 4xx",
+          "{}。可能是爬虫突发或客户端重试风暴，查看：wharf inspect top --routes --by 4xx",
           c.detail
         ),
       )
@@ -786,7 +786,7 @@ pub(super) const RULES: &[Rule] = &[
           c.subject, c.value
         ),
         format!(
-          "{}。可能是撞库扫描或门禁/凭据失效，查看：wharf top --routes --by 4xx",
+          "{}。可能是撞库扫描或门禁/凭据失效，查看：wharf inspect top --routes --by 4xx",
           c.detail
         ),
       )

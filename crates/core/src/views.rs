@@ -1137,7 +1137,7 @@ pub async fn status(
         subject: None,
         title: "控制面处于安全接管模式（后台自动操作已暂停）".into(),
         hint: Some(
-          "核对节点和备份目标后执行：wharf core resume".into(),
+          "核对节点和备份目标后执行：wharf ops core resume".into(),
         ),
         ack: None,
         alert: None,

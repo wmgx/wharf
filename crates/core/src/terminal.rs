@@ -275,7 +275,7 @@ pub async fn open_host(
       ErrorCode::Conflict,
       format!("服务器 {name} 的 agent 还不支持宿主机终端"),
     )
-    .with_hint("请先运行 wharf upgrade");
+    .with_hint("请先运行 wharf ops upgrade");
     finish(&s.db, audit_id, End::error(&error)).await;
     return Err(error.into());
   }

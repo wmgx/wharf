@@ -420,7 +420,7 @@ async fn deploy_in(
     return Err(
       ApiError::invalid("代码里没有 wrangler.toml / wrangler.json(c)")
         .with_hint(
-          "wrangler 项目要有配置文件；单文件 Worker 用 wharf edge deploy <名字> --script <文件>",
+          "wrangler 项目要有配置文件；单文件 Worker 用 wharf network edge deploy <名字> --script <文件>",
         ),
     );
   }

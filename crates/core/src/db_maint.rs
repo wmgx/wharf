@@ -46,7 +46,7 @@ pub(crate) fn issues() -> Vec<Issue> {
       snap.last_quick_check_detail.as_deref().unwrap_or("未知错误")
     ),
     hint: Some(
-      "尽快核对本机热快照（wharf core snapshot list）并准备恢复，避免继续写入扩大损坏".into(),
+      "尽快核对本机热快照（wharf ops core snapshot list）并准备恢复，避免继续写入扩大损坏".into(),
     ),
     ack: None,
     alert: None,
@@ -150,7 +150,7 @@ async fn run_tick(
           Event {
             title: "控制面数据库巡检发现异常".into(),
             body: format!(
-              "PRAGMA quick_check(1) 报告：{detail}\n请尽快执行 wharf core snapshot list 检查可用热快照并准备恢复。"
+              "PRAGMA quick_check(1) 报告：{detail}\n请尽快执行 wharf ops core snapshot list 检查可用热快照并准备恢复。"
             ),
           },
         )
