@@ -1,6 +1,6 @@
 //! `wharf commands`：全部命令的机器可读说明，AI 一次读完，不用反复试 `--help`。
 
-use clap::CommandFactory;
+use clap::{Args, CommandFactory};
 use serde_json::{Value, json};
 
 use crate::command_paths;
@@ -28,15 +28,70 @@ fn arg(a: &clap::Arg) -> Value {
     (None, Some(c)) => format!("-{c}"),
     (None, None) => a.get_id().to_string(),
   };
+  let takes_value =
+    !a.is_positional() && a.get_action().takes_values();
+  let default: Vec<String> = a
+    .get_default_values()
+    .iter()
+    .map(|v| v.to_string_lossy().into_owned())
+    .collect();
+  // 不带值的开关默认即 false，省略冗余默认值以减少上下文开销。
+  let default = if !takes_value && default.as_slice() == ["false"] {
+    Vec::new()
+  } else {
+    default
+  };
   compact(json!({
     "arg": flag,
     "required": a.is_required_set(),
-    "value": !a.is_positional() && a.get_action().takes_values(),
+    "value": takes_value,
     "repeat": matches!(a.get_action(), clap::ArgAction::Append) || a.get_num_args().is_some_and(|r| r.max_values() > 1),
-    "default": a.get_default_values().iter().map(|v| v.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+    "default": default,
     "choices": a.get_possible_values().iter().map(|v| v.get_name().to_string()).collect::<Vec<_>>(),
     "help": a.get_long_help().or(a.get_help()).map(|h| h.to_string()),
   }))
+}
+
+fn apply_arg_defs() -> Vec<Value> {
+  let mut cmd = crate::ApplyFlags::augment_args(clap::Command::new(
+    "apply_flags",
+  ));
+  cmd.build();
+  cmd
+    .get_arguments()
+    .filter(|a| !matches!(a.get_id().as_str(), "help" | "version"))
+    .map(arg)
+    .collect()
+}
+
+/// 将完整包含公共 `ApplyFlags` 的命令抽离出重复参数，改为 `apply_args: true`。
+fn factor_apply_args(
+  entries: &mut [Value],
+  apply_defs: &[Value],
+) -> bool {
+  if apply_defs.is_empty() {
+    return false;
+  }
+  let mut used = false;
+  for entry in entries {
+    let matches_all = entry["args"].as_array().is_some_and(|args| {
+      apply_defs.iter().all(|def| args.contains(def))
+    });
+    if !matches_all {
+      continue;
+    }
+    if let Some(args) = entry["args"].as_array_mut() {
+      args.retain(|item| !apply_defs.contains(item));
+    }
+    if entry["args"].as_array().is_some_and(Vec::is_empty)
+      && let Some(obj) = entry.as_object_mut()
+    {
+      obj.remove("args");
+    }
+    entry["apply_args"] = json!(true);
+    used = true;
+  }
+  used
 }
 
 fn children(
@@ -910,6 +965,12 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       false
     });
   }
+  let keep_apply = result["commands"]
+    .as_array()
+    .is_some_and(|list| list.iter().any(|c| c["apply_args"] == true));
+  if !keep_apply && let Some(obj) = result.as_object_mut() {
+    obj.remove("apply_args");
+  }
   result["whoami"] = json!({"name": me["name"], "perms": me["perms"], "services": me["services"]});
   result
 }
@@ -936,16 +997,22 @@ pub fn commands(prefix: &[String]) -> Value {
         .is_some_and(|n| n == want || n.starts_with(&descendants))
     });
   }
+  let apply_defs = apply_arg_defs();
+  let has_apply_args = factor_apply_args(&mut list, &apply_defs);
   let globals: Vec<Value> = root
     .get_arguments()
     .filter(|a| a.is_global_set())
     .map(arg)
     .collect();
-  json!({
+  let mut out = json!({
     "build": env!("WHARF_CLI_BUILD"),
     "global_args": globals,
     "commands": list,
-  })
+  });
+  if has_apply_args {
+    out["apply_args"] = json!(apply_defs);
+  }
+  out
 }
 
 #[cfg(test)]
@@ -1524,5 +1591,49 @@ mod view_meta_tests {
       .find(|entry| entry["command"] == "wharf service set")
       .unwrap();
     assert_eq!(set_cmd["read_when_no_args"], true);
+  }
+
+  #[test]
+  fn factors_apply_args_and_drops_redundant_bool_defaults() {
+    let svc = super::commands(&["service".into()]);
+    let apply_defs = svc["apply_args"].as_array().unwrap();
+    assert!(apply_defs.iter().any(|a| a["arg"] == "--apply"));
+    assert!(
+      apply_defs.iter().any(|a| a["arg"] == "--confirm-within")
+    );
+    assert!(apply_defs.iter().all(
+      |a| a.get("default") != Some(&serde_json::json!(["false"]))
+    ));
+
+    let deploy = svc["commands"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|c| c["command"] == "wharf service deploy")
+      .unwrap();
+    assert_eq!(deploy["apply_args"], true);
+    assert!(
+      !deploy["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["arg"] == "--apply")
+    );
+
+    // 单查一条命令（供 wharf schema 使用）保留完整参数列表。
+    let single =
+      super::lookup(&["service".into(), "deploy".into()]).unwrap();
+    assert!(single.get("apply_args").is_none());
+    assert!(
+      single["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["arg"] == "--apply")
+    );
+
+    // 无计划参数的命令分组不输出顶层 apply_args。
+    let brief = super::commands(&["brief".into()]);
+    assert!(brief.get("apply_args").is_none());
   }
 }

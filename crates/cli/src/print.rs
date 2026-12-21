@@ -1,5 +1,7 @@
 //! 给人看的输出。AI 用 `--json`，结构由 api-types 决定。
 
+use std::io::IsTerminal;
+
 use wharf_api_types::{
   ApiError,
   plan::{Action, Plan, Run, RunStatus, RunStep, StepStatus},
@@ -191,8 +193,24 @@ fn pick_strict(
   Ok(pick(value, &paths).unwrap_or_else(|| Value::Object(Map::new())))
 }
 
-fn render_json<T: serde::Serialize>(
+fn stdout_is_tty() -> bool {
+  std::io::stdout().is_terminal()
+}
+
+fn format_json<T: serde::Serialize>(
   value: &T,
+  pretty: bool,
+) -> Result<String, serde_json::Error> {
+  if pretty {
+    serde_json::to_string_pretty(value)
+  } else {
+    serde_json::to_string(value)
+  }
+}
+
+fn render_json_with_pretty<T: serde::Serialize>(
+  value: &T,
+  pretty: bool,
 ) -> Result<String, ApiError> {
   let encode_error = |_| ApiError::internal("无法序列化命令结果");
   let mut value =
@@ -200,8 +218,14 @@ fn render_json<T: serde::Serialize>(
   if let Some(fields) = FIELDS.get().filter(|f| !f.is_empty()) {
     value = pick_strict(&value, fields)?;
   }
-  serde_json::to_string_pretty(&crate::view::apply(value)?)
+  format_json(&crate::view::apply(value)?, pretty)
     .map_err(encode_error)
+}
+
+fn render_json<T: serde::Serialize>(
+  value: &T,
+) -> Result<String, ApiError> {
+  render_json_with_pretty(value, stdout_is_tty())
 }
 
 pub fn json<T: serde::Serialize>(value: &T) {
@@ -217,7 +241,7 @@ pub fn json<T: serde::Serialize>(value: &T) {
 pub(crate) fn json_raw<T: serde::Serialize>(value: &T) {
   println!(
     "{}",
-    serde_json::to_string_pretty(value)
+    format_json(value, stdout_is_tty())
       .unwrap_or_else(|_| "null".into())
   );
 }
@@ -1354,5 +1378,21 @@ mod quiet_tests {
         .is_empty()
     );
     assert!(quiet_lines(&json!({"services":[]})).is_err());
+  }
+
+  #[test]
+  fn json_format_switches_between_compact_and_pretty() {
+    use serde_json::json;
+    let payload = json!({"name": "app", "ports": [80, 443]});
+    let compact =
+      super::render_json_with_pretty(&payload, false).unwrap();
+    let pretty =
+      super::render_json_with_pretty(&payload, true).unwrap();
+    assert!(!compact.contains('\n'));
+    assert!(pretty.contains("\n  "));
+    assert_eq!(
+      serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+      serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+    );
   }
 }

@@ -9,7 +9,7 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 
 ## 守则
 
-1. 用 `--json` 读取机器结果。普通命令和参数错误输出一份 JSON。跟随日志、实时看执行输出时用文本模式。
+1. 需要精确字段或查错误码时用 `--json`（非终端自动输出紧凑单行 JSON，普通命令和参数错误各输出一份）。只看摘要、跟随日志或实时输出时用默认文本模式更省上下文；查大列表优先配 `--fields`、`--page-size`、`--changed` 或 `-q`。
 2. 先用 `wharf commands <命令前缀>` 查 `effect` 和 `flag_variants`。对 `plan` 操作，先省略 `--apply` 生成计划。执行计划或 `--apply` 会立即提交变更，先用 `wharf plan show <计划ID> --json` 查看影响并取得授权。
 3. 删除、覆盖、开放公网等需要确认时，把 `needs_confirm` 或错误 `details` 给用户看。获准后逐项加 `--confirm <地址>`。
 4. 出错看 `code`、`message`、`hint`、`suggest`。按原因处理，避免重复提交同一变更。
@@ -27,14 +27,14 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 支持 `wharf login --url <控制面地址> --browser`（支持 `--perms`/`--expires`/`--from`/`--services`/`--max-uses`，终端核对授权码和控制面公钥指纹后由浏览器批准并加密回传），或在页面“设置 → 访问令牌 → 接入 CLI / AI”复制登录命令。用 `wharf ops whoami --json` 核对 `cli_build` 和 `core_build`，再按需执行 `wharf ops self-update`。该命令会立即更新本机 CLI 和已安装的 Skill。
 
 ```bash
+wharf brief
 wharf brief --json
-wharf status --brief --json
 wharf status --summary --json
 wharf note --json
 wharf ops whoami --json
 ```
 
-会话开局优先用 `wharf brief --json` 一次拿到控制面状态、服务器、需关注服务、待处理事项、最近执行、未关闭交接和全局备忘。全局备忘用 `wharf note` 查看或 `--append` 追加；事故/决策/交接/错误提示查 `wharf commands kb`。
+会话开局优先用 `wharf brief`（默认文本最省上下文，需解析字段时加 `--json`）一次拿到控制面状态、服务器、需关注服务、待处理事项、最近执行、未关闭交接和全局备忘；查总览优先用 `brief` 或 `status --summary`/`--brief`，少拉全量 `status --json`。全局备忘用 `wharf note` 查看或 `--append` 追加；事故/决策/交接/错误提示查 `wharf commands kb`。
 
 ## 查服务和服务器
 
@@ -48,7 +48,7 @@ wharf server list -q
 
 购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
 
-`--fields` 隐含 JSON，列表逐项取字段。`-q` 让列表每行只输出主键，计划和执行只输出 ID，等待静默。`-q` 与 JSON、筛选字段、分页和游标互斥。
+查列表优先用 `--fields`（隐含 JSON，逐项取字段）、`--page-size`（分页）、`--changed`（只看相对上次的变化）或 `-q`（每行只输出主键，计划和执行只输出 ID，等待静默）。`-q` 与 JSON、筛选字段、分页和游标互斥。
 
 ## 部署和回滚计划
 
@@ -101,8 +101,8 @@ wharf ops core logs --since 1h --errors --json
 
 ## 按需查命令
 
-- 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令。加 `--usable` 可按当前令牌筛选。旧版 CLI 用 `wharf <命令> --help` 查参数。
-- 用 `wharf schema service deploy` 查命令说明，用 `wharf schema service_view --paths --json` 查返回字段。类型与命令同名时，查命令用 `wharf schema --command plan`。
+- 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令；标有 `apply_args: true` 的命令共享顶层 `apply_args` 计划参数。加 `--usable` 可按当前令牌筛选；单查一条命令用 `wharf schema <命令路径>` 更省上下文。
+- 用 `wharf schema service deploy` 查命令完整说明，用 `wharf schema service_view --paths --json` 查返回字段。类型与命令同名时，查命令用 `wharf schema --command plan`。
 - 服务文件、环境变量、监控、纳管和高级部署查 `wharf commands service`，可缩到 `service files`、`service env`；边缘应用（含 `edge env`/`edge route`/`edge cron`/`edge split`/`edge logs`/`edge quota`、`--branch`/`--upload-only`/`--build-image`）查 `wharf commands edge`；任务和产物查 `wharf commands ops task`。
 - 证书、Caddy、防护（`route guard`）、请求响应头（`route headers`）、按域名错误页（`route error-page`）、上游/流量/CORS/well-known（`route upstream`/`traffic`/`cors`/`well-known`）、来源 IP 封禁（`route ban`）、临时敲门放行（`allow-me`）、临时停用（`route disable`/`enable`）、删服务域名处理（`service rm --routes`）、临时分享（含密码/限次/续期/一键清理）和门禁（含按域名会话时长 `--session-max-age`、敏感后台二次认证 `--step-up`、OIDC 公开客户端/自定义 claims、代登录定期巡检 `--check-every`）查 `wharf commands route`；组网、连接、门禁密钥/临时通行证（`network gate key` / `network gate pass`）、门禁/OIDC 签名私钥轮换（`network sso rotate-keys`）、OIDC 运维（`network sso oidc` / `logs` / `rotate` / `revoke`）和代登录运维（`network sso test --file`/`--all`、`network sso refresh`）查 `wharf commands network`，如 `wharf schema network sso oidc`；纯 DNS 记录、解析导入和换根域名查 `wharf commands network dns`。
 - 全集群证书看板查 `wharf commands network cert`，入口 ACME 和自带证书查 `wharf commands gateway`。

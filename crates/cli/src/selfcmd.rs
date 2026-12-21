@@ -360,31 +360,89 @@ fn find<'a>(
   list.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
 }
 
-fn args_diff<'a>(
-  old: &'a Value,
-  new: &'a Value,
-  key: &str,
-) -> (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>) {
-  let old = by_name(old, key, "arg");
-  let new = by_name(new, key, "arg");
+fn normalize_arg(value: &Value) -> Value {
+  let Some(map) = value.as_object() else {
+    return value.clone();
+  };
+  let takes_value = map.get("value") == Some(&json!(true));
+  let redundant_false = !takes_value
+    && map
+      .get("default")
+      .and_then(Value::as_array)
+      .is_some_and(|d| d.as_slice() == [json!("false")]);
+  if !redundant_false {
+    return value.clone();
+  }
+  let mut next = map.clone();
+  next.remove("default");
+  Value::Object(next)
+}
+
+fn normalized_args(v: &Value, key: &str) -> Vec<(String, Value)> {
+  v[key]
+    .as_array()
+    .map(|a| {
+      a.iter()
+        .filter_map(|c| {
+          Some((c["arg"].as_str()?.to_string(), normalize_arg(c)))
+        })
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn effective_cmd_args(
+  root: &Value,
+  cmd: &Value,
+  expand_apply: bool,
+) -> Vec<(String, Value)> {
+  let mut list = normalized_args(cmd, "args");
+  if expand_apply && cmd["apply_args"] == true {
+    for (name, val) in normalized_args(root, "apply_args") {
+      if !list.iter().any(|(existing, _)| existing == &name) {
+        list.push((name, val));
+      }
+    }
+  }
+  list
+}
+
+fn find_arg<'a>(
+  list: &'a [(String, Value)],
+  name: &str,
+) -> Option<&'a Value> {
+  list.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+fn args_list_diff(
+  old: &[(String, Value)],
+  new: &[(String, Value)],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
   let added = new
     .iter()
-    .filter(|(arg, _)| find(&old, arg).is_none())
-    .map(|(arg, _)| *arg)
+    .filter(|(arg, _)| find_arg(old, arg).is_none())
+    .map(|(arg, _)| arg.clone())
     .collect();
   let removed = old
     .iter()
-    .filter(|(arg, _)| find(&new, arg).is_none())
-    .map(|(arg, _)| *arg)
+    .filter(|(arg, _)| find_arg(new, arg).is_none())
+    .map(|(arg, _)| arg.clone())
     .collect();
   let changed = new
     .iter()
     .filter(|(arg, value)| {
-      find(&old, arg).is_some_and(|old| old != *value)
+      find_arg(old, arg).is_some_and(|old| old != value)
     })
-    .map(|(arg, _)| *arg)
+    .map(|(arg, _)| arg.clone())
     .collect();
   (added, removed, changed)
+}
+
+fn strip_args_fields(v: &Value) -> serde_json::Map<String, Value> {
+  let mut map = v.as_object().cloned().unwrap_or_default();
+  map.remove("args");
+  map.remove("apply_args");
+  map
 }
 
 /// 两份命令清单的差异：新增、删除的命令，以及参数或说明变了的命令。
@@ -401,6 +459,8 @@ pub fn changes(old: &Value, new: &Value) -> Value {
     .filter(|(n, _)| find(&new_cmds, n).is_none())
     .map(|(n, _)| *n)
     .collect();
+  let both_factored = old.get("apply_args").is_some()
+    && new.get("apply_args").is_some();
   let mut changed = Vec::new();
   for (name, nv) in &new_cmds {
     let Some(ov) = find(&old_cmds, name) else {
@@ -409,8 +469,21 @@ pub fn changes(old: &Value, new: &Value) -> Value {
     if ov == *nv {
       continue;
     }
+    let expand =
+      !both_factored || ov["apply_args"] != nv["apply_args"];
+    let old_args = effective_cmd_args(old, ov, expand);
+    let new_args = effective_cmd_args(new, nv, expand);
     let (args_added, args_removed, args_changed) =
-      args_diff(ov, nv, "args");
+      args_list_diff(&old_args, &new_args);
+    let other_changed =
+      strip_args_fields(ov) != strip_args_fields(nv);
+    if args_added.is_empty()
+      && args_removed.is_empty()
+      && args_changed.is_empty()
+      && !other_changed
+    {
+      continue;
+    }
     let meta_changed = ["effect", "perms", "returns", "dry_run"]
       .iter()
       .any(|key| ov[*key] != nv[*key]);
@@ -424,8 +497,11 @@ pub fn changes(old: &Value, new: &Value) -> Value {
     }));
   }
   let (global_args_added, global_args_removed, global_args_changed) =
-    args_diff(old, new, "global_args");
-  json!({
+    args_list_diff(
+      &normalized_args(old, "global_args"),
+      &normalized_args(new, "global_args"),
+    );
+  let mut result = json!({
     "from": old["build"],
     "to": new["build"],
     "added": added,
@@ -434,7 +510,23 @@ pub fn changes(old: &Value, new: &Value) -> Value {
     "global_args_added": global_args_added,
     "global_args_removed": global_args_removed,
     "global_args_changed": global_args_changed,
-  })
+  });
+  if both_factored {
+    let (apply_added, apply_removed, apply_changed) = args_list_diff(
+      &normalized_args(old, "apply_args"),
+      &normalized_args(new, "apply_args"),
+    );
+    if !apply_added.is_empty() {
+      result["apply_args_added"] = json!(apply_added);
+    }
+    if !apply_removed.is_empty() {
+      result["apply_args_removed"] = json!(apply_removed);
+    }
+    if !apply_changed.is_empty() {
+      result["apply_args_changed"] = json!(apply_changed);
+    }
+  }
+  result
 }
 
 /// `wharf commands --changes`。
@@ -478,28 +570,34 @@ fn print_changes(v: &Value) {
     v["from"].as_str().unwrap_or("-"),
     v["to"].as_str().unwrap_or("-")
   );
-  let has_global_changes = [
+  let has_shared_changes = [
     "global_args_added",
     "global_args_removed",
     "global_args_changed",
+    "apply_args_added",
+    "apply_args_removed",
+    "apply_args_changed",
   ]
   .iter()
   .any(|key| !list(key).is_empty());
   if added.is_empty()
     && removed.is_empty()
     && changed.is_empty()
-    && !has_global_changes
+    && !has_shared_changes
   {
     println!("  没有变化");
   }
   for (key, label) in [
-    ("global_args_added", "新增"),
-    ("global_args_removed", "移除"),
-    ("global_args_changed", "调整"),
+    ("global_args_added", "新增全局参数"),
+    ("global_args_removed", "移除全局参数"),
+    ("global_args_changed", "调整全局参数"),
+    ("apply_args_added", "新增计划参数"),
+    ("apply_args_removed", "移除计划参数"),
+    ("apply_args_changed", "调整计划参数"),
   ] {
     let args = list(key);
     if !args.is_empty() {
-      println!("  {label}全局参数 {}", args.join(" "));
+      println!("  {label} {}", args.join(" "));
     }
   }
   for c in &added {
@@ -627,4 +725,41 @@ fn describe_global_changes_and_skill_guard() {
     json!(["--fields"])
   );
   assert!(!valid_skill(b"<html>502</html>"));
+}
+
+#[test]
+fn changes_compat_between_legacy_expanded_and_factored_apply_args() {
+  let legacy = json!({
+    "build": "old",
+    "global_args": [{"arg": "--json", "default": ["false"]}],
+    "commands": [{
+      "command": "wharf service deploy",
+      "args": [
+        {"arg": "<name>", "required": true},
+        {"arg": "--apply", "default": ["false"], "help": "执行"}
+      ]
+    }]
+  });
+  let factored = json!({
+    "build": "new",
+    "global_args": [{"arg": "--json"}],
+    "apply_args": [{"arg": "--apply", "help": "执行"}],
+    "commands": [{
+      "command": "wharf service deploy",
+      "apply_args": true,
+      "args": [{"arg": "<name>", "required": true}]
+    }]
+  });
+  let diff = changes(&legacy, &factored);
+  assert_eq!(diff["changed"], json!([]));
+  assert_eq!(diff["global_args_changed"], json!([]));
+
+  let mut next = factored.clone();
+  next["apply_args"] = json!([
+    {"arg": "--apply", "help": "执行"},
+    {"arg": "--wait-lock", "value": true}
+  ]);
+  let next_diff = changes(&factored, &next);
+  assert_eq!(next_diff["changed"], json!([]));
+  assert_eq!(next_diff["apply_args_added"], json!(["--wait-lock"]));
 }

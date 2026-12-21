@@ -107,7 +107,7 @@ pub enum DataCmd {
   about = "Wharf：多服务器管理（服务器、服务、网关、路由）"
 )]
 pub struct Cli {
-  /// 输出 JSON（给程序和 AI 用）。
+  /// 输出 JSON（给程序和 AI 用；非终端时输出紧凑单行）。
   #[arg(long, global = true)]
   pub json: bool,
   /// 列表、计划和执行只输出主键，等待时静默。
