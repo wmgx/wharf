@@ -2521,12 +2521,15 @@ esac
       .image_info_with_pins(&images, &verified_pins, &Ctx::detached())
       .await;
     assert_eq!(infos.len(), 2);
-    assert_eq!(infos[0].image, "redis:8-alpine");
-    assert_eq!(infos[0].digest, Some(format!("redis@{new}")));
-    assert_eq!(infos[1].image, "postgres:18-alpine");
+    let by_image: BTreeMap<_, _> =
+      infos.into_iter().map(|i| (i.image, i.digest)).collect();
     assert_eq!(
-      infos[1].digest,
-      Some(format!("postgres@{mirror_new}"))
+      by_image.get("redis:8-alpine"),
+      Some(&Some(format!("redis@{new}")))
+    );
+    assert_eq!(
+      by_image.get("postgres:18-alpine"),
+      Some(&Some(format!("postgres@{mirror_new}")))
     );
     // 若本地镜像 ID 已变化，不能继续沿用旧的镜像源拉取摘要。
     let mut mismatched = verified_pins.clone();
