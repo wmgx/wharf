@@ -211,6 +211,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/agent/acme-dns/update", post(crate::acme_dns::update))
     .route("/join.sh", get(crate::join::script))
     .route("/cli.sh", get(crate::cli_dist::script))
+    .route("/cli/bin/{platform}", get(crate::cli_dist::public_bin))
     .route("/skill.md", get(crate::cli_dist::skill))
     .route("/api/core/addresses", get(crate::join::addresses))
     .route("/api/core/safe-mode", get(crate::state::safe_mode))
@@ -393,6 +394,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/home/favicon", get(crate::favicon::get))
     .route("/api/version", get(crate::agent_upgrade::version))
     .route("/api/version/check", post(crate::agent_upgrade::check))
+    .route("/api/cli/bin/{platform}", get(crate::cli_dist::api_bin))
     .route("/api/network", get(crate::network::show))
     .route("/api/network/acl", get(crate::vendor_checks::acl))
     .route(

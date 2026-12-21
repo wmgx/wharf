@@ -1087,6 +1087,7 @@ fn version_json() -> Value {
     // `wharf self-update` 按这个前缀下载和控制面同一构建的 CLI。
     "cli_releases": crate::cli_dist::releases(),
     "cli_sha256": crate::cli_dist::sha256_map(),
+    "cli_relay": crate::cli_dist::relay_available(),
   })
 }
 
