@@ -1093,15 +1093,7 @@ impl Client {
       .await
   }
 
-  /// 上传二进制内容（代码包），大文件慢，单独给 30 分钟。
-  pub async fn put_bytes<T: DeserializeOwned>(
-    &self,
-    path: &str,
-    bytes: Vec<u8>,
-  ) -> CliResult<T> {
-    self.put_bytes_with_progress(path, bytes, None).await
-  }
-
+  /// 上传二进制内容（代码包/文件），大文件慢，单独给 30 分钟，支持终端进度条。
   pub async fn put_bytes_with_progress<T: DeserializeOwned>(
     &self,
     path: &str,
