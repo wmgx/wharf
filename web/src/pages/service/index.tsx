@@ -44,6 +44,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ServerTag } from "@/components/common";
 import { UpgradeDialog } from "@/components/UpgradeDialog";
 import { editableServiceSpec } from "@/lib/draft";
+import { sortServiceRoutes } from "@/lib/serviceDomains";
 import {
   buildServiceUpgradeItems,
   buildUpgradeChanges,
@@ -154,6 +155,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
           ["基础信息", "display_name"],
           ["基础信息", "group"],
           ["基础信息", "hidden"],
+          ["基础信息", "primary_domain"],
           ["来源", "source"],
           ["端口", "ports"],
           ["局域网绑定", "lan"],
@@ -238,7 +240,10 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
   const allRoutes = (status?.routes ?? []).filter(
     (r) => r.spec.service === svc.name,
   );
-  const routes = allRoutes.filter((r) => !isShare(r));
+  const routes = sortServiceRoutes(
+    allRoutes.filter((r) => !isShare(r)),
+    svc.spec.primary_domain,
+  );
   const shares = allRoutes.filter((r) => isShare(r));
   const primaryRoute = routes[0];
   const st = svc.status;
@@ -436,6 +441,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
                     size="sm"
                     variant="outline"
                     className="gap-1.5"
+                    title={primaryRoute.spec.hostname}
                     onClick={() => openExternal(primaryRoute.url)}
                   >
                     <ExternalLinkIcon className="size-3.5" />
@@ -663,7 +669,7 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
 
         <TabsContent value="domains">
           <ServiceDomainsTab
-            service={svc.name}
+            svc={svc}
             routes={routes}
             shares={shares}
             onAddRoute={() => setAddRouteOpen(true)}

@@ -205,13 +205,23 @@ fn resolve(
       .and_then(|region| serde_json::to_value(region).ok())
       .and_then(|value| value.as_str().map(str::to_string)),
     PublicRef::Own("SELF_DOMAIN", None) => {
-      let mut hosts = world.routes.values().filter(|r| {
-        r.spec.service == name && !r.spec.hostname.contains('*')
-      });
-      let host = hosts.next();
-      host
-        .filter(|_| hosts.next().is_none())
-        .map(|r| r.spec.hostname.clone())
+      if let Some(primary) = row.spec.primary_domain.as_deref()
+        && world.routes.get(primary).is_some_and(|r| {
+          r.spec.service == name
+            && r.spec.expires_at.is_none()
+            && !r.spec.hostname.contains('*')
+        })
+      {
+        Some(primary.to_string())
+      } else {
+        let mut hosts = world.routes.values().filter(|r| {
+          r.spec.service == name && !r.spec.hostname.contains('*')
+        });
+        let host = hosts.next();
+        host
+          .filter(|_| hosts.next().is_none())
+          .map(|r| r.spec.hostname.clone())
+      }
     }
     PublicRef::Own("SELF_PORT", port) => row
       .spec

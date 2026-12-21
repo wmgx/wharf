@@ -402,6 +402,13 @@ impl World {
     &mut self,
     changes: &[Change],
   ) -> Result<(), ApiError> {
+    let upserted_services: BTreeSet<&str> = changes
+      .iter()
+      .filter_map(|c| match c {
+        Change::UpsertService { name, .. } => Some(name.as_str()),
+        _ => None,
+      })
+      .collect();
     for change in changes {
       if let Change::ImportEdgeApp { name, .. } = change {
         self.check_edge_import_name(name)?;
@@ -994,6 +1001,7 @@ impl World {
           spec.hostname = normalize_route_hostname(&spec.hostname)?;
           normalize_route_rules(&mut spec)?;
           let existing = self.routes.get(&spec.hostname);
+          let old_service = existing.map(|r| r.spec.service.clone());
           if let Some(expires) = spec.expires_at
             && existing.and_then(|r| r.spec.expires_at)
               != Some(expires)
@@ -1013,10 +1021,22 @@ impl World {
             .map(|r| r.id.clone())
             .unwrap_or_else(|| new_id("rt"));
           let version = existing.map(|r| r.version).unwrap_or(0);
-          self.routes.insert(
-            spec.hostname.clone(),
-            RouteRow { id, spec, version },
-          );
+          let host = spec.hostname.clone();
+          let new_service = spec.service.clone();
+          let is_share = spec.expires_at.is_some();
+          self
+            .routes
+            .insert(host.clone(), RouteRow { id, spec, version });
+          if let Some(old_svc) = old_service
+            && !old_svc.is_empty()
+            && (new_service != old_svc || is_share)
+            && !upserted_services.contains(old_svc.as_str())
+            && let Some(svc) = self.services.get_mut(&old_svc)
+            && svc.spec.primary_domain.as_deref()
+              == Some(host.as_str())
+          {
+            svc.spec.primary_domain = None;
+          }
         }
         Change::UpsertEdgeApp { name, spec }
         | Change::ImportEdgeApp { name, spec } => {
@@ -1034,6 +1054,17 @@ impl World {
             .collect::<Result<_, _>>()?;
           spec.domains.sort();
           spec.domains.dedup();
+          spec.primary_domain = match spec.primary_domain.take() {
+            Some(raw) => {
+              let s = raw.trim();
+              if s.is_empty() {
+                None
+              } else {
+                Some(normalize_hostname(s)?)
+              }
+            }
+            None => None,
+          };
           spec.routes = spec
             .routes
             .iter()
@@ -1067,6 +1098,14 @@ impl World {
               ApiError::not_found(format!("路由 {hostname} 不存在"))
                 .suggest("wharf route list"),
             );
+          }
+          for (svc_name, svc) in &mut self.services {
+            if !upserted_services.contains(svc_name.as_str())
+              && svc.spec.primary_domain.as_deref()
+                == Some(hostname.as_str())
+            {
+              svc.spec.primary_domain = None;
+            }
           }
         }
         Change::UpsertDnsRecord { id, spec } => {
@@ -3700,6 +3739,17 @@ fn normalize_display_metadata(
     }
     None => None,
   };
+  spec.primary_domain = match spec.primary_domain.take() {
+    Some(raw) => {
+      let s = raw.trim();
+      if s.is_empty() {
+        None
+      } else {
+        Some(normalize_route_hostname(s)?)
+      }
+    }
+    None => None,
+  };
   validate_display_metadata(spec)
 }
 
@@ -3747,6 +3797,34 @@ fn validate_service(
   }
   validate_tags(&spec.tags)?;
   validate_display_metadata(spec)?;
+  if let Some(host) = &spec.primary_domain {
+    if is_wildcard_hostname(host) {
+      return Err(ApiError::invalid(format!(
+        "服务 {name} 的主域名不能是泛域名 {host}"
+      )));
+    }
+    let Some(route) = world.routes.get(host) else {
+      return Err(
+        ApiError::invalid(format!(
+          "服务 {name} 的主域名 {host} 不存在"
+        ))
+        .with_hint("请先为该服务绑定此域名，或清空主域名设置"),
+      );
+    };
+    if route.spec.service != name {
+      return Err(
+        ApiError::invalid(format!(
+          "服务 {name} 的主域名 {host} 未指向该服务"
+        ))
+        .with_hint("只能选择指向该服务的域名作为主域名"),
+      );
+    }
+    if route.spec.expires_at.is_some() {
+      return Err(ApiError::invalid(format!(
+        "服务 {name} 的主域名 {host} 不能设为临时分享域名"
+      )));
+    }
+  }
   crate::updates::validate_ignore(spec)?;
   crate::compose_env::validate(spec)?;
   if let Some(user) = &spec.user {
@@ -4941,6 +5019,7 @@ mod tests {
       display_name: None,
       group: None,
       hidden: false,
+      primary_domain: None,
       server: server.into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

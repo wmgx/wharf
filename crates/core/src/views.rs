@@ -689,6 +689,11 @@ pub(crate) fn route_view_with_upstream_error(
       }
     };
   let url = route_url(hostname, gw_spec.map(|g| &g.spec));
+  let primary = !row.spec.service.is_empty()
+    && row.spec.expires_at.is_none()
+    && world.services.get(&row.spec.service).is_some_and(|svc| {
+      svc.spec.primary_domain.as_deref() == Some(hostname)
+    });
   Some((
     RouteView {
       omitted: Default::default(),
@@ -713,6 +718,7 @@ pub(crate) fn route_view_with_upstream_error(
       url,
       version: row.version,
       on_backup,
+      primary,
     },
     upstream_error,
   ))

@@ -326,6 +326,7 @@ pub async fn preview(
       display_name: None,
       group: None,
       hidden: false,
+      primary_domain: None,
     },
     adopt: converted.adopt,
     extracted_secrets,

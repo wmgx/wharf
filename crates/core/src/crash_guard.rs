@@ -170,6 +170,11 @@ pub(crate) fn metadata_only(
   expected.display_name.clone_from(&new.display_name);
   expected.group.clone_from(&new.group);
   expected.hidden = new.hidden;
+  if !crate::service_monitor::uses_self_domain(old)
+    && !crate::service_monitor::uses_self_domain(new)
+  {
+    expected.primary_domain.clone_from(&new.primary_domain);
+  }
   &expected == new
 }
 

@@ -1,6 +1,6 @@
 import {
   ArrowRightLeftIcon, ArrowUpCircleIcon, ArrowUpRightIcon, CopyIcon, EllipsisIcon, HammerIcon, HistoryIcon, LockIcon, PackageIcon,
-  PlayIcon, RefreshCwIcon, RotateCwIcon, ScrollTextIcon, SquareIcon, TerminalIcon, Trash2Icon,
+  PlayIcon, RefreshCwIcon, RotateCwIcon, ScrollTextIcon, SquareIcon, StarIcon, StarOffIcon, TerminalIcon, Trash2Icon,
   WrenchIcon, type LucideIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -8,6 +8,7 @@ import { api } from "@/api";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
 import { Tip } from "@/components/kit";
 import { useActions, type Actions } from "@/components/actions";
+import { canSetPrimaryServiceRoute, isPrimaryServiceRoute } from "@/lib/serviceDomains";
 import { orderUpgradeTags } from "@/lib/serviceUpdates";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -69,8 +70,47 @@ export const serviceOps: Op<ServiceView>[] = [
   { id: "remove", label: "删除服务", icon: Trash2Icon, keywords: "删除 remove rm", group: "danger", run: (s, c) => c.actions.remove(s.name) },
 ];
 
+function planPrimaryDomain(route: RouteView, ctx: OpCtx, enable: boolean) {
+  const svc = ctx.status?.services.find((s) => s.name === route.spec.service);
+  if (!svc) return;
+  ctx.actions.plan({
+    title: enable ? `将 ${route.spec.hostname} 设为 ${svc.name} 的主域名` : `取消 ${svc.name} 的主域名`,
+    changes: [
+      {
+        op: "upsert_service",
+        name: svc.name,
+        spec: {
+          ...svc.spec,
+          primary_domain: enable ? route.spec.hostname : undefined,
+        },
+      },
+    ],
+  });
+}
+
 export const routeOps: Op<RouteView>[] = [
   { id: "open", label: "打开", icon: ArrowUpRightIcon, group: "more", run: (r) => window.open(r.url, "_blank", "noreferrer") },
+  {
+    id: "set-primary",
+    label: "设为主域名",
+    icon: StarIcon,
+    keywords: "主域名 primary",
+    group: "more",
+    show: (r, c) => canSetPrimaryServiceRoute(r, c.status),
+    run: (r, c) => planPrimaryDomain(r, c, true),
+  },
+  {
+    id: "unset-primary",
+    label: "取消主域名",
+    icon: StarOffIcon,
+    keywords: "取消主域名 primary",
+    group: "more",
+    show: (r, c) => {
+      const svc = c.status?.services.find((s) => s.name === r.spec.service);
+      return Boolean(svc && isPrimaryServiceRoute(r, svc.spec.primary_domain));
+    },
+    run: (r, c) => planPrimaryDomain(r, c, false),
+  },
   { id: "protection", label: "访问保护", icon: LockIcon, group: "more", run: (r, c) => c.nav(`/domains?protection=${encodeURIComponent(r.spec.hostname)}`) },
   { id: "remove", label: "移除域名", icon: Trash2Icon, group: "danger", run: (r, c) => c.actions.removeRoute(r.spec.hostname) },
 ];

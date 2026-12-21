@@ -129,6 +129,29 @@ pub fn validate(
   Ok(())
 }
 
+pub(crate) fn uses_self_domain(spec: &ServiceSpec) -> bool {
+  spec.self_refs
+    && crate::missing_refs::service_texts(spec)
+      .flat_map(|(_, text)| {
+        wharf_api_types::references::placeholders(text)
+      })
+      .filter_map(|raw| {
+        wharf_api_types::references::parse_public_ref(
+          raw,
+          spec.self_refs,
+        )
+      })
+      .any(|r| {
+        matches!(
+          r,
+          wharf_api_types::references::PublicRef::Own(
+            "SELF_DOMAIN",
+            None
+          )
+        )
+      })
+}
+
 pub fn config_only(old: &ServiceRow, new: &ServiceRow) -> bool {
   let mut stripped = new.clone();
   stripped.frozen_defaults.clone_from(&old.frozen_defaults);
@@ -147,6 +170,12 @@ pub fn config_only(old: &ServiceRow, new: &ServiceRow) -> bool {
     .clone_from(&old.spec.display_name);
   stripped.spec.group.clone_from(&old.spec.group);
   stripped.spec.hidden = old.spec.hidden;
+  if !uses_self_domain(&old.spec) && !uses_self_domain(&new.spec) {
+    stripped
+      .spec
+      .primary_domain
+      .clone_from(&old.spec.primary_domain);
+  }
   stripped.spec.crash_guard = old.spec.crash_guard;
   stripped.spec.log_alerts.clone_from(&old.spec.log_alerts);
   stripped.spec.port_checks.clone_from(&old.spec.port_checks);

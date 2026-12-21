@@ -9,7 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { isSelectablePrimaryRoute, serviceRegularRoutes } from "@/lib/serviceDomains";
 import { useStatus } from "@/status";
+import type { Change } from "@/types";
 
 /** 加域名。给了 service 就固定给它加；不给时先选服务（域名页用）。 */
 export function AddRoute({ service: fixed, open, onClose, onRedirect }: { service?: string; open: boolean; onClose: () => void; onRedirect?: () => void }) {
@@ -24,11 +26,17 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
   const service = picked.kind === "service" ? picked.service : "";
   const ports = (services.find((s) => s.name === service)?.spec.ports ?? []).filter((p) => !p.udp);
   const current: Target = picked.kind === "service" && ports.length > 1 && !picked.port ? { ...picked, port: ports[0].name } : picked;
-  const server = status?.services.find((s) => s.name === service)?.spec.server ?? "";
+  const targetSvc = services.find((s) => s.name === service);
+  const existingRouteCount = targetSvc
+    ? serviceRegularRoutes(status, targetSvc).filter(isSelectablePrimaryRoute).length
+    : 0;
+  const server = targetSvc?.spec.server ?? "";
   const entry = useEntry(server);
   const [protection, setProtection] = useState("gate");
   const [tunnel, setTunnel] = useState(false);
   const [internalWanted, setInternal] = useState(false);
+  const [setPrimary, setSetPrimary] = useState(false);
+  const canSetPrimary = Boolean(targetSvc && existingRouteCount > 0 && !hostname.trim().includes("*"));
   const internal = internalWanted && !entry.tunnel;
   const auth = protection === "basic" && !entry.tunnel;
   const [user, setUser] = useState("admin");
@@ -52,10 +60,22 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
     setProtection("gate");
     setTunnel(false);
     setInternal(false);
+    setSetPrimary(false);
     const { gateway, changes } = entry.resolve();
+    const nextChanges: Change[] = [
+      ...changes,
+      { op: "upsert_route", spec: { hostname: host, ...(current.kind === "service" ? { service: current.service, port: current.port } : { service: "", upstream: current.upstream.trim() }), gateway, internal: internal || undefined, auth: auth || undefined, sso: protection === "gate" && !entry.tunnel ? { mode: "gate" } : undefined, link: tunnel ? "tunnel" : undefined } },
+    ];
+    if (canSetPrimary && setPrimary && targetSvc) {
+      nextChanges.push({
+        op: "upsert_service",
+        name: targetSvc.name,
+        spec: { ...targetSvc.spec, primary_domain: host },
+      });
+    }
     actions.plan({
       title: "加域名",
-      changes: [...changes, { op: "upsert_route", spec: { hostname: host, ...(current.kind === "service" ? { service: current.service, port: current.port } : { service: "", upstream: current.upstream.trim() }), gateway, internal: internal || undefined, auth: auth || undefined, sso: protection === "gate" && !entry.tunnel ? { mode: "gate" } : undefined, link: tunnel ? "tunnel" : undefined } }],
+      changes: nextChanges,
     });
   };
   return (
@@ -78,6 +98,12 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
               只在内网访问
               {entry.tunnel && <span className="text-xs text-muted-foreground">隧道入口不支持</span>}
             </label>
+          {canSetPrimary && (
+            <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+              <Checkbox checked={setPrimary} onCheckedChange={(v) => setSetPrimary(v === true)} />
+              设为主域名
+            </label>
+          )}
           <details>
             <summary className="cursor-pointer text-sm text-muted-foreground">更多</summary>
             <label className="mt-3 flex cursor-pointer items-center gap-2.5 text-sm">

@@ -9,6 +9,7 @@ import { Panel, Tip } from "@/components/kit";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { primaryEdgeUrl, serviceRegularRoutes, sortEdgeDomains } from "@/lib/serviceDomains";
 import { cn, openExternal } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
@@ -60,7 +61,8 @@ export function Home() {
     if (!status) return [];
     const order: Record<Tone, number> = { bad: 0, warn: 1, ok: 2, idle: 3 };
     const svcs: LaunchItem[] = status.services.map((svc) => {
-      const routes = status.routes.filter((r) => r.spec.service === svc.name);
+      const regularRoutes = serviceRegularRoutes(status, svc);
+      const allRoutes = status.routes.filter((r) => r.spec.service === svc.name);
       const addresses = Object.values(svc.addresses);
       const { tone, text, detail } = serviceTruth(svc, status);
       return {
@@ -69,20 +71,21 @@ export function Home() {
         displayName: svc.spec.display_name || svc.name,
         group: svc.spec.group || "",
         server: svc.spec.server,
-        url: routes[0]?.url,
+        url: regularRoutes[0]?.url,
         address: addresses[0],
         tone,
         text: detail ? `${text} · ${detail}` : text,
         detailPath: `/services/${encodeURIComponent(svc.name)}`,
         hidden: svc.spec.hidden,
-        search: [svc.name, svc.spec.display_name ?? "", svc.spec.group ?? "", svc.spec.server, ...routes.map((r) => r.spec.hostname), ...addresses]
+        search: [svc.name, svc.spec.display_name ?? "", svc.spec.group ?? "", svc.spec.server, ...allRoutes.map((r) => r.spec.hostname), ...addresses]
           .join(" ")
           .toLowerCase(),
       };
     });
     const edges: LaunchItem[] = (status.edge_apps ?? []).map((app) => {
       const { tone, text } = edgeTone(app.live, app.drift);
-      const url = app.spec.domains?.[0] ? `https://${app.spec.domains[0]}` : app.live?.url;
+      const domains = sortEdgeDomains(app.spec.domains, app.spec.primary_domain);
+      const url = primaryEdgeUrl(app);
       return {
         id: `edge:${app.name}`,
         name: app.name,
@@ -93,7 +96,7 @@ export function Home() {
         tone,
         text,
         detailPath: `/edge/${encodeURIComponent(app.name)}`,
-        search: [app.name, ...(app.spec.domains ?? []), app.live?.url ?? ""].join(" ").toLowerCase(),
+        search: [app.name, ...domains, app.live?.url ?? ""].join(" ").toLowerCase(),
       };
     });
     return [...svcs, ...edges].sort((a, b) => order[a.tone] - order[b.tone] || a.displayName.localeCompare(b.displayName));

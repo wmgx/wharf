@@ -4,17 +4,23 @@ import { useActions } from "@/components/actions";
 import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
 import { DomainChips, Field } from "@/components/fields";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import type { RouteView } from "@/types";
+import { useStatus } from "@/status";
+import type { Change, RouteView } from "@/types";
 
 export function AddAlias({ route, open, onClose }: { route: RouteView; open: boolean; onClose: () => void }) {
   const actions = useActions();
+  const { status } = useStatus();
   const [hostname, setHostname] = useState("");
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
+  const [setPrimary, setSetPrimary] = useState(false);
   const host = hostname.trim().toLowerCase();
   const original = route.spec.hostname;
+  const targetSvc = route.spec.service ? status?.services.find((s) => s.name === route.spec.service) : undefined;
+  const canSetPrimary = Boolean(targetSvc && !host.includes("*"));
   const submit = async () => {
     if (route.spec.auth) {
       try {
@@ -25,10 +31,19 @@ export function AddAlias({ route, open, onClose }: { route: RouteView; open: boo
       }
     }
     const { expires_at: _, ...rest } = route.spec;
-    actions.plan({ title: `给 ${original} 加别名`, changes: [{ op: "upsert_route", spec: { ...rest, hostname: host } }] });
+    const planChanges: Change[] = [{ op: "upsert_route", spec: { ...rest, hostname: host } }];
+    if (canSetPrimary && setPrimary && targetSvc) {
+      planChanges.push({
+        op: "upsert_service",
+        name: targetSvc.name,
+        spec: { ...targetSvc.spec, primary_domain: host },
+      });
+    }
+    actions.plan({ title: `给 ${original} 加别名`, changes: planChanges });
     onClose();
     setHostname("");
     setPassword("");
+    setSetPrimary(false);
   };
   return <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
     <DialogContent aria-describedby={undefined}>
@@ -38,6 +53,12 @@ export function AddAlias({ route, open, onClose }: { route: RouteView; open: boo
           <Input id="alias-hostname" autoFocus value={hostname} onChange={(e) => setHostname(e.target.value)} />
           <DomainChips suggestions={[original.startsWith("www.") ? original.slice(4) : `www.${original}`]} onPick={setHostname} />
         </Field>
+        {canSetPrimary && (
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            <Checkbox checked={setPrimary} onCheckedChange={(v) => setSetPrimary(v === true)} />
+            设为主域名
+          </label>
+        )}
         {route.spec.auth && <AuthFields user={user} password={password} onUser={setUser} onPassword={setPassword} />}
       </div>
       <DialogFooter>

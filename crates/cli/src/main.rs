@@ -1597,7 +1597,7 @@ pub enum ServiceCmd {
     #[arg(last = true)]
     command: Vec<String>,
   },
-  /// 查看或修改服务展示元数据（展示名、分组、隐藏标记，命中配置快路零重建）。
+  /// 查看或修改服务展示元数据（展示名、分组、隐藏标记、主域名，命中配置快路零重建）。
   Set {
     name: String,
     /// 自定义展示名称（1～64 个非控制字符）。
@@ -1618,6 +1618,12 @@ pub enum ServiceCmd {
     /// 取消隐藏该服务。
     #[arg(long)]
     no_hidden: bool,
+    /// 设为主域名（服务有多个域名时优先展示）。
+    #[arg(long, conflicts_with = "unset_primary_domain")]
+    primary_domain: Option<String>,
+    /// 清除主域名设置。
+    #[arg(long)]
+    unset_primary_domain: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -2609,6 +2615,12 @@ pub enum RouteCmd {
     /// 清除路由级自带证书，恢复跟随网关配置。
     #[arg(long)]
     unset_tls_cert: bool,
+    /// 将此域名设为目标服务的主域名。
+    #[arg(long, conflicts_with = "no_primary")]
+    primary: bool,
+    /// 取消此域名的主域名标记。
+    #[arg(long)]
+    no_primary: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },

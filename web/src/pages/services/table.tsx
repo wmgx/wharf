@@ -44,22 +44,24 @@ import { splitNote } from "@/lib/vault";
 import { useShell } from "@/store/shell-store";
 import type { Change, DataView, EdgeAppView, ServiceData, ServiceView, Status } from "@/types";
 import { edgeTone } from "@/lib/edge";
+import { normalizeHost, serviceRegularRoutes, sortEdgeDomains } from "@/lib/serviceDomains";
 
 export type UnifiedRow =
-  | { kind: "container"; name: string; displayName: string; group: string; where: string; domains: string[]; address?: string; tone: Tone; text: string; svc: ServiceView }
-  | { kind: "edge"; name: string; displayName: string; group: string; where: string; domains: string[]; tone: Tone; text: string; edge: EdgeAppView };
+  | { kind: "container"; name: string; displayName: string; group: string; where: string; domains: string[]; primaryDomain?: string; address?: string; tone: Tone; text: string; svc: ServiceView }
+  | { kind: "edge"; name: string; displayName: string; group: string; where: string; domains: string[]; primaryDomain?: string; tone: Tone; text: string; edge: EdgeAppView };
 
 export function rowsOf(status: Status): UnifiedRow[] {
-  const routes = (name: string) => status.routes.filter((r) => r.spec.service === name).map((r) => r.spec.hostname);
   const services: UnifiedRow[] = status.services.map((s) => {
     const { tone, text } = serviceTruth(s, status);
+    const domains = serviceRegularRoutes(status, s).map((r) => r.spec.hostname);
     return {
       kind: "container",
       name: s.name,
       displayName: s.spec.display_name || s.name,
       group: s.spec.group || "",
       where: s.spec.server,
-      domains: routes(s.name),
+      domains,
+      primaryDomain: normalizeHost(s.spec.primary_domain) || undefined,
       address: Object.values(s.addresses)[0],
       tone,
       text,
@@ -68,7 +70,8 @@ export function rowsOf(status: Status): UnifiedRow[] {
   });
   const edges: UnifiedRow[] = (status.edge_apps ?? []).map((a) => {
     const { tone, text } = edgeTone(a.live, a.drift);
-    const domains = a.spec.domains?.length ? a.spec.domains : a.live?.url ? [a.live.url.replace(/^https:\/\//, "")] : [];
+    const sorted = sortEdgeDomains(a.spec.domains, a.spec.primary_domain);
+    const domains = sorted.length ? sorted : a.live?.url ? [a.live.url.replace(/^https:\/\//, "")] : [];
     return {
       kind: "edge",
       name: a.name,
@@ -76,6 +79,7 @@ export function rowsOf(status: Status): UnifiedRow[] {
       group: "",
       where: a.spec.kind === "worker" ? "Workers" : "Pages",
       domains,
+      primaryDomain: normalizeHost(a.spec.primary_domain) || undefined,
       tone,
       text,
       edge: a,
@@ -463,8 +467,18 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                       <td className="px-3 py-3">
                         <ServerTag name={row.where} />
                       </td>
-                      <td className="px-3 py-3 font-mono text-meta truncate" onClick={(e) => e.stopPropagation()}>
-                        {row.domains[0] ? <OpenLink value={row.domains[0]} /> : "—"}
+                      <td className="px-3 py-3 font-mono text-meta" onClick={(e) => e.stopPropagation()}>
+                        {row.domains.length ? (
+                          <div className="space-y-0.5 min-w-0">
+                            {row.domains.slice(0, 2).map((h) => (
+                              <div key={h} className="flex items-center gap-1 min-w-0">
+                                <span className="truncate"><OpenLink value={h} /></span>
+                                {row.domains.length > 1 && row.primaryDomain === normalizeHost(h) && <Tag tone="info">主</Tag>}
+                              </div>
+                            ))}
+                            {row.domains.length > 2 && <div className="text-muted-foreground font-sans">还有 {row.domains.length - 2} 个</div>}
+                          </div>
+                        ) : "—"}
                       </td>
                       <td className="px-3 py-3 text-muted-foreground">不需要</td>
                       <td className="pr-4 py-3" />
@@ -529,8 +543,9 @@ export function ServiceInventoryPanel({ status }: { status: Status }) {
                       {row.domains.length ? (
                         <div className="space-y-0.5 min-w-0">
                           {row.domains.slice(0, 2).map((h) => (
-                            <div key={h} className="truncate">
-                              <OpenLink value={h} />
+                            <div key={h} className="flex items-center gap-1 min-w-0">
+                              <span className="truncate"><OpenLink value={h} /></span>
+                              {row.domains.length > 1 && row.primaryDomain === normalizeHost(h) && <Tag tone="info">主</Tag>}
                             </div>
                           ))}
                           {row.domains.length > 2 && <div className="text-muted-foreground font-sans">还有 {row.domains.length - 2} 个</div>}

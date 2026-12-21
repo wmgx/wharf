@@ -234,6 +234,12 @@ pub enum DomainCmd {
   Add {
     name: String,
     hostname: String,
+    /// 将此域名设为该边缘应用的主域名。
+    #[arg(long, conflicts_with = "no_primary")]
+    primary: bool,
+    /// 取消此域名的主域名标记。
+    #[arg(long)]
+    no_primary: bool,
     #[command(flatten)]
     apply: ApplyFlags,
   },
@@ -391,6 +397,7 @@ pub async fn edge(
         source: None,
         builder: None,
         domains: Vec::new(),
+        primary_domain: None,
         routes: Vec::new(),
         env: Default::default(),
         crons: Vec::new(),
@@ -712,6 +719,9 @@ pub async fn edge(
           .as_ref()
           .map(|b| b.domains.clone())
           .unwrap_or_default(),
+        primary_domain: base
+          .as_ref()
+          .and_then(|b| b.primary_domain.clone()),
         routes: base
           .as_ref()
           .map(|b| b.routes.clone())
@@ -834,28 +844,51 @@ pub async fn edge(
       changes(c, vec![Change::RemoveEdgeApp { name }], apply, j).await
     }
     EdgeCmd::Domain(cmd) => {
-      let (name, hostname, add, apply) = match cmd {
-        DomainCmd::Add {
-          name,
-          hostname,
-          apply,
-        } => (name, hostname, true, apply),
-        DomainCmd::Remove {
-          name,
-          hostname,
-          apply,
-        } => (name, hostname, false, apply),
-      };
+      let (name, hostname, add, primary, no_primary, apply) =
+        match cmd {
+          DomainCmd::Add {
+            name,
+            hostname,
+            primary,
+            no_primary,
+            apply,
+          } => (name, hostname, true, primary, no_primary, apply),
+          DomainCmd::Remove {
+            name,
+            hostname,
+            apply,
+          } => (name, hostname, false, false, false, apply),
+        };
       let v: EdgeAppView =
         c.get(&format!("/api/edge/{}", seg(&name))).await?;
       let hostname = hostname.trim().to_lowercase();
       let mut spec = v.spec;
       let has = spec.domains.contains(&hostname);
-      if add && !has {
-        spec.domains.push(hostname);
-      } else if !add && has {
+      let mut changed = false;
+      if add {
+        if !has {
+          spec.domains.push(hostname.clone());
+          changed = true;
+        }
+        if primary
+          && spec.primary_domain.as_deref() != Some(hostname.as_str())
+        {
+          spec.primary_domain = Some(hostname);
+          changed = true;
+        } else if no_primary
+          && spec.primary_domain.as_deref() == Some(hostname.as_str())
+        {
+          spec.primary_domain = None;
+          changed = true;
+        }
+      } else if has {
         spec.domains.retain(|d| *d != hostname);
-      } else if !j {
+        if spec.primary_domain.as_deref() == Some(hostname.as_str()) {
+          spec.primary_domain = None;
+        }
+        changed = true;
+      }
+      if !changed && !j {
         println!("没有变化");
         return Ok(());
       }
@@ -1148,7 +1181,14 @@ fn line(a: &EdgeAppView) -> String {
     Some(l) => match (&l.error, l.exists) {
       (Some(e), _) => format!("读取失败：{e}"),
       (None, false) => "厂商那边不存在".to_string(),
-      (None, true) => l.url.clone().unwrap_or_else(|| "在线".into()),
+      (None, true) => a
+        .spec
+        .primary_domain
+        .as_ref()
+        .or_else(|| a.spec.domains.first())
+        .map(|d| format!("https://{d}"))
+        .or_else(|| l.url.clone())
+        .unwrap_or_else(|| "在线".into()),
     },
   };
   format!(

@@ -1259,18 +1259,20 @@ async fn make_plan_scoped(
   crate::secret_policy::require_plan_git_secrets(
     &current, &desired, admin,
   )?;
-  // 只改不参与部署的服务设置时，计划只写配置。
-  if req.changes.iter().all(|c| {
-    matches!(
-      c,
-      wharf_api_types::spec::Change::UpsertService {
-        pins: None,
-        commit: None,
-        migrate: None,
-        ..
-      }
-    )
-  }) {
+  // 只改不参与部署的服务或边缘应用展示设置时，计划只写配置。
+  if !req.changes.is_empty()
+    && req.changes.iter().all(|c| {
+      matches!(
+        c,
+        wharf_api_types::spec::Change::UpsertService {
+          pins: None,
+          commit: None,
+          migrate: None,
+          ..
+        } | wharf_api_types::spec::Change::UpsertEdgeApp { .. }
+      )
+    })
+  {
     let writes = desired.writes_from(&current);
     if !writes.is_empty()
       && writes.iter().all(|write| match write {
@@ -1281,6 +1283,20 @@ async fn make_plan_scoped(
             .zip(desired.services.get(name))
             .is_some_and(|(old, new)| {
               crate::service_monitor::config_only(old, new)
+            })
+        }
+        Write::Upsert { kind, name, .. } if kind == KIND_EDGE => {
+          current
+            .edge_apps
+            .get(name)
+            .zip(desired.edge_apps.get(name))
+            .is_some_and(|(old, new)| {
+              let mut stripped = new.clone();
+              stripped
+                .spec
+                .primary_domain
+                .clone_from(&old.spec.primary_domain);
+              old != new && &stripped == old
             })
         }
         _ => false,

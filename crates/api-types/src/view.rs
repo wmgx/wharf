@@ -864,6 +864,9 @@ pub struct RouteView {
   /// 当前生效入口是备用网关。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub on_backup: bool,
+  /// 是否为所属服务的主域名。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub primary: bool,
 }
 
 #[derive(

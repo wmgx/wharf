@@ -3087,31 +3087,34 @@ async fn list_routes(
   }
   let snap = snapshot::load(&s.db).await?;
   let net = snap.net(&snap.world);
-  Ok(Json(
-    snap
-      .world
-      .routes
-      .iter()
-      .filter(|(_, route)| {
-        auth.services.as_ref().is_none_or(|allowed| {
-          crate::token_scope::route_spec_in_scope(
-            allowed,
-            &route.spec,
-          )
-        })
+  let mut views: Vec<RouteView> = snap
+    .world
+    .routes
+    .iter()
+    .filter(|(_, route)| {
+      auth.services.as_ref().is_none_or(|allowed| {
+        crate::token_scope::route_spec_in_scope(allowed, &route.spec)
       })
-      .filter_map(|(h, _)| views::route_view(&snap, &net, h))
-      .map(|mut view| {
-        wharf_api_types::filter_note(
-          &mut view.note,
-          &mut view.has_sealed_note,
-          auth.human,
-        );
-        view
-      })
-      .filter(|v| matches_route(&q, v))
-      .collect(),
-  ))
+    })
+    .filter_map(|(h, _)| views::route_view(&snap, &net, h))
+    .map(|mut view| {
+      wharf_api_types::filter_note(
+        &mut view.note,
+        &mut view.has_sealed_note,
+        auth.human,
+      );
+      view
+    })
+    .filter(|v| matches_route(&q, v))
+    .collect();
+  if q.service.is_some() {
+    views.sort_by(|a, b| {
+      b.primary
+        .cmp(&a.primary)
+        .then_with(|| a.spec.hostname.cmp(&b.spec.hostname))
+    });
+  }
+  Ok(Json(views))
 }
 
 // ACCOUNTS

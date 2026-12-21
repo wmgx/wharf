@@ -1245,6 +1245,7 @@ function DomainDetailContent({
                 <h1 className="text-page font-semibold tracking-tight font-mono break-all">
                   {route.spec.hostname}
                 </h1>
+                {route.primary && <Tag tone="info">主域名</Tag>}
                 <StatusBadge tone={diagTone}>{diagText}</StatusBadge>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">

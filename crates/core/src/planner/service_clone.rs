@@ -183,6 +183,7 @@ pub(crate) async fn plan(
   let mut spec = row.spec.clone();
   spec.server = to.into();
   spec.display_name = None;
+  spec.primary_domain = None;
   spec.stopped = true;
   spec.backup = None;
   spec.crash_guard = false;

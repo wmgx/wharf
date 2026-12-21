@@ -13,6 +13,7 @@ import { useStatus } from "@/status";
 import { useTheme } from "@/theme";
 import type { NetworkView, Status } from "@/types";
 import { hopOf } from "@/components/hop";
+import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import { pairs } from "./model";
 
 const COL = 200;
@@ -162,7 +163,7 @@ function build(status: Status, net: NetworkView | null): { nodes: Node[]; edges:
       id,
       type: "box",
       position: { x: base + 20 + (k % 3) * COL, y: -110 - Math.floor(k / 3) * 70 },
-      data: { kind: "域名", name: r.spec.hostname, cls: "route", to: r.spec.service ? `/services/${r.spec.service}` : undefined },
+      data: { kind: r.primary ? "主域名" : "域名", name: r.spec.hostname, cls: "route", to: r.spec.service ? `/services/${r.spec.service}` : undefined },
     });
     if (!r.gateway) return;
     edges.push({
@@ -326,8 +327,14 @@ function NodePanel({ status, sel, onClose }: { status: Status; sel: string; onCl
   } else if (kind === "svc") {
     const s = status.services.find((x) => x.name === name);
     if (!s) return null;
-    rows = [["所在", s.spec.server], ["状态", serviceTone(s).text]];
+    const primaryRoute = serviceRegularRoutes(status, s)[0];
+    rows = [
+      ["所在", s.spec.server],
+      ["状态", serviceTone(s).text],
+      ...(primaryRoute ? [[primaryRoute.primary ? "主域名" : "域名", primaryRoute.spec.hostname] as [string, string]] : []),
+    ];
     to = `/services/${encodeURIComponent(name)}`;
+    url = primaryRoute?.url;
   } else if (kind === "gw") {
     const g = status.gateways.find((x) => x.name === name);
     if (!g) return null;

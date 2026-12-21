@@ -635,3 +635,241 @@ async fn display_metadata_edit_is_config_only_and_keeps_deploy_hash()
   assert_eq!(merged.group.as_deref(), Some("门户"));
   assert!(merged.hidden);
 }
+
+#[tokio::test]
+async fn primary_domain_config_only_validation_and_route_cleanup() {
+  let state = state();
+  let spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": { "image": "nginx:latest" },
+    "ports": [{ "name": "web", "container": 80, "host": 8080 }]
+  }))
+  .unwrap();
+  let other_spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": { "image": "nginx:latest" },
+    "ports": [{ "name": "web", "container": 80, "host": 8081 }]
+  }))
+  .unwrap();
+  let gw: wharf_api_types::spec::GatewaySpec =
+    serde_json::from_value(json!({
+      "kind": "caddy",
+      "server": "s1",
+      "default": true
+    }))
+    .unwrap();
+  let route_a: wharf_api_types::spec::RouteSpec =
+    serde_json::from_value(json!({
+      "hostname": "a.example.test",
+      "service": "app",
+      "port": "web"
+    }))
+    .unwrap();
+  let route_z: wharf_api_types::spec::RouteSpec =
+    serde_json::from_value(json!({
+      "hostname": "z.example.test",
+      "service": "app",
+      "port": "web"
+    }))
+    .unwrap();
+
+  let mut world = World::default();
+  world.servers.insert(
+    "s1".into(),
+    crate::world::ServerRow {
+      settings: Default::default(),
+      version: 1,
+    },
+  );
+  world.gateways.insert(
+    "edge".into(),
+    crate::world::GatewayRow {
+      spec: gw,
+      version: 1,
+    },
+  );
+  world.services.insert(
+    "app".into(),
+    ServiceRow {
+      frozen_defaults: Default::default(),
+      host_groups: Default::default(),
+      instance_id: "svc_primary".into(),
+      spec: spec.clone(),
+      host_ports: BTreeMap::from([("web".into(), 8080)]),
+      import: None,
+      pins: BTreeMap::from([(
+        "nginx:latest".into(),
+        format!("sha256:{}", "b".repeat(64)),
+      )]),
+      commit: None,
+      version: 1,
+    },
+  );
+  world.services.insert(
+    "other".into(),
+    ServiceRow {
+      frozen_defaults: Default::default(),
+      host_groups: Default::default(),
+      instance_id: "svc_other".into(),
+      spec: other_spec,
+      host_ports: BTreeMap::from([("web".into(), 8081)]),
+      import: None,
+      pins: Default::default(),
+      commit: None,
+      version: 1,
+    },
+  );
+  world.routes.insert(
+    "a.example.test".into(),
+    crate::world::RouteRow {
+      id: "rt_a".into(),
+      spec: route_a,
+      version: 1,
+    },
+  );
+  world.routes.insert(
+    "z.example.test".into(),
+    crate::world::RouteRow {
+      id: "rt_z".into(),
+      spec: route_z.clone(),
+      version: 1,
+    },
+  );
+
+  let writes = world.writes_from(&World::default());
+  state
+    .db
+    .call(move |c| {
+      for write in &writes {
+        crate::db::apply_write(c, write)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  // 1. 设置主域名走配置快路（0 步骤、不改部署哈希）并规范化大小写。
+  let planned = crate::planner::make_plan(
+    &state,
+    PlanRequest {
+      changes: vec![Change::UpsertService {
+        no_defaults: false,
+        pins: None,
+        commit: None,
+        migrate: None,
+        name: "app".into(),
+        spec: ServiceSpec {
+          primary_domain: Some(" Z.Example.Test ".into()),
+          ..spec.clone()
+        },
+        adopt: None,
+      }],
+      ..PlanRequest::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(planned.plan.items.len(), 1);
+  assert_eq!(planned.plan.items[0].layer, Layer::Config);
+  assert!(planned.steps.is_empty());
+  let writes = planned.writes;
+  state
+    .db
+    .call(move |c| {
+      for write in &writes {
+        crate::db::apply_write(c, write)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let snap = crate::snapshot::load(&state.db).await.unwrap();
+  let net = snap.net(&snap.world);
+  assert_eq!(
+    snap.world.services["app"].spec.primary_domain.as_deref(),
+    Some("z.example.test")
+  );
+  assert!(
+    crate::views::route_view(&snap, &net, "z.example.test")
+      .unwrap()
+      .primary
+  );
+  assert!(
+    !crate::views::route_view(&snap, &net, "a.example.test")
+      .unwrap()
+      .primary
+  );
+
+  // 2. 回滚保留主域名；非法主域名（不存在或指向别的服务）被拒绝。
+  let merged = crate::rollback::merge_settings(
+    spec.clone(),
+    &snap.world.services["app"].spec,
+    &mut Vec::new(),
+  );
+  assert_eq!(
+    merged.primary_domain.as_deref(),
+    Some("z.example.test")
+  );
+
+  let mut invalid = snap.world.clone();
+  invalid
+    .apply_changes(&[Change::UpsertService {
+      no_defaults: false,
+      pins: None,
+      commit: None,
+      migrate: None,
+      name: "other".into(),
+      spec: ServiceSpec {
+        primary_domain: Some("z.example.test".into()),
+        ..invalid.services["other"].spec.clone()
+      },
+      adopt: None,
+    }])
+    .unwrap();
+  assert!(invalid.validate().is_err());
+
+  // 3. 删除主域名路由或把主域名改指别的服务时，自动清空原服务的 primary_domain。
+  let mut removed = snap.world.clone();
+  removed
+    .apply_changes(&[Change::RemoveRoute {
+      hostname: "z.example.test".into(),
+    }])
+    .unwrap();
+  removed.validate().unwrap();
+  assert_eq!(removed.services["app"].spec.primary_domain, None);
+
+  let mut retargeted = snap.world.clone();
+  retargeted
+    .apply_changes(&[Change::UpsertRoute {
+      spec: wharf_api_types::spec::RouteSpec {
+        service: "other".into(),
+        ..route_z
+      },
+      basic_auth: None,
+    }])
+    .unwrap();
+  retargeted.validate().unwrap();
+  assert_eq!(retargeted.services["app"].spec.primary_domain, None);
+
+  // 4. 多域名服务引用 SELF_DOMAIN 时优先解析到主域名，且改主域名不走 config_only。
+  let mut self_ref_world = snap.world.clone();
+  let app_row = self_ref_world.services.get_mut("app").unwrap();
+  app_row.spec.self_refs = true;
+  app_row
+    .spec
+    .env
+    .insert("PUBLIC_HOST".into(), "[[SELF_DOMAIN]]".into());
+  let (yaml, _) = crate::snapshot::service_resolved(
+    &self_ref_world,
+    &net,
+    "app",
+    &BTreeMap::new(),
+  )
+  .unwrap();
+  assert!(yaml.contains("z.example.test"));
+  let before_self = self_ref_world.services["app"].clone();
+  let mut after_self = before_self.clone();
+  after_self.spec.primary_domain = Some("a.example.test".into());
+  assert!(!config_only(&before_self, &after_self));
+}

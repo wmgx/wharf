@@ -29,6 +29,7 @@ import { api, usePoll } from "@/api";
 import { useActions, useArmed } from "@/components/actions";
 import { AppSidebar, type NavItem } from "@/components/AppSidebar";
 import { useIssues } from "@/components/issues";
+import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import { Button } from "@/components/ui/button";
 import {
   CommandDialog,
@@ -519,24 +520,30 @@ export function AppShell({
           <CommandGroup heading="服务">
             {services.map((s) => {
               const img = "image" in s.spec.source ? s.spec.source.image : "";
+              const svcRoutes = serviceRegularRoutes(status, s);
+              const primaryHost = svcRoutes[0]?.spec.hostname;
               return (
                 <CommandItem
                   key={s.name}
-                  value={`服务 ${s.name} ${s.spec.display_name ?? ""} ${s.spec.group ?? ""} ${img} ${s.spec.server}`}
+                  value={`服务 ${s.name} ${s.spec.display_name ?? ""} ${s.spec.group ?? ""} ${img} ${s.spec.server} ${svcRoutes.map((r) => r.spec.hostname).join(" ")}`}
                   onSelect={() => jump(`/services/${encodeURIComponent(s.name)}`)}
                 >
-                  <Box className="size-3.5 mr-2" />
+                  <Box className="size-3.5 mr-2 shrink-0" />
                   <span className="font-mono">{s.name}</span>
-                  <span className="ml-2 text-xs text-muted-foreground">{s.spec.server}</span>
+                  {primaryHost && (
+                    <span className="ml-2 truncate font-mono text-xs text-muted-foreground">{primaryHost}</span>
+                  )}
+                  <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">{s.spec.server}</span>
                 </CommandItem>
               );
             })}
           </CommandGroup>
           <CommandGroup heading="域名">
             {routes.map((r) => (
-              <CommandItem key={r.spec.hostname} value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""}`} onSelect={() => jump(`/domains/${encodeURIComponent(r.spec.hostname)}`)}>
-                <Globe className="size-3.5 mr-2" />
-                <span className="font-mono">{r.spec.hostname}</span>
+              <CommandItem key={r.spec.hostname} value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""} ${r.primary ? "主域名" : ""}`} onSelect={() => jump(`/domains/${encodeURIComponent(r.spec.hostname)}`)}>
+                <Globe className="size-3.5 mr-2 shrink-0" />
+                <span className="truncate font-mono">{r.spec.hostname}</span>
+                {r.primary && <span className="ml-2 shrink-0 text-xs text-primary">主域名</span>}
               </CommandItem>
             ))}
           </CommandGroup>

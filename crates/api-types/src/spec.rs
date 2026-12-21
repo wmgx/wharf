@@ -494,6 +494,9 @@ pub struct ServiceSpec {
   pub group: Option<String>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub hidden: bool,
+  /// 主域名：服务有多个域名时优先展示的域名。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub primary_domain: Option<String>,
 }
 
 #[derive(
@@ -2341,6 +2344,9 @@ pub struct EdgeAppSpec {
   /// 绑定的自定义域名，不经过网关。Worker 的 DNS 由 Cloudflare 管；Pages 由 Wharf 写 CNAME。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub domains: Vec<String>,
+  /// 主域名：边缘应用绑定多个自定义域名时优先展示的域名。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub primary_domain: Option<String>,
   /// Worker 子路径路由匹配模式（如 `example.test/api/*`），走标准 plan/apply 管理；仅 Worker 支持。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub routes: Vec<String>,
