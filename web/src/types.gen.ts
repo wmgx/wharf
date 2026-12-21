@@ -1,18 +1,6 @@
 // 自动生成，不要手改。
 // 重新生成：cargo run -q -p wharf-cli -- schema web | node web/scripts/gen-types.mjs > web/src/types.gen.ts
 
-export interface AccessLogEntry {
-  client_ip: string;
-  duration_ms: number;
-  host: string;
-  method: string;
-  path: string;
-  query: string;
-  size: number;
-  status: number;
-  ts: string;
-}
-
 export interface AccessIpHostCount {
   count: number;
   host: string;
@@ -36,6 +24,18 @@ export interface AccessIpSummary {
    * 窗口内该 IP 的总请求次数（未知时为 0）。
    */
   total: number;
+}
+
+export interface AccessLogEntry {
+  client_ip: string;
+  duration_ms: number;
+  host: string;
+  method: string;
+  path: string;
+  query: string;
+  size: number;
+  status: number;
+  ts: string;
 }
 
 export interface AccessLogsResult {
@@ -250,6 +250,8 @@ export interface AlertHistoryView {
   title: string;
 }
 
+export type AlertLevel = "urgent" | "digest";
+
 /**
  * 告警结构化现场（随正在触发告警和历史记录一起返回）。
  */
@@ -290,112 +292,6 @@ export interface AlertOffenderIp {
    */
   total: number;
 }
-
-/**
- * 自动封禁整体配置。
- */
-export interface AutoBanConfig {
-  /**
-   * 单 IP 高频 401/403 自动封禁。
-   */
-  http_401_403: AutoBanRuleConfig;
-  /**
-   * 登录/门禁防爆破（login_lockout）重复触发升级为网关封禁。
-   */
-  login_lockout: AutoBanRuleConfig;
-  /**
-   * 生效中的自动封禁条数上限（默认 200）。
-   */
-  max_active_bans: number;
-  /**
-   * 扫描器（block_scanners）高频命中自动封禁。
-   */
-  scanner: AutoBanRuleConfig;
-  /**
-   * 手动配置的“永不自动封禁”白名单（支持 IP、CIDR 或 `@server:<服务器>`）。
-   */
-  whitelist: string[];
-}
-
-/**
- * 一条自动封禁处置或观察建议记录。
- */
-export interface AutoBanEventView {
-  /**
-   * `ban` | `suggest` | `skipped_protected` | `skipped_limit`
-   */
-  action: string;
-  at: number;
-  ban_id?: string | null;
-  hits: number;
-  hosts?: string[];
-  id: number;
-  ip: string;
-  reason?: string;
-  rule_id: string;
-  scope_kind: IpBanScopeKind;
-  scope_target?: string;
-  total: number;
-  ttl_secs?: number | null;
-}
-
-/**
- * 自动封禁规则的运行模式。
- */
-export type AutoBanMode = "off" | "suggest" | "auto";
-
-/**
- * 单条自动封禁规则的参数。
- */
-export interface AutoBanRuleConfig {
-  /**
-   * 首次封禁时长（秒）。
-   */
-  ban_ttl_secs: number;
-  /**
-   * 单 IP 异常请求占比下限（0..=100；401/403 规则使用）。
-   */
-  min_error_pct: number;
-  /**
-   * 单 IP 在统计窗口内最少命中次数。
-   */
-  min_hits: number;
-  mode: AutoBanMode;
-  /**
-   * 24 小时内重复触发升级后的封禁时长（秒）。
-   */
-  repeat_ttl_secs: number;
-  scope: AutoBanScopePolicy;
-  /**
-   * 统计时间窗口（分钟）。
-   */
-  window_mins: number;
-}
-
-/**
- * 自动封禁作用域策略。
- */
-export type AutoBanScopePolicy = "adaptive" | "route" | "global";
-
-/**
- * `GET /api/ip-acl/auto-ban` 返回视图。
- */
-export interface AutoBanView {
-  active_auto_bans: number;
-  config: AutoBanConfig;
-  protected_sources: string[];
-  recent_events: AutoBanEventView[];
-}
-
-/**
- * 加入自动封禁白名单请求（可选同时解除一条封禁）。
- */
-export interface AutoBanWhitelistRequest {
-  entry: string;
-  unban_id?: string | null;
-}
-
-export type AlertLevel = "urgent" | "digest";
 
 /**
  * `PUT /api/alerts/{id}`：只改给了的字段。`reset` 恢复默认值。
@@ -635,6 +531,101 @@ export interface AuditEntry {
   path: string;
   source: string | null;
   status: number | null;
+}
+
+/**
+ * 自动封禁整体配置。
+ */
+export interface AutoBanConfig {
+  http_401_403: AutoBanRuleConfig;
+  login_lockout: AutoBanRuleConfig;
+  /**
+   * 生效中的自动封禁条数上限（默认 200）。
+   */
+  max_active_bans: number;
+  scanner: AutoBanRuleConfig;
+  /**
+   * 手动配置的“永不自动封禁”白名单（支持 IP、CIDR 或 `@server:<服务器>`）。
+   */
+  whitelist: string[];
+}
+
+/**
+ * 一条自动封禁处置或观察建议记录。
+ */
+export interface AutoBanEventView {
+  /**
+   * `ban` | `suggest` | `skipped_protected` | `skipped_limit`
+   */
+  action: string;
+  at: number;
+  ban_id?: string | null;
+  hits: number;
+  hosts?: string[];
+  id: number;
+  ip: string;
+  reason?: string;
+  rule_id: string;
+  scope_kind: IpBanScopeKind;
+  scope_target?: string;
+  total: number;
+  ttl_secs?: number | null;
+}
+
+/**
+ * 自动封禁规则的运行模式。
+ */
+export type AutoBanMode = "off" | "suggest" | "auto";
+
+/**
+ * 单条自动封禁规则的参数。
+ */
+export interface AutoBanRuleConfig {
+  /**
+   * 首次封禁时长（秒）。
+   */
+  ban_ttl_secs: number;
+  /**
+   * 单 IP 异常请求占比下限（0..=100；401/403 规则使用）。
+   */
+  min_error_pct: number;
+  /**
+   * 单 IP 在统计窗口内最少命中次数。
+   */
+  min_hits: number;
+  mode: AutoBanMode;
+  /**
+   * 24 小时内重复触发升级后的封禁时长（秒）。
+   */
+  repeat_ttl_secs: number;
+  scope: AutoBanScopePolicy;
+  /**
+   * 统计时间窗口（分钟）。
+   */
+  window_mins: number;
+}
+
+/**
+ * 自动封禁作用域策略。
+ */
+export type AutoBanScopePolicy = "adaptive" | "route" | "global";
+
+/**
+ * `GET /api/ip-acl/auto-ban` 返回视图。
+ */
+export interface AutoBanView {
+  active_auto_bans: number;
+  config: AutoBanConfig;
+  protected_sources: string[];
+  recent_events: AutoBanEventView[];
+}
+
+/**
+ * 加入自动封禁白名单请求（可选同时解除一条封禁）。
+ */
+export interface AutoBanWhitelistRequest {
+  entry: string;
+  unban_id?: string | null;
 }
 
 export type AutoUpdatePolicy = "digest" | "patch" | "minor";
