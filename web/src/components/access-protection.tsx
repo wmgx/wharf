@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useActions } from "@/components/actions";
-import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
-import { ErrorNote } from "@/components/common";
+import { AuthFields, authReady, formatBasicAuth } from "@/components/basic-auth";
 import { Field, KvRows, Picker } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -28,13 +27,12 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
   );
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<unknown>(null);
   const [skipPaths, setSkipPaths] = useState((route.spec.sso?.skip_paths ?? []).join("\n"));
   const [dropLogin, setDropLogin] = useState(false);
   const [isPublic, setIsPublic] = useState(!!route.spec.sso?.public);
   const publicLogin = (gateMode === "login" || gateMode === "oidc") && isPublic;
   const redirectList = redirects.split("\n").map((p) => p.trim()).filter(Boolean);
+  const trimmedHeader = userHeader.trim();
   const bearerInvalid = bearerRows.some((r) => Boolean(r.key.trim()) !== Boolean(r.value.trim()));
   const bearerClients = Object.fromEntries(
     bearerRows
@@ -97,27 +95,25 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
         {route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && <label className="flex items-center gap-2 text-sm"><Checkbox checked={dropLogin} onCheckedChange={(v) => setDropLogin(v === true)} />登录步骤会被删掉</label>}
         <DialogFooter>
           <Button variant="ghost" onClick={() => onClose()}>取消</Button>
-          <Button disabled={saving || gateway?.spec.kind === "cloudflare_tunnel" || (protection === "gate" && !!route.spec.redirect) || (protection === "bearer" && (!!route.spec.redirect || bearerInvalid)) || (protection === "basic" && !authReady(user, password)) || (protection === "gate" && gateMode === "oidc" && !redirectList.length) || (route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && !dropLogin)} onClick={async () => {
-            setSaving(true); setSaveError(null);
-            try {
-              if (protection === "basic") await saveAuth(route.spec.hostname, user, password);
-              setPassword(""); onClose();
-              actions.plan({
-                title: `修改 ${route.spec.hostname} 的访问保护`,
-                changes: [{
-                  op: "upsert_route",
-                  spec: {
-                    ...route.spec,
-                    auth: protection === "basic",
-                    sso: protection === "gate" ? { mode: gateMode, login: gateMode === "login" ? route.spec.sso?.login : undefined, header: gateMode === "header" ? userHeader : undefined, oidc: gateMode === "oidc" ? { redirect_uris: redirectList } : undefined, trust_internal: !publicLogin && trustInternal, skip_paths: publicLogin ? [] : skipPaths.split("\n").map((p) => p.trim()).filter(Boolean), public: publicLogin || undefined } : undefined,
-                    oidc_bearer: protection === "bearer" ? { passthrough: bearerPassthrough, clients: bearerClients } : undefined,
-                  },
-                }],
-              });
-            } catch (e) { setSaveError(e); } finally { setSaving(false); }
+          <Button disabled={gateway?.spec.kind === "cloudflare_tunnel" || (protection === "gate" && !!route.spec.redirect) || (protection === "bearer" && (!!route.spec.redirect || bearerInvalid)) || (protection === "basic" && !authReady(user, password)) || (protection === "gate" && gateMode === "header" && !trimmedHeader) || (protection === "gate" && gateMode === "oidc" && !redirectList.length) || (route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && !dropLogin)} onClick={() => {
+            const basicAuth = protection === "basic" ? formatBasicAuth(user, password) : undefined;
+            setPassword("");
+            onClose();
+            actions.plan({
+              title: `修改 ${route.spec.hostname} 的访问保护`,
+              changes: [{
+                op: "upsert_route",
+                spec: {
+                  ...route.spec,
+                  auth: protection === "basic",
+                  sso: protection === "gate" ? { mode: gateMode, login: gateMode === "login" ? route.spec.sso?.login : undefined, header: gateMode === "header" ? trimmedHeader : undefined, oidc: gateMode === "oidc" ? { redirect_uris: redirectList } : undefined, trust_internal: !publicLogin && trustInternal, skip_paths: publicLogin ? [] : skipPaths.split("\n").map((p) => p.trim()).filter(Boolean), public: publicLogin || undefined } : undefined,
+                  oidc_bearer: protection === "bearer" ? { passthrough: bearerPassthrough, clients: bearerClients } : undefined,
+                },
+                basic_auth: basicAuth,
+              }],
+            });
           }}>预览改动</Button>
         </DialogFooter>
-        <ErrorNote error={saveError} />
       </DialogContent>
     </Dialog>
   );

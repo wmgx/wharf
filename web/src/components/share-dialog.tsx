@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useActions } from "@/components/actions";
-import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
-import { ErrorNote } from "@/components/common";
+import { AuthFields, authReady, formatBasicAuth } from "@/components/basic-auth";
 import { Field, Picker, Segmented } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -19,8 +18,6 @@ export function ShareDialog({ service, open, onClose }: { service: string; open:
   const [protection, setProtection] = useState<"none" | "basic" | "gate">("none");
   const [user, setUser] = useState("guest");
   const [password, setPassword] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<unknown>(null);
   const candidates = (status?.gateways ?? []).filter((g) => g.spec.kind === "caddy" && g.spec.tls !== "off");
   const gateways = (status?.gateways ?? []).filter((g) => g.spec.kind === "caddy" && (g.spec.wildcard ?? []).length > 0);
   const selected = gateways.find((g) => g.name === gateway) ?? gateways.find((g) => g.spec.default) ?? gateways[0];
@@ -28,17 +25,21 @@ export function ShareDialog({ service, open, onClose }: { service: string; open:
   const suffix = zones.includes(zone) ? zone : zones[0];
   const ports = (status?.services.find((s) => s.name === service)?.spec.ports ?? []).filter((p) => !p.udp);
   const selectedPort = ports.find((p) => p.name === port)?.name ?? ports[0]?.name;
-  const submit = async () => {
+  const submit = () => {
     if (!selected || !suffix) return;
     const label = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => "0123456789abcdefghijklmnopqrstuvwxyz"[b % 36]).join("");
     const hostname = `${label}.${suffix}`;
     const basic = protection === "basic";
-    setSaving(true); setFailure(null);
-    try { if (basic) await saveAuth(hostname, user, password); }
-    catch (e) { setFailure(e); return; }
-    finally { setSaving(false); }
+    const basicAuth = basic ? formatBasicAuth(user, password) : undefined;
     setPassword("");
-    actions.plan({ title: `分享 ${service}`, changes: [{ op: "upsert_route", spec: { hostname, service, port: selectedPort, gateway: selected.name, expires_at: Date.now() + Number(ttl), auth: basic, sso: protection === "gate" ? { mode: "gate" } : undefined } }] });
+    actions.plan({
+      title: `分享 ${service}`,
+      changes: [{
+        op: "upsert_route",
+        spec: { hostname, service, port: selectedPort, gateway: selected.name, expires_at: Date.now() + Number(ttl), auth: basic, sso: protection === "gate" ? { mode: "gate" } : undefined },
+        basic_auth: basicAuth,
+      }],
+    });
     onClose();
   };
   if (setting) return <WildcardDialog gateways={candidates} title="设置分享域名" initialPrefix="s" onDone={onClose} onClose={() => setSetting(false)} />;
@@ -67,10 +68,9 @@ export function ShareDialog({ service, open, onClose }: { service: string; open:
           <Picker id="share-port" value={selectedPort ?? ""} options={ports.map((p) => ({ value: p.name, label: p.name }))} onChange={setPort} />
         </Field>}
       </div>
-      <ErrorNote error={failure} />
       <DialogFooter>
         <Button variant="ghost" onClick={onClose}>取消</Button>
-        <Button disabled={!selected || saving || (protection === "basic" && !authReady(user, password))} onClick={submit}>{saving ? "保存中…" : "预览改动"}</Button>
+        <Button disabled={!selected || (protection === "basic" && !authReady(user, password))} onClick={submit}>预览改动</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;

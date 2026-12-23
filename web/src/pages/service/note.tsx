@@ -25,11 +25,20 @@ export function ResourceNote({
   compact?: boolean;
   title?: string;
 }) {
-  // 保存后先显示本地值，等轮询拿到新数据。
+  // 保存后先显示本地值，等轮询拿到新数据；切换对象时清空避免串显。
   const [saved, setSaved] = useState<string | undefined>(undefined);
   const note = saved ?? value ?? "";
   const { plain, sealed } = vault.splitNote(note);
   const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    setSaved(undefined);
+    setEditing(false);
+  }, [path]);
+
+  useEffect(() => {
+    if (saved !== undefined && value === saved) setSaved(undefined);
+  }, [saved, value]);
 
   const wrap = (body: React.ReactNode) =>
     title ? (

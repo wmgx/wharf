@@ -10,6 +10,8 @@ let copyService;
 let composeMod;
 let servicePreset;
 let observeLogs;
+let vaultMod;
+let apiMod;
 let ApiError;
 
 before(async () => {
@@ -19,15 +21,17 @@ before(async () => {
     resolve: { alias: { "@": resolve("src") } },
     server: { middlewareMode: true, hmr: false, watch: null },
   });
-  [planFlow, coreRollback, copyService, composeMod, servicePreset, observeLogs, { ApiError }] = await Promise.all([
+  [planFlow, coreRollback, copyService, composeMod, servicePreset, observeLogs, vaultMod, apiMod] = await Promise.all([
     vite.ssrLoadModule("/src/lib/planFlowState.ts"),
     vite.ssrLoadModule("/src/lib/coreRollback.ts"),
     vite.ssrLoadModule("/src/lib/copyService.ts"),
     vite.ssrLoadModule("/src/lib/compose.ts"),
     vite.ssrLoadModule("/src/lib/servicePreset.ts"),
     vite.ssrLoadModule("/src/lib/observeLogsState.ts"),
+    vite.ssrLoadModule("/src/lib/vault.ts"),
     vite.ssrLoadModule("/src/api.ts"),
   ]);
+  ApiError = apiMod.ApiError;
 });
 
 after(async () => {
@@ -488,4 +492,51 @@ test("多服务日志清空保持为空，切换组合拉取失败时不展示�
   const cache = { key: keyAB, data: { logs: "svc-a ok" } };
   assert.equal(observeLogs.getVisibleMultiLogs(cache, keyAB)?.logs, "svc-a ok");
   assert.equal(observeLogs.getVisibleMultiLogs(cache, keyCD), null);
+});
+
+test("vault 分块 base64 编码大内容不栈溢出且可无损还原", () => {
+  const raw = new Uint8Array(256 * 1024);
+  for (let i = 0; i < raw.length; i++) raw[i] = (i * 31) & 0xff;
+  const encoded = vaultMod.bytesToBase64(raw);
+  const decoded = Uint8Array.from(Buffer.from(encoded, "base64"));
+  assert.equal(decoded.length, raw.length);
+  assert.deepEqual(decoded, raw);
+});
+
+test("followLogs 遇 401 触发登录失效并停止重连，遇 403/404 静默停止", async () => {
+  const origFetch = globalThis.fetch;
+  let unauthorized = 0;
+  apiMod.setUnauthorizedHandler(() => {
+    unauthorized += 1;
+  });
+  try {
+    let calls401 = 0;
+    globalThis.fetch = async () => {
+      calls401 += 1;
+      return new Response("unauthorized", { status: 401 });
+    };
+    const states401 = [];
+    const stop401 = apiMod.followLogs("/api/services/s1/logs/stream", () => {}, (s) => states401.push(s));
+    await new Promise((r) => setTimeout(r, 20));
+    stop401();
+    assert.equal(calls401, 1);
+    assert.equal(unauthorized, 1);
+    assert.deepEqual(states401, [false]);
+
+    let calls404 = 0;
+    globalThis.fetch = async () => {
+      calls404 += 1;
+      return new Response("not found", { status: 404 });
+    };
+    const states404 = [];
+    const stop404 = apiMod.followLogs("/api/services/s1/logs/stream", () => {}, (s) => states404.push(s));
+    await new Promise((r) => setTimeout(r, 20));
+    stop404();
+    assert.equal(calls404, 1);
+    assert.equal(unauthorized, 1);
+    assert.deepEqual(states404, [false]);
+  } finally {
+    globalThis.fetch = origFetch;
+    apiMod.setUnauthorizedHandler(() => {});
+  }
 });

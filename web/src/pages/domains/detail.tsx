@@ -55,6 +55,7 @@ function formatAgo(at: unknown): string | null {
 function DomainHealthChain({ route, status }: { route: RouteView; status: Status }) {
   const { guardedNavigate } = useShell();
   const { refresh } = useStatus();
+  const liveGateway = route.live_gateway ?? route.gateway;
   const diagnosis = diagnosisOf(status, route.spec.hostname);
   const checks = diagnosis?.checks ?? [];
   const firstFail = checks.find((c) => c.status === "bad") ?? checks.find((c) => c.status === "warn");
@@ -137,9 +138,9 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
   };
 
   const fallbackSteps = [
-    { layer: "dns", label: "DNS", subject: route.gateway ?? "—" },
+    { layer: "dns", label: "DNS", subject: liveGateway ?? "—" },
     { layer: "cert", label: "证书", subject: "—" },
-    { layer: "gateway", label: "入口", subject: route.gateway ?? "—" },
+    { layer: "gateway", label: "入口", subject: liveGateway ?? "—" },
     { layer: "link", label: "到服务", subject: route.spec.service ?? "—" },
     { layer: "container", label: "容器", subject: "—" },
   ];
@@ -297,14 +298,14 @@ function DomainHealthChain({ route, status }: { route: RouteView; status: Status
           </div>
           <div className="text-muted-foreground break-words">{curCheck.detail}</div>
           <div className="flex flex-wrap gap-2 pt-1">
-            {curCheck.layer === "gateway" && route.gateway && (
+            {curCheck.layer === "gateway" && liveGateway && (
               <Button
                 type="button"
                 variant="outline"
                 size="xs"
-                onClick={() => guardedNavigate(`/gateways/${encodeURIComponent(route.gateway!)}`)}
+                onClick={() => guardedNavigate(`/gateways/${encodeURIComponent(liveGateway)}`)}
               >
-                查看入口 {route.gateway}
+                查看入口 {liveGateway}
               </Button>
             )}
             {(curCheck.layer === "container" || curCheck.layer === "link") && route.spec.service && (
@@ -427,8 +428,9 @@ function DomainDetailContent({
 
   const [logStatus, setLogStatus] = useState<"" | "401,403" | "429" | "4xx" | "5xx">("");
   const [quickBan, setQuickBan] = useState<QuickBanTarget | null>(null);
-  const gwBase = route.gateway
-    ? `/api/gateways/${encodeURIComponent(route.gateway)}`
+  const liveGateway = route.live_gateway ?? route.gateway;
+  const gwBase = liveGateway
+    ? `/api/gateways/${encodeURIComponent(liveGateway)}`
     : null;
   const gwAccessPath =
     (tab === "logs" || tab === "overview") && gwBase
@@ -472,6 +474,7 @@ function DomainDetailContent({
   const [dialog, setDialog] = useState<"target" | "path" | "caddy" | null>(null);
 
   const savedGw = status.gateways.find((g) => g.name === route.gateway);
+  const liveGw = status.gateways.find((g) => g.name === liveGateway) ?? savedGw;
   const selectedGw = status.gateways.find((g) => g.name === gw);
   const tunnel = selectedGw?.spec.kind === "cloudflare_tunnel";
   const choices = status.gateways.filter((g) => g.spec.server !== selectedGw?.spec.server);
@@ -643,7 +646,7 @@ function DomainDetailContent({
       <div className={fullPage ? "lg:col-span-2 min-w-0 space-y-4" : "space-y-4"}>
         <DomainHealthChain route={route} status={status} />
 
-        {!cert && savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" && (
+        {!cert && liveGw?.spec.kind === "caddy" && (liveGw.spec.tls ?? "auto") === "auto" && (
           <CertProgress hostname={route.spec.hostname} />
         )}
 
@@ -669,7 +672,7 @@ function DomainDetailContent({
           </div>
         </Card>
 
-        {route.gateway && (
+        {liveGateway && (
           <Card className="gap-0">
             <div className="flex items-center justify-between px-5 pt-4 pb-2">
               <h2 className="text-title font-semibold">最近访问</h2>
@@ -736,20 +739,35 @@ function DomainDetailContent({
                 [
                   "入口",
                   route.gateway ? (
-                    <Link
-                      className="font-mono text-meta hover:underline"
-                      to={`/gateways/${encodeURIComponent(route.gateway)}`}
-                    >
-                      {route.gateway}
-                      {route.spec.backup_gateway ? ` / 备 ${route.spec.backup_gateway}` : ""}
-                    </Link>
+                    <span className="inline-flex flex-wrap items-center justify-end gap-1 font-mono text-meta">
+                      <Link
+                        className="hover:underline"
+                        to={`/gateways/${encodeURIComponent(route.gateway)}`}
+                      >
+                        {route.gateway}
+                      </Link>
+                      {route.spec.backup_gateway && (
+                        <>
+                          <span className="text-muted-foreground">/ 备</span>
+                          <Link
+                            className="hover:underline"
+                            to={`/gateways/${encodeURIComponent(route.spec.backup_gateway)}`}
+                          >
+                            {route.spec.backup_gateway}
+                          </Link>
+                        </>
+                      )}
+                      {route.on_backup && liveGateway && (
+                        <Tag tone="info">当前走 {liveGateway}</Tag>
+                      )}
+                    </span>
                   ) : (
                     "-"
                   ),
                 ],
                 [
                   "网关类型",
-                  savedGw?.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy",
+                  liveGw?.spec.kind === "cloudflare_tunnel" ? "Cloudflare 隧道" : "Caddy",
                 ],
                 ["走法", hopOf(route, status).text],
                 [
@@ -758,7 +776,7 @@ function DomainDetailContent({
                     <span className={days < 14 ? "text-warning" : ""}>
                       剩 {days} 天（{new Date(cert).toLocaleDateString("zh-CN")}）
                     </span>
-                  ) : savedGw?.spec.kind === "caddy" && (savedGw.spec.tls ?? "auto") === "auto" ? (
+                  ) : liveGw?.spec.kind === "caddy" && (liveGw.spec.tls ?? "auto") === "auto" ? (
                     "申请中或未检测到"
                   ) : (
                     "-"
@@ -792,11 +810,11 @@ function DomainDetailContent({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-muted-foreground">
-            {route.gateway
-              ? `来自网关 ${route.gateway} 的访问日志（host=${route.spec.hostname}）`
+            {liveGateway
+              ? `来自网关 ${liveGateway} 的访问日志（host=${route.spec.hostname}）`
               : "当前路由未绑定网关"}
           </span>
-          {route.gateway && (
+          {liveGateway && (
             <Segmented
               value={logStatus}
               onChange={(v) => setLogStatus(v as "" | "401,403" | "429" | "4xx" | "5xx")}
@@ -810,7 +828,7 @@ function DomainDetailContent({
             />
           )}
         </div>
-        {route.gateway && (
+        {liveGateway && (
           <Button type="button" variant="outline" size="xs" onClick={refreshLogs}>
             <RefreshCwIcon className="size-3" />
             刷新

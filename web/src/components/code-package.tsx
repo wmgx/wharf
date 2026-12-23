@@ -43,11 +43,13 @@ export function CodePackageField({
   const servers = status?.servers ?? [];
   const [how, setHow] = useState<How>(initial ? "dir" : "zip");
   const [server, setServer] = useState(initial?.server ?? "");
-  const [path, setPath] = useState(initial?.path ?? "/");
+  const [path, setPath] = useState(initial?.path ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const chosen = server || serverOptions(servers)[0]?.value || "";
   const hostOk = !!servers.find((s) => s.name === chosen)?.settings.host_terminal;
+  const cleanPath = path.trim().replace(/\/+$/, "");
+  const canPackDir = cleanPath.startsWith("/");
 
   const run = async (fn: () => Promise<CodePackage>) => {
     setBusy(true);
@@ -71,9 +73,8 @@ export function CodePackageField({
 
   const fromDir = () =>
     run(async () => {
-      const p = await api.post<{ sha256: string; size: number; files: number }>(`/api/servers/${encodeURIComponent(chosen)}/pack`, { path, service });
-      const clean = path.replace(/\/+$/, "");
-      return { ...p, label: `${chosen}:${clean}`, stem: clean.split("/").pop() ?? "" };
+      const p = await api.post<{ sha256: string; size: number; files: number }>(`/api/servers/${encodeURIComponent(chosen)}/pack`, { path: cleanPath, service });
+      return { ...p, label: `${chosen}:${cleanPath}`, stem: cleanPath.split("/").pop() ?? "" };
     });
 
   return (
@@ -116,7 +117,7 @@ export function CodePackageField({
           ) : (
             <Notice kind="warn">这台服务器没有开启宿主机访问。到"服务器详情 → 设置"打开"允许从页面打开宿主机终端"。</Notice>
           )}
-          <Button variant="outline" className="w-fit" disabled={busy || !hostOk || !path.startsWith("/")} onClick={fromDir}>
+          <Button variant="outline" className="w-fit" disabled={busy || !hostOk || !canPackDir} onClick={fromDir}>
             <ArrowUpIcon />
             打包这个目录
           </Button>
@@ -144,7 +145,7 @@ export function CodePackageField({
 function DirBrowser({ server, path, onPath }: { server: string; path: string; onPath: (p: string) => void }) {
   const [entries, setEntries] = useState<string[] | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const dir = path.endsWith("/") ? path : path.slice(0, path.lastIndexOf("/") + 1) || "/";
+  const dir = !path.trim() ? "/" : path.endsWith("/") ? path : path.slice(0, path.lastIndexOf("/") + 1) || "/";
 
   useEffect(() => {
     let stop = false;

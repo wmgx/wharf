@@ -1,10 +1,12 @@
 import { ConfirmDialog, Tip } from "@/components/kit";
 import { PencilIcon, PlusIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError, usePoll } from "@/api";
-import Terminal from "@/components/Terminal";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
+
+const Terminal = lazy(() => import("@/components/Terminal"));
 
 interface HostSession {
   name: string;
@@ -118,7 +120,9 @@ export function HostSessions({ server }: { server: string }) {
   return (
     <div>
       <ConfirmDialog open={closing !== null} title={`结束「${label(closing ?? DEFAULT)}」？`} onCancel={() => setClosing(null)} onConfirm={() => closing && close(closing)}>里面还在运行的程序会一起结束。</ConfirmDialog>
-      <Terminal key={active} name={server} target="host" session={active} headerExtra={sessionTabs} onConnected={refresh} />
+      <Suspense fallback={<Skeleton className="h-80 rounded-xl" />}>
+        <Terminal key={active} name={server} target="host" session={active} headerExtra={sessionTabs} onConnected={refresh} />
+      </Suspense>
     </div>
   );
 }

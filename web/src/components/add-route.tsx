@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useActions } from "@/components/actions";
-import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
-import { toast } from "sonner";
+import { AuthFields, authReady, formatBasicAuth } from "@/components/basic-auth";
 import { EntryField, useEntry } from "@/components/entry";
 import { DomainChips, Field, Picker } from "@/components/fields";
 import { TargetFields, targetError, type Target } from "@/components/target-fields";
@@ -36,22 +35,16 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
   const [tunnel, setTunnel] = useState(false);
   const [internalWanted, setInternal] = useState(false);
   const [setPrimary, setSetPrimary] = useState(false);
-  const canSetPrimary = Boolean(targetSvc && existingRouteCount > 0 && !hostname.trim().includes("*"));
+  const normalizedHost = hostname.trim().replace(/\.+$/, "").toLowerCase();
+  const canSetPrimary = Boolean(targetSvc && existingRouteCount > 0 && !normalizedHost.includes("*"));
   const internal = internalWanted && !entry.tunnel;
   const auth = protection === "basic" && !entry.tunnel;
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
   const suffixes = [...new Set(status?.routes.map((r) => r.spec.hostname.split(".").slice(1).join(".")).filter(Boolean))];
-  const submit = async () => {
-    const host = hostname.trim().toLowerCase();
-    if (auth) {
-      try {
-        await saveAuth(host, user, password);
-      } catch (e) {
-        toast.error("登录账号保存失败", { description: (e as Error).message });
-        return;
-      }
-    }
+  const submit = () => {
+    const host = normalizedHost;
+    const basicAuth = auth ? formatBasicAuth(user, password) : undefined;
     setPassword("");
     onClose();
     setHostname("");
@@ -64,7 +57,11 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
     const { gateway, changes } = entry.resolve();
     const nextChanges: Change[] = [
       ...changes,
-      { op: "upsert_route", spec: { hostname: host, ...(current.kind === "service" ? { service: current.service, port: current.port } : { service: "", upstream: current.upstream.trim() }), gateway, internal: internal || undefined, auth: auth || undefined, sso: protection === "gate" && !entry.tunnel ? { mode: "gate" } : undefined, link: tunnel ? "tunnel" : undefined } },
+      {
+        op: "upsert_route",
+        spec: { hostname: host, ...(current.kind === "service" ? { service: current.service, port: current.port } : { service: "", upstream: current.upstream.trim() }), gateway, internal: internal || undefined, auth: auth || undefined, sso: protection === "gate" && !entry.tunnel ? { mode: "gate" } : undefined, link: tunnel ? "tunnel" : undefined },
+        basic_auth: basicAuth,
+      },
     ];
     if (canSetPrimary && setPrimary && targetSvc) {
       nextChanges.push({
@@ -133,7 +130,7 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
             <Button variant="ghost" onClick={onClose}>
               取消
             </Button>
-            <Button disabled={!!targetError(current, services) || !hostname.trim() || !entry.ready || (auth && !authReady(user, password))} onClick={submit}>
+            <Button disabled={!!targetError(current, services) || !normalizedHost || !entry.ready || (auth && !authReady(user, password))} onClick={submit}>
               预览改动
             </Button>
           </div>
