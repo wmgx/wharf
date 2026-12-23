@@ -411,13 +411,13 @@ async fn pump_tail_ws(
       _ = &mut deadline => break,
       msg = ws.next() => match msg {
         Some(Ok(Message::Text(text))) => {
-          for line in format_tail_event_at(&text, json_mode, offset) {
+          for line in format_tail_event(&text, json_mode, offset) {
             let _ = tx.try_send(line);
           }
         }
         Some(Ok(Message::Binary(bytes))) => {
           if let Ok(text) = std::str::from_utf8(&bytes) {
-            for line in format_tail_event_at(text, json_mode, offset) {
+            for line in format_tail_event(text, json_mode, offset) {
               let _ = tx.try_send(line);
             }
           }
@@ -435,16 +435,8 @@ async fn pump_tail_ws(
   Ok(())
 }
 
-fn default_offset() -> FixedOffset {
-  FixedOffset::east_opt(8 * 3600).expect("东八区偏移有效")
-}
-
-/// 将一条 Cloudflare Workers Tail JSON 事件格式化为输出行（已脱敏，默认东八区）。
-pub fn format_tail_event(raw: &str, json_mode: bool) -> Vec<String> {
-  format_tail_event_at(raw, json_mode, default_offset())
-}
-
-fn format_tail_event_at(
+/// 将一条 Cloudflare Workers Tail JSON 事件格式化为输出行（已脱敏）。
+pub fn format_tail_event(
   raw: &str,
   json_mode: bool,
   offset: FixedOffset,
@@ -534,6 +526,10 @@ mod tests {
   use super::*;
   use serde_json::json;
 
+  fn default_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("东八区偏移有效")
+  }
+
   #[test]
   fn tail_formats_request_cron_and_redacts_secrets() {
     let secret = "super-secret-tail-token-123".to_string();
@@ -594,7 +590,8 @@ mod tests {
       "logs": []
     })
     .to_string();
-    let cron_lines = format_tail_event(&cron_event, false);
+    let cron_lines =
+      format_tail_event(&cron_event, false, default_offset());
     assert_eq!(cron_lines.len(), 1);
     assert!(cron_lines[0].contains("cron \"*/5 * * * *\" (ok)"));
   }
