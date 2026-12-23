@@ -1,5 +1,5 @@
 import { ApiError } from "@/api";
-import type { Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, Run, ServiceAction, UndoStatusView } from "@/types";
 
 /** 续跑会换执行编号，配置和反向变更仍归属原计划。 */
 export function undoBlocked(planId: string, undo: UndoStatusView): string | null {
@@ -41,20 +41,32 @@ export interface PlanFlowDeps {
   listRecentRuns: (limit?: number) => Promise<Run[]>;
 }
 
+/** 当前是否已有进行中的带保险执行（执行中、待确认、自动回滚中）。 */
+export function isActiveArmed(armed: ArmedApplyView | null | undefined): boolean {
+  return Boolean(
+    armed &&
+      (armed.status === "running" || armed.status === "pending_confirm" || armed.status === "rolling_back"),
+  );
+}
+
 /** 计算当前计划的高风险确认需求与防失联保护状态。 */
 export function computePlanProtection(
   plan: Plan | null,
   isProtected: boolean,
   allowArmed: boolean,
   armedOpt: boolean,
+  hasActiveArmed = false,
 ) {
   const needs = plan?.needs_confirm ?? [];
   const hasIrreversible = (plan?.items ?? []).some((it) =>
     (it.impacts ?? []).some((k) => k === "remove" || k === "data_loss" || k === "overwrite"),
   );
-  const canArm = isProtected || (allowArmed && !hasIrreversible);
-  const useArmed = isProtected || (canArm && armedOpt);
-  return { needs, hasIrreversible, canArm, useArmed };
+  const required = isProtected || Boolean(plan?.require_armed);
+  const planCanArm = typeof plan?.can_arm === "boolean" ? plan.can_arm : !hasIrreversible;
+  const canArm = required || (allowArmed && planCanArm);
+  const armedBlockedByActive = !required && canArm && hasActiveArmed;
+  const useArmed = required || (canArm && !armedBlockedByActive && armedOpt);
+  return { needs, hasIrreversible, required, canArm, armedBlockedByActive, useArmed };
 }
 
 /** 备注相对当前已预览计划是否发生变更（含新增、修改与清空）。 */
@@ -68,7 +80,7 @@ export function createReplanResetState(nextPlan: Plan, isProtected: boolean) {
   return {
     plan: nextPlan,
     confirmed: new Set<string>(),
-    armedOpt: isProtected,
+    armedOpt: isProtected || Boolean(nextPlan.require_armed),
     stage: "review" as const,
     replanNotice: "已按新备注重新生成计划，请重新核对风险后再执行",
   };
@@ -141,6 +153,7 @@ export async function executeApplyFlow(params: {
   isProtected: boolean;
   allowArmed: boolean;
   armedOpt: boolean;
+  hasActiveArmed?: boolean;
   buildPlanBody: (trimmedNote?: string) => PlanReqBody;
   deps: PlanFlowDeps;
   onStarted?: (runId: string) => void;
@@ -152,6 +165,7 @@ export async function executeApplyFlow(params: {
     isProtected,
     allowArmed,
     armedOpt,
+    hasActiveArmed = false,
     buildPlanBody,
     deps,
     onStarted,
@@ -170,7 +184,7 @@ export async function executeApplyFlow(params: {
     }
   }
 
-  const { useArmed } = computePlanProtection(plan, isProtected, allowArmed, armedOpt);
+  const { useArmed } = computePlanProtection(plan, isProtected, allowArmed, armedOpt, hasActiveArmed);
   const payload = buildApplyPayload(plan, confirmed, useArmed);
   const submittedPlanId = payload.plan_id;
 

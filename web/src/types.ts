@@ -457,6 +457,8 @@ export interface Plan {
   needs_host?: string[];
   needs_confirm?: string[];
   suggest?: string[];
+  can_arm?: boolean;
+  require_armed?: boolean;
 }
 
 export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {
@@ -801,8 +803,24 @@ export interface CoreRollbackPreview {
   target_image?: string | null;
   target_build?: string | null;
   snapshot_id?: string | null;
+  restore_db?: boolean;
   blockers?: string[];
   warnings?: string[];
+}
+
+export interface CoreRollbackRequest {
+  to_tag?: string;
+  snapshot_id?: string;
+  restore_db?: boolean;
+  skip_snapshot?: boolean;
+  dry_run?: boolean;
+}
+
+export interface CoreRollbackResult {
+  image: string;
+  started: boolean;
+  snapshot_restored?: string | null;
+  pre_rollback_snapshot?: string | null;
 }
 
 export interface EventWebhookView {

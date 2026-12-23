@@ -1,9 +1,10 @@
 import { toast } from "sonner";
 import { api } from "@/api";
-import type { Run } from "@/types";
+import type { CoreRollbackRequest, CoreRollbackResult, Run } from "@/types";
 
 /** 刷新前记下新构建号，刷新后提示一次。 */
 const UPGRADED_KEY = "wharf.upgraded";
+const ROLLED_BACK_KEY = "wharf.rolled_back";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,16 +57,68 @@ export async function upgradeWharf() {
   }
 }
 
-/** 页面加载时调用：刚升级完就提示一次。 */
-export function announceUpgrade() {
-  let build: string | null = null;
+/**
+ * 回退控制面到上一版或指定镜像标签；可选在停机窗口同步恢复数据库热快照。
+ */
+export async function rollbackWharf(
+  req: CoreRollbackRequest,
+  targetBuild?: string | null,
+): Promise<boolean> {
+  const id = toast.loading("正在准备回退控制面");
   try {
-    build = sessionStorage.getItem(UPGRADED_KEY);
+    const before = await api.get<{ build: string }>("/api/version");
+    const r = await api.post<CoreRollbackResult>("/api/upgrade/rollback", req);
+    if (!r.started) {
+      toast.success("控制面已在目标镜像", { id, description: r.image });
+      return true;
+    }
+    toast.loading("控制面正在回退重启", {
+      id,
+      description: r.snapshot_restored ? `同步恢复热快照 ${r.snapshot_restored}` : r.image,
+    });
+    let sawDisconnect = false;
+    for (let i = 0; i < 60; i++) {
+      await sleep(3000);
+      const now = await api.get<{ build: string }>("/api/version").catch(() => {
+        sawDisconnect = true;
+        return null;
+      });
+      if (
+        now &&
+        (now.build !== before.build ||
+          (sawDisconnect && (!targetBuild || now.build === targetBuild)))
+      ) {
+        try {
+          sessionStorage.setItem(ROLLED_BACK_KEY, now.build);
+        } catch {
+          // 存不了就不提示，不影响回退。
+        }
+        location.reload();
+        return true;
+      }
+    }
+    toast.error("控制面没有完成回退切换", { id, description: "接班容器会自动保留原控制面" });
+    return false;
+  } catch (e) {
+    toast.error("回退控制面失败", { id, description: (e as Error).message });
+    return false;
+  }
+}
+
+/** 页面加载时调用：刚升级或回退完就提示一次。 */
+export function announceUpgrade() {
+  let upgraded: string | null = null;
+  let rolledBack: string | null = null;
+  try {
+    upgraded = sessionStorage.getItem(UPGRADED_KEY);
     sessionStorage.removeItem(UPGRADED_KEY);
+    rolledBack = sessionStorage.getItem(ROLLED_BACK_KEY);
+    sessionStorage.removeItem(ROLLED_BACK_KEY);
   } catch {
     return;
   }
-  if (build) toast.success(`已升级到构建 ${build}`, { description: "agent 一分钟后逐台升级" });
+  if (upgraded) toast.success(`已升级到构建 ${upgraded}`, { description: "agent 一分钟后逐台升级" });
+  if (rolledBack) toast.success(`控制面已回退到构建 ${rolledBack}`);
 }
 
 export interface VersionView {

@@ -2,6 +2,7 @@ import { useActions, useArmed } from "@/components/actions";
 import { ArrowLeftIcon, CheckIcon, CircleIcon, EllipsisIcon, LoaderIcon, MinusIcon, RotateCwIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { CreatePrice, RotatePrice } from "@/components/CloudPrice";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import {
   computePlanProtection,
   createReplanResetState,
   executeApplyFlow,
+  isActiveArmed,
   isNoteDirty,
   isTimeoutOrNetworkError,
   nextPollDelayMs,
@@ -23,7 +25,8 @@ import {
   type PlanReqBody,
 } from "@/lib/planFlowState";
 import { cn } from "@/lib/utils";
-import type { Change, CloudPlanAction, Plan, PlanDetail, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
+import { useStatus } from "@/status";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
 
@@ -101,7 +104,7 @@ export function PlanFlow({
   cloud,
   serviceAction,
   runId,
-  allowArmed = false,
+  allowArmed = true,
   onStarted,
   onFinished,
   onBack,
@@ -124,6 +127,8 @@ export function PlanFlow({
   onClose?: () => void;
 }) {
   const actions = useActions();
+  const { armed, refreshArmed } = useArmed();
+  const { refresh: refreshStatus } = useStatus();
   const nav = useNavigate();
   const mobile = useIsMobile();
   const [stage, setStage] = useState<Stage>(runId ? "running" : preparedPlan ? "review" : "planning");
@@ -141,7 +146,7 @@ export function PlanFlow({
   const [noteText, setNoteText] = useState(preparedPlan?.note ?? "");
   const [applying, setApplying] = useState(false);
   const isProtected = Boolean(protection);
-  const [armedOpt, setArmedOpt] = useState(isProtected);
+  const [armedOpt, setArmedOpt] = useState(isProtected || Boolean(preparedPlan?.require_armed));
   const started = useRef(false);
   const finishedNotifiedRef = useRef<Set<string>>(new Set());
   const onStartedRef = useRef(onStarted);
@@ -170,6 +175,7 @@ export function PlanFlow({
     setRunPollError(null);
     if (next.status !== "running") {
       setStage("done");
+      refreshArmed();
       if (!finishedNotifiedRef.current.has(next.run_id)) {
         finishedNotifiedRef.current.add(next.run_id);
         onFinishedRef.current?.(next);
@@ -177,7 +183,7 @@ export function PlanFlow({
     } else {
       setStage("running");
     }
-  }, []);
+  }, [refreshArmed]);
 
   const requestPlan = useCallback(async (note?: string) => {
     setStage("planning");
@@ -194,6 +200,7 @@ export function PlanFlow({
         : await api.planReq(buildPlanBody(note));
       setPlan(next);
       setNoteText(next.note ?? "");
+      setArmedOpt(isProtected || Boolean(next.require_armed));
       setStage("review");
     } catch (e) {
       setError(e);
@@ -245,7 +252,15 @@ export function PlanFlow({
   }, [activeRunId, stage, pollNonce, applyRunSnapshot]);
 
   const noteDirty = isNoteDirty(plan, noteText);
-  const { needs, canArm, useArmed } = computePlanProtection(plan, isProtected, allowArmed, armedOpt);
+  const hasActiveArmed = isActiveArmed(armed);
+  const effectiveAllowArmed = allowArmed && !undoPlanId;
+  const { needs, required, canArm, armedBlockedByActive, useArmed: useArmedPlan } = computePlanProtection(
+    plan,
+    isProtected,
+    effectiveAllowArmed,
+    armedOpt,
+    hasActiveArmed,
+  );
   const allConfirmed = needs.every((a) => confirmed.has(a));
   const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
@@ -260,8 +275,9 @@ export function PlanFlow({
         noteText,
         confirmed,
         isProtected,
-        allowArmed,
+        allowArmed: effectiveAllowArmed,
         armedOpt,
+        hasActiveArmed,
         buildPlanBody,
         deps: {
           planReq: api.planReq,
@@ -269,7 +285,10 @@ export function PlanFlow({
           getRun: api.run,
           listRecentRuns: (limit = 20) => api.get<Run[]>(`/api/runs?limit=${limit}`),
         },
-        onStarted: (id) => onStartedRef.current?.(id),
+        onStarted: (id) => {
+          refreshArmed();
+          onStartedRef.current?.(id);
+        },
       });
 
       switch (outcome.kind) {
@@ -387,39 +406,50 @@ export function PlanFlow({
           {(undoPlanId || preparedPlan) && plan.note && (
             <div className="text-xs text-muted-foreground">{plan.note}</div>
           )}
-          {plan.items.length > 0 && !undoPlanId && !preparedPlan && (
+          {plan.items.length > 0 && !undoPlanId && (!preparedPlan || canArm) && (
             <div className="space-y-3 pt-1">
-              {noteOpen || noteText ? (
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">变更备注（选填，写入审计日志）</label>
-                  <Textarea
-                    rows={2}
-                    value={noteText}
-                    onChange={(e) => setNoteText(e.target.value)}
-                    placeholder="记录本次修改原因"
-                    className="text-xs resize-y"
-                  />
-                </div>
-              ) : (
-                <button type="button" onClick={() => setNoteOpen(true)} className="text-xs text-primary hover:underline cursor-pointer">
-                  + 添加备注（写入审计日志）
-                </button>
+              {!preparedPlan && (
+                noteOpen || noteText ? (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-muted-foreground">变更备注（选填，写入审计日志）</label>
+                    <Textarea
+                      rows={2}
+                      value={noteText}
+                      onChange={(e) => setNoteText(e.target.value)}
+                      placeholder="记录本次修改原因"
+                      className="text-xs resize-y"
+                    />
+                  </div>
+                ) : (
+                  <button type="button" onClick={() => setNoteOpen(true)} className="text-xs text-primary hover:underline cursor-pointer">
+                    + 添加备注（写入审计日志）
+                  </button>
+                )
               )}
 
               {canArm && (
                 <div className="rounded-lg border border-warning/40 bg-warning/5 p-3 text-xs space-y-2">
                   <div className="flex items-center gap-2 font-medium text-foreground">
                     <ShieldAlertIcon className="size-4 text-warning shrink-0" />
-                    <span>{isProtected ? "防失联保护（强制开启）" : "带保险执行（可选）"}</span>
+                    <span>{required ? "防失联保护（强制开启）" : "带保险执行（可选）"}</span>
                   </div>
                   <p className="text-muted-foreground">
-                    执行后 3 分钟内若未「确认保留」或发生断连，系统将自动回滚本次改动。
+                    执行后 3 分钟内未「确认保留」或发生断连，系统将自动回滚本次改动。
                   </p>
-                  {!isProtected && (
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <Checkbox checked={armedOpt} onCheckedChange={(v) => setArmedOpt(v === true)} />
+                  {!required && (
+                    <label className={cn("flex items-center gap-2", armedBlockedByActive ? "opacity-60 cursor-not-allowed" : "cursor-pointer")}>
+                      <Checkbox
+                        checked={!armedBlockedByActive && armedOpt}
+                        disabled={armedBlockedByActive}
+                        onCheckedChange={(v) => setArmedOpt(v === true)}
+                      />
                       <span>开启 3 分钟防失联自动回滚</span>
                     </label>
+                  )}
+                  {(armedBlockedByActive || (required && hasActiveArmed)) && armed && (
+                    <p className="text-warning">
+                      当前已有进行中的带保险变更（{armed.run_id}），需先确认保留或回滚。
+                    </p>
                   )}
                 </div>
               )}
@@ -435,6 +465,15 @@ export function PlanFlow({
         </p>
       )}
       {run && <RunView run={run} />}
+      {(stage === "running" || stage === "done") && armed && ((run?.run_id && armed.run_id === run.run_id) || (plan?.plan_id && armed.plan_id === plan.plan_id)) && (
+        <PlanArmedPanel
+          armed={armed}
+          onRefresh={() => {
+            refreshArmed();
+            refreshStatus();
+          }}
+        />
+      )}
         </div>
       </div>
 
@@ -462,7 +501,7 @@ export function PlanFlow({
                     ? "确认回滚"
                     : forceRemove
                       ? "确认强制移除"
-                      : useArmed
+                      : useArmedPlan
                         ? "带保险执行"
                         : needs.length
                           ? "确认并执行"
@@ -537,6 +576,110 @@ export function PlanFlow({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function PlanArmedPanel({ armed, onRefresh }: { armed: ArmedApplyView; onRefresh: () => void }) {
+  const actions = useActions();
+  const [left, setLeft] = useState(armed.remaining_secs ?? 0);
+  const [busy, setBusy] = useState<"confirm" | "rollback" | null>(null);
+
+  useEffect(() => {
+    setLeft(armed.remaining_secs ?? 0);
+    if (armed.status !== "pending_confirm") return;
+    const timer = window.setInterval(() => setLeft((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearInterval(timer);
+  }, [armed.remaining_secs, armed.status, armed.run_id]);
+
+  const confirm = async () => {
+    setBusy("confirm");
+    try {
+      await api.confirmArmed(armed.run_id);
+      onRefresh();
+    } catch (e) {
+      toast.error(`确认保留失败：${(e as Error).message}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const rollback = async () => {
+    setBusy("rollback");
+    try {
+      await api.rollbackArmed(armed.run_id, "页面手动回滚");
+      onRefresh();
+    } catch (e) {
+      toast.error(`回滚失败：${(e as Error).message}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const tone =
+    armed.status === "confirmed"
+      ? "border-success/40 bg-success/5"
+      : armed.status === "rollback_failed"
+        ? "border-destructive/40 bg-destructive/5"
+        : armed.status === "rolled_back"
+          ? "border-border bg-muted/40"
+          : "border-warning/40 bg-warning/5";
+
+  return (
+    <div className={cn("rounded-lg border p-3 text-xs space-y-2", tone)}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 font-medium text-foreground">
+          <ShieldAlertIcon className="size-4 text-warning shrink-0" />
+          <span>
+            {armed.status === "pending_confirm"
+              ? "待确认变更"
+              : armed.status === "running"
+                ? "带保险变更执行中"
+                : armed.status === "confirmed"
+                  ? "已确认保留"
+                  : armed.status === "rolling_back"
+                    ? "正在自动回滚"
+                    : armed.status === "rolled_back"
+                      ? "已回滚"
+                      : "自动回滚失败"}
+          </span>
+        </div>
+        <span className="font-mono text-muted-foreground">{armed.run_id}</span>
+      </div>
+      {armed.status === "pending_confirm" && (
+        <p className="text-muted-foreground">
+          剩余{" "}
+          <span className="tabular-nums text-warning font-medium">
+            {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+          </span>{" "}
+          内未确认保留将自动回滚。
+        </p>
+      )}
+      {armed.status === "rollback_failed" && armed.rollback_error && (
+        <p className="text-destructive">{armed.rollback_error}</p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {armed.status === "pending_confirm" && (
+          <>
+            <Button type="button" size="xs" disabled={busy !== null} onClick={confirm}>
+              {busy === "confirm" ? "确认中…" : "确认保留"}
+            </Button>
+            <Button type="button" size="xs" variant="outline" disabled={busy !== null} onClick={rollback}>
+              {busy === "rollback" ? "回滚中…" : "立即回滚"}
+            </Button>
+          </>
+        )}
+        {armed.rollback_run_id && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => actions.view(armed.rollback_run_id!, "自动回滚记录")}
+          >
+            查看回滚记录
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

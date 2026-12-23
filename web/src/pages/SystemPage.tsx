@@ -31,7 +31,8 @@ import { ConfirmDialog, Facts } from "@/components/kit";
 import { LogTextBox } from "@/components/LogTextBox";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
-import { checkUpdate, type VersionView } from "@/components/upgrade";
+import { checkUpdate, rollbackWharf, type VersionView } from "@/components/upgrade";
+import { buildCoreRollbackPreviewPath, buildCoreRollbackRequest } from "@/lib/coreRollback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -139,7 +140,7 @@ function CoreTab({
     error: preError,
     refresh: refreshPreflight,
   } = usePoll<UpgradePreflightView>("/api/upgrade/preflight", 30000);
-  const { data: rollback } = usePoll<CoreRollbackPreview>("/api/upgrade/rollback", 60000);
+  const { data: rollback, refresh: refreshRollback } = usePoll<CoreRollbackPreview>("/api/upgrade/rollback", 60000);
   const { data: coreKey } = usePoll<CoreKeyView>("/api/core/key", 60000);
   const { data: backup, error: backupErr, refresh: refreshBackup } = usePoll<CoreBackupView>("/api/core-backup", 30000);
   const { data: snapshots, error: snapErr, refresh: refreshSnaps } = usePoll<CoreSnapshotsView>("/api/core/snapshots", 30000);
@@ -169,6 +170,80 @@ function CoreTab({
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPass, setExportPass] = useState("");
   const [exportBusy, setExportBusy] = useState(false);
+
+  // 控制面回退弹窗状态
+  const [rbOpen, setRbOpen] = useState(false);
+  const [rbTag, setRbTag] = useState("");
+  const [rbRestoreDb, setRbRestoreDb] = useState(false);
+  const [rbSnapshot, setRbSnapshot] = useState("");
+  const [rbPreview, setRbPreview] = useState<CoreRollbackPreview | null>(null);
+  const [rbLoading, setRbLoading] = useState(false);
+  const [rbErr, setRbErr] = useState<unknown>(null);
+  const [rbBusy, setRbBusy] = useState(false);
+
+  const openRollback = () => {
+    setRbTag("");
+    setRbRestoreDb(false);
+    setRbSnapshot(rollback?.snapshot_id ?? "");
+    setRbPreview(rollback ?? null);
+    setRbErr(null);
+    setRbOpen(true);
+  };
+
+  useEffect(() => {
+    if (!rbOpen) return;
+    let cancelled = false;
+    setRbLoading(true);
+    setRbErr(null);
+    const delay = rbTag.trim() ? 250 : 0;
+    const timer = window.setTimeout(async () => {
+      try {
+        const path = buildCoreRollbackPreviewPath({
+          toTag: rbTag,
+          restoreDb: rbRestoreDb,
+          snapshotId: rbSnapshot,
+        });
+        const next = await api.get<CoreRollbackPreview>(path);
+        if (cancelled) return;
+        setRbPreview(next);
+        if (rbRestoreDb && !rbSnapshot && next.snapshot_id) {
+          setRbSnapshot(next.snapshot_id);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setRbPreview(null);
+          setRbErr(e);
+        }
+      } finally {
+        if (!cancelled) setRbLoading(false);
+      }
+    }, delay);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [rbOpen, rbTag, rbRestoreDb, rbSnapshot]);
+
+  const confirmRollback = async () => {
+    if (rbBusy || rbLoading || !rbPreview?.can_rollback) return;
+    setRbBusy(true);
+    try {
+      const req = buildCoreRollbackRequest(
+        { toTag: rbTag, restoreDb: rbRestoreDb, snapshotId: rbSnapshot },
+        rbPreview.snapshot_id,
+      );
+      const ok = await rollbackWharf(req, rbPreview.target_build);
+      if (ok) {
+        setRbOpen(false);
+        refreshRollback();
+        refreshPreflight();
+        refreshVersion();
+        refreshSnaps();
+      }
+    } finally {
+      setRbBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!backup?.retention) return;
@@ -533,6 +608,10 @@ function CoreTab({
                 升级控制面
               </Button>
             )}
+            <Button type="button" variant="outline" size="sm" onClick={openRollback}>
+              <RotateCcwIcon className="size-3.5" />
+              回退控制面
+            </Button>
             {selectedAgents.length > 0 && (
               <Button type="button" size="sm" variant="outline" onClick={upgradeSelectedAgents}>
                 升级已选节点 ({selectedAgents.length})
@@ -770,6 +849,113 @@ function CoreTab({
       />
 
       {/* 导出灾备包 */}
+      <Dialog open={rbOpen} onOpenChange={(o) => !rbBusy && setRbOpen(o)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>回退控制面</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 text-body">
+            <Facts
+              items={[
+                [
+                  "当前版本",
+                  <span className="font-mono text-xs">
+                    {rbPreview?.current_version ?? version?.version ?? "-"}（{rbPreview?.current_build ?? version?.build ?? "-"}）
+                  </span>,
+                ],
+                [
+                  "目标镜像",
+                  <span className="font-mono text-xs break-all">
+                    {rbPreview?.target_image ?? "-"}
+                  </span>,
+                ],
+                [
+                  "目标构建",
+                  <span className="font-mono text-xs">{rbPreview?.target_build ?? "-"}</span>,
+                ],
+                [
+                  "控制面节点",
+                  <span className="font-mono text-xs">{rbPreview?.core_server ?? "-"}</span>,
+                ],
+              ]}
+            />
+            <Field label="镜像标签（留空回退上一版）" htmlFor="core-rb-tag">
+              <Input
+                id="core-rb-tag"
+                className="font-mono text-xs"
+                placeholder="sha-abc1234"
+                value={rbTag}
+                disabled={rbBusy}
+                onChange={(e) => setRbTag(e.target.value)}
+              />
+            </Field>
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
+              <Checkbox
+                checked={rbRestoreDb}
+                disabled={rbBusy}
+                onCheckedChange={(v) => {
+                  const next = v === true;
+                  setRbRestoreDb(next);
+                  if (next && !rbSnapshot) {
+                    const fallback = rbPreview?.snapshot_id ?? rollback?.snapshot_id ?? snapshots?.snapshots?.[0]?.id ?? "";
+                    if (fallback) setRbSnapshot(fallback);
+                  }
+                }}
+              />
+              <span>同步恢复升级前数据库热快照</span>
+            </label>
+            {rbRestoreDb && (
+              <Field label="数据库热快照" htmlFor="core-rb-snap">
+                <AppSelect
+                  id="core-rb-snap"
+                  disabled={rbBusy}
+                  value={rbSnapshot || rbPreview?.snapshot_id || ""}
+                  onValueChange={setRbSnapshot}
+                  placeholder="无可用热快照"
+                  className="w-full"
+                  options={[
+                    ...(snapshots?.snapshots ?? []).map((s) => ({
+                      value: s.id,
+                      label: s.id,
+                      hint: `${s.trigger} · ${ago(s.created_at)}`,
+                    })),
+                    ...(rbPreview?.snapshot_id &&
+                    !(snapshots?.snapshots ?? []).some((s) => s.id === rbPreview.snapshot_id)
+                      ? [{ value: rbPreview.snapshot_id, label: rbPreview.snapshot_id }]
+                      : []),
+                  ]}
+                />
+              </Field>
+            )}
+            <ErrorNote error={rbErr} />
+            {!!rbPreview?.blockers?.length && (
+              <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
+                {rbPreview.blockers.join("；")}
+              </div>
+            )}
+            {!!rbPreview?.warnings?.length && (
+              <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
+                {rbPreview.warnings.join("；")}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" disabled={rbBusy} onClick={() => setRbOpen(false)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={rbBusy || rbLoading || !rbPreview?.can_rollback}
+              onClick={() => void confirmRollback()}
+            >
+              {rbBusy ? "回退中…" : rbLoading ? "检查中…" : "确认回退"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={exportOpen} onOpenChange={setExportOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>

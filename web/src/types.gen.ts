@@ -3200,6 +3200,10 @@ export interface Plan {
    * plan 时读到的资源版本。apply 时任何一个变了都拒绝执行。
    */
   base_versions: Record<string, number>;
+  /**
+   * 本次计划是否支持带保险执行（`confirm_within_secs`）。
+   */
+  can_arm: boolean;
   created_at: string;
   /**
    * 过期后不能 apply，需要重新 plan。
@@ -3228,6 +3232,10 @@ export interface Plan {
    */
   notes?: PlanNote[];
   plan_id: string;
+  /**
+   * 本次计划是否必须带保险执行（高危保护操作）。
+   */
+  require_armed?: boolean;
   service_action?: PlannedServiceAction | null;
   status: PlanStatus;
   /**
