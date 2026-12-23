@@ -4136,6 +4136,9 @@ async fn make_plan(
     &mut plan,
     &visible_routes,
   );
+  if auth.services.is_some() {
+    plan.can_arm = false;
+  }
   if query.brief() {
     planner::compact_plan(&mut plan);
   }

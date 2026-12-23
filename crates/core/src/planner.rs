@@ -2214,6 +2214,19 @@ pub(crate) fn finish_plan(
       account_refs,
     )
   };
+  let require_armed = !b.items.is_empty()
+    && b
+      .steps
+      .iter()
+      .any(|entry| matches!(entry.step, Step::Protected { .. }));
+  let can_arm = require_armed
+    || (!b.items.is_empty()
+      && crate::armed_apply::plan_supports_armed(
+        &snap.world,
+        &writes,
+        &b.steps,
+        b.force_remove.is_some(),
+      ));
   let now = Utc::now();
   let plan = Plan {
     plan_id,
@@ -2233,6 +2246,8 @@ pub(crate) fn finish_plan(
       .filter(|n| !n.is_empty())
       .map(|n| n.chars().take(500).collect()),
     notes,
+    can_arm,
+    require_armed,
   };
   Planned {
     force_remove: b.force_remove,
@@ -2478,6 +2493,7 @@ pub(crate) fn append_pubsvc_revoke(
       purge_data: purge_data && binding.kind.has_data_entity(),
     },
   });
+  planned.plan.can_arm = false;
   if needs_confirm && !planned.plan.needs_confirm.contains(&address) {
     planned.plan.needs_confirm.push(address);
     planned.plan.needs_confirm.sort();

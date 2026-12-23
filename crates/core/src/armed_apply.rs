@@ -328,6 +328,32 @@ fn collect_watch_servers(
     .collect()
 }
 
+/// 静态判断该计划是否支持带保险执行（`confirm_within_secs`）。
+/// 与 `apply::start_with_actor`、`prepare_in_tx` 保持同一套判定规则。
+pub(crate) fn plan_supports_armed(
+  before: &World,
+  writes: &[Write],
+  steps: &[StepPlan],
+  has_force_remove: bool,
+) -> bool {
+  if has_force_remove
+    || steps
+      .iter()
+      .any(|entry| matches!(entry.step, Step::Cloud { .. }))
+  {
+    return false;
+  }
+  let undo =
+    crate::undo::build_record(before, writes, steps, "", "", None, 0);
+  if !undo.non_reversible_reasons.is_empty() {
+    return false;
+  }
+  let has_protected = steps
+    .iter()
+    .any(|entry| matches!(entry.step, Step::Protected { .. }));
+  !undo.inverse_changes.is_empty() || has_protected
+}
+
 /// 在 apply 事务内校验并构建 `ArmedRecord`（与配置提交原子落库）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_in_tx(

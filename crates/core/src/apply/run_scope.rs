@@ -128,6 +128,7 @@ pub async fn load_plan_for(
       &routes,
     );
     token_scope::redact_plan_baseline(auth, &mut plan, &routes);
+    plan.can_arm = false;
   }
   // 续跑沿用原计划，只从最新一条执行记录继续。
   let mut detail = PlanDetail {

@@ -471,6 +471,12 @@ pub struct Plan {
   /// 本次计划涉及资源的公开备注（自动带出，不含页面加密内容）。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub notes: Vec<PlanNote>,
+  /// 本次计划是否支持带保险执行（`confirm_within_secs`）。
+  #[serde(default)]
+  pub can_arm: bool,
+  /// 本次计划是否必须带保险执行（高危保护操作）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub require_armed: bool,
 }
 
 #[derive(
