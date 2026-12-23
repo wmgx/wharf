@@ -2,7 +2,7 @@
 //! 登录状态就是页面会话；会话失效后，应用的 refresh token 也一起失效。
 use crate::{
   api::AppError,
-  auth::{Auth, hash_token, new_token},
+  auth::{Auth, new_token},
   db::{self, Db, now_ms, sql_err},
   state::AppState,
 };
@@ -99,6 +99,7 @@ pub(crate) fn fixture_code(insert: bool) -> bool {
         challenge: None,
         scope: String::new(),
         session_hash: "fixture-session".into(),
+        user_sub: None,
         auth_time: 0,
         expires: i64::MAX,
       },
@@ -127,6 +128,7 @@ struct Code {
   challenge: Option<(String, String)>,
   scope: String,
   session_hash: String,
+  user_sub: Option<String>,
   auth_time: i64,
   expires: i64,
 }
@@ -880,7 +882,8 @@ pub async fn authorize(
       ));
     }
   }
-  let Some(user) = crate::login::session_user(&s, &headers).await?
+  let Some(actor) =
+    crate::sso_users::browser_actor(&s, &headers).await?
   else {
     if prompt_none {
       return Ok(fail(
@@ -905,13 +908,45 @@ pub async fn authorize(
       ));
     }
     let next = path.replace("&hop=1", "");
-    return Ok(redirect(&format!(
-      "/login?next={}",
-      urlencoding::encode(&next)
-    )));
+    return Ok(redirect(&crate::sso_users::auth_path(&next)));
   };
-  let hash =
-    hash_token(crate::login::cookie_value(&headers).unwrap());
+  let clean_path = uri
+    .path_and_query()
+    .map(|p| p.as_str().replace("&hop=1", ""))
+    .unwrap_or_default();
+  let (user, hash, user_sub) = match actor {
+    crate::sso_users::GateActor::Admin {
+      username,
+      session_hash,
+    } => (username, session_hash, None),
+    crate::sso_users::GateActor::SsoUser {
+      user: sso_u,
+      session_hash,
+    } => {
+      if !sso_u.allows_oidc(&q.client_id) {
+        if prompt_none {
+          return Ok(fail(
+            "access_denied",
+            "当前登录账号无权访问该 OIDC 应用",
+          ));
+        }
+        ops::record_failure(
+          "authorize",
+          Some(&q.client_id),
+          "access_denied",
+          format!("普通登录账号 {} 不在允许列表内", sso_u.username),
+        );
+        let key = crate::gate::rt_key(&s.db).await?;
+        return Ok(crate::sso_users::forbidden_page(
+          &key,
+          &sso_u.username,
+          &q.client_id,
+          &clean_path,
+        ));
+      }
+      (sso_u.username, session_hash, Some(sso_u.sub))
+    }
+  };
   let now = now_ms() / 1000;
   let info =
     crate::gate::step_up::session_info(&s.db, hash.clone()).await?;
@@ -947,10 +982,6 @@ pub async fn authorize(
         "认证时间已超过 max_age 或需要二次认证，prompt=none 无法交互",
       ));
     }
-    let clean_path = uri
-      .path_and_query()
-      .map(|p| p.as_str().replace("&hop=1", ""))
-      .unwrap_or_default();
     return Ok(redirect(&crate::gate::step_up::step_up_path(
       &clean_path,
     )));
@@ -974,6 +1005,7 @@ pub async fn authorize(
         challenge,
         scope: q.scope.clone(),
         session_hash: hash,
+        user_sub,
         auth_time,
         expires: now + CODE_TTL,
       },
@@ -1088,7 +1120,9 @@ fn refresh_parse(
 struct Identity {
   sub: String,
   username: String,
+  display_name: String,
   email: Option<String>,
+  is_admin: bool,
 }
 
 async fn identity(db: &Db) -> Result<Identity, ApiError> {
@@ -1101,9 +1135,45 @@ async fn identity(db: &Db) -> Result<Identity, ApiError> {
     Ok(Identity {
       sub: db::setting(c, "oidc.sub")?
         .ok_or_else(|| ApiError::internal("OIDC 没有初始化"))?,
+      display_name: username.clone(),
       username,
       email: db::setting(c, "oidc.email")?,
+      is_admin: true,
     })
+  })
+  .await
+}
+
+async fn identity_for_sub(
+  db: &Db,
+  user_sub: Option<&str>,
+  client_id: &str,
+) -> Result<Option<Identity>, ApiError> {
+  let Some(sub) = user_sub else {
+    return Ok(Some(identity(db).await?));
+  };
+  let sub_owned = sub.to_string();
+  let cid = client_id.to_string();
+  db.call(move |c| {
+    let Some(u) = crate::sso_users::lookup_by_sub(c, &sub_owned)?
+    else {
+      return Ok(None);
+    };
+    if !u.enabled || !u.allows_oidc(&cid) {
+      return Ok(None);
+    }
+    let display_name = if u.display_name.is_empty() {
+      u.username.clone()
+    } else {
+      u.display_name
+    };
+    Ok(Some(Identity {
+      sub: u.sub,
+      username: u.username,
+      display_name,
+      email: u.email,
+      is_admin: false,
+    }))
   })
   .await
 }
@@ -1117,7 +1187,7 @@ fn profile(
   let mut out = serde_json::Map::new();
   out.insert("sub".into(), json!(who.sub));
   if has("profile") {
-    out.insert("name".into(), json!(who.username));
+    out.insert("name".into(), json!(who.display_name));
     out.insert("preferred_username".into(), json!(who.username));
   }
   if has("email")
@@ -1127,7 +1197,12 @@ fn profile(
     out.insert("email_verified".into(), json!(true));
   }
   if has("groups") {
-    out.insert("groups".into(), json!(["admin"]));
+    let groups = if who.is_admin {
+      json!(["admin"])
+    } else {
+      json!(["user"])
+    };
+    out.insert("groups".into(), groups);
   }
   out
 }
@@ -1228,10 +1303,11 @@ pub async fn token(
   let has_offline = |scope: &str| {
     scope.split_whitespace().any(|v| v == "offline_access")
   };
-  let (scope, nonce, auth_time, refresh_out): (
+  let (scope, nonce, auth_time, refresh_out, user_sub): (
     String,
     Option<String>,
     i64,
+    Option<String>,
     Option<String>,
   ) = match form.grant_type.as_str() {
     "authorization_code" => {
@@ -1273,11 +1349,18 @@ pub async fn token(
         let sh = found.session_hash.clone();
         let sc = found.scope.clone();
         let at = found.auth_time;
+        let sub_opt = found.user_sub.clone();
         Some(
           s.db
             .call(move |c| {
-              ops::issue_refresh_token(
-                c, &cid, &sh, &sc, at, now_millis,
+              ops::issue_refresh_token_for(
+                c,
+                &cid,
+                &sh,
+                &sc,
+                at,
+                now_millis,
+                sub_opt.as_deref(),
               )
             })
             .await?,
@@ -1285,7 +1368,13 @@ pub async fn token(
       } else {
         None
       };
-      (found.scope, found.nonce, found.auth_time, refresh)
+      (
+        found.scope,
+        found.nonce,
+        found.auth_time,
+        refresh,
+        found.user_sub,
+      )
     }
     "refresh_token" => {
       let Some(raw_rt) =
@@ -1306,7 +1395,8 @@ pub async fn token(
           new_token,
           scope,
           auth_time,
-        } => (scope, None, auth_time, Some(new_token)),
+          user_sub,
+        } => (scope, None, auth_time, Some(new_token), user_sub),
         ops::RotateRefreshOutcome::Reused => {
           return Ok(invalid(
             "检测到已轮换的 refresh_token 被重放，已撤销该会话族全部刷新令牌",
@@ -1351,7 +1441,7 @@ pub async fn token(
           } else {
             None
           };
-          (scope, None, auth_time, next)
+          (scope, None, auth_time, next, None)
         }
       }
     }
@@ -1369,7 +1459,11 @@ pub async fn token(
       ));
     }
   };
-  let who = identity(&s.db).await?;
+  let Some(who) =
+    identity_for_sub(&s.db, user_sub.as_deref(), &client_id).await?
+  else {
+    return Ok(invalid("当前登录账号已停用或无权访问该应用"));
+  };
   let mut id_claims = profile(&who, &scope);
   ops::apply_custom_claims(&mut id_claims, &spec.claims);
   for (k, v) in [
@@ -1441,16 +1535,29 @@ pub async fn userinfo(
       "Bearer access_token 缺失、签名无效或已过期",
     ));
   };
-  let who = identity(&s.db).await?;
+  let admin_who = identity(&s.db).await?;
   let Some(client_id) = claims["client_id"].as_str() else {
     return Ok(unauthorized(None, "access_token 缺少 client_id"));
   };
-  if claims["sub"] != who.sub.as_str() {
+  let Some(sub_str) = claims["sub"].as_str() else {
     return Ok(unauthorized(
       Some(client_id),
-      "access_token 的 sub 不匹配",
+      "access_token 缺少 sub",
     ));
-  }
+  };
+  let (who, user_sub_check) = if sub_str == admin_who.sub.as_str() {
+    (admin_who, None)
+  } else {
+    let Some(sso_who) =
+      identity_for_sub(&s.db, Some(sub_str), client_id).await?
+    else {
+      return Ok(unauthorized(
+        Some(client_id),
+        "access_token 的 sub 不匹配或账号无权访问该应用",
+      ));
+    };
+    (sso_who, Some(sub_str.to_string()))
+  };
   let Some(iat) = claims["iat"].as_i64() else {
     return Ok(unauthorized(
       Some(client_id),
@@ -1468,13 +1575,16 @@ pub async fn userinfo(
   };
   let spec = resolved.spec();
   let cid = client_id.to_string();
-  if s
+  let revoked = s
     .db
-    .call(move |c| {
-      ops::is_access_token_revoked(c, &cid, iat, now_secs)
+    .call(move |c| match user_sub_check.as_deref() {
+      Some(sub) => {
+        ops::is_user_token_revoked(c, &cid, sub, iat, now_secs)
+      }
+      None => ops::is_access_token_revoked(c, &cid, iat, now_secs),
     })
-    .await?
-  {
+    .await?;
+  if revoked {
     return Ok(unauthorized(
       Some(client_id),
       "access_token 对应的会话或应用令牌已吊销",
@@ -1687,6 +1797,7 @@ pub(crate) async fn cleanup(s: &AppState) -> Result<(), ApiError> {
     .call(move |c| {
       ops::cleanup_refresh_tokens(c, now)?;
       ops::cleanup_revocations(c, now / 1000)?;
+      crate::sso_users::cleanup_sessions(c, now)?;
       ops::cleanup_expired_secret_prevs(c, now)
     })
     .await?;

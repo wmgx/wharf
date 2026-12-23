@@ -4858,6 +4858,89 @@ export interface SsoTestResult {
   would_write: string[];
 }
 
+/**
+ * `POST /api/sso/users` 新建普通登录账号的请求。
+ */
+export interface SsoUserCreateRequest {
+  allowed_oidc_clients?: string[];
+  allowed_routes?: string[];
+  display_name?: string | null;
+  email?: string | null;
+  enabled?: boolean;
+  password: string;
+  username: string;
+}
+
+/**
+ * `POST /api/sso/users/{username}/revoke` 返回值。
+ */
+export interface SsoUserRevokeResult {
+  refresh_tokens_revoked: number;
+  sessions_revoked: number;
+  username: string;
+}
+
+/**
+ * `POST /api/sso/users/{username}/totp/enable` 确认绑定 TOTP 的请求。
+ */
+export interface SsoUserTotpConfirmRequest {
+  code: string;
+}
+
+/**
+ * `POST /api/sso/users/{username}/totp/begin` 返回的一次性 TOTP 绑定信息。
+ */
+export interface SsoUserTotpSetup {
+  qr_svg: string;
+  secret: string;
+  uri: string;
+  username: string;
+}
+
+/**
+ * `PUT /api/sso/users/{username}` 修改普通登录账号的请求（留空字段保持原值）。
+ */
+export interface SsoUserUpdateRequest {
+  allowed_oidc_clients?: string[] | null;
+  allowed_routes?: string[] | null;
+  display_name?: string | null;
+  /**
+   * 传空字符串清空邮箱；不传保持原值。
+   */
+  email?: string | null;
+  enabled?: boolean | null;
+  password?: string | null;
+}
+
+/**
+ * 普通登录账号视图（仅用于门禁 / OIDC 登录，不能访问控制面后台）。
+ */
+export interface SsoUserView {
+  /**
+   * 当前活跃的浏览器登录会话数。
+   */
+  active_sessions?: number;
+  /**
+   * 允许登录的 OIDC 客户端 ID 列表（含独立客户端与路由 OIDC 域名）。
+   */
+  allowed_oidc_clients?: string[];
+  /**
+   * 允许通过门禁的域名列表。
+   */
+  allowed_routes?: string[];
+  created_at: string;
+  display_name?: string;
+  email?: string | null;
+  enabled: boolean;
+  sub: string;
+  /**
+   * 是否已开启两步验证（TOTP）。
+   */
+  totp_enabled?: boolean;
+  updated_at: string;
+  username: string;
+}
+
 export interface Status {
   bookmarks: BookmarkView[];
   edge_apps: EdgeAppView[];

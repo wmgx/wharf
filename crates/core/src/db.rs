@@ -415,6 +415,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::events::MIGRATION,
   crate::oidc::standalone::MIGRATION,
   crate::auto_ban::MIGRATION,
+  crate::sso_users::MIGRATION,
 ];
 
 const P24_5_MIGRATION: &str = r#"
@@ -1441,6 +1442,21 @@ pub fn verify_snapshot_decryptable(
       }
     }
   }
+  if has_table("sso_users")? {
+    let row: Option<(String, String)> = c
+      .query_row(
+        "SELECT username, totp_secret FROM sso_users WHERE totp_secret IS NOT NULL AND instr(totp_secret, ?1) = 1 LIMIT 1",
+        [ENCRYPTED],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()
+      .map_err(|_| invalid())?;
+    if let Some((username, value)) = row {
+      load_key()?
+        .decrypt("sso_users", &username, &value)
+        .map_err(|_| invalid())?;
+    }
+  }
   Ok(())
 }
 
@@ -1882,6 +1898,22 @@ impl CredentialsKey {
     value
       .map(|value| self.decrypt("app_accounts", name, &value))
       .transpose()
+  }
+
+  pub fn encrypt_sso_user_totp(
+    &self,
+    username: &str,
+    value: &str,
+  ) -> Result<String, ApiError> {
+    self.encrypt("sso_users", username, value)
+  }
+
+  pub fn decrypt_sso_user_totp(
+    &self,
+    username: &str,
+    value: &str,
+  ) -> Result<String, ApiError> {
+    self.decrypt("sso_users", username, value)
   }
 
   pub fn put_app_account(

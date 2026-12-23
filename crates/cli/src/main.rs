@@ -192,6 +192,9 @@ pub enum SsoCmd {
   /// 管理应用账号和关联域名。
   #[command(subcommand)]
   Account(AppAccountCmd),
+  /// 管理普通登录账号（仅用于门禁与 OIDC 登录，不能访问控制面后台）。
+  #[command(subcommand)]
+  User(sso_ops::SsoUserCmd),
   /// 查看或零中断双槽轮换门禁/OIDC 签名私钥（不传 --target 时只读查看状态）。
   RotateKeys {
     /// 轮换或收口目标：gate、oidc 或 all；不传时查看当前槽位状态。

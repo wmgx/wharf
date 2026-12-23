@@ -326,6 +326,9 @@ async fn dispatch_command(
     Command::Sso(crate::SsoCmd::Account(cmd)) => {
       app_account(c, cmd, j).await
     }
+    Command::Sso(crate::SsoCmd::User(cmd)) => {
+      crate::sso_ops::run_user(c, cmd, j).await
+    }
     Command::Sso(crate::SsoCmd::Oidc { action, hostname }) => {
       crate::sso_ops::run_oidc(c, action, hostname, j).await
     }

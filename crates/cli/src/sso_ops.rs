@@ -13,7 +13,9 @@ use wharf_api_types::{
     OidcClientView, OidcLogEntry, OidcRevokeResult,
     OidcRotateRequest, OidcRotateResult, OidcStandaloneClientRequest,
     OidcView, SsoRefreshResult, SsoTestAllResult, SsoTestRequest,
-    SsoTestResult,
+    SsoTestResult, SsoUserCreateRequest, SsoUserRevokeResult,
+    SsoUserTotpConfirmRequest, SsoUserTotpSetup,
+    SsoUserUpdateRequest, SsoUserView,
   },
 };
 
@@ -96,6 +98,110 @@ pub enum SsoOidcCmd {
   },
   /// 撤销单个 OIDC 应用的离线刷新令牌与待换授权码（不退出 Wharf 管理员会话）。
   Revoke { hostname: String },
+}
+
+#[derive(Subcommand)]
+pub enum SsoUserCmd {
+  /// 列出所有普通登录账号（仅用于门禁 / OIDC，不能访问后台）。
+  List,
+  /// 新建普通登录账号，密码从标准输入读取，不回显。
+  Add {
+    username: String,
+    /// 可选显示名称。
+    #[arg(long)]
+    name: Option<String>,
+    /// 可选邮箱（写入 OIDC email claim）。
+    #[arg(long)]
+    email: Option<String>,
+    /// 允许登录的 OIDC 客户端 ID（可重复）。
+    #[arg(long = "oidc", value_name = "CLIENT_ID")]
+    oidc: Vec<String>,
+    /// 允许通过门禁的域名（可重复）。
+    #[arg(long = "route", value_name = "HOST")]
+    route: Vec<String>,
+    /// 创建时先设为停用状态。
+    #[arg(long)]
+    disabled: bool,
+  },
+  /// 修改普通登录账号的密码、状态或授权白名单。
+  Set {
+    username: String,
+    /// 重置密码（从标准输入读取，不回显；同时踢下线现有会话）。
+    #[arg(long)]
+    password: bool,
+    /// 更新显示名称。
+    #[arg(long)]
+    name: Option<String>,
+    /// 更新邮箱。
+    #[arg(long, conflicts_with = "unset_email")]
+    email: Option<String>,
+    /// 清空邮箱。
+    #[arg(long)]
+    unset_email: bool,
+    /// 启用账号。
+    #[arg(long, conflicts_with = "disable")]
+    enable: bool,
+    /// 停用账号（同时踢下线现有会话与刷新令牌）。
+    #[arg(long)]
+    disable: bool,
+    /// 替换允许的 OIDC 客户端列表（可重复）。
+    #[arg(long = "oidc", value_name = "CLIENT_ID", conflicts_with_all = ["add_oidc", "rm_oidc", "clear_oidc"])]
+    oidc: Vec<String>,
+    /// 追加允许的 OIDC 客户端（可重复）。
+    #[arg(
+      long = "add-oidc",
+      value_name = "CLIENT_ID",
+      conflicts_with = "clear_oidc"
+    )]
+    add_oidc: Vec<String>,
+    /// 移除允许的 OIDC 客户端（可重复）。
+    #[arg(
+      long = "rm-oidc",
+      value_name = "CLIENT_ID",
+      conflicts_with = "clear_oidc"
+    )]
+    rm_oidc: Vec<String>,
+    /// 清空全部 OIDC 客户端授权。
+    #[arg(long)]
+    clear_oidc: bool,
+    /// 替换允许的门禁域名列表（可重复）。
+    #[arg(long = "route", value_name = "HOST", conflicts_with_all = ["add_route", "rm_route", "clear_routes"])]
+    route: Vec<String>,
+    /// 追加允许的门禁域名（可重复）。
+    #[arg(
+      long = "add-route",
+      value_name = "HOST",
+      conflicts_with = "clear_routes"
+    )]
+    add_route: Vec<String>,
+    /// 移除允许的门禁域名（可重复）。
+    #[arg(
+      long = "rm-route",
+      value_name = "HOST",
+      conflicts_with = "clear_routes"
+    )]
+    rm_route: Vec<String>,
+    /// 清空全部门禁域名授权。
+    #[arg(long)]
+    clear_routes: bool,
+  },
+  /// 删除普通登录账号并吊销其全部会话与令牌。
+  Rm { username: String },
+  /// 强制踢下线该账号的全部浏览器会话并撤销其 OIDC 刷新令牌。
+  Revoke { username: String },
+  /// 管理该账号的两步验证（TOTP）：`--begin` 生成密钥、`--enable <验证码>` 确认绑定、`--disable` 关闭。
+  Totp {
+    username: String,
+    /// 生成绑定密钥与 otpauth URI。
+    #[arg(long, conflicts_with_all = ["enable", "disable"])]
+    begin: bool,
+    /// 输入 6 位验证码确认开启两步验证。
+    #[arg(long, value_name = "CODE", conflicts_with = "disable")]
+    enable: Option<String>,
+    /// 关闭该账号的两步验证。
+    #[arg(long)]
+    disable: bool,
+  },
 }
 
 #[derive(Args, Default)]
@@ -796,6 +902,275 @@ pub async fn run_refresh(
     }
   });
   Ok(())
+}
+
+pub async fn run_user(
+  c: &Client,
+  cmd: SsoUserCmd,
+  j: bool,
+) -> CliResult<()> {
+  match cmd {
+    SsoUserCmd::List => {
+      let users: Vec<SsoUserView> = c.get("/api/sso/users").await?;
+      out(j, &users, |items| {
+        if items.is_empty() {
+          println!(
+            "还没有普通登录账号，用 wharf network sso user add <用户名> 添加"
+          );
+          return;
+        }
+        for u in items {
+          let state = if u.enabled { "正常" } else { "已停用" };
+          let totp = if u.totp_enabled { "2FA" } else { "无2FA" };
+          println!(
+            "{}\t{state}\t{totp}\tOIDC:{}\t门禁:{}\t会话:{}",
+            u.username,
+            u.allowed_oidc_clients.len(),
+            u.allowed_routes.len(),
+            u.active_sessions
+          );
+          if !u.allowed_oidc_clients.is_empty() {
+            println!("  OIDC：{}", u.allowed_oidc_clients.join("、"));
+          }
+          if !u.allowed_routes.is_empty() {
+            println!("  门禁：{}", u.allowed_routes.join("、"));
+          }
+        }
+      });
+      Ok(())
+    }
+    SsoUserCmd::Add {
+      username,
+      name,
+      email,
+      oidc,
+      route,
+      disabled,
+    } => {
+      let password = crate::client::read_secret("登录密码：")?;
+      let req = SsoUserCreateRequest {
+        username: username.trim().to_ascii_lowercase(),
+        password,
+        display_name: name,
+        email,
+        enabled: !disabled,
+        allowed_oidc_clients: oidc,
+        allowed_routes: route,
+      };
+      let created: SsoUserView =
+        c.post("/api/sso/users", &req).await?;
+      out(j, &created, |u| {
+        println!(
+          "已创建普通登录账号 {}（OIDC {} 个，门禁 {} 个）",
+          u.username,
+          u.allowed_oidc_clients.len(),
+          u.allowed_routes.len()
+        );
+      });
+      Ok(())
+    }
+    SsoUserCmd::Set {
+      username,
+      password,
+      name,
+      email,
+      unset_email,
+      enable,
+      disable,
+      oidc,
+      add_oidc,
+      rm_oidc,
+      clear_oidc,
+      route,
+      add_route,
+      rm_route,
+      clear_routes,
+    } => {
+      let u = username.trim().to_ascii_lowercase();
+      let need_cur = !add_oidc.is_empty()
+        || !rm_oidc.is_empty()
+        || !add_route.is_empty()
+        || !rm_route.is_empty();
+      let cur = if need_cur {
+        let all: Vec<SsoUserView> = c.get("/api/sso/users").await?;
+        let found = all.into_iter().find(|item| item.username == u);
+        Some(found.ok_or_else(|| {
+          ApiError::not_found(format!("登录账号 {u} 不存在"))
+        })?)
+      } else {
+        None
+      };
+      let next_oidc = if clear_oidc {
+        Some(Vec::new())
+      } else if !oidc.is_empty() {
+        Some(oidc)
+      } else if !add_oidc.is_empty() || !rm_oidc.is_empty() {
+        let mut set: std::collections::BTreeSet<String> = cur
+          .as_ref()
+          .unwrap()
+          .allowed_oidc_clients
+          .iter()
+          .cloned()
+          .collect();
+        for rm in rm_oidc {
+          set.remove(&rm.trim().to_ascii_lowercase());
+        }
+        for add in add_oidc {
+          let v = add.trim().to_ascii_lowercase();
+          if !v.is_empty() {
+            set.insert(v);
+          }
+        }
+        Some(set.into_iter().collect())
+      } else {
+        None
+      };
+      let next_routes = if clear_routes {
+        Some(Vec::new())
+      } else if !route.is_empty() {
+        Some(route)
+      } else if !add_route.is_empty() || !rm_route.is_empty() {
+        let mut set: std::collections::BTreeSet<String> = cur
+          .as_ref()
+          .unwrap()
+          .allowed_routes
+          .iter()
+          .cloned()
+          .collect();
+        for rm in rm_route {
+          set.remove(&wharf_api_types::normalize_host(&rm));
+        }
+        for add in add_route {
+          let v = wharf_api_types::normalize_host(&add);
+          if !v.is_empty() {
+            set.insert(v);
+          }
+        }
+        Some(set.into_iter().collect())
+      } else {
+        None
+      };
+      let next_pw = if password {
+        Some(crate::client::read_secret("新登录密码：")?)
+      } else {
+        None
+      };
+      let req = SsoUserUpdateRequest {
+        password: next_pw,
+        display_name: name,
+        email: if unset_email {
+          Some(String::new())
+        } else {
+          email
+        },
+        enabled: if enable {
+          Some(true)
+        } else if disable {
+          Some(false)
+        } else {
+          None
+        },
+        allowed_oidc_clients: next_oidc,
+        allowed_routes: next_routes,
+      };
+      let updated: SsoUserView =
+        c.put(&format!("/api/sso/users/{}", seg(&u)), &req).await?;
+      out(j, &updated, |item| {
+        println!(
+          "已更新登录账号 {}（{}，OIDC {} 个，门禁 {} 个）",
+          item.username,
+          if item.enabled { "正常" } else { "已停用" },
+          item.allowed_oidc_clients.len(),
+          item.allowed_routes.len()
+        );
+      });
+      Ok(())
+    }
+    SsoUserCmd::Rm { username } => {
+      let u = username.trim().to_ascii_lowercase();
+      let res: SsoUserRevokeResult =
+        c.delete(&format!("/api/sso/users/{}", seg(&u))).await?;
+      out(j, &res, |r| {
+        println!(
+          "已删除登录账号 {}（清理 {} 个会话、{} 个刷新令牌）",
+          r.username, r.sessions_revoked, r.refresh_tokens_revoked
+        );
+      });
+      Ok(())
+    }
+    SsoUserCmd::Revoke { username } => {
+      let u = username.trim().to_ascii_lowercase();
+      let res: SsoUserRevokeResult = c
+        .post(
+          &format!("/api/sso/users/{}/revoke", seg(&u)),
+          &json!({}),
+        )
+        .await?;
+      out(j, &res, |r| {
+        println!(
+          "已踢下线 {}（撤销 {} 个会话、{} 个刷新令牌）",
+          r.username, r.sessions_revoked, r.refresh_tokens_revoked
+        );
+      });
+      Ok(())
+    }
+    SsoUserCmd::Totp {
+      username,
+      begin,
+      enable,
+      disable,
+    } => {
+      let u = username.trim().to_ascii_lowercase();
+      if begin {
+        let setup: SsoUserTotpSetup = c
+          .post(
+            &format!("/api/sso/users/{}/totp/begin", seg(&u)),
+            &json!({}),
+          )
+          .await?;
+        out(j, &setup, |item| {
+          println!(
+            "账号 {} 的两步验证密钥（仅显示本次）：",
+            item.username
+          );
+          println!("  secret: {}", item.secret);
+          println!("  uri:    {}", item.uri);
+          println!(
+            "导入认证器后执行：wharf network sso user totp {} --enable <6位验证码>",
+            item.username
+          );
+        });
+        return Ok(());
+      }
+      if let Some(code) = enable {
+        let updated: SsoUserView = c
+          .post(
+            &format!("/api/sso/users/{}/totp/enable", seg(&u)),
+            &SsoUserTotpConfirmRequest { code },
+          )
+          .await?;
+        out(j, &updated, |item| {
+          println!("已为登录账号 {} 开启两步验证", item.username);
+        });
+        return Ok(());
+      }
+      if disable {
+        let updated: SsoUserView = c
+          .delete(&format!("/api/sso/users/{}/totp", seg(&u)))
+          .await?;
+        out(j, &updated, |item| {
+          println!("已为登录账号 {} 关闭两步验证", item.username);
+        });
+        return Ok(());
+      }
+      Err(
+        ApiError::invalid(
+          "请指定 --begin、--enable <验证码> 或 --disable",
+        )
+        .into(),
+      )
+    }
+  }
 }
 
 #[cfg(test)]
