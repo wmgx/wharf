@@ -40,7 +40,7 @@ export function CoreBackupLink({ compact = false }: { compact?: boolean }) {
   const { data, error } = usePoll<CoreBackupView>("/api/core-backup", 30000);
   const state = data && !error ? currentBackup(data) : null;
   return (
-    <Link to="/system?tab=backup" className="group flex min-w-0 items-center gap-2 text-body">
+    <Link to="/system" className="group flex min-w-0 items-center gap-2 text-body">
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-medium group-hover:underline">控制面备份</span>

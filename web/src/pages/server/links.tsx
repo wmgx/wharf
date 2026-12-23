@@ -45,7 +45,7 @@ export function ServerLinks({ server }: { server: string }) {
     </>}
     <SectionTitle count={routes.length}>从这台进来的域名</SectionTitle>
     {routes.length ? <Rows className="max-h-72 overflow-y-auto">
-      {routes.map((r) => <Row key={r.id} to={`/domains?open=${encodeURIComponent(r.spec.hostname)}`}>
+      {routes.map((r) => <Row key={r.id} to={`/domains/${encodeURIComponent(r.spec.hostname)}`}>
         <span className="font-mono text-xs">
           {r.spec.hostname}
         </span>

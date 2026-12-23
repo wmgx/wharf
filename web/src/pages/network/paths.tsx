@@ -54,7 +54,7 @@ export function Paths({ status, net }: { status: Status; net: NetworkView }) {
           {visible.map(({ label, host, entry, service, serviceName, state, hop, invalidLayer4 }) => {
             return <TableRow key={label}>
               <TableCell>
-                {host ? <Link className="font-mono text-xs hover:underline" to={`/domains?open=${encodeURIComponent(host)}`}>
+                {host ? <Link className="font-mono text-xs hover:underline" to={`/domains/${encodeURIComponent(host)}`}>
                   {label}
                 </Link> : <span className="font-mono text-xs">{label}</span>}
               </TableCell>

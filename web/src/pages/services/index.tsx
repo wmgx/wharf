@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { PlusIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { usePoll } from "@/api";
@@ -33,8 +33,7 @@ export function ServicesPage() {
   const { guardedNavigate, setNewService, hasActiveDraft } = useShell();
   const unmanaged = useUnmanaged();
   const [params, setParams] = useSearchParams();
-  const rawView = params.get("view") || params.get("sub");
-  const view: ServicesView = rawView === "public" ? "public" : "services";
+  const view: ServicesView = params.get("view") === "public" ? "public" : "services";
 
   const [pubTypeFilter, setPubTypeFilter] = useState("all");
   const [pubNewOpen, setPubNewOpen] = useState(false);
@@ -48,20 +47,8 @@ export function ServicesPage() {
     30000,
   );
 
-  // 兼容历史配方深链：/services?view=recipes[&recipe=xxx] 自动打开部署弹窗并回落到服务页签。
-  useEffect(() => {
-    const legacyRecipe = params.get("recipe");
-    if (params.get("view") !== "recipes" && !legacyRecipe) return;
-    setNewService({ recipe: legacyRecipe || "__picker__" });
-    const next = new URLSearchParams(params);
-    if (next.get("view") === "recipes") next.delete("view");
-    next.delete("recipe");
-    setParams(next, { replace: true });
-  }, [params, setNewService, setParams]);
-
   const switchView = (next: string) => {
     const p = new URLSearchParams(params);
-    p.delete("sub");
     if (next === "services") p.delete("view");
     else p.set("view", next);
     setParams(p, { replace: true });

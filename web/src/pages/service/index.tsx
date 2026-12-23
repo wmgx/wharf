@@ -132,10 +132,9 @@ function ServiceDetailBody({ svc }: { svc: ServiceView }) {
   const { guardedNavigate, setNewService, setActiveDraft } = useShell();
 
   const rawTab = params.get("tab");
-  const normalizedTab = rawTab === "access" ? "domains" : rawTab;
   const tab: SvcTab =
-    normalizedTab && TABS.some((t) => t.id === normalizedTab)
-      ? (normalizedTab as SvcTab)
+    rawTab && TABS.some((t) => t.id === rawTab)
+      ? (rawTab as SvcTab)
       : "overview";
 
   const [addRouteOpen, setAddRouteOpen] = useState(false);

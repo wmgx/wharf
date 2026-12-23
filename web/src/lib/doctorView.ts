@@ -68,7 +68,7 @@ export function parseCheckSubject(subject: string, layer?: string): ParsedSubjec
   if (s.startsWith("网关 ")) {
     const name = s.slice(3).trim();
     if (name) {
-      return { kindLabel: "网关", name, path: `/domains?tab=entries&entry=${encodeURIComponent(name)}` };
+      return { kindLabel: "网关", name, path: `/gateways/${encodeURIComponent(name)}` };
     }
   }
   if (s.startsWith("路由 ")) {

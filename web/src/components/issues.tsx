@@ -105,10 +105,10 @@ export function issueDestination({ code, subject }: Issue) {
     case "server": {
       const path = `/servers/${name}`;
       if (code === "disk_low" || code === "disk_forecast") return { path: path + "?tab=disk", label: "查看磁盘" };
-      if (code === "baseline_drift") return { path: path + "?tab=updates", label: "查看基线" };
-      if (code === "exposed_port") return { path: path + "?tab=exposure", label: "查看端口" };
-      if (code === "host_unit_down") return { path: path + "?tab=host", label: "查看程序" };
-      if (code === "mem_forecast") return { path: path + "?tab=metrics", label: "查看监控" };
+      if (code === "baseline_drift") return { path: path + "?tab=system", label: "查看基线" };
+      if (code === "exposed_port") return { path: path + "?tab=procs&sub=exposure", label: "查看端口" };
+      if (code === "host_unit_down") return { path: path + "?tab=procs", label: "查看程序" };
+      if (code === "mem_forecast") return { path: path + "?sub=metrics", label: "查看监控" };
       return { path, label: "查看服务器" };
     }
     case "service":
@@ -120,7 +120,7 @@ export function issueDestination({ code, subject }: Issue) {
     case "edge": return { path: `/edge/${name}`, label: "查看应用" };
     case "task": return { path: `/tasks/${name}?tab=runs`, label: "查看运行记录" };
     case "domain": return { path: `/domains?q=${name}`, label: "查看域名" };
-    case "route": return { path: `/domains?open=${name}`, label: "查看域名" };
+    case "route": return { path: `/domains/${name}`, label: "查看域名" };
     default: return code === "domain_expiring"
       ? { path: "/domains", label: "查看域名" }
       : { path: "/inbox", label: "查看待处理" };

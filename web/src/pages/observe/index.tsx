@@ -6,7 +6,6 @@ import { Segmented } from "@/components/fields";
 import { PageHeader } from "@/components/PageHeader";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { Run } from "@/types";
-import { ObserveAlertsPanel } from "./alerts";
 import { ObserveAuditPanel } from "./audit";
 import { ObserveHealthPanel } from "./health";
 import { ObserveLogsPanel } from "./logs";
@@ -18,7 +17,6 @@ type ObsTab =
   | "audit"
   | "plans"
   | "logs"
-  | "alerts"
   | "health"
   | "resources"
   | "certificates"
@@ -30,7 +28,6 @@ const ALL_TABS: ObsTab[] = [
   "audit",
   "plans",
   "logs",
-  "alerts",
   "health",
   "resources",
   "certificates",
@@ -44,7 +41,7 @@ export function ObservePage() {
   const raw = sp.get("tab") as ObsTab | null;
   const tab: ObsTab = raw && ALL_TABS.includes(raw) ? raw : "runs";
 
-  const section: "runs" | "logs" | "alerts" | "health" =
+  const section: "runs" | "logs" | "health" =
     tab === "audit" || tab === "plans"
       ? "runs"
       : tab === "resources" || tab === "certificates" || tab === "uptime" || tab === "report"
@@ -94,7 +91,6 @@ export function ObservePage() {
           <TabsList>
             <TabsTrigger value="runs">记录</TabsTrigger>
             <TabsTrigger value="logs">日志</TabsTrigger>
-            <TabsTrigger value="alerts">告警</TabsTrigger>
             <TabsTrigger value="health">体检</TabsTrigger>
           </TabsList>
           {section === "runs" && (
@@ -114,7 +110,6 @@ export function ObservePage() {
       {tab === "audit" && <ObserveAuditPanel />}
       {tab === "plans" && <ObservePlansPanel />}
       {tab === "logs" && <ObserveLogsPanel />}
-      {tab === "alerts" && <ObserveAlertsPanel />}
       {section === "health" && (
         <ObserveHealthPanel tab={tab as "health" | "resources" | "certificates" | "uptime" | "report"} />
       )}

@@ -792,7 +792,7 @@ export function ObserveHealthPanel({ tab }: { tab: HealthSub }) {
                   if (item.source === "acme" || item.source === "custom" || item.source === "cloudflare_edge") {
                     guardedNavigate(`/domains/${encodeURIComponent(item.name)}`);
                   } else if (item.gateway) {
-                    guardedNavigate(`/domains?tab=entries&entry=${encodeURIComponent(item.gateway)}`);
+                    guardedNavigate(`/gateways/${encodeURIComponent(item.gateway)}`);
                   }
                 }}
                 cols={[

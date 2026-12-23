@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, ArrowUpCircle, Bell, Check, CheckCheck, RefreshCw, ShieldBan } from "lucide-react";
+import { ArrowRight, ArrowUpCircle, Check, CheckCheck, RefreshCw, ShieldBan } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
@@ -10,24 +10,28 @@ import {
   AlertRemediationButtons,
 } from "@/components/AlertActions";
 import { EmptyState } from "@/components/EmptyState";
-import { Segmented } from "@/components/fields";
+import { PageHeader } from "@/components/PageHeader";
 import { issueDestination, useIssues } from "@/components/issues";
 import { StatusBadge } from "@/components/StatusBits";
 import { UpgradeDialog } from "@/components/UpgradeDialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useListState } from "@/lib/listState";
 import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type { AlertMeta, AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
+import { BansPanel } from "./bans";
 import { History } from "./history";
+import { InboxRulesPanel } from "./rules-panel";
 
 type FilterKind = "all" | "error" | "warn" | "update" | "acked";
-type InboxViewTab = "open" | "history";
+type InboxViewTab = "open" | "history" | "rules" | "bans";
 
 interface InboxItem {
   id: string;
@@ -44,14 +48,18 @@ interface InboxItem {
   issue?: Issue;
 }
 
-/** 待处理：当前待处理事项 + 最近 14 天告警记录 */
+/** 待处理：当前待处理事项、告警记录、规则与通知、封禁与防护 */
 export function InboxPage() {
   const { status, refresh } = useStatus();
   const { guardedNavigate } = useShell();
   const actions = useActions();
   const issues = useIssues();
   const [sp, setSp] = useSearchParams();
-  const viewTab: InboxViewTab = sp.get("tab") === "history" ? "history" : "open";
+  const rawTab = sp.get("tab");
+  const viewTab: InboxViewTab =
+    rawTab === "history" || rawTab === "rules" || rawTab === "bans"
+      ? rawTab
+      : "open";
   const { data: alerts, refresh: refreshAlerts } = usePoll<AlertsView>("/api/alerts", 30000);
 
   const [filter, setFilter] = useListState<FilterKind>("filter", "all");
@@ -206,53 +214,39 @@ export function InboxPage() {
   };
 
   const setViewTab = (next: InboxViewTab) => {
-    const p = new URLSearchParams(sp);
-    if (next === "history") p.set("tab", "history");
-    else p.delete("tab");
+    const p = new URLSearchParams();
+    if (next !== "open") p.set("tab", next);
     setSp(p, { replace: true });
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Segmented
-          value={viewTab}
-          onChange={setViewTab}
-          options={[
-            ["open", `待处理（${activeItems.length}）`],
-            ["history", "告警记录"],
-          ]}
-        />
-        <div className="flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="gap-1.5"
-            onClick={() => guardedNavigate("/network?tab=access&sub=auto")}
-          >
-            <ShieldBan className="size-3.5" />
-            自动封禁
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="gap-1.5"
-            onClick={() => guardedNavigate("/observe?tab=alerts")}
-          >
-            <Bell className="size-3.5" />
-            告警与通知设置
-          </Button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader title="待处理">
+        <Tabs value={viewTab} onValueChange={(v) => setViewTab(v as InboxViewTab)}>
+          <TabsList>
+            <TabsTrigger value="open">
+              待处理
+              {activeItems.length > 0 && (
+                <Badge variant="secondary" className="ml-1.5 text-[10px] px-1.5 py-0 h-4 tabular-nums">
+                  {activeItems.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="history">告警记录</TabsTrigger>
+            <TabsTrigger value="rules">规则与通知</TabsTrigger>
+            <TabsTrigger value="bans">封禁与防护</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      </PageHeader>
 
       {viewTab === "history" ? (
-        <History
-          onOpenRule={() => guardedNavigate("/observe?tab=alerts&sub=rules")}
-        />
+        <History onOpenRule={() => setViewTab("rules")} />
+      ) : viewTab === "rules" ? (
+        <InboxRulesPanel />
+      ) : viewTab === "bans" ? (
+        <BansPanel />
       ) : (
-        <>
+        <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             {(
               [
@@ -483,7 +477,7 @@ export function InboxPage() {
         services={upgradeServices ?? []}
         updates={status?.updates?.services}
       />
-        </>
+        </div>
       )}
     </div>
   );

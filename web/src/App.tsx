@@ -20,7 +20,6 @@ import { HostTerminal } from "./pages/HostTerminal";
 import { InboxPage } from "./pages/inbox";
 import { Login } from "./pages/Login";
 import { NetworkPage } from "./pages/network";
-import { NewServiceRoutePage } from "./pages/NewService";
 import { NotesPage } from "./pages/NotesPage";
 import { ObservePage } from "./pages/observe";
 import { PublicServiceDetailPage } from "./pages/PublicServiceDetail";
@@ -101,95 +100,31 @@ function ShellRoutes({
     <AppShell username={username} onLogout={onLogout}>
       <Boundary key={pathname}>
         <Routes>
-          <Route path="/" element={<HomeRoute />} />
-          <Route path="/services" element={<ServicesRoute />} />
-          <Route path="/services/new" element={<NewServiceRoutePage />} />
+          <Route path="/" element={<Home />} />
+          <Route path="/services" element={<ServicesPage />} />
           <Route path="/services/:name" element={<ServiceDetail />} />
           <Route path="/edge/:name" element={<EdgeDetail />} />
           <Route path="/public-services/:name" element={<PublicServiceDetailPage />} />
           <Route path="/servers/:name/terminal" element={<HostTerminal />} />
-          <Route path="/servers/capacity" element={<Navigate to="/servers?view=top" replace />} />
           <Route path="/servers/:name" element={<Servers />} />
           <Route path="/servers" element={<Servers />} />
-          <Route path="/entries" element={<OldEntries />} />
-          <Route path="/gateways" element={<OldEntries />} />
           <Route path="/gateways/:name" element={<GatewayDetailPage />} />
           <Route path="/domains" element={<Domains />} />
           <Route path="/domains/:host" element={<DomainDetailPage />} />
           <Route path="/tasks" element={<TasksPage />} />
           <Route path="/tasks/:name" element={<TaskDetail />} />
           <Route path="/inbox" element={<InboxPage />} />
-          <Route path="/alerts" element={<Navigate to="/observe?tab=alerts" replace />} />
           <Route path="/observe" element={<ObservePage />} />
-          <Route path="/activity" element={<Navigate to="/observe" replace />} />
           <Route path="/notes" element={<NotesPage />} />
           <Route path="/security" element={<SecurityPage />} />
           <Route path="/account" element={<AccountSecurityPage />} />
           <Route path="/system" element={<SystemPage />} />
-          <Route path="/settings" element={<SettingsCompatRedirect />} />
-          <Route path="/accounts" element={<Navigate to="/security?tab=external-creds" replace />} />
           <Route path="/data" element={<DataPage />} />
           <Route path="/network" element={<NetworkPage />} />
-          <Route path="/topology" element={<Navigate to="/network?tab=map" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Boundary>
       <ServiceNewDialogHost />
     </AppShell>
   );
-}
-
-function SettingsCompatRedirect() {
-  const { search } = useLocation();
-  const params = new URLSearchParams(search);
-  const tab = params.get("tab");
-  if (tab === "core" || tab === "backup") return <Navigate to={`/system?tab=${tab}`} replace />;
-  if (tab === "security") return <Navigate to="/account" replace />;
-  if (tab === "app-accounts") {
-    params.set("tab", "gate");
-    params.set("sub", "accounts");
-    return <Navigate to={`/domains?${params.toString()}`} replace />;
-  }
-  if (tab === "secrets" || tab === "tokens") return <Navigate to={`/security?tab=${tab}`} replace />;
-  if (tab === "accounts") return <Navigate to="/security?tab=external-creds" replace />;
-  return <Navigate to="/security" replace />;
-}
-
-function HomeRoute() {
-  const { search } = useLocation();
-  const params = new URLSearchParams(search);
-  return ["new", "import", "edge"].some((key) => params.get(key) === "1") ? (
-    <Navigate to={`/services${search}`} replace />
-  ) : (
-    <Home />
-  );
-}
-
-function ServicesRoute() {
-  const { search } = useLocation();
-  return new URLSearchParams(search).get("tab") === "data" ? (
-    <Moved to="/data" />
-  ) : (
-    <ServicesPage />
-  );
-}
-
-function Moved({ to }: { to: string }) {
-  const { search } = useLocation();
-  const params = new URLSearchParams(search);
-  params.delete("tab");
-  const q = params.toString();
-  return <Navigate to={q ? `${to}?${q}` : to} replace />;
-}
-
-function OldEntries() {
-  const { search } = useLocation();
-  const params = new URLSearchParams(search);
-  const open = params.get("open");
-  if (open) {
-    params.set("entry", open);
-    params.delete("open");
-  }
-  params.set("tab", "entries");
-  return <Navigate to={`/domains?${params}`} replace />;
 }

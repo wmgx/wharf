@@ -22,13 +22,6 @@ import { CreateCloudServer, type CreateDraft } from "./cloud";
 import { ServerDetail } from "./detail";
 import { ResourceTop } from "./top";
 
-const OLD_TABS: Record<string, string> = {
-  entries: "/domains?tab=entries",
-  network: "/network",
-  topology: "/network",
-  data: "/data",
-};
-
 export function Servers() {
   const { name } = useParams<{ name: string }>();
   const { search } = useLocation();
@@ -78,24 +71,6 @@ export function Servers() {
   const params = new URLSearchParams(search);
   const view = !name ? params.get("view") : null;
   const top = view === "top";
-  if (view === "cloud") {
-    const server = params.get("server");
-    const account = params.get("account");
-    const accounts = "/security?tab=external-creds" + (account ? `&account=${encodeURIComponent(account)}` : "");
-    return <Navigate to={server ? `/servers/${encodeURIComponent(server)}` : accounts} replace />;
-  }
-  const old = name ? undefined : OLD_TABS[params.get("tab") ?? ""];
-
-  if (old) {
-    params.delete("tab");
-    const q = params.toString();
-    return (
-      <Navigate
-        to={q ? `${old}${old.includes("?") ? "&" : "?"}${q}` : old}
-        replace
-      />
-    );
-  }
 
   if (!name && !top && status?.servers.length) {
     return (
