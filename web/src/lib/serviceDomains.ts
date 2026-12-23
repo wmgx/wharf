@@ -45,6 +45,26 @@ export function primaryServiceRoute(
   return sortServiceRoutes(routes.filter(isRegularServiceRoute), primaryDomain)[0];
 }
 
+/**
+ * 挑出服务概览「健康」卡片展示的域名：
+ * - 显式设置了主域名时优先展示主域名（避免副域名的 404 等提醒盖过主域名）；
+ * - 未设置主域名时沿用异常 > 提醒 > 首条域名的顺序。
+ */
+export function overviewHealthRoute(
+  routes: RouteView[],
+  primaryDomain: string | null | undefined,
+  toneOf: (hostname: string) => "ok" | "warn" | "bad" | "idle",
+): RouteView | undefined {
+  const ordered = sortServiceRoutes(routes.filter(isRegularServiceRoute), primaryDomain);
+  const explicit = ordered.find((r) => isPrimaryServiceRoute(r, primaryDomain));
+  if (explicit) return explicit;
+  return (
+    ordered.find((r) => toneOf(r.spec.hostname) === "bad")
+    ?? ordered.find((r) => toneOf(r.spec.hostname) === "warn")
+    ?? ordered[0]
+  );
+}
+
 /** 判断某条路由是否显式为所属服务的主域名。 */
 export function isPrimaryServiceRoute(
   route: RouteView,

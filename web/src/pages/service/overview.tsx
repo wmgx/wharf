@@ -29,7 +29,7 @@ import {
   updateIgnoreSummary,
   wholeServiceIgnoreScope,
 } from "@/lib/serviceUpdates";
-import { isPrimaryServiceRoute } from "@/lib/serviceDomains";
+import { isPrimaryServiceRoute, overviewHealthRoute } from "@/lib/serviceDomains";
 import { useStatus } from "@/status";
 import type {
   PublicServiceBindingView,
@@ -78,9 +78,14 @@ export function ServiceOverviewTab({
     60000,
   );
 
-  const primaryRoute = routes.find((r) => routeTone(diagnosisOf(status, r.spec.hostname)).tone === "bad")
-    ?? routes.find((r) => routeTone(diagnosisOf(status, r.spec.hostname)).tone === "warn")
-    ?? routes[0];
+  const primaryRoute = overviewHealthRoute(
+    routes,
+    svc.spec.primary_domain,
+    (host) => routeTone(diagnosisOf(status, host)).tone,
+  );
+  const otherBadCount = routes.filter(
+    (r) => r !== primaryRoute && routeTone(diagnosisOf(status, r.spec.hostname)).tone === "bad",
+  ).length;
   const diagnosis = primaryRoute && diagnosisOf(status, primaryRoute.spec.hostname);
   const runtime = serviceTone(svc);
   const routeStatus = routeTone(diagnosis);
@@ -216,6 +221,15 @@ export function ServiceOverviewTab({
                 </span>
               )}
               {uptimeRow && <span>7 天可用率 {uptimeRow.uptime_pct.toFixed(2)}%</span>}
+              {otherBadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onTab("domains")}
+                  className="text-destructive hover:underline cursor-pointer"
+                >
+                  另有 {otherBadCount} 个域名异常
+                </button>
+              )}
             </div>
           ) : (
             <div className="pb-4" />
