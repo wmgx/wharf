@@ -1,7 +1,6 @@
 import { useState } from "react";
-import { toast } from "sonner";
 import { useActions } from "@/components/actions";
-import { AuthFields, authReady, saveAuth } from "@/components/basic-auth";
+import { AuthFields, authReady, formatBasicAuth } from "@/components/basic-auth";
 import { DomainChips, Field } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -17,21 +16,14 @@ export function AddAlias({ route, open, onClose }: { route: RouteView; open: boo
   const [user, setUser] = useState("admin");
   const [password, setPassword] = useState("");
   const [setPrimary, setSetPrimary] = useState(false);
-  const host = hostname.trim().toLowerCase();
+  const host = hostname.trim().replace(/\.+$/, "").toLowerCase();
   const original = route.spec.hostname;
   const targetSvc = route.spec.service ? status?.services.find((s) => s.name === route.spec.service) : undefined;
   const canSetPrimary = Boolean(targetSvc && !host.includes("*"));
-  const submit = async () => {
-    if (route.spec.auth) {
-      try {
-        await saveAuth(host, user, password);
-      } catch (e) {
-        toast.error("登录账号保存失败", { description: (e as Error).message });
-        return;
-      }
-    }
+  const submit = () => {
+    const basicAuth = route.spec.auth ? formatBasicAuth(user, password) : undefined;
     const { expires_at: _, ...rest } = route.spec;
-    const planChanges: Change[] = [{ op: "upsert_route", spec: { ...rest, hostname: host } }];
+    const planChanges: Change[] = [{ op: "upsert_route", spec: { ...rest, hostname: host }, basic_auth: basicAuth }];
     if (canSetPrimary && setPrimary && targetSvc) {
       planChanges.push({
         op: "upsert_service",

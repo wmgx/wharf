@@ -133,6 +133,17 @@ export function followLogs(
         headers: headers(false),
         signal: controller.signal,
       });
+      if (resp.status === 401) {
+        stopped = true;
+        onState(false);
+        onUnauthorized();
+        return;
+      }
+      if (resp.status === 403 || resp.status === 404) {
+        stopped = true;
+        onState(false);
+        return;
+      }
       if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
       onState(true);
       // 重连时不再重复拉历史。

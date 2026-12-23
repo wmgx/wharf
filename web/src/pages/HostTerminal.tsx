@@ -1,8 +1,11 @@
 import { ArrowLeftIcon } from "lucide-react";
+import { Suspense, lazy } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import Terminal from "@/components/Terminal";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useStatus } from "@/status";
+
+const Terminal = lazy(() => import("@/components/Terminal"));
 
 export function HostTerminal() {
   const { name = "" } = useParams();
@@ -28,5 +31,9 @@ export function HostTerminal() {
     );
   }
 
-  return <Terminal name={name} target="host" fullScreen title={`${name} · root`} onBack={back} />;
+  return (
+    <Suspense fallback={<Skeleton className="fixed inset-0 z-50 rounded-none" />}>
+      <Terminal name={name} target="host" fullScreen title={`${name} · root`} onBack={back} />
+    </Suspense>
+  );
 }

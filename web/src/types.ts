@@ -262,6 +262,7 @@ export interface RouteView {
   id: string;
   spec: RouteSpec;
   gateway?: string;
+  live_gateway?: string | null;
   upstream?: string;
   url: string;
   probe?: ProbeView;
@@ -423,7 +424,7 @@ export type Change =
   | { op: "retag_image"; name: string; image: string; tag: string }
   | { op: "upsert_gateway"; name: string; spec: GatewaySpec }
   | { op: "remove_gateway"; name: string }
-  | { op: "upsert_route"; spec: RouteSpec }
+  | { op: "upsert_route"; spec: RouteSpec; basic_auth?: string }
   | { op: "remove_route"; hostname: string }
   | { op: "upsert_edge_app"; name: string; spec: EdgeAppSpec }
   | { op: "import_edge_app"; name: string; spec: EdgeAppSpec }

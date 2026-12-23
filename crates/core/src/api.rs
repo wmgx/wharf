@@ -2016,6 +2016,9 @@ struct VaultRequest {
   vault: String,
   #[serde(default)]
   expected_version: Option<i64>,
+  /// 首次创建金库时附带管理员登录密码，防止空库误输入错密码建库。
+  #[serde(default)]
+  password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2095,6 +2098,19 @@ async fn set_vault(
   auth.require(Perm::Admin)?;
   crate::login::require_human(&auth)?;
   validate_vault_payload(&req.vault)?;
+  if let Some(password) = req.password {
+    let ok = match crate::login::admin(&s.db).await? {
+      Some((_, hash)) => {
+        crate::login::verify_password_async(password, hash).await?
+      }
+      None => false,
+    };
+    if !ok {
+      return Err(
+        ApiError::new(ErrorCode::Forbidden, "登录密码不对").into(),
+      );
+    }
+  }
   let version = s
     .db
     .call(move |c| {
@@ -5827,6 +5843,7 @@ async fn vault_requires_human_validates_schema_and_cas() {
       Json(VaultRequest {
         vault: valid.clone(),
         expected_version: None,
+        password: None,
       }),
     )
     .await
@@ -5849,6 +5866,7 @@ async fn vault_requires_human_validates_schema_and_cas() {
         Json(VaultRequest {
           vault: bad.into(),
           expected_version: None,
+          password: None,
         }),
       )
       .await
@@ -5860,6 +5878,30 @@ async fn vault_requires_human_validates_schema_and_cas() {
     );
   }
 
+  let hash = crate::login::hash_password("correct-pass").unwrap();
+  s.db
+    .call(move |c| crate::login::set_admin(c, "admin", &hash))
+    .await
+    .unwrap();
+
+  // 空库带错误登录密码时拒绝建库，不写入 vault
+  assert_eq!(
+    set_vault(
+      State(s.clone()),
+      auth(true),
+      Json(VaultRequest {
+        vault: valid.clone(),
+        expected_version: Some(0),
+        password: Some("wrong-pass".into()),
+      }),
+    )
+    .await
+    .unwrap_err()
+    .0
+    .code,
+    ErrorCode::Forbidden
+  );
+
   let Json(initial) =
     show_vault(State(s.clone()), auth(true)).await.ok().unwrap();
   assert_eq!(initial["version"], 0);
@@ -5870,6 +5912,7 @@ async fn vault_requires_human_validates_schema_and_cas() {
     Json(VaultRequest {
       vault: valid.clone(),
       expected_version: Some(0),
+      password: Some("correct-pass".into()),
     }),
   )
   .await
@@ -5885,6 +5928,7 @@ async fn vault_requires_human_validates_schema_and_cas() {
       Json(VaultRequest {
         vault: valid.clone(),
         expected_version: Some(0),
+        password: None,
       }),
     )
     .await
@@ -5900,6 +5944,7 @@ async fn vault_requires_human_validates_schema_and_cas() {
     Json(VaultRequest {
       vault: valid,
       expected_version: Some(1),
+      password: None,
     }),
   )
   .await
