@@ -4862,11 +4862,11 @@ export interface SsoTestResult {
  * `POST /api/sso/users` 新建普通登录账号的请求。
  */
 export interface SsoUserCreateRequest {
-  allowed_oidc_clients?: string[];
-  allowed_routes?: string[];
+  allowed_oidc_clients: string[];
+  allowed_routes: string[];
   display_name?: string | null;
   email?: string | null;
-  enabled?: boolean;
+  enabled: boolean;
   password: string;
   username: string;
 }
@@ -4919,15 +4919,15 @@ export interface SsoUserView {
   /**
    * 当前活跃的浏览器登录会话数。
    */
-  active_sessions?: number;
+  active_sessions: number;
   /**
    * 允许登录的 OIDC 客户端 ID 列表（含独立客户端与路由 OIDC 域名）。
    */
-  allowed_oidc_clients?: string[];
+  allowed_oidc_clients: string[];
   /**
    * 允许通过门禁的域名列表。
    */
-  allowed_routes?: string[];
+  allowed_routes: string[];
   created_at: string;
   display_name?: string;
   email?: string | null;
@@ -4936,7 +4936,7 @@ export interface SsoUserView {
   /**
    * 是否已开启两步验证（TOTP）。
    */
-  totp_enabled?: boolean;
+  totp_enabled: boolean;
   updated_at: string;
   username: string;
 }
