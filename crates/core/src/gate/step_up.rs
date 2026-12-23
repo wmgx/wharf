@@ -53,7 +53,7 @@ impl SessionInfo {
     let Some(allowed) = &self.allowed_routes else {
       return true;
     };
-    let target = crate::world::normalize_hostname(host);
+    let target = wharf_api_types::normalize_host(host);
     allowed
       .iter()
       .any(|item| item.eq_ignore_ascii_case(&target))

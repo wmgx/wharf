@@ -262,7 +262,7 @@ export function SsoUsers({
         fill
         rows={rows}
         loading={loading && !data}
-        keyOf={(u) => u.username}
+        rowKey={(u) => u.username}
         empty={
           <EmptyState
             title="还没有普通登录账号"
@@ -280,11 +280,11 @@ export function SsoUsers({
             }
           />
         }
-        columns={[
+        cols={[
           {
             key: "username",
-            label: "账号",
-            render: (u) => (
+            header: "账号",
+            cell: (u) => (
               <div className="min-w-0">
                 <div className="font-mono font-medium">{u.username}</div>
                 {(u.display_name || u.email) && (
@@ -297,8 +297,8 @@ export function SsoUsers({
           },
           {
             key: "state",
-            label: "状态",
-            render: (u) => (
+            header: "状态",
+            cell: (u) => (
               <div className="flex flex-wrap items-center gap-1.5">
                 <StatusBadge tone={u.enabled ? "ok" : "idle"} text={u.enabled ? "正常" : "已停用"} />
                 <StatusBadge
@@ -310,8 +310,8 @@ export function SsoUsers({
           },
           {
             key: "scope",
-            label: "授权范围",
-            render: (u) => (
+            header: "授权范围",
+            cell: (u) => (
               <div className="text-xs text-muted-foreground">
                 <div>OIDC {(u.allowed_oidc_clients ?? []).length} 个 · 门禁 {(u.allowed_routes ?? []).length} 个</div>
                 {((u.allowed_oidc_clients ?? []).length > 0 || (u.allowed_routes ?? []).length > 0) && (
@@ -324,14 +324,14 @@ export function SsoUsers({
           },
           {
             key: "sessions",
-            label: "活跃会话",
-            render: (u) => <span className="font-mono text-xs">{u.active_sessions ?? 0}</span>,
+            header: "活跃会话",
+            cell: (u) => <span className="font-mono text-xs">{u.active_sessions ?? 0}</span>,
           },
           {
             key: "ops",
-            label: "",
-            align: "right",
-            render: (u) => (
+            header: "",
+            right: true,
+            cell: (u) => (
               <div className="flex flex-wrap justify-end gap-1">
                 <Button type="button" variant="outline" size="xs" onClick={() => openEdit(u)}>
                   编辑

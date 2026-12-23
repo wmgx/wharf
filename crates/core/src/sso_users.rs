@@ -42,7 +42,6 @@ use crate::{
   lockout::{self, LockScope},
   login,
   state::AppState,
-  world::normalize_hostname,
 };
 
 pub(crate) const COOKIE: &str = "wharf_sso_session";
@@ -117,7 +116,7 @@ impl SsoUserRecord {
   }
 
   pub(crate) fn allows_route(&self, host: &str) -> bool {
-    let target = normalize_hostname(host);
+    let target = wharf_api_types::normalize_host(host);
     self
       .allowed_routes
       .iter()
@@ -521,7 +520,7 @@ fn clean_allowed_routes(
 ) -> Result<Vec<String>, ApiError> {
   let mut set = BTreeSet::new();
   for item in raw {
-    let host = normalize_hostname(&item);
+    let host = wharf_api_types::normalize_host(&item);
     if host.is_empty() {
       continue;
     }
