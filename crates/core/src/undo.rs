@@ -132,6 +132,9 @@ pub(crate) fn build_record(
       }
       Step::CloneData { .. } => non_reversible
         .push("包含服务数据克隆步骤，无法自动撤销".into()),
+      Step::PubSvcRevoke { .. } => non_reversible.push(
+        "包含公共服务凭据或存储桶回收步骤，无法自动撤销".into(),
+      ),
       _ => {}
     }
   }

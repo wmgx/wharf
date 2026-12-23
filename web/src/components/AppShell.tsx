@@ -230,7 +230,7 @@ export function AppShell({
 
   const running = recentRuns.filter((r) => r.status === "running");
   const finished = recentRuns.filter((r) => r.status !== "running").slice(0, 4);
-  const pendingArmed = armed && (armed.status === "pending_confirm" || armed.status === "running");
+  const pendingArmed = armed && (armed.status === "pending_confirm" || armed.status === "running" || armed.status === "rolling_back");
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -645,6 +645,8 @@ function ArmedCard({ armed, onConfirm, onRollback }: { armed: ArmedApplyView; on
           <>
             确认功能正常后点「确认保留」；<span className="tabular-nums text-warning font-medium">{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}</span> 内未确认将自动回滚
           </>
+        ) : armed.status === "rolling_back" ? (
+          "正在自动回滚…"
         ) : (
           "带保险变更执行中…"
         )}

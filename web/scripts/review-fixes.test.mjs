@@ -5,6 +5,7 @@ import { createServer } from "vite";
 
 let vite;
 let planFlow;
+let coreRollback;
 let copyService;
 let composeMod;
 let servicePreset;
@@ -18,8 +19,9 @@ before(async () => {
     resolve: { alias: { "@": resolve("src") } },
     server: { middlewareMode: true, hmr: false, watch: null },
   });
-  [planFlow, copyService, composeMod, servicePreset, observeLogs, { ApiError }] = await Promise.all([
+  [planFlow, coreRollback, copyService, composeMod, servicePreset, observeLogs, { ApiError }] = await Promise.all([
     vite.ssrLoadModule("/src/lib/planFlowState.ts"),
+    vite.ssrLoadModule("/src/lib/coreRollback.ts"),
     vite.ssrLoadModule("/src/lib/copyService.ts"),
     vite.ssrLoadModule("/src/lib/compose.ts"),
     vite.ssrLoadModule("/src/lib/servicePreset.ts"),
@@ -105,6 +107,61 @@ test("PlanFlow: 备注触发 Plan B 增加高危项时阻断直提并重算保�
   });
   assert.equal(step2.kind, "run_loaded");
   assert.deepEqual(appliedBodies, [{ plan_id: "plan-B", confirm: ["delete:volume/demo"] }]);
+});
+
+test("PlanFlow: 按后端 can_arm / require_armed 与活跃保险状态计算带保险选项", () => {
+  const noWritePlan = makePlan(
+    "plan-no-write",
+    [{ id: 1, address: "service/demo", layer: "container", action: "update", impacts: ["restart"], reason: "仅重启" }],
+    { can_arm: false },
+  );
+  const reversiblePlan = makePlan(
+    "plan-rev",
+    [{ id: 1, address: "route/demo.example.test", layer: "config", action: "delete", impacts: ["remove"], reason: "移除路由" }],
+    { can_arm: true },
+  );
+  const protectedPrepared = makePlan(
+    "plan-prot",
+    [{ id: 1, address: "host-security/s1/ssh", layer: "config", action: "update", impacts: [], reason: "更新 SSH" }],
+    { can_arm: true, require_armed: true },
+  );
+
+  assert.equal(planFlow.computePlanProtection(noWritePlan, false, true, true).canArm, false);
+  assert.equal(planFlow.computePlanProtection(noWritePlan, false, true, true).useArmed, false);
+
+  const rev = planFlow.computePlanProtection(reversiblePlan, false, true, true, false);
+  assert.equal(rev.canArm, true);
+  assert.equal(rev.useArmed, true);
+  assert.equal(rev.armedBlockedByActive, false);
+
+  const revBusy = planFlow.computePlanProtection(reversiblePlan, false, true, true, true);
+  assert.equal(revBusy.canArm, true);
+  assert.equal(revBusy.armedBlockedByActive, true);
+  assert.equal(revBusy.useArmed, false);
+
+  const prot = planFlow.computePlanProtection(protectedPrepared, false, true, false, false);
+  assert.equal(prot.required, true);
+  assert.equal(prot.canArm, true);
+  assert.equal(prot.useArmed, true);
+});
+
+test("控制面回退: 默认保库回退与指定标签恢复热快照构造正确", () => {
+  assert.equal(
+    coreRollback.buildCoreRollbackPreviewPath({ toTag: "", restoreDb: false, snapshotId: "snap-1" }),
+    "/api/upgrade/rollback",
+  );
+  assert.equal(
+    coreRollback.buildCoreRollbackPreviewPath({ toTag: " sha-1234abc ", restoreDb: true, snapshotId: "snap-1" }),
+    "/api/upgrade/rollback?to_tag=sha-1234abc&restore_db=true&snapshot_id=snap-1",
+  );
+  assert.deepEqual(
+    coreRollback.buildCoreRollbackRequest({ toTag: "", restoreDb: false, snapshotId: "snap-1" }, "snap-default"),
+    {},
+  );
+  assert.deepEqual(
+    coreRollback.buildCoreRollbackRequest({ toTag: "sha-1234abc", restoreDb: true, snapshotId: "" }, "snap-default"),
+    { to_tag: "sha-1234abc", restore_db: true, snapshot_id: "snap-default" },
+  );
 });
 
 test("PlanFlow: 提交超时按实际 Plan ID 回查、锁定防重提，拿到 run_id 后读失败保留状态", async () => {

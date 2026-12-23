@@ -150,6 +150,8 @@ fn plan_notes_respect_scope_and_compact() {
         note: "服务器备注".into(),
       },
     ],
+    can_arm: false,
+    require_armed: false,
   };
   let scope: BTreeSet<String> = ["blog".into()].into();
   let visible_routes: BTreeSet<String> =

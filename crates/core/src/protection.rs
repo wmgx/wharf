@@ -352,6 +352,9 @@ pub(crate) async fn plan(
 }
 
 fn require_armed(mut planned: Planned) -> Planned {
+  let active = !planned.plan.items.is_empty();
+  planned.plan.can_arm = active;
+  planned.plan.require_armed = active;
   for cmd in &mut planned.plan.suggest {
     cmd.push_str(" --confirm-within 3m");
   }

@@ -230,3 +230,98 @@ async fn armed_apply_disconnect_before_confirm_triggers_auto_rollback()
   let world = snapshot::load(&state.db).await.unwrap().world;
   assert_eq!(world.servers["s1"].settings.traffic_reset_day, Some(3));
 }
+
+#[tokio::test]
+async fn plan_armability_matches_reversible_protected_and_blocked_rules()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_server(&state, "s1", Some(1)).await;
+
+  // 主路径：普通可逆配置变更允许带保险执行，但不是强制开启。
+  let reversible = planner::make_plan(
+    &state,
+    PlanRequest {
+      changes: vec![Change::UpdateServer {
+        name: "s1".into(),
+        settings: ServerSettings {
+          host_system: true,
+          traffic_reset_day: Some(9),
+          ..Default::default()
+        },
+      }],
+      ..Default::default()
+    },
+  )
+  .await
+  .unwrap();
+  assert!(reversible.plan.can_arm);
+  assert!(!reversible.plan.require_armed);
+
+  // 空计划和仅含不可逆步骤 / 强制移除的计划都不可带保险。
+  let empty = planner::make_plan(&state, PlanRequest::default())
+    .await
+    .unwrap();
+  assert!(!empty.plan.can_arm);
+  assert!(!empty.plan.require_armed);
+
+  let before = snapshot::load(&state.db).await.unwrap().world;
+  assert!(!plan_supports_armed(
+    &before,
+    &reversible.writes,
+    &reversible.steps,
+    true,
+  ));
+  let purge_step = vec![StepPlan {
+    items: vec![1],
+    title: "删除服务数据".into(),
+    step: Step::ServiceDown {
+      server: "s1".into(),
+      service: "demo".into(),
+      purge_data: true,
+      instance_id: None,
+      has_relative_mounts: false,
+    },
+  }];
+  assert!(!plan_supports_armed(
+    &before,
+    &reversible.writes,
+    &purge_step,
+    false,
+  ));
+  let pubsvc_step = vec![StepPlan {
+    items: vec![1],
+    title: "回收公共服务绑定".into(),
+    step: Step::PubSvcRevoke {
+      provider: "s3".into(),
+      service: "demo".into(),
+      binding_id: "b1".into(),
+      purge_data: false,
+    },
+  }];
+  assert!(!plan_supports_armed(
+    &before,
+    &reversible.writes,
+    &pubsvc_step,
+    false,
+  ));
+  let no_write_step = vec![StepPlan {
+    items: vec![1],
+    title: "仅停止容器".into(),
+    step: Step::ServiceStop {
+      service: "demo".into(),
+    },
+  }];
+  assert!(!plan_supports_armed(&before, &[], &no_write_step, false));
+
+  // 受保护步骤：支持并强制带保险。
+  let protected_step = vec![StepPlan {
+    items: vec![1],
+    title: "校验带保险执行".into(),
+    step: Step::Protected {
+      operation: Box::new(
+        crate::protection::ProtectedOperation::ClosePublic,
+      ),
+    },
+  }];
+  assert!(plan_supports_armed(&before, &[], &protected_step, false));
+}

@@ -98,6 +98,8 @@ fn plan(
     suggest: vec![],
     note: None,
     notes: vec![],
+    can_arm: false,
+    require_armed: false,
   }
 }
 

@@ -53,6 +53,8 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     suggest: vec![],
     note: None,
     notes: vec![],
+    can_arm: false,
+    require_armed: false,
   }
 }
 

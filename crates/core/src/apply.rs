@@ -6873,6 +6873,8 @@ mod tests {
       suggest: vec![],
       note: None,
       notes: vec![],
+      can_arm: false,
+      require_armed: false,
     };
     assert_eq!(
       crate::host_access::require_plan_host(
