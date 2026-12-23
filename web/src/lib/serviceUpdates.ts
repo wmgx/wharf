@@ -24,6 +24,19 @@ export interface ServiceImageEntry {
   containers: string[];
 }
 
+export interface IgnoredUpgradeEntry {
+  key: string;
+  service: string;
+  serviceDisplayName: string;
+  /** 存入 spec.update_ignore 的原始匹配键（"*" / 仓库名 / 完整镜像）。 */
+  ruleImage: string;
+  scope: "all" | "major";
+  /** 多容器 Compose 命中时的容器名列表。 */
+  containers: string[];
+  /** 命中的当前镜像列表。 */
+  matchedImages: string[];
+}
+
 export interface ServiceLike {
   name: string;
   spec: {
@@ -720,4 +733,47 @@ export function filterServiceUpdateByIgnore(
     newer: ignoredAll ? false : upd.newer,
     tags,
   };
+}
+
+/** 汇总传入服务的已忽略更新规则，并反查多容器服务的容器名便于弹窗展示与一键解除。 */
+export function buildIgnoredUpgradeEntries(
+  services: readonly ServiceLike[],
+): IgnoredUpgradeEntry[] {
+  const out: IgnoredUpgradeEntry[] = [];
+  for (const svc of services) {
+    const rules = svc.spec.update_ignore;
+    if (!rules?.length) continue;
+    const displayName = svc.spec.display_name || svc.name;
+    const checkable = serviceCheckableImages(svc);
+    const multi =
+      checkable.length > 1 ||
+      checkable.some((e) => e.containers.length > 1) ||
+      (svc.containers?.length ?? 0) > 1;
+    for (const rule of rules) {
+      const containers: string[] = [];
+      const matchedImages: string[] = [];
+      if (rule.image !== "*") {
+        for (const entry of checkable) {
+          if (entry.image === rule.image || imageRepo(entry.image) === rule.image) {
+            if (!matchedImages.includes(entry.image)) matchedImages.push(entry.image);
+            if (multi) {
+              for (const c of entry.containers) {
+                if (!containers.includes(c)) containers.push(c);
+              }
+            }
+          }
+        }
+      }
+      out.push({
+        key: `${svc.name}::${rule.image}`,
+        service: svc.name,
+        serviceDisplayName: displayName,
+        ruleImage: rule.image,
+        scope: rule.scope,
+        containers,
+        matchedImages,
+      });
+    }
+  }
+  return out;
 }

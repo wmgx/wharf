@@ -18,6 +18,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import {
   SOURCE_IMAGE_KEY,
   buildBatchUpgradeItems,
+  buildIgnoredUpgradeEntries,
   buildUpgradeChanges,
   directImageIgnoreScope,
   filterServiceUpdateByIgnore,
@@ -25,7 +26,9 @@ import {
   serviceCheckableImages,
   setContainerImageIgnore,
   setServiceWideIgnore,
+  setUpdateIgnoreRule,
   wholeServiceIgnoreScope,
+  type IgnoredUpgradeEntry,
   type ServiceUpdateLike,
   type ServiceUpgradeItem,
   type UpdateIgnoreRule,
@@ -123,6 +126,7 @@ function IgnoreMenu({
 
 const EMPTY_SERVICES: ServiceView[] = [];
 const EMPTY_ITEMS: ServiceUpgradeItem[] = [];
+const EMPTY_IGNORED: IgnoredUpgradeEntry[] = [];
 
 export function UpgradeDialog({
   open,
@@ -201,6 +205,10 @@ export function UpgradeDialog({
   const items = useMemo(
     () => (open ? buildBatchUpgradeItems(liveServices, effectiveUpdates) : EMPTY_ITEMS),
     [open, liveServices, effectiveUpdates],
+  );
+  const ignoredEntries = useMemo(
+    () => (open ? buildIgnoredUpgradeEntries(liveServices) : EMPTY_IGNORED),
+    [open, liveServices],
   );
 
   const groups = useMemo(() => {
@@ -394,6 +402,35 @@ export function UpgradeDialog({
     }
   };
 
+  const restoreIgnore = async (entry: IgnoredUpgradeEntry) => {
+    if (ignoringKey) return;
+    const latestSvc = latestServiceSpec(entry.service);
+    if (!latestSvc) return;
+    const nextRules = setUpdateIgnoreRule(
+      latestSvc.spec.update_ignore,
+      entry.ruleImage,
+      null,
+    );
+    const nextSpec: ServiceSpec = { ...latestSvc.spec, update_ignore: nextRules };
+    const busyKey = `restore:${entry.key}`;
+    const label =
+      entry.containers.length > 0
+        ? entry.containers.join("/")
+        : entry.ruleImage === "*"
+          ? entry.serviceDisplayName
+          : entry.ruleImage;
+    setIgnoringKey(busyKey);
+    try {
+      const applied = await persistSpec(entry.service, nextSpec, `解除忽略 ${label}`);
+      if (!applied) return;
+      toast.success(`已解除 ${label} 忽略`);
+    } catch (e) {
+      toast.error(`解除忽略失败：${(e as Error).message}`);
+    } finally {
+      setIgnoringKey(null);
+    }
+  };
+
   const selectedCount = items.filter((i) => checked.has(i.key)).length;
   const selectedServices = new Set(
     items.filter((i) => checked.has(i.key)).map((i) => i.service),
@@ -427,7 +464,9 @@ export function UpgradeDialog({
       ? `升级 ${groups[0].displayName}`
       : groups.length > 1
         ? `批量升级（${groups.length} 个服务）`
-        : "升级服务");
+        : liveServices.length === 1
+          ? `升级 ${liveServices[0].spec.display_name || liveServices[0].name}`
+          : "升级服务");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -729,6 +768,79 @@ export function UpgradeDialog({
                 </div>
               );
             })
+          )}
+
+          {ignoredEntries.length > 0 && (
+            <div className="divide-y">
+              <div className="px-5 py-2 bg-muted/30 text-meta text-muted-foreground">
+                已忽略（{ignoredEntries.length}）
+              </div>
+              {ignoredEntries.map((entry) => {
+                const busyKey = `restore:${entry.key}`;
+                const rowBusy = ignoringKey === busyKey;
+                const multiServices = liveServices.length > 1;
+                const primaryLabel =
+                  entry.ruleImage === "*"
+                    ? multiServices
+                      ? entry.serviceDisplayName
+                      : "整个服务"
+                    : entry.containers.length > 0
+                      ? multiServices
+                        ? `${entry.serviceDisplayName} · ${entry.containers.join(" / ")}`
+                        : entry.containers.join(" / ")
+                      : multiServices
+                        ? `${entry.serviceDisplayName} · ${entry.ruleImage}`
+                        : entry.ruleImage;
+                const subImage =
+                  entry.ruleImage === "*"
+                    ? undefined
+                    : entry.matchedImages.length > 0
+                      ? entry.matchedImages.join("、")
+                      : entry.containers.length > 0
+                        ? entry.ruleImage
+                        : undefined;
+                return (
+                  <div
+                    key={entry.key}
+                    className={`flex items-center justify-between gap-3 px-5 py-2.5 text-body transition-opacity ${rowBusy ? "opacity-60" : ""}`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            entry.containers.length > 0 || entry.ruleImage === "*"
+                              ? "font-medium truncate"
+                              : "font-mono text-meta break-all"
+                          }
+                        >
+                          {primaryLabel}
+                        </span>
+                        <Tag>{entry.scope === "all" ? "忽略全部" : "忽略大版本"}</Tag>
+                      </div>
+                      {subImage && subImage !== primaryLabel && (
+                        <div
+                          className="font-mono text-meta text-muted-foreground truncate"
+                          title={subImage}
+                        >
+                          {subImage}
+                        </div>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="shrink-0 text-muted-foreground"
+                      disabled={Boolean(ignoringKey)}
+                      onClick={() => void restoreIgnore(entry)}
+                    >
+                      {rowBusy && <Loader2Icon className="size-3 animate-spin" />}
+                      解除
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 

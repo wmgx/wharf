@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   REFRESH_TARGET,
   buildBatchUpgradeItems,
+  buildIgnoredUpgradeEntries,
   buildServiceUpgradeItems,
   buildUpgradeChanges,
   directImageIgnoreScope,
@@ -321,4 +322,67 @@ test("本地按 update_ignore 即时过滤可升级项（与后端一致）", ()
     filterServiceUpdateByIgnore(buildSvc, { newer: true }, [{ image: "*", scope: "all" }])?.newer,
     false,
   );
+});
+
+test("汇总弹窗内已忽略更新列表：反查多容器名并保留整服务与历史规则", () => {
+  const composeSvc = {
+    name: "sub2api",
+    spec: {
+      source: {
+        compose: {
+          content: [
+            "services:",
+            "  sub2api:",
+            "    image: demo/sub2api:0.2.31",
+            "  postgres:",
+            "    image: postgres:18-alpine",
+            "  redis:",
+            "    image: redis:8-alpine",
+          ].join("\n"),
+        },
+      },
+      update_ignore: [
+        { image: "legacy/old:1.0", scope: "all" },
+        { image: "postgres", scope: "major" },
+      ],
+    },
+  };
+  const singleSvc = {
+    name: "vault",
+    spec: {
+      display_name: "密码库",
+      source: { image: "demo/vault:latest" },
+      update_ignore: [{ image: "*", scope: "all" }],
+    },
+  };
+
+  assert.deepEqual(buildIgnoredUpgradeEntries([composeSvc, singleSvc]), [
+    {
+      key: "sub2api::legacy/old:1.0",
+      service: "sub2api",
+      serviceDisplayName: "sub2api",
+      ruleImage: "legacy/old:1.0",
+      scope: "all",
+      containers: [],
+      matchedImages: [],
+    },
+    {
+      key: "sub2api::postgres",
+      service: "sub2api",
+      serviceDisplayName: "sub2api",
+      ruleImage: "postgres",
+      scope: "major",
+      containers: ["postgres"],
+      matchedImages: ["postgres:18-alpine"],
+    },
+    {
+      key: "vault::*",
+      service: "vault",
+      serviceDisplayName: "密码库",
+      ruleImage: "*",
+      scope: "all",
+      containers: [],
+      matchedImages: [],
+    },
+  ]);
 });
