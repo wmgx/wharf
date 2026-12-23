@@ -40,7 +40,7 @@ export function alertDestination(
   isCustom?: boolean,
 ): string | null {
   if (rule === "daily_digest") return null;
-  if (rule === "auto_ban") return "/inbox?tab=bans&sub=auto";
+  if (rule === "auto_ban") return "/network?tab=access&sub=auto";
   if (rule === "login_lockout") {
     return subject ? `/domains/${encodeURIComponent(subject)}` : "/account";
   }

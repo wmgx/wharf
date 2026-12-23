@@ -8,19 +8,21 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useStatus } from "@/status";
 import type { NetworkView } from "@/types";
 import { Egress } from "./egress";
+import { IpAclPanel } from "./ip-acl";
 import { LinkSheet } from "./link-sheet";
 import { Machines } from "./machines";
 import { Paths } from "./paths";
 
 const Topology = lazy(() => import("./topology").then((m) => ({ default: m.Topology })));
-type NetTab = "machines" | "egress" | "map";
+type NetTab = "machines" | "egress" | "access" | "map";
 
 export function NetworkPage() {
   const { status } = useStatus();
   const { data: net, error, refresh } = usePoll<NetworkView>("/api/network", 30000);
   const [params, setParams] = useSearchParams();
   const rawTab = params.get("tab") ?? "machines";
-  const tab: NetTab = rawTab === "egress" || rawTab === "map" ? rawTab : "machines";
+  const tab: NetTab =
+    rawTab === "egress" || rawTab === "access" || rawTab === "map" ? rawTab : "machines";
   const meshSub: "machines" | "paths" = params.get("sub") === "paths" ? "paths" : "machines";
 
   const [a, b] = (params.get("link") ?? "").split("~");
@@ -46,6 +48,7 @@ export function NetworkPage() {
           <TabsList className="max-sm:justify-between max-sm:gap-0 max-sm:[&>button]:px-1.5 max-sm:[&>button]:text-xs">
             <TabsTrigger value="machines">组网与连通</TabsTrigger>
             <TabsTrigger value="egress">出口代理</TabsTrigger>
+            <TabsTrigger value="access">访问控制</TabsTrigger>
             <TabsTrigger value="map">拓扑</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -79,6 +82,9 @@ export function NetworkPage() {
         </TabsContent>
         <TabsContent value="egress" className="mt-0">
           {status ? <Egress status={status} /> : <CardsSkeleton />}
+        </TabsContent>
+        <TabsContent value="access" className="mt-0">
+          <IpAclPanel />
         </TabsContent>
         <TabsContent value="map" className="mt-0">
           <Suspense fallback={<CardsSkeleton />}>

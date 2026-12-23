@@ -402,7 +402,7 @@ export function AppShell({
                     <ArrowLeftRight className="size-3.5 mr-1.5" />
                     四层端口转发
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => guardedNavigate("/inbox?tab=bans&sub=leases&new=lease")}>
+                  <DropdownMenuItem onSelect={() => guardedNavigate("/network?tab=access&sub=leases&new=lease")}>
                     <Unlock className="size-3.5 mr-1.5" />
                     临时放行 IP
                   </DropdownMenuItem>

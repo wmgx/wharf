@@ -26,12 +26,11 @@ import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type { AlertMeta, AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
-import { BansPanel } from "./bans";
 import { History } from "./history";
 import { InboxRulesPanel } from "./rules-panel";
 
 type FilterKind = "all" | "error" | "warn" | "update" | "acked";
-type InboxViewTab = "open" | "history" | "rules" | "bans";
+type InboxViewTab = "open" | "history" | "rules";
 
 interface InboxItem {
   id: string;
@@ -48,7 +47,7 @@ interface InboxItem {
   issue?: Issue;
 }
 
-/** 待处理：当前待处理事项、告警记录、规则与通知、封禁与防护 */
+/** 待处理：当前待处理事项、告警记录、规则与通知 */
 export function InboxPage() {
   const { status, refresh } = useStatus();
   const { guardedNavigate } = useShell();
@@ -57,9 +56,7 @@ export function InboxPage() {
   const [sp, setSp] = useSearchParams();
   const rawTab = sp.get("tab");
   const viewTab: InboxViewTab =
-    rawTab === "history" || rawTab === "rules" || rawTab === "bans"
-      ? rawTab
-      : "open";
+    rawTab === "history" || rawTab === "rules" ? rawTab : "open";
   const { data: alerts, refresh: refreshAlerts } = usePoll<AlertsView>("/api/alerts", 30000);
 
   const [filter, setFilter] = useListState<FilterKind>("filter", "all");
@@ -234,7 +231,6 @@ export function InboxPage() {
             </TabsTrigger>
             <TabsTrigger value="history">告警记录</TabsTrigger>
             <TabsTrigger value="rules">规则与通知</TabsTrigger>
-            <TabsTrigger value="bans">封禁与防护</TabsTrigger>
           </TabsList>
         </Tabs>
       </PageHeader>
@@ -243,8 +239,6 @@ export function InboxPage() {
         <History onOpenRule={() => setViewTab("rules")} />
       ) : viewTab === "rules" ? (
         <InboxRulesPanel />
-      ) : viewTab === "bans" ? (
-        <BansPanel />
       ) : (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-1.5 text-xs">

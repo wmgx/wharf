@@ -638,7 +638,7 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
       let server = subject.split_once(':').map_or(subject, |s| s.0);
       format!("/servers/{}?tab=procs", urlencoding::encode(server))
     }
-    "auto_ban" => "/inbox?tab=bans&sub=auto".into(),
+    "auto_ban" => "/network?tab=access&sub=auto".into(),
     "login_lockout" => "/inbox?tab=history".into(),
     _ if crate::rules::is_custom_rule(rule) => {
       format!("/services/{name}?tab=metrics")
@@ -822,7 +822,7 @@ mod tests {
     assert_eq!(page_path("unknown", None), "/inbox");
     assert_eq!(
       page_path("auto_ban", Some("203.0.113.9")),
-      "/inbox?tab=bans&sub=auto"
+      "/network?tab=access&sub=auto"
     );
     assert_eq!(
       page_path("route_401_403_surge", Some("app.example.com")),
