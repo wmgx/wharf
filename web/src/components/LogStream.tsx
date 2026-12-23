@@ -12,6 +12,7 @@ import { Segmented } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot } from "./common";
+import { formatLogClock, formatLogTimestamp, normalizeLogTextTimestamps } from "@/lib/logView";
 import { FILL_LOG } from "@/lib/utils";
 
 const MAX_LINES = 5000;
@@ -83,10 +84,11 @@ export function LogStream({ path }: { path: string }) {
   };
 
   const download = () => {
-    const blob = new Blob([shown.join("\n") + "\n"], { type: "text/plain" });
+    const stamp = formatLogTimestamp(new Date().toISOString()).slice(0, 19).replace(/[:T]/g, "-");
+    const blob = new Blob([normalizeLogTextTimestamps(shown.join("\n")) + "\n"], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+    a.download = `logs-${stamp}.txt`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -178,12 +180,12 @@ export function LogStream({ path }: { path: string }) {
   );
 }
 
-/** compose 日志格式：`服务-1  | 2026-10-20T12:00:00.000Z 内容`。时间戳调暗，错误标红，匹配的关键字高亮。 */
+/** compose 日志格式：`服务-1  | 2026-10-20T20:00:00.000+08:00 内容`。时间戳调暗，错误标红，匹配的关键字高亮。 */
 function LogLine({ line, query }: { line: string; query: string }) {
   if (line.startsWith("[wharf]"))
     return <div className="text-warning">{line}</div>;
-  const m = line.match(/^(.*?\|\s*)?(\d{4}-\d\d-\d\dT[\d:.]+Z?)\s(.*)$/);
-  const time = m ? m[2].slice(11, 19) : null;
+  const m = line.match(/^(.*?\|\s*)?(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)?)\s(.*)$/);
+  const time = m ? formatLogClock(m[2]) : null;
   const body = m ? m[3] : line;
   return (
     <div>

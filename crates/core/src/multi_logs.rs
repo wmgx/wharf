@@ -272,14 +272,23 @@ pub(super) async fn fetch(
     );
   }
 
+  let offset =
+    state.db.call(|c| crate::config_api::offset(c)).await?;
   let mut result = if let Some(search) = search {
-    let merged = merge(&logs, usize::MAX);
+    let merged = log_search::convert_text_timestamps(
+      &merge(&logs, usize::MAX),
+      offset,
+    );
     drop(logs);
     // Agent 各自按截止时间选日志，合并后保留各服务的时间戳续行。
     let found = search.text(&merged);
     serde_json::to_value(found).unwrap_or_default()
   } else {
-    json!({ "logs": merge(&logs, tail as usize) })
+    let merged = log_search::convert_text_timestamps(
+      &merge(&logs, tail as usize),
+      offset,
+    );
+    json!({ "logs": merged })
   };
   result["services"] = json!(services);
   result["warnings"] = json!(warnings);

@@ -19,7 +19,7 @@ use axum::{
   http::{HeaderMap, StatusCode, header},
   response::{IntoResponse, Response},
 };
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use futures_util::{SinkExt, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::Value;
@@ -275,6 +275,7 @@ pub async fn stream(
     provider.start_worker_tail(&project, &filter),
   )
   .await?;
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
   let sse = wants_sse(&headers);
   let (tx, rx) = mpsc::channel::<String>(BACKLOG);
   let cancel = CancellationToken::new();
@@ -282,8 +283,10 @@ pub async fn stream(
   let tail_id = session.id;
   let tail_url = session.url;
   tokio::spawn(async move {
-    if let Err(msg) =
-      pump_tail_ws(&tail_url, &tx, json_mode, duration, &cancel).await
+    if let Err(msg) = pump_tail_ws(
+      &tail_url, &tx, json_mode, duration, offset, &cancel,
+    )
+    .await
       && !cancel.is_cancelled()
     {
       let _ = tx
@@ -388,6 +391,7 @@ async fn pump_tail_ws(
   tx: &mpsc::Sender<String>,
   json_mode: bool,
   duration: Duration,
+  offset: FixedOffset,
   cancel: &CancellationToken,
 ) -> Result<(), String> {
   let req = tail_ws_request(url)?;
@@ -407,13 +411,13 @@ async fn pump_tail_ws(
       _ = &mut deadline => break,
       msg = ws.next() => match msg {
         Some(Ok(Message::Text(text))) => {
-          for line in format_tail_event(&text, json_mode) {
+          for line in format_tail_event(&text, json_mode, offset) {
             let _ = tx.try_send(line);
           }
         }
         Some(Ok(Message::Binary(bytes))) => {
           if let Ok(text) = std::str::from_utf8(&bytes) {
-            for line in format_tail_event(text, json_mode) {
+            for line in format_tail_event(text, json_mode, offset) {
               let _ = tx.try_send(line);
             }
           }
@@ -432,14 +436,19 @@ async fn pump_tail_ws(
 }
 
 /// 将一条 Cloudflare Workers Tail JSON 事件格式化为输出行（已脱敏）。
-pub fn format_tail_event(raw: &str, json_mode: bool) -> Vec<String> {
-  format_tail_event_with(raw, json_mode, &[])
+pub fn format_tail_event(
+  raw: &str,
+  json_mode: bool,
+  offset: FixedOffset,
+) -> Vec<String> {
+  format_tail_event_with(raw, json_mode, &[], offset)
 }
 
 fn format_tail_event_with(
   raw: &str,
   json_mode: bool,
   extra_secrets: &[String],
+  offset: FixedOffset,
 ) -> Vec<String> {
   let redact =
     |s: &str| crate::log_redact::redact_text_with(s, extra_secrets);
@@ -455,7 +464,7 @@ fn format_tail_event_with(
       serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string());
     return vec![redact(&compact)];
   }
-  let ts = format_ts(val["eventTimestamp"].as_i64());
+  let ts = format_ts(val["eventTimestamp"].as_i64(), offset);
   let outcome = val["outcome"].as_str().unwrap_or("unknown");
   let header = if let Some(req) = val["event"]["request"].as_object()
   {
@@ -490,9 +499,9 @@ fn format_tail_event_with(
   lines
 }
 
-fn format_ts(ms: Option<i64>) -> String {
+fn format_ts(ms: Option<i64>, offset: FixedOffset) -> String {
   ms.and_then(DateTime::from_timestamp_millis)
-    .map(|t| t.format("%H:%M:%S").to_string())
+    .map(|t| t.with_timezone(&offset).format("%H:%M:%S").to_string())
     .unwrap_or_else(|| "--:--:--".to_string())
 }
 
@@ -516,6 +525,10 @@ fn format_message_parts(value: &Value) -> String {
 mod tests {
   use super::*;
   use serde_json::json;
+
+  fn default_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).expect("东八区偏移有效")
+  }
 
   #[test]
   fn tail_formats_request_cron_and_redacts_secrets() {
@@ -544,8 +557,10 @@ mod tests {
       &req_event,
       false,
       std::slice::from_ref(&secret),
+      default_offset(),
     );
     assert_eq!(pretty.len(), 4);
+    assert!(pretty[0].starts_with("[06:13:20] "));
     assert!(
       pretty[0].contains("POST https://example.test/hook?token=***")
     );
@@ -562,6 +577,7 @@ mod tests {
       &req_event,
       true,
       std::slice::from_ref(&secret),
+      default_offset(),
     );
     assert_eq!(json_lines.len(), 1);
     assert!(!json_lines[0].contains(&secret));
@@ -574,7 +590,8 @@ mod tests {
       "logs": []
     })
     .to_string();
-    let cron_lines = format_tail_event(&cron_event, false);
+    let cron_lines =
+      format_tail_event(&cron_event, false, default_offset());
     assert_eq!(cron_lines.len(), 1);
     assert!(cron_lines[0].contains("cron \"*/5 * * * *\" (ok)"));
   }
@@ -649,9 +666,16 @@ mod tests {
 
     let (tx, mut rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
-    pump_tail_ws(&url, &tx, false, Duration::from_secs(5), &cancel)
-      .await
-      .unwrap();
+    pump_tail_ws(
+      &url,
+      &tx,
+      false,
+      Duration::from_secs(5),
+      default_offset(),
+      &cancel,
+    )
+    .await
+    .unwrap();
     drop(tx);
     server.await.unwrap();
     let mut got = Vec::new();
