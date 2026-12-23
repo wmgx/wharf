@@ -1,9 +1,11 @@
 //! 日志搜索：按关键字过滤、只看报错并按内容去重计数、限制每行长度，避免几万行日志把 AI 淹没。
 //! 时间范围由 agent 的 `docker compose logs --since` 处理，这里只处理拿回来的文本。
 
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
-use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use chrono::{
+  DateTime, Datelike, FixedOffset, SecondsFormat, TimeDelta, Utc,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use wharf_api_types::ApiError;
@@ -91,6 +93,84 @@ pub(crate) fn split(line: &str) -> (&str, Option<&str>, &str) {
     }
     _ => (container, None, rest),
   }
+}
+
+/// 解析日志前缀时间戳：兼容标准 RFC 3339 与 `journalctl -o short-iso`（`+0000`）。
+fn parse_log_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+  if ts.len() < 20
+    || ts.as_bytes().get(4) != Some(&b'-')
+    || !ts.contains('T')
+  {
+    return None;
+  }
+  DateTime::parse_from_rfc3339(ts)
+    .or_else(|_| DateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%z"))
+    .or_else(|_| {
+      DateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f%z")
+    })
+    .ok()
+    .map(|time| time.with_timezone(&Utc))
+}
+
+/// 按目标时区格式化日志时间戳：原时间带小数秒时固定保留毫秒，整秒不补小数。
+fn format_log_timestamp(
+  dt: DateTime<Utc>,
+  offset: FixedOffset,
+  with_millis: bool,
+) -> String {
+  let fmt = if with_millis {
+    SecondsFormat::Millis
+  } else {
+    SecondsFormat::Secs
+  };
+  dt.with_timezone(&offset).to_rfc3339_opts(fmt, false)
+}
+
+/// 把单行日志前缀（行首或 `容器 | ` 后）的 RFC 3339 / ISO 时间戳转为指定时区。
+/// 无前缀时间戳、续行或纯 JSON 行保持原样。
+pub(crate) fn convert_line_timestamp(
+  line: &str,
+  offset: FixedOffset,
+) -> Cow<'_, str> {
+  let (body, cr) = match line.strip_suffix('\r') {
+    Some(stripped) => (stripped, "\r"),
+    None => (line, ""),
+  };
+  let (prefix, rest) = match body.find(" | ") {
+    Some(pos) if !body[..pos].contains('{') => {
+      (&body[..pos + 3], &body[pos + 3..])
+    }
+    _ => ("", body),
+  };
+  let (ts, tail) = match rest.find(' ') {
+    Some(pos) => (&rest[..pos], &rest[pos..]),
+    None => (rest, ""),
+  };
+  let Some(dt) = parse_log_timestamp(ts) else {
+    return Cow::Borrowed(line);
+  };
+  let formatted = format_log_timestamp(dt, offset, ts.contains('.'));
+  if formatted == ts {
+    return Cow::Borrowed(line);
+  }
+  Cow::Owned(format!("{prefix}{formatted}{tail}{cr}"))
+}
+
+/// 把多行日志文本中每行前缀时间戳转为指定时区，保留原有换行。
+pub(crate) fn convert_text_timestamps(
+  text: &str,
+  offset: FixedOffset,
+) -> String {
+  let mut out = String::with_capacity(text.len());
+  for segment in text.split_inclusive('\n') {
+    let (line, nl) = match segment.strip_suffix('\n') {
+      Some(stripped) => (stripped, "\n"),
+      None => (segment, ""),
+    };
+    out.push_str(&convert_line_timestamp(line, offset));
+    out.push_str(nl);
+  }
+  out
 }
 
 fn strip_benign_error_tokens(lower: &str) -> String {
@@ -930,5 +1010,30 @@ web-1  | 2026-11-22T02:00:03.1Z panic: boom
     .unwrap();
     let f2 = rs.text("hit line one 1111111111\nhit line two 2222222222\nhit line three 3333333333\n");
     assert!(f2.truncated);
+  }
+
+  #[test]
+  fn converts_log_prefix_timestamps_to_target_offset() {
+    let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+    let raw = concat!(
+      "2026-12-23T18:33:38.167861700Z INFO core started\n",
+      "web-1  | 2026-12-23T18:33:38.000000000Z GET /ok 200\n",
+      "a/web-1 | 2026-12-23T18:33:38Z plain second\n",
+      "2026-12-23T18:33:38+0000 s1 unit[1]: journal line\n",
+      "web-1  | continuation line\n",
+      "{\"ts\":\"2026-12-23T18:33:38Z\",\"ok\":true}\n",
+    );
+    let converted = convert_text_timestamps(raw, tz);
+    assert_eq!(
+      converted,
+      concat!(
+        "2026-12-24T02:33:38.167+08:00 INFO core started\n",
+        "web-1  | 2026-12-24T02:33:38.000+08:00 GET /ok 200\n",
+        "a/web-1 | 2026-12-24T02:33:38+08:00 plain second\n",
+        "2026-12-24T02:33:38+08:00 s1 unit[1]: journal line\n",
+        "web-1  | continuation line\n",
+        "{\"ts\":\"2026-12-23T18:33:38Z\",\"ok\":true}\n",
+      )
+    );
   }
 }

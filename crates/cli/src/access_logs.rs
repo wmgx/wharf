@@ -1,4 +1,4 @@
-use chrono::SecondsFormat;
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use clap::Args;
 use wharf_api_types::access_logs::AccessLogsResult;
 
@@ -167,7 +167,7 @@ async fn show(
         if entry.query.is_empty() { "" } else { "?" };
       println!(
         "{}  {}  {:.0}ms  {}  {}{}{}{}  {}  {}B",
-        entry.ts.to_rfc3339_opts(SecondsFormat::Millis, true),
+        format_access_ts(entry.ts),
         entry.status,
         entry.duration_ms,
         entry.method,
@@ -188,4 +188,28 @@ async fn show(
     }
   });
   Ok(())
+}
+
+fn format_access_ts(ts: DateTime<Utc>) -> String {
+  let tz = FixedOffset::east_opt(8 * 3600).expect("时区");
+  ts.with_timezone(&tz)
+    .to_rfc3339_opts(SecondsFormat::Millis, false)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn formats_access_log_timestamp_in_beijing_time() {
+    let ts: DateTime<Utc> =
+      "2026-12-23T18:33:38.167861700Z".parse().unwrap();
+    assert_eq!(format_access_ts(ts), "2026-12-24T02:33:38.167+08:00");
+    let exact: DateTime<Utc> =
+      "2026-12-23T16:00:00Z".parse().unwrap();
+    assert_eq!(
+      format_access_ts(exact),
+      "2026-12-24T00:00:00.000+08:00"
+    );
+  }
 }

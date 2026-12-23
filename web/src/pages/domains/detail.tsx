@@ -32,6 +32,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { formatLogTimestamp } from "@/lib/logView";
 import { cn, FILL_LOG } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
@@ -637,7 +638,7 @@ function DomainDetailContent({
     if (accessLogs.missing) return "# 网关暂未收集到该域名的访问日志";
     if (!accessLogs.entries.length) return "# 最近暂无匹配的访问记录";
     return accessLogs.entries
-      .map((e) => `${e.ts}  ${e.status}  ${e.method} ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}  ${e.duration_ms}ms`)
+      .map((e) => `${formatLogTimestamp(e.ts, true)}  ${e.status}  ${e.method} ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}  ${e.duration_ms}ms`)
       .join("\n");
   }, [accessLogs]);
 
@@ -690,7 +691,7 @@ function DomainDetailContent({
               {accessLogs?.entries?.length
                 ? accessLogs.entries
                     .slice(0, 6)
-                    .map((e) => `${e.ts}  ${e.status}  ${e.duration_ms}ms  ${e.method}  ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}`)
+                    .map((e) => `${formatLogTimestamp(e.ts, true)}  ${e.status}  ${e.duration_ms}ms  ${e.method}  ${e.path}${e.query ? `?${e.query}` : ""}  ${e.client_ip}`)
                     .join("\n")
                 : accessLogs
                   ? "暂无最近访问记录"

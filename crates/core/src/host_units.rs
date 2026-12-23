@@ -414,7 +414,11 @@ pub async fn logs(
       &cancel,
     )
     .await?;
-  Ok(Json(crate::log_redact::redact_text(&text)))
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
+  let cleaned = crate::log_redact::redact_text(&text);
+  Ok(Json(crate::log_search::convert_text_timestamps(
+    &cleaned, offset,
+  )))
 }
 
 /// `POST /api/servers/{name}/host-units/{unit}/action`：启停或重启允许的宿主机程序。

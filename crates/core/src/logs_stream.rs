@@ -183,6 +183,7 @@ pub async fn service(
   let sanitize = q.sanitize.then(|| {
     Arc::new(crate::log_redact::SanitizeContext::from_snapshot(&snap))
   });
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
   Ok(follow(
     s,
     server.to_string(),
@@ -193,6 +194,7 @@ pub async fn service(
     wants_sse(&headers),
     permit,
     sanitize,
+    offset,
   ))
 }
 
@@ -217,6 +219,7 @@ pub async fn gateway(
   let sanitize = q.sanitize.then(|| {
     Arc::new(crate::log_redact::SanitizeContext::from_snapshot(&snap))
   });
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
   Ok(follow(
     s.clone(),
     row.spec.server.clone(),
@@ -227,6 +230,7 @@ pub async fn gateway(
     wants_sse(&headers),
     permit,
     sanitize,
+    offset,
   ))
 }
 
@@ -290,6 +294,7 @@ fn follow(
   sse: bool,
   permit: StreamPermit,
   sanitize: Option<Arc<crate::log_redact::SanitizeContext>>,
+  offset: chrono::FixedOffset,
 ) -> Response {
   let (tx, rx) = mpsc::channel::<String>(BACKLOG);
   let cancel = CancellationToken::new();
@@ -301,6 +306,8 @@ fn follow(
       Some(ctx) => crate::log_redact::sanitize_text(&line, ctx),
       None => crate::log_redact::redact_text(&line),
     };
+    let cleaned =
+      crate::log_search::convert_text_timestamps(&cleaned, offset);
     let _ = line_tx.try_send(cleaned);
   });
   tokio::spawn(async move {

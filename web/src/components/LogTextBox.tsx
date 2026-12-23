@@ -1,4 +1,4 @@
-import { filterLog, redactLog } from "@/lib/logView";
+import { filterLog, normalizeLogTextTimestamps, redactLog } from "@/lib/logView";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import React, { useMemo, useState } from "react";
 import { Copy, Download, Pause, Play, Search, WrapText } from "lucide-react";
@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 
 const LOG_TOKEN_RE =
-  /(\[[a-zA-Z0-9._:-]+\]|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|\b(?:ERROR|FATAL|PANIC|CRIT|CRITICAL|ERR|OOM|SIGKILL)\b|\b(?:WARN|WARNING)\b|\b(?:INFO|OK|READY|SUCCESS|PASS)\b|\b(?:DEBUG|TRACE)\b|\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b|(?<=\s)(?:2\d{2}|3\d{2}|4\d{2}|5\d{2})(?=\s|$)|https?:\/\/\S+|(?<=\s)\/[a-zA-Z0-9._~/?=&%-]+|\b[a-zA-Z_][\w.-]*=[^\s,;]+|\b\d+(?:\.\d+)?(?:ms|s|MB|GB|KB|%)\b)/g;
+  /(\[[a-zA-Z0-9._:-]+\]|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b|\b(?:ERROR|FATAL|PANIC|CRIT|CRITICAL|ERR|OOM|SIGKILL)\b|\b(?:WARN|WARNING)\b|\b(?:INFO|OK|READY|SUCCESS|PASS)\b|\b(?:DEBUG|TRACE)\b|\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b|(?<=\s)(?:2\d{2}|3\d{2}|4\d{2}|5\d{2})(?=\s|$)|https?:\/\/\S+|(?<=\s)\/[a-zA-Z0-9._~/?=&%-]+|\b[a-zA-Z_][\w.-]*=[^\s,;]+|\b\d+(?:\.\d+)?(?:ms|s|MB|GB|KB|%)\b)/g;
 
 function highlightQuery(text: string, query: string, keyPrefix: string): React.ReactNode {
   const q = query.trim();
@@ -125,7 +125,10 @@ export function LogTextBox({
   const [columns, setColumns] = useState("");
   const [preview, setPreview] = useState("");
 
-  const rawText = text ?? liveText ?? "";
+  const rawText = useMemo(
+    () => normalizeLogTextTimestamps(text ?? liveText ?? ""),
+    [text, liveText],
+  );
   const filteredText = useMemo(
     () => filterLog(rawText, query, context, advanced ? condition : "", advanced ? columns : ""),
     [rawText, query, context, advanced, condition, columns]

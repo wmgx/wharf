@@ -2386,6 +2386,9 @@ async fn fetch_logs(
   } else {
     crate::log_redact::redact_text(&logs)
   };
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
+  let cleaned =
+    crate::log_search::convert_text_timestamps(&cleaned, offset);
   let mut v = filter_logs(server, search, &cleaned);
   mark_tail_truncated(
     &mut v,
@@ -2715,6 +2718,9 @@ async fn file_logs(
   } else {
     (text, true)
   };
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
+  let logs =
+    crate::log_search::convert_text_timestamps(&logs, offset);
   let mut out = filter_logs(server, search, &logs);
   if !has_time {
     out["hint"] = json!("文件中没有可用于筛选的时间");
@@ -2847,6 +2853,9 @@ async fn previous_logs(
   } else {
     crate::log_redact::redact_text_with(&out.logs, values)
   };
+  let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
+  let logs =
+    crate::log_search::convert_text_timestamps(&logs, offset);
   let mut v = filter_logs(server, search, &logs);
   mark_tail_truncated(
     &mut v,
