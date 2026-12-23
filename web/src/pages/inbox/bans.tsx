@@ -28,15 +28,12 @@ import { AutoBanPanel } from "./auto-ban";
 
 type Sub = "bans" | "auto" | "leases";
 
-export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
+export function BansPanel() {
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
+  const rawSub = params.get("sub");
   const initSub: Sub =
-    initialSub === "leases" || params.get("sub") === "leases"
-      ? "leases"
-      : initialSub === "auto" || params.get("sub") === "auto"
-        ? "auto"
-        : "bans";
+    rawSub === "leases" ? "leases" : rawSub === "auto" ? "auto" : "bans";
   const [sub, setSub] = useState<Sub>(initSub);
 
   const { data: bans, error: bansError, refresh: refreshBans } = usePoll<IpBanView[]>(
@@ -186,6 +183,7 @@ export function IpAclPanel({ initialSub }: { initialSub?: string | null }) {
   const changeSub = (nextSub: Sub) => {
     setSub(nextSub);
     const next = new URLSearchParams(params);
+    next.set("tab", "bans");
     if (nextSub === "bans") next.delete("sub");
     else next.set("sub", nextSub);
     setParams(next, { replace: true });

@@ -1,33 +1,30 @@
 import { useState } from "react";
-import { FileTextIcon, FlaskConicalIcon, ShieldBanIcon } from "lucide-react";
+import { FileTextIcon, FlaskConicalIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api } from "@/api";
 import { Segmented } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Notify } from "@/pages/inbox/channels";
-import { History } from "@/pages/inbox/history";
-import { Rules } from "@/pages/inbox/rules";
-import { useShell } from "@/store/shell-store";
 import type { AlertDigestPreview } from "@/types";
+import { Notify } from "./channels";
+import { Rules } from "./rules";
 
-type AlertSub = "rules" | "channels" | "history";
+type RuleSub = "rules" | "channels";
 
-export function ObserveAlertsPanel() {
-  const { guardedNavigate } = useShell();
+export function InboxRulesPanel() {
   const [sp, setSp] = useSearchParams();
   const [testing, setTesting] = useState(false);
   const [digestOpen, setDigestOpen] = useState(false);
   const [digestBusy, setDigestBusy] = useState(false);
   const [digest, setDigest] = useState<AlertDigestPreview | null>(null);
-  const raw = sp.get("sub");
-  const sub: AlertSub = raw === "channels" || raw === "history" ? raw : "rules";
+  const sub: RuleSub = sp.get("sub") === "channels" ? "channels" : "rules";
 
-  const setSub = (nextSub: AlertSub) => {
+  const setSub = (nextSub: RuleSub) => {
     const p = new URLSearchParams(sp);
-    p.set("tab", "alerts");
-    p.set("sub", nextSub);
+    p.set("tab", "rules");
+    if (nextSub === "rules") p.delete("sub");
+    else p.set("sub", nextSub);
     setSp(p, { replace: true });
   };
 
@@ -65,20 +62,10 @@ export function ObserveAlertsPanel() {
           options={[
             ["rules", "规则"],
             ["channels", "通知对象"],
-            ["history", "告警记录"],
           ]}
         />
         {sub === "rules" && (
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => guardedNavigate("/network?tab=access&sub=auto")}
-            >
-              <ShieldBanIcon className="size-3.5" />
-              自动封禁策略
-            </Button>
             <Button type="button" variant="outline" size="sm" onClick={() => void openDigest()}>
               <FileTextIcon className="size-3.5" />
               预览每日汇总
@@ -93,7 +80,6 @@ export function ObserveAlertsPanel() {
 
       {sub === "rules" && <Rules />}
       {sub === "channels" && <Notify />}
-      {sub === "history" && <History onOpenRule={() => setSub("rules")} />}
 
       <Dialog open={digestOpen} onOpenChange={setDigestOpen}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-lg">
