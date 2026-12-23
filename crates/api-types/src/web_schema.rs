@@ -46,6 +46,13 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::OidcRevokeResult>();
   let _ =
     generator.subschema_for::<view::OidcStandaloneClientRequest>();
+  let _ = generator.subschema_for::<view::SsoUserView>();
+  let _ = generator.subschema_for::<view::SsoUserCreateRequest>();
+  let _ = generator.subschema_for::<view::SsoUserUpdateRequest>();
+  let _ = generator.subschema_for::<view::SsoUserTotpSetup>();
+  let _ =
+    generator.subschema_for::<view::SsoUserTotpConfirmRequest>();
+  let _ = generator.subschema_for::<view::SsoUserRevokeResult>();
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();

@@ -474,6 +474,7 @@ pub(crate) enum RotateRefreshOutcome {
     new_token: String,
     scope: String,
     auth_time: i64,
+    user_sub: Option<String>,
   },
   Reused,
   Invalid,
@@ -487,14 +488,34 @@ pub(crate) fn issue_refresh_token(
   auth_time: i64,
   now_millis: i64,
 ) -> Result<String, ApiError> {
+  issue_refresh_token_for(
+    c,
+    client_id,
+    session_hash,
+    scope,
+    auth_time,
+    now_millis,
+    None,
+  )
+}
+
+pub(crate) fn issue_refresh_token_for(
+  c: &Connection,
+  client_id: &str,
+  session_hash: &str,
+  scope: &str,
+  auth_time: i64,
+  now_millis: i64,
+  user_sub: Option<&str>,
+) -> Result<String, ApiError> {
   let raw = new_token();
   let family = new_token();
   let hash = hash_token(&raw);
   let expires_at = now_millis + REFRESH_TOKEN_TTL_MS;
   c.execute(
     "INSERT INTO oidc_refresh_tokens
-     (hash, family, client_id, session_hash, scope, auth_time, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+     (hash, family, client_id, session_hash, scope, auth_time, created_at, expires_at, user_sub)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     params![
       hash,
       family,
@@ -503,7 +524,8 @@ pub(crate) fn issue_refresh_token(
       scope,
       auth_time,
       now_millis,
-      expires_at
+      expires_at,
+      user_sub
     ],
   )
   .map_err(sql_err)?;
@@ -518,6 +540,7 @@ struct StoredRefresh {
   expires_at: i64,
   used_at: Option<i64>,
   revoked_at: Option<i64>,
+  user_sub: Option<String>,
 }
 
 pub(crate) fn rotate_refresh_token(
@@ -530,7 +553,7 @@ pub(crate) fn rotate_refresh_token(
   let tx = c.unchecked_transaction().map_err(sql_err)?;
   let row = tx
     .query_row(
-      "SELECT family, session_hash, scope, auth_time, expires_at, used_at, revoked_at
+      "SELECT family, session_hash, scope, auth_time, expires_at, used_at, revoked_at, user_sub
        FROM oidc_refresh_tokens
        WHERE hash = ?1 AND client_id = ?2",
       params![hash, client_id],
@@ -543,6 +566,7 @@ pub(crate) fn rotate_refresh_token(
           expires_at: r.get(4)?,
           used_at: r.get(5)?,
           revoked_at: r.get(6)?,
+          user_sub: r.get(7)?,
         })
       },
     )
@@ -553,6 +577,20 @@ pub(crate) fn rotate_refresh_token(
   };
   if row.revoked_at.is_some() || row.expires_at <= now_millis {
     return Ok(RotateRefreshOutcome::Invalid);
+  }
+  if let Some(sub) = &row.user_sub {
+    let allowed = crate::sso_users::lookup_by_sub(&tx, sub)?
+      .is_some_and(|u| u.enabled && u.allows_oidc(client_id));
+    if !allowed {
+      tx.execute(
+        "UPDATE oidc_refresh_tokens SET revoked_at = ?1
+         WHERE family = ?2 AND revoked_at IS NULL",
+        params![now_millis, row.family],
+      )
+      .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      return Ok(RotateRefreshOutcome::Invalid);
+    }
   }
   if row.used_at.is_some() {
     tx.execute(
@@ -579,8 +617,8 @@ pub(crate) fn rotate_refresh_token(
   let next_exp = now_millis + REFRESH_TOKEN_TTL_MS;
   tx.execute(
     "INSERT INTO oidc_refresh_tokens
-     (hash, family, client_id, session_hash, scope, auth_time, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+     (hash, family, client_id, session_hash, scope, auth_time, created_at, expires_at, user_sub)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     params![
       new_hash,
       row.family,
@@ -589,7 +627,8 @@ pub(crate) fn rotate_refresh_token(
       row.scope,
       row.auth_time,
       now_millis,
-      next_exp
+      next_exp,
+      row.user_sub
     ],
   )
   .map_err(sql_err)?;
@@ -598,6 +637,7 @@ pub(crate) fn rotate_refresh_token(
     new_token: new_raw,
     scope: row.scope,
     auth_time: row.auth_time,
+    user_sub: row.user_sub,
   })
 }
 
@@ -686,6 +726,66 @@ pub(crate) fn is_access_token_revoked(
       .is_some_and(|cutoff| iat <= *cutoff)
       || map.get(client_id).is_some_and(|cutoff| iat <= *cutoff),
   )
+}
+
+pub(crate) fn is_user_token_revoked(
+  c: &Connection,
+  client_id: &str,
+  user_sub: &str,
+  iat: i64,
+  now_secs: i64,
+) -> Result<bool, ApiError> {
+  let mut map = load_revocations(c)?;
+  prune_revocations(&mut map, now_secs);
+  let user_key = format!("user:{user_sub}");
+  Ok(
+    map
+      .get(REVOCATION_ALL_KEY)
+      .is_some_and(|cutoff| iat <= *cutoff)
+      || map.get(client_id).is_some_and(|cutoff| iat <= *cutoff)
+      || map.get(&user_key).is_some_and(|cutoff| iat <= *cutoff),
+  )
+}
+
+pub(crate) fn revoke_user_tokens(
+  c: &Connection,
+  user_sub: &str,
+  now_millis: i64,
+) -> Result<usize, ApiError> {
+  let count = c
+    .execute(
+      "UPDATE oidc_refresh_tokens SET revoked_at = ?1
+       WHERE user_sub = ?2 AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?1",
+      params![now_millis, user_sub],
+    )
+    .map_err(sql_err)?;
+  record_revocation_key(
+    c,
+    &format!("user:{user_sub}"),
+    now_millis / 1000,
+  )?;
+  Ok(count)
+}
+
+pub(crate) fn revoke_user_client_tokens(
+  c: &Connection,
+  user_sub: &str,
+  client_id: &str,
+  now_millis: i64,
+) -> Result<usize, ApiError> {
+  let count = c
+    .execute(
+      "UPDATE oidc_refresh_tokens SET revoked_at = ?1
+       WHERE user_sub = ?2 AND client_id = ?3 AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?1",
+      params![now_millis, user_sub, client_id],
+    )
+    .map_err(sql_err)?;
+  record_revocation_key(
+    c,
+    &format!("user:{user_sub}"),
+    now_millis / 1000,
+  )?;
+  Ok(count)
 }
 
 pub(crate) fn revoke_client_tokens(

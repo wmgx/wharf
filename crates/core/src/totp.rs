@@ -28,7 +28,7 @@ use wharf_api_types::{
 };
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-fn base32_encode(bytes: &[u8]) -> String {
+pub(crate) fn base32_encode(bytes: &[u8]) -> String {
   let (mut acc, mut bits) = (0u32, 0);
   let mut out = String::new();
   for b in bytes {
@@ -69,7 +69,7 @@ fn code_at(secret: &[u8], step: u64) -> u32 {
     & 0x7fffffff)
     % 1_000_000
 }
-fn check(
+pub(crate) fn check(
   secret: &str,
   input: &str,
   now_secs: u64,
@@ -94,18 +94,18 @@ fn check(
   }
   None
 }
-fn random<const N: usize>() -> Result<[u8; N], ApiError> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], ApiError> {
   let mut bytes = [0; N];
   getrandom::fill(&mut bytes)
     .map_err(|_| ApiError::internal("随机数不可用"))?;
   Ok(bytes)
 }
-fn otpauth_uri(username: &str, secret: &str) -> String {
+pub(crate) fn otpauth_uri(username: &str, secret: &str) -> String {
   format!(
     "otpauth://totp/Wharf:{username}?secret={secret}&issuer=Wharf"
   )
 }
-fn normalized(code: &str) -> String {
+pub(crate) fn normalized(code: &str) -> String {
   code
     .chars()
     .filter(|c| !c.is_whitespace() && *c != '-')

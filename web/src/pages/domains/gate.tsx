@@ -21,11 +21,12 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { AppAccounts } from "@/pages/settings/app-accounts";
 import { Oidc } from "@/pages/settings/oidc";
+import { SsoUsers } from "@/pages/settings/sso-users";
 import { useStatus } from "@/status";
 import type { GateKeyView, GatePassCreated, GatePassView, RouteView } from "@/types";
-import type { AppAccountView, SsoKeysStatusView, SsoRotateKeysResult, SsoTestAllResult } from "@/types.gen";
+import type { AppAccountView, SsoKeysStatusView, SsoRotateKeysResult, SsoTestAllResult, SsoUserView } from "@/types.gen";
 
-type GateSub = "accounts" | "keys" | "passes" | "oidc";
+type GateSub = "accounts" | "users" | "keys" | "passes" | "oidc";
 
 function GateKeysPanel({
   search,
@@ -495,7 +496,7 @@ export function DomainGatePanel() {
   const { status } = useStatus();
   const [sp, setSp] = useSearchParams();
   const [search, setSearch] = useState("");
-  const [addTick, setAddTick] = useState({ accounts: 0, keys: 0, passes: 0 });
+  const [addTick, setAddTick] = useState({ accounts: 0, users: 0, keys: 0, passes: 0 });
   const [testAllOpen, setTestAllOpen] = useState(false);
   const [testAllBusy, setTestAllBusy] = useState(false);
   const [testAllRes, setTestAllRes] = useState<SsoTestAllResult | null>(null);
@@ -548,7 +549,7 @@ export function DomainGatePanel() {
   };
   const raw = sp.get("sub");
   const sub: GateSub =
-    raw === "keys" || raw === "passes" || raw === "oidc" ? raw : "accounts";
+    raw === "users" || raw === "keys" || raw === "passes" || raw === "oidc" ? raw : "accounts";
 
   const hasGateHosts = (status?.routes ?? []).some(
     (r) => r.spec.sso && !r.spec.sso.public,
@@ -567,6 +568,7 @@ export function DomainGatePanel() {
   };
 
   const { data: accData } = usePoll<AppAccountView[]>("/api/sso/accounts", 30000);
+  const { data: usersData } = usePoll<SsoUserView[]>("/api/sso/users", 30000);
   const { data: keysData } = usePoll<GateKeyView[]>("/api/gate/keys", 30000);
   const { data: passesData } = usePoll<GatePassView[]>("/api/gate/passes", 30000);
 
@@ -578,6 +580,7 @@ export function DomainGatePanel() {
           onChange={setSub}
           options={[
             ["accounts", accData ? `应用账号（${accData.length}）` : "应用账号"],
+            ["users", usersData ? `登录账号（${usersData.length}）` : "登录账号"],
             ["keys", keysData ? `门禁密钥（${keysData.length}）` : "门禁密钥"],
             ["passes", passesData ? `通行链接（${passesData.length}）` : "通行链接"],
             ["oidc", "OIDC"],
@@ -617,6 +620,16 @@ export function DomainGatePanel() {
                 添加账号
               </Button>
             </>
+          )}
+          {sub === "users" && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setAddTick((t) => ({ ...t, users: t.users + 1 }))}
+            >
+              <PlusIcon className="size-3.5" />
+              新建登录账号
+            </Button>
           )}
           {sub === "keys" && (
             <>
@@ -661,6 +674,13 @@ export function DomainGatePanel() {
           search={search}
           addSignal={addTick.accounts}
           onAddConsumed={() => setAddTick((t) => ({ ...t, accounts: 0 }))}
+        />
+      )}
+      {sub === "users" && (
+        <SsoUsers
+          search={search}
+          addSignal={addTick.users}
+          onAddConsumed={() => setAddTick((t) => ({ ...t, users: 0 }))}
         />
       )}
       {sub === "keys" && (

@@ -17,7 +17,6 @@ use wharf_api_types::{ApiError, spec::SsoSpec};
 
 use crate::{
   api::AppError,
-  auth::hash_token,
   db::{Db, now_ms, sql_err},
   lockout::{self, LockScope},
   login,
@@ -45,6 +44,20 @@ pub(crate) struct SessionInfo {
   pub created_at_secs: i64,
   pub expires_at_secs: i64,
   pub step_up_at_secs: Option<i64>,
+  /// `None` 表示管理员（允许全部域名）；`Some` 表示普通登录账号允许的门禁域名白名单。
+  pub allowed_routes: Option<Vec<String>>,
+}
+
+impl SessionInfo {
+  pub(crate) fn allows_route(&self, host: &str) -> bool {
+    let Some(allowed) = &self.allowed_routes else {
+      return true;
+    };
+    let target = wharf_api_types::normalize_host(host);
+    allowed
+      .iter()
+      .any(|item| item.eq_ignore_ascii_case(&target))
+  }
 }
 
 /// 读取当前浏览器会话的身份、过期时间和最近二次认证时间（秒）。
@@ -53,24 +66,31 @@ pub(crate) async fn session_info(
   hash: String,
 ) -> Result<Option<SessionInfo>, ApiError> {
   db.call(move |c| {
-    c.query_row(
-      "SELECT a.username, s.created_at, s.expires_at, s.step_up_at
-       FROM sessions s, admin a
-       WHERE s.hash = ?1 AND s.expires_at > ?2 AND a.id = 1",
-      params![hash, now_ms()],
-      |r| {
-        Ok(SessionInfo {
-          username: r.get(0)?,
-          created_at_secs: r.get::<_, i64>(1)? / 1000,
-          expires_at_secs: r.get::<_, i64>(2)? / 1000,
-          step_up_at_secs: r
-            .get::<_, Option<i64>>(3)?
-            .map(|ms| ms / 1000),
-        })
-      },
-    )
-    .optional()
-    .map_err(sql_err)
+    let now = now_ms();
+    if let Some(admin_info) = c
+      .query_row(
+        "SELECT a.username, s.created_at, s.expires_at, s.step_up_at
+         FROM sessions s, admin a
+         WHERE s.hash = ?1 AND s.expires_at > ?2 AND a.id = 1",
+        params![hash, now],
+        |r| {
+          Ok(SessionInfo {
+            username: r.get(0)?,
+            created_at_secs: r.get::<_, i64>(1)? / 1000,
+            expires_at_secs: r.get::<_, i64>(2)? / 1000,
+            step_up_at_secs: r
+              .get::<_, Option<i64>>(3)?
+              .map(|ms| ms / 1000),
+            allowed_routes: None,
+          })
+        },
+      )
+      .optional()
+      .map_err(sql_err)?
+    {
+      return Ok(Some(admin_info));
+    }
+    crate::sso_users::lookup_session_info(c, &hash, now)
   })
   .await
 }
@@ -239,8 +259,8 @@ fn render_form(
     )
   } else {
     (
-      "请输入管理员密码继续访问。",
-      "<input type=\"password\" name=\"password\" autocomplete=\"current-password\" placeholder=\"管理员密码\" autofocus required>",
+      "请输入登录密码继续访问。",
+      "<input type=\"password\" name=\"password\" autocomplete=\"current-password\" placeholder=\"登录密码\" autofocus required>",
     )
   };
   let inner = format!(
@@ -272,15 +292,7 @@ pub struct StepUpForm {
 }
 
 fn login_redirect(next: &str) -> Response {
-  let query = reqwest::Url::parse_with_params(
-    "https://example.test/login",
-    [("next", next)],
-  )
-  .unwrap()
-  .query()
-  .unwrap()
-  .to_string();
-  response(302, Some(&format!("/login?{query}")), "", &[])
+  response(302, Some(&crate::sso_users::auth_path(next)), "", &[])
 }
 
 pub async fn get(
@@ -288,9 +300,11 @@ pub async fn get(
   Query(q): Query<StepUpQuery>,
   headers: HeaderMap,
 ) -> Result<Response, AppError> {
-  if login::session_user(&s, &headers).await?.is_none() {
+  let Some(actor) =
+    crate::sso_users::browser_actor(&s, &headers).await?
+  else {
     return Ok(login_redirect(&step_up_path(&q.rd)));
-  }
+  };
   let snap = crate::snapshot::load(&s.db).await?;
   let Some(target) = valid_target(&s.db, &snap.world, &q.rd).await
   else {
@@ -300,10 +314,16 @@ pub async fn get(
       "<p>跳转地址无效，请返回原页面重试。</p>",
     ));
   };
-  let session_hash =
-    hash_token(login::cookie_value(&headers).unwrap());
+  let session_hash = actor.session_hash().to_string();
   let csrf = csrf_token(&rt_key(&s.db).await?, &session_hash);
-  let totp_enabled = crate::totp::view(&s.db).await?.enabled;
+  let totp_enabled = match &actor {
+    crate::sso_users::GateActor::Admin { .. } => {
+      crate::totp::view(&s.db).await?.enabled
+    }
+    crate::sso_users::GateActor::SsoUser { user, .. } => {
+      user.totp_enabled
+    }
+  };
   Ok(render_form(
     200,
     target.label(),
@@ -320,7 +340,9 @@ pub async fn post(
   headers: HeaderMap,
   Form(form): Form<StepUpForm>,
 ) -> Result<Response, AppError> {
-  let Some(user) = login::session_user(&s, &headers).await? else {
+  let Some(actor) =
+    crate::sso_users::browser_actor(&s, &headers).await?
+  else {
     return Ok(login_redirect(&step_up_path(&form.rd)));
   };
   let snap = crate::snapshot::load(&s.db).await?;
@@ -332,8 +354,10 @@ pub async fn post(
       "<p>跳转地址无效，请返回原页面重试。</p>",
     ));
   };
-  let session_hash =
-    hash_token(login::cookie_value(&headers).unwrap());
+  let user = actor.username().to_string();
+  let session_hash = actor.session_hash().to_string();
+  let is_admin =
+    matches!(actor, crate::sso_users::GateActor::Admin { .. });
   let key = rt_key(&s.db).await?;
   let csrf = csrf_token(&key, &session_hash);
   if !csrf_valid(&key, &session_hash, &form.csrf) {
@@ -343,7 +367,14 @@ pub async fn post(
       "<p>验证页面已过期，请返回刷新后重试。</p>",
     ));
   }
-  let totp_enabled = crate::totp::view(&s.db).await?.enabled;
+  let totp_enabled = match &actor {
+    crate::sso_users::GateActor::Admin { .. } => {
+      crate::totp::view(&s.db).await?.enabled
+    }
+    crate::sso_users::GateActor::SsoUser { user: sso_u, .. } => {
+      sso_u.totp_enabled
+    }
+  };
   let client_key = login::client_key(peer.ip(), &headers);
   if let Some(minutes) =
     lockout::locked(LockScope::AdminLogin, &client_key)
@@ -358,31 +389,52 @@ pub async fn post(
     ));
   }
   let mut used_recovery = false;
-  let verified = if totp_enabled {
+  let verified = if is_admin {
+    if totp_enabled {
+      let code = form.code.clone();
+      match s
+        .db
+        .call_credentials(move |c, cred_key| {
+          crate::totp::verify(c, cred_key, &code)
+        })
+        .await?
+      {
+        Some(recovery) => {
+          used_recovery = recovery;
+          true
+        }
+        None => false,
+      }
+    } else {
+      let Some((_, password_hash)) = login::admin(&s.db).await?
+      else {
+        return Ok(html_page(
+          400,
+          "未初始化",
+          "<p>管理员账号未初始化。</p>",
+        ));
+      };
+      login::verify_password_async(
+        form.password.clone(),
+        password_hash,
+      )
+      .await?
+    }
+  } else if totp_enabled {
+    let u = user.clone();
     let code = form.code.clone();
-    match s
-      .db
+    s.db
       .call_credentials(move |c, cred_key| {
-        crate::totp::verify(c, cred_key, &code)
+        crate::sso_users::verify_user_totp(c, cred_key, &u, &code)
       })
       .await?
-    {
-      Some(recovery) => {
-        used_recovery = recovery;
-        true
-      }
-      None => false,
-    }
   } else {
-    let Some((_, password_hash)) = login::admin(&s.db).await? else {
-      return Ok(html_page(
-        400,
-        "未初始化",
-        "<p>管理员账号未初始化。</p>",
-      ));
-    };
-    login::verify_password_async(form.password.clone(), password_hash)
-      .await?
+    crate::sso_users::verify_user_password(
+      &s.db,
+      &user,
+      form.password.clone(),
+    )
+    .await?
   };
   if !verified {
     lockout::record_and_notify(
@@ -393,9 +445,9 @@ pub async fn post(
     )
     .await;
     let msg = if totp_enabled {
-      "验证码或恢复码不对，请重试"
+      "验证码不对，请重试"
     } else {
-      "管理员密码不对，请重试"
+      "密码不对，请重试"
     };
     return Ok(render_form(
       401,
@@ -413,18 +465,22 @@ pub async fn post(
   let now = now_ms();
   let hash_for_db = session_hash.clone();
   let host_for_audit = target.label().to_string();
-  let actor = user.clone();
+  let actor_for_db = user.clone();
   s.db
     .call(move |c| {
       let tx = c.unchecked_transaction().map_err(sql_err)?;
-      tx.execute(
-        "UPDATE sessions SET step_up_at = ?1, last_seen_at = ?1 WHERE hash = ?2",
-        params![now, hash_for_db],
-      )
-      .map_err(sql_err)?;
+      if is_admin {
+        tx.execute(
+          "UPDATE sessions SET step_up_at = ?1, last_seen_at = ?1 WHERE hash = ?2",
+          params![now, hash_for_db],
+        )
+        .map_err(sql_err)?;
+      } else {
+        crate::sso_users::record_step_up(&tx, &hash_for_db, now)?;
+      }
       tx.execute(
         "INSERT INTO audit_log (at,kind,actor,method,path) VALUES (?1,'login',?2,'step_up',?3)",
-        params![now, actor, host_for_audit],
+        params![now, actor_for_db, host_for_audit],
       )
       .map_err(sql_err)?;
       tx.commit().map_err(sql_err)
@@ -446,6 +502,7 @@ pub async fn post(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::auth::hash_token;
   use serde_json::json;
 
   fn sso_from(v: serde_json::Value) -> SsoSpec {
@@ -464,6 +521,7 @@ mod tests {
       created_at_secs: 1000,
       expires_at_secs: 1000 + 7 * 86_400,
       step_up_at_secs: None,
+      allowed_routes: None,
     };
     // 未超时时截断到 created_at + 3600
     assert_eq!(
@@ -495,6 +553,7 @@ mod tests {
       created_at_secs: 1000,
       expires_at_secs: 100_000,
       step_up_at_secs: None,
+      allowed_routes: None,
     };
     // 普通登录尚未完成 step-up，拒绝直接进入
     assert_eq!(

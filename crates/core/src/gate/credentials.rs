@@ -1,4 +1,4 @@
-use super::{cookie, rt_key, session};
+use super::{cookie, rt_key};
 use crate::db::{Db, now_ms};
 use axum::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -206,7 +206,11 @@ pub(super) async fn rt_user(
   else {
     return Ok(None);
   };
-  Ok(session(db, hash).await?.map(|(user, _)| user))
+  let Some(info) = super::step_up::session_info(db, hash).await?
+  else {
+    return Ok(None);
+  };
+  Ok(info.allows_route(host).then_some(info.username))
 }
 pub(super) fn verify(
   key: &SigningKey,

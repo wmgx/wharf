@@ -3132,6 +3132,96 @@ pub struct OidcStandaloneClientRequest {
     std::collections::BTreeMap<String, crate::spec::OidcClaimValue>,
 }
 
+fn default_sso_user_enabled() -> bool {
+  true
+}
+
+/// 普通登录账号视图（仅用于门禁 / OIDC 登录，不能访问控制面后台）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoUserView {
+  pub username: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub display_name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub email: Option<String>,
+  pub sub: String,
+  pub enabled: bool,
+  /// 允许登录的 OIDC 客户端 ID 列表（含独立客户端与路由 OIDC 域名）。
+  #[serde(default)]
+  pub allowed_oidc_clients: Vec<String>,
+  /// 允许通过门禁的域名列表。
+  #[serde(default)]
+  pub allowed_routes: Vec<String>,
+  /// 是否已开启两步验证（TOTP）。
+  #[serde(default)]
+  pub totp_enabled: bool,
+  /// 当前活跃的浏览器登录会话数。
+  #[serde(default)]
+  pub active_sessions: u32,
+  pub created_at: DateTime<Utc>,
+  pub updated_at: DateTime<Utc>,
+}
+
+/// `POST /api/sso/users` 新建普通登录账号的请求。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoUserCreateRequest {
+  pub username: String,
+  pub password: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub display_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub email: Option<String>,
+  #[serde(default = "default_sso_user_enabled")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub allowed_oidc_clients: Vec<String>,
+  #[serde(default)]
+  pub allowed_routes: Vec<String>,
+}
+
+/// `PUT /api/sso/users/{username}` 修改普通登录账号的请求（留空字段保持原值）。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct SsoUserUpdateRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub password: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub display_name: Option<String>,
+  /// 传空字符串清空邮箱；不传保持原值。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub email: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub allowed_oidc_clients: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub allowed_routes: Option<Vec<String>>,
+}
+
+/// `POST /api/sso/users/{username}/totp/begin` 返回的一次性 TOTP 绑定信息。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoUserTotpSetup {
+  pub username: String,
+  pub secret: String,
+  pub uri: String,
+  pub qr_svg: String,
+}
+
+/// `POST /api/sso/users/{username}/totp/enable` 确认绑定 TOTP 的请求。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoUserTotpConfirmRequest {
+  pub code: String,
+}
+
+/// `POST /api/sso/users/{username}/revoke` 返回值。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SsoUserRevokeResult {
+  pub username: String,
+  pub sessions_revoked: usize,
+  pub refresh_tokens_revoked: usize,
+}
+
 /// 门禁访问凭证；列表不包含明文或哈希。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GateKeyView {

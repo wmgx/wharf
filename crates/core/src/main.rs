@@ -179,6 +179,7 @@ mod source_trust;
 mod ssh_login;
 mod sso_keys;
 mod sso_login;
+mod sso_users;
 mod state;
 mod status;
 mod summary;

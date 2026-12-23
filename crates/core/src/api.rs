@@ -160,7 +160,38 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/oidc/clients/{host}/revoke",
       post(crate::oidc::ops::revoke_client),
     )
+    .route(
+      "/api/sso/users",
+      get(crate::sso_users::list).post(crate::sso_users::create),
+    )
+    .route(
+      "/api/sso/users/{username}",
+      axum::routing::put(crate::sso_users::update)
+        .delete(crate::sso_users::remove),
+    )
+    .route(
+      "/api/sso/users/{username}/revoke",
+      post(crate::sso_users::revoke),
+    )
+    .route(
+      "/api/sso/users/{username}/totp/begin",
+      post(crate::sso_users::totp_begin),
+    )
+    .route(
+      "/api/sso/users/{username}/totp/enable",
+      post(crate::sso_users::totp_enable),
+    )
+    .route(
+      "/api/sso/users/{username}/totp",
+      axum::routing::delete(crate::sso_users::totp_disable),
+    )
     .route("/gate/login", get(crate::gate::login))
+    .route(
+      "/gate/auth",
+      get(crate::sso_users::auth_get)
+        .post(crate::sso_users::auth_post),
+    )
+    .route("/gate/auth/logout", post(crate::sso_users::auth_logout))
     .route(
       "/gate/step-up",
       get(crate::gate::step_up::get).post(crate::gate::step_up::post),

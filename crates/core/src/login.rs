@@ -59,7 +59,10 @@ pub(crate) fn source(
 }
 
 /// 经网关走 HTTPS 时 cookie 加 `Secure`；直连 http 时加了浏览器会丢掉 cookie。
-fn secure_attr(peer: IpAddr, headers: &HeaderMap) -> &'static str {
+pub(crate) fn secure_attr(
+  peer: IpAddr,
+  headers: &HeaderMap,
+) -> &'static str {
   if crate::source_trust::forwarded_proto(peer, headers)
     == Some("https")
   {

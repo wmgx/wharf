@@ -709,6 +709,7 @@ fn effect(
     || command.starts_with("registry ")
     || command.starts_with("pubsvc ")
     || command.starts_with("sso account ")
+    || command.starts_with("sso user ")
     || command.starts_with("core ")
     || command.starts_with("external ")
     || command.starts_with("gate ")

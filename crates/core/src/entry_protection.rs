@@ -163,7 +163,7 @@ fn core_public_paths() -> String {
     TUNNEL_PATH,
     "/agent/(ws|join|acme-dns/update|uploads/[0-9a-f]{64})",
     "/(join[.]sh|cli[.]sh|skill[.]md|healthz)",
-    "/gate/(key|login|refresh|revocations|site/(login|gate|logout))",
+    "/gate/(key|login|auth(/logout)?|step-up|refresh|revocations|site/(login|gate|logout))",
     "/[.]well-known/openid-configuration",
     "/oidc/(jwks|authorize|token|userinfo|logout)",
     "/(hook|notify)/[a-zA-Z0-9_-]+",

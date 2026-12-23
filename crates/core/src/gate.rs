@@ -342,7 +342,22 @@ pub(crate) async fn session(
   db: &Db,
   hash: String,
 ) -> Result<Option<(String, i64)>, ApiError> {
-  db.call(move |c| c.query_row("SELECT a.username, s.expires_at FROM sessions s, admin a WHERE s.hash=?1 AND s.expires_at>?2 AND a.id=1",params![hash, now_ms()],|r| Ok((r.get(0)?,r.get::<_,i64>(1)?/1000))).optional().map_err(sql_err)).await
+  db.call(move |c| {
+    let now = now_ms();
+    if let Some(admin_sess) = c
+      .query_row(
+        "SELECT a.username, s.expires_at FROM sessions s, admin a WHERE s.hash=?1 AND s.expires_at>?2 AND a.id=1",
+        params![hash, now],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? / 1000)),
+      )
+      .optional()
+      .map_err(sql_err)?
+    {
+      return Ok(Some(admin_sess));
+    }
+    crate::sso_users::lookup_session_basic(c, &hash, now)
+  })
+  .await
 }
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
   headers
@@ -474,12 +489,38 @@ pub async fn login(
   } else {
     None
   };
-  if let Some(user) = crate::login::session_user(&s, &headers).await?
+  if let Some(actor) =
+    crate::sso_users::browser_actor(&s, &headers).await?
   {
-    let hash =
-      hash_token(crate::login::cookie_value(&headers).unwrap());
     let now = now_ms() / 1000;
     let host_str = url.host_str().unwrap();
+    if let crate::sso_users::GateActor::SsoUser {
+      user: sso_u, ..
+    } = &actor
+      && !sso_u.allows_route(host_str)
+    {
+      let actor_name = sso_u.username.clone();
+      let host_owned = host_str.to_string();
+      s.db
+        .call(move |c| {
+          c.execute(
+            "INSERT INTO audit_log (at,kind,actor,method,path) VALUES (?1,'login_failed',?2,'gate',?3)",
+            params![now_ms(), actor_name, host_owned],
+          )
+          .map_err(sql_err)?;
+          Ok(())
+        })
+        .await?;
+      let key = rt_key(&s.db).await?;
+      return Ok(crate::sso_users::forbidden_page(
+        &key,
+        &sso_u.username,
+        host_str,
+        &login_path(&q.rd),
+      ));
+    }
+    let user = actor.username().to_string();
+    let hash = actor.session_hash().to_string();
     let route_sso = snap
       .world
       .routes
@@ -563,14 +604,9 @@ pub async fn login(
     );
     return Ok(r);
   }
-  let next = reqwest::Url::parse_with_params(
-    "https://example.test/login",
-    [("next", path)],
-  )
-  .unwrap();
   Ok(response(
     302,
-    Some(&format!("/login?{}", next.query().unwrap())),
+    Some(&crate::sso_users::auth_path(&path)),
     "",
     &[],
   ))
@@ -633,6 +669,9 @@ pub async fn site_gate(
   else {
     return Ok(expired());
   };
+  if !info.allows_route(&ticket.host) {
+    return Ok(expired());
+  }
   let snap = crate::snapshot::load(&s.db).await?;
   let route_sso = snap
     .world
@@ -726,6 +765,7 @@ pub async fn refresh(
   {
     if let Some(info) =
       step_up::session_info(&s.db, hash.clone()).await?
+      && info.allows_route(&host)
     {
       let snap = crate::snapshot::load(&s.db).await?;
       let route_sso = snap
