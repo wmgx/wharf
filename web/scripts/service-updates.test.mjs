@@ -8,6 +8,7 @@ import {
   directImageIgnoreScope,
   effectiveIgnoreScope,
   extraUpdateIgnoreRules,
+  filterServiceUpdateByIgnore,
   ignoreTargetForImage,
   imageRepo,
   isConfigOnlyServicePlan,
@@ -260,6 +261,64 @@ test("忽略更新规则边界与拒绝路径：同仓库多标签隔离、构�
       { items: [{ layer: "config", address: "service/sub2api" }], needs_confirm: ["service/sub2api"] },
       "sub2api",
     ),
+    false,
+  );
+});
+
+test("本地按 update_ignore 即时过滤可升级项（与后端一致）", () => {
+  const composeSvc = {
+    name: "sub2api",
+    spec: {
+      source: {
+        compose: {
+          content: [
+            "services:",
+            "  sub2api:",
+            "    image: demo/sub2api:0.2.31",
+            "  postgres:",
+            "    image: postgres:18-alpine",
+            "  redis:",
+            "    image: redis:8-alpine",
+          ].join("\n"),
+        },
+      },
+    },
+  };
+  const upd = {
+    newer: true,
+    newer_images: ["redis:8-alpine"],
+    tags: [
+      { image: "postgres:18-alpine", tag: "19-alpine", major: true },
+      { image: "postgres:18-alpine", tag: "18.2-alpine", major: false },
+      { image: "demo/sub2api:0.2.31", tag: "0.2.32" },
+    ],
+  };
+
+  // 忽略 postgres 大版本：19-alpine 立即隐藏，18.2-alpine 和其他容器保留
+  const afterMajor = filterServiceUpdateByIgnore(composeSvc, upd, [
+    { image: "postgres", scope: "major" },
+  ]);
+  assert.deepEqual(
+    afterMajor?.tags?.map((t) => `${t.image}->${t.tag}`),
+    ["postgres:18-alpine->18.2-alpine", "demo/sub2api:0.2.31->0.2.32"],
+  );
+  assert.equal(afterMajor?.newer, true);
+
+  // 忽略 redis 全部更新：newer_images 清空、newer 变 false
+  const afterRedis = filterServiceUpdateByIgnore(composeSvc, afterMajor, [
+    { image: "postgres", scope: "major" },
+    { image: "redis", scope: "all" },
+  ]);
+  assert.equal(afterRedis?.newer, false);
+  assert.deepEqual(afterRedis?.newer_images, []);
+
+  // 构建来源忽略全部后立即清空 newer
+  const buildSvc = {
+    name: "app",
+    spec: { source: { build: { git: { repo: "https://example.com/a.git", ref: "main" } } } },
+  };
+  assert.equal(
+    filterServiceUpdateByIgnore(buildSvc, { newer: true }, [{ image: "*", scope: "all" }])?.newer,
     false,
   );
 });

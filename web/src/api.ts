@@ -163,11 +163,13 @@ export function followLogs(
 /** 每个接口最近一次的结果：再次打开页面时先显示它，后台再刷新。 */
 const pollCache = new Map<string, unknown>();
 const pollInflight = new Map<string, Promise<unknown>>();
+const pollSeq = new Map<string, number>();
 
 /** 退出登录时清掉，别把上一次的数据留给下一个会话。 */
 export const clearPollCache = () => {
   pollCache.clear();
   pollInflight.clear();
+  pollSeq.clear();
 };
 
 /** 定时拉取一个接口。返回数据、加载态、错误和手动刷新。 */
@@ -177,41 +179,49 @@ export function usePoll<T>(path: string | null, intervalMs: number | null = 5000
   const pathRef = useRef(path);
   pathRef.current = path;
 
-  const refresh = useCallback(async () => {
+  const fetchOnce = useCallback(async (dedupe: boolean) => {
     const p = pathRef.current;
     if (!p) return;
+    let seq = pollSeq.get(p) ?? 0;
     try {
-      let req = pollInflight.get(p) as Promise<T> | undefined;
+      let req = dedupe ? (pollInflight.get(p) as Promise<T> | undefined) : undefined;
       if (!req) {
-        req = api.get<T>(p).finally(() => {
-          if (pollInflight.get(p) === req) pollInflight.delete(p);
+        seq = (pollSeq.get(p) ?? 0) + 1;
+        pollSeq.set(p, seq);
+        const created = api.get<T>(p).finally(() => {
+          if (pollInflight.get(p) === created) pollInflight.delete(p);
         });
-        pollInflight.set(p, req);
+        pollInflight.set(p, created);
+        req = created;
       }
       const v = await req;
+      if (seq < (pollSeq.get(p) ?? 0)) return;
       pollCache.set(p, v);
       if (pathRef.current === p) {
         setData(v);
         setError(null);
       }
     } catch (e) {
+      if (seq < (pollSeq.get(p) ?? 0)) return;
       if (pathRef.current === p) setError(e as ApiError);
     }
   }, []);
 
+  const refresh = useCallback(() => fetchOnce(false), [fetchOnce]);
+
   useEffect(() => {
     setData(path ? ((pollCache.get(path) as T) ?? null) : null);
     setError(null);
-    refresh();
+    void fetchOnce(true);
     if (!path) return;
-    const t = intervalMs === null ? undefined : setInterval(refresh, intervalMs);
-    const onFocus = () => refresh();
+    const t = intervalMs === null ? undefined : setInterval(() => void fetchOnce(true), intervalMs);
+    const onFocus = () => void fetchOnce(true);
     window.addEventListener("focus", onFocus);
     return () => {
       clearInterval(t);
       window.removeEventListener("focus", onFocus);
     };
-  }, [path, intervalMs, refresh]);
+  }, [path, intervalMs, fetchOnce]);
 
   const loading = Boolean(path) && data === null && error === null;
   return { data, loading, error, refresh };
