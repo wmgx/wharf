@@ -1,5 +1,5 @@
 import { CloudIcon, SearchIcon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
@@ -56,7 +56,11 @@ export function DomainList({
   const { guardedNavigate } = useShell();
   const actions = useActions();
   const [params, setParams] = useSearchParams();
-  const [query, setQuery] = useState(() => params.get("q") ?? "");
+  const urlQuery = params.get("q") ?? "";
+  const [query, setQuery] = useState(urlQuery);
+  useEffect(() => {
+    setQuery(urlQuery);
+  }, [urlQuery]);
   const [certSoon, setCertSoon] = useState(false);
   const [onlyFailover, setOnlyFailover] = useState(false);
   const [problems, setProblems] = useState(false);

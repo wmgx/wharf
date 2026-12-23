@@ -28,13 +28,12 @@ import { AutoBanPanel } from "./auto-ban";
 
 type Sub = "bans" | "auto" | "leases";
 
-export function BansPanel() {
+export function IpAclPanel() {
   const { status } = useStatus();
   const [params, setParams] = useSearchParams();
   const rawSub = params.get("sub");
-  const initSub: Sub =
+  const sub: Sub =
     rawSub === "leases" ? "leases" : rawSub === "auto" ? "auto" : "bans";
-  const [sub, setSub] = useState<Sub>(initSub);
 
   const { data: bans, error: bansError, refresh: refreshBans } = usePoll<IpBanView[]>(
     "/api/ip-acl/bans",
@@ -73,21 +72,19 @@ export function BansPanel() {
   const [removeBusy, setRemoveBusy] = useState(false);
 
   useEffect(() => {
-    const subParam = params.get("sub");
-    if (subParam === "leases" || subParam === "bans" || subParam === "auto") {
-      setSub(subParam);
-    }
     const reqNew = params.get("new");
     if (reqNew === "lease") {
-      setSub("leases");
       setLeaseOpen(true);
       const next = new URLSearchParams(params);
+      next.set("tab", "access");
+      next.set("sub", "leases");
       next.delete("new");
       setParams(next, { replace: true });
     } else if (reqNew === "ban") {
-      setSub("bans");
       setBanOpen(true);
       const next = new URLSearchParams(params);
+      next.set("tab", "access");
+      next.delete("sub");
       next.delete("new");
       setParams(next, { replace: true });
     }
@@ -181,9 +178,8 @@ export function BansPanel() {
   };
 
   const changeSub = (nextSub: Sub) => {
-    setSub(nextSub);
     const next = new URLSearchParams(params);
-    next.set("tab", "bans");
+    next.set("tab", "access");
     if (nextSub === "bans") next.delete("sub");
     else next.set("sub", nextSub);
     setParams(next, { replace: true });

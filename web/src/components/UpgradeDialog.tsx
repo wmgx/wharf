@@ -121,6 +121,9 @@ function IgnoreMenu({
   );
 }
 
+const EMPTY_SERVICES: ServiceView[] = [];
+const EMPTY_ITEMS: ServiceUpgradeItem[] = [];
+
 export function UpgradeDialog({
   open,
   onOpenChange,
@@ -164,18 +167,17 @@ export function UpgradeDialog({
     });
   }, [status?.services, optimisticIgnores]);
 
-  const liveServices = useMemo(
-    () =>
-      services.map((s) => {
-        const latest = status?.services.find((cur) => cur.name === s.name) ?? s;
-        if (!Object.hasOwn(optimisticIgnores, latest.name)) return latest;
-        return {
-          ...latest,
-          spec: { ...latest.spec, update_ignore: optimisticIgnores[latest.name] },
-        };
-      }),
-    [services, status?.services, optimisticIgnores],
-  );
+  const liveServices = useMemo(() => {
+    if (!open || services.length === 0) return EMPTY_SERVICES;
+    return services.map((s) => {
+      const latest = status?.services.find((cur) => cur.name === s.name) ?? s;
+      if (!Object.hasOwn(optimisticIgnores, latest.name)) return latest;
+      return {
+        ...latest,
+        spec: { ...latest.spec, update_ignore: optimisticIgnores[latest.name] },
+      };
+    });
+  }, [open, services, status?.services, optimisticIgnores]);
   const liveServiceMap = useMemo(
     () => new Map(liveServices.map((s) => [s.name, s])),
     [liveServices],
@@ -197,7 +199,7 @@ export function UpgradeDialog({
   }, [updates, status?.updates?.services, liveServices, optimisticIgnores]);
 
   const items = useMemo(
-    () => (open ? buildBatchUpgradeItems(liveServices, effectiveUpdates) : []),
+    () => (open ? buildBatchUpgradeItems(liveServices, effectiveUpdates) : EMPTY_ITEMS),
     [open, liveServices, effectiveUpdates],
   );
 
@@ -231,8 +233,9 @@ export function UpgradeDialog({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
-      seenKeysRef.current = new Set();
-      setOptimisticIgnores({});
+      if (seenKeysRef.current.size > 0) seenKeysRef.current = new Set();
+      // 保持空对象引用稳定，避免关闭态下触发无休止重渲染饿死路由切换。
+      setOptimisticIgnores((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
     const freshOpen = !wasOpenRef.current;
