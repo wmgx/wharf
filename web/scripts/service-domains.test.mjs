@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canSetPrimaryServiceRoute,
+  overviewHealthRoute,
   primaryEdgeUrl,
   primaryServiceRoute,
   serviceRegularRoutes,
@@ -74,5 +75,24 @@ test("边缘应用域名排序与默认打开地址优先主域名", () => {
   assert.equal(
     primaryEdgeUrl({ spec: { account: "cf", kind: "worker", domains: [] }, live: app.live }),
     "https://app.workers.dev",
+  );
+});
+
+test("概览健康卡片在显式设置主域名时始终展示主域名，不被副域名提醒盖掉", () => {
+  const routes = [
+    mkRoute("ai.example.test"),
+    mkRoute("sub2api.example.test"),
+  ];
+  const tones = {
+    "ai.example.test": "warn",
+    "sub2api.example.test": "ok",
+  };
+  assert.equal(
+    overviewHealthRoute(routes, "sub2api.example.test", (h) => tones[h] ?? "idle")?.spec.hostname,
+    "sub2api.example.test",
+  );
+  assert.equal(
+    overviewHealthRoute(routes, null, (h) => tones[h] ?? "idle")?.spec.hostname,
+    "ai.example.test",
   );
 });
