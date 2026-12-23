@@ -40,7 +40,7 @@ export function alertDestination(
   isCustom?: boolean,
 ): string | null {
   if (rule === "daily_digest") return null;
-  if (rule === "auto_ban") return "/network?tab=access&sub=auto";
+  if (rule === "auto_ban") return "/inbox?tab=bans&sub=auto";
   if (rule === "login_lockout") {
     return subject ? `/domains/${encodeURIComponent(subject)}` : "/account";
   }
@@ -73,12 +73,12 @@ export function alertDestination(
     return `/domains/${name}${suffix}`;
   }
   if (["link_cert_expiring", "link_ca_expiring"].includes(rule)) {
-    return "/domains?tab=gateways";
+    return "/domains?tab=entries";
   }
   if (rule === "custom_cert_expiring") {
     const [kind, ...parts] = subject.split(":");
     if (kind === "route") return `/domains/${encodeURIComponent(parts.join(":"))}`;
-    return "/domains?tab=gateways";
+    return "/domains?tab=entries";
   }
   if (
     [
@@ -119,7 +119,7 @@ export function alertDestination(
     return "/security?tab=external-creds";
   }
   if (rule === "host_unit_down") {
-    return `/servers/${encodeURIComponent(subject.split(":")[0])}?tab=host`;
+    return `/servers/${encodeURIComponent(subject.split(":")[0])}?tab=procs`;
   }
   if (rule === "task" || rule === "task_slow" || rule === "task_output_changed") {
     return `/tasks/${name}`;

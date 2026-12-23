@@ -549,7 +549,7 @@ fn duration(ms: i64) -> String {
 
 fn page_path(rule: &str, subject: Option<&str>) -> String {
   let Some(subject) = subject else {
-    return "/alerts".into();
+    return "/inbox".into();
   };
   let name = urlencoding::encode(subject);
   match rule {
@@ -572,7 +572,7 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
       } else if subject.starts_with("task:") {
         "/tasks".into()
       } else {
-        "/alerts".into()
+        "/inbox".into()
       }
     }
     "monitor_failed" | "svc_mem_near_limit" | "heartbeat_late" => {
@@ -595,24 +595,25 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
       {
         format!("/servers/{}", urlencoding::encode(server))
       } else {
-        "/alerts".into()
+        "/inbox".into()
       }
     }
     "domain_down"
     | "cert_expiring"
     | "sso_login_failed"
     | "route_5xx"
-    | "route_429_surge"
-    | "route_401_403_surge"
     | "route_slow_degradation" => {
-      format!("/domains?open={name}")
+      format!("/domains/{name}")
+    }
+    "route_429_surge" | "route_401_403_surge" => {
+      format!("/domains/{name}?tab=logs")
     }
     "link_cert_expiring" | "link_ca_expiring" => {
       "/domains?tab=entries".into()
     }
     "custom_cert_expiring" => match subject.split_once(':') {
       Some(("route", host)) => {
-        format!("/domains?open={}", urlencoding::encode(host))
+        format!("/domains/{}", urlencoding::encode(host))
       }
       _ => "/domains?tab=entries".into(),
     },
@@ -620,7 +621,7 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
     | "tailnet_relay"
     | "tailnet_key_expiring"
     | "external_incident" => "/network".into(),
-    "vendor_token_invalid" => "/settings".into(),
+    "vendor_token_invalid" => "/security?tab=external-creds".into(),
     "expiry_soon" | "expiry_urgent" => {
       match subject.split_once(':') {
         Some(("domain", domain)) => {
@@ -630,19 +631,19 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
           "/servers/{}?tab=settings",
           urlencoding::encode(server)
         ),
-        _ => "/alerts".into(),
+        _ => "/inbox".into(),
       }
     }
     "host_unit_down" => {
       let server = subject.split_once(':').map_or(subject, |s| s.0);
-      format!("/servers/{}?tab=host", urlencoding::encode(server))
+      format!("/servers/{}?tab=procs", urlencoding::encode(server))
     }
-    "auto_ban" => "/network?tab=access&sub=auto".into(),
+    "auto_ban" => "/inbox?tab=bans&sub=auto".into(),
     "login_lockout" => "/inbox?tab=history".into(),
     _ if crate::rules::is_custom_rule(rule) => {
       format!("/services/{name}?tab=metrics")
     }
-    _ => "/alerts".into(),
+    _ => "/inbox".into(),
   }
 }
 
@@ -813,6 +814,31 @@ mod tests {
         .detail
         .as_deref()
         .is_some_and(|d| d.contains("node server.js"))
+    );
+  }
+
+  #[test]
+  fn page_path_uses_canonical_routes() {
+    assert_eq!(page_path("unknown", None), "/inbox");
+    assert_eq!(
+      page_path("auto_ban", Some("203.0.113.9")),
+      "/inbox?tab=bans&sub=auto"
+    );
+    assert_eq!(
+      page_path("route_401_403_surge", Some("app.example.com")),
+      "/domains/app.example.com?tab=logs"
+    );
+    assert_eq!(
+      page_path("domain_down", Some("app.example.com")),
+      "/domains/app.example.com"
+    );
+    assert_eq!(
+      page_path("vendor_token_invalid", Some("cf")),
+      "/security?tab=external-creds"
+    );
+    assert_eq!(
+      page_path("host_unit_down", Some("s1:docker")),
+      "/servers/s1?tab=procs"
     );
   }
 }

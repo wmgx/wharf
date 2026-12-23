@@ -17,7 +17,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { Layer4Forward } from "@/types.gen";
-import { DomainSheet } from "./detail";
 import { DomainDnsPanel } from "./dns";
 import { Entries } from "./entries";
 import { DomainGatePanel } from "./gate";
@@ -38,11 +37,6 @@ export function Domains() {
   const rawTab = params.get("tab") as DomListTab | string | null;
 
   useEffect(() => {
-    if (rawTab === "access") {
-      const sub = params.get("sub");
-      guardedNavigate(`/network?tab=access${sub ? `&sub=${encodeURIComponent(sub)}` : ""}`);
-      return;
-    }
     if (params.get("forward") === "new" && status) {
       const caddyGw =
         status.gateways.find((g) => g.spec.kind === "caddy" && g.spec.default) ??
@@ -56,17 +50,17 @@ export function Domains() {
         setParams(next, { replace: true });
       }
     }
-  }, [rawTab, params, status, guardedNavigate, setParams]);
+  }, [params, status, guardedNavigate, setParams]);
 
   const tab: DomListTab =
-    rawTab === "entries" || rawTab === "gateways"
+    rawTab === "entries"
       ? "entries"
       : rawTab === "l4"
         ? "l4"
         : rawTab === "gate"
           ? "gate"
           : "domains";
-  const rawSub = rawTab === "shares" || rawTab === "dns" ? rawTab : params.get("sub");
+  const rawSub = params.get("sub");
   const sub: DomSub =
     rawSub === "domains" || rawSub === "shares" || rawSub === "dns" ? rawSub : "all";
 
@@ -82,11 +76,8 @@ export function Domains() {
     setParams(p, { replace: true });
   };
 
-  const selected = status?.routes.find((r) => r.spec.hostname === params.get("open"));
   const protecting = status?.routes.find(
-    (r) =>
-      r.spec.hostname === params.get("protection") ||
-      (params.get("protection") === "1" && r === selected),
+    (r) => r.spec.hostname === params.get("protection"),
   );
   const available = Boolean(status?.services.length);
   const shares = (status?.routes ?? []).filter(isShare);
@@ -296,13 +287,6 @@ export function Domains() {
         </TabsContent>
       </Tabs>
 
-      {status && (
-        <DomainSheet
-          route={protecting ? undefined : selected}
-          status={status}
-          onClose={() => close("open")}
-        />
-      )}
       {protecting && <AccessProtection route={protecting} onClose={() => close("protection")} />}
       <AddRedirect open={params.get("redirect") === "1"} onClose={() => close("redirect")} />
       <AddRoute

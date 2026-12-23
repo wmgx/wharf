@@ -339,12 +339,12 @@ function NodePanel({ status, sel, onClose }: { status: Status; sel: string; onCl
     const g = status.gateways.find((x) => x.name === name);
     if (!g) return null;
     rows = [["所在", g.spec.server], ["状态", liveTone(g.live).text], ["域名数", String(g.routes.length)]];
-    to = `/domains?tab=entries&entry=${encodeURIComponent(name)}`;
+    to = `/gateways/${encodeURIComponent(name)}`;
   } else if (kind === "rt") {
     const r = status.routes.find((x) => x.spec.hostname === name);
     if (!r) return null;
     rows = [["指向", r.spec.service ?? r.spec.redirect ?? r.spec.upstream ?? "-"], ["入口", r.gateway ?? "-"], ["走法", hopOf(r, status).text]];
-    to = `/domains?open=${encodeURIComponent(name)}`;
+    to = `/domains/${encodeURIComponent(name)}`;
     url = r.url;
   } else return null;
   return <div className="absolute top-3 right-3 z-10 w-64 rounded-lg border bg-card p-3 text-sm shadow-md">

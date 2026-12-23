@@ -69,7 +69,7 @@ export function LinkSheet({ a, b, net, status, onClose }: { a: string; b: string
         <SectionTitle>经过这条链路的</SectionTitle>
         {!through.routes.length && !through.deps.length && !through.egress.length ? <p className="text-sm text-muted-foreground">现在没有东西经过这条链路</p> : <Rows>
           {through.routes.map((r) => <Row key={r.id}>
-            <Link className="hover:underline" to={`/domains?open=${encodeURIComponent(r.spec.hostname)}`}>
+            <Link className="hover:underline" to={`/domains/${encodeURIComponent(r.spec.hostname)}`}>
               {r.spec.hostname}
             </Link>
             <span className="text-xs text-muted-foreground">

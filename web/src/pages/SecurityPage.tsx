@@ -358,11 +358,11 @@ export function SecurityPage() {
   const tab: "secrets" | "tokens" | "external-creds" =
     raw === "tokens"
       ? "tokens"
-      : raw === "external-creds" || raw === "accounts" || raw === "registries"
+      : raw === "external-creds"
         ? "external-creds"
         : "secrets";
-  const secretSub = raw === "vars" || sp.get("sub") === "vars" ? "vars" : "secrets";
-  const extSub = raw === "registries" || sp.get("sub") === "registries" ? "registries" : "accounts";
+  const secretSub = sp.get("sub") === "vars" ? "vars" : "secrets";
+  const extSub = sp.get("sub") === "registries" ? "registries" : "accounts";
 
   const setTab = (next: "secrets" | "tokens" | "external-creds") => {
     setSp(next === "secrets" ? {} : { tab: next }, { replace: true });

@@ -17,7 +17,7 @@ import { BackLink, EmptyState } from "@/components/EmptyState";
 import { Field, Line, Segmented, monoInput } from "@/components/fields";
 import { LAYER, diagnosisOf, routeTone } from "@/components/health";
 import { hopOf } from "@/components/hop";
-import { ConfirmDialog, Panel, Row, Rows } from "@/components/kit";
+import { Panel, Row, Rows } from "@/components/kit";
 import { LogTextBox } from "@/components/LogTextBox";
 import { bytes } from "@/components/metrics";
 import { OidcClient } from "@/components/oidc-client";
@@ -29,7 +29,6 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -1534,55 +1533,5 @@ export function DomainDetailPage() {
       fullPage
       onClose={() => {}}
     />
-  );
-}
-
-export function DomainSheet({
-  route,
-  status,
-  onClose,
-}: {
-  route?: RouteView;
-  status: Status;
-  onClose: () => void;
-}) {
-  const [dirty, setDirty] = useState(false);
-  const [discard, setDiscard] = useState(false);
-  const close = () => {
-    if (dirty) setDiscard(true);
-    else onClose();
-  };
-  return (
-    <>
-      <Sheet open={Boolean(route)} onOpenChange={(open) => !open && close()}>
-        <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
-          {route && (
-            <DomainDetailContent
-              key={route.id}
-              route={route}
-              status={status}
-              onClose={() => {
-                setDirty(false);
-                onClose();
-              }}
-              onDirty={setDirty}
-            />
-          )}
-        </SheetContent>
-      </Sheet>
-      <ConfirmDialog
-        open={discard}
-        title="放弃改动？"
-        confirmText="放弃"
-        onCancel={() => setDiscard(false)}
-        onConfirm={() => {
-          setDiscard(false);
-          setDirty(false);
-          onClose();
-        }}
-      >
-        未预览的改动不会保存。
-      </ConfirmDialog>
-    </>
   );
 }

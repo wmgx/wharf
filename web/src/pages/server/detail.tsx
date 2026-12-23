@@ -126,29 +126,24 @@ function ServerDetailBody({ server }: { server: ServerView }) {
   const [params, setParams] = useSearchParams();
 
   const rawTab = params.get("tab");
-  const normalizedTab: ServerTab =
-    rawTab === "disk"
-      ? "disk"
-      : rawTab === "terminal" || rawTab === "tools"
-        ? "terminal"
-        : rawTab === "procs" || rawTab === "host" || rawTab === "exposure"
-          ? "procs"
-          : rawTab === "system" || rawTab === "updates"
-            ? "system"
-            : rawTab === "settings"
-              ? "settings"
-              : "overview";
-  const tab: ServerTab = normalizedTab;
+  const tab: ServerTab =
+    rawTab === "disk" ||
+    rawTab === "terminal" ||
+    rawTab === "procs" ||
+    rawTab === "system" ||
+    rawTab === "settings"
+      ? rawTab
+      : "overview";
 
   const rawSub = params.get("sub");
   const overviewSub: "overview" | "metrics" | "network" =
-    rawTab === "metrics" || rawSub === "metrics"
+    rawSub === "metrics"
       ? "metrics"
-      : rawTab === "network" || rawSub === "network"
+      : rawSub === "network"
         ? "network"
         : "overview";
   const procsSub: "units" | "exposure" =
-    rawTab === "exposure" || rawSub === "exposure" ? "exposure" : "units";
+    rawSub === "exposure" ? "exposure" : "units";
   const [logsOpen, setLogsOpen] = useState(() => rawSub === "logs");
 
   const setTab = useCallback(

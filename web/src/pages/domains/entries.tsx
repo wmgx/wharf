@@ -8,7 +8,6 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { GatewayView } from "@/types";
-import { GatewayDetail } from "./entry-detail";
 import { NewGateway } from "./new-entry";
 
 const tlsText = { auto: "自动签证书", internal: "自签证书", off: "只走 HTTP" };
@@ -18,7 +17,6 @@ export function Entries() {
   const { guardedNavigate } = useShell();
   const [params, setParams] = useSearchParams();
   const gateways = status?.gateways ?? [];
-  const selected = gateways.find((g) => g.name === params.get("entry"));
   const creating = params.get("new") === "1";
   const add = (
     <Button variant="outline" size="sm" onClick={() => setParams({ tab: "entries", new: "1" })}>
@@ -109,17 +107,6 @@ export function Entries() {
           empty="还没有入口"
         />
       )}
-      <Sheet open={Boolean(selected)} onOpenChange={(open) => !open && setParams({ tab: "entries" })}>
-        <SheetContent className="w-full gap-0 sm:max-w-xl" onOpenAutoFocus={(e) => e.preventDefault()}>
-          {selected && (
-            <GatewayDetail
-              g={selected}
-              onDone={() => setParams({ tab: "entries" })}
-              onDomain={(hostname) => guardedNavigate(`/domains/${encodeURIComponent(hostname)}`)}
-            />
-          )}
-        </SheetContent>
-      </Sheet>
       <Sheet open={creating} onOpenChange={(open) => !open && setParams({ tab: "entries" })}>
         <SheetContent className="w-full gap-0 sm:max-w-xl" aria-describedby={undefined}>
           <SheetHeader className="border-b">

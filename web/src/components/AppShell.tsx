@@ -147,7 +147,7 @@ export function AppShell({
       title: "应用",
       items: [
         { id: "services", label: "服务", path: "/services", icon: Box, matchPrefix: ["/services", "/edge", "/public-services"] },
-        { id: "domains", label: "域名与入口", path: "/domains", icon: Globe, matchPrefix: ["/domains", "/gateways", "/entries"] },
+        { id: "domains", label: "域名与入口", path: "/domains", icon: Globe, matchPrefix: ["/domains", "/gateways"] },
         { id: "tasks", label: "任务", path: "/tasks", icon: Clock, matchPrefix: ["/tasks"] },
       ],
     },
@@ -155,31 +155,24 @@ export function AppShell({
       title: "机器与数据",
       items: [
         { id: "servers", label: "服务器", path: "/servers", icon: Server, matchPrefix: ["/servers"] },
-        { id: "network", label: "网络", path: "/network", icon: Network, matchPrefix: ["/network", "/topology"] },
+        { id: "network", label: "网络", path: "/network", icon: Network, matchPrefix: ["/network"] },
         { id: "data", label: "数据与备份", path: "/data", icon: HardDrive, matchPrefix: ["/data"] },
       ],
     },
     {
       title: "观测与系统",
       items: [
-        { id: "observe", label: "观测与记录", path: "/observe", icon: Activity, matchPrefix: ["/observe", "/activity", "/alerts"] },
+        { id: "observe", label: "观测与记录", path: "/observe", icon: Activity, matchPrefix: ["/observe"] },
         { id: "notes", label: "备忘与知识库", path: "/notes", icon: NotebookPen, matchPrefix: ["/notes"] },
-        { id: "security", label: "密钥与凭据", path: "/security", icon: Shield, matchPrefix: ["/security", "/settings", "/accounts"] },
+        { id: "security", label: "密钥与凭据", path: "/security", icon: Shield, matchPrefix: ["/security"] },
         { id: "system", label: "系统", path: "/system", icon: Settings, matchPrefix: ["/system"], hasDot: Boolean(version?.newer) },
       ],
     },
   ];
 
-  const breadcrumbs = buildBreadcrumbs(location.pathname, location.search);
+  const breadcrumbs = buildBreadcrumbs(location.pathname);
   const isNavActive = (it: NavItem) => {
     if (it.path === "/") return location.pathname === "/";
-    if (it.id === "security" && location.pathname === "/settings") {
-      const tab = new URLSearchParams(location.search).get("tab");
-      return tab !== "core";
-    }
-    if (it.id === "system" && location.pathname === "/settings") {
-      return new URLSearchParams(location.search).get("tab") === "core";
-    }
     return it.matchPrefix.some((p) => location.pathname === p || location.pathname.startsWith(`${p}/`));
   };
 
@@ -409,7 +402,7 @@ export function AppShell({
                     <ArrowLeftRight className="size-3.5 mr-1.5" />
                     四层端口转发
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => guardedNavigate("/network?tab=access&sub=leases&new=lease")}>
+                  <DropdownMenuItem onSelect={() => guardedNavigate("/inbox?tab=bans&sub=leases&new=lease")}>
                     <Unlock className="size-3.5 mr-1.5" />
                     临时放行 IP
                   </DropdownMenuItem>
@@ -611,31 +604,26 @@ export function AppShell({
   );
 }
 
-function buildBreadcrumbs(p: string, search: string): { label: string; to?: string }[] {
+function buildBreadcrumbs(p: string): { label: string; to?: string }[] {
   const segments: { label: string; to?: string }[] = [];
   if (p === "/") segments.push({ label: "首页" });
   else if (p === "/inbox") segments.push({ label: "待处理" });
   else if (p === "/services") segments.push({ label: "服务" });
-  else if (p === "/services/new") segments.push({ label: "服务", to: "/services" }, { label: "部署服务" });
   else if (p.startsWith("/services/")) segments.push({ label: "服务", to: "/services" }, { label: decodeURIComponent(p.slice("/services/".length)) });
   else if (p.startsWith("/edge/")) segments.push({ label: "服务", to: "/services" }, { label: `边缘 · ${decodeURIComponent(p.slice("/edge/".length))}` });
   else if (p.startsWith("/public-services/")) segments.push({ label: "公共服务", to: "/services?view=public" }, { label: decodeURIComponent(p.slice("/public-services/".length)) });
-  else if (p === "/domains" || p === "/entries" || p === "/gateways") {
-    const open = new URLSearchParams(search).get("open");
-    if (open) segments.push({ label: "域名与入口", to: "/domains" }, { label: open });
-    else segments.push({ label: "域名与入口" });
-  } else if (p.startsWith("/domains/")) segments.push({ label: "域名与入口", to: "/domains" }, { label: decodeURIComponent(p.slice("/domains/".length)) });
-  else if (p.startsWith("/gateways/")) segments.push({ label: "域名与入口", to: "/domains?tab=gateways" }, { label: decodeURIComponent(p.slice("/gateways/".length)) });
+  else if (p === "/domains") segments.push({ label: "域名与入口" });
+  else if (p.startsWith("/domains/")) segments.push({ label: "域名与入口", to: "/domains" }, { label: decodeURIComponent(p.slice("/domains/".length)) });
+  else if (p.startsWith("/gateways/")) segments.push({ label: "域名与入口", to: "/domains?tab=entries" }, { label: decodeURIComponent(p.slice("/gateways/".length)) });
   else if (p === "/tasks") segments.push({ label: "任务" });
   else if (p.startsWith("/tasks/")) segments.push({ label: "任务", to: "/tasks" }, { label: decodeURIComponent(p.slice("/tasks/".length)) });
   else if (p === "/servers") segments.push({ label: "服务器" });
-  else if (p === "/servers/capacity") segments.push({ label: "服务器", to: "/servers" }, { label: "容量与批量" });
   else if (p.startsWith("/servers/")) segments.push({ label: "服务器", to: "/servers" }, { label: decodeURIComponent(p.slice("/servers/".length).split("/")[0]) });
-  else if (p.startsWith("/network") || p.startsWith("/topology")) segments.push({ label: "网络" });
+  else if (p.startsWith("/network")) segments.push({ label: "网络" });
   else if (p.startsWith("/data")) segments.push({ label: "数据与备份" });
   else if (p.startsWith("/notes")) segments.push({ label: "备忘与知识库" });
-  else if (p.startsWith("/observe") || p.startsWith("/activity") || p.startsWith("/alerts")) segments.push({ label: "观测与记录" });
-  else if (p.startsWith("/security") || p.startsWith("/settings") || p.startsWith("/accounts")) segments.push({ label: "密钥与凭据" });
+  else if (p.startsWith("/observe")) segments.push({ label: "观测与记录" });
+  else if (p.startsWith("/security")) segments.push({ label: "密钥与凭据" });
   else if (p.startsWith("/account")) segments.push({ label: "账号与登录安全" });
   else if (p.startsWith("/system")) segments.push({ label: "系统" });
   return segments;

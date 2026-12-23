@@ -92,7 +92,7 @@ export function NewGateway({ onDone }: { onDone: () => void }) {
           accounts && accounts.length === 0 ? (
             <Notice kind="warn">
               隧道要建在 Cloudflare 账号下，还没有账号。{" "}
-              <Link to="/settings" className="font-medium underline underline-offset-2">
+              <Link to="/security?tab=external-creds" className="font-medium underline underline-offset-2">
                 去添加厂商账号
               </Link>
             </Notice>

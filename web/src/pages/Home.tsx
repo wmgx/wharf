@@ -496,7 +496,7 @@ function Onboarding({ status, onAdd }: { status: Status; onAdd: () => void }) {
   const steps: { done: boolean; title: string; hint: string; action: string; go: () => void }[] = [
     { done: status.servers.some((s) => s.online), title: "加一台服务器", hint: "在机器上执行一条命令，agent 连上后就能往上放服务", action: "加服务器", go: () => guardedNavigate("/servers?add=1") },
     { done: accounts.length > 0, title: "加 Cloudflare 账号", hint: "用来自动配 DNS 和隧道，加域名时不用手动去解析", action: "加账号", go: () => guardedNavigate("/security?tab=external-creds") },
-    { done: status.gateways.length > 0, title: "建一个入口", hint: "域名从哪进来：有公网 IP 的机器直连，或 Cloudflare 隧道", action: "新建入口", go: () => guardedNavigate("/domains?tab=gateways&new=1") },
+    { done: status.gateways.length > 0, title: "建一个入口", hint: "域名从哪进来：有公网 IP 的机器直连，或 Cloudflare 隧道", action: "新建入口", go: () => guardedNavigate("/domains?tab=entries&new=1") },
     { done: status.services.length + (status.edge_apps?.length ?? 0) > 0, title: "部署第一个服务", hint: "镜像、git 仓库或 compose 都行", action: "部署服务", go: () => setNewService({}) },
     { done: status.routes.length > 0, title: "给它一个域名", hint: "证书和 DNS 自动配好", action: "加域名", go: onAdd },
     { done: tokens.some((t) => !!t.last_used_at), title: "接入 CLI 或 AI", hint: "命令行和 AI 用同一套操作，先预览改动再执行", action: "去接入", go: () => guardedNavigate("/security?tab=tokens") },

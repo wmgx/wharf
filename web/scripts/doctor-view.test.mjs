@@ -23,7 +23,7 @@ test("体检对象解析支持服务、服务器、网关与路由跳转路径",
   assert.deepEqual(parseCheckSubject("网关 gw1", "gateway"), {
     kindLabel: "网关",
     name: "gw1",
-    path: "/domains?tab=entries&entry=gw1",
+    path: "/gateways/gw1",
   });
   assert.deepEqual(parseCheckSubject("路由 a.example.com", "route"), {
     kindLabel: "路由",
