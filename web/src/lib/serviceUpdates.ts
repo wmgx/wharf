@@ -681,3 +681,43 @@ export function isConfigOnlyServicePlan(
     (item) => item.layer === "config" && item.address === `service/${serviceName}`,
   );
 }
+
+/** 按 update_ignore 规则在本地过滤服务的版本检查结果（与后端 filter_ignored 一致，用于操作后即时刷新 UI）。 */
+export function filterServiceUpdateByIgnore(
+  svc: ServiceLike,
+  upd: ServiceUpdateLike | null | undefined,
+  rules: readonly UpdateIgnoreRule[] | null | undefined,
+): ServiceUpdateLike | null | undefined {
+  if (!upd || !rules?.length) return upd;
+  const src = svc.spec.source as { build?: unknown; image?: string };
+  if ("build" in src && src.build !== undefined) {
+    const ignoreAll = rules.some((r) => r.image === "*" && r.scope === "all");
+    return ignoreAll ? { ...upd, newer: false, newer_images: [], tags: [] } : upd;
+  }
+  const tags = (upd.tags ?? []).filter((tag) => {
+    const scope = effectiveIgnoreScope(rules, tag.image);
+    if (scope === "all") return false;
+    if (scope === "major") return !tag.major;
+    return true;
+  });
+  if (Array.isArray(upd.newer_images) && upd.newer_images.length > 0) {
+    const newer_images = upd.newer_images.filter(
+      (img) => effectiveIgnoreScope(rules, img) !== "all",
+    );
+    return {
+      ...upd,
+      newer: newer_images.length > 0,
+      newer_images,
+      tags,
+    };
+  }
+  const singleImg = typeof src.image === "string" ? src.image.trim() : "";
+  const ignoredAll = singleImg
+    ? effectiveIgnoreScope(rules, singleImg) === "all"
+    : rules.some((r) => r.image === "*" && r.scope === "all");
+  return {
+    ...upd,
+    newer: ignoredAll ? false : upd.newer,
+    tags,
+  };
+}

@@ -3,7 +3,7 @@ import type { Status } from "./types";
 
 interface StatusCtx {
   status: Status | null;
-  refresh: () => void;
+  refresh: () => Promise<void> | void;
 }
 
 export const StatusContext = createContext<StatusCtx>({ status: null, refresh: () => {} });
