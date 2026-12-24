@@ -185,6 +185,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("alert_history", schema_for!(view::AlertHistoryView)),
     ("alert_test", schema_for!(view::AlertTestResult)),
     ("notify_channel", schema_for!(view::NotifyChannelView)),
+    ("notify_target", schema_for!(view::NotifyTargetView)),
     ("notify_test", schema_for!(view::NotifyTestResult)),
     ("webhook_test", schema_for!(view::WebhookTestResult)),
     ("events", schema_for!(view::EventListResponse)),

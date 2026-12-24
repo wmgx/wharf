@@ -936,6 +936,20 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/notify/channels", get(crate::notify::list_channels))
     .route("/api/notify/test", post(crate::notify::test))
+    .route(
+      "/api/notify/targets",
+      get(crate::notify_targets::list)
+        .post(crate::notify_targets::create),
+    )
+    .route(
+      "/api/notify/targets/{id}",
+      put(crate::notify_targets::update)
+        .delete(crate::notify_targets::remove),
+    )
+    .route(
+      "/api/notify/targets/{id}/test",
+      post(crate::notify_targets::test),
+    )
     .route("/api/webhooks/test", post(crate::notify::test_webhook))
     .route("/api/events", get(crate::events::list))
     .route(

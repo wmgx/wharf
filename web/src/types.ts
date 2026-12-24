@@ -750,6 +750,7 @@ export type TaskArtifact = Gen.TaskArtifact;
 export type ShellLog = Gen.ShellLog;
 export type ReportView = Gen.ReportView;
 export type NotifyChannelView = Gen.NotifyChannelView;
+export type NotifyTargetView = Gen.NotifyTargetView;
 export type ImagesView = Gen.ImagesView;
 export type ImageRow = Gen.ImageRow;
 export type CoreMoveStatus = Gen.CoreMoveStatus;
@@ -1350,6 +1351,7 @@ export interface AlertRuleView {
   enabled: boolean;
   level: AlertLevel;
   muted_until?: number | null;
+  targets?: string[];
   customized: boolean;
 }
 
@@ -1359,6 +1361,7 @@ export interface NoticeView {
   enabled: boolean;
   level: AlertLevel;
   muted_until?: number | null;
+  targets?: string[];
   customized?: boolean;
 }
 
@@ -1380,6 +1383,7 @@ export interface AlertPatch {
   for_n?: number;
   level?: AlertLevel;
   mute_minutes?: number;
+  targets?: string[];
   reset?: boolean;
 }
 

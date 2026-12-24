@@ -85,6 +85,7 @@ pub(super) fn effective_override(
       .muted_until
       .filter(|&until| until > now)
       .max(g.muted_until),
+    targets: g.targets,
   }
 }
 
@@ -128,6 +129,7 @@ pub(super) fn load_from_db(
           for_n: for_n.and_then(|v| u32::try_from(v).ok()),
           level: level.as_deref().map(parse_level),
           muted_until: r.get(6)?,
+          targets: Vec::new(),
         },
       ))
     })
@@ -197,6 +199,11 @@ pub(super) async fn set_override(
       ApiError::not_found(format!("没有服务 {service}"))
         .with_hint("用 wharf service list 查看服务名"),
     );
+  }
+  if p.targets.is_some() {
+    return Err(ApiError::invalid(
+      "通知对象绑定请在全局告警规则上设置，暂不支持按服务覆盖",
+    ));
   }
   if p.threshold.is_some() && !rule.threshold_editable {
     return Err(ApiError::invalid(format!(

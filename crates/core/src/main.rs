@@ -124,6 +124,7 @@ mod network;
 mod notes;
 mod notify;
 mod notify_keys;
+mod notify_targets;
 mod oidc;
 mod oom;
 mod pending;

@@ -417,6 +417,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::auto_ban::MIGRATION,
   crate::sso_users::MIGRATION,
   crate::ip_acl::SOFT_DISABLE_MIGRATION,
+  crate::notify_targets::MIGRATION,
 ];
 
 const P24_5_MIGRATION: &str = r#"

@@ -38,7 +38,7 @@ pub const TELEGRAM_CHAT_ID: &str = "NOTIFY_TELEGRAM_CHAT_ID";
 pub const DINGTALK_WEBHOOK: &str = "NOTIFY_DINGTALK_WEBHOOK";
 pub const DINGTALK_SECRET: &str = "NOTIFY_DINGTALK_SECRET";
 
-const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+pub(crate) const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 const IMMEDIATE_DELAYS: &[u64] = &[1, 3];
 pub(crate) const RETRY_DELAYS_MS: [i64; 4] =
@@ -141,6 +141,8 @@ impl SendErr {
 
 pub(crate) struct ChannelFailure {
   pub channel: ChannelKind,
+  /// 供 `notify_retry.channel` 与日志使用的通道标识（全局渠道为 `feishu` 等，命名对象为 `target:<id>`）。
+  pub retry_key: String,
   pub retryable: bool,
   pub error: ApiError,
 }
@@ -170,7 +172,7 @@ pub struct Event {
   pub body: String,
 }
 
-enum Channel {
+pub(crate) enum Channel {
   Feishu {
     url: String,
     secret: Option<String>,
@@ -194,7 +196,7 @@ enum Channel {
 }
 
 impl Channel {
-  fn kind(&self) -> ChannelKind {
+  pub(crate) fn kind(&self) -> ChannelKind {
     match self {
       Self::Feishu { .. } => ChannelKind::Feishu,
       Self::Webhook { .. } => ChannelKind::Webhook,
@@ -270,7 +272,7 @@ async fn channels(
   Ok(channels_from_secrets(&secrets, TELEGRAM_API_BASE))
 }
 
-fn channel_views(
+pub(crate) fn channel_views(
   secrets: &BTreeMap<String, String>,
 ) -> Vec<NotifyChannelView> {
   let has = |n: &str| secret_value(secrets, n).is_some();
@@ -442,7 +444,7 @@ async fn send_channel_once(
   }
 }
 
-async fn send_channel_with_retry(
+pub(crate) async fn send_channel_with_retry(
   ch: &Channel,
   event: &Event,
   delays: &[u64],
@@ -461,24 +463,21 @@ async fn send_channel_with_retry(
   unreachable!()
 }
 
-pub(crate) async fn deliver_channels(
-  state: &AppState,
-  event: &Event,
+pub(crate) fn resolve_delivery_targets(
+  secrets: &BTreeMap<String, String>,
+  rows: &[crate::notify_targets::TargetRow],
+  target_ids: &[String],
   only: Option<ChannelKind>,
-  delays: &[u64],
-  is_test: bool,
-) -> Result<DeliveryReport, SendErr> {
-  if state.is_safe_mode() {
-    return Err(SendErr::Permanent(ApiError::new(
-      ErrorCode::Conflict,
-      "安全接管模式已暂停外发通知",
-    )));
-  }
-  let mut targets =
-    channels(state).await.map_err(SendErr::Permanent)?;
+  telegram_base: &str,
+) -> Result<Vec<(String, Channel)>, SendErr> {
   if let Some(kind) = only {
-    targets.retain(|ch| ch.kind() == kind);
-    if targets.is_empty() {
+    let global: Vec<(String, Channel)> =
+      channels_from_secrets(secrets, telegram_base)
+        .into_iter()
+        .filter(|ch| ch.kind() == kind)
+        .map(|ch| (ch.kind().as_str().to_string(), ch))
+        .collect();
+    if global.is_empty() {
       return Err(SendErr::Permanent(
         ApiError::not_found(format!(
           "没有配置通知渠道 {}",
@@ -490,29 +489,114 @@ pub(crate) async fn deliver_channels(
         )),
       ));
     }
+    return Ok(global);
   }
-  if targets.is_empty() {
-    return Err(SendErr::Permanent(
-      ApiError::not_found("没有配置通知渠道").with_hint(format!(
-        "设置任一渠道密钥，例如 {FEISHU_WEBHOOK}、{WEBHOOK_URL}、{BARK_URL}、{TELEGRAM_BOT_TOKEN} 或 {DINGTALK_WEBHOOK}"
-      )),
-    ));
+  let mut resolved = Vec::new();
+  if target_ids.is_empty() {
+    for ch in channels_from_secrets(secrets, telegram_base) {
+      resolved.push((ch.kind().as_str().to_string(), ch));
+    }
+    for row in rows.iter().filter(|r| r.enabled) {
+      if let Some(ch) = crate::notify_targets::load_channel(
+        row,
+        secrets,
+        telegram_base,
+      ) {
+        resolved.push((format!("target:{}", row.id), ch));
+      }
+    }
+    if resolved.is_empty() {
+      return Err(SendErr::Permanent(
+        ApiError::not_found("没有配置通知渠道").with_hint(format!(
+          "设置任一渠道密钥（例如 {FEISHU_WEBHOOK}、{WEBHOOK_URL}、{BARK_URL}、{TELEGRAM_BOT_TOKEN} 或 {DINGTALK_WEBHOOK}），或添加命名通知对象"
+        )),
+      ));
+    }
+    return Ok(resolved);
   }
+  let mut seen = std::collections::BTreeSet::new();
+  for raw in target_ids {
+    let id = raw.trim();
+    if id.is_empty() || !seen.insert(id.to_string()) {
+      continue;
+    }
+    if id == crate::notify_targets::DEFAULT_ID {
+      for ch in channels_from_secrets(secrets, telegram_base) {
+        resolved.push((ch.kind().as_str().to_string(), ch));
+      }
+    } else if let Some(row) =
+      rows.iter().find(|r| r.id == id && r.enabled)
+      && let Some(ch) = crate::notify_targets::load_channel(
+        row,
+        secrets,
+        telegram_base,
+      )
+    {
+      resolved.push((format!("target:{}", row.id), ch));
+    }
+  }
+  if resolved.is_empty() {
+    return Err(SendErr::Permanent(ApiError::not_found(
+      "绑定的通知对象均未启用或未配置",
+    )));
+  }
+  Ok(resolved)
+}
+
+pub(crate) async fn deliver_to_targets(
+  state: &AppState,
+  event: &Event,
+  target_ids: &[String],
+  only: Option<ChannelKind>,
+  delays: &[u64],
+  is_test: bool,
+) -> Result<DeliveryReport, SendErr> {
+  if state.is_safe_mode() {
+    return Err(SendErr::Permanent(ApiError::new(
+      ErrorCode::Conflict,
+      "安全接管模式已暂停外发通知",
+    )));
+  }
+  let (secrets, rows) = state
+    .db
+    .call_credentials(|c, key| {
+      Ok((db::secrets(c, key)?, crate::notify_targets::load_rows(c)?))
+    })
+    .await
+    .map_err(SendErr::Permanent)?;
+  let targets = resolve_delivery_targets(
+    &secrets,
+    &rows,
+    target_ids,
+    only,
+    TELEGRAM_API_BASE,
+  )?;
   let event = redact_event(event);
   let mut succeeded = Vec::new();
   let mut failed = Vec::new();
-  for ch in &targets {
+  for (retry_key, ch) in &targets {
     let kind = ch.kind();
     match send_channel_with_retry(ch, &event, delays, is_test).await {
       Ok(_) => succeeded.push(kind),
       Err(err) => failed.push(ChannelFailure {
         channel: kind,
+        retry_key: retry_key.clone(),
         retryable: err.retryable(),
         error: err.api(),
       }),
     }
   }
   Ok(DeliveryReport { succeeded, failed })
+}
+
+pub(crate) async fn deliver_channels(
+  state: &AppState,
+  event: &Event,
+  only: Option<ChannelKind>,
+  delays: &[u64],
+  is_test: bool,
+) -> Result<DeliveryReport, SendErr> {
+  deliver_to_targets(state, event, &[], only, delays, is_test).await
 }
 
 #[cfg(test)]
@@ -533,11 +617,20 @@ pub(crate) async fn send_with_retry(
   Ok(())
 }
 
-pub(crate) async fn deliver_tracked(
+pub(crate) async fn deliver_tracked_to_targets(
   state: &AppState,
   event: &Event,
+  target_ids: &[String],
 ) -> Result<DeliveryReport, SendErr> {
-  deliver_channels(state, event, None, IMMEDIATE_DELAYS, false).await
+  deliver_to_targets(
+    state,
+    event,
+    target_ids,
+    None,
+    IMMEDIATE_DELAYS,
+    false,
+  )
+  .await
 }
 
 #[cfg(test)]
@@ -656,30 +749,47 @@ async fn retry_at(
     last_error,
   ) in rows
   {
-    let only = match channel.as_deref() {
-      Some(name) => match ChannelKind::parse(name) {
-        Ok(kind) => Some(kind),
-        Err(e) => {
-          let skipped = Some(format!("重试后仍失败：{}", e.message));
-          state
-            .db
-            .call(move |c| {
-              finish_retry(c, id, history_id, skipped)
-                .map_err(db::sql_err)
-            })
-            .await?;
-          continue;
+    let (only, retry_targets): (Option<ChannelKind>, Vec<String>) =
+      match channel.as_deref() {
+        Some(name) => {
+          if let Some(tid) = name.strip_prefix("target:") {
+            (None, vec![tid.to_string()])
+          } else {
+            match ChannelKind::parse(name) {
+              Ok(kind) => (Some(kind), Vec::new()),
+              Err(e) => {
+                let skipped =
+                  Some(format!("重试后仍失败：{}", e.message));
+                state
+                  .db
+                  .call(move |c| {
+                    finish_retry(c, id, history_id, skipped)
+                      .map_err(db::sql_err)
+                  })
+                  .await?;
+                continue;
+              }
+            }
+          }
         }
-      },
-      None => None,
-    };
+        None => (None, Vec::new()),
+      };
     let result = if created_at <= now - RETRY_TTL_MS {
       Err(SendErr::Permanent(ApiError::new(
         ErrorCode::Provider,
         last_error,
       )))
     } else {
-      match deliver_channels(state, &event, only, &[], false).await {
+      match deliver_to_targets(
+        state,
+        &event,
+        &retry_targets,
+        only,
+        &[],
+        false,
+      )
+      .await
+      {
         Ok(report) => {
           if let Some(first) = report.failed.into_iter().next() {
             Err(if first.retryable {

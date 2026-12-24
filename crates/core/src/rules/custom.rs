@@ -87,6 +87,7 @@ impl CustomRule {
       for_n: None,
       level: Some(self.level),
       muted_until: self.muted_until,
+      targets: Vec::new(),
     }
   }
 
@@ -386,6 +387,11 @@ pub(super) async fn patch_custom(
       "没有自定义规则 {name}"
     )));
   };
+  if p.targets.is_some() {
+    return Err(ApiError::invalid(
+      "自定义告警规则暂不支持单独绑定通知对象",
+    ));
+  }
   if p.threshold.is_some_and(|t| !t.is_finite() || t < 0.0) {
     return Err(ApiError::invalid("阈值要是大于等于 0 的数字"));
   }

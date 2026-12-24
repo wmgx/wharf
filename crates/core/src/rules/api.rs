@@ -94,10 +94,12 @@ async fn build_view(
         enabled: o.enabled(),
         level,
         muted_until: muted(&o),
+        targets: o.targets.clone(),
         customized: o.threshold.is_some()
           || o.for_n.is_some()
           || o.level.is_some()
-          || o.enabled == Some(false),
+          || o.enabled == Some(false)
+          || !o.targets.is_empty(),
       }
     })
     .collect();
@@ -112,7 +114,10 @@ async fn build_view(
         enabled: o.enabled(),
         level: o.level.unwrap_or(*def_level),
         muted_until: muted(&o),
-        customized: o.level.is_some() || o.enabled == Some(false),
+        targets: o.targets.clone(),
+        customized: o.level.is_some()
+          || o.enabled == Some(false)
+          || !o.targets.is_empty(),
       }
     })
     .collect();
@@ -365,7 +370,8 @@ pub async fn patch(
     && (p.threshold.is_some()
       || p.for_n.is_some()
       || p.level.is_some()
-      || p.mute_minutes.is_some())
+      || p.mute_minutes.is_some()
+      || p.targets.is_some())
   {
     return Err(
       ApiError::invalid("内置抑制规则只能开关或恢复默认").into(),
@@ -402,6 +408,37 @@ pub async fn patch(
     }
     super::validate_for_n(r, p.for_n)?;
   }
+  let validated_targets = if let Some(raw_targets) = &p.targets {
+    let mut dedup = Vec::new();
+    for raw in raw_targets {
+      let tid = raw.trim();
+      if tid.is_empty() {
+        continue;
+      }
+      if !dedup.iter().any(|t| t == tid) {
+        dedup.push(tid.to_string());
+      }
+    }
+    let check_ids = dedup.clone();
+    s.db
+      .call(move |c| {
+        for tid in check_ids {
+          if !crate::notify_targets::target_exists(c, &tid)? {
+            return Err(
+              ApiError::not_found(format!("通知对象 {tid} 不存在"))
+                .with_hint(
+                  "用 wharf ops notify target list 查看可用的通知对象",
+                ),
+            );
+          }
+        }
+        Ok(())
+      })
+      .await?;
+    Some(dedup)
+  } else {
+    None
+  };
   let mut cfg = config(&s).await;
   let o = cfg.entry(id.clone()).or_default();
   if p.reset {
@@ -422,12 +459,16 @@ pub async fn patch(
   if let Some(m) = p.mute_minutes {
     o.muted_until = (m > 0).then(|| now_ms() + i64::from(m) * 60_000);
   }
+  if let Some(targets) = validated_targets {
+    o.targets = targets;
+  }
   cfg.retain(|_, o| {
     o.enabled.is_some()
       || o.threshold.is_some()
       || o.for_n.is_some()
       || o.level.is_some()
       || o.muted_until.is_some()
+      || !o.targets.is_empty()
   });
   let json = serde_json::to_string(&cfg)
     .map_err(|e| ApiError::internal(e.to_string()))?;

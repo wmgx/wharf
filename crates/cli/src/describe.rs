@@ -733,8 +733,10 @@ fn effect(
         | "server image rm"
         | "route ban add"
         | "route ban rm"
+        | "route ban enable"
         | "allow-me"
         | "allow-me rm"
+        | "allow-me enable"
     )
   {
     return ("direct", &["admin"]);
@@ -795,10 +797,10 @@ fn returns(command: &str) -> Option<&'static str> {
     "gateway list" | "gateway show" => "gateway_view",
     "route list" => "route_view",
     "route ban list" => "ip_ban",
-    "route ban add" => "ip_ban_created",
+    "route ban add" | "route ban enable" => "ip_ban_created",
     "route ban rm" | "allow-me rm" => "ip_acl_sync",
     "allow-me list" => "allow_lease",
-    "allow-me" => "allow_me_result",
+    "allow-me" | "allow-me enable" => "allow_me_result",
     "share list" => "share_view",
     "gate key list" => "gate_key",
     "gate pass list" => "gate_pass",
@@ -813,7 +815,9 @@ fn returns(command: &str) -> Option<&'static str> {
     "alert history" => "alert_history",
     "alert test" => "alert_test",
     "notify list" => "notify_channel",
-    "notify test" => "notify_test",
+    "notify test" | "notify target test" => "notify_test",
+    "notify target list" | "notify target add"
+    | "notify target set" => "notify_target",
     "webhook test" => "webhook_test",
     "events" => "events",
     "events webhook list" | "events webhook set" => "event_webhook",
@@ -1492,6 +1496,12 @@ mod view_meta_tests {
       ("wharf ops alert test", "read", "alert_test"),
       ("wharf ops notify list", "read", "notify_channel"),
       ("wharf ops notify test", "admin", "notify_test"),
+      ("wharf ops notify target list", "read", "notify_target"),
+      ("wharf ops notify target add", "admin", "notify_target"),
+      ("wharf ops notify target set", "admin", "notify_target"),
+      ("wharf ops notify target test", "admin", "notify_test"),
+      ("wharf route ban enable", "admin", "ip_ban_created"),
+      ("wharf allow-me enable", "admin", "allow_me_result"),
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),

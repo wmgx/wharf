@@ -29,6 +29,7 @@ use wharf_api_types::{
     BackupUnlockResult, BackupsView, CheckStatus, DataView,
     DeploymentView, DoctorReport, GatewayView, ImportPreview,
     ImportRequest, JoinInfo, NetworkView, NotifyChannelView,
+    NotifyTargetPatch, NotifyTargetRequest, NotifyTargetView,
     NotifyTestRequest, NotifyTestResult, RestoreRequest,
     RollbackTarget, RouteView, ScriptRuntime, SecretView, ServerView,
     ServiceView, ShellLog, SsoStepResult, SsoTestResult, Status,
@@ -1062,6 +1063,142 @@ async fn dispatch_command(
       } else {
         Err(CliError::Exit(1))
       }
+    }
+    Command::Notify(NotifyCmd::Target(cmd)) => {
+      match cmd {
+        crate::NotifyTargetCmd::List => {
+          let rows: Vec<NotifyTargetView> =
+            c.get("/api/notify/targets").await?;
+          out_quiet(
+            j,
+            &rows,
+            |rows| rows.iter().map(|r| r.id.clone()).collect(),
+            |rows| {
+              for r in rows {
+                let state = if !r.enabled {
+                  "已停用"
+                } else if !r.configured {
+                  "未配置"
+                } else if r.signed {
+                  "启用（已签名）"
+                } else {
+                  "启用"
+                };
+                let bound = if r.bound_rules.is_empty() {
+                  String::new()
+                } else {
+                  format!("  绑定：{}", r.bound_rules.join("、"))
+                };
+                println!(
+                  "{:<18} {:<10} {:<14} {:<16} {}{bound}",
+                  r.id, r.kind, state, r.name, r.summary
+                );
+              }
+            },
+          );
+        }
+        crate::NotifyTargetCmd::Add {
+          id,
+          kind,
+          name,
+          url,
+          secret,
+          bot_token,
+          chat_id,
+          disabled,
+        } => {
+          let req = NotifyTargetRequest {
+            id,
+            name,
+            kind,
+            enabled: !disabled,
+            url,
+            secret,
+            bot_token,
+            chat_id,
+          };
+          let view: NotifyTargetView =
+            c.post("/api/notify/targets", &req).await?;
+          out(j, &view, |v| {
+            println!(
+              "已新增通知对象 {}（{}，{}，{}）",
+              v.id, v.name, v.kind, v.summary
+            );
+          });
+        }
+        crate::NotifyTargetCmd::Set {
+          id,
+          name,
+          on,
+          off,
+          url,
+          secret,
+          clear_secret,
+          bot_token,
+          chat_id,
+        } => {
+          let patch = NotifyTargetPatch {
+            name,
+            enabled: (on || off).then_some(on),
+            url,
+            secret,
+            clear_secret,
+            bot_token,
+            chat_id,
+          };
+          let view: NotifyTargetView = c
+            .put(&format!("/api/notify/targets/{}", seg(&id)), &patch)
+            .await?;
+          out(j, &view, |v| {
+            println!(
+              "已更新通知对象 {}（{}，{}，{}）",
+              v.id,
+              v.name,
+              if v.enabled { "启用" } else { "已停用" },
+              v.summary
+            );
+          });
+        }
+        crate::NotifyTargetCmd::Rm { id } => {
+          let res: Value = c
+            .delete(&format!("/api/notify/targets/{}", seg(&id)))
+            .await?;
+          out(j, &res, |_| println!("已删除通知对象 {id}"));
+        }
+        crate::NotifyTargetCmd::Test { id } => {
+          let res: NotifyTestResult = c
+            .post(
+              &format!("/api/notify/targets/{}/test", seg(&id)),
+              &json!({}),
+            )
+            .await?;
+          out(j, &res, |res| {
+            for ch in &res.channels {
+              if ch.ok {
+                let code = ch
+                  .status
+                  .map(|s| format!(" HTTP {s}"))
+                  .unwrap_or_default();
+                println!(
+                  "{:<18} 成功{code}（{} ms）",
+                  ch.channel, ch.duration_ms
+                );
+              } else {
+                println!(
+                  "{:<18} 失败（{} ms）：{}",
+                  ch.channel,
+                  ch.duration_ms,
+                  ch.error.as_deref().unwrap_or("未知错误")
+                );
+              }
+            }
+          });
+          if !res.ok {
+            return Err(CliError::Exit(1));
+          }
+        }
+      }
+      Ok(())
     }
     Command::Notify(NotifyCmd::Key(cmd)) => {
       match cmd {

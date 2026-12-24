@@ -6,10 +6,17 @@ import { api, usePoll } from "@/api";
 import { SectionTitle } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { AlertLevel, AlertPatch, AlertsView } from "@/types";
+import type { AlertLevel, AlertPatch, AlertsView, NotifyTargetView } from "@/types";
 
 const MUTES: [number, string][] = [
   [60, "1 小时"],
@@ -28,8 +35,10 @@ const fmtTarget = (rule: string, subject?: string | null) => (subject ? `${rule}
 
 export function Rules() {
   const { data, refresh } = usePoll<AlertsView>("/api/alerts", 30000);
+  const { data: notifyTargets } = usePoll<NotifyTargetView[]>("/api/notify/targets", 30000);
   const [view, setView] = useState<AlertsView | null>(null);
   const v = view ?? data;
+  const targetOptions = notifyTargets ?? [];
 
   const patch = async (id: string, p: AlertPatch) => {
     try {
@@ -93,6 +102,7 @@ export function Rules() {
               <TableHead className="w-28">阈值</TableHead>
               <TableHead className="w-24">连续次数</TableHead>
               <TableHead className="w-28">级别</TableHead>
+              <TableHead className="w-36">通知对象</TableHead>
               <TableHead className="w-40" />
             </TableRow>
           </TableHeader>
@@ -122,6 +132,13 @@ export function Rules() {
                   <TableCell>
                     <LevelSelect level={r.level} onChange={(level) => patch(r.id, { level })} />
                   </TableCell>
+                  <TableCell>
+                    <TargetSelect
+                      selected={r.targets ?? []}
+                      options={targetOptions}
+                      onChange={(targets) => patch(r.id, { targets })}
+                    />
+                  </TableCell>
                   <TableCell className="text-right">
                     <Controls muted={r.muted_until} customized={r.customized} onPatch={(p) => patch(r.id, p)} />
                   </TableCell>
@@ -144,6 +161,7 @@ export function Rules() {
                     <TableCell className="text-xs text-muted-foreground">
                       {o.level ? levelText(o.level) : "-"}
                     </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">-</TableCell>
                     <TableCell className="text-right">
                       <Tip text="删除">
                         <Button variant="ghost" size="icon-xs" aria-label={`删除服务覆盖 ${o.rule}/${o.service}`} onClick={() => removeServiceOverride(o.rule, o.service)}>
@@ -191,6 +209,11 @@ export function Rules() {
             <Checkbox checked={n.enabled} aria-label={`开关 ${n.name}`} onCheckedChange={(c) => patch(n.id, { enabled: c === true })} />
             <span>{n.name}</span>
             <span className="ml-auto inline-flex items-center gap-1">
+              <TargetSelect
+                selected={n.targets ?? []}
+                options={targetOptions}
+                onChange={(targets) => patch(n.id, { targets })}
+              />
               <LevelSelect level={n.level} onChange={(level) => patch(n.id, { level })} />
               <Controls muted={n.muted_until} customized={n.customized} onPatch={(p) => patch(n.id, p)} />
             </span>
@@ -250,6 +273,59 @@ function LevelSelect({ level, onChange }: { level: AlertLevel; onChange: (level:
           <DropdownMenuItem key={val} onSelect={() => val !== level && onChange(val)}>
             {text}
           </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function TargetSelect({
+  selected,
+  options,
+  onChange,
+}: {
+  selected: string[];
+  options: NotifyTargetView[];
+  onChange: (targets: string[]) => void;
+}) {
+  const nameOf = (id: string) => options.find((o) => o.id === id)?.name ?? id;
+  const label =
+    selected.length === 0
+      ? "全部启用"
+      : selected.length === 1
+        ? nameOf(selected[0])
+        : `${nameOf(selected[0])} +${selected.length - 1}`;
+  const toggle = (id: string, checked: boolean) => {
+    const next = checked
+      ? Array.from(new Set([...selected, id]))
+      : selected.filter((x) => x !== id);
+    onChange(next);
+  };
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="sm" className="max-w-36 justify-between gap-1">
+          <span className="truncate">{label}</span>
+          <ChevronDownIcon className="size-3.5 shrink-0 opacity-60" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuItem onSelect={() => selected.length > 0 && onChange([])}>
+          全部启用对象（默认）
+        </DropdownMenuItem>
+        {options.length > 0 && <DropdownMenuSeparator />}
+        {options.map((t) => (
+          <DropdownMenuCheckboxItem
+            key={t.id}
+            checked={selected.includes(t.id)}
+            onSelect={(e) => e.preventDefault()}
+            onCheckedChange={(v) => toggle(t.id, v === true)}
+          >
+            <span className="truncate">{t.name}</span>
+            {!t.enabled && (
+              <span className="ml-auto text-[10px] text-muted-foreground">停用</span>
+            )}
+          </DropdownMenuCheckboxItem>
         ))}
       </DropdownMenuContent>
     </DropdownMenu>

@@ -62,6 +62,12 @@ pub fn describe(name: &str) -> Option<SecretMeta> {
     n if n.starts_with(crate::notify_keys::SECRET_PREFIX) => {
       ("通知", true, true)
     }
+    n if crate::notify_targets::is_chat_id_secret(n) => {
+      ("通知对象", true, false)
+    }
+    n if n.starts_with(crate::notify_targets::SECRET_PREFIX) => {
+      ("通知对象", true, true)
+    }
     n if n.starts_with(crate::public_services::SECRET_PREFIX) => {
       ("公共服务", true, true)
     }
