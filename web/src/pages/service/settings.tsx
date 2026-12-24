@@ -3,7 +3,6 @@ import { createPortal } from "react-dom";
 import { useLocation, useSearchParams } from "react-router-dom";
 import {
   ChevronDownIcon,
-  ChevronRightIcon,
   DownloadIcon,
   FileCode2Icon,
   PlusIcon,
@@ -173,11 +172,6 @@ function SettingsFields({
   const [how, setHow] = useState<BuildHow>(() => howOf(build));
   const [cfgIdx, setCfgIdx] = useState(0);
   const [repackOpen, setRepackOpen] = useState(false);
-  const [advOpen, setAdvOpen] = useState(
-    () =>
-      initialSection === "svc-sec-adv" ||
-      dirty(["init_cmd", "start_timeout_secs", "stop_grace_secs", "self_refs"]),
-  );
 
   const saved = svc.spec;
   const savedEnv = formatEnv(saved.env);
@@ -1650,75 +1644,64 @@ function SettingsFields({
           </Panel>
         </section>
 
-        {/* 高级（默认收起） */}
+        {/* 高级 */}
         <section id="svc-sec-adv" className={FORM_SECTION}>
-          <button
-            type="button"
-            onClick={() => setAdvOpen((o) => !o)}
-            className="mb-2.5 flex items-center gap-1 min-h-8 text-body font-medium text-muted-foreground hover:text-foreground cursor-pointer"
-          >
-            <ChevronRightIcon
-              className={cn("size-4 transition-transform", advOpen && "rotate-90")}
-            />
-            高级
-          </button>
-          {advOpen && (
-            <Panel className="divide-y text-body">
-              <div className="p-5">
-                <Field label="部署前初始化命令（init_cmd）" htmlFor="service-init-cmd">
-                  <Input
-                    id="service-init-cmd"
-                    className={monoInput}
-                    placeholder="alembic upgrade head"
-                    value={draft.init_cmd ?? ""}
-                    onChange={(e) => set({ init_cmd: e.target.value || undefined })}
-                  />
-                </Field>
-              </div>
-              <Line label="启动等待超时秒数">
+          <SectionTitle>高级</SectionTitle>
+          <Panel className="divide-y text-body">
+            <div className="p-5">
+              <Field label="部署前初始化命令（init_cmd）" htmlFor="service-init-cmd">
                 <Input
-                  id="service-start-timeout"
-                  type="number"
-                  min={5}
-                  placeholder="120"
-                  className={cn(monoInput, "w-28 text-right")}
-                  value={draft.start_timeout_secs?.toString() ?? ""}
-                  onChange={(e) =>
-                    set({
-                      start_timeout_secs: e.target.value
-                        ? Number(e.target.value)
-                        : undefined,
-                    })
-                  }
+                  id="service-init-cmd"
+                  className={monoInput}
+                  placeholder="alembic upgrade head"
+                  value={draft.init_cmd ?? ""}
+                  onChange={(e) => set({ init_cmd: e.target.value || undefined })}
                 />
-              </Line>
-              <Line label="优雅停机等待秒数">
-                <Input
-                  id="service-stop-grace"
-                  type="number"
-                  min={1}
-                  max={600}
-                  placeholder="默认"
-                  className={cn(monoInput, "w-28 text-right")}
-                  value={draft.stop_grace_secs?.toString() ?? ""}
-                  onChange={(e) =>
-                    set({
-                      stop_grace_secs: e.target.value
-                        ? Number(e.target.value)
-                        : undefined,
-                    })
-                  }
-                />
-              </Line>
-              <Line label="允许引用自身运行信息">
-                <Switch
-                  checked={Boolean(draft.self_refs)}
-                  onCheckedChange={(v) => set({ self_refs: v ? true : undefined })}
-                  aria-label="允许引用自身运行信息"
-                />
-              </Line>
-            </Panel>
-          )}
+              </Field>
+            </div>
+            <Line label="启动等待超时秒数">
+              <Input
+                id="service-start-timeout"
+                type="number"
+                min={5}
+                placeholder="120"
+                className={cn(monoInput, "w-28 text-right")}
+                value={draft.start_timeout_secs?.toString() ?? ""}
+                onChange={(e) =>
+                  set({
+                    start_timeout_secs: e.target.value
+                      ? Number(e.target.value)
+                      : undefined,
+                  })
+                }
+              />
+            </Line>
+            <Line label="优雅停机等待秒数">
+              <Input
+                id="service-stop-grace"
+                type="number"
+                min={1}
+                max={600}
+                placeholder="默认"
+                className={cn(monoInput, "w-28 text-right")}
+                value={draft.stop_grace_secs?.toString() ?? ""}
+                onChange={(e) =>
+                  set({
+                    stop_grace_secs: e.target.value
+                      ? Number(e.target.value)
+                      : undefined,
+                  })
+                }
+              />
+            </Line>
+            <Line label="允许引用自身运行信息">
+              <Switch
+                checked={Boolean(draft.self_refs)}
+                onCheckedChange={(v) => set({ self_refs: v ? true : undefined })}
+                aria-label="允许引用自身运行信息"
+              />
+            </Line>
+          </Panel>
         </section>
 
         {/* 危险操作 */}
