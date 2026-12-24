@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIcon,
   AlertTriangleIcon,
   CameraIcon,
+  CheckIcon,
   DatabaseIcon,
   DownloadIcon,
   FingerprintIcon,
   GlobeIcon,
   KeyRoundIcon,
-  PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -21,18 +21,34 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
+import {
+  AnchorSettingsLayout,
+  FORM_SECTION,
+  type AnchorSection,
+} from "@/components/AnchorSettingsLayout";
 import { AppSelect } from "@/components/AppSelect";
 import { CodeBlock } from "@/components/CodeHighlight";
-import { ErrorNote, ago } from "@/components/common";
+import { ErrorNote, SectionTitle, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
-import { Field } from "@/components/fields";
-import { ConfirmDialog, Facts } from "@/components/kit";
+import { Field, Line, monoInput } from "@/components/fields";
+import { ConfirmDialog, Facts, Panel, SaveBar } from "@/components/kit";
 import { LogTextBox } from "@/components/LogTextBox";
 import { PageHeader } from "@/components/PageHeader";
 import { StatusBadge } from "@/components/StatusBits";
 import { checkUpdate, rollbackWharf, type VersionView } from "@/components/upgrade";
 import { buildCoreRollbackPreviewPath, buildCoreRollbackRequest } from "@/lib/coreRollback";
+import {
+  CONFIG_TITLE,
+  DIGEST_HOUR_OPTIONS,
+  KNOWN_CONFIG_KEYS,
+  RETENTION_SPECS,
+  TIMEZONE_PRESETS,
+  buildConfigDraft,
+  planConfigChanges,
+  type SystemConfigDraft,
+} from "@/lib/systemConfig";
+import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,6 +66,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { CoreBackup } from "@/pages/core-backup";
+import { providers as egressProviders } from "@/pages/network/egress-providers";
 import { useStatus } from "@/status";
 import type {
   ConfigItemView,
@@ -60,6 +77,7 @@ import type {
   CoreRollbackPreview,
   CoreSnapshotsView,
   CoreStatusView,
+  EgressView,
   EventWebhookView,
   UpgradePreflightView,
 } from "@/types";
@@ -93,24 +111,6 @@ const CORE_MOVE_STEPS = [
   "10. 解除冻结并恢复普通变更",
   "11. 异常处理可回退至旧控制面 (rollback)",
 ];
-
-const CONFIG_TITLE: Record<string, string> = {
-  "core.timezone": "控制面时区",
-  service_defaults: "新建服务全局默认值",
-  "core.heartbeat_url": "服务心跳报到基地址",
-  "core.deadman_url": "控制面外部反向心跳地址",
-  "core.deadman_interval_mins": "控制面反向心跳间隔（分钟）",
-  "oidc.email": "OIDC 默认邮箱",
-  "alerts.include_logs": "告警通知附带服务最近日志",
-  "alerts.digest_hour": "每日告警汇总时间（小时）",
-  "retention.audit_days": "操作审计保留天数",
-  "retention.metrics_days": "资源监控指标保留天数",
-  "retention.events_days": "集群事件保留天数",
-  "retention.secret_keep_days": "密钥轮换后旧值保留天数",
-  "egress.api_via": "控制面厂商 API 出口服务器",
-  "protection.hosts": "允许 SSH/防火墙纳管节点列表",
-  "core_backup.to": "控制面备份目标服务器",
-};
 
 const RETENTION_FIELDS = [
   ["daily", "按天保留", 365],
@@ -1031,16 +1031,57 @@ function CoreTab({
   );
 }
 
-function SettingsTab() {
+function ConfigLabel({
+  item,
+  fallback,
+}: {
+  item?: ConfigItemView;
+  fallback: string;
+}) {
+  const title = item ? (CONFIG_TITLE[item.key] ?? item.description) : fallback;
+  return (
+    <span className="inline-flex items-center gap-2">
+      <span>{title}</span>
+      {item?.customized && !item.readonly && (
+        <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+          已自定义
+        </Badge>
+      )}
+    </span>
+  );
+}
+
+function SettingsTab({ onGoCore }: { onGoCore: () => void }) {
+  const { status } = useStatus();
   const { data: configItems, error: cfgError, refresh: refreshCfg } = usePoll<ConfigItemView[]>("/api/config", 30000);
+  const { data: egressData } = usePoll<EgressView>("/api/egress", 30000);
   const { data: hooks, error: hookError, refresh: refreshHooks } = usePoll<EventWebhookView[]>("/api/events/webhooks", 30000);
 
-  // 结构化可快速编辑的参数表单
-  const [formVals, setFormVals] = useState<Record<string, string | boolean>>({});
-  const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [editing, setEditing] = useState<ConfigItemView | null>(null);
-  const [rawVal, setRawVal] = useState("");
-  const [busy, setBusy] = useState(false);
+  const items = useMemo(() => configItems ?? [], [configItems]);
+  const byKey = useMemo(() => {
+    const map = new Map<string, ConfigItemView>();
+    for (const item of items) map.set(item.key, item);
+    return map;
+  }, [items]);
+
+  const baseDraft = useMemo(() => buildConfigDraft(items), [items]);
+  const [draft, setDraft] = useState<SystemConfigDraft | null>(null);
+  const [coreTzCustom, setCoreTzCustom] = useState(false);
+  const [defTzCustom, setDefTzCustom] = useState(false);
+  const [savingAll, setSavingAll] = useState(false);
+  const [resettingKey, setResettingKey] = useState<string | null>(null);
+
+  const activeDraft = draft ?? baseDraft;
+  const updateDraft = (fn: (prev: SystemConfigDraft) => SystemConfigDraft) => {
+    setDraft((prev) => fn(prev ?? baseDraft));
+  };
+
+  const plan = useMemo(() => planConfigChanges(items, activeDraft), [items, activeDraft]);
+
+  const extraItems = useMemo(
+    () => items.filter((c) => !c.readonly && !KNOWN_CONFIG_KEYS.has(c.key)),
+    [items],
+  );
 
   // Prometheus 指标文本预览
   const [promText, setPromText] = useState<string>("");
@@ -1062,79 +1103,143 @@ function SettingsTab() {
     void loadProm();
   }, [loadProm]);
 
-  const scalarConfigs = (configItems ?? []).filter(
-    (c) => !c.readonly && (c.value_type === "string" || c.value_type === "number" || c.value_type === "bool"),
-  );
-
-  const getFieldValue = (c: ConfigItemView) => {
-    if (c.key in formVals) return formVals[c.key];
-    if (c.value_type === "bool") return Boolean(c.value);
-    return c.value == null ? "" : String(c.value);
-  };
-
-  const saveConfigItem = async (item: ConfigItemView, value: unknown) => {
-    setSavingKey(item.key);
+  const saveAll = async () => {
+    if (plan.error || plan.mutations.length === 0) return;
+    setSavingAll(true);
+    let saved = 0;
     try {
-      await api.put(`/api/config/${encodeURIComponent(item.key)}`, value);
-      toast.success(`已保存 ${CONFIG_TITLE[item.key] ?? item.key}`);
-      setFormVals((p) => {
-        const next = { ...p };
-        delete next[item.key];
-        return next;
-      });
-      refreshCfg();
-    } catch (e) {
-      toast.error("保存配置失败", { description: (e as Error).message });
-    } finally {
-      setSavingKey(null);
-    }
-  };
-
-  const openRawEdit = (item: ConfigItemView) => {
-    setEditing(item);
-    setRawVal(
-      typeof item.value === "string"
-        ? item.value
-        : item.value == null
-          ? ""
-          : JSON.stringify(item.value, null, 2),
-    );
-  };
-
-  const saveRaw = async () => {
-    if (!editing) return;
-    setBusy(true);
-    try {
-      let parsed: unknown = rawVal;
-      if (editing.value_type === "bool") {
-        parsed = rawVal.trim() === "true" || rawVal.trim() === "1";
-      } else if (editing.value_type === "number") {
-        parsed = Number(rawVal);
-      } else if (editing.value_type === "service_defaults") {
-        parsed = JSON.parse(rawVal || "{}");
-      } else if (rawVal.trim() === "") {
-        parsed = null;
+      for (const m of plan.mutations) {
+        const path = `/api/config/${encodeURIComponent(m.key)}`;
+        if (m.op === "delete") await api.del(path);
+        else await api.put(path, m.value);
+        saved += 1;
       }
-      await api.put(`/api/config/${encodeURIComponent(editing.key)}`, parsed);
-      toast.success(`已保存 ${editing.key}`);
-      setEditing(null);
+      toast.success(`已保存 ${saved} 项系统设置`);
+      setDraft(null);
+      setCoreTzCustom(false);
+      setDefTzCustom(false);
       refreshCfg();
     } catch (e) {
       toast.error("保存配置失败", { description: (e as Error).message });
+      if (saved > 0) refreshCfg();
     } finally {
-      setBusy(false);
+      setSavingAll(false);
     }
   };
 
   const resetKey = async (key: string) => {
+    setResettingKey(key);
     try {
-      await api.del(`/api/config/${encodeURIComponent(key)}`);
-      toast.success(`已恢复 ${key} 默认值`);
+      const updated = await api.del<ConfigItemView>(`/api/config/${encodeURIComponent(key)}`);
+      toast.success(`已恢复 ${CONFIG_TITLE[key] ?? key} 默认值`);
+      setDraft((prev) => {
+        if (!prev) return null;
+        const fresh = buildConfigDraft(items.map((x) => (x.key === key ? updated : x)));
+        if (key === "core.timezone") return { ...prev, timezone: fresh.timezone };
+        if (key === "egress.api_via") return { ...prev, egressVia: fresh.egressVia };
+        if (key === "oidc.email") return { ...prev, oidcEmail: fresh.oidcEmail };
+        if (key === "protection.hosts") return { ...prev, protectionHosts: fresh.protectionHosts };
+        if (key === "defaults.global") return { ...prev, defaults: fresh.defaults };
+        if (key === "alerts.include_logs") return { ...prev, alertsIncludeLogs: fresh.alertsIncludeLogs };
+        if (key === "alerts.digest_hour") return { ...prev, alertsDigestHour: fresh.alertsDigestHour };
+        if (key === "core.heartbeat_url") return { ...prev, heartbeatUrl: fresh.heartbeatUrl };
+        if (key === "core.deadman_url") return { ...prev, deadmanUrlInput: "", deadmanUrlClear: false };
+        if (key === "core.deadman_interval_mins") return { ...prev, deadmanIntervalMins: fresh.deadmanIntervalMins };
+        if (key in prev.retention) {
+          const rk = key as keyof SystemConfigDraft["retention"];
+          return { ...prev, retention: { ...prev.retention, [rk]: fresh.retention[rk] } };
+        }
+        return { ...prev, extra: { ...prev.extra, [key]: fresh.extra[key] ?? "" } };
+      });
+      if (key === "core.timezone") setCoreTzCustom(false);
+      if (key === "defaults.global") setDefTzCustom(false);
       refreshCfg();
     } catch (e) {
       toast.error("恢复默认失败", { description: (e as Error).message });
+    } finally {
+      setResettingKey(null);
     }
   };
+
+  const resetBtn = (key: string) => {
+    const item = byKey.get(key);
+    if (!item?.customized || item.readonly) return null;
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        title="恢复默认"
+        aria-label={`恢复默认 ${key}`}
+        disabled={resettingKey === key || savingAll}
+        onClick={() => void resetKey(key)}
+      >
+        <RotateCcwIcon className="size-3.5 text-muted-foreground" />
+      </Button>
+    );
+  };
+
+  // 可选出口节点与服务器列表
+  const egressNodes = useMemo(
+    () => (status ? egressProviders(status, egressData) : []),
+    [status, egressData],
+  );
+  const egressOptions = useMemo(() => {
+    const opts = [
+      { value: "__direct__", label: "宿主机直连" },
+      ...egressNodes.map((n) => ({
+        value: n.id,
+        label: n.online === undefined ? `${n.name}（外部代理）` : n.name,
+      })),
+    ];
+    if (activeDraft.egressVia && !egressNodes.some((n) => n.id === activeDraft.egressVia)) {
+      opts.push({ value: activeDraft.egressVia, label: activeDraft.egressVia });
+    }
+    return opts;
+  }, [egressNodes, activeDraft.egressVia]);
+
+  const protectionCandidates = useMemo(() => {
+    const names = (status?.servers ?? []).map((s) => s.name);
+    for (const h of activeDraft.protectionHosts) {
+      if (!names.includes(h)) names.push(h);
+    }
+    return names;
+  }, [status?.servers, activeDraft.protectionHosts]);
+
+  const toggleProtectionHost = (host: string) => {
+    updateDraft((prev) => {
+      const exists = prev.protectionHosts.includes(host);
+      return {
+        ...prev,
+        protectionHosts: exists
+          ? prev.protectionHosts.filter((x) => x !== host)
+          : [...prev.protectionHosts, host],
+      };
+    });
+  };
+
+  const isCoreTzPreset = TIMEZONE_PRESETS.includes(activeDraft.timezone);
+  const showCoreTzCustom = coreTzCustom || !isCoreTzPreset;
+
+  const defTz = activeDraft.defaults.timezone;
+  const isDefTzPreset =
+    defTz === "" || defTz === "default" || defTz === "off" || TIMEZONE_PRESETS.includes(defTz);
+  const showDefTzCustom = defTzCustom || !isDefTzPreset;
+
+  const sections = useMemo<AnchorSection[]>(
+    () => [
+      { id: "sys-sec-base", label: "基础与接入", dirty: plan.dirtySections.includes("base") },
+      { id: "sys-sec-defaults", label: "新建服务默认值", dirty: plan.dirtySections.includes("defaults") },
+      { id: "sys-sec-alerts", label: "告警与心跳", dirty: plan.dirtySections.includes("alerts") },
+      { id: "sys-sec-retention", label: "数据保留", dirty: plan.dirtySections.includes("retention") },
+      ...(extraItems.length > 0
+        ? [{ id: "sys-sec-extra", label: "其他配置", dirty: plan.dirtySections.includes("extra") }]
+        : []),
+      { id: "sys-sec-webhooks", label: "事件推送" },
+      { id: "sys-sec-prom", label: "指标预览" },
+    ],
+    [plan.dirtySections, extraItems.length],
+  );
 
   // 事件推送 Webhook
   const [hookModal, setHookModal] = useState<{
@@ -1193,239 +1298,550 @@ function SettingsTab() {
     }
   };
 
+  const defaultsItem = byKey.get("defaults.global");
+  const deadmanItem = byKey.get("core.deadman_url");
+  const backupTarget = byKey.get("core_backup.to")?.value;
+
   return (
     <div className="space-y-4">
-      {/* 1. 运行默认参数 */}
-      <Card className="gap-0">
-        <CardHeader className="px-4 pt-4 pb-3">
-          <CardTitle className="text-body font-medium">运行默认参数</CardTitle>
-        </CardHeader>
-        <CardContent className="px-4 pb-4 space-y-4">
-          <ErrorNote error={cfgError} />
-          {scalarConfigs.length > 0 && (
-            <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-              {scalarConfigs.map((c) => {
-                const title = CONFIG_TITLE[c.key] ?? c.description;
-                const val = getFieldValue(c);
-                const changed = c.key in formVals;
-                if (c.value_type === "bool") {
-                  return (
-                    <div key={c.key} className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium truncate">{title}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground truncate">{c.key}</div>
-                      </div>
-                      <Switch
-                        aria-label={title}
-                        disabled={savingKey === c.key}
-                        checked={Boolean(val)}
-                        onCheckedChange={(v) => void saveConfigItem(c, v)}
-                      />
-                    </div>
-                  );
-                }
-                return (
-                  <Field key={c.key} label={title} htmlFor={`cfg-${c.key}`}>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        id={`cfg-${c.key}`}
-                        type={c.value_type === "number" ? "number" : "text"}
-                        className="h-8 font-mono text-xs"
-                        value={String(val)}
-                        onChange={(e) => setFormVals((p) => ({ ...p, [c.key]: e.target.value }))}
-                      />
-                      {changed && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          disabled={savingKey === c.key}
-                          onClick={() => {
-                            const raw = String(val);
-                            const payload =
-                              c.value_type === "number"
-                                ? Number(raw)
-                                : raw.trim() === ""
-                                  ? null
-                                  : raw;
-                            void saveConfigItem(c, payload);
-                          }}
-                        >
-                          保存
-                        </Button>
-                      )}
-                    </div>
-                  </Field>
-                );
-              })}
-            </div>
-          )}
+      <ErrorNote error={cfgError} />
+      <AnchorSettingsLayout sections={sections}>
+        {/* 1. 基础与接入 */}
+        <section id="sys-sec-base" className={FORM_SECTION}>
+          <SectionTitle>基础与接入</SectionTitle>
+          <Panel className="divide-y text-body">
+            <Line label={<ConfigLabel item={byKey.get("core.timezone")} fallback="控制面时区" />}>
+              <div className="flex flex-wrap items-center gap-2">
+                <AppSelect
+                  id="cfg-core-timezone"
+                  ariaLabel="控制面时区"
+                  className="w-48"
+                  value={showCoreTzCustom ? "__custom__" : activeDraft.timezone}
+                  onValueChange={(v) => {
+                    if (v === "__custom__") {
+                      setCoreTzCustom(true);
+                      return;
+                    }
+                    setCoreTzCustom(false);
+                    updateDraft((p) => ({ ...p, timezone: v }));
+                  }}
+                  options={[
+                    ...TIMEZONE_PRESETS.map((tz) => ({ value: tz, label: tz })),
+                    { value: "__custom__", label: "自定义偏移" },
+                  ]}
+                />
+                {showCoreTzCustom && (
+                  <Input
+                    aria-label="自定义时区偏移"
+                    placeholder="+08:00"
+                    className={cn(monoInput, "w-28")}
+                    value={activeDraft.timezone}
+                    onChange={(e) => updateDraft((p) => ({ ...p, timezone: e.target.value }))}
+                  />
+                )}
+                {resetBtn("core.timezone")}
+              </div>
+            </Line>
 
-          <details className="rounded-lg border">
-            <summary className="cursor-pointer px-3 py-2 text-xs text-muted-foreground hover:text-foreground">
-              全部配置项（{configItems?.length ?? 0}，含高级 JSON 项）
-            </summary>
-            <div className="border-t">
+            <Line label={<ConfigLabel item={byKey.get("egress.api_via")} fallback="控制面厂商 API 出口" />}>
+              <div className="flex items-center gap-2">
+                <AppSelect
+                  id="cfg-egress-via"
+                  ariaLabel="控制面厂商 API 出口"
+                  className="w-56"
+                  value={activeDraft.egressVia || "__direct__"}
+                  onValueChange={(v) =>
+                    updateDraft((p) => ({ ...p, egressVia: v === "__direct__" ? "" : v }))
+                  }
+                  options={egressOptions}
+                />
+                {resetBtn("egress.api_via")}
+              </div>
+            </Line>
+
+            <Line label={<ConfigLabel item={byKey.get("oidc.email")} fallback="OIDC 默认邮箱" />}>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="cfg-oidc-email"
+                  type="email"
+                  placeholder="未设置"
+                  className={cn(monoInput, "w-64 max-w-full")}
+                  value={activeDraft.oidcEmail}
+                  onChange={(e) => updateDraft((p) => ({ ...p, oidcEmail: e.target.value }))}
+                />
+                {resetBtn("oidc.email")}
+              </div>
+            </Line>
+
+            <div className="px-5 py-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <ConfigLabel item={byKey.get("protection.hosts")} fallback="允许 SSH/防火墙纳管的服务器" />
+                {resetBtn("protection.hosts")}
+              </div>
+              {protectionCandidates.length === 0 ? (
+                <div className="text-meta text-muted-foreground">暂无服务器</div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {protectionCandidates.map((host) => {
+                    const checked = activeDraft.protectionHosts.includes(host);
+                    return (
+                      <button
+                        key={host}
+                        type="button"
+                        aria-pressed={checked}
+                        onClick={() => toggleProtectionHost(host)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 h-8 rounded-md border px-2.5 font-mono text-xs transition-colors cursor-pointer",
+                          checked
+                            ? "border-primary bg-primary/10 text-foreground font-medium"
+                            : "border-border bg-background text-muted-foreground hover:text-foreground hover:bg-accent/50",
+                        )}
+                      >
+                        {checked && <CheckIcon className="size-3 text-primary" />}
+                        <span>{host}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <Line label="控制面备份目标服务器">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-body">
+                  {typeof backupTarget === "string" && backupTarget ? backupTarget : "未开启"}
+                </span>
+                <StatusBadge tone="idle" text="只读" />
+                <Button type="button" variant="ghost" size="xs" onClick={onGoCore}>
+                  备份设置
+                </Button>
+              </div>
+            </Line>
+          </Panel>
+        </section>
+
+        {/* 2. 新建服务全局默认值 */}
+        <section id="sys-sec-defaults" className={FORM_SECTION}>
+          <SectionTitle
+            action={
+              defaultsItem?.customized ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={resettingKey === "defaults.global" || savingAll}
+                  onClick={() => void resetKey("defaults.global")}
+                >
+                  <RotateCcwIcon className="size-3" />
+                  恢复默认
+                </Button>
+              ) : undefined
+            }
+          >
+            <ConfigLabel item={defaultsItem} fallback="新建服务全局默认值" />
+          </SectionTitle>
+          <Panel className="divide-y text-body">
+            <Line label="默认容器时区">
+              <div className="flex flex-wrap items-center gap-2">
+                <AppSelect
+                  id="cfg-def-tz"
+                  ariaLabel="默认容器时区"
+                  className="w-52"
+                  value={showDefTzCustom ? "__custom__" : defTz || "__unset__"}
+                  onValueChange={(v) => {
+                    if (v === "__custom__") {
+                      setDefTzCustom(true);
+                      return;
+                    }
+                    setDefTzCustom(false);
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, timezone: v === "__unset__" ? "" : v },
+                    }));
+                  }}
+                  options={[
+                    { value: "__unset__", label: "未设置" },
+                    { value: "default", label: "跟随控制面（default）" },
+                    { value: "off", label: "关闭（off）" },
+                    ...TIMEZONE_PRESETS.map((tz) => ({ value: tz, label: tz })),
+                    { value: "__custom__", label: "自定义偏移" },
+                  ]}
+                />
+                {showDefTzCustom && (
+                  <Input
+                    aria-label="自定义容器时区偏移"
+                    placeholder="+08:00"
+                    className={cn(monoInput, "w-28")}
+                    value={activeDraft.defaults.timezone}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        defaults: { ...p.defaults, timezone: e.target.value },
+                      }))
+                    }
+                  />
+                )}
+              </div>
+            </Line>
+
+            <div className="px-5 py-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <Field label="默认内存上限（MB）" htmlFor="cfg-def-mem">
+                <Input
+                  id="cfg-def-mem"
+                  inputMode="numeric"
+                  placeholder="不限"
+                  className={monoInput}
+                  value={activeDraft.defaults.memoryMb}
+                  onChange={(e) =>
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, memoryMb: e.target.value },
+                    }))
+                  }
+                />
+              </Field>
+              <Field label="默认 CPU 上限（核）" htmlFor="cfg-def-cpu">
+                <Input
+                  id="cfg-def-cpu"
+                  inputMode="decimal"
+                  placeholder="不限"
+                  className={monoInput}
+                  value={activeDraft.defaults.cpuCores}
+                  onChange={(e) =>
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, cpuCores: e.target.value },
+                    }))
+                  }
+                />
+              </Field>
+              <Field label="默认进程数上限" htmlFor="cfg-def-pids">
+                <Input
+                  id="cfg-def-pids"
+                  inputMode="numeric"
+                  placeholder="不限"
+                  className={monoInput}
+                  value={activeDraft.defaults.pids}
+                  onChange={(e) =>
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, pids: e.target.value },
+                    }))
+                  }
+                />
+              </Field>
+            </div>
+
+            <div className="px-5 py-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="默认单日志文件上限（MB）" htmlFor="cfg-def-log-mb">
+                <Input
+                  id="cfg-def-log-mb"
+                  inputMode="decimal"
+                  placeholder="不限"
+                  className={monoInput}
+                  value={activeDraft.defaults.logMaxMb}
+                  onChange={(e) =>
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, logMaxMb: e.target.value },
+                    }))
+                  }
+                />
+              </Field>
+              <Field label="默认日志文件保留份数" htmlFor="cfg-def-log-files">
+                <Input
+                  id="cfg-def-log-files"
+                  inputMode="numeric"
+                  placeholder="不限"
+                  className={monoInput}
+                  value={activeDraft.defaults.logMaxFiles}
+                  onChange={(e) =>
+                    updateDraft((p) => ({
+                      ...p,
+                      defaults: { ...p.defaults, logMaxFiles: e.target.value },
+                    }))
+                  }
+                />
+              </Field>
+            </div>
+          </Panel>
+        </section>
+
+        {/* 3. 告警与心跳 */}
+        <section id="sys-sec-alerts" className={FORM_SECTION}>
+          <SectionTitle>告警与心跳</SectionTitle>
+          <Panel className="divide-y text-body">
+            <Line label={<ConfigLabel item={byKey.get("alerts.include_logs")} fallback="告警通知附带服务最近日志" />}>
+              <Switch
+                aria-label="告警通知附带服务最近日志"
+                checked={activeDraft.alertsIncludeLogs}
+                onCheckedChange={(v) => updateDraft((p) => ({ ...p, alertsIncludeLogs: v }))}
+              />
+            </Line>
+
+            <Line label={<ConfigLabel item={byKey.get("alerts.digest_hour")} fallback="每日告警汇总时刻" />}>
+              <div className="flex items-center gap-2">
+                <AppSelect
+                  id="cfg-digest-hour"
+                  ariaLabel="每日告警汇总时刻"
+                  className="w-32"
+                  value={activeDraft.alertsDigestHour}
+                  onValueChange={(v) => updateDraft((p) => ({ ...p, alertsDigestHour: v }))}
+                  options={DIGEST_HOUR_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                />
+                {resetBtn("alerts.digest_hour")}
+              </div>
+            </Line>
+
+            <Line label={<ConfigLabel item={byKey.get("core.heartbeat_url")} fallback="服务心跳报到基地址" />}>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="cfg-heartbeat-url"
+                  type="url"
+                  placeholder="未设置"
+                  className={cn(monoInput, "w-72 max-w-full")}
+                  value={activeDraft.heartbeatUrl}
+                  onChange={(e) => updateDraft((p) => ({ ...p, heartbeatUrl: e.target.value }))}
+                />
+                {resetBtn("core.heartbeat_url")}
+              </div>
+            </Line>
+
+            <div className="px-5 py-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <ConfigLabel item={deadmanItem} fallback="控制面外部反向心跳地址" />
+                {deadmanItem?.customized && !activeDraft.deadmanUrlClear && (
+                  <div className="flex items-center gap-2">
+                    <code className="font-mono text-xs text-muted-foreground">
+                      {typeof deadmanItem.value === "string" ? deadmanItem.value : "已配置"}
+                    </code>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() =>
+                        updateDraft((p) => ({ ...p, deadmanUrlClear: true, deadmanUrlInput: "" }))
+                      }
+                    >
+                      清除
+                    </Button>
+                  </div>
+                )}
+                {activeDraft.deadmanUrlClear && (
+                  <div className="flex items-center gap-2">
+                    <StatusBadge tone="warn" text="保存后清除" />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => updateDraft((p) => ({ ...p, deadmanUrlClear: false }))}
+                    >
+                      撤销
+                    </Button>
+                  </div>
+                )}
+              </div>
+              <Input
+                id="cfg-deadman-url"
+                type="url"
+                placeholder={
+                  deadmanItem?.customized && !activeDraft.deadmanUrlClear
+                    ? "输入新地址覆盖"
+                    : "未设置"
+                }
+                className={monoInput}
+                value={activeDraft.deadmanUrlInput}
+                onChange={(e) =>
+                  updateDraft((p) => ({
+                    ...p,
+                    deadmanUrlInput: e.target.value,
+                    deadmanUrlClear: false,
+                  }))
+                }
+              />
+            </div>
+
+            <Line label={<ConfigLabel item={byKey.get("core.deadman_interval_mins")} fallback="控制面反向心跳间隔（分钟）" />}>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="cfg-deadman-interval"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  className={cn(monoInput, "w-28 text-right")}
+                  value={activeDraft.deadmanIntervalMins}
+                  onChange={(e) =>
+                    updateDraft((p) => ({ ...p, deadmanIntervalMins: e.target.value }))
+                  }
+                />
+                <span className="text-meta text-muted-foreground">分钟</span>
+                {resetBtn("core.deadman_interval_mins")}
+              </div>
+            </Line>
+          </Panel>
+        </section>
+
+        {/* 4. 数据保留 */}
+        <section id="sys-sec-retention" className={FORM_SECTION}>
+          <SectionTitle>数据保留</SectionTitle>
+          <Panel className="divide-y text-body">
+            {RETENTION_SPECS.map((spec) => (
+              <Line
+                key={spec.key}
+                label={<ConfigLabel item={byKey.get(spec.key)} fallback={spec.label} />}
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    id={`cfg-${spec.key}`}
+                    type="number"
+                    min={spec.min}
+                    max={spec.max}
+                    className={cn(monoInput, "w-28 text-right")}
+                    value={activeDraft.retention[spec.key]}
+                    onChange={(e) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        retention: { ...p.retention, [spec.key]: e.target.value },
+                      }))
+                    }
+                  />
+                  <span className="text-meta text-muted-foreground">天</span>
+                  {resetBtn(spec.key)}
+                </div>
+              </Line>
+            ))}
+          </Panel>
+        </section>
+
+        {/* 5. 未来新增配置项兼容区 */}
+        {extraItems.length > 0 && (
+          <section id="sys-sec-extra" className={FORM_SECTION}>
+            <SectionTitle>其他配置</SectionTitle>
+            <Panel className="divide-y text-body">
+              {extraItems.map((item) => (
+                <Line key={item.key} label={<ConfigLabel item={item} fallback={item.key} />}>
+                  <div className="flex items-center gap-2">
+                    {item.value_type === "bool" ? (
+                      <Switch
+                        aria-label={item.description || item.key}
+                        checked={activeDraft.extra[item.key] === "true"}
+                        onCheckedChange={(v) =>
+                          updateDraft((p) => ({
+                            ...p,
+                            extra: { ...p.extra, [item.key]: v ? "true" : "false" },
+                          }))
+                        }
+                      />
+                    ) : (
+                      <Input
+                        id={`cfg-extra-${item.key}`}
+                        className={cn(monoInput, "w-64 max-w-full")}
+                        value={activeDraft.extra[item.key] ?? ""}
+                        onChange={(e) =>
+                          updateDraft((p) => ({
+                            ...p,
+                            extra: { ...p.extra, [item.key]: e.target.value },
+                          }))
+                        }
+                      />
+                    )}
+                    {resetBtn(item.key)}
+                  </div>
+                </Line>
+              ))}
+            </Panel>
+          </section>
+        )}
+
+        <SaveBar
+          changed={plan.changedLabels}
+          disabled={savingAll ? "保存中…" : (plan.error ?? undefined)}
+          submitText={savingAll ? "保存中…" : "保存设置"}
+          onReset={() => {
+            setDraft(null);
+            setCoreTzCustom(false);
+            setDefTzCustom(false);
+          }}
+          onSubmit={() => void saveAll()}
+        />
+
+        {/* 6. 事件推送（Webhook） */}
+        <section id="sys-sec-webhooks" className={FORM_SECTION}>
+          <Card className="gap-0">
+            <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-body font-medium">
+                事件推送（{hooks?.length ?? 0}）
+              </CardTitle>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() =>
+                  setHookModal({
+                    name: "",
+                    url: "",
+                    kinds: "",
+                    secret: "",
+                    enabled: true,
+                    fresh: true,
+                  })
+                }
+              >
+                <PlusIcon className="size-3.5" />
+                添加 Webhook
+              </Button>
+            </CardHeader>
+            <CardContent className="p-0 border-t">
+              <ErrorNote error={hookError} />
               <DataTable
-                rows={configItems ?? []}
-                rowKey={(c) => c.key}
-                empty={<EmptyState title="暂无系统配置" />}
+                rows={hooks ?? []}
+                rowKey={(h) => h.name}
+                onRowClick={(h) => setSelectedHook(h)}
+                empty={<EmptyState title="暂无事件 Webhook" />}
                 cols={[
                   {
-                    key: "key",
-                    header: "配置项",
-                    cell: (c) => (
-                      <div className="min-w-0">
-                        <div className="font-medium">{CONFIG_TITLE[c.key] ?? c.description}</div>
-                        <div className="font-mono text-meta text-muted-foreground">{c.key}</div>
+                    key: "name",
+                    header: "名称",
+                    cell: (h) => (
+                      <div className="flex items-center gap-2 font-mono font-medium">
+                        <WebhookIcon className="size-3.5 text-muted-foreground" />
+                        {h.name}
                       </div>
                     ),
                   },
+                  { key: "url", header: "目标", cell: (h) => <span className="font-mono text-xs break-all">{h.url}</span> },
                   {
-                    key: "val",
-                    header: "当前值",
-                    cell: (c) => (
-                      <code className="break-all text-xs">
-                        {c.value == null ? "（未设）" : typeof c.value === "string" ? c.value : JSON.stringify(c.value)}
-                      </code>
-                    ),
-                  },
-                  {
-                    key: "src",
+                    key: "status",
                     header: "状态",
                     bare: true,
-                    cell: (c) => (
+                    cell: (h) => (
                       <StatusBadge
-                        tone={c.customized ? "warn" : "idle"}
-                        text={c.readonly ? "只读" : c.customized ? "已自定义" : "默认"}
+                        tone={!h.enabled ? "idle" : h.last_error ? "error" : "ok"}
+                        text={!h.enabled ? "停用" : h.last_error ? "失败" : "启用"}
                       />
                     ),
-                  },
-                  {
-                    key: "op",
-                    header: "",
-                    right: true,
-                    bare: true,
-                    cell: (c) =>
-                      !c.readonly && (
-                        <div className="inline-flex gap-1">
-                          <Button type="button" variant="ghost" size="icon-xs" aria-label={`编辑 ${c.key}`} onClick={() => openRawEdit(c)}>
-                            <PencilIcon className="size-3.5" />
-                          </Button>
-                          {c.customized && (
-                            <Button type="button" variant="ghost" size="icon-xs" aria-label={`恢复默认 ${c.key}`} onClick={() => void resetKey(c.key)}>
-                              <RotateCcwIcon className="size-3.5 text-muted-foreground" />
-                            </Button>
-                          )}
-                        </div>
-                      ),
                   },
                 ]}
               />
-            </div>
-          </details>
-        </CardContent>
-      </Card>
+            </CardContent>
+          </Card>
+        </section>
 
-      {/* 2. 事件推送（Webhook） */}
-      <Card className="gap-0">
-        <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
-          <CardTitle className="text-body font-medium">
-            事件推送（{hooks?.length ?? 0}）
-          </CardTitle>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() =>
-              setHookModal({
-                name: "",
-                url: "",
-                kinds: "",
-                secret: "",
-                enabled: true,
-                fresh: true,
-              })
-            }
-          >
-            <PlusIcon className="size-3.5" />
-            添加 Webhook
-          </Button>
-        </CardHeader>
-        <CardContent className="p-0 border-t">
-          <ErrorNote error={hookError} />
-          <DataTable
-            rows={hooks ?? []}
-            rowKey={(h) => h.name}
-            onRowClick={(h) => setSelectedHook(h)}
-            empty={<EmptyState title="暂无事件 Webhook" />}
-            cols={[
-              {
-                key: "name",
-                header: "名称",
-                cell: (h) => (
-                  <div className="flex items-center gap-2 font-mono font-medium">
-                    <WebhookIcon className="size-3.5 text-muted-foreground" />
-                    {h.name}
-                  </div>
-                ),
-              },
-              { key: "url", header: "目标", cell: (h) => <span className="font-mono text-xs break-all">{h.url}</span> },
-              {
-                key: "status",
-                header: "状态",
-                bare: true,
-                cell: (h) => (
-                  <StatusBadge
-                    tone={!h.enabled ? "idle" : h.last_error ? "error" : "ok"}
-                    text={!h.enabled ? "停用" : h.last_error ? "失败" : "启用"}
-                  />
-                ),
-              },
-            ]}
-          />
-        </CardContent>
-      </Card>
-
-      {/* 3. Prometheus 指标预览 */}
-      <Card className="gap-0">
-        <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
-          <CardTitle className="text-body font-medium">Prometheus 指标预览（/api/metrics/prometheus）</CardTitle>
-          <Button type="button" variant="outline" size="xs" disabled={promLoading} onClick={() => void loadProm()}>
-            <RefreshCwIcon className={promLoading ? "size-3 animate-spin" : "size-3"} />
-            刷新
-          </Button>
-        </CardHeader>
-        <CardContent className="px-4 pb-4">
-          <CodeBlock lang="plain" code={promText || "# 加载中…"} maxHeightClass="max-h-48" />
-        </CardContent>
-      </Card>
-
-      <Dialog open={Boolean(editing)} onOpenChange={(o) => !o && setEditing(null)}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="font-mono text-base">{editing?.key}</DialogTitle>
-          </DialogHeader>
-          {editing && (
-            <div className="space-y-3 text-sm">
-              <div className="text-xs text-muted-foreground">
-                {CONFIG_TITLE[editing.key] ?? editing.description}
-              </div>
-              {editing.value_type === "service_defaults" ? (
-                <Textarea rows={8} value={rawVal} onChange={(e) => setRawVal(e.target.value)} className="font-mono text-xs" />
-              ) : (
-                <Input value={rawVal} onChange={(e) => setRawVal(e.target.value)} className="font-mono" />
-              )}
-            </div>
-          )}
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => setEditing(null)}>
-              取消
-            </Button>
-            <Button type="button" size="sm" disabled={busy} onClick={() => void saveRaw()}>
-              {busy ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        {/* 7. Prometheus 指标预览 */}
+        <section id="sys-sec-prom" className={FORM_SECTION}>
+          <Card className="gap-0">
+            <CardHeader className="px-4 pt-4 pb-3 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-body font-medium">Prometheus 指标预览（/api/metrics/prometheus）</CardTitle>
+              <Button type="button" variant="outline" size="xs" disabled={promLoading} onClick={() => void loadProm()}>
+                <RefreshCwIcon className={promLoading ? "size-3 animate-spin" : "size-3"} />
+                刷新
+              </Button>
+            </CardHeader>
+            <CardContent className="px-4 pb-4">
+              <CodeBlock lang="plain" code={promText || "# 加载中…"} maxHeightClass="max-h-48" />
+            </CardContent>
+          </Card>
+        </section>
+      </AnchorSettingsLayout>
 
       <Sheet open={Boolean(selectedHook)} onOpenChange={(o) => !o && setSelectedHook(null)}>
         <SheetContent className="w-full sm:max-w-md flex flex-col gap-0 p-0">
@@ -1799,7 +2215,7 @@ export function SystemPage() {
           />
         </TabsContent>
         <TabsContent value="config" className="mt-0">
-          <SettingsTab />
+          <SettingsTab onGoCore={() => setTab("upgrade")} />
         </TabsContent>
         <TabsContent value="integration" className="mt-0">
           <SyncAndEmergencyTab coreStatus={coreStatus} refreshCoreStatus={refreshCoreStatus} />
