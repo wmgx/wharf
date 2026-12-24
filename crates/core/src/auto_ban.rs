@@ -693,7 +693,7 @@ async fn load_active_and_recent(
       let active: i64 = c
         .query_row(
           "SELECT COUNT(*) FROM ip_bans
-           WHERE actor LIKE 'auto:%' AND (expires_at IS NULL OR expires_at > ?1)",
+           WHERE disabled_at IS NULL AND actor LIKE 'auto:%' AND (expires_at IS NULL OR expires_at > ?1)",
           [now],
           |r| r.get(0),
         )
@@ -778,6 +778,7 @@ async fn apply_decisions_core(
                 actor: &actor,
                 now,
                 expires_at,
+                ttl_secs: d.ttl_secs,
               },
             )?;
             banned_any = true;
@@ -1295,7 +1296,7 @@ async fn build_view(
       let active: i64 = c
         .query_row(
           "SELECT COUNT(*) FROM ip_bans
-           WHERE actor LIKE 'auto:%' AND (expires_at IS NULL OR expires_at > ?1)",
+           WHERE disabled_at IS NULL AND actor LIKE 'auto:%' AND (expires_at IS NULL OR expires_at > ?1)",
           [now],
           |r| r.get(0),
         )
@@ -1412,8 +1413,11 @@ pub async fn add_whitelist_api(
           .optional()
           .map_err(sql_err)?;
         if let Some((kind_str, target)) = row {
-          tx.execute("DELETE FROM ip_bans WHERE id = ?1", [&id])
-            .map_err(sql_err)?;
+          tx.execute(
+            "UPDATE ip_bans SET disabled_at = COALESCE(disabled_at, ?2) WHERE id = ?1",
+            params![&id, now_ms()],
+          )
+          .map_err(sql_err)?;
           refresh_cache_from_conn(&tx)?;
           Some((parse_scope_kind(&kind_str), target))
         } else {

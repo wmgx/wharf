@@ -4212,6 +4212,22 @@ pub struct IpBanView {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<i64>,
   pub expired: bool,
+  #[serde(default)]
+  pub disabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disabled_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+}
+
+/// 重新启用已停用或已过期的来源 IP 封禁记录。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct IpBanEnableRequest {
+  /// 允许重新封禁包含当前调用方 IP 的网段（默认拦截防自锁）。
+  #[serde(default)]
+  pub force: bool,
 }
 
 /// 创建来源 IP/CIDR 封禁请求。
@@ -4448,6 +4464,12 @@ pub struct AllowLeaseView {
   pub created_at: i64,
   pub expires_at: i64,
   pub expired: bool,
+  #[serde(default)]
+  pub disabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disabled_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
 }
 
 /// 临时敲门放行请求（`route` 与 `forward` 二选一）。

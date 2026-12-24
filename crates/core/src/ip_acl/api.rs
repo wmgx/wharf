@@ -7,17 +7,19 @@ use std::{
 
 use axum::{
   Json,
-  extract::{ConnectInfo, Path, State},
+  extract::{ConnectInfo, Path, Query, State},
   http::HeaderMap,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use wharf_api_types::{
   ApiError, ErrorCode,
   spec::GatewayKind,
   view::{
     AllowLeaseTargetKind, AllowLeaseView, AllowMeRequest,
-    AllowMeResult, IpAclSyncResult, IpBanCreateResult, IpBanRequest,
-    IpBanScopeKind, IpBanView, Perm,
+    AllowMeResult, IpAclSyncResult, IpBanCreateResult,
+    IpBanEnableRequest, IpBanRequest, IpBanScopeKind, IpBanView,
+    Perm,
   },
 };
 
@@ -38,6 +40,13 @@ use crate::{
   world::{new_id, normalize_route_hostname},
 };
 
+#[derive(Default, Deserialize)]
+pub struct IpAclRemoveQuery {
+  /// true 表示彻底删除记录；默认 false 仅软停用保留，可随时按原时长重新生效。
+  #[serde(default)]
+  pub purge: bool,
+}
+
 pub(crate) struct BanWrite<'a> {
   pub cidr: &'a str,
   pub scope_kind: IpBanScopeKind,
@@ -46,6 +55,7 @@ pub(crate) struct BanWrite<'a> {
   pub actor: &'a str,
   pub now: i64,
   pub expires_at: Option<i64>,
+  pub ttl_secs: Option<u64>,
 }
 
 pub(crate) struct LeaseWrite<'a> {
@@ -56,6 +66,23 @@ pub(crate) struct LeaseWrite<'a> {
   pub note: &'a str,
   pub now: i64,
   pub expires_at: i64,
+  pub ttl_secs: Option<u64>,
+}
+
+fn infer_ttl_secs(
+  stored: Option<i64>,
+  created_at: i64,
+  expires_at: Option<i64>,
+) -> Option<u64> {
+  if let Some(v) = stored.and_then(|s| u64::try_from(s).ok())
+    && v > 0
+  {
+    return Some(v);
+  }
+  expires_at.and_then(|exp| {
+    let diff = (exp - created_at) / 1000;
+    u64::try_from(diff).ok().filter(|v| *v > 0)
+  })
 }
 
 pub(crate) fn upsert_ban_row(
@@ -72,14 +99,20 @@ pub(crate) fn upsert_ban_row(
     .optional()
     .map_err(sql_err)?;
   let id = existing_id.unwrap_or_else(|| new_id("ban"));
+  let ttl_secs = w
+    .ttl_secs
+    .or_else(|| infer_ttl_secs(None, w.now, w.expires_at));
+  let ttl_db = ttl_secs.map(|v| v as i64);
   c.execute(
-    "INSERT INTO ip_bans (id, cidr, scope_kind, scope_target, reason, actor, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    "INSERT INTO ip_bans (id, cidr, scope_kind, scope_target, reason, actor, created_at, expires_at, disabled_at, ttl_secs)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
      ON CONFLICT(cidr, scope_kind, scope_target) DO UPDATE SET
        reason = excluded.reason,
        actor = excluded.actor,
        created_at = excluded.created_at,
-       expires_at = excluded.expires_at",
+       expires_at = excluded.expires_at,
+       disabled_at = NULL,
+       ttl_secs = excluded.ttl_secs",
     params![
       id,
       w.cidr,
@@ -88,7 +121,8 @@ pub(crate) fn upsert_ban_row(
       w.reason,
       w.actor,
       w.now,
-      w.expires_at
+      w.expires_at,
+      ttl_db
     ],
   )
   .map_err(sql_err)?;
@@ -102,6 +136,9 @@ pub(crate) fn upsert_ban_row(
     created_at: w.now,
     expires_at: w.expires_at,
     expired: w.expires_at.is_some_and(|t| t <= w.now),
+    disabled: false,
+    disabled_at: None,
+    ttl_secs,
   })
 }
 
@@ -119,14 +156,20 @@ pub(crate) fn upsert_lease_row(
     .optional()
     .map_err(sql_err)?;
   let id = existing_id.unwrap_or_else(|| new_id("alw"));
+  let ttl_secs = w
+    .ttl_secs
+    .or_else(|| infer_ttl_secs(None, w.now, Some(w.expires_at)));
+  let ttl_db = ttl_secs.map(|v| v as i64);
   c.execute(
-    "INSERT INTO ip_allow_leases (id, cidr, target_kind, target_key, actor, note, created_at, expires_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    "INSERT INTO ip_allow_leases (id, cidr, target_kind, target_key, actor, note, created_at, expires_at, disabled_at, ttl_secs)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
      ON CONFLICT(cidr, target_kind, target_key) DO UPDATE SET
        actor = excluded.actor,
        note = excluded.note,
        created_at = excluded.created_at,
-       expires_at = excluded.expires_at",
+       expires_at = excluded.expires_at,
+       disabled_at = NULL,
+       ttl_secs = excluded.ttl_secs",
     params![
       id,
       w.cidr,
@@ -135,7 +178,8 @@ pub(crate) fn upsert_lease_row(
       w.actor,
       w.note,
       w.now,
-      w.expires_at
+      w.expires_at,
+      ttl_db
     ],
   )
   .map_err(sql_err)?;
@@ -149,6 +193,230 @@ pub(crate) fn upsert_lease_row(
     created_at: w.now,
     expires_at: w.expires_at,
     expired: w.expires_at <= w.now,
+    disabled: false,
+    disabled_at: None,
+    ttl_secs,
+  })
+}
+
+pub(crate) fn disable_ban_row(
+  c: &Connection,
+  id: &str,
+  now: i64,
+) -> Result<(IpBanScopeKind, String), ApiError> {
+  let row: Option<(String, String)> = c
+    .query_row(
+      "SELECT scope_kind, scope_target FROM ip_bans WHERE id = ?1",
+      [id],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(sql_err)?;
+  let Some((kind_str, target)) = row else {
+    return Err(ApiError::not_found(format!("封禁记录 {id} 不存在")));
+  };
+  c.execute(
+    "UPDATE ip_bans SET disabled_at = COALESCE(disabled_at, ?2) WHERE id = ?1",
+    params![id, now],
+  )
+  .map_err(sql_err)?;
+  Ok((parse_scope_kind(&kind_str), target))
+}
+
+pub(crate) fn purge_ban_row(
+  c: &Connection,
+  id: &str,
+) -> Result<(IpBanScopeKind, String), ApiError> {
+  let row: Option<(String, String)> = c
+    .query_row(
+      "SELECT scope_kind, scope_target FROM ip_bans WHERE id = ?1",
+      [id],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(sql_err)?;
+  let Some((kind_str, target)) = row else {
+    return Err(ApiError::not_found(format!("封禁记录 {id} 不存在")));
+  };
+  c.execute("DELETE FROM ip_bans WHERE id = ?1", [id])
+    .map_err(sql_err)?;
+  Ok((parse_scope_kind(&kind_str), target))
+}
+
+pub(crate) fn enable_ban_row(
+  c: &Connection,
+  id: &str,
+  now: i64,
+) -> Result<IpBanView, ApiError> {
+  let row: Option<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+  )> = c
+    .query_row(
+      "SELECT cidr, scope_kind, scope_target, reason, actor, created_at, expires_at, ttl_secs
+       FROM ip_bans WHERE id = ?1",
+      [id],
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+          r.get(7)?,
+        ))
+      },
+    )
+    .optional()
+    .map_err(sql_err)?;
+  let Some((
+    cidr,
+    kind_str,
+    scope_target,
+    reason,
+    actor,
+    old_created,
+    old_expires,
+    stored_ttl,
+  )) = row
+  else {
+    return Err(ApiError::not_found(format!("封禁记录 {id} 不存在")));
+  };
+  let (ttl_secs, new_expires_at) =
+    if stored_ttl.is_none() && old_expires.is_none() {
+      (None, None)
+    } else {
+      let ttl = infer_ttl_secs(stored_ttl, old_created, old_expires)
+        .unwrap_or(3600)
+        .clamp(MIN_TTL_SECS, MAX_BAN_TTL_SECS);
+      (Some(ttl), Some(now + (ttl as i64) * 1000))
+    };
+  let ttl_db = ttl_secs.map(|v| v as i64);
+  c.execute(
+    "UPDATE ip_bans
+     SET disabled_at = NULL, created_at = ?2, expires_at = ?3, ttl_secs = ?4
+     WHERE id = ?1",
+    params![id, now, new_expires_at, ttl_db],
+  )
+  .map_err(sql_err)?;
+  Ok(IpBanView {
+    id: id.to_string(),
+    cidr,
+    scope_kind: parse_scope_kind(&kind_str),
+    scope_target,
+    reason,
+    actor,
+    created_at: now,
+    expires_at: new_expires_at,
+    expired: false,
+    disabled: false,
+    disabled_at: None,
+    ttl_secs,
+  })
+}
+
+pub(crate) fn disable_lease_row(
+  c: &Connection,
+  id: &str,
+  now: i64,
+) -> Result<(), ApiError> {
+  c.execute(
+    "UPDATE ip_allow_leases SET disabled_at = COALESCE(disabled_at, ?2) WHERE id = ?1",
+    params![id, now],
+  )
+  .map_err(sql_err)?;
+  Ok(())
+}
+
+pub(crate) fn purge_lease_row(
+  c: &Connection,
+  id: &str,
+) -> Result<(), ApiError> {
+  c.execute("DELETE FROM ip_allow_leases WHERE id = ?1", [id])
+    .map_err(sql_err)?;
+  Ok(())
+}
+
+pub(crate) fn enable_lease_row(
+  c: &Connection,
+  id: &str,
+  now: i64,
+) -> Result<AllowLeaseView, ApiError> {
+  let row: Option<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+  )> = c
+    .query_row(
+      "SELECT cidr, target_kind, target_key, actor, note, created_at, expires_at, ttl_secs
+       FROM ip_allow_leases WHERE id = ?1",
+      [id],
+      |r| {
+        Ok((
+          r.get(0)?,
+          r.get(1)?,
+          r.get(2)?,
+          r.get(3)?,
+          r.get(4)?,
+          r.get(5)?,
+          r.get(6)?,
+          r.get(7)?,
+        ))
+      },
+    )
+    .optional()
+    .map_err(sql_err)?;
+  let Some((
+    cidr,
+    kind_str,
+    target_key,
+    actor,
+    note,
+    old_created,
+    old_expires,
+    stored_ttl,
+  )) = row
+  else {
+    return Err(ApiError::not_found(format!("放行记录 {id} 不存在")));
+  };
+  let ttl =
+    infer_ttl_secs(stored_ttl, old_created, Some(old_expires))
+      .unwrap_or(DEFAULT_LEASE_TTL_SECS)
+      .clamp(MIN_TTL_SECS, MAX_LEASE_TTL_SECS);
+  let new_expires_at = now + (ttl as i64) * 1000;
+  c.execute(
+    "UPDATE ip_allow_leases
+     SET disabled_at = NULL, created_at = ?2, expires_at = ?3, ttl_secs = ?4
+     WHERE id = ?1",
+    params![id, now, new_expires_at, ttl as i64],
+  )
+  .map_err(sql_err)?;
+  Ok(AllowLeaseView {
+    id: id.to_string(),
+    cidr,
+    target_kind: parse_target_kind(&kind_str),
+    target_key,
+    actor,
+    note,
+    created_at: now,
+    expires_at: new_expires_at,
+    expired: false,
+    disabled: false,
+    disabled_at: None,
+    ttl_secs: Some(ttl),
   })
 }
 
@@ -163,14 +431,17 @@ pub async fn list_bans(
     .call(move |c| {
       let mut stmt = c
         .prepare(
-          "SELECT id, cidr, scope_kind, scope_target, reason, actor, created_at, expires_at
+          "SELECT id, cidr, scope_kind, scope_target, reason, actor, created_at, expires_at, disabled_at, ttl_secs
            FROM ip_bans
-           ORDER BY created_at DESC",
+           ORDER BY (disabled_at IS NOT NULL) ASC, created_at DESC",
         )
         .map_err(sql_err)?;
       let iter = stmt
         .query_map([], |r| {
+          let created_at: i64 = r.get(6)?;
           let expires_at: Option<i64> = r.get(7)?;
+          let disabled_at: Option<i64> = r.get(8)?;
+          let stored_ttl: Option<i64> = r.get(9)?;
           Ok(IpBanView {
             id: r.get(0)?,
             cidr: r.get(1)?,
@@ -178,9 +449,14 @@ pub async fn list_bans(
             scope_target: r.get(3)?,
             reason: r.get(4)?,
             actor: r.get(5)?,
-            created_at: r.get(6)?,
+            created_at,
             expires_at,
             expired: expires_at.is_some_and(|t| t <= now),
+            disabled: disabled_at.is_some(),
+            disabled_at,
+            ttl_secs: infer_ttl_secs(
+              stored_ttl, created_at, expires_at,
+            ),
           })
         })
         .map_err(sql_err)?;
@@ -265,6 +541,7 @@ pub async fn create_ban(
   };
   let now = now_ms();
   let expires_at = req.ttl_secs.map(|t| now + (t as i64) * 1000);
+  let ttl_secs = req.ttl_secs;
   let actor = auth.name.clone();
   let kind = req.scope_kind;
   let target_for_db = scope_target.clone();
@@ -281,6 +558,7 @@ pub async fn create_ban(
           actor: &actor,
           now,
           expires_at,
+          ttl_secs,
         },
       )?;
       refresh_cache_from_conn(c)?;
@@ -301,29 +579,22 @@ pub async fn remove_ban(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(id): Path<String>,
+  Query(q): Query<IpAclRemoveQuery>,
 ) -> Result<Json<IpAclSyncResult>, AppError> {
   auth.require(Perm::Admin)?;
   let id_for_db = id.clone();
+  let purge = q.purge;
+  let now = now_ms();
   let (kind, target) = s
     .db
     .call(move |c| {
-      let row: Option<(String, String)> = c
-        .query_row(
-          "SELECT scope_kind, scope_target FROM ip_bans WHERE id = ?1",
-          [&id_for_db],
-          |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_err)?;
-      let Some((kind_str, target)) = row else {
-        return Err(ApiError::not_found(format!(
-          "封禁记录 {id_for_db} 不存在"
-        )));
+      let res = if purge {
+        purge_ban_row(c, &id_for_db)?
+      } else {
+        disable_ban_row(c, &id_for_db, now)?
       };
-      c.execute("DELETE FROM ip_bans WHERE id = ?1", [&id_for_db])
-        .map_err(sql_err)?;
       refresh_cache_from_conn(c)?;
-      Ok((parse_scope_kind(&kind_str), target))
+      Ok(res)
     })
     .await?;
   let snap = snapshot::load(&s.db).await?;
@@ -331,6 +602,60 @@ pub async fn remove_ban(
     affected_gateways_for_ban(&snap.world, kind, &target);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(sync))
+}
+
+pub async fn enable_ban(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  ConnectInfo(peer): ConnectInfo<SocketAddr>,
+  headers: HeaderMap,
+  Path(id): Path<String>,
+  body: Option<Json<IpBanEnableRequest>>,
+) -> Result<Json<IpBanCreateResult>, AppError> {
+  auth.require(Perm::Admin)?;
+  let force = body.map(|Json(b)| b.force).unwrap_or(false);
+  let caller_ip =
+    crate::source_trust::client_key(peer.ip(), &headers)
+      .parse::<IpAddr>()
+      .ok();
+  let id_check = id.clone();
+  let cidr: String = s
+    .db
+    .call(move |c| {
+      c.query_row(
+        "SELECT cidr FROM ip_bans WHERE id = ?1",
+        [&id_check],
+        |r| r.get(0),
+      )
+      .optional()
+      .map_err(sql_err)?
+      .ok_or_else(|| {
+        ApiError::not_found(format!("封禁记录 {id_check} 不存在"))
+      })
+    })
+    .await?;
+  parse_ban_cidr(&cidr, caller_ip, force)?;
+  let now = now_ms();
+  let ban = s
+    .db
+    .call(move |c| {
+      let view = enable_ban_row(c, &id, now)?;
+      refresh_cache_from_conn(c)?;
+      Ok(view)
+    })
+    .await?;
+  let snap = snapshot::load(&s.db).await?;
+  let affected = affected_gateways_for_ban(
+    &snap.world,
+    ban.scope_kind,
+    &ban.scope_target,
+  );
+  let sync = sync_gateways(&s, &affected).await;
+  Ok(Json(IpBanCreateResult {
+    ban,
+    synced_gateways: sync.synced_gateways,
+    sync_warnings: sync.sync_warnings,
+  }))
 }
 
 pub async fn list_leases(
@@ -347,14 +672,17 @@ pub async fn list_leases(
     .call(move |c| {
       let mut stmt = c
         .prepare(
-          "SELECT id, cidr, target_kind, target_key, actor, note, created_at, expires_at
+          "SELECT id, cidr, target_kind, target_key, actor, note, created_at, expires_at, disabled_at, ttl_secs
            FROM ip_allow_leases
-           ORDER BY created_at DESC",
+           ORDER BY (disabled_at IS NOT NULL) ASC, created_at DESC",
         )
         .map_err(sql_err)?;
       let iter = stmt
         .query_map([], |r| {
+          let created_at: i64 = r.get(6)?;
           let expires_at: i64 = r.get(7)?;
+          let disabled_at: Option<i64> = r.get(8)?;
+          let stored_ttl: Option<i64> = r.get(9)?;
           Ok(AllowLeaseView {
             id: r.get(0)?,
             cidr: r.get(1)?,
@@ -362,9 +690,16 @@ pub async fn list_leases(
             target_key: r.get(3)?,
             actor: r.get(4)?,
             note: r.get(5)?,
-            created_at: r.get(6)?,
+            created_at,
             expires_at,
             expired: expires_at <= now,
+            disabled: disabled_at.is_some(),
+            disabled_at,
+            ttl_secs: infer_ttl_secs(
+              stored_ttl,
+              created_at,
+              Some(expires_at),
+            ),
           })
         })
         .map_err(sql_err)?;
@@ -514,6 +849,7 @@ pub async fn allow_me(
           note: &note,
           now,
           expires_at,
+          ttl_secs: Some(ttl_secs),
         },
       )?;
       refresh_cache_from_conn(c)?;
@@ -537,6 +873,7 @@ pub async fn remove_lease(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(id): Path<String>,
+  Query(q): Query<IpAclRemoveQuery>,
 ) -> Result<Json<IpAclSyncResult>, AppError> {
   let snap = snapshot::load(&s.db).await?;
   let id_check = id.clone();
@@ -576,10 +913,15 @@ pub async fn remove_lease(
   } else {
     auth.require(Perm::Admin)?;
   }
+  let purge = q.purge;
+  let now = now_ms();
   s.db
     .call(move |c| {
-      c.execute("DELETE FROM ip_allow_leases WHERE id = ?1", [&id])
-        .map_err(sql_err)?;
+      if purge {
+        purge_lease_row(c, &id)?;
+      } else {
+        disable_lease_row(c, &id, now)?;
+      }
       refresh_cache_from_conn(c)?;
       Ok(())
     })
@@ -587,4 +929,105 @@ pub async fn remove_lease(
   let affected = affected_gateways_for_lease(&snap.world, kind, &key);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(sync))
+}
+
+pub async fn enable_lease(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Path(id): Path<String>,
+) -> Result<Json<AllowMeResult>, AppError> {
+  let snap = snapshot::load(&s.db).await?;
+  let id_check = id.clone();
+  let row: Option<(String, String)> = s
+    .db
+    .call(move |c| {
+      c.query_row(
+        "SELECT target_kind, target_key FROM ip_allow_leases WHERE id = ?1",
+        [&id_check],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()
+      .map_err(sql_err)
+    })
+    .await?;
+  let Some((kind_str, key)) = row else {
+    return Err(
+      ApiError::not_found(format!("放行记录 {id} 不存在")).into(),
+    );
+  };
+  let kind = parse_target_kind(&kind_str);
+  match kind {
+    AllowLeaseTargetKind::Route => {
+      let route = snap.world.routes.get(&key).ok_or_else(|| {
+        ApiError::not_found(format!("路由 {key} 不存在"))
+      })?;
+      if let Some(allowed) = &auth.services {
+        auth.require(Perm::Apply)?;
+        if !crate::token_scope::route_spec_in_scope(
+          allowed,
+          &route.spec,
+        ) {
+          return Err(
+            ApiError::new(
+              ErrorCode::Forbidden,
+              format!("当前 token 无权操作路由 {key}"),
+            )
+            .into(),
+          );
+        }
+      } else {
+        auth.require(Perm::Admin)?;
+      }
+      if route.spec.allow_ips.is_empty() {
+        return Err(
+          ApiError::invalid(format!(
+            "路由 {key} 未启用 allow_ips 白名单，无需临时放行"
+          ))
+          .into(),
+        );
+      }
+    }
+    AllowLeaseTargetKind::Layer4 => {
+      auth.require(Perm::Admin)?;
+      let (gw_name, udp, listen) = parse_layer4_key(&key)?;
+      let gw =
+        snap.world.gateways.get(&gw_name).ok_or_else(|| {
+          ApiError::not_found(format!("入口 {gw_name} 不存在"))
+        })?;
+      let fwd = gw
+        .spec
+        .layer4
+        .iter()
+        .find(|f| f.udp == udp && f.listen == listen)
+        .ok_or_else(|| {
+          ApiError::not_found(format!(
+            "入口 {gw_name} 上没有四层转发 {key}"
+          ))
+        })?;
+      if fwd.allow_ips.is_empty() {
+        return Err(
+          ApiError::invalid(format!(
+            "四层转发 {key} 未启用 allow_ips 白名单，无需临时放行"
+          ))
+          .into(),
+        );
+      }
+    }
+  }
+  let now = now_ms();
+  let lease = s
+    .db
+    .call(move |c| {
+      let view = enable_lease_row(c, &id, now)?;
+      refresh_cache_from_conn(c)?;
+      Ok(view)
+    })
+    .await?;
+  let affected = affected_gateways_for_lease(&snap.world, kind, &key);
+  let sync = sync_gateways(&s, &affected).await;
+  Ok(Json(AllowMeResult {
+    lease,
+    synced_gateways: sync.synced_gateways,
+    sync_warnings: sync.sync_warnings,
+  }))
 }

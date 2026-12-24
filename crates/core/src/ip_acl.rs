@@ -24,10 +24,13 @@ use crate::{
 mod api;
 pub(crate) use api::{BanWrite, upsert_ban_row};
 #[cfg(test)]
-pub(crate) use api::{LeaseWrite, upsert_lease_row};
+pub(crate) use api::{
+  LeaseWrite, disable_ban_row, disable_lease_row, enable_ban_row,
+  enable_lease_row, purge_ban_row, purge_lease_row, upsert_lease_row,
+};
 pub use api::{
-  allow_me, create_ban, list_bans, list_leases, remove_ban,
-  remove_lease,
+  allow_me, create_ban, enable_ban, enable_lease, list_bans,
+  list_leases, remove_ban, remove_lease,
 };
 
 pub const SERVER_REF_PREFIX: &str = "@server:";
@@ -65,6 +68,13 @@ CREATE TABLE ip_allow_leases (
 );
 CREATE INDEX ip_allow_leases_expires_idx ON ip_allow_leases (expires_at);
 CREATE UNIQUE INDEX ip_allow_leases_unique_idx ON ip_allow_leases (cidr, target_kind, target_key);
+"#;
+
+pub const SOFT_DISABLE_MIGRATION: &str = r#"
+ALTER TABLE ip_bans ADD COLUMN disabled_at INTEGER;
+ALTER TABLE ip_bans ADD COLUMN ttl_secs INTEGER;
+ALTER TABLE ip_allow_leases ADD COLUMN disabled_at INTEGER;
+ALTER TABLE ip_allow_leases ADD COLUMN ttl_secs INTEGER;
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,7 +319,7 @@ pub(crate) fn load_snapshot_from_conn(
     .prepare(
       "SELECT cidr, scope_kind, scope_target, expires_at
        FROM ip_bans
-       WHERE expires_at IS NULL OR expires_at > ?1",
+       WHERE disabled_at IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
     )
     .map_err(sql_err)?;
   let bans = ban_stmt
@@ -327,7 +337,7 @@ pub(crate) fn load_snapshot_from_conn(
     .prepare(
       "SELECT cidr, target_kind, target_key, expires_at
        FROM ip_allow_leases
-       WHERE expires_at > ?1",
+       WHERE disabled_at IS NULL AND expires_at > ?1",
     )
     .map_err(sql_err)?;
   let leases = lease_stmt
@@ -608,7 +618,7 @@ pub(crate) fn reap_expired_rows(
   let mut ban_stmt = c
     .prepare(
       "SELECT scope_kind, scope_target FROM ip_bans
-       WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+       WHERE disabled_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
     )
     .map_err(sql_err)?;
   let bans: Vec<(IpBanScopeKind, String)> = ban_stmt
@@ -620,7 +630,7 @@ pub(crate) fn reap_expired_rows(
   let mut lease_stmt = c
     .prepare(
       "SELECT target_kind, target_key FROM ip_allow_leases
-       WHERE expires_at <= ?1",
+       WHERE disabled_at IS NULL AND expires_at <= ?1",
     )
     .map_err(sql_err)?;
   let leases: Vec<(AllowLeaseTargetKind, String)> = lease_stmt
@@ -634,12 +644,12 @@ pub(crate) fn reap_expired_rows(
   }
   let tx = c.unchecked_transaction().map_err(sql_err)?;
   tx.execute(
-    "DELETE FROM ip_bans WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+    "DELETE FROM ip_bans WHERE disabled_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
     [now],
   )
   .map_err(sql_err)?;
   tx.execute(
-    "DELETE FROM ip_allow_leases WHERE expires_at <= ?1",
+    "DELETE FROM ip_allow_leases WHERE disabled_at IS NULL AND expires_at <= ?1",
     [now],
   )
   .map_err(sql_err)?;

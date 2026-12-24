@@ -156,17 +156,59 @@ export function IpAclPanel() {
     }
   };
 
+  const disableItem = async (kind: "bans" | "leases", id: string) => {
+    setRemoveBusy(true);
+    try {
+      if (kind === "bans") {
+        await api.del(`/api/ip-acl/bans/${encodeURIComponent(id)}`);
+        toast.success("已停用封禁（保留记录）");
+        setSelectedBan(null);
+        refreshBans();
+      } else {
+        await api.del(`/api/ip-acl/leases/${encodeURIComponent(id)}`);
+        toast.success("已停用放行（保留记录）");
+        setSelectedLease(null);
+        refreshLeases();
+      }
+    } catch (e) {
+      toast.error("停用失败", { description: (e as Error).message });
+    } finally {
+      setRemoveBusy(false);
+    }
+  };
+
+  const enableItem = async (kind: "bans" | "leases", id: string) => {
+    setRemoveBusy(true);
+    try {
+      if (kind === "bans") {
+        await api.post(`/api/ip-acl/bans/${encodeURIComponent(id)}/enable`, {});
+        toast.success("已按原时长重新启用封禁");
+        setSelectedBan(null);
+        refreshBans();
+      } else {
+        await api.post(`/api/ip-acl/leases/${encodeURIComponent(id)}/enable`, {});
+        toast.success("已按原时长重新启用放行");
+        setSelectedLease(null);
+        refreshLeases();
+      }
+    } catch (e) {
+      toast.error("启用失败", { description: (e as Error).message });
+    } finally {
+      setRemoveBusy(false);
+    }
+  };
+
   const confirmRemove = async () => {
     if (!removing) return;
     setRemoveBusy(true);
     try {
       if (removing.kind === "bans") {
-        await api.del(`/api/ip-acl/bans/${encodeURIComponent(removing.id)}`);
-        toast.success("已解除封禁");
+        await api.del(`/api/ip-acl/bans/${encodeURIComponent(removing.id)}?purge=true`);
+        toast.success("已彻底删除封禁记录");
         refreshBans();
       } else {
-        await api.del(`/api/ip-acl/leases/${encodeURIComponent(removing.id)}`);
-        toast.success("已撤销放行租约");
+        await api.del(`/api/ip-acl/leases/${encodeURIComponent(removing.id)}?purge=true`);
+        toast.success("已彻底删除放行记录");
         refreshLeases();
       }
       setRemoving(null);
@@ -271,8 +313,16 @@ export function IpAclPanel() {
                 bare: true,
                 cell: (b) => (
                   <StatusBadge
-                    tone={b.expired ? "idle" : "error"}
-                    text={b.expired ? "已过期" : b.expires_at ? "限时封禁" : "永久封禁"}
+                    tone={b.disabled || b.expired ? "idle" : "error"}
+                    text={
+                      b.disabled
+                        ? "已停用"
+                        : b.expired
+                          ? "已过期"
+                          : b.expires_at
+                            ? "限时封禁"
+                            : "永久封禁"
+                    }
                   />
                 ),
               },
@@ -324,7 +374,10 @@ export function IpAclPanel() {
                 header: "状态",
                 bare: true,
                 cell: (l) => (
-                  <StatusBadge tone={l.expired ? "idle" : "ok"} text={l.expired ? "已过期" : "放行中"} />
+                  <StatusBadge
+                    tone={l.disabled || l.expired ? "idle" : "ok"}
+                    text={l.disabled ? "已停用" : l.expired ? "已过期" : "放行中"}
+                  />
                 ),
               },
               {
@@ -352,7 +405,21 @@ export function IpAclPanel() {
                 <Facts
                   items={[
                     ["范围", selectedBan.scope_kind === "global" ? "全局" : `${selectedBan.scope_kind}:${selectedBan.scope_target ?? ""}`],
-                    ["状态", <StatusBadge tone={selectedBan.expired ? "idle" : "error"} text={selectedBan.expired ? "已过期" : selectedBan.expires_at ? "限时封禁" : "永久封禁"} />],
+                    [
+                      "状态",
+                      <StatusBadge
+                        tone={selectedBan.disabled || selectedBan.expired ? "idle" : "error"}
+                        text={
+                          selectedBan.disabled
+                            ? "已停用"
+                            : selectedBan.expired
+                              ? "已过期"
+                              : selectedBan.expires_at
+                                ? "限时封禁"
+                                : "永久封禁"
+                        }
+                      />,
+                    ],
                     ["来源", selectedBan.actor?.startsWith("auto:") ? `自动（${selectedBan.actor.slice(5)}）` : selectedBan.actor || "手动"],
                     ["原因", selectedBan.reason || "—"],
                     ["到期时间", selectedBan.expires_at ? new Date(selectedBan.expires_at).toLocaleString("zh-CN") : "永不"],
@@ -360,7 +427,38 @@ export function IpAclPanel() {
                 />
               </div>
               <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedBan.disabled || selectedBan.expired ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={removeBusy}
+                      onClick={() => void enableItem("bans", selectedBan.id)}
+                    >
+                      重新生效
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={removeBusy}
+                        onClick={() => void disableItem("bans", selectedBan.id)}
+                      >
+                        停用
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={removeBusy}
+                        onClick={() => void unbanAndWhitelist(selectedBan)}
+                      >
+                        停用并加白
+                      </Button>
+                    </>
+                  )}
                   <Button
                     type="button"
                     variant="destructive"
@@ -372,16 +470,7 @@ export function IpAclPanel() {
                       setRemoving({ kind: "bans", id: b.id, label: `封禁 ${b.cidr}` });
                     }}
                   >
-                    解除封禁
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={removeBusy}
-                    onClick={() => void unbanAndWhitelist(selectedBan)}
-                  >
-                    解封并加白
+                    彻底删除
                   </Button>
                 </div>
                 <Button type="button" variant="outline" size="sm" onClick={() => setSelectedBan(null)}>
@@ -404,25 +493,60 @@ export function IpAclPanel() {
                 <Facts
                   items={[
                     ["目标", `${selectedLease.target_kind}:${selectedLease.target_key}`],
-                    ["状态", <StatusBadge tone={selectedLease.expired ? "idle" : "ok"} text={selectedLease.expired ? "已过期" : "放行中"} />],
+                    [
+                      "状态",
+                      <StatusBadge
+                        tone={selectedLease.disabled || selectedLease.expired ? "idle" : "ok"}
+                        text={
+                          selectedLease.disabled
+                            ? "已停用"
+                            : selectedLease.expired
+                              ? "已过期"
+                              : "放行中"
+                        }
+                      />,
+                    ],
                     ["说明", selectedLease.note || "—"],
                     ["到期时间", new Date(selectedLease.expires_at).toLocaleString("zh-CN")],
                   ]}
                 />
               </div>
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => {
-                    const l = selectedLease;
-                    setSelectedLease(null);
-                    setRemoving({ kind: "leases", id: l.id, label: `放行 ${l.cidr}` });
-                  }}
-                >
-                  撤销放行
-                </Button>
+              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedLease.disabled || selectedLease.expired ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={removeBusy}
+                      onClick={() => void enableItem("leases", selectedLease.id)}
+                    >
+                      重新生效
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={removeBusy}
+                      onClick={() => void disableItem("leases", selectedLease.id)}
+                    >
+                      停用
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={removeBusy}
+                    onClick={() => {
+                      const l = selectedLease;
+                      setSelectedLease(null);
+                      setRemoving({ kind: "leases", id: l.id, label: `放行 ${l.cidr}` });
+                    }}
+                  >
+                    彻底删除
+                  </Button>
+                </div>
                 <Button type="button" variant="outline" size="sm" onClick={() => setSelectedLease(null)}>
                   关闭
                 </Button>

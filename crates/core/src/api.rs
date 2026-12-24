@@ -848,10 +848,18 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/ip-acl/bans/{id}",
       axum::routing::delete(crate::ip_acl::remove_ban),
     )
+    .route(
+      "/api/ip-acl/bans/{id}/enable",
+      post(crate::ip_acl::enable_ban),
+    )
     .route("/api/ip-acl/leases", get(crate::ip_acl::list_leases))
     .route(
       "/api/ip-acl/leases/{id}",
       axum::routing::delete(crate::ip_acl::remove_lease),
+    )
+    .route(
+      "/api/ip-acl/leases/{id}/enable",
+      post(crate::ip_acl::enable_lease),
     )
     .route("/api/ip-acl/allow-me", post(crate::ip_acl::allow_me))
     .route(
