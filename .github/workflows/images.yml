@@ -132,8 +132,8 @@ jobs:
         include:
           - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl, pairs: "x86_64-unknown-linux-musl:wharf-linux-amd64", name: wharf-linux-amd64 }
           - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl, pairs: "aarch64-unknown-linux-musl:wharf-linux-arm64", name: wharf-linux-arm64 }
-          # macOS 两个架构合并到同一台 macos-15 runner 顺序交叉编译，减少 macOS arm64 队列争抢。
-          - { os: macos-15, targets: "aarch64-apple-darwin,x86_64-apple-darwin", pairs: "aarch64-apple-darwin:wharf-macos-arm64 x86_64-apple-darwin:wharf-macos-amd64", name: wharf-macos }
+          # macOS 两个架构合并到单台 macos-15-intel（4C 14G）顺序交叉编译，彻底避开 macOS arm64 池子排队超时。
+          - { os: macos-15-intel, targets: "aarch64-apple-darwin,x86_64-apple-darwin", pairs: "aarch64-apple-darwin:wharf-macos-arm64 x86_64-apple-darwin:wharf-macos-amd64", name: wharf-macos }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
