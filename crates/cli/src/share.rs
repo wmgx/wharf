@@ -258,6 +258,7 @@ pub async fn run(
         vec![Change::UpsertRoute {
           spec,
           basic_auth: None,
+          sso_account: None,
         }],
         apply,
         j,
@@ -423,6 +424,7 @@ pub async fn run(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     create.apply,
     j,

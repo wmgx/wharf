@@ -217,7 +217,8 @@ pub(crate) async fn check_apply(
           Write::Delete { kind, name } => {
             after.remove(&(kind, name));
           }
-          Write::UpsertSecret { .. } => {}
+          Write::UpsertSecret { .. }
+          | Write::SetRouteSsoAccount { .. } => {}
         }
       }
       Ok((

@@ -1352,6 +1352,12 @@ pub(crate) fn apply_writes_with_key(
         "写入登录保护账号需要 admin 权限",
       ));
     }
+    if matches!(write, Write::SetRouteSsoAccount { .. }) && !admin {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        "绑定代登录默认应用账号需要 admin 权限",
+      ));
+    }
     if let Write::Upsert { kind, name, .. } = write
       && kind == crate::world::KIND_SERVICE
       && reserved.contains(name)

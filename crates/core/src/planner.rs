@@ -984,33 +984,93 @@ async fn make_plan_scoped(
     desired.apply_changes(&req.changes)?;
   }
   let mut extra_secrets: BTreeMap<String, String> = BTreeMap::new();
+  let mut extra_sso_accounts: BTreeMap<String, String> =
+    BTreeMap::new();
   for change in &req.changes {
     if let wharf_api_types::spec::Change::UpsertRoute {
       spec,
-      basic_auth: Some(raw),
+      basic_auth,
+      sso_account,
     } = change
     {
-      if !admin {
-        return Err(ApiError::new(
-          ErrorCode::Forbidden,
-          "设置路由登录保护账号需要 admin 权限",
-        ));
+      if let Some(raw) = basic_auth {
+        if !admin {
+          return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "设置路由登录保护账号需要 admin 权限",
+          ));
+        }
+        if !spec.auth {
+          return Err(ApiError::invalid(
+            "只有开启登录保护时才能随路由设置账号",
+          ));
+        }
+        let host =
+          crate::world::normalize_route_hostname(&spec.hostname)?;
+        if desired.routes.get(&host).is_some_and(|r| r.spec.auth) {
+          let secret_name = crate::render::route_auth_secret(&host);
+          crate::api::check_secret_name(&secret_name)?;
+          let hashed =
+            crate::login::hash_basic_auth(raw.clone()).await?;
+          extra_secrets.insert(secret_name, hashed);
+        }
       }
-      if !spec.auth {
-        return Err(ApiError::invalid(
-          "只有开启登录保护时才能随路由设置账号",
-        ));
+      if let Some(raw_account) = sso_account {
+        if !admin {
+          return Err(ApiError::new(
+            ErrorCode::Forbidden,
+            "绑定代登录默认应用账号需要 admin 权限",
+          ));
+        }
+        let account = raw_account.trim();
+        if account.is_empty() {
+          return Err(ApiError::invalid("默认应用账号名称不能为空"));
+        }
+        let has_account_login = spec.sso.as_ref().is_some_and(|s| {
+          s.mode == wharf_api_types::spec::SsoMode::Login
+            && s.login.as_ref().is_some_and(|l| l.use_account)
+        });
+        if !has_account_login {
+          return Err(ApiError::invalid(
+            "只有开启代登录且使用应用账号（use_account）时才能随路由绑定默认账号",
+          ));
+        }
+        let host =
+          crate::world::normalize_route_hostname(&spec.hostname)?;
+        let desired_uses_account =
+          desired.routes.get(&host).is_some_and(|r| {
+            r.spec.sso.as_ref().is_some_and(|s| {
+              s.mode == wharf_api_types::spec::SsoMode::Login
+                && s.login.as_ref().is_some_and(|l| l.use_account)
+            })
+          });
+        if desired_uses_account {
+          extra_sso_accounts.insert(host, account.to_string());
+        }
       }
-      let host =
-        crate::world::normalize_route_hostname(&spec.hostname)?;
-      if !desired.routes.get(&host).is_some_and(|r| r.spec.auth) {
-        continue;
-      }
-      let secret_name = crate::render::route_auth_secret(&host);
-      crate::api::check_secret_name(&secret_name)?;
-      let hashed = crate::login::hash_basic_auth(raw.clone()).await?;
-      extra_secrets.insert(secret_name, hashed);
     }
+  }
+  if !extra_sso_accounts.is_empty() {
+    let accounts: BTreeSet<String> =
+      extra_sso_accounts.values().cloned().collect();
+    state
+      .db
+      .call(move |c| {
+        for account in accounts {
+          if !crate::app_accounts::exists(c, &account)? {
+            return Err(
+              ApiError::not_found(format!(
+                "应用账号 {account} 不存在"
+              ))
+              .with_hint(
+                "用 wharf network sso account list 查看或先创建账号",
+              ),
+            );
+          }
+        }
+        Ok(())
+      })
+      .await?;
   }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
@@ -1521,6 +1581,7 @@ async fn make_plan_scoped(
     {
       if login.use_account
         && !snap.app_account_defaults.contains_key(host)
+        && !extra_sso_accounts.contains_key(host)
       {
         let error = crate::sso_login::missing_account(host);
         warnings.push(format!(
@@ -1543,6 +1604,14 @@ async fn make_plan_scoped(
       name: name.clone(),
       value: value.clone(),
     });
+  }
+  for (hostname, account) in &extra_sso_accounts {
+    if snap.app_account_defaults.get(hostname) != Some(account) {
+      writes.push(Write::SetRouteSsoAccount {
+        hostname: hostname.clone(),
+        account: account.clone(),
+      });
+    }
   }
   let mut b = Builder {
     full_baseline,
@@ -1577,6 +1646,28 @@ async fn make_plan_scoped(
     ..Builder::default()
   };
   config_items(&mut b, &current, &desired, &writes);
+  for write in &writes {
+    if let Write::SetRouteSsoAccount { hostname, account } = write {
+      let before = snap
+        .app_account_defaults
+        .get(hostname)
+        .map(|prev| json!({ "account": prev }));
+      let action = if before.is_some() {
+        Action::Update
+      } else {
+        Action::Create
+      };
+      b.item(
+        format!("sso_account/{hostname}"),
+        Layer::Config,
+        action,
+        before,
+        Some(json!({ "account": account })),
+        vec![],
+        format!("绑定代登录默认应用账号 {account}"),
+      );
+    }
+  }
   b.migration_mounts = migration_mounts(
     state,
     &snap,
@@ -2641,7 +2732,8 @@ fn config_items(
       | Write::Delete { kind, name } => {
         (kind.as_str(), name.as_str())
       }
-      Write::UpsertSecret { .. } => continue,
+      Write::UpsertSecret { .. }
+      | Write::SetRouteSsoAccount { .. } => continue,
     };
     let before = spec_json(current, kind, name);
     let after = spec_json(desired, kind, name);
@@ -2988,7 +3080,9 @@ fn changed(writes: &[Write], kind: &str, name: &str) -> bool {
       kind: k, name: n, ..
     }
     | Write::Delete { kind: k, name: n } => k == kind && n == name,
-    Write::UpsertSecret { .. } => false,
+    Write::UpsertSecret { .. } | Write::SetRouteSsoAccount { .. } => {
+      false
+    }
   })
 }
 

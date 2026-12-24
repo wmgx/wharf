@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { AuthFields, authReady, formatBasicAuth } from "@/components/basic-auth";
 import { Field, KvRows, Picker } from "@/components/fields";
@@ -9,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useStatus } from "@/status";
 import type { RouteView } from "@/types";
+import type { AppAccountView } from "@/types.gen";
 
 export function AccessProtection({ route, onClose }: { route: RouteView; onClose: () => void }) {
   const actions = useActions();
@@ -30,6 +32,18 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
   const [skipPaths, setSkipPaths] = useState((route.spec.sso?.skip_paths ?? []).join("\n"));
   const [dropLogin, setDropLogin] = useState(false);
   const [isPublic, setIsPublic] = useState(!!route.spec.sso?.public);
+  const needsAccount =
+    protection === "gate" && gateMode === "login" && !!route.spec.sso?.login?.use_account;
+  const { data: appAccounts } = usePoll<AppAccountView[]>(
+    needsAccount ? "/api/sso/accounts" : null,
+    null,
+  );
+  const currentAccount =
+    appAccounts?.find((a) =>
+      a.domains.some((d) => d.hostname === route.spec.hostname && d.is_default),
+    )?.name ?? "";
+  const [pickedAccount, setPickedAccount] = useState<string | null>(null);
+  const effectiveAccount = pickedAccount ?? currentAccount;
   const publicLogin = (gateMode === "login" || gateMode === "oidc") && isPublic;
   const redirectList = redirects.split("\n").map((p) => p.trim()).filter(Boolean);
   const trimmedHeader = userHeader.trim();
@@ -82,6 +96,20 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
         {gateMode === "oidc" && <Field label="回调地址（每行一个）" htmlFor="oidc-redirects">
           <Textarea id="oidc-redirects" value={redirects} placeholder="/login/generic_oauth" onChange={(e) => setRedirects(e.target.value)} />
         </Field>}
+        {needsAccount && appAccounts && appAccounts.length > 0 && (
+          <Field label="默认应用账号" htmlFor="sso-default-account">
+            <Picker
+              id="sso-default-account"
+              value={effectiveAccount}
+              onChange={setPickedAccount}
+              placeholder="选择应用账号"
+              options={appAccounts.map((a) => ({
+                value: a.name,
+                label: `${a.name}（${a.username}）`,
+              }))}
+            />
+          </Field>
+        )}
         {(gateMode === "login" || gateMode === "oidc") && <label className="flex items-center gap-2 text-sm"><Checkbox checked={isPublic} onCheckedChange={(v) => setIsPublic(v === true)} />公开站点，访客不用登录</label>}
         {!publicLogin && <>
         <Field label="不用登录的路径（每行一个，可以不填）" htmlFor="gate-skip">
@@ -97,6 +125,10 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
           <Button variant="ghost" onClick={() => onClose()}>取消</Button>
           <Button disabled={gateway?.spec.kind === "cloudflare_tunnel" || (protection === "gate" && !!route.spec.redirect) || (protection === "bearer" && (!!route.spec.redirect || bearerInvalid)) || (protection === "basic" && !authReady(user, password)) || (protection === "gate" && gateMode === "header" && !trimmedHeader) || (protection === "gate" && gateMode === "oidc" && !redirectList.length) || (route.spec.sso?.mode === "login" && (protection !== "gate" || gateMode !== "login") && !dropLogin)} onClick={() => {
             const basicAuth = protection === "basic" ? formatBasicAuth(user, password) : undefined;
+            const ssoAccount =
+              needsAccount && effectiveAccount && effectiveAccount !== currentAccount
+                ? effectiveAccount
+                : undefined;
             setPassword("");
             onClose();
             actions.plan({
@@ -110,6 +142,7 @@ export function AccessProtection({ route, onClose }: { route: RouteView; onClose
                   oidc_bearer: protection === "bearer" ? { passthrough: bearerPassthrough, clients: bearerClients } : undefined,
                 },
                 basic_auth: basicAuth,
+                sso_account: ssoAccount,
               }],
             });
           }}>预览改动</Button>

@@ -2553,6 +2553,9 @@ pub enum Change {
     /// 随路由改动原子写入该域名的登录保护账号（`用户名:密码`），由控制面哈希后存入密钥表。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     basic_auth: Option<String>,
+    /// 随路由改动原子绑定该域名的代登录默认应用账号（需开启 `sso.mode=login` 且 `use_account=true`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sso_account: Option<String>,
   },
   RemoveRoute {
     hostname: String,
@@ -2647,6 +2650,9 @@ fn login_method() -> String {
   Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct LoginStep {
+  /// 可选步骤名称，便于配置阅读与测试输出排障。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
   #[serde(default = "login_method")]
   pub method: String,
   pub path: String,

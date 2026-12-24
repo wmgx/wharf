@@ -424,7 +424,7 @@ export type Change =
   | { op: "retag_image"; name: string; image: string; tag: string }
   | { op: "upsert_gateway"; name: string; spec: GatewaySpec }
   | { op: "remove_gateway"; name: string }
-  | { op: "upsert_route"; spec: RouteSpec; basic_auth?: string }
+  | { op: "upsert_route"; spec: RouteSpec; basic_auth?: string; sso_account?: string }
   | { op: "remove_route"; hostname: string }
   | { op: "upsert_edge_app"; name: string; spec: EdgeAppSpec }
   | { op: "import_edge_app"; name: string; spec: EdgeAppSpec }

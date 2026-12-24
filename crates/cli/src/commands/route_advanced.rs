@@ -202,6 +202,7 @@ pub(super) async fn run_upstream(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -385,6 +386,7 @@ pub(super) async fn run_traffic(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -526,6 +528,7 @@ pub(super) async fn run_cors(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -628,6 +631,7 @@ pub(super) async fn run_well_known(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -749,6 +753,7 @@ pub(super) async fn run_bearer(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,

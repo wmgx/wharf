@@ -7014,6 +7014,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       let mut plan_changes = vec![Change::UpsertRoute {
         spec,
         basic_auth: None,
+        sso_account: None,
       }];
       if primary || no_primary {
         if target_service.is_empty() {
@@ -7060,6 +7061,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       no_trust_internal,
       header,
       file,
+      account,
       public,
       redirect,
       off,
@@ -7087,10 +7089,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       let Some(mode) =
         mode.or_else(|| off.then(|| "off".to_string()))
       else {
-        if has_list_edits || has_extra_edits {
+        if has_list_edits || has_extra_edits || account.is_some() {
           let sso = spec.sso.as_mut().ok_or_else(|| {
             ApiError::invalid("请先用 --mode 设置门禁方式")
           })?;
+          if account.is_some() && sso.mode != SsoMode::Login {
+            return Err(
+              ApiError::invalid("只有 login 方式才能用 --account")
+                .into(),
+            );
+          }
           list_edits::apply_sso_list_edits(
             sso,
             &add_skip,
@@ -7104,6 +7112,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             vec![Change::UpsertRoute {
               spec,
               basic_auth: None,
+              sso_account: account,
             }],
             apply,
             j,
@@ -7267,6 +7276,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       };
       if mode == "off" {
         if file.is_some()
+          || account.is_some()
           || !redirect.is_empty()
           || has_list_edits
           || has_extra_edits
@@ -7281,6 +7291,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           vec![Change::UpsertRoute {
             spec,
             basic_auth: None,
+            sso_account: None,
           }],
           apply,
           j,
@@ -7389,11 +7400,17 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         )?;
         crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
       }
+      if mode != "login" && account.is_some() {
+        return Err(
+          ApiError::invalid("只有 login 方式才能用 --account").into(),
+        );
+      }
       changes(
         c,
         vec![Change::UpsertRoute {
           spec,
           basic_auth: None,
+          sso_account: account,
         }],
         apply,
         j,
@@ -7567,6 +7584,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         vec![Change::UpsertRoute {
           spec,
           basic_auth: None,
+          sso_account: None,
         }],
         apply,
         j,
@@ -7994,19 +8012,23 @@ pub(crate) fn print_sso_test(result: &SsoTestResult) {
 }
 
 fn print_sso_step(label: &str, step: &SsoStepResult) {
+  let heading = match step.name.as_deref().filter(|s| !s.is_empty()) {
+    Some(name) => format!("{label}（{name}）"),
+    None => label.to_string(),
+  };
   if step.method == "SCRIPT" {
     let status = if step.error.is_some() {
       "失败"
     } else {
       "成功"
     };
-    println!("{label}  脚本  {status}  {}ms", step.ms);
+    println!("{heading}  脚本  {status}  {}ms", step.ms);
   } else {
     let status = step
       .status
       .map_or_else(|| "未响应".into(), |code| code.to_string());
     print!(
-      "{label}  {} {}  {status}  {}ms",
+      "{heading}  {} {}  {status}  {}ms",
       step.method, step.path, step.ms
     );
     if !step.extracted.is_empty() {

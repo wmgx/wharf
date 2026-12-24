@@ -4087,6 +4087,9 @@ async fn make_plan(
       wharf_api_types::spec::Change::UpsertRoute {
         basic_auth: Some(_),
         ..
+      } | wharf_api_types::spec::Change::UpsertRoute {
+        sso_account: Some(_),
+        ..
       }
     )
   }) {
@@ -6016,6 +6019,7 @@ async fn security_headers_and_atomic_route_basic_auth_plan() {
     changes: vec![wharf_api_types::spec::Change::UpsertRoute {
       spec,
       basic_auth: Some("admin:long-secret-pass".into()),
+      sso_account: None,
     }],
     ..Default::default()
   };
@@ -6068,4 +6072,157 @@ async fn security_headers_and_atomic_route_basic_auth_plan() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn plan_and_apply_route_sso_account_atomically() {
+  let s = test_state().await;
+  s.db
+    .call_credentials(|c, key| {
+      for (kind, name, spec) in [
+        ("server", "s1", json!({})),
+        (
+          "gateway",
+          "edge",
+          json!({"kind": "caddy", "server": "s1", "default": true}),
+        ),
+      ] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: kind.into(),
+            name: name.into(),
+            spec,
+            meta: json!({}),
+          },
+        )?;
+      }
+      key.put_app_account(
+        c,
+        "app-admin",
+        "admin",
+        "secret-pass",
+        None,
+        db::now_ms(),
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let spec: wharf_api_types::spec::RouteSpec =
+    serde_json::from_value(json!({
+      "hostname": "sso-app.example.test",
+      "upstream": "127.0.0.1:8080",
+      "dns": "manual",
+      "sso": {
+        "mode": "login",
+        "login": {
+          "use_account": true,
+          "steps": [{
+            "name": "登录",
+            "method": "POST",
+            "path": "/login",
+            "form": {"u": "{{account.username}}", "p": "{{account.password}}"},
+            "extract": [{"from": "cookie", "name": "sid", "cookie": "sid"}]
+          }],
+          "write": [{"to": "cookie", "name": "sid", "value": "{{sid}}"}]
+        }
+      }
+    }))
+    .unwrap();
+  let req = PlanRequest {
+    changes: vec![wharf_api_types::spec::Change::UpsertRoute {
+      spec: spec.clone(),
+      basic_auth: None,
+      sso_account: Some("app-admin".into()),
+    }],
+    ..Default::default()
+  };
+  // 非 admin 不可绑定默认应用账号
+  let snap = snapshot::load(&s.db).await.unwrap();
+  assert_eq!(
+    planner::make_plan_inner(&s, req.clone(), snap, true, false)
+      .await
+      .err()
+      .unwrap()
+      .code,
+    ErrorCode::Forbidden
+  );
+  // 不存在的应用账号应报 NotFound
+  let missing_req = PlanRequest {
+    changes: vec![wharf_api_types::spec::Change::UpsertRoute {
+      spec: spec.clone(),
+      basic_auth: None,
+      sso_account: Some("no-such-account".into()),
+    }],
+    ..Default::default()
+  };
+  let snap = snapshot::load(&s.db).await.unwrap();
+  assert_eq!(
+    planner::make_plan_inner(&s, missing_req, snap, true, true)
+      .await
+      .err()
+      .unwrap()
+      .code,
+    ErrorCode::NotFound
+  );
+  // 合法账号随路由计划原子生成写入且消除缺账号告警
+  let snap = snapshot::load(&s.db).await.unwrap();
+  let planned =
+    planner::make_plan_inner(&s, req.clone(), snap, true, true)
+      .await
+      .unwrap();
+  assert!(planned.writes.iter().any(|w| matches!(
+    w,
+    db::Write::SetRouteSsoAccount { hostname, account }
+      if hostname == "sso-app.example.test" && account == "app-admin"
+  )));
+  assert!(
+    planned
+      .plan
+      .items
+      .iter()
+      .any(|item| item.address == "sso_account/sso-app.example.test")
+  );
+  assert!(
+    !planned
+      .plan
+      .warnings
+      .iter()
+      .any(|w| w.contains("没有默认应用账号"))
+  );
+  let plan_copy = planned.plan.clone();
+  let writes_copy = planned.writes.clone();
+  s.db
+    .call_credentials(move |c, key| {
+      let tx = c.transaction().map_err(sql_err)?;
+      apply::apply_writes_with_key(
+        &tx,
+        Some(key),
+        &plan_copy,
+        &writes_copy,
+        true,
+        None,
+      )?;
+      tx.commit().map_err(sql_err)?;
+      let defaults = crate::app_accounts::defaults(c)?;
+      assert_eq!(
+        defaults.get("sso-app.example.test").map(String::as_str),
+        Some("app-admin")
+      );
+      Ok(())
+    })
+    .await
+    .unwrap();
+  // 再次提交相同默认账号不应重复产生 SetRouteSsoAccount 写入
+  let snap = snapshot::load(&s.db).await.unwrap();
+  let replay = planner::make_plan_inner(&s, req, snap, true, true)
+    .await
+    .unwrap();
+  assert!(
+    !replay
+      .writes
+      .iter()
+      .any(|w| matches!(w, db::Write::SetRouteSsoAccount { .. }))
+  );
 }

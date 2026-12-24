@@ -292,7 +292,8 @@ fn collect_watch_servers(
       | Write::Delete { kind, name } => {
         (kind.as_str(), name.as_str())
       }
-      Write::UpsertSecret { .. } => continue,
+      Write::UpsertSecret { .. }
+      | Write::SetRouteSsoAccount { .. } => continue,
     };
     match kind {
       KIND_SERVER => {

@@ -420,6 +420,8 @@ function DomainDetailContent({
   const account = accounts?.find((a) =>
     a.domains.some((d) => d.hostname === route.spec.hostname && d.is_default),
   );
+  const [pickedAccount, setPickedAccount] = useState<string>("");
+  const activeAccountChoice = pickedAccount || account?.name || "";
   const otherDomainCount = account
     ? account.domains.filter((d) => d.hostname !== route.spec.hostname).length
     : 0;
@@ -969,6 +971,40 @@ function DomainDetailContent({
                     </p>
                   )
                 )}
+                {accounts && accounts.length > 0 && !accountError && (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <div className="min-w-44 max-w-64">
+                      <AppSelect
+                        value={activeAccountChoice}
+                        onValueChange={setPickedAccount}
+                        placeholder="选择默认账号"
+                        options={accounts.map((a) => ({
+                          value: a.name,
+                          label: `${a.name}（${a.username}）`,
+                        }))}
+                      />
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!activeAccountChoice || activeAccountChoice === (account?.name ?? "")}
+                      onClick={() =>
+                        actions.plan({
+                          title: `绑定 ${route.spec.hostname} 的代登录默认账号`,
+                          changes: [
+                            {
+                              op: "upsert_route",
+                              spec: route.spec,
+                              sso_account: activeAccountChoice,
+                            },
+                          ],
+                        })
+                      }
+                    >
+                      {account ? "切换账号" : "绑定账号"}
+                    </Button>
+                  </div>
+                )}
               </>
             )}
             {route.sso_login && (() => {
@@ -1487,7 +1523,13 @@ function DomainDetailContent({
                 {[...testResult.steps, ...(testResult.check ? [testResult.check] : [])].map(
                   (step, i) => (
                     <Row key={i} className="flex-wrap break-all">
-                      <span>{step.method === "SCRIPT" ? "脚本" : `${step.method} ${step.path}`}</span>
+                      <span>
+                        {step.method === "SCRIPT"
+                          ? "脚本"
+                          : step.name
+                            ? `${step.name}（${step.method} ${step.path}）`
+                            : `${step.method} ${step.path}`}
+                      </span>
                       <span>{step.method === "SCRIPT" ? (step.error ? "失败" : "成功") : step.status ?? "未响应"}</span>
                       <span>{step.ms}ms</span>
                       {step.error && <span className="text-destructive">{step.error}</span>}

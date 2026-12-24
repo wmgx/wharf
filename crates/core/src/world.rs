@@ -1218,6 +1218,7 @@ impl World {
       changes.push(Change::UpsertRoute {
         spec: spec.clone(),
         basic_auth: None,
+        sso_account: None,
       });
     }
     let mut seen_dns = BTreeSet::new();
@@ -4641,6 +4642,7 @@ mod tests {
     let upsert = |spec| Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     };
     assert!(
       w.apply_changes(&[upsert(RouteSpec {
@@ -5354,6 +5356,7 @@ services:
     w.apply_changes(&[Change::UpsertRoute {
       spec: route,
       basic_auth: None,
+      sso_account: None,
     }])
     .unwrap();
     assert!(
@@ -5689,6 +5692,7 @@ services:
         }))
         .unwrap(),
         basic_auth: None,
+        sso_account: None,
       },
     ])
     .unwrap();
@@ -5738,6 +5742,7 @@ services:
           ..Default::default()
         },
         basic_auth: None,
+        sso_account: None,
       },
     ])
     .unwrap();
@@ -5787,6 +5792,7 @@ services:
     w.apply_changes(&[Change::UpsertRoute {
       spec: up.clone(),
       basic_auth: None,
+      sso_account: None,
     }])
     .unwrap();
     w.validate().unwrap();
@@ -5794,6 +5800,7 @@ services:
     w.apply_changes(&[Change::UpsertRoute {
       spec: up,
       basic_auth: None,
+      sso_account: None,
     }])
     .unwrap();
     let err = w.validate().unwrap_err();
@@ -5875,6 +5882,7 @@ services:
       Change::UpsertRoute {
         spec: route("same"),
         basic_auth: None,
+        sso_account: None,
       },
     ])
     .unwrap();
@@ -5883,6 +5891,7 @@ services:
     w.apply_changes(&[Change::UpsertRoute {
       spec: route("spare"),
       basic_auth: None,
+      sso_account: None,
     }])
     .unwrap();
     w.validate().unwrap();
@@ -5990,7 +5999,7 @@ services:
         version: 1,
       },
     );
-    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"gate","skip_paths":["/api"]}})).unwrap(),basic_auth:None}]).unwrap();
+    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"gate","skip_paths":["/api"]}})).unwrap(),basic_auth:None,sso_account:None}]).unwrap();
     w.validate().unwrap();
     w.routes.get_mut("a.example.com").unwrap().spec.auth = true;
     assert!(w.validate().unwrap_err().message.contains("只能开一个"));
@@ -6033,7 +6042,7 @@ services:
         version: 1,
       },
     );
-    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"header"}})).unwrap(),basic_auth:None}]).unwrap();
+    w.apply_changes(&[Change::UpsertGateway{name:"edge".into(),spec:serde_json::from_value(json!({"kind":"caddy","server":"s1","default":true})).unwrap()},Change::UpsertRoute{spec:serde_json::from_value(json!({"hostname":"a.example.com","upstream":"127.0.0.1:8080","sso":{"mode":"header"}})).unwrap(),basic_auth:None,sso_account:None}]).unwrap();
     w.validate().unwrap();
     let sso = w
       .routes
@@ -6121,6 +6130,7 @@ services:
         }))
         .unwrap(),
         basic_auth: None,
+        sso_account: None,
       },
     ])
     .unwrap();
@@ -6200,6 +6210,7 @@ services:
           }))
           .unwrap(),
           basic_auth: None,
+          sso_account: None,
         }])
         .is_err()
     );
@@ -6243,6 +6254,7 @@ services:
           }))
           .unwrap(),
           basic_auth: None,
+          sso_account: None,
         },
         Change::UpsertRoute {
           spec: serde_json::from_value(json!({
@@ -6252,6 +6264,7 @@ services:
           }))
           .unwrap(),
           basic_auth: None,
+          sso_account: None,
         },
       ])
       .unwrap();

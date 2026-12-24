@@ -3468,6 +3468,8 @@ pub struct AppAccountDomain {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SsoStepResult {
   pub number: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
   pub method: String,
   pub path: String,
   pub status: Option<u16>,

@@ -986,6 +986,11 @@ pub enum Write {
     name: String,
     value: String,
   },
+  /// 原子绑定域名代登录默认应用账号。
+  SetRouteSsoAccount {
+    hostname: String,
+    account: String,
+  },
 }
 
 pub fn apply_write(
@@ -1143,6 +1148,9 @@ pub fn apply_write_with_key(
         ApiError::internal("缺少主密钥，无法写入密钥")
       })?;
       key.put_secret(conn, name, value, now, true)
+    }
+    Write::SetRouteSsoAccount { hostname, account } => {
+      crate::app_accounts::set_default_link(conn, hostname, account)
     }
   }
 }

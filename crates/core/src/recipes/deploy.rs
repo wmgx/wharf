@@ -125,6 +125,7 @@ pub(crate) async fn run(
     changes.push(Change::UpsertRoute {
       spec: route,
       basic_auth: None,
+      sso_account: None,
     });
   } else if !view.spec.routes.is_empty() {
     deploy_warnings.push(

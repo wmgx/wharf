@@ -2659,6 +2659,9 @@ pub enum RouteCmd {
     /// 代登录的 YAML 或 JSON 文件，steps 或 script 二选一。- 从标准输入读。entry 指定代登录后跳到的路径，例如 /ghost/。
     #[arg(long, requires = "mode")]
     file: Option<String>,
+    /// 绑定代登录默认应用账号（mode=login 且配置了 use_account 时可用，随本次计划原子生效）。
+    #[arg(long)]
+    account: Option<String>,
     /// 公开站点（如博客）：不加门禁，访客照常访问。login 方式由主人打开 https://<域名>/_wharf/login 代登录进后台；oidc 方式由应用自己决定哪里要登录。只能配 login 或 oidc。
     #[arg(long, requires = "mode")]
     public: bool,

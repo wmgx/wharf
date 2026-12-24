@@ -355,6 +355,7 @@ fn build_import_change(
     return Ok(Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     });
   }
   let content = if follow_server {
