@@ -243,50 +243,52 @@ pub(crate) fn purge_ban_row(
   Ok((parse_scope_kind(&kind_str), target))
 }
 
+struct StoredBanRow {
+  cidr: String,
+  kind_str: String,
+  scope_target: String,
+  reason: String,
+  actor: String,
+  created_at: i64,
+  expires_at: Option<i64>,
+  stored_ttl: Option<i64>,
+}
+
 pub(crate) fn enable_ban_row(
   c: &Connection,
   id: &str,
   now: i64,
 ) -> Result<IpBanView, ApiError> {
-  let row: Option<(
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    Option<i64>,
-    Option<i64>,
-  )> = c
+  let row = c
     .query_row(
       "SELECT cidr, scope_kind, scope_target, reason, actor, created_at, expires_at, ttl_secs
        FROM ip_bans WHERE id = ?1",
       [id],
       |r| {
-        Ok((
-          r.get(0)?,
-          r.get(1)?,
-          r.get(2)?,
-          r.get(3)?,
-          r.get(4)?,
-          r.get(5)?,
-          r.get(6)?,
-          r.get(7)?,
-        ))
+        Ok(StoredBanRow {
+          cidr: r.get(0)?,
+          kind_str: r.get(1)?,
+          scope_target: r.get(2)?,
+          reason: r.get(3)?,
+          actor: r.get(4)?,
+          created_at: r.get(5)?,
+          expires_at: r.get(6)?,
+          stored_ttl: r.get(7)?,
+        })
       },
     )
     .optional()
     .map_err(sql_err)?;
-  let Some((
+  let Some(StoredBanRow {
     cidr,
     kind_str,
     scope_target,
     reason,
     actor,
-    old_created,
-    old_expires,
+    created_at: old_created,
+    expires_at: old_expires,
     stored_ttl,
-  )) = row
+  }) = row
   else {
     return Err(ApiError::not_found(format!("封禁记录 {id} 不存在")));
   };
@@ -345,50 +347,52 @@ pub(crate) fn purge_lease_row(
   Ok(())
 }
 
+struct StoredLeaseRow {
+  cidr: String,
+  kind_str: String,
+  target_key: String,
+  actor: String,
+  note: String,
+  created_at: i64,
+  expires_at: i64,
+  stored_ttl: Option<i64>,
+}
+
 pub(crate) fn enable_lease_row(
   c: &Connection,
   id: &str,
   now: i64,
 ) -> Result<AllowLeaseView, ApiError> {
-  let row: Option<(
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    Option<i64>,
-  )> = c
+  let row = c
     .query_row(
       "SELECT cidr, target_kind, target_key, actor, note, created_at, expires_at, ttl_secs
        FROM ip_allow_leases WHERE id = ?1",
       [id],
       |r| {
-        Ok((
-          r.get(0)?,
-          r.get(1)?,
-          r.get(2)?,
-          r.get(3)?,
-          r.get(4)?,
-          r.get(5)?,
-          r.get(6)?,
-          r.get(7)?,
-        ))
+        Ok(StoredLeaseRow {
+          cidr: r.get(0)?,
+          kind_str: r.get(1)?,
+          target_key: r.get(2)?,
+          actor: r.get(3)?,
+          note: r.get(4)?,
+          created_at: r.get(5)?,
+          expires_at: r.get(6)?,
+          stored_ttl: r.get(7)?,
+        })
       },
     )
     .optional()
     .map_err(sql_err)?;
-  let Some((
+  let Some(StoredLeaseRow {
     cidr,
     kind_str,
     target_key,
     actor,
     note,
-    old_created,
-    old_expires,
+    created_at: old_created,
+    expires_at: old_expires,
     stored_ttl,
-  )) = row
+  }) = row
   else {
     return Err(ApiError::not_found(format!("放行记录 {id} 不存在")));
   };

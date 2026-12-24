@@ -6098,11 +6098,11 @@ async fn security_headers_and_atomic_route_basic_auth_plan() {
 
 #[tokio::test]
 async fn plan_and_apply_route_sso_account_atomically() {
-  let s = test_state().await;
+  let s = crate::rules::tests::test_state();
   s.db
     .call_credentials(|c, key| {
       for (kind, name, spec) in [
-        ("server", "s1", json!({})),
+        ("server", "s1", json!({"public_ip": "203.0.113.10"})),
         (
           "gateway",
           "edge",
