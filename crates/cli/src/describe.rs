@@ -1501,7 +1501,7 @@ mod view_meta_tests {
       ("wharf ops notify target set", "admin", "notify_target"),
       ("wharf ops notify target test", "admin", "notify_test"),
       ("wharf route ban enable", "admin", "ip_ban_created"),
-      ("wharf allow-me enable", "admin", "allow_me_result"),
+      ("wharf route allow-me enable", "admin", "allow_me_result"),
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),
