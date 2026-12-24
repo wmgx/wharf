@@ -101,15 +101,11 @@ export function AddRoute({ service: fixed, open, onClose, onRedirect }: { servic
               设为主域名
             </label>
           )}
-          <details>
-            <summary className="cursor-pointer text-sm text-muted-foreground">更多</summary>
-            <label className="mt-3 flex cursor-pointer items-center gap-2.5 text-sm">
-              <Checkbox checked={tunnel} onCheckedChange={(v) => setTunnel(v === true)} />
-              总是走反向隧道
-              <span className="text-xs text-muted-foreground">默认自动：能直连就直连</span>
-            </label>
-
-          </details>
+          <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+            <Checkbox checked={tunnel} onCheckedChange={(v) => setTunnel(v === true)} />
+            总是走反向隧道
+            <span className="text-xs text-muted-foreground">默认自动：能直连就直连</span>
+          </label>
         </div>
         <DialogFooter className={onRedirect ? "sm:justify-between" : undefined}>
           {onRedirect && (

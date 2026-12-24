@@ -870,27 +870,22 @@ export function ServiceNewDialog({
                 </Field>
 
                 {kind !== "compose" && (
-                  <details open={lan !== undefined} className="space-y-2 text-body">
-                    <summary className="cursor-pointer text-muted-foreground">
-                      局域网绑定 · {lan == null ? "继承服务器" : lan ? "启用" : "关闭"}
-                    </summary>
-                    <Field label="局域网绑定" htmlFor="new-svc-lan">
-                      <AppSelect
-                        id="new-svc-lan"
-                        ariaLabel="局域网绑定"
-                        className="w-full sm:w-64"
-                        value={lan === undefined ? "__inherit__" : String(lan)}
-                        onValueChange={(v) =>
-                          setLan(v === "__inherit__" ? undefined : v === "true")
-                        }
-                        options={[
-                          { value: "__inherit__", label: "继承服务器" },
-                          { value: "true", label: "启用" },
-                          { value: "false", label: "关闭" },
-                        ]}
-                      />
-                    </Field>
-                  </details>
+                  <Field label="局域网绑定" htmlFor="new-svc-lan">
+                    <AppSelect
+                      id="new-svc-lan"
+                      ariaLabel="局域网绑定"
+                      className="w-full sm:w-64"
+                      value={lan === undefined ? "__inherit__" : String(lan)}
+                      onValueChange={(v) =>
+                        setLan(v === "__inherit__" ? undefined : v === "true")
+                      }
+                      options={[
+                        { value: "__inherit__", label: "继承服务器" },
+                        { value: "true", label: "启用" },
+                        { value: "false", label: "关闭" },
+                      ]}
+                    />
+                  </Field>
                 )}
 
                 {multiCompose && (

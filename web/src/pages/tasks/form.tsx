@@ -618,33 +618,28 @@ export const TaskForm = forwardRef<
         </Field>
       )}
       {(kind === "container" || kind === "script") && (
-        <details open={task && (env || mounts) ? true : undefined}>
-          <summary className="cursor-pointer text-body">
-            {kind === "script" ? "环境变量" : "环境变量和挂载"}
-          </summary>
-          <div className="mt-3 grid gap-4 sm:grid-cols-2">
-            <Field label="环境变量" htmlFor="task-env">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="环境变量" htmlFor="task-env">
+            <Textarea
+              id="task-env"
+              value={env}
+              onChange={(e) => setEnv(e.target.value)}
+              className="min-h-16 font-mono text-xs"
+              placeholder="KEY=VALUE"
+            />
+          </Field>
+          {kind === "container" && (
+            <Field label="挂载" htmlFor="task-mounts">
               <Textarea
-                id="task-env"
-                value={env}
-                onChange={(e) => setEnv(e.target.value)}
+                id="task-mounts"
+                value={mounts}
+                onChange={(e) => setMounts(e.target.value)}
                 className="min-h-16 font-mono text-xs"
-                placeholder="KEY=VALUE"
+                placeholder="/srv/app:/data:ro"
               />
             </Field>
-            {kind === "container" && (
-              <Field label="挂载" htmlFor="task-mounts">
-                <Textarea
-                  id="task-mounts"
-                  value={mounts}
-                  onChange={(e) => setMounts(e.target.value)}
-                  className="min-h-16 font-mono text-xs"
-                  placeholder="/srv/app:/data:ro"
-                />
-              </Field>
-            )}
-          </div>
-        </details>
+          )}
+        </div>
       )}
     </div>
   );
@@ -1013,88 +1008,74 @@ export const TaskForm = forwardRef<
             失败时通知
           </label>
         </div>
-        <details
-          className="mt-4 rounded-lg border px-3.5 py-2.5 text-sm"
-          open={
-            Boolean(
-              useEgress ||
-                notifyOnChange ||
-                warnIfEmpty ||
-                expectOutput ||
-                artifactsMaxMb ||
-                artifactsKeep,
-            ) || undefined
-          }
-        >
-          <summary className="cursor-pointer font-medium">高级选项</summary>
-          <div className="mt-3 grid gap-3">
-            <div className="flex flex-wrap gap-4">
+        <SectionTitle>高级选项</SectionTitle>
+        <div className="grid gap-3 text-sm">
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-2">
+              <Checkbox
+                checked={notifyOnChange}
+                onCheckedChange={(v) => setNotifyOnChange(!!v)}
+              />
+              仅输出变化时通知
+            </label>
+            <label className="flex items-center gap-2">
+              <Checkbox
+                checked={warnIfEmpty}
+                onCheckedChange={(v) => setWarnIfEmpty(!!v)}
+              />
+              输出为空时告警
+            </label>
+            {kind !== "ping" && kind !== "host" && (
               <label className="flex items-center gap-2">
                 <Checkbox
-                  checked={notifyOnChange}
-                  onCheckedChange={(v) => setNotifyOnChange(!!v)}
+                  checked={useEgress}
+                  onCheckedChange={(v) => setUseEgress(!!v)}
                 />
-                仅输出变化时通知
+                走服务器出口出网
               </label>
-              <label className="flex items-center gap-2">
-                <Checkbox
-                  checked={warnIfEmpty}
-                  onCheckedChange={(v) => setWarnIfEmpty(!!v)}
-                />
-                输出为空时告警
-              </label>
-              {kind !== "ping" && kind !== "host" && (
-                <label className="flex items-center gap-2">
-                  <Checkbox
-                    checked={useEgress}
-                    onCheckedChange={(v) => setUseEgress(!!v)}
-                  />
-                  走服务器出口出网
-                </label>
-              )}
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="期望输出" htmlFor="task-expect">
-                <Input
-                  id="task-expect"
-                  value={expectOutput}
-                  onChange={(e) => setExpectOutput(e.target.value)}
-                  className="font-mono text-xs"
-                  placeholder="留空不校验"
-                />
-              </Field>
-              <div className="flex items-end pb-2">
-                <label className="flex items-center gap-2">
-                  <Checkbox
-                    checked={expectRegex}
-                    onCheckedChange={(v) => setExpectRegex(!!v)}
-                  />
-                  期望输出按正则匹配
-                </label>
-              </div>
-              <Field label="产物大小上限 (MB)" htmlFor="task-art-mb">
-                <Input
-                  id="task-art-mb"
-                  inputMode="numeric"
-                  value={artifactsMaxMb}
-                  onChange={(e) =>
-                    setArtifactsMaxMb(e.target.value.replace(/\D/g, ""))
-                  }
-                />
-              </Field>
-              <Field label="保留产物份数" htmlFor="task-art-keep">
-                <Input
-                  id="task-art-keep"
-                  inputMode="numeric"
-                  value={artifactsKeep}
-                  onChange={(e) =>
-                    setArtifactsKeep(e.target.value.replace(/\D/g, ""))
-                  }
-                />
-              </Field>
-            </div>
+            )}
           </div>
-        </details>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="期望输出" htmlFor="task-expect">
+              <Input
+                id="task-expect"
+                value={expectOutput}
+                onChange={(e) => setExpectOutput(e.target.value)}
+                className="font-mono text-xs"
+                placeholder="留空不校验"
+              />
+            </Field>
+            <div className="flex items-end pb-2">
+              <label className="flex items-center gap-2">
+                <Checkbox
+                  checked={expectRegex}
+                  onCheckedChange={(v) => setExpectRegex(!!v)}
+                />
+                期望输出按正则匹配
+              </label>
+            </div>
+            <Field label="产物大小上限 (MB)" htmlFor="task-art-mb">
+              <Input
+                id="task-art-mb"
+                inputMode="numeric"
+                value={artifactsMaxMb}
+                onChange={(e) =>
+                  setArtifactsMaxMb(e.target.value.replace(/\D/g, ""))
+                }
+              />
+            </Field>
+            <Field label="保留产物份数" htmlFor="task-art-keep">
+              <Input
+                id="task-art-keep"
+                inputMode="numeric"
+                value={artifactsKeep}
+                onChange={(e) =>
+                  setArtifactsKeep(e.target.value.replace(/\D/g, ""))
+                }
+              />
+            </Field>
+          </div>
+        </div>
       </div>
       <div className="shrink-0 border-t px-5 py-3">
         <ErrorNote error={error} />
