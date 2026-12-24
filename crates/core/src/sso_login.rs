@@ -1853,7 +1853,7 @@ mod tests {
           "path": "/api/login",
           "extract": [{"from": "cookie", "name": "sid", "cookie": "sid"}]
         }],
-        "write": [{"to": "cookie", "name": "sid", "value": "{{sid}}"}]
+        "write": [{"cookie": {"name": "sid", "value": "{{sid}}"}}]
       }
     }))
     .unwrap();

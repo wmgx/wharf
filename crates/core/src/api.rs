@@ -6147,7 +6147,7 @@ async fn plan_and_apply_route_sso_account_atomically() {
             "form": {"u": "{{account.username}}", "p": "{{account.password}}"},
             "extract": [{"from": "cookie", "name": "sid", "cookie": "sid"}]
           }],
-          "write": [{"to": "cookie", "name": "sid", "value": "{{sid}}"}]
+          "write": [{"cookie": {"name": "sid", "value": "{{sid}}"}}]
         }
       }
     }))
