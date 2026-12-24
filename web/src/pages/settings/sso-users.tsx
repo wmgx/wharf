@@ -299,7 +299,7 @@ export function SsoUsers({
             key: "state",
             header: "状态",
             cell: (u) => (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
                 <StatusBadge tone={u.enabled ? "ok" : "idle"} text={u.enabled ? "正常" : "已停用"} />
                 <StatusBadge
                   tone={u.totp_enabled ? "ok" : "idle"}
@@ -311,28 +311,32 @@ export function SsoUsers({
           {
             key: "scope",
             header: "授权范围",
-            cell: (u) => (
-              <div className="text-xs text-muted-foreground">
-                <div>OIDC {(u.allowed_oidc_clients ?? []).length} 个 · 门禁 {(u.allowed_routes ?? []).length} 个</div>
-                {((u.allowed_oidc_clients ?? []).length > 0 || (u.allowed_routes ?? []).length > 0) && (
-                  <div className="truncate font-mono">
-                    {[...(u.allowed_oidc_clients ?? []), ...(u.allowed_routes ?? [])].slice(0, 3).join("、")}
-                  </div>
-                )}
-              </div>
-            ),
+            cell: (u) => {
+              const all = [...(u.allowed_oidc_clients ?? []), ...(u.allowed_routes ?? [])];
+              return (
+                <div className="max-w-md text-xs text-muted-foreground">
+                  <div>OIDC {(u.allowed_oidc_clients ?? []).length} 个 · 门禁 {(u.allowed_routes ?? []).length} 个</div>
+                  {all.length > 0 && (
+                    <div className="truncate font-mono">
+                      {all.length <= 3 ? all.join("、") : `${all.slice(0, 3).join("、")} 等`}
+                    </div>
+                  )}
+                </div>
+              );
+            },
           },
           {
             key: "sessions",
             header: "活跃会话",
-            cell: (u) => <span className="font-mono text-xs">{u.active_sessions ?? 0}</span>,
+            cell: (u) => <span className="font-mono text-xs tabular-nums whitespace-nowrap">{u.active_sessions ?? 0}</span>,
           },
           {
             key: "ops",
             header: "",
             right: true,
+            bare: true,
             cell: (u) => (
-              <div className="flex flex-wrap justify-end gap-1">
+              <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                 <Button type="button" variant="outline" size="xs" onClick={() => openEdit(u)}>
                   编辑
                 </Button>
