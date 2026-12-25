@@ -614,7 +614,11 @@ pub fn require_plan_request(
       Change::UpsertVar { name, .. } | Change::RemoveVar { name } => {
         Some(format!("var/{name}"))
       }
-      Change::UpsertRoute { spec, basic_auth } => {
+      Change::UpsertRoute {
+        spec,
+        basic_auth,
+        sso_account,
+      } => {
         if basic_auth.is_some() {
           let host =
             crate::world::normalize_route_hostname(&spec.hostname)?;
@@ -622,6 +626,8 @@ pub fn require_plan_request(
             "secret/{}",
             crate::render::route_auth_secret(&host)
           ))
+        } else if let Some(account) = sso_account {
+          Some(format!("app_account/{account}"))
         } else {
           upsert_route(spec)?
         }
@@ -994,6 +1000,7 @@ mod tests {
           changes: vec![Change::UpsertRoute {
             spec: spec.clone(),
             basic_auth: None,
+            sso_account: None,
           }],
           ..Default::default()
         },

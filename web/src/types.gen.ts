@@ -305,6 +305,10 @@ export interface AlertPatch {
    */
   mute_minutes?: number | null;
   reset: boolean;
+  /**
+   * 绑定的通知对象 ID 列表；空数组表示清空绑定、恢复发往全部启用对象。
+   */
+  targets?: string[] | null;
   threshold?: number | null;
 }
 
@@ -356,6 +360,10 @@ export interface AlertRuleView {
    * `<`、`>`、`>=`。
    */
   op: string;
+  /**
+   * 绑定的通知对象 ID 列表（空表示发往全部启用的通知对象）。
+   */
+  targets?: string[];
   threshold: number;
   /**
    * 阈值是不是有意义可改（`online < 1` 这种就不让改）。
@@ -412,12 +420,15 @@ export interface AllowLeaseView {
   actor?: string;
   cidr: string;
   created_at: number;
+  disabled: boolean;
+  disabled_at?: number | null;
   expired: boolean;
   expires_at: number;
   id: string;
   note?: string;
   target_key: string;
   target_kind: AllowLeaseTargetKind;
+  ttl_secs?: number | null;
 }
 
 /**
@@ -962,6 +973,10 @@ export type Change = {
   basic_auth?: string | null;
   op: "upsert_route";
   spec: RouteSpec;
+  /**
+   * 随路由改动原子绑定该域名的代登录默认应用账号（需开启 `sso.mode=login` 且 `use_account=true`）。
+   */
+  sso_account?: string | null;
 } | {
   hostname: string;
   op: "remove_route";
@@ -2353,6 +2368,16 @@ export interface IpBanCreateResult {
 }
 
 /**
+ * 重新启用已停用或已过期的来源 IP 封禁记录。
+ */
+export interface IpBanEnableRequest {
+  /**
+   * 允许重新封禁包含当前调用方 IP 的网段（默认拦截防自锁）。
+   */
+  force: boolean;
+}
+
+/**
  * 创建来源 IP/CIDR 封禁请求。
  */
 export interface IpBanRequest {
@@ -2382,12 +2407,15 @@ export interface IpBanView {
   actor?: string;
   cidr: string;
   created_at: number;
+  disabled: boolean;
+  disabled_at?: number | null;
   expired: boolean;
   expires_at?: number | null;
   id: string;
   reason?: string;
   scope_kind: IpBanScopeKind;
   scope_target?: string;
+  ttl_secs?: number | null;
 }
 
 export interface Issue {
@@ -2604,6 +2632,10 @@ export interface LoginStep {
   headers?: Record<string, string>;
   json?: unknown;
   method: string;
+  /**
+   * 可选步骤名称，便于配置阅读与测试输出排障。
+   */
+  name?: string | null;
   path: string;
 }
 
@@ -2906,6 +2938,10 @@ export interface NoticeView {
   level: AlertLevel;
   muted_until?: number | null;
   name: string;
+  /**
+   * 绑定的通知对象 ID 列表（空表示发往全部启用的通知对象）。
+   */
+  targets?: string[];
 }
 
 export interface NotifyChannelView {
@@ -2915,6 +2951,62 @@ export interface NotifyChannelView {
   name: string;
   secrets: string[];
   signed: boolean;
+}
+
+/**
+ * 更新命名通知对象请求；凭据字段留空表示保持原密钥不变。
+ */
+export interface NotifyTargetPatch {
+  bot_token?: string | null;
+  chat_id?: string | null;
+  clear_secret: boolean;
+  enabled?: boolean | null;
+  name?: string | null;
+  secret?: string | null;
+  url?: string | null;
+}
+
+/**
+ * 新增命名通知对象请求；凭据由控制面加密写入密钥表，不落明文。
+ */
+export interface NotifyTargetRequest {
+  bot_token?: string | null;
+  chat_id?: string | null;
+  enabled: boolean;
+  id: string;
+  /**
+   * `feishu`、`webhook`、`bark`、`telegram`、`dingtalk`。
+   */
+  kind: string;
+  name: string;
+  secret?: string | null;
+  url?: string | null;
+}
+
+/**
+ * 一个命名通知对象（含内置 `default` 全局默认对象与自定义命名对象）。
+ */
+export interface NotifyTargetView {
+  /**
+   * 绑定了该通知对象的告警规则 / 事件通知 ID。
+   */
+  bound_rules?: string[];
+  builtin: boolean;
+  configured: boolean;
+  created_at?: number | null;
+  enabled: boolean;
+  id: string;
+  /**
+   * `builtin`（全局默认）、`feishu`、`webhook`、`bark`、`telegram`、`dingtalk`。
+   */
+  kind: string;
+  name: string;
+  signed: boolean;
+  /**
+   * 脱敏后的目标摘要（如域名 host 或已配置渠道列表，不含任何密钥或路径）。
+   */
+  summary?: string;
+  updated_at?: number | null;
 }
 
 /**
@@ -4820,6 +4912,7 @@ export interface SsoStepResult {
   extracted: Record<string, number>;
   method: string;
   ms: number;
+  name?: string | null;
   number: number;
   path: string;
   status: number | null;

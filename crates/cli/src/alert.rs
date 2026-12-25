@@ -50,6 +50,12 @@ pub enum AlertCmd {
     mute: Option<u32>,
     #[arg(long, conflicts_with = "mute")]
     unset_mute: bool,
+    /// 绑定通知对象 ID（可重复；如 `--target ops-feishu --target default`）。
+    #[arg(long = "target", conflicts_with = "clear_targets")]
+    target: Vec<String>,
+    /// 清空通知对象绑定（恢复发往全部启用对象）。
+    #[arg(long)]
+    clear_targets: bool,
     /// 恢复默认值。
     #[arg(long)]
     reset: bool,
@@ -293,6 +299,7 @@ fn preview(
         "threshold": r.threshold,
         "for": r.for_n,
         "muted_until": r.muted_until.map(fmt_ms),
+        "targets": r.targets,
       }),
     )
   } else if let Some(c) =
@@ -315,6 +322,7 @@ fn preview(
         "enabled": n.enabled,
         "level": level_text(n.level),
         "muted_until": n.muted_until.map(fmt_ms),
+        "targets": n.targets,
       }),
     )
   } else if let Some(s) =
@@ -363,6 +371,9 @@ fn preview(
   } else if patch.reset {
     after["muted_until"] = json!(inherited_mute.map(fmt_ms));
   }
+  if let Some(targets) = &patch.targets {
+    after["targets"] = json!(targets);
+  }
   crate::preview::show(j, &label, &before, &after)
 }
 
@@ -382,7 +393,7 @@ fn reset_values(
     let defaults = rule.defaults.as_ref()?;
     return Some(
       json!({"enabled": defaults.enabled, "level": level_text(defaults.level),
-      "threshold": defaults.threshold, "for": defaults.for_n, "muted_until": null}),
+      "threshold": defaults.threshold, "for": defaults.for_n, "muted_until": null, "targets": []}),
     );
   }
   let level = now
@@ -391,7 +402,7 @@ fn reset_values(
     .find(|notice| notice.id == id)?
     .default_level?;
   Some(
-    json!({"enabled": true, "level": level_text(level), "muted_until": null}),
+    json!({"enabled": true, "level": level_text(level), "muted_until": null, "targets": []}),
   )
 }
 
@@ -421,8 +432,13 @@ fn print_view(v: &AlertsView) {
   };
   println!("告警规则：");
   for r in &v.rules {
+    let tgt = if r.targets.is_empty() {
+      String::new()
+    } else {
+      format!("  [对象：{}]", r.targets.join(", "))
+    };
     println!(
-      "  {:<22} {:<8} {:<7} {}  {}",
+      "  {:<22} {:<8} {:<7} {}  {}{tgt}",
       r.id,
       state(r.enabled, r.muted_until),
       level_text(r.level),
@@ -464,8 +480,13 @@ fn print_view(v: &AlertsView) {
   }
   println!("事件通知：");
   for n in &v.notices {
+    let tgt = if n.targets.is_empty() {
+      String::new()
+    } else {
+      format!("  [对象：{}]", n.targets.join(", "))
+    };
     println!(
-      "  {:<22} {:<8} {:<7} {}",
+      "  {:<22} {:<8} {:<7} {}{tgt}",
       n.id,
       state(n.enabled, n.muted_until),
       level_text(n.level),
@@ -809,9 +830,18 @@ pub async fn run(
       level,
       mute,
       unset_mute,
+      target,
+      clear_targets,
       reset,
       dry_run,
     } => {
+      let targets_patch = if clear_targets {
+        Some(Vec::new())
+      } else if !target.is_empty() {
+        Some(target)
+      } else {
+        None
+      };
       if !on
         && !off
         && threshold.is_none()
@@ -819,6 +849,7 @@ pub async fn run(
         && level.is_none()
         && mute.is_none()
         && !unset_mute
+        && targets_patch.is_none()
         && !reset
       {
         if dry_run {
@@ -839,6 +870,7 @@ pub async fn run(
         for_n,
         level,
         mute_minutes: mute.or(unset_mute.then_some(0)),
+        targets: targets_patch,
         reset,
       };
       if dry_run {

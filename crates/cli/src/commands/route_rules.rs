@@ -322,6 +322,7 @@ pub(super) async fn run_guard(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -495,6 +496,7 @@ pub(super) async fn run_headers(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -660,6 +662,7 @@ pub(super) async fn run_error_page(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     args.apply,
     j,
@@ -681,6 +684,7 @@ pub(super) async fn run_set_disabled(
     vec![Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }],
     apply,
     j,

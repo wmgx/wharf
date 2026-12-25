@@ -64,6 +64,7 @@ pub(super) fn public_changes(
     changes.push(Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     });
   }
   if !protected {

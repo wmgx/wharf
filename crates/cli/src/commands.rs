@@ -29,6 +29,7 @@ use wharf_api_types::{
     BackupUnlockResult, BackupsView, CheckStatus, DataView,
     DeploymentView, DoctorReport, GatewayView, ImportPreview,
     ImportRequest, JoinInfo, NetworkView, NotifyChannelView,
+    NotifyTargetPatch, NotifyTargetRequest, NotifyTargetView,
     NotifyTestRequest, NotifyTestResult, RestoreRequest,
     RollbackTarget, RouteView, ScriptRuntime, SecretView, ServerView,
     ServiceView, ShellLog, SsoStepResult, SsoTestResult, Status,
@@ -1062,6 +1063,142 @@ async fn dispatch_command(
       } else {
         Err(CliError::Exit(1))
       }
+    }
+    Command::Notify(NotifyCmd::Target(cmd)) => {
+      match cmd {
+        crate::NotifyTargetCmd::List => {
+          let rows: Vec<NotifyTargetView> =
+            c.get("/api/notify/targets").await?;
+          out_quiet(
+            j,
+            &rows,
+            |rows| rows.iter().map(|r| r.id.clone()).collect(),
+            |rows| {
+              for r in rows {
+                let state = if !r.enabled {
+                  "已停用"
+                } else if !r.configured {
+                  "未配置"
+                } else if r.signed {
+                  "启用（已签名）"
+                } else {
+                  "启用"
+                };
+                let bound = if r.bound_rules.is_empty() {
+                  String::new()
+                } else {
+                  format!("  绑定：{}", r.bound_rules.join("、"))
+                };
+                println!(
+                  "{:<18} {:<10} {:<14} {:<16} {}{bound}",
+                  r.id, r.kind, state, r.name, r.summary
+                );
+              }
+            },
+          );
+        }
+        crate::NotifyTargetCmd::Add {
+          id,
+          kind,
+          name,
+          url,
+          secret,
+          bot_token,
+          chat_id,
+          disabled,
+        } => {
+          let req = NotifyTargetRequest {
+            id,
+            name,
+            kind,
+            enabled: !disabled,
+            url,
+            secret,
+            bot_token,
+            chat_id,
+          };
+          let view: NotifyTargetView =
+            c.post("/api/notify/targets", &req).await?;
+          out(j, &view, |v| {
+            println!(
+              "已新增通知对象 {}（{}，{}，{}）",
+              v.id, v.name, v.kind, v.summary
+            );
+          });
+        }
+        crate::NotifyTargetCmd::Set {
+          id,
+          name,
+          on,
+          off,
+          url,
+          secret,
+          clear_secret,
+          bot_token,
+          chat_id,
+        } => {
+          let patch = NotifyTargetPatch {
+            name,
+            enabled: (on || off).then_some(on),
+            url,
+            secret,
+            clear_secret,
+            bot_token,
+            chat_id,
+          };
+          let view: NotifyTargetView = c
+            .put(&format!("/api/notify/targets/{}", seg(&id)), &patch)
+            .await?;
+          out(j, &view, |v| {
+            println!(
+              "已更新通知对象 {}（{}，{}，{}）",
+              v.id,
+              v.name,
+              if v.enabled { "启用" } else { "已停用" },
+              v.summary
+            );
+          });
+        }
+        crate::NotifyTargetCmd::Rm { id } => {
+          let res: Value = c
+            .delete(&format!("/api/notify/targets/{}", seg(&id)))
+            .await?;
+          out(j, &res, |_| println!("已删除通知对象 {id}"));
+        }
+        crate::NotifyTargetCmd::Test { id } => {
+          let res: NotifyTestResult = c
+            .post(
+              &format!("/api/notify/targets/{}/test", seg(&id)),
+              &json!({}),
+            )
+            .await?;
+          out(j, &res, |res| {
+            for ch in &res.channels {
+              if ch.ok {
+                let code = ch
+                  .status
+                  .map(|s| format!(" HTTP {s}"))
+                  .unwrap_or_default();
+                println!(
+                  "{:<18} 成功{code}（{} ms）",
+                  ch.channel, ch.duration_ms
+                );
+              } else {
+                println!(
+                  "{:<18} 失败（{} ms）：{}",
+                  ch.channel,
+                  ch.duration_ms,
+                  ch.error.as_deref().unwrap_or("未知错误")
+                );
+              }
+            }
+          });
+          if !res.ok {
+            return Err(CliError::Exit(1));
+          }
+        }
+      }
+      Ok(())
     }
     Command::Notify(NotifyCmd::Key(cmd)) => {
       match cmd {
@@ -7014,6 +7151,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       let mut plan_changes = vec![Change::UpsertRoute {
         spec,
         basic_auth: None,
+        sso_account: None,
       }];
       if primary || no_primary {
         if target_service.is_empty() {
@@ -7060,6 +7198,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       no_trust_internal,
       header,
       file,
+      account,
       public,
       redirect,
       off,
@@ -7087,10 +7226,16 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       let Some(mode) =
         mode.or_else(|| off.then(|| "off".to_string()))
       else {
-        if has_list_edits || has_extra_edits {
+        if has_list_edits || has_extra_edits || account.is_some() {
           let sso = spec.sso.as_mut().ok_or_else(|| {
             ApiError::invalid("请先用 --mode 设置门禁方式")
           })?;
+          if account.is_some() && sso.mode != SsoMode::Login {
+            return Err(
+              ApiError::invalid("只有 login 方式才能用 --account")
+                .into(),
+            );
+          }
           list_edits::apply_sso_list_edits(
             sso,
             &add_skip,
@@ -7104,6 +7249,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
             vec![Change::UpsertRoute {
               spec,
               basic_auth: None,
+              sso_account: account,
             }],
             apply,
             j,
@@ -7267,6 +7413,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
       };
       if mode == "off" {
         if file.is_some()
+          || account.is_some()
           || !redirect.is_empty()
           || has_list_edits
           || has_extra_edits
@@ -7281,6 +7428,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
           vec![Change::UpsertRoute {
             spec,
             basic_auth: None,
+            sso_account: None,
           }],
           apply,
           j,
@@ -7389,11 +7537,17 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         )?;
         crate::sso_ops::apply_route_sso_extra(sso, &extra)?;
       }
+      if mode != "login" && account.is_some() {
+        return Err(
+          ApiError::invalid("只有 login 方式才能用 --account").into(),
+        );
+      }
       changes(
         c,
         vec![Change::UpsertRoute {
           spec,
           basic_auth: None,
+          sso_account: account,
         }],
         apply,
         j,
@@ -7567,6 +7721,7 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
         vec![Change::UpsertRoute {
           spec,
           basic_auth: None,
+          sso_account: None,
         }],
         apply,
         j,
@@ -7994,19 +8149,23 @@ pub(crate) fn print_sso_test(result: &SsoTestResult) {
 }
 
 fn print_sso_step(label: &str, step: &SsoStepResult) {
+  let heading = match step.name.as_deref().filter(|s| !s.is_empty()) {
+    Some(name) => format!("{label}（{name}）"),
+    None => label.to_string(),
+  };
   if step.method == "SCRIPT" {
     let status = if step.error.is_some() {
       "失败"
     } else {
       "成功"
     };
-    println!("{label}  脚本  {status}  {}ms", step.ms);
+    println!("{heading}  脚本  {status}  {}ms", step.ms);
   } else {
     let status = step
       .status
       .map_or_else(|| "未响应".into(), |code| code.to_string());
     print!(
-      "{label}  {} {}  {status}  {}ms",
+      "{heading}  {} {}  {status}  {}ms",
       step.method, step.path, step.ms
     );
     if !step.extracted.is_empty() {

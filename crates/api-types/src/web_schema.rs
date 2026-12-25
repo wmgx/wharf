@@ -23,6 +23,7 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::ShareView>();
   let _ = generator.subschema_for::<view::IpBanScopeKind>();
   let _ = generator.subschema_for::<view::IpBanView>();
+  let _ = generator.subschema_for::<view::IpBanEnableRequest>();
   let _ = generator.subschema_for::<view::IpBanRequest>();
   let _ = generator.subschema_for::<view::AllowLeaseTargetKind>();
   let _ = generator.subschema_for::<view::AllowLeaseView>();
@@ -190,6 +191,9 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::AlertRuleView>();
   let _ = generator.subschema_for::<view::NoticeView>();
   let _ = generator.subschema_for::<view::NotifyChannelView>();
+  let _ = generator.subschema_for::<view::NotifyTargetView>();
+  let _ = generator.subschema_for::<view::NotifyTargetRequest>();
+  let _ = generator.subschema_for::<view::NotifyTargetPatch>();
   let _ = generator.subschema_for::<view::AlertsView>();
   let _ = generator.subschema_for::<view::AlertPatch>();
   let _ = generator.subschema_for::<view::AuditEntry>();

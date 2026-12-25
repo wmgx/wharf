@@ -74,6 +74,43 @@ pub fn defaults(
     .map_err(sql_err)
 }
 
+pub(crate) fn exists(
+  conn: &Connection,
+  name: &str,
+) -> Result<bool, ApiError> {
+  conn
+    .query_row(
+      "SELECT EXISTS (SELECT 1 FROM app_accounts WHERE name = ?1)",
+      [name],
+      |r| r.get::<_, bool>(0),
+    )
+    .map_err(sql_err)
+}
+
+pub(crate) fn set_default_link(
+  conn: &Connection,
+  hostname: &str,
+  account_name: &str,
+) -> Result<(), ApiError> {
+  if !exists(conn, account_name)? {
+    return Err(missing(account_name));
+  }
+  conn
+    .execute(
+      "UPDATE app_account_domains SET is_default = 0 WHERE hostname = ?1 AND is_default = 1",
+      [hostname],
+    )
+    .map_err(sql_err)?;
+  conn
+    .execute(
+      "INSERT INTO app_account_domains (account, hostname, is_default) VALUES (?1, ?2, 1)
+       ON CONFLICT (account, hostname) DO UPDATE SET is_default = 1",
+      params![account_name, hostname],
+    )
+    .map_err(sql_err)?;
+  Ok(())
+}
+
 fn views(
   conn: &Connection,
   name: Option<&str>,

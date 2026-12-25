@@ -73,7 +73,9 @@ fn write_target(write: &Write) -> Option<(&str, &str, bool)> {
   match write {
     Write::Upsert { kind, name, .. } => Some((kind, name, false)),
     Write::Delete { kind, name } => Some((kind, name, true)),
-    Write::UpsertSecret { .. } => None,
+    Write::UpsertSecret { .. } | Write::SetRouteSsoAccount { .. } => {
+      None
+    }
   }
 }
 
@@ -143,7 +145,15 @@ pub(crate) fn build_record(
   let mut ordered: Vec<(u8, Change, String)> = Vec::new();
   for write in writes {
     let Some((kind, name, is_delete)) = write_target(write) else {
-      non_reversible.push("包含密钥写入，无法自动恢复旧密钥".into());
+      match write {
+        Write::SetRouteSsoAccount { hostname, .. } => {
+          non_reversible.push(format!(
+            "包含域名 {hostname} 的代登录默认账号切换，无法自动恢复原绑定"
+          ));
+        }
+        _ => non_reversible
+          .push("包含密钥写入，无法自动恢复旧密钥".into()),
+      }
       continue;
     };
     match kind {
@@ -229,6 +239,7 @@ pub(crate) fn build_record(
             Change::UpsertRoute {
               spec: row.spec.clone(),
               basic_auth: None,
+              sso_account: None,
             },
             label,
           ));

@@ -662,6 +662,7 @@ async fn scoped_token_isolation_for_dns_api_plan_and_export() {
         "dns": "manual"
       })),
       basic_auth: None,
+      sso_account: None,
     }],
     ..Default::default()
   };

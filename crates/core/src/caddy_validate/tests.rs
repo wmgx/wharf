@@ -492,6 +492,7 @@ fn route_rules_validation_and_injection_guards() {
     w.apply_changes(&[Change::UpsertRoute {
       spec,
       basic_auth: None,
+      sso_account: None,
     }])?;
     w.validate()
   };

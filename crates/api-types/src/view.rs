@@ -2478,6 +2478,9 @@ pub struct AlertRuleView {
   /// 静默到这个时间（毫秒），期间照常判断但不推送。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub muted_until: Option<i64>,
+  /// 绑定的通知对象 ID 列表（空表示发往全部启用的通知对象）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub targets: Vec<String>,
   /// 和内置默认值不同。
   pub customized: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2502,6 +2505,9 @@ pub struct NoticeView {
   pub level: AlertLevel,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub muted_until: Option<i64>,
+  /// 绑定的通知对象 ID 列表（空表示发往全部启用的通知对象）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub targets: Vec<String>,
   #[serde(default)]
   pub customized: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2617,6 +2623,9 @@ pub struct AlertPatch {
   /// 静默多少分钟，0 取消静默。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub mute_minutes: Option<u32>,
+  /// 绑定的通知对象 ID 列表；空数组表示清空绑定、恢复发往全部启用对象。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub targets: Option<Vec<String>>,
   #[serde(default)]
   pub reset: bool,
 }
@@ -2711,6 +2720,76 @@ pub struct NotifyTestResult {
   pub ok: bool,
   #[serde(default)]
   pub channels: Vec<ChannelTestOutcome>,
+}
+
+fn default_notify_target_enabled() -> bool {
+  true
+}
+
+/// 一个命名通知对象（含内置 `default` 全局默认对象与自定义命名对象）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifyTargetView {
+  pub id: String,
+  pub name: String,
+  /// `builtin`（全局默认）、`feishu`、`webhook`、`bark`、`telegram`、`dingtalk`。
+  pub kind: String,
+  #[serde(default)]
+  pub builtin: bool,
+  pub enabled: bool,
+  pub configured: bool,
+  #[serde(default)]
+  pub signed: bool,
+  /// 脱敏后的目标摘要（如域名 host 或已配置渠道列表，不含任何密钥或路径）。
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub summary: String,
+  /// 绑定了该通知对象的告警规则 / 事件通知 ID。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub bound_rules: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub updated_at: Option<i64>,
+}
+
+/// 新增命名通知对象请求；凭据由控制面加密写入密钥表，不落明文。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifyTargetRequest {
+  pub id: String,
+  #[serde(default)]
+  pub name: String,
+  /// `feishu`、`webhook`、`bark`、`telegram`、`dingtalk`。
+  pub kind: String,
+  #[serde(default = "default_notify_target_enabled")]
+  pub enabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bot_token: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub chat_id: Option<String>,
+}
+
+/// 更新命名通知对象请求；凭据字段留空表示保持原密钥不变。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct NotifyTargetPatch {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub enabled: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub secret: Option<String>,
+  #[serde(default)]
+  pub clear_secret: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub bot_token: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub chat_id: Option<String>,
 }
 
 #[derive(
@@ -3468,6 +3547,8 @@ pub struct AppAccountDomain {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SsoStepResult {
   pub number: usize,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
   pub method: String,
   pub path: String,
   pub status: Option<u16>,
@@ -4210,6 +4291,22 @@ pub struct IpBanView {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<i64>,
   pub expired: bool,
+  #[serde(default)]
+  pub disabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disabled_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
+}
+
+/// 重新启用已停用或已过期的来源 IP 封禁记录。
+#[derive(
+  Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
+)]
+pub struct IpBanEnableRequest {
+  /// 允许重新封禁包含当前调用方 IP 的网段（默认拦截防自锁）。
+  #[serde(default)]
+  pub force: bool,
 }
 
 /// 创建来源 IP/CIDR 封禁请求。
@@ -4446,6 +4543,12 @@ pub struct AllowLeaseView {
   pub created_at: i64,
   pub expires_at: i64,
   pub expired: bool,
+  #[serde(default)]
+  pub disabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub disabled_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ttl_secs: Option<u64>,
 }
 
 /// 临时敲门放行请求（`route` 与 `forward` 二选一）。

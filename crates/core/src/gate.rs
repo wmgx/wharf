@@ -280,12 +280,34 @@ pub(crate) fn public_url() -> Option<&'static str> {
   BOOT.get()?.1.as_deref()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+  static TEST_RENDER_CONTEXT: (String, String);
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_render_context<
+  F: std::future::Future,
+>(
+  public: &str,
+  login: &str,
+  fut: F,
+) -> F::Output {
+  TEST_RENDER_CONTEXT
+    .scope((public.to_string(), login.to_string()), fut)
+    .await
+}
+
 pub fn render_context(
   world: &crate::world::World,
   net: &crate::render::Net,
 ) -> (Option<String>, Option<String>) {
   if !world.routes.values().any(|r| r.spec.uses_gate()) {
     return (None, None);
+  }
+  #[cfg(test)]
+  if let Ok(ctx) = TEST_RENDER_CONTEXT.try_with(Clone::clone) {
+    return (Some(ctx.0), Some(ctx.1));
   }
   let Some((port, fallback, _)) = BOOT.get() else {
     return (None, None);

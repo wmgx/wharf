@@ -847,6 +847,7 @@ async fn primary_domain_config_only_validation_and_route_cleanup() {
         ..route_z
       },
       basic_auth: None,
+      sso_account: None,
     }])
     .unwrap();
   retargeted.validate().unwrap();

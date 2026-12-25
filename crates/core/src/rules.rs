@@ -308,6 +308,8 @@ struct Override {
   level: Option<AlertLevel>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   muted_until: Option<i64>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  targets: Vec<String>,
 }
 
 impl Override {
@@ -971,64 +973,64 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     .await;
     return;
   }
-  let (skipped, retries) =
-    match notify::deliver_tracked(state, &event).await {
-      Ok(report) if report.failed.is_empty() => (None, Vec::new()),
-      Ok(report) => {
-        let mut retries = Vec::new();
-        let mut perm_msgs = Vec::new();
-        let mut retry_msgs = Vec::new();
-        for fail in report.failed {
-          let ch = fail.channel.as_str().to_string();
-          if fail.retryable {
-            tracing::warn!(
-              "通知渠道 {ch} 发送失败，等待重试：{}",
-              fail.error.message
-            );
-            retry_msgs.push(format!("{ch}：{}", fail.error.message));
-            retries.push((Some(ch), fail.error.message));
-          } else {
-            tracing::warn!(
-              "通知渠道 {ch} 发送失败：{}",
-              fail.error.message
-            );
-            perm_msgs.push(format!("{ch}：{}", fail.error.message));
-          }
-        }
-        let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
-          Some(format!(
-            "发送失败（重试中）：{}",
-            retry_msgs.join("；")
-          ))
-        } else if !retries.is_empty() {
-          Some(format!(
-            "部分发送失败（部分重试中）：{}",
-            perm_msgs.join("；")
-          ))
-        } else if !report.succeeded.is_empty() {
-          Some(format!("部分发送失败：{}", perm_msgs.join("；")))
+  let (skipped, retries) = match notify::deliver_tracked_to_targets(
+    state, &event, &o.targets,
+  )
+  .await
+  {
+    Ok(report) if report.failed.is_empty() => (None, Vec::new()),
+    Ok(report) => {
+      let mut retries = Vec::new();
+      let mut perm_msgs = Vec::new();
+      let mut retry_msgs = Vec::new();
+      for fail in report.failed {
+        let ch = fail.retry_key;
+        if fail.retryable {
+          tracing::warn!(
+            "通知渠道 {ch} 发送失败，等待重试：{}",
+            fail.error.message
+          );
+          retry_msgs.push(format!("{ch}：{}", fail.error.message));
+          retries.push((Some(ch), fail.error.message));
         } else {
-          Some(format!("发送失败：{}", perm_msgs.join("；")))
-        };
-        (skipped, retries)
+          tracing::warn!(
+            "通知渠道 {ch} 发送失败：{}",
+            fail.error.message
+          );
+          perm_msgs.push(format!("{ch}：{}", fail.error.message));
+        }
       }
-      Err(notify::SendErr::Retryable(e)) => {
-        tracing::warn!("发送通知失败，等待重试：{}", e.message);
-        (
-          Some(format!("发送失败（重试中）：{}", e.message)),
-          vec![(None, e.message)],
-        )
-      }
-      Err(notify::SendErr::Permanent(e))
-        if e.code == wharf_api_types::ErrorCode::NotFound =>
-      {
-        (Some("没有配置通知渠道".into()), Vec::new())
-      }
-      Err(notify::SendErr::Permanent(e)) => {
-        tracing::warn!("发送通知失败：{}", e.message);
-        (Some(format!("发送失败：{}", e.message)), Vec::new())
-      }
-    };
+      let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
+        Some(format!("发送失败（重试中）：{}", retry_msgs.join("；")))
+      } else if !retries.is_empty() {
+        Some(format!(
+          "部分发送失败（部分重试中）：{}",
+          perm_msgs.join("；")
+        ))
+      } else if !report.succeeded.is_empty() {
+        Some(format!("部分发送失败：{}", perm_msgs.join("；")))
+      } else {
+        Some(format!("发送失败：{}", perm_msgs.join("；")))
+      };
+      (skipped, retries)
+    }
+    Err(notify::SendErr::Retryable(e)) => {
+      tracing::warn!("发送通知失败，等待重试：{}", e.message);
+      (
+        Some(format!("发送失败（重试中）：{}", e.message)),
+        vec![(None, e.message)],
+      )
+    }
+    Err(notify::SendErr::Permanent(e))
+      if e.code == wharf_api_types::ErrorCode::NotFound =>
+    {
+      (Some("没有配置通知渠道".into()), Vec::new())
+    }
+    Err(notify::SendErr::Permanent(e)) => {
+      tracing::warn!("发送通知失败：{}", e.message);
+      (Some(format!("发送失败：{}", e.message)), Vec::new())
+    }
+  };
   if tracked
     && !ok
     && let Some(subj) = subject

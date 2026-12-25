@@ -248,9 +248,10 @@ export function AutoBanPanel({
       bare: true,
       cell: (ev) => {
         const activeBan = ev.ban_id
-          ? bans.find((b) => b.id === ev.ban_id && !b.expired)
+          ? bans.find((b) => b.id === ev.ban_id && !b.disabled && !b.expired)
           : bans.find(
               (b) =>
+                !b.disabled &&
                 !b.expired &&
                 (b.cidr === ev.ip ||
                   b.cidr === `${ev.ip}/32` ||

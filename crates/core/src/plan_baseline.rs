@@ -359,6 +359,10 @@ impl BaselineScope {
         self.inputs.secrets.insert(name.clone());
         return Some(());
       }
+      Write::SetRouteSsoAccount { hostname, .. } => {
+        self.add("route", hostname);
+        return Some(());
+      }
     };
     self.add(kind, name);
     let current = &snap.world;

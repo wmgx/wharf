@@ -7,7 +7,7 @@ use wharf_api_types::{
     AllowLeaseView, AllowMeRequest, AllowMeResult, AutoBanConfig,
     AutoBanMode, AutoBanScopePolicy, AutoBanView,
     AutoBanWhitelistRequest, IpAclSyncResult, IpBanCreateResult,
-    IpBanRequest, IpBanScopeKind, IpBanView,
+    IpBanEnableRequest, IpBanRequest, IpBanScopeKind, IpBanView,
   },
 };
 
@@ -65,8 +65,20 @@ pub enum RouteBanCmd {
     #[arg(long)]
     force: bool,
   },
-  /// 解除指定编号的封禁记录（自动热重载受影响在线网关）。
-  Rm { id: String },
+  /// 停用或彻底删除指定编号的封禁记录（默认软停用保留，加 --purge 彻底删除）。
+  Rm {
+    id: String,
+    /// 彻底删除该记录（默认仅软停用保留，可随时用 enable 按原时长恢复）。
+    #[arg(long)]
+    purge: bool,
+  },
+  /// 按原时长重新启用已停用或已过期的封禁记录。
+  Enable {
+    id: String,
+    /// 允许封禁包含当前调用方来源 IP 的网段。
+    #[arg(long)]
+    force: bool,
+  },
   /// 查看或配置自动封禁策略与白名单。
   #[command(subcommand)]
   Auto(AutoBanCmd),
@@ -149,11 +161,19 @@ pub(super) async fn run_ban(
             .expires_at
             .map(|ms| format!("{ms}"))
             .unwrap_or_else(|| "永久".into());
+          let state = if row.disabled {
+            "已停用"
+          } else if row.expired {
+            "已过期"
+          } else {
+            "生效中"
+          };
           println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             row.id,
             row.cidr,
             scope,
+            state,
             exp,
             if row.reason.is_empty() {
               "-"
@@ -206,12 +226,42 @@ pub(super) async fn run_ban(
         }
       });
     }
-    RouteBanCmd::Rm { id } => {
-      let res: IpAclSyncResult =
-        c.delete(&format!("/api/ip-acl/bans/{}", seg(&id))).await?;
+    RouteBanCmd::Rm { id, purge } => {
+      let path = if purge {
+        format!("/api/ip-acl/bans/{}?purge=true", seg(&id))
+      } else {
+        format!("/api/ip-acl/bans/{}", seg(&id))
+      };
+      let res: IpAclSyncResult = c.delete(&path).await?;
       out(j, &res, |r| {
         println!(
-          "已解除封禁 {id}，已同步网关：{}",
+          "{} {id}，已同步网关：{}",
+          if purge {
+            "已彻底删除封禁"
+          } else {
+            "已停用封禁"
+          },
+          if r.synced_gateways.is_empty() {
+            "无".into()
+          } else {
+            r.synced_gateways.join("、")
+          }
+        );
+        for w in &r.sync_warnings {
+          eprintln!("注意：{w}");
+        }
+      });
+    }
+    RouteBanCmd::Enable { id, force } => {
+      let req = IpBanEnableRequest { force };
+      let res: IpBanCreateResult = c
+        .post(&format!("/api/ip-acl/bans/{}/enable", seg(&id)), &req)
+        .await?;
+      out(j, &res, |r| {
+        println!(
+          "已重新启用封禁 {}（编号 {}），已同步网关：{}",
+          r.ban.cidr,
+          r.ban.id,
           if r.synced_gateways.is_empty() {
             "无".into()
           } else {
@@ -407,8 +457,15 @@ async fn run_auto_ban(
 pub enum AllowMeCmd {
   /// 列出全部临时敲门放行租约。
   List,
-  /// 立即撤销指定编号的临时放行租约。
-  Rm { id: String },
+  /// 停用或彻底删除指定编号的临时放行租约（默认软停用保留，加 --purge 彻底删除）。
+  Rm {
+    id: String,
+    /// 彻底删除该记录（默认仅软停用保留，可随时用 enable 按原时长恢复）。
+    #[arg(long)]
+    purge: bool,
+  },
+  /// 按原时长重新启用已停用或已过期的临时放行租约。
+  Enable { id: String },
 }
 
 #[derive(Args, Default)]
@@ -439,13 +496,46 @@ pub(super) async fn run_allow_me(
   if let Some(cmd) = cmd {
     match cmd {
       AllowMeCmd::List => return list_leases(c, j).await,
-      AllowMeCmd::Rm { id } => {
-        let res: IpAclSyncResult = c
-          .delete(&format!("/api/ip-acl/leases/{}", seg(&id)))
+      AllowMeCmd::Rm { id, purge } => {
+        let path = if purge {
+          format!("/api/ip-acl/leases/{}?purge=true", seg(&id))
+        } else {
+          format!("/api/ip-acl/leases/{}", seg(&id))
+        };
+        let res: IpAclSyncResult = c.delete(&path).await?;
+        out(j, &res, |r| {
+          println!(
+            "{} {id}，已同步网关：{}",
+            if purge {
+              "已彻底删除临时放行"
+            } else {
+              "已停用临时放行"
+            },
+            if r.synced_gateways.is_empty() {
+              "无".into()
+            } else {
+              r.synced_gateways.join("、")
+            }
+          );
+          for w in &r.sync_warnings {
+            eprintln!("注意：{w}");
+          }
+        });
+        return Ok(());
+      }
+      AllowMeCmd::Enable { id } => {
+        let res: AllowMeResult = c
+          .post(
+            &format!("/api/ip-acl/leases/{}/enable", seg(&id)),
+            &serde_json::json!({}),
+          )
           .await?;
         out(j, &res, |r| {
           println!(
-            "已撤销临时放行 {id}，已同步网关：{}",
+            "已重新启用临时放行 {} 到 {}（编号 {}），已同步网关：{}",
+            r.lease.cidr,
+            r.lease.target_key,
+            r.lease.id,
             if r.synced_gateways.is_empty() {
               "无".into()
             } else {
@@ -516,7 +606,9 @@ async fn list_leases(c: &Client, j: bool) -> CliResult<()> {
         row.id,
         row.cidr,
         row.target_key,
-        if row.expired {
+        if row.disabled {
+          "已停用"
+        } else if row.expired {
           "已过期"
         } else {
           "生效中"

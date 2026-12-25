@@ -252,6 +252,7 @@ pub(super) fn build_migrate_zone_changes(
     changes.push(Change::UpsertRoute {
       spec: new_spec,
       basic_auth: None,
+      sso_account: None,
     });
     if req.no_redirect {
       changes.push(Change::RemoveRoute {
@@ -285,6 +286,7 @@ pub(super) fn build_migrate_zone_changes(
           ..Default::default()
         },
         basic_auth: None,
+        sso_account: None,
       });
     }
     for (account, linked_host) in &snap.account_links {

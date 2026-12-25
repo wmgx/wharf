@@ -38,6 +38,7 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
             actor: "admin",
             now: t0,
             expires_at: Some(t0 + 60_000),
+            ttl_secs: Some(60),
           },
         )?;
         let b2 = upsert_ban_row(
@@ -50,6 +51,7 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
             actor: "admin",
             now: t0 + 1_000,
             expires_at: Some(t0 + 120_000),
+            ttl_secs: Some(120),
           },
         )?;
         let l1 = upsert_lease_row(
@@ -62,6 +64,7 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
             note: "hotel",
             now: t0,
             expires_at: t0 + 30_000,
+            ttl_secs: Some(30),
           },
         )?;
         let l2 = upsert_lease_row(
@@ -74,6 +77,7 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
             note: "db",
             now: t0,
             expires_at: t0 + 300_000,
+            ttl_secs: Some(300),
           },
         )?;
         assert_eq!(l2.target_key, "edge:udp/5432");
@@ -146,4 +150,120 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
     ("edge".into(), true, 51820)
   );
   assert!(parse_layer4_key("edge:0").is_err());
+}
+
+#[test]
+fn soft_disable_re_enable_and_purge_lifecycle() {
+  let db = Db::memory();
+  let rt = tokio::runtime::Runtime::new().unwrap();
+  rt.block_on(async {
+    let t0 = 1_700_000_000_000_i64;
+    let (ban_timed, ban_perm, lease) = db
+      .call(move |c| {
+        let bt = upsert_ban_row(
+          c,
+          BanWrite {
+            cidr: "198.51.100.21/32",
+            scope_kind: IpBanScopeKind::Global,
+            scope_target: "",
+            reason: "probe",
+            actor: "auto:401",
+            now: t0,
+            expires_at: Some(t0 + 3_600_000),
+            ttl_secs: Some(3600),
+          },
+        )?;
+        let bp = upsert_ban_row(
+          c,
+          BanWrite {
+            cidr: "198.51.100.22/32",
+            scope_kind: IpBanScopeKind::Route,
+            scope_target: "app.example.test",
+            reason: "manual",
+            actor: "admin",
+            now: t0,
+            expires_at: None,
+            ttl_secs: None,
+          },
+        )?;
+        let l = upsert_lease_row(
+          c,
+          LeaseWrite {
+            cidr: "203.0.113.15/32",
+            target_kind: AllowLeaseTargetKind::Route,
+            target_key: "app.example.test",
+            actor: "admin",
+            note: "office",
+            now: t0,
+            expires_at: t0 + 1_800_000,
+            ttl_secs: Some(1800),
+          },
+        )?;
+        Ok((bt, bp, l))
+      })
+      .await
+      .unwrap();
+
+    // 软停用后不进入 Caddy 快照，且过期清理不会删掉已停用记录
+    let bt_id = ban_timed.id.clone();
+    let bp_id = ban_perm.id.clone();
+    let l_id = lease.id.clone();
+    db.call(move |c| {
+      disable_ban_row(c, &bt_id, t0 + 10_000)?;
+      disable_ban_row(c, &bp_id, t0 + 10_000)?;
+      disable_lease_row(c, &l_id, t0 + 10_000)?;
+      let snap = load_snapshot_from_conn(c, t0 + 20_000)?;
+      assert!(snap.bans.is_empty());
+      assert!(snap.leases.is_empty());
+      let reaped = reap_expired_rows(c, t0 + 10_000_000)?;
+      assert!(reaped.bans.is_empty());
+      assert!(reaped.leases.is_empty());
+      let active_auto: i64 = c
+        .query_row(
+          "SELECT COUNT(*) FROM ip_bans WHERE disabled_at IS NULL AND actor LIKE 'auto:%'",
+          [],
+          |r| r.get(0),
+        )
+        .unwrap();
+      assert_eq!(active_auto, 0);
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 按原时长重新启用
+    let t_re = t0 + 20_000_000;
+    let bt_id = ban_timed.id.clone();
+    let bp_id = ban_perm.id.clone();
+    let l_id = lease.id.clone();
+    db.call(move |c| {
+      let bt = enable_ban_row(c, &bt_id, t_re)?;
+      assert!(!bt.disabled);
+      assert_eq!(bt.ttl_secs, Some(3600));
+      assert_eq!(bt.expires_at, Some(t_re + 3_600_000));
+
+      let bp = enable_ban_row(c, &bp_id, t_re)?;
+      assert!(!bp.disabled);
+      assert_eq!(bp.ttl_secs, None);
+      assert_eq!(bp.expires_at, None);
+
+      let l = enable_lease_row(c, &l_id, t_re)?;
+      assert!(!l.disabled);
+      assert_eq!(l.ttl_secs, Some(1800));
+      assert_eq!(l.expires_at, t_re + 1_800_000);
+
+      let snap = load_snapshot_from_conn(c, t_re + 1_000)?;
+      assert_eq!(snap.bans.len(), 2);
+      assert_eq!(snap.leases.len(), 1);
+
+      // purge 彻底删除
+      purge_ban_row(c, &bt_id)?;
+      purge_lease_row(c, &l_id)?;
+      assert!(enable_ban_row(c, &bt_id, t_re).is_err());
+      assert!(enable_lease_row(c, &l_id, t_re).is_err());
+      Ok(())
+    })
+    .await
+    .unwrap();
+  });
 }

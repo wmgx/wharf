@@ -300,6 +300,11 @@ fn validate_with_ports(
   for (i, step) in
     login.steps.iter().chain(login.check.iter()).enumerate()
   {
+    if let Some(name) = &step.name
+      && (name.len() > 80 || name.contains(['\n', '\r', '\0']))
+    {
+      return Err(fail("步骤名称不能超过 80 字符或包含换行"));
+    }
     if !step.path.starts_with('/')
       || step.path.starts_with("//")
       || !matches!(
@@ -327,7 +332,10 @@ fn validate_with_ports(
     {
       return Err(fail("check 只支持 GET、path、expect 和 headers"));
     }
-    let value = serde_json::to_value(step).unwrap();
+    let mut value = serde_json::to_value(step).unwrap();
+    if let Some(obj) = value.as_object_mut() {
+      obj.remove("name");
+    }
     for text in strings(&value) {
       for name in references(text)? {
         if name.strip_prefix("secret.").is_none_or(|n| n.is_empty())
@@ -1012,6 +1020,7 @@ async fn execute(
     };
     outcome.steps.push(SsoStepResult {
       number: 1,
+      name: None,
       method: "SCRIPT".into(),
       path: "WHARF_OUT".into(),
       status: None,
@@ -1031,6 +1040,7 @@ async fn execute(
     let is_check = i == login.steps.len();
     let mut summary = SsoStepResult {
       number: i + 1 + script_steps,
+      name: step.name.clone(),
       method: step.method.clone(),
       path: step.path.clone(),
       status: None,
@@ -1821,5 +1831,42 @@ mod tests {
     assert!(!jar.contains_key("temp"));
     let header = cookie_header("app_sid", "v1", true).unwrap();
     assert!(header.contains("SameSite=Lax"), "{header}");
+  }
+
+  #[test]
+  fn login_step_name_roundtrip_and_zero_drift() {
+    // 旧数据不含 name 时反序列化后重新序列化不应引入 name 字段（保证零漂移）
+    let legacy =
+      serde_json::json!({"method": "GET", "path": "/login"});
+    let step: LoginStep = serde_json::from_value(legacy).unwrap();
+    assert_eq!(step.name, None);
+    let dumped = serde_json::to_value(&step).unwrap();
+    assert!(dumped.get("name").is_none());
+
+    // 带 name 时校验通过且保持原值
+    let named: SsoSpec = serde_json::from_value(serde_json::json!({
+      "mode": "login",
+      "login": {
+        "steps": [{
+          "name": "获取登录态",
+          "method": "POST",
+          "path": "/api/login",
+          "extract": [{"from": "cookie", "name": "sid", "cookie": "sid"}]
+        }],
+        "write": [{"cookie": {"name": "sid", "value": "{{sid}}"}}]
+      }
+    }))
+    .unwrap();
+    validate("app.example.test", &named).unwrap();
+    assert_eq!(
+      named.login.as_ref().unwrap().steps[0].name.as_deref(),
+      Some("获取登录态")
+    );
+
+    // 含换行或过长的步骤名应拒绝
+    let mut bad = named.clone();
+    bad.login.as_mut().unwrap().steps[0].name =
+      Some("坏\n名字".into());
+    assert!(validate("app.example.test", &bad).is_err());
   }
 }

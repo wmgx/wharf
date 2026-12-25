@@ -2659,6 +2659,9 @@ pub enum RouteCmd {
     /// 代登录的 YAML 或 JSON 文件，steps 或 script 二选一。- 从标准输入读。entry 指定代登录后跳到的路径，例如 /ghost/。
     #[arg(long, requires = "mode")]
     file: Option<String>,
+    /// 绑定代登录默认应用账号（mode=login 且配置了 use_account 时可用，随本次计划原子生效）。
+    #[arg(long)]
+    account: Option<String>,
     /// 公开站点（如博客）：不加门禁，访客照常访问。login 方式由主人打开 https://<域名>/_wharf/login 代登录进后台；oidc 方式由应用自己决定哪里要登录。只能配 login 或 oidc。
     #[arg(long, requires = "mode")]
     public: bool,
@@ -3525,6 +3528,9 @@ pub enum NotifyCmd {
     #[arg(long, value_parser = ["feishu", "webhook", "bark", "telegram", "dingtalk"])]
     channel: Option<String>,
   },
+  /// 管理命名通知对象（增删改、启停、单对象测试；可供告警规则定向分流）。
+  #[command(subcommand)]
+  Target(NotifyTargetCmd),
   /// 通知地址：给自己的服务和脚本发通知用，`POST <地址>`，正文就是消息，
   /// 或者发 JSON `{"title": "...", "text": "...", "level": "urgent|digest", "dedupe_key": "...", "cooldown": "10m"}`。每个凭证每分钟最多 20 条。
   #[command(subcommand)]
@@ -3551,6 +3557,69 @@ pub enum WebhookCmd {
     #[arg(long, requires = "subscription")]
     event_kind: Option<String>,
   },
+}
+
+#[derive(Subcommand)]
+pub enum NotifyTargetCmd {
+  /// 列出全部通知对象（含内置全局默认对象 `default` 与自定义命名对象）。
+  List,
+  /// 新增命名通知对象（凭据加密存入密钥表，不落明文）。
+  Add {
+    /// 对象 ID（小写字母、数字、-、_，不能为 default）。
+    id: String,
+    /// 渠道类型：feishu、webhook、bark、telegram、dingtalk。
+    #[arg(long, value_parser = ["feishu", "webhook", "bark", "telegram", "dingtalk"])]
+    kind: String,
+    /// 展示名称（留空则与 ID 相同）。
+    #[arg(long, default_value = "")]
+    name: String,
+    /// Webhook / 机器人 / Bark 地址（feishu、webhook、bark、dingtalk 必填）。
+    #[arg(long)]
+    url: Option<String>,
+    /// 可选签名密钥（feishu、webhook、dingtalk）。
+    #[arg(long)]
+    secret: Option<String>,
+    /// Telegram Bot Token（telegram 必填）。
+    #[arg(long)]
+    bot_token: Option<String>,
+    /// Telegram Chat ID（telegram 必填）。
+    #[arg(long)]
+    chat_id: Option<String>,
+    /// 创建后初始设为停用状态。
+    #[arg(long)]
+    disabled: bool,
+  },
+  /// 修改命名通知对象的名称、启用状态或凭据（只改传入的选项）。
+  Set {
+    id: String,
+    #[arg(long)]
+    name: Option<String>,
+    /// 启用该通知对象。
+    #[arg(long, conflicts_with = "off")]
+    on: bool,
+    /// 停用该通知对象。
+    #[arg(long)]
+    off: bool,
+    /// 更新通知地址。
+    #[arg(long)]
+    url: Option<String>,
+    /// 更新可选签名密钥。
+    #[arg(long, conflicts_with = "clear_secret")]
+    secret: Option<String>,
+    /// 清除可选签名密钥。
+    #[arg(long)]
+    clear_secret: bool,
+    /// 更新 Telegram Bot Token。
+    #[arg(long)]
+    bot_token: Option<String>,
+    /// 更新 Telegram Chat ID。
+    #[arg(long)]
+    chat_id: Option<String>,
+  },
+  /// 删除指定命名通知对象（若仍被告警规则绑定会拒绝删除）。
+  Rm { id: String },
+  /// 向指定通知对象（含 `default`）发送一条测试消息。
+  Test { id: String },
 }
 
 #[derive(Subcommand)]
