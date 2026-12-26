@@ -1459,13 +1459,19 @@ async fn stopped_service_route_skipped_in_bg_doctor_and_clears_domain_down()
     })
   }).await.unwrap();
   use crate::doctor::{DoctorScope, run};
-  let background =
-    run(&state, &DoctorScope::All, false, None).await.unwrap();
+  let background = run(
+    &state,
+    &DoctorScope::All,
+    Some(&mut Default::default()),
+    None,
+  )
+  .await
+  .unwrap();
   assert!(background.routes.is_empty());
   let manual = run(
     &state,
     &DoctorScope::Host("app.example.com".into()),
-    true,
+    None,
     None,
   )
   .await
@@ -1476,8 +1482,13 @@ async fn stopped_service_route_skipped_in_bg_doctor_and_clears_domain_down()
     observe(&state, "probe.ok", "app.example.com", 0.0, "").await;
   }
   let snap = crate::snapshot::load(&state.db).await.unwrap();
-  crate::probe::observe(&state, &background, &snap, &BTreeSet::new())
-    .await;
+  crate::probe::observe(
+    &state,
+    &background,
+    &snap,
+    &Default::default(),
+  )
+  .await;
   assert!(firing_since("domain_down", "app.example.com").is_none());
   let mut world =
     crate::snapshot::load(&state.db).await.unwrap().world;

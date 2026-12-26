@@ -31,7 +31,9 @@ use crate::{
 };
 
 const WINDOW: Duration = Duration::from_secs(60);
-static LIMITS: LazyLock<Mutex<HashMap<String, Limit>>> =
+// 后台复核不能占用手动诊断的并发和分钟配额。
+type ProbeLimits = HashMap<(String, bool), Limit>;
+static LIMITS: LazyLock<Mutex<ProbeLimits>> =
   LazyLock::new(Default::default);
 
 struct Limit {
@@ -39,7 +41,10 @@ struct Limit {
   starts: VecDeque<Instant>,
 }
 
-fn reserve(server: &str) -> Result<OwnedSemaphorePermit, ApiError> {
+fn reserve(
+  server: &str,
+  background: bool,
+) -> Result<OwnedSemaphorePermit, ApiError> {
   let mut limits = LIMITS.lock().unwrap_or_else(|e| e.into_inner());
   let now = Instant::now();
   limits.retain(|_, limit| {
@@ -49,8 +54,9 @@ fn reserve(server: &str) -> Result<OwnedSemaphorePermit, ApiError> {
         .back()
         .is_some_and(|&t| now.duration_since(t) < WINDOW)
   });
-  let limit =
-    limits.entry(server.to_string()).or_insert_with(|| Limit {
+  let limit = limits
+    .entry((server.to_string(), background))
+    .or_insert_with(|| Limit {
       permits: Arc::new(Semaphore::new(2)),
       starts: VecDeque::new(),
     });
@@ -190,6 +196,7 @@ async fn run_probe(
     server,
     job,
     timeout,
+    false,
     &CancellationToken::new(),
   )
   .await?;
@@ -232,12 +239,13 @@ async fn agent_probe(
   server: &str,
   job: NetProbeJob,
   timeout: Duration,
+  background: bool,
   cancel: &CancellationToken,
 ) -> Result<NetProbeResult, ApiError> {
   let conn = state
     .hub
     .net_probe_conn_id(server, job.container.is_some())?;
-  let _permit = reserve(server)?;
+  let _permit = reserve(server, background)?;
   state
     .hub
     .call_bound(
@@ -250,7 +258,7 @@ async fn agent_probe(
     .await
 }
 
-/// 有 HTTP 响应就按状态判定。目标不可达是有效结果，探测器自身出错才换机。
+/// 目标超时、证书校验失败都是有效结果。探测器自身出错才换机。
 pub(crate) async fn recheck_http(
   state: &AppState,
   server: &str,
@@ -259,7 +267,8 @@ pub(crate) async fn recheck_http(
   let (job, _) = prepare(NetProbeRequest {
     target: url.into(),
     kind: Some(NetProbeKind::Http),
-    timeout_secs: Some(10),
+    // 给 agent 回传超时结果留两秒。
+    timeout_secs: Some(8),
     egress: None,
     component: None,
   })
@@ -267,20 +276,31 @@ pub(crate) async fn recheck_http(
   let limit = Duration::from_secs(10);
   let result = tokio::time::timeout(
     limit,
-    agent_probe(state, server, job, limit, &CancellationToken::new()),
+    agent_probe(
+      state,
+      server,
+      job,
+      limit,
+      true,
+      &CancellationToken::new(),
+    ),
   )
   .await
   .ok()?
   .ok()?;
-  if let Some(http) = result.http {
-    return Some(!(500..600).contains(&http.status));
+  // agent 会跳过证书校验再请求一次以收集诊断信息，不能采信该响应。
+  if result.tls.is_some_and(|t| !t.verified) {
+    return Some(false);
   }
-  match result.error?.kind {
-    NetProbeErrorKind::Blocked
-    | NetProbeErrorKind::Cancelled
-    | NetProbeErrorKind::Other => None,
-    _ => Some(false),
+  if let Some(error) = result.error {
+    return match error.kind {
+      NetProbeErrorKind::Blocked
+      | NetProbeErrorKind::Cancelled
+      | NetProbeErrorKind::Other => None,
+      _ => Some(false),
+    };
   }
+  result.http.map(|http| !(500..600).contains(&http.status))
 }
 
 pub(crate) async fn wait_probe(
@@ -299,7 +319,7 @@ pub(crate) async fn wait_probe(
     component: None,
   })?;
   let result =
-    agent_probe(state, server, job, timeout, cancel).await?;
+    agent_probe(state, server, job, timeout, false, cancel).await?;
   if let Some(error) = &result.error
     && error.kind == NetProbeErrorKind::Blocked
   {

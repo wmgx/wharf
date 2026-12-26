@@ -95,13 +95,13 @@ pub async fn doctor(
     .flatten();
   let report = if all {
     let (mut report, vendors) = tokio::try_join!(
-      run(&s, &scope, true, None),
+      run(&s, &scope, None, None),
       crate::vendor_checks::checks(&s),
     )?;
     report.vendors = vendors;
     report
   } else {
-    run(&s, &scope, true, Some(&auth)).await?
+    run(&s, &scope, None, Some(&auth)).await?
   };
   let report = if let Some(write) = write {
     tokio::spawn(async move {
@@ -165,10 +165,13 @@ const TICK: Duration = Duration::from_secs(120);
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
+    let mut missed = BTreeMap::new();
     loop {
       let next = tokio::time::Instant::now() + TICK;
       if !state.core_move.frozen() {
-        match run(&state, &DoctorScope::All, false, None).await {
+        match run(&state, &DoctorScope::All, Some(&mut missed), None)
+          .await
+        {
           Ok(report) => {
             remember(report);
             crate::core_status::record_loop("doctor", true, None);
@@ -380,9 +383,10 @@ fn selection(
 pub(crate) async fn run(
   s: &AppState,
   scope: &DoctorScope,
-  manual: bool,
+  missed: Option<&mut BTreeMap<String, u8>>,
   auth: Option<&Auth>,
 ) -> Result<DoctorReport, ApiError> {
+  let manual = missed.is_none();
   let deadline =
     tokio::time::Instant::now() + TICK - Duration::from_secs(10);
   let snap = snapshot::load(&s.db).await?;
@@ -498,14 +502,14 @@ pub(crate) async fn run(
       &mut report,
     );
   }
-  if !manual
+  if let Some(missed) = missed
     && matches!(scope, DoctorScope::All)
     && let Some(_write) = s.core_move.background_write("巡检")
   {
     let urls = clients.failed_urls.into_inner().unwrap_or_default();
-    let reachable =
-      crate::probe::recheck(s, &net, urls, deadline).await;
-    crate::probe::observe(s, &report, &snap, &reachable).await;
+    let result =
+      crate::probe::recheck(s, &net, urls, deadline, missed).await;
+    crate::probe::observe(s, &report, &snap, &result).await;
   }
   Ok(report)
 }
@@ -1138,7 +1142,10 @@ impl RouteChecks<'_> {
     let response = match result {
       Ok(r) => r,
       Err(e) => {
-        if !self.manual && !e.is_builder() {
+        let builder = e.is_builder();
+        let detail = error_chain(&e.without_url());
+        if !self.manual && !builder && !tls_handshake_failed(&detail)
+        {
           self
             .clients
             .failed_urls
@@ -1147,12 +1154,7 @@ impl RouteChecks<'_> {
             .insert(subject.to_string(), url.to_string());
         }
         return (
-          check(
-            layer,
-            subject,
-            CheckStatus::Bad,
-            error_chain(&e.without_url()),
-          ),
+          check(layer, subject, CheckStatus::Bad, detail),
           None,
           false,
         );

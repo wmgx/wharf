@@ -17,22 +17,30 @@ use crate::{rules::DomainBatch, state::AppState};
 
 pub(crate) const UNKNOWN_CORE: &str = "@core";
 
+#[derive(Default)]
+pub(crate) struct Rechecks {
+  reachable: BTreeSet<String>,
+  deferred: BTreeSet<String>,
+}
+
 pub(crate) async fn recheck(
   state: &AppState,
   net: &crate::render::Net,
   urls: BTreeMap<String, String>,
   deadline: tokio::time::Instant,
-) -> BTreeSet<String> {
+  missed: &mut BTreeMap<String, u8>,
+) -> Rechecks {
   use futures_util::{StreamExt, stream};
   use std::net::IpAddr;
 
-  let mut reachable = BTreeSet::new();
+  let mut result = Rechecks::default();
+  let previous = std::mem::take(missed);
   let local = net
     .core_server
     .as_ref()
     .and_then(|s| net.public_ip.get(s))
     .and_then(|ip| ip.parse::<IpAddr>().ok());
-  let Some(local) = local else { return reachable };
+  let Some(local) = local else { return result };
   let servers: Vec<_> = net
     .public_ip
     .iter()
@@ -45,9 +53,21 @@ pub(crate) async fn recheck(
     .take(2)
     .collect();
   if servers.is_empty() {
-    return reachable;
+    return result;
   }
-  // NetProbe 每台同时最多两个请求。超时只丢弃尚未完成的复核。
+  // 优先复核上轮没轮到的域名。限流、探测器异常和本轮截止都不算目标不通。
+  let mut urls: Vec<_> = urls.into_iter().collect();
+  urls.sort_by_key(|(subject, _)| {
+    std::cmp::Reverse(previous.get(subject).copied().unwrap_or(0))
+  });
+  for (subject, _) in &urls {
+    let n = previous
+      .get(subject)
+      .copied()
+      .unwrap_or(0)
+      .saturating_add(1);
+    missed.insert(subject.clone(), n);
+  }
   let mut probes = stream::iter(urls)
     .map(|(subject, url)| {
       let servers = &servers;
@@ -56,19 +76,30 @@ pub(crate) async fn recheck(
           if let Some(ok) =
             crate::net_probe::recheck_http(state, server, &url).await
           {
-            return ok.then_some(subject);
+            return Some((subject, ok));
           }
         }
         None
       }
     })
     .buffer_unordered(2);
-  while let Ok(Some(result)) =
+  while let Ok(Some(outcome)) =
     tokio::time::timeout_at(deadline, probes.next()).await
   {
-    reachable.extend(result);
+    if let Some((subject, ok)) = outcome {
+      missed.remove(&subject);
+      if ok {
+        result.reachable.insert(subject);
+      }
+    }
   }
-  reachable
+  // 连续三轮无法复核时，恢复按本机结果计数。
+  for (subject, n) in missed {
+    if *n < 3 {
+      result.deferred.insert(subject.clone());
+    }
+  }
+  result
 }
 
 #[derive(Debug, Clone)]
@@ -171,11 +202,11 @@ pub(crate) fn forget(hosts: &BTreeSet<String>) {
 }
 
 /// 每轮完整体检后调用。
-pub async fn observe(
+pub(crate) async fn observe(
   state: &AppState,
   report: &DoctorReport,
   snap: &crate::snapshot::Snapshot,
-  reachable: &BTreeSet<String>,
+  rechecks: &Rechecks,
 ) {
   let active = snap
     .world
@@ -228,18 +259,19 @@ pub async fn observe(
     .iter()
     .filter(|r| active.contains(&r.hostname))
   {
-    let mut external_ok = false;
-    if let Some(web) = web_check(route)
-      && web.status == CheckStatus::Bad
-      && reachable.contains(&web.subject)
-    {
-      external_ok = true;
+    let failed =
+      web_check(route).filter(|w| w.status == CheckStatus::Bad);
+    let deferred =
+      failed.is_some_and(|w| rechecks.deferred.contains(&w.subject));
+    let external_ok =
+      failed.is_some_and(|w| rechecks.reachable.contains(&w.subject));
+    if let Some(web) = failed.filter(|_| external_ok) {
       affected.push(format!("{}：{}", route.hostname, web.detail));
     }
     observe_one(
       state,
       route,
-      true,
+      !deferred,
       cert_hosts.contains(&route.hostname),
       external_ok,
       Some(&mut batch),
@@ -247,6 +279,9 @@ pub async fn observe(
     .await;
   }
   batch.flush(state).await;
+  if affected.is_empty() && !rechecks.deferred.is_empty() {
+    return;
+  }
   let count = affected.len();
   affected.truncate(10);
   let detail = format!(
@@ -515,6 +550,46 @@ async fn expired_cert_is_fault_and_half_day_rounds_up() {
 }
 
 #[tokio::test]
+async fn invalid_certificate_with_diagnostic_http_200_is_domain_down()
+{
+  use crate::rules::tests::*;
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  let host = "expired.example.test";
+  let route = RouteDiagnosis {
+    hostname: host.into(),
+    url: format!("https://{host}"),
+    checks: vec![crate::doctor::check(
+      "https",
+      host,
+      CheckStatus::Bad,
+      "invalid peer certificate: expired",
+    )],
+    cert_expires: None,
+    domain_expires: None,
+    edge_app: None,
+  };
+  state.hub.mock_agent("s2", false, |_| Ok(serde_json::json!({
+    "elapsed_ms":1,
+    "tls":{"verified":false,"verify_error":"expired"},
+    "error":{"kind":"tls","message":"invalid peer certificate: expired"},
+    "http":{"status":200,"headers":{},"egress":false}
+  })));
+  state.hub.enable_mock_net_probe("s2");
+  let ok = crate::net_probe::recheck_http(&state, "s2", &route.url)
+    .await
+    .unwrap();
+  assert!(!ok);
+  for _ in 0..3 {
+    observe_one(&state, &route, true, true, ok, None).await;
+  }
+  assert!(crate::rules::firing_since("domain_down", host).is_some());
+  forget(&BTreeSet::from([host.into()]));
+  reset_memory();
+}
+
+#[tokio::test]
 async fn fifteen_domains_share_one_vantage_or_one_gateway_notice() {
   use crate::rules::{firing_subjects, tests::*};
   use serde_json::json;
@@ -568,24 +643,25 @@ async fn fifteen_domains_share_one_vantage_or_one_gateway_notice() {
     Ok(json!({"elapsed_ms":1,"http":{"status":403,"headers":{},"egress":false}}))
   });
   state.hub.enable_mock_net_probe("s2");
-  let reachable = recheck(
+  let result = recheck(
     &state,
     &net,
     urls,
     tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    &mut BTreeMap::new(),
   )
   .await;
-  assert_eq!(reachable.len(), 15);
+  assert_eq!(result.reachable.len(), 15);
   for _ in 0..3 {
-    observe(&state, &report, &snap, &reachable).await;
+    observe(&state, &report, &snap, &result).await;
   }
   assert!(firing_subjects("domain_down").is_empty());
   assert_eq!(firing_subjects("probe_vantage").len(), 1);
   for _ in 0..3 {
-    observe(&state, &report, &snap, &BTreeSet::new()).await;
+    observe(&state, &report, &snap, &Default::default()).await;
   }
   assert_eq!(firing_subjects("domain_down").len(), 15);
-  observe(&state, &report, &snap, &reachable).await;
+  observe(&state, &report, &snap, &result).await;
   assert!(firing_subjects("domain_down").is_empty());
   let titles = notice_titles(&state, "domain_down").await;
   assert_eq!(titles.len(), 32);
