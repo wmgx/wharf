@@ -229,6 +229,7 @@ import json
 import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 
 size = 200 * 1024 * 1024
 
@@ -276,9 +277,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"success": True, "sha256": digest.hexdigest()})
 
     def download(self):
+        assert "Content-Length" not in self.headers
         self.send_response(200)
         self.send_header("Content-Length", str(size))
-        self.send_header("Content-Disposition", 'attachment; filename="files/result.bin"')
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote("资料/结果.bin", safe=""))
         self.end_headers()
         remaining = size // 2 if self.path == "/download/cut" else size
         with open("/tmp/received", "rb") as src:
@@ -295,6 +297,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/progress":
             return self.reply(200, self.server.progress)
         if self.path.startswith(("/upload?", "/download/")):
+            self.server.calls += 1
             if auth != "Bearer " + os.environ["DEMO_KEY"]:
                 return self.reply(403, {"success": False})
             return self.upload() if self.command == "POST" else self.download()
@@ -450,7 +453,7 @@ echo "模拟服务收到 0 次请求"
 step "限定服务的 use 令牌上传下载，验证中断、内存和应用提前返回"
 # 在 CI 宿主机运行镜像里的同版 CLI，直接杀它的进程，测试文件不计入控制面内存。
 WHARF_URL="$LOCAL_HTTP:$PORT" WHARF_TOKEN="$use_token" WHARF_CORE_KEY="$CORE_KEY" \
-  python3 -u - "$CORE" "$AGENT" "$LOCAL_HTTP:$mock_port/progress" <<'PY'
+  python3 -u - "$CORE" "$AGENT" "$LOCAL_HTTP:$mock_port" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -460,7 +463,7 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-core, agent, progress = sys.argv[1:]
+core, agent, mock = sys.argv[1:]
 start = time.monotonic()
 mib = 1024 * 1024
 
@@ -478,8 +481,8 @@ def memory(group):
 def digest(path):
     return sp.check_output(["sha256sum", path], text=True, timeout=10).split()[0]
 
-def state():
-    with urlopen(progress, timeout=1) as response:
+def state(path="progress"):
+    with urlopen(f"{mock}/{path}", timeout=1) as response:
         return json.load(response)
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -494,12 +497,13 @@ with tempfile.TemporaryDirectory() as tmp:
     groups = {name: cgroup(name) for name in (core, agent)}
     idle = {name: memory(group) for name, group in groups.items()}
     peak = idle.copy()
-    for mode in ("cancel", "full"):
-        with sp.Popen(upload + ["--mode", mode], stdout=sp.PIPE) as proc:
+    for mode in ("cancel", "full", "download"):
+        command = cli + ["download", "full"] if mode == "download" else upload + ["--mode", mode]
+        with sp.Popen(command, stdout=sp.PIPE) as proc:
             deadline = time.monotonic() + 60
             try:
                 while proc.poll() is None:
-                    assert time.monotonic() < deadline, "上传超时"
+                    assert time.monotonic() < deadline, "传输超时"
                     for name, group in groups.items():
                         peak[name] = max(peak[name], memory(group))
                     if mode == "cancel" and state() == "half":
@@ -515,20 +519,32 @@ with tempfile.TemporaryDirectory() as tmp:
                         break
                     time.sleep(0.02)
                 else:
-                    assert mode == "full" and proc.returncode == 0, "上传过早结束或重传失败"
-                    assert json.load(proc.stdout)["sha256"] == expected
-                    print("重传 200 MiB 成功，应用 SHA-256", expected)
+                    assert mode != "cancel" and proc.returncode == 0, "传输过早结束或失败"
+                    if mode == "full":
+                        assert json.load(proc.stdout)["sha256"] == expected
+                        print("重传 200 MiB 成功，应用 SHA-256", expected)
+                    else:
+                        assert digest("结果.bin") == expected
+                        print("下载 200 MiB 到 结果.bin 成功，SHA-256", expected)
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    for name in groups:
-        growth = peak[name] - idle[name]
-        print(f"{name} 空闲 {idle[name]/mib:.2f}，上传峰值 {peak[name]/mib:.2f}，增加 {growth/mib:.2f} MiB")
-        assert growth <= 50 * mib, "上传内存增长超过 50 MiB"
+        if mode == "cancel":
+            continue
+        direction = "下载" if mode == "download" else "上传"
+        for name in groups:
+            growth = peak[name] - idle[name]
+            print(f"{name} 空闲 {idle[name]/mib:.2f}，{direction}峰值 {peak[name]/mib:.2f}，增加 {growth/mib:.2f} MiB")
+            assert growth <= 50 * mib, f"{direction}内存增长超过 50 MiB"
+        peak = idle.copy()
 
-    sp.run(cli + ["download", "full"], check=True, timeout=60)
-    assert digest("result.bin") == expected
-    print("下载 200 MiB 成功，SHA-256", expected)
+    existing = Path("existing.bin")
+    existing.write_bytes(b"original")
+    before = state("count")
+    conflict = sp.run(cli + ["download", "full", "-o", existing], timeout=10)
+    assert conflict.returncode != 0 and existing.read_bytes() == b"original"
+    assert state("count") == before, "目标文件已存在时仍请求了应用"
+    print("已有目标文件未改变，模拟服务收到 0 次请求")
     cut = sp.run(cli + ["download", "cut", "-o", "cut.bin"], timeout=30)
     assert state() == "cut" and cut.returncode != 0 and not Path("cut.bin").exists()
     print("应用下载至 100 MiB 后中断，CLI 退出码", cut.returncode, "未生成目标文件")
@@ -549,6 +565,8 @@ rows = json.load(sys.stdin)
 for action, count in (("upload", 3), ("download", 2)):
     calls = [r for r in rows if "/actions/" + action in r["path"]]
     assert len(calls) == count and sum(200 <= r["status"] < 300 for r in calls) == 1, action
+    # 最近一次分别是应用拒绝上传、下载中途断流。
+    assert calls[0]["status"] == 502, action
     assert "input.bin" not in str(calls) and "sha256" not in str(calls)
     print(action, "操作记录状态码", [r["status"] for r in calls])
 ' <<<"$records"
