@@ -412,13 +412,16 @@ fn enqueue(
 /// 同一事务保存规则和待下发入口，提交后才更新渲染缓存。
 pub(crate) fn commit_rules(
   tx: rusqlite::Transaction<'_>,
-  gateways: &BTreeSet<String>,
-) -> Result<(), ApiError> {
-  enqueue(&tx, gateways)?;
+  affected: impl FnOnce(&World) -> BTreeSet<String>,
+) -> Result<BTreeSet<String>, ApiError> {
+  // 校验后路由可能已换入口，待下发名单必须和写规则用同一版资源。
+  let world = World::from_rows(db::all_resources(&tx)?)?;
+  let gateways = affected(&world);
+  enqueue(&tx, &gateways)?;
   let snap = load_snapshot_from_conn(&tx, now_ms())?;
   tx.commit().map_err(sql_err)?;
   *CACHE.write().unwrap_or_else(|e| e.into_inner()) = snap;
-  Ok(())
+  Ok(gateways)
 }
 
 fn pending(
@@ -802,19 +805,20 @@ pub fn spawn(state: Arc<AppState>) {
             let tx = c.transaction().map_err(sql_err)?;
             let reaped = reap_expired_rows(&tx, now_ms())?;
             if !reaped.bans.is_empty() || !reaped.leases.is_empty() {
-              let world = World::from_rows(db::all_resources(&tx)?)?;
-              let mut gateways = BTreeSet::new();
-              for (kind, target) in reaped.bans {
-                gateways.extend(affected_gateways_for_ban(
-                  &world, kind, &target,
-                ));
-              }
-              for (kind, key) in reaped.leases {
-                gateways.extend(affected_gateways_for_lease(
-                  &world, kind, &key,
-                ));
-              }
-              commit_rules(tx, &gateways)?;
+              commit_rules(tx, |world| {
+                let mut gateways = BTreeSet::new();
+                for (kind, target) in reaped.bans {
+                  gateways.extend(affected_gateways_for_ban(
+                    world, kind, &target,
+                  ));
+                }
+                for (kind, key) in reaped.leases {
+                  gateways.extend(affected_gateways_for_lease(
+                    world, kind, &key,
+                  ));
+                }
+                gateways
+              })?;
             } else {
               tx.commit().map_err(sql_err)?;
             }

@@ -728,7 +728,6 @@ struct AppliedDecisions {
 
 async fn apply_decisions_core(
   state: &AppState,
-  snap: &snapshot::Snapshot,
   rule_id: &str,
   decisions: Vec<BanDecision>,
   now: i64,
@@ -760,27 +759,14 @@ async fn apply_decisions_core(
 
   let actor = format!("auto:{rule_id}");
   let rule_owned = rule_id.to_string();
-  let affected_gateways: BTreeSet<_> = filtered
-    .iter()
-    .filter(|d| d.kind == DecisionKind::Ban)
-    .flat_map(|d| {
-      affected_gateways_for_ban(
-        &snap.world,
-        d.scope_kind,
-        &d.scope_target,
-      )
-    })
-    .collect();
-  let queued = affected_gateways.clone();
-  let filtered_for_db = filtered.clone();
-  let written: Result<Vec<(BanDecision, Option<String>)>, ApiError> =
+  let written =
     state
       .db
       .call(move |c| {
         let tx = c.unchecked_transaction().map_err(sql_err)?;
-        let mut results = Vec::with_capacity(filtered_for_db.len());
+        let mut results = Vec::with_capacity(filtered.len());
         let mut banned_any = false;
-        for d in filtered_for_db {
+        for d in filtered {
           let ban_id = if d.kind == DecisionKind::Ban {
             let expires_at =
               d.ttl_secs.map(|s| now + (s as i64) * 1000);
@@ -831,16 +817,29 @@ async fn apply_decisions_core(
           [now - KEEP_EVENTS_MS],
         )
         .map_err(sql_err)?;
-        if banned_any {
-          commit_rules(tx, &queued)?;
+        let gateways = if banned_any {
+          commit_rules(tx, |world| {
+            results
+              .iter()
+              .filter(|(_, id)| id.is_some())
+              .flat_map(|(d, _)| {
+                affected_gateways_for_ban(
+                  world,
+                  d.scope_kind,
+                  &d.scope_target,
+                )
+              })
+              .collect()
+          })?
         } else {
           tx.commit().map_err(sql_err)?;
-        }
-        Ok(results)
+          BTreeSet::new()
+        };
+        Ok((results, gateways))
       })
       .await;
 
-  let written = match written {
+  let (written, affected_gateways) = match written {
     Ok(v) => v,
     Err(e) => {
       tracing::warn!("写入自动封禁结果失败：{}", e.message);
@@ -980,7 +979,6 @@ async fn apply_decisions_core(
 
 async fn apply_decisions(
   state: &AppState,
-  snap: &snapshot::Snapshot,
   rule_id: &str,
   decisions: Vec<BanDecision>,
   now: i64,
@@ -989,7 +987,6 @@ async fn apply_decisions(
 ) -> Vec<AlertAutoAction> {
   let applied = apply_decisions_core(
     state,
-    snap,
     rule_id,
     decisions,
     now,
@@ -1064,7 +1061,6 @@ pub(crate) async fn evaluate_401_from_alert(
   });
   apply_decisions_core(
     state,
-    snap,
     RULE_HTTP_401_403,
     decisions,
     now,
@@ -1150,7 +1146,6 @@ pub(crate) async fn on_login_lockout(
   });
   apply_decisions_core(
     state,
-    snap,
     RULE_LOGIN_LOCKOUT,
     decisions,
     now,
@@ -1221,7 +1216,6 @@ pub(crate) async fn sweep_once(
       });
       apply_decisions(
         state,
-        &snap,
         RULE_HTTP_401_403,
         decisions,
         now,
@@ -1265,7 +1259,6 @@ pub(crate) async fn sweep_once(
       });
       apply_decisions(
         state,
-        &snap,
         RULE_SCANNER,
         decisions,
         now,
@@ -1440,10 +1433,9 @@ pub async fn add_whitelist_api(
         None
       };
       if let Some((kind, target)) = removed {
-        let affected =
-          affected_gateways_for_ban(&snap.world, kind, &target);
-        commit_rules(tx, &affected)?;
-        Ok(affected)
+        commit_rules(tx, |world| {
+          affected_gateways_for_ban(world, kind, &target)
+        })
       } else {
         tx.commit().map_err(sql_err)?;
         Ok(BTreeSet::new())
@@ -1609,7 +1601,6 @@ mod tests {
     let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     crate::rules::tests::reset_memory();
     let state = crate::rules::tests::test_state();
-    let snap = snapshot::load(&state.db).await.unwrap();
     let now = now_ms();
     let decision = BanDecision {
       kind: DecisionKind::Ban,
@@ -1626,7 +1617,6 @@ mod tests {
     };
     let actions = apply_decisions(
       &state,
-      &snap,
       RULE_HTTP_401_403,
       vec![decision],
       now,

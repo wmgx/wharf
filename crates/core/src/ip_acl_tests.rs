@@ -361,7 +361,7 @@ async fn ban_waits_for_apply_and_reloads_latest_route() {
       ("route", "acl.example.test", json!({"hostname":"acl.example.test","gateway":"entry","upstream":"127.0.0.1:8080"})),
     ] {
       db::apply_write(c, &db::Write::Upsert {
-        kind:kind.into(), name:name.into(), spec, meta:json!({}),
+        kind: kind.into(), name: name.into(), spec, meta: json!({}),
       })?;
     }
     Ok(())
@@ -389,22 +389,36 @@ async fn ban_waits_for_apply_and_reloads_latest_route() {
     state.db.call(|c| {
       let tx = c.transaction().map_err(sql_err)?;
       tx.execute("INSERT INTO ip_bans (id,cidr,scope_kind,scope_target,created_at) VALUES ('b1','203.0.113.8/32','route','acl.example.test',1)", []).map_err(sql_err)?;
-      commit_rules(tx, &BTreeSet::from(["entry".into()]))
+      commit_rules(tx, |world| {
+        affected_gateways_for_ban(world, IpBanScopeKind::Route, "acl.example.test")
+      })
     }).await.unwrap();
     let sync = sync_gateway(&state, "entry");
     tokio::pin!(sync);
     // apply 已渲染旧配置，封禁不得抢在它前面下发。
-    assert!(tokio::time::timeout(Duration::from_millis(100), &mut sync).await.is_err());
+    assert!(
+      tokio::time::timeout(Duration::from_millis(100), &mut sync)
+        .await
+        .is_err()
+    );
     assert!(requests.try_recv().is_err());
     status.reply(Ok(json!([])));
-    let reply = json!({"containers":[{"service":"caddy","name":"entry","state":"running"}],"images":[]});
+    let reply = json!({
+      "containers":[{"service":"caddy","name":"entry","state":"running"}],
+      "images":[]
+    });
     let first = requests.recv().await.unwrap();
-    assert!(matches!(first.op, AgentOp::GatewayApply(_)));
+    let AgentOp::GatewayApply(job) = &first.op else {
+      panic!("应下发网关配置")
+    };
+    assert!(!job.caddyfile.contains("203.0.113.8/32"));
     first.reply(Ok(reply.clone()));
     apply.await.unwrap().unwrap();
     let (result, ()) = tokio::join!(&mut sync, async {
       let last = requests.recv().await.unwrap();
-      let AgentOp::GatewayApply(job) = &last.op else {panic!("应下发网关配置")};
+      let AgentOp::GatewayApply(job) = &last.op else {
+        panic!("应下发网关配置")
+      };
       assert!(job.caddyfile.contains("acl.example.test"));
       assert!(job.caddyfile.contains("203.0.113.8/32"));
       last.reply(Ok(reply));

@@ -568,12 +568,13 @@ pub async fn create_ban(
           ttl_secs,
         },
       )?;
-      let affected = affected_gateways_for_ban(
-        &snap.world,
-        view.scope_kind,
-        &view.scope_target,
-      );
-      commit_rules(tx, &affected)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_ban(
+          world,
+          view.scope_kind,
+          &view.scope_target,
+        )
+      })?;
       Ok((view, affected))
     })
     .await?;
@@ -601,12 +602,9 @@ pub async fn remove_ban(
       } else {
         disable_ban_row(&tx, &id, now_ms())?
       };
-      let world = crate::world::World::from_rows(
-        crate::db::all_resources(&tx)?,
-      )?;
-      let affected = affected_gateways_for_ban(&world, kind, &target);
-      commit_rules(tx, &affected)?;
-      Ok(affected)
+      commit_rules(tx, |world| {
+        affected_gateways_for_ban(world, kind, &target)
+      })
     })
     .await?;
   let sync = sync_gateways(&s, &affected).await;
@@ -653,12 +651,13 @@ pub async fn enable_ban(
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
       let view = enable_ban_row(&tx, &id, now)?;
-      let affected = affected_gateways_for_ban(
-        &snap.world,
-        view.scope_kind,
-        &view.scope_target,
-      );
-      commit_rules(tx, &affected)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_ban(
+          world,
+          view.scope_kind,
+          &view.scope_target,
+        )
+      })?;
       Ok((view, affected))
     })
     .await?;
@@ -864,12 +863,13 @@ pub async fn allow_me(
           ttl_secs: Some(ttl_secs),
         },
       )?;
-      let affected = affected_gateways_for_lease(
-        &snap.world,
-        view.target_kind,
-        &view.target_key,
-      );
-      commit_rules(tx, &affected)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_lease(
+          world,
+          view.target_kind,
+          &view.target_key,
+        )
+      })?;
       Ok((view, affected))
     })
     .await?;
@@ -934,10 +934,9 @@ pub async fn remove_lease(
       } else {
         disable_lease_row(&tx, &id, now_ms())?;
       }
-      let affected =
-        affected_gateways_for_lease(&snap.world, kind, &key);
-      commit_rules(tx, &affected)?;
-      Ok(affected)
+      commit_rules(tx, |world| {
+        affected_gateways_for_lease(world, kind, &key)
+      })
     })
     .await?;
   let sync = sync_gateways(&s, &affected).await;
@@ -1033,12 +1032,13 @@ pub async fn enable_lease(
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
       let view = enable_lease_row(&tx, &id, now)?;
-      let affected = affected_gateways_for_lease(
-        &snap.world,
-        view.target_kind,
-        &view.target_key,
-      );
-      commit_rules(tx, &affected)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_lease(
+          world,
+          view.target_kind,
+          &view.target_key,
+        )
+      })?;
       Ok((view, affected))
     })
     .await?;
