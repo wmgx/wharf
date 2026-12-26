@@ -644,6 +644,19 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/vars", get(crate::variables::list))
     .route("/api/vars/{name}", get(crate::variables::get))
     .route("/api/services", get(list_services))
+    .route("/api/actions", get(crate::service_actions::list))
+    .route(
+      "/api/services/{name}/actions",
+      get(crate::service_actions::catalog),
+    )
+    .route(
+      "/api/services/{name}/actions/{action}",
+      post(crate::service_actions::call),
+    )
+    .route(
+      "/api/services/{name}/actions/{action}/upload",
+      post(crate::service_actions::upload),
+    )
     .route("/api/services/{name}", get(show_service))
     .route(
       "/api/services/{name}/exec",

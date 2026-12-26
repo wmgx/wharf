@@ -1,0 +1,246 @@
+//! 动作清单和普通调用。服务地址、请求模板与密钥只在控制面组合。
+
+mod request;
+mod response;
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use axum::{
+  Extension, Json,
+  extract::{Path, State, rejection::JsonRejection},
+  http::StatusCode,
+  response::{IntoResponse, Response},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use wharf_api_types::{
+  ApiError, ErrorCode,
+  agent::AgentOp,
+  mask_values,
+  service_actions::{
+    ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
+    ActionResult, ActionSet, Effect,
+  },
+  view::Perm,
+};
+
+use crate::{
+  api::{ApiResult, AppError},
+  audit::AuditSlot,
+  auth::Auth,
+  db, secret_policy, snapshot,
+  state::AppState,
+  world::{ServiceRow, World},
+};
+
+fn require_list(auth: &Auth) -> Result<(), AppError> {
+  if !auth.has(Perm::Read) {
+    auth.require(Perm::Use)?;
+  }
+  Ok(())
+}
+
+fn binding<'a>(
+  world: &'a World,
+  name: &str,
+) -> Result<
+  (&'a ServiceRow, &'a ActionBinding, &'a ActionSet),
+  ApiError,
+> {
+  let row = world
+    .services
+    .get(name)
+    .ok_or_else(|| ApiError::not_found("服务不存在"))?;
+  let binding = row
+    .spec
+    .actions
+    .as_ref()
+    .ok_or_else(|| ApiError::not_found("服务未绑定动作"))?;
+  let set = world
+    .action_sets
+    .get(&binding.set)
+    .ok_or_else(|| ApiError::not_found("动作定义不存在"))?;
+  Ok((row, binding, &set.spec))
+}
+
+pub(crate) async fn list(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+) -> ApiResult<Vec<ActionListItem>> {
+  require_list(&auth)?;
+  let world = state
+    .db
+    .call(|c| World::from_rows(db::all_resources(c)?))
+    .await?;
+  Ok(Json(
+    world
+      .services
+      .keys()
+      .filter(|name| {
+        auth
+          .services
+          .as_ref()
+          .is_none_or(|allowed| allowed.contains(*name))
+      })
+      .filter_map(|name| {
+        let (_, binding, set) = binding(&world, name).ok()?;
+        Some(ActionListItem {
+          name: name.clone(),
+          set: binding.set.clone(),
+          about: set.about.clone(),
+          actions: set.actions.keys().cloned().collect(),
+        })
+      })
+      .collect(),
+  ))
+}
+
+pub(crate) async fn catalog(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+  Path(name): Path<String>,
+) -> ApiResult<ActionCatalog> {
+  require_list(&auth)?;
+  let world = state
+    .db
+    .call(|c| World::from_rows(db::all_resources(c)?))
+    .await?;
+  let (_, binding, set) = binding(&world, &name)?;
+  let mut actions = BTreeMap::new();
+  for (key, action) in &set.actions {
+    let mut args = action.args.clone();
+    for (name, arg) in &mut args {
+      if let Some(default) = binding.defaults.get(name) {
+        arg.default = Some(default.clone());
+      }
+    }
+    actions.insert(
+      key.clone(),
+      ActionInfo {
+        about: action.about.clone(),
+        effect: action
+          .effect
+          .ok_or_else(|| ApiError::invalid("动作缺少 effect"))?,
+        response: action.response,
+        args,
+      },
+    );
+  }
+  Ok(Json(ActionCatalog {
+    name,
+    set: binding.set.clone(),
+    about: set.about.clone(),
+    actions,
+  }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Call {
+  #[serde(default)]
+  args: BTreeMap<String, Value>,
+}
+
+pub(crate) async fn upload(auth: Auth) -> ApiResult<()> {
+  auth.require(Perm::Use)?;
+  Err(request::unsupported().into())
+}
+
+pub(crate) async fn call(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+  Path((name, key)): Path<(String, String)>,
+  Extension(audit): Extension<AuditSlot>,
+  body: Result<Json<Call>, JsonRejection>,
+) -> Result<Response, AppError> {
+  auth.require(Perm::Use)?;
+  let Json(call) =
+    body.map_err(|_| ApiError::invalid("动作请求格式不正确"))?;
+  let snap = snapshot::load(&state.db).await?;
+  let (row, binding, set) = binding(&snap.world, &name)?;
+  let action = set
+    .actions
+    .get(&key)
+    .ok_or_else(|| ApiError::not_found("服务没有此动作"))?;
+  audit.set_detail(match action.effect {
+    Some(Effect::Write) => "修改".into(),
+    _ => "查询".into(),
+  });
+  if action.uses_file() {
+    return Err(request::unsupported().into());
+  }
+  if snapshot::service_runtime_server(&snap, &name)
+    != Some(row.spec.server.as_str())
+    || state.is_service_busy(&name)
+  {
+    return Err(
+      ApiError::new(ErrorCode::Busy, "服务正在变更，请稍后再试")
+        .into(),
+    );
+  }
+  let mut masks = secret_policy::redact_values(&snap.secrets);
+  let auth_header = if let Some(auth) = &set.auth {
+    let secret = &binding.secret;
+    if secret_policy::is_system_secret(secret)
+      || snap
+        .secret_restrictions
+        .get(secret)
+        .is_some_and(|allowed| !allowed.contains(&name))
+    {
+      return Err(
+        ApiError::new(ErrorCode::Forbidden, "服务无权使用绑定的密钥")
+          .into(),
+      );
+    }
+    let value = snap
+      .secrets
+      .get(secret)
+      .ok_or_else(|| ApiError::invalid("请检查服务绑定的密钥"))?;
+    // 通用脱敏忽略短值，当前动作使用的密钥始终遮盖。
+    masks.push(value.clone());
+    Some((auth, value.as_str()))
+  } else {
+    None
+  };
+  crate::log_redact::add_encoded_values(&mut masks);
+  let result: Result<ActionResult, ApiError> = async {
+    let job = request::build(
+      action,
+      auth_header,
+      row.action_port(binding)?,
+      &binding.defaults,
+      &call.args,
+      db::now_ms(),
+    )?;
+    // 不派生后台任务，请求断开时 Hub 的 InFlight 会取消 Agent 调用。
+    let reply = state
+      .hub
+      .call(
+        &row.spec.server,
+        AgentOp::HttpFetch(job),
+        Duration::from_secs(30),
+        None,
+        &Default::default(),
+      )
+      .await
+      .map_err(|_| {
+        response::failure(action, None, "请求失败或超时")
+      })?;
+    response::filter(set, action, reply, &masks)
+  }
+  .await;
+  // 动作错误不附加控制面私有的历史排障提示。
+  Ok(match result {
+    Ok(result) => Json(result).into_response(),
+    Err(mut e) => {
+      e.message = mask_values(&e.message, &masks);
+      e.hint = e.hint.map(|h| mask_values(&h, &masks));
+      let status = StatusCode::from_u16(e.code.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+      (status, Json(e)).into_response()
+    }
+  })
+}
+
+#[cfg(test)]
+mod tests;
