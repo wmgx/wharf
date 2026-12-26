@@ -21,7 +21,9 @@ import {
 import { MetricsPanel } from "@/components/metrics";
 import { diagnosisOf, LAYER, routeTone } from "@/components/health";
 import { ResourceNote } from "./note";
+import { ServiceActionsCard } from "./actions-card";
 import { LimitsSuggestDialog } from "./limits-suggest";
+import { hasBoundActions } from "@/lib/serviceActions";
 import {
   buildServiceUpgradeItems,
   serviceCheckableImages,
@@ -294,6 +296,13 @@ export function ServiceOverviewTab({
               />
             </div>
           </Card>
+        )}
+
+        {hasBoundActions(svc.spec) && svc.spec.actions?.set && (
+          <ServiceActionsCard
+            name={svc.name}
+            setName={svc.spec.actions.set}
+          />
         )}
       </div>
 

@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { PLAN_ACTION_META, PLAN_LAYER_LABELS, formatPlanAddress } from "@/lib/planDisplay";
 import type { PlanDetail, PlanSummary } from "@/types";
 
 const STATUS_META: Record<PlanSummary["status"], ["ok" | "warn" | "idle", string]> = {
@@ -40,7 +41,9 @@ export function ObservePlansPanel() {
     const q = query.trim().toLowerCase();
     return (data ?? []).filter((p) => {
       if (!q) return true;
-      return `${p.plan_id} ${p.note ?? ""} ${(p.addresses ?? []).join(" ")}`.toLowerCase().includes(q);
+      const addrs = p.addresses ?? [];
+      const formatted = addrs.map(formatPlanAddress).join(" ");
+      return `${p.plan_id} ${p.note ?? ""} ${addrs.join(" ")} ${formatted}`.toLowerCase().includes(q);
     });
   }, [data, query]);
 
@@ -99,8 +102,11 @@ export function ObservePlansPanel() {
                 key: "addresses",
                 header: "涉及对象",
                 cell: (p) => (
-                  <span className="font-mono text-meta text-muted-foreground break-all">
-                    {p.addresses?.length ? p.addresses.slice(0, 4).join("、") : "-"}
+                  <span
+                    className="font-mono text-meta text-muted-foreground break-all"
+                    title={p.addresses?.length ? p.addresses.join("、") : undefined}
+                  >
+                    {p.addresses?.length ? p.addresses.slice(0, 4).map(formatPlanAddress).join("、") : "-"}
                     {p.addresses && p.addresses.length > 4 ? ` 等 ${p.addresses.length} 项` : ""}
                   </span>
                 ),
@@ -164,15 +170,23 @@ export function ObservePlansPanel() {
                 </div>
               )}
               <div className="divide-y rounded-lg border">
-                {detail.items.map((it) => (
-                  <div key={it.id} className="space-y-1 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-medium">{it.address}</span>
-                      <StatusBadge tone="warn" text={it.action} />
+                {detail.items.map((it) => {
+                  const action = PLAN_ACTION_META[it.action];
+                  return (
+                    <div key={it.id} className="space-y-1 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 break-all" title={it.address}>
+                          <span className="font-mono font-medium">{formatPlanAddress(it.address)}</span>
+                          <span className="ml-2 text-muted-foreground">
+                            {PLAN_LAYER_LABELS[it.layer] ?? it.layer}
+                          </span>
+                        </div>
+                        <StatusBadge tone={action?.tone ?? "warn"} text={action?.text ?? it.action} />
+                      </div>
+                      <div className="text-muted-foreground wrap-anywhere">{it.reason}</div>
                     </div>
-                    <div className="text-muted-foreground">{it.reason}</div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

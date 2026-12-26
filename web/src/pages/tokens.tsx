@@ -13,26 +13,17 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import {
+  PERMS,
+  PERM_LABEL,
+  PRESETS,
+  requiresRead,
+  resolveCustomPerms,
+  toggleCustomPerm,
+  type Preset,
+} from "@/lib/tokenPerms";
 import type { CreatedToken, Perm, ServiceView, TokenSettings, TokenView } from "@/types";
 import type { RotatedToken, TokenExplain } from "@/types.gen";
-
-const PERMS: [Perm, string, string][] = [
-  ["read", "查看", "看所有状态、日志、配置（不含密钥明文）"],
-  ["plan", "预览改动", "预览改动、探测网络"],
-  ["apply", "执行改动", "执行不含高风险项的计划、上传代码、触发备份"],
-  ["confirm", "确认高风险", "删数据、覆盖、公开到外网、从备份恢复"],
-  ["exec", "容器执行", "容器终端、端口转发、改服务文件、容器/脚本任务"],
-  ["host", "宿主机操作", "宿主机命令/目录/apt、特权或 host 网络容器、未纳管容器、系统配置（需目标服务器开对应开关；控制面所在机还需管理权限）"],
-  ["admin", "管理", "服务器增删、厂商账号、密钥、访问令牌、审计、升级、SSO 与应用账号"],
-];
-const PERM_LABEL = Object.fromEntries(PERMS.map(([p, l]) => [p, l])) as Record<Perm, string>;
-
-type Preset = "ai" | "read" | "all" | "custom";
-const PRESETS: Record<Exclude<Preset, "custom">, Perm[]> = {
-  ai: ["read", "plan", "apply", "exec"],
-  read: ["read"],
-  all: PERMS.map(([p]) => p),
-};
 
 async function copy(text: string) {
   try {
@@ -143,7 +134,11 @@ export function Tokens() {
 
   const kw = search.trim().toLowerCase();
   const rows = (data ?? []).filter(
-    (t) => !kw || `${t.name} ${t.perms.join(" ")}`.toLowerCase().includes(kw),
+    (t) =>
+      !kw ||
+      `${t.name} ${t.perms.join(" ")} ${t.perms.map((p) => PERM_LABEL[p] ?? p).join(" ")}`
+        .toLowerCase()
+        .includes(kw),
   );
 
   return (
@@ -481,7 +476,14 @@ function TokenDialog({ token, taken, onCreated, onClose }: { token: TokenView | 
     setFrom(value);
     setError((current: unknown) => isSourceError(current) ? null : current);
   };
-  const perms = preset === "custom" ? custom : PRESETS[preset];
+  const changePreset = (next: Preset) => {
+    if (next === "custom" && preset !== "custom") {
+      setCustom(PRESETS[preset]);
+    }
+    setPreset(next);
+  };
+  const readLocked = requiresRead(custom);
+  const perms = preset === "custom" ? resolveCustomPerms(custom) : PRESETS[preset];
   const expiryOptions: [string, string][] = [
     ...(token ? [[ "keep", `不改（${expiryLabel(token.expires_at)}）`] as [string, string]] : []),
     ["never", "永不过期"], ["1", "1 天"], ["7", "7 天"], ["30", "30 天"], ["90", "90 天"],
@@ -523,28 +525,32 @@ function TokenDialog({ token, taken, onCreated, onClose }: { token: TokenView | 
               value={preset}
               options={[
                 ["ai", "AI 运维"],
+                ["use", "使用服务"],
                 ["read", "只读"],
                 ["all", "全部"],
                 ["custom", "自定义"],
               ]}
-              onChange={setPreset}
+              onChange={changePreset}
             />
           </Field>
           <div className="grid gap-1.5">
-            {PERMS.map(([p, label, hint]) => (
-              <label key={p} className={`flex items-start gap-2.5 text-sm ${preset === "custom" && p !== "read" ? "cursor-pointer" : ""}`}>
-                <Checkbox
-                  className="mt-0.5"
-                  checked={perms.includes(p)}
-                  disabled={preset !== "custom" || p === "read"}
-                  onCheckedChange={(v) => setCustom((c) => (v === true ? [...c, p] : c.filter((x) => x !== p)))}
-                />
-                <span className="grid">
-                  <span>{label}</span>
-                  <span className="text-xs text-muted-foreground">{hint}</span>
-                </span>
-              </label>
-            ))}
+            {PERMS.map(([p, label, hint]) => {
+              const disabled = preset !== "custom" || (p === "read" && readLocked);
+              return (
+                <label key={p} className={`flex items-start gap-2.5 text-sm ${disabled ? "" : "cursor-pointer"}`}>
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={perms.includes(p)}
+                    disabled={disabled}
+                    onCheckedChange={(v) => setCustom((c) => toggleCustomPerm(c, p, v === true))}
+                  />
+                  <span className="grid">
+                    <span>{label}</span>
+                    <span className="text-xs text-muted-foreground">{hint}</span>
+                  </span>
+                </label>
+              );
+            })}
           </div>
           <Field label="有效期">
             <div className="max-w-full overflow-x-auto whitespace-nowrap">
@@ -572,7 +578,7 @@ function TokenDialog({ token, taken, onCreated, onClose }: { token: TokenView | 
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>取消</Button>
-          <Button disabled={!name || (!token && taken.includes(name)) || saving} onClick={save}>
+          <Button disabled={!name || (!token && taken.includes(name)) || perms.length === 0 || saving} onClick={save}>
             {token ? saving ? "保存中…" : "保存" : saving ? "创建中…" : "创建"}
           </Button>
         </DialogFooter>

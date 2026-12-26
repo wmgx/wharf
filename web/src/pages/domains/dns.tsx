@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { PLAN_ACTION_META, formatPlanAddress } from "@/lib/planDisplay";
 import type {
   AccountView,
   DnsDiscoverItem,
@@ -591,15 +592,18 @@ export function DomainDnsPanel() {
                 </div>
               )}
               <div className="divide-y rounded-lg border">
-                {migratePlan.items.map((it) => (
-                  <div key={it.id} className="space-y-1 p-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-medium">{it.address}</span>
-                      <StatusBadge tone="warn" text={it.action} />
+                {migratePlan.items.map((it) => {
+                  const action = PLAN_ACTION_META[it.action];
+                  return (
+                    <div key={it.id} className="space-y-1 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-medium break-all" title={it.address}>{formatPlanAddress(it.address)}</span>
+                        <StatusBadge tone={action?.tone ?? "warn"} text={action?.text ?? it.action} />
+                      </div>
+                      <div className="text-muted-foreground wrap-anywhere">{it.reason}</div>
                     </div>
-                    <div className="text-muted-foreground">{it.reason}</div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

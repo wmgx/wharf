@@ -19,6 +19,7 @@ const KINDS: Record<string, string> = {
   oom: "内存超限",
   auto_update: "自动更新",
   alert: "告警",
+  resource: "资源",
   op: "操作",
 };
 
