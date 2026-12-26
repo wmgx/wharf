@@ -16,6 +16,7 @@ export interface AccessIpSummary {
    * 窗口内命中筛选条件的请求次数。
    */
   matched: number;
+  protected_reason?: string | null;
   /**
    * 代表性请求路径（不含 query，最多 5 条）。
    */
@@ -1927,6 +1928,8 @@ export interface FileSpec {
 export interface FiringView {
   ack?: AlertAckView | null;
   body?: string;
+  group?: string | null;
+  level: AlertLevel;
   meta?: AlertMeta | null;
   rule: string;
   /**
@@ -5283,6 +5286,10 @@ export type TaskSpec = ({
    * 失败和恢复时发通知。
    */
   notify: boolean;
+  /**
+   * 连续失败几次后通知；不填时根据调度间隔决定。
+   */
+  notify_after?: number | null;
   notify_on_change?: boolean;
   /**
    * 5 段 cron（分 时 日 月 周），北京时间。
@@ -5305,6 +5312,10 @@ export type TaskStatus = "running" | "succeeded" | "failed" | "timed_out" | "ski
 
 export interface TaskView {
   data_bytes?: number | null;
+  /**
+   * 实际采用的连续失败次数。
+   */
+  effective_notify_after?: number | null;
   hook_url?: string | null;
   last?: TaskRunView | null;
   migrating?: boolean;

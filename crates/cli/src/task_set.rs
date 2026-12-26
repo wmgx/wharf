@@ -21,6 +21,9 @@ pub struct SetArgs {
   timeout: Option<u64>,
   #[arg(long)]
   notify: Option<bool>,
+  /// 连续失败几次后通知（1～10）。
+  #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+  notify_after: Option<u8>,
   #[arg(long)]
   skip_if_stopped: Option<bool>,
   #[arg(long)]
@@ -103,7 +106,7 @@ pub struct SetArgs {
 impl SetArgs {
   fn edits(
     &self,
-  ) -> [(bool, &'static str, &'static [&'static str]); 31] {
+  ) -> [(bool, &'static str, &'static [&'static str]); 32] {
     [
       (self.schedule.is_some(), "--schedule", &[]),
       (self.use_egress || self.no_use_egress, "--use-egress", &[]),
@@ -115,6 +118,7 @@ impl SetArgs {
       (self.server.is_some(), "--server", &[]),
       (self.timeout.is_some(), "--timeout", &[]),
       (self.notify.is_some(), "--notify", &[]),
+      (self.notify_after.is_some(), "--notify-after", &[]),
       (
         self.skip_if_stopped.is_some(),
         "--skip-if-stopped",
@@ -264,6 +268,9 @@ fn apply_task_set(
   }
   if let Some(notify) = args.notify {
     spec.notify = notify;
+  }
+  if args.notify_after.is_some() {
+    spec.notify_after = args.notify_after;
   }
   if let Some(skip) = args.skip_if_stopped {
     spec.skip_if_stopped = skip;

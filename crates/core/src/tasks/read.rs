@@ -96,6 +96,7 @@ pub(super) async fn build_views(
         (None, false)
       };
     out.push(TaskView {
+      effective_notify_after: Some(super::notify_after(&spec)),
       target_server,
       migrating,
       data_bytes: None,

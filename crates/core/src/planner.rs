@@ -5650,7 +5650,8 @@ fn gateway_items_with_remote(
                       .all(|site| before.sites.contains(site))
                 }),
           expect: (gw.spec.kind == GatewayKind::Caddy)
-            .then(|| r.fingerprint()),
+            .then(|| r.plan_fingerprint(desired, net, name))
+            .transpose()?,
           stale_acme_domains,
         },
       );

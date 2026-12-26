@@ -189,8 +189,8 @@ pub(super) async fn skip_sample(
       service_overrides::service_of_subject(rule.id, subject)
     }
     "domain_down" | "route_5xx" | "sso_login_failed"
-    | "server_offline" | "host_unit_down" | "link_loss"
-    | "tailnet_relay" => None,
+    | "server_offline" | "probe_vantage" | "host_unit_down"
+    | "link_loss" | "tailnet_relay" => None,
     _ => return false,
   };
   if !enabled() || !state.locks.has_alert_windows(now) {

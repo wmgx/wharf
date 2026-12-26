@@ -123,6 +123,13 @@ pub async fn ensure_loaded(state: &AppState) {
     .call(|c| {
       let cfg = db::setting(c, CONFIG_KEY)?;
       let mut stmt = c
+        .prepare("SELECT subject, MAX(ended_at) FROM uptime_intervals WHERE rule = 'server_offline' AND ended_at IS NOT NULL GROUP BY subject")
+        .map_err(db::sql_err)?;
+      let recovered_at = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .and_then(Iterator::collect::<Result<BTreeMap<_, _>, _>>)
+        .map_err(db::sql_err)?;
+      let mut stmt = c
         .prepare(
           "SELECT rule, subject, since, title, body, delivery, suppressed, meta FROM alert_firing",
         )
@@ -192,7 +199,7 @@ pub async fn ensure_loaded(state: &AppState) {
       let custom_rules = super::custom::load_from_db(c)?;
       Ok((
         cfg,
-        firing,
+        firing, recovered_at,
         acks,
         suppressions,
         service_overrides,
@@ -203,6 +210,7 @@ pub async fn ensure_loaded(state: &AppState) {
   let (
     cfg,
     firing,
+    recovered_at,
     acks,
     suppressions,
     service_overrides,
@@ -211,6 +219,7 @@ pub async fn ensure_loaded(state: &AppState) {
     Ok((
       cfg,
       firing,
+      recovered_at,
       acks,
       suppressions,
       service_overrides,
@@ -220,6 +229,7 @@ pub async fn ensure_loaded(state: &AppState) {
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default(),
       firing,
+      recovered_at,
       acks,
       suppressions,
       service_overrides,
@@ -239,6 +249,7 @@ pub async fn ensure_loaded(state: &AppState) {
         .filter(|(_, f)| f.suppressed && f.delivery == Delivery::None)
         .map(|(key, _)| (key.clone(), deadline))
         .collect();
+      m.recovered_at = recovered_at;
       m.firing = firing;
       m.acks = acks;
       m.suppressions = suppressions;
@@ -272,7 +283,12 @@ pub(super) async fn set_firing(
     }
     None => {
       m.unsuppress_grace.remove(&key);
-      m.firing.remove(&key).map(|old| (false, Some(old.title)))
+      m.firing.remove(&key).map(|old| {
+        if key.0 == "server_offline" {
+          m.recovered_at.insert(key.1.clone(), now);
+        }
+        (false, Some(old.title))
+      })
     }
   });
   let Some((update, prev_title)) = transition else {
