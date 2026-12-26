@@ -36,7 +36,7 @@ pub fn new_token() -> String {
 /// 数据库里的权限：旧档位名（`apply_safe` 等）或逗号分隔的权限点。
 pub fn encode_perms(perms: &[Perm]) -> String {
   let mut set: BTreeSet<Perm> = perms.iter().copied().collect();
-  if set.is_empty() || set.iter().any(|p| *p != Perm::Summary) {
+  if wharf_api_types::token::needs_read(perms) {
     set.insert(Perm::Read);
   }
   set.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(",")
@@ -140,6 +140,11 @@ pub(crate) fn require_perm(
         || perms.contains(&Perm::Read)
         || perms.contains(&Perm::Admin)
     }
+    Perm::Use => {
+      perms.contains(&Perm::Use)
+        || perms.contains(&Perm::Exec)
+        || perms.contains(&Perm::Admin)
+    }
     other => perms.contains(&other),
   };
   if granted {
@@ -191,6 +196,34 @@ impl FromRequestParts<Arc<AppState>> for Auth {
       parts.extensions.get::<crate::audit::AuditSlot>()
     {
       slot.set_actor(&auth.name);
+    }
+    // 部分接口只按服务过滤，或先读取任务配置再判断权限。
+    // use 不带 read 时先限制入口，summary 仍由摘要接口单独校验。
+    if auth.has(Perm::Use) && !auth.has(Perm::Read) {
+      let route = parts
+        .extensions
+        .get::<axum::extract::MatchedPath>()
+        .map(|path| path.as_str());
+      if !matches!(
+        route,
+        Some(
+          "/api/whoami"
+            | "/api/version"
+            | "/api/summary"
+            | "/api/actions"
+            | "/api/services/{name}/actions"
+            | "/api/services/{name}/actions/{action}"
+            | "/api/services/{name}/actions/{action}/upload"
+        )
+      ) {
+        return Err(
+          ApiError::new(
+            ErrorCode::Forbidden,
+            "使用服务的令牌无权访问这个接口",
+          )
+          .into(),
+        );
+      }
     }
     Ok(auth)
   }

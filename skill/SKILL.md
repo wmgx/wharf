@@ -38,6 +38,9 @@ wharf ops whoami --json
 
 ## 查服务和服务器
 
+要使用服务本身的功能，先跑 `wharf x`，再用 `wharf x <服务>` 看动作和默认值，用 `wharf x <服务> <动作> --help` 看参数。写动作直接生效，先核对并取得授权。
+只选 `use` 可调用范围内的动作，包括获取所绑定面板里任意用户的连接地址。保护好结果，不要公开或缓存。单选 `use` 或与 `summary` 组合都不附带 `read`，`exec` 或 `admin` 已包含 `use`。
+
 ```bash
 wharf service list --fields name,status.summary
 wharf service show app --json

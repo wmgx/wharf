@@ -80,6 +80,7 @@ mod uptime;
 mod variables;
 mod view;
 mod wait;
+mod x;
 
 #[derive(Subcommand)]
 pub enum DataCmd {
@@ -596,6 +597,8 @@ pub enum Command {
   /// 服务（一个服务就是一个 compose project）。
   #[command(subcommand)]
   Service(ServiceCmd),
+  /// 列出或调用已绑定的服务动作。用 `wharf x <服务> <动作> --help` 查看参数。
+  X(x::XArgs),
   /// 网关。
   #[command(subcommand)]
   Gateway(GatewayCmd),
@@ -2112,6 +2115,8 @@ pub enum ServiceCmd {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+  /// 查看或替换服务动作绑定，--off 解除。修改需要 admin 权限。
+  Actions(x::BindingArgs),
   /// 自定义监控：服务所在机器每分钟请求 `http://127.0.0.1:<端口><路径>`，连续 3 次不正常推送。
   /// 例：`wharf service monitor blog --path /health --keyword ok --apply`；`--off` 关闭。
   Monitor {
@@ -3205,7 +3210,9 @@ pub enum TokenCmd {
   /// 新建 token（只显示这一次）。给 AI 常用 `--perms plan,apply,exec`；监控小组件可用 `--perms summary`。
   Create {
     name: String,
-    /// 权限点，逗号分隔：summary、read、plan、apply、confirm、exec、host、admin（非 summary 权限自动带上 read）。
+    /// 权限点，逗号分隔：summary、use、read、plan、apply、confirm、exec、host、admin。
+    /// 只选 summary、use 中的一项或两项时不附带 read。use 可调用服务动作，
+    /// 包括获取所绑定面板里任意用户的连接地址。exec 或 admin 已含 use。
     #[arg(
       long,
       conflicts_with = "scope",
@@ -3315,6 +3322,9 @@ fn quiet_supported(
     args = nested;
   }
   let path = command_paths::business_path(&path);
+  if path == ["x"] {
+    return !args.contains_id("service");
+  }
   let flag = |id| {
     args
       .try_get_one::<bool>(id)
@@ -3384,7 +3394,7 @@ fn quiet_supported(
 async fn main() {
   use clap::error::ErrorKind;
   let app = command_paths::app();
-  let argv: Vec<_> = std::env::args_os().collect();
+  let argv = x::prepare(&app, std::env::args_os().collect());
   let parse = command_paths::parse(&app, &argv);
   let (mut cli, matches) = match parse {
     Ok(parsed) => parsed,
@@ -3417,6 +3427,15 @@ async fn main() {
       std::process::exit(1);
     }
   };
+  if matches!(cli.command, Command::X(_)) && cli.changed.is_some() {
+    print::error(
+      &wharf_api_types::ApiError::invalid(
+        "wharf x 不支持 --changed，动作结果可能包含连接地址，不能缓存到本机",
+      ),
+      true,
+    );
+    std::process::exit(1);
+  }
   if cli.quiet && !quiet_supported(&app, &matches) {
     print::error(&print::quiet_unsupported(), false);
     std::process::exit(1);

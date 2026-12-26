@@ -10,6 +10,14 @@ use crate::{
   view::{Perm, TokenSettings},
 };
 
+/// 只有 summary、use 或两者组合时，不附带配置和数据的读取权限。
+pub fn needs_read(perms: &[Perm]) -> bool {
+  perms.is_empty()
+    || perms
+      .iter()
+      .any(|p| !matches!(p, Perm::Summary | Perm::Use))
+}
+
 impl TokenSettings {
   pub fn normalize(&mut self) -> Result<(), ApiError> {
     self.expires_at = self.expires_at.and_then(|time| {
@@ -50,11 +58,11 @@ impl TokenSettings {
       return Err(
         ApiError::invalid("perms 不能为空，至少要指定一个权限点")
           .with_hint(
-            "可选：summary、read、plan、apply、confirm、exec、host、admin",
+            "可选：summary、use、read、plan、apply、confirm、exec、host、admin",
           ),
       );
     }
-    if self.perms.iter().any(|p| *p != Perm::Summary) {
+    if needs_read(&self.perms) {
       self.perms.push(Perm::Read);
     }
     self.perms.sort_unstable();

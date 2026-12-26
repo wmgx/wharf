@@ -215,7 +215,7 @@ fn fixed_items(
   explanation: &Explanation<'_>,
   service: Option<&str>,
 ) -> Vec<TokenExplainItem> {
-  use Perm::{Admin, Apply, Exec, Host, Plan, Read, Summary};
+  use Perm::{Admin, Apply, Exec, Host, Plan, Read, Summary, Use};
 
   let scoped = explanation.row.services.is_some();
 
@@ -254,6 +254,13 @@ fn fixed_items(
       None,
     ),
     ("查看服务", Method::GET, "/api/services/{svc}", Read, None),
+    (
+      "调用服务动作",
+      Method::POST,
+      "/api/services/{svc}/actions/<动作>",
+      Use,
+      None,
+    ),
     (
       "看服务日志",
       Method::GET,
@@ -464,7 +471,7 @@ mod tests {
       };
       let result =
         explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-      assert_eq!(result.items.len(), 22);
+      assert_eq!(result.items.len(), 23);
       let item = |op: &str| {
         result.items.iter().find(|item| item.op == op).unwrap()
       };
@@ -545,7 +552,7 @@ mod tests {
     row.expires_at = Some(0);
     let result =
       explain(&row, Utc::now(), ExplainQuery::default()).unwrap();
-    assert_eq!(result.items.len(), 22);
+    assert_eq!(result.items.len(), 23);
     for item in result.items {
       assert_eq!(item.verdict, ExplainVerdict::Deny);
       assert_eq!(
