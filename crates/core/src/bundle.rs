@@ -198,6 +198,12 @@ pub(crate) async fn export(
       }
     }
     fleet.services.retain(|name, _| req.services.contains(name));
+    fleet.action_sets.retain(|name, _| {
+      fleet
+        .services
+        .values()
+        .any(|s| s.actions.as_ref().is_some_and(|a| &a.set == name))
+    });
     fleet.routes.retain(|route| {
       req.services.contains(&route.service)
         || route.paths.iter().any(|path| {

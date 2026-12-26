@@ -511,6 +511,7 @@ mod tests {
       backup: None,
       stopped: false,
       monitor: None,
+      actions: None,
       start_timeout_secs: None,
       log_alerts: vec![],
       port_checks: Default::default(),

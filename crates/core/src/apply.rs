@@ -424,11 +424,14 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
-  if plan
-    .items
-    .iter()
-    .any(|item| item.address.starts_with("egress_proxy/"))
-  {
+  if plan.items.iter().any(|item| {
+    item.address.starts_with("egress_proxy/")
+      || item.address.starts_with("action_set/")
+      || (item.layer == wharf_api_types::plan::Layer::Config
+        && item.address.starts_with("service/")
+        && item.before.as_ref().and_then(|v| v.get("actions"))
+          != item.after.as_ref().and_then(|v| v.get("actions")))
+  }) {
     crate::auth::require_perm(perms, Perm::Admin)?;
   }
   if plan.service_action.as_ref().is_some_and(|action| {

@@ -124,7 +124,7 @@ pub fn check_service_scope(
   let path: Vec<_> = path.split('/').collect();
   match *method {
     Method::GET | Method::HEAD => match path.as_slice() {
-      ["", "api", "whoami" | "version"]
+      ["", "api", "whoami" | "version" | "actions"]
       | ["", "api", "uploads", _] => true,
       ["", "api", "services", name, ..] => {
         contains_service(services, name)
@@ -377,12 +377,18 @@ pub fn require_plan_request(
       change,
       Change::UpsertEgressProxy { .. }
         | Change::RemoveEgressProxy { .. }
+        | Change::UpsertActionSet { .. }
+        | Change::RemoveActionSet { .. }
     )
   }) || req
     .fleet
     .iter()
     .chain(req.partial.iter())
-    .any(|fleet| !fleet.egress_proxies.is_empty())
+    .any(|fleet| !fleet.egress_proxies.is_empty() || !fleet.action_sets.is_empty())
+    || req.fleet.as_ref().is_some_and(|f| !current.action_sets.is_empty()
+      || current.services.iter().any(|(n,r)| r.spec.actions.is_some() && !f.services.contains_key(n)))
+    || req.changes.iter().any(|c| matches!(c, Change::RemoveService {name,..}
+      if current.services.get(name).is_some_and(|r| r.spec.actions.is_some())))
   {
     crate::auth::require_perm(
       &auth.perms,
@@ -415,6 +421,18 @@ pub fn require_plan_request(
       Change::UpsertService { name, spec, .. } => Some((name, spec)),
       _ => None,
     }));
+  if submitted.clone().any(|(name, spec)| {
+    current
+      .services
+      .get(name)
+      .and_then(|r| r.spec.actions.as_ref())
+      != spec.actions.as_ref()
+  }) {
+    crate::auth::require_perm(
+      &auth.perms,
+      wharf_api_types::view::Perm::Admin,
+    )?;
+  }
   if !auth.human {
     for (_, spec) in submitted.clone() {
       if spec.volumes.iter().any(|v| v.host_path.is_some())
@@ -535,6 +553,12 @@ pub fn require_plan_request(
   if let Some(partial) = &req.partial {
     blocked.extend(
       partial
+        .action_sets
+        .keys()
+        .map(|n| format!("action_set/{n}")),
+    );
+    blocked.extend(
+      partial
         .egress_proxies
         .keys()
         .map(|n| format!("egress_proxy/{n}")),
@@ -607,6 +631,10 @@ pub fn require_plan_request(
         Some(format!("bookmark/{}", id.as_deref().unwrap_or("new")))
       }
       Change::RemoveBookmark { id } => Some(format!("bookmark/{id}")),
+      Change::UpsertActionSet { name, .. }
+      | Change::RemoveActionSet { name } => {
+        Some(format!("action_set/{name}"))
+      }
       Change::UpsertEgressProxy { name, .. }
       | Change::RemoveEgressProxy { name } => {
         Some(format!("egress_proxy/{name}"))

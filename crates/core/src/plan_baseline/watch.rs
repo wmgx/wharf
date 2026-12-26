@@ -66,7 +66,11 @@ pub(crate) fn expand_watched(
     }
   }
   for (name, s) in &world.services {
-    if on_watched_server(&s.spec.server) {
+    if on_watched_server(&s.spec.server)
+      || s.spec.actions.as_ref().is_some_and(|a| {
+        scope.resources.contains(&format!("action_set/{}", a.set))
+      })
+    {
       watched.insert(format!("service/{name}"));
     }
   }

@@ -81,6 +81,7 @@ fn resource_kind(kind: &str) -> bool {
       | "edge"
       | "bookmark"
       | "var"
+      | "action_set"
       | "egress_proxy"
       | "dns"
   )
@@ -475,7 +476,7 @@ impl BaselineScope {
         }
       }
       "egress_proxy" => self.all_servers = true,
-      "server" | "bookmark" | "var" => {}
+      "server" | "bookmark" | "var" | "action_set" => {}
       _ => return None,
     }
     Some(())
@@ -524,11 +525,15 @@ impl BaselineScope {
               PublicRef::Own(..) => {}
             }
           }
+          if let Some(binding) = &spec.actions {
+            self.add("action_set", &binding.set);
+          }
           self.watch_core_routes |= spec.heartbeat.is_some();
           self.all_servers |= spec.use_egress;
           self.inputs.secrets.extend(
             crate::secret_policy::service_render_refs(spec)
               .chain(crate::secret_policy::git_token(spec))
+              .chain(crate::secret_policy::action_secret(spec))
               .chain(crate::secret_policy::build_secrets(spec))
               .map(str::to_owned),
           );
@@ -709,7 +714,7 @@ impl BaselineScope {
           self.inputs.secrets.insert(secret.clone());
         }
       }
-      "var" | "bookmark" => {}
+      "var" | "bookmark" | "action_set" => {}
       _ => return None,
     }
     Some(())

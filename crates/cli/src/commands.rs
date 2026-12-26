@@ -4937,6 +4937,7 @@ async fn service(
             volumes: vec![],
             backup: None,
             stopped: false,
+            actions: None,
             monitor: None,
             start_timeout_secs: None,
             log_alerts: vec![],

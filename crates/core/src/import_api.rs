@@ -282,6 +282,7 @@ pub async fn preview(
       backup: None,
       stopped: converted.stopped,
       monitor: None,
+      actions: None,
       start_timeout_secs: None,
       log_alerts: vec![],
       port_checks: Default::default(),

@@ -298,6 +298,7 @@ pub(crate) fn merge_settings(
   {
     spec.ports = crate::import::compose_ports(content);
   }
+  spec.actions = current.actions.clone();
   spec.monitor = current.monitor.clone().filter(|m| {
     let valid = !spec.ports.is_empty()
       && m.port.as_ref().is_none_or(|name| {
