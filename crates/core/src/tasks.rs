@@ -767,6 +767,52 @@ async fn start_with_guard(
   }
 }
 
+fn notify_after(spec: &TaskSpec) -> u8 {
+  spec.notify_after.unwrap_or_else(|| {
+    if Cron::parse(&spec.schedule).is_ok_and(|cron| cron.frequent()) {
+      3
+    } else {
+      1
+    }
+  })
+}
+
+/// 通知和状态页共用最近几次有效结果，手动执行既不累计也不打断。
+fn task_failure(
+  c: &rusqlite::Connection,
+  task: &str,
+  run_id: i64,
+  threshold: u8,
+) -> Result<Option<TaskStatus>, ApiError> {
+  let mut stmt = c
+    .prepare_cached(
+      "SELECT status FROM task_runs
+       WHERE task = ?1 AND id <= ?2 AND trigger != 'manual'
+         AND status IN ('failed', 'timed_out', 'succeeded')
+       ORDER BY id DESC LIMIT ?3",
+    )
+    .map_err(sql_err)?;
+  let statuses = stmt
+    .query_map(params![task, run_id, threshold], |r| {
+      Ok(dec(&r.get::<_, String>(0)?))
+    })
+    .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    .map_err(sql_err)?;
+  Ok(failure_streak(&statuses, threshold))
+}
+
+fn failure_streak(
+  newest_first: &[TaskStatus],
+  threshold: u8,
+) -> Option<TaskStatus> {
+  let recent = newest_first.get(..usize::from(threshold))?;
+  recent.first().copied().filter(|_| {
+    recent
+      .iter()
+      .all(|s| matches!(s, TaskStatus::Failed | TaskStatus::TimedOut))
+  })
+}
+
 /// 任务失败和恢复时推送（任务开了通知时）。
 pub(crate) async fn notify_result(
   state: &AppState,
@@ -820,21 +866,33 @@ pub(crate) async fn notify_result(
   let ok = status == TaskStatus::Succeeded;
   let task = name.to_string();
   let server = state.db.call(move |c| {
-    let server = c.query_row(
-      "SELECT json_extract(spec, '$.server'),
-              COALESCE(json_extract(spec, '$.enabled'), 1)
+    let row = c.query_row(
+      "SELECT spec, COALESCE(json_extract(spec, '$.enabled'), 1)
                 AND COALESCE(json_extract(spec, '$.notify'), 1)
        FROM tasks WHERE name = ?1
-        AND EXISTS (SELECT 1 FROM task_runs WHERE id = ?2 AND task = ?1)",
+        AND EXISTS (SELECT 1 FROM task_runs WHERE id = ?2 AND task = ?1 AND trigger != 'manual')",
       params![task, run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
     ).optional().map_err(sql_err)?;
-    let Some((server, notify)) = server else { return Ok(None) };
+    let Some((raw, notify)) = row else { return Ok(None) };
     let key = task_notice_key(&task);
     if !notify {
       db::set_setting(c, &key, None)?;
       return Ok(None);
     }
-    Ok(crate::notify::transition_row(c, &key, ok)?.then_some(server))
+    let spec: TaskSpec = serde_json::from_str(&raw).map_err(db::json_err)?;
+    let previous = db::setting(c, &key)?;
+    if ok {
+      db::set_setting(c, &key, None)?;
+      return Ok((previous.as_deref() == Some("fail")).then_some(spec.server));
+    }
+    if previous.as_deref().is_some_and(|v| v != "ok")
+      || task_failure(c, &task, run_id, notify_after(&spec))?.is_none()
+    {
+      return Ok(None);
+    }
+    // 先占位去重。只有实际进入推送的失败才标为需要恢复。
+    db::set_setting(c, &key, Some(&run_id.to_string()))?;
+    Ok(Some(spec.server))
   }).await;
   let Ok(Some(server)) = server else { return };
   let title = if ok {
@@ -842,11 +900,9 @@ pub(crate) async fn notify_result(
   } else {
     format!("定时任务 {name} {}", status_text(status))
   };
-  crate::rules::notice(
+  let delivered = crate::rules::task_notice(
     state,
-    "task",
-    Some(name),
-    None,
+    name,
     ok,
     crate::notify::Event {
       title,
@@ -858,6 +914,20 @@ pub(crate) async fn notify_result(
     },
   )
   .await;
+  if !ok && delivered {
+    let key = task_notice_key(name);
+    let _ = state
+      .db
+      .call(move |c| {
+        c.execute(
+          "UPDATE settings SET value = 'fail' WHERE key = ?1 AND value = ?2",
+          params![key, run_id.to_string()],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+      })
+      .await;
+  }
 }
 
 fn task_notice_key(name: &str) -> String {
@@ -1779,24 +1849,21 @@ fn dec(s: &str) -> TaskStatus {
   serde_json::from_value(s.into()).unwrap_or(TaskStatus::Failed)
 }
 
-/// 最近一次（不算跳过和运行中）失败或超时的任务，给"需要注意"。
+/// 已连续失败达到通知阈值的任务，给“需要注意”。
 pub async fn issues(state: &AppState) -> Vec<Issue> {
   let rows = state
     .db
     .call(|c| {
-      let mut stmt = c
-        .prepare(
-          "SELECT t.name, r.status FROM tasks t JOIN task_runs r ON r.id = (
-             SELECT id FROM task_runs WHERE task = t.name AND status NOT IN ('skipped', 'running', 'cancelled')
-             ORDER BY id DESC LIMIT 1)
-           WHERE r.status IN ('failed', 'timed_out')
-             AND COALESCE(json_extract(t.spec, '$.enabled'), 1) = 1 ORDER BY t.name",
-        )
-        .map_err(sql_err)?;
-      let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(sql_err)?;
-      rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+      let mut failures = Vec::new();
+      for (name, spec, _) in load_rows(c)? {
+        if spec.enabled
+          && let Some(status) =
+            task_failure(c, &name, i64::MAX, notify_after(&spec))?
+        {
+          failures.push((name, status));
+        }
+      }
+      Ok(failures)
     })
     .await
     .unwrap_or_default();
@@ -1805,7 +1872,7 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
     .map(|(n, s)| Issue {
       code: "task_failed".into(),
       level: IssueLevel::Warn,
-      title: format!("定时任务 {n} {}", status_text(dec(&s))),
+      title: format!("定时任务 {n} {}", status_text(s)),
       subject: Some(IssueSubject {
         kind: "task".into(),
         name: n,
@@ -1909,6 +1976,13 @@ fn validate(
     .settings;
   effective_task_limits(spec, settings.task_limits.as_ref())?;
   validate_schedule(spec)?;
+  if let Some(n) = spec.notify_after
+    && !(1..=10).contains(&n)
+  {
+    return Err(ApiError::invalid(
+      "连续失败通知次数须在 1 到 10 之间",
+    ));
+  }
   if spec.use_egress {
     if matches!(spec.how, TaskKind::Ping { .. }) {
       return Err(ApiError::invalid("外部报到任务不能使用分流代理"));
@@ -2895,6 +2969,39 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn frequent_task_notifies_after_three_failures() {
+    use crate::rules::tests::{
+      TEST_LOCK, notice_titles, reset_memory, test_state,
+    };
+    use TaskStatus::{Failed, Succeeded};
+    let _guard = TEST_LOCK.lock().await;
+    reset_memory();
+    let state = test_state();
+    state.db.call(|c| {
+      let spec = serde_json::json!({"server":"s1","kind":"host","command":"true","schedule":"*/5 * * * *"});
+      c.execute("INSERT INTO tasks(name,spec,created_at,updated_at) VALUES ('job',?1,0,0)", [spec.to_string()]).map_err(sql_err)?;
+      db::set_setting(c, "alerts.config", Some(r#"{"task":{"level":"digest"}}"#))
+    }).await.unwrap();
+    for (trigger, status, count, issue) in [
+      ("schedule", Failed, 0, false),
+      ("schedule", Succeeded, 0, false),
+      ("schedule", Failed, 0, false),
+      ("manual", Succeeded, 0, false),
+      ("schedule", Failed, 0, false),
+      ("schedule", Failed, 1, true),
+      ("schedule", Succeeded, 2, false),
+    ] {
+      let id = insert_run(&state, "job", status, trigger, None)
+        .await
+        .unwrap();
+      notify_result(&state, "job", id, status, "", None).await;
+      assert_eq!(notice_titles(&state, "task").await.len(), count);
+      assert_eq!(!issues(&state).await.is_empty(), issue);
+    }
+    reset_memory();
+  }
+
+  #[tokio::test]
   async fn quiet_task_clears_legacy_dedup_and_disabled_task_is_hidden()
    {
     let state = crate::rules::tests::test_state();
@@ -3356,7 +3463,7 @@ async fn task_is_cancellable_as_soon_as_run_record_is_visible() {
     &state,
     "cancel-fixture",
     TaskStatus::Failed,
-    "manual",
+    "schedule",
     None,
   )
   .await

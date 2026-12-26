@@ -740,6 +740,25 @@ pub async fn notice_with_meta(
   .await;
 }
 
+pub(crate) async fn task_notice(
+  state: &AppState,
+  name: &str,
+  ok: bool,
+  event: Event,
+) -> bool {
+  notice_at_with_meta(
+    state,
+    now_ms(),
+    "task",
+    Some(name),
+    None,
+    ok,
+    event,
+    None,
+  )
+  .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn notice_at_with_meta(
   state: &AppState,
@@ -750,11 +769,11 @@ async fn notice_at_with_meta(
   ok: bool,
   event: Event,
   meta: Option<AlertMeta>,
-) {
+) -> bool {
   if let Some(k) = key
     && !notify::transition(state, k, ok).await
   {
-    return;
+    return false;
   }
   let o = config(state).await.get(id).cloned().unwrap_or_default();
   push_with_world(
@@ -771,7 +790,7 @@ async fn notice_at_with_meta(
       world: None,
     },
   )
-  .await;
+  .await
 }
 
 struct PushArgs<'a> {
@@ -787,9 +806,12 @@ struct PushArgs<'a> {
 }
 
 /// 告警和事件通知的唯一推送出口：依次检查开关、静默、确认、抑制、级别。
-async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
+async fn push_with_world(
+  state: &AppState,
+  args: PushArgs<'_>,
+) -> bool {
   if state.is_safe_mode() {
-    return;
+    return false;
   }
   let PushArgs {
     id,
@@ -814,7 +836,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("已关闭".into()),
     )
     .await;
-    return;
+    return false;
   }
   if o.muted(now) {
     record_at_with_meta(
@@ -828,7 +850,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("静默中".into()),
     )
     .await;
-    return;
+    return false;
   }
   if let Some(subj) = subject
     && ack::is_active(state, id, subj, now).await
@@ -844,7 +866,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("已确认".into()),
     )
     .await;
-    return;
+    return false;
   }
   let cfg = config(state).await;
   let tracked = is_rule(id) || is_custom_rule(id);
@@ -874,7 +896,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
         Some(format!("被抑制：{reason}")),
       )
       .await;
-      return;
+      return false;
     }
   } else {
     match prev_delivery {
@@ -898,7 +920,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
           Some(reason),
         )
         .await;
-        return;
+        return false;
       }
       Some(Delivery::Digest) => {
         record_at_with_meta(
@@ -912,7 +934,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
           Some("并入每日汇总".into()),
         )
         .await;
-        return;
+        return false;
       }
       Some(Delivery::Urgent) | None => {}
     }
@@ -971,66 +993,73 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("并入每日汇总".into()),
     )
     .await;
-    return;
+    return true;
   }
-  let (skipped, retries) = match notify::deliver_tracked_to_targets(
-    state, &event, &o.targets,
-  )
-  .await
-  {
-    Ok(report) if report.failed.is_empty() => (None, Vec::new()),
-    Ok(report) => {
-      let mut retries = Vec::new();
-      let mut perm_msgs = Vec::new();
-      let mut retry_msgs = Vec::new();
-      for fail in report.failed {
-        let ch = fail.retry_key;
-        if fail.retryable {
-          tracing::warn!(
-            "通知渠道 {ch} 发送失败，等待重试：{}",
-            fail.error.message
-          );
-          retry_msgs.push(format!("{ch}：{}", fail.error.message));
-          retries.push((Some(ch), fail.error.message));
-        } else {
-          tracing::warn!(
-            "通知渠道 {ch} 发送失败：{}",
-            fail.error.message
-          );
-          perm_msgs.push(format!("{ch}：{}", fail.error.message));
-        }
-      }
-      let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
-        Some(format!("发送失败（重试中）：{}", retry_msgs.join("；")))
-      } else if !retries.is_empty() {
-        Some(format!(
-          "部分发送失败（部分重试中）：{}",
-          perm_msgs.join("；")
-        ))
-      } else if !report.succeeded.is_empty() {
-        Some(format!("部分发送失败：{}", perm_msgs.join("；")))
-      } else {
-        Some(format!("发送失败：{}", perm_msgs.join("；")))
-      };
-      (skipped, retries)
-    }
-    Err(notify::SendErr::Retryable(e)) => {
-      tracing::warn!("发送通知失败，等待重试：{}", e.message);
-      (
-        Some(format!("发送失败（重试中）：{}", e.message)),
-        vec![(None, e.message)],
-      )
-    }
-    Err(notify::SendErr::Permanent(e))
-      if e.code == wharf_api_types::ErrorCode::NotFound =>
+  let (skipped, retries, sent) =
+    match notify::deliver_tracked_to_targets(
+      state, &event, &o.targets,
+    )
+    .await
     {
-      (Some("没有配置通知渠道".into()), Vec::new())
-    }
-    Err(notify::SendErr::Permanent(e)) => {
-      tracing::warn!("发送通知失败：{}", e.message);
-      (Some(format!("发送失败：{}", e.message)), Vec::new())
-    }
-  };
+      Ok(report) if report.failed.is_empty() => {
+        (None, Vec::new(), true)
+      }
+      Ok(report) => {
+        let mut retries = Vec::new();
+        let mut perm_msgs = Vec::new();
+        let mut retry_msgs = Vec::new();
+        for fail in report.failed {
+          let ch = fail.retry_key;
+          if fail.retryable {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败，等待重试：{}",
+              fail.error.message
+            );
+            retry_msgs.push(format!("{ch}：{}", fail.error.message));
+            retries.push((Some(ch), fail.error.message));
+          } else {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败：{}",
+              fail.error.message
+            );
+            perm_msgs.push(format!("{ch}：{}", fail.error.message));
+          }
+        }
+        let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
+          Some(format!(
+            "发送失败（重试中）：{}",
+            retry_msgs.join("；")
+          ))
+        } else if !retries.is_empty() {
+          Some(format!(
+            "部分发送失败（部分重试中）：{}",
+            perm_msgs.join("；")
+          ))
+        } else if !report.succeeded.is_empty() {
+          Some(format!("部分发送失败：{}", perm_msgs.join("；")))
+        } else {
+          Some(format!("发送失败：{}", perm_msgs.join("；")))
+        };
+        (skipped, retries, !report.succeeded.is_empty())
+      }
+      Err(notify::SendErr::Retryable(e)) => {
+        tracing::warn!("发送通知失败，等待重试：{}", e.message);
+        (
+          Some(format!("发送失败（重试中）：{}", e.message)),
+          vec![(None, e.message)],
+          false,
+        )
+      }
+      Err(notify::SendErr::Permanent(e))
+        if e.code == wharf_api_types::ErrorCode::NotFound =>
+      {
+        (Some("没有配置通知渠道".into()), Vec::new(), false)
+      }
+      Err(notify::SendErr::Permanent(e)) => {
+        tracing::warn!("发送通知失败：{}", e.message);
+        (Some(format!("发送失败：{}", e.message)), Vec::new(), false)
+      }
+    };
   if tracked
     && !ok
     && let Some(subj) = subject
@@ -1042,6 +1071,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     )
     .await;
   }
+  let accepted = sent || !retries.is_empty();
   store::record_delivery(
     state,
     now,
@@ -1054,6 +1084,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     retries,
   )
   .await;
+  accepted
 }
 
 /// 关注项被删除或服务停止时，清除告警、确认和通知状态，不发恢复通知。
