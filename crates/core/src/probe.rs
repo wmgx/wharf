@@ -83,8 +83,9 @@ pub(crate) async fn recheck(
       }
     })
     .buffer_unordered(2);
-  while let Ok(Some(outcome)) =
-    tokio::time::timeout_at(deadline, probes.next()).await
+  while tokio::time::Instant::now() < deadline
+    && let Ok(Some(outcome)) =
+      tokio::time::timeout_at(deadline, probes.next()).await
   {
     if let Some((subject, ok)) = outcome {
       missed.remove(&subject);
@@ -570,6 +571,7 @@ async fn invalid_certificate_with_diagnostic_http_200_is_domain_down()
     domain_expires: None,
     edge_app: None,
   };
+  assert!(crate::doctor::certificate_error(&route.checks[0].detail));
   state.hub.mock_agent("s2", false, |_| Ok(serde_json::json!({
     "elapsed_ms":1,
     "tls":{"verified":false,"verify_error":"expired"},

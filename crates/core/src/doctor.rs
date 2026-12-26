@@ -1144,8 +1144,7 @@ impl RouteChecks<'_> {
       Err(e) => {
         let builder = e.is_builder();
         let detail = error_chain(&e.without_url());
-        if !self.manual && !builder && !tls_handshake_failed(&detail)
-        {
+        if !self.manual && !builder && !certificate_error(&detail) {
           self
             .clients
             .failed_urls
@@ -1471,6 +1470,11 @@ async fn dns(
   } else {
     check("dns", host, CheckStatus::Ok, format!("解析到 {shown}"))
   }
+}
+
+// TLS 握手时断连也可能是本机被封，只有证书校验失败直接按域名故障处理。
+pub(crate) fn certificate_error(detail: &str) -> bool {
+  detail.to_ascii_lowercase().contains("certificate")
 }
 
 /// reqwest 的错误信息在 source 链里（证书、连接拒绝等）。
