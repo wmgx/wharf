@@ -246,6 +246,16 @@ pub async fn run(c: &Client, cmd: XArgs, j: bool) -> CliResult<()> {
   }
   let mut download = Download::default();
   let mut args = parse_args(info, &cmd.args, &mut download)?;
+  // 限次下载发出请求就可能扣次数，能在本地拒绝的先拒绝。
+  if let Some(path) = &download.output
+    && path != "-"
+  {
+    files::resolve_download_target(
+      "",
+      Some(path.clone()),
+      download.force,
+    )?;
+  }
   let path = format!("{path}/{}", seg(&action));
   let file = info
     .args
@@ -444,33 +454,47 @@ impl Download {
   }
 }
 
+fn extended_filename(value: &str) -> Option<String> {
+  let mut parts = value.splitn(3, '\'');
+  if !parts.next()?.eq_ignore_ascii_case("utf-8") {
+    return None;
+  }
+  let mut bytes = parts.nth(1)?.bytes();
+  let mut decoded = Vec::new();
+  while let Some(b) = bytes.next() {
+    if b == b'%' {
+      let pair = [bytes.next()?, bytes.next()?];
+      decoded.push(
+        u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16)
+          .ok()?,
+      );
+    } else {
+      decoded.push(b);
+    }
+  }
+  String::from_utf8(decoded).ok()
+}
+
 // 优先采用 RFC 5987 的 UTF-8 文件名。路径分隔符要在解码之后再处理。
 fn filename(disposition: &str) -> Option<String> {
+  let mut quoted = false;
+  let fields = disposition.split(|c| {
+    if c == '"' {
+      quoted = !quoted;
+    }
+    c == ';' && !quoted
+  });
   let mut name = None;
-  for field in disposition.split(';').skip(1) {
+  for field in fields.skip(1) {
     let Some((key, value)) = field.trim().split_once('=') else {
       continue;
     };
     let value = value.trim().trim_matches('"');
-    if key.trim().eq_ignore_ascii_case("filename*") {
-      let mut parts = value.splitn(3, '\'');
-      if !parts.next()?.eq_ignore_ascii_case("utf-8") {
-        continue;
-      }
-      let mut bytes = parts.nth(1)?.bytes();
-      let mut decoded = Vec::new();
-      while let Some(b) = bytes.next() {
-        if b == b'%' {
-          let pair = [bytes.next()?, bytes.next()?];
-          decoded.push(
-            u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16)
-              .ok()?,
-          );
-        } else {
-          decoded.push(b);
-        }
-      }
-      name = String::from_utf8(decoded).ok();
+    if key.trim().eq_ignore_ascii_case("filename*")
+      && let Some(decoded) =
+        extended_filename(value).filter(|s| !s.is_empty())
+    {
+      name = Some(decoded);
       break;
     }
     if key.trim().eq_ignore_ascii_case("filename") {
@@ -484,6 +508,10 @@ fn filename(disposition: &str) -> Option<String> {
 
 #[tokio::test]
 async fn reject_partial_download() {
+  assert_eq!(
+    filename(r#"attachment; filename="目录/报告;附件.zip"; filename*=UTF-8''%FF"#).as_deref(),
+    Some("报告;附件.zip")
+  );
   let dir = tempfile::tempdir().unwrap();
   let target = dir.path().join("result");
 

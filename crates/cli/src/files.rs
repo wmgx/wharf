@@ -417,8 +417,25 @@ pub(crate) async fn save_download(
       std::fs::rename(&tmp, target)
     } else {
       // 下载期间也可能出现同名文件，提交时仍要保证不覆盖。
-      std::fs::hard_link(&tmp, target)?;
-      std::fs::remove_file(&tmp)
+      match std::fs::hard_link(&tmp, target) {
+        Ok(()) => std::fs::remove_file(&tmp),
+        // exFAT 等文件系统不支持硬链接，改名前再核对一次，包含悬空软链接。
+        Err(e)
+          if e.kind() == io::ErrorKind::Unsupported
+            || e.raw_os_error() == Some(libc::EPERM) =>
+        {
+          match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+              std::fs::rename(&tmp, target)
+            }
+            Err(e) => Err(e),
+            Ok(_) => {
+              Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            }
+          }
+        }
+        Err(e) => Err(e),
+      }
     }
   }) {
     let _ = std::fs::remove_file(tmp);
