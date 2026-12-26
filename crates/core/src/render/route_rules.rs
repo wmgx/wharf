@@ -567,6 +567,10 @@ fn render_reverse_proxy_body(
   primary: bool,
   upstream_host: Option<&str>,
 ) {
+  // CLI 经本站的 WebSocket 重载入口时，给在途请求留出返回结果的时间。
+  if primary && site.core_route {
+    writeln!(out, "{indent}stream_close_delay 3m").unwrap();
+  }
   if let Some(retry) = &site.upstream_retry {
     if retry.duration_secs != Some(0) {
       let dur = retry.duration_secs.unwrap_or(8);

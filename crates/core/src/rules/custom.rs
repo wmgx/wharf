@@ -671,7 +671,7 @@ pub(super) async fn evaluate_at(
       }
     };
     if notify::transition(state, &cr.notify_key(), ok).await
-      || (!ok && suppress::confirm_sample(state, &fkey).await)
+      || (!ok && suppress::confirm_sample(state, &fkey, now).await)
     {
       let o = cr.as_override();
       push_with_world(

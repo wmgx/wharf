@@ -163,6 +163,7 @@ pub(crate) fn server_alert(
 ) -> bool {
   match rule {
     "server_offline"
+    | "probe_vantage"
     | "clock_skew"
     | "disk_forecast"
     | "traffic_quota"
@@ -326,6 +327,13 @@ pub(crate) async fn reconcile_world(
     let oauth =
       snap.secrets.contains_key(crate::tailscale::OAUTH_SECRET);
     let keep = match rule {
+      "probe_vantage" => {
+        subject
+          == snap
+            .core_server
+            .as_deref()
+            .unwrap_or(crate::probe::UNKNOWN_CORE)
+      }
       "server_offline" => {
         server()
           && snap

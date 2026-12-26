@@ -27,6 +27,8 @@ pub struct AccessIpHostCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AccessIpSummary {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub protected_reason: Option<String>,
   pub ip: String,
   /// 窗口内命中筛选条件的请求次数。
   pub matched: usize,
