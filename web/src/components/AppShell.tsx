@@ -142,7 +142,7 @@ export function AppShell({
   ].filter(([name, label]) => words.some((w) => w && label.includes(w)) && words.every((w) => name.includes(w) || label.includes(w)));
 
   const inboxSummary = summarizeInbox(alerts, issues, routes);
-  const alertCount = inboxSummary.attentionItems.length;
+  const alertCount = inboxSummary.attentionEntries.length;
   const hasAlert = alertCount > 0;
   const alertTone: "bad" | "warn" = inboxSummary.urgentCount > 0 ? "bad" : "warn";
 
@@ -528,21 +528,31 @@ export function AppShell({
               ))}
             </CommandGroup>
           )}
-          {inboxSummary.attentionItems.length > 0 && (
+          {inboxSummary.attentionEntries.length > 0 && (
             <CommandGroup heading="待处理">
-              {inboxSummary.attentionItems.slice(0, 8).map((item) => (
-                <CommandItem
-                  key={item.id}
-                  value={`待处理 告警 ${severityLabel(item.severity)} ${item.title} ${item.targetObj}`}
-                  onSelect={() => jump(inboxItemPath(item))}
-                >
-                  <StatusDot tone={item.severity === "error" ? "bad" : "warn"} className="mr-2" />
-                  <span className="truncate">{item.title}</span>
-                  <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
-                    {severityLabel(item.severity)}
-                  </span>
-                </CommandItem>
-              ))}
+              {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
+                const key = entry.kind === "group" ? entry.key : entry.item.id;
+                const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
+                const title = entry.kind === "group" ? entry.title : entry.item.title;
+                const targets =
+                  entry.kind === "group"
+                    ? entry.members.map((m) => m.targetObj).join(" ")
+                    : entry.item.targetObj;
+                const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
+                return (
+                  <CommandItem
+                    key={key}
+                    value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
+                    onSelect={() => jump(dest)}
+                  >
+                    <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
+                    <span className="truncate">{title}</span>
+                    <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
+                      {severityLabel(severity)}
+                    </span>
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           )}
           <CommandGroup heading="服务">

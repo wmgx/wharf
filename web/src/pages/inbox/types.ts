@@ -6,10 +6,11 @@ import {
   extractAlertReason,
   firingSeverity,
   formatShortClock,
-  inboxGroupIdentity,
   issueSeverity,
   resolveAlertRuleName,
   resolveFiringGroup,
+  resolveIssueStableIds,
+  type DrawerTargetRef,
   type GroupableInboxItem,
   type InboxGroupEntry,
   type InboxListEntry,
@@ -48,13 +49,7 @@ export interface InboxItem extends GroupableInboxItem {
 
 export type InboxEntry = InboxListEntry<InboxItem>;
 
-export interface DrawerTarget {
-  kind: "item" | "group";
-  key: string;
-  snapshot: InboxItem | InboxGroupEntry<InboxItem>;
-  parentGroupKey?: string;
-  parentSnapshot?: InboxGroupEntry<InboxItem>;
-}
+export type DrawerTarget = DrawerTargetRef<InboxItem>;
 
 const ISSUE_FALLBACK_REASON: Record<string, string> = {
   exposed_port: "存在未确认的公网监听端口",
@@ -109,10 +104,12 @@ export function buildInboxItems(
     });
   }
 
-  for (const iss of issues) {
-    if (iss.alert && seenAlert.has(`${iss.alert.rule}/${iss.alert.subject}`)) {
-      continue;
-    }
+  const remainingIssues = issues.filter(
+    (iss) => !(iss.alert && seenAlert.has(`${iss.alert.rule}/${iss.alert.subject}`)),
+  );
+  const stableIds = resolveIssueStableIds(remainingIssues);
+
+  remainingIssues.forEach((iss, idx) => {
     let group: string | null = null;
     if (
       (iss.code === "route_down" || iss.alert?.rule === "domain_down") &&
@@ -125,7 +122,7 @@ export function buildInboxItems(
       group = (matched?.live_gateway ?? matched?.gateway)?.trim() || null;
     }
     out.push({
-      id: `issue:${iss.code}:${iss.subject?.kind}:${iss.subject?.name}:${iss.title}`,
+      id: stableIds[idx],
       severity: issueSeverity(iss),
       title: iss.title,
       targetObj: iss.subject?.name ?? "系统",
@@ -137,7 +134,7 @@ export function buildInboxItems(
       alert: iss.alert ?? undefined,
       issue: iss,
     });
-  }
+  });
 
   return out;
 }
@@ -280,35 +277,6 @@ export function memberSubLabel(
     }
   }
   return "";
-}
-
-export function resolveDrawerTarget(
-  target: DrawerTarget | null,
-  liveItems: readonly InboxItem[],
-) {
-  if (!target) return null;
-  if (target.kind === "item") {
-    const live = liveItems.find((i) => i.id === target.key);
-    return {
-      kind: "item" as const,
-      item: live ?? (target.snapshot as InboxItem),
-      recovered: !live,
-    };
-  }
-  const snap = target.snapshot as InboxGroupEntry<InboxItem>;
-  const snapAcked = snap.members.every((m) => m.acked);
-  const liveMembers = liveItems.filter(
-    (i) => inboxGroupIdentity(i).key === target.key && i.acked === snapAcked,
-  );
-  if (!liveMembers.length) {
-    return { kind: "group" as const, group: snap, recovered: true };
-  }
-  const ackableMembers = liveMembers.filter((m) => Boolean(m.alert) && !m.acked);
-  return {
-    kind: "group" as const,
-    group: { ...snap, members: liveMembers, ackableMembers },
-    recovered: false,
-  };
 }
 
 export function itemSearchHaystack(item: InboxItem, status: Status | null | undefined): string {

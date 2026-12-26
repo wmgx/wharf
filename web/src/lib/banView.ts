@@ -16,7 +16,7 @@ export function isHighImpactBan(
   return scopeKind === "global" || ttlSecs === null;
 }
 
-export function formatBanTtlLabel(ttlSecs: number | null): string {
+function formatBanTtlLabel(ttlSecs: number | null): string {
   if (ttlSecs === null) return "永久";
   if (ttlSecs % 86400 === 0) return `${ttlSecs / 86400} 天`;
   if (ttlSecs % 3600 === 0) return `${ttlSecs / 3600} 小时`;

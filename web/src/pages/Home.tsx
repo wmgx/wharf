@@ -50,8 +50,8 @@ export function Home() {
   const { guardedNavigate, setNewService } = useShell();
   const allIssues = useIssues();
   const alerts = usePoll<AlertsView>("/api/alerts", 30000).data;
-  const attentionItems = useMemo(
-    () => summarizeInbox(alerts, allIssues, status?.routes).attentionItems,
+  const attentionEntries = useMemo(
+    () => summarizeInbox(alerts, allIssues, status?.routes).attentionEntries,
     [alerts, allIssues, status?.routes],
   );
   const handoffs = usePoll<HandoffView[]>("/api/kb/handoffs?status=open&limit=5", 60000).data ?? [];
@@ -342,10 +342,27 @@ export function Home() {
 
   return (
     <div className="space-y-5">
-      {attentionItems.length > 0 && (
+      {attentionEntries.length > 0 && (
         <div>
           <div className="rounded-xl border bg-card divide-y overflow-hidden">
-            {attentionItems.slice(0, 3).map((item) => {
+            {attentionEntries.slice(0, 3).map((entry) => {
+              if (entry.kind === "group") {
+                return (
+                  <button
+                    key={entry.key}
+                    type="button"
+                    onClick={() => guardedNavigate("/inbox")}
+                    className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <StatusDot tone={entry.severity === "error" ? "bad" : "warn"} className="mt-1.5" />
+                      <span className="text-xs font-medium text-foreground wrap-anywhere">{entry.title}</span>
+                    </div>
+                    <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">查看</span>
+                  </button>
+                );
+              }
+              const item = entry.item;
               const isCustom = item.alert
                 ? alerts?.custom_rules?.some((c) => c.name === item.alert!.rule)
                 : false;
@@ -380,7 +397,7 @@ export function Home() {
             className="mt-2"
             onClick={() => guardedNavigate("/inbox")}
           >
-            {attentionItems.length > 3 ? `查看待处理（${attentionItems.length}）` : "查看待处理"}
+            {attentionEntries.length > 3 ? `查看待处理（${attentionEntries.length}）` : "查看待处理"}
           </Button>
         </div>
       )}

@@ -1,7 +1,5 @@
 import type {
-  AlertHistoryView,
   AlertLevel,
-  AlertMeta,
   AlertTarget,
   DoctorCheck,
   DoctorReport,
@@ -10,25 +8,25 @@ import type {
   RouteDiagnosis,
 } from "../types.gen";
 
-export type FiringLevelInput = Pick<FiringView, "rule"> & {
+type FiringLevelInput = Pick<FiringView, "rule"> & {
   level?: AlertLevel | null;
 };
 
-export type FiringGroupInput = Pick<FiringView, "rule" | "subject" | "meta"> & {
+type FiringGroupInput = Pick<FiringView, "rule" | "subject" | "meta"> & {
   group?: string | null;
 };
 
-export interface AlertsRuleLookup {
+interface AlertsRuleLookup {
   rules?: readonly { id: string; name?: string; level?: AlertLevel }[];
   notices?: readonly { id: string; name?: string; level?: AlertLevel }[];
   custom_rules?: readonly { name: string; level?: AlertLevel }[];
 }
 
-export interface AlertsSummaryInput extends AlertsRuleLookup {
+interface AlertsSummaryInput extends AlertsRuleLookup {
   firing?: readonly (Omit<FiringView, "level"> & { level?: AlertLevel | null })[];
 }
 
-export interface RouteGatewayLookup {
+interface RouteGatewayLookup {
   gateway?: string | null;
   live_gateway?: string | null;
   spec: { hostname: string };
@@ -42,8 +40,9 @@ const UPDATE_ISSUE_CODES = new Set([
   "agent_outdated",
 ]);
 
-/** 解析触发中告警的级别（优先取 FiringView.level，缺失时回退规则/通知定义）。 */
-export function resolveFiringLevel(
+const INBOX_MERGE_THRESHOLD = 3;
+
+function resolveFiringLevel(
   firing: FiringLevelInput,
   alerts?: AlertsRuleLookup | null,
 ): AlertLevel {
@@ -82,7 +81,7 @@ export function severityLabel(severity: InboxSeverity): string {
   return "可更新";
 }
 
-export function severityRank(severity: InboxSeverity): number {
+function severityRank(severity: InboxSeverity): number {
   if (severity === "error") return 0;
   if (severity === "warn") return 1;
   return 2;
@@ -128,9 +127,7 @@ export function formatDuration(ms: number): string {
     return totalSeconds > 0 ? `${totalSeconds} 秒` : "不到 1 分钟";
   }
   const totalMinutes = Math.floor(totalSeconds / 60);
-  if (totalMinutes < 60) {
-    return `${totalMinutes} 分钟`;
-  }
+  if (totalMinutes < 60) return `${totalMinutes} 分钟`;
   const totalHours = Math.floor(totalMinutes / 60);
   if (totalHours < 24) {
     const remMins = totalMinutes % 60;
@@ -139,22 +136,6 @@ export function formatDuration(ms: number): string {
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
   return remHours > 0 ? `${days} 天 ${remHours} 小时` : `${days} 天`;
-}
-
-/** 格式化“已持续 ...”，无开始时间时返回 null（不再显示“实时”）。 */
-export function formatOngoingDuration(
-  sinceMs: number | null | undefined,
-  nowMs: number = Date.now(),
-): string | null {
-  if (sinceMs == null || !Number.isFinite(sinceMs)) return null;
-  const diff = Math.max(0, nowMs - sinceMs);
-  const text = formatDuration(diff);
-  return text === "不到 1 分钟" ? "已持续不到 1 分钟" : `已持续 ${text}`;
-}
-
-export function formatRecoveredStatus(durationMs: number | null | undefined): string {
-  if (durationMs == null || !Number.isFinite(durationMs)) return "已恢复";
-  return `已恢复 · 持续 ${formatDuration(durationMs)}`;
 }
 
 /** 格式化开始时刻“MM-DD HH:mm”，抽屉头部拼“起”、历史表格“开始”列共用。 */
@@ -195,103 +176,53 @@ export function extractAlertReason(body?: string | null): string | null {
   return kept.join("\n");
 }
 
-/** 跨待处理页、侧栏、首页、命令面板共用的轻量待处理摘要项。 */
-export interface ActiveInboxSummaryItem {
-  id: string;
-  severity: InboxSeverity;
-  title: string;
-  targetObj: string;
-  acked: boolean;
-  rule?: string;
-  issueCode?: string;
-  group?: string | null;
-  since?: number;
-  alert?: AlertTarget;
-  issue?: Issue;
+function stableTitleFingerprint(title: string): string {
+  return title
+    .replace(
+      /\d+(?:\.\d+)?\s*(?:%|GiB|MiB|KiB|TiB|GB|MB|KB|TB|B|ms|s|秒|分钟|小时|天|个|条|次|台|项)/gi,
+      "#",
+    )
+    .replace(/\d+(?:\.\d+)?/g, "#")
+    .trim();
 }
 
-export interface InboxAttentionSummary {
-  items: ActiveInboxSummaryItem[];
-  activeItems: ActiveInboxSummaryItem[];
-  attentionItems: ActiveInboxSummaryItem[];
-  urgentCount: number;
-  warnCount: number;
-  updateCount: number;
-  ackedCount: number;
+/** 为单条 issue 计算不含易变数字的基础稳定身份（有 alert 时统一用 alert:rule/subject）。 */
+function issueStableBaseKey(
+  issue: Pick<Issue, "code" | "subject" | "title" | "alert">,
+): string {
+  if (issue.alert) {
+    return `alert:${issue.alert.rule}/${issue.alert.subject}`;
+  }
+  const base = `issue:${issue.code}:${issue.subject?.kind ?? ""}:${issue.subject?.name ?? ""}`;
+  if (issue.code === "disk_low") {
+    return `${base}:${issue.title.includes("Docker") ? "docker_disk" : "disk"}`;
+  }
+  if (issue.code === "unmanaged_container") {
+    const m = issue.title.match(/ 上的 (.+?) 已出现/);
+    if (m?.[1]) return `${base}:${m[1].trim()}`;
+  }
+  return base;
 }
 
-/** 统一合并 /api/alerts 与 status.issues，确保待处理页、侧栏、首页与命令面板口径一致。 */
-export function summarizeInbox(
-  alerts: AlertsSummaryInput | null | undefined,
-  issues: readonly Issue[],
-  routes?: readonly RouteGatewayLookup[] | null,
-): InboxAttentionSummary {
-  const items: ActiveInboxSummaryItem[] = [];
-  const seenAlert = new Set<string>();
+/** 为一批 issue 生成不含易变数字、同 code+subject 多条可区分的稳定 ID。 */
+export function resolveIssueStableIds(
+  issues: readonly Pick<Issue, "code" | "subject" | "title" | "alert">[],
+): string[] {
+  const bases = issues.map(issueStableBaseKey);
+  const baseCount = new Map<string, number>();
+  for (const b of bases) baseCount.set(b, (baseCount.get(b) ?? 0) + 1);
 
-  for (const f of alerts?.firing ?? []) {
-    const key = `${f.rule}/${f.subject}`;
-    seenAlert.add(key);
-    items.push({
-      id: `alert:${key}`,
-      severity: firingSeverity(f, alerts),
-      title: f.title,
-      targetObj: f.subject,
-      acked: Boolean(f.ack),
-      rule: f.rule,
-      group: resolveFiringGroup(f, routes),
-      since: f.since,
-      alert: { rule: f.rule, subject: f.subject },
-    });
-  }
-
-  for (const iss of issues) {
-    if (iss.alert && seenAlert.has(`${iss.alert.rule}/${iss.alert.subject}`)) {
-      continue;
-    }
-    let group: string | null = null;
-    if ((iss.code === "route_down" || iss.alert?.rule === "domain_down") && iss.subject?.name && routes?.length) {
-      const matched = routes.find(
-        (r) => r.spec.hostname.toLowerCase() === iss.subject!.name.toLowerCase(),
-      );
-      group = (matched?.live_gateway ?? matched?.gateway)?.trim() || null;
-    }
-    items.push({
-      id: `issue:${iss.code}:${iss.subject?.kind}:${iss.subject?.name}:${iss.title}`,
-      severity: issueSeverity(iss),
-      title: iss.title,
-      targetObj: iss.subject?.name ?? "系统",
-      acked: Boolean(iss.ack),
-      rule: iss.alert?.rule,
-      issueCode: iss.code,
-      group,
-      alert: iss.alert ?? undefined,
-      issue: iss,
-    });
-  }
-
-  items.sort(
-    (a, b) =>
-      severityRank(a.severity) - severityRank(b.severity) ||
-      (b.since ?? -1) - (a.since ?? -1),
-  );
-
-  const activeItems = items.filter((i) => !i.acked);
-  const attentionItems = activeItems.filter((i) => i.severity !== "update");
-  const urgentCount = activeItems.filter((i) => i.severity === "error").length;
-  const warnCount = activeItems.filter((i) => i.severity === "warn").length;
-  const updateCount = activeItems.filter((i) => i.severity === "update").length;
-  const ackedCount = items.length - activeItems.length;
-
-  return {
-    items,
-    activeItems,
-    attentionItems,
-    urgentCount,
-    warnCount,
-    updateCount,
-    ackedCount,
-  };
+  const used = new Map<string, number>();
+  return issues.map((iss, idx) => {
+    const base = bases[idx];
+    const candidate =
+      !iss.alert && (baseCount.get(base) ?? 0) > 1
+        ? `${base}:${stableTitleFingerprint(iss.title)}`
+        : base;
+    const seen = used.get(candidate) ?? 0;
+    used.set(candidate, seen + 1);
+    return seen === 0 ? candidate : `${candidate}#${seen + 1}`;
+  });
 }
 
 /** 参与同因合并的待处理项最小接口。 */
@@ -319,21 +250,34 @@ export interface InboxGroupEntry<T extends GroupableInboxItem> {
   ackableMembers: T[];
   earliestSince?: number;
   latestSince?: number;
-  autoExpand: boolean;
-}
-
-export interface InboxSingleEntry<T extends GroupableInboxItem> {
-  kind: "item";
-  item: T;
 }
 
 export type InboxListEntry<T extends GroupableInboxItem> =
-  | InboxSingleEntry<T>
+  | { kind: "item"; item: T }
   | InboxGroupEntry<T>;
 
-export const INBOX_MERGE_THRESHOLD = 3;
+export interface InboxCounts {
+  all: number;
+  error: number;
+  warn: number;
+  update: number;
+  acked: number;
+}
 
-export function inboxGroupIdentity(item: GroupableInboxItem): {
+export interface InboxEntryPartition<T extends GroupableInboxItem> {
+  activeEntries: InboxListEntry<T>[];
+  ackedEntries: InboxListEntry<T>[];
+  attentionEntries: InboxListEntry<T>[];
+  counts: InboxCounts;
+}
+
+export function inboxEntrySeverity<T extends GroupableInboxItem>(
+  entry: InboxListEntry<T>,
+): InboxSeverity {
+  return entry.kind === "group" ? entry.severity : entry.item.severity;
+}
+
+function inboxGroupIdentity(item: GroupableInboxItem): {
   key: string;
   code: string;
   group?: string;
@@ -348,12 +292,8 @@ export function inboxGroupIdentity(item: GroupableInboxItem): {
       group: group || undefined,
     };
   }
-  if (rule) {
-    return { key: `rule:${rule}`, code: rule };
-  }
-  if (code) {
-    return { key: `issue:${code}`, code };
-  }
+  if (rule) return { key: `rule:${rule}`, code: rule };
+  if (code) return { key: `issue:${code}`, code };
   return { key: `single:${item.id}`, code: "" };
 }
 
@@ -416,19 +356,53 @@ export function formatInboxGroupTitle(
   }
   const builder = GROUP_TITLE_BUILDERS[code];
   if (builder) return builder(count);
-  if (ruleName) return `${count} 项${ruleName}`;
+  if (ruleName && ruleName !== code) return `${count} 项${ruleName}`;
   return `${count} 条同类事项`;
 }
 
-/** 同因合并待处理事项：≥3 条合并为 1 组，不足 3 条保持单行；带搜索词命中成员时标记自动展开。 */
+function buildGroupEntry<T extends GroupableInboxItem>(
+  key: string,
+  code: string,
+  group: string | undefined,
+  members: readonly T[],
+): InboxGroupEntry<T> {
+  let worstSeverity: InboxSeverity = "update";
+  let earliestSince: number | undefined;
+  let latestSince: number | undefined;
+  for (const m of members) {
+    if (severityRank(m.severity) < severityRank(worstSeverity)) {
+      worstSeverity = m.severity;
+    }
+    if (m.since != null) {
+      if (earliestSince == null || m.since < earliestSince) earliestSince = m.since;
+      if (latestSince == null || m.since > latestSince) latestSince = m.since;
+    }
+  }
+  const sortedMembers = [...members].sort(
+    (a, b) =>
+      severityRank(a.severity) - severityRank(b.severity) ||
+      (b.since ?? -1) - (a.since ?? -1),
+  );
+  const ackableMembers = sortedMembers.filter((m) => Boolean(m.alert) && !m.acked);
+  return {
+    kind: "group",
+    key,
+    code,
+    group,
+    title: formatInboxGroupTitle(code, sortedMembers.length, group, sortedMembers[0]?.summary),
+    severity: worstSeverity,
+    members: sortedMembers,
+    ackableMembers,
+    earliestSince,
+    latestSince,
+  };
+}
+
+/** 同因合并待处理事项：≥3 条合并为 1 组，不足 3 条保持单行。 */
 export function groupInboxItems<T extends GroupableInboxItem>(
   items: readonly T[],
-  opts?: { searchQuery?: string },
 ): InboxListEntry<T>[] {
-  const buckets = new Map<
-    string,
-    { code: string; group?: string; members: T[] }
-  >();
+  const buckets = new Map<string, { code: string; group?: string; members: T[] }>();
   const order: string[] = [];
 
   for (const item of items) {
@@ -442,73 +416,18 @@ export function groupInboxItems<T extends GroupableInboxItem>(
     bucket.members.push(item);
   }
 
-  const kw = opts?.searchQuery?.trim().toLowerCase() ?? "";
   const out: InboxListEntry<T>[] = [];
-
   for (const key of order) {
     const bucket = buckets.get(key)!;
     if (bucket.members.length < INBOX_MERGE_THRESHOLD) {
-      for (const item of bucket.members) {
-        out.push({ kind: "item", item });
-      }
-      continue;
+      for (const item of bucket.members) out.push({ kind: "item", item });
+    } else {
+      out.push(buildGroupEntry(key, bucket.code, bucket.group, bucket.members));
     }
-
-    let worstSeverity: InboxSeverity = "update";
-    let earliestSince: number | undefined;
-    let latestSince: number | undefined;
-    for (const m of bucket.members) {
-      if (severityRank(m.severity) < severityRank(worstSeverity)) {
-        worstSeverity = m.severity;
-      }
-      if (m.since != null) {
-        if (earliestSince == null || m.since < earliestSince) {
-          earliestSince = m.since;
-        }
-        if (latestSince == null || m.since > latestSince) {
-          latestSince = m.since;
-        }
-      }
-    }
-
-    const sortedMembers = [...bucket.members].sort(
-      (a, b) =>
-        severityRank(a.severity) - severityRank(b.severity) ||
-        (b.since ?? -1) - (a.since ?? -1),
-    );
-    const ackableMembers = sortedMembers.filter((m) => Boolean(m.alert) && !m.acked);
-    const autoExpand =
-      kw.length > 0 &&
-      sortedMembers.some((m) =>
-        `${m.title} ${m.targetObj} ${m.summary ?? ""} ${m.group ?? ""}`
-          .toLowerCase()
-          .includes(kw),
-      );
-
-    out.push({
-      kind: "group",
-      key,
-      code: bucket.code,
-      group: bucket.group,
-      title: formatInboxGroupTitle(
-        bucket.code,
-        sortedMembers.length,
-        bucket.group,
-        sortedMembers[0]?.summary,
-      ),
-      severity: worstSeverity,
-      members: sortedMembers,
-      ackableMembers,
-      earliestSince,
-      latestSince,
-      autoExpand,
-    });
   }
 
   out.sort((a, b) => {
-    const sevA = a.kind === "group" ? a.severity : a.item.severity;
-    const sevB = b.kind === "group" ? b.severity : b.item.severity;
-    const rankDiff = severityRank(sevA) - severityRank(sevB);
+    const rankDiff = severityRank(inboxEntrySeverity(a)) - severityRank(inboxEntrySeverity(b));
     if (rankDiff !== 0) return rankDiff;
     const sinceA = a.kind === "group" ? (a.latestSince ?? -1) : (a.item.since ?? -1);
     const sinceB = b.kind === "group" ? (b.latestSince ?? -1) : (b.item.since ?? -1);
@@ -518,200 +437,170 @@ export function groupInboxItems<T extends GroupableInboxItem>(
   return out;
 }
 
-/** 告警记录配对后的单条记录。 */
-export interface PairedHistoryItem {
-  id: string;
-  source: string;
-  subject: string | null;
-  state: "recovered" | "firing" | "recover_only";
-  /** 列表展示与排序时间戳（有恢复取恢复时间，否则取触发时间）。 */
-  at: number;
-  fireAt: number | null;
-  recoverAt: number | null;
-  durationMs: number | null;
-  statusText: string;
-  title: string;
-  body?: string;
-  meta?: AlertMeta | null;
-  skipped?: string | null;
-  fire: AlertHistoryView | null;
-  recover: AlertHistoryView | null;
-}
-
-export interface HistoryGroupEntry {
-  kind: "group";
-  key: string;
-  source: string;
-  minuteBucket: number;
-  at: number;
-  title: string;
-  members: PairedHistoryItem[];
-}
-
-export interface HistorySingleEntry {
-  kind: "item";
-  item: PairedHistoryItem;
-}
-
-export type HistoryListEntry = HistorySingleEntry | HistoryGroupEntry;
-
-export const HISTORY_MERGE_THRESHOLD = 3;
-
-/** 把同一规则、同一对象的触发和恢复配对成一行，计算持续时间；找不到配对的单独显示。 */
-export function pairAlertHistory(
-  rows: readonly AlertHistoryView[],
-): PairedHistoryItem[] {
-  // 按时间升序扫描，保证同对象多轮触发/恢复严格就近配对。
-  const sorted = [...rows].sort((a, b) => a.at - b.at || a.id - b.id);
-  const openFires = new Map<string, AlertHistoryView[]>();
-  const paired: PairedHistoryItem[] = [];
-
-  for (const row of sorted) {
-    const subj = row.subject?.trim() || null;
-    if (!subj) {
-      // 无 subject 的汇总/通知不做对象级配对，单独保留。
-      paired.push({
-        id: `raw:${row.id || row.at}:${row.source}:${row.ok ? 1 : 0}`,
-        source: row.source,
-        subject: null,
-        state: row.ok ? "recover_only" : "firing",
-        at: row.at,
-        fireAt: row.ok ? null : row.at,
-        recoverAt: row.ok ? row.at : null,
-        durationMs: null,
-        statusText: row.ok ? "已恢复" : "未恢复",
-        title: row.title,
-        body: row.body,
-        meta: row.meta,
-        skipped: row.skipped,
-        fire: row.ok ? null : row,
-        recover: row.ok ? row : null,
-      });
-      continue;
-    }
-
-    const key = `${row.source}\0${subj}`;
-    if (!row.ok) {
-      const stack = openFires.get(key) ?? [];
-      stack.push(row);
-      openFires.set(key, stack);
+/** 按合并后行数统一拆分待处理列表与计数，供待处理页、侧栏、首页、命令面板共用。 */
+export function partitionInboxEntries<T extends GroupableInboxItem>(
+  items: readonly T[],
+): InboxEntryPartition<T> {
+  const activeRaw: T[] = [];
+  const ackedRaw: T[] = [];
+  for (const item of items) {
+    if (item.acked) ackedRaw.push(item);
+    else activeRaw.push(item);
+  }
+  const activeEntries = groupInboxItems(activeRaw);
+  const ackedEntries = groupInboxItems(ackedRaw);
+  const attentionEntries: InboxListEntry<T>[] = [];
+  let error = 0;
+  let warn = 0;
+  let update = 0;
+  for (const entry of activeEntries) {
+    const sev = inboxEntrySeverity(entry);
+    if (sev === "error") {
+      error += 1;
+      attentionEntries.push(entry);
+    } else if (sev === "warn") {
+      warn += 1;
+      attentionEntries.push(entry);
     } else {
-      const stack = openFires.get(key);
-      const fire = stack && stack.length > 0 ? stack.pop()! : null;
-      if (fire) {
-        const durationMs = Math.max(0, row.at - fire.at);
-        paired.push({
-          id: `pair:${fire.id || fire.at}-${row.id || row.at}:${row.source}:${subj}`,
-          source: row.source,
-          subject: subj,
-          state: "recovered",
-          at: row.at,
-          fireAt: fire.at,
-          recoverAt: row.at,
-          durationMs,
-          statusText: formatRecoveredStatus(durationMs),
-          title: fire.title,
-          body: fire.body || row.body,
-          meta: fire.meta ?? row.meta,
-          skipped: fire.skipped ?? row.skipped,
-          fire,
-          recover: row,
-        });
-      } else {
-        paired.push({
-          id: `recover:${row.id || row.at}:${row.source}:${subj}`,
-          source: row.source,
-          subject: subj,
-          state: "recover_only",
-          at: row.at,
-          fireAt: null,
-          recoverAt: row.at,
-          durationMs: null,
-          statusText: "已恢复",
-          title: row.title,
-          body: row.body,
-          meta: row.meta,
-          skipped: row.skipped,
-          fire: null,
-          recover: row,
-        });
-      }
+      update += 1;
     }
   }
-
-  for (const [key, stack] of openFires.entries()) {
-    const subj = key.slice(key.indexOf("\0") + 1);
-    for (const fire of stack) {
-      paired.push({
-        id: `fire:${fire.id || fire.at}:${fire.source}:${subj}`,
-        source: fire.source,
-        subject: subj,
-        state: "firing",
-        at: fire.at,
-        fireAt: fire.at,
-        recoverAt: null,
-        durationMs: null,
-        statusText: "未恢复",
-        title: fire.title,
-        body: fire.body,
-        meta: fire.meta,
-        skipped: fire.skipped,
-        fire,
-        recover: null,
-      });
-    }
-  }
-
-  return paired.sort(
-    (a, b) => b.at - a.at || (b.fire?.id ?? b.recover?.id ?? 0) - (a.fire?.id ?? a.recover?.id ?? 0),
-  );
+  return {
+    activeEntries,
+    ackedEntries,
+    attentionEntries,
+    counts: {
+      all: activeEntries.length,
+      error,
+      warn,
+      update,
+      acked: ackedEntries.length,
+    },
+  };
 }
 
-/** 告警记录同分钟、同规则 ≥3 条合并成一行可展开。 */
-export function groupHistoryEntries(
-  entries: readonly PairedHistoryItem[],
-  ruleNameOf?: (source: string) => string,
-): HistoryListEntry[] {
-  const buckets = new Map<string, { source: string; minuteBucket: number; members: PairedHistoryItem[] }>();
-  const order: string[] = [];
+/** 跨待处理页、侧栏、首页、命令面板共用的轻量待处理摘要项。 */
+export interface ActiveInboxSummaryItem extends GroupableInboxItem {
+  rule?: string;
+  issueCode?: string;
+  issue?: Issue;
+}
 
-  for (const entry of entries) {
-    const minuteBucket = Math.floor(entry.at / 60_000);
-    const key = `${entry.source}@${minuteBucket}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { source: entry.source, minuteBucket, members: [] };
-      buckets.set(key, bucket);
-      order.push(key);
-    }
-    bucket.members.push(entry);
-  }
+export interface InboxAttentionSummary extends InboxEntryPartition<ActiveInboxSummaryItem> {
+  urgentCount: number;
+  warnCount: number;
+  updateCount: number;
+  ackedCount: number;
+}
 
-  const out: HistoryListEntry[] = [];
-  for (const key of order) {
-    const bucket = buckets.get(key)!;
-    if (bucket.members.length < HISTORY_MERGE_THRESHOLD) {
-      for (const item of bucket.members) {
-        out.push({ kind: "item", item });
-      }
-      continue;
-    }
-    const ruleLabel = ruleNameOf ? ruleNameOf(bucket.source) : bucket.source;
-    out.push({
-      kind: "group",
-      key,
-      source: bucket.source,
-      minuteBucket: bucket.minuteBucket,
-      at: Math.max(...bucket.members.map((m) => m.at)),
-      title: `${ruleLabel}（同分钟 ${bucket.members.length} 条）`,
-      members: bucket.members,
+/** 统一合并 /api/alerts 与 status.issues 并按合并后行数汇总，确保全站口径一致。 */
+export function summarizeInbox(
+  alerts: AlertsSummaryInput | null | undefined,
+  issues: readonly Issue[],
+  routes?: readonly RouteGatewayLookup[] | null,
+): InboxAttentionSummary {
+  const items: ActiveInboxSummaryItem[] = [];
+  const seenAlert = new Set<string>();
+
+  for (const f of alerts?.firing ?? []) {
+    const key = `${f.rule}/${f.subject}`;
+    seenAlert.add(key);
+    items.push({
+      id: `alert:${key}`,
+      severity: firingSeverity(f, alerts),
+      title: f.title,
+      targetObj: f.subject,
+      summary: resolveAlertRuleName(f.rule, alerts),
+      acked: Boolean(f.ack),
+      rule: f.rule,
+      group: resolveFiringGroup(f, routes),
+      since: f.since,
+      alert: { rule: f.rule, subject: f.subject },
     });
   }
-  return out;
+
+  const remainingIssues = issues.filter(
+    (iss) => !(iss.alert && seenAlert.has(`${iss.alert.rule}/${iss.alert.subject}`)),
+  );
+  const stableIds = resolveIssueStableIds(remainingIssues);
+
+  remainingIssues.forEach((iss, idx) => {
+    let group: string | null = null;
+    if (
+      (iss.code === "route_down" || iss.alert?.rule === "domain_down") &&
+      iss.subject?.name &&
+      routes?.length
+    ) {
+      const matched = routes.find(
+        (r) => r.spec.hostname.toLowerCase() === iss.subject!.name.toLowerCase(),
+      );
+      group = (matched?.live_gateway ?? matched?.gateway)?.trim() || null;
+    }
+    items.push({
+      id: stableIds[idx],
+      severity: issueSeverity(iss),
+      title: iss.title,
+      targetObj: iss.subject?.name ?? "系统",
+      summary: iss.alert ? resolveAlertRuleName(iss.alert.rule, alerts) : undefined,
+      acked: Boolean(iss.ack),
+      rule: iss.alert?.rule,
+      issueCode: iss.code,
+      group,
+      alert: iss.alert ?? undefined,
+      issue: iss,
+    });
+  });
+
+  const part = partitionInboxEntries(items);
+  return {
+    ...part,
+    urgentCount: part.counts.error,
+    warnCount: part.counts.warn,
+    updateCount: part.counts.update,
+    ackedCount: part.counts.acked,
+  };
 }
 
-/** 单域名体检层中文名（与 B.2 要求对齐：解析、HTTPS、网关、上游、容器）。 */
-export const DOMAIN_DOCTOR_LAYER_LABEL: Record<string, string> = {
+export interface DrawerTargetRef<T extends GroupableInboxItem> {
+  kind: "item" | "group";
+  key: string;
+  snapshot: T | InboxGroupEntry<T>;
+  parentGroupKey?: string;
+  parentSnapshot?: InboxGroupEntry<T>;
+}
+
+/** 解析打开中的抽屉实时数据：合并项按当前成员重算标题/级别/开始时间；接口未就绪时不判已恢复。 */
+export function resolveDrawerTarget<T extends GroupableInboxItem>(
+  target: DrawerTargetRef<T> | null,
+  liveItems: readonly T[],
+  opts?: { canJudgeRecovered?: boolean },
+) {
+  if (!target) return null;
+  const canJudgeRecovered = opts?.canJudgeRecovered ?? true;
+  if (target.kind === "item") {
+    const live = liveItems.find((i) => i.id === target.key);
+    return {
+      kind: "item" as const,
+      item: live ?? (target.snapshot as T),
+      recovered: !live && canJudgeRecovered,
+    };
+  }
+  const snap = target.snapshot as InboxGroupEntry<T>;
+  const snapAcked = snap.members.every((m) => m.acked);
+  const liveMembers = liveItems.filter(
+    (i) => inboxGroupIdentity(i).key === target.key && i.acked === snapAcked,
+  );
+  if (!liveMembers.length) {
+    return { kind: "group" as const, group: snap, recovered: canJudgeRecovered };
+  }
+  return {
+    kind: "group" as const,
+    group: buildGroupEntry(snap.key, snap.code, snap.group, liveMembers),
+    recovered: false,
+  };
+}
+
+const DOMAIN_DOCTOR_LAYER_LABEL: Record<string, string> = {
   dns: "解析",
   https: "HTTPS",
   gateway: "网关",

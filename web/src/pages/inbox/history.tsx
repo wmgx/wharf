@@ -1,59 +1,51 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, RefreshCw } from "lucide-react";
 import { usePoll } from "@/api";
-import { alertDestination } from "@/components/AlertActions";
 import { ErrorNote } from "@/components/common";
 import { DataTable, type Col } from "@/components/DataTable";
 import { Picker, Segmented } from "@/components/fields";
-import { diagnosisOf } from "@/components/health";
 import { StatusBadge } from "@/components/StatusBits";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import {
-  extractAlertReason,
   formatDuration,
+  formatInboxGroupTitle,
   formatShortClock,
-  pairAlertHistory,
   resolveAlertRuleName,
-  type PairedHistoryItem,
 } from "@/lib/alertView";
-import { cn } from "@/lib/utils";
+import {
+  groupHistoryEntries,
+  historyStateBadge,
+  matchesHistoryStateFilter,
+  pairAlertHistory,
+  type HistoryGroupEntry,
+  type HistoryItemState,
+  type HistoryListEntry,
+  type HistoryStateFilter,
+  type PairedHistoryItem,
+} from "@/lib/historyView";
 import { useStatus } from "@/status";
-import { useShell } from "@/store/shell-store";
 import type { AlertHistoryView, AlertsView } from "@/types";
-import { DrawerMoreMenu } from "./drawer-more-menu";
-import {
-  DomainChecksSection,
-  FactsBox,
-  HighImpactBanConfirm,
-  RawDetailSection,
-} from "./drawer-sections";
-import { InboxOffenders } from "./inbox-offenders";
-import {
-  useDomainRecheck,
-  useOffenderBanControl,
-} from "./use-drawer-actions";
+import { HistoryDrawer, type HistoryDrawerTarget } from "./history-drawer";
 
-type StateFilter = "all" | "fire" | "ok";
+function entryDuration(
+  state: HistoryItemState,
+  isLiveFiring: boolean,
+  durationMs: number | null,
+  fireAt: number | null,
+  nowMs: number,
+): string {
+  if (state === "recovered" && durationMs != null) return formatDuration(durationMs);
+  if (state === "firing" && isLiveFiring && fireAt != null) {
+    return formatDuration(Math.max(0, nowMs - fireAt));
+  }
+  return "";
+}
 
 export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void }) {
   const { status, refresh: refreshStatus } = useStatus();
-  const { guardedNavigate } = useShell();
   const [search, setSearch] = useState("");
-  const [stateFilter, setStateFilter] = useState<StateFilter>("all");
+  const [stateFilter, setStateFilter] = useState<HistoryStateFilter>("all");
   const [ruleFilter, setRuleFilter] = useState("");
-  const [selectedRef, setSelectedRef] = useState<{
-    id: string;
-    snapshot: PairedHistoryItem;
-  } | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<HistoryDrawerTarget | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -69,7 +61,11 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
     return `/api/alerts/history?${params.toString()}`;
   }, [search, ruleFilter]);
 
-  const { data: v, refresh: refreshAlerts } = usePoll<AlertsView>("/api/alerts", 30000);
+  const {
+    data: v,
+    error: alertsError,
+    refresh: refreshAlerts,
+  } = usePoll<AlertsView>("/api/alerts", 30000);
   const {
     data: rows,
     loading: historyLoading,
@@ -77,25 +73,22 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
     refresh: refreshHistory,
   } = usePoll<AlertHistoryView[]>(queryPath, 30000);
 
-  const firingKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const f of v?.firing ?? []) set.add(`${f.rule}\0${f.subject}`);
-    return set;
-  }, [v?.firing]);
-
-  const pairedAll = useMemo(() => pairAlertHistory(rows ?? []), [rows]);
-  const items = useMemo(() => {
-    if (stateFilter === "fire") return pairedAll.filter((h) => h.state === "firing");
-    if (stateFilter === "ok") return pairedAll.filter((h) => h.state !== "firing");
-    return pairedAll;
-  }, [pairedAll, stateFilter]);
-
-  const selected = useMemo(() => {
-    if (!selectedRef) return null;
-    return pairedAll.find((h) => h.id === selectedRef.id) ?? selectedRef.snapshot;
-  }, [selectedRef, pairedAll]);
-
+  const alertsReady = Boolean(v && !alertsError);
   const nameOf = (id: string) => resolveAlertRuleName(id, v);
+
+  const pairedAll = useMemo(
+    () => pairAlertHistory(rows ?? [], { alerts: v, alertsReady, routes: status?.routes }),
+    [rows, v, alertsReady, status?.routes],
+  );
+
+  const entries = useMemo(() => {
+    const filtered = pairedAll.filter((h) => matchesHistoryStateFilter(h.state, stateFilter));
+    return groupHistoryEntries(filtered, {
+      ruleNameOf: (id) => resolveAlertRuleName(id, v),
+      formatTitle: formatInboxGroupTitle,
+    });
+  }, [pairedAll, stateFilter, v]);
+
   const ruleOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const r of v?.rules ?? []) map.set(r.id, r.name);
@@ -109,34 +102,43 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
     ];
   }, [v, pairedAll]);
 
-  const durationTextOf = (h: PairedHistoryItem): string => {
-    if (h.state === "recovered" && h.durationMs != null) {
-      return formatDuration(h.durationMs);
+  const liveItem = useMemo<PairedHistoryItem | null>(() => {
+    if (drawerTarget?.kind !== "item") return null;
+    for (const h of pairedAll) {
+      if (h.id === drawerTarget.key) return h;
+      const member = h.members?.find((m) => m.id === drawerTarget.key);
+      if (member) return member;
     }
-    if (
-      h.state === "firing" &&
-      h.subject &&
-      firingKeys.has(`${h.source}\0${h.subject}`)
-    ) {
-      return formatDuration(Math.max(0, nowMs - (h.fireAt ?? h.at)));
-    }
-    return "";
-  };
+    return null;
+  }, [drawerTarget, pairedAll]);
 
-  const cols: Col<PairedHistoryItem>[] = [
+  const liveGroup = useMemo<HistoryGroupEntry | null>(() => {
+    if (drawerTarget?.kind !== "group") return null;
+    const found = entries.find(
+      (e): e is HistoryGroupEntry => e.kind === "group" && e.key === drawerTarget.key,
+    );
+    return found ?? null;
+  }, [drawerTarget, entries]);
+
+  const cols: Col<HistoryListEntry>[] = [
     {
       key: "state",
       header: "状态",
       width: "w-24",
-      cell: (h) => {
-        const ok = h.state !== "firing";
-        return <StatusBadge tone={ok ? "ok" : "bad"} text={ok ? "已恢复" : "未恢复"} />;
+      cell: (entry) => {
+        const state = entry.kind === "group" ? entry.state : entry.item.state;
+        const badge = historyStateBadge(state);
+        return <StatusBadge tone={badge.tone} text={badge.text} />;
       },
     },
     {
       key: "title",
       header: "事项",
-      cell: (h) => <span className="font-medium wrap-anywhere">{h.title}</span>,
+      cell: (entry) => (
+        <span className="font-medium wrap-anywhere">
+          {entry.kind === "group" ? entry.title : entry.item.title}
+        </span>
+      ),
     },
     {
       key: "start",
@@ -144,22 +146,36 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
       width: "w-28",
       show: "hidden md:table-cell",
       hideOnMobile: true,
-      cell: (h) => (
-        <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
-          {h.fireAt != null ? formatShortClock(h.fireAt) : "—"}
-        </span>
-      ),
+      cell: (entry) => {
+        const state = entry.kind === "group" ? entry.state : entry.item.state;
+        const fireAt = entry.kind === "group" ? entry.fireAt : entry.item.fireAt;
+        const at = entry.kind === "group" ? entry.at : entry.item.at;
+        const startAt = state === "notice" ? at : fireAt;
+        return (
+          <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+            {startAt != null ? formatShortClock(startAt) : "—"}
+          </span>
+        );
+      },
     },
     {
       key: "duration",
       header: "持续",
       width: "w-28",
       bare: true,
-      cell: (h) => (
-        <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
-          {durationTextOf(h)}
-        </span>
-      ),
+      cell: (entry) => {
+        const state = entry.kind === "group" ? entry.state : entry.item.state;
+        const isLiveFiring =
+          entry.kind === "group" ? entry.isLiveFiring : entry.item.isLiveFiring;
+        const durationMs =
+          entry.kind === "group" ? entry.durationMs : entry.item.durationMs;
+        const fireAt = entry.kind === "group" ? entry.fireAt : entry.item.fireAt;
+        return (
+          <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+            {entryDuration(state, isLiveFiring, durationMs, fireAt, nowMs)}
+          </span>
+        );
+      },
     },
     {
       key: "source",
@@ -167,66 +183,22 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
       right: true,
       show: "hidden md:table-cell",
       hideOnMobile: true,
-      cell: (h) => (
-        <span className="text-xs text-muted-foreground whitespace-nowrap">
-          {nameOf(h.source)}
-        </span>
-      ),
+      cell: (entry) => {
+        const source = entry.kind === "group" ? entry.source : entry.item.source;
+        return (
+          <span className="text-xs text-muted-foreground whitespace-nowrap">
+            {nameOf(source)}
+          </span>
+        );
+      },
     },
   ];
 
-  const selectedKey = selectedRef?.id ?? "";
   const refreshAll = () => {
     refreshAlerts();
     refreshHistory();
     refreshStatus();
   };
-  const { rechecking, recheckError, recheckByHost, runRecheck } = useDomainRecheck(
-    selectedKey,
-    refreshAll,
-  );
-  const ban = useOffenderBanControl({
-    resetKey: selectedKey,
-    open: Boolean(selected),
-    meta: selected?.meta,
-    rule: selected?.source,
-    subject: selected?.subject,
-    status,
-  });
-
-  const selectedPath = selected
-    ? alertDestination(
-        selected.source,
-        selected.subject,
-        v?.custom_rules?.some((c) => c.name === selected.source),
-      )
-    : null;
-  const isDomainDown = Boolean(selected?.source === "domain_down" && selected.subject);
-  const domainChecks =
-    isDomainDown && selected?.subject
-      ? (recheckByHost[selected.subject] ?? diagnosisOf(status, selected.subject))?.checks ?? []
-      : [];
-  const reasonText = extractAlertReason(selected?.body);
-  const facts: [string, string][] = selected
-    ? [
-        ...(selected.subject ? ([["对象", selected.subject]] as [string, string][]) : []),
-        ...(selected.fireAt != null ? ([["开始时间", formatShortClock(selected.fireAt)]] as [string, string][]) : []),
-        ...(selected.recoverAt != null ? ([["恢复时间", formatShortClock(selected.recoverAt)]] as [string, string][]) : []),
-        ...(durationTextOf(selected) ? ([["持续时长", durationTextOf(selected)]] as [string, string][]) : []),
-        ["规则", nameOf(selected.source)],
-        ...(selected.skipped ? ([["未推送原因", selected.skipped]] as [string, string][]) : []),
-      ]
-    : [];
-  const rawDetailText = selected
-    ? [`规则：${selected.source}`, selected.body?.trim() || null].filter(Boolean).join("\n\n")
-    : "";
-  const primaryKind = ban.hasOffenders
-    ? "ban"
-    : isDomainDown
-      ? "recheck"
-      : selectedPath
-        ? "nav"
-        : "none";
 
   return (
     <div className="space-y-3">
@@ -238,7 +210,7 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <Segmented
+        <Segmented<HistoryStateFilter>
           value={stateFilter}
           onChange={setStateFilter}
           options={[
@@ -257,128 +229,36 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
       <DataTable
         fill
         loading={historyLoading}
-        rows={items}
-        rowKey={(h) => h.id}
+        rows={entries}
+        rowKey={(e) => (e.kind === "group" ? e.key : e.item.id)}
         cols={cols}
-        onRowClick={(h) => setSelectedRef({ id: h.id, snapshot: h })}
+        onRowClick={(e) =>
+          setDrawerTarget(
+            e.kind === "group"
+              ? { kind: "group", key: e.key, snapshot: e }
+              : { kind: "item", key: e.item.id, snapshot: e.item },
+          )
+        }
         empty="最近 14 天没有匹配的告警记录"
       />
 
-      <Sheet open={Boolean(selected)} onOpenChange={(o) => !o && setSelectedRef(null)}>
-        <SheetContent className="w-full sm:max-w-lg flex flex-col gap-0 p-0">
-          {selected && (
-            <>
-              <SheetHeader className="border-b px-5 py-4">
-                <SheetTitle className="pr-8 wrap-anywhere">{selected.title}</SheetTitle>
-                <SheetDescription className="flex flex-wrap items-center gap-2">
-                  <StatusBadge
-                    tone={selected.state !== "firing" ? "ok" : "bad"}
-                    text={selected.state !== "firing" ? "已恢复" : "未恢复"}
-                  />
-                  {selected.fireAt != null ? (
-                    <span className="tabular-nums">{formatShortClock(selected.fireAt)} 起</span>
-                  ) : (
-                    <span className="tabular-nums">{formatShortClock(selected.at)} 恢复</span>
-                  )}
-                </SheetDescription>
-              </SheetHeader>
-
-              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-                {reasonText && (
-                  <p className="text-sm leading-6 text-foreground wrap-anywhere">{reasonText}</p>
-                )}
-                {isDomainDown && (
-                  <DomainChecksSection checks={domainChecks} error={recheckError} />
-                )}
-                <FactsBox items={facts} />
-                {ban.hasPanel && (
-                  <InboxOffenders
-                    meta={selected.meta}
-                    subject={selected.subject}
-                    status={status}
-                    bans={ban.activeBans}
-                    checkedIps={ban.checkedIps}
-                    onToggleIp={ban.toggleIp}
-                    ttlValue={ban.ttlValue}
-                    onTtlChange={ban.setTtlValue}
-                    scopeValue={ban.scopeValue}
-                    onScopeChange={ban.setScopeValue}
-                    onBansChanged={ban.refreshBans}
-                  />
-                )}
-                <RawDetailSection text={rawDetailText} />
-              </div>
-
-              <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">
-                <DrawerMoreMenu
-                  rule={selected.source}
-                  ruleName={nameOf(selected.source)}
-                  subject={selected.subject}
-                  navigatePath={primaryKind === "nav" ? null : selectedPath}
-                  navigateLabel="前往查看"
-                  onOpenRule={
-                    onOpenRule && selected.source !== "daily_digest"
-                      ? () => {
-                          const src = selected.source;
-                          setSelectedRef(null);
-                          onOpenRule(src);
-                        }
-                      : undefined
-                  }
-                  onNavigateDone={() => setSelectedRef(null)}
-                  onDone={refreshAll}
-                  allowRemediation={selected.state === "firing"}
-                />
-                <div className="flex items-center gap-2 ml-auto">
-                  {primaryKind === "ban" && (
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="sm"
-                      disabled={ban.selectedOffenders.length === 0 || ban.banBusy}
-                      onClick={ban.triggerBan}
-                    >
-                      {ban.banBusy ? "封禁中…" : `封禁所选 IP（${ban.selectedOffenders.length}）`}
-                    </Button>
-                  )}
-                  {primaryKind === "recheck" && selected.subject && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={rechecking}
-                      onClick={() => void runRecheck([selected.subject!])}
-                    >
-                      <RefreshCw className={cn("size-3.5", rechecking && "animate-spin")} />
-                      {rechecking ? "检测中…" : "重新检测"}
-                    </Button>
-                  )}
-                  {primaryKind === "nav" && selectedPath && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => {
-                        setSelectedRef(null);
-                        guardedNavigate(selectedPath);
-                      }}
-                    >
-                      前往查看
-                      <ArrowRight className="size-3.5" />
-                    </Button>
-                  )}
-                </div>
-              </SheetFooter>
-            </>
-          )}
-        </SheetContent>
-      </Sheet>
-
-      <HighImpactBanConfirm
-        open={ban.confirmOpen}
-        busy={ban.banBusy}
-        selectedOffenders={ban.selectedOffenders}
-        impactDescription={ban.impactDescription}
-        onCancel={() => ban.setConfirmOpen(false)}
-        onConfirm={() => void ban.executeBan()}
+      <HistoryDrawer
+        target={drawerTarget}
+        liveItem={liveItem}
+        liveGroup={liveGroup}
+        alerts={v}
+        status={status}
+        nowMs={nowMs}
+        nameOf={nameOf}
+        onClose={() => setDrawerTarget(null)}
+        onSelectMember={(member, parent) =>
+          setDrawerTarget({ kind: "item", key: member.id, snapshot: member, parent })
+        }
+        onBackToParent={() => {
+          if (drawerTarget?.parent) setDrawerTarget(drawerTarget.parent);
+        }}
+        onOpenRule={onOpenRule}
+        onRefresh={refreshAll}
       />
     </div>
   );

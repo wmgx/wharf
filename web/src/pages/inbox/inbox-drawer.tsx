@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/sheet";
 import {
   formatShortClock,
+  resolveDrawerTarget,
   severityLabel,
   type InboxGroupEntry,
   type InboxSeverity,
@@ -38,7 +39,6 @@ import {
   isDomainDownItem,
   isServiceUpdateItem,
   itemDisplayReason,
-  resolveDrawerTarget,
   type DrawerTarget,
   type InboxItem,
 } from "./types";
@@ -58,6 +58,7 @@ const SEV_TONE: Record<InboxSeverity, UiTone> = {
 export function InboxDrawer({
   target,
   liveItems,
+  canJudgeRecovered,
   status,
   onClose,
   onSelectMember,
@@ -67,6 +68,7 @@ export function InboxDrawer({
 }: {
   target: DrawerTarget | null;
   liveItems: readonly InboxItem[];
+  canJudgeRecovered: boolean;
   status: Status | null | undefined;
   onClose: () => void;
   onSelectMember: (member: InboxItem, group: InboxGroupEntry<InboxItem>) => void;
@@ -84,8 +86,8 @@ export function InboxDrawer({
     useDomainRecheck(targetKey, onRefresh);
 
   const resolved = useMemo(
-    () => resolveDrawerTarget(target, liveItems),
-    [target, liveItems],
+    () => resolveDrawerTarget(target, liveItems, { canJudgeRecovered }),
+    [target, liveItems, canJudgeRecovered],
   );
 
   const singleItem = resolved?.kind === "item" ? resolved.item : null;

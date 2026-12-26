@@ -15,7 +15,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { groupInboxItems } from "@/lib/alertView";
+import {
+  groupInboxItems,
+  inboxEntrySeverity,
+  partitionInboxEntries,
+} from "@/lib/alertView";
 import { useListState } from "@/lib/listState";
 import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
@@ -36,7 +40,7 @@ import {
 
 /** 待处理：当前待处理事项、告警记录、规则与通知 */
 export function InboxPage() {
-  const { status, refresh } = useStatus();
+  const { status, error: statusError, refresh } = useStatus();
   const issues = useIssues();
   const [sp, setSp] = useSearchParams();
   const rawTab = sp.get("tab");
@@ -67,40 +71,43 @@ export function InboxPage() {
     () => buildInboxItems(alerts, issues, status),
     [alerts, issues, status],
   );
-  const activeItems = useMemo(() => items.filter((i) => !i.acked), [items]);
-  const counts = useMemo(
-    () => ({
-      all: activeItems.length,
-      error: activeItems.filter((i) => i.severity === "error").length,
-      warn: activeItems.filter((i) => i.severity === "warn").length,
-      update: activeItems.filter((i) => i.severity === "update").length,
-      acked: items.length - activeItems.length,
-    }),
-    [items, activeItems],
-  );
+  const partition = useMemo(() => partitionInboxEntries(items), [items]);
+  const counts = partition.counts;
 
-  const filtered = useMemo(() => {
-    const kw = search.trim().toLowerCase();
-    const list =
+  const entries = useMemo(() => {
+    const base =
       filter === "acked"
-        ? items.filter((i) => i.acked)
+        ? partition.ackedEntries
         : filter === "all"
-          ? activeItems
-          : activeItems.filter((i) => i.severity === filter);
-    return kw
-      ? list.filter((i) => itemSearchHaystack(i, status).includes(kw))
-      : list;
-  }, [items, activeItems, filter, search, status]);
+          ? partition.activeEntries
+          : partition.activeEntries.filter((e) => inboxEntrySeverity(e) === filter);
+    const kw = search.trim().toLowerCase();
+    if (!kw) return base;
+    const matchedItems: InboxItem[] = [];
+    for (const entry of base) {
+      if (entry.kind === "item") {
+        if (itemSearchHaystack(entry.item, status).includes(kw)) {
+          matchedItems.push(entry.item);
+        }
+      } else if (entry.title.toLowerCase().includes(kw)) {
+        matchedItems.push(...entry.members);
+      } else {
+        for (const m of entry.members) {
+          if (itemSearchHaystack(m, status).includes(kw)) matchedItems.push(m);
+        }
+      }
+    }
+    return groupInboxItems(matchedItems);
+  }, [partition, filter, search, status]);
 
-  const entries = useMemo(
-    () => groupInboxItems(filtered, { searchQuery: search }),
-    [filtered, search],
+  const visibleItems = useMemo(
+    () => entries.flatMap((e) => (e.kind === "group" ? e.members : [e.item])),
+    [entries],
   );
-
-  const ackableVisible = filtered.filter((i) => i.alert && !i.acked);
+  const ackableVisible = visibleItems.filter((i) => i.alert && !i.acked);
   const updatableServiceNames = [
     ...new Set(
-      filtered.flatMap(({ issue, acked }) =>
+      visibleItems.flatMap(({ issue, acked }) =>
         !acked &&
         (issue?.code === "update_available" || issue?.code === "tag_available") &&
         issue.subject?.kind === "service"
@@ -190,9 +197,9 @@ export function InboxPage() {
           <TabsList>
             <TabsTrigger value="open">
               待处理
-              {activeItems.length > 0 && (
+              {counts.all > 0 && (
                 <Badge variant="secondary" className="ml-1.5 text-[10px] px-1.5 py-0 h-4 tabular-nums">
-                  {activeItems.length}
+                  {counts.all}
                 </Badge>
               )}
             </TabsTrigger>
@@ -337,6 +344,7 @@ export function InboxPage() {
           <InboxDrawer
             target={drawerTarget}
             liveItems={items}
+            canJudgeRecovered={Boolean(alerts && status && !alertsError && !statusError)}
             status={status}
             onClose={() => setDrawerTarget(null)}
             onSelectMember={(member, group) =>

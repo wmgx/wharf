@@ -266,7 +266,7 @@ export function useOffenderBanControl(opts: {
 }
 
 /** 批量封禁抽屉里勾选的来源 IP，汇总 sync_warnings 并提示失败数。 */
-export async function banSelectedOffenders(opts: {
+async function banSelectedOffenders(opts: {
   offenders: readonly AlertOffenderIp[];
   rule: string;
   scopeKind: IpBanScopeKind;
