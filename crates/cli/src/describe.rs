@@ -954,8 +954,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       let has = |perm: &Value| {
         me["perms"].as_array().is_some_and(|perms| {
           perms.contains(perm)
-            || (perm == "use"
-              && perms.iter().any(|p| p == "exec" || p == "admin"))
+            || (perm == "use" && perms.iter().any(|p| p == "admin"))
         })
       };
       if command["perms"]

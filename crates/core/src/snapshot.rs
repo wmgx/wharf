@@ -111,6 +111,58 @@ pub fn service_runtime_server<'a>(
   .or(Some(row.spec.server.as_str()))
 }
 
+/// 迁移或换端口没完成时，不能把新分配的端口当成正在监听的端口。
+pub(crate) fn service_runtime_ports<'a>(
+  snap: &'a Snapshot,
+  name: &str,
+  row: &'a crate::world::ServiceRow,
+) -> (
+  &'a str,
+  &'a wharf_api_types::spec::ServiceSpec,
+  BTreeMap<String, u16>,
+) {
+  let server =
+    service_runtime_server(snap, name).unwrap_or(&row.spec.server);
+  let applied = snap.applied.get(name);
+  let spec = applied.and_then(|a| a.spec.as_ref());
+  if server == row.spec.server
+    && spec.is_none_or(|s| s.ports == row.spec.ports)
+  {
+    return (server, &row.spec, row.host_ports.clone());
+  }
+  let Some(spec) = spec.filter(|s| s.server == server) else {
+    return (server, &row.spec, BTreeMap::new());
+  };
+  let mut ports = BTreeMap::new();
+  // 镜像服务由 Wharf 依声明顺序为每个端口生成一条回环映射。
+  if !matches!(
+    spec.source,
+    wharf_api_types::spec::Source::Compose { .. }
+  ) && let Some(compose) =
+    applied.and_then(|a| a.compose.as_deref())
+    && let Ok(published) =
+      crate::host_access::compose_published_ports(compose)
+  {
+    let local: Vec<_> = published
+      .iter()
+      .filter(|p| p.host_ip.as_deref() == Some("127.0.0.1"))
+      .collect();
+    if local.len() == spec.ports.len() {
+      for (declared, bound) in spec.ports.iter().zip(local) {
+        if declared.udp == bound.udp {
+          ports.insert(declared.name.clone(), bound.host_port);
+        }
+      }
+    }
+  }
+  for p in &spec.ports {
+    if let Some(host) = p.host {
+      ports.insert(p.name.clone(), host);
+    }
+  }
+  (server, spec, ports)
+}
+
 impl Snapshot {
   /// 解析同步结果。解析不了的旧数据当作没同步过。
   fn with_edge_cache(

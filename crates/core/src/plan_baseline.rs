@@ -533,7 +533,6 @@ impl BaselineScope {
           self.inputs.secrets.extend(
             crate::secret_policy::service_render_refs(spec)
               .chain(crate::secret_policy::git_token(spec))
-              .chain(crate::secret_policy::action_secret(spec))
               .chain(crate::secret_policy::build_secrets(spec))
               .map(str::to_owned),
           );

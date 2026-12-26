@@ -141,9 +141,7 @@ pub(crate) fn require_perm(
         || perms.contains(&Perm::Admin)
     }
     Perm::Use => {
-      perms.contains(&Perm::Use)
-        || perms.contains(&Perm::Exec)
-        || perms.contains(&Perm::Admin)
+      perms.contains(&Perm::Use) || perms.contains(&Perm::Admin)
     }
     other => perms.contains(&other),
   };

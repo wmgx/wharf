@@ -496,7 +496,6 @@ fn direct_refs<'a>(
   world.services.get(service).into_iter().flat_map(|r| {
     service_render_refs(&r.spec)
       .chain(git_token(&r.spec))
-      .chain(action_secret(&r.spec))
       .chain(build_secrets(&r.spec))
   })
 }
@@ -824,8 +823,11 @@ fn other_users<'a>(
   service: &'a str,
   name: &'a str,
 ) -> impl Iterator<Item = &'a String> {
-  world.services.keys().filter(move |n| {
-    n.as_str() != service && owned_refs(world, n).contains(name)
+  world.services.iter().filter_map(move |(n, row)| {
+    (n != service
+      && (action_secret(&row.spec) == Some(name)
+        || owned_refs(world, n).contains(name)))
+    .then_some(n)
   })
 }
 
@@ -839,7 +841,13 @@ fn borrowing(
   service: &str,
   name: &str,
 ) -> Option<String> {
-  if owned_refs(world, service).contains(name) {
+  if world
+    .services
+    .get(service)
+    .and_then(|row| action_secret(&row.spec))
+    == Some(name)
+    || owned_refs(world, service).contains(name)
+  {
     return None;
   }
   let others = other_users(world, service, name)

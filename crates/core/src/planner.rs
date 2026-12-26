@@ -1226,6 +1226,18 @@ async fn make_plan_scoped(
     &snap.secrets,
   )?;
   crate::missing_refs::check_plan(&desired, &snap)?;
+  for (name, row) in &desired.services {
+    if let Some(binding) = &row.spec.actions {
+      crate::service_actions::action_port(
+        binding,
+        &row.spec,
+        &row.host_ports,
+      )
+      .map_err(|e| {
+        ApiError::invalid(format!("服务 {name}：{}", e.message))
+      })?;
+    }
+  }
   for row in desired.egress_proxies.values() {
     crate::egress::proxy_credentials(&row.spec, &snap)?;
   }

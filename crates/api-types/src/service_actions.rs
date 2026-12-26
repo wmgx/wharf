@@ -211,11 +211,17 @@ pub struct ActionResult {
 }
 
 fn check_header(name: &str) -> Result<(), ApiError> {
+  let lower = name.to_ascii_lowercase();
   if HeaderName::from_bytes(name.as_bytes()).is_err()
+    || lower.starts_with("x-forwarded-")
     || matches!(
-      name.to_ascii_lowercase().as_str(),
+      lower.as_str(),
       "host"
         | "content-length"
+        | "content-type"
+        | "expect"
+        | "upgrade"
+        | "forwarded"
         | "transfer-encoding"
         | "connection"
         | "cookie"
@@ -246,6 +252,7 @@ impl ActionSet {
     if let Some(auth) = &self.auth {
       check_header(&auth.header)?;
       if auth.value.matches("{{secret}}").count() != 1
+        || auth.value.chars().any(char::is_control)
         || HeaderValue::from_str(&auth.value).is_err()
       {
         return Err(ApiError::invalid(
@@ -310,8 +317,8 @@ impl ActionSpec {
     }
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH")
       || !path.starts_with('/')
-      || path.starts_with("//")
-      || path.contains(['?', '#', '\\'])
+      || path.contains("//")
+      || path.contains(['%', '?', '#', '\\'])
       || path.chars().any(|c| c.is_control() || c.is_whitespace())
       || path.split('/').any(|s| matches!(s, "." | ".."))
     {
@@ -503,7 +510,8 @@ impl ActionArg {
         )));
       }
       if self.to.as_ref().is_some_and(|t| t.starts_with("header."))
-        && HeaderValue::from_str(s).is_err()
+        && (s.chars().any(char::is_control)
+          || HeaderValue::from_str(s).is_err())
       {
         return Err(invalid());
       }

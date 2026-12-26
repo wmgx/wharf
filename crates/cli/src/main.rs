@@ -3212,7 +3212,7 @@ pub enum TokenCmd {
     name: String,
     /// 权限点，逗号分隔：summary、use、read、plan、apply、confirm、exec、host、admin。
     /// 只选 summary、use 中的一项或两项时不附带 read。use 可调用服务动作，
-    /// 包括获取所绑定面板里任意用户的连接地址。exec 或 admin 已含 use。
+    /// 包括获取所绑定面板里任意用户的连接地址。admin 已含 use，exec 不含 use。
     #[arg(
       long,
       conflicts_with = "scope",

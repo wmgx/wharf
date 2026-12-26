@@ -42,7 +42,10 @@ pub(super) fn build(
   let mut headers = Vec::new();
   if let Some((auth, secret)) = auth {
     let value = auth.value.replace("{{secret}}", secret);
-    if secret.is_empty() || HeaderValue::from_str(&value).is_err() {
+    if secret.is_empty()
+      || value.chars().any(char::is_control)
+      || HeaderValue::from_str(&value).is_err()
+    {
       return Err(ApiError::invalid("请检查动作绑定的认证密钥"));
     }
     headers.push((auth.header.clone(), value));
@@ -90,22 +93,21 @@ pub(super) fn build(
       _ => return Err(ApiError::invalid("参数目标不合法")),
     }
   }
-  if path.split('/').any(|s| matches!(s, "." | "..")) {
+  let mut url = format!("http://127.0.0.1:{port}{path}");
+  if !reqwest::Url::parse(&url)
+    .is_ok_and(|parsed| parsed.path() == path)
+  {
     return Err(ApiError::invalid("动作路径不合法"));
   }
   if !query.is_empty() {
-    path.push('?');
-    path.push_str(&query.join("&"));
+    url.push('?');
+    url.push_str(&query.join("&"));
   }
-  if body.is_some()
-    && !headers
-      .iter()
-      .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-  {
+  if body.is_some() {
     headers.push(("Content-Type".into(), "application/json".into()));
   }
   Ok(HttpFetch {
-    url: format!("http://127.0.0.1:{port}{path}"),
+    url,
     method: method.into(),
     headers,
     body: body.map(|v| v.to_string()),

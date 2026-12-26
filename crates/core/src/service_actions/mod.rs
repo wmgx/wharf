@@ -21,6 +21,7 @@ use wharf_api_types::{
     ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
     ActionResult, ActionSet, Effect,
   },
+  spec::ServiceSpec,
   view::Perm,
 };
 
@@ -32,6 +33,26 @@ use crate::{
   state::AppState,
   world::{ServiceRow, World},
 };
+
+pub(crate) fn action_port(
+  binding: &ActionBinding,
+  spec: &ServiceSpec,
+  host_ports: &BTreeMap<String, u16>,
+) -> Result<u16, ApiError> {
+  let mut ports = spec.ports.iter().filter(|p| {
+    !p.udp && binding.port.as_ref().is_none_or(|n| *n == p.name)
+  });
+  if let Some(port) = ports.next()
+    && ports.next().is_none()
+    && let Some(&host) = host_ports.get(&port.name)
+    && host > 0
+  {
+    return Ok(host);
+  }
+  Err(ApiError::invalid(
+    "动作需要指定一个已分配宿主机端口的 TCP 端口，只有一个 TCP 端口时可省略",
+  ))
+}
 
 fn require_list(auth: &Auth) -> Result<(), AppError> {
   if !auth.has(Perm::Read) {
@@ -169,10 +190,12 @@ pub(crate) async fn call(
   if action.uses_file() {
     return Err(request::unsupported().into());
   }
-  if snapshot::service_runtime_server(&snap, &name)
-    != Some(row.spec.server.as_str())
-    || state.is_service_busy(&name)
-  {
+  let (server, spec, ports) =
+    snapshot::service_runtime_ports(&snap, &name, row);
+  if row.spec.stopped || !snap.applied.contains_key(&name) {
+    return Err(ApiError::invalid("服务已停止或尚未部署").into());
+  }
+  if state.is_service_busy(&name) {
     return Err(
       ApiError::new(ErrorCode::Busy, "服务正在变更，请稍后再试")
         .into(),
@@ -207,7 +230,7 @@ pub(crate) async fn call(
     let job = request::build(
       action,
       auth_header,
-      row.action_port(binding)?,
+      action_port(binding, spec, &ports)?,
       &binding.defaults,
       &call.args,
       db::now_ms(),
@@ -216,7 +239,7 @@ pub(crate) async fn call(
     let reply = state
       .hub
       .call(
-        &row.spec.server,
+        server,
         AgentOp::HttpFetch(job),
         Duration::from_secs(30),
         None,

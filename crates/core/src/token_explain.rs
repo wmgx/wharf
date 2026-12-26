@@ -255,7 +255,7 @@ fn fixed_items(
     ),
     ("查看服务", Method::GET, "/api/services/{svc}", Read, None),
     (
-      "调用服务动作",
+      "调用服务动作（需要 use 或 admin）",
       Method::POST,
       "/api/services/{svc}/actions/<动作>",
       Use,

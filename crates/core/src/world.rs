@@ -106,26 +106,6 @@ pub struct ServiceRow {
   pub version: u64,
 }
 
-impl ServiceRow {
-  pub(crate) fn action_port(
-    &self,
-    binding: &wharf_api_types::service_actions::ActionBinding,
-  ) -> Result<u16, ApiError> {
-    let mut ports = self.spec.ports.iter().filter(|p| {
-      !p.udp && binding.port.as_ref().is_none_or(|n| *n == p.name)
-    });
-    if let Some(port) = ports.next()
-      && ports.next().is_none()
-      && let Some(host) = self.host_ports.get(&port.name)
-    {
-      return Ok(*host);
-    }
-    Err(ApiError::invalid(
-      "动作需要指定一个已分配宿主机端口的 TCP 端口，只有一个 TCP 端口时可省略",
-    ))
-  }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatewayRow {
   pub spec: GatewaySpec,
@@ -1922,7 +1902,6 @@ impl World {
           )));
         }
         set.spec.validate_defaults(&binding.defaults)?;
-        service.action_port(binding)?;
       }
       if let Some(monitor) = &service.spec.monitor {
         let old = current
