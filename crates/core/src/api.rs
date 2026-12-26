@@ -1139,6 +1139,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       state.clone(),
       crate::core_move::freeze_guard,
     ))
+    .layer(axum::middleware::from_fn(crate::ip_acl::finish_write))
     .layer(axum::middleware::from_fn(check_cli))
     .layer(axum::middleware::from_fn(security_headers))
     .with_state(state)

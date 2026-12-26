@@ -41,6 +41,8 @@ mod catalog;
 mod custom;
 #[path = "rules/digest.rs"]
 mod digest;
+mod domains;
+pub(crate) use domains::DomainBatch;
 #[path = "rules/lifecycle.rs"]
 pub(crate) mod lifecycle;
 #[path = "rules/op_silence.rs"]
@@ -186,6 +188,7 @@ pub(crate) fn subject_resources<'a>(
     | "clock_skew"
     | "disk_forecast"
     | "tailnet_key_expiring"
+    | "probe_vantage"
     | "server_offline"
     | "exposure"
     | "unmanaged_container" => vec![("server", subject)],
@@ -234,18 +237,8 @@ fn is_rule(id: &str) -> bool {
 }
 
 pub(crate) fn default_level(id: &str) -> AlertLevel {
-  if let Some(r) = RULES.iter().find(|r| r.id == id) {
-    return r.default_level;
-  }
-  if let Some(lvl) = with(|m| m.custom_rules.get(id).map(|r| r.level))
-  {
-    return lvl;
-  }
-  if let Some((_, _, lvl)) = NOTICES.iter().find(|(n, _, _)| *n == id)
-  {
-    return *lvl;
-  }
-  AlertLevel::Urgent
+  let custom = with(|m| m.custom_rules.get(id).map(|r| r.level));
+  effective_level(id, custom, None)
 }
 
 pub(crate) fn rule_display_name(id: &str) -> String {
@@ -330,6 +323,7 @@ struct Memory {
   series: BTreeMap<(String, String), (VecDeque<f64>, i64)>,
   /// （规则，对象）→ 触发记录，和表 `alert_firing` 一致，第一次用时从库里读。
   firing: BTreeMap<(String, String), FiringEntry>,
+  recovered_at: BTreeMap<String, i64>,
   unsuppress_grace: BTreeMap<(String, String), i64>,
   /// （规则，对象）→ 确认记录，和表 `alert_acks` 一致。
   acks: BTreeMap<(String, String), AckEntry>,
@@ -533,6 +527,19 @@ pub(crate) async fn observe_at(
   value: f64,
   detail: &str,
 ) {
+  observe_sample(state, now, metric, subject, value, detail, None)
+    .await;
+}
+
+async fn observe_sample(
+  state: &AppState,
+  now: i64,
+  metric: &str,
+  subject: &str,
+  value: f64,
+  detail: &str,
+  mut batch: Option<&mut DomainBatch<'_>>,
+) {
   ensure_loaded(state).await;
   let has_builtin = RULES.iter().any(|r| r.metric == metric);
   let has_custom = with(|m| {
@@ -654,7 +661,7 @@ pub(crate) async fn observe_at(
       }
     };
     if notify::transition(state, &(rule.key)(subject), ok).await
-      || (!ok && suppress::confirm_sample(state, &fkey).await)
+      || (!ok && suppress::confirm_sample(state, &fkey, now).await)
     {
       let event = if ok && rule.id == "server_offline" {
         // 开始触发前已经连续离线了 for_n 分钟。
@@ -667,7 +674,7 @@ pub(crate) async fn observe_at(
       } else {
         event
       };
-      push_with_world(
+      push(
         state,
         PushArgs {
           id: rule.id,
@@ -678,8 +685,9 @@ pub(crate) async fn observe_at(
           meta: None,
           prev_delivery: prev.map(|f| f.delivery),
           now,
-          world: None,
+          world: batch.as_ref().map(|b| b.world),
         },
+        batch.as_deref_mut(),
       )
       .await;
       if ok {
@@ -740,6 +748,40 @@ pub async fn notice_with_meta(
   .await;
 }
 
+pub(crate) async fn task_notice(
+  state: &AppState,
+  name: &str,
+  ok: bool,
+  retry: bool,
+  event: Event,
+) -> bool {
+  let now = now_ms();
+  // 首次已记入历史，抑制或静默期间不重复记录。
+  if retry {
+    let cfg = config(state).await;
+    if cfg
+      .get("task")
+      .is_some_and(|o| !o.enabled() || o.muted(now))
+      || suppress::check(state, "task", Some(name), &cfg, None, now)
+        .await
+        .is_some()
+    {
+      return false;
+    }
+  }
+  notice_at_with_meta(
+    state,
+    now,
+    "task",
+    Some(name),
+    None,
+    ok,
+    event,
+    None,
+  )
+  .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn notice_at_with_meta(
   state: &AppState,
@@ -750,11 +792,11 @@ async fn notice_at_with_meta(
   ok: bool,
   event: Event,
   meta: Option<AlertMeta>,
-) {
+) -> bool {
   if let Some(k) = key
     && !notify::transition(state, k, ok).await
   {
-    return;
+    return false;
   }
   let o = config(state).await.get(id).cloned().unwrap_or_default();
   push_with_world(
@@ -771,7 +813,7 @@ async fn notice_at_with_meta(
       world: None,
     },
   )
-  .await;
+  .await
 }
 
 struct PushArgs<'a> {
@@ -787,9 +829,20 @@ struct PushArgs<'a> {
 }
 
 /// 告警和事件通知的唯一推送出口：依次检查开关、静默、确认、抑制、级别。
-async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
+async fn push_with_world(
+  state: &AppState,
+  args: PushArgs<'_>,
+) -> bool {
+  push(state, args, None).await
+}
+
+async fn push(
+  state: &AppState,
+  args: PushArgs<'_>,
+  batch: Option<&mut DomainBatch<'_>>,
+) -> bool {
   if state.is_safe_mode() {
-    return;
+    return false;
   }
   let PushArgs {
     id,
@@ -814,7 +867,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("已关闭".into()),
     )
     .await;
-    return;
+    return false;
   }
   if o.muted(now) {
     record_at_with_meta(
@@ -828,7 +881,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("静默中".into()),
     )
     .await;
-    return;
+    return false;
   }
   if let Some(subj) = subject
     && ack::is_active(state, id, subj, now).await
@@ -844,13 +897,13 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("已确认".into()),
     )
     .await;
-    return;
+    return false;
   }
   let cfg = config(state).await;
-  let tracked = is_rule(id) || is_custom_rule(id);
+  let tracked = is_rule(id);
   if !ok || !tracked {
     if let Some(reason) =
-      suppress::check(state, id, subject, &cfg, world).await
+      suppress::check(state, id, subject, &cfg, world, now).await
     {
       if tracked
         && !ok
@@ -874,19 +927,18 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
         Some(format!("被抑制：{reason}")),
       )
       .await;
-      return;
+      return false;
     }
   } else {
     match prev_delivery {
       Some(Delivery::None) => {
-        let reason = match suppress::check(
-          state, id, subject, &cfg, world,
-        )
-        .await
-        {
-          Some(r) => format!("被抑制：{r}"),
-          None => "触发未推送".into(),
-        };
+        let reason =
+          match suppress::check(state, id, subject, &cfg, world, now)
+            .await
+          {
+            Some(r) => format!("被抑制：{r}"),
+            None => "触发未推送".into(),
+          };
         record_at_with_meta(
           state,
           now,
@@ -898,7 +950,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
           Some(reason),
         )
         .await;
-        return;
+        return false;
       }
       Some(Delivery::Digest) => {
         record_at_with_meta(
@@ -912,7 +964,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
           Some("并入每日汇总".into()),
         )
         .await;
-        return;
+        return false;
       }
       Some(Delivery::Urgent) | None => {}
     }
@@ -937,7 +989,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     )
     .await;
   }
-  let level = o.level.unwrap_or_else(|| default_level(id));
+  let level = effective_level(id, o.level, meta.as_ref());
   if level == AlertLevel::Digest {
     digest::enqueue(
       state,
@@ -971,69 +1023,95 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
       Some("并入每日汇总".into()),
     )
     .await;
-    return;
+    return true;
   }
-  let (skipped, retries) = match notify::deliver_tracked_to_targets(
-    state, &event, &o.targets,
-  )
-  .await
+  if let (Some(batch), Some(host)) = (batch, subject)
+    && let Some(group) = domain_group(batch.world, id, host)
   {
-    Ok(report) if report.failed.is_empty() => (None, Vec::new()),
-    Ok(report) => {
-      let mut retries = Vec::new();
-      let mut perm_msgs = Vec::new();
-      let mut retry_msgs = Vec::new();
-      for fail in report.failed {
-        let ch = fail.retry_key;
-        if fail.retryable {
-          tracing::warn!(
-            "通知渠道 {ch} 发送失败，等待重试：{}",
-            fail.error.message
-          );
-          retry_msgs.push(format!("{ch}：{}", fail.error.message));
-          retries.push((Some(ch), fail.error.message));
-        } else {
-          tracing::warn!(
-            "通知渠道 {ch} 发送失败：{}",
-            fail.error.message
-          );
-          perm_msgs.push(format!("{ch}：{}", fail.error.message));
-        }
-      }
-      let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
-        Some(format!("发送失败（重试中）：{}", retry_msgs.join("；")))
-      } else if !retries.is_empty() {
-        Some(format!(
-          "部分发送失败（部分重试中）：{}",
-          perm_msgs.join("；")
-        ))
-      } else if !report.succeeded.is_empty() {
-        Some(format!("部分发送失败：{}", perm_msgs.join("；")))
-      } else {
-        Some(format!("发送失败：{}", perm_msgs.join("；")))
-      };
-      (skipped, retries)
-    }
-    Err(notify::SendErr::Retryable(e)) => {
-      tracing::warn!("发送通知失败，等待重试：{}", e.message);
-      (
-        Some(format!("发送失败（重试中）：{}", e.message)),
-        vec![(None, e.message)],
-      )
-    }
-    Err(notify::SendErr::Permanent(e))
-      if e.code == wharf_api_types::ErrorCode::NotFound =>
+    batch.add(group, host, ok, o, event, meta);
+    return true;
+  }
+  send_urgent(state, id, subject, &o.targets, ok, event, meta, now)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_urgent(
+  state: &AppState,
+  id: &str,
+  subject: Option<&str>,
+  targets: &[String],
+  ok: bool,
+  event: Event,
+  meta: Option<AlertMeta>,
+  now: i64,
+) -> bool {
+  let (skipped, retries, sent) =
+    match notify::deliver_tracked_to_targets(state, &event, targets)
+      .await
     {
-      (Some("没有配置通知渠道".into()), Vec::new())
-    }
-    Err(notify::SendErr::Permanent(e)) => {
-      tracing::warn!("发送通知失败：{}", e.message);
-      (Some(format!("发送失败：{}", e.message)), Vec::new())
-    }
-  };
-  if tracked
-    && !ok
+      Ok(report) if report.failed.is_empty() => {
+        (None, Vec::new(), true)
+      }
+      Ok(report) => {
+        let mut retries = Vec::new();
+        let mut perm_msgs = Vec::new();
+        let mut retry_msgs = Vec::new();
+        for fail in report.failed {
+          let ch = fail.retry_key;
+          if fail.retryable {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败，等待重试：{}",
+              fail.error.message
+            );
+            retry_msgs.push(format!("{ch}：{}", fail.error.message));
+            retries.push((Some(ch), fail.error.message));
+          } else {
+            tracing::warn!(
+              "通知渠道 {ch} 发送失败：{}",
+              fail.error.message
+            );
+            perm_msgs.push(format!("{ch}：{}", fail.error.message));
+          }
+        }
+        let skipped = if !retries.is_empty() && perm_msgs.is_empty() {
+          Some(format!(
+            "发送失败（重试中）：{}",
+            retry_msgs.join("；")
+          ))
+        } else if !retries.is_empty() {
+          Some(format!(
+            "部分发送失败（部分重试中）：{}",
+            perm_msgs.join("；")
+          ))
+        } else if !report.succeeded.is_empty() {
+          Some(format!("部分发送失败：{}", perm_msgs.join("；")))
+        } else {
+          Some(format!("发送失败：{}", perm_msgs.join("；")))
+        };
+        (skipped, retries, !report.succeeded.is_empty())
+      }
+      Err(notify::SendErr::Retryable(e)) => {
+        tracing::warn!("发送通知失败，等待重试：{}", e.message);
+        (
+          Some(format!("发送失败（重试中）：{}", e.message)),
+          vec![(None, e.message)],
+          false,
+        )
+      }
+      Err(notify::SendErr::Permanent(e))
+        if e.code == wharf_api_types::ErrorCode::NotFound =>
+      {
+        (Some("没有配置通知渠道".into()), Vec::new(), false)
+      }
+      Err(notify::SendErr::Permanent(e)) => {
+        tracing::warn!("发送通知失败：{}", e.message);
+        (Some(format!("发送失败：{}", e.message)), Vec::new(), false)
+      }
+    };
+  if !ok
     && let Some(subj) = subject
+    && is_rule(id)
   {
     set_firing_delivery(
       state,
@@ -1042,6 +1120,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     )
     .await;
   }
+  let accepted = sent || !retries.is_empty();
   store::record_delivery(
     state,
     now,
@@ -1054,6 +1133,7 @@ async fn push_with_world(state: &AppState, args: PushArgs<'_>) {
     retries,
   )
   .await;
+  accepted
 }
 
 /// 关注项被删除或服务停止时，清除告警、确认和通知状态，不发恢复通知。
@@ -1091,30 +1171,82 @@ pub fn firing_subjects(rule: &str) -> Vec<(String, String)> {
   })
 }
 
+fn domain_group(
+  world: &World,
+  rule: &str,
+  host: &str,
+) -> Option<String> {
+  if rule != "domain_down" {
+    return None;
+  }
+  let route = world.routes.get(host)?;
+  world.live_gateway(host, &route.spec).map(str::to_string)
+}
+
+pub(crate) fn suspect_source(
+  ip: &wharf_api_types::view::AlertOffenderIp,
+) -> bool {
+  ip.protected_reason.is_none()
+    && ip.count >= 20
+    && ip.paths.len() <= 2
+}
+
+fn effective_level(
+  id: &str,
+  configured: Option<AlertLevel>,
+  meta: Option<&AlertMeta>,
+) -> AlertLevel {
+  if let Some(level) = configured {
+    return level;
+  }
+  if id == "route_401_403_surge"
+    && let Some(meta) = meta
+    && !meta.offenders.is_empty()
+    && !meta.offenders.iter().any(suspect_source)
+  {
+    return AlertLevel::Digest;
+  }
+  RULES.iter().find(|r| r.id == id).map_or_else(
+    || {
+      NOTICES
+        .iter()
+        .find(|(name, _, _)| *name == id)
+        .map_or(AlertLevel::Urgent, |r| r.2)
+    },
+    |r| r.default_level,
+  )
+}
+
+fn firing_level(
+  m: &Memory,
+  rule: &str,
+  subject: &str,
+  f: &FiringEntry,
+) -> AlertLevel {
+  let configured =
+    service_overrides::service_of_subject(rule, subject)
+      .and_then(|svc| {
+        m.service_overrides
+          .get(&(rule.into(), svc.into()))
+          .and_then(|o| o.level)
+      })
+      .or_else(|| m.custom_rules.get(rule).map(|r| r.level))
+      .or_else(|| m.config.get(rule).and_then(|o| o.level));
+  effective_level(rule, configured, f.meta.as_ref())
+}
+
 /// 聚合当前正在触发的告警总数与紧急级别告警数（不含任何对象名称，供 `/api/summary` 使用）。
 pub async fn firing_counts(state: &AppState) -> (usize, usize) {
   ensure_loaded(state).await;
-  let cfg = config(state).await;
   with(|m| {
-    let total = m.firing.len();
     let urgent = m
       .firing
-      .keys()
-      .filter(|(rule, subject)| {
-        let level =
-          service_overrides::service_of_subject(rule, subject)
-            .and_then(|svc| {
-              m.service_overrides
-                .get(&(rule.clone(), svc.to_string()))
-                .and_then(|o| o.level)
-            })
-            .or_else(|| m.custom_rules.get(rule).map(|r| r.level))
-            .or_else(|| cfg.get(rule).and_then(|o| o.level))
-            .unwrap_or_else(|| default_level(rule));
-        level == AlertLevel::Urgent
+      .iter()
+      .filter(|((rule, subject), f)| {
+        firing_level(m, rule, subject, f) == AlertLevel::Urgent
       })
       .count();
-    (total, urgent)
+    (m.firing.len(), urgent)
   })
 }
 
