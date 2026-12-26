@@ -339,6 +339,7 @@ pub(crate) fn summarize_entries(
 pub(crate) async fn summarize_online_caddy_ips(
   state: &AppState,
   snap: &snapshot::Snapshot,
+  host: Option<&str>,
   status: Option<Vec<(u16, u16)>>,
   scanners: bool,
   since: DateTime<Utc>,
@@ -362,7 +363,7 @@ pub(crate) async fn summarize_online_caddy_ips(
     async move {
       let job = AccessLogsRequest {
         gateway: gw,
-        host: None,
+        host: host.map(str::to_owned),
         status,
         path: None,
         method: None,

@@ -1196,6 +1196,7 @@ pub(crate) async fn sweep_once(
     let summaries = crate::access_logs::summarize_online_caddy_ips(
       state,
       &snap,
+      None,
       Some(vec![(401, 401), (403, 403)]),
       false,
       since,
@@ -1239,6 +1240,7 @@ pub(crate) async fn sweep_once(
     let summaries = crate::access_logs::summarize_online_caddy_ips(
       state,
       &snap,
+      None,
       None,
       true,
       since,

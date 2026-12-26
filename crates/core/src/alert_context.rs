@@ -7,7 +7,9 @@ use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   agent::{AgentOp, ContainerProcRow, ServiceTopResult},
-  view::{AlertMeta, AlertOffenderIp, AutoBanScopePolicy},
+  view::{
+    AlertMeta, AlertOffenderIp, AutoBanMode, AutoBanScopePolicy,
+  },
 };
 
 use crate::{db, notify::Event, snapshot, state::AppState};
@@ -167,15 +169,17 @@ async fn enrich_route_offenders(
     vec![(401, 401), (403, 403)]
   };
   let since = Utc::now() - TimeDelta::minutes(5);
-  let summaries = crate::access_logs::summarize_online_caddy_ips(
-    state,
-    &snap,
-    Some(status_ranges),
-    false,
-    since,
-    Duration::from_secs(6),
-  )
-  .await;
+  let fetch = |filter| {
+    crate::access_logs::summarize_online_caddy_ips(
+      state,
+      &snap,
+      filter,
+      Some(status_ranges.clone()),
+      false,
+      since,
+      Duration::from_secs(6),
+    )
+  };
   let gateway = snap
     .world
     .routes
@@ -187,6 +191,15 @@ async fn enrich_route_offenders(
     .call(|c| crate::auto_ban::load_config_from_conn(c))
     .await
     .unwrap_or_default();
+  // 分级前先按域名过滤日志，自动封禁仍使用跨域名统计。
+  let filter = (rule == "route_401_403_surge").then_some(host);
+  let (summaries, global) = if filter.is_some()
+    && cfg.http_401_403.mode != AutoBanMode::Off
+  {
+    tokio::join!(fetch(filter), fetch(None))
+  } else {
+    (fetch(filter).await, Vec::new())
+  };
   let protection = crate::auto_ban::build_protection_context(
     state, &snap, &cfg, now,
   )
@@ -250,15 +263,14 @@ async fn enrich_route_offenders(
   }
   offenders.truncate(10);
 
-  let auto_actions =
-    if rule == "route_401_403_surge" && !summaries.is_empty() {
-      crate::auto_ban::evaluate_401_from_alert(
-        state, &snap, &summaries, now,
-      )
-      .await
-    } else {
-      Vec::new()
-    };
+  let auto_actions = if !global.is_empty() {
+    crate::auto_ban::evaluate_401_from_alert(
+      state, &snap, &global, now,
+    )
+    .await
+  } else {
+    Vec::new()
+  };
 
   if !offenders.is_empty() {
     event.body.push_str("\n来源 IP 排行（近 5 分钟）：");
