@@ -367,28 +367,58 @@ pub fn check_plan_scope(
   }
 }
 
+/// 撤销也会构造 PlanRequest，不经过 HTTP 的请求预检。
+pub(crate) fn changes_actions(
+  current: &World,
+  req: &PlanRequest,
+) -> bool {
+  let binding = |name: &str| {
+    current
+      .services
+      .get(name)
+      .and_then(|r| r.spec.actions.as_ref())
+  };
+  req.changes.iter().any(|change| match change {
+    Change::UpsertActionSet { .. }
+    | Change::RemoveActionSet { .. } => true,
+    Change::UpsertService { name, spec, .. } => {
+      binding(name) != spec.actions.as_ref()
+    }
+    Change::RemoveService { name, .. } => binding(name).is_some(),
+    _ => false,
+  }) || req.fleet.iter().chain(req.partial.iter()).any(|fleet| {
+    !fleet.action_sets.is_empty()
+      || fleet
+        .services
+        .iter()
+        .any(|(name, spec)| binding(name) != spec.actions.as_ref())
+  }) || req.fleet.as_ref().is_some_and(|fleet| {
+    !current.action_sets.is_empty()
+      || current.services.iter().any(|(name, row)| {
+        row.spec.actions.is_some()
+          && !fleet.services.contains_key(name)
+      })
+  })
+}
+
 pub fn require_plan_request(
   auth: &Auth,
   current: &World,
   req: &PlanRequest,
 ) -> Result<(), ApiError> {
-  if req.changes.iter().any(|change| {
-    matches!(
-      change,
-      Change::UpsertEgressProxy { .. }
-        | Change::RemoveEgressProxy { .. }
-        | Change::UpsertActionSet { .. }
-        | Change::RemoveActionSet { .. }
-    )
-  }) || req
-    .fleet
-    .iter()
-    .chain(req.partial.iter())
-    .any(|fleet| !fleet.egress_proxies.is_empty() || !fleet.action_sets.is_empty())
-    || req.fleet.as_ref().is_some_and(|f| !current.action_sets.is_empty()
-      || current.services.iter().any(|(n,r)| r.spec.actions.is_some() && !f.services.contains_key(n)))
-    || req.changes.iter().any(|c| matches!(c, Change::RemoveService {name,..}
-      if current.services.get(name).is_some_and(|r| r.spec.actions.is_some())))
+  if changes_actions(current, req)
+    || req.changes.iter().any(|change| {
+      matches!(
+        change,
+        Change::UpsertEgressProxy { .. }
+          | Change::RemoveEgressProxy { .. }
+      )
+    })
+    || req
+      .fleet
+      .iter()
+      .chain(req.partial.iter())
+      .any(|fleet| !fleet.egress_proxies.is_empty())
   {
     crate::auth::require_perm(
       &auth.perms,
@@ -421,18 +451,6 @@ pub fn require_plan_request(
       Change::UpsertService { name, spec, .. } => Some((name, spec)),
       _ => None,
     }));
-  if submitted.clone().any(|(name, spec)| {
-    current
-      .services
-      .get(name)
-      .and_then(|r| r.spec.actions.as_ref())
-      != spec.actions.as_ref()
-  }) {
-    crate::auth::require_perm(
-      &auth.perms,
-      wharf_api_types::view::Perm::Admin,
-    )?;
-  }
   if !auth.human {
     for (_, spec) in submitted.clone() {
       if spec.volumes.iter().any(|v| v.host_path.is_some())

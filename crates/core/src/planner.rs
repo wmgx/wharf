@@ -975,6 +975,13 @@ async fn make_plan_scoped(
   if req.no_defaults && req.fleet.is_none() && req.partial.is_none() {
     return Err(ApiError::invalid("计划 no_defaults 仅用于 Fleet"));
   }
+  let actions = crate::token_scope::changes_actions(&current, &req);
+  if actions && !admin {
+    return Err(ApiError::new(
+      ErrorCode::Forbidden,
+      "修改动作定义或服务绑定需要 admin 权限",
+    ));
+  }
   let frozen = crate::service_defaults::prepare(&mut req, &snap);
   if let Some(fleet) = &req.fleet {
     desired.replace_with(fleet)?;
@@ -1331,8 +1338,8 @@ async fn make_plan_scoped(
   crate::secret_policy::require_plan_git_secrets(
     &current, &desired, admin,
   )?;
-  // 只改不参与部署的服务或边缘应用展示设置时，计划只写配置。
-  if !req.changes.is_empty()
+  // 只改动作或其他不参与部署的设置时，计划只写配置。
+  if (actions || !req.changes.is_empty())
     && req.changes.iter().all(|c| {
       matches!(
         c,
@@ -1342,12 +1349,19 @@ async fn make_plan_scoped(
           migrate: None,
           ..
         } | wharf_api_types::spec::Change::UpsertEdgeApp { .. }
+          | wharf_api_types::spec::Change::UpsertActionSet { .. }
+          | wharf_api_types::spec::Change::RemoveActionSet { .. }
       )
     })
   {
     let writes = desired.writes_from(&current);
     if !writes.is_empty()
       && writes.iter().all(|write| match write {
+        Write::Upsert { kind, .. } | Write::Delete { kind, .. }
+          if kind == crate::world::KIND_ACTION_SET =>
+        {
+          true
+        }
         Write::Upsert { kind, name, .. } if kind == KIND_SERVICE => {
           current
             .services
