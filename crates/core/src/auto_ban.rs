@@ -40,8 +40,8 @@ use crate::{
   db::{self, now_ms, sql_err},
   ip_acl::{
     self, BanWrite, IpBanRule, affected_gateways_for_ban,
-    ip_to_single_cidr, parse_scope_kind, parse_server_ref,
-    refresh_cache_from_conn, sync_gateways, upsert_ban_row,
+    commit_rules, ip_to_single_cidr, parse_scope_kind,
+    parse_server_ref, sync_gateways, upsert_ban_row,
   },
   notify::Event,
   snapshot,
@@ -756,6 +756,18 @@ async fn apply_decisions_core(
 
   let actor = format!("auto:{rule_id}");
   let rule_owned = rule_id.to_string();
+  let affected_gateways: BTreeSet<_> = filtered
+    .iter()
+    .filter(|d| d.kind == DecisionKind::Ban)
+    .flat_map(|d| {
+      affected_gateways_for_ban(
+        &snap.world,
+        d.scope_kind,
+        &d.scope_target,
+      )
+    })
+    .collect();
+  let queued = affected_gateways.clone();
   let filtered_for_db = filtered.clone();
   let written: Result<Vec<(BanDecision, Option<String>)>, ApiError> =
     state
@@ -816,9 +828,10 @@ async fn apply_decisions_core(
         )
         .map_err(sql_err)?;
         if banned_any {
-          refresh_cache_from_conn(&tx)?;
+          commit_rules(tx, &queued)?;
+        } else {
+          tx.commit().map_err(sql_err)?;
         }
-        tx.commit().map_err(sql_err)?;
         Ok(results)
       })
       .await;
@@ -831,7 +844,6 @@ async fn apply_decisions_core(
     }
   };
 
-  let mut affected_gateways = BTreeSet::new();
   let mut actions = Vec::new();
   let mut notice_offenders = Vec::new();
   let mut limit_warning: Option<String> = None;
@@ -839,11 +851,6 @@ async fn apply_decisions_core(
   for (d, ban_id) in &written {
     match d.kind {
       DecisionKind::Ban => {
-        affected_gateways.extend(affected_gateways_for_ban(
-          &snap.world,
-          d.scope_kind,
-          &d.scope_target,
-        ));
         let scope_text = match d.scope_kind {
           IpBanScopeKind::Global => "全局".to_string(),
           IpBanScopeKind::Gateway => {
@@ -1389,7 +1396,7 @@ pub async fn add_whitelist_api(
     .map(|v| v.trim().to_string())
     .filter(|v| !v.is_empty());
 
-  let removed_scope: Option<(IpBanScopeKind, String)> = s
+  let affected = s
     .db
     .call(move |c| {
       let tx = c.unchecked_transaction().map_err(sql_err)?;
@@ -1418,7 +1425,6 @@ pub async fn add_whitelist_api(
             params![&id, now_ms()],
           )
           .map_err(sql_err)?;
-          refresh_cache_from_conn(&tx)?;
           Some((parse_scope_kind(&kind_str), target))
         } else {
           None
@@ -1426,15 +1432,20 @@ pub async fn add_whitelist_api(
       } else {
         None
       };
-      tx.commit().map_err(sql_err)?;
-      Ok(removed)
+      if let Some((kind, target)) = removed {
+        let affected =
+          affected_gateways_for_ban(&snap.world, kind, &target);
+        commit_rules(tx, &affected)?;
+        Ok(affected)
+      } else {
+        tx.commit().map_err(sql_err)?;
+        Ok(BTreeSet::new())
+      }
     })
     .await?;
-
-  if let Some((kind, target)) = removed_scope {
-    let affected =
-      affected_gateways_for_ban(&snap.world, kind, &target);
-    let _ = sync_gateways(&s, &affected).await;
+  let sync = sync_gateways(&s, &affected).await;
+  for w in sync.sync_warnings {
+    tracing::warn!("白名单解封同步网关：{w}");
   }
   Ok(Json(build_view(&s).await?))
 }

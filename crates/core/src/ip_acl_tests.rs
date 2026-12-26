@@ -267,3 +267,56 @@ fn soft_disable_re_enable_and_purge_lifecycle() {
     .unwrap();
   });
 }
+
+#[tokio::test]
+async fn dropped_delete_finishes_gateway_sync_and_audit() {
+  use serde_json::json;
+  use tower::ServiceExt;
+  use wharf_api_types::{agent::AgentOp, view::Perm};
+
+  let state = crate::rules::tests::test_state();
+  let token = crate::auth::new_token();
+  let request = axum::http::Request::delete("/api/ip-acl/bans/b1")
+    .header("authorization", format!("Bearer {token}"))
+    .extension(crate::cli_tunnel::Sealed)
+    .body(axum::body::Body::empty())
+    .unwrap();
+  state.db.call(move |c| {
+    crate::auth::insert_token(c, "fixture", &Perm::ALL, &token)?;
+    for (kind, name, spec) in [
+      ("server", "s1", json!({})),
+      ("gateway", "entry", json!({"server":"s1","kind":"caddy","tls":"off"})),
+    ] {
+      db::apply_write(c, &db::Write::Upsert {
+        kind: kind.into(), name: name.into(), spec, meta: json!({}),
+      })?;
+    }
+    c.execute("INSERT INTO ip_bans (id,cidr,scope_kind,created_at) VALUES ('b1','203.0.113.1/32','global',1)", []).map_err(sql_err)?;
+    Ok(())
+  }).await.unwrap();
+  let (mut requests, _cancel) = state.hub.mock_agent_channel("s1");
+  let client =
+    tokio::spawn(crate::api::router(state.clone()).oneshot(request));
+  tokio::time::timeout(Duration::from_secs(5), async {
+    let req = requests.recv().await.unwrap();
+    assert!(matches!(req.op, AgentOp::GatewayApply(_)));
+    client.abort();
+    let _ = client.await;
+    req.reply(Ok(json!({
+      "containers":[{"service":"caddy","name":"entry","state":"running"}],
+      "images":[], "warnings":[], "retired":[]
+    })));
+    loop {
+      let audited = state.db.call(|c| {
+        c.query_row("SELECT EXISTS(SELECT 1 FROM audit_log WHERE path='/api/ip-acl/bans/b1' AND status=200)", [], |r| r.get::<_, bool>(0)).map_err(sql_err)
+      }).await.unwrap();
+      if audited {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+    assert!(state.db.call(|c| pending(c)).await.unwrap().is_empty());
+  })
+  .await
+  .unwrap();
+}

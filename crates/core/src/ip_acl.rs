@@ -354,12 +354,61 @@ pub(crate) fn load_snapshot_from_conn(
   Ok(IpAclSnapshot { bans, leases })
 }
 
-pub(crate) fn refresh_cache_from_conn(
+/// 连同审计和换机写入许可一起保留，入口重载可能断开 CLI 隧道。
+pub async fn finish_write(
+  req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> axum::response::Response {
+  use axum::{http::Method, response::IntoResponse};
+
+  if req.uri().path().starts_with("/api/ip-acl/")
+    && matches!(*req.method(), Method::POST | Method::DELETE)
+  {
+    return tokio::spawn(next.run(req)).await.unwrap_or_else(|e| {
+      tracing::error!("IP 规则操作异常结束：{e}");
+      crate::api::AppError(ApiError::internal("IP 规则操作异常结束"))
+        .into_response()
+    });
+  }
+  next.run(req).await
+}
+
+fn enqueue(
   c: &Connection,
+  gateways: &BTreeSet<String>,
 ) -> Result<(), ApiError> {
-  let snap = load_snapshot_from_conn(c, now_ms())?;
+  for name in gateways {
+    c.execute(
+      "INSERT OR REPLACE INTO ip_acl_pending (gateway, revision) VALUES (?1, ?2)",
+      [name, &crate::world::new_id("acl")],
+    )
+    .map_err(sql_err)?;
+  }
+  Ok(())
+}
+
+/// 同一事务保存规则和待下发入口，提交后才更新渲染缓存。
+pub(crate) fn commit_rules(
+  tx: rusqlite::Transaction<'_>,
+  gateways: &BTreeSet<String>,
+) -> Result<(), ApiError> {
+  enqueue(&tx, gateways)?;
+  let snap = load_snapshot_from_conn(&tx, now_ms())?;
+  tx.commit().map_err(sql_err)?;
   *CACHE.write().unwrap_or_else(|e| e.into_inner()) = snap;
   Ok(())
+}
+
+fn pending(
+  c: &Connection,
+) -> Result<BTreeMap<String, String>, ApiError> {
+  let mut stmt = c
+    .prepare("SELECT gateway, revision FROM ip_acl_pending")
+    .map_err(sql_err)?;
+  stmt
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+    .and_then(Iterator::collect)
+    .map_err(sql_err)
 }
 
 pub fn cached_snapshot() -> IpAclSnapshot {
@@ -519,6 +568,13 @@ pub async fn sync_gateways(
     return result;
   }
   let _guard = SYNC_LOCK.lock().await;
+  let revisions = match state.db.call(|c| pending(c)).await {
+    Ok(rows) => rows,
+    Err(e) => {
+      result.sync_warnings.push(e.message);
+      return result;
+    }
+  };
   let snap = match snapshot::load(&state.db).await {
     Ok(s) => s,
     Err(e) => {
@@ -529,13 +585,22 @@ pub async fn sync_gateways(
     }
   };
   let net = snap.net(&snap.world);
+  let mut done = Vec::new();
   for name in gateways {
-    let Some(gw) = snap.world.gateways.get(name) else {
+    let Some(rev) = revisions.get(name) else {
+      // 排队等锁期间，其他同步任务已成功下发。
+      result.synced_gateways.push(name.clone());
       continue;
     };
-    if gw.spec.kind != GatewayKind::Caddy {
+    let Some(gw) = snap
+      .world
+      .gateways
+      .get(name)
+      .filter(|g| g.spec.kind == GatewayKind::Caddy)
+    else {
+      done.push((name.clone(), rev.clone()));
       continue;
-    }
+    };
     if !state.hub.is_online(&gw.spec.server) {
       result.sync_warnings.push(format!(
         "入口 {name} 所在服务器 {} 当前离线，规则已保存，待上线后同步",
@@ -551,11 +616,32 @@ pub async fn sync_gateways(
     )
     .await
     {
-      Ok(()) => result.synced_gateways.push(name.clone()),
+      Ok(()) => {
+        result.synced_gateways.push(name.clone());
+        done.push((name.clone(), rev.clone()));
+      }
       Err(e) => result
         .sync_warnings
         .push(format!("入口 {name} 热重载失败：{}", e.message)),
     }
+  }
+  // 重载期间若又有写入，不能清掉新一版的待办。
+  if !done.is_empty()
+    && let Err(e) = state
+      .db
+      .call(move |c| {
+        for (name, rev) in done {
+          c.execute(
+            "DELETE FROM ip_acl_pending WHERE gateway = ?1 AND revision = ?2",
+            [name, rev],
+          )
+          .map_err(sql_err)?;
+        }
+        Ok(())
+      })
+      .await
+  {
+    result.sync_warnings.push(e.message);
   }
   result
 }
@@ -597,6 +683,12 @@ pub fn observe_server_public_ip(
     };
     let gateways = gateways_referencing_server(&snap.world, &server);
     if gateways.is_empty() {
+      return;
+    }
+    let queued = gateways.clone();
+    if let Err(e) = state.db.call(move |c| enqueue(c, &queued)).await
+    {
+      tracing::warn!("记录动态白名单同步失败：{}", e.message);
       return;
     }
     let res = sync_gateways(&state, &gateways).await;
@@ -642,18 +734,16 @@ pub(crate) fn reap_expired_rows(
   if bans.is_empty() && leases.is_empty() {
     return Ok(ReapedIpAcl { bans, leases });
   }
-  let tx = c.unchecked_transaction().map_err(sql_err)?;
-  tx.execute(
+  c.execute(
     "DELETE FROM ip_bans WHERE disabled_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
     [now],
   )
   .map_err(sql_err)?;
-  tx.execute(
+  c.execute(
     "DELETE FROM ip_allow_leases WHERE disabled_at IS NULL AND expires_at <= ?1",
     [now],
   )
   .map_err(sql_err)?;
-  tx.commit().map_err(sql_err)?;
   Ok(ReapedIpAcl { bans, leases })
 }
 
@@ -667,37 +757,33 @@ pub fn spawn(state: Arc<AppState>) {
         let res = state
           .db
           .call(|c| {
-            let reaped = reap_expired_rows(c, now_ms())?;
+            let tx = c.transaction().map_err(sql_err)?;
+            let reaped = reap_expired_rows(&tx, now_ms())?;
             if !reaped.bans.is_empty() || !reaped.leases.is_empty() {
-              refresh_cache_from_conn(c)?;
-            }
-            Ok(reaped)
-          })
-          .await;
-        match res {
-          Ok(reaped) => {
-            if (!reaped.bans.is_empty() || !reaped.leases.is_empty())
-              && let Ok(snap) = snapshot::load(&state.db).await
-            {
+              let world = World::from_rows(db::all_resources(&tx)?)?;
               let mut gateways = BTreeSet::new();
               for (kind, target) in reaped.bans {
                 gateways.extend(affected_gateways_for_ban(
-                  &snap.world,
-                  kind,
-                  &target,
+                  &world, kind, &target,
                 ));
               }
               for (kind, key) in reaped.leases {
                 gateways.extend(affected_gateways_for_lease(
-                  &snap.world,
-                  kind,
-                  &key,
+                  &world, kind, &key,
                 ));
               }
-              let sync = sync_gateways(&state, &gateways).await;
-              for w in sync.sync_warnings {
-                tracing::warn!("回收过期 IP 规则同步警告：{w}");
-              }
+              commit_rules(tx, &gateways)?;
+            } else {
+              tx.commit().map_err(sql_err)?;
+            }
+            Ok(pending(c)?.into_keys().collect())
+          })
+          .await;
+        match res {
+          Ok(gateways) => {
+            let sync = sync_gateways(&state, &gateways).await;
+            for w in sync.sync_warnings {
+              tracing::warn!("下发 IP 规则：{w}");
             }
             crate::core_status::record_loop("ip_acl", true, None);
           }

@@ -1519,6 +1519,7 @@ fn gateway_render_inner(
       protection,
       gate,
       bearer,
+      core_route: crate::gate::is_core_host(world, net, host),
       wildcard: false,
       internal: route.spec.internal,
       internal_ranges: if need_internal_ranges {
