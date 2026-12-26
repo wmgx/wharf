@@ -1,5 +1,6 @@
-//! 动作清单和普通调用。服务地址、请求模板与密钥只在控制面组合。
+//! 动作清单和调用。服务地址、请求模板与密钥只在控制面组合。
 
+mod files;
 mod request;
 mod response;
 
@@ -7,19 +8,20 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
   Extension, Json,
+  body::Body,
   extract::{Path, State, rejection::JsonRejection},
-  http::StatusCode,
+  http::{HeaderMap, StatusCode},
   response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::Value;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::AgentOp,
+  agent::{AgentOp, HTTP_CONNECT_FAILED, HttpFetchResult},
   mask_values,
   service_actions::{
     ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
-    ActionResult, ActionSet, Effect,
+    ActionSet, Effect,
   },
   spec::ServiceSpec,
   view::Perm,
@@ -29,6 +31,7 @@ use crate::{
   api::{ApiResult, AppError},
   audit::AuditSlot,
   auth::Auth,
+  core_move::WriteAdmitted,
   db, secret_policy, snapshot,
   state::AppState,
   world::{ServiceRow, World},
@@ -169,34 +172,55 @@ pub(crate) struct Call {
   args: BTreeMap<String, Value>,
 }
 
-pub(crate) async fn upload(auth: Auth) -> ApiResult<()> {
+pub(crate) async fn upload(
+  State(state): State<Arc<AppState>>,
+  auth: Auth,
+  Path(path): Path<(String, String)>,
+  Extension(audit): Extension<AuditSlot>,
+  Extension(write): Extension<WriteAdmitted>,
+  headers: HeaderMap,
+  body: Body,
+) -> Result<Response, AppError> {
   auth.require(Perm::Use)?;
-  Err(request::unsupported().into())
+  let (call, file) = files::upload(&headers, body)?;
+  invoke(state, auth, path, audit, write, call, Some(file)).await
 }
 
 pub(crate) async fn call(
   State(state): State<Arc<AppState>>,
   auth: Auth,
-  Path((name, key)): Path<(String, String)>,
+  Path(path): Path<(String, String)>,
   Extension(audit): Extension<AuditSlot>,
+  Extension(write): Extension<WriteAdmitted>,
   body: Result<Json<Call>, JsonRejection>,
 ) -> Result<Response, AppError> {
   auth.require(Perm::Use)?;
   let Json(call) =
     body.map_err(|_| ApiError::invalid("动作请求格式不正确"))?;
+  invoke(state, auth, path, audit, write, call, None).await
+}
+
+async fn invoke(
+  state: Arc<AppState>,
+  auth: Auth,
+  (name, key): (String, String),
+  audit: AuditSlot,
+  write: WriteAdmitted,
+  call: Call,
+  upload: Option<files::Upload>,
+) -> Result<Response, AppError> {
+  crate::token_scope::require_service(&auth, &name)?;
   let snap = snapshot::load(&state.db).await?;
   let (row, binding, set) = binding(&snap.world, &name)?;
   let action = set
     .actions
     .get(&key)
     .ok_or_else(|| ApiError::not_found("服务没有此动作"))?;
-  audit.set_detail(match action.effect {
-    Some(Effect::Write) => "修改".into(),
-    _ => "查询".into(),
-  });
-  if action.uses_file() {
-    return Err(request::unsupported().into());
-  }
+  let detail = match action.effect {
+    Some(Effect::Write) => "修改",
+    _ => "查询",
+  };
+  audit.set_detail(detail.into());
   let (server, spec, ports) =
     snapshot::service_runtime_ports(&snap, &name, row);
   if row.spec.stopped
@@ -236,17 +260,35 @@ pub(crate) async fn call(
     None
   };
   crate::log_redact::add_encoded_values(&mut masks);
-  let result: Result<ActionResult, ApiError> = async {
-    let job = request::build(
+  let result: Result<Response, ApiError> = async {
+    let (job, form) = request::build(
       action,
       auth_header,
       action_port(binding, spec, &ports)?,
       &binding.defaults,
       &call.args,
       db::now_ms(),
+      upload.is_some(),
     )?;
+    if action.uses_file() {
+      let suffix = if upload.is_some() { "/upload" } else { "" };
+      let path =
+        format!("/api/services/{name}/actions/{key}{suffix}");
+      let transfer = files::Transfer::start(
+        state.clone(),
+        server,
+        audit,
+        write,
+        auth.name,
+        path,
+        detail,
+      )?;
+      return transfer
+        .invoke(job, form, upload, set, action, &masks)
+        .await;
+    }
     // 不派生后台任务，请求断开时 Hub 的 InFlight 会取消 Agent 调用。
-    let reply = state
+    let reply: HttpFetchResult = state
       .hub
       .call(
         server,
@@ -263,13 +305,27 @@ pub(crate) async fn call(
           response::failure(action, None, "请求失败或超时")
         }
       })?;
-    response::filter(set, action, reply, &masks)
+    if reply.error.as_deref() == Some(HTTP_CONNECT_FAILED) {
+      return Err(ApiError::new(
+        ErrorCode::AgentFailed,
+        HTTP_CONNECT_FAILED,
+      ));
+    }
+    Ok(
+      Json(response::filter(set, action, reply, &masks)?)
+        .into_response(),
+    )
   }
   .await;
   // 动作错误不附加控制面私有的历史排障提示。
   Ok(match result {
-    Ok(result) => Json(result).into_response(),
+    Ok(result) => result,
     Err(mut e) => {
+      if e.message == HTTP_CONNECT_FAILED {
+        e = e.with_hint(format!(
+          "请先用 wharf service show {name} 查看服务是否在运行"
+        ));
+      }
       e.message = mask_values(&e.message, &masks);
       e.hint = e.hint.map(|h| mask_values(&h, &masks));
       let status = StatusCode::from_u16(e.code.http_status())

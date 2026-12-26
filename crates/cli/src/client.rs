@@ -708,9 +708,17 @@ impl Client {
     path: &str,
     timeout: Duration,
     label: Option<&str>,
-    mut on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
+    on_chunk: impl FnMut(&[u8]) -> std::io::Result<()>,
   ) -> CliResult<()> {
-    let mut resp = self.download_response(path, timeout).await?;
+    let resp = self.download_response(path, timeout).await?;
+    Self::receive_download(resp, label, on_chunk).await
+  }
+
+  pub(crate) async fn receive_download(
+    mut resp: reqwest::Response,
+    label: Option<&str>,
+    mut on_chunk: impl FnMut(&[u8]) -> io::Result<()>,
+  ) -> CliResult<()> {
     let expected = resp.content_length();
     let progress = match label {
       Some(label) => crate::progress::Progress::new(label, expected),
@@ -930,6 +938,53 @@ impl Client {
         &serde_json::json!({"token": token, "cert": cert}),
       )
       .await
+  }
+
+  pub(crate) async fn action(
+    &self,
+    path: &str,
+    args: &serde_json::Value,
+    upload: Option<(reqwest::Body, u64)>,
+  ) -> CliResult<reqwest::Response> {
+    let mut req = if let Some((body, len)) = upload {
+      let encoded = seg(&args.to_string());
+      if encoded.len() > 8192 {
+        return Err(ApiError::invalid("上传参数超过 8 KiB").into());
+      }
+      self
+        .http
+        .post(format!("{}{path}/upload", self.endpoint))
+        .header("x-wharf-action-args", encoded)
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .body(body)
+    } else {
+      self
+        .http
+        .post(format!("{}{path}", self.endpoint))
+        .json(args)
+    };
+    if let Some(token) = &self.token {
+      req = req.bearer_auth(token);
+    }
+    let resp = req
+      .timeout(Duration::from_secs(7200))
+      .send()
+      .await
+      .map_err(|e| self.conn_error(e))?;
+    self.check_build(resp.headers());
+    if !resp.status().is_success() {
+      let status = resp.status();
+      return Err(
+        resp
+          .json::<ApiError>()
+          .await
+          .unwrap_or_else(|_| {
+            ApiError::internal(format!("动作失败：HTTP {status}"))
+          })
+          .into(),
+      );
+    }
+    Ok(resp)
   }
 
   pub(crate) async fn data_pull(

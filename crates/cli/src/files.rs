@@ -255,7 +255,7 @@ fn check_remote_file_path(path: &str) -> Result<(), ApiError> {
   Ok(())
 }
 
-fn resolve_download_target(
+pub(crate) fn resolve_download_target(
   path: &str,
   output: Option<String>,
   force: bool,
@@ -372,24 +372,31 @@ pub(crate) async fn download_to(
   url: &str,
   target: &Path,
 ) -> CliResult<u64> {
+  let response = c.download_response(url, DOWNLOAD_TIMEOUT).await?;
+  save_download(response, target, true).await
+}
+
+pub(crate) async fn save_download(
+  response: reqwest::Response,
+  target: &Path,
+  force: bool,
+) -> CliResult<u64> {
   let mut staged: Option<(File, PathBuf)> = None;
   let mut size = 0;
-  let result = c
-    .download_with_progress(
-      url,
-      DOWNLOAD_TIMEOUT,
-      Some("下载文件"),
-      |chunk| {
-        if staged.is_none() {
-          staged = Some(create_download_temp(target)?);
-        }
-        let (file, _) = staged.as_mut().unwrap();
-        file.write_all(chunk)?;
-        size += chunk.len() as u64;
-        Ok(())
-      },
-    )
-    .await;
+  let result = Client::receive_download(
+    response,
+    Some("下载文件"),
+    |chunk| {
+      if staged.is_none() {
+        staged = Some(create_download_temp(target)?);
+      }
+      let (file, _) = staged.as_mut().unwrap();
+      file.write_all(chunk)?;
+      size += chunk.len() as u64;
+      Ok(())
+    },
+  )
+  .await;
   if let Err(e) = result {
     if let Some((file, tmp)) = staged {
       drop(file);
@@ -405,8 +412,32 @@ pub(crate) async fn download_to(
     .map_err(save_error)?;
   let synced = file.sync_all();
   drop(file);
-  if let Err(e) = synced.and_then(|()| std::fs::rename(&tmp, target))
-  {
+  if let Err(e) = synced.and_then(|()| {
+    if force {
+      std::fs::rename(&tmp, target)
+    } else {
+      // 下载期间也可能出现同名文件，提交时仍要保证不覆盖。
+      match std::fs::hard_link(&tmp, target) {
+        Ok(()) => std::fs::remove_file(&tmp),
+        // exFAT 等文件系统不支持硬链接，改名前再核对一次，包含悬空软链接。
+        Err(e)
+          if e.kind() == io::ErrorKind::Unsupported
+            || e.raw_os_error() == Some(libc::EPERM) =>
+        {
+          match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+              std::fs::rename(&tmp, target)
+            }
+            Err(e) => Err(e),
+            Ok(_) => {
+              Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            }
+          }
+        }
+        Err(e) => Err(e),
+      }
+    }
+  }) {
     let _ = std::fs::remove_file(tmp);
     return Err(save_error(e).into());
   }

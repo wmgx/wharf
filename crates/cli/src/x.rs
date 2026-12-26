@@ -1,6 +1,12 @@
 //! 服务动作。CLI 只按清单收集原始参数，默认值和类型转换由控制面处理。
 
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{
+  collections::BTreeMap, ffi::OsString, io::Write, path::Path,
+};
+
+use futures_util::TryStreamExt;
+use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 
 use clap::Args;
 use serde_json::{Value, json};
@@ -18,7 +24,8 @@ use crate::{
   ApplyFlags,
   client::{CliResult, Client, seg},
   commands::{changes, out, pretty},
-  print,
+  files, print,
+  progress::Progress,
 };
 
 #[derive(Args)]
@@ -85,6 +92,12 @@ fn show(name: &str, info: &ActionInfo) {
     ""
   };
   println!("{name}  {effect}{response}  {}", info.about);
+  if info.response == ResponseKind::File {
+    println!(
+      "  -o, --output <路径>  默认使用应用文件名，- 写到标准输出"
+    );
+    println!("  -f, --force  允许覆盖已有文件");
+  }
   let mut args: Vec<_> = info.args.iter().collect();
   args.sort_by_key(|(_, a)| a.position.unwrap_or(u8::MAX));
   for (key, arg) in args {
@@ -114,9 +127,16 @@ fn show(name: &str, info: &ActionInfo) {
   }
 }
 
+#[derive(Default)]
+struct Download {
+  output: Option<String>,
+  force: bool,
+}
+
 fn parse_args(
   info: &ActionInfo,
   words: &[String],
+  download: &mut Download,
 ) -> Result<BTreeMap<String, Value>, ApiError> {
   let mut args = BTreeMap::new();
   let mut position = 1;
@@ -128,6 +148,25 @@ fn parse_args(
       .with_hint(format!("可用参数：{}", keys.join("、")))
   };
   while let Some(word) = iter.next() {
+    if info.response == ResponseKind::File {
+      if matches!(word.as_str(), "-f" | "--force") {
+        download.force = true;
+        continue;
+      }
+      if matches!(word.as_str(), "-o" | "--output")
+        || word.starts_with("--output=")
+      {
+        let path = word
+          .strip_prefix("--output=")
+          .or_else(|| iter.next().map(String::as_str))
+          .filter(|s| !s.is_empty() && !s.starts_with("--"))
+          .ok_or_else(|| ApiError::invalid("-o 需要输出路径"))?;
+        if download.output.replace(path.into()).is_some() {
+          return Err(ApiError::invalid("-o 不可重复"));
+        }
+        continue;
+      }
+    }
     let (name, arg, value) =
       if let Some(flag) = word.strip_prefix("--") {
         let (key, inline) = flag
@@ -205,17 +244,54 @@ pub async fn run(c: &Client, cmd: XArgs, j: bool) -> CliResult<()> {
     out(j, info, |info| show(&action, info));
     return Ok(());
   }
-  // 文件调用统一由控制面返回 NotImplemented，不发送本机路径。
-  let args = if info.response == ResponseKind::File
-    || info.args.values().any(|a| a.kind == ArgType::File)
+  let mut download = Download::default();
+  let mut args = parse_args(info, &cmd.args, &mut download)?;
+  // 限次下载发出请求就可能扣次数，能在本地拒绝的先拒绝。
+  if let Some(path) = &download.output
+    && path != "-"
   {
-    BTreeMap::new()
+    files::resolve_download_target(
+      "",
+      Some(path.clone()),
+      download.force,
+    )?;
+  }
+  let path = format!("{path}/{}", seg(&action));
+  let file = info
+    .args
+    .iter()
+    .find(|(_, a)| a.kind == ArgType::File)
+    .and_then(|(key, _)| args.remove(key));
+  let mut params = json!({"args":args});
+  let upload = if let Some(file) = file {
+    let local = Path::new(file.as_str().unwrap_or_default());
+    let filename = local
+      .file_name()
+      .and_then(|n| n.to_str())
+      .ok_or_else(|| ApiError::invalid("需要普通文件路径"))?;
+    params["filename"] = filename.into();
+    Some(upload_body(local).await?)
   } else {
-    parse_args(info, &cmd.args)?
+    None
   };
-  let reply: ActionResult = c
-    .post(&format!("{path}/{}", seg(&action)), &json!({"args": args}))
-    .await?;
+  let resp = c.action(&path, &params, upload).await?;
+  let is_file = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .is_some_and(|v| v == "application/octet-stream");
+  if is_file != (info.response == ResponseKind::File) {
+    return Err(
+      ApiError::invalid("动作返回类型已变化，请重新查看动作清单")
+        .into(),
+    );
+  }
+  if is_file {
+    return download.save(resp, j).await;
+  }
+  let reply: ActionResult = resp
+    .json()
+    .await
+    .map_err(|_| ApiError::internal("无法解析动作结果"))?;
   if let Some(warning) = reply.warning {
     eprintln!("提醒：{warning}");
   }
@@ -309,4 +385,162 @@ fn action_args_reserve_global_flags() {
       assert!(RESERVED_ARGS.contains(&name), "--{name}");
     }
   }
+}
+
+async fn upload_body(path: &Path) -> CliResult<(reqwest::Body, u64)> {
+  let invalid =
+    || ApiError::invalid("只能上传普通文件，不能上传目录或特殊文件");
+  let failed = |e| {
+    ApiError::invalid(format!("无法读取 {}：{e}", path.display()))
+  };
+  if !std::fs::metadata(path).map_err(failed)?.is_file() {
+    return Err(invalid().into());
+  }
+  let file = tokio::fs::OpenOptions::new()
+    .read(true)
+    .custom_flags(libc::O_NONBLOCK)
+    .open(path)
+    .await
+    .map_err(failed)?;
+  let meta = file.metadata().await.map_err(failed)?;
+  if !meta.is_file() {
+    return Err(invalid().into());
+  }
+  let len = meta.len();
+  if len > wharf_api_types::data_sync::MAX_BYTES {
+    return Err(ApiError::invalid("文件超过 1 GiB").into());
+  }
+  let progress = Progress::new("上传文件", Some(len));
+  let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024)
+    .inspect_ok(move |chunk| progress.add(chunk.len() as u64));
+  Ok((reqwest::Body::wrap_stream(stream), len))
+}
+
+impl Download {
+  async fn save(
+    self,
+    resp: reqwest::Response,
+    j: bool,
+  ) -> CliResult<()> {
+    if self.output.as_deref() == Some("-") {
+      let mut stdout = std::io::stdout();
+      Client::receive_download(resp, Some("下载文件"), |chunk| {
+        stdout.write_all(chunk)
+      })
+      .await?;
+      stdout
+        .flush()
+        .map_err(|e| ApiError::internal(format!("写入失败：{e}")))?;
+      return Ok(());
+    }
+    let name = resp
+      .headers()
+      .get(reqwest::header::CONTENT_DISPOSITION)
+      .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+      .and_then(filename)
+      .unwrap_or_default();
+    let target =
+      files::resolve_download_target(&name, self.output, self.force)?;
+    let size =
+      files::save_download(resp, &target, self.force).await?;
+    let path = target.display().to_string();
+    out(j, &json!({"path":path,"size":size}), |_| {
+      println!(
+        "已下载到 {path}（{}）",
+        crate::progress::human_bytes(size)
+      )
+    });
+    Ok(())
+  }
+}
+
+fn extended_filename(value: &str) -> Option<String> {
+  let mut parts = value.splitn(3, '\'');
+  if !parts.next()?.eq_ignore_ascii_case("utf-8") {
+    return None;
+  }
+  let mut bytes = parts.nth(1)?.bytes();
+  let mut decoded = Vec::new();
+  while let Some(b) = bytes.next() {
+    if b == b'%' {
+      let pair = [bytes.next()?, bytes.next()?];
+      decoded.push(
+        u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16)
+          .ok()?,
+      );
+    } else {
+      decoded.push(b);
+    }
+  }
+  String::from_utf8(decoded).ok()
+}
+
+// 优先采用 RFC 5987 的 UTF-8 文件名。路径分隔符要在解码之后再处理。
+fn filename(disposition: &str) -> Option<String> {
+  let mut quoted = false;
+  let fields = disposition.split(|c| {
+    if c == '"' {
+      quoted = !quoted;
+    }
+    c == ';' && !quoted
+  });
+  let mut name = None;
+  for field in fields.skip(1) {
+    let Some((key, value)) = field.trim().split_once('=') else {
+      continue;
+    };
+    let value = value.trim().trim_matches('"');
+    if key.trim().eq_ignore_ascii_case("filename*")
+      && let Some(decoded) =
+        extended_filename(value).filter(|s| !s.is_empty())
+    {
+      name = Some(decoded);
+      break;
+    }
+    if key.trim().eq_ignore_ascii_case("filename") {
+      name = Some(value.to_owned());
+    }
+  }
+  let name = name?;
+  let last = name.rsplit(['/', '\\']).next()?;
+  (!last.chars().any(char::is_control)).then(|| last.to_owned())
+}
+
+#[tokio::test]
+async fn reject_partial_download() {
+  assert_eq!(
+    filename(r#"attachment; filename="目录/报告;附件.zip"; filename*=UTF-8''%FF"#).as_deref(),
+    Some("报告;附件.zip")
+  );
+  let dir = tempfile::tempdir().unwrap();
+  let target = dir.path().join("result");
+
+  use tokio::{io::AsyncWriteExt, net::TcpListener};
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let client = Client::test_endpoint(format!(
+    "http://{}",
+    listener.local_addr().unwrap()
+  ));
+  let server = async {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+      request.push(socket.read_u8().await.unwrap());
+    }
+    socket
+      .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nhalf")
+      .await
+      .unwrap();
+  };
+  let download = async {
+    let resp = client
+      .download_response("/", std::time::Duration::from_secs(5))
+      .await
+      .unwrap();
+    files::save_download(resp, &target, false).await
+  };
+  let ((), result) = tokio::join!(server, download);
+  assert!(result.is_err());
+  assert!(!target.exists());
+  assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

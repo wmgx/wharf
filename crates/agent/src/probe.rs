@@ -427,7 +427,9 @@ pub async fn http(
 pub async fn fetch(
   job: wharf_api_types::agent::HttpFetch,
 ) -> wharf_api_types::agent::HttpFetchResult {
-  use wharf_api_types::agent::HttpFetchResult;
+  use wharf_api_types::agent::{
+    HTTP_CONNECT_FAILED, HttpFetchResult,
+  };
   let result = async {
     let url =
       reqwest::Url::parse(&job.url).map_err(|_| "请求地址无效")?;
@@ -458,8 +460,13 @@ pub async fn fetch(
     if let Some(body) = job.body {
       request = request.body(body);
     }
-    let mut response =
-      request.send().await.map_err(|_| "请求失败或超时")?;
+    let mut response = request.send().await.map_err(|e| {
+      if e.is_connect() {
+        HTTP_CONNECT_FAILED
+      } else {
+        "请求失败或超时"
+      }
+    })?;
     let status = response.status().as_u16();
     let headers = response
       .headers()

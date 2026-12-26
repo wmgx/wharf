@@ -25,7 +25,7 @@ fn limited_call() {
   let mut set = definition();
   set.validate().unwrap();
   let action = &set.actions["edit"];
-  let job = request::build(
+  let (job, _) = request::build(
     action,
     None,
     8080,
@@ -37,6 +37,7 @@ fn limited_call() {
     ]
     .into(),
     0,
+    false,
   )
   .unwrap();
   assert!(job.url.ends_with("/users/a%20b"));
@@ -105,7 +106,8 @@ fn reject_traversal_and_application_failure() {
       8080,
       &BTreeMap::new(),
       &[("user".into(), json!("../../server/getDb"))].into(),
-      0
+      0,
+      false
     )
     .is_err()
   );

@@ -315,11 +315,17 @@ async fn serve(
               Err(e) => break Err(e.into()),
             };
             if n == 0 {
-              let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                socket.send(Message::Close(None)),
-              )
-              .await;
+              // 应用提前回复时，CLI 还在上传。等对端收到关闭帧，
+              // 避免带着未读数据关 TCP，重置连接导致最后的响应丢失。
+              let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                socket.send(Message::Close(None)).await?;
+                while let Some(Ok(msg)) = socket.recv().await {
+                  if matches!(msg, Message::Close(_)) {
+                    break;
+                  }
+                }
+                anyhow::Ok(())
+              }).await;
               break Ok(());
             }
             let frame = Message::Binary(sealer.seal(&buf[..n]).into());
