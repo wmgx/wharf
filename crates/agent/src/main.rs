@@ -43,6 +43,7 @@ mod host;
 mod host_dir;
 mod host_shell;
 mod host_units;
+mod http_stream;
 mod icmp;
 mod identity;
 mod images;

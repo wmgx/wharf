@@ -24,6 +24,7 @@ fn old_hello_has_no_host_shell_capability() {
   .unwrap();
   let AgentMsg::Hello {
     host_shell,
+    http_stream,
     runtime_v2,
     backfill,
     monitor_v2,
@@ -82,6 +83,7 @@ fn old_hello_has_no_host_shell_capability() {
     panic!("不是 hello");
   };
   assert!(!host_shell);
+  assert!(!http_stream);
   assert!(!runtime_v2);
   assert!(!backfill);
   assert!(!monitor_v2);
@@ -213,6 +215,7 @@ fn old_core_ignores_new_hello_capability() {
     crash_guard: false,
     service_repair: false,
     data_ops: false,
+    http_stream: true,
     safe_backup: true,
     backup_move: false,
     core_move_m1: false,
@@ -442,6 +445,7 @@ impl Hub {
       crash_guard: false,
       service_repair: false,
       data_ops: false,
+      http_stream: false,
       safe_backup: false,
       backup_move: false,
       core_move_v1: false,
@@ -735,6 +739,7 @@ impl Hub {
         crash_guard: false,
         service_repair: false,
         data_ops: false,
+        http_stream: false,
         safe_backup: false,
         backup_move: false,
         core_move_v1: false,
@@ -942,6 +947,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     crash_guard: false,
     service_repair: false,
     data_ops: false,
+    http_stream: false,
     safe_backup: false,
     backup_move: false,
     core_move_v1: false,
@@ -1059,6 +1065,7 @@ fn probe_connection(
     crash_guard: false,
     service_repair: false,
     data_ops: false,
+    http_stream: false,
     safe_backup: false,
     backup_move: false,
     core_move_v1: false,

@@ -135,6 +135,7 @@ struct Conn {
   crash_guard: bool,
   service_repair: bool,
   data_ops: bool,
+  http_stream: bool,
   safe_backup: bool,
   backup_move: bool,
   core_move_v1: bool,
@@ -601,6 +602,27 @@ impl Hub {
       return Err(safe_adopt_required(server));
     }
     Ok(())
+  }
+
+  pub(crate) fn http_stream_conn(
+    &self,
+    server: &str,
+  ) -> Result<(u64, CancellationToken), ApiError> {
+    let conns = lock(&self.conns);
+    let conn = conns
+      .get(server)
+      .filter(|conn| !conn.closed.is_cancelled())
+      .ok_or_else(|| offline(server))?;
+    if conn.upgrade_only || !conn.http_stream {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "当前 Agent 不支持文件动作",
+        )
+        .with_hint("请先运行 wharf ops upgrade"),
+      );
+    }
+    Ok((conn.conn_id, conn.closed.clone()))
   }
 
   pub(crate) fn require_data_ops(
@@ -2506,6 +2528,7 @@ async fn handle_socket(
     crash_guard,
     service_repair,
     data_ops,
+    http_stream,
     safe_backup,
     backup_move,
     core_move_m1: _,
@@ -2732,6 +2755,7 @@ async fn handle_socket(
     crash_guard,
     service_repair,
     data_ops,
+    http_stream,
     safe_backup,
     backup_move,
     core_move_v1,

@@ -357,6 +357,7 @@ async fn handshake(
     crash_guard: true,
     service_repair: true,
     data_ops: true,
+    http_stream: true,
     safe_backup: true,
     backup_move: true,
     core_move_m1: true,
@@ -645,6 +646,7 @@ async fn session(
     })
   };
 
+  let mut streams = crate::http_stream::Streams::default();
   let running: Arc<Mutex<HashMap<u64, CancellationToken>>> =
     Default::default();
   // 进行中的终端：控制面转来的输入送到这里。
@@ -719,6 +721,27 @@ async fn session(
         if tx.send(AgentMsg::Response { id, result }).await.is_err() {
           break Ok(());
         }
+      }
+      CoreMsg::Request {
+        id,
+        timeout_ms,
+        op: AgentOp::HttpStream(op),
+      } => {
+        // 按收包顺序登记和关闭会话，只有等待上游的部分异步执行。
+        let reply = streams.dispatch(op);
+        let cancel = session_cancel.child_token();
+        running.lock().await.insert(id, cancel.clone());
+        let running = running.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+          let result = tokio::select! {
+            _ = cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "传输已取消")),
+            result = tokio::time::timeout(Duration::from_millis(timeout_ms), reply) =>
+              result.unwrap_or_else(|_| Err(ApiError::new(ErrorCode::Timeout, "传输超时"))),
+          };
+          running.lock().await.remove(&id);
+          let _ = tx.send(AgentMsg::Response { id, result }).await;
+        });
       }
       CoreMsg::Request { id, timeout_ms, op } => {
         // 先占服务锁，再接收后续部署或迁移请求。
@@ -918,6 +941,7 @@ async fn session(
     }
   };
   // 断线时取消全部进行中的请求，不留下"一直在忙"的操作。
+  drop(streams);
   session_cancel.cancel();
   reporter.abort();
   let _ = reporter.await;
