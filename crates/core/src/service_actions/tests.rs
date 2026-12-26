@@ -22,7 +22,7 @@ fn definition() -> ActionSet {
 #[test]
 fn limited_call() {
   assert_eq!(crate::auth::encode_perms(&[Perm::Use]), "use");
-  let set = definition();
+  let mut set = definition();
   set.validate().unwrap();
   let action = &set.actions["edit"];
   let job = request::build(
@@ -52,6 +52,33 @@ fn limited_call() {
   assert_eq!(
     response::filter(&set, action, reply, &[]).unwrap().result,
     json!({"obj":[{"up":42}]})
+  );
+  let reply = HttpFetchResult {
+    status: Some(204),
+    ..Default::default()
+  };
+  assert!(
+    response::filter(&set, action, reply.clone(), &[]).is_err()
+  );
+  set.ok = None;
+  let empty = response::filter(&set, action, reply, &[]).unwrap();
+  assert!(empty.result.is_null() && empty.warning.is_none());
+  let reply = |obj: Value| HttpFetchResult {
+    status: Some(200),
+    body: json!({"obj":obj}).to_string(),
+    ..Default::default()
+  };
+  for parent in [json!([]), json!({}), Value::Null] {
+    let result =
+      response::filter(&set, action, reply(parent), &[]).unwrap();
+    assert!(result.warning.is_none());
+  }
+  let data = reply(json!({"up":{"id123456":[9123456,"x123456",42]}}));
+  let masked =
+    response::filter(&set, action, data, &["123456".into()]).unwrap();
+  assert_eq!(
+    masked.result,
+    json!({"obj":{"up":{"id***":["***","x***",42]}}})
   );
 }
 

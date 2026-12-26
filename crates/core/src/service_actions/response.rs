@@ -20,9 +20,9 @@ fn selected(value: &Value, path: &str) -> bool {
   }
   match path.split_once('.') {
     None => value.get(path).is_some(),
-    Some((head, rest)) => {
-      value.get(head).is_some_and(|v| selected(v, rest))
-    }
+    Some((head, rest)) => value.get(head).is_some_and(|v| {
+      (!v.is_string() && empty(v)) || selected(v, rest)
+    }),
   }
 }
 
@@ -33,6 +33,35 @@ fn empty(value: &Value) -> bool {
     Value::Array(items) => items.is_empty(),
     Value::String(text) => text.is_empty(),
     _ => false,
+  }
+}
+
+fn redact(value: &mut Value, masks: &[String]) {
+  let contains_secret = |text: &str| {
+    masks.iter().any(|m| !m.is_empty() && text.contains(m))
+  };
+  match value {
+    Value::String(text) if contains_secret(text) => {
+      *text = mask_values(text, masks);
+    }
+    Value::Number(n) if contains_secret(&n.to_string()) => {
+      *value = Value::String("***".into());
+    }
+    Value::Array(items) => {
+      for item in items {
+        redact(item, masks);
+      }
+    }
+    Value::Object(map) => {
+      for (mut key, mut item) in std::mem::take(map) {
+        if contains_secret(&key) {
+          key = mask_values(&key, masks);
+        }
+        redact(&mut item, masks);
+        map.insert(key, item);
+      }
+    }
+    _ => {}
   }
 }
 
@@ -74,9 +103,14 @@ pub(super) fn filter(
   if reply.body.len() >= 256 * 1024 {
     return Err(fail("返回内容太大"));
   }
-  let data: Value = serde_json::from_str(&reply.body)
-    .map_err(|_| fail("返回内容不是合法 JSON"))?;
-  if !(200..300).contains(&status)
+  let success = (200..300).contains(&status);
+  let data: Value = if success && reply.body.is_empty() {
+    Value::Null
+  } else {
+    serde_json::from_str(&reply.body)
+      .map_err(|_| fail("返回内容不是合法 JSON"))?
+  };
+  if !success
     || set
       .ok
       .as_ref()
@@ -101,16 +135,13 @@ pub(super) fn filter(
   .then(|| {
     "未找到任何声明的返回字段，应用升级后接口可能已变更".into()
   });
-  let result = if fields.is_empty() {
+  let mut result = if fields.is_empty() {
     json!({"success": true})
   } else if data.is_null() {
     Value::Null
   } else {
     pick(&data, &fields).unwrap_or_else(|| json!({}))
   };
-  // 同时覆盖对象键、嵌套内容和转义后的密钥。脱敏破坏 JSON 时拒绝返回。
-  let result =
-    serde_json::from_str(&mask_values(&result.to_string(), masks))
-      .map_err(|_| fail("返回内容无法安全脱敏"))?;
+  redact(&mut result, masks);
   Ok(ActionResult { result, warning })
 }
