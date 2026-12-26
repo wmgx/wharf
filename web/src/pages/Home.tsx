@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ArrowRight, ArrowRightIcon, Bookmark, CheckIcon, ChevronDown, ExternalLink, Layers, PlusIcon, Search, SlidersHorizontal, X } from "lucide-react";
 import { usePoll } from "@/api";
 import { AddRoute } from "@/components/add-route";
+import { alertDestination } from "@/components/AlertActions";
 import { CardsSkeleton, Dot, Mark, type Tone } from "@/components/common";
 import { diagnosisOf, routeTone, serviceTruth } from "@/components/health";
 import { issueDestination, useIssues } from "@/components/issues";
@@ -9,11 +10,12 @@ import { Panel, Tip } from "@/components/kit";
 import { StatusDot } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { summarizeInbox } from "@/lib/alertView";
 import { primaryEdgeUrl, serviceRegularRoutes, sortEdgeDomains } from "@/lib/serviceDomains";
 import { cn, openExternal } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
-import type { AccountView, BookmarkView, HandoffView, Status, TokenView } from "@/types";
+import type { AccountView, AlertsView, BookmarkView, HandoffView, Status, TokenView } from "@/types";
 import { edgeTone } from "./edge";
 import { HomeBookmarks, bookmarkGroups } from "./home-bookmarks";
 
@@ -46,7 +48,12 @@ type GroupEntry =
 export function Home() {
   const { status } = useStatus();
   const { guardedNavigate, setNewService } = useShell();
-  const issues = useIssues().filter((i) => i.level !== "info" && !i.ack);
+  const allIssues = useIssues();
+  const alerts = usePoll<AlertsView>("/api/alerts", 30000).data;
+  const attentionItems = useMemo(
+    () => summarizeInbox(alerts, allIssues, status?.routes).attentionItems,
+    [alerts, allIssues, status?.routes],
+  );
   const handoffs = usePoll<HandoffView[]>("/api/kb/handoffs?status=open&limit=5", 60000).data ?? [];
 
   const [query, setQuery] = useState("");
@@ -335,23 +342,33 @@ export function Home() {
 
   return (
     <div className="space-y-5">
-      {issues.length > 0 && (
+      {attentionItems.length > 0 && (
         <div>
           <div className="rounded-xl border bg-card divide-y overflow-hidden">
-            {issues.slice(0, 3).map((iss, i) => {
-              const { path, label } = issueDestination(iss);
+            {attentionItems.slice(0, 3).map((item) => {
+              const isCustom = item.alert
+                ? alerts?.custom_rules?.some((c) => c.name === item.alert!.rule)
+                : false;
+              const dest = item.issue
+                ? issueDestination(item.issue)
+                : {
+                    path: item.alert
+                      ? (alertDestination(item.alert.rule, item.alert.subject, isCustom) ?? "/inbox")
+                      : "/inbox",
+                    label: "查看",
+                  };
               return (
                 <button
-                  key={`${iss.code}-${i}`}
+                  key={item.id}
                   type="button"
-                  onClick={() => guardedNavigate(path)}
+                  onClick={() => guardedNavigate(dest.path)}
                   className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-accent/50 transition-colors cursor-pointer"
                 >
                   <div className="flex items-start gap-2.5 min-w-0">
-                    <StatusDot tone={iss.level === "fault" ? "bad" : "warn"} className="mt-1.5" />
-                    <span className="text-xs font-medium text-foreground wrap-anywhere">{iss.title}</span>
+                    <StatusDot tone={item.severity === "error" ? "bad" : "warn"} className="mt-1.5" />
+                    <span className="text-xs font-medium text-foreground wrap-anywhere">{item.title}</span>
                   </div>
-                  <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{label}</span>
+                  <span className="px-2.5 py-1 text-xs font-medium rounded-md border bg-background text-foreground shrink-0">{dest.label}</span>
                 </button>
               );
             })}
@@ -363,7 +380,7 @@ export function Home() {
             className="mt-2"
             onClick={() => guardedNavigate("/inbox")}
           >
-            查看待处理
+            {attentionItems.length > 3 ? `查看待处理（${attentionItems.length}）` : "查看待处理"}
           </Button>
         </div>
       )}

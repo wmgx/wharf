@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeftRight,
   BellOff,
-  Check,
+  ChevronDown,
   RotateCw,
   ShieldBan,
   ShieldCheck,
@@ -23,7 +23,20 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import {
+  collectSyncWarnings,
+  describeBanImpact,
+  detectLocalProtectedReason,
+  isHighImpactBan,
+} from "@/lib/banView";
+import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import type {
   AlertMeta,
@@ -31,7 +44,11 @@ import type {
   IpBanScopeKind,
   IpBanView,
 } from "@/types";
-import type { RouteFailoverView } from "@/types.gen";
+import type {
+  IpAclSyncResult,
+  IpBanCreateResult,
+  RouteFailoverView,
+} from "@/types.gen";
 
 /** 统一计算告警规则对应的页面跳转地址。 */
 export function alertDestination(
@@ -153,6 +170,22 @@ export interface QuickBanTarget {
   reason: string;
   hosts?: string[];
   protectedReason?: string | null;
+  isSshAlert?: boolean;
+}
+
+/** 封禁/解封/放行接口存在 sync_warnings 时用警告提示展示，不能只报成功。 */
+export function notifyIpAclResult(
+  successMessage: string,
+  warnings?: readonly string[] | null,
+) {
+  const list = collectSyncWarnings([{ sync_warnings: warnings }]);
+  if (list.length > 0) {
+    toast.warning(`${successMessage}（部分入口同步异常）`, {
+      description: list.join("；"),
+    });
+  } else {
+    toast.success(successMessage);
+  }
 }
 
 const TTL_PRESETS: [string, number | null][] = [
@@ -173,11 +206,10 @@ export function QuickBanDialog({
 }) {
   const { status } = useStatus();
   const [cidr, setCidr] = useState("");
-  const [scopeKind, setScopeKind] = useState<IpBanScopeKind>("global");
+  const [scopeKind, setScopeKind] = useState<IpBanScopeKind>("route");
   const [scopeTarget, setScopeTarget] = useState("");
   const [ttlSecs, setTtlSecs] = useState<number | null>(86400);
   const [reason, setReason] = useState("");
-  const [force, setForce] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -187,13 +219,8 @@ export function QuickBanDialog({
     setScopeTarget(target.scopeKind === "global" ? "" : target.scopeTarget);
     setTtlSecs(86400);
     setReason(target.reason);
-    setForce(false);
   }, [target]);
 
-  const routes = useMemo(
-    () => (status?.routes ?? []).map((r) => r.spec.hostname),
-    [status?.routes],
-  );
   const gateways = useMemo(
     () =>
       (status?.gateways ?? [])
@@ -201,24 +228,80 @@ export function QuickBanDialog({
         .map((g) => g.name),
     [status?.gateways],
   );
+  const routes = useMemo(() => {
+    const caddySet = new Set(gateways);
+    const list = (status?.routes ?? [])
+      .filter((r) => {
+        const gws = [
+          r.live_gateway,
+          r.gateway,
+          r.spec.gateway,
+          r.spec.backup_gateway,
+        ].filter(Boolean) as string[];
+        return gws.length === 0
+          ? caddySet.size > 0
+          : gws.some((g) => caddySet.has(g));
+      })
+      .map((r) => r.spec.hostname);
+    const base =
+      list.length > 0
+        ? list
+        : (status?.routes ?? []).map((r) => r.spec.hostname);
+    if (
+      target?.scopeKind === "route" &&
+      target.scopeTarget &&
+      !base.includes(target.scopeTarget)
+    ) {
+      return [target.scopeTarget, ...base];
+    }
+    return base;
+  }, [status?.routes, gateways, target]);
+  const serverIps = useMemo(
+    () =>
+      (status?.servers ?? [])
+        .map((s) => s.public_ip)
+        .filter((ip): ip is string => Boolean(ip)),
+    [status?.servers],
+  );
+
+  const protectedReason = useMemo(() => {
+    const trimmed = cidr.trim();
+    if (
+      target?.protectedReason &&
+      (!trimmed || trimmed === target.ip.trim())
+    ) {
+      return target.protectedReason;
+    }
+    return detectLocalProtectedReason(trimmed, { serverIps });
+  }, [cidr, target, serverIps]);
+
+  const isProtected = Boolean(protectedReason);
+  const highImpact = isHighImpactBan(scopeKind, ttlSecs);
+  const impactText = describeBanImpact({
+    scopeKind,
+    scopeTarget,
+    ttlSecs,
+    gatewayCount: gateways.length,
+    isSshAlert: target?.isSshAlert,
+  });
 
   const submit = async () => {
-    if (!cidr.trim()) return;
+    if (!cidr.trim() || isProtected) return;
     if (scopeKind !== "global" && !scopeTarget.trim()) {
       toast.error("请选择封禁目标");
       return;
     }
     setBusy(true);
     try {
-      await api.post("/api/ip-acl/bans", {
+      const res = await api.post<IpBanCreateResult>("/api/ip-acl/bans", {
         cidr: cidr.trim(),
         scope_kind: scopeKind,
         scope_target: scopeKind === "global" ? "" : scopeTarget.trim(),
         ttl_secs: ttlSecs,
-        reason: reason.trim() || "告警快捷封禁",
-        force,
+        reason: reason.trim() || "手动封禁",
+        force: false,
       });
-      toast.success(`已封禁 ${cidr.trim()}`);
+      notifyIpAclResult(`已封禁 ${cidr.trim()}`, res?.sync_warnings);
       onDone?.();
       onClose();
     } catch (e) {
@@ -238,9 +321,9 @@ export function QuickBanDialog({
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-3 text-sm">
-          {target?.protectedReason && (
+          {protectedReason && (
             <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-              受保护地址：{target.protectedReason}
+              受保护地址（{protectedReason}），不可封禁
             </div>
           )}
           {target?.hosts && target.hosts.length > 0 && (
@@ -260,16 +343,21 @@ export function QuickBanDialog({
             <Picker
               value={scopeKind}
               options={[
-                { value: "global", label: "全部入口（全局）" },
                 { value: "route", label: "仅指定域名" },
                 { value: "gateway", label: "仅指定网关" },
+                { value: "global", label: "全部入口（全局）" },
               ]}
               onChange={(v) => {
                 const next = v as IpBanScopeKind;
                 setScopeKind(next);
                 if (next === "global") setScopeTarget("");
                 else if (next === "route") {
-                  setScopeTarget(target?.scopeTarget || routes[0] || "");
+                  const preferred =
+                    (target?.scopeKind === "route" ? target.scopeTarget : "") ||
+                    target?.hosts?.[0] ||
+                    routes[0] ||
+                    "";
+                  setScopeTarget(preferred);
                 } else {
                   setScopeTarget(gateways[0] || "");
                 }
@@ -316,21 +404,27 @@ export function QuickBanDialog({
               onChange={(e) => setReason(e.target.value)}
             />
           </Field>
-          {target?.protectedReason && (
-            <label className="flex items-center gap-2 text-xs">
-              <Checkbox
-                checked={force}
-                onCheckedChange={(v) => setForce(v === true)}
-              />
-              确认强行封禁（可能包含当前来源 IP）
-            </label>
-          )}
+          <div
+            className={cn(
+              "rounded-lg border px-3 py-2 text-xs wrap-anywhere",
+              highImpact
+                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                : "bg-muted/40 text-muted-foreground",
+            )}
+          >
+            {impactText}
+          </div>
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button type="button" variant="destructive" disabled={busy} onClick={submit}>
+          <Button
+            type="button"
+            variant={highImpact ? "destructive" : "default"}
+            disabled={busy || isProtected || !cidr.trim()}
+            onClick={submit}
+          >
             {busy ? "封禁中…" : "确认封禁"}
           </Button>
         </DialogFooter>
@@ -386,8 +480,10 @@ export function AlertOffendersPanel({
   const unban = async (ban: IpBanView) => {
     setBusyKey(`unban:${ban.id}`);
     try {
-      await api.del(`/api/ip-acl/bans/${encodeURIComponent(ban.id)}`);
-      toast.success(`已解除 ${ban.cidr} 封禁`);
+      const res = await api.del<IpAclSyncResult>(
+        `/api/ip-acl/bans/${encodeURIComponent(ban.id)}`,
+      );
+      notifyIpAclResult(`已解除 ${ban.cidr} 封禁`, res?.sync_warnings);
       refreshBans();
     } catch (e) {
       toast.error("解除封禁失败", { description: (e as Error).message });
@@ -423,7 +519,7 @@ export function AlertOffendersPanel({
     setBusyKey("batch");
     const results = await Promise.allSettled(
       targets.map((o) =>
-        api.post("/api/ip-acl/bans", {
+        api.post<IpBanCreateResult>("/api/ip-acl/bans", {
           cidr: o.ip,
           scope_kind: o.suggested_scope,
           scope_target:
@@ -434,11 +530,18 @@ export function AlertOffendersPanel({
         }),
       ),
     );
-    const ok = results.filter((r) => r.status === "fulfilled").length;
+    const fulfilled = results.filter(
+      (r): r is PromiseFulfilledResult<IpBanCreateResult> =>
+        r.status === "fulfilled",
+    );
+    const warnings = collectSyncWarnings(fulfilled.map((r) => r.value));
+    const ok = fulfilled.length;
     setBusyKey(null);
     setSelectedIps([]);
     refreshBans();
-    if (ok > 0) toast.success(`已封禁 ${ok} 个来源 IP（24 小时）`);
+    if (ok > 0) {
+      notifyIpAclResult(`已封禁 ${ok} 个来源 IP（24 小时）`, warnings);
+    }
     if (ok < targets.length) {
       toast.error(`${targets.length - ok} 个 IP 封禁失败`);
     }
@@ -581,20 +684,28 @@ export function AlertOffendersPanel({
                             加白
                           </Button>
                         </>
-                      ) : (
+                      ) : o.protected_reason ? null : (
                         <Button
                           type="button"
                           size="xs"
-                          variant={o.protected_reason ? "outline" : "destructive"}
+                          variant={
+                            o.suggested_scope === "global"
+                              ? "destructive"
+                              : "outline"
+                          }
                           disabled={busyKey !== null}
                           onClick={() =>
                             setBanTarget({
                               ip: o.ip,
                               scopeKind: o.suggested_scope,
-                              scopeTarget: o.suggested_target || "",
+                              scopeTarget:
+                                o.suggested_target ||
+                                (o.hosts?.length === 1 ? o.hosts[0] : "") ||
+                                "",
                               reason: buildReason(o),
                               hosts: o.hosts,
                               protectedReason: o.protected_reason,
+                              isSshAlert: rule === "ssh_login",
                             })
                           }
                         >
@@ -645,10 +756,12 @@ export function AlertOffendersPanel({
 /** 告警抽屉内的快捷处置按钮（按规则类型动态给出重启、切备用入口、清理镜像、静默等）。 */
 export function AlertRemediationButtons({
   rule,
+  ruleName,
   subject,
   onDone,
 }: {
   rule: string;
+  ruleName?: string;
   subject?: string | null;
   onDone?: () => void;
 }) {
@@ -661,6 +774,12 @@ export function AlertRemediationButtons({
     toBackup: boolean;
     targetName: string;
   } | null>(null);
+  const [confirmMute, setConfirmMute] = useState<{
+    minutes: number;
+    label: string;
+  } | null>(null);
+
+  const displayRuleName = ruleName?.trim() || rule;
 
   const serviceName =
     subject &&
@@ -685,13 +804,33 @@ export function AlertRemediationButtons({
 
   const canMute = Boolean(rule) && rule !== "daily_digest";
 
-  const muteRule = async (minutes: number) => {
+  const muteRule = async (minutes: number, label: string) => {
     setBusy(true);
     try {
       await api.put(`/api/alerts/${encodeURIComponent(rule)}`, {
         mute_minutes: minutes,
       });
-      toast.success(minutes >= 1440 ? "已静默 24 小时" : "已静默 1 小时");
+      setConfirmMute(null);
+      toast.success(`已静默「${displayRuleName}」${label}`, {
+        action: {
+          label: "撤销",
+          onClick: () => {
+            api
+              .put(`/api/alerts/${encodeURIComponent(rule)}`, {
+                mute_minutes: 0,
+              })
+              .then(() => {
+                toast.success(`已取消静默「${displayRuleName}」`);
+                onDone?.();
+              })
+              .catch((err) => {
+                toast.error("撤销静默失败", {
+                  description: (err as Error).message,
+                });
+              });
+          },
+        },
+      });
       onDone?.();
     } catch (e) {
       toast.error("静默失败", { description: (e as Error).message });
@@ -775,30 +914,47 @@ export function AlertRemediationButtons({
           </Button>
         )}
         {canMute && (
-          <>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={busy}
-              onClick={() => void muteRule(60)}
-            >
-              <BellOff className="size-3" />
-              静默 1h
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={busy}
-              onClick={() => void muteRule(1440)}
-            >
-              <Check className="size-3" />
-              静默 24h
-            </Button>
-          </>
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button type="button" variant="outline" size="xs" disabled={busy}>
+                <BellOff className="size-3" />
+                静默此类告警
+                <ChevronDown className="size-3 opacity-60" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start">
+              <DropdownMenuItem
+                onSelect={() => setConfirmMute({ minutes: 60, label: "1 小时" })}
+              >
+                1 小时
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() =>
+                  setConfirmMute({ minutes: 1440, label: "24 小时" })
+                }
+              >
+                24 小时
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmMute)}
+        title={`静默「${displayRuleName}」${confirmMute?.label ?? ""}？`}
+        confirmText="确认静默"
+        danger={false}
+        busy={busy}
+        onCancel={() => setConfirmMute(null)}
+        onConfirm={() => {
+          if (confirmMute) {
+            void muteRule(confirmMute.minutes, confirmMute.label);
+          }
+        }}
+      >
+        将静默规则「{displayRuleName}」下所有对象的告警通知 {confirmMute?.label ?? ""}，期间不再推送。
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(confirmRestart)}

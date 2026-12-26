@@ -7,6 +7,7 @@ import { api, usePoll } from "@/api";
 import { AccessProtection } from "@/components/access-protection";
 import { useActions } from "@/components/actions";
 import { QuickBanDialog, type QuickBanTarget } from "@/components/AlertActions";
+import { buildDomainBanReason, type AccessIpSummaryExt } from "@/lib/banView";
 import { AddAlias } from "@/components/add-alias";
 import { AddRedirect } from "@/components/add-redirect";
 import { FORM_SECTION, AnchorSettingsLayout } from "@/components/AnchorSettingsLayout";
@@ -845,34 +846,44 @@ function DomainDetailContent({
             来源 IP 排行（{logStatus || "全部状态"}）
           </div>
           <div className="flex flex-wrap gap-2">
-            {accessLogs.top_ips.slice(0, 8).map((item) => (
-              <div
-                key={item.ip}
-                className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
-              >
-                <span className="font-mono font-medium">{item.ip}</span>
-                <span className="tabular-nums text-muted-foreground">
-                  {item.total > 0 ? `${item.matched}/${item.total}` : item.matched} 次
-                </span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="destructive"
-                  onClick={() =>
-                    setQuickBan({
-                      ip: item.ip,
-                      scopeKind: "route",
-                      scopeTarget: route.spec.hostname,
-                      reason: `${route.spec.hostname} 访问异常（${logStatus || "高频"} ${item.matched} 次）`,
-                      hosts: [route.spec.hostname],
-                    })
-                  }
+            {accessLogs.top_ips.slice(0, 8).map((rawItem) => {
+              const item = rawItem as AccessIpSummaryExt;
+              return (
+                <div
+                  key={item.ip}
+                  className="flex items-center gap-2 rounded-lg border bg-background px-2.5 py-1.5 text-xs"
                 >
-                  <ShieldBanIcon className="size-3" />
-                  封禁
-                </Button>
-              </div>
-            ))}
+                  <span className="font-mono font-medium">{item.ip}</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {item.total > 0 ? `${item.matched}/${item.total}` : item.matched} 次
+                  </span>
+                  {item.protected_reason ? (
+                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      <ShieldCheckIcon className="size-3" />
+                      {item.protected_reason}
+                    </span>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        setQuickBan({
+                          ip: item.ip,
+                          scopeKind: "route",
+                          scopeTarget: route.spec.hostname,
+                          reason: buildDomainBanReason(item.matched, logStatus),
+                          hosts: [route.spec.hostname],
+                        })
+                      }
+                    >
+                      <ShieldBanIcon className="size-3" />
+                      封禁
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </Panel>
       )}

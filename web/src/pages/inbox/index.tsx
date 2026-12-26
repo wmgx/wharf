@@ -21,11 +21,13 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useListState } from "@/lib/listState";
+import { firingSeverity, resolveAlertRuleName, type FiringViewExt } from "@/lib/alertView";
 import { buildBatchUpgradeItems } from "@/lib/serviceUpdates";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type { AlertMeta, AlertTarget, AlertsView, Issue, ServiceView } from "@/types";
+import { DomainRecheck } from "./domain-recheck";
 import { History } from "./history";
 import { InboxRulesPanel } from "./rules-panel";
 
@@ -71,16 +73,17 @@ export function InboxPage() {
     const out: InboxItem[] = [];
     const seenAlert = new Set<string>();
 
-    for (const f of alerts?.firing ?? []) {
+    for (const raw of alerts?.firing ?? []) {
+      const f = raw as FiringViewExt;
       const k = `${f.rule}/${f.subject}`;
       seenAlert.add(k);
       const isCustom = alerts?.custom_rules?.some((c) => c.name === f.rule);
       out.push({
         id: `alert:${k}`,
-        severity: "error",
+        severity: firingSeverity(f, alerts),
         title: f.title,
         targetObj: f.subject,
-        summary: alerts?.rules.find((r) => r.id === f.rule)?.name ?? f.rule,
+        summary: resolveAlertRuleName(f.rule, alerts),
         body: f.body,
         meta: f.meta,
         time: new Date(f.since).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }),
@@ -152,7 +155,7 @@ export function InboxPage() {
       refreshAlerts();
       refresh();
       setSelected(undefined);
-      toast.success(wasAcked ? "已取消确认" : "已确认告警", {
+      toast.success(wasAcked ? "已取消已知" : "已标为已知", {
         action: {
           label: "撤销",
           onClick: () => {
@@ -173,7 +176,7 @@ export function InboxPage() {
   const ackAllVisible = async () => {
     if (!ackTargets.length || busy) return;
     setBusy(true);
-    // 只处理打开弹窗时列出的告警，轮询新增的告警留给下一次确认。
+    // 只处理打开弹窗时列出的告警，轮询新增的告警留给下一次标为已知。
     const targets = ackTargets.flatMap((item) => item.alert ? [item.alert] : []);
     const results = await Promise.allSettled(targets.map((t) => api.post("/api/alerts/ack", t)));
     const done = targets.filter((_, i) => results[i].status === "fulfilled");
@@ -181,14 +184,14 @@ export function InboxPage() {
     setBusy(false);
     refreshAlerts();
     refresh();
-    if (done.length < targets.length) toast.error(`${targets.length - done.length} 条告警确认失败`);
+    if (done.length < targets.length) toast.error(`${targets.length - done.length} 条标为已知失败`);
     if (done.length) {
-      toast.success(`已确认 ${done.length} 条告警`, {
+      toast.success(`已将 ${done.length} 条标为已知`, {
         action: {
           label: "撤销",
           onClick: async () => {
             const undo = await Promise.allSettled(done.map((t) => api.post("/api/alerts/unack", t)));
-            if (undo.some((r) => r.status === "rejected")) toast.error("部分告警未能撤销");
+            if (undo.some((r) => r.status === "rejected")) toast.error("部分事项未能撤销");
             refreshAlerts();
             refresh();
           },
@@ -248,7 +251,7 @@ export function InboxPage() {
                 ["error", "紧急"],
                 ["warn", "提醒"],
                 ["update", "可更新"],
-                ["acked", "已确认已知"],
+                ["acked", "已知"],
               ] as const
             ).map(([k, lbl]) => (
               <button
@@ -301,7 +304,7 @@ export function InboxPage() {
 
       {filtered.length === 0 ? (
         <div className="rounded-xl border bg-card py-6">
-          <EmptyState title={filter === "acked" ? "暂无已确认记录" : "当前分类下没有待处理事项"} />
+          <EmptyState title={filter === "acked" ? "暂无已知记录" : "当前分类下没有待处理事项"} />
         </div>
       ) : (
         <div className="rounded-xl border bg-card divide-y overflow-hidden">
@@ -350,8 +353,8 @@ export function InboxPage() {
       <Dialog open={ackTargets.length > 0} onOpenChange={(o) => !o && !busy && setAckTargets([])}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>确认 {ackTargets.length} 条告警</DialogTitle>
-            <DialogDescription>仅确认以下告警</DialogDescription>
+            <DialogTitle>将 {ackTargets.length} 条标为已知</DialogTitle>
+            <DialogDescription>以下事项将移入「已知」</DialogDescription>
           </DialogHeader>
           <ul className="max-h-[50dvh] divide-y overflow-y-auto text-body">
             {ackTargets.map((item) => (
@@ -363,7 +366,7 @@ export function InboxPage() {
           </ul>
           <DialogFooter>
             <Button variant="outline" disabled={busy} onClick={() => setAckTargets([])}>取消</Button>
-            <Button disabled={busy} onClick={ackAllVisible}>{busy ? "确认中…" : "确认告警"}</Button>
+            <Button disabled={busy} onClick={ackAllVisible}>{busy ? "处理中…" : "标为已知"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -385,6 +388,17 @@ export function InboxPage() {
                     {selectedItem.body}
                   </pre>
                 )}
+                {(selectedItem.alert?.rule === "domain_down" ||
+                  selectedItem.issue?.code === "route_down") &&
+                  selectedItem.targetObj && (
+                    <DomainRecheck
+                      host={selectedItem.targetObj}
+                      onDone={() => {
+                        refreshAlerts();
+                        refresh();
+                      }}
+                    />
+                  )}
                 {selectedItem.alert && (
                   <AlertOffendersPanel
                     meta={selectedItem.meta}
@@ -398,6 +412,7 @@ export function InboxPage() {
                     <div className="text-xs font-medium text-muted-foreground">快捷处置</div>
                     <AlertRemediationButtons
                       rule={selectedItem.alert.rule}
+                      ruleName={selectedItem.summary}
                       subject={selectedItem.alert.subject}
                       onDone={() => {
                         refreshAlerts();
@@ -417,7 +432,7 @@ export function InboxPage() {
                 {selectedItem.alert && (
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => toggleAck(selectedItem)}>
                     <Check className="size-3.5" />
-                    {selectedItem.acked ? "取消确认" : "确认告警"}
+                    {selectedItem.acked ? "取消已知" : "标为已知"}
                   </Button>
                 )}
                 {selectedItem.issue &&
