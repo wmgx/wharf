@@ -14,7 +14,10 @@ use tokio::{
 use tokio_util::io::StreamReader;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{HTTP_STREAM_CHUNK, HttpStreamHead, HttpStreamOp as Op},
+  agent::{
+    HTTP_CONNECT_FAILED, HTTP_STREAM_CHUNK, HttpStreamHead,
+    HttpStreamOp as Op,
+  },
 };
 
 type Reply = Result<Value, ApiError>;
@@ -104,10 +107,13 @@ fn open(
     .map_err(|_| failed())?;
   let method =
     Method::from_bytes(method.as_bytes()).map_err(|_| failed())?;
+  let send_length = method != Method::GET || len != 0;
   let mut req = client
     .request(method, url)
-    .header(header::CONNECTION, "close")
-    .header(header::CONTENT_LENGTH, len);
+    .header(header::CONNECTION, "close");
+  if send_length {
+    req = req.header(header::CONTENT_LENGTH, len);
+  }
   for (k, v) in headers {
     req = req.header(k, v);
   }
@@ -186,8 +192,18 @@ fn open(
             },
             None => return,
           };
-          let Ok(response) = result else { return };
-          break (response, reply);
+          match result {
+            Ok(response) => break (response, reply),
+            Err(e) => {
+              if e.is_connect() {
+                let _ = reply.send(Err(ApiError::new(
+                  ErrorCode::AgentFailed,
+                  HTTP_CONNECT_FAILED,
+                )));
+              }
+              return;
+            }
+          }
         }
         _ => return,
       }

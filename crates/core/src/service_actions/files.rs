@@ -21,12 +21,15 @@ use tokio_util::{io::StreamReader, sync::CancellationToken};
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, HTTP_STREAM_CHUNK, HttpFetch, HttpFetchResult,
-    HttpStreamChunk, HttpStreamHead, HttpStreamOp as Op,
+    AgentOp, HTTP_CONNECT_FAILED, HTTP_STREAM_CHUNK, HttpFetch,
+    HttpFetchResult, HttpStreamChunk, HttpStreamHead,
+    HttpStreamOp as Op,
   },
   data_sync::MAX_BYTES,
   mask_values,
-  service_actions::{ActionSet, ActionSpec, ResponseKind},
+  service_actions::{
+    ActionResult, ActionSet, ActionSpec, ResponseKind,
+  },
   view::AuditEntry,
 };
 
@@ -98,6 +101,11 @@ pub(super) struct Transfer {
   deadline: Instant,
 }
 
+enum Reply {
+  File(HttpStreamHead),
+  Json(ActionResult),
+}
+
 impl Transfer {
   pub fn start(
     state: Arc<AppState>,
@@ -130,7 +138,7 @@ impl Transfer {
     // 请求被取消或响应体被丢弃时，发送端随 Transfer 释放，立即关闭会话。
     tokio::spawn(async move {
       let status = tokio::select! {
-        status = result => status.unwrap_or(500),
+        status = result => status.unwrap_or(ErrorCode::Cancelled.http_status()),
         _ = closed.cancelled() => 502,
         _ = tokio::time::sleep_until(deadline) => 504,
       };
@@ -172,7 +180,7 @@ impl Transfer {
     seconds: u64,
   ) -> Result<T, ApiError> {
     let wait = Duration::from_secs(seconds);
-    // Hub 默认另有收尾宽限，Write 必须在加密通道 30 秒写超时前返回。
+    // Hub 默认另有收尾宽限，Open 和 Write 必须在加密通道 30 秒写超时前返回。
     timeout_at(
       self.deadline.min(Instant::now() + wait),
       self.state.hub.call_bound(
@@ -240,7 +248,7 @@ impl Transfer {
           headers: job.headers,
           body_len,
         },
-        60,
+        25,
       )
       .await?;
     let wait = if upload.is_some() { 120 } else { 60 };
@@ -299,26 +307,58 @@ impl Transfer {
     action: &ActionSpec,
     masks: &[String],
   ) -> Result<Response, ApiError> {
-    let fail =
-      || response::failure(action, None, "文件传输失败或超时");
+    match self.request(job, form, upload, set, action, masks).await {
+      Ok(Reply::File(head)) => Ok(self.download(head, masks)),
+      Ok(Reply::Json(result)) => {
+        let _ = self.done.send(200);
+        Ok(Json(result).into_response())
+      }
+      Err(e) => {
+        let _ = self.done.send(e.code.http_status());
+        Err(e)
+      }
+    }
+  }
+
+  async fn request(
+    &self,
+    job: HttpFetch,
+    form: Form,
+    upload: Option<Upload>,
+    set: &ActionSet,
+    action: &ActionSpec,
+    masks: &[String],
+  ) -> Result<Reply, ApiError> {
+    let fail = |code| {
+      let mut error =
+        response::failure(action, None, "文件传输失败或超时");
+      error.code = code;
+      error
+    };
     let (head, early) =
       timeout_at(self.deadline, self.send(job, form, upload))
         .await
-        .map_err(|_| fail())?
+        .map_err(|_| fail(ErrorCode::Timeout))?
         .map_err(|e| {
           if matches!(
             e.code,
             ErrorCode::AgentOffline | ErrorCode::Busy
-          ) {
+          ) || e.message == HTTP_CONNECT_FAILED
+          {
             e
+          } else if e.code == ErrorCode::Timeout {
+            fail(ErrorCode::Timeout)
           } else {
-            fail()
+            fail(ErrorCode::AgentFailed)
           }
         })?;
     let status = Some(head.status);
     let success = (200..300).contains(&head.status);
     if success && !early && action.response == ResponseKind::File {
-      return self.download(head, masks);
+      if head.length.is_some_and(|len| len > MAX_BYTES) {
+        return Err(ApiError::invalid("文件超过 1 GiB"));
+      }
+      return Ok(Reply::File(head));
     }
     if success && early && action.response == ResponseKind::File {
       return Err(response::failure(
@@ -348,50 +388,54 @@ impl Transfer {
         "应用提前结束了上传",
       ));
     }
-    let _ = self.done.send(200);
-    Ok(Json(result).into_response())
+    Ok(Reply::Json(result))
   }
 
   fn download(
     self,
     head: HttpStreamHead,
     masks: &[String],
-  ) -> Result<Response, ApiError> {
+  ) -> Response {
     let expected = head.length;
-    if expected.is_some_and(|len| len > MAX_BYTES) {
-      return Err(ApiError::invalid("文件超过 1 GiB"));
-    }
-    let mut response = Response::builder()
-      .header(header::CONTENT_TYPE, "application/octet-stream");
+    let mut response = Response::new(Body::empty());
+    let headers = response.headers_mut();
+    headers.insert(
+      header::CONTENT_TYPE,
+      HeaderValue::from_static("application/octet-stream"),
+    );
     if let Some(len) = expected {
-      response = response.header(header::CONTENT_LENGTH, len);
+      headers.insert(header::CONTENT_LENGTH, len.into());
     }
     if let Some(value) = head.disposition
       && let Ok(name) =
         HeaderValue::from_str(&mask_values(&value, masks))
     {
-      response = response.header(header::CONTENT_DISPOSITION, name);
+      headers.insert(header::CONTENT_DISPOSITION, name);
     }
     // 按下游需要读取。任何一块失败都要返回流错误，不能以 EOF 收尾。
-    let body = if expected == Some(0) {
+    if expected == Some(0) {
       let _ = self.done.send(200);
-      Body::empty()
     } else {
-      Body::from_stream(stream::try_unfold(
+      *response.body_mut() = Body::from_stream(stream::try_unfold(
         Some((self, 0u64)),
         move |state| async move {
           let Some((tx, offset)) = state else {
             return Ok::<_, io::Error>(None);
           };
-          let (data, done) = tx
-            .read()
-            .await
-            .map_err(|_| io::Error::other("下载中断"))?;
+          let (data, done) = match tx.read().await {
+            Ok(chunk) => chunk,
+            Err(e) => {
+              let _ = tx.done.send(e.code.http_status());
+              return Err(io::Error::other("下载中断"));
+            }
+          };
           let total = offset + data.len() as u64;
           if total > MAX_BYTES
             || expected
               .is_some_and(|n| total > n || (total == n) != done)
           {
+            let _ =
+              tx.done.send(ErrorCode::AgentFailed.http_status());
             return Err(io::Error::other("下载大小不符或超过 1 GiB"));
           }
           if done {
@@ -401,10 +445,8 @@ impl Transfer {
             Ok(Some((data, Some((tx, total)))))
           }
         },
-      ))
-    };
+      ));
+    }
     response
-      .body(body)
-      .map_err(|_| ApiError::internal("创建下载响应失败"))
   }
 }

@@ -1539,6 +1539,8 @@ pub struct TrustCoreKeyJob {
   pub reconnect: bool,
 }
 
+/// HttpFetch 和 HttpStream 都用这个错误表示尚未向应用发出请求。
+pub const HTTP_CONNECT_FAILED: &str = "连不上应用端口";
 pub const HTTP_STREAM_CHUNK: usize = 1 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

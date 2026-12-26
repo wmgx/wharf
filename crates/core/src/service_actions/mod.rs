@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::AgentOp,
+  agent::{AgentOp, HTTP_CONNECT_FAILED, HttpFetchResult},
   mask_values,
   service_actions::{
     ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
@@ -288,7 +288,7 @@ async fn invoke(
         .await;
     }
     // 不派生后台任务，请求断开时 Hub 的 InFlight 会取消 Agent 调用。
-    let reply = state
+    let reply: HttpFetchResult = state
       .hub
       .call(
         server,
@@ -305,6 +305,12 @@ async fn invoke(
           response::failure(action, None, "请求失败或超时")
         }
       })?;
+    if reply.error.as_deref() == Some(HTTP_CONNECT_FAILED) {
+      return Err(ApiError::new(
+        ErrorCode::AgentFailed,
+        HTTP_CONNECT_FAILED,
+      ));
+    }
     Ok(
       Json(response::filter(set, action, reply, &masks)?)
         .into_response(),
@@ -315,6 +321,11 @@ async fn invoke(
   Ok(match result {
     Ok(result) => result,
     Err(mut e) => {
+      if e.message == HTTP_CONNECT_FAILED {
+        e = e.with_hint(format!(
+          "请先用 wharf service show {name} 查看服务是否在运行"
+        ));
+      }
       e.message = mask_values(&e.message, &masks);
       e.hint = e.hint.map(|h| mask_values(&h, &masks));
       let status = StatusCode::from_u16(e.code.http_status())
