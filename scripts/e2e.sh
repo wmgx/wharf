@@ -227,6 +227,7 @@ MOCK=$(cat <<'PY'
 import hashlib
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 size = 200 * 1024 * 1024
@@ -238,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
+        if code == 413:
+            # 错误信息晚于响应头，提前关掉上游会丢失错误信息。
+            time.sleep(0.1)
         self.wfile.write(data)
 
     def upload(self):

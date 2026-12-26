@@ -178,7 +178,6 @@ fn open(
           }
         }
         Op::Head { .. } => {
-          drop(body);
           let result = match response {
             Some(result) => result,
             None if left == 0 => tokio::select! {
@@ -193,7 +192,10 @@ fn open(
         _ => return,
       }
     };
+    // 写满 Content-Length 时 HTTP 客户端自行结束请求体。提前回复时
+    // 先读完错误信息，过早关闭发送端会让未写满的请求连同响应一起被中止。
     read_response(response, head, commands).await;
+    drop(body);
   });
   Ok(Session { steps, task })
 }
