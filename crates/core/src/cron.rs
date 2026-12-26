@@ -69,6 +69,13 @@ impl Cron {
     self
   }
 
+  /// 按调度活跃时段内的分钟间隔判断，包含跨小时的间隔。
+  pub fn frequent(&self) -> bool {
+    (0..60).all(|start| {
+      (0..15).any(|offset| has(self.minute, (start + offset) % 60))
+    })
+  }
+
   /// 这一分钟是否到点。
   pub fn matches(&self, t: DateTime<Utc>) -> bool {
     let t = t.with_timezone(&self.offset);

@@ -102,6 +102,10 @@ wharf ops core logs --since 1h --errors --json
 
 `doctor` 按解析、HTTPS、网关、上游和容器定位首个故障。`status` 的 `issues` 列待处理事项，按各项的 `hint` 排查。
 
+来源 IP 排行的 `protected_reason` 会标出受保护地址，`route ban add` 和重新启用封禁时会拦截受管服务器公网 IP 和可信代理，核实影响后才能用 `--force` 覆盖。IP 规则下发失败会自动补发。
+
+后台体检会从其他服务器复核连接失败，只有控制面不通时看 `probe_vantage`，同入口至少三个域名同时故障或恢复会合并推送。服务器恢复后有十分钟宽限，分散扫描导致的 401/403 默认进每日汇总，`ops task add/set --notify-after 1..10` 可调整连续失败次数（间隔不超过十五分钟默认三次，其余一次，手动运行不计）。
+
 ## 按需查命令
 
 - 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令；标有 `apply_args: true` 的命令共享顶层 `apply_args` 计划参数。加 `--usable` 可按当前令牌筛选；单查一条命令用 `wharf schema <命令路径>` 更省上下文。

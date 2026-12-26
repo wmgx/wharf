@@ -26,10 +26,10 @@ use wharf_api_types::{
 use super::{
   DEFAULT_LEASE_TTL_SECS, MAX_BAN_TTL_SECS, MAX_LEASE_TTL_SECS,
   MAX_TEXT_CHARS, MIN_TTL_SECS, affected_gateways_for_ban,
-  affected_gateways_for_lease, format_layer4_key, ip_to_single_cidr,
-  parse_ban_cidr, parse_layer4_key, parse_scope_kind,
-  parse_target_kind, refresh_cache_from_conn, scope_kind_str,
-  sync_gateways, target_kind_str,
+  affected_gateways_for_lease, commit_rules, format_layer4_key,
+  ip_to_single_cidr, parse_ban_cidr, parse_layer4_key,
+  parse_scope_kind, parse_target_kind, scope_kind_str, sync_gateways,
+  target_kind_str,
 };
 use crate::{
   api::AppError,
@@ -499,8 +499,11 @@ pub async fn create_ban(
     crate::source_trust::client_key(peer.ip(), &headers)
       .parse::<IpAddr>()
       .ok();
-  let cidr = parse_ban_cidr(&req.cidr, caller_ip, req.force)?;
   let snap = snapshot::load(&s.db).await?;
+  let protection =
+    crate::auto_ban::ProtectionContext::infrastructure(&snap.world);
+  let cidr =
+    parse_ban_cidr(&req.cidr, caller_ip, &protection, req.force)?;
   let scope_target = match req.scope_kind {
     IpBanScopeKind::Global => {
       if !req.scope_target.trim().is_empty() {
@@ -548,16 +551,16 @@ pub async fn create_ban(
   let ttl_secs = req.ttl_secs;
   let actor = auth.name.clone();
   let kind = req.scope_kind;
-  let target_for_db = scope_target.clone();
-  let ban = s
+  let (ban, affected) = s
     .db
     .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
       let view = upsert_ban_row(
-        c,
+        &tx,
         BanWrite {
           cidr: &cidr,
           scope_kind: kind,
-          scope_target: &target_for_db,
+          scope_target: &scope_target,
           reason: &reason,
           actor: &actor,
           now,
@@ -565,12 +568,16 @@ pub async fn create_ban(
           ttl_secs,
         },
       )?;
-      refresh_cache_from_conn(c)?;
-      Ok(view)
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_ban(
+          world,
+          view.scope_kind,
+          &view.scope_target,
+        )
+      })?;
+      Ok((view, affected))
     })
     .await?;
-  let affected =
-    affected_gateways_for_ban(&snap.world, kind, &scope_target);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(IpBanCreateResult {
     ban,
@@ -586,24 +593,20 @@ pub async fn remove_ban(
   Query(q): Query<IpAclRemoveQuery>,
 ) -> Result<Json<IpAclSyncResult>, AppError> {
   auth.require(Perm::Admin)?;
-  let id_for_db = id.clone();
-  let purge = q.purge;
-  let now = now_ms();
-  let (kind, target) = s
+  let affected = s
     .db
     .call(move |c| {
-      let res = if purge {
-        purge_ban_row(c, &id_for_db)?
+      let tx = c.transaction().map_err(sql_err)?;
+      let (kind, target) = if q.purge {
+        purge_ban_row(&tx, &id)?
       } else {
-        disable_ban_row(c, &id_for_db, now)?
+        disable_ban_row(&tx, &id, now_ms())?
       };
-      refresh_cache_from_conn(c)?;
-      Ok(res)
+      commit_rules(tx, |world| {
+        affected_gateways_for_ban(world, kind, &target)
+      })
     })
     .await?;
-  let snap = snapshot::load(&s.db).await?;
-  let affected =
-    affected_gateways_for_ban(&snap.world, kind, &target);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(sync))
 }
@@ -638,22 +641,26 @@ pub async fn enable_ban(
       })
     })
     .await?;
-  parse_ban_cidr(&cidr, caller_ip, force)?;
+  let snap = snapshot::load(&s.db).await?;
+  let protection =
+    crate::auto_ban::ProtectionContext::infrastructure(&snap.world);
+  parse_ban_cidr(&cidr, caller_ip, &protection, force)?;
   let now = now_ms();
-  let ban = s
+  let (ban, affected) = s
     .db
     .call(move |c| {
-      let view = enable_ban_row(c, &id, now)?;
-      refresh_cache_from_conn(c)?;
-      Ok(view)
+      let tx = c.transaction().map_err(sql_err)?;
+      let view = enable_ban_row(&tx, &id, now)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_ban(
+          world,
+          view.scope_kind,
+          &view.scope_target,
+        )
+      })?;
+      Ok((view, affected))
     })
     .await?;
-  let snap = snapshot::load(&s.db).await?;
-  let affected = affected_gateways_for_ban(
-    &snap.world,
-    ban.scope_kind,
-    &ban.scope_target,
-  );
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(IpBanCreateResult {
     ban,
@@ -839,16 +846,16 @@ pub async fn allow_me(
   let now = now_ms();
   let expires_at = now + (ttl_secs as i64) * 1000;
   let actor = auth.name.clone();
-  let key_for_db = target_key.clone();
-  let lease = s
+  let (lease, affected) = s
     .db
     .call(move |c| {
+      let tx = c.transaction().map_err(sql_err)?;
       let view = upsert_lease_row(
-        c,
+        &tx,
         LeaseWrite {
           cidr: &cidr,
           target_kind,
-          target_key: &key_for_db,
+          target_key: &target_key,
           actor: &actor,
           note: &note,
           now,
@@ -856,15 +863,16 @@ pub async fn allow_me(
           ttl_secs: Some(ttl_secs),
         },
       )?;
-      refresh_cache_from_conn(c)?;
-      Ok(view)
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_lease(
+          world,
+          view.target_kind,
+          &view.target_key,
+        )
+      })?;
+      Ok((view, affected))
     })
     .await?;
-  let affected = affected_gateways_for_lease(
-    &snap.world,
-    target_kind,
-    &target_key,
-  );
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(AllowMeResult {
     lease,
@@ -917,20 +925,20 @@ pub async fn remove_lease(
   } else {
     auth.require(Perm::Admin)?;
   }
-  let purge = q.purge;
-  let now = now_ms();
-  s.db
+  let affected = s
+    .db
     .call(move |c| {
-      if purge {
-        purge_lease_row(c, &id)?;
+      let tx = c.transaction().map_err(sql_err)?;
+      if q.purge {
+        purge_lease_row(&tx, &id)?;
       } else {
-        disable_lease_row(c, &id, now)?;
+        disable_lease_row(&tx, &id, now_ms())?;
       }
-      refresh_cache_from_conn(c)?;
-      Ok(())
+      commit_rules(tx, |world| {
+        affected_gateways_for_lease(world, kind, &key)
+      })
     })
     .await?;
-  let affected = affected_gateways_for_lease(&snap.world, kind, &key);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(sync))
 }
@@ -1019,15 +1027,21 @@ pub async fn enable_lease(
     }
   }
   let now = now_ms();
-  let lease = s
+  let (lease, affected) = s
     .db
     .call(move |c| {
-      let view = enable_lease_row(c, &id, now)?;
-      refresh_cache_from_conn(c)?;
-      Ok(view)
+      let tx = c.transaction().map_err(sql_err)?;
+      let view = enable_lease_row(&tx, &id, now)?;
+      let affected = commit_rules(tx, |world| {
+        affected_gateways_for_lease(
+          world,
+          view.target_kind,
+          &view.target_key,
+        )
+      })?;
+      Ok((view, affected))
     })
     .await?;
-  let affected = affected_gateways_for_lease(&snap.world, kind, &key);
   let sync = sync_gateways(&s, &affected).await;
   Ok(Json(AllowMeResult {
     lease,
