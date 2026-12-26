@@ -221,15 +221,34 @@ async fn enrich_route_offenders(
       count: row.matched,
       total: row.total,
       hosts,
-      paths: row.sample_paths.iter().take(3).cloned().collect(),
+      paths: {
+        let mut seen = std::collections::BTreeSet::new();
+        row
+          .sample_paths
+          .iter()
+          .filter(|p| {
+            seen.insert(
+              p.split_once(' ').map_or(p.as_str(), |(_, path)| path),
+            )
+          })
+          .take(3)
+          .cloned()
+          .collect()
+      },
       suggested_scope,
       suggested_target,
       protected_reason: protection.protected_reason(ip),
     });
-    if offenders.len() >= 10 {
-      break;
-    }
   }
+  // 先看完所有来源，再截取展示条目，避免漏掉排行靠后的集中请求。
+  if rule == "route_401_403_surge"
+    && let Some(i) =
+      offenders.iter().position(crate::rules::suspect_source)
+    && i >= 10
+  {
+    offenders.swap(9, i);
+  }
+  offenders.truncate(10);
 
   let auto_actions =
     if rule == "route_401_403_surge" && !summaries.is_empty() {

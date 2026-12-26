@@ -2579,6 +2579,10 @@ pub struct AlertMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FiringView {
+  #[serde(default)]
+  pub level: AlertLevel,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
   pub rule: String,
   pub subject: String,
   pub title: String,

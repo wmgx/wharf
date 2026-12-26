@@ -234,18 +234,8 @@ fn is_rule(id: &str) -> bool {
 }
 
 pub(crate) fn default_level(id: &str) -> AlertLevel {
-  if let Some(r) = RULES.iter().find(|r| r.id == id) {
-    return r.default_level;
-  }
-  if let Some(lvl) = with(|m| m.custom_rules.get(id).map(|r| r.level))
-  {
-    return lvl;
-  }
-  if let Some((_, _, lvl)) = NOTICES.iter().find(|(n, _, _)| *n == id)
-  {
-    return *lvl;
-  }
-  AlertLevel::Urgent
+  let custom = with(|m| m.custom_rules.get(id).map(|r| r.level));
+  effective_level(id, custom, None)
 }
 
 pub(crate) fn rule_display_name(id: &str) -> String {
@@ -959,7 +949,7 @@ async fn push_with_world(
     )
     .await;
   }
-  let level = o.level.unwrap_or_else(|| default_level(id));
+  let level = effective_level(id, o.level, meta.as_ref());
   if level == AlertLevel::Digest {
     digest::enqueue(
       state,
@@ -1123,29 +1113,81 @@ pub fn firing_subjects(rule: &str) -> Vec<(String, String)> {
 }
 
 /// 聚合当前正在触发的告警总数与紧急级别告警数（不含任何对象名称，供 `/api/summary` 使用）。
+fn domain_group(
+  world: &World,
+  rule: &str,
+  host: &str,
+) -> Option<String> {
+  if rule != "domain_down" {
+    return None;
+  }
+  let route = world.routes.get(host)?;
+  world.live_gateway(host, &route.spec).map(str::to_string)
+}
+
+pub(crate) fn suspect_source(
+  ip: &wharf_api_types::view::AlertOffenderIp,
+) -> bool {
+  ip.protected_reason.is_none()
+    && ip.count >= 20
+    && ip.paths.len() <= 2
+}
+
+fn effective_level(
+  id: &str,
+  configured: Option<AlertLevel>,
+  meta: Option<&AlertMeta>,
+) -> AlertLevel {
+  if let Some(level) = configured {
+    return level;
+  }
+  if id == "route_401_403_surge"
+    && let Some(meta) = meta
+    && !meta.offenders.is_empty()
+    && !meta.offenders.iter().any(suspect_source)
+  {
+    return AlertLevel::Digest;
+  }
+  RULES.iter().find(|r| r.id == id).map_or_else(
+    || {
+      NOTICES
+        .iter()
+        .find(|(name, _, _)| *name == id)
+        .map_or(AlertLevel::Urgent, |r| r.2)
+    },
+    |r| r.default_level,
+  )
+}
+
+fn firing_level(
+  m: &Memory,
+  rule: &str,
+  subject: &str,
+  f: &FiringEntry,
+) -> AlertLevel {
+  let configured =
+    service_overrides::service_of_subject(rule, subject)
+      .and_then(|svc| {
+        m.service_overrides
+          .get(&(rule.into(), svc.into()))
+          .and_then(|o| o.level)
+      })
+      .or_else(|| m.custom_rules.get(rule).map(|r| r.level))
+      .or_else(|| m.config.get(rule).and_then(|o| o.level));
+  effective_level(rule, configured, f.meta.as_ref())
+}
+
 pub async fn firing_counts(state: &AppState) -> (usize, usize) {
   ensure_loaded(state).await;
-  let cfg = config(state).await;
   with(|m| {
-    let total = m.firing.len();
     let urgent = m
       .firing
-      .keys()
-      .filter(|(rule, subject)| {
-        let level =
-          service_overrides::service_of_subject(rule, subject)
-            .and_then(|svc| {
-              m.service_overrides
-                .get(&(rule.clone(), svc.to_string()))
-                .and_then(|o| o.level)
-            })
-            .or_else(|| m.custom_rules.get(rule).map(|r| r.level))
-            .or_else(|| cfg.get(rule).and_then(|o| o.level))
-            .unwrap_or_else(|| default_level(rule));
-        level == AlertLevel::Urgent
+      .iter()
+      .filter(|((rule, subject), f)| {
+        firing_level(m, rule, subject, f) == AlertLevel::Urgent
       })
       .count();
-    (total, urgent)
+    (m.firing.len(), urgent)
   })
 }
 

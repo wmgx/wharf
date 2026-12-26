@@ -2133,3 +2133,30 @@ web-1 | 2026-11-28T10:10:00Z INFO back to normal\n";
   );
   assert_eq!(events[1].kind, "recover");
 }
+
+#[test]
+fn scan_level_respects_concentrated_sources_and_explicit_level() {
+  let id = "route_401_403_surge";
+  let mut meta: AlertMeta = serde_json::from_value(json!({
+    "offenders":[{"ip":"203.0.113.1","count":20,"paths":["/a","/b","/c"]}]
+  })).unwrap();
+  assert_eq!(effective_level(id, None, None), AlertLevel::Urgent);
+  assert_eq!(
+    effective_level(id, None, Some(&meta)),
+    AlertLevel::Digest
+  );
+  assert_eq!(
+    effective_level(id, Some(AlertLevel::Urgent), Some(&meta)),
+    AlertLevel::Urgent
+  );
+  meta.offenders[0].paths.pop();
+  assert_eq!(
+    effective_level(id, None, Some(&meta)),
+    AlertLevel::Urgent
+  );
+  meta.offenders[0].protected_reason = Some("受管服务器 s1".into());
+  assert_eq!(
+    effective_level(id, None, Some(&meta)),
+    AlertLevel::Digest
+  );
+}
