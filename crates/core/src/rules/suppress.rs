@@ -59,7 +59,8 @@ pub(super) fn related_servers(
   }
   match rule {
     "server_offline" => vec![],
-    "host_cpu_high"
+    "probe_vantage"
+    | "host_cpu_high"
     | "host_mem_high"
     | "host_swap_high"
     | "host_swap_thrash"

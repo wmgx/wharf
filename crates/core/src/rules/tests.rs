@@ -1475,7 +1475,9 @@ async fn stopped_service_route_skipped_in_bg_doctor_and_clears_domain_down()
   for _ in 0..3 {
     observe(&state, "probe.ok", "app.example.com", 0.0, "").await;
   }
-  crate::probe::observe(&state, &background).await;
+  let snap = crate::snapshot::load(&state.db).await.unwrap();
+  crate::probe::observe(&state, &background, &snap, &BTreeSet::new())
+    .await;
   assert!(firing_since("domain_down", "app.example.com").is_none());
   let mut world =
     crate::snapshot::load(&state.db).await.unwrap().world;

@@ -13,7 +13,63 @@ use wharf_api_types::view::{
   IssueSubject, ProbeView, RouteDiagnosis,
 };
 
-use crate::state::AppState;
+use crate::{rules::DomainBatch, state::AppState};
+
+pub(crate) const UNKNOWN_CORE: &str = "@core";
+
+pub(crate) async fn recheck(
+  state: &AppState,
+  net: &crate::render::Net,
+  urls: BTreeMap<String, String>,
+  deadline: tokio::time::Instant,
+) -> BTreeSet<String> {
+  use futures_util::{StreamExt, stream};
+  use std::net::IpAddr;
+
+  let mut reachable = BTreeSet::new();
+  let local = net
+    .core_server
+    .as_ref()
+    .and_then(|s| net.public_ip.get(s))
+    .and_then(|ip| ip.parse::<IpAddr>().ok());
+  let Some(local) = local else { return reachable };
+  let servers: Vec<_> = net
+    .public_ip
+    .iter()
+    .filter_map(|(name, raw)| {
+      let ip = raw.parse::<IpAddr>().ok()?;
+      (ip.to_canonical() != local.to_canonical()
+        && state.hub.net_probe_conn_id(name, false).is_ok())
+      .then_some(name.as_str())
+    })
+    .take(2)
+    .collect();
+  if servers.is_empty() {
+    return reachable;
+  }
+  // NetProbe 每台同时最多两个请求。超时只丢弃尚未完成的复核。
+  let mut probes = stream::iter(urls)
+    .map(|(subject, url)| {
+      let servers = &servers;
+      async move {
+        for server in servers {
+          if let Some(ok) =
+            crate::net_probe::recheck_http(state, server, &url).await
+          {
+            return ok.then_some(subject);
+          }
+        }
+        None
+      }
+    })
+    .buffer_unordered(2);
+  while let Ok(Some(result)) =
+    tokio::time::timeout_at(deadline, probes.next()).await
+  {
+    reachable.extend(result);
+  }
+  reachable
+}
 
 #[derive(Debug, Clone)]
 pub struct CertProbeMeta {
@@ -58,18 +114,19 @@ fn cert_expired(host: &str, title: &str) -> bool {
 
 /// 连续失败够次数的域名。
 pub fn issues(world: &crate::world::World) -> Vec<Issue> {
-  ["domain_down", "cert_expiring"]
+  ["domain_down", "cert_expiring", "probe_vantage"]
     .into_iter()
     .flat_map(|rule| {
       crate::rules::firing_subjects(rule)
         .into_iter()
         .filter(move |(name, _)| {
-          crate::rules::lifecycle::active_route(
-            world,
-            name,
-            crate::db::now_ms(),
-          ) && (rule != "cert_expiring"
-            || crate::rules::lifecycle::route_has_tls(world, name))
+          rule == "probe_vantage"
+            || crate::rules::lifecycle::active_route(
+              world,
+              name,
+              crate::db::now_ms(),
+            ) && (rule != "cert_expiring"
+              || crate::rules::lifecycle::route_has_tls(world, name))
         })
         .map(move |(name, title)| {
           let (alert, ack) = crate::rules::issue_alert(rule, &name);
@@ -86,7 +143,12 @@ pub fn issues(world: &crate::world::World) -> Vec<Issue> {
             code: if down { "route_down" } else { rule }.into(),
             level,
             subject: Some(IssueSubject {
-              kind: "route".into(),
+              kind: if rule == "probe_vantage" {
+                "server"
+              } else {
+                "route"
+              }
+              .into(),
               name,
             }),
             title,
@@ -109,10 +171,12 @@ pub(crate) fn forget(hosts: &BTreeSet<String>) {
 }
 
 /// 每轮完整体检后调用。
-pub async fn observe(state: &AppState, report: &DoctorReport) {
-  let Ok(snap) = crate::snapshot::load(&state.db).await else {
-    return;
-  };
+pub async fn observe(
+  state: &AppState,
+  report: &DoctorReport,
+  snap: &crate::snapshot::Snapshot,
+  reachable: &BTreeSet<String>,
+) {
   let active = snap
     .world
     .routes
@@ -149,19 +213,54 @@ pub async fn observe(state: &AppState, report: &DoctorReport) {
     .collect();
   crate::rules::retain_subjects(state, "cert_expiring", &cert_hosts)
     .await;
+  let core = crate::core_node::server_of(snap)
+    .unwrap_or_else(|| UNKNOWN_CORE.into());
+  crate::rules::retain_subjects(
+    state,
+    "probe_vantage",
+    &BTreeSet::from([core.clone()]),
+  )
+  .await;
+  let mut batch = DomainBatch::new(&snap.world, crate::db::now_ms());
+  let mut affected = Vec::new();
   for route in report
     .routes
     .iter()
     .filter(|r| active.contains(&r.hostname))
   {
+    let mut external_ok = false;
+    if let Some(web) = web_check(route)
+      && web.status == CheckStatus::Bad
+      && reachable.contains(&web.subject)
+    {
+      external_ok = true;
+      affected.push(format!("{}：{}", route.hostname, web.detail));
+    }
     observe_one(
       state,
       route,
       true,
       cert_hosts.contains(&route.hostname),
+      external_ok,
+      Some(&mut batch),
     )
     .await;
   }
+  batch.flush(state).await;
+  let count = affected.len();
+  affected.truncate(10);
+  let detail = format!(
+    "共 {count} 个域名从外部可达，控制面检查失败：\n{}",
+    affected.join("\n")
+  );
+  crate::rules::observe(
+    state,
+    "probe.vantage",
+    &core,
+    f64::from(u8::from(count > 0)),
+    &detail,
+  )
+  .await;
 }
 
 pub async fn observe_routes(
@@ -169,7 +268,7 @@ pub async fn observe_routes(
   routes: &[RouteDiagnosis],
 ) {
   for route in routes {
-    observe_one(state, route, false, true).await;
+    observe_one(state, route, false, true, false, None).await;
   }
 }
 
@@ -184,11 +283,18 @@ async fn observe_one(
   r: &RouteDiagnosis,
   scheduled: bool,
   cert_enabled: bool,
+  external_ok: bool,
+  batch: Option<&mut DomainBatch<'_>>,
 ) {
   let Some(web) = web_check(r) else {
     return;
   };
-  let ok = web.status != CheckStatus::Bad;
+  let ok = external_ok || web.status != CheckStatus::Bad;
+  let reason = if external_ok {
+    "外部复核可达"
+  } else {
+    &web.detail
+  };
   let host = r.hostname.clone();
   let cert_days = r
     .cert_expires
@@ -214,7 +320,7 @@ async fn observe_one(
       host.clone(),
       ProbeView {
         ok,
-        detail: web.detail.clone(),
+        detail: reason.to_owned(),
         ms: 0,
         at: web.at.timestamp_millis(),
         fails,
@@ -241,8 +347,12 @@ async fn observe_one(
         r.url, web.detail, c.subject, c.detail
       )
     }
-    _ => format!("{}：{}", r.url, web.detail),
+    _ => format!("{}：{}", r.url, reason),
   };
+  if let Some(batch) = batch {
+    batch.observe(state, &host, ok, &detail, reason).await;
+    return;
+  }
   crate::rules::observe(
     state,
     "probe.ok",
@@ -326,14 +436,14 @@ async fn manual_failures_do_not_count_as_scheduled_failures() {
     domain_expires: None,
     edge_app: None,
   };
-  observe_one(&state, &route, true, true).await;
+  observe_one(&state, &route, true, true, false, None).await;
   for _ in 0..3 {
     observe_routes(&state, std::slice::from_ref(&route)).await;
   }
   assert_eq!(last(host).unwrap().fails, 1);
   assert!(crate::rules::firing_since("domain_down", host).is_none());
-  observe_one(&state, &route, true, true).await;
-  observe_one(&state, &route, true, true).await;
+  observe_one(&state, &route, true, true, false, None).await;
+  observe_one(&state, &route, true, true, false, None).await;
   assert_eq!(last(host).unwrap().fails, 3);
   assert!(crate::rules::firing_since("domain_down", host).is_some());
   route.checks[0].status = CheckStatus::Skip;
@@ -362,7 +472,7 @@ async fn expired_cert_is_fault_and_half_day_rounds_up() {
     domain_expires: None,
     edge_app: None,
   };
-  observe_one(&state, &half_day, true, true).await;
+  observe_one(&state, &half_day, true, true, false, None).await;
   assert_eq!(last(host).unwrap().cert_days, Some(1));
 
   // 已过期证书必须升级为 Fault。
@@ -370,7 +480,7 @@ async fn expired_cert_is_fault_and_half_day_rounds_up() {
     cert_expires: Some(now - chrono::TimeDelta::hours(2)),
     ..half_day
   };
-  observe_one(&state, &expired, true, true).await;
+  observe_one(&state, &expired, true, true, false, None).await;
   let world = crate::world::World::from_rows(vec![
     crate::db::ResourceRow {
       kind: "server".into(),
@@ -402,4 +512,84 @@ async fn expired_cert_is_fault_and_half_day_rounds_up() {
     .expect("应生成 cert_expiring 告警");
   assert_eq!(cert_issue.level, IssueLevel::Fault);
   forget(&BTreeSet::from([host.to_string()]));
+}
+
+#[tokio::test]
+async fn fifteen_domains_share_one_vantage_or_one_gateway_notice() {
+  use crate::rules::{firing_subjects, tests::*};
+  use serde_json::json;
+  let _guard = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  let mut snap = crate::snapshot::Snapshot::default();
+  let mut routes = Vec::new();
+  let mut urls = BTreeMap::new();
+  for i in 0..15 {
+    let host = format!("app{i}.example.test");
+    let url = format!("https://{host}/health");
+    urls.insert(url.clone(), url.clone());
+    snap.world.routes.insert(host.clone(), crate::world::RouteRow {
+      id: host.clone(), version: 1,
+      spec: serde_json::from_value(json!({"hostname":host,"gateway":"entry","upstream":"127.0.0.1:80"})).unwrap(),
+    });
+    routes.push(RouteDiagnosis {
+      hostname: host,
+      checks: vec![crate::doctor::check(
+        "https",
+        url.clone(),
+        CheckStatus::Bad,
+        "连接超时",
+      )],
+      url,
+      cert_expires: None,
+      domain_expires: None,
+      edge_app: None,
+    });
+  }
+  let report = DoctorReport {
+    checked_at: chrono::Utc::now(),
+    routes,
+    servers: vec![],
+    vendors: vec![],
+    config: vec![],
+    checks: vec![],
+  };
+  let net = crate::render::Net {
+    core_server: Some("s1".into()),
+    public_ip: BTreeMap::from([
+      ("s1".into(), "203.0.113.1".into()),
+      ("s2".into(), "203.0.113.2".into()),
+    ]),
+    ..Default::default()
+  };
+  state.hub.mock_agent("s2", false, |op| {
+    let wharf_api_types::agent::AgentOp::NetProbe(job) = op else { panic!("应使用网络探测") };
+    assert!(job.target.ends_with("/health"));
+    Ok(json!({"elapsed_ms":1,"http":{"status":403,"headers":{},"egress":false}}))
+  });
+  state.hub.enable_mock_net_probe("s2");
+  let reachable = recheck(
+    &state,
+    &net,
+    urls,
+    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+  )
+  .await;
+  assert_eq!(reachable.len(), 15);
+  for _ in 0..3 {
+    observe(&state, &report, &snap, &reachable).await;
+  }
+  assert!(firing_subjects("domain_down").is_empty());
+  assert_eq!(firing_subjects("probe_vantage").len(), 1);
+  for _ in 0..3 {
+    observe(&state, &report, &snap, &BTreeSet::new()).await;
+  }
+  assert_eq!(firing_subjects("domain_down").len(), 15);
+  observe(&state, &report, &snap, &reachable).await;
+  assert!(firing_subjects("domain_down").is_empty());
+  let titles = notice_titles(&state, "domain_down").await;
+  assert_eq!(titles.len(), 32);
+  assert_eq!(titles[15], "入口 entry 下 15 个域名打不开");
+  assert_eq!(titles[31], "入口 entry 下 15 个域名恢复了");
+  reset_memory();
 }

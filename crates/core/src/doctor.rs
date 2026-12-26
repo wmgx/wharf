@@ -3,7 +3,7 @@
 //! 每层独立检查，第一个不通的就是要先看的地方。
 
 use std::{
-  collections::BTreeSet,
+  collections::{BTreeMap, BTreeSet},
   net::{IpAddr, SocketAddr},
   sync::Arc,
   time::Duration,
@@ -166,14 +166,10 @@ pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
     loop {
+      let next = tokio::time::Instant::now() + TICK;
       if !state.core_move.frozen() {
         match run(&state, &DoctorScope::All, false, None).await {
           Ok(report) => {
-            if let Some(_write) =
-              state.core_move.background_write("巡检")
-            {
-              crate::probe::observe(&state, &report).await;
-            }
             remember(report);
             crate::core_status::record_loop("doctor", true, None);
           }
@@ -187,7 +183,7 @@ pub fn spawn(state: Arc<AppState>) {
           }
         }
       }
-      tokio::time::sleep(TICK).await;
+      tokio::time::sleep_until(next).await;
     }
   });
 }
@@ -387,6 +383,8 @@ pub(crate) async fn run(
   manual: bool,
   auth: Option<&Auth>,
 ) -> Result<DoctorReport, ApiError> {
+  let deadline =
+    tokio::time::Instant::now() + TICK - Duration::from_secs(10);
   let snap = snapshot::load(&s.db).await?;
   let mut selected = selection(&snap, scope, auth)?;
   if !manual {
@@ -499,6 +497,15 @@ pub(crate) async fn run(
       &snap.world,
       &mut report,
     );
+  }
+  if !manual
+    && matches!(scope, DoctorScope::All)
+    && let Some(_write) = s.core_move.background_write("巡检")
+  {
+    let urls = clients.failed_urls.into_inner().unwrap_or_default();
+    let reachable =
+      crate::probe::recheck(s, &net, urls, deadline).await;
+    crate::probe::observe(s, &report, &snap, &reachable).await;
   }
   Ok(report)
 }
@@ -644,6 +651,8 @@ fn servers(
 }
 
 struct Clients {
+  // 仅记录收到响应头前失败的请求，保留实际探测路径，不从错误文案猜测。
+  failed_urls: std::sync::Mutex<BTreeMap<String, String>>,
   direct: reqwest::Client,
   internal: reqwest::Client,
   egress:
@@ -672,6 +681,7 @@ impl Clients {
       Some((name.to_owned(), client, route))
     });
     Ok(Self {
+      failed_urls: Default::default(),
       direct: builder().build().map_err(failed)?,
       internal: builder()
         .danger_accept_invalid_certs(true)
@@ -1128,6 +1138,14 @@ impl RouteChecks<'_> {
     let response = match result {
       Ok(r) => r,
       Err(e) => {
+        if !self.manual && !e.is_builder() {
+          self
+            .clients
+            .failed_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(subject.to_string(), url.to_string());
+        }
         return (
           check(
             layer,

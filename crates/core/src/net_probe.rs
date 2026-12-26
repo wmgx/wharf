@@ -250,6 +250,39 @@ async fn agent_probe(
     .await
 }
 
+/// 有 HTTP 响应就按状态判定。目标不可达是有效结果，探测器自身出错才换机。
+pub(crate) async fn recheck_http(
+  state: &AppState,
+  server: &str,
+  url: &str,
+) -> Option<bool> {
+  let (job, _) = prepare(NetProbeRequest {
+    target: url.into(),
+    kind: Some(NetProbeKind::Http),
+    timeout_secs: Some(10),
+    egress: None,
+    component: None,
+  })
+  .ok()?;
+  let limit = Duration::from_secs(10);
+  let result = tokio::time::timeout(
+    limit,
+    agent_probe(state, server, job, limit, &CancellationToken::new()),
+  )
+  .await
+  .ok()?
+  .ok()?;
+  if let Some(http) = result.http {
+    return Some(!(500..600).contains(&http.status));
+  }
+  match result.error?.kind {
+    NetProbeErrorKind::Blocked
+    | NetProbeErrorKind::Cancelled
+    | NetProbeErrorKind::Other => None,
+    _ => Some(false),
+  }
+}
+
 pub(crate) async fn wait_probe(
   state: &AppState,
   server: &str,

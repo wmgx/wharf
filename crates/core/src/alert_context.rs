@@ -570,9 +570,13 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
   };
   let name = urlencoding::encode(subject);
   match rule {
-    "server_offline" | "host_cpu_high" | "host_mem_high"
-    | "host_swap_high" | "host_swap_thrash" | "inode_high"
-    | "agent_mem_high" | "clock_skew" | "traffic_quota" => {
+    "probe_vantage" if subject == crate::probe::UNKNOWN_CORE => {
+      "/inbox".into()
+    }
+    "probe_vantage" | "server_offline" | "host_cpu_high"
+    | "host_mem_high" | "host_swap_high" | "host_swap_thrash"
+    | "inode_high" | "agent_mem_high" | "clock_skew"
+    | "traffic_quota" => {
       format!("/servers/{name}")
     }
     "disk_forecast" => format!("/servers/{name}?tab=disk"),

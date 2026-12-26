@@ -41,6 +41,8 @@ mod catalog;
 mod custom;
 #[path = "rules/digest.rs"]
 mod digest;
+mod domains;
+pub(crate) use domains::DomainBatch;
 #[path = "rules/lifecycle.rs"]
 pub(crate) mod lifecycle;
 #[path = "rules/op_silence.rs"]
@@ -186,6 +188,7 @@ pub(crate) fn subject_resources<'a>(
     | "clock_skew"
     | "disk_forecast"
     | "tailnet_key_expiring"
+    | "probe_vantage"
     | "server_offline"
     | "exposure"
     | "unmanaged_container" => vec![("server", subject)],
@@ -524,6 +527,19 @@ pub(crate) async fn observe_at(
   value: f64,
   detail: &str,
 ) {
+  observe_sample(state, now, metric, subject, value, detail, None)
+    .await;
+}
+
+async fn observe_sample(
+  state: &AppState,
+  now: i64,
+  metric: &str,
+  subject: &str,
+  value: f64,
+  detail: &str,
+  mut batch: Option<&mut DomainBatch<'_>>,
+) {
   ensure_loaded(state).await;
   let has_builtin = RULES.iter().any(|r| r.metric == metric);
   let has_custom = with(|m| {
@@ -658,7 +674,7 @@ pub(crate) async fn observe_at(
       } else {
         event
       };
-      push_with_world(
+      push(
         state,
         PushArgs {
           id: rule.id,
@@ -669,8 +685,9 @@ pub(crate) async fn observe_at(
           meta: None,
           prev_delivery: prev.map(|f| f.delivery),
           now,
-          world: None,
+          world: batch.as_ref().map(|b| b.world),
         },
+        batch.as_deref_mut(),
       )
       .await;
       if ok {
@@ -800,6 +817,14 @@ struct PushArgs<'a> {
 async fn push_with_world(
   state: &AppState,
   args: PushArgs<'_>,
+) -> bool {
+  push(state, args, None).await
+}
+
+async fn push(
+  state: &AppState,
+  args: PushArgs<'_>,
+  batch: Option<&mut DomainBatch<'_>>,
 ) -> bool {
   if state.is_safe_mode() {
     return false;
@@ -985,11 +1010,30 @@ async fn push_with_world(
     .await;
     return true;
   }
-  let (skipped, retries, sent) =
-    match notify::deliver_tracked_to_targets(
-      state, &event, &o.targets,
-    )
+  if let (Some(batch), Some(host)) = (batch, subject)
+    && let Some(group) = domain_group(batch.world, id, host)
+  {
+    batch.add(group, host, ok, o, event, meta);
+    return true;
+  }
+  send_urgent(state, id, subject, &o.targets, ok, event, meta, now)
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_urgent(
+  state: &AppState,
+  id: &str,
+  subject: Option<&str>,
+  targets: &[String],
+  ok: bool,
+  event: Event,
+  meta: Option<AlertMeta>,
+  now: i64,
+) -> bool {
+  let (skipped, retries, sent) =
+    match notify::deliver_tracked_to_targets(state, &event, targets)
+      .await
     {
       Ok(report) if report.failed.is_empty() => {
         (None, Vec::new(), true)
@@ -1050,9 +1094,9 @@ async fn push_with_world(
         (Some(format!("发送失败：{}", e.message)), Vec::new(), false)
       }
     };
-  if tracked
-    && !ok
+  if !ok
     && let Some(subj) = subject
+    && is_rule(id)
   {
     set_firing_delivery(
       state,
