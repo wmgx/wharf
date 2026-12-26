@@ -548,7 +548,15 @@ async fn migrated_exec_task_is_suppressed_by_its_runtime_server() {
   }
   assert!(firing_since("server_offline", "s1").is_some());
   assert_eq!(
-    suppress::check(&state, "task", Some("dump"), &cfg, None).await,
+    suppress::check(
+      &state,
+      "task",
+      Some("dump"),
+      &cfg,
+      None,
+      now_ms()
+    )
+    .await,
     None
   );
   observe(&state, "server.online", "s1", 1.0, "").await;
@@ -557,9 +565,16 @@ async fn migrated_exec_task_is_suppressed_by_its_runtime_server() {
   }
   assert!(firing_since("server_offline", "s2").is_some());
   assert_eq!(
-    suppress::check(&state, "task", Some("dump"), &cfg, None)
-      .await
-      .as_deref(),
+    suppress::check(
+      &state,
+      "task",
+      Some("dump"),
+      &cfg,
+      None,
+      now_ms()
+    )
+    .await
+    .as_deref(),
     Some("服务器 s2 离线")
   );
 }
@@ -626,6 +641,11 @@ async fn suppress_offline_flushes_on_recovery_and_skips_unpushed_recovery()
   observe_at(&s, t0 + 11 * MIN, "monitor.ok", "web", 0.0, "仍超时")
     .await;
 
+  suppress::flush_due_unsuppressed(&s, t0 + 21 * MIN).await;
+  assert_eq!(history_rows(&s).await.len(), 3);
+  observe_at(&s, t0 + 21 * MIN, "monitor.ok", "web", 0.0, "仍超时")
+    .await;
+
   let rows = history_rows(&s).await;
   assert_eq!(rows.len(), 4);
   assert_eq!(rows[0].0, "server_offline");
@@ -638,11 +658,11 @@ async fn suppress_offline_flushes_on_recovery_and_skips_unpushed_recovery()
   assert!(!rows[3].2 && delivered(&rows[3].3));
 
   // web 恢复后再次演示：离线期间触发又恢复，恢复也不推。
-  observe_at(&s, t0 + 12 * MIN, "monitor.ok", "web", 1.0, "ok").await;
+  observe_at(&s, t0 + 22 * MIN, "monitor.ok", "web", 1.0, "ok").await;
   for i in 0..3 {
     observe_at(
       &s,
-      t0 + (20 + i) * MIN,
+      t0 + (30 + i) * MIN,
       "server.online",
       "s1",
       0.0,
@@ -653,7 +673,7 @@ async fn suppress_offline_flushes_on_recovery_and_skips_unpushed_recovery()
   for i in 0..3 {
     observe_at(
       &s,
-      t0 + (23 + i) * MIN,
+      t0 + (33 + i) * MIN,
       "monitor.ok",
       "web",
       0.0,
@@ -661,12 +681,52 @@ async fn suppress_offline_flushes_on_recovery_and_skips_unpushed_recovery()
     )
     .await;
   }
-  observe_at(&s, t0 + 27 * MIN, "monitor.ok", "web", 1.0, "ok").await;
+  observe_at(&s, t0 + 37 * MIN, "monitor.ok", "web", 1.0, "ok").await;
   let rows = history_rows(&s).await;
   let last = rows.last().unwrap();
   assert_eq!(last.0, "monitor_failed");
   assert!(last.2);
   assert_eq!(last.3.as_deref(), Some("被抑制：服务器 s1 离线"));
+}
+
+#[tokio::test]
+async fn monitor_recovers_inside_server_grace_without_notification() {
+  let _g = TEST_LOCK.lock().await;
+  reset_memory();
+  let state = test_state();
+  seed_server_service(&state, "s1", "web").await;
+  let t = now_ms();
+  for i in 0..3 {
+    observe_at(
+      &state,
+      t + i * 60_000,
+      "server.online",
+      "s1",
+      0.0,
+      "",
+    )
+    .await;
+  }
+  let back = t + 180_000;
+  observe_at(&state, back, "server.online", "s1", 1.0, "").await;
+  for i in 1..=3 {
+    observe_at(
+      &state,
+      back + i * 60_000,
+      "monitor.ok",
+      "web",
+      0.0,
+      "超时",
+    )
+    .await;
+  }
+  observe_at(&state, back + 240_000, "monitor.ok", "web", 1.0, "")
+    .await;
+  suppress::flush_due_unsuppressed(&state, back + 900_000).await;
+  let rows = history_rows(&state).await;
+  assert_eq!(rows.len(), 4);
+  assert_eq!(rows[2].3.as_deref(), Some("被抑制：服务器 s1 刚恢复"));
+  assert!(rows[2..].iter().all(|r| !delivered(&r.3)));
 }
 
 #[tokio::test]

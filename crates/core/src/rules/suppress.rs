@@ -275,12 +275,39 @@ pub(super) async fn load_world(state: &AppState) -> Option<World> {
     .ok()
 }
 
+fn recovery_deadline(
+  m: &super::Memory,
+  id: &str,
+  subject: &str,
+  world: &World,
+) -> Option<(i64, String)> {
+  if !matches!(
+    id,
+    "domain_down"
+      | "port_down"
+      | "http_5xx"
+      | "monitor_failed"
+      | "route_5xx"
+  ) || m.config.get(BUILTIN_OFFLINE).is_some_and(|o| !o.enabled())
+  {
+    return None;
+  }
+  related_servers(id, subject, world, &m.custom_rules)
+    .into_iter()
+    .filter_map(|server| {
+      let at = m.recovered_at.get(&server)?;
+      Some((*at + 10 * 60_000, server))
+    })
+    .max()
+}
+
 pub(super) async fn check(
   state: &AppState,
   id: &str,
   subject: Option<&str>,
   cfg: &BTreeMap<String, Override>,
   cached_world: Option<&World>,
+  now: i64,
 ) -> Option<String> {
   if cfg.get(BUILTIN_OFFLINE).is_none_or(Override::enabled)
     && let Some(subject) = subject
@@ -338,6 +365,11 @@ pub(super) async fn check(
       &m.suppressions,
       &m.custom_rules,
     )
+    .or_else(|| {
+      let (until, server) =
+        recovery_deadline(m, id, subject?, world?)?;
+      (now < until).then(|| format!("服务器 {server} 刚恢复"))
+    })
   })
 }
 
@@ -375,6 +407,7 @@ async fn eligible(
   subject: &str,
   cfg: &BTreeMap<String, Override>,
   world: Option<&World>,
+  now: i64,
 ) -> bool {
   let service = service_overrides::service_of_subject(rule, subject)
     .or_else(|| {
@@ -382,7 +415,7 @@ async fn eligible(
     });
   !service.is_some_and(|service| {
     super::op_silence::service_busy(state, service)
-  }) && check(state, rule, Some(subject), cfg, world)
+  }) && check(state, rule, Some(subject), cfg, world, now)
     .await
     .is_none()
 }
@@ -396,7 +429,8 @@ pub(crate) async fn schedule_unsuppress(state: &AppState, now: i64) {
   let world = load_world(state).await;
   for (rule, subject, _) in pending {
     let ready =
-      eligible(state, &rule, &subject, &cfg, world.as_ref()).await;
+      eligible(state, &rule, &subject, &cfg, world.as_ref(), now)
+        .await;
     with(|m| {
       let key = (rule.clone(), subject);
       if ready
@@ -417,15 +451,16 @@ pub(crate) async fn schedule_unsuppress(state: &AppState, now: i64) {
 pub(super) async fn confirm_sample(
   state: &AppState,
   key: &(String, String),
+  now: i64,
 ) -> bool {
-  if !with(|m| m.unsuppress_grace.contains_key(key)) {
+  if !with(|m| m.firing.get(key).is_some_and(|f| f.suppressed)) {
     return false;
   }
   let cfg = config(state).await;
-  if !eligible(state, &key.0, &key.1, &cfg, None).await {
+  if !eligible(state, &key.0, &key.1, &cfg, None, now).await {
     return false;
   }
-  claim(state, key, |deadline| deadline.is_some()).await
+  claim(state, key, |_| true).await
 }
 
 async fn claim(
@@ -482,12 +517,24 @@ async fn flush(state: &AppState, now: i64, immediate: bool) {
     with(|m| (m.service_overrides.clone(), m.custom_rules.clone()));
   let world = load_world(state).await;
   for (rule_id, subject, event) in pending {
-    if !eligible(state, &rule_id, &subject, &cfg, world.as_ref())
+    if !eligible(state, &rule_id, &subject, &cfg, world.as_ref(), now)
       .await
     {
       continue;
     }
     let key = (rule_id.clone(), subject.clone());
+    // 刚恢复的关联告警只能由宽限后的坏样本补推，不能靠旧样本定时补推。
+    if let Some(world) = world.as_ref()
+      && with(|m| {
+        recovery_deadline(m, &key.0, &key.1, world).is_some_and(
+          |(until, _)| {
+            m.firing.get(&key).is_some_and(|f| f.since < until)
+          },
+        )
+      })
+    {
+      continue;
+    }
     if !claim(state, &key, |deadline| {
       immediate || deadline.is_some_and(|deadline| deadline <= now)
     })

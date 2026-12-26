@@ -330,6 +330,7 @@ struct Memory {
   series: BTreeMap<(String, String), (VecDeque<f64>, i64)>,
   /// （规则，对象）→ 触发记录，和表 `alert_firing` 一致，第一次用时从库里读。
   firing: BTreeMap<(String, String), FiringEntry>,
+  recovered_at: BTreeMap<String, i64>,
   unsuppress_grace: BTreeMap<(String, String), i64>,
   /// （规则，对象）→ 确认记录，和表 `alert_acks` 一致。
   acks: BTreeMap<(String, String), AckEntry>,
@@ -654,7 +655,7 @@ pub(crate) async fn observe_at(
       }
     };
     if notify::transition(state, &(rule.key)(subject), ok).await
-      || (!ok && suppress::confirm_sample(state, &fkey).await)
+      || (!ok && suppress::confirm_sample(state, &fkey, now).await)
     {
       let event = if ok && rule.id == "server_offline" {
         // 开始触发前已经连续离线了 for_n 分钟。
@@ -872,7 +873,7 @@ async fn push_with_world(
   let tracked = is_rule(id) || is_custom_rule(id);
   if !ok || !tracked {
     if let Some(reason) =
-      suppress::check(state, id, subject, &cfg, world).await
+      suppress::check(state, id, subject, &cfg, world, now).await
     {
       if tracked
         && !ok
@@ -901,14 +902,13 @@ async fn push_with_world(
   } else {
     match prev_delivery {
       Some(Delivery::None) => {
-        let reason = match suppress::check(
-          state, id, subject, &cfg, world,
-        )
-        .await
-        {
-          Some(r) => format!("被抑制：{r}"),
-          None => "触发未推送".into(),
-        };
+        let reason =
+          match suppress::check(state, id, subject, &cfg, world, now)
+            .await
+          {
+            Some(r) => format!("被抑制：{r}"),
+            None => "触发未推送".into(),
+          };
         record_at_with_meta(
           state,
           now,
