@@ -499,8 +499,11 @@ pub async fn create_ban(
     crate::source_trust::client_key(peer.ip(), &headers)
       .parse::<IpAddr>()
       .ok();
-  let cidr = parse_ban_cidr(&req.cidr, caller_ip, req.force)?;
   let snap = snapshot::load(&s.db).await?;
+  let protection =
+    crate::auto_ban::ProtectionContext::infrastructure(&snap.world);
+  let cidr =
+    parse_ban_cidr(&req.cidr, caller_ip, &protection, req.force)?;
   let scope_target = match req.scope_kind {
     IpBanScopeKind::Global => {
       if !req.scope_target.trim().is_empty() {
@@ -640,9 +643,11 @@ pub async fn enable_ban(
       })
     })
     .await?;
-  parse_ban_cidr(&cidr, caller_ip, force)?;
-  let now = now_ms();
   let snap = snapshot::load(&s.db).await?;
+  let protection =
+    crate::auto_ban::ProtectionContext::infrastructure(&snap.world);
+  parse_ban_cidr(&cidr, caller_ip, &protection, force)?;
+  let now = now_ms();
   let (ban, affected) = s
     .db
     .call(move |c| {

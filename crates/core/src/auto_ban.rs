@@ -102,7 +102,7 @@ static LOCKOUT_HISTORY: LazyLock<Mutex<LockoutMap>> =
 /// 防误封上下文：用于判断来源 IP 是否属于受保护地址。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ProtectionContext {
-  pub server_public_ips: BTreeSet<IpAddr>,
+  pub server_public_ips: BTreeMap<IpAddr, String>,
   pub trusted_proxy_nets: Vec<IpNet>,
   pub admin_recent_ips: BTreeSet<IpAddr>,
   pub allow_lease_nets: Vec<IpNet>,
@@ -110,28 +110,47 @@ pub(crate) struct ProtectionContext {
 }
 
 impl ProtectionContext {
+  pub(crate) fn infrastructure(world: &World) -> Self {
+    let observed = ip_acl::observed_server_public_ips();
+    let mut server_public_ips = BTreeMap::new();
+    for (name, server) in &world.servers {
+      for raw in
+        server.settings.public_ip.iter().chain(observed.get(name))
+      {
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+          server_public_ips.insert(ip.to_canonical(), name.clone());
+        }
+      }
+    }
+    Self {
+      server_public_ips,
+      trusted_proxy_nets: crate::source_trust::chain_proxies(),
+      ..Default::default()
+    }
+  }
+
   pub(crate) fn protected_reason(
     &self,
     ip: IpAddr,
-  ) -> Option<&'static str> {
+  ) -> Option<String> {
     let ip = ip.to_canonical();
-    if !crate::source_trust::is_global_unicast(ip) {
-      return Some("内网/组网或保留地址");
+    if let Some(name) = self.server_public_ips.get(&ip) {
+      return Some(format!("受管服务器 {name}"));
     }
-    if self.server_public_ips.contains(&ip) {
-      return Some("受管服务器公网 IP");
+    if !crate::source_trust::is_global_unicast(ip) {
+      return Some("内网/组网或保留地址".into());
     }
     if self.trusted_proxy_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("可信代理网段");
+      return Some("可信代理网段".into());
     }
     if self.admin_recent_ips.contains(&ip) {
-      return Some("近期管理员登录 IP");
+      return Some("近期管理员登录 IP".into());
     }
     if self.allow_lease_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("临时放行租约中");
+      return Some("临时放行租约中".into());
     }
     if self.whitelist_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("自动封禁白名单");
+      return Some("自动封禁白名单".into());
     }
     None
   }
@@ -537,19 +556,7 @@ pub(crate) async fn build_protection_context(
   cfg: &AutoBanConfig,
   now: i64,
 ) -> ProtectionContext {
-  let mut server_pub_map = ip_acl::observed_server_public_ips();
-  for (name, server) in &snap.world.servers {
-    if let Some(ip) = &server.settings.public_ip {
-      server_pub_map.insert(name.clone(), ip.clone());
-    }
-  }
-  let server_public_ips: BTreeSet<IpAddr> = server_pub_map
-    .values()
-    .filter_map(|raw| raw.parse::<IpAddr>().ok())
-    .map(|ip| ip.to_canonical())
-    .collect();
-
-  let trusted_proxy_nets = crate::source_trust::chain_proxies();
+  let infrastructure = ProtectionContext::infrastructure(&snap.world);
   let allow_lease_nets: Vec<IpNet> = ip_acl::cached_snapshot()
     .leases
     .into_iter()
@@ -584,10 +591,10 @@ pub(crate) async fn build_protection_context(
   let mut whitelist_nets = Vec::new();
   for entry in &cfg.whitelist {
     if let Some(server) = parse_server_ref(entry) {
-      if let Some(raw) = server_pub_map.get(server)
-        && let Ok(ip) = raw.parse::<IpAddr>()
-      {
-        whitelist_nets.push(IpNet::from(ip.to_canonical()));
+      for (ip, name) in &infrastructure.server_public_ips {
+        if name == server {
+          whitelist_nets.push(IpNet::from(*ip));
+        }
       }
     } else if let Ok(net) = parse_cidr(entry) {
       whitelist_nets.push(net);
@@ -595,11 +602,10 @@ pub(crate) async fn build_protection_context(
   }
 
   ProtectionContext {
-    server_public_ips,
-    trusted_proxy_nets,
     admin_recent_ips,
     allow_lease_nets,
     whitelist_nets,
+    ..infrastructure
   }
 }
 
@@ -635,9 +641,7 @@ pub(crate) async fn build_offender_ip(
     paths,
     suggested_scope,
     suggested_target,
-    protected_reason: protection
-      .protected_reason(ip)
-      .map(str::to_string),
+    protected_reason: protection.protected_reason(ip),
   })
 }
 
@@ -1125,6 +1129,7 @@ pub(crate) async fn on_login_lockout(
   let caddy_routes = managed_caddy_routes(&snap.world);
   let existing = ip_acl::cached_snapshot().bans;
   let summary = AccessIpSummary {
+    protected_reason: None,
     ip: ip.to_string(),
     matched: hits,
     total: hits,
@@ -1479,6 +1484,7 @@ mod tests {
     hosts: &[(&str, usize)],
   ) -> AccessIpSummary {
     AccessIpSummary {
+      protected_reason: None,
       ip: ip.into(),
       matched,
       total,

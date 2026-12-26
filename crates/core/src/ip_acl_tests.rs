@@ -11,16 +11,42 @@ fn ban_and_allow_me_lifecycle_and_fail_closed() {
   let rt = tokio::runtime::Runtime::new().unwrap();
   rt.block_on(async {
     // 1. 封禁防自锁校验：拒绝 /0、回环和未带 force 的调用方 IP。
+    let mut protection =
+      crate::auto_ban::ProtectionContext::default();
+    protection
+      .server_public_ips
+      .insert("203.0.113.8".parse().unwrap(), "s1".into());
+    let blocked =
+      parse_ban_cidr("203.0.113.0/24", None, &protection, false)
+        .unwrap_err();
+    assert!(blocked.message.contains("受管服务器 s1"));
+    protection.server_public_ips.clear();
     let caller: IpAddr = "203.0.113.9".parse().unwrap();
-    assert!(parse_ban_cidr("0.0.0.0/0", Some(caller), true).is_err());
     assert!(
-      parse_ban_cidr("127.0.0.1/32", Some(caller), true).is_err()
+      parse_ban_cidr("0.0.0.0/0", Some(caller), &protection, true)
+        .is_err()
     );
     assert!(
-      parse_ban_cidr("203.0.113.0/24", Some(caller), false).is_err()
+      parse_ban_cidr("127.0.0.1/32", Some(caller), &protection, true)
+        .is_err()
+    );
+    assert!(
+      parse_ban_cidr(
+        "203.0.113.0/24",
+        Some(caller),
+        &protection,
+        false
+      )
+      .is_err()
     );
     assert_eq!(
-      parse_ban_cidr("203.0.113.0/24", Some(caller), true).unwrap(),
+      parse_ban_cidr(
+        "203.0.113.0/24",
+        Some(caller),
+        &protection,
+        true
+      )
+      .unwrap(),
       "203.0.113.0/24"
     );
 

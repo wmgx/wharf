@@ -255,6 +255,7 @@ pub fn resolve_allow_ips(
 pub fn parse_ban_cidr(
   raw: &str,
   caller_ip: Option<IpAddr>,
+  protection: &crate::auto_ban::ProtectionContext,
   force: bool,
 ) -> Result<String, ApiError> {
   let net = wharf_api_types::trusted_proxies::parse_cidr(raw)?;
@@ -265,6 +266,29 @@ pub fn parse_ban_cidr(
     || net.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST))
   {
     return Err(ApiError::invalid("不能封禁本机回环地址"));
+  }
+  if !force {
+    let protected = protection
+      .server_public_ips
+      .iter()
+      .find(|(ip, _)| net.contains(*ip))
+      .map(|(ip, name)| format!("受管服务器 {name} 的公网 IP {ip}"))
+      .or_else(|| {
+        protection
+          .trusted_proxy_nets
+          .iter()
+          .find(|proxy| {
+            net.contains(&proxy.network())
+              || proxy.contains(&net.network())
+          })
+          .map(|proxy| format!("可信代理网段 {proxy}"))
+      });
+    if let Some(reason) = protected {
+      return Err(
+        ApiError::invalid(format!("封禁网段 {net} 会影响{reason}"))
+          .with_hint("如确认需要封禁，请显式加 --force"),
+      );
+    }
   }
   if !force
     && let Some(ip) = caller_ip

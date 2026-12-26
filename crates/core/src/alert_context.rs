@@ -224,9 +224,7 @@ async fn enrich_route_offenders(
       paths: row.sample_paths.iter().take(3).cloned().collect(),
       suggested_scope,
       suggested_target,
-      protected_reason: protection
-        .protected_reason(ip)
-        .map(str::to_string),
+      protected_reason: protection.protected_reason(ip),
     });
     if offenders.len() >= 10 {
       break;

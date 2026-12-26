@@ -207,6 +207,34 @@ async fn fetch(
       "网关还没开访问日志或还没有请求；刚升级的话先 wharf plan && wharf apply 让网关热重载".into(),
     );
   }
+  if !result.top_ips.is_empty() {
+    let cfg = state
+      .db
+      .call(|c| crate::auto_ban::load_config_from_conn(c))
+      .await?;
+    let protection = crate::auto_ban::build_protection_context(
+      state,
+      snap,
+      &cfg,
+      crate::db::now_ms(),
+    )
+    .await;
+    for row in &mut result.top_ips {
+      row.protected_reason =
+        row.ip.parse::<IpAddr>().ok().and_then(|ip| {
+          if query.sanitize
+            && protection
+              .server_public_ips
+              .contains_key(&ip.to_canonical())
+          {
+            Some("受管服务器 <server>".into())
+          } else {
+            protection.protected_reason(ip)
+          }
+        });
+    }
+    result.top_ips.sort_by_key(|r| r.protected_reason.is_some());
+  }
   if query.sanitize {
     let ctx = crate::log_redact::SanitizeContext::from_snapshot(snap);
     for entry in &mut result.entries {
@@ -292,6 +320,7 @@ pub(crate) fn summarize_entries(
       let mut hosts: Vec<_> = hosts_map.into_iter().collect();
       hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
       AccessIpSummary {
+        protected_reason: None,
         ip: ip.to_string(),
         matched,
         total: 0,
@@ -363,6 +392,7 @@ pub(crate) async fn summarize_online_caddy_ips(
                 .top_ips
                 .iter()
                 .map(|s| AccessIpSummary {
+                  protected_reason: None,
                   ip: s.ip.clone(),
                   matched: s.count,
                   total: 0,
@@ -430,6 +460,7 @@ pub(crate) fn merge_ip_summaries(
       let mut hosts: Vec<_> = acc.hosts.into_iter().collect();
       hosts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
       AccessIpSummary {
+        protected_reason: None,
         ip: ip.to_string(),
         matched: acc.matched,
         total: if acc.any_unknown_total { 0 } else { acc.total },
