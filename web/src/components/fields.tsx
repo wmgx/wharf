@@ -181,7 +181,7 @@ export function Line({ label, children, className }: { label: ReactNode; childre
 }
 
 /** 两三个选项的分段选择。 */
-export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
+export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: [T, ReactNode][]; onChange: (v: T) => void }) {
   return (
     <div className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-muted p-0.5 text-body">
       {options.map(([v, label]) => (

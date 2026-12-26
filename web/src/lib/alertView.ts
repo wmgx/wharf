@@ -10,9 +10,11 @@ import type {
   RouteDiagnosis,
 } from "../types.gen";
 
-/** 兼容并行开发中的 alert-noise 扩展字段（旧后端缺少这些字段时回退处理）。 */
-export type FiringViewExt = FiringView & {
-  level?: AlertLevel;
+export type FiringLevelInput = Pick<FiringView, "rule"> & {
+  level?: AlertLevel | null;
+};
+
+export type FiringGroupInput = Pick<FiringView, "rule" | "subject" | "meta"> & {
   group?: string | null;
 };
 
@@ -23,7 +25,7 @@ export interface AlertsRuleLookup {
 }
 
 export interface AlertsSummaryInput extends AlertsRuleLookup {
-  firing?: readonly FiringViewExt[];
+  firing?: readonly (Omit<FiringView, "level"> & { level?: AlertLevel | null })[];
 }
 
 export interface RouteGatewayLookup {
@@ -40,9 +42,9 @@ const UPDATE_ISSUE_CODES = new Set([
   "agent_outdated",
 ]);
 
-/** 解析触发中告警的级别（优先取 FiringView.level，旧后端回退规则/通知定义）。 */
+/** 解析触发中告警的级别（优先取 FiringView.level，缺失时回退规则/通知定义）。 */
 export function resolveFiringLevel(
-  firing: FiringViewExt,
+  firing: FiringLevelInput,
   alerts?: AlertsRuleLookup | null,
 ): AlertLevel {
   if (firing.level === "urgent" || firing.level === "digest") {
@@ -61,7 +63,7 @@ export function resolveFiringLevel(
 
 /** 触发中告警的级别映射：digest -> 提醒(warn)，urgent -> 紧急(error)。 */
 export function firingSeverity(
-  firing: FiringViewExt,
+  firing: FiringLevelInput,
   alerts?: AlertsRuleLookup | null,
 ): "error" | "warn" {
   return resolveFiringLevel(firing, alerts) === "digest" ? "warn" : "error";
@@ -99,9 +101,9 @@ export function resolveAlertRuleName(
   );
 }
 
-/** 解析域名告警所属入口（优先取 FiringView.group，旧后端回退 meta.gateway 或路由网关）。 */
+/** 解析域名告警所属入口（优先取 FiringView.group，缺失时回退 meta.gateway 或路由网关）。 */
 export function resolveFiringGroup(
-  firing: FiringViewExt,
+  firing: FiringGroupInput,
   routes?: readonly RouteGatewayLookup[] | null,
 ): string | null {
   const direct = firing.group?.trim();
@@ -153,6 +155,14 @@ export function formatOngoingDuration(
 export function formatRecoveredStatus(durationMs: number | null | undefined): string {
   if (durationMs == null || !Number.isFinite(durationMs)) return "已恢复";
   return `已恢复 · 持续 ${formatDuration(durationMs)}`;
+}
+
+/** 格式化开始时刻“MM-DD HH:mm”，抽屉头部拼“起”、历史表格“开始”列共用。 */
+export function formatShortClock(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 /** 从告警 body 提取可读原因，去掉末尾附带日志/IP 排行/链接和 CLI 命令；取不出时回退原文。 */
@@ -219,8 +229,7 @@ export function summarizeInbox(
   const items: ActiveInboxSummaryItem[] = [];
   const seenAlert = new Set<string>();
 
-  for (const raw of alerts?.firing ?? []) {
-    const f = raw as FiringViewExt;
+  for (const f of alerts?.firing ?? []) {
     const key = `${f.rule}/${f.subject}`;
     seenAlert.add(key);
     items.push({
@@ -261,7 +270,11 @@ export function summarizeInbox(
     });
   }
 
-  items.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  items.sort(
+    (a, b) =>
+      severityRank(a.severity) - severityRank(b.severity) ||
+      (b.since ?? -1) - (a.since ?? -1),
+  );
 
   const activeItems = items.filter((i) => !i.acked);
   const attentionItems = activeItems.filter((i) => i.severity !== "update");
@@ -298,11 +311,14 @@ export interface GroupableInboxItem {
 export interface InboxGroupEntry<T extends GroupableInboxItem> {
   kind: "group";
   key: string;
+  code: string;
+  group?: string;
   title: string;
   severity: InboxSeverity;
   members: T[];
   ackableMembers: T[];
   earliestSince?: number;
+  latestSince?: number;
   autoExpand: boolean;
 }
 
@@ -440,19 +456,30 @@ export function groupInboxItems<T extends GroupableInboxItem>(
 
     let worstSeverity: InboxSeverity = "update";
     let earliestSince: number | undefined;
+    let latestSince: number | undefined;
     for (const m of bucket.members) {
       if (severityRank(m.severity) < severityRank(worstSeverity)) {
         worstSeverity = m.severity;
       }
-      if (m.since != null && (earliestSince == null || m.since < earliestSince)) {
-        earliestSince = m.since;
+      if (m.since != null) {
+        if (earliestSince == null || m.since < earliestSince) {
+          earliestSince = m.since;
+        }
+        if (latestSince == null || m.since > latestSince) {
+          latestSince = m.since;
+        }
       }
     }
 
-    const ackableMembers = bucket.members.filter((m) => Boolean(m.alert) && !m.acked);
+    const sortedMembers = [...bucket.members].sort(
+      (a, b) =>
+        severityRank(a.severity) - severityRank(b.severity) ||
+        (b.since ?? -1) - (a.since ?? -1),
+    );
+    const ackableMembers = sortedMembers.filter((m) => Boolean(m.alert) && !m.acked);
     const autoExpand =
       kw.length > 0 &&
-      bucket.members.some((m) =>
+      sortedMembers.some((m) =>
         `${m.title} ${m.targetObj} ${m.summary ?? ""} ${m.group ?? ""}`
           .toLowerCase()
           .includes(kw),
@@ -461,19 +488,32 @@ export function groupInboxItems<T extends GroupableInboxItem>(
     out.push({
       kind: "group",
       key,
+      code: bucket.code,
+      group: bucket.group,
       title: formatInboxGroupTitle(
         bucket.code,
-        bucket.members.length,
+        sortedMembers.length,
         bucket.group,
-        bucket.members[0]?.summary,
+        sortedMembers[0]?.summary,
       ),
       severity: worstSeverity,
-      members: bucket.members,
+      members: sortedMembers,
       ackableMembers,
       earliestSince,
+      latestSince,
       autoExpand,
     });
   }
+
+  out.sort((a, b) => {
+    const sevA = a.kind === "group" ? a.severity : a.item.severity;
+    const sevB = b.kind === "group" ? b.severity : b.item.severity;
+    const rankDiff = severityRank(sevA) - severityRank(sevB);
+    if (rankDiff !== 0) return rankDiff;
+    const sinceA = a.kind === "group" ? (a.latestSince ?? -1) : (a.item.since ?? -1);
+    const sinceB = b.kind === "group" ? (b.latestSince ?? -1) : (b.item.since ?? -1);
+    return sinceB - sinceA;
+  });
 
   return out;
 }
@@ -701,4 +741,23 @@ export function isRouteDiagnosisHealthy(
 ): boolean {
   const checks: readonly DoctorCheck[] = diag?.checks ?? [];
   return checks.length > 0 && checks.every((c) => c.status !== "bad");
+}
+
+/** 限制并发的异步队列：isStopped() 为真时不再发起新请求（用于合并项重新检测）。 */
+export async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+  isStopped?: () => boolean,
+): Promise<void> {
+  const maxWorkers = Math.max(1, Math.min(limit, items.length));
+  let nextIdx = 0;
+  const runWorker = async () => {
+    while (nextIdx < items.length) {
+      if (isStopped?.()) return;
+      const idx = nextIdx++;
+      await worker(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: maxWorkers }, () => runWorker()));
 }

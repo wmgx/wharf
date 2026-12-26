@@ -7,12 +7,14 @@ import {
   firingSeverity,
   formatDuration,
   formatOngoingDuration,
+  formatShortClock,
   groupHistoryEntries,
   groupInboxItems,
   isRouteDiagnosisHealthy,
   issueSeverity,
   pairAlertHistory,
   resolveFiringGroup,
+  runWithConcurrency,
   severityLabel,
   summarizeInbox,
 } from "../src/lib/alertView.ts";
@@ -300,4 +302,43 @@ test("封禁辅助、原因提取、受保护地址检测与单域名体检层�
     "a.example.com",
   );
   assert.equal(isRouteDiagnosisHealthy(diag), true);
+});
+
+test("排序与并发队列：紧急优先、同级按开始时间从新到旧，并发上限 3 且支持停止发新请求", async () => {
+  const entries = groupInboxItems([
+    { id: "u1", severity: "update", title: "更新", targetObj: "app", acked: false },
+    { id: "w1", severity: "warn", title: "旧提醒", targetObj: "s1", acked: false, since: 1000 },
+    { id: "w2", severity: "warn", title: "新提醒", targetObj: "s2", acked: false, since: 5000 },
+    { id: "e1", severity: "error", title: "旧紧急", targetObj: "s3", acked: false, since: 2000 },
+    { id: "e2", severity: "error", title: "新紧急", targetObj: "s4", acked: false, since: 9000 },
+  ]);
+  assert.deepEqual(
+    entries.map((e) => (e.kind === "item" ? e.item.id : e.key)),
+    ["e2", "e1", "w2", "w1", "u1"],
+  );
+
+  // formatShortClock 格式化与空值
+  assert.equal(formatShortClock(null), "");
+  assert.match(formatShortClock(1_766_800_000_000), /^\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  // 并发最多 3 且 stopped 后停止启动新任务
+  let active = 0;
+  let peak = 0;
+  const started = [];
+  let stopped = false;
+  await runWithConcurrency(
+    [1, 2, 3, 4, 5, 6, 7],
+    3,
+    async (item) => {
+      started.push(item);
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 5));
+      if (started.length >= 4) stopped = true;
+      active -= 1;
+    },
+    () => stopped,
+  );
+  assert.ok(peak <= 3);
+  assert.ok(started.length < 7);
 });

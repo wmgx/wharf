@@ -1,9 +1,4 @@
-import type { AccessIpSummary, IpBanScopeKind } from "../types.gen";
-
-/** 兼容并行开发中的 alert-noise 访问日志扩展字段。 */
-export type AccessIpSummaryExt = AccessIpSummary & {
-  protected_reason?: string | null;
-};
+import type { IpBanScopeKind } from "../types.gen";
 
 /** 域名详情来源 IP 封禁默认原因（C.3）。 */
 export function buildDomainBanReason(matched: number, logStatus: string): string {
