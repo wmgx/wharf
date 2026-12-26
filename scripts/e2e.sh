@@ -225,6 +225,7 @@ wharf export | grep -q 'traefik/whoami' || fail "export 里没有 whoami"
 step "同一计划创建动作定义、模拟服务和绑定"
 MOCK=$(cat <<'PY'
 import json
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Handler(BaseHTTPRequestHandler):
@@ -235,8 +236,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.server.calls += 1
             auth = self.headers.get("Authorization", "")
-            ok = self.path == "/traffic/alice?unit=2" and auth.startswith("Bearer ")
-            result = {"success": ok, "msg": "模拟拒绝", "obj": {
+            ok = self.path == "/traffic/alice?unit=2" and auth == "Bearer " + os.environ["DEMO_KEY"]
+            result = {"success": ok, "msg": "模拟拒绝", "auth": auth, "obj": {
                 "up": 42, "uuid": "hidden", "subId": "hidden"}}
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -265,7 +266,7 @@ effect = "read"
 request = "GET /traffic/{user}"
 args.user = { type = "string", position = 1, required = true }
 args.unit = { type = "int", to = "query.unit" }
-returns = ["obj.up"]
+returns = ["obj.up", "auth"]
 [action_sets.demo.actions.reject]
 about = "模拟写入失败"
 effect = "write"
@@ -283,6 +284,7 @@ apply_actions() {
 [services.wharf-e2e-mock]
 server = "s1"
 source = { image = "python:3-alpine" }
+env = { DEMO_KEY = "[[DEMO_KEY]]" }
 ports = [{ name = "api", container = 8080 }]
 command = ["python", "-c", '''$MOCK''']
 actions = { set = "demo", secret = "DEMO_KEY", defaults = { unit = 2 } }
@@ -322,8 +324,8 @@ use_token=$(wharf ops token create scoped-use --perms use --services wharf-e2e-m
 use_cli() { TOKEN="$use_token" wharf x "$@"; }
 [ "$(use_cli --json | jget '[(v["name"], v["about"]) for v in d] == [("wharf-e2e-mock", "流量")]')" = True ] || fail "动作清单范围或定义不对"
 [ "$(use_cli wharf-e2e-mock --json | jget '"traffic" in d["actions"] and "DEMO_KEY" not in str(d)')" = True ] || fail "动作清单缺失或泄露密钥名"
-[ "$(use_cli wharf-e2e-mock traffic alice --json | jget 'd == {"obj": {"up": 42}}')" = True ] || fail "流量缺失或泄露了 uuid、subId"
-echo "流量仅返回 obj.up"
+[ "$(use_cli wharf-e2e-mock traffic alice --json | jget 'd == {"obj": {"up": 42}, "auth": "Bearer ***"}')" = True ] || fail "流量字段筛选或认证头脱敏不正确"
+echo "认证头精确匹配，回显已脱敏，流量仅返回 obj.up"
 
 expect_forbidden() {
   local path=$1 code
@@ -341,7 +343,14 @@ expect_forbidden secrets
 expect_forbidden ip-acl/leases
 expect_forbidden plan -d '{}'
 expect_forbidden apply -d "{\"plan_id\":\"$deploy_plan\"}"
+expect_forbidden services/whoami/actions
 expect_forbidden services/whoami/actions/traffic -d '{"args":{"user":"alice"}}'
+
+step "只有 use 且不限服务时，仍不能读取配置、导出、密钥和任务"
+unscoped_use=$(wharf ops token create unscoped-use --perms use --json | jget 'd["token"]')
+for path in services/wharf-e2e-mock export secrets tasks; do
+  use_token="$unscoped_use" expect_forbidden "$path"
+done
 
 step "HTTP 200 但业务失败，写入只发一次"
 before=$(mock_count)
