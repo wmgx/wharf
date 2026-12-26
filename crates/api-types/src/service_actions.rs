@@ -326,6 +326,20 @@ impl ActionSpec {
         "请求应为 GET、POST、PUT 或 PATCH 加以 / 开头的路径",
       ));
     }
+    let mut sample = path.to_string();
+    for name in self.args.keys() {
+      sample = sample.replace(&format!("{{{name}}}"), "_");
+    }
+    if sample.contains(['{', '}']) {
+      return Err(ApiError::invalid(
+        "路径中有未声明的参数或大括号不匹配",
+      ));
+    }
+    if !reqwest::Url::parse(&format!("http://localhost{sample}"))
+      .is_ok_and(|url| url.path() == sample)
+    {
+      return Err(ApiError::invalid("动作路径模板不合法"));
+    }
     Ok((method, path))
   }
 
@@ -357,7 +371,6 @@ impl ActionSpec {
     let mut json = BTreeSet::new();
     let mut form = false;
     let mut files = 0;
-    let mut remaining = path.to_string();
     for (name, arg) in &self.args {
       validate_name("参数", name)?;
       if RESERVED_ARGS.contains(&name.as_str())
@@ -395,7 +408,6 @@ impl ActionSpec {
             "路径参数 {name} 必须是必填的 string 或 int，不能指定 to"
           )));
         }
-        remaining = remaining.replace(&placeholder, "");
         continue;
       }
       let Some((target, field)) = to.filter(|(_, f)| !f.is_empty())
@@ -433,16 +445,17 @@ impl ActionSpec {
         }
       }
     }
-    if remaining.contains(['{', '}']) {
-      return Err(ApiError::invalid(
-        "路径中有未声明的参数或大括号不匹配",
-      ));
-    }
     if positions
       .last()
       .is_some_and(|p| usize::from(*p) != positions.len())
     {
       return Err(ApiError::invalid("位置参数必须连续"));
+    }
+    let last = positions.last().copied();
+    if self.args.values().any(|arg| {
+      arg.repeat && arg.position.is_some() && arg.position != last
+    }) {
+      return Err(ApiError::invalid("只有最后一个位置参数可以重复"));
     }
     if form && (!json.is_empty() || files != 1) {
       return Err(ApiError::invalid(
@@ -470,6 +483,9 @@ fn time_ms(raw: &str, now_ms: i64) -> Option<i64> {
     _ => return raw.parse().ok(),
   };
   let n: i64 = raw[..raw.len() - 1].parse().ok()?;
+  if n < 0 {
+    return None;
+  }
   now_ms.checked_add(n.checked_mul(scale)?)
 }
 
@@ -492,7 +508,7 @@ impl ActionArg {
         ArgType::Bytes => v
           .as_u64()
           .or_else(|| s.parse().ok())
-          .or_else(|| crate::host_ops::parse_workload_bytes(s).ok())
+          .or_else(|| crate::host_ops::parse_bytes(s, true).ok())
           .map(Value::from),
         ArgType::TimeMs => {
           v.as_i64().or_else(|| time_ms(s, now_ms)).map(Value::from)

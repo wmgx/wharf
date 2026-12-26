@@ -44,6 +44,12 @@ fn limited_call() {
     serde_json::from_str::<Value>(&job.body.unwrap()).unwrap(),
     json!({"client":{"total":53687091200_u64},"ids":[3]})
   );
+  let quota = &action.args["quota"];
+  assert_eq!(quota.convert("quota", &json!("1K"), 0).unwrap(), 1024);
+  assert_eq!(
+    quota.convert("quota", &json!("1T"), 0).unwrap(),
+    1_u64 << 40
+  );
   let reply = HttpFetchResult {
     status: Some(200),
     body: json!({"success":true,"obj":[{"up":42,"uuid":"hidden","subId":"hidden"}]}).to_string(),
@@ -86,6 +92,12 @@ fn limited_call() {
 fn reject_traversal_and_application_failure() {
   let set = definition();
   let action = &set.actions["edit"];
+  let expires = &action.args["expires"];
+  assert!(expires.convert("expires", &json!("-30d"), 0).is_err());
+  assert_eq!(
+    expires.convert("expires", &json!("-30"), 0).unwrap(),
+    -30
+  );
   assert!(
     request::build(
       action,
