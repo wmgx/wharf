@@ -1413,6 +1413,8 @@ pub enum TokenScope {
 pub enum Perm {
   /// 极低权限聚合摘要：仅能查看集群纯计数概况（`/api/summary`），不含主机名、服务名、域名或配置详情。
   Summary,
+  /// 使用服务动作，包括获取所绑定面板里任意用户的代理连接地址。admin 也有此权限，exec 不包含此权限。
+  Use,
   /// 查看一切（不含密钥明文）。
   Read,
   /// 生成计划、探测网络、预览导入。
@@ -1430,8 +1432,9 @@ pub enum Perm {
 }
 
 impl Perm {
-  pub const ALL: [Perm; 8] = [
+  pub const ALL: [Perm; 9] = [
     Perm::Summary,
+    Perm::Use,
     Perm::Read,
     Perm::Plan,
     Perm::Apply,
@@ -1444,6 +1447,7 @@ impl Perm {
   pub fn as_str(self) -> &'static str {
     match self {
       Perm::Summary => "summary",
+      Perm::Use => "use",
       Perm::Read => "read",
       Perm::Plan => "plan",
       Perm::Apply => "apply",
@@ -2151,6 +2155,9 @@ pub struct TaskSpec {
   /// 失败和恢复时发通知。
   #[serde(default = "yes")]
   pub notify: bool,
+  /// 连续失败几次后通知；不填时根据调度间隔决定。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub notify_after: Option<u8>,
   /// 关联服务停用时跳过定时执行。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub skip_if_stopped: bool,
@@ -2322,6 +2329,9 @@ pub struct TaskRunView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TaskView {
+  /// 实际采用的连续失败次数。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub effective_notify_after: Option<u8>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub target_server: Option<String>,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2573,6 +2583,10 @@ pub struct AlertMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FiringView {
+  #[serde(default)]
+  pub level: AlertLevel,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub group: Option<String>,
   pub rule: String,
   pub subject: String,
   pub title: String,

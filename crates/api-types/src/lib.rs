@@ -34,6 +34,7 @@ pub mod report;
 pub mod resources;
 pub mod seal;
 pub mod secret_detect;
+pub mod service_actions;
 pub mod service_checks;
 pub mod share_pin;
 pub mod spec;

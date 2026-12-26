@@ -61,7 +61,7 @@ pub enum RouteBanCmd {
     /// 封禁原因说明。
     #[arg(long, default_value = "")]
     reason: String,
-    /// 允许封禁包含当前调用方来源 IP 的网段。
+    /// 允许封禁受管服务器公网 IP、可信代理或当前调用方来源 IP。
     #[arg(long)]
     force: bool,
   },
@@ -75,7 +75,7 @@ pub enum RouteBanCmd {
   /// 按原时长重新启用已停用或已过期的封禁记录。
   Enable {
     id: String,
-    /// 允许封禁包含当前调用方来源 IP 的网段。
+    /// 允许封禁受管服务器公网 IP、可信代理或当前调用方来源 IP。
     #[arg(long)]
     force: bool,
   },

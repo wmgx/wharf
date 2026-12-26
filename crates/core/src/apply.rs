@@ -424,11 +424,14 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
-  if plan
-    .items
-    .iter()
-    .any(|item| item.address.starts_with("egress_proxy/"))
-  {
+  if plan.items.iter().any(|item| {
+    item.address.starts_with("egress_proxy/")
+      || item.address.starts_with("action_set/")
+      || (item.layer == Layer::Config
+        && item.address.starts_with("service/")
+        && item.before.as_ref().and_then(|v| v.get("actions"))
+          != item.after.as_ref().and_then(|v| v.get("actions")))
+  }) {
     crate::auth::require_perm(perms, Perm::Admin)?;
   }
   if plan.service_action.as_ref().is_some_and(|action| {
@@ -1402,6 +1405,27 @@ pub(crate) fn apply_writes_with_key(
     &crate::secret_restrictions::load(tx)?,
   )?;
   desired.validate_against(&current)?;
+  // 动作密钥不看值的版本，但生成计划到落库之间不能被删掉。
+  for (name, row) in &desired.services {
+    if let Some(secret) =
+      crate::secret_policy::action_secret(&row.spec)
+      && current.services.get(name).and_then(|old| {
+        crate::secret_policy::action_secret(&old.spec)
+      }) != Some(secret)
+      && !tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM secrets WHERE name = ?1)",
+          [secret],
+          |r| r.get::<_, bool>(0),
+        )
+        .map_err(sql_err)?
+    {
+      return Err(ApiError::new(
+        ErrorCode::PlanStale,
+        format!("服务 {name} 的动作密钥已删除，请重新生成计划"),
+      ));
+    }
+  }
   crate::variables::validate_removals(&current, &desired)?;
   crate::egress::validate_api_via(
     &current,
@@ -2355,11 +2379,23 @@ async fn run_step_with_dns(
   cancel: &CancellationToken,
   (verify, manual_gateway): (Option<bool>, Option<&str>),
 ) -> Result<(), ApiError> {
+  let _gateway = match step {
+    Step::GatewaySync { gateway, .. }
+    | Step::GatewayDown { gateway, .. } => Some(tokio::select! {
+      biased;
+      _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      guard = state.locks.lock_key("gateway", gateway) => guard,
+    }),
+    _ => None,
+  };
   let mut snap = snapshot::load(&state.db).await?;
   if matches!(step, Step::LinkUp { .. } | Step::GatewaySync { .. }) {
-    snap.reach =
-      crate::link::probe(state, &snap.net(&snap.world), &snap.world)
-        .await;
+    let net = snap.net(&snap.world);
+    snap.reach = tokio::select! {
+      biased;
+      _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
+      reach = crate::link::probe(state, &net, &snap.world) => reach,
+    };
   }
   let world = &snap.world;
   let net = snap.net(world);
@@ -2982,13 +3018,18 @@ async fn run_step_with_dns(
       }
       let server = &gw.spec.server;
       let r = snapshot::gateway_render(world, &net, gateway)?;
-      check_expect(
-        expect.as_deref(),
-        &r.fingerprint(),
-        &format!("网关 {gateway}"),
-      )?;
+      // 旧计划保存的是完整指纹。
+      if let Some(expected) = expect
+        && *expected != r.fingerprint()
+      {
+        check_expect(
+          Some(expected),
+          &r.plan_fingerprint(world, &net, gateway)?,
+          &format!("网关 {gateway}"),
+        )?;
+      }
       if !state.hub.supports_safe_rollback(server) {
-        let observed = state
+        let observed = match state
           .hub
           .call::<Vec<wharf_api_types::agent::ProjectState>>(
             server,
@@ -3001,7 +3042,10 @@ async fn run_step_with_dns(
             cancel,
           )
           .await
-          .ok();
+        {
+          Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+          result => result.ok(),
+        };
         if observed.as_deref().and_then(|p| p.first()).is_none_or(
           |p| {
             p.hash.as_deref() != Some(r.compose_hash.as_str())

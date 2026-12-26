@@ -107,6 +107,7 @@ fn merge_fleets(
       };
     }
     merge!(servers, "服务器");
+    merge!(action_sets, "动作定义");
     merge!(services, "服务");
     merge!(gateways, "网关");
     merge!(edge_apps, "边缘应用");
@@ -273,7 +274,18 @@ pub fn only_services(
       .suggest("wharf service list"),
     );
   }
+  let sets: BTreeSet<_> = fleet
+    .services
+    .iter()
+    .filter(|(name, _)| names.contains(*name))
+    .filter_map(|(_, spec)| spec.actions.as_ref().map(|a| &a.set))
+    .collect();
   Ok(Fleet {
+    action_sets: fleet
+      .action_sets
+      .into_iter()
+      .filter(|(name, _)| sets.contains(name))
+      .collect(),
     services: fleet
       .services
       .into_iter()
@@ -323,6 +335,7 @@ pub fn validate(path: &Path) -> serde_json::Value {
   let (mut errors, mut warnings) = (Vec::new(), Vec::new());
   let names = [
     ("服务器", fleet.servers.keys().collect::<Vec<_>>()),
+    ("动作定义", fleet.action_sets.keys().collect()),
     ("外部出口", fleet.egress_proxies.keys().collect()),
     ("服务", fleet.services.keys().collect()),
     ("网关", fleet.gateways.keys().collect()),
@@ -348,6 +361,25 @@ pub fn validate(path: &Path) -> serde_json::Value {
   }
   // 引用不到：完整状态里是错，局部文件里以控制面为准，只提醒。
   let mut missing = Vec::new();
+  for (name, set) in &fleet.action_sets {
+    if let Err(err) = set.validate() {
+      errors.push(format!("动作定义 {name}：{}", err.message));
+    }
+  }
+  for (name, spec) in &fleet.services {
+    if let Some(binding) = &spec.actions {
+      if let Some(set) = fleet.action_sets.get(&binding.set) {
+        if let Err(err) = set.validate_defaults(&binding.defaults) {
+          errors.push(format!("服务 {name}：{}", err.message));
+        }
+      } else {
+        missing.push(format!(
+          "服务 {name} 的动作定义 {} 文件里没有",
+          binding.set
+        ));
+      }
+    }
+  }
   for (name, proxy) in &fleet.egress_proxies {
     if let Err(err) = proxy.validate() {
       errors.push(format!("外部出口 {name}：{}", err.message));

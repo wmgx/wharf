@@ -70,6 +70,9 @@ pub(crate) fn task_texts(
 fn hit(kind: &str, target: &str, source: &str) -> MissingRef {
   let hint = match kind {
     "server" => format!("wharf server add {target}"),
+    "action_set" => {
+      "先用 wharf plan -f <文件> --partial 登记动作定义".into()
+    }
     "egress_proxy" => "先在出口代理里登记外部出口".into(),
     "gateway" => "wharf gateway list".into(),
     "account" => {
@@ -104,6 +107,7 @@ pub(crate) fn error(
       "secret" => "密钥",
       "var" => "变量",
       "server" => "服务器",
+      "action_set" => "动作定义",
       "egress_proxy" => "外部出口",
       "gateway" => "网关",
       "account" => "应用账号",
@@ -255,6 +259,23 @@ pub(crate) fn collect_plan_missing(
       &source,
       desired.servers.contains_key(&spec.server),
     );
+    if let Some(binding) = &spec.actions {
+      add(
+        "action_set",
+        &binding.set,
+        &format!("{source} actions.set"),
+        desired.action_sets.contains_key(&binding.set),
+      );
+      if let Some(secret) = crate::secret_policy::action_secret(spec)
+      {
+        add(
+          "secret",
+          secret,
+          &format!("{source} actions.secret"),
+          snap.secrets.contains_key(secret),
+        );
+      }
+    }
     for (key, wait) in &spec.wait_for {
       if let Some(dep) = wait.service() {
         let at = format!("{source} wait_for.{key}");

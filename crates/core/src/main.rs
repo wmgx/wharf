@@ -164,6 +164,7 @@ mod security_receipt;
 mod server_images;
 mod server_lifecycle;
 mod server_ports;
+mod service_actions;
 mod service_container;
 mod service_debug;
 mod service_defaults;

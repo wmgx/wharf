@@ -555,6 +555,9 @@ pub(crate) fn from_service(
     }
   });
 
+  if spec.actions.is_some() {
+    ext.warn("配方不包含服务动作绑定，部署后请重新绑定");
+  }
   if !spec.extra_hosts.is_empty() {
     ext.warn("已略过服务 extra_hosts（含集群主机 IP 映射）");
   }

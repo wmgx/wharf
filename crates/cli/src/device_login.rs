@@ -60,7 +60,7 @@ fn parse_requested_perms(
       .map(|p| {
         Perm::parse(&p).ok_or_else(|| {
           ApiError::invalid(format!("未知权限 {p}")).with_hint(
-            "可选权限点：summary、read、plan、apply、confirm、exec、host、admin",
+            "可选权限点：summary、use、read、plan、apply、confirm、exec、host、admin",
           )
         })
       })

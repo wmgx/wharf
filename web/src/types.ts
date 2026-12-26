@@ -99,6 +99,26 @@ export type ServiceDraft = Gen.ServiceDraft;
 
 export type ServiceSpec = Gen.ServiceSpec;
 
+export type ActionArg = Gen.ActionArg;
+export type ActionBinding = Gen.ActionBinding;
+export type ActionSet = Gen.ActionSet;
+export type Effect = Gen.Effect;
+export type ResponseKind = Gen.ResponseKind;
+
+export interface ActionInfo {
+  about: string;
+  effect: Effect;
+  response: ResponseKind;
+  args: Record<string, ActionArg>;
+}
+
+export interface ActionCatalog {
+  name: string;
+  set: string;
+  about: string;
+  actions: Record<string, ActionInfo>;
+}
+
 export type MonitorSpec = Gen.MonitorSpec;
 
 export interface MonitorView {
@@ -411,6 +431,8 @@ export interface BookmarkView {
 }
 
 export type Change =
+  | { op: "upsert_action_set"; name: string; spec: ActionSet }
+  | { op: "remove_action_set"; name: string }
   | { op: "upsert_egress_proxy"; name: string; spec: EgressProxy }
   | { op: "remove_egress_proxy"; name: string }
   | { op: "upsert_var"; name: string; value: string }

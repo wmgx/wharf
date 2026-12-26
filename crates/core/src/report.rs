@@ -503,7 +503,10 @@ fn alert_matches_filter(
     "task" => idx.tasks.contains(s),
     "backup" => idx.services.contains(s) || idx.backups.contains(s),
     "heal" | "auto_update" | "update" => idx.services.contains(s),
-    "exposure" | "unmanaged_container" | "ssh_login" => server(s),
+    "probe_vantage"
+    | "exposure"
+    | "unmanaged_container"
+    | "ssh_login" => server(s),
     "vendor_token_invalid"
     | "external_incident"
     | "login"

@@ -451,6 +451,33 @@ pub(super) const RULES: &[Rule] = &[
     },
   },
   Rule {
+    id: "probe_vantage",
+    name: "控制面自检异常",
+    metric: "probe.vantage",
+    op: Op::Ge,
+    threshold: 1.0,
+    threshold_editable: false,
+    for_n: 3,
+    mode: Mode::Consecutive,
+    recover: None,
+    every: "每 2 分钟一次",
+    period_secs: 120,
+    default_level: AlertLevel::Digest,
+    key: |s| format!("vantage.{s}"),
+    fire: |c| {
+      ev(
+        format!("控制面自检异常（{}）", c.subject),
+        c.detail.to_owned(),
+      )
+    },
+    ok: |c| {
+      ev(
+        "控制面自检恢复".into(),
+        format!("{} 的自检已恢复", c.subject),
+      )
+    },
+  },
+  Rule {
     id: "domain_down",
     name: "域名打不开",
     metric: "probe.ok",

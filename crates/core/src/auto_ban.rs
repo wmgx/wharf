@@ -40,8 +40,8 @@ use crate::{
   db::{self, now_ms, sql_err},
   ip_acl::{
     self, BanWrite, IpBanRule, affected_gateways_for_ban,
-    ip_to_single_cidr, parse_scope_kind, parse_server_ref,
-    refresh_cache_from_conn, sync_gateways, upsert_ban_row,
+    commit_rules, ip_to_single_cidr, parse_scope_kind,
+    parse_server_ref, sync_gateways, upsert_ban_row,
   },
   notify::Event,
   snapshot,
@@ -102,7 +102,7 @@ static LOCKOUT_HISTORY: LazyLock<Mutex<LockoutMap>> =
 /// 防误封上下文：用于判断来源 IP 是否属于受保护地址。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ProtectionContext {
-  pub server_public_ips: BTreeSet<IpAddr>,
+  pub server_public_ips: BTreeMap<IpAddr, String>,
   pub trusted_proxy_nets: Vec<IpNet>,
   pub admin_recent_ips: BTreeSet<IpAddr>,
   pub allow_lease_nets: Vec<IpNet>,
@@ -110,28 +110,47 @@ pub(crate) struct ProtectionContext {
 }
 
 impl ProtectionContext {
+  pub(crate) fn infrastructure(world: &World) -> Self {
+    let observed = ip_acl::observed_server_public_ips();
+    let mut server_public_ips = BTreeMap::new();
+    for (name, server) in &world.servers {
+      for raw in
+        server.settings.public_ip.iter().chain(observed.get(name))
+      {
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+          server_public_ips.insert(ip.to_canonical(), name.clone());
+        }
+      }
+    }
+    Self {
+      server_public_ips,
+      trusted_proxy_nets: crate::source_trust::chain_proxies(),
+      ..Default::default()
+    }
+  }
+
   pub(crate) fn protected_reason(
     &self,
     ip: IpAddr,
-  ) -> Option<&'static str> {
+  ) -> Option<String> {
     let ip = ip.to_canonical();
-    if !crate::source_trust::is_global_unicast(ip) {
-      return Some("内网/组网或保留地址");
+    if let Some(name) = self.server_public_ips.get(&ip) {
+      return Some(format!("受管服务器 {name}"));
     }
-    if self.server_public_ips.contains(&ip) {
-      return Some("受管服务器公网 IP");
+    if !crate::source_trust::is_global_unicast(ip) {
+      return Some("内网/组网或保留地址".into());
     }
     if self.trusted_proxy_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("可信代理网段");
+      return Some("可信代理网段".into());
     }
     if self.admin_recent_ips.contains(&ip) {
-      return Some("近期管理员登录 IP");
+      return Some("近期管理员登录 IP".into());
     }
     if self.allow_lease_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("临时放行租约中");
+      return Some("临时放行租约中".into());
     }
     if self.whitelist_nets.iter().any(|net| net.contains(&ip)) {
-      return Some("自动封禁白名单");
+      return Some("自动封禁白名单".into());
     }
     None
   }
@@ -537,19 +556,7 @@ pub(crate) async fn build_protection_context(
   cfg: &AutoBanConfig,
   now: i64,
 ) -> ProtectionContext {
-  let mut server_pub_map = ip_acl::observed_server_public_ips();
-  for (name, server) in &snap.world.servers {
-    if let Some(ip) = &server.settings.public_ip {
-      server_pub_map.insert(name.clone(), ip.clone());
-    }
-  }
-  let server_public_ips: BTreeSet<IpAddr> = server_pub_map
-    .values()
-    .filter_map(|raw| raw.parse::<IpAddr>().ok())
-    .map(|ip| ip.to_canonical())
-    .collect();
-
-  let trusted_proxy_nets = crate::source_trust::chain_proxies();
+  let infrastructure = ProtectionContext::infrastructure(&snap.world);
   let allow_lease_nets: Vec<IpNet> = ip_acl::cached_snapshot()
     .leases
     .into_iter()
@@ -584,10 +591,10 @@ pub(crate) async fn build_protection_context(
   let mut whitelist_nets = Vec::new();
   for entry in &cfg.whitelist {
     if let Some(server) = parse_server_ref(entry) {
-      if let Some(raw) = server_pub_map.get(server)
-        && let Ok(ip) = raw.parse::<IpAddr>()
-      {
-        whitelist_nets.push(IpNet::from(ip.to_canonical()));
+      for (ip, name) in &infrastructure.server_public_ips {
+        if name == server {
+          whitelist_nets.push(IpNet::from(*ip));
+        }
       }
     } else if let Ok(net) = parse_cidr(entry) {
       whitelist_nets.push(net);
@@ -595,11 +602,10 @@ pub(crate) async fn build_protection_context(
   }
 
   ProtectionContext {
-    server_public_ips,
-    trusted_proxy_nets,
     admin_recent_ips,
     allow_lease_nets,
     whitelist_nets,
+    ..infrastructure
   }
 }
 
@@ -635,9 +641,7 @@ pub(crate) async fn build_offender_ip(
     paths,
     suggested_scope,
     suggested_target,
-    protected_reason: protection
-      .protected_reason(ip)
-      .map(str::to_string),
+    protected_reason: protection.protected_reason(ip),
   })
 }
 
@@ -724,7 +728,6 @@ struct AppliedDecisions {
 
 async fn apply_decisions_core(
   state: &AppState,
-  snap: &snapshot::Snapshot,
   rule_id: &str,
   decisions: Vec<BanDecision>,
   now: i64,
@@ -756,15 +759,14 @@ async fn apply_decisions_core(
 
   let actor = format!("auto:{rule_id}");
   let rule_owned = rule_id.to_string();
-  let filtered_for_db = filtered.clone();
-  let written: Result<Vec<(BanDecision, Option<String>)>, ApiError> =
+  let written =
     state
       .db
       .call(move |c| {
         let tx = c.unchecked_transaction().map_err(sql_err)?;
-        let mut results = Vec::with_capacity(filtered_for_db.len());
+        let mut results = Vec::with_capacity(filtered.len());
         let mut banned_any = false;
-        for d in filtered_for_db {
+        for d in filtered {
           let ban_id = if d.kind == DecisionKind::Ban {
             let expires_at =
               d.ttl_secs.map(|s| now + (s as i64) * 1000);
@@ -815,15 +817,29 @@ async fn apply_decisions_core(
           [now - KEEP_EVENTS_MS],
         )
         .map_err(sql_err)?;
-        if banned_any {
-          refresh_cache_from_conn(&tx)?;
-        }
-        tx.commit().map_err(sql_err)?;
-        Ok(results)
+        let gateways = if banned_any {
+          commit_rules(tx, |world| {
+            results
+              .iter()
+              .filter(|(_, id)| id.is_some())
+              .flat_map(|(d, _)| {
+                affected_gateways_for_ban(
+                  world,
+                  d.scope_kind,
+                  &d.scope_target,
+                )
+              })
+              .collect()
+          })?
+        } else {
+          tx.commit().map_err(sql_err)?;
+          BTreeSet::new()
+        };
+        Ok((results, gateways))
       })
       .await;
 
-  let written = match written {
+  let (written, affected_gateways) = match written {
     Ok(v) => v,
     Err(e) => {
       tracing::warn!("写入自动封禁结果失败：{}", e.message);
@@ -831,7 +847,6 @@ async fn apply_decisions_core(
     }
   };
 
-  let mut affected_gateways = BTreeSet::new();
   let mut actions = Vec::new();
   let mut notice_offenders = Vec::new();
   let mut limit_warning: Option<String> = None;
@@ -839,11 +854,6 @@ async fn apply_decisions_core(
   for (d, ban_id) in &written {
     match d.kind {
       DecisionKind::Ban => {
-        affected_gateways.extend(affected_gateways_for_ban(
-          &snap.world,
-          d.scope_kind,
-          &d.scope_target,
-        ));
         let scope_text = match d.scope_kind {
           IpBanScopeKind::Global => "全局".to_string(),
           IpBanScopeKind::Gateway => {
@@ -969,7 +979,6 @@ async fn apply_decisions_core(
 
 async fn apply_decisions(
   state: &AppState,
-  snap: &snapshot::Snapshot,
   rule_id: &str,
   decisions: Vec<BanDecision>,
   now: i64,
@@ -978,7 +987,6 @@ async fn apply_decisions(
 ) -> Vec<AlertAutoAction> {
   let applied = apply_decisions_core(
     state,
-    snap,
     rule_id,
     decisions,
     now,
@@ -1053,7 +1061,6 @@ pub(crate) async fn evaluate_401_from_alert(
   });
   apply_decisions_core(
     state,
-    snap,
     RULE_HTTP_401_403,
     decisions,
     now,
@@ -1118,6 +1125,7 @@ pub(crate) async fn on_login_lockout(
   let caddy_routes = managed_caddy_routes(&snap.world);
   let existing = ip_acl::cached_snapshot().bans;
   let summary = AccessIpSummary {
+    protected_reason: None,
     ip: ip.to_string(),
     matched: hits,
     total: hits,
@@ -1138,7 +1146,6 @@ pub(crate) async fn on_login_lockout(
   });
   apply_decisions_core(
     state,
-    snap,
     RULE_LOGIN_LOCKOUT,
     decisions,
     now,
@@ -1184,6 +1191,7 @@ pub(crate) async fn sweep_once(
     let summaries = crate::access_logs::summarize_online_caddy_ips(
       state,
       &snap,
+      None,
       Some(vec![(401, 401), (403, 403)]),
       false,
       since,
@@ -1208,7 +1216,6 @@ pub(crate) async fn sweep_once(
       });
       apply_decisions(
         state,
-        &snap,
         RULE_HTTP_401_403,
         decisions,
         now,
@@ -1227,6 +1234,7 @@ pub(crate) async fn sweep_once(
     let summaries = crate::access_logs::summarize_online_caddy_ips(
       state,
       &snap,
+      None,
       None,
       true,
       since,
@@ -1251,7 +1259,6 @@ pub(crate) async fn sweep_once(
       });
       apply_decisions(
         state,
-        &snap,
         RULE_SCANNER,
         decisions,
         now,
@@ -1389,7 +1396,7 @@ pub async fn add_whitelist_api(
     .map(|v| v.trim().to_string())
     .filter(|v| !v.is_empty());
 
-  let removed_scope: Option<(IpBanScopeKind, String)> = s
+  let affected = s
     .db
     .call(move |c| {
       let tx = c.unchecked_transaction().map_err(sql_err)?;
@@ -1418,7 +1425,6 @@ pub async fn add_whitelist_api(
             params![&id, now_ms()],
           )
           .map_err(sql_err)?;
-          refresh_cache_from_conn(&tx)?;
           Some((parse_scope_kind(&kind_str), target))
         } else {
           None
@@ -1426,15 +1432,19 @@ pub async fn add_whitelist_api(
       } else {
         None
       };
-      tx.commit().map_err(sql_err)?;
-      Ok(removed)
+      if let Some((kind, target)) = removed {
+        commit_rules(tx, |world| {
+          affected_gateways_for_ban(world, kind, &target)
+        })
+      } else {
+        tx.commit().map_err(sql_err)?;
+        Ok(BTreeSet::new())
+      }
     })
     .await?;
-
-  if let Some((kind, target)) = removed_scope {
-    let affected =
-      affected_gateways_for_ban(&snap.world, kind, &target);
-    let _ = sync_gateways(&s, &affected).await;
+  let sync = sync_gateways(&s, &affected).await;
+  for w in sync.sync_warnings {
+    tracing::warn!("白名单解封同步网关：{w}");
   }
   Ok(Json(build_view(&s).await?))
 }
@@ -1468,6 +1478,7 @@ mod tests {
     hosts: &[(&str, usize)],
   ) -> AccessIpSummary {
     AccessIpSummary {
+      protected_reason: None,
       ip: ip.into(),
       matched,
       total,
@@ -1590,7 +1601,6 @@ mod tests {
     let _lock = crate::rules::tests::TEST_LOCK.lock().await;
     crate::rules::tests::reset_memory();
     let state = crate::rules::tests::test_state();
-    let snap = snapshot::load(&state.db).await.unwrap();
     let now = now_ms();
     let decision = BanDecision {
       kind: DecisionKind::Ban,
@@ -1607,7 +1617,6 @@ mod tests {
     };
     let actions = apply_decisions(
       &state,
-      &snap,
       RULE_HTTP_401_403,
       vec![decision],
       now,

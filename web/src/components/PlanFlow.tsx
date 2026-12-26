@@ -24,29 +24,12 @@ import {
   type ForceRemove,
   type PlanReqBody,
 } from "@/lib/planFlowState";
+import { PLAN_ACTION_META, PLAN_LAYER_LABELS, formatPlanAddress } from "@/lib/planDisplay";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, PlanItem, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, PlanDetail, ProtectionPlan, Run, ServiceAction, StepStatus, UndoStatusView } from "@/types";
 import type { FieldChange } from "@/types.gen";
 import { ErrorNote, Notice } from "./common";
-
-const ACTION: Record<PlanItem["action"], { text: string; cls: string }> = {
-  create: { text: "新建", cls: "text-success" },
-  update: { text: "修改", cls: "text-warning" },
-  delete: { text: "删除", cls: "text-destructive" },
-  adopt: { text: "接管", cls: "text-muted-foreground" },
-};
-
-const LAYER: Record<string, string> = {
-  config: "配置",
-  cloud: "云服务器",
-  volume: "数据卷",
-  container: "容器",
-  gateway: "入口",
-  dns: "DNS",
-  tunnel: "隧道",
-  edge: "边缘",
-};
 
 const IMPACT: Record<string, { text: string; cls: string }> = {
   restart: { text: "重启", cls: "bg-warning/10 text-warning" },
@@ -818,7 +801,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
           <div className="rounded-lg border divide-y bg-card text-xs">
             {notes.map((n) => (
               <div key={n.address} className="px-3 py-2 space-y-0.5">
-                <div className="font-mono text-[11px] text-muted-foreground">{n.address}</div>
+                <div className="font-mono text-[11px] text-muted-foreground" title={n.address}>{formatPlanAddress(n.address)}</div>
                 <div className="text-foreground whitespace-pre-wrap break-words">{n.note}</div>
               </div>
             ))}
@@ -832,11 +815,11 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
         <div className="divide-y rounded-lg border">
           {plan.items.map((it) => (
             <div className="grid grid-cols-[44px_1fr_auto] items-center gap-3 px-3.5 py-2.5" key={it.id}>
-              <span className={cn("text-xs font-medium", ACTION[it.action].cls)}>{ACTION[it.action].text}</span>
+              <span className={cn("text-xs font-medium", PLAN_ACTION_META[it.action].cls)}>{PLAN_ACTION_META[it.action].text}</span>
               <div className="min-w-0">
-                <div className="truncate font-mono text-xs">
-                  {it.address}
-                  <span className="ml-2 font-sans text-xs text-muted-foreground">{LAYER[it.layer] ?? it.layer}</span>
+                <div className="truncate font-mono text-xs" title={it.address}>
+                  {formatPlanAddress(it.address)}
+                  <span className="ml-2 font-sans text-xs text-muted-foreground">{PLAN_LAYER_LABELS[it.layer] ?? it.layer}</span>
                 </div>
                 <div className="text-xs text-muted-foreground">{it.reason}</div>
                 {(it.changes?.length ?? 0) > 0 && <Changes changes={it.changes!} />}
@@ -865,7 +848,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                 <div key={a}>
                   <label className="flex cursor-pointer items-center gap-2.5 text-sm">
                     <Checkbox checked={confirmed.has(a)} onCheckedChange={() => toggle(a)} />
-                    <span className="font-mono text-xs">{a}</span>
+                    <span className="font-mono text-xs" title={a}>{formatPlanAddress(a)}</span>
                     <span className="text-xs text-muted-foreground">
                       {[...new Set(items.flatMap((i) => (i.impacts ?? []).map((k) => IMPACT[k]?.text)))].filter(Boolean).join("、")}
                     </span>
@@ -874,7 +857,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                     <ul className="ml-6 mt-1 text-xs text-muted-foreground">
                       {affected.dependents?.map((dep) => (
                         <li key={JSON.stringify([dep.address, dep.kind, dep.field])}>
-                          <span className="font-mono">{dep.address}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}
+                          <span className="font-mono" title={dep.address}>{formatPlanAddress(dep.address)}</span> {dep.field} · {DEPENDENT_STATUS[dep.disposition]}
                         </li>
                       ))}
                       {!!affected.hidden_dependents && <li>{affected.hidden_dependents} 项不可见</li>}
@@ -922,7 +905,7 @@ function Changes({ changes }: { changes: FieldChange[] }) {
 }
 
 function show(v: unknown): string {
-  if (v === undefined || v === null) return "（无）";
+  if (v === undefined || v === null || v === "") return "（无）";
   return typeof v === "string" ? v : JSON.stringify(v);
 }
 

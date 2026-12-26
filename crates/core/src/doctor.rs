@@ -3,7 +3,7 @@
 //! 每层独立检查，第一个不通的就是要先看的地方。
 
 use std::{
-  collections::BTreeSet,
+  collections::{BTreeMap, BTreeSet},
   net::{IpAddr, SocketAddr},
   sync::Arc,
   time::Duration,
@@ -95,13 +95,13 @@ pub async fn doctor(
     .flatten();
   let report = if all {
     let (mut report, vendors) = tokio::try_join!(
-      run(&s, &scope, true, None),
+      run(&s, &scope, None, None),
       crate::vendor_checks::checks(&s),
     )?;
     report.vendors = vendors;
     report
   } else {
-    run(&s, &scope, true, Some(&auth)).await?
+    run(&s, &scope, None, Some(&auth)).await?
   };
   let report = if let Some(write) = write {
     tokio::spawn(async move {
@@ -165,15 +165,14 @@ const TICK: Duration = Duration::from_secs(120);
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(FIRST_TICK).await;
+    let mut missed = BTreeMap::new();
     loop {
+      let next = tokio::time::Instant::now() + TICK;
       if !state.core_move.frozen() {
-        match run(&state, &DoctorScope::All, false, None).await {
+        match run(&state, &DoctorScope::All, Some(&mut missed), None)
+          .await
+        {
           Ok(report) => {
-            if let Some(_write) =
-              state.core_move.background_write("巡检")
-            {
-              crate::probe::observe(&state, &report).await;
-            }
             remember(report);
             crate::core_status::record_loop("doctor", true, None);
           }
@@ -187,7 +186,7 @@ pub fn spawn(state: Arc<AppState>) {
           }
         }
       }
-      tokio::time::sleep(TICK).await;
+      tokio::time::sleep_until(next).await;
     }
   });
 }
@@ -384,9 +383,12 @@ fn selection(
 pub(crate) async fn run(
   s: &AppState,
   scope: &DoctorScope,
-  manual: bool,
+  missed: Option<&mut BTreeMap<String, u8>>,
   auth: Option<&Auth>,
 ) -> Result<DoctorReport, ApiError> {
+  let manual = missed.is_none();
+  let deadline =
+    tokio::time::Instant::now() + TICK - Duration::from_secs(10);
   let snap = snapshot::load(&s.db).await?;
   let mut selected = selection(&snap, scope, auth)?;
   if !manual {
@@ -499,6 +501,15 @@ pub(crate) async fn run(
       &snap.world,
       &mut report,
     );
+  }
+  if let Some(missed) = missed
+    && matches!(scope, DoctorScope::All)
+    && let Some(_write) = s.core_move.background_write("巡检")
+  {
+    let urls = clients.failed_urls.into_inner().unwrap_or_default();
+    let result =
+      crate::probe::recheck(s, &net, urls, deadline, missed).await;
+    crate::probe::observe(s, &report, &snap, &result).await;
   }
   Ok(report)
 }
@@ -644,6 +655,8 @@ fn servers(
 }
 
 struct Clients {
+  // 仅记录收到响应头前失败的请求，保留实际探测路径，不从错误文案猜测。
+  failed_urls: std::sync::Mutex<BTreeMap<String, String>>,
   direct: reqwest::Client,
   internal: reqwest::Client,
   egress:
@@ -672,6 +685,7 @@ impl Clients {
       Some((name.to_owned(), client, route))
     });
     Ok(Self {
+      failed_urls: Default::default(),
       direct: builder().build().map_err(failed)?,
       internal: builder()
         .danger_accept_invalid_certs(true)
@@ -1128,13 +1142,18 @@ impl RouteChecks<'_> {
     let response = match result {
       Ok(r) => r,
       Err(e) => {
+        let builder = e.is_builder();
+        let detail = error_chain(&e.without_url());
+        if !self.manual && !builder && !certificate_error(&detail) {
+          self
+            .clients
+            .failed_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(subject.to_string(), url.to_string());
+        }
         return (
-          check(
-            layer,
-            subject,
-            CheckStatus::Bad,
-            error_chain(&e.without_url()),
-          ),
+          check(layer, subject, CheckStatus::Bad, detail),
           None,
           false,
         );
@@ -1451,6 +1470,11 @@ async fn dns(
   } else {
     check("dns", host, CheckStatus::Ok, format!("解析到 {shown}"))
   }
+}
+
+// TLS 握手时断连也可能是本机被封，只有证书校验失败直接按域名故障处理。
+pub(crate) fn certificate_error(detail: &str) -> bool {
+  detail.to_ascii_lowercase().contains("certificate")
 }
 
 /// reqwest 的错误信息在 source 链里（证书、连接拒绝等）。

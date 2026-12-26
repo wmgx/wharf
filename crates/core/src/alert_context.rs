@@ -7,7 +7,9 @@ use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   agent::{AgentOp, ContainerProcRow, ServiceTopResult},
-  view::{AlertMeta, AlertOffenderIp, AutoBanScopePolicy},
+  view::{
+    AlertMeta, AlertOffenderIp, AutoBanMode, AutoBanScopePolicy,
+  },
 };
 
 use crate::{db, notify::Event, snapshot, state::AppState};
@@ -167,15 +169,17 @@ async fn enrich_route_offenders(
     vec![(401, 401), (403, 403)]
   };
   let since = Utc::now() - TimeDelta::minutes(5);
-  let summaries = crate::access_logs::summarize_online_caddy_ips(
-    state,
-    &snap,
-    Some(status_ranges),
-    false,
-    since,
-    Duration::from_secs(6),
-  )
-  .await;
+  let fetch = |filter| {
+    crate::access_logs::summarize_online_caddy_ips(
+      state,
+      &snap,
+      filter,
+      Some(status_ranges.clone()),
+      false,
+      since,
+      Duration::from_secs(6),
+    )
+  };
   let gateway = snap
     .world
     .routes
@@ -187,6 +191,15 @@ async fn enrich_route_offenders(
     .call(|c| crate::auto_ban::load_config_from_conn(c))
     .await
     .unwrap_or_default();
+  // 分级前先按域名过滤日志，自动封禁仍使用跨域名统计。
+  let filter = (rule == "route_401_403_surge").then_some(host);
+  let (summaries, global) = if filter.is_some()
+    && cfg.http_401_403.mode != AutoBanMode::Off
+  {
+    tokio::join!(fetch(filter), fetch(None))
+  } else {
+    (fetch(filter).await, Vec::new())
+  };
   let protection = crate::auto_ban::build_protection_context(
     state, &snap, &cfg, now,
   )
@@ -221,27 +234,43 @@ async fn enrich_route_offenders(
       count: row.matched,
       total: row.total,
       hosts,
-      paths: row.sample_paths.iter().take(3).cloned().collect(),
+      paths: {
+        let mut seen = std::collections::BTreeSet::new();
+        row
+          .sample_paths
+          .iter()
+          .filter(|p| {
+            seen.insert(
+              p.split_once(' ').map_or(p.as_str(), |(_, path)| path),
+            )
+          })
+          .take(3)
+          .cloned()
+          .collect()
+      },
       suggested_scope,
       suggested_target,
-      protected_reason: protection
-        .protected_reason(ip)
-        .map(str::to_string),
+      protected_reason: protection.protected_reason(ip),
     });
-    if offenders.len() >= 10 {
-      break;
-    }
   }
+  // 先看完所有来源，再截取展示条目，避免漏掉排行靠后的集中请求。
+  if rule == "route_401_403_surge"
+    && let Some(i) =
+      offenders.iter().position(crate::rules::suspect_source)
+    && i >= 10
+  {
+    offenders.swap(9, i);
+  }
+  offenders.truncate(10);
 
-  let auto_actions =
-    if rule == "route_401_403_surge" && !summaries.is_empty() {
-      crate::auto_ban::evaluate_401_from_alert(
-        state, &snap, &summaries, now,
-      )
-      .await
-    } else {
-      Vec::new()
-    };
+  let auto_actions = if !global.is_empty() {
+    crate::auto_ban::evaluate_401_from_alert(
+      state, &snap, &global, now,
+    )
+    .await
+  } else {
+    Vec::new()
+  };
 
   if !offenders.is_empty() {
     event.body.push_str("\n来源 IP 排行（近 5 分钟）：");
@@ -553,9 +582,13 @@ fn page_path(rule: &str, subject: Option<&str>) -> String {
   };
   let name = urlencoding::encode(subject);
   match rule {
-    "server_offline" | "host_cpu_high" | "host_mem_high"
-    | "host_swap_high" | "host_swap_thrash" | "inode_high"
-    | "agent_mem_high" | "clock_skew" | "traffic_quota" => {
+    "probe_vantage" if subject == crate::probe::UNKNOWN_CORE => {
+      "/inbox".into()
+    }
+    "probe_vantage" | "server_offline" | "host_cpu_high"
+    | "host_mem_high" | "host_swap_high" | "host_swap_thrash"
+    | "inode_high" | "agent_mem_high" | "clock_skew"
+    | "traffic_quota" => {
       format!("/servers/{name}")
     }
     "disk_forecast" => format!("/servers/{name}?tab=disk"),

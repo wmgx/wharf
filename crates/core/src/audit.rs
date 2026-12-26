@@ -148,7 +148,14 @@ pub async fn layer(
   let method = req.method().clone();
   let path = req.uri().path().to_string();
   let started = Instant::now();
-  let reason = reason(&req);
+  // 动作记录只保留身份、服务、动作和结果，忽略自由填写的原因。
+  let reason = if path.starts_with("/api/services/")
+    && path.contains("/actions/")
+  {
+    None
+  } else {
+    reason(&req)
+  };
   let source = req
     .extensions()
     .get::<ConnectInfo<std::net::SocketAddr>>()

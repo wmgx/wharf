@@ -133,11 +133,16 @@ async fn build_view(
     })
     .collect();
   let history = store::history(state).await;
+  let world = suppress::load_world(state).await;
   let mut alerts = with(|m| {
     let firing = m
       .firing
       .iter()
       .map(|((rule, subject), f)| FiringView {
+        level: super::firing_level(m, rule, subject, f),
+        group: world
+          .as_ref()
+          .and_then(|w| super::domain_group(w, rule, subject)),
         rule: rule.clone(),
         subject: subject.clone(),
         title: f.title.clone(),
@@ -177,11 +182,12 @@ async fn build_view(
     }
   });
   if let Some(allowed) = allowed {
-    let snap = crate::snapshot::load(&state.db).await?;
+    let world = world
+      .ok_or_else(|| ApiError::internal("加载告警作用域失败"))?;
     let tasks = scoped_tasks(state, allowed).await?;
     crate::scope_filter::filter_alerts(
       allowed,
-      &snap.world,
+      &world,
       &mut alerts,
       &tasks,
     );
@@ -454,7 +460,9 @@ pub async fn patch(
     o.for_n = rule.filter(|r| r.for_n != n).map(|_| n);
   }
   if let Some(lvl) = p.level {
-    o.level = (lvl != default_level(&id)).then_some(lvl);
+    o.level = (id == "route_401_403_surge"
+      || lvl != default_level(&id))
+    .then_some(lvl);
   }
   if let Some(m) = p.mute_minutes {
     o.muted_until = (m > 0).then(|| now_ms() + i64::from(m) * 60_000);

@@ -481,7 +481,16 @@ async fn pipe_verified(
       }
     }
   }
+  drop(ws);
   let _ = tx.shutdown().await;
+  if up_open {
+    // 先让本地 HTTP 客户端读完提前返回的响应，再关闭仍有上传数据的读端。
+    let _ = tokio::time::timeout(
+      drain,
+      tokio::io::copy(&mut rx, &mut tokio::io::sink()),
+    )
+    .await;
+  }
   Ok(())
 }
 

@@ -393,7 +393,9 @@ fn read_when_no_args(command: &str) -> bool {
     command,
     "defaults"
       | "service auto-update"
+      | "service actions"
       | "service monitor"
+      | "x"
       | "service limits"
       | "service port-check"
       | "service heartbeat"
@@ -459,6 +461,8 @@ fn effect(
   cmd: &clap::Command,
 ) -> (&'static str, &'static [&'static str]) {
   match command {
+    "x" => return ("direct", &["use"]),
+    "service actions" => return ("plan", &["plan", "admin"]),
     "backup maintenance" => return ("read", &["read"]),
     "backup check" => return ("direct", &["read", "plan"]),
     "backup migrate" => return ("direct", &["admin"]),
@@ -746,6 +750,8 @@ fn effect(
 
 fn returns(command: &str) -> Option<&'static str> {
   Some(match command {
+    "x" => "action_list",
+    "service actions" => "plan",
     "export" => "fleet",
     "data pull" => "data-pull-summary",
     "data push" => "data-push-plan",
@@ -946,9 +952,10 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
         return false;
       }
       let has = |perm: &Value| {
-        me["perms"]
-          .as_array()
-          .is_some_and(|perms| perms.contains(perm))
+        me["perms"].as_array().is_some_and(|perms| {
+          perms.contains(perm)
+            || (perm == "use" && perms.iter().any(|p| p == "admin"))
+        })
       };
       if command["perms"]
         .as_array()

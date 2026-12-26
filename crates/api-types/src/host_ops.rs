@@ -563,6 +563,13 @@ pub struct CapacityView {
 
 /// 解析容量大小字符串（如 `512m`、`1.5g`、`2gib`），返回字节数。
 pub fn parse_workload_bytes(raw: &str) -> Result<u64, ApiError> {
+  parse_bytes(raw, false)
+}
+
+pub(crate) fn parse_bytes(
+  raw: &str,
+  allow_kib_tib: bool,
+) -> Result<u64, ApiError> {
   let input = raw.trim().to_ascii_lowercase();
   let invalid = || {
     ApiError::new(
@@ -576,8 +583,10 @@ pub fn parse_workload_bytes(raw: &str) -> Result<u64, ApiError> {
     .ok_or_else(invalid)?;
   let (number, unit) = input.split_at(split);
   let scale: f64 = match unit {
+    "k" | "kb" | "kib" if allow_kib_tib => (1_u64 << 10) as f64,
     "m" | "mb" | "mib" => (1_u64 << 20) as f64,
     "g" | "gb" | "gib" => (1_u64 << 30) as f64,
+    "t" | "tb" | "tib" if allow_kib_tib => (1_u64 << 40) as f64,
     _ => return Err(invalid()),
   };
   if number.is_empty() {

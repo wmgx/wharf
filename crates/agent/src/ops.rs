@@ -666,6 +666,9 @@ impl Ops {
         result = crate::probe::alpine_secdb(&release, proxy.as_deref()) => to_value(result?),
         _ = ctx.cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled, "已取消")),
       },
+      AgentOp::HttpStream(_) => {
+        Err(ApiError::internal("文件动作须通过当前连接处理"))
+      }
       AgentOp::HttpFetch(job) => {
         tokio::select! {
           result = crate::probe::fetch(job) => to_value(result),

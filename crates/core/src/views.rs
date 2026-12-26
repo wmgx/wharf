@@ -1178,6 +1178,11 @@ pub fn export_with_tasks(
   tasks: &[(String, TaskSpec, i64)],
 ) -> Fleet {
   Fleet {
+    action_sets: world
+      .action_sets
+      .iter()
+      .map(|(n, r)| (n.clone(), r.spec.clone()))
+      .collect(),
     egress_proxies: world
       .egress_proxies
       .iter()
@@ -1554,6 +1559,7 @@ mod tests {
           timeout_secs: 600,
           enabled: true,
           notify: true,
+          notify_after: None,
           skip_if_stopped: false,
           catch_up_mins: None,
           artifacts_max_mb: None,
@@ -1581,6 +1587,7 @@ mod tests {
           timeout_secs: 600,
           enabled: true,
           notify: true,
+          notify_after: None,
           skip_if_stopped: false,
           catch_up_mins: None,
           artifacts_max_mb: None,
@@ -1612,6 +1619,7 @@ mod tests {
           timeout_secs: 600,
           enabled: true,
           notify: true,
+          notify_after: None,
           skip_if_stopped: false,
           catch_up_mins: None,
           artifacts_max_mb: None,
@@ -1638,6 +1646,7 @@ mod tests {
           timeout_secs: 600,
           enabled: true,
           notify: true,
+          notify_after: None,
           skip_if_stopped: false,
           catch_up_mins: None,
           artifacts_max_mb: None,

@@ -155,6 +155,9 @@ pub struct AddArgs {
   /// 失败时不通知。
   #[arg(long)]
   no_notify: bool,
+  /// 连续失败几次后通知（1～10）。
+  #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+  notify_after: Option<u8>,
   #[arg(long, conflicts_with = "no_use_egress")]
   use_egress: bool,
   #[arg(long)]
@@ -320,6 +323,9 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
       "{}",
       serde_json::to_string_pretty(&t.spec).unwrap_or_default()
     );
+    if let Some(n) = t.effective_notify_after {
+      println!("失败通知阈值：连续 {n} 次");
+    }
     if let Some(server) = &t.target_server {
       println!("执行服务器：{server}");
     } else if t.migrating {
@@ -561,6 +567,7 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
     timeout_secs: a.timeout,
     enabled: !a.disabled,
     notify: !a.no_notify,
+    notify_after: a.notify_after,
     use_egress: a.use_egress && !a.no_use_egress,
     skip_if_stopped: a.skip_if_stopped,
     catch_up_mins: a.catch_up,

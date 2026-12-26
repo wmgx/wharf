@@ -194,6 +194,8 @@ pub enum AgentMsg {
     service_repair: bool,
     #[serde(default)]
     data_ops: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    http_stream: bool,
     #[serde(default)]
     safe_backup: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -808,6 +810,8 @@ pub enum AgentOp {
   },
   /// 代登录请求，不记录请求和应答内容。
   HttpFetch(HttpFetch),
+  /// 本机应用的流式请求，会话只在当前连接有效。
+  HttpStream(HttpStreamOp),
   AlpineSecDb {
     release: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1533,4 +1537,47 @@ pub struct TrustCoreKeyJob {
   pub alt: Option<String>,
   #[serde(default)]
   pub reconnect: bool,
+}
+
+/// HttpFetch 和 HttpStream 都用这个错误表示尚未向应用发出请求。
+pub const HTTP_CONNECT_FAILED: &str = "连不上应用端口";
+pub const HTTP_STREAM_CHUNK: usize = 1 << 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum HttpStreamOp {
+  Open {
+    id: u64,
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body_len: u64,
+  },
+  Write {
+    id: u64,
+    data: String,
+  },
+  Head {
+    id: u64,
+  },
+  Read {
+    id: u64,
+  },
+  Close {
+    id: u64,
+  },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HttpStreamHead {
+  pub status: u16,
+  pub length: Option<u64>,
+  pub disposition: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HttpStreamChunk {
+  pub done: bool,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub data: String,
 }

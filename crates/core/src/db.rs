@@ -418,6 +418,7 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::sso_users::MIGRATION,
   crate::ip_acl::SOFT_DISABLE_MIGRATION,
   crate::notify_targets::MIGRATION,
+  "CREATE TABLE ip_acl_pending (gateway TEXT PRIMARY KEY, revision TEXT NOT NULL);",
 ];
 
 const P24_5_MIGRATION: &str = r#"

@@ -1,7 +1,7 @@
 use std::{
   collections::{BTreeMap, BTreeSet, VecDeque},
   path::PathBuf,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Weak},
   time::Duration,
 };
 
@@ -52,8 +52,12 @@ struct Waiter {
   enqueued_at_ms: i64,
 }
 
+type KeyLocks =
+  BTreeMap<(&'static str, String), Weak<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 struct LockState {
+  keyed: KeyLocks,
   next: u64,
   next_waiter: u64,
   silence: Windows,
@@ -244,6 +248,27 @@ impl Drop for WaiterGuard {
 }
 
 impl OpLocks {
+  // 在操作锁之后、读取快照之前获取。只持有一个键，不带着同步锁等待。
+  pub(crate) async fn lock_key(
+    &self,
+    kind: &'static str,
+    name: &str,
+  ) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+      let mut state =
+        self.state.lock().unwrap_or_else(|p| p.into_inner());
+      state.keyed.retain(|_, weak| weak.strong_count() > 0);
+      let slot =
+        state.keyed.entry((kind, name.to_owned())).or_default();
+      slot.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
+      })
+    };
+    lock.lock_owned().await
+  }
+
   pub(crate) fn has_alert_windows(&self, now: i64) -> bool {
     self
       .state

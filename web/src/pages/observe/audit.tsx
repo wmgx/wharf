@@ -11,23 +11,11 @@ import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { AUDIT_KIND_LABELS } from "@/lib/planDisplay";
 import type { AuditEntry, ShellLog } from "@/types";
 
 type AuditSub = "control" | "shell";
 const PAGE_DEFAULT = 50;
-
-const KIND_LABELS: Record<string, string> = {
-  "": "全部类别",
-  apply: "执行计划",
-  service: "服务",
-  server: "服务器",
-  secret: "密钥",
-  route: "域名",
-  gateway: "网关",
-  task: "定时任务",
-  login: "登录与安全",
-  system: "系统",
-};
 
 function fmtTimeMs(ms: number): string {
   return new Date(ms).toLocaleString("zh-CN", {
@@ -98,7 +86,7 @@ export function ObserveAuditPanel() {
       const ok = r.status == null || r.status < 400;
       if (failedOnly && ok) return false;
       if (!q) return true;
-      return `${r.actor} ${r.method} ${r.path} ${r.detail ?? ""} ${r.kind}`
+      return `${r.actor} ${r.method} ${r.path} ${r.detail ?? ""} ${r.kind} ${AUDIT_KIND_LABELS[r.kind] ?? ""}`
         .toLowerCase()
         .includes(q);
     });
@@ -138,7 +126,7 @@ export function ObserveAuditPanel() {
               value={kind || "__all__"}
               onValueChange={(v) => changeKind(v === "__all__" ? "" : v)}
               className="w-32"
-              options={Object.entries(KIND_LABELS).map(([k, label]) => ({
+              options={Object.entries(AUDIT_KIND_LABELS).map(([k, label]) => ({
                 value: k || "__all__",
                 label,
               }))}
@@ -193,7 +181,7 @@ export function ObserveAuditPanel() {
                 key: "kind",
                 header: "类别",
                 show: "hidden lg:table-cell",
-                cell: (r) => <span className="text-muted-foreground">{KIND_LABELS[r.kind] ?? r.kind}</span>,
+                cell: (r) => <span className="text-muted-foreground">{AUDIT_KIND_LABELS[r.kind] ?? r.kind}</span>,
               },
               {
                 key: "status",

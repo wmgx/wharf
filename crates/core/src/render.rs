@@ -2322,6 +2322,7 @@ pub struct BearerGate {
 /// 一条 Caddy 站点：hostname → 上游。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Site {
+  pub core_route: bool,
   pub gate: Option<Gate>,
   pub bearer: Option<BearerGate>,
   pub hostname: String,
@@ -3445,6 +3446,7 @@ mod tests {
       backup: None,
       stopped: false,
       monitor: None,
+      actions: None,
       start_timeout_secs: None,
       log_alerts: vec![],
       port_checks: Default::default(),

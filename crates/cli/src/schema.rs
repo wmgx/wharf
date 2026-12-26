@@ -163,6 +163,12 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(Vec<wharf_api_types::resources::LimitSuggestion>),
     ),
     ("service_action", schema_for!(plan::ServiceAction)),
+    (
+      "action_list",
+      schema_for!(
+        Vec<wharf_api_types::service_actions::ActionListItem>
+      ),
+    ),
     ("gateway_view", schema_for!(view::GatewayView)),
     ("route_view", schema_for!(view::RouteView)),
     ("ip_ban", schema_for!(view::IpBanView)),

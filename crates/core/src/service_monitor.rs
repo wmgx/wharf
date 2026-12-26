@@ -164,6 +164,7 @@ pub fn config_only(old: &ServiceRow, new: &ServiceRow) -> bool {
     .clone_from(&old.spec.restart_schedule);
   stripped.spec.extra_logs.clone_from(&old.spec.extra_logs);
   stripped.spec.tags.clone_from(&old.spec.tags);
+  stripped.spec.actions.clone_from(&old.spec.actions);
   stripped
     .spec
     .display_name

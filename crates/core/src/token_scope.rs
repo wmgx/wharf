@@ -124,7 +124,7 @@ pub fn check_service_scope(
   let path: Vec<_> = path.split('/').collect();
   match *method {
     Method::GET | Method::HEAD => match path.as_slice() {
-      ["", "api", "whoami" | "version"]
+      ["", "api", "whoami" | "version" | "actions"]
       | ["", "api", "uploads", _] => true,
       ["", "api", "services", name, ..] => {
         contains_service(services, name)
@@ -367,22 +367,58 @@ pub fn check_plan_scope(
   }
 }
 
+/// 撤销也会构造 PlanRequest，不经过 HTTP 的请求预检。
+pub(crate) fn changes_actions(
+  current: &World,
+  req: &PlanRequest,
+) -> bool {
+  let binding = |name: &str| {
+    current
+      .services
+      .get(name)
+      .and_then(|r| r.spec.actions.as_ref())
+  };
+  req.changes.iter().any(|change| match change {
+    Change::UpsertActionSet { .. }
+    | Change::RemoveActionSet { .. } => true,
+    Change::UpsertService { name, spec, .. } => {
+      binding(name) != spec.actions.as_ref()
+    }
+    Change::RemoveService { name, .. } => binding(name).is_some(),
+    _ => false,
+  }) || req.fleet.iter().chain(req.partial.iter()).any(|fleet| {
+    !fleet.action_sets.is_empty()
+      || fleet
+        .services
+        .iter()
+        .any(|(name, spec)| binding(name) != spec.actions.as_ref())
+  }) || req.fleet.as_ref().is_some_and(|fleet| {
+    !current.action_sets.is_empty()
+      || current.services.iter().any(|(name, row)| {
+        row.spec.actions.is_some()
+          && !fleet.services.contains_key(name)
+      })
+  })
+}
+
 pub fn require_plan_request(
   auth: &Auth,
   current: &World,
   req: &PlanRequest,
 ) -> Result<(), ApiError> {
-  if req.changes.iter().any(|change| {
-    matches!(
-      change,
-      Change::UpsertEgressProxy { .. }
-        | Change::RemoveEgressProxy { .. }
-    )
-  }) || req
-    .fleet
-    .iter()
-    .chain(req.partial.iter())
-    .any(|fleet| !fleet.egress_proxies.is_empty())
+  if changes_actions(current, req)
+    || req.changes.iter().any(|change| {
+      matches!(
+        change,
+        Change::UpsertEgressProxy { .. }
+          | Change::RemoveEgressProxy { .. }
+      )
+    })
+    || req
+      .fleet
+      .iter()
+      .chain(req.partial.iter())
+      .any(|fleet| !fleet.egress_proxies.is_empty())
   {
     crate::auth::require_perm(
       &auth.perms,
@@ -535,6 +571,12 @@ pub fn require_plan_request(
   if let Some(partial) = &req.partial {
     blocked.extend(
       partial
+        .action_sets
+        .keys()
+        .map(|n| format!("action_set/{n}")),
+    );
+    blocked.extend(
+      partial
         .egress_proxies
         .keys()
         .map(|n| format!("egress_proxy/{n}")),
@@ -607,6 +649,10 @@ pub fn require_plan_request(
         Some(format!("bookmark/{}", id.as_deref().unwrap_or("new")))
       }
       Change::RemoveBookmark { id } => Some(format!("bookmark/{id}")),
+      Change::UpsertActionSet { name, .. }
+      | Change::RemoveActionSet { name } => {
+        Some(format!("action_set/{name}"))
+      }
       Change::UpsertEgressProxy { name, .. }
       | Change::RemoveEgressProxy { name } => {
         Some(format!("egress_proxy/{name}"))
