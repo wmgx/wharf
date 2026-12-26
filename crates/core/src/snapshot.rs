@@ -125,21 +125,18 @@ pub(crate) fn service_runtime_ports<'a>(
     service_runtime_server(snap, name).unwrap_or(&row.spec.server);
   let applied = snap.applied.get(name);
   let spec = applied.and_then(|a| a.spec.as_ref());
-  if server == row.spec.server
-    && spec.is_none_or(|s| s.ports == row.spec.ports)
-  {
-    return (server, &row.spec, row.host_ports.clone());
+  let spec = spec.unwrap_or(&row.spec);
+  if spec.server != server {
+    return (server, spec, BTreeMap::new());
   }
-  let Some(spec) = spec.filter(|s| s.server == server) else {
-    return (server, &row.spec, BTreeMap::new());
-  };
   let mut ports = BTreeMap::new();
   // 镜像服务由 Wharf 依声明顺序为每个端口生成一条回环映射。
-  if !matches!(
-    spec.source,
-    wharf_api_types::spec::Source::Compose { .. }
-  ) && let Some(compose) =
-    applied.and_then(|a| a.compose.as_deref())
+  if spec.ports.iter().any(|p| p.host.is_none())
+    && !matches!(
+      spec.source,
+      wharf_api_types::spec::Source::Compose { .. }
+    )
+    && let Some(compose) = applied.and_then(|a| a.compose.as_deref())
     && let Ok(published) =
       crate::host_access::compose_published_ports(compose)
   {
@@ -154,6 +151,13 @@ pub(crate) fn service_runtime_ports<'a>(
         }
       }
     }
+  }
+  // 老部署可能没有保留 Compose，只有同机且端口声明未变时才能回退。
+  if ports.is_empty()
+    && server == row.spec.server
+    && spec.ports == row.spec.ports
+  {
+    ports.clone_from(&row.host_ports);
   }
   for p in &spec.ports {
     if let Some(host) = p.host {
