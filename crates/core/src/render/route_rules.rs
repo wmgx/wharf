@@ -568,8 +568,9 @@ fn render_reverse_proxy_body(
   upstream_host: Option<&str>,
 ) {
   // CLI 经本站的 WebSocket 重载入口时，给在途请求留出返回结果的时间。
+  // 换机回退也靠重载断开旧连接，留太久 agent 会一直挂在旧控制面上。
   if primary && site.core_route {
-    writeln!(out, "{indent}stream_close_delay 3m").unwrap();
+    writeln!(out, "{indent}stream_close_delay 10s").unwrap();
   }
   if let Some(retry) = &site.upstream_retry {
     if retry.duration_secs != Some(0) {
