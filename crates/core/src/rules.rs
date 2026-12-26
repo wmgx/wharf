@@ -885,7 +885,7 @@ async fn push(
     return false;
   }
   let cfg = config(state).await;
-  let tracked = is_rule(id) || is_custom_rule(id);
+  let tracked = is_rule(id);
   if !ok || !tracked {
     if let Some(reason) =
       suppress::check(state, id, subject, &cfg, world, now).await
@@ -1156,7 +1156,6 @@ pub fn firing_subjects(rule: &str) -> Vec<(String, String)> {
   })
 }
 
-/// 聚合当前正在触发的告警总数与紧急级别告警数（不含任何对象名称，供 `/api/summary` 使用）。
 fn domain_group(
   world: &World,
   rule: &str,
@@ -1221,6 +1220,7 @@ fn firing_level(
   effective_level(rule, configured, f.meta.as_ref())
 }
 
+/// 聚合当前正在触发的告警总数与紧急级别告警数（不含任何对象名称，供 `/api/summary` 使用）。
 pub async fn firing_counts(state: &AppState) -> (usize, usize) {
   ensure_loaded(state).await;
   with(|m| {

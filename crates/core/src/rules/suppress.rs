@@ -449,6 +449,15 @@ pub(crate) async fn schedule_unsuppress(state: &AppState, now: i64) {
   }
 }
 
+// 关联告警在服务器宽限期结束前已触发，只能等新的坏样本补推。
+fn needs_fresh_sample(key: &(String, String), world: &World) -> bool {
+  with(|m| {
+    recovery_deadline(m, &key.0, &key.1, world).is_some_and(
+      |(until, _)| m.firing.get(key).is_some_and(|f| f.since < until),
+    )
+  })
+}
+
 pub(super) async fn confirm_sample(
   state: &AppState,
   key: &(String, String),
@@ -458,10 +467,14 @@ pub(super) async fn confirm_sample(
     return false;
   }
   let cfg = config(state).await;
-  if !eligible(state, &key.0, &key.1, &cfg, None, now).await {
+  let world = load_world(state).await;
+  let fresh =
+    world.as_ref().is_some_and(|w| needs_fresh_sample(key, w));
+  if !eligible(state, &key.0, &key.1, &cfg, world.as_ref(), now).await
+  {
     return false;
   }
-  claim(state, key, |_| true).await
+  claim(state, key, |deadline| fresh || deadline.is_some()).await
 }
 
 async fn claim(
@@ -524,16 +537,7 @@ async fn flush(state: &AppState, now: i64, immediate: bool) {
       continue;
     }
     let key = (rule_id.clone(), subject.clone());
-    // 刚恢复的关联告警只能由宽限后的坏样本补推，不能靠旧样本定时补推。
-    if let Some(world) = world.as_ref()
-      && with(|m| {
-        recovery_deadline(m, &key.0, &key.1, world).is_some_and(
-          |(until, _)| {
-            m.firing.get(&key).is_some_and(|f| f.since < until)
-          },
-        )
-      })
-    {
+    if world.as_ref().is_some_and(|w| needs_fresh_sample(&key, w)) {
       continue;
     }
     if !claim(state, &key, |deadline| {

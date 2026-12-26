@@ -96,7 +96,7 @@ async fn seed_server_service(
     .unwrap();
 }
 
-async fn history_rows(
+pub(crate) async fn history_rows(
   state: &AppState,
 ) -> Vec<(String, Option<String>, bool, Option<String>)> {
   state

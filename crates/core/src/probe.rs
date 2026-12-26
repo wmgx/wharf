@@ -112,7 +112,7 @@ fn cert_expired(host: &str, title: &str) -> bool {
   cert_meta(host).is_some_and(|m| m.expires_at <= chrono::Utc::now())
 }
 
-/// 连续失败够次数的域名。
+/// 域名、证书和控制面自检问题。
 pub fn issues(world: &crate::world::World) -> Vec<Issue> {
   ["domain_down", "cert_expiring", "probe_vantage"]
     .into_iter()
@@ -591,5 +591,16 @@ async fn fifteen_domains_share_one_vantage_or_one_gateway_notice() {
   assert_eq!(titles.len(), 32);
   assert_eq!(titles[15], "入口 entry 下 15 个域名打不开");
   assert_eq!(titles[31], "入口 entry 下 15 个域名恢复了");
+  let merged = history_rows(&state)
+    .await
+    .into_iter()
+    .filter(|(rule, _, _, reason)| {
+      rule == "domain_down"
+        && reason
+          .as_deref()
+          .is_some_and(|r| r.starts_with("并入合并通知"))
+    })
+    .count();
+  assert_eq!(merged, 30);
   reset_memory();
 }
