@@ -105,6 +105,7 @@ wharf ops core logs --since 1h --errors --json
 
 ## 按需查命令
 
+- 要使用服务本身的功能，先跑 `wharf x`，再用 `wharf x <服务>` 看动作和默认值，用 `wharf x <服务> <动作> --help` 看参数。写动作直接生效，先核对并取得授权。只选 `use` 的令牌只能调用动作，不附带 `read`；`admin` 已包含 `use`，`exec` 不包含。动作能取到所绑定面板里任意用户的连接地址，保护好结果，不要公开或缓存。
 - 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令；标有 `apply_args: true` 的命令共享顶层 `apply_args` 计划参数。加 `--usable` 可按当前令牌筛选；单查一条命令用 `wharf schema <命令路径>` 更省上下文。
 - 用 `wharf schema service deploy` 查命令完整说明，用 `wharf schema service_view --paths --json` 查返回字段。类型与命令同名时，查命令用 `wharf schema --command plan`。
 - 服务文件、环境变量、监控、纳管和高级部署查 `wharf commands service`，可缩到 `service files`、`service env`；边缘应用（含 `edge env`/`edge route`/`edge cron`/`edge split`/`edge logs`/`edge quota`、`--branch`/`--upload-only`/`--build-image`）查 `wharf commands edge`；任务和产物查 `wharf commands ops task`。

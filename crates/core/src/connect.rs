@@ -88,23 +88,10 @@ async fn prepare(
     name,
     q.component.as_deref(),
   )?;
-  let server = snapshot::service_runtime_server(&snap, name)
-    .unwrap_or(&row.spec.server);
-  let empty_ports = BTreeMap::new();
-  let (spec, host_ports) = if server == row.spec.server {
-    (&row.spec, &row.host_ports)
-  } else {
-    (
-      snap
-        .applied
-        .get(name)
-        .and_then(|a| a.spec.as_ref())
-        .unwrap_or(&row.spec),
-      &empty_ports,
-    )
-  };
+  let (server, spec, host_ports) =
+    snapshot::service_runtime_ports(&snap, name, row);
   let job =
-    target(name, spec, host_ports, q.port.as_deref(), q.component)?;
+    target(name, spec, &host_ports, q.port.as_deref(), q.component)?;
   // 走宿主机端口映射时，按实际运行机检查保留端口和网关冲突。
   if job.project.is_none()
     && spec
@@ -511,6 +498,7 @@ mod tests {
       backup: None,
       stopped: false,
       monitor: None,
+      actions: None,
       start_timeout_secs: None,
       log_alerts: vec![],
       port_checks: Default::default(),

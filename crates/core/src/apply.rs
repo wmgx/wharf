@@ -424,11 +424,14 @@ pub(crate) async fn start_with_actor(
       }
     }
   }
-  if plan
-    .items
-    .iter()
-    .any(|item| item.address.starts_with("egress_proxy/"))
-  {
+  if plan.items.iter().any(|item| {
+    item.address.starts_with("egress_proxy/")
+      || item.address.starts_with("action_set/")
+      || (item.layer == Layer::Config
+        && item.address.starts_with("service/")
+        && item.before.as_ref().and_then(|v| v.get("actions"))
+          != item.after.as_ref().and_then(|v| v.get("actions")))
+  }) {
     crate::auth::require_perm(perms, Perm::Admin)?;
   }
   if plan.service_action.as_ref().is_some_and(|action| {
@@ -1402,6 +1405,27 @@ pub(crate) fn apply_writes_with_key(
     &crate::secret_restrictions::load(tx)?,
   )?;
   desired.validate_against(&current)?;
+  // 动作密钥不看值的版本，但生成计划到落库之间不能被删掉。
+  for (name, row) in &desired.services {
+    if let Some(secret) =
+      crate::secret_policy::action_secret(&row.spec)
+      && current.services.get(name).and_then(|old| {
+        crate::secret_policy::action_secret(&old.spec)
+      }) != Some(secret)
+      && !tx
+        .query_row(
+          "SELECT EXISTS(SELECT 1 FROM secrets WHERE name = ?1)",
+          [secret],
+          |r| r.get::<_, bool>(0),
+        )
+        .map_err(sql_err)?
+    {
+      return Err(ApiError::new(
+        ErrorCode::PlanStale,
+        format!("服务 {name} 的动作密钥已删除，请重新生成计划"),
+      ));
+    }
+  }
   crate::variables::validate_removals(&current, &desired)?;
   crate::egress::validate_api_via(
     &current,

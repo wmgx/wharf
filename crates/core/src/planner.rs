@@ -975,6 +975,13 @@ async fn make_plan_scoped(
   if req.no_defaults && req.fleet.is_none() && req.partial.is_none() {
     return Err(ApiError::invalid("计划 no_defaults 仅用于 Fleet"));
   }
+  let actions = crate::token_scope::changes_actions(&current, &req);
+  if actions && !admin {
+    return Err(ApiError::new(
+      ErrorCode::Forbidden,
+      "修改动作定义或服务绑定需要 admin 权限",
+    ));
+  }
   let frozen = crate::service_defaults::prepare(&mut req, &snap);
   if let Some(fleet) = &req.fleet {
     desired.replace_with(fleet)?;
@@ -1226,6 +1233,18 @@ async fn make_plan_scoped(
     &snap.secrets,
   )?;
   crate::missing_refs::check_plan(&desired, &snap)?;
+  for (name, row) in &desired.services {
+    if let Some(binding) = &row.spec.actions {
+      crate::service_actions::action_port(
+        binding,
+        &row.spec,
+        &row.host_ports,
+      )
+      .map_err(|e| {
+        ApiError::invalid(format!("服务 {name}：{}", e.message))
+      })?;
+    }
+  }
   for row in desired.egress_proxies.values() {
     crate::egress::proxy_credentials(&row.spec, &snap)?;
   }
@@ -1319,8 +1338,9 @@ async fn make_plan_scoped(
   crate::secret_policy::require_plan_git_secrets(
     &current, &desired, admin,
   )?;
-  // 只改不参与部署的服务或边缘应用展示设置时，计划只写配置。
-  if !req.changes.is_empty()
+  // 只改动作或其他不参与部署的设置时，计划只写配置。
+  if req.fleet.is_none()
+    && (actions || !req.changes.is_empty())
     && req.changes.iter().all(|c| {
       matches!(
         c,
@@ -1330,12 +1350,19 @@ async fn make_plan_scoped(
           migrate: None,
           ..
         } | wharf_api_types::spec::Change::UpsertEdgeApp { .. }
+          | wharf_api_types::spec::Change::UpsertActionSet { .. }
+          | wharf_api_types::spec::Change::RemoveActionSet { .. }
       )
     })
   {
     let writes = desired.writes_from(&current);
     if !writes.is_empty()
       && writes.iter().all(|write| match write {
+        Write::Upsert { kind, .. } | Write::Delete { kind, .. }
+          if kind == crate::world::KIND_ACTION_SET =>
+        {
+          true
+        }
         Write::Upsert { kind, name, .. } if kind == KIND_SERVICE => {
           current
             .services
@@ -2703,6 +2730,9 @@ fn spec_json(world: &World, kind: &str, name: &str) -> Option<Value> {
     KIND_BOOKMARK => {
       world.bookmarks.get(name).map(|r| to_json(&r.spec))
     }
+    crate::world::KIND_ACTION_SET => {
+      world.action_sets.get(name).map(|r| to_json(&r.spec))
+    }
     crate::world::KIND_EGRESS_PROXY => {
       world.egress_proxies.get(name).map(|r| to_json(&r.spec))
     }
@@ -2743,13 +2773,22 @@ fn config_items(
       _ => Action::Update,
     };
     let (risk, reason) = match (kind, action) {
-      (crate::world::KIND_EGRESS_PROXY, action) => {
+      (
+        crate::world::KIND_EGRESS_PROXY
+        | crate::world::KIND_ACTION_SET,
+        action,
+      ) => {
         let verb = match action {
           Action::Create => "新增",
           Action::Delete => "删除",
           _ => "修改",
         };
-        (vec![], format!("{verb}外部出口 {name}"))
+        let label = if kind == crate::world::KIND_ACTION_SET {
+          "动作定义"
+        } else {
+          "外部出口"
+        };
+        (vec![], format!("{verb}{label} {name}"))
       }
       (KIND_BOOKMARK, action) => {
         let spec = if action == Action::Delete {
@@ -2841,6 +2880,18 @@ fn config_items(
           "轮换心跳口令并重新部署容器（heartbeat_rotated: true）"
             .into(),
         )
+      }
+      (KIND_SERVICE, Action::Update)
+        if current.services[name].spec.actions
+          != desired.services[name].spec.actions =>
+      {
+        let reason = match &desired.services[name].spec.actions {
+          Some(binding) => {
+            format!("更新服务 {name} 的动作绑定 {}", binding.set)
+          }
+          None => format!("解除服务 {name} 的动作绑定"),
+        };
+        (vec![], reason)
       }
       // 配置没变，只是记下固定的镜像版本（存在 meta 里）。
       (KIND_SERVICE, Action::Update) if before == after => {

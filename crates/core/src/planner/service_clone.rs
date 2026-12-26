@@ -191,6 +191,7 @@ pub(crate) async fn plan(
   spec.auto_update_backup = false;
   spec.heartbeat = None;
   spec.monitor = None;
+  spec.actions = None;
   spec.log_alerts.clear();
   spec.port_checks.clear();
   if let Source::Compose {

@@ -1351,6 +1351,7 @@ async fn dispatch_command(
       Ok(())
     }
     Command::Alert(cmd) => crate::alert::run(c, cmd, j).await,
+    Command::X(args) => crate::x::run(c, args, j).await,
     Command::Server(cmd) => server(c, cmd, j).await,
     Command::Top(args) => crate::top::run(c, args, j).await,
     Command::Report(args) => crate::report::run(c, args, j).await,
@@ -1525,7 +1526,7 @@ async fn login(
     login_credentials(&url, &core_key, token_file, token_cmd).await?;
   let c =
     Client::with_key(Some(url), Some(token), Some(core_key)).await?;
-  let _: Vec<ServerView> = c.get("/api/servers").await?;
+  let _: Value = c.get("/api/whoami").await?;
   let path = config.save()?;
   if j {
     print::json(&json!({ "saved": path }));
@@ -4937,6 +4938,7 @@ async fn service(
             volumes: vec![],
             backup: None,
             stopped: false,
+            actions: None,
             monitor: None,
             start_timeout_secs: None,
             log_alerts: vec![],
@@ -5363,6 +5365,7 @@ async fn service(
       )
       .await
     }
+    ServiceCmd::Actions(args) => crate::x::bind(c, args, j).await,
     ServiceCmd::Monitor {
       name,
       start_timeout,

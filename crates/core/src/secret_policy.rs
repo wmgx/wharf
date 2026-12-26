@@ -219,6 +219,14 @@ pub fn service_account_refs(
     .filter_map(|name| Some((name, render::account_ref(name)?)))
 }
 
+pub(crate) fn action_secret(spec: &ServiceSpec) -> Option<&str> {
+  spec
+    .actions
+    .as_ref()
+    .map(|a| a.secret.as_str())
+    .filter(|n| !n.is_empty())
+}
+
 pub(crate) fn git_token(spec: &ServiceSpec) -> Option<&str> {
   match &spec.source {
     Source::Build(BuildSource { git: Some(git), .. }) => {
@@ -273,6 +281,7 @@ pub(crate) fn service_render_refs(
 pub fn service_uses_secret(spec: &ServiceSpec, name: &str) -> bool {
   service_render_refs(spec)
     .chain(git_token(spec))
+    .chain(action_secret(spec))
     .chain(build_secrets(spec))
     .any(|secret| secret == name)
 }
@@ -610,7 +619,10 @@ pub fn validate_world(world: &World) -> Result<(), ApiError> {
         reject_system_secret(p.name, &context)?;
       }
     }
-    if let Some(secret) = git_token(&row.spec) {
+    for secret in git_token(&row.spec)
+      .into_iter()
+      .chain(action_secret(&row.spec))
+    {
       reject_system_secret(secret, &context)?;
     }
     for secret in build_secrets(&row.spec) {
@@ -811,8 +823,11 @@ fn other_users<'a>(
   service: &'a str,
   name: &'a str,
 ) -> impl Iterator<Item = &'a String> {
-  world.services.keys().filter(move |n| {
-    n.as_str() != service && owned_refs(world, n).contains(name)
+  world.services.iter().filter_map(move |(n, row)| {
+    (n != service
+      && (action_secret(&row.spec) == Some(name)
+        || owned_refs(world, n).contains(name)))
+    .then_some(n)
   })
 }
 
@@ -826,7 +841,13 @@ fn borrowing(
   service: &str,
   name: &str,
 ) -> Option<String> {
-  if owned_refs(world, service).contains(name) {
+  if world
+    .services
+    .get(service)
+    .and_then(|row| action_secret(&row.spec))
+    == Some(name)
+    || owned_refs(world, service).contains(name)
+  {
     return None;
   }
   let others = other_users(world, service, name)
@@ -851,10 +872,13 @@ pub fn require_plan_git_secrets(
 ) -> Result<(), ApiError> {
   if !admin {
     for (service, row) in &desired.services {
-      if let Some(name) = git_token(&row.spec)
-        && let Some(others) = borrowing(current, service, name)
+      for name in git_token(&row.spec)
+        .into_iter()
+        .chain(action_secret(&row.spec))
       {
-        return Err(borrowing_error(service, name, &others));
+        if let Some(others) = borrowing(current, service, name) {
+          return Err(borrowing_error(service, name, &others));
+        }
       }
     }
   }
@@ -880,6 +904,7 @@ pub fn borrows_other_service_secret(
     {
       for name in service_render_refs(&spec)
         .chain(git_token(&spec))
+        .chain(action_secret(&spec))
         .chain(build_secrets(&spec))
       {
         if !is_system_secret(name)
@@ -939,6 +964,7 @@ pub(crate) fn fleet_secret_refs(
     refs.extend(
       service_render_refs(spec)
         .chain(git_token(spec))
+        .chain(action_secret(spec))
         .chain(build_secrets(spec))
         .filter(|n| known.contains_key(*n))
         .map(str::to_string),

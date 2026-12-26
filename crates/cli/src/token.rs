@@ -34,7 +34,7 @@ pub(crate) fn parse_non_empty_csv(
           format!("填入逗号分隔的值；要清除限制请显式传 {flag} {kw}")
         }
         None if flag == "--perms" => {
-          "可选权限点：summary、read、plan、apply、confirm、exec、host、admin"
+          "可选权限点：summary、use、read、plan、apply、confirm、exec、host、admin"
             .into()
         }
         None => {
@@ -340,7 +340,7 @@ pub async fn run(
           .map(|p| {
             Perm::parse(&p).ok_or_else(|| {
               ApiError::invalid(format!("未知权限 {p}")).with_hint(
-                "权限点：summary、read、plan、apply、confirm、exec、host、admin",
+                "权限点：summary、use、read、plan、apply、confirm、exec、host、admin",
               )
             })
           })

@@ -450,6 +450,7 @@ fn materialize_service(
     backup: None,
     stopped: false,
     monitor,
+    actions: None,
     start_timeout_secs: recipe.start_timeout_secs,
     log_alerts: vec![],
     port_checks: BTreeMap::new(),

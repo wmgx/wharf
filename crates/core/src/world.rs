@@ -73,6 +73,7 @@ pub const KIND_GATEWAY: &str = "gateway";
 pub const KIND_ROUTE: &str = "route";
 pub const KIND_EDGE: &str = "edge";
 pub const KIND_BOOKMARK: &str = "bookmark";
+pub const KIND_ACTION_SET: &str = "action_set";
 pub const KIND_EGRESS_PROXY: &str = "egress_proxy";
 pub const KIND_VAR: &str = "var";
 pub const KIND_DNS: &str = "dns";
@@ -114,6 +115,12 @@ pub struct GatewayRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeRow {
   pub spec: EdgeAppSpec,
+  pub version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSetRow {
+  pub spec: wharf_api_types::service_actions::ActionSet,
   pub version: u64,
 }
 
@@ -170,6 +177,7 @@ pub struct World {
   pub edge_apps: BTreeMap<String, EdgeRow>,
   pub bookmarks: BTreeMap<String, BookmarkRow>,
   pub vars: BTreeMap<String, VarRow>,
+  pub action_sets: BTreeMap<String, ActionSetRow>,
   pub egress_proxies: BTreeMap<String, EgressProxyRow>,
   /// key 是 hostname。
   pub routes: BTreeMap<String, RouteRow>,
@@ -290,6 +298,16 @@ impl World {
             },
           );
         }
+        KIND_ACTION_SET => {
+          world.action_sets.insert(
+            row.name,
+            ActionSetRow {
+              spec: serde_json::from_value(row.spec)
+                .map_err(json_err)?,
+              version,
+            },
+          );
+        }
         KIND_EGRESS_PROXY => {
           world.egress_proxies.insert(
             row.name,
@@ -369,6 +387,9 @@ impl World {
     for (id, r) in &self.bookmarks {
       out.insert(format!("{KIND_BOOKMARK}/{id}"), r.version);
     }
+    for (name, row) in &self.action_sets {
+      out.insert(format!("{KIND_ACTION_SET}/{name}"), row.version);
+    }
     for (name, row) in &self.egress_proxies {
       out.insert(format!("{KIND_EGRESS_PROXY}/{name}"), row.version);
     }
@@ -416,6 +437,26 @@ impl World {
     }
     for change in changes {
       match change {
+        Change::UpsertActionSet { name, spec } => {
+          validate_name("动作定义", name)?;
+          spec.validate()?;
+          let version =
+            self.action_sets.get(name).map_or(0, |r| r.version);
+          self.action_sets.insert(
+            name.clone(),
+            ActionSetRow {
+              spec: spec.clone(),
+              version,
+            },
+          );
+        }
+        Change::RemoveActionSet { name } => {
+          if self.action_sets.remove(name).is_none() {
+            return Err(ApiError::not_found(format!(
+              "动作定义 {name} 不存在"
+            )));
+          }
+        }
         Change::UpsertEgressProxy { name, spec } => {
           validate_name("外部出口", name)?;
           spec.validate()?;
@@ -1156,6 +1197,9 @@ impl World {
       .bookmarks
       .retain(|id, _| fleet.bookmarks.contains_key(id));
     self.dns_records.retain(|id, _| keep_dns.contains(id));
+    self
+      .action_sets
+      .retain(|name, _| fleet.action_sets.contains_key(name));
     self.merge_with(fleet)
   }
 
@@ -1166,6 +1210,12 @@ impl World {
   ) -> Result<(), ApiError> {
     route_hosts(fleet)?;
     let mut changes = Vec::new();
+    for (name, spec) in &fleet.action_sets {
+      changes.push(Change::UpsertActionSet {
+        name: name.clone(),
+        spec: spec.clone(),
+      });
+    }
     for (name, spec) in &fleet.egress_proxies {
       changes.push(Change::UpsertEgressProxy {
         name: name.clone(),
@@ -1836,6 +1886,23 @@ impl World {
     }
     for (name, service) in &self.services {
       validate_service(self, name, &service.spec)?;
+      if let Some(binding) = &service.spec.actions {
+        let set =
+          self.action_sets.get(&binding.set).ok_or_else(|| {
+            ApiError::invalid(format!(
+              "服务 {name} 引用了不存在的动作定义 {}",
+              binding.set
+            ))
+          })?;
+        if set.spec.auth.is_some() {
+          crate::api::check_secret_name(&binding.secret)?;
+        } else if !binding.secret.is_empty() {
+          return Err(ApiError::invalid(format!(
+            "服务 {name} 的动作定义未设置 auth，不能绑定密钥"
+          )));
+        }
+        set.spec.validate_defaults(&binding.defaults)?;
+      }
       if let Some(monitor) = &service.spec.monitor {
         let old = current
           .services
@@ -2971,6 +3038,13 @@ impl World {
       &current.edge_apps,
       &self.edge_apps,
       KIND_EDGE,
+      |r| (to_json(&r.spec), json!({})),
+      &mut out,
+    );
+    diff_map(
+      &current.action_sets,
+      &self.action_sets,
+      KIND_ACTION_SET,
       |r| (to_json(&r.spec), json!({})),
       &mut out,
     );
@@ -5039,6 +5113,7 @@ mod tests {
       backup: None,
       stopped: false,
       monitor: None,
+      actions: None,
       start_timeout_secs: None,
       log_alerts: vec![],
       port_checks: Default::default(),

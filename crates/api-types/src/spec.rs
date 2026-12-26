@@ -395,6 +395,8 @@ pub struct ServiceSpec {
   /// 自定义监控：服务所在机器的 agent 每分钟从本机请求一次，连续 3 次不正常推送。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub monitor: Option<MonitorSpec>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub actions: Option<crate::service_actions::ActionBinding>,
   /// 启动等待上限（秒），缺省 120。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub start_timeout_secs: Option<u32>,
@@ -2428,6 +2430,9 @@ pub struct Fleet {
   pub vars: BTreeMap<String, String>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub egress_proxies: BTreeMap<String, crate::egress::EgressProxy>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  pub action_sets:
+    BTreeMap<String, crate::service_actions::ActionSet>,
   /// 定时任务与脚本快照（口令已脱敏；`plan`/`apply` 不变更任务，仍用 `wharf task` 管理）。
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub tasks: BTreeMap<String, crate::view::TaskSpec>,
@@ -2456,6 +2461,13 @@ pub struct MigrateOptions {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)] // 一次计划只有几个，装箱改动面太大
 pub enum Change {
+  UpsertActionSet {
+    name: String,
+    spec: crate::service_actions::ActionSet,
+  },
+  RemoveActionSet {
+    name: String,
+  },
   UpsertEgressProxy {
     name: String,
     spec: crate::egress::EgressProxy,

@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use wharf_api_types::{
   ApiError,
   plan::{Action, Plan, Run, RunStatus, RunStep, StepStatus},
+  service_actions::pick,
   spec::NetworkMode,
   view::{
     BackupsView, DataKind, DataMount, DataStatus, DataView,
@@ -134,43 +135,6 @@ fn check_path(
       }
     }
     _ => Err(Vec::new()),
-  }
-}
-
-fn pick(value: &Value, fields: &[&str]) -> Option<Value> {
-  match value {
-    Value::Array(items) => Some(Value::Array(
-      items
-        .iter()
-        .map(|item| {
-          pick(item, fields)
-            .unwrap_or_else(|| Value::Object(Map::new()))
-        })
-        .collect(),
-    )),
-    Value::Object(map) => {
-      let selected: Map<_, _> = map
-        .iter()
-        .filter_map(|(key, value)| {
-          if fields.contains(&key.as_str()) {
-            return Some((key.clone(), value.clone()));
-          }
-          let nested: Vec<_> = fields
-            .iter()
-            .filter_map(|field| {
-              let (head, rest) = field.split_once('.')?;
-              (head == key).then_some(rest)
-            })
-            .collect();
-          if nested.is_empty() {
-            return None;
-          }
-          pick(value, &nested).map(|value| (key.clone(), value))
-        })
-        .collect();
-      (!selected.is_empty()).then_some(Value::Object(selected))
-    }
-    _ => None,
   }
 }
 
