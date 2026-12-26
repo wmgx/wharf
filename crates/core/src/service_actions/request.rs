@@ -5,13 +5,53 @@ use std::collections::BTreeMap;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 use wharf_api_types::{
-  ApiError, ErrorCode,
+  ApiError,
   agent::HttpFetch,
-  service_actions::{ActionAuth, ActionSpec},
+  service_actions::{ActionAuth, ActionSpec, ArgType},
 };
 
-pub(super) fn unsupported() -> ApiError {
-  ApiError::new(ErrorCode::NotImplemented, "暂不支持文件上传和下载")
+#[derive(Default)]
+pub(super) struct Form {
+  fields: Vec<(String, String)>,
+  file: Option<String>,
+}
+
+impl Form {
+  pub fn multipart(
+    &self,
+    boundary: &str,
+    filename: Option<&str>,
+    size: u64,
+  ) -> (String, String, u64) {
+    let escape = |s: &str| {
+      s.replace('"', "%22")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+    };
+    let mut prefix = String::new();
+    for (name, value) in &self.fields {
+      prefix.push_str(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{value}\r\n",
+        escape(name)
+      ));
+    }
+    if let Some((field, filename)) =
+      self.file.as_deref().zip(filename)
+    {
+      prefix.push_str(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+        escape(field), escape(filename),
+      ));
+    }
+    let end = if filename.is_some() { "\r\n" } else { "" };
+    let suffix = format!("{end}--{boundary}--\r\n");
+    let len = size + (prefix.len() + suffix.len()) as u64;
+    (prefix, suffix, len)
+  }
+
+  pub fn is_form(&self) -> bool {
+    self.file.is_some()
+  }
 }
 
 pub(super) fn build(
@@ -21,10 +61,9 @@ pub(super) fn build(
   defaults: &BTreeMap<String, Value>,
   args: &BTreeMap<String, Value>,
   now_ms: i64,
-) -> Result<HttpFetch, ApiError> {
-  if action.uses_file() {
-    return Err(unsupported());
-  }
+  upload: bool,
+) -> Result<(HttpFetch, Form), ApiError> {
+  let mut form = Form::default();
   if let Some(key) =
     args.keys().find(|k| !action.args.contains_key(*k))
   {
@@ -51,6 +90,19 @@ pub(super) fn build(
     headers.push((auth.header.clone(), value));
   }
   for (name, arg) in &action.args {
+    if arg.kind == ArgType::File {
+      if args.contains_key(name) || arg.required && !upload {
+        return Err(ApiError::invalid(format!(
+          "请通过上传接口提供文件参数 {name}"
+        )));
+      }
+      form.file = arg
+        .to
+        .as_deref()
+        .and_then(|v| v.strip_prefix("form."))
+        .map(str::to_owned);
+      continue;
+    }
     let Some(raw) = args
       .get(name)
       .or_else(|| defaults.get(name))
@@ -89,6 +141,9 @@ pub(super) fn build(
         urlencoding::encode(key),
         urlencoding::encode(&text())
       )),
+      Some(("form", key)) => {
+        form.fields.push((key.to_owned(), text()))
+      }
       Some(("header", key)) => headers.push((key.to_owned(), text())),
       _ => return Err(ApiError::invalid("参数目标不合法")),
     }
@@ -106,11 +161,37 @@ pub(super) fn build(
   if body.is_some() {
     headers.push(("Content-Type".into(), "application/json".into()));
   }
-  Ok(HttpFetch {
-    url,
-    method: method.into(),
-    headers,
-    body: body.map(|v| v.to_string()),
-    timeout_secs: 30,
-  })
+  if upload && !form.is_form() {
+    return Err(ApiError::invalid("此动作不接受上传文件"));
+  }
+  Ok((
+    HttpFetch {
+      url,
+      method: method.into(),
+      headers,
+      body: body.map(|v| v.to_string()),
+      timeout_secs: 30,
+    },
+    form,
+  ))
+}
+
+#[test]
+fn multipart_length_and_escaping() {
+  let form = Form {
+    fields: vec![("ab\"\r\n".into(), "三".into())],
+    file: Some("file".into()),
+  };
+  let (prefix, suffix, len) =
+    form.multipart("xyz", Some("a\"\r\n.txt"), 3);
+  let body = format!("{prefix}abc{suffix}");
+  assert_eq!(
+    body,
+    concat!(
+      "--xyz\r\nContent-Disposition: form-data; name=\"ab%22%0D%0A\"\r\n\r\n三\r\n",
+      "--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22%0D%0A.txt\"\r\n",
+      "Content-Type: application/octet-stream\r\n\r\nabc\r\n--xyz--\r\n"
+    )
+  );
+  assert_eq!(len, body.len() as u64);
 }
