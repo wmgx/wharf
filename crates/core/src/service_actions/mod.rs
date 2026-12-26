@@ -34,17 +34,24 @@ use crate::{
   world::{ServiceRow, World},
 };
 
+pub(crate) fn action_port_name<'a>(
+  binding: &ActionBinding,
+  spec: &'a ServiceSpec,
+) -> Option<&'a str> {
+  let mut ports = spec.ports.iter().filter(|p| {
+    !p.udp && binding.port.as_ref().is_none_or(|n| *n == p.name)
+  });
+  let port = ports.next()?;
+  ports.next().is_none().then_some(port.name.as_str())
+}
+
 pub(crate) fn action_port(
   binding: &ActionBinding,
   spec: &ServiceSpec,
   host_ports: &BTreeMap<String, u16>,
 ) -> Result<u16, ApiError> {
-  let mut ports = spec.ports.iter().filter(|p| {
-    !p.udp && binding.port.as_ref().is_none_or(|n| *n == p.name)
-  });
-  if let Some(port) = ports.next()
-    && ports.next().is_none()
-    && let Some(&host) = host_ports.get(&port.name)
+  if let Some(name) = action_port_name(binding, spec)
+    && let Some(&host) = host_ports.get(name)
     && host > 0
   {
     return Ok(host);
@@ -192,7 +199,10 @@ pub(crate) async fn call(
   }
   let (server, spec, ports) =
     snapshot::service_runtime_ports(&snap, &name, row);
-  if row.spec.stopped || !snap.applied.contains_key(&name) {
+  if row.spec.stopped
+    || spec.stopped
+    || !snap.applied.contains_key(&name)
+  {
     return Err(ApiError::invalid("服务已停止或尚未部署").into());
   }
   if state.is_service_busy(&name) {
@@ -246,8 +256,12 @@ pub(crate) async fn call(
         &Default::default(),
       )
       .await
-      .map_err(|_| {
-        response::failure(action, None, "请求失败或超时")
+      .map_err(|err| {
+        if err.code == ErrorCode::AgentOffline {
+          err
+        } else {
+          response::failure(action, None, "请求失败或超时")
+        }
       })?;
     response::filter(set, action, reply, &masks)
   }

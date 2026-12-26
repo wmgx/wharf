@@ -298,7 +298,17 @@ pub(crate) fn merge_settings(
   {
     spec.ports = crate::import::compose_ports(content);
   }
-  spec.actions = current.actions.clone();
+  spec.actions = current.actions.clone().filter(|binding| {
+    let valid =
+      crate::service_actions::action_port_name(binding, &spec)
+        .is_some();
+    if !valid {
+      warnings.push(
+        "已跳过当前动作绑定，目标版本无法确定对应的 TCP 端口".into(),
+      );
+    }
+    valid
+  });
   spec.monitor = current.monitor.clone().filter(|m| {
     let valid = !spec.ports.is_empty()
       && m.port.as_ref().is_none_or(|name| {

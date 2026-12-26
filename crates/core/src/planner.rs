@@ -1339,7 +1339,8 @@ async fn make_plan_scoped(
     &current, &desired, admin,
   )?;
   // 只改动作或其他不参与部署的设置时，计划只写配置。
-  if (actions || !req.changes.is_empty())
+  if req.fleet.is_none()
+    && (actions || !req.changes.is_empty())
     && req.changes.iter().all(|c| {
       matches!(
         c,
