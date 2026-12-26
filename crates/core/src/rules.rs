@@ -752,11 +752,26 @@ pub(crate) async fn task_notice(
   state: &AppState,
   name: &str,
   ok: bool,
+  retry: bool,
   event: Event,
 ) -> bool {
+  let now = now_ms();
+  // 首次已记入历史，抑制或静默期间不重复记录。
+  if retry {
+    let cfg = config(state).await;
+    if cfg
+      .get("task")
+      .is_some_and(|o| !o.enabled() || o.muted(now))
+      || suppress::check(state, "task", Some(name), &cfg, None, now)
+        .await
+        .is_some()
+    {
+      return false;
+    }
+  }
   notice_at_with_meta(
     state,
-    now_ms(),
+    now,
     "task",
     Some(name),
     None,

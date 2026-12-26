@@ -864,6 +864,7 @@ pub(crate) async fn notify_result(
   )
   .await;
   let ok = status == TaskStatus::Succeeded;
+  let _guard = state.locks.lock_key("task_notice", name).await;
   let task = name.to_string();
   let server = state.db.call(move |c| {
     let row = c.query_row(
@@ -883,18 +884,21 @@ pub(crate) async fn notify_result(
     let previous = db::setting(c, &key)?;
     if ok {
       db::set_setting(c, &key, None)?;
-      return Ok((previous.as_deref() == Some("fail")).then_some(spec.server));
+      return Ok((previous.as_deref() == Some("fail")).then_some((spec.server, false)));
     }
-    if previous.as_deref().is_some_and(|v| v != "ok")
+    if previous.as_deref() == Some("fail")
       || task_failure(c, &task, run_id, notify_after(&spec))?.is_none()
     {
       return Ok(None);
     }
-    // 先占位去重。只有实际进入推送的失败才标为需要恢复。
+    // 运行编号只用于核对回执。未受理或中断的通知，下次失败仍可重试。
+    let retry = previous.is_some_and(|v| v != "ok");
     db::set_setting(c, &key, Some(&run_id.to_string()))?;
-    Ok(Some(spec.server))
+    Ok(Some((spec.server, retry)))
   }).await;
-  let Ok(Some(server)) = server else { return };
+  let Ok(Some((server, retry))) = server else {
+    return;
+  };
   let title = if ok {
     format!("定时任务 {name} 恢复正常")
   } else {
@@ -904,6 +908,7 @@ pub(crate) async fn notify_result(
     state,
     name,
     ok,
+    retry,
     crate::notify::Event {
       title,
       body: format!(
@@ -2222,8 +2227,11 @@ pub async fn put(
   Path(name): Path<String>,
   Query(query): Query<PutTaskQuery>,
   headers: axum::http::HeaderMap,
-  Json(mut spec): Json<TaskSpec>,
+  Json(body): Json<serde_json::Value>,
 ) -> ApiResult<TaskPutResult> {
+  let keep_notify_after = body.get("notify_after").is_none();
+  let mut spec: TaskSpec = serde_json::from_value(body)
+    .map_err(|e| ApiError::invalid(format!("任务配置无效：{e}")))?;
   let snap = snapshot::load(&s.db).await?;
   if let TaskKind::Exec { service, .. } = &spec.how
     && let Some(server) =
@@ -2275,6 +2283,9 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    if keep_notify_after {
+      spec.notify_after = old.and_then(|s| s.notify_after);
+    }
     if old_cli && old.is_some_and(|old| (old.limits.is_some() && spec.limits.is_none())
       || (old.inherit_server_limits && !spec.inherit_server_limits)
       || (old.expect_output.is_some() && spec.expect_output.is_none())
@@ -2998,6 +3009,45 @@ mod tests {
       assert_eq!(notice_titles(&state, "task").await.len(), count);
       assert_eq!(!issues(&state).await.is_empty(), issue);
     }
+    reset_memory();
+  }
+
+  #[tokio::test]
+  async fn suppressed_task_retries_once_after_server_recovers() {
+    use crate::rules::tests::{
+      TEST_LOCK, history_rows, reset_memory, test_state,
+    };
+    let _guard = TEST_LOCK.lock().await;
+    reset_memory();
+    let state = test_state();
+    state.db.call(|c| {
+      let spec = serde_json::json!({"server":"s1","kind":"host","command":"true","schedule":"0 * * * *"});
+      c.execute("INSERT INTO tasks(name,spec,created_at,updated_at) VALUES ('job',?1,0,0)", [spec.to_string()]).map_err(sql_err)?;
+      db::set_setting(c, "alerts.config", Some(r#"{"task":{"level":"digest"}}"#))
+    }).await.unwrap();
+    for _ in 0..3 {
+      crate::rules::observe(&state, "server.online", "s1", 0.0, "")
+        .await;
+    }
+    for i in 0..4 {
+      if i == 2 {
+        crate::rules::observe(&state, "server.online", "s1", 1.0, "")
+          .await;
+      }
+      let failed = TaskStatus::Failed;
+      let id = insert_run(&state, "job", failed, "schedule", None)
+        .await
+        .unwrap();
+      notify_result(&state, "job", id, failed, "", None).await;
+    }
+    let rows = history_rows(&state)
+      .await
+      .into_iter()
+      .filter(|row| row.0 == "task")
+      .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].3.as_deref(), Some("被抑制：服务器 s1 离线"));
+    assert_eq!(rows[1].3.as_deref(), Some("并入每日汇总"));
     reset_memory();
   }
 
@@ -3867,15 +3917,14 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     services: None,
     human: true,
   };
-  let script_spec = |server: &str| -> TaskSpec {
-    serde_json::from_value(serde_json::json!({
+  let script_spec = |server: &str| {
+    serde_json::json!({
       "server": server,
       "schedule": "0 * * * *",
       "kind": "script",
       "runtime": "shell",
       "code": "echo hi"
-    }))
-    .unwrap()
+    })
   };
 
   // 2. 新建脚本任务无告警；更换服务器后返回持久化数据不自动迁移告警，且兼容旧 TaskSpec 反序列化
