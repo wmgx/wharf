@@ -300,6 +300,7 @@ async fn dropped_delete_finishes_gateway_sync_and_audit() {
   use tower::ServiceExt;
   use wharf_api_types::{agent::AgentOp, view::Perm};
 
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
   let state = crate::rules::tests::test_state();
   let token = crate::auth::new_token();
   let request = axum::http::Request::delete("/api/ip-acl/bans/b1")
@@ -345,4 +346,71 @@ async fn dropped_delete_finishes_gateway_sync_and_audit() {
   })
   .await
   .unwrap();
+}
+
+#[tokio::test]
+async fn ban_waits_for_apply_and_reloads_latest_route() {
+  use serde_json::json;
+  use wharf_api_types::agent::AgentOp;
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  let state = crate::rules::tests::test_state();
+  state.db.call(|c| {
+    for (kind, name, spec) in [
+      ("server", "s1", json!({})),
+      ("gateway", "entry", json!({"server":"s1","kind":"caddy","tls":"off"})),
+      ("route", "acl.example.test", json!({"hostname":"acl.example.test","gateway":"entry","upstream":"127.0.0.1:8080"})),
+    ] {
+      db::apply_write(c, &db::Write::Upsert {
+        kind:kind.into(), name:name.into(), spec, meta:json!({}),
+      })?;
+    }
+    Ok(())
+  }).await.unwrap();
+  let (mut requests, _cancel) = state.hub.mock_agent_channel("s1");
+  let s = state.clone();
+  let apply = tokio::spawn(async move {
+    crate::apply::run_step(
+      &s,
+      "run",
+      &crate::planner::Step::GatewaySync {
+        gateway: "entry".into(),
+        after_dns: false,
+        expect: None,
+        stale_acme_domains: vec![],
+      },
+      Arc::new(|_| {}),
+      &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+  });
+  tokio::time::timeout(Duration::from_secs(5), async {
+    let status = requests.recv().await.unwrap();
+    assert!(matches!(status.op, AgentOp::ProjectStatus { .. }));
+    state.db.call(|c| {
+      let tx = c.transaction().map_err(sql_err)?;
+      tx.execute("INSERT INTO ip_bans (id,cidr,scope_kind,scope_target,created_at) VALUES ('b1','203.0.113.8/32','route','acl.example.test',1)", []).map_err(sql_err)?;
+      commit_rules(tx, &BTreeSet::from(["entry".into()]))
+    }).await.unwrap();
+    let sync = sync_gateway(&state, "entry");
+    tokio::pin!(sync);
+    // apply 已渲染旧配置，封禁不得抢在它前面下发。
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut sync).await.is_err());
+    assert!(requests.try_recv().is_err());
+    status.reply(Ok(json!([])));
+    let reply = json!({"containers":[{"service":"caddy","name":"entry","state":"running"}],"images":[]});
+    let first = requests.recv().await.unwrap();
+    assert!(matches!(first.op, AgentOp::GatewayApply(_)));
+    first.reply(Ok(reply.clone()));
+    apply.await.unwrap().unwrap();
+    let (result, ()) = tokio::join!(&mut sync, async {
+      let last = requests.recv().await.unwrap();
+      let AgentOp::GatewayApply(job) = &last.op else {panic!("应下发网关配置")};
+      assert!(job.caddyfile.contains("acl.example.test"));
+      assert!(job.caddyfile.contains("203.0.113.8/32"));
+      last.reply(Ok(reply));
+    });
+    assert!(result.unwrap());
+    assert!(state.db.call(|c| pending(c)).await.unwrap().is_empty());
+  }).await.unwrap();
+  *CACHE.write().unwrap() = Default::default();
 }

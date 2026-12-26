@@ -7,7 +7,7 @@ use std::{
   time::Duration,
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use wharf_api_types::{
   ApiError,
   spec::GatewayKind,
@@ -172,8 +172,6 @@ static CACHE: RwLock<IpAclSnapshot> = RwLock::new(IpAclSnapshot {
 });
 static SERVER_PUBLIC_IPS: Mutex<BTreeMap<String, Option<String>>> =
   Mutex::new(BTreeMap::new());
-static SYNC_LOCK: tokio::sync::Mutex<()> =
-  tokio::sync::Mutex::const_new(());
 
 pub fn parse_server_ref(raw: &str) -> Option<&str> {
   raw
@@ -582,92 +580,109 @@ pub async fn sync_gateways(
   gateways: &BTreeSet<String>,
 ) -> IpAclSyncResult {
   let mut result = IpAclSyncResult::default();
-  if gateways.is_empty() {
-    return result;
-  }
-  if state.is_safe_mode() || state.core_move.frozen() {
-    result.sync_warnings.push(
-      "控制面处于安全模式或换机冻结中，已跳过网关热重载".into(),
-    );
-    return result;
-  }
-  let _guard = SYNC_LOCK.lock().await;
-  let revisions = match state.db.call(|c| pending(c)).await {
-    Ok(rows) => rows,
-    Err(e) => {
-      result.sync_warnings.push(e.message);
-      return result;
-    }
-  };
-  let snap = match snapshot::load(&state.db).await {
-    Ok(s) => s,
-    Err(e) => {
-      result
+  let jobs = gateways.iter().map(|name| sync_gateway(state, name));
+  for (name, outcome) in gateways
+    .iter()
+    .zip(futures_util::future::join_all(jobs).await)
+  {
+    match outcome {
+      Ok(true) => result.synced_gateways.push(name.clone()),
+      Ok(false) => {}
+      Err(e) => result
         .sync_warnings
-        .push(format!("加载快照失败，未能同步网关：{}", e.message));
-      return result;
+        .push(format!("入口 {name} 同步失败：{}", e.message)),
     }
+  }
+  result
+}
+
+// 和 apply 共用入口锁。写规则的事务已提交，等待时不占数据库锁。
+async fn sync_gateway(
+  state: &AppState,
+  name: &str,
+) -> Result<bool, ApiError> {
+  let _guard = state.locks.lock_key("gateway", name).await;
+  if state.is_safe_mode() || state.core_move.frozen() {
+    return Err(ApiError::new(
+      wharf_api_types::ErrorCode::Busy,
+      "控制面处于安全模式或换机冻结中，已跳过网关热重载",
+    ));
+  }
+  let gateway = name.to_string();
+  let revision: Option<String> = state
+    .db
+    .call(move |c| {
+      c.query_row(
+        "SELECT revision FROM ip_acl_pending WHERE gateway = ?1",
+        [gateway],
+        |r| r.get(0),
+      )
+      .optional()
+      .map_err(sql_err)
+    })
+    .await?;
+  let Some(revision) = revision else {
+    // 排队期间已下发。
+    return Ok(true);
   };
-  let net = snap.net(&snap.world);
-  let mut done = Vec::new();
-  for name in gateways {
-    let Some(rev) = revisions.get(name) else {
-      // 排队等锁期间，其他同步任务已成功下发。
-      result.synced_gateways.push(name.clone());
-      continue;
-    };
-    let Some(gw) = snap
-      .world
-      .gateways
-      .get(name)
-      .filter(|g| g.spec.kind == GatewayKind::Caddy)
-    else {
-      done.push((name.clone(), rev.clone()));
-      continue;
-    };
+  let snap = snapshot::load(&state.db).await?;
+  let gw = snap
+    .world
+    .gateways
+    .get(name)
+    .filter(|g| g.spec.kind == GatewayKind::Caddy);
+  if let Some(gw) = gw {
     if !state.hub.is_online(&gw.spec.server) {
-      result.sync_warnings.push(format!(
-        "入口 {name} 所在服务器 {} 当前离线，规则已保存，待上线后同步",
-        gw.spec.server
+      return Err(ApiError::new(
+        wharf_api_types::ErrorCode::AgentOffline,
+        format!(
+          "服务器 {} 当前离线，规则已保存，待上线后同步",
+          gw.spec.server
+        ),
       ));
-      continue;
     }
-    match crate::apply::gateway::reload_caddy_gateway(
+    let net = snap.net(&snap.world);
+    crate::apply::gateway::reload_caddy_gateway(
       state,
       &snap.world,
       &net,
       name,
     )
-    .await
+    .await?;
+  }
+  // 已下发或已撤掉的入口才清理，不能清掉重载期间写入的新版本。
+  let gateway = name.to_string();
+  state.db.call(move |c| {
+    c.execute("DELETE FROM ip_acl_pending WHERE gateway = ?1 AND revision = ?2",
+      [gateway, revision]).map_err(sql_err)?;
+    Ok(())
+  }).await?;
+  Ok(gw.is_some())
+}
+
+async fn retry_gateway(state: Arc<AppState>, name: String) {
+  let mut delay = REAP_INTERVAL;
+  loop {
     {
-      Ok(()) => {
-        result.synced_gateways.push(name.clone());
-        done.push((name.clone(), rev.clone()));
+      let Some(_write) =
+        state.core_move.background_write("补发 IP 规则")
+      else {
+        return;
+      };
+      if state.is_safe_mode() {
+        return;
       }
-      Err(e) => result
-        .sync_warnings
-        .push(format!("入口 {name} 热重载失败：{}", e.message)),
+      match sync_gateway(&state, &name).await {
+        Ok(_) => return,
+        Err(e) => tracing::warn!(
+          "入口 {name} 补发 IP 规则失败：{}",
+          e.message
+        ),
+      }
     }
+    tokio::time::sleep(delay).await;
+    delay = (delay * 2).min(Duration::from_secs(600));
   }
-  // 重载期间若又有写入，不能清掉新一版的待办。
-  if !done.is_empty()
-    && let Err(e) = state
-      .db
-      .call(move |c| {
-        for (name, rev) in done {
-          c.execute(
-            "DELETE FROM ip_acl_pending WHERE gateway = ?1 AND revision = ?2",
-            [name, rev],
-          )
-          .map_err(sql_err)?;
-        }
-        Ok(())
-      })
-      .await
-  {
-    result.sync_warnings.push(e.message);
-  }
-  result
 }
 
 /// 读取心跳上报过的服务器公网 IP 缓存（用于自动封禁防误封与 `@server:` 展开）。
@@ -774,7 +789,10 @@ pub(crate) fn reap_expired_rows(
 pub fn spawn(state: Arc<AppState>) {
   tokio::spawn(async move {
     tokio::time::sleep(REAP_FIRST_TICK).await;
+    let mut retries =
+      BTreeMap::<String, tokio::task::JoinHandle<()>>::new();
     loop {
+      retries.retain(|_, handle| !handle.is_finished());
       if let Some(_write) =
         state.core_move.background_write("清理过期 IP 规则")
       {
@@ -800,14 +818,15 @@ pub fn spawn(state: Arc<AppState>) {
             } else {
               tx.commit().map_err(sql_err)?;
             }
-            Ok(pending(c)?.into_keys().collect())
+            pending(c)
           })
           .await;
         match res {
           Ok(gateways) => {
-            let sync = sync_gateways(&state, &gateways).await;
-            for w in sync.sync_warnings {
-              tracing::warn!("下发 IP 规则：{w}");
+            for name in gateways.into_keys() {
+              retries.entry(name.clone()).or_insert_with(|| {
+                tokio::spawn(retry_gateway(state.clone(), name))
+              });
             }
             crate::core_status::record_loop("ip_acl", true, None);
           }

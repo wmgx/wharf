@@ -1000,6 +1000,21 @@ pub struct GatewayRender {
 }
 
 impl GatewayRender {
+  // 封禁和租约独立生效。计划校验只排除这部分，实际下发仍用最新规则。
+  pub fn plan_fingerprint(
+    &self,
+    world: &World,
+    net: &Net,
+    name: &str,
+  ) -> Result<String, ApiError> {
+    if net.ip_acl.bans.is_empty() && net.ip_acl.leases.is_empty() {
+      return Ok(self.fingerprint());
+    }
+    let mut base = net.clone();
+    base.ip_acl = Default::default();
+    Ok(gateway_render(world, &base, name)?.fingerprint())
+  }
+
   /// 下发内容的指纹：compose 和配置各自的 hash 一起再算一次。
   pub fn fingerprint(&self) -> String {
     render::hash(&format!(
