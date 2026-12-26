@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/sheet";
 import { useShell } from "@/store/shell-store";
 import type { AlertHistoryView, AlertsView } from "@/types";
+import { DomainRecheck } from "./domain-recheck";
 
 const clock = (ms: number) =>
   new Date(ms).toLocaleString("zh-CN", {
@@ -243,6 +244,16 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
                   </div>
                 )}
 
+                {selected.source === "domain_down" && selected.subject && (
+                  <DomainRecheck
+                    host={selected.subject}
+                    onDone={() => {
+                      refreshAlerts();
+                      refreshHistory();
+                    }}
+                  />
+                )}
+
                 <AlertOffendersPanel
                   meta={selected.meta}
                   rule={selected.source}
@@ -257,6 +268,7 @@ export function History({ onOpenRule }: { onOpenRule?: (ruleId: string) => void 
                     </div>
                     <AlertRemediationButtons
                       rule={selected.source}
+                      ruleName={nameOf(selected.source)}
                       subject={selected.subject}
                       onDone={() => {
                         refreshAlerts();

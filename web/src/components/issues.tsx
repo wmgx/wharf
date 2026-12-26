@@ -6,9 +6,7 @@ import { api } from "@/api";
 import { useActions } from "@/components/actions";
 import { Row, Rows } from "@/components/kit";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
 import { orderUpgradeTags, serviceImageContainers, upgradeTagLabel } from "@/lib/serviceUpdates";
 import { useStatus } from "@/status";
 import type { AlertAckView, AlertTarget, Issue } from "@/types";
@@ -16,71 +14,50 @@ import type { AlertAckView, AlertTarget, Issue } from "@/types";
 const clock = (ms: number) => new Date(ms).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 export function ackSummary(ack: AlertAckView): string {
-  return `已确认 · ${ack.by} · ${clock(ack.at)}${ack.note ? ` · ${ack.note}` : ""}`;
+  return `已知 · ${ack.by} · ${clock(ack.at)}${ack.note ? ` · ${ack.note}` : ""}`;
 }
 
 export function AckButton({ target, ack, onDone }: { target: AlertTarget; ack?: AlertAckView | null; onDone?: () => void }) {
   const { refresh } = useStatus();
-  const [open, setOpen] = useState(false);
-  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const submit = async () => {
+  const toggle = async () => {
     if (busy) return;
     setBusy(true);
+    const wasAcked = Boolean(ack);
+    const { rule, subject } = target;
     try {
-      await api.post("/api/alerts/ack", { rule: target.rule, subject: target.subject, note: note.trim() || undefined });
-      setOpen(false);
-      setNote("");
+      await api.post(wasAcked ? "/api/alerts/unack" : "/api/alerts/ack", { rule, subject });
       refresh();
       onDone?.();
+      toast.success(wasAcked ? "已取消已知" : "已标为已知", {
+        action: {
+          label: "撤销",
+          onClick: () => {
+            api
+              .post(wasAcked ? "/api/alerts/ack" : "/api/alerts/unack", { rule, subject })
+              .then(() => {
+                refresh();
+                onDone?.();
+              })
+              .catch(() => {});
+          },
+        },
+      });
     } catch (e) {
-      toast.error("确认失败", { description: (e as Error).message });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const unack = async () => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await api.post("/api/alerts/unack", { rule: target.rule, subject: target.subject });
-      refresh();
-      onDone?.();
-    } catch (e) {
-      toast.error("取消确认失败", { description: (e as Error).message });
+      toast.error(wasAcked ? "取消已知失败" : "标为已知失败", { description: (e as Error).message });
     } finally {
       setBusy(false);
     }
   };
 
   if (ack) {
-    return <Button variant="ghost" size="xs" disabled={busy} onClick={unack}>取消确认</Button>;
+    return <Button variant="ghost" size="xs" disabled={busy} onClick={() => void toggle()}>取消已知</Button>;
   }
   return (
-    <>
-      <Button variant="outline" size="xs" onClick={() => setOpen(true)}>确认</Button>
-      <Dialog open={open} onOpenChange={(o) => { setOpen(o); if (!o) setNote(""); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>确认告警</DialogTitle>
-          </DialogHeader>
-          <Input
-            autoFocus
-            maxLength={200}
-            placeholder="备注（可选）"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
-          />
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setOpen(false)}>取消</Button>
-            <Button disabled={busy} onClick={submit}>{busy ? "处理中…" : "确认"}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+    <Button variant="outline" size="xs" disabled={busy} onClick={() => void toggle()}>
+      标为已知
+    </Button>
   );
 }
 
@@ -90,7 +67,7 @@ export function useIssues(): Issue[] {
 }
 
 export function issueCount(issues: Issue[]): number {
-  return issues.filter((i) => i.level !== "info").length;
+  return issues.filter((i) => i.level !== "info" && !i.ack).length;
 }
 
 export function issueDestination({ code, subject }: Issue) {
@@ -195,8 +172,8 @@ export function IssueRow({ issue }: { issue: Issue }) {
 export function ObjectIssues({ kind, name }: { kind: string; name: string }) {
   const issues = useIssues().filter((i) => i.subject?.kind === kind && i.subject.name === name);
   if (!issues.length) return null;
-  const faults = issues.filter((issue) => issue.level === "fault");
-  const rest = issues.filter((issue) => issue.level !== "fault");
+  const faults = issues.filter((issue) => issue.level === "fault" && !issue.ack);
+  const rest = issues.filter((issue) => issue.level !== "fault" || Boolean(issue.ack));
   return (
     <div className="space-y-2">
       {faults.length > 0 && (
