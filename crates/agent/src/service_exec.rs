@@ -57,11 +57,11 @@ exec 3<&-
 watchdog=
 if [ "$5" -gt 0 ]; then
   (
-    timer=
-    trap '[ -z "$timer" ] || kill "$timer" 2>/dev/null; exit 0' TERM
+    # 等 sleep 退出再走：它若被过继给容器 1 号进程，多数应用不回收，会一直占着进程数。
+    # `$!` 还等于 `$pid` 说明 sleep 还没启动。
+    trap '[ "$!" = "$pid" ] || { kill "$!"; wait "$!"; } 2>/dev/null; exit 0' TERM
     sleep "$5" &
-    timer=$!
-    wait "$timer" || exit 0
+    wait "$!" || exit 0
     killed=0
     if [ -r "$2/pid" ] && read -r pgid < "$2/pid" 2>/dev/null; then
       case "$pgid" in
@@ -446,6 +446,46 @@ mod tests {
       assert!(output.stderr.contains("detail"), "{output:?}");
       assert!(!output.stderr.contains(&session.marker));
     }
+  }
+
+  #[tokio::test]
+  async fn finished_exec_task_waits_for_watchdog_sleep() {
+    let temp = tempfile::tempdir().unwrap();
+    let ready = temp.path().join("ready");
+    let exited = temp.path().join("exited");
+    let session = Session {
+      dir: temp.path().join("exec").to_string_lossy().into_owned(),
+      marker: "__WHARF_SE_fixture__".into(),
+    };
+    // 替身收到 TERM 后 1 秒才退出，看门狗不等它的话任务会先结束。
+    let script = r#"sleep() {
+  trap 'command sleep 1; : > "$EXITED"; exit 0' TERM
+  : > "$READY"
+  while :; do command sleep 0.1; done
+}
+"#
+    .to_string()
+      + WRAPPER;
+    let mut args = session.args(
+      r#"while [ ! -e "$READY" ]; do sleep 0.05; done"#,
+      "legacy",
+      "30",
+    );
+    args[2] = &script;
+    let cmd = crate::exec::Cmd::new("sh")
+      .args(args.into_iter().skip(1))
+      .env("READY", &ready.to_string_lossy())
+      .env("EXITED", &exited.to_string_lossy())
+      .timeout(Duration::from_secs(15));
+    let (output, timed_out) = crate::task::run_wrapped(
+      cmd,
+      &session.marker,
+      &Ctx::detached(),
+    )
+    .await
+    .unwrap();
+    assert!(!timed_out && output.success, "{output:?}");
+    assert!(exited.exists(), "看门狗没有等 sleep 退出");
   }
 
   #[tokio::test]
