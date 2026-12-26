@@ -91,6 +91,50 @@ export type AcmeChallenge = "http" | "dns";
 
 export type Action = "create" | "update" | "delete" | "adopt";
 
+export interface ActionArg {
+  about?: string;
+  default?: unknown;
+  position?: number | null;
+  repeat?: boolean;
+  required?: boolean;
+  to?: string | null;
+  type?: ArgType;
+}
+
+export interface ActionAuth {
+  header?: string;
+  value?: string;
+}
+
+export interface ActionBinding {
+  defaults?: Record<string, unknown>;
+  port?: string | null;
+  secret?: string;
+  set?: string;
+}
+
+export interface ActionCheck {
+  equals?: unknown;
+  path?: string;
+}
+
+export interface ActionSet {
+  about?: string;
+  actions?: Record<string, ActionSpec>;
+  auth?: ActionAuth | null;
+  error?: string | null;
+  ok?: ActionCheck | null;
+}
+
+export interface ActionSpec {
+  about?: string;
+  args?: Record<string, ActionArg>;
+  effect?: Effect | null;
+  request?: string;
+  response?: ResponseKind;
+  returns?: string[];
+}
+
 export type Actual = "running" | "restarting" | "stopped" | "partial" | "missing" | "offline" | "unknown";
 
 export interface AdoptMountSpec {
@@ -528,6 +572,8 @@ export interface ApplyRequest {
   wait_lock_secs?: number | null;
 }
 
+export type ArgType = "string" | "int" | "bytes" | "time_ms" | "file";
+
 /**
  * 一条操作记录或登录记录。
  */
@@ -880,6 +926,13 @@ export interface CertStatus {
  * 对期望状态的局部修改。CLI 的 `service deploy`、`route add` 等命令都生成它。
  */
 export type Change = {
+  name: string;
+  op: "upsert_action_set";
+  spec: ActionSet;
+} | {
+  name: string;
+  op: "remove_action_set";
+} | {
   name: string;
   op: "upsert_egress_proxy";
   spec: EgressProxy;
@@ -1673,6 +1726,8 @@ export interface EdgeVersionView {
   source?: string | null;
   url?: string | null;
 }
+
+export type Effect = "read" | "write";
 
 export interface EgressInfo {
   asn: string | null;
@@ -3285,7 +3340,7 @@ export interface PendingCheck {
 /**
  * 权限点。token 持有一组；页面登录的会话有全部权限。
  */
-export type Perm = "summary" | "read" | "plan" | "apply" | "confirm" | "exec" | "host" | "admin";
+export type Perm = "summary" | "use" | "read" | "plan" | "apply" | "confirm" | "exec" | "host" | "admin";
 
 export interface Plan {
   /**
@@ -3622,6 +3677,8 @@ export interface ResolvedImage {
    */
   platforms?: string[] | null;
 }
+
+export type ResponseKind = "json" | "file";
 
 export interface RestartSchedule {
   catch_up_mins?: number | null;
@@ -4478,6 +4535,7 @@ export interface ServiceReport {
 }
 
 export interface ServiceSpec {
+  actions?: ActionBinding | null;
   /**
    * 自动更新：每天检查一次，有新版本就自动更新。默认只支持无数据卷服务，有数据卷需显式开启 `auto_update_allow_stateful`。
    */
