@@ -472,6 +472,7 @@ pub struct StepPlan {
 /// 存进数据库的完整计划。
 #[derive(Clone)]
 pub struct Planned {
+  pub(crate) undo_of: Option<String>,
   pub(crate) force_remove: Option<crate::force_remove::Removal>,
   pub plan: Plan,
   pub base_instances: BTreeMap<String, String>,

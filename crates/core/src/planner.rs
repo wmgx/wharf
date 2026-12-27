@@ -1651,6 +1651,7 @@ pub(crate) fn finish_plan(
     require_armed,
   };
   Planned {
+    undo_of: None,
     force_remove: b.force_remove,
     plan,
     base_instances,
@@ -1975,6 +1976,9 @@ pub(crate) fn save_in(
   let id = &planned.plan.plan_id;
   let mut body =
     serde_json::to_value(&planned.plan).map_err(db::json_err)?;
+  if let Some(run_id) = &planned.undo_of {
+    body["undo_of"] = json!(run_id);
+  }
   if let Some(removal) = &planned.force_remove {
     body["force_remove"] = json!(removal);
   }

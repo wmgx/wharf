@@ -208,6 +208,8 @@ async fn emit_deploy_event(
 #[derive(serde::Deserialize)]
 struct StoredPlanBody {
   #[serde(default)]
+  undo_of: Option<String>,
+  #[serde(default)]
   force_remove: Option<crate::force_remove::Removal>,
   #[serde(flatten)]
   plan: Plan,
@@ -878,9 +880,17 @@ pub(crate) async fn start_with_actor(
       error
     }
   };
+  // 看门狗按带保险记录回滚，升级前启动的执行也能完成。
+  let auto_rollback = auth.is_none()
+    && system_actor == crate::armed_apply::AUTO_ROLLBACK_ACTOR;
+  let undo_source =
+    stored.body.undo_of.as_ref().filter(|_| !auto_rollback);
+  let undo_scope = auth.and_then(|a| a.services.clone());
   let reason =
     crate::db_snapshot::plan_trigger_reason(plan, &stored.steps);
   if reason.is_some() || skip.is_some() {
+    let source = undo_source.cloned();
+    let scope = undo_scope.clone();
     let checked_plan = plan.clone();
     let refs = stored.body.account_refs.clone();
     let base_instances = stored.body.base_instances.clone();
@@ -890,6 +900,11 @@ pub(crate) async fn start_with_actor(
     state
       .db
       .call_credentials(move |c, key| {
+        if let Some(id) = source {
+          let world =
+            crate::world::World::from_rows(db::all_resources(c)?)?;
+          crate::undo::check_in_tx(c, &id, scope.as_ref(), &world)?;
+        }
         require_fresh(
           c,
           key,
@@ -960,6 +975,8 @@ pub(crate) async fn start_with_actor(
   silence_steps(&guard, &stored.steps, run.actor.as_deref());
   let confirm_within_secs = req.confirm_within_secs;
   {
+    let undo_of = stored.body.undo_of;
+    let route_effects = stored.body.route_effects;
     let removal = stored.body.force_remove;
     let account_refs = stored.body.account_refs;
     let base_instances = stored.body.base_instances;
@@ -1000,6 +1017,11 @@ pub(crate) async fn start_with_actor(
       .db
       .call_credentials(move |c, key| {
         let tx = c.transaction().map_err(sql_err)?;
+        let before_world =
+          crate::world::World::from_rows(db::all_resources(&tx)?)?;
+        if !auto_rollback && let Some(id) = &undo_of {
+          crate::undo::check_in_tx(&tx, id, undo_scope.as_ref(), &before_world)?;
+        }
         require_fresh(
           &tx,
           key,
@@ -1010,12 +1032,10 @@ pub(crate) async fn start_with_actor(
         )?;
         check_service_action_agents(&checked_state, &tx, &step_plans)?;
         crate::force_remove::check_cleanup(&tx, &step_plans)?;
-        let before_world =
-          crate::world::World::from_rows(db::all_resources(&tx)?)?;
         let _task_guards = removal.as_ref()
           .map(|r| r.apply(&checked_state, &tx, &before_world, &writes))
           .transpose()?;
-        let mut undo_record = crate::undo::build_record(
+        let undo_record = crate::undo::build_record(
           &before_world,
           &writes,
           &step_plans,
@@ -1033,25 +1053,6 @@ pub(crate) async fn start_with_actor(
             check_dns_gateway(&after_world, &active, host, gateway)?;
           }
         }
-        if !force_remove && !writes.is_empty() {
-          let undone_source = policy_plan
-            .note
-            .as_deref()
-            .and_then(|n| {
-              n.strip_prefix("撤销执行 ")
-                .or_else(|| n.strip_prefix("带保险自动回滚 "))
-            });
-          if let Some(src_run_id) = undone_source {
-            crate::undo::mark_undone_in_tx(&tx, src_run_id)?;
-          } else {
-            crate::undo::finalize_after_versions(
-              &mut undo_record,
-              &writes,
-              &after_world,
-            );
-            crate::undo::save_in_tx(&tx, &undo_record)?;
-          }
-        }
         if let Some(confirm_secs) = confirm_within_secs {
           let armed = crate::armed_apply::prepare_in_tx(
             &tx,
@@ -1064,6 +1065,12 @@ pub(crate) async fn start_with_actor(
             confirm_secs,
           )?;
           crate::armed_apply::save_in_tx(&tx, &armed)?;
+        }
+        if !force_remove && !writes.is_empty() {
+          crate::undo::save_in_tx(
+            &tx, undo_record, &writes, (&before_world, &after_world),
+            &policy_plan, &route_effects, undo_of.as_deref(),
+          )?;
         }
         crate::pending::stage(&tx, &run_id, &policy_plan, &writes, &step_plans)?;
         tx.execute(

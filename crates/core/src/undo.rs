@@ -1,12 +1,17 @@
-//! 撤销最近一次可逆计划执行（`wharf undo`）。
-//!
-//! 每次带配置写入的 `apply` 在提交事务里把修改前的反向 [Change] 和提交后的资源版本
-//! 存入 `settings["undo.last"]`。撤销默认只生成标准 [Plan]，由用户预览后再执行。
+//! 每次配置提交都保留反向变更与提交后的内容。撤销仍走普通计划和执行流程。
 
-use std::{collections::BTreeMap, sync::Arc};
+mod history;
+pub(crate) use history::{check_in_tx, save_in_tx};
 
-use axum::{Extension, Json, extract::State};
-use rusqlite::Connection;
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
+
+use axum::{
+  Extension, Json,
+  extract::{Query, State},
+};
 use serde::{Deserialize, Serialize};
 use wharf_api_types::{
   ApiError, ErrorCode,
@@ -20,20 +25,18 @@ use crate::{
   api::ApiResult,
   audit::AuditSlot,
   auth::Auth,
-  db::{self, Write, json_err},
+  db::{self, Write},
   planner::{self, Planned, Step, StepPlan},
   snapshot,
   state::AppState,
   world::{
-    KIND_ACTION_SET, KIND_BOOKMARK, KIND_EDGE, KIND_EGRESS_PROXY,
-    KIND_GATEWAY, KIND_ROUTE, KIND_SERVER, KIND_SERVICE, KIND_VAR,
-    World, git_ref,
+    KIND_ACTION_SET, KIND_BOOKMARK, KIND_DNS, KIND_EDGE,
+    KIND_EGRESS_PROXY, KIND_GATEWAY, KIND_ROUTE, KIND_SERVER,
+    KIND_SERVICE, KIND_VAR, World, git_ref,
   },
 };
 
-pub const UNDO_LAST_KEY: &str = "undo.last";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct UndoRecord {
   pub run_id: String,
   pub plan_id: String,
@@ -43,34 +46,19 @@ pub(crate) struct UndoRecord {
   #[serde(default)]
   pub inverse_changes: Vec<Change>,
   #[serde(default)]
-  pub after_versions: BTreeMap<String, u64>,
+  after: BTreeMap<String, Option<history::Content>>,
+  #[serde(default)]
+  scope_services: Option<BTreeSet<String>>,
+  #[serde(skip)]
+  seq: i64,
+  #[serde(skip)]
+  undo_of: Option<String>,
+  #[serde(skip)]
+  undone_by: Option<String>,
   #[serde(default)]
   pub summary: Vec<String>,
   #[serde(default)]
   pub non_reversible_reasons: Vec<String>,
-  #[serde(default)]
-  pub already_undone: bool,
-}
-
-fn version_in_world(world: &World, kind: &str, name: &str) -> u64 {
-  match kind {
-    KIND_SERVER => world.servers.get(name).map_or(0, |r| r.version),
-    KIND_SERVICE => world.services.get(name).map_or(0, |r| r.version),
-    KIND_GATEWAY => world.gateways.get(name).map_or(0, |r| r.version),
-    KIND_ROUTE => world.routes.get(name).map_or(0, |r| r.version),
-    KIND_EDGE => world.edge_apps.get(name).map_or(0, |r| r.version),
-    KIND_BOOKMARK => {
-      world.bookmarks.get(name).map_or(0, |r| r.version)
-    }
-    KIND_ACTION_SET => {
-      world.action_sets.get(name).map_or(0, |r| r.version)
-    }
-    KIND_EGRESS_PROXY => {
-      world.egress_proxies.get(name).map_or(0, |r| r.version)
-    }
-    KIND_VAR => world.vars.get(name).map_or(0, |r| r.version),
-    _ => 0,
-  }
 }
 
 fn write_target(write: &Write) -> Option<(&str, &str, bool)> {
@@ -372,95 +360,13 @@ pub(crate) fn build_record(
     actor,
     at_ms,
     inverse_changes,
-    after_versions: BTreeMap::new(),
+    after: BTreeMap::new(),
+    scope_services: None,
+    seq: 0,
+    undo_of: None,
+    undone_by: None,
     summary,
     non_reversible_reasons: non_reversible,
-    already_undone: false,
-  }
-}
-
-pub(crate) fn finalize_after_versions(
-  record: &mut UndoRecord,
-  writes: &[Write],
-  after: &World,
-) {
-  for write in writes {
-    if let Some((kind, name, _)) = write_target(write) {
-      record.after_versions.insert(
-        format!("{kind}/{name}"),
-        version_in_world(after, kind, name),
-      );
-    }
-  }
-}
-
-pub(crate) fn save_in_tx(
-  c: &Connection,
-  record: &UndoRecord,
-) -> Result<(), ApiError> {
-  let raw = serde_json::to_string(record).map_err(json_err)?;
-  db::set_setting(c, UNDO_LAST_KEY, Some(&raw))
-}
-
-pub(crate) fn load_from_conn(
-  c: &Connection,
-) -> Result<Option<UndoRecord>, ApiError> {
-  let Some(raw) = db::setting(c, UNDO_LAST_KEY)? else {
-    return Ok(None);
-  };
-  Ok(serde_json::from_str(&raw).ok())
-}
-
-pub(crate) fn mark_undone_in_tx(
-  c: &Connection,
-  source_run_id: &str,
-) -> Result<(), ApiError> {
-  if let Some(mut record) = load_from_conn(c)?
-    && record.run_id == source_run_id
-    && !record.already_undone
-  {
-    record.already_undone = true;
-    save_in_tx(c, &record)?;
-  }
-  Ok(())
-}
-
-pub(crate) fn compute_stale_resources(
-  record: &UndoRecord,
-  current: &World,
-) -> Vec<String> {
-  record
-    .after_versions
-    .iter()
-    .filter_map(|(addr, &expected)| {
-      let (kind, name) = addr.split_once('/')?;
-      let actual = version_in_world(current, kind, name);
-      (actual != expected).then(|| addr.clone())
-    })
-    .collect()
-}
-
-pub(crate) fn to_status_view(
-  record: Option<&UndoRecord>,
-  current: &World,
-) -> UndoStatusView {
-  let Some(record) = record else {
-    return UndoStatusView::default();
-  };
-  let stale_resources = compute_stale_resources(record, current);
-  let reversible = record.non_reversible_reasons.is_empty()
-    && !record.inverse_changes.is_empty();
-  UndoStatusView {
-    available: true,
-    run_id: Some(record.run_id.clone()),
-    plan_id: Some(record.plan_id.clone()),
-    actor: record.actor.clone(),
-    at_ms: Some(record.at_ms),
-    reversible,
-    already_undone: record.already_undone,
-    summary: record.summary.clone(),
-    non_reversible_reasons: record.non_reversible_reasons.clone(),
-    stale_resources,
   }
 }
 
@@ -485,24 +391,56 @@ pub(crate) async fn build_reverse_plan(
   .await
 }
 
-/// `GET /api/undo`：纯只读查看最近一次可撤销记录与漂移状态。
+#[derive(Default, Deserialize)]
+pub struct Selector {
+  run_id: Option<String>,
+  plan_id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct ListQuery {
+  limit: Option<usize>,
+}
+
 pub async fn status(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  Query(query): Query<Selector>,
 ) -> ApiResult<UndoStatusView> {
   auth.require(Perm::Read)?;
   let view = s
     .db
-    .call(|c| {
-      let record = load_from_conn(c)?;
+    .call(move |c| {
+      let scope = auth.services.as_ref();
+      let Some(record) = history::select(c, &query, scope)? else {
+        return Ok(UndoStatusView::default());
+      };
       let world = World::from_rows(db::all_resources(c)?)?;
-      Ok(to_status_view(record.as_ref(), &world))
+      Ok(record.status(&world, scope.is_some()))
     })
     .await?;
   Ok(Json(view))
 }
 
-/// `POST /api/undo`：基于最近一次执行记录生成反向计划（不自动执行）。
+pub async fn list(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Query(query): Query<ListQuery>,
+) -> ApiResult<Vec<UndoStatusView>> {
+  auth.require(Perm::Read)?;
+  let views = s
+    .db
+    .call(move |c| {
+      history::list(
+        c,
+        auth.services.as_ref(),
+        query.limit.unwrap_or(100),
+      )
+    })
+    .await?;
+  Ok(Json(views))
+}
+
 pub async fn create_plan(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -511,97 +449,41 @@ pub async fn create_plan(
 ) -> ApiResult<Plan> {
   auth.require(Perm::Plan)?;
   let req = body.map(|b| b.0).unwrap_or_default();
-  let (record, world) = s
+  let query = Selector {
+    run_id: req.run_id,
+    plan_id: req.expected_plan_id,
+  };
+  let scope = auth.services.clone();
+  let record = s
     .db
-    .call(|c| {
-      let record = load_from_conn(c)?;
+    .call(move |c| {
       let world = World::from_rows(db::all_resources(c)?)?;
-      Ok((record, world))
+      history::checked(c, &query, scope.as_ref(), &world)
     })
     .await?;
-  let record = record.ok_or_else(|| {
-    ApiError::not_found("没有可撤销的最近一次操作")
-      .with_hint("仅在执行过带配置变更的计划后才支持 wharf undo")
-  })?;
-  if req.expected_plan_id.is_some_and(|id| id != record.plan_id) {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        "已有更新的配置变更，无法回滚这次计划",
-      )
-      .into(),
-    );
-  }
-  if record.already_undone && !req.force {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        format!("最近一次操作（{}）已经撤销过", record.run_id),
-      )
-      .with_hint("如需强制再次生成反向计划，请加 --force")
-      .into(),
-    );
-  }
-  if !record.non_reversible_reasons.is_empty() {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        format!(
-          "最近一次操作包含不可逆变更：{}",
-          record.non_reversible_reasons.join("；")
-        ),
-      )
-      .with_hint("不可逆变更无法通过 undo 恢复，请查看数据库热快照")
-      .suggest("wharf snapshot list")
-      .into(),
-    );
-  }
-  if record.inverse_changes.is_empty() {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        "最近一次操作没有可撤销的配置变更",
-      )
-      .into(),
-    );
-  }
-  let stale = compute_stale_resources(&record, &world);
-  if !stale.is_empty() && !req.force {
-    return Err(
-      ApiError::new(
-        ErrorCode::Conflict,
-        format!(
-          "以下资源在上次操作后又有新改动：{}",
-          stale.join("、")
-        ),
-      )
-      .with_hint("确认要覆盖这些后续改动请加 --force")
-      .into(),
-    );
-  }
-  let planned = build_reverse_plan(
-    &s,
-    record.inverse_changes,
-    format!("撤销执行 {}", record.run_id),
-    auth.has(Perm::Admin),
+  crate::api::standard_plan(
+    s,
+    auth,
+    Default::default(),
+    audit,
+    None,
+    PlanRequest {
+      changes: record.inverse_changes,
+      note: Some(format!("撤销执行 {}", record.run_id)),
+      ..Default::default()
+    },
+    Some(record.run_id),
   )
-  .await?;
-  planner::save(&s, &planned).await?;
-  audit.set_detail(format!(
-    "生成撤销计划 {}（源执行 {}）",
-    planned.plan.plan_id, record.run_id
-  ));
-  Ok(Json(planned.plan))
+  .await
 }
 
 #[cfg(test)]
 mod tests {
-  use std::collections::BTreeSet;
-
-  use wharf_api_types::plan::ApplyRequest;
-
   use super::*;
-  use crate::security_receipt::tests::auth;
+  use crate::{
+    rules::tests::test_state, security_receipt::tests::auth,
+  };
+  use wharf_api_types::plan::ApplyRequest;
 
   #[test]
   fn undo_marks_secret_writes_as_non_reversible() {
@@ -609,184 +491,272 @@ mod tests {
       name: "fixture".into(),
       value: "fixture-value".into(),
     }];
-    let world = World::default();
-    let mut record =
-      build_record(&world, &writes, &[], "r", "p", None, 0);
-    finalize_after_versions(&mut record, &writes, &world);
+    let record = build_record(
+      &World::default(),
+      &writes,
+      &[],
+      "r",
+      "p",
+      None,
+      0,
+    );
     assert_eq!(record.non_reversible_reasons.len(), 1);
     assert!(record.inverse_changes.is_empty());
-    assert!(record.after_versions.is_empty());
+    assert!(record.after.is_empty());
   }
 
-  #[tokio::test]
-  async fn undo_captures_inverse_detects_staleness_and_blocks_non_reversible()
-   {
-    let state = crate::rules::tests::test_state();
-    // 先准备一条变量，再用标准 plan + apply 修改它。
-    state
-      .db
-      .call(|c| {
-        db::apply_write(
-          c,
-          &Write::Upsert {
-            kind: KIND_VAR.into(),
-            name: "GREETING".into(),
-            spec: serde_json::json!({"value": "v1"}),
-            meta: serde_json::json!({}),
-          },
-        )
-      })
-      .await
-      .unwrap();
+  async fn apply(
+    state: &Arc<AppState>,
+    plan: Plan,
+    caller: &Auth,
+  ) -> Result<String, ApiError> {
+    crate::apply::start(
+      state.clone(),
+      ApplyRequest {
+        plan_id: plan.plan_id,
+        confirm: plan.needs_confirm,
+        verify_before_dns: None,
+        skip_snapshot: false,
+        confirm_within_secs: None,
+        wait_lock_secs: None,
+      },
+      &caller.perms,
+      Some((caller, "fixture".into())),
+    )
+    .await
+    .map(|r| r.run_id)
+  }
 
+  async fn set(
+    state: &Arc<AppState>,
+    name: &str,
+    value: &str,
+  ) -> String {
     let planned = planner::make_plan(
-      &state,
+      state,
       PlanRequest {
         changes: vec![Change::UpsertVar {
-          name: "GREETING".into(),
-          value: "v2".into(),
+          name: name.into(),
+          value: value.into(),
         }],
         ..Default::default()
       },
     )
     .await
     .unwrap();
-    planner::save(&state, &planned).await.unwrap();
-    let resp = crate::apply::start(
-      state.clone(),
-      ApplyRequest {
-        plan_id: planned.plan.plan_id.clone(),
-        confirm: vec![],
-        verify_before_dns: None,
-        skip_snapshot: false,
-        confirm_within_secs: None,
-        wait_lock_secs: None,
-      },
-      &BTreeSet::from([Perm::Admin, Perm::Apply]),
-      None,
+    planner::save(state, &planned).await.unwrap();
+    apply(state, planned.plan, &auth(true)).await.unwrap()
+  }
+
+  async fn reverse(
+    state: &Arc<AppState>,
+    caller: Auth,
+    req: UndoRequest,
+  ) -> Result<Plan, ApiError> {
+    create_plan(
+      State(state.clone()),
+      caller,
+      Extension(AuditSlot::default()),
+      Some(Json(req)),
     )
     .await
-    .unwrap();
+    .map(|p| p.0)
+    .map_err(|e| e.0)
+  }
 
-    let view = status(State(state.clone()), auth(true))
-      .await
-      .map_err(|e| e.0)
-      .unwrap()
-      .0;
-    assert!(view.available);
-    assert!(view.reversible);
-    assert!(!view.already_undone);
-    assert_eq!(view.run_id.as_deref(), Some(resp.run_id.as_str()));
-    assert!(view.stale_resources.is_empty());
+  async fn undo(
+    state: &Arc<AppState>,
+    id: Option<&str>,
+  ) -> Result<String, ApiError> {
+    let plan = reverse(
+      state,
+      auth(true),
+      UndoRequest {
+        run_id: id.map(str::to_owned),
+        ..Default::default()
+      },
+    )
+    .await?;
+    apply(state, plan, &auth(true)).await
+  }
 
-    // 打开失败记录后又有别的计划写入，不能撤回错的计划。
-    let mismatch = create_plan(
+  #[tokio::test]
+  async fn undo_older_plan_keeps_unrelated_changes() {
+    let state = test_state();
+    let a = set(&state, "X", "a").await;
+    set(&state, "Y", "b").await;
+    let view = status(
       State(state.clone()),
       auth(true),
-      Extension(AuditSlot::default()),
-      Some(Json(UndoRequest {
-        expected_plan_id: Some("p_older".into()),
-        ..Default::default()
-      })),
+      Query(Selector {
+        run_id: Some(a),
+        plan_id: None,
+      }),
     )
     .await
-    .err()
+    .unwrap()
+    .0;
+    assert!(view.can_undo);
+    assert_eq!(view.resources, ["var/X"]);
+    let plan = reverse(
+      &state,
+      auth(true),
+      UndoRequest {
+        expected_plan_id: view.plan_id,
+        ..Default::default()
+      },
+    )
+    .await
     .unwrap();
-    assert_eq!(mismatch.0.code, ErrorCode::Conflict);
+    apply(&state, plan, &auth(true)).await.unwrap();
+    let world = snapshot::load(&state.db).await.unwrap().world;
+    assert!(!world.vars.contains_key("X"));
+    assert_eq!(world.vars["Y"].value, "b");
+  }
 
-    // 后续直接改动 GREETING -> 应检测到漂移并默认 Conflict 拦截。
-    state
-      .db
-      .call(|c| {
-        db::apply_write(
-          c,
-          &Write::Upsert {
-            kind: KIND_VAR.into(),
-            name: "GREETING".into(),
-            spec: serde_json::json!({"value": "v3"}),
-            meta: serde_json::json!({}),
-          },
-        )
-      })
+  #[tokio::test]
+  async fn undo_conflict_clears_when_content_is_restored() {
+    let state = test_state();
+    set(&state, "X", "original").await;
+    let a = set(&state, "X", "a").await;
+    let b = set(&state, "X", "b").await;
+    let error = reverse(
+      &state,
+      auth(true),
+      UndoRequest {
+        force: true,
+        run_id: Some(a.clone()),
+        ..Default::default()
+      },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+      error.message.contains("var/X") && error.message.contains(&b)
+    );
+    assert!(error.hint.unwrap().contains(&format!("wharf undo {b}")));
+    undo(&state, Some(&b)).await.unwrap();
+    undo(&state, Some(&a)).await.unwrap();
+    assert_eq!(
+      snapshot::load(&state.db).await.unwrap().world.vars["X"].value,
+      "original"
+    );
+  }
+
+  #[tokio::test]
+  async fn undo_walks_back_then_restores_by_run_id() {
+    let state = test_state();
+    let a = set(&state, "X", "a").await;
+    set(&state, "X", "b").await;
+    set(&state, "X", "c").await;
+    undo(&state, None).await.unwrap();
+    undo(&state, None).await.unwrap();
+    let last = undo(&state, None).await.unwrap();
+    assert_eq!(
+      undo(&state, None).await.unwrap_err().code,
+      ErrorCode::NotFound
+    );
+    assert!(
+      !snapshot::load(&state.db)
+        .await
+        .unwrap()
+        .world
+        .vars
+        .contains_key("X")
+    );
+    undo(&state, Some(&last)).await.unwrap();
+    let view = status(
+      State(state.clone()),
+      auth(true),
+      Query(Selector::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(view.run_id, Some(a));
+    assert!(view.can_undo);
+    assert_eq!(
+      snapshot::load(&state.db).await.unwrap().world.vars["X"].value,
+      "a"
+    );
+  }
+
+  #[tokio::test]
+  async fn undo_rechecks_before_commit() {
+    let state = test_state();
+    set(&state, "X", "a").await;
+    let plan = reverse(&state, auth(true), UndoRequest::default())
       .await
       .unwrap();
-    let stale_view = status(State(state.clone()), auth(true))
-      .await
-      .map_err(|e| e.0)
-      .unwrap()
-      .0;
-    assert_eq!(stale_view.stale_resources, vec!["var/GREETING"]);
-
-    let err = create_plan(
-      State(state.clone()),
-      auth(true),
-      Extension(AuditSlot::default()),
-      None,
-    )
-    .await
-    .err()
-    .unwrap()
-    .0;
-    assert_eq!(err.code, ErrorCode::Conflict);
-
-    // 加 --force 允许基于记录生成反向计划，并执行后恢复为 v1。
-    let undo_plan = create_plan(
-      State(state.clone()),
-      auth(true),
-      Extension(AuditSlot::default()),
-      Some(Json(UndoRequest {
-        force: true,
-        expected_plan_id: view.plan_id,
-      })),
-    )
-    .await
-    .map_err(|e| e.0)
-    .unwrap()
-    .0;
-    crate::apply::start(
-      state.clone(),
-      ApplyRequest {
-        plan_id: undo_plan.plan_id,
-        confirm: undo_plan.needs_confirm,
-        verify_before_dns: None,
-        skip_snapshot: false,
-        confirm_within_secs: None,
-        wait_lock_secs: None,
-      },
-      &BTreeSet::from([Perm::Admin, Perm::Apply, Perm::Confirm]),
-      None,
-    )
-    .await
-    .unwrap();
-    let world = snapshot::load(&state.db).await.unwrap().world;
-    assert_eq!(world.vars["GREETING"].value, "v1");
-    let after = status(State(state.clone()), auth(true))
-      .await
-      .map_err(|e| e.0)
-      .unwrap()
-      .0;
-    assert!(after.already_undone);
-
-    // 不可逆步骤（purge_data）必须记录不可逆原因。
-    let non_rev = build_record(
-      &World::default(),
-      &[],
-      &[StepPlan {
-        items: vec![1],
-        title: "下线并清数据".into(),
-        step: Step::ServiceDown {
-          server: "s1".into(),
-          service: "db".into(),
-          purge_data: true,
-          instance_id: None,
-          has_relative_mounts: false,
-        },
-      }],
-      "r_purge",
-      "p_purge",
-      None,
-      0,
+    set(&state, "X", "b").await;
+    let error = apply(&state, plan, &auth(true)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+      snapshot::load(&state.db).await.unwrap().world.vars["X"].value,
+      "b"
     );
-    assert!(!non_rev.non_reversible_reasons.is_empty());
+  }
+
+  #[tokio::test]
+  async fn scoped_token_cannot_read_plan_or_apply_foreign_undo() {
+    let state = test_state();
+    let id = set(&state, "X", "a").await;
+    let scoped = || Auth {
+      services: Some(BTreeSet::from(["app".into()])),
+      ..auth(false)
+    };
+    let rows = list(
+      State(state.clone()),
+      scoped(),
+      Query(ListQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(rows.is_empty());
+    let error = status(
+      State(state.clone()),
+      scoped(),
+      Query(Selector {
+        run_id: Some(id.clone()),
+        plan_id: None,
+      }),
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert_eq!(error.code, ErrorCode::Forbidden);
+    assert!(!error.message.contains("var/X"));
+    let req = UndoRequest {
+      run_id: Some(id),
+      ..Default::default()
+    };
+    assert_eq!(
+      reverse(&state, scoped(), req.clone())
+        .await
+        .unwrap_err()
+        .code,
+      ErrorCode::Forbidden
+    );
+    let plan = reverse(&state, auth(true), req).await.unwrap();
+    assert_eq!(
+      apply(&state, plan, &scoped()).await.unwrap_err().code,
+      ErrorCode::Forbidden
+    );
+  }
+
+  #[test]
+  fn old_snapshot_uses_current_defaults() {
+    let record: UndoRecord = serde_json::from_value(serde_json::json!({
+      "run_id":"r1","plan_id":"p1","at_ms":0,
+      "after":{"bookmark/b1":{"bookmark":{"title":"test","url":"https://example.org"}}}
+    })).unwrap();
+    let world = World::from_rows(vec![db::ResourceRow {
+      kind: KIND_BOOKMARK.into(), name: "b1".into(), version: 7,
+      spec: serde_json::json!({"order":0, "url":"https://example.org", "title":"test"}),
+      meta: serde_json::json!({}),
+    }]).unwrap();
+    assert!(record.status(&world, false).stale_resources.is_empty());
   }
 }

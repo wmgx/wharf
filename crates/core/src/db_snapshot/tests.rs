@@ -135,6 +135,7 @@ async fn apply_snapshot_failure_is_atomic_and_admin_skip_is_audited()
     .await
     .unwrap();
   let mut planned = Planned {
+    undo_of: None,
     force_remove: None,
     baseline_scope: None,
     plan,

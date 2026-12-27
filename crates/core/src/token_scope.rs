@@ -125,6 +125,8 @@ pub fn check_service_scope(
   match *method {
     Method::GET | Method::HEAD => match path.as_slice() {
       ["", "api", "whoami" | "version" | "actions"]
+      | ["", "api", "undo"]
+      | ["", "api", "undo", "list"]
       | ["", "api", "uploads", _] => true,
       ["", "api", "services", name, ..] => {
         contains_service(services, name)
@@ -181,7 +183,7 @@ pub fn check_service_scope(
       | ["", "api", "routes", _, "sso", "test" | "refresh"]
       | ["", "api", "sso", "test-all"]
       | ["", "api", "ip-acl", "allow-me"]
-      | ["", "api", "plan" | "apply"]
+      | ["", "api", "plan" | "apply" | "undo"]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "runs", _, "cancel" | "retry"]
       | ["", "api", "convert", "docker-run"] => {
@@ -775,7 +777,6 @@ mod tests {
       "/api/servers/s1/images",
       "/api/servers/s1/prune/preview",
       "/api/apply/armed",
-      "/api/undo",
       "/api/locks",
       "/api/upgrade/preflight",
       "/api/upgrade/rollback",
@@ -801,7 +802,6 @@ mod tests {
       "/api/servers/s1/host-units/demo.service/action",
       "/api/apply/confirm",
       "/api/apply/rollback",
-      "/api/undo",
       "/api/upgrade/rollback",
     ] {
       assert!(

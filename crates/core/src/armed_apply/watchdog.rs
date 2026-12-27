@@ -244,7 +244,7 @@ async fn run_reverse_apply(
   if record.undo_changes.is_empty() {
     return Ok(None);
   }
-  let planned = crate::undo::build_reverse_plan(
+  let mut planned = crate::undo::build_reverse_plan(
     state,
     record.undo_changes.clone(),
     format!("带保险自动回滚 {}", record.run_id),
@@ -252,6 +252,7 @@ async fn run_reverse_apply(
   )
   .await
   .map_err(|e| (None, e))?;
+  planned.undo_of = Some(record.run_id.clone());
   if planned.writes.is_empty() && planned.steps.is_empty() {
     return Ok(None);
   }

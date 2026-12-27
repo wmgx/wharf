@@ -1090,6 +1090,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/undo",
       get(crate::undo::status).post(crate::undo::create_plan),
     )
+    .route("/api/undo/list", get(crate::undo::list))
     .route("/api/locks", get(crate::locks::show))
     .route("/api/runs", get(list_runs))
     .route("/api/runs/{id}", get(show_run))
@@ -1299,7 +1300,7 @@ async fn check_cli(
 // STATUS
 
 #[derive(Default, Deserialize)]
-struct BriefQuery {
+pub(crate) struct BriefQuery {
   brief: Option<String>,
   preview_secrets: Option<String>,
 }
@@ -4074,6 +4075,20 @@ async fn make_plan(
     }
     PlanInput::Standard(req) => *req,
   };
+  standard_plan(s, auth, query, audit, cli_api(&headers), req, None)
+    .await
+}
+
+/// 手动撤销与普通计划共用请求预检、范围校验和返回内容裁剪。
+pub(crate) async fn standard_plan(
+  s: Arc<AppState>,
+  auth: Auth,
+  query: BriefQuery,
+  audit: crate::audit::AuditSlot,
+  cli_version: Option<u32>,
+  req: PlanRequest,
+  undo_of: Option<String>,
+) -> ApiResult<Plan> {
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
   {
@@ -4084,7 +4099,7 @@ async fn make_plan(
     guard_dangerous(&s, &req).await?;
   }
   let mut snap = snapshot::load(&s.db).await?;
-  if cli_api(&headers) == Some(2) {
+  if cli_version == Some(2) {
     require_cli_runtime_options(&snap.world, &req)?;
   }
   if let Some(names) = &query.preview_secrets {
@@ -4161,7 +4176,7 @@ async fn make_plan(
         .flatten()
     }));
   }
-  let planned = if req.service_action.is_some() {
+  let mut planned = if req.service_action.is_some() {
     planner::make_service_action_plan(
       &s,
       req,
@@ -4192,6 +4207,7 @@ async fn make_plan(
     &planned.plan,
     &planned.route_effects,
   )?;
+  planned.undo_of = undo_of;
   if query.preview_secrets.is_none() {
     planner::save(&s, &planned).await?;
   }
