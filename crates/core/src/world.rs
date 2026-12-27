@@ -169,6 +169,43 @@ pub fn effective_dns_ttl(route: &RouteSpec, proxied: bool) -> u32 {
   }
 }
 
+pub fn resolve_dns_ttl(
+  account: &str,
+  explicit: Option<u32>,
+  proxied: bool,
+  has_backup: bool,
+  caps: wharf_providers::DnsCapabilities,
+) -> Result<u32, ApiError> {
+  let ttl = if proxied {
+    caps.default_ttl
+  } else {
+    explicit.unwrap_or(if has_backup {
+      BACKUP_DEFAULT_DNS_TTL.max(caps.min_ttl)
+    } else {
+      caps.default_ttl
+    })
+  };
+  caps
+    .check_ttl(account, ttl)
+    .map_err(|e| ApiError::invalid(e.message))?;
+  Ok(ttl)
+}
+
+pub fn effective_dns_ttl_for(
+  account: &str,
+  route: &RouteSpec,
+  proxied: bool,
+  caps: wharf_providers::DnsCapabilities,
+) -> Result<u32, ApiError> {
+  resolve_dns_ttl(
+    account,
+    route.dns_ttl,
+    proxied,
+    route.backup_gateway.is_some(),
+    caps,
+  )
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
   pub servers: BTreeMap<String, ServerRow>,

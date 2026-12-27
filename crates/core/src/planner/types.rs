@@ -29,7 +29,7 @@ pub fn tunnel_target(id: &str) -> String {
   format!("{id}.cfargotunnel.com")
 }
 
-fn default_dns_ttl() -> u32 {
+pub(super) fn default_dns_ttl() -> u32 {
   1
 }
 
@@ -480,6 +480,7 @@ pub struct Planned {
   pub account_refs: BTreeSet<String>,
   pub host_requirements: Vec<crate::host_access::HostRequirement>,
   pub route_effects: crate::token_scope::RouteEffects,
+  pub(crate) dns_foreign: BTreeSet<crate::dns_records::ForeignRecord>,
   pub steps: Vec<StepPlan>,
   pub writes: Vec<Write>,
 }
@@ -495,6 +496,7 @@ pub(crate) struct Builder {
   pub(crate) items: Vec<PlanItem>,
   pub(crate) steps: Vec<StepPlan>,
   pub(super) route_effects: crate::token_scope::RouteEffects,
+  pub(crate) dns_foreign: BTreeSet<crate::dns_records::ForeignRecord>,
   pub(crate) warnings: Vec<String>,
   /// 这次计划查到的镜像 ID：服务 → 镜像 → `sha256:…`。
   pub(super) image_ids: BTreeMap<String, BTreeMap<String, String>>,

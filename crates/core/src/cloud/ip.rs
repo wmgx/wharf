@@ -61,7 +61,16 @@ fn routes(
       continue;
     }
     let host = &row.spec.hostname;
-    let resolved = crate::dns_records::resolve(id, &row.spec, &net)?;
+    let (account, _) =
+      snap.account_for(host).ok_or_else(|| dns_error(host))?;
+    let caps = snapshot::dns_provider(account)?.capabilities();
+    let resolved = crate::dns_records::resolve_for_caps(
+      id,
+      &account.name,
+      &row.spec,
+      &net,
+      caps,
+    )?;
     if resolved.content != ip
       || resolved.to_provider().record_type
         != wharf_providers::DnsRecordType::A
@@ -135,9 +144,17 @@ impl Record {
     let owner = Owner {
       id: self.owned.route_id.clone(),
     };
+    let comments = dns.capabilities().supports_comment;
+    if !comments && !snap.owned.contains(&self.owned) {
+      return Err(dns_error(host));
+    }
     let mut want = self.spec.to_provider();
-    let records =
-      snapshot::with_timeout("核对公网解析", dns.list(host)).await?;
+    let records = snapshot::with_timeout_for(
+      &account.kind,
+      "核对公网解析",
+      dns.list(host),
+    )
+    .await?;
     let mut a = records.iter().filter(|r| {
       r.canonical["type"] == "A" || r.canonical["type"] == "CNAME"
     });
@@ -145,7 +162,7 @@ impl Record {
     if a.next().is_some()
       || record.scope != self.owned.scope
       || record.remote_id != self.owned.remote_id
-      || !dns.is_owned(record, &owner)
+      || (comments && !dns.is_owned(record, &owner))
     {
       return Err(dns_error(host));
     }
@@ -158,14 +175,16 @@ impl Record {
       return Err(dns_error(host));
     }
     want.content = to.to_owned();
-    let updated = snapshot::with_timeout(
+    let updated = snapshot::with_timeout_for(
+      &account.kind,
       "更新公网解析",
       dns.upsert(host, &want, &owner, Some(record)),
     )
     .await?;
     if updated.remote_id != record.remote_id
       || updated.canonical != want.canonical()
-      || !dns.is_owned(&updated, &owner)
+      || updated.scope != record.scope
+      || (comments && !dns.is_owned(&updated, &owner))
     {
       return Err(dns_error(host));
     }

@@ -342,7 +342,14 @@ pub async fn discover(
     stream::iter(jobs.into_iter().map(
       |(account, zone)| async move {
         let provider = snapshot::dns_provider(&account)?;
-        let recs = snapshot::with_timeout(
+        if !provider.capabilities().supports_zone_list {
+          return Err(ApiError::invalid(format!(
+            "账号 {} 不支持列出 zone 全量记录",
+            account.name
+          )));
+        }
+        let recs = snapshot::with_timeout_for(
+          &account.kind,
           &format!("读取 {zone} 的解析记录"),
           provider.list_zone_records(&zone),
         )

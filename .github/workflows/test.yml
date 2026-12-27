@@ -50,11 +50,6 @@ jobs:
           # CLI 测试在 libtest 工作线程运行，给它与主线程相同的栈空间。
           RUST_MIN_STACK: "8388608"
           WHARF_TEST_COMPOSE: "1"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cloudflare-plan
-          path: crates/core/cloudflare_plan.json
-          if-no-files-found: error
       - name: 上传编译计时报告
         if: always()
         uses: actions/upload-artifact@v4
