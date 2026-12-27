@@ -2266,3 +2266,93 @@ async fn old_agent_rejects_exec_guard_v1_rollback_and_allows_legacy_hello()
     .unwrap();
   assert!(ok.started);
 }
+
+#[tokio::test]
+async fn stale_conn_late_replies_and_reports_do_not_corrupt_new_conn()
+{
+  let _guard = crate::rules::tests::TEST_LOCK.lock().await;
+  crate::rules::tests::reset_memory();
+  let state = crate::rules::tests::test_state();
+  state.db.call(|c| {
+    let report = serde_json::to_string(&AgentReport {
+      build: "fresh-new".into(),
+      ..Default::default()
+    }).map_err(crate::db::json_err)?;
+    c.execute(
+      "INSERT INTO agents (server, public_key, report) VALUES ('s1','s1',?1)",
+      [report],
+    ).map_err(sql_err)?;
+    Ok(())
+  }).await.unwrap();
+  let (old, _rx) = probe_connection(1, "s1");
+  let (new, mut requests) = probe_connection(2, "s1");
+  state.hub.register("s1", old.clone());
+  state.hub.register("s1", new.clone());
+  assert!(old.closed.is_cancelled());
+  let (tx, mut progress) = mpsc::unbounded_channel();
+  let caller = {
+    let state = state.clone();
+    tokio::spawn(async move {
+      state
+        .hub
+        .call::<Value>(
+          "s1",
+          AgentOp::Report,
+          Duration::from_millis(500),
+          Some(Arc::new(move |line| tx.send(line).unwrap())),
+          &CancellationToken::new(),
+        )
+        .await
+    })
+  };
+  let CoreMsg::Request { id, .. } =
+    tokio::time::timeout(Duration::from_millis(500), requests.recv())
+      .await
+      .unwrap()
+      .unwrap()
+  else {
+    panic!("缺少请求")
+  };
+  old.deliver_reply(AgentMsg::Progress {
+    id,
+    line: "stale-progress".into(),
+  });
+  old.deliver_reply(AgentMsg::Response {
+    id,
+    result: Ok(Value::from("stale")),
+  });
+  assert!(progress.try_recv().is_err());
+  assert!(!caller.is_finished());
+  new.deliver_reply(AgentMsg::Response {
+    id,
+    result: Ok(Value::from("fresh")),
+  });
+  assert_eq!(caller.await.unwrap().unwrap(), "fresh");
+  assert!(progress.try_recv().is_err());
+
+  let reports = Arc::new(ReportSlot::default());
+  let worker = tokio::spawn(report_worker(
+    state.clone(),
+    "s1".into(),
+    old,
+    reports.clone(),
+  ));
+  reports.push(
+    now_ms(),
+    AgentReport {
+      build: "stale-old".into(),
+      ..Default::default()
+    },
+  );
+  tokio::time::timeout(Duration::from_secs(1), worker)
+    .await
+    .unwrap()
+    .unwrap();
+  let agent = state
+    .db
+    .call(|c| crate::db::agent(c, "s1"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(agent.report.unwrap().build, "fresh-new");
+}

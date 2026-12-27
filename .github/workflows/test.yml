@@ -26,7 +26,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: 重复核对旧连接迟到上报
+        run: |
+          for i in {1..16}; do
+            cargo test --no-fail-fast -p wharf-core stale_conn_late_replies_and_reports_do_not_corrupt_new_conn
+          done
         env:
           # CLI 测试在 libtest 工作线程运行，给它与主线程相同的栈空间。
           RUST_MIN_STACK: "8388608"
