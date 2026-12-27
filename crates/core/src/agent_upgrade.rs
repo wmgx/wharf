@@ -1233,87 +1233,115 @@ pub async fn upgrade_core(
       }
     },
     async |prepared, image_id, snapshot_id| {
-      let keep_old_image = prepared.current_image_id.is_some()
-        && s.hub.exec_guard_v1_conn_id(&core.server).is_ok();
-      if keep_old_image {
-        crate::upgrade_guard::record_rollback_target(
-          &s,
-          wharf_api_types::exec_guard::CoreRollbackTarget {
-            previous_version: VERSION.to_string(),
-            previous_build: BUILD.to_string(),
-            previous_image: core_build_image()
-              .unwrap_or_else(|| core_image_for_tag("latest")),
-            previous_image_id: prepared.current_image_id,
-            snapshot_id,
-            upgraded_at_ms: crate::db::now_ms(),
-          },
-        )
-        .await?;
-      }
-      let pending = PendingCoreUpgrade {
-        from_build: BUILD.to_string(),
-        target_image: prepared.image,
-        actor: actor.clone(),
-        server: core.server.clone(),
-        container_id: id.clone(),
-        started_at: crate::db::now_ms(),
-      };
-      save_pending_core_upgrade(&s, &pending).await?;
-      // 在下发 AgentOp::Upgrade 之前提前落库标记，避免接班容器先停掉控制面导致标记丢失。
-      if req.then_agents {
-        let marker = serde_json::to_string(&AgentsAfterState {
-          from: BUILD.to_string(),
-          started_at: crate::db::now_ms(),
-          expected: expected_servers.clone(),
-        })
-        .map_err(crate::db::json_err)?;
-        if let Err(err) = s
-          .db
-          .call(move |c| {
-            crate::db::set_setting(c, AGENTS_AFTER_KEY, Some(&marker))
-          })
-          .await
-        {
-          let _ = clear_pending_core_upgrade(&s).await;
-          return Err(err);
-        }
-      }
-      let result: Result<UpgradeResult, ApiError> = core
-        .call(
-          &s,
-          AgentOp::Upgrade(UpgradeJob {
-            expected_image: Some(image_id),
-            keep_old_image,
-            pull_stall_timeout_secs: None,
-            pull_max_timeout_secs: None,
-            ..job.clone()
-          }),
-          SWAP_TIMEOUT,
-          None,
-          &cancel,
-        )
-        .await;
-      match &result {
-        Ok(res) if res.started => {}
-        _ => {
-          let _ = clear_pending_core_upgrade(&s).await;
-          if req.then_agents {
-            let _ = s
-              .db
-              .call(|c| {
-                crate::db::set_setting(c, AGENTS_AFTER_KEY, None)
-              })
-              .await;
-          }
-        }
-      }
-      result
+      dispatch_core_upgrade(
+        &s,
+        &core,
+        &job,
+        prepared,
+        image_id,
+        snapshot_id,
+        &actor,
+        &id,
+        req.then_agents,
+        &expected_servers,
+        &cancel,
+      )
+      .await
     },
   )
   .await?;
   attach_check_error(&mut r, requested_tag.as_deref(), check_error);
   _guard.finish_silence(r.started);
   Ok(Json(r))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_core_upgrade(
+  s: &AppState,
+  core: &crate::core_node::VerifiedCore,
+  job: &UpgradeJob,
+  prepared: UpgradePreparation,
+  image_id: String,
+  snapshot_id: Option<String>,
+  actor: &str,
+  container_id: &str,
+  then_agents: bool,
+  expected_servers: &[String],
+  cancel: &CancellationToken,
+) -> Result<UpgradeResult, ApiError> {
+  let keep_old_image = prepared.current_image_id.is_some()
+    && s.hub.exec_guard_v1_conn_id(&core.server).is_ok();
+  if keep_old_image {
+    crate::upgrade_guard::record_rollback_target(
+      s,
+      wharf_api_types::exec_guard::CoreRollbackTarget {
+        previous_version: VERSION.to_string(),
+        previous_build: BUILD.to_string(),
+        previous_image: core_build_image()
+          .unwrap_or_else(|| core_image_for_tag("latest")),
+        previous_image_id: prepared.current_image_id,
+        snapshot_id,
+        upgraded_at_ms: crate::db::now_ms(),
+      },
+    )
+    .await?;
+  }
+  let pending = PendingCoreUpgrade {
+    from_build: BUILD.to_string(),
+    target_image: prepared.image,
+    actor: actor.to_owned(),
+    server: core.server.clone(),
+    container_id: container_id.to_owned(),
+    started_at: crate::db::now_ms(),
+  };
+  save_pending_core_upgrade(s, &pending).await?;
+  // 在下发 AgentOp::Upgrade 之前提前落库标记，避免接班容器先停掉控制面导致标记丢失。
+  if then_agents {
+    let marker = serde_json::to_string(&AgentsAfterState {
+      from: BUILD.to_string(),
+      started_at: crate::db::now_ms(),
+      expected: expected_servers.to_vec(),
+    })
+    .map_err(crate::db::json_err)?;
+    if let Err(err) = s
+      .db
+      .call(move |c| {
+        crate::db::set_setting(c, AGENTS_AFTER_KEY, Some(&marker))
+      })
+      .await
+    {
+      let _ = clear_pending_core_upgrade(s).await;
+      return Err(err);
+    }
+  }
+  let result: Result<UpgradeResult, ApiError> = core
+    .call(
+      s,
+      AgentOp::Upgrade(UpgradeJob {
+        expected_image: Some(image_id),
+        keep_old_image,
+        pull_stall_timeout_secs: None,
+        pull_max_timeout_secs: None,
+        ..job.clone()
+      }),
+      SWAP_TIMEOUT,
+      None,
+      cancel,
+    )
+    .await;
+  match &result {
+    Ok(res) if res.started => {}
+    _ => {
+      let _ = clear_pending_core_upgrade(s).await;
+      if then_agents {
+        let _ = s
+          .db
+          .call(|c| crate::db::set_setting(c, AGENTS_AFTER_KEY, None))
+          .await;
+      }
+    }
+  }
+  result
 }
 
 pub(crate) async fn upgrade_with_snapshot(
@@ -1367,6 +1395,20 @@ pub(crate) async fn upgrade_with_timeouts(
   progress: ProgressFn,
   cancel: &CancellationToken,
   timeouts: AgentUpgradeTimeouts,
+) -> Result<(), ApiError> {
+  upgrade_with_timeouts_for(
+    state, server, progress, cancel, timeouts, BUILD,
+  )
+  .await
+}
+
+pub(crate) async fn upgrade_with_timeouts_for(
+  state: &AppState,
+  server: &str,
+  progress: ProgressFn,
+  cancel: &CancellationToken,
+  timeouts: AgentUpgradeTimeouts,
+  current_build: &str,
 ) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let row = snap.world.servers.get(server).ok_or_else(|| {
@@ -1517,7 +1559,9 @@ pub(crate) async fn upgrade_with_timeouts(
     let now = state.hub.conn_id(server);
     if now.is_some() && now != before {
       let build = reported_build(state, server).await?;
-      if BUILD == "dev" || build.as_deref() == Some(BUILD) {
+      if current_build == "dev"
+        || build.as_deref() == Some(current_build)
+      {
         clear_missed_server(state, server).await;
         progress(format!(
           "新 agent 已上线，构建号 {}",
