@@ -66,6 +66,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
   const [submitted, setSubmitted] = useState(false);
   const [state, setState] = useState<State>("idle");
   const [progress, setProgress] = useState("");
+  const [percent, setPercent] = useState<number>();
   const [copied, setCopied] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const inFlight = useRef<AbortController | null>(null);
@@ -100,10 +101,18 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
     inFlight.current = controller;
     setState("running");
     setCopied(false);
+    setPercent(file && info.response !== "file" ? 0 : undefined);
     setProgress(file ? `正在上传 ${fileLabel}` : info.response === "file" ? "正在下载…" : "正在执行…");
     try {
-      const result = await invokeAction(service, actionName, info, args, file, header, controller.signal, (loaded, total) => {
-        setProgress(`正在下载 · ${bytes(loaded)}${total == null ? "" : "/" + bytes(total)}`);
+      const result = await invokeAction(service, actionName, info, args, file, header, controller.signal, (loaded, total, uploading) => {
+        const size = bytes(loaded) + (total == null ? "" : "/" + bytes(total));
+        if (uploading && file) {
+          const pct = total ? Math.floor(100 * loaded / total) : 100;
+          setPercent(pct);
+          setProgress(pct === 100 ? "已上传，等待应用响应…" : `正在上传 ${file.name} · ${size} (${pct}%)`);
+        } else {
+          setProgress(`正在下载 · ${size}`);
+        }
       });
       if ("objectUrl" in result && result.objectUrl) {
         const url = result.objectUrl;
@@ -198,7 +207,18 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
                 </Field>
               );
             })}
-            {running && <Notice kind="info" className="flex items-center gap-2 break-all"><LoaderCircleIcon className="size-4 shrink-0 animate-spin" />{progress}</Notice>}
+            {running && (
+              <Notice kind="info" className="space-y-2">
+                <div className="flex items-center gap-2 break-all">
+                  <LoaderCircleIcon className="size-4 shrink-0 animate-spin" />{progress}
+                </div>
+                {percent != null && (
+                  <div className="h-1.5 rounded-full bg-secondary overflow-hidden">
+                    <div className="h-full bg-primary" style={{ width: percent + "%" }} />
+                  </div>
+                )}
+              </Notice>
+            )}
             {state === "cancelled" && <Notice kind="warn">{write ? "已取消；修改请求可能已送达应用，结果未知" : "已取消"}</Notice>}
             {state === "uncertain" && (
               <Notice kind="warn">

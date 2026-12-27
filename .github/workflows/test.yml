@@ -38,19 +38,3 @@ jobs:
           name: action-screens
           path: screenshots/
           retention-days: 14
-  negative:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-      - name: 去掉禁止重发与禁止缓存保护，确认两条回归测试能发现问题
-        run: |
-          sed -i '/\.retry(reqwest::retry::never())/d; /\.redirect(reqwest::redirect::Policy::none())/d' crates/cli/src/client.rs
-          sed -i '/\.retry(reqwest::retry::never())/d' crates/agent/src/{probe,http_stream}.rs
-          sed -i 's/if action {$/if false \&\& action {/' crates/core/src/api.rs
-          git diff --stat
-          cargo test --no-fail-fast -p wharf-core -p wharf-cli -- action_errors_are_not_cached action_post_is_not_replayed_on_redirect

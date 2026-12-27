@@ -62,6 +62,7 @@ export function sensitiveArg(name: string) {
 export function isSensitiveResultField(name: string, value: string) {
   return /pass|secret|token|key|auth|cookie|uuid|sub_?id|link|uri|url|credential/i.test(name)
     || /(?:vless|vmess|trojan|ssr?|hysteria2?|hy2|tuic|wg|wireguard|socks5?):\/\/|\S@|-----BEGIN [^-]*PRIVATE KEY-----/i.test(value)
+    || /^https?:\/\/[^\s]+(?:\/d\/|[?&](?:sig|key|token|auth|access_token)=)/i.test(value)
     || /(?:^|\s)[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}(?:$|\s)/.test(value);
 }
 
@@ -156,13 +157,38 @@ async function actionJson(response: Response): Promise<ActionResult> {
   return { result: body.result, warning: typeof body.warning === "string" ? body.warning : undefined };
 }
 
-type Progress = (loaded: number, total?: number) => void;
+type Progress = (loaded: number, total?: number, uploading?: boolean) => void;
+
+function uploadAction(url: string, file: File, header: string, signal: AbortSignal, progress: Progress) {
+  return new Promise<ActionResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("POST", `${url}/upload`);
+    xhr.timeout = 0;
+    xhr.setRequestHeader("Cache-Control", "no-store");
+    xhr.setRequestHeader("X-Wharf-Action-Args", header);
+    xhr.upload.onprogress = (event) => progress(event.loaded, file.size, true);
+    xhr.upload.onload = () => progress(file.size, file.size, true);
+    xhr.onerror = xhr.ontimeout = () => reject(new ActionError("上传连接中断", true));
+    xhr.onabort = () => reject(signal.reason);
+    xhr.onloadend = () => signal.removeEventListener("abort", abort);
+    xhr.onload = () => {
+      if (xhr.status === 0) return reject(new ActionError("上传连接中断", true));
+      resolve(actionJson(new Response(xhr.responseText || null, { status: xhr.status })));
+    };
+    signal.throwIfAborted();
+    signal.addEventListener("abort", abort, { once: true });
+    xhr.send(file);
+  });
+}
 
 export async function invokeAction(
   service: string, action: string, info: ActionInfo, args: Args, file: File | undefined, header: string,
   signal: AbortSignal, onProgress: Progress,
 ): Promise<ActionResult | SavedFile> {
   const url = `/api/services/${encodeURIComponent(service)}/actions/${encodeURIComponent(action)}`;
+  // 上传后若直接返回文件，仍需以流读取响应，不能把文件当成文本缓冲。
+  if (file && info.response !== "file") return uploadAction(url, file, header, signal, onProgress);
   const response = await fetch(file ? `${url}/upload` : url, {
     method: "POST", cache: "no-store", redirect: "error", signal,
     headers: file ? { "X-Wharf-Action-Args": header } : { "Content-Type": "application/json" },

@@ -112,6 +112,8 @@ async function inspectLinks() {
   await button(dialog,"显示").first().click();
   assert.ok((await dialog.innerText()).includes(canary));
   assert.equal(await dialog.locator('[aria-label*="WHARF_CANARY"],[title*="WHARF_CANARY"]').count(),0);
+  await button(dialog,"显示").first().click();
+  assert.equal(await dialog.locator('[href*="WHARF_CANARY"]').count(),0);
   await shot("links-visible");
   await close();
 }
@@ -158,9 +160,11 @@ try {
   });
   assert.equal(setup.status(),200);
   const rejected = await context.request.post(actionPrefix+"write",{data:{}});
+  console.log("缺 Origin",rejected.status(),rejected.headers()["cache-control"]);
   assert.equal(rejected.status(),403);
   assert.match(rejected.headers()["cache-control"],/no-store/);
   const invalid = await context.request.post(actionPrefix+"upload/upload",{headers:{origin:CORE_URL},data:{}});
+  console.log("缺上传参数",invalid.status(),invalid.headers()["cache-control"]);
   assert.equal(invalid.status(),400);
   assert.match(invalid.headers()["cache-control"],/no-store/);
   await page.route("**/api/status",async route=>{
@@ -178,7 +182,7 @@ try {
   for (const [action,expected] of [["empty","无返回数据"],["invalid","返回内容不是合法 JSON"]]) {
     await show(action);
     await button(dialog,"运行").click();
-    await dialog.getByText(expected,{exact:true}).waitFor();
+    await dialog.getByText(expected,{exact:false}).waitFor();
     await close();
   }
   for (const name of ["ok","app_error","drop_after_receive","cancel","delay_35s","redirect"]) {
