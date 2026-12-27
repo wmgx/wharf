@@ -874,3 +874,252 @@ async fn agent_upgrade_waits_for_slow_reconnect_past_old_240s_limit()
     start.elapsed()
   );
 }
+
+async fn accept_agent_upgrade(
+  requests: &mut tokio::sync::mpsc::UnboundedReceiver<
+    crate::hub::MockRequest,
+  >,
+) {
+  let prep = requests.recv().await.unwrap();
+  assert!(matches!(prep.op, AgentOp::UpgradePrepare(_)));
+  prep.reply(Ok(json!({"image":"agent","image_id":"sha256:new"})));
+  let swap = requests.recv().await.unwrap();
+  assert!(matches!(swap.op, AgentOp::Upgrade(_)));
+  swap.reply(Ok(json!({"image":"agent","started":true})));
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_upgrade_ignores_handover_jitter_and_fails_on_rollback_log()
+ {
+  for rollback in [false, true] {
+    let state = crate::rules::tests::test_state();
+    seed_outdated_server(&state, "s1").await;
+    let (mut requests, _) = state.hub.mock_agent_channel("s1");
+    state.hub.enable_mock_safe_upgrade("s1");
+    state.hub.enable_mock_upgrade_pull_v2("s1");
+    let cancel = CancellationToken::new();
+    let upgrade = upgrade_with_timeouts_for(
+      &state,
+      "s1",
+      Arc::new(|_| {}),
+      &cancel,
+      AgentUpgradeTimeouts::default(),
+      "new2222",
+    );
+    let start = tokio::time::Instant::now();
+    let agent = async {
+      accept_agent_upgrade(&mut requests).await;
+      tokio::time::sleep(Duration::from_secs(5)).await;
+      let (mut old, _) = state.hub.mock_agent_channel("s1");
+      // 交接时旧构建连回，只有接班日志能证实回滚。
+      let log = if rollback {
+        "WARN 新容器没有起来，开始恢复旧容器\nWARN 升级失败，已恢复旧容器：exit 1\n"
+      } else {
+        "INFO 正在等待新容器就绪\n"
+      };
+      let req = old.recv().await.unwrap();
+      assert!(matches!(req.op, AgentOp::UpgradeLog));
+      assert!(
+        start.elapsed() > FIRST_REPORT_WAIT + Duration::from_secs(5)
+      );
+      req.reply(Ok(json!(log)));
+      if rollback {
+        // 第二次读取日志用于拼接错误消息。
+        let req = old.recv().await.unwrap();
+        assert!(matches!(req.op, AgentOp::UpgradeLog));
+        req.reply(Ok(json!(log)));
+      } else {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        state.db.call(|c| {
+          c.execute(
+            "UPDATE agents SET report=json_set(report, '$.build', 'new2222') WHERE server='s1'",
+            [],
+          ).map_err(crate::db::sql_err)?;
+          Ok(())
+        }).await.unwrap();
+        state.hub.mock_agent_channel("s1");
+      }
+    };
+    let (result, done) = tokio::join!(
+      upgrade,
+      tokio::time::timeout(Duration::from_secs(60), agent)
+    );
+    done.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(60));
+    if rollback {
+      let err = result.unwrap_err();
+      assert_eq!(err.code, ErrorCode::AgentFailed);
+      assert!(err.message.contains("已恢复旧 agent"));
+      assert!(err.message.contains("接班容器的日志"));
+      assert!(err.message.contains("恢复旧容器"));
+    } else {
+      result.unwrap();
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_upgrade_cancel_aborts_prepare_stops_batch_and_exits_reconnect()
+ {
+  let state = crate::rules::tests::test_state();
+  seed_outdated_server(&state, "s1").await;
+  seed_outdated_server(&state, "s2").await;
+  let (mut first, mut cancels) = state.hub.mock_agent_channel("s1");
+  let (mut second, _) = state.hub.mock_agent_channel("s2");
+  state.hub.enable_mock_upgrade_pull_v2("s1");
+  state.hub.enable_mock_upgrade_pull_v2("s2");
+  let cancel = CancellationToken::new();
+  let servers = ["s1".into(), "s2".into()];
+  let progress: ProgressFn =
+    Arc::new(|line| assert_ne!(line, "升级 s2"));
+  let (result, done) = tokio::join!(
+    upgrade_each(&state, &servers, progress, &cancel),
+    tokio::time::timeout(Duration::from_secs(30), async {
+      let prep = first.recv().await.unwrap();
+      assert!(matches!(prep.op, AgentOp::UpgradePrepare(_)));
+      cancel.cancel();
+      assert_eq!(cancels.recv().await, Some(prep.id));
+    })
+  );
+  done.unwrap();
+  assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+  assert!(first.try_recv().is_err());
+  assert!(second.try_recv().is_err());
+
+  let cancel = CancellationToken::new();
+  let start = tokio::time::Instant::now();
+  let (result, done) = tokio::join!(
+    upgrade_with_timeouts_for(
+      &state,
+      "s1",
+      Arc::new(|_| {}),
+      &cancel,
+      AgentUpgradeTimeouts::default(),
+      "new2222",
+    ),
+    tokio::time::timeout(Duration::from_secs(30), async {
+      accept_agent_upgrade(&mut first).await;
+      tokio::time::sleep(Duration::from_secs(10)).await;
+      cancel.cancel();
+    })
+  );
+  done.unwrap();
+  assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+  assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn duplicate_upgrade_blocked_by_locks_and_core_upgrade_failure_clears_markers()
+ {
+  use crate::locks::LockSpec;
+  let dir = tempfile::tempdir().unwrap();
+  let mut state = crate::rules::tests::test_state();
+  Arc::get_mut(&mut state).unwrap().data_dir = dir.path().into();
+  seed_outdated_server(&state, "s1").await;
+  state.hub.mock_agent_channel("s1");
+  let admin =
+    || crate::host_access::tests::auth([Perm::Admin], false);
+
+  let hold = state
+    .locks
+    .acquire(LockSpec::apply([]), "已有升级")
+    .unwrap();
+  let err =
+    upgrade_now(State(state.clone()), admin(), Path("s1".into()))
+      .await
+      .unwrap_err();
+  assert_eq!(err.0.code, ErrorCode::Busy);
+  drop(hold);
+
+  let hold = state
+    .locks
+    .acquire(LockSpec::Global, "已有控制面升级")
+    .unwrap();
+  let err = upgrade_core(
+    State(state.clone()),
+    admin(),
+    None,
+    Default::default(),
+    Some(Json(UpgradeCore {
+      force: true,
+      ..Default::default()
+    })),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.0.code, ErrorCode::Busy);
+  drop(hold);
+
+  let cancel = CancellationToken::new();
+  let id = "a".repeat(64);
+  for busy in [true, false] {
+    // 走真实同机挑战，证明绑定到本轮的连接。
+    state.hub.mock_agent_with_backup(
+      "s1",
+      false,
+      false,
+      true,
+      move |op| match op {
+        AgentOp::ProbeCoreHost(probe) => {
+          let path = std::path::Path::new(&probe.data_dir)
+            .join(".core-probe")
+            .join(probe.challenge_id);
+          Ok(json!({"token": std::fs::read_to_string(path).unwrap()}))
+        }
+        AgentOp::Upgrade(_) if busy => {
+          Err(ApiError::new(ErrorCode::Busy, "上一次升级还在进行"))
+        }
+        AgentOp::Upgrade(_) => {
+          Ok(json!({"image":"core","started":false}))
+        }
+        _ => panic!("非预期请求"),
+      },
+    );
+    let mut core = crate::core_node::require_verified_target(
+      &state, "s1", &cancel,
+    )
+    .await
+    .unwrap();
+    core.container_id = Some(id.clone());
+    let job = build_core_upgrade_job(
+      &state,
+      "s1",
+      test_pull(),
+      id.clone(),
+      None,
+    );
+    let prepared = UpgradePreparation {
+      image: "core".into(),
+      image_id: None,
+      current_image_id: None,
+    };
+    let result = dispatch_core_upgrade(
+      &state,
+      &core,
+      &job,
+      prepared,
+      "sha256:new".into(),
+      None,
+      "admin",
+      &id,
+      true,
+      &["s1".into()],
+      &cancel,
+    )
+    .await;
+    if busy {
+      assert_eq!(result.unwrap_err().code, ErrorCode::Busy);
+    } else {
+      assert!(!result.unwrap().started);
+    }
+    state
+      .db
+      .call(|c| {
+        assert!(crate::db::setting(c, CORE_PENDING_KEY)?.is_none());
+        assert!(crate::db::setting(c, AGENTS_AFTER_KEY)?.is_none());
+        Ok(())
+      })
+      .await
+      .unwrap();
+  }
+}

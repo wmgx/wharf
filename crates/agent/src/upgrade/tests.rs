@@ -174,8 +174,10 @@ case "$1" in
   stop)
     target="$4"
     key=$(resolve_target "$target") || exit 1
+    if [ "$MODE" = "stop_fail" ]; then exit 1; fi
     printf 'exited' > "c_${{key}}_status"
     ;;
+  run) exit 1 ;;
   create)
     if [ "$MODE" = "late_create_conflict" ]; then
       sleep 10
@@ -439,6 +441,115 @@ esac
     !log.contains("rm -f wharf-agent-upgrade"),
     "inspect 异常时绝不能误删可能仍在运行的升级助手"
   );
+}
+
+#[tokio::test]
+async fn replace_cleans_stale_backup_and_rolls_back_on_stop_or_snapshot_failure()
+ {
+  tokio::time::timeout(Duration::from_secs(2), async {
+    let (dir, docker) = replace_docker(
+      "wharf-agent",
+      "old-agent-id",
+      "agent",
+      "ok_agent",
+    );
+    std::fs::write(
+      dir.path().join("c_wharf-agent-old_id"),
+      "stale-old-id",
+    )
+    .unwrap();
+    std::fs::write(
+      dir.path().join("c_wharf-agent-old_status"),
+      "exited",
+    )
+    .unwrap();
+    replace_with(
+      &docker,
+      "old-agent-id",
+      "ghcr.io/wmgx/wharf-agent:latest",
+      "sha256:old",
+      CONNECTED,
+      fast_cfg(None),
+    )
+    .await
+    .unwrap();
+    let log =
+      std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let position = |cmd: &str| {
+      log
+        .find(cmd)
+        .unwrap_or_else(|| panic!("缺少 {cmd}：\n{log}"))
+    };
+    assert!(
+      position("rm -f stale-old-id")
+        < position("rename old-agent-id wharf-agent-old")
+    );
+    assert!(
+      position("logs new-container-id")
+        < position("rm -f old-agent-id")
+    );
+
+    // 两种失败都发生在 create 前，原名必须重新指向正在运行的旧容器。
+    let check_restored =
+      |dir: &tempfile::TempDir, name: &str, id: &str| {
+        let read = |file: &str| {
+          std::fs::read_to_string(dir.path().join(file)).unwrap()
+        };
+        assert_eq!(read(&format!("c_{name}_id")), id);
+        assert_eq!(read(&format!("c_{name}_status")), "running");
+        let log = read("log");
+        assert!(!log.contains("create --name"), "{log}");
+        log
+      };
+    let (dir, docker) = replace_docker(
+      "wharf-agent",
+      "old-agent-id",
+      "agent",
+      "stop_fail",
+    );
+    let err = replace_with(
+      &docker,
+      "old-agent-id",
+      "ghcr.io/wmgx/wharf-agent:latest",
+      "sha256:old",
+      CONNECTED,
+      fast_cfg(None),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+      err.contains("停止旧容器") && err.contains("已恢复旧容器"),
+      "{err}"
+    );
+    let log = check_restored(&dir, "wharf-agent", "old-agent-id");
+    assert!(log.contains("stop -t 10 old-agent-id"));
+
+    let (dir, docker) =
+      replace_docker("wharf-core", "old-core-id", "core", "normal");
+    let mut cfg = fast_cfg(None);
+    cfg.restore_snapshot = Some("snap-20261227".into());
+    let err = replace_with(
+      &docker,
+      "old-core-id",
+      "ghcr.io/wmgx/wharf-core:latest",
+      "sha256:old",
+      " 监听 ",
+      cfg,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+      err.contains("恢复数据库热快照 snap-20261227 失败")
+        && err.contains("已恢复旧容器"),
+      "{err}"
+    );
+    let log = check_restored(&dir, "wharf-core", "old-core-id");
+    assert!(log.contains("snapshot restore snap-20261227 --yes"));
+  })
+  .await
+  .unwrap();
 }
 
 #[tokio::test]
@@ -751,6 +862,59 @@ fn inherits_mounts_labels_resources_ipv6_and_diffs_image_env() {
     sock_bind(&old),
     "/run/docker.sock:/var/run/docker.sock"
   );
+}
+
+#[tokio::test]
+async fn start_skips_when_already_on_image_and_rejects_expected_image_drift()
+ {
+  tokio::time::timeout(Duration::from_secs(2), async {
+    let (dir, docker) = crate::docker::fake_docker(
+      r#"
+echo "$*" >> log
+case "$1 $2" in
+  "inspect same"|"inspect old")
+    printf '[{"Image":"sha256:%s","Config":{"Image":"ghcr.io/o/app:latest"}}]\n' "$2" ;;
+  "inspect ghcr.io/o/app:same") echo '[{"Id":"sha256:same"}]' ;;
+  "inspect ghcr.io/o/app:next") echo '[{"Id":"sha256:drifted"}]' ;;
+  "pull "*) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let mut job = UpgradeJob {
+      tag: Some("same".into()),
+      pull: test_policy(),
+      container: Some("same".into()),
+      ready: None,
+      expected_image: None,
+      health_url: None,
+      total_timeout_secs: None,
+      pull_stall_timeout_secs: None,
+      pull_max_timeout_secs: None,
+      keep_old_image: false,
+      rollback_image: None,
+      restore_snapshot: None,
+    };
+    let ctx = Ctx::detached();
+    let agent = || Ok("agent-c".into());
+    let result = start_with_agent(&docker, &job, &ctx, agent).await.unwrap();
+    assert!(!result.started);
+
+    job.container = Some("old".into());
+    job.tag = Some("next".into());
+    job.expected_image = Some("sha256:prepared".into());
+    let err = start_with_agent(&docker, &job, &ctx, agent).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("升级镜像已变化"));
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.contains("pull ghcr.io/o/app:same"));
+    assert!(log.contains("inspect ghcr.io/o/app:next"));
+    assert!(!log.contains("pull ghcr.io/o/app:next"));
+    assert!(!log.contains(HELPER), "{log}");
+    for op in ["tag ", "create ", "start ", "rm "] {
+      assert!(!log.contains(op), "{log}");
+    }
+  }).await.unwrap();
 }
 
 #[tokio::test]
