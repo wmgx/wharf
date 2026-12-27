@@ -82,7 +82,10 @@ pub(super) fn upload(
     return Err(ApiError::invalid("上传文件名不合法"));
   }
   Ok((
-    Call { args },
+    Call {
+      args,
+      auto_run: false,
+    },
     Upload {
       name: filename,
       len,

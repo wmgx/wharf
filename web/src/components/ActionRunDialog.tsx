@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
-  actionEffectLabel, ActionError, actionLabel, initialActionFields, invokeAction, prepareAction,
+  actionEffectLabel, ActionChanged, ActionError, actionLabel, initialActionFields, invokeAction, prepareAction,
   sensitiveArg, sortedActionArgs, type ActionResult, type SavedFile,
 } from "@/lib/serviceActions";
 import type { ActionArg, ActionInfo } from "@/types";
@@ -68,7 +68,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
   actionName: string;
   info: ActionInfo;
   runnable: boolean;
-  autoRun?: boolean;
+  autoRun?: { onChanged: () => void };
   onClose: () => void;
 }) {
   const [info] = useState(initialInfo);
@@ -91,8 +91,8 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
   const invalidFile = !!file && rows.some(({ name }) => info.args[name].type === "file" && errors[name]);
   const [automatic] = useState(() => autoRun && runnable && !invalid
     && info.effect === "read" && info.response === "json" && !Object.values(info.args).some((arg) => arg.type === "file"));
-  const form = state === "idle" || state === "confirm";
-  const running = state === "running";
+  const form = (state === "idle" && !automatic) || state === "confirm";
+  const running = state === "running" || (state === "idle" && automatic);
   const reply = typeof state === "object" && "result" in state ? state : undefined;
   const saved = typeof state === "object" && "filename" in state ? state : undefined;
   const fileLabel = file && `${file.name}（${bytes(file.size)}）`;
@@ -109,7 +109,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
     if (!automatic || autoRan.current) return;
     const timer = window.setTimeout(() => {
       autoRan.current = true;
-      void run();
+      void run(true);
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
@@ -118,7 +118,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
     onClose();
   }
 
-  async function run() {
+  async function run(auto = false) {
     if (inFlight.current || !runnable || invalid) return;
     const controller = new AbortController();
     inFlight.current = controller;
@@ -136,7 +136,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
         } else {
           setProgress(`正在下载 · ${size}`);
         }
-      });
+      }, auto);
       if ("objectUrl" in result && result.objectUrl) {
         const url = result.objectUrl;
         downloadUrl.current = url;
@@ -150,6 +150,8 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
         setState("cancelled");
+      } else if (auto && autoRun && err instanceof ActionChanged) {
+        autoRun.onChanged();
       } else {
         const error = err instanceof ActionError ? err : new ActionError("请求超时或连接中断", true);
         setState(write && error.uncertain ? "uncertain" : error);
@@ -237,7 +239,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
             {running && (
               <Notice kind="info" className="space-y-2">
                 <div className="flex items-center gap-2 break-all">
-                  <LoaderCircleIcon className="size-4 shrink-0 animate-spin" />{progress}
+                  <LoaderCircleIcon className="size-4 shrink-0 animate-spin" />{progress || "正在执行…"}
                 </div>
                 {percent != null && (
                   <div className="h-1.5 rounded-full bg-secondary overflow-hidden">
@@ -282,7 +284,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
         {state === "confirm" && (
           <ConfirmDialog
             open title="确认执行修改动作" danger={false} confirmText="确认执行"
-            busy={!runnable} onConfirm={run} onCancel={() => setState("idle")}
+            busy={!runnable} onConfirm={() => run()} onCancel={() => setState("idle")}
           >
             <Facts className="max-h-60 overflow-auto text-left break-all" items={[
               ["服务", service], ["动作", actionName],

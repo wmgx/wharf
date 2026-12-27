@@ -105,7 +105,8 @@ function SearchActionDialog({ selection, runnable, onClose }: {
   runnable: boolean;
   onClose: () => void;
 }) {
-  const { service, action, autoRun } = selection;
+  const { service, action } = selection;
+  const [autoRun, setAutoRun] = useState(selection.autoRun);
   const [info, setInfo] = useState<ActionInfo | null>();
   useEffect(() => {
     const controller = new AbortController();
@@ -116,10 +117,18 @@ function SearchActionDialog({ selection, runnable, onClose }: {
       })
       .catch(() => { if (!signal.aborted) setInfo(null); });
     return () => controller.abort();
-  }, [service, action]);
+  }, [service, action, autoRun]);
 
   if (info) {
-    return <ActionRunDialog service={service} actionName={action} info={info} runnable={runnable} autoRun={autoRun} onClose={onClose} />;
+    return (
+      <ActionRunDialog
+        service={service} actionName={action} info={info} runnable={runnable} onClose={onClose}
+        autoRun={autoRun ? { onChanged: () => {
+          setInfo(undefined);
+          setAutoRun(false);
+        } } : undefined}
+      />
+    );
   }
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -231,6 +240,35 @@ export function AppShell({
     }
     return item.issue ? issueDestination(item.issue).path : "/inbox";
   };
+
+  const exactService = serviceByName.has(query.trim().toLowerCase());
+  const inboxGroup = inboxSummary.attentionEntries.length > 0 && (
+    <SearchGroup query={query} heading="待处理">
+      {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
+        const key = entry.kind === "group" ? entry.key : entry.item.id;
+        const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
+        const title = entry.kind === "group" ? entry.title : entry.item.title;
+        const targets =
+          entry.kind === "group"
+            ? entry.members.map((m) => m.targetObj).join(" ")
+            : entry.item.targetObj;
+        const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
+        return (
+          <CommandItem
+            key={key}
+            value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
+            onSelect={() => jump(dest)}
+          >
+            <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
+            <span className="truncate">{title}</span>
+            <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
+              {severityLabel(severity)}
+            </span>
+          </CommandItem>
+        );
+      })}
+    </SearchGroup>
+  );
 
   const navGroups: { title?: string; items: NavItem[] }[] = [
     {
@@ -613,33 +651,7 @@ export function AppShell({
               ))}
             </SearchGroup>
           )}
-          {inboxSummary.attentionEntries.length > 0 && (
-            <SearchGroup query={query} heading="待处理">
-              {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
-                const key = entry.kind === "group" ? entry.key : entry.item.id;
-                const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
-                const title = entry.kind === "group" ? entry.title : entry.item.title;
-                const targets =
-                  entry.kind === "group"
-                    ? entry.members.map((m) => m.targetObj).join(" ")
-                    : entry.item.targetObj;
-                const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
-                return (
-                  <CommandItem
-                    key={key}
-                    value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
-                    onSelect={() => jump(dest)}
-                  >
-                    <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
-                    <span className="truncate">{title}</span>
-                    <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
-                      {severityLabel(severity)}
-                    </span>
-                  </CommandItem>
-                );
-              })}
-            </SearchGroup>
-          )}
+          {!exactService && inboxGroup}
           <SearchGroup query={query} heading="服务">
             {services.map((s) => {
               const img = "image" in s.spec.source ? s.spec.source.image : "";
@@ -661,6 +673,7 @@ export function AppShell({
               );
             })}
           </SearchGroup>
+          {exactService && inboxGroup}
           {/* 由搜索词筛选，晚到的动作不触发 cmdk 的首项自动选中。 */}
           {actionMatches.length > 0 && (
             <CommandGroup heading="服务动作" forceMount>
