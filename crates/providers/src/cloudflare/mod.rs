@@ -19,6 +19,12 @@ mod tunnel;
 
 pub const FACTORY: ProviderFactory = ProviderFactory {
   kind: "cloudflare",
+  caps: crate::FactoryCaps {
+    dns: true,
+    tunnel: true,
+    edge: true,
+    compute: false,
+  },
   build,
   discover,
 };
@@ -204,6 +210,10 @@ fn record_from(
 }
 
 impl DnsProvider for CloudflareDns {
+  fn capabilities(&self) -> crate::DnsCapabilities {
+    crate::DnsCapabilities::CLOUDFLARE
+  }
+
   fn validate(
     &self,
     hostname: &str,

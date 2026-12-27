@@ -62,6 +62,8 @@ mod device_auth;
 mod disk;
 mod disk_forecast;
 mod dns_check;
+#[cfg(test)]
+mod dns_decouple_tests;
 mod dns_records;
 mod docker_proxy;
 mod docker_run;

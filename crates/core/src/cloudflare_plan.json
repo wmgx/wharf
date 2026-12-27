@@ -1,0 +1,300 @@
+{
+  "items": [
+    {
+      "action": "update",
+      "address": "gateway/edge",
+      "after": {
+        "config": "[\n  {\n    \"hostname\": \"tunnel.example.test\",\n    \"service\": \"http://127.0.0.1:8080\"\n  }\n]",
+        "server": "s1",
+        "sites": [
+          {
+            "hostname": "tunnel.example.test",
+            "upstream": "127.0.0.1:8080"
+          }
+        ]
+      },
+      "before": null,
+      "id": 1,
+      "impacts": [
+        "restart"
+      ],
+      "layer": "tunnel",
+      "reason": "在账号 cf-baseline 下创建隧道 wharf-edge，部署 cloudflared"
+    },
+    {
+      "action": "create",
+      "address": "route/new.example.test",
+      "after": {
+        "content": "203.0.113.10",
+        "proxied": false,
+        "ttl": 1,
+        "type": "A"
+      },
+      "before": null,
+      "id": 2,
+      "impacts": [],
+      "layer": "dns",
+      "reason": "新建 A 记录"
+    },
+    {
+      "action": "update",
+      "address": "route/ttl.example.test",
+      "after": {
+        "content": "203.0.113.10",
+        "proxied": false,
+        "ttl": 120,
+        "type": "A"
+      },
+      "before": {
+        "content": "203.0.113.10",
+        "proxied": false,
+        "ttl": 1,
+        "type": "A"
+      },
+      "changes": [
+        {
+          "after": 120,
+          "before": 1,
+          "path": "ttl"
+        }
+      ],
+      "id": 3,
+      "impacts": [
+        "restart"
+      ],
+      "layer": "dns",
+      "reason": "记录内容变化"
+    },
+    {
+      "action": "create",
+      "address": "route/tunnel.example.test",
+      "after": {
+        "content": "（隧道创建后确定）.cfargotunnel.com",
+        "proxied": true,
+        "ttl": 1,
+        "type": "CNAME"
+      },
+      "before": null,
+      "id": 4,
+      "impacts": [],
+      "layer": "dns",
+      "reason": "新建 CNAME 记录"
+    },
+    {
+      "action": "delete",
+      "address": "route/old.example.test",
+      "after": null,
+      "before": {
+        "account": "cf-baseline",
+        "remote_id": "r3"
+      },
+      "id": 5,
+      "impacts": [
+        "remove"
+      ],
+      "layer": "dns",
+      "reason": "删除路由留下的 DNS 记录"
+    },
+    {
+      "action": "adopt",
+      "address": "dns/mx",
+      "after": {
+        "content": "mx.example.test",
+        "priority": 10,
+        "proxied": false,
+        "ttl": 1,
+        "type": "MX"
+      },
+      "before": {
+        "content": "mx.example.test",
+        "priority": 10,
+        "proxied": false,
+        "ttl": 1,
+        "type": "MX"
+      },
+      "id": 6,
+      "impacts": [
+        "overwrite"
+      ],
+      "layer": "dns",
+      "reason": "远端已有相同未纳管记录，接管仅写入 Wharf 所有权标记"
+    },
+    {
+      "action": "create",
+      "address": "dns/txt",
+      "after": {
+        "content": "verify=1",
+        "proxied": false,
+        "ttl": 1,
+        "type": "TXT"
+      },
+      "before": null,
+      "id": 7,
+      "impacts": [],
+      "layer": "dns",
+      "reason": "新建 TXT 记录"
+    },
+    {
+      "action": "delete",
+      "address": "dns/gone",
+      "after": null,
+      "before": {
+        "account": "cf-baseline",
+        "remote_id": "r4"
+      },
+      "id": 8,
+      "impacts": [
+        "remove"
+      ],
+      "layer": "dns",
+      "reason": "删除已移除的纯 DNS 记录"
+    }
+  ],
+  "steps": [
+    {
+      "items": [
+        5
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "hostname": "old.example.test",
+        "kind": "dns_delete",
+        "owner": "rt_old",
+        "remote": {
+          "remote_id": "r3",
+          "scope": "z1"
+        }
+      },
+      "title": "删除 old.example.test 的 DNS 记录"
+    },
+    {
+      "items": [
+        8
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "hostname": "gone.example.test",
+        "id": "gone",
+        "kind": "dns_record_delete",
+        "owner": "dns:gone",
+        "remote": {
+          "remote_id": "r4",
+          "scope": "z1"
+        }
+      },
+      "title": "删除 gone.example.test 的 DNS 记录"
+    },
+    {
+      "items": [
+        2
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "existing": null,
+        "expected_gateway": "web",
+        "extra": [],
+        "hostname": "new.example.test",
+        "kind": "dns_upsert",
+        "spec": {
+          "content": "203.0.113.10",
+          "proxied": false,
+          "record_type": "A",
+          "ttl": 1
+        },
+        "verify_target": true
+      },
+      "title": "写入 new.example.test 的 DNS 记录"
+    },
+    {
+      "items": [
+        3
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "existing": {
+          "record_type": "A",
+          "remote_id": "r1",
+          "scope": "z1"
+        },
+        "expected_gateway": "web",
+        "extra": [],
+        "hostname": "ttl.example.test",
+        "kind": "dns_upsert",
+        "spec": {
+          "content": "203.0.113.10",
+          "proxied": false,
+          "record_type": "A",
+          "ttl": 120
+        }
+      },
+      "title": "写入 ttl.example.test 的 DNS 记录"
+    },
+    {
+      "items": [
+        4
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "existing": null,
+        "expected_gateway": "edge",
+        "extra": [],
+        "hostname": "tunnel.example.test",
+        "kind": "dns_upsert",
+        "spec": {
+          "content": "（隧道创建后确定）.cfargotunnel.com",
+          "proxied": true,
+          "record_type": "CNAME",
+          "ttl": 1,
+          "tunnel": "edge"
+        },
+        "verify_target": true
+      },
+      "title": "写入 tunnel.example.test 的 DNS 记录"
+    },
+    {
+      "items": [
+        6
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "existing": {
+          "record_type": "MX",
+          "remote_id": "r2",
+          "scope": "z1"
+        },
+        "extra": [],
+        "hostname": "mail.example.test",
+        "id": "mx",
+        "kind": "dns_record_upsert",
+        "spec": {
+          "content": "mx.example.test",
+          "priority": 10,
+          "proxied": false,
+          "record_type": "MX",
+          "ttl": 1
+        }
+      },
+      "title": "写入 mail.example.test 的 MX 记录"
+    },
+    {
+      "items": [
+        7
+      ],
+      "step": {
+        "account": "cf-baseline",
+        "existing": null,
+        "extra": [],
+        "hostname": "txt.example.test",
+        "id": "txt",
+        "kind": "dns_record_upsert",
+        "spec": {
+          "content": "verify=1",
+          "proxied": false,
+          "record_type": "TXT",
+          "ttl": 1
+        }
+      },
+      "title": "写入 txt.example.test 的 TXT 记录"
+    }
+  ]
+}

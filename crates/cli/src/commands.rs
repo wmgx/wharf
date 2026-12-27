@@ -6602,8 +6602,9 @@ async fn gateway(
           // 隧道网关只有一个厂商账号时自动选它。
           let account = match (kind, account) {
             (GatewayKind::CloudflareTunnel, None) => {
-              let accounts: Vec<AccountView> =
+              let mut accounts: Vec<AccountView> =
                 c.get("/api/accounts").await?;
+              accounts.retain(|a| a.kind == "cloudflare");
               match accounts.as_slice() {
                 [only] => Some(only.name.clone()),
                 [] => {
@@ -8082,8 +8083,10 @@ async fn account(
           return Err(ApiError::invalid("密钥文件过大").into());
         }
         raw
-      } else {
+      } else if kind == "cloudflare" {
         read_secret("Cloudflare API token：")?
+      } else {
+        read_secret("API token：")?
       };
       let v: AccountView = c
         .post(

@@ -1,5 +1,6 @@
 //! 纯 DNS 记录纳管（8.57）、解析记录发现导入与换根域名（P13）。
 
+mod guard;
 mod handlers;
 mod migrate;
 mod plan;
@@ -22,9 +23,33 @@ use wharf_providers::{DnsRecordSpec, DnsRecordType};
 
 use crate::{render::Net, world::World};
 
+pub(crate) use guard::{
+  ForeignRecord, WriteGuard, observe_deletions,
+};
 pub use handlers::{discover, get, list};
 pub use migrate::migrate_zone;
 pub(crate) use plan::plan_items;
+
+/// 有备注时保持原有标记语义。无备注时只相信本地账本里的远端主键。
+pub(crate) fn remote_owner<'a>(
+  record: &'a wharf_providers::RemoteRecord,
+  account: &str,
+  supports_comment: bool,
+  owned: &'a [crate::db::OwnedRecord],
+) -> Option<&'a str> {
+  if supports_comment {
+    record.marker.as_deref()?.strip_prefix("wharf:")
+  } else {
+    owned
+      .iter()
+      .find(|o| {
+        o.account == account
+          && o.scope == record.scope
+          && o.remote_id == record.remote_id
+      })
+      .map(|o| o.route_id.as_str())
+  }
+}
 
 pub const OWNER_PREFIX: &str = "dns:";
 
@@ -365,7 +390,7 @@ impl ResolvedDns {
         ManagedDnsType::Srv => DnsRecordType::SRV,
       },
       content: self.content.clone(),
-      ttl: if self.proxied { 1 } else { self.ttl },
+      ttl: self.ttl,
       proxied: self.proxied,
       priority: self.priority,
       weight: self.weight,
@@ -378,6 +403,22 @@ pub fn resolve(
   id: &str,
   spec: &ManagedDnsSpec,
   net: &Net,
+) -> Result<ResolvedDns, ApiError> {
+  resolve_for_caps(
+    id,
+    "",
+    spec,
+    net,
+    wharf_providers::DnsCapabilities::CLOUDFLARE,
+  )
+}
+
+pub fn resolve_for_caps(
+  id: &str,
+  account: &str,
+  spec: &ManagedDnsSpec,
+  net: &Net,
+  caps: wharf_providers::DnsCapabilities,
 ) -> Result<ResolvedDns, ApiError> {
   let content = if let Some(server) = spec.server_ref() {
     let ip = net.public_ip.get(server).ok_or_else(|| {
@@ -407,7 +448,9 @@ pub fn resolve(
   Ok(ResolvedDns {
     record_type: spec.record_type,
     content,
-    ttl: if proxied { 1 } else { spec.ttl.unwrap_or(1) },
+    ttl: crate::world::resolve_dns_ttl(
+      account, spec.ttl, proxied, false, caps,
+    )?,
     proxied,
     priority: spec.priority,
     weight: spec.weight,
