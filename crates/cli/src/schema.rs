@@ -197,6 +197,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("events", schema_for!(view::EventListResponse)),
     ("event_webhook", schema_for!(view::EventWebhookView)),
     ("task", schema_for!(view::TaskView)),
+    ("task_put", schema_for!(view::TaskPutResult)),
     ("task_run", schema_for!(view::TaskRunView)),
     ("apply_response", schema_for!(plan::ApplyResponse)),
     ("backup_move_preview", schema_for!(view::BackupMovePreview)),

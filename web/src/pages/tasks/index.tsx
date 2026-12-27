@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { PlayIcon, PlusIcon, SearchIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { useActions } from "@/components/actions";
 import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
@@ -23,7 +24,7 @@ import { useStatus } from "@/status";
 import type { Status, TaskRuntime, TaskView } from "@/types";
 import { RuntimeDialog, RuntimesPanel, runtimeLabels } from "./runtimes";
 import { NewTaskDialog } from "./form";
-import { KIND, STATUS, cronText, targetServer, where } from "./model";
+import { KIND, cronText, runStatusDisplay, targetServer, where, writeAction } from "./model";
 import { useSearchParams } from "react-router-dom";
 
 type StatusFilter = "all" | "failed" | "off";
@@ -33,15 +34,9 @@ function kindText(t: TaskView): string {
   return `脚本 · ${t.spec.runtime_env ?? runtimeLabels[t.spec.runtime]}`;
 }
 
-function lastTone(status: NonNullable<TaskView["last"]>["status"]): "ok" | "warn" | "error" | "idle" {
-  if (status === "succeeded") return "ok";
-  if (status === "running") return "warn";
-  if (status === "failed" || status === "timed_out") return "error";
-  return "idle";
-}
-
 export function TasksPage() {
   const { status } = useStatus();
+  const actions = useActions();
   const { guardedNavigate } = useShell();
   const { data, error, refresh } = usePoll<TaskView[]>("/api/tasks", 10000);
   const [params, setParams] = useSearchParams();
@@ -67,8 +62,7 @@ export function TasksPage() {
       if (st === "failed" && t.last?.status !== "failed" && t.last?.status !== "timed_out") return false;
       if (st === "off" && t.spec.enabled) return false;
       if (kw) {
-        const svc = t.spec.kind === "exec" ? t.spec.service : "";
-        if (!`${t.name} ${target} ${svc} ${kindText(t)}`.toLowerCase().includes(kw)) return false;
+        if (!`${t.name} ${where(t)} ${kindText(t)}`.toLowerCase().includes(kw)) return false;
       }
       return true;
     });
@@ -79,7 +73,7 @@ export function TasksPage() {
     [data, picked],
   );
   const hiddenCount = picked.filter((name) => !rows.some((t) => t.name === name)).length;
-  const runnable = pickedTasks.filter((t) => t.spec.kind !== "ping" && t.last?.status !== "running");
+  const runnable = pickedTasks.filter((t) => t.spec.kind !== "ping" && !writeAction(t) && t.last?.status !== "running");
 
   const closeNew = () => {
     setCreating(false);
@@ -95,7 +89,7 @@ export function TasksPage() {
     let ok = 0;
     try {
       for (const t of runnable) {
-        await api.post(`/api/tasks/${encodeURIComponent(t.name)}/run`, {});
+        await api.runTask(t.name);
         ok++;
       }
       toast.success(`已触发 ${ok} 个任务`);
@@ -132,14 +126,10 @@ export function TasksPage() {
   };
 
   const triggerSingle = async (t: TaskView) => {
+    if (t.last?.status !== "running") return actions.runTask(t, false);
     try {
-      if (t.last?.status === "running") {
-        await api.post(`/api/tasks/runs/${t.last.id}/cancel`, {});
-        toast.success(`已请求取消 ${t.name}`);
-      } else {
-        await api.post(`/api/tasks/${encodeURIComponent(t.name)}/run`, {});
-        toast.success(`已触发 ${t.name}`);
-      }
+      await api.post(`/api/tasks/runs/${t.last.id}/cancel`, {});
+      toast.success(`已请求取消 ${t.name}`);
       refresh();
     } catch (e) {
       toast.error("操作失败", { description: (e as Error).message });
@@ -437,8 +427,8 @@ export function TasksPage() {
                     }}
                   >
                     <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                      <StatusDot tone={lastTone(t.last.status)} />
-                      {STATUS[t.last.status][1]}
+                      <StatusDot tone={runStatusDisplay(t, t.last.status, t.last.output)[0]} />
+                      {runStatusDisplay(t, t.last.status, t.last.output)[1]}
                     </span>
                     <span className="block text-meta text-muted-foreground tabular-nums whitespace-nowrap">
                       {ago(t.last.started_at)}

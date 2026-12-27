@@ -194,6 +194,100 @@ fn run_response(status: &str) -> Value {
 }
 
 #[tokio::test]
+async fn task_action_json() {
+  let time = "2026-11-28T00:00:00Z";
+  let spec = json!({
+    "server":"s1", "schedule":"", "timeout_secs":30,
+    "kind":"action", "service":"app", "action":"quota",
+    "args":{"id":["[[USER_ID]]","[[var:SECOND]]"]},
+    "notify_fields":["remaining"]
+  });
+  let task = json!({
+    "name":"usage", "spec":spec, "action_effect":"read", "updated_at":time
+  });
+  let path = "GET /api/tasks/usage ";
+  let put = "PUT /api/tasks/usage ";
+  let (code, added, req) = fixture_requests(
+    &[
+      "ops",
+      "task",
+      "add",
+      "usage",
+      "--action",
+      "app/quota",
+      "--arg",
+      "id=[[USER_ID]]",
+      "--arg",
+      "id=[[var:SECOND]]",
+      "--notify-field",
+      "remaining",
+      "--json",
+    ],
+    vec![(path, Value::Null), (put, spec.clone())],
+  )
+  .await;
+  assert_eq!(code, 0);
+  assert_eq!(added["kind"], "action");
+  assert_eq!(req[0]["args"], spec["args"]);
+  assert_eq!(req[0]["notify_fields"], spec["notify_fields"]);
+  assert_eq!(req[0]["timeout_secs"], 30);
+  let mut edited = spec.clone();
+  edited["args"] = json!({"id":"[[USER_ID]]"});
+  edited.as_object_mut().unwrap().remove("notify_fields");
+  let (code, result, req) = fixture_requests(
+    &[
+      "ops",
+      "task",
+      "set",
+      "usage",
+      "--clear-args",
+      "--arg",
+      "id=[[USER_ID]]",
+      "--clear-notify-fields",
+      "--json",
+    ],
+    vec![(path, task.clone()), (put, edited.clone())],
+  )
+  .await;
+  assert_eq!(code, 0);
+  assert_eq!(result["args"], edited["args"]);
+  assert_eq!(req[0]["args"], edited["args"]);
+  assert!(req[0].get("notify_fields").is_none());
+  let (_, list) = run_fixture(
+    &["ops", "task", "ls", "--json"],
+    vec![("GET /api/tasks ", json!([task]))],
+  )
+  .await;
+  let (_, shown) = run_fixture(
+    &["ops", "task", "show", "usage", "--json"],
+    vec![(path, task)],
+  )
+  .await;
+  assert_eq!(shown["action_effect"], "read");
+  assert_eq!(list[0], shown);
+  let run = json!({
+    "task":"usage", "id":1, "status":"succeeded", "trigger":"manual",
+    "started_at":time, "output":"状态：成功"
+  });
+  let (code, done) = run_fixture(
+    &["ops", "task", "run", "usage", "--json"],
+    vec![
+      ("POST /api/tasks/usage/run ", json!({"id":1})),
+      ("GET /api/tasks/usage/runs/1 ", run.clone()),
+    ],
+  )
+  .await;
+  assert_eq!(code, 0);
+  let (_, logs) = run_fixture(
+    &["ops", "task", "logs", "usage", "--json"],
+    vec![("GET /api/tasks/usage/runs?limit=10 ", json!([run]))],
+  )
+  .await;
+  assert_eq!(done, run);
+  assert_eq!(logs[0], done);
+}
+
+#[tokio::test]
 async fn e2e_auto_update_invocation_applies_plan() {
   let line = include_str!("../../../../scripts/e2e.sh")
     .lines()

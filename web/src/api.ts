@@ -44,7 +44,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  init?: { signal?: AbortSignal },
+  init?: { signal?: AbortSignal; cache?: RequestCache; redirect?: RequestRedirect },
 ): Promise<T> {
   let resp: Response;
   try {
@@ -57,7 +57,7 @@ async function request<T>(
           : body instanceof Blob
             ? body
             : JSON.stringify(body),
-      signal: init?.signal,
+      ...init,
     });
   } catch (err) {
     if (init?.signal?.aborted) throw err;
@@ -105,6 +105,12 @@ export const api = {
     request<{ run_id: string }>("POST", `/api/runs/${id}/retry`, {}),
   cancelRun: (id: string) =>
     request<unknown>("POST", `/api/runs/${id}/cancel`, {}),
+  runTask: (name: string, confirmedWrite = false) => {
+    const path = `/api/tasks/${encodeURIComponent(name)}/run`;
+    return request<{ status: string }>("POST", confirmedWrite ? path : path + "?read_only=true", {}, {
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(30000),
+    });
+  },
   armed: () => request<ArmedApplyView | null>("GET", "/api/apply/armed"),
   confirmArmed: (run_id?: string) =>
     request<unknown>("POST", "/api/apply/confirm", run_id ? { run_id } : {}),

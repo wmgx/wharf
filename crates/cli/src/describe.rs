@@ -180,6 +180,20 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       };
     }
     match command.as_str() {
+      "task add" | "task set" | "task enable" | "task disable"
+      | "task run" | "task cancel" | "task rm" => {
+        entry["action_perms"] = json!({
+          "read": ["apply", "use"],
+          "write": if matches!(command.as_str(), "task cancel" | "task rm") {
+            json!(["apply", "use"])
+          } else {
+            json!(["apply", "use", "admin"])
+          }
+        });
+        if command == "task set" {
+          entry["returns_without_value"] = json!("task");
+        }
+      }
       "core move" => {
         entry["flag_variants"] = json!({
           "--apply": {"returns":"core_move_status"},
@@ -829,7 +843,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "events" => "events",
     "events webhook list" | "events webhook set" => "event_webhook",
     "task ls" | "task show" => "task",
-    "task logs" => "task_run",
+    "task add" | "task set" => "task_put",
+    "task run" | "task logs" => "task_run",
     "backup move" => "run",
     "exec" => "host_exec",
     "service exec" => "service_exec",
@@ -961,6 +976,9 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if command["perms"]
         .as_array()
         .is_some_and(|perms| perms.iter().all(has))
+        || command["action_perms"]["read"]
+          .as_array()
+          .is_some_and(|perms| perms.iter().all(has))
       {
         return true;
       }

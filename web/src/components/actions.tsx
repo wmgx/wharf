@@ -1,9 +1,9 @@
-import { ConfirmDialog } from "@/components/kit";
+import { ConfirmDialog, Facts } from "@/components/kit";
 import { Checkbox } from "@/components/ui/checkbox";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { api } from "@/api";
+import { api, ApiError } from "@/api";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,7 +21,8 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import type { ForceRemove } from "@/lib/planFlowState";
 import { useStatus } from "@/status";
-import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView } from "@/types";
+import type { ArmedApplyView, Change, CloudPlanAction, Plan, ProtectionPlan, PrunePreview, RollbackTarget, Run, ServiceAction, ServiceView, TaskView } from "@/types";
+import { writeAction } from "@/pages/tasks/model";
 import { Picker, Segmented, serverOptions } from "./fields";
 import { bytes } from "./metrics";
 import { PlanFlow } from "./PlanFlow";
@@ -61,6 +62,7 @@ export interface Actions {
   remove: (name: string) => void;
   removeRoute: (hostname: string) => void;
   removeTask: (name: string) => void;
+  runTask: (task: TaskView, showRuns?: boolean) => void;
   move: (svc: ServiceView) => void;
   upgrade: () => void;
   watch: (runId: string, title: string) => void;
@@ -97,6 +99,9 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
   const [removing, setRemoving] = useState<string | null>(null);
   const [removeTaskData, setRemoveTaskData] = useState(false);
   const [removingTask, setRemovingTask] = useState<string | null>(null);
+  const [writeTask, setWriteTask] = useState<{
+    name: string; service: string; action: string; confirm: () => void;
+  } | null>(null);
   const [moving, setMoving] = useState<ServiceView | null>(null);
   const [upgrading, setUpgrading] = useState(false);
   const [pruning, setPruning] = useState<string | null>(null);
@@ -225,6 +230,36 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
       setRemoveTaskData(false);
       setRemovingTask(name);
     },
+    runTask: (task, showRuns = true) => {
+      const { name, spec } = task;
+      const write = writeAction(task);
+      // 同一次确认即使连续触发也只发一次。
+      let submitted = false;
+      const submit = async () => {
+        if (submitted) return;
+        submitted = true;
+        if (write) setWriteTask(null);
+        try {
+          const result = await api.runTask(name, write);
+          if (result.status === "skipped") toast.info(`已跳过 ${name}`);
+          else toast.success(`已触发 ${name}`);
+          window.dispatchEvent(new Event("wharf:tasks"));
+          if (showRuns) nav(`/tasks/${encodeURIComponent(name)}?tab=runs`);
+        } catch (e) {
+          if (write && (!(e instanceof ApiError) || !e.status || e.status === 408 || e.status >= 500)) {
+            toast.warning(`任务 ${name} 结果未知`);
+            window.dispatchEvent(new Event("wharf:tasks"));
+          } else {
+            toast.error(`运行 ${name} 失败`, { description: (e as Error).message });
+          }
+        }
+      };
+      if (write && spec.kind === "action") {
+        setWriteTask({ name, service: spec.service, action: spec.action, confirm: submit });
+      } else {
+        void submit();
+      }
+    },
     move: (svc) => setMoving(svc),
     upgrade: () => setUpgrading(true),
     watch: (runId, title) => {
@@ -302,6 +337,15 @@ export function ActionsProvider({ children }: { children: ReactNode }) {
             </div>
           </SheetContent>
         </Sheet>
+        {writeTask && (
+          <ConfirmDialog open title="确认运行写动作任务" danger={false} confirmText="确认运行"
+            onConfirm={writeTask.confirm} onCancel={() => setWriteTask(null)}
+          >
+            <Facts className="text-left break-all" items={[
+              ["任务", writeTask.name], ["服务", writeTask.service], ["动作", writeTask.action],
+            ]} />
+          </ConfirmDialog>
+        )}
         <ConfirmDialog
           open={!!removingTask}
           title={`删除任务 ${removingTask}？`}

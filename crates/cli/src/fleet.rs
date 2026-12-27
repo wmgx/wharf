@@ -305,10 +305,9 @@ pub fn only_services(
       .tasks
       .into_iter()
       .filter(|(_, task)| {
-        matches!(
-          &task.how,
-          TaskKind::Exec { service, .. } if names.contains(service)
-        )
+        task.how.service().is_some_and(|service| {
+          names.iter().any(|name| name == service)
+        })
       })
       .collect(),
     ..Default::default()
@@ -583,32 +582,29 @@ pub fn validate(path: &Path) -> serde_json::Value {
         "定时任务 {name} 的 schedule 应为 5 段 cron 表达式"
       ));
     }
-    match &task.how {
-      TaskKind::Exec { service, .. } => {
-        if !fleet.services.contains_key(service) {
-          missing.push(format!(
-            "定时任务 {name} 的服务 {service} 文件里没有"
-          ));
-        }
-        if !task.server.is_empty()
-          && !fleet.servers.contains_key(&task.server)
-        {
-          missing.push(format!(
-            "定时任务 {name} 的服务器 {} 文件里没有",
-            task.server
-          ));
-        }
-      }
-      _ => {
-        if !fleet.servers.contains_key(&task.server) {
-          missing.push(format!(
-            "定时任务 {name} 的服务器 {} 文件里没有",
-            task.server
-          ));
-        }
-      }
+    let target = task.how.service();
+    if let Some(service) = target
+      && !fleet.services.contains_key(service)
+    {
+      missing
+        .push(format!("定时任务 {name} 的服务 {service} 文件里没有"));
+    }
+    if (target.is_none() || !task.server.is_empty())
+      && !fleet.servers.contains_key(&task.server)
+    {
+      missing.push(format!(
+        "定时任务 {name} 的服务器 {} 文件里没有",
+        task.server
+      ));
     }
     let texts: Vec<&str> = match &task.how {
+      TaskKind::Action { args, .. } => args
+        .values()
+        .flat_map(|v| {
+          v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice)
+        })
+        .filter_map(serde_json::Value::as_str)
+        .collect(),
       TaskKind::Exec { command, .. } | TaskKind::Host { command } => {
         vec![command.as_str()]
       }
@@ -941,25 +937,36 @@ schedule = "0 4 * * *"
 kind = "exec"
 service = "api"
 command = "cleanup"
+
+[tasks.quota]
+server = "s1"
+schedule = "0 5 * * *"
+kind = "action"
+service = "api"
+action = "usage"
+args = { id = ["user", "[[USER_ID]]"] }
+notify_fields = ["remaining"]
+timeout_secs = 30
 "#,
   )
   .unwrap();
   let fleet = load(file.path()).unwrap();
-  assert_eq!(fleet.tasks.len(), 2);
+  assert_eq!(fleet.tasks.len(), 3);
   let text = to_toml(&fleet, false).unwrap();
   let back: Fleet = toml::from_str(&text).unwrap();
   assert_eq!(back, fleet);
 
   let partial = only_services(fleet, &["api".into()]).unwrap();
   assert!(partial.tasks.contains_key("prune"));
+  assert!(partial.tasks.contains_key("quota"));
   assert!(!partial.tasks.contains_key("nightly"));
 
   let ok = validate(file.path());
   assert_eq!(ok["ok"], true, "{ok}");
-  assert_eq!(ok["counts"]["tasks"], 2);
+  assert_eq!(ok["counts"]["tasks"], 3);
   assert_eq!(
     ok["referenced_secrets"],
-    serde_json::json!(["API_TOKEN"])
+    serde_json::json!(["API_TOKEN", "USER_ID"])
   );
 
   std::fs::write(

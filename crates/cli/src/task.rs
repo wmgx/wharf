@@ -5,8 +5,11 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
+use serde_json::Value;
 use wharf_api_types::{
   ApiError,
+  references::{parse_placeholder, parse_public_ref},
+  service_actions::Effect,
   view::{
     ScriptRuntime, TaskKind, TaskPutResult, TaskRunView, TaskSpec,
     TaskStatus, TaskView,
@@ -121,6 +124,15 @@ pub struct AddArgs {
   /// 在这个服务的容器里执行；服务器取服务所在的服务器。
   #[arg(long, group = "how")]
   exec: Option<String>,
+  /// 定时调用服务/动作，需 apply 和 use，写动作另需 admin。
+  #[arg(long, group = "how", conflicts_with_all = ["command", "container", "env", "mount"])]
+  action: Option<String>,
+  /// 动作参数 名=值，同名可重复。密钥只写 [[密钥名]]。
+  #[arg(long, requires = "action")]
+  arg: Vec<String>,
+  /// 成功后推送的返回字段路径，可重复。
+  #[arg(long, requires = "action")]
+  notify_field: Vec<String>,
   /// 跑一次性容器用的镜像。
   #[arg(long, group = "how")]
   image: Option<String>,
@@ -134,7 +146,7 @@ pub struct AddArgs {
   /// 外部报到的宽限分钟数。
   #[arg(long, default_value_t = 60)]
   grace: u32,
-  /// 服务器；`--exec` 时可以不填。
+  /// 服务器，`--exec` 和 `--action` 时可以不填。
   #[arg(long)]
   server: Option<String>,
   /// `--exec` 时的 compose 服务名，服务只有一个容器时不用填。
@@ -146,8 +158,16 @@ pub struct AddArgs {
   /// 一次性容器的挂载 `/宿主机路径:/容器路径[:ro]`，可以多次使用。
   #[arg(long)]
   mount: Vec<String>,
-  /// 超时秒数。
-  #[arg(long, default_value_t = 600)]
+  /// 超时秒数，服务动作默认 30 秒。
+  #[arg(
+    long,
+    default_value_t = 600,
+    default_value_if(
+      "action",
+      clap::builder::ArgPredicate::IsPresent,
+      "30"
+    )
+  )]
   timeout: u64,
   /// 先不启用。
   #[arg(long)]
@@ -162,7 +182,7 @@ pub struct AddArgs {
   use_egress: bool,
   #[arg(long)]
   no_use_egress: bool,
-  /// 关联服务停用时跳过，仅适用于容器内执行任务。
+  /// 关联服务停用时跳过，适用于容器内执行和服务动作。
   #[arg(long)]
   skip_if_stopped: bool,
   /// 离线后允许补跑的分钟数（1～1440）。
@@ -222,7 +242,7 @@ pub async fn task(
             kind(&t.spec.how),
             t.last.as_ref().map_or("没运行过".into(), |r| format!(
               "{} {}",
-              status(r.status),
+              status(r),
               local(r.started_at)
             )),
             match (&t.next_at, t.spec.enabled) {
@@ -326,6 +346,18 @@ fn show(t: &TaskView, reveal: bool, j: bool) {
     if let Some(n) = t.effective_notify_after {
       println!("失败通知阈值：连续 {n} 次");
     }
+    if let Some(effect) = t.action_effect {
+      println!(
+        "动作类型：{}",
+        match effect {
+          Effect::Read => "查询",
+          Effect::Write => "修改",
+        }
+      );
+    }
+    if let Some(issue) = &t.action_issue {
+      println!("动作失效：{issue}");
+    }
     if let Some(server) = &t.target_server {
       println!("执行服务器：{server}");
     } else if t.migrating {
@@ -385,6 +417,42 @@ pub(super) fn shell_join(args: &[String]) -> String {
     })
     .collect::<Vec<_>>()
     .join(" ")
+}
+
+fn action_args(
+  values: &[String],
+  preview: bool,
+) -> Result<BTreeMap<String, Value>, ApiError> {
+  let mut args = BTreeMap::new();
+  for item in values {
+    let (key, value) = item
+      .split_once('=')
+      .filter(|(k, _)| {
+        wharf_api_types::validate_name("参数", k).is_ok()
+      })
+      .ok_or_else(|| ApiError::invalid("动作参数要写成 名=值"))?;
+    // 预览不经过控制面的明文密钥校验，只回显完整引用。
+    let value = if preview
+      && !value
+        .strip_prefix("[[")
+        .and_then(|v| v.strip_suffix("]]"))
+        .is_some_and(|inner| {
+          parse_public_ref(inner, false).is_some()
+            || parse_placeholder(inner, false)
+              .is_ok_and(|p| p.is_some())
+        }) {
+      "***"
+    } else {
+      value
+    };
+    let entry = args.entry(key.to_string()).or_insert(Value::Null);
+    match entry {
+      Value::Null => *entry = value.into(),
+      Value::Array(items) => items.push(value.into()),
+      _ => *entry = Value::Array(vec![entry.take(), value.into()]),
+    }
+  }
+  Ok(args)
 }
 
 async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
@@ -479,6 +547,24 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
       },
       need_server(a.server)?,
     )
+  } else if let Some(target) = a.action {
+    let (service, action) = target
+      .split_once('/')
+      .filter(|(s, k)| {
+        !s.is_empty() && !k.is_empty() && !k.contains('/')
+      })
+      .ok_or_else(|| {
+        ApiError::invalid("--action 要写成 服务/动作")
+      })?;
+    (
+      TaskKind::Action {
+        service: service.into(),
+        action: action.into(),
+        args: action_args(&a.arg, a.dry_run)?,
+        notify_fields: a.notify_field,
+      },
+      a.server.unwrap_or_default(),
+    )
   } else if let Some(service) = a.exec {
     let server = match a.server {
       Some(s) => s,
@@ -533,13 +619,15 @@ async fn add(c: &Client, a: AddArgs, j: bool) -> CliResult<()> {
   } else {
     return Err(
       ApiError::invalid("要选一种任务形式")
-        .with_hint("--exec <服务>、--image <镜像>、--host、--ping 或 --script <文件>")
+        .with_hint("--exec <服务>、--action <服务>/<动作>、--image <镜像>、--host、--ping 或 --script <文件>")
         .into(),
     );
   };
   let mut path = format!("/api/tasks/{}", seg(&a.name));
   let before = crate::preview::get_or_null(c, &path).await?;
-  let previous = before.get("spec");
+  let previous = before
+    .get("spec")
+    .filter(|_| !matches!(how, TaskKind::Action { .. }));
   let prior_limits = previous
     .and_then(|spec| spec.get("limits"))
     .map(|value| {
@@ -724,13 +812,14 @@ fn line(r: &TaskRunView) -> String {
     "#{} {} {}{secs}{code}{by}{mem}",
     r.id,
     local(r.started_at),
-    status(r.status)
+    status(r)
   )
 }
 
 fn kind(k: &TaskKind) -> &'static str {
   match k {
     TaskKind::Exec { .. } => "容器内",
+    TaskKind::Action { .. } => "服务动作",
     TaskKind::Container { .. } => "一次性容器",
     TaskKind::Host { .. } => "宿主机",
     TaskKind::Ping { .. } => "外部报到",
@@ -738,11 +827,14 @@ fn kind(k: &TaskKind) -> &'static str {
   }
 }
 
-fn status(s: TaskStatus) -> &'static str {
-  match s {
+fn status(run: &TaskRunView) -> &'static str {
+  match run.status {
     TaskStatus::Running => "运行中",
     TaskStatus::Succeeded => "成功",
     TaskStatus::Failed => "失败",
+    TaskStatus::TimedOut if run.output.contains("结果未知") => {
+      "结果未知"
+    }
     TaskStatus::TimedOut => "超时",
     TaskStatus::Skipped => "跳过",
     TaskStatus::Cancelled => "已取消",

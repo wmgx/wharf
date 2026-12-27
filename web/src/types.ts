@@ -1285,6 +1285,13 @@ export interface TaskRuntime {
 }
 
 export type TaskKind =
+  | {
+      kind: "action";
+      service: string;
+      action: string;
+      args?: Record<string, string | number | (string | number)[]>;
+      notify_fields?: string[];
+    }
   | { kind: "exec"; service: string; container?: string; command: string }
   | {
       kind: "container";
@@ -1334,6 +1341,8 @@ export interface TaskRunView {
 }
 
 export interface TaskView {
+  action_effect?: Effect;
+  action_issue?: string;
   target_server?: string;
   migrating?: boolean;
   data_bytes?: number;

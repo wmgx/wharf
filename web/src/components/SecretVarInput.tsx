@@ -1,5 +1,5 @@
 import { BracesIcon } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePoll } from "@/api";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
@@ -21,12 +21,14 @@ function queryBeforeCaret(value: string): string | null {
 export function SecretVarInput({
   value,
   onChange,
+  ariaLabel,
   placeholder,
   className,
   onlySecrets = false,
 }: {
   value: string;
   onChange: (value: string) => void;
+  ariaLabel?: string;
   placeholder?: string;
   className?: string;
   onlySecrets?: boolean;
@@ -34,6 +36,10 @@ export function SecretVarInput({
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // 与动作弹窗一致，未校验的输入不写入 HTML 属性。
+  useLayoutEffect(() => {
+    if (inputRef.current && inputRef.current.value !== value) inputRef.current.value = value;
+  }, [value]);
 
   const { data: secrets } = usePoll<SecretView[]>("/api/secrets", 60000);
   const { data: vars } = usePoll<SecretView[]>(onlySecrets ? null : "/api/vars", 60000);
@@ -75,7 +81,9 @@ export function SecretVarInput({
         <PopoverAnchor asChild>
           <Input
             ref={inputRef}
-            value={value}
+            aria-label={ariaLabel}
+            autoComplete="off"
+            spellCheck={false}
             onChange={(e) => {
               const next = e.target.value;
               onChange(next);
@@ -120,6 +128,7 @@ export function SecretVarInput({
         </button>
 
         <PopoverContent
+          container={inputRef.current?.closest<HTMLElement>('[role="dialog"]')}
           align="start"
           sideOffset={4}
           onOpenAutoFocus={(e) => e.preventDefault()}
