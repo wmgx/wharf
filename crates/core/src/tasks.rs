@@ -954,9 +954,8 @@ pub(crate) async fn notify_result(
       let push = recovered || action.as_ref().is_some_and(|(_, selected)| *selected);
       return Ok(push.then_some((spec.server, false, action, recovered)));
     }
-    if !unknown && (recovered
-      || (action.is_none() || notify_after(&spec) > 1) && task_failure(c, &task, run_id, notify_after(&spec))?.is_none())
-    {
+    let immediate = action.is_some() && notify_after(&spec) == 1;
+    if !unknown && (recovered || !immediate && task_failure(c, &task, run_id, notify_after(&spec))?.is_none()) {
       return Ok(None);
     }
     // 运行编号只用于核对回执。未受理或中断的通知，下次失败仍可重试。
@@ -1284,16 +1283,21 @@ async fn execute(
   Option<artifacts::Stored>,
 ) {
   if matches!(spec.how, TaskKind::Action { .. }) {
-    let result = match action_approval(state, name, spec).await {
-      Ok(admin) => {
+    // 落库之后重新取清单。读写性质变化时，本次记录和确认都不再适用。
+    let result = match (
+      action_approval(state, name, spec).await,
+      snapshot::load(&state.db).await,
+    ) {
+      (Ok(admin), Ok(current))
+        if scheduled::effect(&current.world, &spec.how)
+          == scheduled::effect(&snap.world, &spec.how) =>
+      {
         scheduled::invoke_scheduled(
-          state, name, spec, snap, admin, cancel,
+          state, name, spec, &current, admin, cancel,
         )
         .await
       }
-      Err(_) => {
-        (TaskStatus::Failed, "任务配置已变更或无法读取".into())
-      }
+      _ => (TaskStatus::Failed, "动作定义已变更或无法读取".into()),
     };
     return (result.0, None, result.1, None, None);
   }
@@ -2311,8 +2315,12 @@ async fn action_approval(
   spec: &TaskSpec,
 ) -> Result<bool, ApiError> {
   let name = name.to_owned();
-  let (raw,admin): (String,bool) = state.db.call(move |c|{
-    c.query_row("SELECT spec, COALESCE(json_extract(spec,'$._action_admin'),0) FROM tasks WHERE name=?1", [name], |r| Ok((r.get(0)?,r.get(1)?))).map_err(sql_err)
+  let (raw, admin): (String, bool) = state.db.call(move |c| {
+    c.query_row(
+      "SELECT spec, COALESCE(json_extract(spec,'$._action_admin'),0) FROM tasks WHERE name=?1",
+      [name],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(sql_err)
   }).await?;
   let mut saved: TaskSpec =
     serde_json::from_str(&raw).map_err(db::json_err)?;
@@ -4256,4 +4264,52 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap();
   assert!(load_one(&state, "job").await.is_err());
+}
+
+#[tokio::test]
+async fn interrupted_write_is_unknown_and_not_replayed() {
+  let state = crate::rules::tests::test_state();
+  let due = minute_floor(Utc::now());
+  // 重启时即使服务已经解绑，也按发出时的读写性质结算。
+  state
+    .db
+    .call(|c| {
+      let spec = serde_json::json!({
+        "kind":"action","service":"app","action":"sync","server":"s1",
+        "schedule":"* * * * *","notify":false,"timeout_secs":30
+      });
+      c.execute(
+        "INSERT INTO tasks VALUES ('sync-fixture',?1,0,0)",
+        [spec.to_string()],
+      )
+      .map_err(sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let (id, _) = insert_run_at(
+    &state,
+    "sync-fixture",
+    (TaskStatus::Running, WRITING),
+    "schedule",
+    due.timestamp_millis(),
+    Some(("app", None)),
+    None,
+  )
+  .await
+  .unwrap();
+  recover(&state).await.unwrap();
+  tick(&state, due - chrono::Duration::minutes(1), due)
+    .await
+    .unwrap();
+  state.db.call(move |c| {
+    let (last, status, output): (i64,String,String) = c.query_row(
+      "SELECT id,status,output FROM task_runs WHERE task='sync-fixture' ORDER BY id DESC LIMIT 1",
+      [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).map_err(sql_err)?;
+    assert_eq!(last,id);
+    assert_eq!(status,"timed_out");
+    assert_eq!(output,"控制面重启，结果未知，未自动重跑");
+    Ok(())
+  }).await.unwrap();
 }

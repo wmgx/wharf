@@ -11,7 +11,8 @@ use wharf_api_types::{
     parse_public_ref,
   },
   service_actions::{
-    ActionBinding, ActionSet, ActionSpec, Effect, check_field,
+    ActionAuth, ActionBinding, ActionSet, ActionSpec, Effect,
+    check_field,
   },
   view::{TaskKind, TaskSpec, TaskStatus},
 };
@@ -44,6 +45,7 @@ pub(crate) struct Checked<'a> {
   binding: &'a ActionBinding,
   set: &'a ActionSet,
   action: &'a ActionSpec,
+  header: Option<(&'a ActionAuth, &'a str)>,
   args: BTreeMap<String, Value>,
   used: Vec<String>,
 }
@@ -222,7 +224,10 @@ pub(crate) fn validate<'a>(
     &spec.how,
     &snap.secret_restrictions,
   )?;
-  auth_header(snap, service, binding, set)?;
+  let header = auth_header(snap, service, binding, set)?;
+  if let Some((_, secret)) = header {
+    used.push(secret.to_string());
+  }
   for (key, arg) in &action.args {
     if let Some(v) = args
       .get(key)
@@ -239,6 +244,7 @@ pub(crate) fn validate<'a>(
     binding,
     set,
     action,
+    header,
     args,
     used,
   })
@@ -273,6 +279,7 @@ pub(crate) async fn invoke_scheduled(
     binding,
     set,
     action,
+    header,
     args,
     mut used,
   } = checked;
@@ -289,11 +296,7 @@ pub(crate) async fn invoke_scheduled(
   {
     return (TaskStatus::Failed, "服务正在变更或尚未部署".into());
   }
-  let mut build = || {
-    let header = auth_header(snap, service, binding, set)?;
-    if let Some((_, secret)) = header {
-      used.push(secret.to_string());
-    }
+  let build = || {
     request::build(
       action,
       header,
@@ -320,15 +323,18 @@ pub(crate) async fn invoke_scheduled(
       response::filter(set, action, reply, &used)
     });
   match result {
-    Ok(result) => (
-      TaskStatus::Succeeded,
-      mask::summary(
+    Ok(result) => {
+      let mut output = mask::summary(
         result.result,
         notify_fields,
         &used,
         start.elapsed().as_millis(),
-      ),
-    ),
+      );
+      if result.warning.is_some() {
+        output.push_str("\n提醒：未找到声明的返回字段");
+      }
+      (TaskStatus::Succeeded, output)
+    }
     Err(e) => {
       // filter 的错误可能含应用报文。只取不确定标记、错误分类和数字状态码。
       let http = status
