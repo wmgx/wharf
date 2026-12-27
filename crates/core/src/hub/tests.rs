@@ -1429,7 +1429,6 @@ async fn init_cmd_blocked_on_old_agent() {
 async fn slow_report_db_does_not_block_progress_and_response() {
   let state = crate::rules::tests::test_state();
   let (conn, _rx) = probe_connection(1, "s1");
-  state.hub.register("s1", conn.clone());
   let reports = Arc::new(ReportSlot::default());
   let (entered, started) = oneshot::channel();
   let (unlock, ready) = std::sync::mpsc::channel();
@@ -1507,8 +1506,6 @@ async fn backfill_ingests_without_clock_skew_and_rejects_duplicate_or_foreign_sa
     Ok(())
   }).await.unwrap();
   let alerts = crate::rules::resources::ReportQueue::default();
-  let (conn, _rx) = probe_connection(1, "fixture");
-  state.hub.register("s1", conn.clone());
   let samples: Vec<_> = [
     25 * 60_000,
     0,
@@ -1539,7 +1536,7 @@ async fn backfill_ingests_without_clock_skew_and_rejects_duplicate_or_foreign_sa
     ingest_backfill(
       &state,
       "s1",
-      &conn,
+      "fixture",
       now,
       samples.clone(),
       &alerts
@@ -1549,7 +1546,7 @@ async fn backfill_ingests_without_clock_skew_and_rejects_duplicate_or_foreign_sa
     5
   );
   assert_eq!(
-    ingest_backfill(&state, "s1", &conn, now, samples, &alerts)
+    ingest_backfill(&state, "s1", "fixture", now, samples, &alerts)
       .await
       .unwrap(),
     0
