@@ -514,6 +514,17 @@ pub async fn record_report(
   report: AgentReport,
 ) -> Result<(AgentReport, Option<IpAddr>), wharf_api_types::ApiError>
 {
+  record_report_if(db, server, public_key, report, |_| true).await
+}
+
+pub(crate) async fn record_report_if(
+  db: &crate::db::Db,
+  server: &str,
+  public_key: &str,
+  report: AgentReport,
+  current: impl FnOnce(&str) -> bool + Send + 'static,
+) -> Result<(AgentReport, Option<IpAddr>), wharf_api_types::ApiError>
+{
   let server = server.to_string();
   let public_key = public_key.to_string();
   db.call(move |c| {
@@ -564,6 +575,10 @@ pub async fn record_report(
     }
     stored.log_hits.clear();
     let encoded = serde_json::to_string(&stored).map_err(crate::db::json_err)?;
+    // 取消 worker 不会撤销已排队的数据库任务。连接注册也持有同一把数据库锁。
+    if !current(&server) {
+      return Err(crate::hub::offline(&server));
+    }
     c.execute("UPDATE agents SET last_seen = ?1, report = ?2 WHERE server = ?3",
       rusqlite::params![crate::db::now_ms(), encoded, server]).map_err(crate::db::sql_err)?;
     Ok((report, previous.and_then(|r| ip(r.public_ip.as_deref()?))))

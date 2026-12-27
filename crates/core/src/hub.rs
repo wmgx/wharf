@@ -3166,16 +3166,26 @@ async fn report_worker(
           continue;
         }
       };
+      let state_on_db = state.clone();
+      let conn_id = conn.conn_id;
       let (mut report, previous_public_ip) =
-        match crate::report_guard::record_report(
+        match crate::report_guard::record_report_if(
           &state.db,
           &server,
           &conn.public_key,
           report,
+          // 普通断线仍可写入最后一报，只有被新连接顶替时才丢弃。
+          move |name| {
+            state_on_db
+              .hub
+              .conn_id(name)
+              .is_none_or(|id| id == conn_id)
+          },
         )
         .await
         {
           Ok(report) => report,
+          Err(e) if e.code == ErrorCode::AgentOffline => return,
           Err(e) => {
             tracing::warn!("校验服务器 {server} 上报失败：{e}");
             continue;
@@ -3257,6 +3267,7 @@ async fn report_worker(
     }
   };
   tokio::select! {
+    biased;
     _ = conn.closed.cancelled() => {},
     _ = process => {},
   }
