@@ -85,17 +85,29 @@ const ReviewAnnotator = import.meta.env.DEV
   ? React.lazy(() => import("@/components/ReviewAnnotator").then((m) => ({ default: m.ReviewAnnotator })))
   : null;
 
-// 保留 cmdk 的模糊匹配和组内相关性，分组始终按页面顺序展示。
-function SearchGroup({ query, heading, children }: { query: string; heading: string; children: React.ReactNode }) {
-  const items = React.Children.toArray(children).flatMap((item) => {
-    if (!React.isValidElement<React.ComponentProps<typeof CommandItem>>(item)) return [];
-    const { value, keywords } = item.props;
-    const exact = heading === "服务" && value?.split(" ")[1] === query.trim().toLowerCase();
-    const score = exact || !query || !value ? 1 : defaultFilter(value, query, keywords);
-    return score ? [{ item, score }] : [];
-  });
-  if (!items.length) return null;
-  return <CommandGroup heading={heading}>{items.sort((a, b) => b.score - a.score).map(({ item }) => item)}</CommandGroup>;
+function exactObject(value: string, query: string) {
+  const [kind, name] = value.split(" ", 2);
+  return ["服务", "服务器", "域名", "任务", "网关", "边缘"].includes(kind)
+    && name?.toLowerCase() === query.trim().toLowerCase();
+}
+
+function searchFilter(value: string, query: string, keywords?: string[]) {
+  if (exactObject(value, query)) return 1;
+  const score = defaultFilter(value, query, keywords);
+  return value.startsWith("动作 ") && score > 0 ? Number.MIN_VALUE : score;
+}
+
+// cmdk 1.1.1 不能可靠地跨组置顶。只把完全同名的对象组提前，其余交给 cmdk。
+function SearchList({ query, children }: { query: string; children: React.ReactNode }) {
+  const groups = React.Children.toArray(children);
+  const first = groups.findIndex((group) =>
+    React.isValidElement<React.ComponentProps<typeof CommandGroup>>(group) && group.type === CommandGroup
+    && React.Children.toArray(group.props.children).some((item) =>
+      React.isValidElement<React.ComponentProps<typeof CommandItem>>(item) && exactObject(item.props.value ?? "", query)
+    )
+  );
+  if (first > 0) groups.unshift(...groups.splice(first, 1));
+  return <CommandList>{groups}</CommandList>;
 }
 
 type ActiveAction = { service: string; action: string; autoRun: boolean };
@@ -214,7 +226,6 @@ export function AppShell({
     const svc = serviceByName.get(name);
     return !svc || !!svc.spec.stopped || svc.status?.actual === "stopped" || svc.status?.actual === "missing";
   };
-  const actionMatches = query.trim() ? actionList.filter(({ value }) => defaultFilter(value, query)) : [];
   const servers = status?.servers ?? [];
   const routes = status?.routes ?? [];
   const gateways = status?.gateways ?? [];
@@ -247,35 +258,6 @@ export function AppShell({
     }
     return item.issue ? issueDestination(item.issue).path : "/inbox";
   };
-
-  const exactService = serviceByName.has(query.trim().toLowerCase());
-  const inboxGroup = inboxSummary.attentionEntries.length > 0 && (
-    <SearchGroup query={query} heading="待处理">
-      {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
-        const key = entry.kind === "group" ? entry.key : entry.item.id;
-        const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
-        const title = entry.kind === "group" ? entry.title : entry.item.title;
-        const targets =
-          entry.kind === "group"
-            ? entry.members.map((m) => m.targetObj).join(" ")
-            : entry.item.targetObj;
-        const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
-        return (
-          <CommandItem
-            key={key}
-            value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
-            onSelect={() => jump(dest)}
-          >
-            <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
-            <span className="truncate">{title}</span>
-            <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
-              {severityLabel(severity)}
-            </span>
-          </CommandItem>
-        );
-      })}
-    </SearchGroup>
-  );
 
   const navGroups: { title?: string; items: NavItem[] }[] = [
     {
@@ -637,25 +619,51 @@ export function AppShell({
       {newTaskOpen && <NewTaskDialog onClose={() => setNewTaskOpen(false)} />}
 
       {/* ⌘K 全局搜索 */}
-      <CommandDialog shouldFilter={false} title="全局搜索" description="搜索对象和常用页面" open={cmdOpen && !activeAction} onOpenChange={setCmdOpen}>
+      <CommandDialog filter={searchFilter} title="全局搜索" description="搜索对象和常用页面" open={cmdOpen && !activeAction} onOpenChange={setCmdOpen}>
         <CommandInput
           value={query} onValueChange={setQuery} onKeyDownCapture={stopRepeatedEnter}
           aria-label="全局搜索" placeholder="搜索服务、域名、服务器、任务、备忘…"
         />
-        <CommandList>
-          {!actionMatches.length && <CommandEmpty>没有匹配项</CommandEmpty>}
+        <SearchList query={query}>
+          <CommandEmpty>没有匹配项</CommandEmpty>
           {shortcuts.length > 0 && (
-            <SearchGroup query={query} heading="直达">
+            <CommandGroup heading="直达">
               {shortcuts.map(([name, label, to]) => (
                 <CommandItem key={to} value={name + " " + label} keywords={[query]} onSelect={() => jump(to)}>
                   <span className="font-mono">{name}</span>
                   <span className="ml-auto text-muted-foreground">{label} →</span>
                 </CommandItem>
               ))}
-            </SearchGroup>
+            </CommandGroup>
           )}
-          {!exactService && inboxGroup}
-          <SearchGroup query={query} heading="服务">
+          {inboxSummary.attentionEntries.length > 0 && (
+            <CommandGroup heading="待处理">
+              {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
+                const key = entry.kind === "group" ? entry.key : entry.item.id;
+                const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
+                const title = entry.kind === "group" ? entry.title : entry.item.title;
+                const targets =
+                  entry.kind === "group"
+                    ? entry.members.map((m) => m.targetObj).join(" ")
+                    : entry.item.targetObj;
+                const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
+                return (
+                  <CommandItem
+                    key={key}
+                    value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
+                    onSelect={() => jump(dest)}
+                  >
+                    <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
+                    <span className="truncate">{title}</span>
+                    <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
+                      {severityLabel(severity)}
+                    </span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          )}
+          <CommandGroup heading="服务">
             {services.map((s) => {
               const img = "image" in s.spec.source ? s.spec.source.image : "";
               const svcRoutes = serviceRegularRoutes(status, s);
@@ -675,12 +683,70 @@ export function AppShell({
                 </CommandItem>
               );
             })}
-          </SearchGroup>
-          {exactService && inboxGroup}
-          {/* 由搜索词筛选，晚到的动作不触发 cmdk 的首项自动选中。 */}
-          {actionMatches.length > 0 && (
-            <CommandGroup heading="服务动作" forceMount>
-              {actionMatches.map(({ service, action, value }) => {
+          </CommandGroup>
+          <CommandGroup heading="域名">
+            {routes.map((r) => (
+              <CommandItem key={r.spec.hostname} value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""} ${r.primary ? "主域名" : ""}`} onSelect={() => jump(`/domains/${encodeURIComponent(r.spec.hostname)}`)}>
+                <Globe className="size-3.5 mr-2 shrink-0" />
+                <span className="truncate font-mono">{r.spec.hostname}</span>
+                {r.primary && <span className="ml-2 shrink-0 text-xs text-primary">主域名</span>}
+              </CommandItem>
+            ))}
+          </CommandGroup>
+          <CommandGroup heading="服务器">
+            {servers.map((s) => (
+              <CommandItem key={s.name} value={`服务器 ${s.name}`} onSelect={() => jump(`/servers/${encodeURIComponent(s.name)}`)}>
+                <Server className="size-3.5 mr-2" />
+                <span className="font-mono">{s.name}</span>
+              </CommandItem>
+            ))}
+          </CommandGroup>
+          <CommandGroup heading="任务">
+            {tasks.map((t) => (
+              <CommandItem key={t.name} value={`任务 ${t.name} ${t.spec.server}`} onSelect={() => jump(`/tasks/${encodeURIComponent(t.name)}`)}>
+                <ListTodo className="size-3.5 mr-2" />
+                {t.name}
+                <span className="ml-2 text-muted-foreground">{t.spec.server}</span>
+              </CommandItem>
+            ))}
+          </CommandGroup>
+          <CommandGroup heading="网关与边缘应用">
+            {gateways.map((g) => (
+              <CommandItem key={g.name} value={`网关 ${g.name}`} onSelect={() => jump(`/gateways/${encodeURIComponent(g.name)}`)}>
+                网关 · {g.name}
+              </CommandItem>
+            ))}
+            {edges.map((e) => (
+              <CommandItem key={e.name} value={`边缘 ${e.name}`} onSelect={() => jump(`/edge/${encodeURIComponent(e.name)}`)}>
+                边缘应用 · {e.name}
+              </CommandItem>
+            ))}
+          </CommandGroup>
+          {brief && (brief.handoffs?.length || brief.decisions?.length || brief.incidents?.length) && (
+            <CommandGroup heading="备忘与知识库">
+              {(brief.handoffs ?? []).map((h) => (
+                <CommandItem key={`h-${h.id}`} value={`交接 ${h.summary}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(h.id)}`)}>
+                  <NotebookPen className="size-3.5 mr-2" />
+                  <span className="truncate">{h.summary}</span>
+                </CommandItem>
+              ))}
+              {(brief.decisions ?? []).map((d) => (
+                <CommandItem key={`d-${d.id}`} value={`决策 ${d.title}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(d.id)}`)}>
+                  <NotebookPen className="size-3.5 mr-2" />
+                  <span className="truncate">{d.title}</span>
+                </CommandItem>
+              ))}
+              {(brief.incidents ?? []).map((n) => (
+                <CommandItem key={`i-${n.id}`} value={`事故 ${n.title}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(n.id)}`)}>
+                  <NotebookPen className="size-3.5 mr-2" />
+                  <span className="truncate">{n.title}</span>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+          )}
+          {query.trim() && actionList.length > 0 && (
+            <CommandGroup heading="服务动作">
+              {actionList.map(({ service, action, value }) => {
                 const stopped = isStopped(service);
                 const Icon = action.response === "file" ? DownloadIcon : action.has_file_arg ? UploadIcon : PlayIcon;
                 return (
@@ -705,67 +771,7 @@ export function AppShell({
               })}
             </CommandGroup>
           )}
-          <SearchGroup query={query} heading="域名">
-            {routes.map((r) => (
-              <CommandItem key={r.spec.hostname} value={`域名 ${r.spec.hostname} ${r.spec.service ?? ""} ${r.primary ? "主域名" : ""}`} onSelect={() => jump(`/domains/${encodeURIComponent(r.spec.hostname)}`)}>
-                <Globe className="size-3.5 mr-2 shrink-0" />
-                <span className="truncate font-mono">{r.spec.hostname}</span>
-                {r.primary && <span className="ml-2 shrink-0 text-xs text-primary">主域名</span>}
-              </CommandItem>
-            ))}
-          </SearchGroup>
-          <SearchGroup query={query} heading="服务器">
-            {servers.map((s) => (
-              <CommandItem key={s.name} value={`服务器 ${s.name}`} onSelect={() => jump(`/servers/${encodeURIComponent(s.name)}`)}>
-                <Server className="size-3.5 mr-2" />
-                <span className="font-mono">{s.name}</span>
-              </CommandItem>
-            ))}
-          </SearchGroup>
-          <SearchGroup query={query} heading="任务">
-            {tasks.map((t) => (
-              <CommandItem key={t.name} value={`任务 ${t.name} ${t.spec.server}`} onSelect={() => jump(`/tasks/${encodeURIComponent(t.name)}`)}>
-                <ListTodo className="size-3.5 mr-2" />
-                {t.name}
-                <span className="ml-2 text-muted-foreground">{t.spec.server}</span>
-              </CommandItem>
-            ))}
-          </SearchGroup>
-          <SearchGroup query={query} heading="网关与边缘应用">
-            {gateways.map((g) => (
-              <CommandItem key={g.name} value={`网关 ${g.name}`} onSelect={() => jump(`/gateways/${encodeURIComponent(g.name)}`)}>
-                网关 · {g.name}
-              </CommandItem>
-            ))}
-            {edges.map((e) => (
-              <CommandItem key={e.name} value={`边缘 ${e.name}`} onSelect={() => jump(`/edge/${encodeURIComponent(e.name)}`)}>
-                边缘应用 · {e.name}
-              </CommandItem>
-            ))}
-          </SearchGroup>
-          {brief && (brief.handoffs?.length || brief.decisions?.length || brief.incidents?.length) && (
-            <SearchGroup query={query} heading="备忘与知识库">
-              {(brief.handoffs ?? []).map((h) => (
-                <CommandItem key={`h-${h.id}`} value={`交接 ${h.summary}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(h.id)}`)}>
-                  <NotebookPen className="size-3.5 mr-2" />
-                  <span className="truncate">{h.summary}</span>
-                </CommandItem>
-              ))}
-              {(brief.decisions ?? []).map((d) => (
-                <CommandItem key={`d-${d.id}`} value={`决策 ${d.title}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(d.id)}`)}>
-                  <NotebookPen className="size-3.5 mr-2" />
-                  <span className="truncate">{d.title}</span>
-                </CommandItem>
-              ))}
-              {(brief.incidents ?? []).map((n) => (
-                <CommandItem key={`i-${n.id}`} value={`事故 ${n.title}`} onSelect={() => jump(`/notes?id=${encodeURIComponent(n.id)}`)}>
-                  <NotebookPen className="size-3.5 mr-2" />
-                  <span className="truncate">{n.title}</span>
-                </CommandItem>
-              ))}
-            </SearchGroup>
-          )}
-        </CommandList>
+        </SearchList>
       </CommandDialog>
       {activeAction && (
         <SearchActionDialog
