@@ -4341,7 +4341,7 @@ export interface ServerSettings {
   tailscale_routes?: string[] | null;
   task_limits?: Limits | null;
   /**
-   * 每月流量额度（GB），用于显示本期用了多少，用到 80% 时提醒（阈值在告警规则里改）。
+   * 每月出站流量额度（GB），用于显示本期用了多少，用到 80% 时提醒（阈值在告警规则里改）。
    */
   traffic_quota_gb?: number | null;
   /**

@@ -614,7 +614,7 @@ function SettingsFields({
                 className={cn(monoInput, "w-44")}
               />
             </Line>
-            <Line label="月流量 GB">
+            <Line label="月出站流量 GB">
               <Input
                 id="srv-quota"
                 inputMode="numeric"

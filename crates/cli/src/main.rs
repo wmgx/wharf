@@ -1330,7 +1330,7 @@ pub enum ServerCmd {
     /// 是否允许通过 API 操作宿主机系统配置。用 token 只能关（false），打开要在页面上操作。
     #[arg(long)]
     host_system: Option<bool>,
-    /// 每月流量额度（GB），只用于显示用了多少；0 清除。
+    /// 每月出站流量额度（GB），只用于显示用了多少；0 清除。
     #[arg(long)]
     traffic_quota_gb: Option<u32>,
     /// 流量每月几号重置（1 到 28，北京时间）；0 清除（按 1 号）。

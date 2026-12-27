@@ -742,13 +742,19 @@ impl CloudflareClient {
     what: &str,
   ) -> Result<Vec<Value>> {
     let sep = if path.contains('?') { '&' } else { '?' };
+    // Pages 接口每页超过上限会直接报 Invalid list options，官方 wrangler 用 10。
+    let per_page = if path.contains("/pages/projects") {
+      10
+    } else {
+      50
+    };
     let mut all = Vec::new();
     let mut prev_page: Option<Vec<Value>> = None;
     for page in 1..=200 {
       let data = self
         .request(
           Method::GET,
-          &format!("{path}{sep}per_page=50&page={page}"),
+          &format!("{path}{sep}per_page={per_page}&page={page}"),
           None,
         )
         .await?;
@@ -765,7 +771,7 @@ impl CloudflareClient {
         return Ok(all);
       }
       all.extend(items.iter().cloned());
-      if page_done(&data, page, items.len(), 50) {
+      if page_done(&data, page, items.len(), per_page) {
         return Ok(all);
       }
       prev_page = Some(items.clone());
