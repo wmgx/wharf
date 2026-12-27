@@ -185,6 +185,20 @@ pub struct ActionListItem {
   pub set: String,
   pub about: String,
   pub actions: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub items: Vec<ActionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ActionSummary {
+  pub name: String,
+  pub about: String,
+  pub effect: Effect,
+  pub response: ResponseKind,
+  #[serde(default)]
+  pub needs_input: bool,
+  #[serde(default)]
+  pub has_file_arg: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

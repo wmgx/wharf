@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { defaultFilter } from "cmdk";
 import { useLocation } from "react-router-dom";
 import {
   Activity,
@@ -6,6 +7,7 @@ import {
   ArrowLeftRight,
   Box,
   Clock,
+  DownloadIcon,
   Globe,
   HardDrive,
   Home,
@@ -16,6 +18,7 @@ import {
   Network,
   NotebookPen,
   Package,
+  PlayIcon,
   Plus,
   Search,
   Server,
@@ -23,11 +26,14 @@ import {
   Shield,
   StickyNote,
   Unlock,
+  UploadIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions, useArmed } from "@/components/actions";
+import { ActionRunDialog } from "@/components/ActionRunDialog";
 import { alertDestination } from "@/components/AlertActions";
+import { Notice } from "@/components/common";
 import { AppSidebar, type NavItem } from "@/components/AppSidebar";
 import { issueDestination, useIssues } from "@/components/issues";
 import { StatusDot } from "@/components/StatusBits";
@@ -36,6 +42,7 @@ import {
   summarizeInbox,
   type ActiveInboxSummaryItem,
 } from "@/lib/alertView";
+import { canAutoRunAction, searchActions } from "@/lib/serviceActions";
 import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import { Button } from "@/components/ui/button";
 import {
@@ -63,6 +70,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Skeleton } from "@/components/ui/skeleton";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useListScroll } from "@/lib/listState";
 import { cn } from "@/lib/utils";
@@ -70,12 +78,87 @@ import { NewTaskDialog } from "@/pages/tasks/form";
 import { runTitle } from "@/pages/observe/runs";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
-import type { AlertsView, ArmedApplyView, BriefView, Run, TaskView } from "@/types";
+import type { ActionCatalog, ActionInfo, ActionListItem, AlertsView, ArmedApplyView, BriefView, Run, TaskView } from "@/types";
 import type { VersionView } from "@/components/upgrade";
 
 const ReviewAnnotator = import.meta.env.DEV
   ? React.lazy(() => import("@/components/ReviewAnnotator").then((m) => ({ default: m.ReviewAnnotator })))
   : null;
+
+function exactObject(value: string, query: string) {
+  const [kind, name] = value.split(" ", 2);
+  return ["服务", "服务器", "域名", "任务", "网关", "边缘"].includes(kind)
+    && name?.toLowerCase() === query.trim().toLowerCase();
+}
+
+function searchFilter(value: string, query: string, keywords?: string[]) {
+  if (exactObject(value, query)) return 1;
+  const score = defaultFilter(value, query, keywords);
+  return value.startsWith("动作 ") && score > 0 ? Number.MIN_VALUE : score;
+}
+
+// cmdk 1.1.1 不能可靠地跨组置顶。只把完全同名的对象组提前，其余交给 cmdk。
+function SearchList({ query, children }: { query: string; children: React.ReactNode }) {
+  const groups = React.Children.toArray(children);
+  const first = groups.findIndex((group) =>
+    React.isValidElement<React.ComponentProps<typeof CommandGroup>>(group) && group.type === CommandGroup
+    && React.Children.toArray(group.props.children).some((item) =>
+      React.isValidElement<React.ComponentProps<typeof CommandItem>>(item) && exactObject(item.props.value ?? "", query)
+    )
+  );
+  if (first > 0) groups.unshift(...groups.splice(first, 1));
+  return <CommandList>{groups}</CommandList>;
+}
+
+type ActiveAction = { service: string; action: string; autoRun: boolean };
+
+function stopRepeatedEnter(event: React.KeyboardEvent) {
+  if (event.key === "Enter" && event.repeat) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
+function SearchActionDialog({ selection, runnable, onClose }: {
+  selection: ActiveAction;
+  runnable: boolean;
+  onClose: () => void;
+}) {
+  const { service, action } = selection;
+  const [autoRun, setAutoRun] = useState(selection.autoRun);
+  const [info, setInfo] = useState<ActionInfo | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    api.get<ActionCatalog>(`/api/services/${encodeURIComponent(service)}/actions`, { signal, cache: "no-store" })
+      .then((catalog) => {
+        if (!signal.aborted) setInfo(catalog.actions[action] ?? null);
+      })
+      .catch(() => { if (!signal.aborted) setInfo(null); });
+    return () => controller.abort();
+  }, [service, action, autoRun]);
+
+  if (info) {
+    return (
+      <ActionRunDialog
+        service={service} actionName={action} info={info} runnable={runnable} onClose={onClose}
+        autoRun={autoRun ? { onChanged: () => {
+          setInfo(undefined);
+          setAutoRun(false);
+        } } : undefined}
+      />
+    );
+  }
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent aria-describedby={undefined} onKeyDownCapture={stopRepeatedEnter}>
+        <DialogHeader><DialogTitle>{service} / {action}</DialogTitle></DialogHeader>
+        {info === null ? <Notice kind="bad">动作不可用</Notice> : <Skeleton className="h-32 rounded-lg" />}
+        <DialogFooter><Button variant="ghost" onClick={onClose}>关闭</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 export function AppShell({
   username,
@@ -101,6 +184,9 @@ export function AppShell({
   useListScroll();
 
   const [query, setQuery] = useState("");
+  const [actionList, setActionList] = useState<ReturnType<typeof searchActions>>([]);
+  const [activeAction, setActiveAction] = useState<ActiveAction | null>(null);
+  const actionOpen = useRef(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [resumingSafe, setResumingSafe] = useState(false);
@@ -112,8 +198,22 @@ export function AppShell({
   const brief = usePoll<BriefView>(cmdOpen ? "/api/brief" : null, 60000).data;
 
   useEffect(() => {
-    if (!cmdOpen) setQuery("");
-  }, [cmdOpen]);
+    if (!cmdOpen) {
+      setQuery("");
+      setActionList([]);
+      return;
+    }
+    if (activeAction) {
+      setCmdOpen(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    api.get<ActionListItem[]>("/api/actions", { signal, cache: "no-store" })
+      .then((list) => { if (!signal.aborted) setActionList(searchActions(list)); })
+      .catch(() => { if (!signal.aborted) setActionList([]); });
+    return () => controller.abort();
+  }, [cmdOpen, activeAction, setCmdOpen]);
 
   const jump = (to: string) => {
     setCmdOpen(false);
@@ -121,6 +221,11 @@ export function AppShell({
   };
 
   const services = status?.services ?? [];
+  const serviceByName = new Map(services.map((s) => [s.name, s]));
+  const isStopped = (name: string) => {
+    const svc = serviceByName.get(name);
+    return !svc || !!svc.spec.stopped || svc.status?.actual === "stopped" || svc.status?.actual === "missing";
+  };
   const servers = status?.servers ?? [];
   const routes = status?.routes ?? [];
   const gateways = status?.gateways ?? [];
@@ -514,9 +619,12 @@ export function AppShell({
       {newTaskOpen && <NewTaskDialog onClose={() => setNewTaskOpen(false)} />}
 
       {/* ⌘K 全局搜索 */}
-      <CommandDialog title="全局搜索" description="搜索对象和常用页面" open={cmdOpen} onOpenChange={setCmdOpen}>
-        <CommandInput value={query} onValueChange={setQuery} aria-label="全局搜索" placeholder="搜索服务、域名、服务器、任务、备忘…" />
-        <CommandList>
+      <CommandDialog filter={searchFilter} title="全局搜索" description="搜索对象和常用页面" open={cmdOpen && !activeAction} onOpenChange={setCmdOpen}>
+        <CommandInput
+          value={query} onValueChange={setQuery} onKeyDownCapture={stopRepeatedEnter}
+          aria-label="全局搜索" placeholder="搜索服务、域名、服务器、任务、备忘…"
+        />
+        <SearchList query={query}>
           <CommandEmpty>没有匹配项</CommandEmpty>
           {shortcuts.length > 0 && (
             <CommandGroup heading="直达">
@@ -636,8 +744,45 @@ export function AppShell({
               ))}
             </CommandGroup>
           )}
-        </CommandList>
+          {query.trim() && actionList.length > 0 && (
+            <CommandGroup heading="服务动作">
+              {actionList.map(({ service, action, value }) => {
+                const stopped = isStopped(service);
+                const Icon = action.response === "file" ? DownloadIcon : action.has_file_arg ? UploadIcon : PlayIcon;
+                return (
+                  <CommandItem key={`${service}/${action.name}`} value={value} disabled={stopped}
+                    onSelect={() => {
+                      if (stopped || actionOpen.current) return;
+                      actionOpen.current = true;
+                      setCmdOpen(false);
+                      setActiveAction({ service, action: action.name, autoRun: canAutoRunAction(action, stopped) });
+                    }}
+                  >
+                    <Icon className="size-3.5 mr-2 shrink-0" />
+                    <span className="font-mono truncate">{service}</span>
+                    <span className="mx-1 text-muted-foreground">/</span>
+                    <span className="font-mono truncate">{action.name}</span>
+                    <span className="ml-2 truncate text-xs text-muted-foreground">{action.about}</span>
+                    <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
+                      {stopped ? "已停止" : action.effect === "write" ? "修改" : "查询"}
+                    </span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          )}
+        </SearchList>
       </CommandDialog>
+      {activeAction && (
+        <SearchActionDialog
+          selection={activeAction}
+          runnable={!isStopped(activeAction.service)}
+          onClose={() => {
+            actionOpen.current = false;
+            setActiveAction(null);
+          }}
+        />
+      )}
 
       <LeaveGuardDialog />
       {ReviewAnnotator && (

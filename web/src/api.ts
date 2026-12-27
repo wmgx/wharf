@@ -44,7 +44,7 @@ async function request<T>(
   method: string,
   path: string | Request,
   body?: unknown,
-  init?: { signal?: AbortSignal },
+  init?: { signal?: AbortSignal; cache?: RequestCache },
 ): Promise<T> {
   let resp: Response;
   try {
@@ -58,6 +58,7 @@ async function request<T>(
             ? body
             : JSON.stringify(body),
       signal: init?.signal,
+      cache: init?.cache,
     });
   } catch (err) {
     if (init?.signal?.aborted) throw err;
@@ -81,7 +82,7 @@ async function request<T>(
 }
 
 export const api = {
-  get: <T>(path: string, init?: { signal?: AbortSignal }) => request<T>("GET", path, undefined, init),
+  get: <T>(path: string, init?: { signal?: AbortSignal; cache?: RequestCache }) => request<T>("GET", path, undefined, init),
   post: <T>(path: string, body: unknown, init?: { signal?: AbortSignal }) => request<T>("POST", path, body, init),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
   /** 请求体是文件原样内容。 */

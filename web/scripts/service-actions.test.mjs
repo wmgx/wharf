@@ -11,6 +11,8 @@ import {
 } from "../src/lib/planDisplay.ts";
 import {
   actionEffectLabel,
+  canAutoRunAction,
+  searchActions,
   initialActionFields,
   prepareAction,
   sensitiveArg,
@@ -26,6 +28,24 @@ import {
   resolveCustomPerms,
   toggleCustomPerm,
 } from "../src/lib/tokenPerms.ts";
+
+test("搜索保留旧动作列表兼容性，只自动运行无需补参的只读 JSON 动作", () => {
+  const read = { name: "items", about: "列表", effect: "read", response: "json", needs_input: false, has_file_arg: false };
+  const list = searchActions([
+    { name: "old", set: "demo", actions: ["items"] },
+    { name: "app", set: "demo", items: [
+      { ...read, name: "edit", effect: "write" },
+      { ...read, name: "detail", needs_input: true },
+      { ...read, name: "save", response: "file" },
+      { ...read, name: "upload", has_file_arg: true },
+      read,
+    ] },
+  ]);
+  assert.deepEqual(list.map(({ action }) => action.name), ["items", "save", "upload", "detail", "edit"]);
+  assert.deepEqual(list.filter(({ action }) => canAutoRunAction(action, false)).map(({ value }) => value),
+    ["动作 app items 列表 demo 查询"]);
+  assert.equal(canAutoRunAction(read, true), false);
+});
 
 test("令牌权限：use 与 summary 组合不自动勾查看，勾其他权限才自动勾", () => {
   assert.deepEqual(PRESETS.use, ["use"]);
