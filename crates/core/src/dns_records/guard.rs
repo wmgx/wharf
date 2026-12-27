@@ -232,12 +232,14 @@ impl<'a> WriteGuard<'a> {
         }
         continue;
       }
-      if !seen.iter().any(|s| {
-        s.account == self.account
-          && s.hostname == host
-          && s.scope == r.scope
-          && s.remote_id == r.remote_id
-      }) || (targeted && (deleting || !adopt))
+      if targeted
+        && (!seen.iter().any(|s| {
+          s.account == self.account
+            && s.hostname == host
+            && s.scope == r.scope
+            && s.remote_id == r.remote_id
+        }) || deleting
+          || !adopt)
       {
         return Err(stale());
       }

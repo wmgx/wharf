@@ -42,7 +42,7 @@ impl DnsSpec {
         _ => DnsRecordType::A,
       },
       content: self.content.clone(),
-      ttl: if self.proxied { 1 } else { self.ttl },
+      ttl: self.ttl,
       proxied: self.proxied,
       priority: None,
       weight: None,

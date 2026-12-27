@@ -568,15 +568,15 @@ pub(super) async fn dns_items(
       )?,
     };
     let want = spec.to_provider();
-    wharf_providers::check_dns_capabilities(
-      &account.name,
-      host,
-      Some(&zone),
-      &want,
-      &caps,
-    )
-    .map_err(|e| ApiError::invalid(e.message))?;
     if spec.content != TUNNEL_PENDING {
+      wharf_providers::check_dns_capabilities(
+        &account.name,
+        host,
+        Some(&zone),
+        &want,
+        &caps,
+      )
+      .map_err(|e| ApiError::invalid(e.message))?;
       provider.validate(host, &want).map_err(|e| {
         snapshot::provider_error_for(&account.kind, e)
       })?;

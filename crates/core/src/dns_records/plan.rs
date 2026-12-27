@@ -112,7 +112,7 @@ pub(crate) fn plan_records_from_remote_with_caps(
       match super::remote_owner(
         record,
         &account.name,
-        caps.supports_comment,
+        true,
         &snap.owned,
       ) {
         Some(id) if id == owner => ours.push(record),
