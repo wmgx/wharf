@@ -11,9 +11,14 @@ use crate::{
   world::{DnsRecordRow, GatewayRow, RouteRow, ServerRow, World},
 };
 
-pub(crate) struct BaselineDns;
+#[derive(Clone)]
+struct BaselineDns;
 
 impl DnsProvider for BaselineDns {
+  fn capabilities(&self) -> wharf_providers::DnsCapabilities {
+    wharf_providers::DnsCapabilities::CLOUDFLARE
+  }
+
   fn validate(
     &self,
     _: &str,
@@ -79,6 +84,12 @@ impl DnsProvider for BaselineDns {
 
 #[tokio::test]
 async fn cloudflare_plan_json_matches_baseline() {
+  let _guard = crate::snapshot::test_dns::register(
+    "cloudflare",
+    "cf-baseline",
+    "",
+    BaselineDns,
+  );
   let state = crate::rules::tests::test_state();
   let mut world = World::default();
   world.servers.insert(

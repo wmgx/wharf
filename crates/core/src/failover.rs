@@ -996,9 +996,14 @@ pub(crate) mod tests {
   static DNS: Mutex<(Option<RemoteRecord>, bool)> =
     Mutex::new((None, false));
 
-  pub(crate) struct FixtureDns;
+  #[derive(Clone)]
+  struct FixtureDns;
 
   impl DnsProvider for FixtureDns {
+    fn capabilities(&self) -> wharf_providers::DnsCapabilities {
+      wharf_providers::DnsCapabilities::CLOUDFLARE
+    }
+
     fn validate(
       &self,
       _: &str,
@@ -1057,6 +1062,12 @@ pub(crate) mod tests {
    {
     let _writers = WRITERS.lock().await;
     *DNS.lock().unwrap() = (None, false);
+    let _guard = crate::snapshot::test_dns::register(
+      "fixture-failover",
+      "fixture",
+      "",
+      FixtureDns,
+    );
     let state = crate::rules::tests::test_state();
     let host = "manual.example.test";
     let mut world = World::default();
