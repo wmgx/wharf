@@ -73,3 +73,41 @@ jobs:
         working-directory: web
       - run: node --test scripts/*.test.mjs
         working-directory: web
+
+  snapshot-bench:
+    if: github.head_ref == 'opt-snapshot-bench'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: 顺序编译去重前后两个 release 测试程序
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_bench() {
+            git checkout --detach "$1"
+            git log -1 --format='%H %s'
+            cargo test --locked --release -p wharf-core --bin wharf-core --no-run --message-format=json-render-diagnostics |
+              jq -r 'select(.reason == "compiler-artifact" and .target.name == "wharf-core" and .profile.test and .executable != null) | .executable' > "$RUNNER_TEMP/path"
+            cp "$(cat "$RUNNER_TEMP/path")" "$RUNNER_TEMP/$2"
+          }
+          build_bench 651dab216f2723acc7e5452bfb9f840a294887d4 before
+          build_bench f37157315267ae46b08948eae38d0d3f95ddcade after
+      - name: 同机交替测量三轮，每版每轮 200 次
+        shell: bash
+        run: |
+          set -euo pipefail
+          for round in 1 2 3; do
+            for version in before after; do
+              echo "round=$round version=$version"
+              "$RUNNER_TEMP/$version" --exact snapshot::bench::bench_snapshot_load_online_scale --ignored --nocapture | tee "$RUNNER_TEMP/output"
+              grep -q '^n=200 ' "$RUNNER_TEMP/output"
+            done
+          done
