@@ -40,6 +40,14 @@ function ValueText({ name, value, json = false }: { name: string; value: unknown
         </CodeBlock>
       ) : hidden ? (
         <span>{scheme}••••••••</span>
+      ) : link && sensitive ? (
+        <button
+          type="button"
+          className="text-primary hover:underline break-all inline-flex items-center gap-1"
+          onClick={() => window.open(raw, "_blank", "noopener,noreferrer")}
+        >
+          {raw}<ArrowUpRightIcon className="size-3 shrink-0" />
+        </button>
       ) : link ? (
         <a href={raw} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline break-all inline-flex items-center gap-1">
           {raw}<ArrowUpRightIcon className="size-3 shrink-0" />

@@ -292,10 +292,14 @@ pub async fn run(c: &Client, cmd: XArgs, j: bool) -> CliResult<()> {
   if is_file {
     return download.save(resp, j).await;
   }
-  let reply: ActionResult = resp
-    .json()
-    .await
-    .map_err(|_| ApiError::internal("无法解析动作结果"))?;
+  let reply: ActionResult = resp.json().await.map_err(|_| {
+    if info.effect == Effect::Write {
+      ApiError::internal("写动作应答不完整，结果未知")
+        .with_details(json!({"uncertain": true}))
+    } else {
+      ApiError::internal("无法解析动作结果")
+    }
+  })?;
   if let Some(warning) = reply.warning {
     eprintln!("提醒：{warning}");
   }
