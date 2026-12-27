@@ -70,3 +70,13 @@ class ScanTests(unittest.TestCase):
         rule["effectiveUntil"] += timedelta(days=1)
         with self.assertRaises(ValueError):
             scan.check_ignores({"IgnoredVulns": [rule]}, today)
+
+    def test_package_overrides_rejected(self):
+        with self.assertRaisesRegex(ValueError, "PackageOverrides"):
+            scan.check_ignores({"PackageOverrides": [{"ignore": True}]}, date.today())
+
+    def test_deprecated_ignore_until_rejected(self):
+        today = date(2026, 12, 27)
+        rule = {"id": "GHSA-old", "reason": "等待上游更新", "effectiveUntil": today, "ignoreUntil": today}
+        with self.assertRaisesRegex(ValueError, "ignoreUntil"):
+            scan.check_ignores({"IgnoredVulns": [rule]}, today)

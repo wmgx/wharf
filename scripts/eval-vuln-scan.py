@@ -119,7 +119,11 @@ def render_summary_md(result):
 
 
 def check_ignores(config, today):
+    if "PackageOverrides" in config:
+        raise ValueError("不允许使用 PackageOverrides")
     for rule in config.get("IgnoredVulns", []):
+        if "ignoreUntil" in rule:
+            raise ValueError("不允许使用已弃用的 ignoreUntil，请改用 effectiveUntil")
         expiry = rule.get("effectiveUntil")
         if (not rule.get("id", "").strip() or not rule.get("reason", "").strip()
                 or type(expiry) is not date or expiry > today + timedelta(days=90)):

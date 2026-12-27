@@ -74,7 +74,12 @@ def plan_prune(releases, formal_tag_commits, pinned_tags, current_build,
                 timestamp = datetime.fromisoformat(date.replace("Z", "+00:00"))
                 if timestamp.tzinfo is None:
                     raise ValueError
-            except (ValueError, AttributeError):
+                for asset in release.get("assets", []):
+                    updated = datetime.fromisoformat(asset["updated_at"].replace("Z", "+00:00"))
+                    if updated - timestamp > timedelta(days=1):
+                        reasons.append("late_asset_update")
+                        break
+            except (ValueError, AttributeError, KeyError, TypeError):
                 reasons.append("unknown_date")
                 timestamp = now
             eligible.append((timestamp, release["id"], {
@@ -140,39 +145,56 @@ def formal_commits():
     return {name: sha for name, sha, *_ in (line.split() for line in refs.splitlines())}
 
 
-def fetch_pages(repo, resource, key, expected):
+def fetch_pages(repo, resource, key, expected=None):
     pages = json.loads(read_command("gh", "api", "--paginate", "--slurp",
                                     f"repos/{repo}/{resource}?per_page=100"))
     if not isinstance(pages, list) or not pages or any(
-        not isinstance(page, list) or len(page) != min(100, expected - index * 100)
+        not isinstance(page, list) or len(page) > 100 or (index < len(pages) - 1 and len(page) != 100)
         for index, page in enumerate(pages)
     ):
         raise ValueError(f"{resource} 分页不完整")
     rows = [row for page in pages for row in page]
-    if len(rows) != expected or len({row[key] for row in rows}) != expected:
+    if (expected is not None and len(rows) != expected) or len({row[key] for row in rows}) != len(rows):
         raise ValueError(f"{resource} 数量不符或有重复")
     return rows
 
 
 def fetch_releases(repo, formal):
-    # REST 的最后一页没有下一页链接。独立核对总数，避免把截断的列表当作完整结果。
+    # 两个接口看到的草稿可能不同，不能用草稿抵消漏掉的已发布版本。
     owner, name = repo.split("/")
-    query = """query($owner:String!, $name:String!) {
+    query = """query($owner:String!, $name:String!, $endCursor:String) {
       repository(owner:$owner, name:$name) {
-        releases { totalCount }
+        releases(first:100, after:$endCursor) {
+          totalCount
+          nodes { id isDraft }
+          pageInfo { hasNextPage endCursor }
+        }
         tags: refs(refPrefix:"refs/tags/") { totalCount }
       }
     }"""
-    totals = json.loads(read_command("gh", "api", "graphql", "-f", "query=" + query,
-                                     "-f", "owner=" + owner, "-f", "name=" + name))["data"]["repository"]
-    releases = fetch_pages(repo, "releases", "id", totals["releases"]["totalCount"])
+    pages = json.loads(read_command("gh", "api", "graphql", "--paginate", "--slurp",
+                                    "-f", "query=" + query, "-f", "owner=" + owner, "-f", "name=" + name))
+    if not pages or any(page.get("errors") for page in pages):
+        raise ValueError("无法核对 Release 清单")
+    repos = [page["data"]["repository"] for page in pages]
+    nodes = [node for repo_page in repos for node in repo_page["releases"]["nodes"]]
+    if (repos[-1]["releases"]["pageInfo"]["hasNextPage"]
+            or any(len(nodes) != p["releases"]["totalCount"] for p in repos)
+            or len({node["id"] for node in nodes}) != len(nodes)):
+        raise ValueError("GraphQL Release 分页不完整或有重复")
+    releases = fetch_pages(repo, "releases", "id")
+    published = {node["id"] for node in nodes if not node["isDraft"]}
+    if {r["node_id"] for r in releases if not r["draft"]} != published:
+        raise ValueError("已发布的 Release 清单不一致")
     tags = {t["name"]: t["commit"]["sha"]
-            for t in fetch_pages(repo, "tags", "name", totals["tags"]["totalCount"])}
+            for t in fetch_pages(repo, "tags", "name", repos[-1]["tags"]["totalCount"])}
     if formal != {tag: sha for tag, sha in tags.items() if tag.startswith("v")}:
         raise ValueError("本地和远端正式版标签不一致")
     seen = set()
     for release in releases:
-        tag = release["tag_name"]
+        if release["draft"]:
+            continue
+        tag = release["tag_name"] or ""
         if tag.startswith("v") and tag not in formal:
             raise ValueError("正式版缺少标签")
         if tag in seen and BUILD.fullmatch(tag):
@@ -194,7 +216,7 @@ def delete_releases(args, plan, releases):
             live = json.loads(read_command("gh", "api", f"repos/{args.repo}/releases/tags/{tag}"))
             fields = ("id", "tag_name", "draft", "prerelease", "target_commitish",
                       "name", "body", "published_at", "updated_at")
-            if any(live[k] != originals[tag][k] for k in fields):
+            if not live["updated_at"] or any(live[k] != originals[tag][k] for k in fields):
                 raise ValueError("Release 已变更")
             cmd = ["gh", "release", "delete", tag, "--repo", args.repo, "--yes"]
             if args.cleanup_tags:
@@ -230,8 +252,10 @@ def main(argv=None):
         if warnings:
             parser.error("钉住列表中有无效构建号")
         if (args.releases_json or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
-                or args.repo != os.getenv("GITHUB_REPOSITORY")
-                or json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]["apply"] != "true"):
+                or args.repo != os.getenv("GITHUB_REPOSITORY")):
+            parser.error("只允许手动工作流显式开启清理")
+        apply = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"].get("apply")
+        if apply is not True and apply != "true":
             parser.error("只允许手动工作流显式开启清理")
 
     formal = formal_commits()

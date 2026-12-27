@@ -2,7 +2,10 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
+import json
 from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -10,13 +13,15 @@ spec = importlib.util.spec_from_file_location("prune", Path(__file__).with_name(
 prune = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prune)
 NOW = datetime(2026, 12, 27, tzinfo=timezone.utc)
+DELETE_ARGS = SimpleNamespace(repo="test/repo", cleanup_tags=True, delay_ms=0)
 
 
 def builds(count=40, days=10):
     return [
         {"id": i, "tag_name": f"build-{i:07x}", "target_commitish": f"{i:07x}" + "0" * 33,
          "name": "", "body": "", "draft": False, "prerelease": True,
-         "published_at": (NOW - timedelta(days=days, minutes=i)).isoformat()}
+         "published_at": (NOW - timedelta(days=days, minutes=i)).isoformat(),
+         "updated_at": NOW.isoformat()}
         for i in range(count)
     ]
 
@@ -105,7 +110,53 @@ class PruneTests(unittest.TestCase):
         rows[-3]["published_at"] = None
         self.assertFalse(plan(rows)["to_delete"])
 
+    def test_late_asset_update(self):
+        rows = builds(31)
+        published = datetime.fromisoformat(rows[-1]["published_at"])
+        asset = {"updated_at": (published + timedelta(days=1)).isoformat()}
+        rows[-1]["assets"] = [asset]
+        self.assertEqual(len(plan(rows)["to_delete"]), 1)
+        rows[-1]["assets"].append({"updated_at": (published + timedelta(days=1, seconds=1)).isoformat()})
+        self.assertEqual(tags(plan(rows)["protected"]), tags(rows[-1:]))
+
+    def test_draft_cannot_mask_missing_release(self):
+        graph = {"releases": {"totalCount": 1, "nodes": [{"id": "R1", "isDraft": False}],
+                              "pageInfo": {"hasNextPage": False}}, "tags": {"totalCount": 0}}
+        pages = json.dumps([{"data": {"repository": graph}}])
+        draft = {"id": 2, "draft": True, "tag_name": None}
+        rows = [dict(builds(1)[0], node_id="R1"), draft]
+        with patch.object(prune, "read_command", side_effect=[pages, json.dumps([rows]), "[[]]"]):
+            self.assertEqual(len(prune.fetch_releases("test/repo", {})), 2)
+        with patch.object(prune, "read_command", side_effect=[pages, json.dumps([[draft]])]):
+            with self.assertRaisesRegex(ValueError, "清单不一致"):
+                prune.fetch_releases("test/repo", {})
+
     def test_incomplete_pages_abort(self):
         with patch.object(prune, "read_command", return_value='[[{"id":1}]]'):
             with self.assertRaises(ValueError):
                 prune.fetch_pages("test/repo", "releases", "id", 2)
+
+    @patch.object(prune.subprocess, "run")
+    @patch.object(prune, "read_command")
+    def test_changed_release_or_missing_timestamp_stops_deletion(self, read, delete):
+        rows = builds(32)
+        changed = dict(rows[-1], updated_at=(NOW + timedelta(seconds=1)).isoformat())
+        missing = rows[-1].copy()
+        del missing["updated_at"]
+        for live in (changed, missing):
+            read.return_value = json.dumps(live)
+            self.assertEqual(prune.delete_releases(DELETE_ARGS, plan(rows), rows), ([], tags(rows[-1:])))
+        delete.assert_not_called()
+        self.assertEqual(read.call_count, 2)
+
+    @patch.object(prune.subprocess, "run")
+    @patch.object(prune, "read_command")
+    def test_delete_failure_stops_batch(self, read, delete):
+        rows = builds(33)
+        batch = rows[-3:][::-1]
+        read.side_effect = [json.dumps(row) for row in batch]
+        delete.side_effect = [None, subprocess.CalledProcessError(1, "gh")]
+        first, second, _ = tags(batch)
+        self.assertEqual(prune.delete_releases(DELETE_ARGS, plan(rows), rows), ([first], [second]))
+        self.assertEqual([call.args[0][3] for call in delete.call_args_list], [first, second])
+        self.assertEqual(read.call_count, 2)
