@@ -27,8 +27,15 @@ import {
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
 import { useActions, useArmed } from "@/components/actions";
+import { alertDestination } from "@/components/AlertActions";
 import { AppSidebar, type NavItem } from "@/components/AppSidebar";
-import { useIssues } from "@/components/issues";
+import { issueDestination, useIssues } from "@/components/issues";
+import { StatusDot } from "@/components/StatusBits";
+import {
+  severityLabel,
+  summarizeInbox,
+  type ActiveInboxSummaryItem,
+} from "@/lib/alertView";
 import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import { Button } from "@/components/ui/button";
 import {
@@ -63,7 +70,7 @@ import { NewTaskDialog } from "@/pages/tasks/form";
 import { runTitle } from "@/pages/observe/runs";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
-import type { ArmedApplyView, BriefView, Run, TaskView } from "@/types";
+import type { AlertsView, ArmedApplyView, BriefView, Run, TaskView } from "@/types";
 import type { VersionView } from "@/components/upgrade";
 
 const ReviewAnnotator = import.meta.env.DEV
@@ -98,6 +105,7 @@ export function AppShell({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [resumingSafe, setResumingSafe] = useState(false);
   const issues = useIssues();
+  const alerts = usePoll<AlertsView>("/api/alerts", 30000).data;
   const version = usePoll<VersionView>("/api/version", 600000).data;
   const recentRuns = usePoll<Run[]>("/api/runs?limit=5", 5000).data ?? [];
   const tasks = usePoll<TaskView[]>(cmdOpen ? "/api/tasks" : null, 60000).data ?? [];
@@ -133,14 +141,24 @@ export function AppShell({
     ...routes.map((r) => [r.spec.hostname, "证书", `/domains/${encodeURIComponent(r.spec.hostname)}`]),
   ].filter(([name, label]) => words.some((w) => w && label.includes(w)) && words.every((w) => name.includes(w) || label.includes(w)));
 
-  const alertCount = issues.filter((i) => i.level === "fault" || i.level === "warn").length;
+  const inboxSummary = summarizeInbox(alerts, issues, routes);
+  const alertCount = inboxSummary.attentionEntries.length;
   const hasAlert = alertCount > 0;
+  const alertTone: "bad" | "warn" = inboxSummary.urgentCount > 0 ? "bad" : "warn";
+
+  const inboxItemPath = (item: ActiveInboxSummaryItem): string => {
+    if (item.alert) {
+      const isCustom = alerts?.custom_rules?.some((c) => c.name === item.alert!.rule);
+      return alertDestination(item.alert.rule, item.alert.subject, isCustom) ?? "/inbox";
+    }
+    return item.issue ? issueDestination(item.issue).path : "/inbox";
+  };
 
   const navGroups: { title?: string; items: NavItem[] }[] = [
     {
       items: [
         { id: "home", label: "首页", path: "/", icon: Home, matchPrefix: ["/"] },
-        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert, alertCount },
+        { id: "inbox", label: "待处理", path: "/inbox", icon: Inbox, matchPrefix: ["/inbox"], hasAlert, alertCount, alertTone },
       ],
     },
     {
@@ -508,6 +526,33 @@ export function AppShell({
                   <span className="ml-auto text-muted-foreground">{label} →</span>
                 </CommandItem>
               ))}
+            </CommandGroup>
+          )}
+          {inboxSummary.attentionEntries.length > 0 && (
+            <CommandGroup heading="待处理">
+              {inboxSummary.attentionEntries.slice(0, 8).map((entry) => {
+                const key = entry.kind === "group" ? entry.key : entry.item.id;
+                const severity = entry.kind === "group" ? entry.severity : entry.item.severity;
+                const title = entry.kind === "group" ? entry.title : entry.item.title;
+                const targets =
+                  entry.kind === "group"
+                    ? entry.members.map((m) => m.targetObj).join(" ")
+                    : entry.item.targetObj;
+                const dest = entry.kind === "group" ? "/inbox" : inboxItemPath(entry.item);
+                return (
+                  <CommandItem
+                    key={key}
+                    value={`待处理 告警 ${severityLabel(severity)} ${title} ${targets}`}
+                    onSelect={() => jump(dest)}
+                  >
+                    <StatusDot tone={severity === "error" ? "bad" : "warn"} className="mr-2" />
+                    <span className="truncate">{title}</span>
+                    <span className="ml-auto pl-2 shrink-0 text-xs text-muted-foreground">
+                      {severityLabel(severity)}
+                    </span>
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           )}
           <CommandGroup heading="服务">

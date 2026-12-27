@@ -12,6 +12,7 @@ export interface Col<T> {
   className?: string;
   width?: string;
   show?: string;
+  hideOnMobile?: boolean;
 }
 
 interface DataTableProps<T> {
@@ -132,8 +133,8 @@ export function DataTable<T>({
             <div className={cn("md:hidden divide-y overflow-y-auto", fill ? "max-h-[65dvh]" : maxHeightClass)}>
               {rows.map((r) => {
                 const [first, ...rest] = cols;
-                const fields = rest.filter((c) => !c.bare);
-                const actionsCol = rest.filter((c) => c.bare);
+                const fields = rest.filter((c) => !c.bare && !c.hideOnMobile);
+                const actionsCol = rest.filter((c) => c.bare && !c.hideOnMobile);
                 return (
                   <div key={rowKey(r)} {...rowActions(r)} className={cn("px-4 py-3 space-y-1.5", onRowClick && rowFocus)}>
                     <div className="flex items-start justify-between gap-2">

@@ -72,12 +72,12 @@ export function App() {
 }
 
 function Shell({ username, onLogout }: { username: string; onLogout: () => void }) {
-  const { data: status, refresh } = usePoll<Status>("/api/status", 5000);
+  const { data: status, error: statusError, refresh } = usePoll<Status>("/api/status", 5000);
   const { pathname } = useLocation();
   useEffect(announceUpgrade, []);
 
   return (
-    <StatusContext.Provider value={{ status, refresh }}>
+    <StatusContext.Provider value={{ status, error: statusError, refresh }}>
       <ShellProvider>
         <ActionsProvider>
           <ShellRoutes username={username} pathname={pathname} onLogout={onLogout} />

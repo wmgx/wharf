@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 export function Problems() {
-  const issues = useIssues();
+  const issues = useIssues().filter((i) => !i.ack);
   if (!issues.length) return null;
   const count = issueCount(issues) || issues.length;
   const fault = issues.some((i) => i.level === "fault");

@@ -17,6 +17,7 @@ export interface NavItem {
   matchPrefix: string[];
   hasAlert?: boolean;
   alertCount?: number;
+  alertTone?: "bad" | "warn";
   hasDot?: boolean;
 }
 
@@ -114,11 +115,25 @@ export function AppSidebar({
                     <span className="truncate">{it.label}</span>
                   </span>
                   {it.alertCount && it.alertCount > 0 ? (
-                    <span className="shrink-0 rounded-full bg-destructive/15 px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums text-destructive" title="有异常待处理">
+                    <span
+                      className={cn(
+                        "shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums",
+                        it.alertTone === "warn"
+                          ? "bg-warning/15 text-warning"
+                          : "bg-destructive/15 text-destructive",
+                      )}
+                      title={it.alertTone === "warn" ? "有提醒事项待处理" : "有紧急事项待处理"}
+                    >
                       {it.alertCount}
                     </span>
                   ) : it.hasAlert ? (
-                    <span className="size-1.5 shrink-0 rounded-full bg-destructive" title="有异常待处理" />
+                    <span
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        it.alertTone === "warn" ? "bg-warning" : "bg-destructive",
+                      )}
+                      title={it.alertTone === "warn" ? "有提醒事项待处理" : "有紧急事项待处理"}
+                    />
                   ) : it.hasDot ? (
                     <span className="size-1.5 shrink-0 rounded-full bg-primary" title="有新版本可升级" />
                   ) : null}

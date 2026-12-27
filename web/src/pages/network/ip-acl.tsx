@@ -1,10 +1,9 @@
-import { useEffect } from "react";
-import { PlusIcon } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { PlusIcon, ShieldBanIcon, ShieldCheckIcon } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
-import { useState } from "react";
-import { ShieldBanIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { notifyIpAclResult } from "@/components/AlertActions";
 import { ErrorNote } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
@@ -12,7 +11,6 @@ import { Field, Picker, Segmented } from "@/components/fields";
 import { ConfirmDialog, Facts } from "@/components/kit";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -22,11 +20,25 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import {
+  describeBanImpact,
+  detectLocalProtectedReason,
+  isHighImpactBan,
+} from "@/lib/banView";
+import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import type { AllowLeaseView, IpBanScopeKind, IpBanView } from "@/types";
+import type { AllowMeResult, IpAclSyncResult, IpBanCreateResult } from "@/types.gen";
 import { AutoBanPanel } from "./auto-ban";
 
 type Sub = "bans" | "auto" | "leases";
+
+const BAN_TTL_PRESETS: [string, number | null][] = [
+  ["1 小时", 3600],
+  ["24 小时", 86400],
+  ["7 天", 7 * 86400],
+  ["永久", null],
+];
 
 export function IpAclPanel() {
   const { status } = useStatus();
@@ -49,10 +61,8 @@ export function IpAclPanel() {
   const [cidr, setCidr] = useState("");
   const [scopeKind, setScopeKind] = useState<IpBanScopeKind>("global");
   const [scopeTarget, setScopeTarget] = useState("");
-  const [banHours, setBanHours] = useState("24");
-  const [permanentBan, setPermanentBan] = useState(false);
+  const [banTtlSecs, setBanTtlSecs] = useState<number | null>(86400);
   const [banReason, setBanReason] = useState("");
-  const [banForce, setBanForce] = useState(false);
   const [banBusy, setBanBusy] = useState(false);
 
   // 新建临时放行
@@ -90,28 +100,84 @@ export function IpAclPanel() {
     }
   }, [params, setParams]);
 
-  const routes = (status?.routes ?? []).map((r) => r.spec.hostname);
-  const gateways = (status?.gateways ?? []).filter((g) => g.spec.kind === "caddy").map((g) => g.name);
+  const gateways = useMemo(
+    () =>
+      (status?.gateways ?? [])
+        .filter((g) => g.spec.kind === "caddy")
+        .map((g) => g.name),
+    [status?.gateways],
+  );
+  const routes = useMemo(() => {
+    const caddySet = new Set(gateways);
+    const list = (status?.routes ?? [])
+      .filter((r) => {
+        const gws = [
+          r.live_gateway,
+          r.gateway,
+          r.spec.gateway,
+          r.spec.backup_gateway,
+        ].filter(Boolean) as string[];
+        return gws.length === 0
+          ? caddySet.size > 0
+          : gws.some((g) => caddySet.has(g));
+      })
+      .map((r) => r.spec.hostname);
+    return list.length > 0
+      ? list
+      : (status?.routes ?? []).map((r) => r.spec.hostname);
+  }, [status?.routes, gateways]);
+  const serverIps = useMemo(
+    () =>
+      (status?.servers ?? [])
+        .map((s) => s.public_ip)
+        .filter((ip): ip is string => Boolean(ip)),
+    [status?.servers],
+  );
+  const activeLeaseCidrs = useMemo(
+    () =>
+      (leases ?? [])
+        .filter((l) => !l.disabled && !l.expired)
+        .map((l) => l.cidr),
+    [leases],
+  );
+  const protectedReason = useMemo(
+    () => detectLocalProtectedReason(cidr, { serverIps, activeLeaseCidrs }),
+    [cidr, serverIps, activeLeaseCidrs],
+  );
+  const isProtected = Boolean(protectedReason);
+  const highImpactBan = isHighImpactBan(scopeKind, banTtlSecs);
+  const banImpactText = describeBanImpact({
+    scopeKind,
+    scopeTarget,
+    ttlSecs: banTtlSecs,
+    gatewayCount: gateways.length,
+  });
 
   const createBan = async () => {
+    if (isProtected) return;
     if (!cidr.trim() || !banReason.trim()) {
       toast.error("IP/CIDR 与封禁原因不能为空");
       return;
     }
+    if (scopeKind !== "global" && !scopeTarget.trim()) {
+      toast.error("请选择封禁目标");
+      return;
+    }
     setBanBusy(true);
     try {
-      await api.post("/api/ip-acl/bans", {
+      const res = await api.post<IpBanCreateResult>("/api/ip-acl/bans", {
         cidr: cidr.trim(),
         scope_kind: scopeKind,
-        scope_target: scopeKind === "global" ? "" : scopeTarget,
-        ttl_secs: permanentBan ? null : Math.max(60, (Number(banHours) || 24) * 3600),
+        scope_target: scopeKind === "global" ? "" : scopeTarget.trim(),
+        ttl_secs: banTtlSecs,
         reason: banReason.trim(),
-        force: banForce,
+        force: false,
       });
-      toast.success("已添加来源 IP 封禁");
+      notifyIpAclResult("已添加来源 IP 封禁", res?.sync_warnings);
       setBanOpen(false);
       setCidr("");
       setBanReason("");
+      setBanTtlSecs(86400);
       refreshBans();
     } catch (e) {
       toast.error("添加失败", { description: (e as Error).message });
@@ -137,14 +203,14 @@ export function IpAclPanel() {
     }
     setLeaseBusy(true);
     try {
-      await api.post("/api/ip-acl/allow-me", {
+      const res = await api.post<AllowMeResult>("/api/ip-acl/allow-me", {
         route: leaseKind === "route" ? targetRoute : null,
         forward: leaseKind === "forward" ? targetForward : null,
         ip: leaseIp.trim() || null,
         ttl_secs: Math.max(60, (Number(leaseMins) || 60) * 60),
         note: leaseNote.trim(),
       });
-      toast.success("已创建临时敲门放行");
+      notifyIpAclResult("已创建临时敲门放行", res?.sync_warnings);
       setLeaseOpen(false);
       setLeaseIp("");
       setLeaseNote("");
@@ -160,13 +226,17 @@ export function IpAclPanel() {
     setRemoveBusy(true);
     try {
       if (kind === "bans") {
-        await api.del(`/api/ip-acl/bans/${encodeURIComponent(id)}`);
-        toast.success("已停用封禁（保留记录）");
+        const res = await api.del<IpAclSyncResult>(
+          `/api/ip-acl/bans/${encodeURIComponent(id)}`,
+        );
+        notifyIpAclResult("已停用封禁（保留记录）", res?.sync_warnings);
         setSelectedBan(null);
         refreshBans();
       } else {
-        await api.del(`/api/ip-acl/leases/${encodeURIComponent(id)}`);
-        toast.success("已停用放行（保留记录）");
+        const res = await api.del<IpAclSyncResult>(
+          `/api/ip-acl/leases/${encodeURIComponent(id)}`,
+        );
+        notifyIpAclResult("已停用放行（保留记录）", res?.sync_warnings);
         setSelectedLease(null);
         refreshLeases();
       }
@@ -181,13 +251,19 @@ export function IpAclPanel() {
     setRemoveBusy(true);
     try {
       if (kind === "bans") {
-        await api.post(`/api/ip-acl/bans/${encodeURIComponent(id)}/enable`, {});
-        toast.success("已按原时长重新启用封禁");
+        const res = await api.post<IpBanCreateResult>(
+          `/api/ip-acl/bans/${encodeURIComponent(id)}/enable`,
+          { force: false },
+        );
+        notifyIpAclResult("已按原时长重新启用封禁", res?.sync_warnings);
         setSelectedBan(null);
         refreshBans();
       } else {
-        await api.post(`/api/ip-acl/leases/${encodeURIComponent(id)}/enable`, {});
-        toast.success("已按原时长重新启用放行");
+        const res = await api.post<AllowMeResult>(
+          `/api/ip-acl/leases/${encodeURIComponent(id)}/enable`,
+          {},
+        );
+        notifyIpAclResult("已按原时长重新启用放行", res?.sync_warnings);
         setSelectedLease(null);
         refreshLeases();
       }
@@ -203,12 +279,16 @@ export function IpAclPanel() {
     setRemoveBusy(true);
     try {
       if (removing.kind === "bans") {
-        await api.del(`/api/ip-acl/bans/${encodeURIComponent(removing.id)}?purge=true`);
-        toast.success("已彻底删除封禁记录");
+        const res = await api.del<IpAclSyncResult>(
+          `/api/ip-acl/bans/${encodeURIComponent(removing.id)}?purge=true`,
+        );
+        notifyIpAclResult("已彻底删除封禁记录", res?.sync_warnings);
         refreshBans();
       } else {
-        await api.del(`/api/ip-acl/leases/${encodeURIComponent(removing.id)}?purge=true`);
-        toast.success("已彻底删除放行记录");
+        const res = await api.del<IpAclSyncResult>(
+          `/api/ip-acl/leases/${encodeURIComponent(removing.id)}?purge=true`,
+        );
+        notifyIpAclResult("已彻底删除放行记录", res?.sync_warnings);
         refreshLeases();
       }
       setRemoving(null);
@@ -565,6 +645,11 @@ export function IpAclPanel() {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-3 text-sm">
+            {protectedReason && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                受保护地址（{protectedReason}），不可封禁
+              </div>
+            )}
             <Field label="IP 或 CIDR" htmlFor="ban-cidr">
               <Input
                 id="ban-cidr"
@@ -578,13 +663,16 @@ export function IpAclPanel() {
               <Picker
                 value={scopeKind}
                 options={[
-                  { value: "global", label: "全部入口" },
-                  { value: "gateway", label: "指定网关" },
-                  { value: "route", label: "指定域名" },
+                  { value: "route", label: "仅指定域名" },
+                  { value: "gateway", label: "仅指定网关" },
+                  { value: "global", label: "全部入口（全局）" },
                 ]}
                 onChange={(v) => {
-                  setScopeKind(v as IpBanScopeKind);
-                  setScopeTarget("");
+                  const next = v as IpBanScopeKind;
+                  setScopeKind(next);
+                  if (next === "global") setScopeTarget("");
+                  else if (next === "route") setScopeTarget(routes[0] || "");
+                  else setScopeTarget(gateways[0] || "");
                 }}
               />
             </Field>
@@ -606,41 +694,50 @@ export function IpAclPanel() {
                 />
               </Field>
             )}
-            <label className="flex items-center gap-2 text-xs">
-              <Checkbox
-                checked={permanentBan}
-                onCheckedChange={(v) => setPermanentBan(v === true)}
-              />
-              永久封禁（不自动过期）
-            </label>
-            {!permanentBan && (
-              <Field label="封禁时长（小时）" htmlFor="ban-hours">
-                <Input
-                  id="ban-hours"
-                  type="number"
-                  value={banHours}
-                  onChange={(e) => setBanHours(e.target.value)}
-                />
-              </Field>
-            )}
+            <Field label="封禁时长">
+              <div className="flex flex-wrap gap-1.5">
+                {BAN_TTL_PRESETS.map(([label, secs]) => (
+                  <Button
+                    key={label}
+                    type="button"
+                    size="xs"
+                    variant={banTtlSecs === secs ? "default" : "outline"}
+                    onClick={() => setBanTtlSecs(secs)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </Field>
             <Field label="封禁原因" htmlFor="ban-reason">
               <Input
                 id="ban-reason"
                 value={banReason}
                 onChange={(e) => setBanReason(e.target.value)}
-                placeholder="异常扫描"
+                placeholder="手动封禁"
               />
             </Field>
-            <label className="flex items-center gap-2 text-xs">
-              <Checkbox checked={banForce} onCheckedChange={(v) => setBanForce(v === true)} />
-              允许包含当前登录来源 IP（谨慎）
-            </label>
+            <div
+              className={cn(
+                "rounded-lg border px-3 py-2 text-xs wrap-anywhere",
+                highImpactBan
+                  ? "border-destructive/40 bg-destructive/10 text-destructive"
+                  : "bg-muted/40 text-muted-foreground",
+              )}
+            >
+              {banImpactText}
+            </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setBanOpen(false)}>
+            <Button type="button" variant="outline" disabled={banBusy} onClick={() => setBanOpen(false)}>
               取消
             </Button>
-            <Button type="button" disabled={banBusy} onClick={createBan}>
+            <Button
+              type="button"
+              variant={highImpactBan ? "destructive" : "default"}
+              disabled={banBusy || isProtected || !cidr.trim()}
+              onClick={createBan}
+            >
               {banBusy ? "提交中…" : "确认封禁"}
             </Button>
           </DialogFooter>
