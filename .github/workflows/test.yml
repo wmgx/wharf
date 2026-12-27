@@ -54,4 +54,4 @@ jobs:
         run: |
           sed -i '/let deploy = emit(/i\  crate::log_redact::refresh(&crate::db::Db::memory()).await;' crates/core/src/events/tests.rs
           grep 'refresh(&crate::db::Db::memory())' crates/core/src/events/tests.rs
-          cargo test --locked -p wharf-core --bin wharf-core events::tests:: log_redact::tests:: -- --test-threads=8
+          cargo test --locked -p wharf-core --bin wharf-core -- --test-threads=8 events::tests:: log_redact::tests::
