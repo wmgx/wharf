@@ -79,6 +79,28 @@ impl SiteProtection {
     spec: &RouteSpec,
   ) -> Result<Self, ApiError> {
     validate_route(world, host, spec)?;
+    if spec
+      .upstream_retry
+      .as_ref()
+      .is_some_and(|r| r.non_idempotent)
+      && let Some((port, _)) =
+        net.core_listener.or_else(crate::gate::core_listener)
+    {
+      // 同一份重试规则也用于路径转发和备用上游。
+      let mut route = spec.clone();
+      for addr in
+        spec.upstream.iter().chain(&spec.upstream_backups).chain(
+          spec.paths.iter().filter_map(|p| p.upstream.as_ref()),
+        )
+      {
+        route.upstream = Some(addr.clone());
+        if crate::join::is_core_route(world, net, &route, port) {
+          return Err(ApiError::invalid(
+            "控制面路由不能开启非幂等请求重试",
+          ));
+        }
+      }
+    }
     if spec.core_mesh_only
       && !crate::gate::is_core_host(world, net, host)
     {

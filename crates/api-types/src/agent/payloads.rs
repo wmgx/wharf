@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub const HTTP_TIMEOUT: &str = "请求超时";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferedSample {
   pub at_ms: i64,

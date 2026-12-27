@@ -154,6 +154,7 @@ pub(crate) async fn catalog(
           .ok_or_else(|| ApiError::invalid("动作缺少 effect"))?,
         response: action.response,
         args,
+        returns: action.returns.clone(),
       },
     );
   }
@@ -299,18 +300,17 @@ async fn invoke(
       )
       .await
       .map_err(|err| {
-        if err.code == ErrorCode::AgentOffline {
+        if matches!(
+          err.code,
+          ErrorCode::AgentOffline
+            | ErrorCode::Busy
+            | ErrorCode::Conflict
+        ) {
           err
         } else {
-          response::failure(action, None, "请求失败或超时")
+          response::interrupted(action, err.code)
         }
       })?;
-    if reply.error.as_deref() == Some(HTTP_CONNECT_FAILED) {
-      return Err(ApiError::new(
-        ErrorCode::AgentFailed,
-        HTTP_CONNECT_FAILED,
-      ));
-    }
     Ok(
       Json(response::filter(set, action, reply, &masks)?)
         .into_response(),
@@ -322,9 +322,7 @@ async fn invoke(
     Ok(result) => result,
     Err(mut e) => {
       if e.message == HTTP_CONNECT_FAILED {
-        e = e.with_hint(format!(
-          "请先用 wharf service show {name} 查看服务是否在运行"
-        ));
+        e = e.with_hint("请检查服务是否正在运行");
       }
       e.message = mask_values(&e.message, &masks);
       e.hint = e.hint.map(|h| mask_values(&h, &masks));

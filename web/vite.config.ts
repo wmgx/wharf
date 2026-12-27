@@ -115,7 +115,7 @@ export default defineConfig({
   optimizeDeps: {
     include: ["@xyflow/react"],
   },
-  // 控制面校验 Origin 和 Host 同源，代理改写 Host 时 Origin 也要跟着改。
+  // 控制面校验同源，改写 Host 时同步改 Origin。动作 POST 只转发一次，不重试。
   server: { proxy: { "/api": { target, changeOrigin: true, headers: { origin: new URL(target).origin } } } },
   // 首屏 gzip 后约 200 KB（React 19 + Radix），对内网管理面板可以接受。
   build: { outDir: "dist", emptyOutDir: true, chunkSizeWarningLimit: 800 },

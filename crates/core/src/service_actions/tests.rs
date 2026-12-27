@@ -122,4 +122,44 @@ fn reject_traversal_and_application_failure() {
     err.message.contains("拒绝") && !err.message.contains("hidden")
   );
   assert!(err.hint.unwrap().contains("核对"));
+  assert!(err.details.is_none());
+}
+
+#[test]
+fn untrusted_write_reply_is_uncertain() {
+  let set = definition();
+  let action = &set.actions["edit"];
+  let large = json!({"success":true,"data":"x".repeat(256 * 1024)});
+  for (status, body) in [
+    (504, "<html>Gateway Timeout</html>".into()),
+    (200, "not JSON".into()),
+    (200, large.to_string()),
+  ] {
+    let reply = HttpFetchResult {
+      status: Some(status),
+      body,
+      ..Default::default()
+    };
+    let err = response::filter(&set, action, reply, &[]).unwrap_err();
+    assert_eq!(err.details, Some(json!({"uncertain": true})));
+  }
+}
+
+#[tokio::test]
+async fn action_errors_are_not_cached() {
+  use axum::http::Request;
+  use tower::ServiceExt;
+
+  let app = crate::api::router(crate::rules::tests::test_state());
+  let resp = app
+    .oneshot(
+      Request::post("/api/services/app/actions/edit/upload")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert!(resp.status().is_client_error());
+  assert_eq!(resp.headers()["cache-control"], "no-store, private");
+  assert_eq!(resp.headers()["pragma"], "no-cache");
 }

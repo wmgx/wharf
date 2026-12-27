@@ -28,7 +28,7 @@ use wharf_api_types::{
   data_sync::MAX_BYTES,
   mask_values,
   service_actions::{
-    ActionResult, ActionSet, ActionSpec, ResponseKind,
+    ActionResult, ActionSet, ActionSpec, Effect, ResponseKind,
   },
   view::AuditEntry,
 };
@@ -180,6 +180,7 @@ impl Transfer {
     seconds: u64,
   ) -> Result<T, ApiError> {
     let wait = Duration::from_secs(seconds);
+    let opening = matches!(op, Op::Open { .. });
     // Hub 默认另有收尾宽限，Open 和 Write 必须在加密通道 30 秒写超时前返回。
     timeout_at(
       self.deadline.min(Instant::now() + wait),
@@ -193,6 +194,12 @@ impl Transfer {
     )
     .await
     .map_err(|_| ApiError::new(ErrorCode::Timeout, "文件传输超时"))?
+    .map_err(|mut e| {
+      if !opening && e.code == ErrorCode::AgentOffline {
+        e.code = ErrorCode::AgentFailed;
+      }
+      e
+    })
   }
 
   async fn write(&self, bytes: &[u8]) -> Result<bool, ApiError> {
@@ -265,7 +272,7 @@ impl Transfer {
       while left > 0 {
         let n = buffer.len().min(left as usize);
         tokio::select! {
-          _ = self.closed.cancelled() => return Err(ApiError::new(ErrorCode::AgentOffline, "Agent 已断开")),
+          _ = self.closed.cancelled() => return Err(ApiError::new(ErrorCode::AgentFailed, "Agent 已断开")),
           result = timeout(Duration::from_secs(60), reader.read_exact(&mut buffer[..n])) => {
             result.map_err(|_| ApiError::new(ErrorCode::Timeout, "上传超时"))?
               .map_err(|_| ApiError::invalid("上传中断"))?;
@@ -329,12 +336,7 @@ impl Transfer {
     action: &ActionSpec,
     masks: &[String],
   ) -> Result<Reply, ApiError> {
-    let fail = |code| {
-      let mut error =
-        response::failure(action, None, "文件传输失败或超时");
-      error.code = code;
-      error
-    };
+    let fail = |code| response::interrupted(action, code);
     let (head, early) =
       timeout_at(self.deadline, self.send(job, form, upload))
         .await
@@ -346,47 +348,38 @@ impl Transfer {
           ) || e.message == HTTP_CONNECT_FAILED
           {
             e
-          } else if e.code == ErrorCode::Timeout {
-            fail(ErrorCode::Timeout)
           } else {
-            fail(ErrorCode::AgentFailed)
+            fail(e.code)
           }
         })?;
-    let status = Some(head.status);
+    let invalid =
+      |message| response::invalid_reply(action, head.status, message);
     let success = (200..300).contains(&head.status);
     if success && !early && action.response == ResponseKind::File {
       if head.length.is_some_and(|len| len > MAX_BYTES) {
+        if action.effect == Some(Effect::Write) {
+          return Err(invalid("文件超过 1 GiB"));
+        }
         return Err(ApiError::invalid("文件超过 1 GiB"));
       }
       return Ok(Reply::File(head));
     }
     if success && early && action.response == ResponseKind::File {
-      return Err(response::failure(
-        action,
-        status,
-        "应用提前结束了上传",
-      ));
+      return Err(invalid("应用提前结束了上传"));
     }
-    let (data, done) = self.read().await.map_err(|_| {
-      response::failure(action, status, "读取应用响应失败")
-    })?;
+    let (data, done) = self.read().await.map_err(|e| fail(e.code))?;
     if !done || data.len() >= 256 * 1024 {
-      return Err(response::failure(action, status, "返回内容太大"));
+      return Err(invalid("返回内容太大"));
     }
     let reply = HttpFetchResult {
-      status,
-      body: String::from_utf8(data.to_vec()).map_err(|_| {
-        response::failure(action, status, "返回内容不是合法 JSON")
-      })?,
+      status: Some(head.status),
+      body: String::from_utf8(data.to_vec())
+        .map_err(|_| invalid("返回内容不是合法 JSON"))?,
       ..Default::default()
     };
     let result = response::filter(set, action, reply, masks)?;
     if early {
-      return Err(response::failure(
-        action,
-        status,
-        "应用提前结束了上传",
-      ));
+      return Err(invalid("应用提前结束了上传"));
     }
     Ok(Reply::Json(result))
   }

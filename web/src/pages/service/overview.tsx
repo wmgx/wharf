@@ -300,6 +300,8 @@ export function ServiceOverviewTab({
 
         {hasBoundActions(svc.spec) && svc.spec.actions?.set && (
           <ServiceActionsCard
+            key={svc.name}
+            runnable={!svc.spec.stopped && svc.status?.actual !== "missing"}
             name={svc.name}
             setName={svc.spec.actions.set}
           />

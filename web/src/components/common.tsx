@@ -303,12 +303,12 @@ export function ago(iso?: string): string {
 }
 
 /** 复制按钮：点了图标变成对勾，1.5 秒后恢复。不触发外层卡片或行的点击。 */
-export function CopyButton({ text, className }: { text: string; className?: string }) {
+export function CopyButton({ text, className, label }: { text: string; className?: string; label?: string }) {
   const [done, setDone] = useState(false);
   return (
     <Tip text="复制"><button
       type="button"
-      aria-label={`复制 ${text}`}
+      aria-label={label ?? `复制 ${text}`}
       className={cn("inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground", className)}
       onClick={async (e) => {
         e.preventDefault();

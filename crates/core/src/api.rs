@@ -655,7 +655,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route(
       "/api/services/{name}/actions/{action}/upload",
-      post(crate::service_actions::upload),
+      post(crate::service_actions::upload)
+        .layer(axum::extract::DefaultBodyLimit::disable()),
     )
     .route("/api/services/{name}", get(show_service))
     .route(
@@ -1163,8 +1164,23 @@ async fn security_headers(
   req: axum::extract::Request,
   next: axum::middleware::Next,
 ) -> Response {
+  use axum::http::{HeaderValue, header};
+
+  // 放在鉴权、换机冻结和请求解析之外，拒绝请求时也不缓存。
+  let path = req.uri().path();
+  let action = path == "/api/actions"
+    || path.starts_with("/api/services/")
+      && (path.ends_with("/actions") || path.contains("/actions/"));
   let mut res = next.run(req).await;
   let headers = res.headers_mut();
+  if action {
+    headers.insert(
+      header::CACHE_CONTROL,
+      HeaderValue::from_static("no-store, private"),
+    );
+    headers
+      .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+  }
   headers
     .entry(axum::http::header::X_FRAME_OPTIONS)
     .or_insert(axum::http::HeaderValue::from_static("DENY"));

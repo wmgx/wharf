@@ -201,6 +201,8 @@ pub struct ActionInfo {
   pub effect: Effect,
   pub response: ResponseKind,
   pub args: BTreeMap<String, ActionArg>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub returns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

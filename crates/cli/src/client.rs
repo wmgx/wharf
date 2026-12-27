@@ -369,6 +369,8 @@ async fn run_token_cmd(cmd: &str) -> Result<String, ApiError> {
 fn local_http() -> CliResult<reqwest::Client> {
   reqwest::Client::builder()
     .no_proxy()
+    .retry(reqwest::retry::never())
+    .redirect(reqwest::redirect::Policy::none())
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(180))
     .default_headers(default_headers())
@@ -953,7 +955,7 @@ impl Client {
       }
       self
         .http
-        .post(format!("{}{path}/upload", self.endpoint))
+        .post(format!("{}{path}", self.endpoint))
         .header("x-wharf-action-args", encoded)
         .header(reqwest::header::CONTENT_LENGTH, len)
         .body(body)
@@ -970,7 +972,14 @@ impl Client {
       .timeout(Duration::from_secs(7200))
       .send()
       .await
-      .map_err(|e| self.conn_error(e))?;
+      .map_err(|e| {
+        if e.is_connect() {
+          self.conn_error(e)
+        } else {
+          ApiError::new(ErrorCode::Timeout, "动作结果未知")
+            .with_details(serde_json::json!({"uncertain": true}))
+        }
+      })?;
     self.check_build(resp.headers());
     if !resp.status().is_success() {
       let status = resp.status();
@@ -979,7 +988,7 @@ impl Client {
           .json::<ApiError>()
           .await
           .unwrap_or_else(|_| {
-            ApiError::internal(format!("动作失败：HTTP {status}"))
+            ApiError::internal(format!("动作结果未知：HTTP {status}"))
           })
           .into(),
       );
@@ -1529,4 +1538,35 @@ async fn follow_parses_sse_and_skips_keepalive_comments() {
     String::from_utf8(collected).unwrap(),
     "first line\nsecond line\n"
   );
+}
+
+#[tokio::test]
+async fn action_post_is_not_replayed_on_redirect() {
+  use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let endpoint = format!("http://{}", listener.local_addr().unwrap());
+  let client = Client::test_endpoint(endpoint);
+  let server = async {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n{}") {
+      request.push(socket.read_u8().await.unwrap());
+    }
+    assert!(request.starts_with(b"POST /edit "));
+    socket
+      .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      .await
+      .unwrap();
+    drop(socket);
+    let (mut second, _) = listener.accept().await.unwrap();
+    assert_eq!(second.read_u8().await.ok(), None, "动作被重发");
+  };
+  let args = serde_json::json!({});
+  tokio::select! {
+    _ = server => panic!("出现第二个连接"),
+    result = client.action("/edit", &args, None) => {
+      assert!(matches!(result, Err(CliError::Api(e)) if e.message.contains("307")));
+    }
+  }
 }
