@@ -228,9 +228,15 @@ async function downloadAction(response: Response, fallback: string, signal: Abor
   let size = 0;
   try {
     if (picker && total && total > 32 * 1024 ** 2) {
-      const handle = await picker.call(window, { suggestedName: filename });
+      let handle: FileSystemFileHandle | undefined;
+      try {
+        handle = await picker.call(window, { suggestedName: filename });
+      } catch (err) {
+        // 等待应答时点击授权可能过期，沿用本次响应和下方的内存上限。
+        if (!(err instanceof DOMException && err.name === "SecurityError")) throw err;
+      }
       signal.throwIfAborted();
-      output = await handle.createWritable();
+      if (handle) output = await handle.createWritable();
     }
     if (!output && total && total > 256 * 1024 ** 2) {
       throw new ActionError("文件超过 256 MiB，浏览器无法流式保存");

@@ -28,7 +28,7 @@ use wharf_api_types::{
   data_sync::MAX_BYTES,
   mask_values,
   service_actions::{
-    ActionResult, ActionSet, ActionSpec, ResponseKind,
+    ActionResult, ActionSet, ActionSpec, Effect, ResponseKind,
   },
   view::AuditEntry,
 };
@@ -352,39 +352,34 @@ impl Transfer {
             fail(e.code)
           }
         })?;
-    let status = Some(head.status);
+    let invalid =
+      |message| response::invalid_reply(action, head.status, message);
     let success = (200..300).contains(&head.status);
     if success && !early && action.response == ResponseKind::File {
       if head.length.is_some_and(|len| len > MAX_BYTES) {
+        if action.effect == Some(Effect::Write) {
+          return Err(invalid("文件超过 1 GiB"));
+        }
         return Err(ApiError::invalid("文件超过 1 GiB"));
       }
       return Ok(Reply::File(head));
     }
     if success && early && action.response == ResponseKind::File {
-      return Err(response::failure(
-        action,
-        status,
-        "应用提前结束了上传",
-      ));
+      return Err(invalid("应用提前结束了上传"));
     }
     let (data, done) = self.read().await.map_err(|e| fail(e.code))?;
     if !done || data.len() >= 256 * 1024 {
-      return Err(response::failure(action, status, "返回内容太大"));
+      return Err(invalid("返回内容太大"));
     }
     let reply = HttpFetchResult {
-      status,
-      body: String::from_utf8(data.to_vec()).map_err(|_| {
-        response::failure(action, status, "返回内容不是合法 JSON")
-      })?,
+      status: Some(head.status),
+      body: String::from_utf8(data.to_vec())
+        .map_err(|_| invalid("返回内容不是合法 JSON"))?,
       ..Default::default()
     };
     let result = response::filter(set, action, reply, masks)?;
     if early {
-      return Err(response::failure(
-        action,
-        status,
-        "应用提前结束了上传",
-      ));
+      return Err(invalid("应用提前结束了上传"));
     }
     Ok(Reply::Json(result))
   }

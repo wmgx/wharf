@@ -223,7 +223,7 @@ export function ActionRunDialog({ service, actionName, info: initialInfo, runnab
             {state === "uncertain" && (
               <Notice kind="warn">
                 <div className="font-medium">结果未知</div>
-                请求超时或连接已中断，修改可能已生效。请先用查询动作核对现状。
+                未能确认执行结果，修改可能已生效。请先用查询动作核对现状。
               </Notice>
             )}
             {state instanceof ActionError && <Notice kind="bad" className="break-all">{state.message}{state.hint && <div>{state.hint}</div>}</Notice>}
