@@ -296,6 +296,29 @@ fn copies_container_config() {
 }
 
 #[test]
+fn keeps_init_flag() {
+  let with = serde_json::json!({"HostConfig": {"Init": true}});
+  assert!(
+    create_args(&with, "wharf-agent")
+      .0
+      .iter()
+      .any(|a| a == "--init")
+  );
+  for old in [
+    serde_json::json!({"HostConfig": {"Init": false}}),
+    serde_json::json!({"HostConfig": {"Init": null}}),
+    serde_json::json!({"HostConfig": {}}),
+  ] {
+    assert!(
+      !create_args(&old, "wharf-agent")
+        .0
+        .iter()
+        .any(|a| a == "--init")
+    );
+  }
+}
+
+#[test]
 fn resolve_core_health_url_maps_wildcard_and_port_bindings() {
   let host_default = serde_json::json!({
     "Config": {"Env": [], "Cmd": []},

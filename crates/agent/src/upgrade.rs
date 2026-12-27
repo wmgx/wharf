@@ -678,6 +678,10 @@ fn create_args_with(
   {
     args.push("--privileged".into());
   }
+  // 旧容器带了 --init 就保留，否则换容器后 docker-init 不再当 1 号进程。
+  if old.pointer("/HostConfig/Init") == Some(&Value::Bool(true)) {
+    args.push("--init".into());
+  }
   let mut flag = |f: &str, v: String| {
     args.push(f.to_string());
     args.push(v);
