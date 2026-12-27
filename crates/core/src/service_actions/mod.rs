@@ -21,7 +21,7 @@ use wharf_api_types::{
   mask_values,
   service_actions::{
     ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
-    ActionSet, ActionSummary, ArgType, Effect,
+    ActionSet, ActionSpec, ActionSummary, ArgType, Effect,
   },
   spec::ServiceSpec,
   view::Perm,
@@ -94,6 +94,14 @@ fn binding<'a>(
   Ok((row, binding, &set.spec))
 }
 
+fn needs_input(action: &ActionSpec, binding: &ActionBinding) -> bool {
+  action.args.iter().any(|(key, arg)| {
+    arg.required
+      && arg.default.is_none()
+      && !binding.defaults.contains_key(key)
+  })
+}
+
 pub(crate) async fn list(
   State(state): State<Arc<AppState>>,
   auth: Auth,
@@ -129,11 +137,7 @@ pub(crate) async fn list(
                 about: action.about.clone(),
                 effect: action.effect?,
                 response: action.response,
-                needs_input: action.args.iter().any(|(key, arg)| {
-                  arg.required
-                    && arg.default.is_none()
-                    && !binding.defaults.contains_key(key)
-                }),
+                needs_input: needs_input(action, binding),
                 has_file_arg: action
                   .args
                   .values()
@@ -191,6 +195,8 @@ pub(crate) async fn catalog(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Call {
   #[serde(default)]
+  auto_run: bool,
+  #[serde(default)]
   args: BTreeMap<String, Value>,
 }
 
@@ -238,6 +244,18 @@ async fn invoke(
     .actions
     .get(&key)
     .ok_or_else(|| ApiError::not_found("服务没有此动作"))?;
+  // 目录读取后仍可能发生变更，必须按实际执行的同一份快照把关。
+  if call.auto_run
+    && (action.effect != Some(Effect::Read)
+      || action.uses_file()
+      || needs_input(action, binding))
+  {
+    return Err(
+      ApiError::new(ErrorCode::Conflict, "动作定义已变化")
+        .with_details(serde_json::json!({"action_changed": true}))
+        .into(),
+    );
+  }
   let detail = match action.effect {
     Some(Effect::Write) => "修改",
     _ => "查询",
