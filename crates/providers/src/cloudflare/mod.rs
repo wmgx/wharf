@@ -210,8 +210,8 @@ fn record_from(
 }
 
 impl DnsProvider for CloudflareDns {
-  fn capabilities(&self) -> wharf_providers::DnsCapabilities {
-    wharf_providers::DnsCapabilities::CLOUDFLARE
+  fn capabilities(&self) -> crate::DnsCapabilities {
+    crate::DnsCapabilities::CLOUDFLARE
   }
 
   fn validate(

@@ -22,10 +22,10 @@ pub(crate) fn desired_record_at(
   let caps = snap
     .account_for(hostname)
     .filter(|_| {
-      !desired
+      desired
         .routes
         .get(hostname)
-        .is_some_and(|r| r.spec.dns == RouteDnsMode::Manual)
+        .is_none_or(|r| r.spec.dns != RouteDnsMode::Manual)
     })
     .and_then(|(a, _)| {
       snapshot::dns_provider(a)
