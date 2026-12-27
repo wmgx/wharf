@@ -1,4 +1,23 @@
-import type { ActionArg, ActionCatalog, ActionInfo, ApiErrorBody, Effect } from "../types";
+import type { ActionArg, ActionCatalog, ActionInfo, ActionListItem, ActionSummary, ApiErrorBody, Effect } from "../types";
+
+export function canAutoRunAction(action: ActionSummary, stopped: boolean) {
+  return !stopped && action.effect === "read" && action.response === "json"
+    && !action.needs_input && !action.has_file_arg;
+}
+
+export function searchActions(list: ActionListItem[]) {
+  return list.flatMap(({ name: service, set, items }) =>
+    (items ?? []).map((action) => ({
+      service, action,
+      value: `动作 ${service} ${action.name} ${action.about} ${set} ${actionEffectLabel(action.effect).text}`,
+    }))
+  ).sort((a, b) =>
+    a.action.effect.localeCompare(b.action.effect)
+    || Number(a.action.needs_input) - Number(b.action.needs_input)
+    || a.service.localeCompare(b.service)
+    || a.action.name.localeCompare(b.action.name)
+  );
+}
 
 export interface ActionArgRow {
   name: string;
@@ -136,6 +155,8 @@ export class ActionError extends Error {
   }
 }
 
+export class ActionChanged extends ActionError {}
+
 async function actionJson(response: Response): Promise<ActionResult> {
   let body;
   try {
@@ -148,6 +169,7 @@ async function actionJson(response: Response): Promise<ActionResult> {
       throw new ActionError(`请求异常（HTTP ${response.status}）`, true);
     }
     const { message, hint } = safeActionError(body);
+    if (body.details?.action_changed === true) throw new ActionChanged(message);
     const unknown = response.status === 504 || body.code === "Timeout" || body.details?.uncertain === true;
     throw new ActionError(message, unknown, hint);
   }
@@ -184,7 +206,7 @@ function uploadAction(url: string, file: File, header: string, signal: AbortSign
 
 export async function invokeAction(
   service: string, action: string, info: ActionInfo, args: Args, file: File | undefined, header: string,
-  signal: AbortSignal, onProgress: Progress,
+  signal: AbortSignal, onProgress: Progress, autoRun = false,
 ): Promise<ActionResult | SavedFile> {
   const url = `/api/services/${encodeURIComponent(service)}/actions/${encodeURIComponent(action)}`;
   // 上传后若直接返回文件，仍需以流读取响应，不能把文件当成文本缓冲。
@@ -192,7 +214,7 @@ export async function invokeAction(
   const response = await fetch(file ? `${url}/upload` : url, {
     method: "POST", cache: "no-store", redirect: "error", signal,
     headers: file ? { "X-Wharf-Action-Args": header } : { "Content-Type": "application/json" },
-    body: file ?? JSON.stringify({ args }),
+    body: file ?? JSON.stringify({ args, auto_run: autoRun || undefined }),
   });
   if (!response.ok) return actionJson(response);
   if (info.response === "file") {

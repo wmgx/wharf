@@ -105,6 +105,21 @@ export type ActionSet = Gen.ActionSet;
 export type Effect = Gen.Effect;
 export type ResponseKind = Gen.ResponseKind;
 
+export interface ActionSummary {
+  name: string;
+  about: string;
+  effect: Effect;
+  response: ResponseKind;
+  needs_input: boolean;
+  has_file_arg: boolean;
+}
+
+export interface ActionListItem {
+  name: string;
+  set: string;
+  items?: ActionSummary[];
+}
+
 export interface ActionInfo {
   about: string;
   effect: Effect;
