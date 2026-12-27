@@ -38,13 +38,27 @@ pub type AccountLinks = std::collections::BTreeSet<(String, String)>;
 pub fn account_links(
   c: &rusqlite::Connection,
 ) -> Result<AccountLinks, ApiError> {
-  let mut stmt = c
-    .prepare("SELECT account, hostname FROM app_account_domains")
-    .map_err(sql_err)?;
-  stmt
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-    .and_then(Iterator::collect)
-    .map_err(sql_err)
+  Ok(links_and_defaults(c)?.0)
+}
+
+pub(crate) fn links_and_defaults(
+  c: &Connection,
+) -> Result<(AccountLinks, BTreeMap<String, String>), ApiError> {
+  let mut stmt = c.prepare(
+    "SELECT account, hostname, is_default = 1 FROM app_account_domains",
+  ).map_err(sql_err)?;
+  let mut rows = stmt.query([]).map_err(sql_err)?;
+  let mut links = AccountLinks::new();
+  let mut defaults = BTreeMap::new();
+  while let Some(row) = rows.next().map_err(sql_err)? {
+    let account: String = row.get(0).map_err(sql_err)?;
+    let host: String = row.get(1).map_err(sql_err)?;
+    if row.get::<_, bool>(2).map_err(sql_err)? {
+      defaults.insert(host.clone(), account.clone());
+    }
+    links.insert((account, host));
+  }
+  Ok((links, defaults))
 }
 
 pub fn linked_account(
@@ -62,16 +76,11 @@ pub fn linked_account(
   })
 }
 
+#[cfg(test)]
 pub fn defaults(
   conn: &Connection,
 ) -> Result<BTreeMap<String, String>, ApiError> {
-  let mut stmt = conn
-    .prepare("SELECT hostname, account FROM app_account_domains WHERE is_default = 1")
-    .map_err(sql_err)?;
-  stmt
-    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-    .and_then(Iterator::collect)
-    .map_err(sql_err)
+  Ok(links_and_defaults(conn)?.1)
 }
 
 pub(crate) fn exists(

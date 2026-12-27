@@ -2039,8 +2039,18 @@ pub fn secrets(
 pub fn service_values(
   conn: &Connection,
   key: &CredentialsKey,
+  values: std::collections::BTreeMap<String, String>,
+  account_refs: Option<&BTreeSet<String>>,
+) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
+  service_values_with_names(conn, key, values, account_refs, |_| {})
+}
+
+pub(crate) fn service_values_with_names(
+  conn: &Connection,
+  key: &CredentialsKey,
   mut values: std::collections::BTreeMap<String, String>,
   account_refs: Option<&BTreeSet<String>>,
+  mut on_name: impl FnMut(String),
 ) -> Result<std::collections::BTreeMap<String, String>, ApiError> {
   if account_refs.is_some_and(BTreeSet::is_empty) {
     return Ok(values);
@@ -2066,6 +2076,7 @@ pub fn service_values(
         )?,
       );
     }
+    on_name(name);
   }
   Ok(values)
 }

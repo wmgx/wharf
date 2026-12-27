@@ -235,15 +235,14 @@ pub fn collect_values(
   world: &World,
   secrets: &BTreeMap<String, String>,
   accounts: &[db::AccountRow],
+  app_values: BTreeMap<String, String>,
 ) -> Result<Arc<Vec<String>>, ApiError> {
   #[cfg(test)]
   let sql = crate::snapshot::bench::SQL.start();
   let passwords =
-    db::service_values(conn, key, BTreeMap::new(), None)?
-      .into_iter()
-      .filter_map(|(name, value)| {
-        name.ends_with(".password").then_some(value)
-      });
+    app_values.into_iter().filter_map(|(name, value)| {
+      name.ends_with(".password").then_some(value)
+    });
   let tasks = crate::tasks::load_rows(conn)?;
   let previous = db::previous_secrets(conn, key, db::now_ms())?;
   #[cfg(test)]
@@ -269,7 +268,10 @@ pub fn update(
   secrets: &BTreeMap<String, String>,
   accounts: &[db::AccountRow],
 ) -> Result<Arc<Vec<String>>, ApiError> {
-  let values = collect_values(conn, key, world, secrets, accounts)?;
+  let app_values =
+    db::service_values(conn, key, BTreeMap::new(), None)?;
+  let values =
+    collect_values(conn, key, world, secrets, accounts, app_values)?;
   set_values(Arc::clone(&values));
   Ok(values)
 }

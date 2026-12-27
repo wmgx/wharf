@@ -309,15 +309,36 @@ pub(crate) async fn load_inner(
     let refs = render::service_account_refs(&world);
     #[cfg(test)]
     let sql = bench::SQL.start();
-    let registry_creds =
-      crate::registry_creds::resolved_map(c, &secrets)?;
-    let service_values =
-      db::service_values(c, key, secrets.clone(), Some(&refs))?;
+    let secret_restrictions = crate::secret_restrictions::load(c)?;
+    let registry_creds = crate::registry_creds::resolved_map_with(
+      c,
+      &secrets,
+      &secret_restrictions,
+    )?;
+    let mut app_account_names = BTreeSet::new();
+    let app_values = db::service_values_with_names(
+      c,
+      key,
+      BTreeMap::new(),
+      None,
+      |name| {
+        app_account_names.insert(name);
+      },
+    )?;
     let accounts = db::accounts(c, key)?;
+    let (account_links, app_account_defaults) =
+      crate::app_accounts::links_and_defaults(c)?;
     #[cfg(test)]
     drop(sql);
+    // 服务只拿引用的字段，日志打码仍需所有账号的密码。
+    let mut service_values = secrets.clone();
+    for name in refs {
+      if let Some(value) = app_values.get(&name) {
+        service_values.insert(name, value.clone());
+      }
+    }
     let log_values = crate::log_redact::collect_values(
-      c, key, &world, &secrets, &accounts,
+      c, key, &world, &secrets, &accounts, app_values,
     )?;
     let redact =
       |text: &str| wharf_api_types::mask_values(text, &log_values);
@@ -359,16 +380,8 @@ pub(crate) async fn load_inner(
           .into_iter()
           .filter(|a| a.kind != "gcp")
           .collect(),
-        app_account_defaults: crate::app_accounts::defaults(c)?,
-        app_account_names: {
-          let mut stmt = c
-            .prepare("SELECT name FROM app_accounts")
-            .map_err(db::sql_err)?;
-          stmt
-            .query_map([], |r| r.get(0))
-            .and_then(Iterator::collect)
-            .map_err(db::sql_err)?
-        },
+        app_account_defaults,
+        app_account_names,
         sso_login,
         log_values,
         owned: db::owned_records(c)?,
@@ -378,9 +391,9 @@ pub(crate) async fn load_inner(
           c,
           "autoupdate.failed.",
         )?,
-        secret_restrictions: crate::secret_restrictions::load(c)?,
+        secret_restrictions,
         service_values,
-        account_links: crate::app_accounts::account_links(c)?,
+        account_links,
         deployed: db::deployed_servers(c)?,
         pending: crate::pending::load(c)?,
         applied: db::applied(c)?,
@@ -2150,6 +2163,67 @@ mod tests {
     render::Net,
     world::{ServerRow, ServiceRow, World},
   };
+
+  #[tokio::test]
+  async fn snapshot_limits_service_values_but_masks_all_passwords() {
+    use crate::auth::new_token;
+    let db = Db::memory();
+    let (current, old, used, unused) = db.call_credentials(|c, key| {
+      let (current, old, used, unused) =
+        (new_token(), new_token(), new_token(), new_token());
+      key.put_secret(c, "KEY", &old, 1, false)?;
+      key.rotate_secret(c, "KEY", &current, 2, Some(i64::MAX), false)?;
+      key.put_app_account(c, "a", "alice", &used, None, 1)?;
+      key.put_app_account(c, "b", "bob", &unused, None, 1)?;
+      c.execute_batch(
+        "INSERT INTO secret_allowed_services VALUES ('KEY', 'app');
+         INSERT INTO registry_creds VALUES ('registry.example.test', 'reader', 'KEY', 1, 1);
+         INSERT INTO app_account_domains VALUES
+           ('a', 'app.example.test', 1), ('b', 'app.example.test', 0);"
+      ).map_err(db::sql_err)?;
+      db::apply_write(c, &db::Write::Upsert {
+        kind: "service".into(), name: "app".into(),
+        spec: serde_json::json!({
+          "server":"s1", "source":{"image":"nginx:1"},
+          "env":{"USER":"[[account.a.username]]", "PASS":"[[account.a.password]]"}
+        }),
+        meta: serde_json::json!({}),
+      })?;
+      Ok((current, old, used, unused))
+    }).await.unwrap();
+    let snap = load_inner(&db).await.unwrap();
+    let secrets = BTreeMap::from([("KEY".into(), current.clone())]);
+    assert!(snap.secrets == secrets);
+    assert!(snap.registry_creds.is_empty());
+    assert_eq!(
+      snap.secret_restrictions["KEY"],
+      BTreeSet::from(["app".into()])
+    );
+    let mut values = secrets;
+    values.insert("account.a.username".into(), "alice".into());
+    values.insert("account.a.password".into(), used.clone());
+    assert!(snap.service_values == values);
+    assert_eq!(
+      snap.app_account_names,
+      BTreeSet::from(["a".into(), "b".into()])
+    );
+    let host = "app.example.test".to_owned();
+    assert_eq!(
+      snap.account_links,
+      BTreeSet::from([
+        ("a".into(), host.clone()),
+        ("b".into(), host.clone())
+      ])
+    );
+    assert_eq!(
+      snap.app_account_defaults,
+      BTreeMap::from([(host, "a".into())])
+    );
+    let mut expected = vec![current, old, used, unused];
+    crate::log_redact::add_encoded_values(&mut expected);
+    expected.sort_by_key(|s| (std::cmp::Reverse(s.len()), s.clone()));
+    assert!(*snap.log_values == expected);
+  }
 
   fn world(host_port: u16) -> World {
     let spec = serde_json::from_value(serde_json::json!({

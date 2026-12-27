@@ -148,6 +148,14 @@ pub(crate) fn resolved_map(
   secrets: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, RegistryCred>, ApiError> {
   let restrictions = crate::secret_restrictions::load(c)?;
+  resolved_map_with(c, secrets, &restrictions)
+}
+
+pub(crate) fn resolved_map_with(
+  c: &Connection,
+  secrets: &BTreeMap<String, String>,
+  restrictions: &crate::secret_restrictions::Restrictions,
+) -> Result<BTreeMap<String, RegistryCred>, ApiError> {
   let mut map = BTreeMap::new();
   for row in load_all(c)? {
     if crate::secret_policy::is_system_secret(&row.secret_name)
