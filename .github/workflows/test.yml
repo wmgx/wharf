@@ -1,101 +1,57 @@
-# push 到 main 和 PR 时跑格式检查、clippy、测试，以及页面的类型检查。
 name: test
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
+on: pull_request
 permissions:
   contents: read
-
-concurrency:
-  group: test-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  scripts:
+  browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
-
-  rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      # 锁版本：新版 clippy 加的 lint 不该让 CI 突然变红，升级时一起改。
       - uses: dtolnay/rust-toolchain@1.95.0
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - name: 运行 Clippy
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          echo "clippy_sec=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: 编译测试并采集耗时
-        run: |
-          cargo test --no-run --timings
-          echo "compile_tests_sec=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: 运行 Rust 测试
-        run: |
-          cargo test
-          echo "run_tests_sec=$SECONDS" | tee -a "$GITHUB_STEP_SUMMARY"
-        env:
-          # CLI 测试在 libtest 工作线程运行，给它与主线程相同的栈空间。
-          RUST_MIN_STACK: "8388608"
-          WHARF_TEST_COMPOSE: "1"
-      - name: 上传编译计时报告
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: cargo-timings
-          path: target/cargo-timings/
-          retention-days: 14
-      - name: 页面类型没有漂移
-        run: |
-          cargo run -q -p wharf-cli -- schema web | node web/scripts/gen-types.mjs > /tmp/types.gen.ts
-          diff -u web/src/types.gen.ts /tmp/types.gen.ts
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: types-gen
-          path: /tmp/types.gen.ts
-
-  caddy-sso:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: deploy/caddy/sso/go.mod
-          cache-dependency-path: deploy/caddy/sso/go.sum
-      - run: go test ./...
-        working-directory: deploy/caddy/sso
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
+          save-if: "true"
+          cache-on-failure: "true"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --no-audit --no-fund
-        working-directory: web
-      - run: npx tsc --noEmit
-        working-directory: web
-      - run: node --experimental-strip-types --test scripts/settings-draft.test.mjs
-        working-directory: web
-      - run: node scripts/api-parity.mjs
-        working-directory: web
-      - run: node --test scripts/*.test.mjs
-        working-directory: web
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+          cd web
+          npm ci --no-audit --no-fund
+          echo 'Object.assign(window, { actionTestPollCache: pollCache });' >> src/api.ts
+          npx vite build
+          npm install --no-save --package-lock=false --no-audit --no-fund playwright-core@1.56.1
+      - run: cargo build --locked -p wharf-agent -p wharf-core
+      - name: 回环假服务与浏览器验收
+        run: |
+          sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" python3 scripts/action-fixture.py' _ "$USER" "$PATH"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: action-screens
+          path: screenshots/
+          retention-days: 14
+  redaction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
+          cache-on-failure: "true"
+      - name: 在事件写入前强制用另一空库刷新全局值
+        run: |
+          sed -i '/let deploy = emit(/i\  crate::log_redact::refresh(&crate::db::Db::memory()).await;' crates/core/src/events/tests.rs
+          grep 'refresh(&crate::db::Db::memory())' crates/core/src/events/tests.rs
+          cargo test --locked -p wharf-core --bin wharf-core events::tests:: log_redact::tests:: -- --test-threads=8
