@@ -1,4 +1,23 @@
-import type { ActionArg, ActionCatalog, ActionInfo, ApiErrorBody, Effect } from "../types";
+import type { ActionArg, ActionCatalog, ActionInfo, ActionListItem, ActionSummary, ApiErrorBody, Effect } from "../types";
+
+export function canAutoRunAction(action: ActionSummary, stopped: boolean) {
+  return !stopped && action.effect === "read" && action.response === "json"
+    && !action.needs_input && !action.has_file_arg;
+}
+
+export function searchActions(list: ActionListItem[]) {
+  return list.flatMap(({ name: service, set, items }) =>
+    (items ?? []).map((action) => ({
+      service, action,
+      value: `动作 ${service} ${action.name} ${action.about} ${set} ${actionEffectLabel(action.effect).text}`,
+    }))
+  ).sort((a, b) =>
+    a.action.effect.localeCompare(b.action.effect)
+    || Number(a.action.needs_input) - Number(b.action.needs_input)
+    || a.service.localeCompare(b.service)
+    || a.action.name.localeCompare(b.action.name)
+  );
+}
 
 export interface ActionArgRow {
   name: string;
