@@ -28,3 +28,43 @@ jobs:
         working-directory: web
         run: |
           sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" node scripts/search-compare.mjs' _ "$USER" "$PATH"
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
+          cache-on-failure: "true"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+          cd web
+          npm ci --no-audit --no-fund
+          echo 'Object.assign(window, { actionTestPollCache: pollCache });' >> src/api.ts
+          npx vite build
+          npm install --no-save --package-lock=false --no-audit --no-fund playwright-core@1.56.1
+      - run: cargo build --locked -p wharf-agent -p wharf-core
+      - name: 编译扩展列表接口前的旧 CLI
+        run: |
+          git restore --source=8f01d0cb1436f46891e940f74dddbdecaca59665 -- crates/cli crates/api-types
+          cargo build --locked -p wharf-cli
+      - name: 回环假服务与浏览器验收
+        run: |
+          sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" python3 scripts/action-fixture.py' _ "$USER" "$PATH"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: action-screens
+          path: screenshots/
+          retention-days: 14

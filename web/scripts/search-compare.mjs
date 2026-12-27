@@ -80,6 +80,21 @@ async function check(root, baseline) {
       await page.waitForTimeout(350);
       console.log("late_action_only →", await read());
       assert.equal(await read(), "动作 app");
+      await page.keyboard.press("Escape");
+      await input.waitFor({state:"detached"});
+      gate = new Promise(r => {release = r;});
+      const next = page.waitForResponse(r => new URL(r.url()).pathname === "/api/actions");
+      await page.keyboard.press("Control+k");
+      await input.fill("app");
+      await page.waitForTimeout(250);
+      await page.keyboard.press("ArrowDown");
+      const before = await read();
+      assert.ok(before && before !== "服务 app");
+      release();
+      await next;
+      await page.locator('[cmdk-item][data-value^="动作 app"]').waitFor();
+      assert.equal(await read(), before);
+      console.log("late_action_keeps_manual_highlight →", before);
     }
     return results;
   } finally {
