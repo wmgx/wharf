@@ -241,8 +241,9 @@ fn status_command(peer_ips: &[String]) -> String {
     .collect();
   let ips = valid_ips.join(",");
   let discover = tailscale_container_discovery();
+  // 限时放在容器外：容器里的 timeout 每次都会留下一个没人回收的进程。
   format!(
-    "{discover}; run_ts() {{ if command -v tailscale >/dev/null 2>&1; then if timeout 8 tailscale status --json 2>/dev/null; then return 0; fi; fi; docker exec \"$TS_C\" timeout 8 tailscale status --json 2>/dev/null; }}; IPS='{ips}'; export IPS; if [ -n \"$IPS\" ] && command -v jq >/dev/null 2>&1; then run_ts | jq -c --arg ips \"$IPS\" '($ips|split(\",\")) as $w | {{Peer: ((.Peer // {{}}) | with_entries(select((.value.TailscaleIPs // []) | any(. as $i | $w | index($i)))) | map_values({{TailscaleIPs, CurAddr, Relay, PeerRelay, Active, LastWrite}}))}}'; elif [ -n \"$IPS\" ] && command -v python3 >/dev/null 2>&1; then run_ts | python3 -c 'import json,os,sys; w=set(os.environ[\"IPS\"].split(\",\")); d=json.load(sys.stdin); p={{k:{{f:v.get(f) for f in (\"TailscaleIPs\",\"CurAddr\",\"Relay\",\"PeerRelay\",\"Active\",\"LastWrite\") if f in v}} for k,v in (d.get(\"Peer\") or {{}}).items() if any(i in w for i in (v.get(\"TailscaleIPs\") or []))}}; json.dump({{\"Peer\":p}},sys.stdout,separators=(\",\",\":\"))'; else run_ts; fi"
+    "{discover}; run_ts() {{ if command -v tailscale >/dev/null 2>&1; then if timeout 8 tailscale status --json 2>/dev/null; then return 0; fi; fi; timeout 8 docker exec \"$TS_C\" tailscale status --json 2>/dev/null; }}; IPS='{ips}'; export IPS; if [ -n \"$IPS\" ] && command -v jq >/dev/null 2>&1; then run_ts | jq -c --arg ips \"$IPS\" '($ips|split(\",\")) as $w | {{Peer: ((.Peer // {{}}) | with_entries(select((.value.TailscaleIPs // []) | any(. as $i | $w | index($i)))) | map_values({{TailscaleIPs, CurAddr, Relay, PeerRelay, Active, LastWrite}}))}}'; elif [ -n \"$IPS\" ] && command -v python3 >/dev/null 2>&1; then run_ts | python3 -c 'import json,os,sys; w=set(os.environ[\"IPS\"].split(\",\")); d=json.load(sys.stdin); p={{k:{{f:v.get(f) for f in (\"TailscaleIPs\",\"CurAddr\",\"Relay\",\"PeerRelay\",\"Active\",\"LastWrite\") if f in v}} for k,v in (d.get(\"Peer\") or {{}}).items() if any(i in w for i in (v.get(\"TailscaleIPs\") or []))}}; json.dump({{\"Peer\":p}},sys.stdout,separators=(\",\",\":\"))'; else run_ts; fi"
   )
 }
 
@@ -312,7 +313,7 @@ pub(crate) async fn punch(
   }
   let discover = tailscale_container_discovery();
   let command = format!(
-    "{discover}; if command -v tailscale >/dev/null 2>&1; then if timeout 10 tailscale ping --c 3 --timeout 2s {ip}; then exit 0; fi; fi; docker exec \"$TS_C\" timeout 10 tailscale ping --c 3 --timeout 2s {ip}"
+    "{discover}; if command -v tailscale >/dev/null 2>&1; then if timeout 10 tailscale ping --c 3 --timeout 2s {ip}; then exit 0; fi; fi; timeout 10 docker exec \"$TS_C\" tailscale ping --c 3 --timeout 2s {ip}"
   );
   let result: HostExecOutcome = s
     .hub
