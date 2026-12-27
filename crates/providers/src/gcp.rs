@@ -31,6 +31,12 @@ type Result<T> = std::result::Result<T, Error>;
 
 pub const FACTORY: ProviderFactory = ProviderFactory {
   kind: "gcp",
+  caps: crate::FactoryCaps {
+    dns: false,
+    tunnel: false,
+    edge: false,
+    compute: true,
+  },
   build: |Credentials { token, .. }| {
     Ok(ProviderSet {
       compute: Some(Compute::parse(&token)?),

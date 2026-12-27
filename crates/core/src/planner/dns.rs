@@ -1,4 +1,5 @@
 use super::*;
+use wharf_providers::DnsCapabilities;
 
 /// 路由期望的 DNS 记录。
 pub(crate) fn desired_record(
@@ -17,6 +18,37 @@ pub(crate) fn desired_record_at(
   hostname: &str,
   target: Option<&str>,
 ) -> Result<DnsSpec, ApiError> {
+  // 手动 DNS 提示和无账号的预览仍可离线生成。真正写入的计划传入实际能力。
+  let caps = snap
+    .account_for(hostname)
+    .filter(|_| {
+      desired
+        .routes
+        .get(hostname)
+        .is_none_or(|r| r.spec.dns != RouteDnsMode::Manual)
+    })
+    .and_then(|(a, _)| {
+      snapshot::dns_provider(a)
+        .ok()
+        .map(|p| (a.name.as_str(), p.capabilities()))
+    });
+  desired_record_at_for_caps(
+    snap, desired, net, hostname, target, caps,
+  )
+}
+
+fn desired_record_at_for_caps(
+  snap: &Snapshot,
+  desired: &World,
+  net: &Net,
+  hostname: &str,
+  target: Option<&str>,
+  caps: Option<(&str, DnsCapabilities)>,
+) -> Result<DnsSpec, ApiError> {
+  let default_ttl = caps
+    .map_or_else(super::types::default_dns_ttl, |(_, c)| {
+      c.default_ttl
+    });
   if let Some((_, gateway)) = desired
     .layer4_tls_hosts()
     .find(|(host, _)| *host == hostname)
@@ -33,7 +65,7 @@ pub(crate) fn desired_record_at(
       },
       content: ip.to_string(),
       proxied: false,
-      ttl: 1,
+      ttl: default_ttl,
       tunnel: None,
     });
   }
@@ -51,7 +83,7 @@ pub(crate) fn desired_record_at(
         .map(|t| tunnel_target(&t.tunnel_id))
         .unwrap_or_else(|| TUNNEL_PENDING.into()),
       proxied: true,
-      ttl: 1,
+      ttl: default_ttl,
       tunnel: Some(gateway.to_string()),
     });
   }
@@ -80,7 +112,15 @@ pub(crate) fn desired_record_at(
     record_type: record_type.to_string(),
     content: ip.clone(),
     proxied: false,
-    ttl: crate::world::effective_dns_ttl(&route.spec, false),
+    ttl: match caps {
+      Some((account, caps)) => crate::world::effective_dns_ttl_for(
+        account,
+        &route.spec,
+        false,
+        caps,
+      )?,
+      None => crate::world::effective_dns_ttl(&route.spec, false),
+    },
     tunnel: None,
   })
 }
@@ -96,20 +136,41 @@ fn remote_ref(r: &RemoteRecord) -> RemoteRef {
 pub(super) type DnsRemovals<'a> =
   BTreeMap<(String, String, String), &'a db::OwnedRecord>;
 
+#[cfg(test)]
 pub(super) fn classify_dns_records<'a>(
   records: &'a [RemoteRecord],
   account: &str,
   owner_id: &str,
   deleting_owned: &mut DnsRemovals<'_>,
 ) -> (Vec<&'a RemoteRecord>, Vec<&'a RemoteRecord>, bool) {
-  let owner = wharf_providers::Owner {
-    id: owner_id.into(),
-  };
-  let marker = owner.marker();
+  classify_dns_records_with_owner(
+    records,
+    account,
+    owner_id,
+    deleting_owned,
+    true,
+    &[],
+  )
+}
+
+fn classify_dns_records_with_owner<'a>(
+  records: &'a [RemoteRecord],
+  account: &str,
+  owner_id: &str,
+  deleting_owned: &mut DnsRemovals<'_>,
+  supports_comment: bool,
+  owned: &[db::OwnedRecord],
+) -> (Vec<&'a RemoteRecord>, Vec<&'a RemoteRecord>, bool) {
   let (mut ours, mut foreign) = (Vec::new(), Vec::new());
   let mut handover = false;
   for record in records {
-    if record.marker.as_deref() == Some(marker.as_str()) {
+    let owner = crate::dns_records::remote_owner(
+      record,
+      account,
+      supports_comment,
+      owned,
+    );
+    if owner == Some(owner_id) {
       ours.push(record);
       continue;
     }
@@ -118,16 +179,10 @@ pub(super) fn classify_dns_records<'a>(
       record.scope.clone(),
       record.remote_id.clone(),
     );
-    if deleting_owned.get(&key).is_some_and(|old| {
-      record.marker.as_deref()
-        == Some(
-          wharf_providers::Owner {
-            id: old.route_id.clone(),
-          }
-          .marker()
-          .as_str(),
-        )
-    }) {
+    if deleting_owned
+      .get(&key)
+      .is_some_and(|old| owner == Some(old.route_id.as_str()))
+    {
       handover = true;
       deleting_owned.remove(&key);
       ours.push(record);
@@ -312,6 +367,17 @@ pub(super) fn dns_endpoint_changed(
     .any(|field| existing[*field] != desired[*field])
 }
 
+fn list_for_route<'a>(
+  provider: &'a dyn wharf_providers::DnsProvider,
+  host: &'a str,
+) -> wharf_providers::BoxFut<'a, Vec<RemoteRecord>> {
+  if provider.capabilities().supports_comment {
+    provider.list(host)
+  } else {
+    provider.list_records(host, None)
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dns_items(
   b: &mut Builder,
@@ -465,9 +531,10 @@ pub(super) async fn dns_items(
       let (account, _) = snap.account_for(host)?;
       let provider = snapshot::dns_provider(account).ok()?;
       Some(async move {
-        let records = snapshot::with_timeout(
+        let records = snapshot::with_timeout_for(
+          &account.kind,
           &format!("读取 {host} 的 DNS 记录"),
-          provider.list(host),
+          list_for_route(provider.as_ref(), host),
         )
         .await;
         (host.clone(), records)
@@ -479,38 +546,56 @@ pub(super) async fn dns_items(
   .collect();
   for (host, owner_id, edge) in targets {
     let host = &host;
-    let Some((account, _zone)) = snap.account_for(host) else {
+    let Some((account, zone)) = snap.account_for(host) else {
       b.warnings.push(format!(
         "没有厂商账号管理 {host} 所在的域名，DNS 需要自己配置（或执行 wharf ops account add）"
       ));
       continue;
     };
+    let provider = snapshot::dns_provider(account)?;
+    let caps = provider.capabilities();
     let spec = match edge {
       Some((name, app)) => {
         crate::edge_plan::pages_record(snap, name, app).await?
       }
-      None => {
-        desired_record_at(snap, desired, net, host, target_gateway)?
-      }
+      None => desired_record_at_for_caps(
+        snap,
+        desired,
+        net,
+        host,
+        target_gateway,
+        Some((&account.name, caps)),
+      )?,
     };
-    let provider = snapshot::dns_provider(account)?;
     let want = spec.to_provider();
+    wharf_providers::check_dns_capabilities(
+      &account.name,
+      host,
+      Some(&zone),
+      &want,
+      &caps,
+    )
+    .map_err(|e| ApiError::invalid(e.message))?;
     if spec.content != TUNNEL_PENDING {
-      provider
-        .validate(host, &want)
-        .map_err(snapshot::provider_error)?;
+      provider.validate(host, &want).map_err(|e| {
+        snapshot::provider_error_for(&account.kind, e)
+      })?;
     }
     let mut records = match fetched.remove(host) {
       Some(records) => records?,
       None => {
-        snapshot::with_timeout(
+        snapshot::with_timeout_for(
+          &account.kind,
           &format!("读取 {host} 的 DNS 记录"),
-          provider.list(host),
+          list_for_route(provider.as_ref(), host),
         )
         .await?
       }
     };
-    if owner_id.starts_with("l4:") {
+    if !caps.supports_comment {
+      b.observe_dns(snap, &account.name, host, &records);
+    }
+    if !caps.supports_comment || owner_id.starts_with("l4:") {
       records.retain(|record| {
         matches!(
           record.canonical["type"].as_str(),
@@ -518,12 +603,15 @@ pub(super) async fn dns_items(
         )
       });
     }
-    let (mut ours, foreign, handover) = classify_dns_records(
-      &records,
-      &account.name,
-      &owner_id,
-      &mut deleting_owned,
-    );
+    let (mut ours, foreign, handover) =
+      classify_dns_records_with_owner(
+        &records,
+        &account.name,
+        &owner_id,
+        &mut deleting_owned,
+        caps.supports_comment,
+        &snap.owned,
+      );
     let gateway_changed = target_gateway.is_none()
       && (snap.pending.dns_cutovers.contains(host)
         || snap.world.routes.get(host).is_some_and(|old| {

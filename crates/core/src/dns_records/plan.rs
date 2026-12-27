@@ -5,7 +5,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   plan::{Action, Impact, Layer},
 };
-use wharf_providers::{DnsRecordType, Owner, RemoteRecord};
+use wharf_providers::{DnsCapabilities, DnsRecordType, RemoteRecord};
 
 use crate::{
   db,
@@ -15,7 +15,7 @@ use crate::{
   world::{KIND_DNS, World},
 };
 
-use super::{OWNER_PREFIX, owner_id, resolve};
+use super::{OWNER_PREFIX, owner_id, resolve_for_caps};
 
 fn same_record_value(a: &Value, b: &Value) -> bool {
   ["type", "content", "priority", "weight", "port"]
@@ -31,6 +31,7 @@ fn to_remote_ref(r: &RemoteRecord) -> RemoteRef {
   }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_records_from_remote(
   b: &mut Builder,
   snap: &Snapshot,
@@ -39,6 +40,33 @@ pub(crate) fn plan_records_from_remote(
   scoped_ids: Option<&BTreeSet<String>>,
   include_cleanup: bool,
   remote_by_host: &BTreeMap<String, Vec<RemoteRecord>>,
+) -> Result<(), ApiError> {
+  plan_records_from_remote_with_caps(
+    b,
+    snap,
+    desired,
+    net,
+    scoped_ids,
+    include_cleanup,
+    remote_by_host,
+    &snap
+      .accounts
+      .iter()
+      .map(|a| (a.name.clone(), DnsCapabilities::CLOUDFLARE))
+      .collect(),
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_records_from_remote_with_caps(
+  b: &mut Builder,
+  snap: &Snapshot,
+  desired: &World,
+  net: &Net,
+  scoped_ids: Option<&BTreeSet<String>>,
+  include_cleanup: bool,
+  remote_by_host: &BTreeMap<String, Vec<RemoteRecord>>,
+  caps_by_account: &BTreeMap<String, DnsCapabilities>,
 ) -> Result<(), ApiError> {
   let live_owners: BTreeSet<String> =
     desired.dns_records.keys().map(|id| owner_id(id)).collect();
@@ -51,15 +79,8 @@ pub(crate) fn plan_records_from_remote(
         && !live_owners.contains(&o.route_id)
     })
     .collect();
-  let deleting_markers: BTreeSet<String> = deleting_owned
-    .iter()
-    .map(|o| {
-      Owner {
-        id: o.route_id.clone(),
-      }
-      .marker()
-    })
-    .collect();
+  let deleting_ids: BTreeSet<_> =
+    deleting_owned.iter().map(|o| o.route_id.as_str()).collect();
 
   for (id, row) in &desired.dns_records {
     if scoped_ids.is_some_and(|s| !s.contains(id)) {
@@ -74,33 +95,32 @@ pub(crate) fn plan_records_from_remote(
         .suggest("wharf ops account list"),
       );
     };
-    let resolved = resolve(id, &row.spec, net)?;
+    let caps = caps_by_account[&account.name];
+    let resolved =
+      resolve_for_caps(id, &account.name, &row.spec, net, caps)?;
     let want = resolved.to_provider();
     let canonical = want.canonical();
     let records =
       remote_by_host.get(host).map(Vec::as_slice).unwrap_or(&[]);
     let owner = owner_id(id);
-    let marker = Owner { id: owner.clone() }.marker();
-    let mut ours: Vec<&RemoteRecord> = records
-      .iter()
-      .filter(|r| r.marker.as_deref() == Some(marker.as_str()))
-      .collect();
-    let other_wharf: Vec<&RemoteRecord> = records
-      .iter()
-      .filter(|r| {
-        r.marker.as_deref().is_some_and(|m| {
-          m.starts_with("wharf:")
-            && m != marker.as_str()
-            && !deleting_markers.contains(m)
-        })
-      })
-      .collect();
-    let unowned: Vec<&RemoteRecord> = records
-      .iter()
-      .filter(|r| {
-        r.marker.as_deref().is_none_or(|m| !m.starts_with("wharf:"))
-      })
-      .collect();
+    let (mut ours, mut other_wharf, mut unowned) =
+      (Vec::new(), Vec::new(), Vec::new());
+    if !caps.supports_comment {
+      b.observe_dns(snap, &account.name, host, records);
+    }
+    for record in records {
+      match super::remote_owner(
+        record,
+        &account.name,
+        caps.supports_comment,
+        &snap.owned,
+      ) {
+        Some(id) if id == owner => ours.push(record),
+        Some(id) if deleting_ids.contains(id) => {}
+        Some(_) => other_wharf.push(record),
+        None => unowned.push(record),
+      }
+    }
     if want.record_type == DnsRecordType::CNAME
       && !other_wharf.is_empty()
     {
@@ -237,7 +257,11 @@ pub(crate) fn plan_records_from_remote(
         Some(same.canonical.clone()),
         after,
         vec![Impact::Overwrite],
-        "远端已有相同未纳管记录，接管仅写入 Wharf 所有权标记",
+        if caps.supports_comment {
+          "远端已有相同未纳管记录，接管仅写入 Wharf 所有权标记"
+        } else {
+          "远端已有相同未纳管记录，接管并记入 Wharf 所有权账本"
+        },
       );
       b.step(
         vec![item_id],
@@ -321,12 +345,13 @@ pub(crate) async fn plan_items(
   include_cleanup: bool,
 ) -> Result<(), ApiError> {
   let mut hosts = BTreeSet::new();
+  let mut caps_by_account = BTreeMap::new();
   for (id, row) in &desired.dns_records {
     if scoped_ids.is_some_and(|s| !s.contains(id)) {
       continue;
     }
     let host = &row.spec.hostname;
-    let Some((account, _)) = snap.account_for(host) else {
+    let Some((account, zone)) = snap.account_for(host) else {
       return Err(
         ApiError::invalid(format!(
           "没有厂商账号管理 {host} 所在的域名"
@@ -334,11 +359,23 @@ pub(crate) async fn plan_items(
         .suggest("wharf ops account list"),
       );
     };
-    let resolved = resolve(id, &row.spec, net)?;
     let provider = snapshot::dns_provider(account)?;
+    let caps = provider.capabilities();
+    caps_by_account.insert(account.name.clone(), caps);
+    let resolved =
+      resolve_for_caps(id, &account.name, &row.spec, net, caps)?;
+    let want = resolved.to_provider();
+    wharf_providers::check_dns_capabilities(
+      &account.name,
+      host,
+      Some(&zone),
+      &want,
+      &caps,
+    )
+    .map_err(|e| ApiError::invalid(e.message))?;
     provider
-      .validate(host, &resolved.to_provider())
-      .map_err(snapshot::provider_error)?;
+      .validate(host, &want)
+      .map_err(|e| snapshot::provider_error_for(&account.kind, e))?;
     hosts.insert((host.clone(), account.name.clone()));
   }
   let fetched: Vec<(String, Result<Vec<RemoteRecord>, ApiError>)> =
@@ -358,7 +395,8 @@ pub(crate) async fn plan_items(
           Ok(p) => p,
           Err(e) => return (host, Err(e)),
         };
-        let records = snapshot::with_timeout(
+        let records = snapshot::with_timeout_for(
+          &account.kind,
           &format!("读取 {host} 的 DNS 记录"),
           provider.list_records(&host, None),
         )
@@ -371,7 +409,7 @@ pub(crate) async fn plan_items(
   for (host, res) in fetched {
     remote_by_host.insert(host, res?);
   }
-  plan_records_from_remote(
+  plan_records_from_remote_with_caps(
     b,
     snap,
     desired,
@@ -379,5 +417,6 @@ pub(crate) async fn plan_items(
     scoped_ids,
     include_cleanup,
     &remote_by_host,
+    &caps_by_account,
   )
 }

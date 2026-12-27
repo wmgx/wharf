@@ -1346,6 +1346,7 @@ async fn make_plan_scoped(
       true,
     )
     .await?;
+    crate::dns_records::observe_deletions(&mut b, &snap).await?;
     mark("DNS");
     crate::edge_plan::edge_items(
       state, &mut b, &snap, &current, &desired,
@@ -1663,6 +1664,7 @@ pub(crate) fn finish_plan(
     account_refs,
     host_requirements,
     route_effects: b.route_effects,
+    dns_foreign: b.dns_foreign,
     steps: b.steps,
     writes,
   }
@@ -2003,6 +2005,9 @@ pub(crate) fn save_in(
     })
     .collect();
   body["dns_gateways"] = json!(dns_gateways);
+  if !planned.dns_foreign.is_empty() {
+    body["dns_foreign"] = json!(planned.dns_foreign);
+  }
   body["account_refs"] = json!(&planned.account_refs);
   body["host_access_checked"] = json!(true);
   body["deployment_privilege_reviewed"] = json!(true);

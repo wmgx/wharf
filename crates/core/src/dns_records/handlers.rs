@@ -12,7 +12,7 @@ use wharf_api_types::{
   spec::{GatewayKind, ManagedDnsType},
   view::{DnsRecordView, Perm},
 };
-use wharf_providers::ZoneRemoteRecord;
+use wharf_providers::{DnsCapabilities, ZoneRemoteRecord};
 
 use crate::{
   api::ApiResult,
@@ -146,6 +146,7 @@ pub(crate) fn classify_discovered(
   net: &Net,
   account: &str,
   zone: &str,
+  caps: DnsCapabilities,
   records: Vec<ZoneRemoteRecord>,
   only_servers: bool,
 ) -> Vec<DnsDiscoverItem> {
@@ -159,10 +160,11 @@ pub(crate) fn classify_discovered(
   let mut out = Vec::new();
   for entry in records {
     let rec = entry.record;
-    if rec
-      .marker
-      .as_deref()
-      .is_some_and(|m| m.starts_with("wharf:"))
+    if (caps.supports_comment
+      && rec
+        .marker
+        .as_deref()
+        .is_some_and(|m| m.starts_with("wharf:")))
       || owned_remote.contains(&(
         account,
         rec.scope.as_str(),
@@ -186,7 +188,9 @@ pub(crate) fn classify_discovered(
       .as_str()
       .unwrap_or_default()
       .to_string();
-    let ttl = rec.canonical["ttl"].as_u64().unwrap_or(1) as u32;
+    let ttl = rec.canonical["ttl"]
+      .as_u64()
+      .map_or(caps.default_ttl, |ttl| ttl as u32);
     let proxied = rec.canonical["proxied"].as_bool().unwrap_or(false);
     let priority = rec.canonical["priority"]
       .as_u64()
@@ -342,12 +346,20 @@ pub async fn discover(
     stream::iter(jobs.into_iter().map(
       |(account, zone)| async move {
         let provider = snapshot::dns_provider(&account)?;
-        let recs = snapshot::with_timeout(
+        let caps = provider.capabilities();
+        if !caps.supports_zone_list {
+          return Err(ApiError::invalid(format!(
+            "账号 {} 不支持列出 zone 全量记录",
+            account.name
+          )));
+        }
+        let recs = snapshot::with_timeout_for(
+          &account.kind,
           &format!("读取 {zone} 的解析记录"),
           provider.list_zone_records(&zone),
         )
         .await?;
-        Ok::<_, ApiError>((account.name, zone, recs))
+        Ok::<_, ApiError>((account.name, zone, caps, recs))
       },
     ))
     .buffer_unordered(4)
@@ -363,12 +375,13 @@ pub async fn discover(
   let mut warnings = Vec::new();
   for res in results {
     match res {
-      Ok((account, zone, records)) => {
+      Ok((account, zone, caps, records)) => {
         items.extend(classify_discovered(
           &snap,
           &net,
           &account,
           &zone,
+          caps,
           records,
           q.only_servers,
         ));

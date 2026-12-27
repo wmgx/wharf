@@ -197,7 +197,81 @@ pub struct ZoneRemoteRecord {
   pub record: RemoteRecord,
 }
 
+/// 各服务商必须显式声明支持的 DNS 功能和 TTL 范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsCapabilities {
+  pub supports_proxy: bool,
+  pub supports_comment: bool,
+  pub supports_auto_ttl: bool,
+  pub default_ttl: u32,
+  pub min_ttl: u32,
+  pub max_ttl: u32,
+  pub supports_apex_cname: bool,
+  pub supports_acme_txt: bool,
+  pub supports_zone_list: bool,
+}
+
+impl DnsCapabilities {
+  pub const CLOUDFLARE: Self = Self {
+    supports_proxy: true,
+    supports_comment: true,
+    supports_auto_ttl: true,
+    default_ttl: 1,
+    min_ttl: 60,
+    max_ttl: 86400,
+    supports_apex_cname: true,
+    supports_acme_txt: true,
+    supports_zone_list: true,
+  };
+
+  pub fn check_ttl(
+    self,
+    account: &str,
+    ttl: u32,
+  ) -> Result<(), ProviderError> {
+    if ttl == 1 {
+      if !self.supports_auto_ttl {
+        return Err(ProviderError::invalid(format!(
+          "账号 {account} 不支持自动 TTL（ttl=1），请留空使用默认 TTL（{} 秒）或指定 {}~{} 秒",
+          self.default_ttl, self.min_ttl, self.max_ttl
+        )));
+      }
+    } else if !(self.min_ttl..=self.max_ttl).contains(&ttl) {
+      return Err(ProviderError::invalid(format!(
+        "账号 {account} 支持的 DNS TTL 范围为 {}~{} 秒（收到 {ttl}）",
+        self.min_ttl, self.max_ttl
+      )));
+    }
+    Ok(())
+  }
+}
+
+pub fn check_dns_capabilities(
+  account: &str,
+  hostname: &str,
+  zone: Option<&str>,
+  spec: &DnsRecordSpec,
+  caps: &DnsCapabilities,
+) -> Result<(), ProviderError> {
+  if spec.proxied && !caps.supports_proxy {
+    return Err(ProviderError::invalid(format!(
+      "账号 {account} 的 DNS 服务商不支持代理（橙云），无法为 {hostname} 开启代理"
+    )));
+  }
+  if spec.record_type == DnsRecordType::CNAME
+    && !caps.supports_apex_cname
+    && zone.is_some_and(|z| hostname.eq_ignore_ascii_case(z))
+  {
+    return Err(ProviderError::invalid(format!(
+      "账号 {account} 不支持根域名 {hostname} 的 CNAME 记录（无 CNAME 展平），请改用子域名或 A/AAAA 记录"
+    )));
+  }
+  caps.check_ttl(account, spec.ttl)
+}
+
 pub trait DnsProvider: Send + Sync {
+  fn capabilities(&self) -> DnsCapabilities;
+
   /// Local validation of the desired record. No network.
   fn validate(
     &self,
@@ -660,7 +734,16 @@ pub struct ProviderSet {
   pub edge: Option<Box<dyn EdgeProvider>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FactoryCaps {
+  pub dns: bool,
+  pub tunnel: bool,
+  pub edge: bool,
+  pub compute: bool,
+}
+
 pub struct ProviderFactory {
+  pub caps: FactoryCaps,
   pub kind: &'static str,
   pub build: fn(Credentials) -> Result<ProviderSet, ProviderError>,
   /// List the zones a token can access (read only).

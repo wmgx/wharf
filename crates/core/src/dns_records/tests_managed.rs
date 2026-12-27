@@ -364,6 +364,7 @@ fn discover_classifies_route_vs_dns_and_skips_owned_and_acme() {
     &net,
     "cf",
     "example.test",
+    wharf_providers::DnsCapabilities::CLOUDFLARE,
     recs.clone(),
     false,
   );
@@ -385,6 +386,7 @@ fn discover_classifies_route_vs_dns_and_skips_owned_and_acme() {
     &net,
     "cf",
     "example.test",
+    wharf_providers::DnsCapabilities::CLOUDFLARE,
     recs,
     true,
   );

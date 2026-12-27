@@ -336,7 +336,7 @@ pub(crate) async fn load_inner(
         // 部署快照只供域名、隧道和边缘应用使用。云主机操作按需单独取凭据。
         accounts: accounts
           .into_iter()
-          .filter(|a| a.kind != "gcp")
+          .filter(|a| is_deploy_account_kind(&a.kind))
           .collect(),
         app_account_defaults: crate::app_accounts::defaults(c)?,
         app_account_names: {
@@ -525,6 +525,7 @@ impl Snapshot {
     self
       .accounts
       .iter()
+      .filter(|a| is_dns_account_kind(&a.kind))
       .filter_map(|a| {
         wharf_providers::match_zone(&a.zones, hostname)
           .map(|z| (a, z.to_string()))
@@ -2008,8 +2009,26 @@ pub(crate) async fn read_legacy_acme_dns_hash(
 }
 
 pub fn provider_error(e: ProviderError) -> ApiError {
+  provider_error_for("cloudflare", e)
+}
+
+pub fn provider_failure(kind: &str, err: ApiError) -> ApiError {
+  let service = match kind {
+    "cloudflare" => "Cloudflare",
+    _ => return err,
+  };
+  crate::external_status::failure(err, service)
+}
+
+pub fn provider_error_for(kind: &str, e: ProviderError) -> ApiError {
   e.log("dns");
   let hint = match e.code {
+    code::AUTH_FAILED if kind != "cloudflare" => {
+      Some("检查账号凭据是否有效以及是否具备 DNS 读写权限")
+    }
+    code::PROVIDER_REJECTED if kind != "cloudflare" => {
+      Some("检查凭据是否有效或到 DNS 服务商控制台确认记录冲突")
+    }
     code::AUTH_FAILED => Some(
       "检查 Cloudflare token 权限：Zone → DNS → Edit，Zone → Zone → Read；Workers / Pages 还要 Account → Workers Scripts → Edit、Account → Cloudflare Pages → Edit、Zone → Workers Routes → Edit",
     ),
@@ -2031,15 +2050,75 @@ pub fn provider_error(e: ProviderError) -> ApiError {
   if let Some(hint) = hint {
     err = err.with_hint(hint);
   }
-  crate::external_status::failure(err, "Cloudflare")
+  provider_failure(kind, err)
+}
+
+pub fn is_dns_account_kind(kind: &str) -> bool {
+  #[cfg(test)]
+  if kind == "must-not-call" || test_dns::is_registered(kind) {
+    return true;
+  }
+  wharf_providers::factory(kind).is_some_and(|f| f.caps.dns)
+}
+
+fn is_deploy_account_kind(kind: &str) -> bool {
+  is_dns_account_kind(kind)
+    || wharf_providers::factory(kind)
+      .is_some_and(|f| f.caps.tunnel || f.caps.edge)
+}
+
+#[cfg(test)]
+pub(crate) mod test_dns {
+  use super::*;
+  use std::sync::{LazyLock, Mutex};
+
+  type Key = (String, String, String);
+  type Build = Box<dyn Fn() -> Box<dyn DnsProvider> + Send + Sync>;
+  static PROVIDERS: LazyLock<Mutex<BTreeMap<Key, Build>>> =
+    LazyLock::new(Default::default);
+
+  pub struct Guard(Key);
+
+  impl Drop for Guard {
+    fn drop(&mut self) {
+      PROVIDERS.lock().unwrap().remove(&self.0);
+    }
+  }
+
+  pub fn register(
+    kind: &str,
+    name: &str,
+    token: &str,
+    dns: impl DnsProvider + Clone + 'static,
+  ) -> Guard {
+    let key = (kind.to_owned(), name.to_owned(), token.to_owned());
+    let old = PROVIDERS
+      .lock()
+      .unwrap()
+      .insert(key.clone(), Box::new(move || Box::new(dns.clone())));
+    assert!(old.is_none());
+    Guard(key)
+  }
+
+  pub(super) fn is_registered(kind: &str) -> bool {
+    PROVIDERS.lock().unwrap().keys().any(|(k, _, _)| k == kind)
+  }
+
+  pub(super) fn get(a: &AccountRow) -> Option<Box<dyn DnsProvider>> {
+    PROVIDERS
+      .lock()
+      .unwrap()
+      .get(&(a.kind.clone(), a.name.clone(), a.token.clone()))
+      .map(|build| build())
+  }
 }
 
 pub fn dns_provider(
   account: &AccountRow,
 ) -> Result<Box<dyn DnsProvider>, ApiError> {
   #[cfg(test)]
-  if account.kind == "fixture-failover" {
-    return Ok(Box::new(crate::failover::tests::FixtureDns));
+  if let Some(provider) = test_dns::get(account) {
+    return Ok(provider);
   }
   let factory =
     wharf_providers::factory(&account.kind).ok_or_else(|| {
@@ -2050,7 +2129,7 @@ pub fn dns_provider(
     token: account.token.clone(),
     zones: account.zones.clone(),
   })
-  .map_err(provider_error)?
+  .map_err(|e| provider_error_for(&account.kind, e))?
   .dns
   .ok_or_else(|| {
     ApiError::internal(format!("账号 {} 不支持 DNS", account.name))
@@ -2060,6 +2139,10 @@ pub fn dns_provider(
 pub fn tunnel_provider(
   account: &AccountRow,
 ) -> Result<Box<dyn wharf_providers::TunnelProvider>, ApiError> {
+  #[cfg(test)]
+  if test_dns::get(account).is_some() {
+    return Err(ApiError::invalid("内存 DNS 账号不访问远端隧道"));
+  }
   let factory =
     wharf_providers::factory(&account.kind).ok_or_else(|| {
       ApiError::internal(format!("不支持的厂商类型 {}", account.kind))
@@ -2103,14 +2186,22 @@ pub async fn with_timeout<T>(
   what: &str,
   fut: impl std::future::Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ApiError> {
+  with_timeout_for("cloudflare", what, fut).await
+}
+
+pub async fn with_timeout_for<T>(
+  kind: &str,
+  what: &str,
+  fut: impl std::future::Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ApiError> {
   match tokio::time::timeout(Duration::from_secs(90), fut).await {
-    Ok(result) => result.map_err(provider_error),
-    Err(_) => Err(crate::external_status::failure(
+    Ok(result) => result.map_err(|e| provider_error_for(kind, e)),
+    Err(_) => Err(provider_failure(
+      kind,
       ApiError::new(
         ErrorCode::Timeout,
         format!("{what} 超过 90 秒没有完成"),
       ),
-      "Cloudflare",
     )),
   }
 }
