@@ -31,6 +31,7 @@ use wharf_api_types::{
 };
 use wharf_providers::{Owner, RemoteRecord};
 
+use crate::dns_records::WriteGuard;
 use crate::plan_baseline::{self, BaselineScope};
 
 use crate::{
@@ -3504,7 +3505,7 @@ async fn run_step_with_dns(
       upsert_dns(
         state,
         provider.as_ref(),
-        (hostname, account),
+        WriteGuard::new(run_id, account_row, hostname),
         &owner,
         &spec.to_provider(),
         (existing.as_ref(), extra),
@@ -3527,13 +3528,12 @@ async fn run_step_with_dns(
       ));
       cancellable(
         cancel,
-        snapshot::with_timeout(
-          "删除 DNS 记录",
-          provider.delete(
-            &remote.scope,
-            &remote.remote_id,
-            owner.as_ref(),
-          ),
+        WriteGuard::new(run_id, account_row, hostname).delete(
+          state,
+          provider.as_ref(),
+          owner.as_ref(),
+          remote,
+          false,
         ),
       )
       .await?;
@@ -3566,7 +3566,7 @@ async fn run_step_with_dns(
       upsert_dns(
         state,
         provider.as_ref(),
-        (hostname, account),
+        WriteGuard::new(run_id, account_row, hostname),
         &owner,
         &spec.to_provider(),
         (existing.as_ref(), extra),
@@ -3590,13 +3590,12 @@ async fn run_step_with_dns(
       ));
       cancellable(
         cancel,
-        snapshot::with_timeout(
-          "删除 DNS 记录",
-          provider.delete(
-            &remote.scope,
-            &remote.remote_id,
-            Some(&owner),
-          ),
+        WriteGuard::new(run_id, account_row, hostname).delete(
+          state,
+          provider.as_ref(),
+          Some(&owner),
+          remote,
+          false,
         ),
       )
       .await?;
@@ -4010,12 +4009,18 @@ pub(crate) fn resolve_dns_tunnel(
 async fn upsert_dns(
   state: &AppState,
   provider: &dyn wharf_providers::DnsProvider,
-  (hostname, account): (&str, &str),
+  guard: WriteGuard<'_>,
   owner: &Owner,
   want: &wharf_providers::DnsRecordSpec,
   (existing, extra): (Option<&RemoteRef>, &[RemoteRef]),
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  let WriteGuard {
+    hostname,
+    account,
+    kind,
+    ..
+  } = guard;
   let target = want.record_type.as_str();
   let type_changed = existing
     .and_then(|r| r.record_type.as_deref())
@@ -4026,8 +4031,9 @@ async fn upsert_dns(
   let replaced = existing.filter(|_| type_changed);
   delete_dns_records(
     state,
-    account,
+    guard,
     provider,
+    owner,
     extra.iter().chain(replaced).filter(conflicts),
     cancel,
   )
@@ -4039,9 +4045,21 @@ async fn upsert_dns(
       canonical: serde_json::Value::Null,
       marker: None,
     });
+  cancellable(
+    cancel,
+    guard.before_upsert(
+      state,
+      provider,
+      owner,
+      existing.filter(|_| !type_changed),
+      extra,
+    ),
+  )
+  .await?;
   let record = cancellable(
     cancel,
-    snapshot::with_timeout(
+    snapshot::with_timeout_for(
+      kind,
       "写入 DNS 记录",
       provider.upsert(
         hostname,
@@ -4061,10 +4079,17 @@ async fn upsert_dns(
     &record.remote_id,
   )
   .await?;
+  if let Some(old) = existing.filter(|_| !type_changed)
+    && (record.scope != old.scope
+      || record.remote_id != old.remote_id)
+  {
+    remove_owned(state, account, old).await?;
+  }
   delete_dns_records(
     state,
-    account,
+    guard,
     provider,
+    owner,
     extra.iter().chain(replaced).filter(|r| !conflicts(r)),
     cancel,
   )
@@ -4073,21 +4098,19 @@ async fn upsert_dns(
 
 async fn delete_dns_records<'a>(
   state: &AppState,
-  account: &str,
+  guard: WriteGuard<'_>,
   provider: &dyn wharf_providers::DnsProvider,
+  owner: &Owner,
   records: impl Iterator<Item = &'a RemoteRef>,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
   for r in records {
     cancellable(
       cancel,
-      snapshot::with_timeout(
-        "删除计划内的 DNS 记录",
-        provider.delete(&r.scope, &r.remote_id, None),
-      ),
+      guard.delete(state, provider, Some(owner), r, true),
     )
     .await?;
-    remove_owned(state, account, r).await?;
+    remove_owned(state, guard.account, r).await?;
   }
   Ok(())
 }
@@ -6373,6 +6396,10 @@ mod tests {
   struct DnsMock(Mutex<Vec<String>>);
 
   impl wharf_providers::DnsProvider for DnsMock {
+    fn capabilities(&self) -> wharf_providers::DnsCapabilities {
+      wharf_providers::DnsCapabilities::CLOUDFLARE
+    }
+
     fn validate(
       &self,
       _: &str,
@@ -6481,7 +6508,12 @@ mod tests {
       upsert_dns(
         &state,
         &provider,
-        (host, "cf"),
+        WriteGuard {
+          hostname: host,
+          account: "cf",
+          kind: "cloudflare",
+          run_id: "",
+        },
         &owner,
         &spec,
         (Some(&entry("R1", "A")), &[entry("R2", extra)]),
@@ -6545,7 +6577,12 @@ mod tests {
       upsert_dns(
         &state,
         &provider,
-        ("a.example.com", "cf"),
+        WriteGuard {
+          hostname: "a.example.com",
+          account: "cf",
+          kind: "cloudflare",
+          run_id: "",
+        },
         &owner,
         &want,
         (Some(existing), extra),
