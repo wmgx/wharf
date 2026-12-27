@@ -11,6 +11,10 @@ import {
 } from "../src/lib/planDisplay.ts";
 import {
   actionEffectLabel,
+  initialActionFields,
+  prepareAction,
+  sensitiveArg,
+  isSensitiveResultField,
   hasBoundActions,
   sortedActionArgs,
 } from "../src/lib/serviceActions.ts";
@@ -72,6 +76,25 @@ test("服务动作参数排序、读写文案和计划/审计展示标签", () =
     ],
   );
 
+  const info = { args: {
+    user: { type: "string", required: true, position: 1 },
+    ids: { type: "int", to: "json.ids", repeat: true, default: [2] },
+    quota: { type: "bytes", to: "json.quota", default: "50GiB" },
+    expires: { type: "time_ms", to: "json.expires", default: "30d" },
+  } };
+  const fields = initialActionFields(info);
+  fields.user = ["alice"];
+  fields.ids.push("", "3");
+  fields.expires = [""];
+  assert.deepEqual({ ...prepareAction(info, fields).args }, { user: "alice", ids: ["2", "3"], quota: "50GiB" });
+  fields.ids = ["9007199254740992"];
+  fields.user = [".."];
+  assert.deepEqual(Object.keys(prepareAction(info, fields).errors), ["user", "ids"]);
+  const upload = { args: { file: { type: "file", required: true, to: "form.file" } } };
+  assert.ok(prepareAction(upload, {}, { name: "a", size: 1073741825 }).errors.file);
+  assert.equal(sensitiveArg("password"), true);
+  assert.equal(isSensitiveResultField("site", "vless://test"), true);
+
   assert.equal(formatPlanAddress("action_set/panel"), "动作定义 panel");
   assert.equal(formatPlanAddress("egress_proxy/p1"), "外部出口 p1");
   assert.equal(formatPlanAddress("service/app"), "服务 app");
@@ -81,7 +104,7 @@ test("服务动作参数排序、读写文案和计划/审计展示标签", () =
   assert.equal(AUDIT_KIND_LABELS.api, "接口操作");
 });
 
-test("服务概览未绑定动作时不渲染卡片，绑定后展示动作且无执行按钮", async () => {
+test("服务概览未绑定动作时不渲染卡片，绑定后可运行、上传和下载", async () => {
   const vite = await createServer({
     appType: "custom",
     server: { middlewareMode: true, hmr: false, watch: null },
@@ -123,11 +146,14 @@ test("服务概览未绑定动作时不渲染卡片，绑定后展示动作且�
     const cardHtml = renderToStaticMarkup(
       h(ServiceActionsCardView, {
         setName: "panel",
+        runnable: true,
         catalog: {
           name: "app",
           set: "panel",
           about: "示例面板",
           actions: {
+            upload: { effect: "write", response: "json", args: { file: { type: "file" } } },
+            download: { effect: "read", response: "file", args: {} },
             inbounds: {
               about: "列出入站",
               effect: "read",
@@ -157,7 +183,9 @@ test("服务概览未绑定动作时不渲染卡片，绑定后展示动作且�
     assert.match(cardHtml, /email/);
     assert.match(cardHtml, /必填/);
     assert.match(cardHtml, /quota/);
-    assert.doesNotMatch(cardHtml, /<button\b/i);
+    assert.match(cardHtml, /运行/);
+    assert.match(cardHtml, /上传/);
+    assert.match(cardHtml, /下载/);
   } finally {
     await vite.close();
   }

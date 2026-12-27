@@ -110,6 +110,7 @@ export interface ActionInfo {
   effect: Effect;
   response: ResponseKind;
   args: Record<string, ActionArg>;
+  returns?: string[];
 }
 
 export interface ActionCatalog {

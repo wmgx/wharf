@@ -256,7 +256,6 @@ pub async fn run(c: &Client, cmd: XArgs, j: bool) -> CliResult<()> {
       download.force,
     )?;
   }
-  let path = format!("{path}/{}", seg(&action));
   let file = info
     .args
     .iter()
@@ -273,6 +272,11 @@ pub async fn run(c: &Client, cmd: XArgs, j: bool) -> CliResult<()> {
     Some(upload_body(local).await?)
   } else {
     None
+  };
+  let path = if upload.is_some() {
+    format!("{path}/{}/upload", seg(&action))
+  } else {
+    format!("{path}/{}", seg(&action))
   };
   let resp = c.action(&path, &params, upload).await?;
   let is_file = resp

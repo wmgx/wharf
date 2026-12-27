@@ -1,16 +1,22 @@
-import { usePoll } from "@/api";
+import { useState } from "react";
+import { DownloadIcon, PlayIcon, UploadIcon } from "lucide-react";
+import { ApiError, usePoll } from "@/api";
+import { ActionRunDialog } from "@/components/ActionRunDialog";
+import { Button } from "@/components/ui/button";
 import { ErrorNote } from "@/components/common";
 import { Tag } from "@/components/StatusBits";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { actionEffectLabel, catalogActions } from "@/lib/serviceActions";
+import { actionEffectLabel, actionLabel, catalogActions, safeActionError } from "@/lib/serviceActions";
 import type { ActionCatalog } from "@/types";
 
 export function ServiceActionsCard({
   name,
+  runnable,
   setName,
 }: {
   name: string;
+  runnable: boolean;
   setName: string;
 }) {
   const { data, loading, error } = usePoll<ActionCatalog>(
@@ -19,26 +25,30 @@ export function ServiceActionsCard({
   );
   return (
     <ServiceActionsCardView
+      runnable={runnable}
       setName={setName}
       catalog={data}
       loading={loading}
-      error={error}
+      error={error && new ApiError(safeActionError(error.body), error.status)}
     />
   );
 }
 
 export function ServiceActionsCardView({
+  runnable,
   setName,
   catalog,
   loading = false,
   error = null,
 }: {
+  runnable: boolean;
   setName: string;
   catalog: ActionCatalog | null;
   loading?: boolean;
   error?: unknown;
 }) {
   const items = catalogActions(catalog);
+  const [running, setRunning] = useState<string | null>(null);
   return (
     <Card className="gap-0 min-w-0 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-5 pt-4 pb-2 min-w-0">
@@ -63,15 +73,20 @@ export function ServiceActionsCardView({
           <div className="py-1 text-muted-foreground">暂无可用动作</div>
         ) : (
           <div className="divide-y min-w-0">
-            {items.map((item) => {
+            {catalog && items.map((item) => {
               const effect = actionEffectLabel(item.effect);
+              const label = actionLabel(catalog.actions[item.name]);
+              const Icon = label === "下载" ? DownloadIcon : label === "上传" ? UploadIcon : PlayIcon;
               return (
                 <div key={item.name} className="py-2.5 space-y-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                    <span className="font-mono font-medium text-foreground break-all">
-                      {item.name}
-                    </span>
-                    <Tag tone={effect.tone}>{effect.text}</Tag>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                      <span className="font-mono font-medium text-foreground break-all">{item.name}</span>
+                      <Tag tone={effect.tone}>{effect.text}</Tag>
+                    </div>
+                    <Button type="button" variant="outline" size="xs" disabled={!runnable} onClick={() => setRunning(item.name)}>
+                      <Icon className="size-3" />{label}
+                    </Button>
                   </div>
                   {item.about && (
                     <div className="text-meta text-muted-foreground wrap-anywhere">
@@ -104,6 +119,15 @@ export function ServiceActionsCardView({
           </div>
         )}
       </div>
+      {running && catalog?.actions[running] && (
+        <ActionRunDialog
+          service={catalog.name}
+          actionName={running}
+          info={catalog.actions[running]}
+          runnable={runnable}
+          onClose={() => setRunning(null)}
+        />
+      )}
     </Card>
   );
 }

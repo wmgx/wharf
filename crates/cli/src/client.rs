@@ -955,7 +955,7 @@ impl Client {
       }
       self
         .http
-        .post(format!("{}{path}/upload", self.endpoint))
+        .post(format!("{}{path}", self.endpoint))
         .header("x-wharf-action-args", encoded)
         .header(reqwest::header::CONTENT_LENGTH, len)
         .body(body)
