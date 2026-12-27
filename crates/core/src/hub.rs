@@ -6,7 +6,7 @@
 use std::{
   collections::HashMap,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
   },
   time::Duration,
@@ -324,6 +324,7 @@ async fn wait_for_stall(
 pub struct Hub {
   report_rate: crate::report_guard::RateGate,
   conns: Mutex<HashMap<String, Conn>>,
+  finishing_reports: Mutex<HashMap<String, Weak<ReportSlot>>>,
   next_id: AtomicU64,
   next_conn: AtomicU64,
 }
@@ -2344,12 +2345,18 @@ impl Hub {
   }
 
   fn register(&self, server: &str, conn: Conn) {
-    if let Some(old) =
-      lock(&self.conns).insert(server.to_string(), conn)
-    {
+    let mut conns = lock(&self.conns);
+    if let Some(old) = conns.insert(server.to_string(), conn) {
       // 同一台服务器重复连接：旧连接作废。
       old.closed.cancel();
     }
+    lock(&self.finishing_reports).remove(server);
+  }
+
+  fn current_report(&self, server: &str, conn_id: u64) -> bool {
+    lock(&self.conns).get(server).is_some_and(|c| {
+      c.conn_id == conn_id && !c.closed.is_cancelled()
+    })
   }
 
   fn unregister(&self, server: &str, conn: &Conn) {
@@ -2860,7 +2867,7 @@ async fn handle_socket(
   let mut ping_sent: Option<tokio::time::Instant> = None;
   let reports = Arc::new(ReportSlot::default());
   let mut backfill_open = conn.backfill && !conn.upgrade_only;
-  let report_task = tokio::spawn(report_worker(
+  tokio::spawn(report_worker(
     state.clone(),
     server.clone(),
     conn.clone(),
@@ -2956,8 +2963,15 @@ async fn handle_socket(
       }
     }
   };
+  // 普通断线只放行已交给数据库的最后一报。下次注册即作废，即使新连接也已断开。
+  {
+    let mut finishing = lock(&state.hub.finishing_reports);
+    if !conn.closed.is_cancelled() {
+      finishing.retain(|_, slot| slot.strong_count() > 0);
+      finishing.insert(server.clone(), Arc::downgrade(&reports));
+    }
+  }
   conn.closed.cancel();
-  report_task.abort();
   state.hub.unregister(&server, &conn);
   tracing::info!("服务器 {server} 离线");
   result
@@ -3009,13 +3023,18 @@ enum IncomingReport {
 async fn ingest_backfill(
   state: &Arc<AppState>,
   server: &str,
-  public_key: &str,
+  conn: &Conn,
   now: i64,
   mut samples: Vec<BufferedSample>,
   alerts: &crate::rules::resources::ReportQueue,
 ) -> Result<usize, ApiError> {
-  let (name, key) = (server.to_string(), public_key.to_string());
+  let (name, key) = (server.to_string(), conn.public_key.clone());
+  let state_on_db = state.clone();
+  let conn_id = conn.conn_id;
   let (world, deployed, pending, mut last) = state.db.call(move |c| {
+    if !state_on_db.hub.current_report(&name, conn_id) {
+      return Err(offline(&name));
+    }
     if !crate::db::agents(c)?.iter().any(|a| a.server == name && a.public_key.as_deref() == Some(key.as_str())) {
       return Err(ApiError::not_found("agent 已取消注册"));
     }
@@ -3040,6 +3059,9 @@ async fn ingest_backfill(
     if at <= last {
       continue;
     }
+    if !state.hub.current_report(server, conn_id) {
+      break;
+    }
     last = at;
     let mut hits = sample.log_hits;
     crate::report_guard::sanitize_log_hits(&mut hits);
@@ -3055,9 +3077,18 @@ async fn ingest_backfill(
       if !hosts.is_empty() {
         crate::http_stats::record_at(state, server, at, hosts).await;
       }
+      if conn.closed.is_cancelled() {
+        break;
+      }
       crate::metrics::record_report_at(state, server, at, &m).await;
+      if conn.closed.is_cancelled() {
+        break;
+      }
       if let Some((_, limits)) = &settings {
-        alerts.push_backfill((at, m, limits.clone(), None)).await;
+        tokio::select! {
+          _ = conn.closed.cancelled() => break,
+          _ = alerts.push_backfill((at, m, limits.clone(), None)) => {}
+        }
       }
       crate::oom::record_at(state, server, at, oom, oom_events).await;
     }
@@ -3131,24 +3162,26 @@ async fn report_worker(
     server.clone(),
     conn.closed.clone(),
   );
-  let process = async {
-    loop {
-      let report = reports.next().await;
-      let Some(_write) =
-        state.core_move.background_write("接收 agent 上报")
-      else {
-        continue;
-      };
+  loop {
+    let report = tokio::select! {
+      biased;
+      _ = conn.closed.cancelled() => return,
+      report = reports.next() => report,
+    };
+    // 采样会分多次写库。等同一台机器的在途写入结束，再处理新连接的上报。
+    // 这里只串行上报，不阻塞握手和 RPC。
+    let _report = state.locks.lock_key("agent_report", &server).await;
+    if !state.hub.current_report(&server, conn.conn_id) {
+      return;
+    }
+    if let Some(_write) =
+      state.core_move.background_write("接收 agent 上报")
+    {
       let (received, report) = match report {
         IncomingReport::Live(at, report) => (at, *report),
         IncomingReport::Backfill(received, samples, dropped) => {
           match ingest_backfill(
-            &state,
-            &server,
-            &conn.public_key,
-            received,
-            samples,
-            &alerts,
+            &state, &server, &conn, received, samples, &alerts,
           )
           .await
           {
@@ -3158,6 +3191,7 @@ async fn report_worker(
               )
             }
             Ok(_) => {}
+            Err(e) if e.code == ErrorCode::AgentOffline => return,
             Err(e) => tracing::warn!(
               "服务器 {server} 补传失败：{}",
               e.message
@@ -3166,21 +3200,34 @@ async fn report_worker(
           continue;
         }
       };
+      let state_on_db = state.clone();
+      let slot = Arc::downgrade(&reports);
+      let conn_id = conn.conn_id;
       let (mut report, previous_public_ip) =
-        match crate::report_guard::record_report(
+        match crate::report_guard::record_report_if(
           &state.db,
           &server,
           &conn.public_key,
           report,
+          move |name| {
+            state_on_db.hub.current_report(name, conn_id)
+              || lock(&state_on_db.hub.finishing_reports)
+                .get(name)
+                .is_some_and(|last| last.ptr_eq(&slot))
+          },
         )
         .await
         {
           Ok(report) => report,
+          Err(e) if e.code == ErrorCode::AgentOffline => return,
           Err(e) => {
             tracing::warn!("校验服务器 {server} 上报失败：{e}");
             continue;
           }
         };
+      if conn.closed.is_cancelled() {
+        return;
+      }
       if !conn.upgrade_only {
         let cur_private =
           report.private_addr.as_ref().map(|p| p.ip.clone());
@@ -3212,6 +3259,9 @@ async fn report_worker(
       crate::clock::record(&state, &server, agent_ms).await;
       let settings =
         crate::rules::resources::settings(&state, &server).await;
+      if conn.closed.is_cancelled() {
+        return;
+      }
       let now = tokio::time::Instant::now();
       if !conn.upgrade_only
         && let Some(bytes) = settings.as_ref().map(|s| s.0)
@@ -3237,10 +3287,16 @@ async fn report_worker(
           )
           .await;
         }
+        if conn.closed.is_cancelled() {
+          return;
+        }
         crate::metrics::record_report_at(
           &state, &server, received, m,
         )
         .await;
+        if conn.closed.is_cancelled() {
+          return;
+        }
         if let Some((wanted, limits)) = settings {
           let limit = report
             .agent_memory
@@ -3255,10 +3311,6 @@ async fn report_worker(
         .await;
       }
     }
-  };
-  tokio::select! {
-    _ = conn.closed.cancelled() => {},
-    _ = process => {},
   }
 }
 
