@@ -39,3 +39,4 @@ async fn action_post_refused_stream() {
   println!("{} REFUSED_STREAM received_count={count}", module_path!());
   assert_eq!(count, 1);
 }
+#[cfg(test)]

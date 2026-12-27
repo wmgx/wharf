@@ -74,6 +74,19 @@ const check = async () => {
   leaks.push(hits);
   assert.deepEqual(hits,[0,0,0,0,0,0]);
 };
+async function overview() {
+  const card = page.getByText("可用动作",{exact:true}).locator("../../..");
+  await card.evaluate(el => {
+    const top = el.getBoundingClientRect().top;
+    document.querySelector("#wharf-main-scroll").scrollBy(0,top-258);
+  });
+  await shot("overview");
+  await card.evaluate(el => {
+    const bottom = el.getBoundingClientRect().bottom;
+    document.querySelector("#wharf-main-scroll").scrollBy(0,bottom-window.innerHeight+18);
+  });
+  await shot("overview-more");
+}
 const close = async () => {
   await button(dialog,"关闭").click();
   await dialog.waitFor({state:"detached"});
@@ -115,6 +128,7 @@ async function inspectLinks() {
   assert.equal(await dialog.locator('[aria-label*="WHARF_CANARY"],[title*="WHARF_CANARY"]').count(),0);
   await button(dialog,"显示").first().click();
   assert.equal(await dialog.locator('[href*="WHARF_CANARY"]').count(),0);
+  await dialog.getByText(/share\.example/).first().evaluate(el=>el.scrollIntoView({block:"center"}));
   await shot("links-visible");
   await close();
 }
@@ -183,8 +197,7 @@ try {
   });
   await page.goto(originPath);
   await row("write").waitFor({timeout:30000});
-  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.closest('[data-slot="card"]').scrollIntoView({block:"center"}));
-  await shot("overview");
+  await overview();
   await inspectLinks();
   for (const [action,expected] of [["empty","无返回数据"],["invalid","返回内容不是合法 JSON"]]) {
     await show(action);
@@ -224,8 +237,7 @@ try {
   await download("drop_download");
   await download("error_download");
   await page.setViewportSize(mobile);
-  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.closest('[data-slot="card"]').scrollIntoView({block:"center"}));
-  await shot("overview");
+  await overview();
   await fillWrite();
   await shot("form");
   await close();

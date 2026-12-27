@@ -63,7 +63,7 @@ jobs:
           echo 'async fn send_action_fixture(endpoint:String) { let _ = Client::test_endpoint(endpoint).action("/edit", &serde_json::json!({}),None).await; }' >> "$cli"
           echo 'async fn send_action_fixture(endpoint:String) { let _ = fetch(wharf_api_types::agent::HttpFetch { url: endpoint, method:"POST".into(), headers:vec![],body:Some("{}".into()),timeout_secs:5 }).await; }' >> "$agent"
           run_fixture() {
-            cargo test --locked -p wharf-cli -p wharf-agent --no-fail-fast action_post_refused_stream -- --nocapture
+            cargo test --locked --bins -p wharf-cli -p wharf-agent --no-fail-fast action_post_refused_stream -- --nocapture
           }
           run_fixture
           echo '仅去掉 retry(never) 后'
