@@ -140,7 +140,7 @@ pub(super) const RULES: &[Rule] = &[
         .unwrap_or_default();
       ev(
         format!(
-          "服务器 {} 本期流量已用 {:.0}%{top}",
+          "服务器 {} 本期出站流量已用 {:.0}%{top}",
           c.subject, c.value
         ),
         format!(

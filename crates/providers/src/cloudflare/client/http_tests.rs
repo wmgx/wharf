@@ -495,7 +495,8 @@ async fn edge_paginates_all_lists_and_enforces_zone_allowlist() {
         Response::ok(json!([{ "id": "w1" }]))
       }
       ("GET", "/accounts/acc1/pages/projects") => {
-        let mut resp = if query.contains("page=1") {
+        assert!(query.contains("per_page=10&"));
+        let mut resp = if query.ends_with("&page=1") {
           Response::ok(json!([{ "name": "site-1" }]))
         } else {
           Response::ok(json!([{ "name": "site-2" }]))

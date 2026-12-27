@@ -59,7 +59,6 @@ export function Overview({
       ? [{ route, port: upstream.port }]
       : [];
   });
-  const usedTraffic = traffic ? traffic.rx + traffic.tx : 0;
 
   const healthItems: {
     label: string;
@@ -211,15 +210,15 @@ export function Overview({
               />
               <Stat
                 label="流量"
-                value={traffic ? `本期 ${size(usedTraffic)}` : undefined}
+                value={traffic ? `出站 ${size(traffic.tx)}` : undefined}
                 sub={
                   traffic
                     ? traffic.quota
-                      ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((usedTraffic / traffic.quota) * 100)}%`
-                      : `${traffic.since.slice(5)} 起`
+                      ? `额度 ${size(traffic.quota)} · 已用 ${Math.round((traffic.tx / traffic.quota) * 100)}% · 入站 ${size(traffic.rx)}`
+                      : `${traffic.since.slice(5)} 起 · 入站 ${size(traffic.rx)}`
                     : undefined
                 }
-                used={traffic?.quota ? usedTraffic / traffic.quota : undefined}
+                used={traffic?.quota ? traffic.tx / traffic.quota : undefined}
               />
             </div>
           </Card>

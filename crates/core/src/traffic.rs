@@ -363,7 +363,7 @@ pub struct TrafficView {
   pub since: NaiveDate,
   pub rx: u64,
   pub tx: u64,
-  /// 额度，字节；没设置时没有。
+  /// 出站额度，字节；没设置时没有。
   #[serde(skip_serializing_if = "Option::is_none")]
   pub quota: Option<u64>,
 }
@@ -396,6 +396,11 @@ pub async fn traffic(
   }))
 }
 
+/// 额度只算出站：云厂商按出站计费，代理机器进出几乎相等，合计会翻倍。
+fn quota_pct(tx: u64, quota_gb: u32) -> f64 {
+  tx as f64 / (1_u64 << 30) as f64 / quota_gb as f64 * 100.0
+}
+
 /// 所有配置了月流量额度的服务器中最高的已用百分比（不含任何服务器名，供 `/api/summary` 使用）。
 pub(crate) async fn max_quota_pct(
   db: &Db,
@@ -409,12 +414,10 @@ pub(crate) async fn max_quota_pct(
       continue;
     };
     let reset = row.settings.traffic_reset_day.unwrap_or(1) as u32;
-    let Ok((_, rx, tx)) = period_usage(db, reset, name).await else {
+    let Ok((_, _, tx)) = period_usage(db, reset, name).await else {
       continue;
     };
-    let used_gb = (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
-    let pct =
-      ((used_gb / quota as f64 * 100.0) * 10.0).round() / 10.0;
+    let pct = (quota_pct(tx, quota) * 10.0).round() / 10.0;
     max_pct = Some(max_pct.map_or(pct, |cur| cur.max(pct)));
   }
   max_pct
@@ -475,7 +478,7 @@ pub fn spawn(state: Arc<AppState>) {
               };
               let reset =
                 row.settings.traffic_reset_day.unwrap_or(1) as u32;
-              let (_, rx, tx) =
+              let (_, _, tx) =
                 match period_usage(&state.db, reset, name).await {
                   Ok(usage) => usage,
                   Err(e) => {
@@ -486,13 +489,12 @@ pub fn spawn(state: Arc<AppState>) {
                     continue;
                   }
                 };
-              let used_gb =
-                (rx as f64 + tx as f64) / (1_u64 << 30) as f64;
+              let used_gb = tx as f64 / (1_u64 << 30) as f64;
               let top = top_hosts(&state.db, reset, name, 3)
                 .await
                 .unwrap_or_default();
               let mut detail = format!(
-                "本期已用 {used_gb:.1} GB（额度 {:.1} GB）",
+                "本期出站 {used_gb:.1} GB（额度 {:.1} GB）",
                 quota as f64,
               );
               if !top.is_empty() {
@@ -505,7 +507,7 @@ pub fn spawn(state: Arc<AppState>) {
                 &state,
                 "traffic.used_pct",
                 name,
-                used_gb / quota as f64 * 100.0,
+                quota_pct(tx, quota),
                 &detail,
               )
               .await;
@@ -580,6 +582,35 @@ mod tests {
       period_usage(&db, 1, "s1").await.unwrap(),
       (since, 100, 40)
     );
+  }
+
+  #[tokio::test]
+  async fn quota_counts_egress_only() {
+    let db = Db::memory();
+    let from = billing_since_ms(1);
+    db.call(move |c| {
+      for (name, gb) in [("traffic.rx", 120_u64), ("traffic.tx", 119)]
+      {
+        c.execute(
+          "INSERT INTO points VALUES (?1, 's1', ?2, ?3)",
+          params![name, from, (gb << 30) as f64],
+        )
+        .map_err(sql_err)?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+    let world =
+      crate::world::World::from_rows(vec![crate::db::ResourceRow {
+        kind: "server".into(),
+        name: "s1".into(),
+        spec: serde_json::json!({ "traffic_quota_gb": 200 }),
+        meta: serde_json::json!({}),
+        version: 1,
+      }])
+      .unwrap();
+    assert_eq!(max_quota_pct(&db, &world).await, Some(59.5));
   }
 
   #[test]

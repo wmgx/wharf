@@ -95,7 +95,7 @@ pub struct ServerSettings {
   /// 允许通过 API 修改服务器宿主机设置、纠正基线、配置 dockerd 代理/外网代理/Tailscale，以及查看监视宿主机 systemd 程序。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub host_system: bool,
-  /// 每月流量额度（GB），用于显示本期用了多少，用到 80% 时提醒（阈值在告警规则里改）。
+  /// 每月出站流量额度（GB），用于显示本期用了多少，用到 80% 时提醒（阈值在告警规则里改）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub traffic_quota_gb: Option<u32>,
   /// 流量每月几号重置（1 到 28，按北京时间），不填是 1 号。
