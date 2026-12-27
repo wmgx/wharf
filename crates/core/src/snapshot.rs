@@ -2013,11 +2013,11 @@ pub fn provider_error(e: ProviderError) -> ApiError {
 }
 
 pub fn provider_failure(kind: &str, err: ApiError) -> ApiError {
-  if kind == "cloudflare" {
-    crate::external_status::failure(err, "Cloudflare")
-  } else {
-    err
-  }
+  let service = match kind {
+    "cloudflare" => "Cloudflare",
+    _ => return err,
+  };
+  crate::external_status::failure(err, service)
 }
 
 pub fn provider_error_for(kind: &str, e: ProviderError) -> ApiError {
@@ -2139,6 +2139,10 @@ pub fn dns_provider(
 pub fn tunnel_provider(
   account: &AccountRow,
 ) -> Result<Box<dyn wharf_providers::TunnelProvider>, ApiError> {
+  #[cfg(test)]
+  if test_dns::get(account).is_some() {
+    return Err(ApiError::invalid("内存 DNS 账号不访问远端隧道"));
+  }
   let factory =
     wharf_providers::factory(&account.kind).ok_or_else(|| {
       ApiError::internal(format!("不支持的厂商类型 {}", account.kind))

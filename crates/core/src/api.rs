@@ -3268,7 +3268,7 @@ async fn list_accounts(
   Ok(Json(
     accounts
       .iter()
-      .filter(|a| all || a.kind == "cloudflare")
+      .filter(|a| all || snapshot::is_dns_account_kind(&a.kind))
       .map(account_view)
       .collect(),
   ))
@@ -3291,19 +3291,30 @@ async fn discover(
   token: &str,
 ) -> Result<wharf_providers::Discovery, ApiError> {
   let factory = wharf_providers::factory(kind).ok_or_else(|| {
-    ApiError::invalid(format!("不支持的厂商类型 {kind}"))
-      .with_hint("支持 cloudflare 和 gcp")
+    ApiError::invalid(format!("不支持的厂商类型 {kind}")).with_hint(
+      format!(
+        "支持 {}",
+        wharf_providers::REGISTRY
+          .iter()
+          .map(|f| f.kind)
+          .collect::<Vec<_>>()
+          .join(" 和 ")
+      ),
+    )
   })?;
   if kind == "gcp" {
     return crate::cloud::read((factory.discover)(token.to_owned()))
       .await;
   }
-  if token.starts_with('{') || token.contains("PRIVATE KEY") {
+  if kind == "cloudflare"
+    && (token.starts_with('{') || token.contains("PRIVATE KEY"))
+  {
     return Err(ApiError::invalid(
       "Cloudflare 只接受 API token，请检查厂商类型",
     ));
   }
-  snapshot::with_timeout(
+  snapshot::with_timeout_for(
+    kind,
     "发现 zone",
     (factory.discover)(token.to_string()),
   )
@@ -3456,7 +3467,26 @@ async fn remove_account(
     );
   }
   let db_name = name.clone();
-  let cloud = !snap.accounts.iter().any(|a| a.name == name);
+  let kind: Option<String> = s
+    .db
+    .call({
+      let name = name.clone();
+      move |c| {
+        c.query_row(
+          "SELECT kind FROM accounts WHERE name = ?1",
+          [name],
+          |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+      }
+    })
+    .await?;
+  let Some(kind) = kind else {
+    return Ok(Json(json!({ "removed": false })));
+  };
+  let cloud = kind == "gcp";
+  let cloudflare = kind == "cloudflare";
   let _lock = if cloud {
     crate::cloud::require_admin(&auth)?;
     Some(
@@ -3473,7 +3503,7 @@ async fn remove_account(
       let removed = tx
         .execute(
           "DELETE FROM accounts WHERE name = ?1 AND kind = ?2",
-          params![db_name, if cloud { "gcp" } else { "cloudflare" }],
+          params![db_name, kind],
         )
         .map_err(sql_err)?;
       tx.execute(
@@ -3485,7 +3515,7 @@ async fn remove_account(
       Ok(removed)
     })
     .await?;
-  if removed > 0 && !cloud {
+  if removed > 0 && cloudflare {
     crate::vendor_checks::forget_cloudflare(&s, &name).await;
   }
   let _ = snapshot::sync_runtime(&s.db).await;

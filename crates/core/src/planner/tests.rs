@@ -2362,7 +2362,7 @@ mod planning {
       accounts: vec![db::AccountRow {
         name: "cf1".into(),
         kind: "cloudflare".into(),
-        token: String::new(),
+        token: crate::world::new_id("mem"),
         zones: vec!["example.com".into()],
         warnings: vec![],
         updated_at: 0,

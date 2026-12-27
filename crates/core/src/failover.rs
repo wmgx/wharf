@@ -545,10 +545,7 @@ async fn round(state: &Arc<AppState>) -> Result<(), ApiError> {
           && let Some(gw) = snap.world.gateways.get(&p.backup_gateway)
           && gw.spec.kind == GatewayKind::Caddy
         {
-          let ttl = crate::world::effective_dns_ttl(
-            &snap.world.routes[&host].spec,
-            false,
-          );
+          let ttl = reload_ttl(&snap, &host)?;
           let wait =
             reloads.entry(p.backup_gateway.clone()).or_default();
           *wait = (*wait).max(caddy_reload_delay(ttl));
@@ -890,7 +887,7 @@ async fn manual(
   drop(guard);
   if run_id.is_some() || was_active != want_backup {
     if want_backup && gw.kind == GatewayKind::Caddy {
-      let ttl = crate::world::effective_dns_ttl(route, false);
+      let ttl = reload_ttl(&snap, host)?;
       schedule_caddy_reload(
         state,
         world,
@@ -928,6 +925,22 @@ async fn manual(
     verification,
     ..status(world, host)?
   })
+}
+
+fn reload_ttl(
+  snap: &snapshot::Snapshot,
+  host: &str,
+) -> Result<u32, ApiError> {
+  let (account, _) = snap.account_for(host).ok_or_else(|| {
+    ApiError::invalid(format!("没有厂商账号管理 {host} 的 DNS"))
+  })?;
+  let caps = snapshot::dns_provider(account)?.capabilities();
+  crate::world::effective_dns_ttl_for(
+    &account.name,
+    &snap.world.routes[host].spec,
+    false,
+    caps,
+  )
 }
 
 fn caddy_reload_delay(ttl: u32) -> u32 {

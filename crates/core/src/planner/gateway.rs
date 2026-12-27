@@ -153,6 +153,16 @@ pub(super) fn gateway_items_with_remote(
     if gw.spec.kind == GatewayKind::Caddy
       && gw.spec.tls == GatewayTls::Auto
     {
+      for host in crate::acme_dns::allowed(desired, name) {
+        if let Some((account, _)) = snap.account_for(&host) {
+          let provider = snapshot::dns_provider(account)?;
+          crate::acme_dns::require_txt(
+            account,
+            &host,
+            provider.capabilities(),
+          )?;
+        }
+      }
       let force_dns = gw.spec.acme_challenge
         == wharf_api_types::spec::AcmeChallenge::Dns;
       for (host, route) in &desired.routes {

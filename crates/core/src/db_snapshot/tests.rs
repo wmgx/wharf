@@ -142,6 +142,7 @@ async fn apply_snapshot_failure_is_atomic_and_admin_skip_is_audited()
     account_refs: Default::default(),
     host_requirements: vec![],
     route_effects: Default::default(),
+    dns_foreign: Default::default(),
     steps: vec![],
     writes: vec![db::Write::Delete {
       kind: "service".into(),

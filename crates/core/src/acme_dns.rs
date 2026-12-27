@@ -79,10 +79,14 @@ pub async fn cleanup_txt(
     let Ok(provider) = snapshot::dns_provider(account) else {
       continue;
     };
+    if !provider.capabilities().supports_acme_txt {
+      continue;
+    }
     let lock = update_lock(gateway, subdomain);
     let _guard = lock.lock().await;
     let name = format!("_acme-challenge.{subdomain}");
-    match snapshot::with_timeout(
+    match snapshot::with_timeout_for(
+      &account.kind,
       "读取待清理的 DNS 验证记录",
       provider.list_txt(&name, &owner),
     )
@@ -90,7 +94,8 @@ pub async fn cleanup_txt(
     {
       Ok(records) => {
         for record in records {
-          if let Err(e) = snapshot::with_timeout(
+          if let Err(e) = snapshot::with_timeout_for(
+            &account.kind,
             "清理 DNS 验证记录",
             provider.delete(
               &record.scope,
@@ -115,6 +120,20 @@ pub async fn cleanup_txt(
       }
     }
   }
+}
+
+pub(crate) fn require_txt(
+  account: &crate::db::AccountRow,
+  host: &str,
+  caps: wharf_providers::DnsCapabilities,
+) -> Result<(), wharf_api_types::ApiError> {
+  if !caps.supports_acme_txt {
+    return Err(wharf_api_types::ApiError::invalid(format!(
+      "账号 {} 不支持 ACME DNS-01 TXT 验证，无法为 {host} 自动签发证书",
+      account.name
+    )));
+  }
+  Ok(())
 }
 
 pub fn secret_name(gateway: &str) -> String {
@@ -242,11 +261,13 @@ pub async fn update(
   let result = tokio::time::timeout(Duration::from_secs(25), async {
     let _guard = lock.lock().await;
     let provider = snapshot::dns_provider(account)?;
+    require_txt(account, &subdomain, provider.capabilities())?;
     let name = format!("_acme-challenge.{subdomain}");
     let owner = Owner {
       id: format!("acme:{gateway}"),
     };
-    let records = snapshot::with_timeout(
+    let records = snapshot::with_timeout_for(
+      &account.kind,
       "读取 DNS 验证记录",
       provider.list_txt(&name, &owner),
     )
@@ -254,7 +275,8 @@ pub async fn update(
     let (to_delete, should_create) =
       plan_dual_slot_txt(records, &txt);
     for record in to_delete {
-      snapshot::with_timeout(
+      snapshot::with_timeout_for(
+        &account.kind,
         "删除 DNS 验证记录",
         provider.delete(
           &record.scope,
@@ -265,7 +287,8 @@ pub async fn update(
       .await?;
     }
     if should_create {
-      snapshot::with_timeout(
+      snapshot::with_timeout_for(
+        &account.kind,
         "写入 DNS 验证记录",
         provider.create_txt(&name, &txt, &owner),
       )
@@ -286,12 +309,12 @@ pub async fn update(
     }
     Err(_) => error(
       StatusCode::GATEWAY_TIMEOUT,
-      crate::external_status::failure(
+      snapshot::provider_failure(
+        &account.kind,
         wharf_api_types::ApiError::new(
           wharf_api_types::ErrorCode::Timeout,
           "写 DNS 记录超时",
         ),
-        "Cloudflare",
       )
       .to_string(),
     ),
