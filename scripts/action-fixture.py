@@ -99,7 +99,7 @@ def verify(db, logs, calls):
     tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     rows = db.execute("SELECT count(*) FROM audit_log WHERE path LIKE '/api/services/app/actions/%'").fetchone()[0]
     print("动作审计条数", rows)
-    assert rows == len(calls)
+    assert rows == len(calls) + 1  # 另有一次控制面拒绝的过期自动查询
     total = 0
     for (table,) in tables:
         hits = sum(str(row).count(key) for row in db.execute('SELECT * FROM "' + table.replace('"', '""') + '"')

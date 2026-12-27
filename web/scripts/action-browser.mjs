@@ -18,6 +18,7 @@ const logs = [];
 const headers = [];
 let posts = 0, sessions = 0, summaries = 0, details = 0, verified = 0;
 let stopped = false, change = "", gate;
+let hold = false;
 page.on("console", message => logs.push(message.text()));
 page.on("pageerror", error => logs.push(error.message));
 page.on("request", req => {
@@ -137,8 +138,10 @@ async function items(mode) {
       await input.dispatchEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
       await page.waitForTimeout(90);
       assert.ok(await input.isVisible());
+      hold = true;
       await page.keyboard.down("Enter");
       for (let i = 0; i < 7; i++) await page.keyboard.down("Enter");
+      hold = false;
     } else {
       await page.keyboard.press("Enter");
     }
@@ -173,6 +176,12 @@ try {
     data: { username: "fixture", password: randomUUID(), code: SETUP_CODE }, headers: { origin: CORE_URL },
   });
   assert.equal(setup.status(), 200);
+  await page.route("**/api/alerts", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.firing = [{ rule: "service_down", subject: "app", title: "app 状态异常", since: Date.now() }];
+    await route.fulfill({ response, json });
+  });
   await page.route("**/api/status", async route => {
     const response = await route.fetch();
     const json = await response.json();
@@ -185,13 +194,22 @@ try {
   });
   await page.route("**/api/actions", async route => {
     if (gate) await gate;
+    if (change === "race") {
+      const response = await route.fetch();
+      const json = await response.json();
+      json[0].items.find(item => item.name === "write").effect = "read";
+      return route.fulfill({ response, json });
+    }
     await route.continue();
   });
   await page.route("**" + catalog, async route => {
+    if (hold) await page.waitForTimeout(350);
     if (!change) return route.continue();
     const response = await route.fetch();
     const json = await response.json();
-    json.actions.items = json.actions[change];
+    if (change === "race") {
+      if (posts === verified) json.actions.write = json.actions.items;
+    } else json.actions.items = json.actions[change];
     await route.fulfill({ response, json });
   });
 
@@ -205,6 +223,7 @@ try {
   assert.equal(details, 0);
   await input.fill("app");
   await row("items").waitFor();
+  await group("待处理").waitFor();
   assert.ok(await group("服务").locator('[cmdk-item][aria-selected="true"]').isVisible());
   await page.keyboard.press("Enter");
   await page.waitForURL(WEB_URL + "/services/app");
@@ -239,8 +258,21 @@ try {
   await page.keyboard.press("Enter");
   assert.ok(await input.isVisible());
   await counts("stopped_service_disabled", 0);
+  stopped = false;
+  await services();
+  change = "race";
+  await search("app");
+  const conflict = page.waitForResponse(r => path(r) === catalog + "/write");
+  await row("write").click();
+  const response = await conflict;
+  assert.equal((await response.json()).details.action_changed, true);
+  await button("执行修改").waitFor();
+  await close();
+  assert.equal(await stats(), verified);
+  assert.equal(posts, verified + 1);
+  console.log("definition_changed_after_get 控制面拦截", response.status(), "received_count=0，刷新后停在写动作表单");
   for (const [status, cache, pragma] of headers) {
-    assert.equal(status, 200);
+    assert.ok(status === 200 || status === response.status());
     assert.equal(cache, "no-store, private");
     assert.equal(pragma, "no-cache");
   }
@@ -248,6 +280,7 @@ try {
   console.log("目录、详情及动作响应 no-store", headers.length, "次");
   console.log("关闭后 localStorage、sessionStorage、URL、DOM、pollCache、IndexedDB、Cookie、浏览器日志命中 0");
 } catch (e) {
+  console.log("截止失败时", { posts, verified, summaries, details, sessions, count: await stats() });
   if (!(await page.content()).includes(canary)) await page.screenshot({ path: "screenshots/failed.png" });
   throw e;
 } finally {
