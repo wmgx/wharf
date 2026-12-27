@@ -2038,6 +2038,10 @@ pub fn dns_provider(
   account: &AccountRow,
 ) -> Result<Box<dyn DnsProvider>, ApiError> {
   #[cfg(test)]
+  if account.name == "cf-baseline" && account.token.is_empty() {
+    return Ok(Box::new(crate::dns_decouple_tests::BaselineDns));
+  }
+  #[cfg(test)]
   if account.kind == "fixture-failover" {
     return Ok(Box::new(crate::failover::tests::FixtureDns));
   }
