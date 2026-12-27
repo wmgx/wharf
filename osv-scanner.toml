@@ -1,0 +1,6 @@
+# 默认不忽略任何漏洞。临时例外必须写明编号、到期日期（最长 90 天）和原因。
+# OSV-Scanner 使用 effectiveUntil 表示截止日期，不识别 ignoreUntil。
+# [[IgnoredVulns]]
+# id = "漏洞编号"
+# effectiveUntil = 2026-12-31
+# reason = "暂时无法修复的原因和后续安排"

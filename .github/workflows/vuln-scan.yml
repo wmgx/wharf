@@ -1,0 +1,91 @@
+name: vuln-scan
+
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - web/package-lock.json
+      - deploy/caddy/sso/go.mod
+      - deploy/caddy/sso/go.sum
+      - osv-scanner.toml
+      - scripts/eval-vuln-scan.py
+      - .github/workflows/vuln-scan.yml
+  schedule:
+    - cron: '0 22 * * 0'
+  workflow_dispatch:
+    inputs:
+      fail_on:
+        description: 全量扫描的失败阈值
+        type: choice
+        options: [high, critical, none]
+        default: high
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vuln-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || 'main' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 下载并校验 OSV-Scanner
+        env:
+          OSV_SCANNER_VERSION: v2.8.1
+          OSV_SCANNER_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+        run: |
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL --retry 3 --max-time 60 -o "$bin" \
+            "https://github.com/google/osv-scanner/releases/download/$OSV_SCANNER_VERSION/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $bin" | sha256sum --check
+          chmod +x "$bin"
+      - name: 扫描 Rust、npm 和 Go 依赖
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FAIL_ON: ${{ github.event_name == 'workflow_dispatch' && inputs.fail_on || 'high' }}
+        run: |
+          locks=(Cargo.lock web/package-lock.json deploy/caddy/sso/go.mod)
+          scan() (
+            cd "$1"
+            args=()
+            for lock in "${locks[@]}"; do
+              test -f "$lock"
+              args+=(-L "$lock")
+            done
+            if [[ -f osv-scanner.toml ]]; then args+=(--config=osv-scanner.toml); fi
+            status=0
+            "$RUNNER_TEMP/osv-scanner" scan source "${args[@]}" --format=json --all-packages \
+              --output-file="$2" || status=$?
+            if (( status != 0 && status != 1 )); then exit "$status"; fi
+            # 扫描器可能只返回可解析的文件。逐一核对，不能把漏扫当作没有漏洞。
+            for lock in "${locks[@]}"; do
+              jq -e --arg path "$lock" '
+                .results[] | select(("/" + .source.path | endswith("/" + $path)) and (.packages | length > 0))
+                | "\(.source.path) · \(.packages | length) 个包"
+              ' "$2"
+            done
+          )
+          scan "$GITHUB_WORKSPACE" "$RUNNER_TEMP/head.json"
+          args=(--head "$RUNNER_TEMP/head.json" --fail-on "$FAIL_ON")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base="$RUNNER_TEMP/base-locks"
+            mkdir -p "$base/web" "$base/deploy/caddy/sso"
+            for lock in "${locks[@]}"; do
+              git show "$BASE_SHA:$lock" > "$base/$lock"
+            done
+            if git cat-file -e "$BASE_SHA:osv-scanner.toml" 2>/dev/null; then
+              git show "$BASE_SHA:osv-scanner.toml" > "$base/osv-scanner.toml"
+            fi
+            scan "$base" "$RUNNER_TEMP/base.json"
+            args+=(--base "$RUNNER_TEMP/base.json")
+          fi
+          python3 scripts/eval-vuln-scan.py "${args[@]}" --summary-out "$GITHUB_STEP_SUMMARY"
