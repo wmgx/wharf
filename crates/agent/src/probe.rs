@@ -428,7 +428,7 @@ pub async fn fetch(
   job: wharf_api_types::agent::HttpFetch,
 ) -> wharf_api_types::agent::HttpFetchResult {
   use wharf_api_types::agent::{
-    HTTP_CONNECT_FAILED, HttpFetchResult,
+    HTTP_CONNECT_FAILED, HTTP_TIMEOUT, HttpFetchResult,
   };
   let result = async {
     let url =
@@ -449,6 +449,7 @@ pub async fn fetch(
     let client = reqwest::Client::builder()
       .no_proxy()
       .redirect(reqwest::redirect::Policy::none())
+      .retry(reqwest::retry::never())
       .user_agent("wharf-sso")
       .timeout(Duration::from_secs(job.timeout_secs.clamp(1, 30)))
       .build()
@@ -463,8 +464,10 @@ pub async fn fetch(
     let mut response = request.send().await.map_err(|e| {
       if e.is_connect() {
         HTTP_CONNECT_FAILED
+      } else if e.is_timeout() {
+        HTTP_TIMEOUT
       } else {
-        "请求失败或超时"
+        "应用连接已中断"
       }
     })?;
     let status = response.status().as_u16();
@@ -477,8 +480,13 @@ pub async fn fetch(
       .collect();
     let mut body = Vec::new();
     while body.len() < 256 * 1024 {
-      let Some(chunk) =
-        response.chunk().await.map_err(|_| "读取应答失败或超时")?
+      let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+          HTTP_TIMEOUT
+        } else {
+          "读取应答中断"
+        }
+      })?
       else {
         break;
       };

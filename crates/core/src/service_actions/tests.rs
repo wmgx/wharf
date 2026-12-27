@@ -123,3 +123,22 @@ fn reject_traversal_and_application_failure() {
   );
   assert!(err.hint.unwrap().contains("核对"));
 }
+
+#[tokio::test]
+async fn action_errors_are_not_cached() {
+  use axum::http::Request;
+  use tower::ServiceExt;
+
+  let app = crate::api::router(crate::rules::tests::test_state());
+  let resp = app
+    .oneshot(
+      Request::post("/api/services/app/actions/edit/upload")
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert!(resp.status().is_client_error());
+  assert_eq!(resp.headers()["cache-control"], "no-store, private");
+  assert_eq!(resp.headers()["pragma"], "no-cache");
+}

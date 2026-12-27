@@ -2258,6 +2258,8 @@ impl Hub {
         if matches!(job.phase, wharf_api_types::agent::KeyRotatePhase::Activate)
     );
     let changes_core_url = matches!(&op, AgentOp::SetCoreUrl(_));
+    let http =
+      matches!(&op, AgentOp::HttpFetch(_) | AgentOp::HttpStream(_));
     let sent = tokio::select! {
       biased;
       _ = cancel.cancelled() => {
@@ -2329,6 +2331,13 @@ impl Hub {
       other => other,
     };
     let value = result.map_err(|e| {
+      // 入队前离线可以确定没发出，入队后断线不能再当成未送达。
+      if http && e.code == ErrorCode::AgentOffline {
+        return ApiError::new(
+          ErrorCode::AgentFailed,
+          "Agent 连接中断",
+        );
+      }
       // 请求已发出，断线不能证明 agent 没有切换密钥。
       if activating_key && e.code == ErrorCode::AgentOffline {
         return ApiError::new(

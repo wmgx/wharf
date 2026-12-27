@@ -79,6 +79,16 @@ impl SiteProtection {
     spec: &RouteSpec,
   ) -> Result<Self, ApiError> {
     validate_route(world, host, spec)?;
+    if spec
+      .upstream_retry
+      .as_ref()
+      .is_some_and(|r| r.non_idempotent)
+      && crate::gate::is_core_host(world, net, host)
+    {
+      return Err(ApiError::invalid(
+        "控制面路由不能开启非幂等请求重试",
+      ));
+    }
     if spec.core_mesh_only
       && !crate::gate::is_core_host(world, net, host)
     {

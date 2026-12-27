@@ -15,8 +15,8 @@ use tokio_util::io::StreamReader;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    HTTP_CONNECT_FAILED, HTTP_STREAM_CHUNK, HttpStreamHead,
-    HttpStreamOp as Op,
+    HTTP_CONNECT_FAILED, HTTP_STREAM_CHUNK, HTTP_TIMEOUT,
+    HttpStreamHead, HttpStreamOp as Op,
   },
 };
 
@@ -200,6 +200,11 @@ fn open(
                   ErrorCode::AgentFailed,
                   HTTP_CONNECT_FAILED,
                 )));
+              } else if e.is_timeout() {
+                let _ = reply.send(Err(ApiError::new(
+                  ErrorCode::Timeout,
+                  HTTP_TIMEOUT,
+                )));
               }
               return;
             }
@@ -233,9 +238,14 @@ async fn read_response(
   if head.send(Ok(json!(meta))).is_err() {
     return;
   }
-  let mut reader = StreamReader::new(
-    response.bytes_stream().map_err(io::Error::other),
-  );
+  let mut reader =
+    StreamReader::new(response.bytes_stream().map_err(|e| {
+      if e.is_timeout() {
+        io::ErrorKind::TimedOut.into()
+      } else {
+        io::Error::other(e)
+      }
+    }));
   let mut total = 0;
   while let Ok(Some((Op::Read { .. }, mut reply))) =
     tokio::time::timeout(IDLE, commands.recv()).await
@@ -246,6 +256,10 @@ async fn read_response(
       _ = reply.closed() => return,
       result = limited.read_to_end(&mut chunk) => match result {
         Ok(n) => n,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+          let _ = reply.send(Err(ApiError::new(ErrorCode::Timeout, HTTP_TIMEOUT)));
+          return;
+        }
         Err(_) => return,
       }
     };

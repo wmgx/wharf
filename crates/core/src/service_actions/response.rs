@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::HttpFetchResult,
+  agent::{HTTP_CONNECT_FAILED, HTTP_TIMEOUT, HttpFetchResult},
   mask_values,
   service_actions::{
     ActionResult, ActionSet, ActionSpec, Effect, pick,
@@ -65,6 +65,23 @@ fn redact(value: &mut Value, masks: &[String]) {
   }
 }
 
+pub(super) fn interrupted(
+  action: &ActionSpec,
+  code: ErrorCode,
+) -> ApiError {
+  let (code, reason) = if code == ErrorCode::Timeout {
+    (ErrorCode::Timeout, "超时")
+  } else {
+    (ErrorCode::AgentFailed, "连接中断")
+  };
+  if action.effect == Some(Effect::Write) {
+    ApiError::new(code, format!("写动作{reason}，结果未知"))
+      .with_details(json!({"uncertain": true}))
+  } else {
+    ApiError::new(code, format!("请求{reason}"))
+  }
+}
+
 pub(super) fn failure(
   action: &ActionSpec,
   status: Option<u16>,
@@ -98,7 +115,20 @@ pub(super) fn filter(
   let fail = |message: &str| failure(action, reply.status, message);
   let Some(status) = reply.status.filter(|_| reply.error.is_none())
   else {
-    return Err(fail("请求失败或超时"));
+    let code = match reply.error.as_deref() {
+      Some(HTTP_CONNECT_FAILED) => {
+        return Err(ApiError::new(
+          ErrorCode::AgentFailed,
+          HTTP_CONNECT_FAILED,
+        ));
+      }
+      // 旧版 Agent 不区分断线和超时。
+      Some(
+        HTTP_TIMEOUT | "请求失败或超时" | "读取应答失败或超时",
+      ) => ErrorCode::Timeout,
+      _ => ErrorCode::AgentFailed,
+    };
+    return Err(interrupted(action, code));
   };
   if reply.body.len() >= 256 * 1024 {
     return Err(fail("返回内容太大"));
