@@ -28,6 +28,7 @@ const mobile = { width: 390, height: 844 };
 const browser = await chromium.launch({channel:"chrome",headless:true});
 const context = await browser.newContext({ viewport:desktop, locale:"zh-CN", acceptDownloads:true });
 const page = await context.newPage();
+const cdp = await context.newCDPSession(page);
 page.setDefaultTimeout(15000);
 const logs = [];
 const headers = [];
@@ -123,6 +124,10 @@ async function transfer(cancel = false) {
   await dialog.locator('input[type="file"]').setInputFiles({
     name:"demo.bin",mimeType:"application/octet-stream",buffer:Buffer.alloc(20*1024**2,97),
   });
+  const rate = n => cdp.send("Network.emulateNetworkConditions", {
+    offline:false, latency:0, uploadThroughput:n, downloadThroughput:-1
+  });
+  await rate(4*1024**2);
   await confirm();
   await waitCount();
   if (cancel) {
@@ -130,11 +135,13 @@ async function transfer(cancel = false) {
     await waitCount("disconnected");
     await dialog.getByText(/已取消.*结果未知/).waitFor();
   } else {
+    await dialog.getByText(/正在上传.*%/).waitFor();
     await shot("upload");
     await dialog.getByText("sha256",{exact:true}).waitFor({timeout:120000});
     const stats = await mock("/stats");
     assert.ok(stats.valid && (await dialog.innerText()).includes(stats.sha256));
   }
+  await rate(-1);
   await close();
 }
 async function download(name = "ok") {
@@ -176,7 +183,7 @@ try {
   });
   await page.goto(originPath);
   await row("write").waitFor({timeout:30000});
-  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.scrollIntoView({block:"center"}));
+  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.closest('[data-slot="card"]').scrollIntoView({block:"center"}));
   await shot("overview");
   await inspectLinks();
   for (const [action,expected] of [["empty","无返回数据"],["invalid","返回内容不是合法 JSON"]]) {
@@ -217,7 +224,7 @@ try {
   await download("drop_download");
   await download("error_download");
   await page.setViewportSize(mobile);
-  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.scrollIntoView({block:"center"}));
+  await page.getByText("可用动作",{exact:true}).evaluate(el=>el.closest('[data-slot="card"]').scrollIntoView({block:"center"}));
   await shot("overview");
   await fillWrite();
   await shot("form");

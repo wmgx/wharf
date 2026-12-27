@@ -38,3 +38,36 @@ jobs:
           name: action-screens
           path: screenshots/
           retention-days: 14
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
+          cache-on-failure: "true"
+      - name: 对比 HTTP/2 REFUSED_STREAM 收到的 POST 数量
+        shell: bash
+        run: |
+          set -eo pipefail
+          cli=crates/cli/src/client.rs
+          agent=crates/agent/src/probe.rs
+          for file in "$cli" "$agent"; do
+            sed -i '/\.retry(reqwest::retry::never())/i\      .http2_prior_knowledge()' "$file"
+            cat scripts/action-h2.rs >> "$file"
+          done
+          echo 'async fn send_action_fixture(endpoint:String) { let _ = Client::test_endpoint(endpoint).action("/edit", &serde_json::json!({}),None).await; }' >> "$cli"
+          echo 'async fn send_action_fixture(endpoint:String) { let _ = fetch(wharf_api_types::agent::HttpFetch { url: endpoint, method:"POST".into(), headers:vec![],body:Some("{}".into()),timeout_secs:5 }).await; }' >> "$agent"
+          run_fixture() {
+            cargo test --locked -p wharf-cli -p wharf-agent --no-fail-fast action_post_refused_stream -- --nocapture
+          }
+          run_fixture
+          echo '仅去掉 retry(never) 后'
+          sed -i '/\.retry(reqwest::retry::never())/d' "$cli" "$agent"
+          if run_fixture 2>&1 | tee /tmp/negative; then exit 1; fi
+          test "$(grep -Ec 'REFUSED_STREAM received_count=[2-9]' /tmp/negative)" = 2
+          test "$(grep -c 'action_post_refused_stream ... FAILED' /tmp/negative)" = 2
