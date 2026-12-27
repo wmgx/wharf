@@ -423,6 +423,14 @@ impl World {
     &mut self,
     changes: &[Change],
   ) -> Result<(), ApiError> {
+    self.apply_plan_changes(changes, false)
+  }
+
+  pub(crate) fn apply_plan_changes(
+    &mut self,
+    changes: &[Change],
+    restoring: bool,
+  ) -> Result<(), ApiError> {
     let upserted_services: BTreeSet<&str> = changes
       .iter()
       .filter_map(|c| match c {
@@ -494,8 +502,11 @@ impl World {
           }
         }
         Change::UpsertBookmark { id, spec } => {
+          // 恢复被删的书签要沿用原编号，否则更早的变更仍会看到书签缺失。
           let version = match id {
-            Some(id) => {
+            Some(id)
+              if !restoring || self.bookmarks.contains_key(id) =>
+            {
               self
                 .bookmarks
                 .get(id)
@@ -505,7 +516,7 @@ impl World {
                 })?
                 .version
             }
-            None => {
+            _ => {
               if self.bookmarks.len() >= 200 {
                 return Err(ApiError::invalid("书签最多 200 条"));
               }

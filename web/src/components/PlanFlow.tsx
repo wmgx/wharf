@@ -676,7 +676,7 @@ function RecoveryActions({ runId, planId, onRetry, onReplan }: {
   const actions = useActions();
   const { armed } = useArmed();
   const plan = usePoll<PlanDetail>(`/api/plans/${encodeURIComponent(planId)}?brief=1`, null);
-  const undo = usePoll<UndoStatusView>("/api/undo", 15000);
+  const undo = usePoll<UndoStatusView>(`/api/undo?plan_id=${encodeURIComponent(planId)}`, 15000);
   const [busy, setBusy] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [error, setError] = useState("");
@@ -721,11 +721,11 @@ function RecoveryActions({ runId, planId, onRetry, onReplan }: {
   if (armed?.plan_id === planId && armed.status === "rolled_back") {
     return <span className="w-full text-sm text-muted-foreground">防失联保护已回滚</span>;
   }
-  if (undo.data?.plan_id === planId && undo.data.already_undone) {
+  if (undo.data?.already_undone) {
     return <span className="w-full text-sm text-muted-foreground">这次计划已撤回</span>;
   }
   const retryReason = plan.data.retry_blocked;
-  const undoReason = undo.error ? "无法读取回滚记录" : undo.data ? undoBlocked(planId, undo.data) : "正在检查回滚记录…";
+  const undoReason = undo.error?.message ?? (undo.data ? undoBlocked(undo.data) : "正在检查回滚记录…");
   const back = () => actions.view(runId, "执行记录");
   const replan = onReplan ?? (!retryReason && !plan.data.service_action
     ? () => actions.plan({ title: "重新规划全部未完成的改动", changes: [], back })

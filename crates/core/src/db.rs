@@ -419,6 +419,21 @@ CREATE INDEX task_runs_service_started ON task_runs (service, started_at DESC);
   crate::ip_acl::SOFT_DISABLE_MIGRATION,
   crate::notify_targets::MIGRATION,
   "CREATE TABLE ip_acl_pending (gateway TEXT PRIMARY KEY, revision TEXT NOT NULL);",
+  r#"
+CREATE TABLE undo_records (
+  run_id TEXT PRIMARY KEY NOT NULL,
+  plan_id TEXT NOT NULL,
+  actor TEXT,
+  at_ms INTEGER NOT NULL,
+  seq INTEGER NOT NULL UNIQUE,
+  undo_of TEXT,
+  undone_by TEXT,
+  record TEXT NOT NULL
+);
+CREATE INDEX undo_records_plan ON undo_records(plan_id);
+CREATE INDEX undo_records_pending ON undo_records(seq)
+  WHERE undo_of IS NULL AND undone_by IS NULL;
+"#,
 ];
 
 const P24_5_MIGRATION: &str = r#"

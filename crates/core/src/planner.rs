@@ -200,7 +200,8 @@ pub(crate) async fn make_plan_inner(
   check_migrated_images: bool,
   admin: bool,
 ) -> Result<Planned, ApiError> {
-  make_plan_scoped(
+  let undo_of = req.undo_of.clone();
+  let mut planned = make_plan_scoped(
     state,
     req,
     snap,
@@ -209,7 +210,9 @@ pub(crate) async fn make_plan_inner(
     None,
     false,
   )
-  .await
+  .await?;
+  planned.undo_of = undo_of;
+  Ok(planned)
 }
 
 pub(crate) async fn make_plan_full(
@@ -271,7 +274,8 @@ async fn make_plan_scoped(
   } else if let Some(fleet) = &req.partial {
     desired.merge_with(fleet)?;
   } else {
-    desired.apply_changes(&req.changes)?;
+    desired
+      .apply_plan_changes(&req.changes, req.undo_of.is_some())?;
   }
   let mut extra_secrets: BTreeMap<String, String> = BTreeMap::new();
   let mut extra_sso_accounts: BTreeMap<String, String> =
@@ -1651,6 +1655,7 @@ pub(crate) fn finish_plan(
     require_armed,
   };
   Planned {
+    undo_of: None,
     force_remove: b.force_remove,
     plan,
     base_instances,
@@ -1975,6 +1980,9 @@ pub(crate) fn save_in(
   let id = &planned.plan.plan_id;
   let mut body =
     serde_json::to_value(&planned.plan).map_err(db::json_err)?;
+  if let Some(run_id) = &planned.undo_of {
+    body["undo_of"] = json!(run_id);
+  }
   if let Some(removal) = &planned.force_remove {
     body["force_remove"] = json!(removal);
   }

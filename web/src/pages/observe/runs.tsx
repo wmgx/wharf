@@ -7,12 +7,10 @@ import { ErrorNote, ago } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Segmented } from "@/components/fields";
-import { Tip } from "@/components/kit";
 import { PagedList } from "@/components/PagedList";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { undoBlocked } from "@/lib/planFlowState";
 import type { Run, UndoStatusView } from "@/types";
 
 export function runTitle(r: Run): string {
@@ -32,10 +30,10 @@ type RunFilter = "all" | Run["status"];
 export function ObserveRunsPanel() {
   const actions = useActions();
   const { data, error, refresh } = usePoll<Run[]>("/api/runs?limit=100", 5000);
-  const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView>("/api/undo", 15000);
+  const { data: undo, refresh: refreshUndo } = usePoll<UndoStatusView[]>("/api/undo/list?limit=100", 15000);
+  const undoByPlan = new Map(undo?.map((entry) => [entry.plan_id, entry]));
   const [filter, setFilter] = useState<RunFilter>("all");
   const [query, setQuery] = useState("");
-  const undoReason = undo && undoBlocked(undo.plan_id ?? "", undo);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -109,46 +107,6 @@ export function ObserveRunsPanel() {
           </button>
         )}
       </div>
-
-      {undo?.available && !undo.already_undone && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/40 px-4 py-2.5 text-body">
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-              <span className="shrink-0 text-meta text-muted-foreground">最近配置变更</span>
-              <Tip text={[undo.run_id, undo.actor, ...(undo.summary ?? [])].filter(Boolean).join(" · ")}>
-                <button
-                  type="button"
-                  className="min-w-0 truncate text-left font-medium text-foreground hover:text-primary hover:underline underline-offset-2 disabled:pointer-events-none cursor-pointer"
-                  disabled={!undo.run_id}
-                  onClick={() => undo.run_id && actions.view(undo.run_id, "最近可撤回执行")}
-                >
-                  {undo.summary?.join("、") || undo.run_id}
-                </button>
-              </Tip>
-              {undo.actor && (
-                <span className="shrink-0 text-meta text-muted-foreground">{undo.actor}</span>
-              )}
-            </div>
-            {undoReason && <div className="mt-0.5 text-meta text-warning">{undoReason}</div>}
-          </div>
-          {undo.plan_id && !undoReason && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="shrink-0"
-              onClick={() => actions.plan({
-                title: "预览回滚计划",
-                undoPlanId: undo.plan_id!,
-                onSettled: () => { refreshUndo(); refresh(); },
-              })}
-            >
-              <RotateCcwIcon className="size-3.5" />
-              预览回滚
-            </Button>
-          )}
-        </div>
-      )}
 
       <ErrorNote error={error} />
 
@@ -246,6 +204,16 @@ export function ObserveRunsPanel() {
                       <Button type="button" variant="ghost" size="xs" onClick={() => cancelRun(r)}>
                         <SquareIcon className="size-3" />
                         取消
+                      </Button>
+                    )}
+                    {r.status !== "running" && r.plan_id && undoByPlan.get(r.plan_id)?.can_undo && (
+                      <Button type="button" variant="ghost" size="xs" onClick={() => actions.plan({
+                        title: "预览回滚计划",
+                        undoPlanId: r.plan_id,
+                        onSettled: () => { refreshUndo(); refresh(); },
+                      })}>
+                        <RotateCcwIcon className="size-3" />
+                        预览回滚
                       </Button>
                     )}
                     {r.status === "failed" && (

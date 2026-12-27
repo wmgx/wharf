@@ -175,12 +175,23 @@ pub struct UndoStatusView {
   pub non_reversible_reasons: Vec<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub stale_resources: Vec<String>,
+  #[serde(default)]
+  pub can_undo: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub resources: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub undo_of: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub undone_by: Option<String>,
 }
 
 #[derive(
   Debug, Clone, Default, Serialize, Deserialize, JsonSchema,
 )]
 pub struct UndoRequest {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub run_id: Option<String>,
+  /// 仅兼容旧客户端，不再允许跳过检查。
   #[serde(default)]
   pub force: bool,
   /// 从执行记录发起时，限定要撤回的原计划。续跑沿用同一计划编号。

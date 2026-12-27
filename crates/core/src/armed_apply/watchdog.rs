@@ -244,11 +244,10 @@ async fn run_reverse_apply(
   if record.undo_changes.is_empty() {
     return Ok(None);
   }
-  let planned = crate::undo::build_reverse_plan(
+  let planned = crate::undo::build_armed_rollback(
     state,
     record.undo_changes.clone(),
-    format!("带保险自动回滚 {}", record.run_id),
-    true,
+    &record.run_id,
   )
   .await
   .map_err(|e| (None, e))?;

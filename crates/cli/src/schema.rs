@@ -361,6 +361,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
       schema_for!(wharf_api_types::exec_guard::UndoStatusView),
     ),
     (
+      "undo_list",
+      schema_for!(Vec<wharf_api_types::exec_guard::UndoStatusView>),
+    ),
+    (
       "lock_queue",
       schema_for!(wharf_api_types::exec_guard::LockQueueView),
     ),
