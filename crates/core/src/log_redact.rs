@@ -290,7 +290,17 @@ pub async fn refresh(db: &Db) {
   }
 }
 
+// 并行测试各自使用独立数据库，其他测试的 refresh 不应覆盖当前用例的值。
+#[cfg(test)]
+tokio::task_local! {
+  pub(crate) static TEST_VALUES: Arc<Vec<String>>;
+}
+
 fn current() -> Option<Arc<Vec<String>>> {
+  #[cfg(test)]
+  if let Ok(values) = TEST_VALUES.try_with(Arc::clone) {
+    return Some(values);
+  }
   VALUES.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -677,7 +687,8 @@ mod tests {
       key.rotate_secret(c, "K1", new, now, Some(expires), false)?;
       key.rotate_secret(c, "K1", new, now, Some(expires), false)?;
       let secrets = db::secrets(c, key)?;
-      let masks = update(c, key, &World::default(), &secrets, &[])?;
+      let masks =
+        collect_values(c, key, &World::default(), &secrets, &[])?;
       let json = serde_json::to_string(old).unwrap();
       let line = format!(
         "{old} {new} {} {} {}",
@@ -695,7 +706,7 @@ mod tests {
         wharf_api_types::ErrorCode::InvalidInput
       );
       assert!(
-        !update(c, key, &World::default(), &secrets, &[])?
+        !collect_values(c, key, &World::default(), &secrets, &[])?
           .iter()
           .any(|value| value == old)
       );
@@ -723,10 +734,10 @@ mod tests {
   fn masks_base64_url_and_json_secret_encodings() {
     let value = "p@s#1\n\"\\";
     let input = r#"cEBzIzEKIlw= p%40s%231%0A%22%5C p@s#1\n\"\\"#;
-    assert_eq!(
-      redact_text_with(input, &[value.into()]),
-      "*** *** ***"
-    );
+    let out = TEST_VALUES.sync_scope(Default::default(), || {
+      redact_text_with(input, &[value.into()])
+    });
+    assert_eq!(out, "*** *** ***");
   }
 
   #[test]
@@ -814,12 +825,14 @@ mod tests {
       "gh=ghp_123456789012345678901234567890123456"
     );
     // 普通 redact_text 不会脱敏非 Wharf 已知密钥的令牌、域名与 IP。
-    let plain = redact_text(raw);
+    let (plain, out) = TEST_VALUES
+      .sync_scope(Default::default(), || {
+        (redact_text(raw), sanitize_text(raw, &ctx))
+      });
     assert!(plain.contains("tok_1234567890abcdef"));
     assert!(plain.contains("api.myhome.io"));
     assert!(plain.contains("203.0.113.10"));
 
-    let out = sanitize_text(raw, &ctx);
     assert!(!out.contains("tok_1234567890abcdef"));
     assert!(!out.contains("secret-cookie-val"));
     assert!(!out.contains("admin:s3cr3t"));

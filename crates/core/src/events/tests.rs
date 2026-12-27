@@ -49,9 +49,10 @@ async fn cursor_pull_filtering_and_redaction() {
     })
     .await
     .unwrap();
-  crate::log_redact::refresh(&state.db).await;
+  let values =
+    crate::snapshot::load(&state.db).await.unwrap().log_values;
 
-  emit(
+  let deploy = emit(
     &state,
     EmitEvent {
       kind: "deploy.succeeded".into(),
@@ -64,8 +65,8 @@ async fn cursor_pull_filtering_and_redaction() {
         "token": "super-secret-event-token-999"
       }),
     },
-  )
-  .await;
+  );
+  crate::log_redact::TEST_VALUES.scope(values, deploy).await;
   emit(
     &state,
     EmitEvent {
