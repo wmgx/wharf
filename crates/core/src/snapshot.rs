@@ -22,6 +22,9 @@ use crate::{
   world::{ServerRow, World},
 };
 
+#[cfg(test)]
+pub(crate) mod bench;
+
 /// 每次 `docker pull` 的超时。国内拉海外镜像慢，给足时间，但不会无限等。
 pub const PULL_ATTEMPT_SECS: u64 = 30 * 60;
 
@@ -277,10 +280,21 @@ pub async fn sync_runtime(db: &Db) -> Result<Snapshot, ApiError> {
 pub(crate) async fn load_inner(
   db: &Db,
 ) -> Result<Snapshot, ApiError> {
+  macro_rules! timed {
+    ($part:ident, $expr:expr) => {{
+      #[cfg(test)]
+      let _timer = bench::$part.start();
+      $expr
+    }};
+  }
   db.call_credentials(|c, key| {
-    let world = World::from_rows(db::all_resources(c)?)?;
-    let agents = db::agents(c)?;
-    let core_server = crate::core_node::load_persisted(c)?
+    #[cfg(test)]
+    let _lock = bench::LOCK.start();
+    let rows = timed!(SQL, db::all_resources(c)?);
+    let world = timed!(WORLD, World::from_rows(rows)?);
+    let agents = timed!(SQL, db::agents(c)?);
+    let persisted = timed!(SQL, crate::core_node::load_persisted(c)?);
+    let core_server = persisted
       .filter(|(server, key)| {
         world.servers.contains_key(server)
           && agents.iter().any(|a| {
@@ -288,23 +302,28 @@ pub(crate) async fn load_inner(
           })
       })
       .map(|(server, _)| server);
-    let secrets =
-      crate::oidc::with_client_secrets(&world, &db::secrets(c, key)?);
+    let secrets = crate::oidc::with_client_secrets(
+      &world,
+      &timed!(SQL, db::secrets(c, key)?),
+    );
+    let refs = render::service_account_refs(&world);
+    #[cfg(test)]
+    let sql = bench::SQL.start();
     let registry_creds =
       crate::registry_creds::resolved_map(c, &secrets)?;
-    let service_values = db::service_values(
-      c,
-      key,
-      secrets.clone(),
-      Some(&render::service_account_refs(&world)),
-    )?;
+    let service_values =
+      db::service_values(c, key, secrets.clone(), Some(&refs))?;
     let accounts = db::accounts(c, key)?;
+    #[cfg(test)]
+    drop(sql);
     let log_values = crate::log_redact::collect_values(
       c, key, &world, &secrets, &accounts,
     )?;
     let redact =
       |text: &str| wharf_api_types::mask_values(text, &log_values);
-    let sso_login = db::settings_with_prefix(c, "sso.login.")?
+    let login =
+      timed!(SQL, db::settings_with_prefix(c, "sso.login.")?);
+    let sso_login = login
       .into_iter()
       .filter_map(|(host, value)| {
         let mut result: SsoLoginState =
@@ -313,10 +332,12 @@ pub(crate) async fn load_inner(
         Some((host, result))
       })
       .collect();
-    let mut ops = db::service_ops(c)?;
+    let mut ops = timed!(SQL, db::service_ops(c)?);
     for op in ops.values_mut() {
       op.error = op.error.as_deref().map(redact);
     }
+    #[cfg(test)]
+    let sql = bench::SQL.start();
     Ok(
       Snapshot {
         recovery: crate::crash_guard::load(c, &world)?,
@@ -391,7 +412,12 @@ pub(crate) async fn load_inner(
         edge_crons: db::settings_with_prefix(c, "edge.crons.")?,
         reach: db::reach(c)?,
       }
-      .with_edge_cache(db::edge_cache(c)?),
+      .with_edge_cache({
+        let rows = db::edge_cache(c);
+        #[cfg(test)]
+        drop(sql);
+        rows?
+      }),
     )
   })
   .await

@@ -1592,6 +1592,8 @@ impl CredentialsKey {
     name: &str,
     value: &str,
   ) -> Result<String, ApiError> {
+    #[cfg(test)]
+    let _decrypt = crate::snapshot::bench::DECRYPT.start();
     let err = || Self::decrypt_error(name);
     let bytes = STANDARD
       .decode(value.strip_prefix(ENCRYPTED).ok_or_else(err)?)

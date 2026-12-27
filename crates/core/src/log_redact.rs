@@ -236,6 +236,8 @@ pub fn collect_values(
   secrets: &BTreeMap<String, String>,
   accounts: &[db::AccountRow],
 ) -> Result<Arc<Vec<String>>, ApiError> {
+  #[cfg(test)]
+  let sql = crate::snapshot::bench::SQL.start();
   let passwords =
     db::service_values(conn, key, BTreeMap::new(), None)?
       .into_iter()
@@ -244,6 +246,8 @@ pub fn collect_values(
       });
   let tasks = crate::tasks::load_rows(conn)?;
   let previous = db::previous_secrets(conn, key, db::now_ms())?;
+  #[cfg(test)]
+  drop(sql);
   Ok(Arc::new(collect(
     secrets,
     &previous,
