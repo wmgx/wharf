@@ -180,7 +180,7 @@ pub(super) async fn tick(
         let (id, _) = insert_run_at(
           state,
           &key,
-          TaskStatus::Failed,
+          (TaskStatus::Failed, ""),
           "catch_up",
           missed.timestamp_millis(),
           Some((&service, Some(&identity.instance_id))),
@@ -300,7 +300,7 @@ async fn execute(
     let (id, _) = insert_run_at(
       state,
       &key,
-      *status,
+      (*status, ""),
       trigger,
       due.timestamp_millis(),
       Some((service, Some(&identity.instance_id))),
@@ -314,7 +314,7 @@ async fn execute(
   let (id, _) = insert_run_at(
     state,
     &key,
-    TaskStatus::Running,
+    (TaskStatus::Running, ""),
     trigger,
     due.timestamp_millis(),
     Some((service, Some(&identity.instance_id))),

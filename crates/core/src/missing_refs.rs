@@ -76,7 +76,7 @@ pub(crate) fn task_texts(
       v.as_array()
         .map_or(std::slice::from_ref(v), Vec::as_slice)
         .iter()
-        .filter_map(|item| {
+        .filter_map(move |item| {
           item.as_str().map(|s| (format!("args.{k}"), s))
         })
     }))
