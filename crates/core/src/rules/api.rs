@@ -204,11 +204,7 @@ async fn scoped_tasks(
       .await?
       .into_iter()
       .filter_map(|(name, spec, _)| {
-        if let wharf_api_types::view::TaskKind::Exec {
-          service, ..
-        } = spec.how
-          && allowed.contains(&service)
-        {
+        if spec.how.service().is_some_and(|s| allowed.contains(s)) {
           Some(name)
         } else {
           None

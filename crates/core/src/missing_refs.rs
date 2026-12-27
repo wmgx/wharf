@@ -57,14 +57,29 @@ pub(crate) fn task_texts(
       (command.as_deref(), Some(env))
     }
     TaskKind::Script { env, .. } => (None, Some(env)),
-    TaskKind::Ping { .. } => (None, None),
+    TaskKind::Ping { .. } | TaskKind::Action { .. } => (None, None),
   };
-  command.map(|t| ("command".into(), t)).into_iter().chain(
-    env
-      .into_iter()
-      .flatten()
-      .map(|(k, v)| (format!("env.{k}"), v.as_str())),
-  )
+  let args = match task {
+    TaskKind::Action { args, .. } => Some(args),
+    _ => None,
+  };
+  command
+    .map(|t| ("command".into(), t))
+    .into_iter()
+    .chain(
+      env
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (format!("env.{k}"), v.as_str())),
+    )
+    .chain(args.into_iter().flatten().flat_map(|(k, v)| {
+      v.as_array()
+        .map_or(std::slice::from_ref(v), Vec::as_slice)
+        .iter()
+        .filter_map(move |item| {
+          item.as_str().map(|s| (format!("args.{k}"), s))
+        })
+    }))
 }
 
 fn hit(kind: &str, target: &str, source: &str) -> MissingRef {

@@ -440,8 +440,15 @@ impl<'a> AlertFilterIndex<'a> {
       }
     }
     for (name, spec, _) in crate::tasks::load_rows(c)? {
-      if server.is_some_and(|srv| spec.server == srv)
-        || matches!(spec.how, wharf_api_types::view::TaskKind::Exec { service, .. } if index.services.contains(&service))
+      if (server.is_some_and(|srv| spec.server == srv)
+        && !matches!(
+          spec.how,
+          wharf_api_types::view::TaskKind::Action { .. }
+        ))
+        || spec
+          .how
+          .service()
+          .is_some_and(|s| index.services.contains(s))
       {
         index.tasks.insert(name);
       }

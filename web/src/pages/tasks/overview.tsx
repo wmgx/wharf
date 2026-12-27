@@ -2,10 +2,12 @@ import { Link } from "react-router-dom";
 import { usePoll } from "@/api";
 import { CodeBlock, CopyButton, SectionTitle, StatusBadge } from "@/components/common";
 import { Facts, Panel, Row, Rows } from "@/components/kit";
+import { Tag } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { actionEffectLabel } from "@/lib/serviceActions";
 import type { TaskRunView, TaskView } from "@/types";
-import { KIND, STATUS, cronText, where } from "./model";
+import { KIND, cronText, runStatusDisplay, targetServer, where } from "./model";
 
 export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns: () => void; onSettings?: () => void }) {
   const { data } = usePoll<TaskRunView[]>(
@@ -27,6 +29,7 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
   const peaks = recent.flatMap((r) => (r.mem_peak == null ? [] : [r.mem_peak]));
   const triggers: Record<string, string> = {
     schedule: "定时",
+    catch_up: "补跑",
     scheduled: "定时",
     manual: "手动",
     hook: "网址",
@@ -34,10 +37,27 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
     late: "迟到",
   };
   const friendly = cronText(s.schedule);
+  const effect = task.action_effect && actionEffectLabel(task.action_effect);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
       <div className="lg:col-span-2 min-w-0 space-y-4">
+        {s.kind === "action" && (
+          <Panel className="p-4 space-y-3">
+            <h2 className="text-title font-semibold">服务动作</h2>
+            <Facts className="break-all" items={[
+              ["服务", <Link className="hover:underline" to={`/services/${encodeURIComponent(s.service)}`}>{s.service}</Link>],
+              ["动作", <span className="flex flex-wrap items-center gap-2">
+                <span className="font-mono">{s.action}</span>
+                {effect && <Tag tone={effect.tone}>{effect.text}</Tag>}
+              </span>],
+              ["参数", Object.keys(s.args ?? {}).length ? Object.entries(s.args ?? {}).map(([key, value]) => (
+                <div key={key} className="font-mono">{key} = {Array.isArray(value) ? value.join("、") : value}</div>
+              )) : "无"],
+              ["推送返回字段", s.notify_fields?.join("、") || "无"],
+            ]} />
+          </Panel>
+        )}
         {s.kind === "ping" && task.ping_url && (
           <Panel className="grid gap-2 p-4">
             <h2 className="text-title font-semibold">报到地址</h2>
@@ -67,7 +87,7 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
             )}
           </Panel>
         )}
-        {((s.kind === "script" && (s.code || s.deps)) || (s.kind !== "ping" && s.kind !== "script" && s.command)) && (
+        {((s.kind === "script" && (s.code || s.deps)) || ("command" in s && s.command)) && (
           <Panel className="p-4 space-y-3">
             <h2 className="text-title font-semibold">{s.kind === "script" ? "脚本内容" : "执行命令"}</h2>
             {s.kind === "script" && s.deps && (
@@ -107,7 +127,9 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
             <Rows>
               {data.slice(0, 5).map((r) => (
                 <Row key={r.id} onClick={onRuns}>
-                  <StatusBadge tone={STATUS[r.status][0]}>{STATUS[r.status][1]}</StatusBadge>
+                  <StatusBadge tone={runStatusDisplay(task, r.status, r.output)[0]}>
+                    {runStatusDisplay(task, r.status, r.output)[1]}
+                  </StatusBadge>
                   <span>{new Date(r.started_at).toLocaleString("zh-CN")}</span>
                   <span className="text-xs text-muted-foreground">
                     {r.ended_at
@@ -166,7 +188,7 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
             {(
               [
                 ["形式", KIND[s.kind]],
-                ["在哪", where(task)],
+                ["在哪", s.kind === "action" ? targetServer(task) : where(task)],
                 [
                   "时间",
                   !s.schedule ? (
@@ -184,7 +206,7 @@ export function Overview({ task, onRuns, onSettings }: { task: TaskView; onRuns:
                   !s.enabled ? "—" : task.next_at ? new Date(task.next_at).toLocaleString("zh-CN") : "—",
                 ],
                 ["超时", s.kind === "ping" ? `宽限 ${s.grace_mins} 分钟` : `${s.timeout_secs} 秒`],
-                ["失败时通知", s.notify ? "是" : "否"],
+                [s.kind === "action" ? "通知" : "失败时通知", s.notify ? "是" : "否"],
                 ...(s.kind === "exec"
                   ? ([["服务", <Link to={`/services/${encodeURIComponent(s.service)}`} className="hover:underline">{s.service}</Link>]] as const)
                   : []),

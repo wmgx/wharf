@@ -42,7 +42,7 @@ function headers(json: boolean): HeadersInit {
 
 async function request<T>(
   method: string,
-  path: string,
+  path: string | Request,
   body?: unknown,
   init?: { signal?: AbortSignal; cache?: RequestCache },
 ): Promise<T> {
@@ -106,6 +106,13 @@ export const api = {
     request<{ run_id: string }>("POST", `/api/runs/${id}/retry`, {}),
   cancelRun: (id: string) =>
     request<unknown>("POST", `/api/runs/${id}/cancel`, {}),
+  runTask: (name: string, confirmedWrite = false) => {
+    const path = `/api/tasks/${encodeURIComponent(name)}/run`;
+    const target = new Request(confirmedWrite ? path : path + "?read_only=true", {
+      cache: "no-store", redirect: "error",
+    });
+    return request<{ status: string }>("POST", target, {}, { signal: AbortSignal.timeout(30000) });
+  },
   armed: () => request<ArmedApplyView | null>("GET", "/api/apply/armed"),
   confirmArmed: (run_id?: string) =>
     request<unknown>("POST", "/api/apply/confirm", run_id ? { run_id } : {}),

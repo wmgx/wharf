@@ -15,7 +15,7 @@ import {
 } from "@/lib/serviceActions";
 import type { ActionArg, ActionInfo } from "@/types";
 
-function ArgInput({ name, arg, value, onChange }: {
+export function ArgInput({ name, arg, value, onChange }: {
   name: string;
   arg: ActionArg;
   value: string;

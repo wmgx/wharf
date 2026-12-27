@@ -125,10 +125,7 @@ pub(crate) async fn compute(
     if !spec.enabled || spec.schedule.is_empty() {
       continue;
     }
-    let service_owner = match &spec.how {
-      TaskKind::Exec { service, .. } => Some(service.as_str()),
-      _ => None,
-    };
+    let service_owner = spec.how.service();
     if let Some(allowed) = allowed_services
       && service_owner.is_none_or(|svc| !allowed.contains(svc))
     {

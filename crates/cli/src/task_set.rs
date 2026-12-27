@@ -32,6 +32,18 @@ pub struct SetArgs {
   no_catch_up: bool,
   #[arg(long)]
   service: Option<String>,
+  /// 新增或替换动作参数 名=值，同名可重复。
+  #[arg(long)]
+  arg: Vec<String>,
+  /// 清空现有动作参数，再应用 --arg。
+  #[arg(long)]
+  clear_args: bool,
+  /// 替换推送字段列表，可重复。
+  #[arg(long)]
+  notify_field: Vec<String>,
+  /// 清空推送字段列表。
+  #[arg(long, conflicts_with = "notify_field")]
+  clear_notify_fields: bool,
   #[arg(long)]
   container: Option<String>,
   #[arg(long, conflicts_with = "container")]
@@ -106,14 +118,14 @@ pub struct SetArgs {
 impl SetArgs {
   fn edits(
     &self,
-  ) -> [(bool, &'static str, &'static [&'static str]); 32] {
+  ) -> [(bool, &'static str, &'static [&'static str]); 34] {
     [
       (self.schedule.is_some(), "--schedule", &[]),
       (self.use_egress || self.no_use_egress, "--use-egress", &[]),
       (
         self.clear_schedule,
         "--clear-schedule",
-        &["脚本", "容器内", "一次性容器", "宿主机"],
+        &["脚本", "容器内", "一次性容器", "宿主机", "服务动作"],
       ),
       (self.server.is_some(), "--server", &[]),
       (self.timeout.is_some(), "--timeout", &[]),
@@ -122,7 +134,7 @@ impl SetArgs {
       (
         self.skip_if_stopped.is_some(),
         "--skip-if-stopped",
-        &["容器内"],
+        &["容器内", "服务动作"],
       ),
       (
         self.catch_up.is_some() || self.no_catch_up,
@@ -130,6 +142,16 @@ impl SetArgs {
         &[],
       ),
       (self.service.is_some(), "--service", &["容器内"]),
+      (
+        !self.arg.is_empty() || self.clear_args,
+        "--arg/--clear-args",
+        &["服务动作"],
+      ),
+      (
+        !self.notify_field.is_empty() || self.clear_notify_fields,
+        "--notify-field/--clear-notify-fields",
+        &["服务动作"],
+      ),
       (
         self.container.is_some() || self.clear_container,
         "--container/--clear-container",
@@ -306,6 +328,19 @@ fn apply_task_set(
   let new_command = (!args.command.is_empty())
     .then(|| super::shell_join(&args.command));
   match &mut spec.how {
+    TaskKind::Action {
+      args: current,
+      notify_fields,
+      ..
+    } => {
+      if args.clear_args {
+        current.clear();
+      }
+      current.extend(super::action_args(&args.arg, args.dry_run)?);
+      if args.clear_notify_fields || !args.notify_field.is_empty() {
+        notify_fields.clone_from(&args.notify_field);
+      }
+    }
     TaskKind::Exec {
       service,
       container,
@@ -410,8 +445,14 @@ pub(super) async fn set(
   if !has_edits {
     super::show(&task, false, j);
     if !j {
+      let timeout =
+        if matches!(task.spec.how, TaskKind::Action { .. }) {
+          30
+        } else {
+          300
+        };
       println!(
-        "提示：不带参数为只读查看。修改示例：wharf ops task set {} --timeout 300",
+        "提示：不带参数为只读查看。修改示例：wharf ops task set {} --timeout {timeout}",
         args.name
       );
     }

@@ -104,7 +104,7 @@ wharf ops core logs --since 1h --errors --json
 后台体检会从其他服务器复核连接失败，只有控制面不通时看 `probe_vantage`，同入口至少三个域名同时故障或恢复会合并推送。服务器恢复后有十分钟宽限，分散扫描导致的 401/403 默认进每日汇总，`ops task add/set --notify-after 1..10` 可调整连续失败次数（间隔不超过十五分钟默认三次，其余一次，手动运行不计）。
 
 ## 按需查命令
-
+- 定时跑服务动作用 `wharf ops task add quota --action app/usage --arg 'id=[[USER_ID]]' --notify-field remaining --schedule '0 9 * * *' --json`。只支持非文件动作，需要 `apply` 和 `use`。密钥只传引用。`--notify-field` 可重复，选字段后每次定时成功都推送脱敏值。用 `ops task set` 的 `--clear-args`、`--clear-notify-fields` 清空。写动作创建、修改和手动运行另需 `admin`，禁止补跑，结果未知时先核实，别自动重发。
 - 要使用服务本身的功能，先跑 `wharf x`，再用 `wharf x <服务>` 看动作和默认值，用 `wharf x <服务> <动作> --help` 看参数。上传时给文件参数传本机文件路径，下载默认用应用文件名，`-o <路径>` 指定保存位置，`-o -` 写到标准输出，覆盖已有文件需加 `--force`。写动作直接生效，先核对并取得授权。只选 `use` 的令牌只能调用动作，不附带 `read`；`admin` 已包含 `use`，`exec` 不包含。动作能取到所绑定面板里任意用户的连接地址，保护好结果，不要公开或缓存。
 - 用 `wharf commands <前缀>` 查参数和权限，尽量缩到相关命令；标有 `apply_args: true` 的命令共享顶层 `apply_args` 计划参数。加 `--usable` 可按当前令牌筛选；单查一条命令用 `wharf schema <命令路径>` 更省上下文。
 - 用 `wharf schema service deploy` 查命令完整说明，用 `wharf schema service_view --paths --json` 查返回字段。类型与命令同名时，查命令用 `wharf schema --command plan`。

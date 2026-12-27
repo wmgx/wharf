@@ -5174,6 +5174,12 @@ export interface TaskArtifact {
 }
 
 export type TaskKind = {
+  action: string;
+  args?: Record<string, unknown>;
+  kind: "action";
+  notify_fields?: string[];
+  service: string;
+} | {
   command: string;
   /**
    * compose 服务名，服务只有一个容器时不用填。
@@ -5235,6 +5241,12 @@ export interface TaskRunView {
  * 定时任务。名字全局唯一。
  */
 export type TaskSpec = ({
+  action: string;
+  args?: Record<string, unknown>;
+  kind: "action";
+  notify_fields?: string[];
+  service: string;
+} | {
   command: string;
   /**
    * compose 服务名，服务只有一个容器时不用填。
@@ -5311,6 +5323,8 @@ export type TaskSpec = ({
 export type TaskStatus = "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "cancelled";
 
 export interface TaskView {
+  action_effect?: Effect | null;
+  action_issue?: string | null;
   data_bytes?: number | null;
   /**
    * 实际采用的连续失败次数。

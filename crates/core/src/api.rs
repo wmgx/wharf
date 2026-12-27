@@ -1169,6 +1169,8 @@ async fn security_headers(
   // 放在鉴权、换机冻结和请求解析之外，拒绝请求时也不缓存。
   let path = req.uri().path();
   let action = path == "/api/actions"
+    || path == "/api/tasks"
+    || path.starts_with("/api/tasks/")
     || path.starts_with("/api/services/")
       && (path.ends_with("/actions") || path.contains("/actions/"));
   let mut res = next.run(req).await;
@@ -1845,11 +1847,7 @@ pub(crate) fn server_references(
 ) -> Result<Vec<String>, ApiError> {
   let mut used = server_config_references(c, world, name)?;
   for (task_name, spec, _) in crate::tasks::load_rows(c)? {
-    if !matches!(
-      spec.how,
-      wharf_api_types::view::TaskKind::Exec { .. }
-    ) && spec.server == name
-    {
+    if spec.how.service().is_none() && spec.server == name {
       used.push(format!("定时任务 {task_name}"));
     }
   }
@@ -4505,6 +4503,7 @@ async fn cancel_run(
 async fn export(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  headers: axum::http::HeaderMap,
 ) -> ApiResult<Fleet> {
   auth.require(Perm::Read)?;
   let snap = snapshot::load(&s.db).await?;
@@ -4513,6 +4512,7 @@ async fn export(
   if let Some(allowed) = &auth.services {
     crate::scope_filter::filter_export(allowed, &mut fleet);
   }
+  crate::tasks::check_cli(&headers, fleet.tasks.values())?;
   Ok(Json(fleet))
 }
 

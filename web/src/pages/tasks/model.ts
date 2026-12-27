@@ -4,7 +4,17 @@ import type { TaskStatus, TaskView } from "@/types";
 export const STATUS: Record<TaskStatus, [Tone, string]> = {
   running: ["warn", "运行中"], succeeded: ["ok", "成功"], failed: ["bad", "失败"], timed_out: ["bad", "超时"], skipped: ["idle", "跳过"], cancelled: ["idle", "已取消"],
 };
-export const KIND = { exec: "在服务里执行", container: "一次性容器", host: "宿主机命令", ping: "外部报到", script: "脚本" } as const;
+export const KIND = { exec: "在服务里执行", action: "服务动作", container: "一次性容器", host: "宿主机命令", ping: "外部报到", script: "脚本" } as const;
+
+export function writeAction(task: TaskView) {
+  return task.spec.kind === "action" && task.action_effect !== "read";
+}
+
+export function runStatusDisplay(task: TaskView, status: TaskStatus, output = ""): [Tone, string] {
+  // 清单后来改成只读时，过去的写入仍可能已经生效。
+  const uncertain = task.spec.kind === "action" && (writeAction(task) || output.includes("结果未知"));
+  return status === "timed_out" && uncertain ? ["warn", "结果未知"] : STATUS[status];
+}
 
 export function cronText(expr: string): string | null {
   if (!expr.trim()) return "不定时";
@@ -32,5 +42,6 @@ export function targetServer(task: TaskView): string {
 
 export function where(task: TaskView): string {
   const server = targetServer(task);
+  if (task.spec.kind === "action") return `${server} · ${task.spec.service} / ${task.spec.action}`;
   return task.spec.kind === "exec" ? `${server} · ${task.spec.service}` : server;
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { ApiError, usePoll } from "@/api";
 import { useActions } from "@/components/actions";
-import { ErrorNote, StatusBadge } from "@/components/common";
+import { ErrorNote, Notice, StatusBadge } from "@/components/common";
 import { BackLink, EmptyState } from "@/components/EmptyState";
 import { OpBar, taskOps } from "@/components/ops";
 import { useTab } from "@/components/page-tabs";
@@ -12,7 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShell } from "@/store/shell-store";
 import type { TaskView } from "@/types";
-import { KIND, STATUS } from "./model";
+import { KIND, runStatusDisplay } from "./model";
 import { TaskForm, type TaskFormHandle } from "./form";
 import { Overview } from "./overview";
 import { Runs } from "./runs";
@@ -79,7 +79,7 @@ export function TaskDetail() {
   }
 
   const task = data;
-  const runStatus = task.last ? STATUS[task.last.status] : null;
+  const runStatus = task.last ? runStatusDisplay(task, task.last.status, task.last.output) : null;
 
   return (
     <div className="space-y-4">
@@ -138,6 +138,7 @@ export function TaskDetail() {
           </TabsList>
         </Tabs>
       </StickyHead>
+      {task.action_issue && <Notice kind="warn">{task.action_issue}</Notice>}
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as (typeof TABS)[number])}>
         <TabsContent value="overview" className="mt-0">

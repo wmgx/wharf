@@ -2205,6 +2205,15 @@ fn yes() -> bool {
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskKind {
+  /// 由控制面调用服务动作，参数中的密钥只保存引用。
+  Action {
+    service: String,
+    action: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    args: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notify_fields: Vec<String>,
+  },
   /// 在服务的容器里执行命令。
   Exec {
     service: String,
@@ -2269,6 +2278,17 @@ pub enum ScriptRuntime {
   Shell,
 }
 
+impl TaskKind {
+  pub fn service(&self) -> Option<&str> {
+    match self {
+      Self::Exec { service, .. } | Self::Action { service, .. } => {
+        Some(service)
+      }
+      _ => None,
+    }
+  }
+}
+
 fn default_grace() -> u32 {
   60
 }
@@ -2329,6 +2349,10 @@ pub struct TaskRunView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TaskView {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub action_effect: Option<crate::service_actions::Effect>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub action_issue: Option<String>,
   /// 实际采用的连续失败次数。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub effective_notify_after: Option<u8>,

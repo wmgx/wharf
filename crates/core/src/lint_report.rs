@@ -128,15 +128,15 @@ fn check_all(
     });
   };
   for (name, spec, _) in &rows.tasks {
-    match &spec.how {
-      TaskKind::Exec { service, .. } if visible(service) => {}
-      TaskKind::Exec { .. } => continue,
+    match spec.how.service() {
+      Some(service) if visible(service) => {}
+      Some(_) => continue,
       _ if global => {}
       _ => continue,
     }
     let subject = format!("task/{name}");
     let remove = format!("wharf ops task rm {name}");
-    if !matches!(&spec.how, TaskKind::Exec { .. })
+    if spec.how.service().is_none()
       && !world.servers.contains_key(&spec.server)
     {
       add(
@@ -145,6 +145,19 @@ fn check_all(
         subject.clone(),
         "任务的服务器不存在".into(),
         remove.clone(),
+      );
+    }
+    if matches!(spec.how, TaskKind::Action { .. })
+      && let Err(error) = crate::service_actions::scheduled::validate(
+        name, spec, snap, true,
+      )
+    {
+      add(
+        "invalid_task_action",
+        Error,
+        subject.clone(),
+        error.message,
+        format!("wharf ops task show {name}"),
       );
     }
     if let TaskKind::Exec {

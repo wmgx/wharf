@@ -50,8 +50,11 @@ async fn fetch(
   let spec = super::load_one(s, &name).await;
   if let Some(allowed) = &auth.services {
     match &spec {
-      Ok(spec) if matches!(&spec.how, TaskKind::Exec { service, .. } if allowed.contains(service)) =>
-        {}
+      Ok(spec)
+        if spec
+          .how
+          .service()
+          .is_some_and(|s| allowed.contains(s)) => {}
       Err(error)
         if error.code != wharf_api_types::ErrorCode::NotFound =>
       {

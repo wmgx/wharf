@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use wharf_api_types::{
   agent::OomEvent,
-  view::{Issue, IssueLevel, IssueSubject, TaskKind, TaskSpec},
+  view::{Issue, IssueLevel, IssueSubject, TaskSpec},
 };
 
 use crate::{metrics, rules, snapshot, state::AppState};
@@ -150,7 +150,7 @@ async fn server_tasks(
       let mut out = BTreeSet::new();
       for row in rows.flatten() {
         if let Ok(spec) = serde_json::from_str::<TaskSpec>(&row.1)
-          && !matches!(spec.how, TaskKind::Exec { .. })
+          && spec.how.service().is_none()
           && spec.server == server
         {
           out.insert(row.0);

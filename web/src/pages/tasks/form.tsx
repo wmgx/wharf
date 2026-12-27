@@ -7,9 +7,10 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { Trash2Icon } from "lucide-react";
+import { PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { ArgInput } from "@/components/ActionRunDialog";
 import { AnchorSettingsLayout, FORM_SECTION } from "@/components/AnchorSettingsLayout";
 import { AppSelect } from "@/components/AppSelect";
 import { CodeBlock } from "@/components/CodeHighlight";
@@ -27,6 +28,7 @@ import {
   toName,
 } from "@/components/fields";
 import { Panel } from "@/components/kit";
+import { SecretVarInput } from "@/components/SecretVarInput";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -34,20 +36,39 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { actionEffectLabel, sensitiveArg, sortedActionArgs } from "@/lib/serviceActions";
 import { cn } from "@/lib/utils";
 import { useStatus } from "@/status";
 import { runtimeLabels } from "./runtimes";
-import type { ScriptRuntime, TaskRuntime, TaskSpec, TaskView } from "@/types";
+import type { ActionCatalog, ScriptRuntime, TaskKind, TaskRuntime, TaskSpec, TaskView } from "@/types";
 import { KIND, cronText } from "./model";
 
 type Kind = TaskSpec["kind"];
-const DESCRIPTIONS: Record<Kind, string> = {
+const DESCRIPTIONS: Partial<Record<Kind, string>> = {
   exec: "使用已有服务的容器。",
   container: "用一个镜像起容器跑一次，跑完就删。",
   host: "直接在服务器上执行，要先在服务器设置里开启命令执行。",
   ping: "任务由外部执行，未按时报到时通知。",
   script: "直接写代码，在一次性容器里执行。",
 };
+
+type ActionTask = Extract<TaskKind, { kind: "action" }>;
+
+function actionDraft(s?: TaskSpec, service = ""): ActionTask {
+  if (s?.kind !== "action") return { kind: "action", service, action: "" };
+  return { kind: s.kind, service: s.service, action: s.action, args: s.args, notify_fields: s.notify_fields };
+}
+
+function actionArgs(draft: ActionTask) {
+  const args: NonNullable<ActionTask["args"]> = Object.create(null);
+  for (const [key, value] of Object.entries(draft.args ?? {})) {
+    if (Array.isArray(value)) {
+      const items = value.filter((v) => v !== "");
+      if (items.length) args[key] = items;
+    } else if (value !== "") args[key] = value;
+  }
+  return args;
+}
 
 export interface TaskFormHandle {
   save: () => void;
@@ -129,6 +150,19 @@ export const TaskForm = forwardRef<
   const [kind, setKind] = useState<Kind>(s?.kind ?? "exec");
   const [schedule, setSchedule] = useState(s?.schedule ?? "0 4 * * *");
   const [service, setService] = useState(s?.kind === "exec" ? s.service : (presetService ?? ""));
+  const [action, setAction] = useState(() => actionDraft(s, presetService));
+  const [skipStopped, setSkipStopped] = useState(!!s?.skip_if_stopped);
+  const [catchUp, setCatchUp] = useState(String(s?.catch_up_mins ?? ""));
+  const bindings = usePoll<{ name: string }[]>(kind === "action" ? "/api/actions" : null, 30000);
+  const catalog = usePoll<ActionCatalog>(
+    kind === "action" && action.service ? `/api/services/${encodeURIComponent(action.service)}/actions` : null,
+    30000,
+  );
+  const available: ActionCatalog["actions"] = catalog.data?.name === action.service ? catalog.data.actions : {};
+  const choices = Object.entries(available)
+    .filter(([, info]) => info.response !== "file" && !Object.values(info.args).some((arg) => arg.type === "file"));
+  const actionInfo = choices.find(([key]) => key === action.action)?.[1];
+  const notifyFields = action.notify_fields ?? [];
   const [container, setContainer] = useState(
     s?.kind === "exec" ? s.container ?? "" : "",
   );
@@ -163,7 +197,9 @@ export const TaskForm = forwardRef<
   const [mounts, setMounts] = useState(
     s?.kind === "container" ? (s.mounts ?? []).join("\n") : "",
   );
-  const [timeout, setTimeout_] = useState(String(s?.timeout_secs ?? 600));
+  const normalTimeout = useState(String(s?.timeout_secs ?? 600));
+  const actionTimeout = useState(String(s?.timeout_secs ?? 30));
+  const [timeout, setTimeout_] = kind === "action" ? actionTimeout : normalTimeout;
   const [enabled, setEnabled] = useState(s?.enabled ?? true);
   const [notify, setNotify] = useState(s?.notify ?? true);
   const [useEgress, setUseEgress] = useState(Boolean(s?.use_egress));
@@ -184,11 +220,24 @@ export const TaskForm = forwardRef<
 
   const services = status?.services ?? [];
   const clash = !task && taken.includes(name);
+  const manualOnly = (kind === "script" || kind === "action") && !schedule.trim();
   const validSchedule =
-    (kind === "script" && !schedule.trim()) ||
+    manualOnly ||
     schedule.trim().split(/\s+/).length === 5;
 
   const spec = useCallback((): TaskSpec => {
+    if (kind === "action") return {
+      ...action,
+      args: actionArgs(action),
+      notify_fields: action.notify_fields?.length ? action.notify_fields : undefined,
+      server: s?.kind === "action" && s.service === action.service ? s.server : "",
+      schedule: schedule.trim(),
+      timeout_secs: Number(timeout),
+      enabled,
+      notify,
+      skip_if_stopped: skipStopped || undefined,
+      catch_up_mins: Number(catchUp) || undefined,
+    };
     const base = {
       server,
       schedule: schedule.trim(),
@@ -245,6 +294,9 @@ export const TaskForm = forwardRef<
         .filter(Boolean),
     };
   }, [
+    action,
+    skipStopped,
+    catchUp,
     server,
     schedule,
     timeout,
@@ -278,6 +330,7 @@ export const TaskForm = forwardRef<
   const [initial] = useState(() => JSON.stringify(spec()));
   const currentJson = JSON.stringify(spec());
   const isDirty = Boolean(task) && currentJson !== initial;
+  const basicSection = kind === "action" ? "服务动作" : "命令与配置";
 
   const dirtySections = useMemo(() => {
     if (!task) return [];
@@ -287,6 +340,8 @@ export const TaskForm = forwardRef<
     if (
       cur.schedule !== baseSpec.schedule ||
       cur.timeout_secs !== baseSpec.timeout_secs ||
+      cur.catch_up_mins !== baseSpec.catch_up_mins ||
+      cur.skip_if_stopped !== baseSpec.skip_if_stopped ||
       (cur.kind === "ping" &&
         baseSpec.kind === "ping" &&
         cur.grace_mins !== baseSpec.grace_mins)
@@ -308,12 +363,14 @@ export const TaskForm = forwardRef<
       out.push("高级选项");
     }
     if (currentJson !== initial && out.length === 0) {
-      out.push("命令与配置");
+      out.push(basicSection);
     } else if (
       JSON.stringify({
         ...cur,
         schedule: baseSpec.schedule,
         timeout_secs: baseSpec.timeout_secs,
+        catch_up_mins: baseSpec.catch_up_mins,
+        skip_if_stopped: baseSpec.skip_if_stopped,
         enabled: baseSpec.enabled,
         notify: baseSpec.notify,
         use_egress: baseSpec.use_egress,
@@ -324,12 +381,12 @@ export const TaskForm = forwardRef<
         artifacts_max_mb: baseSpec.artifacts_max_mb,
         artifacts_keep: baseSpec.artifacts_keep,
       }) !== initial &&
-      !out.includes("命令与配置")
+      !out.includes(basicSection)
     ) {
-      out.unshift("命令与配置");
+      out.unshift(basicSection);
     }
     return out;
-  }, [task, initial, currentJson]);
+  }, [task, initial, currentJson, basicSection]);
 
   useEffect(() => {
     onDirtyChange?.(dirtySections);
@@ -341,6 +398,9 @@ export const TaskForm = forwardRef<
     setKind(s?.kind ?? "exec");
     setSchedule(s?.schedule ?? "0 4 * * *");
     setService(s?.kind === "exec" ? s.service : "");
+    setAction(actionDraft(s, presetService));
+    setSkipStopped(!!s?.skip_if_stopped);
+    setCatchUp(String(s?.catch_up_mins ?? ""));
     setContainer(s?.kind === "exec" ? s.container ?? "" : "");
     setImage(s?.kind === "container" ? s.image : "");
     setRuntime(s?.kind === "script" ? s.runtime : "python");
@@ -374,29 +434,33 @@ export const TaskForm = forwardRef<
     );
     setArtifactsKeep(s?.artifacts_keep != null ? String(s.artifacts_keep) : "");
     setError(null);
-  }, [defaultServer, s, task?.name]);
+  }, [defaultServer, s, task?.name, presetService, setTimeout_]);
 
   const ready =
     name &&
-    server &&
+    (kind === "action" || server) &&
     !clash &&
     validSchedule &&
-    (kind === "exec"
-      ? service && command.trim()
-      : kind === "host"
-        ? command.trim()
-        : kind === "ping"
-          ? Number(grace) > 0
-          : kind === "script"
-            ? code.trim()
-            : image.trim());
+    (kind === "action"
+      ? actionInfo && Number(timeout) >= 1 && Number(timeout) <= 30
+      : kind === "exec"
+        ? service && command.trim()
+        : kind === "host"
+          ? command.trim()
+          : kind === "ping"
+            ? Number(grace) > 0
+            : kind === "script"
+              ? code.trim()
+              : image.trim());
 
   const save = useCallback(async () => {
     if (!ready || saving) return;
     setSaving(true);
     setError(null);
     try {
-      await api.put(`/api/tasks/${encodeURIComponent(name)}`, spec());
+      const body = spec();
+      if (body.kind === "action" && actionInfo?.effect === "write") delete body.catch_up_mins;
+      await api.put(`/api/tasks/${encodeURIComponent(name)}`, body);
       toast.success("已保存");
       onSaved(name);
     } catch (e) {
@@ -404,7 +468,7 @@ export const TaskForm = forwardRef<
     } finally {
       setSaving(false);
     }
-  }, [name, onSaved, ready, saving, spec]);
+  }, [actionInfo, name, onSaved, ready, saving, spec]);
 
   useImperativeHandle(
     ref,
@@ -431,7 +495,7 @@ export const TaskForm = forwardRef<
   }, [task, active]);
 
   const topTools =
-    task && active && toolsEl
+    task && kind !== "action" && active && toolsEl
       ? createPortal(
           <Segmented
             value={viewMode}
@@ -471,7 +535,7 @@ export const TaskForm = forwardRef<
             ))}
           </div>
         )}
-        {!task && (
+        {!task && DESCRIPTIONS[kind] && (
           <span className="text-xs text-muted-foreground">
             {DESCRIPTIONS[kind]}
           </span>
@@ -491,7 +555,7 @@ export const TaskForm = forwardRef<
             className={monoInput}
           />
         </Field>
-        {kind !== "exec" && (
+        {kind !== "exec" && kind !== "action" && (
           <Field label="服务器" htmlFor="task-server">
             <Picker
               id="task-server"
@@ -511,7 +575,119 @@ export const TaskForm = forwardRef<
             />
           </Field>
         )}
+        {kind === "action" && (
+          <Field label="服务" htmlFor="task-service">
+            <AppSelect
+              id="task-service"
+              ariaLabel="服务"
+              className="w-full"
+              value={action.service}
+              disabled={!bindings.data?.length}
+              placeholder={bindings.data?.length === 0 ? "暂无已绑定动作的服务" : "请选择"}
+              options={(bindings.data ?? []).map(({ name }) => ({ value: name, label: name }))}
+              onValueChange={(value) => {
+                if (value !== action.service) {
+                  setAction(actionDraft(undefined, value));
+                  setCatchUp("");
+                }
+              }}
+            />
+            <ErrorNote error={bindings.error} />
+          </Field>
+        )}
       </div>
+      {kind === "action" && (
+        <>
+          <Field label="动作" htmlFor="task-action" help={actionInfo?.about}>
+            <AppSelect
+              id="task-action"
+              ariaLabel="动作"
+              className="w-full"
+              value={action.action}
+              disabled={!choices.length}
+              placeholder={catalog.data && !choices.length ? "暂无可用动作" : "请选择"}
+              options={choices.map(([value, info]) => ({
+                value, label: value, hint: actionEffectLabel(info.effect).text,
+              }))}
+              onValueChange={(value) => {
+                if (value !== action.action) {
+                  setAction({ kind, service: action.service, action: value });
+                  setCatchUp("");
+                }
+              }}
+            />
+            <ErrorNote error={catalog.error} />
+          </Field>
+          {actionInfo && sortedActionArgs(actionInfo.args).map(({ name, required, about }) => {
+            const arg = actionInfo.args[name];
+            const raw = action.args && Object.hasOwn(action.args, name) ? action.args[name] : undefined;
+            const values = Array.isArray(raw) ? raw : [raw ?? ""];
+            const replace = (next: (string | number)[]) =>
+              setAction({ ...action, args: { ...action.args, [name]: arg.repeat ? next : next[0] } });
+            return (
+              <Field
+                key={name}
+                label={<><span className="font-mono break-all">{name}</span>
+                  {required && arg.default == null && <span className="text-primary">必填</span>}
+                </>}
+                help={about}
+                note={arg.repeat && (
+                  <Button variant="ghost" size="sm" onClick={() => replace([...values, ""])}>
+                    <PlusIcon className="size-3.5" />添加
+                  </Button>
+                )}
+              >
+                {values.map((value, index) => {
+                  const change = (v: string) => replace(values.map((x, i) => i === index ? v : x));
+                  return (
+                    <div key={index} className="flex items-center gap-2">
+                      {arg.type === "string" ? (
+                        <SecretVarInput ariaLabel={name} onlySecrets={sensitiveArg(name)} value={String(value)} onChange={change} />
+                      ) : (
+                        <ArgInput name={name} arg={arg} value={String(value)} onChange={change} />
+                      )}
+                      {arg.repeat && (
+                        <Button size="icon-sm" variant="ghost" aria-label="删除" onClick={() => replace(values.filter((_, i) => i !== index))}>
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </Field>
+            );
+          })}
+          {actionInfo && Object.keys(action.args ?? {}).filter((key) => !Object.hasOwn(actionInfo.args, key)).map((key) => (
+            <Line key={key} label={`已失效参数 ${key}`}>
+              <Button variant="outline" size="sm" onClick={() => {
+                const args = { ...action.args };
+                delete args[key];
+                setAction({ ...action, args });
+              }}>移除</Button>
+            </Line>
+          ))}
+          {actionInfo && (!!actionInfo.returns?.length || !!notifyFields.length) && (
+            <Field label="推送返回字段">
+              <div className="flex flex-wrap gap-4 text-sm">
+                {[...new Set([...(actionInfo.returns ?? []), ...notifyFields])].map((field) => (
+                  <label key={field} className="flex items-center gap-2 break-all">
+                    <Checkbox
+                      aria-label={field}
+                      checked={notifyFields.includes(field)}
+                      disabled={notifyFields.length >= 20 && !notifyFields.includes(field)}
+                      onCheckedChange={(checked) => setAction({
+                        ...action,
+                        notify_fields: checked ? [...notifyFields, field] : notifyFields.filter((f) => f !== field),
+                      })}
+                    />
+                    {field}
+                  </label>
+                ))}
+              </div>
+            </Field>
+          )}
+        </>
+      )}
       {kind === "exec" &&
         (services.find((v) => v.name === service)?.containers?.length ?? 0) >
           1 && (
@@ -606,7 +782,7 @@ export const TaskForm = forwardRef<
           )}
         </>
       )}
-      {kind !== "ping" && kind !== "script" && (
+      {kind !== "ping" && kind !== "script" && kind !== "action" && (
         <Field label="命令" htmlFor="task-command">
           <CodeEditor
             id="task-command"
@@ -644,6 +820,26 @@ export const TaskForm = forwardRef<
     </div>
   );
 
+  const actionOptions = kind === "action" && (
+    <>
+      <Line label="服务停用时跳过">
+        <Switch checked={skipStopped} onCheckedChange={setSkipStopped} aria-label="服务停用时跳过" />
+      </Line>
+      {actionInfo?.effect === "read" && (
+        <Line label="错过补跑（分钟）">
+          <Input
+            aria-label="错过补跑（分钟）"
+            inputMode="numeric"
+            className={cn(monoInput, "w-32 text-right")}
+            placeholder="不补跑"
+            value={catchUp}
+            onChange={(e) => setCatchUp(e.target.value.replace(/\D/g, ""))}
+          />
+        </Line>
+      )}
+    </>
+  );
+  const timeoutLabel = kind === "action" ? "超时（1–30 秒）" : "超时（秒）";
   const scheduleBlock = (
     <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_12rem]">
       <Field
@@ -651,7 +847,7 @@ export const TaskForm = forwardRef<
         htmlFor="task-schedule"
         note={
           <span className={validSchedule ? undefined : "text-destructive"}>
-            {kind === "script" && !schedule.trim()
+            {manualOnly
               ? "只手动运行"
               : validSchedule
                 ? `${cronText(schedule) ? `${cronText(schedule)} · ` : ""}北京时间`
@@ -690,7 +886,7 @@ export const TaskForm = forwardRef<
           />
         </Field>
       ) : (
-        <Field label="超时（秒）" htmlFor="task-timeout">
+        <Field label={timeoutLabel} htmlFor="task-timeout">
           <Input
             id="task-timeout"
             inputMode="numeric"
@@ -741,6 +937,7 @@ export const TaskForm = forwardRef<
         ? "__manual"
         : "__custom";
 
+    const basicTitle = kind === "action" ? "基本信息与动作" : "基本信息与命令";
     return (
       <>
         {topTools}
@@ -748,8 +945,8 @@ export const TaskForm = forwardRef<
           sections={[
             {
               id: "tsk-sec-basic",
-              label: "基本信息与命令",
-              dirty: dirtySections.includes("命令与配置"),
+              label: basicTitle,
+              dirty: dirtySections.includes(basicSection),
             },
             {
               id: "tsk-sec-when",
@@ -758,16 +955,16 @@ export const TaskForm = forwardRef<
                 dirtySections.includes("何时运行") ||
                 dirtySections.includes("运行开关"),
             },
-            {
+            ...(kind === "action" ? [] : [{
               id: "tsk-sec-result",
               label: "失败与通知",
               dirty: dirtySections.includes("高级选项"),
-            },
+            }]),
             ...(onDelete ? [{ id: "tsk-sec-danger", label: "危险操作" }] : []),
           ]}
         >
           <section id="tsk-sec-basic" className={FORM_SECTION}>
-            <SectionTitle>基本信息与命令</SectionTitle>
+            <SectionTitle>{basicTitle}</SectionTitle>
             <Panel className="divide-y text-body">
               <div className="p-5">{mainFields}</div>
               {kind === "script" && (
@@ -837,7 +1034,7 @@ export const TaskForm = forwardRef<
                   />
                 </Line>
               ) : (
-                <Line label="超时（秒）">
+                <Line label={timeoutLabel}>
                   <Input
                     id="task-timeout"
                     inputMode="numeric"
@@ -854,10 +1051,16 @@ export const TaskForm = forwardRef<
                   aria-label="启用"
                 />
               </Line>
+              {kind === "action" && (
+                <Line label="通知">
+                  <Switch checked={notify} onCheckedChange={setNotify} aria-label="通知" />
+                </Line>
+              )}
+              {actionOptions}
             </Panel>
           </section>
 
-          <section id="tsk-sec-result" className={FORM_SECTION}>
+          {kind !== "action" && <section id="tsk-sec-result" className={FORM_SECTION}>
             <SectionTitle>失败与通知</SectionTitle>
             <Panel className="divide-y text-body">
               <Line label="失败时通知">
@@ -933,7 +1136,7 @@ export const TaskForm = forwardRef<
                 />
               </Line>
             </Panel>
-          </section>
+          </section>}
 
           {onDelete && (
             <section id="tsk-sec-danger" className={FORM_SECTION}>
@@ -976,7 +1179,7 @@ export const TaskForm = forwardRef<
               )}
               <Button
                 type="button"
-                disabled={!ready || saving || !isDirty}
+                disabled={!ready || saving || (!isDirty && !(task.action_issue && actionInfo?.effect === "write"))}
                 onClick={() => void save()}
               >
                 {saving ? "保存中…" : "保存"}
@@ -1005,9 +1208,12 @@ export const TaskForm = forwardRef<
           </label>
           <label className="flex items-center gap-2">
             <Checkbox checked={notify} onCheckedChange={(v) => setNotify(!!v)} />
-            失败时通知
+            {kind === "action" ? "通知" : "失败时通知"}
           </label>
         </div>
+        {kind === "action" ? (
+          <Panel className="mt-3 divide-y text-body">{actionOptions}</Panel>
+        ) : <>
         <SectionTitle>高级选项</SectionTitle>
         <div className="grid gap-3 text-sm">
           <div className="flex flex-wrap gap-4">
@@ -1076,6 +1282,7 @@ export const TaskForm = forwardRef<
             </Field>
           </div>
         </div>
+        </>}
       </div>
       <div className="shrink-0 border-t px-5 py-3">
         <ErrorNote error={error} />

@@ -26,6 +26,7 @@ use wharf_api_types::{
     AgentOp, HostExecJob, ServiceDisk, TASK_DATA_PREFIX, TaskHow,
     TaskInput, TaskRunJob, TaskRunResult,
   },
+  service_actions::Effect,
   validate_name,
   view::{
     Issue, IssueLevel, IssueSubject, Perm, ScriptRuntime, TaskKind,
@@ -38,7 +39,9 @@ use crate::{
   auth::Auth,
   cron::{Cron, minute_floor},
   db::{self, now_ms, sql_err, to_time},
-  render, snapshot,
+  render,
+  service_actions::scheduled,
+  snapshot,
   state::AppState,
 };
 
@@ -46,6 +49,10 @@ pub(crate) mod restart_schedule;
 
 const TICK: Duration = Duration::from_secs(15);
 const KEEP_RUNS: i64 = 50;
+// 读写性质跟随本次运行，恢复时不能按已经变化的清单判断。
+const WRITING: &str = "正在执行写动作";
+const READING: &str = "正在执行只读动作";
+const UNKNOWN: &str = "控制面重启，结果未知，未自动重跑";
 const HOST_MAX: u64 = 600;
 const OTHER_MAX: u64 = 6 * 3600;
 const SLOW_MIN_DURATION_MS: i64 = 60_000;
@@ -237,9 +244,10 @@ async fn tick(
   {
     tracing::warn!("检查定时重启失败：{error}");
   }
-  let snap = if rows.iter().any(|(_, spec, _)| {
-    spec.enabled && matches!(spec.how, TaskKind::Exec { .. })
-  }) {
+  let snap = if rows
+    .iter()
+    .any(|(_, spec, _)| spec.enabled && spec.how.service().is_some())
+  {
     Some(snapshot::load(&state.db).await?)
   } else {
     None
@@ -283,9 +291,23 @@ async fn tick(
     let online = target
       .as_ref()
       .is_ok_and(|server| state.hub.is_online(server));
+    let action = matches!(spec.how, TaskKind::Action { .. });
+    let read = action
+      && snap
+        .as_ref()
+        .and_then(|s| scheduled::effect(&s.world, &spec.how))
+        == Some(Effect::Read);
     if until > after
-      && cron.next_after(after).is_some_and(|t| t <= until)
+      && let Some(due) =
+        cron.next_after(after).filter(|t| *t <= until)
     {
+      // 上轮可能在后续任务落库时失败。不能把已经执行的写动作再发一次。
+      if action
+        && !read
+        && (due < until || scheduled_since(state, &name, due).await?)
+      {
+        continue;
+      }
       if let Some(service) = stopped {
         record_skipped(
           state,
@@ -297,10 +319,17 @@ async fn tick(
         .await?;
         continue;
       }
-      if spec.catch_up_mins.is_none() || online || target.is_err() {
+      if spec.catch_up_mins.is_none()
+        || online
+        || target.is_err()
+        || (action && !read)
+      {
         start(state, &name, spec, "schedule", None).await?;
         continue;
       }
+    }
+    if action && !read {
+      continue;
     }
     let Some(window) = spec.catch_up_mins else {
       continue;
@@ -349,7 +378,7 @@ async fn tick(
           let (id, _) = insert_run_at(
             state,
             &name,
-            TaskStatus::Skipped,
+            (TaskStatus::Skipped, ""),
             "catch_up",
             due.timestamp_millis(),
             service,
@@ -378,7 +407,7 @@ async fn tick(
       let (id, _) = insert_run_at(
         state,
         &name,
-        TaskStatus::Failed,
+        (TaskStatus::Failed, ""),
         "catch_up",
         due.timestamp_millis(),
         service,
@@ -423,7 +452,7 @@ fn should_skip_stopped<'a>(
   world: &crate::world::World,
 ) -> Option<&'a str> {
   if spec.skip_if_stopped
-    && let TaskKind::Exec { service, .. } = &spec.how
+    && let Some(service) = spec.how.service()
     && world.services.get(service).is_some_and(|r| r.spec.stopped)
   {
     return Some(service);
@@ -493,11 +522,22 @@ pub(crate) async fn load(
 pub(crate) fn load_rows(
   c: &rusqlite::Connection,
 ) -> Result<Vec<(String, TaskSpec, i64)>, ApiError> {
+  query_rows(c, None)
+}
+
+fn query_rows<T: serde::de::DeserializeOwned>(
+  c: &rusqlite::Connection,
+  only: Option<&str>,
+) -> Result<Vec<(String, T, i64)>, ApiError> {
   let mut stmt = c
-    .prepare("SELECT name, spec, updated_at FROM tasks ORDER BY name")
+    .prepare(if only.is_some() {
+      "SELECT name, spec, updated_at FROM tasks WHERE name = ?1"
+    } else {
+      "SELECT name, spec, updated_at FROM tasks ORDER BY name"
+    })
     .map_err(sql_err)?;
   let rows = stmt
-    .query_map([], |r| {
+    .query_map(rusqlite::params_from_iter(only), |r| {
       Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
     })
     .map_err(sql_err)?;
@@ -520,21 +560,7 @@ async fn load_one_row(
   let name = name.to_string();
   state
     .db
-    .call(move |c| {
-      let row: Option<(String, i64)> = c
-        .query_row(
-          "SELECT spec, updated_at FROM tasks WHERE name = ?1",
-          [&name],
-          |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_err)?;
-      Ok(row.and_then(|(spec, updated)| {
-        serde_json::from_str(&spec)
-          .ok()
-          .map(|spec| (name, spec, updated))
-      }))
-    })
+    .call(move |c| Ok(query_rows(c, Some(&name))?.pop()))
     .await
 }
 
@@ -557,7 +583,8 @@ pub(crate) async fn notification_server(
 ) -> Option<String> {
   let spec = load_one(state, name).await.ok()?;
   match spec.how {
-    TaskKind::Exec { service, .. } => {
+    TaskKind::Exec { service, .. }
+    | TaskKind::Action { service, .. } => {
       let snap = snapshot::load_inner(&state.db).await.ok()?;
       exec_target(&snap, &service).ok().map(str::to_owned)
     }
@@ -609,9 +636,7 @@ fn run_service<'s>(
   spec: &'s TaskSpec,
   snap: &'s snapshot::Snapshot,
 ) -> Option<(&'s str, Option<&'s str>)> {
-  let TaskKind::Exec { service, .. } = &spec.how else {
-    return None;
-  };
+  let service = spec.how.service()?;
   Some((
     service,
     snap
@@ -633,9 +658,26 @@ async fn start_with_guard(
 ) -> Result<(i64, bool), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let service = run_service(&spec, &snap);
-  let target = service
-    .map_or(Ok(spec.server.as_str()), |(name, _)| {
-      exec_target(&snap, name)
+  let action = matches!(spec.how, TaskKind::Action { .. });
+  let effect = scheduled::effect(&snap.world, &spec.how);
+  if effect == Some(Effect::Write)
+    && (trigger == "catch_up" || request.read_only)
+  {
+    return Err(ApiError::invalid(
+      "写动作需要单独确认，不能批量运行或补跑",
+    ));
+  }
+  let target =
+    service.map_or(Ok(spec.server.as_str()), |(name, _)| {
+      if action {
+        // 动作失效须进入运行记录，不能按容器未部署直接跳过。
+        Ok(
+          snapshot::service_runtime_server(&snap, name)
+            .unwrap_or(&spec.server),
+        )
+      } else {
+        exec_target(&snap, name)
+      }
     });
   if !request.env.is_empty()
     && service.is_some()
@@ -670,7 +712,14 @@ async fn start_with_guard(
     let (id, guard) = insert_run_at(
       &state,
       &name,
-      status,
+      (
+        status,
+        match effect {
+          Some(Effect::Write) => WRITING,
+          Some(Effect::Read) => READING,
+          None => "",
+        },
+      ),
       &trigger,
       started_ms,
       run_service(&spec, &snap),
@@ -706,11 +755,12 @@ async fn start_with_guard(
       &cancel,
     )
     .await;
-    let (mut status, code, mut output) = if cancel.is_cancelled() {
-      (TaskStatus::Cancelled, None, "已手动取消".into())
-    } else {
-      (status, code, output)
-    };
+    let (mut status, code, mut output) =
+      if cancel.is_cancelled() && effect != Some(Effect::Write) {
+        (TaskStatus::Cancelled, None, "已手动取消".into())
+      } else {
+        (status, code, output)
+      };
     if status == TaskStatus::Succeeded
       && let Some(reason) = check_output_expectation(&spec, &output)
     {
@@ -733,7 +783,7 @@ async fn start_with_guard(
       Some(&spec.server),
     )
     .await;
-    if status == TaskStatus::Succeeded {
+    if status == TaskStatus::Succeeded && !action {
       let duration_ms = (ended_ms - started_ms).max(0);
       check_duration_spike(
         &state,
@@ -769,6 +819,9 @@ async fn start_with_guard(
 
 fn notify_after(spec: &TaskSpec) -> u8 {
   spec.notify_after.unwrap_or_else(|| {
+    if matches!(spec.how, TaskKind::Action { .. }) {
+      return 1;
+    }
     if Cron::parse(&spec.schedule).is_ok_and(|cron| cron.frequent()) {
       3
     } else {
@@ -827,6 +880,13 @@ pub(crate) async fn notify_result(
   {
     return;
   }
+  let unknown = status == TaskStatus::TimedOut
+    && (output == UNKNOWN || output.starts_with("结果未知"));
+  let label = if unknown {
+    "结果未知（超时或中断）"
+  } else {
+    status_text(status)
+  };
   let (ev_kind, ev_sev, ev_status, ev_title) = match status {
     TaskStatus::Succeeded => (
       "task.succeeded",
@@ -838,13 +898,13 @@ pub(crate) async fn notify_result(
       "task.timed_out",
       "error",
       "timed_out",
-      format!("定时任务 {name} {}", status_text(status)),
+      format!("定时任务 {name} {label}"),
     ),
     _ => (
       "task.failed",
       "error",
       "failed",
-      format!("定时任务 {name} {}", status_text(status)),
+      format!("定时任务 {name} {label}"),
     ),
   };
   crate::events::emit(
@@ -871,7 +931,7 @@ pub(crate) async fn notify_result(
       "SELECT spec, COALESCE(json_extract(spec, '$.enabled'), 1)
                 AND COALESCE(json_extract(spec, '$.notify'), 1)
        FROM tasks WHERE name = ?1
-        AND EXISTS (SELECT 1 FROM task_runs WHERE id = ?2 AND task = ?1 AND trigger != 'manual')",
+        AND EXISTS (SELECT 1 FROM task_runs WHERE id = ?2 AND task = ?1 AND (trigger != 'manual' OR json_extract(spec,'$.kind')='action'))",
       params![task, run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
     ).optional().map_err(sql_err)?;
     let Some((raw, notify)) = row else { return Ok(None) };
@@ -882,27 +942,33 @@ pub(crate) async fn notify_result(
     }
     let spec: TaskSpec = serde_json::from_str(&raw).map_err(db::json_err)?;
     let previous = db::setting(c, &key)?;
+    let action = if let TaskKind::Action { service, action, notify_fields, .. } = &spec.how {
+      Some((format!("服务 {service} · 动作 {action}"), !notify_fields.is_empty()))
+    } else { None };
+    let recovered = previous.as_deref() == Some("fail");
     if ok {
       db::set_setting(c, &key, None)?;
-      return Ok((previous.as_deref() == Some("fail")).then_some((spec.server, false)));
+      let push = recovered || action.as_ref().is_some_and(|(_, selected)| *selected);
+      return Ok(push.then_some((spec.server, false, action, recovered)));
     }
-    if previous.as_deref() == Some("fail")
-      || task_failure(c, &task, run_id, notify_after(&spec))?.is_none()
-    {
+    let immediate = action.is_some() && notify_after(&spec) == 1;
+    if !unknown && (recovered || !immediate && task_failure(c, &task, run_id, notify_after(&spec))?.is_none()) {
       return Ok(None);
     }
     // 运行编号只用于核对回执。未受理或中断的通知，下次失败仍可重试。
     let retry = previous.is_some_and(|v| v != "ok");
     db::set_setting(c, &key, Some(&run_id.to_string()))?;
-    Ok(Some((spec.server, retry)))
+    Ok(Some((spec.server, retry, action, false)))
   }).await;
-  let Ok(Some((server, retry))) = server else {
+  let Ok(Some((server, retry, action, recovered))) = server else {
     return;
   };
-  let title = if ok {
+  let title = if recovered {
     format!("定时任务 {name} 恢复正常")
+  } else if ok {
+    format!("定时任务 {name} 执行成功")
   } else {
-    format!("定时任务 {name} {}", status_text(status))
+    format!("定时任务 {name} {label}")
   };
   let delivered = crate::rules::task_notice(
     state,
@@ -911,11 +977,15 @@ pub(crate) async fn notify_result(
     retry,
     crate::notify::Event {
       title,
-      body: format!(
-        "服务器 {}\n{}",
-        target.unwrap_or(&server),
-        last_lines(output, 10)
-      ),
+      body: if let Some((caption, _)) = action {
+        format!("{caption}\n{output}")
+      } else {
+        format!(
+          "服务器 {}\n{}",
+          target.unwrap_or(&server),
+          last_lines(output, 10)
+        )
+      },
     },
   )
   .await;
@@ -1209,6 +1279,25 @@ async fn execute(
   Option<u64>,
   Option<artifacts::Stored>,
 ) {
+  if matches!(spec.how, TaskKind::Action { .. }) {
+    // 落库之后重新取清单。读写性质变化时，本次记录和确认都不再适用。
+    let result = match (
+      action_approval(state, name, spec).await,
+      snapshot::load(&state.db).await,
+    ) {
+      (Ok(admin), Ok(current))
+        if scheduled::effect(&current.world, &spec.how)
+          == scheduled::effect(&snap.world, &spec.how) =>
+      {
+        scheduled::invoke_scheduled(
+          state, name, spec, &current, admin, cancel,
+        )
+        .await
+      }
+      _ => (TaskStatus::Failed, "动作定义已变更或无法读取".into()),
+    };
+    return (result.0, None, result.1, None, None);
+  }
   if let Err(e) = crate::secret_policy::validate_task_restrictions(
     name,
     &spec.how,
@@ -1306,6 +1395,7 @@ fn effective_task_limits(
     )
   {
     let kind = match spec.how {
+      TaskKind::Action { .. } => "服务动作",
       TaskKind::Exec { .. } => "Exec",
       TaskKind::Host { .. } => "Host",
       _ => "外部报到",
@@ -1438,6 +1528,9 @@ async fn run_on_agent(
     );
   }
   let how = match &spec.how {
+    TaskKind::Action { .. } => {
+      return Err(ApiError::invalid("服务动作由控制面调用"));
+    }
     TaskKind::Ping { .. } => {
       return Err(ApiError::invalid("外部报到任务由别处运行"));
     }
@@ -1609,15 +1702,23 @@ pub(crate) async fn insert_run(
   trigger: &str,
   service: Option<(&str, Option<&str>)>,
 ) -> Result<i64, ApiError> {
-  insert_run_at(state, name, status, trigger, now_ms(), service, None)
-    .await
-    .map(|(id, _)| id)
+  insert_run_at(
+    state,
+    name,
+    (status, ""),
+    trigger,
+    now_ms(),
+    service,
+    None,
+  )
+  .await
+  .map(|(id, _)| id)
 }
 
 async fn insert_run_at(
   state: &AppState,
   name: &str,
-  status: TaskStatus,
+  (status, initial): (TaskStatus, &'static str),
   trigger: &str,
   started_at: i64,
   service: Option<(&str, Option<&str>)>,
@@ -1635,14 +1736,14 @@ async fn insert_run_at(
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
       tx.execute(
-        "INSERT INTO task_runs (task, status, trigger, started_at, service, service_instance_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![name, status, trigger, started_at, service, instance],
+        "INSERT INTO task_runs (task, status, trigger, started_at, service, service_instance_id, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![name, status, trigger, started_at, service, instance, initial],
       )
       .map_err(sql_err)?;
       let id = tx.last_insert_rowid();
       tx.execute(
-        "DELETE FROM task_runs WHERE task = ?1 AND id NOT IN (SELECT id FROM task_runs WHERE task = ?1 ORDER BY id DESC LIMIT ?2)",
-        params![name, KEEP_RUNS],
+        "DELETE FROM task_runs WHERE task = ?1 AND NOT (status='running' AND output=?3) AND id NOT IN (SELECT id FROM task_runs WHERE task = ?1 ORDER BY id DESC LIMIT ?2)",
+        params![name, KEEP_RUNS, WRITING],
       )
       .map_err(sql_err)?;
       tx.commit().map_err(sql_err)?;
@@ -1891,10 +1992,22 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
 
 /// 控制面启动时把上次没跑完的记录标成中断。
 pub async fn recover(state: &AppState) -> Result<(), ApiError> {
-  state
+  let interrupted = state
     .db
     .call(|c| {
-      c.execute(
+      let tx = c.transaction().map_err(sql_err)?;
+      let actions = {
+        let mut stmt = tx.prepare(
+          "UPDATE task_runs SET status = CASE WHEN output=?1 THEN 'timed_out' ELSE 'failed' END,
+           ended_at=?2, output=CASE WHEN output=?1 THEN ?3 ELSE '控制面重启，执行中断' END
+           WHERE status='running' AND trigger != 'ping' AND output IN (?1,?4)
+           RETURNING id, task, status, output"
+        ).map_err(sql_err)?;
+        stmt.query_map(params![WRITING,now_ms(),UNKNOWN,READING], |r| {
+          Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))
+        }).and_then(Iterator::collect::<Result<Vec<_>,_>>).map_err(sql_err)?
+      };
+      tx.execute(
         "UPDATE task_runs SET status = 'failed',
           output = CASE WHEN task LIKE '@restart/%' AND json_valid(output)
                         THEN json_set(output, '$.detail', '控制面重启，执行中断')
@@ -1902,9 +2015,15 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
           ended_at = ?1 WHERE status = 'running' AND trigger != 'ping'",
         params![now_ms()],
       )
-      .map_err(sql_err)
+      .map_err(sql_err)?;
+      tx.commit().map_err(sql_err)?;
+      Ok(actions)
     })
     .await?;
+  for (id, task, status, output) in interrupted {
+    notify_result(state, &task, id, dec(&status), &output, None)
+      .await;
+  }
   Ok(())
 }
 
@@ -1963,7 +2082,11 @@ fn validate(
   snap: &snapshot::Snapshot,
 ) -> Result<(), ApiError> {
   validate_name("task", name)?;
-  crate::secret_policy::validate_task(name, &spec.how)?;
+  if matches!(spec.how, TaskKind::Action { .. }) {
+    scheduled::validate(name, spec, snap, true)?;
+  } else {
+    crate::secret_policy::validate_task(name, &spec.how)?;
+  }
   let server = if let TaskKind::Exec { service, .. } = &spec.how {
     let row = snap.world.services.get(service).ok_or_else(|| {
       ApiError::not_found(format!("没有服务 {service}"))
@@ -2007,11 +2130,9 @@ fn validate(
       )?;
     }
   }
-  if spec.skip_if_stopped
-    && !matches!(spec.how, TaskKind::Exec { .. })
-  {
+  if spec.skip_if_stopped && spec.how.service().is_none() {
     return Err(ApiError::invalid(
-      "skip_if_stopped 仅适用于容器内执行（--exec）任务",
+      "skip_if_stopped 仅适用于容器内执行和服务动作任务",
     ));
   }
   if let Some(mins) = spec.catch_up_mins {
@@ -2050,6 +2171,7 @@ fn validate(
   }
   let blank = |s: &str| s.trim().is_empty();
   match &spec.how {
+    TaskKind::Action { .. } => {}
     TaskKind::Exec { command, .. } => {
       if blank(command) {
         return Err(ApiError::invalid("命令不能为空"));
@@ -2112,6 +2234,12 @@ pub(crate) fn need_perm(
   world: &crate::world::World,
   core_server: Option<&str>,
 ) -> Result<(), crate::api::AppError> {
+  if let TaskKind::Action { service, .. } = &spec.how {
+    auth.require(Perm::Apply)?;
+    auth.require(Perm::Use)?;
+    crate::token_scope::require_service(auth, service)?;
+    return Ok(());
+  }
   let target = crate::host_access::HostTarget::Task(spec);
   if crate::host_access::assess(target).required {
     return crate::host_access::require_with(
@@ -2131,6 +2259,23 @@ pub(crate) fn need_perm(
     auth.require(Perm::Exec)?;
   }
   Ok(())
+}
+
+// 限定服务的令牌只新增动作任务的写权限，保留原有的详情读取规则。
+fn need_change_perm(
+  auth: &Auth,
+  spec: &TaskSpec,
+  world: &crate::world::World,
+  core_server: Option<&str>,
+) -> Result<(), crate::api::AppError> {
+  if let Some(allowed) = &auth.services
+    && !matches!(spec.how, TaskKind::Action { .. })
+  {
+    return Err(
+      crate::token_scope::forbidden(&auth.name, allowed, "").into(),
+    );
+  }
+  need_perm(auth, spec, world, core_server)
 }
 
 fn run_view(r: &rusqlite::Row) -> rusqlite::Result<TaskRunView> {
@@ -2157,13 +2302,65 @@ fn run_view(r: &rusqlite::Row) -> rusqlite::Result<TaskRunView> {
 
 const RUN_COLS: &str = "id, task, status, trigger, started_at, ended_at, exit_code, output, mem_peak, service, artifacts";
 
+pub(crate) fn check_cli<'a>(
+  headers: &axum::http::HeaderMap,
+  mut tasks: impl Iterator<Item = &'a TaskSpec>,
+) -> Result<(), ApiError> {
+  if crate::api::cli_api(headers).is_some_and(|api| api < 4)
+    && tasks.any(|spec| matches!(spec.how, TaskKind::Action { .. }))
+  {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "存在服务动作任务，请先运行 wharf ops self-update 升级 CLI",
+    ));
+  }
+  Ok(())
+}
+
+// 管理员授权只从控制面写入的数据库字段读取，不信任请求或导入数据。
+async fn action_approval(
+  state: &AppState,
+  name: &str,
+  spec: &TaskSpec,
+) -> Result<bool, ApiError> {
+  let name = name.to_owned();
+  let (raw, admin): (String, bool) = state.db.call(move |c| {
+    c.query_row(
+      "SELECT spec, COALESCE(json_extract(spec,'$._action_admin'),0) FROM tasks WHERE name=?1",
+      [name],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(sql_err)
+  }).await?;
+  let mut saved: TaskSpec =
+    serde_json::from_str(&raw).map_err(db::json_err)?;
+  saved.server.clone_from(&spec.server);
+  if saved != *spec {
+    return Err(ApiError::new(ErrorCode::Conflict, "任务配置已变更"));
+  }
+  Ok(admin)
+}
+
+fn check_action_write(
+  auth: &Auth,
+  spec: &TaskSpec,
+  world: &crate::world::World,
+) -> Result<(), crate::api::AppError> {
+  if scheduled::effect(world, &spec.how) == Some(Effect::Write) {
+    auth.require(Perm::Admin)?;
+  }
+  Ok(())
+}
+
 /// `GET /api/tasks`
 pub async fn list(
   State(s): State<Arc<AppState>>,
   auth: Auth,
+  headers: axum::http::HeaderMap,
 ) -> ApiResult<Vec<TaskView>> {
   auth.require(Perm::Read)?;
-  Ok(Json(build_views(&s, &auth, None, false).await?))
+  let views = build_views(&s, &auth, None, false).await?;
+  check_cli(&headers, views.iter().map(|t| &t.spec))?;
+  Ok(Json(views))
 }
 
 #[derive(Default, Deserialize)]
@@ -2183,6 +2380,7 @@ pub async fn get(
   auth: Auth,
   Path(name): Path<String>,
   Query(q): Query<TaskQuery>,
+  headers: axum::http::HeaderMap,
 ) -> ApiResult<TaskView> {
   auth.require(Perm::Read)?;
   let mut task = build_views(&s, &auth, Some(&name), q.reveal)
@@ -2195,6 +2393,7 @@ pub async fn get(
         ApiError::not_found(format!("没有定时任务 {name}"))
       }
     })?;
+  check_cli(&headers, std::iter::once(&task.spec))?;
   if matches!(task.spec.how, TaskKind::Script { .. }) {
     let disks: Result<Vec<ServiceDisk>, _> = s
       .hub
@@ -2227,22 +2426,64 @@ pub async fn put(
   Path(name): Path<String>,
   Query(query): Query<PutTaskQuery>,
   headers: axum::http::HeaderMap,
-  Json(body): Json<serde_json::Value>,
+  Json(mut body): Json<serde_json::Value>,
 ) -> ApiResult<TaskPutResult> {
+  let action = body["kind"] == "action";
+  if action {
+    let fields = body.as_object_mut().expect("动作参数为对象");
+    fields.entry("server").or_insert_with(|| "".into());
+    fields.entry("timeout_secs").or_insert_with(|| 30.into());
+  }
   let keep_notify_after = body.get("notify_after").is_none();
-  let mut spec: TaskSpec = serde_json::from_value(body)
-    .map_err(|e| ApiError::invalid(format!("任务配置无效：{e}")))?;
+  let mut spec: TaskSpec =
+    serde_json::from_value(body).map_err(|e| {
+      if action {
+        ApiError::invalid("服务动作任务配置无效")
+      } else {
+        ApiError::invalid(format!("任务配置无效：{e}"))
+      }
+    })?;
   let snap = snapshot::load(&s.db).await?;
-  if let TaskKind::Exec { service, .. } = &spec.how
+  if let Some(service) = spec.how.service()
     && let Some(server) =
       snapshot::service_runtime_server(&snap, service)
   {
     spec.server = server.to_string();
   }
   let core_server = crate::join::core_server_of(&snap);
-  need_perm(&auth, &spec, &snap.world, core_server.as_deref())?;
-  if let Ok(old) = load_one(&s, &name).await {
-    need_perm(&auth, &old, &snap.world, core_server.as_deref())?;
+  need_change_perm(
+    &auth,
+    &spec,
+    &snap.world,
+    core_server.as_deref(),
+  )?;
+  check_action_write(&auth, &spec, &snap.world)?;
+  let previous =
+    load_one_row(&s, &name).await?.map(|(_, spec, _)| spec);
+  if let Some(old) = &previous {
+    need_change_perm(
+      &auth,
+      old,
+      &snap.world,
+      core_server.as_deref(),
+    )?;
+    check_action_write(&auth, old, &snap.world)?;
+  }
+  let admin = auth.has(Perm::Admin);
+  let guarded = action
+    || previous
+      .as_ref()
+      .is_some_and(|old| matches!(old.how, TaskKind::Action { .. }));
+  if guarded {
+    check_cli(
+      &headers,
+      std::iter::once(&spec).chain(previous.iter()),
+    )?;
+  }
+  if action && spec.limits.is_some() {
+    return Err(
+      ApiError::invalid("服务动作不支持容器资源限制").into(),
+    );
   }
   validate_task_refs(
     &auth,
@@ -2283,6 +2524,12 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    let _guard = if guarded || old.is_some_and(|s| matches!(s.how, TaskKind::Action { .. })) {
+      if previous.as_ref() != old {
+        return Err(ApiError::new(ErrorCode::Conflict,"任务配置已变更"));
+      }
+      Some(RunGuard::acquire(&name).ok_or_else(||ApiError::new(ErrorCode::Busy,"任务仍在运行"))?)
+    } else {None};
     if keep_notify_after {
       spec.notify_after = old.and_then(|s| s.notify_after);
     }
@@ -2322,7 +2569,13 @@ pub async fn put(
       let used = rows.iter().any(|(n, other, _)| n != &name && task_token(other) == Some(token));
       validate_task_token(token, old.and_then(task_token), used)?;
     }
-    let text = serde_json::to_string(&spec).map_err(crate::db::json_err)?;
+    let text = if action && admin {
+      let mut stored = serde_json::to_value(&spec).map_err(db::json_err)?;
+      stored["_action_admin"] = true.into();
+      stored.to_string()
+    } else {
+      serde_json::to_string(&spec).map_err(db::json_err)?
+    };
     let tx = c.transaction().map_err(sql_err)?;
     tx.execute(
       "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
@@ -2395,7 +2648,7 @@ pub async fn remove(
 ) -> ApiResult<serde_json::Value> {
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
@@ -2405,6 +2658,13 @@ pub async fn remove(
   let _guard = RunGuard::acquire(&name).ok_or_else(|| {
     ApiError::new(ErrorCode::Busy, "任务仍在运行，结束后再删除")
   })?;
+  if matches!(spec.how, TaskKind::Action { .. })
+    && load_one(&s, &name).await? != spec
+  {
+    return Err(
+      ApiError::new(ErrorCode::Conflict, "任务配置已变更").into(),
+    );
+  }
   // 先在持锁期间完成远端持久化目录删除，失败时保留数据库记录以便用户重试。
   if q.data && matches!(spec.how, TaskKind::Script { .. }) {
     let result: wharf_api_types::agent::RemoveDataResult = s
@@ -2453,6 +2713,8 @@ pub struct RunTaskRequest {
   env: BTreeMap<String, String>,
   #[serde(skip)]
   conn: Option<u64>,
+  #[serde(skip)]
+  read_only: bool,
 }
 
 fn validate_run_env(
@@ -2487,16 +2749,23 @@ fn validate_run_env(
   Ok(())
 }
 
+#[derive(Default, Deserialize)]
+pub struct RunQuery {
+  #[serde(default)]
+  read_only: bool,
+}
+
 /// `POST /api/tasks/{name}/run`：立即运行，返回运行记录 id。
 pub async fn run_now(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Query(query): Query<RunQuery>,
   body: Option<Json<RunTaskRequest>>,
 ) -> ApiResult<serde_json::Value> {
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
@@ -2511,9 +2780,16 @@ pub async fn run_now(
       .into(),
     );
   }
-  let request =
+  check_action_write(&auth, &spec, &snap.world)?;
+  let mut request =
     body.map_or_else(RunTaskRequest::default, |body| body.0);
+  request.read_only = query.read_only || !auth.has(Perm::Admin);
   if !request.env.is_empty() {
+    if matches!(spec.how, TaskKind::Action { .. }) {
+      return Err(
+        ApiError::invalid("服务动作不支持临时环境变量").into(),
+      );
+    }
     if matches!(spec.how, TaskKind::Host { .. }) {
       return Err(
         ApiError::invalid("宿主机任务不支持临时 --env")
@@ -2620,8 +2896,11 @@ async fn check_run_scope(
   }
   if let Some(allowed) = &auth.services {
     match load_one(s, name).await {
-      Ok(spec) if matches!(&spec.how, TaskKind::Exec { service, .. } if allowed.contains(service)) =>
-        {}
+      Ok(spec)
+        if spec
+          .how
+          .service()
+          .is_some_and(|s| allowed.contains(s)) => {}
       Err(error) if error.code != ErrorCode::NotFound => {
         return Err(error.into());
       }
@@ -2676,7 +2955,7 @@ pub async fn cancel_run(
     .await?;
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
@@ -3533,7 +3812,7 @@ async fn task_is_cancellable_as_soon_as_run_record_is_visible() {
   let (id, _guard) = insert_run_at(
     &state,
     "cancel-fixture",
-    TaskStatus::Running,
+    (TaskStatus::Running, ""),
     "manual",
     now_ms(),
     None,
@@ -3655,7 +3934,9 @@ async fn temporary_env_masks_only_long_values_without_persisting_settings()
       State(state.clone()),
       auth([Perm::Apply, Perm::Exec], false),
       Path("env-fixture".into()),
+      Query(RunQuery::default()),
       Some(Json(RunTaskRequest {
+        read_only: false,
         env: BTreeMap::from([
           ("AUTH_MODE".into(), "1".into()),
           ("AUTH_TOKEN".into(), "fixture-long".into()),
@@ -4009,4 +4290,52 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap();
   assert!(load_one(&state, "job").await.is_err());
+}
+
+#[tokio::test]
+async fn interrupted_write_is_unknown_and_not_replayed() {
+  let state = crate::rules::tests::test_state();
+  let due = minute_floor(Utc::now());
+  // 重启时即使服务已经解绑，也按发出时的读写性质结算。
+  state
+    .db
+    .call(|c| {
+      let spec = serde_json::json!({
+        "kind":"action","service":"app","action":"sync","server":"s1",
+        "schedule":"* * * * *","notify":false,"timeout_secs":30
+      });
+      c.execute(
+        "INSERT INTO tasks VALUES ('sync-fixture',?1,0,0)",
+        [spec.to_string()],
+      )
+      .map_err(sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let (id, _) = insert_run_at(
+    &state,
+    "sync-fixture",
+    (TaskStatus::Running, WRITING),
+    "schedule",
+    due.timestamp_millis(),
+    Some(("app", None)),
+    None,
+  )
+  .await
+  .unwrap();
+  recover(&state).await.unwrap();
+  tick(&state, due - chrono::Duration::minutes(1), due)
+    .await
+    .unwrap();
+  state.db.call(move |c| {
+    let (last, status, output): (i64,String,String) = c.query_row(
+      "SELECT id,status,output FROM task_runs WHERE task='sync-fixture' ORDER BY id DESC LIMIT 1",
+      [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).map_err(sql_err)?;
+    assert_eq!(last,id);
+    assert_eq!(status,"timed_out");
+    assert_eq!(output,"控制面重启，结果未知，未自动重跑");
+    Ok(())
+  }).await.unwrap();
 }
