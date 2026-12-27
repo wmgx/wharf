@@ -2420,3 +2420,133 @@ async fn cancel_grace_accepts_late_wrapup_reply_and_times_out_when_silent()
     assert!(lock(&lock(&hub.conns)["s1"].pending).is_empty());
   }
 }
+
+async fn fresh_report_state() -> Arc<AppState> {
+  let state = crate::rules::tests::test_state();
+  state.db.call(|c| {
+    let report = serde_json::to_string(&AgentReport {
+      build: "fresh-new".into(),
+      ..Default::default()
+    }).map_err(crate::db::json_err)?;
+    c.execute(
+      "INSERT INTO agents (server, public_key, report) VALUES ('s1','s1',?1)",
+      [report],
+    ).map_err(sql_err)?;
+    Ok(())
+  }).await.unwrap();
+  state
+}
+
+fn stale_reports() -> Arc<ReportSlot> {
+  let reports = Arc::new(ReportSlot::default());
+  reports.push(
+    now_ms(),
+    AgentReport {
+      build: "stale-old".into(),
+      ..Default::default()
+    },
+  );
+  reports
+}
+
+async fn assert_fresh_report(state: &AppState) {
+  let agent = state
+    .db
+    .call(|c| crate::db::agent(c, "s1"))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(agent.report.unwrap().build, "fresh-new");
+}
+
+#[tokio::test]
+async fn stale_conn_late_replies_and_reports_do_not_corrupt_new_conn()
+{
+  let state = fresh_report_state().await;
+  let (old, _rx) = probe_connection(1, "s1");
+  let (new, mut requests) = probe_connection(2, "s1");
+  state.hub.register("s1", old.clone());
+  state.hub.register("s1", new.clone());
+  assert!(old.closed.is_cancelled());
+  let (tx, mut progress) = mpsc::unbounded_channel();
+  let cancel = CancellationToken::new();
+  let mut caller = Box::pin(state.hub.call::<Value>(
+    "s1",
+    AgentOp::Report,
+    Duration::from_secs(5),
+    Some(Arc::new(move |line| tx.send(line).unwrap())),
+    &cancel,
+  ));
+  assert!(futures_util::poll!(&mut caller).is_pending());
+  let CoreMsg::Request { id, .. } = requests.try_recv().unwrap()
+  else {
+    panic!("缺少请求")
+  };
+  old.deliver_reply(AgentMsg::Progress {
+    id,
+    line: "stale-progress".into(),
+  });
+  old.deliver_reply(AgentMsg::Response {
+    id,
+    result: Ok(Value::from("stale")),
+  });
+  assert!(progress.try_recv().is_err());
+  assert!(futures_util::poll!(&mut caller).is_pending());
+  new.deliver_reply(AgentMsg::Response {
+    id,
+    result: Ok(Value::from("fresh")),
+  });
+  assert_eq!(caller.await.unwrap(), "fresh");
+  assert!(progress.try_recv().is_err());
+
+  // 取消和上报同时就绪，旧实现的 select! 会随机选一个。
+  for _ in 0..8 {
+    let worker = report_worker(
+      state.clone(),
+      "s1".into(),
+      old.clone(),
+      stale_reports(),
+    );
+    tokio::time::timeout(Duration::from_secs(1), worker)
+      .await
+      .unwrap();
+  }
+  assert_fresh_report(&state).await;
+}
+
+#[test]
+fn stale_conn_replaced_while_report_waits_for_db() {
+  // 用同一个阻塞线程依次执行占库、上报和回读，避免回读抢在旧写入前面。
+  tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .max_blocking_threads(1)
+    .build()
+    .unwrap()
+    .block_on(async {
+      let state = fresh_report_state().await;
+      let (old, _rx) = probe_connection(1, "s1");
+      state.hub.register("s1", old.clone());
+      let (unlock, ready) = std::sync::mpsc::channel();
+      let mut locked = Box::pin(state.db.call(move |_| {
+        ready.recv().unwrap();
+        Ok(())
+      }));
+      assert!(futures_util::poll!(&mut locked).is_pending());
+      let reports = stale_reports();
+      let mut worker = Box::pin(report_worker(
+        state.clone(),
+        "s1".into(),
+        old,
+        reports.clone(),
+      ));
+      assert!(futures_util::poll!(&mut worker).is_pending());
+      assert!(lock(&reports.latest).is_none());
+      state.hub.register("s1", probe_connection(2, "s1").0);
+      unlock.send(()).unwrap();
+      locked.await.unwrap();
+      tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap();
+      assert_fresh_report(&state).await;
+    });
+}
