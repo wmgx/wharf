@@ -1,0 +1,81 @@
+name: prune-releases
+
+on:
+  schedule:
+    - cron: '0 21 * * 0'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 真的删除本批清单中的构建
+        type: boolean
+        default: false
+      keep:
+        description: 另外保留最近多少个构建
+        type: string
+        default: '30'
+      min_age_days:
+        description: 至少保留多少天
+        type: string
+        default: '7'
+      cleanup_tags:
+        description: 删除时一并清理同名标签
+        type: boolean
+        default: true
+      max_deletes:
+        description: 本批上限，0 表示不限
+        type: string
+        default: '50'
+      pinned_builds:
+        description: 额外保留的构建号，用逗号或空格分隔
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prune-releases
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.event_name != 'workflow_dispatch' || inputs.apply != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: &prune
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 核对保护项并生成清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHARF_PINNED_BUILDS: ${{ vars.WHARF_PINNED_BUILDS }},${{ inputs.pinned_builds }}
+          KEEP: ${{ inputs.keep || '30' }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days || '7' }}
+          MAX_DELETES: ${{ inputs.max_deletes || '50' }}
+          CLEANUP_TAGS: ${{ inputs.cleanup_tags }}
+          APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.apply == true }}
+        run: |
+          options=()
+          if [[ "$APPLY" == true ]]; then options+=(--apply); fi
+          if [[ "$CLEANUP_TAGS" == false ]]; then options+=(--no-cleanup-tags); fi
+          python3 scripts/prune-build-releases.py --repo "$GITHUB_REPOSITORY" \
+            --keep="$KEEP" --min-age-days="$MIN_AGE_DAYS" --max-deletes="$MAX_DELETES" \
+            --summary-out "$GITHUB_STEP_SUMMARY" --json-out "$RUNNER_TEMP/prune-report.json" \
+            "${options[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: prune-report
+          path: ${{ runner.temp }}/prune-report.json
+          retention-days: 14
+          if-no-files-found: error
+
+  apply:
+    if: github.event_name == 'workflow_dispatch' && inputs.apply == true
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: *prune
