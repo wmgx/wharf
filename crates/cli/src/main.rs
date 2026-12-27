@@ -673,7 +673,7 @@ pub enum Command {
     #[arg(long)]
     no_wait: bool,
   },
-  /// 撤销最近一次可逆计划执行（默认仅生成反向计划预览，加 `--apply` 执行）。
+  /// 撤销指定执行，默认选最近一次尚未撤销的原执行。默认预览，加 `--apply` 执行。
   Undo(exec_guard::UndoArgs),
   /// 执行记录。
   #[command(subcommand)]
@@ -3336,7 +3336,7 @@ fn quiet_supported(
   if flag("print_dockerfile")
     || flag("detect_only")
     || (path == ["pubsvc", "bind"] && flag("dry_run"))
-    || (path == ["undo"] && flag("status"))
+    || (path == ["undo"] && (flag("status") || flag("list")))
   {
     return false;
   }
@@ -4099,8 +4099,8 @@ mod quiet_arg_tests {
       Command::Undo(args) if args.status
     ));
     assert!(matches!(
-      parse(&["wharf", "undo", "--force", "--apply"]).unwrap().0.command,
-      Command::Undo(args) if args.force && args.apply.apply
+      parse(&["wharf", "undo", "r1", "--apply"]).unwrap().0.command,
+      Command::Undo(args) if args.run_id.as_deref() == Some("r1") && args.apply.apply
     ));
     assert!(matches!(
       parse(&["wharf", "run", "armed"]).unwrap().0.command,

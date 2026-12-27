@@ -936,6 +936,10 @@ export interface UndoStatusView {
   at_ms?: number | null;
   reversible: boolean;
   already_undone: boolean;
+  can_undo: boolean;
+  resources?: string[];
+  undo_of?: string;
+  undone_by?: string;
   summary?: string[];
   non_reversible_reasons?: string[];
   stale_resources?: string[];

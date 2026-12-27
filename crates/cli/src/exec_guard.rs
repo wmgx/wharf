@@ -24,12 +24,17 @@ const ROLLBACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Args)]
 pub struct UndoArgs {
-  /// 只读查看最近一次可撤销记录与漂移状态。
-  #[arg(long, conflicts_with_all = ["force", "apply"])]
+  /// 指定执行编号。指定一次撤销的编号可恢复原变更。
+  pub run_id: Option<String>,
+  /// 只读查看能否撤销、原因和涉及的资源。
+  #[arg(long, conflicts_with = "apply")]
   pub status: bool,
-  /// 忽略资源版本漂移或已撤销标记，强制生成反向计划。
-  #[arg(long)]
-  pub force: bool,
+  /// 按时间倒序列出撤销记录和状态（JSON，可用 --page-size 和 --page 分页）。
+  #[arg(long, conflicts_with_all = ["status", "run_id", "apply"])]
+  pub list: bool,
+  /// 列出最近多少条记录，默认 100 条。
+  #[arg(long, requires = "list")]
+  pub limit: Option<usize>,
   #[command(flatten)]
   pub apply: crate::ApplyFlags,
 }
@@ -79,8 +84,19 @@ pub(crate) async fn undo(
   args: UndoArgs,
   j: bool,
 ) -> CliResult<()> {
+  if args.list {
+    let path =
+      format!("/api/undo/list?limit={}", args.limit.unwrap_or(100));
+    let rows: Vec<UndoStatusView> = c.get(&path).await?;
+    crate::print::json(&rows);
+    return Ok(());
+  }
   if args.status {
-    let view: UndoStatusView = c.get("/api/undo").await?;
+    let path = match args.run_id {
+      Some(id) => format!("/api/undo?run_id={}", seg(&id)),
+      None => "/api/undo".into(),
+    };
+    let view: UndoStatusView = c.get(&path).await?;
     out(j, &view, print_undo_status);
     return Ok(());
   }
@@ -88,7 +104,7 @@ pub(crate) async fn undo(
     .post(
       "/api/undo",
       &UndoRequest {
-        force: args.force,
+        run_id: args.run_id,
         ..Default::default()
       },
     )
@@ -99,15 +115,17 @@ pub(crate) async fn undo(
 
 fn print_undo_status(v: &UndoStatusView) {
   if !v.available {
-    println!("没有可撤销的最近一次操作");
+    println!("没有可撤销的执行");
     return;
   }
   println!(
-    "最近一次操作：{}（计划 {}，{}）",
+    "执行 {}（计划 {}，{}）",
     v.run_id.as_deref().unwrap_or("-"),
     v.plan_id.as_deref().unwrap_or("-"),
     if v.already_undone {
       "已撤销"
+    } else if !v.stale_resources.is_empty() {
+      "有冲突"
     } else if v.reversible {
       "可撤销"
     } else {
@@ -117,6 +135,9 @@ fn print_undo_status(v: &UndoStatusView) {
   if let Some(actor) = &v.actor {
     println!("  操作人：{actor}");
   }
+  if !v.resources.is_empty() {
+    println!("  涉及资源：{}", v.resources.join("、"));
+  }
   for line in &v.summary {
     println!("  - {line}");
   }
@@ -124,10 +145,7 @@ fn print_undo_status(v: &UndoStatusView) {
     println!("  不可逆原因：{reason}");
   }
   if !v.stale_resources.is_empty() {
-    println!(
-      "  已漂移资源（需 --force 覆盖）：{}",
-      v.stale_resources.join("、")
-    );
+    println!("  仍有后续改动：{}", v.stale_resources.join("、"));
   }
 }
 

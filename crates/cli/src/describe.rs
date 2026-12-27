@@ -331,6 +331,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       "undo" => {
         entry["flag_variants"] = json!({
           "--status": {"effect": "read", "perms": ["read"], "returns": "undo_status"},
+          "--list": {"effect": "read", "perms": ["read"], "returns": "undo_list"},
           "--apply": {"returns": "plan_run"}
         });
       }
