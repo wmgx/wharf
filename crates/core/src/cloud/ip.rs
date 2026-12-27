@@ -1,5 +1,5 @@
 //! 先保留原地址，确认可恢复，再换绑。仅改 Wharf 已持有且仍指向旧 IP 的 A 记录。
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wharf_api_types::{
   agent::{AgentOp, AgentReport},
   cloud::CloudAddress,
@@ -23,6 +23,8 @@ pub(super) struct Record {
   gateway: Option<String>,
   owned: db::OwnedRecord,
   spec: planner::DnsSpec,
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  foreign: BTreeSet<(String, String)>,
 }
 
 fn dns_error(host: &str) -> ApiError {
@@ -81,6 +83,7 @@ fn routes(
     hosts.insert(
       host.clone(),
       Record {
+        foreign: BTreeSet::new(),
         gateway: None,
         owned: owned(host, &crate::dns_records::owner_id(id))?,
         spec: planner::DnsSpec {
@@ -118,6 +121,7 @@ fn routes(
     hosts.insert(
       host.clone(),
       Record {
+        foreign: BTreeSet::new(),
         gateway: Some(gateway.into()),
         owned: owned(host, &row.id)?,
         spec,
@@ -134,7 +138,7 @@ impl Record {
     snap: &Snapshot,
     from: &str,
     to: &str,
-  ) -> Result<(), ApiError> {
+  ) -> Result<BTreeSet<(String, String)>, ApiError> {
     let host = &self.owned.hostname;
     let (account, _) = snap
       .account_for(host)
@@ -152,9 +156,31 @@ impl Record {
     let records = snapshot::with_timeout_for(
       &account.kind,
       "核对公网解析",
-      dns.list(host),
+      if comments {
+        dns.list(host)
+      } else {
+        dns.list_records(host, None)
+      },
     )
     .await?;
+    let mut foreign = BTreeSet::new();
+    if !comments {
+      for r in &records {
+        if crate::dns_records::remote_owner(
+          r,
+          &account.name,
+          false,
+          &snap.owned,
+        )
+        .is_none()
+        {
+          foreign.insert((r.scope.clone(), r.remote_id.clone()));
+        }
+      }
+      if from != to && !foreign.is_subset(&self.foreign) {
+        return Err(dns_error(host));
+      }
+    }
     let mut a = records.iter().filter(|r| {
       r.canonical["type"] == "A" || r.canonical["type"] == "CNAME"
     });
@@ -168,7 +194,7 @@ impl Record {
     }
     want.content = to.to_owned();
     if record.canonical == want.canonical() {
-      return Ok(());
+      return Ok(foreign);
     }
     want.content = from.to_owned();
     if record.canonical != want.canonical() || from == to {
@@ -188,7 +214,7 @@ impl Record {
     {
       return Err(dns_error(host));
     }
-    Ok(())
+    Ok(foreign)
   }
 }
 
@@ -255,9 +281,9 @@ pub(super) async fn prepare(
   } else {
     None
   };
-  let hosts = routes(snap, &server, &ip)?;
-  for record in hosts.values() {
-    record.sync(snap, &ip, &ip).await?;
+  let mut hosts = routes(snap, &server, &ip)?;
+  for record in hosts.values_mut() {
+    record.foreign = record.sync(snap, &ip, &ip).await?;
   }
   Ok(Rotation {
     vm,

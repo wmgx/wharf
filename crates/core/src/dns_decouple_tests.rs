@@ -363,7 +363,8 @@ impl Fixture {
         vec![]
       },
       verify_before_dns: Some(false),
-      skip_snapshot: false,
+      // 用内存数据库执行 DNS 步骤，避免触发文件系统热快照。
+      skip_snapshot: true,
       confirm_within_secs: None,
       wait_lock_secs: None,
     };
@@ -372,7 +373,7 @@ impl Fixture {
       self.state.clone(),
       req,
       &auth.perms,
-      None,
+      Some((&auth, "测试".into())),
       "测试",
     )
     .await?;
