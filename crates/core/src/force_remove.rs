@@ -401,7 +401,10 @@ impl Removal {
     let tasks: BTreeMap<_, _> = crate::tasks::load_rows(c)?
       .into_iter()
       .filter(|(_, spec, _)| match &spec.how {
-        TaskKind::Exec { service, .. } => services.contains(service),
+        TaskKind::Exec { service, .. }
+        | TaskKind::Action { service, .. } => {
+          services.contains(service)
+        }
         _ => server == Some(spec.server.as_str()),
       })
       .map(|(n, _, updated)| (n, updated))

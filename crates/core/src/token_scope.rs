@@ -168,6 +168,13 @@ pub fn check_service_scope(
       ["", "api", "services", name, ..] => {
         contains_service(services, name)
       }
+      ["", "api", "tasks", _] => {
+        matches!(*method, Method::PUT | Method::DELETE)
+      }
+      ["", "api", "tasks", _, "run"]
+      | ["", "api", "tasks", "runs", _, "cancel"] => {
+        *method == Method::POST
+      }
       ["", "api", "alerts", _, "services", name] => {
         *method == Method::PUT && contains_service(services, name)
       }

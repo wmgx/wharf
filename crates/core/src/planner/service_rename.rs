@@ -431,6 +431,7 @@ fn inspect_db(
   }
   for (_, task, _) in crate::tasks::load_rows(c)? {
     if matches!(&task.how, TaskKind::Exec {service,..} if service==from || service==to)
+      || matches!(&task.how, TaskKind::Action {service,..} if service==to)
       || crate::refs::used(
         &serde_json::to_string(&task).map_err(db::json_err)?,
       )
@@ -777,6 +778,11 @@ fn switch_name(
     return Err(reject("源实例已变化"));
   }
   tx.execute(
+    "UPDATE tasks SET spec=json_set(spec,'$.service',?2), updated_at=updated_at+1
+     WHERE json_extract(spec,'$.kind')='action' AND json_extract(spec,'$.service')=?1",
+    rusqlite::params![job.source, job.target],
+  ).map_err(db::sql_err)?;
+  tx.execute(
     "UPDATE secret_allowed_services SET service=?2 WHERE service=?1",
     rusqlite::params![job.source, job.target],
   )
@@ -912,6 +918,7 @@ async fn rename_switch_releases_new_name_and_keeps_old_name_until_archive()
     ]).map_err(db::sql_err)?;
     c.execute("INSERT INTO pending_steps (kind,target_key,run_id,plan_id,instance_id,payload,updated_at)
       VALUES ('clone_data','new','run','plan','svc_old','\"rename-receipt\"',0)", []).map_err(db::sql_err)?;
+    c.execute("INSERT INTO tasks VALUES ('check',?1,0,0)", [json!({"kind":"action","service":"old","action":"check","server":"s1","schedule":""}).to_string()]).map_err(db::sql_err)?;
     c.execute("INSERT INTO alert_service_overrides (rule,service,muted_until) VALUES ('oom_killed','old',42)", []).map_err(db::sql_err)?;
     c.execute("INSERT INTO alert_custom_rules (name,service,metric,op,threshold,for_n,muted_until,created_at)
       VALUES ('fixture','old','svc.mem','gt',100,1,42,0)", []).map_err(db::sql_err)?;
@@ -965,6 +972,10 @@ async fn rename_switch_releases_new_name_and_keeps_old_name_until_archive()
       move |c| {
         let tx = c.transaction().map_err(db::sql_err)?;
         switch_name(&tx, &job, "run", writes, &[], &compose)?;
+        assert_eq!(
+          crate::tasks::load_rows(&tx)?[0].1.how.service(),
+          Some("new")
+        );
         let silence: (String, i64) = tx
           .query_row(
             "SELECT service,muted_until FROM alert_service_overrides",

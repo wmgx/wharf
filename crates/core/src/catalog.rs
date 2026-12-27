@@ -350,7 +350,9 @@ fn task_visible(
   scope: Option<&BTreeSet<String>>,
   how: &TaskKind,
 ) -> bool {
-  scope.is_none_or(|allowed| matches!(how, TaskKind::Exec { service, .. } if allowed.contains(service)))
+  scope.is_none_or(|allowed| {
+    how.service().is_some_and(|s| allowed.contains(s))
+  })
 }
 
 fn secret_matches(text: &str, name: &str) -> bool {
@@ -698,11 +700,15 @@ fn collect_refs(
     if hidden_secret || !task_visible(scope, &spec.how) {
       continue;
     }
+    let binding = if matches!(spec.how, TaskKind::Action { .. }) {
+      "action.service"
+    } else {
+      "exec.service"
+    };
     match kind {
       "service" => {
-        if matches!(&spec.how, TaskKind::Exec { service, .. } if service == name)
-        {
-          add("task", task, "exec.service", "runs_on");
+        if spec.how.service() == Some(name) {
+          add("task", task, binding, "runs_on");
         }
         for (field, text) in task_texts(&spec.how) {
           if placeholders(text)
@@ -714,19 +720,28 @@ fn collect_refs(
           }
         }
       }
-      "server" if scope.is_none() => match &spec.how {
-        TaskKind::Exec { service, .. }
+      "server" if scope.is_none() => match spec.how.service() {
+        Some(service)
           if crate::tasks::exec_target(snap, service).ok()
             == Some(name) =>
         {
-          add("task", task, "exec.service", "runs_on");
+          add("task", task, binding, "runs_on");
         }
-        TaskKind::Exec { .. } => {}
+        Some(_) => {}
         _ if spec.server == name => {
           add("task", task, "server", "runs_on")
         }
         _ => {}
       },
+      "var" if matches!(spec.how, TaskKind::Action { .. }) => {
+        for (field, text) in task_texts(&spec.how) {
+          if placeholders(text)
+            .any(|v| v.strip_prefix("var:") == Some(name))
+          {
+            add("task", task, &field, "uses_var");
+          }
+        }
+      }
       "secret" => {
         for (field, text) in task_texts(&spec.how) {
           if secret_matches(text, name) {

@@ -234,7 +234,7 @@ fn check_header(name: &str) -> Result<(), ApiError> {
   Ok(())
 }
 
-fn check_field(path: &str) -> Result<(), ApiError> {
+pub fn check_field(path: &str) -> Result<(), ApiError> {
   if path.split('.').any(|s| s.trim().is_empty()) {
     return Err(ApiError::invalid("字段路径不能为空"));
   }

@@ -26,7 +26,7 @@ pub(super) async fn build_views(
   let offset = s.db.call(|c| crate::config_api::offset(c)).await?;
   for (name, spec, updated) in tasks {
     if let Some(services) = &auth.services
-      && !matches!(&spec.how, TaskKind::Exec { service, .. } if services.contains(service))
+      && spec.how.service().is_none_or(|s| !services.contains(s))
     {
       continue;
     }
@@ -85,7 +85,7 @@ pub(super) async fn build_views(
       _ => None,
     };
     let (target_server, migrating) =
-      if let TaskKind::Exec { service, .. } = &spec.how {
+      if let Some(service) = spec.how.service() {
         let target = super::exec_target(&snap, service).ok();
         (
           target.map(str::to_string),
@@ -95,7 +95,21 @@ pub(super) async fn build_views(
       } else {
         (None, false)
       };
+    let action_effect =
+      super::scheduled::effect(&snap.world, &spec.how);
+    let action_issue = if matches!(spec.how, TaskKind::Action { .. })
+    {
+      let admin = action_effect != Some(super::Effect::Write)
+        || super::action_approval(s, &name, &spec).await?;
+      super::scheduled::validate(&name, &spec, &snap, admin)
+        .err()
+        .map(super::scheduled::issue)
+    } else {
+      None
+    };
     out.push(TaskView {
+      action_effect,
+      action_issue,
       effective_notify_after: Some(super::notify_after(&spec)),
       target_server,
       migrating,

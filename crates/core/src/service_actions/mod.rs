@@ -1,8 +1,10 @@
 //! 动作清单和调用。服务地址、请求模板与密钥只在控制面组合。
 
 mod files;
+mod mask;
 mod request;
 mod response;
+pub(crate) mod scheduled;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -17,11 +19,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{AgentOp, HTTP_CONNECT_FAILED, HttpFetchResult},
+  agent::{AgentOp, HTTP_CONNECT_FAILED, HttpFetch, HttpFetchResult},
   mask_values,
   service_actions::{
-    ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
-    ActionSet, Effect,
+    ActionAuth, ActionBinding, ActionCatalog, ActionInfo,
+    ActionListItem, ActionSet, ActionSpec, Effect,
   },
   spec::ServiceSpec,
   view::Perm,
@@ -201,6 +203,62 @@ pub(crate) async fn call(
   invoke(state, auth, path, audit, write, call, None).await
 }
 
+fn auth_header<'a>(
+  snap: &'a snapshot::Snapshot,
+  name: &str,
+  binding: &ActionBinding,
+  set: &'a ActionSet,
+) -> Result<Option<(&'a ActionAuth, &'a str)>, ApiError> {
+  Ok(if let Some(auth) = &set.auth {
+    let secret = &binding.secret;
+    if secret_policy::is_system_secret(secret)
+      || snap
+        .secret_restrictions
+        .get(secret)
+        .is_some_and(|allowed| !allowed.contains(name))
+    {
+      return Err(ApiError::new(
+        ErrorCode::Forbidden,
+        "服务无权使用绑定的密钥",
+      ));
+    }
+    let value = snap
+      .secrets
+      .get(secret)
+      .ok_or_else(|| ApiError::invalid("请检查服务绑定的密钥"))?;
+    // 通用脱敏忽略短值，当前动作使用的密钥始终遮盖。
+    Some((auth, value.as_str()))
+  } else {
+    None
+  })
+}
+
+async fn fetch(
+  state: &AppState,
+  server: &str,
+  action: &ActionSpec,
+  job: HttpFetch,
+  cancel: &tokio_util::sync::CancellationToken,
+) -> Result<HttpFetchResult, ApiError> {
+  let timeout = Duration::from_secs(job.timeout_secs);
+  state
+    .hub
+    .call(server, AgentOp::HttpFetch(job), timeout, None, cancel)
+    .await
+    .map_err(|err| {
+      if matches!(
+        err.code,
+        ErrorCode::AgentOffline
+          | ErrorCode::Busy
+          | ErrorCode::Conflict
+      ) {
+        err
+      } else {
+        response::interrupted(action, err.code)
+      }
+    })
+}
+
 async fn invoke(
   state: Arc<AppState>,
   auth: Auth,
@@ -236,30 +294,11 @@ async fn invoke(
         .into(),
     );
   }
+  let auth_header = auth_header(&snap, &name, binding, set)?;
   let mut masks = secret_policy::redact_values(&snap.secrets);
-  let auth_header = if let Some(auth) = &set.auth {
-    let secret = &binding.secret;
-    if secret_policy::is_system_secret(secret)
-      || snap
-        .secret_restrictions
-        .get(secret)
-        .is_some_and(|allowed| !allowed.contains(&name))
-    {
-      return Err(
-        ApiError::new(ErrorCode::Forbidden, "服务无权使用绑定的密钥")
-          .into(),
-      );
-    }
-    let value = snap
-      .secrets
-      .get(secret)
-      .ok_or_else(|| ApiError::invalid("请检查服务绑定的密钥"))?;
-    // 通用脱敏忽略短值，当前动作使用的密钥始终遮盖。
-    masks.push(value.clone());
-    Some((auth, value.as_str()))
-  } else {
-    None
-  };
+  if let Some((_, value)) = auth_header {
+    masks.push(value.to_owned());
+  }
   crate::log_redact::add_encoded_values(&mut masks);
   let result: Result<Response, ApiError> = async {
     let (job, form) = request::build(
@@ -289,28 +328,8 @@ async fn invoke(
         .await;
     }
     // 不派生后台任务，请求断开时 Hub 的 InFlight 会取消 Agent 调用。
-    let reply: HttpFetchResult = state
-      .hub
-      .call(
-        server,
-        AgentOp::HttpFetch(job),
-        Duration::from_secs(30),
-        None,
-        &Default::default(),
-      )
-      .await
-      .map_err(|err| {
-        if matches!(
-          err.code,
-          ErrorCode::AgentOffline
-            | ErrorCode::Busy
-            | ErrorCode::Conflict
-        ) {
-          err
-        } else {
-          response::interrupted(action, err.code)
-        }
-      })?;
+    let reply =
+      fetch(&state, server, action, job, &Default::default()).await?;
     Ok(
       Json(response::filter(set, action, reply, &masks)?)
         .into_response(),

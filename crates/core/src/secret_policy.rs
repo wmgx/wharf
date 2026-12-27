@@ -348,18 +348,7 @@ pub fn other_secret_refs<'a>(
     }
   }
   for (task, how) in tasks {
-    let used = match how {
-      TaskKind::Exec { command, .. } | TaskKind::Host { command } => {
-        uses(command)
-      }
-      TaskKind::Container { command, env, .. } => {
-        command.iter().chain(env.values()).any(|text| uses(text))
-      }
-      TaskKind::Script { env, .. } => {
-        env.values().any(|text| uses(text))
-      }
-      TaskKind::Ping { .. } => false,
-    };
+    let used = task_templates(how).into_iter().any(uses);
     if used {
       refs.push(format!("task:{task}"));
     }
@@ -797,6 +786,9 @@ fn task_templates(how: &TaskKind) -> Vec<&str> {
     TaskKind::Script { env, .. } => {
       env.values().map(String::as_str).collect()
     }
+    TaskKind::Action { .. } => crate::missing_refs::task_texts(how)
+      .map(|(_, s)| s)
+      .collect(),
     TaskKind::Ping { .. } => Vec::new(),
   }
 }
