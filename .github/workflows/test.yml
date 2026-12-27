@@ -99,7 +99,7 @@ jobs:
                   if result.returncode or '1 passed;' not in result.stdout or ms > 2000:
                       errors.append(i)
               else:
-                  result = subprocess.run(['cargo','test','--no-fail-fast','-p',package,name],
+                  result = subprocess.run(['cargo','test','--no-fail-fast','-p','wharf-api-types','-p','wharf-agent','-p','wharf-core',name],
                     env={**os.environ, f'MUTATE_T{i}':'1'}, capture_output=True, text=True)
                   print(result.stdout, result.stderr, flush=True)
                   caught = result.returncode == 101 and name + ' ... FAILED' in result.stdout and '1 failed;' in result.stdout

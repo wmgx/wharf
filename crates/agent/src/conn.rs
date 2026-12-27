@@ -614,6 +614,9 @@ async fn session(
         progress: None,
       };
       let mut tick = tokio::time::interval(REPORT_EVERY);
+      // 会话单测只走回环，跳过会启动公网探测的首次立即上报。
+      #[cfg(test)]
+      tick.reset();
       tick.set_missed_tick_behavior(
         tokio::time::MissedTickBehavior::Skip,
       );
