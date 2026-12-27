@@ -1,7 +1,9 @@
 //! 每次配置提交都保留反向变更与提交后的内容。撤销仍走普通计划和执行流程。
 
 mod history;
-pub(crate) use history::{check_in_tx, save_in_tx};
+pub(crate) use history::{
+  check_in_tx, save_in_tx, sync_deployment_pins,
+};
 
 use std::{
   collections::{BTreeMap, BTreeSet},

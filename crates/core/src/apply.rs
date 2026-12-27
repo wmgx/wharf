@@ -5175,6 +5175,7 @@ async fn record_deployment(
       )
       .map_err(sql_err)?;
       if let Some(pins) = pins {
+        crate::undo::sync_deployment_pins(&tx, &run_id, &service, &pins)?;
         tx.execute(
           "UPDATE resources SET meta = json_set(COALESCE(meta, '{}'), '$.pins', json(?1))
            WHERE kind = 'service' AND name = ?2",

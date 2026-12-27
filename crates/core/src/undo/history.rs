@@ -195,6 +195,44 @@ pub(crate) fn save_in_tx(
   Ok(())
 }
 
+// 续跑沿用原计划。只更新该计划仍是最后一次写入、且回填前内容未变的服务。
+pub(crate) fn sync_deployment_pins(
+  tx: &rusqlite::Transaction<'_>,
+  run_id: &str,
+  service: &str,
+  pins: &str,
+) -> Result<(), ApiError> {
+  let path = format!(r#"$.after."service/{service}""#);
+  let row: Option<(i64, String, String)> = tx.query_row(
+    "SELECT u.seq, json_extract(u.record, ?1),
+            json_object('service', json_set(s.meta, '$.spec', json(s.spec)))
+     FROM runs r JOIN undo_records u ON u.plan_id = r.plan_id
+     JOIN resources s ON s.kind = 'service' AND s.name = ?2
+     WHERE r.id = ?3 AND r.plan_id <> '' AND json_type(u.record, ?1) = 'object'
+       AND json_extract(s.meta, '$.pins') IS NOT ?4
+       AND NOT EXISTS (
+         SELECT 1 FROM undo_records newer
+         WHERE newer.seq > u.seq AND json_type(newer.record, ?1) IS NOT NULL
+       )",
+    params![path, service, run_id, pins],
+    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+  ).optional().map_err(sql_err)?;
+  let Some((seq, saved, current)) = row else {
+    return Ok(());
+  };
+  let parse = |raw: &str| {
+    serde_json::from_str::<Content>(raw)
+      .map_err(|_| ApiError::internal("无法读取服务撤销记录"))
+  };
+  if parse(&saved)? == parse(&current)? {
+    tx.execute(
+      "UPDATE undo_records SET record = json_set(record, ?1, json(?2)) WHERE seq = ?3",
+      params![format!("{path}.service.pins"), pins, seq],
+    ).map_err(sql_err)?;
+  }
+  Ok(())
+}
+
 fn read(row: &Row<'_>) -> Result<UndoRecord, ApiError> {
   let raw: String = row.get(0).map_err(sql_err)?;
   let mut record: UndoRecord = serde_json::from_str(&raw)
