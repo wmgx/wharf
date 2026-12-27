@@ -916,6 +916,8 @@ async fn digest_keeps_rows_on_failure_and_preserves_inflight_inserts()
 
 #[path = "custom_tests.rs"]
 mod custom_tests;
+#[path = "state_machine_tests.rs"]
+mod state_machine_tests;
 
 #[tokio::test]
 async fn notice_with_subject_respects_offline_and_custom_suppression()

@@ -2267,6 +2267,160 @@ async fn old_agent_rejects_exec_guard_v1_rollback_and_allows_legacy_hello()
   assert!(ok.started);
 }
 
+#[tokio::test(start_paused = true)]
+async fn reconnect_replaces_old_conn_without_evicting_new_on_stale_unregister()
+ {
+  let hub = Hub::default();
+  let (old, mut rx) = probe_connection(1, "s1");
+  hub.register("s1", old.clone());
+  let cancel = CancellationToken::new();
+  let timeout = Duration::from_secs(5);
+  let mut call = Box::pin(hub.call::<Value>(
+    "s1",
+    AgentOp::Report,
+    timeout,
+    None,
+    &cancel,
+  ));
+  assert!(futures_util::poll!(&mut call).is_pending());
+  assert!(matches!(rx.try_recv(), Ok(CoreMsg::Request { .. })));
+  let (new, mut rx) = probe_connection(2, "s1");
+  hub.register("s1", new.clone());
+  assert!(old.closed.is_cancelled());
+  let err = tokio::time::timeout(Duration::from_secs(1), call)
+    .await
+    .unwrap()
+    .unwrap_err();
+  assert_eq!(err.code, ErrorCode::AgentOffline);
+  assert_eq!(hub.conn_id("s1"), Some(2));
+  assert!(hub.is_online("s1"));
+
+  hub.unregister("s1", &old);
+  hub.disconnect_conn("s1", 1);
+  assert!(hub.is_online("s1") && !new.closed.is_cancelled());
+  assert_eq!(hub.conn_id("s1"), Some(2));
+  let bound = |id| {
+    hub.call_bound::<Value>(
+      ("s1", id),
+      AgentOp::Report,
+      timeout,
+      None,
+      &cancel,
+    )
+  };
+  assert_eq!(
+    bound(1).await.unwrap_err().code,
+    ErrorCode::AgentOffline
+  );
+  let mut call = Box::pin(bound(2));
+  assert!(futures_util::poll!(&mut call).is_pending());
+  let CoreMsg::Request { id, .. } = rx.try_recv().unwrap() else {
+    panic!("新连接没有收到请求")
+  };
+  new.deliver_reply(AgentMsg::Response {
+    id,
+    result: Ok(Value::from("ok")),
+  });
+  assert_eq!(call.await.unwrap(), "ok");
+  new.closed.cancel();
+  assert!(!hub.is_online("s1"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_timeout_and_dropped_caller_send_cancel_or_close_when_ctrl_full()
+ {
+  let hub = Hub::default();
+  let cancel = CancellationToken::new();
+  let timeout = Duration::from_secs(5);
+  let call = || {
+    hub.call::<Value>("s1", AgentOp::Report, timeout, None, &cancel)
+  };
+  let (mut conn, _) = probe_connection(1, "s1");
+  let (tx, mut rx) = mpsc::channel(1);
+  conn.ctrl_tx = tx;
+  hub.register("s1", conn.clone());
+  let read_id = |rx: &mut mpsc::Receiver<CoreMsg>| {
+    let CoreMsg::Request { id, .. } = rx.try_recv().unwrap() else {
+      panic!("没有收到请求")
+    };
+    id
+  };
+  let begin = tokio::time::Instant::now();
+  let mut request = Box::pin(call());
+  assert!(futures_util::poll!(&mut request).is_pending());
+  let id = read_id(&mut rx);
+  let err = request.await.unwrap_err();
+  assert_eq!(err.code, ErrorCode::Timeout);
+  assert!(err.message.contains("超过 5 秒没有响应"));
+  assert_eq!(begin.elapsed().as_secs(), (timeout + GRACE).as_secs());
+  assert!(
+    matches!(rx.try_recv(), Ok(CoreMsg::Cancel { id: got }) if got == id)
+  );
+  assert!(lock(&conn.pending).is_empty());
+
+  let mut request = Box::pin(call());
+  assert!(futures_util::poll!(&mut request).is_pending());
+  let id = read_id(&mut rx);
+  drop(request);
+  assert!(
+    matches!(rx.try_recv(), Ok(CoreMsg::Cancel { id: got }) if got == id)
+  );
+  assert!(lock(&conn.pending).is_empty());
+  assert!(!conn.closed.is_cancelled());
+
+  let mut request = Box::pin(call());
+  assert!(futures_util::poll!(&mut request).is_pending());
+  read_id(&mut rx);
+  conn.ctrl_tx.try_send(CoreMsg::KeyAccepted).unwrap();
+  drop(request);
+  assert!(conn.closed.is_cancelled());
+  assert!(lock(&conn.pending).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_grace_accepts_late_wrapup_reply_and_times_out_when_silent()
+ {
+  let hub = Hub::default();
+  let (mut requests, mut cancels) = hub.mock_agent_channel("s1");
+  hub.mock_safe_backup_agent("s1");
+  for reply in [true, false] {
+    let cancel = CancellationToken::new();
+    let call = hub.call::<Value>(
+      "s1",
+      AgentOp::ServiceStopForData {
+        project: "app".into(),
+      },
+      Duration::from_secs(60),
+      None,
+      &cancel,
+    );
+    let agent = async {
+      let req = requests.recv().await.unwrap();
+      cancel.cancel();
+      assert_eq!(cancels.recv().await, Some(req.id));
+      if reply {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        req.reply(Ok(serde_json::json!(["c1"])));
+      }
+    };
+    let start = tokio::time::Instant::now();
+    let (result, done) = tokio::join!(
+      call,
+      tokio::time::timeout(Duration::from_secs(10), agent)
+    );
+    done.unwrap();
+    if reply {
+      assert_eq!(result.unwrap(), serde_json::json!(["c1"]));
+    } else {
+      let err = result.unwrap_err();
+      assert_eq!(err.code, ErrorCode::Timeout);
+      assert!(err.message.contains("未收到 agent 收尾确认"));
+      assert_eq!(start.elapsed().as_secs(), 250);
+    }
+    assert!(lock(&lock(&hub.conns)["s1"].pending).is_empty());
+  }
+}
+
 #[tokio::test]
 async fn stale_conn_late_replies_and_reports_do_not_corrupt_new_conn()
 {

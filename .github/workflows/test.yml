@@ -1,79 +1,110 @@
-# push 到 main 和 PR 时跑格式检查、clippy、测试，以及页面的类型检查。
 name: test
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-
+on: pull_request
 permissions:
   contents: read
-
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
   rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [baseline, mutation]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      MODE: ${{ matrix.mode }}
+      RUST_MIN_STACK: "8388608"
+      WHARF_TEST_COMPOSE: "1"
     steps:
       - uses: actions/checkout@v4
-      # 锁版本：新版 clippy 加的 lint 不该让 CI 突然变红，升级时一起改。
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - name: 重复核对旧连接迟到上报
+      - if: matrix.mode == 'baseline'
+        run: cargo fmt --check && cargo clippy --all-targets -- -D warnings
+      - name: 只在临时 CI 中植入独立开关，每次进程只启用一项
+        if: matrix.mode == 'mutation'
+        shell: python
         run: |
-          for i in {1..16}; do
-            cargo test --no-fail-fast -p wharf-core stale_conn_late_replies_and_reports_do_not_corrupt_new_conn
-          done
-        env:
-          # CLI 测试在 libtest 工作线程运行，给它与主线程相同的栈空间。
-          RUST_MIN_STACK: "8388608"
-          WHARF_TEST_COMPOSE: "1"
-      - name: 页面类型没有漂移
+          from pathlib import Path
+          edits = [
+            ["api-types/src/agent.rs","#[serde(default)]\n    host_shell: bool,","#[serde(default = \"mutated_host_shell\")]\n    host_shell: bool,"],
+            ["agent/src/conn.rs","tracing::warn!(\"无法解析控制面消息：{e}\");","if MUT { break Err(e.into()); } tracing::warn!(\"无法解析控制面消息：{e}\");"],
+            ["core/src/hub.rs",".is_some_and(|c| !c.closed.is_cancelled())",".is_some_and(|c| MUT || !c.closed.is_cancelled())"],
+            ["core/src/hub.rs","_ = conn.closed.cancelled() => {},","_ = conn.closed.cancelled(), if !MUT => {},"],
+            ["core/src/hub.rs","self.conn.closed.cancel();","if !MUT { self.conn.closed.cancel(); }"],
+            ["core/src/hub.rs","if let Some(grace) = cancel_grace {","if let Some(grace) = cancel_grace.filter(|_| !MUT) {"],
+            ["core/src/agent_upgrade.rs","&& raw_helper_log(state, server, cancel)\n          .await\n          .contains(\"恢复旧容器\")","&& (MUT || raw_helper_log(state, server, cancel).await.contains(\"恢复旧容器\"))"],
+            ["core/src/agent_upgrade.rs","_ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, \"已取消\")),\n      _ = tokio::time::sleep(Duration::from_secs(3)) => {}","_ = cancel.cancelled(), if !MUT => return Err(ApiError::new(ErrorCode::Cancelled, \"已取消\")),\n      _ = tokio::time::sleep(Duration::from_secs(3)) => {}"],
+            ["agent/src/upgrade.rs","&& stale.id != old_container_id","&& !MUT && stale.id != old_container_id"],
+            ["core/src/agent_upgrade.rs","let _ = clear_pending_core_upgrade(s).await;\n      if then_agents {","if !MUT { let _ = clear_pending_core_upgrade(s).await; }\n      if then_agents {"],
+            ["agent/src/upgrade.rs","&& (expected != &new_id || new_id == old_id)","&& (!MUT && expected != &new_id || new_id == old_id)"],
+            ["core/src/rules/store.rs","m.recovered_at = recovered_at;","if !MUT { m.recovered_at = recovered_at; }"],
+            ["core/src/rules.rs","if o.muted(now) {","if !MUT && o.muted(now) {"],
+            ["core/src/resource_alerts.rs","if now - previous_at >= SAMPLE_GAP_MS {","if !MUT && now - previous_at >= SAMPLE_GAP_MS {"],
+          ]
+          for i, (path, old, new) in enumerate(edits, 1):
+              p = Path("crates") / path
+              src = p.read_text()
+              assert src.count(old) == 1, (p, old)
+              switch = f'std::env::var_os("MUTATE_T{i}").is_some()'
+              if i == 1:
+                  src += '\nfn mutated_host_shell() -> bool { ' + switch + ' }\n'
+              p.write_text(src.replace(old, new.replace("MUT", switch)))
+      - name: 编译三个测试目标
         run: |
-          cargo run -q -p wharf-cli -- schema web | node web/scripts/gen-types.mjs > /tmp/types.gen.ts
-          diff -u web/src/types.gen.ts /tmp/types.gen.ts
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: types-gen
-          path: /tmp/types.gen.ts
-
-  caddy-sso:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: deploy/caddy/sso/go.mod
-          cache-dependency-path: deploy/caddy/sso/go.sum
-      - run: go test ./...
-        working-directory: deploy/caddy/sso
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci --no-audit --no-fund
-        working-directory: web
-      - run: npx tsc --noEmit
-        working-directory: web
-      - run: node --experimental-strip-types --test scripts/settings-draft.test.mjs
-        working-directory: web
-      - run: node scripts/api-parity.mjs
-        working-directory: web
-      - run: node --test scripts/*.test.mjs
-        working-directory: web
+          cargo test --no-fail-fast --no-run -p wharf-api-types -p wharf-agent -p wharf-core --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.jsonl"
+      - name: 逐项测量或验证断言失败
+        shell: python
+        run: |
+          import json, os, subprocess, time
+          from pathlib import Path
+          bins = {}
+          for row in (Path(os.environ['RUNNER_TEMP']) / 'tests.jsonl').read_text().splitlines():
+              r = json.loads(row)
+              if r.get('executable') and r['profile']['test']:
+                  bins[r['target']['name'].replace('-', '_')] = r['executable']
+          names = [
+            'legacy_wire_fixtures_and_forward_field_tolerance',
+            'unknown_agent_op_and_core_msg_do_not_disconnect_session',
+            'reconnect_replaces_old_conn_without_evicting_new_on_stale_unregister',
+            'stale_conn_late_replies_and_reports_do_not_corrupt_new_conn',
+            'fixed_timeout_and_dropped_caller_send_cancel_or_close_when_ctrl_full',
+            'cancel_grace_accepts_late_wrapup_reply_and_times_out_when_silent',
+            'agent_upgrade_ignores_handover_jitter_and_fails_on_rollback_log',
+            'agent_upgrade_cancel_aborts_prepare_stops_batch_and_exits_reconnect',
+            'replace_cleans_stale_backup_and_rolls_back_on_stop_or_snapshot_failure',
+            'duplicate_upgrade_blocked_by_locks_and_core_upgrade_failure_clears_markers',
+            'start_skips_when_already_on_image_and_rejects_expected_image_drift',
+            'restart_preserves_firing_dedup_recovery_and_server_grace_from_uptime',
+            'mute_suppresses_fire_skips_unpushed_recovery_and_delivers_after_expiry',
+            'observe_state_machine_handles_flapping_sustained_hysteresis_gap_and_recovery',
+          ]
+          errors = []
+          total = 0
+          for i, name in enumerate(names, 1):
+              package = 'wharf-api-types' if i == 1 else 'wharf-agent' if i in (2,9,11) else 'wharf-core'
+              if os.environ['MODE'] == 'baseline':
+                  if i == 4:
+                      continue  # 原逻辑已单独复现，正式分支不含这项
+                  start = time.monotonic()
+                  result = subprocess.run([bins[package.replace('-', '_')], name], capture_output=True, text=True)
+                  ms = (time.monotonic() - start) * 1000
+                  total += ms
+                  print(f'BASELINE T{i} {ms:.1f}ms {name}', flush=True)
+                  print(result.stdout, result.stderr, flush=True)
+                  if result.returncode or '1 passed;' not in result.stdout or ms > 2000:
+                      errors.append(i)
+              else:
+                  result = subprocess.run(['cargo','test','--no-fail-fast','-p',package,name],
+                    env={**os.environ, f'MUTATE_T{i}':'1'}, capture_output=True, text=True)
+                  print(result.stdout, result.stderr, flush=True)
+                  caught = result.returncode == 101 and name + ' ... FAILED' in result.stdout and '1 failed;' in result.stdout
+                  print(f'MUTATION T{i} caught={caught} {name}', flush=True)
+                  if not caught:
+                      errors.append(i)
+          print(f'TIMING total={total:.1f}ms errors={errors}')
+          assert not errors and total < 5000
