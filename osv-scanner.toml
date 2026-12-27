@@ -4,3 +4,9 @@
 # id = "漏洞编号"
 # effectiveUntil = 2026-12-31
 # reason = "暂时无法修复的原因和后续安排"
+
+# go-jose v3：Caddy 间接引入，v3 没有修复版本，v4 不能替代旧导入路径，等上游移除。
+[[IgnoredVulns]]
+id = "GHSA-mgcc-cww5-fp2q"
+effectiveUntil = 2027-03-26
+reason = "go-jose v3 无补丁，由 Caddy 间接引入；默认入口推断不触发，等待上游移除 v3"
