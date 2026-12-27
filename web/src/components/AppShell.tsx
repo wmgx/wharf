@@ -100,6 +100,13 @@ function SearchGroup({ query, heading, children }: { query: string; heading: str
 
 type ActiveAction = { service: string; action: string; autoRun: boolean };
 
+function stopRepeatedEnter(event: React.KeyboardEvent) {
+  if (event.key === "Enter" && event.repeat) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
 function SearchActionDialog({ selection, runnable, onClose }: {
   selection: ActiveAction;
   runnable: boolean;
@@ -132,7 +139,7 @@ function SearchActionDialog({ selection, runnable, onClose }: {
   }
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent aria-describedby={undefined}>
+      <DialogContent aria-describedby={undefined} onKeyDownCapture={stopRepeatedEnter}>
         <DialogHeader><DialogTitle>{service} / {action}</DialogTitle></DialogHeader>
         {info === null ? <Notice kind="bad">动作不可用</Notice> : <Skeleton className="h-32 rounded-lg" />}
         <DialogFooter><Button variant="ghost" onClick={onClose}>关闭</Button></DialogFooter>
@@ -631,13 +638,9 @@ export function AppShell({
 
       {/* ⌘K 全局搜索 */}
       <CommandDialog shouldFilter={false} title="全局搜索" description="搜索对象和常用页面" open={cmdOpen && !activeAction} onOpenChange={setCmdOpen}>
-        <CommandInput value={query} onValueChange={setQuery} aria-label="全局搜索" placeholder="搜索服务、域名、服务器、任务、备忘…"
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && event.repeat) {
-              event.preventDefault();
-              event.stopPropagation();
-            }
-          }}
+        <CommandInput
+          value={query} onValueChange={setQuery} onKeyDownCapture={stopRepeatedEnter}
+          aria-label="全局搜索" placeholder="搜索服务、域名、服务器、任务、备忘…"
         />
         <CommandList>
           {!actionMatches.length && <CommandEmpty>没有匹配项</CommandEmpty>}
