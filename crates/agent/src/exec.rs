@@ -733,6 +733,24 @@ pub(crate) async fn kill_group(
 mod tests {
   use super::*;
 
+  /// 进程还在跑。已退出但还没被父进程回收的僵尸也算已结束：
+  /// 测试环境的 1 号进程不一定及时回收孤儿，`kill(pid, 0)` 对僵尸仍返回成功。
+  fn still_running(pid: i32) -> bool {
+    // SAFETY: 只探测进程是否存在，不发送信号。
+    if unsafe { libc::kill(pid, 0) } != 0 {
+      return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+      // comm 可能含空格和括号，取最后一个 ')' 之后的状态字段。
+      Ok(stat) => stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_none_or(|state| state != "Z" && state != "X"),
+      // 探测之后刚被回收。
+      Err(_) => false,
+    }
+  }
+
   #[tokio::test]
   async fn stall_timeout_kills_hung_command_even_with_unchanged_status()
    {
@@ -779,7 +797,7 @@ mod tests {
       .parse()
       .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    let alive = still_running(pid);
     assert!(!alive, "grandchild {pid} still alive");
   }
 
@@ -873,7 +891,7 @@ mod tests {
       .parse()
       .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    let alive = still_running(pid);
     assert!(!alive, "grandchild {pid} still alive");
   }
 
@@ -916,7 +934,7 @@ mod tests {
       .parse()
       .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    let alive = still_running(pid);
     assert!(!alive, "grandchild {pid} still alive");
   }
 

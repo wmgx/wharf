@@ -294,6 +294,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
       },
     },
   };
+  #[cfg(unix)]
+  if std::process::id() == 1 {
+    tracing::warn!(
+      "wharf-agent 是 1 号进程，被杀命令留下的孙进程不会被回收。请用带 tini 的新镜像，或给容器加 --init"
+    );
+  }
   upgrade::sweep_helper();
   task::cleanup(&cli.data_dir)?;
   restic::cleanup_temp_keys(&cli.data_dir);

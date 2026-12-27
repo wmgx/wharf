@@ -40,8 +40,9 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 FROM base AS agent
 LABEL wharf.system=agent
 # rsync：迁移服务时在两台 agent 之间同步数据。
+# tini：当 1 号进程，回收被杀命令留下的孙进程，避免僵尸进程占满进程数。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends rsync git \
+ && apt-get install -y --no-install-recommends rsync git tini \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
@@ -49,7 +50,9 @@ COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 COPY --from=build /out/wharf-agent /usr/local/bin/wharf-agent
 ENV WHARF_DATA_DIR=/var/lib/wharf
-ENTRYPOINT ["wharf-agent"]
+# 容器另加了 --init 时 tini 不是 1 号进程，登记为 subreaper 后孤儿进程仍会交给它回收。
+ENV TINI_SUBREAPER=1
+ENTRYPOINT ["/usr/bin/tini", "--", "wharf-agent"]
 CMD ["run"]
 
 FROM restic/restic:0.18.1@sha256:39d9072fb5651c80d75c7a811612eb60b4c06b32ffe87c2e9f3c7222e1797e76 AS restic
@@ -58,7 +61,7 @@ FROM base AS core
 COPY --from=restic /usr/bin/restic /usr/local/bin/restic
 LABEL wharf.system=core
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git \
+ && apt-get install -y --no-install-recommends git tini \
  && rm -rf /var/lib/apt/lists/*
 ARG WHARF_BUILD=
 ARG WHARF_REQUIRE_CLI_SHA256SUMS=0
@@ -72,5 +75,6 @@ RUN --mount=type=secret,id=cli_sha256sums \
     fi
 COPY --from=build /out/wharf-core /out/wharf /usr/local/bin/
 ENV WHARF_DATA_DIR=/var/lib/wharf-core
+ENV TINI_SUBREAPER=1
 EXPOSE 7700
-ENTRYPOINT ["wharf-core"]
+ENTRYPOINT ["/usr/bin/tini", "--", "wharf-core"]
