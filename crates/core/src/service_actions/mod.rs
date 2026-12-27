@@ -22,8 +22,8 @@ use wharf_api_types::{
   agent::{AgentOp, HTTP_CONNECT_FAILED, HttpFetch, HttpFetchResult},
   mask_values,
   service_actions::{
-    ActionAuth, ActionBinding, ActionCatalog, ActionInfo,
-    ActionListItem, ActionSet, ActionSpec, Effect,
+    ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
+    ActionSet, Effect,
   },
   spec::ServiceSpec,
   view::Perm,
@@ -208,7 +208,10 @@ fn auth_header<'a>(
   name: &str,
   binding: &ActionBinding,
   set: &'a ActionSet,
-) -> Result<Option<(&'a ActionAuth, &'a str)>, ApiError> {
+) -> Result<
+  Option<(&'a wharf_api_types::service_actions::ActionAuth, &'a str)>,
+  ApiError,
+> {
   Ok(if let Some(auth) = &set.auth {
     let secret = &binding.secret;
     if secret_policy::is_system_secret(secret)
@@ -236,7 +239,7 @@ fn auth_header<'a>(
 async fn fetch(
   state: &AppState,
   server: &str,
-  action: &ActionSpec,
+  action: &wharf_api_types::service_actions::ActionSpec,
   job: HttpFetch,
   cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<HttpFetchResult, ApiError> {

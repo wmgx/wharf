@@ -42,9 +42,9 @@ function headers(json: boolean): HeadersInit {
 
 async function request<T>(
   method: string,
-  path: string,
+  path: string | Request,
   body?: unknown,
-  init?: { signal?: AbortSignal; cache?: RequestCache; redirect?: RequestRedirect },
+  init?: { signal?: AbortSignal },
 ): Promise<T> {
   let resp: Response;
   try {
@@ -57,7 +57,7 @@ async function request<T>(
           : body instanceof Blob
             ? body
             : JSON.stringify(body),
-      ...init,
+      signal: init?.signal,
     });
   } catch (err) {
     if (init?.signal?.aborted) throw err;
@@ -107,9 +107,10 @@ export const api = {
     request<unknown>("POST", `/api/runs/${id}/cancel`, {}),
   runTask: (name: string, confirmedWrite = false) => {
     const path = `/api/tasks/${encodeURIComponent(name)}/run`;
-    return request<{ status: string }>("POST", confirmedWrite ? path : path + "?read_only=true", {}, {
-      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(30000),
+    const target = new Request(confirmedWrite ? path : path + "?read_only=true", {
+      cache: "no-store", redirect: "error",
     });
+    return request<{ status: string }>("POST", target, {}, { signal: AbortSignal.timeout(30000) });
   },
   armed: () => request<ArmedApplyView | null>("GET", "/api/apply/armed"),
   confirmArmed: (run_id?: string) =>
