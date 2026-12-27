@@ -220,8 +220,9 @@ export const TaskForm = forwardRef<
 
   const services = status?.services ?? [];
   const clash = !task && taken.includes(name);
+  const manualOnly = (kind === "script" || kind === "action") && !schedule.trim();
   const validSchedule =
-    (kind === "script" && !schedule.trim()) ||
+    manualOnly ||
     schedule.trim().split(/\s+/).length === 5;
 
   const spec = useCallback((): TaskSpec => {
@@ -846,7 +847,7 @@ export const TaskForm = forwardRef<
         htmlFor="task-schedule"
         note={
           <span className={validSchedule ? undefined : "text-destructive"}>
-            {kind === "script" && !schedule.trim()
+            {manualOnly
               ? "只手动运行"
               : validSchedule
                 ? `${cronText(schedule) ? `${cronText(schedule)} · ` : ""}北京时间`

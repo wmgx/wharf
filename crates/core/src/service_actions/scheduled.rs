@@ -101,7 +101,7 @@ fn resolve(
   Ok(out)
 }
 
-fn sensitive(key: &str, v: &Value) -> bool {
+fn sensitive(key: &str, v: &Value, known: &[String]) -> bool {
   let s = v.as_str().unwrap_or_default();
   if let Some((0, inner)) = next_placeholder(s)
     && inner.len() + 4 == s.len()
@@ -126,6 +126,7 @@ fn sensitive(key: &str, v: &Value) -> bool {
     ]
     .iter()
     .any(|part| lower.contains(part))
+    || known.iter().any(|secret| s.contains(secret))
     || mask::sensitive_value(s)
 }
 
@@ -208,7 +209,7 @@ pub(crate) fn validate<'a>(
       _ => std::slice::from_mut(raw),
     };
     for item in items {
-      if sensitive(key, item) {
+      if sensitive(key, item, &snap.log_values) {
         return Err(ApiError::invalid(format!(
           "参数 {key} 疑似敏感值，请先存入密钥库再写成 [[密钥名]] 引用"
         )));

@@ -2243,11 +2243,6 @@ pub(crate) fn need_perm(
     crate::token_scope::require_service(auth, service)?;
     return Ok(());
   }
-  if let Some(allowed) = &auth.services {
-    return Err(
-      crate::token_scope::forbidden(&auth.name, allowed, "").into(),
-    );
-  }
   let target = crate::host_access::HostTarget::Task(spec);
   if crate::host_access::assess(target).required {
     return crate::host_access::require_with(
@@ -2267,6 +2262,23 @@ pub(crate) fn need_perm(
     auth.require(Perm::Exec)?;
   }
   Ok(())
+}
+
+// 限定服务的令牌只新增动作任务的写权限，保留原有的详情读取规则。
+fn need_change_perm(
+  auth: &Auth,
+  spec: &TaskSpec,
+  world: &crate::world::World,
+  core_server: Option<&str>,
+) -> Result<(), crate::api::AppError> {
+  if let Some(allowed) = &auth.services
+    && !matches!(spec.how, TaskKind::Action { .. })
+  {
+    return Err(
+      crate::token_scope::forbidden(&auth.name, allowed, "").into(),
+    );
+  }
+  need_perm(auth, spec, world, core_server)
 }
 
 fn run_view(r: &rusqlite::Row) -> rusqlite::Result<TaskRunView> {
@@ -2442,12 +2454,22 @@ pub async fn put(
     spec.server = server.to_string();
   }
   let core_server = crate::join::core_server_of(&snap);
-  need_perm(&auth, &spec, &snap.world, core_server.as_deref())?;
+  need_change_perm(
+    &auth,
+    &spec,
+    &snap.world,
+    core_server.as_deref(),
+  )?;
   check_action_write(&auth, &spec, &snap.world)?;
   let previous =
     load_one_row(&s, &name).await?.map(|(_, spec, _)| spec);
   if let Some(old) = &previous {
-    need_perm(&auth, old, &snap.world, core_server.as_deref())?;
+    need_change_perm(
+      &auth,
+      old,
+      &snap.world,
+      core_server.as_deref(),
+    )?;
     check_action_write(&auth, old, &snap.world)?;
   }
   let admin = auth.has(Perm::Admin);
@@ -2629,7 +2651,7 @@ pub async fn remove(
 ) -> ApiResult<serde_json::Value> {
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
@@ -2639,6 +2661,13 @@ pub async fn remove(
   let _guard = RunGuard::acquire(&name).ok_or_else(|| {
     ApiError::new(ErrorCode::Busy, "任务仍在运行，结束后再删除")
   })?;
+  if matches!(spec.how, TaskKind::Action { .. })
+    && load_one(&s, &name).await? != spec
+  {
+    return Err(
+      ApiError::new(ErrorCode::Conflict, "任务配置已变更").into(),
+    );
+  }
   // 先在持锁期间完成远端持久化目录删除，失败时保留数据库记录以便用户重试。
   if q.data && matches!(spec.how, TaskKind::Script { .. }) {
     let result: wharf_api_types::agent::RemoveDataResult = s
@@ -2739,7 +2768,7 @@ pub async fn run_now(
 ) -> ApiResult<serde_json::Value> {
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
@@ -2929,7 +2958,7 @@ pub async fn cancel_run(
     .await?;
   let spec = load_one(&s, &name).await?;
   let snap = snapshot::load(&s.db).await?;
-  need_perm(
+  need_change_perm(
     &auth,
     &spec,
     &snap.world,
