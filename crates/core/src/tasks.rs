@@ -522,11 +522,22 @@ pub(crate) async fn load(
 pub(crate) fn load_rows(
   c: &rusqlite::Connection,
 ) -> Result<Vec<(String, TaskSpec, i64)>, ApiError> {
+  query_rows(c, None)
+}
+
+fn query_rows<T: serde::de::DeserializeOwned>(
+  c: &rusqlite::Connection,
+  only: Option<&str>,
+) -> Result<Vec<(String, T, i64)>, ApiError> {
   let mut stmt = c
-    .prepare("SELECT name, spec, updated_at FROM tasks ORDER BY name")
+    .prepare(if only.is_some() {
+      "SELECT name, spec, updated_at FROM tasks WHERE name = ?1"
+    } else {
+      "SELECT name, spec, updated_at FROM tasks ORDER BY name"
+    })
     .map_err(sql_err)?;
   let rows = stmt
-    .query_map([], |r| {
+    .query_map(rusqlite::params_from_iter(only), |r| {
       Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
     })
     .map_err(sql_err)?;
@@ -549,21 +560,7 @@ async fn load_one_row(
   let name = name.to_string();
   state
     .db
-    .call(move |c| {
-      let row: Option<(String, i64)> = c
-        .query_row(
-          "SELECT spec, updated_at FROM tasks WHERE name = ?1",
-          [&name],
-          |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_err)?;
-      Ok(row.and_then(|(spec, updated)| {
-        serde_json::from_str(&spec)
-          .ok()
-          .map(|spec| (name, spec, updated))
-      }))
-    })
+    .call(move |c| Ok(query_rows(c, Some(&name))?.pop()))
     .await
 }
 
