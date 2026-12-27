@@ -131,8 +131,18 @@ pub(crate) fn save_in_tx(
   record.scope_services =
     service_scope(plan, effects, before, after, writes);
   for write in writes {
-    let Some((kind, name, _)) = write_target(write) else {
-      continue;
+    let (kind, name) = match write {
+      Write::Upsert { kind, name, .. }
+      | Write::Delete { kind, name } => (kind, name),
+      // 不复制凭据，只保留不可逆操作涉及的资源名。
+      Write::UpsertSecret { name, .. } => {
+        record.sensitive_resources.push(format!("secret/{name}"));
+        continue;
+      }
+      Write::SetRouteSsoAccount { hostname, .. } => {
+        record.sensitive_resources.push(format!("route/{hostname}"));
+        continue;
+      }
     };
     let address = format!("{kind}/{name}");
     record
@@ -225,6 +235,12 @@ impl UndoRecord {
     let reversible = self.non_reversible_reasons.is_empty()
       && !self.inverse_changes.is_empty();
     let already_undone = self.undone_by.is_some();
+    let resources: BTreeSet<_> = self
+      .after
+      .keys()
+      .chain(&self.sensitive_resources)
+      .cloned()
+      .collect();
     UndoStatusView {
       available: true,
       run_id: Some(self.run_id.clone()),
@@ -236,7 +252,7 @@ impl UndoRecord {
       can_undo: reversible
         && !already_undone
         && stale_resources.is_empty(),
-      resources: self.after.keys().cloned().collect(),
+      resources: resources.into_iter().collect(),
       undo_of: if scoped { None } else { self.undo_of.clone() },
       undone_by: if scoped { None } else { self.undone_by.clone() },
       summary: self.summary.clone(),
@@ -349,9 +365,10 @@ fn conflict(
   scope: Scope<'_>,
 ) -> Result<ApiError, ApiError> {
   let mut stmt = c.prepare(
-    "SELECT record,seq,undo_of,undone_by FROM undo_records
-     WHERE seq>?1 AND EXISTS (SELECT 1 FROM json_each(record,'$.after') WHERE key=?2)
-     ORDER BY seq DESC"
+    "SELECT u.record,u.seq,u.undo_of,u.undone_by,source.seq FROM undo_records u
+     LEFT JOIN undo_records source ON source.run_id=u.undo_of
+     WHERE u.seq>?1 AND EXISTS (SELECT 1 FROM json_each(u.record,'$.after') WHERE key=?2)
+     ORDER BY u.seq DESC"
   ).map_err(sql_err)?;
   let mut details = Vec::new();
   let mut first: Option<(i64, String)> = None;
@@ -373,15 +390,20 @@ fn conflict(
         break;
       }
       latest = false;
+      // 已抵消的执行和对应的撤销都不应成为下一条撤销建议。
+      let source: Option<i64> = row.get(4).map_err(sql_err)?;
+      if later.undone_by.is_some()
+        || source.is_some_and(|seq| seq > record.seq)
+      {
+        continue;
+      }
       if value == &record.after[&address] {
         break;
       }
-      if later.undone_by.is_none() {
-        if first.as_ref().is_none_or(|(seq, _)| later.seq > *seq) {
-          first = Some((later.seq, later.run_id.clone()));
-        }
-        ids.push(later.run_id);
+      if first.as_ref().is_none_or(|(seq, _)| later.seq > *seq) {
+        first = Some((later.seq, later.run_id.clone()));
       }
+      ids.push(later.run_id);
     }
     let reason = if outside {
       "存在令牌范围外的改动".into()

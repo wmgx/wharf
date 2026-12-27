@@ -49,6 +49,8 @@ pub(crate) struct UndoRecord {
   after: BTreeMap<String, Option<history::Content>>,
   #[serde(default)]
   scope_services: Option<BTreeSet<String>>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  sensitive_resources: Vec<String>,
   #[serde(skip)]
   seq: i64,
   #[serde(skip)]
@@ -267,11 +269,10 @@ pub(crate) fn build_record(
       }
       KIND_BOOKMARK => {
         if let Some(row) = before.bookmarks.get(name) {
-          let id = (!is_delete).then(|| name.to_string());
           ordered.push((
             30,
             Change::UpsertBookmark {
-              id,
+              id: Some(name.to_string()),
               spec: row.spec.clone(),
             },
             format!("恢复书签 {name}"),
@@ -362,6 +363,7 @@ pub(crate) fn build_record(
     inverse_changes,
     after: BTreeMap::new(),
     scope_services: None,
+    sensitive_resources: Vec::new(),
     seq: 0,
     undo_of: None,
     undone_by: None,
@@ -370,34 +372,36 @@ pub(crate) fn build_record(
   }
 }
 
-pub(crate) async fn build_reverse_plan(
+pub(crate) async fn build_armed_rollback(
   state: &AppState,
   changes: Vec<Change>,
-  note: String,
-  admin: bool,
+  run_id: &str,
 ) -> Result<Planned, ApiError> {
   let snap = snapshot::load(&state.db).await?;
   planner::make_plan_inner(
     state,
     PlanRequest {
       changes,
-      note: Some(note),
+      note: Some(format!("带保险自动回滚 {run_id}")),
+      undo_of: Some(run_id.into()),
       ..Default::default()
     },
     snap,
     false,
-    admin,
+    true,
   )
   .await
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct Selector {
   run_id: Option<String>,
   plan_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct ListQuery {
   limit: Option<usize>,
 }
@@ -470,9 +474,9 @@ pub async fn create_plan(
     PlanRequest {
       changes: record.inverse_changes,
       note: Some(format!("撤销执行 {}", record.run_id)),
+      undo_of: Some(record.run_id),
       ..Default::default()
     },
-    Some(record.run_id),
   )
   .await
 }
@@ -486,7 +490,7 @@ mod tests {
   use wharf_api_types::plan::ApplyRequest;
 
   #[test]
-  fn undo_marks_secret_writes_as_non_reversible() {
+  fn undo_marks_secret_writes_and_purge_as_non_reversible() {
     let writes = [Write::UpsertSecret {
       name: "fixture".into(),
       value: "fixture-value".into(),
@@ -494,13 +498,23 @@ mod tests {
     let record = build_record(
       &World::default(),
       &writes,
-      &[],
-      "r",
-      "p",
+      &[StepPlan {
+        items: vec![1],
+        title: "下线并清数据".into(),
+        step: Step::ServiceDown {
+          server: "s1".into(),
+          service: "db".into(),
+          purge_data: true,
+          instance_id: None,
+          has_relative_mounts: false,
+        },
+      }],
+      "r_purge",
+      "p_purge",
       None,
       0,
     );
-    assert_eq!(record.non_reversible_reasons.len(), 1);
+    assert_eq!(record.non_reversible_reasons.len(), 2);
     assert!(record.inverse_changes.is_empty());
     assert!(record.after.is_empty());
   }
@@ -701,7 +715,23 @@ mod tests {
   #[tokio::test]
   async fn scoped_token_cannot_read_plan_or_apply_foreign_undo() {
     let state = test_state();
-    let id = set(&state, "X", "a").await;
+    crate::backup::tests::seed_servers(&state).await;
+    crate::backup::tests::seed_service(&state, "other", false).await;
+    let planned = planner::make_plan(
+      &state,
+      PlanRequest {
+        changes: vec![Change::EditServiceTags {
+          name: "other".into(),
+          add: vec!["test".into()],
+          remove: vec![],
+        }],
+        ..Default::default()
+      },
+    )
+    .await
+    .unwrap();
+    planner::save(&state, &planned).await.unwrap();
+    let id = apply(&state, planned.plan, &auth(true)).await.unwrap();
     let scoped = || Auth {
       services: Some(BTreeSet::from(["app".into()])),
       ..auth(false)
@@ -727,7 +757,7 @@ mod tests {
     .unwrap_err()
     .0;
     assert_eq!(error.code, ErrorCode::Forbidden);
-    assert!(!error.message.contains("var/X"));
+    assert!(!error.message.contains("other"));
     let req = UndoRequest {
       run_id: Some(id),
       ..Default::default()
@@ -739,7 +769,11 @@ mod tests {
         .code,
       ErrorCode::Forbidden
     );
-    let plan = reverse(&state, auth(true), req).await.unwrap();
+    let owner = Auth {
+      services: Some(BTreeSet::from(["other".into()])),
+      ..auth(false)
+    };
+    let plan = reverse(&state, owner, req).await.unwrap();
     assert_eq!(
       apply(&state, plan, &scoped()).await.unwrap_err().code,
       ErrorCode::Forbidden

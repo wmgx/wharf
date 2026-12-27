@@ -4075,8 +4075,7 @@ async fn make_plan(
     }
     PlanInput::Standard(req) => *req,
   };
-  standard_plan(s, auth, query, audit, cli_api(&headers), req, None)
-    .await
+  standard_plan(s, auth, query, audit, cli_api(&headers), req).await
 }
 
 /// 手动撤销与普通计划共用请求预检、范围校验和返回内容裁剪。
@@ -4087,7 +4086,6 @@ pub(crate) async fn standard_plan(
   audit: crate::audit::AuditSlot,
   cli_version: Option<u32>,
   req: PlanRequest,
-  undo_of: Option<String>,
 ) -> ApiResult<Plan> {
   if let Err(error) =
     planner::require_plan_request(&s, &auth, &req).await
@@ -4176,7 +4174,7 @@ pub(crate) async fn standard_plan(
         .flatten()
     }));
   }
-  let mut planned = if req.service_action.is_some() {
+  let planned = if req.service_action.is_some() {
     planner::make_service_action_plan(
       &s,
       req,
@@ -4207,7 +4205,6 @@ pub(crate) async fn standard_plan(
     &planned.plan,
     &planned.route_effects,
   )?;
-  planned.undo_of = undo_of;
   if query.preview_secrets.is_none() {
     planner::save(&s, &planned).await?;
   }

@@ -17,6 +17,9 @@ use crate::{
 )]
 #[serde(deny_unknown_fields)]
 pub struct PlanRequest {
+  /// 仅控制面生成撤销计划时设置，不接受客户端传入。
+  #[serde(skip)]
+  pub undo_of: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub service_action: Option<ServiceAction>,
   /// 局部修改。与 fleet、partial、service_action 互斥。
