@@ -483,6 +483,8 @@ pub async fn create_plan(
 
 #[cfg(test)]
 mod tests {
+  mod deployment;
+
   use super::*;
   use crate::{
     rules::tests::test_state, security_receipt::tests::auth,
