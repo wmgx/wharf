@@ -21,7 +21,7 @@ use wharf_api_types::{
   mask_values,
   service_actions::{
     ActionBinding, ActionCatalog, ActionInfo, ActionListItem,
-    ActionSet, Effect,
+    ActionSet, ActionSummary, ArgType, Effect,
   },
   spec::ServiceSpec,
   view::Perm,
@@ -120,6 +120,27 @@ pub(crate) async fn list(
           set: binding.set.clone(),
           about: set.about.clone(),
           actions: set.actions.keys().cloned().collect(),
+          items: set
+            .actions
+            .iter()
+            .filter_map(|(name, action)| {
+              Some(ActionSummary {
+                name: name.clone(),
+                about: action.about.clone(),
+                effect: action.effect?,
+                response: action.response,
+                needs_input: action.args.iter().any(|(key, arg)| {
+                  arg.required
+                    && arg.default.is_none()
+                    && !binding.defaults.contains_key(key)
+                }),
+                has_file_arg: action
+                  .args
+                  .values()
+                  .any(|arg| arg.kind == ArgType::File),
+              })
+            })
+            .collect(),
         })
       })
       .collect(),
