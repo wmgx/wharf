@@ -295,7 +295,7 @@ where
   };
   let base = api_base.trim_end_matches('/');
   let releases =
-    get(format!("{base}/repos/{repo}/releases?per_page=5")).await?;
+    get(format!("{base}/repos/{repo}/releases?per_page=20")).await?;
   let latest = releases
     .as_array()
     .into_iter()
@@ -575,6 +575,56 @@ mod tests {
     server.abort();
     direct_srv.abort();
     stall_srv.abort();
+  }
+
+  #[tokio::test]
+  async fn newer_build_skips_six_formal_releases() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+      let mut releases: Vec<_> = (0..6)
+        .map(|i| serde_json::json!({"tag_name": format!("v0.1.{i}")}))
+        .collect();
+      let formal_only = serde_json::to_string(&releases).unwrap();
+      releases.push(serde_json::json!({
+        "tag_name": "build-4d08beb",
+        "target_commitish": "4d08bebc1234567890"
+      }));
+      let list = "/repos/wmgx/wharf/releases?per_page=20";
+      for (path, body) in [
+        (list, serde_json::to_string(&releases).unwrap()),
+        (
+          "/repos/wmgx/wharf/compare/0442ec5...4d08bebc1234567890",
+          r#"{"status":"ahead"}"#.to_string(),
+        ),
+        (list, formal_only),
+      ] {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(
+          String::from_utf8_lossy(&buf[..n])
+            .starts_with(&format!("GET {path} "))
+        );
+        let resp = format!(
+          "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+      }
+    });
+    let client = base_builder().no_proxy().build().unwrap();
+    let check = || {
+      fetch_newer_build(&base, "wmgx/wharf", "0442ec5", |url| {
+        client.get(url).send()
+      })
+    };
+    assert!(matches!(check().await, Ok(Some(s)) if s == "4d08beb"));
+    assert!(matches!(
+      check().await,
+      Err(NewerFetchError::Fatal(s)) if s == "GitHub 上还没有发布过构建"
+    ));
+    server.await.unwrap();
   }
 
   #[tokio::test]
