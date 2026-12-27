@@ -1581,3 +1581,187 @@ pub struct HttpStreamChunk {
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub data: String,
 }
+
+#[cfg(test)]
+mod compat_tests {
+  use super::*;
+  use serde_json::{from_value, json, to_value};
+
+  // 只保留历史接收端要读的字段，避免新旧两端共用同一份类型。
+  #[derive(Deserialize)]
+  #[serde(tag = "type", rename_all = "snake_case")]
+  enum OldCoreWelcome864604ea {
+    Welcome {
+      signature: String,
+      #[serde(default)]
+      kx: Option<String>,
+    },
+  }
+
+  #[derive(Deserialize)]
+  struct OldUpgradeJobEfa8c0b2 {
+    tag: Option<String>,
+    pull: OldPullPolicyEfa8c0b2,
+    container: Option<String>,
+    ready: Option<String>,
+  }
+
+  #[derive(Deserialize)]
+  struct OldPullPolicyEfa8c0b2 {
+    mirrors: BTreeMap<String, Vec<String>>,
+    mirrors_only: bool,
+    attempt_timeout_secs: u64,
+    git_proxy: Option<String>,
+  }
+
+  #[derive(Deserialize)]
+  struct OldAgentReport864604ea {
+    version: String,
+    hostname: String,
+    os: String,
+    arch: String,
+    data_dir: String,
+    build: String,
+  }
+
+  #[test]
+  fn legacy_wire_fixtures_and_forward_field_tolerance() {
+    assert_eq!(crate::PROTOCOL, 2);
+    // efa8c0b2 的协议 1 和 864604ea 的协议 2 线格式。
+    let hello = |v| from_value::<AgentMsg>(v).unwrap();
+    assert!(matches!(
+      hello(json!({
+        "type":"hello","server":"s1","public_key":"pk1",
+        "signature":"sig1","nonce":"n1","version":"0.1.0","protocol":1
+      })),
+      AgentMsg::Hello {
+        protocol: 1,
+        kx: None,
+        host_shell: false,
+        safe_upgrade: false,
+        upgrade_pull_v2: false,
+        egress_v2: false,
+        ..
+      }
+    ));
+    assert!(matches!(
+      hello(json!({
+        "type":"hello","server":"s1","public_key":"pk1",
+        "signature":"sig2","nonce":"n2","kx":"kx2","version":"0.2.0",
+        "protocol":2,"host_shell":true,"forward":true
+      })),
+      AgentMsg::Hello {
+        protocol: 2, kx: Some(kx), host_shell: true, forward: true,
+        key_rotation: false, exec_guard_v1: false, ..
+      } if kx == "kx2"
+    ));
+    let report = |v| {
+      let AgentMsg::Report(r) = from_value(v).unwrap() else {
+        panic!("不是上报")
+      };
+      assert!(r.gcp.is_none() && r.time_ms.is_none());
+      assert!(r.log_hits.is_empty() && r.egress_runtime.is_none());
+      assert!(r.metrics.as_ref().unwrap().oom_events.is_empty());
+      *r
+    };
+    let v1 = report(json!({
+      "type":"report","version":"0.1.0","hostname":"s1-host",
+      "os":"linux","arch":"amd64","docker_version":"27.0.0",
+      "data_dir":"/var/lib/wharf","disk":{"total":1000,"free":500},
+      "metrics":{
+        "cpu":12.5,"mem_used":1024,"mem_total":4096,
+        "net_rx":10,"net_tx":20,"disk_used":500,"disk_total":1000,
+        "projects":{"app":{"cpu":1.5,"mem":128,"net_rx":1,"net_tx":2}}
+      }
+    }));
+    assert_eq!(v1.metrics.unwrap().projects["app"].mem, 128);
+    let result: UpgradeResult = from_value(json!({
+      "image":"ghcr.io/wmgx/wharf-agent:latest","started":true
+    }))
+    .unwrap();
+    assert!(result.started && result.check_error.is_none());
+    let v2 = report(json!({
+      "type":"report","version":"0.2.0","hostname":"s1-host",
+      "os":"linux","arch":"amd64","data_dir":"/var/lib/wharf",
+      "build":"864604e","docker_disk":{"total":2000,"free":1200},
+      "metrics":{
+        "cpu":5.0,"mem_used":512,"mem_total":4096,
+        "net_rx":0,"net_tx":0,"disk_used":800,"disk_total":2000,
+        "hosts":{"a.example.com":{
+          "reqs":10,"errors":1,"secs":60.0,"p50_ms":12.0,"p95_ms":45.0
+        }}
+      }
+    }));
+    assert_eq!(v2.docker_disk.as_ref().unwrap().free, 1200);
+    assert_eq!(
+      v2.metrics.as_ref().unwrap().hosts["a.example.com"].reqs,
+      10
+    );
+
+    let welcome = CoreMsg::Welcome {
+      signature: "sig2".into(),
+      kx: Some("kx2".into()),
+      backfill: true,
+      alt_signature: Some("alt".into()),
+      confirm_key: true,
+    };
+    let OldCoreWelcome864604ea::Welcome { signature, kx } =
+      from_value(to_value(welcome).unwrap()).unwrap();
+    assert_eq!(signature, "sig2");
+    assert_eq!(kx.as_deref(), Some("kx2"));
+
+    let job: UpgradeJob = from_value(json!({
+      "tag":"latest","container":"s1","ready":"ready",
+      "pull":{"mirrors":{},"mirrors_only":false,"attempt_timeout_secs":60,
+        "git_proxy":"http://203.0.113.1","github_mirror":"https://example.com",
+        "registry_proxy":"http://203.0.113.2",
+        "creds":{"example.com":{"username":"s1","password":""}}},
+      "expected_image":"sha256:new","health_url":"http://203.0.113.1/healthz",
+      "total_timeout_secs":300,"pull_stall_timeout_secs":10,
+      "pull_max_timeout_secs":120,"keep_old_image":true,
+      "rollback_image":"old","restore_snapshot":"snap"
+    })).unwrap();
+    let old: OldUpgradeJobEfa8c0b2 =
+      from_value(to_value(job).unwrap()).unwrap();
+    assert_eq!(old.tag.as_deref(), Some("latest"));
+    assert_eq!(old.container.as_deref(), Some("s1"));
+    assert_eq!(old.ready.as_deref(), Some("ready"));
+    assert!(old.pull.mirrors.is_empty() && !old.pull.mirrors_only);
+    assert_eq!(old.pull.attempt_timeout_secs, 60);
+    assert_eq!(
+      old.pull.git_proxy.as_deref(),
+      Some("http://203.0.113.1")
+    );
+
+    let new = AgentReport {
+      gcp: Some(crate::cloud::GcpIdentity {
+        project: "app".into(),
+        zone: "a".into(),
+        id: "s1".into(),
+      }),
+      backup_repos: Some(BTreeMap::from([("app".into(), 1)])),
+      time_ms: Some(1000),
+      log_hits: vec![crate::service_checks::LogHit {
+        id: "app".into(),
+        count: 1,
+        at: 1000,
+        lines: vec![],
+      }],
+      host_subnets: vec!["203.0.113.0/24".into()],
+      egress_runtime: Some(EgressRuntimeState::default()),
+      ..v2
+    };
+    let mut wire = to_value(new).unwrap();
+    let old: OldAgentReport864604ea =
+      from_value(wire.clone()).unwrap();
+    assert_eq!(old.version, "0.2.0");
+    assert_eq!(old.hostname, "s1-host");
+    assert_eq!(old.os, "linux");
+    assert_eq!(old.arch, "amd64");
+    assert_eq!(old.data_dir, "/var/lib/wharf");
+    assert_eq!(old.build, "864604e");
+    // 03eb0299 后的接收端也必须忽略未来新增字段。
+    wire["future_field"] = json!(true);
+    from_value::<AgentReport>(wire).unwrap();
+  }
+}

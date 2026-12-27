@@ -614,6 +614,9 @@ async fn session(
         progress: None,
       };
       let mut tick = tokio::time::interval(REPORT_EVERY);
+      // 会话单测只走回环，跳过会启动公网探测的首次立即上报。
+      #[cfg(test)]
+      tick.reset();
       tick.set_missed_tick_behavior(
         tokio::time::MissedTickBehavior::Skip,
       );
@@ -1177,5 +1180,160 @@ mod rotation_tests {
       .unwrap();
     let _ = release_tx.send(());
     let _ = server.await;
+  }
+
+  #[tokio::test]
+  async fn unknown_agent_op_and_core_msg_do_not_disconnect_session() {
+    let exchange = async {
+      let (dir, docker) =
+        crate::docker::fake_docker("printf 'helper-ok\\n'");
+      let key = identity::load_or_create_key(dir.path()).unwrap();
+      let core = SigningKey::from_bytes(&[42; 32]);
+      let listener =
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let joined = Joined {
+        core_url: format!(
+          "http://{}",
+          listener.local_addr().unwrap()
+        ),
+        server: "s1".into(),
+        core_public_key: hex::encode(core.verifying_key().to_bytes()),
+        core_public_key_alt: None,
+      };
+      joined.save(dir.path()).unwrap();
+      let shutdown = CancellationToken::new();
+      let telemetry = Telemetry {
+        online: AtomicBool::new(false),
+        buffer: Mutex::new(BackfillBuffer::default()),
+        hits: Default::default(),
+      };
+      let mut watches = crate::log_watches::Watches::new(
+        docker.clone(),
+        shutdown.clone(),
+        telemetry.hits.clone(),
+        crate::log_watches::CursorStore::load(dir.path()),
+      );
+      let ops = Arc::new(
+        Ops::new(
+          docker.clone(),
+          crate::report::Reporter::new(docker.clone(), None),
+          joined.core_url.clone(),
+          crate::host_shell::HostShell::prepare(docker, "s1".into())
+            .await,
+          dir.path().into(),
+        )
+        .with_shutdown(shutdown.clone()),
+      );
+
+      let server = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws =
+          tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let nonce = random_nonce();
+        ws.send(Message::text(
+          serde_json::to_string(&CoreMsg::Challenge {
+            nonce: nonce.clone(),
+          })
+          .unwrap(),
+        ))
+        .await
+        .unwrap();
+        let hello = ws.next().await.unwrap().unwrap();
+        let AgentMsg::Hello {
+          server,
+          signature,
+          nonce: agent_nonce,
+          kx: Some(agent_kx),
+          ..
+        } = serde_json::from_str(hello.to_text().unwrap()).unwrap()
+        else {
+          panic!("缺少握手消息")
+        };
+        assert_eq!(server, "s1");
+        key
+          .verifying_key()
+          .verify(
+            &auth_payload_v2("agent", &server, &nonce, &agent_kx),
+            &identity::parse_signature(&signature).unwrap(),
+          )
+          .unwrap();
+        let share = KeyShare::generate();
+        let signature = core.sign(&auth_payload_v2(
+          "core",
+          &server,
+          &agent_nonce,
+          &format!("{},{agent_kx}", share.public),
+        ));
+        let welcome = CoreMsg::Welcome {
+          signature: hex::encode(signature.to_bytes()),
+          alt_signature: None,
+          confirm_key: false,
+          backfill: false,
+          kx: Some(share.public.clone()),
+        };
+        ws.send(Message::text(
+          serde_json::to_string(&welcome).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let (mut sealer, mut opener) = share
+          .finish(
+            &agent_kx,
+            &format!("{nonce}{agent_nonce}"),
+            Role::Core,
+          )
+          .unwrap();
+        let valid = serde_json::to_vec(&CoreMsg::Request {
+          id: 101,
+          timeout_ms: 5000,
+          op: AgentOp::UpgradeLog,
+        })
+        .unwrap();
+        for frame in [
+          br#"{"type":"request","id":100,"timeout_ms":5000,"op":{"op":"future_unknown_op_v99","extra":1}}"#.as_slice(),
+          br#"{"type":"future_control_msg_v99","x":1}"#,
+          &valid,
+        ] {
+          ws.send(Message::binary(sealer.seal(frame))).await.unwrap();
+        }
+        loop {
+          let Message::Binary(frame) =
+            ws.next().await.unwrap().unwrap()
+          else {
+            panic!("收到合法响应前会话中断")
+          };
+          let plain = opener.open(&frame).unwrap();
+          match serde_json::from_slice(&plain).unwrap() {
+            AgentMsg::Report(_) => continue,
+            AgentMsg::Response { id, result } => {
+              assert_eq!(id, 101);
+              assert_eq!(
+                result.unwrap(),
+                serde_json::json!("helper-ok\n")
+              );
+              break;
+            }
+            _ => panic!("非预期消息"),
+          }
+        }
+        shutdown.cancel();
+        ws
+      };
+      let (result, _ws) = tokio::join!(
+        session(
+          &joined,
+          &key,
+          ops,
+          &mut watches,
+          &telemetry,
+          &shutdown
+        ),
+        server
+      );
+      assert!(!result.unwrap());
+    };
+    tokio::time::timeout(Duration::from_secs(2), exchange)
+      .await
+      .unwrap();
   }
 }
