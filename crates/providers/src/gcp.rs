@@ -1,4 +1,7 @@
 //! Google Compute Engine。只访问固定的 Google 地址，凭据文件不决定请求地址。
+mod firewall;
+pub use firewall::InterfaceFirewall;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::{
