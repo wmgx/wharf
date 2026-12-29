@@ -304,7 +304,13 @@ fn current() -> Option<Arc<Vec<String>>> {
   VALUES.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// 云端临时凭据不落库，不依赖定期刷新的密钥清单。
+static CLOUD_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(r#"(?i)\b(?:(?:subject_?token|access_?token)["']?\s*[:=]\s*["']?[^"'\s,}&]+|ya29\.[a-z0-9._~+/=-]+|eyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.[a-z0-9_-]+)"#).unwrap()
+});
+
 pub fn redact_text(text: &str) -> String {
+  let text = CLOUD_TOKEN.replace_all(text, "***");
   if let Some(values) = current() {
     return values.iter().fold(text.to_string(), |text, value| {
       if text.contains(value) {
@@ -314,7 +320,7 @@ pub fn redact_text(text: &str) -> String {
       }
     });
   }
-  text.to_string()
+  text.into_owned()
 }
 
 pub fn redact_text_with(text: &str, extra: &[String]) -> String {
@@ -326,7 +332,10 @@ pub fn redact_text_with(text: &str, extra: &[String]) -> String {
   if let Some(current) = current() {
     values.extend(current.iter().cloned());
   }
-  wharf_api_types::mask_values(text, &values)
+  wharf_api_types::mask_values(
+    &CLOUD_TOKEN.replace_all(text, "***"),
+    &values,
+  )
 }
 
 pub fn redact_error(mut error: ApiError) -> ApiError {

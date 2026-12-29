@@ -1,21 +1,25 @@
 import { ArrowRightLeftIcon, ChevronRightIcon, CloudIcon, RefreshCwIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api } from "@/api";
+import { toast } from "sonner";
+import { api, usePoll } from "@/api";
+import { CodeBlock } from "@/components/CodeHighlight";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { CreatePrice, MachinePrice, RotatePrice } from "@/components/CloudPrice";
 import { ErrorNote, Notice } from "@/components/common";
 import { Field, Segmented, toName } from "@/components/fields";
-import { Facts } from "@/components/kit";
+import { ConfirmDialog, Facts } from "@/components/kit";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { dollars, hours, idlePrice, locationName, machineNames, month, priceDate, priceRegions, quote, regionOf } from "@/lib/gcpPricing";
+import { useStatus } from "@/status";
 import type { AccountView, CloudAddress, CloudInstance, CloudInventory, CloudOptions, CloudPlanAction, ServerView } from "@/types";
 import type { GcpIdentity } from "@/types.gen";
 
@@ -54,11 +58,195 @@ function Retry({ error, refresh }: { error: unknown; refresh: () => void }) {
   );
 }
 
+const levels = [
+  { id: "read", name: "只看", description: "查看服务器、公网地址和防火墙规则。" },
+  { id: "manage", name: "管理", description: "还可以购买服务器、更换公网 IP。" },
+] as const;
+type Level = typeof levels[number]["id"];
+type ShellCommand = { command: string; shell_url: string };
+type Connected = AccountView & { connected: true; level: Level; linked: number };
+
+export function useGoogleLevel(account?: AccountView) {
+  const path = account?.kind === "gcp" ? `/api/accounts/${encodeURIComponent(account.name)}/level` : null;
+  const result = usePoll<{ level: Level }>(path, null);
+  const level = result.error ? undefined : result.data?.level;
+  return { ...result, level, label: levels.find((l) => l.id === level)?.name ?? (result.error ? "权限未知" : "查询中…") };
+}
+
+function CloudShell({ data, title }: { data: ShellCommand; title: string }) {
+  return (
+    <div className="min-w-0 space-y-2 text-left">
+      <CodeBlock code={data.command} title={title} lang="bash" maxHeightClass="max-h-40" />
+      <a href={data.shell_url} target="_blank" rel="noreferrer" className="text-body text-primary hover:underline">
+        打开 Google Cloud Shell
+      </a>
+    </div>
+  );
+}
+
+export function RemoveGoogleAccount({ name, onCancel, onConfirm }: {
+  name: string; onCancel: () => void; onConfirm: () => void;
+}) {
+  const revoke = useCloudQuery<ShellCommand>(`/api/accounts/${encodeURIComponent(name)}/revoke-command`);
+  return (
+    <ConfirmDialog open title={`删除账号 ${name}？`} busy={revoke.loading} onCancel={onCancel} onConfirm={onConfirm}>
+      <div className="w-[calc(100vw-6rem)] max-w-md space-y-3 wrap-anywhere">
+        <p>只删除 Wharf 保存的凭证。云端授权需另外撤销。{revoke.data && "请先复制命令。"}</p>
+        {revoke.data && <CloudShell data={revoke.data} title="撤销授权" />}
+        {revoke.error != null && <Retry {...revoke} />}
+      </div>
+    </ConfirmDialog>
+  );
+}
+
+function CheckConnection({ server, account, level, deadline, onConnected }: {
+  server?: string; account?: string; level: Level; deadline: number; onConnected: (a: AccountView) => void;
+}) {
+  const [reason, setReason] = useState("正在等待授权…");
+  const [manual, setManual] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const connected = useEffectEvent((a: Connected) => {
+    toast.success(`${a.name} · 已关联 ${a.linked} 台服务器`);
+    onConnected(a);
+  });
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    let checking = false;
+    const check = async () => {
+      if (checking || signal.aborted || (!manual && Date.now() >= deadline)) return;
+      checking = true;
+      setBusy(true);
+      try {
+        const result = await api.post<Connected | { connected: false; reason: string }>(
+          "/api/cloud/gcp/connect", { server, account, level }, { signal },
+        );
+        if (signal.aborted) return;
+        if (result.connected) connected(result);
+        else setReason(result.reason);
+      } catch (e) {
+        if (!signal.aborted) setReason((e as Error).message);
+      } finally {
+        checking = false;
+        if (!signal.aborted) setBusy(false);
+      }
+    };
+    if (manual) {
+      if (attempt) void check();
+      return () => ctrl.abort();
+    }
+    const timer = window.setInterval(check, 5000);
+    const stop = window.setTimeout(() => {
+      ctrl.abort();
+      setBusy(false);
+      setManual(true);
+    }, Math.max(0, deadline - Date.now()));
+    return () => {
+      ctrl.abort();
+      clearInterval(timer);
+      clearTimeout(stop);
+    };
+  }, [server, account, level, deadline, manual, attempt]);
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground" role="status">
+      <span>{reason}</span>
+      {manual && <Button size="xs" variant="outline" disabled={busy} onClick={() => retry((n) => n + 1)}>再试一次</Button>}
+    </div>
+  );
+}
+
+export function GoogleConnect({ project, server, account, accounts, initialLevel = "read", onConnected }: {
+  project?: string; server?: string; account?: AccountView; accounts?: AccountView[];
+  initialLevel?: Level; onConnected: (a: AccountView) => void;
+}) {
+  const { status } = useStatus();
+  const [level, setLevel] = useState(initialLevel);
+  const [picked, setPicked] = useState("");
+  const [deadline] = useState(() => Date.now() + 15 * 60 * 1000);
+  const existing = account?.federation ? account.name : undefined;
+  const projects = new Map<string, string>();
+  for (const s of status?.servers ?? []) {
+    const id = s.report?.gcp?.project;
+    if (!id || (!account && accounts?.some((a) => a.kind === "gcp" && a.project === id))) continue;
+    if (!projects.has(id) || s.report?.gcp_project_number) projects.set(id, s.name);
+  }
+  const target = account?.project ?? project ?? (picked || projects.keys().next().value);
+  const machine = existing ? undefined : server ?? (target && projects.get(target));
+  const params = new URLSearchParams({ level });
+  if (existing) params.set("account", existing);
+  else if (machine) params.set("server", machine);
+  const query = useCloudQuery<ShellCommand & { project: string }>(
+    existing || machine ? `/api/cloud/gcp/connect?${params}` : null,
+  );
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-3 wrap-anywhere">
+      {!project && !account && projects.size > 1 ? (
+        <Field label="项目" htmlFor="gcp-project">
+          <AppSelect id="gcp-project" value={target ?? ""} onValueChange={setPicked}
+            options={Array.from(projects, ([value, hint]) => ({ value, label: value, hint }))} />
+        </Field>
+      ) : target ? <span className="text-body text-muted-foreground">{target}</span> : null}
+      {account && !existing && <Notice kind="warn">关联成功后会替换本地的 JSON 密钥，保留账号名。</Notice>}
+      {!existing && !machine ? (
+        <Notice>{!status ? "正在读取服务器…" : target ? "未识别到该项目的服务器" : "没有待关联的 Google Cloud 项目"}</Notice>
+      ) : (
+        <>
+          <fieldset className="min-w-0 space-y-2">
+            <legend className="text-body font-medium">权限</legend>
+            {levels.map(({ id, name, description }) => (
+              <label key={id} className="flex cursor-pointer items-start gap-2 text-body">
+                <input type="radio" name="gcp-level" className="mt-1 accent-primary" value={id}
+                  checked={level === id} onChange={() => setLevel(id)} />
+                <span><strong className="font-medium">{name}</strong> · {description}</span>
+              </label>
+            ))}
+          </fieldset>
+          {query.loading && <Skeleton className="h-36" />}
+          {query.error != null && <Retry {...query} />}
+          {query.data && query.data.project !== target && <Notice kind="warn">服务器所属项目已变化，请重新打开。</Notice>}
+          {query.data && query.data.project === target && (
+            <>
+              <CloudShell data={query.data} title="授权命令" />
+              <CheckConnection key={params.toString()} server={machine} account={existing} level={level}
+                deadline={deadline} onConnected={onConnected} />
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function GoogleDialog({ account, server, project, initialLevel, onClose, onConnected }: {
+  account?: AccountView; server?: string; project?: string; initialLevel: Level;
+  onClose: () => void; onConnected: (a: AccountView) => void;
+}) {
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent aria-describedby={undefined} className="grid-cols-1">
+        <DialogHeader><DialogTitle>{account ? "更改权限" : "关联 Google Cloud 账号"}</DialogTitle></DialogHeader>
+        <GoogleConnect account={account} server={server} project={project} initialLevel={initialLevel} onConnected={onConnected} />
+        {!account && (
+          <Link className="text-meta text-primary hover:underline" to={`${accountPage}&add=gcp&method=json&project=${encodeURIComponent(project ?? "")}`}>
+            其他方式
+          </Link>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function GoogleServer({ server, identity }: { server: ServerView; identity: GcpIdentity }) {
   const accounts = useCloudQuery<AccountView[]>(accountsPath);
   const account = accounts.data?.find((a) => a.kind === "gcp" && a.project === identity.project);
   const inventory = useCloudQuery<CloudInventory>(account ? cloudPath(account.name) : null);
   const [rotate, setRotate] = useState<string>();
+  const [connecting, setConnecting] = useState(false);
+  const permission = useGoogleLevel(account);
   const data = inventory.data;
   const instance = data?.project === identity.project
     ? data.instances.find((i) => i.server === server.name && i.id === identity.id && i.zone === identity.zone)
@@ -67,7 +255,6 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   const ip = instance ? instance.ip : server.public_ip ?? server.report?.public_ip;
   const issue = instance?.blocked ?? (data && !instance ? "未匹配到云实例" : null);
   const query = accounts.error ? accounts : inventory;
-  const target = account ? `account=${encodeURIComponent(account.name)}` : `project=${encodeURIComponent(identity.project)}`;
   let ipStatus = "Agent 已识别";
   if (accounts.loading || inventory.loading) ipStatus = "正在核对实例…";
   else if (account) ipStatus = instance ? "无公网地址" : "身份待核对";
@@ -84,8 +271,10 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
         </div>
         {issue ? (
           <span className="max-w-[48%] text-meta text-right text-muted-foreground">{issue}</span>
+        ) : instance?.ip && permission.level === "read" ? (
+          <Button size="sm" variant="outline" onClick={() => setConnecting(true)}>升级权限</Button>
         ) : instance?.ip && (
-          <Button size="sm" variant="outline" onClick={() => setRotate("")}>
+          <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setRotate("")}>
             <ArrowRightLeftIcon />更换 IP
           </Button>
         )}
@@ -96,12 +285,21 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
           <span>{locationName(identity.zone)}{machine && ` · ${machine}`}</span>
           {machine && <MachinePrice zone={identity.zone} machine={machine} />}
         </div>
-        <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&${target}`}>
-          <CloudIcon className="size-4 shrink-0" />
-          <span className="truncate">Google Cloud{account ? ` · ${account.name}` : accounts.data ? " · 关联账号" : ""}</span>
-          <ChevronRightIcon className="size-3.5 shrink-0" />
-        </Link>
+        {account ? (
+          <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&account=${encodeURIComponent(account.name)}`}>
+            <CloudIcon className="size-4 shrink-0" />
+            <span className="truncate">Google Cloud · {account.name} · {permission.label}</span>
+            <ChevronRightIcon className="size-3.5 shrink-0" />
+          </Link>
+        ) : accounts.data && (
+          <Button variant="link" size="xs" onClick={() => setConnecting(true)}><CloudIcon />Google Cloud · 关联账号</Button>
+        )}
       </div>
+      {connecting && (
+        <GoogleDialog account={account} project={identity.project} server={server.name}
+          initialLevel={account ? "manage" : "read"} onClose={() => setConnecting(false)}
+          onConnected={() => { setConnecting(false); accounts.refresh(); inventory.refresh(); }} />
+      )}
       {rotate != null && account && data && instance && !issue && (
         <RotateIp
           account={account.name}
@@ -199,6 +397,8 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
   const selected = picked ? choices.find((a) => a.name === picked)
     : choices.find((a) => a.project === current?.project) ?? choices[0];
   const preview = !choices.length;
+  const permission = useGoogleLevel(selected);
+  const [upgrading, setUpgrading] = useState(false);
   const [name, setName] = useState(draft?.name ?? "");
   const [zoneChoice, setZone] = useState(draft?.zone);
   const requestedRegion = params.get("region");
@@ -316,10 +516,16 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
               关联 Google Cloud 账号
             </Link>
           </Button>
+        ) : permission.level === "read" ? (
+          <Button onClick={() => setUpgrading(true)}>升级权限</Button>
         ) : (
-          <Button disabled={!canSubmit} onClick={submit}>预览计划</Button>
+          <Button disabled={!canSubmit || permission.loading} onClick={submit}>预览计划</Button>
         )}
       </SheetFooter>
+      {upgrading && selected && (
+        <GoogleDialog account={selected} initialLevel="manage" onClose={() => setUpgrading(false)}
+          onConnected={() => { setUpgrading(false); accounts.refresh(); catalog.refresh(); }} />
+      )}
     </>
   );
 }

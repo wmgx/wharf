@@ -899,6 +899,19 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/dns/{id}", get(crate::dns_records::get))
     .route("/api/accounts", get(list_accounts).post(add_account))
     .route(
+      "/api/cloud/gcp/connect",
+      get(crate::cloud::connect::command)
+        .post(crate::cloud::connect::check),
+    )
+    .route(
+      "/api/accounts/{name}/revoke-command",
+      get(crate::cloud::connect::revoke),
+    )
+    .route(
+      "/api/accounts/{name}/level",
+      get(crate::cloud::connect::level),
+    )
+    .route(
       "/api/accounts/{name}",
       axum::routing::delete(remove_account),
     )
@@ -3247,11 +3260,17 @@ fn mask(token: &str) -> String {
   format!("…{tail}")
 }
 
-fn account_view(a: &db::AccountRow) -> AccountView {
+pub(crate) fn account_view(a: &db::AccountRow) -> AccountView {
   let gcp = a.kind == "gcp";
   AccountView {
     name: a.name.clone(),
     kind: a.kind.clone(),
+    federation: gcp.then(|| {
+      matches!(
+        wharf_providers::gcp::Compute::parse(&a.token),
+        Ok(wharf_providers::gcp::Compute::WharfFederation { .. })
+      )
+    }),
     project: if gcp {
       wharf_providers::gcp::project(&a.token)
     } else {
@@ -3302,6 +3321,7 @@ fn default_kind() -> String {
 }
 
 async fn discover(
+  s: &AppState,
   kind: &str,
   token: &str,
 ) -> Result<wharf_providers::Discovery, ApiError> {
@@ -3318,8 +3338,9 @@ async fn discover(
     )
   })?;
   if kind == "gcp" {
-    return crate::cloud::read((factory.discover)(token.to_owned()))
-      .await;
+    let session = crate::cloud::connect::open(s, token).await?;
+    crate::cloud::read(session.inventory()).await?;
+    return Ok(wharf_providers::Discovery::default());
   }
   if kind == "cloudflare"
     && (token.starts_with('{') || token.contains("PRIVATE KEY"))
@@ -3342,7 +3363,7 @@ async fn save_account(
   kind: String,
   token: String,
 ) -> Result<AccountView, ApiError> {
-  let found = discover(&kind, &token).await?;
+  let found = discover(s, &kind, &token).await?;
   let _lock = (kind == "gcp")
     .then(|| {
       s.locks
@@ -3377,6 +3398,17 @@ async fn add_account(
     if req.token.len() > 32 * 1024 {
       return Err(
         ApiError::invalid("Google Cloud 密钥文件过大").into(),
+      );
+    }
+    if !matches!(
+      wharf_providers::gcp::Compute::parse(&req.token),
+      Ok(wharf_providers::gcp::Compute::ServiceAccount { .. })
+    ) {
+      return Err(
+        ApiError::invalid(
+          "这里只接受服务账号密钥文件，免密钥关联请使用授权命令",
+        )
+        .into(),
       );
     }
   }

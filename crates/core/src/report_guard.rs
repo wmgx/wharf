@@ -141,6 +141,12 @@ pub fn sanitize_report(r: &mut AgentReport) {
       && wharf_providers::gcp::valid_name(&g.zone)
       && wharf_providers::gcp::valid_name(&g.project)
   });
+  r.gcp_project_number =
+    r.gcp_project_number.take().filter(|number| {
+      r.gcp.as_ref().is_some_and(|g| {
+        wharf_providers::gcp::valid_project(&g.project, number)
+      })
+    });
   r.gcp_machine_type = r.gcp_machine_type.take().filter(|name| {
     r.gcp.is_some() && wharf_providers::gcp::valid_name(name)
   });

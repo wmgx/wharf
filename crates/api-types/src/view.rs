@@ -1130,6 +1130,8 @@ pub struct AccountView {
   pub name: String,
   pub kind: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub federation: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub project: Option<String>,
   /// 脱敏后的 token，例如 `abcd…wxyz`。
   pub token: String,

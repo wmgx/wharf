@@ -44,9 +44,9 @@ wharf service show app --json
 wharf server list -q
 ```
 
-全局管理员可用 `wharf ops account list --json` 查看厂商账号。Google Cloud 服务账号 JSON 由用户在页面上传。用 `wharf server cloud list <账号> --json` 核对项目和关联实例，`wharf server cloud options <账号> [--zone <可用区>] --json` 查询可选配置。
-
-购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
+- 全局管理员用 `wharf ops account list --json` 查账号，`wharf ops account level <账号>` 查实测权限，`wharf server cloud list <账号> --json` 查项目和关联实例，`wharf server cloud options <账号> [--zone <可用区>] --json` 查配置。
+- 关联 Google Cloud 或升降级用 `wharf ops account connect gcp --server <名> --level read --wait`。默认 read 只看，购机、换 IP 选 manage。请用户核对项目并在 Cloud Shell 运行命令。省略 `--wait` 只打印命令，加上则每 5 秒检测，最长 10 分钟，成功后保存账号并原名替换同项目旧密钥。旧密钥账号可继续用，勿索取密钥。删除免密钥账号前先用 `wharf ops account revoke-command <账号>` 取得另行撤销云端授权的命令。
+- 购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
 
 查列表优先用 `--fields`（隐含 JSON，逐项取字段）、`--page-size`（分页）、`--changed`（只看相对上次的变化）或 `-q`（每行只输出主键，计划和执行只输出 ID，等待静默）。`-q` 与 JSON、筛选字段、分页和游标互斥。
 

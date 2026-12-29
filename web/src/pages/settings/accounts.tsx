@@ -16,7 +16,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
-import { AccountInventory } from "../server/cloud";
+import { AccountInventory, GoogleConnect, GoogleDialog, RemoveGoogleAccount, useGoogleLevel } from "../server/cloud";
 
 type AccountKind = "cloudflare" | "gcp";
 
@@ -36,6 +36,11 @@ function cloudLink(account?: string, quote?: URLSearchParams) {
   return `/servers?${next}`;
 }
 
+function GoogleLevelName({ account }: { account: AccountView }) {
+  const { label } = useGoogleLevel(account);
+  return <>Google Cloud · {label}</>;
+}
+
 export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
   const { status } = useStatus();
   const { data, error, refresh } = usePoll<AccountView[]>(
@@ -48,7 +53,8 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const addParam = params.get("add");
   const adding = addingNow || addParam === "account" || addParam === "gcp";
   const initialKind: AccountKind = addParam === "gcp" ? "gcp" : "cloudflare";
-  const [removing, setRemoving] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<AccountView | null>(null);
+  const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
 
@@ -62,6 +68,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     projects.set(project, group);
   }
   const active = data?.find((a) => a.name === params.get("account"));
+  const permission = useGoogleLevel(active);
   const pending = data && !active ? projects.get(params.get("project") ?? "") : undefined;
   const select = (choice: Record<string, string> = {}) => setParams({ tab: "external-creds", ...choice }, { replace: true });
 
@@ -74,6 +81,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     }
     const next = new URLSearchParams(params);
     next.delete("add");
+    next.delete("method");
     setParams(next, { replace: true });
   };
 
@@ -121,7 +129,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
           <div className="min-w-0">
             <div className="font-medium">{"servers" in a ? "Google Cloud" : a.name}</div>
             <div className="text-xs text-muted-foreground">
-              {"servers" in a ? `待关联 · 已识别 ${a.servers.length} 台` : a.kind === "gcp" ? "Google Cloud" : "Cloudflare"}
+              {"servers" in a ? `待关联 · 已识别 ${a.servers.length} 台` : a.kind === "gcp" ? <GoogleLevelName key={a.updated_at} account={a} /> : "Cloudflare"}
             </div>
           </div>
         </div>
@@ -131,7 +139,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       key: "token",
       header: "凭证",
       show: "hidden sm:table-cell",
-      cell: (a) => <span className="font-mono text-xs text-muted-foreground">{"servers" in a ? "未授权" : a.token}</span>,
+      cell: (a) => <span className="font-mono text-xs text-muted-foreground">{"servers" in a ? "未授权" : a.federation ? "免密钥" : a.token}</span>,
     },
     {
       key: "zones",
@@ -219,9 +227,12 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                 items={[
                   ["厂商", active.kind === "gcp" ? "Google Cloud" : "Cloudflare"],
                   ...(active.kind === "gcp"
-                    ? ([["项目", <span className="font-mono text-xs">{active.project || "—"}</span>]] as [string, React.ReactNode][])
+                    ? ([
+                        ["项目", <span className="font-mono text-xs">{active.project || "—"}</span>],
+                        ["权限", permission.label],
+                      ] as [string, React.ReactNode][])
                     : []),
-                  ["凭证", <span className="font-mono text-xs">{active.token}</span>],
+                  ["凭证", <span className="font-mono text-xs">{active.federation ? "免密钥" : active.token}</span>],
                   ...(active.kind === "cloudflare"
                     ? ([
                         [
@@ -246,12 +257,18 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
-              {active.kind === "gcp" && <AccountInventory key={active.name} account={active.name} />}
+              <ErrorNote error={permission.error} />
+              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} />}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
                 {active.kind === "gcp" && (
-                  <Button asChild size="sm">
-                    <Link to={cloudLink(active.name)}><PlusIcon />新建云服务器</Link>
-                  </Button>
+                  <>
+                    <Button asChild size="sm">
+                      <Link to={cloudLink(active.name)}><PlusIcon />新建云服务器</Link>
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setChanging(true)}>
+                      更改权限
+                    </Button>
+                  </>
                 )}
                 {active.kind === "cloudflare" && (
                   <Button size="sm" variant="outline" onClick={() => setImporting(active.name)}>
@@ -272,7 +289,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                   size="sm"
                   variant="ghost"
                   className="ml-auto text-destructive hover:text-destructive"
-                  onClick={() => setRemoving(active.name)}
+                  onClick={() => setRemoving(active)}
                 >
                   <Trash2Icon />
                   删除
@@ -285,11 +302,17 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       {importing && (
         <EdgeImport account={importing} onClose={() => setImporting(null)} />
       )}
+      {changing && active && (
+        <GoogleDialog account={active} initialLevel={permission.level === "read" ? "manage" : "read"}
+          onClose={() => setChanging(false)}
+          onConnected={() => { setChanging(false); permission.refresh(); refresh(); }} />
+      )}
       {adding && (
         <AddAccount
           initialKind={initialKind}
-          project={pending?.project}
-          taken={(data ?? []).map((a) => a.name)}
+          project={initialKind === "gcp" ? params.get("project") ?? undefined : undefined}
+          initialFile={params.get("method") === "json"}
+          accounts={data ?? []}
           onClose={closeAdd}
           onAdded={(account) => {
             if (params.get("from") === "create" && account.kind === "gcp") {
@@ -303,7 +326,13 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
           }}
         />
       )}
-      <ConfirmDialog open={!!removing} title={`删除账号 ${removing}？`} onCancel={() => setRemoving(null)} onConfirm={() => removing && remove(removing)}>只删除 Wharf 保存的凭证。</ConfirmDialog>
+      {removing && (removing.federation ? (
+        <RemoveGoogleAccount name={removing.name} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)} />
+      ) : (
+        <ConfirmDialog open title={`删除账号 ${removing.name}？`} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)}>
+          只删除 Wharf 保存的凭证。{removing.kind === "gcp" && "云端授权需另外撤销。"}
+        </ConfirmDialog>
+      ))}
     </div>
   );
 }
@@ -311,18 +340,23 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
 /** 只在打开时挂载，关掉即丢弃输入的凭据，不落盘不打印。 */
 function AddAccount({
   initialKind = "cloudflare",
+  initialFile,
   project,
-  taken,
+  accounts,
   onClose,
   onAdded,
 }: {
   initialKind?: AccountKind;
+  initialFile: boolean;
   project?: string;
-  taken: string[];
+  accounts: AccountView[];
   onClose: () => void;
   onAdded: (account: AccountView) => void;
 }) {
+  const taken = accounts.map((a) => a.name);
   const [kind, setKind] = useState<AccountKind>(initialKind);
+  const [file, setFile] = useState(initialFile);
+  const connecting = kind === "gcp" && !file;
   const [name, setName] = useState(() => {
     const def = initialKind === "gcp" ? "gcp" : "cf";
     return taken.includes(def) ? "" : def;
@@ -336,15 +370,20 @@ function AddAccount({
   const [error, setError] = useState<unknown>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const switchKind = (next: AccountKind) => {
-    if (saving || next === kind) return;
-    setKind(next);
+  const resetCredential = () => {
+    setFile(false);
     setToken("");
     setGcpFileName("");
     setGcpMeta(null);
     setFileError(null);
     setError(null);
     if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const switchKind = (next: AccountKind) => {
+    if (saving || next === kind) return;
+    setKind(next);
+    resetCredential();
     if (!nameEdited) {
       const def = next === "gcp" ? "gcp" : "cf";
       setName(taken.includes(def) ? "" : def);
@@ -431,19 +470,20 @@ function AddAccount({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent aria-describedby={undefined}>
+      <DialogContent aria-describedby={undefined} className="grid-cols-1">
         <DialogHeader>
-          <DialogTitle>添加厂商账号</DialogTitle>
+          <DialogTitle>{connecting ? "关联 Google Cloud 账号" : "添加厂商账号"}</DialogTitle>
         </DialogHeader>
-        <div className="grid gap-4">
+        <div className="grid min-w-0 grid-cols-1 gap-4">
           {project ? (
-            <div className="text-body">Google Cloud · {project}</div>
+            !connecting && <div className="text-body wrap-anywhere">Google Cloud · {project}</div>
           ) : (
             <Field label="厂商类型">
               <Segmented value={kind} onChange={switchKind} options={[["cloudflare", "Cloudflare"], ["gcp", "Google Cloud"]]} />
             </Field>
           )}
-          <Field label="名称" htmlFor="acc-name">
+          {connecting && <GoogleConnect project={project} accounts={accounts} onConnected={onAdded} />}
+          {!connecting && <Field label="名称" htmlFor="acc-name">
             <Input
               id="acc-name"
               value={name}
@@ -452,8 +492,10 @@ function AddAccount({
                 setName(toName(e.target.value));
               }}
             />
-          </Field>
-          {kind === "cloudflare" ? (
+          </Field>}
+          {connecting ? (
+            <Button variant="link" size="sm" className="justify-self-start px-0" onClick={() => setFile(true)}>其他方式</Button>
+          ) : kind === "cloudflare" ? (
             <Field
               label="API token"
               htmlFor="acc-token"
@@ -506,19 +548,20 @@ function AddAccount({
               {fileError && <p className="text-xs text-destructive">{fileError}</p>}
             </Field>
           )}
-          {name && taken.includes(name) && (
+          {!connecting && name && taken.includes(name) && (
             <Notice kind="warn">会替换同名账号的凭证</Notice>
           )}
           <ErrorNote error={error} />
         </div>
-        <DialogFooter>
+        {!connecting && <DialogFooter>
+          {kind === "gcp" && <Button variant="ghost" disabled={saving} onClick={resetCredential}>免密钥关联</Button>}
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
           <Button disabled={!canSave} onClick={save}>
             {saving ? "验证中…" : "保存"}
           </Button>
-        </DialogFooter>
+        </DialogFooter>}
       </DialogContent>
     </Dialog>
   );

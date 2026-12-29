@@ -8081,6 +8081,104 @@ fn print_account(a: &AccountView) {
   }
 }
 
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct CloudShellCommand {
+  command: String,
+  shell_url: String,
+}
+
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct CloudConnectCommand {
+  project: String,
+  level: String,
+  #[serde(flatten)]
+  shell: CloudShellCommand,
+}
+
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct CloudLevel {
+  level: String,
+}
+
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct CloudConnected {
+  #[serde(flatten)]
+  account: AccountView,
+  connected: bool,
+  level: String,
+  linked: usize,
+}
+
+async fn connect_gcp(
+  c: &Client,
+  server: &str,
+  level: &str,
+  wait: bool,
+  j: bool,
+) -> CliResult<()> {
+  let command: CloudConnectCommand = c
+    .get(&format!(
+      "/api/cloud/gcp/connect?server={}&level={level}",
+      seg(server)
+    ))
+    .await?;
+  if !wait {
+    out(j, &command, |v| println!("{}", v.shell.command));
+    return Ok(());
+  }
+  // 等待时标准输出只留给最终结果，避免 --json 输出两份。
+  eprintln!(
+    "请在 Google Cloud Shell 运行以下命令\n{}\n{}",
+    command.shell.shell_url, command.shell.command
+  );
+  let body = json!({"server":server, "level":level});
+  let mut reason = "请核对 Cloud Shell 的执行结果后重试".to_string();
+  tokio::time::timeout(Duration::from_secs(600), async {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(
+      tokio::time::MissedTickBehavior::Skip,
+    );
+    loop {
+      interval.tick().await;
+      let v: Value = c
+        .post_timeout(
+          "/api/cloud/gcp/connect",
+          &body,
+          Duration::from_secs(120),
+        )
+        .await?;
+      if v["connected"] == false {
+        if let Some(msg) = v["reason"].as_str() {
+          reason = msg.to_string();
+        }
+        continue;
+      }
+      let result: CloudConnected = serde_json::from_value(v)
+        .map_err(|_| ApiError::internal("无法读取云账号关联结果"))?;
+      out(j, &result, |v| {
+        println!(
+          "账号 {} 已关联 {} 台服务器",
+          v.account.name, v.linked
+        );
+      });
+      return Ok(());
+    }
+  })
+  .await
+  .map_err(|_| {
+    ApiError::new(ErrorCode::Timeout, "等待 Google Cloud 授权超时")
+      .with_hint(reason)
+  })?
+}
+
 async fn account(
   c: &Client,
   cmd: AccountCmd,
@@ -8093,14 +8191,37 @@ async fn account(
       out(j, &v, |v| v.iter().for_each(print_account));
       Ok(())
     }
+    AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
+      server,
+      level,
+      wait,
+    }) => connect_gcp(c, &server, &level, wait, j).await,
+    AccountCmd::Level { name } => {
+      let v: CloudLevel = c
+        .get_timeout(
+          &format!("/api/accounts/{}/level", seg(&name)),
+          Duration::from_secs(120),
+        )
+        .await?;
+      out(j, &v, |v| println!("{}", v.level));
+      Ok(())
+    }
+    AccountCmd::RevokeCommand { name } => {
+      let v: CloudShellCommand = c
+        .get(&format!("/api/accounts/{}/revoke-command", seg(&name)))
+        .await?;
+      out(j, &v, |v| println!("{}", v.command));
+      Ok(())
+    }
     AccountCmd::Add { name, kind } => {
       let token = if kind == "gcp" {
         use std::io::{IsTerminal, Read};
         if std::io::stdin().is_terminal() {
           return Err(
             ApiError::invalid(
-              "请将 Google Cloud 服务账号 JSON 文件重定向到标准输入",
+              "请将已有的服务账号密钥文件重定向到标准输入",
             )
+            .with_hint("免密钥接入可用 wharf ops account connect gcp --server <名> --wait")
             .into(),
           );
         }

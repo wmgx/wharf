@@ -378,7 +378,8 @@ pub(crate) fn verify(
   let header: Value =
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header_b64).ok()?)
       .ok()?;
-  if header["alg"].as_str() != Some("RS256")
+  if !matches!(expected_typ, "JWT" | "at+jwt")
+    || header["alg"].as_str() != Some("RS256")
     || header["typ"].as_str() != Some(expected_typ)
   {
     return None;
@@ -397,12 +398,15 @@ pub(crate) fn verify(
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?)
       .ok()?;
   (claims["iss"] == issuer
+    && claims.get("wharf_use").is_none()
+    && claims["sub"] != "wharf-cloud"
+    && claims["aud"].as_str().is_none_or(allowed_client_id)
     && claims["exp"].as_i64().is_some_and(|e| e > now))
   .then_some(claims)
 }
 
 /// OIDC 要求 issuer 是 https 地址；控制面没有对外 https 域名时不可用。
-async fn issuer(s: &AppState) -> Option<String> {
+pub(crate) async fn issuer(s: &AppState) -> Option<String> {
   crate::join::default_url(s)
     .await
     .map(|u| u.trim_end_matches('/').to_string())
@@ -460,11 +464,20 @@ impl ResolvedClient {
   }
 }
 
+// 客户端 ID 会直接成为 aud。旧配置也不能占用云凭据的字段或资源地址。
+fn allowed_client_id(id: &str) -> bool {
+  !matches!(id, "wharf_use" | "sub" | "wharf-cloud")
+    && !id.contains('/')
+}
+
 pub(crate) async fn resolve_client(
   db: &Db,
   world: &crate::world::World,
   id: &str,
 ) -> Result<Option<ResolvedClient>, ApiError> {
+  if !allowed_client_id(id) {
+    return Ok(None);
+  }
   if let Some(spec) = client(world, id) {
     return Ok(Some(ResolvedClient::Route(spec.clone())));
   }
@@ -544,6 +557,9 @@ pub(crate) fn validate_with_ports(
   let Some(spec) = &sso.oidc else {
     return Ok(());
   };
+  if !allowed_client_id(host) {
+    return Err(fail("客户端标识已保留"));
+  }
   if !(1..=10).contains(&spec.redirect_uris.len()) {
     return Err(fail("回调地址须为 1 到 10 个"));
   }
