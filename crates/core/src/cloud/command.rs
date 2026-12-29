@@ -219,10 +219,9 @@ mod tests {
       assert!(read.contains(step), "{step}");
     }
     let revoke = command(None);
-    for role in [
-      "roles/compute.instanceAdmin.v1",
-      "roles/compute.publicIpAdmin",
-    ] {
+    for role in
+      ["roles/compute.instanceAdmin", "roles/compute.publicIpAdmin"]
+    {
       let add = format!("grant '{role}'");
       let del = format!("remove '{role}'");
       assert!(

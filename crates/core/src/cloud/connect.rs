@@ -18,13 +18,23 @@ pub(super) const LEVELS: &[Level] = &[
     roles: &["roles/compute.viewer"],
     permissions: &[
       "compute.instances.list",
+      "compute.instances.get",
+      "compute.instances.getEffectiveFirewalls",
+      "compute.instances.getGuestAttributes",
       "compute.addresses.list",
+      "compute.addresses.get",
+      "compute.machineTypes.list",
+      "compute.subnetworks.list",
+      "compute.zones.list",
+      "compute.zoneOperations.get",
+      "compute.regionOperations.get",
     ],
   },
   Level {
     name: "manage",
     roles: &[
-      "roles/compute.instanceAdmin.v1",
+      // 此角色比 v1 少授予镜像、快照等写权限。
+      "roles/compute.instanceAdmin",
       "roles/compute.publicIpAdmin",
     ],
     permissions: &[
@@ -34,13 +44,12 @@ pub(super) const LEVELS: &[Level] = &[
       "compute.disks.create",
       "compute.subnetworks.use",
       "compute.subnetworks.useExternalIp",
-      "compute.instances.getGuestAttributes",
+      "compute.networks.useExternalIp",
+      "compute.instances.update",
       "compute.addresses.create",
       "compute.addresses.use",
       "compute.instances.deleteAccessConfig",
       "compute.instances.addAccessConfig",
-      "compute.zoneOperations.get",
-      "compute.regionOperations.get",
     ],
   },
 ];
@@ -51,12 +60,22 @@ fn by_name(name: &str) -> Result<&'static Level, ApiError> {
   })
 }
 
-async fn current(client: &Session) -> Result<&'static str, ApiError> {
+async fn current(
+  client: &Session,
+  target: Option<&Level>,
+) -> Result<&'static str, ApiError> {
   let permissions = LEVELS
     .iter()
     .flat_map(|l| l.permissions.iter().copied())
     .collect::<Vec<_>>();
   let granted = read(client.permissions(&permissions)).await?;
+  measured(&granted, target)
+}
+
+fn measured(
+  granted: &[String],
+  target: Option<&Level>,
+) -> Result<&'static str, ApiError> {
   let has = |l: &Level| {
     l.permissions.iter().all(|p| granted.iter().any(|g| g == p))
   };
@@ -66,21 +85,29 @@ async fn current(client: &Session) -> Result<&'static str, ApiError> {
       "尚不能查看服务器和公网地址，请确认已运行授权命令",
     )));
   }
-  Ok(
-    LEVELS
-      .iter()
-      .rev()
-      .find(|l| has(l))
-      .unwrap_or(&LEVELS[0])
-      .name,
-  )
+  let level =
+    LEVELS.iter().rev().find(|l| has(l)).unwrap_or(&LEVELS[0]);
+  // 角色分批生效。降级要等全部多余写权限消失，不能只等其中一个角色被收回。
+  if let Some(wanted) = target
+    && (wanted.name != level.name
+      || granted.iter().any(|g| {
+        !LEVELS[0].permissions.contains(&g.as_str())
+          && !wanted.permissions.contains(&g.as_str())
+      }))
+  {
+    return Err(provider(ProviderError::new(
+      wharf_providers::error::code::AUTH_FAILED,
+      "正在等待新权限生效，请确认授权命令已运行完成",
+    )));
+  }
+  Ok(level.name)
 }
 
 pub(super) async fn require_manage(
   client: &Session,
   snap: &Snapshot,
 ) -> Result<(), ApiError> {
-  if current(client).await? == "manage" {
+  if current(client, None).await? == "manage" {
     return Ok(());
   }
   let server = snap
@@ -316,7 +343,7 @@ pub(crate) async fn level(
   require_admin(&auth)?;
   audit.require_record(format!("核对 Google Cloud 权限 {name}"));
   let (client, _) = session(&s, &name).await?;
-  Ok(Json(json!({"level":current(&client).await?})))
+  Ok(Json(json!({"level":current(&client, None).await?})))
 }
 
 async fn save(
@@ -386,7 +413,7 @@ pub(crate) async fn check(
   let token = json!({"type":"wharf_federation","project_id":project,"project_number":number}).to_string();
   let probe = async {
     let client = open(&s, &token).await?;
-    let level = current(&client).await?;
+    let level = current(&client, target).await?;
     let inventory = read(client.inventory()).await?;
     Ok::<_, ApiError>((level, inventory))
   };
@@ -399,11 +426,6 @@ pub(crate) async fn check(
       Ok(pair) => pair,
       Err(e) => return waiting(e),
     };
-  if target.is_some_and(|l| l.name != level) {
-    return Ok(Json(
-      json!({"connected":false,"reason":"正在等待新权限生效"}),
-    ));
-  }
   let snap = snapshot::load(&s.db).await?;
   for vm in &mut inventory.instances {
     link(&s, &snap, &project, vm);
@@ -511,15 +533,15 @@ mod tests {
       })
       .await
       .unwrap();
-    let pending = waiting(provider(ProviderError::new(
-      wharf_providers::error::code::AUTH_FAILED,
-      "等待授权",
-    )))
-    .unwrap();
-    assert_eq!(
-      pending.0,
-      json!({"connected":false,"reason":"等待授权"})
-    );
+    let pending = waiting(measured(&[], None).unwrap_err()).unwrap();
+    assert_eq!(pending.0["connected"], false);
+    assert!(pending.0["reason"].is_string());
+    let read = &LEVELS[0];
+    let mut granted: Vec<_> =
+      read.permissions.iter().map(|p| p.to_string()).collect();
+    assert_eq!(measured(&granted, Some(read)).unwrap(), "read");
+    granted.push("compute.addresses.create".into());
+    assert!(measured(&granted, Some(read)).is_err());
     assert!(
       waiting(provider(ProviderError::new(
         wharf_providers::error::code::TIMEOUT,
