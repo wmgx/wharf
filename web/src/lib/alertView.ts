@@ -194,6 +194,7 @@ function issueStableBaseKey(
     return `alert:${issue.alert.rule}/${issue.alert.subject}`;
   }
   const base = `issue:${issue.code}:${issue.subject?.kind ?? ""}:${issue.subject?.name ?? ""}`;
+  if (issue.code === "port_blocked") return `${base}:${issue.title}`;
   if (issue.code === "disk_low") {
     return `${base}:${issue.title.includes("Docker") ? "docker_disk" : "disk"}`;
   }
@@ -299,6 +300,7 @@ function inboxGroupIdentity(item: GroupableInboxItem): {
 
 const GROUP_TITLE_BUILDERS: Record<string, (n: number) => string> = {
   exposed_port: (n) => `${n} 台服务器有未确认的公网端口`,
+  port_blocked: (n) => `${n} 个入口端口被云防火墙拦住`,
   exposure: (n) => `${n} 台服务器有未确认的公网端口`,
   cert_expiring: (n) => `${n} 个域名证书快到期`,
   custom_cert_expiring: (n) => `${n} 个自带证书快到期`,

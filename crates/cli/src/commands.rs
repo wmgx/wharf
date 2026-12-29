@@ -2251,18 +2251,37 @@ async fn server(
           println!("agent 版本太旧，没有数据");
           return;
         }
+        if let Some(error) =
+          v.cloud.as_ref().and_then(|c| c.error.as_ref())
+        {
+          println!("云防火墙核对失败，{error}");
+        }
         if v.checked_at.is_none() {
           println!("还没有检查过");
           return;
         }
-        println!("本机监听\n协议/端口  地址  归属  名字  状态");
+        let extra = if v.cloud.is_some() {
+          "  公网可达性"
+        } else {
+          ""
+        };
+        println!(
+          "本机监听\n协议/端口  地址  归属  名字  状态{extra}"
+        );
         for p in &v.ports {
           let address = p.family.as_ref().map_or_else(
             || p.addr.clone(),
             |family| format!("{} ({family})", p.addr),
           );
+          let reach = match p.reach.as_deref() {
+            Some("open") => "  公网可达",
+            Some("limited") => "  部分来源可达",
+            Some("closed") => "  公网连不到",
+            Some(_) => "  未知",
+            None => "",
+          };
           println!(
-            "{}/{}  {}  {}  {}  {}",
+            "{}/{}  {}  {}  {}  {}{reach}",
             p.proto,
             p.port,
             address,
@@ -2276,6 +2295,17 @@ async fn server(
               "未确认"
             }
           );
+        }
+        if let Some(cloud) = &v.cloud
+          && !cloud.unused.is_empty()
+        {
+          println!("放行了但没有程序在用\n规则  协议/端口  来源");
+          for r in &cloud.unused {
+            println!(
+              "{}  {}/{}  {}",
+              r.rule, r.proto, r.ports, r.source
+            );
+          }
         }
         println!("权限较大的容器\n容器  所属  风险");
         for r in &v.risks {
