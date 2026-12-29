@@ -209,6 +209,7 @@ pub(crate) fn reconcile_ports(
   }
 
   let mut observed_keys: BTreeSet<(String, u16)> = BTreeSet::new();
+  let firewall = crate::cloud_firewall::cached(snap, server);
   let mut rows: Vec<ServerPortRow> = Vec::new();
   for l in listens {
     observed_keys.insert((l.proto.clone(), l.port));
@@ -319,11 +320,21 @@ pub(crate) fn reconcile_ports(
       (None, PortStatus::Unmanaged)
     };
 
+    let family = addr_family(&l.addr);
+    let status = if status == PortStatus::UnexpectedPublic
+      && firewall.as_ref().is_some_and(|f| {
+        f.reach(&l.proto, l.port, family.as_deref())
+          == crate::cloud_firewall::Reach::Closed
+      }) {
+      PortStatus::Unmanaged
+    } else {
+      status
+    };
     rows.push(ServerPortRow {
       proto: l.proto.clone(),
       port: l.port,
       addr: l.addr.clone(),
-      family: addr_family(&l.addr),
+      family,
       scope,
       wildcard,
       listening: true,

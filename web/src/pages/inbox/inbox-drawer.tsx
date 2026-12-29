@@ -171,14 +171,15 @@ export function InboxDrawer({
           .filter((s): s is ServiceView => Boolean(s))
       : [];
 
+  const portGroup = groupEntry?.code === "exposed_port" || groupEntry?.code === "port_blocked";
   const fallbackPath = singleItem
     ? singleItem.targetPath
-    : groupEntry?.code === "exposed_port"
+    : portGroup
       ? "/servers"
       : groupEntry?.members[0]?.targetPath ?? "/inbox";
   const fallbackLabel = singleItem?.issue
     ? issueDestination(singleItem.issue).label
-    : groupEntry?.code === "exposed_port"
+    : portGroup
       ? "核对端口"
       : "前往查看";
 

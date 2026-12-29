@@ -1072,6 +1072,13 @@ export interface CloudAddress {
   tier: string;
 }
 
+export interface CloudFirewallView {
+  account?: string;
+  checked_at?: number | null;
+  error?: string | null;
+  unused?: UnusedFirewallRule[];
+}
+
 export interface CloudInstance {
   blocked?: string | null;
   id: string;
@@ -1795,6 +1802,7 @@ export type ExplainVerdict = "allow" | "deny" | "depends";
 
 export interface ExposureView {
   checked_at: number | null;
+  cloud?: CloudFirewallView | null;
   outdated: boolean;
   ports: PortRow[];
   risks: RiskRow[];
@@ -2484,6 +2492,7 @@ export interface Issue {
    * oom_killed：服务的容器因内存超限被杀。
    * recovery_low：恢复码少于 3 个。
    * exposed_port：未确认的对公网监听端口。
+   * port_blocked：入口的 TCP 端口被云防火墙拦住。
    * log_keyword、port_down、heartbeat_late：服务监控触发（Fault）。
    * service_stopped_long、unmanaged_container：长期停止和未纳管容器（Info）。
    */
@@ -3471,6 +3480,7 @@ export interface PortRow {
   owner: string;
   port: number;
   proto: string;
+  reach?: string | null;
 }
 
 export interface PortSpec {
@@ -5506,6 +5516,13 @@ export interface Unmanaged {
   name: string;
   project?: string | null;
   server: string;
+}
+
+export interface UnusedFirewallRule {
+  ports?: string;
+  proto?: string;
+  rule?: string;
+  source?: string;
 }
 
 export type UpdateIgnoreScope = "all" | "major";

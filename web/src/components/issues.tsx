@@ -83,7 +83,7 @@ export function issueDestination({ code, subject }: Issue) {
       const path = `/servers/${name}`;
       if (code === "disk_low" || code === "disk_forecast") return { path: path + "?tab=disk", label: "查看磁盘" };
       if (code === "baseline_drift") return { path: path + "?tab=system", label: "查看基线" };
-      if (code === "exposed_port") return { path: path + "?tab=procs&sub=exposure", label: "查看端口" };
+      if (code === "exposed_port" || code === "port_blocked") return { path: path + "?tab=procs&sub=exposure", label: "查看端口" };
       if (code === "host_unit_down") return { path: path + "?tab=procs", label: "查看程序" };
       if (code === "mem_forecast") return { path: path + "?sub=metrics", label: "查看监控" };
       return { path, label: "查看服务器" };

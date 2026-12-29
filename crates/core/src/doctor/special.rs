@@ -169,7 +169,7 @@ async fn server(
     let ports: Vec<_> = view
       .ports
       .iter()
-      .filter(|p| !p.expected && !p.acked)
+      .filter(|p| crate::exposure::unexpected(p))
       .map(|p| format!("{}/{}", p.proto, p.port))
       .collect();
     let (status, detail) = if ports.is_empty() {

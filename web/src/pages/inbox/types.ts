@@ -53,6 +53,7 @@ export type DrawerTarget = DrawerTargetRef<InboxItem>;
 
 const ISSUE_FALLBACK_REASON: Record<string, string> = {
   exposed_port: "存在未确认的公网监听端口",
+  port_blocked: "云防火墙未放行入口端口",
   update_available: "检测到镜像有新版本可更新",
   tag_available: "检测到新的版本标签可升级",
   agent_outdated: "服务器 agent 版本与控制面不一致",
@@ -248,6 +249,7 @@ export function buildItemFacts(
 export function memberListTitle(code: string): string {
   if (code === "domain_down") return "受影响的域名";
   if (code === "exposed_port" || code === "exposure") return "未确认的端口";
+  if (code === "port_blocked") return "被拦住的入口端口";
   if (code === "update_available" || code === "tag_available") return "可更新的服务";
   if (code === "agent_outdated") return "可升级的服务器";
   return "包含事项";
@@ -263,6 +265,7 @@ export function memberSubLabel(
     const bad = live.checks.find((c) => c.status === "bad");
     return bad ? `${domainDoctorLayerLabel(bad.layer)}：${bad.detail}` : "正常";
   }
+  if (member.issue?.code === "port_blocked") return member.title;
   if (member.issue?.code === "exposed_port") {
     const idx = member.title.indexOf("：");
     if (idx >= 0) return member.title.slice(idx + 1);
