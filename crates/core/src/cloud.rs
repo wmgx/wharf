@@ -78,7 +78,7 @@ pub(crate) async fn read<T>(
     .map_err(provider)
 }
 
-async fn session(
+pub(crate) async fn session(
   state: &AppState,
   account: &str,
 ) -> Result<(Session, i64), ApiError> {

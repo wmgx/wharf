@@ -2,7 +2,7 @@
 use crate::{
   api::ApiResult,
   auth::Auth,
-  db,
+  cloud_firewall, db,
   snapshot::{self, Snapshot},
   state::AppState,
 };
@@ -99,6 +99,7 @@ pub(crate) fn has_public_reach(
       .and_then(|a| a.report.as_ref())
       .and_then(agent_ipv6)
       .is_some()
+    || cloud_firewall::configured(snap, server)
 }
 
 /// 从最近一次暴露面缓存里挑出可用于公网 TCP 测速的端口（排除 SSH、Wharf 内部端口和局域网广播端口）。
@@ -272,6 +273,7 @@ fn classify(
     name,
     expected,
     acked: false,
+    reach: None,
     family: match l.addr.as_str() {
       "*" => Some("dual".into()),
       addr if addr.contains(':') => Some("ipv6".into()),
@@ -412,6 +414,10 @@ fn read(
     .map(Option::unwrap_or_default)
 }
 
+pub(crate) fn unexpected(p: &PortRow) -> bool {
+  !p.expected && !p.acked && p.reach.as_deref() != Some("closed")
+}
+
 fn new_ports<'a>(
   ports: &'a [PortRow],
   seen: Option<&BTreeSet<String>>,
@@ -423,20 +429,44 @@ fn new_ports<'a>(
   let Some(seen) = seen else { return vec![] };
   ports
     .iter()
-    .filter(|p| !p.expected && !seen.contains(&port_key(p)))
+    .filter(|p| {
+      unexpected(p)
+        && p.reach.as_deref() != Some("unknown")
+        && !seen.contains(&port_key(p))
+    })
     .collect()
 }
 
 fn sync_seen(
   server: &str,
   seen: &mut BTreeSet<String>,
-  current: &BTreeSet<String>,
+  ports: &[PortRow],
   absent: &mut BTreeMap<(String, String), u8>,
+  fresh: bool,
 ) {
+  let mut current = BTreeSet::new();
+  let mut unknown = BTreeSet::new();
+  let mut closed = BTreeSet::new();
+  for p in ports {
+    match p.reach.as_deref() {
+      Some("closed") => &mut closed,
+      Some("unknown") => &mut unknown,
+      _ => &mut current,
+    }
+    .insert(port_key(p));
+  }
   seen.retain(|port| {
     let key = (server.to_owned(), port.clone());
     if current.contains(port) {
       absent.remove(&key);
+      true
+    } else if unknown.contains(port) {
+      true
+    } else if closed.contains(port) {
+      absent.remove(&key);
+      false
+    } else if !fresh {
+      // 云端重查复用上次监听，不算第二次消失。
       true
     } else if let std::collections::btree_map::Entry::Vacant(entry) =
       absent.entry(key.clone())
@@ -448,7 +478,7 @@ fn sync_seen(
       false
     }
   });
-  seen.extend(current.iter().cloned());
+  seen.extend(current);
 }
 
 pub async fn refresh(
@@ -474,16 +504,42 @@ async fn refresh_inner(
     );
   }
   // 先无锁执行最长达 40s 的 Agent RPC，避免阻塞 ack() 与控制面换机写排空。
-  let report: ExposureReport = state
-    .hub
-    .call(
-      server,
-      AgentOp::Exposure,
-      Duration::from_secs(40),
-      None,
-      &CancellationToken::new(),
-    )
-    .await?;
+  let cancel = CancellationToken::new();
+  let collect = state.hub.call(
+    server,
+    AgentOp::Exposure,
+    Duration::from_secs(40),
+    None,
+    &cancel,
+  );
+  let report = if background {
+    collect.await?
+  } else {
+    let (report, ()) = tokio::join!(
+      collect,
+      cloud_firewall::refresh(state, &snap, Some(server))
+    );
+    if report.is_err() && cloud_firewall::configured(&snap, server) {
+      recheck(state, server).await?;
+    }
+    report?
+  };
+  record(state, server, Some(report), background).await
+}
+
+pub(crate) async fn recheck(
+  state: &AppState,
+  server: &str,
+) -> Result<(), ApiError> {
+  record(state, server, None, true).await
+}
+
+async fn record(
+  state: &AppState,
+  server: &str,
+  sample: Option<ExposureReport>,
+  background: bool,
+) -> Result<(), ApiError> {
   let _bg = if background {
     match state.core_move.background_write("检查端口暴露") {
       Some(w) => Some(w),
@@ -494,11 +550,25 @@ async fn refresh_inner(
   };
   let body = {
     let _guard = WRITE.lock().await;
+    let fresh = sample.is_some();
+    let report = match sample {
+      Some(r) => r,
+      None => {
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, r)) = last.get(server) else {
+          return Ok(());
+        };
+        r.clone()
+      }
+    };
     let snap = snapshot::load(&state.db).await?;
     if !snap.world.servers.contains_key(server) {
       return Err(crate::world::server_not_found(server));
     }
-    let (ports, _) = rows(&snap, server, &report);
+    if !fresh && !cloud_firewall::configured(&snap, server) {
+      return Ok(());
+    }
+    let ports = checked(state, &snap, server, &report).await?.ports;
     let mut seen = setting(state, "exposure.seen").await?;
     let new = new_ports(
       &ports,
@@ -510,28 +580,38 @@ async fn refresh_inner(
       .map(|p| format!("{} · {}", port_key(p), p.name))
       .collect::<Vec<_>>()
       .join("\n");
-    let current: BTreeSet<_> = ports.iter().map(port_key).collect();
     let mut absent =
       ABSENT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    sync_seen(
-      server,
-      seen.entry(server.into()).or_default(),
-      &current,
-      &mut absent,
-    );
-    let value = serde_json::to_string(&seen)
-      .map_err(|e| ApiError::internal(e.to_string()))?;
-    state
-      .db
-      .call(move |c| {
-        db::set_setting(c, "exposure.seen", Some(&value))
-      })
-      .await?;
+    let previous = seen.get(server).cloned();
+    if previous.is_some()
+      || ports.is_empty()
+      || ports.iter().any(|p| p.reach.as_deref() != Some("unknown"))
+    {
+      sync_seen(
+        server,
+        seen.entry(server.into()).or_default(),
+        &ports,
+        &mut absent,
+        fresh,
+      );
+    }
+    if previous.as_ref() != seen.get(server) {
+      let value = serde_json::to_string(&seen)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+      state
+        .db
+        .call(move |c| {
+          db::set_setting(c, "exposure.seen", Some(&value))
+        })
+        .await?;
+    }
     *ABSENT.lock().unwrap_or_else(|e| e.into_inner()) = absent;
-    LAST
-      .lock()
-      .unwrap_or_else(|e| e.into_inner())
-      .insert(server.into(), (db::now_ms(), report));
+    if fresh {
+      LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(server.into(), (db::now_ms(), report));
+    }
     body
   };
   if !body.is_empty() {
@@ -574,6 +654,7 @@ pub fn spawn(state: Arc<AppState>) {
             snap.world.servers.contains_key(s) && !outdated(&snap, s)
           },
         );
+        cloud_firewall::refresh(&state, &snap, None).await;
         for server in snap.world.servers.keys() {
           if state.core_move.frozen() {
             break;
@@ -620,19 +701,40 @@ pub async fn view(
     .get(server)
     .cloned();
   let Some((at, report)) = last else {
-    return Ok(ExposureView::default());
+    return Ok(ExposureView {
+      cloud: cloud_firewall::cached(&snap, server)
+        .map(|f| f.view(None)),
+      ..Default::default()
+    });
   };
-  let (mut ports, risks) = rows(&snap, server, &report);
+  let mut view = checked(state, &snap, server, &report).await?;
+  view.checked_at = Some(at);
+  Ok(view)
+}
+
+async fn checked(
+  state: &AppState,
+  snap: &Snapshot,
+  server: &str,
+  report: &ExposureReport,
+) -> Result<ExposureView, ApiError> {
+  let (mut ports, risks) = rows(snap, server, report);
+  let cloud = cloud_firewall::cached(snap, server);
   let ack = setting(state, "exposure.ack").await?;
   for p in &mut ports {
+    p.reach = cloud.as_ref().map(|f| {
+      f.reach(&p.proto, p.port, p.family.as_deref())
+        .label()
+        .into()
+    });
     p.acked =
       ack.get(server).is_some_and(|a| a.contains(&port_key(p)));
   }
   Ok(ExposureView {
-    checked_at: Some(at),
-    outdated: false,
+    cloud: cloud.map(|f| f.view(Some(&report.listens))),
     ports,
     risks,
+    ..Default::default()
   })
 }
 
@@ -645,25 +747,52 @@ pub async fn issues(
     if !has_public_reach(&snap, server) {
       continue;
     }
-    let open: Vec<_> = view(state, server)
-      .await?
-      .ports
-      .into_iter()
-      .filter(|p| !p.expected && !p.acked)
-      .collect();
-    if let Some(title) = exposed_title(server, &open) {
-      issues.push(Issue {
-        code: "exposed_port".into(),
+    let view = view(state, server).await?;
+    let warning =
+      |code: &str, title: String, hint: Option<String>| Issue {
+        code: code.into(),
         level: IssueLevel::Warn,
         subject: Some(IssueSubject {
           kind: "server".into(),
           name: server.clone(),
         }),
         title,
-        hint: Some("确认没问题就在服务器详情里点“我知道”".into()),
+        hint,
         ack: None,
         alert: None,
-      });
+      };
+    for p in &view.ports {
+      if p.expected
+        && !p.acked
+        && p.owner == "gateway"
+        && p.proto == "tcp"
+        && p.reach.as_deref() == Some("closed")
+        && snap.world.gateways.get(&p.name).is_some_and(|g| {
+          g.spec.kind == wharf_api_types::spec::GatewayKind::Caddy
+        })
+      {
+        issues.push(warning(
+          "port_blocked",
+          format!(
+            "入口 {} 的 {} 被云防火墙拦住",
+            p.name,
+            port_key(p)
+          ),
+          None,
+        ));
+      }
+    }
+    let open: Vec<_> =
+      view.ports.into_iter().filter(unexpected).collect();
+    if let Some(title) = exposed_title(server, &open) {
+      let hint =
+        if open.iter().any(|p| p.reach.as_deref() == Some("unknown"))
+        {
+          "读不到云防火墙，暂时按对外开放处理"
+        } else {
+          "确认没问题就在服务器详情里点“我知道”"
+        };
+      issues.push(warning("exposed_port", title, Some(hint.into())));
     }
   }
   Ok(issues)
@@ -795,6 +924,7 @@ mod tests {
       owner: "host".into(),
       expected: false,
       acked: false,
+      reach: None,
       family: None,
     };
     assert_eq!(exposed_title("s", &[]), None);
@@ -914,6 +1044,7 @@ mod tests {
       name: "app".into(),
       expected: false,
       acked: false,
+      reach: None,
       family: None,
     }];
     assert!(
@@ -990,6 +1121,46 @@ mod tests {
     );
   }
   #[test]
+  fn closed_then_open_notifies_once_and_unknown_preserves_seen() {
+    let mut p = classify(
+      &Listen {
+        proto: "tcp".into(),
+        port: 8080,
+        addr: "*".into(),
+        ..Default::default()
+      },
+      &AgentReport::default(),
+      &[],
+      &BTreeMap::new(),
+    )
+    .unwrap();
+    let mut seen = BTreeSet::new();
+    let mut absent = BTreeMap::new();
+    for (reach, issue, notify, remember) in [
+      ("closed", false, false, false),
+      ("unknown", true, false, false),
+      ("open", true, true, true),
+      ("unknown", true, false, true),
+      ("open", true, false, true),
+      ("closed", false, false, false),
+      ("limited", true, true, true),
+    ] {
+      p.reach = Some(reach.into());
+      let ports = std::slice::from_ref(&p);
+      assert_eq!(unexpected(&p), issue);
+      assert_eq!(
+        !new_ports(ports, Some(&seen), true).is_empty(),
+        notify
+      );
+      sync_seen("s1", &mut seen, ports, &mut absent, false);
+      assert_eq!(seen.contains("tcp/8080"), remember);
+    }
+    p.acked = true;
+    assert!(!unexpected(&p));
+    assert!(new_ports(&[p], Some(&BTreeSet::new()), true).is_empty());
+  }
+
+  #[test]
   fn first_check_silent_then_only_new() {
     let p = PortRow {
       proto: "tcp".into(),
@@ -999,6 +1170,7 @@ mod tests {
       name: "s1".into(),
       expected: false,
       acked: false,
+      reach: None,
       family: None,
     };
     let ports = vec![p];
@@ -1059,9 +1231,9 @@ fn wharf_core_public_flagged_and_seen_expires_after_two_rounds() {
   assert!(has_public_reach(&snap, "s1"));
   let mut seen = BTreeSet::from(["tcp/8080".into()]);
   let mut absent = BTreeMap::new();
-  sync_seen("s1", &mut seen, &BTreeSet::new(), &mut absent);
+  sync_seen("s1", &mut seen, &[], &mut absent, true);
   assert!(seen.contains("tcp/8080"));
-  sync_seen("s1", &mut seen, &BTreeSet::new(), &mut absent);
+  sync_seen("s1", &mut seen, &[], &mut absent, true);
   assert!(seen.is_empty());
 }
 

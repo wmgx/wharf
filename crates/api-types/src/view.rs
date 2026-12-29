@@ -1255,6 +1255,7 @@ pub struct Issue {
   /// oom_killed：服务的容器因内存超限被杀。
   /// recovery_low：恢复码少于 3 个。
   /// exposed_port：未确认的对公网监听端口。
+  /// port_blocked：入口的 TCP 端口被云防火墙拦住。
   /// log_keyword、port_down、heartbeat_late：服务监控触发（Fault）。
   /// service_stopped_long、unmanaged_container：长期停止和未纳管容器（Info）。
   pub code: String,
@@ -3086,6 +3087,36 @@ pub struct ExposureView {
   pub outdated: bool,
   pub ports: Vec<PortRow>,
   pub risks: Vec<RiskRow>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cloud: Option<CloudFirewallView>,
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CloudFirewallView {
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub account: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub checked_at: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub unused: Vec<UnusedFirewallRule>,
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
+pub struct UnusedFirewallRule {
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub rule: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub proto: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub ports: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub source: String,
 }
 
 #[derive(
@@ -3101,6 +3132,8 @@ pub struct PortRow {
   pub acked: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub family: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reach: Option<String>,
 }
 
 #[derive(
