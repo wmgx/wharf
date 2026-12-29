@@ -179,7 +179,8 @@ fn sign(
       "aud":format!("https:{}", gcp::audience(number)),
       "wharf_use":"gcp", "iat":now, "exp":now+300,
     }),
-    "wharf-cloud+jwt",
+    // 用标准类型，避免 Google 拒绝。防冒用靠 aud、sub 和 wharf_use。
+    "JWT",
   )
 }
 
@@ -487,7 +488,7 @@ mod tests {
     let header = decode();
     let claims = decode();
     assert_eq!(header["alg"], "RS256");
-    assert_eq!(header["typ"], "wharf-cloud+jwt");
+    assert_eq!(header["typ"], "JWT");
     assert_eq!(
       claims,
       json!({
