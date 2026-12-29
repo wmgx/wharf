@@ -180,6 +180,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       };
     }
     match command.as_str() {
+      "account connect gcp" => {
+        entry["flag_variants"] = json!({
+          "--wait": {"effect": "direct", "perms": ["admin"], "returns": "cloud_connected"}
+        });
+      }
       "task add" | "task set" | "task enable" | "task disable"
       | "task run" | "task cancel" | "task rm" => {
         entry["action_perms"] = json!({
@@ -557,7 +562,11 @@ fn effect(
   }
   match command {
     "core move" => return ("plan", &["admin", "host"]),
-    "server cloud list" | "server cloud options" => {
+    "server cloud list"
+    | "server cloud options"
+    | "account connect gcp"
+    | "account level"
+    | "account revoke-command" => {
       return ("read", &["admin"]);
     }
     "server cloud create" | "server cloud rotate-ip" => {
@@ -876,6 +885,9 @@ fn returns(command: &str) -> Option<&'static str> {
     "edge split" => "run",
     "edge quota" => "edge_quota",
     "account list" => "account",
+    "account connect gcp" => "cloud_connect_command",
+    "account revoke-command" => "cloud_shell_command",
+    "account level" => "cloud_level",
     "secret list" | "secret unused" => "secret",
     "registry list" | "registry show" | "registry set" => "registry",
     "refs" | "secret refs" => "ref_report",
@@ -955,6 +967,8 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if matches!(
         path,
         ["var" | "dns" | "registry" | "pubsvc", ..]
+          | ["account", "connect" | "level" | "revoke-command", ..]
+          | ["server", "cloud", ..]
           | ["note" | "forget"]
           | ["kb", "hint", ..]
           | ["core", "status"]

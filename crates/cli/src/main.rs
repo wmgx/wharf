@@ -2785,8 +2785,35 @@ pub enum CloudCmd {
 }
 
 #[derive(Subcommand)]
+pub enum AccountConnectCmd {
+  /// 打印 Google Cloud Shell 授权命令，不需要创建密钥。
+  Gcp {
+    /// 已接入 Wharf 的 Google Cloud 服务器。
+    #[arg(long)]
+    server: String,
+    /// read 只看，manage 还可买机器和更换公网 IP。
+    #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
+    level: String,
+    /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
+    #[arg(long)]
+    wait: bool,
+  },
+}
+
+#[derive(Subcommand)]
 pub enum AccountCmd {
   List,
+  /// 通过云端授权关联账号或更改权限。
+  #[command(subcommand)]
+  Connect(AccountConnectCmd),
+  /// 实测 Google Cloud 账号的当前权限。
+  Level {
+    name: String,
+  },
+  /// 打印撤销云端授权的命令，请在删除账号前获取。
+  RevokeCommand {
+    name: String,
+  },
   /// 从标准输入读取 Cloudflare token 或 Google Cloud 服务账号密钥文件，自动发现资源。
   Add {
     name: String,
