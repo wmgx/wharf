@@ -72,7 +72,9 @@ pub(crate) fn validate_client_id(
       "client_id 长度须在 1 到 64 个字符之间",
     ));
   }
-  if RESERVED_IDS.contains(&id.as_str()) {
+  if RESERVED_IDS.contains(&id.as_str())
+    || !super::allowed_client_id(&id)
+  {
     return Err(ApiError::invalid(format!(
       "client_id 不能使用保留字 {id}"
     )));

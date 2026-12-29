@@ -1,4 +1,6 @@
 //! 云服务器仍走原有的 plan / apply。计划只存资源标识，凭据在执行时取。
+mod command;
+pub(crate) mod connect;
 mod create;
 mod ip;
 
@@ -31,7 +33,7 @@ use wharf_api_types::{
   view::Perm,
 };
 use wharf_providers::{
-  Credentials, ProviderError,
+  ProviderError,
   gcp::{self, Session},
 };
 
@@ -54,6 +56,7 @@ fn stale() -> ApiError {
 
 fn provider(e: ProviderError) -> ApiError {
   ApiError::new(ErrorCode::Provider, e.message)
+    .with_details(json!({"provider_code": e.code}))
 }
 
 // 写请求的结果不明时可以回读目标资源，不能依据名称重发请求。
@@ -78,12 +81,12 @@ pub(crate) async fn read<T>(
     .map_err(provider)
 }
 
-pub(crate) async fn session(
+async fn account_row(
   state: &AppState,
   account: &str,
-) -> Result<(Session, i64), ApiError> {
+) -> Result<db::AccountRow, ApiError> {
   let account = account.to_owned();
-  let row = state
+  state
     .db
     .call_credentials(move |c, key| {
       db::accounts(c, key)?
@@ -93,17 +96,15 @@ pub(crate) async fn session(
           ApiError::not_found("找不到对应的 Google Cloud 账号")
         })
     })
-    .await?;
-  let set = (gcp::FACTORY.build)(Credentials {
-    name: row.name,
-    token: row.token,
-    zones: vec![],
-  })
-  .map_err(provider)?;
-  let compute = set
-    .compute
-    .ok_or_else(|| ApiError::invalid("该账号不支持云服务器"))?;
-  Ok((read(compute.connect()).await?, row.updated_at))
+    .await
+}
+
+pub(crate) async fn session(
+  state: &AppState,
+  account: &str,
+) -> Result<(Session, i64), ApiError> {
+  let row = account_row(state, account).await?;
+  Ok((connect::open(state, &row.token).await?, row.updated_at))
 }
 
 fn identity(project: &str, vm: &CloudInstance) -> GcpIdentity {
@@ -266,6 +267,7 @@ pub(crate) async fn plan(
   };
   let (client, revision) = session(state, &account).await?;
   let snap = snapshot::load(&state.db).await?;
+  connect::require_manage(&client, &snap).await?;
   let mut b = Builder::default();
   b.full_baseline = true;
   let seed = crate::world::new_id("cloud");

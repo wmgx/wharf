@@ -43,6 +43,7 @@ const MAX_REAUTH_ENTRIES: usize = 1000;
 
 /// 协议保留字段，禁止通过应用自定义 claims 覆盖。
 pub(crate) const RESERVED_CLAIMS: &[&str] = &[
+  "wharf_use",
   "iss",
   "sub",
   "aud",

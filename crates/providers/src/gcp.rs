@@ -1,5 +1,7 @@
 //! Google Compute Engine。只访问固定的 Google 地址，凭据文件不决定请求地址。
+mod federation;
 mod firewall;
+pub use federation::audience;
 pub use firewall::InterfaceFirewall;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -48,7 +50,7 @@ pub const FACTORY: ProviderFactory = ProviderFactory {
   },
   discover: |token| {
     Box::pin(async move {
-      let session = Compute::parse(&token)?.connect().await?;
+      let session = Compute::parse(&token)?.connect(None).await?;
       session.inventory().await?;
       Ok(Discovery::default())
     })
@@ -56,21 +58,37 @@ pub const FACTORY: ProviderFactory = ProviderFactory {
 };
 
 #[derive(Deserialize)]
-pub struct Compute {
-  #[serde(rename = "type")]
-  kind: String,
-  project_id: String,
-  client_email: String,
-  private_key: String,
-  private_key_id: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Compute {
+  ServiceAccount {
+    project_id: String,
+    client_email: String,
+    private_key: String,
+    private_key_id: String,
+  },
+  WharfFederation {
+    project_id: String,
+    project_number: String,
+  },
 }
 
 pub fn project(token: &str) -> Option<String> {
-  Compute::parse(token).ok().map(|c| c.project_id)
+  match Compute::parse(token).ok()? {
+    Compute::ServiceAccount { project_id, .. }
+    | Compute::WharfFederation { project_id, .. } => Some(project_id),
+  }
+}
+
+pub fn valid_project(project: &str, number: &str) -> bool {
+  (6..=30).contains(&project.len())
+    && valid_name(project)
+    && (1..=20).contains(&number.len())
+    && !number.starts_with('0')
+    && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn config_error() -> Error {
-  Error::invalid("请选择有效的 Google Cloud 服务账号 JSON 密钥文件")
+  Error::invalid("Google Cloud 账号凭据无效，请重新关联账号")
 }
 
 fn network(_: reqwest::Error) -> Error {
@@ -113,7 +131,9 @@ fn rejected(status: u16) -> Error {
   match status {
     401 | 403 => Error::new(
       code::AUTH_FAILED,
-      "Google Cloud 拒绝访问，请检查密钥、Compute Engine API 和项目权限",
+      format!(
+        "Google Cloud 拒绝访问（HTTP {status}），请检查授权和计算服务是否已启用"
+      ),
     ),
     429 => Error::new(
       code::RATE_LIMITED,
@@ -167,22 +187,56 @@ fn tail<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Compute {
-  fn parse(raw: &str) -> Result<Self> {
+  pub fn parse(raw: &str) -> Result<Self> {
     let c: Self =
       serde_json::from_str(raw).map_err(|_| config_error())?;
-    if c.kind != "service_account"
-      || !valid_name(&c.project_id)
-      || !c.client_email.ends_with(".gserviceaccount.com")
-      || c.private_key_id.is_empty()
-    {
+    let valid = match &c {
+      Self::ServiceAccount {
+        project_id,
+        client_email,
+        private_key_id,
+        ..
+      } => {
+        valid_name(project_id)
+          && client_email.ends_with(".gserviceaccount.com")
+          && !private_key_id.is_empty()
+      }
+      Self::WharfFederation {
+        project_id,
+        project_number,
+      } => valid_project(project_id, project_number),
+    };
+    if !valid {
       return Err(config_error());
     }
     Ok(c)
   }
 
-  pub async fn connect(self) -> Result<Session> {
-    let pem = self
-      .private_key
+  pub async fn connect(
+    self,
+    subject: Option<&str>,
+  ) -> Result<Session> {
+    let (project_id, client_email, private_key_id, private_key) =
+      match self {
+        Self::WharfFederation {
+          project_id,
+          project_number,
+        } => {
+          return federation::exchange(
+            project_id,
+            &project_number,
+            subject.ok_or_else(config_error)?,
+          )
+          .await;
+        }
+        Self::ServiceAccount {
+          project_id,
+          client_email,
+          private_key_id,
+          private_key,
+        } => (project_id, client_email, private_key_id, private_key),
+      };
+    let pem = private_key
       .lines()
       .filter(|s| !s.starts_with("-----"))
       .collect::<String>();
@@ -194,10 +248,10 @@ impl Compute {
       .map_err(|_| Error::invalid("请检查系统时钟"))?
       .as_secs();
     let header =
-      json!({"alg":"RS256","typ":"JWT","kid":self.private_key_id});
+      json!({"alg":"RS256","typ":"JWT","kid":private_key_id});
     let claims = json!({
-      "iss":self.client_email, "aud":OAUTH,
-      "scope":"https://www.googleapis.com/auth/compute",
+      "iss":client_email, "aud":OAUTH,
+      "scope":"https://www.googleapis.com/auth/compute https://www.googleapis.com/auth/iam.test",
       "iat":now, "exp":now+3600
     });
     let encode = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
@@ -236,7 +290,7 @@ impl Compute {
     let body: Value =
       serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(Session {
-      project: self.project_id,
+      project: project_id,
       bearer: field(&body, "access_token")?.to_owned(),
       http,
     })

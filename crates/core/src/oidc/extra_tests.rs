@@ -163,9 +163,16 @@ fn oidc_custom_claims_validation_rejects_reserved_and_oversized() {
   );
   assert!(ops::validate_claims("a.example.test", &good).is_ok());
 
-  for reserved in
-    ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce"]
-  {
+  for reserved in [
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "iat",
+    "auth_time",
+    "nonce",
+    "wharf_use",
+  ] {
     let mut bad = BTreeMap::new();
     bad.insert(
       reserved.into(),
@@ -175,6 +182,9 @@ fn oidc_custom_claims_validation_rejects_reserved_and_oversized() {
       ops::validate_claims("a.example.test", &bad).is_err(),
       "should reject reserved claim {reserved}"
     );
+    let mut output = serde_json::Map::new();
+    ops::apply_custom_claims(&mut output, &bad);
+    assert!(output.is_empty());
   }
 }
 
@@ -262,6 +272,12 @@ async fn oidc_custom_claims_injected_into_id_token_and_userinfo() {
   assert_eq!(id_payload["groups"], json!(["ops", "sre"]));
   assert_eq!(id_payload["is_admin"], true);
   assert_eq!(id_payload["sub"], "sub-fixed-1");
+  for key in ["id_token", "access_token"] {
+    let claims = decode_jwt_payload(body[key].as_str().unwrap());
+    assert_eq!(claims["aud"], "app.example.test");
+    assert_ne!(claims["sub"], "wharf-cloud");
+    assert!(claims.get("wharf_use").is_none());
+  }
 
   let mut ui_headers = HeaderMap::new();
   ui_headers.insert(
@@ -550,6 +566,7 @@ async fn oidc_public_client_requires_s256_pkce_and_allows_no_secret()
   assert_eq!(tok_res.status(), StatusCode::OK);
   let body = response_json(tok_res).await;
   let rt1 = body["refresh_token"].as_str().unwrap().to_string();
+  assert!(!rt1.contains('.'));
 
   // 管理员浏览器会话退出后，offline_access 刷新令牌仍独立有效并完成轮换
   state
@@ -976,9 +993,19 @@ fn standalone_client_validation_and_loopback_redirect() {
     standalone::validate_client_id("Notes-App_1.0").unwrap(),
     "notes-app_1.0"
   );
-  for bad in
-    ["", "add", "revoke", "-bad", "bad.", "a..b", "a/b", "a b"]
-  {
+  for bad in [
+    "",
+    "add",
+    "revoke",
+    "-bad",
+    "bad.",
+    "a..b",
+    "a/b",
+    "a b",
+    "sub",
+    "wharf_use",
+    "wharf-cloud",
+  ] {
     assert!(
       standalone::validate_client_id(bad).is_err(),
       "应拒绝非法 client_id：{bad}"

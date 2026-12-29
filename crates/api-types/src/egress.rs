@@ -162,7 +162,13 @@ pub const PRESETS: &[(&str, &str, &[&str])] = &[
   (
     "gcp",
     "Google Cloud API",
-    &["oauth2.googleapis.com", "compute.googleapis.com"],
+    &[
+      "oauth2.googleapis.com",
+      "compute.googleapis.com",
+      "sts.googleapis.com",
+      "iamcredentials.googleapis.com",
+      "cloudresourcemanager.googleapis.com",
+    ],
   ),
   ("tailscale", "Tailscale", &["*.tailscale.com"]),
   (

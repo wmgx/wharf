@@ -35,6 +35,7 @@ const PUBLIC_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct GcpInfo {
   identity: GcpIdentity,
+  project_number: Option<String>,
   machine_type: Option<String>,
 }
 
@@ -88,10 +89,15 @@ async fn read_gcp_identity() -> Option<GcpInfo> {
     read("instance/id"),
     read("instance/machine-type")
   );
+  let zone = zone?;
   Some(GcpInfo {
+    project_number: zone
+      .strip_prefix("projects/")
+      .and_then(|v| v.split_once("/zones/"))
+      .map(|(number, _)| number.to_owned()),
     identity: GcpIdentity {
       project: project?,
-      zone: zone?.rsplit('/').next()?.to_owned(),
+      zone: zone.rsplit('/').next()?.to_owned(),
       id: id?,
     },
     machine_type: machine_type
@@ -162,6 +168,7 @@ impl Reporter {
     let gcp = gcp.ok().and_then(Option::as_ref);
     AgentReport {
       gcp: gcp.map(|g| g.identity.clone()),
+      gcp_project_number: gcp.and_then(|g| g.project_number.clone()),
       gcp_machine_type: gcp.and_then(|g| g.machine_type.clone()),
       backup_repos: scan_backup_repos(
         Path::new(BACKUP_ROOT),

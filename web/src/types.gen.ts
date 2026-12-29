@@ -53,6 +53,7 @@ export interface AccessLogsResult {
 }
 
 export interface AccountView {
+  federation?: boolean | null;
   kind: string;
   name: string;
   project?: string | null;
@@ -214,6 +215,7 @@ export interface AgentReport {
    * 仅用于展示规格和公开参考价，不参与云实例身份匹配。
    */
   gcp_machine_type?: string | null;
+  gcp_project_number?: string | null;
   host_subnets?: string[];
   hostname: string;
   /**
