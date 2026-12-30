@@ -316,7 +316,16 @@ pub async fn apply(
     let _ = std::fs::remove_file(&path);
     return Ok(());
   }
-  start(cfg.clone(), Arc::new(Target::core(core_url)))?;
+  let core = Arc::new(Target::core(core_url));
+  // 旧监听由后台任务释放，端口可能要稍等才能重新绑定。
+  let mut attempt = 0;
+  while let Err(e) = start(cfg.clone(), core.clone()) {
+    attempt += 1;
+    if attempt == 20 {
+      return Err(e);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
   write_private(
     &path,
     &serde_json::to_string(&cfg).unwrap_or_default(),

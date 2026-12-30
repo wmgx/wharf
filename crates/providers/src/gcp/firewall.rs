@@ -4,7 +4,7 @@ use super::{
 use std::net::{Ipv4Addr, Ipv6Addr};
 use wharf_api_types::cloud::GcpIdentity;
 
-const FIELDS: &str = "id,networkInterfaces(name,accessConfigs(natIP),ipv6AccessConfigs(externalIpv6))";
+const FIELDS: &str = "id,name,networkInterfaces(name,accessConfigs(natIP),ipv6AccessConfigs(externalIpv6))";
 
 pub struct InterfaceFirewall {
   pub ipv4: bool,
@@ -68,12 +68,18 @@ impl Session {
       .request(Method::GET, &path, &[("fields", FIELDS)], None)
       .await?
       .ok_or_else(malformed)?;
+    // 查询防火墙的接口只接受实例名称，传数字 ID 会返回 400。
+    let path = format!(
+      "zones/{}/instances/{}/getEffectiveFirewalls",
+      name(&vm.zone)?,
+      name(field(&instance, "name")?).map_err(|_| malformed())?
+    );
     let mut result = vec![];
     for (nic, ipv4, ipv6) in interfaces(&instance, &vm.id)? {
       let effective = self
         .request(
           Method::GET,
-          &format!("{path}/getEffectiveFirewalls"),
+          &path,
           &[("networkInterface", nic)],
           None,
         )
