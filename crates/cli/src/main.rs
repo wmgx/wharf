@@ -3688,7 +3688,12 @@ pub enum NotifyKeyCmd {
 #[derive(Subcommand)]
 pub enum EgressCmd {
   /// 从目标机器经过分流出口检查一个 HTTP(S) URL。
-  Check { server: String, url: String },
+  Check {
+    server: String,
+    /// 要检查的网址。参数标识不能与全局 `--url` 相同，否则会改掉控制面地址。
+    #[arg(id = "check_url", value_name = "URL")]
+    url: String,
+  },
   /// 设置控制面调厂商 API 经哪台出口（按那台的规则分流）；空字符串直连。
   Api {
     server: Option<String>,
