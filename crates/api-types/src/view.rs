@@ -3085,6 +3085,8 @@ pub struct SessionRow {
   Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct ExposureView {
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub changed_ports: Vec<String>,
   pub checked_at: Option<i64>,
   pub outdated: bool,
   pub ports: Vec<PortRow>,
@@ -3105,6 +3107,8 @@ pub struct CloudFirewallView {
   pub error: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub unused: Vec<UnusedFirewallRule>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub rules: Option<Vec<UnusedFirewallRule>>,
 }
 
 #[derive(
@@ -3125,6 +3129,8 @@ pub struct UnusedFirewallRule {
   Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct PortRow {
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub process: String,
   pub proto: String,
   pub port: u16,
   pub addr: String,

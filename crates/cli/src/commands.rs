@@ -2237,11 +2237,12 @@ async fn server(
         let _: ExposureView =
           c.post(&format!("{base}/refresh"), &json!({})).await?;
       }
-      if let Some(port) = ack.as_ref().or(unack.as_ref()) {
+      if let Some(raw) = ack.as_ref().or(unack.as_ref()) {
+        let ports: Vec<_> = raw.split(',').map(str::trim).collect();
         let _: ExposureView = c
           .post(
             &format!("{base}/ack"),
-            &json!({"port":port,"acked":ack.is_some()}),
+            &json!({"ports":ports,"acked":ack.is_some()}),
           )
           .await?;
       }
@@ -2260,7 +2261,7 @@ async fn server(
           println!("还没有检查过");
           return;
         }
-        let extra = if v.cloud.is_some() {
+        let extra = if v.ports.iter().any(|p| p.reach.is_some()) {
           "  公网可达性"
         } else {
           ""
@@ -2291,6 +2292,8 @@ async fn server(
               "预期"
             } else if p.acked {
               "已确认"
+            } else if p.reach.as_deref() == Some("closed") {
+              "无需确认"
             } else {
               "未确认"
             }

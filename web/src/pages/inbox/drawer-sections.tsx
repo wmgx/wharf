@@ -108,6 +108,7 @@ export function MembersListSection({
   onExpand: () => void;
   onSelectMember: (member: InboxItem) => void;
 }) {
+  const updates = group.code === "update_available";
   const showAll = expanded || group.members.length <= 6;
   const visible = showAll ? group.members : group.members.slice(0, 5);
   return (
@@ -133,11 +134,11 @@ export function MembersListSection({
                     className="size-1.5"
                   />
                 )}
-                <span className="font-mono text-xs truncate">{m.targetObj}</span>
+                <span className={cn("font-mono text-xs", updates ? "wrap-anywhere" : "truncate")}>{m.targetObj}</span>
               </span>
               <span className="flex items-center gap-1.5 shrink-0 max-w-[55%]">
                 {sub && (
-                  <span className="font-mono text-xs text-muted-foreground truncate">
+                  <span className={cn("font-mono text-xs text-muted-foreground", updates ? "min-w-0 wrap-anywhere" : "truncate")}>
                     {sub}
                   </span>
                 )}

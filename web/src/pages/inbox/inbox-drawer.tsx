@@ -32,6 +32,7 @@ import {
   MembersListSection,
   RawDetailSection,
 } from "./drawer-sections";
+import { InboxPorts } from "./inbox-ports";
 import { InboxOffenders } from "./inbox-offenders";
 import {
   buildItemFacts,
@@ -171,7 +172,9 @@ export function InboxDrawer({
           .filter((s): s is ServiceView => Boolean(s))
       : [];
 
-  const portGroup = groupEntry?.code === "exposed_port" || groupEntry?.code === "port_blocked";
+  const portServers = singleItem?.issue?.code === "exposed_port" ? [singleItem.targetObj]
+    : groupEntry?.code === "exposed_port" ? groupEntry.members.map((m) => m.targetObj) : null;
+  const portGroup = groupEntry?.code === "port_blocked";
   const fallbackPath = singleItem
     ? singleItem.targetPath
     : portGroup
@@ -237,6 +240,9 @@ export function InboxDrawer({
                 </SheetDescription>
               </SheetHeader>
 
+              {portServers && !recovered ? (
+                <InboxPorts key={targetKey} servers={portServers} onRefresh={onRefresh} onClose={onClose} />
+              ) : <>
               <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
                 {reasonText && <p className="text-sm leading-6 text-foreground wrap-anywhere">{reasonText}</p>}
                 {isDomainDown && (
@@ -342,6 +348,7 @@ export function InboxDrawer({
                   )}
                 </div>
               </SheetFooter>
+              </>}
             </>
           )}
         </SheetContent>

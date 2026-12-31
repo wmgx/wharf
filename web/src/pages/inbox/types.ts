@@ -16,7 +16,7 @@ import {
   type InboxListEntry,
   type InboxSeverity,
 } from "@/lib/alertView";
-import { buildServiceUpgradeItems, serviceOverviewUpdateText } from "@/lib/serviceUpdates";
+import { buildServiceUpgradeItems, serviceUpdateBadge } from "@/lib/serviceUpdates";
 import type {
   AlertAckView,
   AlertMeta,
@@ -172,7 +172,7 @@ export function itemDisplayReason(
     const svc = status.services.find((s) => s.name === item.targetObj);
     const upd = status.updates.services[item.targetObj];
     if (svc && upd) {
-      const text = serviceOverviewUpdateText(buildServiceUpgradeItems(svc, upd));
+      const text = serviceUpdateBadge(buildServiceUpgradeItems(svc, upd))?.tooltip;
       if (text) return text;
     }
   }
@@ -266,19 +266,7 @@ export function memberSubLabel(
     return bad ? `${domainDoctorLayerLabel(bad.layer)}：${bad.detail}` : "正常";
   }
   if (member.issue?.code === "port_blocked") return member.title;
-  if (member.issue?.code === "exposed_port") {
-    const idx = member.title.indexOf("：");
-    if (idx >= 0) return member.title.slice(idx + 1);
-    const m = member.title.match(/的\s+([^\s]+)\s+对公网开放/);
-    if (m) return m[1];
-  }
-  if (isServiceUpdateItem(member) && status?.updates?.services) {
-    const svc = status.services.find((s) => s.name === member.targetObj);
-    const upd = status.updates.services[member.targetObj];
-    if (svc && upd) {
-      return serviceOverviewUpdateText(buildServiceUpgradeItems(svc, upd)) ?? "";
-    }
-  }
+  if (isServiceUpdateItem(member)) return itemDisplayReason(member, status);
   return "";
 }
 

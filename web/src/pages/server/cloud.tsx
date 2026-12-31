@@ -22,6 +22,7 @@ import { dollars, hours, idlePrice, locationName, machineNames, month, priceDate
 import { useStatus } from "@/status";
 import type { AccountView, CloudAddress, CloudInstance, CloudInventory, CloudOptions, CloudPlanAction, ServerView } from "@/types";
 import type { GcpIdentity } from "@/types.gen";
+import { AccountFirewall } from "./account-firewall";
 
 const accountsPath = "/api/accounts?all=true";
 const cloudPath = (name: string) => `/api/accounts/${encodeURIComponent(name)}/cloud`;
@@ -545,7 +546,8 @@ export function AccountInventory({ account }: { account: string }) {
       <TabsList>
         <TabsTrigger value="instances">实例 {instances.length}</TabsTrigger>
         <TabsTrigger value="addresses">静态 IP {addresses.length}</TabsTrigger>
-        <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label="刷新云资源" onClick={inventory.refresh}><RefreshCwIcon /></Button>
+        <TabsTrigger value="firewall">防火墙</TabsTrigger>
+        {tab !== "firewall" && <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label="刷新云资源" onClick={inventory.refresh}><RefreshCwIcon /></Button>}
       </TabsList>
       <TabsContent value="instances">
         {mixed && (
@@ -593,7 +595,10 @@ export function AccountInventory({ account }: { account: string }) {
           })}
         </div>
       </TabsContent>
-      <div className="text-meta text-muted-foreground">{priceDate} 公开价快照 · USD · 每月 {hours} 小时{tab === "instances" && " · 不含磁盘和网络"}</div>
+      <TabsContent value="firewall">
+        <AccountFirewall account={account} servers={instances.flatMap((vm) => vm.server ? [vm.server] : [])} />
+      </TabsContent>
+      {tab !== "firewall" && <div className="text-meta text-muted-foreground">{priceDate} 公开价快照 · USD · 每月 {hours} 小时{tab === "instances" && " · 不含磁盘和网络"}</div>}
     </Tabs>
   );
 }

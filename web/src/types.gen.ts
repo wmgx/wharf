@@ -1078,6 +1078,7 @@ export interface CloudFirewallView {
   account?: string;
   checked_at?: number | null;
   error?: string | null;
+  rules?: UnusedFirewallRule[] | null;
   unused?: UnusedFirewallRule[];
 }
 
@@ -1803,6 +1804,7 @@ export interface EscapedMount {
 export type ExplainVerdict = "allow" | "deny" | "depends";
 
 export interface ExposureView {
+  changed_ports?: string[];
   checked_at: number | null;
   cloud?: CloudFirewallView | null;
   outdated: boolean;
@@ -3481,6 +3483,7 @@ export interface PortRow {
   name: string;
   owner: string;
   port: number;
+  process?: string;
   proto: string;
   reach?: string | null;
 }
