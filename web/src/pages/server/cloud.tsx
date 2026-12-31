@@ -187,7 +187,7 @@ function CheckConnection({ server, account, level, deadline, onConnected }: {
 
   return (
     <div className="flex min-w-0 items-center gap-2 text-meta text-muted-foreground" role="status">
-      <span className="truncate" title={reason}>{reason}</span>
+      <span className="min-w-0 wrap-anywhere">{reason}</span>
       {manual && <Button size="xs" variant="outline" disabled={busy} onClick={() => retry((n) => n + 1)}>再试一次</Button>}
     </div>
   );
