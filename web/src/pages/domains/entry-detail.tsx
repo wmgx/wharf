@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useShell } from "@/store/shell-store";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type {
   AccountView,
@@ -134,7 +135,7 @@ function GatewayOriginDialog({
               <AppSelect
                 value={account}
                 onValueChange={setAccount}
-                options={accounts.map((a) => ({ value: a.name, label: a.name }))}
+                options={accounts.map((a) => ({ value: a.name, label: accountLabel(a) }))}
               />
             </Field>
           )}
@@ -233,7 +234,7 @@ export function GatewayDetail({
   const [rotating, setRotating] = useState(false);
 
   const { data: accounts } = usePoll<AccountView[]>(
-    g.spec.kind === "caddy" && g.spec.tls !== "off" ? "/api/accounts" : null,
+    g.spec.kind === "cloudflare_tunnel" || g.spec.tls !== "off" ? "/api/accounts" : null,
     30000,
   );
   const { data: config } = usePoll<{ config: string; compose: string }>(
@@ -402,7 +403,7 @@ export function GatewayDetail({
                     : `Caddy · ${TLS_TEXT[g.spec.tls ?? "auto"]}`,
                 ],
                 ...(g.spec.kind === "cloudflare_tunnel" && g.spec.account
-                  ? ([["厂商账号", g.spec.account]] as const)
+                  ? ([["厂商账号", accountLabel(g.spec.account, accounts)]] as const)
                   : []),
                 ...(g.spec.kind === "caddy"
                   ? ([

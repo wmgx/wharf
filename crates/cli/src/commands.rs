@@ -8059,15 +8059,16 @@ async fn cloud(
 }
 
 fn print_account(a: &AccountView) {
+  let label = a.display_name.as_deref().unwrap_or(&a.name);
   if a.kind == "gcp" {
     println!(
       "{}（Google Cloud，项目 {}）",
-      a.name,
+      label,
       a.project.as_deref().unwrap_or("未知")
     );
     return;
   }
-  println!("{}（{}，token {}）", a.name, a.kind, a.token);
+  println!("{}（{}，token {}）", label, a.kind, a.token);
   println!(
     "  zone：{}",
     if a.zones.is_empty() {
@@ -8122,8 +8123,19 @@ async fn connect_gcp(
   server: &str,
   level: &str,
   wait: bool,
+  refresh: bool,
   j: bool,
 ) -> CliResult<()> {
+  // 只有明确不通才拦住授权，旧控制面没有预检接口。
+  if let Err(CliError::Api(e)) = c
+    .get::<Value>(&format!(
+      "/api/cloud/gcp/preflight?refresh={refresh}"
+    ))
+    .await
+    && e.code == ErrorCode::EgressBlocked
+  {
+    return Err(e.into());
+  }
   let command: CloudConnectCommand = c
     .get(&format!(
       "/api/cloud/gcp/connect?server={}&level={level}",
@@ -8156,7 +8168,10 @@ async fn connect_gcp(
         )
         .await?;
       if v["connected"] == false {
-        if let Some(msg) = v["reason"].as_str() {
+        if let Some(msg) = v["reason"].as_str()
+          && msg != reason
+        {
+          eprintln!("{msg}");
           reason = msg.to_string();
         }
         continue;
@@ -8165,8 +8180,13 @@ async fn connect_gcp(
         .map_err(|_| ApiError::internal("无法读取云账号关联结果"))?;
       out(j, &result, |v| {
         println!(
-          "账号 {} 已关联 {} 台服务器",
-          v.account.name, v.linked
+          "Google Cloud 已连接，当前权限“{}”，关联 {} 台服务器",
+          if v.level == "manage" {
+            "管理"
+          } else {
+            "只看"
+          },
+          v.linked
         );
       });
       return Ok(());
@@ -8191,11 +8211,22 @@ async fn account(
       out(j, &v, |v| v.iter().for_each(print_account));
       Ok(())
     }
+    AccountCmd::Rename { name, display_name } => {
+      let v: Value = c
+        .post(
+          &format!("/api/accounts/{}/rename", seg(&name)),
+          &json!({ "display_name": display_name }),
+        )
+        .await?;
+      out(j, &v, |_| println!("已更新账号显示名"));
+      Ok(())
+    }
     AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
       server,
       level,
       wait,
-    }) => connect_gcp(c, &server, &level, wait, j).await,
+      refresh,
+    }) => connect_gcp(c, &server, &level, wait, refresh, j).await,
     AccountCmd::Level { name } => {
       let v: CloudLevel = c
         .get_timeout(

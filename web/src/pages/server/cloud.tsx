@@ -2,7 +2,7 @@ import { ArrowRightLeftIcon, ChevronRightIcon, CloudIcon, RefreshCwIcon } from "
 import { useEffect, useEffectEvent, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api, usePoll } from "@/api";
+import { api, ApiError, usePoll } from "@/api";
 import { CodeBlock } from "@/components/CodeHighlight";
 import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
@@ -19,6 +19,7 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { dollars, hours, idlePrice, locationName, machineNames, month, priceDate, priceRegions, quote, regionOf } from "@/lib/gcpPricing";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, CloudAddress, CloudInstance, CloudInventory, CloudOptions, CloudPlanAction, ServerView } from "@/types";
 import type { GcpIdentity } from "@/types.gen";
@@ -28,18 +29,19 @@ const cloudPath = (name: string) => `/api/accounts/${encodeURIComponent(name)}/c
 const accountPage = "/security?tab=external-creds";
 
 // 只在打开、切换和手动刷新时查询云 API。页面切换时丢弃上次的结果。
-function useCloudQuery<T>(path: string | null) {
+function useCloudQuery<T>(path: string | null, retryPath = path) {
   const [revision, reload] = useState(0);
+  const url = revision ? retryPath : path;
   const [result, setResult] = useState<{ path: string; revision: number; data?: T; error?: unknown }>();
   useEffect(() => {
-    if (!path) return;
+    if (!path || !url) return;
     const ctrl = new AbortController();
-    api.get<T>(path, { signal: ctrl.signal }).then(
+    api.get<T>(url, { signal: ctrl.signal }).then(
       (data) => { if (!ctrl.signal.aborted) setResult({ path, revision, data }); },
       (error) => { if (!ctrl.signal.aborted) setResult({ path, revision, error }); },
     );
     return () => ctrl.abort();
-  }, [path, revision]);
+  }, [path, url, revision]);
   const current = result?.path === path && result?.revision === revision ? result : null;
   return {
     data: current?.data,
@@ -73,26 +75,58 @@ export function useGoogleLevel(account?: AccountView) {
   return { ...result, level, label: levels.find((l) => l.id === level)?.name ?? (result.error ? "权限未知" : "查询中…") };
 }
 
-function CloudShell({ data, title }: { data: ShellCommand; title: string }) {
+function CloudReadError({ inventory, permission }: {
+  inventory: ReturnType<typeof useCloudQuery<CloudInventory>>;
+  permission: ReturnType<typeof useGoogleLevel>;
+}) {
+  return <Retry error={inventory.error ?? permission.error} refresh={() => {
+    inventory.refresh();
+    void permission.refresh();
+  }} />;
+}
+
+function CloudShell({ data }: { data: ShellCommand }) {
+  const [expanded, setExpanded] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(data.command);
+      toast.success("已复制命令");
+    } catch {
+      setExpanded(true);
+      toast.error("请手动复制命令");
+    }
+  };
   return (
-    <div className="min-w-0 space-y-2 text-left">
-      <CodeBlock code={data.command} title={title} lang="bash" maxHeightClass="max-h-40" />
-      <a href={data.shell_url} target="_blank" rel="noreferrer" className="text-body text-primary hover:underline">
-        打开 Google Cloud Shell
-      </a>
+    <div className="min-w-0 space-y-2">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-end gap-x-3 gap-y-1.5 text-meta">
+        <span>1 复制命令</span>
+        <span>2 在 Cloud Shell 粘贴运行</span>
+        <Button type="button" onClick={copy}>复制命令</Button>
+        <Button asChild variant="outline" className="h-auto min-h-9 min-w-0 whitespace-normal px-2 text-center">
+          <a href={data.shell_url} target="_blank" rel="noreferrer">打开 Google Cloud Shell</a>
+        </Button>
+      </div>
+      <Button variant="link" type="button" size="xs" className="px-0" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>{expanded ? "收起命令" : "查看命令"}</Button>
+      {expanded && <CodeBlock code={data.command} lang="bash" maxHeightClass="max-h-40" />}
     </div>
   );
 }
 
-export function RemoveGoogleAccount({ name, onCancel, onConfirm }: {
-  name: string; onCancel: () => void; onConfirm: () => void;
+export function RemoveGoogleAccount({ name, label, onCancel, onConfirm }: {
+  name: string; label: string; onCancel: () => void; onConfirm: () => void;
 }) {
   const revoke = useCloudQuery<ShellCommand>(`/api/accounts/${encodeURIComponent(name)}/revoke-command`);
   return (
-    <ConfirmDialog open title={`删除账号 ${name}？`} busy={revoke.loading} onCancel={onCancel} onConfirm={onConfirm}>
+    <ConfirmDialog open title={`删除账号 ${label}？`} busy={revoke.loading} onCancel={onCancel} onConfirm={onConfirm}>
       <div className="w-[calc(100vw-6rem)] max-w-md space-y-3 wrap-anywhere">
         <p>只删除 Wharf 保存的凭证。云端授权需另外撤销。{revoke.data && "请先复制命令。"}</p>
-        {revoke.data && <CloudShell data={revoke.data} title="撤销授权" />}
+        {revoke.data && (
+          <div className="space-y-2">
+            <CodeBlock code={revoke.data.command} title="撤销授权" lang="bash" maxHeightClass="max-h-40" />
+            <a href={revoke.data.shell_url} target="_blank" rel="noreferrer" className="text-body text-primary hover:underline">打开 Google Cloud Shell</a>
+          </div>
+        )}
         {revoke.error != null && <Retry {...revoke} />}
       </div>
     </ConfirmDialog>
@@ -107,7 +141,8 @@ function CheckConnection({ server, account, level, deadline, onConnected }: {
   const [attempt, retry] = useState(0);
   const [busy, setBusy] = useState(false);
   const connected = useEffectEvent((a: Connected) => {
-    toast.success(`${a.name} · 已关联 ${a.linked} 台服务器`);
+    const actual = levels.find((l) => l.id === a.level)?.name;
+    toast.success(`Google Cloud 已连接，当前权限“${actual}”，关联 ${a.linked} 台服务器`);
     onConnected(a);
   });
 
@@ -151,8 +186,8 @@ function CheckConnection({ server, account, level, deadline, onConnected }: {
   }, [server, account, level, deadline, manual, attempt]);
 
   return (
-    <div className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground" role="status">
-      <span>{reason}</span>
+    <div className="flex min-w-0 items-center gap-2 text-meta text-muted-foreground" role="status">
+      <span className="truncate" title={reason}>{reason}</span>
       {manual && <Button size="xs" variant="outline" disabled={busy} onClick={() => retry((n) => n + 1)}>再试一次</Button>}
     </div>
   );
@@ -163,6 +198,11 @@ export function GoogleConnect({ project, server, account, accounts, initialLevel
   initialLevel?: Level; onConnected: (a: AccountView) => void;
 }) {
   const { status } = useStatus();
+  const actions = useActions();
+  const route = useCloudQuery("/api/cloud/gcp/preflight", "/api/cloud/gcp/preflight?refresh=true");
+  const blocked = route.error instanceof ApiError && route.error.body.code === "EgressBlocked" ? route.error.body : null;
+  const fix = blocked?.details;
+  const exit = status?.servers.find((s) => s.name === fix?.server);
   const [level, setLevel] = useState(initialLevel);
   const [picked, setPicked] = useState("");
   const [deadline] = useState(() => Date.now() + 15 * 60 * 1000);
@@ -175,24 +215,44 @@ export function GoogleConnect({ project, server, account, accounts, initialLevel
   }
   const target = account?.project ?? project ?? (picked || projects.keys().next().value);
   const machine = existing ? undefined : server ?? (target && projects.get(target));
+  const number = account?.project_number ?? status?.servers.find((s) => s.name === machine)?.report?.gcp_project_number;
   const params = new URLSearchParams({ level });
   if (existing) params.set("account", existing);
   else if (machine) params.set("server", machine);
   const query = useCloudQuery<ShellCommand & { project: string }>(
-    existing || machine ? `/api/cloud/gcp/connect?${params}` : null,
+    !route.loading && !blocked && (existing || machine) ? `/api/cloud/gcp/connect?${params}` : null,
   );
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-3 wrap-anywhere">
       {!project && !account && projects.size > 1 ? (
         <Field label="项目" htmlFor="gcp-project">
-          <AppSelect id="gcp-project" value={target ?? ""} onValueChange={setPicked}
+          <AppSelect id="gcp-project" className="min-w-0" value={target ?? ""} onValueChange={setPicked}
             options={Array.from(projects, ([value, hint]) => ({ value, label: value, hint }))} />
         </Field>
-      ) : target ? <span className="text-body text-muted-foreground">{target}</span> : null}
+      ) : target ? <span className="text-xs text-muted-foreground">项目 {target}</span> : null}
+      {number && <span className="text-xs text-muted-foreground">项目编号 {number}</span>}
       {account && !existing && <Notice kind="warn">关联成功后会替换本地的 JSON 密钥，保留账号名。</Notice>}
       {!existing && !machine ? (
         <Notice>{!status ? "正在读取服务器…" : target ? "未识别到该项目的服务器" : "没有待关联的 Google Cloud 项目"}</Notice>
+      ) : route.loading ? (
+        <span role="status" className="text-meta text-muted-foreground">正在检查 Google Cloud 线路…</span>
+      ) : blocked ? (
+        <div className="min-w-0 space-y-3">
+          <Notice kind="warn">{blocked.message}</Notice>
+          <div className="flex flex-wrap items-center gap-2">
+            {exit && fix?.egress ? (
+              <Button className="h-auto max-w-full whitespace-normal" onClick={() => actions.plan({
+                title: `让 ${exit.name} 转发 Google Cloud 请求`,
+                changes: [{ op: "update_server", name: exit.name, settings: { ...exit.settings, egress: fix.egress } }],
+                onSettled: route.refresh,
+              })}>让 {exit.name} 转发 Google Cloud 请求</Button>
+            ) : (
+              <Link className="text-body text-primary hover:underline" to="/network?tab=egress">去设置出口</Link>
+            )}
+            <Button variant="outline" size="sm" onClick={route.refresh}>重新检查</Button>
+          </div>
+        </div>
       ) : (
         <>
           <fieldset className="min-w-0 space-y-2">
@@ -205,12 +265,12 @@ export function GoogleConnect({ project, server, account, accounts, initialLevel
               </label>
             ))}
           </fieldset>
-          {query.loading && <Skeleton className="h-36" />}
+          {query.loading && <Skeleton className="h-16" />}
           {query.error != null && <Retry {...query} />}
           {query.data && query.data.project !== target && <Notice kind="warn">服务器所属项目已变化，请重新打开。</Notice>}
           {query.data && query.data.project === target && (
             <>
-              <CloudShell data={query.data} title="授权命令" />
+              <CloudShell data={query.data} />
               <CheckConnection key={params.toString()} server={machine} account={existing} level={level}
                 deadline={deadline} onConnected={onConnected} />
             </>
@@ -254,7 +314,7 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   const machine = instance?.machine_type ?? server.report?.gcp_machine_type;
   const ip = instance ? instance.ip : server.public_ip ?? server.report?.public_ip;
   const issue = instance?.blocked ?? (data && !instance ? "未匹配到云实例" : null);
-  const query = accounts.error ? accounts : inventory;
+  const readError = inventory.error ?? permission.error;
   let ipStatus = "Agent 已识别";
   if (accounts.loading || inventory.loading) ipStatus = "正在核对实例…";
   else if (account) ipStatus = instance ? "无公网地址" : "身份待核对";
@@ -273,13 +333,14 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
           <span className="max-w-[48%] text-meta text-right text-muted-foreground">{issue}</span>
         ) : instance?.ip && permission.level === "read" ? (
           <Button size="sm" variant="outline" onClick={() => setConnecting(true)}>升级权限</Button>
-        ) : instance?.ip && (
+        ) : instance?.ip && permission.level === "manage" && (
           <Button size="sm" variant="outline" disabled={permission.loading} onClick={() => setRotate("")}>
             <ArrowRightLeftIcon />更换 IP
           </Button>
         )}
       </div>
-      {query.error != null && <div className="px-5 pb-3"><Retry {...query} /></div>}
+      {accounts.error != null ? <div className="px-5 pb-3"><Retry {...accounts} /></div>
+        : readError != null && <div className="px-5 pb-3"><CloudReadError inventory={inventory} permission={permission} /></div>}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t bg-muted/25 px-4 py-2.5 sm:px-5 text-meta">
         <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
           <span>{locationName(identity.zone)}{machine && ` · ${machine}`}</span>
@@ -288,7 +349,7 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
         {account ? (
           <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&account=${encodeURIComponent(account.name)}`}>
             <CloudIcon className="size-4 shrink-0" />
-            <span className="truncate">Google Cloud · {account.name} · {permission.label}</span>
+            <span className="truncate">{accountLabel(account, accounts.data)} · {permission.label}</span>
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
@@ -443,16 +504,16 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
       <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-4">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body">
           <CloudIcon className="size-4 text-primary" />
-          <span className="font-medium">Google Cloud</span>
+          <span className="min-w-0 font-medium wrap-anywhere">{selected ? accountLabel(selected, choices) : "Google Cloud"}</span>
           <span className="min-w-0 text-meta text-muted-foreground wrap-anywhere">
-            {preview ? "价格试算 · 未关联账号" : selected && [choices.length === 1 && selected.name, selected.project].filter(Boolean).join(" / ")}
+            {preview ? "价格试算 · 未关联账号" : selected?.project}
           </span>
         </div>
         {(choices.length > 1 || (!preview && !selected)) && (
           <Field label="厂商账号" htmlFor="cloud-create-account">
             <AppSelect
               id="cloud-create-account" className="w-full h-10" value={selected?.name ?? ""}
-              options={choices.map((a) => ({ value: a.name, label: a.name, hint: a.project ?? undefined }))}
+              options={choices.map((a) => ({ value: a.name, label: accountLabel(a, choices), hint: a.project ?? undefined }))}
               onValueChange={(v) => { setPicked(v); setZone(""); setNet(""); }}
             />
           </Field>
@@ -530,11 +591,11 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
   );
 }
 
-export function AccountInventory({ account }: { account: string }) {
+export function AccountInventory({ account, permission }: { account: string; permission: ReturnType<typeof useGoogleLevel> }) {
   const inventory = useCloudQuery<CloudInventory>(cloudPath(account));
   const [tab, setTab] = useState("instances");
   const [linked, setLinked] = useState<"all" | "linked" | "unlinked">("all");
-  if (inventory.error) return <Retry {...inventory} />;
+  if (inventory.error) return <CloudReadError inventory={inventory} permission={permission} />;
   if (!inventory.data) return <Skeleton className="h-36 rounded-lg" />;
   const { instances, addresses } = inventory.data;
   const mixed = instances.some((i) => i.server) && instances.some((i) => !i.server);
@@ -542,6 +603,7 @@ export function AccountInventory({ account }: { account: string }) {
   const idle = addresses.filter((a) => a.status === "RESERVED");
   return (
     <Tabs value={tab} onValueChange={setTab} className="gap-3 text-body">
+      {permission.error && <CloudReadError inventory={inventory} permission={permission} />}
       <TabsList>
         <TabsTrigger value="instances">实例 {instances.length}</TabsTrigger>
         <TabsTrigger value="addresses">静态 IP {addresses.length}</TabsTrigger>

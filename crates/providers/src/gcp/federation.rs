@@ -1,7 +1,7 @@
 //! 仅向固定端点发送短期凭据，不转发厂商的错误详情。
 use super::{
   Duration, Error, Http, Result, Session, Value, code, field, json,
-  limited_body, malformed, network, rejected,
+  malformed, network, rejected, response_body,
 };
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
@@ -28,25 +28,23 @@ async fn post(
       }
     })
     .await
-    .map_err(network)?;
+    .map_err(|e| network(&e, false))?;
   let status = response.status();
-  let bytes = limited_body(response, 64 * 1024)
-    .await
-    .map_err(|_| malformed())?;
+  let bytes = response_body(response, 64 * 1024, false).await?;
   if !status.is_success() {
     // 提供方尚未创建或公钥、策略尚未同步。
     let error =
       serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
     if url == STS
       && status.as_u16() == 400
-      && let Some(reason @ ("invalid_target" | "invalid_grant")) =
-        error["error"].as_str()
+      && matches!(
+        error["error"].as_str(),
+        Some("invalid_target" | "invalid_grant")
+      )
     {
       return Err(Error::new(
         code::AUTH_FAILED,
-        format!(
-          "Google Cloud 尚未接受授权（{reason}），请确认命令已执行且控制面可从公网访问"
-        ),
+        "正在等待 Google Cloud 接受授权",
       ));
     }
     if status.as_u16() == 404 && url.ends_with(":generateAccessToken")
@@ -75,7 +73,8 @@ pub(super) async fn exchange(
   number: &str,
   subject: &str,
 ) -> Result<Session> {
-  let http = Http::new(Duration::from_secs(20)).map_err(network)?;
+  let http = Http::new(Duration::from_secs(20))
+    .map_err(|e| network(&e, false))?;
   let token = post(&http, STS, None, json!({
     "audience": audience(number),
     "grantType":"urn:ietf:params:oauth:grant-type:token-exchange",

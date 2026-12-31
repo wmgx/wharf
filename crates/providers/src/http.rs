@@ -212,6 +212,8 @@ impl Http {
   }
 }
 
+pub(crate) const BODY_READ_FAILED: &str = "读取响应失败";
+
 /// 流式读取响应，拒绝超过限制的内容。
 pub async fn limited_body(
   mut response: Response,
@@ -219,7 +221,7 @@ pub async fn limited_body(
 ) -> Result<Vec<u8>, &'static str> {
   let mut body = Vec::new();
   while let Some(chunk) =
-    response.chunk().await.map_err(|_| "读取响应失败")?
+    response.chunk().await.map_err(|_| BODY_READ_FAILED)?
   {
     if chunk.len() > max_bytes - body.len() {
       return Err("响应超过大小限制");
@@ -487,6 +489,19 @@ mod tests {
       TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
+    let host = crate::gcp::hosts()[0];
+    let url = format!("https://{host}/?private").parse().unwrap();
+    let err = shared_direct()
+      .unwrap()
+      .get(format!("http://{closed_addr}"))
+      .send()
+      .await
+      .unwrap_err()
+      .with_url(url);
+    assert_eq!(
+      crate::gcp::network(&err, true).message,
+      format!("Wharf 连不上 Google Cloud（{host}）")
+    );
     let route = Route::with_proxy_url(
       &format!("http://{closed_addr}"),
       None,
@@ -560,6 +575,14 @@ mod tests {
       .await
       .unwrap_err();
     assert!(err.is_timeout());
+    let err =
+      err.with_url(format!("https://{host}/").parse().unwrap());
+    let write = crate::gcp::network(&err, true);
+    assert!(!write.retryable && write.message.contains("结果不确定"));
+    assert_eq!(
+      crate::gcp::network(&err, false).message,
+      "Google Cloud 响应超时，请重试"
+    );
     assert_eq!(
       stall_hits.load(Ordering::SeqCst),
       1,

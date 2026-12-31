@@ -784,6 +784,7 @@ mod tests {
       "env":{"TASK_PRIVATE_KEY":"-----BEGIN PRIVATE KEY-----\ndGFzay1rZXk=\n-----END PRIVATE KEY-----"}
     })).unwrap();
     let account = db::AccountRow {
+      display_name: None,
       name: "fixture".into(),
       kind: "cloudflare".into(),
       token: "fixture-vendor".into(),

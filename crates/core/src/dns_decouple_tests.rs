@@ -154,7 +154,7 @@ async fn cloudflare_plan_json_matches_baseline() {
     for write in writes {
       db::apply_write(c, &write)?;
     }
-    c.execute(r#"INSERT INTO accounts VALUES ('cf-baseline','cloudflare','','["example.test"]','[]',0)"#, []).map_err(db::sql_err)?;
+    c.execute(r#"INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('cf-baseline','cloudflare','','["example.test"]','[]',0)"#, []).map_err(db::sql_err)?;
     for (id, host, remote) in [("rt_ttl","ttl","r1"), ("rt_old","old","r3"), ("dns:gone","gone","r4")] {
       db::add_owned(c,&db::OwnedRecord {
         route_id:id.into(), hostname:format!("{host}.example.test"), account:"cf-baseline".into(), scope:"z1".into(), remote_id:remote.into()
@@ -260,7 +260,7 @@ impl Fixture {
       .db
       .call(move |c| {
         c.execute(
-          "INSERT INTO accounts VALUES (?1,?2,?3,?4,'[]',0)",
+          "INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES (?1,?2,?3,?4,'[]',0)",
           rusqlite::params![name, kind, token, zones],
         )
         .map_err(db::sql_err)?;

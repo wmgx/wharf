@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { SheetFooter } from "@/components/ui/sheet";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, GatewaySpec, GatewayTls } from "@/types";
 
@@ -103,7 +104,7 @@ export function NewGateway({ onDone }: { onDone: () => void }) {
                 value={chosenAccount}
                 options={(accounts ?? []).map((a) => ({
                   value: a.name,
-                  label: a.name,
+                  label: accountLabel(a),
                   hint: a.zones.join("、"),
                 }))}
                 onChange={setAccount}

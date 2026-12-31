@@ -2797,12 +2797,20 @@ pub enum AccountConnectCmd {
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,
+    /// 立即重新检查 Google Cloud 线路。
+    #[arg(long)]
+    refresh: bool,
   },
 }
 
 #[derive(Subcommand)]
 pub enum AccountCmd {
   List,
+  /// 修改厂商账号显示名，传空字符串恢复默认。
+  Rename {
+    name: String,
+    display_name: String,
+  },
   /// 通过云端授权关联账号或更改权限。
   #[command(subcommand)]
   Connect(AccountConnectCmd),
