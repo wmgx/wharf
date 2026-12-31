@@ -1128,6 +1128,10 @@ pub struct EdgeQuotaView {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AccountView {
   pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub display_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub project_number: Option<String>,
   pub kind: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub federation: Option<bool>,

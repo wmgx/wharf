@@ -85,6 +85,7 @@ pub(super) fn route_spec(val: serde_json::Value) -> RouteSpec {
 
 pub(super) fn cf_account(zones: &[&str]) -> AccountRow {
   AccountRow {
+    display_name: None,
     name: "cf".into(),
     kind: "must-not-call".into(),
     token: String::new(),
@@ -250,7 +251,7 @@ async fn manual_dns_plan_skips_cf_emits_guidance_and_releases_on_switch()
         )?;
       }
       c.execute(
-        "INSERT INTO accounts VALUES ('cf','must-not-call','','[\"example.test\"]','[]',0)",
+        "INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('cf','must-not-call','','[\"example.test\"]','[]',0)",
         [],
       )
       .map_err(db::sql_err)?;
@@ -526,7 +527,7 @@ async fn manual_dns_integrations_acme_snapshot_and_failover() {
         )?;
       }
       c.execute(
-        "INSERT INTO accounts VALUES ('cf','must-not-call','','[\"example.test\"]','[]',0)",
+        "INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('cf','must-not-call','','[\"example.test\"]','[]',0)",
         [],
       )
       .map_err(db::sql_err)?;

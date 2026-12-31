@@ -76,7 +76,10 @@ pub(crate) async fn read<T>(
   tokio::time::timeout(Duration::from_secs(90), fut)
     .await
     .map_err(|_| {
-      ApiError::new(ErrorCode::Timeout, "读取 Google Cloud 超时")
+      ApiError::new(
+        ErrorCode::Timeout,
+        "Google Cloud 响应超时，请重试",
+      )
     })?
     .map_err(provider)
 }

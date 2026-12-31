@@ -1,6 +1,7 @@
 import { CloudIcon, DownloadIcon } from "lucide-react";
 import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { usePoll } from "@/api";
 import { useActions } from "@/components/actions";
 import { ago } from "@/components/common";
 import { Rows } from "@/components/kit";
@@ -8,9 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { KIND_NAME, edgeSourceLabel, edgeTask, edgeTone, projectOf } from "@/lib/edge";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import { HintRow } from "./containers";
-import type { EdgeProjectView } from "@/types";
+import type { AccountView, EdgeProjectView } from "@/types";
 
 export { KIND_NAME, edgeSourceLabel, edgeTask, edgeTone, projectOf };
 
@@ -19,6 +21,7 @@ export function EdgeList() {
   const { status } = useStatus();
   const actions = useActions();
   const unmanaged = status?.edge_unmanaged ?? [];
+  const { data: accounts } = usePoll<AccountView[]>(unmanaged.length ? "/api/accounts" : null, 60000);
   const [params, setParams] = useSearchParams();
   const [picked, setAccount] = useState<string | null>(null);
   // 从"新建 → 导入 Workers / Pages"进来（?edge=1）：打开第一个有未纳管项目的账号。
@@ -41,13 +44,13 @@ export function EdgeList() {
     <>
       <Rows>
         {[...byAccount].map(([acc, group]) => (
-          <HintRow key={acc} icon={<CloudIcon className="size-4" />} label={acc} text={`${group.length} 个 Workers / Pages 未纳管`} onClick={() => setAccount(acc)} />
+          <HintRow key={acc} icon={<CloudIcon className="size-4" />} label={accountLabel(acc, accounts)} text={`${group.length} 个 Workers / Pages 未纳管`} onClick={() => setAccount(acc)} />
         ))}
       </Rows>
       <Dialog open={!!account} onOpenChange={(o) => !o && closeAccount()}>
         <DialogContent aria-describedby={undefined} className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>{account} 里未纳管的 Workers / Pages</DialogTitle>
+            <DialogTitle>{account && accountLabel(account, accounts)} 里未纳管的 Workers / Pages</DialogTitle>
           </DialogHeader>
           <div className="grid max-h-[60vh] gap-1.5 overflow-y-auto">
             {list.map((p) => (
@@ -87,6 +90,7 @@ export function EdgeListDialog({ open, onOpenChange }: { open: boolean; onOpenCh
   const { status } = useStatus();
   const actions = useActions();
   const unmanaged = status?.edge_unmanaged ?? [];
+  const { data: accounts } = usePoll<AccountView[]>(unmanaged.length ? "/api/accounts" : null, 60000);
   const importOne = (p: EdgeProjectView) => {
     onOpenChange(false);
     actions.plan({
@@ -113,7 +117,7 @@ export function EdgeListDialog({ open, onOpenChange }: { open: boolean; onOpenCh
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{p.project}</span>
                     <Badge variant="outline">{KIND_NAME[p.kind]}</Badge>
-                    <Badge variant="secondary" className="font-mono text-[11px]">{p.account}</Badge>
+                    <Badge variant="secondary" className="font-mono text-[11px]">{accountLabel(p.account, accounts)}</Badge>
                   </div>
                   <div className="truncate font-mono text-xs text-muted-foreground">
                     {[p.url?.replace(/^https:\/\//, ""), p.modified_at && `${ago(p.modified_at)}更新`].filter(Boolean).join(" · ")}

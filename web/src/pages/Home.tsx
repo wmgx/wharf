@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { summarizeInbox } from "@/lib/alertView";
 import { primaryEdgeUrl, serviceRegularRoutes, sortEdgeDomains } from "@/lib/serviceDomains";
 import { cn, openExternal } from "@/lib/utils";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import { useShell } from "@/store/shell-store";
 import type { AccountView, AlertsView, BookmarkView, HandoffView, Status, TokenView } from "@/types";
@@ -64,6 +65,7 @@ export function Home() {
   const bookmarks = status?.bookmarks ?? [];
   const q = query.trim().toLowerCase();
 
+  const { data: accounts } = usePoll<AccountView[]>(status?.edge_apps?.length ? "/api/accounts" : null, 60000);
   const items: LaunchItem[] = useMemo(() => {
     if (!status) return [];
     const order: Record<Tone, number> = { bad: 0, warn: 1, ok: 2, idle: 3 };
@@ -98,7 +100,7 @@ export function Home() {
         name: app.name,
         displayName: app.name,
         group: "",
-        server: app.spec.account,
+        server: accountLabel(app.spec.account, accounts),
         url,
         tone,
         text,
@@ -107,7 +109,7 @@ export function Home() {
       };
     });
     return [...svcs, ...edges].sort((a, b) => order[a.tone] - order[b.tone] || a.displayName.localeCompare(b.displayName));
-  }, [status]);
+  }, [status, accounts]);
 
   const filteredItems = useMemo(
     () =>

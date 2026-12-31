@@ -434,6 +434,7 @@ CREATE INDEX undo_records_plan ON undo_records(plan_id);
 CREATE INDEX undo_records_pending ON undo_records(seq)
   WHERE undo_of IS NULL AND undone_by IS NULL;
 "#,
+  "ALTER TABLE accounts ADD COLUMN display_name TEXT;",
 ];
 
 const P24_5_MIGRATION: &str = r#"
@@ -1749,16 +1750,16 @@ impl CredentialsKey {
   pub fn put_account(
     &self,
     conn: &Connection,
-    row: &AccountRow,
-  ) -> Result<(), ApiError> {
+    mut row: AccountRow,
+  ) -> Result<AccountRow, ApiError> {
     let token = self.encrypt("accounts", &row.name, &row.token)?;
-    let changed = conn
-      .execute(
+    row.display_name = conn
+      .query_row(
         "INSERT INTO accounts (name, kind, token, zones, warnings, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (name) DO UPDATE SET token = excluded.token,
            zones = excluded.zones, warnings = excluded.warnings, updated_at = excluded.updated_at
-         WHERE accounts.kind = excluded.kind",
+         WHERE accounts.kind = excluded.kind RETURNING display_name",
         params![
           row.name,
           row.kind,
@@ -1767,14 +1768,14 @@ impl CredentialsKey {
           serde_json::to_string(&row.warnings).map_err(json_err)?,
           row.updated_at
         ],
+        |r| r.get(0),
       )
-      .map_err(sql_err)?;
-    if changed == 0 {
-      return Err(ApiError::invalid(
-        "同名账号已属于其他厂商，请换一个名字",
-      ));
-    }
-    Ok(())
+      .optional()
+      .map_err(sql_err)?
+      .ok_or_else(|| {
+        ApiError::invalid("同名账号已属于其他厂商，请换一个名字")
+      })?;
+    Ok(row)
   }
 
   pub fn encrypt_admin_field(
@@ -2303,6 +2304,7 @@ pub fn delete_scoped_secrets(
 
 #[derive(Clone)]
 pub struct AccountRow {
+  pub display_name: Option<String>,
   pub name: String,
   pub kind: String,
   pub token: String,
@@ -2317,7 +2319,7 @@ pub fn accounts(
 ) -> Result<Vec<AccountRow>, ApiError> {
   let mut stmt = conn
     .prepare(
-      "SELECT name, kind, token, zones, warnings, updated_at FROM accounts ORDER BY name",
+      "SELECT name, kind, token, zones, warnings, updated_at, display_name FROM accounts ORDER BY name",
     )
     .map_err(sql_err)?;
   let rows = stmt
@@ -2329,15 +2331,24 @@ pub fn accounts(
         r.get::<_, String>(3)?,
         r.get::<_, String>(4)?,
         r.get::<_, i64>(5)?,
+        r.get::<_, Option<String>>(6)?,
       ))
     })
     .map_err(sql_err)?;
   let mut out = Vec::new();
   for row in rows {
-    let (name, kind, token, zones, warnings, updated_at) =
-      row.map_err(sql_err)?;
+    let (
+      name,
+      kind,
+      token,
+      zones,
+      warnings,
+      updated_at,
+      display_name,
+    ) = row.map_err(sql_err)?;
     let token = key.decrypt_compat("accounts", &name, &token)?;
     out.push(AccountRow {
+      display_name,
       name,
       kind,
       token,

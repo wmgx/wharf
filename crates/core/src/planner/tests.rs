@@ -2080,6 +2080,7 @@ mod planning {
       Some("cf2".into());
     let mut snap = Snapshot::default();
     snap.accounts.push(db::AccountRow {
+      display_name: None,
       name: "cf1".into(),
       kind: "cloudflare".into(),
       token: String::new(),
@@ -2270,6 +2271,7 @@ mod planning {
     let host = "a.example.com";
     snap.world.routes.insert(host.into(), route_fixture());
     snap.accounts.push(db::AccountRow {
+      display_name: None,
       name: "cf1".into(),
       kind: "cloudflare".into(),
       token: String::new(),
@@ -2360,6 +2362,7 @@ mod planning {
     )]);
     let snap = Snapshot {
       accounts: vec![db::AccountRow {
+        display_name: None,
         name: "cf1".into(),
         kind: "cloudflare".into(),
         token: crate::world::new_id("mem"),

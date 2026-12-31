@@ -7,11 +7,13 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { EdgeProjectView } from "@/types";
+import type { AccountView, EdgeProjectView } from "@/types";
+import { accountLabel } from "@/lib/accountLabel";
 import { KIND_NAME } from "@/lib/edge";
 
 /** 勾选导入账号里的 Workers / Pages。 */
-export function EdgeImport({ account, onClose }: { account: string; onClose: () => void }) {
+export function EdgeImport({ account: provider, onClose }: { account: AccountView; onClose: () => void }) {
+  const account = provider.name;
   const { data, error } = usePoll<EdgeProjectView[]>(`/api/accounts/${encodeURIComponent(account)}/edge`, 60000);
   const actions = useActions();
   const [picked, setPicked] = useState<string[]>([]);
@@ -30,7 +32,7 @@ export function EdgeImport({ account, onClose }: { account: string; onClose: () 
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-lg" aria-describedby={undefined}>
         <DialogHeader>
-          <DialogTitle>{account} 的 Workers / Pages</DialogTitle>
+          <DialogTitle>{accountLabel(provider)} 的 Workers / Pages</DialogTitle>
         </DialogHeader>
         <ErrorNote error={error} />
         {!data ? (

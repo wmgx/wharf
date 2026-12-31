@@ -1116,6 +1116,7 @@ mod tests {
       },
     );
     let account = AccountRow {
+      display_name: None,
       name: "cf-acct".into(),
       kind: "cloudflare".into(),
       token: "acct-token".into(),
