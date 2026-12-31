@@ -899,6 +899,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/dns/{id}", get(crate::dns_records::get))
     .route("/api/accounts", get(list_accounts).post(add_account))
     .route(
+      "/api/cloud/gcp/preflight",
+      get(crate::cloud::connect::preflight),
+    )
+    .route(
       "/api/cloud/gcp/connect",
       get(crate::cloud::connect::command)
         .post(crate::cloud::connect::check),
@@ -915,6 +919,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/accounts/{name}",
       axum::routing::delete(remove_account),
     )
+    .route("/api/accounts/{name}/rename", post(rename_account))
     .route("/api/accounts/{name}/discover", post(rediscover_account))
     .route("/api/accounts/{name}/cloud", get(crate::cloud::inventory))
     .route(
@@ -3261,26 +3266,73 @@ fn mask(token: &str) -> String {
 }
 
 pub(crate) fn account_view(a: &db::AccountRow) -> AccountView {
+  use wharf_providers::gcp::Compute;
   let gcp = a.kind == "gcp";
+  let (project, project_number) =
+    match gcp.then(|| Compute::parse(&a.token).ok()).flatten() {
+      Some(Compute::WharfFederation {
+        project_id,
+        project_number,
+      }) => (Some(project_id), Some(project_number)),
+      Some(Compute::ServiceAccount { project_id, .. }) => {
+        (Some(project_id), None)
+      }
+      None => (None, None),
+    };
   AccountView {
     name: a.name.clone(),
+    display_name: a.display_name.clone(),
     kind: a.kind.clone(),
-    federation: gcp.then(|| {
-      matches!(
-        wharf_providers::gcp::Compute::parse(&a.token),
-        Ok(wharf_providers::gcp::Compute::WharfFederation { .. })
-      )
-    }),
-    project: if gcp {
-      wharf_providers::gcp::project(&a.token)
-    } else {
-      None
-    },
+    federation: gcp.then_some(project_number.is_some()),
+    project,
+    project_number,
     token: if gcp { "****".into() } else { mask(&a.token) },
     zones: a.zones.clone(),
     warnings: a.warnings.clone(),
     updated_at: to_time(a.updated_at),
   }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameAccount {
+  display_name: String,
+}
+
+async fn rename_account(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Extension(audit): Extension<crate::audit::AuditSlot>,
+  Path(name): Path<String>,
+  Json(req): Json<RenameAccount>,
+) -> ApiResult<Value> {
+  auth.require(Perm::Admin)?;
+  if req.display_name.chars().any(char::is_control) {
+    return Err(ApiError::invalid("显示名不能包含控制字符").into());
+  }
+  let label = req.display_name.trim();
+  if label.chars().count() > 48 {
+    return Err(ApiError::invalid("显示名最多 48 个字符").into());
+  }
+  let label = (!label.is_empty()).then(|| label.to_owned());
+  audit.set_detail(format!("修改厂商账号 {name} 的显示名"));
+  Ok(Json(
+    s.db
+      .call(move |c| {
+        // 只改显示名，不改变云操作计划校验的凭据版本。
+        let changed = c
+          .execute(
+            "UPDATE accounts SET display_name = ?1 WHERE name = ?2",
+            params![label, name],
+          )
+          .map_err(sql_err)?;
+        if changed == 0 {
+          return Err(ApiError::not_found("账号不存在"));
+        }
+        Ok(json!({"name":name, "display_name":label}))
+      })
+      .await?,
+  ))
 }
 
 #[derive(Deserialize)]
@@ -3371,6 +3423,7 @@ async fn save_account(
     })
     .transpose()?;
   let row = db::AccountRow {
+    display_name: None,
     name,
     kind,
     token,
@@ -3378,12 +3431,12 @@ async fn save_account(
     warnings: found.warnings,
     updated_at: now_ms(),
   };
-  let view = account_view(&row);
-  s.db
-    .call_credentials(move |c, key| key.put_account(c, &row))
+  let row = s
+    .db
+    .call_credentials(move |c, key| key.put_account(c, row))
     .await?;
   crate::log_redact::refresh(&s.db).await;
-  Ok(view)
+  Ok(account_view(&row))
 }
 
 async fn add_account(

@@ -53,10 +53,12 @@ export interface AccessLogsResult {
 }
 
 export interface AccountView {
+  display_name?: string | null;
   federation?: boolean | null;
   kind: string;
   name: string;
   project?: string | null;
+  project_number?: string | null;
   /**
    * 脱敏后的 token，例如 `abcd…wxyz`。
    */
@@ -1793,7 +1795,7 @@ export interface EgressSpec {
 /**
  * 稳定的错误码。AI 和页面可以按它分支处理。
  */
-export type ErrorCode = "InvalidInput" | "NotFound" | "AlreadyExists" | "Conflict" | "Unauthorized" | "Forbidden" | "PasswordRequired" | "AgentOffline" | "Timeout" | "Cancelled" | "NotImplemented" | "Internal" | "PlanStale" | "ConfirmRequired" | "Busy" | "AgentFailed" | "Provider";
+export type ErrorCode = "InvalidInput" | "NotFound" | "AlreadyExists" | "Conflict" | "Unauthorized" | "Forbidden" | "PasswordRequired" | "AgentOffline" | "EgressBlocked" | "Timeout" | "Cancelled" | "NotImplemented" | "Internal" | "PlanStale" | "ConfirmRequired" | "Busy" | "AgentFailed" | "Provider";
 
 export interface EscapedMount {
   resolved: string;

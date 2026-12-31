@@ -91,11 +91,50 @@ fn config_error() -> Error {
   Error::invalid("Google Cloud 账号凭据无效，请重新关联账号")
 }
 
-fn network(_: reqwest::Error) -> Error {
+pub fn hosts() -> &'static [&'static str] {
+  wharf_api_types::egress::PRESETS
+    .iter()
+    .find(|(name, _, _)| *name == "gcp")
+    .expect("缺少 Google Cloud 出口分组")
+    .2
+}
+
+pub(super) fn network(e: &reqwest::Error, write: bool) -> Error {
+  // 只显示固定的目标主机，绝不转发请求地址、代理或底层错误。
+  if e.is_connect()
+    && let Some(host) = e.url().and_then(|url| url.host_str())
+    && hosts().contains(&host)
+  {
+    return Error::new(
+      code::CONNECT_FAILED,
+      format!("Wharf 连不上 Google Cloud（{host}）"),
+    );
+  }
+  interrupted(write)
+}
+
+fn interrupted(write: bool) -> Error {
   Error::new(
     code::PROVIDER_UNAVAILABLE,
-    "Google Cloud 请求未完成，请先核对云端状态",
+    if write {
+      "Google Cloud 请求中断，结果不确定，请先核对云端状态"
+    } else {
+      "Google Cloud 响应超时，请重试"
+    },
   )
+}
+
+async fn response_body(
+  response: reqwest::Response,
+  limit: usize,
+  write: bool,
+) -> Result<Vec<u8>> {
+  limited_body(response, limit)
+    .await
+    .map_err(|err| match err {
+      crate::http::BODY_READ_FAILED => interrupted(write),
+      _ => malformed(),
+    })
 }
 
 fn malformed() -> Error {
@@ -266,7 +305,8 @@ impl Compute {
       )
       .map_err(|_| config_error())?;
     let assertion = format!("{raw}.{}", URL_SAFE_NO_PAD.encode(sig));
-    let http = Http::new(Duration::from_secs(20)).map_err(network)?;
+    let http = Http::new(Duration::from_secs(20))
+      .map_err(|e| network(&e, false))?;
     let request = format!(
       "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
     );
@@ -277,16 +317,14 @@ impl Compute {
           .body(request)
       })
       .await
-      .map_err(network)?;
+      .map_err(|e| network(&e, false))?;
     if !response.status().is_success() {
       return Err(Error::new(
         code::AUTH_FAILED,
         "Google Cloud 鉴权失败，请检查服务账号密钥和系统时钟",
       ));
     }
-    let bytes = limited_body(response, 64 * 1024)
-      .await
-      .map_err(|_| malformed())?;
+    let bytes = response_body(response, 64 * 1024, false).await?;
     let body: Value =
       serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     Ok(Session {
@@ -327,7 +365,7 @@ impl Session {
         }
       })
       .await
-      .map_err(network)?;
+      .map_err(|e| network(&e, !get))?;
     let status = response.status();
     if get && status.as_u16() == 404 {
       return Ok(None);
@@ -335,9 +373,8 @@ impl Session {
     if !status.is_success() {
       return Err(rejected(status.as_u16()));
     }
-    let bytes = limited_body(response, 8 * 1024 * 1024)
-      .await
-      .map_err(|_| malformed())?;
+    let bytes =
+      response_body(response, 8 * 1024 * 1024, !get).await?;
     serde_json::from_slice(&bytes)
       .map(Some)
       .map_err(|_| malformed())
@@ -622,7 +659,9 @@ impl Session {
           Err(e)
             if matches!(
               e.code,
-              code::PROVIDER_UNAVAILABLE | code::RATE_LIMITED
+              code::CONNECT_FAILED
+                | code::PROVIDER_UNAVAILABLE
+                | code::RATE_LIMITED
             ) =>
           {
             tokio::time::sleep(Duration::from_secs(3)).await;

@@ -562,6 +562,7 @@ fn effect(
   }
   match command {
     "core move" => return ("plan", &["admin", "host"]),
+    "account rename" => return ("direct", &["admin"]),
     "server cloud list"
     | "server cloud options"
     | "account connect gcp"
@@ -967,7 +968,11 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if matches!(
         path,
         ["var" | "dns" | "registry" | "pubsvc", ..]
-          | ["account", "connect" | "level" | "revoke-command", ..]
+          | [
+            "account",
+            "connect" | "level" | "revoke-command" | "rename",
+            ..
+          ]
           | ["server", "cloud", ..]
           | ["note" | "forget"]
           | ["kb", "hint", ..]

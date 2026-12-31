@@ -40,8 +40,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { normalizeHost, primaryEdgeUrl, sortEdgeDomains } from "@/lib/serviceDomains";
 import { openExternal } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
-import type { EdgeAppView, EdgeVersionView } from "@/types";
+import type { AccountView, EdgeAppView, EdgeVersionView } from "@/types";
 
 export function EdgeDetail() {
   const { name = "" } = useParams<{ name: string }>();
@@ -114,6 +115,7 @@ function EdgeDetailBody({
     document.title = `${app.name} · 边缘应用 · Wharf`;
   }, [app.name]);
 
+  const { data: accounts } = usePoll<AccountView[]>("/api/accounts", 60000);
   const live = app.live;
   const sortedDomains = sortEdgeDomains(app.spec.domains, app.spec.primary_domain);
   const openUrl = primaryEdgeUrl(app) ?? "";
@@ -268,7 +270,7 @@ function EdgeDetailBody({
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-body text-muted-foreground">
                 <span>
-                  账号 <span className="font-mono text-meta">{app.spec.account}</span>
+                  账号 <span className="font-mono text-meta">{accountLabel(app.spec.account, accounts)}</span>
                 </span>
                 {live?.deployed_at && (
                   <>

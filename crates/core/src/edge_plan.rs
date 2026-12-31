@@ -1213,6 +1213,7 @@ async fn edge_plan_unifies_domain_key_detects_remote_drift_and_uses_want_account
   );
   let snap_other = Snapshot {
     accounts: vec![crate::db::AccountRow {
+      display_name: None,
       name: "cf-other".into(),
       kind: "cloudflare".into(),
       token: "tok".into(),

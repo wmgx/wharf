@@ -31,6 +31,7 @@ pub enum ErrorCode {
   AgentOffline,
   /// agent 执行外部命令失败，例如 docker 报错。
   AgentFailed,
+  EgressBlocked,
   Timeout,
   Cancelled,
   /// 厂商（Cloudflare）接口出错。
@@ -54,6 +55,7 @@ impl ErrorCode {
       Self::Busy => "Busy",
       Self::AgentOffline => "AgentOffline",
       Self::AgentFailed => "AgentFailed",
+      Self::EgressBlocked => "EgressBlocked",
       Self::Timeout => "Timeout",
       Self::Cancelled => "Cancelled",
       Self::Provider => "Provider",
@@ -83,6 +85,7 @@ impl ErrorCode {
       "busy" => Self::Busy,
       "agentoffline" => Self::AgentOffline,
       "agentfailed" => Self::AgentFailed,
+      "egressblocked" => Self::EgressBlocked,
       "timeout" => Self::Timeout,
       "cancelled" | "canceled" => Self::Cancelled,
       "provider" => Self::Provider,
@@ -105,7 +108,10 @@ impl ErrorCode {
       | Self::Busy => 409,
       Self::ConfirmRequired => 428,
       Self::NotImplemented => 501,
-      Self::AgentOffline | Self::AgentFailed | Self::Provider => 502,
+      Self::AgentOffline
+      | Self::AgentFailed
+      | Self::EgressBlocked
+      | Self::Provider => 502,
       Self::Timeout => 504,
       Self::Cancelled => 499,
       Self::Internal => 500,

@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { accountLabel } from "@/lib/accountLabel";
 import { PLAN_ACTION_META, formatPlanAddress } from "@/lib/planDisplay";
 import type {
   AccountView,
@@ -261,7 +262,7 @@ export function DomainDnsPanel() {
           className="w-36"
           options={[
             { value: "all", label: "全部账号" },
-            ...(accounts ?? []).map((a) => ({ value: a.name, label: a.name })),
+            ...(accounts ?? []).map((a) => ({ value: a.name, label: accountLabel(a) })),
           ]}
         />
         <AppSelect

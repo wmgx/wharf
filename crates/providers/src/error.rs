@@ -5,6 +5,7 @@ pub mod code {
   pub const INVALID_CONFIG: &str = "InvalidConfig";
   pub const ZONE_NOT_FOUND: &str = "ZoneNotFound";
   pub const AUTH_FAILED: &str = "AuthFailed";
+  pub const CONNECT_FAILED: &str = "ConnectFailed";
   pub const RATE_LIMITED: &str = "RateLimited";
   pub const PROVIDER_UNAVAILABLE: &str = "ProviderUnavailable";
   pub const PROVIDER_REJECTED: &str = "ProviderRejected";

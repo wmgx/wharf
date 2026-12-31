@@ -2,11 +2,15 @@
 use super::*;
 use crate::{api::account_view, audit::AuditSlot, oidc};
 use axum::Extension;
+use futures_util::future::join_all;
 use serde_json::Value;
-use wharf_providers::gcp::Compute;
+use tokio::{sync::Mutex, time::Instant};
+use wharf_api_types::egress::EgressSpec;
+use wharf_providers::{gcp::Compute, http::Http};
 
 pub(super) struct Level {
   pub(super) name: &'static str,
+  label: &'static str,
   pub(super) roles: &'static [&'static str],
   permissions: &'static [&'static str],
 }
@@ -15,6 +19,7 @@ pub(super) struct Level {
 pub(super) const LEVELS: &[Level] = &[
   Level {
     name: "read",
+    label: "只看",
     roles: &["roles/compute.viewer"],
     permissions: &[
       "compute.instances.list",
@@ -32,6 +37,7 @@ pub(super) const LEVELS: &[Level] = &[
   },
   Level {
     name: "manage",
+    label: "管理",
     roles: &[
       // 此角色比 v1 少授予镜像、快照等写权限。
       "roles/compute.instanceAdmin",
@@ -79,25 +85,35 @@ fn measured(
   let has = |l: &Level| {
     l.permissions.iter().all(|p| granted.iter().any(|g| g == p))
   };
-  if !has(&LEVELS[0]) {
+  let (read, manage) = (&LEVELS[0], &LEVELS[1]);
+  let can_read = has(read);
+  let can_manage = has(manage);
+  let partial = !can_manage
+    && granted
+      .iter()
+      .any(|p| manage.permissions.contains(&p.as_str()));
+  if target.is_some() && (!can_read || partial) {
     return Err(provider(ProviderError::new(
       wharf_providers::error::code::AUTH_FAILED,
-      "尚不能查看服务器和公网地址，请确认已运行授权命令",
+      "权限正在更新",
     )));
   }
-  let level =
-    LEVELS.iter().rev().find(|l| has(l)).unwrap_or(&LEVELS[0]);
-  // 角色分批生效。降级要等全部多余写权限消失，不能只等其中一个角色被收回。
+  if !can_read {
+    return Err(provider(ProviderError::new(
+      wharf_providers::error::code::AUTH_FAILED,
+      "还不能查看服务器，请确认已运行授权命令",
+    )));
+  }
+  let level = if can_manage { manage } else { read };
   if let Some(wanted) = target
-    && (wanted.name != level.name
-      || granted.iter().any(|g| {
-        !LEVELS[0].permissions.contains(&g.as_str())
-          && !wanted.permissions.contains(&g.as_str())
-      }))
+    && wanted.name != level.name
   {
     return Err(provider(ProviderError::new(
       wharf_providers::error::code::AUTH_FAILED,
-      "正在等待新权限生效，请确认授权命令已运行完成",
+      format!(
+        "云端目前是“{}”，正在等它变成“{}”",
+        level.label, wanted.label
+      ),
     )));
   }
   Ok(level.name)
@@ -273,6 +289,101 @@ fn shell_url(project: &str) -> String {
   format!("https://shell.cloud.google.com/?project={project}")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Preflight {
+  #[serde(default)]
+  refresh: bool,
+}
+
+async fn reachable(refresh: bool) -> Result<bool, ApiError> {
+  static CACHE: Mutex<Option<(Instant, bool)>> =
+    Mutex::const_new(None);
+  let limit = Duration::from_secs(6);
+  let deadline = Instant::now() + limit;
+  let mut cache = tokio::time::timeout_at(deadline, CACHE.lock())
+    .await
+    .map_err(|_| ApiError::internal("检查线路超时"))?;
+  if !refresh
+    && let Some((at, ok)) = *cache
+    && at.elapsed() < Duration::from_secs(60)
+  {
+    return Ok(ok);
+  }
+  let http = Http::new(limit)
+    .map_err(|_| ApiError::internal("无法检查线路"))?;
+  let mut probes = Vec::new();
+  for host in gcp::hosts() {
+    probes
+      .push(http.send(move |c| c.head(format!("https://{host}/"))));
+  }
+  let ok = tokio::time::timeout_at(deadline, join_all(probes))
+    .await
+    .is_ok_and(|results| results.iter().all(Result::is_ok));
+  *cache = Some((Instant::now(), ok));
+  Ok(ok)
+}
+
+fn blocked(exit: Option<(&str, &EgressSpec)>) -> ApiError {
+  let error = ApiError::new(
+    ErrorCode::EgressBlocked,
+    "Wharf 连不上 Google Cloud",
+  );
+  let Some((server, rules)) = exit.filter(|(_, rules)| {
+    !rules.all && !rules.presets.iter().any(|p| p == "gcp")
+  }) else {
+    return error
+      .with_hint("请用 wharf network egress api 检查出口设置");
+  };
+  let mut egress = rules.clone();
+  egress.presets.push("gcp".into());
+  let domains = egress
+    .presets
+    .iter()
+    .chain(&egress.domains)
+    .cloned()
+    .collect::<Vec<_>>()
+    .join(",");
+  let mut hint =
+    format!("wharf server set {server} --egress '{domains}'");
+  for (group, hosts) in &egress.groups {
+    hint.push_str(&format!(
+      " --egress-group '{group}={}'",
+      hosts.join(",")
+    ));
+  }
+  error.with_hint(hint).with_details(json!({
+    "server":server, "egress":egress
+  }))
+}
+
+pub(crate) async fn preflight(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Query(q): Query<Preflight>,
+) -> ApiResult<Value> {
+  require_admin(&auth)?;
+  if reachable(q.refresh).await? {
+    return Ok(Json(json!({"reachable":true})));
+  }
+  let error = s
+    .db
+    .call(|c| {
+      let via = db::setting(c, crate::egress::API_VIA)?;
+      let world =
+        crate::world::World::from_rows(db::all_resources(c)?)?;
+      let exit = via.as_deref().map(str::trim).and_then(|server| {
+        Some((
+          server,
+          world.servers.get(server)?.settings.egress.as_ref()?,
+        ))
+      });
+      Ok(blocked(exit))
+    })
+    .await?;
+  Err(error.into())
+}
+
 pub(crate) async fn command(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -347,6 +458,43 @@ pub(crate) async fn level(
   Ok(Json(json!({"level":current(&client, None).await?})))
 }
 
+// 与快照一致，同项目按账号名取第一个。
+fn project_account<'a>(
+  accounts: &'a [db::AccountRow],
+  project: &str,
+) -> Option<&'a db::AccountRow> {
+  accounts.iter().find(|a| {
+    a.kind == "gcp"
+      && gcp::project(&a.token).as_deref() == Some(project)
+  })
+}
+
+// CLI（含旧版）只传服务器。已有密钥改成免密钥，仍按首次关联处理。
+async fn target_level(
+  s: &AppState,
+  project: &str,
+  req: &Request,
+) -> Result<Option<&'static Level>, ApiError> {
+  let Some(level) = req.level.as_deref() else {
+    return Ok(None);
+  };
+  let target = by_name(level)?;
+  if req.account.is_some() {
+    return Ok(Some(target));
+  }
+  let project = project.to_owned();
+  s.db
+    .call_credentials(move |c, key| {
+      let accounts = db::accounts(c, key)?;
+      let account = project_account(&accounts, &project)
+        .and_then(|a| Compute::parse(&a.token).ok());
+      let linked =
+        matches!(account, Some(Compute::WharfFederation { .. }));
+      Ok(linked.then_some(target))
+    })
+    .await
+}
+
 async fn save(
   s: &AppState,
   project: String,
@@ -359,11 +507,8 @@ async fn save(
   s.db
     .call_credentials(move |c, key| {
       let accounts = db::accounts(c, key)?;
-      // 与快照相同，按账号名取第一个匹配的项目。绝不覆盖其他项目。
-      let name = if let Some(a) = accounts.iter().find(|a| {
-        a.kind == "gcp"
-          && gcp::project(&a.token).as_deref() == Some(&project)
-      }) {
+      let name = if let Some(a) = project_account(&accounts, &project)
+      {
         a.name.clone()
       } else {
         let name = name.unwrap_or_else(|| format!("gcp-{project}"));
@@ -376,6 +521,7 @@ async fn save(
         name
       };
       let row = db::AccountRow {
+        display_name: None,
         name,
         kind: "gcp".into(),
         token,
@@ -383,8 +529,7 @@ async fn save(
         warnings: vec![],
         updated_at: db::now_ms(),
       };
-      key.put_account(c, &row)?;
-      Ok(row)
+      key.put_account(c, row)
     })
     .await
 }
@@ -408,8 +553,8 @@ pub(crate) async fn check(
   if let Some(name) = &req.name {
     wharf_api_types::validate_name("账号", name)?;
   }
-  let target = req.level.as_deref().map(by_name).transpose()?;
   let (project, number) = req.project(&s).await?;
+  let target = target_level(&s, &project, &req).await?;
   audit.set_detail(format!("检测 Google Cloud 授权 {project}"));
   let token = json!({"type":"wharf_federation","project_id":project,"project_number":number}).to_string();
   let probe = async {
@@ -422,7 +567,10 @@ pub(crate) async fn check(
     match tokio::time::timeout(Duration::from_secs(90), probe)
       .await
       .map_err(|_| {
-      ApiError::new(ErrorCode::Timeout, "检测 Google Cloud 授权超时")
+      ApiError::new(
+        ErrorCode::Timeout,
+        "Google Cloud 响应超时，请重试",
+      )
     })? {
       Ok(pair) => pair,
       Err(e) => return waiting(e),
@@ -471,6 +619,24 @@ pub(crate) async fn check(
 mod tests {
   use super::*;
   use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+  #[test]
+  fn repair_only_appends_gcp() {
+    let rules: EgressSpec = serde_json::from_value(json!({
+      "presets":["github"], "domains":["*.example.com"],
+      "groups":{"other":["example.com"]}
+    }))
+    .unwrap();
+    let error = blocked(Some(("s1", &rules)));
+    let mut expected = rules;
+    expected.presets.push("gcp".into());
+    assert_eq!(error.details.unwrap()["egress"], json!(expected));
+    assert_eq!(
+      error.hint.unwrap(),
+      "wharf server set s1 --egress 'github,gcp,*.example.com' --egress-group 'other=example.com'"
+    );
+    assert!(blocked(Some(("s1", &expected))).details.is_none());
+  }
 
   #[tokio::test]
   async fn cloud_token_is_only_for_google() {
@@ -522,7 +688,8 @@ mod tests {
       .call_credentials(move |c, key| {
         key.put_account(
           c,
-          &db::AccountRow {
+          db::AccountRow {
+            display_name: None,
             name: "original".into(),
             kind: "gcp".into(),
             token: old,
@@ -540,9 +707,20 @@ mod tests {
     let read = &LEVELS[0];
     let mut granted: Vec<_> =
       read.permissions.iter().map(|p| p.to_string()).collect();
+    let req: Request = serde_json::from_value(json!({
+      "server":"s1", "level":"manage"
+    }))
+    .unwrap();
+    for project in ["project-1", "proj-a"] {
+      let target = target_level(&state, project, &req).await.unwrap();
+      assert_eq!(measured(&granted, target).unwrap(), "read");
+    }
     assert_eq!(measured(&granted, Some(read)).unwrap(), "read");
     granted.push("compute.addresses.create".into());
-    assert!(measured(&granted, Some(read)).is_err());
+    assert_eq!(
+      measured(&granted, Some(read)).unwrap_err().message,
+      "权限正在更新"
+    );
     assert!(
       waiting(provider(ProviderError::new(
         wharf_providers::error::code::TIMEOUT,
@@ -567,5 +745,15 @@ mod tests {
       Some("proj-a")
     );
     assert_eq!(account_view(&rows[0]).federation, Some(true));
+    let target = target_level(&state, "proj-a", &req).await.unwrap();
+    granted.pop();
+    assert!(measured(&granted, target).is_err());
+    granted
+      .extend(LEVELS[1].permissions.iter().map(|p| p.to_string()));
+    assert_eq!(measured(&granted, None).unwrap(), "manage");
+    assert_eq!(
+      measured(&granted, Some(read)).unwrap_err().message,
+      "云端目前是“管理”，正在等它变成“只看”"
+    );
   }
 }

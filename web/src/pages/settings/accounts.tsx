@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
@@ -38,7 +39,45 @@ function cloudLink(account?: string, quote?: URLSearchParams) {
 
 function GoogleLevelName({ account }: { account: AccountView }) {
   const { label } = useGoogleLevel(account);
-  return <>Google Cloud · {label}</>;
+  return <>{account.display_name && "Google Cloud · "}{label}</>;
+}
+
+function AccountHeader({ account, label, refresh }: { account: AccountView; label: string; refresh: () => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    setSaving(true);
+    try {
+      await api.post(`/api/accounts/${encodeURIComponent(account.name)}/rename`, { display_name: draft });
+      refresh();
+      setDraft(null);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <SheetHeader className="p-0">
+      <div className="flex items-center gap-2 pr-6">
+        <SheetTitle className="min-w-0 wrap-anywhere">{label}</SheetTitle>
+        {draft === null && (
+          <Button variant="outline" size="xs" onClick={() => setDraft(account.display_name ?? "")}>改名</Button>
+        )}
+      </div>
+      {draft !== null && (
+        <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+          <Field label="显示名" htmlFor="account-label" help="最多 48 个字符，留空恢复默认">
+            <Input id="account-label" autoFocus value={draft} disabled={saving} onChange={(e) => setDraft(e.target.value)} />
+          </Field>
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>取消</Button>
+            <Button size="sm" disabled={saving || [...draft.trim()].length > 48}>保存</Button>
+          </div>
+        </form>
+      )}
+    </SheetHeader>
+  );
 }
 
 export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } = {}) {
@@ -56,7 +95,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const [removing, setRemoving] = useState<AccountView | null>(null);
   const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [importing, setImporting] = useState<string | null>(null);
+  const [importing, setImporting] = useState<AccountView | null>(null);
 
   const projects = new Map<string, PendingProject>();
   for (const server of status?.servers ?? []) {
@@ -94,8 +133,8 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       );
       toast.success(
         a.kind === "gcp"
-          ? `${name}：项目 ${a.project || "已更新"}`
-          : `${name}：发现 ${a.zones.length} 个域名`,
+          ? `${accountLabel(a, data)} · 项目 ${a.project || "已更新"}`
+          : `${accountLabel(a)} · 发现 ${a.zones.length} 个域名`,
       );
       refresh();
     } catch (e) {
@@ -109,11 +148,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     setRemoving(null);
     try {
       await api.del(`/api/accounts/${encodeURIComponent(name)}`);
-      toast.success(`已删除账号 ${name}`);
+      toast.success(`已删除账号 ${accountLabel(name, data)}`);
       if (active?.name === name) select();
       refresh();
     } catch (e) {
-      toast.error(`删除 ${name} 失败`, { description: (e as Error).message });
+      toast.error(`删除 ${accountLabel(name, data)} 失败`, { description: (e as Error).message });
     }
   };
 
@@ -127,7 +166,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
             {a.kind === "gcp" ? <CloudIcon className="size-4 text-primary" /> : <KeyRoundIcon className="size-3.5" />}
           </span>
           <div className="min-w-0">
-            <div className="font-medium">{"servers" in a ? "Google Cloud" : a.name}</div>
+            <div className="font-medium wrap-anywhere">{"servers" in a ? "Google Cloud" : accountLabel(a, data)}</div>
             <div className="text-xs text-muted-foreground">
               {"servers" in a ? `待关联 · 已识别 ${a.servers.length} 台` : a.kind === "gcp" ? <GoogleLevelName key={a.updated_at} account={a} /> : "Cloudflare"}
             </div>
@@ -220,11 +259,10 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
           )}
           {active && (
             <div className="flex flex-col gap-5">
-              <SheetHeader className="p-0">
-                <SheetTitle>{active.name}</SheetTitle>
-              </SheetHeader>
+              <AccountHeader key={active.name} account={active} label={accountLabel(active, data)} refresh={refresh} />
               <Facts
                 items={[
+                  ["账号标识", <span className="font-mono text-xs wrap-anywhere">{active.name}</span>],
                   ["厂商", active.kind === "gcp" ? "Google Cloud" : "Cloudflare"],
                   ...(active.kind === "gcp"
                     ? ([
@@ -257,8 +295,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
-              <ErrorNote error={permission.error} />
-              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} />}
+              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} permission={permission} />}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
                 {active.kind === "gcp" && (
                   <>
@@ -271,7 +308,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                   </>
                 )}
                 {active.kind === "cloudflare" && (
-                  <Button size="sm" variant="outline" onClick={() => setImporting(active.name)}>
+                  <Button size="sm" variant="outline" onClick={() => setImporting(active)}>
                     <CloudIcon />
                     Workers / Pages
                   </Button>
@@ -327,9 +364,9 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
         />
       )}
       {removing && (removing.federation ? (
-        <RemoveGoogleAccount name={removing.name} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)} />
+        <RemoveGoogleAccount name={removing.name} label={accountLabel(removing, data)} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)} />
       ) : (
-        <ConfirmDialog open title={`删除账号 ${removing.name}？`} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)}>
+        <ConfirmDialog open title={`删除账号 ${accountLabel(removing, data)}？`} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)}>
           只删除 Wharf 保存的凭证。{removing.kind === "gcp" && "云端授权需另外撤销。"}
         </ConfirmDialog>
       ))}
@@ -448,7 +485,7 @@ function AddAccount({
       setGcpFileName("");
       setGcpMeta(null);
       if (fileRef.current) fileRef.current.value = "";
-      toast.success(`已添加 ${a.name}`, {
+      toast.success(`已添加 ${accountLabel(a, accounts)}`, {
         description:
           a.kind === "gcp"
             ? a.project
@@ -476,7 +513,7 @@ function AddAccount({
         </DialogHeader>
         <div className="grid min-w-0 grid-cols-1 gap-4">
           {project ? (
-            !connecting && <div className="text-body wrap-anywhere">Google Cloud · {project}</div>
+            !connecting && <div className="text-xs text-muted-foreground wrap-anywhere">Google Cloud · {project}</div>
           ) : (
             <Field label="厂商类型">
               <Segmented value={kind} onChange={switchKind} options={[["cloudflare", "Cloudflare"], ["gcp", "Google Cloud"]]} />

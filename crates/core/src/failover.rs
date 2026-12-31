@@ -1114,7 +1114,7 @@ pub(crate) mod tests {
       for write in writes {
         db::apply_write(c, &write)?;
       }
-      c.execute("INSERT INTO accounts VALUES ('fixture','fixture-failover','','[\"example.test\"]','[]',0)", []).map_err(db::sql_err)?;
+      c.execute("INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('fixture','fixture-failover','','[\"example.test\"]','[]',0)", []).map_err(db::sql_err)?;
       Ok(())
     }).await.unwrap();
 
