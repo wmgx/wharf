@@ -15,12 +15,11 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
-  agent::{AgentOp, AgentReport, Listen},
+  agent::{AgentOp, Listen},
   host_ops::{
     PortScope, PortStatus, ServerPortRow, ServerPortsSummary,
     ServerPortsView,
   },
-  spec::GatewayKind,
   view::Perm,
 };
 
@@ -28,10 +27,11 @@ use crate::{
   api::ApiResult,
   auth::Auth,
   db::now_ms,
+  exposure,
   link::{FRPC_ADMIN_PORTS, FRPS_PORT, is_link_project},
   snapshot::{self, Snapshot},
   state::AppState,
-  world::{gateway_project, server_not_found},
+  world::server_not_found,
 };
 
 const PORTS_TIMEOUT: Duration = Duration::from_secs(35);
@@ -83,44 +83,6 @@ fn addr_family(addr: &str) -> Option<String> {
   }
 }
 
-fn classify_scope(
-  addr: &str,
-  report: &AgentReport,
-  lan_addrs: &[String],
-) -> (PortScope, bool) {
-  if matches!(addr, "0.0.0.0" | "::" | "*") {
-    return (PortScope::Public, true);
-  }
-  if let Ok(ip) = addr.parse::<IpAddr>() {
-    if ip.is_loopback() {
-      return (PortScope::Loopback, false);
-    }
-    if report.private_addr.as_ref().is_some_and(|a| a.ip == addr)
-      || report.lan_ips.iter().any(|ip| ip == addr)
-      || lan_addrs.iter().any(|ip| ip == addr)
-      || !crate::source_trust::is_global_unicast(ip.to_canonical())
-    {
-      return (PortScope::Private, false);
-    }
-    return (PortScope::Public, false);
-  }
-  (PortScope::Private, false)
-}
-
-fn expected_public_host_process(l: &Listen) -> bool {
-  matches!(l.process.as_str(), "sshd" | "tailscaled")
-    || (l.proto == "udp"
-      && ((l.port == 68 && l.process == "dhclient")
-        || (l.port == 123
-          && matches!(
-            l.process.as_str(),
-            "ntpd"
-              | "chronyd"
-              | "systemd-timesyncd"
-              | "systemd-timesyn"
-          ))))
-}
-
 struct ExpectedPort {
   owner_kind: &'static str,
   owner_name: String,
@@ -133,71 +95,29 @@ pub(crate) fn reconcile_ports(
   server: &str,
   listens: &[Listen],
   collected_at_ms: i64,
+  ack: Option<&BTreeSet<String>>,
 ) -> ServerPortsView {
-  let report = snap
-    .agent(server)
-    .and_then(|a| a.report.as_ref())
-    .cloned()
-    .unwrap_or_default();
-  let settings = snap.world.servers.get(server).map(|r| &r.settings);
-  let lan_addrs =
-    settings.map_or(&[][..], |s| s.lan_addrs.as_slice());
-
-  let mut expected: BTreeMap<(String, u16), ExpectedPort> =
-    BTreeMap::new();
-  let mut service_ports: BTreeMap<String, Vec<(String, u16)>> =
-    BTreeMap::new();
-  for (name, row) in &snap.world.services {
-    if snapshot::service_runtime_server(snap, name) != Some(server) {
+  let (report, gateways, services) = exposure::bindings(snap, server);
+  let public = exposure::has_public_reach(snap, server);
+  let mut expected = BTreeMap::new();
+  for (name, ports) in &services {
+    if snap.world.services[name].spec.stopped
+      || !snap.applied.contains_key(name)
+    {
       continue;
     }
-    let mut ports = Vec::new();
-    for p in &row.spec.ports {
-      if let Some(host_port) =
-        p.host.or_else(|| row.host_ports.get(&p.name).copied())
-      {
-        let proto = if p.udp { "udp" } else { "tcp" }.to_string();
-        ports.push((proto.clone(), host_port));
-        if !row.spec.stopped && snap.applied.contains_key(name) {
-          expected.entry((proto, host_port)).or_insert(
-            ExpectedPort {
-              owner_kind: "service",
-              owner_name: name.clone(),
-              expected_public: false,
-              expected_addr: "127.0.0.1".into(),
-            },
-          );
-        }
-      }
+    for key in ports {
+      expected.entry(key.clone()).or_insert(ExpectedPort {
+        owner_kind: "service",
+        owner_name: name.clone(),
+        expected_public: false,
+        expected_addr: "127.0.0.1".into(),
+      });
     }
-    service_ports.insert(name.clone(), ports);
   }
-
-  let mut gateway_ports: Vec<(String, String, u16)> = Vec::new();
-  for (name, g) in &snap.world.gateways {
-    if g.spec.server != server {
-      continue;
-    }
-    if g.spec.kind != GatewayKind::Caddy {
-      gateway_ports.push((name.clone(), String::new(), 0));
-      continue;
-    }
-    for (port, udp) in crate::world::gateway_ports(&g.spec) {
-      let proto = if udp { "udp" } else { "tcp" };
-      gateway_ports.push((name.clone(), proto.into(), port));
-      expected
-        .entry((proto.into(), port))
-        .or_insert(ExpectedPort {
-          owner_kind: "gateway",
-          owner_name: name.clone(),
-          expected_public: true,
-          expected_addr: "0.0.0.0".into(),
-        });
-    }
-    for f in &g.spec.layer4 {
-      let proto = if f.udp { "udp" } else { "tcp" };
-      gateway_ports.push((name.clone(), proto.into(), f.listen));
-      expected.entry((proto.into(), f.listen)).or_insert(
+  for (name, proto, port) in &gateways {
+    if !proto.is_empty() {
+      expected.entry((proto.clone(), *port)).or_insert(
         ExpectedPort {
           owner_kind: "gateway",
           owner_name: name.clone(),
@@ -213,19 +133,21 @@ pub(crate) fn reconcile_ports(
   let mut rows: Vec<ServerPortRow> = Vec::new();
   for l in listens {
     observed_keys.insert((l.proto.clone(), l.port));
-    let (scope, wildcard) =
-      classify_scope(&l.addr, &report, lan_addrs);
+    let wildcard = matches!(l.addr.as_str(), "0.0.0.0" | "::" | "*");
+    let scope = if exposure::public_bind(l, &report) {
+      PortScope::Public
+    } else if l
+      .addr
+      .parse::<IpAddr>()
+      .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    {
+      PortScope::Loopback
+    } else {
+      PortScope::Private
+    };
+    let mut p = exposure::classify(l, &report, &gateways, &services);
+    exposure::check_port(&mut p, firewall.as_ref(), ack, public);
     let project = l.project.as_deref().unwrap_or("");
-    let gw_hit = gateway_ports.iter().find(|(name, proto, port)| {
-      if proto.is_empty() {
-        project == gateway_project(name)
-      } else {
-        *port == l.port
-          && *proto == l.proto
-          && (project == gateway_project(name)
-            || l.process == "caddy")
-      }
-    });
     let is_link = is_link_project(project)
       || l
         .container
@@ -234,107 +156,43 @@ pub(crate) fn reconcile_ports(
       || ((l.process == "frps" && l.port == FRPS_PORT)
         || (l.process == "frpc"
           && FRPC_ADMIN_PORTS.contains(&l.port)));
-    let is_agent = l.process == "wharf-agent"
-      || l.container.as_deref() == Some("wharf-agent");
-    let is_wharf = is_agent
-      || l.process == "wharf-core"
-      || project.starts_with("wharf-")
-      || l
-        .container
-        .as_deref()
-        .is_some_and(|c| c.starts_with("wharf-"));
-
-    let (owner_kind, owner_name) = if let Some((name, _, _)) = gw_hit
-    {
-      ("gateway", name.clone())
-    } else if is_link {
+    let (owner_kind, owner_name) = if is_link {
       (
         "link",
-        if !project.is_empty() {
-          project.to_string()
+        if project.is_empty() {
+          p.name.clone()
         } else {
-          l.container.clone().unwrap_or_else(|| l.process.clone())
+          project.into()
         },
       )
-    } else if is_wharf {
-      (
-        "wharf",
-        l.container.clone().unwrap_or_else(|| l.process.clone()),
-      )
-    } else if let Some((name, _)) =
-      service_ports.get_key_value(project).or_else(|| {
-        if l.container.is_none() && l.process == "docker-proxy" {
-          service_ports.iter().find(|(_, ports)| {
-            ports.iter().any(|(proto, port)| {
-              proto == &l.proto && *port == l.port
-            })
-          })
-        } else {
-          None
-        }
-      })
-    {
-      ("service", name.clone())
-    } else if let Some(container) = &l.container {
-      ("container", container.clone())
-    } else if !l.process.is_empty() {
-      ("host", l.process.clone())
     } else {
-      ("unknown", "未知".into())
+      (p.owner.as_str(), p.name.clone())
     };
-
     let exp = expected.get(&(l.proto.clone(), l.port));
-    let (expected_owner, status) = if let Some(exp) = exp {
-      let label = format!("{}/{}", exp.owner_kind, exp.owner_name);
-      let same_owner =
-        exp.owner_kind == owner_kind && exp.owner_name == owner_name;
-      if !same_owner {
-        (Some(label), PortStatus::Conflict)
-      } else if scope == PortScope::Public && !exp.expected_public {
-        (Some(label), PortStatus::UnexpectedPublic)
-      } else {
-        (Some(label), PortStatus::Ok)
-      }
-    } else if scope == PortScope::Public
-      && matches!(owner_kind, "service" | "container" | "unknown")
-    {
-      (None, PortStatus::UnexpectedPublic)
-    } else if matches!(
-      owner_kind,
-      "gateway" | "link" | "wharf" | "service"
-    ) || (owner_kind == "host"
-      && (scope != PortScope::Public
-        || expected_public_host_process(l)))
-    {
-      (
-        None,
-        if owner_kind == "host" && !expected_public_host_process(l) {
-          PortStatus::Unmanaged
-        } else {
-          PortStatus::Ok
-        },
-      )
-    } else if scope == PortScope::Public {
-      (None, PortStatus::UnexpectedPublic)
-    } else {
-      (None, PortStatus::Unmanaged)
-    };
-
-    let family = addr_family(&l.addr);
-    let status = if status == PortStatus::UnexpectedPublic
-      && firewall.as_ref().is_some_and(|f| {
-        f.reach(&l.proto, l.port, family.as_deref())
-          == crate::cloud_firewall::Reach::Closed
+    let expected_owner =
+      exp.map(|e| format!("{}/{}", e.owner_kind, e.owner_name));
+    let status =
+      if scope == PortScope::Public && exposure::unexpected(&p) {
+        PortStatus::UnexpectedPublic
+      } else if exp.is_some_and(|e| {
+        e.owner_kind != owner_kind || e.owner_name != owner_name
       }) {
-      PortStatus::Unmanaged
-    } else {
-      status
-    };
+        PortStatus::Conflict
+      } else if exp.is_some()
+        || p.expected
+        || (scope == PortScope::Public && p.acked)
+        || (scope != PortScope::Public
+          && matches!(owner_kind, "link" | "service"))
+      {
+        PortStatus::Ok
+      } else {
+        PortStatus::Unmanaged
+      };
     rows.push(ServerPortRow {
       proto: l.proto.clone(),
       port: l.port,
       addr: l.addr.clone(),
-      family,
+      family: p.family,
       scope,
       wildcard,
       listening: true,
@@ -460,7 +318,9 @@ pub async fn show(
       &cancel,
     )
     .await?;
-  let view = reconcile_ports(&snap, &name, &listens, now_ms());
+  let ack = exposure::setting(&s, "exposure.ack").await?;
+  let view =
+    reconcile_ports(&snap, &name, &listens, now_ms(), ack.get(&name));
   Ok(Json(filter_ports(view, scope, proto.as_deref(), q.port)))
 }
 
@@ -517,7 +377,10 @@ mod tests {
     snap.world.servers.insert(
       "s1".into(),
       ServerRow {
-        settings: ServerSettings::default(),
+        settings: ServerSettings {
+          public_ip: Some("203.0.113.1".into()),
+          ..Default::default()
+        },
         version: 1,
       },
     );
@@ -568,7 +431,7 @@ mod tests {
     ];
 
     let view =
-      reconcile_ports(&snap, "s1", &listens, 1_700_000_000_000);
+      reconcile_ports(&snap, "s1", &listens, 1_700_000_000_000, None);
     assert_eq!(view.ports.len(), 4);
     let by_port: BTreeMap<u16, &ServerPortRow> =
       view.ports.iter().map(|r| (r.port, r)).collect();

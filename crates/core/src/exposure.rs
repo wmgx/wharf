@@ -7,7 +7,7 @@ use crate::{
   state::AppState,
 };
 use axum::{
-  Json,
+  Extension, Json,
   extract::{Path, State},
 };
 use serde::Deserialize;
@@ -33,7 +33,7 @@ static WRITE: tokio::sync::Mutex<()> =
   tokio::sync::Mutex::const_new(());
 static ABSENT: Mutex<BTreeMap<(String, String), u8>> =
   Mutex::new(BTreeMap::new());
-type Ports = BTreeMap<String, BTreeSet<String>>;
+pub(crate) type Ports = BTreeMap<String, BTreeSet<String>>;
 
 fn outdated(snap: &Snapshot, server: &str) -> bool {
   crate::agent_upgrade::outdated(
@@ -183,30 +183,34 @@ fn select_public_tcp_ports(
   ports
 }
 
-fn classify(
-  l: &Listen,
-  report: &AgentReport,
-  gateways: &[(String, String, u16)],
-  services: &BTreeMap<String, Vec<(String, u16)>>,
-) -> Option<PortRow> {
+const SENSITIVE_PORTS: &[u16] =
+  &[2375, 2376, 3306, 33060, 5432, 6379, 9200, 11211, 27017];
+
+type Services = BTreeMap<String, Vec<(String, u16)>>;
+type Gateways = Vec<(String, String, u16)>;
+
+pub(crate) fn public_bind(l: &Listen, report: &AgentReport) -> bool {
   let wildcard = matches!(l.addr.as_str(), "0.0.0.0" | "::" | "*");
   let is_public_bind =
     [report.public_ip.as_deref(), agent_ipv6(report)]
       .into_iter()
       .any(|addr| addr == Some(l.addr.as_str()));
+  wildcard
+    || is_public_bind
+    || (report.private_addr.as_ref().is_none_or(|a| a.ip != l.addr)
+      && l.addr.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+        crate::source_trust::is_global_unicast(ip.to_canonical())
+      }))
+}
+
+pub(crate) fn classify(
+  l: &Listen,
+  report: &AgentReport,
+  gateways: &[(String, String, u16)],
+  services: &Services,
+) -> PortRow {
   let has_public =
     report.public_ip.is_some() || agent_ipv6(report).is_some();
-  if !wildcard && !is_public_bind {
-    let other_public =
-      l.addr.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-        crate::source_trust::is_global_unicast(ip.to_canonical())
-      });
-    if report.private_addr.as_ref().is_some_and(|a| a.ip == l.addr)
-      || !other_public
-    {
-      return None;
-    }
-  }
   let project = l.project.as_deref().unwrap_or("");
   let gateway = gateways.iter().find(|(name, proto, port)| {
     if proto.is_empty() {
@@ -215,35 +219,32 @@ fn classify(
     *port == l.port
       && *proto == l.proto
       && (project == format!("wharf-gw-{name}")
-        || l.process == "caddy")
+        || (project.is_empty() && l.process == "caddy"))
   });
-  let agent = l.process == "wharf-agent"
-    || l.container.as_deref() == Some("wharf-agent");
-  let wharf = agent
-    || l.process == "wharf-core"
-    || is_wharf_system_project(project)
-    || l
-      .container
-      .as_deref()
-      .is_some_and(is_wharf_system_container);
+  let wharf =
+    matches!(l.process.as_str(), "wharf-agent" | "wharf-core")
+      || is_wharf_system_project(project)
+      || l
+        .container
+        .as_deref()
+        .is_some_and(is_wharf_system_container);
   let (owner, name, expected) = if let Some((name, _, _)) = gateway {
     ("gateway", name.clone(), true)
   } else if wharf {
     (
       "wharf",
       l.container.clone().unwrap_or_else(|| l.process.clone()),
-      !has_public || (agent && matches!(l.port, 7701 | 8119)),
+      true,
     )
-  } else if let Some((name, _)) =
-    services.get_key_value(project).or_else(|| {
-      services.iter().find(|(_, ports)| {
-        ports
-          .iter()
-          .any(|(proto, port)| proto == &l.proto && *port == l.port)
-      })
-    })
-  {
-    ("service", name.clone(), false)
+  } else if let Some(ports) = services.get(project) {
+    let declared = ports
+      .iter()
+      .any(|(proto, port)| proto == &l.proto && *port == l.port);
+    (
+      "service",
+      project.into(),
+      declared && !SENSITIVE_PORTS.contains(&l.port),
+    )
   } else if let Some(c) = &l.container {
     ("container", c.clone(), false)
   } else if !l.process.is_empty() {
@@ -251,6 +252,11 @@ fn classify(
       "host",
       l.process.clone(),
       matches!(l.process.as_str(), "sshd" | "tailscaled")
+        || matches!(
+          (l.process.as_str(), l.port),
+          ("systemd-resolve" | "systemd-resolved", 5355)
+            | ("avahi-daemon", 5353)
+        )
         || (l.proto == "udp"
           && ((l.port == 68 && l.process == "dhclient")
             || (l.port == 123
@@ -265,7 +271,8 @@ fn classify(
   } else {
     ("unknown", "未知".into(), false)
   };
-  Some(PortRow {
+  PortRow {
+    process: l.process.clone(),
     proto: l.proto.clone(),
     port: l.port,
     addr: l.addr.clone(),
@@ -282,43 +289,40 @@ fn classify(
       }
       _ => None,
     },
-  })
+  }
 }
 
 fn port_key(p: &PortRow) -> String {
   format!("{}/{}", p.proto, p.port)
 }
 
-fn rows(
+pub(crate) fn bindings(
   snap: &Snapshot,
   server: &str,
-  report: &ExposureReport,
-) -> (Vec<PortRow>, Vec<RiskRow>) {
+) -> (AgentReport, Gateways, Services) {
   let mut agent = snap
     .agent(server)
     .and_then(|a| a.report.clone())
     .unwrap_or_default();
   agent.public_ip = public_ip(snap, server).map(str::to_string);
-  let services: BTreeMap<_, _> = snap
-    .world
-    .services
-    .iter()
-    .filter(|(_, r)| r.spec.server == server)
-    .map(|(name, r)| {
-      (
-        name.clone(),
-        r.spec
-          .ports
-          .iter()
-          .filter_map(|p| {
-            p.host.or_else(|| r.host_ports.get(&p.name).copied()).map(
-              |port| (if p.udp { "udp" } else { "tcp" }.into(), port),
-            )
-          })
-          .collect(),
-      )
-    })
-    .collect();
+  if let Some(row) = snap.world.servers.get(server)
+    && let Some(addr) = &row.settings.private_addr
+  {
+    agent.private_addr = Some(addr.clone());
+  }
+  let mut services = Services::new();
+  for (name, row) in &snap.world.services {
+    if snapshot::service_runtime_server(snap, name) != Some(server) {
+      continue;
+    }
+    let (_, spec, hosts) =
+      snapshot::service_runtime_ports(snap, name, row);
+    let ports = spec.ports.iter().filter_map(|p| {
+      let port = *hosts.get(&p.name)?;
+      Some((if p.udp { "udp" } else { "tcp" }.into(), port))
+    });
+    services.insert(name.clone(), ports.collect());
+  }
   let mut gateways = vec![];
   for (name, g) in &snap.world.gateways {
     if g.spec.server != server {
@@ -328,41 +332,41 @@ fn rows(
       gateways.push((name.clone(), String::new(), 0));
       continue;
     }
-    gateways.push((
-      name.clone(),
-      "tcp".into(),
-      g.spec.http_port.unwrap_or(80),
-    ));
-    if g.spec.tls != wharf_api_types::spec::GatewayTls::Off {
-      let https = g.spec.https_port.unwrap_or(443);
-      gateways.push((name.clone(), "tcp".into(), https));
-      gateways.push((name.clone(), "udp".into(), https));
-    }
-    for f in &g.spec.layer4 {
+    for (port, udp) in crate::world::gateway_ports(&g.spec)
+      .into_iter()
+      .chain(g.spec.layer4.iter().map(|f| (f.listen, f.udp)))
+    {
       gateways.push((
         name.clone(),
-        if f.udp { "udp" } else { "tcp" }.into(),
-        f.listen,
+        if udp { "udp" } else { "tcp" }.into(),
+        port,
       ));
     }
   }
+  (agent, gateways, services)
+}
+
+fn rows(
+  snap: &Snapshot,
+  server: &str,
+  report: &ExposureReport,
+) -> (Vec<PortRow>, Vec<RiskRow>) {
+  let (agent, gateways, services) = bindings(snap, server);
   let mut ports: Vec<PortRow> = vec![];
   for l in &report.listens {
-    if let Some(p) = classify(l, &agent, &gateways, &services) {
+    if public_bind(l, &agent) {
+      let p = classify(l, &agent, &gateways, &services);
       if let Some(prev) = ports.iter_mut().find(|r| {
         r.proto == p.proto
           && r.port == p.port
+          && r.owner == p.owner
+          && r.name == p.name
+          && r.process == p.process
+          && r.expected == p.expected
           && matches!(r.addr.as_str(), "0.0.0.0" | "::" | "*")
           && matches!(p.addr.as_str(), "0.0.0.0" | "::" | "*")
       }) {
-        let dual = prev.family != p.family;
-        if prev.owner == "unknown"
-          || prev.name == "docker-proxy"
-          || (prev.expected && !p.expected)
-        {
-          *prev = p;
-        }
-        if dual {
+        if prev.family != p.family {
           prev.family = Some("dual".into());
         }
       } else {
@@ -394,7 +398,7 @@ fn rows(
   (ports, risks)
 }
 
-async fn setting(
+pub(crate) async fn setting(
   state: &AppState,
   key: &'static str,
 ) -> Result<Ports, ApiError> {
@@ -412,6 +416,24 @@ fn read(
     })
     .transpose()
     .map(Option::unwrap_or_default)
+}
+
+pub(crate) fn check_port(
+  p: &mut PortRow,
+  cloud: Option<&cloud_firewall::Cached>,
+  ack: Option<&BTreeSet<String>>,
+  public: bool,
+) {
+  p.reach = if public {
+    cloud.map(|f| {
+      f.reach(&p.proto, p.port, p.family.as_deref())
+        .label()
+        .into()
+    })
+  } else {
+    Some("closed".into())
+  };
+  p.acked = ack.is_some_and(|a| a.contains(&port_key(p)));
 }
 
 pub(crate) fn unexpected(p: &PortRow) -> bool {
@@ -721,14 +743,9 @@ async fn checked(
   let (mut ports, risks) = rows(snap, server, report);
   let cloud = cloud_firewall::cached(snap, server);
   let ack = setting(state, "exposure.ack").await?;
+  let public = has_public_reach(snap, server);
   for p in &mut ports {
-    p.reach = cloud.as_ref().map(|f| {
-      f.reach(&p.proto, p.port, p.family.as_deref())
-        .label()
-        .into()
-    });
-    p.acked =
-      ack.get(server).is_some_and(|a| a.contains(&port_key(p)));
+    check_port(p, cloud.as_ref(), ack.get(server), public);
   }
   Ok(ExposureView {
     cloud: cloud.map(|f| f.view(Some(&report.listens))),
@@ -790,7 +807,7 @@ pub async fn issues(
         {
           "读不到云防火墙，暂时按对外开放处理"
         } else {
-          "确认没问题就在服务器详情里点“我知道”"
+          "确认没问题后可标为正常"
         };
       issues.push(warning("exposed_port", title, Some(hint.into())));
     }
@@ -803,7 +820,7 @@ fn exposed_title(server: &str, open: &[PortRow]) -> Option<String> {
   match open {
     [] => None,
     [p] => Some(format!(
-      "{server} 的 {} 对公网开放（{}）",
+      "{server} 有未确认的公网端口 {}（{}）",
       port_key(p),
       p.name
     )),
@@ -860,7 +877,10 @@ pub async fn refresh_now(
 
 #[derive(Deserialize)]
 pub struct Ack {
-  port: String,
+  #[serde(default)]
+  port: Option<String>,
+  #[serde(default)]
+  ports: Vec<String>,
   acked: bool,
 }
 
@@ -886,29 +906,59 @@ fn validate_ack_port(raw: &str) -> Result<(), ApiError> {
   Ok(())
 }
 
+impl Ack {
+  fn apply(
+    self,
+    ports: &mut BTreeSet<String>,
+  ) -> Result<Vec<String>, ApiError> {
+    let mut batch = self.ports;
+    batch.extend(self.port);
+    if batch.is_empty() {
+      return Err(ApiError::invalid("请选择端口"));
+    }
+    for port in &batch {
+      validate_ack_port(port)?;
+    }
+    batch.retain(|p| {
+      if self.acked {
+        ports.insert(p.clone())
+      } else {
+        ports.remove(p)
+      }
+    });
+    Ok(batch)
+  }
+}
+
 pub async fn ack(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Path(name): Path<String>,
+  Extension(audit): Extension<crate::audit::AuditSlot>,
   Json(body): Json<Ack>,
 ) -> ApiResult<ExposureView> {
   auth.require(Perm::Apply)?;
-  validate_ack_port(&body.port)?;
   let _guard = WRITE.lock().await;
-  view(&s, &name).await?;
+  let mut view = view(&s, &name).await?;
   let mut a = setting(&s, "exposure.ack").await?;
-  let ports = a.entry(name.clone()).or_default();
-  if body.acked {
-    ports.insert(body.port);
-  } else {
-    ports.remove(&body.port);
+  let ports = a.entry(name).or_default();
+  let action = if body.acked { "确认" } else { "取消确认" };
+  view.changed_ports = body.apply(ports)?;
+  audit.set_detail(format!(
+    "{action} {}",
+    view.changed_ports.join(", ")
+  ));
+  if !view.changed_ports.is_empty() {
+    for p in &mut view.ports {
+      p.acked = ports.contains(&port_key(p));
+    }
+    let value = serde_json::to_string(&a)
+      .map_err(|e| ApiError::internal(e.to_string()))?;
+    s.db
+      .call(move |c| db::set_setting(c, "exposure.ack", Some(&value)))
+      .await?;
   }
-  let value = serde_json::to_string(&a)
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-  s.db
-    .call(move |c| db::set_setting(c, "exposure.ack", Some(&value)))
-    .await?;
-  Ok(Json(view(&s, &name).await?))
+  Ok(Json(view))
 }
 
 #[cfg(test)]
@@ -917,6 +967,7 @@ mod tests {
   #[test]
   fn exposed_title_groups_per_server() {
     let row = |port: u16| PortRow {
+      process: String::new(),
       proto: "tcp".into(),
       port,
       name: "x".into(),
@@ -930,7 +981,7 @@ mod tests {
     assert_eq!(exposed_title("s", &[]), None);
     assert_eq!(
       exposed_title("s", &[row(1)]).unwrap(),
-      "s 的 tcp/1 对公网开放（x）"
+      "s 有未确认的公网端口 tcp/1（x）"
     );
     assert_eq!(
       exposed_title("s", &[row(1), row(2), row(3), row(4)]).unwrap(),
@@ -955,31 +1006,66 @@ mod tests {
         port: 5432,
         ..Default::default()
       };
-      assert_eq!(
-        classify(&listen, &report, &[], &BTreeMap::new()).is_some(),
-        public
-      );
+      assert_eq!(public_bind(&listen, &report), public);
     }
   }
 
   #[test]
-  fn declared_host_port_belongs_to_service() {
-    let services =
-      BTreeMap::from([("app".into(), vec![("tcp".into(), 8090)])]);
-    let l = Listen {
-      proto: "tcp".into(),
-      addr: "0.0.0.0".into(),
-      port: 8090,
-      process: "java".into(),
-      ..Default::default()
-    };
-    let p =
-      classify(&l, &AgentReport::default(), &[], &services).unwrap();
-    assert_eq!(
-      (p.owner.as_str(), p.name.as_str(), p.expected),
-      ("service", "app", false)
-    );
+  fn declared_service_and_discovery_ports() {
+    let services = Services::from([(
+      "app".into(),
+      vec![("tcp".into(), 8090), ("tcp".into(), 5432)],
+    )]);
+    for (project, process, proto, port, expected) in [
+      (Some("app"), "java", "tcp", 8090, true),
+      (Some("app"), "java", "udp", 8090, false),
+      (Some("app"), "java", "tcp", 8091, false),
+      (Some("app"), "java", "tcp", 5432, false),
+      (None, "java", "tcp", 8090, false),
+      (None, "systemd-resolved", "tcp", 5355, true),
+      (None, "systemd-resolve", "udp", 5355, true),
+      (None, "avahi-daemon", "udp", 5353, true),
+      (None, "avahi-daemon", "udp", 5355, false),
+      (None, "other", "udp", 5353, false),
+    ] {
+      let l = Listen {
+        project: project.map(String::from),
+        process: process.into(),
+        proto: proto.into(),
+        port,
+        addr: "*".into(),
+        ..Default::default()
+      };
+      let p = classify(&l, &AgentReport::default(), &[], &services);
+      assert_eq!(p.expected, expected, "{process} {proto}/{port}");
+    }
   }
+
+  #[test]
+  fn batch_ack_undo_keeps_prior_confirmation() {
+    let mut ports = BTreeSet::new();
+    let mut apply = |body| {
+      serde_json::from_value::<Ack>(body)
+        .unwrap()
+        .apply(&mut ports)
+    };
+    apply(serde_json::json!({"port":"tcp/80","acked":true})).unwrap();
+    assert!(
+      apply(
+        serde_json::json!({"ports":["tcp/443","udp/0"],"acked":true})
+      )
+      .is_err()
+    );
+    let changed = apply(serde_json::json!({
+      "ports":["tcp/80","tcp/443","udp/443"], "acked":true
+    }))
+    .unwrap();
+    assert_eq!(changed, ["tcp/443", "udp/443"]);
+    apply(serde_json::json!({"ports":changed,"acked":false}))
+      .unwrap();
+    assert_eq!(ports, BTreeSet::from(["tcp/80".into()]));
+  }
+
   #[test]
   fn core_and_local_tunnel_are_expected() {
     let l = Listen {
@@ -989,7 +1075,6 @@ mod tests {
     };
     assert!(
       classify(&l, &AgentReport::default(), &[], &BTreeMap::new())
-        .unwrap()
         .expected
     );
     let l = Listen {
@@ -1002,8 +1087,7 @@ mod tests {
       &AgentReport::default(),
       &[("edge".into(), String::new(), 0)],
       &BTreeMap::new(),
-    )
-    .unwrap();
+    );
     assert_eq!(
       (p.owner.as_str(), p.name.as_str(), p.expected),
       ("gateway", "edge", true)
@@ -1020,7 +1104,6 @@ mod tests {
     };
     assert!(
       classify(&l, &AgentReport::default(), &[], &BTreeMap::new())
-        .unwrap()
         .expected
     );
     let l = Listen {
@@ -1030,13 +1113,13 @@ mod tests {
     };
     assert!(
       classify(&l, &AgentReport::default(), &[], &BTreeMap::new())
-        .unwrap()
         .expected
     );
   }
   #[test]
   fn no_public_address_does_not_notify() {
     let ports = vec![PortRow {
+      process: String::new(),
       proto: "tcp".into(),
       port: 8090,
       addr: "0.0.0.0".into(),
@@ -1078,8 +1161,7 @@ mod tests {
     };
     let g = vec![("edge".into(), "tcp".into(), 443)];
     let p =
-      classify(&l, &AgentReport::default(), &g, &BTreeMap::new())
-        .unwrap();
+      classify(&l, &AgentReport::default(), &g, &BTreeMap::new());
     assert!(p.expected);
     assert_eq!(p.owner, "gateway");
     let l = Listen {
@@ -1088,8 +1170,7 @@ mod tests {
       ..l
     };
     let p =
-      classify(&l, &AgentReport::default(), &g, &BTreeMap::new())
-        .unwrap();
+      classify(&l, &AgentReport::default(), &g, &BTreeMap::new());
     assert!(!p.expected);
     assert_eq!(p.owner, "container");
   }
@@ -1103,8 +1184,7 @@ mod tests {
       ..Default::default()
     };
     let p =
-      classify(&l, &AgentReport::default(), &[], &BTreeMap::new())
-        .unwrap();
+      classify(&l, &AgentReport::default(), &[], &BTreeMap::new());
     assert!(p.expected);
     assert_eq!(p.owner, "host");
     assert!(new_ports(&[p], Some(&BTreeSet::new()), true).is_empty());
@@ -1115,10 +1195,7 @@ mod tests {
       addr: "100.64.0.1".into(),
       ..Default::default()
     };
-    assert!(
-      classify(&l, &AgentReport::default(), &[], &BTreeMap::new())
-        .is_none()
-    );
+    assert!(!public_bind(&l, &AgentReport::default()));
   }
   #[test]
   fn closed_then_open_notifies_once_and_unknown_preserves_seen() {
@@ -1132,8 +1209,7 @@ mod tests {
       &AgentReport::default(),
       &[],
       &BTreeMap::new(),
-    )
-    .unwrap();
+    );
     let mut seen = BTreeSet::new();
     let mut absent = BTreeMap::new();
     for (reach, issue, notify, remember) in [
@@ -1163,6 +1239,7 @@ mod tests {
   #[test]
   fn first_check_silent_then_only_new() {
     let p = PortRow {
+      process: String::new(),
       proto: "tcp".into(),
       port: 8080,
       addr: "0.0.0.0".into(),
@@ -1191,7 +1268,7 @@ mod tests {
 }
 
 #[test]
-fn wharf_core_public_flagged_and_seen_expires_after_two_rounds() {
+fn wharf_public_expected_and_seen_expires_after_two_rounds() {
   let mut snap = Snapshot::default();
   let report = AgentReport {
     egress_info: Some(
@@ -1209,8 +1286,8 @@ fn wharf_core_public_flagged_and_seen_expires_after_two_rounds() {
     last_seen: None,
   });
   for (name, port, expected) in [
-    ("wharf-core", 7700, false),
-    ("wharf-agent", 8118, false),
+    ("wharf-core", 7700, true),
+    ("wharf-agent", 8118, true),
     ("wharf-foo", 8080, false),
     ("wharf-agent", 7701, true),
   ] {
@@ -1295,6 +1372,13 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   let report = ExposureReport {
     listens: vec![
       Listen {
+        port: 8080,
+        addr: "::".into(),
+        proto: "tcp".into(),
+        process: "other".into(),
+        ..Default::default()
+      },
+      Listen {
         port: 443,
         addr: "0.0.0.0".into(),
         proto: "tcp".into(),
@@ -1320,11 +1404,32 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   let (ports, risks) = rows(&snap, "s1", &report);
   // 纯 HTTP 网关（tls=off）的 443 不算预期网关端口。
   let p443 = ports.iter().find(|p| p.port == 443).unwrap();
-  assert!(!p443.expected);
+  assert_eq!(p443.owner, "wharf");
+  assert!(p443.expected);
   // 用户自建服务 wharf-lab 不被当成 Wharf 底座隐藏。
   let p8080 = ports.iter().find(|p| p.port == 8080).unwrap();
   assert_eq!(p8080.owner, "service");
   assert_eq!(p8080.name, "wharf-lab");
+  assert!(p8080.expected);
+  // 同端口的另一地址由不同程序监听，不能用已声明的服务覆盖它。
+  assert_eq!(ports.iter().filter(|p| unexpected(p)).count(), 1);
+  let live = crate::server_ports::reconcile_ports(
+    &snap,
+    "s1",
+    &report.listens,
+    0,
+    None,
+  );
+  for (p, row) in
+    ports.iter().zip(live.ports.iter().filter(|r| r.listening))
+  {
+    assert_eq!((p.port, &p.addr), (row.port, &row.addr));
+    assert_eq!(
+      unexpected(p),
+      row.status
+        == wharf_api_types::host_ops::PortStatus::UnexpectedPublic
+    );
+  }
   assert!(!risks[0].own);
   assert_eq!(risks[0].service.as_deref(), Some("wharf-lab"));
 }

@@ -216,24 +216,15 @@ impl Stack {
     result
   }
 
-  fn unused(
+  fn public_rules(
     &self,
-    listens: &[Listen],
+    listens: Option<&[Listen]>,
     out: &mut Vec<UnusedFirewallRule>,
+    unused: &mut Vec<UnusedFirewallRule>,
   ) {
     let Some(rules) = &self.rules else { return };
     for (i, r) in rules.iter().enumerate() {
-      if r.deny
-        || r.ports.is_empty()
-        || r.ports.iter().any(|&(a, b)| a <= 1 && b == u16::MAX)
-        || listens.iter().any(|l| {
-          r.matches(&l.proto, l.port)
-            && !l
-              .addr
-              .parse::<IpAddr>()
-              .is_ok_and(|a| a.to_canonical().is_loopback())
-        })
-      {
+      if r.deny {
         continue;
       }
       // 只检查区间起点和更高优先级拒绝段之后的第一个端口。
@@ -242,7 +233,12 @@ impl Stack {
           d.deny && (d.proto == r.proto || d.proto == "all")
         })
       };
-      if !r.ports.iter().any(|&(lo, hi)| {
+      let ranges = if r.ports.is_empty() {
+        &[(1, u16::MAX)][..]
+      } else {
+        &r.ports
+      };
+      if !ranges.iter().any(|&(lo, hi)| {
         std::iter::once(lo)
           .chain(
             denied()
@@ -279,9 +275,23 @@ impl Stack {
           .collect::<Vec<_>>()
           .join(", "),
       };
-      if !out.contains(&row) {
-        out.push(row);
+      if out.contains(&row) {
+        continue;
       }
+      if let Some(listens) = listens
+        && !listens.iter().any(|l| {
+          r.matches(&l.proto, l.port)
+            && !denied().any(|d| d.matches(&l.proto, l.port))
+            && (l.addr == "*"
+              || l.addr.parse::<IpAddr>().is_ok_and(|ip| {
+                ip.is_ipv6() == self.v6
+                  && !ip.to_canonical().is_loopback()
+              }))
+        })
+      {
+        unused.push(row.clone());
+      }
+      out.push(row);
     }
   }
 }
@@ -415,17 +425,18 @@ impl Cached {
     listens: Option<&[Listen]>,
   ) -> CloudFirewallView {
     let mut unused = vec![];
-    if let (Some(f), Some(listens)) =
-      (self.current(db::now_ms()), listens)
-    {
+    let rules = self.current(db::now_ms()).map(|f| {
+      let mut rules = vec![];
       for stack in &f.stacks {
-        stack.unused(listens, &mut unused);
+        stack.public_rules(listens, &mut rules, &mut unused);
       }
-    }
+      rules
+    });
     CloudFirewallView {
       account: self.account.clone(),
       checked_at: self.last.as_ref().map(|v| v.0),
       error: self.error.clone(),
+      rules,
       unused,
     }
   }
@@ -644,24 +655,26 @@ mod tests {
     assert_eq!(fw.reach("tcp", 443, Some("ipv4")), Closed);
     assert_eq!(fw.reach("tcp", 443, Some("ipv6")), Open);
     let mut unused = vec![];
-    fw.stacks[0].unused(
-      &[Listen {
+    fw.stacks[0].public_rules(
+      Some(&[Listen {
         proto: "udp".into(),
         port: 54,
         addr: "::1".into(),
         ..Default::default()
-      }],
+      }]),
+      &mut vec![],
       &mut unused,
     );
     assert_eq!(unused[0].ports, "53-54");
     unused.clear();
-    fw.stacks[0].unused(
-      &[Listen {
+    fw.stacks[0].public_rules(
+      Some(&[Listen {
         proto: "udp".into(),
         port: 53,
         addr: "100.64.0.1".into(),
         ..Default::default()
-      }],
+      }]),
+      &mut vec![],
       &mut unused,
     );
     assert!(unused.is_empty());

@@ -593,7 +593,7 @@ pub async fn ports(
   out(j, &view, |v| {
     let s = &v.summary;
     println!(
-      "{} 监听端口：共 {} 条（监听 {}，正常 {}，未监听 {}，冲突 {}，意外公网 {}，未纳管 {}）",
+      "{} 监听端口：共 {} 条（监听 {}，正常 {}，未监听 {}，冲突 {}，公网未确认 {}，未纳管 {}）",
       v.server,
       s.total,
       s.listening,
@@ -605,16 +605,16 @@ pub async fn ports(
     );
     for row in &v.ports {
       let scope = match row.scope {
-        PortScope::Public => "public",
-        PortScope::Private => "private",
-        PortScope::Loopback => "loopback",
+        PortScope::Public => "对外",
+        PortScope::Private => "内网",
+        PortScope::Loopback => "本机",
       };
       let status = match row.status {
-        PortStatus::Ok => "ok",
-        PortStatus::NotListening => "not_listening",
-        PortStatus::Conflict => "conflict",
-        PortStatus::UnexpectedPublic => "unexpected_public",
-        PortStatus::Unmanaged => "unmanaged",
+        PortStatus::Ok => "正常",
+        PortStatus::NotListening => "未监听",
+        PortStatus::Conflict => "冲突",
+        PortStatus::UnexpectedPublic => "公网未确认",
+        PortStatus::Unmanaged => "未纳管",
       };
       let unit = row
         .unit

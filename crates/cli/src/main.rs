@@ -1209,8 +1209,10 @@ pub enum ServerCmd {
     name: String,
     #[arg(long)]
     refresh: bool,
+    /// 标为正常，多个端口用逗号分隔，如 tcp/8080,udp/8080。
     #[arg(long, conflicts_with = "unack")]
     ack: Option<String>,
+    /// 取消确认，多个端口用逗号分隔。
     #[arg(long)]
     unack: Option<String>,
   },

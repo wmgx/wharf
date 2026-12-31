@@ -294,6 +294,7 @@ function inboxGroupIdentity(item: GroupableInboxItem): {
     };
   }
   if (rule) return { key: `rule:${rule}`, code: rule };
+  if (code === "tag_available") return { key: "issue:update_available", code: "update_available" };
   if (code) return { key: `issue:${code}`, code };
   return { key: `single:${item.id}`, code: "" };
 }
@@ -331,8 +332,7 @@ const GROUP_TITLE_BUILDERS: Record<string, (n: number) => string> = {
   route_401_403_surge: (n) => `${n} 个域名 401/403 异常激增`,
   route_slow_degradation: (n) => `${n} 个域名响应变慢`,
   sso_login_failed: (n) => `${n} 个域名代登录失效`,
-  update_available: (n) => `${n} 个服务有新版本可更新`,
-  tag_available: (n) => `${n} 个服务有可升级版本`,
+  update_available: (n) => `${n} 个服务有新版本`,
   service_stopped_long: (n) => `${n} 个服务长期处于停止状态`,
   unmanaged_container: (n) => `${n} 台服务器有未纳管容器`,
   backup: (n) => `${n} 个服务备份失败`,
@@ -368,6 +368,14 @@ function buildGroupEntry<T extends GroupableInboxItem>(
   group: string | undefined,
   members: readonly T[],
 ): InboxGroupEntry<T> {
+  if (code === "update_available") {
+    const byService = new Map<string, T>();
+    for (const m of members) {
+      const prev = byService.get(m.targetObj);
+      byService.set(m.targetObj, prev ? { ...prev, title: `${prev.title} · ${m.title}` } : m);
+    }
+    members = [...byService.values()];
+  }
   let worstSeverity: InboxSeverity = "update";
   let earliestSince: number | undefined;
   let latestSince: number | undefined;
@@ -400,7 +408,7 @@ function buildGroupEntry<T extends GroupableInboxItem>(
   };
 }
 
-/** 同因合并待处理事项：≥3 条合并为 1 组，不足 3 条保持单行。 */
+/** 服务更新统一合并，其他事项同类满 3 条才合并。 */
 export function groupInboxItems<T extends GroupableInboxItem>(
   items: readonly T[],
 ): InboxListEntry<T>[] {
@@ -421,7 +429,7 @@ export function groupInboxItems<T extends GroupableInboxItem>(
   const out: InboxListEntry<T>[] = [];
   for (const key of order) {
     const bucket = buckets.get(key)!;
-    if (bucket.members.length < INBOX_MERGE_THRESHOLD) {
+    if (bucket.code !== "update_available" && bucket.members.length < INBOX_MERGE_THRESHOLD) {
       for (const item of bucket.members) out.push({ kind: "item", item });
     } else {
       out.push(buildGroupEntry(key, bucket.code, bucket.group, bucket.members));
