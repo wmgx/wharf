@@ -274,7 +274,7 @@ export function InboxDrawer({
                     onSelectMember={(m) => onSelectMember(m, groupEntry)}
                   />
                 )}
-                <RawDetailSection text={rawDetailText} />
+                {primaryKind !== "upgrade" && <RawDetailSection text={rawDetailText} />}
               </div>
 
               <SheetFooter className="border-t px-5 py-3 flex-row items-center justify-between gap-2">

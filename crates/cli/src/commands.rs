@@ -2304,9 +2304,14 @@ async fn server(
         {
           println!("放行了但没有程序在用\n规则  协议/端口  来源");
           for r in &cloud.unused {
+            let ports = if r.ports.is_empty() {
+              "全部"
+            } else {
+              &r.ports
+            };
             println!(
               "{}  {}/{}  {}",
-              r.rule, r.proto, r.ports, r.source
+              r.rule, r.proto, ports, r.source
             );
           }
         }

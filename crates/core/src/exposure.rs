@@ -219,7 +219,7 @@ pub(crate) fn classify(
     *port == l.port
       && *proto == l.proto
       && (project == format!("wharf-gw-{name}")
-        || l.process == "caddy")
+        || (project.is_empty() && l.process == "caddy"))
   });
   let wharf =
     matches!(l.process.as_str(), "wharf-agent" | "wharf-core")
@@ -359,17 +359,14 @@ fn rows(
       if let Some(prev) = ports.iter_mut().find(|r| {
         r.proto == p.proto
           && r.port == p.port
+          && r.owner == p.owner
+          && r.name == p.name
+          && r.process == p.process
+          && r.expected == p.expected
           && matches!(r.addr.as_str(), "0.0.0.0" | "::" | "*")
           && matches!(p.addr.as_str(), "0.0.0.0" | "::" | "*")
       }) {
-        let dual = prev.family != p.family;
-        if prev.owner == "unknown"
-          || prev.name == "docker-proxy"
-          || (prev.expected && !p.expected)
-        {
-          *prev = p;
-        }
-        if dual {
+        if prev.family != p.family {
           prev.family = Some("dual".into());
         }
       } else {
@@ -823,7 +820,7 @@ fn exposed_title(server: &str, open: &[PortRow]) -> Option<String> {
   match open {
     [] => None,
     [p] => Some(format!(
-      "{server} 的 {} 对公网开放（{}）",
+      "{server} 有未确认的公网端口 {}（{}）",
       port_key(p),
       p.name
     )),
@@ -984,7 +981,7 @@ mod tests {
     assert_eq!(exposed_title("s", &[]), None);
     assert_eq!(
       exposed_title("s", &[row(1)]).unwrap(),
-      "s 的 tcp/1 对公网开放（x）"
+      "s 有未确认的公网端口 tcp/1（x）"
     );
     assert_eq!(
       exposed_title("s", &[row(1), row(2), row(3), row(4)]).unwrap(),
@@ -1375,10 +1372,10 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   let report = ExposureReport {
     listens: vec![
       Listen {
-        port: 9090,
-        addr: "*".into(),
+        port: 8080,
+        addr: "::".into(),
         proto: "tcp".into(),
-        project: Some("wharf-lab".into()),
+        process: "other".into(),
         ..Default::default()
       },
       Listen {
@@ -1414,6 +1411,8 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   assert_eq!(p8080.owner, "service");
   assert_eq!(p8080.name, "wharf-lab");
   assert!(p8080.expected);
+  // 同端口的另一地址由不同程序监听，不能用已声明的服务覆盖它。
+  assert_eq!(ports.iter().filter(|p| unexpected(p)).count(), 1);
   let live = crate::server_ports::reconcile_ports(
     &snap,
     "s1",
@@ -1424,7 +1423,7 @@ fn exposure_ack_canonical_port_system_prefix_and_http_only_gw() {
   for (p, row) in
     ports.iter().zip(live.ports.iter().filter(|r| r.listening))
   {
-    assert_eq!(p.port, row.port);
+    assert_eq!((p.port, &p.addr), (row.port, &row.addr));
     assert_eq!(
       unexpected(p),
       row.status

@@ -266,7 +266,9 @@ export function memberSubLabel(
     return bad ? `${domainDoctorLayerLabel(bad.layer)}：${bad.detail}` : "正常";
   }
   if (member.issue?.code === "port_blocked") return member.title;
-  if (isServiceUpdateItem(member)) return itemDisplayReason(member, status);
+  if (isServiceUpdateItem(member)) {
+    return status?.updates?.services[member.targetObj] ? itemDisplayReason(member, status) : member.title;
+  }
   return "";
 }
 
