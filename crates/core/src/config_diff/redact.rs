@@ -514,6 +514,14 @@ fn redact_scalar(
   raw: &str,
 ) -> (String, bool) {
   match classify_field_path(kind, path) {
+    // 固定字段也可能填带账号或查询参数的地址，按日志规则再过一遍。
+    FieldPolicy::Plain
+      if raw.contains("://") || raw.contains('?') =>
+    {
+      let masked = crate::log_redact::redact_text(raw);
+      let changed = masked != raw;
+      (masked, changed)
+    }
     FieldPolicy::Plain => (raw.to_string(), false),
     FieldPolicy::SecretRef => {
       if raw.contains('\n')
