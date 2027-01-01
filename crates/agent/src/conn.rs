@@ -326,6 +326,7 @@ async fn handshake(
     version: wharf_api_types::VERSION.to_string(),
     protocol: wharf_api_types::PROTOCOL,
     host_shell: true,
+    shell_sessions: true,
     runtime_v2: true,
     monitor_v2: true,
     task_artifacts: true,
@@ -856,14 +857,8 @@ async fn session(
               crate::terminal::run(&ops.docker, &job, &ctx, input)
                 .await
             }
-            (
-              AgentOp::HostTerminal { size, session },
-              Some(input),
-            ) => {
-              ops
-                .host_shell
-                .terminal(size, session, &ctx, input)
-                .await
+            (AgentOp::HostTerminal { size, login }, Some(input)) => {
+              ops.host_shell.terminal(size, login, &ctx, input).await
             }
             (AgentOp::Forward(job), Some(input)) => {
               crate::forward::run(
