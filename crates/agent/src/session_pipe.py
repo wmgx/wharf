@@ -1,6 +1,7 @@
 # tmux pipe-pane 的输入是原始 PTY 字节流。每个会话一个接收进程，由 tmux 持有。
 import asyncio
 import codecs
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,9 +37,7 @@ def read_output(folder, since, state):
     output = data[i:].decode("utf-8", errors="ignore")
     cursor = pos + i + len(output.encode())
     result = dict(state, output=output, cursor=cursor, truncated=since < first or cursor < end)
-    if result["running"]:
-        result["hint"] = f"请用 wharf session read <服务器> {folder.name} --since {cursor} --wait 30 继续读取"
-    elif result["ended"]:
+    if result["ended"]:
         result["hint"] = "登录 shell 已退出，请用 wharf session start 重新创建"
     return result
 
@@ -49,11 +48,14 @@ def error(code, message, hint):
 
 class Pipe:
     def __init__(self, folder, pane, user, tag):
-        self.folder = folder
+        self.base = folder.parent.parent
+        self.folder = Path(".")
+        # 固定在本代目录，stop 后同名重建不会让旧进程写入新日志。
+        os.chdir(folder)
         self.pane = pane
         self.tag = tag
         self.uid = pwd.getpwnam(user).pw_uid
-        self.log = (folder / "output").open("wb", buffering=0)
+        self.log = (self.folder / "output").open("wb", buffering=0)
         self.cursor = 0
         self.code = None
         self.ended = False
@@ -175,7 +177,7 @@ trap - EXIT INT
 """
         try:
             (self.folder / "busy").touch()
-            with tempfile.NamedTemporaryFile(dir=self.folder.parent.parent, delete=False) as f:
+            with tempfile.NamedTemporaryFile(dir=self.base, delete=False) as f:
                 self.script = Path(f.name)
                 f.write(script.encode())
                 os.fchmod(f.fileno(), 0o400)
@@ -188,19 +190,21 @@ trap - EXIT INT
 
     async def handle(self, req):
         action = req["action"]
-        if action == "send":
-            if not self.command:
-                return error("Conflict", "当前没有运行中的命令", "请先用 wharf session run 启动命令")
-            if req.get("text") is not None:
-                self.keys(text=req["text"])
-            else:
-                self.keys(req["key"])
-            return dict(sent=True)
-        if action == "run":
-            if self.command:
-                return error("Busy", "会话中已有命令在运行", "请用 wharf session read 查看输出，或 send --key C-c 中断")
-            since = self.cursor
-            self.run(req["command"])
+        if action in ("run", "send"):
+            # 注入输入与 stop 互斥。即使 tmux 重启后复用了 pane 编号，也要核对这一代。
+            lock = os.open("..", os.O_DIRECTORY)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                if not Path(self.tag).is_socket():
+                    return error("NotFound", "会话已结束", "请重新创建会话")
+                if action == "send":
+                    return self.send(req)
+                if self.command:
+                    return error("Busy", "会话中已有命令在运行", "请用 wharf session read 查看输出，或 send --key C-c 中断")
+                since = self.cursor
+                self.run(req["command"])
+            finally:
+                os.close(lock)
             try:
                 state = await asyncio.wait_for(asyncio.shield(self.command), req["timeout"])
             except asyncio.TimeoutError:
@@ -214,6 +218,15 @@ trap - EXIT INT
                     pass
             state = self.state()
         return read_output(self.folder, since, state)
+
+    def send(self, req):
+        if not self.command:
+            return error("Conflict", "当前没有运行中的命令", "请先用 wharf session run 启动命令")
+        if req.get("text") is not None:
+            self.keys(text=req["text"])
+        else:
+            self.keys(req["key"])
+        return dict(sent=True)
 
     async def client(self, reader, writer):
         try:
@@ -258,7 +271,8 @@ trap - EXIT INT
         if self.command and not self.begin:
             self.write(self.pending)
         self.finish(self.code, True)
-        (self.folder / "end").write_text(json.dumps(self.state()))
+        if Path(self.tag).is_socket():
+            (self.folder / "end").write_text(json.dumps(self.state()))
         if clients:
             await asyncio.gather(*clients, return_exceptions=True)
         self.log.close()

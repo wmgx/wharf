@@ -44,11 +44,17 @@ class ShellSession(unittest.TestCase):
         result = self.call("run", command=r"""printf '\033[32m%s:%s__WHARF_EXIT_1__\033[0m' "$PWD" "$X"; false""", timeout=5)
         self.assertEqual(result["output"], "/tmp:中'文__WHARF_EXIT_1__")
         self.assertEqual(result["exit_code"], 1)
+        # 穿过环形日志上限，丢弃最早 3 字节，单次返回仍有上限。
+        large = self.call("run", command="printf old; printf '%8388608s' x | tr ' ' x", timeout=20)
+        self.assertEqual(large["output"][:3], "xxx")
+        self.assertEqual(len(large["output"]), 65536)
+        self.assertTrue(large["truncated"])
         self.assertTrue(self.call("run", command="exit 7", timeout=5)["ended"])
 
     def test_busy_and_resume(self):
-        result = self.call("run", command="read value; printf 'got=%s' \"$value\"; false", timeout=1)
+        result = self.call("run", command="stty -echo; read value; printf 'got=%s' \"$value\"; false", timeout=1)
         self.assertTrue(result["running"])
+        self.assertIn("wharf session read s1 ai-test", result["hint"])
         self.assertEqual(self.call("run", command="true", timeout=1)["code"], "Busy")
         self.call("send", text="abc")
         self.call("send", key="Enter")

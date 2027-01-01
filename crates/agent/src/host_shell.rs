@@ -529,7 +529,13 @@ impl HostShell {
     if argv.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
       return Err(ApiError::invalid("宿主机命令参数不合法"));
     }
-    let image = self.image().await?;
+    // 启动时探测失败也不能为一次会话请求额外起一个探测容器。
+    let image =
+      if input.is_some() && self.prepared.lock().await.is_err() {
+        crate::adopt::self_image(&self.docker, ctx).await?
+      } else {
+        self.image().await?
+      };
     let name = self.name();
     let mut args = self.run_args(&name, "/", false, &image);
     if input.is_some() {
@@ -1189,6 +1195,8 @@ mod session_tests {
       list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
       ["wharf", "wharf-2"]
     );
+    assert!(validate_user("dev_1").is_ok());
+    assert!(validate_user("dev;id").is_err());
     assert!(validate_session("wharf-3").is_ok());
     assert!(validate_session("a;rm -rf /").is_err());
     assert!(validate_session("").is_err());

@@ -117,7 +117,7 @@ def main():
             reply(read_output(folder, request["since"], state))
         fail("NotFound", "会话不存在或已结束", "请用 wharf session start 创建会话")
     created, user, tag = rows[name]
-    if not re.fullmatch("[0-9a-f]{24}", tag) or not (folder / tag).is_socket():
+    if not re.fullmatch("[0-9a-f]{24}", tag) or (action != "stop" and not (folder / tag).is_socket()):
         fail("Conflict", "该会话不属于 AI 或输出通道已关闭", "请通过 wharf shell --session 查看会话")
     if action == "start":
         reply(dict(name=name, user=user, created=created))
@@ -129,9 +129,12 @@ def main():
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(request.get("timeout", request.get("wait", 0)) + 20)
         client.connect(str(folder / tag))
-        client.sendall(json.dumps(request, ensure_ascii=False).encode() + b"\n")
         os.close(lock)
-        reply(json.loads(client.makefile("rb").readline()))
+        client.sendall(json.dumps(request, ensure_ascii=False).encode() + b"\n")
+        data = json.loads(client.makefile("rb").readline())
+        if data.get("running"):
+            data["hint"] = f"请用 wharf session read {server} {name} --since {data['cursor']} --wait 30 继续读取"
+        reply(data)
 
 
 try:

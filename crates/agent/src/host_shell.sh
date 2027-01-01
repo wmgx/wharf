@@ -30,7 +30,7 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
     ai-*:ai) ;;
     ai-*:*) fail 'AI 会话不存在，请先用 wharf session start 创建。' ;;
   esac
-  entry=$(getent passwd "$user") || fail "找不到用户 $user，请检查服务器上的账号或改用 --root。"
+  entry=$(timeout 10 getent passwd "$user") || fail "找不到用户 $user，请检查服务器上的账号或改用 --root。"
   shell=${entry##*:}
   [ -x "$shell" ] || fail "用户 $user 的登录 shell 不可用，请检查 passwd。"
   login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
@@ -55,7 +55,7 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
     ';' set-option -t "=$session:" status-left " $server · $user " \
     ';' set-option -t "=$session:" status-right ' Ctrl-b d 离开 ' \
     ';' set-option -s set-clipboard external \
-    ';' set-option -s terminal-overrides ',xterm*:Ms=\\E]52;%p1%s;%p2%s\\007' \
+    ';' set-option -s 'terminal-features[99]' 'xterm*:clipboard' \
     ';' set-option -t "=$session:" @wharf-user "$user"
   if [ "$(id -u)" = 0 ]; then
     if [ -d /run/systemd/system ]; then
