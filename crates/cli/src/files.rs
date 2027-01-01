@@ -506,13 +506,9 @@ pub(crate) async fn save_download(
   Ok(size)
 }
 
-fn read_upload_file(local: &Path) -> Result<Vec<u8>, ApiError> {
-  read_upload_file_with_hint(local, FilesScope::Service.upload_hint())
-}
-
-fn read_upload_file_with_hint(
+fn read_upload_file(
   local: &Path,
-  hint: &str,
+  scope: FilesScope,
 ) -> Result<Vec<u8>, ApiError> {
   let meta = std::fs::metadata(local).map_err(|e| {
     ApiError::invalid(format!("读不了 {}：{e}", local.display()))
@@ -530,7 +526,7 @@ fn read_upload_file_with_hint(
         local.display(),
         human_size(meta.len())
       ))
-      .with_hint(hint),
+      .with_hint(scope.upload_hint()),
     );
   }
   let file = File::open(local).map_err(|e| {
@@ -559,7 +555,7 @@ fn read_upload_file_with_hint(
         "{} 超过 100M 的上传上限",
         local.display()
       ))
-      .with_hint(hint),
+      .with_hint(scope.upload_hint()),
     );
   }
   Ok(bytes)
@@ -583,7 +579,7 @@ pub async fn upload_for(
   path: &str,
   j: bool,
 ) -> CliResult<()> {
-  let bytes = read_upload_file_with_hint(local, scope.upload_hint())?;
+  let bytes = read_upload_file(local, scope)?;
   let size = bytes.len() as u64;
   let v: Value = c
     .put_bytes_with_progress(
@@ -683,12 +679,16 @@ fn download_rejects_trailing_slash_and_protects_existing_file() {
 #[test]
 fn upload_rejects_directory_and_fifo() {
   let root = tempfile::tempdir().unwrap();
-  let err = read_upload_file(root.path()).unwrap_err();
+  let err =
+    read_upload_file(root.path(), FilesScope::Service).unwrap_err();
   assert_eq!(err.code, ErrorCode::InvalidInput);
 
   let file = root.path().join("ok.txt");
   std::fs::write(&file, b"hello").unwrap();
-  assert_eq!(read_upload_file(&file).unwrap(), b"hello");
+  assert_eq!(
+    read_upload_file(&file, FilesScope::Service).unwrap(),
+    b"hello"
+  );
 
   #[cfg(unix)]
   {
@@ -698,7 +698,8 @@ fn upload_rejects_directory_and_fifo() {
       std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     let rc = unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) };
     assert_eq!(rc, 0);
-    let err = read_upload_file(&fifo).unwrap_err();
+    let err =
+      read_upload_file(&fifo, FilesScope::Service).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
   }
 }
