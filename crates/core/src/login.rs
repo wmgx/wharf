@@ -17,7 +17,7 @@ use axum::{
   http::{HeaderMap, Method, header},
   response::{AppendHeaders, IntoResponse, Response},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use wharf_api_types::{ApiError, ErrorCode};
 
