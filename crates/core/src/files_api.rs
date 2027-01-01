@@ -242,6 +242,15 @@ struct AbortOnDrop {
 }
 
 impl AbortOnDrop {
+  fn abort_timeout(&self) -> Duration {
+    // 文件助手可能刚因取消而被回收，须给重启留足时间。
+    if self.service.is_none() {
+      CHUNK_TIMEOUT
+    } else {
+      Duration::from_secs(15)
+    }
+  }
+
   fn abort_op(&self, upload: String) -> FilesOp {
     match &self.service {
       Some(service) => FilesOp::AbortWrite {
@@ -275,7 +284,7 @@ impl AbortOnDrop {
       .call(
         &self.server,
         AgentOp::Files(self.abort_op(upload)),
-        Duration::from_secs(15),
+        self.abort_timeout(),
         None,
         &cancel,
       )
@@ -294,17 +303,12 @@ impl Drop for AbortOnDrop {
     let state = self.state.clone();
     let server = self.server.clone();
     let op = self.abort_op(upload);
+    let timeout = self.abort_timeout();
     tokio::spawn(async move {
       let cancel = CancellationToken::new();
       let _: Result<serde_json::Value, _> = state
         .hub
-        .call(
-          &server,
-          AgentOp::Files(op),
-          Duration::from_secs(15),
-          None,
-          &cancel,
-        )
+        .call(&server, AgentOp::Files(op), timeout, None, &cancel)
         .await;
     });
   }

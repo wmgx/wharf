@@ -38,6 +38,7 @@ use validation::{
 
 pub struct Ops {
   pub docker: Docker,
+  pub(crate) file_workers: crate::host_dir::Workers,
   pub reporter: Reporter,
   /// 控制面地址：构建时从这里下载上传的代码包。
   core_url: std::sync::RwLock<String>,
@@ -65,6 +66,7 @@ impl Ops {
   ) -> Self {
     Self {
       docker,
+      file_workers: Default::default(),
       reporter,
       core_url: core_url.into(),
       core_move: Default::default(),
@@ -723,7 +725,13 @@ impl Ops {
             | wharf_api_types::agent::FilesOp::HostWrite { .. }
             | wharf_api_types::agent::FilesOp::HostAbort { .. }
         ) {
-          return crate::host_dir::file(&self.docker, op, ctx).await;
+          return crate::host_dir::file(
+            &self.file_workers,
+            &self.docker,
+            op,
+            ctx,
+          )
+          .await;
         }
         let _guard = match &op {
           wharf_api_types::agent::FilesOp::DataWrite {

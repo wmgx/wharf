@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    FILE_CHUNK, FileChunk, FileVersion, FilesOp, HostEntry,
-    HostInspect, HostKind, HostWriteOptions,
+    FILE_CHUNK, FileChunk, FileVersion, FilesOp, HOST_DIR_LIMIT,
+    HostEntry, HostInspect, HostKind, HostWriteOptions,
   },
 };
 
@@ -137,14 +137,7 @@ fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
       let (name, dirs) = segments
         .split_last()
         .ok_or_else(|| ApiError::invalid("路径不对"))?;
-      let parent = if offset == 0
-        && options.exec.is_some()
-        && options.edit_sha256.is_none()
-      {
-        host_dirs(root, dirs, &path)?
-      } else {
-        walk(root, dirs, &path, true)?
-      };
+      let parent = walk(root, dirs, &path, true)?;
       write(
         &parent,
         name,
@@ -194,6 +187,7 @@ fn host_entry(
     kind,
     size: st.st_size.max(0) as u64,
     exec: u32::from((st.st_mode & 0o111) as u8),
+    hardlink: kind == HostKind::File && st.st_nlink > 1,
     sha256: None,
     link: None,
   })
@@ -209,9 +203,19 @@ fn inspect_host(
   let err = io_err(p);
   if matches!(inspect, HostInspect::List) {
     let dir = walk(root, &segs, path, false)?;
-    let entries: Vec<_> = dir
-      .read_names()
-      .map_err(err)?
+    let (names, limited) =
+      dir.read_names_limited(HOST_DIR_LIMIT).map_err(err)?;
+    if limited {
+      return Err(
+        ApiError::invalid(format!(
+          "{path} 超过单目录 {HOST_DIR_LIMIT} 项上限"
+        ))
+        .with_details(
+          serde_json::json!({"host_dir_limit": HOST_DIR_LIMIT}),
+        ),
+      );
+    }
+    let entries: Vec<_> = names
       .iter()
       .filter(|name| {
         !name.to_bytes().ends_with(UPLOAD_SUFFIX.as_bytes())
@@ -721,9 +725,9 @@ fn write(
   if edit.is_none()
     && let Some(exec) = opts.host.and_then(|o| o.exec)
   {
+    let mode = permissions.unwrap_or(0o600) & 0o666;
     permissions = Some(
-      (permissions.unwrap_or(0o600) & 0o666)
-        | libc::mode_t::from((exec & 0o111) as u8),
+      mode | ((mode >> 2) & libc::mode_t::from((exec & 0o111) as u8)),
     );
   }
   if let Some(mode) = permissions {
@@ -822,16 +826,38 @@ mod tests {
     fs::write(&target, b"old").unwrap();
     let write =
       |path: &str, offset, data: &[u8], last| FilesOp::HostWrite {
-        options: HostWriteOptions::default(),
+        options: HostWriteOptions {
+          exec: Some(0o111),
+          edit_sha256: None,
+        },
         path: path.into(),
         offset,
         data: STANDARD.encode(data),
         last,
         upload: "1234567890abcdef1234567890abcdef".into(),
       };
+    assert!(
+      handle_host(tmp.path(), write("/missing/file", 0, b"n", true))
+        .is_err()
+    );
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+      .unwrap();
+    let alias = tmp.path().join("alias");
+    fs::hard_link(&target, &alias).unwrap();
+    let before = handle_host(
+      tmp.path(),
+      FilesOp::HostInspect {
+        path: "/file".into(),
+        inspect: HostInspect::Stat,
+      },
+    )
+    .unwrap();
+    assert_eq!(before["hardlink"], true);
     handle_host(tmp.path(), write("/file", 0, b"n", false)).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"old");
     handle_host(tmp.path(), write("/file", 1, b"ew", true)).unwrap();
+    assert_eq!(fs::read(alias).unwrap(), b"old");
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
     let value = handle_host(
       tmp.path(),
       FilesOp::HostRead {

@@ -206,7 +206,10 @@ pub async fn run_forever(ops: Arc<Ops>, shutdown: CancellationToken) {
     }
     backoff = (backoff * 2).min(30);
   }
-  crate::terminal::shutdown_all().await;
+  tokio::join!(
+    crate::terminal::shutdown_all(),
+    ops.file_workers.shutdown()
+  );
   cursors.save();
 }
 

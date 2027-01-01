@@ -1,10 +1,11 @@
 use std::{
+  collections::HashSet,
   fs::{self, OpenOptions},
   io::{Read, Write},
   os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
   },
-  path::{Path, PathBuf},
+  path::Path,
   time::Duration,
 };
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wharf_api_types::{
   ApiError,
-  agent::{HostEntry, HostKind},
+  agent::{HOST_DIR_LIMIT, HostEntry, HostKind},
 };
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
 };
 
 const LIMIT: usize = 100 << 20;
+const TREE_LIMIT: usize = 100_000;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -90,6 +92,7 @@ fn local_entry(path: &Path) -> std::io::Result<HostEntry> {
     kind,
     size: meta.len(),
     exec: meta.mode() & 0o111,
+    hardlink: meta.is_file() && meta.nlink() > 1,
     sha256: None,
     link: None,
   })
@@ -99,9 +102,6 @@ pub(crate) fn local_read(
   path: &Path,
   limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-  if let Some(parent) = path.parent() {
-    check_local_dirs(parent)?;
-  }
   let file = OpenOptions::new()
     .read(true)
     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -115,27 +115,16 @@ pub(crate) fn local_read(
   Ok(data)
 }
 
-fn check_local_dirs(path: &Path) -> anyhow::Result<()> {
-  let mut dir = PathBuf::new();
-  for part in path.components() {
-    dir.push(part);
-    match fs::symlink_metadata(&dir) {
-      Ok(m) => {
-        anyhow::ensure!(m.is_dir(), "{} 不是普通目录", dir.display())
-      }
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-      Err(e) => return Err(e.into()),
-    }
-  }
-  Ok(())
-}
-
 fn local_mkdir(path: &Path) -> anyhow::Result<()> {
-  check_local_dirs(path)?;
   fs::DirBuilder::new()
     .recursive(true)
     .mode(0o700)
     .create(path)?;
+  anyhow::ensure!(
+    fs::symlink_metadata(path)?.is_dir(),
+    "{} 不是普通目录",
+    path.display()
+  );
   Ok(())
 }
 
@@ -148,7 +137,6 @@ fn local_write(
     .parent()
     .filter(|parent| !parent.as_os_str().is_empty())
     .unwrap_or(Path::new("."));
-  local_mkdir(parent)?;
   let mode = match fs::symlink_metadata(path) {
     Ok(meta) => {
       anyhow::ensure!(meta.is_file(), "目标路径须指向普通文件");
@@ -162,7 +150,7 @@ fn local_write(
   let mut temp = tempfile::NamedTempFile::new_in(parent)?;
   temp.write_all(data)?;
   temp.as_file().set_permissions(fs::Permissions::from_mode(
-    mode | (exec & 0o111),
+    mode | (exec & (mode >> 2) & 0o111),
   ))?;
   temp.as_file().sync_all()?;
   temp.persist(path)?;
@@ -196,6 +184,7 @@ pub(crate) async fn download(
 struct Location<'a> {
   server: Option<&'a str>,
   path: String,
+  depth: usize,
 }
 
 impl<'a> Location<'a> {
@@ -216,6 +205,7 @@ impl<'a> Location<'a> {
     Ok(Self {
       server,
       path: path.into(),
+      depth: 0,
     })
   }
 
@@ -228,7 +218,27 @@ impl<'a> Location<'a> {
     Ok(Self {
       server: self.server,
       path: format!("{}/{name}", self.path.trim_end_matches('/')),
+      depth: self.depth + 1,
     })
+  }
+
+  // 只检查复制树内的祖先，允许用户指定路径的上层经过 /tmp 等目录链接。
+  fn check_tree(&self) -> anyhow::Result<()> {
+    if self.server.is_none() && self.depth > 0 {
+      let parents: Vec<_> = Path::new(&self.path)
+        .ancestors()
+        .skip(1)
+        .take(self.depth)
+        .collect();
+      for dir in parents.into_iter().rev() {
+        anyhow::ensure!(
+          fs::symlink_metadata(dir)?.is_dir(),
+          "{} 不是普通目录",
+          dir.display()
+        );
+      }
+    }
+    Ok(())
   }
 
   async fn stat(&self, c: &Client) -> CliResult<Option<HostEntry>> {
@@ -237,10 +247,8 @@ impl<'a> Location<'a> {
         .get(&endpoint(server, &self.path, "inspect=stat"))
         .await;
     }
+    self.check_tree()?;
     let path = Path::new(&self.path);
-    if let Some(parent) = path.parent() {
-      check_local_dirs(parent)?;
-    }
     match local_entry(path) {
       Ok(entry) => Ok(Some(entry)),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -257,11 +265,18 @@ impl<'a> Location<'a> {
         .get(&endpoint(server, &self.path, "inspect=list"))
         .await;
     }
-    check_local_dirs(Path::new(&self.path))?;
+    self.check_tree()?;
+    if !fs::symlink_metadata(&self.path)
+      .map_err(anyhow::Error::from)?
+      .is_dir()
+    {
+      return Err(ApiError::invalid("源路径不是普通目录").into());
+    }
     let dir =
       fs::read_dir(&self.path).map_err(anyhow::Error::from)?;
     Ok(
       dir
+        .take(HOST_DIR_LIMIT + 1)
         .map(|entry| {
           entry
             .and_then(|e| {
@@ -288,6 +303,7 @@ impl<'a> Location<'a> {
         )
         .await?;
     } else {
+      self.check_tree()?;
       local_mkdir(Path::new(&self.path))?;
     }
     Ok(())
@@ -301,6 +317,7 @@ impl<'a> Location<'a> {
         ApiError::invalid("文件已变化，无法计算 SHA-256").into()
       });
     }
+    self.check_tree()?;
     Ok(hex::encode(Sha256::digest(local_read(
       Path::new(&self.path),
       LIMIT,
@@ -324,10 +341,13 @@ impl Item<'_> {
       if target.kind != HostKind::File {
         return Err(ApiError::invalid("只能覆盖普通文件").into());
       }
-      if target.size == self.info.size {
+      if !target.hardlink && target.size == self.info.size {
+        // 摘要只用于跳过相同文件。目标不可读时仍可原子替换。
         let (src, dst) =
-          tokio::try_join!(self.from.digest(c), self.to.digest(c))?;
-        if src == dst {
+          tokio::join!(self.from.digest(c), self.to.digest(c));
+        if let (Ok(src), Ok(dst)) = (src, dst)
+          && src == dst
+        {
           progress.add(target.size);
           return Ok((src, true));
         }
@@ -350,6 +370,7 @@ impl Item<'_> {
       )
       .await?
     } else {
+      self.from.check_tree()?;
       local_read(Path::new(&self.from.path), LIMIT)?
     };
     if data.len() as u64 != self.info.size {
@@ -368,6 +389,7 @@ impl Item<'_> {
         )
         .await?;
     } else {
+      self.to.check_tree()?;
       local_write(Path::new(&self.to.path), &data, self.info.exec)?;
     }
     Ok((sha256, false))
@@ -409,6 +431,34 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
     .stat(c)
     .await?
     .ok_or_else(|| ApiError::not_found(format!("没有 {source}")))?;
+  if info.kind == HostKind::Link {
+    let real = match from.server {
+      Some(server) => format!(
+        "{server}:{}",
+        info.link.as_deref().unwrap_or(&from.path)
+      ),
+      None => {
+        let path = Path::new(&from.path);
+        fs::canonicalize(path)
+          .or_else(|_| {
+            fs::read_link(path).map(|link| {
+              path.parent().unwrap_or(Path::new(".")).join(link)
+            })
+          })
+          .map_err(anyhow::Error::from)?
+          .display()
+          .to_string()
+      }
+    };
+    return Err(
+      ApiError::invalid("不能复制软链")
+        .with_hint(format!("请直接复制真实路径 {real}"))
+        .into(),
+    );
+  }
+  if info.kind == HostKind::Special {
+    return Err(ApiError::invalid("不能复制特殊文件").into());
+  }
   let directory = info.kind == HostKind::Dir;
   if directory && !recursive {
     let quote = |s: &str| {
@@ -466,6 +516,7 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
   let mut failures = Vec::new();
   let (mut links, mut special) = (0, 0);
   let mut total = 0u64;
+  let mut scanned = 0usize;
   // 先扫完整棵树，包括空目录。超限时目标端还没有任何写入。
   while let Some(item) = pending.pop() {
     match item.info.kind {
@@ -481,11 +532,37 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
       HostKind::Dir => {
         let entries = match item.from.list(c).await {
           Ok(entries) => entries,
+          Err(CliError::Api(e))
+            if e
+              .details
+              .as_ref()
+              .is_some_and(|d| d.get("host_dir_limit").is_some()) =>
+          {
+            return Err(e.into());
+          }
           Err(e) => {
             failures.push(failure(&item.from.path, e));
             continue;
           }
         };
+        if entries.len() > HOST_DIR_LIMIT {
+          return Err(
+            ApiError::invalid(format!(
+              "{} 超过单目录 {HOST_DIR_LIMIT} 项上限，未开始复制",
+              item.from.path
+            ))
+            .into(),
+          );
+        }
+        scanned += entries.len();
+        if scanned > TREE_LIMIT {
+          return Err(
+            ApiError::invalid(format!(
+              "目录树超过 {TREE_LIMIT} 项上限，未开始复制"
+            ))
+            .into(),
+          );
+        }
         for entry in entries {
           let child = entry.and_then(|info| {
             Ok(Item {
@@ -516,20 +593,33 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
     );
   }
 
+  let mut failed_dirs = HashSet::new();
+  let blocked = |path: &str, failed: &HashSet<std::path::PathBuf>| {
+    Path::new(path).parent().is_some_and(|p| failed.contains(p))
+  };
   for dir in dirs {
-    if let Err(e) = dir.mkdir(c).await {
+    if blocked(&dir.path, &failed_dirs) {
+      failed_dirs.insert(dir.path.into());
+    } else if let Err(e) = dir.mkdir(c).await {
       failures.push(failure(&dir.path, e));
+      failed_dirs.insert(dir.path.into());
     }
   }
   let count = files.len();
   let progress =
     Progress::new(format!("复制 0/{count} 个文件"), Some(total));
   let bar = &progress;
-  let mut copies = stream::iter(
-    files
-      .iter()
-      .map(|item| async move { (item, item.copy(c, bar).await) }),
-  )
+  let mut copies = stream::iter(files.iter().map(|item| {
+    let failed = blocked(&item.to.path, &failed_dirs);
+    async move {
+      let result = if failed {
+        Err(ApiError::invalid("目标目录创建失败").into())
+      } else {
+        item.copy(c, bar).await
+      };
+      (item, result)
+    }
+  }))
   .buffer_unordered(4);
   let (mut done, mut skipped, mut copied) = (0, 0, 0);
   let mut sha256 = None;
@@ -579,19 +669,32 @@ fn host_copy_parses_remote_and_replaces_local_files_safely() {
     assert!(remote(invalid).is_err(), "{invalid}");
   }
   let dir = tempfile::tempdir().unwrap();
-  let root = dir.path().canonicalize().unwrap();
+  let root = dir.path();
   let target = root.join("file");
   local_write(&target, b"old", 0).unwrap();
   local_write(&target, b"new", 0o101).unwrap();
   assert_eq!(local_read(&target, LIMIT).unwrap(), b"new");
-  assert_eq!(local_entry(&target).unwrap().exec, 0o101);
+  assert_eq!(local_entry(&target).unwrap().exec, 0o100);
+  assert!(
+    local_write(&root.join("missing/file"), b"new", 0).is_err()
+  );
   let link = root.join("link");
   std::os::unix::fs::symlink(&target, &link).unwrap();
   assert!(local_write(&link, b"bad", 0).is_err());
   assert!(local_read(&link, LIMIT).is_err());
   let alias = root.join("alias");
-  std::os::unix::fs::symlink(&root, &alias).unwrap();
-  assert!(local_read(&alias.join("file"), LIMIT).is_err());
+  std::os::unix::fs::symlink(root, &alias).unwrap();
+  assert!(local_mkdir(&alias).is_err());
+  fs::set_permissions(&target, fs::Permissions::from_mode(0o640))
+    .unwrap();
+  local_write(&alias.join("file"), b"ok", 0o111).unwrap();
+  assert_eq!(local_read(&alias.join("file"), LIMIT).unwrap(), b"ok");
+  assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o750);
+  assert_eq!(
+    crate::edit::editor_args(r#"nvim -u """#).unwrap(),
+    ["nvim", "-u", ""]
+  );
+  assert!(crate::edit::editor_args("'' -u").is_err());
 }
 
 #[tokio::test]
@@ -611,7 +714,7 @@ async fn remote_copy_preserves_binary_bytes_across_hosts() {
       (
         "GET",
         "dst/dirs?inspect=stat&path=%2Fout%2Ftmp%2Ffile",
-        "null",
+        r#"{"name":"file","kind":"file","size":4,"exec":0,"hardlink":true}"#,
       ),
       ("GET", "src/dirs?file=true&path=%2Ftmp%2Ffile", ""),
       (

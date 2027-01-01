@@ -139,9 +139,12 @@ enum Command {
   /// 在可终止的子进程中校验并解包。
   #[command(hide = true)]
   Unpack { archive: PathBuf, to: PathBuf },
-  /// 在临时容器的宿主机挂载中处理一个文件分块。
+  /// 在辅助容器中处理宿主机文件请求。
   #[command(hide = true)]
-  HostFileChunk,
+  HostFileChunk {
+    #[arg(long)]
+    read_only: bool,
+  },
   /// 在只读挂载的缓存中提取实例身份。
   #[command(hide = true)]
   CloudInitIdentity,
@@ -182,8 +185,8 @@ fn main() -> anyhow::Result<()> {
   if let Some(Command::NetProbe { job }) = &cli.command {
     return container_probe::probe_cli(job);
   }
-  if matches!(cli.command, Some(Command::HostFileChunk)) {
-    return host_dir::file_cli();
+  if let Some(Command::HostFileChunk { read_only }) = &cli.command {
+    return host_dir::file_cli(*read_only);
   }
   if matches!(cli.command, Some(Command::CloudInitIdentity)) {
     if let Some(id) = report::cloud_init_identity() {
@@ -225,7 +228,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     Command::Pack { .. }
     | Command::Mirror { .. }
     | Command::NetProbe { .. }
-    | Command::HostFileChunk
+    | Command::HostFileChunk { .. }
     | Command::CloudInitIdentity
     | Command::Unpack { .. } => {
       unreachable!("前面已经处理")
@@ -332,10 +335,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
   };
   tokio::spawn(service_repair::sweep(docker.clone()));
   tokio::spawn(helper::sweep_loop(docker.clone()));
+  // 必须在接收文件请求之前完成，不能误删这次启动的新助手。
+  host_dir::cleanup_temp_containers(&docker).await;
   let cleanup_docker = docker.clone();
   tokio::spawn(async move {
     restic::cleanup_containers(&cleanup_docker).await;
-    host_dir::cleanup_temp_containers(&cleanup_docker).await;
     build::cleanup_temp_containers(&cleanup_docker).await;
   });
   let reporter = report::Reporter::new(docker.clone(), cli.public_ip);

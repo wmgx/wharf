@@ -1027,12 +1027,16 @@ pub enum HostKind {
   Special,
 }
 
+pub const HOST_DIR_LIMIT: usize = 20_000;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostEntry {
   pub name: String,
   pub kind: HostKind,
   pub size: u64,
   pub exec: u32,
+  #[serde(default)]
+  pub hardlink: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub sha256: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]

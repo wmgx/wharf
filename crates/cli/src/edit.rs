@@ -39,10 +39,13 @@ fn check_text(data: &[u8]) -> Result<(), ApiError> {
 }
 
 // 只切分参数，支持引号和转义。编辑器和文件名都不经 shell 执行。
-fn editor_args(input: &str) -> Result<Vec<String>, ApiError> {
+pub(crate) fn editor_args(
+  input: &str,
+) -> Result<Vec<String>, ApiError> {
   let mut args = Vec::new();
   let mut arg = String::new();
   let mut quote = None;
+  let mut started = false;
   let mut chars = input.chars();
   while let Some(ch) = chars.next() {
     match ch {
@@ -52,19 +55,23 @@ fn editor_args(input: &str) -> Result<Vec<String>, ApiError> {
         })?)
       }
       ch if quote == Some(ch) => quote = None,
-      '\'' | '"' if quote.is_none() => quote = Some(ch),
+      '\'' | '"' if quote.is_none() => {
+        quote = Some(ch);
+        started = true;
+      }
       ch if ch.is_whitespace() && quote.is_none() => {
-        if !arg.is_empty() {
+        if started || !arg.is_empty() {
           args.push(std::mem::take(&mut arg));
+          started = false;
         }
       }
       _ => arg.push(ch),
     }
   }
-  if !arg.is_empty() {
+  if started || !arg.is_empty() {
     args.push(arg);
   }
-  if quote.is_some() || args.is_empty() {
+  if quote.is_some() || args.first().is_none_or(String::is_empty) {
     return Err(ApiError::invalid("编辑器命令为空或引号未闭合"));
   }
   Ok(args)
@@ -258,11 +265,7 @@ pub(crate) async fn run(
   let mut file = tempfile::Builder::new()
     .prefix("wharf-edit-")
     .suffix(&suffix)
-    .tempfile_in(
-      std::env::temp_dir()
-        .canonicalize()
-        .map_err(anyhow::Error::from)?,
-    )
+    .tempfile()
     .map_err(anyhow::Error::from)?;
   file.write_all(&original).map_err(anyhow::Error::from)?;
   let local =
