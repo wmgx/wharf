@@ -28,7 +28,7 @@ pub(crate) use logs::{LogsQuery, service_logs};
 pub(crate) use middleware::{cli_api, old_cli_runtime_options};
 pub(crate) use plans::standard_plan;
 pub use routes::router;
-pub(crate) use secrets::check_secret_name;
+pub(crate) use secrets::{check_secret_name, read_secret_views};
 pub(crate) use servers::{
   clear_server, register_join, server_config_references,
   server_references,

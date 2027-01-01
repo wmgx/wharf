@@ -178,6 +178,65 @@ pub async fn overview(
   }))
 }
 
+pub(crate) async fn overview_readonly(
+  state: &AppState,
+  auth: &Auth,
+  cancel: &CancellationToken,
+) -> Result<DataCleanupView, ApiError> {
+  let filters = Filters::default();
+  let Listing {
+    policy,
+    items,
+    mut skipped,
+    mut warnings,
+    mut reclaimable,
+  } = list(state, &filters, true, cancel).await?;
+  let mut items: Vec<_> = items
+    .into_iter()
+    .map(|c| c.item)
+    .filter(|item| eligible_scope(auth, item))
+    .collect();
+  if let Some(allowed) = &auth.services {
+    let snap = snapshot::load_inner(&state.db).await?;
+    let allowed_servers: BTreeSet<String> = snap
+      .world
+      .services
+      .keys()
+      .filter(|name| allowed.contains(*name))
+      .filter_map(|name| {
+        snapshot::service_runtime_server(&snap, name)
+      })
+      .map(str::to_string)
+      .collect();
+    skipped.retain(|s| {
+      allowed_servers.contains(&s.server)
+        || items.iter().any(|item| item.server == s.server)
+    });
+    warnings.clear();
+    reclaimable = None;
+    for item in &mut items {
+      if item.blocked {
+        item.blocked_reason = Some("资源仍在使用或归属已变化".into());
+      }
+    }
+  }
+  Ok(DataCleanupView {
+    policy,
+    total_items: items.len(),
+    expired_items: items.iter().filter(|i| i.expired).count(),
+    blocked_items: items.iter().filter(|i| i.blocked).count(),
+    total_bytes: total_bytes(items.iter()),
+    expired_bytes: total_bytes(items.iter().filter(|i| i.expired)),
+    prune_reclaimable_bytes: reclaimable,
+    items,
+    skipped_servers: skipped,
+    warnings,
+    hint: Some(
+      "用 --id <ID>、--expired 或 --all 配合 --apply 申请确认".into(),
+    ),
+  })
+}
+
 fn total_bytes<'a>(
   items: impl Iterator<Item = &'a DataCleanupItem>,
 ) -> u64 {

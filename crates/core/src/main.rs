@@ -211,6 +211,7 @@ mod variables;
 mod vendor_checks;
 mod views;
 mod wait_for;
+mod waste;
 mod web;
 mod workload_egress;
 mod world;

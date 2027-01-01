@@ -71,7 +71,7 @@ pub(super) async fn list_secrets(
   Ok(Json(list))
 }
 
-pub(super) async fn read_secret_views(
+pub(crate) async fn read_secret_views(
   s: &AppState,
 ) -> Result<Vec<SecretView>, ApiError> {
   s.db.call_credentials(|c, key| {

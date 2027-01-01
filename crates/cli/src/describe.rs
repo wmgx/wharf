@@ -747,6 +747,7 @@ fn effect(
       | "tree"
       | "search"
       | "lint"
+      | "waste"
       | "config"
       | "config get"
       | "secret refs"
@@ -939,6 +940,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "tree" => "tree",
     "search" => "search",
     "lint" => "lint",
+    "waste" => "waste",
     "defaults" | "config" | "config list" | "config get"
     | "config set" | "config unset" => "config",
     "secret import" => "secret_import",
@@ -1625,6 +1627,7 @@ mod view_meta_tests {
     }
     for (name, perm, schema) in [
       ("wharf inspect capacity", "read", "capacity"),
+      ("wharf waste", "read", "waste"),
       ("wharf server disk", "read", "server_disk"),
       ("wharf inspect uptime", "read", "uptime"),
       ("wharf inspect events", "read", "events"),

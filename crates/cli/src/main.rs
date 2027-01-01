@@ -580,6 +580,8 @@ pub enum Command {
   Search(catalog::SearchArgs),
   /// 静态体检：检查失效引用和部署配置。
   Lint(lint_cmd::LintArgs),
+  /// 只读盘点可清理资源：长期零流量域名、低占用服务、闲置云 IP、未引用密钥、无主数据和旧镜像。
+  Waste(commands::waste::WasteArgs),
   /// 查看或调整控制面配置。
   Config {
     #[command(subcommand)]
