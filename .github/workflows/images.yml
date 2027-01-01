@@ -1,32 +1,12 @@
 # 推到 main 时构建 wharf-core / wharf-agent 镜像，推到 ghcr（正式版本的标签由 release.yml 加）。
 # 标签：latest 和 sha-<短提交号>。国内机器可以从 ghcr.nju.edu.cn 拉。
+# 换机演练在 core-move.yml，代码检查在 test.yml。
 # 同时构建各平台的 wharf CLI，发布到 Release build-<短提交号>；控制面的 /cli.sh 按自己的构建号下载。
 name: images
 
 on:
   push:
     branches: [main]
-  # PR 上只在动到换机/升级/镜像相关代码时跑双机演练（约 25 分钟）；其余 PR 合并后由 main 上的完整运行兜底。
-  pull_request:
-    paths:
-      - "crates/core/src/core_move.rs"
-      - "crates/core/src/core_move/**"
-      - "crates/core/src/agent_upgrade.rs"
-      - "crates/core/src/hub/**"
-      - "crates/core/src/main.rs"
-      - "crates/agent/src/upgrade.rs"
-      - "crates/agent/src/core_move.rs"
-      - "crates/agent/src/core_probe.rs"
-      - "crates/agent/src/conn.rs"
-      - "crates/agent/src/main.rs"
-      - "crates/agent/src/ops/core_move.rs"
-      - "crates/api-types/src/agent.rs"
-      - "scripts/e2e*.sh"
-      - "Dockerfile*"
-      - "deploy/**"
-      - "Cargo.lock"
-      - ".github/workflows/images.yml"
-      - ".github/workflows/core-move.yml"
   workflow_dispatch:
 
 permissions:
@@ -38,14 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  core-move:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/core-move.yml
-
   # 和 CLI 同时开始编译，结果进缓存。build 等到 CLI 校验和后只需打包，不再重新编译。
   compile:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -65,7 +39,6 @@ jobs:
           cache-to: type=gha,scope=compile,mode=max
 
   build:
-    if: github.event_name != 'pull_request'
     needs: [compile, cli-checksums]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -150,7 +123,6 @@ jobs:
           scripts/e2e.sh
 
   cli:
-    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -190,7 +162,6 @@ jobs:
           if-no-files-found: error
 
   cli-checksums:
-    if: github.event_name != 'pull_request'
     needs: cli
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -219,7 +190,6 @@ jobs:
 
   # 等 Docker 镜像推送完成后再创建 build-<sha> Release，避免构建被取消时留下无镜像的幽灵版本。
   release-cli:
-    if: github.event_name != 'pull_request'
     needs: [cli-checksums, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
