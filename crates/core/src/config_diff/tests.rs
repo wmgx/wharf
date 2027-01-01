@@ -100,7 +100,8 @@ pub(super) async fn apply_changes(
       plan_id: planned.plan.plan_id,
       confirm: planned.plan.needs_confirm,
       verify_before_dns: None,
-      skip_snapshot: false,
+      // 内存库没有数据目录，删除类变更无法生成热快照。
+      skip_snapshot: true,
       confirm_within_secs: None,
       wait_lock_secs: None,
     },
