@@ -89,22 +89,22 @@ fn poll<T: DeserializeOwned + Send + 'static>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
   Server,
-  Service(Option<String>),
-  Session,
+  Service(String, Option<String>),
+  Session(i64),
   New,
 }
 
 struct Row {
   kind: Kind,
   name: String,
-  online: bool,
+  online: Option<bool>,
   last: Option<SystemTime>,
 }
 
 impl Row {
   fn label(&self) -> String {
     match &self.kind {
-      Kind::Service(Some(part)) => format!("{}/{part}", self.name),
+      Kind::Service(_, Some(part)) => format!("{}/{part}", self.name),
       _ => self.name.clone(),
     }
   }
@@ -112,7 +112,8 @@ impl Row {
 
 struct Picker<'a> {
   client: &'a Client,
-  args: &'a Args,
+  single: bool,
+  sync: bool,
   history: History,
   servers: Vec<Row>,
   services: Vec<Row>,
@@ -135,12 +136,14 @@ struct Picker<'a> {
 impl<'a> Picker<'a> {
   fn new(
     client: &'a Client,
-    args: &'a Args,
+    single: bool,
+    sync: bool,
     history: History,
   ) -> Self {
     Self {
       client,
-      args,
+      single,
+      sync,
       history,
       servers: vec![],
       services: vec![],
@@ -161,10 +164,6 @@ impl<'a> Picker<'a> {
     }
   }
 
-  fn single(&self) -> bool {
-    self.args.browser || self.args.session.is_some()
-  }
-
   fn set_servers(&mut self, servers: Vec<ServerView>) {
     self.servers = servers
       .into_iter()
@@ -172,12 +171,15 @@ impl<'a> Picker<'a> {
         last: self.history.get(&s.name).copied(),
         kind: Kind::Server,
         name: s.name,
-        online: s.online,
+        online: Some(s.online),
       })
       .collect();
     self.servers.sort_by_key(|r| Reverse(r.last));
     let online = |name: &String| {
-      self.servers.iter().any(|r| &r.name == name && r.online)
+      self
+        .servers
+        .iter()
+        .any(|r| &r.name == name && r.online == Some(true))
     };
     let before = self.checked.len();
     self.checked.retain(online);
@@ -199,6 +201,8 @@ impl<'a> Picker<'a> {
           c.is_running();
       }
       let actual = s.status.as_ref().map(|st| st.actual);
+      let unknown = parts.is_empty()
+        && matches!(actual, None | Some(Actual::Unknown));
       if parts.is_empty() {
         parts.insert("", actual == Some(Actual::Running));
       }
@@ -208,18 +212,27 @@ impl<'a> Picker<'a> {
           (multi && !part.is_empty()).then(|| part.to_string());
         let key = service_key(&s.name, component.as_deref());
         self.services.push(Row {
-          kind: Kind::Service(component),
+          kind: Kind::Service(s.spec.server.clone(), component),
           name: s.name.clone(),
-          online: running
-            && !matches!(
-              actual,
-              Some(Actual::Offline | Actual::Unknown)
-            ),
+          online: (!unknown).then_some(running),
           last: self.history.get(&key).copied(),
         });
       }
     }
     self.services.sort_by_key(|r| Reverse(r.last));
+  }
+
+  // 容器现状来自缓存。宿主机已离线时，不能用旧的 running 状态放行。
+  fn online(&self, row: &Row) -> Option<bool> {
+    if let Kind::Service(server, _) = &row.kind
+      && !self
+        .servers
+        .iter()
+        .any(|r| r.name == *server && r.online == Some(true))
+    {
+      return Some(false);
+    }
+    row.online
   }
 
   fn rows(&self) -> Vec<&Row> {
@@ -284,9 +297,9 @@ impl<'a> Picker<'a> {
       Ok(list) => self.sessions.extend(
         list.into_iter().filter(|s| valid_session(&s.name)).map(
           |s| Row {
-            kind: Kind::Session,
+            kind: Kind::Session(s.created),
             name: s.name,
-            online: true,
+            online: Some(true),
             last: None,
           },
         ),
@@ -299,7 +312,7 @@ impl<'a> Picker<'a> {
     self.sessions.push(Row {
       kind: Kind::New,
       name: "新建会话".into(),
-      online: true,
+      online: Some(true),
       last: None,
     });
   }
@@ -376,8 +389,8 @@ impl<'a> Picker<'a> {
           self.collapse();
         }
       }
-      Enter if !self.checked.is_empty() || self.args.sync => {
-        if self.args.sync && self.checked.len() < 2 {
+      Enter if !self.checked.is_empty() || self.sync => {
+        if self.sync && self.checked.len() < 2 {
           self.hint = "同步分屏请勾选 2～6 台服务器";
         } else {
           return Ok(Some(Choice::Servers(
@@ -388,7 +401,8 @@ impl<'a> Picker<'a> {
       }
       Char('d')
         if self.filter.is_empty()
-          && current.is_some_and(|r| r.kind == Kind::Session) =>
+          && current
+            .is_some_and(|r| matches!(r.kind, Kind::Session(_))) =>
       {
         if confirm && key.kind == KeyEventKind::Press {
           let name = current.unwrap().name.clone();
@@ -405,10 +419,10 @@ impl<'a> Picker<'a> {
       }
       Char(' ') | Right | Enter => {
         let Some(row) = current else { return Ok(None) };
-        if !row.online {
-          self.hint = "已离线，请选择在线目标";
+        if self.online(row) != Some(true) {
+          self.hint = "当前不可连接，请选择在线目标";
         } else if key.code == Char(' ') {
-          if self.single() || row.kind != Kind::Server {
+          if self.single || row.kind != Kind::Server {
             self.hint = "只能在多选模式下勾选服务器";
           } else if let Some(i) =
             self.checked.iter().position(|s| s == &row.name)
@@ -424,8 +438,8 @@ impl<'a> Picker<'a> {
           }
         } else if key.code == Right {
           if row.kind == Kind::Server
-            && !self.single()
-            && !self.args.sync
+            && !self.single
+            && !self.sync
             && self.checked.is_empty()
           {
             let name = row.name.clone();
@@ -435,27 +449,21 @@ impl<'a> Picker<'a> {
             self.hint = "请在单台服务器上展开会话";
           }
         } else {
-          match &row.kind {
-            Kind::Server => {
-              return Ok(Some(Choice::Servers(
-                vec![row.name.clone()],
-                None,
-              )));
+          let name = row.name.clone();
+          return Ok(match &row.kind {
+            Kind::Server => Some(Choice::Servers(vec![name], None)),
+            Kind::Service(_, part) => {
+              Some(Choice::Service(name, part.clone()))
             }
-            Kind::Service(part) => {
-              return Ok(Some(Choice::Service(
-                row.name.clone(),
-                part.clone(),
-              )));
+            Kind::Session(_) => Some(Choice::Servers(
+              vec![self.expanded.clone().unwrap()],
+              Some(name),
+            )),
+            Kind::New => {
+              self.editing = Some(String::new());
+              None
             }
-            Kind::Session => {
-              return Ok(Some(Choice::Servers(
-                vec![self.expanded.clone().unwrap()],
-                Some(row.name.clone()),
-              )));
-            }
-            Kind::New => self.editing = Some(String::new()),
-          }
+          });
         }
       }
       _ => {}
@@ -463,46 +471,40 @@ impl<'a> Picker<'a> {
     Ok(None)
   }
 
-  fn stats(&self, row: &Row) -> [String; 3] {
+  fn stats(&self, row: &Row) -> Option<[String; 3]> {
     let missing = || "—".to_string();
     let pct =
       |v: Option<f64>| v.map_or_else(missing, |v| format!("{v:.1}%"));
-    if row.online {
-      match row.kind {
-        Kind::Server => {
-          if let Some(m) = self
-            .metrics
-            .iter()
-            .find(|s| s.name == row.name && s.online)
-          {
-            return [
-              pct(m.cpu_pct.map(f64::from)),
-              pct(m.mem_pct.map(f64::from)),
-              m.disk_free_gb
-                .map_or_else(missing, |v| format!("{v:.1}G")),
-            ];
-          }
-        }
-        Kind::Service(None) => {
-          if let Some(m) = self.usage.iter().find(|s| {
-            s.kind == UsageKind::Service && s.name == row.name
-          }) {
-            return [
-              pct(m.cpu),
-              m.mem.map_or_else(missing, |b| {
-                crate::files::format_size(
-                  b,
-                  &["B", "K", "M", "G", "T"],
-                )
-              }),
-              missing(),
-            ];
-          }
-        }
-        _ => {}
+    match &row.kind {
+      Kind::Server => {
+        let m = self
+          .metrics
+          .iter()
+          .find(|m| m.name == row.name && m.online)?;
+        Some([
+          pct(m.cpu_pct.map(f64::from)),
+          pct(m.mem_pct.map(f64::from)),
+          m.disk_free_gb.map_or_else(missing, |v| format!("{v:.1}G")),
+        ])
       }
+      // top 只提供服务总量，不能把它当成单个组件的用量。
+      Kind::Service(server, None) => {
+        let m = self.usage.iter().find(|m| {
+          m.kind == UsageKind::Service
+            && m.name == row.name
+            && m.server == *server
+        })?;
+        let bytes = |b| {
+          crate::files::format_size(b, &["B", "K", "M", "G", "T"])
+        };
+        Some([
+          pct(m.cpu),
+          m.mem.map_or_else(missing, bytes),
+          missing(),
+        ])
+      }
+      _ => None,
     }
-    [missing(), missing(), missing()]
   }
 
   fn draw(&mut self) -> io::Result<()> {
@@ -526,20 +528,19 @@ impl<'a> Picker<'a> {
       }
       out.push_str("\x1b[K\r\n");
     };
+    let current = rows
+      .get(self.cursor)
+      .map(|r| clean(&r.label()))
+      .unwrap_or_default();
     line(
       &format!(
-        "Wharf   筛选 {}_   已选 {}/6",
+        "Wharf   筛选 {}_   已选 {}/6   {current}",
         self.filter,
         self.checked.len()
       ),
       "\x1b[1;36m",
     );
-    let columns = |name: &str,
-                   state: &str,
-                   cpu: &str,
-                   mem: &str,
-                   disk: &str,
-                   last: &str| {
+    let columns = |[name, state, cpu, mem, disk, last]: [&str; 6]| {
       format!(
         "{}{}{}{}{}{}",
         fit(name, width.saturating_sub(41)),
@@ -550,49 +551,59 @@ impl<'a> Picker<'a> {
         last
       )
     };
-    line(
-      &columns("  名称", "状态", "CPU", "内存", "磁盘余", "上次使用"),
-      "\x1b[1m",
-    );
+    let titles =
+      ["名称", "状态", "CPU", "内存", "磁盘余", "上次使用"];
+    line(&columns(titles), "\x1b[1m");
+    let empty = if rows.is_empty() {
+      "  暂无匹配"
+    } else {
+      ""
+    };
     for i in self.scroll..self.scroll + height {
       let Some(row) = rows.get(i) else {
-        line(
-          if rows.is_empty() && i == 0 {
-            "  暂无匹配"
-          } else {
-            ""
-          },
-          "",
-        );
+        line(if i == 0 { empty } else { "" }, "");
         continue;
       };
       let selected = self.cursor == i;
       let mark = if selected { "> " } else { "  " };
       let label = clean(&row.label());
+      let online = self.online(row);
       let text = match row.kind {
-        Kind::Session | Kind::New => format!("{mark}    └ {label}"),
+        Kind::Session(_) | Kind::New => {
+          format!("{mark}    └ {label}")
+        }
         _ => {
           let kind = match row.kind {
-            Kind::Service(_) => "服务",
+            Kind::Service(..) => "服务",
             _ if self.checked.contains(&row.name) => "[x] ",
             _ if self.expanded.as_ref() == Some(&row.name) => "[-] ",
             _ => "[ ] ",
           };
-          let state = if row.online { "在线" } else { "离线" };
-          let [cpu, mem, disk] = self.stats(row);
-          columns(
+          let state = match online {
+            Some(true) => "在线",
+            Some(false) => "离线",
+            None => "—",
+          };
+          let stats = if online == Some(true) {
+            self.stats(row)
+          } else {
+            None
+          };
+          let [cpu, mem, disk] = stats
+            .unwrap_or_else(|| ["—".into(), "—".into(), "—".into()]);
+          columns([
             &format!("{mark}{kind} {label}"),
             state,
             &cpu,
             &mem,
             &disk,
             &ago(row.last),
-          )
+          ])
         }
       };
       line(
         &text,
-        if !row.online {
+        if online != Some(true) {
           "\x1b[90m"
         } else if selected {
           "\x1b[7m"
@@ -604,10 +615,7 @@ impl<'a> Picker<'a> {
     let help = if !self.hint.is_empty() {
       self.hint.into()
     } else if self.confirm {
-      format!(
-        "再按 d 结束 {}，Esc 取消",
-        clean(&rows[self.cursor].name)
-      )
+      format!("再按 d 结束 {current}，Esc 取消")
     } else if let Some(name) = &self.editing {
       format!("新会话 {name}_  回车创建  Esc 取消")
     } else if self.loading {
@@ -620,9 +628,9 @@ impl<'a> Picker<'a> {
           "加载中"
         }
       )
-    } else if self.single() {
+    } else if self.single {
       "回车选择服务器".into()
-    } else if self.args.sync {
+    } else if self.sync {
       "空格勾选服务器  回车同步分屏".into()
     } else if self.filter.is_empty() {
       "→ 展开  ← 收起  空格勾选  d 结束会话".into()
@@ -670,7 +678,8 @@ pub(super) async fn pick(
   let mut metrics =
     poll::<BriefView>(c, "/api/brief?runs=1&issues=1".into());
   let mut usage = poll::<Vec<UsageRow>>(c, "/api/metrics/top".into());
-  let mut p = Picker::new(c, args, history());
+  let single = args.browser || args.session.is_some();
+  let mut p = Picker::new(c, single, args.sync, history());
   p.hint = "加载中…";
   let mut ready = false;
   loop {
@@ -690,20 +699,20 @@ pub(super) async fn pick(
       Some(result) = servers.next() => {
         match result {
           Ok(list) => {
-            if !ready {p.hint = "";}
-            ready=true;
+            if !ready { p.hint = ""; }
+            ready = true;
             p.set_servers(list);
           }
           Err(e) if !ready => return Err(e),
           Err(_) => p.hint = "服务器刷新失败，稍后自动重试",
         }
       }
-      Some(result) = services.next(), if ready && !p.single() && !args.sync => match result {
+      Some(result) = services.next(), if ready && !p.single && !args.sync => match result {
         Ok(list) => p.set_services(list),
         Err(_) => p.hint = "容器刷新失败，稍后自动重试",
       },
-      Some(result) = metrics.next() => p.metrics=result.map(|s| s.servers).unwrap_or_default(),
-      Some(result) = usage.next(), if !p.single() && !args.sync => p.usage=result.unwrap_or_default(),
+      Some(result) = metrics.next() => p.metrics = result.map(|s| s.servers).unwrap_or_default(),
+      Some(result) = usage.next(), if !p.single && !args.sync => p.usage = result.unwrap_or_default(),
       Some(result) = p.updates.next() => p.set_sessions(result),
     }
     if let Some((kind, name)) = focus {
@@ -725,17 +734,8 @@ pub(super) async fn pick(
 async fn picks_host_session_panes_and_service_by_keyboard() {
   use KeyCode::*;
   let c = Client::test_endpoint("http://127.0.0.1".into());
-  let args = Args {
-    names: vec![],
-    session: None,
-    browser: false,
-    sync: false,
-  };
-  let mut p = Picker::new(
-    &c,
-    &args,
-    History::from([("s2".into(), SystemTime::now())]),
-  );
+  let recent = History::from([("s2".into(), SystemTime::now())]);
+  let mut p = Picker::new(&c, false, false, recent);
   p.set_servers(serde_json::from_value(serde_json::json!([
     {"name":"s1","online":true,"settings":{},"joined":true,"version":1},
     {"name":"s2","online":true,"settings":{},"joined":true,"version":1}
@@ -758,6 +758,12 @@ async fn picks_host_session_panes_and_service_by_keyboard() {
   }]));
   press(&mut p, Down);
   assert_eq!(press(&mut p, Enter), single(Some("work".into())));
+  for k in [Down, Enter, Char('d')] {
+    press(&mut p, k);
+  }
+  assert_eq!(press(&mut p, Enter), single(Some("d".into())));
+  press(&mut p, Esc);
+  press(&mut p, Up);
   press(&mut p, Char('d'));
   assert!(p.confirm && !p.deleting);
   press(&mut p, Char('d'));
@@ -779,4 +785,6 @@ async fn picks_host_session_panes_and_service_by_keyboard() {
   );
   p.set_servers(vec![]);
   assert!(p.checked.is_empty());
+  p.cursor = 0;
+  assert_eq!(press(&mut p, Enter), None);
 }
