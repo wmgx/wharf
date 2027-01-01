@@ -1163,7 +1163,12 @@ async fn standalone_client_pkce_short_ttl_refresh_and_remove() {
   let body = response_json(tok_res).await;
   assert_eq!(body["expires_in"].as_i64(), Some(300));
   let at = decode_jwt_payload(body["access_token"].as_str().unwrap());
-  assert_eq!(at["aud"].as_str(), Some("notes-app"));
+  let id = decode_jwt_payload(body["id_token"].as_str().unwrap());
+  for claims in [&id, &at] {
+    assert_eq!(claims["aud"], "notes-app");
+    assert_ne!(claims["sub"], "wharf-cloud");
+    assert!(claims.get("wharf_use").is_none());
+  }
   assert_eq!(
     at["exp"].as_i64().unwrap() - at["iat"].as_i64().unwrap(),
     300

@@ -8068,6 +8068,15 @@ async fn cloud(
 
 fn print_account(a: &AccountView) {
   let label = a.display_name.as_deref().unwrap_or(&a.name);
+  if a.kind == "aliyun" {
+    println!(
+      "{}（{}，{}）",
+      label,
+      a.name,
+      a.region.as_deref().unwrap_or("未知地域")
+    );
+    return;
+  }
   if a.kind == "gcp" {
     println!(
       "{}（Google Cloud，项目 {}）",
@@ -8111,8 +8120,31 @@ pub(crate) struct CloudConnectCommand {
 #[derive(
   serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
+pub(crate) struct AliyunConnectCommand {
+  account_id: String,
+  level: String,
+  #[serde(flatten)]
+  shell: CloudShellCommand,
+}
+
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 pub(crate) struct CloudLevel {
   level: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  extra_policies: Vec<String>,
+}
+
+#[derive(
+  serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct CloudCheck {
+  level: String,
+  instances: usize,
+  servers: Vec<String>,
+  #[serde(default)]
+  extra_policies: Vec<String>,
 }
 
 #[derive(
@@ -8124,6 +8156,38 @@ pub(crate) struct CloudConnected {
   connected: bool,
   level: String,
   linked: usize,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  extra_policies: Vec<String>,
+}
+
+fn print_extra_policies(policies: &[String]) {
+  if !policies.is_empty() {
+    println!("提醒：角色还挂有其他策略 {}", policies.join("、"));
+  }
+}
+
+async fn connect_aliyun(
+  c: &Client,
+  server: &str,
+  wait: bool,
+  j: bool,
+) -> CliResult<()> {
+  let command: AliyunConnectCommand = c
+    .get(&format!("/api/cloud/aliyun/connect?server={}", seg(server)))
+    .await?;
+  if !wait {
+    out(j, &command, |v| println!("{}", v.shell.command));
+    return Ok(());
+  }
+  wait_for_cloud(
+    c,
+    "阿里云",
+    &command.shell,
+    "/api/cloud/aliyun/connect",
+    json!({"server":server}),
+    j,
+  )
+  .await
 }
 
 async fn connect_gcp(
@@ -8154,12 +8218,35 @@ async fn connect_gcp(
     out(j, &command, |v| println!("{}", v.shell.command));
     return Ok(());
   }
+  wait_for_cloud(
+    c,
+    "Google",
+    &command.shell,
+    "/api/cloud/gcp/connect",
+    json!({"server":server, "level":level}),
+    j,
+  )
+  .await
+}
+
+async fn wait_for_cloud(
+  c: &Client,
+  vendor: &str,
+  shell: &CloudShellCommand,
+  path: &str,
+  body: Value,
+  j: bool,
+) -> CliResult<()> {
   // 等待时标准输出只留给最终结果，避免 --json 输出两份。
   eprintln!(
-    "请在 Google Cloud Shell 运行以下命令\n{}\n{}",
-    command.shell.shell_url, command.shell.command
+    "请在 {vendor} Cloud Shell 运行以下命令\n{}\n{}",
+    shell.shell_url, shell.command
   );
-  let body = json!({"server":server, "level":level});
+  let label = if vendor == "Google" {
+    "Google Cloud"
+  } else {
+    vendor
+  };
   let mut reason = "请核对 Cloud Shell 的执行结果后重试".to_string();
   tokio::time::timeout(Duration::from_secs(600), async {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -8169,11 +8256,7 @@ async fn connect_gcp(
     loop {
       interval.tick().await;
       let v: Value = c
-        .post_timeout(
-          "/api/cloud/gcp/connect",
-          &body,
-          Duration::from_secs(120),
-        )
+        .post_timeout(path, &body, Duration::from_secs(120))
         .await?;
       if v["connected"] == false {
         if let Some(msg) = v["reason"].as_str()
@@ -8188,7 +8271,7 @@ async fn connect_gcp(
         .map_err(|_| ApiError::internal("无法读取云账号关联结果"))?;
       out(j, &result, |v| {
         println!(
-          "Google Cloud 已连接，当前权限“{}”，关联 {} 台服务器",
+          "{label} 已连接，当前权限“{}”，关联 {} 台服务器",
           if v.level == "manage" {
             "管理"
           } else {
@@ -8196,14 +8279,18 @@ async fn connect_gcp(
           },
           v.linked
         );
+        print_extra_policies(&v.extra_policies);
       });
       return Ok(());
     }
   })
   .await
   .map_err(|_| {
-    ApiError::new(ErrorCode::Timeout, "等待 Google Cloud 授权超时")
-      .with_hint(reason)
+    ApiError::new(
+      ErrorCode::Timeout,
+      format!("等待 {label} 授权超时"),
+    )
+    .with_hint(reason)
   })?
 }
 
@@ -8229,12 +8316,38 @@ async fn account(
       out(j, &v, |_| println!("已更新账号显示名"));
       Ok(())
     }
+    AccountCmd::Connect(crate::AccountConnectCmd::Aliyun {
+      server,
+      wait,
+    }) => connect_aliyun(c, &server, wait, j).await,
     AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
       server,
       level,
       wait,
       refresh,
     }) => connect_gcp(c, &server, &level, wait, refresh, j).await,
+    AccountCmd::Check { name } => {
+      let v: CloudCheck = c
+        .get_timeout(
+          &format!("/api/accounts/{}/check", seg(&name)),
+          Duration::from_secs(120),
+        )
+        .await?;
+      out(j, &v, |v| {
+        println!(
+          "权限 {}，地域内 {} 台实例，关联服务器 {}",
+          v.level,
+          v.instances,
+          if v.servers.is_empty() {
+            "无".into()
+          } else {
+            v.servers.join("、")
+          }
+        );
+        print_extra_policies(&v.extra_policies);
+      });
+      Ok(())
+    }
     AccountCmd::Level { name } => {
       let v: CloudLevel = c
         .get_timeout(
@@ -8242,7 +8355,10 @@ async fn account(
           Duration::from_secs(120),
         )
         .await?;
-      out(j, &v, |v| println!("{}", v.level));
+      out(j, &v, |v| {
+        println!("{}", v.level);
+        print_extra_policies(&v.extra_policies);
+      });
       Ok(())
     }
     AccountCmd::RevokeCommand { name } => {
@@ -8300,7 +8416,12 @@ async fn account(
     AccountCmd::Rm { name } => {
       let v: Value =
         c.delete(&format!("/api/accounts/{}", seg(&name))).await?;
-      out(j, &v, |_| println!("已删除账号 {name}"));
+      out(j, &v, |v| {
+        println!("已删除账号 {name}");
+        if let Some(warning) = v["warning"].as_str() {
+          println!("{warning}");
+        }
+      });
       Ok(())
     }
   }

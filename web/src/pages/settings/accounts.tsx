@@ -17,15 +17,24 @@ import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView } from "@/types";
 import { EdgeImport } from "../edge-import";
-import { AccountInventory, GoogleConnect, GoogleDialog, RemoveGoogleAccount, useGoogleLevel } from "../server/cloud";
+import { AliyunConnect, AliyunDetails, AliyunDialog, type AliyunGroup, aliyunGroups } from "../server/aliyun";
+import { AccountInventory, GoogleConnect, GoogleDialog, RemoveCloudAccount, useGoogleLevel } from "../server/cloud";
 
-type AccountKind = "cloudflare" | "gcp";
+type AccountKind = "cloudflare" | "gcp" | "aliyun";
+
+function providerName(kind: string) {
+  if (kind === "gcp") return "Google Cloud";
+  if (kind === "aliyun") return "阿里云";
+  return kind === "cloudflare" ? "Cloudflare" : kind;
+}
 
 type PendingProject = {
   kind: "gcp";
   project: string;
   servers: { name: string; zone: string; machine?: string | null }[];
 };
+
+type AccountRow = AccountView | PendingProject | AliyunGroup;
 
 function cloudLink(account?: string, quote?: URLSearchParams) {
   const next = new URLSearchParams({ add: "cloud" });
@@ -40,6 +49,13 @@ function cloudLink(account?: string, quote?: URLSearchParams) {
 function GoogleLevelName({ account }: { account: AccountView }) {
   const { label } = useGoogleLevel(account);
   return <>{account.display_name && "Google Cloud · "}{label}</>;
+}
+
+function accountSummary(a: AccountRow) {
+  if ("servers" in a) return `待关联 · 已识别 ${a.servers.length} 台`;
+  if (a.kind === "gcp") return <GoogleLevelName key={a.updated_at} account={a} />;
+  if (a.kind === "aliyun") return accountLabel(a) === "阿里云" ? "只看" : "阿里云 · 只看";
+  return providerName(a.kind);
 }
 
 function AccountHeader({ account, label, refresh }: { account: AccountView; label: string; refresh: () => void }) {
@@ -90,9 +106,10 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
   const navigate = useNavigate();
   const [addingNow, setAdding] = useState(false);
   const addParam = params.get("add");
-  const adding = addingNow || addParam === "account" || addParam === "gcp";
-  const initialKind: AccountKind = addParam === "gcp" ? "gcp" : "cloudflare";
+  const initialKind: AccountKind = addParam === "gcp" || addParam === "aliyun" ? addParam : "cloudflare";
+  const adding = addingNow || addParam === "account" || initialKind !== "cloudflare";
   const [removing, setRemoving] = useState<AccountView | null>(null);
+  const [linking, setLinking] = useState<AliyunGroup>();
   const [changing, setChanging] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [importing, setImporting] = useState<AccountView | null>(null);
@@ -106,6 +123,9 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     group.servers.push({ name: server.name, zone, machine: server.report?.gcp_machine_type });
     projects.set(project, group);
   }
+  const pendingAliyun = [...aliyunGroups(status?.servers ?? []).values()].filter(
+    (group) => !data?.some((a) => a.kind === "aliyun" && a.account_id === group.account_id),
+  );
   const active = data?.find((a) => a.name === params.get("account"));
   const permission = useGoogleLevel(active);
   const pending = data && !active ? projects.get(params.get("project") ?? "") : undefined;
@@ -131,11 +151,8 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
         `/api/accounts/${encodeURIComponent(name)}/discover`,
         {},
       );
-      toast.success(
-        a.kind === "gcp"
-          ? `${accountLabel(a, data)} · 项目 ${a.project || "已更新"}`
-          : `${accountLabel(a)} · 发现 ${a.zones.length} 个域名`,
-      );
+      if (a.kind === "gcp") toast.success(`${accountLabel(a, data)} · 项目 ${a.project || "已更新"}`);
+      if (a.kind === "cloudflare") toast.success(`${accountLabel(a)} · 发现 ${a.zones.length} 个域名`);
       refresh();
     } catch (e) {
       toast.error(`重新发现失败`, { description: (e as Error).message });
@@ -156,20 +173,18 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     }
   };
 
-  const cols: Col<AccountView | PendingProject>[] = [
+  const cols: Col<AccountRow>[] = [
     {
       key: "name",
       header: "账号",
       cell: (a) => (
         <div className="flex items-center gap-2.5">
           <span className="grid size-7 shrink-0 place-items-center rounded-md border bg-muted text-muted-foreground">
-            {a.kind === "gcp" ? <CloudIcon className="size-4 text-primary" /> : <KeyRoundIcon className="size-3.5" />}
+            {a.kind === "cloudflare" ? <KeyRoundIcon className="size-3.5" /> : <CloudIcon className="size-4 text-primary" />}
           </span>
           <div className="min-w-0">
-            <div className="font-medium wrap-anywhere">{"servers" in a ? "Google Cloud" : accountLabel(a, data)}</div>
-            <div className="text-xs text-muted-foreground">
-              {"servers" in a ? `待关联 · 已识别 ${a.servers.length} 台` : a.kind === "gcp" ? <GoogleLevelName key={a.updated_at} account={a} /> : "Cloudflare"}
-            </div>
+            <div className="font-medium wrap-anywhere">{"servers" in a ? providerName(a.kind) : accountLabel(a, data)}</div>
+            <div className="text-xs text-muted-foreground">{accountSummary(a)}</div>
           </div>
         </div>
       ),
@@ -182,10 +197,12 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
     },
     {
       key: "zones",
-      header: "域名 / 项目",
+      header: "域名 / 项目 / 账号 ID",
       cell: (a) =>
-        "servers" in a || a.kind === "gcp" ? (
-          <span className="font-mono text-xs text-muted-foreground">{a.project || "—"}</span>
+        "servers" in a || a.kind !== "cloudflare" ? (
+          <span className="font-mono text-xs text-muted-foreground">
+            {(a.kind === "aliyun" ? a.account_id : "project" in a && a.project) || "—"}
+          </span>
         ) : a.zones.length ? (
           <div className="flex flex-wrap gap-1">
             {a.zones.map((z) => (
@@ -221,10 +238,17 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               添加账号
             </Button>
           }
-          rows={[...data, ...projects.values()]}
-          rowKey={(a) => "servers" in a ? `project/${a.project}` : a.name}
+          rows={[...data, ...projects.values(), ...pendingAliyun]}
+          rowKey={(a) => {
+            if (!("servers" in a)) return a.name;
+            return a.kind === "aliyun" ? `aliyun/${a.account_id}` : `project/${a.project}`;
+          }}
           cols={cols}
-          onRowClick={(a) => select("servers" in a ? { project: a.project } : { account: a.name })}
+          onRowClick={(a) => {
+            if (!("servers" in a)) select({ account: a.name });
+            else if (a.kind === "aliyun") setLinking(a);
+            else select({ project: a.project });
+          }}
           empty="还没有厂商账号"
         />
       )}
@@ -260,10 +284,12 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
           {active && (
             <div className="flex flex-col gap-5">
               <AccountHeader key={active.name} account={active} label={accountLabel(active, data)} refresh={refresh} />
-              <Facts
+              {active.kind === "aliyun" ? (
+                <AliyunDetails key={active.name} account={active} refresh={refresh} />
+              ) : <Facts
                 items={[
                   ["账号标识", <span className="font-mono text-xs wrap-anywhere">{active.name}</span>],
-                  ["厂商", active.kind === "gcp" ? "Google Cloud" : "Cloudflare"],
+                  ["厂商", providerName(active.kind)],
                   ...(active.kind === "gcp"
                     ? ([
                         ["项目", <span className="font-mono text-xs">{active.project || "—"}</span>],
@@ -291,7 +317,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                     : []),
                   ["更新时间", ago(active.updated_at)],
                 ]}
-              />
+              />}
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
@@ -313,7 +339,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                     Workers / Pages
                   </Button>
                 )}
-                <Button
+                {(active.kind === "gcp" || active.kind === "cloudflare") && <Button
                   size="sm"
                   variant="outline"
                   disabled={busy === active.name}
@@ -321,7 +347,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
                 >
                   <RefreshCwIcon className={busy === active.name ? "animate-spin" : undefined} />
                   重新发现
-                </Button>
+                </Button>}
                 <Button
                   size="sm"
                   variant="ghost"
@@ -339,7 +365,11 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       {importing && (
         <EdgeImport account={importing} onClose={() => setImporting(null)} />
       )}
-      {changing && active && (
+      {linking && (
+        <AliyunDialog accountId={linking.account_id} server={linking.servers[0]} onClose={() => setLinking(undefined)}
+          onConnected={(a) => { setLinking(undefined); select({ account: a.name }); refresh(); }} />
+      )}
+      {changing && active?.kind === "gcp" && (
         <GoogleDialog account={active} initialLevel={permission.level === "read" ? "manage" : "read"}
           onClose={() => setChanging(false)}
           onConnected={() => { setChanging(false); permission.refresh(); refresh(); }} />
@@ -357,14 +387,16 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               return;
             }
             setAdding(false);
-            if (account.kind === "gcp") select({ account: account.name });
+            if (account.kind === "gcp" || account.kind === "aliyun") select({ account: account.name });
             else closeAdd();
             refresh();
           }}
         />
       )}
-      {removing && (removing.federation ? (
-        <RemoveGoogleAccount name={removing.name} label={accountLabel(removing, data)} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)} />
+      {removing && (removing.kind === "aliyun" || removing.federation ? (
+        <RemoveCloudAccount name={removing.name} label={accountLabel(removing, data)}
+          link={removing.kind === "aliyun" ? "打开阿里云 Cloud Shell" : "打开 Google Cloud Shell"}
+          onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)} />
       ) : (
         <ConfirmDialog open title={`删除账号 ${accountLabel(removing, data)}？`} onCancel={() => setRemoving(null)} onConfirm={() => remove(removing.name)}>
           只删除 Wharf 保存的凭证。{removing.kind === "gcp" && "云端授权需另外撤销。"}
@@ -393,9 +425,9 @@ function AddAccount({
   const taken = accounts.map((a) => a.name);
   const [kind, setKind] = useState<AccountKind>(initialKind);
   const [file, setFile] = useState(initialFile);
-  const connecting = kind === "gcp" && !file;
+  const connecting = kind === "aliyun" || (kind === "gcp" && !file);
   const [name, setName] = useState(() => {
-    const def = initialKind === "gcp" ? "gcp" : "cf";
+    const def = initialKind === "cloudflare" ? "cf" : initialKind;
     return taken.includes(def) ? "" : def;
   });
   const [nameEdited, setNameEdited] = useState(false);
@@ -422,7 +454,7 @@ function AddAccount({
     setKind(next);
     resetCredential();
     if (!nameEdited) {
-      const def = next === "gcp" ? "gcp" : "cf";
+      const def = next === "cloudflare" ? "cf" : next;
       setName(taken.includes(def) ? "" : def);
     }
   };
@@ -485,16 +517,12 @@ function AddAccount({
       setGcpFileName("");
       setGcpMeta(null);
       if (fileRef.current) fileRef.current.value = "";
-      toast.success(`已添加 ${accountLabel(a, accounts)}`, {
-        description:
-          a.kind === "gcp"
-            ? a.project
-              ? `项目：${a.project}`
-              : undefined
-            : a.zones.length
-              ? `发现域名：${a.zones.join("、")}`
-              : "没有发现域名，检查 token 权限",
-      });
+      let description;
+      if (a.kind === "gcp" && a.project) description = `项目：${a.project}`;
+      if (a.kind === "cloudflare") {
+        description = a.zones.length ? `发现域名：${a.zones.join("、")}` : "没有发现域名，检查 token 权限";
+      }
+      toast.success(`已添加 ${accountLabel(a, accounts)}`, { description });
       onAdded(a);
     } catch (e) {
       setError(e);
@@ -509,17 +537,17 @@ function AddAccount({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent aria-describedby={undefined} className="grid-cols-1">
         <DialogHeader>
-          <DialogTitle>{connecting ? "关联 Google Cloud 账号" : "添加厂商账号"}</DialogTitle>
+          <DialogTitle>{kind === "aliyun" ? "关联阿里云账号" : connecting ? "关联 Google Cloud 账号" : "添加厂商账号"}</DialogTitle>
         </DialogHeader>
         <div className="grid min-w-0 grid-cols-1 gap-4">
           {project ? (
             !connecting && <div className="text-xs text-muted-foreground wrap-anywhere">Google Cloud · {project}</div>
           ) : (
             <Field label="厂商类型">
-              <Segmented value={kind} onChange={switchKind} options={[["cloudflare", "Cloudflare"], ["gcp", "Google Cloud"]]} />
+              <Segmented value={kind} onChange={switchKind} options={[["cloudflare", "Cloudflare"], ["gcp", "Google Cloud"], ["aliyun", "阿里云"]]} />
             </Field>
           )}
-          {connecting && <GoogleConnect project={project} accounts={accounts} onConnected={onAdded} />}
+          {kind === "gcp" && connecting && <GoogleConnect project={project} accounts={accounts} onConnected={onAdded} />}
           {!connecting && <Field label="名称" htmlFor="acc-name">
             <Input
               id="acc-name"
@@ -530,7 +558,9 @@ function AddAccount({
               }}
             />
           </Field>}
-          {connecting ? (
+          {kind === "aliyun" ? (
+            <AliyunConnect onConnected={onAdded} />
+          ) : connecting ? (
             <Button variant="link" size="sm" className="justify-self-start px-0" onClick={() => setFile(true)}>其他方式</Button>
           ) : kind === "cloudflare" ? (
             <Field

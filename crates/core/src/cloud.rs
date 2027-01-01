@@ -1,4 +1,6 @@
 //! 云服务器仍走原有的 plan / apply。计划只存资源标识，凭据在执行时取。
+pub(crate) mod aliyun;
+mod aliyun_command;
 mod command;
 pub(crate) mod connect;
 mod create;
@@ -94,7 +96,10 @@ async fn account_row(
     .call_credentials(move |c, key| {
       db::accounts(c, key)?
         .into_iter()
-        .find(|a| a.name == account && a.kind == "gcp")
+        .find(|a| {
+          a.name == account
+            && matches!(a.kind.as_str(), "gcp" | "aliyun")
+        })
         .ok_or_else(|| {
           ApiError::not_found("找不到对应的 Google Cloud 账号")
         })
@@ -102,12 +107,24 @@ async fn account_row(
     .await
 }
 
+fn gcp_token(row: &db::AccountRow) -> Result<&str, ApiError> {
+  if row.kind != "gcp" {
+    return Err(ApiError::not_found(
+      "找不到对应的 Google Cloud 账号",
+    ));
+  }
+  Ok(&row.token)
+}
+
 pub(crate) async fn session(
   state: &AppState,
   account: &str,
 ) -> Result<(Session, i64), ApiError> {
   let row = account_row(state, account).await?;
-  Ok((connect::open(state, &row.token).await?, row.updated_at))
+  Ok((
+    connect::open(state, gcp_token(&row)?).await?,
+    row.updated_at,
+  ))
 }
 
 fn identity(project: &str, vm: &CloudInstance) -> GcpIdentity {

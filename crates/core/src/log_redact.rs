@@ -306,7 +306,7 @@ fn current() -> Option<Arc<Vec<String>>> {
 
 // 云端临时凭据不落库，不依赖定期刷新的密钥清单。
 static CLOUD_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-  Regex::new(r#"(?i)\b(?:(?:subject_?token|access_?token)["']?\s*[:=]\s*["']?[^"'\s,}&]+|ya29\.[a-z0-9._~+/=-]+|eyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.[a-z0-9_-]+)"#).unwrap()
+  Regex::new(r#"(?i)\b(?:(?:subject_?token|access_?token|oidctoken|accesskey(?:id|secret)|securitytoken|x-acs-security-token)["']?\s*[:=]\s*["']?[^"'\s,}&]+|ya29\.[a-z0-9._~+/=-]+|eyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.[a-z0-9_-]+)"#).unwrap()
 });
 
 pub fn redact_text(text: &str) -> String {

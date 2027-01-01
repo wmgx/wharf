@@ -2788,6 +2788,15 @@ pub enum CloudCmd {
 
 #[derive(Subcommand)]
 pub enum AccountConnectCmd {
+  /// 打印阿里云 Cloud Shell 只读授权命令。
+  Aliyun {
+    /// 已接入 Wharf 的阿里云服务器。
+    #[arg(long)]
+    server: String,
+    /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
+    #[arg(long)]
+    wait: bool,
+  },
   /// 打印 Google Cloud Shell 授权命令，不需要创建密钥。
   Gcp {
     /// 已接入 Wharf 的 Google Cloud 服务器。
@@ -2816,7 +2825,11 @@ pub enum AccountCmd {
   /// 通过云端授权关联账号或更改权限。
   #[command(subcommand)]
   Connect(AccountConnectCmd),
-  /// 实测 Google Cloud 账号的当前权限。
+  /// 重新核对阿里云权限、地域内的实例数和关联服务器。
+  Check {
+    name: String,
+  },
+  /// 实测云账号的当前权限。
   Level {
     name: String,
   },

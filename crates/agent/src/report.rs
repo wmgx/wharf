@@ -11,7 +11,7 @@ use std::{
 use tokio::sync::Mutex;
 use wharf_api_types::{
   agent::{AgentReport, BACKUP_ROOT, CORE_BACKUP_ROOT, Disk},
-  cloud::GcpIdentity,
+  cloud::{AliyunIdentity, GcpIdentity},
   spec::{PrivateAddr, PrivateNetwork},
 };
 
@@ -105,11 +105,151 @@ async fn read_gcp_identity() -> Option<GcpInfo> {
   })
 }
 
+async fn aliyun_identity(
+  docker: &Docker,
+) -> Result<Option<AliyunIdentity>, ()> {
+  if std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+    .unwrap_or_default()
+    .trim()
+    != "Alibaba Cloud"
+  {
+    return Ok(None);
+  }
+  let info =
+    tokio::time::timeout(Duration::from_secs(3), aliyun_metadata())
+      .await
+      .ok()
+      .flatten();
+  let id = match info {
+    Some(id) => id,
+    None => cached_identity(docker).await.ok_or(())?,
+  };
+  id.valid().then_some(Some(id)).ok_or(())
+}
+
+async fn aliyun_metadata() -> Option<AliyunIdentity> {
+  const BASE: &str = "http://100.100.100.200/latest";
+  async fn read(req: reqwest::RequestBuilder) -> Option<String> {
+    let mut response = req.send().await.ok()?;
+    if !response.status().is_success() {
+      return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+      if bytes.len() + chunk.len() > 4096 {
+        return None;
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    let value = String::from_utf8(bytes).ok()?;
+    (!value.is_empty()).then_some(value)
+  }
+
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .ok()?;
+  let token = read(
+    client
+      .put(format!("{BASE}/api/token"))
+      .header("X-aliyun-ecs-metadata-token-ttl-seconds", "60"),
+  )
+  .await?;
+  let get = |key: &str| {
+    read(
+      client
+        .get(format!("{BASE}/meta-data/{key}"))
+        .header("X-aliyun-ecs-metadata-token", &token),
+    )
+  };
+  let (account, region, instance) = tokio::join!(
+    get("owner-account-id"),
+    get("region-id"),
+    get("instance-id")
+  );
+  Some(AliyunIdentity {
+    account_id: account?,
+    region: region?,
+    instance_id: instance?,
+  })
+}
+
+const INSTANCE_DATA: &str = "/run/cloud-init/instance-data.json";
+
+pub(crate) fn cloud_init_identity() -> Option<AliyunIdentity> {
+  use std::io::Read;
+  const LIMIT: u64 = 1024 * 1024;
+  let file = std::fs::File::open(INSTANCE_DATA).ok()?;
+  let mut data = Vec::new();
+  file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
+  if data.len() > LIMIT as usize {
+    return None;
+  }
+  parse_cloud_init(&data)
+}
+
+fn parse_cloud_init(data: &[u8]) -> Option<AliyunIdentity> {
+  #[derive(serde::Deserialize)]
+  struct Cache {
+    ds: Source,
+  }
+  #[derive(serde::Deserialize)]
+  struct Source {
+    meta_data: Metadata,
+  }
+  #[derive(serde::Deserialize)]
+  #[serde(rename_all = "kebab-case")]
+  struct Metadata {
+    owner_account_id: String,
+    region_id: String,
+    instance_id: String,
+  }
+  let meta = serde_json::from_slice::<Cache>(data).ok()?.ds.meta_data;
+  let id = AliyunIdentity {
+    account_id: meta.owner_account_id,
+    region: meta.region_id,
+    instance_id: meta.instance_id,
+  };
+  id.valid().then_some(id)
+}
+
+// 宿主机的 /run 未挂载到 Agent。只在辅助容器里读原文件，输出已校验的三项。
+async fn cached_identity(docker: &Docker) -> Option<AliyunIdentity> {
+  if !Path::new("/.dockerenv").exists() {
+    return cloud_init_identity();
+  }
+  let ctx = crate::exec::Ctx::detached();
+  let image = crate::adopt::self_image(docker, &ctx).await.ok()?;
+  let name = crate::helper::name("cloud-init");
+  let cmd = crate::helper::create_cmd(docker, &name)
+    .args([
+      "--network=none",
+      "--log-driver=none",
+      "--mount",
+      &format!(
+        "type=bind,src={INSTANCE_DATA},dst={INSTANCE_DATA},readonly"
+      ),
+      &image,
+      "cloud-init-identity",
+    ])
+    .timeout(Duration::from_secs(4));
+  let out = crate::helper::run_and_cleanup(docker, &name, cmd, &ctx)
+    .await
+    .ok()?;
+  if !out.success {
+    return None;
+  }
+  serde_json::from_str(&out.stdout).ok()
+}
+
 /// 探测时间和结果。
 type CachedIp = (Instant, Option<String>);
 
 #[derive(Clone)]
 pub struct Reporter {
+  /// Ok 永久缓存身份或非阿里云的结论，Err 记录最早重试时间。
+  aliyun: Arc<Mutex<Result<Option<AliyunIdentity>, Instant>>>,
   gcp: Arc<tokio::sync::OnceCell<Option<GcpInfo>>>,
   docker: Docker,
   /// 环境变量 `WHARF_PUBLIC_IP` 的覆盖值。
@@ -123,6 +263,7 @@ pub struct Reporter {
 impl Reporter {
   pub fn new(docker: Docker, public_ip: Option<String>) -> Self {
     Self {
+      aliyun: Arc::new(Mutex::new(Err(Instant::now()))),
       gcp: Default::default(),
       docker,
       public_ip,
@@ -149,12 +290,14 @@ impl Reporter {
 
   pub async fn report(&self, refresh: bool) -> AgentReport {
     let (
+      aliyun,
       gcp,
       (docker_version, compose_version),
       egress,
       quota,
       (host_subnets, docker_subnets),
     ) = tokio::join!(
+      self.aliyun(),
       self.gcp.get_or_try_init(gcp_identity),
       self.docker.versions(),
       async {
@@ -174,6 +317,7 @@ impl Reporter {
         .is_some_and(|ip| is_behind_nat(ip, &ifaces(), &vendor()));
     AgentReport {
       behind_nat,
+      aliyun,
       gcp: gcp.map(|g| g.identity.clone()),
       gcp_project_number: gcp.and_then(|g| g.project_number.clone()),
       gcp_machine_type: gcp.and_then(|g| g.machine_type.clone()),
@@ -208,6 +352,18 @@ impl Reporter {
       docker_subnets,
       egress_runtime: Some(crate::egress::runtime_state()),
     }
+  }
+
+  async fn aliyun(&self) -> Option<AliyunIdentity> {
+    let mut cached = self.aliyun.lock().await;
+    if let Err(retry_at) = *cached
+      && Instant::now() >= retry_at
+    {
+      *cached = aliyun_identity(&self.docker)
+        .await
+        .map_err(|()| Instant::now() + Duration::from_secs(10 * 60));
+    }
+    cached.as_ref().ok()?.clone()
   }
 
   async fn public_ip(&self, refresh: bool) -> Option<String> {
@@ -564,6 +720,32 @@ pub(crate) fn disk_stat(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn cloud_init_only_reports_valid_instance_identity() {
+    let mut cache = serde_json::json!({"ds":{"meta_data":{
+      "owner-account-id":"1234567890123456", "region-id":"cn-test",
+      "instance-id":"i-s1", "public-keys":["private fixture"]
+    }}});
+    let parse = |v: &serde_json::Value| {
+      parse_cloud_init(v.to_string().as_bytes())
+    };
+    assert_eq!(
+      serde_json::json!(parse(&cache)),
+      serde_json::json!({"account_id":"1234567890123456","region":"cn-test","instance_id":"i-s1"})
+    );
+    for (key, bad) in [
+      ("region-id", "a.b"),
+      ("owner-account-id", "12a"),
+      ("instance-id", "i-X"),
+    ] {
+      let mut invalid = cache.clone();
+      invalid["ds"]["meta_data"][key] = bad.into();
+      assert!(parse(&invalid).is_none());
+    }
+    cache["ds"]["meta_data"]["instance-id"] = serde_json::Value::Null;
+    assert!(parse(&cache).is_none());
+  }
 
   #[test]
   fn lan_ips_only_reports_private_interfaces() {
