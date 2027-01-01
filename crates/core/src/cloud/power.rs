@@ -219,6 +219,19 @@ pub(super) async fn plan(
   if action != PowerAction::Start {
     impacts.push(Impact::Downtime);
     let (services, domains) = affected(&snap, &server);
+    for (kind, names) in [("服务", &services), ("域名", &domains)]
+    {
+      if !names.is_empty() {
+        b.warnings.push(format!(
+          "受影响的{kind}有 {}",
+          names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+        ));
+      }
+    }
     before["services"] = json!(services);
     before["domains"] = json!(domains);
     if action == PowerAction::Stop {
