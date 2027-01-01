@@ -234,21 +234,35 @@ fn inspect_host(
     result => result?,
   };
   if entry.kind == HostKind::Link {
-    entry.link = Some(
-      p.parent()
-        .unwrap()
-        .join(parent.readlink(name).map_err(err)?)
-        .display()
-        .to_string(),
-    );
+    // 只读取链接本身。把相对目标中的 .. 消掉，提示的路径才能直接用于 edit。
+    let target = p
+      .parent()
+      .unwrap()
+      .join(parent.readlink(name).map_err(err)?);
+    let mut absolute = std::path::PathBuf::from("/");
+    for part in target.components() {
+      match part {
+        std::path::Component::Normal(name) => absolute.push(name),
+        std::path::Component::ParentDir => {
+          absolute.pop();
+        }
+        _ => {}
+      }
+    }
+    entry.link = Some(absolute.display().to_string());
   } else if entry.kind == HostKind::File
     && matches!(inspect, HostInspect::Hash)
   {
-    let file = open_host_file(&parent, name, p, 100 << 20)?;
+    let mut file = open_host_file(&parent, name, p, 100 << 20)?;
+    let before = file_version(&file.metadata().map_err(&err)?);
     let mut digest = Sha256::new();
-    let size = io::copy(&mut file.take((100 << 20) + 1), &mut digest)
-      .map_err(err)?;
-    if size != entry.size || size > 100 << 20 {
+    let size =
+      io::copy(&mut (&mut file).take((100 << 20) + 1), &mut digest)
+        .map_err(&err)?;
+    if size != entry.size
+      || size > 100 << 20
+      || before != file_version(&file.metadata().map_err(err)?)
+    {
       return Err(ApiError::new(
         ErrorCode::Conflict,
         "计算 SHA-256 期间文件已变化",
@@ -681,6 +695,10 @@ fn write(
       (st.st_uid, st.st_gid)
     }
   };
+  if let Some(expected) = edit {
+    previous.ok_or_else(edit_conflict)?;
+    backup_edit(parent, name, path, expected)?;
+  }
   // chown 可能清除 set-ID 位，先改属主再恢复原文件权限。
   std::os::unix::fs::fchown(&f, Some(owner.0), Some(owner.1))
     .map_err(&err)?;
@@ -700,20 +718,9 @@ fn write(
         mode
       })
     });
-  if let Some(expected) = edit {
-    let original = previous.ok_or_else(edit_conflict)?;
-    backup_edit(parent, name, path, expected)?;
-    let now = parent.lstat(name).map_err(|_| edit_conflict())?;
-    if (
-      original.st_dev,
-      original.st_ino,
-      original.st_ctime,
-      original.st_ctime_nsec,
-    ) != (now.st_dev, now.st_ino, now.st_ctime, now.st_ctime_nsec)
-    {
-      return Err(edit_conflict());
-    }
-  } else if let Some(exec) = opts.host.and_then(|o| o.exec) {
+  if edit.is_none()
+    && let Some(exec) = opts.host.and_then(|o| o.exec)
+  {
     permissions = Some(
       (permissions.unwrap_or(0o600) & 0o666)
         | libc::mode_t::from((exec & 0o111) as u8),
@@ -731,6 +738,20 @@ fn write(
     return Err(ApiError::invalid("临时文件被替换了，请重新上传"));
   }
   drop(f);
+  if edit.is_some()
+    && let Some(original) = previous
+  {
+    let now = parent.lstat(name).map_err(|_| edit_conflict())?;
+    if (
+      original.st_dev,
+      original.st_ino,
+      original.st_ctime,
+      original.st_ctime_nsec,
+    ) != (now.st_dev, now.st_ino, now.st_ctime, now.st_ctime_nsec)
+    {
+      return Err(edit_conflict());
+    }
+  }
   parent.rename(&tmp, name).map_err(err)
 }
 
@@ -823,6 +844,15 @@ mod tests {
     .unwrap();
     let chunk: FileChunk = serde_json::from_value(value).unwrap();
     assert_eq!(STANDARD.decode(chunk.data).unwrap(), b"new");
+    let hashed = handle_host(
+      tmp.path(),
+      FilesOp::HostInspect {
+        path: "/file".into(),
+        inspect: HostInspect::Hash,
+      },
+    )
+    .unwrap();
+    assert_eq!(hashed["sha256"], hex::encode(Sha256::digest(b"new")));
     symlink(&target, tmp.path().join("link")).unwrap();
     assert!(
       handle_host(tmp.path(), write("/link", 0, b"bad", true))

@@ -258,7 +258,11 @@ pub(crate) async fn run(
   let mut file = tempfile::Builder::new()
     .prefix("wharf-edit-")
     .suffix(&suffix)
-    .tempfile()
+    .tempfile_in(
+      std::env::temp_dir()
+        .canonicalize()
+        .map_err(anyhow::Error::from)?,
+    )
     .map_err(anyhow::Error::from)?;
   file.write_all(&original).map_err(anyhow::Error::from)?;
   let local =

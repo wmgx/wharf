@@ -4,7 +4,7 @@ use std::{
   os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
   },
-  path::Path,
+  path::{Path, PathBuf},
   time::Duration,
 };
 
@@ -99,6 +99,9 @@ pub(crate) fn local_read(
   path: &Path,
   limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
+  if let Some(parent) = path.parent() {
+    check_local_dirs(parent)?;
+  }
   let file = OpenOptions::new()
     .read(true)
     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -112,9 +115,11 @@ pub(crate) fn local_read(
   Ok(data)
 }
 
-fn local_mkdir(path: &Path) -> anyhow::Result<()> {
-  for dir in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-    match fs::symlink_metadata(dir) {
+fn check_local_dirs(path: &Path) -> anyhow::Result<()> {
+  let mut dir = PathBuf::new();
+  for part in path.components() {
+    dir.push(part);
+    match fs::symlink_metadata(&dir) {
       Ok(m) => {
         anyhow::ensure!(m.is_dir(), "{} 不是普通目录", dir.display())
       }
@@ -122,6 +127,11 @@ fn local_mkdir(path: &Path) -> anyhow::Result<()> {
       Err(e) => return Err(e.into()),
     }
   }
+  Ok(())
+}
+
+fn local_mkdir(path: &Path) -> anyhow::Result<()> {
+  check_local_dirs(path)?;
   fs::DirBuilder::new()
     .recursive(true)
     .mode(0o700)
@@ -190,14 +200,16 @@ struct Location<'a> {
 
 impl<'a> Location<'a> {
   fn parse(input: &'a str) -> Result<Self, ApiError> {
+    if input.is_empty() {
+      return Err(ApiError::invalid("复制路径不能为空"));
+    }
     let (server, path) = match remote(input)? {
       Some((server, path)) => (Some(server), path),
       None => (
         None,
-        if input.chars().all(|c| c == '/') {
-          input
-        } else {
-          input.trim_end_matches('/')
+        match input.trim_end_matches('/') {
+          "" => "/",
+          path => path,
         },
       ),
     };
@@ -225,7 +237,11 @@ impl<'a> Location<'a> {
         .get(&endpoint(server, &self.path, "inspect=stat"))
         .await;
     }
-    match local_entry(Path::new(&self.path)) {
+    let path = Path::new(&self.path);
+    if let Some(parent) = path.parent() {
+      check_local_dirs(parent)?;
+    }
+    match local_entry(path) {
       Ok(entry) => Ok(Some(entry)),
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
       Err(e) => Err(anyhow::Error::from(e).into()),
@@ -241,6 +257,7 @@ impl<'a> Location<'a> {
         .get(&endpoint(server, &self.path, "inspect=list"))
         .await;
     }
+    check_local_dirs(Path::new(&self.path))?;
     let dir =
       fs::read_dir(&self.path).map_err(anyhow::Error::from)?;
     Ok(
@@ -394,9 +411,23 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
     .ok_or_else(|| ApiError::not_found(format!("没有 {source}")))?;
   let directory = info.kind == HostKind::Dir;
   if directory && !recursive {
+    let quote = |s: &str| {
+      if s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"./:_-".contains(&b))
+      {
+        s.to_owned()
+      } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+      }
+    };
     return Err(
       ApiError::invalid("复制目录需要 -r")
-        .with_hint(format!("wharf cp -r {source} {target}"))
+        .with_hint(format!(
+          "wharf cp -r {} {}",
+          quote(&source),
+          quote(&target)
+        ))
         .into(),
     );
   }
@@ -524,7 +555,7 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
     "copied": copied, "skipped": skipped, "links": links, "special": special, "failures": failures});
   crate::commands::out(j, &result, |_| {
     println!(
-      "{source} → {target}：复制 {copied} 个文件，跳过相同文件 {skipped} 个、软链 {links} 个、特殊文件 {special} 个"
+      "{source} → {target}：源文件共 {total} 字节，复制 {copied} 个文件，跳过相同文件 {skipped} 个、软链 {links} 个、特殊文件 {special} 个"
     );
     for error in &failures {
       eprintln!("失败：{error}");
@@ -548,15 +579,19 @@ fn host_copy_parses_remote_and_replaces_local_files_safely() {
     assert!(remote(invalid).is_err(), "{invalid}");
   }
   let dir = tempfile::tempdir().unwrap();
-  let target = dir.path().join("file");
+  let root = dir.path().canonicalize().unwrap();
+  let target = root.join("file");
   local_write(&target, b"old", 0).unwrap();
   local_write(&target, b"new", 0o101).unwrap();
   assert_eq!(local_read(&target, LIMIT).unwrap(), b"new");
   assert_eq!(local_entry(&target).unwrap().exec, 0o101);
-  let link = dir.path().join("link");
+  let link = root.join("link");
   std::os::unix::fs::symlink(&target, &link).unwrap();
   assert!(local_write(&link, b"bad", 0).is_err());
   assert!(local_read(&link, LIMIT).is_err());
+  let alias = root.join("alias");
+  std::os::unix::fs::symlink(&root, &alias).unwrap();
+  assert!(local_read(&alias.join("file"), LIMIT).is_err());
 }
 
 #[tokio::test]
