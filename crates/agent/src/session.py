@@ -72,7 +72,7 @@ def start(name, user):
             ready.settimeout(10)
             ready.bind(str(folder / "ready"))
             cmd = shlex.join(["exec", "python3", "-I", str(script), pane, user, tag])
-            tm("set-option", "-t", "=" + name, "@wharf-ai", tag, ";",
+            tm("set-option", "-t", "=" + name + ":", "@wharf-ai", tag, ";",
                "pipe-pane", "-O", "-t", pane, cmd)
             ready.recv(1)
         return sessions()[name]
@@ -117,7 +117,7 @@ def main():
             reply(read_output(folder, request["since"], state))
         fail("NotFound", "会话不存在或已结束", "请用 wharf session start 创建会话")
     created, user, tag = rows[name]
-    if not tag or not (folder / tag).is_socket() or not re.fullmatch("[0-9a-f]{24}", tag):
+    if not re.fullmatch("[0-9a-f]{24}", tag) or not (folder / tag).is_socket():
         fail("Conflict", "该会话不属于 AI 或输出通道已关闭", "请通过 wharf shell --session 查看会话")
     if action == "start":
         reply(dict(name=name, user=user, created=created))

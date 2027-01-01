@@ -20,7 +20,7 @@ if ! command -v tmux >/dev/null 2>&1; then
   fi
 fi
 tm() { tmux -u -L wharf "$@"; }
-owner() { tm show-options -qv -t "=$session" @wharf-user 2>/dev/null; }
+owner() { tm show-options -qv -t "=$session:" @wharf-user 2>/dev/null; }
 if [ "$mode" = default ] && tm has-session -t "=$session" 2>/dev/null && [ "$(owner)" != "$user" ]; then
   # 修改服务器默认用户后保留旧会话，不能直接接进去。
   session=wharf-$user
@@ -33,18 +33,12 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
   entry=$(getent passwd "$user") || fail "找不到用户 $user，请检查服务器上的账号或改用 --root。"
   shell=${entry##*:}
   [ -x "$shell" ] || fail "用户 $user 的登录 shell 不可用，请检查 passwd。"
-  if [ "$(id -un)" = "$user" ]; then
-    # root 和直接运行的同用户环境也按 passwd 选 shell。
+  login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
+  if [ "$(id -u)" != 0 ] && [ "$(id -un)" = "$user" ]; then
     home=${entry%:*}
-    home=${home##*:}
-    login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
-    if [ "$(id -u)" != 0 ]; then
-      cd "$home" || exit 1
-      login='exec "$SHELL" -l'
-      export SHELL="$shell"
-    fi
-  else
-    login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
+    cd "${home##*:}" || exit 1
+    login='exec "$SHELL" -l'
+    export SHELL="$shell"
   fi
   if ! command -v tmux >/dev/null 2>&1; then
     [ "$mode" != ai ] || fail '需要 tmux，请先在服务器安装。'
@@ -54,15 +48,15 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
   color=$(printf %s "$server" | cksum | awk '{print 17+$1%30}')
   # 服务端必须脱离临时容器的 cgroup。由已运行的服务端创建的后续窗口自然继承。
   set -- tmux -u -L wharf -f /dev/null new-session -d -s "$session" "$login" \
-    ';' set-option -t "=$session" default-command "$login" \
-    ';' set-option -t "=$session" mouse on \
-    ';' set-option -t "=$session" status-style "bg=colour$color,fg=white" \
-    ';' set-option -t "=$session" status-left-length 90 \
-    ';' set-option -t "=$session" status-left " $server · $user " \
-    ';' set-option -t "=$session" status-right ' Ctrl-b d 离开 ' \
+    ';' set-option -t "=$session:" default-command "$login" \
+    ';' set-option -t "=$session:" mouse on \
+    ';' set-option -t "=$session:" status-style "bg=colour$color,fg=white" \
+    ';' set-option -t "=$session:" status-left-length 90 \
+    ';' set-option -t "=$session:" status-left " $server · $user " \
+    ';' set-option -t "=$session:" status-right ' Ctrl-b d 离开 ' \
     ';' set-option -s set-clipboard external \
     ';' set-option -s terminal-overrides ',xterm*:Ms=\\E]52;%p1%s;%p2%s\\007' \
-    ';' set-option -t "=$session" @wharf-user "$user"
+    ';' set-option -t "=$session:" @wharf-user "$user"
   if [ "$(id -u)" = 0 ]; then
     if [ -d /run/systemd/system ]; then
       set -- systemd-run --scope --quiet --collect "$@"
