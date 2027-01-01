@@ -494,9 +494,7 @@ pub(crate) fn linked_gcp_instance(
     return None;
   }
   let agent = snap.agent(server)?;
-  if agent.public_key.is_none() {
-    return None;
-  }
+  agent.public_key.as_ref()?;
   let id = agent.report.as_ref()?.gcp.as_ref()?;
   if id.id.is_empty()
     || id.id.len() > 20

@@ -425,12 +425,13 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
   .unwrap();
   assert_eq!(err.code, ErrorCode::Conflict);
   assert!(err.message.contains("已回滚"));
-  let g = store.lock().unwrap();
-  assert_eq!(g.rules.len(), 1);
-  assert!(g.rules.contains_key("allow-http"));
-  assert!(g.writes.iter().any(|(m, _)| m == "POST"));
-  assert!(g.writes.iter().any(|(m, _)| m == "DELETE"));
-  drop(g);
+  {
+    let g = store.lock().unwrap();
+    assert_eq!(g.rules.len(), 1);
+    assert!(g.rules.contains_key("allow-http"));
+    assert!(g.writes.iter().any(|(m, _)| m == "POST"));
+    assert!(g.writes.iter().any(|(m, _)| m == "DELETE"));
+  }
 
   // 4. 中断恢复以云端回读为准，不重复提交写请求。
   let writes_before = store.lock().unwrap().writes.len();
