@@ -192,6 +192,11 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("gate_pass", schema_for!(view::GatePassView)),
     ("gate_pass_created", schema_for!(view::GatePassCreated)),
     ("doctor", schema_for!(view::DoctorReport)),
+    ("verify", schema_for!(wharf_api_types::verify::VerifyReport)),
+    (
+      "verify_request",
+      schema_for!(wharf_api_types::verify::VerifyRequest),
+    ),
     ("network", schema_for!(view::NetworkView)),
     ("data", schema_for!(view::DataView)),
     ("data_cleanup", schema_for!(view::DataCleanupView)),

@@ -389,7 +389,7 @@ pub fn log_views(
   })
 }
 
-fn compose_bind_hosts(
+pub(crate) fn compose_bind_hosts(
   row: &ServiceRow,
 ) -> BTreeMap<(u16, bool), String> {
   let wharf_api_types::spec::Source::Compose {

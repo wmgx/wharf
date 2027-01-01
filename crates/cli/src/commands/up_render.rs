@@ -281,6 +281,7 @@ pub(crate) fn manifest_from_service(
     volumes: (!service.spec.volumes.is_empty())
       .then(|| service.spec.volumes.clone()),
     routes: (!routes.is_empty()).then_some(routes),
+    verify: None,
   };
 
   Ok(ReverseBuild {
@@ -365,7 +366,12 @@ pub(crate) fn render_init_toml(
      # hostname = \"{name}.example.test\"\n\
      # port = \"http\"\n\
      # [routes.sso]\n\
-     # mode = \"gate\"\n"
+     # mode = \"gate\"\n\n\
+     # [verify]\n\
+     # timeout = \"60s\"\n\
+     # path = \"/health\"\n\
+     # status = 200\n\
+     # keyword = \"ok\"\n"
   ))
 }
 

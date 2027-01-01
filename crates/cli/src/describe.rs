@@ -704,6 +704,7 @@ fn effect(
       | "schedule"
       | "whoami"
       | "doctor"
+      | "verify"
       | "metrics"
       | "data"
       | "egress"
@@ -892,6 +893,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "gate pass list" => "gate_pass",
     "gate pass add" => "gate_pass_created",
     "doctor" => "doctor",
+    "verify" => "verify",
     "network" => "network",
     "data" => "data",
     "data cleanup" => "data_cleanup",
@@ -1742,6 +1744,13 @@ mod view_meta_tests {
       up_cmd["flag_variants"]["--apply"]["returns"],
       "up_run"
     );
+    let verify_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf verify")
+      .unwrap();
+    assert_eq!(verify_cmd["effect"], "read");
+    assert_eq!(verify_cmd["perms"], serde_json::json!(["read"]));
+    assert_eq!(verify_cmd["returns"], "verify");
   }
 
   #[test]
