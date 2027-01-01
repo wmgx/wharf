@@ -243,21 +243,31 @@ pub(super) async fn check_dns(
     });
   }
 
+  let in_gateway = |ip: &IpAddr| {
+    let canonical = ip.to_canonical();
+    input
+      .allowed_gateway_ips
+      .iter()
+      .any(|allowed| allowed.to_canonical() == canonical)
+  };
   let all_in_gateway = !input.allowed_gateway_ips.is_empty()
-    && unique.iter().all(|ip| {
-      let canonical = ip.to_canonical();
-      input
-        .allowed_gateway_ips
-        .iter()
-        .any(|allowed| allowed.to_canonical() == canonical)
-    });
+    && unique.iter().all(in_gateway);
   let expected_ip = input
     .expected
     .and_then(|ip| ip.parse::<IpAddr>().ok())
-    .map(IpAddr::to_canonical);
-  let wrong_ip = expected_ip.is_some_and(|exp| {
-    unique.iter().any(|ip| ip.to_canonical() != exp)
-  });
+    .map(|ip| ip.to_canonical());
+  // 控制面只登记一个公网 IP。IPv4 命中本网关、另有 AAAA 时不算指错，
+  // 但只探测已登记的地址，不向未登记的 IPv6 发任何请求。
+  let extra_ipv6 = !all_in_gateway
+    && expected_ip.is_some_and(|exp| {
+      exp.is_ipv4()
+        && unique.iter().any(|ip| ip.to_canonical() == exp)
+    })
+    && unique
+      .iter()
+      .all(|ip| in_gateway(ip) || ip.to_canonical().is_ipv6());
+  let wrong_ip =
+    expected_ip.is_some() && !all_in_gateway && !extra_ipv6;
   let need_cf = input.check_ranges
     && !input.internal
     && (input.edge
@@ -359,8 +369,14 @@ pub(super) async fn check_dns(
       input.expected.unwrap_or_default()
     )));
   }
-  if !all_in_gateway && expected_ip.is_some() {
-    return Ok(fail(format!("解析到 {shown}，包含非本网关地址")));
+  if extra_ipv6 {
+    let known =
+      ip_vec.iter().copied().filter(|ip| in_gateway(ip)).collect();
+    return Ok(pass(
+      format!("解析到 {shown}（IPv6 未登记，只验证 IPv4）"),
+      false,
+      known,
+    ));
   }
   // 命中本网关，或没有 expected_ip 且无法确认归属的公网路由（允许不带凭证的公网探测）。
   Ok(pass(format!("解析到 {shown}"), false, ip_vec))

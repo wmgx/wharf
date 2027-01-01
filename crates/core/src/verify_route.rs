@@ -324,17 +324,17 @@ pub(super) async fn verify_route(
   };
   let proxy_ranges = !spec.internal
     && gw_spec.is_some_and(|g| g.tls != GatewayTls::Internal);
+  let is_internal = spec.internal
+    || gw_spec.is_some_and(|g| g.tls == GatewayTls::Internal);
   let expected_ip = gw_spec
     .filter(|g| g.kind == GatewayKind::Caddy)
     .and_then(|g| {
-      if spec.internal {
+      if is_internal {
         net.private.get(&g.server).map(|a| a.ip.as_str())
       } else {
         net.public_ip.get(&g.server).map(String::as_str)
       }
     });
-  let is_internal = spec.internal
-    || gw_spec.is_some_and(|g| g.tls == GatewayTls::Internal);
   let gw_ips = allowed_gateway_ips(net, gw_spec);
   let dns = check_dns(
     clients,
@@ -521,7 +521,7 @@ async fn verify_route_path(
   let need_cookie = ctx.has_wharf_gate && !in_skip_paths;
 
   let blocked_on_wire = ctx.has_basic_auth
-    || ctx.has_allow_ips
+    || (ctx.has_allow_ips && ctx.backing_service.is_some())
     || (need_cookie && !ctx.can_direct_probe);
   if blocked_on_wire {
     if let Some(svc) = ctx.backing_service

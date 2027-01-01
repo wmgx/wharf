@@ -554,7 +554,6 @@ async fn fetch_live_states(
     return Err(ProbeCallError::TimedOut);
   };
   let cap = LIVE_CAP.min(rem);
-  let server_names: Vec<String> = by_server.keys().cloned().collect();
   let futures = by_server.into_iter().map(|(server, projects)| {
     let list: Vec<String> = projects.into_iter().collect();
     async move {
@@ -580,24 +579,8 @@ async fn fetch_live_states(
   let entries = tokio::select! {
     biased;
     _ = cancel.cancelled() => return Err(ProbeCallError::Cancelled),
-    res = tokio::time::timeout(cap, futures_util::future::join_all(futures)) => match res {
-      Ok(entries) => entries,
-      Err(_) if remaining(deadline).is_none() => {
-        return Err(ProbeCallError::TimedOut);
-      }
-      Err(_) => server_names
-        .into_iter()
-        .map(|server| {
-          (
-            server,
-            Err(ApiError::new(
-              ErrorCode::Timeout,
-              "查询容器状态超时",
-            )),
-          )
-        })
-        .collect(),
-    },
+    // 每台机器各自受 cap 限制，一台超时不影响其他机器的结果。
+    entries = futures_util::future::join_all(futures) => entries,
   };
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);

@@ -291,13 +291,17 @@ pub(super) async fn send_http_probe(
   // 真正构造请求前二次断言：只有满足“可直连本网关”时才允许外发门禁探测凭证。
   if input.cookie.is_some() {
     let ips = input.resolved_ips.unwrap_or(&[]);
-    if !can_direct_probe_gateway(
-      input.use_egress,
-      ips,
-      input.allowed_gateway_ips,
-      input.via_cloudflare,
-      input.internal_tls,
-    ) {
+    let plain_remote = url.scheme() != "https"
+      && !ips.iter().all(|ip| ip.to_canonical().is_loopback());
+    if plain_remote
+      || !can_direct_probe_gateway(
+        input.use_egress,
+        ips,
+        input.allowed_gateway_ips,
+        input.via_cloudflare,
+        input.internal_tls,
+      )
+    {
       return Err(ProbeCallError::Failed(
         "目标不满足直连本网关安全条件，已拒绝发送门禁探测凭证".into(),
       ));

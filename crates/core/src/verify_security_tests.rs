@@ -132,7 +132,7 @@ async fn verify_wrong_ip_does_not_send_http() {
   .await;
 
   let mut snap = build_fixture(port, true);
-  // 期望网关公网 IP 为 198.51.101.1，但 DNS 返回 127.0.0.1（wrong_ip）。
+  // 期望网关公网 IP 为 198.51.101.1，但 DNS 混入外部地址（wrong_ip）。
   snap.world.servers.get_mut("s1").unwrap().settings =
     serde_json::from_value(json!({
       "public_ip": "198.51.101.1",
@@ -140,6 +140,13 @@ async fn verify_wrong_ip_does_not_send_http() {
     }))
     .unwrap();
 
+  let mut opts = local_dns_options(true);
+  opts.dns_override = Some(Arc::new(|_| {
+    Some(vec![
+      "127.0.0.1".parse().unwrap(),
+      "198.51.101.2".parse().unwrap(),
+    ])
+  }));
   let report = run_verify(
     &state,
     &snap,
@@ -154,7 +161,7 @@ async fn verify_wrong_ip_does_not_send_http() {
       }],
       timeout_secs: Some(15),
     },
-    local_dns_options(true),
+    opts,
   )
   .await
   .unwrap();
@@ -173,6 +180,53 @@ async fn verify_wrong_ip_does_not_send_http() {
   assert!(report.rollback_hint.as_deref().is_some_and(|h| {
     h.contains("等待生效后重跑 wharf verify demo-api")
   }));
+}
+
+#[tokio::test]
+async fn verify_unregistered_ipv6_only_probes_known_ipv4() {
+  let state = crate::rules::tests::test_state();
+  mock_healthy_agent(&state);
+  let hit = Arc::new(AtomicBool::new(false));
+  let hit_srv = hit.clone();
+  let port = spawn_http_server(move |_, _| {
+    hit_srv.store(true, Ordering::SeqCst);
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()
+  })
+  .await;
+  let mut snap = build_fixture(port, false);
+  snap.world.servers.get_mut("s1").unwrap().settings =
+    serde_json::from_value(json!({ "public_ip": "127.0.0.1" }))
+      .unwrap();
+  let mut opts = local_dns_options(false);
+  opts.dns_override = Some(Arc::new(|_| {
+    Some(vec![
+      "127.0.0.1".parse().unwrap(),
+      "2606:4700:4700::1111".parse().unwrap(),
+    ])
+  }));
+  let report = run_verify(
+    &state,
+    &snap,
+    &read_auth(None),
+    VerifyRequest {
+      target: "app.example.test".into(),
+      checks: vec![],
+      timeout_secs: Some(15),
+    },
+    opts,
+  )
+  .await
+  .unwrap();
+  assert!(
+    report.items.iter().any(|i| {
+      i.layer == "dns"
+        && i.status == VerifyItemStatus::Pass
+        && i.detail.contains("IPv6 未登记")
+    }),
+    "{:#?}",
+    report.items
+  );
+  assert!(hit.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

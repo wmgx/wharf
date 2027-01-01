@@ -260,13 +260,22 @@ async fn verify_gated_backend_via_gateway_or_local(
   let can_gateway_probe = ctx.gateway.is_some_and(|(_, gw)| {
     ctx.state.hub.is_online(&gw.server)
       && (gw.kind != GatewayKind::Caddy
-        || ctx.spec.cf_origin_only
         || ctx.state.hub.supports_gateway_probe(&gw.server))
   });
   if can_gateway_probe && let Some((gw_name, gw)) = ctx.gateway {
     match run_check_entry_bounded(ctx, gw_name, gw, deadline, cancel)
       .await?
     {
+      EntryProbe::Result(entry) if entry.cert_pending => {
+        items.push(make_item(
+          ctx.http_layer,
+          ctx.base_url,
+          VerifyItemStatus::Fail,
+          format!("证书待签发，HTTPS 还不可用（{}）", entry.detail),
+          Some(elapsed_ms(started)),
+        ));
+        return Ok(());
+      }
       EntryProbe::Result(entry) => {
         items.push(make_item(
           ctx.http_layer,
