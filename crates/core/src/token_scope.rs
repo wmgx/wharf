@@ -134,7 +134,7 @@ pub fn check_service_scope(
       [
         "",
         "api",
-        "status" | "brief" | "services" | "routes" | "certs"
+        "status" | "brief" | "diff" | "services" | "routes" | "certs"
         | "shares" | "data" | "alerts" | "doctor" | "report"
         | "schedule" | "uptime" | "export" | "plans" | "runs"
         | "secrets" | "tasks" | "refs" | "tree" | "search" | "lint"
@@ -770,6 +770,7 @@ mod tests {
     for path in [
       "/api/services/other/logs",
       "/api/services/other/files",
+      "/api/services/other/config-files/diff",
       "/api/core/logs",
       "/api/gateways/edge/config",
       "/api/servers/s1/agent-logs",
@@ -874,6 +875,8 @@ mod tests {
     for path in [
       "/api/status",
       "/api/brief",
+      "/api/diff",
+      "/api/services/blog/config-files/diff",
       "/api/kb/incidents",
       "/api/kb/decisions",
       "/api/kb/handoffs",

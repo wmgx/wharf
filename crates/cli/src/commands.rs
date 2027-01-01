@@ -45,6 +45,7 @@ use crate::{
   fleet, print,
 };
 
+pub(crate) mod diff;
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
@@ -1469,6 +1470,7 @@ async fn dispatch_command(
       .await
     }
     Command::Undo(args) => crate::exec_guard::undo(c, args, j).await,
+    Command::Diff(args) => diff::run_diff(c, args, j).await,
     Command::Run(cmd) => run_cmd(c, cmd, j).await,
     Command::Import(args) => crate::bundle::import(c, args, j).await,
     Command::Export {
@@ -5673,7 +5675,11 @@ async fn service(
       )
       .await
     }
+    ServiceCmd::File { cmd: Some(cmd), .. } => {
+      diff::run_service_file_diff(c, cmd, j).await
+    }
     ServiceCmd::File {
+      cmd: None,
       name,
       container,
       path,
@@ -5683,6 +5689,10 @@ async fn service(
       metadata,
       apply,
     } => {
+      let name = name.ok_or_else(|| {
+        ApiError::invalid("请指定服务名")
+          .suggest("wharf service file --help")
+      })?;
       let mut spec = c
         .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
         .await?

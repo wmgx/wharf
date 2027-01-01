@@ -83,7 +83,7 @@ wharf wait service app --json
 
 核对 `plan show` 并取得授权后执行 `wharf apply <计划ID> --json`，它会立即启动执行。随后用 `run show` 和 `wait service` 检查结果。
 高风险变更可加 `--confirm-within <30s..=1800s>` 开启带保险执行（完成后需 `wharf run confirm`，超时或断线自动回滚，状态查 `wharf run armed`）；锁冲突可加 `--wait-lock <秒>` 排队并用 `wharf run queue` 查看。
-`wharf undo --list` 列出记录，`wharf undo --status [run_id]` 查状态。`wharf undo [run_id]` 默认预览，加 `--apply` 执行。省略编号会逐次撤回尚未撤销的原执行，遇到冲突或不可逆变更就停下。指定撤销执行的编号可恢复。控制面升级前先 `wharf ops upgrade --dry-run` 体检，异常时可用 `wharf ops core rollback --dry-run` 预览回滚。
+`wharf undo --list` 列出记录，`wharf undo --status [run_id]` 查状态。`wharf undo [run_id]` 默认预览，加 `--apply` 执行。省略编号会逐次撤回尚未撤销的原执行，遇到冲突或不可逆变更就停下。指定撤销执行的编号可恢复。`wharf diff [起始] [结束]`（支持 `2h`、日期时间、执行编号，默认 24 小时前 → 现在，可用 `--service`/`--server`/`--route` 收窄）只读对比期望配置变更与关联执行记录，缺历史的对象标为无历史；`wharf service file diff <服务> [路径]`（支持 `--from`/`--to` 部署编号）对比托管配置文件在两次部署间的脱敏统一 diff。控制面升级前先 `wharf ops upgrade --dry-run` 体检，异常时可用 `wharf ops core rollback --dry-run` 预览回滚。
 
 ## 域名和排障
 

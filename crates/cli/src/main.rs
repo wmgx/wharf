@@ -685,6 +685,9 @@ pub enum Command {
   },
   /// 撤销指定执行，默认选最近一次尚未撤销的原执行。默认预览，加 `--apply` 执行。
   Undo(exec_guard::UndoArgs),
+  /// 比较两个时间点或执行编号之间的期望配置差异，默认“24 小时前 → 现在”。
+  /// 例：`wharf diff`、`wharf diff 2h`、`wharf diff r_1 r_2 --service app`。
+  Diff(commands::diff::DiffArgs),
   /// 执行记录。
   #[command(subcommand)]
   Run(RunCmd),
@@ -2206,10 +2209,14 @@ pub enum ServiceCmd {
     apply: ApplyFlags,
   },
   /// 配置文件：内容存在 Wharf 里，部署时放进容器（只读），跟着部署历史和回滚走。
-  /// 内容里可以用 `[[密钥名]]`、`[[@服务]]`。只给服务名时列出全部；给了路径不带参数时打印内容。
+  /// 内容里可以用 `[[密钥名]]`、`[[@服务]]`。只给服务名时列出全部；给了路径不带参数时打印内容；
+  /// 对比部署间差异用 `wharf service file diff <服务> [路径]`。
   /// 例：`wharf service file app /etc/app/config.yaml --file ./config.yaml --apply`。
+  #[command(args_conflicts_with_subcommands = true)]
   File {
-    name: String,
+    #[command(subcommand)]
+    cmd: Option<commands::diff::ServiceFileCmd>,
+    name: Option<String>,
     /// 目标 Compose 容器。
     #[arg(long)]
     container: Option<String>,
@@ -3491,6 +3498,8 @@ fn quiet_supported(
     || matches!(
       path,
       ["apply"]
+        | ["diff"]
+        | ["service", "file", "diff"]
         | ["wait", _]
         | ["run", "list" | "retry" | "wait"]
         | ["service", "files" | "history" | "restart" | "rebuild"]
@@ -4147,6 +4156,12 @@ mod quiet_arg_tests {
     assert!(super::quiet_supported(&app, &plan));
     let plans = parse(&["wharf", "plan", "list", "-q"]).unwrap();
     assert!(super::quiet_supported(&app, &plans));
+    let diff = parse(&["wharf", "diff", "-q"]).unwrap();
+    assert!(super::quiet_supported(&app, &diff));
+    let file_diff =
+      parse(&["wharf", "service", "file", "diff", "app", "-q"])
+        .unwrap();
+    assert!(super::quiet_supported(&app, &file_diff));
   }
 
   #[test]
