@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, fmt, future::Future, pin::Pin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod aliyun;
 mod cloudflare;
 pub mod error;
 pub mod gcp;
