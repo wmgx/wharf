@@ -328,10 +328,26 @@ pub(super) fn clean_restore_body(
       out.insert(key.into(), json!(list));
     }
   }
+  if !out.contains_key("sourceRanges")
+    && !out.contains_key("sourceTags")
+    && !out.contains_key("sourceServiceAccounts")
+  {
+    out.insert("sourceRanges".into(), json!(["0.0.0.0/0"]));
+  }
   if let Some(log) = obj.get("logConfig")
     && !log.is_null()
   {
-    out.insert("logConfig".into(), log.clone());
+    let log_obj = log.as_object()?;
+    let enabled = match log_obj.get("enable") {
+      None | Some(Value::Null) => false,
+      Some(v) => v.as_bool()?,
+    };
+    if enabled {
+      out.insert("logConfig".into(), log.clone());
+    } else if log_obj.keys().any(|k| k != "enable" && k != "metadata")
+    {
+      return None;
+    }
   }
   Some(Value::Object(out))
 }
@@ -474,7 +490,9 @@ pub(super) fn desired(
       }
     }
     if let Some(log) = old.get("logConfig")
-      && !log.is_null()
+      && log
+        .as_object()
+        .is_some_and(|o| o.get("enable") == Some(&Value::Bool(true)))
     {
       out.insert("logConfig".into(), log.clone());
     }

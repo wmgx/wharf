@@ -355,6 +355,7 @@ async fn handle_ip_change(
   server: &str,
   old_ip: Option<&str>,
   new_ip: &str,
+  updated: Option<Result<bool, ApiError>>,
   progress: &ProgressFn,
 ) {
   let old_label = old_ip.unwrap_or("无");
@@ -366,7 +367,11 @@ async fn handle_ip_change(
     ));
     return;
   }
-  match update_agent_report_ip(state, server, new_ip).await {
+  let updated = match updated {
+    Some(res) => res,
+    None => update_agent_report_ip(state, server, new_ip).await,
+  };
+  match updated {
     Ok(false) => {
       progress(format!(
         "公网 IP 已变化（{old_label} → {new_ip}），服务器已固定公网 IP 或无上报记录，未自动修改配置或 DNS，请核对后运行 wharf plan。"
@@ -448,6 +453,15 @@ async fn wait_gcp(
           return Ok(());
         }
         let new_ip = gcp_public_ip(&vm).map(str::to_owned);
+        // 在等待 Agent 重连前先落库新公网 IP，使首报看到 old == new，不触发 public_ip_follow。
+        let pre_updated = if let Some(ip) = new_ip.as_deref()
+          && Some(ip) != p.ip.as_deref()
+          && ip.parse::<IpAddr>().ok().is_some_and(is_public)
+        {
+          Some(update_agent_report_ip(state, &p.server, ip).await)
+        } else {
+          None
+        };
         progress("实例已运行，等待 Agent 重新连接".into());
         while state
           .hub
@@ -465,6 +479,7 @@ async fn wait_gcp(
             &p.server,
             p.ip.as_deref(),
             ip,
+            pre_updated,
             progress,
           )
           .await;

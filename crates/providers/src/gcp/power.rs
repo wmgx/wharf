@@ -264,4 +264,31 @@ mod tests {
     assert_eq!(err.code, code::TIMEOUT);
     handle.abort();
   }
+
+  #[tokio::test]
+  async fn operation_wait_fails_fast_on_404() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = polls.clone();
+    let (base, handle) = serve_fake(move |_, _, _| {
+      polls_srv.fetch_add(1, Ordering::SeqCst);
+      (404, json!({}))
+    })
+    .await;
+    let session =
+      Session::loopback_for_test("proj-a", &base, "tok").unwrap();
+    let err = session
+      .wait_operation(
+        "global",
+        "op-missing",
+        None,
+        Duration::from_secs(5),
+        &|_| {},
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.code, code::PROVIDER_UNAVAILABLE);
+    assert!(err.message.contains("404"));
+    assert_eq!(polls.load(Ordering::SeqCst), 3);
+    handle.abort();
+  }
 }

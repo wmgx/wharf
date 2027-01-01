@@ -7,6 +7,7 @@ use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},
 };
+use wharf_api_types::agent::AgentReport;
 use wharf_providers::{
   BoxFut, DnsProvider, DnsRecordSpec, Owner, ProviderError,
   RemoteRecord, dns_canonical,
@@ -41,6 +42,14 @@ impl DnsProvider for ReadOnlyDns {
           marker: Some("wharf:rt_app".into()),
         }]);
       }
+      if host == "l4.example.test" {
+        return Ok(vec![RemoteRecord {
+          remote_id: "r2".into(),
+          scope: "z1".into(),
+          canonical: dns_canonical("A", "203.0.113.10", 1, false),
+          marker: Some("wharf:l4:l4.example.test".into()),
+        }]);
+      }
       Ok(vec![])
     })
   }
@@ -62,6 +71,24 @@ impl DnsProvider for ReadOnlyDns {
     _: Option<&'a Owner>,
   ) -> BoxFut<'a, ()> {
     panic!("开机后 IP 变化不得自动删除 DNS");
+  }
+}
+
+fn gcp_agent_report(public_ip: &str) -> AgentReport {
+  AgentReport {
+    gcp: Some(GcpIdentity {
+      project: "proj-a".into(),
+      zone: "us-west1-a".into(),
+      id: "1001".into(),
+    }),
+    gcp_project_number: Some("123456789012".into()),
+    version: "1.0.0".into(),
+    hostname: "vm-s1".into(),
+    os: "linux".into(),
+    arch: "amd64".into(),
+    public_ip: Some(public_ip.into()),
+    data_dir: "/var/lib/wharf".into(),
+    ..Default::default()
   }
 }
 
@@ -108,12 +135,8 @@ async fn setup_gcp_server(
   } else {
     "pk-core"
   };
-  let report = json!({
-    "public_ip": public_ip,
-    "gcp": {"project": "proj-a", "zone": "us-west1-a", "id": "1001"},
-    "gcp_project_number": "123456789012"
-  })
-  .to_string();
+  let report =
+    serde_json::to_string(&gcp_agent_report(public_ip)).unwrap();
   state
     .db
     .call(move |c| {
@@ -196,7 +219,9 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   let vm_srv = vm_status.clone();
   let start_posts = Arc::new(AtomicUsize::new(0));
   let start_srv = start_posts.clone();
-  let state_srv = state.clone();
+  let report_seen: Arc<Mutex<Option<(Option<IpAddr>, bool)>>> =
+    Arc::new(Mutex::new(None));
+  let report_cb = report_seen.clone();
   let (base, handle) = serve_fake(move |method, path, _| {
     if path.contains(":testIamPermissions") {
       return (200, json!({"permissions": connect::GCP_POWER_PERMS}));
@@ -231,8 +256,6 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
       start_srv.fetch_add(1, Ordering::SeqCst);
       *vm_srv.lock().unwrap() =
         ("RUNNING".into(), Some("203.0.113.99".into()));
-      // 模拟开机后 Agent 重新上线。
-      state_srv.hub.mock_agent("s1", false, |_| Ok(json!(null)));
       return (
         200,
         json!({"name": "op-start-1", "status": "RUNNING"}),
@@ -261,7 +284,7 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
       .any(|w| w.contains("临时地址") && w.contains("DNS 修正计划"))
   );
 
-  // 2. 开机后公网 IP 变化：只生成 DNS 修正计划，不自动执行。
+  // 2. 开机后 Agent 上报真实 Report（含新公网 IP）：不触发 public_ip_follow，只生成待确认 DNS 修正计划。
   *vm_status.lock().unwrap() = ("TERMINATED".into(), None);
   let start_plan =
     super::super::plan(&state, "s1".into(), PowerAction::Start, None)
@@ -276,6 +299,51 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   let snap = snapshot::load(&state.db).await.unwrap();
   let logs = Arc::new(Mutex::new(Vec::<String>::new()));
   let logs_cb = logs.clone();
+  let state_agent = state.clone();
+  let logs_watch = logs.clone();
+  let agent_task = tokio::spawn(async move {
+    // 等到 wait_gcp 进入等待 Agent 重连阶段后，按 hub.rs 真实路径上报含新 IP 的 Report。
+    loop {
+      let waiting = logs_watch
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("等待 Agent 重新连接"));
+      if waiting {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let locked_during_power =
+      state_agent.locks.key_locked("power", "s1");
+    let (_, prev_ip) = crate::report_guard::record_report_if(
+      &state_agent.db,
+      "s1",
+      "pk1",
+      gcp_agent_report("203.0.113.99"),
+      |_| true,
+    )
+    .await
+    .unwrap();
+    if let Some(old) = prev_ip {
+      crate::public_ip_follow::changed(
+        state_agent.clone(),
+        "s1".into(),
+        old,
+        "203.0.113.99".parse().unwrap(),
+      );
+    }
+    // 再模拟极端抢跑：即便 old != new，电源锁期间也必须抑制 public_ip_follow。
+    crate::public_ip_follow::changed(
+      state_agent.clone(),
+      "s1".into(),
+      "203.0.113.10".parse().unwrap(),
+      "203.0.113.99".parse().unwrap(),
+    );
+    *report_cb.lock().unwrap() = Some((prev_ip, locked_during_power));
+    state_agent.hub.mock_agent("s1", false, |_| Ok(json!(null)));
+  });
+
   super::super::run(
     &state,
     &snap,
@@ -287,7 +355,16 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   )
   .await
   .unwrap();
+  agent_task.await.unwrap();
+  tokio::time::sleep(Duration::from_millis(80)).await;
   assert_eq!(start_posts.load(Ordering::SeqCst), 1);
+  // 旧代码在等待 Agent 重连之后才更新 report，会看到 old == 203.0.113.10 且未抑制 public_ip_follow。
+  let (prev_ip, locked_during_power) =
+    report_seen.lock().unwrap().unwrap();
+  assert_eq!(prev_ip, Some("203.0.113.99".parse().unwrap()));
+  assert!(locked_during_power);
+  // 电源操作结束后锁已释放，不影响后续正常的 public_ip_follow。
+  assert!(!state.locks.key_locked("power", "s1"));
 
   // 核对已生成待确认 DNS 修正计划，且没有任何执行记录。
   let (plans, runs): (Vec<(String, String)>, usize) = state
@@ -340,6 +417,82 @@ async fn gcp_power_stop_warns_ephemeral_and_start_generates_dns_plan_only()
   assert_eq!(start_posts.load(Ordering::SeqCst), 1);
 
   handle.abort();
+}
+
+#[tokio::test]
+async fn gcp_power_dns_plan_includes_layer4_tls_host() {
+  let _dns = crate::snapshot::test_dns::register(
+    "cloudflare",
+    "cf-gcp-l4",
+    "",
+    ReadOnlyDns,
+  );
+  let state = crate::rules::tests::test_state();
+  let mut world = World::default();
+  world.servers.insert(
+    "s1".into(),
+    ServerRow {
+      settings: serde_json::from_value(json!({})).unwrap(),
+      version: 1,
+    },
+  );
+  world.gateways.insert(
+    "gw".into(),
+    GatewayRow {
+      spec: serde_json::from_value(json!({
+        "server": "s1",
+        "kind": "caddy",
+        "layer4": [{"listen": 8443, "upstream": "127.0.0.1:9443", "tls_host": "l4.example.test"}]
+      }))
+      .unwrap(),
+      version: 1,
+    },
+  );
+  let writes = world.writes_from(&World::default());
+  let report =
+    serde_json::to_string(&gcp_agent_report("203.0.113.99")).unwrap();
+  state
+    .db
+    .call(move |c| {
+      for w in writes {
+        db::apply_write(c, &w)?;
+      }
+      c.execute(
+        "INSERT INTO agents (server, public_key, report, last_seen) VALUES ('s1', 'pk1', ?1, 100)",
+        [report],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        r#"INSERT INTO accounts (name,kind,token,zones,warnings,updated_at) VALUES ('cf-gcp-l4','cloudflare','','["example.test"]','[]',0)"#,
+        [],
+      )
+      .map_err(db::sql_err)?;
+      db::add_owned(
+        c,
+        &db::OwnedRecord {
+          route_id: "l4:l4.example.test".into(),
+          hostname: "l4.example.test".into(),
+          account: "cf-gcp-l4".into(),
+          scope: "z1".into(),
+          remote_id: "r2".into(),
+        },
+      )
+    })
+    .await
+    .unwrap();
+
+  let planned =
+    planner::plan_server_dns(&state, "s1", "layer4 dns check")
+      .await
+      .unwrap()
+      .expect("应为 layer4 tls_host 生成 DNS 修正计划");
+  assert!(
+    planned
+      .plan
+      .items
+      .iter()
+      .any(|item| item.address.contains("l4.example.test"))
+  );
 }
 
 #[tokio::test]

@@ -197,15 +197,16 @@ pub(super) fn gcp_firewall_denied(
   missing: &[&str],
 ) -> ApiError {
   let msg = if current_level == "manage" {
-    "Google Cloud 账号当前权限为“管理”，缺少 VPC 防火墙写权限（现有角色不包含防火墙修改权限）"
+    "Google Cloud 账号当前权限为“管理”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
   } else {
-    "Google Cloud 账号当前权限为“只读”，修改 VPC 防火墙缺少防火墙写权限（现有只读/管理角色均不包含防火墙修改权限）"
+    "Google Cloud 账号当前权限为“只读”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
   };
   ApiError::new(ErrorCode::Forbidden, msg)
-    .with_hint(format!(
-      "需在 Google Cloud 为该账号授予防火墙写权限（如 roles/compute.securityAdmin），或运行 wharf ops account connect gcp --server {server} --level manage --wait"
-    ))
+    .with_hint(
+      "免密钥账号暂不支持修改 VPC 防火墙。如需修改，请在 Google Cloud 控制台操作，或为对应服务账号单独授予 VPC 防火墙写权限（如 roles/compute.securityAdmin）",
+    )
     .with_details(json!({
+      "server": server,
       "current_level": current_level,
       "required_level": "firewall",
       "missing_permissions": missing,

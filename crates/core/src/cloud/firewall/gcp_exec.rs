@@ -1,8 +1,7 @@
 //! Google Cloud VPC 防火墙写入、异步 globalOperation 轮询、回读确认与回滚。
 use super::{gcp_rules, rules};
 use crate::{
-  apply::cancellable,
-  cloud::{provider, read, request_id},
+  cloud::{provider, read, request_id, unknown_result},
   hub::ProgressFn,
 };
 use serde_json::Value;
@@ -11,10 +10,23 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{ApiError, ErrorCode};
 use wharf_providers::{
   ProviderError,
+  error::code,
   gcp::{self, Session},
 };
 
 pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(super) enum OpOutcome {
+  Done,
+  Rejected(String),
+  Unconfirmed(String),
+}
+
+pub(super) enum ApplyErr {
+  Denied,
+  Uncertain(String),
+  Failed(ApiError),
+}
 
 fn conflict() -> ApiError {
   ApiError::new(
@@ -24,8 +36,33 @@ fn conflict() -> ApiError {
   .with_hint("请在 Google Cloud 控制台核对防火墙规则")
 }
 
-fn map_write_err(e: ProviderError) -> ApiError {
-  provider(e).with_hint("请在 Google Cloud 控制台核对防火墙规则")
+pub(super) async fn wait_op(
+  client: &Session,
+  op_name: &str,
+  initial: Option<Value>,
+  limit: Duration,
+  progress: &ProgressFn,
+  cancel: &CancellationToken,
+) -> OpOutcome {
+  let waited = tokio::select! {
+    _ = cancel.cancelled() => {
+      return OpOutcome::Unconfirmed("执行被取消，云端操作结果未确认".into());
+    }
+    res = client.wait_operation(
+      "global",
+      op_name,
+      initial,
+      limit,
+      progress.as_ref(),
+    ) => res,
+  };
+  match waited {
+    Ok(()) => OpOutcome::Done,
+    Err(e) if e.code == code::PROVIDER_REJECTED => {
+      OpOutcome::Rejected(e.message)
+    }
+    Err(e) => OpOutcome::Unconfirmed(e.message),
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,33 +74,60 @@ async fn submit_and_wait<F>(
   progress: &ProgressFn,
   cancel: &CancellationToken,
   checkpoint: &impl Fn(rules::Mutation, Option<String>) -> F,
-) -> Result<(), ApiError>
+) -> Result<(), ApplyErr>
 where
   F: Future<Output = Result<(), ApiError>>,
 {
-  let op = op_result.map_err(map_write_err)?;
-  let op_name =
-    gcp::operation_name(&op).map_err(provider)?.to_owned();
+  let op = match op_result {
+    Ok(op) => op,
+    Err(e) if e.code == code::AUTH_FAILED => {
+      return Err(ApplyErr::Denied);
+    }
+    Err(e) if unknown_result(&e) => {
+      return Err(ApplyErr::Uncertain(e.message));
+    }
+    Err(e) => {
+      return Err(ApplyErr::Failed(
+        provider(e)
+          .with_hint("请在 Google Cloud 控制台核对防火墙规则"),
+      ));
+    }
+  };
+  let op_name = gcp::operation_name(&op)
+    .map_err(|e| ApplyErr::Uncertain(e.message))?
+    .to_owned();
   *pending_op = Some(op_name.clone());
-  checkpoint(m.clone(), Some(op_name.clone())).await?;
-  let res = cancellable(cancel, async {
-    client
-      .wait_operation(
-        "global",
-        &op_name,
-        Some(op),
-        OP_TIMEOUT,
-        progress.as_ref(),
-      )
-      .await
-      .map_err(map_write_err)
-  })
-  .await;
-  if res.is_ok() {
-    *pending_op = None;
-    let _ = checkpoint(m.clone(), None).await;
+  if let Err(e) = checkpoint(m.clone(), Some(op_name.clone())).await {
+    return Err(ApplyErr::Uncertain(format!(
+      "已提交云端操作 {op_name}，{}",
+      e.message
+    )));
   }
-  res
+  match wait_op(
+    client,
+    &op_name,
+    Some(op),
+    OP_TIMEOUT,
+    progress,
+    cancel,
+  )
+  .await
+  {
+    OpOutcome::Done => {
+      *pending_op = None;
+      let _ = checkpoint(m.clone(), None).await;
+      Ok(())
+    }
+    OpOutcome::Rejected(msg) => {
+      *pending_op = None;
+      let _ = checkpoint(m.clone(), None).await;
+      Err(ApplyErr::Failed(
+        ApiError::new(ErrorCode::Provider, msg)
+          .with_hint("请在 Google Cloud 控制台核对防火墙规则"),
+      ))
+    }
+    OpOutcome::Unconfirmed(msg) => Err(ApplyErr::Uncertain(msg)),
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -75,7 +139,7 @@ pub(super) async fn apply_mutation<F>(
   progress: &ProgressFn,
   cancel: &CancellationToken,
   checkpoint: impl Fn(rules::Mutation, Option<String>) -> F,
-) -> Result<(), ApiError>
+) -> Result<(), ApplyErr>
 where
   F: Future<Output = Result<(), ApiError>>,
 {
@@ -84,7 +148,9 @@ where
     if let Some(old) = &m.before
       && !m.replace
     {
-      let name = old["name"].as_str().ok_or_else(conflict)?;
+      let name = old["name"]
+        .as_str()
+        .ok_or_else(|| ApplyErr::Failed(conflict()))?;
       let patch = gcp_rules::patch_body(new);
       submit_and_wait(
         client,
@@ -99,17 +165,22 @@ where
       )
       .await?;
       let live = read(client.get_firewall(name))
-        .await?
-        .ok_or_else(conflict)?;
+        .await
+        .map_err(|e| ApplyErr::Uncertain(e.message))?
+        .ok_or_else(|| ApplyErr::Failed(conflict()))?;
       if !gcp_rules::same_content(&live, new, project) {
-        return Err(conflict());
+        return Err(ApplyErr::Failed(conflict()));
       }
       return Ok(());
     }
-    let new_name =
-      new["name"].as_str().ok_or_else(conflict)?.to_owned();
+    let new_name = new["name"]
+      .as_str()
+      .ok_or_else(|| ApplyErr::Failed(conflict()))?
+      .to_owned();
     m.new_id = Some(new_name.clone());
-    checkpoint(m.clone(), None).await?;
+    checkpoint(m.clone(), None)
+      .await
+      .map_err(ApplyErr::Failed)?;
     submit_and_wait(
       client,
       client.create_firewall(new, &request_id(seed, "add")).await,
@@ -121,28 +192,40 @@ where
     )
     .await?;
     let live = read(client.get_firewall(&new_name))
-      .await?
-      .ok_or_else(conflict)?;
+      .await
+      .map_err(|e| ApplyErr::Uncertain(e.message))?
+      .ok_or_else(|| ApplyErr::Failed(conflict()))?;
     if !gcp_rules::same_content(&live, new, project) {
-      return Err(conflict());
+      return Err(ApplyErr::Failed(conflict()));
     }
   }
   if let Some(old) = &m.before {
-    let old_name = old["name"].as_str().ok_or_else(conflict)?;
+    let old_name = old["name"]
+      .as_str()
+      .ok_or_else(|| ApplyErr::Failed(conflict()))?;
     if m.replace {
-      let live_old = read(client.get_firewall(old_name)).await?;
-      let new_name = m.new_id.as_deref().ok_or_else(conflict)?;
-      let live_new = read(client.get_firewall(new_name)).await?;
+      let live_old = read(client.get_firewall(old_name))
+        .await
+        .map_err(ApplyErr::Failed)?;
+      let new_name = m
+        .new_id
+        .as_deref()
+        .ok_or_else(|| ApplyErr::Failed(conflict()))?;
+      let live_new = read(client.get_firewall(new_name))
+        .await
+        .map_err(ApplyErr::Failed)?;
       if live_old
         .as_ref()
         .is_none_or(|v| !gcp_rules::same_content(v, old, project))
         || live_new.is_none()
       {
-        return Err(conflict());
+        return Err(ApplyErr::Failed(conflict()));
       }
     }
     m.removing = true;
-    checkpoint(m.clone(), None).await?;
+    checkpoint(m.clone(), None)
+      .await
+      .map_err(ApplyErr::Failed)?;
     submit_and_wait(
       client,
       client
@@ -155,8 +238,12 @@ where
       &checkpoint,
     )
     .await?;
-    if read(client.get_firewall(old_name)).await?.is_some() {
-      return Err(conflict());
+    if read(client.get_firewall(old_name))
+      .await
+      .map_err(|e| ApplyErr::Uncertain(e.message))?
+      .is_some()
+    {
+      return Err(ApplyErr::Failed(conflict()));
     }
   }
   Ok(())
@@ -245,6 +332,12 @@ pub(super) async fn rollback_mutation(
         )
         .await
         .map_err(provider)?;
+      let live = read(client.get_firewall(old_name))
+        .await?
+        .ok_or_else(conflict)?;
+      if !gcp_rules::same_content(&live, &restore, project) {
+        return Err(conflict());
+      }
       return Ok(());
     }
     if m.removing {
@@ -272,6 +365,12 @@ pub(super) async fn rollback_mutation(
             )
             .await
             .map_err(provider)?;
+          let live = read(client.get_firewall(old_name))
+            .await?
+            .ok_or_else(conflict)?;
+          if !gcp_rules::same_content(&live, &restore, project) {
+            return Err(conflict());
+          }
         }
       }
     }
@@ -302,6 +401,9 @@ pub(super) async fn rollback_mutation(
       )
       .await
       .map_err(provider)?;
+    if read(client.get_firewall(new_name)).await?.is_some() {
+      return Err(conflict());
+    }
   }
   Ok(())
 }

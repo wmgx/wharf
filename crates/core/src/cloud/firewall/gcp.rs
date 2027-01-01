@@ -114,8 +114,6 @@ pub(super) async fn inventory(
 ) -> Result<Value, ApiError> {
   let (_, nic_fws) = read(client.instance_firewalls(id)).await?;
   let writable = connect::gcp_firewall_writable(client).await?;
-  let power_level =
-    connect::gcp_power_level(client).await.unwrap_or("read");
   let vpcs = collect_vpc_groups(&id.project, &nic_fws)?;
   let mut items = Vec::new();
   let mut all_policies = Vec::new();
@@ -164,7 +162,7 @@ pub(super) async fn inventory(
     "priority_default": 1000,
     "observations": watches,
   });
-  if !writable && power_level == "manage" {
+  if !writable {
     out["write_blocked"] = json!("防火墙只读");
   }
   Ok(out)
@@ -418,9 +416,13 @@ pub(super) async fn analyze(
       crit,
       gcp_rules::fingerprint(&peer_rules, &peer_policies),
     ]));
-    let before =
-      Firewall::parse(to_interfaces(fws, &id.project, None, None));
-    let after = Firewall::parse(to_interfaces(
+    let before = Firewall::parse_for_change(to_interfaces(
+      fws,
+      &id.project,
+      None,
+      None,
+    ));
+    let after = Firewall::parse_for_change(to_interfaces(
       fws,
       &id.project,
       Some(&u.group),

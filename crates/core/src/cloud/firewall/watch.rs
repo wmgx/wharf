@@ -207,9 +207,13 @@ pub(super) async fn idle(
 }
 
 fn view(r: &Record) -> Value {
-  json!({"run_id":r.run,"server":r.update.server,"group":choice(&r.update.group,None),
+  let mut v = json!({"run_id":r.run,"server":r.update.server,"group":choice(&r.update.group,None),
     "watching":r.stage==Stage::Watching,"deadline":r.deadline,
-    "remaining":(r.deadline-db::now_ms()).max(0)/1000})
+    "remaining":(r.deadline-db::now_ms()).max(0)/1000});
+  if let Some(op) = &r.pending_op {
+    v["pending_op"] = json!(op);
+  }
+  v
 }
 
 pub(super) async fn active(
@@ -414,6 +418,95 @@ fn denied(e: &ApiError) -> bool {
   })
 }
 
+async fn open_gcp_retry(
+  s: &AppState,
+  r: &Record,
+  cancel: &CancellationToken,
+) -> Result<wharf_providers::gcp::Session, ApiError> {
+  #[cfg(test)]
+  let (retry_delay, open_limit) =
+    (Duration::from_millis(20), Duration::from_secs(2));
+  #[cfg(not(test))]
+  let (retry_delay, open_limit) =
+    (Duration::from_secs(5), Duration::from_secs(60));
+  tokio::time::timeout(
+    open_limit,
+    cancellable(cancel, async {
+      loop {
+        match open_gcp_for_record(s, r).await {
+          Ok(client) => return Ok(client),
+          Err(e)
+            if matches!(
+              e.code,
+              ErrorCode::Provider | ErrorCode::Timeout
+            ) =>
+          {
+            tokio::time::sleep(retry_delay).await;
+          }
+          Err(e) => return Err(e),
+        }
+      }
+    }),
+  )
+  .await
+  .map_err(|_| {
+    ApiError::new(ErrorCode::Timeout, "重连 Google Cloud 超时")
+  })?
+}
+
+async fn unconfirmed(
+  s: &AppState,
+  r: &Record,
+  reason: &str,
+  progress: &ProgressFn,
+) -> ApiError {
+  // 保留 pending_op 与现场记录，严禁在结果未确认前清空或误报“已回滚”。
+  let _ = store(s, r.clone()).await;
+  let u = &r.update;
+  let mut cmds =
+    vec![format!("wharf server firewall {} list --json", u.server)];
+  if let InstanceId::Google(id) = &u.instance {
+    if let Some(op) = &r.pending_op {
+      cmds.push(format!(
+        "gcloud compute operations describe {op} --global --project={}",
+        id.project
+      ));
+    }
+    cmds.push(format!(
+      "gcloud compute firewall-rules list --project={}",
+      id.project
+    ));
+  }
+  let verify = cmds.join(" ；或运行 ");
+  let op_part = r
+    .pending_op
+    .as_deref()
+    .map(|op| format!("（操作 {op}）"))
+    .unwrap_or_default();
+  let msg = format!(
+    "云端状态未确认{op_part} · {reason}。未判定为已回滚，请先运行只读核对：{verify}"
+  );
+  progress(msg.clone());
+  if !s.is_safe_mode() {
+    crate::notify::deliver(
+      s,
+      &crate::notify::Event {
+        title: "防火墙变更云端状态未确认".into(),
+        body: msg.clone(),
+      },
+    )
+    .await;
+  }
+  ApiError::new(ErrorCode::Provider, msg)
+    .with_hint(format!("请先只读核对：{verify}"))
+    .with_details(json!({
+      "unconfirmed": true,
+      "pending_op": r.pending_op,
+      "server": u.server,
+      "verify_command": verify,
+    }))
+}
+
 async fn rollback(
   s: &AppState,
   r: &Record,
@@ -427,6 +520,43 @@ async fn rollback(
     Some(RollbackClient::Google(c)) => (None, Some(c)),
     None => (None, None),
   };
+  // Google 异步操作未确认终态前，不得进入 rollback_mutation，避免误读旧态并误报“已回滚”。
+  if matches!(&u.instance, InstanceId::Google(_))
+    && let Some(op_name) = r.pending_op.as_deref()
+  {
+    let client = match &gcp_client {
+      Some(c) => c,
+      None => match open_gcp_for_record(s, r).await {
+        Ok(c) => gcp_client.insert(c),
+        Err(e) => {
+          return Err(
+            unconfirmed(
+              s,
+              r,
+              &format!("{reason} · {}", e.message),
+              progress,
+            )
+            .await,
+          );
+        }
+      },
+    };
+    let waited = gcp_exec::wait_op(
+      client,
+      op_name,
+      None,
+      Duration::from_secs(60),
+      progress,
+      &CancellationToken::new(),
+    )
+    .await;
+    if let gcp_exec::OpOutcome::Unconfirmed(msg) = waited {
+      return Err(
+        unconfirmed(s, r, &format!("{reason} · {msg}"), progress)
+          .await,
+      );
+    }
+  }
   let mut last = String::new();
   for n in 1..=3 {
     progress(format!("正在撤回（{n}/3）· {reason}"));
@@ -449,17 +579,6 @@ async fn rollback(
               gcp_client.insert(open_gcp_for_record(s, r).await?)
             }
           };
-          if let Some(op_name) = r.pending_op.as_deref() {
-            let _ = client
-              .wait_operation(
-                "global",
-                op_name,
-                None,
-                Duration::from_secs(60),
-                progress.as_ref(),
-              )
-              .await;
-          }
           gcp_exec::rollback_mutation(
             client,
             &u.mutation,
@@ -828,7 +947,12 @@ async fn run_gcp(
   r.pending_op = pending_op;
   r.deadline = db::now_ms() + WINDOW;
   r.stage = match result {
-    Err(e) if denied(&e) => {
+    Err(gcp_exec::ApplyErr::Uncertain(msg)) => {
+      r.stage = Stage::Writing;
+      return Err(unconfirmed(s, &r, &msg, &progress).await);
+    }
+    Err(gcp_exec::ApplyErr::Denied) => {
+      r.pending_op = None;
       let level =
         connect::gcp_power_level(&client).await.unwrap_or("read");
       let err = connect::gcp_firewall_denied(
@@ -850,12 +974,22 @@ async fn run_gcp(
       }
       return Err(err);
     }
-    Err(e) => Stage::Revert(e.message),
+    Err(gcp_exec::ApplyErr::Failed(e)) => {
+      r.pending_op = None;
+      Stage::Revert(e.message)
+    }
     Ok(()) if cancel.is_cancelled() => {
+      r.pending_op = None;
       Stage::Revert("执行被取消".into())
     }
-    Ok(()) if u.lockout => Stage::Watching,
-    Ok(()) => Stage::Keep,
+    Ok(()) if u.lockout => {
+      r.pending_op = None;
+      Stage::Watching
+    }
+    Ok(()) => {
+      r.pending_op = None;
+      Stage::Keep
+    }
   };
   if let Err(e) = store(s, r.clone()).await {
     r.stage = Stage::Revert(e.message);
@@ -877,54 +1011,102 @@ pub(crate) async fn resume(
     s.locks.lock_key("cloud.firewall", &r.update.group).await;
   progress("控制面恢复，继续核对防火墙变更".into());
   if r.stage == Stage::Writing {
-    let u = &r.update;
-    let applied = match &u.instance {
-      InstanceId::Aliyun(id) => {
-        async {
-          let client = direct(s, &r).await?;
-          let (_, live) = client
-            .ingress(&id.region, &u.group)
-            .await
-            .map_err(provider)?;
-          Ok::<_, ApiError>(u.mutation.applied(&live, &r.seed))
-        }
-        .await
-      }
-      InstanceId::Google(_) => {
-        async {
-          let client = open_gcp_for_record(s, &r).await?;
-          if let Some(op_name) = r.pending_op.as_deref() {
-            let _ = cancellable(cancel, async {
-              client
-                .wait_operation(
-                  "global",
-                  op_name,
-                  None,
-                  gcp_exec::OP_TIMEOUT,
-                  progress.as_ref(),
-                )
-                .await
-                .map_err(provider)
-            })
-            .await;
-          }
-          gcp_exec::applied(&client, &u.mutation).await
-        }
-        .await
-      }
+    let aliyun_id = match &r.update.instance {
+      InstanceId::Aliyun(id) => Some(id.clone()),
+      InstanceId::Google(_) => None,
     };
-    r.pending_op = None;
-    r.stage = if matches!(applied, Ok(true)) {
-      r.deadline = db::now_ms() + WINDOW;
-      if u.lockout {
-        Stage::Watching
+    if let Some(id) = aliyun_id {
+      let applied = async {
+        let client = direct(s, &r).await?;
+        let (_, live) = client
+          .ingress(&id.region, &r.update.group)
+          .await
+          .map_err(provider)?;
+        Ok::<_, ApiError>(r.update.mutation.applied(&live, &r.seed))
+      }
+      .await;
+      r.stage = if matches!(applied, Ok(true)) {
+        r.deadline = db::now_ms() + WINDOW;
+        if r.update.lockout {
+          Stage::Watching
+        } else {
+          Stage::Keep
+        }
       } else {
-        Stage::Keep
-      }
+        Stage::Revert("控制面中断，写入未确认".into())
+      };
+      store(s, r.clone()).await?;
     } else {
-      Stage::Revert("控制面中断，写入未确认".into())
-    };
-    store(s, r.clone()).await?;
+      let client = match open_gcp_retry(s, &r, cancel).await {
+        Ok(client) => client,
+        Err(e) => {
+          return Err(
+            unconfirmed(s, &r, &e.message, &progress).await,
+          );
+        }
+      };
+      let confirmed_op = if let Some(op_name) = r.pending_op.clone() {
+        match gcp_exec::wait_op(
+          &client,
+          &op_name,
+          None,
+          gcp_exec::OP_TIMEOUT,
+          &progress,
+          cancel,
+        )
+        .await
+        {
+          gcp_exec::OpOutcome::Unconfirmed(msg) => {
+            return Err(unconfirmed(s, &r, &msg, &progress).await);
+          }
+          gcp_exec::OpOutcome::Done => {
+            r.pending_op = None;
+            store(s, r.clone()).await?;
+            Some(None)
+          }
+          gcp_exec::OpOutcome::Rejected(msg) => {
+            r.pending_op = None;
+            store(s, r.clone()).await?;
+            Some(Some(msg))
+          }
+        }
+      } else {
+        None
+      };
+      let applied =
+        match gcp_exec::applied(&client, &r.update.mutation).await {
+          Ok(v) => v,
+          Err(e) => {
+            return Err(
+              unconfirmed(s, &r, &e.message, &progress).await,
+            );
+          }
+        };
+      if applied {
+        r.deadline = db::now_ms() + WINDOW;
+        r.stage = if r.update.lockout {
+          Stage::Watching
+        } else {
+          Stage::Keep
+        };
+      } else if let Some(rejected) = confirmed_op {
+        r.stage = Stage::Revert(match rejected {
+          Some(msg) => format!("云端操作失败：{msg}"),
+          None => "控制面中断，写入未完成".into(),
+        });
+      } else {
+        return Err(
+          unconfirmed(
+            s,
+            &r,
+            "控制面在写入阶段中断且未记录操作编号，无法确认云端是否仍有在途变更",
+            &progress,
+          )
+          .await,
+        );
+      }
+      store(s, r.clone()).await?;
+    }
   }
   if r.stage == Stage::Watching {
     // 等待启动时 Agent 重新注册；即使已过期也必须执行一次完整的新连接检查。

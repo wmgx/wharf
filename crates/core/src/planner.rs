@@ -1975,7 +1975,7 @@ pub(crate) async fn plan_server_dns(
   let snap = snapshot::load(&state.db).await?;
   let world = &snap.world;
   let net = snap.net(world);
-  let route_hosts: BTreeSet<String> = world
+  let mut route_hosts: BTreeSet<String> = world
     .routes
     .iter()
     .filter(|(host, row)| {
@@ -1992,6 +1992,18 @@ pub(crate) async fn plan_server_dns(
     })
     .map(|(host, _)| host.clone())
     .collect();
+  route_hosts.extend(
+    world
+      .layer4_tls_hosts()
+      .filter(|(_, gw)| {
+        world.gateways.get(*gw).is_some_and(|g| {
+          g.spec.server == server
+            && g.spec.kind
+              != wharf_api_types::spec::GatewayKind::CloudflareTunnel
+        })
+      })
+      .map(|(host, _)| host.to_owned()),
+  );
   let dns_ids: BTreeSet<String> = world
     .dns_records
     .iter()

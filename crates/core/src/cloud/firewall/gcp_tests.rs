@@ -4,9 +4,12 @@ use crate::{
   db, snapshot,
   world::{ServerRow, World},
 };
-use std::sync::{
-  Arc, Mutex,
-  atomic::{AtomicUsize, Ordering},
+use std::{
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
@@ -21,6 +24,49 @@ struct FakeGcpState {
   rules: BTreeMap<String, Value>,
   policies: Vec<Value>,
   writes: Vec<(String, String)>,
+  patch_bodies: Vec<(String, Value)>,
+  post_503_delayed: bool,
+  op_404: Option<String>,
+}
+
+impl FakeGcpState {
+  fn new(
+    permissions: Vec<String>,
+    rules: BTreeMap<String, Value>,
+    policies: Vec<Value>,
+  ) -> Self {
+    Self {
+      permissions,
+      rules,
+      policies,
+      writes: vec![],
+      patch_bodies: vec![],
+      post_503_delayed: false,
+      op_404: None,
+    }
+  }
+}
+
+fn gce_defaults(mut rule: Value) -> Value {
+  if let Some(obj) = rule.as_object_mut() {
+    obj
+      .entry("kind")
+      .or_insert_with(|| json!("compute#firewall"));
+    obj.entry("id").or_insert_with(|| json!("9001"));
+    if let Some(name) =
+      obj.get("name").and_then(Value::as_str).map(str::to_owned)
+    {
+      obj.entry("selfLink").or_insert_with(|| {
+        json!(format!(
+          "https://www.googleapis.com/compute/v1/projects/proj-a/global/firewalls/{name}"
+        ))
+      });
+    }
+    obj
+      .entry("logConfig")
+      .or_insert_with(|| json!({"enable": false}));
+  }
+  rule
 }
 
 fn vm_json(id: &str, name: &str, ip: &str, tags: &[&str]) -> Value {
@@ -112,6 +158,7 @@ async fn setup_two_gcp_servers(state: &AppState) {
 async fn start_fake_gcp(
   store: Arc<Mutex<FakeGcpState>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
+  let store_delay = store.clone();
   serve_fake(move |method, path, body| {
     let mut g = store.lock().unwrap();
     if path.contains(":testIamPermissions") {
@@ -157,6 +204,9 @@ async fn start_fake_gcp(
     }
     if method == "GET" && path.contains("/global/operations/") {
       let op = path.rsplit('/').next().unwrap_or("op");
+      if g.op_404.as_deref() == Some(op) {
+        return (404, json!({}));
+      }
       return (200, json!({"name": op, "status": "DONE"}));
     }
     if let Some(after) = path.split("/global/firewalls").nth(1) {
@@ -171,8 +221,21 @@ async fn start_fake_gcp(
         }
         ("POST", None) => {
           let name = body["name"].as_str().unwrap().to_owned();
+          let stored = gce_defaults(body);
           g.writes.push(("POST".into(), name.clone()));
-          g.rules.insert(name.clone(), body);
+          if g.post_503_delayed {
+            let st = store_delay.clone();
+            let delayed_name = name.clone();
+            tokio::spawn(async move {
+              tokio::time::sleep(Duration::from_millis(60)).await;
+              st.lock().unwrap().rules.insert(delayed_name, stored);
+            });
+            return (
+              503,
+              json!({"error": {"message": "backend timeout"}}),
+            );
+          }
+          g.rules.insert(name.clone(), stored);
           return (
             200,
             json!({"name": format!("op-add-{name}"), "status": "RUNNING"}),
@@ -180,6 +243,7 @@ async fn start_fake_gcp(
         }
         ("PATCH", Some(name)) => {
           g.writes.push(("PATCH".into(), name.into()));
+          g.patch_bodies.push((name.into(), body.clone()));
           if let Some(existing) = g.rules.get_mut(name)
             && let (Some(dst), Some(src)) =
               (existing.as_object_mut(), body.as_object())
@@ -210,7 +274,7 @@ async fn start_fake_gcp(
 }
 
 fn base_http_rule() -> Value {
-  json!({
+  gce_defaults(json!({
     "name": "allow-http",
     "network": "projects/proj-a/global/networks/default",
     "direction": "INGRESS",
@@ -220,16 +284,16 @@ fn base_http_rule() -> Value {
     "sourceRanges": ["0.0.0.0/0"],
     "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}],
     "targetTags": ["web"]
-  })
+  }))
 }
 
 #[tokio::test]
 async fn gcp_firewall_policy_readonly_and_permission_denied() {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
-  let store = Arc::new(Mutex::new(FakeGcpState {
-    permissions: vec!["compute.instances.get".into()],
-    rules: BTreeMap::from([("allow-http".into(), base_http_rule())]),
-    policies: vec![json!({
+  let store = Arc::new(Mutex::new(FakeGcpState::new(
+    vec!["compute.instances.get".into()],
+    BTreeMap::from([("allow-http".into(), base_http_rule())]),
+    vec![json!({
       "name": "organizations/1/firewallPolicies/org-pol",
       "shortName": "org-pol",
       "type": "HIERARCHY",
@@ -241,16 +305,16 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
         "match": {"srcIpRanges": ["203.0.113.0/24"], "layer4Configs": [{"ipProtocol": "tcp", "ports": ["443"]}]}
       }]
     })],
-    writes: vec![],
-  }));
+  )));
   let (base, handle) = start_fake_gcp(store.clone()).await;
   let _ep = EndpointGuard::set(base);
   let state = crate::rules::tests::test_state();
   setup_two_gcp_servers(&state).await;
 
-  // 1. 只读列表展示 VPC 规则与只读组织策略。
+  // 1. 只读列表展示 VPC 规则与只读组织策略，且无写权限时标记防火墙只读。
   let listed = super::super::inventory(&state, "s1").await.unwrap();
   assert_eq!(listed["level"], "read");
+  assert_eq!(listed["write_blocked"], "防火墙只读");
   let groups = listed["groups"].as_array().unwrap();
   assert_eq!(groups.len(), 2);
   assert_eq!(groups[1]["readonly"], true);
@@ -262,7 +326,7 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
       .is_some_and(|s| s.contains("只读"))
   );
 
-  // 2. 权限不足拒绝写入并返回缺失权限与重新授权命令。
+  // 2. 权限不足拒绝写入并返回缺失权限与准确提示（不得诱导执行无效的 --level manage）。
   let err = super::super::plan(
     &state,
     CloudPlan {
@@ -287,8 +351,13 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
   .unwrap();
   assert_eq!(err.code, ErrorCode::Forbidden);
   assert!(err.hint.as_deref().is_some_and(|h| {
-    h.contains("wharf ops account connect gcp --server s1")
+    h.contains("roles/compute.securityAdmin")
+      && !h.contains("--level manage")
   }));
+  assert_eq!(
+    err.details.as_ref().unwrap()["required_level"],
+    "firewall"
+  );
 
   // 3. 即使有防火墙写权限，也不允许修改组织/文件夹策略。
   store.lock().unwrap().permissions =
@@ -321,15 +390,14 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
 async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
  {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
-  let store = Arc::new(Mutex::new(FakeGcpState {
-    permissions: connect::GCP_FIREWALL_WRITE_PERMS
+  let store = Arc::new(Mutex::new(FakeGcpState::new(
+    connect::GCP_FIREWALL_WRITE_PERMS
       .iter()
       .map(|s| (*s).to_owned())
       .collect(),
-    rules: BTreeMap::from([("allow-http".into(), base_http_rule())]),
-    policies: vec![],
-    writes: vec![],
-  }));
+    BTreeMap::from([("allow-http".into(), base_http_rule())]),
+    vec![],
+  )));
   let (base, handle) = start_fake_gcp(store.clone()).await;
   let _ep = EndpointGuard::set(base);
   let state = crate::rules::tests::test_state();
@@ -346,7 +414,7 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
     Ok(json!(vec![n == 0; targets.len()]))
   });
 
-  // 1. 规则影响多台实例：列出已知服务器并标 lockout 要求二次确认。
+  // 1. 规则影响多台实例：列出已知服务器、标 lockout，且非 /0 deny 能正确反映“开放 → 部分开放”。
   let plan_req = || CloudPlan {
     cloud: CloudAction::Firewall {
       server: "s1".into(),
@@ -376,6 +444,13 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
       .iter()
       .any(|w| w.contains("s1") && w.contains("s2"))
   );
+  assert!(
+    stale_plan
+      .plan
+      .warnings
+      .iter()
+      .any(|w| w.contains("ipv4 tcp/80 开放 → 部分开放"))
+  );
 
   // 2. 并发指纹冲突：云端规则变化后拒绝写入。
   store.lock().unwrap().rules.get_mut("allow-http").unwrap()["priority"] =
@@ -402,7 +477,7 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
   assert_eq!(conflict.code, ErrorCode::PlanStale);
   assert!(store.lock().unwrap().writes.is_empty());
 
-  // 3. 重新预览并执行：观察期新连接失联后自动撤回，恢复原规则集。
+  // 3. 重新预览并执行：假服务端返回默认 logConfig:{"enable":false}，仍须比对成功并在失联后完整回滚。
   let fresh_plan =
     super::super::plan(&state, plan_req()).await.unwrap();
   let Step::Cloud { operation } = &fresh_plan.steps[0].step else {
@@ -484,3 +559,6 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
 
   handle.abort();
 }
+
+#[path = "gcp_edge_tests.rs"]
+mod edge_tests;

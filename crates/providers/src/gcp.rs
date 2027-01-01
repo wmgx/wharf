@@ -385,17 +385,6 @@ impl Session {
     })
   }
 
-  pub fn into_direct(&self) -> Result<Self> {
-    let http = Http::direct(Duration::from_secs(20))
-      .map_err(|e| network(&e, false))?;
-    Ok(Self {
-      project: self.project.clone(),
-      bearer: self.bearer.clone(),
-      http,
-      api_base: self.api_base.clone(),
-    })
-  }
-
   async fn request(
     &self,
     method: Method,
@@ -707,6 +696,7 @@ impl Session {
     progress(format!("Google Cloud 操作 {scope}/{op}"));
     let path = format!("{scope}/operations/{op}");
     let mut operation = initial;
+    let mut not_found = 0u8;
     let poll = async {
       loop {
         if let Some(current) = &operation {
@@ -717,8 +707,22 @@ impl Session {
         }
         // 查询失败时只重读同一操作，避免把短暂断网当作云端执行失败。
         match self.request(Method::GET, &path, &[], None).await {
-          Ok(Some(value)) => operation = Some(value),
-          Ok(None) => tokio::time::sleep(interval).await,
+          Ok(Some(value)) => {
+            not_found = 0;
+            operation = Some(value);
+          }
+          Ok(None) => {
+            not_found += 1;
+            if not_found >= 3 {
+              return Err(Error::new(
+                code::PROVIDER_UNAVAILABLE,
+                format!(
+                  "无法查询 Google Cloud 操作 {op}（HTTP 404），请核对云端状态"
+                ),
+              ));
+            }
+            tokio::time::sleep(interval).await;
+          }
           Err(e) if e.code == code::AUTH_FAILED => return Err(e),
           Err(e)
             if matches!(

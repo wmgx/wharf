@@ -26,8 +26,12 @@ pub(crate) fn changed(
   old: IpAddr,
   new: IpAddr,
 ) {
-  // 换绑在独占锁内负责预验、修改和恢复，忽略这段时间的中间地址。
-  if old == new || !is_public(new) || state.locks.global_held() {
+  // 换绑和该机电源操作期间忽略中间地址，避免抢跑自动修改 DNS。
+  if old == new
+    || !is_public(new)
+    || state.locks.global_held()
+    || state.locks.key_locked("power", &server)
+  {
     return;
   }
   tokio::spawn(async move {
