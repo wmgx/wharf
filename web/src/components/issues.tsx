@@ -78,6 +78,7 @@ export function issueDestination({ code, subject }: Issue) {
     return { path: "/network", label: "查看网络" };
   }
   const name = encodeURIComponent(subject?.name ?? "");
+  if (code === "aliyun_auth_invalid") return { path: `/security?tab=external-creds&account=${name}`, label: "查看阿里云账号" };
   switch (subject?.kind) {
     case "server": {
       const path = `/servers/${name}`;

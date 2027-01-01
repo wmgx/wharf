@@ -3657,6 +3657,8 @@ async fn remove_account(
   }
   let _ = snapshot::sync_runtime(&s.db).await;
   if removed > 0 && aliyun {
+    crate::rules::lifecycle::clear(&s, "aliyun_auth_invalid", &name)
+      .await;
     return Ok(Json(
       json!({"removed":true, "warning":"阿里云授权需另外在 Cloud Shell 运行撤销命令清除"}),
     ));

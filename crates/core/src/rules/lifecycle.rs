@@ -355,6 +355,9 @@ pub(crate) async fn reconcile_world(
       "link_loss" => pair(&|name| world.servers.contains_key(name)),
       "tailnet_relay" => pair(&|name| tailnet.contains_key(name)),
       "tailnet_key_expiring" => oauth && server(),
+      "aliyun_auth_invalid" => {
+        snap.aliyun_accounts.values().any(|name| name == subject)
+      }
       "vendor_token_invalid" => {
         crate::vendor_checks::active_account(&snap, subject)
       }

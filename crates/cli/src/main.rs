@@ -2813,7 +2813,7 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的 Google Cloud 服务器。
     #[arg(long)]
     server: String,
-    /// read 只看，manage 还可买机器和更换公网 IP。
+    /// read 只读，manage 还可买机器和更换公网 IP。
     #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
     level: String,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。

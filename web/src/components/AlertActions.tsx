@@ -105,6 +105,7 @@ export function alertDestination(
   ) {
     return "/network";
   }
+  if (rule === "aliyun_auth_invalid") return `/security?tab=external-creds&account=${name}`;
   if (rule === "vendor_token_invalid" || rule === "edge_quota") {
     return "/security?tab=external-creds";
   }

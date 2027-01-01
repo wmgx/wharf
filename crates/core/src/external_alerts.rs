@@ -62,6 +62,19 @@ pub(super) const INCIDENT: Rule = Rule {
   ..BINARY
 };
 
+pub(super) const ALIYUN: Rule = Rule {
+  id: "aliyun_auth_invalid",
+  name: "阿里云授权失效",
+  metric: "aliyun.invalid",
+  for_n: 2,
+  recover: Some(0.5),
+  default_level: VENDOR.default_level,
+  key: |s| format!("aliyun.invalid.{s}"),
+  fire: |c| ev("阿里云授权失效".into(), c.detail.into()),
+  ok: |c| ev("阿里云授权已恢复".into(), c.detail.into()),
+  ..BINARY
+};
+
 pub(super) const VENDOR: Rule = Rule {
   id: "vendor_token_invalid",
   name: "厂商账号不可用",

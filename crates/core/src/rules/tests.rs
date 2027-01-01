@@ -1088,6 +1088,17 @@ async fn controlled_operation_suppresses_only_matching_transient_samples()
   assert!(firing_since("port_down", "web").is_some());
 }
 
+#[test]
+fn aliyun_requires_two_rejections_and_recovers_on_success() {
+  let r = rule("aliyun_auth_invalid");
+  let state =
+    |points: &[f64]| judge(r, r.threshold, r.for_n, &v(points));
+  assert!(matches!(state(&[1.0, 0.5, 1.0]), Verdict::Hold));
+  assert!(matches!(state(&[1.0, 1.0]), Verdict::Fire));
+  assert!(matches!(state(&[1.0, 1.0, 0.5]), Verdict::Hold));
+  assert!(matches!(state(&[1.0, 1.0, 0.0]), Verdict::Recover));
+}
+
 #[tokio::test]
 async fn vendor_oauth_delete_clears_without_fake_recovery_and_external_issues()
  {
