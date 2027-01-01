@@ -243,12 +243,16 @@ pub(crate) async fn connect(
   tokio::time::timeout_at(deadline, async {
     let id = identity(&s, &req.server).await?;
     audit.set_detail(format!("检测阿里云授权 {}", id.account_id));
-    let token = json!({"type":"wharf_federation","account_id":id.account_id,"region":id.region}).to_string();
+    let token = json!({
+      "type":"wharf_federation", "account_id":id.account_id, "region":id.region
+    }).to_string();
     let inventory = match inspect(&s, &token).await {
       Ok(inventory) => inventory,
       Err(e) => return connect::waiting(e),
     };
-    let matches = linked(&s, &id.account_id, &id.region, &inventory.instances).await?;
+    let matches = linked(
+      &s, &id.account_id, &id.region, &inventory.instances,
+    ).await?;
     let row = save(&s, req, id, token, &matches, deadline).await?;
     audit.set_detail(format!("关联阿里云账号 {} read", row.name));
     let mut result = json!(account_view(&row));
@@ -256,7 +260,9 @@ pub(crate) async fn connect(
     result["level"] = json!("read");
     result["linked"] = json!(matches.len());
     result["extra_policies"] = json!(inventory.extra_policies);
-    tokio::spawn(async move { crate::log_redact::refresh(&s.db).await });
+    tokio::spawn(async move {
+      crate::log_redact::refresh(&s.db).await;
+    });
     Ok(Json(result))
   }).await.map_err(|_| timeout())?
 }
@@ -301,6 +307,12 @@ mod tests {
     for typ in ["JWT", "at+jwt"] {
       assert!(oidc::verify(&token, issuer, 101, typ).is_none());
     }
+    let raw = json!({
+      "OIDCToken":token, "AccessKeyId":"fixture-id",
+      "AccessKeySecret":"fixture-secret", "SecurityToken":"fixture-sts"
+    }).to_string();
+    let masked = crate::log_redact::redact_text(&raw);
+    assert!(!masked.contains("fixture-") && !masked.contains(&token));
     let (mut parts, _) = Request::builder()
       .uri("/api/accounts")
       .header("authorization", format!("Bearer {token}"))
