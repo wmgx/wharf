@@ -561,12 +561,16 @@ impl ServiceRoles {
           content: Some(content),
           ..
         } => {
-          match crate::host_access::compose_published_ports(content) {
-            Ok(ports) => ports.iter().any(|p| {
-              p.udp || !http_host_ports.contains(&p.host_port)
-            }),
-            Err(_) => true,
-          }
+          // host 网络的端口不写在 Compose 里，无法判断是否有非 HTTP 入口。
+          crate::host_access::compose_has_host_network(content)
+            || match crate::host_access::compose_published_ports(
+              content,
+            ) {
+              Ok(ports) => ports.iter().any(|p| {
+                p.udp || !http_host_ports.contains(&p.host_port)
+              }),
+              Err(_) => true,
+            }
         }
         _ => false,
       };

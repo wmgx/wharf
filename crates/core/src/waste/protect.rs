@@ -258,7 +258,13 @@ pub(super) fn collect_snapshot_images(
             out.insert_build_prefix(srv, prefix.clone());
           }
         }
-        Source::Compose { .. } => {}
+        source @ Source::Compose { .. } => {
+          for img in crate::pins::images(source) {
+            for srv in &servers {
+              out.insert_tag(srv, &img);
+            }
+          }
+        }
       }
     }
 
