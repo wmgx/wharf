@@ -34,6 +34,7 @@ use crate::{
 
 #[path = "report/summary.rs"]
 mod summary;
+pub(crate) use summary::fmt_bytes;
 
 const DAY_MS: i64 = 24 * HOUR_MS;
 /// 单次报告最多扫描的数据点数，防止全量扫表拖慢控制面。

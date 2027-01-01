@@ -15,7 +15,7 @@ export function reachText(reach?: string | null) {
   if (reach === "open") return "公网可达";
   if (reach === "limited") return "部分来源可连";
   if (reach === "closed") return "公网连不到";
-  return "公网可达性未知";
+  return reach ? "读不到云防火墙" : "";
 }
 
 export function useExposures(servers: string[]) {
