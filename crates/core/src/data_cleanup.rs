@@ -669,7 +669,7 @@ pub async fn issues(
   }
   Ok(grouped.into_iter().map(|((kind, name), (count, bytes, blocked))| Issue {
     code: "stale_cleanup_data".into(), level: IssueLevel::Warn,
-    title: format!("{name} 有 {count} 项超期留底{}{}", bytes.map_or_else(|| "（大小待统计）".into(), |bytes| format!("（约 {bytes} 字节）")), if blocked { "，存在清理阻拦" } else { "" }),
+    title: format!("{name} 有 {count} 项超期留底{}{}", bytes.map_or_else(|| "（大小待统计）".into(), |bytes| format!("（约 {}）", crate::report::fmt_bytes(bytes as f64))), if blocked { "，存在清理阻拦" } else { "" }),
     subject: Some(IssueSubject { kind: kind.into(), name }),
     hint: Some("wharf data cleanup 查看清单，wharf data cleanup --expired --apply 清理到期项".into()),
     ack: None, alert: None,

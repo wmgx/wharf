@@ -152,6 +152,11 @@ impl Seen {
 
   fn issue(&self, now: i64) -> Issue {
     let hours = (now - self.first_seen) / HOUR;
+    let age = if hours < 48 {
+      format!("{hours} 小时")
+    } else {
+      format!("{} 天", hours / 24)
+    };
     let server = &self.server;
     let kind = &self.kind;
     let name = format!("'{}'", self.name.replace('\'', "'\\''"));
@@ -163,7 +168,7 @@ impl Seen {
         name: server.clone(),
       }),
       title: format!(
-        "{server} 上的 {} 已出现 {hours} 小时，尚未纳管",
+        "{server} 上的 {} 已出现 {age}，尚未纳管",
         self.name
       ),
       hint: Some(format!(

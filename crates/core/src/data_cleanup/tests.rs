@@ -573,7 +573,7 @@ async fn stale_cleanup_status_uses_measured_record_and_archive_sizes()
   assert_eq!(
     titles,
     [
-      "app 有 3 项超期留底（约 650 字节）",
+      "app 有 3 项超期留底（约 650 B）",
       "other 有 1 项超期留底（大小待统计）"
     ]
   );
