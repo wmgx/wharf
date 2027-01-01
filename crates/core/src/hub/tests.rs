@@ -78,6 +78,7 @@ fn old_hello_has_no_host_shell_capability() {
     frpc_reload,
     exec_guard_v1,
     task_data_files,
+    task_data_sync,
     ..
   } = hello
   else {
@@ -135,6 +136,7 @@ fn old_hello_has_no_host_shell_capability() {
   assert!(!gateway_probe && !frpc_reload);
   assert!(!exec_guard_v1);
   assert!(!task_data_files);
+  assert!(!task_data_sync);
 }
 
 #[test]
@@ -249,6 +251,7 @@ fn old_core_ignores_new_hello_capability() {
     forward_target_v1: false,
     egress_v2: false,
     task_data_files: false,
+    task_data_sync: false,
   };
   let json = serde_json::to_string(&hello).unwrap();
   let old = serde_json::from_str::<OldAgentMsg>(&json);
@@ -371,6 +374,10 @@ impl Hub {
     lock(&self.conns).get_mut(server).unwrap().task_data_files = true;
   }
 
+  pub(crate) fn enable_mock_task_data_sync(&self, server: &str) {
+    lock(&self.conns).get_mut(server).unwrap().task_data_sync = true;
+  }
+
   pub(crate) fn enable_mock_host_ops_v1(&self, server: &str) {
     lock(&self.conns).get_mut(server).unwrap().host_ops_v1 = true;
   }
@@ -483,6 +490,7 @@ impl Hub {
       forward_target_v1: false,
       egress_v2: false,
       task_data_files: false,
+      task_data_sync: false,
     };
     let closed = conn.closed.clone();
     self.register(server, conn.clone());
@@ -777,6 +785,7 @@ impl Hub {
         forward_target_v1: false,
         egress_v2: false,
         task_data_files: false,
+        task_data_sync: false,
         upgrade_only: false,
       },
     );
@@ -986,6 +995,7 @@ async fn agent_upgrade_needs_no_bound_core_server_or_probe_support() {
     forward_target_v1: false,
     egress_v2: false,
     task_data_files: false,
+    task_data_sync: false,
     upgrade_only: true,
   };
   state.hub.register("s1", conn.clone());
@@ -1105,6 +1115,7 @@ fn probe_connection(
     forward_target_v1: false,
     egress_v2: false,
     task_data_files: false,
+    task_data_sync: false,
     upgrade_only: false,
   };
   (conn, rx)

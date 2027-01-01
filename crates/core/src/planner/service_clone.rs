@@ -524,6 +524,7 @@ async fn check_target(
         AgentOp::DirSpace {
           service: target.into(),
           measure_data: true,
+          kind: wharf_api_types::agent::SyncKind::ServiceData,
         },
         CHECK_TIMEOUT,
         None,
@@ -646,6 +647,7 @@ async fn check_capacity(
       AgentOp::DirSpace {
         service: name,
         measure_data,
+        kind: wharf_api_types::agent::SyncKind::ServiceData,
       },
       CHECK_TIMEOUT,
       None,

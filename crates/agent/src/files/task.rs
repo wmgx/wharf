@@ -15,7 +15,7 @@ pub fn handle_task(
   handle_task_in(Path::new("/srv"), task, op, cancel)
 }
 
-fn open_task_data_root(
+pub(crate) fn open_task_data_root(
   base: &Path,
   task: &str,
   create_for_write: bool,

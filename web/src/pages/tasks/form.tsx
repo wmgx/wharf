@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
+import { useActions } from "@/components/actions";
 import { ArgInput } from "@/components/ActionRunDialog";
 import { AnchorSettingsLayout, FORM_SECTION } from "@/components/AnchorSettingsLayout";
 import { AppSelect } from "@/components/AppSelect";
@@ -139,6 +140,7 @@ export const TaskForm = forwardRef<
   { task, server: fixed, service: presetService, active = true, taken, onSaved, onCancel, onDirtyChange, onDelete },
   ref,
 ) {
+  const actions = useActions();
   const { status } = useStatus();
   const s = task?.spec;
   const servers = status?.servers ?? [];
@@ -146,6 +148,7 @@ export const TaskForm = forwardRef<
     task?.target_server ?? s?.server ?? fixed ?? servers[0]?.name ?? "";
 
   const [server, setServer] = useState(defaultServer);
+  const [migrateData, setMigrateData] = useState(true);
   const [name, setName] = useState(task?.name ?? "");
   const [kind, setKind] = useState<Kind>(s?.kind ?? "exec");
   const [schedule, setSchedule] = useState(s?.schedule ?? "0 4 * * *");
@@ -433,8 +436,17 @@ export const TaskForm = forwardRef<
       s?.artifacts_max_mb != null ? String(s.artifacts_max_mb) : "",
     );
     setArtifactsKeep(s?.artifacts_keep != null ? String(s.artifacts_keep) : "");
+    setMigrateData(true);
     setError(null);
   }, [defaultServer, s, task?.name, presetService, setTimeout_]);
+
+  useEffect(() => {
+    setMigrateData(true);
+  }, [task?.name, s?.server]);
+
+  const movingScriptServer = Boolean(
+    task && s?.kind === "script" && kind === "script" && server && server !== s.server,
+  );
 
   const ready =
     name &&
@@ -455,10 +467,28 @@ export const TaskForm = forwardRef<
 
   const save = useCallback(async () => {
     if (!ready || saving) return;
+    const body = spec();
+    if (movingScriptServer) {
+      setError(null);
+      actions.plan({
+        title: `迁移任务 ${name} 到 ${server}`,
+        taskMove: {
+          task: name,
+          to: server,
+          migrate_data: migrateData,
+          spec: body,
+        },
+        allowArmed: false,
+        onApplied: () => {
+          window.dispatchEvent(new Event("wharf:tasks"));
+          onSaved(name);
+        },
+      });
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
-      const body = spec();
       if (body.kind === "action" && actionInfo?.effect === "write") delete body.catch_up_mins;
       await api.put(`/api/tasks/${encodeURIComponent(name)}`, body);
       toast.success("已保存");
@@ -468,7 +498,7 @@ export const TaskForm = forwardRef<
     } finally {
       setSaving(false);
     }
-  }, [actionInfo, name, onSaved, ready, saving, spec]);
+  }, [actionInfo, actions, migrateData, movingScriptServer, name, onSaved, ready, saving, server, spec]);
 
   useImperativeHandle(
     ref,
@@ -1162,10 +1192,14 @@ export const TaskForm = forwardRef<
           <div>
             <ErrorNote error={error} />
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {kind === "script" && server !== s?.server && (
-                <span className="text-body text-muted-foreground">
-                  数据不会跟着换服务器
-                </span>
+              {movingScriptServer && (
+                <label className="mr-auto flex items-center gap-2 text-body">
+                  <Checkbox
+                    checked={migrateData}
+                    onCheckedChange={(v) => setMigrateData(!!v)}
+                  />
+                  <span>迁移 /data 持久目录（默认开启）</span>
+                </label>
               )}
               {isDirty && (
                 <Button
@@ -1182,7 +1216,7 @@ export const TaskForm = forwardRef<
                 disabled={!ready || saving || (!isDirty && !(task.action_issue && actionInfo?.effect === "write"))}
                 onClick={() => void save()}
               >
-                {saving ? "保存中…" : "保存"}
+                {saving ? "保存中…" : movingScriptServer ? "预览迁移计划" : "保存"}
               </Button>
             </div>
           </div>

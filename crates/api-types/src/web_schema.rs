@@ -181,6 +181,7 @@ pub fn web_schema() -> Value {
   let _ = generator.subschema_for::<view::DataView>();
   let _ = generator.subschema_for::<view::ServiceStatus>();
   let _ = generator.subschema_for::<view::TaskKind>();
+  let _ = generator.subschema_for::<plan::TaskMovePlan>();
   let _ = generator.subschema_for::<view::TaskSpec>();
   let _ = generator.subschema_for::<view::ServiceRenderView>();
   let _ = generator.subschema_for::<view::ServiceExecResponse>();

@@ -435,6 +435,7 @@ CREATE INDEX undo_records_pending ON undo_records(seq)
   WHERE undo_of IS NULL AND undone_by IS NULL;
 "#,
   "ALTER TABLE accounts ADD COLUMN display_name TEXT;",
+  "ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;",
 ];
 
 const P24_5_MIGRATION: &str = r#"
@@ -1277,6 +1278,20 @@ pub fn versions(
     })
     .map_err(sql_err)?;
   rows.collect::<Result<_, _>>().map_err(sql_err)
+}
+
+pub fn task_version(
+  conn: &Connection,
+  name: &str,
+) -> Result<Option<u64>, ApiError> {
+  conn
+    .query_row(
+      "SELECT version FROM tasks WHERE name = ?1",
+      [name],
+      |r| r.get::<_, i64>(0).map(|v| v as u64),
+    )
+    .optional()
+    .map_err(sql_err)
 }
 
 // AGENTS

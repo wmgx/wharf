@@ -430,7 +430,8 @@ async fn require_retry_access(
       }
       Step::CoreBackup { .. }
       | Step::CleanupData { .. }
-      | Step::CleanupArchive { .. } => {
+      | Step::CleanupArchive { .. }
+      | Step::TaskMove { .. } => {
         return Err(ApiError::invalid("此任务不能续跑，请重新发起"));
       }
       Step::AgentUpgrade { .. }

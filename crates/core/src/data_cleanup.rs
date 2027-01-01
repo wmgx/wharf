@@ -491,7 +491,12 @@ async fn delete_candidate(
   };
   let obsolete = item.kind == MigrateOldData
     && item.blocked_reason.as_deref().is_some_and(|r| {
-      matches!(r, "服务已同名重建" | "服务已回到该服务器")
+      matches!(
+        r,
+        "服务已同名重建"
+          | "服务已回到该服务器"
+          | "任务已回到该服务器"
+      )
     });
   if item.blocked && !obsolete && c.record.is_none() {
     return Ok(block(
@@ -562,7 +567,7 @@ async fn delete_locked_candidate(
     return Ok(block("资源归属已发生变化".into()));
   }
   if item.kind == MigrateOldData
-    && let Some(reason) = obsolete_migration(&snap, item)
+    && let Some(reason) = obsolete_migration(&snap, &inv, item)
   {
     finish_record(state, c, None).await?;
     return Ok(block(reason.into()));

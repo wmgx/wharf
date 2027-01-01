@@ -68,6 +68,7 @@ static RUNNING: LazyLock<Mutex<HashMap<String, ActiveRun>>> =
 struct ActiveRun {
   id: i64,
   cancel: CancellationToken,
+  reason: Option<&'static str>,
 }
 
 static HOOKS: LazyLock<Mutex<crate::notify_keys::RequestLimit>> =
@@ -141,6 +142,20 @@ pub(crate) struct RunGuard {
 
 impl RunGuard {
   fn acquire(name: &str) -> Option<Self> {
+    Self::acquire_with_reason(name, None)
+  }
+
+  pub(crate) fn acquire_for(
+    name: &str,
+    reason: &'static str,
+  ) -> Option<Self> {
+    Self::acquire_with_reason(name, Some(reason))
+  }
+
+  fn acquire_with_reason(
+    name: &str,
+    reason: Option<&'static str>,
+  ) -> Option<Self> {
     let mut running =
       RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let std::collections::hash_map::Entry::Vacant(slot) =
@@ -152,6 +167,7 @@ impl RunGuard {
     slot.insert(ActiveRun {
       id: 0,
       cancel: cancel.clone(),
+      reason,
     });
     Some(Self {
       name: name.into(),
@@ -171,6 +187,13 @@ impl Drop for RunGuard {
   fn drop(&mut self) {
     release(&self.name);
   }
+}
+
+pub(crate) fn is_running(name: &str) -> bool {
+  RUNNING
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .contains_key(name)
 }
 
 const MAX_RETRY_WINDOW_MINS: i64 = 15;
@@ -564,6 +587,27 @@ async fn load_one_row(
     .await
 }
 
+pub(crate) fn load_one_with_version_in(
+  c: &rusqlite::Connection,
+  name: &str,
+) -> Result<Option<(TaskSpec, u64)>, ApiError> {
+  let row: Option<(String, i64)> = c
+    .query_row(
+      "SELECT spec, version FROM tasks WHERE name = ?1",
+      [name],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(sql_err)?;
+  row
+    .map(|(raw, ver)| {
+      let spec: TaskSpec =
+        serde_json::from_str(&raw).map_err(db::json_err)?;
+      Ok((spec, ver as u64))
+    })
+    .transpose()
+}
+
 async fn load_one(
   state: &AppState,
   name: &str,
@@ -688,7 +732,13 @@ async fn start_with_guard(
     );
   }
   let skip = if guard.is_none() {
-    Some("上一次还没跑完".to_string())
+    let reason = RUNNING
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(name)
+      .and_then(|run| run.reason)
+      .unwrap_or("上一次还没跑完");
+    Some(reason.to_string())
   } else {
     target.as_ref().err().cloned()
   };
@@ -2371,6 +2421,7 @@ pub struct TaskQuery {
 
 pub(crate) mod artifacts;
 pub(crate) mod data_files;
+pub(crate) mod data_move;
 #[path = "tasks/read.rs"]
 mod read;
 use read::build_views;
@@ -2440,6 +2491,30 @@ fn task_data_basis(spec: Option<&TaskSpec>) -> Option<(bool, &str)> {
   })
 }
 
+fn reject_script_server_switch(
+  name: &str,
+  old: Option<&TaskSpec>,
+  new: &TaskSpec,
+) -> Result<(), ApiError> {
+  if let Some(old) = old
+    && matches!(old.how, TaskKind::Script { .. })
+    && old.server != new.server
+  {
+    let cmd =
+      format!("wharf ops task set {name} --server {}", new.server);
+    return Err(
+      ApiError::invalid(format!(
+        "脚本任务 {name} 更换执行服务器请走迁移计划，不能直接修改 server"
+      ))
+      .with_hint(format!(
+        "执行：{cmd}（跳过迁移 /data 可加 --no-migrate-data）"
+      ))
+      .suggest(cmd),
+    );
+  }
+  Ok(())
+}
+
 /// `PUT /api/tasks/{name}`：新建或修改。
 pub async fn put(
   State(s): State<Arc<AppState>>,
@@ -2490,6 +2565,7 @@ pub async fn put(
     )?;
     check_action_write(&auth, old, &snap.world)?;
   }
+  reject_script_server_switch(&name, previous.as_ref(), &spec)?;
   let admin = auth.has(Perm::Admin);
   let guarded = action
     || previous
@@ -2556,6 +2632,7 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    reject_script_server_switch(&name, old, &spec)?;
     if (lock_data || needs_task_data_lock(old, &spec))
       && task_data_basis(old) != task_data_basis(previous.as_ref())
     {
@@ -2579,17 +2656,7 @@ pub async fn put(
     {
       return Err(crate::api::old_cli_runtime_options());
     }
-    let mut warnings = Vec::new();
-    if let Some(old) = old
-      && matches!(old.how, TaskKind::Script { .. })
-      && matches!(spec.how, TaskKind::Script { .. })
-      && old.server != spec.server
-    {
-      warnings.push(format!(
-        "任务已从 {} 改到 {}，旧服务器上的持久化数据 /srv/{TASK_DATA_PREFIX}{name} 不会自动迁移",
-        old.server, spec.server
-      ));
-    }
+    let warnings = Vec::new();
     if query.rotate_token {
       rotate_task_token(&mut spec.how)?;
     }
@@ -2616,9 +2683,16 @@ pub async fn put(
     let tx = c.transaction().map_err(sql_err)?;
     tx.execute(
       "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-       ON CONFLICT (name) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at",
+       ON CONFLICT (name) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at, version = tasks.version + 1",
       params![name, text, now_ms()],
     ).map_err(sql_err)?;
+    if old.is_none() && matches!(spec.how, TaskKind::Script { .. }) {
+      tx.execute(
+        "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
+        params![format!("{TASK_DATA_PREFIX}{name}"), spec.server],
+      )
+      .map_err(sql_err)?;
+    }
     if !spec.enabled || !spec.notify {
       crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
     }
@@ -2752,6 +2826,13 @@ pub async fn remove(
     };
     tx.execute("DELETE FROM tasks WHERE name = ?1", params![name]).map_err(sql_err)?;
     tx.execute("DELETE FROM task_runs WHERE task = ?1", params![name]).map_err(sql_err)?;
+    if q.data && is_script {
+      tx.execute(
+        "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
+        params![format!("{TASK_DATA_PREFIX}{name}"), spec.server],
+      )
+      .map_err(sql_err)?;
+    }
     crate::db::set_setting(&tx, &task_notice_key(&name), None)?;
     crate::db::set_setting(&tx, &task_output_hash_key(&name), None)?;
     tx.commit().map_err(sql_err)?;
@@ -4266,7 +4347,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     })
   };
 
-  // 2. 新建脚本任务无告警；更换服务器后返回持久化数据不自动迁移告警，且兼容旧 TaskSpec 反序列化
+  // 2. 新建脚本任务无告警；直接 PUT 更换脚本任务服务器应返回 400 并给出可照抄命令
   let Json(created) = put(
     State(state.clone()),
     admin(),
@@ -4280,8 +4361,12 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap();
   assert!(created.warnings.is_empty());
+  let compat: TaskSpec =
+    serde_json::from_value(serde_json::to_value(&created).unwrap())
+      .unwrap();
+  assert_eq!(compat.server, "s1");
 
-  let Json(moved) = put(
+  let move_err = put(
     State(state.clone()),
     admin(),
     Path("job".into()),
@@ -4292,21 +4377,18 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
     Json(script_spec("s2")),
   )
   .await
-  .unwrap();
-  assert_eq!(moved.warnings.len(), 1);
-  assert!(moved.warnings[0].contains("s1"));
-  assert!(moved.warnings[0].contains("s2"));
+  .unwrap_err()
+  .0;
+  assert_eq!(move_err.code, ErrorCode::InvalidInput);
   assert!(
-    moved.warnings[0]
-      .contains(&format!("/srv/{TASK_DATA_PREFIX}job"))
+    move_err
+      .suggest
+      .iter()
+      .any(|cmd| cmd == "wharf ops task set job --server s2")
   );
-  let compat: TaskSpec =
-    serde_json::from_value(serde_json::to_value(&moved).unwrap())
-      .unwrap();
-  assert_eq!(compat.server, "s2");
 
   // 3. remove --data 先删远端再删库：远端被占用或失败时保留数据库记录，可重试成功
-  state.hub.mock_safe_delete_agent("s2", |op| match op {
+  state.hub.mock_safe_delete_agent("s1", |op| match op {
     AgentOp::RemoveData { service } => {
       assert_eq!(service, format!("{TASK_DATA_PREFIX}job"));
       Ok(serde_json::json!({
@@ -4332,7 +4414,7 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   );
   assert!(load_one(&state, "job").await.is_ok());
 
-  state.hub.mock_safe_delete_agent("s2", |op| match op {
+  state.hub.mock_safe_delete_agent("s1", |op| match op {
     AgentOp::RemoveData { .. } => Ok(serde_json::json!({
       "removed": true,
       "blocked_by": []
@@ -4461,7 +4543,7 @@ async fn task_file_write_lock_blocks_remove_and_server_switch_not_ordinary_edit(
   .0;
   assert_eq!(rm_err.code, ErrorCode::Busy);
 
-  let move_err = put(
+  let kind_err = put(
     State(state.clone()),
     admin(),
     Path("lock-job".into()),
@@ -4469,12 +4551,17 @@ async fn task_file_write_lock_blocks_remove_and_server_switch_not_ordinary_edit(
       rotate_token: false,
     }),
     axum::http::HeaderMap::new(),
-    Json(script_spec("s2", "echo v1")),
+    Json(serde_json::json!({
+      "server": "s1",
+      "schedule": "0 * * * *",
+      "kind": "host",
+      "command": "true"
+    })),
   )
   .await
   .unwrap_err()
   .0;
-  assert_eq!(move_err.code, ErrorCode::Busy);
+  assert_eq!(kind_err.code, ErrorCode::Busy);
 
   // 普通编辑（同服务器脚本代码修改）不加锁，不受影响。
   let Json(edited) = put(
@@ -4517,7 +4604,7 @@ async fn interrupted_write_is_unknown_and_not_replayed() {
         "schedule":"* * * * *","notify":false,"timeout_secs":30
       });
       c.execute(
-        "INSERT INTO tasks VALUES ('sync-fixture',?1,0,0)",
+        "INSERT INTO tasks (name, spec, created_at, updated_at) VALUES ('sync-fixture',?1,0,0)",
         [spec.to_string()],
       )
       .map_err(sql_err)?;

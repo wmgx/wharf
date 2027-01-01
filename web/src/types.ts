@@ -1344,6 +1344,15 @@ export type TaskSpec = TaskKind & {
   artifacts_keep?: number | null;
 };
 
+export interface TaskMovePlan {
+  task: string;
+  to: string;
+  migrate_data: boolean;
+  bwlimit?: string | null;
+  spec?: TaskSpec | null;
+  note?: string | null;
+}
+
 export type TaskStatus =
   "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "cancelled";
 

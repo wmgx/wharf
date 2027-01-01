@@ -16,7 +16,7 @@ use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
     BACKUP_ROOT, CORE_BACKUP_ROOT, SYNC_BACKUP, SYNC_READY, SyncKind,
-    SyncPass, SyncPush, SyncServe,
+    SyncPass, SyncPush, SyncServe, TASK_DATA_PREFIX,
   },
   validate_name,
 };
@@ -50,9 +50,9 @@ fn sync_root<'a>(
     return Ok(data_dir.join("core-move").into());
   }
   match kind {
-    SyncKind::ServiceData | SyncKind::CloneSource => {
-      Ok(Path::new("/srv").into())
-    }
+    SyncKind::ServiceData
+    | SyncKind::CloneSource
+    | SyncKind::TaskData => Ok(Path::new("/srv").into()),
     SyncKind::CloneData => Ok(Path::new(service_copy::ROOT).into()),
     SyncKind::BackupRepo => Ok(Path::new(BACKUP_ROOT).into()),
     SyncKind::CoreBackupRepo if service == "wharf-core" => {
@@ -125,6 +125,47 @@ fn preserve_nonempty_target(
   Ok(Some(backup))
 }
 
+fn preserve_nonempty_task_target(
+  srv: &Path,
+  task: &str,
+  stamp: &str,
+) -> Result<Option<PathBuf>, ApiError> {
+  validate_name("任务", task)?;
+  if crate::files::open_task_data_root(srv, task, false)?.is_none() {
+    return Ok(None);
+  }
+  let dir_name = format!("{TASK_DATA_PREFIX}{task}");
+  let path = srv.join(&dir_name).join("data");
+  if std::fs::read_dir(&path)
+    .map_err(io_err(&path))?
+    .next()
+    .transpose()
+    .map_err(io_err(&path))?
+    .is_none()
+  {
+    return Ok(None);
+  }
+  let archive = srv.join(".wharf-migrate");
+  match std::fs::DirBuilder::new().mode(0o700).create(&archive) {
+    Ok(()) => {}
+    Err(e)
+      if e.kind() == std::io::ErrorKind::AlreadyExists
+        && std::fs::symlink_metadata(&archive)
+          .is_ok_and(|m| m.is_dir()) => {}
+    Err(e) => return Err(io_err(&archive)(e)),
+  }
+  let backup = archive.join(format!("{dir_name}-before-{stamp}"));
+  if std::fs::symlink_metadata(&backup).is_ok() {
+    return Err(ApiError::new(
+      ErrorCode::Conflict,
+      "迁移保留目录已存在，稍后重试",
+    ));
+  }
+  std::fs::rename(&path, &backup).map_err(io_err(&path))?;
+  std::fs::create_dir(&path).map_err(io_err(&path))?;
+  Ok(Some(backup))
+}
+
 pub async fn serve(
   s: &SyncServe,
   data_dir: &Path,
@@ -132,7 +173,13 @@ pub async fn serve(
 ) -> Result<Value, ApiError> {
   let base = sync_root(s.kind, &s.service, data_dir)?;
   let base = base.as_ref();
-  let root = base.join(&s.service);
+  let root = if s.kind == SyncKind::TaskData {
+    base
+      .join(format!("{TASK_DATA_PREFIX}{}", s.service))
+      .join("data")
+  } else {
+    base.join(&s.service)
+  };
   if s.kind == SyncKind::CoreMovePackage {
     if s.preserve_existing {
       return Err(ApiError::invalid(
@@ -150,6 +197,8 @@ pub async fn serve(
       return Err(ApiError::invalid("复制只能写到本次暂存目录"));
     }
     crate::dirfd::DirFd::open_service_root(base, &s.service)?;
+  } else if s.kind == SyncKind::TaskData {
+    crate::files::open_task_data_root(base, &s.service, true)?;
   } else if !s.kind.is_service_data() {
     let relative = base.strip_prefix("/srv").expect("固定备份根目录");
     crate::dirfd::ensure_beneath(Path::new("/srv"), relative)?;
@@ -158,7 +207,9 @@ pub async fn serve(
   let allow = parse_ip("发送端地址", &s.allow)?;
   if !matches!(
     s.kind,
-    SyncKind::CloneData | SyncKind::CoreMovePackage
+    SyncKind::CloneData
+      | SyncKind::CoreMovePackage
+      | SyncKind::TaskData
   ) {
     crate::dirfd::ensure_beneath(base, Path::new(&s.service))?;
   }
@@ -176,15 +227,17 @@ pub async fn serve(
     ));
   }
 
-  if s.preserve_existing
-    && let Some(path) = preserve_nonempty_target(
-      base,
-      &s.service,
-      &chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string(),
-      s.kind,
-    )?
-  {
-    ctx.say(format!("{SYNC_BACKUP}{}", path.display()));
+  if s.preserve_existing {
+    let stamp =
+      chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string();
+    let backed_up = if s.kind == SyncKind::TaskData {
+      preserve_nonempty_task_target(base, &s.service, &stamp)?
+    } else {
+      preserve_nonempty_target(base, &s.service, &stamp, s.kind)?
+    };
+    if let Some(path) = backed_up {
+      ctx.say(format!("{SYNC_BACKUP}{}", path.display()));
+    }
   }
 
   // 先占一个空闲端口再交给 rsync。中间有极短的空窗，冲突时 rsync 会直接报错。
@@ -292,15 +345,41 @@ pub async fn push(
   data_dir: &Path,
   ctx: &Ctx,
 ) -> Result<Value, ApiError> {
+  push_in(p, Path::new("/srv"), data_dir, ctx).await
+}
+
+async fn push_in(
+  p: &SyncPush,
+  srv: &Path,
+  data_dir: &Path,
+  ctx: &Ctx,
+) -> Result<Value, ApiError> {
   if p.kind == SyncKind::CloneData {
     return Err(ApiError::invalid("复制暂存目录只能作为接收端"));
   }
-  let base = sync_root(p.kind, &p.service, data_dir)?;
-  let base = base.as_ref();
-  let root = base.join(&p.service);
   let host = parse_ip("接收端地址", &p.host)?;
-  let opened =
-    match crate::dirfd::DirFd::open_service_root(base, &p.service) {
+  let (root, _opened, source) = if p.kind == SyncKind::TaskData {
+    validate_name("任务", &p.service)?;
+    let root = srv
+      .join(format!("{TASK_DATA_PREFIX}{}", p.service))
+      .join("data");
+    let Some(opened) =
+      crate::files::open_task_data_root(srv, &p.service, false)?
+    else {
+      ctx.say("源机尚无 /data 目录，跳过数据传输".into());
+      return Ok(serde_json::json!({
+        "synced": true,
+        "source_missing": true
+      }));
+    };
+    (root.clone(), opened, root)
+  } else {
+    let base = sync_root(p.kind, &p.service, data_dir)?;
+    let base = base.as_ref();
+    let root = base.join(&p.service);
+    let opened = match crate::dirfd::DirFd::open_service_root(
+      base, &p.service,
+    ) {
       Err(e) if e.code == ErrorCode::NotFound => {
         return Err(
           ApiError::not_found(format!(
@@ -315,16 +394,18 @@ pub async fn push(
       Err(e) => return Err(e),
       Ok(dir) => dir,
     };
-  if p.kind == SyncKind::CloneSource {
-    crate::dirfd::validate_tree(&opened, true)?;
-  }
-  let source = if p.kind == SyncKind::CloneSource {
-    Path::new("/proc")
-      .join(std::process::id().to_string())
-      .join("fd")
-      .join(opened.fd_path().file_name().expect("fd"))
-  } else {
-    root.clone()
+    if p.kind == SyncKind::CloneSource {
+      crate::dirfd::validate_tree(&opened, true)?;
+    }
+    let source = if p.kind == SyncKind::CloneSource {
+      Path::new("/proc")
+        .join(std::process::id().to_string())
+        .join("fd")
+        .join(opened.fd_path().file_name().expect("fd"))
+    } else {
+      root.clone()
+    };
+    (root, opened, source)
   };
   let host = match host {
     IpAddr::V6(v6) => format!("[{v6}]"),
@@ -420,6 +501,10 @@ fn rsync_args(
     ]);
   } else if kind == SyncKind::CloneSource {
     args.extend(["--delete", "--checksum", "--one-file-system"]);
+  } else if kind == SyncKind::TaskData {
+    if pass == SyncPass::Final {
+      args.extend(["--delete", "--checksum"]);
+    }
   } else if !kind.is_service_data() {
     args.extend([
       "--partial",
@@ -452,9 +537,32 @@ pub(crate) fn dir_space(
   srv: &Path,
   service: &str,
   measure_data: bool,
+  kind: SyncKind,
   cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<wharf_api_types::agent::DirSpaceInfo, ApiError> {
   use crate::dirfd::DirFd;
+  if kind == SyncKind::TaskData {
+    let root =
+      crate::files::open_task_data_root(srv, service, false)?;
+    let disk = match &root {
+      Some(dir) => dir.disk(),
+      None => DirFd::open_dir(srv).and_then(|dir| dir.disk()),
+    }
+    .map_err(|_| {
+      ApiError::internal("无法读取 /srv 文件系统的可用空间")
+    })?;
+    let bytes = root
+      .as_ref()
+      .map(|root| tree_bytes(root, cancel))
+      .transpose()?
+      .unwrap_or(0);
+    return Ok(wharf_api_types::agent::DirSpaceInfo {
+      fs_avail_bytes: disk.free,
+      fs_total_bytes: disk.total,
+      data_bytes: measure_data.then_some(bytes),
+      existing_bytes: if measure_data { 0 } else { bytes },
+    });
+  }
   let root = match DirFd::open_service_root(srv, service) {
     Ok(root) => Some(root),
     Err(err) if !measure_data && err.code == ErrorCode::NotFound => {
@@ -567,143 +675,4 @@ fn rsync_error(result: crate::exec::Output) -> ApiError {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn rsync_args_live_omits_delete_and_final_enables_checksum_and_hardlinks()
-   {
-    let live =
-      rsync_args(SyncPass::Live, SyncKind::ServiceData, Some(3072));
-    let final_pass =
-      rsync_args(SyncPass::Final, SyncKind::ServiceData, None);
-    assert!(live.iter().any(|arg| arg == "--bwlimit=3072"));
-    assert!(live.contains(&"-aH".to_string()));
-    assert!(final_pass.contains(&"-aH".to_string()));
-    for arg in ["--delete", "--checksum"] {
-      assert!(!live.iter().any(|item| item == arg));
-      assert!(final_pass.iter().any(|item| item == arg));
-    }
-  }
-
-  #[test]
-  fn preserve_nonempty_target_renames_existing_dir_without_loss() {
-    let tmp = tempfile::tempdir().unwrap();
-    let photos = tmp.path().join("photos");
-    std::fs::create_dir(&photos).unwrap();
-    std::fs::write(photos.join("old.jpg"), "old").unwrap();
-    let backup = preserve_nonempty_target(
-      tmp.path(),
-      "photos",
-      "test",
-      SyncKind::ServiceData,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-      std::fs::read_to_string(backup.join("old.jpg")).unwrap(),
-      "old"
-    );
-    assert!(
-      preserve_nonempty_target(
-        tmp.path(),
-        "photos",
-        "test",
-        SyncKind::ServiceData
-      )
-      .unwrap()
-      .is_none()
-    );
-  }
-
-  #[test]
-  fn rsyncd_conf_disables_munge_symlinks_and_exit_24_only_ok_in_live()
-  {
-    let p = Path::new("/srv/notes");
-    assert!(
-      rsyncd_config(p, p, p, "100.64.0.1".parse().unwrap())
-        .contains("munge symlinks = no\n")
-    );
-    assert_eq!(
-      classify_rsync_exit(Some(24), SyncPass::Live),
-      RsyncOutcome::VanishedOk
-    );
-    assert_eq!(
-      classify_rsync_exit(Some(24), SyncPass::Final),
-      RsyncOutcome::Fatal
-    );
-  }
-
-  #[test]
-  fn dir_space_measures_existing_target_bytes() {
-    let temp = tempfile::tempdir().unwrap();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let target =
-      || dir_space(temp.path(), "app", false, &cancel).unwrap();
-    assert_eq!(target().existing_bytes, 0);
-    std::fs::create_dir(temp.path().join("app")).unwrap();
-    std::fs::write(temp.path().join("app/received"), b"1234")
-      .unwrap();
-    let measured = target();
-    assert_eq!(measured.existing_bytes, 4);
-    assert_eq!(measured.data_bytes, None);
-  }
-
-  #[test]
-  fn classify_rsync_exit_retries_only_transient_network_codes() {
-    for code in [5, 11, 23] {
-      assert_eq!(
-        classify_rsync_exit(Some(code), SyncPass::Final),
-        RsyncOutcome::Fatal
-      );
-    }
-    for code in [10, 12, 30, 35] {
-      assert_eq!(
-        classify_rsync_exit(Some(code), SyncPass::Final),
-        RsyncOutcome::Retryable
-      );
-    }
-  }
-
-  #[tokio::test]
-  async fn push_returns_not_found_when_source_dir_missing() {
-    let job = SyncPush {
-      service: "wharf-test-missing-70ca".into(),
-      host: "100.64.0.2".into(),
-      port: 1,
-      password: wharf_api_types::agent::OneTimeSecret(String::new()),
-      pass: SyncPass::Live,
-      kind: SyncKind::ServiceData,
-      bwlimit_kbps: None,
-    };
-    assert_eq!(
-      push(&job, Path::new("/tmp"), &Ctx::detached())
-        .await
-        .unwrap_err()
-        .code,
-      ErrorCode::NotFound
-    );
-  }
-
-  #[test]
-  fn only_service_dirs() {
-    assert_eq!(
-      sync_root(SyncKind::ServiceData, "blog", Path::new("/tmp"))
-        .unwrap()
-        .as_ref(),
-      Path::new("/srv")
-    );
-    assert!(
-      sync_root(SyncKind::ServiceData, "../etc", Path::new("/tmp"))
-        .is_err()
-    );
-    assert!(
-      sync_root(SyncKind::ServiceData, "a/b", Path::new("/tmp"))
-        .is_err()
-    );
-    assert!(
-      sync_root(SyncKind::CoreBackupRepo, "blog", Path::new("/tmp"))
-        .is_err()
-    );
-  }
-}
+mod tests;

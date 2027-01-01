@@ -113,6 +113,24 @@ pub struct SetArgs {
   /// 成功输出相对上次发生变化时是否发送通知。
   #[arg(long)]
   notify_on_change: Option<bool>,
+  /// 脚本任务更换服务器时不迁移 /data 持久目录（旧机数据按保留期清理）。
+  #[arg(long)]
+  no_migrate_data: bool,
+  /// 脚本任务换机迁移 /data 时的限速，例如 5M、500K、none。
+  #[arg(long)]
+  bwlimit: Option<String>,
+  /// 脚本任务换机计划备注。
+  #[arg(long)]
+  note: Option<String>,
+  /// 脚本任务换机时直接执行计划（高风险项仍需 `--confirm`）。
+  #[arg(long, short = 'y')]
+  yes: bool,
+  /// 确认脚本任务换机中的高风险计划项（例如 `--confirm task/<name>`）。
+  #[arg(long)]
+  confirm: Vec<String>,
+  /// 输出精简计划或执行结果。
+  #[arg(long)]
+  brief: bool,
 }
 
 impl SetArgs {
@@ -436,9 +454,22 @@ pub(super) async fn set(
   args: SetArgs,
   j: bool,
 ) -> CliResult<()> {
+  let has_move_flags = args.no_migrate_data
+    || args.bwlimit.is_some()
+    || args.yes
+    || !args.confirm.is_empty()
+    || args.note.is_some();
   let has_edits = args.has_edits();
   if !has_edits && args.dry_run {
     return Err(ApiError::invalid("--dry-run 需要修改参数").into());
+  }
+  if !has_edits && has_move_flags {
+    return Err(
+      ApiError::invalid(
+        "--no-migrate-data、--bwlimit、--yes、--confirm、--note 需要与 --server 一起使用",
+      )
+      .into(),
+    );
   }
   let path = format!("/api/tasks/{}", seg(&args.name));
   let task: TaskView = c.get(&path).await?;
@@ -473,6 +504,49 @@ pub(super) async fn set(
     *runtime_env = Some(name.clone());
     deps.clear();
     *image = None;
+  }
+  let moving_script =
+    matches!(task.spec.how, TaskKind::Script { .. })
+      && spec.server != task.spec.server;
+  if !moving_script && has_move_flags {
+    return Err(
+      ApiError::invalid(
+        "--no-migrate-data、--bwlimit、--yes、--confirm、--note 仅在脚本任务更换 --server 时使用",
+      )
+      .into(),
+    );
+  }
+  if moving_script {
+    let other_edits = {
+      let mut probe = task.spec.clone();
+      probe.server.clone_from(&spec.server);
+      probe != spec
+    };
+    let req = wharf_api_types::plan::TaskMovePlan {
+      task: args.name.clone(),
+      to: spec.server.clone(),
+      migrate_data: !args.no_migrate_data,
+      bwlimit: args.bwlimit.clone(),
+      spec: other_edits.then_some(spec),
+      note: args.note.clone(),
+    };
+    let plan: wharf_api_types::plan::Plan = c
+      .post(
+        crate::plan_cmd::brief_path("/api/plan", args.brief).as_ref(),
+        &req,
+      )
+      .await?;
+    let flags = crate::ApplyFlags {
+      apply: !args.dry_run,
+      brief: args.brief,
+      confirm: args.confirm,
+      note: args.note,
+      ..Default::default()
+    };
+    return crate::commands::apply_prepared_plan(
+      c, plan, flags, j, None,
+    )
+    .await;
   }
   save(c, &path, &args.name, &task.spec, &spec, args.dry_run, j).await
 }
@@ -623,5 +697,41 @@ mod tests {
     assert!(!spec.expect_regex);
     assert!(!spec.warn_if_empty);
     assert!(!spec.notify_on_change);
+  }
+
+  #[test]
+  fn task_set_parses_move_flags() {
+    let app = crate::command_paths::app();
+    let (cli, _) = crate::command_paths::parse(
+      &app,
+      &[
+        "wharf",
+        "ops",
+        "task",
+        "set",
+        "nightly",
+        "--server",
+        "s2",
+        "--no-migrate-data",
+        "--bwlimit",
+        "3M",
+        "--confirm",
+        "task/nightly",
+        "--dry-run",
+        "--yes",
+      ],
+    )
+    .unwrap();
+    let crate::Command::Task(crate::task::TaskCmd::Set(args)) =
+      cli.command
+    else {
+      panic!("未解析到 TaskCmd::Set");
+    };
+    assert_eq!(args.server.as_deref(), Some("s2"));
+    assert!(args.no_migrate_data);
+    assert_eq!(args.bwlimit.as_deref(), Some("3M"));
+    assert_eq!(args.confirm, vec!["task/nightly"]);
+    assert!(args.dry_run);
+    assert!(args.yes);
   }
 }

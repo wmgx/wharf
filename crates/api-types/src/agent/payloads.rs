@@ -455,6 +455,7 @@ pub enum SyncKind {
   CloneData,
   CloneSource,
   CoreMovePackage,
+  TaskData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -535,6 +536,10 @@ pub enum ServiceCopy {
 impl SyncKind {
   pub fn is_service_data(&self) -> bool {
     *self == Self::ServiceData
+  }
+
+  pub fn is_task_data(&self) -> bool {
+    *self == Self::TaskData
   }
 }
 

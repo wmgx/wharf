@@ -176,6 +176,7 @@ impl BaselineScope {
         let (provider, service) = name.split_once('/')?;
         self.pubsvc(snap, provider, service);
       }
+      "task" => self.add("task", name),
       kind if resource_kind(kind) => self.add(kind, name),
       _ => return None,
     }
@@ -226,6 +227,11 @@ impl BaselineScope {
         service, from, to, ..
       } => {
         self.add("service", service);
+        self.add("server", from);
+        self.add("server", to);
+      }
+      Step::TaskMove { task, from, to, .. } => {
+        self.add("task", task);
         self.add("server", from);
         self.add("server", to);
       }
@@ -713,7 +719,7 @@ impl BaselineScope {
           self.inputs.secrets.insert(secret.clone());
         }
       }
-      "var" | "bookmark" | "action_set" => {}
+      "var" | "bookmark" | "action_set" | "task" => {}
       _ => return None,
     }
     Some(())

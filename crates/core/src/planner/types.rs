@@ -379,6 +379,20 @@ pub enum Step {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     purge_data: bool,
   },
+  /// 脚本任务换执行机迁移 `/data` 并切换服务器。
+  TaskMove {
+    task: String,
+    from: String,
+    to: String,
+    migrate_data: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bwlimit_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    explicit_bwlimit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spec: Option<wharf_api_types::view::TaskSpec>,
+    expected_version: u64,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,7 +425,9 @@ impl Step {
         }
       }
       Self::CloneData { .. } | Self::RenameService { .. } => 1,
-      Self::VolumeSync { .. } | Self::AdoptData { .. } => 2,
+      Self::VolumeSync { .. }
+      | Self::AdoptData { .. }
+      | Self::TaskMove { .. } => 2,
       Self::ServiceUp { .. }
       | Self::ServiceLimitsUpdate { .. }
       | Self::EdgeDeploy { .. }

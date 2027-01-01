@@ -521,6 +521,18 @@ impl Ops {
         {
           let _guard = self.acquire_core_move(ctx).await?;
           crate::sync::serve(&s, &self.data_dir, ctx).await
+        } else if s.kind.is_task_data() {
+          let _guard = self
+            .lock_data(
+              &format!(
+                "{}{}",
+                wharf_api_types::agent::TASK_DATA_PREFIX,
+                s.service
+              ),
+              ctx,
+            )
+            .await?;
+          crate::sync::serve(&s, &self.data_dir, ctx).await
         } else if s.kind.is_service_data() {
           let _guard = self.lock_data(&s.service, ctx).await?;
           crate::sync::serve(&s, &self.data_dir, ctx).await
@@ -533,6 +545,19 @@ impl Ops {
         if p.kind == wharf_api_types::agent::SyncKind::CoreMovePackage
         {
           let _guard = self.acquire_core_move(ctx).await?;
+          return crate::sync::push(&p, &self.data_dir, ctx).await;
+        }
+        if p.kind.is_task_data() {
+          let _guard = self
+            .lock_data(
+              &format!(
+                "{}{}",
+                wharf_api_types::agent::TASK_DATA_PREFIX,
+                p.service
+              ),
+              ctx,
+            )
+            .await?;
           return crate::sync::push(&p, &self.data_dir, ctx).await;
         }
         let _guard = if p.kind.is_service_data() {
@@ -600,6 +625,7 @@ impl Ops {
       AgentOp::DirSpace {
         service,
         measure_data,
+        kind,
       } => {
         let cancel = ctx.cancel.clone();
         to_value(
@@ -608,6 +634,7 @@ impl Ops {
               Path::new("/srv"),
               &service,
               measure_data,
+              kind,
               &cancel,
             )
           })

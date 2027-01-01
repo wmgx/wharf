@@ -286,6 +286,9 @@ pub enum AgentMsg {
     /// 支持脚本任务 `/data` 持久目录的文件操作（[AgentOp::TaskFiles]）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_data_files: bool,
+    /// 支持脚本任务换机时同步 `/data` 持久目录（`SyncKind::TaskData`）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_data_sync: bool,
   },
   KeyReady {
     core_public_key: String,
@@ -749,6 +752,11 @@ pub enum AgentOp {
     service: String,
     #[serde(default)]
     measure_data: bool,
+    #[serde(
+      default,
+      skip_serializing_if = "SyncKind::is_service_data"
+    )]
+    kind: SyncKind,
   },
   /// 删除迁移后留在旧服务器上的 `/srv/<service>/`。这台机器上还部署着这个服务时拒绝。
   RemoveData {
@@ -1771,6 +1779,7 @@ mod compat_tests {
         upgrade_pull_v2: false,
         egress_v2: false,
         task_data_files: false,
+        task_data_sync: false,
         ..
       }
     ));

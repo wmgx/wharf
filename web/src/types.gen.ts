@@ -5247,6 +5247,15 @@ export type TaskKind = {
   token: string;
 };
 
+export interface TaskMovePlan {
+  bwlimit?: string | null;
+  migrate_data: boolean;
+  note?: string | null;
+  spec?: TaskSpec | null;
+  task: string;
+  to: string;
+}
+
 export interface TaskRunView {
   artifacts?: TaskArtifact[];
   ended_at?: string | null;

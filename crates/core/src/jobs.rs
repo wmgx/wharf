@@ -460,41 +460,85 @@ pub(crate) async fn cleanup_data(
     return Ok(());
   };
   let snap = snapshot::load(&state.db).await?;
-  let row = snap.world.services.get(service);
-  let blocked = if row.is_some_and(|r| r.spec.server == server)
-    || snap.deployed.get(service).is_some_and(|s| s == server)
-    || snapshot::service_runtime_server(&snap, service)
-      == Some(server)
+  let blocked = if let Some(task) =
+    service.strip_prefix(wharf_api_types::agent::TASK_DATA_PREFIX)
   {
-    progress(format!("服务已回到 {server}，取消清理"));
-    None
-  } else if row
-    .is_some_and(|r| Some(r.instance_id.as_str()) != instance_id)
-  {
-    progress(format!(
-      "服务 {service} 已同名重建，取消旧实例的数据清理"
-    ));
-    None
-  } else if let Some(reason) =
-    crate::data_cleanup::migration_block(&snap, service, server)
-  {
-    Some(reason)
-  } else {
-    let result: RemoveDataResult = state
-      .hub
-      .dispatch_cleanup(
-        server,
-        service,
-        progress.clone(),
-        cancel,
-        guard,
-      )
+    let task_name = task.to_string();
+    let current_server: Option<String> = state
+      .db
+      .call(move |c| {
+        Ok(
+          crate::tasks::load_one_with_version_in(c, &task_name)?
+            .map(|(spec, _)| spec.server),
+        )
+      })
       .await?;
-    if result.removed {
-      progress(format!("已删除 {server} 上 /srv/{service}"));
+    if current_server.as_deref() == Some(server) {
+      progress(format!(
+        "任务 {task} 当前在 {server} 上运行，取消清理"
+      ));
       None
     } else {
-      Some(format!("仍有容器挂载：{}", result.blocked_by.join("、")))
+      let result: RemoveDataResult = state
+        .hub
+        .dispatch_cleanup(
+          server,
+          service,
+          progress.clone(),
+          cancel,
+          guard,
+        )
+        .await?;
+      if result.removed {
+        progress(format!("已删除 {server} 上 /srv/{service}"));
+        None
+      } else {
+        Some(format!(
+          "仍有容器挂载：{}",
+          result.blocked_by.join("、")
+        ))
+      }
+    }
+  } else {
+    let row = snap.world.services.get(service);
+    if row.is_some_and(|r| r.spec.server == server)
+      || snap.deployed.get(service).is_some_and(|s| s == server)
+      || snapshot::service_runtime_server(&snap, service)
+        == Some(server)
+    {
+      progress(format!("服务已回到 {server}，取消清理"));
+      None
+    } else if row
+      .is_some_and(|r| Some(r.instance_id.as_str()) != instance_id)
+    {
+      progress(format!(
+        "服务 {service} 已同名重建，取消旧实例的数据清理"
+      ));
+      None
+    } else if let Some(reason) =
+      crate::data_cleanup::migration_block(&snap, service, server)
+    {
+      Some(reason)
+    } else {
+      let result: RemoveDataResult = state
+        .hub
+        .dispatch_cleanup(
+          server,
+          service,
+          progress.clone(),
+          cancel,
+          guard,
+        )
+        .await?;
+      if result.removed {
+        progress(format!("已删除 {server} 上 /srv/{service}"));
+        None
+      } else {
+        Some(format!(
+          "仍有容器挂载：{}",
+          result.blocked_by.join("、")
+        ))
+      }
     }
   };
   if let Some(reason) = &blocked {
