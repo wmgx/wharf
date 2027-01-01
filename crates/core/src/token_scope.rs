@@ -190,7 +190,7 @@ pub fn check_service_scope(
       | ["", "api", "routes", _, "sso", "test" | "refresh"]
       | ["", "api", "sso", "test-all"]
       | ["", "api", "ip-acl", "allow-me"]
-      | ["", "api", "plan" | "apply" | "undo"]
+      | ["", "api", "plan" | "apply" | "undo" | "verify"]
       | ["", "api", "data", "cleanup"]
       | ["", "api", "runs", _, "cancel" | "retry"]
       | ["", "api", "convert", "docker-run"] => {
@@ -909,6 +909,7 @@ mod tests {
       (Method::DELETE, "/api/alerts/custom/slow"),
       (Method::POST, "/api/routes/blog.example.com/cert/retry"),
       (Method::POST, "/api/routes/blog.example.com/failover"),
+      (Method::POST, "/api/verify"),
       (Method::PUT, "/api/routes/blog.example.com/note"),
     ] {
       assert!(check_service_scope(&scope, &method, path), "{path}");

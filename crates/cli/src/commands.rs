@@ -51,6 +51,7 @@ pub(crate) mod list_edits;
 pub(crate) mod route_advanced;
 pub(crate) mod route_rules;
 pub(crate) mod up;
+pub(crate) mod verify;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -530,6 +531,7 @@ async fn dispatch_command(
       crate::public_service::run(c, cmd, j).await
     }
     Command::Up(args) => up::run(c, args, j).await,
+    Command::Verify(args) => verify::run(c, args, j).await,
     Command::Deploy {
       dir,
       name,
@@ -1696,6 +1698,53 @@ pub(crate) async fn apply_prepared_plan(
   context: Option<(&str, serde_json::Value)>,
 ) -> CliResult<()> {
   finish_prepared_plan(c, plan, flags, j, None, context).await
+}
+
+/// 执行准备好的计划并返回 `(plan, run, armed)`；预览或无变化时直接输出并返回 `Ok(None)`。
+pub(crate) async fn run_prepared_plan(
+  c: &Client,
+  plan: Plan,
+  flags: ApplyFlags,
+  j: bool,
+  context: Option<(&str, serde_json::Value)>,
+) -> CliResult<Option<(Plan, Run, bool)>> {
+  if !flags.apply || plan.items.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  let verify_before_dns = flags.dns_verify.mode();
+  let missing: Vec<&String> = plan
+    .needs_confirm
+    .iter()
+    .filter(|a| !flags.confirm.contains(a))
+    .collect();
+  if !missing.is_empty() {
+    finish_prepared_plan(c, plan, flags, j, None, context).await?;
+    return Ok(None);
+  }
+  if !j && !print::is_quiet() {
+    print::plan_with(&plan, false);
+  }
+  let confirm_within_secs = crate::exec_guard::parse_confirm_within(
+    flags.confirm_within.as_deref(),
+  )?;
+  let wait_lock_secs =
+    crate::exec_guard::validate_wait_lock(flags.wait_lock)?;
+  let armed = confirm_within_secs.is_some();
+  let req = ApplyRequest {
+    plan_id: plan.plan_id.clone(),
+    confirm: flags.confirm,
+    skip_snapshot: false,
+    verify_before_dns,
+    confirm_within_secs,
+    wait_lock_secs,
+  };
+  let resp: ApplyResponse = c.post("/api/apply", &req).await?;
+  let mut run = wait_run(c, &resp.run_id, j, &[]).await?;
+  if flags.brief {
+    crate::plan_cmd::compact_run(&mut run);
+  }
+  Ok(Some((plan, run, armed)))
 }
 
 async fn finish_prepared_plan(

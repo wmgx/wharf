@@ -200,7 +200,9 @@ struct Selection {
   servers: BTreeSet<String>,
 }
 
-fn route_services(route: &RouteSpec) -> impl Iterator<Item = &str> {
+pub(crate) fn route_services(
+  route: &RouteSpec,
+) -> impl Iterator<Item = &str> {
   (route.upstream.is_none()
     && route.redirect.is_none()
     && !route.service.is_empty())
@@ -706,7 +708,7 @@ struct RouteChecks<'a> {
   manual: bool,
 }
 
-fn use_egress_for_doctor(
+pub(crate) fn use_egress_for_doctor(
   snap: &Snapshot,
   route: Option<(&RouteSpec, &GatewaySpec)>,
   matches_exit: bool,
@@ -1217,7 +1219,7 @@ struct ServiceHop<'a> {
   bad_gateway: bool,
 }
 
-fn missing_upstream(
+pub(crate) fn missing_upstream(
   server: &str,
   error: Option<ApiError>,
 ) -> DoctorCheck {
@@ -1478,7 +1480,7 @@ pub(crate) fn certificate_error(detail: &str) -> bool {
 }
 
 /// reqwest 的错误信息在 source 链里（证书、连接拒绝等）。
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
   let mut parts = vec![e.to_string()];
   let mut source = e.source();
   while let Some(s) = source {
@@ -1489,7 +1491,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
   parts.join("：")
 }
 
-fn gateway_check(
+pub(crate) fn gateway_check(
   live: &LiveMap,
   name: &str,
   server: &str,
@@ -1520,7 +1522,7 @@ fn gateway_check(
   }
 }
 
-fn probe_addr(upstream: &str) -> Option<String> {
+pub(crate) fn probe_addr(upstream: &str) -> Option<String> {
   let upstream = upstream.trim();
   if upstream.contains("://") {
     let url = reqwest::Url::parse(upstream).ok()?;
@@ -1603,7 +1605,7 @@ fn check_external() -> DoctorCheck {
   check("container", "外部上游", CheckStatus::Skip, "不归 Wharf 管")
 }
 
-fn container_of_service(
+pub(crate) fn container_of_service(
   world: &World,
   live: &LiveMap,
   service: &str,

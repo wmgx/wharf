@@ -209,6 +209,7 @@ mod uploads;
 mod uptime;
 mod variables;
 mod vendor_checks;
+mod verify;
 mod views;
 mod wait_for;
 mod web;

@@ -464,6 +464,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       post(crate::core_backup::unlock),
     )
     .route("/api/doctor", get(crate::doctor::doctor))
+    .route("/api/verify", post(crate::verify::verify))
     .route("/api/metrics", get(crate::metrics::query))
     .route("/api/metrics/usage", get(crate::metrics::usage))
     .route("/api/metrics/top", get(crate::resource_top::usage))

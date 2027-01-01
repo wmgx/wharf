@@ -461,6 +461,9 @@ pub enum Command {
     #[arg(long)]
     server: Option<String>,
   },
+  /// 发布验收：一次性检查容器健康、端口、网关到上游、DNS、HTTPS、门禁生效及指定路径。
+  /// 有失败或无法判断时退出码为 1，不自动回滚并给出可直接运行的回滚命令。
+  Verify(commands::verify::VerifyArgs),
   /// 打点：服务器或服务的资源曲线（host.* / svc.*），或加 `--prometheus` 导出 Prometheus 指标。
   Metrics {
     /// 服务器名或服务名（使用 `--prometheus` 时无需填写）。
@@ -3630,6 +3633,17 @@ async fn main() {
     cli.json = true;
   }
   print::set_json(cli.json);
+  if let Command::Verify(ref mut args) = cli.command
+    && let Err(err) = commands::verify::hydrate_checks(
+      args,
+      matches.subcommand_matches("verify"),
+    )
+  {
+    if let client::CliError::Api(api) = err {
+      print::error(&api, cli.json);
+    }
+    std::process::exit(1);
+  }
   if let Some(reason) = &cli.reason {
     let _ = client::REASON.set(reason.clone());
   }

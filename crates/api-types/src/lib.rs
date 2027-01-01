@@ -44,6 +44,7 @@ pub mod task_runtime;
 pub mod token;
 pub mod trusted_proxies;
 pub mod tunnel;
+pub mod verify;
 pub mod view;
 pub mod web_schema;
 

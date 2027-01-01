@@ -64,7 +64,7 @@ wharf service history app --json
 wharf service rollback app --json
 ```
 
-代码仓库根目录带 `wharf.toml` 时优先用 `wharf up [目录]`（只读指定目录、不向上递归），一条命令打包源码并生成同时含服务和路由的计划；默认只预览，加 `--apply` 执行（高危变更仍须 `--confirm`），未写字段保持线上现值并在预览列出（来源切换时显眼提示并单独列出将清空字段），删域名只提示不自动删线上路由，清单域名若已被非本服务普通路由占用直接返回 Conflict 不生成计划，环境变量与 `build.build_args` 均禁止明文密钥（密钥只能写 `[[NAME]]` 引用或 `build.build_secrets`）。新项目用 `wharf up --init` 生成配置，已有本机源码服务用 `wharf up --init --from <服务>` 反向生成（绝不写密钥明文，不覆盖已有文件）。字段说明查 `wharf schema wharf_manifest`。
+代码仓库根目录带 `wharf.toml` 时优先用 `wharf up [目录]`（只读指定目录、不向上递归），一条命令打包源码并生成同时含服务和路由的计划；默认只预览，加 `--apply` 执行（高危变更仍须 `--confirm`），部署成功后自动执行发布验收（可在 `wharf.toml` 的 `[verify]` 配置路径/状态码/关键字/超时，加 `--no-verify` 跳过；验收失败不自动回滚并给出可直接运行的回滚命令，且退出码 1 / `deploy_succeeded: true` 与部署失败退出码 4 区分），未写字段保持线上现值并在预览列出（来源切换时显眼提示并单独列出将清空字段），删域名只提示不自动删线上路由，清单域名若已被非本服务普通路由占用直接返回 Conflict 不生成计划，环境变量与 `build.build_args` 均禁止明文密钥（密钥只能写 `[[NAME]]` 引用或 `build.build_secrets`）。新项目用 `wharf up --init` 生成配置，已有本机源码服务用 `wharf up --init --from <服务>` 反向生成（绝不写密钥明文，不覆盖已有文件）。字段说明查 `wharf schema wharf_manifest`。
 
 三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、包管理器（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`）、Dockerfile 和默认端口；源码构建支持 `--build-arg`、`--target`、`--build-secret`（敏感构建凭据勿放 `--build-arg`）、`--push-to`（构建后推送到镜像仓库）以及 `wharf service rebuild <名> --no-cache`。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
 更新已有服务时只传要调整的参数。执行后检查 `service show` 和日志，回滚可用 `--to <部署记录ID>` 指定版本。
@@ -94,6 +94,7 @@ wharf wait service app --json
 
 ```bash
 wharf route add app.example.test --service app --json
+wharf verify app --path /health --status 200 --keyword ok --json
 wharf doctor app.example.test --json
 wharf service logs app --since 1h --errors --json
 wharf route logs app.example.test --status 5xx --since 1h
@@ -102,7 +103,7 @@ wharf server logs s1 --errors --json
 wharf ops core logs --since 1h --errors --json
 ```
 
-`doctor` 按解析、HTTPS、网关、上游和容器定位首个故障。`status` 的 `issues` 列待处理事项，按各项的 `hint` 排查。
+`verify` 一次性逐项验收容器运行与健康、端口、网关到上游、DNS、HTTPS、门禁生效及指定路径（支持重复 `--path`/`--status`/`--keyword` 与 `--timeout`，默认 60s，可取消，只探测目标服务自有端口与已登记域名且不跟随外部跳转；有失败或无法判断时退出码 1、不自动回滚并给出回滚命令）。`doctor` 按解析、HTTPS、网关、上游和容器定位首个故障。`status` 的 `issues` 列待处理事项，按各项的 `hint` 排查。
 
 来源 IP 排行的 `protected_reason` 会标出受保护地址，`route ban add` 和重新启用封禁时会拦截受管服务器公网 IP 和可信代理，核实影响后才能用 `--force` 覆盖。IP 规则下发失败会自动补发。
 
