@@ -114,22 +114,11 @@ pub(crate) async fn run(
   let mut gateway_syncs = BTreeSet::new();
   let mut server_plans: BTreeMap<String, ServerPlan> =
     BTreeMap::new();
-  let mut plan_for = |server: &str| {
-    server_plans.entry(server.to_string()).or_insert_with(|| {
-      ServerPlan {
-        check_disk: false,
-        ports: Vec::new(),
-        mounts: Vec::new(),
-        compose: Vec::new(),
-        extra_images: Vec::new(),
-      }
-    })
-  };
 
   for step in steps {
     match &step.step {
       Step::EnsureDirs { server, dirs, .. } => {
-        let plan = plan_for(server);
+        let plan = plan_for(&mut server_plans, server);
         plan.check_disk = true;
         for dir in dirs {
           ensure_dirs.insert((
@@ -147,25 +136,28 @@ pub(crate) async fn run(
       Step::ServiceUp { service, .. } => {
         service_ups.insert(service.clone());
         if let Some(row) = desired.services.get(service) {
-          plan_for(&row.spec.server).check_disk = true;
+          plan_for(&mut server_plans, &row.spec.server).check_disk =
+            true;
         }
       }
       Step::ServiceStart { service, .. } => {
         service_starts.insert(service.clone());
         if let Some(row) = desired.services.get(service) {
-          plan_for(&row.spec.server).check_disk = true;
+          plan_for(&mut server_plans, &row.spec.server).check_disk =
+            true;
         }
       }
       Step::GatewaySync { gateway, .. } => {
         gateway_syncs.insert(gateway.clone());
         if let Some(gw) = desired.gateways.get(gateway) {
-          plan_for(&gw.spec.server).check_disk = true;
+          plan_for(&mut server_plans, &gw.spec.server).check_disk =
+            true;
         }
       }
       Step::VolumeSync { to, .. }
       | Step::LinkUp { server: to, .. }
       | Step::TailscaleUp { server: to, .. } => {
-        plan_for(to).check_disk = true;
+        plan_for(&mut server_plans, to).check_disk = true;
       }
       _ => {}
     }
@@ -219,13 +211,15 @@ pub(crate) async fn run(
             || img.clone(),
             |digest| pinned_ref(&img, digest),
           );
-          plan_for(server).extra_images.push(ImageTarget {
-            address: address.clone(),
-            label: label.clone(),
-            image: img,
-            reference,
-            explicit_platform,
-          });
+          plan_for(&mut server_plans, server).extra_images.push(
+            ImageTarget {
+              address: address.clone(),
+              label: label.clone(),
+              image: img,
+              reference,
+              explicit_platform,
+            },
+          );
         }
       }
     }
@@ -234,13 +228,13 @@ pub(crate) async fn run(
       && let Some(target) =
         service_port_target(name, row, desired, net, status)
     {
-      plan_for(server).ports.push(target);
+      plan_for(&mut server_plans, server).ports.push(target);
     }
     collect_service_mounts(
       name,
       row,
       &address,
-      &mut plan_for(server).mounts,
+      &mut plan_for(&mut server_plans, server).mounts,
     );
     if matches!(
       row.spec.source,
@@ -256,11 +250,13 @@ pub(crate) async fn run(
         crate::render::mark_compose_refs(&template, |_| {
           "wharf_preflight_placeholder".to_string()
         });
-      plan_for(server).compose.push(PreflightComposeCheck {
-        address: address.clone(),
-        project: name.clone(),
-        compose,
-      });
+      plan_for(&mut server_plans, server).compose.push(
+        PreflightComposeCheck {
+          address: address.clone(),
+          project: name.clone(),
+          compose,
+        },
+      );
     }
   }
 
@@ -274,13 +270,13 @@ pub(crate) async fn run(
       && let Some(target) =
         service_port_target(name, row, desired, net, status)
     {
-      plan_for(server).ports.push(target);
+      plan_for(&mut server_plans, server).ports.push(target);
     }
     collect_service_mounts(
       name,
       row,
       &address,
-      &mut plan_for(server).mounts,
+      &mut plan_for(&mut server_plans, server).mounts,
     );
   }
 
@@ -298,18 +294,20 @@ pub(crate) async fn run(
         || prev.spec.server != gw.spec.server
     }) {
       let image = crate::render::gateway_image(&gw.spec);
-      plan_for(server).extra_images.push(ImageTarget {
-        address: address.clone(),
-        label,
-        image: image.clone(),
-        reference: image,
-        explicit_platform: None,
-      });
+      plan_for(&mut server_plans, server).extra_images.push(
+        ImageTarget {
+          address: address.clone(),
+          label,
+          image: image.clone(),
+          reference: image,
+          explicit_platform: None,
+        },
+      );
     }
     if let Some(target) =
       gateway_port_target(gateway, gw, old, status)
     {
-      plan_for(server).ports.push(target);
+      plan_for(&mut server_plans, server).ports.push(target);
     }
   }
 
@@ -433,4 +431,19 @@ pub(crate) fn project_scoped(
     finding.address.starts_with("server/")
       || item_addresses.contains(finding.address.as_str())
   });
+}
+
+fn plan_for<'a>(
+  plans: &'a mut BTreeMap<String, ServerPlan>,
+  server: &str,
+) -> &'a mut ServerPlan {
+  plans
+    .entry(server.to_string())
+    .or_insert_with(|| ServerPlan {
+      check_disk: false,
+      ports: Vec::new(),
+      mounts: Vec::new(),
+      compose: Vec::new(),
+      extra_images: Vec::new(),
+    })
 }
