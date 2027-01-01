@@ -153,6 +153,7 @@ mod report;
 mod report_guard;
 mod resource_top;
 mod rollback;
+mod route_explain;
 mod rules;
 mod run_logs;
 mod schedule;

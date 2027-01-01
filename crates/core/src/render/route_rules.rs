@@ -3,13 +3,23 @@
 use std::{collections::BTreeSet, fmt::Write};
 
 use wharf_api_types::spec::{
-  GatewaySpec, GatewayTls, RouteProfile, UpstreamProtocol,
+  GatewaySpec, GatewayTls, PathRedirect, RouteCorsSpec, RouteProfile,
+  UpstreamProtocol,
 };
 
 use super::{ERROR_PAGE_END, Site, SitePath, hash};
 
 const WELL_KNOWN_END: &str = "WHARF_WELL_KNOWN";
 const DEFAULT_LARGE_UPLOAD_MB: u32 = 2048;
+
+pub(crate) const DEFAULT_INTERNAL_RANGES: &[&str] =
+  &["127.0.0.0/8", "::1/128"];
+
+pub(crate) const STATIC_CACHE_PATTERNS: &[&str] = &[
+  "*.js", "*.css", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp",
+  "*.avif", "*.svg", "*.ico", "*.woff", "*.woff2", "*.ttf", "*.eot",
+  "*.otf",
+];
 
 /// 内置的服务已下线页（410）。
 const DEFAULT_OFFLINE_PAGE: &str = concat!(
@@ -260,14 +270,18 @@ pub(super) fn render_site_error_page(
     .unwrap();
 }
 
+pub(crate) fn effective_redirect_status(status: Option<u16>) -> u16 {
+  status.unwrap_or(301)
+}
+
 pub(super) fn redirect_code_token(status: Option<u16>) -> String {
-  match status {
-    None | Some(301) => "permanent".into(),
-    Some(code) => code.to_string(),
+  match effective_redirect_status(status) {
+    301 => "permanent".into(),
+    code => code.to_string(),
   }
 }
 
-pub(super) fn expand_guard_paths(paths: &[String]) -> Vec<String> {
+pub(crate) fn expand_guard_paths(paths: &[String]) -> Vec<String> {
   let mut out = Vec::new();
   for path in paths {
     if let Some(root) = path.strip_suffix("/*")
@@ -281,6 +295,32 @@ pub(super) fn expand_guard_paths(paths: &[String]) -> Vec<String> {
     }
   }
   out
+}
+
+/// 与 Caddy `path` 匹配器一致的路径匹配（支持精确匹配、前缀 `/*`、后缀 `*.ext` 与通用 `*` 通配）。
+pub(crate) fn caddy_path_matches(
+  pattern: &str,
+  req_path: &str,
+) -> bool {
+  if !pattern.contains('*') {
+    return req_path == pattern;
+  }
+  let mut parts = pattern.split('*');
+  let first = parts.next().unwrap_or("");
+  if !req_path.starts_with(first) {
+    return false;
+  }
+  let mut rest = &req_path[first.len()..];
+  let Some(last) = parts.next_back() else {
+    return true;
+  };
+  for mid in parts {
+    let Some(pos) = rest.find(mid) else {
+      return false;
+    };
+    rest = &rest[pos + mid.len()..];
+  }
+  rest.ends_with(last)
 }
 
 fn caddy_quote(value: &str) -> String {
@@ -306,7 +346,7 @@ fn referer_host_regex(pattern: &str) -> String {
   }
 }
 
-fn allowed_referer_regex(site: &Site) -> String {
+pub(crate) fn allowed_referer_regex(site: &Site) -> String {
   let mut hosts = BTreeSet::new();
   hosts.insert(site.hostname.clone());
   if let Some(gate) = &site.gate
@@ -446,7 +486,7 @@ pub(crate) fn path_specificity_key(
   )
 }
 
-fn uses_handle_paths(site: &Site) -> bool {
+pub(crate) fn uses_handle_paths(site: &Site) -> bool {
   site.default_path.is_some()
     || !site.path_redirects.is_empty()
     || site
@@ -455,17 +495,20 @@ fn uses_handle_paths(site: &Site) -> bool {
       .any(|p| p.strip_prefix || p.rewrite.is_some())
 }
 
+pub(crate) fn well_known_content_type(body: &str) -> &'static str {
+  let trimmed = body.trim();
+  if (trimmed.starts_with('{') || trimmed.starts_with('['))
+    && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+  {
+    "application/json; charset=utf-8"
+  } else {
+    "text/plain; charset=utf-8"
+  }
+}
+
 pub(super) fn render_well_known(out: &mut String, site: &Site) {
   for (idx, (rel, body)) in site.well_known.iter().enumerate() {
-    let trimmed = body.trim();
-    let content_type = if (trimmed.starts_with('{')
-      || trimmed.starts_with('['))
-      && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
-    {
-      "application/json; charset=utf-8"
-    } else {
-      "text/plain; charset=utf-8"
-    };
+    let content_type = well_known_content_type(body);
     writeln!(
       out,
       "\t@wharf_wk_{idx} {{\n\t\tmethod GET HEAD\n\t\tpath /.well-known/{rel}\n\t}}\n\theader @wharf_wk_{idx} Content-Type \"{content_type}\"\n\trespond @wharf_wk_{idx} <<{WELL_KNOWN_END}"
@@ -482,10 +525,9 @@ pub(super) fn render_well_known(out: &mut String, site: &Site) {
   }
 }
 
-pub(super) fn render_cors(out: &mut String, site: &Site) {
-  let Some(cors) = &site.cors else {
-    return;
-  };
+pub(crate) fn cors_defaults(
+  cors: &RouteCorsSpec,
+) -> (String, String, u32) {
   let methods = if cors.methods.is_empty() {
     "GET, POST, PUT, PATCH, DELETE, OPTIONS".to_string()
   } else {
@@ -497,6 +539,22 @@ pub(super) fn render_cors(out: &mut String, site: &Site) {
     cors.headers.join(", ")
   };
   let max_age = cors.max_age.unwrap_or(600);
+  (methods, headers, max_age)
+}
+
+pub(crate) fn cors_allowed_origin_regex(
+  origins: &[String],
+) -> String {
+  let escaped: Vec<String> =
+    origins.iter().map(|o| o.replace('.', "\\.")).collect();
+  format!("^(?:{})$", escaped.join("|"))
+}
+
+pub(super) fn render_cors(out: &mut String, site: &Site) {
+  let Some(cors) = &site.cors else {
+    return;
+  };
+  let (methods, headers, max_age) = cors_defaults(cors);
   if cors.origins.iter().any(|o| o == "*") {
     writeln!(
       out,
@@ -505,9 +563,7 @@ pub(super) fn render_cors(out: &mut String, site: &Site) {
     .unwrap();
     return;
   }
-  let escaped: Vec<String> =
-    cors.origins.iter().map(|o| o.replace('.', "\\.")).collect();
-  let regex = format!("^(?:{})$", escaped.join("|"));
+  let regex = cors_allowed_origin_regex(&cors.origins);
   writeln!(
     out,
     "\t@wharf_cors_origin header_regexp Origin `{regex}`\n\t@wharf_cors_preflight {{\n\t\tmethod OPTIONS\n\t\theader_regexp Origin `{regex}`\n\t\theader Access-Control-Request-Method *\n\t}}"
@@ -532,27 +588,108 @@ pub(super) fn render_cors(out: &mut String, site: &Site) {
   .unwrap();
 }
 
-pub(super) fn render_traffic_controls(out: &mut String, site: &Site) {
-  let max_body_mb = site.max_body_mb.or_else(|| {
+pub(crate) fn effective_max_body_mb(site: &Site) -> Option<u32> {
+  site.max_body_mb.or_else(|| {
     (site.profile == Some(RouteProfile::LargeUpload))
       .then_some(DEFAULT_LARGE_UPLOAD_MB)
-  });
-  if let Some(mb) = max_body_mb {
-    writeln!(out, "\trequest_body {{\n\t\tmax_size {mb}MB\n\t}}")
-      .unwrap();
-  }
+  })
+}
+
+pub(crate) fn effective_compress(site: &Site) -> bool {
   let skip_compress = site.profile == Some(RouteProfile::Stream)
     || matches!(
       site.upstream_protocol,
       Some(UpstreamProtocol::Grpc | UpstreamProtocol::Grpcs)
     );
-  if site.compress && !skip_compress {
+  site.compress && !skip_compress
+}
+
+pub(crate) fn effective_upstream_timeout(
+  site: &Site,
+) -> Option<(u32, u32)> {
+  if let Some(secs) = site.upstream_timeout_secs {
+    return Some((secs, secs));
+  }
+  match site.profile {
+    Some(RouteProfile::Stream) => Some((600, 600)),
+    Some(RouteProfile::LongConn | RouteProfile::LargeUpload) => {
+      Some((600, 1800))
+    }
+    None => None,
+  }
+}
+
+pub(crate) fn apply_path_redirect(
+  rule: &PathRedirect,
+  req_path: &str,
+) -> Option<(u16, String, bool)> {
+  if !caddy_path_matches(&rule.from, req_path) {
+    return None;
+  }
+  let code = rule.status.unwrap_or(301);
+  if let Some(prefix) = rule.to.strip_suffix("/*") {
+    let strip = rule.from.strip_suffix("/*").unwrap_or(&rule.from);
+    let suffix = req_path.strip_prefix(strip).unwrap_or(req_path);
+    Some((code, format!("{prefix}{suffix}"), true))
+  } else {
+    Some((code, rule.to.clone(), false))
+  }
+}
+
+pub(crate) fn rewrite_site_path(
+  p: &SitePath,
+  req_path: &str,
+) -> String {
+  if p.strip_prefix {
+    let strip = p.path.strip_suffix("/*").unwrap_or(&p.path);
+    let stripped = req_path.strip_prefix(strip).unwrap_or(req_path);
+    if stripped.is_empty() {
+      "/".to_string()
+    } else {
+      stripped.to_string()
+    }
+  } else if let Some(rewrite) = &p.rewrite {
+    if let (Some(from_prefix), Some(to_prefix)) =
+      (p.path.strip_suffix('*'), rewrite.strip_suffix('*'))
+    {
+      req_path.replacen(from_prefix, to_prefix, 1)
+    } else {
+      rewrite.clone()
+    }
+  } else {
+    req_path.to_string()
+  }
+}
+
+pub(crate) fn sorted_path_redirects(
+  site: &Site,
+) -> Vec<&PathRedirect> {
+  let mut redirects: Vec<_> = site.path_redirects.iter().collect();
+  redirects.sort_by_key(|r| path_specificity_key(&r.from));
+  redirects
+}
+
+pub(crate) fn sorted_site_paths(site: &Site) -> Vec<&SitePath> {
+  let mut paths: Vec<&SitePath> = site.paths.iter().collect();
+  paths.sort_by_key(|p| path_specificity_key(&p.path));
+  paths
+}
+
+pub(super) fn render_traffic_controls(out: &mut String, site: &Site) {
+  if let Some(mb) = effective_max_body_mb(site) {
+    writeln!(out, "\trequest_body {{\n\t\tmax_size {mb}MB\n\t}}")
+      .unwrap();
+  }
+  if effective_compress(site) {
     out.push_str("\tencode zstd gzip\n");
   }
   if site.cache_static {
-    out.push_str(
-      "\t@wharf_static {\n\t\tmethod GET HEAD\n\t\tpath *.js *.css *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.ico *.woff *.woff2 *.ttf *.eot *.otf\n\t}\n\theader @wharf_static ?Cache-Control \"public, max-age=604800\"\n",
-    );
+    writeln!(
+      out,
+      "\t@wharf_static {{\n\t\tmethod GET HEAD\n\t\tpath {}\n\t}}\n\theader @wharf_static ?Cache-Control \"public, max-age=604800\"",
+      STATIC_CACHE_PATTERNS.join(" ")
+    )
+    .unwrap();
   }
   if let Some(max) = site.max_in_flight {
     writeln!(out, "\twharf_inflight {max} 2s").unwrap();
@@ -639,24 +776,11 @@ fn render_reverse_proxy_body(
       None | Some(UpstreamProtocol::Http) => {}
     }
   }
-  if let Some(secs) = site.upstream_timeout_secs {
-    transport.push(format!("response_header_timeout {secs}s"));
-    transport.push(format!("read_timeout {secs}s"));
-    transport.push(format!("write_timeout {secs}s"));
-  } else {
-    match site.profile {
-      Some(RouteProfile::Stream) => {
-        transport.push("response_header_timeout 600s".to_string());
-        transport.push("read_timeout 600s".to_string());
-        transport.push("write_timeout 600s".to_string());
-      }
-      Some(RouteProfile::LongConn | RouteProfile::LargeUpload) => {
-        transport.push("response_header_timeout 600s".to_string());
-        transport.push("read_timeout 1800s".to_string());
-        transport.push("write_timeout 1800s".to_string());
-      }
-      None => {}
-    }
+  if let Some((resp_secs, rw_secs)) = effective_upstream_timeout(site)
+  {
+    transport.push(format!("response_header_timeout {resp_secs}s"));
+    transport.push(format!("read_timeout {rw_secs}s"));
+    transport.push(format!("write_timeout {rw_secs}s"));
   }
   if !transport.is_empty() {
     writeln!(out, "{indent}transport http {{").unwrap();
@@ -720,9 +844,7 @@ pub(super) fn render_paths_and_upstreams(
       .unwrap();
   }
   if !site.path_redirects.is_empty() {
-    let mut redirects: Vec<_> = site.path_redirects.iter().collect();
-    redirects.sort_by_key(|r| path_specificity_key(&r.from));
-    for rule in redirects {
+    for rule in sorted_path_redirects(site) {
       let code = rule.status.unwrap_or(301);
       if let Some(prefix) = rule.to.strip_suffix("/*") {
         let strip =
@@ -744,9 +866,7 @@ pub(super) fn render_paths_and_upstreams(
     }
   }
   if uses_handle_paths(site) {
-    let mut paths: Vec<&SitePath> = site.paths.iter().collect();
-    paths.sort_by_key(|p| path_specificity_key(&p.path));
-    for p in paths {
+    for p in sorted_site_paths(site) {
       if p.strip_prefix {
         let strip = p.path.strip_suffix("/*").unwrap_or(&p.path);
         writeln!(

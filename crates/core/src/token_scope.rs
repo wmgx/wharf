@@ -185,7 +185,8 @@ pub fn check_service_scope(
       ["", "api", "alerts", id] if *id != "options" => {
         *method == Method::PUT
       }
-      ["", "api", "routes", _, "cert", "retry"]
+      ["", "api", "routes", "explain"]
+      | ["", "api", "routes", _, "cert", "retry"]
       | ["", "api", "routes", _, "failover"]
       | ["", "api", "routes", _, "sso", "test" | "refresh"]
       | ["", "api", "sso", "test-all"]
@@ -907,6 +908,7 @@ mod tests {
       (Method::POST, "/api/alerts/unack"),
       (Method::POST, "/api/alerts/custom"),
       (Method::DELETE, "/api/alerts/custom/slow"),
+      (Method::POST, "/api/routes/explain"),
       (Method::POST, "/api/routes/blog.example.com/cert/retry"),
       (Method::POST, "/api/routes/blog.example.com/failover"),
       (Method::PUT, "/api/routes/blog.example.com/note"),

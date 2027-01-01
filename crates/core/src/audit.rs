@@ -300,7 +300,13 @@ fn percent_decode(s: &str) -> Option<String> {
 
 pub fn should_record(method: &Method, path: &str) -> bool {
   if !path.starts_with("/api/")
-    || matches!(path, "/api/login" | "/api/logout" | "/api/setup")
+    || matches!(
+      path,
+      "/api/login"
+        | "/api/logout"
+        | "/api/setup"
+        | "/api/routes/explain"
+    )
   {
     return false;
   }

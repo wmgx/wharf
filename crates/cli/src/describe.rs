@@ -713,6 +713,7 @@ fn effect(
       | "alert digest"
       | "route cert"
       | "route dns-check"
+      | "route explain"
       | "dns discover"
       | "edge quota"
       | "gateway config"
@@ -959,6 +960,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "cert list" => "cert_board",
     "gateway origin-cert" => "origin_cert",
     "route dns-check" => "dns_check",
+    "route explain" => "route_explain",
     "external list" => "external",
     "audit" => "audit",
     "core snapshot list" => "core_snapshots",
@@ -1599,6 +1601,7 @@ mod view_meta_tests {
       ("wharf ops notify target test", "admin", "notify_test"),
       ("wharf route ban enable", "admin", "ip_ban_created"),
       ("wharf route allow-me enable", "admin", "allow_me_result"),
+      ("wharf route explain", "read", "route_explain"),
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),

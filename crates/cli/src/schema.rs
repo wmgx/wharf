@@ -171,6 +171,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ),
     ("gateway_view", schema_for!(view::GatewayView)),
     ("route_view", schema_for!(view::RouteView)),
+    (
+      "route_explain",
+      schema_for!(wharf_api_types::route_explain::RouteExplainView),
+    ),
     ("ip_ban", schema_for!(view::IpBanView)),
     ("ip_ban_created", schema_for!(view::IpBanCreateResult)),
     ("allow_lease", schema_for!(view::AllowLeaseView)),

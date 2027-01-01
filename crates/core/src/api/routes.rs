@@ -835,6 +835,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::logs_stream::gateway),
     )
     .route("/api/routes", get(list_routes))
+    .route("/api/routes/explain", post(crate::route_explain::post))
     .route("/api/shares", get(crate::share::list))
     .route(
       "/api/ip-acl/bans",

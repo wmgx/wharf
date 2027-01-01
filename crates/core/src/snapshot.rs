@@ -1245,95 +1245,120 @@ pub fn gateway_render_with_fill(
   gateway_render_inner(world, net, name, fill, true)
 }
 
-fn gateway_render_inner(
+pub(crate) struct BuiltRouteSite {
+  pub site: render::Site,
+  pub auth_secret_missing: bool,
+  pub gate_login_missing: bool,
+  pub bearer_issuer_missing: bool,
+}
+
+enum SiteBuildMode<'a> {
+  Render {
+    custom_certs: &'a mut BTreeMap<String, (String, String)>,
+    bearer_files: &'a mut Vec<BearerFileRef>,
+  },
+  Explain,
+}
+
+impl SiteBuildMode<'_> {
+  fn is_strict(&self) -> bool {
+    matches!(self, Self::Render { .. })
+  }
+}
+
+/// 供只读 `route explain` 复用与 `gateway_render` 完全一致的单站点构造逻辑。
+pub(crate) fn build_route_site_for_explain(
   world: &World,
   net: &Net,
-  name: &str,
-  fill: render::CaddyFill<'_>,
-  include_acme_url: bool,
-) -> Result<GatewayRender, ApiError> {
-  let gateway = world.gateways.get(name).ok_or_else(|| {
-    ApiError::not_found(format!("网关 {name} 不存在"))
-  })?;
-  let mut sites = Vec::new();
-  let mut custom_certs_map: BTreeMap<String, (String, String)> =
-    BTreeMap::new();
-  let mut bearer_files: Vec<BearerFileRef> = Vec::new();
-  let caddy_tls_on = gateway.spec.kind == GatewayKind::Caddy
-    && gateway.spec.tls != GatewayTls::Off;
-  if caddy_tls_on
-    && let (Some(cert), Some(key)) =
-      (&gateway.spec.tls_cert, &gateway.spec.tls_key)
-  {
-    custom_certs_map.insert(
-      gateway_cert_stem().into(),
-      (cert.clone(), key.clone()),
-    );
-  }
-  for (host, route) in &world.routes {
-    if !world.route_gateways(&route.spec).contains(&name) {
-      continue;
-    }
-    let protection = crate::entry_protection::SiteProtection::new(
-      world,
-      net,
-      &gateway.spec,
-      host,
-      &route.spec,
-    )?;
-    let tls_cert = if caddy_tls_on {
-      if let (Some(cert), Some(key)) =
-        (&route.spec.tls_cert, &route.spec.tls_key)
-      {
-        let stem = route_cert_stem(host);
-        custom_certs_map
+  gateway_name: &str,
+  host: &str,
+  route: &crate::world::RouteRow,
+) -> Result<BuiltRouteSite, ApiError> {
+  let gateway =
+    world.gateways.get(gateway_name).ok_or_else(|| {
+      ApiError::not_found(format!("网关 {gateway_name} 不存在"))
+    })?;
+  build_route_site_inner(
+    world,
+    net,
+    (gateway_name, &gateway.spec),
+    host,
+    route,
+    SiteBuildMode::Explain,
+  )
+}
+
+fn build_route_site_inner(
+  world: &World,
+  net: &Net,
+  gateway: (&str, &wharf_api_types::spec::GatewaySpec),
+  host: &str,
+  route: &crate::world::RouteRow,
+  mut mode: SiteBuildMode<'_>,
+) -> Result<BuiltRouteSite, ApiError> {
+  let (name, gw_spec) = gateway;
+  let caddy_tls_on = gw_spec.kind == GatewayKind::Caddy
+    && gw_spec.tls != GatewayTls::Off;
+  let protection = crate::entry_protection::SiteProtection::new(
+    world,
+    net,
+    gw_spec,
+    host,
+    &route.spec,
+  )?;
+  let tls_cert = if caddy_tls_on {
+    if let (Some(cert), Some(key)) =
+      (&route.spec.tls_cert, &route.spec.tls_key)
+    {
+      let stem = route_cert_stem(host);
+      if let SiteBuildMode::Render { custom_certs, .. } = &mut mode {
+        custom_certs
           .insert(stem.clone(), (cert.clone(), key.clone()));
-        Some(cert_container_paths(&stem))
-      } else if gateway.spec.tls_cert.is_some()
-        && gateway.spec.tls_key.is_some()
-      {
-        Some(cert_container_paths(gateway_cert_stem()))
-      } else {
-        None
       }
+      Some(cert_container_paths(&stem))
+    } else if gw_spec.tls_cert.is_some() && gw_spec.tls_key.is_some()
+    {
+      Some(cert_container_paths(gateway_cert_stem()))
     } else {
       None
-    };
-    let site_dns = if tls_cert.is_some() {
-      None
-    } else if let Some(suffix) = host.strip_prefix("*.") {
-      (gateway.spec.tls == GatewayTls::Auto)
-        .then(|| suffix.to_string())
-    } else {
-      ((gateway.spec.acme_challenge
-        == wharf_api_types::spec::AcmeChallenge::Dns
-        || route.spec.internal)
-        && gateway.spec.tls == GatewayTls::Auto
-        && !host.split_once('.').is_some_and(|(_, zone)| {
-          gateway.spec.wildcard.iter().any(|z| z == zone)
-        }))
-      .then(|| host.clone())
-    };
-    let banned_ips = net.ip_acl.banned_for_route(name, host);
-    if route.spec.disabled {
-      if crate::gate::is_core_host(world, net, host) {
-        return Err(
-          ApiError::invalid("控制面自己的域名不能临时停用")
-            .with_hint(
-              "如需替换控制面入口，请先准备备用入口后再删除路由",
-            ),
-        );
-      }
-      sites.push(render::Site {
+    }
+  } else {
+    None
+  };
+  let site_dns = if tls_cert.is_some() {
+    None
+  } else if let Some(suffix) = host.strip_prefix("*.") {
+    (gw_spec.tls == GatewayTls::Auto).then(|| suffix.to_string())
+  } else {
+    ((gw_spec.acme_challenge
+      == wharf_api_types::spec::AcmeChallenge::Dns
+      || route.spec.internal)
+      && gw_spec.tls == GatewayTls::Auto
+      && !host.split_once('.').is_some_and(|(_, zone)| {
+        gw_spec.wildcard.iter().any(|z| z == zone)
+      }))
+    .then(|| host.to_string())
+  };
+  let banned_ips = net.ip_acl.banned_for_route(name, host);
+  if route.spec.disabled {
+    if crate::gate::is_core_host(world, net, host) {
+      return Err(
+        ApiError::invalid("控制面自己的域名不能临时停用").with_hint(
+          "如需替换控制面入口，请先准备备用入口后再删除路由",
+        ),
+      );
+    }
+    return Ok(BuiltRouteSite {
+      site: render::Site {
         protection,
-        hostname: host.clone(),
+        hostname: host.to_string(),
         disabled: true,
         banned_ips,
         internal: route.spec.internal,
         internal_ranges: if route.spec.internal {
           crate::source_trust::internal_route_ranges(
             net,
-            &gateway.spec.server,
+            &gw_spec.server,
           )
         } else {
           vec![]
@@ -1341,21 +1366,25 @@ fn gateway_render_inner(
         dns: site_dns,
         tls_cert,
         ..Default::default()
-      });
-      continue;
+      },
+      auth_secret_missing: false,
+      gate_login_missing: false,
+      bearer_issuer_missing: false,
+    });
+  }
+  if route.spec.offline {
+    if crate::gate::is_core_host(world, net, host) {
+      return Err(
+        ApiError::invalid("控制面自己的域名不能设为已下线")
+          .with_hint(
+            "如需替换控制面入口，请先准备备用入口后再删除路由",
+          ),
+      );
     }
-    if route.spec.offline {
-      if crate::gate::is_core_host(world, net, host) {
-        return Err(
-          ApiError::invalid("控制面自己的域名不能设为已下线")
-            .with_hint(
-              "如需替换控制面入口，请先准备备用入口后再删除路由",
-            ),
-        );
-      }
-      sites.push(render::Site {
+    return Ok(BuiltRouteSite {
+      site: render::Site {
         protection,
-        hostname: host.clone(),
+        hostname: host.to_string(),
         offline: true,
         offline_page: route
           .spec
@@ -1367,7 +1396,7 @@ fn gateway_render_inner(
         internal_ranges: if route.spec.internal {
           crate::source_trust::internal_route_ranges(
             net,
-            &gateway.spec.server,
+            &gw_spec.server,
           )
         } else {
           vec![]
@@ -1375,13 +1404,17 @@ fn gateway_render_inner(
         dns: site_dns,
         tls_cert,
         ..Default::default()
-      });
-      continue;
-    }
-    if let Some(target) = &route.spec.redirect {
-      sites.push(render::Site {
+      },
+      auth_secret_missing: false,
+      gate_login_missing: false,
+      bearer_issuer_missing: false,
+    });
+  }
+  if let Some(target) = &route.spec.redirect {
+    return Ok(BuiltRouteSite {
+      site: render::Site {
         protection,
-        hostname: host.clone(),
+        hostname: host.to_string(),
         upstream: String::new(),
         auth: None,
         paths: Vec::new(),
@@ -1391,16 +1424,21 @@ fn gateway_render_inner(
         dns: site_dns,
         tls_cert,
         ..Default::default()
-      });
-      continue;
-    }
-    let tunnel = gateway.spec.kind == GatewayKind::CloudflareTunnel;
-    if route.spec.auth && tunnel {
-      return Err(ApiError::invalid(format!(
-        "路由 {host}：cloudflare_tunnel 网关还不支持登录保护，换 caddy 网关或去掉 --auth"
-      )));
-    }
-    if route.spec.auth && net.auth_for(host).is_none() {
+      },
+      auth_secret_missing: false,
+      gate_login_missing: false,
+      bearer_issuer_missing: false,
+    });
+  }
+  let tunnel = gw_spec.kind == GatewayKind::CloudflareTunnel;
+  if route.spec.auth && tunnel {
+    return Err(ApiError::invalid(format!(
+      "路由 {host}：cloudflare_tunnel 网关还不支持登录保护，换 caddy 网关或去掉 --auth"
+    )));
+  }
+  let mut auth_secret_missing = false;
+  if route.spec.auth && net.auth_for(host).is_none() {
+    if mode.is_strict() {
       return Err(
         ApiError::invalid(format!(
           "路由 {host} 开启了登录保护，但还没有设置账号"
@@ -1414,203 +1452,246 @@ fn gateway_render_inner(
         )),
       );
     }
-    let mut paths = Vec::new();
-    for p in &route.spec.paths {
-      let upstream = match (&p.service, &p.upstream) {
-        (_, Some(up)) => up.clone(),
-        (Some(svc), None) => {
-          let port = world
-            .service_port(svc, p.port.as_deref())
-            .ok_or_else(|| {
-              ApiError::invalid(format!(
-                "路由 {host} 的路径 {} 没有可用的端口",
-                p.path
-              ))
-            })?;
-          render::upstream(
-            world,
-            net,
-            &gateway.spec,
-            svc,
-            port,
-            route.spec.link,
-          )?
-        }
-        (None, None) => continue,
-      };
-      paths.push(render::SitePath {
-        path: p.path.clone(),
-        upstream,
-        upstream_host: p.upstream_host.clone(),
-        strip_prefix: p.strip_prefix,
-        rewrite: p.rewrite.clone(),
-      });
-    }
-    let gate = if let Some(sso) = route.spec.sso.as_ref() {
-      let login = net
-        .gate_login
-        .as_ref()
-        .filter(|u| u.starts_with("https://"))
-        .ok_or_else(|| {
-          ApiError::invalid("控制面还没有公网域名，开不了门禁")
-            .with_hint("先给控制面加一个域名")
-        })?;
-      let url = reqwest::Url::parse(login).map_err(|_| {
-        ApiError::invalid("控制面还没有公网域名，开不了门禁")
-      })?;
-      if url.host_str() == Some(host.as_str())
-        || crate::gate::is_core_host(world, net, host)
-      {
-        return Err(ApiError::invalid("控制面自己的域名不能开门禁"));
+    auth_secret_missing = true;
+  }
+  let mut paths = Vec::new();
+  for p in &route.spec.paths {
+    let upstream = match (&p.service, &p.upstream) {
+      (_, Some(up)) => up.clone(),
+      (Some(svc), None) => {
+        let port = world
+          .service_port(svc, p.port.as_deref())
+          .ok_or_else(|| {
+            ApiError::invalid(format!(
+              "路由 {host} 的路径 {} 没有可用的端口",
+              p.path
+            ))
+          })?;
+        render::upstream(
+          world,
+          net,
+          gw_spec,
+          svc,
+          port,
+          route.spec.link,
+        )?
       }
-      let core = url
-        .host_str()
-        .and_then(|h| world.routes.get(h))
-        .filter(|r| world.route_gateways(&r.spec).contains(&name))
-        .map(|r| {
-          world.route_upstream(
-            net,
-            &gateway.spec,
-            &r.spec.hostname,
-            &r.spec,
-          )
-        })
-        .transpose()?
-        .map(|u| format!("http://{u}"))
-        .or_else(|| gate_core_direct(net, &gateway.spec.server))
-        .unwrap_or_else(|| login.clone());
-      Some(render::Gate {
-        public: sso.public,
-        site_endpoints: crate::gate::site_endpoints(sso),
-        app_login: sso.mode == wharf_api_types::spec::SsoMode::Login,
-        user_header: (sso.mode
-          == wharf_api_types::spec::SsoMode::Header)
-          .then(|| {
-            sso.header.clone().unwrap_or_else(|| "Remote-User".into())
-          }),
-        trusted: if sso.trust_internal {
-          crate::gate::trusted_ranges(net, &gateway.spec.server)
-        } else {
-          vec![]
-        },
-        login: login.clone(),
-        core,
-        skip_paths: sso.skip_paths.clone(),
-        takeover: sso.login.as_ref().and_then(|login| {
-          login.takeover.clone().map(|takeover| {
-            (takeover, login.entry.as_deref().unwrap_or("/").into())
-          })
-        }),
-        share_mode: None,
-      })
-    } else if route.spec.uses_share_gate() {
-      let login_url = net.gate_login.as_ref().filter(|u| {
-        u.starts_with("https://") || u.starts_with("http://")
+      (None, None) => continue,
+    };
+    paths.push(render::SitePath {
+      path: p.path.clone(),
+      upstream,
+      upstream_host: p.upstream_host.clone(),
+      strip_prefix: p.strip_prefix,
+      rewrite: p.rewrite.clone(),
+    });
+  }
+  let mut gate_login_missing = false;
+  let gate = if let Some(sso) = route.spec.sso.as_ref() {
+    let login_res = net
+      .gate_login
+      .as_ref()
+      .filter(|u| u.starts_with("https://"))
+      .and_then(|u| {
+        reqwest::Url::parse(u).ok().map(|parsed| (u, parsed))
       });
-      let same_gw_core = login_url
-        .and_then(|u| reqwest::Url::parse(u).ok())
-        .and_then(|u| u.host_str().map(str::to_string))
-        .and_then(|h| world.routes.get(&h))
-        .filter(|r| world.route_gateways(&r.spec).contains(&name))
-        .map(|r| {
-          world.route_upstream(
-            net,
-            &gateway.spec,
-            &r.spec.hostname,
-            &r.spec,
-          )
+    let (login, core) = match login_res {
+      Some((login, url)) => {
+        if url.host_str() == Some(host)
+          || crate::gate::is_core_host(world, net, host)
+        {
+          return Err(ApiError::invalid(
+            "控制面自己的域名不能开门禁",
+          ));
+        }
+        let core = url
+          .host_str()
+          .and_then(|h| world.routes.get(h))
+          .filter(|r| world.route_gateways(&r.spec).contains(&name))
+          .map(|r| {
+            world.route_upstream(
+              net,
+              gw_spec,
+              &r.spec.hostname,
+              &r.spec,
+            )
+          })
+          .transpose()?
+          .map(|u| format!("http://{u}"))
+          .or_else(|| gate_core_direct(net, &gw_spec.server))
+          .unwrap_or_else(|| login.clone());
+        (login.clone(), core)
+      }
+      None if !mode.is_strict() => {
+        gate_login_missing = true;
+        (String::new(), String::new())
+      }
+      None => {
+        return Err(
+          ApiError::invalid("控制面还没有公网域名，开不了门禁")
+            .with_hint("先给控制面加一个域名"),
+        );
+      }
+    };
+    Some(render::Gate {
+      public: sso.public,
+      site_endpoints: crate::gate::site_endpoints(sso),
+      app_login: sso.mode == wharf_api_types::spec::SsoMode::Login,
+      user_header: (sso.mode
+        == wharf_api_types::spec::SsoMode::Header)
+        .then(|| {
+          sso.header.clone().unwrap_or_else(|| "Remote-User".into())
+        }),
+      trusted: if sso.trust_internal {
+        crate::gate::trusted_ranges(net, &gw_spec.server)
+      } else {
+        vec![]
+      },
+      login,
+      core,
+      skip_paths: sso.skip_paths.clone(),
+      takeover: sso.login.as_ref().and_then(|login| {
+        login.takeover.clone().map(|takeover| {
+          (takeover, login.entry.as_deref().unwrap_or("/").into())
         })
-        .transpose()?
-        .map(|u| format!("http://{u}"));
-      let core = same_gw_core
-        .or_else(|| gate_core_direct(net, &gateway.spec.server))
-        .or_else(|| login_url.cloned())
-        .ok_or_else(|| {
+      }),
+      share_mode: None,
+    })
+  } else if route.spec.uses_share_gate() {
+    let login_url = net.gate_login.as_ref().filter(|u| {
+      u.starts_with("https://") || u.starts_with("http://")
+    });
+    let same_gw_core = login_url
+      .and_then(|u| reqwest::Url::parse(u).ok())
+      .and_then(|u| u.host_str().map(str::to_string))
+      .and_then(|h| world.routes.get(&h))
+      .filter(|r| world.route_gateways(&r.spec).contains(&name))
+      .map(|r| {
+        world.route_upstream(net, gw_spec, &r.spec.hostname, &r.spec)
+      })
+      .transpose()?
+      .map(|u| format!("http://{u}"));
+    let core_opt = same_gw_core
+      .or_else(|| gate_core_direct(net, &gw_spec.server))
+      .or_else(|| login_url.cloned());
+    let core = match core_opt {
+      Some(c) => c,
+      None if !mode.is_strict() => {
+        gate_login_missing = true;
+        String::new()
+      }
+      None => {
+        return Err(
           ApiError::invalid(
             "找不到控制面地址，无法启用临时分享访问密码或次数限制",
           )
           .with_hint(
             "给控制面加一个域名，或让网关所在机器与控制面连通",
-          )
-        })?;
-      let login = login_url.cloned().unwrap_or_else(|| core.clone());
-      let mode = if route.spec.share_pin_hash.is_some() {
-        render::ShareGateMode::Pin
-      } else {
-        render::ShareGateMode::Count
-      };
-      Some(render::Gate {
-        public: false,
-        site_endpoints: true,
-        app_login: false,
-        user_header: None,
-        trusted: vec![],
-        login,
-        core,
-        skip_paths: vec![],
-        takeover: None,
-        share_mode: Some(mode),
-      })
-    } else {
-      None
+          ),
+        );
+      }
     };
-    let bearer = if gateway.spec.kind == GatewayKind::Caddy
-      && let Some(bearer_spec) = route.spec.oidc_bearer.as_ref()
-    {
-      let issuer = net
-        .gate_login
-        .as_ref()
-        .map(|u| u.trim_end_matches('/'))
-        .filter(|u| u.starts_with("https://"))
-        .ok_or_else(|| {
+    let login = login_url.cloned().unwrap_or_else(|| core.clone());
+    let mode_kind = if route.spec.share_pin_hash.is_some() {
+      render::ShareGateMode::Pin
+    } else {
+      render::ShareGateMode::Count
+    };
+    Some(render::Gate {
+      public: false,
+      site_endpoints: true,
+      app_login: false,
+      user_header: None,
+      trusted: vec![],
+      login,
+      core,
+      skip_paths: vec![],
+      takeover: None,
+      share_mode: Some(mode_kind),
+    })
+  } else {
+    None
+  };
+  let mut bearer_issuer_missing = false;
+  let bearer = if gw_spec.kind == GatewayKind::Caddy
+    && let Some(bearer_spec) = route.spec.oidc_bearer.as_ref()
+  {
+    let issuer_res = net
+      .gate_login
+      .as_ref()
+      .map(|u| u.trim_end_matches('/'))
+      .filter(|u| u.starts_with("https://"))
+      .and_then(|u| {
+        reqwest::Url::parse(u).ok().map(|parsed| (u, parsed))
+      });
+    let issuer = match issuer_res {
+      Some((issuer, url)) => {
+        if url.host_str() == Some(host)
+          || crate::gate::is_core_host(world, net, host)
+        {
+          return Err(ApiError::invalid(
+            "控制面自己的域名不能开启 API 令牌代换",
+          ));
+        }
+        issuer.to_string()
+      }
+      None if !mode.is_strict() => {
+        bearer_issuer_missing = true;
+        String::new()
+      }
+      None => {
+        return Err(
           ApiError::invalid(
             "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换",
           )
-          .with_hint("先给控制面加一个 HTTPS 域名")
-        })?;
-      let url = reqwest::Url::parse(issuer).map_err(|_| {
-        ApiError::invalid(
-          "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换",
-        )
-      })?;
-      if url.host_str() == Some(host.as_str())
-        || crate::gate::is_core_host(world, net, host)
-      {
-        return Err(ApiError::invalid(
-          "控制面自己的域名不能开启 API 令牌代换",
-        ));
+          .with_hint("先给控制面加一个 HTTPS 域名"),
+        );
       }
-      let resource =
-        wharf_api_types::spec::route_url(host, Some(&gateway.spec));
+    };
+    let resource =
+      wharf_api_types::spec::route_url(host, Some(gw_spec));
+    if let SiteBuildMode::Render { bearer_files, .. } = &mut mode {
       bearer_files.push(BearerFileRef {
-        host: host.clone(),
+        host: host.to_string(),
         clients: bearer_spec.clients.clone(),
       });
-      Some(render::BearerGate {
-        issuer: issuer.to_string(),
-        resource,
-        jwks_file: "/etc/caddy/bearer/jwks.json".to_string(),
-        keys_file: format!("/etc/caddy/bearer/{host}.json"),
-        passthrough: bearer_spec.passthrough,
+    }
+    Some(render::BearerGate {
+      issuer,
+      resource,
+      jwks_file: "/etc/caddy/bearer/jwks.json".to_string(),
+      keys_file: format!("/etc/caddy/bearer/{host}.json"),
+      passthrough: bearer_spec.passthrough,
+    })
+  } else {
+    None
+  };
+  let need_internal_ranges = route.spec.internal
+    || !route.spec.internal_paths.is_empty()
+    || route.spec.mask_5xx;
+  let allow_ips_configured = !route.spec.allow_ips.is_empty();
+  let allow_ips = if allow_ips_configured {
+    let leases = net.ip_acl.leases_for_route(host);
+    crate::ip_acl::resolve_allow_ips(
+      &route.spec.allow_ips,
+      &net.public_ip,
+      &leases,
+    )
+  } else {
+    vec![]
+  };
+  let auth = if route.spec.auth {
+    net.auth_for(host).cloned().or_else(|| {
+      auth_secret_missing.then(|| render::BasicAuth {
+        user: String::new(),
+        hash: String::new(),
       })
-    } else {
-      None
-    };
-    let need_internal_ranges = route.spec.internal
-      || !route.spec.internal_paths.is_empty()
-      || route.spec.mask_5xx;
-    let allow_ips_configured = !route.spec.allow_ips.is_empty();
-    let allow_ips = if allow_ips_configured {
-      let leases = net.ip_acl.leases_for_route(host);
-      crate::ip_acl::resolve_allow_ips(
-        &route.spec.allow_ips,
-        &net.public_ip,
-        &leases,
-      )
-    } else {
-      vec![]
-    };
-    sites.push(render::Site {
+    })
+  } else {
+    None
+  };
+  Ok(BuiltRouteSite {
+    site: render::Site {
       protection,
       gate,
       bearer,
@@ -1620,7 +1701,7 @@ fn gateway_render_inner(
       internal_ranges: if need_internal_ranges {
         crate::source_trust::internal_route_ranges(
           net,
-          &gateway.spec.server,
+          &gw_spec.server,
         )
       } else {
         vec![]
@@ -1694,19 +1775,62 @@ fn gateway_render_inner(
       well_known: route.spec.well_known.clone(),
       cors: route.spec.cors.clone(),
       paths,
-      auth: route
-        .spec
-        .auth
-        .then(|| net.auth_for(host).cloned())
-        .flatten(),
-      hostname: host.clone(),
+      auth,
+      hostname: host.to_string(),
       upstream: world.route_upstream(
         net,
-        &gateway.spec,
+        gw_spec,
         host,
         &route.spec,
       )?,
-    });
+    },
+    auth_secret_missing,
+    gate_login_missing,
+    bearer_issuer_missing,
+  })
+}
+
+fn gateway_render_inner(
+  world: &World,
+  net: &Net,
+  name: &str,
+  fill: render::CaddyFill<'_>,
+  include_acme_url: bool,
+) -> Result<GatewayRender, ApiError> {
+  let gateway = world.gateways.get(name).ok_or_else(|| {
+    ApiError::not_found(format!("网关 {name} 不存在"))
+  })?;
+  let mut sites = Vec::new();
+  let mut custom_certs_map: BTreeMap<String, (String, String)> =
+    BTreeMap::new();
+  let mut bearer_files: Vec<BearerFileRef> = Vec::new();
+  let caddy_tls_on = gateway.spec.kind == GatewayKind::Caddy
+    && gateway.spec.tls != GatewayTls::Off;
+  if caddy_tls_on
+    && let (Some(cert), Some(key)) =
+      (&gateway.spec.tls_cert, &gateway.spec.tls_key)
+  {
+    custom_certs_map.insert(
+      gateway_cert_stem().into(),
+      (cert.clone(), key.clone()),
+    );
+  }
+  for (host, route) in &world.routes {
+    if !world.route_gateways(&route.spec).contains(&name) {
+      continue;
+    }
+    let built = build_route_site_inner(
+      world,
+      net,
+      (name, &gateway.spec),
+      host,
+      route,
+      SiteBuildMode::Render {
+        custom_certs: &mut custom_certs_map,
+        bearer_files: &mut bearer_files,
+      },
+    )?;
+    sites.push(built.site);
   }
   sites.sort_by(|a, b| a.hostname.cmp(&b.hostname));
   let mut needs_acme_dns = false;
