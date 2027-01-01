@@ -89,7 +89,6 @@ wharf wait service app --json
 
 ```bash
 wharf route add app.example.test --service app --json
-wharf route explain https://app.example.test/api --method GET --ip 203.0.113.10 --json
 wharf doctor app.example.test --json
 wharf service logs app --since 1h --errors --json
 wharf route logs app.example.test --status 5xx --since 1h

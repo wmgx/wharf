@@ -12,7 +12,7 @@ use wharf_api_types::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BearerCredKind {
+pub(crate) enum BearerCredKind {
   None,
   JwtLike,
   Opaque,
