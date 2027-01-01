@@ -35,10 +35,11 @@ use crate::{
   print,
 };
 
+#[cfg(test)]
+use manifest::UpRouteSpec;
+pub use manifest::UpVerifySpec;
+pub use manifest::WharfManifest;
 use manifest::{MANIFEST_FILE, load_manifest, manifest_path_in_dir};
-pub use manifest::{
-  UpBuildSpec, UpRouteSpec, UpVerifySpec, WharfManifest,
-};
 use preserved::{
   collect_field_disposition, describe_route_owner,
   empty_service_spec, is_owned_normal_route, merge_build,
@@ -197,8 +198,9 @@ pub(crate) async fn run(
     print_detected(&prepared.detected);
   }
 
+  let ensure_upload = prepared.should_ensure_upload(args.apply.apply);
   let mut cli_warnings = prepared.warnings;
-  if prepared.has_changes {
+  if ensure_upload {
     match upload_packed(c, prepared.packed, !j).await {
       Ok(_) => {}
       Err(CliError::Api(e))
@@ -489,6 +491,15 @@ pub(crate) struct PreparedUp {
   pub context: UpContext,
   pub warnings: Vec<String>,
   pub has_changes: bool,
+}
+
+impl PreparedUp {
+  /// 预览有配置/源码变化时确保源码包已在控制面，零变化预览不上传；
+  /// `--apply` 时即使配置未变也需检查（`upload_packed` 先查 `/api/uploads/{sha256}`，已有则跳过），
+  /// 防止现实漂移且控制面旧包已清理时 apply 缺包失败。
+  pub(crate) fn should_ensure_upload(&self, apply: bool) -> bool {
+    self.has_changes || apply
+  }
 }
 
 struct InspectedProject {

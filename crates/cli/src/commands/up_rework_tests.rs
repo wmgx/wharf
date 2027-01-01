@@ -193,6 +193,17 @@ fn strict_plaintext_secret_detection_blocks_bypasses_and_allows_pure_refs()
     ("APP_ENV", "production"),
     ("APP_NAME", "demo-[[var:STAGE]]"),
     ("AUTH_HEADER", "X-Auth-User"),
+    ("PLAN_NAME", "Basic Standard"),
+    ("TIER", "Basic Enterprise"),
+    (
+      "DATABASE_URL",
+      "postgres://postgres:[[DB_PASS]]@[[@postgres]]/app",
+    ),
+    ("REDIS_URL", "redis://:[[REDIS_PASS]]@[[@redis]]/0"),
+    (
+      "DB_SECRET",
+      "postgres://postgres:[[DB_PASS]]@[[@postgres]]/app",
+    ),
   ] {
     assert!(
       detect_plaintext_secret(k, v).is_none(),
@@ -213,6 +224,17 @@ fn strict_plaintext_secret_detection_blocks_bypasses_and_allows_pure_refs()
     ("CUSTOM_HEADER", "Bearer realpass-${1}"),
     ("DATABASE_URL", "postgres://user:raw-[[PASS]]@db/x"),
     ("DATABASE_URL", "postgres://user:realpass-${1}@db/x"),
+    (
+      "DATABASE_URL",
+      "postgres://postgres:plainpass@[[@postgres]]/app",
+    ),
+    (
+      "DATABASE_URL",
+      "postgres://postgres:raw-[[DB_PASS]]@[[@postgres]]/app",
+    ),
+    ("CUSTOM_HEADER", "Basic dXNlcjpwYXNz"),
+    ("CUSTOM_HEADER", "Basic user:pass"),
+    ("AUTHORIZATION", "Basic opaquevalue"),
     ("NOTES", "token=ghp_1234567890abcdef"),
     ("NOTES", "sk-1234567890abcdefghijklmnop-[[APP_ENV]]"),
     ("NPM_TOKEN", "realpass-${1}"),
@@ -294,8 +316,13 @@ X_AUTH = "Bearer sk-9876543210zyxwvutsrqponm"
   env.insert("API_KEY".into(), "[[A]]".into());
   env.insert(
     "DATABASE_URL".into(),
-    "postgres://[[USER]]:[[PASS]]@db/x".into(),
+    "postgres://postgres:[[DB_PASS]]@[[@postgres]]/app".into(),
   );
+  env.insert(
+    "REDIS_URL".into(),
+    "redis://:[[REDIS_PASS]]@[[@redis]]/0".into(),
+  );
+  env.insert("PLAN_NAME".into(), "Basic Standard".into());
   env.insert("DB_PASSWORD".into(), "realpass-${1}".into());
   env.insert("APP_SECRET".into(), "raw-secret-[[APP_ENV]]".into());
   env.insert(
@@ -338,7 +365,12 @@ X_AUTH = "Bearer sk-9876543210zyxwvutsrqponm"
     assert!(!text.contains(leaked));
   }
   assert!(text.contains("[[A]]"));
-  assert!(text.contains("postgres://[[USER]]:[[PASS]]@db/x"));
+  assert!(
+    text
+      .contains("postgres://postgres:[[DB_PASS]]@[[@postgres]]/app")
+  );
+  assert!(text.contains("redis://:[[REDIS_PASS]]@[[@redis]]/0"));
+  assert!(text.contains("PLAN_NAME = \"Basic Standard\""));
   assert!(text.contains("MODE = \"prod\""));
 
   // 立刻加载并 prepare_up：被跳过的 env 和 build_args 保持线上现值，整体零变化
@@ -422,6 +454,9 @@ fn upload_decision_flag_tracks_config_and_zero_change_accurately() {
   )
   .unwrap();
   assert!(!unchanged.has_changes);
+  assert!(!unchanged.should_ensure_upload(false));
+  // 零变化下 `--apply` 仍须检查控制面是否有包，以应对现实漂移 + 旧包被清理。
+  assert!(unchanged.should_ensure_upload(true));
 
   // 2. 源码摘要没变但配置变化（env 改动）-> has_changes = true（预览仍需确保源码包在控制面）
   std::fs::write(
@@ -443,6 +478,7 @@ fn upload_decision_flag_tracks_config_and_zero_change_accurately() {
   .unwrap();
   assert_eq!(cfg_changed.packed.sha256, packed.sha256);
   assert!(cfg_changed.has_changes);
+  assert!(cfg_changed.should_ensure_upload(false));
 
   // 3. 新建服务 -> has_changes = true
   let created = prepare_up(
@@ -674,4 +710,63 @@ fn build_path_dot_slash_is_accepted_and_normalized_to_root() {
     "name = \"dot-app\"\n[build]\ndockerfile = \"./\"\n",
   );
   assert!(bad_df.is_err());
+
+  // 已有服务带 "." / "./api" / "./Dockerfile" 原串时，反向生成后立刻 up 保持原串零变化
+  for (raw_path, raw_df, sub_dir) in [
+    (".", "./Dockerfile", None),
+    ("./api", "./Dockerfile.api", Some("api")),
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = match sub_dir {
+      Some(sub) => {
+        let p = dir.path().join(sub);
+        std::fs::create_dir(&p).unwrap();
+        p
+      }
+      None => dir.path().to_path_buf(),
+    };
+    let df_name = raw_df.trim_start_matches("./");
+    std::fs::write(
+      ctx.join(df_name),
+      "FROM alpine:3.22\nEXPOSE 8080\n",
+    )
+    .unwrap();
+    let packed = wharf_pack::pack(dir.path()).unwrap();
+    let mut spec = empty_service_spec(
+      "s1".into(),
+      Source::Build(BuildSource {
+        upload: Some(packed.sha256.clone()),
+        path: Some(raw_path.into()),
+        dockerfile: Some(raw_df.into()),
+        ..Default::default()
+      }),
+    );
+    spec.ports = vec![PortSpec {
+      name: "http".into(),
+      container: Some(8080),
+      host: None,
+      udp: false,
+    }];
+    let view = sample_service_view("dot-from", spec.clone());
+    init_from_service(dir.path(), &view, &[]).unwrap();
+    let (mpath, manifest) = load_manifest(dir.path()).unwrap();
+    let rep = prepare_up(
+      dir.path(),
+      &mpath,
+      &manifest,
+      "dot-from",
+      "s1",
+      Some(&view),
+      &[],
+      false,
+    )
+    .unwrap();
+    assert!(!rep.has_changes, "raw_path={raw_path} raw_df={raw_df}");
+    match &rep.request.changes[0] {
+      Change::UpsertService { spec: desired, .. } => {
+        assert_eq!(desired, &spec);
+      }
+      other => panic!("unexpected change: {other:?}"),
+    }
+  }
 }
