@@ -362,6 +362,10 @@ pub(super) async fn send_http_probe(
 
   let response = match response {
     Ok(resp) => resp,
+    // 请求库自己的超时可能先触发，总时限已用完时仍算总超时。
+    Err(e) if e.is_timeout() && remaining(deadline).is_none() => {
+      return Err(ProbeCallError::TimedOut);
+    }
     Err(e) => {
       let mut detail = doctor::error_chain(&e.without_url());
       if input.auto_tls && tls_handshake_failed(&detail) {
@@ -410,6 +414,9 @@ pub(super) async fn send_http_probe(
 
   let (code, gate_rejected, body) = match inspect_res {
     Ok(parsed) => parsed,
+    Err(e) if e.is_timeout() && remaining(deadline).is_none() => {
+      return Err(ProbeCallError::TimedOut);
+    }
     Err(e) => {
       return Err(ProbeCallError::Failed(
         crate::log_redact::redact_text(&doctor::error_chain(
