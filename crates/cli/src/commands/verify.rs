@@ -226,10 +226,17 @@ pub(crate) fn build_up_verify_request(
   service: &str,
   spec: Option<&UpVerifySpec>,
 ) -> CliResult<VerifyRequest> {
-  let target = spec
-    .and_then(|v| v.host.as_deref())
-    .map(normalize_host)
-    .unwrap_or_else(|| service.to_string());
+  let target = match spec.and_then(|v| v.host.as_deref()) {
+    Some(raw) => {
+      let trimmed = raw.trim();
+      validate_verify_request(&VerifyRequest {
+        target: trimmed.to_string(),
+        ..Default::default()
+      })?;
+      normalize_host(trimmed)
+    }
+    None => service.to_string(),
+  };
   let timeout_secs = match spec.and_then(|v| v.timeout.as_deref()) {
     Some(raw) => parse_verify_timeout(raw)?,
     None => DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -332,10 +339,30 @@ pub(crate) fn verify_failure_error(
     "发布验收未产生通过项（无法判断不能算通过）；未自动回滚".into()
   };
   let mut err = ApiError::new(code, message);
+  let dns_or_cert = report.items.iter().any(|item| {
+    item.status == VerifyItemStatus::Fail
+      && (item.layer == "dns"
+        || (item.layer == "https"
+          && (item.detail.contains("证书")
+            || wharf_api_types::gateway_http::tls_handshake_failed(
+              &item.detail,
+            ))))
+  });
+  let target_label =
+    report.service.as_deref().unwrap_or(&report.target);
   if let Some(hint) = &report.rollback_hint {
     err = err.with_hint(hint.clone());
+  } else if dns_or_cert {
+    err = err.with_hint(format!(
+      "新部署的 DNS 或 HTTPS 证书可能尚未生效，等待生效后重跑 wharf verify {target_label}"
+    ));
   } else if report.rollback_command.is_some() {
-    err = err.with_hint("验收失败不会自动回滚；可先排查日志或执行建议命令回滚到上一个版本");
+    err = err.with_hint(
+      "验收失败不会自动回滚；可先排查日志或执行建议命令回滚到上一个版本",
+    );
+  }
+  if dns_or_cert {
+    err = err.suggest(format!("wharf verify {target_label}"));
   }
   if let Some(cmd) = &report.rollback_command {
     err = err.suggest(cmd.clone());

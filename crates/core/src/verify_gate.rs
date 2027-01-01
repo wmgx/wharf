@@ -1,15 +1,16 @@
-//! 发布验收的门禁生效校验、HTTPS 穿透验证与指定路径探测。
+//! 发布验收的门禁生效校验与 HTTPS 穿透验证。
 
-use std::{net::IpAddr, time::Instant};
+use std::{
+  net::IpAddr,
+  time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
-  spec::{GatewaySpec, RouteSpec, SsoMode},
-  verify::{
-    VerifyItem, VerifyItemStatus, VerifyPathCheck,
-    sanitize_path_for_display,
-  },
+  agent::GatewayProbeResult,
+  spec::{GatewayKind, GatewaySpec, RouteSpec, SsoMode},
+  verify::{VerifyItem, VerifyItemStatus},
 };
 
 use crate::{
@@ -20,11 +21,12 @@ use crate::{
 use super::{
   http::{
     HttpProbeInput, ProbeCallError, ProbeClients, elapsed_ms,
-    judge_path_probe, make_item, path_in_skip_paths, remaining,
-    send_http_probe,
+    make_item, remaining, send_http_probe,
   },
-  service::{check_service_local_liveness, check_service_local_path},
+  service::check_service_local_liveness,
 };
+
+const CHECK_ENTRY_CAP: Duration = Duration::from_secs(10);
 
 pub(super) struct RouteHttpCtx<'a> {
   pub(super) state: &'a AppState,
@@ -38,6 +40,9 @@ pub(super) struct RouteHttpCtx<'a> {
   pub(super) spec: &'a RouteSpec,
   pub(super) gateway: Option<(&'a str, &'a GatewaySpec)>,
   pub(super) safe_ips: &'a [IpAddr],
+  pub(super) allowed_gateway_ips: &'a [IpAddr],
+  pub(super) via_cloudflare: bool,
+  pub(super) can_direct_probe: bool,
   pub(super) is_internal_tls: bool,
   pub(super) is_auto_tls: bool,
   pub(super) use_egress: bool,
@@ -72,6 +77,8 @@ pub(super) async fn verify_route_gate_and_https(
         registered_host: ctx.probe_host,
         url: &root_url,
         resolved_ips: Some(ctx.safe_ips),
+        allowed_gateway_ips: ctx.allowed_gateway_ips,
+        via_cloudflare: ctx.via_cloudflare,
         internal_tls: ctx.is_internal_tls,
         auto_tls: ctx.is_auto_tls,
         use_egress: ctx.use_egress,
@@ -88,7 +95,7 @@ pub(super) async fn verify_route_gate_and_https(
         let expired =
           info.cert_expires.is_some_and(|e| e <= Utc::now());
         let (status, detail) = if expired {
-          (VerifyItemStatus::Fail, "HTTPS 证书已过期".into())
+          (VerifyItemStatus::Fail, "HTTPS 证书已过期".to_string())
         } else if matches!(info.status, 301 | 302 | 307 | 308) {
           (
             VerifyItemStatus::Pass,
@@ -144,6 +151,188 @@ pub(super) async fn verify_route_gate_and_https(
   .await
 }
 
+enum EntryProbe {
+  Result(GatewayProbeResult),
+  TimedOut(String),
+}
+
+async fn run_check_entry_bounded(
+  ctx: &RouteHttpCtx<'_>,
+  gw_name: &str,
+  gw: &GatewaySpec,
+  deadline: Instant,
+  cancel: &CancellationToken,
+) -> Result<EntryProbe, ProbeCallError> {
+  let Some(rem) = remaining(deadline) else {
+    return Err(ProbeCallError::TimedOut);
+  };
+  let cap = CHECK_ENTRY_CAP.min(rem);
+  let project = ctx
+    .live
+    .get(&gw.server)
+    .and_then(|res| res.as_ref().ok())
+    .and_then(|map| map.get(&gateway_project(gw_name)));
+  let step_cancel = cancel.child_token();
+  let _drop_cancel = step_cancel.clone().drop_guard();
+  tokio::select! {
+    biased;
+    _ = cancel.cancelled() => Err(ProbeCallError::Cancelled),
+    res = tokio::time::timeout(
+      cap,
+      crate::gateway_probe::check_entry(
+        ctx.state,
+        ctx.snap,
+        ctx.net,
+        (ctx.host, ctx.spec, gw_name),
+        project,
+        &step_cancel,
+      ),
+    ) => match res {
+      Ok(entry) => Ok(EntryProbe::Result(entry)),
+      Err(_) if remaining(deadline).is_none() => {
+        Err(ProbeCallError::TimedOut)
+      }
+      Err(_) => Ok(EntryProbe::TimedOut("网关本机穿透探测超时".into())),
+    },
+  }
+}
+
+async fn try_local_liveness(
+  ctx: &RouteHttpCtx<'_>,
+  deadline: Instant,
+  cancel: &CancellationToken,
+) -> Result<Option<(bool, String)>, ProbeCallError> {
+  let Some(svc) = ctx.backing_service else {
+    return Ok(None);
+  };
+  let Some(row) = ctx.snap.world.services.get(svc) else {
+    return Ok(None);
+  };
+  if row.spec.stopped {
+    return Ok(None);
+  }
+  check_service_local_liveness(
+    ctx.state,
+    ctx.snap,
+    svc,
+    row,
+    ctx.snap.world.route_port(ctx.spec),
+    deadline,
+    cancel,
+  )
+  .await
+}
+
+async fn verify_gated_backend_via_gateway_or_local(
+  ctx: &RouteHttpCtx<'_>,
+  items: &mut Vec<VerifyItem>,
+  deadline: Instant,
+  cancel: &CancellationToken,
+) -> Result<(), ProbeCallError> {
+  let started = Instant::now();
+  // cf_origin_only 路由在网关侧仅能做上游 TCP 探测，托管服务优先经本机端口验证 HTTP 状态。
+  if ctx.spec.cf_origin_only
+    && let Some((ok, detail)) =
+      try_local_liveness(ctx, deadline, cancel).await?
+  {
+    if ok {
+      items.push(make_item(
+        ctx.http_layer,
+        ctx.base_url,
+        VerifyItemStatus::Pass,
+        format!("已由服务本机端口验证门禁后后端（{detail}）"),
+        Some(elapsed_ms(started)),
+      ));
+      return Ok(());
+    }
+    if !detail.contains("agent 离线") {
+      items.push(make_item(
+        ctx.http_layer,
+        ctx.base_url,
+        VerifyItemStatus::Fail,
+        format!("门禁后后端本机端口异常：{detail}"),
+        Some(elapsed_ms(started)),
+      ));
+      return Ok(());
+    }
+  }
+
+  let can_gateway_probe = ctx.gateway.is_some_and(|(_, gw)| {
+    ctx.state.hub.is_online(&gw.server)
+      && (gw.kind != GatewayKind::Caddy
+        || ctx.spec.cf_origin_only
+        || ctx.state.hub.supports_gateway_probe(&gw.server))
+  });
+  if can_gateway_probe && let Some((gw_name, gw)) = ctx.gateway {
+    match run_check_entry_bounded(ctx, gw_name, gw, deadline, cancel)
+      .await?
+    {
+      EntryProbe::Result(entry) => {
+        items.push(make_item(
+          ctx.http_layer,
+          ctx.base_url,
+          if entry.ok {
+            VerifyItemStatus::Pass
+          } else {
+            VerifyItemStatus::Fail
+          },
+          if entry.ok {
+            format!("已由网关本机验证门禁后后端（{}）", entry.detail)
+          } else {
+            format!(
+              "网关本机穿透门禁失败：{}（避免门禁重定向掩盖后端故障）",
+              entry.detail
+            )
+          },
+          Some(elapsed_ms(started)),
+        ));
+        return Ok(());
+      }
+      EntryProbe::TimedOut(timeout_msg) => {
+        items.push(make_item(
+          ctx.http_layer,
+          ctx.base_url,
+          VerifyItemStatus::Fail,
+          format!("{timeout_msg}，无法验证门禁后的服务"),
+          Some(elapsed_ms(started)),
+        ));
+        return Ok(());
+      }
+    }
+  }
+
+  if !ctx.spec.cf_origin_only
+    && let Some((ok, detail)) =
+      try_local_liveness(ctx, deadline, cancel).await?
+  {
+    items.push(make_item(
+      ctx.http_layer,
+      ctx.base_url,
+      if ok {
+        VerifyItemStatus::Pass
+      } else {
+        VerifyItemStatus::Fail
+      },
+      if ok {
+        format!("已由服务本机端口验证门禁后后端（{detail}）")
+      } else {
+        format!("无法验证门禁后的服务：{detail}")
+      },
+      Some(elapsed_ms(started)),
+    ));
+    return Ok(());
+  }
+
+  items.push(make_item(
+    ctx.http_layer,
+    ctx.base_url,
+    VerifyItemStatus::Fail,
+    "无法验证门禁后的服务",
+    Some(elapsed_ms(started)),
+  ));
+  Ok(())
+}
+
 async fn verify_wharf_gated_route(
   ctx: &RouteHttpCtx<'_>,
   root_url: &str,
@@ -157,6 +346,8 @@ async fn verify_wharf_gated_route(
       registered_host: ctx.probe_host,
       url: root_url,
       resolved_ips: Some(ctx.safe_ips),
+      allowed_gateway_ips: ctx.allowed_gateway_ips,
+      via_cloudflare: ctx.via_cloudflare,
       internal_tls: ctx.is_internal_tls,
       auto_tls: ctx.is_auto_tls,
       use_egress: ctx.use_egress,
@@ -174,8 +365,9 @@ async fn verify_wharf_gated_route(
         && info.status == 403
       {
         (
-          VerifyItemStatus::Pass,
-          "来源 IP 白名单已拦截未授权访问（HTTP 403）".into(),
+          VerifyItemStatus::Fail,
+          "来源 IP 白名单返回 HTTP 403，无法验证门禁是否生效（无法判断不能算通过）"
+            .to_string(),
         )
       } else if info.gate_rejected {
         (
@@ -220,57 +412,11 @@ async fn verify_wharf_gated_route(
     Err(other) => return Err(other),
   }
 
-  if ctx.is_internal_tls {
-    let Some((gw_name, gw)) = ctx.gateway else {
-      items.push(make_item(
-        ctx.http_layer,
-        ctx.base_url,
-        VerifyItemStatus::Fail,
-        "缺少可用网关，无法穿透自签证书门禁验证后端",
-        None,
-      ));
-      return Ok(());
-    };
-    let project = ctx
-      .live
-      .get(&gw.server)
-      .and_then(|res| res.as_ref().ok())
-      .and_then(|map| map.get(&gateway_project(gw_name)));
-    let started = Instant::now();
-    let entry = crate::gateway_probe::check_entry(
-      ctx.state,
-      ctx.snap,
-      ctx.net,
-      (ctx.host, ctx.spec, gw_name),
-      project,
-      cancel,
+  if !ctx.can_direct_probe {
+    return verify_gated_backend_via_gateway_or_local(
+      ctx, items, deadline, cancel,
     )
     .await;
-    if cancel.is_cancelled() {
-      return Err(ProbeCallError::Cancelled);
-    }
-    if remaining(deadline).is_none() {
-      return Err(ProbeCallError::TimedOut);
-    }
-    items.push(make_item(
-      ctx.http_layer,
-      ctx.base_url,
-      if entry.ok {
-        VerifyItemStatus::Pass
-      } else {
-        VerifyItemStatus::Fail
-      },
-      if entry.ok {
-        format!("自签证书网关本机已穿过门禁验证后端（{}）", entry.detail)
-      } else {
-        format!(
-          "自签证书网关本机穿透门禁失败：{}（避免门禁重定向掩盖后端故障）",
-          entry.detail
-        )
-      },
-      Some(elapsed_ms(started)),
-    ));
-    return Ok(());
   }
 
   let Some(cookie) =
@@ -280,7 +426,7 @@ async fn verify_wharf_gated_route(
       ctx.http_layer,
       ctx.base_url,
       VerifyItemStatus::Fail,
-      "无法签发门禁探测凭证，不能穿透门禁验证后端（无法判断不能算通过）",
+      "无法签发门禁探测凭证，无法验证门禁后的服务",
       None,
     ));
     return Ok(());
@@ -291,9 +437,11 @@ async fn verify_wharf_gated_route(
       registered_host: ctx.probe_host,
       url: root_url,
       resolved_ips: Some(ctx.safe_ips),
+      allowed_gateway_ips: ctx.allowed_gateway_ips,
+      via_cloudflare: ctx.via_cloudflare,
       internal_tls: false,
       auto_tls: ctx.is_auto_tls,
-      use_egress: ctx.use_egress,
+      use_egress: false,
       check_gate: true,
       cookie: Some(cookie),
       keyword: None,
@@ -304,6 +452,12 @@ async fn verify_wharf_gated_route(
   .await
   {
     Ok(info) => {
+      if ctx.has_allow_ips && info.status == 403 {
+        return verify_gated_backend_via_gateway_or_local(
+          ctx, items, deadline, cancel,
+        )
+        .await;
+      }
       let expired =
         info.cert_expires.is_some_and(|e| e <= Utc::now());
       let is_header_sso = ctx
@@ -311,8 +465,8 @@ async fn verify_wharf_gated_route(
         .sso
         .as_ref()
         .is_some_and(|s| s.mode == SsoMode::Header);
-      let (status, mut detail) = if expired {
-        (VerifyItemStatus::Fail, "HTTPS 证书已过期".into())
+      let (status, detail) = if expired {
+        (VerifyItemStatus::Fail, "HTTPS 证书已过期".to_string())
       } else if info.gate_rejected {
         (
           VerifyItemStatus::Fail,
@@ -334,15 +488,10 @@ async fn verify_wharf_gated_route(
             info.status
           ),
         )
-      } else if ctx.has_allow_ips && info.status == 403 {
-        (
-          VerifyItemStatus::Pass,
-          "HTTP 403（已启用来源 IP 白名单）".into(),
-        )
       } else if ctx.blocks_get && info.status == 405 {
         (
           VerifyItemStatus::Pass,
-          "HTTP 405（已限制允许的 HTTP 方法）".into(),
+          "HTTP 405（已限制允许的 HTTP 方法）".to_string(),
         )
       } else if is_header_sso && matches!(info.status, 401 | 403) {
         (
@@ -358,9 +507,6 @@ async fn verify_wharf_gated_route(
           format!("HTTP {}（已穿过门禁）", info.status),
         )
       };
-      if let Some(via) = &info.via_egress {
-        detail.push_str(&format!("（经 {via} 出口）"));
-      }
       items.push(make_item(
         ctx.http_layer,
         ctx.base_url,
@@ -381,6 +527,58 @@ async fn verify_wharf_gated_route(
   Ok(())
 }
 
+async fn verify_backend_on_allow_ips_403(
+  ctx: &RouteHttpCtx<'_>,
+  expired: bool,
+  elapsed: u64,
+  items: &mut Vec<VerifyItem>,
+  deadline: Instant,
+  cancel: &CancellationToken,
+) -> Result<(), ProbeCallError> {
+  if expired {
+    items.push(make_item(
+      ctx.http_layer,
+      ctx.base_url,
+      VerifyItemStatus::Fail,
+      "HTTPS 证书已过期",
+      Some(elapsed),
+    ));
+    return Ok(());
+  }
+  if let Some((ok, detail)) =
+    try_local_liveness(ctx, deadline, cancel).await?
+  {
+    items.push(make_item(
+      ctx.http_layer,
+      ctx.base_url,
+      if ok {
+        VerifyItemStatus::Pass
+      } else {
+        VerifyItemStatus::Fail
+      },
+      if ok {
+        format!(
+          "来源 IP 白名单返回 HTTP 403，已由服务本机端口验证后端（{detail}）"
+        )
+      } else {
+        format!(
+          "来源 IP 白名单返回 HTTP 403，且服务本机端口异常：{detail}"
+        )
+      },
+      Some(elapsed),
+    ));
+    return Ok(());
+  }
+  items.push(make_item(
+    ctx.http_layer,
+    ctx.base_url,
+    VerifyItemStatus::Fail,
+    "来源 IP 白名单返回 HTTP 403，无法验证后端服务是否正常（无法判断不能算通过）",
+    Some(elapsed),
+  ));
+  Ok(())
+}
+
 async fn verify_ungated_or_basic_auth_route(
   ctx: &RouteHttpCtx<'_>,
   root_url: &str,
@@ -395,6 +593,8 @@ async fn verify_ungated_or_basic_auth_route(
       registered_host: ctx.probe_host,
       url: root_url,
       resolved_ips: Some(ctx.safe_ips),
+      allowed_gateway_ips: ctx.allowed_gateway_ips,
+      via_cloudflare: ctx.via_cloudflare,
       internal_tls: ctx.is_internal_tls,
       auto_tls: ctx.is_auto_tls,
       use_egress: ctx.use_egress,
@@ -414,12 +614,13 @@ async fn verify_ungated_or_basic_auth_route(
         let (g_status, g_detail) = if info.status == 401 {
           (
             VerifyItemStatus::Pass,
-            "Basic Auth 门禁已生效（HTTP 401）".into(),
+            "Basic Auth 门禁已生效（HTTP 401）".to_string(),
           )
         } else if ctx.has_allow_ips && info.status == 403 {
           (
-            VerifyItemStatus::Pass,
-            "来源 IP 白名单已拦截未授权访问（HTTP 403）".into(),
+            VerifyItemStatus::Fail,
+            "来源 IP 白名单返回 HTTP 403，无法验证 Basic Auth 门禁是否生效（无法判断不能算通过）"
+              .to_string(),
           )
         } else {
           (
@@ -437,8 +638,19 @@ async fn verify_ungated_or_basic_auth_route(
           g_detail,
           Some(info.elapsed_ms),
         ));
+        if ctx.has_allow_ips && info.status == 403 {
+          return verify_backend_on_allow_ips_403(
+            ctx,
+            expired,
+            info.elapsed_ms,
+            items,
+            deadline,
+            cancel,
+          )
+          .await;
+        }
         let (mut h_status, mut h_detail) = if expired {
-          (VerifyItemStatus::Fail, "HTTPS 证书已过期".into())
+          (VerifyItemStatus::Fail, "HTTPS 证书已过期".to_string())
         } else if info.status >= 500 {
           (VerifyItemStatus::Fail, format!("HTTP {}", info.status))
         } else {
@@ -446,31 +658,18 @@ async fn verify_ungated_or_basic_auth_route(
         };
         if h_status == VerifyItemStatus::Pass
           && probe_backend_on_basic_auth
-          && let Some(svc) = ctx.backing_service
-          && let Some(row) = ctx.snap.world.services.get(svc)
-          && !row.spec.stopped
+          && let Some((ok, detail)) =
+            try_local_liveness(ctx, deadline, cancel).await?
         {
-          let probe = check_service_local_liveness(
-            ctx.state,
-            ctx.snap,
-            svc,
-            row,
-            ctx.snap.world.route_port(ctx.spec),
-            deadline,
-            cancel,
-          )
-          .await?;
-          if let Some((ok, detail)) = probe {
-            if ok {
-              h_detail
-                .push_str(&format!("（且服务本机端口 {detail}）"));
-            } else {
-              h_status = VerifyItemStatus::Fail;
-              h_detail = format!(
-                "Basic Auth 返回 HTTP {}，但服务本机端口异常：{detail}",
-                info.status
-              );
-            }
+          if ok {
+            h_detail
+              .push_str(&format!("（且服务本机端口 {detail}）"));
+          } else {
+            h_status = VerifyItemStatus::Fail;
+            h_detail = format!(
+              "Basic Auth 返回 HTTP {}，但服务本机端口异常：{detail}",
+              info.status
+            );
           }
         }
         items.push(make_item(
@@ -502,25 +701,34 @@ async fn verify_ungated_or_basic_auth_route(
           Some(info.elapsed_ms),
         ));
       } else {
-        let (g_status, g_detail) =
+        let g_detail =
           if ctx.spec.sso.as_ref().is_some_and(|s| s.public) {
-            (
-              VerifyItemStatus::Skip,
-              "公开站点（sso.public = true），未启用入口门禁",
-            )
+            "公开站点（sso.public = true），未启用入口门禁"
           } else if ctx.has_allow_ips && info.status == 403 {
-            (
-              VerifyItemStatus::Pass,
-              "来源 IP 白名单已生效（HTTP 403）",
-            )
+            "未配置门禁（来源 IP 白名单返回 HTTP 403）"
           } else {
-            (VerifyItemStatus::Skip, "未配置门禁")
+            "未配置门禁"
           };
         items.push(make_item(
-          "gate", ctx.host, g_status, g_detail, None,
+          "gate",
+          ctx.host,
+          VerifyItemStatus::Skip,
+          g_detail,
+          None,
         ));
+        if ctx.has_allow_ips && info.status == 403 {
+          return verify_backend_on_allow_ips_403(
+            ctx,
+            expired,
+            info.elapsed_ms,
+            items,
+            deadline,
+            cancel,
+          )
+          .await;
+        }
         let (status, mut detail) = if expired {
-          (VerifyItemStatus::Fail, "HTTPS 证书已过期".into())
+          (VerifyItemStatus::Fail, "HTTPS 证书已过期".to_string())
         } else if info.status >= 500 {
           let suffix = if matches!(info.status, 502 | 504) {
             "：网关连不上上游"
@@ -531,15 +739,10 @@ async fn verify_ungated_or_basic_auth_route(
             VerifyItemStatus::Fail,
             format!("HTTP {}{suffix}", info.status),
           )
-        } else if ctx.has_allow_ips && info.status == 403 {
-          (
-            VerifyItemStatus::Pass,
-            "HTTP 403（已启用来源 IP 白名单）".into(),
-          )
         } else if ctx.blocks_get && info.status == 405 {
           (
             VerifyItemStatus::Pass,
-            "HTTP 405（已限制允许的 HTTP 方法）".into(),
+            "HTTP 405（已限制允许的 HTTP 方法）".to_string(),
           )
         } else {
           (VerifyItemStatus::Pass, format!("HTTP {}", info.status))
@@ -586,118 +789,4 @@ async fn verify_ungated_or_basic_auth_route(
     Err(other) => return Err(other),
   }
   Ok(())
-}
-
-pub(super) async fn verify_route_path(
-  ctx: &RouteHttpCtx<'_>,
-  check: &VerifyPathCheck,
-  deadline: Instant,
-  cancel: &CancellationToken,
-) -> Result<VerifyItem, ProbeCallError> {
-  let clean = sanitize_path_for_display(&check.path);
-  let url =
-    format!("{}{}", ctx.base_url.trim_end_matches('/'), check.path);
-  let subject =
-    format!("{}{clean}", ctx.base_url.trim_end_matches('/'));
-  let in_skip_paths = ctx.has_wharf_gate
-    && ctx.spec.sso.as_ref().is_some_and(|s| {
-      path_in_skip_paths(&check.path, &s.skip_paths)
-    });
-
-  let blocked_on_wire = ctx.has_basic_auth
-    || ctx.has_allow_ips
-    || (ctx.has_wharf_gate && ctx.is_internal_tls && !in_skip_paths);
-  if blocked_on_wire {
-    if let Some(svc) = ctx.backing_service
-      && let Some(row) = ctx.snap.world.services.get(svc)
-    {
-      let port_override = check.port.clone().or_else(|| {
-        ctx.snap.world.route_port(ctx.spec).map(str::to_owned)
-      });
-      let scoped = VerifyPathCheck {
-        port: port_override,
-        ..check.clone()
-      };
-      return check_service_local_path(
-        ctx.state,
-        ctx.snap,
-        svc,
-        row,
-        &scoped,
-        Some("经服务本机端口探测"),
-        deadline,
-        cancel,
-      )
-      .await;
-    }
-    return Ok(make_item(
-      "path",
-      subject,
-      VerifyItemStatus::Fail,
-      "无法穿透当前门禁或访问限制验证外部上游路径（无法判断不能算通过）",
-      None,
-    ));
-  }
-
-  let (cookie, penetrated) = if ctx.has_wharf_gate && !in_skip_paths {
-    let Some(cookie) =
-      crate::gate::probe_cookie(&ctx.state.db, ctx.probe_host).await
-    else {
-      return Ok(make_item(
-        "path",
-        subject,
-        VerifyItemStatus::Fail,
-        "无法签发门禁探测凭证，无法穿透门禁验证路径",
-        None,
-      ));
-    };
-    (Some(cookie), true)
-  } else {
-    (None, false)
-  };
-
-  match send_http_probe(
-    ctx.clients,
-    HttpProbeInput {
-      registered_host: ctx.probe_host,
-      url: &url,
-      resolved_ips: Some(ctx.safe_ips),
-      internal_tls: ctx.is_internal_tls,
-      auto_tls: ctx.is_auto_tls,
-      use_egress: ctx.use_egress,
-      check_gate: true,
-      cookie,
-      keyword: check.keyword.as_deref(),
-    },
-    deadline,
-    cancel,
-  )
-  .await
-  {
-    Ok(info) => {
-      let note = if in_skip_paths {
-        Some("skip_paths 未经门禁直达")
-      } else if penetrated {
-        Some("已穿过门禁")
-      } else {
-        None
-      };
-      Ok(judge_path_probe(
-        subject,
-        check,
-        &info,
-        in_skip_paths,
-        penetrated,
-        note,
-      ))
-    }
-    Err(ProbeCallError::Failed(msg)) => Ok(make_item(
-      "path",
-      subject,
-      VerifyItemStatus::Fail,
-      msg,
-      None,
-    )),
-    Err(other) => Err(other),
-  }
 }

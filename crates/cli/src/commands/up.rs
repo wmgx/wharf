@@ -166,6 +166,14 @@ pub(crate) async fn run(
     Some(name) => name.clone(),
     None => super::dir_name(&args.dir)?,
   };
+  let verify_req = (!args.no_verify)
+    .then(|| {
+      super::verify::build_up_verify_request(
+        &name,
+        manifest.verify.as_ref(),
+      )
+    })
+    .transpose()?;
 
   let existing = match c
     .get::<ServiceView>(&format!("/api/services/{}", seg(&name)))
@@ -291,7 +299,7 @@ pub(crate) async fn run(
     }
   }
 
-  if args.no_verify {
+  let Some(verify_req) = verify_req else {
     let (out, _) = super::verify::build_up_outcome(
       plan,
       run,
@@ -304,15 +312,11 @@ pub(crate) async fn run(
       println!("{}", out.run.run_id);
     }
     return Ok(());
-  }
+  };
 
   if !j && !print::is_quiet() {
     println!("\n部署已成功，开始发布验收...");
   }
-  let verify_req = super::verify::build_up_verify_request(
-    &name,
-    manifest.verify.as_ref(),
-  )?;
   let outcome =
     match super::verify::execute_verify(c, &verify_req).await {
       Ok(report) => super::verify::UpVerifyOutcome::Report(report),
