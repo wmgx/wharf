@@ -215,9 +215,7 @@ mod tests {
     )
     .unwrap();
     match cli.command {
-      Command::Service {
-        cmd: ServiceCmd::Link(args),
-      } => {
+      Command::Service(ServiceCmd::Link(args)) => {
         assert_eq!(args.name.as_deref(), Some("panel"));
         assert!(args.command.is_none());
       }
@@ -242,19 +240,16 @@ mod tests {
     )
     .unwrap();
     match cli.command {
-      Command::Service {
-        cmd:
-          ServiceCmd::Link(ServiceLinkArgs {
-            command:
-              Some(ServiceLinkCmd::Add {
-                name,
-                target,
-                desc,
-                apply,
-              }),
-            ..
+      Command::Service(ServiceCmd::Link(ServiceLinkArgs {
+        command:
+          Some(ServiceLinkCmd::Add {
+            name,
+            target,
+            desc,
+            apply,
           }),
-      } => {
+        ..
+      })) => {
         assert_eq!(name, "panel");
         assert_eq!(target, "upstream");
         assert_eq!(desc.as_deref(), Some("管理面板 SQLite 上游"));
@@ -273,18 +268,15 @@ mod tests {
     )
     .unwrap();
     match cli.command {
-      Command::Service {
-        cmd:
-          ServiceCmd::Link(ServiceLinkArgs {
-            command:
-              Some(ServiceLinkCmd::Rm {
-                name,
-                target,
-                apply,
-              }),
-            ..
+      Command::Service(ServiceCmd::Link(ServiceLinkArgs {
+        command:
+          Some(ServiceLinkCmd::Rm {
+            name,
+            target,
+            apply,
           }),
-      } => {
+        ..
+      })) => {
         assert_eq!(name, "panel");
         assert_eq!(target, "upstream");
         assert!(apply.apply);

@@ -1198,7 +1198,7 @@ async fn rename_rewrites_declared_links_and_reports_downstream_impacts()
   );
   b.step(
     vec![id],
-    "将 old 改名为 new".into(),
+    "将 old 改名为 new",
     Step::RenameService { job: Box::new(job) },
   );
   let planned =

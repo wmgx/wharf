@@ -334,7 +334,7 @@ async fn changing_links_has_zero_rebuild_and_legacy_data_plan_zero_diff()
   let noop = crate::planner::make_plan_inner(
     &state,
     PlanRequest::default(),
-    before.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
@@ -408,7 +408,7 @@ async fn changing_links_has_zero_rebuild_and_legacy_data_plan_zero_diff()
   let after_noop = crate::planner::make_plan_inner(
     &state,
     PlanRequest::default(),
-    after.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
@@ -525,7 +525,7 @@ async fn move_and_rm_warn_all_three_sources_deduped_without_leaking_lines()
       }],
       ..Default::default()
     },
-    snap.clone(),
+    crate::snapshot::load(&state.db).await.unwrap(),
     false,
     true,
   )
