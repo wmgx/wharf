@@ -312,6 +312,8 @@ pub enum AgentMsg {
   Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema,
 )]
 pub struct AgentReport {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub aliyun: Option<crate::cloud::AliyunIdentity>,
   /// 云端身份与公网地址无关，重装同名实例时 ID 会变。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub gcp: Option<crate::cloud::GcpIdentity>,

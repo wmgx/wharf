@@ -467,6 +467,7 @@ impl ResolvedClient {
 // 客户端 ID 会直接成为 aud。旧配置也不能占用云凭据的字段或资源地址。
 fn allowed_client_id(id: &str) -> bool {
   !matches!(id, "wharf_use" | "sub" | "wharf-cloud")
+    && !id.starts_with("wharf-aliyun-")
     && !id.contains('/')
 }
 

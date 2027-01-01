@@ -1,0 +1,373 @@
+//! 阿里云只读接入。临时凭证只在一次核对期间使用。
+use std::{collections::BTreeMap, time::Duration};
+
+use aws_lc_rs::{hmac, rand};
+use chrono::{SecondsFormat, Utc};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use urlencoding::encode;
+use wharf_api_types::cloud::AliyunIdentity;
+
+use crate::{
+  ProviderError as Error,
+  error::code,
+  http::{Http, limited_body},
+};
+
+type Result<T> = std::result::Result<T, Error>;
+const TIMEOUT: Duration = Duration::from_secs(20);
+const ALGORITHM: &str = "ACS3-HMAC-SHA256";
+
+pub struct Inventory {
+  pub extra_policies: Vec<String>,
+  pub instances: Vec<String>,
+}
+
+fn malformed() -> Error {
+  Error::new(code::PROVIDER_RESPONSE, "阿里云响应不完整，请重试")
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+  value[key]
+    .as_str()
+    .filter(|s| !s.is_empty())
+    .ok_or_else(malformed)
+}
+
+fn rejected(error: &Value) -> Error {
+  // 错误详情可能带回签名和请求参数，只展示格式正确的错误码。
+  let reason = error["Code"].as_str().filter(|s| {
+    (1..=96).contains(&s.len())
+      && s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+      })
+  });
+  match reason {
+    Some(
+      "AuthenticationFail.OIDCToken.PublicKeyFingerprintMismatch",
+    ) => Error::new(
+      code::PROVIDER_REJECTED,
+      "Wharf 的证书签发机构变了，请重新运行授权命令",
+    ),
+    Some(
+      reason @ ("AuthenticationFail.NoPermission"
+      | "AuthenticationFail.OIDCToken.AudienceNotMatch"
+      | "AuthenticationFail.OIDCToken.IssuerNotMatch"
+      | "EntityNotExist.Role"
+      | "NoPermission.NotTrusted"
+      | "NoPermission"
+      | "Forbidden.RAM"
+      | "NotAuthorized"),
+    ) => Error::new(
+      code::AUTH_FAILED,
+      format!("正在等待阿里云授权生效（{reason}）"),
+    ),
+    Some(reason) => Error::new(
+      code::PROVIDER_REJECTED,
+      format!("阿里云请求失败（{reason}）"),
+    ),
+    None => Error::new(code::PROVIDER_REJECTED, "阿里云请求失败"),
+  }
+}
+
+async fn post(
+  http: &Http,
+  host: &str,
+  limit: usize,
+  request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<Value> {
+  let interrupted =
+    || Error::new(code::TIMEOUT, "阿里云请求超时或中断，请重试");
+  // 出口连接失败回退直连时，两次尝试合计也不能超过 20 秒。
+  tokio::time::timeout(TIMEOUT, async {
+    let response = http.send(request).await.map_err(|e| {
+      if e.is_connect() {
+        Error::new(
+          code::CONNECT_FAILED,
+          format!("Wharf 连不上阿里云（{host}）"),
+        )
+      } else {
+        interrupted()
+      }
+    })?;
+    let status = response.status();
+    let bytes = limited_body(response, limit).await.map_err(
+      |err| match err {
+        crate::http::BODY_READ_FAILED => interrupted(),
+        _ => malformed(),
+      },
+    )?;
+    let body: Value =
+      serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    if !status.is_success() || !body["Code"].is_null() {
+      return Err(rejected(&body));
+    }
+    Ok(body)
+  })
+  .await
+  .map_err(|_| interrupted())?
+}
+
+fn timestamp() -> String {
+  Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn params(fields: BTreeMap<&str, &str>) -> String {
+  fields
+    .into_iter()
+    .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+    .collect::<Vec<_>>()
+    .join("&")
+}
+
+async fn exchange(
+  http: &Http,
+  account: &str,
+  region: &str,
+  subject: &str,
+) -> Result<Value> {
+  let host = format!("sts.{region}.aliyuncs.com");
+  let provider = format!("acs:ram::{account}:oidc-provider/wharf");
+  let role = format!("acs:ram::{account}:role/wharf-cloud");
+  let body = params(BTreeMap::from([
+    ("OIDCProviderArn", provider.as_str()),
+    ("RoleArn", role.as_str()),
+    ("RoleSessionName", "wharf"),
+    ("DurationSeconds", "900"),
+    ("OIDCToken", subject),
+  ]));
+  post(http, &host, 64 * 1024, |c| {
+    c.post(format!("https://{host}/"))
+      .query(&[
+        ("Action", "AssumeRoleWithOIDC"),
+        ("Version", "2015-04-01"),
+        ("Format", "JSON"),
+        ("Timestamp", &timestamp()),
+      ])
+      .header("content-type", "application/x-www-form-urlencoded")
+      .body(body)
+  })
+  .await
+}
+
+// RPC 的业务参数在查询串里，POST 请求体为空。
+fn canonical_request(
+  query: &str,
+  headers: &BTreeMap<&str, &str>,
+) -> (String, String) {
+  let signed = headers.keys().copied().collect::<Vec<_>>().join(";");
+  let mut request = format!("POST\n/\n{query}\n");
+  for (name, value) in headers {
+    request.push_str(&format!("{name}:{}\n", value.trim()));
+  }
+  let hash = headers["x-acs-content-sha256"];
+  request.push_str(&format!("\n{signed}\n{hash}"));
+  (request, signed)
+}
+
+fn signature(secret: &str, request: &str) -> String {
+  let digest = hex::encode(Sha256::digest(request));
+  let message = format!("{ALGORITHM}\n{digest}");
+  let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+  hex::encode(hmac::sign(&key, message.as_bytes()).as_ref())
+}
+
+async fn rpc(
+  http: &Http,
+  credentials: &Value,
+  host: &str,
+  action: &str,
+  version: &str,
+  query: BTreeMap<&str, &str>,
+) -> Result<Value> {
+  let mut nonce = [0u8; 16];
+  rand::fill(&mut nonce)
+    .map_err(|_| Error::new(code::INTERNAL, "生成请求随机数失败"))?;
+  let nonce = hex::encode(nonce);
+  let date = timestamp();
+  let hash = hex::encode(Sha256::digest([]));
+  let headers = BTreeMap::from([
+    ("host", host),
+    ("x-acs-action", action),
+    ("x-acs-content-sha256", hash.as_str()),
+    ("x-acs-date", date.as_str()),
+    ("x-acs-security-token", field(credentials, "SecurityToken")?),
+    ("x-acs-signature-nonce", nonce.as_str()),
+    ("x-acs-version", version),
+  ]);
+  let query = params(query);
+  let (canonical, signed) = canonical_request(&query, &headers);
+  let id = field(credentials, "AccessKeyId")?;
+  let sig =
+    signature(field(credentials, "AccessKeySecret")?, &canonical);
+  let auth = format!(
+    "{ALGORITHM} Credential={id},SignedHeaders={signed},Signature={sig}"
+  );
+  post(http, host, 8 * 1024 * 1024, |c| {
+    let mut req = c
+      .post(format!("https://{host}/?{query}"))
+      .header("authorization", auth)
+      .header("accept", "application/json");
+    for (name, value) in headers {
+      req = req.header(name, value);
+    }
+    req
+  })
+  .await
+}
+
+fn check_policies(body: &Value) -> Result<Vec<String>> {
+  let mut extra = Vec::new();
+  let (mut read, mut own) = (false, false);
+  for policy in body["Policies"]["Policy"]
+    .as_array()
+    .ok_or_else(malformed)?
+  {
+    let name = field(policy, "PolicyName")?;
+    match (field(policy, "PolicyType")?, name) {
+      ("System", "AliyunECSReadOnlyAccess") => read = true,
+      ("Custom", "wharf-cloud-self") => own = true,
+      _ => extra.push(name.to_owned()),
+    }
+  }
+  if !read || !own {
+    return Err(Error::new(
+      code::AUTH_FAILED,
+      "正在等待阿里云只读策略和角色自查策略生效",
+    ));
+  }
+  Ok(extra)
+}
+
+pub async fn inspect(
+  account: &str,
+  region: &str,
+  subject: &str,
+) -> Result<Inventory> {
+  if !AliyunIdentity::valid_account(account, region) {
+    return Err(Error::invalid("阿里云账号或地域无效"));
+  }
+  let http = Http::new(TIMEOUT).map_err(|_| {
+    Error::new(code::INTERNAL, "无法初始化阿里云连接")
+  })?;
+  let response = exchange(&http, account, region, subject).await?;
+  let credentials = &response["Credentials"];
+  let policies = rpc(
+    &http,
+    credentials,
+    "ram.aliyuncs.com",
+    "ListPoliciesForRole",
+    "2015-05-01",
+    BTreeMap::from([("RoleName", "wharf-cloud")]),
+  )
+  .await?;
+  let extra_policies = check_policies(&policies)?;
+  let host = format!("ecs.{region}.aliyuncs.com");
+  let mut instances = Vec::new();
+  let mut next = String::new();
+  for _ in 0..100 {
+    let mut query =
+      BTreeMap::from([("RegionId", region), ("MaxResults", "100")]);
+    if !next.is_empty() {
+      query.insert("NextToken", &next);
+    }
+    let page = rpc(
+      &http,
+      credentials,
+      &host,
+      "DescribeInstances",
+      "2014-05-26",
+      query,
+    )
+    .await?;
+    for vm in page["Instances"]["Instance"]
+      .as_array()
+      .ok_or_else(malformed)?
+    {
+      instances.push(field(vm, "InstanceId")?.to_owned());
+    }
+    match &page["NextToken"] {
+      Value::String(token) if !token.is_empty() => {
+        next.clone_from(token)
+      }
+      Value::Null | Value::String(_) => {
+        return Ok(Inventory {
+          extra_policies,
+          instances,
+        });
+      }
+      _ => return Err(malformed()),
+    }
+  }
+  Err(Error::invalid("地域内实例太多，未能完整读取列表"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn acs3_official_example() {
+    // 阿里云《V3 版本请求体 & 签名机制》固定参数示例。
+    let query = params(BTreeMap::from([
+      ("RegionId", "cn-shanghai"),
+      (
+        "ImageId",
+        "win2019_1809_x64_dtc_zh-cn_40G_alibase_20230811.vhd",
+      ),
+    ]));
+    let hash = hex::encode(Sha256::digest([]));
+    let (canonical, _) = canonical_request(
+      &query,
+      &BTreeMap::from([
+        ("host", "ecs.cn-shanghai.aliyuncs.com"),
+        ("x-acs-action", "RunInstances"),
+        ("x-acs-content-sha256", hash.as_str()),
+        ("x-acs-date", "2023-10-26T10:22:32Z"),
+        ("x-acs-signature-nonce", "3156853299f313e23d1673dc12e1703d"),
+        ("x-acs-version", "2014-05-26"),
+      ]),
+    );
+    assert_eq!(canonical, "POST
+/
+ImageId=win2019_1809_x64_dtc_zh-cn_40G_alibase_20230811.vhd&RegionId=cn-shanghai
+host:ecs.cn-shanghai.aliyuncs.com
+x-acs-action:RunInstances
+x-acs-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+x-acs-date:2023-10-26T10:22:32Z
+x-acs-signature-nonce:3156853299f313e23d1673dc12e1703d
+x-acs-version:2014-05-26
+
+host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(
+      signature("YourAccessKeySecret", &canonical),
+      "06563a9e1b43f5dfe96b81484da74bceab24a1d853912eee15083a6f0f3283c0"
+    );
+  }
+
+  #[test]
+  fn only_known_authorization_errors_are_pending() {
+    let error = |reason| {
+      rejected(&json!({"Code": reason, "Message": "private"}))
+    };
+    let mismatch = error(
+      "AuthenticationFail.OIDCToken.PublicKeyFingerprintMismatch",
+    );
+    assert_eq!(mismatch.code, code::PROVIDER_REJECTED);
+    assert_eq!(
+      mismatch.message,
+      "Wharf 的证书签发机构变了，请重新运行授权命令"
+    );
+    for reason in [
+      "AuthenticationFail.NoPermission",
+      "NoPermission.NotTrusted",
+      "EntityNotExist.Role",
+    ] {
+      assert_eq!(error(reason).code, code::AUTH_FAILED);
+    }
+    assert_eq!(error("InternalError").code, code::PROVIDER_REJECTED);
+    assert_eq!(error("Code?private").message, "阿里云请求失败");
+  }
+}

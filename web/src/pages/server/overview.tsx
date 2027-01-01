@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { serviceRegularRoutes } from "@/lib/serviceDomains";
 import type { HostInfo, ServerView, Status } from "@/types";
 import { ResourceNote } from "../service/note";
+import { AliyunServer } from "./aliyun";
 import { GoogleServer } from "./cloud";
 import { parseUpstream, size, type Traffic } from "./format";
 
@@ -122,6 +123,7 @@ export function Overview({
         <Notice kind="warn">装了需要重启才生效的系统更新</Notice>
       )}
       {r?.gcp && <GoogleServer server={server} identity={r.gcp} />}
+      {r?.aliyun && <AliyunServer server={server} identity={r.aliyun} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 items-start gap-4">
         <div className="lg:col-span-2 min-w-0 space-y-4 @container">

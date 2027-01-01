@@ -25,12 +25,12 @@ import type { AccountView, CloudAddress, CloudInstance, CloudInventory, CloudOpt
 import type { GcpIdentity } from "@/types.gen";
 import { AccountFirewall } from "./account-firewall";
 
-const accountsPath = "/api/accounts?all=true";
+export const accountsPath = "/api/accounts?all=true";
 const cloudPath = (name: string) => `/api/accounts/${encodeURIComponent(name)}/cloud`;
-const accountPage = "/security?tab=external-creds";
+export const accountPage = "/security?tab=external-creds";
 
 // 只在打开、切换和手动刷新时查询云 API。页面切换时丢弃上次的结果。
-function useCloudQuery<T>(path: string | null, retryPath = path) {
+export function useCloudQuery<T>(path: string | null, retryPath = path) {
   const [revision, reload] = useState(0);
   const url = revision ? retryPath : path;
   const [result, setResult] = useState<{ path: string; revision: number; data?: T; error?: unknown }>();
@@ -52,7 +52,7 @@ function useCloudQuery<T>(path: string | null, retryPath = path) {
   };
 }
 
-function Retry({ error, refresh }: { error: unknown; refresh: () => void }) {
+export function Retry({ error, refresh }: { error: unknown; refresh: () => void }) {
   return (
     <div className="space-y-2">
       <ErrorNote error={error} />
@@ -66,8 +66,8 @@ const levels = [
   { id: "manage", name: "管理", description: "还可以购买服务器、更换公网 IP。" },
 ] as const;
 type Level = typeof levels[number]["id"];
-type ShellCommand = { command: string; shell_url: string };
-type Connected = AccountView & { connected: true; level: Level; linked: number };
+export type ShellCommand = { command: string; shell_url: string };
+type Connected = AccountView & { connected: true; level: Level; linked: number; extra_policies?: string[] };
 
 export function useGoogleLevel(account?: AccountView) {
   const path = account?.kind === "gcp" ? `/api/accounts/${encodeURIComponent(account.name)}/level` : null;
@@ -86,7 +86,7 @@ function CloudReadError({ inventory, permission }: {
   }} />;
 }
 
-function CloudShell({ data }: { data: ShellCommand }) {
+export function CloudShell({ data, link }: { data: ShellCommand; link: string }) {
   const [expanded, setExpanded] = useState(false);
   const copy = async () => {
     try {
@@ -104,7 +104,7 @@ function CloudShell({ data }: { data: ShellCommand }) {
         <span>2 在 Cloud Shell 粘贴运行</span>
         <Button type="button" onClick={copy}>复制命令</Button>
         <Button asChild variant="outline" className="h-auto min-h-9 min-w-0 whitespace-normal px-2 text-center">
-          <a href={data.shell_url} target="_blank" rel="noreferrer">打开 Google Cloud Shell</a>
+          <a href={data.shell_url} target="_blank" rel="noreferrer">{link}</a>
         </Button>
       </div>
       <Button variant="link" type="button" size="xs" className="px-0" aria-expanded={expanded}
@@ -114,8 +114,8 @@ function CloudShell({ data }: { data: ShellCommand }) {
   );
 }
 
-export function RemoveGoogleAccount({ name, label, onCancel, onConfirm }: {
-  name: string; label: string; onCancel: () => void; onConfirm: () => void;
+export function RemoveCloudAccount({ name, label, link, onCancel, onConfirm }: {
+  name: string; label: string; link: string; onCancel: () => void; onConfirm: () => void;
 }) {
   const revoke = useCloudQuery<ShellCommand>(`/api/accounts/${encodeURIComponent(name)}/revoke-command`);
   return (
@@ -125,7 +125,7 @@ export function RemoveGoogleAccount({ name, label, onCancel, onConfirm }: {
         {revoke.data && (
           <div className="space-y-2">
             <CodeBlock code={revoke.data.command} title="撤销授权" lang="bash" maxHeightClass="max-h-40" />
-            <a href={revoke.data.shell_url} target="_blank" rel="noreferrer" className="text-body text-primary hover:underline">打开 Google Cloud Shell</a>
+            <a href={revoke.data.shell_url} target="_blank" rel="noreferrer" className="text-body text-primary hover:underline">{link}</a>
           </div>
         )}
         {revoke.error != null && <Retry {...revoke} />}
@@ -134,16 +134,18 @@ export function RemoveGoogleAccount({ name, label, onCancel, onConfirm }: {
   );
 }
 
-function CheckConnection({ server, account, level, deadline, onConnected }: {
-  server?: string; account?: string; level: Level; deadline: number; onConnected: (a: AccountView) => void;
+export function CheckConnection({ path, body, success, deadline, onConnected }: {
+  path: string; body: { server: string } | { server?: string; account?: string; level: Level };
+  success: (a: Connected) => string; deadline: number; onConnected: (a: AccountView) => void;
 }) {
   const [reason, setReason] = useState("正在等待授权…");
   const [manual, setManual] = useState(false);
   const [attempt, retry] = useState(0);
   const [busy, setBusy] = useState(false);
+  const post = useEffectEvent((signal: AbortSignal) =>
+    api.post<Connected | { connected: false; reason: string }>(path, body, { signal }));
   const connected = useEffectEvent((a: Connected) => {
-    const actual = levels.find((l) => l.id === a.level)?.name;
-    toast.success(`Google Cloud 已连接，当前权限“${actual}”，关联 ${a.linked} 台服务器`);
+    toast.success(success(a));
     onConnected(a);
   });
 
@@ -156,9 +158,7 @@ function CheckConnection({ server, account, level, deadline, onConnected }: {
       checking = true;
       setBusy(true);
       try {
-        const result = await api.post<Connected | { connected: false; reason: string }>(
-          "/api/cloud/gcp/connect", { server, account, level }, { signal },
-        );
+        const result = await post(signal);
         if (signal.aborted) return;
         if (result.connected) connected(result);
         else setReason(result.reason);
@@ -184,7 +184,7 @@ function CheckConnection({ server, account, level, deadline, onConnected }: {
       clearInterval(timer);
       clearTimeout(stop);
     };
-  }, [server, account, level, deadline, manual, attempt]);
+  }, [deadline, manual, attempt]);
 
   return (
     <div className="flex min-w-0 items-center gap-2 text-meta text-muted-foreground" role="status">
@@ -271,8 +271,9 @@ export function GoogleConnect({ project, server, account, accounts, initialLevel
           {query.data && query.data.project !== target && <Notice kind="warn">服务器所属项目已变化，请重新打开。</Notice>}
           {query.data && query.data.project === target && (
             <>
-              <CloudShell data={query.data} />
-              <CheckConnection key={params.toString()} server={machine} account={existing} level={level}
+              <CloudShell data={query.data} link="打开 Google Cloud Shell" />
+              <CheckConnection key={params.toString()} path="/api/cloud/gcp/connect" body={{ server: machine, account: existing, level }}
+                success={(a) => `Google Cloud 已连接，当前权限“${levels.find((l) => l.id === a.level)?.name}”，关联 ${a.linked} 台服务器`}
                 deadline={deadline} onConnected={onConnected} />
             </>
           )}

@@ -44,7 +44,7 @@ export interface PrivateAddr {
   network: PrivateNetwork;
 }
 
-export interface AgentReport extends Pick<Gen.AgentReport, "gcp" | "gcp_project_number" | "gcp_machine_type" | "public_ip" | "egress_info" | "docker_quota"> {
+export interface AgentReport extends Pick<Gen.AgentReport, "aliyun" | "gcp" | "gcp_project_number" | "gcp_machine_type" | "public_ip" | "egress_info" | "docker_quota"> {
   version: string;
   hostname: string;
   os: string;

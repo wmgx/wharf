@@ -8,6 +8,7 @@ test("厂商账号优先显示自定义名称，仅同名的默认云账号需�
   const cf = { name: "cf", kind: "cloudflare" };
   assert.equal(accountLabel(cf), "cf");
   assert.equal(accountLabel({ ...cf, display_name: "域名" }), "域名");
+  assert.equal(accountLabel({ name: "s1", kind: "aliyun" }), "阿里云");
   assert.equal(accountLabel(a, [a, b]), "Google Cloud · 1");
   assert.equal(accountLabel(b, [a, b]), "Google Cloud · project-1");
   b.display_name = "测试项目";

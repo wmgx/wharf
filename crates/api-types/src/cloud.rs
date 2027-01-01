@@ -14,6 +14,38 @@ pub struct GcpIdentity {
 #[derive(
   Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
 )]
+pub struct AliyunIdentity {
+  pub account_id: String,
+  pub region: String,
+  pub instance_id: String,
+}
+
+impl AliyunIdentity {
+  pub fn valid_account(account: &str, region: &str) -> bool {
+    (1..=32).contains(&account.len())
+      && account.bytes().all(|b| b.is_ascii_digit())
+      && (1..=63).contains(&region.len())
+      && !region.starts_with('-')
+      && !region.ends_with('-')
+      && region.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+      })
+  }
+
+  pub fn valid(&self) -> bool {
+    Self::valid_account(&self.account_id, &self.region)
+      && self.instance_id.strip_prefix("i-").is_some_and(|id| {
+        (1..=64).contains(&id.len())
+          && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+      })
+  }
+}
+
+#[derive(
+  Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+)]
 pub struct CloudInstance {
   pub id: String,
   pub name: String,

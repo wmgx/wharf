@@ -142,6 +142,9 @@ enum Command {
   /// 在临时容器的宿主机挂载中处理一个文件分块。
   #[command(hide = true)]
   HostFileChunk,
+  /// 在只读挂载的缓存中提取实例身份。
+  #[command(hide = true)]
+  CloudInitIdentity,
   /// 在临时容器里执行网络探测。
   #[command(hide = true)]
   NetProbe { job: String },
@@ -182,6 +185,12 @@ fn main() -> anyhow::Result<()> {
   if matches!(cli.command, Some(Command::HostFileChunk)) {
     return host_dir::file_cli();
   }
+  if matches!(cli.command, Some(Command::CloudInitIdentity)) {
+    if let Some(id) = report::cloud_init_identity() {
+      println!("{}", serde_json::to_string(&id)?);
+    }
+    return Ok(());
+  }
   if let Some(Command::Unpack { archive, to }) = &cli.command {
     let result = wharf_pack::unpack_validated(archive, to);
     println!("{}", serde_json::to_string(&result)?);
@@ -217,6 +226,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     | Command::Mirror { .. }
     | Command::NetProbe { .. }
     | Command::HostFileChunk
+    | Command::CloudInitIdentity
     | Command::Unpack { .. } => {
       unreachable!("前面已经处理")
     }
