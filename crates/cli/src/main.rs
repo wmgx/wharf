@@ -70,6 +70,7 @@ mod server;
 mod service_checks;
 mod share;
 mod shell_tty;
+mod ssh;
 mod sso_ops;
 mod task;
 mod task_artifacts;
@@ -507,6 +508,8 @@ pub enum Command {
     #[arg(long)]
     relay: bool,
   },
+  /// 经 Wharf 使用本机 SSH，首次使用先执行 wharf ssh setup。
+  Ssh(ssh::Args),
   /// 经指定机器在本机启动临时 SOCKS5/HTTP 代理。
   Proxy {
     #[arg(long)]
@@ -3467,7 +3470,7 @@ async fn main() {
         let _ = err.print();
         std::process::exit(0);
       }
-      if wants_json() {
+      if wants_json() && !ssh::proxy_invocation(&app, &argv) {
         let text = err.to_string();
         let message = text
           .lines()
@@ -3535,7 +3538,7 @@ async fn main() {
     }),
     cli.include_volatile,
   );
-  let as_json = cli.json;
+  let as_json = cli.json && canonical_cmd_path != ["ssh", "proxy"];
   if !as_json && !cli.quiet {
     let path = command_paths::matched_path(&matches);
     if let Some(group) =
