@@ -173,10 +173,11 @@ fn add_rule(
       p["SourcePortRange"].as_str(),
       Some("-1/-1" | "1/65535")
     );
-  let priority = p["Priority"].as_str()?.parse::<u16>().ok()?;
-  if !(1..=100).contains(&priority) {
-    return None;
-  }
+  // 文档写的是 1–100 的字符串，实际返回数字，系统默认规则是 110。
+  let priority = match &p["Priority"] {
+    Value::String(n) => n.parse::<u16>().ok()?,
+    n => u16::try_from(n.as_u64()?).ok()?,
+  };
   let deny = match p["Policy"].as_str()?.to_ascii_lowercase().as_str()
   {
     "accept" => false,
@@ -250,7 +251,10 @@ fn merged_ingress() {
         rule(
           json!({"Policy":"Drop","IpProtocol":"ALL","PortRange":"-1/-1"}),
         ),
-        rule(json!({"Priority":"20","PortRange":"1/65535"})),
+        rule(json!({"Priority":110,"PortRange":"1/65535"})),
+        rule(
+          json!({"Priority":1,"PortRange":"443/443","SourcePortRange":"","Ipv6SourceCidrIp":"","SourceGroupId":"","SourcePrefixListId":"","PortRangeListId":""}),
+        ),
       ],
     ),
   ];
@@ -258,6 +262,7 @@ fn merged_ingress() {
   assert_eq!(fw.reach("tcp", 22, Some("ipv4")), Closed);
   assert_eq!(fw.reach("tcp", 22, Some("ipv6")), Open);
   assert_eq!(fw.reach("tcp", 80, None), Open);
+  assert_eq!(fw.reach("tcp", 443, Some("ipv4")), Open);
   assert_eq!(fw.reach("tcp", 81, None), Unknown);
   assert_eq!(fw.reach("tcp", 82, None), Closed);
   assert_eq!(fw.reach("udp", 53, Some("ipv4")), Unknown);
@@ -266,9 +271,10 @@ fn merged_ingress() {
   for stack in &fw.stacks {
     stack.public_rules(None, &mut rows, &mut vec![]);
   }
-  assert_eq!(rows.len(), 2);
-  assert_eq!(rows[0].rule, "first");
-  assert_eq!(rows[1].rule, "a / ssh");
+  assert_eq!(rows.len(), 3);
+  assert_eq!(rows[0].rule, "second");
+  assert_eq!(rows[1].rule, "first");
+  assert_eq!(rows[2].rule, "a / ssh");
   let mut multi = vm;
   multi["NetworkInterfaces"]["NetworkInterface"]
     .as_array_mut()
