@@ -2,6 +2,14 @@
 use super::*;
 
 impl Session {
+  /// 入口规则可能已经阻断了 STS 对签发者的访问。沿用写前的临时凭据，绕开出口。
+  pub fn into_direct(mut self) -> Result<Self> {
+    self.http = Http::direct(TIMEOUT).map_err(|_| {
+      Error::new(code::INTERNAL, "无法初始化阿里云连接")
+    })?;
+    Ok(self)
+  }
+
   pub async fn group_instances(
     &self,
     region: &str,

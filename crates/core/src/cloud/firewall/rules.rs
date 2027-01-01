@@ -263,6 +263,11 @@ pub(super) fn view(rule: &Value) -> Value {
       result[name] = rule[key].clone();
     }
   }
+  result
+}
+
+pub(super) fn listing(rule: &Value) -> Value {
+  let mut result = view(rule);
   if text(rule, ID).is_empty() || fields(rule).is_none() {
     result["remove_error"] = json!(CONSOLE);
     result["edit_error"] = json!(CONSOLE);

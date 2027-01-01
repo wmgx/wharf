@@ -27,7 +27,7 @@ pub(super) fn core_port(
   {
     return true;
   }
-  snap.world.routes.values().any(|r| {
+  snap.world.routes.iter().any(|(host, r)| {
     crate::join::is_core_route(
       &snap.world,
       net,
@@ -40,8 +40,13 @@ pub(super) fn core_port(
       .filter_map(|g| snap.world.gateways.get(g))
       .any(|g| {
         g.spec.server == server
-          && crate::world::gateway_ports(&g.spec)
-            .contains(&(port, false))
+          && reqwest::Url::parse(&crate::views::route_url(
+            host,
+            Some(&g.spec),
+          ))
+          .ok()
+          .and_then(|u| u.port_or_known_default())
+            == Some(port)
       })
   })
 }
@@ -51,7 +56,6 @@ pub(super) fn add_core(
   snap: &Snapshot,
   peers: &[String],
   probes: &mut Vec<Probe>,
-  online: &mut BTreeSet<String>,
 ) {
   let Some(url) = crate::join::default_url_from(state, snap)
     .and_then(|s| reqwest::Url::parse(&s).ok())
@@ -67,7 +71,6 @@ pub(super) fn add_core(
     if snap.core_server.as_ref() == Some(peer) {
       continue;
     }
-    online.insert(peer.clone());
     probes.push(Probe {
       peer: peer.clone(),
       addr: format!("{host}:{port}"),
@@ -229,7 +232,11 @@ pub(crate) async fn show(
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
   let r = s.db.call(move |c| load(c, &id)).await?;
-  Ok(Json(r.as_ref().map(view).unwrap_or(Value::Null)))
+  Ok(Json(
+    r.as_ref()
+      .map(view)
+      .unwrap_or_else(|| json!({"watching":false})),
+  ))
 }
 
 #[derive(Deserialize)]
@@ -369,21 +376,32 @@ async fn direct(s: &AppState, r: &Record) -> Result<Ecs, ApiError> {
     .map_err(provider)
 }
 
+fn denied(e: &ApiError) -> bool {
+  e.details.as_ref().is_some_and(|d| {
+    d["provider_code"] == wharf_providers::error::code::AUTH_FAILED
+  })
+}
+
 async fn rollback(
   s: &AppState,
   r: &Record,
   reason: &str,
   progress: &ProgressFn,
+  client: Option<Ecs>,
 ) -> Result<(), ApiError> {
   let u = &r.update;
+  let mut direct_client = client.and_then(|c| c.into_direct().ok());
   let mut last = String::new();
   for n in 1..=3 {
     progress(format!("正在撤回（{n}/3）· {reason}"));
-    // 每次尝试重新换证、回读并核对归属，同一步复用原 ClientToken。
+    // 重启后重新换证。每次都先回读并核对归属，同一步复用原 ClientToken。
     let attempt = async {
-      let client = direct(s, r).await?;
+      let client = match &direct_client {
+        Some(c) => c,
+        None => direct_client.insert(direct(s, r).await?),
+      };
       u.mutation
-        .rollback(&client, &u.instance.region, &u.group, &r.seed)
+        .rollback(client, &u.instance.region, &u.group, &r.seed)
         .await
     };
     match tokio::time::timeout(Duration::from_secs(120), attempt)
@@ -397,7 +415,12 @@ async fn rollback(
             .with_hint("核对连通性后重新预览"),
         );
       }
-      Ok(Err(e)) => last = e.message,
+      Ok(Err(e)) => {
+        if denied(&e) {
+          direct_client = None;
+        }
+        last = e.message;
+      }
       Err(_) => last = "回滚超时".into(),
     }
     if n < 3 {
@@ -442,6 +465,7 @@ async fn finish(
   mut r: Record,
   progress: ProgressFn,
   cancel: &CancellationToken,
+  client: Option<Ecs>,
 ) -> Result<(), ApiError> {
   if r.stage == Stage::Watching {
     progress(format!(
@@ -455,7 +479,7 @@ async fn finish(
   }
   if let Stage::Revert(reason) = &r.stage {
     let _ = store(s, r.clone()).await;
-    return rollback(s, &r, reason, &progress).await;
+    return rollback(s, &r, reason, &progress, client).await;
   }
   progress(if r.update.lockout {
     "观察正常结束".into()
@@ -539,21 +563,30 @@ pub(in crate::cloud) async fn run(
       |mutation| {
         let mut copy = r.clone();
         copy.update.mutation = mutation;
-        store(s, copy)
+        async move {
+          store(s, copy).await?;
+          if cancel.is_cancelled() {
+            return Err(ApiError::new(
+              ErrorCode::Cancelled,
+              "执行被取消",
+            ));
+          }
+          Ok(())
+        }
       },
     )
     .await;
   r.update.mutation = m;
   r.deadline = db::now_ms() + WINDOW;
   r.stage = match result {
-    Err(e)
-      if e.details.as_ref().is_some_and(|d| {
-        d["provider_code"]
-          == wharf_providers::error::code::AUTH_FAILED
-      }) =>
-    {
+    Err(e) if denied(&e) => {
       let err = manage_error(&u.server);
-      let _ = rollback(s, &r, &err.message, &progress).await;
+      if let Err(failure) =
+        rollback(s, &r, &err.message, &progress, Some(client)).await
+        && failure.code != ErrorCode::Conflict
+      {
+        return Err(failure);
+      }
       return Err(err);
     }
     Err(e) => Stage::Revert(e.message),
@@ -566,7 +599,7 @@ pub(in crate::cloud) async fn run(
   if let Err(e) = store(s, r.clone()).await {
     r.stage = Stage::Revert(e.message);
   }
-  finish(s, r, progress, cancel).await
+  finish(s, r, progress, cancel, Some(client)).await
 }
 
 pub(crate) async fn resume(
@@ -618,28 +651,54 @@ pub(crate) async fn resume(
       tokio::time::sleep(Duration::from_secs(1)).await;
     }
   }
-  finish(s, r, progress, cancel).await
+  finish(s, r, progress, cancel, None).await
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  #[test]
-  fn fresh_connections_survive_restart_and_respect_intent() {
-    let probe = Probe {
-      peer: "s2".into(),
-      addr: "s1:22".into(),
-      core: false,
-      intended_close: false,
-    };
-    let saved = serde_json::to_string(&vec![probe]).unwrap();
-    let mut baseline: Vec<Probe> =
-      serde_json::from_str(&saved).unwrap();
-    assert!(lost(&baseline, &[Some(false)], false).is_some());
-    baseline[0].intended_close = true;
-    assert!(lost(&baseline, &[Some(false)], true).is_none());
-    baseline[0].core = true;
-    assert!(lost(&baseline, &[Some(false)], true).is_some());
-    assert!(lost(&baseline, &[None], true).is_some());
+  #[tokio::test]
+  async fn fresh_connections_survive_restart_and_respect_intent() {
+    let state = crate::rules::tests::test_state();
+    state.hub.mock_agent("s2", false, |op| {
+      assert!(
+        matches!(op, AgentOp::Probe { targets } if targets[0].plain)
+      );
+      Ok(json!([false]))
+    });
+    let cancel = CancellationToken::new();
+    let mut r: Record = serde_json::from_value(json!({
+      "run":"test", "seed":"seed", "stage":"Watching", "deadline":0,
+      "online":["s2"], "original":[],
+      "probes":[{"peer":"s2", "addr":"s1:22", "core":false, "intended_close":true}],
+      "update":{
+        "server":"s1", "group":"group", "fingerprint":"hash", "members":"members",
+        "instance":{"account_id":"1","region":"cn-test","instance_id":"i-test"},
+        "lockout":true, "mutation":{
+          "before":null, "after":{"IpProtocol":"tcp","PortRange":"22/22","Policy":"drop"},
+          "replace":false, "new_id":"added", "removing":false
+        }
+      }
+    })).unwrap();
+    // 重启时已过期，仍须实测。主动关闭 SSH 应正常结束。
+    store(&state, r.clone()).await.unwrap();
+    resume(&state, "test", Arc::new(|_| {}), &cancel)
+      .await
+      .unwrap();
+    let saved =
+      state.db.call(|c| load(c, "test")).await.unwrap().unwrap();
+    assert_eq!(saved.stage, Stage::Keep);
+
+    // Agent 长连接仍在线，新连接失败。控制面入口不豁免有意关闭。
+    r.probes[0].core = true;
+    assert!(lost(&r.probes, &[Some(false)], true).is_some());
+    r.probes[0].core = false;
+    r.probes[0].intended_close = false;
+    store(&state, r.clone()).await.unwrap();
+    assert!(matches!(
+      observe(&state, &r, &cancel).await.unwrap(),
+      Stage::Revert(_)
+    ));
+    assert!(state.hub.is_online("s2"));
   }
 }

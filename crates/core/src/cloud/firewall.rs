@@ -80,7 +80,7 @@ async fn inventory(
     let rows: Vec<_> = permissions
       .iter()
       .map(|r| {
-        let mut item = rules::view(r);
+        let mut item = rules::listing(r);
         item["choice"] = json!(choice(key, Some(r)));
         item
       })
@@ -115,6 +115,7 @@ fn select_group(
       .ok_or_else(stale);
   }
   Err(ApiError::invalid("这台服务器有多个安全组，请选择一个")
+    .with_details(json!({"groups": ids.iter().map(|id| choice(id, None)).collect::<Vec<_>>() }))
     .with_hint(format!("运行 wharf server firewall {server} list，使用 --group 选择对应的 choice")))
 }
 
@@ -341,7 +342,8 @@ async fn analyze(
   };
   let mut membership = Vec::new();
   let mut others = BTreeMap::new();
-  let peers = state.hub.online_servers();
+  let mut peers = state.hub.online_servers();
+  peers.retain(|s| state.hub.is_online(s));
   let net = snap.net(&snap.world);
   let m = &u.mutation;
   for vm in &vms {
@@ -410,11 +412,6 @@ async fn analyze(
         changes.join("，")
       }
     ));
-    if let Some(server) = server
-      && state.hub.is_online(server)
-    {
-      result.online.insert(server.into());
-    }
     for (port, udp) in critical {
       if m
         .before
@@ -457,13 +454,8 @@ async fn analyze(
   }
   result.members = rules::fingerprint(&membership);
   if result.lockout {
-    watch::add_core(
-      state,
-      snap,
-      &peers,
-      &mut result.probes,
-      &mut result.online,
-    );
+    watch::add_core(state, snap, &peers, &mut result.probes);
+    result.online.extend(peers);
   }
   Ok(result)
 }
