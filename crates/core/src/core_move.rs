@@ -73,6 +73,8 @@ pub(crate) struct CoreMove {
   listen: Option<SocketAddr>,
   writes: Arc<tokio::sync::RwLock<()>>,
   draining: AtomicBool,
+  pause_reason: Mutex<Option<&'static str>>,
+  writes_locked_until_restart: AtomicBool,
   next_write: AtomicU64,
   active_writes: Arc<Mutex<std::collections::BTreeMap<u64, String>>>,
   operation: Arc<tokio::sync::Mutex<()>>,
@@ -151,9 +153,95 @@ impl Drop for Drain<'_> {
   }
 }
 
+struct PauseReasonGuard<'a>(&'a CoreMove);
+
+impl Drop for PauseReasonGuard<'_> {
+  fn drop(&mut self) {
+    if !self.0.writes_locked_until_restart.load(Ordering::Acquire) {
+      *self
+        .0
+        .pause_reason
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+  }
+}
+
+pub(crate) struct WritePause<'a> {
+  _writes: tokio::sync::OwnedRwLockWriteGuard<()>,
+  _drain: Drain<'a>,
+  _reason: PauseReasonGuard<'a>,
+}
+
 impl CoreMove {
   pub fn frozen(&self) -> bool {
     self.frozen.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn is_takeover(&self) -> bool {
+    self.takeover
+  }
+
+  pub(crate) fn writes_locked_until_restart(&self) -> bool {
+    self.writes_locked_until_restart.load(Ordering::Acquire)
+  }
+
+  pub(crate) fn lock_writes_until_restart(
+    &self,
+    reason: &'static str,
+  ) {
+    *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+      Some(reason);
+    self
+      .writes_locked_until_restart
+      .store(true, Ordering::Release);
+  }
+
+  pub(crate) fn busy_error(&self) -> ApiError {
+    if self.writes_locked_until_restart() {
+      let msg = self
+        .pause_reason
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(
+          "主密钥轮换落盘异常，写入已冻结，请检查磁盘并重启控制面",
+        );
+      return ApiError::new(ErrorCode::Busy, msg);
+    }
+    if let Some(reason) =
+      *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner())
+    {
+      return ApiError::new(
+        ErrorCode::Busy,
+        format!("{reason}，请稍后重试"),
+      );
+    }
+    busy()
+  }
+
+  pub(crate) fn try_lock_operation(
+    &self,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    self.operation.clone().try_lock_owned().ok()
+  }
+
+  pub(crate) async fn pause_writes(
+    &self,
+    reason: &'static str,
+  ) -> Result<WritePause<'_>, ApiError> {
+    if self.writes_locked_until_restart() {
+      return Err(self.busy_error());
+    }
+    *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+      Some(reason);
+    let reason_guard = PauseReasonGuard(self);
+    let drain = self.start_drain();
+    let writes = self.drain_writes().await?;
+    Ok(WritePause {
+      _writes: writes,
+      _drain: drain,
+      _reason: reason_guard,
+    })
   }
 
   #[cfg(test)]
@@ -183,7 +271,10 @@ impl CoreMove {
     label: impl FnOnce() -> String,
   ) -> Option<ActiveWrite> {
     let guard = self.writes.clone().try_read_owned().ok()?;
-    if self.frozen() || self.draining.load(Ordering::Acquire) {
+    if self.frozen()
+      || self.draining.load(Ordering::Acquire)
+      || self.writes_locked_until_restart.load(Ordering::Acquire)
+    {
       return None;
     }
     let id = self.next_write.fetch_add(1, Ordering::Relaxed);
@@ -391,6 +482,11 @@ pub async fn freeze_guard(
         | "/api/core/move/finish"
         | "/api/core/move/rollback"
     );
+  let rekey_operation = req.method() == Method::POST
+    && matches!(
+      path,
+      "/api/core/rekey" | "/api/core/rekey/purge-prev"
+    );
   let audit_file = path.starts_with("/api/services/")
     && path.ends_with("/logs")
     && axum::extract::Query::<crate::api::LogsQuery>::try_from_uri(
@@ -415,10 +511,10 @@ pub async fn freeze_guard(
     && !path.ends_with("/terminal")
     && !path.ends_with("/connect")
     && !crate::audit::should_record(&Method::GET, path);
-  if move_operation {
+  if move_operation || rekey_operation {
     req.extensions_mut().insert(SkipAuthActivity);
   }
-  if move_operation || (read && !audit_file) {
+  if move_operation || rekey_operation || (read && !audit_file) {
     return next.run(req).await;
   }
   let write = s.core_move.enter_write(|| {
@@ -432,7 +528,7 @@ pub async fn freeze_guard(
     return if read {
       next.run(req).await
     } else {
-      AppError(busy()).into_response()
+      AppError(s.core_move.busy_error()).into_response()
     };
   };
   let admitted = WriteAdmitted {

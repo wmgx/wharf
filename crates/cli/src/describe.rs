@@ -213,6 +213,12 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--status": {"effect":"read","perms":["admin","host"],"returns":"core_move_status"}
         });
       }
+      "core rekey" => {
+        entry["flag_variants"] = json!({
+          "--status": {"effect":"read","perms":["read"],"returns":"core_rekey_status"},
+          "--purge-prev": {"effect":"direct","perms":["admin","confirm"],"returns":"core_rekey_purge"}
+        });
+      }
       "service repair" => {
         entry["flag_variants"] = json!({
           "--status": {"effect": "read", "perms": ["read"], "returns": "service-repair"},
@@ -494,7 +500,7 @@ fn effect(
     "backup maintenance" => return ("read", &["read"]),
     "backup check" => return ("direct", &["read", "plan"]),
     "backup migrate" => return ("direct", &["admin"]),
-    "backup cleanup-legacy" => {
+    "backup cleanup-legacy" | "core rekey" => {
       return ("direct", &["admin", "confirm"]);
     }
     "task runtime set" | "task runtime build" => {
@@ -931,6 +937,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "audit" => "audit",
     "core snapshot list" => "core_snapshots",
     "core key" => "core_key",
+    "core rekey" => "core_rekey_result",
     "core status" => "core_status",
     "sso oidc" => "oidc",
     "sso oidc add" | "sso oidc edit" => "oidc_client",
@@ -1582,6 +1589,7 @@ mod view_meta_tests {
       ("wharf run rollback", "apply", "armed_apply"),
       ("wharf run queue", "read", "lock_queue"),
       ("wharf ops core rollback", "admin", "core_rollback_result"),
+      ("wharf ops core rekey", "admin", "core_rekey_result"),
     ] {
       let entry = commands
         .iter()

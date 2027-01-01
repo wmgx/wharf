@@ -433,7 +433,7 @@ pub struct Retired {
 }
 
 /// 一次性口令。Debug 输出时隐藏，防止被打进日志。
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct OneTimeSecret(pub String);
 

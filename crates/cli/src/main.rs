@@ -24,6 +24,7 @@ mod config_cmd;
 mod connect;
 mod core_export;
 mod core_move;
+mod core_rekey;
 mod cp;
 mod data_cleanup;
 mod data_sync;
@@ -769,6 +770,8 @@ pub enum CoreCmd {
     #[arg(long)]
     rollback: bool,
   },
+  /// 在线轮换控制面静态凭据主密钥（secrets.key）。
+  Rekey(core_rekey::RekeyArgs),
   /// 查看控制面的候选地址。
   Addresses,
   /// 立即检查控制面有没有新构建。

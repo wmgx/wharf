@@ -138,6 +138,20 @@ fn validate_restore(
   if !info.key_fingerprint.is_empty()
     && fingerprint(data_dir)? != info.key_fingerprint
   {
+    let prev_path = data_dir.join(db::CREDENTIALS_KEY_PREV_FILE);
+    let prev_matches = matches!(
+      db::read_regular_key_file(&prev_path),
+      Ok(db::KeyFileRead::Valid(ref prev))
+        if prev.fingerprint() == info.key_fingerprint
+    );
+    if prev_matches {
+      return Err(
+        conflict("快照主密钥不匹配（该快照由轮换前的旧主密钥加密）")
+          .with_hint(
+            "检测到数据目录中存在匹配的 secrets.key.prev。如需回退到此快照，请先在控制面停机状态下手工备份当前 secrets.key，将 secrets.key.prev 复制为 secrets.key（权限 0600），再重新执行 snapshot restore",
+          ),
+      );
+    }
     return Err(
       conflict("快照主密钥不匹配")
         .with_hint("核对数据目录中的 secrets.key"),
