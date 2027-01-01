@@ -1,5 +1,7 @@
 //! 脚本任务 `/data` 恢复（走 plan/apply，默认先给当前 `/data` 留底快照）。
 
+use std::collections::BTreeSet;
+
 use rusqlite::params;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -173,25 +175,18 @@ pub(crate) async fn plan_restore(
       expected_created_at: created_at,
     },
   );
-  let mut base_versions = snap.world.versions();
-  base_versions.insert(format!("task/{}", req.task), version);
   let mut planned = planner::finish_plan(
-    b,
-    base_versions,
-    vec![],
-    req.note,
-    false,
-    None,
-  );
-  crate::plan_baseline::attach(
     &snap,
     &snap.world,
-    &mut planned.plan,
-    &planned.steps,
-    &planned.writes,
-    &planned.route_effects,
-    &mut planned.baseline_scope,
+    b,
+    vec![],
+    BTreeSet::new(),
+    req.note.as_deref(),
   );
+  planned
+    .plan
+    .base_versions
+    .insert(format!("task/{}", req.task), version);
   Ok(planned)
 }
 

@@ -245,7 +245,7 @@ fn with_query(
     .iter()
     .filter_map(|(k, v)| {
       v.filter(|v| !v.is_empty())
-        .map(|v| format!("{k}={}", urlencoding::encode(v)))
+        .map(|v| format!("{k}={}", seg(v)))
     })
     .collect();
   if query.is_empty() {

@@ -327,7 +327,9 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
   }
   let backup_tasks = state
     .db
-    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .call(|c| {
+      crate::tasks::data_backup::load_script_backup_tasks_in(c)
+    })
     .await?;
   for (name, spec, backup) in backup_tasks {
     if spec.server == backup.to

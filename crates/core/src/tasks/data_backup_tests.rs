@@ -336,7 +336,8 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
     },
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(old_err.code, ErrorCode::Conflict);
   assert_eq!(old_err.suggest, ["wharf ops upgrade"]);
 
@@ -354,7 +355,8 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
     },
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(move_err.code, ErrorCode::InvalidInput);
 
   // 4) 运行中任务：手动备份返 Busy，定时备份静默跳过不落失败记录。
@@ -400,7 +402,7 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
   });
   let Json(res1) = tasks::put(
     State(state.clone()),
-    auth.clone(),
+    admin_auth(),
     Path("job".into()),
     Query(serde_json::from_value(json!({})).unwrap()),
     HeaderMap::new(),
@@ -423,7 +425,7 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
   });
   let Json(res2) = tasks::put(
     State(state.clone()),
-    auth.clone(),
+    admin_auth(),
     Path("job".into()),
     Query(serde_json::from_value(json!({})).unwrap()),
     HeaderMap::new(),

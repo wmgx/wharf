@@ -451,7 +451,9 @@ async fn target_htpasswd_for(
   }
   let mut task_names: BTreeSet<String> = state
     .db
-    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .call(|c| {
+      crate::tasks::data_backup::load_script_backup_tasks_in(c)
+    })
     .await?
     .into_iter()
     .filter(|(_, _, backup)| backup.to == target)
@@ -1586,7 +1588,9 @@ async fn repositories(
   }
   for (task, _, backup) in state
     .db
-    .call(crate::tasks::data_backup::load_script_backup_tasks_in)
+    .call(|c| {
+      crate::tasks::data_backup::load_script_backup_tasks_in(c)
+    })
     .await?
   {
     repos.insert((
