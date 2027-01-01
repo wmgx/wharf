@@ -251,15 +251,14 @@ pub(crate) fn parse_request(
     .map(str::trim)
     .filter(|s| !s.is_empty())
     .map(|raw| {
-      raw
-        .parse::<IpAddr>()
-        .map(IpAddr::to_canonical)
-        .map_err(|_| {
+      raw.parse::<IpAddr>().map(|ip| ip.to_canonical()).map_err(
+        |_| {
           ApiError::invalid(format!("来源 IP 格式不对：{raw}"))
             .with_hint(
               "传入合法的 IPv4 或 IPv6 地址，例如 203.0.113.10",
             )
-        })
+        },
+      )
     })
     .transpose()?;
 
