@@ -759,6 +759,8 @@ fn effect(
       | "pubsvc usage"
       | "run armed"
       | "run queue"
+      | "diff"
+      | "service file diff"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -850,6 +852,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
     "plan" | "plan show" | "undo" | "forget" => "plan",
+    "diff" => "config_diff",
+    "service file diff" => "service_file_diff",
     command if command.starts_with("protect ") => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -1682,6 +1686,8 @@ mod view_meta_tests {
       ("wharf service env live", "read", "service_env_live"),
       ("wharf service debug", "exec", "service_debug"),
       ("wharf service set", "plan", "plan"),
+      ("wharf diff", "read", "config_diff"),
+      ("wharf service file diff", "read", "service_file_diff"),
     ] {
       let entry = commands
         .iter()

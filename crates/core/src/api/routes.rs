@@ -708,6 +708,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::host_dir::origin),
     )
     .route(
+      "/api/services/{name}/config-files/diff",
+      get(crate::config_diff::service_file_diff),
+    )
+    .route(
       "/api/services/{name}/files",
       get(crate::files_api::list)
         .put(crate::files_api::upload)
@@ -1114,6 +1118,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::undo::status).post(crate::undo::create_plan),
     )
     .route("/api/undo/list", get(crate::undo::list))
+    .route("/api/diff", get(crate::config_diff::config_diff))
     .route("/api/locks", get(crate::locks::show))
     .route("/api/runs", get(list_runs))
     .route("/api/runs/{id}", get(show_run))

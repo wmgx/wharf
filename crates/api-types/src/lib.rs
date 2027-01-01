@@ -17,6 +17,7 @@ pub mod cloud;
 pub mod compose;
 pub mod core_urls;
 pub mod data_sync;
+pub mod diff;
 pub mod egress;
 pub mod error;
 pub mod exec_guard;

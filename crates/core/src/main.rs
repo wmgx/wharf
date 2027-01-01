@@ -41,6 +41,7 @@ mod cloud_firewall;
 mod cloudflare_ips;
 mod compose_env;
 mod config_api;
+mod config_diff;
 mod connect;
 mod core_backup;
 mod core_export;
