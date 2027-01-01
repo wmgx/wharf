@@ -18,8 +18,8 @@ use wharf_api_types::{
   symlink::check_relative_entry,
   validate_name,
   verify::{
-    MAX_VERIFY_PATHS, MAX_VERIFY_TIMEOUT_SECS, VerifyPathCheck,
-    validate_path_check,
+    MAX_VERIFY_PATHS, VerifyPathCheck, VerifyRequest,
+    validate_path_check, validate_verify_request,
   },
 };
 
@@ -652,25 +652,35 @@ fn validate_verify(
   udp_ports: &BTreeSet<String>,
   errors: &mut Vec<String>,
 ) {
-  if let Some(raw) = &v.timeout {
-    match crate::wait::parse_timeout(raw) {
-      Ok(dur) if (1..=MAX_VERIFY_TIMEOUT_SECS).contains(&dur.as_secs()) => {}
-      Ok(_) => errors.push(format!(
-        "verify.timeout={raw:?} 超出范围，须在 1s 到 {MAX_VERIFY_TIMEOUT_SECS}s 之间"
-      )),
-      Err(msg) => errors.push(format!("verify.timeout：{msg}")),
+  let start_errors = errors.len();
+  if let Some(raw) = &v.timeout
+    && let Err(err) =
+      crate::commands::verify::parse_verify_timeout(raw)
+  {
+    if let crate::client::CliError::Api(api) = err {
+      errors.push(format!("verify.timeout：{}", api.message));
+    } else {
+      errors.push(format!("verify.timeout={raw:?} 无效"));
     }
   }
   if let Some(host) = &v.host {
-    let norm = normalize_host(host);
-    if norm.is_empty() || !norm.contains('.') {
-      errors.push(format!("verify.host={host:?} 不是合法域名"));
-    } else if let Some(routes) = &m.routes
-      && !routes.iter().any(|r| normalize_host(&r.hostname) == norm)
-    {
-      errors.push(format!(
-        "verify.host={norm} 未在 [[routes]] 中声明，验收只能指向本服务已登记域名"
-      ));
+    let trimmed = host.trim();
+    if let Err(e) = validate_verify_request(&VerifyRequest {
+      target: trimmed.to_string(),
+      ..Default::default()
+    }) {
+      errors.push(format!("verify.host={host:?}：{}", e.message));
+    } else {
+      let norm = normalize_host(trimmed);
+      if norm.is_empty() || !norm.contains('.') {
+        errors.push(format!("verify.host={host:?} 不是合法域名"));
+      } else if let Some(routes) = &m.routes
+        && !routes.iter().any(|r| normalize_host(&r.hostname) == norm)
+      {
+        errors.push(format!(
+          "verify.host={norm} 未在 [[routes]] 中声明，验收只能指向本服务已登记域名"
+        ));
+      }
     }
   }
   if let Some(port) = &v.port {
@@ -725,6 +735,17 @@ fn validate_verify(
           "verify.paths[{idx}] 使用了 UDP 端口 {port}，不能做 HTTP 验收"
         ));
       }
+    }
+  }
+  if errors.len() == start_errors {
+    let target = m.name.as_deref().unwrap_or("service");
+    if let Err(crate::client::CliError::Api(api)) =
+      crate::commands::verify::build_up_verify_request(
+        target,
+        Some(v),
+      )
+    {
+      errors.push(format!("verify：{}", api.message));
     }
   }
 }

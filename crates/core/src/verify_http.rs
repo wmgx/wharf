@@ -1,7 +1,6 @@
-//! 发布验收的 DNS、SSRF 防护、HTTP 探测与路径断言辅助函数。
+//! 发布验收的 HTTP 探测、路径断言与通用计时辅助函数。
 
 use std::{
-  collections::BTreeSet,
   net::{IpAddr, SocketAddr},
   time::{Duration, Instant},
 };
@@ -19,18 +18,16 @@ use wharf_api_types::{
   agent::{HttpCheckResult, judge_http_check},
   gateway_http::{inspect, tls_handshake_failed},
   net_probe::{blocked_host_target, is_public},
-  spec::GatewaySpec,
   verify::{
     MAX_VERIFY_BODY_BYTES, VerifyItem, VerifyItemStatus,
     VerifyPathCheck, sanitize_path_for_display,
   },
 };
 
-use crate::{
-  doctor, render::Net, snapshot::Snapshot, world::ServiceRow,
-};
+use crate::{doctor, snapshot::Snapshot, world::ServiceRow};
 
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+use super::dns::can_direct_probe_gateway;
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
@@ -82,21 +79,12 @@ pub(super) enum ProbeCallError {
   Failed(String),
 }
 
-pub(super) struct DnsCheckInput<'a> {
-  pub(super) host: &'a str,
-  pub(super) use_doh: bool,
-  pub(super) expected: Option<&'a str>,
-  pub(super) cf_origin_only: bool,
-  pub(super) check_ranges: bool,
-  pub(super) edge: bool,
-  pub(super) internal: bool,
-  pub(super) allowed_gateway_ips: &'a [IpAddr],
-}
-
 pub(super) struct HttpProbeInput<'a> {
   pub(super) registered_host: &'a str,
   pub(super) url: &'a str,
   pub(super) resolved_ips: Option<&'a [IpAddr]>,
+  pub(super) allowed_gateway_ips: &'a [IpAddr],
+  pub(super) via_cloudflare: bool,
   pub(super) internal_tls: bool,
   pub(super) auto_tls: bool,
   pub(super) use_egress: bool,
@@ -129,88 +117,6 @@ pub(super) fn remaining(deadline: Instant) -> Option<Duration> {
 
 pub(super) fn elapsed_ms(start: Instant) -> u64 {
   start.elapsed().as_millis() as u64
-}
-
-/// 复用既有 SSRF 防护：始终拒绝云元数据/链路本地/未指定地址，并按公网或内网路由校验目标 IP。
-pub(crate) fn validate_probe_ips(
-  ips: &[IpAddr],
-  internal: bool,
-  allowed_gateway_ips: &[IpAddr],
-) -> Result<(), String> {
-  if ips.is_empty() {
-    return Err("DNS 未返回任何 IP 地址".into());
-  }
-  for &ip in ips {
-    let canonical = ip.to_canonical();
-    if blocked_host_target(canonical) {
-      return Err(
-        "SSRF 防护拦截：解析结果包含禁止探测的受保护地址（元数据/链路本地/未指定）"
-          .into(),
-      );
-    }
-    let explicitly_gateway = allowed_gateway_ips
-      .iter()
-      .any(|allowed| allowed.to_canonical() == canonical);
-    if explicitly_gateway {
-      continue;
-    }
-    if internal {
-      if canonical.is_loopback() {
-        return Err(
-          "SSRF 防护拦截：内网路由解析到非网关本机回环地址".into(),
-        );
-      }
-      if !crate::source_trust::is_private_or_mesh(canonical)
-        && !is_public(canonical)
-      {
-        return Err(
-          "SSRF 防护拦截：解析结果包含禁止探测的特殊网段地址".into(),
-        );
-      }
-    } else if !is_public(canonical) {
-      return Err(
-        "SSRF 防护拦截：公网域名解析到非公网且非本网关地址，已拒绝探测"
-          .into(),
-      );
-    }
-  }
-  Ok(())
-}
-
-/// 收集当前路由所属网关自身的合法 IP（绝不包含受保护元数据地址）。
-pub(super) fn allowed_gateway_ips(
-  net: &Net,
-  gw: Option<&GatewaySpec>,
-) -> Vec<IpAddr> {
-  let Some(gw) = gw else {
-    return Vec::new();
-  };
-  let mut ips = Vec::new();
-  let mut push_ip = |ip: IpAddr| {
-    let canonical = ip.to_canonical();
-    if !blocked_host_target(canonical) && !ips.contains(&canonical) {
-      ips.push(canonical);
-    }
-  };
-  if let Some(ip) = net
-    .public_ip
-    .get(&gw.server)
-    .and_then(|s| s.parse::<IpAddr>().ok())
-  {
-    push_ip(ip);
-  }
-  if let Some(ip) = net
-    .private
-    .get(&gw.server)
-    .and_then(|a| a.ip.parse::<IpAddr>().ok())
-  {
-    push_ip(ip);
-  }
-  if net.core_server.as_deref() == Some(gw.server.as_str()) {
-    push_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    push_ip(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-  }
-  ips
 }
 
 /// 与 `deploy/caddy/sso/sso.go::matchesPath` 一致的 `skip_paths` 匹配。
@@ -324,171 +230,8 @@ pub(crate) fn service_port_url(
   Ok((name, format!("http://{host}:{host_port}{path}")))
 }
 
-async fn resolve_host_ips(
-  clients: &ProbeClients,
-  host: &str,
-  use_doh: bool,
-  deadline: Instant,
-  cancel: &CancellationToken,
-  options: &VerifyOptions,
-) -> Result<Option<Vec<IpAddr>>, ProbeCallError> {
-  #[cfg(test)]
-  if let Some(resolver) = &options.dns_override {
-    if cancel.is_cancelled() {
-      return Err(ProbeCallError::Cancelled);
-    }
-    if remaining(deadline).is_none() {
-      return Err(ProbeCallError::TimedOut);
-    }
-    return Ok(resolver(host));
-  }
-  #[cfg(not(test))]
-  let _ = options;
-
-  let Some(rem) = remaining(deadline) else {
-    return Err(ProbeCallError::TimedOut);
-  };
-  let cap = DNS_TIMEOUT.min(rem);
-  let fut = async {
-    if use_doh {
-      clients.doh.lookup(host).await
-    } else {
-      match tokio::net::lookup_host((host, 443)).await {
-        Ok(addrs) => Some(addrs.map(|a| a.ip()).collect()),
-        Err(_) => None,
-      }
-    }
-  };
-  tokio::select! {
-    biased;
-    _ = cancel.cancelled() => Err(ProbeCallError::Cancelled),
-    res = tokio::time::timeout(cap, fut) => match res {
-      Ok(ips) => Ok(ips),
-      Err(_) if remaining(deadline).is_none() => Err(ProbeCallError::TimedOut),
-      Err(_) => Ok(None),
-    },
-  }
-}
-
-pub(super) async fn check_dns(
-  clients: &ProbeClients,
-  input: DnsCheckInput<'_>,
-  deadline: Instant,
-  cancel: &CancellationToken,
-  options: &VerifyOptions,
-) -> Result<(VerifyItem, Result<Vec<IpAddr>, String>), ProbeCallError>
-{
-  let started = Instant::now();
-  let ips = resolve_host_ips(
-    clients,
-    input.host,
-    input.use_doh,
-    deadline,
-    cancel,
-    options,
-  )
-  .await?;
-  let Some(ips) = ips.filter(|list| !list.is_empty()) else {
-    let detail = "解析失败或没有 A / AAAA 记录".to_string();
-    return Ok((
-      make_item(
-        "dns",
-        input.host,
-        VerifyItemStatus::Fail,
-        detail.clone(),
-        Some(elapsed_ms(started)),
-      ),
-      Err(detail),
-    ));
-  };
-  let unique: BTreeSet<IpAddr> = ips.into_iter().collect();
-  let ip_vec: Vec<IpAddr> = unique.iter().copied().collect();
-  let shown = ip_vec
-    .iter()
-    .map(IpAddr::to_string)
-    .collect::<Vec<_>>()
-    .join(", ");
-
-  if let Err(ssrf_err) = validate_probe_ips(
-    &ip_vec,
-    input.internal,
-    input.allowed_gateway_ips,
-  ) {
-    return Ok((
-      make_item(
-        "dns",
-        input.host,
-        VerifyItemStatus::Fail,
-        format!("解析到 {shown}：{ssrf_err}"),
-        Some(elapsed_ms(started)),
-      ),
-      Err(ssrf_err),
-    ));
-  }
-
-  let wrong_ip = input.expected.is_some_and(|ip| {
-    ip.parse::<IpAddr>().is_ok_and(|ip| !unique.contains(&ip))
-  });
-  let cf = if input.check_ranges
-    && (input.edge || wrong_ip || input.expected.is_none())
-    && !input.cf_origin_only
-  {
-    let Some(rem) = remaining(deadline) else {
-      return Err(ProbeCallError::TimedOut);
-    };
-    tokio::select! {
-      biased;
-      _ = cancel.cancelled() => return Err(ProbeCallError::Cancelled),
-      res = tokio::time::timeout(DNS_TIMEOUT.min(rem), crate::dns_check::cf_ranges()) => {
-        res.ok().flatten().map(|ranges| {
-          unique.iter().all(|ip| ranges.iter().any(|r| r.contains(ip)))
-        })
-      }
-    }
-  } else {
-    None
-  };
-
-  let (status, detail) = if input.cf_origin_only || cf == Some(true) {
-    (
-      VerifyItemStatus::Pass,
-      format!("解析到 {shown}（经 Cloudflare 代理）"),
-    )
-  } else if wrong_ip {
-    (
-      VerifyItemStatus::Fail,
-      format!(
-        "解析到 {shown}，期望 {}",
-        input.expected.unwrap_or_default()
-      ),
-    )
-  } else if input.edge && cf == Some(false) {
-    (
-      VerifyItemStatus::Fail,
-      format!("解析到 {shown}，不在 Cloudflare 网段"),
-    )
-  } else {
-    (VerifyItemStatus::Pass, format!("解析到 {shown}"))
-  };
-  Ok((
-    make_item(
-      "dns",
-      input.host,
-      status,
-      detail,
-      Some(elapsed_ms(started)),
-    ),
-    Ok(ip_vec),
-  ))
-}
-
-fn build_direct_client(
-  url: &Url,
-  resolved_ips: Option<&[IpAddr]>,
-  timeout: Duration,
-  accept_invalid_certs: bool,
-) -> Result<Client, String> {
-  let mut builder = Client::builder()
+fn base_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+  Client::builder()
     .no_proxy()
     .connect_timeout(
       wharf_providers::http::CONNECT_TIMEOUT.min(timeout),
@@ -498,6 +241,15 @@ fn build_direct_client(
     .user_agent("wharf-verify")
     .timeout(timeout)
     .tls_info(true)
+}
+
+fn build_direct_client(
+  url: &Url,
+  resolved_ips: Option<&[IpAddr]>,
+  timeout: Duration,
+  accept_invalid_certs: bool,
+) -> Result<Client, String> {
+  let mut builder = base_client_builder(timeout)
     .tls_danger_accept_invalid_certs(accept_invalid_certs);
   if let (Some(host), Some(ips)) = (url.host_str(), resolved_ips)
     && !ips.is_empty()
@@ -516,16 +268,7 @@ fn build_egress_client(
   proxy: reqwest::Proxy,
   timeout: Duration,
 ) -> Result<Client, String> {
-  Client::builder()
-    .no_proxy()
-    .connect_timeout(
-      wharf_providers::http::CONNECT_TIMEOUT.min(timeout),
-    )
-    .redirect(reqwest::redirect::Policy::none())
-    .retry(reqwest::retry::never())
-    .user_agent("wharf-verify")
-    .timeout(timeout)
-    .tls_info(true)
+  base_client_builder(timeout)
     .proxy(proxy)
     .build()
     .map_err(|_| "无法初始化出口验收 HTTP 客户端".into())
@@ -545,10 +288,24 @@ pub(super) async fn send_http_probe(
   let timeout = HTTP_TIMEOUT.min(rem);
   let url = Url::parse(input.url)
     .map_err(|_| ProbeCallError::Failed("探测地址无效".into()))?;
-  if input.internal_tls && input.cookie.is_some() {
-    return Err(ProbeCallError::Failed(
-      "自签证书下禁止经网络发送门禁探测凭证".into(),
-    ));
+  // 真正构造请求前二次断言：只有满足“可直连本网关”时才允许外发门禁探测凭证。
+  if input.cookie.is_some() {
+    let ips = input.resolved_ips.unwrap_or(&[]);
+    let plain_remote = url.scheme() != "https"
+      && !ips.iter().all(|ip| ip.to_canonical().is_loopback());
+    if plain_remote
+      || !can_direct_probe_gateway(
+        input.use_egress,
+        ips,
+        input.allowed_gateway_ips,
+        input.via_cloudflare,
+        input.internal_tls,
+      )
+    {
+      return Err(ProbeCallError::Failed(
+        "目标不满足直连本网关安全条件，已拒绝发送门禁探测凭证".into(),
+      ));
+    }
   }
   let direct = build_direct_client(
     &url,
@@ -566,10 +323,17 @@ pub(super) async fn send_http_probe(
     req
   };
 
+  // 出口代理只用于公网、不带凭证、且本机已解析并确认全部为公网 IP 的探测。
+  let allow_egress = input.use_egress
+    && !input.internal_tls
+    && input.cookie.is_none()
+    && input.resolved_ips.is_some_and(|ips| {
+      !ips.is_empty() && ips.iter().all(|&ip| is_public(ip))
+    });
+
   let started = Instant::now();
   let send_fut = async {
-    if !input.internal_tls
-      && input.use_egress
+    if allow_egress
       && let Some((name, route)) = &clients.egress
       && let Ok(egress_client) =
         build_egress_client(route.proxy.clone(), timeout)
@@ -602,6 +366,10 @@ pub(super) async fn send_http_probe(
 
   let response = match response {
     Ok(resp) => resp,
+    // 请求库自己的超时可能先触发，总时限已用完时仍算总超时。
+    Err(e) if e.is_timeout() && remaining(deadline).is_none() => {
+      return Err(ProbeCallError::TimedOut);
+    }
     Err(e) => {
       let mut detail = doctor::error_chain(&e.without_url());
       if input.auto_tls && tls_handshake_failed(&detail) {
@@ -650,6 +418,9 @@ pub(super) async fn send_http_probe(
 
   let (code, gate_rejected, body) = match inspect_res {
     Ok(parsed) => parsed,
+    Err(e) if e.is_timeout() && remaining(deadline).is_none() => {
+      return Err(ProbeCallError::TimedOut);
+    }
     Err(e) => {
       return Err(ProbeCallError::Failed(
         crate::log_redact::redact_text(&doctor::error_chain(

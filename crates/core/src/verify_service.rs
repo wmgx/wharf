@@ -189,9 +189,6 @@ pub(super) async fn check_service_ports(
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
   }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
-  }
   let ms = elapsed_ms(started);
   match res {
     Ok(results) if results.len() == targets.len() => {
@@ -221,11 +218,14 @@ pub(super) async fn check_service_ports(
       "端口探测返回结果数量不匹配，无法判断",
       Some(ms),
     )),
-    Err(e) if e.code == ErrorCode::Timeout => {
-      return Err(ProbeCallError::TimedOut);
-    }
     Err(e) if e.code == ErrorCode::Cancelled => {
       return Err(ProbeCallError::Cancelled);
+    }
+    Err(e)
+      if e.code == ErrorCode::Timeout
+        && remaining(deadline).is_none() =>
+    {
+      return Err(ProbeCallError::TimedOut);
     }
     Err(e) => items.push(make_item(
       "port",
@@ -311,9 +311,6 @@ pub(super) async fn check_service_monitor(
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
   }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
-  }
   let ms = elapsed_ms(started);
   match res {
     Ok(result) => {
@@ -330,11 +327,14 @@ pub(super) async fn check_service_monitor(
         Some(ms),
       ));
     }
-    Err(e) if e.code == ErrorCode::Timeout => {
-      return Err(ProbeCallError::TimedOut);
-    }
     Err(e) if e.code == ErrorCode::Cancelled => {
       return Err(ProbeCallError::Cancelled);
+    }
+    Err(e)
+      if e.code == ErrorCode::Timeout
+        && remaining(deadline).is_none() =>
+    {
+      return Err(ProbeCallError::TimedOut);
     }
     Err(e) => items.push(make_item(
       "monitor",
@@ -411,9 +411,6 @@ pub(super) async fn check_service_local_path(
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
   }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
-  }
   let ms = elapsed_ms(started);
   let subject = format!("{service}:{port_name}{clean}");
   match res {
@@ -438,11 +435,14 @@ pub(super) async fn check_service_local_path(
         Some(ms),
       ))
     }
-    Err(e) if e.code == ErrorCode::Timeout => {
-      Err(ProbeCallError::TimedOut)
-    }
     Err(e) if e.code == ErrorCode::Cancelled => {
       Err(ProbeCallError::Cancelled)
+    }
+    Err(e)
+      if e.code == ErrorCode::Timeout
+        && remaining(deadline).is_none() =>
+    {
+      Err(ProbeCallError::TimedOut)
     }
     Err(e) => Ok(make_item(
       "path",
@@ -488,9 +488,6 @@ pub(super) async fn check_service_local_liveness(
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
   }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
-  }
   match res {
     Ok(r) => match r.status {
       Some(code) if code < 500 => {
@@ -501,11 +498,14 @@ pub(super) async fn check_service_local_liveness(
         Ok(Some((false, r.error.unwrap_or_else(|| "无应答".into()))))
       }
     },
-    Err(e) if e.code == ErrorCode::Timeout => {
-      Err(ProbeCallError::TimedOut)
-    }
     Err(e) if e.code == ErrorCode::Cancelled => {
       Err(ProbeCallError::Cancelled)
+    }
+    Err(e)
+      if e.code == ErrorCode::Timeout
+        && remaining(deadline).is_none() =>
+    {
+      Err(ProbeCallError::TimedOut)
     }
     Err(e) => Ok(Some((false, e.message))),
   }

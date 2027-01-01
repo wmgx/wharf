@@ -22,10 +22,8 @@ use wharf_api_types::{
 };
 
 use super::{
-  http::{
-    VerifyOptions, external_redirect_host, path_in_skip_paths,
-    validate_probe_ips,
-  },
+  dns::validate_probe_ips,
+  http::{VerifyOptions, external_redirect_host, path_in_skip_paths},
   run_verify,
 };
 use crate::{
@@ -34,7 +32,7 @@ use crate::{
   world::{GatewayRow, RouteRow, ServerRow, ServiceRow},
 };
 
-fn read_auth(services: Option<BTreeSet<String>>) -> Auth {
+pub(super) fn read_auth(services: Option<BTreeSet<String>>) -> Auth {
   Auth {
     name: "verify-tester".into(),
     perms: BTreeSet::from([Perm::Read]),
@@ -45,7 +43,7 @@ fn read_auth(services: Option<BTreeSet<String>>) -> Auth {
   }
 }
 
-fn build_fixture(http_port: u16, gated: bool) -> Snapshot {
+pub(super) fn build_fixture(http_port: u16, gated: bool) -> Snapshot {
   let mut snap = Snapshot {
     core_server: Some("s1".into()),
     ..Default::default()
@@ -119,7 +117,7 @@ fn build_fixture(http_port: u16, gated: bool) -> Snapshot {
   snap
 }
 
-async fn seed_gate_key(state: &crate::state::AppState) {
+pub(super) async fn seed_gate_key(state: &crate::state::AppState) {
   state
     .db
     .call_credentials(|c, key| {
@@ -173,7 +171,7 @@ async fn insert_rollback_history(state: &crate::state::AppState) {
     .unwrap();
 }
 
-fn mock_healthy_agent(state: &crate::state::AppState) {
+pub(super) fn mock_healthy_agent(state: &crate::state::AppState) {
   state.hub.mock_agent("s1", false, |op| {
     Ok(match op {
       AgentOp::ProjectStatus { .. } => json!([
@@ -213,7 +211,9 @@ fn mock_healthy_agent(state: &crate::state::AppState) {
   state.hub.enable_mock_service_checks("s1");
 }
 
-fn local_dns_options(allow_gate_http: bool) -> VerifyOptions {
+pub(super) fn local_dns_options(
+  allow_gate_http: bool,
+) -> VerifyOptions {
   VerifyOptions {
     dns_override: Some(Arc::new(|_| {
       Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
@@ -249,7 +249,7 @@ async fn read_http_request(
   (path, has_cookie)
 }
 
-async fn spawn_http_server(
+pub(super) async fn spawn_http_server(
   handler: impl Fn(String, bool) -> String + Send + Sync + 'static,
 ) -> u16 {
   let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -628,9 +628,18 @@ async fn verify_ssrf_scoped_token_and_indeterminate_never_passes() {
     )
     .is_ok()
   );
+  // 内网和自签路由只允许 allowed_gateway_ips，不再放行整段私网。
   assert!(
     validate_probe_ips(&["100.64.0.9".parse().unwrap()], true, &[])
-      .is_ok()
+      .is_err()
+  );
+  assert!(
+    validate_probe_ips(
+      &["100.64.0.9".parse().unwrap()],
+      true,
+      &["100.64.0.9".parse().unwrap()],
+    )
+    .is_ok()
   );
   assert!(
     validate_probe_ips(&["127.0.0.1".parse().unwrap()], true, &[])

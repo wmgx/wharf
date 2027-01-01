@@ -4,6 +4,8 @@
 //! 门禁是否按配置生效以及指定路径。复用 doctor / service_monitor / monitor /
 //! gateway_probe / dns_check / rollback 既有能力，不造第二套探测。
 
+#[path = "verify_dns.rs"]
+mod dns;
 #[path = "verify_gate.rs"]
 mod gate;
 #[path = "verify_http.rs"]
@@ -13,6 +15,9 @@ mod route;
 #[path = "verify_service.rs"]
 mod service;
 
+#[cfg(test)]
+#[path = "verify_security_tests.rs"]
+mod security_tests;
 #[cfg(test)]
 #[path = "verify_tests.rs"]
 mod tests;
@@ -60,6 +65,9 @@ use service::{
 };
 
 const LIVE_CAP: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_VERIFIES: usize = 4;
+static VERIFY_SLOTS: tokio::sync::Semaphore =
+  tokio::sync::Semaphore::const_new(MAX_CONCURRENT_VERIFIES);
 
 struct CancelOnDrop(CancellationToken);
 
@@ -77,13 +85,22 @@ struct ResolvedTarget {
   edge_app: Option<String>,
 }
 
-/// `POST /api/verify`：受只读权限与服务作用域限制的发布验收入口。
+/// `POST /api/verify`：受只读权限、服务作用域与全局并发上限限制的发布验收入口。
 pub async fn verify(
   State(state): State<Arc<AppState>>,
   auth: Auth,
   Json(req): Json<VerifyRequest>,
 ) -> ApiResult<VerifyReport> {
   auth.require(Perm::Read)?;
+  let _slot = VERIFY_SLOTS.try_acquire().map_err(|_| {
+    ApiError::new(
+      ErrorCode::Busy,
+      format!(
+        "当前已有 {MAX_CONCURRENT_VERIFIES} 个发布验收正在执行，服务繁忙，请稍后再试"
+      ),
+    )
+    .with_hint("发布验收并发上限为 4 且不排队，请等待已有验收完成后重试")
+  })?;
   let snap = snapshot::load(&state.db).await?;
   let report =
     run_verify(&state, &snap, &auth, req, VerifyOptions::default())
@@ -179,7 +196,7 @@ pub(crate) async fn run_verify(
   // 无法判断不能算通过：存在失败、超时、或全部跳过无一通过均不算通过。
   let ok = !timed_out && summary.failed == 0 && summary.passed > 0;
   let (rollback_command, rollback_hint) = if !ok {
-    resolve_rollback_guidance(state, snap, &resolved).await
+    resolve_rollback_guidance(state, snap, &resolved, &items).await
   } else {
     (None, None)
   };
@@ -201,39 +218,66 @@ pub(crate) async fn run_verify(
   })
 }
 
+fn has_dns_or_cert_failure(items: &[VerifyItem]) -> bool {
+  items.iter().any(|item| {
+    item.status == VerifyItemStatus::Fail
+      && (item.layer == "dns"
+        || (item.layer == "https"
+          && (item.detail.contains("证书")
+            || doctor::certificate_error(&item.detail)
+            || wharf_api_types::gateway_http::tls_handshake_failed(
+              &item.detail,
+            ))))
+  })
+}
+
 async fn resolve_rollback_guidance(
   state: &AppState,
   snap: &Snapshot,
   resolved: &ResolvedTarget,
+  items: &[VerifyItem],
 ) -> (Option<String>, Option<String>) {
-  if let Some(svc) = &resolved.service
+  let (cmd, mut hint) = if let Some(svc) = &resolved.service
     && let Some(row) = snap.world.services.get(svc)
   {
-    return crate::rollback::suggested_rollback_command(
+    crate::rollback::suggested_rollback_command(
       state,
       svc,
       &row.instance_id,
     )
-    .await;
-  }
-  match resolved.kind {
-    VerifyTargetKind::EdgeApp => (
-      None,
-      resolved.edge_app.as_ref().map(|app| {
-        format!(
-          "边缘应用可查看版本并按需回滚：wharf network edge show {app}"
-        )
-      }),
-    ),
-    VerifyTargetKind::Route => (
-      None,
-      Some(
-        "该域名未指向 Wharf 托管服务，无服务版本可回滚；请检查上游或路由配置（wharf route list）"
-          .into(),
+    .await
+  } else {
+    match resolved.kind {
+      VerifyTargetKind::EdgeApp => (
+        None,
+        resolved.edge_app.as_ref().map(|app| {
+          format!(
+            "边缘应用可查看版本并按需回滚：wharf network edge show {app}"
+          )
+        }),
       ),
-    ),
-    VerifyTargetKind::Service => (None, None),
+      VerifyTargetKind::Route => (
+        None,
+        Some(
+          "该域名未指向 Wharf 托管服务，无服务版本可回滚；请检查上游或路由配置（wharf route list）"
+            .into(),
+        ),
+      ),
+      VerifyTargetKind::Service => (None, None),
+    }
+  };
+  if has_dns_or_cert_failure(items) {
+    let label =
+      resolved.service.as_deref().unwrap_or(&resolved.target);
+    let wait = format!(
+      "新部署的 DNS 或 HTTPS 证书可能尚未生效，等待生效后重跑 wharf verify {label}"
+    );
+    hint = Some(match hint {
+      Some(existing) => format!("{wait}；{existing}"),
+      None => wait,
+    });
   }
+  (cmd, hint)
 }
 
 fn resolve_target(
@@ -492,7 +536,9 @@ async fn fetch_live_states(
   }
   for host in &resolved.routes {
     if let Some(route) = world.routes.get(host)
-      && let Some(gw_name) = world.live_gateway(host, &route.spec)
+      && let Some(gw_name) = world
+        .live_gateway(host, &route.spec)
+        .or_else(|| world.route_gateway(&route.spec))
       && let Some(gw) = world.gateways.get(gw_name)
     {
       by_server
@@ -533,16 +579,11 @@ async fn fetch_live_states(
   let entries = tokio::select! {
     biased;
     _ = cancel.cancelled() => return Err(ProbeCallError::Cancelled),
-    res = tokio::time::timeout(cap, futures_util::future::join_all(futures)) => match res {
-      Ok(entries) => entries,
-      Err(_) => return Err(ProbeCallError::TimedOut),
-    },
+    // 每台机器各自受 cap 限制，一台超时不影响其他机器的结果。
+    entries = futures_util::future::join_all(futures) => entries,
   };
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
-  }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
   }
   Ok(entries.into_iter().collect())
 }

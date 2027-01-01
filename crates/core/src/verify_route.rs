@@ -25,19 +25,21 @@ use crate::{
 };
 
 use super::{
-  gate::{
-    RouteHttpCtx, verify_route_gate_and_https, verify_route_path,
+  dns::{
+    DnsCheckInput, allowed_gateway_ips, can_direct_probe_gateway,
+    check_dns,
   },
+  gate::{RouteHttpCtx, verify_route_gate_and_https},
   http::{
-    DnsCheckInput, HttpProbeInput, ProbeCallError, ProbeClients,
-    VerifyOptions, allowed_gateway_ips, check_dns, elapsed_ms,
-    judge_path_probe, make_item, remaining, send_http_probe,
+    HttpProbeInput, ProbeCallError, ProbeClients, VerifyOptions,
+    elapsed_ms, judge_path_probe, make_item, path_in_skip_paths,
+    remaining, send_http_probe,
   },
+  service::check_service_local_path,
 };
 
 const LINK_CAP: Duration = Duration::from_secs(10);
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_edge_route(
   clients: &ProbeClients,
   host: &str,
@@ -60,7 +62,7 @@ pub(super) async fn verify_edge_route(
       None,
     ));
   }
-  let (dns_item, resolved_ips) = check_dns(
+  let dns = check_dns(
     clients,
     DnsCheckInput {
       host,
@@ -77,11 +79,11 @@ pub(super) async fn verify_edge_route(
     options,
   )
   .await?;
-  items.push(dns_item);
+  items.push(dns.item);
 
   let base_url = format!("https://{host}");
-  let ips = match &resolved_ips {
-    Ok(ips) => Some(ips.as_slice()),
+  let ips = match &dns.resolved {
+    Ok(resolved) => Some(resolved.ips.as_slice()),
     Err(reason) => {
       items.push(make_item(
         "https",
@@ -112,6 +114,8 @@ pub(super) async fn verify_edge_route(
       registered_host: host,
       url: &base_url,
       resolved_ips: ips,
+      allowed_gateway_ips: &[],
+      via_cloudflare: true,
       internal_tls: false,
       auto_tls: false,
       use_egress: true,
@@ -162,6 +166,8 @@ pub(super) async fn verify_edge_route(
         registered_host: host,
         url: &url,
         resolved_ips: ips,
+        allowed_gateway_ips: &[],
+        via_cloudflare: true,
         internal_tls: false,
         auto_tls: false,
         use_egress: true,
@@ -233,9 +239,13 @@ pub(super) async fn verify_route(
     return Ok(());
   }
 
-  let gateway = view.gateway.as_ref().and_then(|g| {
-    world.gateways.get(g).map(|row| (g.as_str(), &row.spec))
-  });
+  let gateway = view
+    .live_gateway
+    .as_ref()
+    .or(view.gateway.as_ref())
+    .and_then(|g| {
+      world.gateways.get(g).map(|row| (g.as_str(), &row.spec))
+    });
   let gw_spec = gateway.map(|(_, g)| g);
 
   match gateway {
@@ -314,27 +324,28 @@ pub(super) async fn verify_route(
   };
   let proxy_ranges = !spec.internal
     && gw_spec.is_some_and(|g| g.tls != GatewayTls::Internal);
+  let is_internal = spec.internal
+    || gw_spec.is_some_and(|g| g.tls == GatewayTls::Internal);
   let expected_ip = gw_spec
     .filter(|g| g.kind == GatewayKind::Caddy)
     .and_then(|g| {
-      if spec.internal {
+      if is_internal {
         net.private.get(&g.server).map(|a| a.ip.as_str())
       } else {
         net.public_ip.get(&g.server).map(String::as_str)
       }
     });
   let gw_ips = allowed_gateway_ips(net, gw_spec);
-  let (dns_item, resolved_ips) = check_dns(
+  let dns = check_dns(
     clients,
     DnsCheckInput {
       host: probe_host,
-      use_doh: use_egress,
+      use_doh: use_egress && !is_internal,
       expected: expected_ip,
       cf_origin_only: spec.cf_origin_only,
       check_ranges: proxy_ranges,
       edge: false,
-      internal: spec.internal
-        || gw_spec.is_some_and(|g| g.tls == GatewayTls::Internal),
+      internal: is_internal,
       allowed_gateway_ips: &gw_ips,
     },
     deadline,
@@ -342,15 +353,15 @@ pub(super) async fn verify_route(
     options,
   )
   .await?;
-  items.push(dns_item);
+  items.push(dns.item);
 
   let http_layer = if probe_base_url.starts_with("https://") {
     "https"
   } else {
     "http"
   };
-  let safe_ips = match &resolved_ips {
-    Ok(ips) => ips.as_slice(),
+  let dns_resolved = match &dns.resolved {
+    Ok(resolved) => resolved,
     Err(reason) => {
       items.push(make_item(
         http_layer,
@@ -389,6 +400,9 @@ pub(super) async fn verify_route(
       return Ok(());
     }
   };
+  let safe_ips = dns_resolved.ips.as_slice();
+  let via_cloudflare =
+    spec.cf_origin_only || dns_resolved.via_cloudflare;
 
   let is_internal_tls = gw_spec.is_some_and(|g| {
     g.kind == GatewayKind::Caddy && g.tls == GatewayTls::Internal
@@ -414,8 +428,14 @@ pub(super) async fn verify_route(
         && (g.tls != GatewayTls::Off || allow_http_gate)
     })
     && spec.sso.as_ref().is_some_and(|s| s.gated())
-    && spec.redirect.is_none()
-    && !spec.cf_origin_only;
+    && spec.redirect.is_none();
+  let can_direct_probe = can_direct_probe_gateway(
+    use_egress,
+    safe_ips,
+    &gw_ips,
+    via_cloudflare,
+    is_internal_tls,
+  );
   let has_basic_auth = spec.auth && spec.redirect.is_none();
   let has_allow_ips = !spec.allow_ips.is_empty();
   let blocks_get = !spec.allow_methods.is_empty()
@@ -443,6 +463,9 @@ pub(super) async fn verify_route(
     spec,
     gateway,
     safe_ips,
+    allowed_gateway_ips: &gw_ips,
+    via_cloudflare,
+    can_direct_probe,
     is_internal_tls,
     is_auto_tls,
     use_egress,
@@ -478,6 +501,127 @@ pub(super) async fn verify_route(
     );
   }
   Ok(())
+}
+
+async fn verify_route_path(
+  ctx: &RouteHttpCtx<'_>,
+  check: &VerifyPathCheck,
+  deadline: Instant,
+  cancel: &CancellationToken,
+) -> Result<VerifyItem, ProbeCallError> {
+  let clean = sanitize_path_for_display(&check.path);
+  let url =
+    format!("{}{}", ctx.base_url.trim_end_matches('/'), check.path);
+  let subject =
+    format!("{}{clean}", ctx.base_url.trim_end_matches('/'));
+  let in_skip_paths = ctx.has_wharf_gate
+    && ctx.spec.sso.as_ref().is_some_and(|s| {
+      path_in_skip_paths(&check.path, &s.skip_paths)
+    });
+  let need_cookie = ctx.has_wharf_gate && !in_skip_paths;
+
+  let blocked_on_wire = ctx.has_basic_auth
+    || (ctx.has_allow_ips && ctx.backing_service.is_some())
+    || (need_cookie && !ctx.can_direct_probe);
+  if blocked_on_wire {
+    if let Some(svc) = ctx.backing_service
+      && let Some(row) = ctx.snap.world.services.get(svc)
+    {
+      let port_override = check.port.clone().or_else(|| {
+        ctx.snap.world.route_port(ctx.spec).map(str::to_owned)
+      });
+      let scoped = VerifyPathCheck {
+        port: port_override,
+        ..check.clone()
+      };
+      return check_service_local_path(
+        ctx.state,
+        ctx.snap,
+        svc,
+        row,
+        &scoped,
+        Some("经服务本机端口探测"),
+        deadline,
+        cancel,
+      )
+      .await;
+    }
+    return Ok(make_item(
+      "path",
+      subject,
+      VerifyItemStatus::Fail,
+      if need_cookie {
+        "无法验证门禁后的服务"
+      } else {
+        "无法穿透当前门禁或访问限制验证外部上游路径（无法判断不能算通过）"
+      },
+      None,
+    ));
+  }
+
+  let (cookie, penetrated) = if need_cookie {
+    let Some(cookie) =
+      crate::gate::probe_cookie(&ctx.state.db, ctx.probe_host).await
+    else {
+      return Ok(make_item(
+        "path",
+        subject,
+        VerifyItemStatus::Fail,
+        "无法签发门禁探测凭证，无法验证门禁后的服务",
+        None,
+      ));
+    };
+    (Some(cookie), true)
+  } else {
+    (None, false)
+  };
+
+  match send_http_probe(
+    ctx.clients,
+    HttpProbeInput {
+      registered_host: ctx.probe_host,
+      url: &url,
+      resolved_ips: Some(ctx.safe_ips),
+      allowed_gateway_ips: ctx.allowed_gateway_ips,
+      via_cloudflare: ctx.via_cloudflare,
+      internal_tls: ctx.is_internal_tls,
+      auto_tls: ctx.is_auto_tls,
+      use_egress: if penetrated { false } else { ctx.use_egress },
+      check_gate: true,
+      cookie,
+      keyword: check.keyword.as_deref(),
+    },
+    deadline,
+    cancel,
+  )
+  .await
+  {
+    Ok(info) => {
+      let note = if in_skip_paths {
+        Some("skip_paths 未经门禁直达")
+      } else if penetrated {
+        Some("已穿过门禁")
+      } else {
+        None
+      };
+      Ok(judge_path_probe(
+        subject,
+        check,
+        &info,
+        in_skip_paths,
+        penetrated,
+        note,
+      ))
+    }
+    Err(ProbeCallError::Failed(msg)) => Ok(make_item(
+      "path",
+      subject,
+      VerifyItemStatus::Fail,
+      msg,
+      None,
+    )),
+    Err(other) => Err(other),
+  }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,9 +709,6 @@ async fn check_route_link(
   if cancel.is_cancelled() {
     return Err(ProbeCallError::Cancelled);
   }
-  if remaining(deadline).is_none() {
-    return Err(ProbeCallError::TimedOut);
-  }
   let ms = elapsed_ms(started);
   match res {
     Ok(r) if r.first() == Some(&true) => Ok(make_item(
@@ -588,11 +729,14 @@ async fn check_route_link(
       },
       Some(ms),
     )),
-    Err(e) if e.code == ErrorCode::Timeout => {
-      Err(ProbeCallError::TimedOut)
-    }
     Err(e) if e.code == ErrorCode::Cancelled => {
       Err(ProbeCallError::Cancelled)
+    }
+    Err(e)
+      if e.code == ErrorCode::Timeout
+        && remaining(deadline).is_none() =>
+    {
+      Err(ProbeCallError::TimedOut)
     }
     Err(e) => Ok(make_item(
       "link",

@@ -164,10 +164,11 @@ status = 204
   assert_eq!(req.checks[1].path, "/ready");
   assert_eq!(req.checks[1].status, Some(204));
 
-  // 非法路径、越界状态码、未知字段一次报全。
+  // 非法域名（含协议）、非法路径、越界状态码、未知字段在部署前即一次报全。
   let invalid = r#"
 name = "demo-api"
 [verify]
+host = "https://demo.example.test"
 timeout = "999s"
 path = "//evil.example.test/steal"
 status = 999
@@ -179,6 +180,7 @@ unknown_opt = true
     panic!("expected api error");
   };
   assert!(api.message.contains("verify.unknown_opt"));
+  assert!(api.message.contains("verify.host"));
   assert!(api.message.contains("verify.timeout"));
   assert!(api.message.contains("verify.path"));
 }
