@@ -24,11 +24,14 @@ import (
 )
 
 const (
-	injectScriptPath      = "/_wharf/inject.js"
-	defaultInjectMaxBytes = 16 << 20
-	injectETagMarkerS     = "-wharf-s-"
-	injectETagMarkerW     = "-wharf-w-"
+	injectScriptPath           = "/_wharf/inject.js"
+	defaultInjectMaxBytes      = 16 << 20
+	maxConcurrentInjectBuffers = 4
+	injectETagMarkerS          = "-wharf-s-"
+	injectETagMarkerW          = "-wharf-w-"
 )
+
+var injectBufSem = make(chan struct{}, maxConcurrentInjectBuffers)
 
 func init() {
 	caddy.RegisterModule(Inject{})
@@ -63,6 +66,7 @@ type Inject struct {
 	mu               sync.Mutex
 	cache            map[[32]byte]*refreshResult
 	now              func() time.Time
+	bufSem           chan struct{}
 }
 
 func (Inject) CaddyModule() caddy.ModuleInfo {
@@ -178,6 +182,9 @@ func (m *Inject) Provision(_ caddy.Context) error {
 	}
 	if m.now == nil {
 		m.now = time.Now
+	}
+	if m.bufSem == nil {
+		m.bufSem = injectBufSem
 	}
 
 	m.cleanPaths = nil
@@ -321,19 +328,14 @@ func (m *Inject) fetchRefresh(r *http.Request, token string, key [32]byte, cache
 	m.mu.Unlock()
 }
 
-func (m *Inject) checkGateAuth(w http.ResponseWriter, r *http.Request) (bool, string) {
-	if ctxState := getSSOContext(r); ctxState != nil {
-		if ctxState.authenticated {
-			return true, ctxState.marker
-		}
-		return m.verifyGateTokens(w, r, ctxState.access, ctxState.refresh, ctxState.marker)
+func (m *Inject) checkGateAuth(w http.ResponseWriter, r *http.Request, ctxState *ssoContext) (bool, string) {
+	if ctxState == nil {
+		return false, ""
 	}
-	marker := ""
-	if c, err := r.Cookie("wharf_sso"); err == nil {
-		marker = c.Value
+	if ctxState.authenticated {
+		return true, ctxState.marker
 	}
-	access, refresh := stripCookies(r)
-	return m.verifyGateTokens(w, r, access, refresh, marker)
+	return m.verifyGateTokens(w, r, ctxState.access, ctxState.refresh, ctxState.marker)
 }
 
 func (m *Inject) verifyGateTokens(w http.ResponseWriter, r *http.Request, access, refresh, marker string) (bool, string) {
@@ -368,11 +370,31 @@ func (m *Inject) verifyGateTokens(w http.ResponseWriter, r *http.Request, access
 
 func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	clean, _, ok := normalizeRequestPath(r)
+	ctxState := getSSOContext(r)
+	if m.AuthOnly {
+		// 仅对由 wharf_sso 放行至控制面 @wharf_site 的 /_wharf/login 保留门禁 Cookie；
+		// 其余所有可能转发到源站的请求（含路径规范化失败、非匹配路径、非 GET、XHR、静态资源、WebSocket、SSE 等）
+		// 在入口无条件剥离并缓存凭据，后续验签只读缓存值。
+		if ctxState == nil {
+			marker := ""
+			if c, err := r.Cookie("wharf_sso"); err == nil {
+				marker = c.Value
+			}
+			access, refresh := stripCookies(r)
+			ctxState = &ssoContext{
+				marker:  marker,
+				access:  access,
+				refresh: refresh,
+			}
+		} else if ctxState.siteEndpoint && (!ok || clean != "/_wharf/login") {
+			stripCookies(r)
+		}
+	}
 	if !ok {
 		return next.ServeHTTP(w, r)
 	}
 	if clean == injectScriptPath {
-		return m.serveScript(w, r)
+		return m.serveScript(w, r, ctxState)
 	}
 	if isWharfPath(clean) {
 		return next.ServeHTTP(w, r)
@@ -383,13 +405,13 @@ func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 
 	var ssoMarker string
 	if m.AuthOnly {
-		authed, marker := m.checkGateAuth(w, r)
+		authed, marker := m.checkGateAuth(w, r, ctxState)
 		if !authed {
 			nw := &noSharedCacheHTMLWriter{w: w}
 			return next.ServeHTTP(nw, r)
 		}
 		ssoMarker = marker
-	} else if ctxState := getSSOContext(r); ctxState != nil {
+	} else if ctxState != nil {
 		ssoMarker = ctxState.marker
 	} else if c, err := r.Cookie("wharf_sso"); err == nil {
 		ssoMarker = c.Value
@@ -409,19 +431,24 @@ func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		}
 	}
 
-	rewroteINM, matchedINMTag, dropIMS := rewriteRequestIfNoneMatch(
+	rewroteINM, matchedINMTag := rewriteRequestIfNoneMatch(
 		r.Header,
 		etagSuffix,
 		acceptsHTMLHeader(r.Header.Get("Accept")),
 	)
-	if dropIMS {
+	if !rewroteINM {
 		r.Header.Del("If-Modified-Since")
 	}
 
+	sem := m.bufSem
+	if sem == nil {
+		sem = injectBufSem
+	}
 	rw := &injectResponseWriter{
 		w:             w,
 		header:        make(http.Header),
 		maxBuf:        m.MaxBytes,
+		sem:           sem,
 		authOnly:      m.AuthOnly,
 		ssoState:      ssoState,
 		scriptHash:    m.scriptHash,
@@ -429,20 +456,21 @@ func (m *Inject) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		rewroteINM:    rewroteINM,
 		matchedINMTag: matchedINMTag,
 	}
+	defer rw.releaseSem()
 	if err := next.ServeHTTP(rw, r); err != nil {
 		return err
 	}
 	return rw.finish()
 }
 
-func (m *Inject) serveScript(w http.ResponseWriter, r *http.Request) error {
+func (m *Inject) serveScript(w http.ResponseWriter, r *http.Request, ctxState *ssoContext) error {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil
 	}
 	if m.AuthOnly {
-		authed, _ := m.checkGateAuth(w, r)
+		authed, _ := m.checkGateAuth(w, r, ctxState)
 		forbidSharedCache(w.Header())
 		if !authed {
 			w.WriteHeader(http.StatusNotFound)
@@ -482,6 +510,9 @@ func (m *Inject) shouldInterceptRequest(r *http.Request, clean string) bool {
 		return false
 	}
 	if r.Header.Get("Upgrade") != "" {
+		return false
+	}
+	if r.Header.Get("Range") != "" && !acceptsHTMLHeader(r.Header.Get("Accept")) {
 		return false
 	}
 	if !matchesInjectPaths(clean, m.cleanPaths) {

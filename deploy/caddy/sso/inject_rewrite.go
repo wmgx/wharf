@@ -228,10 +228,10 @@ func unwrapInjectETag(tok string) (orig string, suffix string, isWharf bool) {
 	return "", "", false
 }
 
-func rewriteRequestIfNoneMatch(h http.Header, currentSuffix string, explicitHTML bool) (rewrote bool, matchedTag string, dropIMS bool) {
+func rewriteRequestIfNoneMatch(h http.Header, currentSuffix string, explicitHTML bool) (rewrote bool, matchedTag string) {
 	values := h.Values("If-None-Match")
 	if len(values) == 0 {
-		return false, "", false
+		return false, ""
 	}
 	var kept []string
 	hadStale := false
@@ -261,13 +261,13 @@ func rewriteRequestIfNoneMatch(h http.Header, currentSuffix string, explicitHTML
 		}
 	}
 	if !rewrote && !hadStale {
-		return false, "", false
+		return false, ""
 	}
 	h.Del("If-None-Match")
 	if len(kept) > 0 {
 		h.Set("If-None-Match", strings.Join(kept, ", "))
 	}
-	return rewrote, matchedTag, !rewrote && hadStale
+	return rewrote, matchedTag
 }
 
 type noSharedCacheHTMLWriter struct {
@@ -278,7 +278,7 @@ type noSharedCacheHTMLWriter struct {
 func (nw *noSharedCacheHTMLWriter) Header() http.Header { return nw.w.Header() }
 
 func (nw *noSharedCacheHTMLWriter) WriteHeader(code int) {
-	if !nw.wroteHeader && code == http.StatusOK && isHTMLContentType(nw.w.Header().Get("Content-Type")) {
+	if !nw.wroteHeader && (code == http.StatusNotModified || (code == http.StatusOK && isHTMLContentType(nw.w.Header().Get("Content-Type")))) {
 		forbidSharedCache(nw.w.Header())
 	}
 	if code >= 200 || code == http.StatusSwitchingProtocols {
@@ -316,12 +316,21 @@ type injectResponseWriter struct {
 	contentEncoding string
 	maxBuf          int
 	buf             bytes.Buffer
+	sem             chan struct{}
+	heldSem         bool
 	authOnly        bool
 	ssoState        string
 	scriptHash      string
 	etagSuffix      string
 	rewroteINM      bool
 	matchedINMTag   string
+}
+
+func (rw *injectResponseWriter) releaseSem() {
+	if rw.heldSem {
+		rw.heldSem = false
+		<-rw.sem
+	}
 }
 
 func (rw *injectResponseWriter) Header() http.Header {
@@ -411,9 +420,9 @@ func (rw *injectResponseWriter) WriteHeader(code int) {
 				rw.header.Set("ETag", rw.matchedINMTag)
 			}
 			addVary(rw.header, "Cookie")
-			if rw.authOnly {
-				forbidSharedCache(rw.header)
-			}
+		}
+		if rw.authOnly {
+			forbidSharedCache(rw.header)
 		}
 		rw.startPassthrough(code)
 		return
@@ -441,6 +450,18 @@ func (rw *injectResponseWriter) WriteHeader(code int) {
 	}
 	if cl := strings.TrimSpace(rw.header.Get("Content-Length")); cl != "" {
 		if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n > int64(rw.maxBuf) {
+			if rw.authOnly {
+				forbidSharedCache(rw.header)
+			}
+			rw.startPassthrough(code)
+			return
+		}
+	}
+	if rw.sem != nil {
+		select {
+		case rw.sem <- struct{}{}:
+			rw.heldSem = true
+		default:
 			if rw.authOnly {
 				forbidSharedCache(rw.header)
 			}
@@ -482,9 +503,12 @@ func (rw *injectResponseWriter) flushOverflow(p []byte) (int, error) {
 	if rw.buf.Len() > 0 {
 		buffered := rw.buf.Bytes()
 		rw.buf = bytes.Buffer{}
+		rw.releaseSem()
 		if _, err := rw.w.Write(buffered); err != nil {
 			return 0, err
 		}
+	} else {
+		rw.releaseSem()
 	}
 	return rw.w.Write(p)
 }
@@ -504,6 +528,7 @@ func (rw *injectResponseWriter) writeUntouched(raw []byte) error {
 }
 
 func (rw *injectResponseWriter) finish() error {
+	defer rw.releaseSem()
 	if !rw.decided || rw.passthrough || !rw.buffering {
 		return nil
 	}
@@ -521,21 +546,29 @@ func (rw *injectResponseWriter) finish() error {
 	if idx < 0 {
 		return rw.writeUntouched(raw)
 	}
-	tag := fmt.Sprintf(`<script src="%s?v=%s" defer data-wharf-sso="%s"></script>`, injectScriptPath, rw.scriptHash, rw.ssoState)
-	modified := make([]byte, 0, len(htmlBytes)+len(tag))
-	modified = append(modified, htmlBytes[:idx]...)
-	modified = append(modified, tag...)
-	modified = append(modified, htmlBytes[idx:]...)
+	tag := []byte(fmt.Sprintf(`<script src="%s?v=%s" defer data-wharf-sso="%s"></script>`, injectScriptPath, rw.scriptHash, rw.ssoState))
+	head, tail := htmlBytes[:idx], htmlBytes[idx:]
 
-	out := modified
-	if rw.contentEncoding != "" {
-		var err error
-		out, err = compressBytes(modified, rw.contentEncoding, rawDeflate)
-		if err != nil {
-			return rw.writeUntouched(raw)
+	if rw.contentEncoding == "" {
+		rw.header.Set("Content-Length", strconv.Itoa(len(head)+len(tag)+len(tail)))
+		rw.header.Del("Content-MD5")
+		if etag := rw.header.Get("ETag"); etag != "" {
+			rw.header.Set("ETag", rewriteETag(etag, rw.etagSuffix))
 		}
+		addVary(rw.header, "Cookie")
+		if rw.authOnly {
+			forbidSharedCache(rw.header)
+		}
+		copyHeaders(rw.w.Header(), rw.header)
+		rw.wroteHeader = true
+		rw.w.WriteHeader(rw.statusCode)
+		return writeParts(rw.w, head, tag, tail)
 	}
 
+	out, err := compressParts(rw.contentEncoding, rawDeflate, head, tag, tail)
+	if err != nil {
+		return rw.writeUntouched(raw)
+	}
 	rw.header.Set("Content-Length", strconv.Itoa(len(out)))
 	rw.header.Del("Content-MD5")
 	if etag := rw.header.Get("ETag"); etag != "" {
@@ -548,7 +581,7 @@ func (rw *injectResponseWriter) finish() error {
 	copyHeaders(rw.w.Header(), rw.header)
 	rw.wroteHeader = true
 	rw.w.WriteHeader(rw.statusCode)
-	_, err := rw.w.Write(out)
+	_, err = rw.w.Write(out)
 	return err
 }
 
@@ -589,12 +622,24 @@ func readLimited(r io.Reader, limit int) ([]byte, error) {
 	return out, nil
 }
 
-func compressBytes(data []byte, enc string, rawDeflate bool) ([]byte, error) {
+func writeParts(w io.Writer, parts ...[]byte) error {
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compressParts(enc string, rawDeflate bool, parts ...[]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	switch enc {
 	case "gzip":
 		gw := gzip.NewWriter(&buf)
-		if _, err := gw.Write(data); err != nil {
+		if err := writeParts(gw, parts...); err != nil {
 			return nil, err
 		}
 		if err := gw.Close(); err != nil {
@@ -607,7 +652,7 @@ func compressBytes(data []byte, enc string, rawDeflate bool) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, err := fw.Write(data); err != nil {
+			if err := writeParts(fw, parts...); err != nil {
 				return nil, err
 			}
 			if err := fw.Close(); err != nil {
@@ -616,7 +661,7 @@ func compressBytes(data []byte, enc string, rawDeflate bool) ([]byte, error) {
 			return buf.Bytes(), nil
 		}
 		zw := zlib.NewWriter(&buf)
-		if _, err := zw.Write(data); err != nil {
+		if err := writeParts(zw, parts...); err != nil {
 			return nil, err
 		}
 		if err := zw.Close(); err != nil {

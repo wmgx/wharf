@@ -254,10 +254,10 @@ fn inject_validation_forbids_secrets_bad_paths_and_requires_admin() {
     world
   };
 
-  // 正常脚本（含嵌套数组字面量）通过校验
+  // 正常脚本（含嵌套数组字面量与纯数字 [[0]]）通过校验
   let ok = make_world(
     RouteInjectSpec {
-      js: "const m = [[1, 2]]; console.log(m);".into(),
+      js: "const a = [[0]]; const b = [[[42]]]; const m = [[1, 2]]; console.log(a, b, m);".into(),
       paths: vec!["/login".into()],
       auth_only: true,
     },
@@ -268,6 +268,8 @@ fn inject_validation_forbids_secrets_bad_paths_and_requires_admin() {
   // 禁止替换密钥 / 应用密码占位符
   for bad_js in [
     "const k = '[[MY_SECRET]]';",
+    "const a = [[0]]; const k = '[[MY_SECRET]]';",
+    "const k = '[[url:0]]';",
     "const k = '[[url:API_KEY]]';",
     "const k = '[[FILE:APP_TOKEN]]';",
     "const k = '[[account.demo.password]]';",

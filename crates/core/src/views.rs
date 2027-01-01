@@ -613,20 +613,34 @@ pub fn gateway_view(
     }
     l
   });
-  let gate_core = if routes
-    .iter()
-    .any(|host| world.routes[host].spec.uses_gate())
-  {
+  let gate_core = if routes.iter().any(|host| {
+    let spec = &world.routes[host].spec;
+    spec.uses_gate() || spec.uses_inject_auth()
+  }) {
     snapshot::gateway_render(world, net, name)
       .ok()
       .and_then(|r| {
-        r.sites.into_iter().find_map(|s| s.gate).map(|gate| {
-          let network = if gate.core == gate.login {
-            "公网"
+        r.sites.into_iter().find_map(|s| {
+          if let Some(gate) = s.gate {
+            let network = if gate.core == gate.login {
+              "公网"
+            } else {
+              "内网"
+            };
+            Some(format!("{network} ({})", gate.core))
+          } else if let Some(core) =
+            s.inject.filter(|i| i.auth_only).and_then(|i| i.core)
+          {
+            let network =
+              if net.gate_login.as_deref() == Some(core.as_str()) {
+                "公网"
+              } else {
+                "内网"
+              };
+            Some(format!("{network} ({core})"))
           } else {
-            "内网"
-          };
-          format!("{network} ({})", gate.core)
+            None
+          }
         })
       })
   } else {

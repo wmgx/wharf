@@ -738,8 +738,13 @@ fn validate_inject_text(
       ),
     );
   }
-  if let Some(item) = placeholders_checked(text, true, true).next() {
+  for item in placeholders_checked(text, true, true) {
     let p = item?;
+    if p.mode == SecretMode::Plain
+      && p.name.bytes().all(|b| b.is_ascii_digit())
+    {
+      continue;
+    }
     return Err(
       ApiError::invalid(format!(
         "{context}禁止包含密钥或应用账号占位符 [[{}]]",

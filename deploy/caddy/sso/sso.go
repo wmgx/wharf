@@ -570,6 +570,7 @@ type ssoContext struct {
 	access        string
 	refresh       string
 	authenticated bool
+	siteEndpoint  bool
 }
 
 func withSSOContext(r *http.Request, st *ssoContext) *http.Request {
@@ -615,6 +616,7 @@ func (s *SSO) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.H
 			s.native(w, r)
 			return nil
 		}
+		r = withSSOContext(r, &ssoContext{siteEndpoint: true})
 		return next.ServeHTTP(w, r)
 	}
 	marker, markerError := r.Cookie("wharf_sso")

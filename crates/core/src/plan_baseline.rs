@@ -560,7 +560,7 @@ impl BaselineScope {
             self.add("server", server);
           }
           self.watch_core_routes |=
-            spec.sso.is_some() || spec.uses_share_gate();
+            spec.uses_gate() || spec.uses_inject_auth();
           if spec.internal
             || !spec.internal_paths.is_empty()
             || spec.mask_5xx

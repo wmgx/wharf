@@ -160,13 +160,60 @@ function injectPathsError(paths: string[]): string | null {
   return null;
 }
 
+const BARE_SECRET_RE = /^[A-Za-z0-9_-]+$/;
+const PURE_DIGITS_RE = /^[0-9]+$/;
+const VALID_VAR_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+const ACCOUNT_REF_RE =
+  /^account\.([a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?)\.(?:username|password)$/;
+
+function isSecretOrAccountRef(name: string): boolean {
+  return BARE_SECRET_RE.test(name) || ACCOUNT_REF_RE.test(name);
+}
+
+/** 与后端 parse_placeholder / validate_inject_text 对齐，跳过合法 JS 如 [[0]]。 */
+function hasForbiddenInjectPlaceholder(js: string): boolean {
+  if (js.includes("[[WHARF_") || js.includes("[[ACME_DNS_")) return true;
+  let rest = js;
+  while (true) {
+    const first = rest.indexOf("[[");
+    if (first < 0) return false;
+    const endRel = rest.slice(first + 2).indexOf("]]");
+    if (endRel < 0) return false;
+    const end = first + 2 + endRel;
+    const innerStart = first + 1;
+    const nested = rest.slice(innerStart, end).lastIndexOf("[[");
+    const start = nested >= 0 ? innerStart + nested : first;
+    const inner = rest.slice(start + 2, end);
+    rest = rest.slice(end + 2);
+
+    if (
+      inner.startsWith("@") ||
+      inner.startsWith("SELF_PORT:") ||
+      (inner.startsWith("var:") && VALID_VAR_RE.test(inner.slice(4)))
+    ) {
+      continue;
+    }
+    const colon = inner.indexOf(":");
+    if (colon < 0) {
+      if (PURE_DIGITS_RE.test(inner)) continue;
+      if (isSecretOrAccountRef(inner)) return true;
+      continue;
+    }
+    const prefix = inner.slice(0, colon);
+    const name = inner.slice(colon + 1);
+    if (prefix === "url" || prefix === "b64" || prefix === "json" || prefix === "FILE") {
+      return true;
+    }
+    if (BARE_SECRET_RE.test(prefix) && isSecretOrAccountRef(name)) {
+      return true;
+    }
+  }
+}
+
 function injectJsError(js: string): string | null {
   if (!js.trim()) return null;
   if (new TextEncoder().encode(js).length > 64 * 1024) return "脚本超过 64 KB";
-  if (
-    /\[\[(?:WHARF_|ACME_DNS_)/.test(js) ||
-    /\[\[(?:(?:url|b64|json|FILE):)?(?:[A-Za-z0-9_-]+|account\.[A-Za-z0-9_-]+\.(?:username|password))\]\]/.test(js)
-  ) {
+  if (hasForbiddenInjectPlaceholder(js)) {
     return "脚本不能包含密钥或应用账号占位符";
   }
   return null;
