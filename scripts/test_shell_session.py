@@ -25,10 +25,18 @@ class ShellSession(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.env = dict(os.environ, TMUX_TMPDIR=temp.name, TERM="xterm-256color")
         self.env.pop("TMUX", None)
-        self.addCleanup(subprocess.run, ["tmux", "-L", "wharf", "kill-server"],
-                        env=self.env, timeout=5, capture_output=True)
+        self.addCleanup(self.close, temp.name)
         self.login = (SRC / "host_shell.sh").read_text()
         self.name = "ai-test"
+
+    def close(self, folder):
+        subprocess.run(["tmux", "-L", "wharf", "kill-server"],
+                       env=self.env, timeout=5, capture_output=True)
+        # tmux 退出后，接收进程还会写完 end 再结束。等它们退出才能删除临时目录。
+        deadline = time.monotonic() + 10
+        while subprocess.run(["pgrep", "-f", folder], stdout=subprocess.DEVNULL).returncode == 0:
+            self.assertLess(time.monotonic(), deadline, "会话接收进程没有退出")
+            time.sleep(0.05)
 
     def call(self, action, **args):
         result = subprocess.run(
