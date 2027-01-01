@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 
 server, login, pipe = sys.argv[1:]
 request = json.load(sys.stdin)
@@ -55,14 +56,14 @@ def sessions():
 
 def start(name, user):
     # 复用交互终端的登录 shell、状态栏和 cgroup。
-    result = subprocess.run(["/bin/sh", "-c", login, "wharf", name, user, server, "ai"],
+    tag = secrets.token_hex(12)
+    result = subprocess.run(["/bin/sh", "-c", login, "wharf", name, user, server, "ai", tag],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=150)
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip().splitlines()
         fail("AgentFailed", detail[-1] if detail else "会话创建失败",
              "请检查服务器用户、tmux 和宿主机 cgroup")
     folder = root / name
-    tag = secrets.token_hex(12)
     try:
         folder.mkdir(mode=0o700)
         script = folder / "pipe.py"
@@ -89,9 +90,10 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX)
     rows = sessions()
     if action in ("list", "start"):
-        # 外部结束的会话在这里回收；退出后仍可用 read 取最后的输出。
+        # 给退出后的 read 留十分钟，同名重建在下面单独清理。
+        cutoff = time.time() - 600
         for path in root.glob("ai-*"):
-            if path.name not in rows:
+            if path.name not in rows and path.stat().st_mtime <= cutoff:
                 shutil.rmtree(path, ignore_errors=True)
     if action == "list":
         reply([dict(server=server, name=n, created=c, user=u, running=(root / n / "busy").exists())
@@ -104,6 +106,8 @@ def main():
     if action == "start":
         user = request.get("user") or "root"
         if name not in rows:
+            if folder.exists():
+                shutil.rmtree(folder)
             rows[name] = start(name, user)
         if rows[name][1] != user:
             fail("Conflict", "同名会话属于其他用户", "请换一个名字或指定创建时的用户")
@@ -114,7 +118,8 @@ def main():
         if action == "read" and (folder / "end").is_file():
             # 会话退出后不再有接收进程。
             state = json.loads((folder / "end").read_text())
-            reply(read_output(folder, request["since"], state))
+            with (folder / "output").open("rb") as log:
+                reply(read_output(log, request["since"], state))
         fail("NotFound", "会话不存在或已结束", "请用 wharf session start 创建会话")
     created, user, tag = rows[name]
     if not re.fullmatch("[0-9a-f]{24}", tag) or (action != "stop" and not (folder / tag).is_socket()):

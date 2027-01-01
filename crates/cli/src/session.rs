@@ -40,7 +40,7 @@ pub enum Command {
     /// 上次 run 或 read 返回的 cursor。
     #[arg(long, default_value_t = 0)]
     since: u64,
-    /// 最长等待秒数，默认立即返回。
+    /// 等到命令结束、未读输出达到 64 KiB 或等待超时。默认立即返回，最多等待 600 秒。
     #[arg(long, default_value_t = 0)]
     wait: u64,
   },
@@ -61,7 +61,8 @@ pub enum Command {
   },
   /// 结束会话及其中的程序，删除输出日志。
   Stop { server: String, name: String },
-  /// 列出会话。省略服务器时只查已在线、开启宿主机命令且有执行权限的机器。
+  /// 列出会话。指定服务器时返回会话数组。省略时只查在线、支持持续会话、开启宿主机命令且有执行权限的机器。
+  /// 跨服务器查询返回 sessions 和 errors 两个数组，errors 按服务器列出失败原因。
   List { server: Option<String> },
 }
 

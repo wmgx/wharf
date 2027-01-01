@@ -267,8 +267,7 @@ pub async fn open_host(
   wharf_api_types::session::validate_user(user)?;
   let login = HostLogin {
     user: user.to_owned(),
-    explicit: q.session.is_some()
-      && !(auth.human && q.session.as_deref() == Some("wharf")),
+    explicit: q.session.is_some(),
     session: q.session.unwrap_or_else(|| {
       if user == default {
         "wharf".into()

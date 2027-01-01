@@ -515,6 +515,15 @@ impl Hub {
       .is_some_and(|conn| conn.host_shell)
   }
 
+  pub fn supports_shell_sessions(&self, server: &str) -> bool {
+    lock(&self.conns).get(server).is_some_and(|conn| {
+      !conn.closed.is_cancelled()
+        && !conn.upgrade_only
+        && conn.host_shell
+        && conn.shell_sessions
+    })
+  }
+
   pub fn can_obs(&self, server: &str) -> bool {
     lock(&self.conns)
       .get(server)

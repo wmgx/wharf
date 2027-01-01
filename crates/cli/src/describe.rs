@@ -181,6 +181,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
     }
     match command.as_str() {
       "shell" => entry["service_perms"] = json!(["exec"]),
+      "session list" => {
+        entry["flag_variants"] = json!({
+          "<server>": {"returns": "server_shell_sessions"}
+        });
+      }
       "ssh setup" => {
         entry["flag_variants"] = json!({
           "--authorize": {"effect": "direct", "perms": ["read", "host"]}
@@ -808,6 +813,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "service files mv" => "file_mv",
     "service files mkdir" => "file_mkdir",
     "service sessions" => "service_session",
+    "session list" => "shell_session_list",
     "wait server" | "wait dns" | "wait cert" => "wait",
     "status" => "status",
     "brief" => "brief",

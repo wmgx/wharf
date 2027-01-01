@@ -303,7 +303,7 @@ impl HostShell {
     let out = self
       .quick(
         &format!(
-          "if tmux -u -L wharf has-session -t '={to}' 2>/dev/null; then echo exists; else tmux -u -L wharf rename-session -t '={session}' '{to}' 2>&1; fi"
+          "if tmux -u -L wharf has-session -t '={to}' 2>/dev/null; then echo exists; else tmux -u -L wharf rename-session -t '={session}' -- '{to}' 2>&1; fi"
         ),
         ctx,
       )
@@ -1198,6 +1198,7 @@ mod session_tests {
     assert!(validate_user("dev_1").is_ok());
     assert!(validate_user("dev;id").is_err());
     assert!(validate_session("wharf-3").is_ok());
+    assert!(validate_session("-bad").is_err());
     assert!(validate_session("a;rm -rf /").is_err());
     assert!(validate_session("").is_err());
   }

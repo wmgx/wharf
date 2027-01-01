@@ -33,7 +33,10 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
   entry=$(timeout 10 getent passwd "$user") || fail "找不到用户 $user，请检查服务器上的账号或改用 --root。"
   shell=${entry##*:}
   [ -x "$shell" ] || fail "用户 $user 的登录 shell 不可用，请检查 passwd。"
-  login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
+  login="exec su - $user"
+  if su --help 2>&1 | grep -q -- '--whitelist-environment'; then
+    login="exec su -w LANG,LC_ALL,LC_CTYPE - $user"
+  fi
   if [ "$(id -u)" != 0 ] && [ "$(id -un)" = "$user" ]; then
     home=${entry%:*}
     cd "${home##*:}" || exit 1
@@ -45,18 +48,15 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
     printf 'tmux 没装上，关掉页面后会话不会保留。\r\n'
     exec sh -c "$login"
   fi
-  color=$(printf %s "$server" | cksum | awk '{print 17+$1%30}')
+  first=$login
+  if [ "$mode" = ai ]; then
+    # 由外层等待登录 shell 退出，保留用户的 EXIT 陷阱和真实退出码。
+    first="( $login ); printf '\033]9;${5}X%d\007' \"\$?\""
+  fi
   # 服务端必须脱离临时容器的 cgroup。由已运行的服务端创建的后续窗口自然继承。
-  set -- tmux -u -L wharf -f /dev/null new-session -d -s "$session" "$login" \
-    ';' set-option -t "=$session:" default-command "$login" \
-    ';' set-option -t "=$session:" mouse on \
-    ';' set-option -t "=$session:" status-style "bg=colour$color,fg=white" \
-    ';' set-option -t "=$session:" status-left-length 90 \
-    ';' set-option -t "=$session:" status-left " $server · $user " \
-    ';' set-option -t "=$session:" status-right ' Ctrl-b d 离开 ' \
-    ';' set-option -s set-clipboard external \
-    ';' set-option -s 'terminal-features[99]' 'xterm*:clipboard' \
-    ';' set-option -t "=$session:" @wharf-user "$user"
+  set -- tmux -u -L wharf -f /dev/null new-session -d -P -F '#{session_id}' -s "$session" "$first" \
+    ';' set-option -t "=$session:" @wharf-user "$user" \
+    ';' set-option -t "=$session:" default-command "$login"
   if [ "$(id -u)" = 0 ]; then
     if [ -d /run/systemd/system ]; then
       set -- systemd-run --scope --quiet --collect "$@"
@@ -65,7 +65,19 @@ if ! tm has-session -t "=$session" 2>/dev/null; then
       set -- sh -c 'echo $$ > /sys/fs/cgroup/cgroup.procs && exec "$@"' sh "$@"
     fi
   fi
-  timeout 15 "$@" </dev/null || tm has-session -t "=$session" 2>/dev/null || fail '无法创建会话，请检查 tmux、登录 shell 和宿主机 cgroup。'
+  if ! created=$(timeout 15 "$@" </dev/null) || [ "$(owner)" != "$user" ]; then
+    # 同名竞争失败时没有新 ID，不能误删别人的会话。
+    [ -z "$created" ] || tm kill-session -t "$created" 2>/dev/null
+    fail '无法创建会话，请检查 tmux、登录 shell 和宿主机 cgroup。'
+  fi
+  color=$(printf %s "$server" | cksum | awk '{print 17+$1%30}')
+  tm set-option -t "$created" mouse on \
+    ';' set-option -t "$created" status-style "bg=colour$color,fg=white" \
+    ';' set-option -t "$created" status-left-length 90 \
+    ';' set-option -t "$created" status-left " $server · $user " \
+    ';' set-option -t "$created" status-right ' Ctrl-b d 离开 ' 2>/dev/null || :
+  tm set-option -s set-clipboard external 2>/dev/null || :
+  tm set-option -s 'terminal-features[99]' 'xterm*:clipboard' 2>/dev/null || :
 fi
 if [ "$mode" != attach ] && [ "$(owner)" != "$user" ]; then
   fail '同名会话属于其他用户，请换一个会话名。'

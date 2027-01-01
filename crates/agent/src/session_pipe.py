@@ -19,17 +19,15 @@ CAPACITY = 8 * 1024 * 1024
 LIMIT = 64 * 1024
 
 
-def read_output(folder, since, state):
+def read_output(log, since, state):
     end = state["cursor"]
     first = max(0, end - CAPACITY)
     pos = min(end, max(first, since))
     size = min(LIMIT, end - pos)
-    with (folder / "output").open("rb") as log:
-        log.seek(pos % CAPACITY)
-        data = log.read(size)
-        if len(data) < size:
-            log.seek(0)
-            data += log.read(size - len(data))
+    # stop 可能已经删掉目录。等待读取的请求继续使用原来的文件描述符。
+    data = os.pread(log.fileno(), size, pos % CAPACITY)
+    if len(data) < size:
+        data += os.pread(log.fileno(), size - len(data), 0)
     # 环首和单次返回的末尾都可能落在 UTF-8 字符中间。
     i = 0
     while i < len(data) and data[i] & 0xc0 == 0x80:
@@ -46,6 +44,71 @@ def error(code, message, hint):
     return dict(code=code, message=message, hint=hint)
 
 
+def command_script(nonce, command):
+    # 各 shell 都只在准备读下一条命令时报告状态。INT 只负责中断，不发结束帧。
+    # 临时名字带本次随机串，避免覆盖用户变量和函数。
+    script = r"""
+if [ -n "${BASH_VERSION-}" ]; then
+  _W_prompt=$(declare -p PROMPT_COMMAND 2>/dev/null) || _W_prompt=
+  _W_int=$(trap -p INT)
+  trap - INT
+  unset PROMPT_COMMAND
+  PROMPT_COMMAND='_W_rc=$?
+    unset PROMPT_COMMAND
+    eval -- "$_W_prompt"
+    eval -- "$_W_int"
+    unset _W_prompt _W_int
+    printf "\033]9;NONCEE%d\007" "$_W_rc"
+    unset _W_rc'
+elif [ -n "${ZSH_VERSION-}" ]; then
+  if typeset -f precmd >/dev/null; then functions -c precmd _W_saved; fi
+  _W_sp=$options[promptsp]
+  unsetopt promptsp
+  precmd() {
+    local _W_rc=${_W_interrupt:-$?}
+    unfunction precmd _W_run
+    if typeset -f _W_saved >/dev/null; then
+      functions -c _W_saved precmd
+      unfunction _W_saved
+    fi
+    if [ "$_W_sp" = on ]; then setopt promptsp; fi
+    unset _W_sp _W_interrupt
+    printf '\033]9;NONCEE%d\007' "$_W_rc"
+  }
+  _W_run() {
+    setopt localtraps
+    trap 'trap - INT; _W_interrupt=130; kill -INT $$' INT
+    eval -- "$1"
+  }
+else
+  # dash 没有提示符钩子。PS1 帧通知接收进程调用一次恢复函数，确认恢复后才交付结果。
+  _W_prompt=$PS1
+  _W_traps=$(trap)
+  trap 'trap - INT; _W_interrupt=130; kill -INT $$' INT
+  PS1="$(printf '\033]9;NONCEP')"'${_W_interrupt:-$?}'"$(printf '\007')"
+  _W_restore() {
+    PS1=$_W_prompt
+    trap - INT
+    eval " $_W_traps"
+    unset _W_prompt _W_traps _W_interrupt
+    unset -f _W_restore
+    printf '\033]9;NONCEE%d\007' "$1"
+  }
+fi
+printf '\033]9;NONCEB\007'
+if [ -n "${BASH_VERSION-}" ]; then
+  eval -- COMMAND_TEXT
+elif [ -n "${ZSH_VERSION-}" ]; then
+  _W_run COMMAND_TEXT
+else
+  # dash 会把 -- 当作命令名，改用前导空格保护以短横线开头的命令。
+  eval " " COMMAND_TEXT
+fi
+"""
+    return (script.replace("_W_", "_wharf_" + nonce + "_").replace("NONCE", nonce)
+            .replace("COMMAND_TEXT", shlex.quote(command)))
+
+
 class Pipe:
     def __init__(self, folder, pane, user, tag):
         self.base = folder.parent.parent
@@ -55,7 +118,7 @@ class Pipe:
         self.pane = pane
         self.tag = tag
         self.uid = pwd.getpwnam(user).pw_uid
-        self.log = (self.folder / "output").open("wb", buffering=0)
+        self.log = (self.folder / "output").open("w+b", buffering=0)
         self.cursor = 0
         self.code = None
         self.ended = False
@@ -64,6 +127,7 @@ class Pipe:
         self.pending = b""
         self.decoder = codecs.getincrementaldecoder("utf8")("replace")
         self.escape = ""
+        self.after_cr = False
         self.script = None
 
     def notify(self):
@@ -78,8 +142,14 @@ class Pipe:
         # 跨块识别 CSI、OSC、DCS 等控制序列；回车换行只保留换行。
         text = []
         for c in self.decoder.decode(data):
+            skip_lf = self.after_cr and c == "\n"
+            self.after_cr = c == "\r"
             if self.escape == "esc":
-                self.escape = "csi" if c == "[" else "str" if c in "]PX^_" else ""
+                self.escape = ("csi" if c == "[" else "str" if c in "]PX^_" else
+                               "intermediate" if " " <= c <= "/" else "")
+            elif self.escape == "intermediate":
+                if not " " <= c <= "/":
+                    self.escape = ""
             elif self.escape == "csi":
                 if "@" <= c <= "~":
                     self.escape = ""
@@ -92,7 +162,9 @@ class Pipe:
                 self.escape = "" if c == "\\" else "str"
             elif c == "\x1b":
                 self.escape = "esc"
-            elif c in "\n\t" or (c >= " " and not "\x7f" <= c <= "\x9f"):
+            elif c == "\r":
+                text.append("\n")
+            elif not skip_lf and (c in "\n\t" or (c >= " " and not "\x7f" <= c <= "\x9f")):
                 text.append(c)
         block = "".join(text).encode()
         if block:
@@ -135,14 +207,36 @@ class Pipe:
             self.remove_script()
         match = self.end.search(data)
         if match:
-            self.write(data[:match.start()])
-            self.finish(int(match[2]), match[1] == b"X")
+            if not self.restoring:
+                self.write(data[:match.start()])
+            if match[1] == b"P":
+                if not self.restoring:
+                    self.restoring = True
+                    self.restore_dash(int(match[3]))
+            elif match[2] == b"X":
+                # 等到 pane 关闭，再让调用方重建同名会话。
+                self.code = int(match[3])
+            else:
+                self.finish(int(match[3]))
         else:
             i = data.rfind(b"\x1b", max(0, len(data) - 48))
-            if i >= 0 and (self.prefix.startswith(data[i:]) or data[i:].startswith(self.prefix)):
+            if i >= 0 and any(p.startswith(data[i:]) or data[i:].startswith(p)
+                              for p in (self.prefix, self.exit_prefix)):
                 self.pending = data[i:]
                 data = data[:i]
-            self.write(data)
+            if not self.restoring:
+                self.write(data)
+
+    def restore_dash(self, code):
+        lock = os.open("..", os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if Path(self.tag).is_socket():
+                self.keys(f"{self.restore} {code}", "Enter")
+        except (OSError, subprocess.SubprocessError):
+            self.finish(None, True)
+        finally:
+            os.close(lock)
 
     def keys(self, *args, text=None):
         # 使用固定 pane，不跟随人切换窗口。内容通过 stdin 交给 tmux。
@@ -159,7 +253,12 @@ class Pipe:
         nonce = secrets.token_hex(16)
         self.prefix = b"\x1b]9;" + nonce.encode()
         self.begin = self.prefix + b"B\x07"
-        self.end = re.compile(re.escape(self.prefix) + rb"([EX])([0-9]{1,3})\x07")
+        self.exit_prefix = b"\x1b]9;" + self.tag.encode()
+        self.end = re.compile(b"(?:" + re.escape(self.prefix) + b"([EP])|" +
+                              re.escape(self.exit_prefix) + rb"(X))([0-9]{1,3})\x07")
+        self.restore = f"_wharf_{nonce}_restore"
+        self.restoring = False
+        self.after_cr = False
         self.pending = b""
         self.escape = ""
         self.decoder.reset()
@@ -167,14 +266,7 @@ class Pipe:
         self.code = None
         # 用当前 shell 的点命令加载。终端只输入一个短路径，不受规范模式行长、
         # zsh 粘贴编辑、历史展开和多行引号影响。命令文件只给登录用户读，打开即删。
-        prefix = r"\033]9;" + nonce
-        script = f"""printf '{prefix}B\\007'
-trap 'printf "{prefix}X%d\\007" "$?"' EXIT
-trap 'printf "{prefix}E130\\007"' INT
-eval {shlex.quote(command)}
-printf '{prefix}E%d\\007' "$?"
-trap - EXIT INT
-"""
+        script = command_script(nonce, command)
         try:
             (self.folder / "busy").touch()
             with tempfile.NamedTemporaryFile(dir=self.base, delete=False) as f:
@@ -187,6 +279,11 @@ trap - EXIT INT
         except Exception:
             self.finish(None)
             raise
+
+    async def wait_output(self, command, since):
+        while not command.done() and self.cursor - since < LIMIT:
+            await self.changed.wait()
+        return command.result() if command.done() else self.state()
 
     async def handle(self, req):
         action = req["action"]
@@ -211,13 +308,13 @@ trap - EXIT INT
                 state = self.state()
         else:
             since = req["since"]
-            if req["wait"] and self.command and self.cursor <= since:
-                try:
-                    await asyncio.wait_for(self.changed.wait(), req["wait"])
-                except asyncio.TimeoutError:
-                    pass
             state = self.state()
-        return read_output(self.folder, since, state)
+            if req["wait"] and self.command:
+                try:
+                    state = await asyncio.wait_for(self.wait_output(self.command, since), req["wait"])
+                except asyncio.TimeoutError:
+                    state = self.state()
+        return read_output(self.log, since, state)
 
     def send(self, req):
         if not self.command:

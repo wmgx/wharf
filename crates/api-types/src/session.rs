@@ -24,6 +24,7 @@ pub fn validate_user(user: &str) -> Result<(), ApiError> {
 
 pub fn validate_session(name: &str) -> Result<(), ApiError> {
   if !name.is_empty()
+    && !name.starts_with('-')
     && name.len() <= 64
     && name
       .bytes()
@@ -31,10 +32,9 @@ pub fn validate_session(name: &str) -> Result<(), ApiError> {
   {
     Ok(())
   } else {
-    Err(
-      ApiError::invalid("会话名不合法")
-        .with_hint("只能用字母、数字、_ 和 -，含前缀最长 64 字节"),
-    )
+    Err(ApiError::invalid("会话名不合法").with_hint(
+      "只能用字母、数字、_ 和 -，不能以 - 开头，含前缀最长 64 字节",
+    ))
   }
 }
 
@@ -136,4 +136,26 @@ impl Action {
       _ => 60,
     }
   }
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionInfo {
+  pub server: String,
+  pub name: String,
+  pub user: String,
+  /// 创建时间，Unix 秒。
+  pub created: i64,
+  pub running: bool,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct ListError {
+  pub server: String,
+  pub error: ApiError,
+}
+
+#[derive(Default, Serialize, schemars::JsonSchema)]
+pub struct ListResult {
+  pub sessions: Vec<SessionInfo>,
+  pub errors: Vec<ListError>,
 }

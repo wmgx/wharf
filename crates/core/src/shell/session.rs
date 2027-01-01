@@ -11,7 +11,10 @@ use axum::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
-  ApiError, ErrorCode, agent::AgentOp, session::Action, view::Perm,
+  ApiError, ErrorCode,
+  agent::AgentOp,
+  session::{Action, ListError, ListResult, SessionInfo},
+  view::Perm,
 };
 
 use super::{End, finish, start};
@@ -67,7 +70,7 @@ pub async fn list(
   State(s): State<Arc<AppState>>,
   auth: Auth,
   Extension(write): Extension<WriteAdmitted>,
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<ListResult> {
   auth.require(Perm::Exec)?;
   auth.require(Perm::Host)?;
   let snap = snapshot::load(&s.db).await?;
@@ -76,25 +79,36 @@ pub async fn list(
     .servers
     .keys()
     .filter(|name| {
-      s.hub.is_online(name) && authorize(&auth, &snap, name).is_ok()
+      s.hub.supports_shell_sessions(name)
+        && authorize(&auth, &snap, name).is_ok()
     })
     .map(|name| {
-      call(
+      let request = call(
         s.clone(),
         write.clone(),
         auth.name.clone(),
         name.clone(),
         Action::List,
-      )
+      );
+      async move { (name, request.await) }
     });
-  let mut rows = Vec::new();
-  for result in futures_util::future::join_all(requests).await {
-    let Value::Array(items) = result? else {
-      return Err(ApiError::internal("会话列表格式错误").into());
-    };
-    rows.extend(items);
+  let mut list = ListResult::default();
+  for (name, result) in futures_util::future::join_all(requests).await
+  {
+    match result.and_then(|data| {
+      serde_json::from_value::<Vec<SessionInfo>>(data).map_err(|_| {
+        ApiError::internal("会话列表格式错误")
+          .with_hint("请检查该服务器的 agent 版本")
+      })
+    }) {
+      Ok(items) => list.sessions.extend(items),
+      Err(error) => list.errors.push(ListError {
+        server: name.clone(),
+        error,
+      }),
+    }
   }
-  Ok(Json(rows))
+  Ok(Json(list))
 }
 
 async fn call(
