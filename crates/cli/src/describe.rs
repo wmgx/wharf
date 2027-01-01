@@ -180,6 +180,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       };
     }
     match command.as_str() {
+      "shell" => entry["service_perms"] = json!(["exec"]),
       "ssh setup" => {
         entry["flag_variants"] = json!({
           "--authorize": {"effect": "direct", "perms": ["read", "host"]}
@@ -1010,6 +1011,9 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
       if command["perms"]
         .as_array()
         .is_some_and(|perms| perms.iter().all(has))
+        || command["service_perms"]
+          .as_array()
+          .is_some_and(|perms| perms.iter().all(has))
         || command["action_perms"]["read"]
           .as_array()
           .is_some_and(|perms| perms.iter().all(has))

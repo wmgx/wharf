@@ -502,13 +502,19 @@ impl Client {
 
   /// 连接失败：多半是加密通道没建起来，附上原因。
   fn conn_error(&self, e: reqwest::Error) -> ApiError {
+    self.connection_error(e.without_url())
+  }
+
+  pub(crate) fn connection_error(
+    &self,
+    fallback: impl std::fmt::Display,
+  ) -> ApiError {
     let tunnel = self
       .tunnel_error
       .lock()
       .unwrap_or_else(|e| e.into_inner())
       .take();
-    let reason =
-      tunnel.unwrap_or_else(|| e.without_url().to_string());
+    let reason = tunnel.unwrap_or_else(|| fallback.to_string());
     ApiError::new(
       ErrorCode::AgentOffline,
       format!("无法连接控制面 {}：{reason}", self.base),
