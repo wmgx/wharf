@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, usePoll } from "@/api";
-import { CopyButton, ErrorNote } from "@/components/common";
+import { ago, CopyButton, ErrorNote } from "@/components/common";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Field } from "@/components/fields";
@@ -21,6 +21,8 @@ import { Switch } from "@/components/ui/switch";
 import { useStatus } from "@/status";
 import type {
   OidcView,
+  PasskeyDeleteResult,
+  PasskeyView,
   SsoUserCreateRequest,
   SsoUserRevokeResult,
   SsoUserTotpSetup,
@@ -71,6 +73,10 @@ export function SsoUsers({
   const [totpCode, setTotpCode] = useState("");
   const [totpBusy, setTotpBusy] = useState(false);
   const [totpErr, setTotpErr] = useState<unknown>(null);
+  const [pkTarget, setPkTarget] = useState<SsoUserView | null>(null);
+  const [pkRows, setPkRows] = useState<PasskeyView[]>([]);
+  const [pkBusy, setPkBusy] = useState(false);
+  const [pkErr, setPkErr] = useState<unknown>(null);
 
   useEffect(() => {
     if (addSignal > 0) {
@@ -254,6 +260,41 @@ export function SsoUsers({
     }
   };
 
+  const openPasskeys = async (u: SsoUserView) => {
+    setPkTarget(u);
+    setPkRows([]);
+    setPkErr(null);
+    setPkBusy(true);
+    try {
+      const items = await api.get<PasskeyView[]>(
+        `/api/sso/users/${encodeURIComponent(u.username)}/passkeys`,
+      );
+      setPkRows(items);
+    } catch (e) {
+      setPkErr(e);
+    } finally {
+      setPkBusy(false);
+    }
+  };
+
+  const removeUserPasskey = async (id: string) => {
+    if (!pkTarget) return;
+    setPkBusy(true);
+    setPkErr(null);
+    try {
+      const deleted = await api.del<PasskeyDeleteResult>(
+        `/api/sso/users/${encodeURIComponent(pkTarget.username)}/passkeys/${encodeURIComponent(id)}`,
+      );
+      toast.success(`已删除 ${pkTarget.username} 的通行密钥 ${deleted.name}`);
+      setPkRows((rows) => rows.filter((item) => item.id !== id));
+      refresh();
+    } catch (e) {
+      setPkErr(e);
+    } finally {
+      setPkBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-3">
       <ErrorNote error={error || failure} />
@@ -305,6 +346,9 @@ export function SsoUsers({
                   tone={u.totp_enabled ? "ok" : "idle"}
                   text={u.totp_enabled ? "2FA" : "未开 2FA"}
                 />
+                {u.passkey_count > 0 && (
+                  <StatusBadge tone="ok" text={`Passkey ${u.passkey_count}`} />
+                )}
               </div>
             ),
           },
@@ -342,6 +386,14 @@ export function SsoUsers({
                 </Button>
                 <Button type="button" variant="outline" size="xs" onClick={() => void openTotp(u)}>
                   2FA
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => void openPasskeys(u)}
+                >
+                  通行密钥
                 </Button>
                 <Button type="button" variant="outline" size="xs" onClick={() => void revokeUser(u.username)}>
                   踢下线
@@ -558,6 +610,54 @@ export function SsoUsers({
       >
         该账号的活跃会话和 OIDC 刷新令牌会立即失效。
       </ConfirmDialog>
+
+      <Dialog open={!!pkTarget} onOpenChange={(open) => !open && setPkTarget(null)}>
+        <DialogContent aria-describedby={undefined} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>通行密钥 · {pkTarget?.username}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <ErrorNote error={pkErr} />
+            {pkBusy && pkRows.length === 0 ? (
+              <div className="text-xs text-muted-foreground">加载中…</div>
+            ) : pkRows.length === 0 ? (
+              <div className="text-xs text-muted-foreground">暂无通行密钥</div>
+            ) : (
+              <div className="space-y-2">
+                {pkRows.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{p.name}</div>
+                      <div className="truncate font-mono text-xs text-muted-foreground">
+                        {p.rp_id} · 最近使用：
+                        {p.last_used_at == null ? "未使用" : ago(new Date(p.last_used_at).toISOString())}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="text-destructive shrink-0"
+                      disabled={pkBusy}
+                      onClick={() => void removeUserPasskey(p.id)}
+                    >
+                      删除
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setPkTarget(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -54,6 +54,13 @@ pub fn web_schema() -> Value {
   let _ =
     generator.subschema_for::<view::SsoUserTotpConfirmRequest>();
   let _ = generator.subschema_for::<view::SsoUserRevokeResult>();
+  let _ = generator.subschema_for::<view::PasskeyView>();
+  let _ =
+    generator.subschema_for::<view::PasskeyRegisterBeginRequest>();
+  let _ = generator.subschema_for::<view::PasskeyChallengeResponse>();
+  let _ = generator.subschema_for::<view::PasskeyRenameRequest>();
+  let _ = generator.subschema_for::<view::PasskeyDeleteRequest>();
+  let _ = generator.subschema_for::<view::PasskeyDeleteResult>();
   let _ = generator.subschema_for::<spec::PrivateNetwork>();
   let _ = generator.subschema_for::<view::CoreAddress>();
   let _ = generator.subschema_for::<view::CoreAddresses>();

@@ -48,6 +48,7 @@ use crate::{
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod passkeys;
 pub(crate) mod route_advanced;
 pub(crate) mod route_rules;
 

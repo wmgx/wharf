@@ -246,6 +246,11 @@ pub fn set_admin(
     .execute("DELETE FROM recovery_codes", [])
     .map_err(sql_err)?;
   conn.execute("DELETE FROM sessions", []).map_err(sql_err)?;
+  crate::passkey::delete_admin_on(conn)?;
+  crate::passkey::clear_owner_challenges(
+    crate::passkey::OwnerKind::Admin,
+    crate::passkey::ADMIN_OWNER_KEY,
+  );
   Ok(())
 }
 
@@ -457,7 +462,7 @@ pub(crate) async fn verify_browser_login(
 }
 
 /// 新建会话，返回带 Set-Cookie 的响应。
-async fn start_session(
+pub(crate) async fn start_session(
   state: &AppState,
   peer: IpAddr,
   headers: &HeaderMap,
@@ -734,6 +739,7 @@ pub async fn logout(
   }
   if let Some(id) = cookie_value(&headers) {
     let hash = hash_token(id);
+    crate::passkey::clear_session_challenges(&hash);
     s.db
       .call(move |c| {
         c.execute(

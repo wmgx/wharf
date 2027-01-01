@@ -202,6 +202,9 @@ pub enum SsoUserCmd {
     #[arg(long)]
     disable: bool,
   },
+  /// 查看或应急删除普通登录账号的通行密钥（Passkey）。
+  #[command(subcommand)]
+  Passkey(crate::commands::passkeys::SsoUserPasskeyCmd),
 }
 
 #[derive(Args, Default)]
@@ -922,8 +925,13 @@ pub async fn run_user(
         for u in items {
           let state = if u.enabled { "正常" } else { "已停用" };
           let totp = if u.totp_enabled { "2FA" } else { "无2FA" };
+          let pk = if u.passkey_count > 0 {
+            format!("\tPasskey:{}", u.passkey_count)
+          } else {
+            String::new()
+          };
           println!(
-            "{}\t{state}\t{totp}\tOIDC:{}\t门禁:{}\t会话:{}",
+            "{}\t{state}\t{totp}{pk}\tOIDC:{}\t门禁:{}\t会话:{}",
             u.username,
             u.allowed_oidc_clients.len(),
             u.allowed_routes.len(),
@@ -1169,6 +1177,9 @@ pub async fn run_user(
         )
         .into(),
       )
+    }
+    SsoUserCmd::Passkey(sub) => {
+      crate::commands::passkeys::run(c, sub, j).await
     }
   }
 }

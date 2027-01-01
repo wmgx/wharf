@@ -3311,6 +3311,57 @@ export interface PackageUpdate {
 }
 
 /**
+ * WebAuthn 注册或登录开始接口返回的一次性挑战与浏览器选项。
+ */
+export interface PasskeyChallengeResponse {
+  challenge_id: string;
+  options: unknown;
+}
+
+/**
+ * `POST /api/passkeys/{id}/delete` 删除通行密钥的请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+ */
+export interface PasskeyDeleteRequest {
+  code?: string;
+  password: string;
+}
+
+/**
+ * 删除通行密钥的返回值。
+ */
+export interface PasskeyDeleteResult {
+  id: string;
+  name: string;
+}
+
+/**
+ * `POST /api/passkeys/register/begin` 请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+ */
+export interface PasskeyRegisterBeginRequest {
+  code?: string;
+  name: string;
+  password: string;
+}
+
+/**
+ * `PUT /api/passkeys/{id}` 重命名通行密钥的请求体。
+ */
+export interface PasskeyRenameRequest {
+  name: string;
+}
+
+/**
+ * 已注册的通行密钥（Passkey）元数据；只含公开标识与时间，不含私钥或密钥材料。
+ */
+export interface PasskeyView {
+  created_at: number;
+  id: string;
+  last_used_at?: number | null;
+  name: string;
+  rp_id: string;
+}
+
+/**
  * 子路径跳转规则。只支持 caddy 网关。
  */
 export interface PathRedirect {
@@ -5128,6 +5179,10 @@ export interface SsoUserView {
   display_name?: string;
   email?: string | null;
   enabled: boolean;
+  /**
+   * 已注册的通行密钥数量。
+   */
+  passkey_count: number;
   sub: string;
   /**
    * 是否已开启两步验证（TOTP）。

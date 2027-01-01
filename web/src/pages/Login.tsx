@@ -6,7 +6,9 @@ import { Field } from "@/components/fields";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { formatPasskeyError, getPasskeyAssertion, passkeySupported } from "@/lib/passkey";
 import * as vault from "@/lib/vault";
+import type { PasskeyChallengeResponse } from "@/types.gen";
 
 /**
  * 登录页。两种情况：
@@ -30,10 +32,16 @@ export function Login({ session, onDone }: { session: Session; onDone: (s: Sessi
 function CredentialsForm({ mode, onDone: finish }: { mode: "login" | "setup"; onDone: (s: Session) => void }) {
   const onDone = (session: Session) => {
     const next = new URLSearchParams(window.location.search).get("next");
-    if (next?.startsWith("/gate/login?") || next?.startsWith("/oidc/authorize?")) window.location.assign(next);
+    const validNext =
+      !!next &&
+      (next.startsWith("/gate/login?") || next.startsWith("/oidc/authorize?")) &&
+      !next.startsWith("//") &&
+      !next.includes("\\");
+    if (validNext) window.location.assign(next);
     else finish(session);
   };
   const setup = mode === "setup";
+  const canPasskey = !setup && passkeySupported();
   const [username, setUsername] = useState(setup ? "admin" : "");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
@@ -43,11 +51,30 @@ function CredentialsForm({ mode, onDone: finish }: { mode: "login" | "setup"; on
   const [factor, setFactor] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [stale, setStale] = useState<{ session: Session; password: string } | null>(null);
 
   const mismatch = setup && !!again && again !== password;
   const tooShort = setup && !!password && password.length < 8;
   const ready = (!second || !!factor.trim()) && !!username.trim() && !!password && (!setup || (password === again && !tooShort && !!code.trim()));
+
+  const loginWithPasskey = async () => {
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      const started = await api.post<PasskeyChallengeResponse>("/api/passkey/login/begin", {});
+      const credential = await getPasskeyAssertion(started.options);
+      const session = await api.post<Session>("/api/passkey/login/finish", {
+        challenge_id: started.challenge_id,
+        credential,
+      });
+      onDone(session);
+    } catch (err) {
+      setError(formatPasskeyError(err));
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,9 +142,20 @@ function CredentialsForm({ mode, onDone: finish }: { mode: "login" | "setup"; on
             <Button type="button" variant="link" onClick={() => { setRecovery(!recovery); setFactor(""); }}>{recovery ? "用验证码" : "用恢复码"}</Button>
           </>}
           <ErrorNote error={error} />
-          <Button type="submit" className="w-full" disabled={!ready || busy}>
+          <Button type="submit" className="w-full" disabled={!ready || busy || passkeyBusy}>
             {busy ? "请稍候…" : setup ? "设置并进入" : "登录"}
           </Button>
+          {canPasskey && !second && (
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              disabled={busy || passkeyBusy}
+              onClick={() => void loginWithPasskey()}
+            >
+              {passkeyBusy ? "请稍候…" : "使用通行密钥登录"}
+            </Button>
+          )}
         </form>
       </CardContent>
     </Card>

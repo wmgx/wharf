@@ -188,7 +188,13 @@ pub async fn layer(
   let status = resp.status().as_u16();
   let rejected = matches!(status, 401 | 403)
     && path.starts_with("/api/")
-    && !matches!(path.as_str(), "/api/login" | "/api/setup");
+    && !matches!(
+      path.as_str(),
+      "/api/login"
+        | "/api/setup"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
+    );
   if state.core_move.frozen() {
     return resp;
   }
@@ -300,7 +306,14 @@ fn percent_decode(s: &str) -> Option<String> {
 
 pub fn should_record(method: &Method, path: &str) -> bool {
   if !path.starts_with("/api/")
-    || matches!(path, "/api/login" | "/api/logout" | "/api/setup")
+    || matches!(
+      path,
+      "/api/login"
+        | "/api/logout"
+        | "/api/setup"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
+    )
   {
     return false;
   }
