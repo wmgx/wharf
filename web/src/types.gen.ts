@@ -3311,6 +3311,57 @@ export interface PackageUpdate {
 }
 
 /**
+ * WebAuthn 注册或登录开始接口返回的一次性挑战与浏览器选项。
+ */
+export interface PasskeyChallengeResponse {
+  challenge_id: string;
+  options: unknown;
+}
+
+/**
+ * `POST /api/passkeys/{id}/delete` 删除通行密钥的请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+ */
+export interface PasskeyDeleteRequest {
+  code?: string;
+  password: string;
+}
+
+/**
+ * 删除通行密钥的返回值。
+ */
+export interface PasskeyDeleteResult {
+  id: string;
+  name: string;
+}
+
+/**
+ * `POST /api/passkeys/register/begin` 请求体（须先重新验证登录密码，启用 TOTP 时须同时提供验证码）。
+ */
+export interface PasskeyRegisterBeginRequest {
+  code?: string;
+  name: string;
+  password: string;
+}
+
+/**
+ * `PUT /api/passkeys/{id}` 重命名通行密钥的请求体。
+ */
+export interface PasskeyRenameRequest {
+  name: string;
+}
+
+/**
+ * 已注册的通行密钥（Passkey）元数据；只含公开标识与时间，不含私钥或密钥材料。
+ */
+export interface PasskeyView {
+  created_at: number;
+  id: string;
+  last_used_at?: number | null;
+  name: string;
+  rp_id: string;
+}
+
+/**
  * 子路径跳转规则。只支持 caddy 网关。
  */
 export interface PathRedirect {
@@ -3821,6 +3872,214 @@ export interface RouteDiagnosis {
 }
 
 export type RouteDnsMode = "auto" | "manual";
+
+/**
+ * 最终去向结构化描述。
+ */
+export interface RouteExplainDestination {
+  /**
+   * 外部备用上游列表（`upstream_backups`）。
+   */
+  backup_upstreams?: string[];
+  /**
+   * 预期 HTTP 状态码（转发上游或断开连接时为空）。
+   */
+  http_status?: number | null;
+  kind: RouteExplainOutcomeKind;
+  /**
+   * 网关到上游的链路方式（`local`、`direct`、`tunnel` 或 `external`）。
+   */
+  link?: string | null;
+  /**
+   * 命中服务时对应的端口名。
+   */
+  port?: string | null;
+  /**
+   * 跳转是否保留原始查询参数（不回显参数值）。
+   */
+  preserves_query?: boolean;
+  /**
+   * 命中服务时对应的服务名。
+   */
+  service?: string | null;
+  /**
+   * 最终目标（上游地址、跳转地址、服务名或边缘应用名）。
+   */
+  target?: string | null;
+  /**
+   * 回源 Host 覆写（`paths[].upstream_host`）。
+   */
+  upstream_host?: string | null;
+  /**
+   * 发往上游的最终路径（经 `strip_prefix` 或 `rewrite` 改写后）。
+   */
+  upstream_path?: string | null;
+  /**
+   * 上游传输协议（`http`/`https`/`h2c`/`grpc`/`grpcs`）。
+   */
+  upstream_protocol?: string | null;
+}
+
+/**
+ * 入口主备状态摘要。
+ */
+export interface RouteExplainFailover {
+  active_gateway: string;
+  backup_gateway?: string | null;
+  failover_minutes?: number | null;
+  on_backup?: boolean;
+  pinned?: string | null;
+  primary_gateway: string;
+}
+
+/**
+ * 单条模拟请求头（仅用于控制面内存中推演，不写日志，响应不回显敏感头值）。
+ */
+export interface RouteExplainHeader {
+  name: string;
+  value: string;
+}
+
+/**
+ * 推演后的脱敏请求摘要（不含查询参数和请求头明文值）。
+ */
+export interface RouteExplainInput {
+  has_query?: boolean;
+  /**
+   * 已提供的请求头名称（不回显头值，避免泄露敏感凭据）。
+   */
+  header_names?: string[];
+  hostname: string;
+  ip?: string | null;
+  method: string;
+  path: string;
+  scheme: string;
+}
+
+/**
+ * 转发或响应阶段的非终止规则说明（不改变路由去向，但在请求/响应阶段生效）。
+ */
+export interface RouteExplainModifier {
+  detail: string;
+  fields?: string[];
+  rule: string;
+}
+
+/**
+ * 推演结论类别。
+ */
+export type RouteExplainOutcomeKind = "upstream" | "redirect" | "respond" | "abort" | "auth_required" | "edge" | "unknown";
+
+/**
+ * `POST /api/routes/explain` 请求体。
+ */
+export interface RouteExplainRequest {
+  /**
+   * 模拟来源请求头，可传多项。
+   */
+  headers?: RouteExplainHeader[];
+  /**
+   * 模拟来源 IP（IPv4 或 IPv6）。
+   */
+  ip?: string | null;
+  /**
+   * HTTP 方法，默认 `GET`。
+   */
+  method?: string | null;
+  /**
+   * 要推演的完整 URL 或 `域名/路径`，例如 `https://app.example.test/api/v1`。
+   */
+  url: string;
+}
+
+/**
+ * 单步规则的判定结果。
+ */
+export type RouteExplainStatus = "hit" | "miss" | "unknown";
+
+/**
+ * 按真实渲染顺序排列的单条规则解释。
+ */
+export interface RouteExplainStep {
+  /**
+   * 本步判断说明（已脱敏，不含敏感头值或查询参数）。
+   */
+  detail: string;
+  /**
+   * 对应的 `RouteSpec` 或网关配置字段名。
+   */
+  fields?: string[];
+  /**
+   * 命中后返回的状态码（如 403/404/405/410/503/301/302/204/200）。
+   */
+  http_status?: number | null;
+  /**
+   * 人类可读的阶段标题。
+   */
+  label: string;
+  /**
+   * 稳定规则标识（与渲染阶段绑定）。
+   */
+  rule: string;
+  /**
+   * 命中、未命中或无法判断。
+   */
+  status: RouteExplainStatus;
+  /**
+   * 命中子路径重写或跳转后的目标路径/地址。
+   */
+  target?: string | null;
+  /**
+   * 命中本步后是否终止后续规则。
+   */
+  terminal?: boolean;
+}
+
+/**
+ * `POST /api/routes/explain` 响应。
+ */
+export interface RouteExplainView {
+  /**
+   * 一行结论。
+   */
+  conclusion: string;
+  /**
+   * 最终去向结构化结果。
+   */
+  destination: RouteExplainDestination;
+  /**
+   * 入口主备状态（经过网关的路由提供）。
+   */
+  failover?: RouteExplainFailover | null;
+  /**
+   * 实际承接请求的网关名（边缘应用时为空）。
+   */
+  gateway?: string | null;
+  /**
+   * 网关类型（`caddy`、`cloudflare_tunnel` 或 `edge`）。
+   */
+  gateway_kind: string;
+  /**
+   * 是否存在无法静态判断的前置或运行时步骤。
+   */
+  has_unknown?: boolean;
+  /**
+   * 命中的路由域名（精确域名或 `*.zone` 泛域名）。
+   */
+  matched_route: string;
+  /**
+   * 转发或响应阶段附加的非终止改写。
+   */
+  modifiers?: RouteExplainModifier[];
+  /**
+   * 脱敏后的输入请求。
+   */
+  request: RouteExplainInput;
+  /**
+   * 按真实渲染/执行顺序排列的各规则判定步骤。
+   */
+  steps: RouteExplainStep[];
+}
 
 export interface RouteFailoverRequest {
   force: boolean;
@@ -5128,6 +5387,10 @@ export interface SsoUserView {
   display_name?: string;
   email?: string | null;
   enabled: boolean;
+  /**
+   * 已注册的通行密钥数量。
+   */
+  passkey_count: number;
   sub: string;
   /**
    * 是否已开启两步验证（TOTP）。

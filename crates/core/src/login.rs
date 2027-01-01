@@ -17,7 +17,7 @@ use axum::{
   http::{HeaderMap, Method, header},
   response::{AppendHeaders, IntoResponse, Response},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use wharf_api_types::{ApiError, ErrorCode};
 
@@ -246,6 +246,11 @@ pub fn set_admin(
     .execute("DELETE FROM recovery_codes", [])
     .map_err(sql_err)?;
   conn.execute("DELETE FROM sessions", []).map_err(sql_err)?;
+  crate::passkey::delete_admin_on(conn)?;
+  crate::passkey::clear_owner_challenges(
+    crate::passkey::OwnerKind::Admin,
+    crate::passkey::ADMIN_OWNER_KEY,
+  );
   Ok(())
 }
 
@@ -327,33 +332,43 @@ pub async fn show(
   }))
 }
 
+pub(crate) fn insert_session_on(
+  c: &Connection,
+  source: &str,
+  secure: &'static str,
+  now: i64,
+) -> Result<String, ApiError> {
+  let id = new_token();
+  let hash = hash_token(&id);
+  let expires = now + SESSION_TTL.as_millis() as i64;
+  c.execute(
+    "DELETE FROM sessions WHERE expires_at <= ?1",
+    params![now],
+  )
+  .map_err(sql_err)?;
+  c.execute(
+    "INSERT INTO sessions (hash, created_at, expires_at, source, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?2)",
+    params![hash, now, expires, source],
+  )
+  .map_err(sql_err)?;
+  Ok(format!(
+    "{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+    SESSION_TTL.as_secs(),
+  ))
+}
+
 pub(crate) async fn create_session_cookie(
   state: &AppState,
   peer: IpAddr,
   headers: &HeaderMap,
   source: String,
 ) -> Result<String, ApiError> {
-  let id = new_token();
-  let hash = hash_token(&id);
+  let secure = secure_attr(peer, headers);
   let now = now_ms();
-  let expires = now + SESSION_TTL.as_millis() as i64;
   state
     .db
-    .call(move |c| {
-      c.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
-        .map_err(sql_err)?;
-      c.execute(
-        "INSERT INTO sessions (hash, created_at, expires_at, source, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?2)",
-        params![hash, now, expires, source],
-      )
-      .map_err(sql_err)
-    })
-    .await?;
-  Ok(format!(
-    "{COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-    SESSION_TTL.as_secs(),
-    secure_attr(peer, headers),
-  ))
+    .call(move |c| insert_session_on(c, &source, secure, now))
+    .await
 }
 
 /// 供控制面原生表单登录（如 `/device-auth/login`）复用账号密码 + TOTP 校验并签发会话 Cookie。
@@ -456,8 +471,25 @@ pub(crate) async fn verify_browser_login(
   create_session_cookie(s, peer, headers, source(peer, headers)).await
 }
 
+pub(crate) fn session_response(
+  username: String,
+  cookie: String,
+) -> Response {
+  (
+    AppendHeaders([(header::SET_COOKIE, cookie)]),
+    Json(SessionView {
+      username: Some(username),
+      totp_required: false,
+      setup_needed: false,
+      setup_open: false,
+      core_key: None,
+    }),
+  )
+    .into_response()
+}
+
 /// 新建会话，返回带 Set-Cookie 的响应。
-async fn start_session(
+pub(crate) async fn start_session(
   state: &AppState,
   peer: IpAddr,
   headers: &HeaderMap,
@@ -466,19 +498,7 @@ async fn start_session(
 ) -> Result<Response, AppError> {
   let cookie =
     create_session_cookie(state, peer, headers, source).await?;
-  Ok(
-    (
-      AppendHeaders([(header::SET_COOKIE, cookie)]),
-      Json(SessionView {
-        username: Some(username),
-        totp_required: false,
-        setup_needed: false,
-        setup_open: false,
-        core_key: None,
-      }),
-    )
-      .into_response(),
-  )
+  Ok(session_response(username, cookie))
 }
 
 /// `POST /api/setup`：首次设置管理员账号，设置完直接登录。
@@ -734,6 +754,7 @@ pub async fn logout(
   }
   if let Some(id) = cookie_value(&headers) {
     let hash = hash_token(id);
+    crate::passkey::clear_session_challenges(&hash);
     s.db
       .call(move |c| {
         c.execute(
@@ -781,7 +802,7 @@ pub fn reset_password(
   crate::gate::revocations::reset_admin(&conn, &username, &hash)
     .map_err(|e| anyhow::anyhow!(e.message))?;
   println!(
-    "已重置管理员 {username} 的密码，两步验证已关闭，所有页面会话已退出"
+    "已重置管理员 {username} 的密码，两步验证已关闭，通行密钥已清空，所有页面会话已退出"
   );
   Ok(())
 }

@@ -23,6 +23,13 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("plan_note", schema_for!(plan::PlanNote)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
+    (
+      "wharf_manifest",
+      schema_for!(crate::commands::up::WharfManifest),
+    ),
+    ("up_preview", schema_for!(crate::commands::up::UpPreview)),
+    ("up_run", schema_for!(crate::commands::up::UpRun)),
+    ("up_init", schema_for!(crate::commands::up::UpInitResult)),
     ("run", schema_for!(plan::Run)),
     ("status", schema_for!(view::Status)),
     ("summary", schema_for!(view::SummaryView)),
@@ -171,6 +178,10 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ),
     ("gateway_view", schema_for!(view::GatewayView)),
     ("route_view", schema_for!(view::RouteView)),
+    (
+      "route_explain",
+      schema_for!(wharf_api_types::route_explain::RouteExplainView),
+    ),
     ("ip_ban", schema_for!(view::IpBanView)),
     ("ip_ban_created", schema_for!(view::IpBanCreateResult)),
     ("allow_lease", schema_for!(view::AllowLeaseView)),
@@ -316,6 +327,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("sso_test_all", schema_for!(view::SsoTestAllResult)),
     ("sso_keys", schema_for!(view::SsoKeysStatusView)),
     ("sso_rotate_keys", schema_for!(view::SsoRotateKeysResult)),
+    ("passkeys", schema_for!(Vec<view::PasskeyView>)),
+    ("passkey_delete", schema_for!(view::PasskeyDeleteResult)),
     ("timeline", schema_for!(view::Timeline)),
     ("pull_code", schema_for!(crate::deploy::PullCodeResult)),
     ("deploy_hook", schema_for!(view::DeployHookView)),
@@ -390,6 +403,14 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     (
       "undo_list",
       schema_for!(Vec<wharf_api_types::exec_guard::UndoStatusView>),
+    ),
+    (
+      "config_diff",
+      schema_for!(wharf_api_types::diff::ConfigDiffView),
+    ),
+    (
+      "service_file_diff",
+      schema_for!(wharf_api_types::diff::ServiceFileDiffView),
     ),
     (
       "lock_queue",
