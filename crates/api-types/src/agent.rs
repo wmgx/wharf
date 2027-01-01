@@ -129,6 +129,9 @@ pub enum AgentMsg {
     /// 是否支持宿主机终端和命令执行。旧 agent 缺省为不支持。
     #[serde(default)]
     host_shell: bool,
+    /// 宿主机登录用户、独立 tmux 服务端和 AI 会话。
+    #[serde(default)]
+    shell_sessions: bool,
     #[serde(default)]
     runtime_v2: bool,
     #[serde(default)]
@@ -852,12 +855,10 @@ pub enum AgentOp {
   /// 在 project 的容器里开一个 shell。输出作为进度推送（base64），
   /// 输入经 [CoreMsg::Input] 送进来；shell 退出时结束，结果是退出码。
   Terminal(TerminalJob),
-  /// 在宿主机命名空间里开一个 root shell。输入输出与 [AgentOp::Terminal] 相同。
+  /// 在宿主机命名空间里开一个登录 shell。输入输出与 [AgentOp::Terminal] 相同。
   HostTerminal {
     size: TerminalSize,
-    /// 接上哪个 tmux 会话；不填是默认会话 `wharf`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    session: Option<String>,
+    login: HostLogin,
   },
   /// 转发一条 TCP 连接：连上目标后，收到的字节作为进度（base64）推回，
   /// 经 [CoreMsg::Input] 送进来的字节写给目标。任一方关闭就结束，结果是转发的字节数。
@@ -885,6 +886,8 @@ pub enum AgentOp {
   },
   /// 在宿主机命名空间里执行一次命令。结果是 [HostExecOutcome]。
   HostExec(HostExecJob),
+  /// 在宿主机的持续会话中操作。
+  ShellSession(crate::session::Action),
   ServiceExec(ServiceExecJob),
   /// 定时任务：在服务容器里执行命令，或跑一次性容器。结果是 [TaskRunResult]。
   TaskRun(TaskRunJob),
@@ -1453,6 +1456,13 @@ pub struct ForwardJob {
   /// 控制面下发的初始发送窗口（块数）；旧控制面省略时 agent 不限流。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub window: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostLogin {
+  pub user: String,
+  pub session: String,
+  pub explicit: bool,
 }
 
 /// 宿主机上的一个 tmux 会话。
