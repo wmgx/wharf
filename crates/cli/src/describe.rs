@@ -180,7 +180,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       };
     }
     match command.as_str() {
-      "account connect gcp" => {
+      "account connect gcp" | "account connect aliyun" => {
         entry["flag_variants"] = json!({
           "--wait": {"effect": "direct", "perms": ["admin"], "returns": "cloud_connected"}
         });
@@ -566,6 +566,8 @@ fn effect(
     "server cloud list"
     | "server cloud options"
     | "account connect gcp"
+    | "account connect aliyun"
+    | "account check"
     | "account level"
     | "account revoke-command" => {
       return ("read", &["admin"]);
@@ -887,6 +889,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "edge quota" => "edge_quota",
     "account list" => "account",
     "account connect gcp" => "cloud_connect_command",
+    "account connect aliyun" => "aliyun_connect_command",
+    "account check" => "cloud_check",
     "account revoke-command" => "cloud_shell_command",
     "account level" => "cloud_level",
     "secret list" | "secret unused" => "secret",
@@ -970,7 +974,11 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
         ["var" | "dns" | "registry" | "pubsvc", ..]
           | [
             "account",
-            "connect" | "level" | "revoke-command" | "rename",
+            "connect"
+              | "check"
+              | "level"
+              | "revoke-command"
+              | "rename",
             ..
           ]
           | ["server", "cloud", ..]
