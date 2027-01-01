@@ -261,6 +261,15 @@ pub(super) fn multiline_field_diff(
   }
 }
 
+fn clip_bytes(raw: &str) -> (&str, bool) {
+  if raw.len() <= MAX_FILE_BYTES {
+    (raw, false)
+  } else {
+    let end = raw.floor_char_boundary(MAX_FILE_BYTES);
+    (&raw[..end], true)
+  }
+}
+
 /// 生成标准统一 diff（`---` / `+++` / `@@ -a,b +c,d @@`），带脱敏、隐藏变更标注与大小上限。
 fn unified_file_diff(
   path: &str,
@@ -275,14 +284,6 @@ fn unified_file_diff(
   let mut truncated = false;
   let mut reasons = Vec::new();
 
-  let clip_bytes = |raw: &str| -> (&str, bool) {
-    if raw.len() <= MAX_FILE_BYTES {
-      (raw, false)
-    } else {
-      let end = raw.floor_char_boundary(MAX_FILE_BYTES);
-      (&raw[..end], true)
-    }
-  };
   let (old_clipped, old_byte_trunc) = clip_bytes(old_raw);
   let (new_clipped, new_byte_trunc) = clip_bytes(new_raw);
   if old_byte_trunc || new_byte_trunc {
