@@ -838,7 +838,7 @@ async fn scoped_token_cannot_hijack_or_probe_hidden_routes_via_up_plan()
 ///    name: "demo-api", spec == existing_view.spec, no_defaults: false, adopt: None, pins: None,
 ///    commit: None, migrate: None }, UpsertRoute { spec == existing_route.spec, basic_auth: None,
 ///    sso_account: None }]`。
-/// 2. 本测试使用与 CLI 侧完全一致的服务与路由配置，先经 `make_plan_inner`（`no_defaults = false`）
+/// 2. 本测试使用与 CLI 侧一致的服务与路由配置（不含需要 agent 在线的时区），先经 `make_plan_inner`（`no_defaults = false`）
 ///    落库（触发真实服务默认值与 `frozen_defaults`），再从 `snapshot::load` 读回线上 `ServiceSpec`
 ///    与 `RouteSpec`（即 `GET /api/services/{name}` 与 `GET /api/routes` 返回给 CLI 的精确结构），
 ///    组装上述等价 `PlanRequest` 再次送入 `make_plan_inner`，断言 `plan.items`、`writes`、`steps` 全部为空。
@@ -898,8 +898,7 @@ async fn reverse_generated_up_request_produces_zero_plan_items() {
           },
           "volumes": [{ "name": "data", "target": "/data" }],
           "limits": { "memory_mb": 512 },
-          "tags": ["web"],
-          "timezone": "Asia/Shanghai"
+          "tags": ["web"]
         }))
         .unwrap();
       let initial_route: wharf_api_types::spec::RouteSpec =
