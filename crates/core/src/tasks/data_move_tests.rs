@@ -550,7 +550,7 @@ async fn task_move_failure_paths_old_agent_confirm_busy_rsync_fail_and_stale()
 
 #[tokio::test]
 async fn task_move_plan_redacts_hook_token() {
-  let state = test_state().await;
+  let state = test_state();
   let auth = admin_auth();
   seed_servers_and_script_task(&state, "move-hook", "s1").await;
   let secret = "secret-hook-token-0123456789abcdef";
@@ -636,7 +636,7 @@ async fn task_move_plan_redacts_hook_token() {
 
 #[tokio::test]
 async fn stale_spec_trigger_after_move_runs_on_new_server() {
-  let state = test_state().await;
+  let state = test_state();
   let auth = admin_auth();
   seed_servers_and_script_task(&state, "move-race", "s1").await;
   let stale_spec: TaskSpec = state
