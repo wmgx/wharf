@@ -150,9 +150,11 @@ async fn independent_deployment_still_blocks_undo() {
   let state = setup(false).await;
   let a = deploy(&state, "nginx:1").await;
   wait(&state, &a, RunStatus::Succeeded).await;
-  state.hub.mock_agent("s1", false, |op| {
-    assert!(matches!(op, AgentOp::ProjectUp(_)));
-    Ok(deployed("nginx:1", "c"))
+  // 上一次执行结束后的状态刷新在后台进行，可能落到这里。
+  state.hub.mock_agent("s1", false, |op| match op {
+    AgentOp::ProjectStatus { .. } => Ok(json!([])),
+    AgentOp::ProjectUp(_) => Ok(deployed("nginx:1", "c")),
+    _ => panic!("意外的 agent 请求"),
   });
   let task = crate::apply::start_task_by(
     state.clone(),
