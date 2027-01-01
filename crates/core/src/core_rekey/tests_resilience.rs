@@ -90,7 +90,8 @@ async fn handler_cancelled_mid_rekey_finishes_and_holds_gate_until_done()
     tc.state
       .locks
       .acquire(LockSpec::CoreBackup, "并发备份")
-      .unwrap_err()
+      .err()
+      .unwrap()
       .code,
     ErrorCode::Busy
   );
