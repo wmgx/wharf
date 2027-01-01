@@ -3,13 +3,18 @@
 //! 优先复用现有的 `undo_records`、`deployments`、`runs`、`plans` 和 `resources` 时间戳还原历史，
 //! 不新建全量快照表；历史不足以还原的对象明确标为 `no_history`，绝不把缺数据当作无变化。
 
+mod anchor;
 pub(crate) mod file_diff;
 mod history;
 pub(crate) mod redact;
+mod redact_cli;
+mod redact_text;
 mod service_files;
 
 #[cfg(test)]
 mod file_diff_tests;
+#[cfg(test)]
+mod rework_tests;
 #[cfg(test)]
 mod tests;
 
@@ -45,12 +50,14 @@ use crate::{
 };
 
 use self::{
+  anchor::{
+    ResolvedAnchor, StoredPlanLite, StoredRunBody, anchor_after,
+    resolve_anchor, run_visible_in_db, undo_is_after_anchor,
+  },
   history::{
-    ReconstructCtx, Reconstructed, ResolvedAnchor, StoredPlanLite,
-    StoredRunBody, UndoEntry, address_visible_for_scope,
-    anchor_after, extract_before_map, load_resource_meta,
-    reconstruct_at, resolve_anchor, run_visible_in_db,
-    undo_is_after_anchor,
+    ReconstructCtx, Reconstructed, UndoEntry,
+    address_visible_for_scope, extract_before_map,
+    load_resource_meta, reconstruct_at,
   },
   redact::{content_to_value, diff_values, redact_value},
   service_files::compute_service_file_diff,
@@ -256,6 +263,7 @@ fn compute_config_diff(
   }
   post_records.reverse();
   let scan_floor_seq = post_records.first().map(|r| r.seq);
+  let scan_floor_at_ms = post_records.first().map(|r| r.at_ms);
 
   let mut prev_records = load_undo_slice(
     c,
@@ -328,6 +336,7 @@ fn compute_config_diff(
     undos_by_addr: &undos_by_addr,
     history_truncated,
     scan_floor_seq,
+    scan_floor_at_ms,
   };
 
   // 受限令牌指定 --route 时，不存在与越权统一返回 Forbidden。
@@ -390,7 +399,9 @@ fn compute_config_diff(
   }
 
   if !filters.active() {
-    collect_task_no_history(c, auth, from.at_ms, &mut items)?;
+    collect_task_no_history(
+      c, auth, from.at_ms, to.at_ms, &mut items,
+    )?;
   }
 
   items.sort_by(|a, b| {
@@ -418,8 +429,14 @@ fn compute_config_diff(
     trunc_reasons.push(msg);
   }
 
-  let (runs, runs_truncated, total_runs) =
-    load_associated_runs(c, auth, &from, &to, filters, &undo_by_run)?;
+  let (runs, runs_truncated, total_runs) = load_associated_runs(
+    &ctx,
+    auth,
+    &from,
+    &to,
+    filters,
+    &undo_by_run,
+  )?;
   if runs_truncated {
     truncated = true;
     let msg = format!(
@@ -463,15 +480,18 @@ fn collect_task_no_history(
   c: &Connection,
   auth: &Auth,
   from_ms: i64,
+  to_ms: i64,
   items: &mut Vec<DiffItem>,
 ) -> Result<(), ApiError> {
   let mut stmt = c
     .prepare(
-      "SELECT name, spec FROM tasks WHERE updated_at > ?1 ORDER BY name",
+      "SELECT name, spec FROM tasks
+       WHERE updated_at > ?1 AND created_at <= ?2
+       ORDER BY name",
     )
     .map_err(sql_err)?;
   let rows = stmt
-    .query_map([from_ms], |r| {
+    .query_map(params![from_ms, to_ms], |r| {
       Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })
     .map_err(sql_err)?;
@@ -593,13 +613,14 @@ fn build_diff_item(
 }
 
 fn load_associated_runs(
-  c: &Connection,
+  ctx: &ReconstructCtx<'_>,
   auth: &Auth,
   from: &ResolvedAnchor,
   to: &ResolvedAnchor,
   filters: &TargetFilters,
   undo_by_run: &BTreeMap<String, UndoRunMeta>,
 ) -> Result<(Vec<DiffRunRef>, bool, usize), ApiError> {
+  let c = ctx.conn;
   let lo = from.at_ms.saturating_sub(1000);
   let hi = to.at_ms.saturating_add(1000);
   let mut stmt = c
@@ -628,6 +649,7 @@ fn load_associated_runs(
     .map_err(sql_err)?;
 
   let target_addrs = filters.allowed_addresses();
+  let mut route_vis_cache: BTreeMap<String, bool> = BTreeMap::new();
   let mut matched = Vec::new();
   for row in rows {
     let (
@@ -680,6 +702,11 @@ fn load_associated_runs(
       for item in &parsed.plan.items {
         addr_set.insert(item.address.clone());
       }
+      if let Some(action) = &parsed.plan.service_action {
+        for svc in &action.targets {
+          addr_set.insert(format!("{KIND_SERVICE}/{svc}"));
+        }
+      }
     }
     if addr_set.is_empty()
       && let Some(stored) = &stored
@@ -690,12 +717,35 @@ fn load_associated_runs(
       }
     }
     if let Some(allowed) = &auth.services {
-      addr_set.retain(|addr| {
-        addr
-          .strip_prefix("service/")
-          .is_some_and(|s| allowed.contains(s))
-          || addr.starts_with("route/")
-      });
+      let mut visible_addrs = BTreeSet::new();
+      for addr in addr_set {
+        if let Some(svc) = addr.strip_prefix("service/") {
+          if allowed.contains(svc) {
+            visible_addrs.insert(addr);
+          }
+        } else if let Some(host) = addr.strip_prefix("route/") {
+          let visible =
+            if let Some(&cached) = route_vis_cache.get(host) {
+              cached
+            } else {
+              let f_state = reconstruct_at(ctx, &addr, from)?;
+              let t_state = reconstruct_at(ctx, &addr, to)?;
+              let cur = ctx.world.routes.get(host).map(|r| &r.spec);
+              let ok = address_visible_for_scope(
+                allowed, KIND_ROUTE, host, &f_state, &t_state, cur,
+              );
+              route_vis_cache.insert(host.to_string(), ok);
+              ok
+            };
+          if visible {
+            visible_addrs.insert(addr);
+          }
+        }
+      }
+      addr_set = visible_addrs;
+      if addr_set.is_empty() {
+        continue;
+      }
     }
     if filters.active()
       && !addr_set.iter().any(|a| target_addrs.contains(a))

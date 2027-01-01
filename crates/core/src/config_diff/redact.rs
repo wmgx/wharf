@@ -1,4 +1,7 @@
-//! 期望配置与配置文件的密钥脱敏与字段级对比纯函数。
+//! 期望配置与配置文件的统一密钥脱敏与字段级对比纯函数。
+//!
+//! 脱敏原则：宁可多打码。所有对象字段、多行字段与文件行统一经由本模块判敏；
+//! 仅显式的 Wharf 引用（`[[...]]`）与花括号变量（`${...}`）可免于打码，普通 `$x` 不豁免。
 
 use std::collections::BTreeSet;
 
@@ -9,12 +12,30 @@ use wharf_api_types::{
 
 use crate::{db::json_err, undo::Content, world::KIND_VAR};
 
-use super::file_diff::multiline_field_diff;
+use super::{
+  file_diff::multiline_field_diff,
+  redact_cli::{is_sensitive_cli_flag, mask_header_kv},
+  redact_text::{is_pem_begin, redact_single_line},
+};
+
+pub(crate) use super::redact_text::redact_lines;
 
 pub(crate) const HIDDEN_CHANGE_NOTE: &str = "已变更（值已隐藏）";
 
 /// 单对象最多展开的字段差异条数。
 pub(crate) const MAX_FIELDS_PER_ITEM: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldPolicy {
+  /// 永远整值打码（如 `heartbeat.token`）。
+  AlwaysMask,
+  /// 敏感键值或高危凭据字段：非纯引用时无论单行还是多行一律整值打码为 `***`。
+  SensitiveWhole,
+  /// 仅存放 Wharf 密钥引用名的结构字段：保留引用名；误填明文密钥或含换行时整值打码。
+  SecretRefName,
+  /// 普通文本/多行配置/命令/Caddy 字段：走统一的行块脱敏器。
+  TextBlock,
+}
 
 /// 把历史或当前 [Content] 规范化为可逐字段比较的 JSON 值。
 /// 服务的 `files` 列表按 `path` 展开为有序对象，避免顺序变动造成噪声。
@@ -68,9 +89,196 @@ pub(crate) fn content_to_value(
   }
 }
 
-/// 仅存放 Wharf 密钥引用名的已知结构字段，不按字段名打码。
+/// 统一敏感键名判定（同时覆盖环境变量、请求头、JSON/YAML/INI/Caddy/Redis 键名）。
+pub(super) fn is_sensitive_key(key: &str) -> bool {
+  let key = key.trim().trim_matches(['"', '\'']);
+  if key.is_empty() {
+    return false;
+  }
+  let upper = key.to_ascii_uppercase().replace('-', "_");
+  if upper == "PUBLIC_KEY"
+    || upper.ends_with("_PUBLIC_KEY")
+    || upper.rsplit_once('_').is_some_and(|(_, suffix)| {
+      matches!(
+        suffix,
+        "FILE"
+          | "PATH"
+          | "DIR"
+          | "ENABLED"
+          | "ENABLE"
+          | "MODE"
+          | "TYPE"
+          | "HEADER"
+          | "NAME"
+          | "USER"
+          | "USERNAME"
+          | "EMAIL"
+          | "HOST"
+          | "PORT"
+          | "URL"
+          | "TTL"
+          | "TIMEOUT"
+          | "EXPIRY"
+          | "EXPIRES"
+          | "LENGTH"
+          | "ALGO"
+          | "ALGORITHM"
+          | "METHOD"
+          | "SECS"
+          | "SECONDS"
+          | "MS"
+          | "COUNT"
+          | "LIMIT"
+          | "SIZE"
+      )
+    })
+  {
+    return false;
+  }
+  if secret_detect::is_sensitive_env_key(key)
+    || upper.contains("API_KEY")
+    || upper.contains("PRIVATE_KEY")
+  {
+    return true;
+  }
+  upper.split('_').any(|word| {
+    matches!(
+      word,
+      "AUTH"
+        | "AUTHORIZATION"
+        | "BEARER"
+        | "COOKIE"
+        | "DSN"
+        | "WEBHOOK"
+        | "HMAC"
+        | "SIGNATURE"
+        | "SECRET"
+        | "SECRETS"
+        | "TOKEN"
+        | "TOKENS"
+        | "PASSWORD"
+        | "PASSWD"
+        | "PASS"
+        | "APIKEY"
+        | "APIKEYS"
+        | "CREDENTIAL"
+        | "CREDENTIALS"
+        | "REQUIREPASS"
+        | "MASTERAUTH"
+    )
+  })
+}
+
+/// 剥离所有显式 `[[...]]` 与 `${...}` 引用，返回剩余文本与是否至少包含一个显式引用。
+fn strip_explicit_refs(value: &str) -> (String, bool) {
+  let bytes = value.as_bytes();
+  let mut out = String::with_capacity(value.len());
+  let mut found = false;
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i..].starts_with(b"[[")
+      && let Some(rel_end) = value[i + 2..].find("]]")
+      && rel_end > 0
+      && !value[i + 2..i + 2 + rel_end].contains('\n')
+    {
+      found = true;
+      i += 2 + rel_end + 2;
+      continue;
+    }
+    if bytes[i..].starts_with(b"${")
+      && let Some(rel_end) = value[i + 2..].find('}')
+    {
+      let inner = &value[i + 2..i + 2 + rel_end];
+      if inner
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && !inner.contains('\n')
+      {
+        found = true;
+        i += 2 + rel_end + 1;
+        continue;
+      }
+    }
+    let ch = value[i..].chars().next().unwrap();
+    out.push(ch);
+    i += ch.len_utf8();
+  }
+  (out, found)
+}
+
+/// 严格判断值是否仅为显式引用（如 `[[KEY]]`、`Bearer [[TOK]]`、`${VAR}`，
+/// 或仅密码位为引用的 URL）。普通 `$pass` 绝不豁免。
+pub(super) fn is_pure_ref_value(value: &str) -> bool {
+  let trimmed = value.trim();
+  if trimmed.is_empty() || trimmed.contains('\n') {
+    return false;
+  }
+  let (rest, found) = strip_explicit_refs(trimmed);
+  if !found {
+    return false;
+  }
+  let rest_trimmed = rest.trim();
+  if rest_trimmed.is_empty() {
+    return true;
+  }
+  let lower = rest_trimmed.to_ascii_lowercase();
+  if matches!(
+    lower.as_str(),
+    "bearer" | "basic" | "token" | "apikey" | "api-key"
+  ) {
+    return true;
+  }
+  // URL 中仅凭据位使用显式引用时（如 postgres://admin:[[DB_PASS]]@db:5432/app）。
+  if let Some((_, after_scheme)) = trimmed.split_once("://")
+    && let Some(authority) = after_scheme
+      .split(|c: char| {
+        c.is_whitespace() || matches!(c, '/' | '?' | '#')
+      })
+      .next()
+    && let Some((userinfo, _)) = authority.rsplit_once('@')
+  {
+    let cred = userinfo
+      .split_once(':')
+      .map(|(_, pass)| pass)
+      .unwrap_or(userinfo);
+    return !cred.is_empty() && is_pure_ref_value(cred);
+  }
+  false
+}
+
+/// 敏感字段/敏感键下允许原样展示的极窄白名单：空、`***`、纯布尔/占位符、纯显式引用。
+/// 注意：纯数字（如 PIN / 数字密码）不豁免。
+pub(super) fn is_exempt_sensitive_value(value: &str) -> bool {
+  let trimmed = value.trim();
+  if trimmed.is_empty() || trimmed == "***" {
+    return true;
+  }
+  if is_pure_ref_value(trimmed) {
+    return true;
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  matches!(
+    lower.as_str(),
+    "true"
+      | "false"
+      | "yes"
+      | "no"
+      | "on"
+      | "off"
+      | "null"
+      | "none"
+      | "disabled"
+      | "changeme"
+      | "example"
+      | "placeholder"
+      | "xxx"
+  )
+}
+
 fn is_secret_ref_path(path: &str) -> bool {
   let leaf = path.rsplit('.').next().unwrap_or(path);
+  let leaf = leaf.split('[').next().unwrap_or(leaf);
   matches!(
     leaf,
     "token_secret"
@@ -79,345 +287,62 @@ fn is_secret_ref_path(path: &str) -> bool {
       | "eab_hmac_secret"
       | "tls_cert"
       | "tls_key"
-  ) || path.contains(".build_secrets.")
-    || path.starts_with("build_secrets.")
+  ) || path.starts_with("build_secrets.")
+    || path.contains(".build_secrets.")
+    || path.starts_with("oidc_bearer.clients.")
+    || path.contains(".oidc_bearer.clients.")
 }
 
-/// 始终保存真实凭据的结构字段。
-fn is_always_secret_path(path: &str) -> bool {
-  path == "heartbeat.token" || path.ends_with(".heartbeat.token")
-}
-
-/// 按键名判敏的上下文路径。
-fn sensitive_key_for_path<'a>(
+/// 单一路径策略入口：把对象字段的判敏收敛到这里。
+fn classify_field_path(
   kind: &str,
-  name: &'a str,
-  path: &'a str,
-) -> Option<&'a str> {
+  name: &str,
+  path: &str,
+) -> FieldPolicy {
+  if path == "heartbeat.token" || path.ends_with(".heartbeat.token") {
+    return FieldPolicy::AlwaysMask;
+  }
+  if is_secret_ref_path(path) {
+    return FieldPolicy::SecretRefName;
+  }
+  if path == "auth.value"
+    || path.ends_with(".auth.value")
+    || (path.starts_with("sso.login.") && path.ends_with(".body"))
+  {
+    return FieldPolicy::SensitiveWhole;
+  }
   if kind == KIND_VAR && path == "value" {
-    return Some(name);
-  }
-  if let Some(key) = path.strip_prefix("env.") {
-    return Some(key);
-  }
-  if let Some(key) = path.strip_prefix("source.build.build_args.") {
-    return Some(key);
-  }
-  if path == "auth.value" {
-    return Some("AUTH_TOKEN");
-  }
-  None
-}
-
-/// 替换文本中不含 Wharf 密钥引用的 URL 内嵌凭据。
-fn mask_url_credentials_preserving_refs(
-  text: &str,
-) -> (String, bool) {
-  let spans: Vec<(usize, usize)> =
-    secret_detect::url_credentials(text)
-      .filter(|(start, end)| {
-        let userinfo = &text[*start..*end];
-        userinfo.split_once(':').is_some_and(|(_, pass)| {
-          !pass.is_empty() && !secret_detect::has_wharf_ref(pass)
-        })
-      })
-      .collect();
-  if spans.is_empty() {
-    return (text.to_string(), false);
-  }
-  let mut out = text.to_string();
-  for (start, end) in spans.into_iter().rev() {
-    out.replace_range(start..end, "***:***");
-  }
-  (out, true)
-}
-
-/// 脱敏 `Authorization:` 头中的明文凭据，保留 Wharf 密钥引用。
-fn mask_authorization_preserving_refs(text: &str) -> (String, bool) {
-  let lower = text.to_ascii_lowercase();
-  let mut out = text.to_string();
-  let mut changed = false;
-  let mut next = text.len();
-  for (index, key) in lower
-    .match_indices("authorization:")
-    .collect::<Vec<_>>()
-    .into_iter()
-    .rev()
-  {
-    let after = &text[index + key.len()..];
-    let trimmed = after.trim_start();
-    let delimiter = |c: char| {
-      c.is_whitespace()
-        || matches!(c, '\'' | '"' | ';' | '|' | ',' | '}')
-    };
-    let scheme_end = trimmed.find(delimiter).unwrap_or(trimmed.len());
-    let known_scheme = matches!(
-      trimmed[..scheme_end].to_ascii_lowercase().as_str(),
-      "bearer" | "basic" | "token"
-    );
-    let cred = if known_scheme {
-      trimmed[scheme_end..].trim_start()
+    return if is_sensitive_key(name) {
+      FieldPolicy::SensitiveWhole
     } else {
-      trimmed
+      FieldPolicy::TextBlock
     };
-    let cred_len = cred.find(delimiter).unwrap_or(cred.len());
-    let cred_val = &cred[..cred_len];
-    if cred_val.is_empty()
-      || cred_val == "***"
-      || secret_detect::has_wharf_ref(cred_val)
-      || secret_detect::is_placeholder_value(cred_val)
-    {
-      continue;
-    }
-    let start = text.len() - cred.len();
-    let end = (start + cred_len).min(next);
-    if start < end {
-      out.replace_range(start..end, "***");
-      next = start;
-      changed = true;
-    }
   }
-  (out, changed)
-}
-
-/// 替换文本中已知格式的明文密钥 token。
-fn mask_known_tokens(text: &str) -> (String, bool) {
-  let mut out = String::with_capacity(text.len());
-  let mut changed = false;
-  let mut pos = 0;
-  let bytes = text.as_bytes();
-  let is_delim = |b: u8| {
-    b.is_ascii_whitespace()
-      || matches!(
-        b,
-        b'"'
-          | b'\''
-          | b','
-          | b';'
-          | b'('
-          | b')'
-          | b'['
-          | b']'
-          | b'{'
-          | b'}'
-          | b'='
-          | b':'
-          | b'<'
-          | b'>'
-      )
-  };
-  while pos < bytes.len() {
-    if is_delim(bytes[pos]) {
-      let start = pos;
-      while pos < bytes.len() && is_delim(bytes[pos]) {
-        pos += 1;
-      }
-      out.push_str(&text[start..pos]);
-    } else {
-      let start = pos;
-      while pos < bytes.len() && !is_delim(bytes[pos]) {
-        pos += 1;
-      }
-      let token = &text[start..pos];
-      if !secret_detect::has_wharf_ref(token)
-        && secret_detect::known_format(token).is_some()
-      {
-        out.push_str("***");
-        changed = true;
+  for prefix in [
+    "env.",
+    "source.build.build_args.",
+    "build_env.",
+    "monitor.headers.",
+    "headers.request_set.",
+    "headers.response_set.",
+  ] {
+    if let Some(key) = path.strip_prefix(prefix) {
+      return if is_sensitive_key(key) {
+        FieldPolicy::SensitiveWhole
       } else {
-        out.push_str(token);
-      }
+        FieldPolicy::TextBlock
+      };
     }
   }
-  (out, changed)
+  let leaf = path.rsplit('.').next().unwrap_or(path);
+  let leaf_name = leaf.split('[').next().unwrap_or(leaf);
+  if is_sensitive_key(leaf_name) {
+    return FieldPolicy::SensitiveWhole;
+  }
+  FieldPolicy::TextBlock
 }
 
-fn is_sensitive_config_key(key: &str) -> bool {
-  let key = key.trim().trim_matches(['"', '\'']);
-  if key.is_empty() {
-    return false;
-  }
-  if secret_detect::is_sensitive_env_key(key) {
-    return true;
-  }
-  let upper = key.to_ascii_uppercase().replace('-', "_");
-  if upper.rsplit_once('_').is_some_and(|(_, suffix)| {
-    matches!(
-      suffix,
-      "FILE"
-        | "PATH"
-        | "DIR"
-        | "ENABLED"
-        | "ENABLE"
-        | "MODE"
-        | "TYPE"
-        | "HEADER"
-        | "NAME"
-        | "USER"
-        | "USERNAME"
-        | "EMAIL"
-        | "HOST"
-        | "PORT"
-        | "URL"
-        | "TTL"
-        | "TIMEOUT"
-        | "EXPIRY"
-        | "EXPIRES"
-        | "LENGTH"
-        | "ALGO"
-        | "ALGORITHM"
-        | "METHOD"
-    )
-  }) {
-    return false;
-  }
-  upper
-    .split('_')
-    .any(|word| matches!(word, "AUTH" | "COOKIE" | "DSN" | "WEBHOOK"))
-}
-
-/// 对 `KEY=value`、`key: value`、`"key": "value"` 这类配置行按敏感键脱敏值部分。
-fn mask_kv_secret_line(line: &str) -> (String, bool) {
-  let trimmed = line.trim_start();
-  if trimmed.is_empty()
-    || trimmed.starts_with('#')
-    || trimmed.starts_with("//")
-  {
-    return (line.to_string(), false);
-  }
-  let leading = line.len() - trimmed.len();
-  let (item_prefix_len, body) = match trimmed.strip_prefix("- ") {
-    Some(rest) => (leading + 2, rest),
-    None => (leading, trimmed),
-  };
-  let (body_offset, body) = match body.strip_prefix("export ") {
-    Some(rest) => (item_prefix_len + 7, rest),
-    None => (item_prefix_len, body),
-  };
-  let eq_pos = body.find('=');
-  let colon_pos = body.find(':').filter(|&idx| {
-    !body[idx..].starts_with("://")
-      && body[idx + 1..]
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_whitespace())
-  });
-  let sep_idx = match (eq_pos, colon_pos) {
-    (Some(e), Some(c)) => e.min(c),
-    (Some(e), None) => e,
-    (None, Some(c)) => c,
-    (None, None) => return (line.to_string(), false),
-  };
-  let raw_key = &body[..sep_idx];
-  if raw_key.contains(char::is_whitespace)
-    && !raw_key.trim().starts_with(['"', '\''])
-  {
-    return (line.to_string(), false);
-  }
-  let clean_key = raw_key.trim().trim_matches(['"', '\'']);
-  if !is_sensitive_config_key(clean_key) {
-    return (line.to_string(), false);
-  }
-  let val_start = sep_idx + 1;
-  let after_sep = &body[val_start..];
-  let ws_len = after_sep.len() - after_sep.trim_start().len();
-  let val_trim_end = after_sep[ws_len..].trim_end();
-  let (val_no_comma, suffix_comma) =
-    match val_trim_end.strip_suffix(',') {
-      Some(rest) => (rest.trim_end(), ","),
-      None => (val_trim_end, ""),
-    };
-  let (quote, inner) = if val_no_comma.len() >= 2
-    && ((val_no_comma.starts_with('"')
-      && val_no_comma.ends_with('"'))
-      || (val_no_comma.starts_with('\'')
-        && val_no_comma.ends_with('\'')))
-  {
-    (
-      Some(&val_no_comma[..1]),
-      &val_no_comma[1..val_no_comma.len() - 1],
-    )
-  } else {
-    (None, val_no_comma)
-  };
-  let inner_trimmed = inner.trim();
-  if inner_trimmed.is_empty()
-    || inner_trimmed == "***"
-    || secret_detect::has_wharf_ref(inner_trimmed)
-    || secret_detect::is_placeholder_value(inner_trimmed)
-    || matches!(inner_trimmed, "{" | "[" | "|" | ">")
-  {
-    return (line.to_string(), false);
-  }
-  let prefix_end = body_offset + val_start + ws_len;
-  let mut out = String::with_capacity(line.len());
-  out.push_str(&line[..prefix_end]);
-  match quote {
-    Some(q) => {
-      out.push_str(q);
-      out.push_str("***");
-      out.push_str(q);
-    }
-    None => out.push_str("***"),
-  }
-  out.push_str(suffix_comma);
-  (out, true)
-}
-
-/// 逐行脱敏配置文件或 compose 文本，处理多行 PEM 私钥块与单行疑似明文密钥。
-pub(crate) fn redact_lines(lines: &[&str]) -> (Vec<String>, bool) {
-  let mut out = Vec::with_capacity(lines.len());
-  let mut any_redacted = false;
-  let mut in_pem_key = false;
-  for &line in lines {
-    let trimmed = line.trim();
-    if in_pem_key {
-      out.push("***".to_string());
-      any_redacted = true;
-      if trimmed.starts_with("-----END ")
-        && trimmed.contains("PRIVATE KEY-----")
-      {
-        in_pem_key = false;
-      }
-      continue;
-    }
-    if secret_detect::private_key_header(trimmed)
-      || (trimmed.contains("-----BEGIN ")
-        && trimmed.contains("PRIVATE KEY-----"))
-    {
-      out.push("***".to_string());
-      any_redacted = true;
-      if !trimmed.contains("-----END ") {
-        in_pem_key = true;
-      }
-      continue;
-    }
-    let (masked, changed) = redact_single_line(line);
-    any_redacted |= changed;
-    out.push(masked);
-  }
-  (out, any_redacted)
-}
-
-fn redact_single_line(line: &str) -> (String, bool) {
-  let mut cur = crate::log_redact::redact_text(line);
-  let mut changed = cur != line;
-  let (next, c) = mask_url_credentials_preserving_refs(&cur);
-  cur = next;
-  changed |= c;
-  let (next, c) = mask_authorization_preserving_refs(&cur);
-  cur = next;
-  changed |= c;
-  let (next, c) = mask_kv_secret_line(&cur);
-  cur = next;
-  changed |= c;
-  let (next, c) = mask_known_tokens(&cur);
-  cur = next;
-  changed |= c;
-  (cur, changed)
-}
-
-/// 脱敏单个标量字符串字段，保留 Wharf 密钥引用名。
+/// 统一标量字符串字段脱敏入口（先判路径策略，再处理多行或行块脱敏）。
 pub(crate) fn redact_scalar_field(
   kind: &str,
   name: &str,
@@ -427,40 +352,111 @@ pub(crate) fn redact_scalar_field(
   if raw.is_empty() {
     return (String::new(), false);
   }
-  if is_always_secret_path(path) {
-    return ("***".into(), true);
-  }
-  if is_secret_ref_path(path) {
-    if secret_detect::private_key_header(raw.trim())
-      || secret_detect::detect_secret_value(raw).is_some()
-    {
-      return ("***".into(), true);
+  match classify_field_path(kind, name, path) {
+    FieldPolicy::AlwaysMask => ("***".into(), true),
+    FieldPolicy::SecretRefName => {
+      if raw.contains('\n')
+        || is_pem_begin(raw.trim())
+        || secret_detect::detect_secret_value(raw).is_some()
+      {
+        return ("***".into(), true);
+      }
+      let masked = crate::log_redact::redact_text(raw);
+      let changed = masked != raw;
+      (masked, changed)
     }
-    let masked = crate::log_redact::redact_text(raw);
-    let changed = masked != raw;
-    return (masked, changed);
+    FieldPolicy::SensitiveWhole => {
+      if is_exempt_sensitive_value(raw) {
+        (raw.to_string(), false)
+      } else {
+        ("***".into(), true)
+      }
+    }
+    FieldPolicy::TextBlock => {
+      if raw.contains('\n') {
+        let raw_lines: Vec<&str> = raw.lines().collect();
+        let (masked_lines, changed) = redact_lines(&raw_lines);
+        return (masked_lines.join("\n"), changed);
+      }
+      if is_pem_begin(raw.trim())
+        || secret_detect::known_format(raw.trim()).is_some()
+      {
+        return ("***".into(), true);
+      }
+      let res = redact_single_line(raw);
+      (res.line, res.changed)
+    }
   }
-  if raw.contains('\n') {
-    let raw_lines: Vec<&str> = raw.lines().collect();
-    let (masked_lines, changed) = redact_lines(&raw_lines);
-    return (masked_lines.join("\n"), changed);
+}
+
+/// 处理拆成数组元素的命令行（如 `command: ["mysql", "-u", "root", "-p", "secret"]`）。
+fn redact_command_array(
+  kind: &str,
+  name: &str,
+  path: &str,
+  items: &[Value],
+) -> (Value, bool) {
+  let mut out = Vec::with_capacity(items.len());
+  let mut any = false;
+  let mut cmd_bin: Option<&str> = None;
+  let mut mask_next = false;
+  let mut next_is_header = false;
+
+  for (idx, item) in items.iter().enumerate() {
+    let sub = format!("{path}[{idx}]");
+    let Value::String(raw) = item else {
+      let (v, c) = redact_value(kind, name, &sub, item);
+      any |= c;
+      out.push(v);
+      mask_next = false;
+      next_is_header = false;
+      continue;
+    };
+    let bare = raw.trim_matches(['\'', '"']);
+    let (key, val) = bare
+      .split_once('=')
+      .map_or((bare, None), |(k, v)| (k, Some(v)));
+    if cmd_bin.is_none()
+      && val.is_none()
+      && !bare.starts_with('-')
+      && !matches!(bare, "sudo" | "env" | "exec" | "command")
+    {
+      cmd_bin = bare.rsplit('/').next();
+    }
+    let sensitive_flag = is_sensitive_cli_flag(key, cmd_bin);
+    if next_is_header {
+      next_is_header = false;
+      if let Some(masked) = mask_header_kv(raw) {
+        any = true;
+        out.push(Value::String(masked));
+        continue;
+      }
+    } else if mask_next && !bare.starts_with('-') {
+      mask_next = false;
+      if !is_exempt_sensitive_value(bare) {
+        any = true;
+        out.push(Value::String("***".into()));
+        continue;
+      }
+    } else if let Some(pass) = key.strip_prefix("-p")
+      && !pass.is_empty()
+      && matches!(
+        cmd_bin,
+        Some("mysql" | "mariadb" | "mysqldump" | "redis-cli")
+      )
+      && !is_exempt_sensitive_value(pass)
+    {
+      any = true;
+      out.push(Value::String("-p***".into()));
+      continue;
+    }
+    let (masked, c) = redact_scalar_field(kind, name, &sub, raw);
+    any |= c;
+    out.push(Value::String(masked));
+    mask_next = sensitive_flag && val.is_none();
+    next_is_header = matches!(bare, "-H" | "--header");
   }
-  if secret_detect::has_wharf_ref(raw) {
-    return redact_single_line(raw);
-  }
-  if let Some(key) = sensitive_key_for_path(kind, name, path)
-    && (secret_detect::env_secret_reason(key, raw).is_some()
-      || (is_sensitive_config_key(key)
-        && !secret_detect::is_placeholder_value(raw)))
-  {
-    return ("***".into(), true);
-  }
-  if secret_detect::private_key_header(raw.trim())
-    || secret_detect::known_format(raw.trim()).is_some()
-  {
-    return ("***".into(), true);
-  }
-  redact_single_line(raw)
+  (Value::Array(out), any)
 }
 
 /// 递归脱敏整份 JSON 配置（用于新增/删除对象的完整快照输出）。
@@ -475,6 +471,14 @@ pub(crate) fn redact_value(
       let (masked, changed) =
         redact_scalar_field(kind, name, path, s);
       (Value::String(masked), changed)
+    }
+    Value::Number(_)
+      if matches!(
+        classify_field_path(kind, name, path),
+        FieldPolicy::AlwaysMask | FieldPolicy::SensitiveWhole
+      ) =>
+    {
+      (Value::String("***".into()), true)
     }
     Value::Object(map) => {
       let mut out = Map::new();
@@ -493,6 +497,12 @@ pub(crate) fn redact_value(
       (Value::Object(out), any)
     }
     Value::Array(items) => {
+      if matches!(path, "command" | "entrypoint")
+        || path.ends_with(".command")
+        || path.ends_with(".entrypoint")
+      {
+        return redact_command_array(kind, name, path, items);
+      }
       let mut out = Vec::with_capacity(items.len());
       let mut any = false;
       for (idx, item) in items.iter().enumerate() {
@@ -575,8 +585,11 @@ fn walk_diff(
     *truncated = true;
     return;
   }
-  if let (Some(Value::String(b)), Some(Value::String(a))) =
-    (before, after)
+  // 仅普通文本块允许展开多行对比；敏感路径一律先走整值脱敏，杜绝多行明文绕过。
+  let policy = classify_field_path(kind, name, path);
+  if policy == FieldPolicy::TextBlock
+    && let (Some(Value::String(b)), Some(Value::String(a))) =
+      (before, after)
     && (b.contains('\n') || a.contains('\n'))
   {
     let res = multiline_field_diff(b, a);

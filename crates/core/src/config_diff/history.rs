@@ -1,23 +1,20 @@
-//! 历史锚点解析与基于 `undo_records` / `deployments` / `resources` 的状态还原。
+//! 基于 `undo_records` / `deployments` / `resources` 的历史状态还原与作用域过滤。
+//!
+//! 还原原则：不确定就标 `Unknown`（输出 `no_history`），绝不猜测历史值。
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::TimeZone;
-use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
+use rusqlite::Connection;
 use wharf_api_types::{
   ApiError,
   agent::ImageInfo,
-  diff::DiffAnchor,
   normalize_host,
-  plan::{Plan, Run},
   spec::{Change, RouteSpec, ServiceSpec},
 };
 
 use crate::{
-  auth::Auth,
-  db::{json_err, sql_err, to_time},
-  token_scope::{self, RouteEffects},
+  db::{json_err, sql_err},
+  token_scope,
   undo::{self, Content, UndoRecord},
   world::{
     KIND_ACTION_SET, KIND_BOOKMARK, KIND_DNS, KIND_EDGE,
@@ -26,27 +23,9 @@ use crate::{
   },
 };
 
-const DEFAULT_WINDOW_MS: i64 = 24 * 3_600_000;
-
-#[derive(Clone)]
-pub(super) struct ResolvedAnchor {
-  pub(super) input: String,
-  pub(super) at_ms: i64,
-  pub(super) run_id: Option<String>,
-  pub(super) seq: Option<i64>,
-  pub(super) is_now: bool,
-}
-
-impl ResolvedAnchor {
-  pub(super) fn to_view(&self) -> DiffAnchor {
-    DiffAnchor {
-      input: self.input.clone(),
-      at: to_time(self.at_ms),
-      run_id: self.run_id.clone(),
-      seq: self.seq,
-    }
-  }
-}
+use super::anchor::{
+  ResolvedAnchor, anchor_before_scan_floor, undo_is_after_anchor,
+};
 
 #[derive(Clone)]
 pub(super) struct ResourceMeta {
@@ -76,22 +55,6 @@ pub(super) struct DeploymentRow {
   pub(super) instance_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub(super) struct StoredRunBody {
-  #[serde(flatten)]
-  pub(super) run: Run,
-  #[serde(default)]
-  pub(super) scope_services: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct StoredPlanLite {
-  #[serde(flatten)]
-  pub(super) plan: Plan,
-  #[serde(default)]
-  pub(super) route_effects: RouteEffects,
-}
-
 pub(super) enum Reconstructed {
   Present(Content, &'static str),
   Absent(&'static str),
@@ -105,235 +68,7 @@ pub(super) struct ReconstructCtx<'a> {
   pub(super) undos_by_addr: &'a BTreeMap<String, Vec<UndoEntry>>,
   pub(super) history_truncated: bool,
   pub(super) scan_floor_seq: Option<i64>,
-}
-
-fn parse_time_point(
-  raw: &str,
-  is_until: bool,
-  offset: chrono::FixedOffset,
-  now: i64,
-) -> Option<i64> {
-  let trimmed = raw.trim();
-  if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(
-    trimmed,
-    "%Y-%m-%d %H:%M:%S",
-  ) && let Some(local) = offset.from_local_datetime(&dt).single()
-  {
-    return Some(local.timestamp_millis());
-  }
-  crate::audit::parse_time_bound_at(
-    trimmed,
-    is_until,
-    offset,
-    now,
-    "时间格式不对",
-  )
-  .ok()
-}
-
-fn plan_in_scope(
-  c: &Connection,
-  plan_id: &str,
-  allowed: &BTreeSet<String>,
-) -> Result<bool, ApiError> {
-  if plan_id.is_empty() {
-    return Ok(false);
-  }
-  let body: Option<String> = c
-    .query_row(
-      "SELECT body FROM plans WHERE id = ?1",
-      [plan_id],
-      |r| r.get(0),
-    )
-    .optional()
-    .map_err(sql_err)?;
-  let Some(body) = body else {
-    return Ok(false);
-  };
-  let Ok(stored) = serde_json::from_str::<StoredPlanLite>(&body)
-  else {
-    return Ok(false);
-  };
-  Ok(
-    token_scope::check_plan_scope(
-      allowed,
-      &stored.plan,
-      &stored.route_effects,
-    )
-    .is_ok(),
-  )
-}
-
-pub(super) fn run_visible_in_db(
-  c: &Connection,
-  allowed: &BTreeSet<String>,
-  undo_scope: Option<&BTreeSet<String>>,
-  plan_id: &str,
-  stored_scope: Option<&[String]>,
-) -> Result<bool, ApiError> {
-  if let Some(names) = undo_scope {
-    return Ok(!names.is_empty() && names.is_subset(allowed));
-  }
-  if plan_id.is_empty() {
-    return Ok(stored_scope.is_some_and(|names| {
-      !names.is_empty() && names.iter().all(|n| allowed.contains(n))
-    }));
-  }
-  plan_in_scope(c, plan_id, allowed)
-}
-
-pub(super) fn resolve_anchor(
-  c: &Connection,
-  auth: &Auth,
-  raw: Option<&str>,
-  is_to: bool,
-  offset: chrono::FixedOffset,
-  now: i64,
-) -> Result<ResolvedAnchor, ApiError> {
-  let Some(raw) = raw else {
-    return Ok(if is_to {
-      ResolvedAnchor {
-        input: "now".into(),
-        at_ms: now,
-        run_id: None,
-        seq: None,
-        is_now: true,
-      }
-    } else {
-      ResolvedAnchor {
-        input: "24h".into(),
-        at_ms: now.saturating_sub(DEFAULT_WINDOW_MS),
-        run_id: None,
-        seq: None,
-        is_now: false,
-      }
-    });
-  };
-  let trimmed = raw.trim();
-  if trimmed == "now" {
-    return Ok(ResolvedAnchor {
-      input: "now".into(),
-      at_ms: now,
-      run_id: None,
-      seq: None,
-      is_now: true,
-    });
-  }
-  if let Some(ms) = parse_time_point(trimmed, is_to, offset, now) {
-    if ms > now {
-      return Err(
-        ApiError::invalid(format!(
-          "时间点 {trimmed} 不能晚于当前时间"
-        ))
-        .with_hint("例如：2h、24h、2026-11-28 10:00、now 或执行编号"),
-      );
-    }
-    return Ok(ResolvedAnchor {
-      input: trimmed.to_string(),
-      at_ms: ms,
-      run_id: None,
-      seq: None,
-      is_now: false,
-    });
-  }
-  // 非时间表达式时按执行编号查找；受限令牌对“不存在”与“无权限”返回同一错误避免泄露名称。
-  let undo_row: Option<UndoRecord> = {
-    let mut stmt = c
-      .prepare(
-        "SELECT record, seq, undo_of, undone_by FROM undo_records WHERE run_id = ?1",
-      )
-      .map_err(sql_err)?;
-    let mut rows = stmt.query([trimmed]).map_err(sql_err)?;
-    match rows.next().map_err(sql_err)? {
-      Some(row) => Some(undo::read_row(row)?),
-      None => None,
-    }
-  };
-  if let Some(record) = undo_row {
-    if let Some(allowed) = &auth.services {
-      let visible =
-        record.scope_services.as_ref().is_some_and(|names| {
-          !names.is_empty() && names.is_subset(allowed)
-        });
-      if !visible {
-        return Err(token_scope::forbidden(&auth.name, allowed, ""));
-      }
-    }
-    return Ok(ResolvedAnchor {
-      input: trimmed.to_string(),
-      at_ms: record.at_ms,
-      run_id: Some(record.run_id),
-      seq: Some(record.seq),
-      is_now: false,
-    });
-  }
-  let run_row: Option<(String, String, i64)> = c
-    .query_row(
-      "SELECT plan_id, body, started_at FROM runs WHERE id = ?1",
-      [trimmed],
-      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()
-    .map_err(sql_err)?;
-  if let Some((plan_id, body, started_at)) = run_row {
-    if let Some(allowed) = &auth.services {
-      let stored = serde_json::from_str::<StoredRunBody>(&body).ok();
-      let visible = run_visible_in_db(
-        c,
-        allowed,
-        None,
-        &plan_id,
-        stored.as_ref().and_then(|s| s.scope_services.as_deref()),
-      )?;
-      if !visible {
-        return Err(token_scope::forbidden(&auth.name, allowed, ""));
-      }
-    }
-    return Ok(ResolvedAnchor {
-      input: trimmed.to_string(),
-      at_ms: started_at,
-      run_id: Some(trimmed.to_string()),
-      seq: None,
-      is_now: false,
-    });
-  }
-  if let Some(allowed) = &auth.services {
-    return Err(token_scope::forbidden(&auth.name, allowed, ""));
-  }
-  Err(
-    ApiError::invalid(format!(
-      "无法识别的时间点或执行编号：{trimmed}"
-    ))
-    .with_hint(
-      "支持相对时间（如 2h、24h、7d）、日期时间（2026-11-28 10:00、RFC3339）、now 或执行编号",
-    )
-    .suggest("wharf run list"),
-  )
-}
-
-pub(super) fn anchor_after(
-  a: &ResolvedAnchor,
-  b: &ResolvedAnchor,
-) -> bool {
-  if let (Some(sa), Some(sb)) = (a.seq, b.seq) {
-    sa > sb
-  } else {
-    a.at_ms > b.at_ms
-  }
-}
-
-pub(super) fn undo_is_after_anchor(
-  u_seq: i64,
-  u_at_ms: i64,
-  anchor: &ResolvedAnchor,
-) -> bool {
-  if anchor.is_now {
-    return false;
-  }
-  match anchor.seq {
-    Some(seq) => u_seq > seq,
-    None => u_at_ms > anchor.at_ms,
-  }
+  pub(super) scan_floor_at_ms: Option<i64>,
 }
 
 /// 从 `UndoRecord.inverse_changes` 与 `non_reversible_reasons` 提取每个受影响地址的写入前状态。
@@ -549,37 +284,59 @@ fn load_deployments_for_service(
 }
 
 fn reconstruct_from_deployments(
-  c: &Connection,
+  ctx: &ReconstructCtx<'_>,
   name: &str,
-  current_instance_id: Option<&str>,
   current_content: Option<&Content>,
   anchor: &ResolvedAnchor,
   meta: Option<&ResourceMeta>,
+  u_prev: Option<&UndoEntry>,
 ) -> Result<Reconstructed, ApiError> {
-  let deps = load_deployments_for_service(c, name)?;
+  let inst = ctx
+    .world
+    .services
+    .get(name)
+    .map(|r| r.instance_id.as_str())
+    .filter(|s| !s.is_empty());
+  let Some(inst) = inst else {
+    return Ok(Reconstructed::Unknown(
+      "服务缺少实例标识，无法安全匹配历史部署快照".into(),
+    ));
+  };
+  let deps = load_deployments_for_service(ctx.conn, name)?;
   let matching: Vec<&DeploymentRow> = deps
     .iter()
-    .filter(|d| {
-      current_instance_id.is_none_or(|inst| {
-        d.instance_id.is_none()
-          || d.instance_id.as_deref() == Some(inst)
-      })
-    })
+    .filter(|d| d.instance_id.as_deref() == Some(inst))
     .collect();
   let before_dep =
     matching.iter().rev().find(|d| d.created_at <= anchor.at_ms);
   let Some(dep) = before_dep else {
     return Ok(Reconstructed::Unknown(
-      "服务在时间范围内有变更，但缺少撤销历史与早于该时间点的部署快照，无法还原"
+      "服务在时间范围内有变更，但缺少撤销历史与早于该时间点的同实例部署快照，无法还原"
         .into(),
     ));
   };
+  if meta.is_some_and(|m| dep.created_at < m.created_at) {
+    return Ok(Reconstructed::Unknown(
+      "历史部署快照早于当前服务实例创建时间，无法确认该时间点的期望配置"
+        .into(),
+    ));
+  }
   let Some(dep_content) = deployment_to_content(dep)? else {
     return Ok(Reconstructed::Unknown(format!(
       "部署 #{} 缺少当时的配置快照（spec），无法还原历史配置",
       dep.id
     )));
   };
+  if u_prev.is_some_and(|prev| {
+    prev.at_ms > dep.created_at
+      || (prev.at_ms == dep.created_at
+        && prev.after.as_ref() != Some(&dep_content))
+  }) {
+    return Ok(Reconstructed::Unknown(
+      "服务在最近一次历史部署快照之后仍有撤销记录变更，仅凭旧部署快照无法还原该时间点的期望配置"
+        .into(),
+    ));
+  }
   if meta.is_some_and(|m| m.updated_at > anchor.at_ms)
     && current_content.is_some_and(|curr| curr == &dep_content)
   {
@@ -629,14 +386,20 @@ pub(super) fn reconstruct_at(
     });
   }
 
+  // 撤销历史因超过扫描上限发生截断且锚点早于已扫描边界时，无法确定缺失区间是否变更，直接标无历史。
+  if ctx.history_truncated
+    && anchor_before_scan_floor(
+      anchor,
+      ctx.scan_floor_seq,
+      ctx.scan_floor_at_ms,
+    )
+  {
+    return Ok(Reconstructed::Unknown(
+      "变更历史超过扫描上限已被截断，无法确定该时间点的配置".into(),
+    ));
+  }
+
   if let Some(next) = u_next {
-    if ctx.history_truncated
-      && ctx.scan_floor_seq.is_some_and(|floor| next.seq == floor)
-    {
-      return Ok(Reconstructed::Unknown(
-        "变更历史超过扫描上限已被截断，无法确定该时间点的配置".into(),
-      ));
-    }
     if let Some(prev) = u_prev {
       return match &next.before {
         Some(expected_before) if expected_before == &prev.after => {
@@ -679,13 +442,6 @@ pub(super) fn reconstruct_at(
     };
   }
 
-  if ctx.history_truncated {
-    return Ok(Reconstructed::Unknown(
-      "变更历史超过扫描上限已被截断，无法确认该对象在此期间是否变更"
-        .into(),
-    ));
-  }
-
   match (current, meta) {
     (Some(curr), Some(m)) => {
       let unrecorded_drift =
@@ -702,18 +458,13 @@ pub(super) fn reconstruct_at(
         return Ok(Reconstructed::Absent("current"));
       }
       if kind == KIND_SERVICE {
-        let inst = ctx
-          .world
-          .services
-          .get(name)
-          .map(|r| r.instance_id.as_str());
         return reconstruct_from_deployments(
-          ctx.conn,
+          ctx,
           name,
-          inst,
           Some(&curr),
           anchor,
           Some(m),
+          u_prev,
         );
       }
       Ok(Reconstructed::Unknown(
@@ -754,6 +505,7 @@ fn content_in_scope(
   }
 }
 
+/// 受限令牌的可见性判定：路由必须当前与区间端点均位于允许范围内，避免迁出后仍泄露。
 pub(super) fn address_visible_for_scope(
   allowed: &BTreeSet<String>,
   kind: &str,
@@ -766,6 +518,12 @@ pub(super) fn address_visible_for_scope(
     KIND_SERVICE => allowed.contains(name),
     KIND_ROUTE => {
       let mut saw_any = false;
+      if let Some(spec) = current_route {
+        saw_any = true;
+        if !token_scope::route_spec_in_scope(allowed, spec) {
+          return false;
+        }
+      }
       for state in [from_state, to_state] {
         if let Reconstructed::Present(c, _) = state {
           saw_any = true;
@@ -774,11 +532,7 @@ pub(super) fn address_visible_for_scope(
           }
         }
       }
-      if saw_any {
-        return true;
-      }
-      current_route
-        .is_some_and(|s| token_scope::route_spec_in_scope(allowed, s))
+      saw_any
     }
     _ => false,
   }

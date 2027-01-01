@@ -17,7 +17,7 @@ use crate::{
 use super::{
   ServiceFileDiffQuery,
   file_diff::{MAX_FILE_LINES, diff_managed_files},
-  redact::diff_values,
+  redact::{diff_values, redact_lines, redact_value},
   service_file_diff,
   tests::{full_auth, scoped_read_auth, stopped_service},
 };
@@ -300,4 +300,238 @@ async fn service_file_diff_versions_ordering_missing_spec_and_truncation()
   assert_eq!(e_other.code, ErrorCode::NotFound);
   assert_eq!(e_nonexist.code, ErrorCode::NotFound);
   assert!(!e_other.message.contains("other"));
+}
+
+#[test]
+fn multiline_sensitive_fields_never_bypass_path_redaction() {
+  let old_env_secret = "line1_old_secret\nline2_old_secret";
+  let new_env_secret = "line1_new_secret\nline2_new_secret";
+  let old_hb = "hb_multiline_old\nsecond_line";
+  let new_hb = "hb_multiline_new\nsecond_line";
+  let old_auth = "Bearer multi_old\nextra_old";
+  let new_auth = "Bearer multi_new\nextra_new";
+
+  let before = json!({
+    "env": { "API_SECRET": old_env_secret },
+    "heartbeat": { "token": old_hb },
+    "auth": { "header": "Authorization", "value": old_auth }
+  });
+  let after = json!({
+    "env": { "API_SECRET": new_env_secret },
+    "heartbeat": { "token": new_hb },
+    "auth": { "header": "Authorization", "value": new_auth }
+  });
+
+  // 修改路径：不得进入 multiline_field_diff 泄露明文。
+  let (fields, _) = diff_values("service", "app", &before, &after);
+  let dumped = serde_json::to_string(&fields).unwrap();
+  for secret in [
+    "line1_old_secret",
+    "line2_old_secret",
+    "line1_new_secret",
+    "line2_new_secret",
+    "hb_multiline_old",
+    "hb_multiline_new",
+    "multi_old",
+    "multi_new",
+  ] {
+    assert!(!dumped.contains(secret), "diff_values leaked {secret}");
+  }
+  for f in &fields {
+    assert!(
+      f.lines.is_empty(),
+      "expected whole-value mask for {}",
+      f.path
+    );
+    assert_eq!(f.before, Some(json!("***")), "{}", f.path);
+    assert_eq!(f.after, Some(json!("***")), "{}", f.path);
+    assert!(f.redacted, "{}", f.path);
+    assert!(f.hidden_change, "{}", f.path);
+    assert_eq!(f.note.as_deref(), Some("已变更（值已隐藏）"));
+  }
+
+  // 新增/删除路径（含 var 敏感变量多行值）：同样整值打码。
+  let (added_masked, red_added) =
+    redact_value("service", "app", "", &after);
+  assert!(red_added);
+  assert_eq!(added_masked["env"]["API_SECRET"], json!("***"));
+  assert_eq!(added_masked["heartbeat"]["token"], json!("***"));
+  assert_eq!(added_masked["auth"]["value"], json!("***"));
+
+  let (var_masked, red_var) = redact_value(
+    "var",
+    "DB_PASSWORD",
+    "",
+    &json!({ "value": "pw_line_1\npw_line_2" }),
+  );
+  assert!(red_var);
+  assert_eq!(var_masked["value"], json!("***"));
+}
+
+#[test]
+fn redacts_yaml_blocks_caddy_commands_json_urls_and_dollar_passwords()
+{
+  let before = json!({
+    "env": {
+      "DB_PASSWORD": "my$pass_old",
+      "TOKEN_REF": "[[DB_PASS_V1]]",
+      "SECRET_VAR": "${DB_PASS_V1}"
+    },
+    "access_token_ttl_secs": 1800,
+    "build_env": {
+      "CI_TOKEN": "build_tok_old"
+    },
+    "monitor": {
+      "headers": { "X-Api-Key": "mon_key_old" }
+    },
+    "headers": {
+      "request_set": { "Authorization": "Bearer req_old" },
+      "response_set": { "Set-Cookie": "sid=resp_cookie_old" }
+    },
+    "init_cmd": "mysql -u root -p init_pw_old app && curl -H 'X-Api-Key: curl_key_old' https://ghp_fixturetokold123456@github.com/org/repo",
+    "command": ["app", "--token", "cmd_tok_old", "postgres://u:my$pass_old@db/x"],
+    "caddy": "header_up Authorization \"Bearer caddy_old\"\nheader_up X-Api-Key \"caddy_key_old\"\nbasic_auth {\n  alice $2a$14$oldhashvalue\n}\ntls { dns cloudflare cf_tok_old }\n"
+  });
+  let after = json!({
+    "env": {
+      "DB_PASSWORD": "my$pass_new",
+      "TOKEN_REF": "[[DB_PASS_V2]]",
+      "SECRET_VAR": "${DB_PASS_V2}"
+    },
+    "access_token_ttl_secs": 3600,
+    "build_env": {
+      "CI_TOKEN": "build_tok_new"
+    },
+    "monitor": {
+      "headers": { "X-Api-Key": "mon_key_new" }
+    },
+    "headers": {
+      "request_set": { "Authorization": "Bearer req_new" },
+      "response_set": { "Set-Cookie": "sid=resp_cookie_new" }
+    },
+    "init_cmd": "mysql -u root -p init_pw_new app && curl -H 'X-Api-Key: curl_key_new' https://ghp_fixturetoknew654321@github.com/org/repo",
+    "command": ["app", "--token", "cmd_tok_new", "postgres://u:my$pass_new@db/x"],
+    "caddy": "header_up Authorization \"Bearer caddy_new\"\nheader_up X-Api-Key \"caddy_key_new\"\nbasic_auth {\n  alice $2a$14$newhashvalue\n}\ntls { dns cloudflare cf_tok_new }\n"
+  });
+
+  let (fields, _) = diff_values("service", "app", &before, &after);
+  let dumped = serde_json::to_string(&fields).unwrap();
+  for secret in [
+    "my$pass_old",
+    "my$pass_new",
+    "build_tok_old",
+    "build_tok_new",
+    "mon_key_old",
+    "mon_key_new",
+    "req_old",
+    "req_new",
+    "resp_cookie_old",
+    "resp_cookie_new",
+    "init_pw_old",
+    "init_pw_new",
+    "curl_key_old",
+    "curl_key_new",
+    "ghp_fixturetokold123456",
+    "ghp_fixturetoknew654321",
+    "cmd_tok_old",
+    "cmd_tok_new",
+    "caddy_old",
+    "caddy_new",
+    "caddy_key_old",
+    "caddy_key_new",
+    "$2a$14$oldhashvalue",
+    "$2a$14$newhashvalue",
+    "cf_tok_old",
+    "cf_tok_new",
+  ] {
+    assert!(!dumped.contains(secret), "leaked {secret} in {dumped}");
+  }
+
+  let by_path: BTreeMap<&str, &DiffFieldChange> =
+    fields.iter().map(|f| (f.path.as_str(), f)).collect();
+  assert_eq!(
+    by_path["env.TOKEN_REF"].after,
+    Some(json!("[[DB_PASS_V2]]"))
+  );
+  assert_eq!(
+    by_path["env.SECRET_VAR"].after,
+    Some(json!("${DB_PASS_V2}"))
+  );
+  assert_eq!(
+    by_path["access_token_ttl_secs"].after,
+    Some(json!(3600))
+  );
+  assert!(!by_path["access_token_ttl_secs"].redacted);
+  for path in [
+    "env.DB_PASSWORD",
+    "build_env.CI_TOKEN",
+    "monitor.headers.X-Api-Key",
+    "headers.request_set.Authorization",
+    "headers.response_set.Set-Cookie",
+    "init_cmd",
+    "command",
+  ] {
+    assert!(
+      by_path[path].hidden_change,
+      "expected hidden_change for {path}"
+    );
+  }
+  assert!(by_path["caddy"].hidden_change);
+
+  // 多行 YAML 下一行值、块标量、PGP 私钥块、紧凑 JSON 多键值与引号 compose 环境变量。
+  let text_lines = [
+    "db_password:",
+    "  next_line_plain",
+    "api_secret: |",
+    "  block_scalar_line1",
+    "  block_scalar_line2",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "PGP_BODY_SECRET_DATA",
+    "-----END PGP PRIVATE KEY BLOCK-----",
+    "{\"a\":1,\"password\":\"compact_pw\",\"api_key\":\"compact_ak\"}",
+    "  - \"DB_PASSWORD=quoted_compose_pw\"",
+    "  - \"SAFE_REF=[[KEEP_ME]]\"",
+  ];
+  let (masked, red) = redact_lines(&text_lines);
+  assert!(red);
+  let joined = masked.join("\n");
+  for secret in [
+    "next_line_plain",
+    "block_scalar_line1",
+    "block_scalar_line2",
+    "PGP_BODY_SECRET_DATA",
+    "compact_pw",
+    "compact_ak",
+    "quoted_compose_pw",
+  ] {
+    assert!(
+      !joined.contains(secret),
+      "redact_lines leaked {secret}: {joined}"
+    );
+  }
+  assert!(joined.contains("[[KEEP_ME]]"));
+}
+
+#[test]
+fn dp_fallback_shifted_ordinary_lines_not_marked_hidden() {
+  use std::fmt::Write as _;
+
+  let mut old_content = String::new();
+  let mut new_content = String::from("HEADER=inserted\n");
+  for i in 0..1050 {
+    let _ = writeln!(old_content, "line_{i}=same");
+    let _ = writeln!(new_content, "line_{i}=same");
+  }
+  old_content.push_str("TAIL=old\n");
+  new_content.push_str("TAIL=new\n");
+
+  let f1 = [make_file("/etc/app.conf", &old_content, None)];
+  let f2 = [make_file("/etc/app.conf", &new_content, None)];
+  let (entries, trunc, _) =
+    diff_managed_files("部署 #1", "部署 #2", &f1, &f2, None).unwrap();
+  assert!(trunc);
+  assert_eq!(entries.len(), 1);
+  assert_eq!(entries[0].hidden_changes, 0);
+  assert!(!entries[0].redacted);
+  assert!(!entries[0].diff.contains("已变更（值已隐藏）"));
 }

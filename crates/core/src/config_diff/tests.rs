@@ -42,7 +42,7 @@ pub(super) fn scoped_read_auth(
   }
 }
 
-async fn seed_server(state: &Arc<AppState>, name: &str) {
+pub(super) async fn seed_server(state: &Arc<AppState>, name: &str) {
   let name = name.to_string();
   state
     .db
@@ -75,7 +75,7 @@ pub(super) fn stopped_service(
   .unwrap()
 }
 
-async fn apply_changes(
+pub(super) async fn apply_changes(
   state: &Arc<AppState>,
   caller: &Auth,
   changes: Vec<Change>,

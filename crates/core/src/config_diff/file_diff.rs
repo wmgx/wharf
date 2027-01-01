@@ -135,9 +135,11 @@ fn compute_raw_ops(
   (ops, truncated)
 }
 
-/// 标记相邻删增块里“原值不同但打码后相同”的行。
+/// 标记相邻删增块里“原值不同且经脱敏后相同”的行。
 fn annotate_hidden_ops(
   ops: &[RawOp],
+  old_lines: &[&str],
+  new_lines: &[&str],
   masked_old: &[String],
   masked_new: &[String],
 ) -> (Vec<bool>, usize) {
@@ -169,9 +171,14 @@ fn annotate_hidden_ops(
     let mut used_del = vec![false; del_indices.len()];
     for &(ins_op_idx, ni) in &ins_indices {
       let target = &masked_new[ni];
+      let new_raw = new_lines[ni];
       if let Some(pos) =
         del_indices.iter().enumerate().position(|(k, &(_, oi))| {
-          !used_del[k] && &masked_old[oi] == target
+          !used_del[k]
+            && old_lines[oi] != new_raw
+            && (masked_old[oi] != old_lines[oi]
+              || target.as_str() != new_raw)
+            && &masked_old[oi] == target
         })
       {
         used_del[pos] = true;
@@ -202,8 +209,13 @@ pub(super) fn multiline_field_diff(
   let (masked_new, red_new) = redact_lines(&new_lines);
   let (ops, dp_trunc) = compute_raw_ops(&old_lines, &new_lines);
   truncated |= dp_trunc;
-  let (hidden_flags, hidden_changes) =
-    annotate_hidden_ops(&ops, &masked_old, &masked_new);
+  let (hidden_flags, hidden_changes) = annotate_hidden_ops(
+    &ops,
+    &old_lines,
+    &new_lines,
+    &masked_old,
+    &masked_new,
+  );
 
   const CONTEXT: usize = 2;
   let near = |k: usize| {
@@ -315,8 +327,13 @@ fn unified_file_diff(
     truncated = true;
     reasons.push("差异区域过大，已启用轻量逐行比对".into());
   }
-  let (hidden_flags, hidden_changes) =
-    annotate_hidden_ops(&ops, &masked_old, &masked_new);
+  let (hidden_flags, hidden_changes) = annotate_hidden_ops(
+    &ops,
+    &old_lines,
+    &new_lines,
+    &masked_old,
+    &masked_new,
+  );
 
   let has_diff =
     ops.iter().any(|op| !matches!(op, RawOp::Equal(_, _)));
