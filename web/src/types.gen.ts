@@ -53,12 +53,14 @@ export interface AccessLogsResult {
 }
 
 export interface AccountView {
+  account_id?: string | null;
   display_name?: string | null;
   federation?: boolean | null;
   kind: string;
   name: string;
   project?: string | null;
   project_number?: string | null;
+  region?: string | null;
   /**
    * 脱敏后的 token，例如 `abcd…wxyz`。
    */

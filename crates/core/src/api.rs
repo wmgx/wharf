@@ -899,6 +899,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/dns/{id}", get(crate::dns_records::get))
     .route("/api/accounts", get(list_accounts).post(add_account))
     .route(
+      "/api/cloud/aliyun/connect",
+      get(crate::cloud::aliyun::command)
+        .post(crate::cloud::aliyun::connect),
+    )
+    .route(
+      "/api/accounts/{name}/check",
+      get(crate::cloud::aliyun::check),
+    )
+    .route(
       "/api/cloud/gcp/preflight",
       get(crate::cloud::connect::preflight),
     )
@@ -3268,6 +3277,14 @@ fn mask(token: &str) -> String {
 pub(crate) fn account_view(a: &db::AccountRow) -> AccountView {
   use wharf_providers::gcp::Compute;
   let gcp = a.kind == "gcp";
+  let aliyun = a.kind == "aliyun";
+  let (account_id, region) = if aliyun {
+    crate::cloud::aliyun::account(&a.token)
+      .map(|(id, region)| (Some(id), Some(region)))
+      .unwrap_or_default()
+  } else {
+    (None, None)
+  };
   let (project, project_number) =
     match gcp.then(|| Compute::parse(&a.token).ok()).flatten() {
       Some(Compute::WharfFederation {
@@ -3280,13 +3297,23 @@ pub(crate) fn account_view(a: &db::AccountRow) -> AccountView {
       None => (None, None),
     };
   AccountView {
+    account_id,
+    region,
     name: a.name.clone(),
-    display_name: a.display_name.clone(),
+    display_name: a
+      .display_name
+      .clone()
+      .or_else(|| aliyun.then(|| "阿里云".into())),
     kind: a.kind.clone(),
-    federation: gcp.then_some(project_number.is_some()),
+    federation: (gcp || aliyun)
+      .then_some(aliyun || project_number.is_some()),
     project,
     project_number,
-    token: if gcp { "****".into() } else { mask(&a.token) },
+    token: if gcp || aliyun {
+      "****".into()
+    } else {
+      mask(&a.token)
+    },
     zones: a.zones.clone(),
     warnings: a.warnings.clone(),
     updated_at: to_time(a.updated_at),
@@ -3377,6 +3404,10 @@ async fn discover(
   kind: &str,
   token: &str,
 ) -> Result<wharf_providers::Discovery, ApiError> {
+  if kind == "aliyun" {
+    crate::cloud::aliyun::inspect(s, token).await?;
+    return Ok(wharf_providers::Discovery::default());
+  }
   let factory = wharf_providers::factory(kind).ok_or_else(|| {
     ApiError::invalid(format!("不支持的厂商类型 {kind}")).with_hint(
       format!(
@@ -3416,7 +3447,7 @@ async fn save_account(
   token: String,
 ) -> Result<AccountView, ApiError> {
   let found = discover(s, &kind, &token).await?;
-  let _lock = (kind == "gcp")
+  let _lock = matches!(kind.as_str(), "gcp" | "aliyun")
     .then(|| {
       s.locks
         .acquire(crate::locks::LockSpec::apply([]), "更新云账号")
@@ -3446,6 +3477,11 @@ async fn add_account(
 ) -> ApiResult<AccountView> {
   auth.require(Perm::Admin)?;
   validate_name("账号", &req.name)?;
+  if req.kind == "aliyun" {
+    return Err(
+      ApiError::invalid("阿里云账号只能通过授权命令关联").into(),
+    );
+  }
   if req.kind == "gcp" {
     crate::cloud::require_admin(&auth)?;
     if req.token.len() > 32 * 1024 {
@@ -3484,7 +3520,7 @@ async fn rediscover_account(
     accounts.into_iter().find(|a| a.name == name).ok_or_else(
       || ApiError::not_found(format!("账号 {name} 不存在")),
     )?;
-  if account.kind == "gcp" {
+  if matches!(account.kind.as_str(), "gcp" | "aliyun") {
     crate::cloud::require_admin(&auth)?;
   }
   Ok(Json(
@@ -3585,7 +3621,8 @@ async fn remove_account(
   let Some(kind) = kind else {
     return Ok(Json(json!({ "removed": false })));
   };
-  let cloud = kind == "gcp";
+  let cloud = matches!(kind.as_str(), "gcp" | "aliyun");
+  let aliyun = kind == "aliyun";
   let cloudflare = kind == "cloudflare";
   let _lock = if cloud {
     crate::cloud::require_admin(&auth)?;
@@ -3619,6 +3656,11 @@ async fn remove_account(
     crate::vendor_checks::forget_cloudflare(&s, &name).await;
   }
   let _ = snapshot::sync_runtime(&s.db).await;
+  if removed > 0 && aliyun {
+    return Ok(Json(
+      json!({"removed":true, "warning":"阿里云授权需另外在 Cloud Shell 运行撤销命令清除"}),
+    ));
+  }
   Ok(Json(json!({ "removed": removed > 0 })))
 }
 

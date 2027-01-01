@@ -178,7 +178,9 @@ pub(super) fn validate_issuer(issuer: &str) -> Result<(), ApiError> {
   Ok(())
 }
 
-async fn issuer(state: &AppState) -> Result<String, ApiError> {
+pub(super) async fn issuer(
+  state: &AppState,
+) -> Result<String, ApiError> {
   let url = oidc::issuer(state).await.ok_or_else(issuer_error)?;
   validate_issuer(&url)?;
   Ok(url)
@@ -229,12 +231,10 @@ pub(crate) struct Request {
   level: Option<String>,
 }
 
-async fn existing(
-  s: &AppState,
-  name: &str,
+fn existing(
+  row: &db::AccountRow,
 ) -> Result<(String, String), ApiError> {
-  let row = account_row(s, name).await?;
-  match Compute::parse(&row.token).map_err(provider)? {
+  match Compute::parse(gcp_token(row)?).map_err(provider)? {
     Compute::WharfFederation {
       project_id,
       project_number,
@@ -251,7 +251,9 @@ impl Request {
     s: &AppState,
   ) -> Result<(String, String), ApiError> {
     match (&self.server, &self.account) {
-      (None, Some(account)) => existing(s, account).await,
+      (None, Some(account)) => {
+        existing(&account_row(s, account).await?)
+      }
       (Some(server), None) => {
         let name = server.clone();
         let report = s
@@ -384,16 +386,10 @@ pub(crate) async fn preflight(
   Err(error.into())
 }
 
-pub(crate) async fn command(
-  State(s): State<Arc<AppState>>,
-  auth: Auth,
-  Extension(audit): Extension<AuditSlot>,
-  Query(req): Query<Request>,
-) -> ApiResult<Value> {
-  require_admin(&auth)?;
-  let target = by_name(req.level.as_deref().unwrap_or("read"))?;
-  let (project, number) = req.project(&s).await?;
-  let issuer = issuer(&s).await?;
+pub(super) async fn public_issuer(
+  s: &AppState,
+) -> Result<String, ApiError> {
+  let issuer = issuer(s).await?;
   let url =
     reqwest::Url::parse(&issuer).map_err(|_| issuer_error())?;
   let host = url.domain().ok_or_else(issuer_error)?;
@@ -409,8 +405,21 @@ pub(crate) async fn command(
     || !addresses
       .all(|addr| wharf_api_types::net_probe::is_public(addr.ip()))
   {
-    return Err(issuer_error().into());
+    return Err(issuer_error());
   }
+  Ok(issuer)
+}
+
+pub(crate) async fn command(
+  State(s): State<Arc<AppState>>,
+  auth: Auth,
+  Extension(audit): Extension<AuditSlot>,
+  Query(req): Query<Request>,
+) -> ApiResult<Value> {
+  require_admin(&auth)?;
+  let target = by_name(req.level.as_deref().unwrap_or("read"))?;
+  let (project, number) = req.project(&s).await?;
+  let issuer = public_issuer(&s).await?;
   let command = super::command::generate(
     &project,
     &number,
@@ -433,7 +442,12 @@ pub(crate) async fn revoke(
   Path(name): Path<String>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
-  let (project, number) = existing(&s, &name).await?;
+  let row = account_row(&s, &name).await?;
+  if row.kind == "aliyun" {
+    audit.require_record(format!("生成阿里云撤销命令 {name}"));
+    return aliyun::revoke(&s, &row.token).await;
+  }
+  let (project, number) = existing(&row)?;
   let command = super::command::generate(
     &project,
     &number,
@@ -453,8 +467,16 @@ pub(crate) async fn level(
   Path(name): Path<String>,
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
+  let row = account_row(&s, &name).await?;
+  if row.kind == "aliyun" {
+    audit.require_record(format!("核对阿里云权限 {name}"));
+    let inventory = aliyun::inspect(&s, &row.token).await?;
+    return Ok(Json(
+      json!({"level":"read", "extra_policies":inventory.extra_policies}),
+    ));
+  }
   audit.require_record(format!("核对 Google Cloud 权限 {name}"));
-  let (client, _) = session(&s, &name).await?;
+  let client = open(&s, gcp_token(&row)?).await?;
   Ok(Json(json!({"level":current(&client, None).await?})))
 }
 
@@ -534,7 +556,7 @@ async fn save(
     .await
 }
 
-fn waiting(e: ApiError) -> ApiResult<Value> {
+pub(super) fn waiting(e: ApiError) -> ApiResult<Value> {
   if e.details.as_ref().is_some_and(|v| {
     v["provider_code"] == wharf_providers::error::code::AUTH_FAILED
   }) {
