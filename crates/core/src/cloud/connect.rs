@@ -119,6 +119,118 @@ fn measured(
   Ok(level.name)
 }
 
+pub(super) const GCP_POWER_PERMS: &[&str] = &[
+  "compute.instances.start",
+  "compute.instances.stop",
+  "compute.instances.reset",
+  "compute.instances.get",
+  "compute.zoneOperations.get",
+];
+
+pub(super) const GCP_FIREWALL_WRITE_PERMS: &[&str] = &[
+  "compute.firewalls.create",
+  "compute.firewalls.update",
+  "compute.firewalls.delete",
+  "compute.networks.updatePolicy",
+  "compute.globalOperations.get",
+];
+
+pub(super) async fn gcp_power_level(
+  client: &Session,
+) -> Result<&'static str, ApiError> {
+  let granted = read(client.permissions(GCP_POWER_PERMS)).await?;
+  let ok = GCP_POWER_PERMS
+    .iter()
+    .all(|p| granted.iter().any(|g| g == p));
+  Ok(if ok { "manage" } else { "read" })
+}
+
+pub(super) fn gcp_power_denied(server: &str) -> ApiError {
+  ApiError::new(
+    ErrorCode::Forbidden,
+    "Google Cloud 账号当前权限为“只读”，电源操作需要“管理”（manage）权限",
+  )
+  .with_hint(format!(
+    "在账号中升级权限，或运行 wharf ops account connect gcp --server {server} --level manage --wait"
+  ))
+  .with_details(json!({
+    "current_level": "read",
+    "required_level": "manage",
+  }))
+}
+
+pub(super) async fn require_gcp_power(
+  client: &Session,
+  server: &str,
+) -> Result<(), ApiError> {
+  let granted = read(client.permissions(GCP_POWER_PERMS)).await?;
+  let missing: Vec<_> = GCP_POWER_PERMS
+    .iter()
+    .copied()
+    .filter(|p| !granted.iter().any(|g| g == p))
+    .collect();
+  if missing.is_empty() {
+    return Ok(());
+  }
+  Err(gcp_power_denied(server).with_details(json!({
+    "current_level": "read",
+    "required_level": "manage",
+    "missing_permissions": missing,
+  })))
+}
+
+pub(super) async fn gcp_firewall_writable(
+  client: &Session,
+) -> Result<bool, ApiError> {
+  let granted =
+    read(client.permissions(GCP_FIREWALL_WRITE_PERMS)).await?;
+  Ok(
+    GCP_FIREWALL_WRITE_PERMS
+      .iter()
+      .all(|p| granted.iter().any(|g| g == p)),
+  )
+}
+
+pub(super) fn gcp_firewall_denied(
+  server: &str,
+  current_level: &str,
+  missing: &[&str],
+) -> ApiError {
+  let msg = if current_level == "manage" {
+    "Google Cloud 账号当前权限为“管理”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
+  } else {
+    "Google Cloud 账号当前权限为“只读”，免密钥授权不包含 VPC 防火墙写权限，防火墙当前只读"
+  };
+  ApiError::new(ErrorCode::Forbidden, msg)
+    .with_hint(
+      "免密钥账号暂不支持修改 VPC 防火墙。如需修改，请在 Google Cloud 控制台操作，或为对应服务账号单独授予 VPC 防火墙写权限（如 roles/compute.securityAdmin）",
+    )
+    .with_details(json!({
+      "server": server,
+      "current_level": current_level,
+      "required_level": "firewall",
+      "missing_permissions": missing,
+    }))
+}
+
+pub(super) async fn require_gcp_firewall_write(
+  client: &Session,
+  server: &str,
+) -> Result<(), ApiError> {
+  let granted =
+    read(client.permissions(GCP_FIREWALL_WRITE_PERMS)).await?;
+  let missing: Vec<_> = GCP_FIREWALL_WRITE_PERMS
+    .iter()
+    .copied()
+    .filter(|p| !granted.iter().any(|g| g == p))
+    .collect();
+  if missing.is_empty() {
+    return Ok(());
+  }
+  let level = gcp_power_level(client).await.unwrap_or("read");
+  Err(gcp_firewall_denied(server, level, &missing))
+}
+
 pub(super) async fn require_manage(
   client: &Session,
   snap: &Snapshot,
@@ -202,11 +314,36 @@ fn sign(
   )
 }
 
+#[cfg(test)]
+pub(crate) static TEST_GCP_ENDPOINT: std::sync::Mutex<
+  Option<String>,
+> = std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) static TEST_GCP_LOCK: tokio::sync::Mutex<()> =
+  tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn open(
   state: &AppState,
   token: &str,
 ) -> Result<Session, ApiError> {
   let compute = Compute::parse(token).map_err(provider)?;
+  #[cfg(test)]
+  if let Some(base) = TEST_GCP_ENDPOINT
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()
+  {
+    let project = match compute {
+      Compute::WharfFederation { project_id, .. }
+      | Compute::ServiceAccount { project_id, .. } => project_id,
+    };
+    return gcp::Session::loopback_for_test(
+      project,
+      &base,
+      "test-token",
+    )
+    .map_err(provider);
+  }
   let subject = match &compute {
     Compute::WharfFederation { project_number, .. } => Some(sign(
       &issuer(state).await?,

@@ -97,6 +97,7 @@ pub(super) async fn exchange(
     project,
     bearer: field(&account, "accessToken")?.to_owned(),
     http,
+    api_base: None,
   })
 }
 
@@ -105,10 +106,16 @@ impl Session {
     &self,
     permissions: &[&str],
   ) -> Result<Vec<String>> {
-    let url = format!(
-      "https://cloudresourcemanager.googleapis.com/v1/projects/{}:testIamPermissions",
-      self.project
-    );
+    let url = match &self.api_base {
+      Some(base) => format!(
+        "{base}/crm/v1/projects/{}:testIamPermissions",
+        self.project
+      ),
+      None => format!(
+        "https://cloudresourcemanager.googleapis.com/v1/projects/{}:testIamPermissions",
+        self.project
+      ),
+    };
     let result = post(
       &self.http,
       &url,

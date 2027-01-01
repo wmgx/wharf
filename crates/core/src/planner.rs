@@ -1950,6 +1950,97 @@ fn config_items(
   }
 }
 
+/// 仅为指定服务器受影响的路由和 DNS 记录生成 DNS 修正计划（不自动执行）。
+pub(crate) async fn plan_server_dns(
+  state: &AppState,
+  server: &str,
+  note: &str,
+) -> Result<Option<Planned>, ApiError> {
+  let snap = snapshot::load(&state.db).await?;
+  let world = &snap.world;
+  let net = snap.net(world);
+  let mut route_hosts: BTreeSet<String> = world
+    .routes
+    .iter()
+    .filter(|(host, row)| {
+      !row.spec.internal
+        && row.spec.dns
+          != wharf_api_types::spec::RouteDnsMode::Manual
+        && world.live_gateway(host, &row.spec).is_some_and(|gw| {
+          world.gateways.get(gw).is_some_and(|g| {
+            g.spec.server == server
+              && g.spec.kind
+                != wharf_api_types::spec::GatewayKind::CloudflareTunnel
+          })
+        })
+    })
+    .map(|(host, _)| host.clone())
+    .collect();
+  route_hosts.extend(
+    world
+      .layer4_tls_hosts()
+      .filter(|(_, gw)| {
+        world.gateways.get(*gw).is_some_and(|g| {
+          g.spec.server == server
+            && g.spec.kind
+              != wharf_api_types::spec::GatewayKind::CloudflareTunnel
+        })
+      })
+      .map(|(host, _)| host.to_owned()),
+  );
+  let dns_ids: BTreeSet<String> = world
+    .dns_records
+    .iter()
+    .filter(|(_, row)| row.spec.server_ref() == Some(server))
+    .map(|(id, _)| id.clone())
+    .collect();
+  if route_hosts.is_empty() && dns_ids.is_empty() {
+    return Ok(None);
+  }
+  let mut b = Builder::default();
+  if !route_hosts.is_empty() {
+    dns_items(
+      &mut b,
+      &snap,
+      world,
+      &net,
+      None,
+      Some(&route_hosts),
+      false,
+      None,
+    )
+    .await?;
+  }
+  if !dns_ids.is_empty() {
+    crate::dns_records::plan_items(
+      &mut b,
+      &snap,
+      world,
+      &net,
+      Some(&dns_ids),
+      false,
+    )
+    .await?;
+  }
+  if b.items.is_empty() {
+    return Ok(None);
+  }
+  crate::token_scope::record_dns_routes(
+    &mut b.route_effects,
+    &b.steps,
+    world,
+    world,
+  );
+  Ok(Some(finish_plan(
+    &snap,
+    world,
+    b,
+    vec![],
+    BTreeSet::new(),
+    Some(note),
+  )))
+}
+
 /// 保存计划。
 pub async fn save(
   state: &AppState,

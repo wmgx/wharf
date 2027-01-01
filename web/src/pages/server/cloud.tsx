@@ -24,7 +24,8 @@ import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, CloudAddress, CloudInstance, CloudInventory, CloudOptions, CloudPlanAction, ServerView } from "@/types";
 import type { GcpIdentity } from "@/types.gen";
-import { AccountFirewall } from "./account-firewall";
+import { ServerFirewall } from "./account-firewall";
+import { PowerActions, powerStatusLabel, useServerPower } from "./cloud-power";
 
 export const accountsPath = "/api/accounts?all=true";
 const cloudPath = (name: string) => `/api/accounts/${encodeURIComponent(name)}/cloud`;
@@ -64,7 +65,7 @@ export function Retry({ error, refresh }: { error: unknown; refresh: () => void 
 
 const levels = [
   { id: "read", name: "只读", description: "查看服务器、公网地址和防火墙规则。" },
-  { id: "manage", name: "管理", description: "还可以购买服务器、更换公网 IP。" },
+  { id: "manage", name: "管理", description: "还可以开关机、购买服务器、更换公网 IP。" },
 ] as const;
 export type Level = typeof levels[number]["id"];
 export type ShellCommand = { command: string; shell_url: string };
@@ -307,6 +308,8 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   const accounts = useCloudQuery<AccountView[]>(accountsPath);
   const account = accounts.data?.find((a) => a.kind === "gcp" && a.project === identity.project);
   const inventory = useCloudQuery<CloudInventory>(account ? cloudPath(account.name) : null);
+  const power = useServerPower(server.name, Boolean(account));
+  const powerVm = account && !power.error ? power.data : null;
   const [rotate, setRotate] = useState<string>();
   const [connecting, setConnecting] = useState(false);
   const permission = useCloudLevel(account);
@@ -324,13 +327,23 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   if (instance?.ip) {
     ipStatus = [instance.static_name ? "静态地址" : "临时地址", instance.tier === "PREMIUM" ? "Premium" : instance.tier].filter(Boolean).join(" · ");
   }
+  const refreshAll = () => {
+    inventory.refresh();
+    void power.refresh();
+  };
   return (
     <Card className="overflow-hidden">
-      <div className="flex items-center justify-between gap-3 px-4 py-4 sm:px-5">
+      <div className="flex items-start justify-between gap-3 px-4 py-4 sm:px-5">
         <div className="min-w-0 space-y-1">
           <div className="text-meta text-muted-foreground">公网 IPv4</div>
           <div className="font-mono text-lg font-semibold tracking-tight wrap-anywhere">{ip || "—"}</div>
           <div className="text-meta text-muted-foreground">{ipStatus}</div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-meta text-muted-foreground">
+            {account && <span>云端 · {powerStatusLabel(power, powerVm)}</span>}
+            <span>Agent · {server.online ? "在线" : "离线"}</span>
+          </div>
+          {power.error && <Retry {...power} />}
+          <PowerActions server={server.name} vm={powerVm} onUpgrade={() => setConnecting(true)} onSettled={refreshAll} />
         </div>
         {issue ? (
           <span className="max-w-[48%] text-meta text-right text-muted-foreground">{issue}</span>
@@ -362,7 +375,7 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
       {connecting && (
         <GoogleDialog account={account} project={identity.project} server={server.name}
           initialLevel={account ? "manage" : "read"} onClose={() => setConnecting(false)}
-          onConnected={() => { setConnecting(false); accounts.refresh(); inventory.refresh(); }} />
+          onConnected={() => { setConnecting(false); accounts.refresh(); refreshAll(); }} />
       )}
       {rotate != null && account && data && instance && !issue && (
         <RotateIp
@@ -594,7 +607,11 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
   );
 }
 
-export function AccountInventory({ account, permission }: { account: string; permission: ReturnType<typeof useCloudLevel> }) {
+export function AccountInventory({ account, permission, onUpgrade }: {
+  account: string;
+  permission: ReturnType<typeof useCloudLevel>;
+  onUpgrade?: () => void;
+}) {
   const inventory = useCloudQuery<CloudInventory>(cloudPath(account));
   const [tab, setTab] = useState("instances");
   const [linked, setLinked] = useState<"all" | "linked" | "unlinked">("all");
@@ -660,7 +677,7 @@ export function AccountInventory({ account, permission }: { account: string; per
         </div>
       </TabsContent>
       <TabsContent value="firewall">
-        <AccountFirewall account={account} servers={instances.flatMap((vm) => vm.server ? [vm.server] : [])} />
+        <ServerFirewall key={account} upgrade={onUpgrade ?? (() => {})} account={account} servers={instances.flatMap((vm) => vm.server ? [vm.server] : [])} />
       </TabsContent>
       {tab !== "firewall" && <div className="text-meta text-muted-foreground">{priceDate} 公开价快照 · USD · 每月 {hours} 小时{tab === "instances" && " · 不含磁盘和网络"}</div>}
     </Tabs>
