@@ -579,6 +579,8 @@ fn effect(
     "account rename" => return ("direct", &["admin"]),
     "server cloud list"
     | "server cloud options"
+    | "server firewall list"
+    | "server power status"
     | "account connect gcp"
     | "account connect aliyun"
     | "account check"
@@ -586,7 +588,17 @@ fn effect(
     | "account revoke-command" => {
       return ("read", &["admin"]);
     }
-    "server cloud create" | "server cloud rotate-ip" => {
+    "server firewall confirm" | "server firewall rollback" => {
+      return ("direct", &["admin", "apply"]);
+    }
+    "server cloud create"
+    | "server cloud rotate-ip"
+    | "server firewall add"
+    | "server firewall edit"
+    | "server firewall rm"
+    | "server power start"
+    | "server power stop"
+    | "server power reboot" => {
       return ("plan", &["plan", "admin"]);
     }
     "protect ssh" | "protect firewall" | "protect isolate"
@@ -839,7 +851,14 @@ fn returns(command: &str) -> Option<&'static str> {
     "server list" | "server show" => "server_view",
     "server cloud list" => "cloud_inventory",
     "server cloud options" => "cloud_options",
-    "server cloud create" | "server cloud rotate-ip" => "plan",
+    "server cloud create"
+    | "server cloud rotate-ip"
+    | "server firewall add"
+    | "server firewall edit"
+    | "server firewall rm"
+    | "server power start"
+    | "server power stop"
+    | "server power reboot" => "plan",
     "service list" | "service show" => "service_view",
     "gateway list" | "gateway show" => "gateway_view",
     "route list" => "route_view",
@@ -996,7 +1015,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
               | "rename",
             ..
           ]
-          | ["server", "cloud", ..]
+          | ["server", "cloud" | "firewall" | "power", ..]
           | ["note" | "forget" | "cp" | "edit"]
           | ["kb", "hint", ..]
           | ["core", "status"]

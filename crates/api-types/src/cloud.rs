@@ -104,6 +104,19 @@ pub struct CloudPlan {
   deny_unknown_fields
 )]
 pub enum CloudAction {
+  Power {
+    server: String,
+    operation: PowerAction,
+  },
+  Firewall {
+    server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<FirewallRule>,
+  },
   Create {
     account: String,
     zone: String,
@@ -118,4 +131,26 @@ pub enum CloudAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
   },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallRule {
+  pub proto: String,
+  pub ports: String,
+  pub source: String,
+  pub policy: String,
+  #[serde(default)]
+  pub description: String,
+  pub priority: u16,
+}
+
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+  Start,
+  Stop,
+  Reboot,
 }

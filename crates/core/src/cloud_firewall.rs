@@ -1,5 +1,5 @@
 //! 只读核对云主机的入站规则。缓存里不放凭据和原始响应。
-mod aliyun;
+pub(crate) mod aliyun;
 
 use crate::{
   cloud, db, snapshot::Snapshot, source_trust, state::AppState,
@@ -327,12 +327,49 @@ impl Stack {
 }
 
 #[derive(Default)]
-struct Firewall {
+pub(crate) struct Firewall {
   stacks: Vec<Stack>,
   error: Option<&'static str>,
 }
 
 impl Firewall {
+  // 探测机来源已知时匹配其网段；来源未知时只把完全关闭视为有意关闭。
+  pub(crate) fn permits(
+    &self,
+    target: IpAddr,
+    port: u16,
+    source: Option<IpAddr>,
+  ) -> Option<bool> {
+    let family = if target.is_ipv6() { "ipv6" } else { "ipv4" };
+    let Some(source) =
+      source.filter(|ip| ip.is_ipv6() == target.is_ipv6())
+    else {
+      return match self.reach("tcp", port, Some(family)) {
+        Reach::Closed => Some(false),
+        Reach::Open => Some(true),
+        _ => None,
+      };
+    };
+    for stack in
+      self.stacks.iter().filter(|s| s.v6 == target.is_ipv6())
+    {
+      for r in stack
+        .rules
+        .as_ref()?
+        .iter()
+        .filter(|r| r.matches("tcp", port))
+      {
+        if r.unknown {
+          return None;
+        }
+        if r.sources.iter().any(|net| net.contains(&source)) {
+          return Some(!r.deny);
+        }
+      }
+    }
+    Some(false)
+  }
+
   fn parse(nics: Vec<InterfaceFirewall>) -> Self {
     let mut result = Self::default();
     for nic in nics {
@@ -365,7 +402,7 @@ impl Firewall {
     result
   }
 
-  fn reach(
+  pub(crate) fn reach(
     &self,
     proto: &str,
     port: u16,
@@ -433,6 +470,20 @@ fn target<'a>(
     return None;
   }
   Some((Identity::Aliyun(id.clone()), account))
+}
+
+pub(crate) fn linked_instance(
+  snap: &Snapshot,
+  server: &str,
+) -> Option<(AliyunIdentity, String)> {
+  match target(snap, server)? {
+    (Identity::Aliyun(id), name)
+      if snap.world.servers.contains_key(server) =>
+    {
+      Some((id, name.into()))
+    }
+    _ => None,
+  }
 }
 
 pub fn configured(snap: &Snapshot, server: &str) -> bool {

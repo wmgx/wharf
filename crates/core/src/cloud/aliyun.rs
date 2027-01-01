@@ -1,4 +1,4 @@
-//! 只读关联。先在目标地域核对上报的实例，成功后才保存账号。
+//! 先在云端核对角色权限和上报的实例，成功后才保存账号。
 use super::*;
 use crate::{api::account_view, audit::AuditSlot, oidc};
 use axum::Extension;
@@ -15,7 +15,34 @@ const LIMIT: Duration = Duration::from_secs(90);
 pub(crate) struct Request {
   server: String,
   #[serde(default)]
+  level: Option<Level>,
+  #[serde(default)]
   name: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Level {
+  Read,
+  Manage,
+}
+
+impl Level {
+  fn name(self) -> &'static str {
+    match self {
+      Self::Read => "read",
+      Self::Manage => "manage",
+    }
+  }
+}
+
+pub(super) fn level(inventory: &Inventory) -> &'static str {
+  if inventory.manage {
+    Level::Manage
+  } else {
+    Level::Read
+  }
+  .name()
 }
 
 async fn identity(
@@ -103,12 +130,16 @@ pub(crate) async fn command(
   require_admin(&auth)?;
   let id = identity(&s, &req.server).await?;
   let issuer = connect::public_issuer(&s).await?;
+  let target = req.level.unwrap_or(Level::Read);
   let command =
-    aliyun_command::generate(&id.account_id, &issuer, false)?;
-  audit
-    .require_record(format!("生成阿里云授权命令 {}", id.account_id));
+    aliyun_command::generate(&id.account_id, &issuer, Some(target))?;
+  audit.require_record(format!(
+    "生成阿里云授权命令 {} {}",
+    id.account_id,
+    target.name()
+  ));
   Ok(Json(json!({
-    "account_id":id.account_id, "level":"read", "command":command, "shell_url":SHELL
+    "account_id":id.account_id, "level":target.name(), "command":command, "shell_url":SHELL
   })))
 }
 
@@ -118,7 +149,7 @@ pub(super) async fn revoke(
 ) -> ApiResult<Value> {
   let (id, _) = account(token)?;
   let command =
-    aliyun_command::generate(&id, &connect::issuer(s).await?, true)?;
+    aliyun_command::generate(&id, &connect::issuer(s).await?, None)?;
   Ok(Json(json!({"command":command, "shell_url":SHELL})))
 }
 
@@ -174,7 +205,7 @@ pub(crate) async fn check(
     .collect::<Vec<_>>();
   servers.sort();
   Ok(Json(json!({
-    "level":"read", "instances":inventory.instances.len(), "servers":servers,
+    "level":level(&inventory), "instances":inventory.instances.len(), "servers":servers,
     "extra_policies":inventory.extra_policies
   })))
 }
@@ -261,14 +292,24 @@ pub(crate) async fn connect(
         return Ok(wait);
       }
     };
+    let current = level(&inventory);
+    if let Some(target) = req.level
+      && current != target.name()
+    {
+      let reason = match target {
+        Level::Manage => "正在等待“管理”权限生效",
+        Level::Read => "正在等待撤销“管理”权限",
+      };
+      return Ok(Json(json!({"connected":false, "reason":reason})));
+    }
     let matches = linked(
       &s, &id.account_id, &id.region, &inventory.instances,
     ).await?;
     let row = save(&s, req, id, token, &matches, deadline).await?;
-    audit.set_detail(format!("关联阿里云账号 {} read", row.name));
+    audit.set_detail(format!("关联阿里云账号 {} {current}", row.name));
     let mut result = json!(account_view(&row));
     result["connected"] = json!(true);
-    result["level"] = json!("read");
+    result["level"] = json!(current);
     result["linked"] = json!(matches.len());
     result["extra_policies"] = json!(inventory.extra_policies);
     tokio::spawn(async move {
@@ -364,6 +405,7 @@ mod tests {
     };
     let req = Request {
       server: "s1".into(),
+      level: None,
       name: None,
     };
     let next = json!({"type":"wharf_federation","account_id":ID,"region":id.region}).to_string();

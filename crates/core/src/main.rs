@@ -408,6 +408,7 @@ async fn main() -> anyhow::Result<()> {
     tasks::recover(&state).await?;
     armed_apply::spawn_recovery(state.clone());
   }
+  apply::recover_cloud(&state).await?;
   core_move::spawn_expiry(state.clone());
   jobs::spawn(state.clone());
   agent_upgrade::spawn_upgrade_recovery(state.clone());
