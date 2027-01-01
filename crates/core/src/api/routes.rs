@@ -584,6 +584,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     )
     .route("/api/servers/{name}/exec", post(crate::shell::exec))
     .route(
+      "/api/servers/{name}/session",
+      post(crate::shell::session::request),
+    )
+    .route("/api/session/list", post(crate::shell::session::list))
+    .route(
       "/api/servers/{name}/terminal",
       get(crate::terminal::open_host),
     )
