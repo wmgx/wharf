@@ -141,18 +141,6 @@ pub fn require_with(
   core_server: Option<&str>,
 ) -> Result<(), AppError> {
   let access = assess(target);
-  if access.human_only && !auth.human {
-    return Err(
-      ApiError::new(
-        ErrorCode::Forbidden,
-        "宿主机终端只能在页面上由人登录后打开，不能用 API token 访问",
-      )
-      .with_hint(
-        "请在浏览器登录 Wharf 页面，进入“服务器详情 → 终端”打开",
-      )
-      .into(),
-    );
-  }
   if !access.required || auth.human {
     return Ok(());
   }
@@ -166,8 +154,16 @@ pub fn require_with(
       ApiError::internal("宿主机操作缺少目标服务器或能力").into(),
     );
   };
+  if access.interactive && !auth.has(Perm::Admin) {
+    return Err(ApiError::new(ErrorCode::Forbidden, format!("用 API token 打开宿主机终端需要 admin 权限（当前 token 有：{}）", have(&auth.perms)))
+      .with_hint("请在页面“服务器详情 → 终端”打开，或换一个同时有 host 和 admin 权限的 token").into());
+  }
   require_core_admin(&auth.perms, &server, core_server, &reason)?;
   require_enabled(cap, &server, settings, &reason)?;
+  // 终端等同于执行任意命令，不能绕过关闭的宿主机命令开关。
+  if access.interactive {
+    require_enabled(HostCap::HostExec, &server, settings, &reason)?;
+  }
   Ok(())
 }
 

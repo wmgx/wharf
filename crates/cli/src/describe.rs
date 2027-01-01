@@ -496,7 +496,7 @@ fn effect(
       return ("direct", &["apply", "exec", "confirm"]);
     }
     "cp" => return ("direct", &["exec", "host"]),
-    "shell" => return ("read", &[]),
+    "shell" => return ("direct", &["host", "admin"]),
     "service shell" => return ("direct", &["exec"]),
     "server rename" | "server rm" => return ("direct", &["admin"]),
     "server onboard" => return ("plan", &["admin", "read", "plan"]),
