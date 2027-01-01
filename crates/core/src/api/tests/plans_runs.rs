@@ -473,3 +473,206 @@ async fn plan_and_apply_route_sso_account_atomically() {
   )
   .await;
 }
+
+#[tokio::test]
+async fn combined_service_and_route_plan_is_single_plan_and_idempotent()
+ {
+  crate::gate::with_test_render_context(
+    "test-gate-public-key",
+    "https://core.example.test",
+    async {
+      let s = crate::rules::tests::test_state();
+      s.db
+        .call(|c| {
+          for (kind, name, spec) in [
+            ("server", "s1", json!({"public_ip": "203.0.113.10"})),
+            (
+              "gateway",
+              "edge",
+              json!({"kind": "caddy", "server": "s1", "default": true}),
+            ),
+          ] {
+            db::apply_write(
+              c,
+              &db::Write::Upsert {
+                kind: kind.into(),
+                name: name.into(),
+                spec,
+                meta: json!({}),
+              },
+            )?;
+          }
+          Ok(())
+        })
+        .await
+        .unwrap();
+      let sha = "a".repeat(64);
+      let service_spec: wharf_api_types::spec::ServiceSpec =
+        serde_json::from_value(json!({
+          "server": "s1",
+          "source": { "build": { "upload": sha } },
+          "ports": [{ "name": "http", "container": 8000 }]
+        }))
+        .unwrap();
+      let route_spec: wharf_api_types::spec::RouteSpec =
+        serde_json::from_value(json!({
+          "hostname": "demo.example.test",
+          "service": "demo",
+          "port": "http",
+          "dns": "manual",
+          "sso": { "mode": "gate" }
+        }))
+        .unwrap();
+      let req = PlanRequest {
+        changes: vec![
+          wharf_api_types::spec::Change::UpsertService {
+            name: "demo".into(),
+            spec: service_spec,
+            no_defaults: true,
+            adopt: None,
+            pins: None,
+            commit: None,
+            migrate: None,
+          },
+          wharf_api_types::spec::Change::UpsertRoute {
+            spec: route_spec,
+            basic_auth: None,
+            sso_account: None,
+          },
+        ],
+        ..Default::default()
+      };
+      // 新建服务 + 路由合在一份计划里
+      let snap = snapshot::load(&s.db).await.unwrap();
+      let planned =
+        planner::make_plan_inner(&s, req.clone(), snap, true, true)
+          .await
+          .unwrap();
+      assert!(
+        planned
+          .plan
+          .items
+          .iter()
+          .any(|item| item.address == "service/demo")
+      );
+      assert!(
+        planned
+          .plan
+          .items
+          .iter()
+          .any(|item| item.address == "route/demo.example.test")
+      );
+      // 落库后再提交同一请求应为零变化
+      let plan_copy = planned.plan;
+      let writes_copy = planned.writes;
+      s.db
+        .call_credentials(move |c, key| {
+          let tx = c.transaction().map_err(sql_err)?;
+          apply::apply_writes_with_key(
+            &tx,
+            Some(key),
+            &plan_copy,
+            &writes_copy,
+            true,
+            None,
+          )?;
+          tx.commit().map_err(sql_err)?;
+          Ok(())
+        })
+        .await
+        .unwrap();
+      let snap = snapshot::load(&s.db).await.unwrap();
+      let replay =
+        planner::make_plan_inner(&s, req, snap, true, true)
+          .await
+          .unwrap();
+      assert!(
+        replay.plan.items.is_empty(),
+        "repeat plan items: {:?}",
+        replay.plan.items
+      );
+    },
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn plan_aggregates_missing_server_accounts_secrets_and_gateway_together()
+ {
+  let s = crate::rules::tests::test_state();
+  let req = PlanRequest {
+    changes: vec![
+      wharf_api_types::spec::Change::UpsertService {
+        name: "broken".into(),
+        spec: serde_json::from_value(json!({
+          "server": "no-server",
+          "source": {
+            "build": {
+              "upload": "b".repeat(64),
+              "build_secrets": { "npm": "NO_BUILD_SECRET" }
+            }
+          },
+          "ports": [{ "name": "http", "container": 8080 }],
+          "env": {
+            "API_KEY": "[[NO_SECRET]]",
+            "APP_PASS": "[[account.no-env-acc.password]]"
+          }
+        }))
+        .unwrap(),
+        no_defaults: true,
+        adopt: None,
+        pins: None,
+        commit: None,
+        migrate: None,
+      },
+      wharf_api_types::spec::Change::UpsertRoute {
+        spec: serde_json::from_value(json!({
+          "hostname": "broken.example.test",
+          "service": "broken",
+          "port": "http",
+          "gateway": "no-gw",
+          "dns": "manual",
+          "sso": {
+            "mode": "login",
+            "login": {
+              "use_account": true,
+              "steps": [{
+                "method": "POST",
+                "path": "/login",
+                "form": {"u": "{{account.username}}", "p": "{{account.password}}"},
+                "extract": [{"from": "cookie", "name": "sid", "cookie": "sid"}]
+              }],
+              "write": [{"cookie": {"name": "sid", "value": "{{sid}}"}}]
+            }
+          }
+        }))
+        .unwrap(),
+        basic_auth: None,
+        sso_account: Some("no-sso-acc".into()),
+      },
+    ],
+    ..Default::default()
+  };
+  let snap = snapshot::load(&s.db).await.unwrap();
+  let error = planner::make_plan_inner(&s, req, snap, true, true)
+    .await
+    .err()
+    .unwrap();
+  assert_eq!(error.code, ErrorCode::InvalidInput);
+  let missing = error
+    .details
+    .as_ref()
+    .and_then(|d| d["missing"].as_array())
+    .unwrap();
+  let has = |kind: &str, target: &str| {
+    missing
+      .iter()
+      .any(|row| row["kind"] == kind && row["target"] == target)
+  };
+  assert!(has("server", "no-server"), "{missing:?}");
+  assert!(has("gateway", "no-gw"), "{missing:?}");
+  assert!(has("secret", "NO_SECRET"), "{missing:?}");
+  assert!(has("secret", "NO_BUILD_SECRET"), "{missing:?}");
+  assert!(has("account", "no-env-acc"), "{missing:?}");
+  assert!(has("account", "no-sso-acc"), "{missing:?}");
+}

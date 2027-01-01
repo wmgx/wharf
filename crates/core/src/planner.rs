@@ -344,28 +344,6 @@ async fn make_plan_scoped(
       }
     }
   }
-  if !extra_sso_accounts.is_empty() {
-    let accounts: BTreeSet<String> =
-      extra_sso_accounts.values().cloned().collect();
-    state
-      .db
-      .call(move |c| {
-        for account in accounts {
-          if !crate::app_accounts::exists(c, &account)? {
-            return Err(
-              ApiError::not_found(format!(
-                "应用账号 {account} 不存在"
-              ))
-              .with_hint(
-                "用 wharf network sso account list 查看或先创建账号",
-              ),
-            );
-          }
-        }
-        Ok(())
-      })
-      .await?;
-  }
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -484,11 +462,13 @@ async fn make_plan_scoped(
         ),
       );
     }
-    if old.is_none_or(|old| {
-      old.spec != row.spec
-        && !crate::service_monitor::config_only(old, row)
-    }) && (has_external(&row.spec)
-      || old.is_some_and(|old| has_external(&old.spec)))
+    if desired.servers.contains_key(&row.spec.server)
+      && old.is_none_or(|old| {
+        old.spec != row.spec
+          && !crate::service_monitor::config_only(old, row)
+      })
+      && (has_external(&row.spec)
+        || old.is_some_and(|old| has_external(&old.spec)))
     {
       state.hub.host_bind_conn_id(&row.spec.server)?;
     }
@@ -519,7 +499,11 @@ async fn make_plan_scoped(
     &desired,
     &snap.secrets,
   )?;
-  crate::missing_refs::check_plan(&desired, &snap)?;
+  crate::missing_refs::check_plan_with_sso_accounts(
+    &desired,
+    &snap,
+    &extra_sso_accounts,
+  )?;
   for (name, row) in &desired.services {
     if let Some(binding) = &row.spec.actions {
       crate::service_actions::action_port(

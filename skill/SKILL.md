@@ -53,6 +53,9 @@ wharf server list -q
 ## 部署和回滚计划
 
 ```bash
+wharf up ./app --json
+wharf up ./app --init --json
+wharf up ./app --init --from app --json
 wharf deploy ./app --server s1 --port http=8000 --json
 wharf service deploy app --server s1 --image nginx:stable --port http=80 --json
 wharf service deploy app --server s1 --compose ./compose.yml --port http=:8080 --json
@@ -60,6 +63,8 @@ wharf service show app --json
 wharf service history app --json
 wharf service rollback app --json
 ```
+
+代码仓库根目录带 `wharf.toml` 时优先用 `wharf up [目录]`（只读指定目录、不向上递归），一条命令打包源码并生成同时含服务和路由的计划；默认只预览，加 `--apply` 执行（高危变更仍须 `--confirm`），未写字段保持线上现值并在预览列出，删域名只提示不自动删线上路由，环境变量密钥只能写 `[[NAME]]` 引用。新项目用 `wharf up --init` 生成配置，已有本机源码服务用 `wharf up --init --from <服务>` 反向生成（绝不写密钥明文，不覆盖已有文件）。字段说明查 `wharf schema wharf_manifest`。
 
 三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、包管理器（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`）、Dockerfile 和默认端口；源码构建支持 `--build-arg`、`--target`、`--build-secret`（敏感构建凭据勿放 `--build-arg`）、`--push-to`（构建后推送到镜像仓库）以及 `wharf service rebuild <名> --no-cache`。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
 更新已有服务时只传要调整的参数。执行后检查 `service show` 和日志，回滚可用 `--to <部署记录ID>` 指定版本。
