@@ -11,10 +11,14 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
-  agent::{FILE_CHUNK, FileChunk, FileVersion, FilesOp},
+  agent::{
+    FILE_CHUNK, FileChunk, FileVersion, FilesOp, HOST_DIR_LIMIT,
+    HostEntry, HostInspect, HostKind, HostWriteOptions,
+  },
 };
 
 use crate::{
@@ -75,19 +79,44 @@ pub(crate) fn handle_host(
   op: FilesOp,
 ) -> Result<Value, ApiError> {
   let path = match &op {
-    FilesOp::HostRead { path, .. }
+    FilesOp::HostInspect { path, .. }
+    | FilesOp::HostMkdir { path }
+    | FilesOp::HostRead { path, .. }
     | FilesOp::HostWrite { path, .. }
     | FilesOp::HostAbort { path, .. } => path,
     _ => return Err(ApiError::invalid("不是宿主机文件操作")),
   };
-  if !path.starts_with('/') || path.ends_with('/') {
+  if !path.starts_with('/')
+    || path.ends_with('/')
+    || path.contains('\n')
+  {
     return Err(ApiError::invalid("宿主机文件需要绝对路径"));
   }
   host_file(DirFd::open_dir(root).map_err(io_err(root))?, op)
 }
 
+fn host_dirs(
+  mut dir: DirFd,
+  names: &[CString],
+  path: &str,
+) -> Result<DirFd, ApiError> {
+  for name in names {
+    dir = dir
+      .ensure_subdir(name, 0o700)
+      .map_err(io_err(Path::new(path)))?;
+  }
+  Ok(dir)
+}
+
 fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
   match op {
+    FilesOp::HostInspect { path, inspect } => {
+      inspect_host(root, &path, inspect)
+    }
+    FilesOp::HostMkdir { path } => {
+      host_dirs(root, &parse_rel(&path)?, &path)?;
+      Ok(Value::Null)
+    }
     FilesOp::HostRead {
       path,
       offset,
@@ -102,6 +131,7 @@ fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
       data,
       last,
       upload,
+      options,
     } => {
       let segments = parse_rel(&path)?;
       let (name, dirs) = segments
@@ -118,6 +148,7 @@ fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
           last,
           upload: Some(&upload),
           data_mode: Some(0o600),
+          host: Some(&options),
         },
       )?;
       Ok(Value::Null)
@@ -128,6 +159,188 @@ fn host_file(root: DirFd, op: FilesOp) -> Result<Value, ApiError> {
     }
     _ => unreachable!(),
   }
+}
+
+fn host_entry(
+  parent: &DirFd,
+  name: &CStr,
+  path: &Path,
+) -> Result<HostEntry, ApiError> {
+  let name_str = name
+    .to_str()
+    .map_err(|_| ApiError::invalid("文件名不是 UTF-8"))?;
+  let st = parent.lstat(name).map_err(|e| {
+    if e.kind() == io::ErrorKind::NotFound {
+      ApiError::not_found(format!("没有 {name_str}"))
+    } else {
+      io_err(&path.join(name_str))(e)
+    }
+  })?;
+  let kind = match st.st_mode & libc::S_IFMT {
+    libc::S_IFDIR => HostKind::Dir,
+    libc::S_IFREG => HostKind::File,
+    libc::S_IFLNK => HostKind::Link,
+    _ => HostKind::Special,
+  };
+  Ok(HostEntry {
+    name: name_str.to_owned(),
+    kind,
+    size: st.st_size.max(0) as u64,
+    exec: u32::from((st.st_mode & 0o111) as u8),
+    hardlink: kind == HostKind::File && st.st_nlink > 1,
+    sha256: None,
+    link: None,
+  })
+}
+
+fn inspect_host(
+  root: DirFd,
+  path: &str,
+  inspect: HostInspect,
+) -> Result<Value, ApiError> {
+  let segs = parse_rel(path)?;
+  let p = Path::new(path);
+  let err = io_err(p);
+  if matches!(inspect, HostInspect::List) {
+    let dir = walk(root, &segs, path, false)?;
+    let (names, limited) =
+      dir.read_names_limited(HOST_DIR_LIMIT).map_err(err)?;
+    if limited {
+      return Err(
+        ApiError::invalid(format!(
+          "{path} 超过单目录 {HOST_DIR_LIMIT} 项上限"
+        ))
+        .with_details(
+          serde_json::json!({"host_dir_limit": HOST_DIR_LIMIT}),
+        ),
+      );
+    }
+    let entries: Vec<_> = names
+      .iter()
+      .filter(|name| {
+        !name.to_bytes().ends_with(UPLOAD_SUFFIX.as_bytes())
+      })
+      .map(|name| host_entry(&dir, name, p))
+      .collect();
+    return to_value(entries);
+  }
+  let (name, dirs) = segs
+    .split_last()
+    .ok_or_else(|| ApiError::invalid("路径不对"))?;
+  let (parent, mut entry) = match walk(root, dirs, path, false)
+    .and_then(|parent| {
+      let entry = host_entry(&parent, name, p.parent().unwrap())?;
+      Ok((parent, entry))
+    }) {
+    Err(e) if e.code == ErrorCode::NotFound => {
+      return Ok(Value::Null);
+    }
+    result => result?,
+  };
+  if entry.kind == HostKind::Link {
+    // 只读取链接本身。把相对目标中的 .. 消掉，提示的路径才能直接用于 edit。
+    let target = p
+      .parent()
+      .unwrap()
+      .join(parent.readlink(name).map_err(err)?);
+    let mut absolute = std::path::PathBuf::from("/");
+    for part in target.components() {
+      match part {
+        std::path::Component::Normal(name) => absolute.push(name),
+        std::path::Component::ParentDir => {
+          absolute.pop();
+        }
+        _ => {}
+      }
+    }
+    entry.link = Some(absolute.display().to_string());
+  } else if entry.kind == HostKind::File
+    && matches!(inspect, HostInspect::Hash)
+  {
+    let mut file = open_host_file(&parent, name, p, 100 << 20)?;
+    let before = file_version(&file.metadata().map_err(&err)?);
+    let mut digest = Sha256::new();
+    let size =
+      io::copy(&mut (&mut file).take((100 << 20) + 1), &mut digest)
+        .map_err(&err)?;
+    if size != entry.size
+      || size > 100 << 20
+      || before != file_version(&file.metadata().map_err(err)?)
+    {
+      return Err(ApiError::new(
+        ErrorCode::Conflict,
+        "计算 SHA-256 期间文件已变化",
+      ));
+    }
+    entry.sha256 = Some(hex::encode(digest.finalize()));
+  }
+  to_value(entry)
+}
+
+fn open_host_file(
+  parent: &DirFd,
+  name: &CStr,
+  path: &Path,
+  max: u64,
+) -> Result<File, ApiError> {
+  let err = io_err(path);
+  let f = File::from(
+    parent
+      .open_file(name, libc::O_RDONLY | NOFOLLOW, 0)
+      .map_err(&err)?,
+  );
+  let meta = f.metadata().map_err(err)?;
+  if !meta.is_file() || meta.nlink() != 1 || meta.len() > max {
+    return Err(ApiError::invalid(
+      "文件不是单链接普通文件或超过大小上限",
+    ));
+  }
+  Ok(f)
+}
+
+fn edit_conflict() -> ApiError {
+  ApiError::new(ErrorCode::Conflict, "远端文件已变化，拒绝写回")
+}
+
+// 在同一父目录 fd 下读原件，校验和备份使用同一份字节。
+fn backup_edit(
+  parent: &DirFd,
+  name: &CStr,
+  path: &Path,
+  expected: &str,
+) -> Result<(), ApiError> {
+  let err = io_err(path);
+  let mut data = Vec::new();
+  open_host_file(parent, name, path, 1 << 20)?
+    .take((1 << 20) + 1)
+    .read_to_end(&mut data)
+    .map_err(&err)?;
+  if data.len() > 1 << 20
+    || hex::encode(Sha256::digest(&data)) != expected
+  {
+    return Err(edit_conflict());
+  }
+  let backup = CString::new(format!(
+    "{}.wharf-bak-{}",
+    name.to_string_lossy(),
+    chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+  ))
+  .map_err(|_| ApiError::invalid("备份路径不对"))?;
+  let mut file = File::from(
+    parent
+      .open_file(
+        &backup,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | NOFOLLOW,
+        0o600,
+      )
+      .map_err(&err)?,
+  );
+  if let Err(e) = file.write_all(&data).and_then(|_| file.sync_all())
+  {
+    let _ = parent.unlink(&backup);
+    return Err(err(e));
+  }
+  Ok(())
 }
 
 fn handle_in(
@@ -219,6 +432,7 @@ fn handle_in(
           last,
           upload: upload.as_deref(),
           data_mode: None,
+          host: None,
         },
       )?;
       Ok(Value::Null)
@@ -243,6 +457,7 @@ fn handle_in(
           last,
           upload: Some(&upload),
           data_mode: Some(mode),
+          host: None,
         },
       )?;
       Ok(Value::Null)
@@ -414,6 +629,7 @@ struct WriteOpts<'a> {
   last: bool,
   upload: Option<&'a str>,
   data_mode: Option<u32>,
+  host: Option<&'a HostWriteOptions>,
 }
 
 /// 先写临时文件，最后一块写完再原子改名。
@@ -431,6 +647,18 @@ fn write(
   let bytes = STANDARD
     .decode(opts.data)
     .map_err(|e| ApiError::invalid(format!("数据不对：{e}")))?;
+  let edit = opts.host.and_then(|o| o.edit_sha256.as_deref());
+  if edit.is_some()
+    && (!opts.last
+      || opts.offset != 0
+      || bytes.len() > 1 << 20
+      || bytes.contains(&0)
+      || std::str::from_utf8(&bytes).is_err())
+  {
+    return Err(ApiError::invalid(
+      "只能编辑 1 MiB 以内的 UTF-8 文本",
+    ));
+  }
   let tmp = upload_name(name, opts.upload)?;
   if opts.offset == 0
     && let Err(e) = parent.unlink(&tmp)
@@ -471,13 +699,17 @@ fn write(
       (st.st_uid, st.st_gid)
     }
   };
+  if let Some(expected) = edit {
+    previous.ok_or_else(edit_conflict)?;
+    backup_edit(parent, name, path, expected)?;
+  }
   // chown 可能清除 set-ID 位，先改属主再恢复原文件权限。
   std::os::unix::fs::fchown(&f, Some(owner.0), Some(owner.1))
     .map_err(&err)?;
-  let permissions = previous
+  let mut permissions = previous
     .map(|st| {
       st.st_mode
-        & if opts.data_mode.is_some() {
+        & if opts.data_mode.is_some() && edit.is_none() {
           0o777
         } else {
           0o7777
@@ -490,6 +722,14 @@ fn write(
         mode
       })
     });
+  if edit.is_none()
+    && let Some(exec) = opts.host.and_then(|o| o.exec)
+  {
+    let mode = permissions.unwrap_or(0o600) & 0o666;
+    permissions = Some(
+      mode | ((mode >> 2) & libc::mode_t::from((exec & 0o111) as u8)),
+    );
+  }
   if let Some(mode) = permissions {
     check(unsafe { libc::fchmod(f.as_raw_fd(), mode) })
       .map_err(&err)?;
@@ -502,6 +742,20 @@ fn write(
     return Err(ApiError::invalid("临时文件被替换了，请重新上传"));
   }
   drop(f);
+  if edit.is_some()
+    && let Some(original) = previous
+  {
+    let now = parent.lstat(name).map_err(|_| edit_conflict())?;
+    if (
+      original.st_dev,
+      original.st_ino,
+      original.st_ctime,
+      original.st_ctime_nsec,
+    ) != (now.st_dev, now.st_ino, now.st_ctime, now.st_ctime_nsec)
+    {
+      return Err(edit_conflict());
+    }
+  }
   parent.rename(&tmp, name).map_err(err)
 }
 
@@ -572,15 +826,38 @@ mod tests {
     fs::write(&target, b"old").unwrap();
     let write =
       |path: &str, offset, data: &[u8], last| FilesOp::HostWrite {
+        options: HostWriteOptions {
+          exec: Some(0o111),
+          edit_sha256: None,
+        },
         path: path.into(),
         offset,
         data: STANDARD.encode(data),
         last,
         upload: "1234567890abcdef1234567890abcdef".into(),
       };
+    assert!(
+      handle_host(tmp.path(), write("/missing/file", 0, b"n", true))
+        .is_err()
+    );
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644))
+      .unwrap();
+    let alias = tmp.path().join("alias");
+    fs::hard_link(&target, &alias).unwrap();
+    let before = handle_host(
+      tmp.path(),
+      FilesOp::HostInspect {
+        path: "/file".into(),
+        inspect: HostInspect::Stat,
+      },
+    )
+    .unwrap();
+    assert_eq!(before["hardlink"], true);
     handle_host(tmp.path(), write("/file", 0, b"n", false)).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"old");
     handle_host(tmp.path(), write("/file", 1, b"ew", true)).unwrap();
+    assert_eq!(fs::read(alias).unwrap(), b"old");
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
     let value = handle_host(
       tmp.path(),
       FilesOp::HostRead {
@@ -593,11 +870,65 @@ mod tests {
     .unwrap();
     let chunk: FileChunk = serde_json::from_value(value).unwrap();
     assert_eq!(STANDARD.decode(chunk.data).unwrap(), b"new");
+    let hashed = handle_host(
+      tmp.path(),
+      FilesOp::HostInspect {
+        path: "/file".into(),
+        inspect: HostInspect::Hash,
+      },
+    )
+    .unwrap();
+    assert_eq!(hashed["sha256"], hex::encode(Sha256::digest(b"new")));
     symlink(&target, tmp.path().join("link")).unwrap();
     assert!(
       handle_host(tmp.path(), write("/link", 0, b"bad", true))
         .is_err()
     );
+  }
+
+  #[test]
+  fn host_edit_keeps_owner_mode_and_backup_and_rejects_stale_content()
+  {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("a.txt");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o751))
+      .unwrap();
+    let old = fs::metadata(&path).unwrap();
+    let edit = |text: &str| {
+      handle_host(
+        tmp.path(),
+        FilesOp::HostWrite {
+          path: "/a.txt".into(),
+          offset: 0,
+          data: STANDARD.encode(text),
+          last: true,
+          upload: "a".repeat(32),
+          options: HostWriteOptions {
+            edit_sha256: Some(hex::encode(Sha256::digest(b"old"))),
+            exec: None,
+          },
+        },
+      )
+    };
+    edit("new").unwrap();
+    let new = fs::metadata(&path).unwrap();
+    assert_eq!(
+      (new.uid(), new.gid(), new.mode()),
+      (old.uid(), old.gid(), old.mode())
+    );
+    let backup = fs::read_dir(tmp.path())
+      .unwrap()
+      .flatten()
+      .find(|e| {
+        e.file_name()
+          .to_string_lossy()
+          .starts_with("a.txt.wharf-bak-")
+      })
+      .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), b"old");
+    assert_eq!(edit("stale").unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(fs::read(path).unwrap(), b"new");
   }
 
   #[test]

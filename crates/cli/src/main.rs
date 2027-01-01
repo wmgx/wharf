@@ -34,6 +34,7 @@ mod device_login;
 mod dns;
 mod dotenv;
 mod edge;
+mod edit;
 mod env_sync;
 mod events;
 mod exec_command;
@@ -552,8 +553,10 @@ pub enum Command {
     #[arg(last = true, required_unless_present = "script")]
     command: Option<String>,
   },
-  /// 在宿主机之间或本机与宿主机之间复制普通文件，同名目标会被覆盖。
-  Cp { source: String, target: String },
+  /// 本机与服务器或两台服务器间复制文件或目录，远端写作 服务器:/绝对路径。
+  Cp(cp::Args),
+  /// 用本机编辑器修改服务器上的文本文件（最多 1 MiB），确认后备份并写回。
+  Edit { target: String },
   /// 打开服务器或服务终端。省略名字时选择服务器，多台服务器用本机 tmux 平铺。
   ///
   /// 宿主机需要 host 和 admin 权限，并开启“宿主机终端”和“宿主机命令”。

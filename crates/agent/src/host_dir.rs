@@ -2,11 +2,7 @@
 //! 都借 agent 自己的镜像起临时容器，只读挂载宿主机根目录，不用网络。
 //! 打包在临时容器里跑 `wharf-agent pack`，规则和 CLI 的 `wharf deploy` 一样（`wharf-pack`）。
 
-use std::{
-  io::{Read, Write},
-  path::Path,
-  time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -20,6 +16,9 @@ use wharf_api_types::{
 };
 
 use crate::{docker::Docker, exec::Ctx};
+
+mod worker;
+pub(crate) use worker::{Workers, file_cli};
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const PACK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -73,6 +72,7 @@ fn host_mount() -> &'static str {
 }
 
 pub(crate) async fn file(
+  workers: &Workers,
   docker: &Docker,
   op: FilesOp,
   ctx: &Ctx,
@@ -87,63 +87,7 @@ pub(crate) async fn file(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
   }
-  let mount = if matches!(op, FilesOp::HostRead { .. }) {
-    host_mount()
-  } else {
-    "type=bind,src=/,dst=/host"
-  };
-  let input = serde_json::to_vec(&op)
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-  let image = crate::adopt::self_image(docker, ctx).await?;
-  let helper = crate::helper::name("host-file");
-  let cmd = crate::helper::create_cmd(docker, &helper)
-    .args([
-      "-i",
-      "--network",
-      "none",
-      "--log-driver",
-      "none",
-      "--mount",
-      mount,
-      "--entrypoint",
-      "wharf-agent",
-    ])
-    .arg(image)
-    .arg("host-file-chunk")
-    .input(input)
-    .timeout(Duration::from_secs(45));
-  let out =
-    crate::helper::run_and_cleanup(docker, &helper, cmd, ctx).await?;
-  if !out.success {
-    return Err(ApiError::new(
-      ErrorCode::AgentFailed,
-      "宿主机文件传输辅助容器执行失败",
-    ));
-  }
-  serde_json::from_str::<Result<serde_json::Value, ApiError>>(
-    &out.stdout.replace('\n', ""),
-  )
-  .map_err(|e| {
-    ApiError::internal(format!("无法解析宿主机文件响应：{e}"))
-  })?
-}
-
-pub(crate) fn file_cli() -> anyhow::Result<()> {
-  let mut input = Vec::new();
-  std::io::stdin()
-    .lock()
-    .take(8 << 20)
-    .read_to_end(&mut input)?;
-  let op: FilesOp = serde_json::from_slice(&input)?;
-  let value = crate::files::handle_host(Path::new("/host"), op);
-  let json = serde_json::to_vec(&value)?;
-  let mut stdout = std::io::stdout().lock();
-  // 辅助容器输出按行限长，文件分块可能比一行大。
-  for chunk in json.chunks(8192) {
-    stdout.write_all(chunk)?;
-    stdout.write_all(b"\n")?;
-  }
-  Ok(())
+  workers.request(docker, op, ctx).await
 }
 
 /// 启动时清理上次异常退出遗留的临时打包文件。
@@ -163,7 +107,7 @@ pub fn cleanup_tmp(data_dir: &Path) {
   }
 }
 
-/// 启动时清理上次异常退出遗留的宿主机目录临时容器（只清 `wharf-hostdir-*`，避免误杀升级助手或其他正在运行的临时容器）。
+/// 启动时清理上次异常退出遗留的宿主机目录临时容器和文件助手。
 pub async fn cleanup_temp_containers(docker: &Docker) {
   let Ok(out) = docker
     .cmd()
@@ -173,7 +117,7 @@ pub async fn cleanup_temp_containers(docker: &Docker) {
       "--filter",
       "label=wharf.temp=1",
       "--filter",
-      "name=^/wharf-hostdir-",
+      "name=^/wharf-(hostdir-|helper-host-file-)",
     ])
     .timeout(Duration::from_secs(15))
     .run(&Ctx::detached())

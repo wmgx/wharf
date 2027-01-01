@@ -285,7 +285,7 @@ fn host_browser(base: Option<String>, server: &str) -> CliResult<()> {
   Ok(())
 }
 
-fn is_tty() -> bool {
+pub(crate) fn is_tty() -> bool {
   std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 

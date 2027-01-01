@@ -658,6 +658,10 @@ impl Client {
     &self.base
   }
 
+  pub(crate) fn mask_token(&self, text: &str) -> String {
+    wharf_api_types::mask_values(text, self.token.as_slice())
+  }
+
   pub(crate) async fn download_response(
     &self,
     path: &str,
@@ -1177,6 +1181,18 @@ impl Client {
       }
       None => crate::progress::Progress::disabled(),
     };
+    let res = self.upload_bytes(path, bytes, &progress).await;
+    progress.finish();
+    res
+  }
+
+  pub(crate) async fn upload_bytes<T: DeserializeOwned>(
+    &self,
+    path: &str,
+    bytes: Vec<u8>,
+    progress: &crate::progress::Progress,
+  ) -> CliResult<T> {
+    let total = bytes.len() as u64;
     let req = self
       .http
       .put(format!("{}{path}", self.endpoint))
@@ -1202,9 +1218,7 @@ impl Client {
     } else {
       req.body(bytes)
     };
-    let res = self.send(req).await;
-    progress.finish();
-    res
+    self.send(req).await
   }
 
   pub async fn delete<T: DeserializeOwned>(

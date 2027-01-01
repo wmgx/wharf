@@ -133,6 +133,7 @@ pub async fn run(cli: Cli) -> CliResult<()> {
     Command::Commands { changes: true, .. } => {
       crate::selfcmd::command_changes(j)
     }
+    Command::Edit { target } => crate::edit::run(cli.url, cli.token, &target, j).await,
     Command::Commands { prefix, usable: true, .. } => {
       let c = Client::new(cli.url, cli.token).await?;
       let me = c.get("/api/whoami").await?;
@@ -660,9 +661,8 @@ async fn dispatch_command(
           .await
       }
     }
-    Command::Cp { source, target } => {
-      crate::cp::run(c, &source, &target, j).await
-    }
+    Command::Cp(args) => crate::cp::run(c, args, j).await,
+    Command::Edit { .. } => unreachable!(),
     Command::Shell(_) => unreachable!(),
     Command::Refs { target } => {
       crate::catalog::refs(c, &target, j).await

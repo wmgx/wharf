@@ -206,7 +206,10 @@ pub async fn run_forever(ops: Arc<Ops>, shutdown: CancellationToken) {
     }
     backoff = (backoff * 2).min(30);
   }
-  crate::terminal::shutdown_all().await;
+  tokio::join!(
+    crate::terminal::shutdown_all(),
+    ops.file_workers.shutdown()
+  );
   cursors.save();
 }
 
@@ -376,7 +379,7 @@ async fn handshake(
     extra_logs_v1: true,
     build_v3: true,
     files_upload_v2: true,
-    host_files_v1: true,
+    host_files_v2: true,
     host_ops_v1: true,
     service_sessions: true,
     registry_v1: true,

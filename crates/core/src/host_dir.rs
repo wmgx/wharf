@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError,
   agent::{
-    AgentOp, FILE_CHUNK, FilesOp, HostPackJob, HostSession,
-    PackedUpload,
+    AgentOp, FILE_CHUNK, FilesOp, HostInspect, HostPackJob,
+    HostSession, HostWriteOptions, PackedUpload,
   },
   view::Perm,
 };
@@ -68,6 +68,14 @@ pub struct DirQuery {
   path: String,
   #[serde(default)]
   file: bool,
+  #[serde(default)]
+  inspect: Option<HostInspect>,
+  #[serde(default)]
+  mkdir: bool,
+  #[serde(default)]
+  exec: Option<u32>,
+  #[serde(default)]
+  edit_sha256: Option<String>,
 }
 
 fn root() -> String {
@@ -82,8 +90,8 @@ pub async fn list(
   Query(q): Query<DirQuery>,
   Extension(audit): Extension<crate::audit::AuditSlot>,
 ) -> Result<Response, AppError> {
-  if q.file {
-    return download(s, auth, name, q.path, audit).await;
+  if q.file || q.inspect.is_some() {
+    return download(s, auth, name, q.path, q.inspect, audit).await;
   }
   check_server(
     &s,
@@ -126,7 +134,10 @@ async fn check_transfer(
       .into(),
     );
   }
-  if path != path.trim() || path.ends_with('/') {
+  if path != path.trim()
+    || path.ends_with('/')
+    || path.split('/').any(|part| part == ".")
+  {
     return Err(
       ApiError::invalid("请指定宿主机文件的绝对路径").into(),
     );
@@ -149,6 +160,7 @@ async fn download(
   auth: Auth,
   name: String,
   path: String,
+  inspect: Option<HostInspect>,
   audit: crate::audit::AuditSlot,
 ) -> Result<Response, AppError> {
   check_transfer(&s, &auth, &name, &path).await?;
@@ -161,17 +173,33 @@ async fn download(
         "控制面迁移期间暂停宿主机文件传输",
       )
     })?;
+  let action = match inspect {
+    Some(HostInspect::Stat) => "查看属性",
+    Some(HostInspect::List) => "列目录",
+    Some(HostInspect::Hash) => "计算 SHA-256",
+    None => "下载",
+  };
   audit
     .record_before_files(
       &s,
       &auth.name,
       Method::GET,
       format!("/api/servers/{name}/dirs"),
-      format!("下载宿主机文件 {name}:{path}"),
+      format!("{action} 宿主机文件 {name}:{path}"),
     )
     .await?;
   let cancel = CancellationToken::new();
   let guard = Arc::new(cancel.clone().drop_guard());
+  if let Some(inspect) = inspect {
+    let result: serde_json::Value = crate::files_api::call(
+      &s,
+      &name,
+      FilesOp::HostInspect { path, inspect },
+      &cancel,
+    )
+    .await?;
+    return Ok(Json(result).into_response());
+  }
   let file = path.clone();
   crate::files_api::stream_download(
     &path,
@@ -211,23 +239,57 @@ pub async fn upload(
   Extension(audit): Extension<crate::audit::AuditSlot>,
   body: Body,
 ) -> ApiResult<serde_json::Value> {
-  if !q.file {
-    return Err(ApiError::invalid("请指定 file=true").into());
-  }
+  let action = match (q.file, q.mkdir, &q.edit_sha256) {
+    (true, false, None) => "上传",
+    (false, true, None) => "建目录",
+    (false, false, Some(sha))
+      if sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+    {
+      "备份并编辑"
+    }
+    _ => {
+      return Err(
+        ApiError::invalid("请指定上传、建目录或编辑操作").into(),
+      );
+    }
+  };
   check_transfer(&s, &auth, &name, &q.path).await?;
-  let _lock = s
-    .locks
-    .acquire(crate::locks::LockSpec::Global, "上传宿主机文件")?;
+  let _lock = s.locks.acquire(
+    crate::locks::LockSpec::HostFile(
+      name.clone(),
+      q.path.clone().into(),
+    ),
+    "写入宿主机文件",
+  )?;
   audit
     .record_before_files(
       &s,
       &auth.name,
       Method::PUT,
       format!("/api/servers/{name}/dirs"),
-      format!("上传宿主机文件 {name}:{}", q.path),
+      format!("{action} 宿主机文件 {name}:{}", q.path),
     )
     .await?;
-  crate::files_api::upload_file(s, name, None, q.path, body).await
+  if q.mkdir {
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    return Ok(Json(
+      crate::files_api::call(
+        &s,
+        &name,
+        FilesOp::HostMkdir { path: q.path },
+        &cancel,
+      )
+      .await?,
+    ));
+  }
+  let options = HostWriteOptions {
+    exec: q.exec,
+    edit_sha256: q.edit_sha256,
+  };
+  crate::files_api::upload_file(s, name, None, q.path, body, options)
+    .await
 }
 
 fn validate_pack_path(path: &str) -> Result<String, ApiError> {

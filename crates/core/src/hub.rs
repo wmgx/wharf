@@ -116,7 +116,7 @@ struct Conn {
   files_v2: bool,
   extra_logs_v1: bool,
   files_upload_v2: bool,
-  host_files_v1: bool,
+  host_files_v2: bool,
   host_ops_v1: bool,
   service_sessions: bool,
   obs_v1: bool,
@@ -1692,11 +1692,13 @@ impl Hub {
     if matches!(
       &op,
       AgentOp::Files(
-        wharf_api_types::agent::FilesOp::HostRead { .. }
+        wharf_api_types::agent::FilesOp::HostInspect { .. }
+          | wharf_api_types::agent::FilesOp::HostMkdir { .. }
+          | wharf_api_types::agent::FilesOp::HostRead { .. }
           | wharf_api_types::agent::FilesOp::HostWrite { .. }
           | wharf_api_types::agent::FilesOp::HostAbort { .. }
       )
-    ) && (conn.upgrade_only || !conn.host_files_v1)
+    ) && (conn.upgrade_only || !conn.host_files_v2)
     {
       return Err(
         ApiError::new(
@@ -2518,7 +2520,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
-    host_files_v1,
+    host_files_v2,
     host_ops_v1,
     service_sessions,
     obs_v1,
@@ -2745,7 +2747,7 @@ async fn handle_socket(
     files_v2,
     extra_logs_v1,
     files_upload_v2,
-    host_files_v1,
+    host_files_v2,
     host_ops_v1,
     service_sessions,
     obs_v1,

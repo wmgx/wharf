@@ -19,7 +19,7 @@ use wharf_api_types::{
   agent::{
     AgentOp, FILE_CHUNK, FileChunk, FileEntry, FileGrepResult,
     FileMkdirResult, FileMvResult, FileRmResult, FileTailResult,
-    FileVersion, FilesOp,
+    FileVersion, FilesOp, HostWriteOptions,
   },
   view::Perm,
 };
@@ -242,6 +242,15 @@ struct AbortOnDrop {
 }
 
 impl AbortOnDrop {
+  fn abort_timeout(&self) -> Duration {
+    // 文件助手可能刚因取消而被回收，须给重启留足时间。
+    if self.service.is_none() {
+      CHUNK_TIMEOUT
+    } else {
+      Duration::from_secs(15)
+    }
+  }
+
   fn abort_op(&self, upload: String) -> FilesOp {
     match &self.service {
       Some(service) => FilesOp::AbortWrite {
@@ -275,7 +284,7 @@ impl AbortOnDrop {
       .call(
         &self.server,
         AgentOp::Files(self.abort_op(upload)),
-        Duration::from_secs(15),
+        self.abort_timeout(),
         None,
         &cancel,
       )
@@ -294,17 +303,12 @@ impl Drop for AbortOnDrop {
     let state = self.state.clone();
     let server = self.server.clone();
     let op = self.abort_op(upload);
+    let timeout = self.abort_timeout();
     tokio::spawn(async move {
       let cancel = CancellationToken::new();
       let _: Result<serde_json::Value, _> = state
         .hub
-        .call(
-          &server,
-          AgentOp::Files(op),
-          Duration::from_secs(15),
-          None,
-          &cancel,
-        )
+        .call(&server, AgentOp::Files(op), timeout, None, &cancel)
         .await;
     });
   }
@@ -327,7 +331,15 @@ pub async fn upload(
   crate::crash_guard::require_data_writable(&s, &name).await?;
   let server = server_of(&s, &name).await?;
   crate::pending::source_changed(&s, &name).await?;
-  upload_file(s, server, Some(name), q.path, body).await
+  upload_file(
+    s,
+    server,
+    Some(name),
+    q.path,
+    body,
+    HostWriteOptions::default(),
+  )
+  .await
 }
 
 pub(crate) async fn upload_file(
@@ -336,6 +348,7 @@ pub(crate) async fn upload_file(
   service: Option<String>,
   path: String,
   body: Body,
+  options: HostWriteOptions,
 ) -> ApiResult<serde_json::Value> {
   let upload_id =
     if service.is_none() || s.hub.supports_files_upload_v2(&server) {
@@ -374,6 +387,7 @@ pub(crate) async fn upload_file(
         upload: upload_id.clone(),
       },
       None => FilesOp::HostWrite {
+        options: options.clone(),
         path: path.clone(),
         offset,
         data,
@@ -404,6 +418,11 @@ pub(crate) async fn upload_file(
       return Err(ApiError::invalid("文件超过 100 MiB 上限").into());
     }
     total += frame.len();
+    if options.edit_sha256.is_some() && total > 1 << 20 {
+      return Err(
+        ApiError::invalid("编辑文件超过 1 MiB 上限").into(),
+      );
+    }
     let mut rest = frame.as_ref();
     while !rest.is_empty() {
       if buf.len() == chunk_size {
