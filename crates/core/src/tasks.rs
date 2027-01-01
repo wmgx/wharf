@@ -2420,6 +2420,26 @@ pub struct PutTaskQuery {
   rotate_token: bool,
 }
 
+fn needs_task_data_lock(
+  old: Option<&TaskSpec>,
+  new: &TaskSpec,
+) -> bool {
+  match old {
+    None => matches!(new.how, TaskKind::Script { .. }),
+    Some(old) => {
+      matches!(old.how, TaskKind::Script { .. })
+        && (!matches!(new.how, TaskKind::Script { .. })
+          || old.server != new.server)
+    }
+  }
+}
+
+fn task_data_basis(spec: Option<&TaskSpec>) -> Option<(bool, &str)> {
+  spec.map(|s| {
+    (matches!(s.how, TaskKind::Script { .. }), s.server.as_str())
+  })
+}
+
 /// `PUT /api/tasks/{name}`：新建或修改。
 pub async fn put(
   State(s): State<Arc<AppState>>,
@@ -2516,6 +2536,17 @@ pub async fn put(
       )
     })
     .transpose()?;
+  let lock_data = needs_task_data_lock(previous.as_ref(), &spec);
+  let _data_lock = if lock_data {
+    Some(s.locks.acquire(
+      crate::locks::LockSpec::apply([format!(
+        "{TASK_DATA_PREFIX}{name}"
+      )]),
+      "保存定时任务",
+    )?)
+  } else {
+    None
+  };
   let old_cli = crate::api::cli_api(&headers) == Some(2);
   let result = s.db.call(move |c| {
     let mut spec = spec;
@@ -2525,6 +2556,11 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    if (lock_data || needs_task_data_lock(old, &spec))
+      && task_data_basis(old) != task_data_basis(previous.as_ref())
+    {
+      return Err(ApiError::new(ErrorCode::Conflict, "任务配置已变更"));
+    }
     let _guard = if guarded || old.is_some_and(|s| matches!(s.how, TaskKind::Action { .. })) {
       if previous.as_ref() != old {
         return Err(ApiError::new(ErrorCode::Conflict,"任务配置已变更"));
@@ -2656,9 +2692,30 @@ pub async fn remove(
     crate::join::core_server_of(&snap).as_deref(),
   )?;
   require_confirm_task_data(&auth, &name, &spec, q.data)?;
+  let is_script = matches!(spec.how, TaskKind::Script { .. });
+  let _data_lock = if is_script {
+    Some(s.locks.acquire(
+      crate::locks::LockSpec::apply([format!(
+        "{TASK_DATA_PREFIX}{name}"
+      )]),
+      "删除定时任务",
+    )?)
+  } else {
+    None
+  };
   let _guard = RunGuard::acquire(&name).ok_or_else(|| {
     ApiError::new(ErrorCode::Busy, "任务仍在运行，结束后再删除")
   })?;
+  if is_script {
+    let fresh = load_one(&s, &name).await?;
+    if fresh.server != spec.server
+      || !matches!(fresh.how, TaskKind::Script { .. })
+    {
+      return Err(
+        ApiError::new(ErrorCode::Conflict, "任务配置已变更").into(),
+      );
+    }
+  }
   if matches!(spec.how, TaskKind::Action { .. })
     && load_one(&s, &name).await? != spec
   {
@@ -2667,7 +2724,7 @@ pub async fn remove(
     );
   }
   // 先在持锁期间完成远端持久化目录删除，失败时保留数据库记录以便用户重试。
-  if q.data && matches!(spec.how, TaskKind::Script { .. }) {
+  if q.data && is_script {
     let result: wharf_api_types::agent::RemoveDataResult = s
       .hub
       .call(
@@ -4291,6 +4348,160 @@ async fn tick_error_keeps_checked_remove_runs_remote_before_db_and_put_warns_ser
   .await
   .unwrap();
   assert!(load_one(&state, "job").await.is_err());
+}
+
+#[tokio::test]
+async fn task_file_write_lock_blocks_remove_and_server_switch_not_ordinary_edit()
+ {
+  let state = crate::rules::tests::test_state();
+  state
+    .db
+    .call(|c| {
+      for srv in ["s1", "s2"] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "server".into(),
+            name: srv.into(),
+            spec: serde_json::json!({}),
+            meta: serde_json::json!({}),
+          },
+        )?;
+      }
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let admin = || Auth {
+    name: "admin".into(),
+    perms: Perm::ALL.into_iter().collect(),
+    expires_at: None,
+    allowed_from: vec![],
+    services: None,
+    human: true,
+  };
+  let script_spec = |server: &str, code: &str| {
+    serde_json::json!({
+      "server": server,
+      "schedule": "0 * * * *",
+      "kind": "script",
+      "runtime": "shell",
+      "code": code
+    })
+  };
+  put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s1", "echo v1")),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+  let mut started_tx = Some(started_tx);
+  state.hub.mock_agent("s1", false, move |op| {
+    let AgentOp::TaskFiles {
+      task,
+      file_op: wharf_api_types::agent::TaskFilesOp::Write { .. },
+    } = op
+    else {
+      panic!("意外请求：{op:?}");
+    };
+    assert_eq!(task, "lock-job");
+    if let Some(tx) = started_tx.take() {
+      let _ = tx.send(());
+    }
+    Ok(serde_json::Value::Null)
+  });
+  state.hub.enable_mock_task_data_files("s1");
+
+  let (body_tx, body_rx) = tokio::sync::mpsc::channel::<
+    Result<axum::body::Bytes, std::io::Error>,
+  >(2);
+  let stream =
+    futures_util::stream::unfold(body_rx, |mut rx| async move {
+      rx.recv().await.map(|item| (item, rx))
+    });
+  let upload_task = tokio::spawn(data_files::upload(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(crate::files_api::FileQuery {
+      path: "seed.bin".into(),
+    }),
+    axum::Extension(crate::audit::AuditSlot::default()),
+    Body::from_stream(stream),
+  ));
+  body_tx
+    .send(Ok(axum::body::Bytes::from(vec![
+      b'a';
+      wharf_api_types::agent::FILE_CHUNK
+        as usize
+        + 1
+    ])))
+    .await
+    .unwrap();
+  started_rx.await.unwrap();
+
+  // 文件写入持锁期间，删除任务与切换服务器均返回 Busy。
+  let rm_err = remove(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(RemoveQuery { data: true }),
+  )
+  .await
+  .unwrap_err()
+  .0;
+  assert_eq!(rm_err.code, ErrorCode::Busy);
+
+  let move_err = put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s2", "echo v1")),
+  )
+  .await
+  .unwrap_err()
+  .0;
+  assert_eq!(move_err.code, ErrorCode::Busy);
+
+  // 普通编辑（同服务器脚本代码修改）不加锁，不受影响。
+  let Json(edited) = put(
+    State(state.clone()),
+    admin(),
+    Path("lock-job".into()),
+    Query(PutTaskQuery {
+      rotate_token: false,
+    }),
+    axum::http::HeaderMap::new(),
+    Json(script_spec("s1", "echo v2")),
+  )
+  .await
+  .map_err(|e| e.0)
+  .unwrap();
+  assert!(matches!(
+    edited.spec.how,
+    TaskKind::Script { ref code, .. } if code == "echo v2"
+  ));
+
+  drop(body_tx);
+  let Json(done) =
+    upload_task.await.unwrap().map_err(|e| e.0).unwrap();
+  assert_eq!(
+    done["size"],
+    wharf_api_types::agent::FILE_CHUNK as usize + 1
+  );
 }
 
 #[tokio::test]

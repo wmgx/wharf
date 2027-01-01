@@ -503,12 +503,20 @@ async fn delete_candidate(
   {
     LockSpec::CoreMaintenance
   } else {
-    item
-      .service
-      .as_ref()
-      .map_or(LockSpec::CoreMaintenance, |service| {
-        LockSpec::Cleanup(service.clone())
-      })
+    item.service.as_ref().map_or(
+      LockSpec::CoreMaintenance,
+      |service| {
+        let key = if item.kind == OrphanTaskData {
+          format!(
+            "{}{service}",
+            wharf_api_types::agent::TASK_DATA_PREFIX
+          )
+        } else {
+          service.clone()
+        };
+        LockSpec::Cleanup(key)
+      },
+    )
   };
   let guard = state.locks.acquire(lock, "清理遗留数据")?;
   if matches!(
