@@ -1,5 +1,6 @@
 //! 阿里云接入。每次换临时凭证时都以角色实际挂载的策略为准。
 mod ingress;
+mod power;
 
 use std::{collections::BTreeMap, time::Duration};
 

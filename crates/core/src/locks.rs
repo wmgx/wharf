@@ -282,6 +282,15 @@ impl OpLocks {
       .any(now)
   }
 
+  pub(crate) fn powering(&self, server: &str) -> bool {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .silence
+      .powering(server, now_ms())
+  }
+
   pub(crate) fn has_active_service_silence(
     &self,
     service: &str,

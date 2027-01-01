@@ -899,6 +899,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/dns/{id}", get(crate::dns_records::get))
     .route("/api/accounts", get(list_accounts).post(add_account))
     .route(
+      "/api/servers/{name}/power",
+      get(crate::cloud::power::status),
+    )
+    .route(
       "/api/servers/{name}/firewall",
       get(crate::cloud::firewall::list),
     )

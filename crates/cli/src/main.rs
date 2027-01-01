@@ -1132,6 +1132,12 @@ pub enum ServerCmd {
   /// 发现云服务器、申请实例或更换公网 IP。
   #[command(subcommand)]
   Cloud(CloudCmd),
+  /// 查看云端状态，或预览开机、关机、重启。
+  Power {
+    server: String,
+    #[command(subcommand)]
+    command: PowerCmd,
+  },
   /// 实时查看入站规则，按列表选择并预览变更。
   Firewall {
     server: String,
@@ -2766,6 +2772,14 @@ pub enum RouteCmd {
 }
 
 #[derive(Subcommand)]
+pub enum PowerCmd {
+  Status,
+  Start(ApplyFlags),
+  Stop(ApplyFlags),
+  Reboot(ApplyFlags),
+}
+
+#[derive(Subcommand)]
 pub enum FirewallCmd {
   List,
   /// 从列表选择安全组，多组时须传 --group。
@@ -3573,7 +3587,9 @@ async fn main() {
   }
   if matches!(
     cli.command,
-    Command::Server(ServerCmd::Firewall { .. })
+    Command::Server(
+      ServerCmd::Firewall { .. } | ServerCmd::Power { .. }
+    )
   ) {
     cli.json = true;
   }

@@ -421,6 +421,7 @@ export type FirewallRule = {
 };
 
 export type CloudPlanAction =
+  | { action: "power"; server: string; operation: "start" | "stop" | "reboot" }
   | { action: "firewall"; server: string; group?: string; rule?: string; value?: FirewallRule }
   | {
       action: "rotate_ip";

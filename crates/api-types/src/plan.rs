@@ -118,6 +118,7 @@ pub enum Layer {
   Config,
   Cloud,
   CloudFirewall,
+  Power,
   Volume,
   Container,
   Gateway,

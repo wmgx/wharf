@@ -2569,7 +2569,7 @@ export interface LastOp {
   status: OpStatus;
 }
 
-export type Layer = "cloud" | "cloud_firewall" | "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
+export type Layer = "cloud" | "cloud_firewall" | "power" | "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
 
 /**
  * 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。

@@ -2340,6 +2340,32 @@ async fn server(
       Ok(())
     }
     ServerCmd::Cloud(cmd) => cloud(c, cmd, j).await,
+    ServerCmd::Power { server, command } => {
+      use crate::PowerCmd;
+      use wharf_api_types::cloud::{CloudAction, PowerAction};
+      let (operation, flags) = match command {
+        PowerCmd::Status => {
+          let v: Value = c
+            .get_timeout(
+              &format!("/api/servers/{}/power", seg(&server)),
+              Duration::from_secs(90),
+            )
+            .await?;
+          print::json(&v);
+          return Ok(());
+        }
+        PowerCmd::Start(flags) => (PowerAction::Start, flags),
+        PowerCmd::Stop(flags) => (PowerAction::Stop, flags),
+        PowerCmd::Reboot(flags) => (PowerAction::Reboot, flags),
+      };
+      cloud_plan(
+        c,
+        CloudAction::Power { server, operation },
+        flags,
+        true,
+      )
+      .await
+    }
     ServerCmd::Firewall { server, command } => {
       firewall(c, server, command).await
     }

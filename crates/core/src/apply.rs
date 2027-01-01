@@ -116,7 +116,7 @@ pub async fn recover(state: &AppState) -> Result<(), ApiError> {
     .call(|c| {
       let mut stmt = c
         .prepare("SELECT id, body FROM runs WHERE status = 'running'
-           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud.firewall.' || runs.id)")
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key IN ('cloud.firewall.' || runs.id, 'cloud.power.' || runs.id))")
         .map_err(sql_err)?;
       let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -167,9 +167,21 @@ pub async fn recover_cloud(
 ) -> Result<(), ApiError> {
   let pending = state
     .db
-    .call(|c| db::settings_with_prefix(c, "cloud.firewall."))
+    .call(|c| {
+      let mut pending = Vec::new();
+      for (prefix, power) in
+        [("cloud.firewall.", false), ("cloud.power.", true)]
+      {
+        pending.extend(
+          db::settings_with_prefix(c, prefix)?
+            .into_keys()
+            .map(|id| (id, power)),
+        );
+      }
+      Ok(pending)
+    })
     .await?;
-  for id in pending.into_keys() {
+  for (id, power) in pending {
     let run = load_run(state, &id).await?;
     if run.status.finished() {
       clear_cloud(state, &id).await;
@@ -205,10 +217,13 @@ pub async fn recover_cloud(
           }
         })
       };
-      let result = crate::cloud::firewall::resume(
-        &state, &id, progress, &cancel,
-      )
-      .await;
+      let result = if power {
+        crate::cloud::power::resume(&state, &id, progress, &cancel)
+          .await
+      } else {
+        crate::cloud::firewall::resume(&state, &id, progress, &cancel)
+          .await
+      };
       let run = {
         let mut run = lock(&shared);
         run.status = if result.is_ok() {
@@ -242,9 +257,14 @@ pub async fn recover_cloud(
 }
 
 async fn clear_cloud(s: &AppState, id: &str) {
-  let key = format!("cloud.firewall.{id}");
-  if let Err(e) =
-    s.db.call(move |c| db::set_setting(c, &key, None)).await
+  let run = id.to_owned();
+  if let Err(e) = s
+    .db
+    .call(move |c| {
+      db::set_setting(c, &format!("cloud.power.{run}"), None)?;
+      db::set_setting(c, &format!("cloud.firewall.{run}"), None)
+    })
+    .await
   {
     tracing::error!("清理云操作 {id} 恢复记录失败：{e}");
   }

@@ -6,6 +6,7 @@ pub(crate) mod connect;
 mod create;
 pub(crate) mod firewall;
 mod ip;
+pub(crate) mod power;
 
 use crate::{
   api::ApiResult,
@@ -294,7 +295,9 @@ pub(crate) struct Operation {
 impl Operation {
   pub(crate) fn rotating_server(&self) -> Option<&str> {
     match &self.change {
-      Change::Create(_) | Change::Firewall(_) => None,
+      Change::Create(_) | Change::Firewall(_) | Change::Power(_) => {
+        None
+      }
       Change::RotateIp(r) => Some(&r.server),
     }
   }
@@ -303,6 +306,7 @@ impl Operation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Change {
   Firewall(Box<firewall::Update>),
+  Power(Box<power::Power>),
   Create(create::Purchase),
   RotateIp(Box<ip::Rotation>),
 }
@@ -328,6 +332,15 @@ pub(crate) async fn plan(
   req: CloudPlan,
 ) -> Result<Planned, ApiError> {
   let account = match &req.cloud {
+    CloudAction::Power { server, operation } => {
+      return power::plan(
+        state,
+        server.clone(),
+        *operation,
+        req.note,
+      )
+      .await;
+    }
     CloudAction::Firewall { .. } => {
       return tokio::time::timeout(
         Duration::from_secs(90),
@@ -349,7 +362,9 @@ pub(crate) async fn plan(
   b.full_baseline = true;
   let seed = crate::world::new_id("cloud");
   let (change, id, title) = match req.cloud {
-    CloudAction::Firewall { .. } => unreachable!(),
+    CloudAction::Firewall { .. } | CloudAction::Power { .. } => {
+      unreachable!()
+    }
     CloudAction::Create {
       name,
       zone,
@@ -469,6 +484,12 @@ pub(crate) async fn execute(
   progress: ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  if let Change::Power(p) = &operation.change {
+    return power::run(
+      state, snap, run_id, operation, p, progress, cancel,
+    )
+    .await;
+  }
   if let Change::Firewall(update) = &operation.change {
     return firewall::run(
       state, snap, run_id, operation, update, progress, cancel,
@@ -490,7 +511,7 @@ pub(crate) async fn execute(
     cancel,
   };
   match &operation.change {
-    Change::Firewall(_) => unreachable!(),
+    Change::Firewall(_) | Change::Power(_) => unreachable!(),
     Change::Create(p) => {
       cancellable(cancel, create::run(&ctx, snap, p)).await
     }
