@@ -23,6 +23,9 @@ pub(crate) async fn make_service_action_plan(
   if req.no_defaults {
     return Err(ApiError::invalid("计划 no_defaults 仅用于 Fleet"));
   }
+  if !req.targets.is_empty() {
+    return Err(target::reject_service_action());
+  }
   match req.service_action {
     Some(ServiceAction::ResumeProtected { service }) => {
       if allowed.is_some_and(|scope| !scope.contains(&service)) {

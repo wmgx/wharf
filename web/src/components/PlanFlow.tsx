@@ -793,6 +793,8 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
   const [risk, setRisk] = useState("");
   const needs = plan.needs_confirm ?? [];
   const notes = plan.notes ?? [];
+  const scope = plan.impact_scope;
+  const targets = plan.targets ?? [];
   const toggle = (a: string) => {
     const next = new Set(confirmed);
     if (next.has(a)) next.delete(a);
@@ -805,6 +807,41 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
         onCancel={() => setRisk("")} onConfirm={() => { toggle(risk); setRisk(""); }}>
         {plan.items.find((item) => item.address === risk)?.reason}
       </ConfirmDialog>
+      {targets.length > 0 && (
+        <div className="text-xs text-muted-foreground">
+          目标：<span className="font-mono text-foreground">{targets.map(formatPlanAddress).join("、")}</span>
+        </div>
+      )}
+      {scope && (
+        <div className="space-y-1.5">
+          <div className="text-xs font-medium text-muted-foreground">影响范围</div>
+          <div className="rounded-lg border divide-y bg-card text-xs">
+            {(scope.disrupted_services?.length ?? 0) > 0 && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">重建/中断服务：</span>
+                <span className="font-mono">{scope.disrupted_services!.join("、")}</span>
+              </div>
+            )}
+            {(scope.affected_domains?.length ?? 0) > 0 && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">受影响域名：</span>
+                <span className="font-mono">{scope.affected_domains!.join("、")}</span>
+              </div>
+            )}
+            {((scope.downstream_services?.length ?? 0) > 0 || !!scope.hidden_downstream_services) && (
+              <div className="px-3 py-2">
+                <span className="text-muted-foreground">下游关联服务：</span>
+                <span className="font-mono">{scope.downstream_services?.join("、")}</span>
+                {!!scope.hidden_downstream_services && (
+                  <span className="text-muted-foreground">
+                    {(scope.downstream_services?.length ?? 0) > 0 ? "，" : ""}另有 {scope.hidden_downstream_services} 个不可见
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {notes.length > 0 && (
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-muted-foreground">相关备注</div>
@@ -832,6 +869,9 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
                   <span className="ml-2 font-sans text-xs text-muted-foreground">{PLAN_LAYER_LABELS[it.layer] ?? it.layer}</span>
                 </div>
                 <div className="text-xs text-muted-foreground">{it.reason}</div>
+                {it.auto_included_reason && (
+                  <div className="text-xs text-muted-foreground">自动包含：{it.auto_included_reason}</div>
+                )}
                 {(it.changes?.length ?? 0) > 0 && <Changes changes={it.changes!} />}
                 {!needs.includes(it.address) && ((it.dependents?.length ?? 0) > 0 || !!it.hidden_dependents) && (
                   <ul className="mt-1 text-xs text-muted-foreground">

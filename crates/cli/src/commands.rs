@@ -48,6 +48,7 @@ use crate::{
 pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
+pub(crate) mod plan_target;
 pub(crate) mod route_advanced;
 pub(crate) mod route_rules;
 pub(crate) mod service_link;
@@ -1394,6 +1395,7 @@ async fn dispatch_command(
       file,
       partial,
       no_defaults,
+      target,
       apply,
     } => {
       if let Some(cmd) = cmd {
@@ -1401,6 +1403,7 @@ async fn dispatch_command(
         if file.is_some()
           || partial
           || no_defaults
+          || !target.is_empty()
           || apply.brief
           || apply.dns_verify.mode().is_some()
         {
@@ -1411,37 +1414,12 @@ async fn dispatch_command(
         }
         return crate::plan_cmd::run(c, cmd, j).await;
       }
-      let req = match file {
-        Some(path) => {
-          let fleet = fleet::load(&path)?;
-          // 完整状态里一定有服务器；没有多半是局部导出的文件，按完整状态会删掉其余一切。
-          if !partial && fleet.servers.is_empty() {
-            return Err(
-              ApiError::invalid(format!(
-                "{} 里没有服务器，像是局部的意图文件；按完整期望状态计划会删掉文件里没写的服务、网关和路由",
-                path.display()
-              ))
-              .with_hint("只改文件里写到的对象：加 --partial")
-              .suggest(format!("wharf plan -f {} --partial", path.display()))
-              .into(),
-            );
-          }
-          if partial {
-            PlanRequest {
-              partial: Some(fleet),
-              no_defaults,
-              ..Default::default()
-            }
-          } else {
-            PlanRequest {
-              fleet: Some(fleet),
-              no_defaults,
-              ..Default::default()
-            }
-          }
-        }
-        None => PlanRequest::default(),
-      };
+      let req = plan_target::build_request(
+        file,
+        partial,
+        no_defaults,
+        target,
+      )?;
       plan_and_maybe_apply(c, req, apply, j).await
     }
     Command::Apply {

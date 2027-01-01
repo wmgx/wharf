@@ -716,6 +716,47 @@ pub fn require_plan_request(
     };
     blocked.extend(address);
   }
+  for raw in &req.targets {
+    let parsed = crate::planner::target::parse_target(raw)?;
+    let allowed = match parsed.kind {
+      crate::planner::target::TargetKind::Service => {
+        services.contains(&parsed.name)
+      }
+      crate::planner::target::TargetKind::Route => {
+        let in_current = current
+          .routes
+          .get(&parsed.name)
+          .is_some_and(|r| route_allowed(&r.spec));
+        let in_submitted = req
+          .partial
+          .iter()
+          .flat_map(|f| &f.routes)
+          .chain(req.changes.iter().filter_map(|c| match c {
+            Change::UpsertRoute { spec, .. } => Some(spec),
+            _ => None,
+          }))
+          .any(|spec| {
+            crate::world::normalize_route_hostname(&spec.hostname)
+              .ok()
+              .as_deref()
+              == Some(parsed.name.as_str())
+              && route_allowed(spec)
+          });
+        in_current || in_submitted
+      }
+      crate::planner::target::TargetKind::Server
+      | crate::planner::target::TargetKind::Gateway
+      | crate::planner::target::TargetKind::Edge
+      | crate::planner::target::TargetKind::Bookmark
+      | crate::planner::target::TargetKind::ActionSet
+      | crate::planner::target::TargetKind::EgressProxy
+      | crate::planner::target::TargetKind::Var
+      | crate::planner::target::TargetKind::Dns => false,
+    };
+    if !allowed {
+      blocked.insert(parsed.address());
+    }
+  }
   if blocked.is_empty() {
     Ok(())
   } else {

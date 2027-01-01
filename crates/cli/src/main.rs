@@ -657,8 +657,8 @@ pub enum Command {
   #[command(subcommand)]
   Task(task::TaskCmd),
   /// 生成计划。不带参数时只检查漂移；`-f` 时以意图文件为完整期望状态，
-  /// 加 `--partial` 时只新建或修改文件里写到的对象，其余不动。
-  /// 例：`wharf plan export --service blog -o blog.toml` 改完后 `wharf plan -f blog.toml --partial`。
+  /// 加 `--partial` 时只新建或修改文件里写到的对象，加 `--target <类型>/<名称>` 只规划选中对象及其必需依赖。
+  /// 例：`wharf plan --target service/blog`、`wharf plan -f blog.toml --partial`。
   Plan {
     #[command(subcommand)]
     cmd: Option<plan_cmd::PlanCmd>,
@@ -670,6 +670,9 @@ pub enum Command {
     /// 跳过新建模板及已有的冻结值。
     #[arg(long, requires = "file")]
     no_defaults: bool,
+    /// 只规划指定对象及其必需依赖（格式 `<类型>/<名称>`，可重复）。
+    #[arg(long = "target", value_name = "KIND/NAME")]
+    target: Vec<String>,
     #[command(flatten)]
     apply: ApplyFlags,
   },

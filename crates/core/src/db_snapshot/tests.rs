@@ -31,6 +31,7 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    auto_included_reason: None,
     hint: None,
   };
   let needs_confirm = if item.needs_confirm() {
@@ -55,6 +56,8 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     notes: vec![],
     can_arm: false,
     require_armed: false,
+    targets: vec![],
+    impact_scope: None,
   }
 }
 

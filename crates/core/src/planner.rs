@@ -41,6 +41,7 @@ use crate::{
 
 mod dns;
 mod gateway;
+pub(crate) mod impact_scope;
 mod infra;
 mod pubsvc;
 mod route_impact;
@@ -48,6 +49,9 @@ mod service;
 mod service_batch;
 pub(crate) mod service_clone;
 pub(crate) mod service_rename;
+pub(crate) mod target;
+mod target_closure;
+mod target_prune;
 mod types;
 
 use dns::{affected_hosts, dns_items, retiring_ports};
@@ -247,7 +251,8 @@ async fn make_plan_scoped(
     return make_service_action_plan(state, req, snap, None, admin)
       .await;
   }
-  let full_baseline = full_baseline || req.fleet.is_some();
+  let full_baseline =
+    (full_baseline || req.fleet.is_some()) && req.targets.is_empty();
   let current = snap.world.clone();
   let mut desired = current.clone();
   let given = usize::from(!req.changes.is_empty())
@@ -344,6 +349,14 @@ async fn make_plan_scoped(
       }
     }
   }
+  let target_ctx = target::TargetContext::prepare(
+    &snap,
+    &current,
+    &mut desired,
+    &mut req,
+    &mut extra_secrets,
+    &mut extra_sso_accounts,
+  )?;
   crate::crash_guard::check_plan(state, &snap, &desired)?;
   if !req.changes.is_empty()
     && req.changes.iter().all(|change| {
@@ -360,6 +373,14 @@ async fn make_plan_scoped(
       ..Default::default()
     };
     config_items(&mut builder, &current, &desired, &writes);
+    if let Some(ctx) = &target_ctx {
+      ctx.finalize_config_only(
+        &snap,
+        &current,
+        &desired,
+        &mut builder,
+      )?;
+    }
     return Ok(finish_plan(
       &snap,
       &desired,
@@ -666,6 +687,10 @@ async fn make_plan_scoped(
         ..Builder::default()
       };
       config_items(&mut b, &current, &desired, &writes);
+      if let Some(ctx) = &target_ctx {
+        ctx
+          .finalize_config_only(&snap, &current, &desired, &mut b)?;
+      }
       return Ok(finish_plan(
         &snap,
         &desired,
@@ -721,6 +746,8 @@ async fn make_plan_scoped(
   let resolve_targets: Option<BTreeSet<String>> =
     if let Some(targets) = &service_targets {
       Some(targets.clone())
+    } else if let Some(ctx) = &target_ctx {
+      Some(ctx.service_names())
     } else if scoped {
       Some(
         desired
@@ -1180,6 +1207,9 @@ async fn make_plan_scoped(
   if b.service_targets.is_none() {
     pubsvc_revoke_items(&mut b, &snap, &current, &desired);
   }
+  if let Some(ctx) = &target_ctx {
+    ctx.prune_service_phase(&mut b);
+  }
   check_missing_uploads(state, &desired, &status, &mut b).await;
   b.warnings.extend(adoption_warnings);
   for job in adoption.into_values() {
@@ -1245,6 +1275,9 @@ async fn make_plan_scoped(
         .service_targets
         .as_ref()
         .is_none_or(|targets| targets.contains(*name))
+      && target_ctx
+        .as_ref()
+        .is_none_or(|ctx| ctx.allows_service(name))
   }) {
     let _ = name;
     crate::workload_egress::validate(
@@ -1268,38 +1301,52 @@ async fn make_plan_scoped(
       &remote_tunnels,
     )?;
     // 带改动的计划只看受影响的域名；只检查漂移（没有改动）时看全部。
-    let scope = (req.fleet.is_none()
-      && (!req.changes.is_empty() || req.partial.is_some()))
-    .then(|| {
-      let mut affected =
-        affected_hosts(&snap, &current, &before_net, &desired, &net);
-      let cleanup_gateways: BTreeSet<_> = snap
-        .pending
-        .tunnel_deletes
-        .iter()
-        .map(|p| p.gateway.as_str())
-        .chain(
-          snap
-            .pending
-            .gateway_downs
-            .iter()
-            .map(|p| p.gateway.as_str()),
-        )
-        .collect();
-      affected.extend(
-        desired
-          .routes
+    let scope = if let Some(ctx) = &target_ctx {
+      Some(ctx.dns_hosts(
+        &snap,
+        &current,
+        &desired,
+        (&before_net, &net),
+      ))
+    } else {
+      (req.fleet.is_none()
+        && (!req.changes.is_empty() || req.partial.is_some()))
+      .then(|| {
+        let mut affected = affected_hosts(
+          &snap,
+          &current,
+          &before_net,
+          &desired,
+          &net,
+        );
+        let cleanup_gateways: BTreeSet<_> = snap
+          .pending
+          .tunnel_deletes
           .iter()
-          .filter(|(host, r)| {
-            desired
-              .live_gateway(host, &r.spec)
-              .is_some_and(|g| cleanup_gateways.contains(g))
-          })
-          .map(|(host, _)| host.clone()),
-      );
-      affected.extend(snap.pending.dns_cutovers.iter().cloned());
-      affected
-    });
+          .map(|p| p.gateway.as_str())
+          .chain(
+            snap
+              .pending
+              .gateway_downs
+              .iter()
+              .map(|p| p.gateway.as_str()),
+          )
+          .collect();
+        affected.extend(
+          desired
+            .routes
+            .iter()
+            .filter(|(host, r)| {
+              desired
+                .live_gateway(host, &r.spec)
+                .is_some_and(|g| cleanup_gateways.contains(g))
+            })
+            .map(|(host, _)| host.clone()),
+        );
+        affected.extend(snap.pending.dns_cutovers.iter().cloned());
+        affected
+      })
+    };
     dns_items(
       &mut b,
       &snap,
@@ -1311,16 +1358,24 @@ async fn make_plan_scoped(
       None,
     )
     .await?;
-    let dns_scope = (req.fleet.is_none()
-      && (!req.changes.is_empty() || req.partial.is_some()))
-    .then(|| {
-      crate::dns_records::affected_ids(
+    let dns_scope = if let Some(ctx) = &target_ctx {
+      Some(ctx.dns_record_ids(
         &current,
-        &before_net,
         &desired,
-        &net,
-      )
-    });
+        (&before_net, &net),
+      ))
+    } else {
+      (req.fleet.is_none()
+        && (!req.changes.is_empty() || req.partial.is_some()))
+      .then(|| {
+        crate::dns_records::affected_ids(
+          &current,
+          &before_net,
+          &desired,
+          &net,
+        )
+      })
+    };
     crate::dns_records::plan_items(
       &mut b,
       &snap,
@@ -1337,6 +1392,15 @@ async fn make_plan_scoped(
     )
     .await?;
     mark("边缘应用");
+  }
+  if let Some(ctx) = &target_ctx {
+    ctx.finalize(
+      &snap,
+      &current,
+      &desired,
+      (&before_net, &net),
+      &mut b,
+    )?;
   }
   crate::token_scope::record_dns_routes(
     &mut b.route_effects,
@@ -1621,6 +1685,13 @@ pub(crate) fn finish_plan(
         &b.steps,
         b.force_remove.is_some(),
       ));
+  let impact_scope = impact_scope::compute(
+    snap,
+    desired,
+    &b.items,
+    &b.steps,
+    &b.warnings,
+  );
   let now = Utc::now();
   let plan = Plan {
     plan_id,
@@ -1642,6 +1713,8 @@ pub(crate) fn finish_plan(
     notes,
     can_arm,
     require_armed,
+    targets: b.targets,
+    impact_scope,
   };
   Planned {
     undo_of: None,
@@ -1721,6 +1794,9 @@ pub fn compact_plan(plan: &mut Plan) {
     }
   }
   crate::brief::compact_plan_notes(&mut plan.notes);
+  if let Some(scope) = &mut plan.impact_scope {
+    scope.summary = Some(scope.one_line_summary());
+  }
 }
 
 fn to_json<T: Serialize>(v: &T) -> Value {
@@ -2065,5 +2141,8 @@ fn plaintext_hop(
   warnings
 }
 
+#[cfg(test)]
+#[path = "planner/target_tests.rs"]
+mod target_tests;
 #[cfg(test)]
 mod tests;

@@ -479,7 +479,7 @@ export type Change =
 export type Impact =
   "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public" | "privilege" | "lockout";
 
-export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service"> {
+export interface PlanItem extends Pick<Gen.PlanItem, "dependents" | "hidden_dependents" | "stopping_service" | "auto_included_reason"> {
   id: number;
   address: string;
   layer: string;
@@ -504,6 +504,8 @@ export interface Plan {
   suggest?: string[];
   can_arm?: boolean;
   require_armed?: boolean;
+  targets?: string[];
+  impact_scope?: Gen.PlanImpactScope | null;
 }
 
 export interface PlanDetail extends Plan, Pick<Gen.Plan, "status" | "service_action"> {

@@ -490,6 +490,7 @@ pub struct Planned {
 pub(crate) struct Builder {
   pub(crate) force_remove: Option<crate::force_remove::Removal>,
   pub(crate) full_baseline: bool,
+  pub(crate) targets: Vec<String>,
   pub(super) service_targets: Option<BTreeSet<String>>,
   pub(super) migration_limits: BTreeMap<String, (Option<u32>, bool)>,
   pub(super) migration_mounts:
@@ -738,6 +739,7 @@ impl Builder {
       dependents: vec![],
       hidden_dependents: 0,
       stopping_service: false,
+      auto_included_reason: None,
       hint: None,
     });
     id

@@ -951,6 +951,11 @@ pub(crate) async fn start_with_actor(
       &mut visible,
       auth.and_then(|auth| auth.services.as_ref()),
     );
+    crate::planner::impact_scope::project(
+      &mut visible,
+      auth.and_then(|auth| auth.services.as_ref()),
+      &visible_routes,
+    );
     let error = if let Some(item) =
       visible.items.iter().find(|item| {
         item.stopping_service && missing.contains(&&item.address)
@@ -7079,6 +7084,7 @@ mod tests {
         dependents: vec![],
         hidden_dependents: 0,
         stopping_service: false,
+        auto_included_reason: None,
         hint: None,
       }],
       warnings: vec![],
@@ -7089,6 +7095,8 @@ mod tests {
       notes: vec![],
       can_arm: false,
       require_armed: false,
+      targets: vec![],
+      impact_scope: None,
     };
     assert_eq!(
       crate::host_access::require_plan_host(

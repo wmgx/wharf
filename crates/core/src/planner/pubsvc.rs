@@ -212,6 +212,7 @@ pub(crate) fn append_pubsvc_revoke(
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    auto_included_reason: None,
     hint: None,
   };
   let needs_confirm = item.needs_confirm();

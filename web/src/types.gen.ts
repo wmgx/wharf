@@ -3389,6 +3389,10 @@ export interface Plan {
    */
   expires_at: string;
   /**
+   * 本次计划的影响范围汇总。
+   */
+  impact_scope?: PlanImpactScope | null;
+  /**
    * plan 时连通性结果和密钥的指纹：直连还是走隧道、渲染出的配置都取决于它们，
    * apply 时变了就拒绝执行。旧计划没有这个字段，不检查。
    */
@@ -3422,9 +3426,39 @@ export interface Plan {
    */
   suggest?: string[];
   /**
+   * 使用 `--target` 生成裁剪计划时选中的目标列表。
+   */
+  targets?: string[];
+  /**
    * 不阻止 apply 的提醒，例如某台服务器离线，查不到现状。
    */
   warnings?: string[];
+}
+
+/**
+ * 计划影响范围汇总，由计划条目、步骤及依赖关系推导并去重。
+ */
+export interface PlanImpactScope {
+  /**
+   * 会变更配置、网关规则、DNS、证书或上游可达性的域名。
+   */
+  affected_domains?: string[];
+  /**
+   * 会重建、迁移、停止、重启或删除的服务。
+   */
+  disrupted_services?: string[];
+  /**
+   * 依赖或关联到受影响服务的下游服务。
+   */
+  downstream_services?: string[];
+  /**
+   * 受限令牌范围外被隐藏的下游关联服务数量。
+   */
+  hidden_downstream_services?: number;
+  /**
+   * `--brief` 模式下的一行汇总。
+   */
+  summary?: string | null;
 }
 
 export interface PlanItem {
@@ -3434,6 +3468,10 @@ export interface PlanItem {
    */
   address: string;
   after: unknown;
+  /**
+   * 使用 `--target` 裁剪计划时，因被其他目标依赖而自动带入的原因。
+   */
+  auto_included_reason?: string | null;
   before: unknown;
   /**
    * 修改时具体改了哪些字段，由 `before`、`after` 算出。旧计划里没有。

@@ -72,14 +72,14 @@ wharf service rollback app --json
 
 ```bash
 wharf plan --json
-wharf plan -f app.toml --partial --json
+wharf plan -f app.toml --partial --target service/app --json
 wharf plan list --pending --json
 wharf plan show <计划ID> --json
 wharf run show <执行ID> --json
 wharf wait service app --json
 ```
 
-局部意图文件用 `--partial`；完整意图会让未列出的对象进入删除计划。用 `wharf plan validate app.toml --json` 离线检查文件。
+局部意图文件用 `--partial`；完整意图会让未列出的对象进入删除计划。可重复传 `--target <类型>/<名称>` 在控制面按依赖闭包裁剪计划（自动带入的依赖会标明原因，仍走乐观锁与高危确认）；计划结果含 `impact_scope`（重建/中断服务、受影响域名、下游关联服务，`--brief` 下一行汇总）。用 `wharf plan validate app.toml --json` 离线检查文件。
 
 核对 `plan show` 并取得授权后执行 `wharf apply <计划ID> --json`，它会立即启动执行。随后用 `run show` 和 `wait service` 检查结果。
 高风险变更可加 `--confirm-within <30s..=1800s>` 开启带保险执行（完成后需 `wharf run confirm`，超时或断线自动回滚，状态查 `wharf run armed`）；锁冲突可加 `--wait-lock <秒>` 排队并用 `wharf run queue` 查看。

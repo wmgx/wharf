@@ -74,6 +74,7 @@ fn plan(
     dependents: vec![],
     hidden_dependents: 0,
     stopping_service: false,
+    auto_included_reason: None,
     hint: None,
   }];
   let (needs_host, _) =
@@ -100,6 +101,8 @@ fn plan(
     notes: vec![],
     can_arm: false,
     require_armed: false,
+    targets: vec![],
+    impact_scope: None,
   }
 }
 

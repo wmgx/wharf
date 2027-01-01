@@ -37,6 +37,9 @@ pub struct PlanRequest {
   /// 计划备注，随计划保存，执行时记进操作记录。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub note: Option<String>,
+  /// 只规划指定对象及其必需依赖（格式 `<类型>/<名称>`，可重复）。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -220,6 +223,9 @@ pub struct PlanItem {
   pub hidden_dependents: usize,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub stopping_service: bool,
+  /// 使用 `--target` 裁剪计划时，因被其他目标依赖而自动带入的原因。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub auto_included_reason: Option<String>,
   /// 可选的操作提示（例如控制面缺少代码包时需要重新上传）。旧计划里没有。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[schemars(skip)]
@@ -487,6 +493,102 @@ pub struct Plan {
   /// 本次计划是否必须带保险执行（高危保护操作）。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub require_armed: bool,
+  /// 使用 `--target` 生成裁剪计划时选中的目标列表。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub targets: Vec<String>,
+  /// 本次计划的影响范围汇总。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub impact_scope: Option<PlanImpactScope>,
+}
+
+/// 计划影响范围汇总，由计划条目、步骤及依赖关系推导并去重。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct PlanImpactScope {
+  /// 会重建、迁移、停止、重启或删除的服务。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub disrupted_services: Vec<String>,
+  /// 会变更配置、网关规则、DNS、证书或上游可达性的域名。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub affected_domains: Vec<String>,
+  /// 依赖或关联到受影响服务的下游服务。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub downstream_services: Vec<String>,
+  /// 受限令牌范围外被隐藏的下游关联服务数量。
+  #[serde(default, skip_serializing_if = "count_zero")]
+  pub hidden_downstream_services: usize,
+  /// `--brief` 模式下的一行汇总。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub summary: Option<String>,
+}
+
+fn brief_join(items: &[String], limit: usize) -> String {
+  if items.len() <= limit {
+    items.join("、")
+  } else {
+    format!("{} 等 {} 项", items[..limit].join("、"), items.len())
+  }
+}
+
+impl PlanImpactScope {
+  pub fn is_empty(&self) -> bool {
+    self.disrupted_services.is_empty()
+      && self.affected_domains.is_empty()
+      && self.downstream_services.is_empty()
+      && self.hidden_downstream_services == 0
+  }
+
+  pub fn one_line_summary(&self) -> String {
+    let mut parts = Vec::new();
+    if !self.disrupted_services.is_empty() {
+      parts.push(format!(
+        "重建/中断服务 {} 个（{}）",
+        self.disrupted_services.len(),
+        brief_join(&self.disrupted_services, 5)
+      ));
+    }
+    if !self.affected_domains.is_empty() {
+      parts.push(format!(
+        "受影响域名 {} 个（{}）",
+        self.affected_domains.len(),
+        brief_join(&self.affected_domains, 5)
+      ));
+    }
+    if !self.downstream_services.is_empty()
+      || self.hidden_downstream_services > 0
+    {
+      let mut desc = if self.downstream_services.is_empty() {
+        String::new()
+      } else {
+        brief_join(&self.downstream_services, 5)
+      };
+      if self.hidden_downstream_services > 0 {
+        if !desc.is_empty() {
+          desc.push('，');
+        }
+        desc.push_str(&format!(
+          "另有 {} 个不可见",
+          self.hidden_downstream_services
+        ));
+      }
+      let total = self.downstream_services.len()
+        + self.hidden_downstream_services;
+      parts.push(format!("下游关联服务 {total} 个（{desc}）"));
+    }
+    if parts.is_empty() {
+      "无重建、域名或下游服务影响".into()
+    } else {
+      parts.join("；")
+    }
+  }
 }
 
 #[derive(
@@ -663,6 +765,7 @@ mod tests {
       dependents: vec![],
       hidden_dependents: 0,
       stopping_service: false,
+      auto_included_reason: None,
       hint: None,
     };
     assert!(item("service/a", vec![Impact::Remove]).needs_confirm());
@@ -675,6 +778,37 @@ mod tests {
       item("route/a", vec![Impact::Restart, Impact::Public])
         .needs_confirm()
     );
+  }
+
+  #[test]
+  fn impact_scope_one_line_summary_and_serde_compat() {
+    let scope = PlanImpactScope {
+      disrupted_services: vec!["api".into(), "db".into()],
+      affected_domains: vec!["app.example.test".into()],
+      downstream_services: vec!["worker".into()],
+      hidden_downstream_services: 1,
+      summary: None,
+    };
+    assert!(!scope.is_empty());
+    assert_eq!(
+      scope.one_line_summary(),
+      "重建/中断服务 2 个（api、db）；受影响域名 1 个（app.example.test）；下游关联服务 2 个（worker，另有 1 个不可见）"
+    );
+    // 旧版无 targets/impact_scope 的 Plan JSON 仍能正常反序列化。
+    let legacy: Plan = serde_json::from_value(serde_json::json!({
+      "plan_id": "p_legacy",
+      "status": "pending",
+      "created_at": "2027-01-02T00:00:00Z",
+      "expires_at": "2027-01-02T01:00:00Z",
+      "base_versions": {},
+      "items": []
+    }))
+    .unwrap();
+    assert!(legacy.targets.is_empty());
+    assert!(legacy.impact_scope.is_none());
+    let serialized = serde_json::to_value(&legacy).unwrap();
+    assert!(serialized.get("targets").is_none());
+    assert!(serialized.get("impact_scope").is_none());
   }
 
   #[test]

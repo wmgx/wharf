@@ -268,6 +268,11 @@ pub(crate) async fn standard_plan(
     &mut plan,
     auth.services.as_ref(),
   );
+  crate::planner::impact_scope::project(
+    &mut plan,
+    auth.services.as_ref(),
+    &visible_routes,
+  );
   crate::brief::project_plan_notes(
     &mut plan,
     auth.services.as_ref(),

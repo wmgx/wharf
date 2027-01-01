@@ -20,6 +20,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("route", schema_for!(spec::RouteSpec)),
     ("change", schema_for!(spec::Change)),
     ("plan", schema_for!(plan::Plan)),
+    ("plan_impact_scope", schema_for!(plan::PlanImpactScope)),
     ("plan_note", schema_for!(plan::PlanNote)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
@@ -654,6 +655,7 @@ mod tests {
     assert!(all.contains_key("brief"));
     assert!(all.contains_key("global_note"));
     assert!(all.contains_key("plan_note"));
+    assert!(all.contains_key("plan_impact_scope"));
     assert!(all.contains_key("kb_incident"));
     assert!(all.contains_key("kb_decision"));
     assert!(all.contains_key("kb_handoff"));

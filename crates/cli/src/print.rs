@@ -259,12 +259,24 @@ pub fn plan_with(p: &Plan, next_step: bool) {
   if p.items.is_empty() {
     println!("没有变化，现实和配置一致。");
   } else {
-    println!(
-      "计划 {}（{} 项，{} 前有效）",
-      p.plan_id,
-      p.items.len(),
-      p.expires_at.with_timezone(&chrono::Local).format("%H:%M")
-    );
+    let expires =
+      p.expires_at.with_timezone(&chrono::Local).format("%H:%M");
+    if p.targets.is_empty() {
+      println!(
+        "计划 {}（{} 项，{} 前有效）",
+        p.plan_id,
+        p.items.len(),
+        expires
+      );
+    } else {
+      println!(
+        "计划 {}（目标：{}，{} 项，{} 前有效）",
+        p.plan_id,
+        p.targets.join("、"),
+        p.items.len(),
+        expires
+      );
+    }
     let width = p
       .items
       .iter()
@@ -293,6 +305,9 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         layer(item.layer),
         item.reason,
       );
+      if let Some(why) = &item.auto_included_reason {
+        println!("      自动包含：{why}");
+      }
       if let Some(hint) = &item.hint {
         println!("      提示：{hint}");
       }
@@ -321,6 +336,9 @@ pub fn plan_with(p: &Plan, next_step: bool) {
         println!("      {} 项不可见", item.hidden_dependents);
       }
     }
+  }
+  if let Some(scope) = &p.impact_scope {
+    crate::commands::plan_target::print_impact_scope(scope);
   }
   if !p.notes.is_empty() {
     println!("相关备注：");
