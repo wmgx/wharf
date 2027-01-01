@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use serde_json::json;
 use wharf_api_types::{
@@ -92,7 +94,7 @@ pub(super) async fn apply_changes(
   .await
   .unwrap();
   planner::save(state, &planned).await.unwrap();
-  crate::apply::start(
+  let run_id = crate::apply::start(
     state.clone(),
     ApplyRequest {
       plan_id: planned.plan.plan_id,
@@ -107,7 +109,18 @@ pub(super) async fn apply_changes(
   )
   .await
   .unwrap()
-  .run_id
+  .run_id;
+  // 等后台执行结束并释放执行锁后再继续，避免后续 apply 撞锁或与落库竞态。
+  tokio::time::timeout(Duration::from_secs(10), async {
+    while state.runs.is_active(&run_id)
+      || !state.locks.active().is_empty()
+    {
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .expect("等待 apply 执行结束并释放锁超时");
+  run_id
 }
 
 #[tokio::test]
