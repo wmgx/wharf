@@ -982,7 +982,7 @@ pub fn usable(prefix: &[String], me: &Value) -> Value {
             ..
           ]
           | ["server", "cloud", ..]
-          | ["note" | "forget"]
+          | ["note" | "forget" | "cp" | "edit"]
           | ["kb", "hint", ..]
           | ["core", "status"]
           | ["events", "webhook", ..]
