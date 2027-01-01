@@ -182,6 +182,7 @@ export interface AgentReport {
    * 最近一次检查 agent 容器内存上限的结果。
    */
   agent_memory?: AgentMemory | null;
+  aliyun?: AliyunIdentity | null;
   arch: string;
   backup_repos?: Record<string, number> | null;
   /**
@@ -453,6 +454,12 @@ export interface AlertsView {
   rules: AlertRuleView[];
   service_overrides: ServiceAlertOverrideView[];
   suppressions: AlertSuppressionView[];
+}
+
+export interface AliyunIdentity {
+  account_id: string;
+  instance_id: string;
+  region: string;
 }
 
 export type AllCookies = "all";

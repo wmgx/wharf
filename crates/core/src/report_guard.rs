@@ -135,6 +135,7 @@ pub(crate) fn sanitize_log_hits(
 }
 
 pub fn sanitize_report(r: &mut AgentReport) {
+  r.aliyun = r.aliyun.take().filter(|id| id.valid());
   r.gcp = r.gcp.take().filter(|g| {
     g.id.len() <= 20
       && g.id.parse::<u64>().is_ok()
