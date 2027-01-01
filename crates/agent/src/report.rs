@@ -248,7 +248,8 @@ type CachedIp = (Instant, Option<String>);
 
 #[derive(Clone)]
 pub struct Reporter {
-  aliyun: Arc<tokio::sync::OnceCell<Option<AliyunIdentity>>>,
+  /// Ok 永久缓存身份或非阿里云的结论，Err 记录最早重试时间。
+  aliyun: Arc<Mutex<Result<Option<AliyunIdentity>, Instant>>>,
   gcp: Arc<tokio::sync::OnceCell<Option<GcpInfo>>>,
   docker: Docker,
   /// 环境变量 `WHARF_PUBLIC_IP` 的覆盖值。
@@ -262,7 +263,7 @@ pub struct Reporter {
 impl Reporter {
   pub fn new(docker: Docker, public_ip: Option<String>) -> Self {
     Self {
-      aliyun: Default::default(),
+      aliyun: Arc::new(Mutex::new(Err(Instant::now()))),
       gcp: Default::default(),
       docker,
       public_ip,
@@ -296,9 +297,7 @@ impl Reporter {
       quota,
       (host_subnets, docker_subnets),
     ) = tokio::join!(
-      self
-        .aliyun
-        .get_or_try_init(|| aliyun_identity(&self.docker)),
+      self.aliyun(),
       self.gcp.get_or_try_init(gcp_identity),
       self.docker.versions(),
       async {
@@ -311,7 +310,7 @@ impl Reporter {
     );
     let gcp = gcp.ok().and_then(Option::as_ref);
     AgentReport {
-      aliyun: aliyun.ok().cloned().flatten(),
+      aliyun,
       gcp: gcp.map(|g| g.identity.clone()),
       gcp_project_number: gcp.and_then(|g| g.project_number.clone()),
       gcp_machine_type: gcp.and_then(|g| g.machine_type.clone()),
@@ -346,6 +345,18 @@ impl Reporter {
       docker_subnets,
       egress_runtime: Some(crate::egress::runtime_state()),
     }
+  }
+
+  async fn aliyun(&self) -> Option<AliyunIdentity> {
+    let mut cached = self.aliyun.lock().await;
+    if let Err(retry_at) = *cached
+      && Instant::now() >= retry_at
+    {
+      *cached = aliyun_identity(&self.docker)
+        .await
+        .map_err(|()| Instant::now() + Duration::from_secs(10 * 60));
+    }
+    cached.as_ref().ok()?.clone()
   }
 
   async fn public_ip(&self, refresh: bool) -> Option<String> {

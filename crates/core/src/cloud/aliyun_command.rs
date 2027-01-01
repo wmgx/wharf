@@ -146,8 +146,14 @@ attach System AliyunECSReadOnlyAccess
 attach Custom "$policy"
 "#;
 
-const REVOKE: &str = r#"step=确认角色和身份提供商均属于本机，且没有其他授权
-[[ $provider != '{}' && -n $existing && $extra == '[]' ]]
+const REVOKE: &str = r#"step=确认身份提供商缺失时没有遗留角色或策略
+if [[ $provider == '{}' ]]; then
+  [[ -z $existing && -z $custom ]]
+  echo '没有需要撤销的授权'
+  exit 0
+fi
+step=确认角色没有其他授权
+[[ $extra == '[]' ]]
 if [[ -n $custom ]]; then
   step=确认自定义策略未被其他身份使用
   count=0
@@ -160,10 +166,12 @@ detach() {
     cloud ram DetachPolicyFromRole --RoleName "$role" --PolicyType "$1" --PolicyName "$2" >/dev/null
   fi
 }
-detach System AliyunECSReadOnlyAccess
-detach Custom "$policy"
-step=删除专用角色
-cloud ram DeleteRole --RoleName "$role" >/dev/null
+if [[ -n $existing ]]; then
+  detach System AliyunECSReadOnlyAccess
+  detach Custom "$policy"
+  step=删除专用角色
+  cloud ram DeleteRole --RoleName "$role" >/dev/null
+fi
 if [[ -n $custom ]]; then
   step=删除自定义策略的非默认版本
   versions=$(cloud ram ListPolicyVersions --PolicyType Custom --PolicyName "$policy" |
@@ -264,6 +272,7 @@ mod tests {
       &[
         ".Policy.AttachmentCount == $count",
         "DetachPolicyFromRole",
+        "if [[ -n $existing ]]; then\n  detach System AliyunECSReadOnlyAccess",
         "DeleteRole",
         "ListPolicyVersions",
         ".IsDefaultVersion == false",
