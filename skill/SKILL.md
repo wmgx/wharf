@@ -27,7 +27,6 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 支持 `wharf login --url <控制面地址> --browser`（支持 `--perms`/`--expires`/`--from`/`--services`/`--max-uses`，终端核对授权码和控制面公钥指纹后由浏览器批准并加密回传），或在页面“设置 → 访问令牌 → 接入 CLI / AI”复制登录命令。用 `wharf ops whoami --json` 核对 `cli_build` 和 `core_build`，再按需执行 `wharf ops self-update`。该命令会立即更新本机 CLI 和已安装的 Skill。
 
 ```bash
-wharf brief
 wharf brief --json
 wharf status --summary --json
 wharf note --json
@@ -53,6 +52,7 @@ wharf server list -q
 ## 部署和回滚计划
 
 ```bash
+wharf up ./app --json
 wharf deploy ./app --server s1 --port http=8000 --json
 wharf service deploy app --server s1 --image nginx:stable --port http=80 --json
 wharf service deploy app --server s1 --compose ./compose.yml --port http=:8080 --json
@@ -60,8 +60,8 @@ wharf service show app --json
 wharf service history app --json
 wharf service rollback app --json
 ```
-
-三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、包管理器（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`）、Dockerfile 和默认端口；源码构建支持 `--build-arg`、`--target`、`--build-secret`（敏感构建凭据勿放 `--build-arg`）、`--push-to`（构建后推送到镜像仓库）以及 `wharf service rebuild <名> --no-cache`。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
+代码仓库根目录带 `wharf.toml` 时优先用 `wharf up [目录]`（只读指定目录、不向上递归），一条命令打包源码并生成同时含服务和路由的计划；默认只预览，加 `--apply` 执行（高危变更仍须 `--confirm`），未写字段保持线上现值并在预览列出（来源切换时显眼提示并单独列出将清空字段），删域名只提示不自动删线上路由，清单域名若已被非本服务普通路由占用直接返回 Conflict 不生成计划，环境变量与 `build.build_args` 均禁止明文密钥（密钥只能写 `[[NAME]]` 引用或 `build.build_secrets`）。新项目用 `wharf up --init` 生成配置，已有本机源码服务用 `wharf up --init --from <服务>` 反向生成（绝不写密钥明文，不覆盖已有文件）。字段说明查 `wharf schema wharf_manifest`。
+其余三个部署示例按来源选一个。本机目录可加 `--detect-only` 离线识别语言、包管理器（`npm`/`pnpm`/`yarn`/`bun`/`pip`/`uv`）、Dockerfile 和默认端口；源码构建支持 `--build-arg`、`--target`、`--build-secret`（敏感构建凭据勿放 `--build-arg`）、`--push-to`（构建后推送到镜像仓库）以及 `wharf service rebuild <名> --no-cache`。Compose 的容器端口写在文件里，`--port` 只填宿主机端口。
 更新已有服务时只传要调整的参数。执行后检查 `service show` 和日志，回滚可用 `--to <部署记录ID>` 指定版本。
 本机目录构建的服务可用 `wharf service pull-code app --to ./app --json` 拉回源码；Git 源码服务可用 `wharf service deploy-hook app --json` 查看或 `--on` 开启推送自动重建。
 自动更新用 `wharf service auto-update app --on`（可选 `--policy digest|patch|minor`，有卷服务加 `--allow-stateful` 并支持 `--backup-before-update`）。

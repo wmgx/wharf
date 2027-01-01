@@ -53,6 +53,7 @@ pub(crate) mod passkeys;
 pub(crate) mod route_advanced;
 pub(crate) mod route_explain;
 pub(crate) mod route_rules;
+pub(crate) mod up;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -159,6 +160,9 @@ pub async fn run(cli: Cli) -> CliResult<()> {
       let name = match name { Some(name) => name, None => dir_name(&dir)? };
       let port = port.first().or_else(|| add_port.first()).map(|p| parse_port(p)).transpose()?.and_then(|p| p.container);
       crate::deploy::detect_only(&dir, &name, &build, port, j)
+    }
+    Command::Up(args) if args.init && args.from.is_none() => {
+      up::run_init_offline(&args.dir, j)
     }
     Command::Token(cmd) => {
       crate::token::run(cmd, cli.url, cli.token, j).await
@@ -528,6 +532,7 @@ async fn dispatch_command(
     Command::PubSvc(cmd) => {
       crate::public_service::run(c, cmd, j).await
     }
+    Command::Up(args) => up::run(c, args, j).await,
     Command::Deploy {
       dir,
       name,
@@ -3609,7 +3614,7 @@ fn parse_port(s: &str) -> CliResult<PortSpec> {
   })
 }
 
-fn reconcile_source_switch(
+pub(crate) fn reconcile_source_switch(
   spec: &mut ServiceSpec,
   source: Source,
   refresh_compose_ports: bool,
@@ -5982,7 +5987,7 @@ async fn service(
 }
 
 /// 目录名转成服务名：小写，非字母数字换成 `-`。
-fn dir_name(dir: &std::path::Path) -> CliResult<String> {
+pub(crate) fn dir_name(dir: &std::path::Path) -> CliResult<String> {
   let abs = std::fs::canonicalize(dir).map_err(|e| {
     ApiError::invalid(format!("{}：{e}", dir.display()))
   })?;
@@ -6009,7 +6014,7 @@ fn dir_name(dir: &std::path::Path) -> CliResult<String> {
 }
 
 /// 只有一台已加入的服务器时自动选它。
-async fn pick_server(c: &Client) -> CliResult<String> {
+pub(crate) async fn pick_server(c: &Client) -> CliResult<String> {
   let servers: Vec<ServerView> = c.get("/api/servers").await?;
   let joined: Vec<&ServerView> =
     servers.iter().filter(|s| s.joined).collect();

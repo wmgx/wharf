@@ -398,6 +398,9 @@ pub enum Command {
     #[command(flatten)]
     apply: ApplyFlags,
   },
+  /// 读取项目目录的 wharf.toml，打包源码并生成含服务与路由的计划；默认只预览，加 `--apply` 执行。
+  /// 用 `--init` 生成 wharf.toml，加 `--from <服务>` 从已有服务反向生成。
+  Up(commands::up::UpArgs),
   /// 升级 Wharf：控制面换成最新镜像，再把各服务器的 agent 升到同一版本，最后把本机 CLI 也换成同一版本。
   Upgrade {
     /// 紧急跳过数据库热快照，需要 Admin。
@@ -3491,6 +3494,7 @@ fn quiet_supported(
   };
   if flag("print_dockerfile")
     || flag("detect_only")
+    || (path == ["up"] && flag("init"))
     || (path == ["pubsvc", "bind"] && flag("dry_run"))
     || (path == ["undo"] && (flag("status") || flag("list")))
   {
@@ -4187,6 +4191,10 @@ mod quiet_arg_tests {
       parse(&["wharf", "service", "file", "diff", "app", "-q"])
         .unwrap();
     assert!(super::quiet_supported(&app, &file_diff));
+    let up = parse(&["wharf", "up", "-q"]).unwrap();
+    assert!(super::quiet_supported(&app, &up));
+    let up_init = parse(&["wharf", "up", "--init", "-q"]).unwrap();
+    assert!(!super::quiet_supported(&app, &up_init));
   }
 
   #[test]

@@ -23,6 +23,13 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("plan_note", schema_for!(plan::PlanNote)),
     ("plan_run", schema_for!(crate::commands::PlanRun<'_>)),
     ("plan_summary", schema_for!(plan::PlanSummary)),
+    (
+      "wharf_manifest",
+      schema_for!(crate::commands::up::WharfManifest),
+    ),
+    ("up_preview", schema_for!(crate::commands::up::UpPreview)),
+    ("up_run", schema_for!(crate::commands::up::UpRun)),
+    ("up_init", schema_for!(crate::commands::up::UpInitResult)),
     ("run", schema_for!(plan::Run)),
     ("status", schema_for!(view::Status)),
     ("summary", schema_for!(view::SummaryView)),

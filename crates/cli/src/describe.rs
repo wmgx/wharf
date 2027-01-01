@@ -376,6 +376,13 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--rollback": {"effect": "direct", "perms": ["admin"], "returns": "core_rollback_result"}
         });
       }
+      "up" => {
+        entry["flag_variants"] = json!({
+          "--init": {"effect": "direct", "perms": [], "returns": "up_init"},
+          "--from": {"effect": "direct", "perms": ["read"], "returns": "up_init"},
+          "--apply": {"returns": "up_run"}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -852,6 +859,7 @@ fn returns(command: &str) -> Option<&'static str> {
     | "recipe import" => "recipe",
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
+    "up" => "up_preview",
     "plan" | "plan show" | "undo" | "forget" => "plan",
     "diff" => "config_diff",
     "service file diff" => "service_file_diff",
@@ -1717,6 +1725,23 @@ mod view_meta_tests {
       .find(|entry| entry["command"] == "wharf service set")
       .unwrap();
     assert_eq!(set_cmd["read_when_no_args"], true);
+    let up_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf up")
+      .unwrap();
+    assert_eq!(up_cmd["effect"], "plan");
+    assert_eq!(up_cmd["perms"], serde_json::json!(["plan"]));
+    assert_eq!(up_cmd["apply_perms"], serde_json::json!(["apply"]));
+    assert_eq!(up_cmd["apply_args"], true);
+    assert_eq!(up_cmd["returns"], "up_preview");
+    assert_eq!(
+      up_cmd["flag_variants"]["--init"]["returns"],
+      "up_init"
+    );
+    assert_eq!(
+      up_cmd["flag_variants"]["--apply"]["returns"],
+      "up_run"
+    );
   }
 
   #[test]
