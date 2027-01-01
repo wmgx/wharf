@@ -210,7 +210,7 @@ pub(super) async fn show_service(
 }
 
 #[derive(Deserialize)]
-struct HeartbeatReportsQuery {
+pub(super) struct HeartbeatReportsQuery {
   limit: Option<u32>,
 }
 

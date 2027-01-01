@@ -33,7 +33,7 @@ use super::ApiResult;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct ServerListQuery {
+pub(super) struct ServerListQuery {
   online: bool,
   offline: bool,
   outdated: bool,
@@ -119,7 +119,7 @@ pub(super) async fn host_info(
 }
 
 #[derive(Deserialize)]
-struct AddServer {
+pub(super) struct AddServer {
   name: String,
   #[serde(default)]
   rejoin: bool,

@@ -25,7 +25,7 @@ use super::{
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct GatewayListQuery {
+pub(super) struct GatewayListQuery {
   server: Option<String>,
   kind: Option<String>,
 }
@@ -75,7 +75,7 @@ pub(crate) fn gateway_not_found(name: &str) -> ApiError {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct GatewayQuery {
+pub(super) struct GatewayQuery {
   refresh: bool,
   tag: Option<String>,
 }

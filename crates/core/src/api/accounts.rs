@@ -83,7 +83,7 @@ pub(crate) fn account_view(a: &db::AccountRow) -> AccountView {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RenameAccount {
+pub(super) struct RenameAccount {
   display_name: String,
 }
 
@@ -124,7 +124,7 @@ pub(super) async fn rename_account(
 }
 
 #[derive(Deserialize)]
-struct AccountsQuery {
+pub(super) struct AccountsQuery {
   #[serde(default)]
   all: bool,
 }
@@ -149,7 +149,7 @@ pub(super) async fn list_accounts(
 }
 
 #[derive(Deserialize)]
-struct AddAccount {
+pub(super) struct AddAccount {
   name: String,
   #[serde(default = "default_kind")]
   kind: String,

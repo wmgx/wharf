@@ -326,7 +326,7 @@ async fn guard_dangerous(
 }
 
 #[derive(Deserialize)]
-struct PlanListQuery {
+pub(super) struct PlanListQuery {
   limit: Option<u32>,
   #[serde(default)]
   pending: bool,

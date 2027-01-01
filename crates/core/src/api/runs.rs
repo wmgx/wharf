@@ -18,7 +18,7 @@ use crate::{apply, auth::Auth, state::AppState};
 use super::ApiResult;
 
 #[derive(Deserialize)]
-struct RunsQuery {
+pub(super) struct RunsQuery {
   #[serde(default)]
   failed: bool,
   #[serde(default)]
