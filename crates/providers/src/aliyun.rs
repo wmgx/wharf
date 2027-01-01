@@ -1,4 +1,7 @@
-//! 阿里云只读接入。临时凭证只在一次核对期间使用。
+//! 阿里云接入。每次换临时凭证时都以角色实际挂载的策略为准。
+mod ingress;
+mod power;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use aws_lc_rs::{hmac, rand};
@@ -22,10 +25,12 @@ pub struct Session {
   http: Http,
   account: String,
   credentials: Value,
+  pub manage: bool,
   extra_policies: Vec<String>,
 }
 
 pub struct Inventory {
+  pub manage: bool,
   pub extra_policies: Vec<String>,
   pub instances: Vec<String>,
 }
@@ -70,7 +75,7 @@ fn rejected(error: &Value) -> Error {
     "EntityNotExist.Role" => "授权角色不存在",
     "NoPermission.NotTrusted" => "角色不信任该身份提供商",
     "NoPermission" | "Forbidden.RAM" | "NotAuthorized" => {
-      "角色没有所需的只读权限"
+      "角色没有所需的权限"
     }
     _ => {
       return Error::new(
@@ -118,6 +123,12 @@ async fn post(
         _ => malformed(),
       },
     )?;
+    if status.is_server_error() {
+      return Err(Error::new(
+        code::PROVIDER_UNAVAILABLE,
+        "阿里云响应异常，请先核对执行结果",
+      ));
+    }
     if status.as_u16() == 429 {
       return Err(Error::new(
         code::RATE_LIMITED,
@@ -243,9 +254,9 @@ async fn rpc(
   .await
 }
 
-fn check_policies(body: &Value) -> Result<Vec<String>> {
+fn check_policies(body: &Value) -> Result<(bool, Vec<String>)> {
   let mut extra = Vec::new();
-  let (mut read, mut own) = (false, false);
+  let (mut read, mut own, mut manage) = (false, false, false);
   let policies = &body["Policies"];
   let items = match policies.get("Policy") {
     Some(items) => items.as_array().ok_or_else(malformed)?.as_slice(),
@@ -262,6 +273,7 @@ fn check_policies(body: &Value) -> Result<Vec<String>> {
     match (field(policy, "PolicyType")?, name) {
       ("System", "AliyunECSReadOnlyAccess") => read = true,
       ("Custom", "wharf-cloud-self") => own = true,
+      ("Custom", "wharf-cloud-manage") => manage = true,
       _ => extra.push(name.to_owned()),
     }
   }
@@ -271,7 +283,7 @@ fn check_policies(body: &Value) -> Result<Vec<String>> {
       "阿里云角色缺少只读策略或角色自查策略",
     ));
   }
-  Ok(extra)
+  Ok((manage, extra))
 }
 
 pub async fn open(
@@ -279,12 +291,32 @@ pub async fn open(
   region: &str,
   subject: &str,
 ) -> Result<Session> {
+  open_with(account, region, subject, false).await
+}
+
+pub async fn direct(
+  account: &str,
+  region: &str,
+  subject: &str,
+) -> Result<Session> {
+  open_with(account, region, subject, true).await
+}
+
+async fn open_with(
+  account: &str,
+  region: &str,
+  subject: &str,
+  direct: bool,
+) -> Result<Session> {
   if !AliyunIdentity::valid_account(account, region) {
     return Err(Error::invalid("阿里云账号或地域无效"));
   }
-  let http = Http::new(TIMEOUT).map_err(|_| {
-    Error::new(code::INTERNAL, "无法初始化阿里云连接")
-  })?;
+  let http = (if direct {
+    Http::direct(TIMEOUT)
+  } else {
+    Http::new(TIMEOUT)
+  })
+  .map_err(|_| Error::new(code::INTERNAL, "无法初始化阿里云连接"))?;
   let mut response =
     exchange(&http, account, region, subject).await?;
   let credentials = response
@@ -300,11 +332,12 @@ pub async fn open(
     BTreeMap::from([("RoleName", "wharf-cloud")]),
   )
   .await?;
-  let extra_policies = check_policies(&policies)?;
+  let (manage, extra_policies) = check_policies(&policies)?;
   Ok(Session {
     http,
     account: account.into(),
     credentials,
+    manage,
     extra_policies,
   })
 }
@@ -345,6 +378,7 @@ pub async fn inspect(
       }
       Value::Null | Value::String(_) => {
         return Ok(Inventory {
+          manage: session.manage,
           extra_policies: session.extra_policies,
           instances,
         });

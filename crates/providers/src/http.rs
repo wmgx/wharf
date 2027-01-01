@@ -168,6 +168,14 @@ impl ProxyEndpoint {
 }
 
 impl Http {
+  pub(crate) fn direct(timeout: Duration) -> reqwest::Result<Http> {
+    Ok(Http {
+      direct: shared_direct()?,
+      timeout,
+      exit: None,
+    })
+  }
+
   pub fn new(timeout: Duration) -> reqwest::Result<Http> {
     Ok(Http {
       timeout,

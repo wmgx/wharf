@@ -787,7 +787,10 @@ pub async fn status(
         ack: None,
         alert: None,
       });
-    } else if !s.online {
+    } else if !(s.online
+      || crate::rules::op_silence::enabled()
+        && state.locks.powering(&s.name))
+    {
       let (alert, ack) =
         crate::rules::issue_alert("server_offline", &s.name);
       issues.push(Issue {
