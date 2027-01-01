@@ -50,6 +50,7 @@ pub(crate) mod entry_protection;
 pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
 pub(crate) mod route_advanced;
+pub(crate) mod route_explain;
 pub(crate) mod route_rules;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
@@ -6906,6 +6907,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Logs(args) => {
       crate::access_logs::route(c, args, j).await
+    }
+    RouteCmd::Explain(args) => {
+      route_explain::run_explain(c, args, j).await
     }
     RouteCmd::DnsCheck { hostname } => {
       crate::external::dns(

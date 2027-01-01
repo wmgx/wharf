@@ -2525,6 +2525,8 @@ pub enum RouteCmd {
   },
   /// 按域名看访问日志。例：wharf route logs blog.example.com --status 5xx --since 1h。
   Logs(access_logs::RouteArgs),
+  /// 只读解释某个 URL 按真实渲染顺序命中哪些路由规则及最终去向（不发真实请求）。
+  Explain(commands::route_explain::RouteExplainArgs),
   /// 向三个公共 DNS 检查 A 和 AAAA 是否生效。
   DnsCheck {
     hostname: String,

@@ -32,6 +32,15 @@ pub fn tunnel_name(gateway: &str) -> String {
   format!("wharf-{gateway}")
 }
 
+/// Cloudflare Tunnel 路径转发使用的大小写不敏感正则（与 `ingress_rules` 共用）。
+pub(crate) fn path_regex_pattern(path: &str) -> String {
+  if let Some(prefix) = path.strip_suffix('*') {
+    format!("(?i)^{}.*$", regex::escape(prefix))
+  } else {
+    format!("(?i)^{}$", regex::escape(path))
+  }
+}
+
 pub(crate) fn ingress_rules(
   world: &crate::world::World,
   gateway: &GatewaySpec,
@@ -124,12 +133,7 @@ pub(crate) fn ingress_rules(
     let mut paths: Vec<_> = site.paths.iter().collect();
     paths.sort_by_key(|p| render::path_specificity_key(&p.path));
     for path in paths {
-      let pattern = if let Some(prefix) = path.path.strip_suffix('*')
-      {
-        format!("(?i)^{}.*$", regex::escape(prefix))
-      } else {
-        format!("(?i)^{}$", regex::escape(&path.path))
-      };
+      let pattern = path_regex_pattern(&path.path);
       let mut origin_request = origin_request.clone();
       if let Some(host) = &path.upstream_host {
         origin_request

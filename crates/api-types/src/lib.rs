@@ -33,6 +33,7 @@ pub mod recipe;
 pub mod references;
 pub mod report;
 pub mod resources;
+pub mod route_explain;
 pub mod seal;
 pub mod secret_detect;
 pub mod service_actions;
