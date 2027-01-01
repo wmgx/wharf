@@ -1,3 +1,5 @@
+import { FirewallWatch } from "@/components/FirewallWatch";
+import { ConfirmDialog } from "@/components/kit";
 import { useActions, useArmed } from "@/components/actions";
 import { ArrowLeftIcon, CheckIcon, CircleIcon, EllipsisIcon, LoaderIcon, MinusIcon, RotateCwIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -448,6 +450,8 @@ export function PlanFlow({
           正在读取执行记录…
         </p>
       )}
+      {run?.status === "running" && (cloud?.action === "firewall" || run.steps.some((s) => s.title.endsWith("入站规则"))) &&
+        <FirewallWatch runId={run.run_id} />}
       {run && <RunView run={run} />}
       {(stage === "running" || stage === "done") && armed && ((run?.run_id && armed.run_id === run.run_id) || (plan?.plan_id && armed.plan_id === plan.plan_id)) && (
         <PlanArmedPanel
@@ -786,6 +790,7 @@ const DEPENDENT_STATUS = {
 } as const;
 
 function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: Plan; confirmed: Set<string>; setConfirmed: (s: Set<string>) => void; showAllWarnings: boolean }) {
+  const [risk, setRisk] = useState("");
   const needs = plan.needs_confirm ?? [];
   const notes = plan.notes ?? [];
   const toggle = (a: string) => {
@@ -795,7 +800,11 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
     setConfirmed(next);
   };
   return (
-    <div className="grid gap-3">
+    <div className="grid min-w-0 grid-cols-1 gap-3 wrap-anywhere">
+      <ConfirmDialog open={!!risk} title="操作可能导致失联" confirmText="确认风险"
+        onCancel={() => setRisk("")} onConfirm={() => { toggle(risk); setRisk(""); }}>
+        {plan.items.find((item) => item.address === risk)?.reason}
+      </ConfirmDialog>
       {notes.length > 0 && (
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-muted-foreground">相关备注</div>
@@ -848,7 +857,7 @@ function PlanReview({ plan, confirmed, setConfirmed, showAllWarnings }: { plan: 
               return (
                 <div key={a}>
                   <label className="flex cursor-pointer items-center gap-2.5 text-sm">
-                    <Checkbox checked={confirmed.has(a)} onCheckedChange={() => toggle(a)} />
+                    <Checkbox checked={confirmed.has(a)} onCheckedChange={() => !confirmed.has(a) && items.some((i) => i.impacts?.includes("lockout")) ? setRisk(a) : toggle(a)} />
                     <span className="font-mono text-xs" title={a}>{formatPlanAddress(a)}</span>
                     <span className="text-xs text-muted-foreground">
                       {[...new Set(items.flatMap((i) => (i.impacts ?? []).map((k) => IMPACT[k]?.text)))].filter(Boolean).join("、")}

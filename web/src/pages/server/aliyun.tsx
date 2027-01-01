@@ -15,7 +15,7 @@ import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, ServerView } from "@/types";
 import type { AliyunIdentity } from "@/types.gen";
-import { AccountFirewall } from "./account-firewall";
+import { ServerFirewall } from "./account-firewall";
 import { accountPage, accountsPath, CheckConnection, CloudShell, Retry, type Level, type ShellCommand, useCloudLevel, useCloudQuery } from "./cloud";
 
 const connectPath = "/api/cloud/aliyun/connect";
@@ -196,7 +196,7 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
           {!check.loading && !server && <Notice>没有识别到该账号的阿里云服务器</Notice>}
         </TabsContent>
         <TabsContent value="firewall">
-          <AccountFirewall account={account.name} servers={servers.map((s) => s.name)} />
+          <ServerFirewall key={account.updated_at} upgrade={() => setConnecting("manage")} account={account.name} servers={servers.map((s) => s.name)} />
         </TabsContent>
       </Tabs>
       {connecting && server && (

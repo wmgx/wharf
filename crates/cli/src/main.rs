@@ -1132,6 +1132,12 @@ pub enum ServerCmd {
   /// 发现云服务器、申请实例或更换公网 IP。
   #[command(subcommand)]
   Cloud(CloudCmd),
+  /// 实时查看入站规则，按列表选择并预览变更。
+  Firewall {
+    server: String,
+    #[command(subcommand)]
+    command: FirewallCmd,
+  },
   /// 在线轮换服务器的 agent 通信密钥。
   RotateKey {
     name: String,
@@ -2760,6 +2766,60 @@ pub enum RouteCmd {
 }
 
 #[derive(Subcommand)]
+pub enum FirewallCmd {
+  List,
+  /// 从列表选择安全组，多组时须传 --group。
+  Add(FirewallArgs),
+  /// 只改传入的字段。
+  Edit {
+    /// 规则列表中的 choice。
+    rule: String,
+    #[command(flatten)]
+    args: FirewallArgs,
+  },
+  Rm {
+    /// 规则列表中的 choice。
+    rule: String,
+    #[arg(long)]
+    group: Option<String>,
+    #[command(flatten)]
+    flags: ApplyFlags,
+  },
+  /// 确认连通正常，提前结束观察。
+  Confirm {
+    run_id: String,
+  },
+  /// 立即撤回观察中的规则。
+  Rollback {
+    run_id: String,
+  },
+}
+
+#[derive(Args)]
+pub struct FirewallArgs {
+  /// 安全组列表中的 choice。
+  #[arg(long)]
+  group: Option<String>,
+  #[arg(long,alias="proto",value_parser=["tcp","udp","all"])]
+  protocol: Option<String>,
+  /// 单个端口或范围，例如 8000-8010。
+  #[arg(long)]
+  port: Option<String>,
+  /// IP 地址或 CIDR。
+  #[arg(long)]
+  source: Option<String>,
+  #[arg(long,value_parser=["allow","deny"])]
+  policy: Option<String>,
+  #[arg(long)]
+  description: Option<String>,
+  /// 1–100，新增默认 100。
+  #[arg(long)]
+  priority: Option<u16>,
+  #[command(flatten)]
+  flags: ApplyFlags,
+}
+
+#[derive(Subcommand)]
 pub enum CloudCmd {
   /// 发现项目内的实例、已关联的服务器和静态地址。
   List { account: String },
@@ -3509,6 +3569,12 @@ async fn main() {
     cli.json = true;
   }
   if cli.page_size.is_some() || cli.changed.is_some() {
+    cli.json = true;
+  }
+  if matches!(
+    cli.command,
+    Command::Server(ServerCmd::Firewall { .. })
+  ) {
     cli.json = true;
   }
   print::set_json(cli.json);
