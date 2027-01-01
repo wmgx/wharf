@@ -321,7 +321,7 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
               {active.warnings?.map((w) => (
                 <Notice key={w} kind="warn">{w}</Notice>
               ))}
-              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} permission={permission} />}
+              {active.kind === "gcp" && <AccountInventory key={active.updated_at} account={active.name} permission={permission} onUpgrade={() => setChanging(true)} />}
               <div className="flex flex-wrap items-center gap-2 border-t pt-4">
                 {active.kind === "gcp" && (
                   <>

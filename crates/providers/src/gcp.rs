@@ -1,8 +1,9 @@
 //! Google Compute Engine。只访问固定的 Google 地址，凭据文件不决定请求地址。
 mod federation;
 mod firewall;
+mod power;
 pub use federation::audience;
-pub use firewall::InterfaceFirewall;
+pub use firewall::{InterfaceFirewall, NetworkFirewall};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -214,6 +215,22 @@ fn name(s: &str) -> Result<&str> {
   Ok(s)
 }
 
+pub(super) fn valid_operation_name(op: &str) -> Result<&str> {
+  if op.is_empty()
+    || op.len() > 256
+    || !op
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+  {
+    return Err(malformed());
+  }
+  Ok(op)
+}
+
+pub fn operation_name(op: &Value) -> Result<&str> {
+  valid_operation_name(field(op, "name")?)
+}
+
 pub fn region(zone: &str) -> Result<&str> {
   name(zone)?
     .rsplit_once('-')
@@ -331,17 +348,54 @@ impl Compute {
       project: project_id,
       bearer: field(&body, "access_token")?.to_owned(),
       http,
+      api_base: None,
     })
   }
 }
 
+#[derive(Clone)]
 pub struct Session {
   pub project: String,
   bearer: String,
   http: Http,
+  api_base: Option<String>,
 }
 
 impl Session {
+  #[doc(hidden)]
+  pub fn loopback_for_test(
+    project: impl Into<String>,
+    base_url: &str,
+    bearer: impl Into<String>,
+  ) -> Result<Self> {
+    let rest = base_url
+      .strip_prefix("http://127.0.0.1:")
+      .ok_or_else(config_error)?;
+    let port = rest.split('/').next().unwrap_or_default();
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+      return Err(config_error());
+    }
+    let http = Http::direct(Duration::from_secs(20))
+      .map_err(|e| network(&e, false))?;
+    Ok(Self {
+      project: project.into(),
+      bearer: bearer.into(),
+      http,
+      api_base: Some(base_url.trim_end_matches('/').to_owned()),
+    })
+  }
+
+  pub fn into_direct(&self) -> Result<Self> {
+    let http = Http::direct(Duration::from_secs(20))
+      .map_err(|e| network(&e, false))?;
+    Ok(Self {
+      project: self.project.clone(),
+      bearer: self.bearer.clone(),
+      http,
+      api_base: self.api_base.clone(),
+    })
+  }
+
   async fn request(
     &self,
     method: Method,
@@ -350,7 +404,12 @@ impl Session {
     body: Option<&Value>,
   ) -> Result<Option<Value>> {
     let get = method == Method::GET;
-    let url = format!("{API}/{}/{path}", self.project);
+    let url = match &self.api_base {
+      Some(base) => {
+        format!("{base}/compute/v1/projects/{}/{path}", self.project)
+      }
+      None => format!("{API}/{}/{path}", self.project),
+    };
     let response = self
       .http
       .send(|c| {
@@ -615,47 +674,52 @@ impl Session {
     )
   }
 
-  /// 等待对应区域或可用区的操作。DONE 也可能带有失败原因。
-  async fn mutate(
+  pub async fn get_operation(
     &self,
     scope: &str,
-    resource: &str,
-    params: &[(&str, &str)],
-    body: Option<Value>,
-    request_id: &str,
+    op: &str,
+  ) -> Result<Option<Value>> {
+    let op = valid_operation_name(op)?;
+    self
+      .request(
+        Method::GET,
+        &format!("{scope}/operations/{op}"),
+        &[],
+        None,
+      )
+      .await
+  }
+
+  pub async fn wait_operation(
+    &self,
+    scope: &str,
+    op: &str,
+    initial: Option<Value>,
+    limit: Duration,
     progress: &(dyn Fn(String) + Sync),
   ) -> Result<()> {
-    let mut query = params.to_vec();
-    query.push(("requestId", request_id));
-    let mut operation = self
-      .request(
-        Method::POST,
-        &format!("{scope}/{resource}"),
-        &query,
-        body.as_ref(),
-      )
-      .await?
-      .ok_or_else(malformed)?;
-    let op = field(&operation, "name")?.to_string();
-    if op.len() > 256
-      || !op
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-      return Err(malformed());
-    }
+    let op = valid_operation_name(op)?;
+    let (interval, retry) = if self.api_base.is_some() {
+      (Duration::from_millis(20), Duration::from_millis(30))
+    } else {
+      (Duration::from_secs(2), Duration::from_secs(3))
+    };
     progress(format!("Google Cloud 操作 {scope}/{op}"));
     let path = format!("{scope}/operations/{op}");
+    let mut operation = initial;
     let poll = async {
       loop {
-        if operation["status"] == "DONE" {
-          return operation_result(&op, &operation);
+        if let Some(current) = &operation {
+          if current["status"] == "DONE" {
+            return operation_result(op, current);
+          }
+          tokio::time::sleep(interval).await;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
         // 查询失败时只重读同一操作，避免把短暂断网当作云端执行失败。
         match self.request(Method::GET, &path, &[], None).await {
-          Ok(Some(value)) => operation = value,
-          Ok(None) => continue,
+          Ok(Some(value)) => operation = Some(value),
+          Ok(None) => tokio::time::sleep(interval).await,
+          Err(e) if e.code == code::AUTH_FAILED => return Err(e),
           Err(e)
             if matches!(
               e.code,
@@ -664,7 +728,7 @@ impl Session {
                 | code::RATE_LIMITED
             ) =>
           {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(retry).await;
           }
           Err(_) => {
             return Err(Error::new(
@@ -677,14 +741,42 @@ impl Session {
         }
       }
     };
-    tokio::time::timeout(Duration::from_secs(240), poll)
+    tokio::time::timeout(limit, poll).await.map_err(|_| {
+      Error::new(code::TIMEOUT, format!("操作 {op} 超时，结果待核对"))
+    })?
+  }
+
+  /// 等待对应区域或可用区的操作。DONE 也可能带有失败原因。
+  async fn mutate(
+    &self,
+    scope: &str,
+    resource: &str,
+    params: &[(&str, &str)],
+    body: Option<Value>,
+    request_id: &str,
+    progress: &(dyn Fn(String) + Sync),
+  ) -> Result<()> {
+    let mut query = params.to_vec();
+    query.push(("requestId", request_id));
+    let operation = self
+      .request(
+        Method::POST,
+        &format!("{scope}/{resource}"),
+        &query,
+        body.as_ref(),
+      )
+      .await?
+      .ok_or_else(malformed)?;
+    let op = operation_name(&operation)?.to_string();
+    self
+      .wait_operation(
+        scope,
+        &op,
+        Some(operation),
+        Duration::from_secs(240),
+        progress,
+      )
       .await
-      .map_err(|_| {
-        Error::new(
-          code::TIMEOUT,
-          format!("操作 {op} 超时，结果待核对"),
-        )
-      })?
   }
 
   pub async fn reserve(

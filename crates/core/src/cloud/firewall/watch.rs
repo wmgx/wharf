@@ -143,6 +143,8 @@ struct Record {
   online: BTreeSet<String>,
   deadline: i64,
   stage: Stage,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pending_op: Option<String>,
 }
 
 fn save(
@@ -171,7 +173,7 @@ async fn store(s: &AppState, r: Record) -> Result<(), ApiError> {
 
 async fn records(
   s: &AppState,
-  id: &AliyunIdentity,
+  id: &InstanceId,
 ) -> Result<Vec<Record>, ApiError> {
   let rows =
     s.db.call(|c| db::settings_with_prefix(c, PREFIX)).await?;
@@ -179,8 +181,7 @@ async fn records(
   for raw in rows.values() {
     let record: Record =
       serde_json::from_str(raw).map_err(db::json_err)?;
-    let i = &record.update.instance;
-    if i.account_id == id.account_id && i.region == id.region {
+    if record.update.instance.same_scope(id) {
       result.push(record);
     }
   }
@@ -189,7 +190,7 @@ async fn records(
 
 pub(super) async fn idle(
   s: &AppState,
-  id: &AliyunIdentity,
+  id: &InstanceId,
   group: &str,
 ) -> Result<(), ApiError> {
   if records(s, id)
@@ -198,7 +199,7 @@ pub(super) async fn idle(
     .any(|r| r.update.group == group)
   {
     return Err(
-      ApiError::new(ErrorCode::Busy, "这个安全组仍在执行或观察中")
+      ApiError::new(ErrorCode::Busy, "这个防火墙组仍在执行或观察中")
         .with_hint("请先结束观察再重新预览"),
     );
   }
@@ -213,7 +214,7 @@ fn view(r: &Record) -> Value {
 
 pub(super) async fn active(
   s: &AppState,
-  id: &AliyunIdentity,
+  id: &InstanceId,
 ) -> Result<Vec<Value>, ApiError> {
   Ok(
     records(s, id)
@@ -376,12 +377,35 @@ async fn observe(
     .await
 }
 
+enum RollbackClient {
+  Aliyun(Ecs),
+  Google(wharf_providers::gcp::Session),
+}
+
 async fn direct(s: &AppState, r: &Record) -> Result<Ecs, ApiError> {
-  let id = &r.update.instance;
+  let InstanceId::Aliyun(id) = &r.update.instance else {
+    return Err(stale());
+  };
   let token = aliyun::subject(s, &id.account_id).await?;
   wharf_providers::aliyun::direct(&id.account_id, &id.region, &token)
     .await
     .map_err(provider)
+}
+
+async fn open_gcp_for_record(
+  s: &AppState,
+  r: &Record,
+) -> Result<wharf_providers::gcp::Session, ApiError> {
+  let InstanceId::Google(expected) = &r.update.instance else {
+    return Err(stale());
+  };
+  let snap = snapshot::load(&s.db).await?;
+  match open_machine(s, &snap, &r.update.server).await? {
+    MachineClient::Google { client, id, .. } if id == *expected => {
+      Ok(client)
+    }
+    _ => Err(stale()),
+  }
 }
 
 fn denied(e: &ApiError) -> bool {
@@ -395,22 +419,59 @@ async fn rollback(
   r: &Record,
   reason: &str,
   progress: &ProgressFn,
-  client: Option<Ecs>,
+  client: Option<RollbackClient>,
 ) -> Result<(), ApiError> {
   let u = &r.update;
-  let mut direct_client = client.and_then(|c| c.into_direct().ok());
+  let mut aliyun_client = match client {
+    Some(RollbackClient::Aliyun(c)) => c.into_direct().ok(),
+    _ => None,
+  };
+  let mut gcp_client = match client {
+    Some(RollbackClient::Google(c)) => Some(c),
+    _ => None,
+  };
   let mut last = String::new();
   for n in 1..=3 {
     progress(format!("正在撤回（{n}/3）· {reason}"));
-    // 重启后重新换证。每次都先回读并核对归属，同一步复用原 ClientToken。
+    // 重启后重新换证。每次都先回读并核对归属，同一步复用原 ClientToken / requestId。
     let attempt = async {
-      let client = match &direct_client {
-        Some(c) => c,
-        None => direct_client.insert(direct(s, r).await?),
-      };
-      u.mutation
-        .rollback(client, &u.instance.region, &u.group, &r.seed)
-        .await
+      match &u.instance {
+        InstanceId::Aliyun(id) => {
+          let client = match &aliyun_client {
+            Some(c) => c,
+            None => aliyun_client.insert(direct(s, r).await?),
+          };
+          u.mutation
+            .rollback(client, &id.region, &u.group, &r.seed)
+            .await
+        }
+        InstanceId::Google(_) => {
+          let client = match &gcp_client {
+            Some(c) => c,
+            None => {
+              gcp_client.insert(open_gcp_for_record(s, r).await?)
+            }
+          };
+          if let Some(op_name) = r.pending_op.as_deref() {
+            let _ = client
+              .wait_operation(
+                "global",
+                op_name,
+                None,
+                Duration::from_secs(60),
+                progress.as_ref(),
+              )
+              .await;
+          }
+          gcp_exec::rollback_mutation(
+            client,
+            &u.mutation,
+            &r.seed,
+            progress,
+          )
+          .await
+        }
+      }
     };
     match tokio::time::timeout(Duration::from_secs(120), attempt)
       .await
@@ -425,7 +486,8 @@ async fn rollback(
       }
       Ok(Err(e)) => {
         if denied(&e) {
-          direct_client = None;
+          aliyun_client = None;
+          gcp_client = None;
         }
         last = e.message;
       }
@@ -436,18 +498,36 @@ async fn rollback(
     }
   }
   let mut recovery = Vec::new();
-  if let Some(old) = &u.mutation.before {
-    recovery.push(format!(
-      "恢复 {} {}",
-      old["SecurityGroupRuleId"],
-      summary(old)
-    ));
+  match &u.instance {
+    InstanceId::Aliyun(_) => {
+      if let Some(old) = &u.mutation.before {
+        recovery.push(format!(
+          "恢复 {} {}",
+          old["SecurityGroupRuleId"],
+          summary(old)
+        ));
+      }
+      if let Some(new) = &u.mutation.after {
+        recovery.push(format!("核对此次写入的 {}", summary(new)));
+      }
+    }
+    InstanceId::Google(_) => {
+      if let Some(old) = &u.mutation.before {
+        recovery.push(format!(
+          "恢复 {} {}",
+          old["name"],
+          gcp_view::summary(old)
+        ));
+      }
+      if let Some(new) = &u.mutation.after {
+        recovery
+          .push(format!("核对此次写入的 {}", gcp_view::summary(new)));
+      }
+    }
   }
-  if let Some(new) = &u.mutation.after {
-    recovery.push(format!("核对此次写入的 {}", summary(new)));
-  }
+  let console = u.instance.console_name();
   let msg = format!(
-    "回滚失败 · {reason} · {last}。请去阿里云控制台检查安全组 {}，{}",
+    "回滚失败 · {reason} · {last}。请去{console}检查防火墙 {}，{}",
     u.group,
     recovery.join("，")
   );
@@ -456,7 +536,7 @@ async fn rollback(
     crate::notify::deliver(
       s,
       &crate::notify::Event {
-        title: "安全组回滚失败".into(),
+        title: "防火墙回滚失败".into(),
         body: msg.clone(),
       },
     )
@@ -464,7 +544,7 @@ async fn rollback(
   }
   Err(
     ApiError::new(ErrorCode::Provider, msg)
-      .with_hint("请立即在阿里云控制台人工恢复"),
+      .with_hint(format!("请立即在{console}人工恢复")),
   )
 }
 
@@ -473,7 +553,7 @@ async fn finish(
   mut r: Record,
   progress: ProgressFn,
   cancel: &CancellationToken,
-  client: Option<Ecs>,
+  client: Option<RollbackClient>,
 ) -> Result<(), ApiError> {
   if r.stage == Stage::Watching {
     progress(format!(
@@ -508,21 +588,173 @@ pub(in crate::cloud) async fn run(
 ) -> Result<(), ApiError> {
   let _lock = s.locks.lock_key("cloud.firewall", &u.group).await;
   idle(s, &u.instance, &u.group).await?;
+  match &u.instance {
+    InstanceId::Google(expected) => {
+      return run_gcp(s, snap, id, op, u, expected, progress, cancel)
+        .await;
+    }
+    InstanceId::Aliyun(expected) => {
+      let (client, mut r) = cancellable(cancel, async {
+        let (client, identity, name, revision) =
+          machine(s, snap, &u.server, true).await?;
+        if identity != *expected
+          || name != op.account
+          || revision != op.revision
+        {
+          return Err(stale());
+        }
+        let (_, original) = client
+          .ingress(&identity.region, &u.group)
+          .await
+          .map_err(provider)?;
+        rules::check_fingerprint(&original, &u.fingerprint)?;
+        let mut a = analyze(s, snap, &client, u, &original).await?;
+        if a.members != u.members || a.lockout != u.lockout {
+          return Err(stale());
+        }
+        let mut probes = vec![];
+        if u.lockout {
+          progress("正在用新连接核对改前可达性".into());
+          let values = sample(s, &a.probes, cancel).await;
+          for (p, ok) in a.probes.drain(..).zip(values) {
+            if ok == Some(true) {
+              probes.push(p);
+            }
+          }
+          if probes.is_empty() {
+            progress(
+              "没有可用的新连接基线，只能靠 agent 在线状态判断"
+                .into(),
+            );
+          }
+          let (_, fresh) = client
+            .ingress(&identity.region, &u.group)
+            .await
+            .map_err(provider)?;
+          rules::check_fingerprint(&fresh, &u.fingerprint)?;
+        }
+        let r = Record {
+          run: id.into(),
+          seed: op.seed.clone(),
+          update: u.clone(),
+          original,
+          probes,
+          online: a.online,
+          deadline: db::now_ms() + WINDOW,
+          stage: Stage::Writing,
+          pending_op: None,
+        };
+        Ok((client, r))
+      })
+      .await?;
+      store(s, r.clone()).await?;
+      let mut m = u.mutation.clone();
+      // 保存归属后才允许移除标记，删除旧规则前再记一次。请求在途时等待有界回读。
+      let result = m
+        .apply(
+          &client,
+          &expected.region,
+          &u.group,
+          &op.seed,
+          |mutation| {
+            let mut copy = r.clone();
+            copy.update.mutation = mutation;
+            async move {
+              store(s, copy).await?;
+              if cancel.is_cancelled() {
+                return Err(ApiError::new(
+                  ErrorCode::Cancelled,
+                  "执行被取消",
+                ));
+              }
+              Ok(())
+            }
+          },
+        )
+        .await;
+      r.update.mutation = m;
+      r.deadline = db::now_ms() + WINDOW;
+      r.stage = match result {
+        Err(e) if denied(&e) => {
+          let err = manage_error(&u.server);
+          if let Err(failure) = rollback(
+            s,
+            &r,
+            &err.message,
+            &progress,
+            Some(RollbackClient::Aliyun(client)),
+          )
+          .await
+            && failure.code != ErrorCode::Conflict
+          {
+            return Err(failure);
+          }
+          return Err(err);
+        }
+        Err(e) => Stage::Revert(e.message),
+        Ok(()) if cancel.is_cancelled() => {
+          Stage::Revert("执行被取消".into())
+        }
+        Ok(()) if u.lockout => Stage::Watching,
+        Ok(()) => Stage::Keep,
+      };
+      if let Err(e) = store(s, r.clone()).await {
+        r.stage = Stage::Revert(e.message);
+      }
+      finish(
+        s,
+        r,
+        progress,
+        cancel,
+        Some(RollbackClient::Aliyun(client)),
+      )
+      .await
+    }
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_gcp(
+  s: &AppState,
+  snap: &Snapshot,
+  id: &str,
+  op: &Operation,
+  u: &Update,
+  expected: &GcpIdentity,
+  progress: ProgressFn,
+  cancel: &CancellationToken,
+) -> Result<(), ApiError> {
   let (client, mut r) = cancellable(cancel, async {
-    let (client, identity, name, revision) =
-      machine(s, snap, &u.server, true).await?;
-    if identity != u.instance
-      || name != op.account
+    let MachineClient::Google {
+      client,
+      id: identity,
+      account,
+      revision,
+    } = open_machine(s, snap, &u.server).await?
+    else {
+      return Err(stale());
+    };
+    connect::require_gcp_firewall_write(&client, &u.server).await?;
+    if identity != *expected
+      || account != op.account
       || revision != op.revision
     {
       return Err(stale());
     }
-    let (_, original) = client
-      .ingress(&identity.region, &u.group)
-      .await
-      .map_err(provider)?;
-    rules::check_fingerprint(&original, &u.fingerprint)?;
-    let mut a = analyze(s, snap, &client, u, &original).await?;
+    let (_, nic_fws) =
+      read(client.instance_firewalls(&identity)).await?;
+    let vpcs = gcp::collect_vpc_groups(&identity.project, &nic_fws)?;
+    let vpc = vpcs
+      .iter()
+      .find(|v| v.canonical == u.group)
+      .ok_or_else(stale)?;
+    gcp_rules::check_fingerprint(
+      &vpc.rules,
+      &vpc.policies,
+      &u.fingerprint,
+    )?;
+    let (mut a, _, _) =
+      gcp::analyze(s, snap, &client, u, &nic_fws).await?;
     if a.members != u.members || a.lockout != u.lockout {
       return Err(stale());
     }
@@ -540,57 +772,81 @@ pub(in crate::cloud) async fn run(
           "没有可用的新连接基线，只能靠 agent 在线状态判断".into(),
         );
       }
-      let (_, fresh) = client
-        .ingress(&identity.region, &u.group)
-        .await
-        .map_err(provider)?;
-      rules::check_fingerprint(&fresh, &u.fingerprint)?;
+      let (_, fresh_fws) =
+        read(client.instance_firewalls(&identity)).await?;
+      let fresh_vpcs =
+        gcp::collect_vpc_groups(&identity.project, &fresh_fws)?;
+      let fresh_vpc = fresh_vpcs
+        .iter()
+        .find(|v| v.canonical == u.group)
+        .ok_or_else(stale)?;
+      gcp_rules::check_fingerprint(
+        &fresh_vpc.rules,
+        &fresh_vpc.policies,
+        &u.fingerprint,
+      )?;
     }
     let r = Record {
       run: id.into(),
       seed: op.seed.clone(),
       update: u.clone(),
-      original,
+      original: vpc.rules.clone(),
       probes,
       online: a.online,
       deadline: db::now_ms() + WINDOW,
       stage: Stage::Writing,
+      pending_op: None,
     };
     Ok((client, r))
   })
   .await?;
   store(s, r.clone()).await?;
   let mut m = u.mutation.clone();
-  // 保存归属后才允许移除标记，删除旧规则前再记一次。请求在途时等待有界回读。
-  let result = m
-    .apply(
-      &client,
-      &u.instance.region,
-      &u.group,
-      &op.seed,
-      |mutation| {
-        let mut copy = r.clone();
-        copy.update.mutation = mutation;
-        async move {
-          store(s, copy).await?;
-          if cancel.is_cancelled() {
-            return Err(ApiError::new(
-              ErrorCode::Cancelled,
-              "执行被取消",
-            ));
-          }
-          Ok(())
+  let mut pending_op = None;
+  let result = gcp_exec::apply_mutation(
+    &client,
+    &mut m,
+    &mut pending_op,
+    &op.seed,
+    &progress,
+    cancel,
+    |mutation, op_name| {
+      let mut copy = r.clone();
+      copy.update.mutation = mutation;
+      copy.pending_op = op_name;
+      async move {
+        store(s, copy).await?;
+        if cancel.is_cancelled() {
+          return Err(ApiError::new(
+            ErrorCode::Cancelled,
+            "执行被取消",
+          ));
         }
-      },
-    )
-    .await;
+        Ok(())
+      }
+    },
+  )
+  .await;
   r.update.mutation = m;
+  r.pending_op = pending_op;
   r.deadline = db::now_ms() + WINDOW;
   r.stage = match result {
     Err(e) if denied(&e) => {
-      let err = manage_error(&u.server);
-      if let Err(failure) =
-        rollback(s, &r, &err.message, &progress, Some(client)).await
+      let level =
+        connect::gcp_power_level(&client).await.unwrap_or("read");
+      let err = connect::gcp_firewall_denied(
+        &u.server,
+        level,
+        connect::GCP_FIREWALL_WRITE_PERMS,
+      );
+      if let Err(failure) = rollback(
+        s,
+        &r,
+        &err.message,
+        &progress,
+        Some(RollbackClient::Google(client)),
+      )
+      .await
         && failure.code != ErrorCode::Conflict
       {
         return Err(failure);
@@ -607,7 +863,8 @@ pub(in crate::cloud) async fn run(
   if let Err(e) = store(s, r.clone()).await {
     r.stage = Stage::Revert(e.message);
   }
-  finish(s, r, progress, cancel, Some(client)).await
+  finish(s, r, progress, cancel, Some(RollbackClient::Google(client)))
+    .await
 }
 
 pub(crate) async fn resume(
@@ -624,15 +881,42 @@ pub(crate) async fn resume(
   progress("控制面恢复，继续核对防火墙变更".into());
   if r.stage == Stage::Writing {
     let u = &r.update;
-    let applied = async {
-      let client = direct(s, &r).await?;
-      let (_, live) = client
-        .ingress(&u.instance.region, &u.group)
+    let applied = match &u.instance {
+      InstanceId::Aliyun(id) => {
+        async {
+          let client = direct(s, &r).await?;
+          let (_, live) = client
+            .ingress(&id.region, &u.group)
+            .await
+            .map_err(provider)?;
+          Ok::<_, ApiError>(u.mutation.applied(&live, &r.seed))
+        }
         .await
-        .map_err(provider)?;
-      Ok::<_, ApiError>(u.mutation.applied(&live, &r.seed))
-    }
-    .await;
+      }
+      InstanceId::Google(_) => {
+        async {
+          let client = open_gcp_for_record(s, &r).await?;
+          if let Some(op_name) = r.pending_op.as_deref() {
+            let _ = cancellable(cancel, async {
+              client
+                .wait_operation(
+                  "global",
+                  op_name,
+                  None,
+                  gcp_exec::OP_TIMEOUT,
+                  progress.as_ref(),
+                )
+                .await
+                .map_err(provider)
+            })
+            .await;
+          }
+          gcp_exec::applied(&client, &u.mutation).await
+        }
+        .await
+      }
+    };
+    r.pending_op = None;
     r.stage = if matches!(applied, Ok(true)) {
       r.deadline = db::now_ms() + WINDOW;
       if u.lockout {

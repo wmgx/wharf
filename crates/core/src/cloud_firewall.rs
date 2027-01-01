@@ -370,7 +370,7 @@ impl Firewall {
     Some(false)
   }
 
-  fn parse(nics: Vec<InterfaceFirewall>) -> Self {
+  pub(crate) fn parse(nics: Vec<InterfaceFirewall>) -> Self {
     let mut result = Self::default();
     for nic in nics {
       let body = &nic.effective;
@@ -484,6 +484,39 @@ pub(crate) fn linked_instance(
     }
     _ => None,
   }
+}
+
+pub(crate) fn linked_gcp_instance(
+  snap: &Snapshot,
+  server: &str,
+) -> Option<(GcpIdentity, String)> {
+  if !snap.world.servers.contains_key(server) {
+    return None;
+  }
+  let agent = snap.agent(server)?;
+  if agent.public_key.is_none() {
+    return None;
+  }
+  let id = agent.report.as_ref()?.gcp.as_ref()?;
+  if id.id.is_empty()
+    || id.id.len() > 20
+    || !id.id.bytes().all(|b| b.is_ascii_digit())
+    || !wharf_providers::gcp::valid_name(&id.project)
+    || !wharf_providers::gcp::valid_name(&id.zone)
+  {
+    return None;
+  }
+  let account = snap.gcp_accounts.get(&id.project)?;
+  if snap.agents.iter().any(|other| {
+    other.server != server
+      && other.public_key.is_some()
+      && snap.world.servers.contains_key(&other.server)
+      && other.report.as_ref().and_then(|r| r.gcp.as_ref())
+        == Some(id)
+  }) {
+    return None;
+  }
+  Some((id.clone(), account.clone()))
 }
 
 pub fn configured(snap: &Snapshot, server: &str) -> bool {

@@ -2782,7 +2782,7 @@ pub enum PowerCmd {
 #[derive(Subcommand)]
 pub enum FirewallCmd {
   List,
-  /// 从列表选择安全组，多组时须传 --group。
+  /// 从列表选择安全组或 VPC 网络，多组时须传 --group。
   Add(FirewallArgs),
   /// 只改传入的字段。
   Edit {
@@ -2811,7 +2811,7 @@ pub enum FirewallCmd {
 
 #[derive(Args)]
 pub struct FirewallArgs {
-  /// 安全组列表中的 choice。
+  /// 安全组或 VPC 列表中的 choice。
   #[arg(long)]
   group: Option<String>,
   #[arg(long,alias="proto",value_parser=["tcp","udp","all"])]
@@ -2826,7 +2826,7 @@ pub struct FirewallArgs {
   policy: Option<String>,
   #[arg(long)]
   description: Option<String>,
-  /// 1–100，新增默认 100。
+  /// 优先级：阿里云 1–100（默认 100），Google Cloud 0–65535（未指定默认 100）。
   #[arg(long)]
   priority: Option<u16>,
   #[command(flatten)]
@@ -2889,7 +2889,7 @@ pub enum AccountConnectCmd {
     /// 已接入 Wharf 的 Google Cloud 服务器。
     #[arg(long)]
     server: String,
-    /// read 只读，manage 还可买机器和更换公网 IP。
+    /// read 只读，manage 还可开关机、买机器和更换公网 IP。
     #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
     level: String,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。

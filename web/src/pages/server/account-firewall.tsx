@@ -77,13 +77,36 @@ export function AccountFirewall({ account, servers }: { account: string; servers
 }
 
 type Ingress = FirewallRule & {
-  choice: string; edit_error?: string; remove_error?: string; destination?: string; source_ports?: string;
+  choice: string;
+  name?: string;
+  targets?: string;
+  disabled?: boolean;
+  readonly?: boolean;
+  edit_error?: string;
+  remove_error?: string;
+  destination?: string;
+  source_ports?: string;
 };
-type Group = { name: string; choice: string; rules: Ingress[] };
+type Group = { name: string; choice: string; readonly?: boolean; rules: Ingress[] };
 type IngressList = {
-  server: string; account: string; level: "read" | "manage"; groups: Group[];
+  server: string;
+  account: string;
+  level: "read" | "manage";
+  write_blocked?: string;
+  priority_min?: number;
+  priority_max?: number;
+  priority_default?: number;
+  groups: Group[];
   observations: { group: string; run_id: string }[];
 };
+
+function portMatches(spec: string, port: number) {
+  if (!spec || spec === "1-65535") return true;
+  return spec.split(",").some((part) => {
+    const [lo, hi = lo] = part.trim().split("-").map(Number);
+    return Number.isFinite(lo) && Number.isFinite(hi) && lo <= port && port <= hi;
+  });
+}
 
 export function ServerFirewall({ account, servers, upgrade }: {
   account: string; servers: string[]; upgrade: () => void;
@@ -117,7 +140,10 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
   if (list.error) return <Retry {...list} />;
   if (!list.data) return <p>正在读取入站规则…</p>;
   if (list.data.account !== account) return <p>关联已变化，请重新打开账号。</p>;
-  const manage = list.data.level === "manage";
+  const minPriority = list.data.priority_min ?? 1;
+  const maxPriority = list.data.priority_max ?? 100;
+  const defaultPriority = list.data.priority_default ?? 100;
+  const manage = list.data.level === "manage" && !list.data.write_blocked;
   const preview = (group: Group, rule?: Ingress, value?: FirewallRule) => {
     const previous = draft;
     edit(undefined);
@@ -130,13 +156,16 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
   };
   const begin = (group: Group, rule?: Ingress) => edit({ group, rule, value: rule ? {
     proto: rule.proto, ports: rule.ports, source: rule.source, policy: rule.policy,
-    description: rule.description, priority: Math.min(rule.priority, 100),
-  } : { proto: "tcp", ports: "", source: "", policy: "allow", description: "", priority: 100 } });
+    description: rule.description,
+    priority: maxPriority === 100 ? Math.min(rule.priority, 100) : rule.priority,
+  } : { proto: "tcp", ports: "", source: "", policy: "allow", description: "", priority: defaultPriority } });
   return <>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="text-meta text-muted-foreground">入站规则 · {server}</span>
-      <div className="flex flex-wrap gap-2">
-        {!manage && <Button size="xs" onClick={upgrade}>升级权限</Button>}
+      <div className="flex flex-wrap items-center gap-2">
+        {list.data.write_blocked ? (
+          <span className="text-meta text-muted-foreground">{list.data.write_blocked}</span>
+        ) : !manage && <Button size="xs" onClick={upgrade}>升级权限</Button>}
         <Button variant="outline" size="xs" disabled={busy} onClick={recheck}>{busy ? "核对中…" : "重新核对"}</Button>
       </div>
     </div>
@@ -145,43 +174,48 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
       return <section key={group.choice} className="min-w-0 divide-y">
         <div className="flex flex-wrap items-center justify-between gap-2 py-2">
           <h4 className="font-medium">{group.name}</h4>
-          {manage && !watch && <Button size="xs" onClick={() => begin(group)}>新增规则</Button>}
+          {manage && !watch && !group.readonly && <Button size="xs" onClick={() => begin(group)}>新增规则</Button>}
         </div>
         {watch && <FirewallWatch runId={watch.run_id} onEnd={reload} />}
         {!group.rules.length && <p className="py-3 text-muted-foreground">没有入站规则</p>}
         {group.rules.map((r) => {
-          const [lo, hi = lo] = r.ports.split("-").map(Number);
           const ported = ["tcp", "udp", "all"].includes(r.proto);
-          const used = exposure?.ports?.some((p) => (r.proto === "all" || p.proto === r.proto) && lo <= p.port && p.port <= hi);
+          const used = exposure?.ports?.some((p) => (r.proto === "all" || p.proto === r.proto) && portMatches(r.ports, p.port));
           const usage = !exposure?.checked_at || exposure.outdated ? "尚未核对" : used ? "本机有程序在用" : "本机没有程序在用";
           return <div key={r.choice} className="space-y-1.5 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-mono">{r.policy === "allow" ? "允许" : r.policy === "deny" ? "拒绝" : "未知"} {r.proto === "all" ? "全部协议" : ported ? r.proto + "/" + r.ports : r.proto.toUpperCase()}</span>
-              <span className="text-meta text-muted-foreground">优先级 {r.priority}</span>
+              <span className="text-meta text-muted-foreground">优先级 {r.priority}{r.disabled ? " · 已禁用" : ""}</span>
             </div>
+            {(r.name || r.targets) && (
+              <div className="text-meta text-muted-foreground">{[r.name, r.targets].filter(Boolean).join(" · ")}</div>
+            )}
             <p>来源 {r.source}{r.source_ports && " · 源端口 " + r.source_ports}{r.destination && " · 目标 " + r.destination}</p>
             {r.description && <p className="text-muted-foreground">{r.description}</p>}
             <div className="flex flex-wrap items-center gap-2">
-              {r.policy === "allow" && ported && Number.isFinite(lo) && <span className="mr-auto text-meta">{usage}</span>}
-              {manage && !watch && <>
+              {r.policy === "allow" && !r.disabled && ported && <span className="mr-auto text-meta">{usage}</span>}
+              {manage && !watch && !group.readonly && !r.readonly && <>
                 {!r.edit_error && <Button size="xs" variant="outline" onClick={() => begin(group, r)}>修改</Button>}
                 {!r.remove_error && <Button size="xs" variant="outline" className="text-destructive" onClick={() => preview(group, r)}>删除</Button>}
               </>}
             </div>
-            {manage && (r.remove_error || r.edit_error) && <p className="text-meta text-muted-foreground">{r.remove_error || r.edit_error}</p>}
+            {manage && !group.readonly && (r.remove_error || r.edit_error) && <p className="text-meta text-muted-foreground">{r.remove_error || r.edit_error}</p>}
           </div>;
         })}
       </section>;
     })}
     {draft && <RuleDialog group={draft.group.name} value={draft.value} rule={draft.rule}
+      minPriority={minPriority} maxPriority={maxPriority}
       change={(value) => edit({ ...draft, value })} close={() => edit(undefined)}
       preview={() => preview(draft.group, draft.rule, draft.value)} />}
   </>;
 }
 
-function RuleDialog({ group, value, rule, change, close, preview }: {
-  group: string; value: FirewallRule; rule?: Ingress; change: (v: FirewallRule) => void; close: () => void; preview: () => void;
+function RuleDialog({ group, value, rule, minPriority, maxPriority, change, close, preview }: {
+  group: string; value: FirewallRule; rule?: Ingress; minPriority: number; maxPriority: number;
+  change: (v: FirewallRule) => void; close: () => void; preview: () => void;
 }) {
+  const lockedDefault = maxPriority === 100 && rule?.priority === 110;
   return <Dialog open onOpenChange={(open) => !open && close()}>
     <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto wrap-anywhere" aria-describedby={undefined}>
       <DialogHeader><DialogTitle>{rule ? "修改" : "新增"}入站规则 · {group}</DialogTitle></DialogHeader>
@@ -204,13 +238,15 @@ function RuleDialog({ group, value, rule, change, close, preview }: {
       </Field>
       <details className="min-w-0 space-y-2">
         <summary className="cursor-pointer text-body">更多</summary>
-        <Field label="优先级" htmlFor="fw-priority" help={rule?.priority === 110 ? "默认规则首次修改时按 100 写入" : "1–100，数字越小越优先"}>
-          <Input id="fw-priority" type="number" min={1} max={100} disabled={rule?.priority === 110} value={value.priority || ""} onChange={(e) => change({ ...value, priority: Number(e.target.value) })} />
+        <Field label="优先级" htmlFor="fw-priority" help={lockedDefault ? "默认规则首次修改时按 100 写入" : `${minPriority}–${maxPriority}，数字越小越优先`}>
+          <Input id="fw-priority" type="number" min={minPriority} max={maxPriority} disabled={lockedDefault}
+            value={Number.isNaN(value.priority) ? "" : value.priority}
+            onChange={(e) => change({ ...value, priority: e.target.value === "" ? Number.NaN : Number(e.target.value) })} />
         </Field>
       </details>
       <DialogFooter>
         <Button variant="ghost" onClick={close}>取消</Button>
-        <Button disabled={!value.source.trim() || !value.ports.trim() || value.priority < 1 || value.priority > 100} onClick={preview}>预览计划</Button>
+        <Button disabled={!value.source.trim() || (value.proto !== "all" && !value.ports.trim()) || !Number.isInteger(value.priority) || value.priority < minPriority || value.priority > maxPriority} onClick={preview}>预览计划</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;
