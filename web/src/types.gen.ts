@@ -4324,7 +4324,7 @@ export interface ServerSettings {
    */
   host_system?: boolean;
   /**
-   * 允许从页面打开宿主机 root 终端。
+   * 允许从页面打开宿主机终端。
    */
   host_terminal?: boolean;
   /**
@@ -4365,6 +4365,10 @@ export interface ServerSettings {
    * 服务器续费日（`YYYY-MM-DD`，北京时间）。只用来提醒，不影响任何部署。
    */
   renew_at?: string | null;
+  /**
+   * 宿主机交互终端的默认登录用户，留空用 root。
+   */
+  shell_user?: string | null;
   /**
    * 由 Wharf 管理的 Tailscale 容器发布的子网 CIDR。
    */

@@ -12,15 +12,16 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::{
-  io::AsyncReadExt,
+  io::{AsyncReadExt, AsyncWriteExt},
   sync::{Mutex, mpsc},
 };
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
     HostExecFailure, HostExecJob, HostExecOutcome, HostExecResult,
-    HostSession, TerminalInput, TerminalSize,
+    HostLogin, HostSession, TerminalInput, TerminalSize,
   },
+  session::{Action, validate_session, validate_user},
 };
 
 use crate::{
@@ -37,31 +38,7 @@ const CLEANUP_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const COMMAND_LIMIT: usize = 64 * 1024;
 const TAIL_LIMIT: usize = 512;
-/// 宿主机终端：有 tmux 就接上 `$1` 指定的会话（没有就新建），关掉页面后会话还在，换个地方打开接着用。
-/// 没有 tmux 时先用系统包管理器装一次（限时 120 秒），装不上再退回普通 shell。
-/// 安装命令不接终端：`timeout` 会把它放到后台进程组，改终端设置时会被挂起，一直卡到超时。
-/// 终端跑在临时容器里，容器删掉时它的进程都会被杀；tmux 服务端要用 `systemd-run --scope`
-/// 放进宿主机自己的 cgroup 才活得下来。
-const HOST_SHELL: &str = "cd /root 2>/dev/null || cd /; \
-if ! command -v tmux >/dev/null 2>&1; then \
-  printf '\\033[33m正在安装 tmux，用来在关掉页面后保留会话…\\033[0m\\r\\n'; \
-  if command -v apt-get >/dev/null 2>&1; then \
-    export DEBIAN_FRONTEND=noninteractive; \
-    timeout 120 sh -c 'apt-get install -y -qq tmux || { apt-get update -qq && apt-get install -y -qq tmux; }' </dev/null >/dev/null 2>&1; \
-  elif command -v dnf >/dev/null 2>&1; then timeout 120 dnf install -y -q tmux </dev/null >/dev/null 2>&1; \
-  elif command -v yum >/dev/null 2>&1; then timeout 120 yum install -y -q tmux </dev/null >/dev/null 2>&1; \
-  elif command -v apk >/dev/null 2>&1; then timeout 120 apk add -q tmux </dev/null >/dev/null 2>&1; \
-  fi; \
-fi; \
-if command -v tmux >/dev/null 2>&1; then \
-  tmux has-session -t \"=$1\" 2>/dev/null || \
-    { command -v systemd-run >/dev/null 2>&1 && systemd-run --scope --quiet --collect tmux new-session -d -s \"$1\"; } || \
-    tmux new-session -d -s \"$1\"; \
-  exec tmux attach-session -t \"=$1\"; \
-fi; \
-printf '\\033[33mtmux 没装上：关掉页面后会话不会保留。\\033[0m\\r\\n'; \
-command -v bash >/dev/null 2>&1 && exec bash -l || exec sh -l";
-const DEFAULT_SESSION: &str = "wharf";
+const HOST_SHELL: &str = include_str!("host_shell.sh");
 /// 每次都要起一个临时容器，磁盘忙的机器上要十几二十秒，留足余量。
 const SESSION_CMD_TIMEOUT: u64 = 60;
 const EXEC_WRAPPER: &str = "/bin/sh -c \"$1\"; code=$?; printf '\\n%s%d\\n' \"$2\" \"$code\" >&2; exit \"$code\"";
@@ -175,12 +152,13 @@ impl HostShell {
   pub async fn terminal(
     &self,
     size: TerminalSize,
-    session: Option<String>,
+    login: HostLogin,
     ctx: &Ctx,
     mut input: mpsc::Receiver<TerminalInput>,
   ) -> Result<Value, ApiError> {
-    let session = session.unwrap_or_else(|| DEFAULT_SESSION.into());
-    validate_session(&session)?;
+    validate_session(&login.session)?;
+    validate_user(&login.user)?;
+    wharf_api_types::validate_name("服务器", &self.server)?;
     let image = self.image().await?;
     let name = self.name();
     let (master, slave) = open_pty(size)?;
@@ -192,7 +170,10 @@ impl HostShell {
       "-c".into(),
       HOST_SHELL.into(),
       "wharf-host-shell".into(),
-      session,
+      login.session,
+      login.user,
+      self.server.clone(),
+      if login.explicit { "attach" } else { "default" }.into(),
     ]);
     let mut cmd = tokio::process::Command::new(&self.docker.bin);
     cmd
@@ -279,7 +260,7 @@ impl HostShell {
   ) -> Result<Vec<HostSession>, ApiError> {
     let out = self
       .quick(
-        "command -v tmux >/dev/null 2>&1 || exit 0; tmux list-sessions -F '#{session_name}\t#{session_attached}\t#{session_created}' 2>/dev/null || true",
+        "command -v tmux >/dev/null 2>&1 || exit 0; tmux -u -L wharf list-sessions -F '#{session_name}\t#{session_attached}\t#{session_created}' 2>/dev/null || true",
         ctx,
       )
       .await?;
@@ -296,7 +277,7 @@ impl HostShell {
     self
       .quick(
         &format!(
-          "tmux kill-session -t '={session}' 2>/dev/null || true"
+          "tmux -u -L wharf kill-session -t '={session}' 2>/dev/null || true"
         ),
         ctx,
       )
@@ -312,11 +293,17 @@ impl HostShell {
   ) -> Result<(), ApiError> {
     validate_session(session)?;
     validate_session(to)?;
+    if session.starts_with("ai-") || to.starts_with("ai-") {
+      return Err(
+        ApiError::invalid("ai- 名称保留给持续会话")
+          .with_hint("请用 wharf session start 创建 AI 会话"),
+      );
+    }
     // 两个名字都已校验只含字母数字和 `_-`，可以直接拼进命令。
     let out = self
       .quick(
         &format!(
-          "if tmux has-session -t '={to}' 2>/dev/null; then echo exists; else tmux rename-session -t '={session}' '{to}' 2>&1; fi"
+          "if tmux -u -L wharf has-session -t '={to}' 2>/dev/null; then echo exists; else tmux -u -L wharf rename-session -t '={session}' '{to}' 2>&1; fi"
         ),
         ctx,
       )
@@ -476,10 +463,66 @@ impl HostShell {
     })
   }
 
+  pub async fn session(
+    &self,
+    action: Action,
+    ctx: &Ctx,
+  ) -> Result<Value, ApiError> {
+    action.validate()?;
+    wharf_api_types::validate_name("服务器", &self.server)?;
+    // 命令和输入只经 stdin 传递，避免出现在进程列表和容器参数里。
+    let body = serde_json::to_vec(&action)
+      .map_err(|e| ApiError::internal(e.to_string()))?;
+    let (code, output, meta) = self
+      .run_input(
+        &[
+          "python3",
+          "-I",
+          "-c",
+          include_str!("session.py"),
+          &self.server,
+          HOST_SHELL,
+          include_str!("session_pipe.py"),
+        ],
+        Some(body),
+        Duration::from_secs(action.deadline_secs()),
+        ctx,
+      )
+      .await?;
+    // stdout 留给完整的 64 KiB 输出，结构化状态走 stderr。
+    let mut data: Value =
+      serde_json::from_str(meta.lines().last().unwrap_or_default())
+        .map_err(|_| {
+        ApiError::new(ErrorCode::AgentFailed, "宿主机会话未返回状态")
+          .with_hint(
+            "请确认服务器安装了 Python 3、tmux 和可用的登录 shell",
+          )
+      })?;
+    if code != 0 {
+      let error = serde_json::from_value::<ApiError>(data)
+        .unwrap_or_else(|_| ApiError::internal("无法读取会话错误"));
+      return Err(error);
+    }
+    if matches!(action, Action::Run { .. } | Action::Read { .. }) {
+      data["output"] = Value::String(output);
+    }
+    Ok(data)
+  }
+
   /// 直接以 argv 在宿主机命名空间执行命令，不经 `sh -c` 拼接。
   pub async fn run_argv(
     &self,
     argv: &[&str],
+    timeout: Duration,
+    ctx: &Ctx,
+  ) -> Result<(i32, String, String), ApiError> {
+    self.run_input(argv, None, timeout, ctx).await
+  }
+
+  async fn run_input(
+    &self,
+    argv: &[&str],
+    input: Option<Vec<u8>>,
     timeout: Duration,
     ctx: &Ctx,
   ) -> Result<(i32, String, String), ApiError> {
@@ -489,11 +532,18 @@ impl HostShell {
     let image = self.image().await?;
     let name = self.name();
     let mut args = self.run_args(&name, "/", false, &image);
+    if input.is_some() {
+      args.insert(1, "-i".into());
+    }
     args.extend(argv.iter().map(|arg| (*arg).to_string()));
     let mut command = tokio::process::Command::new(&self.docker.bin);
     command
       .args(args)
-      .stdin(Stdio::null())
+      .stdin(if input.is_some() {
+        Stdio::piped()
+      } else {
+        Stdio::null()
+      })
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .kill_on_drop(true)
@@ -508,10 +558,17 @@ impl HostShell {
       tokio::spawn(capture(child.stdout.take(), None, false));
     let mut stderr =
       tokio::spawn(capture(child.stderr.take(), None, true));
+    let wait = async {
+      if let Some(body) = input {
+        let mut stdin = child.stdin.take().expect("已设置输入管道");
+        stdin.write_all(&body).await?;
+      }
+      child.wait().await
+    };
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let end = tokio::select! {
-      status = child.wait() => status
+      status = wait => status
         .map(|s| s.code().unwrap_or(1))
         .map_err(|e| ApiError::internal(format!("等待宿主机命令失败：{e}"))),
       _ = &mut deadline => Err(ApiError::new(
@@ -1042,7 +1099,11 @@ mod tests {
       Duration::from_secs(5),
       shell.terminal(
         TerminalSize { cols: 80, rows: 24 },
-        Some("test".into()),
+        HostLogin {
+          session: "test".into(),
+          user: "root".into(),
+          explicit: true,
+        },
         &ctx,
         rx,
       ),
@@ -1094,25 +1155,6 @@ exit 0
       .unwrap();
     assert_eq!(res.exit_code, 0);
     assert_eq!(res.stdout, "hello\n");
-  }
-}
-
-/// 会话名只允许字母、数字、`_`、`-`，最长 64：直接拼进 shell 命令和 tmux 目标里也安全。
-fn validate_session(name: &str) -> Result<(), ApiError> {
-  let ok = !name.is_empty()
-    && name.len() <= 64
-    && name
-      .bytes()
-      .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-  if ok {
-    Ok(())
-  } else {
-    Err(ApiError::new(
-      ErrorCode::InvalidInput,
-      format!(
-        "会话名 {name:?} 不合法：只能用字母、数字、_ 和 -，最长 64 个字符"
-      ),
-    ))
   }
 }
 

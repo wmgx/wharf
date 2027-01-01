@@ -21,6 +21,7 @@ description: 用 wharf CLI 管理服务器、服务、域名、网关、备份�
 
 退出码：`0` 成功，`1` 出错，`2` 需确认，`3` 计划过期（重新 plan），`4` 部分失败。
 `server exec` 和 `service exec` 会立即运行远端命令，并透传远端退出码，包括 JSON 模式。排障先用 `wharf server host-units s1 --json` 或 `wharf service show app --json` 确认目标和状态。
+需要保留宿主机上的目录、变量和后台程序时用 `wharf session`。先用 `wharf session start s1` 取得会话名，再用 `wharf session run s1 <会话名> -- '<命令>'`。返回 `running: true` 时，用 `wharf session read s1 <会话名> --since <cursor> --wait 30` 继续读，避免重复执行。
 
 ## 登录和状态
 

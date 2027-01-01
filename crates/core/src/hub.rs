@@ -85,6 +85,7 @@ struct Conn {
   /// 最近一次 ping 的往返延迟，毫秒。
   rtt_ms: Arc<AtomicU64>,
   host_shell: bool,
+  shell_sessions: bool,
   runtime_v2: bool,
   monitor_v2: bool,
   task_artifacts: bool,
@@ -1847,6 +1848,7 @@ impl Hub {
     }
     let cancel_grace = match &op {
       AgentOp::HostExec(_)
+      | AgentOp::ShellSession(_)
       | AgentOp::ServiceExec(_)
       | AgentOp::ServiceDebug(_)
       | AgentOp::TaskRuntime(_)
@@ -2159,7 +2161,22 @@ impl Hub {
     }
     if matches!(
       &op,
-      AgentOp::HostTerminal { .. } | AgentOp::HostExec(_)
+      AgentOp::HostTerminal { .. } | AgentOp::ShellSession(_)
+    ) && !conn.shell_sessions
+    {
+      return Err(
+        ApiError::new(
+          ErrorCode::Conflict,
+          "agent 不支持按用户登录和持续会话",
+        )
+        .with_hint("请先运行 wharf ops upgrade"),
+      );
+    }
+    if matches!(
+      &op,
+      AgentOp::HostTerminal { .. }
+        | AgentOp::HostExec(_)
+        | AgentOp::ShellSession(_)
     ) && !conn.host_shell
     {
       return Err(
@@ -2488,6 +2505,7 @@ async fn handle_socket(
     version,
     protocol,
     host_shell,
+    shell_sessions,
     runtime_v2,
     monitor_v2,
     task_artifacts,
@@ -2716,6 +2734,7 @@ async fn handle_socket(
     closed: CancellationToken::new(),
     rtt_ms: Arc::new(AtomicU64::new(u64::MAX)),
     host_shell,
+    shell_sessions,
     runtime_v2,
     monitor_v2,
     task_artifacts,

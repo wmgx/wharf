@@ -1,5 +1,7 @@
 //! 宿主机命令执行和审计查询。
 
+pub mod session;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{

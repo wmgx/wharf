@@ -28,7 +28,8 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   agent::{
-    AgentOp, ServiceSession, TerminalInput, TerminalJob, TerminalSize,
+    AgentOp, HostLogin, ServiceSession, TerminalInput, TerminalJob,
+    TerminalSize,
   },
   view::Perm,
 };
@@ -59,6 +60,7 @@ pub struct OpenQuery {
   service: Option<String>,
   /// 宿主机终端接哪个 tmux 会话，不填是默认会话。
   session: Option<String>,
+  user: Option<String>,
 }
 
 fn default_cols() -> u16 {
@@ -255,6 +257,27 @@ pub async fn open_host(
   )?;
   let row =
     row.ok_or_else(|| crate::world::server_not_found(&name))?;
+  let default = row
+    .settings
+    .shell_user
+    .as_deref()
+    .filter(|u| !u.is_empty())
+    .unwrap_or("root");
+  let user = q.user.as_deref().unwrap_or(default);
+  wharf_api_types::session::validate_user(user)?;
+  let login = HostLogin {
+    user: user.to_owned(),
+    explicit: q.session.is_some()
+      && !(auth.human && q.session.as_deref() == Some("wharf")),
+    session: q.session.unwrap_or_else(|| {
+      if user == default {
+        "wharf".into()
+      } else {
+        format!("wharf-{user}")
+      }
+    }),
+  };
+  wharf_api_types::session::validate_session(&login.session)?;
   let audit_id =
     start(&s.db, &auth.name, &name, "terminal", None).await?;
   if !row.settings.host_terminal {
@@ -288,7 +311,7 @@ pub async fn open_host(
     session(
       s,
       name,
-      Target::Host(size, q.session),
+      Target::Host(size, login),
       socket,
       Some(audit_id),
     )
@@ -298,7 +321,7 @@ pub async fn open_host(
 
 enum Target {
   Service(TerminalJob),
-  Host(TerminalSize, Option<String>),
+  Host(TerminalSize, HostLogin),
 }
 
 async fn session(
@@ -334,8 +357,8 @@ async fn session(
     tokio::spawn(async move {
       let op = match target {
         Target::Service(job) => AgentOp::Terminal(job),
-        Target::Host(size, session) => {
-          AgentOp::HostTerminal { size, session }
+        Target::Host(size, login) => {
+          AgentOp::HostTerminal { size, login }
         }
       };
       state
