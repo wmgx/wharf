@@ -382,6 +382,13 @@ impl BaselineScope {
         if port_change && let Some(new) = new {
           self.port_servers.insert(new.spec.server.clone());
         }
+        if let Some(new) = new
+          && old.map(|o| &o.spec.links) != Some(&new.spec.links)
+        {
+          for target in new.spec.links.keys() {
+            self.add("service", target);
+          }
+        }
         if old.is_some_and(|old| {
           new.is_none_or(|new| {
             new.spec.server != old.spec.server

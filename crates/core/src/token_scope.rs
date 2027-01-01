@@ -552,6 +552,22 @@ pub fn require_plan_request(
         ));
       }
     }
+    for (target, note) in &spec.links {
+      if current
+        .services
+        .get(name)
+        .and_then(|row| row.spec.links.get(target))
+        == Some(note)
+      {
+        continue;
+      }
+      if !services.contains(target) {
+        return Err(ApiError::new(
+          ErrorCode::Forbidden,
+          "服务关联目标超出令牌范围",
+        ));
+      }
+    }
   }
   let shared_refs = req
     .partial

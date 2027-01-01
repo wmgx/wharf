@@ -50,6 +50,7 @@ pub(crate) mod ip_acl;
 pub(crate) mod list_edits;
 pub(crate) mod route_advanced;
 pub(crate) mod route_rules;
+pub(crate) mod service_link;
 pub(crate) mod up;
 pub(crate) mod verify;
 
@@ -3701,6 +3702,7 @@ async fn service(
   j: bool,
 ) -> CliResult<()> {
   match cmd {
+    ServiceCmd::Link(args) => service_link::run(c, args, j).await,
     ServiceCmd::Probe(args) => {
       crate::probe::service(c, args, j).await
     }
@@ -5116,6 +5118,7 @@ async fn service(
             group: None,
             hidden: false,
             primary_domain: None,
+            links: Default::default(),
           }
         }
       };

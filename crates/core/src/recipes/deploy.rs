@@ -494,6 +494,7 @@ fn materialize_service(
     group: None,
     hidden: false,
     primary_domain: None,
+    links: BTreeMap::new(),
   })
 }
 

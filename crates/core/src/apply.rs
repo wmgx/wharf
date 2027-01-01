@@ -947,6 +947,10 @@ pub(crate) async fn start_with_actor(
       auth.and_then(|auth| auth.services.as_ref()),
       &visible_routes,
     );
+    crate::service_links::project_warnings(
+      &mut visible,
+      auth.and_then(|auth| auth.services.as_ref()),
+    );
     let error = if let Some(item) =
       visible.items.iter().find(|item| {
         item.stopping_service && missing.contains(&&item.address)

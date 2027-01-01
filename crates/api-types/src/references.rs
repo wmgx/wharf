@@ -140,6 +140,13 @@ pub enum Part {
   Port,
 }
 
+impl Ref<'_> {
+  /// `[[@服务:host]]` 只取目标所在机器内网地址，不强求目标服务声明 `ports`。
+  pub fn needs_port(&self) -> bool {
+    !(self.part == Part::Host && self.port.is_none())
+  }
+}
+
 pub fn parse_service_ref(inner: &str) -> Option<Ref<'_>> {
   let body = inner.strip_prefix('@')?;
   let (body, part) = match body.rsplit_once(':') {
@@ -163,4 +170,23 @@ pub fn parse_service_ref(inner: &str) -> Option<Ref<'_>> {
     port,
     part,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn host_only_service_ref_does_not_require_ports() {
+    assert!(!parse_service_ref("@proxy:host").unwrap().needs_port());
+    assert!(parse_service_ref("@proxy").unwrap().needs_port());
+    assert!(parse_service_ref("@proxy:port").unwrap().needs_port());
+    assert!(parse_service_ref("@proxy.http").unwrap().needs_port());
+    assert!(
+      parse_service_ref("@proxy.http:host").unwrap().needs_port()
+    );
+    assert!(
+      parse_service_ref("@proxy.http:port").unwrap().needs_port()
+    );
+  }
 }

@@ -3492,6 +3492,7 @@ mod tests {
       group: None,
       hidden: false,
       primary_domain: None,
+      links: Default::default(),
       server: "node1".into(),
       source: Source::Image("traefik/whoami".into()),
       ports: vec![PortSpec {

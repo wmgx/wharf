@@ -1451,6 +1451,10 @@ pub(crate) fn finish_plan(
   b.warnings.extend(crate::lint::plan_warnings(
     snap, desired, &b.items, &b.steps,
   ));
+  b.warnings
+    .extend(crate::service_links::plan_impact_warnings(
+      snap, desired, &b.items, &b.steps,
+    ));
   b.steps.sort_by_key(|s| {
     (
       s.step.order(),

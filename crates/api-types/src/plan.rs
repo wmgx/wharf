@@ -246,6 +246,8 @@ pub struct Dependent {
   pub kind: String,
   pub field: String,
   pub disposition: DependentDisposition,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
 }
 
 #[derive(

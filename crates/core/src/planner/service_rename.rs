@@ -278,6 +278,9 @@ fn candidate(
   }
   desired.services.insert(to.into(), row);
   for row in desired.services.values_mut() {
+    if let Some(remark) = row.spec.links.remove(from) {
+      row.spec.links.entry(to.into()).or_insert(remark);
+    }
     for value in row
       .spec
       .env
@@ -1112,6 +1115,118 @@ async fn rename_rejects_completed_backup_move_for_either_name() {
     );
     Ok(())
   })
+  .await
+  .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rename_rewrites_declared_links_and_reports_downstream_impacts()
+ {
+  let state = crate::rules::tests::test_state();
+  let digest = format!("sha256:{}", "a".repeat(64));
+  state
+    .db
+    .call(move |c| {
+      c.execute(
+        "INSERT INTO resources VALUES ('server','s1',?1,'{}',1,0,0)",
+        [json!({"private_addr":{"ip":"100.64.0.1","network":"tailscale"}}).to_string()],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO resources VALUES ('service','old',?1,?2,1,0,0)",
+        [
+          json!({"server":"s1","source":{"image":"alpine"},"stopped":true}).to_string(),
+          json!({"instance_id":"svc_old","pins":{"alpine":&digest}}).to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO resources VALUES ('service','panel',?1,?2,1,0,0)",
+        [
+          json!({
+            "server":"s1",
+            "source":{"image":"alpine"},
+            "env":{"LEGACY":"http://u:SECRET_VAL@100.64.0.1:8317"},
+            "links":{"old":"管理面板 SQLite 上游"}
+          })
+          .to_string(),
+          json!({"instance_id":"svc_panel","pins":{"alpine":&digest}}).to_string(),
+        ],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let snap = snapshot::load(&state.db).await.unwrap();
+  let desired = candidate(&snap, "old", "new").unwrap();
+  assert_eq!(
+    desired.services["panel"]
+      .spec
+      .links
+      .get("new")
+      .map(String::as_str),
+    Some("管理面板 SQLite 上游")
+  );
+  assert!(!desired.services["panel"].spec.links.contains_key("old"));
+
+  let job = RenameJob {
+    source: "old".into(),
+    target: "new".into(),
+    server: "s1".into(),
+    instance: "svc_old".into(),
+    receipt: "rename-fixture".into(),
+    services: vec!["old".into(), "panel".into()],
+    before_hash: "before".into(),
+    expected_hash: "after".into(),
+    has_data: false,
+  };
+  let mut b = Builder {
+    full_baseline: true,
+    ..Default::default()
+  };
+  let id = b.item(
+    "service/old".into(),
+    Layer::Container,
+    Action::Update,
+    None,
+    None,
+    vec![Impact::Downtime],
+    "改名",
+  );
+  b.step(
+    vec![id],
+    "将 old 改名为 new".into(),
+    Step::RenameService { job: Box::new(job) },
+  );
+  let planned =
+    finish_plan(&snap, &desired, b, vec![], BTreeSet::new(), None);
+  assert!(planned.plan.items[0].dependents.iter().any(|d| {
+    d.address == "service/panel"
+      && d.kind == "service_link"
+      && d.note.as_deref() == Some("管理面板 SQLite 上游")
+  }));
+  let panel_warnings: Vec<_> = planned
+    .plan
+    .warnings
+    .iter()
+    .filter(|w| {
+      crate::service_links::impact_warning_service(w) == Some("panel")
+    })
+    .collect();
+  assert_eq!(panel_warnings.len(), 1, "{:?}", planned.plan.warnings);
+  assert!(panel_warnings[0].contains("管理面板 SQLite 上游"));
+  assert!(panel_warnings[0].contains("env.LEGACY"));
+  assert!(!panel_warnings[0].contains("SECRET_VAL"));
+
+  crate::dependent_confirm::check_apply(
+    &state,
+    &planned.plan,
+    &planned.steps,
+    &planned.writes,
+  )
   .await
   .unwrap();
 }

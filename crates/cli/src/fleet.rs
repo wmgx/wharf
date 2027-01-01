@@ -441,6 +441,18 @@ pub fn validate(path: &Path) -> serde_json::Value {
     if let Err(e) = wharf_api_types::spec::validate_wait_for(svc) {
       errors.push(format!("服务 {name}：{}", e.message));
     }
+    if let Err(e) =
+      wharf_api_types::spec::validate_service_links(name, &svc.links)
+    {
+      errors.push(format!("服务 {name}：{}", e.message));
+    }
+    for target in svc.links.keys() {
+      if !fleet.services.contains_key(target) {
+        missing.push(format!(
+          "服务 {name} 声明关联的目标服务 {target} 文件里没有"
+        ));
+      }
+    }
     for (key, wait) in &svc.wait_for {
       if let Some(dep) = wait.service() {
         match fleet.services.get(dep) {
@@ -471,9 +483,12 @@ pub fn validate(path: &Path) -> serde_json::Value {
               "服务 {name} 引用 [[{p}]]，目标服务文件里没有"
             )),
             Some(target)
-              if r.port.map_or(target.ports.is_empty(), |port| {
-                target.find_port(Some(port)).is_none()
-              }) =>
+              if r.needs_port()
+                && r
+                  .port
+                  .map_or(target.ports.is_empty(), |port| {
+                    target.find_port(Some(port)).is_none()
+                  }) =>
             {
               missing.push(format!(
                 "服务 {name} 引用 [[{p}]]，目标端口文件里没有"
@@ -628,9 +643,12 @@ pub fn validate(path: &Path) -> serde_json::Value {
               "定时任务 {name} 引用 [[{p}]]，目标服务文件里没有"
             )),
             Some(target)
-              if r.port.map_or(target.ports.is_empty(), |port| {
-                target.find_port(Some(port)).is_none()
-              }) =>
+              if r.needs_port()
+                && r
+                  .port
+                  .map_or(target.ports.is_empty(), |port| {
+                    target.find_port(Some(port)).is_none()
+                  }) =>
             {
               missing.push(format!(
                 "定时任务 {name} 引用 [[{p}]]，目标端口文件里没有"
@@ -991,5 +1009,52 @@ kind = "ping"
   assert!(
     errs.contains("5 段 cron") && errs.contains("外部报到任务"),
     "{errs}"
+  );
+}
+
+#[test]
+fn fleet_validate_allows_link_cycles_and_host_only_refs_without_ports()
+ {
+  let file = tempfile::NamedTempFile::new().unwrap();
+  std::fs::write(
+    file.path(),
+    r#"
+[servers.s1]
+[services.proxy]
+server = "s1"
+source = { image = "fixture:1" }
+links = { panel = "双向备注" }
+
+[services.panel]
+server = "s1"
+source = { image = "fixture:1" }
+links = { proxy = "管理面板 SQLite 上游" }
+[[services.panel.files]]
+path = "/etc/panel.conf"
+content = "host=[[@proxy:host]]"
+"#,
+  )
+  .unwrap();
+  let ok = validate(file.path());
+  assert_eq!(ok["ok"], true, "{ok}");
+
+  // 完整意图里声明了不存在的目标服务时报错
+  std::fs::write(
+    file.path(),
+    r#"
+[servers.s1]
+[services.panel]
+server = "s1"
+source = { image = "fixture:1" }
+links = { missing_svc = "不存在" }
+"#,
+  )
+  .unwrap();
+  let bad = validate(file.path());
+  assert_eq!(bad["ok"], false, "{bad}");
+  assert!(
+    bad["errors"]
+      .to_string()
+      .contains("声明关联的目标服务 missing_svc")
   );
 }

@@ -1469,6 +1469,7 @@ export interface Dependent {
   disposition: DependentDisposition;
   field: string;
   kind: string;
+  note?: string | null;
 }
 
 export type DependentDisposition = "retained" | "detached" | "removed" | "stopping";
@@ -4636,6 +4637,10 @@ export interface ServiceSpec {
    * 资源上限，不填不限。
    */
   limits?: Limits | null;
+  /**
+   * 显式声明的服务关联（目标服务名 → 备注），仅用于提示，不改变启停顺序，修改不重建容器。
+   */
+  links?: Record<string, string>;
   log_alerts?: LogAlertSpec[];
   log_max?: LogMax | null;
   /**

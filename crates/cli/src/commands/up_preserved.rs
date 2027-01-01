@@ -106,6 +106,7 @@ pub(crate) fn collect_field_disposition(
     group,
     hidden,
     primary_domain,
+    links,
   } = existing;
 
   if m.server.is_none() {
@@ -128,6 +129,9 @@ pub(crate) fn collect_field_disposition(
   }
   if m.volumes.is_none() && !volumes.is_empty() {
     disp.preserved.push("volumes".into());
+  }
+  if m.links.is_none() && !links.is_empty() {
+    disp.preserved.push("links".into());
   }
 
   disp.push_if(!tags.is_empty(), "tags");
@@ -777,5 +781,6 @@ pub(crate) fn empty_service_spec(
     group: None,
     hidden: false,
     primary_domain: None,
+    links: BTreeMap::new(),
   }
 }

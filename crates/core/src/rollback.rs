@@ -287,6 +287,7 @@ pub(crate) fn merge_settings(
   spec.group.clone_from(&current.group);
   spec.hidden = current.hidden;
   spec.primary_domain.clone_from(&current.primary_domain);
+  spec.links.clone_from(&current.links);
   spec.start_timeout_secs = current.start_timeout_secs;
   spec.lan = current.lan;
   spec.extra_hosts.clone_from(&current.extra_hosts);

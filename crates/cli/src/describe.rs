@@ -728,6 +728,7 @@ fn effect(
       | "service render"
       | "service inspect"
       | "service env live"
+      | "service link"
       | "service history"
       | "service timeline"
       | "server exposure"
@@ -955,6 +956,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "service env" | "service env list" => "service_env",
     "service env live" => "service_env_live",
     "service env sync" => "service_env_sync",
+    "service link" | "service link list" => "service_link",
+    "service link add" | "service link rm" => "plan",
     "egress log" => "egress_log",
     "task artifacts" => "task_artifacts",
     "token list" => "token",

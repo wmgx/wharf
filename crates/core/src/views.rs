@@ -316,7 +316,7 @@ impl ServiceDeps {
     let mut uses = BTreeMap::new();
     let mut used_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, row) in &world.services {
-      let deps = crate::shared_volumes::uses(&row.spec);
+      let deps = crate::service_links::uses(&row.spec);
       for target in &deps {
         used_by
           .entry(target.clone())
@@ -488,7 +488,7 @@ pub(crate) fn service_view_with_deps(
   let silenced = crate::rules::op_silence::service_busy(state, name);
   let uses = deps
     .and_then(|d| d.uses.get(name).cloned())
-    .unwrap_or_else(|| crate::shared_volumes::uses(&row.spec));
+    .unwrap_or_else(|| crate::service_links::uses(&row.spec));
   let used_by = deps
     .map(|d| d.used_by.get(name).cloned().unwrap_or_default())
     .unwrap_or_else(|| {
@@ -497,7 +497,7 @@ pub(crate) fn service_view_with_deps(
         .services
         .iter()
         .filter(|(_, r)| {
-          crate::shared_volumes::uses(&r.spec)
+          crate::service_links::uses(&r.spec)
             .iter()
             .any(|u| u == name)
         })

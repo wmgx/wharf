@@ -595,3 +595,90 @@ fn init_new_project_detects_and_refuses_overwrite_and_handles_sso_toml()
   .unwrap();
   assert_eq!(roundtrip, complex);
 }
+
+#[test]
+fn wharf_toml_supports_links_merge_preserve_and_reverse_export() {
+  let tmp = tempfile::tempdir().unwrap();
+  std::fs::write(tmp.path().join("main.py"), "print('ok')\n")
+    .unwrap();
+  let manifest_path = tmp.path().join(MANIFEST_FILE);
+  let toml_text = r#"
+name = "panel"
+server = "s1"
+
+[links]
+upstream = "  管理面板 SQLite 上游  "
+"#;
+  let manifest = parse_and_validate_manifest(
+    &manifest_path,
+    tmp.path(),
+    toml_text,
+  )
+  .unwrap();
+  assert_eq!(
+    manifest.links.as_ref().unwrap()["upstream"],
+    "  管理面板 SQLite 上游  "
+  );
+
+  // prepare_up 归一化并写入 ServiceSpec.links
+  let prepared = prepare_up(
+    tmp.path(),
+    &manifest_path,
+    &manifest,
+    "panel",
+    "s1",
+    None,
+    &[],
+    false,
+  )
+  .unwrap();
+  let Change::UpsertService { spec, .. } =
+    &prepared.request.changes[0]
+  else {
+    panic!("expected UpsertService");
+  };
+  assert_eq!(spec.links["upstream"], "管理面板 SQLite 上游");
+
+  // 反向生成 wharf.toml 带出 [links]
+  let existing = sample_service_view("panel", spec.clone());
+  let rev =
+    super::render::manifest_from_service(&existing, &[]).unwrap();
+  assert_eq!(
+    rev.manifest.links.as_ref().unwrap()["upstream"],
+    "管理面板 SQLite 上游"
+  );
+
+  // 省略 [links] 时保持线上 links 并在 preserved 列出
+  let omit_links = parse_and_validate_manifest(
+    &manifest_path,
+    tmp.path(),
+    "name = \"panel\"\nserver = \"s1\"\n",
+  )
+  .unwrap();
+  let preserved = prepare_up(
+    tmp.path(),
+    &manifest_path,
+    &omit_links,
+    "panel",
+    "s1",
+    Some(&existing),
+    &[],
+    false,
+  )
+  .unwrap();
+  assert!(preserved.context.preserved.iter().any(|f| f == "links"));
+  let Change::UpsertService { spec: kept, .. } =
+    &preserved.request.changes[0]
+  else {
+    panic!("expected UpsertService");
+  };
+  assert_eq!(kept.links["upstream"], "管理面板 SQLite 上游");
+
+  // 自关联拒绝
+  let self_link = parse_and_validate_manifest(
+    &manifest_path,
+    tmp.path(),
+    "name = \"panel\"\n[links]\npanel = \"self\"\n",
+  );
+  assert!(self_link.is_err());
+}

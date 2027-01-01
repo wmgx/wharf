@@ -245,6 +245,24 @@ fn check_all(
       );
     }
   }
+  for (name, row) in &world.services {
+    if !visible(name) {
+      continue;
+    }
+    for target in row.spec.links.keys() {
+      if !world.services.contains_key(target) && visible(target) {
+        add(
+          "dangling_service_link",
+          Warning,
+          format!("service/{name}"),
+          format!(
+            "service/{name} links.{target} 声明关联的目标服务 {target} 不存在"
+          ),
+          format!("wharf service link rm {name} {target}"),
+        );
+      }
+    }
+  }
   if global {
     let gated = |host: &str| {
       world

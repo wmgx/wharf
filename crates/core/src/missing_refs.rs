@@ -341,12 +341,14 @@ pub(crate) fn collect_plan_missing(
           .filter(|_| !field.starts_with("monitor."))
         {
           if let Some(target) = desired.services.get(r.service) {
-            let port = r.port.unwrap_or("<first>");
-            let ok =
-              r.port.map_or(!target.spec.ports.is_empty(), |p| {
-                target.spec.ports.iter().any(|v| v.name == p)
-              });
-            add("port", &format!("{}.{port}", r.service), &at, ok);
+            if r.needs_port() {
+              let port = r.port.unwrap_or("<first>");
+              let ok =
+                r.port.map_or(!target.spec.ports.is_empty(), |p| {
+                  target.spec.ports.iter().any(|v| v.name == p)
+                });
+              add("port", &format!("{}.{port}", r.service), &at, ok);
+            }
           } else {
             add("service_ref", r.service, &at, false);
           }

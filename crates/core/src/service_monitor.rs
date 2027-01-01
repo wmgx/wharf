@@ -171,6 +171,7 @@ pub fn config_only(old: &ServiceRow, new: &ServiceRow) -> bool {
     .clone_from(&old.spec.display_name);
   stripped.spec.group.clone_from(&old.spec.group);
   stripped.spec.hidden = old.spec.hidden;
+  stripped.spec.links.clone_from(&old.spec.links);
   if !uses_self_domain(&old.spec) && !uses_self_domain(&new.spec) {
     stripped
       .spec

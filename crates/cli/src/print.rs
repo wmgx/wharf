@@ -307,8 +307,13 @@ pub fn plan_with(p: &Plan, next_step: bool) {
           Removed => "本次删除",
           Stopping => "本次停止",
         };
+        let note = dep
+          .note
+          .as_deref()
+          .filter(|n| !n.is_empty())
+          .map_or_else(String::new, |n| format!("（{n}）"));
         println!(
-          "      {} {} · {disposition}",
+          "      {} {} · {disposition}{note}",
           dep.address, dep.field
         );
       }

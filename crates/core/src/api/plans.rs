@@ -264,6 +264,10 @@ pub(crate) async fn standard_plan(
     auth.services.as_ref(),
     &visible_routes,
   );
+  crate::service_links::project_warnings(
+    &mut plan,
+    auth.services.as_ref(),
+  );
   crate::brief::project_plan_notes(
     &mut plan,
     auth.services.as_ref(),
