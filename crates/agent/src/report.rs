@@ -549,7 +549,9 @@ fn is_behind_nat(ip: &str, ifaces: &[Iface], vendor: &str) -> bool {
     "amazon",
     "microsoft",
     "tencent",
-    "huawei",
+    // 只认华为云，华为的电脑也会写 HUAWEI。
+    "huaweicloud",
+    "huawei cloud",
     "oracle",
     "digitalocean",
     "openstack",
@@ -764,7 +766,8 @@ mod tests {
     });
     assert_eq!(filter_lan_ips(&ifaces), ["10.20.0.5"]);
     for (ip, vendor, nat) in [
-      ("198.51.100.1", "ASUS\n", true),
+      ("198.51.100.1", "HUAWEI\n", true),
+      ("198.51.100.1", "Huawei Cloud\n", false),
       ("198.51.100.1", "Alibaba Cloud\n", false),
       ("203.0.113.7", "QEMU\n", false),
     ] {
