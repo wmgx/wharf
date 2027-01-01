@@ -501,7 +501,10 @@ fn revoke_credentials(
 ) -> Result<Value, ApiError> {
   let tx = c.transaction().map_err(sql_err)?;
   let sessions =
-    tx.execute("DELETE FROM sessions", []).map_err(sql_err)?;
+    tx.execute("DELETE FROM sessions", []).map_err(sql_err)?
+      + tx
+        .execute("DELETE FROM sso_user_sessions", [])
+        .map_err(sql_err)?;
   let api_tokens =
     tx.execute("DELETE FROM api_tokens", []).map_err(sql_err)?;
   let gate_keys =
@@ -512,6 +515,20 @@ fn revoke_credentials(
   ).map_err(sql_err)?;
   crate::gate::passes::revoke_all(&tx, crate::db::now_ms())?;
   crate::gate::revocations::record_all(&tx)?;
+  {
+    let mut stmt = tx
+      .prepare("SELECT username FROM sso_users")
+      .map_err(sql_err)?;
+    let sso_names: Vec<String> = stmt
+      .query_map([], |r| r.get(0))
+      .map_err(sql_err)?
+      .collect::<Result<_, _>>()
+      .map_err(sql_err)?;
+    drop(stmt);
+    for name in sso_names {
+      crate::gate::revocations::record_subject(&tx, name)?;
+    }
+  }
   crate::gate::revocations::rotate_refresh_seed(&tx, key)?;
   crate::oidc::rotate_refresh_seed(&tx, key)?;
   crate::oidc::revoke_all_tokens(&tx, crate::db::now_ms())?;
@@ -519,6 +536,7 @@ fn revoke_credentials(
   crate::gate::clear_tickets();
   crate::oidc::clear_codes();
   crate::device_auth::clear_pending();
+  crate::passkey::clear_all_challenges();
   Ok(
     json!({ "sessions": sessions, "api_tokens": api_tokens, "gate_keys": gate_keys, "join_tokens": join_tokens }),
   )

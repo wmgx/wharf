@@ -123,7 +123,11 @@ impl SsoUserRecord {
       .any(|item| item.eq_ignore_ascii_case(&target))
   }
 
-  fn to_view(&self, active_sessions: u32) -> SsoUserView {
+  fn to_view(
+    &self,
+    active_sessions: u32,
+    passkey_count: u32,
+  ) -> SsoUserView {
     SsoUserView {
       username: self.username.clone(),
       display_name: self.display_name.clone(),
@@ -134,6 +138,7 @@ impl SsoUserRecord {
       allowed_routes: self.allowed_routes.clone(),
       totp_enabled: self.totp_enabled,
       active_sessions,
+      passkey_count,
       created_at: db::to_time(self.created_at),
       updated_at: db::to_time(self.updated_at),
     }
@@ -203,7 +208,7 @@ fn map_user_row(
 
 const SELECT_USER_COLS: &str = "SELECT username, password_hash, display_name, email, sub, enabled, allowed_oidc_clients, allowed_routes, totp_secret, created_at, updated_at FROM sso_users";
 
-fn get_user_with_hash(
+pub(crate) fn get_user_with_hash(
   c: &Connection,
   username: &str,
 ) -> Result<Option<(SsoUserRecord, String)>, ApiError> {
@@ -414,7 +419,9 @@ pub(crate) fn record_step_up(
 
 // ---------- 校验工具 ----------
 
-fn validate_username(raw: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_username(
+  raw: &str,
+) -> Result<String, ApiError> {
   let name = raw.trim().to_ascii_lowercase();
   if !(2..=32).contains(&name.len()) {
     return Err(ApiError::invalid(
@@ -605,6 +612,7 @@ pub async fn list(
     .call(|c| {
       let now = now_ms();
       let counts = active_session_counts(c, now)?;
+      let pk_counts = crate::passkey::counts_for_sso_users_on(c)?;
       let mut stmt = c
         .prepare(&format!("{SELECT_USER_COLS} ORDER BY username"))
         .map_err(sql_err)?;
@@ -619,7 +627,8 @@ pub async fn list(
           .map(|u| {
             let active =
               counts.get(&u.username).copied().unwrap_or(0);
-            u.to_view(active)
+            let pks = pk_counts.get(&u.sub).copied().unwrap_or(0);
+            u.to_view(active, pks)
           })
           .collect(),
       )
@@ -685,7 +694,7 @@ pub async fn create(
       .map_err(sql_err)?;
       let (record, _) = get_user_with_hash(c, &u)?
         .ok_or_else(|| ApiError::internal("写入登录账号失败"))?;
-      Ok(record.to_view(0))
+      Ok(record.to_view(0, 0))
     })
     .await?;
   Ok(Json(view))
@@ -773,6 +782,10 @@ pub async fn update(
 
       if pw_changed || !enabled_final {
         revoke_user_all_on(&tx, &username, &cur.sub, now)?;
+        crate::passkey::clear_owner_challenges(
+          crate::passkey::OwnerKind::SsoUser,
+          &cur.sub,
+        );
       } else {
         if route_shrunk {
           revocations::record_subject(&tx, username.clone())?;
@@ -792,8 +805,13 @@ pub async fn update(
           |r| r.get(0),
         )
         .map_err(sql_err)?;
+      let pks = crate::passkey::count_for_owner_on(
+        &tx,
+        crate::passkey::OwnerKind::SsoUser,
+        &record.sub,
+      )?;
       tx.commit().map_err(sql_err)?;
-      Ok(record.to_view(active))
+      Ok(record.to_view(active, pks))
     })
     .await?;
   Ok(Json(view))
@@ -822,12 +840,21 @@ pub async fn remove(
       };
       let (sessions_revoked, refresh_tokens_revoked) =
         revoke_user_all_on(&tx, &username, &cur.sub, now)?;
+      crate::passkey::delete_owner_passkeys_on(
+        &tx,
+        crate::passkey::OwnerKind::SsoUser,
+        &cur.sub,
+      )?;
       tx.execute(
         "DELETE FROM sso_users WHERE username = ?1",
         [&username],
       )
       .map_err(sql_err)?;
       tx.commit().map_err(sql_err)?;
+      crate::passkey::clear_owner_challenges(
+        crate::passkey::OwnerKind::SsoUser,
+        &cur.sub,
+      );
       Ok(SsoUserRevokeResult {
         username,
         sessions_revoked,
@@ -858,6 +885,10 @@ pub async fn revoke(
       let (sessions_revoked, refresh_tokens_revoked) =
         revoke_user_all_on(&tx, &username, &cur.sub, now)?;
       tx.commit().map_err(sql_err)?;
+      crate::passkey::clear_owner_challenges(
+        crate::passkey::OwnerKind::SsoUser,
+        &cur.sub,
+      );
       Ok(SsoUserRevokeResult {
         username,
         sessions_revoked,
@@ -963,7 +994,12 @@ pub async fn totp_enable(
           |r| r.get(0),
         )
         .map_err(sql_err)?;
-      Ok(record.to_view(active))
+      let pks = crate::passkey::count_for_owner_on(
+        c,
+        crate::passkey::OwnerKind::SsoUser,
+        &record.sub,
+      )?;
+      Ok(record.to_view(active, pks))
     })
     .await?;
   PENDING_TOTP
@@ -1007,7 +1043,12 @@ pub async fn totp_disable(
           |r| r.get(0),
         )
         .map_err(sql_err)?;
-      Ok(record.to_view(active))
+      let pks = crate::passkey::count_for_owner_on(
+        c,
+        crate::passkey::OwnerKind::SsoUser,
+        &record.sub,
+      )?;
+      Ok(record.to_view(active, pks))
     })
     .await?;
   Ok(Json(view))
@@ -1018,7 +1059,8 @@ pub async fn totp_disable(
 pub(crate) fn valid_next(next: &str) -> bool {
   (next.starts_with("/gate/login?")
     || next.starts_with("/oidc/authorize?")
-    || next.starts_with("/gate/step-up?"))
+    || next.starts_with("/gate/step-up?")
+    || next == "/gate/passkeys")
     && !next.starts_with("//")
     && !next.chars().any(|ch| ch.is_control() || ch == '\\')
 }
@@ -1192,6 +1234,11 @@ fn render_auth_form(
        </form>"
     )
   } else {
+    let manage_link = if next != "/gate/passkeys" {
+      "<p class=\"meta\"><a href=\"/gate/passkeys\" style=\"color:#4b5563;\">通行密钥管理</a></p>"
+    } else {
+      ""
+    };
     format!(
       "{target_html}{err_html}\
        <form method=\"post\" action=\"/gate/auth\">\
@@ -1200,60 +1247,79 @@ fn render_auth_form(
        <input type=\"text\" name=\"username\" autocomplete=\"username\" placeholder=\"用户名\" value=\"{user_esc}\" autofocus required>\
        <input type=\"password\" name=\"password\" autocomplete=\"current-password\" placeholder=\"密码\" required>\
        <button type=\"submit\">登录</button>\
-       </form>"
+       </form>\
+       <div id=\"pk-login-box\" hidden data-next=\"{next_esc}\" style=\"margin-top:10px;\">\
+       <button type=\"button\" id=\"pk-login-btn\" style=\"background:#fff;color:#111827;border:1px solid #d1d5db;\">使用通行密钥登录</button>\
+       <p id=\"pk-err\" class=\"err\" hidden style=\"margin-top:10px;\"></p>\
+       {manage_link}\
+       </div>\
+       <script src=\"/gate/passkeys/webauthn.js\" defer></script>"
     )
   };
-  html_page(status, "登录 Wharf", &inner)
+  let mut r = html_page(status, "登录 Wharf", &inner);
+  if pending.is_none() {
+    r.headers_mut().insert(
+      "content-security-policy",
+      crate::passkey::self_service::GATE_SCRIPT_CSP
+        .parse()
+        .unwrap(),
+    );
+  }
+  r
 }
 
-fn sso_session_cookie(
-  token: &str,
+pub(crate) fn expired_sso_cookie(
   peer: IpAddr,
   headers: &HeaderMap,
 ) -> String {
-  format!(
-    "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
-    SESSION_TTL.as_secs(),
-    login::secure_attr(peer, headers),
-  )
-}
-
-fn expired_sso_cookie(peer: IpAddr, headers: &HeaderMap) -> String {
   format!(
     "{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
     login::secure_attr(peer, headers),
   )
 }
 
-async fn create_sso_session(
+pub(crate) fn insert_sso_session_on(
+  c: &Connection,
+  username: &str,
+  source: &str,
+  secure: &'static str,
+  now: i64,
+) -> Result<String, ApiError> {
+  let token = new_token();
+  let hash = hash_token(&token);
+  let expires = now + SESSION_TTL.as_millis() as i64;
+  c.execute(
+    "DELETE FROM sso_user_sessions WHERE expires_at <= ?1",
+    [now],
+  )
+  .map_err(sql_err)?;
+  c.execute(
+    "INSERT INTO sso_user_sessions (hash, username, created_at, expires_at, source, last_seen_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
+    params![hash, username, now, expires, source],
+  )
+  .map_err(sql_err)?;
+  Ok(format!(
+    "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+    SESSION_TTL.as_secs(),
+  ))
+}
+
+pub(crate) async fn create_sso_session(
   state: &AppState,
   username: String,
   peer: IpAddr,
   headers: &HeaderMap,
   source: String,
 ) -> Result<String, ApiError> {
-  let token = new_token();
-  let hash = hash_token(&token);
+  let secure = login::secure_attr(peer, headers);
   let now = now_ms();
-  let expires = now + SESSION_TTL.as_millis() as i64;
   state
     .db
     .call(move |c| {
-      c.execute(
-        "DELETE FROM sso_user_sessions WHERE expires_at <= ?1",
-        [now],
-      )
-      .map_err(sql_err)?;
-      c.execute(
-        "INSERT INTO sso_user_sessions (hash, username, created_at, expires_at, source, last_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
-        params![hash, username, now, expires, source],
-      )
-      .map_err(sql_err)?;
-      Ok(())
+      insert_sso_session_on(c, &username, &source, secure, now)
     })
-    .await?;
-  Ok(sso_session_cookie(&token, peer, headers))
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1616,6 +1682,7 @@ pub async fn auth_logout(
   }
   if let Some(raw) = cookie_value(&headers) {
     let hash = hash_token(raw);
+    crate::passkey::clear_session_challenges(&hash);
     s.db
       .call(move |c| {
         c.execute(

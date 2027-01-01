@@ -27,6 +27,8 @@ aws-lc-rs = "=1.18.2"
 futures-util.workspace = true
 # 页面登录密码
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "password-hash"] }
+# Passkey / WebAuthn 校验（Kanidm 维护，MPL-2.0，依赖系统 OpenSSL 3）
+webauthn-rs = { version = "0.5.5", default-features = false, features = ["conditional-ui"] }
 # 从上传的代码包里读单文件 Worker
 flate2 = "=1.1.10"
 getrandom.workspace = true

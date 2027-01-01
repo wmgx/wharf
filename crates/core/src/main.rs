@@ -131,6 +131,7 @@ mod notify_keys;
 mod notify_targets;
 mod oidc;
 mod oom;
+mod passkey;
 mod pending;
 mod ping;
 mod pins;

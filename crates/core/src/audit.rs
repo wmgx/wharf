@@ -188,7 +188,13 @@ pub async fn layer(
   let status = resp.status().as_u16();
   let rejected = matches!(status, 401 | 403)
     && path.starts_with("/api/")
-    && !matches!(path.as_str(), "/api/login" | "/api/setup");
+    && !matches!(
+      path.as_str(),
+      "/api/login"
+        | "/api/setup"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
+    );
   if state.core_move.frozen() {
     return resp;
   }
@@ -306,6 +312,8 @@ pub fn should_record(method: &Method, path: &str) -> bool {
         | "/api/logout"
         | "/api/setup"
         | "/api/routes/explain"
+        | "/api/passkey/login/begin"
+        | "/api/passkey/login/finish"
     )
   {
     return false;

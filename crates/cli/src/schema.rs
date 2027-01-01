@@ -320,6 +320,8 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("sso_test_all", schema_for!(view::SsoTestAllResult)),
     ("sso_keys", schema_for!(view::SsoKeysStatusView)),
     ("sso_rotate_keys", schema_for!(view::SsoRotateKeysResult)),
+    ("passkeys", schema_for!(Vec<view::PasskeyView>)),
+    ("passkey_delete", schema_for!(view::PasskeyDeleteResult)),
     ("timeline", schema_for!(view::Timeline)),
     ("pull_code", schema_for!(crate::deploy::PullCodeResult)),
     ("deploy_hook", schema_for!(view::DeployHookView)),
