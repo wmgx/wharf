@@ -233,11 +233,12 @@ pub(super) async fn rollback_mutation(
         )
         .await
         .map_err(provider)?;
-      let op_name = gcp::operation_name(&op).map_err(provider)?;
+      let op_name =
+        gcp::operation_name(&op).map_err(provider)?.to_owned();
       client
         .wait_operation(
           "global",
-          op_name,
+          &op_name,
           Some(op),
           OP_TIMEOUT,
           progress.as_ref(),
@@ -259,11 +260,12 @@ pub(super) async fn rollback_mutation(
             )
             .await
             .map_err(provider)?;
-          let op_name = gcp::operation_name(&op).map_err(provider)?;
+          let op_name =
+            gcp::operation_name(&op).map_err(provider)?.to_owned();
           client
             .wait_operation(
               "global",
-              op_name,
+              &op_name,
               Some(op),
               OP_TIMEOUT,
               progress.as_ref(),
@@ -288,11 +290,12 @@ pub(super) async fn rollback_mutation(
       .delete_firewall(new_name, &request_id(seed, "undo-add"))
       .await
       .map_err(provider)?;
-    let op_name = gcp::operation_name(&op).map_err(provider)?;
+    let op_name =
+      gcp::operation_name(&op).map_err(provider)?.to_owned();
     client
       .wait_operation(
         "global",
-        op_name,
+        &op_name,
         Some(op),
         OP_TIMEOUT,
         progress.as_ref(),

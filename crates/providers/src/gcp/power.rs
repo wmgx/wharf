@@ -214,7 +214,7 @@ mod tests {
       .wait_operation(
         "zones/us-west1-a",
         operation_name(&op).unwrap(),
-        Some(op),
+        Some(op.clone()),
         Duration::from_secs(5),
         &|_| {},
       )
@@ -230,7 +230,7 @@ mod tests {
       .wait_operation(
         "zones/us-west1-a",
         operation_name(&failed).unwrap(),
-        Some(failed),
+        Some(failed.clone()),
         Duration::from_secs(5),
         &|_| {},
       )

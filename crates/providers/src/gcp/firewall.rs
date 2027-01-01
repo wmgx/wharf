@@ -387,7 +387,7 @@ mod http_tests {
       .wait_operation(
         "global",
         operation_name(&op).unwrap(),
-        Some(op),
+        Some(op.clone()),
         Duration::from_secs(5),
         &|_| {},
       )
@@ -402,7 +402,7 @@ mod http_tests {
       .wait_operation(
         "global",
         operation_name(&op).unwrap(),
-        Some(op),
+        Some(op.clone()),
         Duration::from_secs(5),
         &|_| {},
       )

@@ -422,13 +422,10 @@ async fn rollback(
   client: Option<RollbackClient>,
 ) -> Result<(), ApiError> {
   let u = &r.update;
-  let mut aliyun_client = match client {
-    Some(RollbackClient::Aliyun(c)) => c.into_direct().ok(),
-    _ => None,
-  };
-  let mut gcp_client = match client {
-    Some(RollbackClient::Google(c)) => Some(c),
-    _ => None,
+  let (mut aliyun_client, mut gcp_client) = match client {
+    Some(RollbackClient::Aliyun(c)) => (c.into_direct().ok(), None),
+    Some(RollbackClient::Google(c)) => (None, Some(c)),
+    None => (None, None),
   };
   let mut last = String::new();
   for n in 1..=3 {

@@ -283,7 +283,8 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
     },
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(err.code, ErrorCode::Forbidden);
   assert!(err.hint.as_deref().is_some_and(|h| {
     h.contains("wharf ops account connect gcp --server s1")
@@ -308,7 +309,8 @@ async fn gcp_firewall_policy_readonly_and_permission_denied() {
     },
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(policy_err.code, ErrorCode::InvalidInput);
   assert!(policy_err.message.contains("只读"));
 
@@ -395,7 +397,8 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
     &CancellationToken::new(),
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(conflict.code, ErrorCode::PlanStale);
   assert!(store.lock().unwrap().writes.is_empty());
 
@@ -418,7 +421,8 @@ async fn gcp_firewall_fingerprint_conflict_multi_instance_and_lockout_rollback()
     &CancellationToken::new(),
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(err.code, ErrorCode::Conflict);
   assert!(err.message.contains("已回滚"));
   let g = store.lock().unwrap();

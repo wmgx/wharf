@@ -363,7 +363,8 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
   let stop_err =
     super::super::plan(&state, "s1".into(), PowerAction::Stop, None)
       .await
-      .unwrap_err();
+      .err()
+      .unwrap();
   assert_eq!(stop_err.code, ErrorCode::Forbidden);
   assert!(stop_err.message.contains("Google Cloud 控制台"));
 
@@ -375,7 +376,8 @@ async fn gcp_power_forbids_core_stop_and_insufficient_permission() {
     None,
   )
   .await
-  .unwrap_err();
+  .err()
+  .unwrap();
   assert_eq!(reboot_err.code, ErrorCode::Forbidden);
   assert!(reboot_err.message.contains("manage"));
   assert!(reboot_err.hint.as_deref().is_some_and(|h| h.contains(
