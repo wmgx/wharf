@@ -49,6 +49,18 @@ pub(super) async fn caddyfile_for_apply(
   require_snippet_agent(&state.hub, gw_spec, true)?;
   load_custom_certs(state, gw_spec, gateway, &mut rendered).await?;
   load_bearer_files(state, gw_spec, gateway, &mut rendered).await?;
+  if rendered.sites.iter().any(|s| s.inject.is_some())
+    && !render::caddy_image_supports_inject(gw_spec.image.as_deref())
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "入口 {gateway} 当前网关镜像不支持网页脚本注入（需要 wharf-caddy:2.11.9-14 或更新版本）"
+      ))
+      .suggest(format!(
+        "wharf gateway update {gateway} --tag 2.11.9-14 --apply"
+      )),
+    );
+  }
   if rendered.needs_link_cert {
     let server = &gw_spec.server;
     crate::link_cert::require_gateway_agent(
@@ -81,12 +93,14 @@ pub(super) async fn caddyfile_for_apply(
     None
   };
   let acme_eab = load_acme_eab(state, gw_spec).await?;
-  let revocation_key =
-    if rendered.sites.iter().any(|site| site.gate.is_some()) {
-      Some(revocations::config_key(&state.db).await?)
-    } else {
-      None
-    };
+  let revocation_key = if rendered.sites.iter().any(|site| {
+    site.gate.is_some()
+      || site.inject.as_ref().is_some_and(|i| i.auth_only)
+  }) {
+    Some(revocations::config_key(&state.db).await?)
+  } else {
+    None
+  };
   if acme.is_some() || acme_eab.is_some() || revocation_key.is_some()
   {
     let fill = render::CaddyFill {
@@ -276,6 +290,18 @@ pub(crate) async fn reload_caddy_gateway(
   let mut rendered = snapshot::gateway_render(world, net, gateway)?;
   load_custom_certs(state, &gw.spec, gateway, &mut rendered).await?;
   load_bearer_files(state, &gw.spec, gateway, &mut rendered).await?;
+  if rendered.sites.iter().any(|s| s.inject.is_some())
+    && !render::caddy_image_supports_inject(gw.spec.image.as_deref())
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "入口 {gateway} 当前网关镜像不支持网页脚本注入（需要 wharf-caddy:2.11.9-14 或更新版本）"
+      ))
+      .suggest(format!(
+        "wharf gateway update {gateway} --tag 2.11.9-14 --apply"
+      )),
+    );
+  }
   if rendered.needs_link_cert {
     let gw_name = gateway.to_string();
     let pair = state
@@ -325,12 +351,14 @@ pub(crate) async fn reload_caddy_gateway(
     None
   };
   let acme_eab = load_acme_eab(state, &gw.spec).await?;
-  let revocation_key =
-    if rendered.sites.iter().any(|site| site.gate.is_some()) {
-      Some(revocations::config_key(&state.db).await?)
-    } else {
-      None
-    };
+  let revocation_key = if rendered.sites.iter().any(|site| {
+    site.gate.is_some()
+      || site.inject.as_ref().is_some_and(|i| i.auth_only)
+  }) {
+    Some(revocations::config_key(&state.db).await?)
+  } else {
+    None
+  };
   if acme.is_some() || acme_eab.is_some() || revocation_key.is_some()
   {
     let fill = render::CaddyFill {

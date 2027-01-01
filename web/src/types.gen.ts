@@ -4124,6 +4124,24 @@ export interface RouteHeadersSpec {
 }
 
 /**
+ * 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+ */
+export interface RouteInjectSpec {
+  /**
+   * 公开站点仅对已过门禁（持有有效 `wharf_gate`/`wharf_gate_rt`）的用户注入，脚本端点同步验签。
+   */
+  auth_only?: boolean;
+  /**
+   * 要注入的 JavaScript 代码，禁止包含密钥或应用账号占位符。
+   */
+  js: string;
+  /**
+   * 仅对匹配路径前缀的 HTML 生效；为空时全站生效。
+   */
+  paths?: string[];
+}
+
+/**
  * 路由流量场景预设。只支持 caddy 网关。
  */
 export type RouteProfile = "stream" | "long_conn" | "large_upload";
@@ -4228,6 +4246,10 @@ export interface RouteSpec {
    * 例如 `blog.example.com`。
    */
   hostname: string;
+  /**
+   * 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+   */
+  inject?: RouteInjectSpec | null;
   /**
    * 只在内网访问：DNS 指向入口所在机器的内网地址，证书用 DNS 验证签，入口只放行内网来源。只支持 caddy 网关。
    */

@@ -1795,6 +1795,9 @@ pub struct RouteSpec {
   /// 网关级 API 令牌代换（OIDC Bearer），与 `sso`、`auth` 互斥。只支持 caddy 网关（需 `wharf-caddy:2.11.9-13+`）。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub oidc_bearer: Option<OidcBearerSpec>,
+  /// 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub inject: Option<RouteInjectSpec>,
   /// 服务已下线：不绑定服务或上游，保留路由与 DNS，返回 410 已下线页。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub offline: bool,
@@ -1839,6 +1842,7 @@ impl RouteSpec {
       || !self.well_known.is_empty()
       || self.cors.is_some()
       || self.oidc_bearer.is_some()
+      || self.inject.is_some()
       || self.offline_page.is_some()
       || self
         .paths
@@ -1868,6 +1872,11 @@ impl RouteSpec {
   /// 是否需要在网关上渲染 `wharf_sso`（含管理员门禁或临时分享密码/限次门禁）。
   pub fn uses_gate(&self) -> bool {
     self.sso.is_some() || self.uses_share_gate()
+  }
+
+  /// 是否开启了仅已过门禁用户可见的网页脚本注入（需要门禁公钥和吊销上下文）。
+  pub fn uses_inject_auth(&self) -> bool {
+    self.inject.as_ref().is_some_and(|i| i.auth_only)
   }
 }
 
@@ -1971,6 +1980,28 @@ pub struct OidcBearerSpec {
   /// 允许已有非 JWT 凭证（如 `sk-...`）原样透传到上游，不影响老客户端。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub passthrough: bool,
+}
+
+/// 路由级自定义网页脚本注入（网关油猴能力）。只支持 caddy 网关（需 `wharf-caddy:2.11.9-14+`）。
+#[derive(
+  Debug,
+  Clone,
+  Default,
+  PartialEq,
+  Eq,
+  Serialize,
+  Deserialize,
+  JsonSchema,
+)]
+pub struct RouteInjectSpec {
+  /// 要注入的 JavaScript 代码，禁止包含密钥或应用账号占位符。
+  pub js: String,
+  /// 仅对匹配路径前缀的 HTML 生效；为空时全站生效。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub paths: Vec<String>,
+  /// 公开站点仅对已过门禁（持有有效 `wharf_gate`/`wharf_gate_rt`）的用户注入，脚本端点同步验签。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub auth_only: bool,
 }
 
 /// 删除服务时，指向该服务的路由去向。

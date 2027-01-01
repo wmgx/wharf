@@ -247,6 +247,7 @@ fn config_checks(
     related
       && (spec.caddy.is_some()
         || spec.caddy_file.is_some()
+        || spec.inject.is_some()
         || spec.sso.is_some())
   }) || snap
     .secret_restrictions

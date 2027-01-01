@@ -52,6 +52,7 @@ pub(crate) mod list_edits;
 pub(crate) mod passkeys;
 pub(crate) mod route_advanced;
 pub(crate) mod route_explain;
+pub(crate) mod route_inject;
 pub(crate) mod route_rules;
 pub(crate) mod up;
 pub(crate) mod verify;
@@ -7725,6 +7726,9 @@ async fn route(c: &Client, cmd: RouteCmd, j: bool) -> CliResult<()> {
     }
     RouteCmd::Bearer(args) => {
       route_advanced::run_bearer(c, *args, j).await
+    }
+    RouteCmd::Inject(args) => {
+      route_inject::run_inject(c, *args, j).await
     }
     RouteCmd::Ban(cmd) => ip_acl::run_ban(c, cmd, j).await,
     RouteCmd::Disable { hostname, apply } => {

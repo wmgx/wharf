@@ -665,6 +665,12 @@ pub fn validate_world(world: &World) -> Result<(), ApiError> {
         &format!("路由 {host}：自定义 Caddy 配置"),
       )?;
     }
+    if let Some(inject) = &spec.inject {
+      validate_inject_text(
+        &inject.js,
+        &format!("路由 {host}：网页注入脚本"),
+      )?;
+    }
     for upstream in spec
       .upstream
       .iter()
@@ -705,6 +711,48 @@ fn validate_gateway_text(
     return Err(
       ApiError::invalid(format!("{context}不能引用密钥 {}", p.name))
         .with_hint("在目标服务的配置中引用密钥"),
+    );
+  }
+  Ok(())
+}
+
+fn validate_inject_text(
+  text: &str,
+  context: &str,
+) -> Result<(), ApiError> {
+  if [
+    render::ACME_DNS_KEY,
+    render::ACME_DNS_URL,
+    "[[WHARF_",
+    "[[ACME_DNS_",
+  ]
+  .into_iter()
+  .any(|pattern| text.contains(pattern))
+  {
+    return Err(
+      ApiError::invalid(format!(
+        "{context}不能包含 Wharf 内部占位符"
+      ))
+      .with_hint(
+        "注入脚本对浏览器明文可见，禁止替换密钥或内部占位符",
+      ),
+    );
+  }
+  for item in placeholders_checked(text, true, true) {
+    let p = item?;
+    if p.mode == SecretMode::Plain
+      && p.name.bytes().all(|b| b.is_ascii_digit())
+    {
+      continue;
+    }
+    return Err(
+      ApiError::invalid(format!(
+        "{context}禁止包含密钥或应用账号占位符 [[{}]]",
+        p.name
+      ))
+      .with_hint(
+        "注入脚本对浏览器明文可见，禁止替换密钥或应用密码；真实凭据请走服务端 /_wharf/login",
+      ),
     );
   }
   Ok(())

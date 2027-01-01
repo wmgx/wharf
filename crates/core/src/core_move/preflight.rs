@@ -69,7 +69,9 @@ pub(super) fn route_agents<'a>(
     .routes
     .iter()
     .filter(|(name, row)| {
-      core_routes.contains(name) || row.spec.uses_gate()
+      core_routes.contains(name)
+        || row.spec.uses_gate()
+        || row.spec.uses_inject_auth()
     })
     .flat_map(|(_, row)| world.route_gateways(&row.spec))
     .filter_map(|name| world.gateways.get(name))
@@ -694,9 +696,33 @@ mod tests {
       version: 1,
       spec: serde_json::from_value(json!({"hostname":gate_host,"gateway":"gate","upstream":"127.0.0.1:8080","sso":{"mode":"gate"}})).unwrap(),
     });
+    world.gateways.insert(
+      "inject-gw".into(),
+      crate::world::GatewayRow {
+        spec: serde_json::from_value(
+          json!({"kind":"caddy","server":"s5"}),
+        )
+        .unwrap(),
+        version: 1,
+      },
+    );
+    world.routes.insert(
+      "inject.example.test".into(),
+      crate::world::RouteRow {
+        id: "inject-route".into(),
+        version: 1,
+        spec: serde_json::from_value(json!({
+          "hostname": "inject.example.test",
+          "gateway": "inject-gw",
+          "upstream": "127.0.0.1:8080",
+          "inject": {"js": "console.log(1);", "auth_only": true}
+        }))
+        .unwrap(),
+      },
+    );
     assert_eq!(
       route_agents(&world, &[host.into()]),
-      ["s3", "s4"].into()
+      ["s3", "s4", "s5"].into()
     );
   }
 

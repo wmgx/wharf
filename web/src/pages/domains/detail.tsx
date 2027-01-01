@@ -38,10 +38,19 @@ import { cn, FILL_LOG } from "@/lib/utils";
 import { useShell } from "@/store/shell-store";
 import { useStatus } from "@/status";
 import type { GateKeyView, GatePassView, RouteSpec, RouteTopView, RouteView, Status } from "@/types";
-import type { AccessLogsResult, AppAccountView, DnsCheck, RouteFailoverView, SsoTestResult } from "@/types.gen";
+import type { AccessLogsResult, AppAccountView, DnsCheck, RouteFailoverView, RouteInjectSpec, SsoTestResult } from "@/types.gen";
 import { CertProgress } from "./cert-status";
 import { ResourceNote } from "../service/note";
-import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog } from "./route-dialogs";
+import { AddPathDialog, CaddyDialog, EditRedirectDialog, EditTargetDialog, InjectDialog } from "./route-dialogs";
+
+function normalizeInject(v: RouteInjectSpec | null | undefined): RouteInjectSpec | null {
+  if (!v || !v.js.trim()) return null;
+  return {
+    js: v.js,
+    ...(v.paths?.length ? { paths: v.paths } : {}),
+    ...(v.auth_only ? { auth_only: true } : {}),
+  };
+}
 
 type PathRoute = NonNullable<RouteSpec["paths"]>[number];
 type DomTab = "overview" | "logs" | "access" | "settings";
@@ -475,7 +484,9 @@ function DomainDetailContent({
   const [rate, setRate] = useState<number | null>(route.spec.rate_limit ?? null);
   const [block, setBlock] = useState(!!route.spec.block_scanners);
   const [caddy, setCaddy] = useState(route.spec.caddy ?? "");
-  const [dialog, setDialog] = useState<"target" | "path" | "caddy" | null>(null);
+  const savedInject = useMemo(() => normalizeInject(route.spec.inject), [route.spec.inject]);
+  const [inject, setInject] = useState<RouteInjectSpec | null>(savedInject);
+  const [dialog, setDialog] = useState<"target" | "path" | "caddy" | "inject" | null>(null);
 
   const savedGw = status.gateways.find((g) => g.name === route.gateway);
   const liveGw = status.gateways.find((g) => g.name === liveGateway) ?? savedGw;
@@ -492,6 +503,7 @@ function DomainDetailContent({
     coreMeshOnly && "控制面页面只在组网内打开",
     cfOriginOnly && "仅允许 Cloudflare 回源",
     forwards.length > 0 && "按路径转发",
+    inject && "网页脚本",
     caddy.trim() && "Caddy 配置",
     isRedirect && "跳转",
   ].filter(Boolean) as string[];
@@ -507,6 +519,7 @@ function DomainDetailContent({
     ["备用入口", backupNow !== (route.spec.backup_gateway ?? "")],
     ["限速", rate !== (route.spec.rate_limit ?? null)],
     ["拦截常见扫描", block !== !!route.spec.block_scanners],
+    ["网页脚本", JSON.stringify(inject) !== JSON.stringify(savedInject)],
     ["Caddy 配置", caddy !== (route.spec.caddy ?? "")],
   ];
   const changedList = diff.filter(([, v]) => v).map(([k]) => k);
@@ -524,8 +537,9 @@ function DomainDetailContent({
     setBackup(route.spec.backup_gateway ?? "");
     setRate(route.spec.rate_limit ?? null);
     setBlock(!!route.spec.block_scanners);
+    setInject(savedInject);
     setCaddy(route.spec.caddy ?? "");
-  }, [route, savedTarget]);
+  }, [route, savedTarget, savedInject]);
 
   const nextSpec = useCallback(
     (): RouteSpec => ({
@@ -544,6 +558,7 @@ function DomainDetailContent({
       backup_gateway: backupNow || undefined,
       rate_limit: rate ?? undefined,
       block_scanners: block || undefined,
+      inject: inject ?? undefined,
       caddy: caddy.trim() ? caddy : undefined,
     }),
     [
@@ -560,6 +575,7 @@ function DomainDetailContent({
       backupNow,
       rate,
       block,
+      inject,
       caddy,
     ],
   );
@@ -1144,7 +1160,12 @@ function DomainDetailContent({
           ...(isRedirect ? [] : [{ id: "paths", label: "按路径转发" }]),
           { id: "gateway", label: "入口与网络" },
           { id: "protect", label: "防护与限速" },
-          ...(isRedirect ? [] : [{ id: "caddy", label: "Caddy 配置" }]),
+          ...(isRedirect
+            ? []
+            : [
+                { id: "inject", label: "网页脚本" },
+                { id: "caddy", label: "Caddy 配置" },
+              ]),
           { id: "danger", label: "删除" },
         ]}
       >
@@ -1330,6 +1351,42 @@ function DomainDetailContent({
       </section>
 
       {!isRedirect && (
+        <section id="inject" className={FORM_SECTION}>
+          <SectionTitle
+            action={
+              !tunnel && (
+                <div className="flex items-center gap-2">
+                  {inject && (
+                    <Button variant="ghost" size="xs" onClick={() => setInject(null)}>
+                      删除
+                    </Button>
+                  )}
+                  <Button variant="outline" size="xs" onClick={() => setDialog("inject")}>
+                    {inject ? "编辑" : "添加"}
+                  </Button>
+                </div>
+              )
+            }
+          >
+            网页脚本
+          </SectionTitle>
+          {tunnel ? (
+            <p className="text-sm text-muted-foreground">隧道入口不支持网页脚本</p>
+          ) : inject ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag>{inject.paths?.length ? `路径 ${inject.paths.join("、")}` : "全站"}</Tag>
+                <Tag>{inject.auth_only ? "仅已登录" : "全部访客"}</Tag>
+              </div>
+              <CodeBlock>{inject.js}</CodeBlock>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">未启用</p>
+          )}
+        </section>
+      )}
+
+      {!isRedirect && (
         <section id="caddy" className={FORM_SECTION}>
           <SectionTitle
             action={
@@ -1509,6 +1566,14 @@ function DomainDetailContent({
           hostname={route.spec.hostname}
           value={caddy}
           onSave={setCaddy}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === "inject" && (
+        <InjectDialog
+          hostname={route.spec.hostname}
+          value={inject}
+          onSave={(next) => setInject(normalizeInject(next))}
           onClose={() => setDialog(null)}
         />
       )}

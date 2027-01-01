@@ -175,6 +175,7 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         "core move" => json!(["admin", "host", "confirm"]),
         "data push" => json!(["exec"]),
         "server rm" => json!(["admin"]),
+        "route inject" => json!(["admin", "apply"]),
         "service env sync" => json!(["plan", "apply"]),
         _ => json!(["apply"]),
       };
@@ -470,6 +471,7 @@ fn read_when_no_args(command: &str) -> bool {
       | "route cors"
       | "route well-known"
       | "route bearer"
+      | "route inject"
       | "route add"
       | "alert set"
       | "alert options"
@@ -502,7 +504,9 @@ fn effect(
     "ssh" | "ssh proxy" => return ("direct", &["exec", "host"]),
     "ssh setup" => return ("direct", &["read"]),
     "x" => return ("direct", &["use"]),
-    "service actions" => return ("plan", &["plan", "admin"]),
+    "service actions" | "route inject" => {
+      return ("plan", &["plan", "admin"]);
+    }
     "backup maintenance" => return ("read", &["read"]),
     "backup check" => return ("direct", &["read", "plan"]),
     "backup migrate" => return ("direct", &["admin"]),
@@ -821,7 +825,7 @@ fn effect(
 fn returns(command: &str) -> Option<&'static str> {
   Some(match command {
     "x" => "action_list",
-    "service actions" => "plan",
+    "service actions" | "route inject" => "plan",
     "export" => "fleet",
     "data pull" => "data-pull-summary",
     "data push" => "data-push-plan",

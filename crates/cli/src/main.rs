@@ -2746,6 +2746,8 @@ pub enum RouteCmd {
   WellKnown(Box<commands::route_advanced::RouteWellKnownArgs>),
   /// 网关级 API 令牌代换（OIDC Bearer）；不给参数时查看当前配置。
   Bearer(Box<commands::route_advanced::RouteBearerArgs>),
+  /// 路由级网页脚本注入（网关油猴能力）；不给参数时查看当前配置。
+  Inject(Box<commands::route_inject::RouteInjectArgs>),
   /// 手动封禁/解封来源 IP 或 CIDR（立即热重载在线 Caddy 网关）。
   #[command(subcommand)]
   Ban(commands::ip_acl::RouteBanCmd),
