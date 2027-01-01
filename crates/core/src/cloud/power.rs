@@ -1,28 +1,116 @@
 //! 电源操作只从控制面访问云端。写之前保存证据，恢复时只核对，不重发。
+mod gcp;
+
 use super::*;
 use crate::{locks::LockSpec, rules::op_silence::Target};
 use serde_json::Value;
-use wharf_api_types::cloud::{AliyunIdentity, PowerAction};
+use wharf_api_types::cloud::PowerAction;
 use wharf_providers::{aliyun::Session as Ecs, error::code};
 
 const LIMIT_MS: i64 = 300_000;
+const DNS_HOLD_PREFIX: &str = "cloud.power_dns_hold.";
+pub(crate) const DNS_HOLD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PowerDnsHold {
+  pub(crate) created_at_ms: i64,
+}
+
+fn dns_hold_key(server: &str) -> String {
+  format!("{DNS_HOLD_PREFIX}{server}")
+}
+
+pub(crate) fn set_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+  now_ms: i64,
+) -> Result<(), ApiError> {
+  let hold = PowerDnsHold {
+    created_at_ms: now_ms,
+  };
+  let raw = serde_json::to_string(&hold).map_err(db::json_err)?;
+  db::set_setting(c, &dns_hold_key(server), Some(&raw))
+}
+
+pub(crate) fn clear_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<(), ApiError> {
+  db::set_setting(c, &dns_hold_key(server), None)
+}
+
+pub(crate) async fn clear_dns_hold(state: &AppState, server: &str) {
+  let name = server.to_owned();
+  if let Err(e) =
+    state.db.call(move |c| clear_dns_hold_in(c, &name)).await
+  {
+    tracing::warn!(
+      server,
+      "清理电源 DNS 抑制标记失败：{}",
+      e.message
+    );
+  }
+}
+
+pub(crate) fn load_dns_hold_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<Option<PowerDnsHold>, ApiError> {
+  let Some(raw) = db::setting(c, &dns_hold_key(server))? else {
+    return Ok(None);
+  };
+  match serde_json::from_str(&raw) {
+    Ok(hold) => Ok(Some(hold)),
+    Err(err) => {
+      tracing::warn!(server, "解析电源 DNS 抑制标记失败：{err}");
+      Ok(None)
+    }
+  }
+}
+
+pub(crate) fn has_active_power_record_in(
+  c: &rusqlite::Connection,
+  server: &str,
+) -> Result<bool, ApiError> {
+  let rows = db::settings_with_prefix(c, "cloud.power.")?;
+  for raw in rows.values() {
+    if let Ok(pending) = serde_json::from_str::<Pending>(raw)
+      && pending.power.server == server
+    {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+fn is_false(v: &bool) -> bool {
+  !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Power {
-  server: String,
-  id: AliyunIdentity,
-  action: PowerAction,
-  core: Option<bool>,
-  api_via: bool,
-  started: Option<i64>,
-  ip: Option<String>,
+  pub(super) server: String,
+  pub(super) id: InstanceId,
+  pub(super) action: PowerAction,
+  pub(super) core: Option<bool>,
+  pub(super) api_via: bool,
+  pub(super) started: Option<i64>,
+  pub(super) ip: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) instance_name: Option<String>,
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub(super) ephemeral_ip: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) started_raw: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Pending {
-  power: Power,
-  deadline_ms: i64,
-  boot: Option<String>,
+pub(super) struct Pending {
+  pub(super) power: Power,
+  pub(super) deadline_ms: i64,
+  pub(super) boot: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) operation: Option<String>,
 }
 
 impl Operation {
@@ -43,22 +131,30 @@ fn roles(snap: &Snapshot, server: &str) -> (Option<bool>, bool) {
   )
 }
 
+pub(super) fn protect_for(
+  core: Option<bool>,
+  action: PowerAction,
+  console: &str,
+) -> Result<(), ApiError> {
+  if action == PowerAction::Stop && core != Some(false) {
+    let reason = if core == Some(true) {
+      format!("关掉后 Wharf 无法再把它开起来，请去{console}操作")
+    } else {
+      "尚未确认控制面所在服务器，无法安全关机".into()
+    };
+    return Err(
+      ApiError::new(ErrorCode::Forbidden, reason)
+        .with_hint(format!("请去{console}操作")),
+    );
+  }
+  Ok(())
+}
+
 fn protect(
   core: Option<bool>,
   action: PowerAction,
 ) -> Result<(), ApiError> {
-  if action == PowerAction::Stop && core != Some(false) {
-    let reason = if core == Some(true) {
-      "关掉后 Wharf 无法再把它开起来，请去阿里云控制台操作"
-    } else {
-      "尚未确认控制面所在服务器，无法安全关机"
-    };
-    return Err(
-      ApiError::new(ErrorCode::Forbidden, reason)
-        .with_hint("请去阿里云控制台操作"),
-    );
-  }
-  Ok(())
+  protect_for(core, action, "阿里云控制台")
 }
 
 pub(crate) async fn status(
@@ -68,20 +164,25 @@ pub(crate) async fn status(
 ) -> ApiResult<Value> {
   require_admin(&auth)?;
   let snap = snapshot::load(&state.db).await?;
-  let (client, id, _, _) =
-    machine(&state, &snap, &server, false).await?;
-  let vm = client.instance(&id).await.map_err(provider)?;
-  let (core, api_via) = roles(&snap, &server);
-  let status = vm["Status"].as_str().ok_or_else(|| {
-    ApiError::new(ErrorCode::Provider, "云端未返回实例状态")
-      .with_hint("请稍后刷新")
-  })?;
-  Ok(Json(json!({
-    "status": status,
-    "core": core == Some(true),
-    "api_via": api_via,
-    "level": if client.manage {"manage"} else {"read"},
-  })))
+  match open_machine(&state, &snap, &server).await? {
+    MachineClient::Google { client, id, .. } => {
+      return gcp::status(&snap, &server, &client, &id).await;
+    }
+    MachineClient::Aliyun { client, id, .. } => {
+      let vm = client.instance(&id).await.map_err(provider)?;
+      let (core, api_via) = roles(&snap, &server);
+      let status = vm["Status"].as_str().ok_or_else(|| {
+        ApiError::new(ErrorCode::Provider, "云端未返回实例状态")
+          .with_hint("请稍后刷新")
+      })?;
+      Ok(Json(json!({
+        "status": status,
+        "core": core == Some(true),
+        "api_via": api_via,
+        "level": if client.manage {"manage"} else {"read"},
+      })))
+    }
+  }
 }
 
 fn started(vm: &Value) -> Option<i64> {
@@ -172,9 +273,40 @@ pub(super) async fn plan(
 ) -> Result<Planned, ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let (core, api_via) = roles(&snap, &server);
-  protect(core, action)?;
+  let console =
+    if crate::cloud_firewall::linked_gcp_instance(&snap, &server)
+      .is_some()
+    {
+      "Google Cloud 控制台"
+    } else {
+      "阿里云控制台"
+    };
+  protect_for(core, action, console)?;
   let (client, id, account, revision) =
-    machine(state, &snap, &server, true).await?;
+    match open_machine(state, &snap, &server).await? {
+      MachineClient::Google {
+        client,
+        id,
+        account,
+        revision,
+      } => {
+        return gcp::plan(
+          &snap, server, action, note, client, id, account, revision,
+        )
+        .await;
+      }
+      MachineClient::Aliyun {
+        client,
+        id,
+        account,
+        revision,
+      } => {
+        if !client.manage {
+          return Err(manage_error(&server));
+        }
+        (client, id, account, revision)
+      }
+    };
   let vm = client.instance(&id).await.map_err(provider)?;
   let mut b = Builder::default();
   b.full_baseline = true;
@@ -271,12 +403,15 @@ pub(super) async fn plan(
     seed: crate::world::new_id("cloud"),
     change: Change::Power(Box::new(Power {
       server,
-      id,
+      id: InstanceId::Aliyun(id),
       action,
       core,
       api_via,
       started,
       ip,
+      instance_name: None,
+      ephemeral_ip: false,
+      started_raw: None,
     })),
   };
   b.step(
@@ -323,8 +458,11 @@ impl Pending {
     progress: &ProgressFn,
   ) -> Result<(), ApiError> {
     let p = &self.power;
+    let InstanceId::Aliyun(expected) = &p.id else {
+      return Err(stale());
+    };
     loop {
-      match client.instance(&p.id).await {
+      match client.instance(expected).await {
         Ok(vm) if self.reached(&vm) => {
           if p.action == PowerAction::Stop {
             progress("实例已停止，保留公网 IP，继续计费".into());
@@ -358,9 +496,18 @@ impl Pending {
   }
 }
 
+fn timeout_for(console: &str) -> ApiError {
+  ApiError::new(
+    ErrorCode::Timeout,
+    "等待实例状态、启动时间或 Agent 重连超时",
+  )
+  .with_hint(format!(
+    "先在{console}核对实例和启动时间，再检查 Agent 和网络。不要直接重发请求。"
+  ))
+}
+
 fn timeout() -> ApiError {
-  ApiError::new(ErrorCode::Timeout, "等待实例状态、启动时间或 Agent 重连超时")
-    .with_hint("先在阿里云控制台核对实例和启动时间，再检查 Agent 和网络。不要直接重发请求。")
+  timeout_for("阿里云控制台")
 }
 
 pub(super) async fn run(
@@ -372,6 +519,15 @@ pub(super) async fn run(
   progress: ProgressFn,
   cancel: &CancellationToken,
 ) -> Result<(), ApiError> {
+  let expected = match &p.id {
+    InstanceId::Google(expected) => {
+      return gcp::run(
+        state, snap, run_id, op, p, expected, progress, cancel,
+      )
+      .await;
+    }
+    InstanceId::Aliyun(expected) => expected,
+  };
   cancellable(cancel, async {
     let _lock = state.locks.lock_key("power", &p.server).await;
     let (core, api_via) = roles(snap, &p.server);
@@ -380,7 +536,7 @@ pub(super) async fn run(
       machine(state, snap, &p.server, true).await?;
     if account != op.account
       || revision != op.revision
-      || id != p.id
+      || id != *expected
       || core != p.core
       || api_via != p.api_via
     {
@@ -403,6 +559,7 @@ pub(super) async fn run(
       } else {
         None
       },
+      operation: None,
     };
     let data =
       serde_json::to_string(&pending).map_err(db::json_err)?;
@@ -464,6 +621,15 @@ pub(crate) async fn resume(
     .ok_or_else(stale)?;
   let pending: Pending =
     serde_json::from_str(&data).map_err(db::json_err)?;
+  let expected = match &pending.power.id {
+    InstanceId::Google(expected) => {
+      return gcp::resume(
+        state, run_id, &pending, expected, progress, cancel,
+      )
+      .await;
+    }
+    InstanceId::Aliyun(expected) => expected,
+  };
   let p = &pending.power;
   // 控制面刚启动时 Agent 和厂商出口还在恢复。即使原期限已过也要做一次有效检查。
   let remaining =
@@ -487,7 +653,7 @@ pub(crate) async fn resume(
     let snap = snapshot::load(&state.db).await?;
     let client = loop {
       match machine(state, &snap, &p.server, false).await {
-        Ok((client, id, _, _)) if id == p.id => break client,
+        Ok((client, id, _, _)) if id == *expected => break client,
         Ok(_) => return Err(stale()),
         Err(e)
           if matches!(

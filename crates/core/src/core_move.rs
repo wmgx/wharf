@@ -397,10 +397,12 @@ pub async fn freeze_guard(
       req.uri(),
     )
     .is_ok_and(|query| query.file.is_some());
-  let read = matches!(
+  let read = (matches!(
     *req.method(),
     Method::GET | Method::HEAD | Method::OPTIONS
-  ) && !path.starts_with("/hook/")
+  ) || (*req.method() == Method::POST
+    && path == "/api/routes/explain"))
+    && !path.starts_with("/hook/")
     && !path.starts_with("/ping/")
     && !matches!(
       path,

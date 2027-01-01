@@ -376,6 +376,13 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
           "--rollback": {"effect": "direct", "perms": ["admin"], "returns": "core_rollback_result"}
         });
       }
+      "up" => {
+        entry["flag_variants"] = json!({
+          "--init": {"effect": "direct", "perms": [], "returns": "up_init"},
+          "--from": {"effect": "direct", "perms": ["read"], "returns": "up_init"},
+          "--apply": {"returns": "up_run"}
+        });
+      }
       _ => {}
     }
     Some(entry)
@@ -726,6 +733,7 @@ fn effect(
       | "alert digest"
       | "route cert"
       | "route dns-check"
+      | "route explain"
       | "dns discover"
       | "edge quota"
       | "gateway config"
@@ -773,6 +781,8 @@ fn effect(
       | "pubsvc usage"
       | "run armed"
       | "run queue"
+      | "diff"
+      | "service file diff"
   ) || command.starts_with("wait ")
     || matches!(
       leaf,
@@ -869,7 +879,10 @@ fn returns(command: &str) -> Option<&'static str> {
     | "recipe import" => "recipe",
     "recipe export" => "recipe_export",
     "recipe deploy" => "plan",
+    "up" => "up_preview",
     "plan" | "plan show" | "undo" | "forget" => "plan",
+    "diff" => "config_diff",
+    "service file diff" => "service_file_diff",
     command if command.starts_with("protect ") => "plan",
     "plan list" => "plan_summary",
     "apply" | "run list" | "run show" | "run wait" => "run",
@@ -979,6 +992,7 @@ fn returns(command: &str) -> Option<&'static str> {
     "cert list" => "cert_board",
     "gateway origin-cert" => "origin_cert",
     "route dns-check" => "dns_check",
+    "route explain" => "route_explain",
     "external list" => "external",
     "audit" => "audit",
     "core snapshot list" => "core_snapshots",
@@ -992,6 +1006,8 @@ fn returns(command: &str) -> Option<&'static str> {
     "sso oidc revoke" => "oidc_revoke",
     "sso refresh" => "sso_refresh",
     "sso rotate-keys" => "sso_rotate_keys",
+    "sso user passkey list" => "passkeys",
+    "sso user passkey rm" => "passkey_delete",
     "service timeline" => "timeline",
     "capacity" => "capacity",
     "uptime" => "uptime",
@@ -1623,6 +1639,7 @@ mod view_meta_tests {
       ("wharf ops notify target test", "admin", "notify_test"),
       ("wharf route ban enable", "admin", "ip_ban_created"),
       ("wharf route allow-me enable", "admin", "allow_me_result"),
+      ("wharf route explain", "read", "route_explain"),
       ("wharf ops webhook test", "admin", "webhook_test"),
       ("wharf ops registry list", "read", "registry"),
       ("wharf ops registry set", "admin", "registry"),
@@ -1633,6 +1650,12 @@ mod view_meta_tests {
       ("wharf network sso oidc rotate", "admin", "oidc_rotate"),
       ("wharf network sso oidc revoke", "admin", "oidc_revoke"),
       ("wharf network sso refresh", "admin", "sso_refresh"),
+      ("wharf network sso user passkey list", "read", "passkeys"),
+      (
+        "wharf network sso user passkey rm",
+        "admin",
+        "passkey_delete",
+      ),
       ("wharf undo", "plan", "plan"),
       ("wharf run armed", "read", "armed_apply"),
       ("wharf run confirm", "apply", "armed_apply"),
@@ -1706,6 +1729,8 @@ mod view_meta_tests {
       ("wharf service env live", "read", "service_env_live"),
       ("wharf service debug", "exec", "service_debug"),
       ("wharf service set", "plan", "plan"),
+      ("wharf diff", "read", "config_diff"),
+      ("wharf service file diff", "read", "service_file_diff"),
     ] {
       let entry = commands
         .iter()
@@ -1724,6 +1749,23 @@ mod view_meta_tests {
       .find(|entry| entry["command"] == "wharf service set")
       .unwrap();
     assert_eq!(set_cmd["read_when_no_args"], true);
+    let up_cmd = commands
+      .iter()
+      .find(|entry| entry["command"] == "wharf up")
+      .unwrap();
+    assert_eq!(up_cmd["effect"], "plan");
+    assert_eq!(up_cmd["perms"], serde_json::json!(["plan"]));
+    assert_eq!(up_cmd["apply_perms"], serde_json::json!(["apply"]));
+    assert_eq!(up_cmd["apply_args"], true);
+    assert_eq!(up_cmd["returns"], "up_preview");
+    assert_eq!(
+      up_cmd["flag_variants"]["--init"]["returns"],
+      "up_init"
+    );
+    assert_eq!(
+      up_cmd["flag_variants"]["--apply"]["returns"],
+      "up_run"
+    );
   }
 
   #[test]

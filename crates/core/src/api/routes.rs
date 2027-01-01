@@ -162,13 +162,57 @@ pub fn router(state: Arc<AppState>) -> Router {
       "/api/sso/users/{username}/totp",
       axum::routing::delete(crate::sso_users::totp_disable),
     )
+    .route(
+      "/api/sso/users/{username}/passkeys",
+      get(crate::passkey::sso_user_admin_list),
+    )
+    .route(
+      "/api/sso/users/{username}/passkeys/{id}",
+      axum::routing::delete(crate::passkey::sso_user_admin_delete),
+    )
     .route("/gate/login", get(crate::gate::login))
     .route(
       "/gate/auth",
       get(crate::sso_users::auth_get)
         .post(crate::sso_users::auth_post),
     )
+    .route(
+      "/gate/auth/passkey/begin",
+      post(crate::passkey::gate_login_begin),
+    )
+    .route(
+      "/gate/auth/passkey/finish",
+      post(crate::passkey::gate_login_finish),
+    )
     .route("/gate/auth/logout", post(crate::sso_users::auth_logout))
+    .route(
+      "/gate/passkeys",
+      get(crate::passkey::self_service::page_get),
+    )
+    .route(
+      "/gate/passkeys/webauthn.js",
+      get(crate::passkey::self_service::script_get),
+    )
+    .route(
+      "/gate/passkeys/list",
+      get(crate::passkey::self_service::user_list),
+    )
+    .route(
+      "/gate/passkeys/register/begin",
+      post(crate::passkey::self_service::user_register_begin),
+    )
+    .route(
+      "/gate/passkeys/register/finish",
+      post(crate::passkey::self_service::user_register_finish),
+    )
+    .route(
+      "/gate/passkeys/{id}",
+      put(crate::passkey::self_service::user_rename),
+    )
+    .route(
+      "/gate/passkeys/{id}/delete",
+      post(crate::passkey::self_service::user_delete),
+    )
     .route(
       "/gate/step-up",
       get(crate::gate::step_up::get).post(crate::gate::step_up::post),
@@ -276,6 +320,28 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/totp/enable", post(crate::totp::enable))
     .route("/api/totp/disable", post(crate::totp::disable))
     .route("/api/totp/recovery", post(crate::totp::recovery))
+    .route("/api/passkeys", get(crate::passkey::admin_list))
+    .route(
+      "/api/passkeys/register/begin",
+      post(crate::passkey::admin_register_begin),
+    )
+    .route(
+      "/api/passkeys/register/finish",
+      post(crate::passkey::admin_register_finish),
+    )
+    .route("/api/passkeys/{id}", put(crate::passkey::admin_rename))
+    .route(
+      "/api/passkeys/{id}/delete",
+      post(crate::passkey::admin_delete),
+    )
+    .route(
+      "/api/passkey/login/begin",
+      post(crate::passkey::admin_login_begin),
+    )
+    .route(
+      "/api/passkey/login/finish",
+      post(crate::passkey::admin_login_finish),
+    )
     .route(
       "/agent/uploads/{sha256}",
       get(crate::uploads::download)
@@ -708,6 +774,10 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::host_dir::origin),
     )
     .route(
+      "/api/services/{name}/config-files/diff",
+      get(crate::config_diff::service_file_diff),
+    )
+    .route(
       "/api/services/{name}/files",
       get(crate::files_api::list)
         .put(crate::files_api::upload)
@@ -835,6 +905,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::logs_stream::gateway),
     )
     .route("/api/routes", get(list_routes))
+    .route("/api/routes/explain", post(crate::route_explain::post))
     .route("/api/shares", get(crate::share::list))
     .route(
       "/api/ip-acl/bans",
@@ -1143,6 +1214,7 @@ pub fn router(state: Arc<AppState>) -> Router {
       get(crate::undo::status).post(crate::undo::create_plan),
     )
     .route("/api/undo/list", get(crate::undo::list))
+    .route("/api/diff", get(crate::config_diff::config_diff))
     .route("/api/locks", get(crate::locks::show))
     .route("/api/runs", get(list_runs))
     .route("/api/runs/{id}", get(show_run))

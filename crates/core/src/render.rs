@@ -32,7 +32,7 @@ use crate::world::{ServerRow, World, gateway_project};
 
 mod frp;
 mod gate;
-mod route_rules;
+pub(crate) mod route_rules;
 pub(crate) use route_rules::path_specificity_key;
 
 pub use frp::{

@@ -22,13 +22,22 @@ class ShellSession(unittest.TestCase):
             self.skipTest("需要 bash 登录用户")
         self.user = user.pw_name
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(self.remove, temp)
         self.env = dict(os.environ, TMUX_TMPDIR=temp.name, TERM="xterm-256color")
         self.env.pop("TMUX", None)
         self.addCleanup(subprocess.run, ["tmux", "-L", "wharf", "kill-server"],
                         env=self.env, timeout=5, capture_output=True)
         self.login = (SRC / "host_shell.sh").read_text()
         self.name = "ai-test"
+
+    def remove(self, temp):
+        # tmux 退出后，接收进程还会写完结束状态再退出，可能和删目录同时发生。
+        for _ in range(50):
+            try:
+                return temp.cleanup()
+            except OSError:
+                time.sleep(0.1)
+        temp.cleanup()
 
     def call(self, action, **args):
         result = subprocess.run(
