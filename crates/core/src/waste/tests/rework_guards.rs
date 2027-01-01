@@ -270,14 +270,13 @@ fn cloud_ip_and_image_exclusions_table_driven() {
     size: 64 * 1024 * 1024,
     created_at: Some(old_ts.clone()),
     in_use: false,
-    containers: vec![],
-    services: vec![],
+    used_by_containers: vec![],
+    used_by_services: vec![],
     protected_reason: None,
   };
   let view = ServerImagesView {
     server: "s1".into(),
-    total_count: 4,
-    unused_count: 4,
+    total_bytes: 256 * 1024 * 1024,
     unused_bytes: 256 * 1024 * 1024,
     rows: vec![
       row("sha256:rollback1111", "rollback1111", "app:v1"),

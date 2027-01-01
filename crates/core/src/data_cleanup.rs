@@ -410,6 +410,7 @@ async fn execute(
     service: req.service.clone(),
     kind: req.kind,
     expired_only: req.expired_only,
+    ..Default::default()
   };
   let cancel = CancellationToken::new();
   let _cancel = cancel.clone().drop_guard();

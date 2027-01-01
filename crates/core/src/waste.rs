@@ -426,7 +426,7 @@ where
   };
   let protected_cloud_ips = if want_cloud_ip && can_query_cloud {
     let mut protected = collect_snapshot_cloud_ips(&snap, &net);
-    let rotated = state.db.call(load_rotate_ip_refs).await?;
+    let rotated = state.db.call(|c| load_rotate_ip_refs(c)).await?;
     protected.extend(rotated);
     protected
   } else {
