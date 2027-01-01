@@ -31,7 +31,7 @@ fn render_invalid_gate_login_url_keeps_no_hint() {
     }))
     .unwrap(),
   );
-  let sso_err = gateway_render(&world, &net, "gw1").unwrap_err();
+  let sso_err = gateway_render(&world, &net, "gw1").err().unwrap();
   assert_eq!(sso_err.message, "控制面还没有公网域名，开不了门禁");
   assert!(
     sso_err.hint.is_none(),
@@ -63,7 +63,7 @@ fn render_invalid_gate_login_url_keeps_no_hint() {
     }))
     .unwrap(),
   );
-  let bearer_err = gateway_render(&world, &net, "gw1").unwrap_err();
+  let bearer_err = gateway_render(&world, &net, "gw1").err().unwrap();
   assert_eq!(
     bearer_err.message,
     "控制面还没有公网 HTTPS 域名，开不了 API 令牌代换"
@@ -74,7 +74,8 @@ fn render_invalid_gate_login_url_keeps_no_hint() {
   );
 
   net.gate_login = None;
-  let missing_err = gateway_render(&world, &net, "gw1").unwrap_err();
+  let missing_err =
+    gateway_render(&world, &net, "gw1").err().unwrap();
   assert!(missing_err.hint.is_some());
 }
 
