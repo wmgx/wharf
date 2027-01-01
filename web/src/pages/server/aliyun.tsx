@@ -1,9 +1,11 @@
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { usePoll } from "@/api";
+import { useActions } from "@/components/actions";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, Notice } from "@/components/common";
-import { Field } from "@/components/fields";
+import { Field, Segmented } from "@/components/fields";
 import { Facts } from "@/components/kit";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { Button } from "@/components/ui/button";
@@ -15,8 +17,8 @@ import { accountLabel } from "@/lib/accountLabel";
 import { useStatus } from "@/status";
 import type { AccountView, ServerView } from "@/types";
 import type { AliyunIdentity } from "@/types.gen";
-import { AccountFirewall } from "./account-firewall";
-import { accountPage, accountsPath, CheckConnection, CloudShell, Retry, type ShellCommand, useCloudQuery } from "./cloud";
+import { ServerFirewall } from "./account-firewall";
+import { accountPage, accountsPath, CheckConnection, CloudShell, Retry, type Level, type ShellCommand, useCloudQuery } from "./cloud";
 
 const connectPath = "/api/cloud/aliyun/connect";
 const regions: Record<string, string> = {
@@ -53,11 +55,13 @@ function policyNote(policies?: string[]) {
 type ConnectProps = {
   accountId?: string;
   server?: string;
+  initialLevel?: Level;
   onConnected: (account: AccountView) => void;
 };
 
-export function AliyunConnect({ accountId, server, onConnected }: ConnectProps) {
+export function AliyunConnect({ accountId, server, initialLevel = "read", onConnected }: ConnectProps) {
   const { status } = useStatus();
+  const [level, setLevel] = useState(initialLevel);
   const [picked, setPicked] = useState("");
   const [deadline] = useState(() => Date.now() + 15 * 60 * 1000);
   const groups = aliyunGroups(status?.servers ?? []);
@@ -65,7 +69,7 @@ export function AliyunConnect({ accountId, server, onConnected }: ConnectProps) 
   const target = accountId ?? (multiple ? picked : groups.keys().next().value);
   const machine = server ?? (target && groups.get(target)?.servers[0]);
   const query = useCloudQuery<ShellCommand & { account_id: string }>(
-    machine ? `${connectPath}?server=${encodeURIComponent(machine)}` : null,
+    machine ? `${connectPath}?server=${encodeURIComponent(machine)}&level=${level}` : null,
   );
 
   return (
@@ -80,15 +84,18 @@ export function AliyunConnect({ accountId, server, onConnected }: ConnectProps) 
         !multiple && <Notice>{!status ? "正在读取服务器…" : "没有识别到阿里云服务器"}</Notice>
       ) : (
         <>
-          <p className="text-body">只读权限，可查看服务器和安全组规则。</p>
+          <div>
+            <Segmented<Level> value={level} onChange={setLevel} options={[["read", "只读"], ["manage", "管理"]]} />
+            <p className="mt-1 text-body">{level === "manage" ? "可修改入方向规则、开关机和重启。" : "仅查看服务器和安全组。已有管理权限会被移除。"}</p>
+          </div>
           {query.loading && <Skeleton className="h-16" />}
           {query.error != null && <Retry {...query} />}
           {query.data && query.data.account_id !== target && <Notice kind="warn">服务器所属账号已变化，请重新打开。</Notice>}
           {query.data && query.data.account_id === target && (
             <>
               <CloudShell data={query.data} link="打开阿里云 Cloud Shell" />
-              <CheckConnection key={machine} path={connectPath} body={{ server: machine }}
-                success={(a) => [`阿里云已连接，当前权限“只读”，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
+              <CheckConnection key={`${machine}/${level}`} path={connectPath} body={{ server: machine, level }}
+                success={(a) => [`阿里云已连接，当前权限“${a.level === "manage" ? "管理" : "只读"}”，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
                 deadline={deadline} onConnected={onConnected} />
             </>
           )}
@@ -102,16 +109,28 @@ export function AliyunDialog({ onClose, ...props }: ConnectProps & { onClose: ()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent aria-describedby={undefined} className="grid-cols-1">
-        <DialogHeader><DialogTitle>关联阿里云账号</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>{props.initialLevel ? "更改权限" : "关联阿里云账号"}</DialogTitle></DialogHeader>
         <AliyunConnect {...props} />
       </DialogContent>
     </Dialog>
   );
 }
 
+const powerStates: Record<string, string> = {
+  Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中", Pending: "准备中",
+};
+type Power = { status: string; level: Level; core: boolean; api_via: boolean };
+
 export function AliyunServer({ server, identity }: { server: ServerView; identity: AliyunIdentity }) {
   const accounts = useCloudQuery<AccountView[]>(accountsPath);
   const account = accounts.data?.find((a) => a.kind === "aliyun" && a.account_id === identity.account_id);
+  const actions = useActions();
+  const power = usePoll<Power>(account ? `/api/servers/${encodeURIComponent(server.name)}/power` : null, 30000);
+  const vm = account && !power.error ? power.data : null;
+  const plan = (operation: "start" | "stop" | "reboot") => {
+    const verb = { start: "开机", stop: "关机", reboot: "重启" }[operation];
+    actions.plan({ title: `${server.name} ${verb}`, cloud: { action: "power", server: server.name, operation }, onSettled: power.refresh });
+  };
   const [connecting, setConnecting] = useState(false);
   const ip = server.public_ip ?? server.report?.public_ip;
   return (
@@ -120,7 +139,19 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
         <div className="min-w-0 space-y-1">
           <div className="text-meta text-muted-foreground">公网 IPv4</div>
           <div className="font-mono text-lg font-semibold tracking-tight wrap-anywhere">{ip || "—"}</div>
-          <div className="text-meta text-muted-foreground">Agent 已识别</div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-meta text-muted-foreground">
+            {account && <span>云端 · {vm ? powerStates[vm.status] ?? vm.status : power.error ? "查询失败" : "查询中…"}</span>}
+            <span>Agent · {server.online ? "在线" : "离线"}</span>
+          </div>
+          {power.error && <Retry {...power} />}
+          {vm?.level === "manage" && <div className="flex flex-wrap gap-2 pt-2">
+            {vm.status === "Stopped" && <Button size="xs" onClick={() => plan("start")}>开机</Button>}
+            {vm.status === "Running" && <>
+              <Button variant="outline" size="xs" onClick={() => plan("reboot")}>重启</Button>
+              {!vm.core && <Button variant="outline" size="xs" className="text-destructive" onClick={() => plan("stop")}>关机</Button>}
+            </>}
+          </div>}
+          {vm?.level === "read" && <Button size="xs" variant="outline" onClick={() => setConnecting(true)}>升级权限</Button>}
         </div>
       </div>
       {accounts.error != null && <div className="px-5 pb-3"><Retry {...accounts} /></div>}
@@ -131,7 +162,7 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
         {account ? (
           <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&account=${encodeURIComponent(account.name)}`}>
             <ProviderIcon kind="aliyun" />
-            <span className="truncate">{accountLabel(account, accounts.data)} · 只读</span>
+            <span className="truncate">{accountLabel(account, accounts.data)} · {vm ? vm.level === "manage" ? "管理" : "只读" : "权限待核对"}</span>
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
@@ -139,18 +170,18 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
         )}
       </div>
       {connecting && (
-        <AliyunDialog accountId={identity.account_id} server={server.name} onClose={() => setConnecting(false)}
-          onConnected={() => { setConnecting(false); accounts.refresh(); }} />
+        <AliyunDialog accountId={identity.account_id} server={server.name} initialLevel={account ? "manage" : undefined} onClose={() => setConnecting(false)}
+          onConnected={() => { setConnecting(false); accounts.refresh(); void power.refresh(); }} />
       )}
     </Card>
   );
 }
 
-type AccountCheck = { instances: number; servers: string[]; extra_policies?: string[] };
+type AccountCheck = { level: Level; instances: number; servers: string[]; extra_policies?: string[] };
 
 export function AliyunDetails({ account, refresh }: { account: AccountView; refresh: () => void }) {
   const { status } = useStatus();
-  const [connecting, setConnecting] = useState(false);
+  const [connecting, setConnecting] = useState<Level>();
   const check = useCloudQuery<AccountCheck>(`/api/accounts/${encodeURIComponent(account.name)}/check`);
   const servers = status?.servers.filter((s) => account.account_id && s.report?.aliyun?.account_id === account.account_id) ?? [];
   const server = check.data?.servers.find(Boolean)
@@ -162,7 +193,7 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
         ["厂商", "阿里云"],
         ["账号 ID", <span className="font-mono text-xs">{account.account_id || "—"}</span>],
         ["地域", regionName(account.region)],
-        ["权限", "只读"],
+        ["权限", check.data ? (check.data.level === "manage" ? "管理" : "只读") : "—"],
       ]} />
       <Tabs defaultValue="instances" className="min-w-0 gap-3 text-body">
         <TabsList>
@@ -182,18 +213,20 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
               <RefreshCwIcon />重新核对
             </Button>
             {!check.loading && (
-              <Button size="sm" variant="outline" disabled={!server} onClick={() => setConnecting(true)}>重新运行授权命令</Button>
+              <Button size="sm" variant="outline" disabled={!server} onClick={() => setConnecting(check.data?.level === "read" ? "manage" : "read")}>
+                {check.data ? (check.data.level === "read" ? "升级权限" : "改为只读") : "重新运行授权命令"}
+              </Button>
             )}
           </div>
           {!check.loading && !server && <Notice>没有识别到该账号的阿里云服务器</Notice>}
         </TabsContent>
         <TabsContent value="firewall">
-          <AccountFirewall account={account.name} servers={servers.map((s) => s.name)} />
+          <ServerFirewall key={account.updated_at} upgrade={() => setConnecting("manage")} account={account.name} servers={servers.map((s) => s.name)} />
         </TabsContent>
       </Tabs>
       {connecting && server && (
-        <AliyunDialog accountId={account.account_id ?? undefined} server={server} onClose={() => setConnecting(false)}
-          onConnected={() => { setConnecting(false); refresh(); check.refresh(); }} />
+        <AliyunDialog accountId={account.account_id ?? undefined} server={server} initialLevel={connecting} onClose={() => setConnecting(undefined)}
+          onConnected={() => { setConnecting(undefined); refresh(); check.refresh(); }} />
       )}
     </>
   );

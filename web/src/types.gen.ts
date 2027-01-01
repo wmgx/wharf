@@ -2398,7 +2398,7 @@ export interface ImagesView {
 /**
  * 计划项会造成的影响，一项可以有多个。
  */
-export type Impact = "privilege" | "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public";
+export type Impact = "privilege" | "lockout" | "restart" | "downtime" | "remove" | "data_loss" | "overwrite" | "public";
 
 /**
  * 导入预览：用 `upsert_service` 提交即可。
@@ -2569,7 +2569,7 @@ export interface LastOp {
   status: OpStatus;
 }
 
-export type Layer = "cloud" | "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
+export type Layer = "cloud" | "cloud_firewall" | "power" | "volume" | "container" | "gateway" | "dns" | "tunnel" | "config" | "edge";
 
 /**
  * 在入口机器上监听 TCP 或 UDP，原样转给服务。服务和上游二选一。

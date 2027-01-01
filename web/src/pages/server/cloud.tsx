@@ -66,12 +66,12 @@ const levels = [
   { id: "read", name: "只读", description: "查看服务器、公网地址和防火墙规则。" },
   { id: "manage", name: "管理", description: "还可以购买服务器、更换公网 IP。" },
 ] as const;
-type Level = typeof levels[number]["id"];
+export type Level = typeof levels[number]["id"];
 export type ShellCommand = { command: string; shell_url: string };
 type Connected = AccountView & { connected: true; level: Level; linked: number; extra_policies?: string[] };
 
-export function useGoogleLevel(account?: AccountView) {
-  const path = account?.kind === "gcp" ? `/api/accounts/${encodeURIComponent(account.name)}/level` : null;
+export function useCloudLevel(account?: AccountView) {
+  const path = account?.kind === "gcp" || account?.kind === "aliyun" ? `/api/accounts/${encodeURIComponent(account.name)}/level` : null;
   const result = usePoll<{ level: Level }>(path, null);
   const level = result.error ? undefined : result.data?.level;
   return { ...result, level, label: levels.find((l) => l.id === level)?.name ?? (result.error ? "权限未知" : "查询中…") };
@@ -79,7 +79,7 @@ export function useGoogleLevel(account?: AccountView) {
 
 function CloudReadError({ inventory, permission }: {
   inventory: ReturnType<typeof useCloudQuery<CloudInventory>>;
-  permission: ReturnType<typeof useGoogleLevel>;
+  permission: ReturnType<typeof useCloudLevel>;
 }) {
   return <Retry error={inventory.error ?? permission.error} refresh={() => {
     inventory.refresh();
@@ -309,7 +309,7 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
   const inventory = useCloudQuery<CloudInventory>(account ? cloudPath(account.name) : null);
   const [rotate, setRotate] = useState<string>();
   const [connecting, setConnecting] = useState(false);
-  const permission = useGoogleLevel(account);
+  const permission = useCloudLevel(account);
   const data = inventory.data;
   const instance = data?.project === identity.project
     ? data.instances.find((i) => i.server === server.name && i.id === identity.id && i.zone === identity.zone)
@@ -461,7 +461,7 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
   const selected = picked ? choices.find((a) => a.name === picked)
     : choices.find((a) => a.project === current?.project) ?? choices[0];
   const preview = !choices.length;
-  const permission = useGoogleLevel(selected);
+  const permission = useCloudLevel(selected);
   const [upgrading, setUpgrading] = useState(false);
   const [name, setName] = useState(draft?.name ?? "");
   const [zoneChoice, setZone] = useState(draft?.zone);
@@ -594,7 +594,7 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
   );
 }
 
-export function AccountInventory({ account, permission }: { account: string; permission: ReturnType<typeof useGoogleLevel> }) {
+export function AccountInventory({ account, permission }: { account: string; permission: ReturnType<typeof useCloudLevel> }) {
   const inventory = useCloudQuery<CloudInventory>(cloudPath(account));
   const [tab, setTab] = useState("instances");
   const [linked, setLinked] = useState<"all" | "linked" | "unlinked">("all");
