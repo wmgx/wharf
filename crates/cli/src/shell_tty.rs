@@ -12,7 +12,10 @@ use tokio::{
   signal::unix::{self, SignalKind},
   time::{self, Instant},
 };
-use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::tungstenite::{
+  Error, Message, error::ProtocolError,
+  protocol::frame::coding::CloseCode,
+};
 use wharf_api_types::{
   ApiError, ErrorCode,
   view::{ServerView, Status},
@@ -84,20 +87,21 @@ pub(crate) async fn run(
     )
     .await;
   }
-  let name = match args.names.first() {
-    Some(name) => name.as_str(),
-    None => choose(&status.servers)?,
-  };
-  if matches!(resolve(&status, name, false)?, Target::Service) {
-    if args.session.is_some() || args.browser {
-      return Err(
-        ApiError::invalid("服务终端不支持 --session 或 --browser")
-          .with_hint(format!("请运行 wharf service shell {name}"))
-          .into(),
-      );
+  let name = if let Some(name) = args.names.first() {
+    if matches!(resolve(&status, name, false)?, Target::Service) {
+      if args.session.is_some() || args.browser {
+        return Err(
+          ApiError::invalid("服务终端不支持 --session 或 --browser")
+            .with_hint(format!("请运行 wharf service shell {name}"))
+            .into(),
+        );
+      }
+      return service(&c, name, None, false).await;
     }
-    return service(&c, name, None, false).await;
-  }
+    name.as_str()
+  } else {
+    choose(&status.servers)?
+  };
   if args.browser {
     return host_browser(url, name);
   }
@@ -156,11 +160,25 @@ fn choose(servers: &[ServerView]) -> CliResult<&str> {
       .and_then(|i| servers.get(i))
       .or_else(|| servers.iter().find(|s| s.name == text))
   };
-  selected.map(|s| s.name.as_str()).ok_or_else(|| {
+  let server = selected.ok_or_else(|| {
     ApiError::invalid("请选择列表中的在线服务器")
       .with_hint("输入在线服务器的序号或完整名字")
-      .into()
-  })
+  })?;
+  online(server)
+}
+
+fn online(server: &ServerView) -> CliResult<&str> {
+  if !server.online {
+    return Err(
+      ApiError::new(
+        ErrorCode::AgentOffline,
+        format!("服务器 {} 已离线", server.name),
+      )
+      .with_hint("请改选在线服务器")
+      .into(),
+    );
+  }
+  Ok(&server.name)
 }
 
 enum Target {
@@ -182,16 +200,7 @@ fn resolve(
         "同名时优先连接服务器，进入服务请用 wharf service shell {name}"
       );
     }
-    if !server.online {
-      return Err(
-        ApiError::new(
-          ErrorCode::AgentOffline,
-          format!("服务器 {name} 已离线"),
-        )
-        .with_hint("请改选在线服务器")
-        .into(),
-      );
-    }
+    online(server)?;
     return Ok(Target::Server);
   }
   if service {
@@ -280,29 +289,60 @@ fn is_tty() -> bool {
   std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+struct Host<'a> {
+  client: &'a Client,
+  server: &'a str,
+  session: Option<&'a str>,
+  retry_until: Option<Instant>,
+  delay: Duration,
+}
+
+impl<'a> Host<'a> {
+  fn new(
+    client: &'a Client,
+    server: &'a str,
+    session: Option<&'a str>,
+  ) -> Self {
+    Self {
+      client,
+      server,
+      session,
+      retry_until: None,
+      delay: Duration::from_secs(1),
+    }
+  }
+
+  async fn connect(&self) -> Result<Ws, HandshakeError> {
+    let (cols, rows) = size();
+    let mut path = format!(
+      "/api/servers/{}/terminal?cols={cols}&rows={rows}",
+      seg(self.server)
+    );
+    if let Some(session) = self.session {
+      path.push_str(&format!("&session={}", seg(session)));
+    }
+    connect(self.client, &path).await
+  }
+}
+
 async fn host(
   c: &Client,
   base: Option<String>,
   server: &str,
   session: Option<&str>,
 ) -> CliResult<()> {
-  let (cols, rows) = size();
-  let mut path = format!(
-    "/api/servers/{}/terminal?cols={cols}&rows={rows}",
-    seg(server)
-  );
-  if let Some(session) = session {
-    path.push_str(&format!("&session={}", seg(session)));
-  }
+  let host = Host::new(c, server, session);
   eprintln!("正在连接 {server}，按 Ctrl-C 取消…");
-  match connect(c, &path, true).await {
-    Ok(ws) => attach(ws, Some((c, &path, server))).await,
-    // 只有首次握手被拒才回退到浏览器。
-    Err(CliError::Api(e)) if e.code == ErrorCode::Forbidden => {
+  match host.connect().await {
+    Ok(ws) => {
+      let _ = remember(server);
+      attach(ws, Some(host)).await
+    }
+    Err(HandshakeError::Http(403, e)) => {
       eprintln!("{}\n改为在浏览器打开：", e.message);
       host_browser(base, server)
     }
-    Err(e) => Err(e),
+    Err(e) => Err(e.into()),
   }
 }
 
@@ -399,66 +439,111 @@ pub(crate) async fn service(
   if let Some(component) = component {
     path.push_str(&format!("&service={}", seg(component)));
   }
-  attach(connect(c, &path, false).await?, None).await
+  attach(connect(c, &path).await?, None).await
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<
   tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
 
-/// 仅宿主机把可重试的连接故障交给重连循环。拒绝重试以 HTTP 状态为准。
+enum HandshakeError {
+  Http(u16, ApiError),
+  Network(ApiError),
+  Other(CliError),
+}
+
+impl HandshakeError {
+  fn retryable(&self) -> bool {
+    match self {
+      Self::Network(_) => true,
+      Self::Http(status, e) => {
+        matches!(*status, 408 | 429 | 500..=599)
+          || matches!(
+            e.code,
+            ErrorCode::AgentOffline | ErrorCode::Busy
+          )
+      }
+      Self::Other(_) => false,
+    }
+  }
+}
+
+impl From<HandshakeError> for CliError {
+  fn from(error: HandshakeError) -> Self {
+    match error {
+      HandshakeError::Http(_, e) | HandshakeError::Network(e) => {
+        e.into()
+      }
+      HandshakeError::Other(e) => e,
+    }
+  }
+}
+
 async fn connect(
   c: &Client,
   path: &str,
-  host: bool,
-) -> CliResult<Option<Ws>> {
-  let request = c.ws_request(path)?;
+) -> Result<Ws, HandshakeError> {
+  let request = c.ws_request(path).map_err(HandshakeError::Other)?;
   match time::timeout(
     CONNECT_TIMEOUT,
     tokio_tungstenite::connect_async(request),
   )
   .await
   {
-    Ok(Ok((ws, _))) => Ok(Some(ws)),
+    Ok(Ok((ws, _))) => Ok(ws),
     Ok(Err(Error::Http(resp))) => {
       let status = resp.status().as_u16();
-      if host && !matches!(status, 401 | 403 | 404) {
-        return Ok(None);
-      }
-      Err(
-        rejected(status, resp.body().as_deref().unwrap_or_default())
-          .into(),
-      )
+      Err(HandshakeError::Http(
+        status,
+        rejected(status, resp.body().as_deref().unwrap_or_default()),
+      ))
     }
-    _ if host => Ok(None),
-    Err(_) => {
-      Err(ApiError::new(ErrorCode::Timeout, "连接终端超时").into())
-    }
-    Ok(Err(err)) => {
-      Err(ApiError::invalid(format!("连接终端失败：{err}")).into())
-    }
+    Err(_) => Err(HandshakeError::Network(
+      ApiError::new(ErrorCode::Timeout, "连接终端超时")
+        .with_hint("请检查本机网络和控制面是否可用，再重新连接"),
+    )),
+    // 加密通道连不上控制面时会关闭本机 TCP 连接，可能只读到 EOF。
+    Ok(Err(
+      err @ (Error::Io(_)
+      | Error::ConnectionClosed
+      | Error::Tls(_)
+      | Error::Protocol(
+        ProtocolError::HandshakeIncomplete
+        | ProtocolError::ResetWithoutClosingHandshake,
+      )),
+    )) => Err(HandshakeError::Network(c.connection_error(err))),
+    Ok(Err(err)) => Err(HandshakeError::Other(
+      ApiError::invalid(format!("连接终端失败：{err}"))
+        .with_hint("请检查控制面地址和 WebSocket 配置")
+        .into(),
+    )),
   }
 }
 
 /// 握手被拒时响应体可能没有读全，解析不了就按状态码给出错误。
 fn rejected(status: u16, body: &[u8]) -> ApiError {
-  serde_json::from_slice(body).unwrap_or_else(|_| {
+  let mut error = serde_json::from_slice(body).unwrap_or_else(|_| {
     let code = match status {
       401 => ErrorCode::Unauthorized,
       403 => ErrorCode::Forbidden,
       404 => ErrorCode::NotFound,
+      409 => ErrorCode::Conflict,
       _ => ErrorCode::InvalidInput,
     };
     ApiError::new(
       code,
       format!("控制面拒绝打开终端（HTTP {status}）"),
     )
-  })
+  });
+  if error.hint.is_none() {
+    error.hint = Some("请检查控制面地址、登录权限和终端设置".into());
+  }
+  error
 }
 
 async fn attach(
-  mut ws: Option<Ws>,
-  host: Option<(&Client, &str, &str)>,
+  mut ws: Ws,
+  mut host: Option<Host<'_>>,
 ) -> CliResult<()> {
   let mut interrupt = unix::signal(SignalKind::interrupt())
     .map_err(anyhow::Error::from)?;
@@ -478,23 +563,16 @@ async fn attach(
   let input = unsafe { AsyncFd::register(terminal) }
     .map_err(anyhow::Error::from)?;
   let session = async {
-    let mut first = true;
     loop {
-      if let Some(socket) = ws.take() {
-        if first && let Some((_, _, server)) = host {
-          let _ = remember(server);
-        }
-        first = false;
-        match pump(socket, &input, host.is_some()).await? {
-          Some(0) => return Ok(()),
-          Some(code) => return Err(CliError::Exit(code)),
-          None => {}
-        }
+      match pump(ws, &input, host.as_mut()).await? {
+        Some(0) => return Ok(()),
+        Some(code) => return Err(CliError::Exit(code)),
+        None => {}
       }
-      let Some((c, path, _)) = host else {
+      let Some(host) = host.as_mut() else {
         return Err(disconnected());
       };
-      ws = Some(reconnect(c, path, &input).await?);
+      ws = reconnect(host, &input).await?;
     }
   };
   tokio::select! {
@@ -549,20 +627,60 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
 
-/// 只有 WebSocket 断线返回 None。本地读写失败、远端退出和错误文本都直接结束。
+async fn discard_input(input: &AsyncFd<Terminal>) -> CliError {
+  let mut bytes = [0u8; 8192];
+  loop {
+    match read_input(input, &mut bytes).await {
+      Ok(got) if bytes[..got].contains(&3) => {
+        return CliError::Exit(130);
+      }
+      Ok(_) => {}
+      Err(e) => return e,
+    }
+  }
+}
+
+async fn restart_close(
+  ws: &mut Ws,
+  input: &AsyncFd<Terminal>,
+  retry_until: Option<Instant>,
+) -> CliResult<bool> {
+  let until = Instant::now() + Duration::from_secs(2);
+  let until = retry_until.map_or(until, |end| end.min(until));
+  let wait = async {
+    while let Some(Ok(frame)) = ws.next().await {
+      if let Message::Close(close) = frame {
+        return close.is_some_and(|f| f.code == CloseCode::Restart);
+      }
+    }
+    false
+  };
+  tokio::select! {
+    error = discard_input(input) => Err(error),
+    restart = wait => Ok(restart),
+    _ = time::sleep_until(until) => Ok(false),
+  }
+}
+
+/// 返回 None 表示断线。终端退出、不可重试的错误和本机读写失败直接结束。
 async fn pump(
   mut ws: Ws,
   input: &AsyncFd<Terminal>,
-  host: bool,
+  mut host: Option<&mut Host<'_>>,
 ) -> CliResult<Option<i32>> {
+  let is_host = host.is_some();
   let mut resized = unix::signal(SignalKind::window_change())
     .map_err(anyhow::Error::from)?;
   let mut bytes = [0u8; 8192];
   let mut started = false;
   let mut ping = time::interval_at(Instant::now() + PING, PING);
   ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-  let mut deadline = Instant::now() + IDLE;
+  let mut idle = Instant::now() + IDLE;
   loop {
+    let deadline = host
+      .as_ref()
+      .and_then(|h| h.retry_until)
+      .map_or(idle, |end| end.min(idle));
     let message = tokio::select! {
       got = read_input(input, &mut bytes) => {
         let got = got?;
@@ -572,21 +690,37 @@ async fn pump(
         Message::binary(bytes[..got].to_vec())
       }
       _ = resized.recv() => resize(),
-      _ = ping.tick(), if host => Message::Ping(Default::default()),
-      _ = time::sleep_until(deadline), if host => return Ok(None),
+      _ = ping.tick(), if is_host => Message::Ping(Default::default()),
+      _ = time::sleep_until(deadline), if is_host => return Ok(None),
       frame = ws.next() => {
-        deadline = Instant::now() + IDLE;
+        idle = Instant::now() + IDLE;
         match frame {
           Some(Ok(Message::Binary(bytes))) => {
-            started = true;
+            if !started && !bytes.is_empty() {
+              started = true;
+              // 握手和心跳只说明连接还在，收到终端输出才算接回。
+              if let Some(h) = host.as_mut() {
+                h.retry_until = None;
+                h.delay = Duration::from_secs(1);
+              }
+            }
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(&bytes).and_then(|()| stdout.flush()).map_err(anyhow::Error::from)?;
           }
           Some(Ok(Message::Text(line))) => {
-            return exit_status(&line).map(Some).ok_or_else(|| ApiError::invalid(line.trim()).into());
+            if let Some(code) = exit_status(&line) {
+              return Ok(Some(code));
+            }
+            if let Some(h) = host.as_ref()
+              && line.trim().starts_with("[终端出错")
+              && restart_close(&mut ws, input, h.retry_until).await?
+            {
+              return Ok(None);
+            }
+            return Err(ApiError::invalid(line.trim()).into());
           }
           None | Some(Ok(Message::Close(_))) => return Ok(None),
-          Some(Err(error)) if !host => return Err(anyhow::Error::from(error).into()),
+          Some(Err(error)) if !is_host => return Err(anyhow::Error::from(error).into()),
           Some(Err(_)) => return Ok(None),
           _ => {}
         }
@@ -594,10 +728,10 @@ async fn pump(
       }
     };
     let until = Instant::now() + WRITE_TIMEOUT;
-    let until = if host { until.min(deadline) } else { until };
+    let until = if is_host { until.min(deadline) } else { until };
     match time::timeout_at(until, ws.send(message)).await {
       Ok(Ok(())) => {}
-      _ if host => return Ok(None),
+      _ if is_host => return Ok(None),
       Ok(Err(error)) => {
         return Err(anyhow::Error::from(error).into());
       }
@@ -611,50 +745,50 @@ async fn pump(
 }
 
 async fn reconnect(
-  c: &Client,
-  path: &str,
+  host: &mut Host<'_>,
   input: &AsyncFd<Terminal>,
 ) -> CliResult<Ws> {
+  let until = *host
+    .retry_until
+    .get_or_insert_with(|| Instant::now() + Duration::from_secs(600));
   let retry = async {
-    let mut delay = 1;
     loop {
-      eprint!("\r\x1b[2K终端断线，{delay} 秒后重连，按 Ctrl-C 退出");
-      time::sleep(Duration::from_secs(delay)).await;
-      delay = (delay * 2).min(15);
+      let delay = host.delay;
+      eprint!(
+        "\r\x1b[2K终端断线，{} 秒后重连，按 Ctrl-C 退出",
+        delay.as_secs()
+      );
+      time::sleep(delay).await;
+      host.delay = (delay * 2).min(Duration::from_secs(15));
       eprint!("\r\x1b[2K正在重连，按 Ctrl-C 退出");
-      if let Some(mut ws) = connect(c, path, true).await?
-        && matches!(
-          time::timeout(WRITE_TIMEOUT, ws.send(resize())).await,
-          Ok(Ok(()))
-        )
-      {
+      let mut ws = match host.connect().await {
+        Ok(ws) => ws,
+        Err(e) if e.retryable() => continue,
+        Err(e) => return Err(CliError::from(e)),
+      };
+      if matches!(
+        time::timeout(WRITE_TIMEOUT, ws.send(resize())).await,
+        Ok(Ok(()))
+      ) {
         return Ok(ws);
       }
     }
   };
-  let mut bytes = [0u8; 8192];
-  let discard = async {
-    loop {
-      let got = read_input(input, &mut bytes).await?;
-      if bytes[..got].contains(&3) {
-        return Err(CliError::Exit(130));
-      }
-    }
-  };
   let result = tokio::select! {
-    result = discard => result,
+    error = discard_input(input) => Err(error),
     result = retry => result,
-    _ = time::sleep(Duration::from_secs(600)) => {
+    _ = time::sleep_until(until) => {
       Err(ApiError::new(ErrorCode::Timeout, "终端断线，重连 10 分钟仍未成功").into())
     }
   };
   eprint!("\r\x1b[2K");
+  let ws = result?;
   // 握手结束时仍在内核缓冲区的按键也不能送到远端。
   check_os(unsafe {
     libc::tcflush(input.as_raw_fd(), libc::TCIFLUSH)
   })
   .map_err(anyhow::Error::from)?;
-  result
+  Ok(ws)
 }
 
 #[test]
@@ -669,6 +803,11 @@ fn shell_uses_browser_authorization_and_parses_terminal_status() {
   );
   assert_eq!(exit_status("\r\n[已退出，退出码 7]\r\n"), Some(7));
   assert_eq!(exit_status("[终端出错]"), None);
+  let conflict = rejected(409, b"");
+  assert_eq!(conflict.code, ErrorCode::Conflict);
+  assert!(!HandshakeError::Http(409, conflict).retryable());
+  let busy = rejected(409, br#"{"code":"Busy","message":"busy"}"#);
+  assert!(HandshakeError::Http(409, busy).retryable());
   // 响应体读不全时，403 仍要能触发改用浏览器。
   assert_eq!(rejected(403, b"{\"code\":").code, ErrorCode::Forbidden);
 }
@@ -724,22 +863,72 @@ async fn reconnect_discards_typing_and_sends_size_before_input() {
     "http://{}",
     listener.local_addr().unwrap()
   ));
+  use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+  const ERROR: &str = "[终端出错：连接断开]";
   let server = async {
-    let (tcp, _) = listener.accept().await.unwrap();
-    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let accept = async || {
+      let (tcp, _) = listener.accept().await.unwrap();
+      tokio_tungstenite::accept_async(tcp).await.unwrap()
+    };
+    let mut ws = accept().await;
+    assert_eq!(ws.next().await.unwrap().unwrap(), resize());
+    ws.send(Message::Pong(Default::default())).await.unwrap();
+    ws.send(Message::text(ERROR)).await.unwrap();
+    ws.close(Some(CloseFrame {
+      code: CloseCode::Restart,
+      reason: "".into(),
+    }))
+    .await
+    .unwrap();
+
+    let mut ws = accept().await;
     assert_eq!(ws.next().await.unwrap().unwrap(), resize());
     assert_eq!(
       ws.next().await.unwrap().unwrap(),
       Message::binary(b"new".to_vec())
     );
+    ws.send(Message::binary(b" ".to_vec())).await.unwrap();
     ws.send(Message::text("[已退出，退出码 0]")).await.unwrap();
+
+    let mut ws = accept().await;
+    ws.send(Message::text(ERROR)).await.unwrap();
+    ws.close(Some(CloseFrame {
+      code: CloseCode::Normal,
+      reason: "".into(),
+    }))
+    .await
+    .unwrap();
   };
   let client = async {
+    let mut host = Host::new(&c, "s1", Some("test"));
+    // 缩短退避，直接注入过期时间，避免测试真实等待。
+    host.delay = Duration::from_nanos(1);
+    let ws = reconnect(&mut host, &input).await.unwrap();
+    let until = host.retry_until.unwrap();
+    assert_eq!(
+      pump(ws, &input, Some(&mut host)).await.unwrap(),
+      None
+    );
     master.write_all(b"old").unwrap();
-    let ws =
-      reconnect(&c, "/terminal?session=s1", &input).await.unwrap();
+    let ws = reconnect(&mut host, &input).await.unwrap();
+    assert_eq!(host.retry_until, Some(until));
+    assert_eq!(host.delay, Duration::from_nanos(4));
     master.write_all(b"new").unwrap();
-    assert_eq!(pump(ws, &input, true).await.unwrap(), Some(0));
+    assert_eq!(
+      pump(ws, &input, Some(&mut host)).await.unwrap(),
+      Some(0)
+    );
+    assert!(host.retry_until.is_none());
+    assert_eq!(host.delay, Duration::from_secs(1));
+
+    let ws = host.connect().await.map_err(CliError::from).unwrap();
+    assert!(matches!(pump(ws, &input, Some(&mut host)).await,
+      Err(CliError::Api(e)) if e.message == ERROR));
+
+    host.retry_until = Some(Instant::now());
+    host.delay = Duration::from_secs(15);
+    assert!(matches!(reconnect(&mut host, &input).await,
+      Err(CliError::Api(e)) if e.code == ErrorCode::Timeout));
   };
   time::timeout(Duration::from_secs(5), async {
     tokio::join!(server, client);

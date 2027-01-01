@@ -16,7 +16,7 @@ use axum::{
   Extension, Json,
   extract::{
     Path, Query, State, WebSocketUpgrade,
-    ws::{Message, WebSocket},
+    ws::{CloseFrame, Message, WebSocket, close_code},
   },
   response::Response,
 };
@@ -326,6 +326,7 @@ async fn session(
       progress_cancel.cancel();
     }
   });
+  let host = matches!(&target, Target::Host(..));
   let call = {
     let state = state.clone();
     let server = server.clone();
@@ -407,20 +408,18 @@ async fn session(
         break;
       }
     }
-    let line = match &result {
+    let (line, close) = match &result {
       Some(Ok(Ok(code))) => {
-        format!("\r\n[已退出，退出码 {code}]\r\n")
+        (format!("\r\n[已退出，退出码 {code}]\r\n"), None)
       }
       Some(Ok(Err(_))) if overflow.load(Ordering::Relaxed) => {
-        "\r\n[终端输出过快，已断开]\r\n".to_string()
+        ("\r\n[终端输出过快，已断开]\r\n".to_string(), None)
       }
-      Some(Ok(Err(e))) => {
-        format!("\r\n[终端出错：{}]\r\n", message(e))
-      }
-      Some(Err(_)) | None => "\r\n[终端出错]\r\n".to_string(),
+      Some(Ok(Err(e))) => terminal_error(host, e),
+      Some(Err(_)) | None => ("\r\n[终端出错]\r\n".to_string(), None),
     };
     let _ = send(&mut socket, Message::Text(line.into())).await;
-    let _ = send(&mut socket, Message::Close(None)).await;
+    let _ = send(&mut socket, Message::Close(close)).await;
   }
   if let Some(audit_id) = audit_id {
     let end = match result {
@@ -463,16 +462,32 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
     .is_ok_and(|result| result.is_ok())
 }
 
-fn message(e: &ApiError) -> String {
-  match &e.hint {
+fn terminal_error(
+  host: bool,
+  e: &ApiError,
+) -> (String, Option<CloseFrame>) {
+  let message = match &e.hint {
     Some(h) => format!("{}（{h}）", e.message),
     None => e.message.clone(),
-  }
+  };
+  // 网页仍显示原错误。宿主机客户端按关闭码判断能否接回，不解析错误原因。
+  let close =
+    (host && e.code == ErrorCode::AgentOffline).then(|| CloseFrame {
+      code: close_code::RESTART,
+      reason: "AgentOffline".into(),
+    });
+  (format!("\r\n[终端出错：{message}]\r\n"), close)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn host_agent_offline_signals_restart() {
+    let (_, close) = terminal_error(true, &crate::hub::offline("s1"));
+    assert_eq!(close.unwrap().code, 1012);
+  }
 
   #[tokio::test]
   async fn service_terminal_writes_and_finishes_shell_log() {
