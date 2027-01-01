@@ -340,6 +340,9 @@ pub struct AgentReport {
   /// 探测到的公网出口 IP。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub public_ip: Option<String>,
+  /// 公网 IP 只是路由器的出口地址，不属于这台机器。旧版本 agent 没有。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub behind_nat: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub egress_info: Option<crate::external::EgressInfo>,
   #[serde(default, skip_serializing_if = "Option::is_none")]

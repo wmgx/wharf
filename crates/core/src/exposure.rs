@@ -77,6 +77,7 @@ fn public_ip<'a>(
       snap
         .agent(server)
         .and_then(|a| a.report.as_ref())
+        .filter(|r| !r.behind_nat)
         .and_then(|r| r.public_ip.as_deref())
     })
 }
@@ -1306,6 +1307,12 @@ fn wharf_public_expected_and_seen_expires_after_two_rounds() {
     assert_eq!(ports[0].family.as_deref(), Some("ipv6"));
   }
   assert!(has_public_reach(&snap, "s1"));
+  let report = snap.agents[0].report.as_mut().unwrap();
+  report.egress_info = None;
+  report.public_ip = Some("203.0.113.1".into());
+  assert!(has_public_reach(&snap, "s1"));
+  snap.agents[0].report.as_mut().unwrap().behind_nat = true;
+  assert!(!has_public_reach(&snap, "s1"));
   let mut seen = BTreeSet::from(["tcp/8080".into()]);
   let mut absent = BTreeMap::new();
   sync_seen("s1", &mut seen, &[], &mut absent, true);
