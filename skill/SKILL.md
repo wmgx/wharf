@@ -45,8 +45,8 @@ wharf server list -q
 ```
 
 - 全局管理员用 `wharf ops account list --json` 查账号，`wharf ops account level <账号>` 查实测权限。免密钥关联时请用户核对账号或项目，在对应的 Cloud Shell 运行打印的命令。省略 `--wait` 只打印命令，加上则每 5 秒检测，最多 10 分钟。删除前先用 `wharf ops account revoke-command <账号>` 获取撤销命令，删除本地账号不会收回云端授权。
-- 阿里云只看用 `wharf ops account connect aliyun --server s1 --wait`。实例匹配成功才保存，默认名为 `aliyun-<账号ID>`。用 `wharf ops account check <账号> --json` 重新核对权限、该地域实例数和匹配服务器，`extra_policies` 列出角色上的额外策略。
-- Google Cloud 关联或升降级用 `wharf ops account connect gcp --server <名> --level read --wait`，默认 read 只看，购机、换 IP 选 manage。关联成功后原名替换同项目旧密钥。旧密钥账号可继续用，勿索取密钥。`wharf server cloud list <账号> --json` 查项目和关联实例，`wharf server cloud options <账号> [--zone <可用区>] --json` 查配置。购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
+- 阿里云只读接入用 `wharf ops account connect aliyun --server s1 --wait`。实例匹配成功才保存，默认名为 `aliyun-<账号ID>`。用 `wharf ops account check <账号> --json` 重新核对权限、该地域实例数和匹配服务器，`extra_policies` 列出角色上的额外策略。
+- Google Cloud 关联或升降级用 `wharf ops account connect gcp --server <名> --level read --wait`，默认 read 只读，购机、换 IP 选 manage。关联成功后原名替换同项目旧密钥。旧密钥账号可继续用，勿索取密钥。`wharf server cloud list <账号> --json` 查项目和关联实例，`wharf server cloud options <账号> [--zone <可用区>] --json` 查配置。购机用 `wharf server cloud create <账号> <名称> --zone <可用区> --machine-type <机型> --subnet <子网>`，换公网 IPv4 用 `wharf server cloud rotate-ip <账号> <实例> --zone <可用区> [--address <空闲静态地址名>]`。先看计划，明确费用和中断影响后再确认。换绑会保留原地址，操作中断后先查云端，避免重复付费。
 
 查列表优先用 `--fields`（隐含 JSON，逐项取字段）、`--page-size`（分页）、`--changed`（只看相对上次的变化）或 `-q`（每行只输出主键，计划和执行只输出 ID，等待静默）。`-q` 与 JSON、筛选字段、分页和游标互斥。
 
