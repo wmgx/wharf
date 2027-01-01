@@ -324,6 +324,7 @@ fn admin_auth() -> crate::auth::Auth {
     perms: std::collections::BTreeSet::from([
       wharf_api_types::view::Perm::Admin,
       wharf_api_types::view::Perm::Apply,
+      wharf_api_types::view::Perm::Confirm,
       wharf_api_types::view::Perm::Read,
     ]),
     expires_at: None,
@@ -404,7 +405,8 @@ async fn start_add_rule(
     wharf_api_types::plan::ApplyRequest {
       plan_id: planned.plan.plan_id.clone(),
       confirm: planned.plan.needs_confirm.clone(),
-      skip_snapshot: false,
+      // 内存库没有数据目录，无法生成热快照。
+      skip_snapshot: true,
       verify_before_dns: None,
       confirm_within_secs: None,
       wait_lock_secs: None,
