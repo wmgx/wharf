@@ -1,14 +1,45 @@
+# 控制面换机、故障恢复和升级回退的双机演练。只在动到相关代码时跑，每天另跑一次兜底。
 name: core-move
 
 on:
-  workflow_call:
+  push:
+    branches: [main]
+    paths: &paths
+      - "crates/core/src/core_move.rs"
+      - "crates/core/src/core_move/**"
+      - "crates/core/src/agent_upgrade.rs"
+      - "crates/core/src/upgrade_guard.rs"
+      - "crates/core/src/rollback.rs"
+      - "crates/core/src/db_snapshot.rs"
+      - "crates/core/src/db_snapshot/**"
+      - "crates/core/src/hub.rs"
+      - "crates/core/src/hub/**"
+      - "crates/core/src/main.rs"
+      - "crates/agent/src/upgrade.rs"
+      - "crates/agent/src/core_move.rs"
+      - "crates/agent/src/core_probe.rs"
+      - "crates/agent/src/conn.rs"
+      - "crates/agent/src/main.rs"
+      - "crates/agent/src/ops/core_move.rs"
+      - "crates/cli/src/core_move.rs"
+      - "crates/api-types/src/agent.rs"
+      - "scripts/e2e*.sh"
+      - "Dockerfile*"
+      - "deploy/**"
+      - "Cargo.lock"
+      - ".github/workflows/core-move.yml"
+  pull_request:
+    paths: *paths
+  # 名单外的改动也可能影响换机，每天北京时间 4 点用 main 完整跑一次。
+  schedule:
+    - cron: "0 20 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: core-move-${{ github.ref }}
+  group: core-move-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
