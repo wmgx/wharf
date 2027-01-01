@@ -117,7 +117,7 @@ pub(super) async fn plan(
         .map(str::to_owned)
     })
     .collect();
-  let mut plan = planner::make_plan_full(
+  let mut plan = planner::make_plan_full_exempt(
     state,
     PlanRequest {
       changes,

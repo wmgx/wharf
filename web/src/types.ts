@@ -505,6 +505,7 @@ export interface Plan {
   can_arm?: boolean;
   require_armed?: boolean;
   preflight?: Gen.PreflightFinding[];
+  preflight_exempt?: boolean;
   preflight_timed_out?: boolean;
 }
 

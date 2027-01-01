@@ -233,9 +233,7 @@ async fn make_batch_plan(
   }
   let mut runtime = BTreeSet::new();
   let mut resolved_observations = Vec::new();
-  let mut resolved_timed_out = false;
-  let preflight_deadline = tokio::time::Instant::now()
-    + crate::plan_preflight::DEFAULT_TIMEOUT;
+  let mut unpinned_image_blocker = false;
   if action == ServiceActionKind::Update {
     desired.apply_changes(&refresh_changes)?;
     let refresh = refresh_changes
@@ -247,23 +245,20 @@ async fn make_batch_plan(
         _ => None,
       })
       .collect();
-    let resolved = crate::pins::resolve_with_budget(
+    let resolved = crate::pins::resolve_for_plan(
       state,
       &snap,
       &mut desired,
       &refresh,
       false,
       Some(&active),
-      crate::plan_preflight::DEFAULT_TIMEOUT
-        .mul_f32(0.7)
-        .max(Duration::from_millis(1)),
-      crate::plan_preflight::MAX_CONCURRENCY,
+      true,
     )
     .await?;
     b.image_ids = resolved.image_ids;
     b.warnings.extend(resolved.warnings);
     resolved_observations = resolved.observations;
-    resolved_timed_out = resolved.timed_out;
+    unpinned_image_blocker = !resolved.unpinned_blockers.is_empty();
     crate::pins::resolve_commits(
       state,
       &snap,
@@ -419,12 +414,12 @@ async fn make_batch_plan(
     &b.steps,
     &b.items,
     &resolved_observations,
-    resolved_timed_out,
-    preflight_deadline,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await;
   b.preflight = preflight.findings;
   b.preflight_timed_out = preflight.timed_out;
+  b.unpinned_image_blocker = unpinned_image_blocker;
   b.service_targets = Some(targets.iter().cloned().collect());
   let mut planned = finish_plan(
     &snap,

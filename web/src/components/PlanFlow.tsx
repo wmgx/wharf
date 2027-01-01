@@ -248,7 +248,7 @@ export function PlanFlow({
     hasActiveArmed,
   );
   const allConfirmed = needs.every((a) => confirmed.has(a));
-  const hasPreflightBlockers = (plan?.preflight ?? []).some((f) => f.level === "will_fail");
+  const hasPreflightBlockers = !plan?.preflight_exempt && (plan?.preflight ?? []).some((f) => f.level === "will_fail");
   const applyLocked = uncertainPlanId !== null && uncertainPlanId === plan?.plan_id;
 
   const apply = async () => {
@@ -475,7 +475,7 @@ export function PlanFlow({
               {undoPlanId || changes?.length === 0 ? "返回执行记录" : "返回修改"}
             </Button>
           )}
-          {!!error && !applyLocked && !preparedPlan && (
+          {(!!error || hasPreflightBlockers) && !applyLocked && !preparedPlan && (
             <Button variant={plan ? "outline" : "default"} disabled={applying} onClick={() => requestPlan(noteText.trim() || undefined)}>
               {plan ? "重新规划" : "重试生成计划"}
             </Button>
@@ -905,7 +905,7 @@ const PREFLIGHT_CHECK: Record<string, string> = {
 function PreflightFindings({ plan }: { plan: Plan }) {
   const items = plan.preflight ?? [];
   if (!items.length && !plan.preflight_timed_out) return null;
-  const blocked = items.some((f) => f.level === "will_fail");
+  const blocked = !plan.preflight_exempt && items.some((f) => f.level === "will_fail");
   return (
     <div className={cn("rounded-lg border p-3 text-xs space-y-2", blocked ? "border-destructive/40 bg-destructive/5" : "border-border bg-card")}>
       <div className="flex items-center justify-between gap-2 font-medium">

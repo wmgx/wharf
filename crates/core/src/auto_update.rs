@@ -96,6 +96,23 @@ fn safe_plan(plan: &Plan, name: &str) -> Result<(), String> {
   if plan.items.is_empty() {
     return Err("没有要更新的内容".into());
   }
+  if plan.has_preflight_blockers() {
+    let summary = plan
+      .preflight
+      .iter()
+      .filter(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      })
+      .take(3)
+      .map(|item| item.message.as_str())
+      .collect::<Vec<_>>()
+      .join("；");
+    return Err(if summary.is_empty() {
+      "计划空跑校验发现确定会失败的问题，已跳过自动更新".into()
+    } else {
+      format!("计划空跑校验阻断自动更新：{summary}")
+    });
+  }
   let address = format!("service/{name}");
   let other: BTreeSet<&str> = plan
     .items
@@ -817,6 +834,16 @@ async fn execute(
     drop(write_guard);
     match start {
       Ok(run) => break run,
+      Err(e)
+        if e.code == ErrorCode::Conflict
+          && e
+            .details
+            .as_ref()
+            .and_then(|d| d.get("preflight"))
+            .is_some() =>
+      {
+        return Ok(ExecOutcome::Skipped(e.message));
+      }
       Err(e)
         if matches!(
           e.code,
@@ -1725,5 +1752,165 @@ mod tests {
     clear_failed(&state, "app").await;
     let snap_cleared = snapshot::load(&state.db).await.unwrap();
     assert!(issues(&snap_cleared).is_empty());
+  }
+
+  #[tokio::test]
+  async fn auto_update_skips_without_backup_or_retry_on_will_fail() {
+    use serde_json::json;
+    use std::sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    };
+    use wharf_api_types::{
+      agent::{AgentOp, Disk, Listen, PlanPreflightResult},
+      view::ImageVersionCheck,
+    };
+
+    let state = crate::rules::tests::test_state();
+    let d1 = format!("sha256:{}", "1".repeat(64));
+    let d2 = format!("sha256:{}", "2".repeat(64));
+    let spec = json!({
+      "server": "s1",
+      "source": { "image": "fixture:1.0.0" },
+      "ports": [{ "name": "http", "container": 80, "host": 20089 }],
+      "auto_update": true,
+      "auto_update_backup": true,
+    });
+    let meta = json!({
+      "instance_id": "svc_app",
+      "host_ports": { "http": 20089 },
+      "pins": { "fixture:1.0.0": &d1 },
+    });
+    state
+      .db
+      .call({
+        let spec = spec.clone();
+        let meta = meta.clone();
+        move |c| {
+          c.execute(
+            "INSERT INTO resources VALUES ('server','s1','{}','{}',1,0,0)",
+            [],
+          )
+          .map_err(db::sql_err)?;
+          c.execute(
+            "INSERT INTO resources VALUES ('service','app',?1,?2,1,0,0)",
+            rusqlite::params![spec.to_string(), meta.to_string()],
+          )
+          .map_err(db::sql_err)?;
+          c.execute(
+            "INSERT INTO deployments (service,server,run_id,hash,compose,images,created_at,instance_id) VALUES ('app','s1','r0','h0','','[]',1,'svc_app')",
+            [],
+          )
+          .map_err(db::sql_err)?;
+          Ok(())
+        }
+      })
+      .await
+      .unwrap();
+
+    let snap = snapshot::load(&state.db).await.unwrap();
+    let preflight_calls = Arc::new(AtomicUsize::new(0));
+    let pf_clone = preflight_calls.clone();
+    let d2_mock = d2.clone();
+    state.hub.mock_agent("s1", false, move |op| match op {
+      AgentOp::ProjectStatus { .. } => Ok(json!([{
+        "project": "app",
+        "hash": "old-hash",
+        "containers": [{"service": "app", "name": "app-1", "state": "running"}]
+      }])),
+      AgentOp::ResolveImages(req) => Ok(json!(
+        req
+          .images
+          .iter()
+          .map(|image| json!({
+            "image": image,
+            "digest": &d2_mock,
+            "config": &d2_mock,
+            "platforms": ["linux/amd64"],
+            "host_platform": "linux/amd64"
+          }))
+          .collect::<Vec<_>>()
+      )),
+      AgentOp::PlanPreflight(_) => {
+        pf_clone.fetch_add(1, Ordering::Relaxed);
+        Ok(
+          serde_json::to_value(PlanPreflightResult {
+            listens: Some(vec![Listen {
+              proto: "tcp".into(),
+              addr: "0.0.0.0".into(),
+              port: 20089,
+              process: "other".into(),
+              container: None,
+              project: None,
+              unit: None,
+            }]),
+            ports_error: None,
+            disk: Some(Disk {
+              total: 40 << 30,
+              free: 20 << 30,
+            }),
+            docker_disk: None,
+            mounts: vec![],
+            compose: vec![],
+          })
+          .unwrap(),
+        )
+      }
+      AgentOp::ProjectUp(_) => {
+        panic!("空跑校验阻断时不得启动部署")
+      }
+      other => panic!("意外的 agent 请求：{other:?}"),
+    });
+    state.hub.enable_mock_plan_preflight("s1");
+
+    let check = VersionCheck {
+      images: BTreeMap::from([(
+        "fixture:1.0.0".into(),
+        ImageVersionCheck {
+          newer: true,
+          latest: Some(d2.clone()),
+          error: None,
+        },
+      )]),
+      at: Utc::now(),
+      newer: true,
+      latest: Some(d2),
+      error: None,
+      tags: vec![],
+      newer_images: vec!["fixture:1.0.0".into()],
+    };
+
+    let res = process_service(
+      &state,
+      &snap.world.services["app"],
+      "app",
+      &check,
+      false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "skipped");
+    assert!(
+      res
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("20089") && r.contains("阻断")),
+      "应记录真实阻断原因：{:?}",
+      res.reason
+    );
+    assert_eq!(
+      preflight_calls.load(Ordering::Relaxed),
+      1,
+      "遇到 will_fail 应直接跳过，不得进入重试循环"
+    );
+    let runs_count: i64 = state
+      .db
+      .call(|c| {
+        c.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+          .map_err(db::sql_err)
+      })
+      .await
+      .unwrap();
+    assert_eq!(runs_count, 0, "阻断时不得启动更新前备份或部署任务");
   }
 }

@@ -488,6 +488,9 @@ pub struct Plan {
   /// 计划空跑校验结果（会失败、可能失败、未检查）。旧计划没有。
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub preflight: Vec<PreflightFinding>,
+  /// 本计划是否免受空跑校验一般性阻断（如撤销、自动回滚、紧急关门；未固定镜像版本仍阻断）。
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub preflight_exempt: bool,
   /// 空跑校验是否达到总超时而提前返回已完成部分。
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub preflight_timed_out: bool,
@@ -619,12 +622,13 @@ impl Plan {
     self.items.is_empty()
   }
 
-  /// 计划空跑校验中是否存在确定会失败的阻断项。
+  /// 计划空跑校验中是否存在会阻止本次执行的确定失败项。
   pub fn has_preflight_blockers(&self) -> bool {
-    self
-      .preflight
-      .iter()
-      .any(|item| item.level == PreflightLevel::WillFail)
+    !self.preflight_exempt
+      && self
+        .preflight
+        .iter()
+        .any(|item| item.level == PreflightLevel::WillFail)
   }
 }
 

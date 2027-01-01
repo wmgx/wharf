@@ -108,6 +108,7 @@ pub(crate) async fn make_plan_for_service(
     Some(BTreeSet::from([service.to_string()])),
     false,
     true,
+    false,
     crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
@@ -123,6 +124,7 @@ pub(crate) async fn pending_plan(
     false,
     true,
     None,
+    false,
     false,
     false,
     crate::plan_preflight::DEFAULT_TIMEOUT,
@@ -216,6 +218,7 @@ pub(crate) async fn make_plan_inner(
     None,
     false,
     true,
+    false,
     crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await?;
@@ -239,6 +242,7 @@ pub(crate) async fn make_plan_with_preflight_timeout(
     None,
     false,
     true,
+    false,
     preflight_timeout,
   )
   .await
@@ -260,6 +264,29 @@ pub(crate) async fn make_plan_full(
     None,
     true,
     true,
+    false,
+    crate::plan_preflight::DEFAULT_TIMEOUT,
+  )
+  .await
+}
+
+pub(crate) async fn make_plan_full_exempt(
+  state: &AppState,
+  req: PlanRequest,
+  snap: Snapshot,
+  check_migrated_images: bool,
+  admin: bool,
+) -> Result<Planned, ApiError> {
+  make_plan_scoped(
+    state,
+    req,
+    snap,
+    check_migrated_images,
+    admin,
+    None,
+    true,
+    true,
+    true,
     crate::plan_preflight::DEFAULT_TIMEOUT,
   )
   .await
@@ -275,6 +302,7 @@ async fn make_plan_scoped(
   service_targets: Option<BTreeSet<String>>,
   full_baseline: bool,
   run_preflight: bool,
+  preflight_exempt: bool,
   preflight_timeout: Duration,
 ) -> Result<Planned, ApiError> {
   if req.service_action.is_some() {
@@ -792,23 +820,18 @@ async fn make_plan_scoped(
     } else {
       None
     };
-  let preflight_deadline =
-    tokio::time::Instant::now() + preflight_timeout;
-  let pins_budget =
-    preflight_timeout.mul_f32(0.7).max(Duration::from_millis(1));
-  let resolved = crate::pins::resolve_with_budget(
+  let resolved = crate::pins::resolve_for_plan(
     state,
     &snap,
     &mut desired,
     &refresh,
     check_migrated_images,
     resolve_targets.as_ref(),
-    pins_budget,
-    crate::plan_preflight::MAX_CONCURRENCY,
+    run_preflight,
   )
   .await?;
   let resolved_observations = resolved.observations;
-  let resolved_timed_out = resolved.timed_out;
+  let unpinned_image_blocker = !resolved.unpinned_blockers.is_empty();
   warnings.extend(resolved.warnings);
   for name in &refresh {
     if let Some(why) = desired
@@ -1492,12 +1515,14 @@ async fn make_plan_scoped(
       &b.steps,
       &b.items,
       &resolved_observations,
-      resolved_timed_out,
-      preflight_deadline,
+      preflight_timeout,
     )
     .await;
     b.preflight = preflight.findings;
     b.preflight_timed_out = preflight.timed_out;
+    b.unpinned_image_blocker = unpinned_image_blocker;
+    b.preflight_exempt = (preflight_exempt || req.undo_of.is_some())
+      && !unpinned_image_blocker;
     mark("空跑校验");
   }
   tracing::info!(
@@ -1595,9 +1620,13 @@ pub(crate) fn finish_plan(
   }
   needs_confirm.sort();
   needs_confirm.dedup();
-  let has_preflight_blockers = b.preflight.iter().any(|item| {
-    item.level == wharf_api_types::plan::PreflightLevel::WillFail
-  });
+  let preflight_exempt =
+    b.preflight_exempt && !b.unpinned_image_blocker;
+  let has_preflight_blockers = b.unpinned_image_blocker
+    || (!preflight_exempt
+      && b.preflight.iter().any(|item| {
+        item.level == wharf_api_types::plan::PreflightLevel::WillFail
+      }));
   let suggest = if b.items.is_empty() || has_preflight_blockers {
     vec![]
   } else {
@@ -1719,11 +1748,13 @@ pub(crate) fn finish_plan(
     can_arm,
     require_armed,
     preflight: b.preflight,
+    preflight_exempt,
     preflight_timed_out: b.preflight_timed_out,
   };
   Planned {
     undo_of: None,
     force_remove: b.force_remove,
+    unpinned_image_blocker: b.unpinned_image_blocker,
     plan,
     base_instances,
     baseline_scope,
@@ -2053,6 +2084,9 @@ pub(crate) fn save_in(
   }
   if let Some(removal) = &planned.force_remove {
     body["force_remove"] = json!(removal);
+  }
+  if planned.unpinned_image_blocker {
+    body["unpinned_image_blocker"] = json!(true);
   }
   body["base_instances"] = json!(&planned.base_instances);
   if let Some(scope) = &planned.baseline_scope {

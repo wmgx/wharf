@@ -56,6 +56,7 @@ fn test_plan(address: &str, impact: Impact) -> Plan {
     can_arm: false,
     require_armed: false,
     preflight: vec![],
+    preflight_exempt: false,
     preflight_timed_out: false,
   }
 }
@@ -139,6 +140,7 @@ async fn apply_snapshot_failure_is_atomic_and_admin_skip_is_audited()
   let mut planned = Planned {
     undo_of: None,
     force_remove: None,
+    unpinned_image_blocker: false,
     baseline_scope: None,
     plan,
     base_instances: Default::default(),

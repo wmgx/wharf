@@ -3415,6 +3415,10 @@ export interface Plan {
    */
   preflight?: PreflightFinding[];
   /**
+   * 本计划是否免受空跑校验一般性阻断（如撤销、自动回滚、紧急关门；未固定镜像版本仍阻断）。
+   */
+  preflight_exempt?: boolean;
+  /**
    * 空跑校验是否达到总超时而提前返回已完成部分。
    */
   preflight_timed_out?: boolean;

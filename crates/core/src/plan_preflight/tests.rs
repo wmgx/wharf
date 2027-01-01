@@ -12,8 +12,7 @@ use wharf_api_types::{
   ErrorCode,
   agent::{
     AgentOp, Disk, Listen, PlanPreflightResult,
-    PreflightComposeResult, PreflightMountKind, PreflightMountResult,
-    PreflightMountState,
+    PreflightComposeResult, PullPolicy,
   },
   plan::{
     ApplyRequest, PlanRequest, PreflightCheck, PreflightLevel,
@@ -23,14 +22,10 @@ use wharf_api_types::{
   view::Perm,
 };
 
-use super::eval::{
-  addrs_conflict, classify_image_error, evaluate_disk,
-  evaluate_mounts, platform_matches,
-};
-use super::targets::compose_published_ports;
+use super::eval::classify_image_error;
 use crate::{db, planner, snapshot, state::AppState};
 
-async fn seed_server(state: &AppState, name: &str) {
+pub(super) async fn seed_server(state: &AppState, name: &str) {
   let server = name.to_string();
   state
     .db
@@ -46,7 +41,7 @@ async fn seed_server(state: &AppState, name: &str) {
     .unwrap();
 }
 
-fn image_service(
+pub(super) fn image_service(
   server: &str,
   image: &str,
   host_port: Option<u16>,
@@ -62,7 +57,10 @@ fn image_service(
   serde_json::from_value(spec).unwrap()
 }
 
-fn upsert_service(name: &str, spec: ServiceSpec) -> PlanRequest {
+pub(super) fn upsert_service(
+  name: &str,
+  spec: ServiceSpec,
+) -> PlanRequest {
   PlanRequest {
     changes: vec![Change::UpsertService {
       name: name.into(),
@@ -77,7 +75,7 @@ fn upsert_service(name: &str, spec: ServiceSpec) -> PlanRequest {
   }
 }
 
-fn ok_preflight() -> serde_json::Value {
+pub(super) fn ok_preflight() -> serde_json::Value {
   serde_json::to_value(PlanPreflightResult {
     listens: Some(vec![]),
     ports_error: None,
@@ -92,11 +90,11 @@ fn ok_preflight() -> serde_json::Value {
   .unwrap()
 }
 
-fn all_perms() -> BTreeSet<Perm> {
+pub(super) fn all_perms() -> BTreeSet<Perm> {
   Perm::ALL.into_iter().collect()
 }
 
-async fn try_apply(
+pub(super) async fn try_apply(
   state: &Arc<AppState>,
   planned: &planner::Planned,
 ) -> Result<
@@ -120,7 +118,10 @@ async fn try_apply(
   .await
 }
 
-async fn wait_run(state: &AppState, run_id: &str) -> RunStatus {
+pub(super) async fn wait_run(
+  state: &AppState,
+  run_id: &str,
+) -> RunStatus {
   tokio::time::timeout(Duration::from_secs(5), async {
     while state.runs.is_active(run_id) {
       tokio::time::sleep(Duration::from_millis(10)).await;
@@ -145,7 +146,7 @@ async fn tag_not_found_marks_will_fail_and_blocks_apply() {
         .map(|image| json!({
           "image": image,
           "host_platform": "linux/amd64",
-          "error": "registry-1.docker.io：HTTP 404 Not Found"
+          "error": "registry-1.docker.io：HTTP 404 Not Found (manifest unknown)"
         }))
         .collect::<Vec<_>>()
     )),
@@ -164,13 +165,14 @@ async fn tag_not_found_marks_will_fail_and_blocks_apply() {
   .await
   .unwrap();
 
+  assert!(planned.unpinned_image_blocker);
   assert!(planned.plan.has_preflight_blockers());
   assert!(planned.plan.suggest.is_empty());
   assert!(planned.plan.preflight.iter().any(|f| {
     f.address == "service/app"
       && f.check == PreflightCheck::Image
       && f.level == PreflightLevel::WillFail
-      && f.message.contains("404")
+      && f.message.contains("manifest unknown")
   }));
 
   let err = try_apply(&state, &planned).await.unwrap_err();
@@ -325,7 +327,7 @@ async fn host_port_occupied_marks_will_fail_and_ignores_self_project()
   );
 }
 
-/// 验收 4：仓库超时（与 429 限流）-> 仅可能失败警告，不阻断 plan 和 apply。
+/// 验收 4：Compose 镜像仓库超时（与 429 限流）-> 仅可能失败警告，不阻断 plan 和 apply。
 #[tokio::test]
 async fn registry_timeout_and_rate_limit_warn_without_blocking_apply()
 {
@@ -346,19 +348,24 @@ async fn registry_timeout_and_rate_limit_warn_without_blocking_apply()
     )),
     AgentOp::PlanPreflight(_) => Ok(ok_preflight()),
     AgentOp::ProjectUp(_) => Ok(json!({
-      "containers": [{"service": "app", "name": "app-1", "state": "running"}],
+      "containers": [{"service": "web", "name": "app-web-1", "state": "running"}],
       "images": []
     })),
     other => panic!("意外的 agent 请求：{other:?}"),
   });
   state.hub.enable_mock_plan_preflight("s1");
 
-  let planned = planner::make_plan(
-    &state,
-    upsert_service("app", image_service("s1", "nginx:1", None)),
-  )
-  .await
+  let compose_spec: ServiceSpec = serde_json::from_value(json!({
+    "server": "s1",
+    "source": {
+      "compose": { "content": "services:\n  web:\n    image: nginx:1\n" }
+    }
+  }))
   .unwrap();
+  let planned =
+    planner::make_plan(&state, upsert_service("app", compose_spec))
+      .await
+      .unwrap();
 
   assert!(!planned.plan.has_preflight_blockers());
   assert!(!planned.plan.suggest.is_empty());
@@ -377,7 +384,9 @@ async fn registry_timeout_and_rate_limit_warn_without_blocking_apply()
 
   // 429 限流同样归类为可能失败，绝不阻断。
   let (level, _, _) = classify_image_error(
+    "nginx:1",
     "mirror.example：连接失败；registry-1.docker.io：HTTP 429 Too Many Requests",
+    Some(&PullPolicy::default()),
   );
   assert_eq!(level, PreflightLevel::MayFail);
 }
@@ -475,6 +484,11 @@ async fn zero_change_plan_sends_no_external_preflight_requests() {
           ],
         )
         .map_err(db::sql_err)?;
+        c.execute(
+          "INSERT INTO deployments (service,server,run_id,hash,compose,images,created_at,instance_id) VALUES ('app','s1','r0','h0','','[]',1,'svc_app')",
+          [],
+        )
+        .map_err(db::sql_err)?;
         Ok(())
       }
     })
@@ -561,7 +575,9 @@ async fn overall_timeout_returns_completed_servers_and_redacts_secrets()
           compose: vec![PreflightComposeResult {
             address: "service/fast".into(),
             ok: false,
-            error: Some(format!("bad key near {secret_val}")),
+            error: Some(format!(
+              "services.web Additional property bad_key near {secret_val}"
+            )),
           }],
         })
         .unwrap(),
@@ -661,124 +677,4 @@ async fn overall_timeout_returns_completed_servers_and_redacts_secrets()
       && f.level == PreflightLevel::Unchecked
       && f.message.contains("超时")
   }));
-}
-
-#[test]
-fn pure_evaluators_cover_disk_mounts_ports_and_arch() {
-  // 磁盘：低于 512 MiB 会失败；低于 2 GiB 可能失败；充足时通过
-  let low_hard = evaluate_disk(
-    "s1",
-    false,
-    Some(Disk {
-      total: 20 << 30,
-      free: 200 << 20,
-    }),
-    None,
-    "无",
-  );
-  assert_eq!(low_hard.len(), 1);
-  assert_eq!(low_hard[0].level, PreflightLevel::WillFail);
-
-  let low_warn = evaluate_disk(
-    "s1",
-    false,
-    Some(Disk {
-      total: 20 << 30,
-      free: 1 << 30,
-    }),
-    None,
-    "无",
-  );
-  assert_eq!(low_warn.len(), 1);
-  assert_eq!(low_warn[0].level, PreflightLevel::MayFail);
-
-  assert!(
-    evaluate_disk(
-      "s1",
-      false,
-      Some(Disk {
-        total: 40 << 30,
-        free: 20 << 30,
-      }),
-      None,
-      "无",
-    )
-    .is_empty()
-  );
-
-  // 挂载：外部缺失 -> 会失败；容器内不可达 -> 未检查；EnsureDirs 待建受管目录 -> 通过
-  let ensure =
-    BTreeSet::from([("s1".into(), "/srv/app/data".into())]);
-  let mounts = evaluate_mounts(
-    "s1",
-    &[
-      PreflightMountResult {
-        address: "service/app".into(),
-        path: "/mnt/missing".into(),
-        kind: PreflightMountKind::ExternalDir,
-        must_exist: true,
-        state: PreflightMountState::Missing,
-        detail: None,
-      },
-      PreflightMountResult {
-        address: "service/app".into(),
-        path: "/opt/unmounted".into(),
-        kind: PreflightMountKind::ExternalDir,
-        must_exist: true,
-        state: PreflightMountState::Unreachable,
-        detail: None,
-      },
-      PreflightMountResult {
-        address: "service/app".into(),
-        path: "/srv/app/data".into(),
-        kind: PreflightMountKind::ManagedDir,
-        must_exist: false,
-        state: PreflightMountState::Missing,
-        detail: None,
-      },
-    ],
-    &ensure,
-  );
-  assert_eq!(mounts.len(), 2);
-  assert_eq!(mounts[0].level, PreflightLevel::WillFail);
-  assert_eq!(mounts[1].level, PreflightLevel::Unchecked);
-
-  // 架构与端口绑定地址冲突
-  assert!(platform_matches("linux/arm64/v8", "linux/aarch64"));
-  assert!(!platform_matches("linux/arm64", "linux/amd64"));
-  assert!(addrs_conflict("127.0.0.1", "0.0.0.0"));
-  assert!(addrs_conflict("127.0.0.1", "::"));
-  assert!(!addrs_conflict("127.0.0.1", "100.64.0.2"));
-
-  // Compose 端口提取
-  let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(
-    "services:\n  web:\n    image: nginx\n    ports:\n      - '127.0.0.1:8080:80'\n      - '5353:53/udp'\n      - target: 443\n        published: 8443\n        host_ip: '100.64.0.1'\n",
-  )
-  .unwrap();
-  let binds = compose_published_ports(&doc);
-  assert_eq!(binds.len(), 3);
-  assert_eq!(
-    (
-      binds[0].proto.as_str(),
-      binds[0].addr.as_str(),
-      binds[0].port
-    ),
-    ("tcp", "127.0.0.1", 8080)
-  );
-  assert_eq!(
-    (
-      binds[1].proto.as_str(),
-      binds[1].addr.as_str(),
-      binds[1].port
-    ),
-    ("udp", "0.0.0.0", 5353)
-  );
-  assert_eq!(
-    (
-      binds[2].proto.as_str(),
-      binds[2].addr.as_str(),
-      binds[2].port
-    ),
-    ("tcp", "100.64.0.1", 8443)
-  );
 }

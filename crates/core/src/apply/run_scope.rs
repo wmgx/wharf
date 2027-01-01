@@ -127,7 +127,17 @@ pub async fn load_plan_for(
       Some(allowed),
       &routes,
     );
-    crate::plan_preflight::project_scoped(&mut plan, Some(allowed));
+    let visible_servers =
+      crate::plan_preflight::visible_servers_for_scope(
+        &snap.world,
+        &plan,
+        allowed,
+      );
+    crate::plan_preflight::project_scoped(
+      &mut plan,
+      Some(allowed),
+      Some(&visible_servers),
+    );
     token_scope::redact_plan_baseline(auth, &mut plan, &routes);
     plan.can_arm = false;
   }

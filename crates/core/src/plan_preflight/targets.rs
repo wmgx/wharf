@@ -1,4 +1,5 @@
-//! 计划空跑校验的目标提取：从计划变更的服务与网关解析期望端口、挂载路径和目标平台。
+//! 计划空跑校验的目标提取：从计划变更的服务与网关解析期望端口、挂载路径、
+//! 释放端口集合、Compose 送检跳过条件和目标平台。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +32,7 @@ pub(super) struct PortTarget {
   pub ports: Vec<ExpectedBind>,
   pub allow_projects: BTreeSet<String>,
   pub allow_containers: BTreeSet<String>,
-  /// 已在同机以 host 网络运行的端口集合（这些端口在 `/proc/net` 里无容器标签，不误报冲突）。
+  /// 已在同机以 host 网络运行或将在本计划中释放的端口集合（无容器标签时不误报冲突）。
   pub ignore_unlabeled: BTreeSet<(String, u16)>,
 }
 
@@ -157,6 +158,37 @@ pub(super) fn service_port_target(
   })
 }
 
+/// 若服务使用 host 网络，返回其可能占用的 `(proto, port)` 集合（用于本计划释放端口豁免）。
+pub(super) fn service_host_net_ports(
+  name: &str,
+  row: &ServiceRow,
+  world: &World,
+  net: &Net,
+) -> Vec<(String, u16)> {
+  let Source::Compose { content, .. } = &row.spec.source else {
+    return vec![];
+  };
+  let yaml = snapshot::service_template(world, net, name)
+    .ok()
+    .or_else(|| content.clone())
+    .unwrap_or_default();
+  let Ok(doc) = crate::render::parse_compose_template(&yaml) else {
+    return vec![];
+  };
+  let host_net = doc["services"]
+    .as_mapping()
+    .into_iter()
+    .flatten()
+    .any(|(_, svc)| svc["network_mode"].as_str() == Some("host"));
+  if !host_net {
+    return vec![];
+  }
+  compose_published_ports(&doc)
+    .into_iter()
+    .map(|p| (p.proto, p.port))
+    .collect()
+}
+
 pub(super) fn gateway_port_target(
   name: &str,
   gw: &GatewayRow,
@@ -196,7 +228,9 @@ pub(super) fn gateway_port_target(
   })
 }
 
-fn caddy_expected_ports(spec: &GatewaySpec) -> Vec<ExpectedBind> {
+pub(super) fn caddy_expected_ports(
+  spec: &GatewaySpec,
+) -> Vec<ExpectedBind> {
   let mut ports = vec![ExpectedBind {
     proto: "tcp".into(),
     addr: "0.0.0.0".into(),
@@ -217,6 +251,140 @@ fn caddy_expected_ports(spec: &GatewaySpec) -> Vec<ExpectedBind> {
     });
   }
   ports
+}
+
+/// 判断 Compose 是否含无法在“无落盘只读 stdin”环境下可靠送检的特性。
+/// 命中时跳过 `docker compose config`，由调用方标 `unchecked`。
+pub(super) fn compose_skip_reason(
+  raw_source: &str,
+  rendered_template: &str,
+) -> Option<&'static str> {
+  if has_required_var_interpolation(raw_source)
+    || has_required_var_interpolation(rendered_template)
+  {
+    return Some("Compose 包含 ${VAR:?} 必填变量插值");
+  }
+  for text in [raw_source, rendered_template] {
+    let Ok(doc) = crate::render::parse_compose_template(text) else {
+      continue;
+    };
+    if doc.get("include").is_some() {
+      return Some("Compose 包含 include 文件引用");
+    }
+    for section in ["configs", "secrets"] {
+      for (_, item) in doc[section].as_mapping().into_iter().flatten()
+      {
+        if item.as_mapping().is_some_and(|m| m.get("file").is_some())
+        {
+          return Some("Compose 包含 configs/secrets 文件引用");
+        }
+      }
+    }
+    for (_, svc) in doc["services"].as_mapping().into_iter().flatten()
+    {
+      if svc.get("env_file").is_some() {
+        return Some("Compose 包含 env_file 文件引用");
+      }
+      if svc.get("extends").is_some() {
+        return Some("Compose 包含 extends 引用");
+      }
+      if svc.get("build").is_some() {
+        return Some("Compose 包含 build 配置");
+      }
+      if svc.get("profiles").is_some() {
+        return Some("Compose 包含 profiles 配置");
+      }
+      for key in ["configs", "secrets"] {
+        for entry in svc[key].as_sequence().into_iter().flatten() {
+          if entry
+            .as_mapping()
+            .is_some_and(|m| m.get("file").is_some())
+          {
+            return Some("Compose 包含 configs/secrets 文件引用");
+          }
+        }
+      }
+    }
+  }
+  if rendered_template.contains("[[")
+    && let Ok(doc) =
+      crate::render::parse_compose_template(rendered_template)
+  {
+    let mut path = Vec::new();
+    if has_non_string_placeholder(&doc, &mut path) {
+      return Some("Compose 占位符位于非纯字符串位置");
+    }
+  }
+  None
+}
+
+fn has_required_var_interpolation(text: &str) -> bool {
+  let bytes = text.as_bytes();
+  let mut i = 0;
+  while i + 1 < bytes.len() {
+    if bytes[i] == b'$' {
+      if bytes[i + 1] == b'$' {
+        i += 2;
+        continue;
+      }
+      if bytes[i + 1] == b'{' {
+        let start = i + 2;
+        if let Some(rel_end) =
+          bytes[start..].iter().position(|&b| b == b'}')
+        {
+          let expr = &text[start..start + rel_end];
+          if expr.contains(":?") || expr.contains('?') {
+            return true;
+          }
+          i = start + rel_end + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  false
+}
+
+fn is_safe_placeholder_path(path: &[&str]) -> bool {
+  matches!(
+    path,
+    ["services", _, "environment", ..]
+      | ["services", _, "labels", ..]
+      | ["services", _, "command", ..]
+      | ["services", _, "entrypoint", ..]
+      | ["configs", _, "content"]
+  )
+}
+
+fn has_non_string_placeholder<'a>(
+  val: &'a Value,
+  path: &mut Vec<&'a str>,
+) -> bool {
+  match val {
+    Value::String(s) => {
+      s.contains("[[") && !is_safe_placeholder_path(path)
+    }
+    Value::Sequence(items) => items
+      .iter()
+      .any(|item| has_non_string_placeholder(item, path)),
+    Value::Mapping(map) => {
+      for (k, v) in map {
+        let key = k.as_str().unwrap_or("");
+        if key.contains("[[") {
+          return true;
+        }
+        path.push(key);
+        let bad = has_non_string_placeholder(v, path);
+        path.pop();
+        if bad {
+          return true;
+        }
+      }
+      false
+    }
+    _ => false,
+  }
 }
 
 pub(super) fn collect_service_mounts(

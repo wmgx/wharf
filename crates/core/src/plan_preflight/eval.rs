@@ -1,28 +1,20 @@
 //! 计划空跑校验的纯函数归类与判定逻辑。
+//! 总原则：宁可少拦，不可误拦；仅“证据确凿且与执行时机无关”才标 `will_fail`。
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  net::IpAddr,
+};
 
 use wharf_api_types::{
   ErrorCode,
-  agent::{
-    Disk, Listen, PreflightComposeResult, PreflightMountKind,
-    PreflightMountResult, PreflightMountState,
-  },
+  agent::{Listen, PullPolicy},
   plan::{PreflightCheck, PreflightFinding, PreflightLevel},
 };
 
 use crate::pins::ImageObservation;
 
-use super::targets::PortTarget;
-
-/// 磁盘空间安全线，与升级前体检保持一致：
-/// 控制面机 < 1 GiB / 普通机 < 512 MiB 为会失败；< 2 GiB（或剩余 < 10% 且 < 5 GiB）为可能失败。
-const CORE_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-const NODE_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
-const WARN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const WARN_PCT_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * 1024 * 1024;
+use super::targets::{ExpectedBind, PortTarget};
 
 pub(super) fn normalize_platform(raw: &str) -> Option<String> {
   let lower = raw.trim().to_ascii_lowercase();
@@ -59,8 +51,103 @@ pub(super) fn platform_matches(
   }
 }
 
-pub(super) fn classify_image_error(
+/// 拆分镜像引用为 `(registry, path)`，规则与 agent `docker::split_image` 保持一致。
+pub(super) fn split_image_ref(image: &str) -> (String, String) {
+  let name = match image.find('@') {
+    Some(i) => &image[..i],
+    None => {
+      let last_slash = image.rfind('/').map_or(0, |i| i + 1);
+      match image[last_slash..].find(':') {
+        Some(i) => &image[..last_slash + i],
+        None => image,
+      }
+    }
+  };
+  let (raw_registry, path) = match name.split_once('/') {
+    Some((first, rest))
+      if first.contains('.')
+        || first.contains(':')
+        || first == "localhost" =>
+    {
+      (first.to_string(), rest.to_string())
+    }
+    _ => ("docker.io".to_string(), name.to_string()),
+  };
+  let registry = match raw_registry.to_ascii_lowercase().as_str() {
+    "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+      "docker.io".to_string()
+    }
+    _ => raw_registry,
+  };
+  let path = if registry == "docker.io" && !path.contains('/') {
+    format!("library/{path}")
+  } else {
+    path
+  };
+  (registry, path)
+}
+
+/// 判断是否“证据确凿的标签不存在”：
+/// 1) 不能仅查询了镜像源（须命中原仓库）；
+/// 2) 仓库明确返回 `manifest unknown`（排除 `name unknown` 与笼统 404）；
+/// 3) 携带了该仓库凭据，或能确认仓库本身可匿名访问（Docker Hub 官方 `library/*` 或 agent 实测可匿名访问）。
+pub(crate) fn is_definitive_image_not_found(
+  image: &str,
   why: &str,
+  policy: &PullPolicy,
+) -> bool {
+  let (registry, path) = split_image_ref(image);
+  if policy.mirrors_only
+    && policy
+      .mirrors
+      .get(&registry)
+      .is_some_and(|mirrors| !mirrors.is_empty())
+  {
+    return false;
+  }
+  let last = why.rsplit('；').next().unwrap_or(why);
+  let origin = if registry == "docker.io" {
+    "registry-1.docker.io"
+  } else {
+    registry.as_str()
+  };
+  if let Some((host, _)) = last.split_once('：')
+    && !host.trim().eq_ignore_ascii_case(origin)
+  {
+    return false;
+  }
+  let lower = last.to_ascii_lowercase();
+  if lower.contains("name unknown")
+    || lower.contains("name_unknown")
+    || lower.contains("unauthorized")
+    || lower.contains("denied")
+    || lower.contains("401")
+    || lower.contains("403")
+    || lower.contains("429")
+    || lower.contains("timed out")
+    || lower.contains("timeout")
+  {
+    return false;
+  }
+  let manifest_missing = lower.contains("manifest unknown")
+    || lower.contains("manifest_unknown");
+  if !manifest_missing {
+    return false;
+  }
+  let cred_key =
+    wharf_api_types::build::normalize_registry_host(&registry)
+      .unwrap_or_else(|_| registry.to_ascii_lowercase());
+  let has_cred = policy.creds.contains_key(&cred_key);
+  let known_anonymous = (registry == "docker.io"
+    && path.starts_with("library/"))
+    || last.contains("仓库可匿名访问");
+  has_cred || known_anonymous
+}
+
+pub(super) fn classify_image_error(
+  image: &str,
+  why: &str,
+  policy: Option<&PullPolicy>,
 ) -> (PreflightLevel, &'static str, &'static str) {
   let last = why.rsplit('；').next().unwrap_or(why);
   let lower = last.to_ascii_lowercase();
@@ -88,6 +175,16 @@ pub(super) fn classify_image_error(
         .unwrap_or("更换镜像源或配置私有仓库凭据；限流不阻断部署"),
     );
   }
+  if policy
+    .is_some_and(|p| is_definitive_image_not_found(image, why, p))
+  {
+    return (
+      PreflightLevel::WillFail,
+      "镜像标签不存在",
+      crate::pins::registry_hint(last)
+        .unwrap_or("检查镜像名和标签是否正确，修正后重新生成计划"),
+    );
+  }
   if lower.contains("http 404")
     || lower.contains("(404")
     || lower.contains("404 not found")
@@ -97,10 +194,9 @@ pub(super) fn classify_image_error(
     || lower.contains("name_unknown")
   {
     return (
-      PreflightLevel::WillFail,
-      "镜像或标签不存在（HTTP 404）",
-      crate::pins::registry_hint(last)
-        .unwrap_or("检查镜像名和标签是否正确，修正后重新生成计划"),
+      PreflightLevel::MayFail,
+      "镜像仓库返回 404（未确认标签不存在，可能需登录或受镜像源影响）",
+      "检查镜像名与标签；若为私有仓库请先配置凭据或宿主机登录",
     );
   }
   if lower.contains("http 401")
@@ -125,6 +221,7 @@ pub(super) fn classify_image_error(
   )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn classify_image_observation(
   address: &str,
   label: &str,
@@ -133,6 +230,7 @@ pub(super) fn classify_image_observation(
   outcome: &ImageObservation,
   explicit_platform: Option<&str>,
   fallback_target_platform: Option<&str>,
+  policy: Option<&PullPolicy>,
 ) -> Option<PreflightFinding> {
   match outcome {
     ImageObservation::TimedOut => Some(PreflightFinding {
@@ -202,7 +300,8 @@ pub(super) fn classify_image_observation(
             hint: None,
           });
         };
-        let (level, summary, hint) = classify_image_error(why);
+        let (level, summary, hint) =
+          classify_image_error(image, why, policy);
         return Some(PreflightFinding {
           address: address.to_string(),
           server: Some(server.to_string()),
@@ -241,7 +340,21 @@ pub(super) fn classify_image_observation(
   }
 }
 
-pub(super) fn addrs_conflict(wanted: &str, listening: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum AddrConflict {
+  None,
+  Uncertain,
+  Definite,
+}
+
+/// 绑定地址冲突判定：
+/// - 精确同地址，或双方同为 IPv4 且含 `0.0.0.0` 通配 -> `Definite`（`will_fail`）；
+/// - 涉及 `::` 与 IPv4（无法从 `/proc/net/tcp6` 区分 `IPV6_V6ONLY`）或 `*` -> `Uncertain`（`may_fail`）；
+/// - 不同具体地址 -> `None`。
+pub(super) fn addr_conflict(
+  wanted: &str,
+  listening: &str,
+) -> AddrConflict {
   let normalize = |raw: &str| -> String {
     let trimmed =
       raw.trim().trim_start_matches('[').trim_end_matches(']');
@@ -252,19 +365,29 @@ pub(super) fn addrs_conflict(wanted: &str, listening: &str) -> bool {
   };
   let a = normalize(wanted);
   let b = normalize(listening);
-  let dual_any = |s: &str| matches!(s, "" | "*" | "::");
-  if dual_any(&a) || dual_any(&b) {
-    return true;
+  let star = |s: &str| s.is_empty() || s == "*";
+  if star(&a) || star(&b) {
+    return AddrConflict::Uncertain;
   }
+  if a == b {
+    return AddrConflict::Definite;
+  }
+  let v4_any = |s: &str| s == "0.0.0.0";
+  let v6_any = |s: &str| s == "::";
+  let is_v4 =
+    |s: &str| s.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv4());
   let is_v6 =
     |s: &str| s.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
-  if a == "0.0.0.0" {
-    return !is_v6(&b);
+  if (v4_any(&a) && is_v4(&b)) || (is_v4(&a) && v4_any(&b)) {
+    return AddrConflict::Definite;
   }
-  if b == "0.0.0.0" {
-    return !is_v6(&a);
+  if (v6_any(&a) && is_v4(&b)) || (is_v4(&a) && v6_any(&b)) {
+    return AddrConflict::Uncertain;
   }
-  a == b
+  if (v6_any(&a) && is_v6(&b)) || (is_v6(&a) && v6_any(&b)) {
+    return AddrConflict::Uncertain;
+  }
+  AddrConflict::None
 }
 
 pub(super) fn evaluate_ports(
@@ -294,9 +417,12 @@ pub(super) fn evaluate_ports(
       .collect();
   };
 
+  type PortConflict<'a> =
+    (AddrConflict, &'a ExpectedBind, &'a Listen);
   let mut out = Vec::new();
   for target in targets {
-    let mut reported = BTreeSet::new();
+    let mut best: BTreeMap<(String, u16), PortConflict<'_>> =
+      BTreeMap::new();
     for want in &target.ports {
       for listen in listens {
         if !listen.proto.eq_ignore_ascii_case(&want.proto)
@@ -304,7 +430,8 @@ pub(super) fn evaluate_ports(
         {
           continue;
         }
-        if !addrs_conflict(&want.addr, &listen.addr) {
+        let conflict = addr_conflict(&want.addr, &listen.addr);
+        if conflict == AddrConflict::None {
           continue;
         }
         if listen
@@ -326,320 +453,98 @@ pub(super) fn evaluate_ports(
         {
           continue;
         }
-        if !reported.insert((want.proto.clone(), want.port)) {
-          continue;
+        let key = (want.proto.clone(), want.port);
+        let replace =
+          best.get(&key).is_none_or(|(prev, _, _)| conflict > *prev);
+        if replace {
+          best.insert(key, (conflict, want, listen));
         }
-        let owner = match (&listen.project, &listen.container) {
-          (Some(p), Some(c)) if p != c => {
-            format!("项目 {p}（容器 {c}）")
-          }
-          (Some(p), _) => format!("项目 {p}"),
-          (None, Some(c)) => format!("容器 {c}"),
-          (None, None) if !listen.process.is_empty() => {
-            format!("进程 {}", listen.process)
-          }
-          (None, None) => "宿主机进程".to_string(),
-        };
-        let proto = want.proto.to_ascii_uppercase();
-        out.push(PreflightFinding {
-          address: target.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Port,
-          level: PreflightLevel::WillFail,
-          message: format!(
+      }
+    }
+    for (_, (conflict, want, listen)) in best {
+      let owner = match (&listen.project, &listen.container) {
+        (Some(p), Some(c)) if p != c => {
+          format!("项目 {p}（容器 {c}）")
+        }
+        (Some(p), _) => format!("项目 {p}"),
+        (None, Some(c)) => format!("容器 {c}"),
+        (None, None) if !listen.process.is_empty() => {
+          format!("进程 {}", listen.process)
+        }
+        (None, None) => "宿主机进程".to_string(),
+      };
+      let proto = want.proto.to_ascii_uppercase();
+      let (level, message, hint) = match conflict {
+        AddrConflict::Definite => (
+          PreflightLevel::WillFail,
+          format!(
             "{} 需要绑定服务器 {server} 的 {proto} 端口 {}（{}），但已被 {owner} 在 {}:{} 占用",
-            target.label, want.port, want.addr, listen.addr, listen.port
+            target.label,
+            want.port,
+            want.addr,
+            listen.addr,
+            listen.port
           ),
-          hint: Some(
+          Some(
             "释放占用该端口的进程/容器，或改用其他宿主机端口后重新生成计划"
               .into(),
           ),
-        });
-      }
-    }
-  }
-  out
-}
-
-pub(super) fn evaluate_disk(
-  server: &str,
-  is_core: bool,
-  disk: Option<Disk>,
-  docker_disk: Option<Disk>,
-  missing_reason: &str,
-) -> Vec<PreflightFinding> {
-  let address = format!("server/{server}");
-  if disk.is_none() && docker_disk.is_none() {
-    return vec![PreflightFinding {
-      address,
-      server: Some(server.to_string()),
-      check: PreflightCheck::Disk,
-      level: PreflightLevel::Unchecked,
-      message: format!(
-        "服务器 {server} {missing_reason}，未检查磁盘安全线"
-      ),
-      hint: None,
-    }];
-  }
-  let hard_min = if is_core {
-    CORE_MIN_FREE_BYTES
-  } else {
-    NODE_MIN_FREE_BYTES
-  };
-  let mut out = Vec::new();
-  for (label, sample) in
-    [("数据盘", disk), ("Docker 存储盘", docker_disk)]
-  {
-    let Some(d) = sample else {
-      continue;
-    };
-    if d.free < hard_min {
-      out.push(PreflightFinding {
-        address: address.clone(),
-        server: Some(server.to_string()),
-        check: PreflightCheck::Disk,
-        level: PreflightLevel::WillFail,
-        message: format!(
-          "服务器 {server} {label}仅剩 {} MiB，低于安全下限 {} MiB",
-          d.free / MIB,
-          hard_min / MIB
         ),
-        hint: Some(format!(
-          "先清理服务器空间（wharf server prune {server}）后再部署"
-        )),
-      });
-    } else if d.free < WARN_FREE_BYTES
-      || (d.total > 0
-        && d.free.saturating_mul(10) < d.total
-        && d.free < WARN_PCT_CAP_BYTES)
-    {
-      out.push(PreflightFinding {
-        address: address.clone(),
-        server: Some(server.to_string()),
-        check: PreflightCheck::Disk,
-        level: PreflightLevel::MayFail,
-        message: format!(
-          "服务器 {server} {label}仅剩 {:.1} GiB，低于建议安全线（2 GiB）",
-          d.free as f64 / GIB as f64
-        ),
-        hint: Some(format!(
-          "建议先运行 wharf server prune {server} 清理空间"
-        )),
-      });
-    }
-  }
-  out
-}
-
-pub(super) fn evaluate_mounts(
-  server: &str,
-  mounts: &[PreflightMountResult],
-  ensure_dirs: &BTreeSet<(String, String)>,
-) -> Vec<PreflightFinding> {
-  let mut out = Vec::new();
-  for m in mounts {
-    let clean = m.path.trim_end_matches('/').to_string();
-    let will_create =
-      ensure_dirs.contains(&(server.to_string(), clean));
-    match (m.kind, m.state) {
-      (_, PreflightMountState::Ok) => {}
-      (_, PreflightMountState::Unreachable) => {
-        out.push(PreflightFinding {
-          address: m.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Mount,
-          level: PreflightLevel::Unchecked,
-          message: format!(
-            "服务器 {server} 的 agent 运行在容器内，未挂载 {}，计划阶段无法只读校验（执行时仍会校验）",
-            m.path
+        AddrConflict::Uncertain => (
+          PreflightLevel::MayFail,
+          format!(
+            "{} 需要绑定服务器 {server} 的 {proto} 端口 {}（{}），但可能已被 {owner} 在 {}:{} 占用",
+            target.label,
+            want.port,
+            want.addr,
+            listen.addr,
+            listen.port
           ),
-          hint: None,
-        });
-      }
-      (
-        PreflightMountKind::ExternalDir,
-        PreflightMountState::Missing,
-      ) => {
-        out.push(PreflightFinding {
-          address: m.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Mount,
-          level: PreflightLevel::WillFail,
-          message: format!(
-            "外部挂载目录 {} 在服务器 {server} 上不存在",
-            m.path
-          ),
-          hint: Some(
-            "先在目标服务器创建该目录，或修正外部挂载路径后重新生成计划"
+          Some(
+            "若该监听开启了 IPV6_V6ONLY 则不会冲突；不阻断执行，建议确认端口占用"
               .into(),
           ),
-        });
-      }
-      (
-        PreflightMountKind::ExternalDir,
-        PreflightMountState::NotDir,
-      ) => {
-        let detail = m
-          .detail
-          .as_deref()
-          .map(|d| format!("（{d}）"))
-          .unwrap_or_default();
-        out.push(PreflightFinding {
-          address: m.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Mount,
-          level: PreflightLevel::WillFail,
-          message: format!(
-            "外部挂载 {} 在服务器 {server} 上不是合法目录{detail}",
-            m.path
-          ),
-          hint: Some(
-            "外部挂载须指向已有且不含符号链接的真实目录".into(),
-          ),
-        });
-      }
-      (
-        PreflightMountKind::ManagedDir,
-        PreflightMountState::NotDir,
-      ) => {
-        let detail = m
-          .detail
-          .as_deref()
-          .map(|d| format!("（{d}）"))
-          .unwrap_or_default();
-        out.push(PreflightFinding {
-          address: m.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Mount,
-          level: PreflightLevel::WillFail,
-          message: format!(
-            "目标目录 {} 在服务器 {server} 上冲突{detail}",
-            m.path
-          ),
-          hint: Some(
-            "清理冲突的非目录文件或符号链接后重新生成计划".into(),
-          ),
-        });
-      }
-      (
-        PreflightMountKind::ManagedDir,
-        PreflightMountState::Missing,
-      ) => {
-        if m.detail.as_deref().is_some_and(|d| d.contains("根目录"))
-        {
-          out.push(PreflightFinding {
-            address: m.address.clone(),
-            server: Some(server.to_string()),
-            check: PreflightCheck::Mount,
-            level: PreflightLevel::WillFail,
-            message: format!(
-              "服务器 {server} 缺少受管数据根目录（{}）",
-              m.path
-            ),
-            hint: Some(
-              "检查目标服务器 /srv 目录是否已创建并正确挂载到 agent"
-                .into(),
-            ),
-          });
-        } else if !will_create {
-          out.push(PreflightFinding {
-            address: m.address.clone(),
-            server: Some(server.to_string()),
-            check: PreflightCheck::Mount,
-            level: PreflightLevel::MayFail,
-            message: format!(
-              "目标目录 {} 在服务器 {server} 上不存在，本次计划未包含建目录步骤",
-              m.path
-            ),
-            hint: Some(
-              "确认数据目录是否被手动删除；如仍需空目录，启动时 Docker 会以 root 新建"
-                .into(),
-            ),
-          });
-        }
-      }
-      (
-        PreflightMountKind::ComposeBind,
-        PreflightMountState::Missing,
-      ) => {
-        if m.must_exist {
-          out.push(PreflightFinding {
-            address: m.address.clone(),
-            server: Some(server.to_string()),
-            check: PreflightCheck::Mount,
-            level: PreflightLevel::WillFail,
-            message: format!(
-              "Compose 挂载路径 {} 在服务器 {server} 上不存在",
-              m.path
-            ),
-            hint: Some(
-              "先在目标服务器准备该文件/目录，或修改 Compose volumes 配置"
-                .into(),
-            ),
-          });
-        } else {
-          out.push(PreflightFinding {
-            address: m.address.clone(),
-            server: Some(server.to_string()),
-            check: PreflightCheck::Mount,
-            level: PreflightLevel::MayFail,
-            message: format!(
-              "Compose 挂载路径 {} 在服务器 {server} 上不存在，启动时 Docker 会自动创建空目录",
-              m.path
-            ),
-            hint: Some(
-              "若预期挂载已有文件或目录，请先在目标服务器创建".into(),
-            ),
-          });
-        }
-      }
-      (
-        PreflightMountKind::ComposeBind,
-        PreflightMountState::NotDir,
-      ) => {
-        let detail = m
-          .detail
-          .as_deref()
-          .map(|d| format!("（{d}）"))
-          .unwrap_or_default();
-        out.push(PreflightFinding {
-          address: m.address.clone(),
-          server: Some(server.to_string()),
-          check: PreflightCheck::Mount,
-          level: PreflightLevel::MayFail,
-          message: format!(
-            "Compose 挂载路径 {} 在服务器 {server} 上无法访问{detail}",
-            m.path
-          ),
-          hint: None,
-        });
-      }
+        ),
+        AddrConflict::None => continue,
+      };
+      out.push(PreflightFinding {
+        address: target.address.clone(),
+        server: Some(server.to_string()),
+        check: PreflightCheck::Port,
+        level,
+        message,
+        hint,
+      });
     }
   }
   out
 }
 
-pub(super) fn evaluate_compose(
-  server: &str,
-  results: &[PreflightComposeResult],
-) -> Vec<PreflightFinding> {
-  let mut out = Vec::new();
-  for item in results {
-    if item.ok {
+/// 裁剪受限令牌可见的端口占用说明：范围外项目/容器/宿主机进程统一脱敏为“被其他程序占用”。
+pub(super) fn redact_port_message(
+  message: &str,
+  allowed: &BTreeSet<String>,
+) -> String {
+  for marker in ["，但已被 ", "，但可能已被 "] {
+    let Some((prefix, rest)) = message.split_once(marker) else {
       continue;
+    };
+    let Some((owner, _)) = rest.split_once(" 在 ") else {
+      continue;
+    };
+    let in_scope = owner
+      .strip_prefix("项目 ")
+      .map(|name| name.split('（').next().unwrap_or(name).trim())
+      .is_some_and(|svc| allowed.contains(svc));
+    if in_scope {
+      return message.to_string();
     }
-    let detail = item
-      .error
-      .as_deref()
-      .unwrap_or("docker compose config 校验失败");
-    out.push(PreflightFinding {
-      address: item.address.clone(),
-      server: Some(server.to_string()),
-      check: PreflightCheck::Compose,
-      level: PreflightLevel::WillFail,
-      message: format!("Compose 语法校验失败：{detail}"),
-      hint: Some("修正 Compose 语法和字段后重新生成计划".into()),
-    });
+    let replacement = if marker.contains("可能") {
+      "，但可能被其他程序占用"
+    } else {
+      "，但被其他程序占用"
+    };
+    return format!("{prefix}{replacement}");
   }
-  out
+  message.to_string()
 }
