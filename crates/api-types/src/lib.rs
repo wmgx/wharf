@@ -36,6 +36,7 @@ pub mod seal;
 pub mod secret_detect;
 pub mod service_actions;
 pub mod service_checks;
+pub mod session;
 pub mod share_pin;
 pub mod spec;
 pub mod symlink;

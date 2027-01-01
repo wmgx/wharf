@@ -896,6 +896,9 @@ impl Ops {
       AgentOp::ServiceExec(job) => to_value(
         crate::service_exec::run(&self.docker, job, ctx).await,
       ),
+      AgentOp::ShellSession(action) => {
+        self.host_shell.session(action, ctx).await
+      }
       AgentOp::HostExec(job) => {
         to_value(self.host_shell.exec(job, ctx).await)
       }

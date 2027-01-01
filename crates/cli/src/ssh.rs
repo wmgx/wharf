@@ -282,6 +282,10 @@ async fn render(
     text.push_str(&format!(
       "\nHost {name}.wharf\n  ProxyCommand {exe} ssh proxy {name}\n  HostKeyAlias {name}.wharf\n  User {user}\n  ServerAliveInterval 15\n"
     ));
+    // macOS 的套接字路径较短，直接用 %C，给 OpenSSH 的临时后缀留空间。
+    text.push_str(
+      "  ControlMaster auto\n  ControlPersist 10m\n  ControlPath ~/.ssh/%C\n",
+    );
     let mut identities = Vec::new();
     for path in values
       .lines()
@@ -716,21 +720,33 @@ mod tests {
       "Host s1\n  User deploy\n  IdentityFile \"~/key one\"\n  {include}\n"
     );
     fs::write(&target, &original).unwrap();
+    fs::write(
+      &wharf,
+      format!("{HEADER}\nHost s1.wharf\n  User root\n"),
+    )
+    .unwrap();
     symlink(&target, dir.join("config")).unwrap();
     let files = ConfigFiles::load(dir).unwrap();
     assert!(files.needs_include());
     assert!(has_include(&include, &files.wharf));
-    let (text, login) = render(
-      &files.config,
-      Path::new("/opt/my wharf"),
-      &["s1".into(), "s2".into()],
-      Some("s1"),
-    )
-    .await
-    .unwrap();
+    let exe = Path::new("/opt/my wharf");
+    let names = ["s1".into(), "s2".into()];
+    let (text, login) =
+      render(&files.config, exe, &names, Some("s1"))
+        .await
+        .unwrap();
     assert_eq!(login.unwrap().user, "deploy");
     files.save(&text).unwrap();
-    ConfigFiles::load(dir).unwrap().save(&text).unwrap();
+    let again = ConfigFiles::load(dir).unwrap();
+    let (updated, _) =
+      render(&again.config, exe, &names, None).await.unwrap();
+    again.save(&updated).unwrap();
+    assert_eq!(fs::read_to_string(&wharf).unwrap(), text);
+    for host in text.split("\nHost ").skip(1) {
+      assert!(host.contains("  ControlMaster auto\n"));
+      assert!(host.contains("  ControlPersist 10m\n"));
+      assert!(host.contains("  ControlPath ~/.ssh/%C\n"));
+    }
     assert!(dir.join("config").is_symlink());
     let saved = fs::read_to_string(target).unwrap();
     assert_eq!(saved, format!("{INCLUDE}{original}"));
