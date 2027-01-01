@@ -68,14 +68,6 @@ pub(crate) async fn run(
         .into(),
     );
   }
-  let user = if args.root {
-    Some("root")
-  } else {
-    args.user.as_deref()
-  };
-  if let Some(user) = user {
-    wharf_api_types::session::validate_user(user)?;
-  }
   let picking = args.names.is_empty()
     && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
   let multi = args.names.len() > 1;
@@ -95,6 +87,14 @@ pub(crate) async fn run(
     );
   }
   let work = async {
+    let user = if args.root {
+      Some("root")
+    } else {
+      args.user.as_deref()
+    };
+    if let Some(user) = user {
+      wharf_api_types::session::validate_user(user)?;
+    }
     let c = Client::new(url.clone(), token.clone()).await?;
     let choice = if picking {
       picker::pick(&c, &args).await?

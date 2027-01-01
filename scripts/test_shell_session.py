@@ -59,7 +59,8 @@ class ShellSession(unittest.TestCase):
                 folder = Path(self.env["TMUX_TMPDIR"])
 
                 def snapshot(label, init=""):
-                    cmd = f"{init} {{ trap; {show}; }} > {folder}/{label}; tmux wait-for -S {label}"
+                    cmd = (f"{init} {{ trap; {show}; set | grep '^_wharf_'; }} > {folder}/{label}; "
+                           f"tmux wait-for -S {label}")
                     subprocess.run([*tm, "send-keys", "-t", self.name, cmd, "Enter",
                                     ";", "wait-for", label], env=self.env, timeout=8, check=True)
                     return (folder / label).read_text()
@@ -71,15 +72,15 @@ class ShellSession(unittest.TestCase):
                 after = self.call("read", since=0, wait=6)
                 self.assertEqual(after["exit_code"], 130, after)
                 self.assertNotIn("DANGER", after["output"])
-                for command, expected in (("cd /tmp; export X=ok", 0), ("return 3", 3),
-                                          ("if )", None), ("unset Y; : ${Y:?boom}", None)):
+                for command, expected in (("cd /tmp; export SAVED=ok", 0), ("return 3", 3),
+                                          ("if )", None), ("unset X; : ${X:?boom}", None)):
                     result = self.call("run", command=command, timeout=5)
                     self.assertFalse(result["running"] or result["ended"], result)
                     if expected is None:
                         self.assertTrue(result["exit_code"], result)
                     else:
                         self.assertEqual(result["exit_code"], expected, result)
-                result = self.call("run", command='printf "%s:%s" "$PWD" "$X"', timeout=5)
+                result = self.call("run", command='printf "%s:%s" "$PWD" "$SAVED"', timeout=5)
                 self.assertEqual(result["output"], "/tmp:ok", result)
                 self.assertEqual(snapshot("after"), before)
                 result = self.call("run", command="printf last; exit 7", timeout=5)
