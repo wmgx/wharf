@@ -32,7 +32,9 @@ use crate::{
 };
 
 mod limits;
-pub(crate) use limits::get as suggest_limits;
+pub(crate) use limits::{
+  get as suggest_limits, suggest_for_services,
+};
 
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
 

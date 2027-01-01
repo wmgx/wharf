@@ -56,6 +56,7 @@ pub(crate) mod route_inject;
 pub(crate) mod route_rules;
 pub(crate) mod up;
 pub(crate) mod verify;
+pub(crate) mod waste;
 
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
@@ -681,6 +682,7 @@ async fn dispatch_command(
     }
     Command::Tree(args) => crate::catalog::tree(c, args, j).await,
     Command::Lint(args) => crate::lint_cmd::run(c, args, j).await,
+    Command::Waste(args) => waste::run(c, args, j).await,
     Command::Search(args) => crate::catalog::search(c, args, j).await,
     Command::Defaults(args) => {
       crate::defaults::run(c, *args, j).await

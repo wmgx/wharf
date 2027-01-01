@@ -55,15 +55,44 @@ pub async fn get(
   {
     return Err(crate::api::service_not_found(name).into());
   }
-  let names: Vec<_> = snap
+  let names =
+    select_services(&state, &snap, auth.services.as_ref(), &filter);
+  let rows = state
+    .db
+    .call(move |c| calculate(c, names, days, db::now_ms()))
+    .await?;
+  Ok(Json(rows))
+}
+
+pub(crate) async fn suggest_for_services(
+  state: &AppState,
+  snap: &snapshot::Snapshot,
+  allowed: Option<&BTreeSet<String>>,
+  days: i64,
+  now: i64,
+) -> Result<Vec<LimitSuggestion>, ApiError> {
+  let days = days.clamp(1, 14);
+  let filter = Filter {
+    server: None,
+    service: None,
+    days: Some(days),
+  };
+  let names = select_services(state, snap, allowed, &filter);
+  state.db.call(move |c| calculate(c, names, days, now)).await
+}
+
+fn select_services(
+  state: &AppState,
+  snap: &snapshot::Snapshot,
+  allowed: Option<&BTreeSet<String>>,
+  filter: &Filter,
+) -> Vec<Selected> {
+  snap
     .world
     .services
     .iter()
     .filter(|(name, _)| {
-      auth
-        .services
-        .as_ref()
-        .is_none_or(|allowed| allowed.contains(*name))
+      allowed.is_none_or(|allowed| allowed.contains(*name))
     })
     .filter(|(name, _)| {
       filter
@@ -72,7 +101,7 @@ pub async fn get(
         .is_none_or(|requested| *name == requested)
     })
     .filter_map(|(name, row)| {
-      let server = snapshot::service_runtime_server(&snap, name)?;
+      let server = snapshot::service_runtime_server(snap, name)?;
       filter
         .server
         .as_deref()
@@ -124,12 +153,7 @@ pub async fn get(
           }
         })
     })
-    .collect();
-  let rows = state
-    .db
-    .call(move |c| calculate(c, names, days, db::now_ms()))
-    .await?;
-  Ok(Json(rows))
+    .collect()
 }
 
 struct Selected {

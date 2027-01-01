@@ -113,7 +113,7 @@ wharf ops core logs --since 1h --errors --json
 - 全集群证书看板查 `wharf commands network cert`，入口 ACME 和自带证书查 `wharf commands gateway`。
 - 备份、迁移和清理查 `wharf commands data`。用 `wharf schema data backup restore` 查恢复参数，用 `wharf data backup list app --json` 和 `wharf data backup diff app --snapshot <快照ID> --json` 核对快照和影响。恢复命令在确认参数满足后会立即停服务并恢复数据。恢复或删除数据前先向用户取得确认。导入、导出和意图校验查 `wharf commands plan`（`export` 含脱敏后的定时任务，但 `plan -f` 不修改任务）。
 - 通知、告警、Webhook、令牌（支持 `--perms summary` 极低权限摘要、`--max-uses` 限次自动销毁、`ops token rotate --grace 24h` 双值平滑轮换）、私有镜像仓库凭据（`ops registry`）和控制面维护查 `wharf commands ops`，可缩到 `ops notify`、`ops alert`、`ops webhook`、`ops token`、`ops core`（控制面健康与存储状态查 `ops core status`）。
-- 资源曲线、日程表（`inspect schedule`）、审计、引用、拓扑和容量疏散查 `wharf commands inspect`（如 `wharf inspect capacity --evacuate s1 --json`）。新建服务选机用 `wharf server recommend --json`。
+- 资源曲线、日程表（`inspect schedule`）、审计、引用、拓扑和容量疏散查 `wharf commands inspect`（如 `wharf inspect capacity --evacuate s1 --json`）。新建服务选机用 `wharf server recommend --json`。只读盘点零流量域名、低占用服务、闲置云 IP、未引用密钥、无主数据和旧镜像用 `wharf waste [--days 30] [--category domain,service,cloud_ip,secret,data,image] --json`（数据不足不判为闲置，不自动清理）。
 - 宿主机程序启停、精细化清理、单镜像点删与全机监听端口表查 `wharf commands server`（如 `server ports`、`server image ls/rm`、`server prune --dry-run`、`server host-unit`；关键系统服务受保护禁止启停）。
 - 全局配置用 `wharf config list` 或 `wharf config get <键>` 核对；`wharf config set <键> <值>` 和 `wharf config unset <键>` 会立即修改全局配置；专用模板查 `wharf commands config defaults`。
 - 应用配方查 `wharf commands recipe`：用 `wharf recipe extract <服务> --dry-run --json` 从已跑通服务提炼脱敏蓝图（绝不保存明文密钥或真实域名），`wharf recipe export/import` 读写中立 TOML，`wharf recipe deploy <配方> --server <机器> --name <新服务> --var ... --secret ... --json` 生成标准部署计划。

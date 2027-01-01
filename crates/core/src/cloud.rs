@@ -404,6 +404,40 @@ impl Operation {
       Change::RotateIp(r) => Some(&r.server),
     }
   }
+
+  /// 换绑公网 IP 计划中涉及的保留地址（IP 与云端静态地址名），供盘点排除。
+  pub(crate) fn retained_addresses(
+    &self,
+  ) -> (Vec<String>, Vec<String>) {
+    let Change::RotateIp(r) = &self.change else {
+      return (Vec::new(), Vec::new());
+    };
+    let mut ips = Vec::new();
+    let mut names = Vec::new();
+    if !r.old.ip.is_empty() {
+      ips.push(r.old.ip.clone());
+    }
+    if !r.old.name.is_empty() {
+      names.push(r.old.name.clone());
+    }
+    names.push(format!(
+      "wharf-keep-{}",
+      &request_id(&self.seed, "keep")[..18]
+    ));
+    names.push(format!(
+      "wharf-reserve-{}",
+      &request_id(&self.seed, "reserve")[..18]
+    ));
+    if let Some(new) = &r.new {
+      if !new.ip.is_empty() {
+        ips.push(new.ip.clone());
+      }
+      if !new.name.is_empty() {
+        names.push(new.name.clone());
+      }
+    }
+    (ips, names)
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

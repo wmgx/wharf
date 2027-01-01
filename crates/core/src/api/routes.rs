@@ -1207,6 +1207,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     .route("/api/refs", get(crate::catalog::refs))
     .route("/api/tree", get(crate::catalog::tree))
     .route("/api/lint", get(crate::lint_report::report))
+    .route("/api/waste", get(crate::waste::show))
     .route("/api/search", get(crate::catalog::search))
     .route("/api/config", get(crate::config_api::list))
     .route(

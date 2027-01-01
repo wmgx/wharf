@@ -279,6 +279,7 @@ fn entries() -> BTreeMap<&'static str, Schema> {
     ("tree", schema_for!(view::TreeView)),
     ("search", schema_for!(view::SearchResponse)),
     ("lint", schema_for!(view::LintReport)),
+    ("waste", schema_for!(wharf_api_types::waste::WasteReport)),
     ("task_artifacts", schema_for!(view::TaskArtifactsView)),
     (
       "missing_ref",
@@ -683,6 +684,19 @@ mod tests {
         .iter()
         .any(|row| row["path"] == "handoffs[].summary")
     );
+    let waste_schema = serde_json::to_value(&all["waste"]).unwrap();
+    let waste_paths = super::paths(&waste_schema);
+    for expected in [
+      "items[].command",
+      "items[].evidence",
+      "insufficient[].reason",
+      "source_errors[].message",
+    ] {
+      assert!(
+        waste_paths.iter().any(|row| row["path"] == expected),
+        "缺少 waste schema 路径：{expected}"
+      );
+    }
   }
 
   #[test]
