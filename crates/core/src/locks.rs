@@ -333,6 +333,26 @@ impl OpLocks {
       })
   }
 
+  /// 查询当前持有 `LockSpec::Backup(backup_key)` 的锁已预约的备份目标机。
+  pub(crate) fn reserved_backup_target(
+    &self,
+    backup_key: &str,
+  ) -> Option<String> {
+    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    state.held.values().find_map(|held| {
+      let matches = held.specs.iter().any(
+        |spec| matches!(spec, LockSpec::Backup(k) if k == backup_key),
+      );
+      if !matches {
+        return None;
+      }
+      held.specs.iter().find_map(|spec| match spec {
+        LockSpec::BackupTarget(target) => Some(target.clone()),
+        _ => None,
+      })
+    })
+  }
+
   pub fn is_service_busy(&self, service: &str) -> bool {
     // 数据清理与持有该服务的操作互斥，复用同一冲突判定。
     let service = LockSpec::Cleanup(service.into());

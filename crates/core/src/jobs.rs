@@ -251,7 +251,9 @@ pub fn spawn(state: Arc<AppState>) {
 }
 
 /// 每轮可独立发起一个控制面备份和一个业务备份。
-async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
+pub(crate) async fn backups(
+  state: &Arc<AppState>,
+) -> Result<(), ApiError> {
   let snap = snapshot::load(&state.db).await?;
   let history = crate::data::history(&state.db).await?;
   let now = now_ms();
@@ -306,7 +308,10 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
     )
     .await;
   }
-  let mut candidates: Vec<(Option<i64>, bool, String)> = Vec::new();
+  // 第一维 `never_ok_task` 把尚无历史成功记录的任务排在已到期服务和老任务之后，
+  // 防止控制面重启后多个空任务连续霸占调度槽位。
+  let mut candidates: Vec<(bool, Option<i64>, bool, String)> =
+    Vec::new();
   for (name, row) in &snap.world.services {
     if !is_backup_candidate(&snap, name, row, |server| {
       state.hub.is_online(server)
@@ -322,7 +327,12 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
       state, &snap, &backup.to, name, h,
     );
     if due(h, empty, now) {
-      candidates.push((ok.filter(|_| !empty), false, name.clone()));
+      candidates.push((
+        false,
+        ok.filter(|_| !empty),
+        false,
+        name.clone(),
+      ));
     }
   }
   let backup_tasks = state
@@ -336,6 +346,9 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
       || !state.hub.is_online(&spec.server)
       || !state.hub.is_online(&backup.to)
       || crate::tasks::is_running(&name)
+      || crate::tasks::data_backup::is_scheduled_cooling(
+        &name, &backup.to, now,
+      )
     {
       continue;
     }
@@ -347,11 +360,17 @@ async fn backups(state: &Arc<AppState>) -> Result<(), ApiError> {
         state, &snap, &backup.to, &repo, h,
       );
     if due(h, empty, now) {
-      candidates.push((ok.filter(|_| !empty), true, name));
+      let effective_ok = ok.filter(|_| !empty);
+      candidates.push((
+        effective_ok.is_none(),
+        effective_ok,
+        true,
+        name,
+      ));
     }
   }
   candidates.sort_unstable();
-  for (_, is_task, name) in candidates {
+  for (_, _, is_task, name) in candidates {
     let (title, step) = if is_task {
       (
         format!("定时备份任务 {name}"),

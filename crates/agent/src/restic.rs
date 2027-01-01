@@ -265,8 +265,15 @@ impl Job<'_> {
     }
     match result {
       Ok(out) if restic_locked(&out) => self.check(out, "restic"),
-      Err(e) if e.code == ErrorCode::Timeout && e.message.contains("无进展") =>
-        Err(e.with_hint("检查源机与备份机连通性，残留仓库锁可用 wharf data backup unlock 清理")),
+      Err(e)
+        if e.code == ErrorCode::Timeout
+          && e.message.contains("无进展") =>
+      {
+        Err(e.with_hint(format!(
+          "检查源机与备份机连通性，残留仓库锁可用 {} 清理",
+          unlock_command(self.service, self.target)
+        )))
+      }
       other => other,
     }
   }
@@ -336,7 +343,9 @@ pub async fn run(
       | ResticAction::DiffSnapshots { .. }
       | ResticAction::DiffLocal { .. }
   ) {
-    if job.core_marker.is_some() || job.service == "wharf-core" {
+    if job.core_marker.is_some()
+      || (!job.target.is_task_data() && job.service == "wharf-core")
+    {
       return Err(ApiError::invalid("控制面备份不支持浏览"));
     }
     if matches!(job.repo, ResticRepo::Local)
@@ -867,6 +876,16 @@ fn restic_locked(out: &Output) -> bool {
         .any(|text| out.stderr.contains(text)))
 }
 
+fn unlock_command(service: &str, target: ResticTarget) -> String {
+  if target.is_task_data() {
+    format!("wharf ops task backup unlock {service}")
+  } else if service == "wharf-core" {
+    "wharf data backup core --unlock".to_string()
+  } else {
+    format!("wharf data backup unlock {service}")
+  }
+}
+
 fn check_restic_output(
   out: Output,
   what: &str,
@@ -874,13 +893,7 @@ fn check_restic_output(
   target: ResticTarget,
 ) -> Result<Output, ApiError> {
   if restic_locked(&out) {
-    let command = if target.is_task_data() {
-      format!("wharf ops task backup unlock {service}")
-    } else if service == "wharf-core" {
-      "wharf data backup core --unlock".to_string()
-    } else {
-      format!("wharf data backup unlock {service}")
-    };
+    let command = unlock_command(service, target);
     return Err(
       ApiError::new(
         ErrorCode::Conflict,

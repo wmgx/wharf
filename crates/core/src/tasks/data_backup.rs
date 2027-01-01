@@ -1,6 +1,6 @@
 //! 脚本任务 `/data` 持久目录的 restic 定时备份、浏览与安全恢复（恢复走 plan/apply）。
 
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ use wharf_api_types::{
   },
   backup::BackupRunRequest,
   spec::BackupSpec,
-  view::{Issue, IssueLevel, IssueSubject, TaskKind, TaskSpec},
+  view::{TaskKind, TaskSpec},
 };
 
 use crate::{
@@ -26,10 +26,17 @@ use crate::{
 
 #[path = "data_backup_api.rs"]
 mod api;
+#[path = "data_backup_health.rs"]
+mod health;
 #[path = "data_backup_restore.rs"]
 mod restore;
 
 pub use api::{diff, extract, keep, list, ls, run_now, unlock};
+pub(crate) use health::{
+  SKIP_NO_DATA_COOLDOWN_MS, SKIP_RUNNING_COOLDOWN_MS,
+  clear_scheduled_cooldown_task, is_scheduled_cooling, issues,
+  offline_alert_servers,
+};
 pub(crate) use restore::{
   check_restore_apply_in_tx, execute_restore, plan_restore,
 };
@@ -495,98 +502,6 @@ async fn record_task_backup(
   Ok(())
 }
 
-pub(crate) async fn spike_issues(state: &AppState) -> Vec<Issue> {
-  let enabled: BTreeSet<String> = state
-    .db
-    .call(|c| {
-      Ok(
-        load_script_backup_tasks_in(c)?
-          .into_iter()
-          .map(|(name, _, _)| name)
-          .collect(),
-      )
-    })
-    .await
-    .unwrap_or_default();
-  crate::rules::firing_subjects("backup_spike")
-    .into_iter()
-    .filter_map(|(subject, title)| {
-      let task = task_name_from_repo(&subject)?;
-      if !enabled.contains(task) {
-        return None;
-      }
-      let (alert, ack) =
-        crate::rules::issue_alert("backup_spike", &subject);
-      Some(Issue {
-        code: "backup_spike".into(),
-        level: IssueLevel::Warn,
-        subject: Some(IssueSubject {
-          kind: "task".into(),
-          name: task.to_string(),
-        }),
-        title,
-        hint: None,
-        alert,
-        ack,
-      })
-    })
-    .collect()
-}
-
-pub(crate) async fn offline_alert_servers(
-  state: &AppState,
-  id: &str,
-  subject: &str,
-) -> Option<Vec<String>> {
-  if id == "task" {
-    return Some(
-      super::notification_server(state, subject)
-        .await
-        .into_iter()
-        .collect(),
-    );
-  }
-  if id != "backup" {
-    return None;
-  }
-  if subject == crate::core_backup::REPO {
-    return Some(
-      state
-        .db
-        .call(|c| {
-          Ok(
-            crate::core_node::load_persisted(c)?
-              .map(|(server, _)| server)
-              .into_iter()
-              .chain(db::setting(c, crate::core_backup::TO)?)
-              .collect::<Vec<_>>(),
-          )
-        })
-        .await
-        .unwrap_or_default(),
-    );
-  }
-  let task = task_name_from_repo(subject)?.to_string();
-  Some(
-    state
-      .db
-      .call(move |c| {
-        let Some((spec, _, _)) =
-          super::load_one_with_version_in(c, &task)?
-        else {
-          return Ok(Vec::new());
-        };
-        let mut out = vec![spec.server.clone()];
-        if let Some(b) = script_backup(&spec) {
-          out.push(b.to.clone());
-        }
-        Ok(out)
-      })
-      .await
-      .unwrap_or_default(),
-  )
-}
-
 /// 执行 `Step::TaskBackup`：已在控制面持 `LockSpec::Backup("wharf-task-<task>")` 与目标机预约。
 pub(crate) async fn backup_with_options(
   state: &AppState,
@@ -606,10 +521,27 @@ pub(crate) async fn backup_with_options(
       "任务 {task} 没有开启备份"
     )));
   };
+  let repo = repo_name(task);
+  if let Some(reserved) = state.locks.reserved_backup_target(&repo)
+    && reserved != policy.to
+  {
+    return Err(ApiError::new(
+      ErrorCode::Busy,
+      format!(
+        "任务 {task} 的备份目标已变更为 {}（已预约 {reserved}），请重试",
+        policy.to
+      ),
+    ));
+  }
   let Some(_run_guard) =
     super::RunGuard::acquire_for(task, "任务正在备份中")
   else {
     if scheduled {
+      health::mark_scheduled_cooldown(
+        task,
+        &policy.to,
+        SKIP_RUNNING_COOLDOWN_MS,
+      );
       progress(format!("任务 {task} 正在运行，跳过本次定时备份"));
       return Ok(());
     }
@@ -620,7 +552,6 @@ pub(crate) async fn backup_with_options(
   };
   let snap = snapshot::load(&state.db).await?;
   let w = task_location(&snap, &spec.server, policy.to.clone());
-  let repo = repo_name(task);
   if options.keep {
     backup::guard_kept(state, &repo).await?;
   }
@@ -697,6 +628,11 @@ pub(crate) async fn backup_with_options(
     && err.code == ErrorCode::NotFound
   {
     if scheduled && !has_prior_ok_backup(state, &repo).await? {
+      health::mark_scheduled_cooldown(
+        task,
+        &w.target,
+        SKIP_NO_DATA_COOLDOWN_MS,
+      );
       progress(format!(
         "任务 {task} 尚无 /data 目录且无历史成功备份，跳过本次定时备份"
       ));
@@ -718,6 +654,7 @@ pub(crate) async fn backup_with_options(
       .await?;
   }
   let (_, key) = result?;
+  health::clear_scheduled_cooldown_target(task, &w.target);
   let pruned = async {
     if let Some(action) = backup::prune_action(
       state,

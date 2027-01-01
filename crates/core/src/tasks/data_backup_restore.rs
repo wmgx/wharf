@@ -312,7 +312,10 @@ pub(crate) async fn execute_restore(
   )
   .await?;
   if pre_snapshot {
-    progress("恢复前先为当前 /data 创建留底快照".into());
+    // 校验留底能力（require_task_data_backup 已强校验执行机与备份机支持 backup_v2）
+    // 并先记下留底保护标记，防止后续清理或旧备份机静默删掉留底快照。
+    backup::guard_kept(state, &repo).await?;
+    progress("恢复前先为当前 /data 创建永久留底快照".into());
     let short = &snapshot_id[..8.min(snapshot_id.len())];
     let pre = state
       .hub
@@ -333,8 +336,8 @@ pub(crate) async fn execute_restore(
             ResticAction::Backup {
               host: w.server.clone(),
               excludes: Vec::new(),
-              keep: false,
-              note: Some(format!("恢复 {short} 前留底")),
+              keep: true,
+              note: Some(format!("恢复 {short} 前自动留底")),
             },
           ),
           state,

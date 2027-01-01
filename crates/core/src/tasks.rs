@@ -2104,7 +2104,7 @@ pub async fn issues(state: &AppState) -> Vec<Issue> {
       alert: None,
     })
     .collect();
-  out.extend(data_backup::spike_issues(state).await);
+  out.extend(data_backup::issues(state).await);
   out
 }
 
@@ -2571,15 +2571,28 @@ fn needs_task_data_lock(
     None => new_script,
     Some(old) => {
       let old_script = matches!(old.how, TaskKind::Script { .. });
-      (old_script && (!new_script || old.server != new.server))
+      let old_backup_to =
+        data_backup::script_backup(old).map(|b| b.to.as_str());
+      let new_backup_to =
+        data_backup::script_backup(new).map(|b| b.to.as_str());
+      (old_script
+        && (!new_script
+          || old.server != new.server
+          || old_backup_to != new_backup_to))
         || (!old_script && new_script)
     }
   }
 }
 
-fn task_data_basis(spec: Option<&TaskSpec>) -> Option<(bool, &str)> {
+fn task_data_basis(
+  spec: Option<&TaskSpec>,
+) -> Option<(bool, &str, Option<&str>)> {
   spec.map(|s| {
-    (matches!(s.how, TaskKind::Script { .. }), s.server.as_str())
+    (
+      matches!(s.how, TaskKind::Script { .. }),
+      s.server.as_str(),
+      data_backup::script_backup(s).map(|b| b.to.as_str()),
+    )
   })
 }
 
@@ -2725,6 +2738,7 @@ pub async fn put(
     None
   };
   let old_cli = crate::api::cli_api(&headers) == Some(2);
+  let task_name_for_cooldown = name.clone();
   let result = s.db.call(move |c| {
     let mut spec = spec;
     crate::task_runtimes::validate_task(c,&spec.how)?;
@@ -2733,6 +2747,11 @@ pub async fn put(
     )?;
     let rows = load_rows(c)?;
     let old = rows.iter().find(|(n, _, _)| n == &name).map(|(_, spec, _)| spec);
+    if keep_backup
+      && let TaskKind::Script { backup, .. } = &mut spec.how
+    {
+      *backup = old.and_then(data_backup::script_backup).cloned();
+    }
     reject_script_server_switch(&name, old, &spec)?;
     if (lock_data || needs_task_data_lock(old, &spec))
       && task_data_basis(old) != task_data_basis(previous.as_ref())
@@ -2747,11 +2766,6 @@ pub async fn put(
     } else {None};
     if keep_notify_after {
       spec.notify_after = old.and_then(|s| s.notify_after);
-    }
-    if keep_backup
-      && let TaskKind::Script { backup, .. } = &mut spec.how
-    {
-      *backup = old.and_then(data_backup::script_backup).cloned();
     }
     if old_cli && old.is_some_and(|old| (old.limits.is_some() && spec.limits.is_none())
       || (old.inherit_server_limits && !spec.inherit_server_limits)
@@ -2814,6 +2828,11 @@ pub async fn put(
     index_hooks(&load_rows(c)?);
     Ok(TaskPutResult { spec, warnings })
   }).await?;
+  if lock_data {
+    data_backup::clear_scheduled_cooldown_task(
+      &task_name_for_cooldown,
+    );
+  }
   crate::log_redact::refresh(&s.db).await;
   Ok(Json(result))
 }
@@ -2857,6 +2876,7 @@ pub(crate) fn forget(
   c.execute("DELETE FROM tasks WHERE name = ?1", [name])
     .map_err(sql_err)?;
   data_backup::delete_http_secrets_in_tx(c, name)?;
+  data_backup::clear_scheduled_cooldown_task(name);
   crate::db::set_setting(c, &task_notice_key(name), None)?;
   crate::db::set_setting(c, &task_output_hash_key(name), None)?;
   Ok(guard)
@@ -2956,6 +2976,7 @@ pub async fn remove(
     Ok(servers)
   }).await?;
   servers.insert(spec.server.clone());
+  data_backup::clear_scheduled_cooldown_task(&task_name);
   artifacts::prune(&s, &task_name, &servers).await;
   crate::log_redact::refresh(&s.db).await;
   Ok(Json(serde_json::json!({ "ok": true })))

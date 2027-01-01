@@ -174,8 +174,17 @@ async fn task_backup_isolation_and_restore_plan_apply_main_path() {
           "conflicting_users": [],
           "is_mountpoint": false
         })),
-        ResticAction::Backup { .. } => {
-          pre_backups_s1.fetch_add(1, Ordering::Relaxed);
+        ResticAction::Backup { keep, note, .. } => {
+          let seq = pre_backups_s1.fetch_add(1, Ordering::Relaxed);
+          if seq == 0 {
+            assert!(!*keep);
+          } else {
+            assert!(*keep, "恢复前留底必须带 keep 标签保护");
+            assert!(
+              note.as_deref().is_some_and(|n| n.contains("留底")),
+              "恢复前留底备注应写明用途：{note:?}"
+            );
+          }
           Ok(json!({
             "snapshot_id": snap_id,
             "files": 2,
@@ -296,6 +305,12 @@ async fn task_backup_isolation_and_restore_plan_apply_main_path() {
   assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.steps);
   assert_eq!(pre_backups.load(Ordering::Relaxed), 2);
   assert_eq!(restores.load(Ordering::Relaxed), 1);
+  let has_kept = state
+    .db
+    .call(|c| db::setting(c, "backup.has_kept.wharf-task-app"))
+    .await
+    .unwrap();
+  assert_eq!(has_kept.as_deref(), Some("1"));
 }
 
 #[tokio::test]
@@ -467,4 +482,308 @@ async fn task_backup_failure_paths_busy_move_collision_delete_keeps_key_and_old_
     .await
     .unwrap();
   assert!(!http_exists);
+}
+
+#[tokio::test]
+async fn scheduled_backup_empty_task_does_not_starve_services() {
+  let state = test_state();
+  seed_servers_service_and_task(&state, "empty-job", "s2").await;
+  let now = db::now_ms();
+  let stale_at = now - 25 * 3600 * 1000;
+  let fresh_at = now - 3600 * 1000;
+  state
+    .db
+    .call(move |c| {
+      for svc in ["svc-a", "svc-b"] {
+        db::apply_write(
+          c,
+          &db::Write::Upsert {
+            kind: "service".into(),
+            name: svc.into(),
+            spec: json!({
+              "server": "s1",
+              "source": { "image": "alpine:3.22" },
+              "backup": { "to": "s2" }
+            }),
+            meta: json!({}),
+          },
+        )?;
+        c.execute(
+          "INSERT INTO deployments (service, server, run_id, hash, compose, images, created_at)
+           VALUES (?1, 's1', 'r_seed', 'h', '', '[]', 0)",
+          [svc],
+        )
+        .map_err(db::sql_err)?;
+      }
+      // 清除 seed 默认的同名服务，仅保留 svc-a（已到期）与 svc-b（暂未到期）。
+      c.execute(
+        "DELETE FROM resources WHERE kind = 'service' AND name = 'empty-job'",
+        [],
+      )
+      .map_err(db::sql_err)?;
+      c.execute(
+        "INSERT INTO backups (service, server, target, run_id, ok, body, created_at)
+         VALUES ('svc-a', 's1', 's2', 'r_old_a', 1, '{}', ?1),
+                ('svc-b', 's1', 's2', 'r_old_b', 1, '{}', ?2)",
+        params![stale_at, fresh_at],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+
+  let empty_hits = Arc::new(AtomicUsize::new(0));
+  let svc_hits = Arc::new(AtomicUsize::new(0));
+  let empty_hits_s1 = empty_hits.clone();
+  let svc_hits_s1 = svc_hits.clone();
+  state.hub.mock_agent("s1", false, move |op| match op {
+    AgentOp::Probe { .. } => Ok(json!([true])),
+    AgentOp::ServiceStopForData { .. } => {
+      Ok(json!({ "containers": [] }))
+    }
+    AgentOp::Restic(job) if job.target.is_task_data() => {
+      match &job.action {
+        ResticAction::Preflight(_) => {
+          empty_hits_s1.fetch_add(1, Ordering::Relaxed);
+          Err(ApiError::not_found(
+            "/srv/wharf-task-empty-job/data 不存在",
+          ))
+        }
+        other => panic!("空任务不应继续执行：{other:?}"),
+      }
+    }
+    AgentOp::Restic(job) => match &job.action {
+      ResticAction::Preflight(_) => Ok(json!({
+        "escaped_mounts": [],
+        "conflicting_users": [],
+        "is_mountpoint": false
+      })),
+      ResticAction::Backup { .. } => {
+        svc_hits_s1.fetch_add(1, Ordering::Relaxed);
+        Ok(json!({
+          "snapshot_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "files": 1,
+          "bytes": 64,
+          "added_bytes": 32
+        }))
+      }
+      other => panic!("未预期的 s1 服务 restic 操作：{other:?}"),
+    },
+    other => panic!("未预期的 s1 操作：{other:?}"),
+  });
+  state.hub.enable_mock_task_data_backup("s1");
+
+  state.hub.mock_agent("s2", false, |op| match op {
+    AgentOp::ProjectStatus { .. } => Ok(json!([])),
+    AgentOp::ProjectUp(_) => Ok(json!({
+      "containers": [{
+        "service": "rest",
+        "name": "wharf-backup-rest-1",
+        "state": "running"
+      }],
+      "images": []
+    })),
+    AgentOp::Restic(job) => match &job.action {
+      ResticAction::ListKeys => Ok(json!([])),
+      ResticAction::RepoNonempty => Ok(json!(false)),
+      ResticAction::PruneV2 { .. } | ResticAction::Prune => {
+        Ok(serde_json::Value::Null)
+      }
+      other => panic!("未预期的 s2 restic 操作：{other:?}"),
+    },
+    other => panic!("未预期的 s2 操作：{other:?}"),
+  });
+  state.hub.enable_mock_task_data_backup("s2");
+
+  // 第 1 轮：已有到期服务 svc-a 优先于从未成功过的空任务 empty-job 执行。
+  crate::jobs::backups(&state).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if svc_hits.load(Ordering::Relaxed) >= 1
+        && state
+          .locks
+          .acquire(
+            crate::locks::LockSpec::Backup("svc-a".into()),
+            "测试等待",
+          )
+          .is_ok()
+      {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(empty_hits.load(Ordering::Relaxed), 0);
+
+  // 第 2 轮：只剩 empty-job 到期，跳过无 /data 后进入冷却。
+  crate::jobs::backups(&state).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if is_scheduled_cooling("empty-job", "s2", db::now_ms())
+        && state
+          .locks
+          .acquire(
+            crate::locks::LockSpec::Backup(repo_name("empty-job")),
+            "测试等待",
+          )
+          .is_ok()
+      {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(empty_hits.load(Ordering::Relaxed), 1);
+
+  // 第 3 轮：svc-b 到期后立即轮到 svc-b，处于冷却中的 empty-job 不再占槽。
+  state
+    .db
+    .call(move |c| {
+      c.execute(
+        "UPDATE backups SET created_at = ?1 WHERE service = 'svc-b'",
+        [stale_at],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  crate::jobs::backups(&state).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(10), async {
+    loop {
+      if svc_hits.load(Ordering::Relaxed) >= 2
+        && state
+          .locks
+          .acquire(
+            crate::locks::LockSpec::Backup("svc-b".into()),
+            "测试等待",
+          )
+          .is_ok()
+      {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(empty_hits.load(Ordering::Relaxed), 1);
+  clear_scheduled_cooldown_task("empty-job");
+}
+
+async fn put_script_backup(
+  state: &Arc<AppState>,
+  name: &str,
+  backup: serde_json::Value,
+) -> Result<wharf_api_types::view::TaskPutResult, ApiError> {
+  tasks::put(
+    State(state.clone()),
+    admin_auth(),
+    Path(name.into()),
+    Query(serde_json::from_value(json!({})).unwrap()),
+    HeaderMap::new(),
+    Json(json!({
+      "server": "s1",
+      "schedule": "0 4 * * *",
+      "kind": "script",
+      "runtime": "shell",
+      "code": "echo ok",
+      "backup": backup
+    })),
+  )
+  .await
+  .map(|Json(res)| res)
+  .map_err(|e| e.0)
+}
+
+#[tokio::test]
+async fn backup_in_progress_blocks_backup_target_change_and_checks_reservation()
+ {
+  let state = test_state();
+  seed_servers_service_and_task(&state, "lock-bak", "s2").await;
+
+  let step = crate::planner::Step::TaskBackup {
+    task: "lock-bak".into(),
+    options: BackupRunRequest::default(),
+    scheduled: false,
+  };
+  let guard = match apply::lock_task(&state, &step, "测试备份进行中")
+    .await
+  {
+    Ok(g) => g,
+    Err(e) => panic!("lock_task 失败：{e}"),
+  };
+
+  // 1) 备份持锁期间修改 backup.to 或关闭备份均返回 Busy。
+  assert_eq!(
+    put_script_backup(&state, "lock-bak", json!({ "to": "s3" }))
+      .await
+      .err()
+      .unwrap()
+      .code,
+    ErrorCode::Busy
+  );
+  assert_eq!(
+    put_script_backup(&state, "lock-bak", serde_json::Value::Null)
+      .await
+      .err()
+      .unwrap()
+      .code,
+    ErrorCode::Busy
+  );
+
+  // 2) 仅修改 exclude / retention 不改 backup.to，不需要任务锁，直接成功。
+  assert!(
+    put_script_backup(
+      &state,
+      "lock-bak",
+      json!({
+        "to": "s2",
+        "exclude": ["cache/"],
+        "retention": { "daily": 3, "weekly": 2, "monthly": 1 }
+      }),
+    )
+    .await
+    .is_ok()
+  );
+
+  // 3) backup_with_options 锁内重读后若目标机与已预约（s2）不一致，直接返回 Busy。
+  state
+    .db
+    .call(|c| {
+      c.execute(
+        "UPDATE tasks SET spec = json_set(spec, '$.backup.to', 's3') WHERE name = 'lock-bak'",
+        [],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let mismatch = backup_with_options(
+    &state,
+    "r-mismatch",
+    "lock-bak",
+    &BackupRunRequest::default(),
+    false,
+    Arc::new(|_| {}),
+    &CancellationToken::new(),
+  )
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(mismatch.code, ErrorCode::Busy);
+
+  // 4) 释放备份锁后可以正常修改 backup.to。
+  drop(guard);
+  assert!(
+    put_script_backup(&state, "lock-bak", json!({ "to": "s3" }))
+      .await
+      .is_ok()
+  );
 }

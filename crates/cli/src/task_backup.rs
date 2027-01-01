@@ -255,6 +255,7 @@ fn with_query(
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn put_task_spec(
   c: &Client,
   path: &str,

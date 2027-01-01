@@ -420,6 +420,7 @@ pub(crate) fn require_safe_backup(
   Ok(())
 }
 
+#[cfg(test)]
 async fn target_htpasswd(
   state: &AppState,
   snap: &Snap,

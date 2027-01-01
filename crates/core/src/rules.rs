@@ -782,6 +782,17 @@ pub(crate) async fn task_notice(
   .await
 }
 
+pub(crate) async fn backup_suppressed(
+  state: &AppState,
+  subject: &str,
+) -> bool {
+  let now = now_ms();
+  let cfg = config(state).await;
+  suppress::check(state, "backup", Some(subject), &cfg, None, now)
+    .await
+    .is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn notice_at_with_meta(
   state: &AppState,
