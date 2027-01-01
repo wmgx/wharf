@@ -75,7 +75,7 @@ const PLAIN_TABLES: &[(&str, &str)] = &[
      backup.retention.weekly backup.retention.monthly stopped \
      monitor.interval_secs monitor.retries monitor.path monitor.port \
      monitor.expect actions.set actions.port start_timeout_secs \
-     log_alerts[].regex log_alerts[].window_mins \
+     log_alerts[].window_mins \
      log_alerts[].min_count log_alerts[].container \
      heartbeat.every_mins heartbeat.grace_mins heartbeat.targeted \
      heartbeat.rotate auto_update auto_update_policy \
@@ -253,6 +253,32 @@ pub(crate) fn safe_value(key: &str, value: &str) -> bool {
     || is_port_mapping(&lower)
 }
 
+/// 固定字段和备注里仍可能混入凭据：带账号的地址、带参数的地址或已知令牌格式，整段隐藏。
+pub(crate) fn mask_plain(raw: &str) -> (String, bool) {
+  let credential = (raw.contains("://") && raw.contains('@'))
+    || (raw.contains('?') && raw.contains('='))
+    || raw
+      .split(|c: char| {
+        !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+      })
+      .any(|t| secret_detect::known_format(t).is_some());
+  if credential {
+    return ("***".into(), true);
+  }
+  let masked = crate::log_redact::redact_text(raw);
+  let changed = masked != raw;
+  (masked, changed)
+}
+
+/// 键名某一段是长随机串时，键名本身可能就是令牌。
+fn looks_random(key: &str) -> bool {
+  key.split(['_', '.', '-']).any(|part| {
+    part.len() >= 16
+      && part.bytes().any(|b| b.is_ascii_digit())
+      && part.bytes().any(|b| b.is_ascii_alphabetic())
+  })
+}
+
 fn is_valid_file_key(key: &str) -> bool {
   let b = key.as_bytes();
   (1..=40).contains(&b.len())
@@ -261,6 +287,7 @@ fn is_valid_file_key(key: &str) -> bool {
       c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')
     })
     && secret_detect::known_format(key).is_none()
+    && !looks_random(key)
 }
 
 fn strip_simple_quotes(s: &str) -> Option<&str> {
@@ -422,9 +449,7 @@ fn classify_field_path(kind: &str, path: &str) -> FieldPolicy {
       p.strip_prefix("task_limits.")
         .or_else(|| p.strip_prefix("defaults.limits."))
         .is_some_and(|f| in_words(LIMITS_FIELDS, f))
-        || ((p.starts_with("registry_mirrors.")
-          || p.starts_with("egress.groups."))
-          && p.ends_with("[]"))
+        || (p.starts_with("egress.groups.") && p.ends_with("[]"))
     }
     KIND_SERVICE => {
       p.strip_prefix("limits.")
@@ -514,15 +539,7 @@ fn redact_scalar(
   raw: &str,
 ) -> (String, bool) {
   match classify_field_path(kind, path) {
-    // 固定字段也可能填带账号或查询参数的地址，按日志规则再过一遍。
-    FieldPolicy::Plain
-      if raw.contains("://") || raw.contains('?') =>
-    {
-      let masked = crate::log_redact::redact_text(raw);
-      let changed = masked != raw;
-      (masked, changed)
-    }
-    FieldPolicy::Plain => (raw.to_string(), false),
+    FieldPolicy::Plain => mask_plain(raw),
     FieldPolicy::SecretRef => {
       if raw.contains('\n')
         || secret_detect::detect_secret_value(raw).is_some()

@@ -59,7 +59,6 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
     .db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
-      let spec_v0 = serde_json::to_string(&v0).unwrap();
       let spec_v2 = serde_json::to_string(&v2).unwrap();
       tx.execute(
         "INSERT INTO resources (kind, name, spec, meta, version, created_at, updated_at)
@@ -67,11 +66,11 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
         params![spec_v2, start - 10_000, start + count as i64],
       )
       .map_err(sql_err)?;
-      // 长期未改对象：updated_at <= start，截断时仍应判为未变，不得误报 no_history。
+      // 长期未改的非服务对象：updated_at <= start，截断时仍应判为未变。
       tx.execute(
         "INSERT INTO resources (kind, name, spec, meta, version, created_at, updated_at)
-         VALUES ('service', 'stable', ?1, '{\"instance_id\":\"inst_s\"}', 1, ?2, ?2)",
-        params![spec_v0, start - 86_400_000],
+         VALUES ('server', 'stable', '{\"public_ip\":\"203.0.113.9\"}', '{}', 1, ?1, ?1)",
+        params![start - 86_400_000],
       )
       .map_err(sql_err)?;
       // 仅在截断丢弃区内改过的对象：updated_at > start，仍须标 no_history。
@@ -167,7 +166,7 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
     .iter()
     .map(|i| (i.address.as_str(), i))
     .collect();
-  assert!(!by_addr.contains_key("service/stable"));
+  assert!(!by_addr.contains_key("server/stable"));
   assert_eq!(by_addr["service/app"].status, DiffStatus::NoHistory);
   assert_eq!(
     by_addr["service/dropped_only"].status,

@@ -449,7 +449,9 @@ pub(super) fn reconstruct_at(
       ctx.scan_floor_at_ms,
     )
   {
-    if u_next.is_none()
+    // 服务改名和镜像固定不更新 updated_at，截断时不能据此断定未变。
+    if kind != KIND_SERVICE
+      && u_next.is_none()
       && let (Some(curr), Some(m)) = (&current, meta)
       && m.updated_at <= anchor.at_ms
       && !u_prev.is_some_and(|p| p.after.as_ref() != Some(curr))

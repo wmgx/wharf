@@ -17,7 +17,9 @@ use crate::{
 use super::{
   ServiceFileDiffQuery,
   file_diff::{MAX_FILE_LINES, diff_managed_files},
-  redact::{diff_values, redact_lines, redact_value, safe_value},
+  redact::{
+    diff_values, mask_plain, redact_lines, redact_value, safe_value,
+  },
   service_file_diff,
   tests::{full_auth, scoped_read_auth, stopped_service},
 };
@@ -728,4 +730,25 @@ fn dp_fallback_shifted_ordinary_lines_not_marked_hidden() {
   assert_eq!(entries[0].hidden_changes, 0);
   assert!(!entries[0].redacted);
   assert!(!entries[0].diff.contains("已变更（值已隐藏）"));
+}
+
+#[test]
+fn plain_fields_and_keys_do_not_leak_embedded_credentials() {
+  for raw in [
+    "https://user:plainpass@up.example.test",
+    "/health?token=plainpass",
+    "轮换 ghp_plainpass0123456789",
+  ] {
+    assert_eq!(mask_plain(raw).0, "***", "{raw}");
+  }
+  for raw in ["nginx:1.27", "app.example.test", "升级镜像，确认？"]
+  {
+    assert_eq!(mask_plain(raw), (raw.to_string(), false));
+  }
+  let (lines, _) = redact_lines(&[
+    "\"a1b2c3d4e5f6a7b8c9d0e1f2\": true",
+    "[a1b2c3d4e5f6a7b8c9d0]",
+    "debug: true",
+  ]);
+  assert_eq!(lines, ["***", "***", "debug: true"]);
 }

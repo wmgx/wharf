@@ -759,7 +759,7 @@ fn load_associated_runs(
       .or_else(|| undo_meta.and_then(|m| m.4.clone()))
       .or_else(|| stored.as_ref().and_then(|s| s.run.actor.clone()));
     let note = plan_note
-      .map(|n| crate::log_redact::redact_text(&n))
+      .map(|n| redact::mask_plain(&n).0)
       .filter(|n| !n.trim().is_empty());
 
     matched.push(DiffRunRef {
