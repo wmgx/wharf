@@ -35,9 +35,7 @@ const web = collect(join(root, "web/src"), /\.tsx?$/, true);
 const cli = collect(join(root, "crates/cli/src"), /\.rs$/, false);
 const covered = [...web].filter((path) => cli.has(path));
 const missing = [...web].filter((path) => !cli.has(path) && !Object.hasOwn(allow, path)).sort();
-const stale = Object.keys(allow).filter((path) => allow[path].cliOnly
-  ? web.has(path) || !cli.has(path)
-  : cli.has(path) || !web.has(path)).sort();
+const stale = Object.keys(allow).filter((path) => cli.has(path) || !web.has(path)).sort();
 for (const path of missing) console.error(`CLI 缺少接口：${path}`);
 for (const path of stale) console.error(`白名单可以删掉：${path}`);
 if (missing.length || stale.length) {
