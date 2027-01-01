@@ -551,8 +551,19 @@ pub enum Command {
   },
   /// 在宿主机之间或本机与宿主机之间复制普通文件，同名目标会被覆盖。
   Cp { source: String, target: String },
-  /// 在浏览器中以人类会话打开宿主机终端。
-  Shell { server: String },
+  /// 在当前终端打开宿主机 shell，断开后会话保留，再次执行可接回。
+  ///
+  /// 需要有 host 和 admin 权限的 token，服务器要同时开启“宿主机终端”和“宿主机命令”；
+  /// 不满足时改为在浏览器打开。按 Ctrl-b d 离开并保留会话。
+  Shell {
+    server: String,
+    /// 接入指定的 tmux 会话，没有就新建。
+    #[arg(long, conflicts_with = "browser")]
+    session: Option<String>,
+    /// 在浏览器中打开。
+    #[arg(long)]
+    browser: bool,
+  },
   /// 操作记录和登录记录：谁在什么时候做了什么。
   Audit(Box<audit::AuditArgs>),
   /// 查看资源被哪些对象引用。

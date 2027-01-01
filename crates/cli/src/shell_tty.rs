@@ -9,8 +9,8 @@ use tokio::{
   io::unix::AsyncFd,
   signal::unix::{self, SignalKind},
 };
-use tokio_tungstenite::tungstenite::Message;
-use wharf_api_types::ApiError;
+use tokio_tungstenite::tungstenite::{Error, Message};
+use wharf_api_types::{ApiError, ErrorCode};
 
 use crate::client::{CliError, CliResult, Client, seg};
 
@@ -40,7 +40,7 @@ fn browser_url(base: &str, server: &str) -> CliResult<reqwest::Url> {
   Ok(url)
 }
 
-pub(crate) fn host(
+pub(crate) fn host_browser(
   base: Option<String>,
   server: &str,
   json: bool,
@@ -60,6 +60,36 @@ pub(crate) fn host(
     crate::device_login::try_open_browser(url.as_str());
   }
   Ok(())
+}
+
+pub(crate) fn is_tty() -> bool {
+  std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(crate) async fn host(
+  c: &Client,
+  base: Option<String>,
+  server: &str,
+  session: Option<&str>,
+) -> CliResult<()> {
+  let (cols, rows) = size();
+  let mut path = format!(
+    "/api/servers/{}/terminal?cols={cols}&rows={rows}",
+    seg(server)
+  );
+  if let Some(session) = session {
+    path.push_str(&format!("&session={}", seg(session)));
+  }
+  eprintln!("正在连接 {server}，按 Ctrl-C 取消…");
+  match connect(c, &path).await {
+    Ok(ws) => attach(ws).await,
+    // 权限或开关不满足（包括旧控制面）时，仍可由人在页面上打开。
+    Err(CliError::Api(e)) if e.code == ErrorCode::Forbidden => {
+      eprintln!("{}\n改为在浏览器打开：", e.message);
+      host_browser(base, server, false)
+    }
+    Err(e) => Err(e),
+  }
 }
 
 struct Terminal {
@@ -142,10 +172,7 @@ pub(crate) async fn service(
   component: Option<&str>,
   json: bool,
 ) -> CliResult<()> {
-  if json
-    || !std::io::stdin().is_terminal()
-    || !std::io::stdout().is_terminal()
-  {
+  if json || !is_tty() {
     return Err(ApiError::invalid("服务交互终端需要本机 TTY").into());
   }
   let (cols, rows) = size();
@@ -156,16 +183,52 @@ pub(crate) async fn service(
   if let Some(component) = component {
     path.push_str(&format!("&service={}", seg(component)));
   }
-  let request = c.ws_request(&path)?;
-  let (mut ws, _) = tokio::time::timeout(
+  attach(connect(c, &path).await?).await
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<
+  tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn connect(c: &Client, path: &str) -> CliResult<Ws> {
+  let request = c.ws_request(path)?;
+  let result = tokio::time::timeout(
     Duration::from_secs(20),
     tokio_tungstenite::connect_async(request),
   )
   .await
-  .map_err(|_| ApiError::invalid("连接服务终端超时"))?
-  .map_err(|err| {
-    ApiError::invalid(format!("连接服务终端失败：{err}"))
-  })?;
+  .map_err(|_| ApiError::new(ErrorCode::Timeout, "连接终端超时"))?;
+  match result {
+    Ok((ws, _)) => Ok(ws),
+    Err(Error::Http(resp)) => Err(
+      rejected(
+        resp.status().as_u16(),
+        resp.body().as_deref().unwrap_or_default(),
+      )
+      .into(),
+    ),
+    Err(err) => {
+      Err(ApiError::invalid(format!("连接终端失败：{err}")).into())
+    }
+  }
+}
+
+/// 握手被拒时响应体可能没有读全，解析不了就按状态码给出错误。
+fn rejected(status: u16, body: &[u8]) -> ApiError {
+  serde_json::from_slice(body).unwrap_or_else(|_| {
+    let code = if status == 403 {
+      ErrorCode::Forbidden
+    } else {
+      ErrorCode::InvalidInput
+    };
+    ApiError::new(
+      code,
+      format!("控制面拒绝打开终端（HTTP {status}）"),
+    )
+  })
+}
+
+async fn attach(mut ws: Ws) -> CliResult<()> {
   let terminal = Terminal::open().map_err(anyhow::Error::from)?;
   // SAFETY: Terminal 拥有稳定且保持打开的文件描述符。
   let input = unsafe { AsyncFd::register(terminal) }
@@ -173,6 +236,7 @@ pub(crate) async fn service(
   let mut resized = unix::signal(SignalKind::window_change())
     .map_err(anyhow::Error::from)?;
   let mut bytes = [0u8; 8192];
+  let mut started = false;
   loop {
     tokio::select! {
       ready = input.readable() => {
@@ -184,6 +248,10 @@ pub(crate) async fn service(
         if let Ok(got) = got {
           let got = got.map_err(anyhow::Error::from)?;
           if got == 0 { break; }
+          // 远端还没有输出时按 Ctrl-C，直接取消连接。
+          if !started && bytes[..got].contains(&3) {
+            return Err(CliError::Exit(130));
+          }
           ws.send(Message::binary(bytes[..got].to_vec())).await.map_err(anyhow::Error::from)?;
         }
       }
@@ -194,6 +262,7 @@ pub(crate) async fn service(
       }
       frame = ws.next() => match frame {
         Some(Ok(Message::Binary(bytes))) => {
+          started = true;
           let mut stdout = std::io::stdout().lock();
           stdout.write_all(&bytes).and_then(|()| stdout.flush()).map_err(anyhow::Error::from)?;
         }
@@ -209,7 +278,10 @@ pub(crate) async fn service(
       },
     }
   }
-  Err(ApiError::invalid("服务终端已断开").into())
+  Err(
+    ApiError::invalid("终端已断开，再次执行同一条命令可以重新接入")
+      .into(),
+  )
 }
 
 #[test]
@@ -224,4 +296,6 @@ fn shell_uses_browser_authorization_and_parses_terminal_status() {
   );
   assert_eq!(exit_status("\r\n[已退出，退出码 7]\r\n"), Some(7));
   assert_eq!(exit_status("[终端出错]"), None);
+  // 响应体读不全时，403 仍要能触发改用浏览器。
+  assert_eq!(rejected(403, b"{\"code\":").code, ErrorCode::Forbidden);
 }
