@@ -151,17 +151,18 @@ function IngressGroups({ account, server, upgrade }: { account: string; server: 
         {!group.rules.length && <p className="py-3 text-muted-foreground">没有入站规则</p>}
         {group.rules.map((r) => {
           const [lo, hi = lo] = r.ports.split("-").map(Number);
+          const ported = ["tcp", "udp", "all"].includes(r.proto);
           const used = exposure?.ports?.some((p) => (r.proto === "all" || p.proto === r.proto) && lo <= p.port && p.port <= hi);
           const usage = !exposure?.checked_at || exposure.outdated ? "尚未核对" : used ? "本机有程序在用" : "本机没有程序在用";
           return <div key={r.choice} className="space-y-1.5 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono">{r.policy === "allow" ? "允许" : r.policy === "deny" ? "拒绝" : "未知"} {r.proto === "all" ? "全部协议" : r.proto + "/" + r.ports}</span>
+              <span className="font-mono">{r.policy === "allow" ? "允许" : r.policy === "deny" ? "拒绝" : "未知"} {r.proto === "all" ? "全部协议" : ported ? r.proto + "/" + r.ports : r.proto.toUpperCase()}</span>
               <span className="text-meta text-muted-foreground">优先级 {r.priority}</span>
             </div>
             <p>来源 {r.source}{r.source_ports && " · 源端口 " + r.source_ports}{r.destination && " · 目标 " + r.destination}</p>
             {r.description && <p className="text-muted-foreground">{r.description}</p>}
             <div className="flex flex-wrap items-center gap-2">
-              {r.policy === "allow" && Number.isFinite(lo) && <span className="mr-auto text-meta">{usage}</span>}
+              {r.policy === "allow" && ported && Number.isFinite(lo) && <span className="mr-auto text-meta">{usage}</span>}
               {manage && !watch && <>
                 {!r.edit_error && <Button size="xs" variant="outline" onClick={() => begin(group, r)}>修改</Button>}
                 {!r.remove_error && <Button size="xs" variant="outline" className="text-destructive" onClick={() => preview(group, r)}>删除</Button>}

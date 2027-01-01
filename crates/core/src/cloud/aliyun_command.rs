@@ -136,14 +136,11 @@ custom=$(lookup GetPolicy --PolicyType Custom --PolicyName "$policy")
 if [[ -n $custom ]]; then
   jq -e --argjson doc "$doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$custom" >/dev/null
 fi
-step=核对同名管理策略的动作与账号范围
-manage_doc=$(jq -cn --arg ecs "acs:ecs:*:$account" '
-  {Version:"1",Statement:[
-    {Effect:"Allow",Action:["ecs:AuthorizeSecurityGroup","ecs:RevokeSecurityGroup","ecs:ModifySecurityGroupRule"],
-      Resource:[$ecs + ":securitygroup/*"]},
-    {Effect:"Allow",Action:["ecs:StartInstance","ecs:StopInstance","ecs:RebootInstance"],
-      Resource:[$ecs + ":instance/*"]}
-  ]}')
+step=核对同名管理策略的动作
+# 角色只能操作本账号资源。新增和修改规则的接口不支持按资源授权，只能写 *。
+manage_doc=$(jq -cn '
+  {Version:"1",Statement:[{Effect:"Allow",Action:["ecs:AuthorizeSecurityGroup","ecs:RevokeSecurityGroup",
+    "ecs:ModifySecurityGroupRule","ecs:StartInstance","ecs:StopInstance","ecs:RebootInstance"],Resource:["*"]}]}')
 managed=$(lookup GetPolicy --PolicyType Custom --PolicyName "$manage")
 if [[ -n $managed ]]; then
   jq -e --argjson doc "$manage_doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$managed" >/dev/null ||

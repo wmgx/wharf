@@ -311,12 +311,20 @@ async fn inspect(
   r: &Record,
   cancel: &CancellationToken,
 ) -> Stage {
+  let mut failed = false;
   loop {
     let status = sample(s, &r.probes, cancel).await;
     let expired = db::now_ms() >= r.deadline;
     if let Some(reason) = lost(&r.probes, &status, expired) {
-      return Stage::Revert(reason);
+      // 单次抖动不算失联，马上再测一次，仍失败才撤回。
+      if failed {
+        return Stage::Revert(reason);
+      }
+      failed = true;
+      tokio::time::sleep(Duration::from_secs(2)).await;
+      continue;
     }
+    failed = false;
     if expired {
       if let Some(server) =
         r.online.iter().find(|server| !s.hub.is_online(server))
