@@ -254,7 +254,12 @@ pub(crate) async fn connect(
     }).to_string();
     let inventory = match inspect(&s, &token).await {
       Ok(inventory) => inventory,
-      Err(e) => return connect::waiting(e),
+      Err(e) => {
+        let mut wait = connect::waiting(e)?;
+        let reason = wait.0["reason"].as_str().unwrap_or_default();
+        wait.0["reason"] = json!(format!("正在等待授权：{reason}"));
+        return Ok(wait);
+      }
     };
     let matches = linked(
       &s, &id.account_id, &id.region, &inventory.instances,

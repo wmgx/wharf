@@ -33,14 +33,18 @@ for tool in aliyun jq openssl timeout; do
   command -v "$tool" >/dev/null || { echo "未安装 ${tool}，请在阿里云 Cloud Shell 中运行" >&2; exit 1; }
 done
 step=核对阿里云账号
+errors=$(mktemp)
 # 70 表示已打印过脱敏的 CLI 错误。
-trap 'rc=$?; if (( rc && rc != 70 )); then echo "Wharf 失败：$step" >&2; fi' EXIT
+trap 'rc=$?; rm -f -- "$errors"; if (( rc && rc != 70 )); then echo "Wharf 失败：$step" >&2; fi' EXIT
 cloud() {
   local result details code request hint
-  if result=$(timeout -k 5 60 aliyun "$@" </dev/null 2>&1); then
+  # CLI 成功时也可能在标准错误输出提示，不能混进 JSON。
+  if result=$(timeout -k 5 60 aliyun "$@" </dev/null 2>"$errors"); then
     printf '%s\n' "$result"
     return
   fi
+  result="$(<"$errors")"$'\n'"$result"
+  result=${result#$'\n'}
   details=$(jq -Rrs '
     def field($key):
       ((fromjson? | objects | .[$key]) //
@@ -260,7 +264,7 @@ mod tests {
       }
       for check in [
         "set -euo pipefail",
-        "timeout -k 5 60 aliyun",
+        r#"timeout -k 5 60 aliyun "$@" </dev/null 2>"$errors""#,
         "sts GetCallerIdentity",
         "当前登录身份没有 RAM 管理权限",
         "AccessKeyId|SecurityToken|Signature",
