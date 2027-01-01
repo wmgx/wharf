@@ -39,6 +39,7 @@ const COMMAND_LIMIT: usize = 64 * 1024;
 const TAIL_LIMIT: usize = 512;
 /// 宿主机终端：有 tmux 就接上 `$1` 指定的会话（没有就新建），关掉页面后会话还在，换个地方打开接着用。
 /// 没有 tmux 时先用系统包管理器装一次（限时 120 秒），装不上再退回普通 shell。
+/// 安装命令不接终端：`timeout` 会把它放到后台进程组，改终端设置时会被挂起，一直卡到超时。
 /// 终端跑在临时容器里，容器删掉时它的进程都会被杀；tmux 服务端要用 `systemd-run --scope`
 /// 放进宿主机自己的 cgroup 才活得下来。
 const HOST_SHELL: &str = "cd /root 2>/dev/null || cd /; \
@@ -46,10 +47,10 @@ if ! command -v tmux >/dev/null 2>&1; then \
   printf '\\033[33m正在安装 tmux，用来在关掉页面后保留会话…\\033[0m\\r\\n'; \
   if command -v apt-get >/dev/null 2>&1; then \
     export DEBIAN_FRONTEND=noninteractive; \
-    timeout 120 sh -c 'apt-get install -y -qq tmux || { apt-get update -qq && apt-get install -y -qq tmux; }' >/dev/null 2>&1; \
-  elif command -v dnf >/dev/null 2>&1; then timeout 120 dnf install -y -q tmux >/dev/null 2>&1; \
-  elif command -v yum >/dev/null 2>&1; then timeout 120 yum install -y -q tmux >/dev/null 2>&1; \
-  elif command -v apk >/dev/null 2>&1; then timeout 120 apk add -q tmux >/dev/null 2>&1; \
+    timeout 120 sh -c 'apt-get install -y -qq tmux || { apt-get update -qq && apt-get install -y -qq tmux; }' </dev/null >/dev/null 2>&1; \
+  elif command -v dnf >/dev/null 2>&1; then timeout 120 dnf install -y -q tmux </dev/null >/dev/null 2>&1; \
+  elif command -v yum >/dev/null 2>&1; then timeout 120 yum install -y -q tmux </dev/null >/dev/null 2>&1; \
+  elif command -v apk >/dev/null 2>&1; then timeout 120 apk add -q tmux </dev/null >/dev/null 2>&1; \
   fi; \
 fi; \
 if command -v tmux >/dev/null 2>&1; then \
