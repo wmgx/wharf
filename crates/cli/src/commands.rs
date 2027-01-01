@@ -8173,11 +8173,15 @@ fn print_extra_policies(policies: &[String]) {
 async fn connect_aliyun(
   c: &Client,
   server: &str,
+  level: &str,
   wait: bool,
   j: bool,
 ) -> CliResult<()> {
   let command: AliyunConnectCommand = c
-    .get(&format!("/api/cloud/aliyun/connect?server={}", seg(server)))
+    .get(&format!(
+      "/api/cloud/aliyun/connect?server={}&level={level}",
+      seg(server)
+    ))
     .await?;
   if !wait {
     out(j, &command, |v| println!("{}", v.shell.command));
@@ -8188,7 +8192,7 @@ async fn connect_aliyun(
     "阿里云",
     &command.shell,
     "/api/cloud/aliyun/connect",
-    json!({"server":server}),
+    json!({"server":server, "level":level}),
     j,
   )
   .await
@@ -8322,8 +8326,9 @@ async fn account(
     }
     AccountCmd::Connect(crate::AccountConnectCmd::Aliyun {
       server,
+      level,
       wait,
-    }) => connect_aliyun(c, &server, wait, j).await,
+    }) => connect_aliyun(c, &server, &level, wait, j).await,
     AccountCmd::Connect(crate::AccountConnectCmd::Gcp {
       server,
       level,

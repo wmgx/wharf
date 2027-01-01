@@ -2798,11 +2798,14 @@ pub enum CloudCmd {
 
 #[derive(Subcommand)]
 pub enum AccountConnectCmd {
-  /// 打印阿里云 Cloud Shell 只读授权命令。
+  /// 打印阿里云 Cloud Shell 授权命令。
   Aliyun {
     /// 已接入 Wharf 的阿里云服务器。
     #[arg(long)]
     server: String,
+    /// read 只读，manage 还可修改入方向规则和开关机。
+    #[arg(long, default_value = "read", value_parser = ["read", "manage"])]
+    level: String,
     /// 每 5 秒检测授权，成功后关联账号，最长等待 10 分钟。
     #[arg(long)]
     wait: bool,

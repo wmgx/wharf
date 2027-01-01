@@ -1,11 +1,11 @@
 //! 仅生成 Cloud Shell 命令。任何写入前先核对已有资源的归属。
-use super::connect::validate_issuer;
+use super::{aliyun::Level, connect::validate_issuer};
 use wharf_api_types::ApiError;
 
 pub(super) fn generate(
   account: &str,
   issuer: &str,
-  revoke: bool,
+  target: Option<Level>,
 ) -> Result<String, ApiError> {
   if !(1..=32).contains(&account.len())
     || !account.bytes().all(|b| b.is_ascii_digit())
@@ -13,10 +13,19 @@ pub(super) fn generate(
     return Err(ApiError::invalid("阿里云账号 ID 不正确"));
   }
   validate_issuer(issuer)?;
-  let (purpose, script) = if revoke {
-    ("撤销 Wharf 授权，删除专用角色、策略和身份提供商", REVOKE)
-  } else {
-    ("授权 Wharf 查看阿里云服务器", CONNECT)
+  let (purpose, script) = match target {
+    Some(Level::Read) => (
+      "授权 Wharf 查看阿里云服务器，移除管理权限",
+      format!("{CONNECT}{CLEANUP}remove_manage\n"),
+    ),
+    Some(Level::Manage) => (
+      "授权 Wharf 管理入方向规则和开关机",
+      format!("{CONNECT}{MANAGE}"),
+    ),
+    None => (
+      "撤销 Wharf 授权，删除专用角色、策略和身份提供商",
+      format!("{CLEANUP}{REVOKE}"),
+    ),
   };
   Ok(format!(
     "# {purpose}\nbash -s -- '{account}' '{issuer}' <<'WHARF'\n{INSPECT}{script}echo 'Wharf 已完成设置'\nWHARF\n"
@@ -29,6 +38,7 @@ issuer=$2
 arn="acs:ram::$account:oidc-provider/wharf"
 role=wharf-cloud
 policy=wharf-cloud-self
+manage=wharf-cloud-manage
 for tool in aliyun jq openssl timeout; do
   command -v "$tool" >/dev/null || { echo "未安装 ${tool}，请在阿里云 Cloud Shell 中运行" >&2; exit 1; }
 done
@@ -113,7 +123,7 @@ if [[ -n $existing ]]; then
   result=$(cloud ram ListPoliciesForRole --RoleName "$role")
   bound=$(items Policies Policy <<<"$result" | jq -ce 'map(.PolicyType + ":" + .PolicyName)')
 fi
-extra=$(jq -c '. - ["System:AliyunECSReadOnlyAccess","Custom:wharf-cloud-self"]' <<<"$bound")
+extra=$(jq -c '. - ["System:AliyunECSReadOnlyAccess","Custom:wharf-cloud-self","Custom:wharf-cloud-manage"]' <<<"$bound")
 if [[ $extra != '[]' ]]; then
   echo "提醒：角色还挂有其他策略，将保留这些策略 $extra" >&2
 fi
@@ -125,6 +135,26 @@ doc=$(jq -cn --arg resource "acs:ram:*:$account:role/wharf-cloud" '
 custom=$(lookup GetPolicy --PolicyType Custom --PolicyName "$policy")
 if [[ -n $custom ]]; then
   jq -e --argjson doc "$doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$custom" >/dev/null
+fi
+step=核对同名管理策略的动作与账号范围
+manage_doc=$(jq -cn --arg ecs "acs:ecs:*:$account" '
+  {Version:"1",Statement:[
+    {Effect:"Allow",Action:["ecs:AuthorizeSecurityGroup","ecs:RevokeSecurityGroup","ecs:ModifySecurityGroupRule"],
+      Resource:[$ecs + ":securitygroup/*"]},
+    {Effect:"Allow",Action:["ecs:StartInstance","ecs:StopInstance","ecs:RebootInstance"],
+      Resource:[$ecs + ":instance/*"]}
+  ]}')
+managed=$(lookup GetPolicy --PolicyType Custom --PolicyName "$manage")
+if [[ -n $managed ]]; then
+  jq -e --argjson doc "$manage_doc" '(.DefaultPolicyVersion.PolicyDocument | fromjson) == $doc' <<<"$managed" >/dev/null ||
+    { echo "同名策略 $manage 内容不符，已停止" >&2; exit 1; }
+  step=确认管理策略未被其他身份使用
+  count=0
+  if attached Custom "$manage"; then count=1; fi
+  jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$managed" >/dev/null
+elif attached Custom "$manage"; then
+  echo '管理策略状态不一致，请稍后重试' >&2
+  exit 1
 fi
 "#;
 
@@ -190,9 +220,44 @@ attach System AliyunECSReadOnlyAccess
 attach Custom "$policy"
 "#;
 
+const MANAGE: &str = r#"step=创建管理策略
+if [[ -z $managed ]]; then
+  cloud ram CreatePolicy --PolicyName "$manage" --PolicyDocument "$manage_doc" >/dev/null
+fi
+attach Custom "$manage"
+"#;
+
+const CLEANUP: &str = r#"detach() {
+  step="解绑角色策略 $2"
+  if attached "$1" "$2"; then
+    cloud ram DetachPolicyFromRole --RoleName "$role" --PolicyType "$1" --PolicyName "$2" >/dev/null
+  fi
+}
+delete_policy() {
+  local policy=$1 result versions version
+  step="删除策略 $policy 的非默认版本"
+  result=$(cloud ram ListPolicyVersions --PolicyType Custom --PolicyName "$policy")
+  versions=$(items PolicyVersions PolicyVersion <<<"$result" |
+    jq -r '.[] | select(.IsDefaultVersion == false) | .VersionId')
+  while read -r version; do
+    if [[ -n $version ]]; then
+      cloud ram DeletePolicyVersion --PolicyName "$policy" --VersionId "$version" >/dev/null
+    fi
+  done <<<"$versions"
+  step="删除策略 $policy"
+  cloud ram DeletePolicy --PolicyName "$policy" >/dev/null
+}
+remove_manage() {
+  if [[ -n $managed ]]; then
+    detach Custom "$manage"
+    delete_policy "$manage"
+  fi
+}
+"#;
+
 const REVOKE: &str = r#"step=确认身份提供商缺失时没有遗留角色或策略
 if [[ $provider == '{}' ]]; then
-  [[ -z $existing && -z $custom ]]
+  [[ -z $existing && -z $custom && -z $managed ]]
   echo '没有需要撤销的授权'
   exit 0
 fi
@@ -204,12 +269,7 @@ if [[ -n $custom ]]; then
   if attached Custom "$policy"; then count=1; fi
   jq -e --argjson count "$count" '.Policy.AttachmentCount == $count' <<<"$custom" >/dev/null
 fi
-detach() {
-  step="解绑角色策略 $2"
-  if attached "$1" "$2"; then
-    cloud ram DetachPolicyFromRole --RoleName "$role" --PolicyType "$1" --PolicyName "$2" >/dev/null
-  fi
-}
+remove_manage
 if [[ -n $existing ]]; then
   detach System AliyunECSReadOnlyAccess
   detach Custom "$policy"
@@ -217,17 +277,7 @@ if [[ -n $existing ]]; then
   cloud ram DeleteRole --RoleName "$role" >/dev/null
 fi
 if [[ -n $custom ]]; then
-  step=删除自定义策略的非默认版本
-  result=$(cloud ram ListPolicyVersions --PolicyType Custom --PolicyName "$policy")
-  versions=$(items PolicyVersions PolicyVersion <<<"$result" |
-    jq -r '.[] | select(.IsDefaultVersion == false) | .VersionId')
-  while read -r version; do
-    if [[ -n $version ]]; then
-      cloud ram DeletePolicyVersion --PolicyName "$policy" --VersionId "$version" >/dev/null
-    fi
-  done <<<"$versions"
-  step=删除自定义策略
-  cloud ram DeletePolicy --PolicyName "$policy" >/dev/null
+  delete_policy "$policy"
 fi
 step=删除身份提供商
 ims DeleteOIDCProvider --OIDCProviderName wharf >/dev/null
@@ -242,8 +292,8 @@ mod tests {
 
   #[test]
   fn verify_ownership_and_claims_before_granting() {
-    let command = |revoke| {
-      let cmd = generate(ACCOUNT, ISSUER, revoke).unwrap();
+    let command = |target| {
+      let cmd = generate(ACCOUNT, ISSUER, target).unwrap();
       #[cfg(target_os = "linux")]
       for script in [
         cmd.as_str(),
@@ -288,7 +338,7 @@ mod tests {
         cmd = cmd.split_once(step).expect(step).1;
       }
     };
-    let grant = command(false);
+    let grant = command(Some(Level::Manage));
     assert!(!grant.contains("DetachPolicyFromRole"));
     in_order(
       &grant,
@@ -316,20 +366,26 @@ mod tests {
         "AttachPolicyToRole",
         "attach System AliyunECSReadOnlyAccess",
         r#"attach Custom "$policy""#,
+        r#"attach Custom "$manage""#,
       ],
     );
+    let read = command(Some(Level::Read));
+    assert!(read.contains("\nremove_manage\n"));
+    assert!(!read.contains(r#"attach Custom "$manage""#));
     in_order(
-      &command(true),
+      &command(None),
       &[
         ".Policy.AttachmentCount == $count",
         "DetachPolicyFromRole",
-        "if [[ -n $existing ]]; then\n  detach System AliyunECSReadOnlyAccess",
-        "DeleteRole",
         "ListPolicyVersions",
         "items PolicyVersions PolicyVersion",
         ".IsDefaultVersion == false",
         "DeletePolicyVersion",
         "DeletePolicy ",
+        "\nremove_manage\n",
+        "if [[ -n $existing ]]; then\n  detach System AliyunECSReadOnlyAccess",
+        "DeleteRole",
+        r#"delete_policy "$policy""#,
         "DeleteOIDCProvider",
       ],
     );
@@ -337,8 +393,10 @@ mod tests {
 
   #[test]
   fn rejects_shell_input() {
-    assert!(generate("1'\nWHARF", ISSUER, false).is_err());
+    assert!(
+      generate("1'\nWHARF", ISSUER, Some(Level::Read)).is_err()
+    );
     let bad = "https://s1.example.com$(id)";
-    assert!(generate(ACCOUNT, bad, true).is_err());
+    assert!(generate(ACCOUNT, bad, None).is_err());
   }
 }
