@@ -931,12 +931,21 @@ async fn reverse_generated_up_request_produces_zero_plan_items() {
         ],
         ..Default::default()
       };
+      // 新服务会带上默认日志上限，生成首个计划需要 agent 在线。
+      s.hub.mock_agent("s1", false, |op| match op {
+        wharf_api_types::agent::AgentOp::ProjectStatus { .. } => {
+          Ok(json!([]))
+        }
+        _ => Err(wharf_api_types::ApiError::internal("测试不支持")),
+      });
       let snap = snapshot::load(&s.db).await.unwrap();
       let seeded =
         planner::make_plan_inner(&s, seed_req, snap, true, true)
           .await
           .unwrap();
       assert!(!seeded.plan.items.is_empty());
+      // 之后只比较期望配置，不受容器实际状态影响。
+      s.hub.disconnect("s1");
       let plan_copy = seeded.plan;
       let writes_copy = seeded.writes;
       s.db
