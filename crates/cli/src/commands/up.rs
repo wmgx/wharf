@@ -34,8 +34,10 @@ use crate::{
   print,
 };
 
+#[cfg(test)]
+use manifest::UpRouteSpec;
+pub use manifest::WharfManifest;
 use manifest::{MANIFEST_FILE, load_manifest, manifest_path_in_dir};
-pub use manifest::{UpBuildSpec, UpRouteSpec, WharfManifest};
 use preserved::{
   collect_field_disposition, describe_route_owner,
   empty_service_spec, is_owned_normal_route, merge_build,

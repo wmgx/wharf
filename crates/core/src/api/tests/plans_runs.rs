@@ -683,7 +683,7 @@ async fn scoped_token_cannot_hijack_or_probe_hidden_routes_via_up_plan()
   let s = crate::rules::tests::test_state();
   let future_ms = chrono::Utc::now().timestamp_millis() + 3_600_000;
   s.db
-    .call(|c| {
+    .call(move |c| {
       for (kind, name, spec) in [
         ("server", "s1", json!({"public_ip": "203.0.113.10"})),
         (
