@@ -43,9 +43,30 @@ jobs:
       contents: read
     uses: ./.github/workflows/core-move.yml
 
+  # 和 CLI 同时开始编译，结果进缓存。build 等到 CLI 校验和后只需打包，不再重新编译。
+  compile:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: tag
+        run: echo "build=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: build
+          build-args: WHARF_BUILD=${{ steps.tag.outputs.build }}
+          cache-from: type=gha,scope=compile
+          cache-to: type=gha,scope=compile,mode=max
+
   build:
     if: github.event_name != 'pull_request'
-    needs: cli-checksums
+    needs: [compile, cli-checksums]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -78,7 +99,9 @@ jobs:
           build-args: |
             WHARF_BUILD=${{ steps.tag.outputs.build }}
             WHARF_REQUIRE_CLI_SHA256SUMS=1
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=compile
+            type=gha
           cache-to: type=gha,mode=max
       - uses: docker/build-push-action@v6
         with:
@@ -90,7 +113,9 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/wharf-agent:latest
             ghcr.io/${{ github.repository_owner }}/wharf-agent:${{ steps.tag.outputs.sha }}
           build-args: WHARF_BUILD=${{ steps.tag.outputs.build }}
-          cache-from: type=gha
+          cache-from: |
+            type=gha,scope=compile
+            type=gha
 
   # 用刚推上去的镜像跑端到端验证。失败时 workflow 变红；镜像已经推送，红了不要执行 wharf upgrade。
   e2e:
@@ -132,8 +157,9 @@ jobs:
         include:
           - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl, pairs: "x86_64-unknown-linux-musl:wharf-linux-amd64", name: wharf-linux-amd64 }
           - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl, pairs: "aarch64-unknown-linux-musl:wharf-linux-arm64", name: wharf-linux-arm64 }
-          # macOS 两个架构合并到单台 macos-15-intel（4C 14G）顺序交叉编译，彻底避开 macOS arm64 池子排队超时。
-          - { os: macos-15-intel, targets: "aarch64-apple-darwin,x86_64-apple-darwin", pairs: "aarch64-apple-darwin:wharf-macos-arm64 x86_64-apple-darwin:wharf-macos-amd64", name: wharf-macos }
+          # macOS 两个架构各用一台 macos-15-intel 同时编译，避开 macOS arm64 池子排队超时。
+          - { os: macos-15-intel, targets: aarch64-apple-darwin, pairs: "aarch64-apple-darwin:wharf-macos-arm64", name: wharf-macos-arm64 }
+          - { os: macos-15-intel, targets: x86_64-apple-darwin, pairs: "x86_64-apple-darwin:wharf-macos-amd64", name: wharf-macos-amd64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -172,7 +198,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: wharf-*
+          pattern: wharf-{linux,macos}-*
           merge-multiple: true
       - name: 生成校验和并打包 gzip
         working-directory: dist
