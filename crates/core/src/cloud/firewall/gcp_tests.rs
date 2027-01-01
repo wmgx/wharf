@@ -14,7 +14,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ErrorCode,
-  agent::AgentOp,
+  agent::{AgentOp, AgentReport},
   cloud::{CloudAction, CloudPlan, FirewallRule},
   plan::Impact,
 };
@@ -97,18 +97,26 @@ async fn setup_two_gcp_servers(state: &AppState) {
     );
   }
   let writes = world.writes_from(&World::default());
-  let r1 = json!({
-    "public_ip": "203.0.113.10",
-    "gcp": {"project": "proj-a", "zone": "us-west1-a", "id": "1001"},
-    "gcp_project_number": "123456789012"
-  })
-  .to_string();
-  let r2 = json!({
-    "public_ip": "203.0.113.20",
-    "gcp": {"project": "proj-a", "zone": "us-west1-a", "id": "1002"},
-    "gcp_project_number": "123456789012"
-  })
-  .to_string();
+  let make_report = |host: &str, ip: &str, id: &str| {
+    serde_json::to_string(&AgentReport {
+      gcp: Some(GcpIdentity {
+        project: "proj-a".into(),
+        zone: "us-west1-a".into(),
+        id: id.into(),
+      }),
+      gcp_project_number: Some("123456789012".into()),
+      version: "1.0.0".into(),
+      hostname: host.into(),
+      os: "linux".into(),
+      arch: "amd64".into(),
+      public_ip: Some(ip.into()),
+      data_dir: "/var/lib/wharf".into(),
+      ..Default::default()
+    })
+    .unwrap()
+  };
+  let r1 = make_report("vm-s1", "203.0.113.10", "1001");
+  let r2 = make_report("vm-s2", "203.0.113.20", "1002");
   state
     .db
     .call(move |c| {
@@ -227,7 +235,7 @@ async fn start_fake_gcp(
             let st = store_delay.clone();
             let delayed_name = name.clone();
             tokio::spawn(async move {
-              tokio::time::sleep(Duration::from_millis(60)).await;
+              tokio::time::sleep(Duration::from_millis(30)).await;
               st.lock().unwrap().rules.insert(delayed_name, stored);
             });
             return (

@@ -25,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 use wharf_api_types::{
   ApiError, ErrorCode,
   cloud::{CloudAddress, GcpIdentity, PowerAction},
-  net_probe::is_public,
   plan::{Action, Impact, Layer},
 };
 use wharf_providers::{error::code, gcp};
@@ -359,8 +358,10 @@ async fn handle_ip_change(
   progress: &ProgressFn,
 ) {
   let old_label = old_ip.unwrap_or("无");
-  let valid_public =
-    new_ip.parse::<IpAddr>().ok().is_some_and(is_public);
+  let valid_public = new_ip
+    .parse::<IpAddr>()
+    .ok()
+    .is_some_and(crate::source_trust::is_global_unicast);
   if !valid_public {
     progress(format!(
       "公网 IP 已变化（{old_label} → {new_ip}），未自动修改 DNS。"
@@ -456,7 +457,10 @@ async fn wait_gcp(
         // 在等待 Agent 重连前先落库新公网 IP，使首报看到 old == new，不触发 public_ip_follow。
         let pre_updated = if let Some(ip) = new_ip.as_deref()
           && Some(ip) != p.ip.as_deref()
-          && ip.parse::<IpAddr>().ok().is_some_and(is_public)
+          && ip
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(crate::source_trust::is_global_unicast)
         {
           Some(update_agent_report_ip(state, &p.server, ip).await)
         } else {

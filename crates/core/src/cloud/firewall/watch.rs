@@ -484,7 +484,7 @@ async fn unconfirmed(
     .map(|op| format!("（操作 {op}）"))
     .unwrap_or_default();
   let msg = format!(
-    "云端状态未确认{op_part} · {reason}。未判定为已回滚，请先运行只读核对：{verify}"
+    "云端状态未确认{op_part} · {reason}。未自动撤回，请先运行只读核对：{verify}"
   );
   progress(msg.clone());
   if !s.is_safe_mode() {

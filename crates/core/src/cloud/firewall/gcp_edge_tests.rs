@@ -257,7 +257,12 @@ async fn gcp_firewall_uncertain_write_and_unconfirmed_op_never_report_rolled_bac
       .iter()
       .any(|(m, _)| m == "DELETE")
   );
-  tokio::time::sleep(Duration::from_millis(80)).await;
+  for _ in 0..25 {
+    if store.lock().unwrap().rules.len() == 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
   assert_eq!(store.lock().unwrap().rules.len(), 2);
 
   // 2. resume 时 pending_op 无法确认终态（404）：保留 pending_op、报“云端状态未确认”、不得误报“已回滚”。
