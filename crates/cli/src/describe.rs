@@ -180,6 +180,11 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
       };
     }
     match command.as_str() {
+      "ssh setup" => {
+        entry["flag_variants"] = json!({
+          "--authorize": {"effect": "direct", "perms": ["read", "host"]}
+        });
+      }
       "account connect gcp" | "account connect aliyun" => {
         entry["flag_variants"] = json!({
           "--wait": {"effect": "direct", "perms": ["admin"], "returns": "cloud_connected"}
@@ -481,6 +486,8 @@ fn effect(
   cmd: &clap::Command,
 ) -> (&'static str, &'static [&'static str]) {
   match command {
+    "ssh" | "ssh proxy" => return ("direct", &["exec", "host"]),
+    "ssh setup" => return ("direct", &["read"]),
     "x" => return ("direct", &["use"]),
     "service actions" => return ("plan", &["plan", "admin"]),
     "backup maintenance" => return ("read", &["read"]),
