@@ -317,14 +317,24 @@ pub(crate) async fn open_host_relay(
 
 pub(crate) async fn pipe_socket(
   sock: TcpStream,
+  ws: RelaySocket,
+) -> Result<(), String> {
+  let (rd, wr) = sock.into_split();
+  pipe_io(rd, wr, ws).await
+}
+
+pub(crate) async fn pipe_io(
+  mut rd: impl tokio::io::AsyncRead + Unpin,
+  mut wr: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
   mut ws: RelaySocket,
 ) -> Result<(), String> {
-  let (mut rd, mut wr) = sock.into_split();
   let (wr_tx, mut wr_rx) = mpsc::channel::<Vec<u8>>(32);
   let mut writer = tokio::task::JoinSet::new();
   writer.spawn(async move {
     while let Some(chunk) = wr_rx.recv().await {
       wr.write_all(&chunk).await.map_err(|e| e.to_string())?;
+      // 标准输出有行缓冲，SSH 握手和二进制帧不能等到换行。
+      wr.flush().await.map_err(|e| e.to_string())?;
     }
     let _ = wr.shutdown().await;
     Ok::<(), String>(())

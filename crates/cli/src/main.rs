@@ -71,6 +71,7 @@ mod server;
 mod service_checks;
 mod share;
 mod shell_tty;
+mod ssh;
 mod sso_ops;
 mod task;
 mod task_artifacts;
@@ -508,6 +509,8 @@ pub enum Command {
     #[arg(long)]
     relay: bool,
   },
+  /// 经 Wharf 使用本机 SSH，首次使用先执行 wharf ssh setup。
+  Ssh(ssh::Args),
   /// 经指定机器在本机启动临时 SOCKS5/HTTP 代理。
   Proxy {
     #[arg(long)]
@@ -554,19 +557,12 @@ pub enum Command {
   Cp(cp::Args),
   /// 用本机编辑器修改服务器上的文本文件（最多 1 MiB），确认后备份并写回。
   Edit { target: String },
-  /// 在当前终端打开宿主机 shell，断开后会话保留，再次执行可接回。
+  /// 打开服务器或服务终端。省略名字时选择服务器，多台服务器用本机 tmux 平铺。
   ///
-  /// 需要有 host 和 admin 权限的 token，服务器要同时开启“宿主机终端”和“宿主机命令”；
-  /// 不满足时改为在浏览器打开。按 Ctrl-b d 离开并保留会话。
-  Shell {
-    server: String,
-    /// 接入指定的 tmux 会话，没有就新建。
-    #[arg(long, conflicts_with = "browser")]
-    session: Option<String>,
-    /// 在浏览器中打开。
-    #[arg(long)]
-    browser: bool,
-  },
+  /// 宿主机需要 host 和 admin 权限，并开启“宿主机终端”和“宿主机命令”。
+  /// 断线后自动重连最多 10 分钟，按 Ctrl-C 取消。远端没有 tmux 时会话不保留，重连得到新 shell。
+  /// 同名时优先服务器，容器终端需要 exec 权限，可用 wharf service shell 指定。
+  Shell(shell_tty::Args),
   /// 操作记录和登录记录：谁在什么时候做了什么。
   Audit(Box<audit::AuditArgs>),
   /// 查看资源被哪些对象引用。
@@ -3470,7 +3466,7 @@ async fn main() {
         let _ = err.print();
         std::process::exit(0);
       }
-      if wants_json() {
+      if wants_json() && !ssh::proxy_invocation(&app, &argv) {
         let text = err.to_string();
         let message = text
           .lines()
@@ -3538,11 +3534,12 @@ async fn main() {
     }),
     cli.include_volatile,
   );
-  let as_json = cli.json;
+  let as_json = cli.json && canonical_cmd_path != ["ssh", "proxy"];
   if !as_json && !cli.quiet {
     let path = command_paths::matched_path(&matches);
     if let Some(group) =
       path.first().and_then(|name| command_paths::group(name))
+      && path != ["shell"]
     {
       eprintln!("请改用 wharf {group} {}。", path.join(" "));
     }
