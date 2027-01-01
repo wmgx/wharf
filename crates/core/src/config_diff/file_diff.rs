@@ -530,7 +530,7 @@ pub(crate) fn diff_managed_files(
       (Some(_), None) => (DiffStatus::Removed, Vec::new()),
       (Some(b), Some(a)) => {
         let (meta, _) = diff_values(
-          "service",
+          "file_meta",
           "",
           &file_metadata_value(b),
           &file_metadata_value(a),

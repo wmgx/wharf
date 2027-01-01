@@ -7,8 +7,6 @@ mod anchor;
 pub(crate) mod file_diff;
 mod history;
 pub(crate) mod redact;
-mod redact_cli;
-mod redact_text;
 mod service_files;
 
 #[cfg(test)]
@@ -56,10 +54,10 @@ use self::{
   },
   history::{
     ReconstructCtx, Reconstructed, UndoEntry,
-    address_visible_for_scope, extract_before_map,
+    address_visible_for_scope, content_to_value, extract_before_map,
     load_resource_meta, reconstruct_at,
   },
-  redact::{content_to_value, diff_values, redact_value},
+  redact::{diff_values, redact_value},
   service_files::compute_service_file_diff,
 };
 

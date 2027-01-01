@@ -1,96 +1,168 @@
-//! 期望配置与配置文件的统一密钥脱敏与字段级对比纯函数。
+//! 期望配置与配置文件的默认隐藏脱敏与字段级对比纯函数。
 //!
-//! 脱敏原则：宁可多打码。所有对象字段、多行字段与文件行统一经由本模块判敏；
-//! 仅显式的 Wharf 引用（`[[...]]`）与花括号变量（`${...}`）可免于打码，普通 `$x` 不豁免。
+//! 1. `safe_value(key, value)` 仅放行明确安全的值，敏感键只放行纯 `[[引用]]`；
+//! 2. 文件文本无跨行状态逐行处理，除结构行与通过 `safe_value` 的单键值外一律 `***`；
+//! 3. 结构化配置仅显式归类的固定字段原样显示，自由文本与未归类新字段默认走 `safe_value`。
 
 use std::collections::BTreeSet;
 
-use serde_json::{Map, Value, json};
-use wharf_api_types::{
-  ApiError, diff::DiffFieldChange, secret_detect, spec::FileSpec,
+use serde_json::{Map, Value};
+use wharf_api_types::{diff::DiffFieldChange, secret_detect};
+
+use crate::world::{
+  KIND_ACTION_SET, KIND_BOOKMARK, KIND_DNS, KIND_EDGE,
+  KIND_EGRESS_PROXY, KIND_GATEWAY, KIND_ROUTE, KIND_SERVER,
+  KIND_SERVICE, KIND_VAR,
 };
 
-use crate::{db::json_err, undo::Content, world::KIND_VAR};
-
-use super::{
-  file_diff::multiline_field_diff,
-  redact_cli::{is_sensitive_cli_flag, mask_header_kv},
-  redact_text::{is_pem_begin, redact_single_line},
-};
-
-pub(crate) use super::redact_text::redact_lines;
+use super::file_diff::multiline_field_diff;
 
 pub(crate) const HIDDEN_CHANGE_NOTE: &str = "已变更（值已隐藏）";
 
 /// 单对象最多展开的字段差异条数。
 pub(crate) const MAX_FIELDS_PER_ITEM: usize = 100;
 
+const SAFE_SUFFIXES: &str = "FILE PATH DIR ENABLED ENABLE MODE TYPE \
+  HEADER NAME USER USERNAME EMAIL HOST PORT URL TTL TIMEOUT EXPIRY \
+  EXPIRES LENGTH ALGO ALGORITHM METHOD SECS SECONDS MS COUNT LIMIT \
+  SIZE";
+const SENSITIVE_SUBSTRS: &str = "PASSWORD PASSWD SECRET TOKEN APIKEY \
+  API_KEY PRIVATE_KEY MASTER_KEY SSH_KEY SESSION_KEY CREDENTIAL AUTH \
+  COOKIE WEBHOOK HMAC SIGNATURE";
+const SAFE_WORDS: &str = "true false yes no on off null trace debug \
+  info warn warning error fatal production development staging test \
+  always unless-stopped on-failure never auto none default";
+const SAFE_UNITS: &str = "ns us ms s m h d w b k kb ki kib mb mi mib \
+  g gb gi gib t tb ti tib";
+const LIMITS_FIELDS: &str = "memory_mb cpu_milli pids";
+const TUNNEL_ORIGIN_FIELDS: &str = "https no_tls_verify http2_origin \
+  http_host_header origin_server_name connect_timeout_secs \
+  tls_timeout_secs keep_alive_timeout_secs";
+
+// 全部结构化对象的固定类型字段白名单；未列出的字段一律默认走 safe_value。
+const PLAIN_TABLES: &[(&str, &str)] = &[
+  ("file_meta", "raw init_only mode owner on_change"),
+  (KIND_BOOKMARK, "title group order"),
+  (KIND_DNS, "hostname type ttl proxied priority weight port"),
+  (
+    KIND_EGRESS_PROXY,
+    "rules.all rules.presets[] rules.domains[]",
+  ),
+  (KIND_ACTION_SET, "about auth.header ok.path error"),
+  (
+    KIND_SERVER,
+    "region public_ip mirrors_only private_addr.ip \
+     private_addr.network lan_addrs[] via egress_strict network_mode \
+     tailscale_routes[] shell_user host_terminal host_exec \
+     host_docker host_system traffic_quota_gb traffic_reset_day \
+     renew_at agent_memory bg_bwlimit egress.all egress.presets[] \
+     egress.domains[] baseline.timezone baseline.swap_gb \
+     baseline.docker_log_size baseline.docker_log_files \
+     baseline.journal_max baseline.security_updates \
+     defaults.timezone defaults.log_max.max_bytes \
+     defaults.log_max.max_files",
+  ),
+  (
+    KIND_SERVICE,
+    "server source.image source.compose.file source.build.upload \
+     source.build.git.ref source.build.git.user source.build.path \
+     source.build.dockerfile source.build.base source.build.template \
+     source.build.target source.build.push_to tags[] crash_guard \
+     ports[].name ports[].container ports[].host ports[].udp \
+     volumes[].name volumes[].target volumes[].from_service \
+     volumes[].read_only volumes[].host_path volumes[].owner \
+     backup.to backup.exclude[] backup.retention.daily \
+     backup.retention.weekly backup.retention.monthly stopped \
+     monitor.interval_secs monitor.retries monitor.path monitor.port \
+     monitor.expect actions.set actions.port start_timeout_secs \
+     log_alerts[].regex log_alerts[].window_mins \
+     log_alerts[].min_count log_alerts[].container \
+     heartbeat.every_mins heartbeat.grace_mins heartbeat.targeted \
+     heartbeat.rotate auto_update auto_update_policy \
+     auto_update_allow_stateful auto_update_backup \
+     update_ignore[].image update_ignore[].scope container \
+     stop_grace_secs stop_signal init_timeout_secs shm_size cap_add[] \
+     init group_add[] hostname timezone pull_policy \
+     log_max.max_bytes log_max.max_files lan self_refs compose_env \
+     user use_egress extra_logs[] wait_for_timeout_secs \
+     restart_schedule.cron restart_schedule.skip_if_stopped \
+     restart_schedule.catch_up_mins display_name group hidden \
+     primary_domain commit",
+  ),
+  (
+    KIND_GATEWAY,
+    "kind server default http_port https_port email image tls \
+     account tunnel_protocol wildcard[] layer4[].listen layer4[].udp \
+     layer4[].service layer4[].port layer4[].upstream \
+     layer4[].allow_ips[] layer4[].proxy_protocol layer4[].tls_host \
+     trusted_proxies.cloudflare trusted_proxies.cluster \
+     trusted_proxies.cidrs[] read_header_timeout idle_timeout \
+     grace_period http3 acme_challenge acme_ca.provider \
+     acme_ca.directory scanner.paths[] scanner.user_agents[] \
+     scanner.stats frpc.compression frpc.fast_heartbeat",
+  ),
+  (
+    KIND_ROUTE,
+    "hostname service upstream port gateway backup_gateway \
+     failover_minutes dns_ttl dns sso.header sso.trust_internal \
+     sso.mode sso.skip_paths[] sso.public sso.session_max_age_secs \
+     sso.step_up sso.step_up_max_age_secs sso.oidc.redirect_uris[] \
+     sso.oidc.public_client sso.oidc.access_token_ttl_secs \
+     sso.login.use_account sso.login.ttl_hours sso.login.entry \
+     sso.login.check_every_hours sso.login.takeover.paths[] \
+     sso.login.takeover.skip_query[] sso.login.takeover.rd_param \
+     sso.login.takeover.native_minutes sso.login.script.runtime \
+     sso.login.script.image sso.login.script.timeout_secs auth \
+     paths[].path paths[].service paths[].port paths[].upstream \
+     paths[].upstream_host paths[].strip_prefix paths[].rewrite \
+     caddy_file snippets[] link rate_limit block_scanners internal \
+     core_mesh_only cf_origin_only expires_at redirect_status \
+     default_path path_redirects[].from path_redirects[].status \
+     deny_paths[] deny_status headers.request_remove[] \
+     headers.response_remove[] allow_ips[] internal_paths[] \
+     allow_methods[] allow_referers[] security_headers noindex \
+     disabled share_keep share_max_uses upstream_protocol \
+     upstream_tls_insecure upstream_backups[] \
+     upstream_retry.duration_secs upstream_retry.interval_ms \
+     upstream_retry.retries upstream_retry.non_idempotent \
+     max_in_flight profile max_body_mb upstream_timeout_secs \
+     compress cache_static mask_5xx cors.origins[] cors.methods[] \
+     cors.headers[] cors.credentials cors.max_age \
+     oidc_bearer.passthrough offline",
+  ),
+  (
+    KIND_EDGE,
+    "account kind project builder domains[] primary_domain routes[] \
+     crons[] source.upload source.path source.script source.output \
+     source.build_image source.git.ref source.git.user",
+  ),
+];
+
+const SECRET_REF_TABLES: &[(&str, &str)] = &[
+  (KIND_SERVICE, "source.build.git.token_secret actions.secret"),
+  (
+    KIND_GATEWAY,
+    "acme_ca.eab_kid_secret acme_ca.eab_hmac_secret tls_cert tls_key",
+  ),
+  (KIND_ROUTE, "tls_cert tls_key"),
+  (KIND_EDGE, "source.git.token_secret"),
+  (KIND_EGRESS_PROXY, "auth_secret"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldPolicy {
-  /// 永远整值打码（如 `heartbeat.token`）。
-  AlwaysMask,
-  /// 敏感键值或高危凭据字段：非纯引用时无论单行还是多行一律整值打码为 `***`。
-  SensitiveWhole,
-  /// 仅存放 Wharf 密钥引用名的结构字段：保留引用名；误填明文密钥或含换行时整值打码。
-  SecretRefName,
-  /// 普通文本/多行配置/命令/Caddy 字段：走统一的行块脱敏器。
-  TextBlock,
+  Plain,
+  SecretRef,
+  FileText,
+  SafeValue,
 }
 
-/// 把历史或当前 [Content] 规范化为可逐字段比较的 JSON 值。
-/// 服务的 `files` 列表按 `path` 展开为有序对象，避免顺序变动造成噪声。
-pub(crate) fn content_to_value(
-  content: &Content,
-) -> Result<Value, ApiError> {
-  match content {
-    Content::Server(s) => serde_json::to_value(s).map_err(json_err),
-    Content::Service { spec, pins, commit } => {
-      let mut value = serde_json::to_value(spec).map_err(json_err)?;
-      if let Some(obj) = value.as_object_mut() {
-        if !spec.files.is_empty() {
-          let mut files_map = Map::new();
-          let mut sorted: Vec<&FileSpec> =
-            spec.files.iter().collect();
-          sorted.sort_by(|a, b| a.path.cmp(&b.path));
-          for file in sorted {
-            let mut f =
-              serde_json::to_value(file).map_err(json_err)?;
-            if let Some(fobj) = f.as_object_mut() {
-              fobj.remove("path");
-            }
-            files_map.insert(file.path.clone(), f);
-          }
-          obj.insert("files".into(), Value::Object(files_map));
-        }
-        if !pins.is_empty() {
-          obj.insert(
-            "pins".into(),
-            serde_json::to_value(pins).map_err(json_err)?,
-          );
-        }
-        if let Some(sha) = commit {
-          obj.insert("commit".into(), Value::String(sha.clone()));
-        }
-      }
-      Ok(value)
-    }
-    Content::Gateway(g) => serde_json::to_value(g).map_err(json_err),
-    Content::Route(r) => serde_json::to_value(r).map_err(json_err),
-    Content::Edge(e) => serde_json::to_value(e).map_err(json_err),
-    Content::Bookmark(b) => serde_json::to_value(b).map_err(json_err),
-    Content::ActionSet(a) => {
-      serde_json::to_value(a).map_err(json_err)
-    }
-    Content::EgressProxy(p) => {
-      serde_json::to_value(p).map_err(json_err)
-    }
-    Content::Var(v) => Ok(json!({ "value": v })),
-    Content::Dns(d) => serde_json::to_value(d).map_err(json_err),
-  }
+fn in_words(table: &str, needle: &str) -> bool {
+  table.split_whitespace().any(|w| w == needle)
 }
 
-/// 统一敏感键名判定（同时覆盖环境变量、请求头、JSON/YAML/INI/Caddy/Redis 键名）。
-pub(super) fn is_sensitive_key(key: &str) -> bool {
+/// 敏感键名判定（含无下划线写法如 `PGPASSWORD`、`MYSQL_PWD`）。
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
   let key = key.trim().trim_matches(['"', '\'']);
   if key.is_empty() {
     return false;
@@ -98,365 +170,374 @@ pub(super) fn is_sensitive_key(key: &str) -> bool {
   let upper = key.to_ascii_uppercase().replace('-', "_");
   if upper == "PUBLIC_KEY"
     || upper.ends_with("_PUBLIC_KEY")
-    || upper.rsplit_once('_').is_some_and(|(_, suffix)| {
-      matches!(
-        suffix,
-        "FILE"
-          | "PATH"
-          | "DIR"
-          | "ENABLED"
-          | "ENABLE"
-          | "MODE"
-          | "TYPE"
-          | "HEADER"
-          | "NAME"
-          | "USER"
-          | "USERNAME"
-          | "EMAIL"
-          | "HOST"
-          | "PORT"
-          | "URL"
-          | "TTL"
-          | "TIMEOUT"
-          | "EXPIRY"
-          | "EXPIRES"
-          | "LENGTH"
-          | "ALGO"
-          | "ALGORITHM"
-          | "METHOD"
-          | "SECS"
-          | "SECONDS"
-          | "MS"
-          | "COUNT"
-          | "LIMIT"
-          | "SIZE"
-      )
-    })
+    || upper
+      .rsplit_once('_')
+      .is_some_and(|(_, s)| in_words(SAFE_SUFFIXES, s))
   {
     return false;
   }
-  if secret_detect::is_sensitive_env_key(key)
-    || upper.contains("API_KEY")
-    || upper.contains("PRIVATE_KEY")
-  {
-    return true;
-  }
-  upper.split('_').any(|word| {
-    matches!(
-      word,
-      "AUTH"
-        | "AUTHORIZATION"
-        | "BEARER"
-        | "COOKIE"
-        | "DSN"
-        | "WEBHOOK"
-        | "HMAC"
-        | "SIGNATURE"
-        | "SECRET"
-        | "SECRETS"
-        | "TOKEN"
-        | "TOKENS"
-        | "PASSWORD"
-        | "PASSWD"
-        | "PASS"
-        | "APIKEY"
-        | "APIKEYS"
-        | "CREDENTIAL"
-        | "CREDENTIALS"
-        | "REQUIREPASS"
-        | "MASTERAUTH"
+  secret_detect::is_sensitive_env_key(key)
+    || SENSITIVE_SUBSTRS
+      .split_whitespace()
+      .any(|p| upper.contains(p))
+    || ["_PWD", "_PASS", "_DSN", "_PIN", "_HASH", "_JWT"]
+      .iter()
+      .any(|s| upper.ends_with(s))
+    || in_words(
+      "PASS PGPASS MYSQLPWD REDISPASS REQUIREPASS DSN BEARER PIN \
+       HASH JWT",
+      &upper,
     )
+}
+
+fn is_pure_wharf_ref(v: &str) -> bool {
+  v.strip_prefix("[[")
+    .and_then(|r| r.strip_suffix("]]"))
+    .is_some_and(|s| {
+      !s.is_empty()
+        && !s.contains("[[")
+        && !s.contains("]]")
+        && !s.chars().any(char::is_whitespace)
+    })
+}
+
+fn is_short_number(s: &str) -> bool {
+  let body = s.strip_prefix('-').unwrap_or(s);
+  let (a, b) = match body.split_once('.') {
+    Some((a, b)) if !a.is_empty() && !b.is_empty() => (a, b),
+    Some(_) => return false,
+    None => (body, ""),
+  };
+  (1..=5).contains(&(a.len() + b.len()))
+    && a.bytes().all(|c| c.is_ascii_digit())
+    && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn is_unit_value(s: &str) -> bool {
+  let i = s
+    .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+    .unwrap_or(s.len());
+  i > 0
+    && i < s.len()
+    && is_short_number(&s[..i])
+    && in_words(SAFE_UNITS, &s[i..])
+}
+
+fn is_port_mapping(s: &str) -> bool {
+  let core = s
+    .strip_suffix("/tcp")
+    .or_else(|| s.strip_suffix("/udp"))
+    .unwrap_or(s);
+  core.split_once(':').is_some_and(|(a, b)| {
+    [a, b].into_iter().all(|p| {
+      (1..=5).contains(&p.len())
+        && p.bytes().all(|c| c.is_ascii_digit())
+        && p.parse::<u16>().is_ok_and(|n| n > 0)
+    })
   })
 }
 
-/// 剥离所有显式 `[[...]]` 与 `${...}` 引用，返回剩余文本与是否至少包含一个显式引用。
-fn strip_explicit_refs(value: &str) -> (String, bool) {
-  let bytes = value.as_bytes();
-  let mut out = String::with_capacity(value.len());
-  let mut found = false;
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i..].starts_with(b"[[")
-      && let Some(rel_end) = value[i + 2..].find("]]")
-      && rel_end > 0
-      && !value[i + 2..i + 2 + rel_end].contains('\n')
+/// 默认隐藏判定：只有明确安全的值才返回 `true`，其余一律打码为 `***`。
+pub(crate) fn safe_value(key: &str, value: &str) -> bool {
+  let v = value.trim();
+  if is_pure_wharf_ref(v) {
+    return true;
+  }
+  if is_sensitive_key(key) || v.is_empty() || v.contains('\n') {
+    return false;
+  }
+  let lower = v.to_ascii_lowercase();
+  in_words(SAFE_WORDS, &lower)
+    || is_short_number(&lower)
+    || is_unit_value(&lower)
+    || is_port_mapping(&lower)
+}
+
+fn is_valid_file_key(key: &str) -> bool {
+  let b = key.as_bytes();
+  (1..=40).contains(&b.len())
+    && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+    && b[1..].iter().all(|&c| {
+      c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')
+    })
+    && secret_detect::known_format(key).is_none()
+}
+
+fn strip_simple_quotes(s: &str) -> Option<&str> {
+  s.strip_prefix('"')
+    .and_then(|r| r.strip_suffix('"'))
+    .or_else(|| {
+      s.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))
+    })
+    .filter(|inner| !inner.contains(['"', '\'', '\\']))
+}
+
+/// 单行无状态脱敏：仅保留结构行与通过 `safe_value` 的单个键值，其余一律 `***`。
+fn redact_file_line(line: &str) -> (String, bool) {
+  let trimmed = line.trim();
+  let sec = trimmed
+    .strip_prefix("[[")
+    .and_then(|r| r.strip_suffix("]]"))
+    .or_else(|| {
+      trimmed.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+    });
+  if trimmed.is_empty()
+    || trimmed.bytes().all(|b| b"{}[](), \t".contains(&b))
+    || sec.is_some_and(is_valid_file_key)
+  {
+    return (line.to_string(), false);
+  }
+  let leading = line.len() - line.trim_start().len();
+  let hide = || (format!("{}***", &line[..leading]), true);
+  if trimmed.starts_with(['#', '-', '{', '['])
+    || trimmed.starts_with("//")
+  {
+    return hide();
+  }
+  let tail = &line[leading..];
+  let (quoted_key, key, sep, after_sep) =
+    if let Some(rest) = tail.strip_prefix('"') {
+      let Some((k, r)) = rest.split_once('"') else {
+        return hide();
+      };
+      let Some(after) = r.trim_start().strip_prefix(':') else {
+        return hide();
+      };
+      (true, k, b':', after)
+    } else {
+      let Some(idx) = tail.find([':', '=']) else {
+        return hide();
+      };
+      (
+        false,
+        tail[..idx].trim_end(),
+        tail.as_bytes()[idx],
+        &tail[idx + 1..],
+      )
+    };
+  if !is_valid_file_key(key)
+    || (!quoted_key
+      && sep == b':'
+      && !after_sep.is_empty()
+      && !after_sep.starts_with([' ', '\t']))
+  {
+    return hide();
+  }
+  let raw_val = after_sep.trim();
+  if sep == b':' && raw_val.is_empty() {
+    return (line.to_string(), false);
+  }
+  if sep == b'=' && (raw_val.is_empty() || raw_val.starts_with('=')) {
+    return hide();
+  }
+  let (val_body, comma) = raw_val
+    .strip_suffix(',')
+    .map_or((raw_val, ""), |v| (v.trim_end(), ","));
+  let multi = if val_body.starts_with(['"', '\'']) {
+    strip_simple_quotes(val_body).is_none()
+  } else {
+    (val_body.contains(',') && val_body.contains([':', '=']))
+      || val_body.split_whitespace().skip(1).any(|t| {
+        t.contains('=') || t.ends_with(':') || t.contains("\":")
+      })
+  };
+  if val_body.is_empty() || multi {
+    return hide();
+  }
+  let inner = match strip_simple_quotes(val_body) {
+    Some(inner) => inner,
+    None
+      if quoted_key
+        && val_body
+          .contains([',', '{', '}', '[', ']', ';', '"', '\'']) =>
     {
-      found = true;
-      i += 2 + rel_end + 2;
-      continue;
+      return hide();
     }
-    if bytes[i..].starts_with(b"${")
-      && let Some(rel_end) = value[i + 2..].find('}')
-    {
-      let inner = &value[i + 2..i + 2 + rel_end];
-      if inner
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && !inner.contains('\n')
-      {
-        found = true;
-        i += 2 + rel_end + 1;
-        continue;
+    None => val_body,
+  };
+  if safe_value(key, inner) {
+    return (line.to_string(), false);
+  }
+  let ws = after_sep.len() - after_sep.trim_start().len();
+  let prefix_end = line.len() - after_sep.len() + ws;
+  (format!("{}***{comma}", &line[..prefix_end]), true)
+}
+
+/// 逐行无状态脱敏配置文本。
+pub(crate) fn redact_lines(lines: &[&str]) -> (Vec<String>, bool) {
+  let mut out = Vec::with_capacity(lines.len());
+  let mut any = false;
+  for &line in lines {
+    let (masked, changed) = redact_file_line(line);
+    any |= changed;
+    out.push(masked);
+  }
+  (out, any)
+}
+
+fn normalize_path(path: &str) -> String {
+  let mut out = String::with_capacity(path.len());
+  let mut chars = path.chars().peekable();
+  while let Some(c) = chars.next() {
+    out.push(c);
+    if c == '[' {
+      while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
       }
     }
-    let ch = value[i..].chars().next().unwrap();
-    out.push(ch);
-    i += ch.len_utf8();
   }
-  (out, found)
+  out
 }
 
-/// 严格判断值是否仅为显式引用（如 `[[KEY]]`、`Bearer [[TOK]]`、`${VAR}`，
-/// 或仅密码位为引用的 URL）。普通 `$pass` 绝不豁免。
-pub(super) fn is_pure_ref_value(value: &str) -> bool {
-  let trimmed = value.trim();
-  if trimmed.is_empty() || trimmed.contains('\n') {
-    return false;
-  }
-  let (rest, found) = strip_explicit_refs(trimmed);
-  if !found {
-    return false;
-  }
-  let rest_trimmed = rest.trim();
-  if rest_trimmed.is_empty() {
-    return true;
-  }
-  let lower = rest_trimmed.to_ascii_lowercase();
-  if matches!(
-    lower.as_str(),
-    "bearer" | "basic" | "token" | "apikey" | "api-key"
-  ) {
-    return true;
-  }
-  // URL 中仅凭据位使用显式引用时（如 postgres://admin:[[DB_PASS]]@db:5432/app）。
-  if let Some((_, after_scheme)) = trimmed.split_once("://")
-    && let Some(authority) = after_scheme
-      .split(|c: char| {
-        c.is_whitespace() || matches!(c, '/' | '?' | '#')
-      })
-      .next()
-    && let Some((userinfo, _)) = authority.rsplit_once('@')
+/// 显式白名单归类；未归类的任何新字段与 `var` 一律返回 `FieldPolicy::SafeValue`（默认隐藏）。
+fn classify_field_path(kind: &str, path: &str) -> FieldPolicy {
+  let norm = normalize_path(path);
+  let p = norm.as_str();
+  let leaf = p.rsplit('.').next().unwrap_or(p);
+  if kind == KIND_SERVICE
+    && (matches!(
+      p,
+      "source.compose.content" | "source.build.dockerfile_content"
+    ) || (p.starts_with("files.") && p.ends_with(".content")))
   {
-    let cred = userinfo
-      .split_once(':')
-      .map(|(_, pass)| pass)
-      .unwrap_or(userinfo);
-    return !cred.is_empty() && is_pure_ref_value(cred);
+    return FieldPolicy::FileText;
   }
-  false
-}
-
-/// 敏感字段/敏感键下允许原样展示的极窄白名单：空、`***`、纯布尔/占位符、纯显式引用。
-/// 注意：纯数字（如 PIN / 数字密码）不豁免。
-pub(super) fn is_exempt_sensitive_value(value: &str) -> bool {
-  let trimmed = value.trim();
-  if trimmed.is_empty() || trimmed == "***" {
-    return true;
-  }
-  if is_pure_ref_value(trimmed) {
-    return true;
-  }
-  let lower = trimmed.to_ascii_lowercase();
-  matches!(
-    lower.as_str(),
-    "true"
-      | "false"
-      | "yes"
-      | "no"
-      | "on"
-      | "off"
-      | "null"
-      | "none"
-      | "disabled"
-      | "changeme"
-      | "example"
-      | "placeholder"
-      | "xxx"
-  )
-}
-
-fn is_secret_ref_path(path: &str) -> bool {
-  let leaf = path.rsplit('.').next().unwrap_or(path);
-  let leaf = leaf.split('[').next().unwrap_or(leaf);
-  matches!(
-    leaf,
-    "token_secret"
-      | "auth_secret"
-      | "eab_kid_secret"
-      | "eab_hmac_secret"
-      | "tls_cert"
-      | "tls_key"
-  ) || path.starts_with("build_secrets.")
-    || path.contains(".build_secrets.")
-    || path.starts_with("oidc_bearer.clients.")
-    || path.contains(".oidc_bearer.clients.")
-}
-
-/// 单一路径策略入口：把对象字段的判敏收敛到这里。
-fn classify_field_path(
-  kind: &str,
-  name: &str,
-  path: &str,
-) -> FieldPolicy {
-  if path == "heartbeat.token" || path.ends_with(".heartbeat.token") {
-    return FieldPolicy::AlwaysMask;
-  }
-  if is_secret_ref_path(path) {
-    return FieldPolicy::SecretRefName;
-  }
-  if path == "auth.value"
-    || path.ends_with(".auth.value")
-    || (path.starts_with("sso.login.") && path.ends_with(".body"))
+  if SECRET_REF_TABLES
+    .iter()
+    .any(|&(k, t)| k == kind && in_words(t, p))
+    || (kind == KIND_SERVICE
+      && p.starts_with("source.build.build_secrets."))
+    || (kind == KIND_ROUTE && p.starts_with("oidc_bearer.clients."))
   {
-    return FieldPolicy::SensitiveWhole;
+    return FieldPolicy::SecretRef;
   }
-  if kind == KIND_VAR && path == "value" {
-    return if is_sensitive_key(name) {
-      FieldPolicy::SensitiveWhole
-    } else {
-      FieldPolicy::TextBlock
-    };
+  if PLAIN_TABLES
+    .iter()
+    .any(|&(k, t)| k == kind && in_words(t, p))
+  {
+    return FieldPolicy::Plain;
   }
-  for prefix in [
-    "env.",
-    "source.build.build_args.",
-    "build_env.",
-    "monitor.headers.",
-    "headers.request_set.",
-    "headers.response_set.",
-  ] {
-    if let Some(key) = path.strip_prefix(prefix) {
-      return if is_sensitive_key(key) {
-        FieldPolicy::SensitiveWhole
-      } else {
-        FieldPolicy::TextBlock
-      };
+  let shared_plain = match kind {
+    KIND_SERVER => {
+      p.strip_prefix("task_limits.")
+        .or_else(|| p.strip_prefix("defaults.limits."))
+        .is_some_and(|f| in_words(LIMITS_FIELDS, f))
+        || ((p.starts_with("registry_mirrors.")
+          || p.starts_with("egress.groups."))
+          && p.ends_with("[]"))
     }
+    KIND_SERVICE => {
+      p.strip_prefix("limits.")
+        .is_some_and(|f| in_words(LIMITS_FIELDS, f))
+        || p.starts_with("pins.")
+        || p.starts_with("tmpfs.")
+        || p.starts_with("extra_hosts.")
+        || (p.starts_with("files.")
+          && in_words(
+            "file raw init_only mode owner on_change",
+            leaf,
+          ))
+        || (p.starts_with("port_checks.")
+          && matches!(leaf, "kind" | "domain"))
+        || (p.starts_with("ulimits.")
+          && matches!(leaf, "soft" | "hard"))
+        || (p.starts_with("container_limits.")
+          && in_words(LIMITS_FIELDS, leaf))
+        || (p.starts_with("networks.") && leaf == "internal")
+        || (p.starts_with("wait_for.")
+          && matches!(leaf, "kind" | "service" | "port" | "host"))
+    }
+    KIND_GATEWAY => {
+      p.strip_prefix("limits.")
+        .is_some_and(|f| in_words(LIMITS_FIELDS, f))
+        || p
+          .strip_prefix("tunnel_origin.")
+          .is_some_and(|f| in_words(TUNNEL_ORIGIN_FIELDS, f))
+        || (p.starts_with("frpc.udp_ports.") && p.ends_with("[]"))
+    }
+    KIND_ROUTE => {
+      p.strip_prefix("tunnel_origin.")
+        .is_some_and(|f| in_words(TUNNEL_ORIGIN_FIELDS, f))
+        || p
+          .strip_prefix("sso.login.steps[].")
+          .or_else(|| p.strip_prefix("sso.login.check."))
+          .is_some_and(|f| in_words("name method path expect[]", f))
+    }
+    KIND_EGRESS_PROXY => {
+      p.starts_with("rules.groups.") && p.ends_with("[]")
+    }
+    KIND_ACTION_SET => p
+      .strip_prefix("actions.")
+      .and_then(|r| r.split_once('.'))
+      .is_some_and(|(_, sub)| {
+        in_words("about effect returns[] response", sub)
+          || sub
+            .strip_prefix("args.")
+            .and_then(|r| r.split_once('.'))
+            .is_some_and(|(_, f)| {
+              in_words("type to position required repeat about", f)
+            })
+      }),
+    _ => false,
+  };
+  if shared_plain {
+    FieldPolicy::Plain
+  } else {
+    FieldPolicy::SafeValue
   }
-  let leaf = path.rsplit('.').next().unwrap_or(path);
-  let leaf_name = leaf.split('[').next().unwrap_or(leaf);
-  if is_sensitive_key(leaf_name) {
-    return FieldPolicy::SensitiveWhole;
-  }
-  FieldPolicy::TextBlock
 }
 
-/// 统一标量字符串字段脱敏入口（先判路径策略，再处理多行或行块脱敏）。
-pub(crate) fn redact_scalar_field(
+fn effective_key<'a>(
+  kind: &str,
+  name: &'a str,
+  path: &'a str,
+) -> &'a str {
+  if kind == KIND_VAR && path == "value" {
+    return name;
+  }
+  if path == "auth.value" || path.ends_with(".auth.value") {
+    return "auth";
+  }
+  let leaf = path.rsplit('.').next().unwrap_or(path);
+  let key = if leaf == "default" {
+    path.rsplit('.').nth(1).unwrap_or(leaf)
+  } else {
+    leaf
+  };
+  key.split('[').next().unwrap_or(key)
+}
+
+fn redact_scalar(
   kind: &str,
   name: &str,
   path: &str,
   raw: &str,
 ) -> (String, bool) {
-  if raw.is_empty() {
-    return (String::new(), false);
-  }
-  match classify_field_path(kind, name, path) {
-    FieldPolicy::AlwaysMask => ("***".into(), true),
-    FieldPolicy::SecretRefName => {
+  match classify_field_path(kind, path) {
+    FieldPolicy::Plain => (raw.to_string(), false),
+    FieldPolicy::SecretRef => {
       if raw.contains('\n')
-        || is_pem_begin(raw.trim())
         || secret_detect::detect_secret_value(raw).is_some()
+        || crate::log_redact::redact_text(raw) != raw
       {
-        return ("***".into(), true);
+        ("***".into(), true)
+      } else {
+        (raw.to_string(), false)
       }
-      let masked = crate::log_redact::redact_text(raw);
-      let changed = masked != raw;
-      (masked, changed)
     }
-    FieldPolicy::SensitiveWhole => {
-      if is_exempt_sensitive_value(raw) {
+    FieldPolicy::FileText => {
+      let lines: Vec<&str> = raw.lines().collect();
+      let (masked, changed) = redact_lines(&lines);
+      (masked.join("\n"), changed)
+    }
+    FieldPolicy::SafeValue => {
+      if safe_value(effective_key(kind, name, path), raw) {
         (raw.to_string(), false)
       } else {
         ("***".into(), true)
       }
     }
-    FieldPolicy::TextBlock => {
-      if raw.contains('\n') {
-        let raw_lines: Vec<&str> = raw.lines().collect();
-        let (masked_lines, changed) = redact_lines(&raw_lines);
-        return (masked_lines.join("\n"), changed);
-      }
-      if is_pem_begin(raw.trim())
-        || secret_detect::known_format(raw.trim()).is_some()
-      {
-        return ("***".into(), true);
-      }
-      let res = redact_single_line(raw);
-      (res.line, res.changed)
-    }
   }
-}
-
-/// 处理拆成数组元素的命令行（如 `command: ["mysql", "-u", "root", "-p", "secret"]`）。
-fn redact_command_array(
-  kind: &str,
-  name: &str,
-  path: &str,
-  items: &[Value],
-) -> (Value, bool) {
-  let mut out = Vec::with_capacity(items.len());
-  let mut any = false;
-  let mut cmd_bin: Option<&str> = None;
-  let mut mask_next = false;
-  let mut next_is_header = false;
-
-  for (idx, item) in items.iter().enumerate() {
-    let sub = format!("{path}[{idx}]");
-    let Value::String(raw) = item else {
-      let (v, c) = redact_value(kind, name, &sub, item);
-      any |= c;
-      out.push(v);
-      mask_next = false;
-      next_is_header = false;
-      continue;
-    };
-    let bare = raw.trim_matches(['\'', '"']);
-    let (key, val) = bare
-      .split_once('=')
-      .map_or((bare, None), |(k, v)| (k, Some(v)));
-    if cmd_bin.is_none()
-      && val.is_none()
-      && !bare.starts_with('-')
-      && !matches!(bare, "sudo" | "env" | "exec" | "command")
-    {
-      cmd_bin = bare.rsplit('/').next();
-    }
-    let sensitive_flag = is_sensitive_cli_flag(key, cmd_bin);
-    if next_is_header {
-      next_is_header = false;
-      if let Some(masked) = mask_header_kv(raw) {
-        any = true;
-        out.push(Value::String(masked));
-        continue;
-      }
-    } else if mask_next && !bare.starts_with('-') {
-      mask_next = false;
-      if !is_exempt_sensitive_value(bare) {
-        any = true;
-        out.push(Value::String("***".into()));
-        continue;
-      }
-    } else if let Some(pass) = key.strip_prefix("-p")
-      && !pass.is_empty()
-      && matches!(
-        cmd_bin,
-        Some("mysql" | "mariadb" | "mysqldump" | "redis-cli")
-      )
-      && !is_exempt_sensitive_value(pass)
-    {
-      any = true;
-      out.push(Value::String("-p***".into()));
-      continue;
-    }
-    let (masked, c) = redact_scalar_field(kind, name, &sub, raw);
-    any |= c;
-    out.push(Value::String(masked));
-    mask_next = sensitive_flag && val.is_none();
-    next_is_header = matches!(bare, "-H" | "--header");
-  }
-  (Value::Array(out), any)
 }
 
 /// 递归脱敏整份 JSON 配置（用于新增/删除对象的完整快照输出）。
@@ -468,23 +549,26 @@ pub(crate) fn redact_value(
 ) -> (Value, bool) {
   match value {
     Value::String(s) => {
-      let (masked, changed) =
-        redact_scalar_field(kind, name, path, s);
+      let (masked, changed) = redact_scalar(kind, name, path, s);
       (Value::String(masked), changed)
     }
-    Value::Number(_)
-      if matches!(
-        classify_field_path(kind, name, path),
-        FieldPolicy::AlwaysMask | FieldPolicy::SensitiveWhole
-      ) =>
+    Value::Number(_) | Value::Bool(_)
+      if classify_field_path(kind, path)
+        == FieldPolicy::SafeValue =>
     {
-      (Value::String("***".into()), true)
+      if safe_value(
+        effective_key(kind, name, path),
+        &value.to_string(),
+      ) {
+        (value.clone(), false)
+      } else {
+        (Value::String("***".into()), true)
+      }
     }
     Value::Object(map) => {
       let mut out = Map::new();
       let mut any = false;
-      let keys: BTreeSet<&String> = map.keys().collect();
-      for key in keys {
+      for key in map.keys().collect::<BTreeSet<_>>() {
         let sub = if path.is_empty() {
           key.clone()
         } else {
@@ -497,12 +581,6 @@ pub(crate) fn redact_value(
       (Value::Object(out), any)
     }
     Value::Array(items) => {
-      if matches!(path, "command" | "entrypoint")
-        || path.ends_with(".command")
-        || path.ends_with(".entrypoint")
-      {
-        return redact_command_array(kind, name, path, items);
-      }
       let mut out = Vec::with_capacity(items.len());
       let mut any = false;
       for (idx, item) in items.iter().enumerate() {
@@ -585,9 +663,7 @@ fn walk_diff(
     *truncated = true;
     return;
   }
-  // 仅普通文本块允许展开多行对比；敏感路径一律先走整值脱敏，杜绝多行明文绕过。
-  let policy = classify_field_path(kind, name, path);
-  if policy == FieldPolicy::TextBlock
+  if classify_field_path(kind, path) == FieldPolicy::FileText
     && let (Some(Value::String(b)), Some(Value::String(a))) =
       (before, after)
     && (b.contains('\n') || a.contains('\n'))
@@ -611,31 +687,23 @@ fn walk_diff(
     });
     return;
   }
-  let (masked_before, red_b) = match before {
-    Some(v) => {
-      let (m, r) = redact_value(kind, name, path, v);
-      (Some(m), r)
-    }
-    None => (None, false),
-  };
-  let (masked_after, red_a) = match after {
-    Some(v) => {
-      let (m, r) = redact_value(kind, name, path, v);
-      (Some(m), r)
-    }
-    None => (None, false),
-  };
-  let redacted = red_b || red_a;
+  let (masked_before, red_b) = before.map_or((None, false), |v| {
+    let (m, r) = redact_value(kind, name, path, v);
+    (Some(m), r)
+  });
+  let (masked_after, red_a) = after.map_or((None, false), |v| {
+    let (m, r) = redact_value(kind, name, path, v);
+    (Some(m), r)
+  });
   let hidden_change = masked_before == masked_after;
-  let note = hidden_change.then(|| HIDDEN_CHANGE_NOTE.to_string());
   out.push(DiffFieldChange {
     path: path.to_string(),
     before: masked_before,
     after: masked_after,
     lines: Vec::new(),
-    redacted,
+    redacted: red_b || red_a,
     hidden_change,
-    note,
+    note: hidden_change.then(|| HIDDEN_CHANGE_NOTE.to_string()),
     truncated: false,
   });
 }

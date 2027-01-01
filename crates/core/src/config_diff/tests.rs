@@ -232,15 +232,20 @@ async fn diff_reports_field_changes_added_removed_and_associated_runs()
     field_paths,
     ["env.LOG_LEVEL", "env.TZ", "source.image"]
   );
-  assert_eq!(alpha.fields[1].before, Some(json!("UTC")));
-  assert_eq!(alpha.fields[1].after, Some(json!("Asia/Shanghai")));
+  // env 走默认隐藏：debug 属于固定安全词表可展示；TZ 非安全字面量默认隐藏。
+  assert_eq!(alpha.fields[0].after, Some(json!("debug")));
+  assert!(!alpha.fields[0].redacted);
+  assert_eq!(alpha.fields[1].before, Some(json!("***")));
+  assert_eq!(alpha.fields[1].after, Some(json!("***")));
+  assert!(alpha.fields[1].redacted);
+  assert!(alpha.fields[1].hidden_change);
   assert_eq!(alpha.fields[2].before, Some(json!("fixture:1")));
   assert_eq!(alpha.fields[2].after, Some(json!("fixture:2")));
 
   assert_eq!(view.items[1].status, DiffStatus::Removed);
   assert!(view.items[1].before.is_some());
   assert_eq!(view.items[2].status, DiffStatus::Added);
-  assert!(view.items[2].after.is_some());
+  assert_eq!(view.items[2].after, Some(json!({ "value": "***" })));
 
   assert_eq!(view.runs.len(), 1);
   assert_eq!(view.runs[0].run_id, r2);

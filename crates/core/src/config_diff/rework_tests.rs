@@ -59,11 +59,26 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
     .db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
+      let spec_v0 = serde_json::to_string(&v0).unwrap();
       let spec_v2 = serde_json::to_string(&v2).unwrap();
       tx.execute(
         "INSERT INTO resources (kind, name, spec, meta, version, created_at, updated_at)
          VALUES ('service', 'app', ?1, '{\"instance_id\":\"inst_t\"}', 3, ?2, ?3)",
         params![spec_v2, start - 10_000, start + count as i64],
+      )
+      .map_err(sql_err)?;
+      // 长期未改对象：updated_at <= start，截断时仍应判为未变，不得误报 no_history。
+      tx.execute(
+        "INSERT INTO resources (kind, name, spec, meta, version, created_at, updated_at)
+         VALUES ('service', 'stable', ?1, '{\"instance_id\":\"inst_s\"}', 1, ?2, ?2)",
+        params![spec_v0, start - 86_400_000],
+      )
+      .map_err(sql_err)?;
+      // 仅在截断丢弃区内改过的对象：updated_at > start，仍须标 no_history。
+      tx.execute(
+        "INSERT INTO resources (kind, name, spec, meta, version, created_at, updated_at)
+         VALUES ('service', 'dropped_only', ?1, '{\"instance_id\":\"inst_d\"}', 2, ?2, ?3)",
+        params![spec_v2, start - 10_000, start + 2],
       )
       .map_err(sql_err)?;
 
@@ -134,13 +149,12 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
     .await
     .unwrap();
 
-  // from -> now：不得把 seq=count 的 before(v1) 当成 start 时的值(v0)，必须标 no_history。
+  // from -> now：app 与 dropped_only 标 no_history，长期未改的 stable 判为未变（不出现）。
   let to_now = config_diff(
     State(state.clone()),
     full_auth("reader"),
     Query(DiffQuery {
       from: Some(start.to_string()),
-      service: Some("app".into()),
       ..Default::default()
     }),
   )
@@ -148,8 +162,17 @@ async fn truncated_undo_history_marks_dropped_gap_as_no_history() {
   .unwrap()
   .0;
   assert!(to_now.truncated);
-  assert_eq!(to_now.items.len(), 1);
-  assert_eq!(to_now.items[0].status, DiffStatus::NoHistory);
+  let by_addr: BTreeMap<&str, &DiffItem> = to_now
+    .items
+    .iter()
+    .map(|i| (i.address.as_str(), i))
+    .collect();
+  assert!(!by_addr.contains_key("service/stable"));
+  assert_eq!(by_addr["service/app"].status, DiffStatus::NoHistory);
+  assert_eq!(
+    by_addr["service/dropped_only"].status,
+    DiffStatus::NoHistory
+  );
 
   // from -> 截断区内的 to：同样必须标 no_history，绝不误判“无变化”。
   let in_gap = config_diff(

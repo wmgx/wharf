@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
+use serde_json::{Map, Value, json};
 use wharf_api_types::{
   ApiError,
   agent::ImageInfo,
   normalize_host,
-  spec::{Change, RouteSpec, ServiceSpec},
+  spec::{Change, FileSpec, RouteSpec, ServiceSpec},
 };
 
 use crate::{
@@ -69,6 +70,58 @@ pub(super) struct ReconstructCtx<'a> {
   pub(super) history_truncated: bool,
   pub(super) scan_floor_seq: Option<i64>,
   pub(super) scan_floor_at_ms: Option<i64>,
+}
+
+/// 把历史或当前 [Content] 规范化为可逐字段比较的 JSON 值。
+/// 服务的 `files` 列表按 `path` 展开为有序对象，避免顺序变动造成噪声。
+pub(super) fn content_to_value(
+  content: &Content,
+) -> Result<Value, ApiError> {
+  match content {
+    Content::Server(s) => serde_json::to_value(s).map_err(json_err),
+    Content::Service { spec, pins, commit } => {
+      let mut value = serde_json::to_value(spec).map_err(json_err)?;
+      if let Some(obj) = value.as_object_mut() {
+        if !spec.files.is_empty() {
+          let mut files_map = Map::new();
+          let mut sorted: Vec<&FileSpec> =
+            spec.files.iter().collect();
+          sorted.sort_by(|a, b| a.path.cmp(&b.path));
+          for file in sorted {
+            let mut f =
+              serde_json::to_value(file).map_err(json_err)?;
+            if let Some(fobj) = f.as_object_mut() {
+              fobj.remove("path");
+            }
+            files_map.insert(file.path.clone(), f);
+          }
+          obj.insert("files".into(), Value::Object(files_map));
+        }
+        if !pins.is_empty() {
+          obj.insert(
+            "pins".into(),
+            serde_json::to_value(pins).map_err(json_err)?,
+          );
+        }
+        if let Some(sha) = commit {
+          obj.insert("commit".into(), Value::String(sha.clone()));
+        }
+      }
+      Ok(value)
+    }
+    Content::Gateway(g) => serde_json::to_value(g).map_err(json_err),
+    Content::Route(r) => serde_json::to_value(r).map_err(json_err),
+    Content::Edge(e) => serde_json::to_value(e).map_err(json_err),
+    Content::Bookmark(b) => serde_json::to_value(b).map_err(json_err),
+    Content::ActionSet(a) => {
+      serde_json::to_value(a).map_err(json_err)
+    }
+    Content::EgressProxy(p) => {
+      serde_json::to_value(p).map_err(json_err)
+    }
+    Content::Var(v) => Ok(json!({ "value": v })),
+    Content::Dns(d) => serde_json::to_value(d).map_err(json_err),
+  }
 }
 
 /// 从 `UndoRecord.inverse_changes` 与 `non_reversible_reasons` 提取每个受影响地址的写入前状态。
@@ -386,7 +439,9 @@ pub(super) fn reconstruct_at(
     });
   }
 
-  // 撤销历史因超过扫描上限发生截断且锚点早于已扫描边界时，无法确定缺失区间是否变更，直接标无历史。
+  // 撤销历史因超过扫描上限发生截断且锚点早于已扫描边界时：
+  // 长期未改（无后续撤销记录且 resources.updated_at <= anchor.at_ms 且无未记录漂移）的对象仍判为未变；
+  // 其余无法确认缺失区间是否变更的对象一律标无历史。
   if ctx.history_truncated
     && anchor_before_scan_floor(
       anchor,
@@ -394,6 +449,13 @@ pub(super) fn reconstruct_at(
       ctx.scan_floor_at_ms,
     )
   {
+    if u_next.is_none()
+      && let (Some(curr), Some(m)) = (&current, meta)
+      && m.updated_at <= anchor.at_ms
+      && !u_prev.is_some_and(|p| p.after.as_ref() != Some(curr))
+    {
+      return Ok(Reconstructed::Present(curr.clone(), "current"));
+    }
     return Ok(Reconstructed::Unknown(
       "变更历史超过扫描上限已被截断，无法确定该时间点的配置".into(),
     ));
