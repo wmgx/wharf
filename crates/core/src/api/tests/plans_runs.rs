@@ -938,6 +938,8 @@ async fn reverse_generated_up_request_produces_zero_plan_items() {
         }
         _ => Err(wharf_api_types::ApiError::internal("测试不支持")),
       });
+      s.hub.enable_mock_build_v2("s1");
+      s.hub.enable_mock_build_v3("s1");
       let snap = snapshot::load(&s.db).await.unwrap();
       let seeded =
         planner::make_plan_inner(&s, seed_req, snap, true, true)
