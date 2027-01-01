@@ -83,17 +83,29 @@ elif [ -n "${ZSH_VERSION-}" ]; then
 else
   # dash 没有提示符钩子。PS1 帧通知接收进程调用一次恢复函数，确认恢复后才交付结果。
   _W_prompt=$PS1
-  _W_traps=$(trap)
-  trap 'trap - INT; _W_interrupt=130; kill -INT $$' INT
   PS1="$(printf '\033]9;NONCEP')"'${_W_interrupt:-$?}'"$(printf '\007')"
   _W_restore() {
     PS1=$_W_prompt
-    trap - INT
-    eval " $_W_traps"
+    if [ -n "${_W_traps+x}" ]; then
+      trap - INT
+      eval " $_W_traps"
+    fi
     unset _W_prompt _W_traps _W_interrupt
     unset -f _W_restore
     printf '\033]9;NONCEE%d\007' "$1"
   }
+  # 部分 dash 在命令替换的子 shell 中会清掉陷阱，必须在当前 shell 保存。
+  if _W_copy=$(command -p mktemp); then
+    trap > "$_W_copy"
+    _W_traps=$(command -p cat "$_W_copy")
+    command -p rm -f -- "$_W_copy"
+    unset _W_copy
+    trap 'trap - INT; _W_interrupt=130; kill -INT $$' INT
+  else
+    unset _W_copy
+    printf '\033]9;NONCEB\007无法保存信号处理设置，请检查临时目录。\n'
+    return 1
+  fi
 fi
 printf '\033]9;NONCEB\007'
 if [ -n "${BASH_VERSION-}" ]; then
@@ -363,15 +375,20 @@ class Pipe:
                 eof.set_result(None)
 
         loop.add_reader(0, receive)
-        async with listener:
-            await eof
+        await eof
+        # 新版 asyncio 的 wait_closed 还会等所有客户端断开。先唤醒 run/read 再关闭。
         if self.command and not self.begin:
             self.write(self.pending)
         self.finish(self.code, True)
-        if Path(self.tag).is_socket():
-            (self.folder / "end").write_text(json.dumps(self.state()))
+        try:
+            if Path(self.tag).is_socket():
+                (self.folder / "end").write_text(json.dumps(self.state()))
+        except FileNotFoundError:
+            pass  # stop 已经删除这一代目录。
+        listener.close()
         if clients:
             await asyncio.gather(*clients, return_exceptions=True)
+        await listener.wait_closed()
         self.log.close()
 
 
