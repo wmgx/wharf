@@ -20,14 +20,14 @@ use crate::{
   login::hash_password,
 };
 
-struct TestCore {
-  dir: tempfile::TempDir,
-  state: Arc<AppState>,
-  admin_password: String,
-  admin_token: String,
+pub(super) struct TestCore {
+  pub(super) dir: tempfile::TempDir,
+  pub(super) state: Arc<AppState>,
+  pub(super) admin_password: String,
+  pub(super) admin_token: String,
 }
 
-async fn setup_core(with_admin: bool) -> TestCore {
+pub(super) async fn setup_core(with_admin: bool) -> TestCore {
   let dir = tempfile::tempdir().unwrap();
   let db_path = dir.path().join("wharf.db");
   let db = Db::open(&db_path).unwrap();
@@ -89,11 +89,11 @@ async fn setup_core(with_admin: bool) -> TestCore {
   }
 }
 
-fn local_peer(last_octet: u8) -> SocketAddr {
+pub(super) fn local_peer(last_octet: u8) -> SocketAddr {
   SocketAddr::from(([127, 0, 0, last_octet], 45678))
 }
 
-fn admin_auth(
+pub(super) fn admin_auth(
   perms: &[Perm],
   services: Option<BTreeSet<String>>,
 ) -> Auth {
@@ -107,7 +107,7 @@ fn admin_auth(
   }
 }
 
-fn authed_request(
+pub(super) fn authed_request(
   method: Method,
   uri: &str,
   token: &str,
@@ -231,6 +231,7 @@ async fn router_rekey_no_self_deadlock_and_write_gate_blocks_concurrent_writes()
       keep_prev_hours: Some(168),
     },
     Some(db::RekeyFault::CommitErrActuallyCommitted),
+    None,
   )
   .await
   .unwrap_err();
@@ -292,6 +293,7 @@ async fn rekey_rejects_when_locked_or_frozen_or_armed() {
         keep_prev_hours: Some(168),
       },
       None,
+      None,
     )
   };
 
@@ -299,12 +301,7 @@ async fn rekey_rejects_when_locked_or_frozen_or_armed() {
   let apply_lock = tc
     .state
     .locks
-    .acquire(
-      LockSpec::Apply {
-        run_id: "r1".into(),
-      },
-      "部署中",
-    )
+    .acquire(LockSpec::apply(["app".into()]), "部署中")
     .unwrap();
   assert_eq!(call_rekey().await.unwrap_err().0.code, ErrorCode::Busy);
   drop(apply_lock);

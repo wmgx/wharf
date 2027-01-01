@@ -72,9 +72,9 @@ pub(crate) struct CoreMove {
   waiting_agents_at: std::sync::OnceLock<Instant>,
   listen: Option<SocketAddr>,
   writes: Arc<tokio::sync::RwLock<()>>,
-  draining: AtomicBool,
-  pause_reason: Mutex<Option<&'static str>>,
-  writes_locked_until_restart: AtomicBool,
+  draining: Arc<AtomicBool>,
+  pause_reason: Arc<Mutex<Option<&'static str>>>,
+  writes_locked_until_restart: Arc<AtomicBool>,
   next_write: AtomicU64,
   active_writes: Arc<Mutex<std::collections::BTreeMap<u64, String>>>,
   operation: Arc<tokio::sync::Mutex<()>>,
@@ -153,24 +153,32 @@ impl Drop for Drain<'_> {
   }
 }
 
-struct PauseReasonGuard<'a>(&'a CoreMove);
+struct OwnedDrain(Arc<AtomicBool>);
 
-impl Drop for PauseReasonGuard<'_> {
+impl Drop for OwnedDrain {
   fn drop(&mut self) {
-    if !self.0.writes_locked_until_restart.load(Ordering::Acquire) {
-      *self
-        .0
-        .pause_reason
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    self.0.store(false, Ordering::Release);
+  }
+}
+
+struct OwnedPauseReasonGuard {
+  pause_reason: Arc<Mutex<Option<&'static str>>>,
+  writes_locked_until_restart: Arc<AtomicBool>,
+}
+
+impl Drop for OwnedPauseReasonGuard {
+  fn drop(&mut self) {
+    if !self.writes_locked_until_restart.load(Ordering::Acquire) {
+      *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+        None;
     }
   }
 }
 
-pub(crate) struct WritePause<'a> {
+pub(crate) struct WritePause {
   _writes: tokio::sync::OwnedRwLockWriteGuard<()>,
-  _drain: Drain<'a>,
-  _reason: PauseReasonGuard<'a>,
+  _drain: OwnedDrain,
+  _reason: OwnedPauseReasonGuard,
 }
 
 impl CoreMove {
@@ -228,14 +236,20 @@ impl CoreMove {
   pub(crate) async fn pause_writes(
     &self,
     reason: &'static str,
-  ) -> Result<WritePause<'_>, ApiError> {
+  ) -> Result<WritePause, ApiError> {
     if self.writes_locked_until_restart() {
       return Err(self.busy_error());
     }
     *self.pause_reason.lock().unwrap_or_else(|e| e.into_inner()) =
       Some(reason);
-    let reason_guard = PauseReasonGuard(self);
-    let drain = self.start_drain();
+    let reason_guard = OwnedPauseReasonGuard {
+      pause_reason: self.pause_reason.clone(),
+      writes_locked_until_restart: self
+        .writes_locked_until_restart
+        .clone(),
+    };
+    self.draining.store(true, Ordering::Release);
+    let drain = OwnedDrain(self.draining.clone());
     let writes = self.drain_writes().await?;
     Ok(WritePause {
       _writes: writes,

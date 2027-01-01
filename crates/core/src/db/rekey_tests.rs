@@ -191,6 +191,7 @@ pub(super) fn params_for(
     actor: "tester".into(),
     source: Some("127.0.0.1".into()),
     fault,
+    pause_hook: None,
   }
 }
 

@@ -1,10 +1,6 @@
 //! 在线主密钥轮换事务引擎（Write-Ahead Key Staging + 不确定态三重写冻结）。
 
-use std::{
-  fs,
-  io::ErrorKind,
-  path::{Path, PathBuf},
-};
+use std::{fs, io::ErrorKind, path::PathBuf};
 
 use rusqlite::{Connection, TransactionBehavior};
 use wharf_api_types::{
@@ -25,14 +21,32 @@ use super::{
     write_atomic_key_file,
   },
   now_ms,
-  rekey_purge::cleanup_historical_prev_after_promote,
+  rekey_purge::{
+    cleanup_historical_prev_after_promote,
+    cleanup_next_before_commit_or_freeze, enter_uncertain_freeze,
+  },
   set_setting, setting,
   slots::{
-    ALL_ENCRYPTED_SLOTS, EncryptedSlot, has_any_encrypted_row,
-    verify_all_slots_decryptable,
+    ALL_ENCRYPTED_SLOTS, EncryptedSlot, verify_all_slots_decryptable,
   },
   sql_err,
 };
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct RekeyPauseHook {
+  pub entered: std::sync::Arc<tokio::sync::Notify>,
+  pub release: std::sync::Arc<
+    std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+  >,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for RekeyPauseHook {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("RekeyPauseHook")
+  }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RekeyParams {
@@ -43,6 +57,8 @@ pub(crate) struct RekeyParams {
   pub source: Option<String>,
   #[cfg(test)]
   pub fault: Option<RekeyFault>,
+  #[cfg(test)]
+  pub pause_hook: Option<RekeyPauseHook>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,14 +79,14 @@ pub(crate) struct RekeyError {
 }
 
 impl RekeyError {
-  fn normal(error: ApiError) -> Self {
+  pub(super) fn normal(error: ApiError) -> Self {
     Self {
       error,
       freeze_until_restart: false,
     }
   }
 
-  fn freeze(error: ApiError) -> Self {
+  pub(super) fn freeze(error: ApiError) -> Self {
     Self {
       error,
       freeze_until_restart: true,
@@ -97,6 +113,8 @@ pub(crate) enum RekeyFault {
   CrashAfterCommitBeforeRename,
   /// F5：Step 4 rename(secrets.key.next, secrets.key) 返回模拟 IO 错误。
   RenameNextFailed,
+  /// 提交后 panic：验证 catch_unwind 在同一 DbInner 锁内设 query_only=ON + credentials_broken=true 并返回 freeze。
+  PanicAfterCommit,
 }
 
 impl Db {
@@ -117,6 +135,8 @@ impl Db {
 
   /// 在同一把 `DbInner` 锁内完成热快照（可选）、预落盘 `.next`、单事务全量重加密、
   /// WAL 截断、留存 `.prev`、原子替换 `secrets.key` 及内存即时切换。
+  /// 发生 panic 时通过 `catch_unwind` 在释放 `DbInner` 锁之前即刻设置 `credentials_broken`
+  /// 与 `PRAGMA query_only = ON` 并返回 `freeze`，彻底消除中间写入窗口。
   pub(crate) async fn rekey_with_snapshot(
     &self,
     params: RekeyParams,
@@ -124,12 +144,29 @@ impl Db {
     let inner = self.inner.clone();
     tokio::task::spawn_blocking(move || {
       let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
-      rekey_locked(&mut guard, params)
+      match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || rekey_locked(&mut guard, params),
+      )) {
+        Ok(result) => result,
+        Err(_) => {
+          guard.credentials_broken = true;
+          if let Err(e) =
+            guard.conn.pragma_update(None, "query_only", true)
+          {
+            tracing::error!(
+              "主密钥轮换 panic 兜底设置 PRAGMA query_only=ON 失败：{e}"
+            );
+          }
+          Err(RekeyError::freeze(ApiError::internal(
+            "主密钥轮换过程中发生异常中断，已保留现场并冻结全部写入，请检查日志并重启控制面完成恢复",
+          )))
+        }
+      }
     })
     .await
     .map_err(|e| {
-      RekeyError::normal(ApiError::internal(format!(
-        "主密钥轮换阻塞任务失败：{e}"
+      RekeyError::freeze(ApiError::internal(format!(
+        "主密钥轮换阻塞任务异常退出，已冻结全部写入，请重启控制面完成恢复：{e}"
       )))
     })?
   }
@@ -277,18 +314,46 @@ fn rekey_locked(
   let new_fp = new_key.fingerprint();
   let new_credentials = CredentialsKey::new(&new_key.0);
 
-  write_atomic_key_file(
+  if let Err(e) = write_atomic_key_file(
     &next_tmp,
     &next_path,
     &new_key.0,
     &[&key_path],
-  )
-  .map_err(|e| {
-    RekeyError::normal(ApiError::internal(format!(
+  ) {
+    let err = ApiError::internal(format!(
       "预落盘 secrets.key.next 失败：{}",
       e.kind()
-    )))
-  })?;
+    ));
+    // 若 rename 已完成但 sync_dir 报错导致 .next 留在盘上，须走清理或冻结守卫，绝不放任残留。
+    if !matches!(
+      fs::symlink_metadata(&next_path),
+      Err(meta_err) if meta_err.kind() == ErrorKind::NotFound
+    ) {
+      return cleanup_next_before_commit_or_freeze(
+        inner,
+        &key_path,
+        &next_path,
+        &old_fp,
+        &new_fp,
+        new_credentials,
+        err,
+      );
+    }
+    return Err(RekeyError::normal(err));
+  }
+
+  #[cfg(test)]
+  if let Some(hook) = &params.pause_hook {
+    hook.entered.notify_one();
+    if let Some(rx) = hook
+      .release
+      .lock()
+      .unwrap_or_else(|p| p.into_inner())
+      .take()
+    {
+      let _ = rx.recv();
+    }
+  }
 
   #[cfg(test)]
   match params.fault {
@@ -313,10 +378,25 @@ fn rekey_locked(
   }
 
   // [Step 3] 事务外确保 PRAGMA synchronous = FULL（结束后恢复原值）。
-  let prev_sync: i64 = inner
-    .conn
-    .pragma_query_value(None, "synchronous", |r| r.get(0))
-    .map_err(|e| RekeyError::normal(sql_err(e)))?;
+  // 此时 .next 已落盘，查询或设置失败均须经 cleanup_next_before_commit_or_freeze 清理或冻结。
+  let prev_sync: i64 =
+    match inner
+      .conn
+      .pragma_query_value(None, "synchronous", |r| r.get(0))
+    {
+      Ok(level) => level,
+      Err(e) => {
+        return cleanup_next_before_commit_or_freeze(
+          inner,
+          &key_path,
+          &next_path,
+          &old_fp,
+          &new_fp,
+          new_credentials,
+          sql_err(e),
+        );
+      }
+    };
   let restore_sync = (prev_sync < 2).then_some(prev_sync);
   if prev_sync < 2
     && let Err(e) =
@@ -352,6 +432,10 @@ fn rekey_locked(
 
   let counts = match step3 {
     Step3Result::Committed(counts) => {
+      #[cfg(test)]
+      if params.fault == Some(RekeyFault::PanicAfterCommit) {
+        panic!("测试注入：tx.commit() 之后发生 panic");
+      }
       #[cfg(test)]
       if params.fault
         == Some(RekeyFault::CrashAfterCommitBeforeRename)
@@ -642,99 +726,5 @@ fn restore_synchronous(conn: &Connection, restore: Option<i64>) {
     && let Err(e) = conn.pragma_update(None, "synchronous", level)
   {
     tracing::warn!("恢复 PRAGMA synchronous={level} 失败：{e}");
-  }
-}
-
-/// §5.4 #1：仅当 rollback 完整、磁盘 secrets.key(OLD) 32B 完好且全量可解、
-/// 且 db_fp != Some(new_fp) 时才删除 secrets.key.next；否则保留 .next 并冻结写入。
-fn cleanup_next_before_commit_or_freeze(
-  inner: &mut DbInner,
-  key_path: &Path,
-  next_path: &Path,
-  old_fp: &str,
-  new_fp: &str,
-  new_credentials: CredentialsKey,
-  original_err: ApiError,
-) -> Result<RekeyOutcome, RekeyError> {
-  let disk_old_ok = matches!(
-    read_regular_key_file(key_path),
-    Ok(KeyFileRead::Valid(ref k)) if k.fingerprint() == old_fp
-  );
-  let db_old_ok = verify_all_slots_decryptable(
-    &inner.conn,
-    &inner.credentials,
-    false,
-  )
-  .is_ok();
-  let db_fp_ok = setting(&inner.conn, KEY_FINGERPRINT_SETTING)
-    .is_ok_and(|fp| fp.as_deref() != Some(new_fp));
-
-  if disk_old_ok && db_old_ok && db_fp_ok {
-    let remove_res = fs::remove_file(next_path)
-      .and_then(|()| next_path.parent().map_or(Ok(()), sync_dir));
-    if remove_res.is_ok() {
-      return Err(RekeyError::normal(original_err));
-    }
-  }
-
-  enter_uncertain_freeze(inner, new_credentials, new_fp);
-  Err(RekeyError::freeze(ApiError::internal(format!(
-    "主密钥轮换回滚后安全复核未通过，已保留 secrets.key.next 并冻结写入，请检查磁盘后重启控制面：{}",
-    original_err.message
-  ))))
-}
-
-/// 探测库内实际密钥归属以对齐内存密钥（或置位 credentials_broken），
-/// 并立即对 SQLite 连接开启 `PRAGMA query_only = ON`。
-fn enter_uncertain_freeze(
-  inner: &mut DbInner,
-  new_credentials: CredentialsKey,
-  new_fp: &str,
-) {
-  let db_fp = setting(&inner.conn, KEY_FINGERPRINT_SETTING);
-  let has_cipher = has_any_encrypted_row(&inner.conn);
-  match (db_fp, has_cipher) {
-    (Ok(db_fp), Ok(has_cipher)) => {
-      let has_cipher = has_cipher.is_some();
-      let old_ok = if has_cipher {
-        verify_all_slots_decryptable(
-          &inner.conn,
-          &inner.credentials,
-          false,
-        )
-        .is_ok()
-      } else {
-        db_fp.as_deref() != Some(new_fp)
-      };
-      let new_ok = if has_cipher {
-        verify_all_slots_decryptable(
-          &inner.conn,
-          &new_credentials,
-          false,
-        )
-        .is_ok()
-      } else {
-        db_fp.as_deref() == Some(new_fp)
-      };
-      if new_ok
-        && (!old_ok
-          || (!has_cipher && db_fp.as_deref() == Some(new_fp)))
-      {
-        inner.credentials = new_credentials;
-      } else if old_ok && !new_ok && db_fp.as_deref() != Some(new_fp)
-      {
-        // 内存维持 old_credentials，但绝不删除 .next。
-      } else {
-        inner.credentials_broken = true;
-      }
-    }
-    _ => {
-      inner.credentials_broken = true;
-    }
-  }
-  if let Err(e) = inner.conn.pragma_update(None, "query_only", true) {
-    tracing::error!(
-      "主密钥异常冻结设置 PRAGMA query_only=ON 失败：{e}"
-    );
   }
 }

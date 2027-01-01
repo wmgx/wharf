@@ -189,6 +189,8 @@ pub async fn rekey(
     req,
     #[cfg(test)]
     None,
+    #[cfg(test)]
+    None,
   )
   .await
 }
@@ -203,6 +205,7 @@ pub(crate) async fn rekey_inner(
   sealed: Option<Extension<crate::cli_tunnel::Sealed>>,
   req: CoreRekeyRequest,
   #[cfg(test)] fault: Option<db::RekeyFault>,
+  #[cfg(test)] pause_hook: Option<db::RekeyPauseHook>,
 ) -> ApiResult<CoreRekeyResult> {
   require_rekey_auth(&auth, "轮换控制面主密钥")?;
   require_sealed_or_local(sealed, peer, &headers)?;
@@ -272,183 +275,180 @@ pub(crate) async fn rekey_inner(
   )
   .await?;
 
-  if s.core_move.writes_locked_until_restart() {
-    return Err(s.core_move.busy_error().into());
-  }
-  if s.core_move.frozen() || s.core_move.is_takeover() {
-    return Err(
-      ApiError::new(
+  let skip_snapshot = req.skip_snapshot;
+  let actor_name = auth.name;
+  // 从拿锁到设置冻结、释放闸门、补审计、发回执全部放入独立 tokio 任务执行，
+  // 防止客户端断开导致 handler future 被丢弃时提前释放锁或漏设冻结。
+  let task = tokio::spawn(async move {
+    if s.core_move.writes_locked_until_restart() {
+      return Err(s.core_move.busy_error());
+    }
+    if s.core_move.frozen() || s.core_move.is_takeover() {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "控制面正在搬迁，禁止轮换主密钥",
-      )
-      .into(),
-    );
-  }
-  let Some(move_op) = s.core_move.try_lock_operation() else {
-    return Err(
-      ApiError::new(
+      ));
+    }
+    let Some(move_op) = s.core_move.try_lock_operation() else {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "控制面正在执行搬迁操作，禁止轮换主密钥",
-      )
-      .into(),
-    );
-  };
-  let global_lock =
-    s.locks.acquire(LockSpec::Global, "轮换控制面主密钥")?;
-  let Ok(key_op) = s.key.operation.try_lock() else {
-    return Err(
-      ApiError::new(
+      ));
+    };
+    let global_lock =
+      s.locks.acquire(LockSpec::Global, "轮换控制面主密钥")?;
+    let Ok(key_op) = s.key.operation.try_lock() else {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "控制面正在执行密钥或备份操作，请稍后重试",
-      )
-      .into(),
-    );
-  };
-  if s.runs.active_count() > 0 {
-    return Err(
-      ApiError::new(
+      ));
+    };
+    if s.runs.active_count() > 0 {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "存在正在运行的执行任务，禁止轮换主密钥",
-      )
-      .into(),
-    );
-  }
-  check_db_preconditions(&s).await?;
+      ));
+    }
+    check_db_preconditions(&s).await?;
 
-  let write_pause =
-    s.core_move.pause_writes(REKEY_PAUSE_REASON).await?;
+    let write_pause =
+      s.core_move.pause_writes(REKEY_PAUSE_REASON).await?;
 
-  // 排空在途写请求后再次复核无搬迁与运行任务，关闭竞态窗口。
-  if s.core_move.frozen() || s.core_move.is_takeover() {
-    return Err(
-      ApiError::new(
+    // 排空在途写请求后再次复核无搬迁与运行任务，关闭竞态窗口。
+    if s.core_move.frozen() || s.core_move.is_takeover() {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "控制面正在搬迁，禁止轮换主密钥",
-      )
-      .into(),
-    );
-  }
-  if s.runs.active_count() > 0 {
-    return Err(
-      ApiError::new(
+      ));
+    }
+    if s.runs.active_count() > 0 {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "存在正在运行的执行任务，禁止轮换主密钥",
-      )
-      .into(),
-    );
-  }
-
-  let params = RekeyParams {
-    data_dir: s.data_dir.clone(),
-    keep_prev_hours,
-    skip_snapshot: req.skip_snapshot,
-    actor: auth.name.clone(),
-    source: Some(request_source.clone()),
-    #[cfg(test)]
-    fault,
-  };
-
-  let outcome = match s.db.rekey_with_snapshot(params).await {
-    Ok(outcome) => outcome,
-    Err(rekey_err) => {
-      if rekey_err.freeze_until_restart {
-        s.core_move.lock_writes_until_restart(REKEY_FREEZE_REASON);
-        s.safe_mode.store(true, Ordering::Release);
-        audit.skip_record();
-      }
-      return Err(rekey_err.error.into());
+      ));
     }
-  };
 
-  // 成功审计已在 Step 3 随重加密事务原子落库，跳过中间件重复记录。
-  audit.skip_record();
+    let params = RekeyParams {
+      data_dir: s.data_dir.clone(),
+      keep_prev_hours,
+      skip_snapshot,
+      actor: actor_name.clone(),
+      source: Some(request_source.clone()),
+      #[cfg(test)]
+      fault,
+      #[cfg(test)]
+      pause_hook,
+    };
 
-  if req.skip_snapshot {
-    let detail =
-      "跳过数据库热快照执行 轮换控制面主密钥前".to_string();
-    let _ = crate::audit::insert(
-      &s,
-      AuditEntry {
-        id: 0,
-        at: db::now_ms(),
-        kind: "api".into(),
-        actor: auth.name.clone(),
-        method: "snapshot_skip".into(),
-        path: "rekey".into(),
-        status: None,
-        duration_ms: None,
-        detail: Some(detail),
-        source: Some(request_source.clone()),
-      },
-    )
-    .await;
-  }
+    let outcome = match s.db.rekey_with_snapshot(params).await {
+      Ok(outcome) => outcome,
+      Err(rekey_err) => {
+        if rekey_err.freeze_until_restart {
+          s.core_move.lock_writes_until_restart(REKEY_FREEZE_REASON);
+          s.safe_mode.store(true, Ordering::Release);
+          audit.skip_record();
+        }
+        return Err(rekey_err.error);
+      }
+    };
 
-  let backup_configured = s
-    .db
-    .call(|c| Ok(crate::core_backup::target(c)?.is_some()))
-    .await
-    .unwrap_or(false);
+    // 成功审计已在 Step 3 随重加密事务原子落库，跳过中间件重复记录。
+    audit.skip_record();
 
-  // 先释放全部写闸门与互斥锁，再发送异步安全回执通知。
-  drop(write_pause);
-  drop(key_op);
-  drop(global_lock);
-  drop(move_op);
+    if skip_snapshot {
+      let detail =
+        "跳过数据库热快照执行 轮换控制面主密钥前".to_string();
+      let _ = crate::audit::insert(
+        &s,
+        AuditEntry {
+          id: 0,
+          at: db::now_ms(),
+          kind: "api".into(),
+          actor: actor_name.clone(),
+          method: "snapshot_skip".into(),
+          path: "rekey".into(),
+          status: None,
+          duration_ms: None,
+          detail: Some(detail),
+          source: Some(request_source.clone()),
+        },
+      )
+      .await;
+    }
 
-  let total = outcome.counts.total();
-  if req.skip_snapshot {
+    let backup_configured = s
+      .db
+      .call(|c| Ok(crate::core_backup::target(c)?.is_some()))
+      .await
+      .unwrap_or(false);
+
+    // 先释放全部写闸门与互斥锁，再发送异步安全回执通知。
+    drop(write_pause);
+    drop(key_op);
+    drop(global_lock);
+    drop(move_op);
+
+    let total = outcome.counts.total();
+    if skip_snapshot {
+      crate::security_receipt::send(
+        &s,
+        &actor_name,
+        &request_source,
+        "跳过数据库热快照执行 轮换控制面主密钥前".into(),
+      )
+      .await;
+    }
     crate::security_receipt::send(
       &s,
-      &auth.name,
+      &actor_name,
       &request_source,
-      "跳过数据库热快照执行 轮换控制面主密钥前".into(),
+      format!(
+        "在线轮换控制面主密钥：{} → {}（重加密 {} 条）",
+        outcome.old_key_fingerprint,
+        outcome.new_key_fingerprint,
+        total
+      ),
     )
     .await;
-  }
-  crate::security_receipt::send(
-    &s,
-    &auth.name,
-    &request_source,
-    format!(
-      "在线轮换控制面主密钥：{} → {}（重加密 {} 条）",
-      outcome.old_key_fingerprint, outcome.new_key_fingerprint, total
-    ),
-  )
-  .await;
 
-  let mut next_steps = Vec::new();
-  if backup_configured {
-    next_steps.push(
-      "立即同步一份新主密钥下的异地控制面备份：wharf data backup core --run"
-        .into(),
-    );
-  } else {
-    next_steps.push(
-      "建议导出新主密钥下的控制面灾备包或配置异地备份：wharf data backup core --export"
-        .into(),
-    );
-  }
-  if outcome.prev_expires_at_ms.is_some() {
-    next_steps.push(
-      "确认正常或怀疑旧密钥泄露时，可立即销毁旧主密钥：wharf ops core rekey --purge-prev --confirm core/rekey/purge-prev"
-        .into(),
-    );
-  }
-  next_steps
-    .push("无需重启控制面，可执行 wharf plan 确认零漂移".into());
+    let mut next_steps = Vec::new();
+    if backup_configured {
+      next_steps.push(
+        "立即同步一份新主密钥下的异地控制面备份：wharf data backup core --run"
+          .into(),
+      );
+    } else {
+      next_steps.push(
+        "建议导出新主密钥下的控制面灾备包或配置异地备份：wharf data backup core --export"
+          .into(),
+      );
+    }
+    if outcome.prev_expires_at_ms.is_some() {
+      next_steps.push(
+        "确认正常或怀疑旧密钥泄露时，可立即销毁旧主密钥：wharf ops core rekey --purge-prev --confirm core/rekey/purge-prev"
+          .into(),
+      );
+    }
+    next_steps
+      .push("无需重启控制面，可执行 wharf plan 确认零漂移".into());
 
-  Ok(Json(CoreRekeyResult {
-    old_key_fingerprint: outcome.old_key_fingerprint,
-    new_key_fingerprint: outcome.new_key_fingerprint,
-    rotated_at: db::to_time(outcome.rotated_at_ms),
-    snapshot_id: outcome.snapshot_id,
-    reencrypted: outcome.counts,
-    total_reencrypted: total,
-    prev_expires_at: outcome.prev_expires_at_ms.map(db::to_time),
-    backup_configured,
-    next_steps,
-  }))
+    Ok::<_, ApiError>(CoreRekeyResult {
+      old_key_fingerprint: outcome.old_key_fingerprint,
+      new_key_fingerprint: outcome.new_key_fingerprint,
+      rotated_at: db::to_time(outcome.rotated_at_ms),
+      snapshot_id: outcome.snapshot_id,
+      reencrypted: outcome.counts,
+      total_reencrypted: total,
+      prev_expires_at: outcome.prev_expires_at_ms.map(db::to_time),
+      backup_configured,
+      next_steps,
+    })
+  });
+
+  let result = task.await.map_err(|_| {
+    ApiError::internal("主密钥轮换后台任务异常退出")
+  })??;
+  Ok(Json(result))
 }
 
 /// `POST /api/core/rekey/purge-prev`：立即清零并删除 `secrets.key.prev`，可选同步删除旧指纹热快照。
@@ -477,70 +477,94 @@ pub async fn purge_prev(
     );
   }
 
-  if s.core_move.writes_locked_until_restart() {
-    return Err(s.core_move.busy_error().into());
-  }
-  if s.core_move.frozen() || s.core_move.is_takeover() {
-    return Err(
-      ApiError::new(
+  let actor_name = auth.name;
+  let source = crate::login::source(peer.ip(), &headers);
+  let prune_old_snapshots = req.prune_old_snapshots;
+  // 同样放入独立 tokio 任务持有锁与写闸门，避免客户端断开提前释放锁或漏写审计与回执。
+  let task = tokio::spawn(async move {
+    if s.core_move.writes_locked_until_restart() {
+      return Err(s.core_move.busy_error());
+    }
+    if s.core_move.frozen() || s.core_move.is_takeover() {
+      return Err(ApiError::new(
         ErrorCode::Busy,
         "控制面正在搬迁，禁止清理旧主密钥",
-      )
-      .into(),
+      ));
+    }
+    let global_lock =
+      s.locks.acquire(LockSpec::Global, "清理旧控制面主密钥")?;
+    let write_pause =
+      s.core_move.pause_writes(REKEY_PAUSE_REASON).await?;
+
+    let removed_prev_key =
+      s.db.purge_prev_key_file(s.data_dir.clone()).await?;
+    let removed_snapshots = if prune_old_snapshots {
+      let current_fp = s.db.key_fingerprint().await?;
+      let data_dir = s.data_dir.clone();
+      tokio::task::spawn_blocking(move || {
+        crate::db_snapshot::prune_mismatched_key_snapshots(
+          &data_dir,
+          &current_fp,
+        )
+      })
+      .await
+      .map_err(|e| {
+        ApiError::internal(format!("清理旧热快照任务失败：{e}"))
+      })??
+    } else {
+      Vec::new()
+    };
+
+    drop(write_pause);
+    drop(global_lock);
+
+    audit.skip_record();
+    let detail = format!(
+      "清理旧主密钥副本（removed_prev_key={}，清理旧热快照 {} 份）",
+      removed_prev_key,
+      removed_snapshots.len()
     );
-  }
-  let global_lock =
-    s.locks.acquire(LockSpec::Global, "清理旧控制面主密钥")?;
-  let write_pause =
-    s.core_move.pause_writes(REKEY_PAUSE_REASON).await?;
-
-  let removed_prev_key =
-    s.db.purge_prev_key_file(s.data_dir.clone()).await?;
-  let removed_snapshots = if req.prune_old_snapshots {
-    let current_fp = s.db.key_fingerprint().await?;
-    let data_dir = s.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
-      crate::db_snapshot::prune_mismatched_key_snapshots(
-        &data_dir,
-        &current_fp,
-      )
-    })
-    .await
-    .map_err(|e| {
-      ApiError::internal(format!("清理旧热快照任务失败：{e}"))
-    })??
-  } else {
-    Vec::new()
-  };
-
-  drop(write_pause);
-  drop(global_lock);
-
-  audit.set_detail(format!(
-    "清理旧主密钥副本（removed_prev_key={}，清理旧热快照 {} 份）",
-    removed_prev_key,
-    removed_snapshots.len()
-  ));
-
-  if removed_prev_key || !removed_snapshots.is_empty() {
-    let source = crate::login::source(peer.ip(), &headers);
-    crate::security_receipt::send(
+    let _ = crate::audit::insert(
       &s,
-      &auth.name,
-      &source,
-      format!(
-        "销毁控制面旧主密钥副本（已删旧密钥：{}，清理旧热快照 {} 份）",
-        if removed_prev_key { "是" } else { "否" },
-        removed_snapshots.len()
-      ),
+      AuditEntry {
+        id: 0,
+        at: db::now_ms(),
+        kind: "api".into(),
+        actor: actor_name.clone(),
+        method: "POST".into(),
+        path: "/api/core/rekey/purge-prev".into(),
+        status: Some(200),
+        duration_ms: None,
+        detail: Some(detail),
+        source: Some(source.clone()),
+      },
     )
     .await;
-  }
 
-  Ok(Json(CoreRekeyPurgeResult {
-    removed_prev_key,
-    removed_snapshots,
-  }))
+    if removed_prev_key || !removed_snapshots.is_empty() {
+      crate::security_receipt::send(
+        &s,
+        &actor_name,
+        &source,
+        format!(
+          "销毁控制面旧主密钥副本（已删旧密钥：{}，清理旧热快照 {} 份）",
+          if removed_prev_key { "是" } else { "否" },
+          removed_snapshots.len()
+        ),
+      )
+      .await;
+    }
+
+    Ok::<_, ApiError>(CoreRekeyPurgeResult {
+      removed_prev_key,
+      removed_snapshots,
+    })
+  });
+
+  let result = task.await.map_err(|_| {
+    ApiError::internal("清理旧主密钥后台任务异常退出")
+  })??;
+  Ok(Json(result))
 }
 
 /// 供 `jobs.rs` 10 分钟定时维护循环调用（已在 `background_write` 内），到期按 §5.4 #8 守卫清理 `.prev`。
@@ -588,3 +612,5 @@ async fn check_db_preconditions(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_resilience;
