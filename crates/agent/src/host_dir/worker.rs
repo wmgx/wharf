@@ -25,6 +25,7 @@ use crate::{docker::Docker, exec::Ctx, helper};
 
 const PARALLEL: usize = 4;
 const IDLE: Duration = Duration::from_secs(60);
+const CHILD_IDLE: Duration = Duration::from_secs(90);
 const REQUEST: Duration = Duration::from_secs(50);
 const MAX_LINE: usize = 12 << 20;
 type Reply = Result<Value, ApiError>;
@@ -87,7 +88,13 @@ struct Worker {
 struct Request {
   id: u64,
   line: Vec<u8>,
-  reply: oneshot::Sender<Reply>,
+  reply: oneshot::Sender<Delivery>,
+}
+
+// 只有仍持有原始帧的队列能返回 Unsent。进入 pending 后即使写管道报错也不重放。
+enum Delivery {
+  Unsent(Vec<u8>),
+  Attempted(Reply),
 }
 
 impl Workers {
@@ -114,43 +121,51 @@ impl Workers {
     ctx: &Ctx,
   ) -> Reply {
     let id = self.next.fetch_add(1, Ordering::Relaxed);
-    let line = encode(id, &op)?;
+    let mut line = encode(id, &op)?;
     let ro = read_only(&op);
-    let mut slot =
-      if ro { &self.reader } else { &self.writer }.lock().await;
-    if let Some(worker) = slot.as_mut()
-      && (worker.stop.is_cancelled() || worker.requests.is_closed())
-    {
-      // 等旧容器收完再启动。即使等待者被取消，句柄也留在原处。
-      let _ = (&mut worker.task).await;
-      *slot = None;
+    for _ in 0..2 {
+      let mut slot =
+        if ro { &self.reader } else { &self.writer }.lock().await;
+      if let Some(worker) = slot.as_mut()
+        && (worker.stop.is_cancelled() || worker.requests.is_closed())
+      {
+        // 等旧容器收完再启动。即使等待者被取消，句柄也留在原处。
+        let _ = (&mut worker.task).await;
+        *slot = None;
+      }
+      if slot.is_none() {
+        let image = self
+          .image
+          .get_or_try_init(|| crate::adopt::self_image(docker, ctx))
+          .await?;
+        *slot = Some(Worker::start(
+          docker,
+          image,
+          ro,
+          self.shutdown.child_token(),
+        )?);
+      }
+      let worker = slot.as_ref().unwrap();
+      let (reply, result) = oneshot::channel();
+      let delivery =
+        match worker.requests.send(Request { id, line, reply }).await
+        {
+          Err(e) => Delivery::Unsent(e.0.line),
+          Ok(()) => {
+            // 取消、超时或丢弃 future 时终止这一代。丢失应答不能证明未发送。
+            let guard = worker.stop.clone().drop_guard();
+            drop(slot);
+            let delivery = result.await.map_err(|_| failed())?;
+            guard.disarm();
+            delivery
+          }
+        };
+      match delivery {
+        Delivery::Unsent(frame) => line = frame,
+        Delivery::Attempted(result) => return result,
+      }
     }
-    if slot.is_none() {
-      let image = self
-        .image
-        .get_or_try_init(|| crate::adopt::self_image(docker, ctx))
-        .await?;
-      *slot = Some(Worker::start(
-        docker,
-        image,
-        ro,
-        self.shutdown.child_token(),
-      )?);
-    }
-    let worker = slot.as_ref().unwrap();
-    let (reply, result) = oneshot::channel();
-    worker
-      .requests
-      .send(Request { id, line, reply })
-      .await
-      .map_err(|_| failed())?;
-    // 入队之后不能判断写操作是否已经落盘。取消、超时或 future 被丢弃时
-    // 终止这一代助手，绝不重放。收到完整业务错误也算正常应答。
-    let guard = worker.stop.clone().drop_guard();
-    drop(slot);
-    let response = result.await.map_err(|_| failed())?;
-    guard.disarm();
-    response
+    Err(failed())
   }
 
   pub(crate) async fn shutdown(&self) {
@@ -231,7 +246,7 @@ async fn run(
   docker: Docker,
   name: String,
   mut child: Child,
-  requests: mpsc::Receiver<Request>,
+  mut requests: mpsc::Receiver<Request>,
   stop: CancellationToken,
 ) {
   let stdin = child.stdin.take().unwrap();
@@ -240,13 +255,17 @@ async fn run(
   let error = tokio::select! {
     _ = stop.cancelled() => failed(),
     _ = child.wait() => failed(),
-    e = exchange(stdin, stdout, requests, &mut pending) => e,
+    e = exchange(stdin, stdout, &mut requests, &mut pending) => e,
   };
   stop.cancel();
+  requests.close();
   let interrupted = !pending.is_empty();
   // 先唤醒所有等待者，不能让它们等 docker rm。
   for reply in pending.into_values() {
-    let _ = reply.send(Err(error.clone()));
+    let _ = reply.send(Delivery::Attempted(Err(error.clone())));
+  }
+  while let Some(request) = requests.recv().await {
+    let _ = request.reply.send(Delivery::Unsent(request.line));
   }
   // exchange 结束已关闭 stdin。正常 EOF 由 --rm 回收，异常时还要处理迟到的 create。
   if interrupted
@@ -261,8 +280,8 @@ async fn run(
 async fn exchange(
   mut stdin: ChildStdin,
   stdout: ChildStdout,
-  mut requests: mpsc::Receiver<Request>,
-  pending: &mut HashMap<u64, oneshot::Sender<Reply>>,
+  requests: &mut mpsc::Receiver<Request>,
+  pending: &mut HashMap<u64, oneshot::Sender<Delivery>>,
 ) -> ApiError {
   // 在 select 的多次轮询之间保留读了一半的帧。
   let replies =
@@ -295,7 +314,7 @@ async fn exchange(
           None => return failed(),
         };
         let Some(reply) = pending.remove(&id) else { return failed() };
-        let _ = reply.send(result);
+        let _ = reply.send(Delivery::Attempted(result));
       }
       _ = tokio::time::sleep(IDLE), if pending.is_empty() => return failed(),
     }
@@ -333,7 +352,7 @@ fn serve(
 }
 
 pub(crate) fn file_cli(ro: bool) -> anyhow::Result<()> {
-  // 即使 docker 客户端异常消失且没有传递 EOF，容器也会自行退出。
+  // 正常空闲由 agent 在 60 秒时关闭 stdin。只有丢失 EOF 时才需要更晚的兜底。
   let (activity, events) = std::sync::mpsc::channel();
   for _ in 0..PARALLEL {
     let activity = activity.clone();
@@ -344,7 +363,7 @@ pub(crate) fn file_cli(ro: bool) -> anyhow::Result<()> {
     });
   }
   drop(activity);
-  while events.recv_timeout(IDLE).is_ok() {}
+  while events.recv_timeout(CHILD_IDLE).is_ok() {}
   Ok(())
 }
 
@@ -362,7 +381,7 @@ mod tests {
         id=${line%%,*}
         body=${line#*,}
         case "$body" in
-          *wait*) touch received; read -r ignored ;;
+          *wait*) echo "$id" >> received; continue ;;
         esac
         printf '%s,{"Ok":%s}]\n' "$id" "${body%]}"
       done
@@ -404,11 +423,25 @@ mod tests {
   async fn cancelled_request_cannot_supply_the_next_reply() {
     let (dir, docker, workers) = fixture();
     let ctx = Ctx::detached();
-    let (result, ()) = tokio::join!(
-      workers.request(&docker, inspect("/wait"), &ctx),
+    let other = Ctx::detached();
+    let mkdir = |path: &str| FilesOp::HostMkdir { path: path.into() };
+    let received = dir.path().join("received");
+    // 先占满四个在途位置，第五条留在队列。取消第一条后只有第五条能重试。
+    let (result, a, b, c, next, ()) = tokio::join!(
+      biased;
+      workers.request(&docker, mkdir("/wait1"), &ctx),
+      workers.request(&docker, mkdir("/wait2"), &other),
+      workers.request(&docker, mkdir("/wait3"), &other),
+      workers.request(&docker, mkdir("/wait4"), &other),
+      workers.request(&docker, mkdir("/next"), &other),
       async {
         timeout(Duration::from_secs(5), async {
-          while !dir.path().join("received").exists() {
+          loop {
+            if std::fs::read_to_string(&received).unwrap_or_default().lines().count() == PARALLEL
+              && workers.writer.lock().await.as_ref().is_some_and(|w| w.requests.capacity() < PARALLEL)
+            {
+              break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
           }
         })
@@ -418,11 +451,19 @@ mod tests {
       }
     );
     assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-    let reply = workers
-      .request(&docker, inspect("/next"), &Ctx::detached())
-      .await
-      .unwrap();
-    assert_eq!(reply["path"], "/next");
+    assert!(a.is_err() && b.is_err() && c.is_err());
+    assert_eq!(next.unwrap()["path"], "/next");
     workers.shutdown().await;
+    assert_eq!(
+      std::fs::read_to_string(received).unwrap().lines().count(),
+      PARALLEL
+    );
+    assert_eq!(
+      std::fs::read_to_string(dir.path().join("starts"))
+        .unwrap()
+        .lines()
+        .count(),
+      2
+    );
   }
 }

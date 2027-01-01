@@ -481,11 +481,12 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
         .into(),
     );
   }
-  if to
-    .stat(c)
-    .await?
-    .is_some_and(|entry| entry.kind == HostKind::Dir)
-  {
+  if to.stat(c).await?.is_some_and(|entry| {
+    entry.kind == HostKind::Dir
+      || (entry.kind == HostKind::Link
+        && to.server.is_none()
+        && Path::new(&to.path).is_dir())
+  }) {
     let name =
       Path::new(&from.path).file_name().and_then(|s| s.to_str());
     if let Some(name) = name {
@@ -500,6 +501,8 @@ async fn copy(c: &Client, args: Args, j: bool) -> CliResult<()> {
           .unwrap_or_default(),
       )?;
     }
+    // 用户指定的目录（如 macOS 的 /tmp）是复制树外的父目录。
+    to.depth = 0;
   }
   if from.server == to.server
     && (Path::new(&from.path) == Path::new(&to.path)
@@ -722,6 +725,12 @@ async fn remote_copy_preserves_binary_bytes_across_hosts() {
         "dst/dirs?file=true&exec=64&path=%2Fout%2Ftmp%2Ffile",
         "{}",
       ),
+      (
+        "GET",
+        "src/dirs?inspect=stat&path=%2Ftmp%2Ffile",
+        r#"{"name":"file","kind":"file","size":4,"exec":64}"#,
+      ),
+      ("GET", "src/dirs?file=true&path=%2Ftmp%2Ffile", ""),
     ] {
       let (mut tcp, _) = listener.accept().await.unwrap();
       let mut header = Vec::new();
@@ -757,5 +766,23 @@ async fn remote_copy_preserves_binary_bytes_across_hosts() {
   )
   .await
   .unwrap();
+  let dest = tempfile::tempdir().unwrap();
+  let alias = dest.path().join("alias");
+  std::os::unix::fs::symlink(dest.path(), &alias).unwrap();
+  run(
+    &client,
+    Args {
+      source: "src:/tmp/file".into(),
+      target: format!("{}/", alias.display()),
+      recursive: false,
+    },
+    true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    fs::read(dest.path().join("file")).unwrap(),
+    b"\0\x90ab"
+  );
   server.await.unwrap();
 }
