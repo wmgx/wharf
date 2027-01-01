@@ -171,12 +171,8 @@ pub async fn run(cli: Cli) -> CliResult<()> {
         "多服务合看不支持 -f，用 --since 看最近的日志，或单个服务用 -f",
       ).into())
     }
-    Command::Shell { server, session, browser } => {
-      if browser || j || !crate::shell_tty::is_tty() {
-        return crate::shell_tty::host_browser(cli.url, &server, j);
-      }
-      let c = Client::new(cli.url.clone(), cli.token).await?;
-      crate::shell_tty::host(&c, cli.url, &server, session.as_deref()).await
+    Command::Shell(args) => {
+      crate::shell_tty::run(args, cli.url, cli.token, j).await
     }
     command => {
       let pinned = matches!(&command, Command::Core(cmd) if !matches!(
@@ -665,7 +661,7 @@ async fn dispatch_command(
     Command::Cp { source, target } => {
       crate::cp::run(c, &source, &target, j).await
     }
-    Command::Shell { .. } => unreachable!(),
+    Command::Shell(_) => unreachable!(),
     Command::Refs { target } => {
       crate::catalog::refs(c, &target, j).await
     }
