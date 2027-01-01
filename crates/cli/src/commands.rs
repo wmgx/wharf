@@ -8275,7 +8275,7 @@ async fn wait_for_cloud(
           if v.level == "manage" {
             "管理"
           } else {
-            "只看"
+            "只读"
           },
           v.linked
         );

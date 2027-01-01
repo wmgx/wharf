@@ -1,4 +1,4 @@
-import { ArrowRightLeftIcon, ChevronRightIcon, CloudIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowRightLeftIcon, ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -10,6 +10,7 @@ import { CreatePrice, MachinePrice, RotatePrice } from "@/components/CloudPrice"
 import { ErrorNote, Notice } from "@/components/common";
 import { Field, Segmented, toName } from "@/components/fields";
 import { ConfirmDialog, Facts } from "@/components/kit";
+import { ProviderIcon } from "@/components/ProviderIcon";
 import { StatusBadge } from "@/components/StatusBits";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -62,7 +63,7 @@ export function Retry({ error, refresh }: { error: unknown; refresh: () => void 
 }
 
 const levels = [
-  { id: "read", name: "只看", description: "查看服务器、公网地址和防火墙规则。" },
+  { id: "read", name: "只读", description: "查看服务器、公网地址和防火墙规则。" },
   { id: "manage", name: "管理", description: "还可以购买服务器、更换公网 IP。" },
 ] as const;
 type Level = typeof levels[number]["id"];
@@ -350,12 +351,12 @@ export function GoogleServer({ server, identity }: { server: ServerView; identit
         </div>
         {account ? (
           <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&account=${encodeURIComponent(account.name)}`}>
-            <CloudIcon className="size-4 shrink-0" />
+            <ProviderIcon kind="gcp" />
             <span className="truncate">{accountLabel(account, accounts.data)} · {permission.label}</span>
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
-          <Button variant="link" size="xs" onClick={() => setConnecting(true)}><CloudIcon />Google Cloud · 关联账号</Button>
+          <Button variant="link" size="xs" onClick={() => setConnecting(true)}><ProviderIcon kind="gcp" />Google Cloud · 关联账号</Button>
         )}
       </div>
       {connecting && (
@@ -505,7 +506,7 @@ export function CreateCloudServer({ account, current, draft, onBack, onClose }: 
     <>
       <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-4">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body">
-          <CloudIcon className="size-4 text-primary" />
+          <ProviderIcon kind="gcp" />
           <span className="min-w-0 font-medium wrap-anywhere">{selected ? accountLabel(selected, choices) : "Google Cloud"}</span>
           <span className="min-w-0 text-meta text-muted-foreground wrap-anywhere">
             {preview ? "价格试算 · 未关联账号" : selected?.project}

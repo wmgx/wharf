@@ -19,7 +19,7 @@ pub(super) struct Level {
 pub(super) const LEVELS: &[Level] = &[
   Level {
     name: "read",
-    label: "只看",
+    label: "只读",
     roles: &["roles/compute.viewer"],
     permissions: &[
       "compute.instances.list",
@@ -139,7 +139,7 @@ pub(super) async fn require_manage(
       })
     })
     .map_or("<服务器名>", |a| a.server.as_str());
-  Err(ApiError::new(ErrorCode::Forbidden, "当前权限为“只看”，买机器或更换 IP 需要管理权限")
+  Err(ApiError::new(ErrorCode::Forbidden, "当前权限为“只读”，买机器或更换 IP 需要管理权限")
     .with_hint(format!("在账号中升级权限，或运行 wharf ops account connect gcp --server {server} --level manage --wait")))
 }
 
@@ -775,7 +775,7 @@ mod tests {
     assert_eq!(measured(&granted, None).unwrap(), "manage");
     assert_eq!(
       measured(&granted, Some(read)).unwrap_err().message,
-      "云端目前是“管理”，正在等它变成“只看”"
+      "云端目前是“管理”，正在等它变成“只读”"
     );
   }
 }

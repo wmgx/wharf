@@ -1,10 +1,11 @@
-import { ChevronRightIcon, CloudIcon, RefreshCwIcon } from "lucide-react";
+import { ChevronRightIcon, RefreshCwIcon } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { AppSelect } from "@/components/AppSelect";
 import { ErrorNote, Notice } from "@/components/common";
 import { Field } from "@/components/fields";
 import { Facts } from "@/components/kit";
+import { ProviderIcon } from "@/components/ProviderIcon";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -85,7 +86,7 @@ export function AliyunConnect({ accountId, server, onConnected }: ConnectProps) 
             <>
               <CloudShell data={query.data} link="打开阿里云 Cloud Shell" />
               <CheckConnection key={machine} path={connectPath} body={{ server: machine }}
-                success={(a) => [`阿里云已连接，当前权限“只看”，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
+                success={(a) => [`阿里云已连接，当前权限“只读”，关联 ${a.linked} 台服务器`, policyNote(a.extra_policies)].filter(Boolean).join("。")}
                 deadline={deadline} onConnected={onConnected} />
             </>
           )}
@@ -127,12 +128,12 @@ export function AliyunServer({ server, identity }: { server: ServerView; identit
         </div>
         {account ? (
           <Link className="inline-flex max-w-full items-center gap-1.5 text-primary hover:underline" to={`${accountPage}&account=${encodeURIComponent(account.name)}`}>
-            <CloudIcon className="size-4 shrink-0" />
-            <span className="truncate">{accountLabel(account, accounts.data)} · 只看</span>
+            <ProviderIcon kind="aliyun" />
+            <span className="truncate">{accountLabel(account, accounts.data)} · 只读</span>
             <ChevronRightIcon className="size-3.5 shrink-0" />
           </Link>
         ) : accounts.data && (
-          <Button variant="link" size="xs" onClick={() => setConnecting(true)}><CloudIcon />阿里云 · 关联账号</Button>
+          <Button variant="link" size="xs" onClick={() => setConnecting(true)}><ProviderIcon kind="aliyun" />阿里云 · 关联账号</Button>
         )}
       </div>
       {connecting && (
@@ -159,7 +160,7 @@ export function AliyunDetails({ account, refresh }: { account: AccountView; refr
         ["厂商", "阿里云"],
         ["账号 ID", <span className="font-mono text-xs">{account.account_id || "—"}</span>],
         ["地域", regionName(account.region)],
-        ["权限", "只看"],
+        ["权限", "只读"],
       ]} />
       <div className="min-w-0 space-y-3 wrap-anywhere">
         {check.loading && <Skeleton className="h-16" />}
