@@ -3,7 +3,7 @@
 use std::{
   ffi::OsString,
   fs::{self, OpenOptions},
-  io::{IsTerminal, Read, Write},
+  io::{IsTerminal, Read, Write, stderr, stdin, stdout},
   os::unix::{
     fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     process::CommandExt,
@@ -127,9 +127,9 @@ pub(crate) async fn run(
 }
 
 fn is_tty() -> bool {
-  std::io::stdin().is_terminal()
-    && std::io::stdout().is_terminal()
-    && std::io::stderr().is_terminal()
+  stdin().is_terminal()
+    && stdout().is_terminal()
+    && stderr().is_terminal()
 }
 
 fn ssh_dir() -> anyhow::Result<PathBuf> {
@@ -177,7 +177,7 @@ async fn login(
   if let Some(token) = token {
     ssh.env("WHARF_TOKEN", token);
   }
-  if !is_tty() {
+  if !stdin().is_terminal() && !stderr().is_terminal() {
     ssh.arg("-oBatchMode=yes");
   }
   // 让 OpenSSH 直接接管信号、终端和退出码。-- 阻止把远端命令当成本机选项。
@@ -310,25 +310,37 @@ async fn render(
 }
 
 fn has_include(config: &str, wharf: &Path) -> bool {
-  config.lines().any(|line| {
-    let mut words = line.trim_start().splitn(2, [' ', '\t', '=']);
-    words
-      .next()
-      .is_some_and(|word| word.eq_ignore_ascii_case("include"))
-      && words.next().is_some_and(|rest| {
-        rest
-          .trim_start_matches([' ', '\t', '='])
-          .split_whitespace()
-          .take_while(|s| !s.starts_with('#'))
-          .map(|s| s.trim_matches(['"', '\'']))
-          .any(|s| {
-            matches!(
-              s,
-              "wharf.conf" | "./wharf.conf" | "~/.ssh/wharf.conf"
-            ) || Path::new(s) == wharf
-          })
-      })
-  })
+  let aliases = ["wharf.conf", "./wharf.conf", "~/.ssh/wharf.conf"];
+  for line in config.lines().map(str::trim_start) {
+    let (key, rest) =
+      line.split_once([' ', '\t', '=']).unwrap_or((line, ""));
+    match key.to_ascii_lowercase().as_str() {
+      "host" | "match" => break,
+      "include" => {}
+      _ => continue,
+    }
+    let mut quote = None;
+    let mut path = String::new();
+    let paths = rest.trim_start_matches([' ', '\t', '=']);
+    let mut chars = paths.chars().chain([' ']);
+    while let Some(c) = chars.next() {
+      match c {
+        '#' if quote.is_none() && path.is_empty() => break,
+        '\\' => path.extend(chars.next()),
+        '"' | '\'' if quote.is_none() => quote = Some(c),
+        _ if quote == Some(c) => quote = None,
+        ' ' | '\t' if quote.is_none() => {
+          let name = path.as_str();
+          if aliases.contains(&name) || Path::new(name) == wharf {
+            return true;
+          }
+          path.clear();
+        }
+        _ => path.push(c),
+      }
+    }
+  }
+  false
 }
 
 fn read_file(path: &Path) -> anyhow::Result<String> {
@@ -370,9 +382,12 @@ impl ConfigFiles {
       config = config
         .canonicalize()
         .context("无法解析 ~/.ssh/config 的软链目标")?;
+      ensure!(
+        config != dir.canonicalize()?.join("wharf.conf"),
+        "SSH 主配置不能指向 wharf.conf"
+      );
     }
     let wharf = dir.join("wharf.conf");
-    ensure!(config != wharf, "SSH 主配置不能指向 wharf.conf");
     let original = read_file(&config)?;
     let previous = read_file(&wharf)?;
     ensure!(
@@ -431,7 +446,7 @@ impl ConfigFiles {
 
 async fn confirm(question: &str) -> CliResult<()> {
   eprint!("{question} [y/N] ");
-  std::io::stderr().flush().map_err(anyhow::Error::from)?;
+  stderr().flush().map_err(anyhow::Error::from)?;
   let mut answer = String::new();
   tokio::io::BufReader::new(tokio::io::stdin())
     .read_line(&mut answer)
@@ -534,7 +549,7 @@ async fn public_key(path: &Path) -> anyhow::Result<String> {
   use tokio::io::AsyncWriteExt;
   let file = OpenOptions::new()
     .read(true)
-    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+    .custom_flags(libc::O_NONBLOCK)
     .open(path)
     .context("无法读取公钥文件")?;
   let meta = file.metadata()?;
@@ -594,51 +609,16 @@ async fn public_key(path: &Path) -> anyhow::Result<String> {
   Ok(public)
 }
 
+const AUTHORIZE: &str = include_str!("ssh/authorize.py");
+
 async fn install_key(
   c: &Client,
   name: &str,
   user: &str,
   public: &str,
 ) -> CliResult<()> {
-  // 只传已校验的用户名和公钥。先降权，再逐级用目录描述符打开，不跟随软链。
   let command = format!(
-    r#"python3 -I - '{user}' '{public}' <<'PY'
-import fcntl, os, pwd, stat, sys
-account = pwd.getpwnam(sys.argv[1])
-key = sys.argv[2].encode('ascii')
-home = account.pw_dir
-if not home.startswith('/') or '\n' in home or any(p in ('.', '..') for p in home.split('/')):
-    sys.exit('home')
-os.setgroups([])
-os.setgid(account.pw_gid)
-os.setuid(account.pw_uid)
-os.umask(0o077)
-flags = os.O_DIRECTORY | os.O_NOFOLLOW
-parent = os.open('/', flags)
-for part in home.split('/'):
-    if part:
-        child = os.open(part, flags, dir_fd=parent)
-        os.close(parent)
-        parent = child
-try:
-    os.mkdir('.ssh', 0o700, dir_fd=parent)
-except FileExistsError:
-    pass
-directory = os.open('.ssh', flags, dir_fd=parent)
-fd = os.open('authorized_keys', os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
-info = os.fstat(fd)
-if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != account.pw_uid:
-    sys.exit('authorized_keys')
-with os.fdopen(fd, 'r+b') as out:
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    newline = b''
-    for line in out:
-        newline = b'' if line.endswith(b'\n') else b'\n'
-        parts = line.split()
-        if parts and not parts[0].startswith(b'#') and any(parts[i:i+2] == key.split() for i in range(len(parts)-1)):
-            sys.exit(0)
-    out.write(newline + key + b'\n')
-PY"#
+    "python3 -I - '{user}' '{public}' <<'PY'\n{AUTHORIZE}\nPY"
   );
   let result: HostExecResponse = c
     .post_timeout(
@@ -647,12 +627,34 @@ PY"#
       Duration::from_secs(75),
     )
     .await?;
-  if result.exit_code != 0 {
-    return Err(ApiError::invalid(format!("已写本机配置，向 {user}@{name} 添加公钥失败"))
-      .with_hint("检查远端 Python 3、用户、家目录和 authorized_keys 权限，路径不能含软链")
-      .into());
+  if result.exit_code == 0 {
+    return Ok(());
   }
-  Ok(())
+  // 仅识别脚本的固定错误标识，不输出远端文本。
+  let (reason, hint) = match result.stderr.trim() {
+    "home_mode" => ("家目录 ~ 允许组或其他人写入", "chmod go-w ~"),
+    "ssh_mode" => ("~/.ssh 允许组或其他人写入", "chmod go-w ~/.ssh"),
+    "keys_mode" => (
+      "~/.ssh/authorized_keys 允许组或其他人写入",
+      "chmod go-w ~/.ssh/authorized_keys",
+    ),
+    "account" => ("用户不存在", "核对短名配置的 User"),
+    "identity" => ("无法切换身份", "检查切换用户和组的权限"),
+    "home_path" => ("家目录不可用", "检查路径、软链和目录搜索权限"),
+    "ssh_path" => ("无法创建或打开 ~/.ssh", "检查软链和家目录权限"),
+    "ssh_owner" => ("~/.ssh 属主不符", "目录应归登录用户所有"),
+    "keys_type" => ("authorized_keys 类型错误", "需非链接普通文件"),
+    "keys_owner" => ("authorized_keys 属主不符", "应归登录用户所有"),
+    "keys_io" => ("无法读写 authorized_keys", "检查权限和磁盘空间"),
+    _ if result.exit_code == 127 => ("缺少 python3", "安装 Python 3"),
+    _ => ("授权脚本执行失败", "检查 Linux 和 Python 3 环境"),
+  };
+  let msg = format!("已写本机配置，{user}@{name} 授权失败：{reason}");
+  Err(
+    ApiError::invalid(msg)
+      .with_hint(format!("远端：{hint}"))
+      .into(),
+  )
 }
 
 #[cfg(test)]
@@ -704,14 +706,20 @@ mod tests {
   async fn setup_keeps_short_name_and_link_and_is_repeatable() {
     use std::os::unix::fs::symlink;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp =
+      tempfile::Builder::new().prefix("ssh ").tempdir().unwrap();
     let dir = temp.path();
     let target = dir.join("original");
-    let original =
-      "Host s1\n  User deploy\n  IdentityFile \"~/key one\"\n";
-    fs::write(&target, original).unwrap();
+    let wharf = dir.join("wharf.conf");
+    let include = format!("Include \"{}\"", wharf.display());
+    let original = format!(
+      "Host s1\n  User deploy\n  IdentityFile \"~/key one\"\n  {include}\n"
+    );
+    fs::write(&target, &original).unwrap();
     symlink(&target, dir.join("config")).unwrap();
     let files = ConfigFiles::load(dir).unwrap();
+    assert!(files.needs_include());
+    assert!(has_include(&include, &files.wharf));
     let (text, login) = render(
       &files.config,
       Path::new("/opt/my wharf"),
@@ -724,10 +732,8 @@ mod tests {
     files.save(&text).unwrap();
     ConfigFiles::load(dir).unwrap().save(&text).unwrap();
     assert!(dir.join("config").is_symlink());
-    assert_eq!(
-      fs::read_to_string(target).unwrap(),
-      format!("{INCLUDE}{original}")
-    );
+    let saved = fs::read_to_string(target).unwrap();
+    assert_eq!(saved, format!("{INCLUDE}{original}"));
     let backups: Vec<_> = fs::read_dir(dir)
       .unwrap()
       .map(|e| e.unwrap().path())
@@ -735,11 +741,8 @@ mod tests {
       .collect();
     assert_eq!(backups.len(), 1);
     assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
-    assert_eq!(
-      fs::metadata(&files.wharf).unwrap().permissions().mode()
-        & 0o777,
-      0o600
-    );
+    let mode = fs::metadata(wharf).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     let config =
       ssh_config("s1.wharf", Some(&files.wharf)).await.unwrap();
     assert!(config.contains("user deploy\n"));
@@ -763,5 +766,35 @@ mod tests {
     let err = public_key(file.path()).await.unwrap_err();
     assert!(err.to_string().contains("不能使用私钥"));
     assert!(!err.to_string().contains("private-fixture"));
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn check_modes_before_key_dedup() -> anyhow::Result<()> {
+    let mode = fs::Permissions::from_mode;
+    let home = tempfile::Builder::new()
+      .permissions(mode(0o700))
+      .tempdir()?;
+    let dir = home.path().join(".ssh");
+    let keys = dir.join("authorized_keys");
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    fs::write(&keys, b"old")?;
+    fs::set_permissions(&keys, mode(0o600))?;
+    let script = format!(
+      "__name__ = 'test'\n{AUTHORIZE}\ninstall(os.environ['HOME'], os.getuid(), b'ssh-ed25519 fixture')"
+    );
+    let mut python = std::process::Command::new("python3");
+    python.args(["-I", "-c", &script]).env("HOME", home.path());
+    let expected = "old\nssh-ed25519 fixture\n";
+    for _ in 0..2 {
+      assert!(python.output()?.status.success());
+      assert_eq!(fs::read_to_string(&keys)?, expected);
+    }
+    fs::set_permissions(dir, mode(0o775))?;
+    let refused = python.output()?;
+    assert!(!refused.status.success());
+    assert_eq!(refused.stderr, b"ssh_mode\n");
+    assert_eq!(fs::read_to_string(keys)?, expected);
+    Ok(())
   }
 }
