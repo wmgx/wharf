@@ -200,7 +200,9 @@ export function Accounts({ toolbarPrefix }: { toolbarPrefix?: React.ReactNode } 
       header: "域名 / 项目 / 账号 ID",
       cell: (a) =>
         "servers" in a || a.kind !== "cloudflare" ? (
-          <span className="font-mono text-xs text-muted-foreground">{(a.kind === "aliyun" ? a.account_id : a.project) || "—"}</span>
+          <span className="font-mono text-xs text-muted-foreground">
+            {(a.kind === "aliyun" ? a.account_id : "project" in a && a.project) || "—"}
+          </span>
         ) : a.zones.length ? (
           <div className="flex flex-wrap gap-1">
             {a.zones.map((z) => (
