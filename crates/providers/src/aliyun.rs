@@ -18,6 +18,13 @@ type Result<T> = std::result::Result<T, Error>;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ALGORITHM: &str = "ACS3-HMAC-SHA256";
 
+pub struct Session {
+  http: Http,
+  account: String,
+  credentials: Value,
+  extra_policies: Vec<String>,
+}
+
 pub struct Inventory {
   pub extra_policies: Vec<String>,
   pub instances: Vec<String>,
@@ -42,32 +49,46 @@ fn rejected(error: &Value) -> Error {
         b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
       })
   });
-  match reason {
-    Some(
-      "AuthenticationFail.OIDCToken.PublicKeyFingerprintMismatch",
-    ) => Error::new(
-      code::PROVIDER_REJECTED,
-      "Wharf 的证书签发机构变了，请重新运行授权命令",
-    ),
-    Some(
-      reason @ ("AuthenticationFail.NoPermission"
-      | "AuthenticationFail.OIDCToken.AudienceNotMatch"
-      | "AuthenticationFail.OIDCToken.IssuerNotMatch"
-      | "EntityNotExist.Role"
-      | "NoPermission.NotTrusted"
-      | "NoPermission"
-      | "Forbidden.RAM"
-      | "NotAuthorized"),
-    ) => Error::new(
-      code::AUTH_FAILED,
-      format!("正在等待阿里云授权生效（{reason}）"),
-    ),
-    Some(reason) => Error::new(
-      code::PROVIDER_REJECTED,
-      format!("阿里云请求失败（{reason}）"),
-    ),
-    None => Error::new(code::PROVIDER_REJECTED, "阿里云请求失败"),
-  }
+  let Some(reason) = reason else {
+    return Error::new(code::PROVIDER_REJECTED, "阿里云请求失败");
+  };
+  let message = match reason {
+    FINGERPRINT => {
+      return Error::new(
+        code::PROVIDER_REJECTED,
+        "Wharf 的证书签发机构变了，请重新运行授权命令",
+      )
+      .with_detail(reason);
+    }
+    "AuthenticationFail.NoPermission" => "身份提供商未注册或未获授权",
+    "AuthenticationFail.OIDCToken.AudienceNotMatch" => {
+      "身份提供商的客户端 ID 不匹配"
+    }
+    "AuthenticationFail.OIDCToken.IssuerNotMatch" => {
+      "身份提供商的签发者不匹配"
+    }
+    "EntityNotExist.Role" => "授权角色不存在",
+    "NoPermission.NotTrusted" => "角色不信任该身份提供商",
+    "NoPermission" | "Forbidden.RAM" | "NotAuthorized" => {
+      "角色没有所需的只读权限"
+    }
+    _ => {
+      return Error::new(
+        code::PROVIDER_REJECTED,
+        format!("阿里云请求失败（{reason}）"),
+      );
+    }
+  };
+  Error::new(code::AUTH_FAILED, format!("{message}（{reason}）"))
+}
+
+const FINGERPRINT: &str =
+  "AuthenticationFail.OIDCToken.PublicKeyFingerprintMismatch";
+
+// 指纹不符要重新授权，关联时不应当作仍在等待权限同步。
+pub fn authorization_failed(e: &Error) -> bool {
+  e.code == code::AUTH_FAILED
+    || e.detail.as_deref() == Some(FINGERPRINT)
 }
 
 async fn post(
@@ -97,6 +118,12 @@ async fn post(
         _ => malformed(),
       },
     )?;
+    if status.as_u16() == 429 {
+      return Err(Error::new(
+        code::RATE_LIMITED,
+        "阿里云请求限流，请稍后重试",
+      ));
+    }
     let body: Value =
       serde_json::from_slice(&bytes).map_err(|_| malformed())?;
     if !status.is_success() || !body["Code"].is_null() {
@@ -219,10 +246,18 @@ async fn rpc(
 fn check_policies(body: &Value) -> Result<Vec<String>> {
   let mut extra = Vec::new();
   let (mut read, mut own) = (false, false);
-  for policy in body["Policies"]["Policy"]
-    .as_array()
-    .ok_or_else(malformed)?
-  {
+  let policies = &body["Policies"];
+  let items = match policies.get("Policy") {
+    Some(items) => items.as_array().ok_or_else(malformed)?.as_slice(),
+    None
+      if policies.as_object().is_some_and(|p| p.is_empty())
+        || (policies.is_null() && body["RequestId"].is_string()) =>
+    {
+      &[]
+    }
+    _ => return Err(malformed()),
+  };
+  for policy in items {
     let name = field(policy, "PolicyName")?;
     match (field(policy, "PolicyType")?, name) {
       ("System", "AliyunECSReadOnlyAccess") => read = true,
@@ -233,28 +268,32 @@ fn check_policies(body: &Value) -> Result<Vec<String>> {
   if !read || !own {
     return Err(Error::new(
       code::AUTH_FAILED,
-      "正在等待阿里云只读策略和角色自查策略生效",
+      "阿里云角色缺少只读策略或角色自查策略",
     ));
   }
   Ok(extra)
 }
 
-pub async fn inspect(
+pub async fn open(
   account: &str,
   region: &str,
   subject: &str,
-) -> Result<Inventory> {
+) -> Result<Session> {
   if !AliyunIdentity::valid_account(account, region) {
     return Err(Error::invalid("阿里云账号或地域无效"));
   }
   let http = Http::new(TIMEOUT).map_err(|_| {
     Error::new(code::INTERNAL, "无法初始化阿里云连接")
   })?;
-  let response = exchange(&http, account, region, subject).await?;
-  let credentials = &response["Credentials"];
+  let mut response =
+    exchange(&http, account, region, subject).await?;
+  let credentials = response
+    .get_mut("Credentials")
+    .ok_or_else(malformed)?
+    .take();
   let policies = rpc(
     &http,
-    credentials,
+    &credentials,
     "ram.aliyuncs.com",
     "ListPoliciesForRole",
     "2015-05-01",
@@ -262,6 +301,20 @@ pub async fn inspect(
   )
   .await?;
   let extra_policies = check_policies(&policies)?;
+  Ok(Session {
+    http,
+    account: account.into(),
+    credentials,
+    extra_policies,
+  })
+}
+
+pub async fn inspect(
+  account: &str,
+  region: &str,
+  subject: &str,
+) -> Result<Inventory> {
+  let session = open(account, region, subject).await?;
   let host = format!("ecs.{region}.aliyuncs.com");
   let mut instances = Vec::new();
   let mut next = String::new();
@@ -272,8 +325,8 @@ pub async fn inspect(
       query.insert("NextToken", &next);
     }
     let page = rpc(
-      &http,
-      credentials,
+      &session.http,
+      &session.credentials,
       &host,
       "DescribeInstances",
       "2014-05-26",
@@ -292,7 +345,7 @@ pub async fn inspect(
       }
       Value::Null | Value::String(_) => {
         return Ok(Inventory {
-          extra_policies,
+          extra_policies: session.extra_policies,
           instances,
         });
       }
@@ -300,6 +353,100 @@ pub async fn inspect(
     }
   }
   Err(Error::invalid("地域内实例太多，未能完整读取列表"))
+}
+
+impl Session {
+  pub async fn instance(&self, id: &AliyunIdentity) -> Result<Value> {
+    if !id.valid() || self.account != id.account_id {
+      return Err(Error::invalid("阿里云实例标识无效"));
+    }
+    let ids = serde_json::json!([id.instance_id]).to_string();
+    let mut page = rpc(
+      &self.http,
+      &self.credentials,
+      &format!("ecs.{}.aliyuncs.com", id.region),
+      "DescribeInstances",
+      "2014-05-26",
+      BTreeMap::from([
+        ("RegionId", id.region.as_str()),
+        ("InstanceIds", ids.as_str()),
+        ("AdditionalAttributes.1", "NETWORK_PRIMARY_ENI_IP"),
+      ]),
+    )
+    .await?;
+    let [vm] = page
+      .pointer_mut("/Instances/Instance")
+      .and_then(Value::as_array_mut)
+      .ok_or_else(malformed)?
+      .as_mut_slice()
+    else {
+      return Err(malformed());
+    };
+    if field(vm, "InstanceId")? != id.instance_id
+      || field(vm, "RegionId")? != id.region
+    {
+      return Err(malformed());
+    }
+    Ok(vm.take())
+  }
+
+  pub async fn ingress(
+    &self,
+    region: &str,
+    group: &str,
+  ) -> Result<(String, Vec<Value>)> {
+    if !AliyunIdentity::valid_account(&self.account, region) {
+      return Err(Error::invalid("阿里云地域无效"));
+    }
+    let host = format!("ecs.{region}.aliyuncs.com");
+    let mut rules = Vec::new();
+    let mut next = String::new();
+    for _ in 0..10 {
+      let mut query = BTreeMap::from([
+        ("RegionId", region),
+        ("SecurityGroupId", group),
+        ("Direction", "ingress"),
+        ("MaxResults", "1000"),
+      ]);
+      if !next.is_empty() {
+        query.insert("NextToken", &next);
+      }
+      let mut page = rpc(
+        &self.http,
+        &self.credentials,
+        &host,
+        "DescribeSecurityGroupAttribute",
+        "2014-05-26",
+        query,
+      )
+      .await?;
+      if field(&page, "SecurityGroupId")? != group
+        || field(&page, "RegionId")? != region
+      {
+        return Err(malformed());
+      }
+      rules.append(
+        page
+          .pointer_mut("/Permissions/Permission")
+          .and_then(Value::as_array_mut)
+          .ok_or_else(malformed)?,
+      );
+      match &page["NextToken"] {
+        Value::String(token) if !token.is_empty() => {
+          next.clone_from(token)
+        }
+        Value::Null | Value::String(_) => {
+          let name = page["SecurityGroupName"]
+            .as_str()
+            .unwrap_or_default()
+            .trim();
+          return Ok((name.to_owned(), rules));
+        }
+        _ => return Err(malformed()),
+      }
+    }
+    Err(Error::invalid("安全组规则超过分页上限，未能完整读取"))
+  }
 }
 
 #[cfg(test)]
@@ -355,6 +502,16 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     let mismatch = error(
       "AuthenticationFail.OIDCToken.PublicKeyFingerprintMismatch",
     );
+    assert!(authorization_failed(&mismatch));
+    assert!(!authorization_failed(&error("Throttling.User")));
+    for code in
+      [code::CONNECT_FAILED, code::TIMEOUT, code::RATE_LIMITED]
+    {
+      assert!(!authorization_failed(&Error::new(code, "")));
+    }
+    assert!(authorization_failed(
+      &check_policies(&json!({"Policies":{}})).unwrap_err()
+    ));
     assert_eq!(mismatch.code, code::PROVIDER_REJECTED);
     assert_eq!(
       mismatch.message,

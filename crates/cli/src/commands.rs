@@ -54,6 +54,7 @@ pub(crate) mod route_rules;
 pub async fn run(cli: Cli) -> CliResult<()> {
   let j = cli.json;
   match cli.command {
+    Command::Ssh(args) => crate::ssh::run(args, cli.url, cli.token, j).await,
     Command::Login {
       url,
       core_key,
@@ -323,6 +324,7 @@ async fn dispatch_command(
       apply_prepared_plan(c, plan, flags, j, None).await
     }
     Command::Login { .. }
+    | Command::Ssh(_)
     | Command::Schema { .. }
     | Command::Validate { .. }
     | Command::Token(_) => unreachable!(),
@@ -8277,7 +8279,7 @@ async fn wait_for_cloud(
           if v.level == "manage" {
             "管理"
           } else {
-            "只看"
+            "只读"
           },
           v.linked
         );
