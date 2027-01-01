@@ -366,7 +366,19 @@ pub(super) async fn decide_inner(
       "当前无法结束观察，请刷新执行记录",
     ));
   }
-  let client = open_gcp_for_record(s, &r).await?;
+  let client = match open_gcp_for_record(s, &r).await {
+    Ok(client) => client,
+    Err(e) if !d.rollback && can_release_unverified_open(&e) => {
+      return release_unverified(s, id, &r).await;
+    }
+    Err(e) if d.rollback && can_release_unverified_open(&e) => {
+      return Err(e.with_hint(format!(
+        "无法读取云端完成撤回；请自行核对云端规则后运行 wharf server firewall {} confirm {} 解除占用",
+        r.update.server, r.run
+      )));
+    }
+    Err(e) => return Err(e),
+  };
   let noop: ProgressFn = Arc::new(|_| {});
   if let Some(op_name) = r.pending_op.clone() {
     match gcp_exec::wait_op(
@@ -383,6 +395,19 @@ pub(super) async fn decide_inner(
       | gcp_exec::OpOutcome::Rejected(_) => {
         r.pending_op = None;
         store(s, r.clone()).await?;
+      }
+      gcp_exec::OpOutcome::NotFound(_) if !d.rollback => {
+        // 操作编号明确 404 时，confirm 跳过等待直接进入 inspect_state 回读。
+      }
+      gcp_exec::OpOutcome::Denied(_) if !d.rollback => {
+        return release_unverified(s, id, &r).await;
+      }
+      gcp_exec::OpOutcome::NotFound(msg)
+      | gcp_exec::OpOutcome::Denied(msg) => {
+        return Err(unconfirmed_error(&r, &msg).with_hint(format!(
+          "无法确认云端操作终态，不能安全撤回；请核对云端规则后运行 wharf server firewall {} confirm {} 解除占用",
+          r.update.server, r.run
+        )));
       }
       gcp_exec::OpOutcome::Unconfirmed(msg) => {
         return Err(unconfirmed_error(&r, &msg));
@@ -401,9 +426,12 @@ pub(super) async fn decide_inner(
     )
     .await
     {
-      let e = if e.code == ErrorCode::Conflict {
+      let e = if e.code == ErrorCode::Conflict
+        || e.code == ErrorCode::Forbidden
+        || denied(&e)
+      {
         e.with_hint(format!(
-          "若已在 Google Cloud 控制台人工处理，请运行 wharf server firewall {} confirm {} 以云端现状为准结束",
+          "若已在 Google Cloud 控制台人工处理或无权限撤回，请运行 wharf server firewall {} confirm {} 解除占用",
           r.update.server, r.run
         ))
       } else {
@@ -422,9 +450,18 @@ pub(super) async fn decide_inner(
       "message": "已安全撤回云端防火墙变更，已结束未确认状态",
     }));
   }
-  let live = gcp_exec::inspect_state(&client, &r.update.mutation)
-    .await
-    .map_err(|e| unconfirmed_error(&r, &e.message))?;
+  let live = match gcp_exec::inspect_state(
+    &client,
+    &r.update.mutation,
+  )
+  .await
+  {
+    Ok(live) => live,
+    Err(e) if e.code == ErrorCode::Forbidden || denied(&e) => {
+      return release_unverified(s, id, &r).await;
+    }
+    Err(e) => return Err(unconfirmed_error(&r, &e.message)),
+  };
   let (state, message) = match live {
     gcp_exec::LiveState::After => (
       "after",
@@ -453,6 +490,38 @@ pub(super) async fn decide_inner(
   }))
 }
 
+fn can_release_unverified_open(e: &ApiError) -> bool {
+  matches!(
+    e.code,
+    ErrorCode::NotFound
+      | ErrorCode::InvalidInput
+      | ErrorCode::PlanStale
+      | ErrorCode::Forbidden
+  ) || denied(e)
+}
+
+async fn release_unverified(
+  s: &AppState,
+  id: &str,
+  r: &Record,
+) -> Result<Value, ApiError> {
+  remove(s, id).await?;
+  tracing::warn!(
+    server = %r.update.server,
+    run = %r.run,
+    "无法读取云端，已解除防火墙未确认占用"
+  );
+  Ok(json!({
+    "run_id": r.run,
+    "server": r.update.server,
+    "group": choice(&r.update.group, None),
+    "watching": false,
+    "unconfirmed": false,
+    "state": "unverified",
+    "message": "无法读取云端，已解除占用，请自行核对云端规则",
+  }))
+}
+
 pub(crate) async fn decide(
   State(s): State<Arc<AppState>>,
   auth: Auth,
@@ -466,11 +535,18 @@ pub(crate) async fn decide(
     .core_move
     .background_write("结束防火墙观察")
     .ok_or_else(crate::core_move::busy)?;
+  let server = d.server.clone();
   audit.set_detail(format!(
     "{}防火墙变更 {id}",
     if d.rollback { "撤回" } else { "确认" }
   ));
-  Ok(Json(decide_inner(&s, &id, d).await?))
+  let data = decide_inner(&s, &id, d).await?;
+  if data["state"] == "unverified" {
+    audit.require_record(format!(
+      "无法读取云端，已解除防火墙未确认占用 {id}（服务器 {server}）"
+    ));
+  }
+  Ok(Json(data))
 }
 
 // 只保留改前从同一来源能建立的新连接。调用失败不等于 TCP 探测返回 false。
@@ -745,7 +821,9 @@ async fn rollback(
         r.pending_op = None;
         let _ = store(s, r.clone()).await;
       }
-      gcp_exec::OpOutcome::Unconfirmed(msg) => {
+      gcp_exec::OpOutcome::NotFound(msg)
+      | gcp_exec::OpOutcome::Denied(msg)
+      | gcp_exec::OpOutcome::Unconfirmed(msg) => {
         return Err(
           unconfirmed(s, r, &format!("{reason} · {msg}"), progress)
             .await,
@@ -1273,7 +1351,9 @@ pub(crate) async fn resume(
         )
         .await
         {
-          gcp_exec::OpOutcome::Unconfirmed(msg) => {
+          gcp_exec::OpOutcome::NotFound(msg)
+          | gcp_exec::OpOutcome::Denied(msg)
+          | gcp_exec::OpOutcome::Unconfirmed(msg) => {
             return Err(
               unconfirmed(s, &mut r, &msg, &progress).await,
             );

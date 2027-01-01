@@ -3164,7 +3164,6 @@ async fn report_worker(
 ) {
   let mut agent_memory = AgentMemorySync::default();
   let mut first_live = true;
-  let mut saw_public_ip = false;
   let mut last_private_ip: Option<String> = None;
   let alerts = crate::rules::resources::report_queue(
     state.clone(),
@@ -3241,36 +3240,16 @@ async fn report_worker(
         }
         first_live = false;
         last_private_ip = cur_private;
-        if let Some(ip) = report
-          .public_ip
-          .as_deref()
-          .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+        if let Some(ip) =
+          report.public_ip.as_deref().and_then(|ip| ip.parse().ok())
+          && let Some(old) = previous_public_ip
         {
-          let first_ip = !saw_public_ip;
-          saw_public_ip = true;
-          match previous_public_ip {
-            Some(old) if old != ip => {
-              crate::public_ip_follow::changed(
-                state.clone(),
-                server.clone(),
-                old,
-                ip,
-              );
-            }
-            _ if first_ip
-              && !state.locks.key_locked("power", &server) =>
-            {
-              let st = state.clone();
-              let srv = server.clone();
-              tokio::spawn(async move {
-                crate::cloud::power::clear_dns_hold_if_idle(
-                  &st, &srv,
-                )
-                .await;
-              });
-            }
-            _ => {}
-          }
+          crate::public_ip_follow::changed(
+            state.clone(),
+            server.clone(),
+            old,
+            ip,
+          );
         }
       }
       let agent_ms = report.time_ms;

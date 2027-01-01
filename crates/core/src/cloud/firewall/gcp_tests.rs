@@ -31,6 +31,8 @@ struct FakeGcpState {
   post_notify: Option<Arc<tokio::sync::Notify>>,
   post_delay_polls: usize,
   post_op_404: bool,
+  force_403: bool,
+  force_503: bool,
 }
 
 impl FakeGcpState {
@@ -51,6 +53,8 @@ impl FakeGcpState {
       post_notify: None,
       post_delay_polls: 0,
       post_op_404: false,
+      force_403: false,
+      force_503: false,
     }
   }
 }
@@ -219,6 +223,18 @@ async fn start_fake_gcp(
       );
     }
     if method == "GET" && path.contains("/global/operations/") {
+      if g.force_403 {
+        return (
+          403,
+          json!({"error": {"message": "permission denied"}}),
+        );
+      }
+      if g.force_503 {
+        return (
+          503,
+          json!({"error": {"message": "temporary unavailable"}}),
+        );
+      }
       let op = path.rsplit('/').next().unwrap_or("op");
       let op_finished = if let Some((remaining, pending_rule)) =
         g.delayed_ops.get_mut(op)
@@ -247,6 +263,18 @@ async fn start_fake_gcp(
       let rule_name = clean.strip_prefix('/');
       match (method, rule_name) {
         ("GET", Some(name)) => {
+          if g.force_403 {
+            return (
+              403,
+              json!({"error": {"message": "permission denied"}}),
+            );
+          }
+          if g.force_503 {
+            return (
+              503,
+              json!({"error": {"message": "temporary unavailable"}}),
+            );
+          }
           return match g.rules.get(name) {
             Some(v) => (200, v.clone()),
             None => (404, json!({})),

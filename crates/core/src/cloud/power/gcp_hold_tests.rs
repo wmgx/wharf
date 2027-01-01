@@ -1,9 +1,10 @@
 use super::*;
 use crate::cloud::power;
+use std::sync::atomic::AtomicBool;
 use wharf_api_types::view::Perm;
 
 #[tokio::test]
-async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_auto_apply()
+async fn gcp_power_stop_cancel_keeps_hold_on_old_ip_and_reject_clears_hold()
  {
   let _lock = connect::TEST_GCP_LOCK.lock().await;
   let _dns = crate::snapshot::test_dns::register(
@@ -33,25 +34,15 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
 
   let post_notify = Arc::new(tokio::sync::Notify::new());
   let notify_srv = post_notify.clone();
+  let reject_op = Arc::new(AtomicBool::new(false));
+  let reject_srv = reject_op.clone();
   let (base, handle) = serve_fake(move |method, path, _| {
     if path.contains(":testIamPermissions") {
-      return (
-        200,
-        json!({"permissions": connect::GCP_POWER_PERMS}),
-      );
+      return (200, json!({"permissions": connect::GCP_POWER_PERMS}));
     }
-    if method == "GET" && path.contains("/aggregated/instances") {
-      return (
-        200,
-        json!({"items": {"zones/us-west1-a": {"instances": [{
-          "id": "1001",
-          "name": "vm-s1",
-          "zone": "zones/us-west1-a",
-          "status": "TERMINATED",
-          "lastStartTimestamp": "2027-01-01T00:00:00.000Z",
-          "networkInterfaces": [{"name":"nic0","network":"projects/proj-a/global/networks/default","accessConfigs":[]}]
-        }]}}}),
-      );
+    if method == "GET" && path.contains("/regions/us-west1/addresses")
+    {
+      return (200, json!({"items": []}));
     }
     if method == "GET"
       && path.contains("/zones/us-west1-a/instances/1001")
@@ -62,47 +53,42 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
           "id": "1001",
           "name": "vm-s1",
           "zone": "zones/us-west1-a",
-          "status": "TERMINATED",
+          "status": "RUNNING",
           "lastStartTimestamp": "2027-01-01T00:00:00.000Z",
-          "networkInterfaces": [{"name":"nic0","network":"projects/proj-a/global/networks/default","accessConfigs":[]}]
+          "networkInterfaces": [{
+            "name": "nic0",
+            "network": "projects/proj-a/global/networks/default",
+            "accessConfigs": [{"name":"External NAT","type":"ONE_TO_ONE_NAT","natIP":"93.184.216.1","networkTier":"PREMIUM"}]
+          }]
         }),
       );
     }
     if method == "POST"
-      && path.contains("/zones/us-west1-a/instances/vm-s1/start")
+      && path.contains("/zones/us-west1-a/instances/vm-s1/stop")
     {
       notify_srv.notify_one();
-      return (
-        200,
-        json!({"name": "op-hold-1", "status": "RUNNING"}),
-      );
+      return (200, json!({"name": "op-stop-1", "status": "RUNNING"}));
     }
     if method == "GET"
-      && path.ends_with("/zones/us-west1-a/operations/op-hold-1")
+      && path.ends_with("/zones/us-west1-a/operations/op-stop-1")
     {
-      return (
-        200,
-        json!({"name": "op-hold-1", "status": "RUNNING"}),
-      );
+      if reject_srv.load(Ordering::SeqCst) {
+        return (
+          200,
+          json!({
+            "name": "op-stop-1",
+            "status": "DONE",
+            "error": {"errors": [{"code": "OPERATION_FAILED", "message": "rejected"}]}
+          }),
+        );
+      }
+      return (200, json!({"name": "op-stop-1", "status": "RUNNING"}));
     }
     (404, json!({}))
   })
   .await;
   let _ep = EndpointGuard::set(base);
 
-  // 1. 经真实 apply::start 提交开机后取消：锁与 cloud.power.* 清理后，持久化 dns_hold 仍须保留。
-  let start_plan =
-    power::plan(&state, "s1".into(), PowerAction::Start, None)
-      .await
-      .unwrap();
-  let Step::Cloud { operation } = &start_plan.steps[0].step else {
-    panic!("应生成 Cloud 步骤");
-  };
-  let Change::Power(p) = &operation.change else {
-    panic!("应生成 Power 动作");
-  };
-  let saved_power = (**p).clone();
-  crate::planner::save(&state, &start_plan).await.unwrap();
   let auth = crate::auth::Auth {
     name: "admin-test".into(),
     perms: BTreeSet::from([Perm::Admin, Perm::Apply, Perm::Read]),
@@ -111,11 +97,25 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
     services: None,
     human: true,
   };
+
+  // 1. 临时 IP 关机提交后取消：锁与 cloud.power.* 清理后，持久化 dns_hold 必须保留。
+  let stop_plan =
+    power::plan(&state, "s1".into(), PowerAction::Stop, None)
+      .await
+      .unwrap();
+  let Step::Cloud { operation } = &stop_plan.steps[0].step else {
+    panic!("应生成 Cloud 步骤");
+  };
+  let Change::Power(p) = &operation.change else {
+    panic!("应生成 Power 动作");
+  };
+  let saved_power = (**p).clone();
+  crate::planner::save(&state, &stop_plan).await.unwrap();
   let resp = crate::apply::start(
     state.clone(),
     wharf_api_types::plan::ApplyRequest {
-      plan_id: start_plan.plan.plan_id.clone(),
-      confirm: start_plan.plan.needs_confirm.clone(),
+      plan_id: stop_plan.plan.plan_id.clone(),
+      confirm: stop_plan.plan.needs_confirm.clone(),
       skip_snapshot: false,
       verify_before_dns: None,
       confirm_within_secs: None,
@@ -147,12 +147,36 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
       .await
       .unwrap()
       .is_some(),
-    "电源操作取消后必须保留持久化 DNS 抑制标记"
+    "关机取消后必须保留持久化 DNS 抑制标记"
   );
 
-  // 2. 随后 VM 启动完成，Agent 上报新公网 IP（93.184.216.2）：
-  // 须拦截 public_ip_follow（否则 ReadOnlyDns::upsert 会 panic），改为生成待确认 DNS 计划并清除标记。
-  let (_, prev) = crate::report_guard::record_report_if(
+  // 2. 关机前 Agent 短线重连仍上报旧 IP（93.184.216.1）：不得清除抑制标记。
+  let (_, prev_same) = crate::report_guard::record_report_if(
+    &state.db,
+    "s1",
+    "pk1",
+    gcp_agent_report("93.184.216.1"),
+    |_| true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(prev_same, Some(old_ip));
+  crate::public_ip_follow::handle(&state, "s1", old_ip, old_ip)
+    .await
+    .unwrap();
+  assert!(
+    state
+      .db
+      .call(|c| power::load_dns_hold_in(c, "s1"))
+      .await
+      .unwrap()
+      .is_some(),
+    "旧 IP 重连不得提前清除抑制标记"
+  );
+
+  // 3. 随后实例停机再开机换到新 IP（93.184.216.2）：
+  // 须拦截 public_ip_follow（否则 ReadOnlyDns::upsert 会 panic），只生成待确认 DNS 计划并清除标记。
+  let (_, prev_new) = crate::report_guard::record_report_if(
     &state.db,
     "s1",
     "pk1",
@@ -161,7 +185,7 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
   )
   .await
   .unwrap();
-  assert_eq!(prev, Some(old_ip));
+  assert_eq!(prev_new, Some(old_ip));
   let runs_before: i64 = state
     .db
     .call(|c| {
@@ -204,12 +228,43 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
     "生成待确认 DNS 计划后应清除抑制标记"
   );
 
-  // 3. 控制面启动初期未完结 cloud.power.* 记录存在时：未持锁且无 dns_hold 也拦住自动改 DNS，只生成待确认计划。
+  // 4. wait_operation 明确返回 PROVIDER_REJECTED 时立即清除抑制标记。
+  reject_op.store(true, Ordering::SeqCst);
+  let snap = snapshot::load(&state.db).await.unwrap();
+  let err = power::run(
+    &state,
+    &snap,
+    "run_stop_reject",
+    operation,
+    &saved_power,
+    Arc::new(|_| {}),
+    &CancellationToken::new(),
+  )
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(err.code, ErrorCode::Provider);
+  assert!(
+    state
+      .db
+      .call(|c| power::load_dns_hold_in(c, "s1"))
+      .await
+      .unwrap()
+      .is_none(),
+    "wait_operation 明确拒绝（PROVIDER_REJECTED）时应清除抑制标记"
+  );
+  state
+    .db
+    .call(|c| db::set_setting(c, "cloud.power.run_stop_reject", None))
+    .await
+    .unwrap();
+
+  // 5. 控制面启动初期存在未完结 cloud.power.* 记录时：未持锁且无 dns_hold 仍只生成待确认计划。
   let pending_startup = Pending {
     power: saved_power,
     deadline_ms: db::now_ms() + LIMIT_MS,
     boot: None,
-    operation: Some("op-hold-1".into()),
+    operation: Some("op-stop-1".into()),
   };
   save_pending(&state, "run_startup_hold", &pending_startup)
     .await
@@ -236,41 +291,6 @@ async fn gcp_power_cancel_timeout_and_startup_hold_generate_dns_plan_without_aut
     .unwrap();
   assert_eq!(runs_after_startup, runs_before);
   assert_eq!(pending_after_startup, 2);
-
-  state
-    .db
-    .call(|c| power::set_dns_hold_in(c, "s1", db::now_ms()))
-    .await
-    .unwrap();
-  power::clear_dns_hold_if_idle(&state, "s1").await;
-  assert!(
-    state
-      .db
-      .call(|c| power::load_dns_hold_in(c, "s1"))
-      .await
-      .unwrap()
-      .is_some(),
-    "有未完结 cloud.power.* 记录时不得清除抑制标记"
-  );
-
-  // 未变 IP 且已无未完结电源记录时，Agent 重连清理抑制标记。
-  state
-    .db
-    .call(|c| {
-      db::set_setting(c, "cloud.power.run_startup_hold", None)
-    })
-    .await
-    .unwrap();
-  power::clear_dns_hold_if_idle(&state, "s1").await;
-  assert!(
-    state
-      .db
-      .call(|c| power::load_dns_hold_in(c, "s1"))
-      .await
-      .unwrap()
-      .is_none(),
-    "无未完结电源记录且 IP 未变重连后应清除抑制标记"
-  );
 
   handle.abort();
 }

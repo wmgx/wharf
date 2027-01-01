@@ -83,32 +83,6 @@ pub(crate) fn has_active_power_record_in(
   Ok(false)
 }
 
-pub(crate) async fn clear_dns_hold_if_idle(
-  state: &AppState,
-  server: &str,
-) {
-  if state.locks.key_locked("power", server) {
-    return;
-  }
-  let name = server.to_owned();
-  if let Err(e) = state
-    .db
-    .call(move |c| {
-      if !has_active_power_record_in(c, &name)? {
-        clear_dns_hold_in(c, &name)?;
-      }
-      Ok(())
-    })
-    .await
-  {
-    tracing::warn!(
-      server,
-      "清理电源 DNS 抑制标记失败：{}",
-      e.message
-    );
-  }
-}
-
 fn is_false(v: &bool) -> bool {
   !*v
 }

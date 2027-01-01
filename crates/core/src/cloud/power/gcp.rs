@@ -625,7 +625,7 @@ pub(super) async fn run(
         let rem = Duration::from_millis(
           (pending.deadline_ms - db::now_ms()).max(1_000) as u64,
         );
-        client
+        if let Err(e) = client
           .wait_operation(
             &format!("zones/{}", id.zone),
             &op_name,
@@ -634,13 +634,16 @@ pub(super) async fn run(
             progress.as_ref(),
           )
           .await
-          .map_err(|e| {
-            if e.code == code::AUTH_FAILED {
-              connect::gcp_power_denied(&p.server)
-            } else {
-              provider(e)
-            }
-          })?;
+        {
+          if e.code == code::PROVIDER_REJECTED {
+            super::clear_dns_hold(state, &p.server).await;
+          }
+          return Err(if e.code == code::AUTH_FAILED {
+            connect::gcp_power_denied(&p.server)
+          } else {
+            provider(e)
+          });
+        }
         true
       }
       Err(e) if e.code == code::AUTH_FAILED => {
@@ -726,7 +729,7 @@ pub(super) async fn resume(
     let mut op_done = false;
     if let Some(op_name) = pending.operation.as_deref() {
       let rem = Duration::from_millis(remaining as u64);
-      client
+      if let Err(e) = client
         .wait_operation(
           &format!("zones/{}", expected.zone),
           op_name,
@@ -735,7 +738,12 @@ pub(super) async fn resume(
           progress.as_ref(),
         )
         .await
-        .map_err(provider)?;
+      {
+        if e.code == code::PROVIDER_REJECTED {
+          super::clear_dns_hold(state, &p.server).await;
+        }
+        return Err(provider(e));
+      }
       op_done = true;
     }
     let result = wait_gcp(

@@ -18,6 +18,8 @@ pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) enum OpOutcome {
   Done,
+  NotFound(String),
+  Denied(String),
   Rejected(String),
   Cancelled,
   Unconfirmed(String),
@@ -56,7 +58,7 @@ pub(super) async fn wait_op(
     _ = cancel.cancelled() => {
       return OpOutcome::Cancelled;
     }
-    res = client.wait_operation(
+    res = client.wait_operation_status(
       "global",
       op_name,
       initial,
@@ -65,7 +67,13 @@ pub(super) async fn wait_op(
     ) => res,
   };
   match waited {
-    Ok(()) => OpOutcome::Done,
+    Ok(gcp::OperationWait::Done) => OpOutcome::Done,
+    Ok(gcp::OperationWait::NotFound) => OpOutcome::NotFound(format!(
+      "无法查询 Google Cloud 操作 {op_name}（HTTP 404），请核对云端状态"
+    )),
+    Err(e) if e.code == code::AUTH_FAILED => {
+      OpOutcome::Denied(e.message)
+    }
     Err(e) if e.code == code::PROVIDER_REJECTED => {
       OpOutcome::Rejected(e.message)
     }
@@ -142,7 +150,9 @@ where
       ))
     }
     OpOutcome::Cancelled => Err(ApplyErr::Cancelled),
-    OpOutcome::Unconfirmed(msg) => Err(ApplyErr::Uncertain(msg)),
+    OpOutcome::NotFound(msg)
+    | OpOutcome::Denied(msg)
+    | OpOutcome::Unconfirmed(msg) => Err(ApplyErr::Uncertain(msg)),
   }
 }
 

@@ -35,6 +35,12 @@ const INSTANCE_FIELDS: &str = "id,name,zone,machineType,status,networkInterfaces
 const ADDRESS_FIELDS: &str = "name,address,addressType,ipVersion,region,networkTier,status,users,purpose";
 type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationWait {
+  Done,
+  NotFound,
+}
+
 pub const FACTORY: ProviderFactory = ProviderFactory {
   kind: "gcp",
   caps: crate::FactoryCaps {
@@ -679,14 +685,14 @@ impl Session {
       .await
   }
 
-  pub async fn wait_operation(
+  pub async fn wait_operation_status(
     &self,
     scope: &str,
     op: &str,
     initial: Option<Value>,
     limit: Duration,
     progress: &(dyn Fn(String) + Sync),
-  ) -> Result<()> {
+  ) -> Result<OperationWait> {
     let op = valid_operation_name(op)?;
     let (interval, retry) = if self.api_base.is_some() {
       (Duration::from_millis(20), Duration::from_millis(30))
@@ -701,7 +707,8 @@ impl Session {
       loop {
         if let Some(current) = &operation {
           if current["status"] == "DONE" {
-            return operation_result(op, current);
+            return operation_result(op, current)
+              .map(|()| OperationWait::Done);
           }
           tokio::time::sleep(interval).await;
         }
@@ -714,12 +721,7 @@ impl Session {
           Ok(None) => {
             not_found += 1;
             if not_found >= 3 {
-              return Err(Error::new(
-                code::PROVIDER_UNAVAILABLE,
-                format!(
-                  "无法查询 Google Cloud 操作 {op}（HTTP 404），请核对云端状态"
-                ),
-              ));
+              return Ok(OperationWait::NotFound);
             }
             tokio::time::sleep(interval).await;
           }
@@ -748,6 +750,28 @@ impl Session {
     tokio::time::timeout(limit, poll).await.map_err(|_| {
       Error::new(code::TIMEOUT, format!("操作 {op} 超时，结果待核对"))
     })?
+  }
+
+  pub async fn wait_operation(
+    &self,
+    scope: &str,
+    op: &str,
+    initial: Option<Value>,
+    limit: Duration,
+    progress: &(dyn Fn(String) + Sync),
+  ) -> Result<()> {
+    match self
+      .wait_operation_status(scope, op, initial, limit, progress)
+      .await?
+    {
+      OperationWait::Done => Ok(()),
+      OperationWait::NotFound => Err(Error::new(
+        code::PROVIDER_UNAVAILABLE,
+        format!(
+          "无法查询 Google Cloud 操作 {op}（HTTP 404），请核对云端状态"
+        ),
+      )),
+    }
   }
 
   /// 等待对应区域或可用区的操作。DONE 也可能带有失败原因。
