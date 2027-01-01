@@ -469,7 +469,7 @@ pub(crate) async fn cleanup_data(
       .call(move |c| {
         Ok(
           crate::tasks::load_one_with_version_in(c, &task_name)?
-            .map(|(spec, _)| spec.server),
+            .map(|(spec, _, _)| spec.server),
         )
       })
       .await?;

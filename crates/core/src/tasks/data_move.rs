@@ -127,7 +127,7 @@ pub(crate) async fn plan(
 ) -> Result<Planned, ApiError> {
   validate_name("task", &req.task)?;
   let task_name = req.task.clone();
-  let (current_spec, version) = state
+  let (current_spec, version, created_at) = state
     .db
     .call(move |c| {
       super::load_one_with_version_in(c, &task_name)?
@@ -252,6 +252,18 @@ pub(crate) async fn plan(
   }
   let address = format!("task/{}", req.task);
   let data_dir = format!("/srv/{TASK_DATA_PREFIX}{}/data", req.task);
+  let redacted_current =
+    crate::redact::redact_task_spec(&current_spec);
+  let redacted_next = crate::redact::redact_task_spec(&next_spec);
+  let mut stored_spec = req.spec;
+  if let Some(spec) = &mut stored_spec
+    && let TaskKind::Script {
+      hook: Some(token), ..
+    } = &mut spec.how
+    && super::task_token(&current_spec) == Some(token.as_str())
+  {
+    token.clear();
+  }
 
   if req.migrate_data {
     state.hub.require_task_data_sync(&from)?;
@@ -313,8 +325,8 @@ pub(crate) async fn plan(
       address.clone(),
       Layer::Config,
       Action::Update,
-      Some(json!(&current_spec)),
-      Some(json!(&next_spec)),
+      Some(json!(&redacted_current)),
+      Some(json!(&redacted_next)),
       vec![],
       format!(
         "切换脚本任务 {} 的执行服务器 {from} → {}",
@@ -338,8 +350,9 @@ pub(crate) async fn plan(
         migrate_data: true,
         bwlimit_kbps,
         explicit_bwlimit,
-        spec: req.spec,
+        spec: stored_spec,
         expected_version: version,
+        expected_created_at: created_at,
       },
     );
   } else {
@@ -347,8 +360,8 @@ pub(crate) async fn plan(
       address.clone(),
       Layer::Config,
       Action::Update,
-      Some(json!(&current_spec)),
-      Some(json!(&next_spec)),
+      Some(json!(&redacted_current)),
+      Some(json!(&redacted_next)),
       vec![Impact::DataLoss],
       format!(
         "切换脚本任务 {} 的执行服务器 {from} → {}（不迁移 /data，旧数据留在 {from} 并在 {keep_days} 天后自动清理）",
@@ -372,8 +385,9 @@ pub(crate) async fn plan(
         migrate_data: false,
         bwlimit_kbps: None,
         explicit_bwlimit: false,
-        spec: req.spec,
+        spec: stored_spec,
         expected_version: version,
+        expected_created_at: created_at,
       },
     );
   }
@@ -391,6 +405,7 @@ pub(crate) async fn plan(
 }
 
 /// 在 apply 事务内再次核对任务状态与两端 agent 能力。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_apply_in_tx(
   state: &AppState,
   c: &rusqlite::Connection,
@@ -399,8 +414,9 @@ pub(crate) fn check_apply_in_tx(
   to: &str,
   migrate_data: bool,
   expected_version: u64,
+  expected_created_at: i64,
 ) -> Result<(), ApiError> {
-  let Some((spec, version)) =
+  let Some((spec, version, created_at)) =
     super::load_one_with_version_in(c, task)?
   else {
     return Err(task_stale(task));
@@ -408,6 +424,7 @@ pub(crate) fn check_apply_in_tx(
   if !matches!(spec.how, TaskKind::Script { .. })
     || spec.server != from
     || version != expected_version
+    || created_at != expected_created_at
   {
     return Err(task_stale(task));
   }
@@ -549,7 +566,7 @@ pub(crate) async fn execute(
     bool,
   ),
   spec_override: Option<&TaskSpec>,
-  expected_version: u64,
+  (expected_version, expected_created_at): (u64, i64),
   progress: ProgressFn,
   cancel: &CancellationToken,
   already_guarded: bool,
@@ -573,7 +590,7 @@ pub(crate) async fn execute(
     state
       .db
       .call(move |c| {
-        let Some((spec, ver)) =
+        let Some((spec, ver, created_at)) =
           super::load_one_with_version_in(c, &task_name)?
         else {
           return Err(task_stale(&task_name));
@@ -581,6 +598,7 @@ pub(crate) async fn execute(
         if !matches!(spec.how, TaskKind::Script { .. })
           || spec.server != from_srv
           || ver != expected_version
+          || created_at != expected_created_at
         {
           return Err(task_stale(&task_name));
         }
@@ -631,7 +649,7 @@ pub(crate) async fn execute(
     .db
     .call(move |c| {
       let tx = c.transaction().map_err(sql_err)?;
-      let Some((old, version)) =
+      let Some((old, version, created_at)) =
         super::load_one_with_version_in(&tx, &task_name)?
       else {
         return Err(task_stale(&task_name));
@@ -639,6 +657,7 @@ pub(crate) async fn execute(
       if !matches!(old.how, TaskKind::Script { .. })
         || old.server != from_srv
         || version != expected_version
+        || created_at != expected_created_at
       {
         return Err(task_stale(&task_name));
       }
@@ -668,8 +687,14 @@ pub(crate) async fn execute(
       let text = serde_json::to_string(&next).map_err(db::json_err)?;
       let changed = tx
         .execute(
-          "UPDATE tasks SET spec = ?2, updated_at = ?3, version = version + 1 WHERE name = ?1 AND version = ?4",
-          params![task_name, text, now_ms(), expected_version],
+          "UPDATE tasks SET spec = ?2, updated_at = ?3, version = version + 1 WHERE name = ?1 AND version = ?4 AND created_at = ?5",
+          params![
+            task_name,
+            text,
+            now_ms(),
+            expected_version,
+            expected_created_at
+          ],
         )
         .map_err(sql_err)?;
       if changed != 1 {

@@ -1368,6 +1368,7 @@ fn check_service_action_agents(
         to,
         migrate_data,
         expected_version,
+        expected_created_at,
         ..
       } => {
         crate::tasks::data_move::check_apply_in_tx(
@@ -1378,6 +1379,7 @@ fn check_service_action_agents(
           to,
           *migrate_data,
           *expected_version,
+          *expected_created_at,
         )?;
       }
       _ => {}
@@ -2730,6 +2732,7 @@ async fn run_step_with_dns(
       explicit_bwlimit,
       spec,
       expected_version,
+      expected_created_at,
     } => {
       crate::tasks::data_move::execute(
         state,
@@ -2737,7 +2740,7 @@ async fn run_step_with_dns(
         (task, from, to),
         (*migrate_data, *bwlimit_kbps, *explicit_bwlimit),
         spec.as_ref(),
-        *expected_version,
+        (*expected_version, *expected_created_at),
         progress,
         cancel,
         already_guarded,

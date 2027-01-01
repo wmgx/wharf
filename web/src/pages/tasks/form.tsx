@@ -238,6 +238,7 @@ export const TaskForm = forwardRef<
       timeout_secs: Number(timeout),
       enabled,
       notify,
+      notify_after: s?.notify_after,
       skip_if_stopped: skipStopped || undefined,
       catch_up_mins: Number(catchUp) || undefined,
     };
@@ -247,6 +248,7 @@ export const TaskForm = forwardRef<
       timeout_secs: Number(timeout) || 600,
       enabled,
       notify,
+      notify_after: s?.notify_after,
       skip_if_stopped: s?.skip_if_stopped,
       catch_up_mins: s?.catch_up_mins,
       limits: s?.limits,

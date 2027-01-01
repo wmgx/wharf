@@ -581,6 +581,13 @@ async fn delete_locked_candidate(
       item.blocked_reason.clone().unwrap_or_default(),
     ));
   }
+  if matches!(item.kind, MigrateOldData | MigrateTargetBackup)
+    && item.service.as_deref().is_some_and(|s| {
+      s.starts_with(wharf_api_types::agent::TASK_DATA_PREFIX)
+    })
+  {
+    state.hub.require_task_data_sync(&item.server)?;
+  }
   let conn = state.hub.require_data_cleanup(&item.server)?;
   let response: CleanupDeleteResult = state
     .hub

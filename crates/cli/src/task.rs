@@ -61,6 +61,7 @@ pub enum TaskCmd {
     #[arg(long)]
     dry_run: bool,
   },
+  /// 修改定时任务配置（脚本任务换服务器会直接执行迁移，加 `--dry-run` 只看计划）。
   Set(edit::SetArgs),
   Cancel {
     run_id: i64,

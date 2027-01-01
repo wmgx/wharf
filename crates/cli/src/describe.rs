@@ -208,6 +208,19 @@ fn entry(cmd: &clap::Command, path: &[&str]) -> Option<Value> {
         });
         if command == "task set" {
           entry["returns_without_value"] = json!("task");
+          entry["flag_variants"] = json!({
+            "--server": {
+              "returns": "plan_run",
+              "when": "脚本任务换服务器会直接执行迁移，加 --dry-run 只看计划（跳过迁移 /data 需 --no-migrate-data --confirm task/<name>）",
+              "otherwise": "task_put"
+            },
+            "--dry-run": {
+              "effect": "plan",
+              "returns": "plan",
+              "when": "脚本任务换服务器时只看计划不执行",
+              "otherwise": "task_put"
+            }
+          });
         }
       }
       "core move" => {

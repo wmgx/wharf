@@ -1331,6 +1331,7 @@ export type TaskSpec = TaskKind & {
   timeout_secs: number;
   enabled: boolean;
   notify: boolean;
+  notify_after?: number | null;
   skip_if_stopped?: boolean;
   catch_up_mins?: number;
   limits?: Gen.TaskSpec["limits"];

@@ -251,7 +251,7 @@ async fn task_move_main_path_syncs_switches_server_schedules_cleanup_and_cancels
   ) = state
     .db
     .call(|c| {
-      let (spec, ver) =
+      let (spec, ver, _) =
         load_one_with_version_in(c, "move-main")?.unwrap();
       let mut stmt = c
         .prepare(
@@ -359,7 +359,7 @@ async fn task_move_main_path_syncs_switches_server_schedules_cleanup_and_cancels
   ) = state
     .db
     .call(|c| {
-      let (spec, ver) =
+      let (spec, ver, _) =
         load_one_with_version_in(c, "move-main")?.unwrap();
       let mut stmt = c
         .prepare(
@@ -534,7 +534,7 @@ async fn task_move_failure_paths_old_agent_confirm_busy_rsync_fail_and_stale()
   let (server, ver, cleanup_count): (String, u64, i64) = state
     .db
     .call(|c| {
-      let (spec, ver) =
+      let (spec, ver, _) =
         load_one_with_version_in(c, "move-fail")?.unwrap();
       let cnt: i64 = c
         .query_row("SELECT count(*) FROM cleanups", [], |r| r.get(0))
@@ -546,4 +546,218 @@ async fn task_move_failure_paths_old_agent_confirm_busy_rsync_fail_and_stale()
   assert_eq!(server, "s1");
   assert_eq!(ver, 2);
   assert_eq!(cleanup_count, 0);
+}
+
+#[tokio::test]
+async fn task_move_plan_redacts_hook_token() {
+  let state = test_state().await;
+  let auth = admin_auth();
+  seed_servers_and_script_task(&state, "move-hook", "s1").await;
+  let secret = "secret-hook-token-0123456789abcdef";
+  state
+    .db
+    .call(move |c| {
+      let spec = json!({
+        "server": "s1",
+        "schedule": "0 * * * *",
+        "kind": "script",
+        "runtime": "shell",
+        "code": "echo ok",
+        "hook": secret
+      });
+      c.execute(
+        "UPDATE tasks SET spec = ?1 WHERE name = 'move-hook'",
+        [spec.to_string()],
+      )
+      .map_err(db::sql_err)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  mock_sync_pair(
+    &state,
+    "s1",
+    "s2",
+    Arc::new(AtomicBool::new(false)),
+    Arc::new(AtomicBool::new(false)),
+  );
+  let current: TaskSpec = state
+    .db
+    .call(|c| {
+      Ok(load_one_with_version_in(c, "move-hook")?.unwrap().0)
+    })
+    .await
+    .unwrap();
+
+  let planned = plan(
+    &state,
+    &auth,
+    TaskMovePlan {
+      task: "move-hook".into(),
+      to: "s2".into(),
+      migrate_data: true,
+      bwlimit: None,
+      spec: Some(current),
+      note: None,
+    },
+  )
+  .await
+  .unwrap();
+  let plan_json = serde_json::to_string(&planned.plan).unwrap();
+  assert!(!plan_json.contains(secret));
+  let steps_json = serde_json::to_string(&planned.steps).unwrap();
+  assert!(!steps_json.contains(secret));
+  let cfg_item = planned
+    .plan
+    .items
+    .iter()
+    .find(|i| i.layer == Layer::Config)
+    .unwrap();
+  assert_eq!(cfg_item.before.as_ref().unwrap()["hook"], "");
+  assert_eq!(cfg_item.after.as_ref().unwrap()["hook"], "");
+
+  let skip_planned = plan(
+    &state,
+    &auth,
+    TaskMovePlan {
+      task: "move-hook".into(),
+      to: "s2".into(),
+      migrate_data: false,
+      bwlimit: None,
+      spec: None,
+      note: None,
+    },
+  )
+  .await
+  .unwrap();
+  let skip_json = serde_json::to_string(&skip_planned.plan).unwrap();
+  assert!(!skip_json.contains(secret));
+}
+
+#[tokio::test]
+async fn stale_spec_trigger_after_move_runs_on_new_server() {
+  let state = test_state().await;
+  let auth = admin_auth();
+  seed_servers_and_script_task(&state, "move-race", "s1").await;
+  let stale_spec: TaskSpec = state
+    .db
+    .call(|c| {
+      Ok(load_one_with_version_in(c, "move-race")?.unwrap().0)
+    })
+    .await
+    .unwrap();
+  assert_eq!(stale_spec.server, "s1");
+
+  mock_sync_pair(
+    &state,
+    "s1",
+    "s2",
+    Arc::new(AtomicBool::new(false)),
+    Arc::new(AtomicBool::new(false)),
+  );
+  let planned = plan(
+    &state,
+    &auth,
+    TaskMovePlan {
+      task: "move-race".into(),
+      to: "s2".into(),
+      migrate_data: true,
+      bwlimit: None,
+      spec: None,
+      note: None,
+    },
+  )
+  .await
+  .unwrap();
+  planner::save(&state, &planned).await.unwrap();
+  let resp = apply::start(
+    state.clone(),
+    ApplyRequest {
+      plan_id: planned.plan.plan_id,
+      confirm: vec![],
+      skip_snapshot: true,
+      verify_before_dns: None,
+      confirm_within_secs: None,
+      wait_lock_secs: None,
+    },
+    &BTreeSet::from_iter(Perm::ALL),
+    Some((&auth, "test".into())),
+  )
+  .await
+  .unwrap();
+  let run = wait_run(&state, &resp.run_id).await;
+  assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.steps);
+
+  let ran_on_s2 = Arc::new(AtomicBool::new(false));
+  let ran_flag = ran_on_s2.clone();
+  state.hub.mock_agent("s1", false, |op| {
+    panic!("换机完成后旧服务器 s1 不应收到执行请求：{op:?}")
+  });
+  state.hub.mock_agent("s2", false, move |op| match op {
+    AgentOp::TaskRun(_) => {
+      ran_flag.store(true, Ordering::Relaxed);
+      Ok(json!({
+        "output": "ok-from-s2",
+        "exit_code": 0,
+        "timed_out": false,
+        "duration_ms": 1
+      }))
+    }
+    other => panic!("新服务器 s2 收到意外操作：{other:?}"),
+  });
+
+  // 拿着换机前读出的旧 spec（server == "s1"）触发，必须在新服务器 s2 上执行。
+  let (run_id, busy) = super::super::start_with_guard(
+    &state,
+    "move-race",
+    stale_spec.clone(),
+    "schedule",
+    None,
+    RunGuard::acquire("move-race"),
+    super::super::RunTaskRequest::default(),
+  )
+  .await
+  .unwrap();
+  assert!(!busy);
+  let status = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let status: String = state
+        .db
+        .call(move |c| {
+          c.query_row(
+            "SELECT status FROM task_runs WHERE id = ?1",
+            [run_id],
+            |r| r.get(0),
+          )
+          .map_err(db::sql_err)
+        })
+        .await
+        .unwrap();
+      if status != "running" && !super::super::is_running("move-race")
+      {
+        break status;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(status, "succeeded");
+  assert!(ran_on_s2.load(Ordering::Relaxed));
+
+  // 手动触发时若除 server 外有实质变更，必须返回 Conflict 而不是静默执行新内容。
+  let mut stale_changed = stale_spec;
+  stale_changed.timeout_secs = 999;
+  let err = super::super::start_with_guard(
+    &state,
+    "move-race",
+    stale_changed,
+    "manual",
+    None,
+    RunGuard::acquire("move-race"),
+    super::super::RunTaskRequest::default(),
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.code, ErrorCode::Conflict);
 }

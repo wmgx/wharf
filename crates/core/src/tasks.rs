@@ -590,20 +590,20 @@ async fn load_one_row(
 pub(crate) fn load_one_with_version_in(
   c: &rusqlite::Connection,
   name: &str,
-) -> Result<Option<(TaskSpec, u64)>, ApiError> {
-  let row: Option<(String, i64)> = c
+) -> Result<Option<(TaskSpec, u64, i64)>, ApiError> {
+  let row: Option<(String, i64, i64)> = c
     .query_row(
-      "SELECT spec, version FROM tasks WHERE name = ?1",
+      "SELECT spec, version, created_at FROM tasks WHERE name = ?1",
       [name],
-      |r| Ok((r.get(0)?, r.get(1)?)),
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
     .map_err(sql_err)?;
   row
-    .map(|(raw, ver)| {
+    .map(|(raw, ver, created_at)| {
       let spec: TaskSpec =
         serde_json::from_str(&raw).map_err(db::json_err)?;
-      Ok((spec, ver as u64))
+      Ok((spec, ver as u64, created_at))
     })
     .transpose()
 }
@@ -691,6 +691,12 @@ fn run_service<'s>(
   ))
 }
 
+fn same_except_server(a: &TaskSpec, b: &TaskSpec) -> bool {
+  let mut rhs = b.clone();
+  rhs.server.clone_from(&a.server);
+  *a == rhs
+}
+
 async fn start_with_guard(
   state: &Arc<AppState>,
   name: &str,
@@ -700,6 +706,66 @@ async fn start_with_guard(
   guard: Option<RunGuard>,
   mut request: RunTaskRequest,
 ) -> Result<(i64, bool), ApiError> {
+  let spec = if guard.is_some() {
+    let latest = load_one_row(state, name).await?.map(|(_, s, _)| s);
+    match trigger {
+      "schedule" | "catch_up" => {
+        let Some(latest) = latest else {
+          return Ok((0, true));
+        };
+        if !latest.enabled
+          || matches!(latest.how, TaskKind::Ping { .. })
+        {
+          return Ok((0, true));
+        }
+        latest
+      }
+      "hook" => {
+        let expected = task_token(&spec);
+        let Some(latest) = latest.filter(|fresh| {
+          fresh.enabled
+            && matches!(
+              (&fresh.how, expected),
+              (TaskKind::Script { hook: Some(t), .. }, Some(old))
+                if !t.is_empty() && constant_time_eq(t, old)
+            )
+        }) else {
+          return Err(ApiError::not_found("触发地址无效"));
+        };
+        if !same_except_server(&spec, &latest) {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "任务配置已变更，请重试",
+          ));
+        }
+        latest
+      }
+      "manual" => {
+        let Some(latest) = latest else {
+          return Err(
+            ApiError::not_found(format!("没有定时任务 {name}"))
+              .with_hint("wharf ops task ls"),
+          );
+        };
+        if !same_except_server(&spec, &latest)
+          || (latest.server != spec.server
+            && crate::host_access::assess(
+              crate::host_access::HostTarget::Task(&latest),
+            )
+            .required)
+        {
+          return Err(ApiError::new(
+            ErrorCode::Conflict,
+            "任务配置已变更，请重试",
+          ));
+        }
+        latest
+      }
+      _ => latest.unwrap_or(spec),
+    }
+  } else {
+    spec
+  };
   let snap = snapshot::load(&state.db).await?;
   let service = run_service(&spec, &snap);
   let action = matches!(spec.how, TaskKind::Action { .. });
@@ -2475,12 +2541,13 @@ fn needs_task_data_lock(
   old: Option<&TaskSpec>,
   new: &TaskSpec,
 ) -> bool {
+  let new_script = matches!(new.how, TaskKind::Script { .. });
   match old {
-    None => matches!(new.how, TaskKind::Script { .. }),
+    None => new_script,
     Some(old) => {
-      matches!(old.how, TaskKind::Script { .. })
-        && (!matches!(new.how, TaskKind::Script { .. })
-          || old.server != new.server)
+      let old_script = matches!(old.how, TaskKind::Script { .. });
+      (old_script && (!new_script || old.server != new.server))
+        || (!old_script && new_script)
     }
   }
 }
@@ -2686,7 +2753,12 @@ pub async fn put(
        ON CONFLICT (name) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at, version = tasks.version + 1",
       params![name, text, now_ms()],
     ).map_err(sql_err)?;
-    if old.is_none() && matches!(spec.how, TaskKind::Script { .. }) {
+    if matches!(spec.how, TaskKind::Script { .. })
+      && old.is_none_or(|o| {
+        !matches!(o.how, TaskKind::Script { .. })
+          || o.server != spec.server
+      })
+    {
       tx.execute(
         "DELETE FROM cleanups WHERE service = ?1 AND server = ?2",
         params![format!("{TASK_DATA_PREFIX}{name}"), spec.server],

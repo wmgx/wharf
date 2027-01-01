@@ -15,6 +15,7 @@ pub struct SetArgs {
   schedule: Option<String>,
   #[arg(long, conflicts_with = "schedule")]
   clear_schedule: bool,
+  /// 修改执行服务器；脚本任务换服务器会直接执行迁移，加 `--dry-run` 只看计划（跳过迁移 `/data` 需加 `--no-migrate-data --confirm task/<名>`）。
   #[arg(long)]
   server: Option<String>,
   #[arg(long)]
@@ -122,9 +123,6 @@ pub struct SetArgs {
   /// 脚本任务换机计划备注。
   #[arg(long)]
   note: Option<String>,
-  /// 脚本任务换机时直接执行计划（高风险项仍需 `--confirm`）。
-  #[arg(long, short = 'y')]
-  yes: bool,
   /// 确认脚本任务换机中的高风险计划项（例如 `--confirm task/<name>`）。
   #[arg(long)]
   confirm: Vec<String>,
@@ -456,7 +454,6 @@ pub(super) async fn set(
 ) -> CliResult<()> {
   let has_move_flags = args.no_migrate_data
     || args.bwlimit.is_some()
-    || args.yes
     || !args.confirm.is_empty()
     || args.note.is_some();
   let has_edits = args.has_edits();
@@ -466,7 +463,7 @@ pub(super) async fn set(
   if !has_edits && has_move_flags {
     return Err(
       ApiError::invalid(
-        "--no-migrate-data、--bwlimit、--yes、--confirm、--note 需要与 --server 一起使用",
+        "--no-migrate-data、--bwlimit、--confirm、--note 需要与 --server 一起使用",
       )
       .into(),
     );
@@ -511,7 +508,7 @@ pub(super) async fn set(
   if !moving_script && has_move_flags {
     return Err(
       ApiError::invalid(
-        "--no-migrate-data、--bwlimit、--yes、--confirm、--note 仅在脚本任务更换 --server 时使用",
+        "--no-migrate-data、--bwlimit、--confirm、--note 仅在脚本任务更换 --server 时使用",
       )
       .into(),
     );
@@ -718,7 +715,6 @@ mod tests {
         "--confirm",
         "task/nightly",
         "--dry-run",
-        "--yes",
       ],
     )
     .unwrap();
@@ -732,6 +728,5 @@ mod tests {
     assert_eq!(args.bwlimit.as_deref(), Some("3M"));
     assert_eq!(args.confirm, vec!["task/nightly"]);
     assert!(args.dry_run);
-    assert!(args.yes);
   }
 }

@@ -392,6 +392,8 @@ pub enum Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spec: Option<wharf_api_types::view::TaskSpec>,
     expected_version: u64,
+    #[serde(default)]
+    expected_created_at: i64,
   },
 }
 
