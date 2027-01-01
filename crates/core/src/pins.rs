@@ -33,7 +33,6 @@ pub struct ObservedImage {
   pub service: String,
   pub server: String,
   pub image: String,
-  pub reference: String,
   pub outcome: ImageObservation,
 }
 
@@ -454,6 +453,7 @@ pub(crate) async fn select_explicit_images(
   Ok(result)
 }
 
+#[cfg(test)]
 pub async fn resolve(
   state: &AppState,
   snap: &Snapshot,
@@ -657,17 +657,11 @@ pub(crate) async fn resolve_with_budget(
   }
   for (idx, server, items) in job_meta {
     if !done.contains(&idx) {
-      for ImageLookup {
-        service,
-        image,
-        reference,
-      } in items
-      {
+      for ImageLookup { service, image, .. } in items {
         out.observations.push(ObservedImage {
           service,
           server: server.clone(),
           image,
-          reference,
           outcome: ImageObservation::TimedOut,
         });
       }
@@ -678,17 +672,11 @@ pub(crate) async fn resolve_with_budget(
     let resolved = match resolved {
       Ok(list) => list,
       Err(err) => {
-        for ImageLookup {
-          service,
-          image,
-          reference,
-        } in items
-        {
+        for ImageLookup { service, image, .. } in items {
           out.observations.push(ObservedImage {
             service,
             server: server.clone(),
             image,
-            reference,
             outcome: ImageObservation::RpcError {
               code: err.code,
               message: err.message.clone(),
@@ -709,7 +697,6 @@ pub(crate) async fn resolve_with_budget(
         service: name.clone(),
         server: server.clone(),
         image: image.clone(),
-        reference: reference.clone(),
         outcome: match found {
           Some(item) => ImageObservation::Resolved(item.clone()),
           None => ImageObservation::Missing,

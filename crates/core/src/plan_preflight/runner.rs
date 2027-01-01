@@ -75,13 +75,16 @@ pub(super) enum ProbeMeta {
   Images(String, Vec<ImageTarget>),
 }
 
+type ProbeTasks = Vec<(usize, ProbeTask)>;
+type ProbeMetas = Vec<(usize, ProbeMeta)>;
+
 pub(super) fn collect_probe_tasks(
   state: &AppState,
   snap: &Snapshot,
   core_server: Option<&str>,
   server_plans: &BTreeMap<String, ServerPlan>,
   findings: &mut Vec<PreflightFinding>,
-) -> (Vec<(usize, ProbeTask)>, Vec<(usize, ProbeMeta)>) {
+) -> (ProbeTasks, ProbeMetas) {
   let mut tasks = Vec::new();
   let mut meta = Vec::new();
 
@@ -201,8 +204,8 @@ pub(super) async fn execute_probe_tasks(
   core_server: Option<&str>,
   server_plans: &BTreeMap<String, ServerPlan>,
   ensure_dirs: &BTreeSet<(String, String)>,
-  tasks: Vec<(usize, ProbeTask)>,
-  task_meta: Vec<(usize, ProbeMeta)>,
+  tasks: ProbeTasks,
+  task_meta: ProbeMetas,
   deadline: Instant,
   outcome: &mut PreflightOutcome,
 ) {
