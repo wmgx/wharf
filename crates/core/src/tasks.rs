@@ -4389,7 +4389,7 @@ async fn task_file_write_lock_blocks_remove_and_server_switch_not_ordinary_edit(
       "code": code
     })
   };
-  put(
+  let _ = put(
     State(state.clone()),
     admin(),
     Path("lock-job".into()),
