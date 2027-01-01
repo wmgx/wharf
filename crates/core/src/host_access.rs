@@ -41,7 +41,8 @@ pub(crate) use compose::compose_public_binds;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostAccess {
   pub required: bool,
-  pub human_only: bool,
+  /// API token 还需要 admin 权限，并且服务器同时开启宿主机命令，目前仅宿主机终端为 true。
+  pub interactive: bool,
   pub cap: Option<HostCap>,
   pub server: Option<String>,
   pub reasons: Vec<String>,
@@ -90,7 +91,7 @@ pub enum HostTarget<'a> {
 }
 
 pub fn assess(target: HostTarget<'_>) -> HostAccess {
-  let human_only = matches!(target, HostTarget::HostTerminal { .. });
+  let interactive = matches!(target, HostTarget::HostTerminal { .. });
   use HostCap::{HostDocker, HostExec, HostSystem, HostTerminal};
 
   let (location, reasons) = match target {
@@ -201,7 +202,7 @@ pub fn assess(target: HostTarget<'_>) -> HostAccess {
   let location = location.filter(|_| !reasons.is_empty());
   HostAccess {
     required: !reasons.is_empty(),
-    human_only,
+    interactive,
     cap: location.map(|(_, cap)| cap),
     server: location.map(|(server, _)| server.to_owned()),
     reasons,

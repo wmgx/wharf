@@ -367,13 +367,29 @@ fn direct_interfaces_require_host_and_their_switch() {
     host_terminal: true,
     ..ServerSettings::default()
   };
-  for token in [token, auth(Perm::ALL, false)] {
-    let err = require_with(&token, terminal, Some(&settings), None)
-      .unwrap_err()
-      .0;
+  let exec_only = ServerSettings {
+    host_exec: true,
+    ..ServerSettings::default()
+  };
+  let both = ServerSettings {
+    host_terminal: true,
+    host_exec: true,
+    ..ServerSettings::default()
+  };
+  let full = auth(Perm::ALL, false);
+  for (token, settings, reason) in [
+    (&token, &both, "需要 admin 权限"),
+    (&full, &settings, "host_exec"),
+    (&full, &exec_only, "host_terminal"),
+  ] {
+    let err =
+      require_with(token, terminal, Some(settings), Some("core"))
+        .unwrap_err()
+        .0;
     assert_eq!(err.code, ErrorCode::Forbidden);
-    assert!(err.message.contains("页面"));
+    assert!(err.message.contains(reason), "{}", err.message);
   }
+  assert!(require_with(&full, terminal, Some(&both), None).is_ok());
   assert!(
     require_with(&human, terminal, Some(&settings), None).is_ok()
   );
